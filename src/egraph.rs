@@ -1,0 +1,884 @@
+use std::collections::HashMap;
+
+use crate::ast::{BinOp, Interval, SirExpr, SirFunc, SirStmt, SuperoptReport, UnaryOp};
+use crate::cpu::CpuFeatures;
+
+/// Cranelift-inspired Equality Saturation E-Graph Mid-End (`src/egraph.rs`).
+///
+/// Eliminates the classic compiler phase-ordering problem by simultaneously representing
+/// all algebraically equivalent forms (`a * 3 + 1`, `(a << 1) + a + 1`, `lea [a + a*2 + 1]`,
+/// `~a & b` vs `andn(a, b)`, `x * y + z` vs `fma(x, y, z)`) inside equivalence classes (`EClass`)
+/// and extracting the globally minimum-cost machine tree according to `CpuFeatures`!
+pub type EClassId = usize;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ENode {
+    Int(i64),
+    FloatBits(u64),
+    Bool(bool),
+    Var(usize),
+    Unary(UnaryOp, EClassId),
+    Bin(BinOp, EClassId, EClassId),
+    FloatBin(BinOp, EClassId, EClassId, bool),
+    Fma(EClassId, EClassId, EClassId),
+    AndNot(EClassId, EClassId),
+    Blsr(EClassId),
+    Blsi(EClassId),
+    Popcnt(EClassId),
+    Abs(EClassId),
+    Min(EClassId, EClassId),
+    Max(EClassId, EClassId),
+    Lea {
+        base: Option<EClassId>,
+        index: EClassId,
+        scale: u8,
+        disp: i32,
+    },
+    Opaque(usize), // Non-pure or complex subexpression preserved losslessly by index
+}
+
+#[derive(Debug, Clone)]
+struct EClass {
+    nodes: Vec<ENode>,
+}
+
+pub struct EGraph {
+    parents: Vec<EClassId>,
+    classes: Vec<EClass>,
+    memo: HashMap<ENode, EClassId>,
+    opaques: Vec<SirExpr>,
+}
+
+impl Default for EGraph {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EGraph {
+    pub fn new() -> Self {
+        Self {
+            parents: Vec::new(),
+            classes: Vec::new(),
+            memo: HashMap::new(),
+            opaques: Vec::new(),
+        }
+    }
+
+    pub fn find(&self, mut id: EClassId) -> EClassId {
+        while self.parents[id] != id {
+            id = self.parents[id];
+        }
+        id
+    }
+
+    fn canonicalize(&self, node: &ENode) -> ENode {
+        match node {
+            ENode::Unary(op, c) => ENode::Unary(*op, self.find(*c)),
+            ENode::Bin(op, a, b) => {
+                let (mut ca, mut cb) = (self.find(*a), self.find(*b));
+                if matches!(
+                    op,
+                    BinOp::Add | BinOp::Mul | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Eq | BinOp::Ne
+                ) && ca > cb
+                {
+                    std::mem::swap(&mut ca, &mut cb);
+                }
+                ENode::Bin(*op, ca, cb)
+            }
+            ENode::FloatBin(op, a, b, fm) => {
+                ENode::FloatBin(*op, self.find(*a), self.find(*b), *fm)
+            }
+            ENode::Fma(a, b, c) => ENode::Fma(self.find(*a), self.find(*b), self.find(*c)),
+            ENode::AndNot(a, b) => ENode::AndNot(self.find(*a), self.find(*b)),
+            ENode::Blsr(a) => ENode::Blsr(self.find(*a)),
+            ENode::Blsi(a) => ENode::Blsi(self.find(*a)),
+            ENode::Popcnt(a) => ENode::Popcnt(self.find(*a)),
+            ENode::Abs(a) => ENode::Abs(self.find(*a)),
+            ENode::Min(a, b) => {
+                let (mut ca, mut cb) = (self.find(*a), self.find(*b));
+                if ca > cb {
+                    std::mem::swap(&mut ca, &mut cb);
+                }
+                ENode::Min(ca, cb)
+            }
+            ENode::Max(a, b) => {
+                let (mut ca, mut cb) = (self.find(*a), self.find(*b));
+                if ca > cb {
+                    std::mem::swap(&mut ca, &mut cb);
+                }
+                ENode::Max(ca, cb)
+            }
+            ENode::Lea {
+                base,
+                index,
+                scale,
+                disp,
+            } => ENode::Lea {
+                base: base.map(|x| self.find(x)),
+                index: self.find(*index),
+                scale: *scale,
+                disp: *disp,
+            },
+            leaf => leaf.clone(),
+        }
+    }
+
+    pub fn add(&mut self, node: ENode) -> EClassId {
+        let canon = self.canonicalize(&node);
+        if let Some(&existing) = self.memo.get(&canon) {
+            return self.find(existing);
+        }
+        let id = self.classes.len();
+        self.parents.push(id);
+        self.classes.push(EClass {
+            nodes: vec![canon.clone()],
+        });
+        self.memo.insert(canon, id);
+        id
+    }
+
+    pub fn union(&mut self, a: EClassId, b: EClassId) -> bool {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra == rb {
+            return false;
+        }
+        self.parents[rb] = ra;
+        let b_nodes = std::mem::take(&mut self.classes[rb].nodes);
+        for n in b_nodes {
+            if !self.classes[ra].nodes.contains(&n) {
+                self.classes[ra].nodes.push(n);
+            }
+        }
+        true
+    }
+
+    pub fn rebuild(&mut self) {
+        let mut new_memo = HashMap::with_capacity(self.memo.len());
+        for cid in 0..self.classes.len() {
+            if self.find(cid) != cid {
+                continue;
+            }
+            let mut dedup = Vec::with_capacity(self.classes[cid].nodes.len());
+            for n in &self.classes[cid].nodes {
+                let cn = self.canonicalize(n);
+                new_memo.insert(cn.clone(), cid);
+                if !dedup.contains(&cn) {
+                    dedup.push(cn);
+                }
+            }
+            self.classes[cid].nodes = dedup;
+        }
+        self.memo = new_memo;
+    }
+
+    pub fn insert_sir(&mut self, expr: &SirExpr) -> EClassId {
+        match expr {
+            SirExpr::Int(v) => self.add(ENode::Int(*v)),
+            SirExpr::FloatBits(b) => self.add(ENode::FloatBits(*b)),
+            SirExpr::Bool(b) => self.add(ENode::Bool(*b)),
+            SirExpr::Var(s) => self.add(ENode::Var(*s)),
+            SirExpr::Unary { op, expr: inner } => {
+                let c = self.insert_sir(inner);
+                self.add(ENode::Unary(*op, c))
+            }
+            SirExpr::Binary { op, lhs, rhs, .. }
+                if !matches!(op, BinOp::And | BinOp::Or | BinOp::Div | BinOp::Rem | BinOp::SafeDiv) =>
+            {
+                let l = self.insert_sir(lhs);
+                let r = self.insert_sir(rhs);
+                self.add(ENode::Bin(*op, l, r))
+            }
+            SirExpr::FloatBin {
+                op,
+                lhs,
+                rhs,
+                fast_math,
+            } => {
+                let l = self.insert_sir(lhs);
+                let r = self.insert_sir(rhs);
+                self.add(ENode::FloatBin(*op, l, r, *fast_math))
+            }
+            SirExpr::Fma { a, b, c } => {
+                let ea = self.insert_sir(a);
+                let eb = self.insert_sir(b);
+                let ec = self.insert_sir(c);
+                self.add(ENode::Fma(ea, eb, ec))
+            }
+            SirExpr::AndNot(a, b) => {
+                let ea = self.insert_sir(a);
+                let eb = self.insert_sir(b);
+                self.add(ENode::AndNot(ea, eb))
+            }
+            SirExpr::Blsr(a) => {
+                let ea = self.insert_sir(a);
+                self.add(ENode::Blsr(ea))
+            }
+            SirExpr::Blsi(a) => {
+                let ea = self.insert_sir(a);
+                self.add(ENode::Blsi(ea))
+            }
+            SirExpr::Popcnt(a) => {
+                let ea = self.insert_sir(a);
+                self.add(ENode::Popcnt(ea))
+            }
+            SirExpr::Abs(a) => {
+                let ea = self.insert_sir(a);
+                self.add(ENode::Abs(ea))
+            }
+            SirExpr::Min(a, b) => {
+                let ea = self.insert_sir(a);
+                let eb = self.insert_sir(b);
+                self.add(ENode::Min(ea, eb))
+            }
+            SirExpr::Max(a, b) => {
+                let ea = self.insert_sir(a);
+                let eb = self.insert_sir(b);
+                self.add(ENode::Max(ea, eb))
+            }
+            SirExpr::Lea {
+                base,
+                index,
+                scale,
+                disp,
+            } => {
+                let eb = base.as_ref().map(|x| self.insert_sir(x));
+                let ei = self.insert_sir(index);
+                self.add(ENode::Lea {
+                    base: eb,
+                    index: ei,
+                    scale: *scale,
+                    disp: *disp,
+                })
+            }
+            other => {
+                let oid = self.opaques.len();
+                self.opaques.push(other.clone());
+                self.add(ENode::Opaque(oid))
+            }
+        }
+    }
+
+    fn const_int_in_class(&self, id: EClassId) -> Option<i64> {
+        let cid = self.find(id);
+        for n in &self.classes[cid].nodes {
+            if let ENode::Int(v) = n {
+                return Some(*v);
+            }
+        }
+        None
+    }
+
+    /// Runs bounded Equality Saturation (`max_iters` rounds) populating all equivalent
+    /// algebraic, BMI1/BMI2, 3-operand LEA, and FMA representations simultaneously!
+    pub fn saturate(&mut self, cpu: &CpuFeatures, max_iters: usize) -> usize {
+        let mut unions = 0usize;
+        for _ in 0..max_iters {
+            if self.classes.len() > 512 {
+                break;
+            }
+            let mut pending: Vec<(EClassId, ENode)> = Vec::new();
+
+            for cid in 0..self.classes.len() {
+                if self.find(cid) != cid {
+                    continue;
+                }
+                let snapshot = self.classes[cid].nodes.clone();
+                for node in &snapshot {
+                    match *node {
+                        // Constant folding + algebraic identities
+                        ENode::Bin(op, a, b) => {
+                            let ca = self.const_int_in_class(a);
+                            let cb = self.const_int_in_class(b);
+                            if let (Some(va), Some(vb)) = (ca, cb) {
+                                let folded = match op {
+                                    BinOp::Add => Some(ENode::Int(va.wrapping_add(vb))),
+                                    BinOp::Sub => Some(ENode::Int(va.wrapping_sub(vb))),
+                                    BinOp::Mul => Some(ENode::Int(va.wrapping_mul(vb))),
+                                    BinOp::BitAnd => Some(ENode::Int(va & vb)),
+                                    BinOp::BitOr => Some(ENode::Int(va | vb)),
+                                    BinOp::BitXor => Some(ENode::Int(va ^ vb)),
+                                    BinOp::Shl if (0..64).contains(&vb) => {
+                                        Some(ENode::Int(va.wrapping_shl(vb as u32)))
+                                    }
+                                    BinOp::Shr if (0..64).contains(&vb) => {
+                                        Some(ENode::Int(va.wrapping_shr(vb as u32)))
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(fnod) = folded {
+                                    pending.push((cid, fnod));
+                                    continue;
+                                }
+                            }
+
+                            let ra = self.find(a);
+                            let rb = self.find(b);
+
+                            match op {
+                                BinOp::Add => {
+                                    if cb == Some(0) {
+                                        self. copy_class_into(ra, cid, &mut pending);
+                                    }
+                                    if ca == Some(0) {
+                                        self.copy_class_into(rb, cid, &mut pending);
+                                    }
+                                    if ra == rb {
+                                        // x + x == x << 1 == lea [x*2]
+                                        let one = self.const_node_pending(1);
+                                        let _ = one;
+                                        pending.push((
+                                            cid,
+                                            ENode::Lea {
+                                                base: None,
+                                                index: ra,
+                                                scale: 2,
+                                                disp: 0,
+                                            },
+                                        ));
+                                    }
+                                    // `base + (idx * scale)` or `base + disp32` -> 3-operand LEA!
+                                    if let Some(d) = cb.and_then(|v| i32::try_from(v).ok()) {
+                                        for an in &self.classes[ra].nodes {
+                                            if let ENode::Lea {
+                                                base,
+                                                index,
+                                                scale,
+                                                disp,
+                                            } = *an
+                                            {
+                                                if let Some(nd) = disp.checked_add(d) {
+                                                    pending.push((
+                                                        cid,
+                                                        ENode::Lea {
+                                                            base,
+                                                            index,
+                                                            scale,
+                                                            disp: nd,
+                                                        },
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        pending.push((
+                                            cid,
+                                            ENode::Lea {
+                                                base: None,
+                                                index: ra,
+                                                scale: 1,
+                                                disp: d,
+                                            },
+                                        ));
+                                    }
+                                    // `x + (y * {2,4,8})` -> `lea [x + y*scale]`
+                                    for bn in &self.classes[rb].nodes {
+                                        if let ENode::Lea {
+                                            base: None,
+                                            index,
+                                            scale,
+                                            disp,
+                                        } = *bn
+                                        {
+                                            pending.push((
+                                                cid,
+                                                ENode::Lea {
+                                                    base: Some(ra),
+                                                    index,
+                                                    scale,
+                                                    disp,
+                                                },
+                                            ));
+                                        }
+                                    }
+                                    for an in &self.classes[ra].nodes {
+                                        if let ENode::Lea {
+                                            base: None,
+                                            index,
+                                            scale,
+                                            disp,
+                                        } = *an
+                                        {
+                                            pending.push((
+                                                cid,
+                                                ENode::Lea {
+                                                    base: Some(rb),
+                                                    index,
+                                                    scale,
+                                                    disp,
+                                                },
+                                            ));
+                                        }
+                                    }
+                                }
+                                BinOp::Sub => {
+                                    if cb == Some(0) {
+                                        self.copy_class_into(ra, cid, &mut pending);
+                                    }
+                                    if ra == rb {
+                                        pending.push((cid, ENode::Int(0)));
+                                    }
+                                    if let Some(d) = cb.and_then(|v| v.checked_neg()).and_then(|v| i32::try_from(v).ok()) {
+                                        pending.push((
+                                            cid,
+                                            ENode::Lea {
+                                                base: None,
+                                                index: ra,
+                                                scale: 1,
+                                                disp: d,
+                                            },
+                                        ));
+                                    }
+                                }
+                                BinOp::Mul => {
+                                    if cb == Some(0) || ca == Some(0) {
+                                        pending.push((cid, ENode::Int(0)));
+                                    }
+                                    if cb == Some(1) {
+                                        self.copy_class_into(ra, cid, &mut pending);
+                                    }
+                                    if ca == Some(1) {
+                                        self.copy_class_into(rb, cid, &mut pending);
+                                    }
+                                    // Strength reduction into LEA `{2, 3, 4, 5, 8, 9}`!
+                                    for (var_c, k_opt) in [(ra, cb), (rb, ca)] {
+                                        if let Some(k) = k_opt {
+                                            match k {
+                                                2 | 4 | 8 => pending.push((
+                                                    cid,
+                                                    ENode::Lea {
+                                                        base: None,
+                                                        index: var_c,
+                                                        scale: k as u8,
+                                                        disp: 0,
+                                                    },
+                                                )),
+                                                3 | 5 | 9 => pending.push((
+                                                    cid,
+                                                    ENode::Lea {
+                                                        base: Some(var_c),
+                                                        index: var_c,
+                                                        scale: (k - 1) as u8,
+                                                        disp: 0,
+                                                    },
+                                                )),
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                }
+                                BinOp::BitXor => {
+                                    if ra == rb {
+                                        pending.push((cid, ENode::Int(0)));
+                                    }
+                                    if cb == Some(0) {
+                                        self.copy_class_into(ra, cid, &mut pending);
+                                    }
+                                    // `(x ^ y) ^ y -> x`
+                                    for an in &self.classes[ra].nodes {
+                                        if let ENode::Bin(BinOp::BitXor, x, y) = *an {
+                                            if self.find(y) == rb {
+                                                self.copy_class_into(self.find(x), cid, &mut pending);
+                                            } else if self.find(x) == rb {
+                                                self.copy_class_into(self.find(y), cid, &mut pending);
+                                            }
+                                        }
+                                    }
+                                }
+                                BinOp::BitAnd => {
+                                    if ra == rb {
+                                        self.copy_class_into(ra, cid, &mut pending);
+                                    }
+                                    // BMI1 Synthesis inside the E-graph!
+                                    // `~x & y -> AndNot(x, y)`
+                                    for an in &self.classes[ra].nodes {
+                                        if let ENode::Unary(UnaryOp::BitNot, x) = *an {
+                                            pending.push((cid, ENode::AndNot(self.find(x), rb)));
+                                        }
+                                        if let ENode::Unary(UnaryOp::Neg, x) = *an {
+                                            if self.find(x) == rb {
+                                                pending.push((cid, ENode::Blsi(rb)));
+                                            }
+                                        }
+                                        if let ENode::Lea {
+                                            base: None,
+                                            index,
+                                            scale: 1,
+                                            disp: -1,
+                                        } = *an
+                                        {
+                                            if self.find(index) == rb {
+                                                pending.push((cid, ENode::Blsr(rb)));
+                                            }
+                                        }
+                                    }
+                                    for bn in &self.classes[rb].nodes {
+                                        if let ENode::Unary(UnaryOp::BitNot, x) = *bn {
+                                            pending.push((cid, ENode::AndNot(self.find(x), ra)));
+                                        }
+                                        if let ENode::Unary(UnaryOp::Neg, x) = *bn {
+                                            if self.find(x) == ra {
+                                                pending.push((cid, ENode::Blsi(ra)));
+                                            }
+                                        }
+                                        if let ENode::Lea {
+                                            base: None,
+                                            index,
+                                            scale: 1,
+                                            disp: -1,
+                                        } = *bn
+                                        {
+                                            if self.find(index) == ra {
+                                                pending.push((cid, ENode::Blsr(ra)));
+                                            }
+                                        }
+                                    }
+                                }
+                                BinOp::BitOr => {
+                                    if ra == rb {
+                                        self.copy_class_into(ra, cid, &mut pending);
+                                    }
+                                    // Absorption `(x & y) | AndNot(y, x) -> x`
+                                    for an in &self.classes[ra].nodes {
+                                        if let ENode::Bin(BinOp::BitAnd, x, y) = *an {
+                                            for bn in &self.classes[rb].nodes {
+                                                if let ENode::AndNot(ny, nx) = *bn {
+                                                    if self.find(nx) == self.find(x)
+                                                        && self.find(ny) == self.find(y)
+                                                    {
+                                                        self.copy_class_into(
+                                                            self.find(x),
+                                                            cid,
+                                                            &mut pending,
+                                                        );
+                                                    } else if self.find(nx) == self.find(y)
+                                                        && self.find(ny) == self.find(x)
+                                                    {
+                                                        self.copy_class_into(
+                                                            self.find(y),
+                                                            cid,
+                                                            &mut pending,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        // Hardware FMA Contraction (`a * b + c -> vfmadd213sd`) when `cpu.fma` or `fast_math`!
+                        ENode::FloatBin(BinOp::Add, lhs, rhs, fm) if cpu.fma || fm => {
+                            let rl = self.find(lhs);
+                            let rr = self.find(rhs);
+                            for ln in &self.classes[rl].nodes {
+                                if let ENode::FloatBin(BinOp::Mul, a, b, _) = *ln {
+                                    pending.push((cid, ENode::Fma(self.find(a), self.find(b), rr)));
+                                }
+                            }
+                            for rn in &self.classes[rr].nodes {
+                                if let ENode::FloatBin(BinOp::Mul, a, b, _) = *rn {
+                                    pending.push((cid, ENode::Fma(self.find(a), self.find(b), rl)));
+                                }
+                            }
+                        }
+                        ENode::Unary(UnaryOp::Neg, c) => {
+                            let rc = self.find(c);
+                            for cn in &self.classes[rc].nodes {
+                                if let ENode::Unary(UnaryOp::Neg, inner) = *cn {
+                                    self.copy_class_into(self.find(inner), cid, &mut pending);
+                                }
+                            }
+                        }
+                        ENode::Unary(UnaryOp::BitNot, c) => {
+                            let rc = self.find(c);
+                            for cn in &self.classes[rc].nodes {
+                                if let ENode::Unary(UnaryOp::BitNot, inner) = *cn {
+                                    self.copy_class_into(self.find(inner), cid, &mut pending);
+                                }
+                            }
+                        }
+                        ENode::Min(a, b) | ENode::Max(a, b) => {
+                            if self.find(a) == self.find(b) {
+                                self.copy_class_into(self.find(a), cid, &mut pending);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            if pending.is_empty() {
+                break;
+            }
+            let mut changed = false;
+            for (target_cid, new_node) in pending {
+                let nid = self.add(new_node);
+                if self.union(target_cid, nid) {
+                    unions += 1;
+                    changed = true;
+                }
+            }
+            self.rebuild();
+            if !changed {
+                break;
+            }
+        }
+        unions
+    }
+
+    fn const_node_pending(&self, v: i64) -> i64 {
+        v
+    }
+
+    fn copy_class_into(&self, src: EClassId, dst: EClassId, pending: &mut Vec<(EClassId, ENode)>) {
+        if src == dst {
+            return;
+        }
+        if let Some(first) = self.classes[src].nodes.first() {
+            pending.push((dst, first.clone()));
+        }
+    }
+
+    /// Bottom-up DP extraction of the globally minimum-cost `SirExpr` from `root` under `cpu`!
+    pub fn extract_best(&self, root: EClassId, cpu: &CpuFeatures) -> SirExpr {
+        let n_classes = self.classes.len();
+        let mut best_cost: Vec<u64> = vec![u64::MAX / 4; n_classes];
+        let mut best_node: Vec<Option<ENode>> = vec![None; n_classes];
+
+        for _ in 0..8 {
+            let mut changed = false;
+            for cid in 0..n_classes {
+                if self.find(cid) != cid {
+                    continue;
+                }
+                for node in &self.classes[cid].nodes {
+                    let c = self.node_cost(node, &best_cost, cpu);
+                    if c < best_cost[cid] {
+                        best_cost[cid] = c;
+                        best_node[cid] = Some(node.clone());
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        self.materialize(self.find(root), &best_node, 0)
+    }
+
+    fn node_cost(&self, node: &ENode, costs: &[u64], cpu: &CpuFeatures) -> u64 {
+        let get = |id: EClassId| costs[self.find(id)];
+        match *node {
+            ENode::Int(_) | ENode::Bool(_) | ENode::FloatBits(_) => 2,
+            ENode::Var(_) => 3,
+            ENode::Lea { base, index, .. } => {
+                12 + base.map_or(0, get).saturating_add(get(index))
+            }
+            ENode::AndNot(a, b) => {
+                let op = if cpu.bmi1 { 11 } else { 22 };
+                op + get(a).saturating_add(get(b))
+            }
+            ENode::Blsr(a) | ENode::Blsi(a) => {
+                let op = if cpu.bmi1 { 11 } else { 22 };
+                op + get(a)
+            }
+            ENode::Fma(a, b, c) => {
+                let op = if cpu.fma { 32 } else { 95 };
+                op + get(a).saturating_add(get(b)).saturating_add(get(c))
+            }
+            ENode::Popcnt(a) => (if cpu.popcnt { 25 } else { 90 }) + get(a),
+            ENode::Abs(a) => 18 + get(a),
+            ENode::Min(a, b) | ENode::Max(a, b) => 18 + get(a).saturating_add(get(b)),
+            ENode::Unary(_, a) => 12 + get(a),
+            ENode::Bin(op, a, b) => {
+                let self_c = match op {
+                    BinOp::Add | BinOp::Sub | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => 14,
+                    BinOp::Shl | BinOp::Shr => if cpu.bmi2 { 13 } else { 18 },
+                    BinOp::Mul => 34,
+                    _ => 18,
+                };
+                self_c + get(a).saturating_add(get(b))
+            }
+            ENode::FloatBin(op, a, b, _) => {
+                let self_c = match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul => 38,
+                    BinOp::Div => 120,
+                    _ => 30,
+                };
+                self_c + get(a).saturating_add(get(b))
+            }
+            ENode::Opaque(_) => 25,
+        }
+    }
+
+    fn materialize(&self, cid: EClassId, best: &[Option<ENode>], depth: usize) -> SirExpr {
+        if depth > 24 {
+            return SirExpr::Int(0);
+        }
+        let node = best[cid]
+            .as_ref()
+            .or_else(|| self.classes[cid].nodes.first())
+            .expect("non-empty eclass");
+        match node {
+            ENode::Int(v) => SirExpr::Int(*v),
+            ENode::FloatBits(b) => SirExpr::FloatBits(*b),
+            ENode::Bool(b) => SirExpr::Bool(*b),
+            ENode::Var(s) => SirExpr::Var(*s),
+            ENode::Unary(op, a) => SirExpr::Unary {
+                op: *op,
+                expr: Box::new(self.materialize(self.find(*a), best, depth + 1)),
+            },
+            ENode::Bin(op, a, b) => SirExpr::Binary {
+                op: *op,
+                lhs: Box::new(self.materialize(self.find(*a), best, depth + 1)),
+                rhs: Box::new(self.materialize(self.find(*b), best, depth + 1)),
+                lhs_iv: Interval::full_i64(),
+                rhs_iv: Interval::full_i64(),
+            },
+            ENode::FloatBin(op, a, b, fm) => SirExpr::FloatBin {
+                op: *op,
+                lhs: Box::new(self.materialize(self.find(*a), best, depth + 1)),
+                rhs: Box::new(self.materialize(self.find(*b), best, depth + 1)),
+                fast_math: *fm,
+            },
+            ENode::Fma(a, b, c) => SirExpr::Fma {
+                a: Box::new(self.materialize(self.find(*a), best, depth + 1)),
+                b: Box::new(self.materialize(self.find(*b), best, depth + 1)),
+                c: Box::new(self.materialize(self.find(*c), best, depth + 1)),
+            },
+            ENode::AndNot(a, b) => SirExpr::AndNot(
+                Box::new(self.materialize(self.find(*a), best, depth + 1)),
+                Box::new(self.materialize(self.find(*b), best, depth + 1)),
+            ),
+            ENode::Blsr(a) => {
+                SirExpr::Blsr(Box::new(self.materialize(self.find(*a), best, depth + 1)))
+            }
+            ENode::Blsi(a) => {
+                SirExpr::Blsi(Box::new(self.materialize(self.find(*a), best, depth + 1)))
+            }
+            ENode::Popcnt(a) => {
+                SirExpr::Popcnt(Box::new(self.materialize(self.find(*a), best, depth + 1)))
+            }
+            ENode::Abs(a) => {
+                SirExpr::Abs(Box::new(self.materialize(self.find(*a), best, depth + 1)))
+            }
+            ENode::Min(a, b) => SirExpr::Min(
+                Box::new(self.materialize(self.find(*a), best, depth + 1)),
+                Box::new(self.materialize(self.find(*b), best, depth + 1)),
+            ),
+            ENode::Max(a, b) => SirExpr::Max(
+                Box::new(self.materialize(self.find(*a), best, depth + 1)),
+                Box::new(self.materialize(self.find(*b), best, depth + 1)),
+            ),
+            ENode::Lea {
+                base,
+                index,
+                scale,
+                disp,
+            } => SirExpr::Lea {
+                base: base.map(|x| Box::new(self.materialize(self.find(x), best, depth + 1))),
+                index: Box::new(self.materialize(self.find(*index), best, depth + 1)),
+                scale: *scale,
+                disp: *disp,
+            },
+            ENode::Opaque(oid) => self.opaques[*oid].clone(),
+        }
+    }
+}
+
+/// Runs E-graph equality saturation + machine-cost extraction across an entire `SirFunc`.
+pub fn saturate_function_egraph(
+    func: &mut SirFunc,
+    cpu: &CpuFeatures,
+    report: &mut SuperoptReport,
+) {
+    fn opt_expr(e: &mut SirExpr, cpu: &CpuFeatures, report: &mut SuperoptReport) {
+        // Optimize nested expressions inside opaque constructs first
+        match e {
+            SirExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                opt_expr(cond, cpu, report);
+                opt_expr(then_val, cpu, report);
+                opt_expr(else_val, cpu, report);
+                return;
+            }
+            SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
+                for a in args {
+                    opt_expr(a, cpu, report);
+                }
+                return;
+            }
+            _ => {}
+        }
+        let mut eg = EGraph::new();
+        let root = eg.insert_sir(e);
+        let u = eg.saturate(cpu, 4);
+        if u > 0 {
+            let candidate = eg.extract_best(root, cpu);
+            if matches!(candidate, SirExpr::Fma { .. }) && !matches!(e, SirExpr::Fma { .. }) {
+                report.fma_contractions += 1;
+            }
+            report.egraph_saturations += u;
+            *e = candidate;
+        }
+    }
+
+    fn opt_stmts(stmts: &mut [SirStmt], cpu: &CpuFeatures, report: &mut SuperoptReport) {
+        for s in stmts {
+            match s {
+                SirStmt::Let { init, .. } | SirStmt::Assign { val: init, .. } => {
+                    opt_expr(init, cpu, report);
+                }
+                SirStmt::IndexAssign { idx, val, .. } => {
+                    opt_expr(idx, cpu, report);
+                    opt_expr(val, cpu, report);
+                }
+                SirStmt::FieldAssign { val, .. } | SirStmt::Expr(val) => {
+                    opt_expr(val, cpu, report);
+                }
+                SirStmt::Return(Some(v)) => opt_expr(v, cpu, report),
+                SirStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    opt_expr(cond, cpu, report);
+                    opt_stmts(then_body, cpu, report);
+                    opt_stmts(else_body, cpu, report);
+                }
+                SirStmt::While { cond, body } => {
+                    opt_expr(cond, cpu, report);
+                    opt_stmts(body, cpu, report);
+                }
+                SirStmt::ForRange {
+                    start, end, body, ..
+                } => {
+                    opt_expr(start, cpu, report);
+                    opt_expr(end, cpu, report);
+                    opt_stmts(body, cpu, report);
+                }
+                SirStmt::Switch {
+                    scrut,
+                    cases,
+                    default_body,
+                } => {
+                    opt_expr(scrut, cpu, report);
+                    for (_, cb) in cases {
+                        opt_stmts(cb, cpu, report);
+                    }
+                    opt_stmts(default_body, cpu, report);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    opt_stmts(&mut func.body, cpu, report);
+}

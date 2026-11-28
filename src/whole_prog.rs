@@ -1,0 +1,976 @@
+use std::collections::{HashMap, HashSet};
+
+use crate::ast::{CompiledProgram, LocalSlot, SirExpr, SirFunc, SirStmt, SuperoptReport};
+
+/// Whole-Program Optimizer (`src/whole_prog.rs`, Items #3 & #14):
+/// 1. **Whole-Program Reachability & Dead Function Elimination**: prunes unreachable functions from `main`.
+/// 2. **Identical Code Folding (ICF)**: merges α-equivalent pure functions into a single symbol, saving L1i footprint!
+/// 3. **Self Tail-Call Optimization (`TailCallSelf`)**: lowers tail-recursive `return f(...)` (including inside `if`/`else`/`switch`)
+///    into zero-stack `SirStmt::TailCallSelf { args }`, turning recursion into a tight register loop!
+/// 4. **Call-Graph Cost-Guided Inlining**: inlines small/hot non-recursive functions directly into call sites,
+///    exposing cross-function constants, SROA structs, and loop bodies to GVN, E-Graph, and Auto-Vectorization!
+pub fn run_whole_program_opt(prog: &mut CompiledProgram, report: &mut SuperoptReport) {
+    // 1. Self Tail-Call Optimization (`TailCallSelf`) on every function before inlining!
+    for func in &mut prog.funcs {
+        let name = func.name.clone();
+        let body = std::mem::take(&mut func.body);
+        let (new_body, count) = rewrite_self_tail_calls(body, &name);
+        func.body = new_body;
+        if count > 0 {
+            report.tail_calls_optimized += count;
+            report.estimated_cycles_saved += (count as u64) * 32;
+            report.notes.push(format!(
+                "Tail-Call Optimization: converted {count} tail-recursive call(s) in `{name}` to O(1)-stack loop jumps"
+            ));
+        }
+    }
+
+    // 2. Identical Code Folding (ICF) for non-`main` functions with identical signature & SIR AST
+    run_identical_code_folding(prog, report);
+
+    // 3. Cost-Guided Call-Graph Inliner (single-return pure/small callees -> inline expression/block)
+    run_callgraph_inliner(prog, report);
+
+    // 4. Dead Function Elimination (prune functions unreachable from `main` in multi-fn programs)
+    if prog.funcs.len() >= 3 {
+        let reachable = compute_reachable_funcs(&prog.funcs, "main");
+        let before = prog.funcs.len();
+        prog.funcs
+            .retain(|f| f.name == "main" || reachable.contains(&f.name));
+        let pruned = before.saturating_sub(prog.funcs.len());
+        if pruned > 0 {
+            report.dead_funcs_pruned += pruned;
+        }
+    }
+}
+
+fn rewrite_self_tail_calls(stmts: Vec<SirStmt>, fname: &str) -> (Vec<SirStmt>, usize) {
+    let mut total = 0;
+    let mut out = Vec::with_capacity(stmts.len());
+    for stmt in stmts {
+        match stmt {
+            SirStmt::Return(Some(SirExpr::Call { func_name, args })) if func_name == fname => {
+                total += 1;
+                out.push(SirStmt::TailCallSelf { args });
+            }
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let (tb, c1) = rewrite_self_tail_calls(then_body, fname);
+                let (eb, c2) = rewrite_self_tail_calls(else_body, fname);
+                total += c1 + c2;
+                out.push(SirStmt::If {
+                    cond,
+                    then_body: tb,
+                    else_body: eb,
+                });
+            }
+            SirStmt::Switch {
+                scrut,
+                cases,
+                default_body,
+            } => {
+                let mut new_cases = Vec::with_capacity(cases.len());
+                for (vals, cb) in cases {
+                    let (ncb, cc) = rewrite_self_tail_calls(cb, fname);
+                    total += cc;
+                    new_cases.push((vals, ncb));
+                }
+                let (ndb, dc) = rewrite_self_tail_calls(default_body, fname);
+                total += dc;
+                out.push(SirStmt::Switch {
+                    scrut,
+                    cases: new_cases,
+                    default_body: ndb,
+                });
+            }
+            other => out.push(other),
+        }
+    }
+    (out, total)
+}
+
+fn run_identical_code_folding(prog: &mut CompiledProgram, report: &mut SuperoptReport) {
+    let mut canonical_by_sig: HashMap<String, String> = HashMap::new();
+    let mut redirect: HashMap<String, String> = HashMap::new();
+
+    for f in &prog.funcs {
+        if f.name == "main" {
+            continue;
+        }
+        // Only fold functions that don't self-call by name (already TCO'd or non-recursive)
+        if stmts_call_func(&f.body, &f.name) {
+            continue;
+        }
+        let param_tys: Vec<_> = f.params.iter().map(|(_, ty, s)| (ty, s)).collect();
+        let fingerprint = format!("{:?}->{:?}:{:?}", param_tys, f.ret_ty, f.body);
+        if let Some(canon) = canonical_by_sig.get(&fingerprint) {
+            redirect.insert(f.name.clone(), canon.clone());
+        } else {
+            canonical_by_sig.insert(fingerprint, f.name.clone());
+        }
+    }
+
+    if redirect.is_empty() {
+        return;
+    }
+
+    for f in &mut prog.funcs {
+        rewrite_call_targets(&mut f.body, &redirect);
+    }
+    report.icf_merged_funcs += redirect.len();
+    report.notes.push(format!(
+        "Identical Code Folding (ICF): deduplicated {} structurally identical function(s)",
+        redirect.len()
+    ));
+}
+
+fn run_callgraph_inliner(prog: &mut CompiledProgram, report: &mut SuperoptReport) {
+    // Identify inlineable expression-bodied or short pure single-return functions:
+    // Case A: `fn foo(p0, p1, ...) -> T { return <expr>; }` (zero local allocations beyond params!)
+    let mut expr_callees: HashMap<String, (Vec<usize>, SirExpr)> = HashMap::new();
+    // Case B: `fn foo(p0, ...) -> T { let ...; ...; return <expr>; }` (up to 6 simple `Let` bindings + `Return`)
+    let mut block_callees: HashMap<String, (Vec<(usize, LocalSlot)>, Vec<(usize, SirExpr)>, SirExpr)> =
+        HashMap::new();
+
+    for f in &prog.funcs {
+        if f.name == "main" || stmts_call_func(&f.body, &f.name) || has_tail_self(&f.body) {
+            continue;
+        }
+        // Skip functions taking array/struct parameters so stack layout aliasing stays simple
+        if f.params.iter().any(|(_, ty, _)| ty.qword_size(&[]) > 1) {
+            continue;
+        }
+        let param_slots: Vec<usize> = f.params.iter().map(|(_, _, s)| *s).collect();
+
+        if f.body.len() == 1 {
+            if let SirStmt::Return(Some(ref ret_e)) = f.body[0] {
+                if expr_cost_nodes(ret_e) <= 24 {
+                    expr_callees.insert(f.name.clone(), (param_slots, ret_e.clone()));
+                    continue;
+                }
+            }
+        }
+
+        if (2..=5).contains(&f.body.len()) {
+            let mut lets = Vec::new();
+            let mut ok = true;
+            for st in &f.body[..f.body.len() - 1] {
+                if let SirStmt::Let { slot, init } = st {
+                    if f.locals[*slot].qword_count == 1 && expr_cost_nodes(init) <= 16 {
+                        lets.push((*slot, init.clone()));
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                if let Some(SirStmt::Return(Some(ret_e))) = f.body.last() {
+                    if expr_cost_nodes(ret_e) <= 18 {
+                        let local_defs: Vec<(usize, LocalSlot)> = f
+                            .locals
+                            .iter()
+                            .enumerate()
+                            .map(|(i, l)| (i, l.clone()))
+                            .collect();
+                        block_callees.insert(
+                            f.name.clone(),
+                            (local_defs, lets, ret_e.clone()),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if expr_callees.is_empty() && block_callees.is_empty() {
+        return;
+    }
+
+    // Map `func_name -> param_slots` for block callees too
+    let func_param_slots: HashMap<String, Vec<usize>> = prog
+        .funcs
+        .iter()
+        .map(|f| {
+            (
+                f.name.clone(),
+                f.params.iter().map(|(_, _, s)| *s).collect(),
+            )
+        })
+        .collect();
+
+    for f in &mut prog.funcs {
+        let fname = f.name.clone();
+        let body = std::mem::take(&mut f.body);
+        let mut inlined_here = 0usize;
+        f.body = inline_in_stmts(
+            body,
+            &fname,
+            &mut f.locals,
+            &expr_callees,
+            &block_callees,
+            &func_param_slots,
+            &mut inlined_here,
+        );
+        if inlined_here > 0 {
+            report.whole_prog_inlined += inlined_here;
+            report.estimated_cycles_saved += (inlined_here as u64) * 18;
+        }
+    }
+}
+
+fn inline_in_stmts(
+    stmts: Vec<SirStmt>,
+    caller_name: &str,
+    caller_locals: &mut Vec<LocalSlot>,
+    expr_callees: &HashMap<String, (Vec<usize>, SirExpr)>,
+    block_callees: &HashMap<String, (Vec<(usize, LocalSlot)>, Vec<(usize, SirExpr)>, SirExpr)>,
+    func_param_slots: &HashMap<String, Vec<usize>>,
+    count: &mut usize,
+) -> Vec<SirStmt> {
+    let mut out = Vec::with_capacity(stmts.len());
+    for stmt in stmts {
+        let mut prelude: Vec<SirStmt> = Vec::new();
+        match stmt {
+            SirStmt::Let { slot, init } => {
+                let new_init = inline_in_expr(
+                    init,
+                    caller_name,
+                    caller_locals,
+                    expr_callees,
+                    block_callees,
+                    func_param_slots,
+                    &mut prelude,
+                    count,
+                );
+                out.extend(prelude);
+                out.push(SirStmt::Let {
+                    slot,
+                    init: new_init,
+                });
+            }
+            SirStmt::Assign { slot, val } => {
+                let new_val = inline_in_expr(
+                    val,
+                    caller_name,
+                    caller_locals,
+                    expr_callees,
+                    block_callees,
+                    func_param_slots,
+                    &mut prelude,
+                    count,
+                );
+                out.extend(prelude);
+                out.push(SirStmt::Assign { slot, val: new_val });
+            }
+            SirStmt::IndexAssign {
+                base_slot,
+                idx,
+                val,
+            } => {
+                let nidx = inline_in_expr(
+                    idx,
+                    caller_name,
+                    caller_locals,
+                    expr_callees,
+                    block_callees,
+                    func_param_slots,
+                    &mut prelude,
+                    count,
+                );
+                let nval = inline_in_expr(
+                    val,
+                    caller_name,
+                    caller_locals,
+                    expr_callees,
+                    block_callees,
+                    func_param_slots,
+                    &mut prelude,
+                    count,
+                );
+                out.extend(prelude);
+                out.push(SirStmt::IndexAssign {
+                    base_slot,
+                    idx: nidx,
+                    val: nval,
+                });
+            }
+            SirStmt::Return(Some(e)) => {
+                let ne = inline_in_expr(
+                    e,
+                    caller_name,
+                    caller_locals,
+                    expr_callees,
+                    block_callees,
+                    func_param_slots,
+                    &mut prelude,
+                    count,
+                );
+                out.extend(prelude);
+                out.push(SirStmt::Return(Some(ne)));
+            }
+            SirStmt::Expr(e) => {
+                let ne = inline_in_expr(
+                    e,
+                    caller_name,
+                    caller_locals,
+                    expr_callees,
+                    block_callees,
+                    func_param_slots,
+                    &mut prelude,
+                    count,
+                );
+                out.extend(prelude);
+                out.push(SirStmt::Expr(ne));
+            }
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let nc = inline_in_expr(
+                    cond,
+                    caller_name,
+                    caller_locals,
+                    expr_callees,
+                    block_callees,
+                    func_param_slots,
+                    &mut prelude,
+                    count,
+                );
+                out.extend(prelude);
+                out.push(SirStmt::If {
+                    cond: nc,
+                    then_body: inline_in_stmts(
+                        then_body,
+                        caller_name,
+                        caller_locals,
+                        expr_callees,
+                        block_callees,
+                        func_param_slots,
+                        count,
+                    ),
+                    else_body: inline_in_stmts(
+                        else_body,
+                        caller_name,
+                        caller_locals,
+                        expr_callees,
+                        block_callees,
+                        func_param_slots,
+                        count,
+                    ),
+                });
+            }
+            SirStmt::ForRange {
+                iter_slot,
+                start,
+                end,
+                body,
+            } => {
+                out.push(SirStmt::ForRange {
+                    iter_slot,
+                    start,
+                    end,
+                    body: inline_in_stmts(
+                        body,
+                        caller_name,
+                        caller_locals,
+                        expr_callees,
+                        block_callees,
+                        func_param_slots,
+                        count,
+                    ),
+                });
+            }
+            SirStmt::While { cond, body } => {
+                out.push(SirStmt::While {
+                    cond,
+                    body: inline_in_stmts(
+                        body,
+                        caller_name,
+                        caller_locals,
+                        expr_callees,
+                        block_callees,
+                        func_param_slots,
+                        count,
+                    ),
+                });
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inline_in_expr(
+    expr: SirExpr,
+    caller_name: &str,
+    caller_locals: &mut Vec<LocalSlot>,
+    expr_callees: &HashMap<String, (Vec<usize>, SirExpr)>,
+    block_callees: &HashMap<String, (Vec<(usize, LocalSlot)>, Vec<(usize, SirExpr)>, SirExpr)>,
+    func_param_slots: &HashMap<String, Vec<usize>>,
+    prelude: &mut Vec<SirStmt>,
+    count: &mut usize,
+) -> SirExpr {
+    match expr {
+        SirExpr::Call { func_name, args } if func_name != caller_name => {
+            let args: Vec<SirExpr> = args
+                .into_iter()
+                .map(|a| {
+                    inline_in_expr(
+                        a,
+                        caller_name,
+                        caller_locals,
+                        expr_callees,
+                        block_callees,
+                        func_param_slots,
+                        prelude,
+                        count,
+                    )
+                })
+                .collect();
+
+            if let Some((pslots, body_e)) = expr_callees.get(&func_name) {
+                if pslots.len() == args.len() {
+                    // Bind non-trivial arguments to fresh caller temporaries so each arg evaluates once!
+                    let mut subst: HashMap<usize, SirExpr> = HashMap::new();
+                    for (&ps, arg_e) in pslots.iter().zip(args.into_iter()) {
+                        if matches!(arg_e, SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::FloatBits(_) | SirExpr::Var(_))
+                        {
+                            subst.insert(ps, arg_e);
+                        } else {
+                            let tmp = caller_locals.len();
+                            caller_locals.push(LocalSlot {
+                                name: format!("__inl_arg_{tmp}"),
+                                ty: crate::ast::Type::int(),
+                                qword_count: 1,
+                            });
+                            prelude.push(SirStmt::Let {
+                                slot: tmp,
+                                init: arg_e,
+                            });
+                            subst.insert(ps, SirExpr::Var(tmp));
+                        }
+                    }
+                    *count += 1;
+                    return subst_slots_expr(body_e.clone(), &subst);
+                }
+            }
+
+            if let Some((callee_locals, lets, ret_e)) = block_callees.get(&func_name) {
+                if let Some(pslots) = func_param_slots.get(&func_name) {
+                    if pslots.len() == args.len() {
+                        let mut slot_map: HashMap<usize, SirExpr> = HashMap::new();
+                        for (&ps, arg_e) in pslots.iter().zip(args.into_iter()) {
+                            let tmp = caller_locals.len();
+                            let ty = callee_locals
+                                .get(ps)
+                                .map(|(_, l)| l.ty.clone())
+                                .unwrap_or_else(crate::ast::Type::int);
+                            caller_locals.push(LocalSlot {
+                                name: format!("__inl_p_{tmp}"),
+                                ty,
+                                qword_count: 1,
+                            });
+                            prelude.push(SirStmt::Let {
+                                slot: tmp,
+                                init: arg_e,
+                            });
+                            slot_map.insert(ps, SirExpr::Var(tmp));
+                        }
+                        for (old_slot, init_e) in lets {
+                            let mapped_init = subst_slots_expr(init_e.clone(), &slot_map);
+                            let new_slot = caller_locals.len();
+                            let ty = callee_locals
+                                .get(*old_slot)
+                                .map(|(_, l)| l.ty.clone())
+                                .unwrap_or_else(crate::ast::Type::int);
+                            caller_locals.push(LocalSlot {
+                                name: format!("__inl_l_{new_slot}"),
+                                ty,
+                                qword_count: 1,
+                            });
+                            prelude.push(SirStmt::Let {
+                                slot: new_slot,
+                                init: mapped_init,
+                            });
+                            slot_map.insert(*old_slot, SirExpr::Var(new_slot));
+                        }
+                        *count += 1;
+                        return subst_slots_expr(ret_e.clone(), &slot_map);
+                    }
+                }
+            }
+
+            SirExpr::Call { func_name, args }
+        }
+        SirExpr::Binary {
+            op,
+            lhs,
+            rhs,
+            lhs_iv,
+            rhs_iv,
+        } => {
+            if matches!(op, crate::ast::BinOp::And | crate::ast::BinOp::Or) {
+                // Preserve short-circuit semantics: don't hoist side-effecting block preludes out of RHS!
+                return SirExpr::Binary {
+                    op,
+                    lhs,
+                    rhs,
+                    lhs_iv,
+                    rhs_iv,
+                };
+            }
+            let nl = inline_in_expr(
+                *lhs,
+                caller_name,
+                caller_locals,
+                expr_callees,
+                block_callees,
+                func_param_slots,
+                prelude,
+                count,
+            );
+            let nr = inline_in_expr(
+                *rhs,
+                caller_name,
+                caller_locals,
+                expr_callees,
+                block_callees,
+                func_param_slots,
+                prelude,
+                count,
+            );
+            SirExpr::Binary {
+                op,
+                lhs: Box::new(nl),
+                rhs: Box::new(nr),
+                lhs_iv,
+                rhs_iv,
+            }
+        }
+        SirExpr::FloatBin {
+            op,
+            lhs,
+            rhs,
+            fast_math,
+        } => {
+            let nl = inline_in_expr(
+                *lhs,
+                caller_name,
+                caller_locals,
+                expr_callees,
+                block_callees,
+                func_param_slots,
+                prelude,
+                count,
+            );
+            let nr = inline_in_expr(
+                *rhs,
+                caller_name,
+                caller_locals,
+                expr_callees,
+                block_callees,
+                func_param_slots,
+                prelude,
+                count,
+            );
+            SirExpr::FloatBin {
+                op,
+                lhs: Box::new(nl),
+                rhs: Box::new(nr),
+                fast_math,
+            }
+        }
+        SirExpr::Unary { op, expr: a } => SirExpr::Unary {
+            op,
+            expr: Box::new(inline_in_expr(
+                *a,
+                caller_name,
+                caller_locals,
+                expr_callees,
+                block_callees,
+                func_param_slots,
+                prelude,
+                count,
+            )),
+        },
+        SirExpr::StdCall { func, args } => SirExpr::StdCall {
+            func,
+            args: args
+                .into_iter()
+                .map(|a| {
+                    inline_in_expr(
+                        a,
+                        caller_name,
+                        caller_locals,
+                        expr_callees,
+                        block_callees,
+                        func_param_slots,
+                        prelude,
+                        count,
+                    )
+                })
+                .collect(),
+        },
+        other => other,
+    }
+}
+
+fn subst_slots_expr(expr: SirExpr, map: &HashMap<usize, SirExpr>) -> SirExpr {
+    match expr {
+        SirExpr::Var(s) => map.get(&s).cloned().unwrap_or(SirExpr::Var(s)),
+        SirExpr::Unary { op, expr: a } => SirExpr::Unary {
+            op,
+            expr: Box::new(subst_slots_expr(*a, map)),
+        },
+        SirExpr::Binary {
+            op,
+            lhs,
+            rhs,
+            lhs_iv,
+            rhs_iv,
+        } => SirExpr::Binary {
+            op,
+            lhs: Box::new(subst_slots_expr(*lhs, map)),
+            rhs: Box::new(subst_slots_expr(*rhs, map)),
+            lhs_iv,
+            rhs_iv,
+        },
+        SirExpr::FloatBin {
+            op,
+            lhs,
+            rhs,
+            fast_math,
+        } => SirExpr::FloatBin {
+            op,
+            lhs: Box::new(subst_slots_expr(*lhs, map)),
+            rhs: Box::new(subst_slots_expr(*rhs, map)),
+            fast_math,
+        },
+        SirExpr::Fma { a, b, c } => SirExpr::Fma {
+            a: Box::new(subst_slots_expr(*a, map)),
+            b: Box::new(subst_slots_expr(*b, map)),
+            c: Box::new(subst_slots_expr(*c, map)),
+        },
+        SirExpr::AndNot(a, b) => SirExpr::AndNot(
+            Box::new(subst_slots_expr(*a, map)),
+            Box::new(subst_slots_expr(*b, map)),
+        ),
+        SirExpr::Blsr(a) => SirExpr::Blsr(Box::new(subst_slots_expr(*a, map))),
+        SirExpr::Blsi(a) => SirExpr::Blsi(Box::new(subst_slots_expr(*a, map))),
+        SirExpr::Popcnt(a) => SirExpr::Popcnt(Box::new(subst_slots_expr(*a, map))),
+        SirExpr::Tzcnt(a) => SirExpr::Tzcnt(Box::new(subst_slots_expr(*a, map))),
+        SirExpr::Lzcnt(a) => SirExpr::Lzcnt(Box::new(subst_slots_expr(*a, map))),
+        SirExpr::Bswap(a) => SirExpr::Bswap(Box::new(subst_slots_expr(*a, map))),
+        SirExpr::Abs(a) => SirExpr::Abs(Box::new(subst_slots_expr(*a, map))),
+        SirExpr::Min(a, b) => SirExpr::Min(
+            Box::new(subst_slots_expr(*a, map)),
+            Box::new(subst_slots_expr(*b, map)),
+        ),
+        SirExpr::Max(a, b) => SirExpr::Max(
+            Box::new(subst_slots_expr(*a, map)),
+            Box::new(subst_slots_expr(*b, map)),
+        ),
+        SirExpr::Clamp(a, b, c) => SirExpr::Clamp(
+            Box::new(subst_slots_expr(*a, map)),
+            Box::new(subst_slots_expr(*b, map)),
+            Box::new(subst_slots_expr(*c, map)),
+        ),
+        SirExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => SirExpr::Select {
+            cond: Box::new(subst_slots_expr(*cond, map)),
+            then_val: Box::new(subst_slots_expr(*then_val, map)),
+            else_val: Box::new(subst_slots_expr(*else_val, map)),
+        },
+        SirExpr::Lea {
+            base,
+            index,
+            scale,
+            disp,
+        } => SirExpr::Lea {
+            base: base.map(|b| Box::new(subst_slots_expr(*b, map))),
+            index: Box::new(subst_slots_expr(*index, map)),
+            scale,
+            disp,
+        },
+        SirExpr::Call { func_name, args } => SirExpr::Call {
+            func_name,
+            args: args.into_iter().map(|a| subst_slots_expr(a, map)).collect(),
+        },
+        SirExpr::StdCall { func, args } => SirExpr::StdCall {
+            func,
+            args: args.into_iter().map(|a| subst_slots_expr(a, map)).collect(),
+        },
+        other => other,
+    }
+}
+
+fn expr_cost_nodes(e: &SirExpr) -> usize {
+    match e {
+        SirExpr::Int(_) | SirExpr::FloatBits(_) | SirExpr::Bool(_) | SirExpr::Var(_) => 1,
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a) => 1 + expr_cost_nodes(a),
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => 1 + expr_cost_nodes(lhs) + expr_cost_nodes(rhs),
+        SirExpr::Fma { a, b, c }
+        | SirExpr::Clamp(a, b, c)
+        | SirExpr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        } => 1 + expr_cost_nodes(a) + expr_cost_nodes(b) + expr_cost_nodes(c),
+        SirExpr::Lea { base, index, .. } => {
+            1 + base.as_ref().map_or(0, |b| expr_cost_nodes(b)) + expr_cost_nodes(index)
+        }
+        _ => 100, // Don't inline complex arrays/syscalls/par_for expressions blindly
+    }
+}
+
+fn has_tail_self(stmts: &[SirStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        SirStmt::TailCallSelf { .. } => true,
+        SirStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => has_tail_self(then_body) || has_tail_self(else_body),
+        _ => false,
+    })
+}
+
+fn stmts_call_func(stmts: &[SirStmt], target: &str) -> bool {
+    let mut set = HashSet::new();
+    collect_callees_stmts(stmts, &mut set);
+    set.contains(target)
+}
+
+fn compute_reachable_funcs(funcs: &[SirFunc], root: &str) -> HashSet<String> {
+    let map: HashMap<&str, &SirFunc> = funcs.iter().map(|f| (f.name.as_str(), f)).collect();
+    let mut visited = HashSet::new();
+    let mut stack = vec![root.to_string()];
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur.clone()) {
+            continue;
+        }
+        if let Some(f) = map.get(cur.as_str()) {
+            let mut callees = HashSet::new();
+            collect_callees_stmts(&f.body, &mut callees);
+            for c in callees {
+                if !visited.contains(&c) {
+                    stack.push(c);
+                }
+            }
+        }
+    }
+    visited
+}
+
+fn collect_callees_expr(e: &SirExpr, out: &mut HashSet<String>) {
+    match e {
+        SirExpr::Call { func_name, args } => {
+            out.insert(func_name.clone());
+            for a in args {
+                collect_callees_expr(a, out);
+            }
+        }
+        SirExpr::StdCall { args, .. } => {
+            for a in args {
+                collect_callees_expr(a, out);
+            }
+        }
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a) => collect_callees_expr(a, out),
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => {
+            collect_callees_expr(lhs, out);
+            collect_callees_expr(rhs, out);
+        }
+        SirExpr::Fma { a, b, c }
+        | SirExpr::Clamp(a, b, c)
+        | SirExpr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        } => {
+            collect_callees_expr(a, out);
+            collect_callees_expr(b, out);
+            collect_callees_expr(c, out);
+        }
+        SirExpr::Lea { base, index, .. } => {
+            if let Some(b) = base {
+                collect_callees_expr(b, out);
+            }
+            collect_callees_expr(index, out);
+        }
+        SirExpr::Index { idx, .. } => collect_callees_expr(idx, out),
+        SirExpr::SafeGetOr { idx, fallback, .. } => {
+            collect_callees_expr(idx, out);
+            collect_callees_expr(fallback, out);
+        }
+        SirExpr::ArrayLit { elems, .. } | SirExpr::StructLit { fields: elems, .. } => {
+            for el in elems {
+                collect_callees_expr(el, out);
+            }
+        }
+        SirExpr::ArrayRepeat { val, .. } => collect_callees_expr(val, out),
+        SirExpr::ParReduce {
+            start,
+            end,
+            init,
+            body_expr,
+            ..
+        } => {
+            collect_callees_expr(start, out);
+            collect_callees_expr(end, out);
+            collect_callees_expr(init, out);
+            collect_callees_expr(body_expr, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_callees_stmts(stmts: &[SirStmt], out: &mut HashSet<String>) {
+    for s in stmts {
+        match s {
+            SirStmt::Let { init, .. } | SirStmt::Assign { val: init, .. } | SirStmt::Expr(init) => {
+                collect_callees_expr(init, out);
+            }
+            SirStmt::IndexAssign { idx, val, .. } => {
+                collect_callees_expr(idx, out);
+                collect_callees_expr(val, out);
+            }
+            SirStmt::FieldAssign { val, .. } | SirStmt::Return(Some(val)) => {
+                collect_callees_expr(val, out);
+            }
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                collect_callees_expr(cond, out);
+                collect_callees_stmts(then_body, out);
+                collect_callees_stmts(else_body, out);
+            }
+            SirStmt::ForRange {
+                start, end, body, ..
+            } => {
+                collect_callees_expr(start, out);
+                collect_callees_expr(end, out);
+                collect_callees_stmts(body, out);
+            }
+            SirStmt::While { cond, body } => {
+                collect_callees_expr(cond, out);
+                collect_callees_stmts(body, out);
+            }
+            SirStmt::Switch {
+                scrut,
+                cases,
+                default_body,
+            } => {
+                collect_callees_expr(scrut, out);
+                for (_, cb) in cases {
+                    collect_callees_stmts(cb, out);
+                }
+                collect_callees_stmts(default_body, out);
+            }
+            SirStmt::TailCallSelf { args } => {
+                for a in args {
+                    collect_callees_expr(a, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn rewrite_call_targets(stmts: &mut [SirStmt], redirect: &HashMap<String, String>) {
+    fn rw_e(e: &mut SirExpr, redirect: &HashMap<String, String>) {
+        match e {
+            SirExpr::Call { func_name, args } => {
+                if let Some(canon) = redirect.get(func_name) {
+                    *func_name = canon.clone();
+                }
+                for a in args {
+                    rw_e(a, redirect);
+                }
+            }
+            SirExpr::StdCall { args, .. } => {
+                for a in args {
+                    rw_e(a, redirect);
+                }
+            }
+            SirExpr::Binary { lhs, rhs, .. } | SirExpr::FloatBin { lhs, rhs, .. } => {
+                rw_e(lhs, redirect);
+                rw_e(rhs, redirect);
+            }
+            SirExpr::Unary { expr: a, .. } => rw_e(a, redirect),
+            SirExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                rw_e(cond, redirect);
+                rw_e(then_val, redirect);
+                rw_e(else_val, redirect);
+            }
+            _ => {}
+        }
+    }
+    for s in stmts {
+        match s {
+            SirStmt::Let { init, .. } | SirStmt::Assign { val: init, .. } | SirStmt::Expr(init) => {
+                rw_e(init, redirect);
+            }
+            SirStmt::Return(Some(v)) => rw_e(v, redirect),
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                rw_e(cond, redirect);
+                rewrite_call_targets(then_body, redirect);
+                rewrite_call_targets(else_body, redirect);
+            }
+            SirStmt::ForRange {
+                start, end, body, ..
+            } => {
+                rw_e(start, redirect);
+                rw_e(end, redirect);
+                rewrite_call_targets(body, redirect);
+            }
+            SirStmt::While { cond, body } => {
+                rw_e(cond, redirect);
+                rewrite_call_targets(body, redirect);
+            }
+            _ => {}
+        }
+    }
+}

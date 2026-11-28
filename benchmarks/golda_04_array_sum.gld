@@ -1,0 +1,19 @@
+// Golda equivalent of benchmarks/asm_04_array_sum.s
+// Sums a 64-element array 4,000,000 times (256,000,000 elements total!)
+// Golda emits 4-way superscalar unrolled accumulators (rax, rcx, r8, r9) with 0 bounds checks!
+
+fn main() -> int {
+    let mut arr = [0; 64]
+    for i in 0..64 {
+        arr[i] = i + 1
+    }
+
+    let iters = black_box(4_000_000)
+    let mut grand_total = 0
+    for _ in 0..iters {
+        grand_total = grand_total + sum(arr)
+    }
+
+    assert_eq(grand_total, 8_320_000_000)
+    return 0
+}

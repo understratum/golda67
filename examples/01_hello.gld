@@ -1,0 +1,11 @@
+// 01_hello.gld — Суперпростой синтаксис Golda (без точек с запятой, без бойлерплейта)
+
+fn greet(name: str, year: int) {
+    println("Привет, ", name, "! Добро пожаловать в язык Golda (", year, ").")
+}
+
+fn main() -> int {
+    greet("Мир", 2026)
+    println("Платформа: ", @target_os(), "-", @target_arch())
+    return 0
+}

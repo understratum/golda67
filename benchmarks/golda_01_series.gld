@@ -1,0 +1,10 @@
+// Golda equivalent of benchmarks/asm_01_series.s
+fn main() -> int {
+    let n = black_box(500_000_000)
+    let mut acc = 0
+    for i in 1..n {
+        acc = acc + (3 * i + 5)
+    }
+    assert_eq(acc, 375000001749999995)
+    return 0
+}

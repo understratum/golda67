@@ -1,0 +1,20 @@
+[package]
+name = "golda"
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+authors = ["Understratum"]
+description = "Golda v0.3.0: 100% Safe (Zero-Unsafe), Strictly LL(1), E-Graph + STOKE + Turchin Superoptimizing Multi-Target Systems Compiler (Linux x86_64/AArch64/RISC-V64 & Windows PE32+)"
+
+[[bin]]
+name = "golda"
+path = "src/main.rs"
+
+[lib]
+name = "golda"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
