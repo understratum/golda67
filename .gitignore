@@ -1,0 +1,6 @@
+/target/
+*.exe
+*.elf
+*.out
+/tmp_bench/
+/benchmarks/bin/

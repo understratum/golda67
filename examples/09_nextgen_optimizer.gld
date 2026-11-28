@@ -1,0 +1,107 @@
+// Golda v0.3.0 Showcase: 28-Pillar Next-Gen Optimizer, IEEE-754 FMA, SIMD & Tail-Call Engine
+// Run with:     golda -native examples/09_nextgen_optimizer.gld
+// Inspect with: golda inspect -native examples/09_nextgen_optimizer.gld
+// MCA profile:  golda mca -native examples/09_nextgen_optimizer.gld
+
+struct Vec3 {
+    x: int,
+    y: int,
+    z: int,
+}
+
+// 1. O(1)-Stack Self-Tail-Call Optimization (`TailCallSelf`):
+//    250,000 recursive calls execute in 0 stack allocations via register-loop lowering!
+fn tail_sum(n: int, acc: int) -> int {
+    if n <= 0 {
+        return acc
+    }
+    return tail_sum(n - 1, acc + n)
+}
+
+// 2. `@fast_math` FMA Contraction + Static ULP Bound Refinement (`Type::Float(ulp)`):
+fn eval_horner_fma(x: float, a: float, b: float, c: float) -> float {
+    // `(a * x) + b` contracts into single-rounding hardware `vfmadd213sd`!
+    let p1 = @fast_math((a * x) + b)
+    let p2 = @fast_math((p1 * x) + c)
+    return p2
+}
+
+// 3. Adaptive Dense `Switch` Lowering -> Zero-Relocation O(1) RIP-Relative Jump Table!
+fn opcode_dispatch(op: int, x: int) -> int {
+    let mut out = 0
+    match op {
+        0 => out = x + 10,
+        1 => out = x * 3,
+        2 => out = x - 5,
+        3 => out = x ^ 15,
+        4 => out = x + 100,
+        5 => out = x * 7,
+        _ => out = -1,
+    }
+    return out
+}
+
+// 4. Escape Analysis + SROA (Scalar Replacement of Aggregates) + MemorySSA DSE:
+fn sroa_vec_norm_sq(seed: int) -> int {
+    let mut v = new Vec3 { x: seed, y: seed + 2, z: seed + 4 }
+    v.x = seed + 1
+    return v.x * v.x + v.y * v.y + v.z * v.z
+}
+
+fn main() -> int {
+    println("=== Golda v0.3.0 Next-Gen 28-Pillar Systems Showcase ===")
+
+    // 1. Deep tail recursion (250,000 frames -> O(1) stack!)
+    let ts = tail_sum(black_box(250000), 0)
+    assert_eq(ts, 31250125000)
+    println("1. O(1)-stack tail_sum(250000)       = ", ts)
+
+    // 2. IEEE-754 `float` + `@fast_math` FMA + `@ulp_bound` + `fsqrt` + `rsqrt_fast`
+    let y = eval_horner_fma(2.5, 4.0, 3.0, 1.5)
+    let ulp = @ulp_bound(@fast_math((2.5 * 4.0) + 1.0))
+    let root = fsqrt(81.0)
+    let inv_root = rsqrt_fast(16.0)
+    println("2. Horner FMA(2.5; 4,3,1.5)          = ", y, " (ULP <= ", ulp, ")")
+    println("   fsqrt(81.0) = ", root, ", rsqrt_fast(16.0) = ", inv_root)
+
+    // 3. SwissTable 8-way SIMD (`pcmpeqb` + `pmovmskb`) H2 Control-Byte Probe
+    //    Bytes: lane 0 = 0x2A, lane 3 = 0x2A, lane 6 = 0x2A -> bitmask 1 + 8 + 64 = 73!
+    let ctrl_word = 0x002A_0000_2A00_002A
+    let mask = swiss_match_mask(black_box(ctrl_word), 0x2A)
+    assert_eq(mask, 73)
+    println("3. SwissTable SIMD match bitmask     = ", mask)
+
+    // 4. Eytzinger 1-Indexed Cache-Line-Friendly Branchless `cmov` + `prefetcht0` Search
+    //    Sorted [10, 20, 30, 40, 50, 60, 70] in Eytzinger BFS layout at indices 1..=7:
+    //    [0, 40, 20, 60, 10, 30, 50, 70]
+    let eytz = [0, 40, 20, 60, 10, 30, 50, 70]
+    let idx50 = eytzinger_search(eytz, black_box(50))
+    let idx99 = eytzinger_search(eytz, black_box(99))
+    assert_eq(idx50, 6)
+    assert_eq(idx99, -1)
+    println("4. Eytzinger search(50) slot         = ", idx50, ", missing(99) = ", idx99)
+
+    // 5. Auto-Vectorized 256-bit AVX2 SIMD Loop (`vpaddq ymm`)
+    let mut va = [0; 32]
+    let mut vb = [0; 32]
+    let mut vc = [0; 32]
+    for i in 0..32 {
+        va[i] = i * 2
+        vb[i] = i * 3 + 1
+    }
+    for i in 0..32 {
+        vc[i] = va[i] + vb[i]
+    }
+    let vsum = sum(vc)
+    assert_eq(vsum, 2512)
+    println("5. Auto-vectorized SIMD array sum    = ", vsum)
+
+    // 6. SROA + Adaptive Jump-Table Switch
+    let norm = sroa_vec_norm_sq(black_box(3))
+    assert_eq(norm, 90)
+    let sw = opcode_dispatch(black_box(4), 25) + opcode_dispatch(black_box(5), 6)
+    assert_eq(sw, 167)
+    println("6. SROA norm_sq = ", norm, ", JumpTable switch = ", sw)
+
+    return 0
+}

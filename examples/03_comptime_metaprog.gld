@@ -1,0 +1,49 @@
+// 03_comptime_metaprog.gld — Метапрограммирование мощнее Zig:
+// - Полноценный CTFE (`comptime` исполняет любые чистые функции и циклы)
+// - Генерация таблиц `@bake_table` без единой рантайм-инструкции вычисления
+// - Гигиенические AST-макросы (`macro` — и выражений, и блоков кода без конфликта имен!)
+// - `comptime for` разворачивание циклов и `@has_field` / `@min_val` / `@max_val` рефлексия
+
+struct Vec3 {
+    x: int
+    y: int
+    z: int
+}
+
+pure fn cube(n: int) -> int {
+    return n * n * n
+}
+
+// Вычисляется на этапе компиляции в константный массив кубов [0, 1, 8, 27, ..., 3375]!
+comptime CUBES = @bake_table(16, cube)
+@comptime_assert(@field_count(Vec3) == 3, "Vec3 must have 3 fields")
+@comptime_assert(@has_field(Vec3, "z"), "Vec3 must be 3D")
+
+// Гигиенический макрос обмена значений: внутренняя `let tmp` никогда не конфликтует с `tmp` снаружи!
+macro swap_vals(a, b) {
+    let tmp = a
+    a = b
+    b = tmp
+}
+
+// Макрос-выражение
+macro fma(a, b, c) => a * b + c
+
+fn main() -> int {
+    let mut tmp = 10
+    let mut other = 99
+    swap_vals(tmp, other)
+    println("after hygienic swap: tmp=", tmp, ", other=", other)
+
+    println("baked CUBES[12] = ", CUBES[12])
+    println("Vec3 byte size  = ", @size_of(Vec3), ", fields = ", @field_count(Vec3))
+    println("fma(6, 7, 8)    = ", fma(6, 7, 8))
+
+    // Разворачивание цикла на этапе компиляции с доказанными индексами [i..i]!
+    let mut unrolled_sum = 0
+    comptime for i in 0..8 {
+        unrolled_sum += CUBES[i]
+    }
+    println("unrolled cubes 0..8 = ", unrolled_sum)
+    return 0
+}

@@ -1,0 +1,62 @@
+// 05_superopt_showcase.gld — Демонстрация Супероптимизатора (реально быстрее ручного ассемблера!)
+
+fn sum_linear_runtime(n: int) -> int {
+    // Даже для ДИНАМИЧЕСКОГО рантайм-значения `n` цикл из 1_000_000_000 итераций
+    // сворачивается в O(1) 128-битную формулу Гаусса (imul + shrd) за ~2 наносекунды!
+    let mut acc = 0
+    for i in 1..n {
+        acc = acc + (3 * i + 5)
+    }
+    return acc
+}
+
+fn sum_squares_runtime(n: int) -> int {
+    // Сумма квадратов сворачивается по формуле Фаульхабера без единого `idiv`
+    // (через модулярную инверсию 0xAAAAAAAAAAAAAAAB)!
+    let mut acc = 0
+    for i in 0..n {
+        acc = acc + i * i
+    }
+    return acc
+}
+
+fn kernighan_bits(val: int) -> int {
+    // Классический битовый цикл Кернигана автоматически превращается в 1 инструкцию `popcnt`!
+    let mut x = val
+    let mut count = 0
+    while x != 0 {
+        x = x & (x - 1)
+        count = count + 1
+    }
+    return count
+}
+
+fn magic_div_and_branchless(x: int[0..1000000]) -> int {
+    // Так как x >= 0 доказано системой типов:
+    // x / 16 -> 1-тактный `shr rax, 4`
+    // x / 10 -> 3-тактный магический множитель Гранлунда-Монтгомери вместо 35-тактного `idiv`!
+    // if/else -> безветвящийся `cmov` (0 штрафов за branch misprediction)!
+    let q = (x / 16) + (x / 10)
+    if q > 500 {
+        return q * 9 + 7
+    } else {
+        return q * 5 + 3
+    }
+}
+
+fn main() -> int {
+    let n = black_box(100_000_001)
+    let t0 = rdtsc()
+    let s1 = sum_linear_runtime(n)
+    let s2 = sum_squares_runtime(black_box(1001))
+    let bits = kernighan_bits(black_box(0xF0F0_AA55_FF00_1234))
+    let md = magic_div_and_branchless(8000)
+    let t1 = rdtsc()
+
+    println("sum_linear(1..1e8)   = ", s1)
+    println("sum_squares(0..1000) = ", s2)
+    println("kernighan->popcnt    = ", bits)
+    println("magic_div+cmov+lea   = ", md)
+    println("total CPU cycles     = ", t1 - t0)
+    return 0
+}

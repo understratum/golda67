@@ -1,0 +1,668 @@
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{self, Command};
+
+use golda::ast::{OptTier, SirExpr, SirStmt, TargetOs};
+use golda::cost_model::simulate_loop_mca;
+use golda::cpu::CpuFeatures;
+use golda::frontend::SinglePassCompiler;
+use golda::ll1::verify_ll1_grammar;
+use golda::pgo_branch::parse_pgo_profile;
+use golda::span::SourceFile;
+use golda::trust::{
+    prove_peephole_identities_exhaustive, run_differential_fuzzer, validate_translation_equivalence,
+};
+use golda::{compile_file_to_path_with_options, compile_source_with_options};
+
+fn print_help() {
+    println!(
+        "\x1b[1;36mGolda Compiler (`golda`) v0.3.0\x1b[0m — Strictly LL(1), E-Graph + STOKE + Turchin Superoptimizing Systems Language
+Written in 100% Safe Rust (`#![forbid(unsafe_code)]`) | Native Linux ELF64 (x86_64 / AArch64 / RISC-V64) & Windows PE32+
+
+\x1b[1mUSAGE:\x1b[0m
+  golda [-O0..-O3] [-native] <file.gld>       Compile & execute immediately
+  golda run [-O0..-O3] [-native] <file.gld>   Compile in-memory & execute immediately
+  golda build [-O0..-O3] [-native] <file.gld> [-o <out>] [--target <triple>] [--cpu <profile>] [--pgo <file>]
+  golda check [-O0..-O3] [-native] <file.gld> Verify LL(1) syntax, Alive2 equivalence, ownership & bounds proofs
+  golda inspect [-O0..-O3] [-native] <file.gld> Show 28-pillar optimizer, E-graph, STOKE, SCEV & ISA report
+  golda mca [-native] <file.gld>              Run `uops.info` mini-`llvm-mca` port-pressure & loop throughput simulator
+  golda prove                                 Run exhaustive formal `u8` proofs (Granlund–Montgomery, Gauss, XOR, BMI)
+  golda fuzz [N]                              Run grammar-based differential fuzzer + Alive2 validator (-O0 vs -O3)
+  golda verify-ll1                            Run formal LL(1) grammar conflict proof (FIRST/FOLLOW table)
+  golda cpu                                   Inspect host CPU model & `-native` hardware ISA features
+  golda version                               Display compiler version, grammar class & multi-target support
+
+\x1b[1mTARGETS (`--target`):\x1b[0m
+  linux-x86_64       Standalone Linux ELF64 x86_64 (AVX-512 / AVX2 / FMA / BMI2 / POPCNT)
+  windows-x86_64     Standalone Windows PE32+ x86_64 (`kernel32.dll` IAT)
+  linux-aarch64      Standalone Linux ELF64 AArch64 (`EM_AARCH64=183`, NEON / SVE2-ready)
+  linux-riscv64      Standalone Linux ELF64 RISC-V (`EM_RISCV=243`, RV64GC + RVV VLA)
+
+\x1b[1mOPTIMIZATION TIERS:\x1b[0m
+  -O0                Instant single-pass direct emission (zero mid-end passes)
+  -O1                SSA/MemorySSA + GVN + LICM + DSE + Linear-Scan Regalloc
+  -O2                + Turchin Supercompiler + SCEV + SROA + E-Graph + Auto-Vectorizer + TCO/Inlining
+  -O3 (default)      + STOKE Machine Superoptimizer + Multi-Versioning + PGO Pettis–Hansen Layout"
+    );
+}
+
+fn parse_target(s: &str) -> Result<TargetOs, String> {
+    match s {
+        "linux" | "linux-x86_64" | "x86_64-unknown-linux" => Ok(TargetOs::LinuxX86_64),
+        "windows" | "windows-x86_64" | "win64" | "pe" | "exe" => Ok(TargetOs::WindowsX86_64),
+        "aarch64" | "arm64" | "linux-aarch64" | "aarch64-unknown-linux" => {
+            Ok(TargetOs::LinuxAarch64)
+        }
+        "riscv64" | "riscv" | "linux-riscv64" | "riscv64gc-unknown-linux" => {
+            Ok(TargetOs::LinuxRiscv64)
+        }
+        other => Err(format!(
+            "unsupported target `{other}` (supported: `linux-x86_64`, `windows-x86_64`, `linux-aarch64`, `linux-riscv64`)"
+        )),
+    }
+}
+
+fn default_target() -> TargetOs {
+    if cfg!(windows) {
+        TargetOs::WindowsX86_64
+    } else {
+        TargetOs::LinuxX86_64
+    }
+}
+
+struct CliOptions {
+    subcommand: String,
+    input: Option<PathBuf>,
+    output: Option<PathBuf>,
+    target: TargetOs,
+    cpu: CpuFeatures,
+    tier: OptTier,
+    pgo_weights: Option<HashMap<String, u64>>,
+    fuzz_count: usize,
+}
+
+fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
+    let mut subcommand: Option<String> = None;
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut target = default_target();
+    let mut cpu = CpuFeatures::baseline();
+    let mut tier = OptTier::O3;
+    let mut pgo_weights: Option<HashMap<String, u64>> = None;
+    let mut fuzz_count = 64usize;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-O0" => {
+                tier = OptTier::O0;
+                i += 1;
+            }
+            "-O1" => {
+                tier = OptTier::O1;
+                i += 1;
+            }
+            "-O2" => {
+                tier = OptTier::O2;
+                i += 1;
+            }
+            "-O3" => {
+                tier = OptTier::O3;
+                i += 1;
+            }
+            "-native" | "--native" => {
+                cpu = CpuFeatures::native();
+                i += 1;
+            }
+            "--cpu" => {
+                if i + 1 >= args.len() {
+                    return Err("expected CPU profile name after `--cpu`".to_string());
+                }
+                cpu = CpuFeatures::from_name(&args[i + 1])?;
+                i += 2;
+            }
+            _ if a.starts_with("--cpu=") => {
+                cpu = CpuFeatures::from_name(&a["--cpu=".len()..])?;
+                i += 1;
+            }
+            "--pgo" => {
+                if i + 1 >= args.len() {
+                    return Err("expected profile path after `--pgo`".to_string());
+                }
+                let text = fs::read_to_string(&args[i + 1])
+                    .map_err(|e| format!("cannot read PGO profile `{}`: {e}", args[i + 1]))?;
+                pgo_weights = Some(parse_pgo_profile(&text));
+                i += 2;
+            }
+            _ if a.starts_with("--pgo=") => {
+                let p = &a["--pgo=".len()..];
+                let text = fs::read_to_string(p)
+                    .map_err(|e| format!("cannot read PGO profile `{p}`: {e}"))?;
+                pgo_weights = Some(parse_pgo_profile(&text));
+                i += 1;
+            }
+            "-o" | "--output" => {
+                if i + 1 >= args.len() {
+                    return Err("expected output path after `-o`".to_string());
+                }
+                output = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--target" => {
+                if i + 1 >= args.len() {
+                    return Err("expected target triple after `--target`".to_string());
+                }
+                target = parse_target(&args[i + 1])?;
+                i += 2;
+            }
+            _ if a.starts_with("--target=") => {
+                target = parse_target(&a["--target=".len()..])?;
+                i += 1;
+            }
+            "version" | "--version" | "-V" | "verify-ll1" | "--verify-ll1" | "cpu"
+            | "--cpu-info" | "prove" | "fuzz"
+                if subcommand.is_none() =>
+            {
+                subcommand = Some(a.to_string());
+                i += 1;
+            }
+            "run" | "build" | "check" | "inspect" | "mca" if subcommand.is_none() => {
+                subcommand = Some(a.to_string());
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unrecognized flag `{other}`"));
+            }
+            positional => {
+                if subcommand.as_deref() == Some("fuzz") {
+                    fuzz_count = positional
+                        .parse::<usize>()
+                        .map_err(|_| format!("expected integer fuzz count, got `{positional}`"))?;
+                    i += 1;
+                } else if input.is_none() {
+                    input = Some(PathBuf::from(positional));
+                    if subcommand.is_none() {
+                        subcommand = Some("run".to_string());
+                    }
+                    i += 1;
+                } else {
+                    return Err(format!("unexpected positional argument `{positional}`"));
+                }
+            }
+        }
+    }
+
+    Ok(CliOptions {
+        subcommand: subcommand.unwrap_or_else(|| "help".to_string()),
+        input,
+        output,
+        target,
+        cpu,
+        tier,
+        pgo_weights,
+        fuzz_count,
+    })
+}
+
+fn require_input<'a>(opts: &'a CliOptions, cmd: &str) -> &'a Path {
+    match &opts.input {
+        Some(p) => p.as_path(),
+        None => {
+            eprintln!("error: expected `<file.gld>` for `golda {cmd}`");
+            process::exit(1);
+        }
+    }
+}
+
+fn collect_loop_exprs<'a>(stmts: &'a [SirStmt], out: &mut Vec<&'a SirExpr>, stores: &mut u32) {
+    for s in stmts {
+        match s {
+            SirStmt::Let { init: e, .. }
+            | SirStmt::Assign { val: e, .. }
+            | SirStmt::Expr(e)
+            | SirStmt::Return(Some(e)) => out.push(e),
+            SirStmt::IndexAssign { idx, val, .. } => {
+                *stores += 1;
+                out.push(idx);
+                out.push(val);
+            }
+            SirStmt::FieldAssign { val, .. } => {
+                *stores += 1;
+                out.push(val);
+            }
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                out.push(cond);
+                collect_loop_exprs(then_body, out, stores);
+                collect_loop_exprs(else_body, out, stores);
+            }
+            SirStmt::While { cond, body } => {
+                out.push(cond);
+                collect_loop_exprs(body, out, stores);
+            }
+            SirStmt::ForRange {
+                start, end, body, ..
+            } => {
+                out.push(start);
+                out.push(end);
+                collect_loop_exprs(body, out, stores);
+            }
+            SirStmt::Switch {
+                scrut,
+                cases,
+                default_body,
+            } => {
+                out.push(scrut);
+                for (_, cb) in cases {
+                    collect_loop_exprs(cb, out, stores);
+                }
+                collect_loop_exprs(default_body, out, stores);
+            }
+            SirStmt::Prefetch { idx, .. } => out.push(idx),
+            SirStmt::TailCallSelf { args } => out.extend(args.iter()),
+            SirStmt::SimdVecLoop { .. }
+            | SirStmt::Return(None)
+            | SirStmt::Break
+            | SirStmt::Continue => {}
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help" || a == "help") {
+        print_help();
+        return;
+    }
+
+    let opts = match parse_cli(&args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}");
+            process::exit(1);
+        }
+    };
+
+    match opts.subcommand.as_str() {
+        "help" => print_help(),
+        "version" | "--version" | "-V" => {
+            let ll1 = verify_ll1_grammar();
+            println!(
+                "golda 0.3.0 (strict LL(1) [{} prods, {} conflicts], 28-pillar E-graph + STOKE + Turchin supercompiler, #![forbid(unsafe_code)], targets: linux-x86_64, windows-x86_64, linux-aarch64, linux-riscv64)",
+                ll1.productions,
+                ll1.conflicts.len()
+            );
+        }
+        "verify-ll1" | "--verify-ll1" => {
+            let rep = verify_ll1_grammar();
+            println!("\x1b[1;36m=== Golda Formal LL(1) Grammar Verification ===\x1b[0m");
+            println!("  Nonterminals                  : {}", rep.non_terminals);
+            println!("  Productions                   : {}", rep.productions);
+            println!("  Predictive M[A, t] cells      : {}", rep.table_entries);
+            println!(
+                "  FIRST/FIRST & FIRST/FOLLOW    : {} conflict(s)",
+                rep.conflicts.len()
+            );
+            if rep.conflicts.is_empty() {
+                println!(
+                    "\x1b[32;1m✓ PROVEN STRICTLY LL(1)\x1b[0m — 1-token lookahead, zero backtracking, zero parser ambiguity."
+                );
+            } else {
+                for c in &rep.conflicts {
+                    eprintln!(
+                        "  conflict on `{}` @ `{}`: #{} vs #{}",
+                        c.non_term, c.lookahead, c.prod_a, c.prod_b
+                    );
+                }
+                process::exit(1);
+            }
+        }
+        "prove" => {
+            println!("\x1b[1;36m=== Golda Exhaustive Formal Bitvector Proof Engine ===\x1b[0m");
+            match prove_peephole_identities_exhaustive() {
+                Ok(n) => println!(
+                    "\x1b[32;1m✓ PROVEN\x1b[0m {n} exhaustive bitvector theorem cases verified (Granlund–Montgomery magic mul, Gauss sum, XOR-0..N, BMI1 BLSR/BLSI/ANDN)."
+                ),
+                Err(e) => {
+                    eprintln!("proof failure: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        "fuzz" => {
+            println!(
+                "\x1b[1;36m=== Golda Differential Fuzzer + Alive2 Translation Validator ({} programs) ===\x1b[0m",
+                opts.fuzz_count
+            );
+            match run_differential_fuzzer(opts.fuzz_count) {
+                Ok(n) => println!(
+                    "\x1b[32;1m✓ VERIFIED\x1b[0m {n}/{n} generated programs bit-identical across `-O0` vs `-O3` + native ELF64 execution!"
+                ),
+                Err(e) => {
+                    eprintln!("differential fuzz mismatch:\n{e}");
+                    process::exit(1);
+                }
+            }
+        }
+        "cpu" | "--cpu-info" => {
+            let host = CpuFeatures::native();
+            let base = CpuFeatures::baseline();
+            println!("\x1b[1;36m=== Golda Host CPU & `-native` ISA Profile ===\x1b[0m");
+            println!("  Detected Host CPU             : {}", host.model_name);
+            println!(
+                "  `-native` Enabled Extensions  : {}",
+                host.active_extensions_summary()
+            );
+            println!(
+                "  `-native` Vector Width        : {}-bit SIMD",
+                host.simd_width_bits()
+            );
+            println!(
+                "  Default Portable Profile      : {} ({})",
+                base.profile_name,
+                base.active_extensions_summary()
+            );
+        }
+        "mca" => {
+            let path = require_input(&opts, "mca");
+            let src = fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error: cannot read `{}`: {e}", path.display());
+                process::exit(1);
+            });
+            let sf = SourceFile::new(path.display().to_string(), src.clone());
+            match compile_source_with_options(
+                &src,
+                opts.target,
+                opts.cpu.clone(),
+                opts.tier,
+                opts.pgo_weights.as_ref(),
+            ) {
+                Ok(art) => {
+                    println!(
+                        "\x1b[1;36m=== Golda `uops.info` Mini-`llvm-mca` Port-Pressure Report ===\x1b[0m"
+                    );
+                    println!(
+                        "  CPU Profile: {} ({}-bit SIMD)",
+                        art.cpu.profile_name,
+                        art.cpu.simd_width_bits()
+                    );
+                    for f in &art.program.funcs {
+                        let mut exprs = Vec::new();
+                        let mut stores = 0u32;
+                        collect_loop_exprs(&f.body, &mut exprs, &mut stores);
+                        let sim = simulate_loop_mca(&exprs, stores, &art.cpu);
+                        println!(
+                            "  fn {:<22} | uops: {:>3} | crit-path: {:>3} cyc | port-bound: {:>5.2} cyc | rec-unroll: {}x ({} acc, prefetch +{})",
+                            f.name,
+                            sim.total_uops,
+                            sim.critical_path_cycles,
+                            sim.port_bound_cycles_x100 as f64 / 100.0,
+                            sim.recommended_unroll,
+                            sim.recommended_accumulators,
+                            sim.recommended_prefetch_dist
+                        );
+                    }
+                }
+                Err(diag) => {
+                    eprint!("{}", diag.render(&sf, true));
+                    process::exit(1);
+                }
+            }
+        }
+        "check" => {
+            let path = require_input(&opts, "check");
+            let src = match fs::read_to_string(path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: cannot read `{}`: {e}", path.display());
+                    process::exit(1);
+                }
+            };
+            let sf = SourceFile::new(path.display().to_string(), src.clone());
+            let ll1 = verify_ll1_grammar();
+            let t0 = std::time::Instant::now();
+            let unopt = match SinglePassCompiler::with_cpu_and_tier(
+                &src,
+                opts.target,
+                opts.cpu.clone(),
+                OptTier::O0,
+            )
+            .compile_unoptimized()
+            {
+                Ok(p) => p,
+                Err(diag) => {
+                    eprint!("{}", diag.render(&sf, true));
+                    process::exit(1);
+                }
+            };
+            let mut prog = unopt.clone();
+            let _ = golda::tiers::optimize_program_with_tier(
+                &mut prog,
+                opts.tier,
+                &opts.cpu,
+                opts.pgo_weights.as_ref(),
+            );
+            if let Err(ve) = validate_translation_equivalence(&unopt, &prog) {
+                eprintln!("Alive2 translation validation error: {ve}");
+                process::exit(1);
+            }
+            let us = t0.elapsed().as_micros();
+            println!(
+                "\x1b[32;1m✓ OK\x1b[0m `{}` verified LL(1) ({} conflicts) + Alive2-validated in \x1b[1m{} µs\x1b[0m ({} fn(s), {} bounds proof(s), {:?}, CPU `{}`)",
+                path.display(),
+                ll1.conflicts.len(),
+                us,
+                prog.funcs.len(),
+                prog.report.bounds_checks_eliminated_by_proof,
+                opts.tier,
+                opts.cpu.profile_name
+            );
+        }
+        "inspect" => {
+            let path = require_input(&opts, "inspect");
+            let src = fs::read_to_string(path).unwrap_or_else(|e| {
+                eprintln!("error: cannot read `{}`: {e}", path.display());
+                process::exit(1);
+            });
+            let sf = SourceFile::new(path.display().to_string(), src.clone());
+            let ll1 = verify_ll1_grammar();
+            match compile_source_with_options(
+                &src,
+                opts.target,
+                opts.cpu.clone(),
+                opts.tier,
+                opts.pgo_weights.as_ref(),
+            ) {
+                Ok(art) => {
+                    let r = &art.program.report;
+                    println!(
+                        "\x1b[1;36m=== Golda v0.3.0 28-Pillar Superoptimizing Compiler Report ===\x1b[0m"
+                    );
+                    println!("  Source file                   : {}", path.display());
+                    println!(
+                        "  Grammar class                 : Strict LL(1) ({} productions, {} conflicts)",
+                        ll1.productions,
+                        ll1.conflicts.len()
+                    );
+                    println!("  Optimization tier             : {:?}", opts.tier);
+                    println!(
+                        "  Target OS / Arch              : {}-{}",
+                        opts.target.os_name(),
+                        opts.target.arch_name()
+                    );
+                    println!(
+                        "  CPU Profile                   : {} ({})",
+                        art.cpu.profile_name, art.cpu.model_name
+                    );
+                    println!(
+                        "  Hardware ISA Extensions       : {} ({}-bit SIMD)",
+                        art.cpu.active_extensions_summary(),
+                        art.cpu.simd_width_bits()
+                    );
+                    println!(
+                        "  Compile time                  : {:.3} ms ({} µs)",
+                        art.compile_duration.as_secs_f64() * 1000.0,
+                        art.compile_duration.as_micros()
+                    );
+                    println!("  Standalone binary size        : {} bytes", art.bytes.len());
+                    println!("\x1b[1m--- Turchin Supercompilation & Whole-Program IPO ---\x1b[0m");
+                    println!(
+                        "  Driven configurations         : {}",
+                        r.supercomp_driving_steps
+                    );
+                    println!(
+                        "  Positive/negative branch cuts : {}",
+                        r.supercomp_branches_pruned
+                    );
+                    println!(
+                        "  Deforested array pipelines    : {}",
+                        r.supercomp_deforestations
+                    );
+                    println!("  Call-graph inlined sites      : {}", r.whole_prog_inlined);
+                    println!("  Tail-calls eliminated (O(1))  : {}", r.tail_calls_optimized);
+                    println!(
+                        "  ICF merged / dead fns pruned  : {} / {}",
+                        r.icf_merged_funcs, r.dead_funcs_pruned
+                    );
+                    println!("\x1b[1m--- SSA/MemorySSA, SCEV, SROA, E-Graph & STOKE ---\x1b[0m");
+                    println!(
+                        "  SSA GVN + LICM + MemSSA + DSE : {}",
+                        r.ssa_gvn_eliminations
+                            + r.licm_hoists
+                            + r.memory_ssa_forwards
+                            + r.dse_eliminations
+                    );
+                    println!(
+                        "  SCEV / static bounds proofs   : {}",
+                        r.bounds_checks_eliminated_by_proof + r.scev_bounds_proven
+                    );
+                    println!(
+                        "  SROA scalarized aggregates    : {}",
+                        r.sroa_scalarized_aggregates
+                    );
+                    println!(
+                        "  Auto-vectorized SIMD loops    : {}",
+                        r.loops_auto_vectorized
+                    );
+                    println!("  E-graph equality saturations  : {}", r.egraph_saturations);
+                    println!(
+                        "  STOKE superopt syntheses      : {}",
+                        r.stoke_synthesized_blocks
+                    );
+                    println!("  FMA single-rounding fusions   : {}", r.fma_contractions);
+                    println!("  O(N) -> O(1) loops collapsed  : {}", r.loops_collapsed_o1);
+                    println!(
+                        "  Hardware idioms (BMI/POPCNT)  : {}",
+                        r.hardware_idioms_synthesized
+                    );
+                    println!(
+                        "  Magic-multiplier divisions    : {}",
+                        r.magic_divisions_synthesized
+                    );
+                    println!("  3-operand x86_64 LEA fusions  : {}", r.lea_fusions);
+                    println!("  Branchless CMOV syntheses     : {}", r.branchless_selects);
+                    println!(
+                        "  Estimated CPU cycles saved    : ~{}",
+                        r.estimated_cycles_saved
+                    );
+                    if !r.notes.is_empty() {
+                        println!("\n\x1b[1mTransformations Applied:\x1b[0m");
+                        for note in &r.notes {
+                            println!("  • {note}");
+                        }
+                    }
+                }
+                Err(diag) => {
+                    eprint!("{}", diag.render(&sf, true));
+                    process::exit(1);
+                }
+            }
+        }
+        "build" => {
+            let input = require_input(&opts, "build");
+            let out_path = opts.output.clone().unwrap_or_else(|| {
+                let stem = input
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("a.out");
+                if opts.target == TargetOs::WindowsX86_64 {
+                    PathBuf::from(format!("{stem}.exe"))
+                } else {
+                    PathBuf::from(stem)
+                }
+            });
+            match compile_file_to_path_with_options(
+                input,
+                &out_path,
+                opts.target,
+                opts.cpu.clone(),
+                opts.tier,
+                opts.pgo_weights.as_ref(),
+            ) {
+                Ok(art) => {
+                    println!(
+                        "\x1b[32;1m✓ Built\x1b[0m `{}` ({}-{}, {:?}, profile `{}`, {} bytes) in \x1b[1m{} µs\x1b[0m",
+                        out_path.display(),
+                        opts.target.os_name(),
+                        opts.target.arch_name(),
+                        opts.tier,
+                        art.cpu.profile_name,
+                        art.bytes.len(),
+                        art.compile_duration.as_micros()
+                    );
+                }
+                Err(rendered) => {
+                    eprint!("{rendered}");
+                    process::exit(1);
+                }
+            }
+        }
+        "run" => {
+            let input = require_input(&opts, "run");
+            let tmp_bin = env::temp_dir().join(format!(
+                "golda_run_{}_{}",
+                process::id(),
+                input
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("prog")
+            ));
+            match compile_file_to_path_with_options(
+                input,
+                &tmp_bin,
+                opts.target,
+                opts.cpu.clone(),
+                opts.tier,
+                opts.pgo_weights.as_ref(),
+            ) {
+                Ok(_) => {
+                    let status = Command::new(&tmp_bin).status();
+                    let _ = fs::remove_file(&tmp_bin);
+                    match status {
+                        Ok(st) => process::exit(st.code().unwrap_or(1)),
+                        Err(e) => {
+                            eprintln!("error: failed to execute compiled binary: {e}");
+                            process::exit(1);
+                        }
+                    }
+                }
+                Err(rendered) => {
+                    eprint!("{rendered}");
+                    process::exit(1);
+                }
+            }
+        }
+        other => {
+            eprintln!("error: unknown command `{other}`");
+            process::exit(1);
+        }
+    }
+}

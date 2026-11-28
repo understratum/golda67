@@ -1,0 +1,18 @@
+// Golda equivalent of benchmarks/asm_02_popcnt.s
+// Exact same Brian Kernighan `while x != 0 { x = x & (x - 1); total += 1 }` source code!
+fn main() -> int {
+    let iters = black_box(10_000_000)
+    let golden = 0x9E3779B97F4A7C15
+    let mut state = 0
+    let mut total = 0
+    for _ in 0..iters {
+        state = wrapping_add(state, golden)
+        let mut x = state
+        while x != 0 {
+            x = x & (x - 1)
+            total = total + 1
+        }
+    }
+    assert(total > 0)
+    return 0
+}
