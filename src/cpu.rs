@@ -69,29 +69,63 @@ impl CpuFeatures {
             return Self::from_proc_cpuinfo(&cpuinfo);
         }
 
-        // Safe fallback on non-Linux hosts using compile-time/env metadata
+        // Safe hardware CPUID + XGETBV detection on Windows / macOS / non-procfs hosts!
         let model_name = std::env::var("PROCESSOR_IDENTIFIER")
             .unwrap_or_else(|_| "Host x86_64 CPU (-native)".to_string());
+        let vendor = if model_name.contains("Intel") {
+            "GenuineIntel".to_string()
+        } else if model_name.contains("AMD") {
+            "AuthenticAMD".to_string()
+        } else {
+            "Host".to_string()
+        };
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            return Self {
+                profile_name: "native".to_string(),
+                model_name,
+                vendor,
+                is_native: true,
+                sse4_2: std::arch::is_x86_feature_detected!("sse4.2"),
+                popcnt: std::arch::is_x86_feature_detected!("popcnt"),
+                lzcnt: std::arch::is_x86_feature_detected!("lzcnt"),
+                bmi1: std::arch::is_x86_feature_detected!("bmi1"),
+                bmi2: std::arch::is_x86_feature_detected!("bmi2"),
+                avx2: std::arch::is_x86_feature_detected!("avx2"),
+                fma: std::arch::is_x86_feature_detected!("fma"),
+                avx512f: std::arch::is_x86_feature_detected!("avx512f"),
+                avx512vl: std::arch::is_x86_feature_detected!("avx512vl"),
+                avx512dq: std::arch::is_x86_feature_detected!("avx512dq"),
+                avx512bw: std::arch::is_x86_feature_detected!("avx512bw"),
+                avx512_vpopcntdq: std::arch::is_x86_feature_detected!("avx512vpopcntdq"),
+                movbe: std::arch::is_x86_feature_detected!("movbe"),
+                adx: std::arch::is_x86_feature_detected!("adx"),
+                erms: std::arch::is_x86_feature_detected!("ermsb"),
+            };
+        }
+
+        #[cfg(not(target_arch = "x86_64"))]
         Self {
             profile_name: "native".to_string(),
             model_name,
-            vendor: "Host".to_string(),
+            vendor,
             is_native: true,
-            sse4_2: cfg!(target_feature = "sse4.2") || true,
-            popcnt: cfg!(target_feature = "popcnt") || true,
-            lzcnt: cfg!(target_feature = "lzcnt") || true,
-            bmi1: cfg!(target_feature = "bmi1") || true,
-            bmi2: cfg!(target_feature = "bmi2") || true,
-            avx2: cfg!(target_feature = "avx2") || true,
-            fma: cfg!(target_feature = "fma") || true,
-            avx512f: cfg!(target_feature = "avx512f"),
-            avx512vl: cfg!(target_feature = "avx512vl"),
-            avx512dq: cfg!(target_feature = "avx512dq"),
-            avx512bw: cfg!(target_feature = "avx512bw"),
+            sse4_2: false,
+            popcnt: false,
+            lzcnt: false,
+            bmi1: false,
+            bmi2: false,
+            avx2: false,
+            fma: false,
+            avx512f: false,
+            avx512vl: false,
+            avx512dq: false,
+            avx512bw: false,
             avx512_vpopcntdq: false,
-            movbe: true,
+            movbe: false,
             adx: false,
-            erms: true,
+            erms: false,
         }
     }
 

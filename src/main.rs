@@ -627,13 +627,19 @@ fn main() {
         }
         "run" => {
             let input = require_input(&opts, "run");
+            let ext = if opts.target == TargetOs::WindowsX86_64 {
+                ".exe"
+            } else {
+                ""
+            };
             let tmp_bin = env::temp_dir().join(format!(
-                "golda_run_{}_{}",
+                "golda_run_{}_{}{}",
                 process::id(),
                 input
                     .file_stem()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("prog")
+                    .unwrap_or("prog"),
+                ext
             ));
             match compile_file_to_path_with_options(
                 input,
