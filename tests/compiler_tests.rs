@@ -725,10 +725,13 @@ fn test_native_cpu_isa_specialization_vs_portable_baseline_parity() {
 
     // `x86-64-v3` (and `-native` on modern CPUs) MUST emit BMI1 `andn`/`blsr`/`blsi`, BMI2 `shlx`, POPCNT, SSE4.2 `crc32`:
     assert!(
-        v3_art
-            .bytes
-            .windows(5)
-            .any(|w| w == [0xF3, 0x48, 0x0F, 0xB8, 0xC0]),
+        v3_art.bytes.windows(5).any(|w| {
+            w[0] == 0xF3
+                && (w[1] == 0x48 || w[1] == 0x49)
+                && w[2] == 0x0F
+                && w[3] == 0xB8
+                && (w[4] & 0xC0) == 0xC0
+        }),
         "v3/native must emit hardware POPCNT"
     );
     assert!(
@@ -742,7 +745,7 @@ fn test_native_cpu_isa_specialization_vs_portable_baseline_parity() {
         v3_art.bytes.windows(5).any(|w| {
             w[0] == 0xC4
                 && (w[1] == 0xE2 || w[1] == 0xC2)
-                && w[2] == 0xF8
+                && (w[2] & 0x87) == 0x80
                 && w[3] == 0xF3
                 && (w[4] & 0xF8) == 0xC8
         }),
@@ -1331,6 +1334,99 @@ fn test_v03_multitarget_aarch64_and_riscv64_elf64_and_trust_suite() {
     assert!(text.contains("31250125000"));
     assert!(text.contains("JumpTable switch = 167"));
 }
+
+#[test]
+fn test_v03_mod4_unroll_bmi2_mulx_and_static_avx2_arraysum() {
+    let src = r#"
+fn kernel_mod4(n: int) -> int {
+    let mut acc: int = 0
+    let mut state: int = 123456789
+    for i in 0..n {
+        state = (state + i) ^ (state >> 3)
+        let clr = state & (state - 1)
+        let q = (clr ^ (i / 10)) + popcnt(i)
+        let step = if (i & 3) == 0 {
+            i / 7
+        } else {
+            i & 255
+        }
+        acc = acc + q + step + (state & 65535)
+    }
+    return acc
+}
+
+fn sum_sizes(x: int) -> int {
+    let mut a4: [int; 4] = [10, 20, 30, 40]
+    let mut a7: [int; 7] = [1, 2, 3, 4, 5, 6, 7]
+    let mut a100: [int; 100] = [0; 100]
+    for k in 0..100 {
+        a100[k] = k * 19 + 7
+    }
+    a4[0] = x
+    a7[6] = x * 4 + 10
+    a100[0] = x
+    return sum(a4) + sum(a7) + sum(a100)
+}
+
+fn series_unparenthesized(n: int) -> int {
+    let mut s: int = 0
+    for i in 0..n {
+        s = s + i * 3 + 5
+    }
+    return s
+}
+
+fn main() {
+    let mut chk: int = 0
+    for n in 0..18 {
+        chk = chk + kernel_mod4(n)
+    }
+    println(chk)
+    println(kernel_mod4(1003))
+    println(sum_sizes(black_box(15)))
+    println(series_unparenthesized(1000000000))
+}
+"#;
+
+    let v3_art = golda::compile_source_with_options(
+        src,
+        TargetOs::LinuxX86_64,
+        CpuFeatures::from_name("x86-64-v3").unwrap(),
+        golda::ast::OptTier::O3,
+        None,
+    )
+    .expect("O3 x86-64-v3 compile");
+
+    // Verify BMI2 `mulx` (`C4 C2|E2 F3 F6 ...`) and AVX2 `vpaddq ymm` (`C5 FD|F5|ED|E5 D4 ...`) are emitted!
+    assert!(
+        v3_art
+            .bytes
+            .windows(4)
+            .any(|w| w[0] == 0xC4 && (w[1] == 0xC2 || w[1] == 0xE2) && w[2] == 0xF3 && w[3] == 0xF6),
+        "expected BMI2 MULX instruction in x86-64-v3 build"
+    );
+    assert!(
+        v3_art
+            .bytes
+            .windows(3)
+            .any(|w| w[0] == 0xC5 && (w[1] == 0xFD || w[1] == 0xF5 || w[1] == 0xED || w[1] == 0xE5) && w[2] == 0xD4),
+        "expected unrolled 4-accumulator AVX2 VPADDQ YMM in x86-64-v3 build"
+    );
+
+    let (base_code, base_out) =
+        compile_and_run_linux_with_cpu(src, "mod4_mulx_base", CpuFeatures::baseline());
+    let (nat_code, nat_out) =
+        compile_and_run_linux_with_cpu(src, "mod4_mulx_nat", CpuFeatures::native());
+
+    assert_eq!(base_code, 0);
+    assert_eq!(nat_code, 0);
+    assert_eq!(
+        base_out, nat_out,
+        "portable baseline and O3 native must produce bit-identical output across n=0..17, n=1003, sum_sizes, and 1B series"
+    );
+    assert!(nat_out.contains("1500000003500000000"));
+}
+
 
 
 

@@ -861,6 +861,278 @@ impl CodegenX86_64 {
         self.emit(&[0x48 | ext, 0xFF, 0xC0 | low3]); // inc <r>
     }
 
+    fn sub_hw_imm8(&mut self, r: HwReg, imm: u8) {
+        let (ext, low3) = Self::hw_reg_enc(r);
+        self.emit(&[0x48 | ext, 0x83, 0xE8 | low3, imm]);
+    }
+
+    fn add_hw_imm8(&mut self, r: HwReg, imm: u8) {
+        let (ext, low3) = Self::hw_reg_enc(r);
+        self.emit(&[0x48 | ext, 0x83, 0xC0 | low3, imm]);
+    }
+
+    fn expr_has_mod4_test(e: &SirExpr, iter_slot: usize) -> bool {
+        match e {
+            SirExpr::Binary {
+                op: BinOp::BitAnd,
+                lhs,
+                rhs,
+                ..
+            } => {
+                if matches!(lhs.as_ref(), SirExpr::Var(s) if *s == iter_slot)
+                    && matches!(rhs.as_ref(), SirExpr::Int(1 | 3))
+                {
+                    return true;
+                }
+                Self::expr_has_mod4_test(lhs, iter_slot) || Self::expr_has_mod4_test(rhs, iter_slot)
+            }
+            SirExpr::Binary { lhs, rhs, .. }
+            | SirExpr::FloatBin { lhs, rhs, .. }
+            | SirExpr::Rotl(lhs, rhs)
+            | SirExpr::Rotr(lhs, rhs)
+            | SirExpr::AndNot(lhs, rhs)
+            | SirExpr::Min(lhs, rhs)
+            | SirExpr::Max(lhs, rhs) => {
+                Self::expr_has_mod4_test(lhs, iter_slot) || Self::expr_has_mod4_test(rhs, iter_slot)
+            }
+            SirExpr::Unary { expr: a, .. }
+            | SirExpr::Popcnt(a)
+            | SirExpr::Tzcnt(a)
+            | SirExpr::Lzcnt(a)
+            | SirExpr::Bswap(a)
+            | SirExpr::Blsr(a)
+            | SirExpr::Blsi(a)
+            | SirExpr::Abs(a)
+            | SirExpr::Index { idx: a, .. } => Self::expr_has_mod4_test(a, iter_slot),
+            SirExpr::Lea { base, index, .. } => {
+                base.as_ref()
+                    .is_some_and(|b| Self::expr_has_mod4_test(b, iter_slot))
+                    || Self::expr_has_mod4_test(index, iter_slot)
+            }
+            SirExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                Self::expr_has_mod4_test(cond, iter_slot)
+                    || Self::expr_has_mod4_test(then_val, iter_slot)
+                    || Self::expr_has_mod4_test(else_val, iter_slot)
+            }
+            _ => false,
+        }
+    }
+
+    fn stmts_have_mod4_test(stmts: &[SirStmt], iter_slot: usize) -> bool {
+        stmts.iter().any(|s| match s {
+            SirStmt::Let { init: e, .. } | SirStmt::Assign { val: e, .. } | SirStmt::Expr(e) => {
+                Self::expr_has_mod4_test(e, iter_slot)
+            }
+            SirStmt::IndexAssign { idx, val, .. } => {
+                Self::expr_has_mod4_test(idx, iter_slot) || Self::expr_has_mod4_test(val, iter_slot)
+            }
+            SirStmt::FieldAssign { val, .. } => Self::expr_has_mod4_test(val, iter_slot),
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                Self::expr_has_mod4_test(cond, iter_slot)
+                    || Self::stmts_have_mod4_test(then_body, iter_slot)
+                    || Self::stmts_have_mod4_test(else_body, iter_slot)
+            }
+            _ => false,
+        })
+    }
+
+    fn specialize_expr_mod4(e: &SirExpr, iter_slot: usize, lane_mod4: i64) -> SirExpr {
+        match e {
+            SirExpr::Binary {
+                op,
+                lhs,
+                rhs,
+                lhs_iv,
+                rhs_iv,
+            } => {
+                if *op == BinOp::BitAnd
+                    && matches!(lhs.as_ref(), SirExpr::Var(s) if *s == iter_slot)
+                {
+                    if let SirExpr::Int(mask @ (1 | 3)) = rhs.as_ref() {
+                        return SirExpr::Int(lane_mod4 & *mask);
+                    }
+                }
+                let nl = Self::specialize_expr_mod4(lhs, iter_slot, lane_mod4);
+                let nr = Self::specialize_expr_mod4(rhs, iter_slot, lane_mod4);
+                if let (SirExpr::Int(a), SirExpr::Int(b)) = (&nl, &nr) {
+                    match op {
+                        BinOp::Eq => return SirExpr::Bool(a == b),
+                        BinOp::Ne => return SirExpr::Bool(a != b),
+                        BinOp::Lt => return SirExpr::Bool(a < b),
+                        BinOp::Le => return SirExpr::Bool(a <= b),
+                        BinOp::Gt => return SirExpr::Bool(a > b),
+                        BinOp::Ge => return SirExpr::Bool(a >= b),
+                        _ => {}
+                    }
+                }
+                SirExpr::Binary {
+                    op: *op,
+                    lhs: Box::new(nl),
+                    rhs: Box::new(nr),
+                    lhs_iv: *lhs_iv,
+                    rhs_iv: *rhs_iv,
+                }
+            }
+            SirExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                let nc = Self::specialize_expr_mod4(cond, iter_slot, lane_mod4);
+                match nc {
+                    SirExpr::Bool(true) => Self::specialize_expr_mod4(then_val, iter_slot, lane_mod4),
+                    SirExpr::Bool(false) | SirExpr::Int(0) => {
+                        Self::specialize_expr_mod4(else_val, iter_slot, lane_mod4)
+                    }
+                    SirExpr::Int(_) => Self::specialize_expr_mod4(then_val, iter_slot, lane_mod4),
+                    other_c => SirExpr::Select {
+                        cond: Box::new(other_c),
+                        then_val: Box::new(Self::specialize_expr_mod4(then_val, iter_slot, lane_mod4)),
+                        else_val: Box::new(Self::specialize_expr_mod4(else_val, iter_slot, lane_mod4)),
+                    },
+                }
+            }
+            SirExpr::Unary { op, expr: a } => SirExpr::Unary {
+                op: *op,
+                expr: Box::new(Self::specialize_expr_mod4(a, iter_slot, lane_mod4)),
+            },
+            SirExpr::Popcnt(a) => {
+                SirExpr::Popcnt(Box::new(Self::specialize_expr_mod4(a, iter_slot, lane_mod4)))
+            }
+            SirExpr::Tzcnt(a) => {
+                SirExpr::Tzcnt(Box::new(Self::specialize_expr_mod4(a, iter_slot, lane_mod4)))
+            }
+            SirExpr::Lzcnt(a) => {
+                SirExpr::Lzcnt(Box::new(Self::specialize_expr_mod4(a, iter_slot, lane_mod4)))
+            }
+            SirExpr::Bswap(a) => {
+                SirExpr::Bswap(Box::new(Self::specialize_expr_mod4(a, iter_slot, lane_mod4)))
+            }
+            SirExpr::Blsr(a) => {
+                SirExpr::Blsr(Box::new(Self::specialize_expr_mod4(a, iter_slot, lane_mod4)))
+            }
+            SirExpr::Blsi(a) => {
+                SirExpr::Blsi(Box::new(Self::specialize_expr_mod4(a, iter_slot, lane_mod4)))
+            }
+            SirExpr::Abs(a) => {
+                SirExpr::Abs(Box::new(Self::specialize_expr_mod4(a, iter_slot, lane_mod4)))
+            }
+            SirExpr::Lea {
+                base,
+                index,
+                scale,
+                disp,
+            } => SirExpr::Lea {
+                base: base
+                    .as_ref()
+                    .map(|b| Box::new(Self::specialize_expr_mod4(b, iter_slot, lane_mod4))),
+                index: Box::new(Self::specialize_expr_mod4(index, iter_slot, lane_mod4)),
+                scale: *scale,
+                disp: *disp,
+            },
+            SirExpr::AndNot(a, b) => SirExpr::AndNot(
+                Box::new(Self::specialize_expr_mod4(a, iter_slot, lane_mod4)),
+                Box::new(Self::specialize_expr_mod4(b, iter_slot, lane_mod4)),
+            ),
+            SirExpr::Min(a, b) => SirExpr::Min(
+                Box::new(Self::specialize_expr_mod4(a, iter_slot, lane_mod4)),
+                Box::new(Self::specialize_expr_mod4(b, iter_slot, lane_mod4)),
+            ),
+            SirExpr::Max(a, b) => SirExpr::Max(
+                Box::new(Self::specialize_expr_mod4(a, iter_slot, lane_mod4)),
+                Box::new(Self::specialize_expr_mod4(b, iter_slot, lane_mod4)),
+            ),
+            SirExpr::Rotl(a, b) => SirExpr::Rotl(
+                Box::new(Self::specialize_expr_mod4(a, iter_slot, lane_mod4)),
+                Box::new(Self::specialize_expr_mod4(b, iter_slot, lane_mod4)),
+            ),
+            SirExpr::Rotr(a, b) => SirExpr::Rotr(
+                Box::new(Self::specialize_expr_mod4(a, iter_slot, lane_mod4)),
+                Box::new(Self::specialize_expr_mod4(b, iter_slot, lane_mod4)),
+            ),
+            SirExpr::Index {
+                base_slot,
+                idx,
+                elem_size,
+            } => SirExpr::Index {
+                base_slot: *base_slot,
+                idx: Box::new(Self::specialize_expr_mod4(idx, iter_slot, lane_mod4)),
+                elem_size: *elem_size,
+            },
+            other => other.clone(),
+        }
+    }
+
+    fn specialize_stmts_mod4(stmts: &[SirStmt], iter_slot: usize, lane_mod4: i64) -> Vec<SirStmt> {
+        let mut out = Vec::with_capacity(stmts.len());
+        for s in stmts {
+            match s {
+                SirStmt::Let { slot, init } => out.push(SirStmt::Let {
+                    slot: *slot,
+                    init: Self::specialize_expr_mod4(init, iter_slot, lane_mod4),
+                }),
+                SirStmt::Assign { slot, val } => out.push(SirStmt::Assign {
+                    slot: *slot,
+                    val: Self::specialize_expr_mod4(val, iter_slot, lane_mod4),
+                }),
+                SirStmt::Expr(e) => out.push(SirStmt::Expr(Self::specialize_expr_mod4(
+                    e, iter_slot, lane_mod4,
+                ))),
+                SirStmt::IndexAssign {
+                    base_slot,
+                    idx,
+                    val,
+                } => out.push(SirStmt::IndexAssign {
+                    base_slot: *base_slot,
+                    idx: Self::specialize_expr_mod4(idx, iter_slot, lane_mod4),
+                    val: Self::specialize_expr_mod4(val, iter_slot, lane_mod4),
+                }),
+                SirStmt::FieldAssign {
+                    base_slot,
+                    offset_slots,
+                    val,
+                } => out.push(SirStmt::FieldAssign {
+                    base_slot: *base_slot,
+                    offset_slots: *offset_slots,
+                    val: Self::specialize_expr_mod4(val, iter_slot, lane_mod4),
+                }),
+                SirStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    let nc = Self::specialize_expr_mod4(cond, iter_slot, lane_mod4);
+                    match nc {
+                        SirExpr::Bool(true) => {
+                            out.extend(Self::specialize_stmts_mod4(then_body, iter_slot, lane_mod4));
+                        }
+                        SirExpr::Bool(false) | SirExpr::Int(0) => {
+                            out.extend(Self::specialize_stmts_mod4(else_body, iter_slot, lane_mod4));
+                        }
+                        SirExpr::Int(_) => {
+                            out.extend(Self::specialize_stmts_mod4(then_body, iter_slot, lane_mod4));
+                        }
+                        other_c => out.push(SirStmt::If {
+                            cond: other_c,
+                            then_body: Self::specialize_stmts_mod4(then_body, iter_slot, lane_mod4),
+                            else_body: Self::specialize_stmts_mod4(else_body, iter_slot, lane_mod4),
+                        }),
+                    }
+                }
+                other => out.push(other.clone()),
+            }
+        }
+        out
+    }
+
     fn cmp_hw_regs(&mut self, lhs: HwReg, rhs: HwReg) {
         let (l_ext, l_low) = Self::hw_reg_enc(lhs);
         let (r_ext, r_low) = Self::hw_reg_enc(rhs);
@@ -1160,6 +1432,14 @@ impl CodegenX86_64 {
                 idx,
                 val,
             } => {
+                if let SirExpr::Int(k) = idx {
+                    if *k >= 0 {
+                        self.emit_expr(val, func, name_to_idx);
+                        let elem_off = self.slot_rbp_off[*base_slot] - (*k as i32 * 8);
+                        self.emit_store_rax_rbp(elem_off);
+                        return;
+                    }
+                }
                 self.emit_expr(idx, func, name_to_idx);
                 self.code.push(0x50); // push rax (index)
                 self.emit_expr(val, func, name_to_idx);
@@ -1270,6 +1550,21 @@ impl CodegenX86_64 {
                     }
                 }
 
+                // Super-Fast Path: 4x Modulo-Specialized Unrolling when loop tests `i & 1` or `i & 3`!
+                // Statically eliminates 100% of periodic `(i & 3) == 0` branches across all 4 lanes!
+                let const_start = match start {
+                    SirExpr::Int(sv) if *sv > i64::MIN + 8 => Some(*sv),
+                    _ => None,
+                };
+                let want_unroll4 = straightline_leaf
+                    && body.len() <= 8
+                    && const_start.is_some()
+                    && self.slot_hw_reg[*iter_slot].is_some()
+                    && !Self::stmts_write_slot(body, *iter_slot)
+                    && Self::stmts_have_mod4_test(body, *iter_slot)
+                    && (imm32_end.is_some_and(|imm| imm > i32::MIN + 4)
+                        || reg_end_slot.is_some_and(|(es, _)| !Self::stmts_read_slot(body, es)));
+
                 // Fast Path: 2x Scalar Unrolled Bottom-Tested Register Loop!
                 let can_unroll2_imm = straightline_leaf
                     && body.len() <= 10
@@ -1280,7 +1575,85 @@ impl CodegenX86_64 {
                     && self.slot_hw_reg[*iter_slot].is_some()
                     && reg_end_slot.is_some_and(|(es, _)| !Self::stmts_read_slot(body, es));
 
-                if can_unroll2_imm || can_unroll2_reg {
+                if want_unroll4 {
+                    let iter_hw = self.slot_hw_reg[*iter_slot].unwrap();
+                    let sv = const_start.unwrap();
+                    // 1. Entry guard: `if iter >= end { goto exit; }`
+                    if let Some(imm) = imm32_end {
+                        self.cmp_hw_imm32(iter_hw, imm);
+                    } else if let Some((_, end_hw)) = reg_end_slot {
+                        self.cmp_hw_regs(iter_hw, end_hw);
+                    }
+                    self.emit(&[0x0F, 0x8D]); // jge exit_pos
+                    let jge_exit = self.code.len();
+                    self.emit(&[0, 0, 0, 0]);
+
+                    // 2. Prepare `end - 3` bound for 4x unrolled loop (`iter < end - 3`)
+                    if let Some(imm) = imm32_end {
+                        self.cmp_hw_imm32(iter_hw, imm - 3);
+                    } else if let Some((_, end_hw)) = reg_end_slot {
+                        self.sub_hw_imm8(end_hw, 3); // end_hw = end - 3 (safe: end > sv > MIN + 8)
+                        self.cmp_hw_regs(iter_hw, end_hw);
+                    }
+                    self.emit(&[0x0F, 0x8D]); // jge rem_pos
+                    let jge_rem = self.code.len();
+                    self.emit(&[0, 0, 0, 0]);
+
+                    while self.code.len() & 15 != 0 {
+                        self.code.push(0x90);
+                    }
+                    let unroll4_top = self.code.len();
+                    for lane in 0..4i64 {
+                        let lane_mod4 = (sv.rem_euclid(4) + lane) & 3;
+                        let spec_body = Self::specialize_stmts_mod4(body, *iter_slot, lane_mod4);
+                        for s in &spec_body {
+                            self.emit_stmt(s, func, name_to_idx);
+                        }
+                        self.inc_hw_reg(iter_hw);
+                    }
+                    if let Some(imm) = imm32_end {
+                        self.cmp_hw_imm32(iter_hw, imm - 3);
+                    } else if let Some((_, end_hw)) = reg_end_slot {
+                        self.cmp_hw_regs(iter_hw, end_hw);
+                    }
+                    self.emit(&[0x0F, 0x8C]); // jl unroll4_top
+                    let jl_unroll4 = self.code.len();
+                    self.emit(&[0, 0, 0, 0]);
+                    self.patch_rel32(jl_unroll4, unroll4_top);
+
+                    // 3. Remainder loop (0..3 iterations)
+                    let rem_pos = self.code.len();
+                    self.patch_rel32(jge_rem, rem_pos);
+                    if let Some((_, end_hw)) = reg_end_slot {
+                        self.add_hw_imm8(end_hw, 3); // restore exact original `end`!
+                        self.cmp_hw_regs(iter_hw, end_hw);
+                    } else if let Some(imm) = imm32_end {
+                        self.cmp_hw_imm32(iter_hw, imm);
+                    }
+                    self.emit(&[0x0F, 0x8D]); // jge exit_pos
+                    let jge_rem_done = self.code.len();
+                    self.emit(&[0, 0, 0, 0]);
+                    let rem_loop_top = self.code.len();
+                    for s in body {
+                        self.emit_stmt(s, func, name_to_idx);
+                    }
+                    self.inc_hw_reg(iter_hw);
+                    if let Some(imm) = imm32_end {
+                        self.cmp_hw_imm32(iter_hw, imm);
+                    } else if let Some((_, end_hw)) = reg_end_slot {
+                        self.cmp_hw_regs(iter_hw, end_hw);
+                    }
+                    self.emit(&[0x0F, 0x8C]); // jl rem_loop_top
+                    let jl_rem = self.code.len();
+                    self.emit(&[0, 0, 0, 0]);
+                    self.patch_rel32(jl_rem, rem_loop_top);
+
+                    let exit_pos = self.code.len();
+                    self.patch_rel32(jge_exit, exit_pos);
+                    self.patch_rel32(jge_rem_done, exit_pos);
+                    self.hoisted_magic_r8 = prev_r8;
+                    self.hoisted_magic_r9 = prev_r9;
+                } else if can_unroll2_imm || can_unroll2_reg {
                     let iter_hw = self.slot_hw_reg[*iter_slot].unwrap();
                     // 1. Entry guard: `if iter >= end { goto exit; }`
                     if let Some(imm) = imm32_end {
@@ -1691,6 +2064,54 @@ impl CodegenX86_64 {
         })
     }
 
+    fn try_emit_cheap_into_rcx(&mut self, e: &SirExpr, func: &SirFunc) -> bool {
+        if self.is_trivial_scalar(e, func) {
+            self.emit_trivial_into_rcx(e);
+            return true;
+        }
+        if let SirExpr::Binary {
+            op: BinOp::BitAnd,
+            lhs,
+            rhs,
+            ..
+        } = e
+        {
+            if let (SirExpr::Var(s), SirExpr::Int(mask)) = (lhs.as_ref(), rhs.as_ref()) {
+                if let Some(hw) = self.slot_hw_reg[*s] {
+                    let (ext, low3) = Self::hw_reg_enc(hw);
+                    if *mask == 0xFF {
+                        if ext == 1 {
+                            self.emit(&[0x41, 0x0F, 0xB6, 0xC8 | low3]); // movzx ecx, r12b..r15b
+                        } else {
+                            self.emit(&[0x0F, 0xB6, 0xC8 | low3]); // movzx ecx, bl
+                        }
+                        return true;
+                    }
+                    if *mask == 0xFFFF {
+                        if ext == 1 {
+                            self.emit(&[0x41, 0x0F, 0xB7, 0xC8 | low3]); // movzx ecx, r12w..r15w
+                        } else {
+                            self.emit(&[0x0F, 0xB7, 0xC8 | low3]); // movzx ecx, bx
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+        if let SirExpr::Popcnt(inner) = e {
+            if self.cpu.popcnt {
+                if let SirExpr::Var(s) = inner.as_ref() {
+                    if let Some(hw) = self.slot_hw_reg[*s] {
+                        let (ext, low3) = Self::hw_reg_enc(hw);
+                        self.emit(&[0xF3, 0x48 | ext, 0x0F, 0xB8, 0xC8 | low3]); // popcnt rcx, <hw>
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn emit_accum_rhs_into_hw(
         &mut self,
         hw: HwReg,
@@ -1707,6 +2128,29 @@ impl CodegenX86_64 {
         } = rhs
         {
             if !Self::expr_reads_slot(a, slot) && !Self::expr_reads_slot(b, slot) {
+                // Keep accumulator recurrence at 1-cycle latency (`add rax, rcx; add <hw>, rax`)
+                // instead of two serial `add <hw>, rax` writes when one operand loads directly into `rcx`!
+                if matches!(
+                    b.as_ref(),
+                    SirExpr::Binary {
+                        op: BinOp::BitAnd,
+                        lhs: _,
+                        rhs: _,
+                        ..
+                    } | SirExpr::Popcnt(_)
+                        | SirExpr::Var(_)
+                        | SirExpr::Int(_)
+                        | SirExpr::Bool(_)
+                ) {
+                    let snap = self.code.len();
+                    self.emit_expr(a, func, name_to_idx);
+                    if self.try_emit_cheap_into_rcx(b, func) {
+                        self.emit(&[0x48, 0x01, 0xC8]); // add rax, rcx (off critical `hw` chain!)
+                        self.add_hw_reg_rax(hw); // single 1-cycle update to `hw`!
+                        return;
+                    }
+                    self.code.truncate(snap);
+                }
                 self.emit_accum_rhs_into_hw(hw, slot, a, func, name_to_idx);
                 self.emit_accum_rhs_into_hw(hw, slot, b, func, name_to_idx);
                 return;
@@ -1903,10 +2347,19 @@ impl CodegenX86_64 {
                 }
             }
             SirExpr::Popcnt(inner) => {
-                self.emit_expr(inner, func, name_to_idx);
                 if self.cpu.popcnt {
+                    if let SirExpr::Var(s) = inner.as_ref() {
+                        if let Some(hw) = self.slot_hw_reg[*s] {
+                            let (ext, low3) = Self::hw_reg_enc(hw);
+                            self.emit(&[0x31, 0xC0]); // xor eax, eax (0-cycle false-dep break)
+                            self.emit(&[0xF3, 0x48 | ext, 0x0F, 0xB8, 0xC0 | low3]); // popcnt rax, <hw>
+                            return;
+                        }
+                    }
+                    self.emit_expr(inner, func, name_to_idx);
                     self.emit(&[0xF3, 0x48, 0x0F, 0xB8, 0xC0]); // hardware `popcnt rax, rax`
                 } else {
+                    self.emit_expr(inner, func, name_to_idx);
                     self.emit(&[0x48, 0x89, 0xC2, 0x48, 0xD1, 0xEA]);
                     self.emit_mov_rcx_imm(0x5555_5555_5555_5555u64 as i64);
                     self.emit(&[0x48, 0x21, 0xCA, 0x48, 0x29, 0xD0]);
@@ -2152,7 +2605,8 @@ impl CodegenX86_64 {
                         self.emit(&[0x48, 0x0F, 0x45, 0xC1]);
                     }
                 } else {
-                    // Flag-fused branched Select (skips evaluating untaken arm completely!)
+                    // Flag-fused branched Select with automatic 2-byte `rel8` jump compaction!
+                    let relocs_before = self.relocs.len();
                     let jcc_else = self.emit_cond_jump_false(cond, func, name_to_idx);
                     self.emit_expr(then_val, func, name_to_idx);
                     let jmp = self.emit_jmp_placeholder();
@@ -2161,6 +2615,36 @@ impl CodegenX86_64 {
                     self.emit_expr(else_val, func, name_to_idx);
                     let end_pos = self.code.len();
                     self.patch_rel32(jmp, end_pos);
+
+                    // Compact `E9 rel32` -> `EB rel8` (saves 3B) & `0F 8x rel32` -> `7x rel8` (saves 4B)
+                    // whenever pure relative expressions fit within signed 8-bit displacement!
+                    if self.relocs.len() == relocs_before {
+                        let mut cur_else = else_pos;
+                        let else_len = end_pos - else_pos;
+                        if else_len <= 127 && jmp >= 1 && self.code[jmp - 1] == 0xE9 {
+                            let jmp_op = jmp - 1;
+                            self.code[jmp_op] = 0xEB;
+                            self.code[jmp_op + 1] = else_len as u8;
+                            self.code.copy_within(else_pos..end_pos, jmp_op + 2);
+                            self.code.truncate(end_pos - 3);
+                            cur_else = jmp_op + 2;
+                            self.patch_rel32(jcc_else, cur_else);
+                        }
+                        let then_plus_jmp_len = cur_else - (jcc_else + 4);
+                        if then_plus_jmp_len <= 127
+                            && jcc_else >= 2
+                            && self.code[jcc_else - 2] == 0x0F
+                            && (0x80..=0x8F).contains(&self.code[jcc_else - 1])
+                        {
+                            let jcc_op = jcc_else - 2;
+                            let short_cc = self.code[jcc_else - 1] - 0x10; // 0x84->0x74, 0x85->0x75, etc.
+                            let total_end = self.code.len();
+                            self.code[jcc_op] = short_cc;
+                            self.code[jcc_op + 1] = then_plus_jmp_len as u8;
+                            self.code.copy_within((jcc_else + 4)..total_end, jcc_op + 2);
+                            self.code.truncate(total_end - 4);
+                        }
+                    }
                 }
             }
             SirExpr::Lea {
@@ -2961,8 +3445,8 @@ impl CodegenX86_64 {
                     // Eliminates `mov r8, rax`, `add rdx, r8`, `mov rcx, rdx`, `shr rcx, 63`, `lea`,
                     // AND uses loop-hoisted `r8`/`r9` multipliers (`mul r8` = 3 bytes!) when available!
                     if op == BinOp::Div && lhs_iv.lo >= 0 {
-                        self.emit_expr(lhs, func, name_to_idx);
                         if (*d as u64).is_power_of_two() {
+                            self.emit_expr(lhs, func, name_to_idx);
                             let k = d.trailing_zeros() as u8;
                             if k > 0 {
                                 self.emit(&[0x48, 0xC1, 0xE8, k]); // shr rax, k
@@ -2970,6 +3454,36 @@ impl CodegenX86_64 {
                             return;
                         }
                         let (m, shift, _) = magic_signed_i64(*d);
+                        // BMI2 `mulx rax, rcx, r8/r9/rcx` (writes high64 directly into `rax`,
+                        // saving `mov rax, rdx` AND reading register-allocated `lhs` into `rdx`)!
+                        if self.cpu.bmi2 {
+                            if let SirExpr::Var(s) = lhs {
+                                if let Some(hw) = self.slot_hw_reg[*s] {
+                                    let (ext, low3) = Self::hw_reg_enc(hw);
+                                    self.emit(&[0x48 | (ext << 2), 0x89, 0xC2 | (low3 << 3)]); // mov rdx, <hw>
+                                } else {
+                                    self.emit_expr(lhs, func, name_to_idx);
+                                    self.emit(&[0x48, 0x89, 0xC2]); // mov rdx, rax
+                                }
+                            } else {
+                                self.emit_expr(lhs, func, name_to_idx);
+                                self.emit(&[0x48, 0x89, 0xC2]); // mov rdx, rax
+                            }
+                            if self.hoisted_magic_r8 == Some(m) {
+                                self.emit(&[0xC4, 0xC2, 0xF3, 0xF6, 0xC0]); // mulx rax, rcx, r8
+                            } else if self.hoisted_magic_r9 == Some(m) {
+                                self.emit(&[0xC4, 0xC2, 0xF3, 0xF6, 0xC1]); // mulx rax, rcx, r9
+                            } else {
+                                self.emit_mov_rcx_imm(m);
+                                self.emit(&[0xC4, 0xE2, 0xF3, 0xF6, 0xC1]); // mulx rax, rcx, rcx
+                            }
+                            if shift > 0 {
+                                self.emit(&[0x48, 0xC1, 0xE8, shift]); // shr rax, shift
+                            }
+                            return;
+                        }
+
+                        self.emit_expr(lhs, func, name_to_idx);
                         if self.hoisted_magic_r8 == Some(m) {
                             self.emit(&[0x49, 0xF7, 0xE0]); // mul r8 -> rdx = unsigned_high64(rax * r8)
                         } else if self.hoisted_magic_r9 == Some(m) {
@@ -3182,16 +3696,127 @@ impl CodegenX86_64 {
         // 1. Trivial scalar `rhs` -> load directly into `rcx`!
         // 2. Pure subexpression `rhs` -> hold `lhs` in volatile scratch register `r10`/`r11` (ZERO stack memory!)
         //    and fuse commutative ops directly (`add/imul/and/or/xor rax, r10/r11`)!
+        if let SirExpr::Var(s) = rhs {
+            if !matches!(
+                func.locals[*s].ty,
+                Type::Str | Type::Array(_, _) | Type::Struct(_)
+            ) {
+                if let Some(hw) = self.slot_hw_reg[*s] {
+                    let (ext, low3) = Self::hw_reg_enc(hw);
+                    match op {
+                        BinOp::Add | BinOp::Sub | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                            self.emit_expr(lhs, func, name_to_idx);
+                            let opc = match op {
+                                BinOp::Add => 0x01,
+                                BinOp::Sub => 0x29,
+                                BinOp::BitAnd => 0x21,
+                                BinOp::BitOr => 0x09,
+                                _ => 0x31,
+                            };
+                            self.emit(&[0x48 | (ext << 2), opc, 0xC0 | (low3 << 3)]); // <op> rax, <hw>
+                            return;
+                        }
+                        BinOp::Mul => {
+                            self.emit_expr(lhs, func, name_to_idx);
+                            self.emit(&[0x48 | ext, 0x0F, 0xAF, 0xC0 | low3]); // imul rax, <hw>
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
         if self.is_trivial_scalar(rhs, func) {
             self.emit_expr(lhs, func, name_to_idx);
             self.emit_trivial_into_rcx(rhs);
+        } else if matches!(
+            rhs,
+            SirExpr::Binary {
+                op: BinOp::BitAnd,
+                lhs: _,
+                rhs: _,
+                ..
+            } | SirExpr::Popcnt(_)
+        ) && {
+            let snap = self.code.len();
+            self.emit_expr(lhs, func, name_to_idx);
+            if self.try_emit_cheap_into_rcx(rhs, func) {
+                true
+            } else {
+                self.code.truncate(snap);
+                false
+            }
+        } {
+            // `lhs` in `rax`, masked `rhs` (`movzx ecx, <hw>b/w`) directly in `rcx`!
         } else if self.scratch_depth < 2 && Self::expr_preserves_r10_r11(rhs) {
             let d = self.scratch_depth;
-            self.emit_expr(lhs, func, name_to_idx);
-            if d == 0 {
-                self.emit(&[0x49, 0x89, 0xC2]); // mov r10, rax
-            } else {
-                self.emit(&[0x49, 0x89, 0xC3]); // mov r11, rax
+            let dst_low = if d == 0 { 2 } else { 3 }; // r10=2, r11=3
+            let mut emitted_into_scratch = false;
+            if let SirExpr::Blsr(inner) = lhs {
+                if self.cpu.bmi1 {
+                    if let SirExpr::Var(s) = inner.as_ref() {
+                        if let Some(hw) = self.slot_hw_reg[*s] {
+                            let (ext, low3) = Self::hw_reg_enc(hw);
+                            let byte1 = if ext == 1 { 0xC2 } else { 0xE2 };
+                            let byte2 = if d == 0 { 0xA8 } else { 0xA0 }; // ~vvvv: r10 -> 0xA8, r11 -> 0xA0
+                            self.emit(&[0xC4, byte1, byte2, 0xF3, 0xC8 | low3]); // `blsr r10/r11, <hw>`!
+                            emitted_into_scratch = true;
+                        }
+                    }
+                }
+            } else if let SirExpr::Binary {
+                op: BinOp::Add,
+                lhs: l1,
+                rhs: l2,
+                ..
+            } = lhs
+            {
+                if let (SirExpr::Var(s1), SirExpr::Var(s2)) = (l1.as_ref(), l2.as_ref()) {
+                    if !matches!(func.locals[*s1].ty, Type::Str)
+                        && !matches!(func.locals[*s2].ty, Type::Str)
+                    {
+                        if let (Some(hw1), Some(hw2)) =
+                            (self.slot_hw_reg[*s1], self.slot_hw_reg[*s2])
+                        {
+                            let (mut ext1, mut low1) = Self::hw_reg_enc(hw1);
+                            let (mut ext2, mut low2) = Self::hw_reg_enc(hw2);
+                            if low1 == 5 && low2 != 5 {
+                                std::mem::swap(&mut ext1, &mut ext2);
+                                std::mem::swap(&mut low1, &mut low2);
+                            }
+                            if low1 != 5 {
+                                // Single 1-cycle 2-operand `lea r10/r11, [<hw1> + <hw2>]` (no disp, scale=1)!
+                                self.emit(&[
+                                    0x4C | (ext2 << 1) | ext1,
+                                    0x8D,
+                                    0x04 | (dst_low << 3),
+                                    (low2 << 3) | low1,
+                                ]);
+                            } else {
+                                self.emit(&[0x49 | (ext1 << 2), 0x89, 0xC0 | (low1 << 3) | dst_low]);
+                                self.emit(&[0x49 | (ext2 << 2), 0x01, 0xC0 | (low2 << 3) | dst_low]);
+                            }
+                            emitted_into_scratch = true;
+                        }
+                    }
+                }
+            } else if let SirExpr::Var(s) = lhs {
+                if !matches!(func.locals[*s].ty, Type::Str) {
+                    if let Some(hw) = self.slot_hw_reg[*s] {
+                        let (ext, low3) = Self::hw_reg_enc(hw);
+                        self.emit(&[0x49 | (ext << 2), 0x89, 0xC0 | (low3 << 3) | dst_low]); // `mov r10/r11, <hw>`!
+                        emitted_into_scratch = true;
+                    }
+                }
+            }
+            if !emitted_into_scratch {
+                self.emit_expr(lhs, func, name_to_idx);
+                if d == 0 {
+                    self.emit(&[0x49, 0x89, 0xC2]); // mov r10, rax
+                } else {
+                    self.emit(&[0x49, 0x89, 0xC3]); // mov r11, rax
+                }
             }
             self.scratch_depth = d + 1;
             self.emit_expr(rhs, func, name_to_idx);
@@ -3487,6 +4112,69 @@ impl CodegenX86_64 {
             }
         }
 
+        // Ultra-fast stackless, `rsi`-free unrolled 256-bit AVX2 4-accumulator (`ymm0..ymm3`) path
+        // for statically sized `[int; N]` arrays (`4 <= N <= 256`, including `[int; 100]`):
+        // addresses `[rbp + disp]` directly with ZERO `push/pop`, ZERO `lea rsi`, ZERO inner branches,
+        // and ZERO `vzeroupper` transition stalls!
+        if self.cpu.avx2 {
+            if let (SirExpr::Int(0), SirExpr::Int(n), SirExpr::Int(0)) = (start, end, init) {
+                let n_usz = *n as usize;
+                if (4..=256).contains(&n_usz) {
+                    let base_disp = -self.slot_rbp_off[base_slot];
+                    let vec_chunks = n_usz / 4; // 4 x i64 (32 bytes) per `ymm`
+                    let n_acc = vec_chunks.min(4);
+
+                    for a in 0..n_acc {
+                        let disp = base_disp + (a * 32) as i32;
+                        let reg = a as u8;
+                        if (-128..=127).contains(&disp) {
+                            self.emit(&[0xC5, 0xFE, 0x6F, 0x45 | (reg << 3), disp as i8 as u8]);
+                        } else {
+                            self.emit(&[0xC5, 0xFE, 0x6F, 0x85 | (reg << 3)]);
+                            self.emit(&disp.to_le_bytes());
+                        }
+                    }
+                    for c in n_acc..vec_chunks {
+                        let acc = (c & 3) as u8;
+                        let disp = base_disp + (c * 32) as i32;
+                        let vex2 = 0xFD - (acc << 3);
+                        if (-128..=127).contains(&disp) {
+                            self.emit(&[0xC5, vex2, 0xD4, 0x45 | (acc << 3), disp as i8 as u8]);
+                        } else {
+                            self.emit(&[0xC5, vex2, 0xD4, 0x85 | (acc << 3)]);
+                            self.emit(&disp.to_le_bytes());
+                        }
+                    }
+                    if n_acc == 4 {
+                        self.emit(&[0xC5, 0xFD, 0xD4, 0xC2]); // vpaddq ymm0, ymm0, ymm2
+                        self.emit(&[0xC5, 0xF5, 0xD4, 0xCB]); // vpaddq ymm1, ymm1, ymm3
+                        self.emit(&[0xC5, 0xFD, 0xD4, 0xC1]); // vpaddq ymm0, ymm0, ymm1
+                    } else if n_acc == 3 {
+                        self.emit(&[0xC5, 0xFD, 0xD4, 0xC1]); // vpaddq ymm0, ymm0, ymm1
+                        self.emit(&[0xC5, 0xFD, 0xD4, 0xC2]); // vpaddq ymm0, ymm0, ymm2
+                    } else if n_acc == 2 {
+                        self.emit(&[0xC5, 0xFD, 0xD4, 0xC1]); // vpaddq ymm0, ymm0, ymm1
+                    }
+                    self.emit(&[0xC4, 0xE3, 0x7D, 0x39, 0xC1, 0x01]); // vextracti128 xmm1, ymm0, 1
+                    self.emit(&[0xC5, 0xF9, 0xD4, 0xC1]);             // vpaddq xmm0, xmm0, xmm1
+                    self.emit(&[0xC5, 0xF1, 0x73, 0xD8, 0x08]);       // vpsrldq xmm1, xmm0, 8
+                    self.emit(&[0xC5, 0xF9, 0xD4, 0xC1]);             // vpaddq xmm0, xmm0, xmm1
+                    self.emit(&[0xC4, 0xE1, 0xF9, 0x7E, 0xC0]);       // vmovq rax, xmm0
+
+                    for k in (vec_chunks * 4)..n_usz {
+                        let disp = base_disp + (k * 8) as i32;
+                        if (-128..=127).contains(&disp) {
+                            self.emit(&[0x48, 0x03, 0x45, disp as i8 as u8]); // add rax, [rbp + disp8]
+                        } else {
+                            self.emit(&[0x48, 0x03, 0x85]); // add rax, [rbp + disp32]
+                            self.emit(&disp.to_le_bytes());
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
         self.emit_expr(init, func, name_to_idx);
         self.code.push(0x50); // push init
         self.emit_expr(start, func, name_to_idx);
@@ -3526,7 +4214,6 @@ impl CodegenX86_64 {
             self.emit(&[0xC5, 0xF1, 0x73, 0xD8, 0x08]);             // vpsrldq xmm1, xmm0, 8
             self.emit(&[0xC5, 0xF9, 0xD4, 0xC1]);                   // vpaddq xmm0, xmm0, xmm1
             self.emit(&[0xC4, 0xE1, 0xF9, 0x7E, 0xC0]);             // vmovq rax, xmm0
-            self.emit(&[0xC5, 0xF8, 0x77]);                         // vzeroupper
             self.emit(&[0x4C, 0x01, 0xC0]);                         // add rax, r8
 
             let tail_loop = self.code.len();
@@ -3564,7 +4251,6 @@ impl CodegenX86_64 {
             self.emit(&[0xC5, 0xF1, 0x73, 0xD8, 0x08]);       // vpsrldq xmm1, xmm0, 8
             self.emit(&[0xC5, 0xF9, 0xD4, 0xC1]);             // vpaddq xmm0, xmm0, xmm1
             self.emit(&[0xC4, 0xE1, 0xF9, 0x7E, 0xC0]);       // vmovq rax, xmm0
-            self.emit(&[0xC5, 0xF8, 0x77]);                   // vzeroupper
             self.emit(&[0x4C, 0x01, 0xC0]);                   // add rax, r8
 
             let tail_loop = self.code.len();
