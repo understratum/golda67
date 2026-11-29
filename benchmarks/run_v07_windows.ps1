@@ -265,7 +265,7 @@ fn exec_collatz_vm(a: i64, b: i64) -> i64 {
                 pc += 4;
             }
             7 => {
-                regs[(code[upc + 1] & 3] as usize] = regs[(code[upc + 2] & 3) as usize] & code[upc + 3];
+                regs[(code[upc + 1] & 3) as usize] = regs[(code[upc + 2] & 3) as usize] & code[upc + 3];
                 pc += 4;
             }
             8 => {
@@ -292,8 +292,10 @@ fn main() {
     let base = black_box(27i64);
     let runs = black_box(2_000_000i64);
     let mut total: i64 = 0;
-    for k in 0..runs {
+    let mut k = 0i64;
+    while k < runs {
         total = total.wrapping_add(exec_collatz_vm(base + (k & 1), 0));
+        k += 1;
     }
     assert_eq!(total, 129_000_000);
 }
