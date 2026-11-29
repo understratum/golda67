@@ -837,7 +837,370 @@ fn run_dce_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport) -> Vec<SirStm
             other => out.push(other),
         }
     }
-    out
+    forward_single_use_lets(out, report)
+}
+
+fn is_pure_scalar_forwardable(e: &SirExpr) -> bool {
+    match e {
+        SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::FloatBits(_) | SirExpr::Var(_) => true,
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a) => is_pure_scalar_forwardable(a),
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs)
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs) => {
+            is_pure_scalar_forwardable(lhs) && is_pure_scalar_forwardable(rhs)
+        }
+        SirExpr::Lea { base, index, .. } => {
+            base.as_ref().is_none_or(|b| is_pure_scalar_forwardable(b))
+                && is_pure_scalar_forwardable(index)
+        }
+        SirExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        }
+        | SirExpr::Fma {
+            a: cond,
+            b: then_val,
+            c: else_val,
+        } => {
+            is_pure_scalar_forwardable(cond)
+                && is_pure_scalar_forwardable(then_val)
+                && is_pure_scalar_forwardable(else_val)
+        }
+        _ => false,
+    }
+}
+
+fn count_slot_reads_expr(e: &SirExpr, target: usize) -> usize {
+    match e {
+        SirExpr::Var(s) => usize::from(*s == target),
+        SirExpr::Index { base_slot, idx, .. } => {
+            usize::from(*base_slot == target) + count_slot_reads_expr(idx, target)
+        }
+        SirExpr::SafeGetOr {
+            base_slot,
+            idx,
+            fallback,
+            ..
+        } => {
+            usize::from(*base_slot == target)
+                + count_slot_reads_expr(idx, target)
+                + count_slot_reads_expr(fallback, target)
+        }
+        SirExpr::FieldLoad { base_slot, .. } => usize::from(*base_slot == target),
+        SirExpr::ArrayLit { elems, .. } | SirExpr::StructLit { fields: elems, .. } => {
+            elems.iter().map(|x| count_slot_reads_expr(x, target)).sum()
+        }
+        SirExpr::ArrayRepeat { val, .. } => count_slot_reads_expr(val, target),
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a)
+        | SirExpr::ClosedFormSquareSum { end: a }
+        | SirExpr::ClosedFormXorZeroToN { end: a } => count_slot_reads_expr(a, target),
+        SirExpr::ClosedFormLinearSum { start, end, .. } => {
+            count_slot_reads_expr(start, target) + count_slot_reads_expr(end, target)
+        }
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => {
+            count_slot_reads_expr(lhs, target) + count_slot_reads_expr(rhs, target)
+        }
+        SirExpr::RuntimeDivMagic {
+            dividend,
+            divisor,
+            mul_slot,
+            shift_slot,
+        } => {
+            usize::from(*mul_slot == target)
+                + usize::from(*shift_slot == target)
+                + count_slot_reads_expr(dividend, target)
+                + count_slot_reads_expr(divisor, target)
+        }
+        SirExpr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        }
+        | SirExpr::Fma { a, b, c } => {
+            count_slot_reads_expr(a, target)
+                + count_slot_reads_expr(b, target)
+                + count_slot_reads_expr(c, target)
+        }
+        SirExpr::Lea { base, index, .. } => {
+            base.as_ref().map_or(0, |b| count_slot_reads_expr(b, target))
+                + count_slot_reads_expr(index, target)
+        }
+        SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
+            args.iter().map(|a| count_slot_reads_expr(a, target)).sum()
+        }
+        SirExpr::ParReduce {
+            start,
+            end,
+            init,
+            body_expr,
+            ..
+        } => {
+            count_slot_reads_expr(start, target)
+                + count_slot_reads_expr(end, target)
+                + count_slot_reads_expr(init, target)
+                + count_slot_reads_expr(body_expr, target)
+        }
+        _ => 0,
+    }
+}
+
+fn count_slot_reads_stmt(s: &SirStmt, target: usize) -> usize {
+    match s {
+        SirStmt::Let { init, .. }
+        | SirStmt::Assign { val: init, .. }
+        | SirStmt::Expr(init)
+        | SirStmt::Return(Some(init)) => count_slot_reads_expr(init, target),
+        SirStmt::IndexAssign {
+            base_slot,
+            idx,
+            val,
+        } => {
+            usize::from(*base_slot == target)
+                + count_slot_reads_expr(idx, target)
+                + count_slot_reads_expr(val, target)
+        }
+        SirStmt::FieldAssign { base_slot, val, .. } => {
+            usize::from(*base_slot == target) + count_slot_reads_expr(val, target)
+        }
+        SirStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            count_slot_reads_expr(cond, target)
+                + then_body.iter().map(|x| count_slot_reads_stmt(x, target)).sum::<usize>()
+                + else_body.iter().map(|x| count_slot_reads_stmt(x, target)).sum::<usize>()
+        }
+        SirStmt::While { cond, body } => {
+            count_slot_reads_expr(cond, target)
+                + body.iter().map(|x| count_slot_reads_stmt(x, target)).sum::<usize>()
+        }
+        SirStmt::ForRange {
+            start, end, body, ..
+        } => {
+            count_slot_reads_expr(start, target)
+                + count_slot_reads_expr(end, target)
+                + body.iter().map(|x| count_slot_reads_stmt(x, target)).sum::<usize>()
+        }
+        SirStmt::Switch {
+            scrut,
+            cases,
+            default_body,
+        } => {
+            count_slot_reads_expr(scrut, target)
+                + cases
+                    .iter()
+                    .flat_map(|(_, cb)| cb.iter())
+                    .map(|x| count_slot_reads_stmt(x, target))
+                    .sum::<usize>()
+                + default_body
+                    .iter()
+                    .map(|x| count_slot_reads_stmt(x, target))
+                    .sum::<usize>()
+        }
+        SirStmt::TailCallSelf { args } => {
+            args.iter().map(|a| count_slot_reads_expr(a, target)).sum()
+        }
+        SirStmt::SimdVecLoop {
+            dst_slot,
+            src_a,
+            src_b,
+            ..
+        } => {
+            usize::from(*dst_slot == target)
+                + usize::from(*src_a == target)
+                + src_b.map_or(0, |b| usize::from(b == target))
+        }
+        SirStmt::Prefetch { base_slot, idx } => {
+            usize::from(*base_slot == target) + count_slot_reads_expr(idx, target)
+        }
+        SirStmt::Return(None) | SirStmt::Break | SirStmt::Continue => 0,
+    }
+}
+
+fn subst_slot_in_expr(e: &mut SirExpr, target: usize, repl: &SirExpr) {
+    match e {
+        SirExpr::Var(s) if *s == target => *e = repl.clone(),
+        SirExpr::Index { idx, .. } => subst_slot_in_expr(idx, target, repl),
+        SirExpr::SafeGetOr { idx, fallback, .. } => {
+            subst_slot_in_expr(idx, target, repl);
+            subst_slot_in_expr(fallback, target, repl);
+        }
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a)
+        | SirExpr::ClosedFormSquareSum { end: a }
+        | SirExpr::ClosedFormXorZeroToN { end: a } => subst_slot_in_expr(a, target, repl),
+        SirExpr::ClosedFormLinearSum { start, end, .. } => {
+            subst_slot_in_expr(start, target, repl);
+            subst_slot_in_expr(end, target, repl);
+        }
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => {
+            subst_slot_in_expr(lhs, target, repl);
+            subst_slot_in_expr(rhs, target, repl);
+        }
+        SirExpr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        }
+        | SirExpr::Fma { a, b, c } => {
+            subst_slot_in_expr(a, target, repl);
+            subst_slot_in_expr(b, target, repl);
+            subst_slot_in_expr(c, target, repl);
+        }
+        SirExpr::Lea { base, index, .. } => {
+            if let Some(b) = base {
+                subst_slot_in_expr(b, target, repl);
+            }
+            subst_slot_in_expr(index, target, repl);
+        }
+        SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
+            for a in args {
+                subst_slot_in_expr(a, target, repl);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn subst_slot_in_stmt_nonloop(s: &mut SirStmt, target: usize, repl: &SirExpr) -> bool {
+    match s {
+        SirStmt::Let { init, .. }
+        | SirStmt::Assign { val: init, .. }
+        | SirStmt::Expr(init)
+        | SirStmt::Return(Some(init)) => {
+            subst_slot_in_expr(init, target, repl);
+            true
+        }
+        SirStmt::IndexAssign {
+            base_slot,
+            idx,
+            val,
+        } if *base_slot != target => {
+            subst_slot_in_expr(idx, target, repl);
+            subst_slot_in_expr(val, target, repl);
+            true
+        }
+        SirStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            if then_body
+                .iter()
+                .chain(else_body.iter())
+                .any(|x| matches!(x, SirStmt::ForRange { .. } | SirStmt::While { .. }))
+            {
+                return false;
+            }
+            subst_slot_in_expr(cond, target, repl);
+            for x in then_body {
+                if !subst_slot_in_stmt_nonloop(x, target, repl) {
+                    return false;
+                }
+            }
+            for x in else_body {
+                if !subst_slot_in_stmt_nonloop(x, target, repl) {
+                    return false;
+                }
+            }
+            true
+        }
+        SirStmt::TailCallSelf { args } => {
+            for a in args {
+                subst_slot_in_expr(a, target, repl);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn forward_single_use_lets(mut stmts: Vec<SirStmt>, report: &mut SuperoptReport) -> Vec<SirStmt> {
+    let mut i = 0;
+    while i < stmts.len() {
+        let candidate = match &stmts[i] {
+            SirStmt::Let { slot, init }
+                if is_pure_scalar_forwardable(init) && !expr_reads_slot(init, *slot) =>
+            {
+                Some((*slot, init.clone()))
+            }
+            _ => None,
+        };
+        if let Some((slot, init)) = candidate {
+            let rest = &stmts[i + 1..];
+            let mut written_after = HashSet::new();
+            let mut mem_unused = HashSet::new();
+            collect_mutations(rest, &mut written_after, &mut mem_unused);
+            let total_reads: usize = rest.iter().map(|s| count_slot_reads_stmt(s, slot)).sum();
+            if !written_after.contains(&slot) && total_reads == 1 {
+                let mut deps = HashSet::new();
+                collect_read_slots_expr(&init, &mut deps);
+                if let Some(rel_use) = rest.iter().position(|s| count_slot_reads_stmt(s, slot) == 1)
+                {
+                    let mut between_writes = HashSet::new();
+                    let mut between_mems = HashSet::new();
+                    collect_mutations(&rest[..rel_use], &mut between_writes, &mut between_mems);
+                    let can_subst = deps.is_disjoint(&between_writes)
+                        && !matches!(
+                            rest[rel_use],
+                            SirStmt::ForRange { .. }
+                                | SirStmt::While { .. }
+                                | SirStmt::Switch { .. }
+                        );
+                    if can_subst {
+                        let target_idx = i + 1 + rel_use;
+                        let mut trial = stmts[target_idx].clone();
+                        if subst_slot_in_stmt_nonloop(&mut trial, slot, &init) {
+                            stmts[target_idx] = trial;
+                            stmts.remove(i);
+                            report.dce_eliminations += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    stmts
 }
 
 fn is_cheap_forwardable(e: &SirExpr) -> bool {
@@ -1138,3 +1501,321 @@ pub fn collect_read_slots_stmts(stmts: &[SirStmt], out: &mut HashSet<usize>) {
         }
     }
 }
+
+/// Post-EGraph/STOKE scalar codegen preparation:
+/// 1. Re-stamps proven non-negative `Interval` (`[0, i64::MAX]`) onto `SirExpr::Binary` operands
+///    derived from `ForRange` induction variables (`start >= 0`), unlocking 3-instruction hoisted
+///    unsigned Granlund-Montgomery `mul r8`/`mul r9` and 2x scalar loop unrolling!
+/// 2. Reassociates `(acc + a) + b` -> `acc + (a + b)` on self-accumulating `Assign` statements
+///    so `acc` updates in-place (`add <hw_reg>, rax`) while keeping `a` at `scratch_depth == 0`!
+pub fn finalize_scalar_codegen_prep(func: &mut SirFunc) {
+    let mut nonneg = HashSet::new();
+    prep_stmts(&mut func.body, &mut nonneg);
+}
+
+fn expr_proven_nonneg(e: &SirExpr, nonneg_slots: &HashSet<usize>) -> bool {
+    match e {
+        SirExpr::Int(v) => *v >= 0,
+        SirExpr::Bool(_) => true,
+        SirExpr::Var(s) => nonneg_slots.contains(s),
+        SirExpr::Popcnt(_) | SirExpr::Tzcnt(_) | SirExpr::Lzcnt(_) => true,
+        SirExpr::Binary {
+            op: BinOp::BitAnd,
+            lhs,
+            rhs,
+            ..
+        } => expr_proven_nonneg(lhs, nonneg_slots) || expr_proven_nonneg(rhs, nonneg_slots),
+        SirExpr::Binary {
+            op: BinOp::Div | BinOp::Rem | BinOp::Shr,
+            lhs,
+            rhs,
+            ..
+        } => expr_proven_nonneg(lhs, nonneg_slots) && expr_proven_nonneg(rhs, nonneg_slots),
+        SirExpr::Select {
+            then_val, else_val, ..
+        } => expr_proven_nonneg(then_val, nonneg_slots) && expr_proven_nonneg(else_val, nonneg_slots),
+        _ => false,
+    }
+}
+
+fn stamp_nonneg_expr(e: &mut SirExpr, nonneg_slots: &HashSet<usize>) {
+    match e {
+        SirExpr::Binary {
+            lhs,
+            rhs,
+            lhs_iv,
+            rhs_iv,
+            ..
+        } => {
+            stamp_nonneg_expr(lhs, nonneg_slots);
+            stamp_nonneg_expr(rhs, nonneg_slots);
+            if lhs_iv.lo < 0 && expr_proven_nonneg(lhs, nonneg_slots) {
+                *lhs_iv = Interval::range(0, i128::from(i64::MAX));
+            }
+            if rhs_iv.lo < 0 && expr_proven_nonneg(rhs, nonneg_slots) {
+                *rhs_iv = Interval::range(0, i128::from(i64::MAX));
+            }
+        }
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a)
+        | SirExpr::Index { idx: a, .. } => stamp_nonneg_expr(a, nonneg_slots),
+        SirExpr::SafeGetOr { idx, fallback, .. } => {
+            stamp_nonneg_expr(idx, nonneg_slots);
+            stamp_nonneg_expr(fallback, nonneg_slots);
+        }
+        SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => {
+            stamp_nonneg_expr(lhs, nonneg_slots);
+            stamp_nonneg_expr(rhs, nonneg_slots);
+        }
+        SirExpr::Lea { base, index, .. } => {
+            if let Some(b) = base {
+                stamp_nonneg_expr(b, nonneg_slots);
+            }
+            stamp_nonneg_expr(index, nonneg_slots);
+        }
+        SirExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        }
+        | SirExpr::Fma {
+            a: cond,
+            b: then_val,
+            c: else_val,
+        }
+        | SirExpr::Clamp(cond, then_val, else_val) => {
+            stamp_nonneg_expr(cond, nonneg_slots);
+            stamp_nonneg_expr(then_val, nonneg_slots);
+            stamp_nonneg_expr(else_val, nonneg_slots);
+        }
+        SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
+            for a in args {
+                stamp_nonneg_expr(a, nonneg_slots);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn try_reassociate_acc_add(slot: usize, val: &mut SirExpr) {
+    // Rewrite `(Var(slot) + a) + b` -> `Var(slot) + (a + b)` (exact 2's complement associativity!)
+    let taken = std::mem::replace(val, SirExpr::Int(0));
+    *val = match taken {
+        SirExpr::Binary {
+            op: BinOp::Add,
+            lhs,
+            rhs: b,
+            lhs_iv,
+            rhs_iv,
+        } => match *lhs {
+            SirExpr::Binary {
+                op: BinOp::Add,
+                lhs: inner_l,
+                rhs: inner_r,
+                ..
+            } if matches!(*inner_l, SirExpr::Var(s) if s == slot) => SirExpr::Binary {
+                op: BinOp::Add,
+                lhs: inner_l,
+                rhs: Box::new(SirExpr::Binary {
+                    op: BinOp::Add,
+                    lhs: inner_r,
+                    rhs: b,
+                    lhs_iv: Interval::full_i64(),
+                    rhs_iv: Interval::full_i64(),
+                }),
+                lhs_iv: Interval::full_i64(),
+                rhs_iv: Interval::full_i64(),
+            },
+            SirExpr::Binary {
+                op: BinOp::Add,
+                lhs: inner_l,
+                rhs: inner_r,
+                ..
+            } if matches!(*inner_r, SirExpr::Var(s) if s == slot) => SirExpr::Binary {
+                op: BinOp::Add,
+                lhs: inner_r,
+                rhs: Box::new(SirExpr::Binary {
+                    op: BinOp::Add,
+                    lhs: inner_l,
+                    rhs: b,
+                    lhs_iv: Interval::full_i64(),
+                    rhs_iv: Interval::full_i64(),
+                }),
+                lhs_iv: Interval::full_i64(),
+                rhs_iv: Interval::full_i64(),
+            },
+            other_lhs => SirExpr::Binary {
+                op: BinOp::Add,
+                lhs: Box::new(other_lhs),
+                rhs: b,
+                lhs_iv,
+                rhs_iv,
+            },
+        },
+        other => other,
+    };
+}
+
+fn collect_written_slots_stmt(s: &SirStmt, out: &mut HashSet<usize>) {
+    match s {
+        SirStmt::Let { slot, .. } | SirStmt::Assign { slot, .. } => {
+            out.insert(*slot);
+        }
+        SirStmt::IndexAssign { base_slot, .. } | SirStmt::FieldAssign { base_slot, .. } => {
+            out.insert(*base_slot);
+        }
+        SirStmt::SimdVecLoop { dst_slot, .. } => {
+            out.insert(*dst_slot);
+        }
+        SirStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            for bs in then_body {
+                collect_written_slots_stmt(bs, out);
+            }
+            for bs in else_body {
+                collect_written_slots_stmt(bs, out);
+            }
+        }
+        SirStmt::While { body, .. } => {
+            for bs in body {
+                collect_written_slots_stmt(bs, out);
+            }
+        }
+        SirStmt::ForRange {
+            iter_slot, body, ..
+        } => {
+            out.insert(*iter_slot);
+            for bs in body {
+                collect_written_slots_stmt(bs, out);
+            }
+        }
+        SirStmt::Switch {
+            cases,
+            default_body,
+            ..
+        } => {
+            for (_, cb) in cases {
+                for bs in cb {
+                    collect_written_slots_stmt(bs, out);
+                }
+            }
+            for bs in default_body {
+                collect_written_slots_stmt(bs, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn prep_stmts(stmts: &mut [SirStmt], nonneg_slots: &mut HashSet<usize>) {
+    // Collect any slot mutated anywhere in this block so we never mark mutated locals non-negative
+    let mut mutated = HashSet::new();
+    for s in stmts.iter() {
+        collect_written_slots_stmt(s, &mut mutated);
+    }
+    for s in stmts.iter_mut() {
+        match s {
+            SirStmt::Let { slot, init } => {
+                stamp_nonneg_expr(init, nonneg_slots);
+                if !mutated.contains(slot) && expr_proven_nonneg(init, nonneg_slots) {
+                    nonneg_slots.insert(*slot);
+                } else {
+                    nonneg_slots.remove(slot);
+                }
+            }
+            SirStmt::Assign { slot, val } => {
+                nonneg_slots.remove(slot);
+                try_reassociate_acc_add(*slot, val);
+                stamp_nonneg_expr(val, nonneg_slots);
+            }
+            SirStmt::IndexAssign { idx, val, .. } => {
+                stamp_nonneg_expr(idx, nonneg_slots);
+                stamp_nonneg_expr(val, nonneg_slots);
+            }
+            SirStmt::FieldAssign { val, .. } | SirStmt::Expr(val) => {
+                stamp_nonneg_expr(val, nonneg_slots);
+            }
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                stamp_nonneg_expr(cond, nonneg_slots);
+                let mut t_set = nonneg_slots.clone();
+                let mut e_set = nonneg_slots.clone();
+                prep_stmts(then_body, &mut t_set);
+                prep_stmts(else_body, &mut e_set);
+            }
+            SirStmt::While { cond, body } => {
+                let mut body_mut = HashSet::new();
+                for bs in body.iter() {
+                    collect_written_slots_stmt(bs, &mut body_mut);
+                }
+                let mut inner_set: HashSet<usize> = nonneg_slots
+                    .iter()
+                    .copied()
+                    .filter(|sl| !body_mut.contains(sl))
+                    .collect();
+                stamp_nonneg_expr(cond, &inner_set);
+                prep_stmts(body, &mut inner_set);
+            }
+            SirStmt::ForRange {
+                iter_slot,
+                start,
+                end,
+                body,
+            } => {
+                stamp_nonneg_expr(start, nonneg_slots);
+                stamp_nonneg_expr(end, nonneg_slots);
+                let mut body_mut = HashSet::new();
+                for bs in body.iter() {
+                    collect_written_slots_stmt(bs, &mut body_mut);
+                }
+                let mut inner_set: HashSet<usize> = nonneg_slots
+                    .iter()
+                    .copied()
+                    .filter(|sl| !body_mut.contains(sl))
+                    .collect();
+                if !body_mut.contains(iter_slot) && expr_proven_nonneg(start, nonneg_slots) {
+                    inner_set.insert(*iter_slot);
+                }
+                prep_stmts(body, &mut inner_set);
+            }
+            SirStmt::Switch {
+                scrut,
+                cases,
+                default_body,
+            } => {
+                stamp_nonneg_expr(scrut, nonneg_slots);
+                for (_, cb) in cases {
+                    let mut c_set = nonneg_slots.clone();
+                    prep_stmts(cb, &mut c_set);
+                }
+                let mut d_set = nonneg_slots.clone();
+                prep_stmts(default_body, &mut d_set);
+            }
+            SirStmt::Return(Some(e)) => stamp_nonneg_expr(e, nonneg_slots),
+            SirStmt::TailCallSelf { args } => {
+                for a in args {
+                    stamp_nonneg_expr(a, nonneg_slots);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+

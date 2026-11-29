@@ -739,10 +739,13 @@ fn test_native_cpu_isa_specialization_vs_portable_baseline_parity() {
         "v3/native must emit BMI1 ANDN"
     );
     assert!(
-        v3_art
-            .bytes
-            .windows(5)
-            .any(|w| w == [0xC4, 0xE2, 0xF8, 0xF3, 0xC8]),
+        v3_art.bytes.windows(5).any(|w| {
+            w[0] == 0xC4
+                && (w[1] == 0xE2 || w[1] == 0xC2)
+                && w[2] == 0xF8
+                && w[3] == 0xF3
+                && (w[4] & 0xF8) == 0xC8
+        }),
         "v3/native must emit BMI1 BLSR"
     );
     assert!(
