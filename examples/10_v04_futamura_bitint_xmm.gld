@@ -1,0 +1,70 @@
+// Golda v0.4.0 Showcase:
+// 1. Zig-style Arbitrary-Bit-Width Integers (`i1..i64`, `u1..u64`) & Compact `f32`
+// 2. Zero-Copy Fat-Pointer Slices (`&[T]`, `&mut [T]`) & AVX2 Narrow `slice_sum`
+// 3. Dedicated `xmm6..xmm13` FPU RegAlloc + Direct `vfmadd231sd` (Zero GPR `movq` Shuttles)
+// 4. 9-GPR Leaf RegAlloc + 1-Instruction Reg-to-Reg Scalar & 1-Instruction SIB `[rbp + hw*S + disp32]`
+// 5. Polyvariant 1st Futamura Projection on `while`-Loop Bytecode VM Interpreters
+
+fn sum_compact_slice(s: &[u8]) -> i64 {
+    return slice_sum(s)
+}
+
+fn scale_inplace(s: &mut [u16], factor: u16) {
+    for i in 0..len(s) {
+        s[i] = u16(i64(s[i]) * i64(factor))
+    }
+}
+
+fn symplectic_step(steps: i64, seed: f64) -> i64 {
+    let mut x: f64 = seed
+    let mut v: f64 = 1.0
+    let dt: f64 = 0.0001
+    let neg_k: f64 = 0.0 - 0.0001
+    for _ in 0..steps {
+        v = @fast_math(v + x * neg_k)
+        x = @fast_math(x + v * dt)
+    }
+    return float_to_int(x * 1000000.0)
+}
+
+fn futamura_vm(input: i64) -> i64 {
+    // Opcodes: 1=PUSH, 2=ADD, 3=MUL, 4=SUB, 9=HALT -> computes ((input + 7) * 5) - 3
+    let prog: [i64; 9] = [1, 7, 2, 1, 5, 3, 1, 3, 4]
+    let mut pc: i64 = 0
+    let mut acc: i64 = input
+    let mut operand: i64 = 0
+    while pc < 9 {
+        let op: i64 = prog[pc & 7]
+        if pc == 8 {
+            acc = acc - operand
+            pc = 9
+        } else if op == 1 {
+            operand = prog[(pc + 1) & 7]
+            pc = pc + 2
+        } else if op == 2 {
+            acc = acc + operand
+            pc = pc + 1
+        } else if op == 3 {
+            acc = acc * operand
+            pc = pc + 1
+        } else {
+            pc = 9
+        }
+    }
+    return acc
+}
+
+fn main() {
+    println("=== Golda v0.4.0 Showcase ===")
+    println("bit_size_of(u23) = ", @bit_size_of(u23), ", size_of(u23) = ", @size_of(u23), " B, size_of(u8) = ", @size_of(u8), " B")
+
+    let bytes: [u8; 64] = [u8(7); 64]
+    println("AVX2 slice_sum(&[u8; 64]) = ", sum_compact_slice(&bytes))
+
+    let mut words: [u16; 8] = [u16(10), u16(20), u16(30), u16(40), u16(50), u16(60), u16(70), u16(80)]
+    scale_inplace(&mut words, u16(3))
+    println("Mutated &[u16] slice sum  = ", slice_sum(&words))
+
+    println("XMM FMA symplectic(10000) = ", symplectic_step(10000, 0.5))
+    println("1st Futamura VM(13)       = ", futamura_vm(13))
+}

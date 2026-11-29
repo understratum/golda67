@@ -1,0 +1,115 @@
+// ============================================================================
+// Golda v0.6.0 Showcase — Zero-Unsafe Hardware Driver, Kernel Contracts & LIR
+// ============================================================================
+// Demonstrates Variant A + Variant B working together with 0% `unsafe`:
+//   1. Typed `device` MMIO peripheral capabilities (`rw`/`ro`/`wo`, bitmasks,
+//      alignment & disjoint range proofs `E0501`–`E0505`, single-claim `E0503`)
+//   2. Phase-typed linear DMA (`DmaBuf` -> `dma_submit` [`sfence`] ->
+//      `DmaInFlight` -> `dma_complete` [`lfence`] -> `DmaBuf` -> `dma_free`, `E0506`)
+//   3. Compile-time `requires` / `ensures` contracts (`E0507`–`E0508`) with
+//      128-bit interval & affine relational cancellation (`result > idx`)
+//   4. `irq_safe fn` + call-graph `@max_stack_bytes` / `@is_irq_safe` (`E0509`–`E0510`)
+//   5. True Register-Direct `x86_64` LIR + Machine LICM (`golda disasm -O3 -native`)
+
+device Uart0 @ 0x4000_0000..0x4000_0100 {
+    reg THR  @ 0x00: wo u8,
+    reg LSR  @ 0x04: ro u8,
+    reg LCR  @ 0x08: rw u32 & 0x0000_00FF,
+    reg BAUD @ 0x10: rw u16 & 0x0000_FFFF,
+}
+
+device DmaEngine0 @ 0x4000_1000..0x4000_1100 {
+    reg RING_HEAD @ 0x00: rw u32 & 0x0000_003F,
+    reg CTRL      @ 0x08: rw u32 & 0x0000_FFFF,
+    reg DOORBELL  @ 0x10: wo u32,
+    reg XFER_CNT  @ 0x18: rw u64,
+}
+
+// `requires baud >= 9600` narrows `baud` to `[9600..115200]`, automatically proving
+// `baud * 16 != 0` with ZERO runtime division-by-zero check!
+pure fn calc_baud_divisor(clk_hz: int, baud: int) -> int
+    requires clk_hz >= 1_000_000 and clk_hz <= 200_000_000
+    requires baud >= 9600 and baud <= 115200
+    ensures result >= 0 and result <= 1400
+{
+    return clk_hz / (baud * 16)
+}
+
+// Affine relational contract: `result > idx` proven symbolically for `idx + 1`!
+irq_safe pure fn next_descriptor_slot(idx: int) -> int
+    requires idx >= 0 and idx < 63
+    ensures result > idx and result <= 63
+{
+    return idx + 1
+}
+
+// Interrupt-safe MMIO handler: zero heap, zero I/O, zero thread spawn, bounded stack!
+irq_safe fn dma_isr_ack(dma: DmaEngine0, completed_pkts: int[0..1024]) -> DmaEngine0 {
+    let prev = mmio_read(dma, XFER_CNT)
+    mmio_write(dma, XFER_CNT, prev + completed_pkts)
+    let next_head = next_descriptor_slot(3)
+    mmio_write(dma, RING_HEAD, next_head & 0x3F)
+    return dma
+}
+
+@comptime_assert(@is_irq_safe(next_descriptor_slot))
+@comptime_assert(@is_irq_safe(dma_isr_ack))
+@comptime_assert(@max_stack_bytes(dma_isr_ack) <= 512)
+
+fn main() {
+    // 1. Exclusive linear `device` capability + verified `requires`/`ensures` divisor
+    let uart = claim_device(Uart0)
+    let div = calc_baud_divisor(48_000_000, 115_200)
+    assert(div == 26)
+    mmio_write(uart, BAUD, div & 0xFFFF)
+    mmio_write(uart, LCR, 0x03)
+    mmio_write(uart, THR, 0x47) // 'G'
+    let lcr_back = mmio_read(uart, LCR)
+    let baud_back = mmio_read(uart, BAUD)
+    assert(lcr_back == 3)
+    assert(baud_back == 26)
+    release_device(uart)
+
+    // 2. Phase-typed linear DMA ring transfer (`sfence` on submit, `lfence` on complete)
+    let dma = claim_device(DmaEngine0)
+    mmio_write(dma, CTRL, 0x0105)
+    let rx_buf = dma_alloc(8)
+    dma_write(rx_buf, 0, 0x1122_3344)
+    dma_write(rx_buf, 1, 0x5566_7788)
+
+    // Transition `DmaBuf` -> `DmaInFlight`: CPU reads/writes are statically forbidden while in-flight!
+    let inflight = dma_submit(rx_buf)
+    mmio_write(dma, DOORBELL, 1)
+    let dma2 = dma_isr_ack(dma, 2)
+
+    // Transition `DmaInFlight` -> `DmaBuf`: hardware completion serializes loads (`lfence`)
+    let done_buf = dma_complete(inflight)
+    let w0 = dma_read(done_buf, 0, 0)
+    let w1 = dma_read(done_buf, 1, 0)
+    assert(w0 + w1 == 0x6688_AACC)
+    dma_free(done_buf)
+
+    let total_xfers = mmio_read(dma2, XFER_CNT)
+    let ring_head = mmio_read(dma2, RING_HEAD)
+    assert(total_xfers == 2)
+    assert(ring_head == 4)
+    release_device(dma2)
+
+    // 3. True Register-Direct LIR + Machine LICM hot kernel
+    let mut state: int = 123456789
+    let mut acc: int = 0
+    for i in 0..1000 {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        let q = (state & 0xFFFFF) / 10
+        if q > 50000 {
+            acc = acc + q * 9 + 7
+        } else {
+            acc = acc + q * 5 + 3
+        }
+    }
+    assert(acc == 415975366)
+
+    println("v0.6 zero-unsafe driver + LIR verified:", " ", baud_back, " ", total_xfers, " ", ring_head, " ", acc)
+}

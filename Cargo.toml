@@ -1,10 +1,10 @@
 [package]
 name = "golda"
-version = "0.3.0"
+version = "0.6.0"
 edition = "2021"
 license = "MIT"
 authors = ["Understratum"]
-description = "Golda v0.3.0: 100% Safe (Zero-Unsafe), Strictly LL(1), E-Graph + STOKE + Turchin Superoptimizing Multi-Target Systems Compiler (Linux x86_64/AArch64/RISC-V64 & Windows PE32+)"
+description = "Golda v0.6.0: Zero-Unsafe Hardware/Driver/Kernel Safety (Typed MMIO, Phase-Typed Linear DMA, Contracts, irq_safe) + True Register LIR + 67-Namespace Stdlib + Strictly LL(1) Supercompiler"
 
 [[bin]]
 name = "golda"

@@ -16,19 +16,24 @@ use golda::span::SourceFile;
 use golda::trust::{
     prove_peephole_identities_exhaustive, run_differential_fuzzer, validate_translation_equivalence,
 };
-use golda::{compile_file_to_path_with_options, compile_source_with_options};
+use golda::{
+    compile_file_to_path_with_options, compile_file_to_path_with_symbols, compile_file_with_options,
+    compile_source_with_options, disassemble_file,
+};
 
 fn print_help() {
     println!(
-        "\x1b[1;36mGolda Compiler (`golda`) v0.3.0\x1b[0m — Strictly LL(1), E-Graph + STOKE + Turchin Superoptimizing Systems Language
+        "\x1b[1;36mGolda Compiler (`golda`) v0.6.0\x1b[0m — Strictly LL(1), Zero-Unsafe Hardware/DMA/Kernel Super-Safety, True Register LIR, 67-Namespace `std`
 Written in 100% Safe Rust (`#![forbid(unsafe_code)]`) | Native Linux ELF64 (x86_64 / AArch64 / RISC-V64) & Windows PE32+
 
 \x1b[1mUSAGE:\x1b[0m
   golda [-O0..-O3] [-native] <file.gld>       Compile & execute immediately
   golda run [-O0..-O3] [-native] <file.gld>   Compile in-memory & execute immediately
-  golda build [-O0..-O3] [-native] <file.gld> [-o <out>] [--target <triple>] [--cpu <profile>] [--pgo <file>]
-  golda check [-O0..-O3] [-native] <file.gld> Verify LL(1) syntax, Alive2 equivalence, ownership & bounds proofs
-  golda inspect [-O0..-O3] [-native] <file.gld> Show 28-pillar optimizer, E-graph, STOKE, SCEV & ISA report
+  golda build [-O0..-O3] [-native] [-g|--symbols] <file.gld> [-o <out>] [--target <triple>] [--cpu <profile>] [--pgo <file>]
+  golda disasm [-O0..-O3] [-native] [--fn <name>] <file.gld>  Disassemble native `x86_64` machine code with symbol spans
+  golda check [-O0..-O3] [-native] <file.gld> Verify LL(1) syntax, contracts, MMIO/DMA/IRQ proofs & Alive2 equivalence
+  golda inspect [-O0..-O3] [-native] <file.gld> Show 29-pillar optimizer, E-graph, STOKE, SCEV & ISA report
+  golda std [namespace | types | @intrinsics] Browse Golda's 67 `std` namespaces, 52 types & 98 `@...` intrinsics
   golda mca [-native] <file.gld>              Run `uops.info` mini-`llvm-mca` port-pressure & loop throughput simulator
   golda prove                                 Run exhaustive formal `u8` proofs (Granlund–Montgomery, Gauss, XOR, BMI)
   golda fuzz [N]                              Run grammar-based differential fuzzer + Alive2 validator (-O0 vs -O3)
@@ -83,6 +88,8 @@ struct CliOptions {
     tier: OptTier,
     pgo_weights: Option<HashMap<String, u64>>,
     fuzz_count: usize,
+    emit_symbols: bool,
+    filter_fn: Option<String>,
 }
 
 fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
@@ -94,6 +101,8 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
     let mut tier = OptTier::O3;
     let mut pgo_weights: Option<HashMap<String, u64>> = None;
     let mut fuzz_count = 64usize;
+    let mut emit_symbols = false;
+    let mut filter_fn: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -117,6 +126,21 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
             }
             "-native" | "--native" => {
                 cpu = CpuFeatures::native();
+                i += 1;
+            }
+            "-g" | "--symbols" => {
+                emit_symbols = true;
+                i += 1;
+            }
+            "--fn" => {
+                if i + 1 >= args.len() {
+                    return Err("expected function name after `--fn`".to_string());
+                }
+                filter_fn = Some(args[i + 1].clone());
+                i += 2;
+            }
+            _ if a.starts_with("--fn=") => {
+                filter_fn = Some(a["--fn=".len()..].to_string());
                 i += 1;
             }
             "--cpu" => {
@@ -165,13 +189,13 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
                 i += 1;
             }
             "version" | "--version" | "-V" | "verify-ll1" | "--verify-ll1" | "cpu"
-            | "--cpu-info" | "prove" | "fuzz"
+            | "--cpu-info" | "prove" | "fuzz" | "std"
                 if subcommand.is_none() =>
             {
                 subcommand = Some(a.to_string());
                 i += 1;
             }
-            "run" | "build" | "check" | "inspect" | "mca" if subcommand.is_none() => {
+            "run" | "build" | "check" | "inspect" | "mca" | "disasm" if subcommand.is_none() => {
                 subcommand = Some(a.to_string());
                 i += 1;
             }
@@ -183,6 +207,9 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
                     fuzz_count = positional
                         .parse::<usize>()
                         .map_err(|_| format!("expected integer fuzz count, got `{positional}`"))?;
+                    i += 1;
+                } else if subcommand.as_deref() == Some("std") && input.is_none() {
+                    input = Some(PathBuf::from(positional));
                     i += 1;
                 } else if input.is_none() {
                     input = Some(PathBuf::from(positional));
@@ -206,6 +233,8 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
         tier,
         pgo_weights,
         fuzz_count,
+        emit_symbols,
+        filter_fn,
     })
 }
 
@@ -296,10 +325,103 @@ fn main() {
         "version" | "--version" | "-V" => {
             let ll1 = verify_ll1_grammar();
             println!(
-                "golda 0.3.0 (strict LL(1) [{} prods, {} conflicts], 28-pillar E-graph + STOKE + Turchin supercompiler, #![forbid(unsafe_code)], targets: linux-x86_64, windows-x86_64, linux-aarch64, linux-riscv64)",
+                "golda 0.6.0 (strict LL(1) [{} prods, {} conflicts], zero-unsafe MMIO/DMA/IRQ/contracts, True Register LIR, {} `std` namespaces, {} `std` types, {} `@comptime` intrinsics, #![forbid(unsafe_code)], targets: linux-x86_64, windows-x86_64, linux-aarch64, linux-riscv64)",
                 ll1.productions,
-                ll1.conflicts.len()
+                ll1.conflicts.len(),
+                golda::std_catalog::ALL_STD_NAMESPACES.len(),
+                golda::std_catalog::total_exported_types(),
+                golda::std_catalog::ALL_COMPTIME_INTRINSICS.len(),
             );
+        }
+        "std" => {
+            let query = opts
+                .input
+                .as_ref()
+                .and_then(|p| p.to_str())
+                .unwrap_or("")
+                .trim();
+            if query.is_empty() {
+                println!(
+                    "\x1b[1;36m=== Golda v0.6.0 Zero-Bloat Standard Library & `@comptime` Catalog ===\x1b[0m"
+                );
+                println!(
+                    "  Namespaces          : {} (100% Zig `std` coverage + 17 Golda/Rust modules)",
+                    golda::std_catalog::ALL_STD_NAMESPACES.len()
+                );
+                println!(
+                    "  Standard Types      : {} zero-overhead structs/containers",
+                    golda::std_catalog::total_exported_types()
+                );
+                println!(
+                    "  Std Functions       : {} native/lazy functions + {} constants",
+                    golda::stdlib::StdFn::all_names().len()
+                        + golda::std_catalog::total_catalog_fns(),
+                    golda::std_catalog::total_catalog_consts() + 10
+                );
+                println!(
+                    "  `@comptime` Builtins: {} intrinsics (`golda std @intrinsics`)",
+                    golda::std_catalog::ALL_COMPTIME_INTRINSICS.len()
+                );
+                println!("\n\x1b[1mNamespaces:\x1b[0m");
+                for (ns, desc) in golda::std_catalog::ALL_STD_NAMESPACES {
+                    println!("  \x1b[32mstd.{ns:<19}\x1b[0m {desc}");
+                }
+                println!(
+                    "\nTip: run `golda std <namespace>`, `golda std types`, or `golda std @intrinsics`."
+                );
+            } else if query == "types" {
+                println!(
+                    "\x1b[1;36m=== Golda v0.6.0 Standard Library Types ({}) ===\x1b[0m",
+                    golda::std_catalog::total_exported_types()
+                );
+                for m in golda::std_catalog::STD_MODULES {
+                    if !m.exported_types.is_empty() {
+                        println!(
+                            "  \x1b[32mstd.{:<18}\x1b[0m {}",
+                            m.name,
+                            m.exported_types.join(", ")
+                        );
+                    }
+                }
+            } else if query == "intrinsics" || query == "@intrinsics" || query.starts_with('@') {
+                println!(
+                    "\x1b[1;36m=== Golda v0.6.0 `@comptime` & Hardware Intrinsics ({}) ===\x1b[0m",
+                    golda::std_catalog::ALL_COMPTIME_INTRINSICS.len()
+                );
+                for (iname, sig) in golda::std_catalog::ALL_COMPTIME_INTRINSICS {
+                    println!("  \x1b[33m@{iname:<20}\x1b[0m {sig}");
+                }
+            } else {
+                let ns = query.strip_prefix("std.").unwrap_or(query);
+                if let Some(spec) = golda::std_catalog::find_module(ns) {
+                    println!(
+                        "\x1b[1;36m=== `std.{}` ({}) ===\x1b[0m\n  {}",
+                        ns, spec.category, spec.summary
+                    );
+                    if !spec.exported_types.is_empty() {
+                        println!("  \x1b[1mTypes    :\x1b[0m {}", spec.exported_types.join(", "));
+                    }
+                    if !spec.exported_consts.is_empty() {
+                        println!("  \x1b[1mConstants:\x1b[0m {}", spec.exported_consts.join(", "));
+                    }
+                    if !spec.exported_fns.is_empty() {
+                        println!("  \x1b[1mFunctions:\x1b[0m {}", spec.exported_fns.join(", "));
+                    }
+                } else if golda::std_catalog::ALL_STD_NAMESPACES
+                    .iter()
+                    .any(|(n, _)| *n == ns)
+                {
+                    let desc = golda::std_catalog::ALL_STD_NAMESPACES
+                        .iter()
+                        .find(|(n, _)| *n == ns)
+                        .unwrap()
+                        .1;
+                    println!("\x1b[1;36m=== `std.{ns}` (Core Native Module) ===\x1b[0m\n  {desc}");
+                } else {
+                    eprintln!("error: unknown std namespace `{query}`");
+                    process::exit(1);
+                }
+            }
         }
         "verify-ll1" | "--verify-ll1" => {
             let rep = verify_ll1_grammar();
@@ -468,14 +590,9 @@ fn main() {
         }
         "inspect" => {
             let path = require_input(&opts, "inspect");
-            let src = fs::read_to_string(path).unwrap_or_else(|e| {
-                eprintln!("error: cannot read `{}`: {e}", path.display());
-                process::exit(1);
-            });
-            let sf = SourceFile::new(path.display().to_string(), src.clone());
             let ll1 = verify_ll1_grammar();
-            match compile_source_with_options(
-                &src,
+            match compile_file_with_options(
+                path,
                 opts.target,
                 opts.cpu.clone(),
                 opts.tier,
@@ -484,7 +601,7 @@ fn main() {
                 Ok(art) => {
                     let r = &art.program.report;
                     println!(
-                        "\x1b[1;36m=== Golda v0.3.0 28-Pillar Superoptimizing Compiler Report ===\x1b[0m"
+                        "\x1b[1;36m=== Golda v0.6.0 Superoptimizing Compiler Report ===\x1b[0m"
                     );
                     println!("  Source file                   : {}", path.display());
                     println!(
@@ -580,8 +697,23 @@ fn main() {
                         }
                     }
                 }
-                Err(diag) => {
-                    eprint!("{}", diag.render(&sf, true));
+                Err(rendered) => {
+                    eprint!("{rendered}");
+                    process::exit(1);
+                }
+            }
+        }
+        "disasm" => {
+            let input = require_input(&opts, "disasm");
+            match disassemble_file(
+                input,
+                opts.cpu.clone(),
+                opts.tier,
+                opts.filter_fn.as_deref(),
+            ) {
+                Ok(asm) => print!("{asm}"),
+                Err(rendered) => {
+                    eprint!("{rendered}");
                     process::exit(1);
                 }
             }
@@ -599,13 +731,14 @@ fn main() {
                     PathBuf::from(stem)
                 }
             });
-            match compile_file_to_path_with_options(
+            match compile_file_to_path_with_symbols(
                 input,
                 &out_path,
                 opts.target,
                 opts.cpu.clone(),
                 opts.tier,
                 opts.pgo_weights.as_ref(),
+                opts.emit_symbols,
             ) {
                 Ok(art) => {
                     println!(

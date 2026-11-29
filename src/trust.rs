@@ -103,7 +103,7 @@ fn eval_func(
         d.set(v + 1);
         v
     });
-    if cur_depth > 256 {
+    if cur_depth > 96 {
         CALL_DEPTH.with(|d| d.set(cur_depth));
         *steps = 0;
         return 0;
@@ -225,18 +225,29 @@ fn eval_stmts(
                     InterpVal::Array(v) => v.clone(),
                     _ => vec![0; *len],
                 };
-                for i in 0..(*len).min(dst_vals.len()) {
+                let run_len = match kind.dyn_len_slot() {
+                    Some(ls) => match slots[ls] {
+                        InterpVal::Scalar(n) if n > 0 => (n as usize).min(*len),
+                        _ => 0,
+                    },
+                    None => *len,
+                };
+                for i in 0..run_len.min(dst_vals.len()) {
                     let av = a_vals.get(i).copied().unwrap_or(0);
                     let bv = b_vals
                         .as_ref()
                         .and_then(|b| b.get(i).copied())
                         .unwrap_or(0);
                     dst_vals[i] = match kind {
-                        VecLoopKind::AddI64 | VecLoopKind::DotI64 => av.wrapping_add(bv),
+                        VecLoopKind::AddI64
+                        | VecLoopKind::DotI64
+                        | VecLoopKind::DynAddI64 { .. } => av.wrapping_add(bv),
                         VecLoopKind::SubI64 => av.wrapping_sub(bv),
                         VecLoopKind::XorI64 => av ^ bv,
                         VecLoopKind::CopyFillI64 => av,
-                        VecLoopKind::AddF64 | VecLoopKind::DotF64 => {
+                        VecLoopKind::AddF64
+                        | VecLoopKind::DotF64
+                        | VecLoopKind::DynAddF64 { .. } => {
                             (f64::from_bits(av as u64) + f64::from_bits(bv as u64)).to_bits() as i64
                         }
                         VecLoopKind::FmaF64 => {
@@ -244,6 +255,14 @@ fn eval_stmts(
                             (f64::from_bits(av as u64) * f64::from_bits(bv as u64) + cv).to_bits()
                                 as i64
                         }
+                        VecLoopKind::ScaleBiasI64 { mul_k, add_b, .. } => {
+                            av.wrapping_mul(*mul_k).wrapping_add(*add_b)
+                        }
+                        VecLoopKind::ScaleBiasF64 {
+                            mul_bits, add_bits, ..
+                        } => (f64::from_bits(av as u64) * f64::from_bits(*mul_bits)
+                            + f64::from_bits(*add_bits))
+                        .to_bits() as i64,
                     };
                 }
                 slots[*dst_slot] = InterpVal::Array(dst_vals);
@@ -618,6 +637,9 @@ fn eval_expr(
         SirExpr::StdCall { func, args } => {
             // Array-receiving stdlib functions inspect `slots[arr_slot]` directly!
             if let Some(SirExpr::Var(arr_slot)) = args.first() {
+                if matches!(func, StdFn::SliceFromArray) {
+                    return *arr_slot as i64;
+                }
                 if let InterpVal::Array(arr) = &slots[*arr_slot] {
                     let elems = arr.clone();
                     match func {
@@ -652,6 +674,41 @@ fn eval_expr(
                 av.push(eval_expr(a, slots, func_map, strings, stdout, steps));
             }
             match func {
+                StdFn::SliceLen => {
+                    if let Some(InterpVal::Array(arr)) = slots.get(av[0] as usize) {
+                        return arr.len() as i64;
+                    }
+                    return 0;
+                }
+                StdFn::SliceGet { .. } => {
+                    if let Some(InterpVal::Array(arr)) = slots.get(av[0] as usize) {
+                        let idx = av.get(1).copied().unwrap_or(0);
+                        if idx >= 0 && (idx as usize) < arr.len() {
+                            return arr[idx as usize];
+                        }
+                    }
+                    return 0;
+                }
+                StdFn::SliceSet { .. } => {
+                    let target = av.first().copied().unwrap_or(-1);
+                    let idx = av.get(1).copied().unwrap_or(-1);
+                    let val = av.get(2).copied().unwrap_or(0);
+                    if target >= 0 {
+                        if let Some(InterpVal::Array(ref mut arr)) = slots.get_mut(target as usize)
+                        {
+                            if idx >= 0 && (idx as usize) < arr.len() {
+                                arr[idx as usize] = val;
+                            }
+                        }
+                    }
+                    return 0;
+                }
+                StdFn::SliceSum { .. } => {
+                    if let Some(InterpVal::Array(arr)) = slots.get(av[0] as usize) {
+                        return arr.iter().fold(0i64, |a, &x| a.wrapping_add(x));
+                    }
+                    return 0;
+                }
                 StdFn::Println | StdFn::Print | StdFn::Eprintln => {
                     let mut idx = 0usize;
                     while idx + 1 < av.len() {
@@ -731,6 +788,42 @@ fn eval_expr(
                         .and_then(|s| crate::lexer::eisel_lemire_or_std_parse_f64(s.trim()))
                         .unwrap_or(0.0);
                     fv.to_bits() as i64
+                }
+                StdFn::Fabs | StdFn::Ffloor | StdFn::Fceil | StdFn::Ftrunc | StdFn::Fround => {
+                    let x = f64::from_bits(av.first().copied().unwrap_or(0) as u64);
+                    let out = match func {
+                        StdFn::Fabs => x.abs(),
+                        StdFn::Ffloor => x.floor(),
+                        StdFn::Fceil => x.ceil(),
+                        StdFn::Ftrunc => x.trunc(),
+                        _ => x.round_ties_even(),
+                    };
+                    out.to_bits() as i64
+                }
+                StdFn::Fmin | StdFn::Fmax | StdFn::Copysign => {
+                    let a = f64::from_bits(av.first().copied().unwrap_or(0) as u64);
+                    let b = f64::from_bits(av.get(1).copied().unwrap_or(0) as u64);
+                    let out = match func {
+                        StdFn::Fmin => a.min(b),
+                        StdFn::Fmax => a.max(b),
+                        _ => a.copysign(b),
+                    };
+                    out.to_bits() as i64
+                }
+                StdFn::StrEqIgnoreCase => {
+                    let s1 = strings.get(av.first().copied().unwrap_or(0) as usize);
+                    let s2 = strings.get(av.get(1).copied().unwrap_or(0) as usize);
+                    i64::from(matches!((s1, s2), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b)))
+                }
+                StdFn::StrHash64 => {
+                    let mut h: u64 = 0xcbf29ce484222325;
+                    if let Some(s) = strings.get(av.first().copied().unwrap_or(0) as usize) {
+                        for &b in s.as_bytes() {
+                            h ^= u64::from(b);
+                            h = h.wrapping_mul(0x100000001b3);
+                        }
+                    }
+                    h as i64
                 }
                 other => {
                     let ct_args: Vec<crate::ast::ComptimeVal> =

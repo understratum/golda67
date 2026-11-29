@@ -57,9 +57,22 @@ pub fn golda_ll1_productions() -> Vec<Production> {
         rule("TopItem", vec![T("const"), T("Ident"), N("OptTypeAnnot"), T("="), N("Expr"), T("StmtEnd")]),
         rule("TopItem", vec![T("comptime"), N("TopComptimeTail")]),
         rule("TopItem", vec![T("macro"), T("Ident"), T("("), N("IdentListOpt"), T(")"), N("MacroBody")]),
+        rule("TopItem", vec![T("device"), T("Ident"), T("@"), T("IntLit"), T(".."), T("IntLit"), T("{"), N("RegDeclList"), T("}")]),
+        rule("TopItem", vec![T("irq_safe"), N("IrqFnTail")]),
         rule("TopItem", vec![T("pure"), T("fn"), N("FnRest")]),
         rule("TopItem", vec![T("fn"), N("FnRest")]),
         rule("TopItem", vec![T("@intrinsic"), T("("), N("ArgListOpt"), T(")"), T("StmtEnd")]),
+
+        rule("IrqFnTail", vec![T("pure"), T("fn"), N("FnRest")]),
+        rule("IrqFnTail", vec![T("fn"), N("FnRest")]),
+
+        rule("RegDeclList", vec![T("Ident"), T("Ident"), T("@"), T("IntLit"), T(":"), T("Ident"), N("Type"), N("RegMaskOpt"), N("RegDeclSep"), N("RegDeclList")]),
+        rule("RegDeclList", vec![]),
+        rule("RegMaskOpt", vec![T("&"), T("IntLit")]),
+        rule("RegMaskOpt", vec![]),
+        rule("RegDeclSep", vec![T(",")]),
+        rule("RegDeclSep", vec![T("StmtEnd")]),
+        rule("RegDeclSep", vec![]),
 
         // Left-factored `comptime` at top-level
         rule("TopComptimeTail", vec![T("{"), N("StmtList"), T("}")]),
@@ -76,9 +89,12 @@ pub fn golda_ll1_productions() -> Vec<Production> {
         rule("MacroBody", vec![T("{"), N("StmtList"), T("}")]),
         rule("MacroBody", vec![T("=>"), N("Expr"), T("StmtEnd")]),
 
-        rule("FnRest", vec![T("Ident"), T("("), N("ParamListOpt"), T(")"), N("RetTypeOpt"), N("Block")]),
+        rule("FnRest", vec![T("Ident"), T("("), N("ParamListOpt"), T(")"), N("RetTypeOpt"), N("ContractList"), N("Block")]),
         rule("RetTypeOpt", vec![T("->"), N("Type")]),
         rule("RetTypeOpt", vec![]),
+        rule("ContractList", vec![T("requires"), N("Expr"), N("ContractList")]),
+        rule("ContractList", vec![T("ensures"), N("Expr"), N("ContractList")]),
+        rule("ContractList", vec![]),
 
         rule("ParamListOpt", vec![T("Ident"), T(":"), N("Type"), N("ParamListTail")]),
         rule("ParamListOpt", vec![]),
@@ -102,17 +118,25 @@ pub fn golda_ll1_productions() -> Vec<Production> {
         rule("IdentListTail", vec![T(","), T("Ident"), N("IdentListTail")]),
         rule("IdentListTail", vec![]),
 
-        // Types (`int`, `int[lo..hi]`, `float`, `bool`, `str`, `void`, `OwnedBuf`, `i64x4`, `f64x4`, `[T; N]`, `Ident`)
+        // Types (`int`, `int[lo..hi]`, `float`, `bool`, `str`, `void`, `OwnedBuf`, `i64x4`, `f64x4`, `[T; N]`, `&[T]`, `&mut [T]`, `Ident` incl. `i1..i64` / `u1..u64` / `f32` / `f64`)
         rule("Type", vec![T("int"), N("IntRefineOpt")]),
         rule("Type", vec![T("float")]),
         rule("Type", vec![T("bool")]),
         rule("Type", vec![T("str")]),
         rule("Type", vec![T("void")]),
         rule("Type", vec![T("OwnedBuf")]),
+        rule("Type", vec![T("DmaBuf")]),
+        rule("Type", vec![T("DmaInFlight")]),
         rule("Type", vec![T("i64x4")]),
         rule("Type", vec![T("f64x4")]),
         rule("Type", vec![T("["), N("Type"), T(";"), N("Expr"), T("]")]),
-        rule("Type", vec![T("Ident")]),
+        rule("Type", vec![T("&"), N("SliceTypeRest")]),
+        rule("Type", vec![T("Ident"), N("TypeQualTail")]),
+        rule("TypeQualTail", vec![T("."), T("Ident"), N("TypeQualTail")]),
+        rule("TypeQualTail", vec![]),
+
+        rule("SliceTypeRest", vec![T("mut"), T("["), N("Type"), T("]")]),
+        rule("SliceTypeRest", vec![T("["), N("Type"), T("]")]),
 
         rule("IntRefineOpt", vec![T("["), N("BoundLit"), T(".."), N("BoundLit"), T("]")]),
         rule("IntRefineOpt", vec![]),
@@ -244,7 +268,11 @@ pub fn golda_ll1_productions() -> Vec<Production> {
         rule("UnaryExpr", vec![T("-"), N("UnaryExpr")]),
         rule("UnaryExpr", vec![T("~"), N("UnaryExpr")]),
         rule("UnaryExpr", vec![T("not"), N("UnaryExpr")]),
+        rule("UnaryExpr", vec![T("&"), N("RefUnaryRest")]),
         rule("UnaryExpr", vec![N("PostfixExpr")]),
+
+        rule("RefUnaryRest", vec![T("mut"), T("Ident")]),
+        rule("RefUnaryRest", vec![T("Ident")]),
 
         rule("PostfixExpr", vec![N("Primary"), N("PostfixTail")]),
         rule("PostfixTail", vec![T("["), N("Expr"), T("]"), N("PostfixTail")]),

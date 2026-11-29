@@ -1,6 +1,6 @@
 use crate::ast::{ComptimeVal, Interval};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StdFn {
     // I/O & Formatting (std.io)
     Print,
@@ -130,6 +130,62 @@ pub enum StdFn {
     EytzingerSearch, // Branchless `cmov` + prefetch Eytzinger binary search
     Utf8IsValid,     // Fast SIMD/SWAR UTF-8 validation (`str -> bool`)
     StrParseFloat,   // Eisel-Lemire decimal `str -> float` parser
+
+    // v0.4 Zero-Copy Slices `&[T]` / `&mut [T]` & Heap-Backed Typed Slice Operations
+    SliceFromArray, // `(&arr, len)` -> `(ptr in rax, len in rdx)`
+    SliceFromBuf,   // `(buf, elem_count)` -> borrows `OwnedBuf` as `(ptr, len)` without consuming `buf`
+    SliceLen,       // `(slice)` -> `len` in `rax`
+    SliceGet {
+        elem_size: u8,
+        signed: bool,
+        bits: u8,
+        is_f32: bool,
+    },
+    SliceSet {
+        elem_size: u8,
+        is_f32: bool,
+    },
+    SliceSum {
+        elem_size: u8,
+        signed: bool,
+        bits: u8,
+    },
+
+    // v0.5 Hardware IEEE-754 Float, Atomics, OS/FS, Zero-Copy String & Buffer Primitives
+    Fabs,
+    Ffloor,
+    Fceil,
+    Ftrunc,
+    Fround,
+    Fmin,
+    Fmax,
+    Copysign,
+    SpinLoopHint,
+    AtomicLoad,
+    AtomicStore,
+    AtomicFetchAdd,
+    AtomicCas,
+    GetPid,
+    FileExists,
+    FileSize,
+    BufCopy,
+    BufFill,
+    StrSlice,
+    StrTrim,
+    StrEqIgnoreCase,
+    StrHash64,
+
+    // v0.6 Zero-Unsafe Hardware MMIO Capabilities & Phase-Typed Linear DMA (`sfence` / `lfence`)
+    DeviceClaim,
+    DeviceRelease,
+    MmioRead,
+    MmioWrite,
+    DmaAlloc,
+    DmaRead,
+    DmaWrite,
+    DmaSubmit,
+    DmaComplete,
+    DmaFree,
 }
 
 impl StdFn {
@@ -187,10 +243,12 @@ impl StdFn {
             (Some("bits"), "unpack_lo") => Some(StdFn::UnpackLo),
             (Some("bits"), "unpack_hi") => Some(StdFn::UnpackHi),
 
-            // Mem / Array
+            // Mem / Array / Slice
             (None | Some("mem") | Some("array"), "len") => Some(StdFn::Len),
             (None | Some("mem") | Some("array"), "get_or") => Some(StdFn::GetOr),
-            (None | Some("mem") | Some("array"), "sum") => Some(StdFn::ArraySum),
+            (None | Some("mem") | Some("array"), "sum")
+            | (None | Some("mem") | Some("array"), "array_sum")
+            | (None | Some("mem") | Some("array"), "slice_sum") => Some(StdFn::ArraySum),
             (Some("mem") | Some("array"), "min_slice") => Some(StdFn::ArrayMin),
             (Some("mem") | Some("array"), "max_slice") => Some(StdFn::ArrayMax),
             (None | Some("mem") | Some("array"), "dot_product") => Some(StdFn::DotProduct),
@@ -199,11 +257,18 @@ impl StdFn {
             (Some("mem") | Some("array"), "sort") => Some(StdFn::ArraySort),
             (Some("mem") | Some("array"), "binary_search") => Some(StdFn::BinarySearch),
             (Some("mem") | Some("array"), "reverse") => Some(StdFn::ArrayReverse),
-            (None | Some("mem"), "alloc_buf") => Some(StdFn::AllocBuf),
+            (None | Some("mem"), "alloc_buf") | (Some("mem") | Some("heap"), "alloc") => {
+                Some(StdFn::AllocBuf)
+            }
             (None | Some("mem"), "buf_write") => Some(StdFn::BufWrite),
             (None | Some("mem"), "buf_read") => Some(StdFn::BufRead),
             (None | Some("mem"), "buf_len") => Some(StdFn::BufLen),
-            (None | Some("mem"), "free_buf") => Some(StdFn::FreeBuf),
+            (None | Some("mem"), "buf_slice") | (None | Some("mem"), "slice_from_buf") => {
+                Some(StdFn::SliceFromBuf)
+            }
+            (None | Some("mem"), "free_buf") | (Some("mem") | Some("heap"), "free") => {
+                Some(StdFn::FreeBuf)
+            }
 
             // Str
             (None | Some("str"), "str_len") | (Some("str"), "len") => Some(StdFn::StrLen),
@@ -240,31 +305,88 @@ impl StdFn {
             (Some("json"), "print_kv_int") => Some(StdFn::PrintJsonKvInt),
             (Some("json"), "print_kv_str") => Some(StdFn::PrintJsonKvStr),
 
-            // Time / Sys / FS / Sync
-            (None | Some("time"), "clock_ns") => Some(StdFn::ClockNs),
+            // Time / Sys / FS / Sync / Atomic / OS / Posix / Process
+            (None | Some("time") | Some("os") | Some("posix"), "clock_ns") => Some(StdFn::ClockNs),
             (None | Some("time"), "rdtsc") => Some(StdFn::Rdtsc),
-            (None | Some("bench") | Some("sys"), "black_box") => Some(StdFn::BlackBox),
-            (None | Some("sys"), "exit") => Some(StdFn::Exit),
-            (Some("fs"), "write_file") => Some(StdFn::WriteFile),
-            (Some("sync") | Some("par"), "fence") => Some(StdFn::Fence),
+            (None | Some("bench") | Some("sys") | Some("mem"), "black_box") => {
+                Some(StdFn::BlackBox)
+            }
+            (None | Some("sys") | Some("os") | Some("process") | Some("posix"), "exit") => {
+                Some(StdFn::Exit)
+            }
+            (None | Some("sys") | Some("os") | Some("process") | Some("posix"), "getpid") => {
+                Some(StdFn::GetPid)
+            }
+            (None | Some("fs"), "write_file") => Some(StdFn::WriteFile),
+            (None | Some("fs"), "file_exists") | (Some("fs"), "exists") => Some(StdFn::FileExists),
+            (None | Some("fs"), "file_size") | (Some("fs"), "size") => Some(StdFn::FileSize),
+            (Some("sync") | Some("par") | Some("atomic"), "fence") => Some(StdFn::Fence),
+            (None | Some("atomic") | Some("sync"), "spin_loop_hint") => Some(StdFn::SpinLoopHint),
+            (None | Some("atomic"), "atomic_load") | (Some("atomic"), "load") => {
+                Some(StdFn::AtomicLoad)
+            }
+            (None | Some("atomic"), "atomic_store") | (Some("atomic"), "store") => {
+                Some(StdFn::AtomicStore)
+            }
+            (None | Some("atomic"), "atomic_fetch_add") | (Some("atomic"), "fetch_add") => {
+                Some(StdFn::AtomicFetchAdd)
+            }
+            (None | Some("atomic"), "atomic_cas")
+            | (Some("atomic"), "cas" | "cmpxchg" | "compare_and_swap") => Some(StdFn::AtomicCas),
+            (None | Some("mem"), "buf_copy") | (Some("mem"), "copy") => Some(StdFn::BufCopy),
+            (None | Some("mem"), "buf_fill") | (Some("mem"), "fill") => Some(StdFn::BufFill),
 
-            // Test
-            (None | Some("test"), "assert") => Some(StdFn::Assert),
-            (None | Some("test"), "assert_eq") => Some(StdFn::AssertEq),
-            (None | Some("test"), "assert_ne") => Some(StdFn::AssertNe),
+            // Test / Testing / Debug
+            (None | Some("test") | Some("testing") | Some("debug"), "assert") => {
+                Some(StdFn::Assert)
+            }
+            (None | Some("test") | Some("testing"), "assert_eq")
+            | (Some("testing"), "expect_equal") => Some(StdFn::AssertEq),
+            (None | Some("test") | Some("testing"), "assert_ne") => Some(StdFn::AssertNe),
 
-            // v0.3 Next-Gen Numerical, SwissTable, Eytzinger & String/Float Serialization
+            // v0.3 & v0.5 Next-Gen Numerical, SwissTable, Eytzinger & String/Float Serialization
             (None | Some("math"), "fma") => Some(StdFn::Fma),
             (None | Some("math"), "fsqrt") => Some(StdFn::Fsqrt),
             (None | Some("math"), "rsqrt_fast") => Some(StdFn::RsqrtFast),
+            (None | Some("math"), "fabs") => Some(StdFn::Fabs),
+            (None | Some("math"), "ffloor") | (Some("math"), "floor") => Some(StdFn::Ffloor),
+            (None | Some("math"), "fceil") | (Some("math"), "ceil") => Some(StdFn::Fceil),
+            (None | Some("math"), "ftrunc") | (Some("math"), "trunc") => Some(StdFn::Ftrunc),
+            (None | Some("math"), "fround") | (Some("math"), "round") => Some(StdFn::Fround),
+            (None | Some("math"), "fmin") => Some(StdFn::Fmin),
+            (None | Some("math"), "fmax") => Some(StdFn::Fmax),
+            (None | Some("math"), "copysign") => Some(StdFn::Copysign),
             (None | Some("math"), "float_to_bits") => Some(StdFn::FloatToBits),
             (None | Some("math"), "bits_to_float") => Some(StdFn::BitsToFloat),
             (None | Some("math"), "int_to_float") => Some(StdFn::IntToFloat),
             (None | Some("math"), "float_to_int") => Some(StdFn::FloatToInt),
-            (None | Some("ds") | Some("mem"), "swiss_match_mask") => Some(StdFn::SwissMatchMask),
-            (None | Some("ds") | Some("array"), "eytzinger_search") => Some(StdFn::EytzingerSearch),
-            (None | Some("str"), "utf8_is_valid") => Some(StdFn::Utf8IsValid),
-            (None | Some("str"), "parse_float") => Some(StdFn::StrParseFloat),
+            (None | Some("ds") | Some("mem") | Some("simd"), "swiss_match_mask") => {
+                Some(StdFn::SwissMatchMask)
+            }
+            (None | Some("ds") | Some("array") | Some("sort"), "eytzinger_search") => {
+                Some(StdFn::EytzingerSearch)
+            }
+            (None | Some("str") | Some("unicode"), "utf8_is_valid") => Some(StdFn::Utf8IsValid),
+            (None | Some("str") | Some("fmt"), "parse_float") => Some(StdFn::StrParseFloat),
+            (None | Some("str"), "str_slice") | (Some("str"), "slice") => Some(StdFn::StrSlice),
+            (None | Some("str") | Some("ascii"), "str_trim") | (Some("str"), "trim") => {
+                Some(StdFn::StrTrim)
+            }
+            (None | Some("str") | Some("ascii"), "str_eq_ignore_case")
+            | (Some("ascii"), "eql_ignore_case") => Some(StdFn::StrEqIgnoreCase),
+            (None | Some("str") | Some("hash"), "str_hash64") => Some(StdFn::StrHash64),
+
+            // Hardware MMIO Capabilities & Phase-Typed Linear DMA (`std.hw` / `std.dma` / prelude)
+            (None | Some("hw") | Some("mmio"), "claim_device") => Some(StdFn::DeviceClaim),
+            (None | Some("hw") | Some("mmio"), "release_device") => Some(StdFn::DeviceRelease),
+            (None | Some("hw") | Some("mmio"), "mmio_read") => Some(StdFn::MmioRead),
+            (None | Some("hw") | Some("mmio"), "mmio_write") => Some(StdFn::MmioWrite),
+            (None | Some("dma") | Some("hw"), "dma_alloc") => Some(StdFn::DmaAlloc),
+            (None | Some("dma") | Some("hw"), "dma_read") => Some(StdFn::DmaRead),
+            (None | Some("dma") | Some("hw"), "dma_write") => Some(StdFn::DmaWrite),
+            (None | Some("dma") | Some("hw"), "dma_submit") => Some(StdFn::DmaSubmit),
+            (None | Some("dma") | Some("hw"), "dma_complete") => Some(StdFn::DmaComplete),
+            (None | Some("dma") | Some("hw"), "dma_free") => Some(StdFn::DmaFree),
 
             _ => None,
         }
@@ -276,11 +398,18 @@ impl StdFn {
             "abs", "min", "max", "clamp", "pow", "isqrt", "gcd", "lcm", "div_or",
             "mod_or", "div_ceil", "mod_pow", "fib", "factorial", "binom", "is_prime",
             "wrapping_add", "wrapping_mul", "saturating_add", "saturating_sub",
+            "fabs", "ffloor", "fceil", "ftrunc", "fround", "fmin", "fmax", "copysign",
             "popcnt", "clz", "ctz", "bswap", "rotl", "rotr", "is_power_of_two",
             "next_pow2", "len", "get_or", "sum", "dot_product", "alloc_buf",
-            "buf_write", "buf_read", "buf_len", "free_buf", "str_len", "str_byte_at",
-            "str_eq", "parse_int", "fnv1a_64", "wyhash64", "splitmix64", "crc32", "crc32c",
-            "clock_ns", "rdtsc", "black_box", "exit", "assert", "assert_eq", "assert_ne",
+            "buf_write", "buf_read", "buf_len", "buf_copy", "buf_fill", "free_buf",
+            "claim_device", "release_device", "mmio_read", "mmio_write",
+            "dma_alloc", "dma_read", "dma_write", "dma_submit", "dma_complete", "dma_free",
+            "str_len", "str_byte_at", "str_eq", "str_slice", "str_trim",
+            "str_eq_ignore_case", "str_hash64", "parse_int", "parse_float",
+            "fnv1a_64", "wyhash64", "splitmix64", "crc32", "crc32c",
+            "clock_ns", "rdtsc", "getpid", "file_exists", "file_size", "write_file",
+            "spin_loop_hint", "atomic_load", "atomic_store", "atomic_fetch_add", "atomic_cas",
+            "black_box", "exit", "assert", "assert_eq", "assert_ne",
         ]
     }
 
@@ -299,14 +428,36 @@ impl StdFn {
                 | StdFn::Rdtsc
                 | StdFn::BlackBox
                 | StdFn::Exit
+                | StdFn::GetPid
                 | StdFn::WriteFile
+                | StdFn::FileExists
+                | StdFn::FileSize
                 | StdFn::Fence
+                | StdFn::SpinLoopHint
+                | StdFn::AtomicLoad
+                | StdFn::AtomicStore
+                | StdFn::AtomicFetchAdd
+                | StdFn::AtomicCas
                 | StdFn::AllocBuf
                 | StdFn::BufWrite
+                | StdFn::BufCopy
+                | StdFn::BufFill
                 | StdFn::FreeBuf
+                | StdFn::DeviceClaim
+                | StdFn::DeviceRelease
+                | StdFn::MmioRead
+                | StdFn::MmioWrite
+                | StdFn::DmaAlloc
+                | StdFn::DmaRead
+                | StdFn::DmaWrite
+                | StdFn::DmaSubmit
+                | StdFn::DmaComplete
+                | StdFn::DmaFree
                 | StdFn::Assert
                 | StdFn::AssertEq
                 | StdFn::AssertNe
+                | StdFn::SliceFromBuf
+                | StdFn::SliceSet { .. }
         )
     }
 
@@ -853,6 +1004,55 @@ impl StdFn {
             StdFn::StrParseFloat => {
                 let fv = crate::lexer::eisel_lemire_or_std_parse_f64(s(0)?.trim()).unwrap_or(0.0);
                 Some(ComptimeVal::FloatBits(fv.to_bits()))
+            }
+            StdFn::Fabs | StdFn::Ffloor | StdFn::Fceil | StdFn::Ftrunc | StdFn::Fround => {
+                let fv = match args.first()? {
+                    ComptimeVal::FloatBits(b) => f64::from_bits(*b),
+                    ComptimeVal::Int(v) => *v as f64,
+                    _ => return None,
+                };
+                let out = match self {
+                    StdFn::Fabs => fv.abs(),
+                    StdFn::Ffloor => fv.floor(),
+                    StdFn::Fceil => fv.ceil(),
+                    StdFn::Ftrunc => fv.trunc(),
+                    _ => fv.round_ties_even(),
+                };
+                Some(ComptimeVal::FloatBits(out.to_bits()))
+            }
+            StdFn::Fmin | StdFn::Fmax | StdFn::Copysign => {
+                let f = |idx: usize| match args.get(idx)? {
+                    ComptimeVal::FloatBits(b) => Some(f64::from_bits(*b)),
+                    ComptimeVal::Int(v) => Some(*v as f64),
+                    _ => None,
+                };
+                let (a, b) = (f(0)?, f(1)?);
+                let out = match self {
+                    StdFn::Fmin => a.min(b),
+                    StdFn::Fmax => a.max(b),
+                    _ => a.copysign(b),
+                };
+                Some(ComptimeVal::FloatBits(out.to_bits()))
+            }
+            StdFn::StrSlice => {
+                let bytes = s(0)?.as_bytes();
+                let len = bytes.len() as i64;
+                let st = i(1)?.clamp(0, len) as usize;
+                let en = i(2)?.clamp(st as i64, len) as usize;
+                let sub = String::from_utf8_lossy(&bytes[st..en]).into_owned();
+                Some(ComptimeVal::Str(sub))
+            }
+            StdFn::StrTrim => Some(ComptimeVal::Str(s(0)?.trim_ascii().to_string())),
+            StdFn::StrEqIgnoreCase => {
+                Some(ComptimeVal::Bool(s(0)?.eq_ignore_ascii_case(s(1)?)))
+            }
+            StdFn::StrHash64 => {
+                let mut h: u64 = 0xcbf29ce484222325;
+                for &b in s(0)?.as_bytes() {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+                Some(ComptimeVal::Int(h as i64))
             }
             _ => None,
         }

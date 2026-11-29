@@ -39,6 +39,10 @@ pub enum TokenKind {
     Or,
     Not,
     Import,
+    Device,
+    IrqSafe,
+    Requires,
+    Ensures,
     Unsafe, // Recognized specifically to emit E0001!
 
     // Builtin primitive & SIMD type names (also usable in type position)
@@ -48,10 +52,13 @@ pub enum TokenKind {
     TyStr,
     TyVoid,
     TyOwnedBuf,
+    TyDmaBuf,
+    TyDmaInFlight,
     TyI64x4,
     TyF64x4,
 
     // Operators & Punctuation
+    At,        // @ (hardware MMIO address/offset separator when not `@intrinsic`)
     Plus,      // +
     Minus,     // -
     Star,      // *
@@ -116,6 +123,32 @@ impl Lexer {
             pos: 0,
             peeked: None,
         }
+    }
+
+    pub fn line_col(&self, byte_offset: u32) -> (i64, i64) {
+        let lim = (byte_offset as usize).min(self.src.len());
+        let mut line = 1i64;
+        let mut col = 1i64;
+        for &b in &self.src[..lim] {
+            if b == b'\n' {
+                line += 1;
+                col = 1;
+            } else {
+                col += 1;
+            }
+        }
+        (line, col)
+    }
+
+    #[inline]
+    pub fn save_cursor(&self) -> (usize, Option<Token>) {
+        (self.pos, self.peeked.clone())
+    }
+
+    #[inline]
+    pub fn restore_cursor(&mut self, cur: (usize, Option<Token>)) {
+        self.pos = cur.0;
+        self.peeked = cur.1;
     }
 
     #[inline]
@@ -265,6 +298,10 @@ impl Lexer {
                 "or" => TokenKind::Or,
                 "not" => TokenKind::Not,
                 "import" => TokenKind::Import,
+                "device" => TokenKind::Device,
+                "irq_safe" => TokenKind::IrqSafe,
+                "requires" => TokenKind::Requires,
+                "ensures" => TokenKind::Ensures,
                 "unsafe" => TokenKind::Unsafe,
                 "int" => TokenKind::TyInt,
                 "float" => TokenKind::TyFloat,
@@ -272,6 +309,8 @@ impl Lexer {
                 "str" => TokenKind::TyStr,
                 "void" => TokenKind::TyVoid,
                 "OwnedBuf" => TokenKind::TyOwnedBuf,
+                "DmaBuf" => TokenKind::TyDmaBuf,
+                "DmaInFlight" => TokenKind::TyDmaInFlight,
                 "i64x4" => TokenKind::TyI64x4,
                 "f64x4" => TokenKind::TyF64x4,
                 _ => TokenKind::Ident(ident.to_string()),
@@ -283,29 +322,30 @@ impl Lexer {
             });
         }
 
-        // @intrinsic
+        // `@intrinsic` when immediately followed by identifier start (`a..zA..Z_`),
+        // or standalone `@` separator (`device Uart0 @ 0x4000_0000..0x4000_0100`, `reg TX @ 0x00`)!
         if b == b'@' {
             self.pos += 1;
-            let name_start = self.pos;
-            while self.pos < self.src.len()
-                && (self.src[self.pos].is_ascii_alphanumeric() || self.src[self.pos] == b'_')
+            if self.pos < self.src.len()
+                && (self.src[self.pos].is_ascii_alphabetic() || self.src[self.pos] == b'_')
             {
-                self.pos += 1;
+                let name_start = self.pos;
+                while self.pos < self.src.len()
+                    && (self.src[self.pos].is_ascii_alphanumeric() || self.src[self.pos] == b'_')
+                {
+                    self.pos += 1;
+                }
+                let name = std::str::from_utf8(&self.src[name_start..self.pos])
+                    .unwrap_or("")
+                    .to_string();
+                return Ok(Token {
+                    kind: TokenKind::Intrinsic(name),
+                    span: Span::new(start as u32, self.pos as u32),
+                    had_newline,
+                });
             }
-            if self.pos == name_start {
-                return Err(Diagnostic::error(
-                    "E0003",
-                    "expected intrinsic name after `@`",
-                    Span::new(start as u32, self.pos as u32),
-                    "missing intrinsic name",
-                )
-                .with_fix("use a comptime intrinsic such as `@type_name(x)`, `@size_of(int)`, or `@bake_table(16, f)`"));
-            }
-            let name = std::str::from_utf8(&self.src[name_start..self.pos])
-                .unwrap_or("")
-                .to_string();
             return Ok(Token {
-                kind: TokenKind::Intrinsic(name),
+                kind: TokenKind::At,
                 span: Span::new(start as u32, self.pos as u32),
                 had_newline,
             });

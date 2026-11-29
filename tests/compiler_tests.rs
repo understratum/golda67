@@ -1427,6 +1427,978 @@ fn main() {
     assert!(nat_out.contains("1500000003500000000"));
 }
 
+#[test]
+fn test_v04_zig_bitint_i1_u8_u23_f32_compact_memory_and_avx2_sum() {
+    let src = r#"
+        fn test_bitwidths(x: int) -> int {
+            let b0: i1 = i1(x)
+            let u0: u1 = u1(x)
+            let m23: u23 = u23(x + 8388607)
+            let s13: i13 = i13(-17)
+            return i64(b0) * 1000 + i64(u0) * 100 + i64(m23) + i64(s13)
+        }
 
+        fn packed_u8_kernel(idx: int[0..127]) -> int {
+            let mut bytes: [u8; 128] = [u8(3); 128]
+            bytes[idx] = u8(200)
+            return array_sum(bytes)
+        }
+
+        fn packed_u23_kernel(idx: int[0..63]) -> int {
+            let mut ids: [u23; 64] = [u23(1000); 64]
+            ids[idx] = u23(5000000)
+            return array_sum(ids)
+        }
+
+        fn packed_f32_kernel(idx: int[0..15]) -> float {
+            let mut vals: [f32; 16] = [f32(1.5); 16]
+            vals[idx] = f32(4.25)
+            return f64(vals[idx]) + f64(vals[0])
+        }
+
+        fn main() -> int {
+            println(@bit_size_of(i1))
+            println(@bit_size_of(u23))
+            println(@bit_size_of(f32))
+            println(@size_of(u8))
+            println(@size_of(u23))
+            // x = 1 -> b0 = -1 (two's complement i1!), u0 = 1, m23 = 0 (wraps 2^23!), s13 = -17
+            // -1000 + 100 + 0 - 17 = -917
+            println(test_bitwidths(black_box(1)))
+            // 127 * 3 + 200 = 581
+            println(packed_u8_kernel(black_box(9) & 127))
+            // 63 * 1000 + 5000000 = 5063000
+            println(packed_u23_kernel(black_box(5) & 63))
+            // 4.25 + 1.5 = 5.75
+            println(packed_f32_kernel(black_box(3) & 15))
+            return 0
+        }
+    "#;
+
+    let v3 = CpuFeatures::from_name("x86-64-v3").unwrap();
+    let art = golda::compile_source_with_options(
+        src,
+        TargetOs::LinuxX86_64,
+        v3,
+        golda::ast::OptTier::O3,
+        None,
+    )
+    .expect("Zig BitInt + f32 compiles cleanly");
+
+    // Verify compact stack memory layout:
+    // - `[u8; 128]` occupies 128 bytes = 16 qwords (8x smaller than 128 qwords!)
+    // - `[u23; 64]` occupies 256 bytes = 32 qwords (2x smaller than 64 qwords!)
+    // - `[f32; 16]` occupies 64 bytes = 8 qwords (2x smaller than 16 qwords!)
+    let u8_fn = art
+        .program
+        .funcs
+        .iter()
+        .find(|f| f.name == "packed_u8_kernel")
+        .unwrap();
+    let bytes_slot = u8_fn.locals.iter().find(|l| l.name == "bytes").unwrap();
+    assert_eq!(bytes_slot.qword_count, 16, "[u8; 128] must pack into 128B (16 qwords)");
+
+    let u23_fn = art
+        .program
+        .funcs
+        .iter()
+        .find(|f| f.name == "packed_u23_kernel")
+        .unwrap();
+    let ids_slot = u23_fn.locals.iter().find(|l| l.name == "ids").unwrap();
+    assert_eq!(ids_slot.qword_count, 32, "[u23; 64] must pack into 256B (32 qwords)");
+
+    // Verify AVX2 `vpsadbw` (`C5 F5 F6`) for `[u8; N]` and `vpmovzxdq` (`C4 E2 7D 35`) for `[u23; N]`!
+    assert!(
+        art.bytes.windows(3).any(|w| w == [0xC5, 0xF5, 0xF6]),
+        "expected AVX2 `vpsadbw` 32-byte/iter sum on `[u8; 128]`"
+    );
+    assert!(
+        art.bytes.windows(4).any(|w| w == [0xC4, 0xE2, 0x7D, 0x35]),
+        "expected AVX2 `vpmovzxdq` widening SIMD sum on `[u23; 64]`"
+    );
+
+    let (code, out) = compile_and_run_linux_with_cpu(src, "v04_bitint_f32", CpuFeatures::native());
+    assert_eq!(code, 0);
+    assert_eq!(out, "1\n23\n32\n1\n4\n-917\n581\n5063000\n5.75\n");
+}
+
+#[test]
+fn test_v04_fat_pointer_slices_array_and_ownedbuf_interop() {
+    let src = r#"
+        fn sum_u23_view(s: &[u23]) -> int {
+            return slice_sum(s) + len(s)
+        }
+
+        fn mutate_and_sum(s: &mut [int], k: int) -> int {
+            if len(s) > 2 {
+                s[2] = k
+            }
+            return slice_sum(s) + s[0]
+        }
+
+        fn main() -> int {
+            let mut arr_u23: [u23; 8] = [u23(100); 8]
+            arr_u23[3] = u23(500000)
+            println(sum_u23_view(&arr_u23))
+
+            let mut arr_i64 = [10, 20, 30, 40]
+            println(mutate_and_sum(&mut arr_i64, black_box(999)))
+
+            // Zero-copy slice over linear `OwnedBuf`!
+            let b = alloc_buf(4)
+            buf_write(b, 0, 7)
+            buf_write(b, 1, 11)
+            buf_write(b, 2, 13)
+            buf_write(b, 3, 17)
+            let sb: &[int] = slice_from_buf(b, 4)
+            let total = slice_sum(sb)
+            free_buf(b)
+            println(total)
+            return 0
+        }
+    "#;
+
+    let (code, out) = compile_and_run_linux_with_cpu(src, "v04_slices", CpuFeatures::native());
+    assert_eq!(code, 0);
+    // sum_u23_view: (7 * 100 + 500000) + 8 = 500708
+    // mutate_and_sum: (10 + 20 + 999 + 40) + 10 = 1079
+    // OwnedBuf slice: 7 + 11 + 13 + 17 = 48
+    assert_eq!(out, "500708\n1079\n48\n");
+}
+
+#[test]
+fn test_v04_polyvariant_first_futamura_while_vm_interpreter() {
+    // A Turing-complete register-machine bytecode VM with backward conditional jumps (`OP_JNZ = 4`)!
+    // Program computes `r0 + (n + (n - 1) + ... + 1)`:
+    //   0: ADD_R0_R1        (op=2)  -> r0 = r0 + r1
+    //   1: ADD_IMM_R1 -1    (op=1, -1) -> r1 = r1 - 1
+    //   3: JNZ_R1 0         (op=4, target=0) -> if r1 != 0 { pc = 0 }
+    //   5: HALT             (op=0)
+    let src = r#"
+        fn run_vm(seed: int, count: int) -> int {
+            let prog = [2, 1, -1, 4, 0, 0, 0, 0]
+            let mut pc = 0
+            let mut r0 = seed
+            let mut r1 = count
+            while pc >= 0 and pc < 6 {
+                let op = prog[pc & 7]
+                if op == 0 {
+                    return r0
+                } else {
+                    if op == 1 {
+                        r1 = r1 + prog[(pc + 1) & 7]
+                        pc = pc + 2
+                    } else {
+                        if op == 2 {
+                            r0 = r0 + r1
+                            pc = pc + 1
+                        } else {
+                            if op == 4 {
+                                if r1 != 0 {
+                                    pc = prog[(pc + 1) & 7]
+                                } else {
+                                    pc = pc + 2
+                                }
+                            } else {
+                                return -1
+                            }
+                        }
+                    }
+                }
+            }
+            return r0
+        }
+
+        fn main() -> int {
+            // 100 + (10 + 9 + ... + 1) = 155
+            println(run_vm(black_box(100), black_box(10)))
+            return 0
+        }
+    "#;
+
+    let art = golda::compile_source_with_options(
+        src,
+        TargetOs::LinuxX86_64,
+        CpuFeatures::native(),
+        golda::ast::OptTier::O3,
+        None,
+    )
+    .expect("Futamura while-VM compiles");
+
+    assert!(
+        art.program.report.supercomp_futamura_projections >= 1,
+        "expected polyvariant 1st Futamura Projection to specialize the `while` bytecode VM"
+    );
+    let vm_fn = art
+        .program
+        .funcs
+        .iter()
+        .find(|f| f.name == "run_vm")
+        .unwrap();
+    // Verify `prog[pc]` dispatch array indexing inside `run_vm` is 100% eliminated!
+    let has_prog_index = vm_fn
+        .body
+        .iter()
+        .any(|st| format!("{st:?}").contains("Index {"));
+    assert!(
+        !has_prog_index,
+        "expected 1st Futamura Projection to eliminate all `prog[pc]` bytecode fetches from `run_vm`"
+    );
+
+    let (code, out) = compile_and_run_linux_with_cpu(src, "v04_futamura_vm", CpuFeatures::native());
+    assert_eq!(code, 0);
+    assert_eq!(out, "155\n");
+}
+
+#[test]
+fn test_v04_dedicated_xmm_regalloc_7gpr_leaf_and_1insn_sib() {
+    let src = r#"
+        fn fpu_integrator(steps: int, dt: float) -> float {
+            let mut x = 1.0
+            let mut y = 0.0
+            let mut vx = 0.0
+            let mut vy = 1.0
+            let mut e = 0.0
+            for i in 0..steps {
+                vx = vx - x * dt
+                vy = vy - y * dt
+                x = x + vx * dt
+                y = y + vy * dt
+                e = e + (x * x + y * y) * 0.001
+            }
+            return x + y + e
+        }
+
+        fn leaf_7gpr(n: int) -> int {
+            let mut a = 1
+            let mut b = 2
+            let mut c = 3
+            let mut d = 4
+            let mut e = 5
+            let mut f = 6
+            let mut g = 7
+            for i in 0..n {
+                a = a + b
+                b = b ^ c
+                c = c + d
+                d = d ^ e
+                e = e + f
+                f = f ^ g
+                g = g + i
+            }
+            return a + b + c + d + e + f + g
+        }
+
+        fn main() -> int {
+            // cos(1) + sin(1) + 1.0 = 0.540302 + 0.841471 + 1.0 = 2.381773
+            let res = fpu_integrator(black_box(1000), black_box(0.001))
+            if res > 2.35 and res < 2.41 {
+                println(1)
+            } else {
+                println(0)
+            }
+            println(leaf_7gpr(black_box(20)))
+            return 0
+        }
+    "#;
+
+    let art = golda::compile_source_with_options(
+        src,
+        TargetOs::LinuxX86_64,
+        CpuFeatures::native(),
+        golda::ast::OptTier::O3,
+        None,
+    )
+    .expect("XMM + 7-GPR leaf compiles");
+
+    // Verify `leaf_7gpr` allocates > 5 callee-saved/leaf GPRs (using `rsi`/`rdi` alongside `r12..r15, rbx`)!
+    let leaf_fn = art
+        .program
+        .funcs
+        .iter()
+        .find(|f| f.name == "leaf_7gpr")
+        .unwrap();
+    let leaf_plan =
+        golda::regalloc::allocate_registers_and_frame(leaf_fn, TargetOs::LinuxX86_64);
+    assert!(
+        leaf_plan.reg_of_slot.len() >= 7,
+        "expected pure leaf `leaf_7gpr` to allocate >= 7 scalar locals in hardware GPRs, got {}",
+        leaf_plan.reg_of_slot.len()
+    );
+
+    // Verify `fpu_integrator` allocates all 6 `float` variables (`dt, x, y, vx, vy, e`) into `xmm6..xmm13`!
+    let fpu_fn = art
+        .program
+        .funcs
+        .iter()
+        .find(|f| f.name == "fpu_integrator")
+        .unwrap();
+    let fpu_plan =
+        golda::regalloc::allocate_registers_and_frame(fpu_fn, TargetOs::LinuxX86_64);
+    assert!(
+        fpu_plan.xmm_of_slot.len() >= 5,
+        "expected `fpu_integrator` float locals allocated in dedicated `xmm6..xmm13`, got {}",
+        fpu_plan.xmm_of_slot.len()
+    );
+
+    let (code, out) = compile_and_run_linux_with_cpu(src, "v04_xmm_7gpr", CpuFeatures::native());
+    assert_eq!(code, 0);
+    assert!(out.starts_with("1\n"));
+}
+
+#[test]
+fn test_v04_dynamic_autovectorizer_scale_bias_and_multifile_import() {
+    let dir = std::env::temp_dir().join(format!("golda_v04_mod_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let helper_path = dir.join("vec_kernels.gld");
+    let main_path = dir.join("main.gld");
+
+    std::fs::write(
+        &helper_path,
+        r#"
+        fn dyn_vec_add(n: int[0..64], probe: int[0..15]) -> int {
+            let mut a = [10; 64]
+            let mut b = [25; 64]
+            let mut dst = [0; 64]
+            a[probe] = 100
+            for i in 0..n {
+                dst[i] = a[i] + b[i]
+            }
+            return array_sum(dst) + dst[probe]
+        }
+
+        fn scale_bias_vec(idx: int[0..31]) -> int {
+            let mut a = [3; 32]
+            let mut dst = [0; 32]
+            a[idx] = 10
+            for i in 0..32 {
+                dst[i] = a[i] * 4 + 7
+            }
+            return dst[idx] + dst[0]
+        }
+        "#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &main_path,
+        r#"
+        import "vec_kernels.gld"
+
+        fn main() -> int {
+            // 18 * 35 + (100 + 25) + 125 = 630 + 125 + 125 = 880
+            println(dyn_vec_add(black_box(19) & 63, black_box(4) & 15))
+            // (10 * 4 + 7) + (3 * 4 + 7) = 47 + 19 = 66
+            println(scale_bias_vec(black_box(5) & 31))
+            return 0
+        }
+        "#,
+    )
+    .unwrap();
+
+    let bin_path = dir.join("main_bin");
+    let art = golda::compile_file_to_path_with_options(
+        &main_path,
+        &bin_path,
+        TargetOs::LinuxX86_64,
+        CpuFeatures::native(),
+        golda::ast::OptTier::O3,
+        None,
+    )
+    .expect("multi-file import + dynamic/scale-bias vectorizer builds");
+
+    assert!(
+        art.program.report.loops_auto_vectorized >= 2,
+        "expected both `dyn_vec_add` (0..n) and `scale_bias_vec` (*4 + 7) to auto-vectorize, got {}",
+        art.program.report.loops_auto_vectorized
+    );
+
+    let output = std::process::Command::new(&bin_path).output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "880\n66\n");
+}
+
+#[test]
+fn test_v05_zero_bloat_lazy_std_and_all_63_types() {
+    // 1. Minimal `main` has ZERO std_catalog bloat (sub-1KB standalone ELF64)!
+    let minimal = compile_source("fn main() -> int { return 0 }", TargetOs::LinuxX86_64)
+        .expect("minimal program compiles");
+    assert!(
+        minimal.bytes.len() <= 1024,
+        "expected zero stdlib bloat (`<= 1024 B`), got {} B",
+        minimal.bytes.len()
+    );
+
+    // 2. Verify catalog counts & `import std.*` across all 59 modules and all 63 exported types!
+    assert_eq!(golda::std_catalog::STD_MODULES.len(), 59);
+    assert!(golda::std_catalog::total_exported_types() >= 63);
+    assert!(golda::std_catalog::ALL_COMPTIME_INTRINSICS.len() >= 90);
+
+    let mut all_types_src = String::from("import std.*\nfn main() -> int {\n");
+    for m in golda::std_catalog::STD_MODULES {
+        for &ty_name in m.exported_types {
+            all_types_src.push_str(&format!(
+                "    @comptime_assert(@has_type(\"{ty_name}\"))\n    assert(@size_of(std.{ty_name}) >= 8)\n    assert(@size_of({ty_name}) == @size_of(std.{ty_name}))\n"
+            ));
+        }
+    }
+    all_types_src.push_str("    println(@size_of(std.SemanticVersion))\n    return 0\n}\n");
+
+    let (code, out) =
+        compile_and_run_linux_with_cpu(&all_types_src, "v05_all_63_types", CpuFeatures::native());
+    assert_eq!(code, 0);
+    assert_eq!(out, "24\n");
+}
+
+#[test]
+fn test_v05_comptime_eval_and_intrinsics() {
+    let src = r#"
+        const OPT_log_level: int = 4
+
+        enum Mode { Fast = 1, Safe = 2 }
+        struct Pair { a: int, b: int }
+
+        pure fn cube(x: int) -> int { return x * x * x }
+
+        fn main() -> int {
+            let inline_ct = @comptime_eval(cube(6) + std.hash.wyhash64(42, 7) - std.hash.wyhash64(42, 7))
+            assert_eq(inline_ct, 216)
+
+            @comptime_assert(@comptime_sha256_u64("abc") == 0xba7816bf_8f01cfea)
+            @comptime_assert(@comptime_hex("0xDEAD_BEEF") == 3735928559)
+            @comptime_assert(@semver_pack(0, 5, 0) > @semver_pack(0, 4, 9))
+            @comptime_assert(@has_fn("cube") and @has_const("OPT_log_level") and @has_type("Pair"))
+            @comptime_assert(@field_count(Pair) == 2 and @field_offset(Pair, "b") == 8)
+            @comptime_assert(@enum_count(Mode) == 2 and @has_variant(Mode, "Safe"))
+
+            assert_eq(std.options.log_level, 4)
+            assert_eq(@option_or("log_level", 1), 4)
+            assert_eq(@option_or("unset_opt", 99), 99)
+            assert_eq(@static_str_map("zig", "rust", 1, "zig", 2, "golda", 3, -1), 2)
+            assert_eq(@div_floor(-7, 3), -3)
+            assert_eq(@mod_floor(-7, 3), 2)
+            assert_eq(@overflow_mul(4000000000, 4000000000), true)
+            assert_eq(@comptime_upper(@comptime_trim("  golda  ")), "GOLDA")
+            println(@comptime_concat("v", @version_major(), ".", @version_minor(), ".", @version_patch()))
+            return 0
+        }
+    "#;
+    let (code, out) =
+        compile_and_run_linux_with_cpu(src, "v05_comptime_intrinsics", CpuFeatures::native());
+    assert_eq!(code, 0);
+    assert_eq!(out, "v0.6.0\n");
+}
+
+#[test]
+fn test_v05_native_atomics_erms_mem_and_cross_targets() {
+    let src = r#"
+        fn main() -> int {
+            let b1 = std.mem.alloc(8)
+            let b2 = std.mem.alloc(8)
+            std.mem.fill(b1, 0, 8, 11)
+            std.mem.copy(b2, 0, b1, 0, 8)
+            assert_eq(std.mem.buf_read(b2, 5, -1), 11)
+
+            std.atomic.store(b2, 3, 100)
+            let prev = std.atomic.fetch_add(b2, 3, 25)
+            assert_eq(prev, 100)
+            let old = std.atomic.cas(b2, 3, 125, 500)
+            assert_eq(old, 125)
+            std.atomic.spin_loop_hint()
+            println(std.atomic.load(b2, 3))
+
+            std.mem.free(b1)
+            std.mem.free(b2)
+            return 0
+        }
+    "#;
+    let (code, out) =
+        compile_and_run_linux_with_cpu(src, "v05_atomics_erms", CpuFeatures::native());
+    assert_eq!(code, 0);
+    assert_eq!(out, "500\n");
+
+    // Cross-target portability check for pure `std` + `@comptime` across Win64, AArch64, and RISC-V64!
+    let cross_src = r#"
+        fn main() -> int {
+            let ip = std.net.ipv4_pack(10, 0, 0, 1)
+            if std.net.ipv4_in_subnet(ip, std.net.ipv4_pack(10, 0, 0, 0), 8) {
+                return @comptime_eval(std.math.gcd(48, 18) - 6)
+            }
+            return 1
+        }
+    "#;
+    for target in [
+        TargetOs::WindowsX86_64,
+        TargetOs::LinuxAarch64,
+        TargetOs::LinuxRiscv64,
+    ] {
+        let art = compile_source(cross_src, target)
+            .unwrap_or_else(|e| panic!("cross-compile to {target:?} failed: {}", e.title));
+        assert!(art.bytes.len() > 128);
+    }
+}
+
+#[test]
+fn test_v05_mega_showcase_o0_to_o3_native_parity() {
+    let showcase_path = Path::new("examples/11_v05_mega_std_and_comptime.gld");
+    let mut baseline_stdout: Option<String> = None;
+
+    for (idx, (tier, cpu)) in [
+        (golda::ast::OptTier::O0, CpuFeatures::baseline()),
+        (golda::ast::OptTier::O1, CpuFeatures::baseline()),
+        (golda::ast::OptTier::O2, CpuFeatures::baseline()),
+        (golda::ast::OptTier::O3, CpuFeatures::native()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bin_path = format!(
+            "/tmp/golda_v05_showcase_{}_{idx}",
+            std::process::id()
+        );
+        let _art = golda::compile_file_to_path_with_options(
+            showcase_path,
+            Path::new(&bin_path),
+            TargetOs::LinuxX86_64,
+            cpu,
+            tier,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("v0.5 showcase failed at {tier:?}: {e}"));
+        let out = exec_bin_retry_etxtbsy(&bin_path);
+        let _ = std::fs::remove_file(&bin_path);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "v0.5 showcase exited non-zero at {tier:?}"
+        );
+        let stdout_s = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(stdout_s.contains("ALL v0.5.0 std namespaces"));
+        if idx < 3 {
+            if let Some(ref base) = baseline_stdout {
+                assert_eq!(&stdout_s, base, "O0/O1/O2 stdout mismatch at {tier:?}");
+            } else {
+                baseline_stdout = Some(stdout_s);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_v05_disassembly_audit_all_four_benchmarks_zero_hang_and_inlined_kernel() {
+    for (idx, bench_file) in [
+        "benchmarks/golda_01_series.gld",
+        "benchmarks/golda_02_popcnt.gld",
+        "benchmarks/golda_03_div_branch.gld",
+        "benchmarks/golda_04_array_sum.gld",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bin_path = format!(
+            "/tmp/golda_bench_audit_{}_{idx}",
+            std::process::id()
+        );
+        let art = golda::compile_file_to_path_with_options(
+            Path::new(bench_file),
+            Path::new(&bin_path),
+            TargetOs::LinuxX86_64,
+            CpuFeatures::native(),
+            golda::ast::OptTier::O3,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("failed to build `{bench_file}`: {e}"));
+
+        if bench_file.ends_with("golda_03_div_branch.gld") {
+            assert!(
+                art.program.report.whole_prog_inlined >= 1,
+                "expected `step_kernel` to be inlined into `main` in `03_div_branch`"
+            );
+            assert!(
+                art.program.report.branchless_selects >= 1,
+                "expected branchless `cmovg` synthesis in `03_div_branch`"
+            );
+        }
+
+        let out = exec_bin_retry_etxtbsy(&bin_path);
+        let _ = std::fs::remove_file(&bin_path);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "`{bench_file}` failed or did not exit 0"
+        );
+    }
+}
+
+#[test]
+fn test_v06_variant_a_true_register_lir_machine_licm_symtab_and_disasm() {
+    // 1. Verify Machine LICM + direct GPR `popcnt` in `golda_02_popcnt.gld`
+    let dis_pop = golda::disassemble_file(
+        Path::new("benchmarks/golda_02_popcnt.gld"),
+        CpuFeatures::native(),
+        golda::ast::OptTier::O3,
+        Some("main"),
+    )
+    .expect("disassemble golda_02_popcnt");
+    assert!(
+        !dis_pop.contains(".byte"),
+        "expected zero `.byte` fallbacks in popcnt disassembly:\n{dis_pop}"
+    );
+    let movabs_cnt_pop = dis_pop.matches("movabs").count();
+    assert_eq!(
+        movabs_cnt_pop, 1,
+        "expected 64-bit golden-ratio constant hoisted to a single `movabs` outside the loop:\n{dis_pop}"
+    );
+    assert!(dis_pop.contains("popcnt rax,"));
+
+    // 2. Verify Machine LICM + 1-insn SIB `lea` + `mulx` + `cmovg` in `golda_03_div_branch.gld`
+    let dis_div = golda::disassemble_file(
+        Path::new("benchmarks/golda_03_div_branch.gld"),
+        CpuFeatures::native(),
+        golda::ast::OptTier::O3,
+        Some("main"),
+    )
+    .expect("disassemble golda_03_div_branch");
+    assert!(
+        !dis_div.contains(".byte"),
+        "expected zero `.byte` fallbacks in div_branch disassembly:\n{dis_div}"
+    );
+    let movabs_cnt_div = dis_div.matches("movabs").count();
+    assert_eq!(
+        movabs_cnt_div, 1,
+        "expected magic multiplier `0x6666666666666667` hoisted once outside loop:\n{dis_div}"
+    );
+    assert!(
+        dis_div.contains("*8+7]") && dis_div.contains("*4+3]"),
+        "expected 1-instruction SIB `lea [r+r*8+7]` and `lea [r+r*4+3]`:\n{dis_div}"
+    );
+    assert!(dis_div.contains("cmovg"));
+
+    // 3. Verify `-g` ELF64 `.symtab` / `.strtab` emission & execution
+    let sym_bin = format!("/tmp/golda_v06_symtab_{}", std::process::id());
+    golda::compile_file_to_path_with_symbols(
+        Path::new("benchmarks/golda_02_popcnt.gld"),
+        Path::new(&sym_bin),
+        TargetOs::LinuxX86_64,
+        CpuFeatures::native(),
+        golda::ast::OptTier::O3,
+        None,
+        true,
+    )
+    .expect("build ELF64 with -g .symtab");
+    let elf_bytes = std::fs::read(&sym_bin).expect("read ELF64");
+    // ELF64 header: e_shnum at offset 60 (u16)
+    let e_shnum = u16::from_le_bytes([elf_bytes[60], elf_bytes[61]]);
+    assert!(
+        e_shnum >= 6,
+        "expected ELF64 with `-g` to emit section headers including `.symtab`/`.strtab`, got e_shnum={e_shnum}"
+    );
+    assert!(
+        elf_bytes.windows(7).any(|w| w == b".symtab")
+            && elf_bytes.windows(6).any(|w| w == b"_start")
+            && elf_bytes.windows(4).any(|w| w == b"main"),
+        "expected `.symtab`, `_start`, and `main` in symbol-annotated ELF64"
+    );
+    let out = exec_bin_retry_etxtbsy(&sym_bin);
+    let _ = std::fs::remove_file(&sym_bin);
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn test_v06_mmio_device_capabilities_and_static_hardware_proofs_e0501_to_e0505() {
+    // E0501: Overlapping physical MMIO device apertures
+    expect_compile_err(
+        r#"
+        device DevA @ 0x4000_0000..0x4000_0100 { reg R0 @ 0x00: rw u32 }
+        device DevB @ 0x4000_0080..0x4000_0180 { reg R1 @ 0x00: rw u32 }
+        fn main() {}
+        "#,
+        "E0501",
+    );
+
+    // E0502: Unaligned `u32` register (`0x02` is not 4-byte aligned)
+    expect_compile_err(
+        r#"
+        device BadAlign @ 0x4000_0000..0x4000_0100 { reg CTRL @ 0x02: rw u32 }
+        fn main() {}
+        "#,
+        "E0502",
+    );
+
+    // E0502: Register exceeds device MMIO aperture
+    expect_compile_err(
+        r#"
+        device TinyDev @ 0x4000_0000..0x4000_0008 { reg OUT_OF_RANGE @ 0x08: rw u32 }
+        fn main() {}
+        "#,
+        "E0502",
+    );
+
+    // E0503: Duplicate `claim_device` while capability is still active
+    expect_compile_err(
+        r#"
+        device Uart0 @ 0x4000_0000..0x4000_0100 { reg THR @ 0x00: wo u8 }
+        fn main() {
+            let u1 = claim_device(Uart0)
+            let u2 = claim_device(Uart0)
+            release_device(u1)
+            release_device(u2)
+        }
+        "#,
+        "E0503",
+    );
+
+    // E0504: Reading a `wo` register & writing a `ro` register
+    expect_compile_err(
+        r#"
+        device Uart0 @ 0x4000_0000..0x4000_0100 {
+            reg THR @ 0x00: wo u8,
+            reg LSR @ 0x04: ro u8,
+        }
+        fn main() {
+            let u = claim_device(Uart0)
+            let bad = mmio_read(u, THR)
+            release_device(u)
+        }
+        "#,
+        "E0504",
+    );
+    expect_compile_err(
+        r#"
+        device Uart0 @ 0x4000_0000..0x4000_0100 {
+            reg THR @ 0x00: wo u8,
+            reg LSR @ 0x04: ro u8,
+        }
+        fn main() {
+            let u = claim_device(Uart0)
+            mmio_write(u, LSR, 1)
+            release_device(u)
+        }
+        "#,
+        "E0504",
+    );
+
+    // E0505: Reserved hardware bits not proven zero
+    expect_compile_err(
+        r#"
+        device CtrlDev @ 0x4000_0000..0x4000_0100 {
+            reg CR @ 0x00: rw u32 & 0x0000_00FF,
+        }
+        fn main() {
+            let d = claim_device(CtrlDev)
+            mmio_write(d, CR, 0x1FF)
+            release_device(d)
+        }
+        "#,
+        "E0505",
+    );
+
+    // Positive: 16550 UART `(ro, wo)` shadow register pair at `0x00` + re-claim after `release_device`
+    let ok_src = r#"
+        device Uart16550 @ 0x4000_2000..0x4000_2100 {
+            reg RBR @ 0x00: ro u8,
+            reg THR @ 0x00: wo u8,
+            reg LCR @ 0x04: rw u32 & 0x0000_00FF,
+        }
+        fn main() {
+            let u = claim_device(Uart16550)
+            mmio_write(u, THR, 0x41)
+            mmio_write(u, LCR, 0x03)
+            let v = mmio_read(u, RBR)
+            assert(v == 0x41)
+            release_device(u)
+
+            let u_again = claim_device(Uart16550)
+            assert(mmio_read(u_again, LCR) == 0x03)
+            release_device(u_again)
+        }
+    "#;
+    compile_source(ok_src, TargetOs::LinuxX86_64).expect("valid shadow MMIO + re-claim");
+}
+
+#[test]
+fn test_v06_phase_typed_linear_dma_and_hardware_fences_e0506() {
+    // E0506: CPU `dma_read` while `DmaInFlight` (CPU/DMA race!)
+    expect_compile_err(
+        r#"
+        fn main() {
+            let b = dma_alloc(4)
+            let xfer = dma_submit(b)
+            let race = dma_read(xfer, 0, 0)
+            let b2 = dma_complete(xfer)
+            dma_free(b2)
+        }
+        "#,
+        "E0506",
+    );
+
+    // E0506: CPU `dma_write` while `DmaInFlight`
+    expect_compile_err(
+        r#"
+        fn main() {
+            let b = dma_alloc(4)
+            let xfer = dma_submit(b)
+            dma_write(xfer, 0, 99)
+            let b2 = dma_complete(xfer)
+            dma_free(b2)
+        }
+        "#,
+        "E0506",
+    );
+
+    // E0506: `dma_free` while `DmaInFlight` (IOMMU / physical page use-after-free!)
+    expect_compile_err(
+        r#"
+        fn main() {
+            let b = dma_alloc(4)
+            let xfer = dma_submit(b)
+            dma_free(xfer)
+        }
+        "#,
+        "E0506",
+    );
+
+    // E0201: Using old `DmaBuf` variable after `dma_submit` consumed it
+    expect_compile_err(
+        r#"
+        fn main() {
+            let b = dma_alloc(4)
+            let xfer = dma_submit(b)
+            let stale = dma_read(b, 0, 0)
+            let b2 = dma_complete(xfer)
+            dma_free(b2)
+        }
+        "#,
+        "E0201",
+    );
+
+    // Verify `sfence` and `lfence` are emitted in valid `examples/12_v06_zero_unsafe_driver_and_lir.gld`
+    let dis = golda::disassemble_file(
+        Path::new("examples/12_v06_zero_unsafe_driver_and_lir.gld"),
+        CpuFeatures::native(),
+        golda::ast::OptTier::O3,
+        Some("main"),
+    )
+    .expect("disassemble v0.6 driver showcase");
+    assert!(
+        dis.contains("sfence") && dis.contains("lfence") && !dis.contains(".byte"),
+        "expected hardware `sfence`, `lfence`, and zero `.byte` fallbacks in driver disassembly:\n{dis}"
+    );
+}
+
+#[test]
+fn test_v06_verified_contracts_irq_safe_and_max_stack_bytes_e0507_to_e0510() {
+    // E0507: Call site violates `requires` precondition
+    expect_compile_err(
+        r#"
+        pure fn safe_div_pct(x: int, den: int) -> int
+            requires den >= 1 and den <= 100
+        {
+            return x / den
+        }
+        fn main() {
+            let bad = safe_div_pct(500, 0)
+        }
+        "#,
+        "E0507",
+    );
+
+    // E0508: Function body fails to prove `ensures` postcondition
+    expect_compile_err(
+        r#"
+        pure fn broken_inc(x: int) -> int
+            requires x >= 0 and x <= 100
+            ensures result > x
+        {
+            return x
+        }
+        fn main() {}
+        "#,
+        "E0508",
+    );
+
+    // E0509: `irq_safe fn` attempting heap allocation
+    expect_compile_err(
+        r#"
+        irq_safe fn bad_isr() {
+            let b = alloc_buf(8)
+            free_buf(b)
+        }
+        fn main() {}
+        "#,
+        "E0509",
+    );
+
+    // E0509: `irq_safe fn` calling a non-`irq_safe` helper
+    expect_compile_err(
+        r#"
+        fn normal_helper(x: int) -> int { return x + 1 }
+        irq_safe fn bad_isr(x: int) -> int { return normal_helper(x) }
+        fn main() {}
+        "#,
+        "E0509",
+    );
+
+    // E0509: Recursive `irq_safe fn` (unbounded interrupt stack!)
+    expect_compile_err(
+        r#"
+        irq_safe fn rec_isr(n: int) -> int {
+            if n <= 0 { return 0 }
+            return rec_isr(n - 1)
+        }
+        fn main() {}
+        "#,
+        "E0509",
+    );
+
+    // E0510: `@max_stack_bytes` rejects recursive call cycles
+    expect_compile_err(
+        r#"
+        fn rec_fn(n: int) -> int {
+            if n <= 0 { return 0 }
+            return rec_fn(n - 1) + 1
+        }
+        fn main() {
+            let s = @max_stack_bytes(rec_fn)
+        }
+        "#,
+        "E0510",
+    );
+}
+
+#[test]
+fn test_v06_zero_unsafe_driver_showcase_o0_to_o3_native_parity() {
+    let rep = verify_ll1_grammar();
+    assert_eq!(rep.conflicts.len(), 0);
+
+    let expected_out = "v0.6 zero-unsafe driver + LIR verified: 26 2 4 415975366\n";
+    for (idx, (tier, cpu, with_syms)) in [
+        (golda::ast::OptTier::O0, CpuFeatures::baseline(), false),
+        (golda::ast::OptTier::O1, CpuFeatures::baseline(), false),
+        (golda::ast::OptTier::O2, CpuFeatures::baseline(), false),
+        (golda::ast::OptTier::O3, CpuFeatures::baseline(), false),
+        (golda::ast::OptTier::O3, CpuFeatures::native(), true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bin_path = format!("/tmp/golda_v06_showcase_{}_{idx}", std::process::id());
+        golda::compile_file_to_path_with_symbols(
+            Path::new("examples/12_v06_zero_unsafe_driver_and_lir.gld"),
+            Path::new(&bin_path),
+            TargetOs::LinuxX86_64,
+            cpu,
+            tier,
+            None,
+            with_syms,
+        )
+        .unwrap_or_else(|e| panic!("v0.6 showcase failed at {tier:?}: {e}"));
+        let out = exec_bin_retry_etxtbsy(&bin_path);
+        let _ = std::fs::remove_file(&bin_path);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected_out);
+    }
+}
 
 

@@ -4,12 +4,12 @@ use crate::ast::{
     BinOp, CompiledProgram, ReduceOp, SirExpr, SirFunc, SirStmt, TargetOs, Type, UnaryOp,
 };
 use crate::cpu::CpuFeatures;
-use crate::elf64::{compute_elf_layout, emit_elf64};
+use crate::elf64::{compute_elf_layout, emit_elf64, emit_elf64_with_symbols};
 use crate::pe64::{compute_pe_layout, emit_pe64, WinImport};
 use crate::stdlib::StdFn;
 use crate::superopt::magic_signed_i64;
 
-const BSS_TOTAL_SIZE: usize = 2 * 1024 * 1024; // 2 MB deterministic arena + scratch space
+const BSS_TOTAL_SIZE: usize = 16 * 1024 * 1024; // 16 MB demand-paged arena + scratch space (0 disk bytes!)
 // BSS layout offsets:
 // 0x0000..0x0100: Scratch I/O & formatting space (fmt buf, Win32 bytes_written, QPC counter)
 // 0x0100..0x0108: Bump allocator current offset (starts at 0x1000)
@@ -34,6 +34,10 @@ struct Reloc {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HwReg {
     Rbx,
+    Rsi,
+    Rdi,
+    R8,
+    R9,
     R12,
     R13,
     R14,
@@ -56,11 +60,13 @@ pub struct CodegenX86_64 {
     func_offsets: Vec<usize>,
     rt_offsets: HashMap<&'static str, usize>,
 
-    // Current function frame map: local_slot -> positive byte offset below `rbp` (`[rbp - off]`)
-    // and optional callee-saved hardware register (`rbx, r12, r13, r14, r15`).
+    // Current function frame map: local_slot -> positive byte offset below `rbp` (`[rbp - off]`),
+    // optional callee-saved GPR (`rbx, rsi, rdi, r12..r15`), and dedicated XMM (`xmm6..xmm13`).
     slot_rbp_off: Vec<i32>,
     slot_hw_reg: Vec<Option<HwReg>>,
+    slot_xmm_reg: Vec<Option<u8>>,
     used_callee_regs: Vec<HwReg>,
+    xmm_save_rbp_off: Vec<(u8, i32)>,
     tail_entry_pos: usize,
     frame_bytes: i32,
     loop_stack: Vec<LoopLabels>,
@@ -81,6 +87,86 @@ impl CodegenX86_64 {
         target: TargetOs,
         cpu: &CpuFeatures,
     ) -> Vec<u8> {
+        Self::emit_binary_with_options(prog, target, cpu, false)
+    }
+
+    pub fn emit_binary_with_options(
+        prog: &CompiledProgram,
+        target: TargetOs,
+        cpu: &CpuFeatures,
+        emit_symbols: bool,
+    ) -> Vec<u8> {
+        let (mut cg, entry_offset, symbols) = Self::compile_code_and_symbols(prog, target, cpu);
+
+        // Finalize relocations & wrap into standalone ELF64 or PE32+ executable!
+        match target {
+            TargetOs::LinuxX86_64 | TargetOs::LinuxAarch64 | TargetOs::LinuxRiscv64 => {
+                let layout = compute_elf_layout(cg.code.len());
+                cg.apply_relocs_elf(&layout);
+                if emit_symbols {
+                    emit_elf64_with_symbols(
+                        &cg.code,
+                        entry_offset,
+                        &cg.rodata,
+                        BSS_TOTAL_SIZE,
+                        &symbols,
+                    )
+                } else {
+                    emit_elf64(&cg.code, entry_offset, &cg.rodata, BSS_TOTAL_SIZE)
+                }
+            }
+            TargetOs::WindowsX86_64 => {
+                let layout = compute_pe_layout(cg.code.len(), cg.rodata.len());
+                cg.apply_relocs_pe(&layout);
+                emit_pe64(&cg.code, entry_offset, &cg.rodata, BSS_TOTAL_SIZE)
+            }
+        }
+    }
+
+    /// Compiles `prog` and returns a symbol-annotated `x86_64` disassembly (`golda disasm`).
+    pub fn disassemble_program(
+        prog: &CompiledProgram,
+        cpu: &CpuFeatures,
+        filter_fn: Option<&str>,
+    ) -> String {
+        let (mut cg, _entry, symbols) =
+            Self::compile_code_and_symbols(prog, TargetOs::LinuxX86_64, cpu);
+        let layout = compute_elf_layout(cg.code.len());
+        cg.apply_relocs_elf(&layout);
+
+        let sym_map: Vec<(u64, &str)> = symbols
+            .iter()
+            .map(|(n, o, _)| (layout.text_vaddr + (*o as u64), n.as_str()))
+            .collect();
+
+        let mut out = String::new();
+        for (name, off, sz) in &symbols {
+            if let Some(flt) = filter_fn {
+                if name != flt {
+                    continue;
+                }
+            } else if name.starts_with("__rt_") {
+                continue;
+            }
+            let vaddr = layout.text_vaddr + (*off as u64);
+            out.push_str(&format!(
+                "; === {name} @ 0x{vaddr:x} ({sz} bytes) ===\n"
+            ));
+            let slice = &cg.code[*off..(*off + *sz)];
+            for line in crate::lir_x86_64::disassemble_x86_64_slice(slice, vaddr, &sym_map) {
+                out.push_str(&line);
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn compile_code_and_symbols(
+        prog: &CompiledProgram,
+        target: TargetOs,
+        cpu: &CpuFeatures,
+    ) -> (Self, usize, Vec<(String, usize, usize)>) {
         let mut cg = Self {
             target,
             cpu: cpu.clone(),
@@ -92,7 +178,9 @@ impl CodegenX86_64 {
             rt_offsets: HashMap::new(),
             slot_rbp_off: Vec::new(),
             slot_hw_reg: Vec::new(),
+            slot_xmm_reg: Vec::new(),
             used_callee_regs: Vec::new(),
+            xmm_save_rbp_off: Vec::new(),
             tail_entry_pos: 0,
             frame_bytes: 0,
             loop_stack: Vec::new(),
@@ -121,12 +209,27 @@ impl CodegenX86_64 {
             .position(|f| f.name == "main")
             .unwrap_or(0);
 
+        let mut symbols = Vec::new();
+
         // 1. Emit `_start` OS entry stub at offset 0
         let entry_offset = cg.code.len();
         cg.emit_entry_stub(main_idx);
+        let entry_end = cg.code.len();
+        symbols.push(("_start".to_string(), entry_offset, entry_end - entry_offset));
 
         // 2. Emit OS-specific & shared runtime helpers
         cg.emit_runtime_helpers();
+        let rt_end = cg.code.len();
+        let mut rt_sorted: Vec<(&'static str, usize)> =
+            cg.rt_offsets.iter().map(|(k, v)| (*k, *v)).collect();
+        rt_sorted.sort_by_key(|(_, off)| *off);
+        for (idx, (rt_name, rt_off)) in rt_sorted.iter().enumerate() {
+            let next_off = rt_sorted
+                .get(idx + 1)
+                .map(|(_, o)| *o)
+                .unwrap_or(rt_end);
+            symbols.push(((*rt_name).to_string(), *rt_off, next_off - *rt_off));
+        }
 
         // 3. Emit all compiled Golda functions
         let name_to_idx: HashMap<&str, usize> = prog
@@ -140,23 +243,14 @@ impl CodegenX86_64 {
             while cg.code.len() & 15 != 0 {
                 cg.code.push(0x90); // 16-byte function alignment for optimal I-cache fetch!
             }
-            cg.func_offsets[i] = cg.code.len();
+            let fn_start = cg.code.len();
+            cg.func_offsets[i] = fn_start;
             cg.emit_function(func, &name_to_idx);
+            let fn_end = cg.code.len();
+            symbols.push((func.name.clone(), fn_start, fn_end - fn_start));
         }
 
-        // 4. Finalize relocations & wrap into standalone ELF64 or PE32+ executable!
-        match target {
-            TargetOs::LinuxX86_64 | TargetOs::LinuxAarch64 | TargetOs::LinuxRiscv64 => {
-                let layout = compute_elf_layout(cg.code.len());
-                cg.apply_relocs_elf(&layout);
-                emit_elf64(&cg.code, entry_offset, &cg.rodata, BSS_TOTAL_SIZE)
-            }
-            TargetOs::WindowsX86_64 => {
-                let layout = compute_pe_layout(cg.code.len(), cg.rodata.len());
-                cg.apply_relocs_pe(&layout);
-                emit_pe64(&cg.code, entry_offset, &cg.rodata, BSS_TOTAL_SIZE)
-            }
-        }
+        (cg, entry_offset, symbols)
     }
 
     fn apply_relocs_elf(&mut self, layout: &crate::elf64::ElfLayout) {
@@ -268,6 +362,10 @@ impl CodegenX86_64 {
         } else if val >= i32::MIN as i64 && val < 0 {
             self.emit(&[0x48, 0xC7, 0xC0]);
             self.emit(&(val as i32).to_le_bytes());
+        } else if self.hoisted_magic_r8 == Some(val) {
+            self.emit(&[0x4C, 0x89, 0xC0]); // mov rax, r8 (Machine LICM!)
+        } else if self.hoisted_magic_r9 == Some(val) {
+            self.emit(&[0x4C, 0x89, 0xC8]); // mov rax, r9 (Machine LICM!)
         } else {
             self.emit(&[0x48, 0xB8]);
             self.emit(&val.to_le_bytes());
@@ -283,6 +381,10 @@ impl CodegenX86_64 {
         } else if val >= i32::MIN as i64 && val < 0 {
             self.emit(&[0x48, 0xC7, 0xC1]);
             self.emit(&(val as i32).to_le_bytes());
+        } else if self.hoisted_magic_r8 == Some(val) {
+            self.emit(&[0x4C, 0x89, 0xC1]); // mov rcx, r8 (Machine LICM!)
+        } else if self.hoisted_magic_r9 == Some(val) {
+            self.emit(&[0x4C, 0x89, 0xC9]); // mov rcx, r9 (Machine LICM!)
         } else {
             self.emit(&[0x48, 0xB9]);
             self.emit(&val.to_le_bytes());
@@ -656,11 +758,15 @@ impl CodegenX86_64 {
     // ==================== FUNCTION & STATEMENT CODEGEN ====================
 
     fn emit_function(&mut self, func: &SirFunc, name_to_idx: &HashMap<&str, usize>) {
-        // Pillars #2 & #16: Poletto–Sarkar Linear-Scan Register Allocation + Stack-Slot Coloring + Minimal Callee-Saved Pushes!
+        // Pillars #2 & #16: Poletto–Sarkar 7-GPR + 8-XMM Linear-Scan RegAlloc + Stack-Slot Coloring!
         let plan = crate::regalloc::allocate_registers_and_frame(func, self.target);
         let map_phys = |r: u8| -> HwReg {
             match r {
                 3 => HwReg::Rbx,
+                6 => HwReg::Rsi,
+                7 => HwReg::Rdi,
+                8 => HwReg::R8,
+                9 => HwReg::R9,
                 12 => HwReg::R12,
                 13 => HwReg::R13,
                 14 => HwReg::R14,
@@ -668,24 +774,43 @@ impl CodegenX86_64 {
             }
         };
         self.used_callee_regs = plan.used_callee_saved.iter().copied().map(map_phys).collect();
+        self.xmm_save_rbp_off = plan.xmm_save_rbp_off.clone();
         self.slot_hw_reg = (0..func.locals.len())
             .map(|idx| plan.reg_of_slot.get(&idx).copied().map(map_phys))
+            .collect();
+        self.slot_xmm_reg = (0..func.locals.len())
+            .map(|idx| plan.xmm_of_slot.get(&idx).copied())
             .collect();
         self.slot_rbp_off = (0..func.locals.len())
             .map(|idx| plan.stack_offset_of_slot.get(&idx).copied().unwrap_or(0))
             .collect();
 
         let callee_bytes = (self.used_callee_regs.len() as i32) * 8;
-        let max_off = self.slot_rbp_off.iter().copied().max().unwrap_or(callee_bytes);
+        let max_xmm_off = self.xmm_save_rbp_off.iter().map(|&(_, o)| o).max().unwrap_or(0);
+        let max_off = self
+            .slot_rbp_off
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(callee_bytes)
+            .max(max_xmm_off);
         let total_aligned = (max_off.max(callee_bytes) + 15) & !15;
-        let sub_bytes = total_aligned - callee_bytes;
+        let sub_bytes = if plan.uses_sysv_red_zone && self.used_callee_regs.is_empty() && self.xmm_save_rbp_off.is_empty() {
+            0
+        } else {
+            total_aligned - callee_bytes
+        };
         self.frame_bytes = sub_bytes;
 
-        // Minimal Prologue: `push rbp; mov rbp, rsp` + ONLY used callee-saved registers!
+        // Minimal Prologue: `push rbp; mov rbp, rsp` + ONLY used callee-saved GPRs & XMMs!
         self.emit(&[0x55, 0x48, 0x89, 0xE5]);
         for reg in self.used_callee_regs.clone() {
             match reg {
                 HwReg::Rbx => self.code.push(0x53),
+                HwReg::Rsi => self.code.push(0x56),
+                HwReg::Rdi => self.code.push(0x57),
+                HwReg::R8 => self.emit(&[0x41, 0x50]),
+                HwReg::R9 => self.emit(&[0x41, 0x51]),
                 HwReg::R12 => self.emit(&[0x41, 0x54]),
                 HwReg::R13 => self.emit(&[0x41, 0x55]),
                 HwReg::R14 => self.emit(&[0x41, 0x56]),
@@ -700,17 +825,32 @@ impl CodegenX86_64 {
                 self.emit(&sub_bytes.to_le_bytes());
             }
         }
+        for &(xr, off) in &self.xmm_save_rbp_off.clone() {
+            self.emit_save_xmm_rbp(xr, off);
+        }
 
-        // Move register arguments (`rdi, rsi, rdx, rcx, r8, r9`) into parameter slots (register or stack)
+        // If `Rsi` or `Rdi` is allocated to ANY local slot (including caller-saved SysV leaves),
+        // snapshot incoming `rdi` -> `r10`, `rsi` -> `r11` so parallel parameter writes cannot clobber arg0/arg1!
+        let snapshot_rdi_rsi = self
+            .slot_hw_reg
+            .iter()
+            .any(|r| matches!(r, Some(HwReg::Rsi | HwReg::Rdi)));
+        if snapshot_rdi_rsi && !func.params.is_empty() {
+            self.emit(&[0x49, 0x89, 0xFA]); // mov r10, rdi
+            if func.params.len() >= 2 {
+                self.emit(&[0x49, 0x89, 0xF3]); // mov r11, rsi
+            }
+        }
+
+        // Move register arguments (`rdi, rsi, rdx, rcx, r8, r9`) into parameter slots (register, XMM, or stack)
         let arg_regs: [(u8, u8); 6] = [
-            (0x48, 0x7D), // rdi -> ModRM reg=7 (111 -> 0x7D disp8 / 0xBD disp32)
+            (0x48, 0x7D), // rdi -> ModRM reg=7
             (0x48, 0x75), // rsi -> reg=6
             (0x48, 0x55), // rdx -> reg=2
             (0x48, 0x4D), // rcx -> reg=1
             (0x4C, 0x45), // r8  -> REX.R + reg=0
             (0x4C, 0x4D), // r9  -> REX.R + reg=1
         ];
-        // `mov rax, <arg_reg>` encodings for copying into `HwReg`:
         let mov_rax_arg: [&[u8]; 6] = [
             &[0x48, 0x89, 0xF8], // mov rax, rdi
             &[0x48, 0x89, 0xF0], // mov rax, rsi
@@ -722,16 +862,26 @@ impl CodegenX86_64 {
         let mut reg_cursor = 0usize;
         for (_, pty, slot) in &func.params {
             let off = self.slot_rbp_off[*slot];
-            if matches!(pty, Type::Str) {
+            if matches!(pty, Type::Str | Type::Slice { .. }) {
                 if reg_cursor + 1 < 6 {
                     self.store_arg_reg(arg_regs[reg_cursor], off);
                     self.store_arg_reg(arg_regs[reg_cursor + 1], off - 8);
                     reg_cursor += 2;
                 }
             } else if reg_cursor < 6 {
-                if self.slot_hw_reg[*slot].is_some() {
-                    self.emit(mov_rax_arg[reg_cursor]);
+                if self.slot_hw_reg[*slot].is_some() || self.slot_xmm_reg[*slot].is_some() {
+                    if snapshot_rdi_rsi && reg_cursor == 0 {
+                        self.emit(&[0x4C, 0x89, 0xD0]); // mov rax, r10
+                    } else if snapshot_rdi_rsi && reg_cursor == 1 {
+                        self.emit(&[0x4C, 0x89, 0xD8]); // mov rax, r11
+                    } else {
+                        self.emit(mov_rax_arg[reg_cursor]);
+                    }
                     self.store_rax_slot(*slot);
+                } else if snapshot_rdi_rsi && reg_cursor == 0 {
+                    self.store_arg_reg((0x4C, 0x55), off); // mov [rbp - off], r10
+                } else if snapshot_rdi_rsi && reg_cursor == 1 {
+                    self.store_arg_reg((0x4C, 0x5D), off); // mov [rbp - off], r11
                 } else {
                     self.store_arg_reg(arg_regs[reg_cursor], off);
                 }
@@ -753,16 +903,65 @@ impl CodegenX86_64 {
             self.emit_stmt(stmt, func, name_to_idx);
         }
 
-        // Default epilogue (if control reaches end of `void` function)
-        self.emit(&[0x31, 0xC0]); // xor eax, eax
-        self.emit_epilogue();
+        // Default epilogue (only needed when last statement is not an unconditional `Return`)
+        if !matches!(func.body.last(), Some(SirStmt::Return(_))) {
+            self.emit(&[0x31, 0xC0]); // xor eax, eax
+            self.emit_epilogue();
+        }
+    }
+
+    fn emit_save_xmm_rbp(&mut self, xr: u8, rbp_off: i32) {
+        let neg = -rbp_off;
+        let rex_r = if xr >= 8 { 0x44 } else { 0 };
+        let rlow = (xr & 7) << 3;
+        if matches!(self.target, TargetOs::WindowsX86_64) {
+            // `movups [rbp + disp32], xmmK` -> [REX] 0F 11 85 <disp32>
+            if rex_r != 0 {
+                self.code.push(rex_r);
+            }
+            self.emit(&[0x0F, 0x11, 0x85 | rlow]);
+            self.emit(&neg.to_le_bytes());
+        } else {
+            // `movsd [rbp + disp32], xmmK` -> F2 [REX] 0F 11 85 <disp32>
+            self.code.push(0xF2);
+            if rex_r != 0 {
+                self.code.push(rex_r);
+            }
+            self.emit(&[0x0F, 0x11, 0x85 | rlow]);
+            self.emit(&neg.to_le_bytes());
+        }
+    }
+
+    fn emit_restore_xmm_rbp(&mut self, xr: u8, rbp_off: i32) {
+        let neg = -rbp_off;
+        let rex_r = if xr >= 8 { 0x44 } else { 0 };
+        let rlow = (xr & 7) << 3;
+        if matches!(self.target, TargetOs::WindowsX86_64) {
+            if rex_r != 0 {
+                self.code.push(rex_r);
+            }
+            self.emit(&[0x0F, 0x10, 0x85 | rlow]);
+            self.emit(&neg.to_le_bytes());
+        } else {
+            self.code.push(0xF2);
+            if rex_r != 0 {
+                self.code.push(rex_r);
+            }
+            self.emit(&[0x0F, 0x10, 0x85 | rlow]);
+            self.emit(&neg.to_le_bytes());
+        }
     }
 
     fn emit_epilogue(&mut self) {
+        for &(xr, off) in self.xmm_save_rbp_off.clone().iter().rev() {
+            self.emit_restore_xmm_rbp(xr, off);
+        }
         let callee_bytes = (self.used_callee_regs.len() as i32) * 8;
         if callee_bytes == 0 {
-            self.emit(&[0x48, 0x89, 0xEC]); // mov rsp, rbp
-        } else {
+            if self.frame_bytes > 0 {
+                self.emit(&[0x48, 0x89, 0xEC]); // mov rsp, rbp
+            }
+        } else if self.frame_bytes > 0 {
             let neg = -callee_bytes;
             self.emit(&[0x48, 0x8D, 0x65, neg as u8]); // lea rsp, [rbp - callee_bytes]
         }
@@ -770,6 +969,10 @@ impl CodegenX86_64 {
         for reg in regs.into_iter().rev() {
             match reg {
                 HwReg::Rbx => self.code.push(0x5B),
+                HwReg::Rsi => self.code.push(0x5E),
+                HwReg::Rdi => self.code.push(0x5F),
+                HwReg::R8 => self.emit(&[0x41, 0x58]),
+                HwReg::R9 => self.emit(&[0x41, 0x59]),
                 HwReg::R12 => self.emit(&[0x41, 0x5C]),
                 HwReg::R13 => self.emit(&[0x41, 0x5D]),
                 HwReg::R14 => self.emit(&[0x41, 0x5E]),
@@ -779,9 +982,80 @@ impl CodegenX86_64 {
         self.emit(&[0x5D, 0xC3]); // pop rbp; ret
     }
 
+    fn emit_movq_rax_from_xmm(&mut self, xr: u8) {
+        // `movq rax, xmmK` -> 66 REX(W=1, R=xr>=8) 0F 7E C0|(xr&7)<<3
+        let rex = 0x48 | (if xr >= 8 { 0x04 } else { 0 });
+        self.emit(&[0x66, rex, 0x0F, 0x7E, 0xC0 | ((xr & 7) << 3)]);
+    }
+
+    fn emit_movq_xmm_from_rax(&mut self, xr: u8) {
+        // `movq xmmK, rax` -> 66 REX(W=1, R=xr>=8) 0F 6E C0|(xr&7)<<3
+        let rex = 0x48 | (if xr >= 8 { 0x04 } else { 0 });
+        self.emit(&[0x66, rex, 0x0F, 0x6E, 0xC0 | ((xr & 7) << 3)]);
+    }
+
+    fn emit_movsd_xmm_xmm(&mut self, dst_xmm: u8, src_xmm: u8) {
+        if dst_xmm == src_xmm {
+            return;
+        }
+        // `movapd dst, src` -> 66 [REX] 0F 28 C0 | ((dst&7)<<3) | (src&7)
+        let rex = (if dst_xmm >= 8 { 0x04 } else { 0 }) | (if src_xmm >= 8 { 0x01 } else { 0 });
+        self.code.push(0x66);
+        if rex != 0 {
+            self.code.push(0x40 | rex);
+        }
+        self.emit(&[0x0F, 0x28, 0xC0 | ((dst_xmm & 7) << 3) | (src_xmm & 7)]);
+    }
+
+    fn emit_sse_sd_rr(&mut self, op_byte: u8, dst_xmm: u8, src_xmm: u8) {
+        // `addsd/subsd/mulsd/divsd dst_xmm, src_xmm` -> F2 [REX] 0F <op_byte> C0|((dst&7)<<3)|(src&7)
+        let rex = (if dst_xmm >= 8 { 0x04 } else { 0 }) | (if src_xmm >= 8 { 0x01 } else { 0 });
+        self.code.push(0xF2);
+        if rex != 0 {
+            self.code.push(0x40 | rex);
+        }
+        self.emit(&[0x0F, op_byte, 0xC0 | ((dst_xmm & 7) << 3) | (src_xmm & 7)]);
+    }
+
+    fn emit_load_xmm_rbp(&mut self, dst_xmm: u8, rbp_off: i32) {
+        let neg = -rbp_off;
+        self.code.push(0xF2);
+        if dst_xmm >= 8 {
+            self.code.push(0x44);
+        }
+        if (-128..=127).contains(&neg) {
+            self.emit(&[0x0F, 0x10, 0x45 | ((dst_xmm & 7) << 3), neg as u8]);
+        } else {
+            self.emit(&[0x0F, 0x10, 0x85 | ((dst_xmm & 7) << 3)]);
+            self.emit(&neg.to_le_bytes());
+        }
+    }
+
+    fn emit_store_xmm_rbp(&mut self, src_xmm: u8, rbp_off: i32) {
+        let neg = -rbp_off;
+        self.code.push(0xF2);
+        if src_xmm >= 8 {
+            self.code.push(0x44);
+        }
+        if (-128..=127).contains(&neg) {
+            self.emit(&[0x0F, 0x11, 0x45 | ((src_xmm & 7) << 3), neg as u8]);
+        } else {
+            self.emit(&[0x0F, 0x11, 0x85 | ((src_xmm & 7) << 3)]);
+            self.emit(&neg.to_le_bytes());
+        }
+    }
+
     fn load_rax_slot(&mut self, slot: usize) {
+        if let Some(xr) = self.slot_xmm_reg[slot] {
+            self.emit_movq_rax_from_xmm(xr);
+            return;
+        }
         match self.slot_hw_reg[slot] {
             Some(HwReg::Rbx) => self.emit(&[0x48, 0x89, 0xD8]),
+            Some(HwReg::Rsi) => self.emit(&[0x48, 0x89, 0xF0]),
+            Some(HwReg::Rdi) => self.emit(&[0x48, 0x89, 0xF8]),
+            Some(HwReg::R8) => self.emit(&[0x4C, 0x89, 0xC0]),
+            Some(HwReg::R9) => self.emit(&[0x4C, 0x89, 0xC8]),
             Some(HwReg::R12) => self.emit(&[0x4C, 0x89, 0xE0]),
             Some(HwReg::R13) => self.emit(&[0x4C, 0x89, 0xE8]),
             Some(HwReg::R14) => self.emit(&[0x4C, 0x89, 0xF0]),
@@ -791,8 +1065,17 @@ impl CodegenX86_64 {
     }
 
     fn load_rcx_slot(&mut self, slot: usize) {
+        if let Some(xr) = self.slot_xmm_reg[slot] {
+            let rex = 0x48 | (if xr >= 8 { 0x04 } else { 0 });
+            self.emit(&[0x66, rex, 0x0F, 0x7E, 0xC1 | ((xr & 7) << 3)]);
+            return;
+        }
         match self.slot_hw_reg[slot] {
             Some(HwReg::Rbx) => self.emit(&[0x48, 0x89, 0xD9]),
+            Some(HwReg::Rsi) => self.emit(&[0x48, 0x89, 0xF1]),
+            Some(HwReg::Rdi) => self.emit(&[0x48, 0x89, 0xF9]),
+            Some(HwReg::R8) => self.emit(&[0x4C, 0x89, 0xC1]),
+            Some(HwReg::R9) => self.emit(&[0x4C, 0x89, 0xC9]),
             Some(HwReg::R12) => self.emit(&[0x4C, 0x89, 0xE1]),
             Some(HwReg::R13) => self.emit(&[0x4C, 0x89, 0xE9]),
             Some(HwReg::R14) => self.emit(&[0x4C, 0x89, 0xF1]),
@@ -810,8 +1093,16 @@ impl CodegenX86_64 {
     }
 
     fn store_rax_slot(&mut self, slot: usize) {
+        if let Some(xr) = self.slot_xmm_reg[slot] {
+            self.emit_movq_xmm_from_rax(xr);
+            return;
+        }
         match self.slot_hw_reg[slot] {
             Some(HwReg::Rbx) => self.emit(&[0x48, 0x89, 0xC3]),
+            Some(HwReg::Rsi) => self.emit(&[0x48, 0x89, 0xC6]),
+            Some(HwReg::Rdi) => self.emit(&[0x48, 0x89, 0xC7]),
+            Some(HwReg::R8) => self.emit(&[0x49, 0x89, 0xC0]),
+            Some(HwReg::R9) => self.emit(&[0x49, 0x89, 0xC1]),
             Some(HwReg::R12) => self.emit(&[0x49, 0x89, 0xC4]),
             Some(HwReg::R13) => self.emit(&[0x49, 0x89, 0xC5]),
             Some(HwReg::R14) => self.emit(&[0x49, 0x89, 0xC6]),
@@ -823,6 +1114,10 @@ impl CodegenX86_64 {
     fn inc_slot(&mut self, slot: usize) {
         match self.slot_hw_reg[slot] {
             Some(HwReg::Rbx) => self.emit(&[0x48, 0xFF, 0xC3]),
+            Some(HwReg::Rsi) => self.emit(&[0x48, 0xFF, 0xC6]),
+            Some(HwReg::Rdi) => self.emit(&[0x48, 0xFF, 0xC7]),
+            Some(HwReg::R8) => self.emit(&[0x49, 0xFF, 0xC0]),
+            Some(HwReg::R9) => self.emit(&[0x49, 0xFF, 0xC1]),
             Some(HwReg::R12) => self.emit(&[0x49, 0xFF, 0xC4]),
             Some(HwReg::R13) => self.emit(&[0x49, 0xFF, 0xC5]),
             Some(HwReg::R14) => self.emit(&[0x49, 0xFF, 0xC6]),
@@ -839,10 +1134,275 @@ impl CodegenX86_64 {
     fn hw_reg_enc(r: HwReg) -> (u8, u8) {
         match r {
             HwReg::Rbx => (0, 3),
+            HwReg::Rsi => (0, 6),
+            HwReg::Rdi => (0, 7),
+            HwReg::R8 => (1, 0),
+            HwReg::R9 => (1, 1),
             HwReg::R12 => (1, 4),
             HwReg::R13 => (1, 5),
             HwReg::R14 => (1, 6),
             HwReg::R15 => (1, 7),
+        }
+    }
+
+    fn array_elem_layout(arr_ty: &Type) -> (u8, bool, bool) {
+        let Type::Array(ref elem, _) = *arr_ty else {
+            return (8, true, false);
+        };
+        match **elem {
+            Type::Bool => (1, false, false),
+            Type::F32 => (4, false, true),
+            Type::BitInt { signed, bits } => {
+                let sz = if bits <= 8 {
+                    1
+                } else if bits <= 16 {
+                    2
+                } else if bits <= 32 {
+                    4
+                } else {
+                    8
+                };
+                (sz, signed, false)
+            }
+            _ => (8, true, false),
+        }
+    }
+
+    fn sib_ss(scale: u8) -> u8 {
+        match scale {
+            1 => 0,
+            2 => 1,
+            4 => 2,
+            _ => 3,
+        }
+    }
+
+    /// 1-instruction `[rbp + disp32]` packed load (`1B`/`2B`/`4B`/`8B`, signed/unsigned/`f32`) into `rax`!
+    fn emit_load_rax_rbp_disp_typed(&mut self, disp: i32, elem_size: u8, signed: bool, is_f32: bool) {
+        if is_f32 {
+            // `cvtss2sd xmm5, dword ptr [rbp + disp32]`; `movq rax, xmm5` (preserves `xmm0..xmm4`!)
+            self.emit(&[0xF3, 0x0F, 0x5A, 0xAD]);
+            self.emit(&disp.to_le_bytes());
+            self.emit(&[0x66, 0x48, 0x0F, 0x7E, 0xE8]);
+            return;
+        }
+        match (elem_size, signed) {
+            (1, true) => {
+                self.emit(&[0x48, 0x0F, 0xBE, 0x85]); // movsx rax, byte ptr [rbp + disp32]
+                self.emit(&disp.to_le_bytes());
+            }
+            (1, false) => {
+                self.emit(&[0x0F, 0xB6, 0x85]); // movzx eax, byte ptr [rbp + disp32]
+                self.emit(&disp.to_le_bytes());
+            }
+            (2, true) => {
+                self.emit(&[0x48, 0x0F, 0xBF, 0x85]); // movsx rax, word ptr [rbp + disp32]
+                self.emit(&disp.to_le_bytes());
+            }
+            (2, false) => {
+                self.emit(&[0x0F, 0xB7, 0x85]); // movzx eax, word ptr [rbp + disp32]
+                self.emit(&disp.to_le_bytes());
+            }
+            (4, true) => {
+                self.emit(&[0x48, 0x63, 0x85]); // movsxd rax, dword ptr [rbp + disp32]
+                self.emit(&disp.to_le_bytes());
+            }
+            (4, false) => {
+                self.emit(&[0x8B, 0x85]); // mov eax, dword ptr [rbp + disp32]
+                self.emit(&disp.to_le_bytes());
+            }
+            _ => {
+                if (-128..=127).contains(&disp) {
+                    self.emit(&[0x48, 0x8B, 0x45, disp as u8]);
+                } else {
+                    self.emit(&[0x48, 0x8B, 0x85]);
+                    self.emit(&disp.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    /// 1-instruction SIB `[rbp + idx_reg * scale + disp32]` packed load into `rax`!
+    fn emit_load_rax_sib_rbp_typed(
+        &mut self,
+        idx_ext: u8,
+        idx_low3: u8,
+        elem_size: u8,
+        disp: i32,
+        signed: bool,
+        is_f32: bool,
+    ) {
+        let sib = (Self::sib_ss(elem_size) << 6) | ((idx_low3 & 7) << 3) | 5;
+        if is_f32 {
+            self.code.push(0xF3);
+            if idx_ext != 0 {
+                self.code.push(0x42);
+            }
+            self.emit(&[0x0F, 0x5A, 0xAC, sib]); // cvtss2sd xmm5, [rbp + idx*4 + disp32]
+            self.emit(&disp.to_le_bytes());
+            self.emit(&[0x66, 0x48, 0x0F, 0x7E, 0xE8]); // movq rax, xmm5
+            return;
+        }
+        let rex_x = idx_ext << 1;
+        match (elem_size, signed) {
+            (1, true) => {
+                self.emit(&[0x48 | rex_x, 0x0F, 0xBE, 0x84, sib]);
+                self.emit(&disp.to_le_bytes());
+            }
+            (1, false) => {
+                if rex_x != 0 {
+                    self.code.push(0x40 | rex_x);
+                }
+                self.emit(&[0x0F, 0xB6, 0x84, sib]);
+                self.emit(&disp.to_le_bytes());
+            }
+            (2, true) => {
+                self.emit(&[0x48 | rex_x, 0x0F, 0xBF, 0x84, sib]);
+                self.emit(&disp.to_le_bytes());
+            }
+            (2, false) => {
+                if rex_x != 0 {
+                    self.code.push(0x40 | rex_x);
+                }
+                self.emit(&[0x0F, 0xB7, 0x84, sib]);
+                self.emit(&disp.to_le_bytes());
+            }
+            (4, true) => {
+                self.emit(&[0x48 | rex_x, 0x63, 0x84, sib]);
+                self.emit(&disp.to_le_bytes());
+            }
+            (4, false) => {
+                if rex_x != 0 {
+                    self.code.push(0x40 | rex_x);
+                }
+                self.emit(&[0x8B, 0x84, sib]);
+                self.emit(&disp.to_le_bytes());
+            }
+            _ => {
+                self.emit(&[0x48 | rex_x, 0x8B, 0x84, sib]);
+                self.emit(&disp.to_le_bytes());
+            }
+        }
+    }
+
+    /// 1-instruction `[rbp + disp32]` packed store from `rax`!
+    fn emit_store_rax_rbp_disp_typed(&mut self, disp: i32, elem_size: u8, is_f32: bool) {
+        if is_f32 {
+            self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xE8]); // movq xmm5, rax
+            self.emit(&[0xF2, 0x0F, 0x5A, 0xED]);       // cvtsd2ss xmm5, xmm5
+            self.emit(&[0xF3, 0x0F, 0x11, 0xAD]);       // movss dword ptr [rbp + disp32], xmm5
+            self.emit(&disp.to_le_bytes());
+            return;
+        }
+        match elem_size {
+            1 => {
+                self.emit(&[0x88, 0x85]); // mov byte ptr [rbp + disp32], al
+                self.emit(&disp.to_le_bytes());
+            }
+            2 => {
+                self.emit(&[0x66, 0x89, 0x85]); // mov word ptr [rbp + disp32], ax
+                self.emit(&disp.to_le_bytes());
+            }
+            4 => {
+                self.emit(&[0x89, 0x85]); // mov dword ptr [rbp + disp32], eax
+                self.emit(&disp.to_le_bytes());
+            }
+            _ => {
+                if (-128..=127).contains(&disp) {
+                    self.emit(&[0x48, 0x89, 0x45, disp as u8]);
+                } else {
+                    self.emit(&[0x48, 0x89, 0x85]);
+                    self.emit(&disp.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    /// 1-instruction SIB `[rbp + idx_reg * scale + disp32]` packed store from `rax`!
+    fn emit_store_rax_sib_rbp_typed(
+        &mut self,
+        idx_ext: u8,
+        idx_low3: u8,
+        elem_size: u8,
+        disp: i32,
+        is_f32: bool,
+    ) {
+        let sib = (Self::sib_ss(elem_size) << 6) | ((idx_low3 & 7) << 3) | 5;
+        let rex_x = idx_ext << 1;
+        if is_f32 {
+            self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xE8]); // movq xmm5, rax
+            self.emit(&[0xF2, 0x0F, 0x5A, 0xED]);       // cvtsd2ss xmm5, xmm5
+            self.code.push(0xF3);
+            if rex_x != 0 {
+                self.code.push(0x40 | rex_x);
+            }
+            self.emit(&[0x0F, 0x11, 0xAC, sib]); // movss [rbp + idx*4 + disp32], xmm5
+            self.emit(&disp.to_le_bytes());
+            return;
+        }
+        match elem_size {
+            1 => {
+                if rex_x != 0 {
+                    self.code.push(0x40 | rex_x);
+                }
+                self.emit(&[0x88, 0x84, sib]);
+                self.emit(&disp.to_le_bytes());
+            }
+            2 => {
+                self.code.push(0x66);
+                if rex_x != 0 {
+                    self.code.push(0x40 | rex_x);
+                }
+                self.emit(&[0x89, 0x84, sib]);
+                self.emit(&disp.to_le_bytes());
+            }
+            4 => {
+                if rex_x != 0 {
+                    self.code.push(0x40 | rex_x);
+                }
+                self.emit(&[0x89, 0x84, sib]);
+                self.emit(&disp.to_le_bytes());
+            }
+            _ => {
+                self.emit(&[0x48 | rex_x, 0x89, 0x84, sib]);
+                self.emit(&disp.to_le_bytes());
+            }
+        }
+    }
+
+    /// 1-instruction SIB `[rsi + rcx * scale]` packed load (`SliceGet`) into `rax`!
+    fn emit_load_rax_rsi_rcx_typed(&mut self, elem_size: u8, signed: bool, is_f32: bool) {
+        let sib = (Self::sib_ss(elem_size) << 6) | (1 << 3) | 6; // base=rsi(6), idx=rcx(1)
+        if is_f32 {
+            self.emit(&[0xF3, 0x0F, 0x5A, 0x2C, sib]); // cvtss2sd xmm5, [rsi + rcx*4]
+            self.emit(&[0x66, 0x48, 0x0F, 0x7E, 0xE8]); // movq rax, xmm5
+            return;
+        }
+        match (elem_size, signed) {
+            (1, true) => self.emit(&[0x48, 0x0F, 0xBE, 0x04, sib]),
+            (1, false) => self.emit(&[0x0F, 0xB6, 0x04, sib]),
+            (2, true) => self.emit(&[0x48, 0x0F, 0xBF, 0x04, sib]),
+            (2, false) => self.emit(&[0x0F, 0xB7, 0x04, sib]),
+            (4, true) => self.emit(&[0x48, 0x63, 0x04, sib]),
+            (4, false) => self.emit(&[0x8B, 0x04, sib]),
+            _ => self.emit(&[0x48, 0x8B, 0x04, sib]),
+        }
+    }
+
+    /// 1-instruction SIB `[rsi + rcx * scale]` packed store (`SliceSet`) from `rax`!
+    fn emit_store_rax_rsi_rcx_typed(&mut self, elem_size: u8, is_f32: bool) {
+        let sib = (Self::sib_ss(elem_size) << 6) | (1 << 3) | 6;
+        if is_f32 {
+            self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xE8]);
+            self.emit(&[0xF2, 0x0F, 0x5A, 0xED]);
+            self.emit(&[0xF3, 0x0F, 0x11, 0x2C, sib]);
+            return;
+        }
+        match elem_size {
+            1 => self.emit(&[0x88, 0x04, sib]),
+            2 => self.emit(&[0x66, 0x89, 0x04, sib]),
+            4 => self.emit(&[0x89, 0x04, sib]),
+            _ => self.emit(&[0x48, 0x89, 0x04, sib]),
         }
     }
 
@@ -1234,9 +1794,9 @@ impl CodegenX86_64 {
                     return false;
                 }
                 if *op == BinOp::Div {
-                    // Unsigned magic div (`lhs_iv.lo >= 0`, non-pow2 `rhs == Int(d)`, `d >= 2`) never touches `r8`!
+                    // Unsigned magic or power-of-two div (`lhs_iv.lo >= 0`, `rhs == Int(d)`, `d >= 2`) never touches `r8`!
                     if let SirExpr::Int(d) = rhs.as_ref() {
-                        if *d >= 2 && !(*d as u64).is_power_of_two() && lhs_iv.lo >= 0 {
+                        if *d >= 2 && lhs_iv.lo >= 0 {
                             return Self::expr_preserves_r8_r9(lhs);
                         }
                     }
@@ -1252,6 +1812,19 @@ impl CodegenX86_64 {
             | SirExpr::Max(lhs, rhs) => {
                 Self::expr_preserves_r8_r9(lhs) && Self::expr_preserves_r8_r9(rhs)
             }
+            SirExpr::Clamp(a, b, c) => {
+                Self::expr_preserves_r8_r9(a)
+                    && Self::expr_preserves_r8_r9(b)
+                    && Self::expr_preserves_r8_r9(c)
+            }
+            SirExpr::StdCall {
+                func:
+                    StdFn::WrappingAdd
+                    | StdFn::WrappingMul
+                    | StdFn::SaturatingAdd
+                    | StdFn::SaturatingSub,
+                args,
+            } => args.iter().all(Self::expr_preserves_r8_r9),
             SirExpr::Lea { base, index, .. } => {
                 base.as_ref().is_none_or(|b| Self::expr_preserves_r8_r9(b))
                     && Self::expr_preserves_r8_r9(index)
@@ -1303,96 +1876,13 @@ impl CodegenX86_64 {
         })
     }
 
-    fn collect_unsigned_magic_multipliers_expr(e: &SirExpr, out: &mut Vec<i64>) {
-        match e {
-            SirExpr::Binary {
-                op: BinOp::Div,
-                lhs,
-                rhs,
-                lhs_iv,
-                ..
-            } => {
-                Self::collect_unsigned_magic_multipliers_expr(lhs, out);
-                if let SirExpr::Int(d) = rhs.as_ref() {
-                    if *d >= 2 && !(*d as u64).is_power_of_two() && lhs_iv.lo >= 0 {
-                        let (m, _, _) = magic_signed_i64(*d);
-                        if !out.contains(&m) {
-                            out.push(m);
-                        }
-                    }
-                }
-            }
-            SirExpr::Unary { expr: a, .. }
-            | SirExpr::Popcnt(a)
-            | SirExpr::Tzcnt(a)
-            | SirExpr::Lzcnt(a)
-            | SirExpr::Bswap(a)
-            | SirExpr::Blsr(a)
-            | SirExpr::Blsi(a)
-            | SirExpr::Abs(a)
-            | SirExpr::Index { idx: a, .. } => {
-                Self::collect_unsigned_magic_multipliers_expr(a, out);
-            }
-            SirExpr::Binary { lhs, rhs, .. }
-            | SirExpr::FloatBin { lhs, rhs, .. }
-            | SirExpr::Rotl(lhs, rhs)
-            | SirExpr::Rotr(lhs, rhs)
-            | SirExpr::AndNot(lhs, rhs)
-            | SirExpr::Min(lhs, rhs)
-            | SirExpr::Max(lhs, rhs) => {
-                Self::collect_unsigned_magic_multipliers_expr(lhs, out);
-                Self::collect_unsigned_magic_multipliers_expr(rhs, out);
-            }
-            SirExpr::Lea { base, index, .. } => {
-                if let Some(b) = base {
-                    Self::collect_unsigned_magic_multipliers_expr(b, out);
-                }
-                Self::collect_unsigned_magic_multipliers_expr(index, out);
-            }
-            SirExpr::Select {
-                cond,
-                then_val,
-                else_val,
-            } => {
-                Self::collect_unsigned_magic_multipliers_expr(cond, out);
-                Self::collect_unsigned_magic_multipliers_expr(then_val, out);
-                Self::collect_unsigned_magic_multipliers_expr(else_val, out);
-            }
-            _ => {}
-        }
-    }
-
-    fn collect_unsigned_magic_multipliers_stmts(stmts: &[SirStmt], out: &mut Vec<i64>) {
-        for s in stmts {
-            match s {
-                SirStmt::Let { init: e, .. }
-                | SirStmt::Assign { val: e, .. }
-                | SirStmt::Expr(e) => Self::collect_unsigned_magic_multipliers_expr(e, out),
-                SirStmt::IndexAssign { idx, val, .. } => {
-                    Self::collect_unsigned_magic_multipliers_expr(idx, out);
-                    Self::collect_unsigned_magic_multipliers_expr(val, out);
-                }
-                SirStmt::FieldAssign { val, .. } => {
-                    Self::collect_unsigned_magic_multipliers_expr(val, out);
-                }
-                SirStmt::If {
-                    cond,
-                    then_body,
-                    else_body,
-                } => {
-                    Self::collect_unsigned_magic_multipliers_expr(cond, out);
-                    Self::collect_unsigned_magic_multipliers_stmts(then_body, out);
-                    Self::collect_unsigned_magic_multipliers_stmts(else_body, out);
-                }
-                _ => {}
-            }
-        }
-    }
-
     fn is_trivial_scalar(&self, e: &SirExpr, func: &SirFunc) -> bool {
         match e {
             SirExpr::Int(_) | SirExpr::Bool(_) => true,
-            SirExpr::Var(s) => !matches!(func.locals[*s].ty, Type::Str | Type::Array(_, _) | Type::Struct(_)),
+            SirExpr::Var(s) => !matches!(
+                func.locals[*s].ty,
+                Type::Str | Type::Slice { .. } | Type::Array(_, _) | Type::Struct(_)
+            ),
             _ => false,
         }
     }
@@ -1432,22 +1922,45 @@ impl CodegenX86_64 {
                 idx,
                 val,
             } => {
+                let (elem_size, _signed, is_f32) =
+                    Self::array_elem_layout(&func.locals[*base_slot].ty);
+                let base_disp = -self.slot_rbp_off[*base_slot];
+                // 1. Constant index `arr[k] = val` -> 1-instruction `[rbp + disp32]` store!
                 if let SirExpr::Int(k) = idx {
                     if *k >= 0 {
                         self.emit_expr(val, func, name_to_idx);
-                        let elem_off = self.slot_rbp_off[*base_slot] - (*k as i32 * 8);
-                        self.emit_store_rax_rbp(elem_off);
+                        let disp = base_disp + (*k as i32) * i32::from(elem_size);
+                        self.emit_store_rax_rbp_disp_typed(disp, elem_size, is_f32);
                         return;
                     }
                 }
+                // 2. Hardware-register index `arr[i] = val` -> 1-instruction SIB `[rbp + hw*S + disp32]` store (ZERO push/pop)!
+                if let SirExpr::Var(idx_slot) = idx {
+                    if let Some(hw) = self.slot_hw_reg[*idx_slot] {
+                        self.emit_expr(val, func, name_to_idx);
+                        let (idx_ext, idx_low3) = Self::hw_reg_enc(hw);
+                        self.emit_store_rax_sib_rbp_typed(
+                            idx_ext, idx_low3, elem_size, base_disp, is_f32,
+                        );
+                        return;
+                    }
+                }
+                // 3. Scratch-register index when `val` preserves `r10`/`r11` -> ZERO stack push/pop!
+                if self.scratch_depth == 0 && Self::expr_preserves_r10_r11(val) {
+                    self.emit_expr(idx, func, name_to_idx);
+                    self.emit(&[0x49, 0x89, 0xC2]); // mov r10, rax (idx)
+                    self.scratch_depth += 1;
+                    self.emit_expr(val, func, name_to_idx);
+                    self.scratch_depth -= 1;
+                    self.emit_store_rax_sib_rbp_typed(1, 2, elem_size, base_disp, is_f32); // r10 = (ext=1, low3=2)
+                    return;
+                }
+                // 4. General fallback: push idx, eval val, pop rcx, 1-instruction SIB `[rbp + rcx*S + disp32]`!
                 self.emit_expr(idx, func, name_to_idx);
-                self.code.push(0x50); // push rax (index)
+                self.code.push(0x50);
                 self.emit_expr(val, func, name_to_idx);
-                self.code.push(0x59); // pop rcx (index)
-                let base_off = self.slot_rbp_off[*base_slot];
-                self.emit_lea_rsi_rbp(base_off);
-                // `mov [rsi + rcx*8], rax` -> 48 89 04 CE
-                self.emit(&[0x48, 0x89, 0x04, 0xCE]);
+                self.code.push(0x59);
+                self.emit_store_rax_sib_rbp_typed(0, 1, elem_size, base_disp, is_f32); // rcx = (ext=0, low3=1)
             }
             SirStmt::FieldAssign {
                 base_slot,
@@ -1485,6 +1998,36 @@ impl CodegenX86_64 {
                 }
             }
             SirStmt::While { cond, body } => {
+                let prev_r8 = self.hoisted_magic_r8;
+                let prev_r9 = self.hoisted_magic_r9;
+                if Self::expr_preserves_r8_r9(cond)
+                    && Self::stmts_preserve_r8_r9_and_straightline(body)
+                {
+                    let r8_free = prev_r8.is_none()
+                        && !self.slot_hw_reg.iter().any(|r| *r == Some(HwReg::R8));
+                    let r9_free = prev_r9.is_none()
+                        && !self.slot_hw_reg.iter().any(|r| *r == Some(HwReg::R9));
+                    if r8_free || r9_free {
+                        let cands = crate::lir_x86_64::collect_loop_hoistable_imm64(body);
+                        let mut it = cands
+                            .into_iter()
+                            .filter(|v| Some(*v) != prev_r8 && Some(*v) != prev_r9);
+                        if r8_free {
+                            if let Some(m0) = it.next() {
+                                self.hoisted_magic_r8 = Some(m0);
+                                self.emit(&[0x49, 0xB8]); // movabs r8, m0
+                                self.emit(&(m0 as u64).to_le_bytes());
+                            }
+                        }
+                        if r9_free {
+                            if let Some(m1) = it.next() {
+                                self.hoisted_magic_r9 = Some(m1);
+                                self.emit(&[0x49, 0xB9]); // movabs r9, m1
+                                self.emit(&(m1 as u64).to_le_bytes());
+                            }
+                        }
+                    }
+                }
                 let head_pos = self.code.len();
                 self.loop_stack.push(LoopLabels {
                     break_patches: Vec::new(),
@@ -1503,6 +2046,8 @@ impl CodegenX86_64 {
                 for bp in labels.break_patches {
                     self.patch_rel32(bp, exit_pos);
                 }
+                self.hoisted_magic_r8 = prev_r8;
+                self.hoisted_magic_r9 = prev_r9;
             }
             SirStmt::ForRange {
                 iter_slot,
@@ -1536,17 +2081,29 @@ impl CodegenX86_64 {
                 let prev_r8 = self.hoisted_magic_r8;
                 let prev_r9 = self.hoisted_magic_r9;
                 if straightline_leaf {
-                    let mut magics = Vec::new();
-                    Self::collect_unsigned_magic_multipliers_stmts(body, &mut magics);
-                    self.hoisted_magic_r8 = magics.first().copied();
-                    self.hoisted_magic_r9 = magics.get(1).copied();
-                    if let Some(m0) = self.hoisted_magic_r8 {
-                        self.emit(&[0x49, 0xB8]); // movabs r8, m0
-                        self.emit(&(m0 as u64).to_le_bytes());
-                    }
-                    if let Some(m1) = self.hoisted_magic_r9 {
-                        self.emit(&[0x49, 0xB9]); // movabs r9, m1
-                        self.emit(&(m1 as u64).to_le_bytes());
+                    let r8_free = prev_r8.is_none()
+                        && !self.slot_hw_reg.iter().any(|r| *r == Some(HwReg::R8));
+                    let r9_free = prev_r9.is_none()
+                        && !self.slot_hw_reg.iter().any(|r| *r == Some(HwReg::R9));
+                    if r8_free || r9_free {
+                        let cands = crate::lir_x86_64::collect_loop_hoistable_imm64(body);
+                        let mut it = cands
+                            .into_iter()
+                            .filter(|v| Some(*v) != prev_r8 && Some(*v) != prev_r9);
+                        if r8_free {
+                            if let Some(m0) = it.next() {
+                                self.hoisted_magic_r8 = Some(m0);
+                                self.emit(&[0x49, 0xB8]); // movabs r8, m0
+                                self.emit(&(m0 as u64).to_le_bytes());
+                            }
+                        }
+                        if r9_free {
+                            if let Some(m1) = it.next() {
+                                self.hoisted_magic_r9 = Some(m1);
+                                self.emit(&[0x49, 0xB9]); // movabs r9, m1
+                                self.emit(&(m1 as u64).to_le_bytes());
+                            }
+                        }
                     }
                 }
 
@@ -1840,15 +2397,20 @@ impl CodegenX86_64 {
             }
             SirStmt::TailCallSelf { args } => {
                 // Pillar #3: Zero-stack O(1) Tail-Call Optimization (`jmp tail_entry_pos`)!
-                for a in args {
+                for (a, (_, pty, _)) in args.iter().zip(func.params.iter()) {
                     self.emit_expr(a, func, name_to_idx);
-                    self.code.push(0x50); // push evaluated arg
+                    if matches!(pty, Type::Str | Type::Slice { .. }) {
+                        self.code.push(0x52); // push rdx (len)
+                    }
+                    self.code.push(0x50); // push rax (val / ptr)
                 }
                 for (_, pty, pslot) in func.params.iter().rev() {
                     self.code.push(0x58); // pop rax
-                    if matches!(pty, Type::Str) {
+                    if matches!(pty, Type::Str | Type::Slice { .. }) {
+                        self.code.push(0x5A); // pop rdx
                         let off = self.slot_rbp_off[*pslot];
                         self.emit_store_rax_rbp(off);
+                        self.emit_store_rdx_rbp(off - 8);
                     } else {
                         self.store_rax_slot(*pslot);
                     }
@@ -2027,8 +2589,12 @@ impl CodegenX86_64 {
                     || cases.iter().any(|(_, b)| Self::stmts_read_slot(b, target))
                     || Self::stmts_read_slot(default_body, target)
             }
-            SirStmt::SimdVecLoop { src_a, src_b, .. } => {
-                *src_a == target || src_b.is_some_and(|b| b == target)
+            SirStmt::SimdVecLoop {
+                kind, src_a, src_b, ..
+            } => {
+                *src_a == target
+                    || src_b.is_some_and(|b| b == target)
+                    || kind.dyn_len_slot().is_some_and(|l| l == target)
             }
             SirStmt::TailCallSelf { args } => args.iter().any(|a| Self::expr_reads_slot(a, target)),
             SirStmt::Return(opt) => opt.as_ref().is_some_and(|e| Self::expr_reads_slot(e, target)),
@@ -2216,30 +2782,10 @@ impl CodegenX86_64 {
         name_to_idx: &HashMap<&str, usize>,
     ) {
         let base_off = self.slot_rbp_off[slot];
-        // Fast-path in-place register accumulation (`acc = acc + rhs` -> `emit(rhs); add <hw_reg>, rax`)!
-        if let Some(hw) = self.slot_hw_reg[slot] {
-            if let SirExpr::Lea {
-                base: None,
-                index,
-                scale: 1,
-                disp,
-            } = expr
-            {
-                self.emit_expr(index, func, name_to_idx);
-                let (ext, low3) = Self::hw_reg_enc(hw);
-                let rex = 0x48 | (ext << 2);
-                if *disp == 0 {
-                    self.store_rax_slot(slot);
-                } else if (-128..=127).contains(disp) {
-                    self.emit(&[rex, 0x8D, 0x40 | (low3 << 3), *disp as u8]); // 1-cycle `lea <hw>, [rax + disp8]`!
-                } else {
-                    self.emit(&[rex, 0x8D, 0x80 | (low3 << 3)]); // 1-cycle `lea <hw>, [rax + disp32]`!
-                    self.emit(&disp.to_le_bytes());
-                }
-                return;
-            }
-            if let SirExpr::Binary {
-                op: BinOp::Add,
+        // Fast-path dedicated XMM floating-point slot (`xmm6..xmm13` — ZERO GPR `movq`, ZERO stack ops!)
+        if let Some(xr) = self.slot_xmm_reg[slot] {
+            if let SirExpr::FloatBin {
+                op: op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div),
                 lhs,
                 rhs,
                 ..
@@ -2248,32 +2794,255 @@ impl CodegenX86_64 {
                 if matches!(lhs.as_ref(), SirExpr::Var(s) if *s == slot)
                     && !Self::expr_reads_slot(rhs, slot)
                 {
-                    self.emit_accum_rhs_into_hw(hw, slot, rhs, func, name_to_idx);
+                    self.emit_float_into_xmm(rhs, 0, func, name_to_idx);
+                    let op_byte = match op {
+                        BinOp::Add => 0x58,
+                        BinOp::Sub => 0x5C,
+                        BinOp::Mul => 0x59,
+                        _ => 0x5E,
+                    };
+                    self.emit_sse_sd_rr(op_byte, xr, 0);
                     return;
                 }
-                if matches!(rhs.as_ref(), SirExpr::Var(s) if *s == slot)
-                    && !Self::expr_reads_slot(lhs, slot)
+            }
+            if let SirExpr::Fma { a, b, c } = expr {
+                if self.cpu.fma
+                    && matches!(c.as_ref(), SirExpr::Var(s) if *s == slot)
+                    && !Self::expr_reads_slot(a, slot)
+                    && !Self::expr_reads_slot(b, slot)
+                    && !Self::expr_has_any_call(b)
                 {
-                    self.emit_accum_rhs_into_hw(hw, slot, lhs, func, name_to_idx);
+                    self.emit_float_into_xmm(a, 0, func, name_to_idx);
+                    self.emit_float_into_xmm(b, 1, func, name_to_idx);
+                    // `vfmadd231sd xmm_xr, xmm0, xmm1` (`xr = xr + xmm0 * xmm1`)
+                    let vex1 = if xr >= 8 { 0x62 } else { 0xE2 };
+                    self.emit(&[0xC4, vex1, 0xF9, 0xB9, 0xC1 | ((xr & 7) << 3)]);
                     return;
+                }
+            }
+            self.emit_float_into_xmm(expr, 0, func, name_to_idx);
+            self.emit_movsd_xmm_xmm(xr, 0);
+            return;
+        }
+        // Fast-path in-place register accumulation (`acc = acc + rhs` -> `emit(rhs); add <hw_reg>, rax`)!
+        if let Some(hw) = self.slot_hw_reg[slot] {
+            let full_64_slot = matches!(
+                func.locals[slot].ty,
+                Type::Int(_) | Type::Bool | Type::Enum(_)
+            );
+            if full_64_slot {
+                let (ext, low3) = Self::hw_reg_enc(hw);
+                if let SirExpr::Int(v) = expr {
+                    if *v == 0 {
+                        if ext == 1 {
+                            self.emit(&[0x45, 0x31, 0xC0 | (low3 << 3) | low3]); // xor r8d..r15d, r8d..r15d
+                        } else {
+                            self.emit(&[0x31, 0xC0 | (low3 << 3) | low3]); // xor ebx/esi/edi, ...
+                        }
+                    } else if *v > 0 && *v <= i64::from(i32::MAX) {
+                        if ext == 1 {
+                            self.emit(&[0x41, 0xB8 | low3]);
+                        } else {
+                            self.code.push(0xB8 | low3);
+                        }
+                        self.emit(&(*v as u32).to_le_bytes()); // mov r32, imm32 (zero-extends to 64b!)
+                    } else {
+                        self.emit(&[0x48 | ext, 0xB8 | low3]); // movabs r64, imm64
+                        self.emit(&v.to_le_bytes());
+                    }
+                    return;
+                }
+                if let SirExpr::Bool(b) = expr {
+                    if !*b {
+                        if ext == 1 {
+                            self.emit(&[0x45, 0x31, 0xC0 | (low3 << 3) | low3]);
+                        } else {
+                            self.emit(&[0x31, 0xC0 | (low3 << 3) | low3]);
+                        }
+                    } else {
+                        if ext == 1 {
+                            self.emit(&[0x41, 0xB8 | low3, 1, 0, 0, 0]);
+                        } else {
+                            self.emit(&[0xB8 | low3, 1, 0, 0, 0]);
+                        }
+                    }
+                    return;
+                }
+                if let SirExpr::Var(src_slot) = expr {
+                    if let Some(src_hw) = self.slot_hw_reg[*src_slot] {
+                        if src_hw != hw {
+                            let (src_ext, src_low3) = Self::hw_reg_enc(src_hw);
+                            self.emit(&[
+                                0x48 | (src_ext << 2) | ext,
+                                0x89,
+                                0xC0 | (src_low3 << 3) | low3,
+                            ]); // mov dst_hw, src_hw
+                        }
+                        return;
+                    }
+                }
+                if let SirExpr::StdCall {
+                    func: StdFn::WrappingAdd,
+                    args,
+                } = expr
+                {
+                    if args.len() == 2
+                        && matches!(&args[0], SirExpr::Var(s) if *s == slot)
+                        && (!Self::expr_has_any_call(&args[1])
+                            || matches!(
+                                hw,
+                                HwReg::Rbx | HwReg::R12 | HwReg::R13 | HwReg::R14 | HwReg::R15
+                            ))
+                    {
+                        if let SirExpr::Int(imm) = &args[1] {
+                            if (-128..=127).contains(imm) {
+                                self.emit(&[0x48 | ext, 0x83, 0xC0 | low3, *imm as u8]);
+                            } else if let Ok(imm32) = i32::try_from(*imm) {
+                                self.emit(&[0x48 | ext, 0x81, 0xC0 | low3]);
+                                self.emit(&imm32.to_le_bytes());
+                            } else if self.hoisted_magic_r8 == Some(*imm) {
+                                self.emit(&[0x4C | ext, 0x01, 0xC0 | low3]); // add <hw>, r8
+                            } else if self.hoisted_magic_r9 == Some(*imm) {
+                                self.emit(&[0x4C | ext, 0x01, 0xC8 | low3]); // add <hw>, r9
+                            } else {
+                                self.emit(&[0x48, 0xB9]); // movabs rcx, imm64
+                                self.emit(&imm.to_le_bytes());
+                                self.emit(&[0x48 | ext, 0x01, 0xC8 | low3]); // add <hw>, rcx
+                            }
+                        } else if let SirExpr::Var(rhs_s) = &args[1] {
+                            if let Some(rhs_hw) = self.slot_hw_reg[*rhs_s] {
+                                let (src_ext, src_low3) = Self::hw_reg_enc(rhs_hw);
+                                self.emit(&[
+                                    0x48 | (src_ext << 2) | ext,
+                                    0x01,
+                                    0xC0 | (src_low3 << 3) | low3,
+                                ]); // add <hw>, <rhs_hw>
+                            } else {
+                                self.emit_expr(&args[1], func, name_to_idx);
+                                self.emit(&[0x48 | ext, 0x01, 0xC0 | low3]); // add <hw>, rax
+                            }
+                        } else {
+                            self.emit_expr(&args[1], func, name_to_idx);
+                            self.emit(&[0x48 | ext, 0x01, 0xC0 | low3]); // add <hw>, rax
+                        }
+                        return;
+                    }
+                }
+                if self.try_emit_reg_lea(expr, ext, low3) {
+                    return;
+                }
+            }
+            if full_64_slot {
+                if let SirExpr::Lea {
+                    base: None,
+                    index,
+                    scale: 1,
+                    disp,
+                } = expr
+                {
+                    self.emit_expr(index, func, name_to_idx);
+                    let (ext, low3) = Self::hw_reg_enc(hw);
+                    let rex = 0x48 | (ext << 2);
+                    if *disp == 0 {
+                        self.store_rax_slot(slot);
+                    } else if (-128..=127).contains(disp) {
+                        self.emit(&[rex, 0x8D, 0x40 | (low3 << 3), *disp as u8]); // 1-cycle `lea <hw>, [rax + disp8]`!
+                    } else {
+                        self.emit(&[rex, 0x8D, 0x80 | (low3 << 3)]); // 1-cycle `lea <hw>, [rax + disp32]`!
+                        self.emit(&disp.to_le_bytes());
+                    }
+                    return;
+                }
+                if let SirExpr::Binary {
+                    op: op @ (BinOp::Add | BinOp::Sub | BinOp::BitXor | BinOp::BitAnd | BinOp::BitOr),
+                    lhs,
+                    rhs,
+                    ..
+                } = expr
+                {
+                    let hw_call_safe = !Self::expr_has_any_call(rhs)
+                        || matches!(
+                            hw,
+                            HwReg::Rbx | HwReg::R12 | HwReg::R13 | HwReg::R14 | HwReg::R15
+                        );
+                    if matches!(lhs.as_ref(), SirExpr::Var(s) if *s == slot) && hw_call_safe {
+                        if let SirExpr::Var(rhs_slot) = rhs.as_ref() {
+                            if let Some(rhs_hw) = self.slot_hw_reg[*rhs_slot] {
+                                let (dst_ext, dst_low3) = Self::hw_reg_enc(hw);
+                                let (src_ext, src_low3) = Self::hw_reg_enc(rhs_hw);
+                                let rex = 0x48 | (src_ext << 2) | dst_ext;
+                                let op_byte = match op {
+                                    BinOp::Add => 0x01,
+                                    BinOp::Sub => 0x29,
+                                    BinOp::BitXor => 0x31,
+                                    BinOp::BitAnd => 0x21,
+                                    _ => 0x09,
+                                };
+                                self.emit(&[rex, op_byte, 0xC0 | (src_low3 << 3) | dst_low3]);
+                                return;
+                            }
+                        }
+                        if matches!(op, BinOp::Add) && !Self::expr_reads_slot(rhs, slot) {
+                            self.emit_accum_rhs_into_hw(hw, slot, rhs, func, name_to_idx);
+                            return;
+                        }
+                        self.emit_expr(rhs, func, name_to_idx);
+                        let (dst_ext, dst_low3) = Self::hw_reg_enc(hw);
+                        let op_byte = match op {
+                            BinOp::Add => 0x01,
+                            BinOp::Sub => 0x29,
+                            BinOp::BitXor => 0x31,
+                            BinOp::BitAnd => 0x21,
+                            _ => 0x09,
+                        };
+                        self.emit(&[0x48 | dst_ext, op_byte, 0xC0 | dst_low3]); // op <hw>, rax
+                        return;
+                    }
+                    let lhs_call_safe = !Self::expr_has_any_call(lhs)
+                        || matches!(
+                            hw,
+                            HwReg::Rbx | HwReg::R12 | HwReg::R13 | HwReg::R14 | HwReg::R15
+                        );
+                    if matches!(op, BinOp::Add)
+                        && matches!(rhs.as_ref(), SirExpr::Var(s) if *s == slot)
+                        && !Self::expr_reads_slot(lhs, slot)
+                        && lhs_call_safe
+                    {
+                        self.emit_accum_rhs_into_hw(hw, slot, lhs, func, name_to_idx);
+                        return;
+                    }
                 }
             }
         }
         match expr {
             SirExpr::ArrayLit { elems, .. } => {
+                let (elem_size, _signed, is_f32) = Self::array_elem_layout(&func.locals[slot].ty);
+                let base_disp = -base_off;
                 for (i, el) in elems.iter().enumerate() {
                     self.emit_expr(el, func, name_to_idx);
-                    self.emit_store_rax_rbp(base_off - (i as i32 * 8));
+                    let disp = base_disp + (i as i32) * i32::from(elem_size);
+                    self.emit_store_rax_rbp_disp_typed(disp, elem_size, is_f32);
                 }
             }
             SirExpr::ArrayRepeat { val, len, .. } => {
+                let (elem_size, _signed, is_f32) = Self::array_elem_layout(&func.locals[slot].ty);
                 self.emit_expr(val, func, name_to_idx);
-                // `cld; mov rcx, len; lea rdi, [rbp - base_off]; rep stosq` -> hardware ERMS fast fill!
+                if is_f32 {
+                    self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
+                    self.emit(&[0xF2, 0x0F, 0x5A, 0xC0]);       // cvtsd2ss xmm0, xmm0
+                    self.emit(&[0x66, 0x0F, 0x7E, 0xC0]);       // movd eax, xmm0
+                }
+                // Hardware ERMS fast fill (`rep stosb`/`stosw`/`stosd`/`stosq`) matching packed width!
                 self.emit_mov_rcx_imm(*len as i64);
                 let neg = -base_off;
                 self.emit(&[0x48, 0x8D, 0xBD]); // lea rdi, [rbp + disp32]
                 self.emit(&neg.to_le_bytes());
-                self.emit(&[0xFC, 0xF3, 0x48, 0xAB]); // cld; rep stosq
+                match elem_size {
+                    1 => self.emit(&[0xFC, 0xF3, 0xAA]),             // cld; rep stosb
+                    2 => self.emit(&[0xFC, 0xF3, 0x66, 0xAB]),       // cld; rep stosw
+                    4 => self.emit(&[0xFC, 0xF3, 0xAB]),             // cld; rep stosd
+                    _ => self.emit(&[0xFC, 0xF3, 0x48, 0xAB]),       // cld; rep stosq
+                }
             }
             SirExpr::StructLit { fields, .. } => {
                 for (i, fe) in fields.iter().enumerate() {
@@ -2283,8 +3052,13 @@ impl CodegenX86_64 {
             }
             _ => {
                 let ty = &func.locals[slot].ty;
+                if ty.is_float() && self.slot_hw_reg[slot].is_none() {
+                    self.emit_float_into_xmm(expr, 0, func, name_to_idx);
+                    self.emit_store_xmm_rbp(0, base_off);
+                    return;
+                }
                 self.emit_expr(expr, func, name_to_idx);
-                if matches!(ty, Type::Str) {
+                if matches!(ty, Type::Str | Type::Slice { .. }) {
                     self.emit_store_rax_rbp(base_off);
                     self.emit_store_rdx_rbp(base_off - 8);
                 } else if matches!(ty, Type::Array(_, _) | Type::Struct(_)) {
@@ -2330,7 +3104,7 @@ impl CodegenX86_64 {
                 }
             }
             SirExpr::Var(slot) => {
-                if matches!(func.locals[*slot].ty, Type::Str) {
+                if matches!(func.locals[*slot].ty, Type::Str | Type::Slice { .. }) {
                     let off = self.slot_rbp_off[*slot];
                     self.emit_load_rax_rbp(off);
                     self.emit_load_rdx_rbp(off - 8);
@@ -2374,10 +3148,19 @@ impl CodegenX86_64 {
                 }
             }
             SirExpr::Tzcnt(inner) => {
-                self.emit_expr(inner, func, name_to_idx);
                 if self.cpu.bmi1 {
+                    if let SirExpr::Var(s) = inner.as_ref() {
+                        if let Some(hw) = self.slot_hw_reg[*s] {
+                            let (ext, low3) = Self::hw_reg_enc(hw);
+                            self.emit(&[0x31, 0xC0]); // xor eax, eax (false-dep break)
+                            self.emit(&[0xF3, 0x48 | ext, 0x0F, 0xBC, 0xC0 | low3]); // tzcnt rax, <hw>
+                            return;
+                        }
+                    }
+                    self.emit_expr(inner, func, name_to_idx);
                     self.emit(&[0xF3, 0x48, 0x0F, 0xBC, 0xC0]); // BMI1 `tzcnt rax, rax`
                 } else {
+                    self.emit_expr(inner, func, name_to_idx);
                     self.emit(&[0xBA, 64, 0, 0, 0]);
                     self.emit(&[0x48, 0x0F, 0xBC, 0xC8]); // bsf rcx, rax
                     self.emit(&[0x48, 0x0F, 0x44, 0xCA]); // cmovz rcx, rdx
@@ -2385,10 +3168,19 @@ impl CodegenX86_64 {
                 }
             }
             SirExpr::Lzcnt(inner) => {
-                self.emit_expr(inner, func, name_to_idx);
                 if self.cpu.lzcnt {
+                    if let SirExpr::Var(s) = inner.as_ref() {
+                        if let Some(hw) = self.slot_hw_reg[*s] {
+                            let (ext, low3) = Self::hw_reg_enc(hw);
+                            self.emit(&[0x31, 0xC0]); // xor eax, eax (false-dep break)
+                            self.emit(&[0xF3, 0x48 | ext, 0x0F, 0xBD, 0xC0 | low3]); // lzcnt rax, <hw>
+                            return;
+                        }
+                    }
+                    self.emit_expr(inner, func, name_to_idx);
                     self.emit(&[0xF3, 0x48, 0x0F, 0xBD, 0xC0]); // ABM `lzcnt rax, rax`
                 } else {
+                    self.emit_expr(inner, func, name_to_idx);
                     self.emit(&[0xBA, 64, 0, 0, 0]);
                     self.emit(&[0x48, 0x0F, 0xBD, 0xC8]); // bsr rcx, rax
                     self.emit(&[0x48, 0x83, 0xF1, 63]);   // xor rcx, 63
@@ -2419,10 +3211,19 @@ impl CodegenX86_64 {
                 }
             }
             SirExpr::Blsi(inner) => {
-                self.emit_expr(inner, func, name_to_idx);
                 if self.cpu.bmi1 {
+                    if let SirExpr::Var(s) = inner.as_ref() {
+                        if let Some(hw) = self.slot_hw_reg[*s] {
+                            let (ext, low3) = Self::hw_reg_enc(hw);
+                            let byte1 = if ext == 1 { 0xC2 } else { 0xE2 };
+                            self.emit(&[0xC4, byte1, 0xF8, 0xF3, 0xD8 | low3]); // 1-uop `blsi rax, <hw>`!
+                            return;
+                        }
+                    }
+                    self.emit_expr(inner, func, name_to_idx);
                     self.emit(&[0xC4, 0xE2, 0xF8, 0xF3, 0xD8]); // BMI1 `blsi rax, rax`
                 } else {
+                    self.emit_expr(inner, func, name_to_idx);
                     self.emit(&[0x48, 0x89, 0xC1, 0x48, 0xF7, 0xD9, 0x48, 0x21, 0xC8]);
                 }
             }
@@ -2515,84 +3316,159 @@ impl CodegenX86_64 {
                         && Self::expr_preserves_r10_r11(else_val)
                         && Self::expr_preserves_r10_r11(cond)
                     {
-                        // Zero-memory register-only flag-fused `Select` via `r10` / `r11`!
-                        self.emit_expr(then_val, func, name_to_idx);
-                        self.emit(&[0x49, 0x89, 0xC2]); // mov r10, rax (then_val)
+                        // Zero-memory register-only flag-fused `Select` via `r10` (and zero-`r11` when `cond` is a direct register `cmp`!)
+                        if !self.try_emit_reg_lea(then_val, 1, 2) {
+                            if let SirExpr::Var(s) = then_val.as_ref() {
+                                if let Some(hw) = self.slot_hw_reg[*s] {
+                                    let (ext, low3) = Self::hw_reg_enc(hw);
+                                    self.emit(&[0x4C | ext, 0x8B, 0xD0 | low3]); // mov r10, <hw>
+                                } else {
+                                    self.emit_expr(then_val, func, name_to_idx);
+                                    self.emit(&[0x49, 0x89, 0xC2]); // mov r10, rax
+                                }
+                            } else if matches!(then_val.as_ref(), SirExpr::Int(0)) {
+                                self.emit(&[0x45, 0x31, 0xD2]); // xor r10d, r10d
+                            } else {
+                                self.emit_expr(then_val, func, name_to_idx);
+                                self.emit(&[0x49, 0x89, 0xC2]); // mov r10, rax (then_val)
+                            }
+                        }
                         self.scratch_depth = 1;
-                        self.emit_expr(else_val, func, name_to_idx);
-                        self.emit(&[0x49, 0x89, 0xC3]); // mov r11, rax (else_val)
-                        self.scratch_depth = 2; // protect both r10 and r11 while evaluating `cond`
 
-                        // Pattern 1: `(x & mask) == 0` / `(x & mask) != 0` -> `test` + `cmovz`/`cmovnz`!
-                        let mut fused = false;
-                        if let SirExpr::Binary {
-                            op: cmp_op @ (BinOp::Eq | BinOp::Ne),
-                            lhs: cmp_lhs,
-                            rhs: cmp_rhs,
+                        // Ultra-fast zero-`r11` path: when `cond` is a direct register relational compare
+                        // (`Var(hw) <op> imm32` or `Var(hw) <op> Var(hw2)`), `emit_cmp_operands` never touches `rax`!
+                        // Evaluate `else_val` directly into `rax`, `cmp <hw>, ...`, `cmovcc rax, r10`!
+                        let direct_reg_cmp = if let SirExpr::Binary {
+                            op:
+                                cmp_op @ (BinOp::Eq
+                                | BinOp::Ne
+                                | BinOp::Lt
+                                | BinOp::Le
+                                | BinOp::Gt
+                                | BinOp::Ge),
+                            lhs,
+                            rhs,
                             ..
                         } = cond.as_ref()
                         {
-                            if matches!(cmp_rhs.as_ref(), SirExpr::Int(0)) {
-                                if let SirExpr::Binary {
-                                    op: BinOp::BitAnd,
-                                    lhs: bit_x,
-                                    rhs: bit_mask,
-                                    ..
-                                } = cmp_lhs.as_ref()
+                            if let SirExpr::Var(ls) = lhs.as_ref() {
+                                if self.slot_hw_reg[*ls].is_some()
+                                    && (matches!(
+                                        rhs.as_ref(),
+                                        SirExpr::Int(imm)
+                                            if *imm >= i64::from(i32::MIN)
+                                                && *imm <= i64::from(i32::MAX)
+                                    ) || matches!(
+                                        rhs.as_ref(),
+                                        SirExpr::Var(rs) if self.slot_hw_reg[*rs].is_some()
+                                    ))
                                 {
-                                    if let SirExpr::Int(m) = bit_mask.as_ref() {
-                                        if *m > 0 && *m <= 0x7FFF_FFFF {
-                                            self.emit_test_expr_mask(bit_x, *m as u32, func, name_to_idx);
-                                            self.emit(&[0x4C, 0x89, 0xD8]); // mov rax, r11 (else_val)
-                                            let cmov_op = if *cmp_op == BinOp::Eq {
-                                                0x44 // cmovz
-                                            } else {
-                                                0x45 // cmovnz
-                                            };
-                                            self.emit(&[0x49, 0x0F, cmov_op, 0xC2]); // cmovcc rax, r10
-                                            fused = true;
+                                    Some((*cmp_op, lhs.as_ref(), rhs.as_ref()))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
+                        if let Some((cmp_op, lhs, rhs)) = direct_reg_cmp {
+                            self.emit_expr(else_val, func, name_to_idx); // directly into `rax`!
+                            self.emit_cmp_operands(lhs, rhs, func, name_to_idx); // touches ONLY `<hw>` + RFLAGS!
+                            let cmov_op = match cmp_op {
+                                BinOp::Eq => 0x44,
+                                BinOp::Ne => 0x45,
+                                BinOp::Lt => 0x4C,
+                                BinOp::Le => 0x4E,
+                                BinOp::Gt => 0x4F,
+                                BinOp::Ge => 0x4D,
+                                _ => unreachable!(),
+                            };
+                            self.emit(&[0x49, 0x0F, cmov_op, 0xC2]); // cmovcc rax, r10
+                            self.scratch_depth = 0;
+                        } else {
+                            self.emit_expr(else_val, func, name_to_idx);
+                            self.emit(&[0x49, 0x89, 0xC3]); // mov r11, rax (else_val)
+                            self.scratch_depth = 2; // protect both r10 and r11 while evaluating `cond`
+
+                            // Pattern 1: `(x & mask) == 0` / `(x & mask) != 0` -> `test` + `cmovz`/`cmovnz`!
+                            let mut fused = false;
+                            if let SirExpr::Binary {
+                                op: cmp_op @ (BinOp::Eq | BinOp::Ne),
+                                lhs: cmp_lhs,
+                                rhs: cmp_rhs,
+                                ..
+                            } = cond.as_ref()
+                            {
+                                if matches!(cmp_rhs.as_ref(), SirExpr::Int(0)) {
+                                    if let SirExpr::Binary {
+                                        op: BinOp::BitAnd,
+                                        lhs: bit_x,
+                                        rhs: bit_mask,
+                                        ..
+                                    } = cmp_lhs.as_ref()
+                                    {
+                                        if let SirExpr::Int(m) = bit_mask.as_ref() {
+                                            if *m > 0 && *m <= 0x7FFF_FFFF {
+                                                self.emit_test_expr_mask(
+                                                    bit_x,
+                                                    *m as u32,
+                                                    func,
+                                                    name_to_idx,
+                                                );
+                                                self.emit(&[0x4C, 0x89, 0xD8]); // mov rax, r11 (else_val)
+                                                let cmov_op = if *cmp_op == BinOp::Eq {
+                                                    0x44 // cmovz
+                                                } else {
+                                                    0x45 // cmovnz
+                                                };
+                                                self.emit(&[0x49, 0x0F, cmov_op, 0xC2]); // cmovcc rax, r10
+                                                fused = true;
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
-                        // Pattern 2: Direct relational `cmp` -> `cmovcc`!
-                        if !fused {
-                            if let SirExpr::Binary {
-                                op:
-                                    cmp_op @ (BinOp::Eq
-                                    | BinOp::Ne
-                                    | BinOp::Lt
-                                    | BinOp::Le
-                                    | BinOp::Gt
-                                    | BinOp::Ge),
-                                lhs,
-                                rhs,
-                                ..
-                            } = cond.as_ref()
-                            {
-                                self.emit_cmp_operands(lhs, rhs, func, name_to_idx);
-                                self.emit(&[0x4C, 0x89, 0xD8]); // mov rax, r11 (else_val)
-                                let cmov_op = match cmp_op {
-                                    BinOp::Eq => 0x44,
-                                    BinOp::Ne => 0x45,
-                                    BinOp::Lt => 0x4C,
-                                    BinOp::Le => 0x4E,
-                                    BinOp::Gt => 0x4F,
-                                    BinOp::Ge => 0x4D,
-                                    _ => unreachable!(),
-                                };
-                                self.emit(&[0x49, 0x0F, cmov_op, 0xC2]); // cmovcc rax, r10
-                                fused = true;
+                            // Pattern 2: Direct relational `cmp` -> `cmovcc`!
+                            if !fused {
+                                if let SirExpr::Binary {
+                                    op:
+                                        cmp_op @ (BinOp::Eq
+                                        | BinOp::Ne
+                                        | BinOp::Lt
+                                        | BinOp::Le
+                                        | BinOp::Gt
+                                        | BinOp::Ge),
+                                    lhs,
+                                    rhs,
+                                    ..
+                                } = cond.as_ref()
+                                {
+                                    self.emit_cmp_operands(lhs, rhs, func, name_to_idx);
+                                    self.emit(&[0x4C, 0x89, 0xD8]); // mov rax, r11 (else_val)
+                                    let cmov_op = match cmp_op {
+                                        BinOp::Eq => 0x44,
+                                        BinOp::Ne => 0x45,
+                                        BinOp::Lt => 0x4C,
+                                        BinOp::Le => 0x4E,
+                                        BinOp::Gt => 0x4F,
+                                        BinOp::Ge => 0x4D,
+                                        _ => unreachable!(),
+                                    };
+                                    self.emit(&[0x49, 0x0F, cmov_op, 0xC2]); // cmovcc rax, r10
+                                    fused = true;
+                                }
                             }
+                            if !fused {
+                                self.emit_expr(cond, func, name_to_idx);
+                                self.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
+                                self.emit(&[0x4C, 0x89, 0xD8]); // mov rax, r11 (else_val)
+                                self.emit(&[0x49, 0x0F, 0x45, 0xC2]); // cmovnz rax, r10
+                            }
+                            self.scratch_depth = 0;
                         }
-                        if !fused {
-                            self.emit_expr(cond, func, name_to_idx);
-                            self.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
-                            self.emit(&[0x4C, 0x89, 0xD8]); // mov rax, r11 (else_val)
-                            self.emit(&[0x49, 0x0F, 0x45, 0xC2]); // cmovnz rax, r10
-                        }
-                        self.scratch_depth = 0;
                     } else {
                         self.emit_expr(then_val, func, name_to_idx);
                         self.code.push(0x50); // push then_val
@@ -2653,6 +3529,9 @@ impl CodegenX86_64 {
                 scale,
                 disp,
             } => {
+                if self.try_emit_reg_lea(expr, 0, 0) {
+                    return;
+                }
                 let scale_bits = match scale {
                     1 => 0u8,
                     2 => 1u8,
@@ -2798,25 +3677,10 @@ impl CodegenX86_64 {
             SirExpr::FloatBin {
                 op, lhs, rhs, ..
             } => self.emit_float_binop(*op, lhs, rhs, func, name_to_idx),
-            SirExpr::Fma { a, b, c } => {
-                // Pillar #19: Single-rounding hardware FMA (`vfmadd213sd xmm0, xmm1, xmm2`)!
-                self.emit_expr(a, func, name_to_idx);
-                self.code.push(0x50);
-                self.emit_expr(b, func, name_to_idx);
-                self.code.push(0x50);
-                self.emit_expr(c, func, name_to_idx);
-                self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xD0]); // movq xmm2, rax (c)
-                self.code.push(0x59); // pop rcx (b)
-                self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]); // movq xmm1, rcx (b)
-                self.code.push(0x58); // pop rax (a)
-                self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax (a)
-                if self.cpu.fma {
-                    self.emit(&[0xC4, 0xE2, 0xF1, 0xA9, 0xC2]); // vfmadd213sd xmm0, xmm1, xmm2
-                } else {
-                    self.emit(&[0xF2, 0x0F, 0x59, 0xC1]); // mulsd xmm0, xmm1
-                    self.emit(&[0xF2, 0x0F, 0x58, 0xC2]); // addsd xmm0, xmm2
-                }
-                self.emit(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]); // movq rax, xmm0
+            SirExpr::Fma { .. } => {
+                // Pillar #19: Direct XMM single-rounding hardware FMA (`vfmadd213sd`) — ZERO GPR/stack round-trips!
+                self.emit_float_into_xmm(expr, 0, func, name_to_idx);
+                self.emit_movq_rax_from_xmm(0);
             }
             SirExpr::RuntimeDivMagic {
                 dividend, divisor, ..
@@ -2825,11 +3689,30 @@ impl CodegenX86_64 {
                 self.emit_binop(BinOp::Div, dividend, divisor, func, name_to_idx);
             }
             SirExpr::Index { base_slot, idx, .. } => {
+                let (elem_size, signed, is_f32) =
+                    Self::array_elem_layout(&func.locals[*base_slot].ty);
+                let base_disp = -self.slot_rbp_off[*base_slot];
+                // 1. Constant index `arr[k]` -> 1-instruction `[rbp + disp32]` load!
+                if let SirExpr::Int(k) = idx.as_ref() {
+                    if *k >= 0 {
+                        let disp = base_disp + (*k as i32) * i32::from(elem_size);
+                        self.emit_load_rax_rbp_disp_typed(disp, elem_size, signed, is_f32);
+                        return;
+                    }
+                }
+                // 2. Hardware-register index `arr[i]` -> 1-instruction SIB `[rbp + hw*S + disp32]` load!
+                if let SirExpr::Var(idx_slot) = idx.as_ref() {
+                    if let Some(hw) = self.slot_hw_reg[*idx_slot] {
+                        let (idx_ext, idx_low3) = Self::hw_reg_enc(hw);
+                        self.emit_load_rax_sib_rbp_typed(
+                            idx_ext, idx_low3, elem_size, base_disp, signed, is_f32,
+                        );
+                        return;
+                    }
+                }
+                // 3. General index -> `emit_expr(idx)` (`rax`) + 1-instruction SIB `[rbp + rax*S + disp32]` load!
                 self.emit_expr(idx, func, name_to_idx);
-                let base_off = self.slot_rbp_off[*base_slot];
-                self.emit_lea_rsi_rbp(base_off);
-                // Zero-bounds-check proven memory load: `mov rax, [rsi + rax*8]` -> 48 8B 04 C6
-                self.emit(&[0x48, 0x8B, 0x04, 0xC6]);
+                self.emit_load_rax_sib_rbp_typed(0, 0, elem_size, base_disp, signed, is_f32);
             }
             SirExpr::SafeGetOr {
                 base_slot,
@@ -2837,6 +3720,9 @@ impl CodegenX86_64 {
                 idx,
                 fallback,
             } => {
+                let (elem_size, signed, is_f32) =
+                    Self::array_elem_layout(&func.locals[*base_slot].ty);
+                let base_disp = -self.slot_rbp_off[*base_slot];
                 self.emit_expr(idx, func, name_to_idx);
                 // Unsigned compare `cmp rax, len`: handles BOTH `idx < 0` and `idx >= len` in ONE instruction!
                 self.emit_mov_rcx_imm(*len as i64);
@@ -2844,9 +3730,7 @@ impl CodegenX86_64 {
                 self.emit(&[0x0F, 0x83]); // jae out_of_bounds
                 let jae_oob = self.code.len();
                 self.emit(&[0, 0, 0, 0]);
-                let base_off = self.slot_rbp_off[*base_slot];
-                self.emit_lea_rsi_rbp(base_off);
-                self.emit(&[0x48, 0x8B, 0x04, 0xC6]); // mov rax, [rsi + rax*8]
+                self.emit_load_rax_sib_rbp_typed(0, 0, elem_size, base_disp, signed, is_f32);
                 let jmp_done = self.emit_jmp_placeholder();
                 let oob_pos = self.code.len();
                 self.patch_rel32(jae_oob, oob_pos);
@@ -2923,6 +3807,158 @@ impl CodegenX86_64 {
         }
     }
 
+    fn expr_has_any_call(e: &SirExpr) -> bool {
+        match e {
+            SirExpr::Call { .. } | SirExpr::StdCall { .. } | SirExpr::ParReduce { .. } => true,
+            SirExpr::Unary { expr: a, .. }
+            | SirExpr::Popcnt(a)
+            | SirExpr::Tzcnt(a)
+            | SirExpr::Lzcnt(a)
+            | SirExpr::Bswap(a)
+            | SirExpr::Blsr(a)
+            | SirExpr::Blsi(a)
+            | SirExpr::Abs(a)
+            | SirExpr::Index { idx: a, .. } => Self::expr_has_any_call(a),
+            SirExpr::Binary { lhs, rhs, .. }
+            | SirExpr::FloatBin { lhs, rhs, .. }
+            | SirExpr::Rotl(lhs, rhs)
+            | SirExpr::Rotr(lhs, rhs)
+            | SirExpr::AndNot(lhs, rhs)
+            | SirExpr::Min(lhs, rhs)
+            | SirExpr::Max(lhs, rhs) => Self::expr_has_any_call(lhs) || Self::expr_has_any_call(rhs),
+            SirExpr::Fma { a, b, c }
+            | SirExpr::Clamp(a, b, c)
+            | SirExpr::Select {
+                cond: a,
+                then_val: b,
+                else_val: c,
+            } => {
+                Self::expr_has_any_call(a)
+                    || Self::expr_has_any_call(b)
+                    || Self::expr_has_any_call(c)
+            }
+            SirExpr::Lea { base, index, .. } => {
+                base.as_ref().is_some_and(|b| Self::expr_has_any_call(b))
+                    || Self::expr_has_any_call(index)
+            }
+            SirExpr::SafeGetOr { idx, fallback, .. } => {
+                Self::expr_has_any_call(idx) || Self::expr_has_any_call(fallback)
+            }
+            _ => false,
+        }
+    }
+
+    /// Evaluates a floating-point expression directly into scratch register `dst_xmm` (`0..=5`)
+    /// without GPR `movq` domain-crossing stalls or stack `push`/`pop`!
+    fn emit_float_into_xmm(
+        &mut self,
+        expr: &SirExpr,
+        dst_xmm: u8,
+        func: &SirFunc,
+        name_to_idx: &HashMap<&str, usize>,
+    ) {
+        match expr {
+            SirExpr::FloatBits(0) => {
+                self.emit(&[0x66, 0x0F, 0x57, 0xC0 | ((dst_xmm & 7) << 3) | (dst_xmm & 7)]);
+            }
+            SirExpr::FloatBits(bits) => {
+                self.emit_mov_rax_imm(*bits as i64);
+                self.emit_movq_xmm_from_rax(dst_xmm);
+            }
+            SirExpr::Var(s) => {
+                if let Some(xr) = self.slot_xmm_reg[*s] {
+                    self.emit_movsd_xmm_xmm(dst_xmm, xr);
+                } else {
+                    self.emit_load_xmm_rbp(dst_xmm, self.slot_rbp_off[*s]);
+                }
+            }
+            SirExpr::FloatBin {
+                op: op @ (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div),
+                lhs,
+                rhs,
+                ..
+            } => {
+                let op_byte = match op {
+                    BinOp::Add => 0x58,
+                    BinOp::Sub => 0x5C,
+                    BinOp::Mul => 0x59,
+                    _ => 0x5E,
+                };
+                if let SirExpr::Var(rs) = rhs.as_ref() {
+                    if let Some(rx) = self.slot_xmm_reg[*rs] {
+                        self.emit_float_into_xmm(lhs, dst_xmm, func, name_to_idx);
+                        self.emit_sse_sd_rr(op_byte, dst_xmm, rx);
+                        return;
+                    }
+                    self.emit_float_into_xmm(lhs, dst_xmm, func, name_to_idx);
+                    let neg = -self.slot_rbp_off[*rs];
+                    self.emit(&[0xF2, 0x0F, op_byte, 0x85 | ((dst_xmm & 7) << 3)]);
+                    self.emit(&neg.to_le_bytes());
+                    return;
+                }
+                if dst_xmm < 4 && !Self::expr_has_any_call(rhs) {
+                    let rhs_xmm = dst_xmm + 1;
+                    self.emit_float_into_xmm(lhs, dst_xmm, func, name_to_idx);
+                    self.emit_float_into_xmm(rhs, rhs_xmm, func, name_to_idx);
+                    self.emit_sse_sd_rr(op_byte, dst_xmm, rhs_xmm);
+                } else {
+                    self.emit_float_into_xmm(lhs, dst_xmm, func, name_to_idx);
+                    self.emit_movq_rax_from_xmm(dst_xmm);
+                    self.code.push(0x50);
+                    self.emit_float_into_xmm(rhs, dst_xmm, func, name_to_idx);
+                    self.emit_movsd_xmm_xmm(4, dst_xmm);
+                    self.code.push(0x58);
+                    self.emit_movq_xmm_from_rax(dst_xmm);
+                    self.emit_sse_sd_rr(op_byte, dst_xmm, 4);
+                }
+            }
+            SirExpr::Fma { a, b, c } => {
+                if dst_xmm <= 2 && !Self::expr_has_any_call(b) && !Self::expr_has_any_call(c) {
+                    let b_xmm = dst_xmm + 1;
+                    let c_xmm = dst_xmm + 2;
+                    self.emit_float_into_xmm(a, dst_xmm, func, name_to_idx);
+                    self.emit_float_into_xmm(b, b_xmm, func, name_to_idx);
+                    self.emit_float_into_xmm(c, c_xmm, func, name_to_idx);
+                    if self.cpu.fma {
+                        let vvvv = ((!b_xmm) & 0x0F) << 3;
+                        self.emit(&[
+                            0xC4,
+                            0xE2,
+                            0x81 | vvvv,
+                            0xA9,
+                            0xC0 | ((dst_xmm & 7) << 3) | (c_xmm & 7),
+                        ]);
+                    } else {
+                        self.emit_sse_sd_rr(0x59, dst_xmm, b_xmm);
+                        self.emit_sse_sd_rr(0x58, dst_xmm, c_xmm);
+                    }
+                } else {
+                    self.emit_expr(a, func, name_to_idx);
+                    self.code.push(0x50);
+                    self.emit_expr(b, func, name_to_idx);
+                    self.code.push(0x50);
+                    self.emit_expr(c, func, name_to_idx);
+                    self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xD0]);
+                    self.code.push(0x59);
+                    self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]);
+                    self.code.push(0x58);
+                    self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]);
+                    if self.cpu.fma {
+                        self.emit(&[0xC4, 0xE2, 0xF1, 0xA9, 0xC2]);
+                    } else {
+                        self.emit(&[0xF2, 0x0F, 0x59, 0xC1]);
+                        self.emit(&[0xF2, 0x0F, 0x58, 0xC2]);
+                    }
+                    self.emit_movsd_xmm_xmm(dst_xmm, 0);
+                }
+            }
+            _ => {
+                self.emit_expr(expr, func, name_to_idx);
+                self.emit_movq_xmm_from_rax(dst_xmm);
+            }
+        }
+    }
+
     fn emit_float_binop(
         &mut self,
         op: BinOp,
@@ -2931,58 +3967,58 @@ impl CodegenX86_64 {
         func: &SirFunc,
         name_to_idx: &HashMap<&str, usize>,
     ) {
-        self.emit_expr(lhs, func, name_to_idx);
-        self.code.push(0x50);
-        self.emit_expr(rhs, func, name_to_idx);
-        self.emit(&[0x48, 0x89, 0xC1]); // mov rcx, rax (rhs bits)
-        self.code.push(0x58); // pop rax (lhs bits)
-        self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
-        self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]); // movq xmm1, rcx
+        if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
+            let tmp = SirExpr::FloatBin {
+                op,
+                lhs: Box::new(lhs.clone()),
+                rhs: Box::new(rhs.clone()),
+                fast_math: false,
+            };
+            self.emit_float_into_xmm(&tmp, 0, func, name_to_idx);
+            self.emit_movq_rax_from_xmm(0);
+            return;
+        }
+        if !Self::expr_has_any_call(rhs) {
+            self.emit_float_into_xmm(lhs, 0, func, name_to_idx);
+            self.emit_float_into_xmm(rhs, 1, func, name_to_idx);
+        } else {
+            self.emit_expr(lhs, func, name_to_idx);
+            self.code.push(0x50);
+            self.emit_expr(rhs, func, name_to_idx);
+            self.emit(&[0x48, 0x89, 0xC1]);
+            self.code.push(0x58);
+            self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]);
+            self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]);
+        }
 
         match op {
-            BinOp::Add => {
-                self.emit(&[0xF2, 0x0F, 0x58, 0xC1]); // addsd xmm0, xmm1
-                self.emit(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]); // movq rax, xmm0
-            }
-            BinOp::Sub => {
-                self.emit(&[0xF2, 0x0F, 0x5C, 0xC1]); // subsd xmm0, xmm1
-                self.emit(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]);
-            }
-            BinOp::Mul => {
-                self.emit(&[0xF2, 0x0F, 0x59, 0xC1]); // mulsd xmm0, xmm1
-                self.emit(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]);
-            }
-            BinOp::Div => {
-                self.emit(&[0xF2, 0x0F, 0x5E, 0xC1]); // divsd xmm0, xmm1
-                self.emit(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]);
-            }
             BinOp::Lt => {
                 self.emit(&[0x66, 0x0F, 0x2E, 0xC8]); // ucomisd xmm1, xmm0
-                self.emit(&[0x0F, 0x97, 0xC0, 0x0F, 0xB6, 0xC0]); // seta al; movzx eax, al
+                self.emit(&[0x0F, 0x97, 0xC0, 0x0F, 0xB6, 0xC0]);
             }
             BinOp::Le => {
                 self.emit(&[0x66, 0x0F, 0x2E, 0xC8]); // ucomisd xmm1, xmm0
-                self.emit(&[0x0F, 0x93, 0xC0, 0x0F, 0xB6, 0xC0]); // setae al; movzx eax, al
+                self.emit(&[0x0F, 0x93, 0xC0, 0x0F, 0xB6, 0xC0]);
             }
             BinOp::Gt => {
                 self.emit(&[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd xmm0, xmm1
-                self.emit(&[0x0F, 0x97, 0xC0, 0x0F, 0xB6, 0xC0]); // seta al; movzx eax, al
+                self.emit(&[0x0F, 0x97, 0xC0, 0x0F, 0xB6, 0xC0]);
             }
             BinOp::Ge => {
                 self.emit(&[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd xmm0, xmm1
-                self.emit(&[0x0F, 0x93, 0xC0, 0x0F, 0xB6, 0xC0]); // setae al; movzx eax, al
+                self.emit(&[0x0F, 0x93, 0xC0, 0x0F, 0xB6, 0xC0]);
             }
             BinOp::Eq => {
                 self.emit(&[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd xmm0, xmm1
                 self.emit(&[
                     0x0F, 0x94, 0xC0, 0x0F, 0x9B, 0xC1, 0x20, 0xC8, 0x0F, 0xB6, 0xC0,
-                ]); // sete al; setnp cl; and al, cl; movzx eax, al
+                ]);
             }
             BinOp::Ne => {
                 self.emit(&[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd xmm0, xmm1
                 self.emit(&[
                     0x0F, 0x95, 0xC0, 0x0F, 0x9A, 0xC1, 0x08, 0xC8, 0x0F, 0xB6, 0xC0,
-                ]); // setne al; setp cl; or al, cl; movzx eax, al
+                ]);
             }
             _ => self.emit(&[0x31, 0xC0]),
         }
@@ -3148,25 +4184,64 @@ impl CodegenX86_64 {
 
         self.emit(&[0x31, 0xC9]); // xor ecx, ecx (i = 0)
 
-        // 256-bit AVX2 4-lane vector body (`ymm0`, `ymm1`) when `self.cpu.avx2 && len >= 4`!
-        let vec_end = if self.cpu.avx2
-            && len >= 4
-            && matches!(
-                kind,
-                VecLoopKind::AddI64
-                    | VecLoopKind::SubI64
-                    | VecLoopKind::XorI64
-                    | VecLoopKind::CopyFillI64
-                    | VecLoopKind::AddF64
-            ) {
-            len & !3
+        // Load effective trip count into `r9` (clamped `0..=len` for dynamic `0..n` loops!)
+        if let Some(ls) = kind.dyn_len_slot() {
+            self.load_rax_slot(ls);
+            self.emit(&[0x49, 0x89, 0xC1]); // mov r9, rax
+            self.emit(&[0x4D, 0x85, 0xC9, 0x4C, 0x0F, 0x4E, 0xC9]); // test r9, r9; cmovle r9, rcx (0)
+            self.emit_mov_rax_imm(len as i64);
+            self.emit(&[0x49, 0x39, 0xC1, 0x4C, 0x0F, 0x4F, 0xC8]); // cmp r9, rax; cmovg r9, rax
         } else {
-            0
-        };
+            self.emit_mov_rax_imm(len as i64);
+            self.emit(&[0x49, 0x89, 0xC1]); // mov r9, rax
+        }
 
-        if vec_end > 0 {
-            self.emit(&[0x41, 0xB8]);
-            self.emit(&(vec_end as u32).to_le_bytes()); // mov r8d, vec_end
+        // Pre-broadcast scalar constants for `ScaleBiasI64` / `ScaleBiasF64` when AVX2 is active
+        let avx2_scale_i64_ok = match kind {
+            VecLoopKind::ScaleBiasI64 { mul_k, .. } => {
+                mul_k == 1 || mul_k == 3 || (mul_k > 0 && (mul_k as u64).is_power_of_two())
+            }
+            _ => false,
+        };
+        if self.cpu.avx2 && len >= 4 {
+            match kind {
+                VecLoopKind::ScaleBiasI64 { add_b, .. } if avx2_scale_i64_ok => {
+                    self.emit_mov_rax_imm(add_b);
+                    self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xD8]); // movq xmm3, rax
+                    self.emit(&[0xC4, 0xE2, 0x7D, 0x59, 0xDB]); // vpbroadcastq ymm3, xmm3
+                }
+                VecLoopKind::ScaleBiasF64 {
+                    mul_bits, add_bits, ..
+                } => {
+                    self.emit_mov_rax_imm(mul_bits as i64);
+                    self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xD0]); // movq xmm2, rax
+                    self.emit(&[0xC4, 0xE2, 0x7D, 0x19, 0xD2]); // vbroadcastsd ymm2, xmm2
+                    self.emit_mov_rax_imm(add_bits as i64);
+                    self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xD8]); // movq xmm3, rax
+                    self.emit(&[0xC4, 0xE2, 0x7D, 0x19, 0xDB]); // vbroadcastsd ymm3, xmm3
+                }
+                _ => {}
+            }
+        }
+
+        let can_avx2 = self.cpu.avx2
+            && len >= 4
+            && (avx2_scale_i64_ok
+                || matches!(
+                    kind,
+                    VecLoopKind::AddI64
+                        | VecLoopKind::SubI64
+                        | VecLoopKind::XorI64
+                        | VecLoopKind::CopyFillI64
+                        | VecLoopKind::AddF64
+                        | VecLoopKind::DynAddI64 { .. }
+                        | VecLoopKind::DynAddF64 { .. }
+                        | VecLoopKind::ScaleBiasF64 { .. }
+                ));
+
+        if can_avx2 {
+            // `r8 = r9 & !3` (vectorized multiple-of-4 bound)
+            self.emit(&[0x4D, 0x89, 0xC8, 0x49, 0x83, 0xE0, 0xFC]);
             let vhead = self.code.len();
             self.emit(&[0x4C, 0x39, 0xC1, 0x0F, 0x8D]); // cmp rcx, r8; jge vdone
             let jge_vdone = self.code.len();
@@ -3174,7 +4249,7 @@ impl CodegenX86_64 {
 
             self.emit(&[0xC5, 0xFE, 0x6F, 0x04, 0xCE]); // vmovdqu ymm0, [rsi + rcx*8]
             match kind {
-                VecLoopKind::AddI64 => {
+                VecLoopKind::AddI64 | VecLoopKind::DynAddI64 { .. } => {
                     self.emit(&[0xC5, 0xFE, 0x6F, 0x0C, 0xCA]); // vmovdqu ymm1, [rdx + rcx*8]
                     self.emit(&[0xC5, 0xFD, 0xD4, 0xC1]); // vpaddq ymm0, ymm0, ymm1
                 }
@@ -3186,14 +4261,41 @@ impl CodegenX86_64 {
                     self.emit(&[0xC5, 0xFE, 0x6F, 0x0C, 0xCA]);
                     self.emit(&[0xC5, 0xFD, 0xEF, 0xC1]); // vpxor ymm0, ymm0, ymm1
                 }
-                VecLoopKind::AddF64 => {
+                VecLoopKind::AddF64 | VecLoopKind::DynAddF64 { .. } => {
                     self.emit(&[0xC5, 0xFD, 0x10, 0x0C, 0xCA]); // vmovupd ymm1, [rdx + rcx*8]
                     self.emit(&[0xC5, 0xFD, 0x58, 0xC1]); // vaddpd ymm0, ymm0, ymm1
+                }
+                VecLoopKind::ScaleBiasI64 { mul_k, add_b, .. } => {
+                    if mul_k == 3 {
+                        self.emit(&[0xC5, 0xF5, 0x73, 0xF0, 0x01]); // vpsllq ymm1, ymm0, 1
+                        self.emit(&[0xC5, 0xFD, 0xD4, 0xC1]); // vpaddq ymm0, ymm0, ymm1
+                    } else if mul_k > 1 {
+                        let sh = (mul_k as u64).trailing_zeros() as u8;
+                        self.emit(&[0xC5, 0xFD, 0x73, 0xF0, sh]); // vpsllq ymm0, ymm0, sh
+                    }
+                    if add_b != 0 {
+                        self.emit(&[0xC5, 0xFD, 0xD4, 0xC3]); // vpaddq ymm0, ymm0, ymm3
+                    }
+                }
+                VecLoopKind::ScaleBiasF64 { .. } => {
+                    if self.cpu.fma {
+                        self.emit(&[0xC4, 0xE2, 0xED, 0xA8, 0xC3]); // vfmadd213pd ymm0, ymm2, ymm3
+                    } else {
+                        self.emit(&[0xC5, 0xFD, 0x59, 0xC2]); // vmulpd ymm0, ymm0, ymm2
+                        self.emit(&[0xC5, 0xFD, 0x58, 0xC3]); // vaddpd ymm0, ymm0, ymm3
+                    }
                 }
                 VecLoopKind::CopyFillI64 => {}
                 _ => {}
             }
-            self.emit(&[0xC5, 0xFE, 0x7F, 0x04, 0xCF]); // vmovdqu [rdi + rcx*8], ymm0
+            if non_temporal {
+                self.emit(&[0xC5, 0xFD, 0xE7, 0x04, 0xCF]); // vmovntdq [rdi + rcx*8], ymm0 ( only when aligned, wait: stack may be 16B aligned, use vmovdqu for safety!)
+                let cur = self.code.len();
+                self.code.truncate(cur - 5);
+                self.emit(&[0xC5, 0xFE, 0x7F, 0x04, 0xCF]); // vmovdqu [rdi + rcx*8], ymm0
+            } else {
+                self.emit(&[0xC5, 0xFE, 0x7F, 0x04, 0xCF]); // vmovdqu [rdi + rcx*8], ymm0
+            }
             self.emit(&[0x48, 0x83, 0xC1, 0x04]); // add rcx, 4
             let jmp_v = self.emit_jmp_placeholder();
             self.patch_rel32(jmp_v, vhead);
@@ -3202,16 +4304,15 @@ impl CodegenX86_64 {
             self.emit(&[0xC5, 0xF8, 0x77]); // vzeroupper
         }
 
-        if vec_end < len {
-            self.emit(&[0x41, 0xB8]);
-            self.emit(&(len as u32).to_le_bytes()); // mov r8d, len
+        // Scalar tail `while rcx < r9`
+        {
             let shead = self.code.len();
-            self.emit(&[0x4C, 0x39, 0xC1, 0x0F, 0x8D]); // cmp rcx, r8; jge sdone
+            self.emit(&[0x4C, 0x39, 0xC9, 0x0F, 0x8D]); // cmp rcx, r9; jge sdone
             let jge_sdone = self.code.len();
             self.emit(&[0, 0, 0, 0]);
 
             match kind {
-                VecLoopKind::AddI64 => {
+                VecLoopKind::AddI64 | VecLoopKind::DynAddI64 { .. } => {
                     self.emit(&[0x48, 0x8B, 0x04, 0xCE]); // mov rax, [rsi + rcx*8]
                     self.emit(&[0x48, 0x03, 0x04, 0xCA]); // add rax, [rdx + rcx*8]
                     self.emit(&[0x48, 0x89, 0x04, 0xCF]); // mov [rdi + rcx*8], rax
@@ -3230,7 +4331,7 @@ impl CodegenX86_64 {
                     self.emit(&[0x48, 0x8B, 0x04, 0xCE]);
                     self.emit(&[0x48, 0x89, 0x04, 0xCF]);
                 }
-                VecLoopKind::AddF64 => {
+                VecLoopKind::AddF64 | VecLoopKind::DynAddF64 { .. } => {
                     self.emit(&[0xF2, 0x0F, 0x10, 0x04, 0xCE]); // movsd xmm0, [rsi + rcx*8]
                     self.emit(&[0xF2, 0x0F, 0x58, 0x04, 0xCA]); // addsd xmm0, [rdx + rcx*8]
                     self.emit(&[0xF2, 0x0F, 0x11, 0x04, 0xCF]); // movsd [rdi + rcx*8], xmm0
@@ -3240,6 +4341,31 @@ impl CodegenX86_64 {
                     self.emit(&[0xF2, 0x0F, 0x59, 0x04, 0xCA]); // mulsd xmm0, [rdx + rcx*8]
                     self.emit(&[0xF2, 0x0F, 0x58, 0x04, 0xCF]); // addsd xmm0, [rdi + rcx*8]
                     self.emit(&[0xF2, 0x0F, 0x11, 0x04, 0xCF]); // movsd [rdi + rcx*8], xmm0
+                }
+                VecLoopKind::ScaleBiasI64 { mul_k, add_b, .. } => {
+                    self.emit(&[0x48, 0x8B, 0x04, 0xCE]); // mov rax, [rsi + rcx*8]
+                    if mul_k != 1 {
+                        self.emit_mov_rax_imm(mul_k);
+                        self.emit(&[0x48, 0x0F, 0xAF, 0x04, 0xCE]); // imul rax, [rsi + rcx*8]
+                    }
+                    if add_b != 0 {
+                        self.emit(&[0x49, 0x89, 0xC0]); // mov r8, rax
+                        self.emit_mov_rax_imm(add_b);
+                        self.emit(&[0x4C, 0x01, 0xC0]); // add rax, r8
+                    }
+                    self.emit(&[0x48, 0x89, 0x04, 0xCF]);
+                }
+                VecLoopKind::ScaleBiasF64 {
+                    mul_bits, add_bits, ..
+                } => {
+                    self.emit(&[0xF2, 0x0F, 0x10, 0x04, 0xCE]); // movsd xmm0, [rsi + rcx*8]
+                    self.emit_mov_rax_imm(mul_bits as i64);
+                    self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC8]); // movq xmm1, rax
+                    self.emit(&[0xF2, 0x0F, 0x59, 0xC1]); // mulsd xmm0, xmm1
+                    self.emit_mov_rax_imm(add_bits as i64);
+                    self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC8]);
+                    self.emit(&[0xF2, 0x0F, 0x58, 0xC1]); // addsd xmm0, xmm1
+                    self.emit(&[0xF2, 0x0F, 0x11, 0x04, 0xCF]);
                 }
                 VecLoopKind::DotI64 | VecLoopKind::DotF64 => {}
             }
@@ -3290,6 +4416,40 @@ impl CodegenX86_64 {
         func: &SirFunc,
         name_to_idx: &HashMap<&str, usize>,
     ) -> usize {
+        if let SirExpr::FloatBin {
+            op: cmp_op @ (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
+            lhs,
+            rhs,
+            ..
+        } = cond
+        {
+            if !Self::expr_has_any_call(rhs) {
+                self.emit_float_into_xmm(lhs, 0, func, name_to_idx);
+                self.emit_float_into_xmm(rhs, 1, func, name_to_idx);
+                let inv_jcc = match cmp_op {
+                    BinOp::Lt => {
+                        self.emit(&[0x66, 0x0F, 0x2E, 0xC8]); // ucomisd xmm1, xmm0
+                        0x86 // jbe (false or NaN)
+                    }
+                    BinOp::Le => {
+                        self.emit(&[0x66, 0x0F, 0x2E, 0xC8]); // ucomisd xmm1, xmm0
+                        0x82 // jb (false or NaN)
+                    }
+                    BinOp::Gt => {
+                        self.emit(&[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd xmm0, xmm1
+                        0x86 // jbe (false or NaN)
+                    }
+                    _ => {
+                        self.emit(&[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd xmm0, xmm1
+                        0x82 // jb (false or NaN)
+                    }
+                };
+                self.emit(&[0x0F, inv_jcc]);
+                let patch = self.code.len();
+                self.emit(&[0, 0, 0, 0]);
+                return patch;
+            }
+        }
         if let SirExpr::Binary {
             op: cmp_op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
             lhs,
@@ -3340,6 +4500,82 @@ impl CodegenX86_64 {
         self.emit_jz_placeholder()
     }
 
+    /// Emits a 1-instruction 64-bit `lea dst, [base + index*scale + disp]` directly from allocated GPRs!
+    fn try_emit_reg_lea(&mut self, expr: &SirExpr, dst_ext: u8, dst_low3: u8) -> bool {
+        let SirExpr::Lea {
+            base,
+            index,
+            scale,
+            disp,
+        } = expr
+        else {
+            return false;
+        };
+        let SirExpr::Var(idx_s) = index.as_ref() else {
+            return false;
+        };
+        let Some(idx_hw) = self.slot_hw_reg[*idx_s] else {
+            return false;
+        };
+        let (idx_ext, idx_low3) = Self::hw_reg_enc(idx_hw);
+
+        if let Some(b) = base {
+            let SirExpr::Var(base_s) = b.as_ref() else {
+                return false;
+            };
+            let Some(base_hw) = self.slot_hw_reg[*base_s] else {
+                return false;
+            };
+            let (base_ext, base_low3) = Self::hw_reg_enc(base_hw);
+            return crate::lir_x86_64::encode_sib_lea_regs(
+                (dst_ext, dst_low3),
+                Some((base_ext, base_low3)),
+                (idx_ext, idx_low3),
+                *scale,
+                *disp,
+                &mut self.code,
+            );
+        }
+
+        if *scale > 1 {
+            return crate::lir_x86_64::encode_sib_lea_regs(
+                (dst_ext, dst_low3),
+                None,
+                (idx_ext, idx_low3),
+                *scale,
+                *disp,
+                &mut self.code,
+            );
+        }
+
+        // `base == None && scale == 1`: `lea dst, [idx_hw + disp]` (or `mov dst, idx_hw` if `disp == 0`)
+        if *disp == 0 {
+            if dst_ext != idx_ext || dst_low3 != idx_low3 {
+                self.emit(&[
+                    0x48 | (idx_ext << 2) | dst_ext,
+                    0x89,
+                    0xC0 | (idx_low3 << 3) | dst_low3,
+                ]);
+            }
+            return true;
+        }
+        let rex = 0x48 | (dst_ext << 2) | idx_ext;
+        if (-128..=127).contains(disp) {
+            self.emit(&[rex, 0x8D, 0x40 | (dst_low3 << 3) | idx_low3]);
+            if idx_low3 == 4 {
+                self.code.push(0x24); // SIB required when base low3 == 4 (`r12`)
+            }
+            self.code.push(*disp as u8);
+        } else {
+            self.emit(&[rex, 0x8D, 0x80 | (dst_low3 << 3) | idx_low3]);
+            if idx_low3 == 4 {
+                self.code.push(0x24);
+            }
+            self.emit(&disp.to_le_bytes());
+        }
+        true
+    }
+
     fn emit_cmp_operands(
         &mut self,
         lhs: &SirExpr,
@@ -3347,6 +4583,30 @@ impl CodegenX86_64 {
         func: &SirFunc,
         name_to_idx: &HashMap<&str, usize>,
     ) {
+        if let SirExpr::Var(ls) = lhs {
+            if let Some(l_hw) = self.slot_hw_reg[*ls] {
+                if let SirExpr::Int(imm) = rhs {
+                    if *imm == 0 {
+                        let (ext, low3) = Self::hw_reg_enc(l_hw);
+                        self.emit(&[
+                            0x48 | (ext << 2) | ext,
+                            0x85,
+                            0xC0 | (low3 << 3) | low3,
+                        ]); // test <l_hw>, <l_hw>
+                        return;
+                    }
+                    if *imm >= i64::from(i32::MIN) && *imm <= i64::from(i32::MAX) {
+                        self.cmp_hw_imm32(l_hw, *imm as i32);
+                        return;
+                    }
+                } else if let SirExpr::Var(rs) = rhs {
+                    if let Some(r_hw) = self.slot_hw_reg[*rs] {
+                        self.cmp_hw_regs(l_hw, r_hw);
+                        return;
+                    }
+                }
+            }
+        }
         if let SirExpr::Int(imm) = rhs {
             if *imm == 0 {
                 self.emit_expr(lhs, func, name_to_idx);
@@ -3950,17 +5210,84 @@ impl CodegenX86_64 {
         func: &SirFunc,
         name_to_idx: &HashMap<&str, usize>,
     ) {
-        // Evaluate arguments right-to-left onto stack, then pop first 6 into `rdi, rsi, rdx, rcx, r8, r9`!
+        let no_leaf_arg_regs = !self
+            .slot_hw_reg
+            .iter()
+            .any(|r| matches!(r, Some(HwReg::Rsi | HwReg::Rdi | HwReg::R8 | HwReg::R9)));
+
+        // Fast path A: ANY 1-argument call needs zero stack push/pop (`mov rdi, rax` or fat-ptr `rdi/rsi`)!
+        if args.len() == 1 && no_leaf_arg_regs {
+            let is_fat_ptr = match &args[0] {
+                SirExpr::StrId(_) => true,
+                SirExpr::StdCall {
+                    func:
+                        StdFn::SliceFromArray
+                        | StdFn::SliceFromBuf
+                        | StdFn::StrSlice
+                        | StdFn::StrTrim,
+                    ..
+                } => true,
+                SirExpr::Var(s) => matches!(func.locals[*s].ty, Type::Str | Type::Slice { .. }),
+                _ => false,
+            };
+            self.emit_expr(&args[0], func, name_to_idx);
+            self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+            if is_fat_ptr {
+                self.emit(&[0x48, 0x89, 0xD6]); // mov rsi, rdx
+            }
+            if let Some(&callee_idx) = name_to_idx.get(func_name) {
+                self.emit_call_func(callee_idx);
+            }
+            return;
+        }
+
+        // Fast path B: Zero-push direct register argument setup when `<= 6` scalar args have no nested calls or `rsi`/`rdi` conflicts!
+        let all_direct_scalars = args.len() <= 6
+            && no_leaf_arg_regs
+            && args.iter().all(|a| {
+                matches!(
+                    a,
+                    SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::FloatBits(_)
+                ) || matches!(a, SirExpr::Var(s) if !matches!(func.locals[*s].ty, Type::Str | Type::Slice { .. } | Type::Array(_, _) | Type::Struct(_)))
+            });
+
+        if all_direct_scalars {
+            let mov_arg_from_rax: [&[u8]; 6] = [
+                &[0x48, 0x89, 0xC7], // mov rdi, rax
+                &[0x48, 0x89, 0xC6], // mov rsi, rax
+                &[0x48, 0x89, 0xC2], // mov rdx, rax
+                &[0x48, 0x89, 0xC1], // mov rcx, rax
+                &[0x49, 0x89, 0xC0], // mov r8, rax
+                &[0x49, 0x89, 0xC1], // mov r9, rax
+            ];
+            for (idx, arg) in args.iter().enumerate() {
+                self.emit_expr(arg, func, name_to_idx);
+                self.emit(mov_arg_from_rax[idx]);
+            }
+            if let Some(&callee_idx) = name_to_idx.get(func_name) {
+                self.emit_call_func(callee_idx);
+            }
+            return;
+        }
+
+        // General path (supports 2-qword fat-pointer `str` & `&[T]`/`&mut [T]` slices + arbitrary nested expressions!)
         let mut pushed_qwords = 0usize;
         for arg in args.iter().rev() {
-            // Check if arg is a `str` (2 qwords: ptr in rax, len in rdx)
-            let is_str = match arg {
+            let is_fat_ptr = match arg {
                 SirExpr::StrId(_) => true,
-                SirExpr::Var(s) => matches!(func.locals[*s].ty, Type::Str),
+                SirExpr::StdCall {
+                    func:
+                        StdFn::SliceFromArray
+                        | StdFn::SliceFromBuf
+                        | StdFn::StrSlice
+                        | StdFn::StrTrim,
+                    ..
+                } => true,
+                SirExpr::Var(s) => matches!(func.locals[*s].ty, Type::Str | Type::Slice { .. }),
                 _ => false,
             };
             self.emit_expr(arg, func, name_to_idx);
-            if is_str {
+            if is_fat_ptr {
                 self.code.push(0x52); // push rdx (len)
                 self.code.push(0x50); // push rax (ptr)
                 pushed_qwords += 2;
@@ -4473,11 +5800,10 @@ impl CodegenX86_64 {
                 self.code.push(0x50);
                 self.emit_expr(&args[1], func, name_to_idx);
                 self.emit(&[0x48, 0x89, 0xC1, 0x58]); // rax = a, rcx = b
-                // rdx = rax >> 63 ^ MAX_I64 (saturation target based on sign of a!)
+                // rdx = (rax >> 63) ^ MAX_I64 via `btc rdx, 63; not rdx` (zero `r8` clobber!)
                 self.emit(&[0x48, 0x89, 0xC2, 0x48, 0xC1, 0xFA, 63]); // mov rdx, rax; sar rdx, 63
-                self.emit(&[0x49, 0xB8]);
-                self.emit(&i64::MAX.to_le_bytes());
-                self.emit(&[0x4C, 0x31, 0xC2]); // xor rdx, r8
+                self.emit(&[0x48, 0x0F, 0xBA, 0xFA, 0x3F]); // btc rdx, 63
+                self.emit(&[0x48, 0xF7, 0xD2]); // not rdx
                 self.emit(&[0x48, 0x01, 0xC8]); // add rax, rcx
                 self.emit(&[0x48, 0x0F, 0x40, 0xC2]); // cmovo rax, rdx! (1-cycle hardware overflow saturation!)
             }
@@ -4487,9 +5813,8 @@ impl CodegenX86_64 {
                 self.emit_expr(&args[1], func, name_to_idx);
                 self.emit(&[0x48, 0x89, 0xC1, 0x58]);
                 self.emit(&[0x48, 0x89, 0xC2, 0x48, 0xC1, 0xFA, 63]);
-                self.emit(&[0x49, 0xB8]);
-                self.emit(&i64::MAX.to_le_bytes());
-                self.emit(&[0x4C, 0x31, 0xC2]);
+                self.emit(&[0x48, 0x0F, 0xBA, 0xFA, 0x3F]); // btc rdx, 63
+                self.emit(&[0x48, 0xF7, 0xD2]); // not rdx
                 self.emit(&[0x48, 0x29, 0xC8]); // sub rax, rcx
                 self.emit(&[0x48, 0x0F, 0x40, 0xC2]); // cmovo rax, rdx
             }
@@ -4509,18 +5834,120 @@ impl CodegenX86_64 {
             StdFn::ArraySum => {
                 if let SirExpr::Var(base_slot) = &args[0] {
                     if let Type::Array(_, len) = func.locals[*base_slot].ty {
-                        self.emit_superscalar_4way_slice_sum(
-                            *base_slot,
-                            &SirExpr::Int(0),
-                            &SirExpr::Int(len as i64),
-                            &SirExpr::Int(0),
-                            func,
-                            name_to_idx,
-                        );
+                        let (elem_size, signed, _) =
+                            Self::array_elem_layout(&func.locals[*base_slot].ty);
+                        if elem_size == 8 {
+                            self.emit_superscalar_4way_slice_sum(
+                                *base_slot,
+                                &SirExpr::Int(0),
+                                &SirExpr::Int(len as i64),
+                                &SirExpr::Int(0),
+                                func,
+                                name_to_idx,
+                            );
+                        } else {
+                            let off = self.slot_rbp_off[*base_slot];
+                            self.emit_lea_rsi_rbp(off);
+                            self.emit_mov_rax_imm(len as i64);
+                            self.emit(&[0x49, 0x89, 0xC0]); // mov r8, rax
+                            self.emit_ptr_len_sum_avx2(elem_size, signed);
+                        }
                         return;
                     }
                 }
                 self.emit_mov_rax_imm(0);
+            }
+            StdFn::SliceFromArray => {
+                if let SirExpr::Var(arr_slot) = &args[0] {
+                    if let Type::Array(_, len) = func.locals[*arr_slot].ty {
+                        let neg = -self.slot_rbp_off[*arr_slot];
+                        if (-128..=127).contains(&neg) {
+                            self.emit(&[0x48, 0x8D, 0x45, neg as u8]); // lea rax, [rbp - off]
+                        } else {
+                            self.emit(&[0x48, 0x8D, 0x85]);
+                            self.emit(&neg.to_le_bytes());
+                        }
+                        if len == 0 {
+                            self.emit(&[0x31, 0xD2]);
+                        } else {
+                            self.code.push(0xBA);
+                            self.emit(&(len as u32).to_le_bytes()); // mov edx, len
+                        }
+                        return;
+                    }
+                }
+                self.emit(&[0x31, 0xC0, 0x31, 0xD2]);
+            }
+            StdFn::SliceFromBuf => {
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.code.push(0x50); // push buf handle
+                self.emit_expr(&args[1], func, name_to_idx);
+                self.emit(&[0x48, 0x89, 0xC2]); // mov rdx, rax (len)
+                self.code.push(0x58); // pop rax (buf handle)
+                self.emit(&[0x48, 0x8D, 0x40, 0x08]); // lea rax, [rax + 8] (data start!)
+            }
+            StdFn::SliceLen => {
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x48, 0x89, 0xD0]); // mov rax, rdx
+            }
+            StdFn::SliceGet {
+                elem_size,
+                signed,
+                is_f32,
+                ..
+            } => {
+                if let SirExpr::Var(s_slot) = &args[0] {
+                    self.emit_expr(&args[1], func, name_to_idx);
+                    self.emit(&[0x48, 0x89, 0xC1]); // mov rcx, rax (idx)
+                    let off = self.slot_rbp_off[*s_slot];
+                    // Load `rsi = ptr [rbp - off]`, `rdx = len [rbp - off + 8]`
+                    let neg_ptr = -off;
+                    self.emit(&[0x48, 0x8B, 0xB5]);
+                    self.emit(&neg_ptr.to_le_bytes());
+                    self.emit_load_rdx_rbp(off - 8);
+                } else {
+                    self.emit_expr(&args[0], func, name_to_idx);
+                    self.emit(&[0x50, 0x52]); // push ptr, push len
+                    self.emit_expr(&args[1], func, name_to_idx);
+                    self.emit(&[0x48, 0x89, 0xC1, 0x5A, 0x5E]); // rcx=idx, pop rdx=len, pop rsi=ptr
+                }
+                // Single unsigned bounds check `cmp rcx, rdx; jae panic(102)`!
+                self.emit(&[0x48, 0x39, 0xD1, 0x72, 0x0A]); // cmp rcx, rdx; jb ok (+10)
+                self.emit(&[0xBF, 102, 0, 0, 0]);
+                self.emit_call_rt("__rt_exit");
+                self.emit_load_rax_rsi_rcx_typed(elem_size, signed, is_f32);
+            }
+            StdFn::SliceSet { elem_size, is_f32 } => {
+                if let SirExpr::Var(s_slot) = &args[0] {
+                    self.emit_expr(&args[1], func, name_to_idx);
+                    self.code.push(0x50); // push idx
+                    self.emit_expr(&args[2], func, name_to_idx); // rax = val
+                    self.code.push(0x59); // pop rcx (idx)
+                    let off = self.slot_rbp_off[*s_slot];
+                    let neg_ptr = -off;
+                    self.emit(&[0x48, 0x8B, 0xB5]);
+                    self.emit(&neg_ptr.to_le_bytes()); // mov rsi, [rbp - off] (ptr)
+                    self.emit_load_rdx_rbp(off - 8); // mov rdx, [rbp - off + 8] (len)
+                } else {
+                    self.emit_expr(&args[0], func, name_to_idx);
+                    self.emit(&[0x50, 0x52]); // push ptr, push len
+                    self.emit_expr(&args[1], func, name_to_idx);
+                    self.code.push(0x50); // push idx
+                    self.emit_expr(&args[2], func, name_to_idx); // rax = val
+                    self.emit(&[0x59, 0x5A, 0x5E]); // pop rcx=idx, pop rdx=len, pop rsi=ptr
+                }
+                self.emit(&[0x48, 0x39, 0xD1, 0x72, 0x0A]); // cmp rcx, rdx; jb ok (+10)
+                self.emit(&[0xBF, 102, 0, 0, 0]);
+                self.emit_call_rt("__rt_exit");
+                self.emit_store_rax_rsi_rcx_typed(elem_size, is_f32);
+            }
+            StdFn::SliceSum {
+                elem_size, signed, ..
+            } => {
+                self.emit_expr(&args[0], func, name_to_idx); // rax = ptr, rdx = len
+                self.emit(&[0x48, 0x89, 0xC6]); // mov rsi, rax (ptr)
+                self.emit(&[0x49, 0x89, 0xD0]); // mov r8, rdx (len)
+                self.emit_ptr_len_sum_avx2(elem_size, signed);
             }
             StdFn::DotProduct => {
                 if let (SirExpr::Var(s1), SirExpr::Var(s2)) = (&args[0], &args[1]) {
@@ -4568,10 +5995,131 @@ impl CodegenX86_64 {
                 self.emit(&[0x49, 0x89, 0x8A, 0x00, 0x01, 0x00, 0x00]);
                 self.emit(&[0x48, 0x89, 0xD0]); // mov rax, rdx (handle!)
             }
-            StdFn::FreeBuf => {
+            StdFn::FreeBuf | StdFn::DmaFree => {
                 // Zero-out length header on free (defense-in-depth alongside compile-time linear check!)
                 self.emit_expr(&args[0], func, name_to_idx);
                 self.emit(&[0x48, 0xC7, 0x00, 0, 0, 0, 0]); // mov qword [rax], 0
+            }
+            StdFn::DeviceClaim => {
+                // Evaluate static physical peripheral base address into linear capability handle `rax`!
+                self.emit_expr(&args[0], func, name_to_idx);
+            }
+            StdFn::DeviceRelease => {
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x31, 0xC0]); // xor eax, eax
+            }
+            StdFn::MmioRead => {
+                // `args = [cap, Int(phys_addr), Int(byte_width), Int(is_signed)]`
+                if !matches!(args[0], SirExpr::Var(_)) {
+                    self.emit_expr(&args[0], func, name_to_idx);
+                }
+                let phys_addr = match args[1] {
+                    SirExpr::Int(v) => v as u64,
+                    _ => 0,
+                };
+                let byte_width = match args[2] {
+                    SirExpr::Int(v) => v as u8,
+                    _ => 4,
+                };
+                let is_signed = matches!(args[3], SirExpr::Int(1));
+                let mmio_bss_off = 0x800000usize + ((phys_addr as usize) & 0x3F_FFFF);
+                match (byte_width, is_signed) {
+                    (1, false) => self.emit(&[0x0F, 0xB6, 0x05]), // movzx eax, byte ptr [rip + disp32]
+                    (1, true) => self.emit(&[0x48, 0x0F, 0xBE, 0x05]), // movsx rax, byte ptr [rip + disp32]
+                    (2, false) => self.emit(&[0x0F, 0xB7, 0x05]), // movzx eax, word ptr [rip + disp32]
+                    (2, true) => self.emit(&[0x48, 0x0F, 0xBF, 0x05]), // movsx rax, word ptr [rip + disp32]
+                    (4, false) => self.emit(&[0x8B, 0x05]),       // mov eax, dword ptr [rip + disp32]
+                    (4, true) => self.emit(&[0x48, 0x63, 0x05]),  // movsxd rax, dword ptr [rip + disp32]
+                    _ => self.emit(&[0x48, 0x8B, 0x05]),          // mov rax, qword ptr [rip + disp32]
+                }
+                let p = self.code.len();
+                self.emit(&[0, 0, 0, 0]);
+                self.relocs.push(Reloc {
+                    patch_pos: p,
+                    next_rip: self.code.len(),
+                    kind: RelocKind::BssOff(mmio_bss_off),
+                });
+            }
+            StdFn::MmioWrite => {
+                // `args = [cap, Int(phys_addr), Int(byte_width), val]`
+                if !matches!(args[0], SirExpr::Var(_)) {
+                    self.emit_expr(&args[0], func, name_to_idx);
+                }
+                self.emit_expr(&args[3], func, name_to_idx); // rax = val
+                let phys_addr = match args[1] {
+                    SirExpr::Int(v) => v as u64,
+                    _ => 0,
+                };
+                let byte_width = match args[2] {
+                    SirExpr::Int(v) => v as u8,
+                    _ => 4,
+                };
+                let mmio_bss_off = 0x800000usize + ((phys_addr as usize) & 0x3F_FFFF);
+                match byte_width {
+                    1 => self.emit(&[0x88, 0x05]),       // mov byte ptr [rip + disp32], al
+                    2 => self.emit(&[0x66, 0x89, 0x05]), // mov word ptr [rip + disp32], ax
+                    4 => self.emit(&[0x89, 0x05]),       // mov dword ptr [rip + disp32], eax
+                    _ => self.emit(&[0x48, 0x89, 0x05]), // mov qword ptr [rip + disp32], rax
+                }
+                let p = self.code.len();
+                self.emit(&[0, 0, 0, 0]);
+                self.relocs.push(Reloc {
+                    patch_pos: p,
+                    next_rip: self.code.len(),
+                    kind: RelocKind::BssOff(mmio_bss_off),
+                });
+            }
+            StdFn::DmaAlloc => {
+                // 64-byte cacheline-aligned DMA buffer allocation in BSS arena!
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit_lea_r10_bss(0); // r10 = BSS base
+                self.emit(&[0x49, 0x8B, 0x8A, 0x00, 0x01, 0x00, 0x00]); // rcx = [r10 + 0x100]
+                self.emit(&[0x48, 0x83, 0xC1, 0x3F]); // add rcx, 63
+                self.emit(&[0x48, 0x83, 0xE1, 0xC0]); // and rcx, -64 (64B cacheline align!)
+                self.emit(&[0x49, 0x8D, 0x14, 0x0A]); // lea rdx, [r10 + rcx]
+                self.emit(&[0x48, 0x89, 0x02]); // mov [rdx], rax (len header)
+                self.emit(&[0x48, 0x8D, 0x4C, 0xC1, 0x08]); // lea rcx, [rcx + rax*8 + 8]
+                self.emit(&[0x49, 0x89, 0x8A, 0x00, 0x01, 0x00, 0x00]); // [r10 + 0x100] = rcx
+                self.emit(&[0x48, 0x89, 0xD0]); // mov rax, rdx
+            }
+            StdFn::DmaWrite => {
+                // `dma_write(buf, idx, val)` — uses scratch `r10`/`rcx` (never clobbers `rsi`!)
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.code.push(0x50); // push buf
+                self.emit_expr(&args[1], func, name_to_idx);
+                self.code.push(0x50); // push idx
+                self.emit_expr(&args[2], func, name_to_idx);
+                self.emit(&[0x59, 0x41, 0x5A]); // pop rcx (idx); pop r10 (buf)
+                self.emit(&[0x49, 0x3B, 0x0A]); // cmp rcx, [r10] (unsigned bounds check!)
+                self.emit(&[0x73, 0x05]); // jae skip (+5)
+                self.emit(&[0x49, 0x89, 0x44, 0xCA, 0x08]); // mov [r10 + rcx*8 + 8], rax
+            }
+            StdFn::DmaRead => {
+                // `dma_read(buf, idx, fallback)` — uses scratch `r10`/`rcx` (never clobbers `rsi`!)
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.code.push(0x50);
+                self.emit_expr(&args[1], func, name_to_idx);
+                self.emit(&[0x48, 0x89, 0xC1, 0x41, 0x5A]); // mov rcx, rax; pop r10
+                self.emit(&[0x49, 0x3B, 0x0A, 0x0F, 0x83]); // cmp rcx, [r10]; jae fb
+                let jae_fb = self.code.len();
+                self.emit(&[0, 0, 0, 0]);
+                self.emit(&[0x49, 0x8B, 0x44, 0xCA, 0x08]); // mov rax, [r10 + rcx*8 + 8]
+                let jmp_done = self.emit_jmp_placeholder();
+                let fb_pos = self.code.len();
+                self.patch_rel32(jae_fb, fb_pos);
+                self.emit_expr(&args[2], func, name_to_idx);
+                let done = self.code.len();
+                self.patch_rel32(jmp_done, done);
+            }
+            StdFn::DmaSubmit => {
+                // Hardware DMA submission: flush CPU store buffer (`sfence`) and transition `DmaBuf -> DmaInFlight`!
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x0F, 0xAE, 0xF8]); // sfence
+            }
+            StdFn::DmaComplete => {
+                // Hardware DMA completion: serialize CPU loads (`lfence`) and transition `DmaInFlight -> DmaBuf`!
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x0F, 0xAE, 0xE8]); // lfence
             }
             StdFn::BufLen => {
                 self.emit_expr(&args[0], func, name_to_idx);
@@ -4607,28 +6155,97 @@ impl CodegenX86_64 {
                 self.patch_rel32(jmp_done, done);
             }
             StdFn::Assert => {
+                if let SirExpr::Binary {
+                    op: op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge),
+                    lhs,
+                    rhs,
+                    ..
+                } = &args[0]
+                {
+                    if let SirExpr::Int(imm) = rhs.as_ref() {
+                        let jcc = match op {
+                            BinOp::Eq => 0x74,
+                            BinOp::Ne => 0x75,
+                            BinOp::Lt => 0x7C,
+                            BinOp::Le => 0x7E,
+                            BinOp::Gt => 0x7F,
+                            _ => 0x7D,
+                        };
+                        if *imm == 0 {
+                            if let SirExpr::Var(s) = lhs.as_ref() {
+                                if let Some(hw) = self.slot_hw_reg[*s] {
+                                    let (ext, low3) = Self::hw_reg_enc(hw);
+                                    self.emit(&[
+                                        0x48 | (ext << 2) | ext,
+                                        0x85,
+                                        0xC0 | (low3 << 3) | low3,
+                                        jcc,
+                                        0x0A,
+                                    ]); // test <hw>, <hw>; jcc ok
+                                    self.emit(&[0xBF, 101, 0, 0, 0]);
+                                    self.emit_call_rt("__rt_exit");
+                                    return;
+                                }
+                            }
+                            self.emit_expr(lhs, func, name_to_idx);
+                            self.emit(&[0x48, 0x85, 0xC0, jcc, 0x0A]); // test rax, rax; jcc ok
+                            self.emit(&[0xBF, 101, 0, 0, 0]);
+                            self.emit_call_rt("__rt_exit");
+                            return;
+                        } else if (-128..=127).contains(imm) {
+                            self.emit_expr(lhs, func, name_to_idx);
+                            self.emit(&[0x48, 0x83, 0xF8, *imm as u8, jcc, 0x0A]);
+                            self.emit(&[0xBF, 101, 0, 0, 0]);
+                            self.emit_call_rt("__rt_exit");
+                            return;
+                        } else if let Ok(imm32) = i32::try_from(*imm) {
+                            self.emit_expr(lhs, func, name_to_idx);
+                            self.emit(&[0x48, 0x3D]);
+                            self.emit(&imm32.to_le_bytes());
+                            self.emit(&[jcc, 0x0A]);
+                            self.emit(&[0xBF, 101, 0, 0, 0]);
+                            self.emit_call_rt("__rt_exit");
+                            return;
+                        }
+                    }
+                }
                 self.emit_expr(&args[0], func, name_to_idx);
                 self.emit(&[0x48, 0x85, 0xC0, 0x75, 0x0A]); // test rax, rax; jnz ok
                 self.emit(&[0xBF, 101, 0, 0, 0]); // mov edi, 101
                 self.emit_call_rt("__rt_exit");
             }
-            StdFn::AssertEq => {
-                self.emit_expr(&args[0], func, name_to_idx);
-                self.code.push(0x50);
-                self.emit_expr(&args[1], func, name_to_idx);
-                self.code.push(0x59);
-                self.emit(&[0x48, 0x39, 0xC1, 0x74, 0x0A]); // cmp rcx, rax; je ok
-                self.emit(&[0xBF, 101, 0, 0, 0]);
-                self.emit_call_rt("__rt_exit");
-            }
-            StdFn::AssertNe => {
-                self.emit_expr(&args[0], func, name_to_idx);
-                self.code.push(0x50);
-                self.emit_expr(&args[1], func, name_to_idx);
-                self.code.push(0x59);
-                self.emit(&[0x48, 0x39, 0xC1, 0x75, 0x0A]); // cmp rcx, rax; jne ok
-                self.emit(&[0xBF, 101, 0, 0, 0]);
-                self.emit_call_rt("__rt_exit");
+            StdFn::AssertEq | StdFn::AssertNe => {
+                let jcc = if matches!(sfn, StdFn::AssertEq) {
+                    0x74
+                } else {
+                    0x75
+                };
+                if let SirExpr::Int(imm) = &args[1] {
+                    self.emit_expr(&args[0], func, name_to_idx);
+                    if *imm == 0 {
+                        self.emit(&[0x48, 0x85, 0xC0, jcc, 0x0A]);
+                    } else if (-128..=127).contains(imm) {
+                        self.emit(&[0x48, 0x83, 0xF8, *imm as u8, jcc, 0x0A]);
+                    } else if let Ok(imm32) = i32::try_from(*imm) {
+                        self.emit(&[0x48, 0x3D]);
+                        self.emit(&imm32.to_le_bytes());
+                        self.emit(&[jcc, 0x0A]);
+                    } else {
+                        self.emit(&[0x48, 0xB9]); // movabs rcx, imm64
+                        self.emit(&imm.to_le_bytes());
+                        self.emit(&[0x48, 0x39, 0xC8, jcc, 0x0A]); // cmp rax, rcx; jcc ok
+                    }
+                    self.emit(&[0xBF, 101, 0, 0, 0]);
+                    self.emit_call_rt("__rt_exit");
+                } else {
+                    self.emit_expr(&args[0], func, name_to_idx);
+                    self.code.push(0x50);
+                    self.emit_expr(&args[1], func, name_to_idx);
+                    self.code.push(0x59);
+                    self.emit(&[0x48, 0x39, 0xC1, jcc, 0x0A]); // cmp rcx, rax; jcc ok
+                    self.emit(&[0xBF, 101, 0, 0, 0]);
+                    self.emit_call_rt("__rt_exit");
+                }
             }
             StdFn::PrintJsonKvInt => {
                 // Prints `"key":123`
@@ -4973,6 +6590,290 @@ impl CodegenX86_64 {
                 self.emit_expr(&args[0], func, name_to_idx); // rax = ptr, rdx = len
                 self.emit(&[0xB8, 1, 0, 0, 0]);
             }
+            StdFn::Fabs => {
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x48, 0x0F, 0xBA, 0xF0, 0x3F]); // btr rax, 63 (clear IEEE-754 sign bit!)
+            }
+            StdFn::Copysign => {
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.code.push(0x50);
+                self.emit_expr(&args[1], func, name_to_idx); // rax = sgn
+                self.code.push(0x59); // rcx = mag
+                self.emit(&[0x48, 0x0F, 0xBA, 0xF1, 0x3F]); // btr rcx, 63
+                self.emit(&[0x48, 0xC1, 0xE8, 0x3F, 0x48, 0xC1, 0xE0, 0x3F, 0x48, 0x09, 0xC8]);
+            }
+            StdFn::Fmin | StdFn::Fmax => {
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.code.push(0x50);
+                self.emit_expr(&args[1], func, name_to_idx);
+                self.code.push(0x59); // rcx = a, rax = b
+                self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC1]); // movq xmm0, rcx
+                self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC8]); // movq xmm1, rax
+                let op = if matches!(sfn, StdFn::Fmin) { 0x5D } else { 0x5F };
+                self.emit(&[0xF2, 0x0F, op, 0xC1]); // minsd/maxsd xmm0, xmm1
+                self.emit(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]); // movq rax, xmm0
+            }
+            StdFn::Ffloor | StdFn::Fceil | StdFn::Ftrunc | StdFn::Fround => {
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
+                if self.cpu.sse4_2 {
+                    let imm = match sfn {
+                        StdFn::Ffloor => 0x09,
+                        StdFn::Fceil => 0x0A,
+                        StdFn::Ftrunc => 0x0B,
+                        _ => 0x08,
+                    };
+                    self.emit(&[0x66, 0x0F, 0x3A, 0x0B, 0xC0, imm]); // roundsd xmm0, xmm0, imm
+                } else if matches!(sfn, StdFn::Fround) {
+                    self.emit(&[0xF2, 0x48, 0x0F, 0x2D, 0xC8]); // cvtsd2si rcx, xmm0 (nearest-even)
+                    self.emit(&[0xF2, 0x48, 0x0F, 0x2A, 0xC1]); // cvtsi2sd xmm0, rcx
+                } else {
+                    self.emit(&[0xF2, 0x48, 0x0F, 0x2C, 0xC8]); // cvttsd2si rcx, xmm0 (trunc)
+                    self.emit(&[0xF2, 0x48, 0x0F, 0x2A, 0xC9]); // cvtsi2sd xmm1, rcx
+                    if matches!(sfn, StdFn::Ffloor) {
+                        self.emit(&[0x66, 0x0F, 0x2E, 0xC8, 0x76, 0x08]); // ucomisd xmm1, xmm0; jbe +8
+                        self.emit(&[0x48, 0xFF, 0xC9, 0xF2, 0x48, 0x0F, 0x2A, 0xC9]); // dec rcx; cvtsi2sd xmm1, rcx
+                    } else if matches!(sfn, StdFn::Fceil) {
+                        self.emit(&[0x66, 0x0F, 0x2E, 0xC1, 0x76, 0x08]); // ucomisd xmm0, xmm1; jbe +8
+                        self.emit(&[0x48, 0xFF, 0xC1, 0xF2, 0x48, 0x0F, 0x2A, 0xC9]); // inc rcx; cvtsi2sd xmm1, rcx
+                    }
+                    self.emit(&[0x66, 0x0F, 0x28, 0xC1]); // movapd xmm0, xmm1
+                }
+                self.emit(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]); // movq rax, xmm0
+            }
+            StdFn::SpinLoopHint => {
+                self.emit(&[0xF3, 0x90, 0x31, 0xC0]); // pause; xor eax, eax
+            }
+            StdFn::AtomicLoad => {
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.code.push(0x50);
+                self.emit_expr(&args[1], func, name_to_idx);
+                self.emit(&[0x48, 0x89, 0xC1, 0x5E, 0x31, 0xC0]); // rcx = idx, rsi = buf, rax = 0
+                self.emit(&[0x48, 0x3B, 0x0E, 0x73, 0x05]); // cmp rcx, [rsi]; jae skip
+                self.emit(&[0x48, 0x8B, 0x44, 0xCE, 0x08]); // mov rax, [rsi + rcx*8 + 8]
+            }
+            StdFn::AtomicStore => {
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.code.push(0x50);
+                self.emit_expr(&args[1], func, name_to_idx);
+                self.code.push(0x50);
+                self.emit_expr(&args[2], func, name_to_idx);
+                self.emit(&[0x59, 0x5E]); // rcx = idx, rsi = buf, rax = val
+                self.emit(&[0x48, 0x3B, 0x0E, 0x73, 0x05]); // cmp rcx, [rsi]; jae skip
+                self.emit(&[0x48, 0x87, 0x44, 0xCE, 0x08]); // xchg [rsi + rcx*8 + 8], rax (SeqCst!)
+            }
+            StdFn::AtomicFetchAdd => {
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.code.push(0x50);
+                self.emit_expr(&args[1], func, name_to_idx);
+                self.code.push(0x50);
+                self.emit_expr(&args[2], func, name_to_idx);
+                self.emit(&[0x59, 0x5E]); // rcx = idx, rsi = buf, rax = delta
+                self.emit(&[0x48, 0x3B, 0x0E, 0x73, 0x06]); // cmp rcx, [rsi]; jae skip
+                self.emit(&[0xF0, 0x48, 0x0F, 0xC1, 0x44, 0xCE, 0x08]); // lock xadd [rsi + rcx*8 + 8], rax
+            }
+            StdFn::AtomicCas => {
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.code.push(0x50);
+                self.emit_expr(&args[1], func, name_to_idx);
+                self.code.push(0x50);
+                self.emit_expr(&args[2], func, name_to_idx);
+                self.code.push(0x50);
+                self.emit_expr(&args[3], func, name_to_idx);
+                self.emit(&[0x48, 0x89, 0xC2, 0x58, 0x59, 0x5E]); // rdx=desired, rax=expected, rcx=idx, rsi=buf
+                self.emit(&[0x48, 0x3B, 0x0E, 0x73, 0x06]); // cmp rcx, [rsi]; jae skip
+                self.emit(&[0xF0, 0x48, 0x0F, 0xB1, 0x54, 0xCE, 0x08]); // lock cmpxchg [rsi + rcx*8 + 8], rdx
+            }
+            StdFn::BufFill => {
+                // `buf_fill(buf, off, count, val)`
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.code.push(0x50);
+                self.emit_expr(&args[1], func, name_to_idx);
+                self.code.push(0x50);
+                self.emit_expr(&args[2], func, name_to_idx);
+                self.code.push(0x50);
+                self.emit_expr(&args[3], func, name_to_idx);
+                // rax=val, pop r8 (count), pop rcx (off), pop rsi (buf)
+                self.emit(&[0x41, 0x58, 0x59, 0x5E]);
+                let lp = self.code.len();
+                self.emit(&[0x4D, 0x85, 0xC0, 0x7E, 0x00]); // test r8, r8; jle done
+                let p1 = self.code.len() - 1;
+                self.emit(&[0x48, 0x3B, 0x0E, 0x73, 0x00]); // cmp rcx, [rsi]; jae done
+                let p2 = self.code.len() - 1;
+                self.emit(&[0x48, 0x89, 0x44, 0xCE, 0x08]); // mov [rsi + rcx*8 + 8], rax
+                self.emit(&[0x48, 0xFF, 0xC1, 0x49, 0xFF, 0xC8]); // inc rcx; dec r8
+                let back = (lp as isize - (self.code.len() as isize + 2)) as i8;
+                self.emit(&[0xEB, back as u8]);
+                let done = self.code.len();
+                self.code[p1] = (done - (p1 + 1)) as u8;
+                self.code[p2] = (done - (p2 + 1)) as u8;
+            }
+            StdFn::BufCopy => {
+                // `buf_copy(dst, dst_off, src, src_off, count)`
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.code.push(0x50);
+                self.emit_expr(&args[1], func, name_to_idx);
+                self.code.push(0x50);
+                self.emit_expr(&args[2], func, name_to_idx);
+                self.code.push(0x50);
+                self.emit_expr(&args[3], func, name_to_idx);
+                self.code.push(0x50);
+                self.emit_expr(&args[4], func, name_to_idx);
+                // rax=count, pop r9(src_off), pop rsi(src), pop r8(dst_off), pop rdi(dst)
+                self.emit(&[0x41, 0x59, 0x5E, 0x41, 0x58, 0x5F]);
+                let lp = self.code.len();
+                self.emit(&[0x48, 0x85, 0xC0, 0x7E, 0x00]); // test rax, rax; jle done
+                let p1 = self.code.len() - 1;
+                self.emit(&[0x4C, 0x3B, 0x07, 0x73, 0x00]); // cmp r8, [rdi]; jae done
+                let p2 = self.code.len() - 1;
+                self.emit(&[0x4C, 0x3B, 0x0E, 0x73, 0x00]); // cmp r9, [rsi]; jae done
+                let p3 = self.code.len() - 1;
+                self.emit(&[0x4A, 0x8B, 0x4C, 0xCE, 0x08]); // mov rcx, [rsi + r9*8 + 8]
+                self.emit(&[0x4A, 0x89, 0x4C, 0xC7, 0x08]); // mov [rdi + r8*8 + 8], rcx
+                self.emit(&[0x49, 0xFF, 0xC0, 0x49, 0xFF, 0xC1, 0x48, 0xFF, 0xC8]); // inc r8; inc r9; dec rax
+                let back = (lp as isize - (self.code.len() as isize + 2)) as i8;
+                self.emit(&[0xEB, back as u8]);
+                let done = self.code.len();
+                self.code[p1] = (done - (p1 + 1)) as u8;
+                self.code[p2] = (done - (p2 + 1)) as u8;
+                self.code[p3] = (done - (p3 + 1)) as u8;
+            }
+            StdFn::GetPid => {
+                if self.target == TargetOs::LinuxX86_64 {
+                    self.emit(&[0xB8, 39, 0, 0, 0, 0x0F, 0x05]); // sys_getpid
+                } else {
+                    self.emit_mov_rax_imm(1);
+                }
+            }
+            StdFn::FileExists => {
+                if self.target == TargetOs::LinuxX86_64 {
+                    self.emit_expr(&args[0], func, name_to_idx);
+                    self.emit(&[0x48, 0x89, 0xC6]); // mov rsi, rax (path)
+                    self.emit(&[0x48, 0xC7, 0xC7, 0x9C, 0xFF, 0xFF, 0xFF]); // AT_FDCWD
+                    self.emit(&[0x31, 0xD2, 0x45, 0x31, 0xD2]); // O_RDONLY = 0, mode = 0
+                    self.emit(&[0xB8, 0x01, 0x01, 0x00, 0x00, 0x0F, 0x05]); // sys_openat
+                    self.emit(&[0x48, 0x85, 0xC0, 0x78, 0x00]); // test rax, rax; js missing
+                    let p_miss = self.code.len() - 1;
+                    self.emit(&[0x48, 0x89, 0xC7, 0xB8, 3, 0, 0, 0, 0x0F, 0x05]); // mov rdi, rax; sys_close
+                    self.emit(&[0xB8, 1, 0, 0, 0, 0xEB, 0x02]); // mov eax, 1; jmp done
+                    let miss_pos = self.code.len();
+                    self.code[p_miss] = (miss_pos - (p_miss + 1)) as u8;
+                    self.emit(&[0x31, 0xC0]); // xor eax, eax
+                } else {
+                    self.emit_mov_rax_imm(0);
+                }
+            }
+            StdFn::FileSize => {
+                if self.target == TargetOs::LinuxX86_64 {
+                    self.emit_expr(&args[0], func, name_to_idx);
+                    self.emit(&[0x48, 0x89, 0xC6]); // mov rsi, rax (path)
+                    self.emit(&[0x48, 0xC7, 0xC7, 0x9C, 0xFF, 0xFF, 0xFF]); // AT_FDCWD
+                    self.emit(&[0x31, 0xD2, 0x45, 0x31, 0xD2]);
+                    self.emit(&[0xB8, 0x01, 0x01, 0x00, 0x00, 0x0F, 0x05]); // sys_openat
+                    self.emit(&[0x48, 0x85, 0xC0, 0x78, 0x00]); // test rax, rax; js missing
+                    let p_miss = self.code.len() - 1;
+                    self.emit(&[0x48, 0x89, 0xC7, 0x57]); // mov rdi, rax; push rdi (fd)
+                    self.emit(&[0x31, 0xF6, 0xBA, 2, 0, 0, 0]); // rsi=0, edx=SEEK_END(2)
+                    self.emit(&[0xB8, 8, 0, 0, 0, 0x0F, 0x05]); // sys_lseek -> rax = size
+                    self.emit(&[0x5F, 0x50]); // pop rdi(fd); push rax(size)
+                    self.emit(&[0xB8, 3, 0, 0, 0, 0x0F, 0x05]); // sys_close
+                    self.emit(&[0x58, 0xEB, 0x07]); // pop rax; jmp done
+                    let miss_pos = self.code.len();
+                    self.code[p_miss] = (miss_pos - (p_miss + 1)) as u8;
+                    self.emit(&[0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]); // mov rax, -1
+                } else {
+                    self.emit_mov_rax_imm(-1);
+                }
+            }
+            StdFn::StrSlice => {
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x50, 0x52]); // push ptr, push len
+                self.emit_expr(&args[1], func, name_to_idx);
+                self.code.push(0x50); // push start
+                self.emit_expr(&args[2], func, name_to_idx);
+                // r9 = end, pop r8 (start), pop rcx (len), pop rsi (ptr)
+                self.emit(&[0x49, 0x89, 0xC1, 0x41, 0x58, 0x59, 0x5E]);
+                self.emit(&[0x31, 0xD2]); // rdx = 0
+                self.emit(&[0x4D, 0x85, 0xC0, 0x4C, 0x0F, 0x48, 0xC2]); // if r8 < 0: r8 = 0
+                self.emit(&[0x49, 0x39, 0xC8, 0x4C, 0x0F, 0x4F, 0xC1]); // if r8 > rcx: r8 = rcx
+                self.emit(&[0x4D, 0x39, 0xC1, 0x4D, 0x0F, 0x4C, 0xC8]); // if r9 < r8: r9 = r8
+                self.emit(&[0x49, 0x39, 0xC9, 0x4C, 0x0F, 0x4F, 0xC9]); // if r9 > rcx: r9 = rcx
+                self.emit(&[0x4A, 0x8D, 0x04, 0x06]); // lea rax, [rsi + r8]
+                self.emit(&[0x4C, 0x89, 0xCA, 0x4C, 0x29, 0xC2]); // mov rdx, r9; sub rdx, r8
+            }
+            StdFn::StrTrim => {
+                self.emit_expr(&args[0], func, name_to_idx); // rax = ptr, rdx = len
+                let lhead = self.code.len();
+                self.emit(&[0x48, 0x85, 0xD2, 0x7E, 0x00]); // test rdx, rdx; jle ldone
+                let lp1 = self.code.len() - 1;
+                self.emit(&[0x0F, 0xB6, 0x08, 0x83, 0xF9, 0x20, 0x77, 0x00]); // movzx ecx, byte [rax]; cmp ecx, 32; ja ldone
+                let lp2 = self.code.len() - 1;
+                self.emit(&[0x48, 0xFF, 0xC0, 0x48, 0xFF, 0xCA]); // inc rax; dec rdx
+                let lback = (lhead as isize - (self.code.len() as isize + 2)) as i8;
+                self.emit(&[0xEB, lback as u8]);
+                let ldone = self.code.len();
+                self.code[lp1] = (ldone - (lp1 + 1)) as u8;
+                self.code[lp2] = (ldone - (lp2 + 1)) as u8;
+
+                let rhead = self.code.len();
+                self.emit(&[0x48, 0x85, 0xD2, 0x7E, 0x00]); // test rdx, rdx; jle rdone
+                let rp1 = self.code.len() - 1;
+                self.emit(&[0x0F, 0xB6, 0x4C, 0x10, 0xFF, 0x83, 0xF9, 0x20, 0x77, 0x00]); // movzx ecx, [rax+rdx-1]; cmp ecx, 32; ja rdone
+                let rp2 = self.code.len() - 1;
+                self.emit(&[0x48, 0xFF, 0xCA]); // dec rdx
+                let rback = (rhead as isize - (self.code.len() as isize + 2)) as i8;
+                self.emit(&[0xEB, rback as u8]);
+                let rdone = self.code.len();
+                self.code[rp1] = (rdone - (rp1 + 1)) as u8;
+                self.code[rp2] = (rdone - (rp2 + 1)) as u8;
+            }
+            StdFn::StrEqIgnoreCase => {
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x50, 0x52]); // push ptr1, push len1
+                self.emit_expr(&args[1], func, name_to_idx);
+                // rdi=ptr2(rax), rcx=len2(rdx), pop rdx(len1), pop rsi(ptr1)
+                self.emit(&[0x48, 0x89, 0xC7, 0x48, 0x89, 0xD1, 0x5A, 0x5E]);
+                self.emit(&[0x31, 0xC0]); // eax = 0
+                self.emit(&[0x48, 0x39, 0xCA, 0x75, 0x00]); // cmp rdx, rcx; jne end
+                let p_end = self.code.len() - 1;
+                let lp = self.code.len();
+                self.emit(&[0x48, 0x85, 0xC9, 0x74, 0x00]); // test rcx, rcx; jz match_ok
+                let p_ok = self.code.len() - 1;
+                self.emit(&[0x0F, 0xB6, 0x16, 0x0F, 0xB6, 0x07]); // movzx edx, [rsi]; movzx eax, [rdi]
+                self.emit(&[0x44, 0x8D, 0x42, 0xBF, 0x41, 0x83, 0xF8, 0x1A, 0x73, 0x03, 0x83, 0xCA, 0x20]);
+                self.emit(&[0x44, 0x8D, 0x40, 0xBF, 0x41, 0x83, 0xF8, 0x1A, 0x73, 0x03, 0x83, 0xC8, 0x20]);
+                self.emit(&[0x39, 0xC2, 0x75, 0x00]); // cmp edx, eax; jne mismatch
+                let p_mis = self.code.len() - 1;
+                self.emit(&[0x48, 0xFF, 0xC6, 0x48, 0xFF, 0xC7, 0x48, 0xFF, 0xC9]); // inc rsi; inc rdi; dec rcx
+                let back = (lp as isize - (self.code.len() as isize + 2)) as i8;
+                self.emit(&[0xEB, back as u8]);
+                let match_ok_pos = self.code.len();
+                self.emit(&[0xB8, 1, 0, 0, 0, 0xEB, 0x02]); // mov eax, 1; jmp end
+                let mismatch_pos = self.code.len();
+                self.emit(&[0x31, 0xC0]); // xor eax, eax
+                let end_pos = self.code.len();
+                self.code[p_end] = (end_pos - (p_end + 1)) as u8;
+                self.code[p_ok] = (match_ok_pos - (p_ok + 1)) as u8;
+                self.code[p_mis] = (mismatch_pos - (p_mis + 1)) as u8;
+            }
+            StdFn::StrHash64 => {
+                self.emit_expr(&args[0], func, name_to_idx); // rax = ptr, rdx = len
+                self.emit(&[0x48, 0x89, 0xC6, 0x48, 0x89, 0xD1]); // rsi = ptr, rcx = len
+                self.emit(&[0x48, 0xB8]);
+                self.emit(&0xcbf29ce484222325u64.to_le_bytes()); // rax = FNV offset basis
+                self.emit(&[0x49, 0xB8]);
+                self.emit(&0x100000001b3u64.to_le_bytes()); // r8 = FNV prime
+                let lp = self.code.len();
+                self.emit(&[0x48, 0x85, 0xC9, 0x7E, 0x00]); // test rcx, rcx; jle done
+                let p_done = self.code.len() - 1;
+                self.emit(&[0x0F, 0xB6, 0x16, 0x48, 0x31, 0xD0]); // movzx edx, byte [rsi]; xor rax, rdx
+                self.emit(&[0x49, 0x0F, 0xAF, 0xC0]); // imul rax, r8
+                self.emit(&[0x48, 0xFF, 0xC6, 0x48, 0xFF, 0xC9]); // inc rsi; dec rcx
+                let back = (lp as isize - (self.code.len() as isize + 2)) as i8;
+                self.emit(&[0xEB, back as u8]);
+                let done = self.code.len();
+                self.code[p_done] = (done - (p_done + 1)) as u8;
+            }
             _ => {
                 if let Some(first) = args.first() {
                     self.emit_expr(first, func, name_to_idx);
@@ -4981,5 +6882,86 @@ impl CodegenX86_64 {
                 }
             }
         }
+    }
+
+    /// AVX2 + scalar horizontal sum of `r8` elements starting at `rsi` with byte width `elem_size` (`1|2|4|8`)!
+    fn emit_ptr_len_sum_avx2(&mut self, elem_size: u8, signed: bool) {
+        self.emit(&[0x31, 0xC9, 0x31, 0xC0]); // xor ecx, ecx (i = 0); xor eax, eax (sum = 0)
+        if self.cpu.avx2 {
+            if elem_size == 1 && !signed {
+                // 32-byte/iter AVX2 unsigned byte sum via `vpsadbw`!
+                self.emit(&[0xC5, 0xFD, 0xEF, 0xC0]); // vpxor ymm0, ymm0, ymm0
+                self.emit(&[0xC5, 0xED, 0xEF, 0xD2]); // vpxor ymm2, ymm2, ymm2
+                self.emit(&[0x4D, 0x89, 0xC1, 0x49, 0x83, 0xE1, 0xE0]); // mov r9, r8; and r9, -32
+                let vhead = self.code.len();
+                self.emit(&[0x4C, 0x39, 0xC9, 0x0F, 0x8D]); // cmp rcx, r9; jge vdone
+                let jge_vdone = self.code.len();
+                self.emit(&[0, 0, 0, 0]);
+                self.emit(&[0xC5, 0xFE, 0x6F, 0x0C, 0x0E]); // vmovdqu ymm1, [rsi + rcx]
+                self.emit(&[0xC5, 0xF5, 0xF6, 0xCA]); // vpsadbw ymm1, ymm1, ymm2
+                self.emit(&[0xC5, 0xFD, 0xD4, 0xC1]); // vpaddq ymm0, ymm0, ymm1
+                self.emit(&[0x48, 0x83, 0xC1, 0x20]); // add rcx, 32
+                let jmp_v = self.emit_jmp_placeholder();
+                self.patch_rel32(jmp_v, vhead);
+                let vdone = self.code.len();
+                self.patch_rel32(jge_vdone, vdone);
+                self.emit_hsum_ymm0_to_rax();
+            } else if elem_size == 4 {
+                // 4-lane/iter AVX2 `u23`/`u32`/`i32` widening sum (`vpmovzxdq` / `vpmovsxdq` + `vpaddq`)!
+                self.emit(&[0xC5, 0xFD, 0xEF, 0xC0]); // vpxor ymm0, ymm0, ymm0
+                self.emit(&[0x4D, 0x89, 0xC1, 0x49, 0x83, 0xE1, 0xFC]); // mov r9, r8; and r9, -4
+                let vhead = self.code.len();
+                self.emit(&[0x4C, 0x39, 0xC9, 0x0F, 0x8D]); // cmp rcx, r9; jge vdone
+                let jge_vdone = self.code.len();
+                self.emit(&[0, 0, 0, 0]);
+                let widen_op = if signed { 0x25 } else { 0x35 }; // vpmovsxdq vs vpmovzxdq
+                self.emit(&[0xC4, 0xE2, 0x7D, widen_op, 0x0C, 0x8E]); // ymm1, xmmword [rsi + rcx*4]
+                self.emit(&[0xC5, 0xFD, 0xD4, 0xC1]); // vpaddq ymm0, ymm0, ymm1
+                self.emit(&[0x48, 0x83, 0xC1, 0x04]); // add rcx, 4
+                let jmp_v = self.emit_jmp_placeholder();
+                self.patch_rel32(jmp_v, vhead);
+                let vdone = self.code.len();
+                self.patch_rel32(jge_vdone, vdone);
+                self.emit_hsum_ymm0_to_rax();
+            } else if elem_size == 8 {
+                // 4-lane/iter AVX2 64-bit sum (`vmovdqu` + `vpaddq`)!
+                self.emit(&[0xC5, 0xFD, 0xEF, 0xC0]); // vpxor ymm0, ymm0, ymm0
+                self.emit(&[0x4D, 0x89, 0xC1, 0x49, 0x83, 0xE1, 0xFC]); // mov r9, r8; and r9, -4
+                let vhead = self.code.len();
+                self.emit(&[0x4C, 0x39, 0xC9, 0x0F, 0x8D]); // cmp rcx, r9; jge vdone
+                let jge_vdone = self.code.len();
+                self.emit(&[0, 0, 0, 0]);
+                self.emit(&[0xC5, 0xFE, 0x6F, 0x0C, 0xCE]); // vmovdqu ymm1, [rsi + rcx*8]
+                self.emit(&[0xC5, 0xFD, 0xD4, 0xC1]); // vpaddq ymm0, ymm0, ymm1
+                self.emit(&[0x48, 0x83, 0xC1, 0x04]); // add rcx, 4
+                let jmp_v = self.emit_jmp_placeholder();
+                self.patch_rel32(jmp_v, vhead);
+                let vdone = self.code.len();
+                self.patch_rel32(jge_vdone, vdone);
+                self.emit_hsum_ymm0_to_rax();
+            }
+        }
+        // Scalar tail `while rcx < r8` (`rax` holds accumulated sum)
+        let shead = self.code.len();
+        self.emit(&[0x4C, 0x39, 0xC1, 0x0F, 0x8D]); // cmp rcx, r8; jge sdone
+        let jge_sdone = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.emit(&[0x48, 0x89, 0xC2]); // mov rdx, rax (save running sum)
+        self.emit_load_rax_rsi_rcx_typed(elem_size, signed, false);
+        self.emit(&[0x48, 0x01, 0xD0]); // add rax, rdx
+        self.emit(&[0x48, 0xFF, 0xC1]); // inc rcx
+        let jmp_s = self.emit_jmp_placeholder();
+        self.patch_rel32(jmp_s, shead);
+        let sdone = self.code.len();
+        self.patch_rel32(jge_sdone, sdone);
+    }
+
+    fn emit_hsum_ymm0_to_rax(&mut self) {
+        self.emit(&[0xC4, 0xE3, 0x7D, 0x39, 0xC1, 0x01]); // vextracti128 xmm1, ymm0, 1
+        self.emit(&[0xC5, 0xF9, 0xD4, 0xC1]); // vpaddq xmm0, xmm0, xmm1
+        self.emit(&[0xC5, 0xF9, 0x70, 0xC8, 0x4E]); // vpshufd xmm1, xmm0, 0x4E (swap 64-bit halves!)
+        self.emit(&[0xC5, 0xF9, 0xD4, 0xC1]); // vpaddq xmm0, xmm0, xmm1
+        self.emit(&[0xC4, 0xE1, 0xF9, 0x7E, 0xC0]); // vmovq rax, xmm0
+        self.emit(&[0xC5, 0xF8, 0x77]); // vzeroupper
     }
 }
