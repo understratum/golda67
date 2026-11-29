@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{BinOp, Interval, SirExpr, SirFunc, SirStmt, TargetOs, Type, UnaryOp};
+use crate::ast::{
+    BinOp, Interval, SirCfgTerm, SirExpr, SirFunc, SirStmt, TargetOs, Type, UnaryOp,
+};
 use crate::diag::Diagnostic;
 use crate::regalloc::allocate_registers_and_frame;
 use crate::span::Span;
@@ -1173,6 +1175,20 @@ fn check_irq_stmts(
                     check_irq_expr(a, fn_name, span, irq_safe_fns, callees_out)?;
                 }
             }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for b in blocks {
+                    check_irq_stmts(&b.stmts, fn_name, span, irq_safe_fns, callees_out)?;
+                    match &b.term {
+                        SirCfgTerm::Branch { cond, .. } => {
+                            check_irq_expr(cond, fn_name, span, irq_safe_fns, callees_out)?;
+                        }
+                        SirCfgTerm::Return(Some(e)) => {
+                            check_irq_expr(e, fn_name, span, irq_safe_fns, callees_out)?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             SirStmt::SimdVecLoop { .. }
             | SirStmt::Return(None)
             | SirStmt::Break
@@ -1306,6 +1322,20 @@ pub fn collect_all_callees_stmts(stmts: &[SirStmt], self_name: &str, out: &mut V
                 }
                 for a in args {
                     collect_all_callees_expr(a, self_name, out);
+                }
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for b in blocks {
+                    collect_all_callees_stmts(&b.stmts, self_name, out);
+                    match &b.term {
+                        SirCfgTerm::Branch { cond, .. } => {
+                            collect_all_callees_expr(cond, self_name, out);
+                        }
+                        SirCfgTerm::Return(Some(e)) => {
+                            collect_all_callees_expr(e, self_name, out);
+                        }
+                        _ => {}
+                    }
                 }
             }
             _ => {}

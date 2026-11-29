@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
-use crate::ast::{BinOp, CompiledProgram, SirExpr, SirFunc, SirStmt, UnaryOp, VecLoopKind};
+use crate::ast::{
+    BinOp, CompiledProgram, SirCfgTerm, SirExpr, SirFunc, SirStmt, UnaryOp, VecLoopKind,
+};
 use crate::elf64::build_elf64_for_machine;
 use crate::stdlib::StdFn;
 
@@ -356,6 +358,87 @@ impl<'a> Riscv64Emitter<'a> {
                     let end_pos = self.code.len();
                     let j = Self::enc_j((end_pos as i32) - (j_end as i32), 0, 0b1101111);
                     self.code[j_end..j_end + 4].copy_from_slice(&j.to_le_bytes());
+                }
+            }
+            SirStmt::CfgGraph { entry, blocks } => {
+                if blocks.is_empty() {
+                    return;
+                }
+                let n = blocks.len();
+                let mut bb_offs = vec![0usize; n];
+                let mut patches: Vec<(usize, usize, Option<u32>)> = Vec::new();
+                let mut exit_patches: Vec<usize> = Vec::new();
+
+                if *entry != 0 && *entry < n {
+                    let p = self.code.len();
+                    self.emit32(Self::enc_j(0, 0, 0b1101111));
+                    patches.push((p, *entry, None));
+                }
+                for (idx, b) in blocks.iter().enumerate() {
+                    bb_offs[idx] = self.code.len();
+                    for s in &b.stmts {
+                        self.emit_stmt(s, tail_hdr);
+                    }
+                    match &b.term {
+                        SirCfgTerm::Jump(dst) => {
+                            if *dst != idx + 1 {
+                                let p = self.code.len();
+                                self.emit32(Self::enc_j(0, 0, 0b1101111));
+                                patches.push((p, *dst, None));
+                            }
+                        }
+                        SirCfgTerm::Branch {
+                            cond,
+                            then_bb,
+                            else_bb,
+                        } => {
+                            self.emit_expr(cond);
+                            if *else_bb == idx + 1 {
+                                let p = self.code.len();
+                                self.emit32(Self::enc_b(0, 0, 10, 0b001, 0b1100011)); // `BNE a0, x0`
+                                patches.push((p, *then_bb, Some(0b001)));
+                            } else {
+                                let p_else = self.code.len();
+                                self.emit32(Self::enc_b(0, 0, 10, 0b000, 0b1100011)); // `BEQ a0, x0`
+                                patches.push((p_else, *else_bb, Some(0b000)));
+                                if *then_bb != idx + 1 {
+                                    let p_then = self.code.len();
+                                    self.emit32(Self::enc_j(0, 0, 0b1101111));
+                                    patches.push((p_then, *then_bb, None));
+                                }
+                            }
+                        }
+                        SirCfgTerm::Return(Some(e)) => {
+                            self.emit_expr(e);
+                            self.emit_epilogue();
+                        }
+                        SirCfgTerm::Return(None) => {
+                            self.emit_li(10, 0);
+                            self.emit_epilogue();
+                        }
+                        SirCfgTerm::ExitCfg => {
+                            if idx + 1 != n {
+                                let p = self.code.len();
+                                self.emit32(Self::enc_j(0, 0, 0b1101111));
+                                exit_patches.push(p);
+                            }
+                        }
+                    }
+                }
+                let exit_pos = self.code.len();
+                for (p_off, dst_bb, f3_opt) in patches {
+                    let tgt = bb_offs.get(dst_bb).copied().unwrap_or(exit_pos);
+                    let rel = (tgt as i32) - (p_off as i32);
+                    let insn = match f3_opt {
+                        None => Self::enc_j(rel, 0, 0b1101111),
+                        Some(f3) => Self::enc_b(rel, 0, 10, f3, 0b1100011),
+                    };
+                    self.code[p_off..p_off + 4].copy_from_slice(&insn.to_le_bytes());
+                }
+                for p_off in exit_patches {
+                    let rel = (exit_pos as i32) - (p_off as i32);
+                    let insn = Self::enc_j(rel, 0, 0b1101111);
+                    self.code[p_off..p_off + 4].copy_from_slice(&insn.to_le_bytes());
                 }
             }
             _ => {}

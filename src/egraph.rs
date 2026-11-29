@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
-use crate::ast::{BinOp, Interval, SirExpr, SirFunc, SirStmt, SuperoptReport, UnaryOp};
+use crate::ast::{
+    BinOp, Interval, SirCfgTerm, SirExpr, SirFunc, SirStmt, SuperoptReport, UnaryOp,
+};
 use crate::cpu::CpuFeatures;
 
 /// Cranelift-inspired Equality Saturation E-Graph Mid-End (`src/egraph.rs`).
@@ -874,6 +876,16 @@ pub fn saturate_function_egraph(
                         opt_stmts(cb, cpu, report);
                     }
                     opt_stmts(default_body, cpu, report);
+                }
+                SirStmt::CfgGraph { blocks, .. } => {
+                    for b in blocks {
+                        opt_stmts(&mut b.stmts, cpu, report);
+                        match &mut b.term {
+                            SirCfgTerm::Branch { cond, .. } => opt_expr(cond, cpu, report),
+                            SirCfgTerm::Return(Some(v)) => opt_expr(v, cpu, report),
+                            _ => {}
+                        }
+                    }
                 }
                 _ => {}
             }

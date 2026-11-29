@@ -61,6 +61,19 @@ pub fn optimize_program_with_tier(
         None
     };
 
+    // Phase A.0 (`O2`/`O3`): Pre-Supercompile Straight-Line Array-SROA + Scalar Collapse.
+    // Collapses loop-free Futamura-specialized stack/register VMs (`regs[0..K]`, `stack[0..K]`)
+    // into pure 1-statement `Return(expr)` bodies BEFORE `supercompile` and `whole_prog` inline
+    // them into outer loops — enabling `vectorizer` to emit 256-bit `AVX2` SIMD!
+    if matches!(tier, OptTier::O2 | OptTier::O3) && prog.funcs.len() >= 2 {
+        let structs_snap = prog.structs.clone();
+        for f in &mut prog.funcs {
+            if f.name != "main" && is_loop_free_straightline(&f.body) {
+                crate::sroa_escape::run_escape_and_sroa(f, &structs_snap, &mut total_report);
+            }
+        }
+    }
+
     // Phase A (`O2`/`O3`): Turchin Supercompilation (Driving, Futamura, Deforestation, KMP, Homeomorphic Whistle)
     if matches!(tier, OptTier::O2 | OptTier::O3) {
         let mut completed: Vec<SirFunc> = Vec::with_capacity(prog.funcs.len());
@@ -201,6 +214,12 @@ fn optimize_single_function_cached(
     //    (surviving E-Graph/STOKE extraction) + reassociate `(acc + a) + b -> acc + (a + b)`!
     crate::ssa_opt::finalize_scalar_codegen_prep(&mut func);
 
+    // 11. Post-Mid-End Direct CFG Promotion (`O2`/`O3`): lowers `while + switch(pc)` state machines
+    //    into zero-`pc`, zero-`switch` `SirStmt::CfgGraph` basic blocks right before `regalloc`!
+    if matches!(tier, OptTier::O2 | OptTier::O3) {
+        crate::futamura::promote_switch_loops_to_direct_cfg(&mut func, &mut rep);
+    }
+
     if let Ok(mut guard) = INCREMENTAL_FUNC_CACHE.lock() {
         let map = guard.get_or_insert_with(HashMap::new);
         if map.len() < 2048 {
@@ -253,10 +272,28 @@ pub fn merge_report(dst: &mut SuperoptReport, src: SuperoptReport) {
     dst.stoke_synthesized_blocks += src.stoke_synthesized_blocks;
     dst.alive2_validated_rewrites += src.alive2_validated_rewrites;
     dst.incremental_cache_hits += src.incremental_cache_hits;
+    dst.futamura_1st_specializations += src.futamura_1st_specializations;
+    dst.futamura_2nd_compilers += src.futamura_2nd_compilers;
+    dst.futamura_3rd_cogens += src.futamura_3rd_cogens;
+    dst.futamura_direct_cfg_states += src.futamura_direct_cfg_states;
+    dst.sroa_scalarized_arrays += src.sroa_scalarized_arrays;
     dst.estimated_cycles_saved += src.estimated_cycles_saved;
     for n in src.notes {
         if !dst.notes.contains(&n) {
             dst.notes.push(n);
         }
     }
+}
+
+fn is_loop_free_straightline(stmts: &[ crate::ast::SirStmt ]) -> bool {
+    stmts.iter().all(|st| {
+        matches!(
+            st,
+            crate::ast::SirStmt::Let { .. }
+                | crate::ast::SirStmt::Assign { .. }
+                | crate::ast::SirStmt::IndexAssign { .. }
+                | crate::ast::SirStmt::FieldAssign { .. }
+                | crate::ast::SirStmt::Return(_)
+        )
+    })
 }

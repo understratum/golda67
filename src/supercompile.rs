@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
 use crate::ast::{
-    BinOp, Interval, LocalSlot, SirExpr, SirFunc, SirStmt, SuperoptReport, Type, UnaryOp,
+    BinOp, Interval, LocalSlot, SirCfgBlock, SirCfgTerm, SirExpr, SirFunc, SirStmt, SuperoptReport,
+    Type, UnaryOp,
 };
 use crate::span::Span;
 use crate::stdlib::StdFn;
@@ -2914,6 +2915,14 @@ fn stmts_contain_any_return(stmts: &[SirStmt]) -> bool {
                     return true;
                 }
             }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for b in blocks {
+                    if matches!(b.term, SirCfgTerm::Return(_)) || stmts_contain_any_return(&b.stmts)
+                    {
+                        return true;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -2949,6 +2958,14 @@ fn stmts_have_any_break_continue_return(stmts: &[SirStmt]) -> bool {
             SirStmt::While { body, .. } | SirStmt::ForRange { body, .. } => {
                 if stmts_contain_any_return(body) {
                     return true;
+                }
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for b in blocks {
+                    if matches!(b.term, SirCfgTerm::Return(_)) || stmts_contain_any_return(&b.stmts)
+                    {
+                        return true;
+                    }
                 }
             }
             _ => {}
@@ -3479,6 +3496,31 @@ fn remap_stmts(stmts: &[SirStmt], map: &HashMap<usize, usize>) -> Vec<SirStmt> {
             },
             SirStmt::TailCallSelf { args } => SirStmt::TailCallSelf {
                 args: args.iter().map(|a| remap_expr(a, map)).collect(),
+            },
+            SirStmt::CfgGraph { entry, blocks } => SirStmt::CfgGraph {
+                entry: *entry,
+                blocks: blocks
+                    .iter()
+                    .map(|b| SirCfgBlock {
+                        id: b.id,
+                        stmts: remap_stmts(&b.stmts, map),
+                        term: match &b.term {
+                            SirCfgTerm::Branch {
+                                cond,
+                                then_bb,
+                                else_bb,
+                            } => SirCfgTerm::Branch {
+                                cond: remap_expr(cond, map),
+                                then_bb: *then_bb,
+                                else_bb: *else_bb,
+                            },
+                            SirCfgTerm::Return(Some(e)) => {
+                                SirCfgTerm::Return(Some(remap_expr(e, map)))
+                            }
+                            other => other.clone(),
+                        },
+                    })
+                    .collect(),
             },
             SirStmt::Return(opt) => SirStmt::Return(opt.as_ref().map(|e| remap_expr(e, map))),
             SirStmt::Break => SirStmt::Break,

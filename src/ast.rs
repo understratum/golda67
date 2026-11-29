@@ -853,9 +853,34 @@ pub enum SirStmt {
     TailCallSelf {
         args: Vec<SirExpr>,
     },
+    /// Zero-dispatch native basic-block state machine produced by Polyvariant Futamura Projection:
+    /// transitions compile directly to machine `jmp rel32` / `jcc rel32` + fallthrough (0 `pc`, 0 `switch`!)
+    CfgGraph {
+        entry: usize,
+        blocks: Vec<SirCfgBlock>,
+    },
     Return(Option<SirExpr>),
     Break,
     Continue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SirCfgBlock {
+    pub id: usize,
+    pub stmts: Vec<SirStmt>,
+    pub term: SirCfgTerm,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SirCfgTerm {
+    Jump(usize),
+    Branch {
+        cond: SirExpr,
+        then_bb: usize,
+        else_bb: usize,
+    },
+    Return(Option<SirExpr>),
+    ExitCfg,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -921,6 +946,12 @@ pub struct SuperoptReport {
     pub stoke_synthesized_blocks: usize,
     pub alive2_validated_rewrites: usize,
     pub incremental_cache_hits: usize,
+    // v0.7.0 Complete Futamura Projection Engine (1st + 2nd + 3rd Projections + Direct LIR CFG):
+    pub futamura_1st_specializations: usize,
+    pub futamura_2nd_compilers: usize,
+    pub futamura_3rd_cogens: usize,
+    pub futamura_direct_cfg_states: usize,
+    pub sroa_scalarized_arrays: usize,
     pub estimated_cycles_saved: u64,
     pub notes: Vec<String>,
 }

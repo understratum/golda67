@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{CompiledProgram, LocalSlot, SirExpr, SirFunc, SirStmt, SuperoptReport};
+use crate::ast::{
+    CompiledProgram, LocalSlot, SirCfgBlock, SirCfgTerm, SirExpr, SirFunc, SirStmt, SuperoptReport,
+};
 
 /// Whole-Program Optimizer (`src/whole_prog.rs`, Items #3 & #14):
 /// 1. **Whole-Program Reachability & Dead Function Elimination**: prunes unreachable functions from `main`.
@@ -437,6 +439,68 @@ fn inline_in_stmts(
                         func_param_slots,
                         count,
                     ),
+                });
+            }
+            SirStmt::CfgGraph { entry, blocks } => {
+                let mut new_blocks = Vec::with_capacity(blocks.len());
+                for b in blocks {
+                    let mut pre_term = Vec::new();
+                    let new_term = match b.term {
+                        SirCfgTerm::Branch {
+                            cond,
+                            then_bb,
+                            else_bb,
+                        } => {
+                            let nc = inline_in_expr(
+                                cond,
+                                caller_name,
+                                caller_locals,
+                                expr_callees,
+                                block_callees,
+                                func_param_slots,
+                                &mut pre_term,
+                                count,
+                            );
+                            SirCfgTerm::Branch {
+                                cond: nc,
+                                then_bb,
+                                else_bb,
+                            }
+                        }
+                        SirCfgTerm::Return(Some(e)) => {
+                            let ne = inline_in_expr(
+                                e,
+                                caller_name,
+                                caller_locals,
+                                expr_callees,
+                                block_callees,
+                                func_param_slots,
+                                &mut pre_term,
+                                count,
+                            );
+                            SirCfgTerm::Return(Some(ne))
+                        }
+                        other_t => other_t,
+                    };
+                    let mut new_stmts = inline_in_stmts(
+                        b.stmts,
+                        caller_name,
+                        caller_locals,
+                        expr_callees,
+                        block_callees,
+                        func_param_slots,
+                        count,
+                    );
+                    new_stmts.append(&mut pre_term);
+                    new_blocks.push(SirCfgBlock {
+                        id: b.id,
+                        stmts: new_stmts,
+                        term: new_term,
+                    });
+                }
+                out.push(SirStmt::CfgGraph {
+                    entry,
+                    blocks: new_blocks,
                 });
             }
             other => out.push(other),
@@ -997,6 +1061,16 @@ fn collect_callees_stmts(stmts: &[SirStmt], out: &mut HashSet<String>) {
                     collect_callees_expr(a, out);
                 }
             }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for b in blocks {
+                    collect_callees_stmts(&b.stmts, out);
+                    match &b.term {
+                        SirCfgTerm::Branch { cond, .. } => collect_callees_expr(cond, out),
+                        SirCfgTerm::Return(Some(e)) => collect_callees_expr(e, out),
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1060,6 +1134,16 @@ fn rewrite_call_targets(stmts: &mut [SirStmt], redirect: &HashMap<String, String
             SirStmt::While { cond, body } => {
                 rw_e(cond, redirect);
                 rewrite_call_targets(body, redirect);
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for b in blocks {
+                    rewrite_call_targets(&mut b.stmts, redirect);
+                    match &mut b.term {
+                        SirCfgTerm::Branch { cond, .. } => rw_e(cond, redirect),
+                        SirCfgTerm::Return(Some(e)) => rw_e(e, redirect),
+                        _ => {}
+                    }
+                }
             }
             _ => {}
         }

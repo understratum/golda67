@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
-use crate::ast::{BinOp, CompiledProgram, SirExpr, SirFunc, SirStmt, UnaryOp, VecLoopKind};
+use crate::ast::{
+    BinOp, CompiledProgram, SirCfgTerm, SirExpr, SirFunc, SirStmt, UnaryOp, VecLoopKind,
+};
 use crate::stdlib::StdFn;
 
 /// Compiler Trust & Verification Infrastructure (`src/trust.rs`, Item #26):
@@ -97,6 +99,9 @@ fn eval_func(
 ) -> i64 {
     std::thread_local! {
         static CALL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    if CALL_DEPTH.with(|d| d.get()) == 0 {
+        clear_interp_slice_heap();
     }
     let cur_depth = CALL_DEPTH.with(|d| {
         let v = d.get();
@@ -367,6 +372,42 @@ fn eval_stmts(
                     other => return other,
                 }
             },
+            SirStmt::CfgGraph { entry, blocks } => {
+                if !blocks.is_empty() {
+                    let mut cur_bb = *entry;
+                    loop {
+                        if *steps == 0 {
+                            return Flow::Return(0);
+                        }
+                        *steps -= 1;
+                        let Some(b) = blocks.get(cur_bb) else {
+                            break;
+                        };
+                        match eval_stmts(&b.stmts, slots, func_map, strings, stdout, steps) {
+                            Flow::Next => {}
+                            Flow::Break => break,
+                            other => return other,
+                        }
+                        match &b.term {
+                            SirCfgTerm::Jump(dst) => cur_bb = *dst,
+                            SirCfgTerm::Branch {
+                                cond,
+                                then_bb,
+                                else_bb,
+                            } => {
+                                let c = eval_expr(cond, slots, func_map, strings, stdout, steps);
+                                cur_bb = if c != 0 { *then_bb } else { *else_bb };
+                            }
+                            SirCfgTerm::Return(Some(e)) => {
+                                let v = eval_expr(e, slots, func_map, strings, stdout, steps);
+                                return Flow::Return(v);
+                            }
+                            SirCfgTerm::Return(None) => return Flow::Return(0),
+                            SirCfgTerm::ExitCfg => break,
+                        }
+                    }
+                }
+            }
         }
     }
     Flow::Next
@@ -625,21 +666,52 @@ fn eval_expr(
         }
         SirExpr::Call { func_name, args } => {
             let mut arg_vals = Vec::with_capacity(args.len());
+            let mut sync_backs: Vec<(usize, usize)> = Vec::new();
             for a in args {
-                arg_vals.push(eval_expr(a, slots, func_map, strings, stdout, steps));
+                let v = eval_expr(a, slots, func_map, strings, stdout, steps);
+                if let SirExpr::StdCall {
+                    func: StdFn::SliceFromArray,
+                    args: sargs,
+                } = a
+                {
+                    if let Some(SirExpr::Var(arr_slot)) = sargs.first() {
+                        if v >= SLICE_HANDLE_BASE {
+                            sync_backs.push((*arr_slot, (v - SLICE_HANDLE_BASE) as usize));
+                        }
+                    }
+                }
+                arg_vals.push(v);
             }
-            if let Some(callee) = func_map.get(func_name.as_str()) {
+            let ret = if let Some(callee) = func_map.get(func_name.as_str()) {
                 eval_func(callee, &arg_vals, func_map, strings, stdout, steps)
             } else {
                 0
+            };
+            for (arr_slot, hid) in sync_backs {
+                if let Some(updated) = read_interp_slice_heap(hid) {
+                    slots[arr_slot] = InterpVal::Array(updated);
+                }
             }
+            ret
         }
         SirExpr::StdCall { func, args } => {
-            // Array-receiving stdlib functions inspect `slots[arr_slot]` directly!
-            if let Some(SirExpr::Var(arr_slot)) = args.first() {
-                if matches!(func, StdFn::SliceFromArray) {
+            if matches!(func, StdFn::SliceFromArray) {
+                if let Some(SirExpr::ArrayLit { elems, .. }) = args.first() {
+                    let mut vals = Vec::with_capacity(elems.len());
+                    for el in elems {
+                        vals.push(eval_expr(el, slots, func_map, strings, stdout, steps));
+                    }
+                    return alloc_interp_slice_heap(vals);
+                }
+                if let Some(SirExpr::Var(arr_slot)) = args.first() {
+                    if let Some(InterpVal::Array(arr)) = slots.get(*arr_slot) {
+                        return alloc_interp_slice_heap(arr.clone());
+                    }
                     return *arr_slot as i64;
                 }
+            }
+            // Array-receiving stdlib functions inspect `slots[arr_slot]` directly!
+            if let Some(SirExpr::Var(arr_slot)) = args.first() {
                 if let InterpVal::Array(arr) = &slots[*arr_slot] {
                     let elems = arr.clone();
                     match func {
@@ -675,14 +747,20 @@ fn eval_expr(
             }
             match func {
                 StdFn::SliceLen => {
+                    if av[0] >= SLICE_HANDLE_BASE {
+                        return len_interp_slice_heap((av[0] - SLICE_HANDLE_BASE) as usize) as i64;
+                    }
                     if let Some(InterpVal::Array(arr)) = slots.get(av[0] as usize) {
                         return arr.len() as i64;
                     }
                     return 0;
                 }
                 StdFn::SliceGet { .. } => {
+                    let idx = av.get(1).copied().unwrap_or(0);
+                    if av[0] >= SLICE_HANDLE_BASE {
+                        return get_interp_slice_heap((av[0] - SLICE_HANDLE_BASE) as usize, idx);
+                    }
                     if let Some(InterpVal::Array(arr)) = slots.get(av[0] as usize) {
-                        let idx = av.get(1).copied().unwrap_or(0);
                         if idx >= 0 && (idx as usize) < arr.len() {
                             return arr[idx as usize];
                         }
@@ -693,6 +771,10 @@ fn eval_expr(
                     let target = av.first().copied().unwrap_or(-1);
                     let idx = av.get(1).copied().unwrap_or(-1);
                     let val = av.get(2).copied().unwrap_or(0);
+                    if target >= SLICE_HANDLE_BASE {
+                        set_interp_slice_heap((target - SLICE_HANDLE_BASE) as usize, idx, val);
+                        return 0;
+                    }
                     if target >= 0 {
                         if let Some(InterpVal::Array(ref mut arr)) = slots.get_mut(target as usize)
                         {
@@ -704,6 +786,14 @@ fn eval_expr(
                     return 0;
                 }
                 StdFn::SliceSum { .. } => {
+                    if av[0] >= SLICE_HANDLE_BASE {
+                        if let Some(arr) =
+                            read_interp_slice_heap((av[0] - SLICE_HANDLE_BASE) as usize)
+                        {
+                            return arr.iter().fold(0i64, |a, &x| a.wrapping_add(x));
+                        }
+                        return 0;
+                    }
                     if let Some(InterpVal::Array(arr)) = slots.get(av[0] as usize) {
                         return arr.iter().fold(0i64, |a, &x| a.wrapping_add(x));
                     }
@@ -1081,4 +1171,57 @@ fn main() -> int {{
     }
 
     Ok(num_programs)
+}
+
+const SLICE_HANDLE_BASE: i64 = 0x4000_0000;
+
+std::thread_local! {
+    static INTERP_SLICE_HEAP: std::cell::RefCell<Vec<Vec<i64>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn clear_interp_slice_heap() {
+    INTERP_SLICE_HEAP.with(|h| h.borrow_mut().clear());
+}
+
+fn alloc_interp_slice_heap(vals: Vec<i64>) -> i64 {
+    INTERP_SLICE_HEAP.with(|h| {
+        let mut heap = h.borrow_mut();
+        let id = heap.len();
+        heap.push(vals);
+        SLICE_HANDLE_BASE + id as i64
+    })
+}
+
+fn len_interp_slice_heap(id: usize) -> usize {
+    INTERP_SLICE_HEAP.with(|h| h.borrow().get(id).map(|v| v.len()).unwrap_or(0))
+}
+
+fn get_interp_slice_heap(id: usize, idx: i64) -> i64 {
+    if idx < 0 {
+        return 0;
+    }
+    INTERP_SLICE_HEAP.with(|h| {
+        h.borrow()
+            .get(id)
+            .and_then(|v| v.get(idx as usize).copied())
+            .unwrap_or(0)
+    })
+}
+
+fn set_interp_slice_heap(id: usize, idx: i64, val: i64) {
+    if idx < 0 {
+        return;
+    }
+    INTERP_SLICE_HEAP.with(|h| {
+        if let Some(v) = h.borrow_mut().get_mut(id) {
+            if (idx as usize) < v.len() {
+                v[idx as usize] = val;
+            }
+        }
+    });
+}
+
+fn read_interp_slice_heap(id: usize) -> Option<Vec<i64>> {
+    INTERP_SLICE_HEAP.with(|h| h.borrow().get(id).cloned())
 }

@@ -12,7 +12,7 @@
 //! 3. **Zero-Dependency `x86_64` Disassembler (`disassemble_x86_64_slice`)**: decodes real emitted
 //!    machine code bytes per symbol for `golda disasm` inspection.
 
-use crate::ast::{BinOp, SirExpr, SirStmt};
+use crate::ast::{BinOp, SirCfgTerm, SirExpr, SirStmt};
 use crate::superopt::magic_signed_i64;
 
 /// Collects distinct 64-bit immediates (`!i32::try_from(v).is_ok()`) used inside `stmts`
@@ -89,6 +89,18 @@ fn scan_stmt_imm64(st: &SirStmt, counts: &mut Vec<(i64, usize)>) {
             }
             for s in default_body {
                 scan_stmt_imm64(s, counts);
+            }
+        }
+        SirStmt::CfgGraph { blocks, .. } => {
+            for b in blocks {
+                for s in &b.stmts {
+                    scan_stmt_imm64(s, counts);
+                }
+                match &b.term {
+                    SirCfgTerm::Branch { cond, .. } => scan_expr_imm64(cond, counts),
+                    SirCfgTerm::Return(Some(e)) => scan_expr_imm64(e, counts),
+                    _ => {}
+                }
             }
         }
         _ => {}

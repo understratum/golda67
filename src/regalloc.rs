@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{SirExpr, SirFunc, SirStmt, TargetOs, Type};
+use crate::ast::{SirCfgTerm, SirExpr, SirFunc, SirStmt, TargetOs, Type};
 
 /// Physical callee-saved registers available for Poletto–Sarkar register allocation on x86_64:
 /// `R12` (12), `R13` (13), `R14` (14), `R15` (15), `RBX` (3)
@@ -112,10 +112,24 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
     scalar_intervals.sort_by_key(|iv| (iv.start, std::cmp::Reverse(iv.hotness_score)));
     float_intervals.sort_by_key(|iv| (iv.start, std::cmp::Reverse(iv.hotness_score)));
 
-    let allow_leaf_rsi_rdi =
-        plan.is_pure_leaf && func.params.len() <= 2 && !stmts_clobber_rsi_rdi(&func.body);
+    let has_fat_or_agg_param = func.params.iter().any(|(_, ty, ps)| {
+        func.locals[*ps].qword_count > 1
+            || matches!(
+                ty,
+                Type::Str | Type::Slice { .. } | Type::Array(_, _) | Type::Struct(_)
+            )
+    });
+    let total_param_qwords: usize = func
+        .params
+        .iter()
+        .map(|(_, _, ps)| func.locals[*ps].qword_count)
+        .sum();
+    let allow_leaf_rsi_rdi = plan.is_pure_leaf
+        && !has_fat_or_agg_param
+        && func.params.len() <= 2
+        && !stmts_clobber_rsi_rdi(&func.body);
     let allow_leaf_r8_r9 =
-        allow_leaf_rsi_rdi && !stmts_clobber_r8_r9(&func.body);
+        plan.is_pure_leaf && total_param_qwords <= 2 && !stmts_clobber_r8_r9(&func.body);
 
     let is_caller_saved_leaf_reg = |r: u8| -> bool {
         matches!(r, 8 | 9) || (matches!(target, TargetOs::LinuxX86_64) && matches!(r, 6 | 7))
@@ -124,13 +138,16 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
     let mut active: Vec<(LiveInterval, u8)> = Vec::new();
     let mut free_regs: Vec<u8> = if contains_par_reduce(&func.body) {
         PHYS_REGS_X64.to_vec()
-    } else if allow_leaf_r8_r9 {
+    } else if allow_leaf_r8_r9 && allow_leaf_rsi_rdi {
         if matches!(target, TargetOs::LinuxX86_64) {
             // Prefer zero-cost caller-saved `r8, r9, rdi, rsi` FIRST in SysV pure leaves!
             vec![8, 9, 7, 6, 12, 13, 14, 15, 3]
         } else {
             vec![8, 9, 12, 13, 14, 15, 3, 6, 7]
         }
+    } else if allow_leaf_r8_r9 {
+        // Pure leaf with fat `(rdi, rsi)` param: allocate zero-save `r8, r9` while keeping `(rdi, rsi)` live!
+        vec![8, 9, 12, 13, 14, 15, 3]
     } else if allow_leaf_rsi_rdi {
         if matches!(target, TargetOs::LinuxX86_64) {
             vec![7, 6, 12, 13, 14, 15, 3]
@@ -311,6 +328,19 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
         } else if slot_idx >= func.params.len() && !stmts_touch_slot(&func.body, slot_idx) {
             // Unreferenced temporary aggregate/array/slice slot (e.g. redirected `ArrayRepeat` / `ArrayLit`): zero stack space!
             continue;
+        } else if matches!(target, TargetOs::LinuxX86_64)
+            && plan.is_pure_leaf
+            && !allow_leaf_rsi_rdi
+            && !plan.reg_of_slot.values().any(|&r| matches!(r, 6 | 7))
+            && !stmts_clobber_rsi_rdi(&func.body)
+            && func
+                .params
+                .first()
+                .is_some_and(|(_, ty, ps)| *ps == slot_idx && matches!(ty, Type::Str))
+            && !stmts_write_slot_regalloc(&func.body, slot_idx)
+        {
+            // Immutable SysV pure-leaf `str` param 0 stays pinned in `(rdi, rsi)` with zero stack space!
+            continue;
         }
         // Multi-qword arrays/structs or un-ranged slots: align large arrays (`>= 4` qwords = 32B) to 16B
         // to avoid split-cacheline / 4K-aliasing penalties (Item #21)!
@@ -333,7 +363,7 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
     {
         plan.uses_sysv_red_zone = true;
         plan.frame_bytes = 0;
-        if aligned_bytes == 0 {
+        if aligned_bytes == 0 && !contains_tail_call(&func.body) {
             plan.shrink_wrapped_prologue = true;
         }
     } else {
@@ -341,6 +371,41 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
     }
 
     plan
+}
+
+fn stmts_write_slot_regalloc(stmts: &[SirStmt], target: usize) -> bool {
+    stmts.iter().any(|s| match s {
+        SirStmt::Let { slot, .. } | SirStmt::Assign { slot, .. } => *slot == target,
+        SirStmt::IndexAssign { base_slot, .. } | SirStmt::FieldAssign { base_slot, .. } => {
+            *base_slot == target
+        }
+        SirStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            stmts_write_slot_regalloc(then_body, target)
+                || stmts_write_slot_regalloc(else_body, target)
+        }
+        SirStmt::While { body, .. } => stmts_write_slot_regalloc(body, target),
+        SirStmt::ForRange {
+            iter_slot, body, ..
+        } => *iter_slot == target || stmts_write_slot_regalloc(body, target),
+        SirStmt::Switch {
+            cases,
+            default_body,
+            ..
+        } => {
+            cases
+                .iter()
+                .any(|(_, b)| stmts_write_slot_regalloc(b, target))
+                || stmts_write_slot_regalloc(default_body, target)
+        }
+        SirStmt::CfgGraph { blocks, .. } => blocks
+            .iter()
+            .any(|b| stmts_write_slot_regalloc(&b.stmts, target)),
+        _ => false,
+    })
 }
 
 fn touch_slot(
@@ -463,8 +528,17 @@ fn scan_liveness_expr(
                 scan_liveness_expr(a, weight, pos, intervals, has_calls);
             }
         }
-        SirExpr::StdCall { args, .. } => {
-            *has_calls = true;
+        SirExpr::StdCall { func: sfn, args } => {
+            let inline_pure = matches!(
+                sfn,
+                crate::stdlib::StdFn::StrLen
+                    | crate::stdlib::StdFn::SliceLen
+                    | crate::stdlib::StdFn::BlackBox
+            ) || (matches!(sfn, crate::stdlib::StdFn::StrByteAt)
+                && matches!(args.first(), Some(SirExpr::Var(_))));
+            if !inline_pure {
+                *has_calls = true;
+            }
             for a in args {
                 scan_liveness_expr(a, weight, pos, intervals, has_calls);
             }
@@ -622,6 +696,55 @@ fn scan_liveness_stmts(
                     scan_liveness_expr(a, weight * 8, pos, intervals, has_calls);
                 }
             }
+            SirStmt::CfgGraph { blocks, .. } => {
+                let cfg_start_pos = *pos;
+                let has_cycle = blocks.iter().any(|b| match &b.term {
+                    SirCfgTerm::Jump(dst) => *dst <= b.id,
+                    SirCfgTerm::Branch {
+                        then_bb, else_bb, ..
+                    } => *then_bb <= b.id || *else_bb <= b.id,
+                    _ => false,
+                });
+                let inner_w = if has_cycle {
+                    weight.saturating_mul(16)
+                } else {
+                    weight
+                };
+                for b in blocks {
+                    scan_liveness_stmts(&b.stmts, inner_w, pos, intervals, has_calls);
+                    match &b.term {
+                        SirCfgTerm::Branch { cond, .. } => {
+                            scan_liveness_expr(cond, inner_w, pos, intervals, has_calls);
+                        }
+                        SirCfgTerm::Return(Some(e)) => {
+                            scan_liveness_expr(e, inner_w, pos, intervals, has_calls);
+                        }
+                        _ => {}
+                    }
+                }
+                let cfg_end_pos = *pos + 1;
+                if has_cycle {
+                    let mut touched_in_cfg = HashSet::new();
+                    for b in blocks {
+                        crate::ssa_opt::collect_read_slots_stmts(&b.stmts, &mut touched_in_cfg);
+                        match &b.term {
+                            SirCfgTerm::Branch { cond, .. } => {
+                                crate::ssa_opt::collect_read_slots_expr(cond, &mut touched_in_cfg);
+                            }
+                            SirCfgTerm::Return(Some(e)) => {
+                                crate::ssa_opt::collect_read_slots_expr(e, &mut touched_in_cfg);
+                            }
+                            _ => {}
+                        }
+                    }
+                    for s in touched_in_cfg {
+                        if let Some(iv) = intervals.get_mut(&s) {
+                            iv.start = iv.start.min(cfg_start_pos);
+                            iv.end = iv.end.max(cfg_end_pos);
+                        }
+                    }
+                }
+            }
             SirStmt::Return(None) | SirStmt::Break | SirStmt::Continue => {}
         }
     }
@@ -641,6 +764,7 @@ fn contains_tail_call(stmts: &[SirStmt]) -> bool {
             default_body,
             ..
         } => cases.iter().any(|(_, b)| contains_tail_call(b)) || contains_tail_call(default_body),
+        SirStmt::CfgGraph { blocks, .. } => blocks.iter().any(|b| contains_tail_call(&b.stmts)),
         _ => false,
     })
 }
@@ -712,6 +836,14 @@ fn contains_par_reduce(stmts: &[SirStmt]) -> bool {
                 || cases.iter().any(|(_, b)| contains_par_reduce(b))
                 || contains_par_reduce(default_body)
         }
+        SirStmt::CfgGraph { blocks, .. } => blocks.iter().any(|b| {
+            contains_par_reduce(&b.stmts)
+                || match &b.term {
+                    SirCfgTerm::Branch { cond, .. } => expr_has_par_reduce(cond),
+                    SirCfgTerm::Return(Some(e)) => expr_has_par_reduce(e),
+                    _ => false,
+                }
+        }),
         _ => false,
     })
 }
@@ -722,8 +854,20 @@ fn expr_clobbers_rsi_rdi(e: &SirExpr) -> bool {
         | SirExpr::SafeGetOr { .. }
         | SirExpr::ArrayRepeat { .. }
         | SirExpr::Call { .. }
-        | SirExpr::StdCall { .. }
         | SirExpr::ParReduce { .. } => true,
+        SirExpr::StdCall { func: sfn, args } => {
+            if matches!(
+                sfn,
+                crate::stdlib::StdFn::StrLen
+                    | crate::stdlib::StdFn::SliceLen
+                    | crate::stdlib::StdFn::BlackBox
+                    | crate::stdlib::StdFn::StrByteAt
+            ) {
+                args.iter().any(expr_clobbers_rsi_rdi)
+            } else {
+                true
+            }
+        }
         SirExpr::ArrayLit { elems, .. } => elems.iter().any(expr_clobbers_rsi_rdi),
         SirExpr::StructLit { fields, .. } => fields.iter().any(expr_clobbers_rsi_rdi),
         SirExpr::Unary { expr: a, .. }
@@ -764,7 +908,7 @@ fn expr_clobbers_rsi_rdi(e: &SirExpr) -> bool {
     }
 }
 
-fn stmts_clobber_rsi_rdi(stmts: &[SirStmt]) -> bool {
+pub(crate) fn stmts_clobber_rsi_rdi(stmts: &[SirStmt]) -> bool {
     stmts.iter().any(|s| match s {
         SirStmt::IndexAssign { .. }
         | SirStmt::SimdVecLoop { .. }
@@ -803,6 +947,14 @@ fn stmts_clobber_rsi_rdi(stmts: &[SirStmt]) -> bool {
                 || cases.iter().any(|(_, b)| stmts_clobber_rsi_rdi(b))
                 || stmts_clobber_rsi_rdi(default_body)
         }
+        SirStmt::CfgGraph { blocks, .. } => blocks.iter().any(|b| {
+            stmts_clobber_rsi_rdi(&b.stmts)
+                || match &b.term {
+                    SirCfgTerm::Branch { cond, .. } => expr_clobbers_rsi_rdi(cond),
+                    SirCfgTerm::Return(Some(e)) => expr_clobbers_rsi_rdi(e),
+                    _ => false,
+                }
+        }),
         _ => false,
     })
 }
@@ -811,12 +963,24 @@ fn expr_clobbers_r8_r9(e: &SirExpr) -> bool {
     use crate::ast::BinOp;
     match e {
         SirExpr::Call { .. }
-        | SirExpr::StdCall { .. }
         | SirExpr::ParReduce { .. }
         | SirExpr::ClosedFormLinearSum { .. }
         | SirExpr::ClosedFormSquareSum { .. }
         | SirExpr::ClosedFormXorZeroToN { .. }
         | SirExpr::RuntimeDivMagic { .. } => true,
+        SirExpr::StdCall { func: sfn, args } => {
+            if matches!(
+                sfn,
+                crate::stdlib::StdFn::StrLen
+                    | crate::stdlib::StdFn::SliceLen
+                    | crate::stdlib::StdFn::BlackBox
+                    | crate::stdlib::StdFn::StrByteAt
+            ) {
+                args.iter().any(expr_clobbers_r8_r9)
+            } else {
+                true
+            }
+        }
         SirExpr::Binary { op, lhs, rhs, .. } => {
             matches!(op, BinOp::Div | BinOp::Rem | BinOp::SafeDiv)
                 || expr_clobbers_r8_r9(lhs)
@@ -887,6 +1051,14 @@ fn stmts_clobber_r8_r9(stmts: &[SirStmt]) -> bool {
                 || expr_clobbers_r8_r9(end)
                 || stmts_clobber_r8_r9(body)
         }
+        SirStmt::CfgGraph { blocks, .. } => blocks.iter().any(|b| {
+            stmts_clobber_r8_r9(&b.stmts)
+                || match &b.term {
+                    SirCfgTerm::Branch { cond, .. } => expr_clobbers_r8_r9(cond),
+                    SirCfgTerm::Return(Some(e)) => expr_clobbers_r8_r9(e),
+                    _ => false,
+                }
+        }),
         _ => false,
     })
 }
@@ -1048,6 +1220,14 @@ fn stmts_touch_slot(stmts: &[SirStmt], target: usize) -> bool {
                 || kind.dyn_len_slot().is_some_and(|l| l == target)
         }
         SirStmt::TailCallSelf { args } => args.iter().any(|a| expr_touches_slot(a, target)),
+        SirStmt::CfgGraph { blocks, .. } => blocks.iter().any(|b| {
+            stmts_touch_slot(&b.stmts, target)
+                || match &b.term {
+                    SirCfgTerm::Branch { cond, .. } => expr_touches_slot(cond, target),
+                    SirCfgTerm::Return(Some(e)) => expr_touches_slot(e, target),
+                    _ => false,
+                }
+        }),
         _ => false,
     })
 }

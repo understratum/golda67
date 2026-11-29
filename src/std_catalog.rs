@@ -37,7 +37,7 @@ pub const ALL_COMPTIME_INTRINSICS: &[(&str, &str)] = &[
     ("is_native", "() -> bool — true when `-native` tuning is active"),
     ("cpu_has", "(feat: str) -> bool — query ISA feature (`\"avx2\"`, `\"avx512f\"`, `\"bmi2\"`, `\"fma\"`, ...)"),
     ("opt_tier", "() -> int — active optimization level (`0`..`3`)"),
-    ("compiler_version", "() -> str — Golda compiler semantic version (`\"0.6.0\"`)"),
+    ("compiler_version", "() -> str — Golda compiler semantic version (`\"0.7.0\"`)"),
     ("version_major", "() -> int — Golda major version (`0`)"),
     ("version_minor", "() -> int — Golda minor version (`5`)"),
     ("version_patch", "() -> int — Golda patch version (`0`)"),
@@ -138,6 +138,16 @@ pub const ALL_COMPTIME_INTRINSICS: &[(&str, &str)] = &[
     ("static_str_map", "(key: str, k1: str, v1: int, ..., default: int) -> int — zero-alloc StaticStringMap"),
     ("max_stack_bytes", "(fn_name) -> int — proven worst-case call-graph stack usage in bytes (rejects recursion with E0510)"),
     ("is_irq_safe", "(fn_name) -> bool — true if function is proven `irq_safe` (zero heap/I/O/syscall/recursion)"),
+    ("futamura_1", "(interp, static_arg, ...) — 1st Futamura Projection: `target = mix(interp, prog)`"),
+    ("futamura_2", "(interp) — 2nd Futamura Projection: `compiler = mix(mix, interp)` GeneratingExtension"),
+    ("futamura_3", "() — 3rd Futamura Projection: `cogen = mix(mix, mix)` self-applicable compiler-generator"),
+    ("futamura_compile", "(compiler, static_arg, ...) — compile DSL program via 2nd-projection GeneratingExtension"),
+    ("cogen_compiler", "(cogen, interp) — generate standalone compiler for `interp` via 3rd-projection `cogen`"),
+    ("cogen_compile", "(cogen, interp, static_arg, ...) — compile `(interp, prog)` via 3rd-projection `cogen`"),
+    ("specialize", "(fn_name, static_arg, dyn_args...) — inline polyvariant Futamura call-site specialization"),
+    ("bta_state_vars", "(fn_name) -> int — Binding-Time Analysis polyvariant state slot count (`pc`, `state`)"),
+    ("futamura_opcodes", "(compiler_or_fn) -> int — distinct static opcodes discovered in dispatch skeleton"),
+    ("is_futamura_specialized", "(fn_name) -> bool — true if function was synthesized by Futamura projection"),
 ];
 
 pub const STD_MODULES: &[StdModuleSpec] = &[

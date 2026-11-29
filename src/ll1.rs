@@ -74,11 +74,14 @@ pub fn golda_ll1_productions() -> Vec<Production> {
         rule("RegDeclSep", vec![T("StmtEnd")]),
         rule("RegDeclSep", vec![]),
 
-        // Left-factored `comptime` at top-level
+        // Left-factored `comptime` at top-level (`comptime { ... }`, `comptime fn f(...) { ... }`, `comptime fn f = @futamura_1(...)`, `comptime c = @futamura_2(...)`)
         rule("TopComptimeTail", vec![T("{"), N("StmtList"), T("}")]),
-        rule("TopComptimeTail", vec![T("fn"), N("FnRest")]),
+        rule("TopComptimeTail", vec![T("fn"), T("Ident"), N("TopComptimeFnTail")]),
         rule("TopComptimeTail", vec![T("const"), T("Ident"), N("OptTypeAnnot"), T("="), N("Expr"), T("StmtEnd")]),
         rule("TopComptimeTail", vec![T("Ident"), N("OptTypeAnnot"), T("="), N("Expr"), T("StmtEnd")]),
+
+        rule("TopComptimeFnTail", vec![T("("), N("ParamListOpt"), T(")"), N("RetTypeOpt"), N("ContractList"), N("Block")]),
+        rule("TopComptimeFnTail", vec![T("="), N("Expr"), T("StmtEnd")]),
 
         rule("ModulePath", vec![T("Ident"), N("ModulePathTail")]),
         rule("ModulePathTail", vec![T("."), N("ModuleStep"), N("ModulePathTail")]),
@@ -96,10 +99,12 @@ pub fn golda_ll1_productions() -> Vec<Production> {
         rule("ContractList", vec![T("ensures"), N("Expr"), N("ContractList")]),
         rule("ContractList", vec![]),
 
-        rule("ParamListOpt", vec![T("Ident"), T(":"), N("Type"), N("ParamListTail")]),
+        rule("ParamListOpt", vec![N("Param"), N("ParamListTail")]),
         rule("ParamListOpt", vec![]),
-        rule("ParamListTail", vec![T(","), T("Ident"), T(":"), N("Type"), N("ParamListTail")]),
+        rule("ParamListTail", vec![T(","), N("Param"), N("ParamListTail")]),
         rule("ParamListTail", vec![]),
+        rule("Param", vec![T("comptime"), T("Ident"), T(":"), N("Type")]),
+        rule("Param", vec![T("Ident"), T(":"), N("Type")]),
 
         rule("FieldDeclList", vec![T("Ident"), T(":"), N("Type"), N("FieldDeclTail")]),
         rule("FieldDeclList", vec![]),

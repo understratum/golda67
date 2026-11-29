@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
 use crate::ast::{
-    BinOp, CompiledProgram, ReduceOp, SirExpr, SirFunc, SirStmt, TargetOs, Type, UnaryOp,
+    BinOp, CompiledProgram, ReduceOp, SirCfgTerm, SirExpr, SirFunc, SirStmt, TargetOs, Type,
+    UnaryOp,
 };
 use crate::cpu::CpuFeatures;
 use crate::elf64::{compute_elf_layout, emit_elf64, emit_elf64_with_symbols};
@@ -75,6 +76,10 @@ pub struct CodegenX86_64 {
     /// Loop-hoisted unsigned magic multipliers in volatile registers `r8` and `r9`
     hoisted_magic_r8: Option<i64>,
     hoisted_magic_r9: Option<i64>,
+    /// SysV pure-leaf fast path: immutable parameter 0 `(ptr, len)` stays live in `(rdi, rsi)`!
+    pin_param0_str_rdi_rsi: Option<usize>,
+    /// True when prologue/epilogue omit `push rbp; mov rbp, rsp` and `pop rbp`!
+    shrink_wrapped_prologue: bool,
 }
 
 impl CodegenX86_64 {
@@ -187,6 +192,8 @@ impl CodegenX86_64 {
             scratch_depth: 0,
             hoisted_magic_r8: None,
             hoisted_magic_r9: None,
+            pin_param0_str_rdi_rsi: None,
+            shrink_wrapped_prologue: false,
         };
 
         // Pack all strings into `.rodata` (null-terminated for Win32 file path compatibility + exact len for slices!)
@@ -801,9 +808,16 @@ impl CodegenX86_64 {
             total_aligned - callee_bytes
         };
         self.frame_bytes = sub_bytes;
+        self.shrink_wrapped_prologue = plan.shrink_wrapped_prologue
+            && self.used_callee_regs.is_empty()
+            && self.xmm_save_rbp_off.is_empty()
+            && sub_bytes == 0
+            && max_off == 0;
 
-        // Minimal Prologue: `push rbp; mov rbp, rsp` + ONLY used callee-saved GPRs & XMMs!
-        self.emit(&[0x55, 0x48, 0x89, 0xE5]);
+        // Minimal Prologue: omit `push rbp; mov rbp, rsp` entirely when shrink-wrapped!
+        if !self.shrink_wrapped_prologue {
+            self.emit(&[0x55, 0x48, 0x89, 0xE5]);
+        }
         for reg in self.used_callee_regs.clone() {
             match reg {
                 HwReg::Rbx => self.code.push(0x53),
@@ -835,6 +849,21 @@ impl CodegenX86_64 {
             .slot_hw_reg
             .iter()
             .any(|r| matches!(r, Some(HwReg::Rsi | HwReg::Rdi)));
+        self.pin_param0_str_rdi_rsi = if matches!(self.target, TargetOs::LinuxX86_64)
+            && plan.is_pure_leaf
+            && !snapshot_rdi_rsi
+            && !crate::regalloc::stmts_clobber_rsi_rdi(&func.body)
+        {
+            func.params.first().and_then(|(_, ty, ps)| {
+                if matches!(ty, Type::Str) && !Self::stmts_write_slot(&func.body, *ps) {
+                    Some(*ps)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         if snapshot_rdi_rsi && !func.params.is_empty() {
             self.emit(&[0x49, 0x89, 0xFA]); // mov r10, rdi
             if func.params.len() >= 2 {
@@ -864,8 +893,10 @@ impl CodegenX86_64 {
             let off = self.slot_rbp_off[*slot];
             if matches!(pty, Type::Str | Type::Slice { .. }) {
                 if reg_cursor + 1 < 6 {
-                    self.store_arg_reg(arg_regs[reg_cursor], off);
-                    self.store_arg_reg(arg_regs[reg_cursor + 1], off - 8);
+                    if self.pin_param0_str_rdi_rsi != Some(*slot) {
+                        self.store_arg_reg(arg_regs[reg_cursor], off);
+                        self.store_arg_reg(arg_regs[reg_cursor + 1], off - 8);
+                    }
                     reg_cursor += 2;
                 }
             } else if reg_cursor < 6 {
@@ -953,6 +984,10 @@ impl CodegenX86_64 {
     }
 
     fn emit_epilogue(&mut self) {
+        if self.shrink_wrapped_prologue {
+            self.code.push(0xC3); // single-byte `ret` (zero frame / zero callee-saves!)
+            return;
+        }
         for &(xr, off) in self.xmm_save_rbp_off.clone().iter().rev() {
             self.emit_restore_xmm_rbp(xr, off);
         }
@@ -1477,6 +1512,35 @@ impl CodegenX86_64 {
                 Self::expr_has_mod4_test(cond, iter_slot)
                     || Self::expr_has_mod4_test(then_val, iter_slot)
                     || Self::expr_has_mod4_test(else_val, iter_slot)
+            }
+            _ => false,
+        }
+    }
+
+    fn expr_is_two_qword_or_agg(expr: &SirExpr, func: &SirFunc) -> bool {
+        match expr {
+            SirExpr::StrId(_)
+            | SirExpr::ArrayLit { .. }
+            | SirExpr::ArrayRepeat { .. }
+            | SirExpr::StructLit { .. } => true,
+            SirExpr::Var(s) => func.locals.get(*s).is_some_and(|l| {
+                matches!(
+                    l.ty,
+                    Type::Str | Type::Slice { .. } | Type::Array(_, _) | Type::Struct(_)
+                ) || l.qword_count > 1
+            }),
+            SirExpr::StdCall { func: sfn, .. } => matches!(
+                sfn,
+                StdFn::SliceFromArray
+                    | StdFn::SliceFromBuf
+                    | StdFn::StrSlice
+                    | StdFn::StrTrim
+            ),
+            SirExpr::Select {
+                then_val, else_val, ..
+            } => {
+                Self::expr_is_two_qword_or_agg(then_val, func)
+                    || Self::expr_is_two_qword_or_agg(else_val, func)
             }
             _ => false,
         }
@@ -2418,6 +2482,150 @@ impl CodegenX86_64 {
                 let jmp_tail = self.emit_jmp_placeholder();
                 self.patch_rel32(jmp_tail, self.tail_entry_pos);
             }
+            SirStmt::CfgGraph { entry, blocks } => {
+                if blocks.is_empty() {
+                    return;
+                }
+                let prev_r8 = self.hoisted_magic_r8;
+                let prev_r9 = self.hoisted_magic_r9;
+                let cfg_preserves_r8_r9 = blocks.iter().all(|b| {
+                    Self::stmts_preserve_r8_r9_and_straightline(&b.stmts)
+                        && match &b.term {
+                            SirCfgTerm::Branch { cond, .. } => Self::expr_preserves_r8_r9(cond),
+                            SirCfgTerm::Return(Some(e)) => Self::expr_preserves_r8_r9(e),
+                            _ => true,
+                        }
+                });
+                if cfg_preserves_r8_r9 {
+                    let r8_free = prev_r8.is_none()
+                        && !self.slot_hw_reg.iter().any(|r| *r == Some(HwReg::R8));
+                    let r9_free = prev_r9.is_none()
+                        && !self.slot_hw_reg.iter().any(|r| *r == Some(HwReg::R9));
+                    if r8_free || r9_free {
+                        let cands = crate::lir_x86_64::collect_loop_hoistable_imm64(
+                            std::slice::from_ref(stmt),
+                        );
+                        let mut it = cands
+                            .into_iter()
+                            .filter(|v| Some(*v) != prev_r8 && Some(*v) != prev_r9);
+                        if r8_free {
+                            if let Some(m0) = it.next() {
+                                self.hoisted_magic_r8 = Some(m0);
+                                self.emit(&[0x49, 0xB8]);
+                                self.emit(&(m0 as u64).to_le_bytes());
+                            }
+                        }
+                        if r9_free {
+                            if let Some(m1) = it.next() {
+                                self.hoisted_magic_r9 = Some(m1);
+                                self.emit(&[0x49, 0xB9]);
+                                self.emit(&(m1 as u64).to_le_bytes());
+                            }
+                        }
+                    }
+                }
+
+                // Identify loop-header blocks (targets of backward edges `src >= dst`) for 16B DSB alignment
+                let n_blocks = blocks.len();
+                let mut is_backedge_target = vec![false; n_blocks];
+                for (i, b) in blocks.iter().enumerate() {
+                    match &b.term {
+                        SirCfgTerm::Jump(dst) if *dst <= i && *dst < n_blocks => {
+                            is_backedge_target[*dst] = true;
+                        }
+                        SirCfgTerm::Branch {
+                            then_bb, else_bb, ..
+                        } => {
+                            if *then_bb <= i && *then_bb < n_blocks {
+                                is_backedge_target[*then_bb] = true;
+                            }
+                            if *else_bb <= i && *else_bb < n_blocks {
+                                is_backedge_target[*else_bb] = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
+                let mut bb_offsets = vec![0usize; n_blocks];
+                let mut bb_patches: Vec<(usize, usize)> = Vec::new();
+                let mut exit_patches: Vec<usize> = Vec::new();
+
+                if *entry != 0 && *entry < n_blocks {
+                    let p = self.emit_jmp_placeholder();
+                    bb_patches.push((p, *entry));
+                }
+
+                for (idx, b) in blocks.iter().enumerate() {
+                    if is_backedge_target[idx] {
+                        let pad = (16 - (self.code.len() & 15)) & 15;
+                        if pad > 0 && pad <= 7 {
+                            for _ in 0..pad {
+                                self.code.push(0x90);
+                            }
+                        }
+                    }
+                    bb_offsets[idx] = self.code.len();
+                    for st in &b.stmts {
+                        self.emit_stmt(st, func, name_to_idx);
+                    }
+                    match &b.term {
+                        SirCfgTerm::Jump(dst) => {
+                            if *dst != idx + 1 {
+                                let p = self.emit_jmp_placeholder();
+                                bb_patches.push((p, *dst));
+                            }
+                        }
+                        SirCfgTerm::Branch {
+                            cond,
+                            then_bb,
+                            else_bb,
+                        } => {
+                            if *else_bb == idx + 1 {
+                                let p_then = self.emit_cond_jump_true(cond, func, name_to_idx);
+                                bb_patches.push((p_then, *then_bb));
+                            } else if *then_bb == idx + 1 {
+                                let p_else = self.emit_cond_jump_false(cond, func, name_to_idx);
+                                bb_patches.push((p_else, *else_bb));
+                            } else {
+                                let p_else = self.emit_cond_jump_false(cond, func, name_to_idx);
+                                bb_patches.push((p_else, *else_bb));
+                                let p_then = self.emit_jmp_placeholder();
+                                bb_patches.push((p_then, *then_bb));
+                            }
+                        }
+                        SirCfgTerm::Return(opt_e) => {
+                            if let Some(e) = opt_e {
+                                self.emit_expr(e, func, name_to_idx);
+                            } else {
+                                self.emit(&[0x31, 0xC0]);
+                            }
+                            self.emit_epilogue();
+                        }
+                        SirCfgTerm::ExitCfg => {
+                            if idx + 1 != n_blocks {
+                                let p = self.emit_jmp_placeholder();
+                                exit_patches.push(p);
+                            }
+                        }
+                    }
+                }
+
+                let cfg_exit_pos = self.code.len();
+                for (patch_pos, dst_bb) in bb_patches {
+                    let target_pos = bb_offsets
+                        .get(dst_bb)
+                        .copied()
+                        .unwrap_or(cfg_exit_pos);
+                    self.patch_rel32(patch_pos, target_pos);
+                }
+                for patch_pos in exit_patches {
+                    self.patch_rel32(patch_pos, cfg_exit_pos);
+                }
+
+                self.hoisted_magic_r8 = prev_r8;
+                self.hoisted_magic_r9 = prev_r9;
+            }
             SirStmt::Return(opt_e) => {
                 if let Some(e) = opt_e {
                     self.emit_expr(e, func, name_to_idx);
@@ -2597,6 +2805,14 @@ impl CodegenX86_64 {
                     || kind.dyn_len_slot().is_some_and(|l| l == target)
             }
             SirStmt::TailCallSelf { args } => args.iter().any(|a| Self::expr_reads_slot(a, target)),
+            SirStmt::CfgGraph { blocks, .. } => blocks.iter().any(|b| {
+                Self::stmts_read_slot(&b.stmts, target)
+                    || match &b.term {
+                        SirCfgTerm::Branch { cond, .. } => Self::expr_reads_slot(cond, target),
+                        SirCfgTerm::Return(Some(e)) => Self::expr_reads_slot(e, target),
+                        _ => false,
+                    }
+            }),
             SirStmt::Return(opt) => opt.as_ref().is_some_and(|e| Self::expr_reads_slot(e, target)),
             SirStmt::Break | SirStmt::Continue => false,
         })
@@ -2626,6 +2842,9 @@ impl CodegenX86_64 {
                 cases.iter().any(|(_, b)| Self::stmts_write_slot(b, target))
                     || Self::stmts_write_slot(default_body, target)
             }
+            SirStmt::CfgGraph { blocks, .. } => blocks
+                .iter()
+                .any(|b| Self::stmts_write_slot(&b.stmts, target)),
             _ => false,
         })
     }
@@ -3105,9 +3324,14 @@ impl CodegenX86_64 {
             }
             SirExpr::Var(slot) => {
                 if matches!(func.locals[*slot].ty, Type::Str | Type::Slice { .. }) {
-                    let off = self.slot_rbp_off[*slot];
-                    self.emit_load_rax_rbp(off);
-                    self.emit_load_rdx_rbp(off - 8);
+                    if self.pin_param0_str_rdi_rsi == Some(*slot) {
+                        self.emit(&[0x48, 0x89, 0xF8]); // mov rax, rdi (ptr)
+                        self.emit(&[0x48, 0x89, 0xF2]); // mov rdx, rsi (len)
+                    } else {
+                        let off = self.slot_rbp_off[*slot];
+                        self.emit_load_rax_rbp(off);
+                        self.emit_load_rdx_rbp(off - 8);
+                    }
                 } else {
                     self.load_rax_slot(*slot);
                 }
@@ -3306,8 +3530,11 @@ impl CodegenX86_64 {
                 // multiply only executes when that arm is actually taken!
                 let asymmetric_mul = Self::expr_has_mul_div_rem(then_val)
                     != Self::expr_has_mul_div_rem(else_val);
+                let is_fat_or_agg = Self::expr_is_two_qword_or_agg(then_val, func)
+                    || Self::expr_is_two_qword_or_agg(else_val, func);
 
-                if crate::superopt::is_side_effect_free(then_val)
+                if !is_fat_or_agg
+                    && crate::superopt::is_side_effect_free(then_val)
                     && crate::superopt::is_side_effect_free(else_val)
                     && !asymmetric_mul
                 {
@@ -4500,6 +4727,18 @@ impl CodegenX86_64 {
         self.emit_jz_placeholder()
     }
 
+    fn emit_cond_jump_true(
+        &mut self,
+        cond: &SirExpr,
+        func: &SirFunc,
+        name_to_idx: &HashMap<&str, usize>,
+    ) -> usize {
+        let patch = self.emit_cond_jump_false(cond, func, name_to_idx);
+        debug_assert_eq!(self.code[patch - 2], 0x0F);
+        self.code[patch - 1] ^= 1;
+        patch
+    }
+
     /// Emits a 1-instruction 64-bit `lea dst, [base + index*scale + disp]` directly from allocated GPRs!
     fn try_emit_reg_lea(&mut self, expr: &SirExpr, dst_ext: u8, dst_low3: u8) -> bool {
         let SirExpr::Lea {
@@ -4603,6 +4842,19 @@ impl CodegenX86_64 {
                     if let Some(r_hw) = self.slot_hw_reg[*rs] {
                         self.cmp_hw_regs(l_hw, r_hw);
                         return;
+                    }
+                } else if let SirExpr::StdCall {
+                    func: StdFn::StrLen,
+                    args,
+                } = rhs
+                {
+                    if args.len() == 1 {
+                        if let SirExpr::Var(s) = &args[0] {
+                            if self.pin_param0_str_rdi_rsi == Some(*s) {
+                                self.cmp_hw_regs(l_hw, HwReg::Rsi);
+                                return;
+                            }
+                        }
                     }
                 }
             }
@@ -5734,6 +5986,16 @@ impl CodegenX86_64 {
                 self.emit(&[0x0F, 0xAE, 0xF0]); // mfence
             }
             StdFn::StrLen => {
+                if let SirExpr::Var(s) = &args[0] {
+                    if self.pin_param0_str_rdi_rsi == Some(*s) {
+                        self.emit(&[0x48, 0x89, 0xF0]); // mov rax, rsi (zero-memory register len!)
+                        return;
+                    }
+                    if matches!(func.locals[*s].ty, Type::Str | Type::Slice { .. }) {
+                        self.emit_load_rax_rbp(self.slot_rbp_off[*s] - 8);
+                        return;
+                    }
+                }
                 self.emit_expr(&args[0], func, name_to_idx);
                 self.emit(&[0x48, 0x89, 0xD0]); // mov rax, rdx (len of str fat slice!)
             }
@@ -5746,13 +6008,55 @@ impl CodegenX86_64 {
                 self.emit_call_rt("__rt_str_eq");
             }
             StdFn::StrByteAt => {
+                if let SirExpr::Var(s) = &args[0] {
+                    if self.pin_param0_str_rdi_rsi == Some(*s) {
+                        if let SirExpr::Var(idx_s) = &args[1] {
+                            if let Some(hw) = self.slot_hw_reg[*idx_s] {
+                                let (ext, low3) = Self::hw_reg_enc(hw);
+                                self.emit(&[0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]); // mov rax, -1
+                                self.emit(&[0x48 | ext, 0x39, 0xF0 | low3]); // cmp <hw>, rsi
+                                let jae_pos = self.code.len();
+                                self.emit(&[0x73, 0x00]); // jae done (zero taken branches in-bounds!)
+                                if ext != 0 {
+                                    self.code.push(0x40 | (ext << 1)); // REX.X
+                                }
+                                self.emit(&[0x0F, 0xB6, 0x04, (low3 << 3) | 0x07]); // movzx eax, byte [rdi + <hw>]
+                                let done_pos = self.code.len();
+                                self.code[jae_pos + 1] = (done_pos - (jae_pos + 2)) as u8;
+                                return;
+                            }
+                        }
+                        self.emit_expr(&args[1], func, name_to_idx); // rax = idx
+                        self.emit(&[0x48, 0x89, 0xC1]); // mov rcx, rax
+                        self.emit(&[0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]); // mov rax, -1
+                        self.emit(&[0x48, 0x39, 0xF1]); // cmp rcx, rsi
+                        self.emit(&[0x73, 0x04]); // jae done (+4)
+                        self.emit(&[0x0F, 0xB6, 0x04, 0x0F]); // movzx eax, byte [rdi + rcx]
+                        return;
+                    }
+                    if matches!(func.locals[*s].ty, Type::Str | Type::Slice { .. }) {
+                        let off = self.slot_rbp_off[*s];
+                        self.emit_expr(&args[1], func, name_to_idx); // rax = idx
+                        self.emit(&[0x48, 0x89, 0xC1]); // mov rcx, rax
+                        self.emit(&[0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]); // mov rax, -1
+                        self.emit_load_rdx_rbp(off - 8); // rdx = len
+                        self.emit(&[0x48, 0x39, 0xD1]); // cmp rcx, rdx (unsigned!)
+                        let jae_pos = self.code.len();
+                        self.emit(&[0x73, 0x00]); // jae done (zero unconditional jmp!)
+                        self.emit_load_rdx_rbp(off); // rdx = ptr
+                        self.emit(&[0x0F, 0xB6, 0x04, 0x0A]); // movzx eax, byte [rdx + rcx]
+                        let done_pos = self.code.len();
+                        self.code[jae_pos + 1] = (done_pos - (jae_pos + 2)) as u8;
+                        return;
+                    }
+                }
                 self.emit_expr(&args[0], func, name_to_idx);
                 self.emit(&[0x50, 0x52]); // push ptr, push len
                 self.emit_expr(&args[1], func, name_to_idx);
-                self.emit(&[0x59, 0x5E]); // rcx = len, rsi = ptr, rax = idx
+                self.emit(&[0x59, 0x5A]); // rcx = len, rdx = ptr, rax = idx (preserves rsi/rdi!)
                 self.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx (unsigned!)
                 self.emit(&[0x73, 0x06]); // jae oob (+6)
-                self.emit(&[0x0F, 0xB6, 0x04, 0x06]); // movzx eax, byte [rsi + rax]
+                self.emit(&[0x0F, 0xB6, 0x04, 0x02]); // movzx eax, byte [rdx + rax]
                 self.emit(&[0xEB, 0x07]); // jmp done (+7)
                 self.emit(&[0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]); // mov rax, -1
             }
@@ -5858,6 +6162,24 @@ impl CodegenX86_64 {
                 self.emit_mov_rax_imm(0);
             }
             StdFn::SliceFromArray => {
+                if let SirExpr::ArrayLit { slot: arr_slot, elems } = &args[0] {
+                    self.emit_expr(&args[0], func, name_to_idx);
+                    let len = elems.len();
+                    let neg = -self.slot_rbp_off[*arr_slot];
+                    if (-128..=127).contains(&neg) {
+                        self.emit(&[0x48, 0x8D, 0x45, neg as u8]);
+                    } else {
+                        self.emit(&[0x48, 0x8D, 0x85]);
+                        self.emit(&neg.to_le_bytes());
+                    }
+                    if len == 0 {
+                        self.emit(&[0x31, 0xD2]);
+                    } else {
+                        self.code.push(0xBA);
+                        self.emit(&(len as u32).to_le_bytes());
+                    }
+                    return;
+                }
                 if let SirExpr::Var(arr_slot) = &args[0] {
                     if let Type::Array(_, len) = func.locals[*arr_slot].ty {
                         let neg = -self.slot_rbp_off[*arr_slot];
@@ -6924,15 +7246,41 @@ impl CodegenX86_64 {
                 self.patch_rel32(jge_vdone, vdone);
                 self.emit_hsum_ymm0_to_rax();
             } else if elem_size == 8 {
-                // 4-lane/iter AVX2 64-bit sum (`vmovdqu` + `vpaddq`)!
+                // 16-lane/iter (128 bytes = 2 cache lines/iter) 4-accumulator AVX2 `vpaddq` kernel!
                 self.emit(&[0xC5, 0xFD, 0xEF, 0xC0]); // vpxor ymm0, ymm0, ymm0
+                self.emit(&[0xC5, 0xF5, 0xEF, 0xC9]); // vpxor ymm1, ymm1, ymm1
+                self.emit(&[0xC5, 0xED, 0xEF, 0xD2]); // vpxor ymm2, ymm2, ymm2
+                self.emit(&[0xC5, 0xE5, 0xEF, 0xDB]); // vpxor ymm3, ymm3, ymm3
+                self.emit(&[0x4D, 0x89, 0xC1, 0x49, 0x83, 0xE1, 0xF0]); // mov r9, r8; and r9, -16
+                self.emit(&[0x4D, 0x85, 0xC9, 0x0F, 0x8E]); // test r9, r9; jle skip16
+                let jle_skip16 = self.code.len();
+                self.emit(&[0, 0, 0, 0]);
+                while (self.code.len() & 15) != 0 {
+                    self.code.push(0x90);
+                }
+                let loop16 = self.code.len();
+                self.emit(&[0xC5, 0xFD, 0xD4, 0x04, 0xCE]); // vpaddq ymm0, ymm0, [rsi + rcx*8]
+                self.emit(&[0xC5, 0xF5, 0xD4, 0x4C, 0xCE, 0x20]); // vpaddq ymm1, ymm1, [rsi + rcx*8 + 32]
+                self.emit(&[0xC5, 0xED, 0xD4, 0x54, 0xCE, 0x40]); // vpaddq ymm2, ymm2, [rsi + rcx*8 + 64]
+                self.emit(&[0xC5, 0xE5, 0xD4, 0x5C, 0xCE, 0x60]); // vpaddq ymm3, ymm3, [rsi + rcx*8 + 96]
+                self.emit(&[0x48, 0x83, 0xC1, 0x10]); // add rcx, 16
+                self.emit(&[0x4C, 0x39, 0xC9, 0x0F, 0x8C]); // cmp rcx, r9; jl loop16
+                let jl_back16 = self.code.len();
+                self.emit(&[0, 0, 0, 0]);
+                self.patch_rel32(jl_back16, loop16);
+                self.emit(&[0xC5, 0xFD, 0xD4, 0xC1]); // vpaddq ymm0, ymm0, ymm1
+                self.emit(&[0xC5, 0xED, 0xD4, 0xD3]); // vpaddq ymm2, ymm2, ymm3
+                self.emit(&[0xC5, 0xFD, 0xD4, 0xC2]); // vpaddq ymm0, ymm0, ymm2
+                let skip16 = self.code.len();
+                self.patch_rel32(jle_skip16, skip16);
+
+                // 4-lane cleanup (`r9 = r8 & -4`)
                 self.emit(&[0x4D, 0x89, 0xC1, 0x49, 0x83, 0xE1, 0xFC]); // mov r9, r8; and r9, -4
                 let vhead = self.code.len();
                 self.emit(&[0x4C, 0x39, 0xC9, 0x0F, 0x8D]); // cmp rcx, r9; jge vdone
                 let jge_vdone = self.code.len();
                 self.emit(&[0, 0, 0, 0]);
-                self.emit(&[0xC5, 0xFE, 0x6F, 0x0C, 0xCE]); // vmovdqu ymm1, [rsi + rcx*8]
-                self.emit(&[0xC5, 0xFD, 0xD4, 0xC1]); // vpaddq ymm0, ymm0, ymm1
+                self.emit(&[0xC5, 0xFD, 0xD4, 0x04, 0xCE]); // vpaddq ymm0, ymm0, [rsi + rcx*8]
                 self.emit(&[0x48, 0x83, 0xC1, 0x04]); // add rcx, 4
                 let jmp_v = self.emit_jmp_placeholder();
                 self.patch_rel32(jmp_v, vhead);
