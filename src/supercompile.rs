@@ -292,6 +292,7 @@ struct PathFacts {
     known_bools: HashMap<usize, bool>,
     known_strs: HashMap<usize, usize>,
     known_arrays: HashMap<usize, Vec<i64>>,
+    slice_origins: HashMap<usize, usize>,
     intervals: HashMap<usize, Interval>,
     /// Positive facts `expr_repr == val` learned from `if expr == val` (`then` branch)
     pos_eq: Vec<(SymTerm, i64)>,
@@ -308,6 +309,20 @@ impl PathFacts {
         self.intervals.remove(&slot);
         self.pos_eq.retain(|(t, _)| !term_mentions_var(t, slot));
         self.neg_ne.retain(|(t, _)| !term_mentions_var(t, slot));
+        if let Some(origin) = self.slice_origins.get(&slot).copied() {
+            if origin != slot {
+                self.known_arrays.remove(&origin);
+            }
+        }
+        // Also invalidate any slice views derived from `slot`!
+        let derived: Vec<usize> = self
+            .slice_origins
+            .iter()
+            .filter_map(|(&sl, &orig)| if orig == slot { Some(sl) } else { None })
+            .collect();
+        for sl in derived {
+            self.known_arrays.remove(&sl);
+        }
     }
 
     fn refine_true(&mut self, cond: &SirExpr) {
@@ -508,31 +523,43 @@ impl<'a> DriveEnv<'a> {
 
                     self.facts.refine_true(&d_cond);
                     let d_then = self.drive_stmts(then_body, locals, report);
+                    let then_facts = self.facts.clone();
                     let then_returns = stmts_always_return(&d_then);
 
                     self.facts = saved_facts.clone();
                     self.facts.refine_false(&d_cond);
                     let d_else = self.drive_stmts(else_body, locals, report);
+                    let else_facts = self.facts.clone();
                     let else_returns = stmts_always_return(&d_else);
 
                     // Post-dominator negative/positive propagation when one branch returns!
                     if then_returns && !else_returns {
                         // Continuation only reachable when `d_cond` was FALSE!
-                        // Keep `self.facts` from the `else` path (invalidating slots mutated in `d_else`)
-                        for s in mutated {
-                            self.facts.invalidate_slot(s);
-                        }
+                        self.facts = else_facts;
                         self.facts.refine_false(&d_cond);
                     } else if else_returns && !then_returns {
-                        self.facts = saved_facts;
-                        for s in mutated {
-                            self.facts.invalidate_slot(s);
-                        }
+                        self.facts = then_facts;
                         self.facts.refine_true(&d_cond);
                     } else {
                         self.facts = saved_facts;
                         for s in mutated {
                             self.facts.invalidate_slot(s);
+                            // Convergent-path Plotkin join: if both branches assign the exact same static int/bool, preserve it!
+                            if let (Some(&v1), Some(&v2)) =
+                                (then_facts.known_ints.get(&s), else_facts.known_ints.get(&s))
+                            {
+                                if v1 == v2 {
+                                    self.facts.known_ints.insert(s, v1);
+                                    self.facts.intervals.insert(s, Interval::exact(v1));
+                                }
+                            }
+                            if let (Some(&b1), Some(&b2)) =
+                                (then_facts.known_bools.get(&s), else_facts.known_bools.get(&s))
+                            {
+                                if b1 == b2 {
+                                    self.facts.known_bools.insert(s, b1);
+                                }
+                            }
                         }
                     }
 
@@ -605,6 +632,19 @@ impl<'a> DriveEnv<'a> {
                     });
                 }
                 SirStmt::While { cond, body } => {
+                    // Polyvariant 1st Futamura Projection (`spec(interp, static_prog)`):
+                    // Specializes `while`-based bytecode VMs, regex DFAs, and DSL interpreters
+                    // (including dynamic backward jumps!) into zero-dispatch native machine code!
+                    if let Some(specialized_stmts) =
+                        self.try_specialize_futamura_while(&cond, &body, locals, report)
+                    {
+                        out.extend(specialized_stmts);
+                        if stmts_always_return(&out) {
+                            break;
+                        }
+                        continue;
+                    }
+
                     let mut mutated = Vec::new();
                     collect_mutated_slots(&body, &mut mutated);
                     for s in &mutated {
@@ -683,9 +723,20 @@ impl<'a> DriveEnv<'a> {
                 }
                 self.facts.known_arrays.insert(slot, vals);
             }
-            SirExpr::ArrayRepeat { val, len, .. } if *len <= 256 => {
-                if let SirExpr::Int(v) = val.as_ref() {
-                    self.facts.known_arrays.insert(slot, vec![*v; *len]);
+            SirExpr::Var(src) => {
+                if let Some(arr) = self.facts.known_arrays.get(src).cloned() {
+                    self.facts.known_arrays.insert(slot, arr);
+                }
+            }
+            SirExpr::StdCall {
+                func: StdFn::SliceFromArray,
+                args,
+            } => {
+                if let Some(SirExpr::Var(arr_slot)) = args.first() {
+                    self.facts.slice_origins.insert(slot, *arr_slot);
+                    if let Some(arr) = self.facts.known_arrays.get(arr_slot).cloned() {
+                        self.facts.known_arrays.insert(slot, arr);
+                    }
                 }
             }
             _ => {}
@@ -891,6 +942,50 @@ impl<'a> DriveEnv<'a> {
                             return SirExpr::Int(b);
                         }
                     }
+                    StdFn::SliceLen => {
+                        if let Some(SirExpr::Var(s)) = d_args.first() {
+                            if let Some(arr) = self.facts.known_arrays.get(s) {
+                                return SirExpr::Int(arr.len() as i64);
+                            }
+                        }
+                    }
+                    StdFn::SliceGet { .. } => {
+                        if let (Some(SirExpr::Var(s)), Some(SirExpr::Int(idx))) =
+                            (d_args.first(), d_args.get(1))
+                        {
+                            if let Some(arr) = self.facts.known_arrays.get(s) {
+                                if *idx >= 0 && (*idx as usize) < arr.len() {
+                                    return SirExpr::Int(arr[*idx as usize]);
+                                }
+                            }
+                        }
+                    }
+                    StdFn::SliceSum { .. } => {
+                        if let Some(SirExpr::Var(s)) = d_args.first() {
+                            if let Some(arr) = self.facts.known_arrays.get(s) {
+                                let sum = arr.iter().copied().fold(0i64, i64::wrapping_add);
+                                return SirExpr::Int(sum);
+                            }
+                        }
+                    }
+                    StdFn::SliceSet { .. }
+                    | StdFn::ArraySort
+                    | StdFn::ArrayReverse
+                    | StdFn::BufWrite
+                    | StdFn::BufFill
+                    | StdFn::BufCopy
+                    | StdFn::DmaWrite
+                    | StdFn::DmaSubmit
+                    | StdFn::DmaComplete
+                    | StdFn::DmaFree
+                    | StdFn::AtomicStore
+                    | StdFn::AtomicFetchAdd
+                    | StdFn::AtomicCas
+                    | StdFn::FreeBuf => {
+                        if let Some(SirExpr::Var(s)) = d_args.first() {
+                            self.facts.invalidate_slot(*s);
+                        }
+                    }
                     _ => {}
                 }
                 SirExpr::StdCall {
@@ -909,6 +1004,29 @@ impl<'a> DriveEnv<'a> {
                     self.try_specialize_pure_call(&func_name, &d_args, caller_locals, hoisted, report)
                 {
                     return specialized;
+                }
+
+                // If callee is not `pure`, invalidate any array/slice/buffer passed into it!
+                let callee_pure = self
+                    .prior_funcs
+                    .iter()
+                    .find(|f| f.name == func_name)
+                    .is_some_and(|f| f.is_pure);
+                if !callee_pure {
+                    for arg in &d_args {
+                        match arg {
+                            SirExpr::Var(s) => self.facts.invalidate_slot(*s),
+                            SirExpr::StdCall {
+                                func: StdFn::SliceFromArray | StdFn::SliceFromBuf,
+                                args: sargs,
+                            } => {
+                                if let Some(SirExpr::Var(s)) = sargs.first() {
+                                    self.facts.invalidate_slot(*s);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
 
                 SirExpr::Call {
@@ -964,6 +1082,165 @@ impl<'a> DriveEnv<'a> {
                     disp,
                 }
             }
+            SirExpr::Min(a, b) => {
+                let da = self.drive_expr(*a, caller_locals, hoisted, report);
+                let db = self.drive_expr(*b, caller_locals, hoisted, report);
+                if let (SirExpr::Int(va), SirExpr::Int(vb)) = (&da, &db) {
+                    return SirExpr::Int((*va).min(*vb));
+                }
+                SirExpr::Min(Box::new(da), Box::new(db))
+            }
+            SirExpr::Max(a, b) => {
+                let da = self.drive_expr(*a, caller_locals, hoisted, report);
+                let db = self.drive_expr(*b, caller_locals, hoisted, report);
+                if let (SirExpr::Int(va), SirExpr::Int(vb)) = (&da, &db) {
+                    return SirExpr::Int((*va).max(*vb));
+                }
+                SirExpr::Max(Box::new(da), Box::new(db))
+            }
+            SirExpr::Clamp(a, b, c) => {
+                let da = self.drive_expr(*a, caller_locals, hoisted, report);
+                let db = self.drive_expr(*b, caller_locals, hoisted, report);
+                let dc = self.drive_expr(*c, caller_locals, hoisted, report);
+                if let (SirExpr::Int(va), SirExpr::Int(vb), SirExpr::Int(vc)) = (&da, &db, &dc) {
+                    if *vb <= *vc {
+                        return SirExpr::Int((*va).clamp(*vb, *vc));
+                    }
+                }
+                SirExpr::Clamp(Box::new(da), Box::new(db), Box::new(dc))
+            }
+            SirExpr::Popcnt(a) => {
+                let da = self.drive_expr(*a, caller_locals, hoisted, report);
+                if let SirExpr::Int(v) = &da {
+                    return SirExpr::Int((*v as u64).count_ones() as i64);
+                }
+                SirExpr::Popcnt(Box::new(da))
+            }
+            SirExpr::Tzcnt(a) => {
+                let da = self.drive_expr(*a, caller_locals, hoisted, report);
+                if let SirExpr::Int(v) = &da {
+                    return SirExpr::Int((*v as u64).trailing_zeros() as i64);
+                }
+                SirExpr::Tzcnt(Box::new(da))
+            }
+            SirExpr::Lzcnt(a) => {
+                let da = self.drive_expr(*a, caller_locals, hoisted, report);
+                if let SirExpr::Int(v) = &da {
+                    return SirExpr::Int((*v as u64).leading_zeros() as i64);
+                }
+                SirExpr::Lzcnt(Box::new(da))
+            }
+            SirExpr::Bswap(a) => {
+                let da = self.drive_expr(*a, caller_locals, hoisted, report);
+                if let SirExpr::Int(v) = &da {
+                    return SirExpr::Int((*v as u64).swap_bytes() as i64);
+                }
+                SirExpr::Bswap(Box::new(da))
+            }
+            SirExpr::Blsr(a) => {
+                let da = self.drive_expr(*a, caller_locals, hoisted, report);
+                if let SirExpr::Int(v) = &da {
+                    return SirExpr::Int(v & v.wrapping_sub(1));
+                }
+                SirExpr::Blsr(Box::new(da))
+            }
+            SirExpr::Blsi(a) => {
+                let da = self.drive_expr(*a, caller_locals, hoisted, report);
+                if let SirExpr::Int(v) = &da {
+                    return SirExpr::Int(v & v.wrapping_neg());
+                }
+                SirExpr::Blsi(Box::new(da))
+            }
+            SirExpr::Abs(a) => {
+                let da = self.drive_expr(*a, caller_locals, hoisted, report);
+                if let SirExpr::Int(v) = &da {
+                    return SirExpr::Int(v.wrapping_abs());
+                }
+                SirExpr::Abs(Box::new(da))
+            }
+            SirExpr::Rotl(a, b) => {
+                let da = self.drive_expr(*a, caller_locals, hoisted, report);
+                let db = self.drive_expr(*b, caller_locals, hoisted, report);
+                if let (SirExpr::Int(va), SirExpr::Int(vb)) = (&da, &db) {
+                    return SirExpr::Int((*va as u64).rotate_left(*vb as u32) as i64);
+                }
+                SirExpr::Rotl(Box::new(da), Box::new(db))
+            }
+            SirExpr::Rotr(a, b) => {
+                let da = self.drive_expr(*a, caller_locals, hoisted, report);
+                let db = self.drive_expr(*b, caller_locals, hoisted, report);
+                if let (SirExpr::Int(va), SirExpr::Int(vb)) = (&da, &db) {
+                    return SirExpr::Int((*va as u64).rotate_right(*vb as u32) as i64);
+                }
+                SirExpr::Rotr(Box::new(da), Box::new(db))
+            }
+            SirExpr::AndNot(a, b) => {
+                let da = self.drive_expr(*a, caller_locals, hoisted, report);
+                let db = self.drive_expr(*b, caller_locals, hoisted, report);
+                if let (SirExpr::Int(va), SirExpr::Int(vb)) = (&da, &db) {
+                    return SirExpr::Int((!*va) & *vb);
+                }
+                SirExpr::AndNot(Box::new(da), Box::new(db))
+            }
+            SirExpr::FloatBin {
+                op,
+                lhs,
+                rhs,
+                fast_math,
+            } => {
+                let dl = self.drive_expr(*lhs, caller_locals, hoisted, report);
+                let dr = self.drive_expr(*rhs, caller_locals, hoisted, report);
+                SirExpr::FloatBin {
+                    op,
+                    lhs: Box::new(dl),
+                    rhs: Box::new(dr),
+                    fast_math,
+                }
+            }
+            SirExpr::Fma { a, b, c } => {
+                let da = self.drive_expr(*a, caller_locals, hoisted, report);
+                let db = self.drive_expr(*b, caller_locals, hoisted, report);
+                let dc = self.drive_expr(*c, caller_locals, hoisted, report);
+                SirExpr::Fma {
+                    a: Box::new(da),
+                    b: Box::new(db),
+                    c: Box::new(dc),
+                }
+            }
+            SirExpr::SafeGetOr {
+                base_slot,
+                len,
+                idx,
+                fallback,
+            } => {
+                let di = self.drive_expr(*idx, caller_locals, hoisted, report);
+                let df = self.drive_expr(*fallback, caller_locals, hoisted, report);
+                SirExpr::SafeGetOr {
+                    base_slot,
+                    len,
+                    idx: Box::new(di),
+                    fallback: Box::new(df),
+                }
+            }
+            SirExpr::ArrayLit { slot, elems } => SirExpr::ArrayLit {
+                slot,
+                elems: elems
+                    .into_iter()
+                    .map(|x| self.drive_expr(x, caller_locals, hoisted, report))
+                    .collect(),
+            },
+            SirExpr::ArrayRepeat { slot, val, len } => SirExpr::ArrayRepeat {
+                slot,
+                val: Box::new(self.drive_expr(*val, caller_locals, hoisted, report)),
+                len,
+            },
+            SirExpr::StructLit { slot, fields } => SirExpr::StructLit {
+                slot,
+                fields: fields
+                    .into_iter()
+                    .map(|x| self.drive_expr(x, caller_locals, hoisted, report))
+                    .collect(),
+            },
             other => other,
         }
     }
@@ -983,12 +1260,18 @@ impl<'a> DriveEnv<'a> {
             return None;
         }
         let callee = self.prior_funcs.iter().find(|f| f.name == func_name)?;
-        if !callee.is_pure || callee.body.len() > 16 {
+        if !callee.is_pure || callee.body.len() > 40 {
             return None;
         }
-        let has_known_arg = d_args
-            .iter()
-            .any(|a| matches!(a, SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::StrId(_)));
+        let has_known_arg = d_args.iter().any(|a| match a {
+            SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::StrId(_) => true,
+            SirExpr::Var(s) => self.facts.known_arrays.contains_key(s),
+            SirExpr::StdCall {
+                func: StdFn::SliceFromArray,
+                args,
+            } => matches!(args.first(), Some(SirExpr::Var(s)) if self.facts.known_arrays.contains_key(s)),
+            _ => false,
+        });
         if !has_known_arg {
             return None;
         }
@@ -996,6 +1279,7 @@ impl<'a> DriveEnv<'a> {
         let sym_args: Vec<SymTerm> = d_args.iter().map(sir_to_sym_term).collect();
 
         // Check Homeomorphic Embedding Whistle (`anc ◁ curr`) against all active ancestors of `func_name`!
+        let is_recursive_ancestor = self.call_ancestors.iter().any(|(n, _)| n == func_name);
         for (anc_name, anc_args) in &self.call_ancestors {
             if anc_name == func_name
                 && anc_args.len() == sym_args.len()
@@ -1013,10 +1297,12 @@ impl<'a> DriveEnv<'a> {
             }
         }
 
-        // Only unfold multi-branch / recursive functions whose body drives down to a clean single return!
         // Save caller facts, set up fresh local slots in `caller_locals` for `callee`, and drive!
         let saved_facts = self.facts.clone();
         self.facts = PathFacts::default();
+
+        let mut callee_mutated = Vec::new();
+        collect_mutated_slots(&callee.body, &mut callee_mutated);
 
         let mut slot_map: HashMap<usize, usize> = HashMap::new();
         let mut param_lets: Vec<SirStmt> = Vec::new();
@@ -1029,23 +1315,70 @@ impl<'a> DriveEnv<'a> {
                         let ns = caller_locals.len();
                         caller_locals.push(loc.clone());
                         slot_map.insert(idx, ns);
-                        self.facts.known_ints.insert(ns, *v);
-                        self.facts.intervals.insert(ns, Interval::exact(*v));
+                        if !callee_mutated.contains(&idx) {
+                            self.facts.known_ints.insert(ns, *v);
+                            self.facts.intervals.insert(ns, Interval::exact(*v));
+                        } else {
+                            param_lets.push(SirStmt::Let {
+                                slot: ns,
+                                init: SirExpr::Int(*v),
+                            });
+                            self.facts.known_ints.insert(ns, *v);
+                            self.facts.intervals.insert(ns, Interval::exact(*v));
+                        }
                     }
                     SirExpr::Bool(b) => {
                         let ns = caller_locals.len();
                         caller_locals.push(loc.clone());
                         slot_map.insert(idx, ns);
+                        if callee_mutated.contains(&idx) {
+                            param_lets.push(SirStmt::Let {
+                                slot: ns,
+                                init: SirExpr::Bool(*b),
+                            });
+                        }
                         self.facts.known_bools.insert(ns, *b);
                     }
                     SirExpr::StrId(sid) => {
                         let ns = caller_locals.len();
                         caller_locals.push(loc.clone());
                         slot_map.insert(idx, ns);
+                        if callee_mutated.contains(&idx) {
+                            param_lets.push(SirStmt::Let {
+                                slot: ns,
+                                init: SirExpr::StrId(*sid),
+                            });
+                        }
                         self.facts.known_strs.insert(ns, *sid);
                     }
-                    SirExpr::Var(existing) if loc.qword_count == 1 => {
+                    SirExpr::Var(existing)
+                        if !callee_mutated.contains(&idx)
+                            && (loc.qword_count == 1
+                                || saved_facts.known_arrays.contains_key(existing)) =>
+                    {
                         slot_map.insert(idx, *existing);
+                        if let Some(arr) = saved_facts.known_arrays.get(existing) {
+                            self.facts.known_arrays.insert(*existing, arr.clone());
+                        }
+                    }
+                    SirExpr::StdCall {
+                        func: StdFn::SliceFromArray,
+                        args: sargs,
+                    } => {
+                        let ns = caller_locals.len();
+                        caller_locals.push(loc.clone());
+                        slot_map.insert(idx, ns);
+                        param_lets.push(SirStmt::Let {
+                            slot: ns,
+                            init: arg.clone(),
+                        });
+                        if !callee_mutated.contains(&idx) {
+                            if let Some(SirExpr::Var(arr_slot)) = sargs.first() {
+                                if let Some(arr) = saved_facts.known_arrays.get(arr_slot) {
+                                    self.facts.known_arrays.insert(ns, arr.clone());
+                                }
+                            }
+                        }
                     }
                     other_expr => {
                         let ns = caller_locals.len();
@@ -1071,15 +1404,19 @@ impl<'a> DriveEnv<'a> {
         self.call_ancestors.pop();
         self.facts = saved_facts;
 
-        // Check if driven body reduced to straight-line `[Let*, Return(Some(ret_expr))]`!
+        // Check if driven body reduced to a single-exit region `[Stmts without Return, Return(Some(ret_expr))]`!
         if driven_body.is_empty() {
             return None;
         }
         let last = driven_body.len() - 1;
-        for st in &driven_body[..last] {
-            if !matches!(st, SirStmt::Let { .. } | SirStmt::Assign { .. }) {
-                return None;
+        if is_recursive_ancestor {
+            for st in &driven_body[..last] {
+                if !matches!(st, SirStmt::Let { .. } | SirStmt::Assign { .. }) {
+                    return None;
+                }
             }
+        } else if stmts_contain_any_return(&driven_body[..last]) {
+            return None;
         }
         if let SirStmt::Return(Some(ret_expr)) = &driven_body[last] {
             hoisted.extend(param_lets);
@@ -1087,6 +1424,360 @@ impl<'a> DriveEnv<'a> {
             return Some(ret_expr.clone());
         }
         None
+    }
+
+    /// **Polyvariant 1st Futamura Projection** (`spec(interp, static_prog)`):
+    ///
+    /// Specializes `while`-based bytecode VMs, DSL interpreters, and finite-state automata
+    /// over statically known program arrays/slices/strings into native register code:
+    /// 1. **Deterministic + Backward-Loop Promoting Driver**: unrolls straight-line VM steps,
+    ///    prunes all non-matching opcode branches, and promotes dynamic backward bytecode jumps
+    ///    (`JZ`/`JNZ`/`JLT ... JMP loop_pc`) into tight native `while` loops with zero `pc` or `prog`!
+    /// 2. **Polyvariant CFG State-Machine Fallback**: for arbitrary unstructured multi-way bytecode
+    ///    graphs (`0 <= pc < limit <= 64`), generates specialized superblocks per static `pc`!
+    fn try_specialize_futamura_while(
+        &mut self,
+        cond: &SirExpr,
+        body: &[SirStmt],
+        locals: &mut Vec<LocalSlot>,
+        report: &mut SuperoptReport,
+    ) -> Option<Vec<SirStmt>> {
+        if self.facts.known_arrays.is_empty() && self.facts.known_strs.is_empty() {
+            return None;
+        }
+        if !body_indexes_known_array(body, &self.facts.known_arrays)
+            && !body_reads_known_str(body, &self.facts.known_strs)
+        {
+            return None;
+        }
+
+        let mut mutated = Vec::new();
+        collect_mutated_slots(body, &mut mutated);
+
+        // Identify the interpreter program counter `pc_slot` if `cond` compares a known integer slot
+        let pc_info = extract_pc_bound_slot(cond, &self.facts.known_ints);
+
+        // --- PHASE A: Speculative Deterministic + Self-Loop Promoting Futamura Unrolling ---
+        let mut spec_facts = self.facts.clone();
+        // Keep only loop-safe static arrays/strings that are never mutated inside `body`
+        spec_facts.known_arrays.retain(|k, _| !mutated.contains(k));
+        spec_facts.known_strs.retain(|k, _| !mutated.contains(k));
+
+        let saved_orig_facts = self.facts.clone();
+        let mut spec_locals = locals.clone();
+        let mut dummy_rep = SuperoptReport::default();
+
+        self.facts = spec_facts;
+        let mut emitted: Vec<SirStmt> = Vec::new();
+        let mut steps = 0usize;
+        let mut halted_cleanly = false;
+
+        while steps < 256 && emitted.len() <= 512 {
+            let mut pre = Vec::new();
+            let step_cond = self.drive_expr(cond.clone(), &mut spec_locals, &mut pre, &mut dummy_rep);
+            let Some(cond_truth) = self.eval_cond_truth(&step_cond) else {
+                break;
+            };
+            if !cond_truth {
+                emitted.extend(pre);
+                halted_cleanly = true;
+                break;
+            }
+            emitted.extend(pre);
+            let cur_pc = pc_info.and_then(|(ps, _)| self.facts.known_ints.get(&ps).copied());
+
+            let mut step_stmts = self.drive_stmts(body.to_vec(), &mut spec_locals, &mut dummy_rep);
+            if let Some((ps, _)) = pc_info {
+                clean_dead_const_lets_and_pc(&mut step_stmts, ps);
+            }
+            steps += 1;
+
+            // Handle top-level `Break` / `Return`
+            if matches!(step_stmts.last(), Some(SirStmt::Break))
+                && !stmts_have_nested_break_or_continue(&step_stmts[..step_stmts.len() - 1])
+                && !stmts_contain_top_break_or_continue(&step_stmts[..step_stmts.len() - 1])
+            {
+                step_stmts.pop();
+                emitted.extend(step_stmts);
+                halted_cleanly = true;
+                break;
+            }
+            if matches!(step_stmts.last(), Some(SirStmt::Return(_)))
+                && !stmts_have_nested_break_or_continue(&step_stmts)
+                && !stmts_contain_top_break_or_continue(&step_stmts[..step_stmts.len() - 1])
+            {
+                emitted.extend(step_stmts);
+                halted_cleanly = true;
+                break;
+            }
+            if stmts_have_any_break_continue_return(&step_stmts) {
+                break;
+            }
+
+            // Check if a dynamic conditional jump at `cur_pc` forms a self-contained native loop!
+            if let (Some((pc_slot, _)), Some(loop_pc)) = (pc_info, cur_pc) {
+                if !self.facts.known_ints.contains_key(&pc_slot) {
+                    if let Some((native_loop_stmts, exit_pc, loop_muts)) = self
+                        .try_promote_vm_backward_loop(
+                            body,
+                            pc_slot,
+                            loop_pc,
+                            &step_stmts,
+                            &mutated,
+                            &mut spec_locals,
+                        )
+                    {
+                        emitted.extend(native_loop_stmts);
+                        for m in loop_muts {
+                            self.facts.invalidate_slot(m);
+                        }
+                        self.facts.known_ints.insert(pc_slot, exit_pc);
+                        self.facts.intervals.insert(pc_slot, Interval::exact(exit_pc));
+                        continue;
+                    }
+                    break;
+                }
+            }
+
+            emitted.extend(step_stmts);
+        }
+
+        if halted_cleanly && steps > 0 {
+            if let Some((pc_slot, _)) = pc_info {
+                clean_dead_const_lets_and_pc(&mut emitted, pc_slot);
+            }
+            *locals = spec_locals;
+            report.supercomp_futamura_projections += 1;
+            report.supercomp_branches_pruned += dummy_rep.supercomp_branches_pruned;
+            report.estimated_cycles_saved += (steps as u64) * 28;
+            report.notes.push(format!(
+                "Futamura 1st Projection (Supercompilation): specialized {steps}-step `while` VM interpreter into zero-dispatch native code"
+            ));
+            return Some(emitted);
+        }
+
+        // Restore original facts before Phase B
+        self.facts = saved_orig_facts.clone();
+
+        // --- PHASE B: Polyvariant CFG State-Machine Specialization (`Switch` over static `pc`) ---
+        let Some((pc_slot, limit)) = pc_info else {
+            return None;
+        };
+        if !(1..=64).contains(&limit)
+            || stmts_have_nested_break_or_continue(body)
+            || stmts_contain_top_break_or_continue(body)
+        {
+            return None;
+        }
+
+        let mut base_loop_facts = PathFacts::default();
+        for (k, v) in &saved_orig_facts.known_arrays {
+            if !mutated.contains(k) {
+                base_loop_facts.known_arrays.insert(*k, v.clone());
+            }
+        }
+        for (k, v) in &saved_orig_facts.known_strs {
+            if !mutated.contains(k) {
+                base_loop_facts.known_strs.insert(*k, *v);
+            }
+        }
+        for (k, v) in &saved_orig_facts.known_ints {
+            if !mutated.contains(k) {
+                base_loop_facts.known_ints.insert(*k, *v);
+                base_loop_facts.intervals.insert(*k, Interval::exact(*v));
+            }
+        }
+
+        let mut cases: Vec<(Vec<i64>, Vec<SirStmt>)> = Vec::new();
+        for k in 0..limit {
+            self.facts = base_loop_facts.clone();
+            self.facts.known_ints.insert(pc_slot, k);
+            self.facts.intervals.insert(pc_slot, Interval::exact(k));
+
+            // Superblock chaining: fuse up to 8 unconditional bytecode transitions `k -> k1 -> k2`!
+            let mut block_stmts = Vec::new();
+            let mut visited_in_chain = vec![k];
+            for _chain in 0..8 {
+                let st = self.drive_stmts(body.to_vec(), locals, report);
+                block_stmts.extend(st);
+                if let Some(&next_pc) = self.facts.known_ints.get(&pc_slot) {
+                    if (0..limit).contains(&next_pc) && !visited_in_chain.contains(&next_pc) {
+                        visited_in_chain.push(next_pc);
+                        continue;
+                    }
+                }
+                break;
+            }
+            clean_trailing_chained_pc(&mut block_stmts, pc_slot);
+            cases.push((vec![k], block_stmts));
+        }
+
+        self.facts = saved_orig_facts;
+        for s in &mutated {
+            self.facts.invalidate_slot(*s);
+        }
+        let d_cond = self.drive_expr(cond.clone(), locals, &mut Vec::new(), report);
+        report.supercomp_futamura_projections += 1;
+        report.estimated_cycles_saved += (limit as u64) * 24;
+        report.notes.push(format!(
+            "Futamura 1st Projection (Polyvariant CFG): specialized {limit}-state `while` interpreter into zero-fetch superblock state machine"
+        ));
+        Some(vec![SirStmt::While {
+            cond: d_cond,
+            body: vec![SirStmt::Switch {
+                scrut: SirExpr::Var(pc_slot),
+                cases,
+                default_body: vec![SirStmt::Break],
+            }],
+        }])
+    }
+
+    /// Recognizes a conditional bytecode backward-jump loop starting at `loop_pc`
+    /// and promotes `[loop_pc .. JMP loop_pc]` into a direct native `SirStmt::While` loop!
+    fn try_promote_vm_backward_loop(
+        &mut self,
+        vm_body: &[SirStmt],
+        pc_slot: usize,
+        loop_pc: i64,
+        step_stmts: &[SirStmt],
+        vm_mutated: &[usize],
+        locals: &mut Vec<LocalSlot>,
+    ) -> Option<(Vec<SirStmt>, i64, Vec<usize>)> {
+        let last_idx = step_stmts.len().checked_sub(1)?;
+        let prefix = &step_stmts[..last_idx];
+        // Ensure `prefix` does not touch `pc_slot` or have control transfers
+        if stmts_mention_slot(prefix, pc_slot) || stmts_have_any_break_continue_return(prefix) {
+            return None;
+        }
+        let SirStmt::If {
+            cond: br_cond,
+            then_body,
+            else_body,
+        } = &step_stmts[last_idx]
+        else {
+            return None;
+        };
+        if expr_mentions_slot(br_cond, pc_slot) {
+            return None;
+        }
+
+        let then_target = extract_block_final_pc(then_body, pc_slot);
+        let else_target = extract_block_final_pc(else_body, pc_slot);
+        let (Some((then_ops, t_pc)), Some((else_ops, e_pc))) = (then_target, else_target) else {
+            return None;
+        };
+
+        // Try two orientations:
+        // Orientation 1: `then` exits (`t_pc != loop_pc`), `else` enters loop body (`e_pc`) which chains back to `loop_pc`!
+        // Orientation 2: `else` exits (`e_pc != loop_pc`), `then` enters loop body (`t_pc`) which chains back to `loop_pc`!
+        for (then_is_exit, exit_ops, exit_pc, cont_ops, start_body_pc) in [
+            (true, &then_ops, t_pc, &else_ops, e_pc),
+            (false, &else_ops, e_pc, &then_ops, t_pc),
+        ] {
+            if exit_pc == loop_pc {
+                continue;
+            }
+            if let Some(chained_ops) =
+                self.chain_straight_line_to_target(vm_body, pc_slot, start_body_pc, loop_pc, vm_mutated, locals)
+            {
+                let while_cond = if then_is_exit {
+                    negate_sir_bool_expr(br_cond.clone())
+                } else {
+                    br_cond.clone()
+                };
+                let mut loop_body = Vec::new();
+                loop_body.extend_from_slice(cont_ops);
+                loop_body.extend(chained_ops);
+                loop_body.extend_from_slice(prefix);
+                clean_dead_const_lets_and_pc(&mut loop_body, pc_slot);
+                if stmts_mention_slot(&loop_body, pc_slot) {
+                    continue;
+                }
+
+                let mut muts = Vec::new();
+                collect_mutated_slots(prefix, &mut muts);
+                collect_mutated_slots(&loop_body, &mut muts);
+                collect_mutated_slots(exit_ops, &mut muts);
+
+                let mut out = Vec::new();
+                out.extend_from_slice(prefix);
+                out.push(SirStmt::While {
+                    cond: while_cond,
+                    body: loop_body,
+                });
+                out.extend_from_slice(exit_ops);
+                out.push(SirStmt::Assign {
+                    slot: pc_slot,
+                    val: SirExpr::Int(exit_pc),
+                });
+                return Some((out, exit_pc, muts));
+            }
+        }
+        None
+    }
+
+    fn chain_straight_line_to_target(
+        &mut self,
+        vm_body: &[SirStmt],
+        pc_slot: usize,
+        start_pc: i64,
+        target_pc: i64,
+        vm_mutated: &[usize],
+        locals: &mut Vec<LocalSlot>,
+    ) -> Option<Vec<SirStmt>> {
+        if start_pc == target_pc {
+            return Some(Vec::new());
+        }
+        let saved = self.facts.clone();
+        let mut chain_facts = PathFacts::default();
+        for (k, v) in &saved.known_arrays {
+            if !vm_mutated.contains(k) {
+                chain_facts.known_arrays.insert(*k, v.clone());
+            }
+        }
+        for (k, v) in &saved.known_strs {
+            if !vm_mutated.contains(k) {
+                chain_facts.known_strs.insert(*k, *v);
+            }
+        }
+        let mut spec_locals = locals.clone();
+        let mut dummy_rep = SuperoptReport::default();
+        self.facts = chain_facts;
+        self.facts.known_ints.insert(pc_slot, start_pc);
+        self.facts.intervals.insert(pc_slot, Interval::exact(start_pc));
+
+        let mut acc_stmts = Vec::new();
+        let mut cur = start_pc;
+        let mut reached = false;
+        for _ in 0..32 {
+            let mut st = self.drive_stmts(vm_body.to_vec(), &mut spec_locals, &mut dummy_rep);
+            if stmts_have_any_break_continue_return(&st) {
+                break;
+            }
+            let Some(&next_pc) = self.facts.known_ints.get(&pc_slot) else {
+                break;
+            };
+            strip_pc_assigns(&mut st, pc_slot);
+            if stmts_mention_slot(&st, pc_slot) {
+                break;
+            }
+            acc_stmts.extend(st);
+            if next_pc == target_pc {
+                reached = true;
+                break;
+            }
+            if next_pc == cur {
+                break;
+            }
+            cur = next_pc;
+        }
+        self.facts = saved;
+        if reached {
+            *locals = spec_locals;
+            Some(acc_stmts)
+        } else {
+            None
+        }
     }
 }
 
@@ -1760,19 +2451,124 @@ fn stmts_always_return(stmts: &[SirStmt]) -> bool {
     false
 }
 
+fn collect_mutated_slots_expr(e: &SirExpr, out: &mut Vec<usize>) {
+    match e {
+        SirExpr::StdCall {
+            func:
+                StdFn::SliceSet { .. }
+                | StdFn::ArraySort
+                | StdFn::ArrayReverse
+                | StdFn::BufWrite
+                | StdFn::BufFill
+                | StdFn::BufCopy
+                | StdFn::AtomicStore
+                | StdFn::AtomicFetchAdd
+                | StdFn::AtomicCas
+                | StdFn::FreeBuf,
+            args,
+        } => {
+            if let Some(SirExpr::Var(s)) = args.first() {
+                if !out.contains(s) {
+                    out.push(*s);
+                }
+            }
+            for a in args {
+                collect_mutated_slots_expr(a, out);
+            }
+        }
+        SirExpr::Call { args, .. } => {
+            for a in args {
+                match a {
+                    SirExpr::Var(s) => {
+                        if !out.contains(s) {
+                            out.push(*s);
+                        }
+                    }
+                    SirExpr::StdCall {
+                        func: StdFn::SliceFromArray | StdFn::SliceFromBuf,
+                        args: sargs,
+                    } => {
+                        if let Some(SirExpr::Var(s)) = sargs.first() {
+                            if !out.contains(s) {
+                                out.push(*s);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                collect_mutated_slots_expr(a, out);
+            }
+        }
+        SirExpr::StdCall { args, .. } => {
+            for a in args {
+                collect_mutated_slots_expr(a, out);
+            }
+        }
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => {
+            collect_mutated_slots_expr(lhs, out);
+            collect_mutated_slots_expr(rhs, out);
+        }
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a) => collect_mutated_slots_expr(a, out),
+        SirExpr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        }
+        | SirExpr::Clamp(a, b, c)
+        | SirExpr::Fma { a, b, c } => {
+            collect_mutated_slots_expr(a, out);
+            collect_mutated_slots_expr(b, out);
+            collect_mutated_slots_expr(c, out);
+        }
+        _ => {}
+    }
+}
+
 fn collect_mutated_slots(stmts: &[SirStmt], out: &mut Vec<usize>) {
     for st in stmts {
         match st {
-            SirStmt::Assign { slot, .. }
-            | SirStmt::IndexAssign {
-                base_slot: slot, ..
+            SirStmt::Assign { slot, val } => {
+                if !out.contains(slot) {
+                    out.push(*slot);
+                }
+                collect_mutated_slots_expr(val, out);
             }
-            | SirStmt::FieldAssign {
-                base_slot: slot, ..
+            SirStmt::Let { init, .. } | SirStmt::Expr(init) | SirStmt::Return(Some(init)) => {
+                collect_mutated_slots_expr(init, out);
+            }
+            SirStmt::IndexAssign {
+                base_slot: slot,
+                idx,
+                val,
             } => {
                 if !out.contains(slot) {
                     out.push(*slot);
                 }
+                collect_mutated_slots_expr(idx, out);
+                collect_mutated_slots_expr(val, out);
+            }
+            SirStmt::FieldAssign {
+                base_slot: slot,
+                val,
+                ..
+            } => {
+                if !out.contains(slot) {
+                    out.push(*slot);
+                }
+                collect_mutated_slots_expr(val, out);
             }
             SirStmt::If {
                 then_body,
@@ -1817,6 +2613,9 @@ fn stmt_indexes_known_array(st: &SirStmt, known: &HashMap<usize, Vec<i64>>) -> b
         SirStmt::Let { init, .. } | SirStmt::Assign { val: init, .. } | SirStmt::Expr(init) => {
             expr_indexes_known_array(init, known)
         }
+        SirStmt::IndexAssign { idx, val, .. } => {
+            expr_indexes_known_array(idx, known) || expr_indexes_known_array(val, known)
+        }
         SirStmt::If {
             cond,
             then_body,
@@ -1825,6 +2624,15 @@ fn stmt_indexes_known_array(st: &SirStmt, known: &HashMap<usize, Vec<i64>>) -> b
             expr_indexes_known_array(cond, known)
                 || body_indexes_known_array(then_body, known)
                 || body_indexes_known_array(else_body, known)
+        }
+        SirStmt::Switch {
+            scrut,
+            cases,
+            default_body,
+        } => {
+            expr_indexes_known_array(scrut, known)
+                || cases.iter().any(|(_, b)| body_indexes_known_array(b, known))
+                || body_indexes_known_array(default_body, known)
         }
         _ => false,
     }
@@ -1835,15 +2643,355 @@ fn expr_indexes_known_array(e: &SirExpr, known: &HashMap<usize, Vec<i64>>) -> bo
         SirExpr::Index { base_slot, idx, .. } => {
             known.contains_key(base_slot) || expr_indexes_known_array(idx, known)
         }
+        SirExpr::StdCall {
+            func: StdFn::SliceGet { .. },
+            args,
+        } => {
+            matches!(args.first(), Some(SirExpr::Var(s)) if known.contains_key(s))
+                || args.iter().any(|a| expr_indexes_known_array(a, known))
+        }
         SirExpr::Unary { expr, .. } => expr_indexes_known_array(expr, known),
         SirExpr::Binary { lhs, rhs, .. } => {
             expr_indexes_known_array(lhs, known) || expr_indexes_known_array(rhs, known)
+        }
+        SirExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            expr_indexes_known_array(cond, known)
+                || expr_indexes_known_array(then_val, known)
+                || expr_indexes_known_array(else_val, known)
         }
         SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
             args.iter().any(|a| expr_indexes_known_array(a, known))
         }
         _ => false,
     }
+}
+
+fn body_reads_known_str(stmts: &[SirStmt], known: &HashMap<usize, usize>) -> bool {
+    if known.is_empty() {
+        return false;
+    }
+    known.keys().any(|&s| stmts_mention_slot(stmts, s))
+}
+
+fn extract_pc_bound_slot(cond: &SirExpr, known_ints: &HashMap<usize, i64>) -> Option<(usize, i64)> {
+    match cond {
+        SirExpr::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+            ..
+        } => extract_pc_bound_slot(rhs, known_ints)
+            .or_else(|| extract_pc_bound_slot(lhs, known_ints)),
+        SirExpr::Binary {
+            op: BinOp::Lt,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let SirExpr::Var(pc_slot) = lhs.as_ref() else {
+                return None;
+            };
+            if !known_ints.contains_key(pc_slot) {
+                return None;
+            }
+            match rhs.as_ref() {
+                SirExpr::Int(lim) => Some((*pc_slot, *lim)),
+                _ => Some((*pc_slot, 0)),
+            }
+        }
+        SirExpr::Binary {
+            op: BinOp::Le,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let SirExpr::Var(pc_slot) = lhs.as_ref() else {
+                return None;
+            };
+            if !known_ints.contains_key(pc_slot) {
+                return None;
+            }
+            match rhs.as_ref() {
+                SirExpr::Int(lim) => Some((*pc_slot, lim.saturating_add(1))),
+                _ => Some((*pc_slot, 0)),
+            }
+        }
+        SirExpr::Binary {
+            op: BinOp::Ne,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let SirExpr::Var(pc_slot) = lhs.as_ref() else {
+                return None;
+            };
+            if !known_ints.contains_key(pc_slot) {
+                return None;
+            }
+            match rhs.as_ref() {
+                SirExpr::Int(lim) => Some((*pc_slot, *lim)),
+                _ => Some((*pc_slot, 0)),
+            }
+        }
+        SirExpr::Var(flag_slot) => {
+            let _ = known_ints;
+            Some((*flag_slot, 0))
+        }
+        _ => None,
+    }
+}
+
+fn clean_dead_const_lets_and_pc(stmts: &mut Vec<SirStmt>, pc_slot: usize) {
+    // 1. Remove overwritten straight-line `Assign { slot: pc_slot, val: Int(_) }` when a later
+    //    `Assign { slot: pc_slot, .. }` or end-of-VM occurs without reading `pc_slot`.
+    let mut i = 0;
+    while i < stmts.len() {
+        let is_const_pc_assign = matches!(
+            &stmts[i],
+            SirStmt::Assign { slot, val: SirExpr::Int(_) } if *slot == pc_slot
+        );
+        if is_const_pc_assign && !stmts_mention_slot(&stmts[i + 1..], pc_slot) {
+            // Keep ONLY the final pc assignment if it's the last statement; otherwise drop dead pc write!
+            let later_pc_write = stmts[i + 1..].iter().any(|st| {
+                matches!(st, SirStmt::Assign { slot, .. } if *slot == pc_slot)
+            });
+            if later_pc_write || i + 1 < stmts.len() {
+                stmts.remove(i);
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    // 2. Remove dead constant `Let { slot, init: Int(_) | Bool(_) | StrId(_) }` never referenced again!
+    let mut j = 0;
+    while j < stmts.len() {
+        if let SirStmt::Let { slot, init } = &stmts[j] {
+            let s = *slot;
+            if matches!(init, SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::StrId(_))
+                && !stmts_mention_slot(&stmts[j + 1..], s)
+            {
+                stmts.remove(j);
+                continue;
+            }
+        }
+        j += 1;
+    }
+}
+
+fn clean_trailing_chained_pc(stmts: &mut Vec<SirStmt>, pc_slot: usize) {
+    // Drop intermediate `Assign { slot: pc_slot, val: Int(_) }` when another unconditional `Assign` to `pc_slot` follows
+    let mut i = 0;
+    while i < stmts.len() {
+        let is_pc_const = matches!(
+            &stmts[i],
+            SirStmt::Assign { slot, val: SirExpr::Int(_) } if *slot == pc_slot
+        );
+        if is_pc_const {
+            let has_later_top_pc_assign = stmts[i + 1..]
+                .iter()
+                .any(|st| matches!(st, SirStmt::Assign { slot, .. } if *slot == pc_slot));
+            let read_before_assign = stmts[i + 1..].iter().any(|st| match st {
+                SirStmt::Assign { slot, val } if *slot == pc_slot => expr_mentions_slot(val, pc_slot),
+                other => stmts_mention_slot(std::slice::from_ref(other), pc_slot),
+            });
+            if has_later_top_pc_assign && !read_before_assign {
+                stmts.remove(i);
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn strip_pc_assigns(stmts: &mut Vec<SirStmt>, pc_slot: usize) {
+    stmts.retain(|st| !matches!(st, SirStmt::Assign { slot, val: SirExpr::Int(_) } if *slot == pc_slot));
+    clean_dead_const_lets_and_pc(stmts, pc_slot);
+}
+
+fn extract_block_final_pc(stmts: &[SirStmt], pc_slot: usize) -> Option<(Vec<SirStmt>, i64)> {
+    let mut cleaned = stmts.to_vec();
+    clean_trailing_chained_pc(&mut cleaned, pc_slot);
+    let last = cleaned.pop()?;
+    let SirStmt::Assign {
+        slot,
+        val: SirExpr::Int(target_pc),
+    } = last
+    else {
+        return None;
+    };
+    if slot != pc_slot
+        || stmts_mention_slot(&cleaned, pc_slot)
+        || stmts_have_any_break_continue_return(&cleaned)
+    {
+        return None;
+    }
+    clean_dead_const_lets_and_pc(&mut cleaned, pc_slot);
+    Some((cleaned, target_pc))
+}
+
+fn negate_sir_bool_expr(e: SirExpr) -> SirExpr {
+    match e {
+        SirExpr::Bool(b) => SirExpr::Bool(!b),
+        SirExpr::Unary {
+            op: UnaryOp::Not,
+            expr,
+        } => *expr,
+        SirExpr::Binary {
+            op,
+            lhs,
+            rhs,
+            lhs_iv,
+            rhs_iv,
+        } => {
+            let inv = match op {
+                BinOp::Eq => Some(BinOp::Ne),
+                BinOp::Ne => Some(BinOp::Eq),
+                BinOp::Lt => Some(BinOp::Ge),
+                BinOp::Le => Some(BinOp::Gt),
+                BinOp::Gt => Some(BinOp::Le),
+                BinOp::Ge => Some(BinOp::Lt),
+                _ => None,
+            };
+            if let Some(nop) = inv {
+                SirExpr::Binary {
+                    op: nop,
+                    lhs,
+                    rhs,
+                    lhs_iv,
+                    rhs_iv,
+                }
+            } else {
+                SirExpr::Unary {
+                    op: UnaryOp::Not,
+                    expr: Box::new(SirExpr::Binary {
+                        op,
+                        lhs,
+                        rhs,
+                        lhs_iv,
+                        rhs_iv,
+                    }),
+                }
+            }
+        }
+        other => SirExpr::Unary {
+            op: UnaryOp::Not,
+            expr: Box::new(other),
+        },
+    }
+}
+
+fn stmts_contain_any_return(stmts: &[SirStmt]) -> bool {
+    for st in stmts {
+        match st {
+            SirStmt::Return(_) => return true,
+            SirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if stmts_contain_any_return(then_body) || stmts_contain_any_return(else_body) {
+                    return true;
+                }
+            }
+            SirStmt::While { body, .. } | SirStmt::ForRange { body, .. } => {
+                if stmts_contain_any_return(body) {
+                    return true;
+                }
+            }
+            SirStmt::Switch {
+                cases,
+                default_body,
+                ..
+            } => {
+                if cases.iter().any(|(_, b)| stmts_contain_any_return(b))
+                    || stmts_contain_any_return(default_body)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn stmts_have_any_break_continue_return(stmts: &[SirStmt]) -> bool {
+    for st in stmts {
+        match st {
+            SirStmt::Break | SirStmt::Continue | SirStmt::Return(_) => return true,
+            SirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if stmts_have_any_break_continue_return(then_body)
+                    || stmts_have_any_break_continue_return(else_body)
+                {
+                    return true;
+                }
+            }
+            SirStmt::Switch {
+                cases,
+                default_body,
+                ..
+            } => {
+                if cases.iter().any(|(_, b)| stmts_have_any_break_continue_return(b))
+                    || stmts_have_any_break_continue_return(default_body)
+                {
+                    return true;
+                }
+            }
+            SirStmt::While { body, .. } | SirStmt::ForRange { body, .. } => {
+                if stmts_contain_any_return(body) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn stmts_contain_top_break_or_continue(stmts: &[SirStmt]) -> bool {
+    stmts
+        .iter()
+        .any(|st| matches!(st, SirStmt::Break | SirStmt::Continue | SirStmt::Return(_)))
+}
+
+fn stmts_have_nested_break_or_continue(stmts: &[SirStmt]) -> bool {
+    for st in stmts {
+        match st {
+            SirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                if stmts_have_any_break_continue_return(then_body)
+                    || stmts_have_any_break_continue_return(else_body)
+                {
+                    return true;
+                }
+            }
+            SirStmt::Switch {
+                cases,
+                default_body,
+                ..
+            } => {
+                if cases.iter().any(|(_, b)| stmts_have_any_break_continue_return(b))
+                    || stmts_have_any_break_continue_return(default_body)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn body_has_break_or_continue_or_return(stmts: &[SirStmt]) -> bool {
@@ -2318,7 +3466,7 @@ fn remap_stmts(stmts: &[SirStmt], map: &HashMap<usize, usize>) -> Vec<SirStmt> {
                 len,
                 non_temporal,
             } => SirStmt::SimdVecLoop {
-                kind: *kind,
+                kind: kind.remap_slot(&m),
                 dst_slot: m(dst_slot),
                 src_a: m(src_a),
                 src_b: src_b.map(|s| m(&s)),

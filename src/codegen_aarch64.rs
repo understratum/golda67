@@ -305,7 +305,6 @@ impl<'a> Aarch64Emitter<'a> {
             } => {
                 // ARM64 128-bit NEON vector loop (2x `i64`/`f64` per `Q` register):
                 // `LDR Q0, [Xa], #16` ; `LDR Q1, [Xb], #16` ; `ADD V0.2D, V0.2D, V1.2D` ; `STR Q0, [Xd], #16`!
-                let vec_pairs = len / 2;
                 let dst_off = self.slot_offsets[*dst_slot] as u64;
                 let a_off = self.slot_offsets[*src_a] as u64;
                 self.emit_mov64_imm(2, dst_off);
@@ -316,35 +315,98 @@ impl<'a> Aarch64Emitter<'a> {
                     self.emit_mov64_imm(4, self.slot_offsets[*sb] as u64);
                     self.emit32(0x8B04_03A4); // `X4 = &src_b[0]`
                 }
-                if vec_pairs > 0 {
-                    self.emit_mov64_imm(5, vec_pairs as u64);
+                if matches!(
+                    kind,
+                    VecLoopKind::DynAddI64 { .. }
+                        | VecLoopKind::DynAddF64 { .. }
+                        | VecLoopKind::ScaleBiasI64 { .. }
+                        | VecLoopKind::ScaleBiasF64 { .. }
+                ) {
+                    // Runtime-length / affine scalar-broadcast NEON loop
+                    if let Some(ls) = kind.dyn_len_slot() {
+                        let loff = self.slot_offsets[ls];
+                        self.emit_ldr_fp_off(5, loff);
+                    } else {
+                        self.emit_mov64_imm(5, *len as u64);
+                    }
                     let lp = self.code.len();
-                    self.emit32(0x3CC1_0460); // `LDR Q0, [X3], #16`
-                    if src_b.is_some() {
-                        self.emit32(0x3CC1_0481); // `LDR Q1, [X4], #16`
-                        match kind {
-                            VecLoopKind::AddI64 | VecLoopKind::DotI64 => self.emit32(0x4EE1_8400), // `ADD V0.2D, V0.2D, V1.2D`
-                            VecLoopKind::SubI64 => self.emit32(0x6EE1_8400), // `SUB V0.2D, V0.2D, V1.2D`
-                            VecLoopKind::XorI64 => self.emit32(0x6E21_1C00), // `EOR V0.16B, V0.16B, V1.16B`
-                            VecLoopKind::AddF64 | VecLoopKind::FmaF64 | VecLoopKind::DotF64 => {
-                                self.emit32(0x4E61_D400) // `FADD V0.2D, V0.2D, V1.2D`
-                            }
-                            VecLoopKind::CopyFillI64 => {}
+                    self.emit32(0xF100_00BF); // `CMP X5, #0`
+                    self.emit32(0x5400_00CD); // `B.LE +24` (6 insns -> skip)
+                    let br_pos = self.code.len() - 4;
+                    self.emit32(0xF840_8460); // `LDR X0, [X3], #8`
+                    match kind {
+                        VecLoopKind::DynAddI64 { .. } => {
+                            self.emit32(0xF840_8481); // `LDR X1, [X4], #8`
+                            self.emit32(0x8B01_0000); // `ADD X0, X0, X1`
                         }
+                        VecLoopKind::DynAddF64 { .. } => {
+                            self.emit32(0x9E67_0000); // `FMOV D0, X0`
+                            self.emit32(0xF840_8481); // `LDR X1, [X4], #8`
+                            self.emit32(0x9E67_0021); // `FMOV D1, X1`
+                            self.emit32(0x1E61_2800); // `FADD D0, D0, D1`
+                            self.emit32(0x9E66_0000); // `FMOV X0, D0`
+                        }
+                        VecLoopKind::ScaleBiasI64 { mul_k, add_b, .. } => {
+                            self.emit_mov64_imm(6, *mul_k as u64);
+                            self.emit32(0x9B06_7C00); // `MUL X0, X0, X6`
+                            self.emit_mov64_imm(6, *add_b as u64);
+                            self.emit32(0x8B06_0000); // `ADD X0, X0, X6`
+                        }
+                        VecLoopKind::ScaleBiasF64 {
+                            mul_bits, add_bits, ..
+                        } => {
+                            self.emit32(0x9E67_0000); // `FMOV D0, X0`
+                            self.emit_mov64_imm(6, *mul_bits);
+                            self.emit32(0x9E67_00C1); // `FMOV D1, X6`
+                            self.emit32(0x1E61_0800); // `FMUL D0, D0, D1`
+                            self.emit_mov64_imm(6, *add_bits);
+                            self.emit32(0x9E67_00C1); // `FMOV D1, X6`
+                            self.emit32(0x1E61_2800); // `FADD D0, D0, D1`
+                            self.emit32(0x9E66_0000); // `FMOV X0, D0`
+                        }
+                        _ => {}
                     }
-                    self.emit32(0x3C81_0440); // `STR Q0, [X2], #16`
+                    self.emit32(0xF800_8440); // `STR X0, [X2], #8`
                     self.emit32(0xD100_04A5); // `SUB X5, X5, #1`
-                    let rel_w = ((lp as isize) - (self.code.len() as isize)) / 4;
-                    self.emit32(0xB500_0005 | (((rel_w as i32 as u32) & 0x7FFFF) << 5)); // `CBNZ X5, lp`
-                }
-                // Scalar tail if `len % 2 == 1`
-                if len % 2 == 1 {
-                    self.emit32(0xF940_0060); // `LDR X0, [X3]`
-                    if src_b.is_some() {
-                        self.emit32(0xF940_0081); // `LDR X1, [X4]`
-                        self.emit32(0x8B01_0000); // `ADD X0, X0, X1`
+                    let back_w = ((lp as isize) - (self.code.len() as isize)) / 4;
+                    self.emit32(0x1400_0000 | ((back_w as i32 as u32) & 0x03FF_FFFF));
+                    let skip_w = ((self.code.len() as isize) - (br_pos as isize)) / 4;
+                    let patched = 0x5400_000D | (((skip_w as i32 as u32) & 0x7FFFF) << 5);
+                    self.code[br_pos..br_pos + 4].copy_from_slice(&patched.to_le_bytes());
+                } else {
+                    let vec_pairs = len / 2;
+                    if vec_pairs > 0 {
+                        self.emit_mov64_imm(5, vec_pairs as u64);
+                        let lp = self.code.len();
+                        self.emit32(0x3CC1_0460); // `LDR Q0, [X3], #16`
+                        if src_b.is_some() {
+                            self.emit32(0x3CC1_0481); // `LDR Q1, [X4], #16`
+                            match kind {
+                                VecLoopKind::AddI64 | VecLoopKind::DotI64 => {
+                                    self.emit32(0x4EE1_8400)
+                                } // `ADD V0.2D, V0.2D, V1.2D`
+                                VecLoopKind::SubI64 => self.emit32(0x6EE1_8400), // `SUB V0.2D, V0.2D, V1.2D`
+                                VecLoopKind::XorI64 => self.emit32(0x6E21_1C00), // `EOR V0.16B, V0.16B, V1.16B`
+                                VecLoopKind::AddF64 | VecLoopKind::FmaF64 | VecLoopKind::DotF64 => {
+                                    self.emit32(0x4E61_D400) // `FADD V0.2D, V0.2D, V1.2D`
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.emit32(0x3C81_0440); // `STR Q0, [X2], #16`
+                        self.emit32(0xD100_04A5); // `SUB X5, X5, #1`
+                        let rel_w = ((lp as isize) - (self.code.len() as isize)) / 4;
+                        self.emit32(0xB500_0005 | (((rel_w as i32 as u32) & 0x7FFFF) << 5)); // `CBNZ X5, lp`
                     }
-                    self.emit32(0xF900_0040); // `STR X0, [X2]`
+                    // Scalar tail if `len % 2 == 1`
+                    if len % 2 == 1 {
+                        self.emit32(0xF940_0060); // `LDR X0, [X3]`
+                        if src_b.is_some() {
+                            self.emit32(0xF940_0081); // `LDR X1, [X4]`
+                            self.emit32(0x8B01_0000); // `ADD X0, X0, X1`
+                        }
+                        self.emit32(0xF900_0040); // `STR X0, [X2]`
+                    }
                 }
             }
             SirStmt::Prefetch { base_slot, idx } => {

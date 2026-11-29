@@ -43,6 +43,8 @@ struct SsaMemState {
     gvn_available: HashMap<ValueKey, (usize, u32)>,
     /// Known scalar constants at current SSA version
     const_val: HashMap<(usize, u32), SirExpr>,
+    /// SSA scalar copy-propagation table: `(slot, ver) -> (src_slot, src_ver)`
+    copy_alias: HashMap<(usize, u32), (usize, u32)>,
     /// MemorySSA Store-to-Load table: `(base_slot, mem_ver, idx_key) -> stored pure SirExpr`
     store_forward: HashMap<(usize, u32, ValueKey), SirExpr>,
 }
@@ -245,6 +247,30 @@ fn run_dse_block(stmts: &mut Vec<SirStmt>, report: &mut SuperoptReport) {
             idx += 1;
         }
     }
+
+    // Eliminate block-local trailing dead scalar assignments (`let mut x = ...; ...; x = 0` with no read of `x` after `idx`)!
+    let mut local_lets = HashSet::new();
+    let mut i = 0;
+    while i < stmts.len() {
+        if let SirStmt::Let { slot, .. } = &stmts[i] {
+            local_lets.insert(*slot);
+            i += 1;
+            continue;
+        }
+        if let SirStmt::Assign { slot, val } = &stmts[i] {
+            if local_lets.contains(slot) && is_side_effect_free(val) {
+                let mut later_reads = HashSet::new();
+                collect_read_slots_stmts(&stmts[i + 1..], &mut later_reads);
+                if !later_reads.contains(slot) {
+                    stmts.remove(i);
+                    report.dse_eliminations += 1;
+                    report.estimated_cycles_saved += 6;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
 }
 
 fn run_gvn_memssa_block(
@@ -257,10 +283,32 @@ fn run_gvn_memssa_block(
         match stmt {
             SirStmt::Let { slot, init } => {
                 rewrite_expr_gvn_mem(init, state, report);
+                let mut expr_mems = HashSet::new();
+                collect_expr_mem_mutations(init, locals.len(), &mut expr_mems);
+                for m in expr_mems {
+                    state.bump_mem(m);
+                }
                 let vk = state.value_key(init);
                 let new_ver = state.bump_scalar(*slot);
                 if matches!(init, SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::FloatBits(_)) {
                     state.const_val.insert((*slot, new_ver), init.clone());
+                } else if let SirExpr::Var(src) = init {
+                    if *src != *slot
+                        && locals[*slot].ty == locals[*src].ty
+                        && matches!(
+                            locals[*slot].ty,
+                            Type::Int(_)
+                                | Type::BitInt { .. }
+                                | Type::Bool
+                                | Type::Enum(_)
+                                | Type::Float(_)
+                                | Type::F32
+                        )
+                    {
+                        state
+                            .copy_alias
+                            .insert((*slot, new_ver), (*src, state.ver(*src)));
+                    }
                 } else if let Some(k) = vk {
                     // Record non-trivial available expression for GVN!
                     if !matches!(k, ValueKey::SlotVer(_, _))
@@ -272,6 +320,11 @@ fn run_gvn_memssa_block(
             }
             SirStmt::Assign { slot, val } => {
                 rewrite_expr_gvn_mem(val, state, report);
+                let mut expr_mems = HashSet::new();
+                collect_expr_mem_mutations(val, locals.len(), &mut expr_mems);
+                for m in expr_mems {
+                    state.bump_mem(m);
+                }
                 let vk = state.value_key(val);
                 let new_ver = state.bump_scalar(*slot);
                 if matches!(val, SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::FloatBits(_)) {
@@ -325,6 +378,11 @@ fn run_gvn_memssa_block(
             }
             SirStmt::Expr(e) | SirStmt::Return(Some(e)) => {
                 rewrite_expr_gvn_mem(e, state, report);
+                let mut expr_mems = HashSet::new();
+                collect_expr_mem_mutations(e, locals.len(), &mut expr_mems);
+                for m in expr_mems {
+                    state.bump_mem(m);
+                }
             }
             SirStmt::If {
                 cond,
@@ -503,6 +561,19 @@ fn rewrite_expr_gvn_mem(expr: &mut SirExpr, state: &SsaMemState, report: &mut Su
             }
         }
         _ => {}
+    }
+
+    // 1b. SSA Scalar Copy-Propagation (`let x = src` -> replace `Var(x)` with `Var(src)` when `src` still has `src_ver`)!
+    if let SirExpr::Var(s) = expr {
+        let cur_v = state.ver(*s);
+        if let Some(&(src_slot, src_ver)) = state.copy_alias.get(&(*s, cur_v)) {
+            if state.ver(src_slot) == src_ver {
+                *expr = SirExpr::Var(src_slot);
+                report.ssa_gvn_eliminations += 1;
+                report.estimated_cycles_saved += 2;
+                return;
+            }
+        }
     }
 
     // 2. Global Value Numbering (GVN + Memory-aware redundant load elimination)!
@@ -1027,6 +1098,7 @@ fn count_slot_reads_stmt(s: &SirStmt, target: usize) -> usize {
             args.iter().map(|a| count_slot_reads_expr(a, target)).sum()
         }
         SirStmt::SimdVecLoop {
+            kind,
             dst_slot,
             src_a,
             src_b,
@@ -1035,6 +1107,7 @@ fn count_slot_reads_stmt(s: &SirStmt, target: usize) -> usize {
             usize::from(*dst_slot == target)
                 + usize::from(*src_a == target)
                 + src_b.map_or(0, |b| usize::from(b == target))
+                + kind.dyn_len_slot().map_or(0, |l| usize::from(l == target))
         }
         SirStmt::Prefetch { base_slot, idx } => {
             usize::from(*base_slot == target) + count_slot_reads_expr(idx, target)
@@ -1268,6 +1341,104 @@ fn count_slot_writes(stmts: &[SirStmt], slot: usize) -> usize {
     usize::from(m.contains(&slot))
 }
 
+fn collect_expr_mem_mutations(e: &SirExpr, num_locals: usize, mems: &mut HashSet<usize>) {
+    match e {
+        SirExpr::StdCall {
+            func:
+                StdFn::BufWrite
+                | StdFn::BufFill
+                | StdFn::BufCopy
+                | StdFn::DmaWrite
+                | StdFn::DmaSubmit
+                | StdFn::DmaComplete
+                | StdFn::DmaFree
+                | StdFn::AtomicStore
+                | StdFn::AtomicFetchAdd
+                | StdFn::AtomicCas
+                | StdFn::ArraySort
+                | StdFn::ArrayReverse
+                | StdFn::FreeBuf,
+            args,
+        } => {
+            if let Some(SirExpr::Var(bs)) = args.first() {
+                mems.insert(*bs);
+            }
+            for a in args {
+                collect_expr_mem_mutations(a, num_locals, mems);
+            }
+        }
+        SirExpr::StdCall {
+            func: StdFn::SliceSet { .. },
+            args,
+        } => {
+            // Mutating through a slice variable may alias any local array/buffer in scope!
+            for s in 0..num_locals {
+                mems.insert(s);
+            }
+            for a in args {
+                collect_expr_mem_mutations(a, num_locals, mems);
+            }
+        }
+        SirExpr::Call { args, .. } => {
+            for a in args {
+                match a {
+                    SirExpr::StdCall {
+                        func: StdFn::SliceFromArray | StdFn::SliceFromBuf,
+                        args: sargs,
+                    } => {
+                        if let Some(SirExpr::Var(bs)) = sargs.first() {
+                            mems.insert(*bs);
+                        }
+                    }
+                    SirExpr::Var(_) => {
+                        // A slice `Var` passed to a call may alias a local array!
+                        for s in 0..num_locals {
+                            mems.insert(s);
+                        }
+                    }
+                    _ => {}
+                }
+                collect_expr_mem_mutations(a, num_locals, mems);
+            }
+        }
+        SirExpr::StdCall { args, .. } => {
+            for a in args {
+                collect_expr_mem_mutations(a, num_locals, mems);
+            }
+        }
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => {
+            collect_expr_mem_mutations(lhs, num_locals, mems);
+            collect_expr_mem_mutations(rhs, num_locals, mems);
+        }
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a) => collect_expr_mem_mutations(a, num_locals, mems),
+        SirExpr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        }
+        | SirExpr::Clamp(a, b, c)
+        | SirExpr::Fma { a, b, c } => {
+            collect_expr_mem_mutations(a, num_locals, mems);
+            collect_expr_mem_mutations(b, num_locals, mems);
+            collect_expr_mem_mutations(c, num_locals, mems);
+        }
+        _ => {}
+    }
+}
+
 fn collect_mutations(
     stmts: &[SirStmt],
     scalars: &mut HashSet<usize>,
@@ -1275,19 +1446,21 @@ fn collect_mutations(
 ) {
     for s in stmts {
         match s {
-            SirStmt::Let { slot, .. } | SirStmt::Assign { slot, .. } => {
+            SirStmt::Let { slot, init } | SirStmt::Assign { slot, val: init } => {
                 scalars.insert(*slot);
+                collect_expr_mem_mutations(init, 64, mems);
             }
-            SirStmt::IndexAssign { base_slot, .. } | SirStmt::FieldAssign { base_slot, .. } => {
+            SirStmt::IndexAssign { base_slot, idx, val } => {
                 mems.insert(*base_slot);
+                collect_expr_mem_mutations(idx, 64, mems);
+                collect_expr_mem_mutations(val, 64, mems);
             }
-            SirStmt::Expr(SirExpr::StdCall {
-                func: StdFn::BufWrite | StdFn::FreeBuf,
-                args,
-            }) => {
-                if let Some(SirExpr::Var(bs)) = args.first() {
-                    mems.insert(*bs);
-                }
+            SirStmt::FieldAssign { base_slot, val, .. } => {
+                mems.insert(*base_slot);
+                collect_expr_mem_mutations(val, 64, mems);
+            }
+            SirStmt::Expr(e) | SirStmt::Return(Some(e)) => {
+                collect_expr_mem_mutations(e, 64, mems);
             }
             SirStmt::If {
                 then_body,
@@ -1477,6 +1650,7 @@ pub fn collect_read_slots_stmts(stmts: &[SirStmt], out: &mut HashSet<usize>) {
                 collect_read_slots_stmts(default_body, out);
             }
             SirStmt::SimdVecLoop {
+                kind,
                 dst_slot,
                 src_a,
                 src_b,
@@ -1486,6 +1660,9 @@ pub fn collect_read_slots_stmts(stmts: &[SirStmt], out: &mut HashSet<usize>) {
                 out.insert(*src_a);
                 if let Some(sb) = src_b {
                     out.insert(*sb);
+                }
+                if let Some(ls) = kind.dyn_len_slot() {
+                    out.insert(ls);
                 }
             }
             SirStmt::Prefetch { base_slot, idx } => {

@@ -18,13 +18,28 @@ static INCREMENTAL_FUNC_CACHE: Mutex<Option<HashMap<u64, (SirFunc, SuperoptRepor
     Mutex::new(None);
 
 fn fnv1a_hash_func(func: &SirFunc, tier: OptTier, cpu: &CpuFeatures) -> u64 {
-    let repr = format!("{tier:?}:{}:{:?}", cpu.profile_name, func);
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in repr.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
+    use std::hash::{Hash, Hasher};
+    struct Fnv1aHasher(u64);
+    impl Hasher for Fnv1aHasher {
+        #[inline]
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        #[inline]
+        fn write(&mut self, bytes: &[u8]) {
+            let mut h = self.0;
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            self.0 = h;
+        }
     }
-    h
+    let mut hasher = Fnv1aHasher(0xcbf2_9ce4_8422_2325);
+    tier.hash(&mut hasher);
+    cpu.profile_name.hash(&mut hasher);
+    func.hash(&mut hasher);
+    hasher.finish()
 }
 
 pub fn optimize_program_with_tier(
@@ -76,7 +91,12 @@ pub fn optimize_program_with_tier(
                 .into_iter()
                 .map(|f| {
                     let st_ref = &structs;
-                    s.spawn(move || optimize_single_function_cached(f, st_ref, tier, cpu))
+                    std::thread::Builder::new()
+                        .stack_size(16 * 1024 * 1024)
+                        .spawn_scoped(s, move || {
+                            optimize_single_function_cached(f, st_ref, tier, cpu)
+                        })
+                        .expect("spawn optimizer worker")
                 })
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
@@ -166,12 +186,18 @@ fn optimize_single_function_cached(
         crate::stoke::run_stoke_pass(&mut func, cpu, &mut rep);
     }
 
-    // 8. General Auto-Vectorizer + Non-Temporal Streaming Stores (`O2`/`O3`)
+    // 8. Post-Superopt / Post-EGraph SSA Copy-Propagation, LICM & Dead-Store Cleanup (`O2`/`O3`):
+    //    eliminates dead stores (e.g. `x = 0` after Kernighan `popcnt` collapse) and forwards copies!
+    if matches!(tier, OptTier::O2 | OptTier::O3) {
+        crate::ssa_opt::run_ssa_mem_licm_dce(&mut func, &mut rep);
+    }
+
+    // 9. General Auto-Vectorizer + Non-Temporal Streaming Stores (`O2`/`O3`)
     if matches!(tier, OptTier::O2 | OptTier::O3) {
         crate::vectorizer::run_auto_vectorizer(&mut func, cpu, &mut rep);
     }
 
-    // 9. Post-EGraph Scalar Codegen Prep: stamp proven non-negative loop induction intervals
+    // 10. Post-EGraph Scalar Codegen Prep: stamp proven non-negative loop induction intervals
     //    (surviving E-Graph/STOKE extraction) + reassociate `(acc + a) + b -> acc + (a + b)`!
     crate::ssa_opt::finalize_scalar_codegen_prep(&mut func);
 

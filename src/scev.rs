@@ -197,6 +197,44 @@ pub fn run_scev_bounds_and_trip_pass(func: &mut SirFunc, report: &mut SuperoptRe
     visit_stmts(&mut func.body, &mut env, report);
 }
 
+fn invalidate_assigned_slots(stmts: &[SirStmt], env: &mut HashMap<usize, Scev>) {
+    for s in stmts {
+        match s {
+            SirStmt::Assign { slot, .. } | SirStmt::Let { slot, .. } => {
+                env.remove(slot);
+            }
+            SirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                invalidate_assigned_slots(then_body, env);
+                invalidate_assigned_slots(else_body, env);
+            }
+            SirStmt::ForRange {
+                iter_slot, body, ..
+            } => {
+                env.remove(iter_slot);
+                invalidate_assigned_slots(body, env);
+            }
+            SirStmt::While { body, .. } => {
+                invalidate_assigned_slots(body, env);
+            }
+            SirStmt::Switch {
+                cases,
+                default_body,
+                ..
+            } => {
+                for (_, cb) in cases {
+                    invalidate_assigned_slots(cb, env);
+                }
+                invalidate_assigned_slots(default_body, env);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn visit_stmts(
     stmts: &mut [SirStmt],
     env: &mut HashMap<usize, Scev>,
@@ -230,6 +268,8 @@ fn visit_stmts(
                 let mut e_env = env.clone();
                 visit_stmts(then_body, &mut t_env, report);
                 visit_stmts(else_body, &mut e_env, report);
+                invalidate_assigned_slots(then_body, env);
+                invalidate_assigned_slots(else_body, env);
             }
             SirStmt::ForRange {
                 iter_slot,
@@ -242,6 +282,7 @@ fn visit_stmts(
                 let s_iv = eval_scev(start, env).interval();
                 let e_iv = eval_scev(end, env).interval();
                 let mut loop_env = env.clone();
+                invalidate_assigned_slots(body, &mut loop_env);
                 if let Some(tc) = exact_trip_count(start, end, env) {
                     report.scev_trip_counts += 1;
                     if tc > 0 {
@@ -262,11 +303,29 @@ fn visit_stmts(
                     );
                 }
                 visit_stmts(body, &mut loop_env, report);
+                env.remove(iter_slot);
+                invalidate_assigned_slots(body, env);
             }
             SirStmt::While { cond, body } => {
+                invalidate_assigned_slots(body, env);
                 visit_expr(cond, env, report);
                 let mut w_env = env.clone();
                 visit_stmts(body, &mut w_env, report);
+            }
+            SirStmt::Switch {
+                scrut,
+                cases,
+                default_body,
+            } => {
+                visit_expr(scrut, env, report);
+                for (_, cb) in cases.iter_mut() {
+                    let mut c_env = env.clone();
+                    visit_stmts(cb, &mut c_env, report);
+                    invalidate_assigned_slots(cb, env);
+                }
+                let mut d_env = env.clone();
+                visit_stmts(default_body, &mut d_env, report);
+                invalidate_assigned_slots(default_body, env);
             }
             _ => {}
         }

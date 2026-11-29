@@ -270,7 +270,11 @@ impl<'a> Riscv64Emitter<'a> {
             } => {
                 // RISC-V Vector Extension (`RVV 1.0`) Vector-Length-Agnostic (`VLA`) Strip-Mined Loop!
                 // `t1(x6)` = remaining elements, `t2(x7)` = `&src_a`, `t3(x28)` = `&src_b`, `t4(x29)` = `&dst`
-                self.emit_li(6, *len as i64);
+                if let Some(ls) = kind.dyn_len_slot() {
+                    self.emit_ld_fp(6, self.slot_offsets[ls]);
+                } else {
+                    self.emit_li(6, *len as i64);
+                }
                 self.emit_li(7, i64::from(self.slot_offsets[*src_a]));
                 self.emit32(Self::enc_r(0, 7, 8, 0, 7, 0b0110011)); // `ADD t2, s0, t2`
                 if let Some(sb) = src_b {

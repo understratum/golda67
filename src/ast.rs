@@ -1,6 +1,6 @@
 use crate::span::Span;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Interval {
     pub lo: i128,
     pub hi: i128,
@@ -190,19 +190,32 @@ impl Interval {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Type {
     Int(Interval), // Refined or full 64-bit integer
-    Float(u32),    // 64-bit IEEE-754 float with static error bound in ULPs (0 = strict IEEE-754)
-    I64x4,         // Explicit 256-bit 4-lane i64 SIMD vector (`[i64; 4]`)
-    F64x4,         // Explicit 256-bit 4-lane f64 SIMD vector (`[f64; 4]`)
+    /// Zig-style arbitrary-bitwidth integer (`i1..i64`, `u1..u64`, e.g. `i1`, `u8`, `u23`, `i32`)!
+    BitInt {
+        signed: bool,
+        bits: u8,
+    },
+    Float(u32), // 64-bit IEEE-754 float with static error bound in ULPs (0 = strict IEEE-754)
+    F32,        // 32-bit IEEE-754 float (`f32`, 4 bytes in arrays/slices!)
+    I64x4,      // Explicit 256-bit 4-lane i64 SIMD vector (`[i64; 4]`)
+    F64x4,      // Explicit 256-bit 4-lane f64 SIMD vector (`[f64; 4]`)
     Bool,
     Str,
     Void,
-    OwnedBuf,                     // Linear resource: must be freed exactly once, cannot be used after move
-    Array(Box<Type>, usize),      // Fixed-size safe array [T; N]
-    Struct(String),               // Nominal struct type
-    Enum(String),                 // Nominal enum type
+    OwnedBuf,                // Linear resource: must be freed exactly once, cannot be used after move
+    DmaBuf,                  // Phase-typed linear DMA buffer (`CpuOwned`: CPU may read/write or submit)
+    DmaInFlight,             // Phase-typed linear DMA token (`DeviceOwned`: CPU access forbidden until `dma_complete`!)
+    DeviceCap(String),       // Linear exclusive hardware MMIO peripheral capability (`claim_device`..`release_device`)
+    Array(Box<Type>, usize), // Fixed-size safe array [T; N]
+    Slice {
+        elem: Box<Type>,
+        mutable: bool,
+    }, // Zero-copy fat-pointer slice `&[T]` / `&mut [T]` (`(ptr, len)`, 16 bytes)
+    Struct(String),          // Nominal struct type
+    Enum(String),            // Nominal enum type
 }
 
 impl Type {
@@ -221,12 +234,55 @@ impl Type {
         Type::Int(iv)
     }
 
+    /// Parses Zig-style arbitrary-bitwidth integer types (`i1..i64`, `u1..u64`) plus `f32`/`f64`/`usize`/`isize`.
+    /// Returns `Err(raw_bits)` when an `i<N>`/`u<N>` token has `<N>` outside `1..=64`.
+    pub fn parse_zig_width_type(name: &str) -> Result<Option<Self>, u32> {
+        match name {
+            "f32" => return Ok(Some(Type::F32)),
+            "f64" => return Ok(Some(Type::Float(0))),
+            "isize" => return Ok(Some(Type::int())),
+            "usize" => {
+                return Ok(Some(Type::BitInt {
+                    signed: false,
+                    bits: 64,
+                }))
+            }
+            _ => {}
+        }
+        let bytes = name.as_bytes();
+        if bytes.len() >= 2 && (bytes[0] == b'i' || bytes[0] == b'u') {
+            let digits = &name[1..];
+            if digits.bytes().all(|b| b.is_ascii_digit())
+                && !(digits.len() > 1 && digits.starts_with('0'))
+            {
+                if let Ok(w) = digits.parse::<u32>() {
+                    if (1..=64).contains(&w) {
+                        return Ok(Some(Type::BitInt {
+                            signed: bytes[0] == b'i',
+                            bits: w as u8,
+                        }));
+                    }
+                    return Err(w);
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub fn is_int(&self) -> bool {
-        matches!(self, Type::Int(_))
+        matches!(self, Type::Int(_) | Type::BitInt { .. })
+    }
+
+    pub fn is_unsigned_int(&self) -> bool {
+        matches!(self, Type::BitInt { signed: false, .. })
     }
 
     pub fn is_float(&self) -> bool {
-        matches!(self, Type::Float(_))
+        matches!(self, Type::Float(_) | Type::F32)
+    }
+
+    pub fn is_fat_ptr(&self) -> bool {
+        matches!(self, Type::Str | Type::Slice { .. })
     }
 
     pub fn is_simd(&self) -> bool {
@@ -236,20 +292,72 @@ impl Type {
     pub fn interval(&self) -> Interval {
         match self {
             Type::Int(iv) => *iv,
+            Type::BitInt { signed: false, bits } => {
+                if *bits >= 64 {
+                    Interval::range(0, Interval::MAX_I64)
+                } else {
+                    Interval::range(0, (1i128 << *bits) - 1)
+                }
+            }
+            Type::BitInt { signed: true, bits } => {
+                if *bits >= 64 {
+                    Interval::full_i64()
+                } else {
+                    let h = 1i128 << (*bits - 1);
+                    Interval::range(-h, h - 1)
+                }
+            }
             Type::Bool => Interval::range(0, 1),
             _ => Interval::full_i64(),
         }
     }
 
     pub fn is_linear(&self) -> bool {
-        matches!(self, Type::OwnedBuf)
+        matches!(
+            self,
+            Type::OwnedBuf | Type::DmaBuf | Type::DmaInFlight | Type::DeviceCap(_)
+        )
+    }
+
+    pub fn bit_size(&self, structs: &[StructDef]) -> usize {
+        match self {
+            Type::BitInt { bits, .. } => *bits as usize,
+            Type::Bool => 1,
+            Type::F32 => 32,
+            Type::Int(_)
+            | Type::Float(_)
+            | Type::OwnedBuf
+            | Type::DmaBuf
+            | Type::DmaInFlight
+            | Type::DeviceCap(_)
+            | Type::Enum(_) => 64,
+            Type::I64x4 | Type::F64x4 => 256,
+            Type::Str | Type::Slice { .. } => 128,
+            Type::Void => 0,
+            Type::Array(elem, len) => elem.byte_size(structs) * 8 * len,
+            Type::Struct(_name) => self.byte_size(structs) * 8,
+        }
     }
 
     pub fn byte_size(&self, structs: &[StructDef]) -> usize {
         match self {
-            Type::Int(_) | Type::Float(_) | Type::Bool | Type::OwnedBuf | Type::Enum(_) => 8,
+            Type::BitInt { bits, .. } => match *bits {
+                1..=8 => 1,
+                9..=16 => 2,
+                17..=32 => 4,
+                _ => 8,
+            },
+            Type::F32 => 4,
+            Type::Int(_)
+            | Type::Float(_)
+            | Type::Bool
+            | Type::OwnedBuf
+            | Type::DmaBuf
+            | Type::DmaInFlight
+            | Type::DeviceCap(_)
+            | Type::Enum(_) => 8,
             Type::I64x4 | Type::F64x4 => 32,
-            Type::Str => 16, // (ptr, len) fat slice
+            Type::Str | Type::Slice { .. } => 16, // (ptr, len) fat slice
             Type::Void => 0,
             Type::Array(elem, len) => elem.byte_size(structs) * len,
             Type::Struct(name) => structs
@@ -273,32 +381,73 @@ impl Type {
                     format!("int[{}..{}]", iv.lo, iv.hi)
                 }
             }
+            Type::BitInt { signed, bits } => {
+                format!("{}{}", if *signed { 'i' } else { 'u' }, bits)
+            }
             Type::Float(0) => "float".to_string(),
             Type::Float(ulp) => format!("float[<= {ulp} ulp]"),
+            Type::F32 => "f32".to_string(),
             Type::I64x4 => "i64x4".to_string(),
             Type::F64x4 => "f64x4".to_string(),
             Type::Bool => "bool".to_string(),
             Type::Str => "str".to_string(),
             Type::Void => "void".to_string(),
             Type::OwnedBuf => "OwnedBuf".to_string(),
+            Type::DmaBuf => "DmaBuf".to_string(),
+            Type::DmaInFlight => "DmaInFlight".to_string(),
+            Type::DeviceCap(name) => name.clone(),
             Type::Array(inner, n) => format!("[{}; {}]", inner.display(), n),
+            Type::Slice { elem, mutable } => {
+                if *mutable {
+                    format!("&mut [{}]", elem.display())
+                } else {
+                    format!("&[{}]", elem.display())
+                }
+            }
             Type::Struct(name) => name.clone(),
             Type::Enum(name) => name.clone(),
         }
     }
 
-    /// Checks structural compatibility (ignoring refinement narrowing, which is checked with diagnostics).
+    /// Checks structural compatibility (including `int` literal interoperability with `BitInt` & `&mut [T] -> &[T]`).
     pub fn same_base(&self, other: &Type) -> bool {
         match (self, other) {
             (Type::Int(_), Type::Int(_)) => true,
-            (Type::Float(_), Type::Float(_)) => true,
+            (
+                Type::BitInt {
+                    signed: s1,
+                    bits: b1,
+                },
+                Type::BitInt {
+                    signed: s2,
+                    bits: b2,
+                },
+            ) => s1 == s2 && b1 == b2,
+            (Type::Int(_), Type::BitInt { .. }) | (Type::BitInt { .. }, Type::Int(_)) => true,
+            (Type::Float(_), Type::Float(_))
+            | (Type::F32, Type::F32)
+            | (Type::Float(_), Type::F32)
+            | (Type::F32, Type::Float(_)) => true,
             (Type::I64x4, Type::I64x4) => true,
             (Type::F64x4, Type::F64x4) => true,
             (Type::Bool, Type::Bool) => true,
             (Type::Str, Type::Str) => true,
             (Type::Void, Type::Void) => true,
             (Type::OwnedBuf, Type::OwnedBuf) => true,
+            (Type::DmaBuf, Type::DmaBuf) => true,
+            (Type::DmaInFlight, Type::DmaInFlight) => true,
+            (Type::DeviceCap(a), Type::DeviceCap(b)) => a == b,
             (Type::Array(a, na), Type::Array(b, nb)) => na == nb && a.same_base(b),
+            (
+                Type::Slice {
+                    elem: a,
+                    mutable: ma,
+                },
+                Type::Slice {
+                    elem: b,
+                    mutable: mb,
+                },
+            ) => (*ma == *mb || !*ma || !*mb) && a.same_base(b),
             (Type::Struct(a), Type::Struct(b)) => a == b,
             (Type::Enum(a), Type::Enum(b)) => a == b,
             _ => false,
@@ -306,14 +455,14 @@ impl Type {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StructDef {
     pub name: String,
     pub fields: Vec<(String, Type)>,
     pub span: Span,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EnumDef {
     pub name: String,
     pub variants: Vec<(String, i64)>,
@@ -425,6 +574,65 @@ pub enum VecLoopKind {
     DotI64,
     /// Multi-accumulator dot product (`f64`)
     DotF64,
+    /// Dynamic-length `0..n` SIMD `dst[i] = src_a[i] + src_b[i]` (`i64`)
+    DynAddI64 { len_slot: usize },
+    /// Dynamic-length `0..n` SIMD `dst[i] = src_a[i] + src_b[i]` (`f64`)
+    DynAddF64 { len_slot: usize },
+    /// Scalar-broadcast affine SIMD `dst[i] = src_a[i] * mul_k + add_b` (`i64`)
+    ScaleBiasI64 {
+        mul_k: i64,
+        add_b: i64,
+        dyn_len_slot: Option<usize>,
+    },
+    /// Scalar-broadcast affine FMA SIMD `dst[i] = src_a[i] * mul + add` (`f64`)
+    ScaleBiasF64 {
+        mul_bits: u64,
+        add_bits: u64,
+        dyn_len_slot: Option<usize>,
+    },
+}
+
+impl VecLoopKind {
+    pub fn dyn_len_slot(&self) -> Option<usize> {
+        match self {
+            VecLoopKind::DynAddI64 { len_slot } | VecLoopKind::DynAddF64 { len_slot } => {
+                Some(*len_slot)
+            }
+            VecLoopKind::ScaleBiasI64 { dyn_len_slot, .. }
+            | VecLoopKind::ScaleBiasF64 { dyn_len_slot, .. } => *dyn_len_slot,
+            _ => None,
+        }
+    }
+
+    pub fn remap_slot<F: Fn(&usize) -> usize>(&self, f: F) -> Self {
+        match *self {
+            VecLoopKind::DynAddI64 { len_slot } => VecLoopKind::DynAddI64 {
+                len_slot: f(&len_slot),
+            },
+            VecLoopKind::DynAddF64 { len_slot } => VecLoopKind::DynAddF64 {
+                len_slot: f(&len_slot),
+            },
+            VecLoopKind::ScaleBiasI64 {
+                mul_k,
+                add_b,
+                dyn_len_slot,
+            } => VecLoopKind::ScaleBiasI64 {
+                mul_k,
+                add_b,
+                dyn_len_slot: dyn_len_slot.map(|s| f(&s)),
+            },
+            VecLoopKind::ScaleBiasF64 {
+                mul_bits,
+                add_bits,
+                dyn_len_slot,
+            } => VecLoopKind::ScaleBiasF64 {
+                mul_bits,
+                add_bits,
+                dyn_len_slot: dyn_len_slot.map(|s| f(&s)),
+            },
+            other => other,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -458,7 +666,7 @@ impl OptTier {
 
 /// Superoptimizable Intermediate Representation (SIR) expression node.
 /// Compact, value-oriented, carries static interval proofs into the superoptimizer & x86_64 backend!
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SirExpr {
     Int(i64),
     FloatBits(u64), // IEEE-754 f64 bit pattern (bit-exact Eq/Hash)
@@ -585,7 +793,7 @@ pub enum SirExpr {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SirStmt {
     Let {
         slot: usize,
@@ -650,14 +858,14 @@ pub enum SirStmt {
     Continue,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LocalSlot {
     pub name: String,
     pub ty: Type,
     pub qword_count: usize, // Number of 8-byte stack slots occupied
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SirFunc {
     pub name: String,
     pub params: Vec<(String, Type, usize)>, // (name, type, local_slot_idx)

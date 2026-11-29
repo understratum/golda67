@@ -145,21 +145,57 @@ fn run_callgraph_inliner(prog: &mut CompiledProgram, report: &mut SuperoptReport
         }
         let param_slots: Vec<usize> = f.params.iter().map(|(_, _, s)| *s).collect();
 
+        let mut cmov_synthesized_in_inliner = 0usize;
+        let mut extract_terminal_ret_expr = |st: &SirStmt| -> Option<SirExpr> {
+            match st {
+                SirStmt::Return(Some(ret_e)) => Some(ret_e.clone()),
+                SirStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } if matches!(
+                    f.ret_ty,
+                    crate::ast::Type::Int(_)
+                        | crate::ast::Type::BitInt { .. }
+                        | crate::ast::Type::Bool
+                        | crate::ast::Type::Enum(_)
+                ) && then_body.len() == 1
+                    && else_body.len() == 1 =>
+                {
+                    if let (SirStmt::Return(Some(t)), SirStmt::Return(Some(e))) =
+                        (&then_body[0], &else_body[0])
+                    {
+                        if is_speculatable_select_arm(t) && is_speculatable_select_arm(e) {
+                            cmov_synthesized_in_inliner += 1;
+                            return Some(SirExpr::Select {
+                                cond: Box::new(cond.clone()),
+                                then_val: Box::new(t.clone()),
+                                else_val: Box::new(e.clone()),
+                            });
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            }
+        };
+
         if f.body.len() == 1 {
-            if let SirStmt::Return(Some(ref ret_e)) = f.body[0] {
-                if expr_cost_nodes(ret_e) <= 24 {
-                    expr_callees.insert(f.name.clone(), (param_slots, ret_e.clone()));
+            if let Some(ret_e) = extract_terminal_ret_expr(&f.body[0]) {
+                if expr_cost_nodes(&ret_e) <= 28 {
+                    report.branchless_selects += cmov_synthesized_in_inliner;
+                    expr_callees.insert(f.name.clone(), (param_slots, ret_e));
                     continue;
                 }
             }
         }
 
-        if (2..=5).contains(&f.body.len()) {
+        if (2..=6).contains(&f.body.len()) {
             let mut lets = Vec::new();
             let mut ok = true;
             for st in &f.body[..f.body.len() - 1] {
                 if let SirStmt::Let { slot, init } = st {
-                    if f.locals[*slot].qword_count == 1 && expr_cost_nodes(init) <= 16 {
+                    if f.locals[*slot].qword_count == 1 && expr_cost_nodes(init) <= 18 {
                         lets.push((*slot, init.clone()));
                     } else {
                         ok = false;
@@ -171,8 +207,9 @@ fn run_callgraph_inliner(prog: &mut CompiledProgram, report: &mut SuperoptReport
                 }
             }
             if ok {
-                if let Some(SirStmt::Return(Some(ret_e))) = f.body.last() {
-                    if expr_cost_nodes(ret_e) <= 18 {
+                if let Some(ret_e) = f.body.last().and_then(&mut extract_terminal_ret_expr) {
+                    if expr_cost_nodes(&ret_e) <= 24 {
+                        report.branchless_selects += cmov_synthesized_in_inliner;
                         let local_defs: Vec<(usize, LocalSlot)> = f
                             .locals
                             .iter()
@@ -181,7 +218,7 @@ fn run_callgraph_inliner(prog: &mut CompiledProgram, report: &mut SuperoptReport
                             .collect();
                         block_callees.insert(
                             f.name.clone(),
-                            (local_defs, lets, ret_e.clone()),
+                            (local_defs, lets, ret_e),
                         );
                     }
                 }
@@ -469,21 +506,31 @@ fn inline_in_expr(
                     if pslots.len() == args.len() {
                         let mut slot_map: HashMap<usize, SirExpr> = HashMap::new();
                         for (&ps, arg_e) in pslots.iter().zip(args.into_iter()) {
-                            let tmp = caller_locals.len();
-                            let ty = callee_locals
-                                .get(ps)
-                                .map(|(_, l)| l.ty.clone())
-                                .unwrap_or_else(crate::ast::Type::int);
-                            caller_locals.push(LocalSlot {
-                                name: format!("__inl_p_{tmp}"),
-                                ty,
-                                qword_count: 1,
-                            });
-                            prelude.push(SirStmt::Let {
-                                slot: tmp,
-                                init: arg_e,
-                            });
-                            slot_map.insert(ps, SirExpr::Var(tmp));
+                            if matches!(
+                                arg_e,
+                                SirExpr::Int(_)
+                                    | SirExpr::Bool(_)
+                                    | SirExpr::FloatBits(_)
+                                    | SirExpr::Var(_)
+                            ) {
+                                slot_map.insert(ps, arg_e);
+                            } else {
+                                let tmp = caller_locals.len();
+                                let ty = callee_locals
+                                    .get(ps)
+                                    .map(|(_, l)| l.ty.clone())
+                                    .unwrap_or_else(crate::ast::Type::int);
+                                caller_locals.push(LocalSlot {
+                                    name: format!("__inl_p_{tmp}"),
+                                    ty,
+                                    qword_count: 1,
+                                });
+                                prelude.push(SirStmt::Let {
+                                    slot: tmp,
+                                    init: arg_e,
+                                });
+                                slot_map.insert(ps, SirExpr::Var(tmp));
+                            }
                         }
                         for (old_slot, init_e) in lets {
                             let mapped_init = subst_slots_expr(init_e.clone(), &slot_map);
@@ -713,6 +760,50 @@ fn subst_slots_expr(expr: SirExpr, map: &HashMap<usize, SirExpr>) -> SirExpr {
             args: args.into_iter().map(|a| subst_slots_expr(a, map)).collect(),
         },
         other => other,
+    }
+}
+
+fn is_speculatable_select_arm(e: &SirExpr) -> bool {
+    match e {
+        SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::Var(_) => true,
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a) => is_speculatable_select_arm(a),
+        SirExpr::Binary { op, lhs, rhs, .. } => {
+            if matches!(
+                op,
+                crate::ast::BinOp::Div | crate::ast::BinOp::Rem | crate::ast::BinOp::SafeDiv
+            ) && !matches!(rhs.as_ref(), SirExpr::Int(k) if *k != 0)
+            {
+                return false;
+            }
+            is_speculatable_select_arm(lhs) && is_speculatable_select_arm(rhs)
+        }
+        SirExpr::AndNot(a, b)
+        | SirExpr::Min(a, b)
+        | SirExpr::Max(a, b)
+        | SirExpr::Rotl(a, b)
+        | SirExpr::Rotr(a, b) => is_speculatable_select_arm(a) && is_speculatable_select_arm(b),
+        SirExpr::Clamp(a, b, c)
+        | SirExpr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        } => {
+            is_speculatable_select_arm(a)
+                && is_speculatable_select_arm(b)
+                && is_speculatable_select_arm(c)
+        }
+        SirExpr::Lea { base, index, .. } => {
+            base.as_ref().is_none_or(|b| is_speculatable_select_arm(b))
+                && is_speculatable_select_arm(index)
+        }
+        _ => false,
     }
 }
 

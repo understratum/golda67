@@ -20,10 +20,14 @@ pub struct LiveInterval {
 
 #[derive(Debug, Clone, Default)]
 pub struct RegAllocPlan {
-    /// Maps `local_slot -> physical x86_64 register encoding (12=r12, 13=r13, 14=r14, 15=r15)`
+    /// Maps `local_slot -> physical x86_64 GPR encoding (3=rbx, 6=rsi, 7=rdi, 12=r12..15=r15)`
     pub reg_of_slot: HashMap<usize, u8>,
-    /// Ordered list of physical callee-saved registers actually used (minimal prologue/epilogue!)
+    /// Ordered list of physical callee-saved GPRs actually used (`rbx, rsi, rdi, r12..r15`)
     pub used_callee_saved: Vec<u8>,
+    /// Maps float `local_slot -> physical XMM register encoding (6..=13 = xmm6..xmm13)`
+    pub xmm_of_slot: HashMap<usize, u8>,
+    /// Saved XMM registers `(xmm_idx, rbp_offset)` (16B aligned on Win64, 8B on SysV)
+    pub xmm_save_rbp_off: Vec<(u8, i32)>,
     /// Maps spilled/stack `local_slot -> colored_rbp_offset` (`[rbp - offset]`)
     pub stack_offset_of_slot: HashMap<usize, i32>,
     /// Total 16-byte aligned stack frame size (0 when Leaf + Red Zone!)
@@ -80,29 +84,63 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
         }
     }
 
-    // Collect candidate scalar slots (`qword_count == 1`, non-aggregate, non-Array, non-Str)
-    let mut scalar_intervals: Vec<LiveInterval> = intervals
-        .into_values()
-        .filter(|iv| {
-            let loc = &func.locals[iv.slot];
-            loc.qword_count == 1
-                && matches!(
-                    loc.ty,
-                    Type::Int(_) | Type::Float(_) | Type::Bool | Type::Enum(_) | Type::OwnedBuf
-                )
-        })
-        .collect();
+    // Partition candidate scalar slots (`qword_count == 1`) into:
+    // 1. Integer/BitInt/Bool/Enum/OwnedBuf -> 7-GPR bank (`r12..r15, rbx` + `rsi, rdi` in pure scalar leaf!)
+    // 2. Float/F32 -> Dedicated 8-XMM FPU bank (`xmm6..xmm13`, zero `movq` GPR<->XMM stalls!)
+    let mut scalar_intervals: Vec<LiveInterval> = Vec::new();
+    let mut float_intervals: Vec<LiveInterval> = Vec::new();
+    for iv in intervals.into_values() {
+        let loc = &func.locals[iv.slot];
+        if loc.qword_count != 1 {
+            continue;
+        }
+        match loc.ty {
+            Type::Float(_) | Type::F32 => float_intervals.push(iv),
+            Type::Int(_)
+            | Type::BitInt { .. }
+            | Type::Bool
+            | Type::Enum(_)
+            | Type::OwnedBuf
+            | Type::DmaBuf
+            | Type::DmaInFlight
+            | Type::DeviceCap(_) => scalar_intervals.push(iv),
+            _ => {}
+        }
+    }
 
     // Sort by start point for Poletto–Sarkar linear scan!
     scalar_intervals.sort_by_key(|iv| (iv.start, std::cmp::Reverse(iv.hotness_score)));
+    float_intervals.sort_by_key(|iv| (iv.start, std::cmp::Reverse(iv.hotness_score)));
+
+    let allow_leaf_rsi_rdi =
+        plan.is_pure_leaf && func.params.len() <= 2 && !stmts_clobber_rsi_rdi(&func.body);
+    let allow_leaf_r8_r9 =
+        allow_leaf_rsi_rdi && !stmts_clobber_r8_r9(&func.body);
+
+    let is_caller_saved_leaf_reg = |r: u8| -> bool {
+        matches!(r, 8 | 9) || (matches!(target, TargetOs::LinuxX86_64) && matches!(r, 6 | 7))
+    };
 
     let mut active: Vec<(LiveInterval, u8)> = Vec::new();
     let mut free_regs: Vec<u8> = if contains_par_reduce(&func.body) {
         PHYS_REGS_X64.to_vec()
+    } else if allow_leaf_r8_r9 {
+        if matches!(target, TargetOs::LinuxX86_64) {
+            // Prefer zero-cost caller-saved `r8, r9, rdi, rsi` FIRST in SysV pure leaves!
+            vec![8, 9, 7, 6, 12, 13, 14, 15, 3]
+        } else {
+            vec![8, 9, 12, 13, 14, 15, 3, 6, 7]
+        }
+    } else if allow_leaf_rsi_rdi {
+        if matches!(target, TargetOs::LinuxX86_64) {
+            vec![7, 6, 12, 13, 14, 15, 3]
+        } else {
+            vec![12, 13, 14, 15, 3, 6, 7]
+        }
     } else {
-        vec![12, 13, 14, 15, 3] // `r12`, `r13`, `r14`, `r15`, `rbx` (5 physical callee-saved registers!)
+        vec![12, 13, 14, 15, 3] // `r12, r13, r14, r15, rbx` (5 physical callee-saved GPRs!)
     };
-    free_regs.reverse(); // pop `r12` first, then `r13`, `r14`, `r15`, `rbx`
+    free_regs.reverse(); // pop zero-cost leaf regs (`r8, r9, ...`) first, then `r12..r15, rbx`
 
     for iv in &scalar_intervals {
         // Expire old intervals (`active_iv.end < iv.start`)
@@ -128,15 +166,21 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
         }
 
         if chosen_reg.is_none() {
-            // Only allocate callee-saved register if it pays for its push/pop (`hotness >= 8` or pure leaf)
+            // Zero-cost caller-saved leaf registers (`r8, r9`, plus `rdi, rsi` on SysV) cost 0 push/pop,
+            // so allocate them whenever `hotness >= 1`! True callee-saved regs require `hotness >= 8`.
             if iv.hotness_score >= 8 {
                 chosen_reg = free_regs.pop();
+            } else if iv.hotness_score >= 1 {
+                if let Some(pos_free) = free_regs.iter().rposition(|&r| is_caller_saved_leaf_reg(r))
+                {
+                    chosen_reg = Some(free_regs.remove(pos_free));
+                }
             }
         }
 
         if let Some(reg) = chosen_reg {
             plan.reg_of_slot.insert(iv.slot, reg);
-            if !plan.used_callee_saved.contains(&reg) {
+            if !is_caller_saved_leaf_reg(reg) && !plan.used_callee_saved.contains(&reg) {
                 plan.used_callee_saved.push(reg);
             }
             active.push((iv.clone(), reg));
@@ -158,9 +202,73 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
     }
     plan.used_callee_saved.sort_unstable();
 
+    // Dedicated Poletto–Sarkar Linear-Scan for `float`/`f32` in `xmm6..xmm13` (8 dedicated FPU regs!)
+    let mut active_xmm: Vec<(LiveInterval, u8)> = Vec::new();
+    let mut free_xmm: Vec<u8> = (6..=13).rev().collect(); // pop `xmm6` first .. `xmm13`
+    let mut used_xmm: Vec<u8> = Vec::new();
+
+    for iv in &float_intervals {
+        let mut i = 0;
+        while i < active_xmm.len() {
+            if active_xmm[i].0.end < iv.start {
+                let (_, freed_x) = active_xmm.remove(i);
+                free_xmm.push(freed_x);
+            } else {
+                i += 1;
+            }
+        }
+        let mut chosen_xmm = None;
+        if let Some(src_slot) = iv.copy_hint_slot {
+            if let Some(&hx) = plan.xmm_of_slot.get(&src_slot) {
+                if let Some(idx) = free_xmm.iter().position(|&r| r == hx) {
+                    chosen_xmm = Some(free_xmm.remove(idx));
+                    plan.coalesced_moves += 1;
+                }
+            }
+        }
+        if chosen_xmm.is_none() && iv.hotness_score >= 4 {
+            chosen_xmm = free_xmm.pop();
+        }
+        if let Some(xreg) = chosen_xmm {
+            plan.xmm_of_slot.insert(iv.slot, xreg);
+            if !used_xmm.contains(&xreg) {
+                used_xmm.push(xreg);
+            }
+            active_xmm.push((iv.clone(), xreg));
+        } else if !active_xmm.is_empty() {
+            if let Some((cold_idx, _)) = active_xmm
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (aiv, _))| aiv.hotness_score)
+            {
+                if iv.hotness_score > active_xmm[cold_idx].0.hotness_score.saturating_mul(4) {
+                    let (evicted, stolen_x) = active_xmm.remove(cold_idx);
+                    plan.xmm_of_slot.remove(&evicted.slot);
+                    plan.xmm_of_slot.insert(iv.slot, stolen_x);
+                    active_xmm.push((iv.clone(), stolen_x));
+                }
+            }
+        }
+    }
+    used_xmm.sort_unstable();
+
     // Stack-Slot Live-Range Coloring for all remaining locals!
-    // Reserve space below `rbp` first for saved callee-saved registers (`used_callee_saved.len() * 8`)
+    // Reserve space below `rbp` first for saved callee-saved GPRs (`used_callee_saved.len() * 8`)
     let mut current_offset: i32 = (plan.used_callee_saved.len() as i32) * 8;
+    // Save used `xmm6..xmm13` slots (16B on Win64 per ABI, 8B on SysV so nested Golda calls preserve XMM6..13!)
+    let xmm_slot_bytes = if matches!(target, TargetOs::WindowsX86_64) {
+        16
+    } else {
+        8
+    };
+    for &xr in &used_xmm {
+        if xmm_slot_bytes == 16 && current_offset % 16 != 0 {
+            current_offset += 8;
+        }
+        current_offset += xmm_slot_bytes;
+        plan.xmm_save_rbp_off.push((xr, current_offset));
+    }
+
     // Pool of reusable 1-qword scalar stack offsets `(offset, last_end_pos)`
     let mut reusable_scalar_slots: Vec<(i32, usize)> = Vec::new();
 
@@ -169,9 +277,15 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
     for iv in &scalar_intervals {
         range_map.insert(iv.slot, (iv.start, iv.end));
     }
+    for iv in &float_intervals {
+        range_map.insert(iv.slot, (iv.start, iv.end));
+    }
 
     for (slot_idx, loc) in func.locals.iter().enumerate() {
-        if loc.qword_count == 0 || plan.reg_of_slot.contains_key(&slot_idx) {
+        if loc.qword_count == 0
+            || plan.reg_of_slot.contains_key(&slot_idx)
+            || plan.xmm_of_slot.contains_key(&slot_idx)
+        {
             continue;
         }
         if loc.qword_count == 1 {
@@ -190,12 +304,13 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
                 plan.stack_offset_of_slot.insert(slot_idx, current_offset);
                 reusable_scalar_slots.push((current_offset, e_pos));
                 continue;
-            } else if slot_idx >= func.params.len()
-                && !matches!(loc.ty, Type::Str | Type::Array(_, _) | Type::Struct(_))
-            {
+            } else if slot_idx >= func.params.len() && !stmts_touch_slot(&func.body, slot_idx) {
                 // Completely dead/forwarded scalar local: needs zero stack space!
                 continue;
             }
+        } else if slot_idx >= func.params.len() && !stmts_touch_slot(&func.body, slot_idx) {
+            // Unreferenced temporary aggregate/array/slice slot (e.g. redirected `ArrayRepeat` / `ArrayLit`): zero stack space!
+            continue;
         }
         // Multi-qword arrays/structs or un-ranged slots: align large arrays (`>= 4` qwords = 32B) to 16B
         // to avoid split-cacheline / 4K-aliasing penalties (Item #21)!
@@ -213,6 +328,7 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
     if matches!(target, TargetOs::LinuxX86_64)
         && plan.is_pure_leaf
         && plan.used_callee_saved.is_empty()
+        && plan.xmm_save_rbp_off.is_empty()
         && aligned_bytes <= 128
     {
         plan.uses_sysv_red_zone = true;
@@ -482,6 +598,7 @@ fn scan_liveness_stmts(
                 scan_liveness_stmts(default_body, weight, pos, intervals, has_calls);
             }
             SirStmt::SimdVecLoop {
+                kind,
                 dst_slot,
                 src_a,
                 src_b,
@@ -491,6 +608,9 @@ fn scan_liveness_stmts(
                 touch_slot(intervals, *src_a, *pos, weight * 16);
                 if let Some(sb) = src_b {
                     touch_slot(intervals, *sb, *pos, weight * 16);
+                }
+                if let Some(ls) = kind.dyn_len_slot() {
+                    touch_slot(intervals, ls, *pos, weight * 16);
                 }
             }
             SirStmt::Prefetch { base_slot, idx } => {
@@ -592,6 +712,342 @@ fn contains_par_reduce(stmts: &[SirStmt]) -> bool {
                 || cases.iter().any(|(_, b)| contains_par_reduce(b))
                 || contains_par_reduce(default_body)
         }
+        _ => false,
+    })
+}
+
+fn expr_clobbers_rsi_rdi(e: &SirExpr) -> bool {
+    match e {
+        SirExpr::Index { .. }
+        | SirExpr::SafeGetOr { .. }
+        | SirExpr::ArrayRepeat { .. }
+        | SirExpr::Call { .. }
+        | SirExpr::StdCall { .. }
+        | SirExpr::ParReduce { .. } => true,
+        SirExpr::ArrayLit { elems, .. } => elems.iter().any(expr_clobbers_rsi_rdi),
+        SirExpr::StructLit { fields, .. } => fields.iter().any(expr_clobbers_rsi_rdi),
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a)
+        | SirExpr::ClosedFormSquareSum { end: a }
+        | SirExpr::ClosedFormXorZeroToN { end: a } => expr_clobbers_rsi_rdi(a),
+        SirExpr::ClosedFormLinearSum { start, end, .. } => {
+            expr_clobbers_rsi_rdi(start) || expr_clobbers_rsi_rdi(end)
+        }
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => expr_clobbers_rsi_rdi(lhs) || expr_clobbers_rsi_rdi(rhs),
+        SirExpr::RuntimeDivMagic {
+            dividend, divisor, ..
+        } => expr_clobbers_rsi_rdi(dividend) || expr_clobbers_rsi_rdi(divisor),
+        SirExpr::Fma { a, b, c }
+        | SirExpr::Clamp(a, b, c)
+        | SirExpr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        } => expr_clobbers_rsi_rdi(a) || expr_clobbers_rsi_rdi(b) || expr_clobbers_rsi_rdi(c),
+        SirExpr::Lea { base, index, .. } => {
+            base.as_ref().is_some_and(|b| expr_clobbers_rsi_rdi(b))
+                || expr_clobbers_rsi_rdi(index)
+        }
+        _ => false,
+    }
+}
+
+fn stmts_clobber_rsi_rdi(stmts: &[SirStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        SirStmt::IndexAssign { .. }
+        | SirStmt::SimdVecLoop { .. }
+        | SirStmt::Prefetch { .. }
+        | SirStmt::TailCallSelf { .. } => true,
+        SirStmt::Let { init: e, .. }
+        | SirStmt::Assign { val: e, .. }
+        | SirStmt::FieldAssign { val: e, .. }
+        | SirStmt::Expr(e)
+        | SirStmt::Return(Some(e)) => expr_clobbers_rsi_rdi(e),
+        SirStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            expr_clobbers_rsi_rdi(cond)
+                || stmts_clobber_rsi_rdi(then_body)
+                || stmts_clobber_rsi_rdi(else_body)
+        }
+        SirStmt::While { cond, body } => {
+            expr_clobbers_rsi_rdi(cond) || stmts_clobber_rsi_rdi(body)
+        }
+        SirStmt::ForRange {
+            start, end, body, ..
+        } => {
+            expr_clobbers_rsi_rdi(start)
+                || expr_clobbers_rsi_rdi(end)
+                || stmts_clobber_rsi_rdi(body)
+        }
+        SirStmt::Switch {
+            scrut,
+            cases,
+            default_body,
+        } => {
+            expr_clobbers_rsi_rdi(scrut)
+                || cases.iter().any(|(_, b)| stmts_clobber_rsi_rdi(b))
+                || stmts_clobber_rsi_rdi(default_body)
+        }
+        _ => false,
+    })
+}
+
+fn expr_clobbers_r8_r9(e: &SirExpr) -> bool {
+    use crate::ast::BinOp;
+    match e {
+        SirExpr::Call { .. }
+        | SirExpr::StdCall { .. }
+        | SirExpr::ParReduce { .. }
+        | SirExpr::ClosedFormLinearSum { .. }
+        | SirExpr::ClosedFormSquareSum { .. }
+        | SirExpr::ClosedFormXorZeroToN { .. }
+        | SirExpr::RuntimeDivMagic { .. } => true,
+        SirExpr::Binary { op, lhs, rhs, .. } => {
+            matches!(op, BinOp::Div | BinOp::Rem | BinOp::SafeDiv)
+                || expr_clobbers_r8_r9(lhs)
+                || expr_clobbers_r8_r9(rhs)
+        }
+        SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => expr_clobbers_r8_r9(lhs) || expr_clobbers_r8_r9(rhs),
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a)
+        | SirExpr::Index { idx: a, .. }
+        | SirExpr::ArrayRepeat { val: a, .. } => expr_clobbers_r8_r9(a),
+        SirExpr::SafeGetOr { idx, fallback, .. } => {
+            expr_clobbers_r8_r9(idx) || expr_clobbers_r8_r9(fallback)
+        }
+        SirExpr::Fma { a, b, c }
+        | SirExpr::Clamp(a, b, c)
+        | SirExpr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        } => expr_clobbers_r8_r9(a) || expr_clobbers_r8_r9(b) || expr_clobbers_r8_r9(c),
+        SirExpr::Lea { base, index, .. } => {
+            base.as_ref().is_some_and(|b| expr_clobbers_r8_r9(b)) || expr_clobbers_r8_r9(index)
+        }
+        SirExpr::ArrayLit { elems, .. } | SirExpr::StructLit { fields: elems, .. } => {
+            elems.iter().any(expr_clobbers_r8_r9)
+        }
+        _ => false,
+    }
+}
+
+fn stmts_clobber_r8_r9(stmts: &[SirStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        SirStmt::SimdVecLoop { .. } | SirStmt::TailCallSelf { .. } | SirStmt::Switch { .. } => true,
+        SirStmt::Let { init: e, .. }
+        | SirStmt::Assign { val: e, .. }
+        | SirStmt::FieldAssign { val: e, .. }
+        | SirStmt::Expr(e)
+        | SirStmt::Return(Some(e)) => expr_clobbers_r8_r9(e),
+        SirStmt::IndexAssign { idx, val, .. } => {
+            expr_clobbers_r8_r9(idx) || expr_clobbers_r8_r9(val)
+        }
+        SirStmt::Prefetch { idx, .. } => expr_clobbers_r8_r9(idx),
+        SirStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            expr_clobbers_r8_r9(cond)
+                || stmts_clobber_r8_r9(then_body)
+                || stmts_clobber_r8_r9(else_body)
+        }
+        SirStmt::While { cond, body } => expr_clobbers_r8_r9(cond) || stmts_clobber_r8_r9(body),
+        SirStmt::ForRange {
+            start, end, body, ..
+        } => {
+            expr_clobbers_r8_r9(start)
+                || expr_clobbers_r8_r9(end)
+                || stmts_clobber_r8_r9(body)
+        }
+        _ => false,
+    })
+}
+
+fn expr_touches_slot(e: &SirExpr, target: usize) -> bool {
+    match e {
+        SirExpr::Var(s) => *s == target,
+        SirExpr::Index { base_slot, idx, .. } => {
+            *base_slot == target || expr_touches_slot(idx, target)
+        }
+        SirExpr::SafeGetOr {
+            base_slot,
+            idx,
+            fallback,
+            ..
+        } => {
+            *base_slot == target
+                || expr_touches_slot(idx, target)
+                || expr_touches_slot(fallback, target)
+        }
+        SirExpr::FieldLoad { base_slot, .. } => *base_slot == target,
+        SirExpr::ArrayLit { slot, elems } | SirExpr::StructLit { slot, fields: elems } => {
+            *slot == target || elems.iter().any(|x| expr_touches_slot(x, target))
+        }
+        SirExpr::ArrayRepeat { slot, val, .. } => {
+            *slot == target || expr_touches_slot(val, target)
+        }
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a)
+        | SirExpr::ClosedFormSquareSum { end: a }
+        | SirExpr::ClosedFormXorZeroToN { end: a } => expr_touches_slot(a, target),
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs)
+        | SirExpr::ClosedFormLinearSum {
+            start: lhs,
+            end: rhs,
+            ..
+        } => expr_touches_slot(lhs, target) || expr_touches_slot(rhs, target),
+        SirExpr::RuntimeDivMagic {
+            dividend,
+            divisor,
+            mul_slot,
+            shift_slot,
+        } => {
+            *mul_slot == target
+                || *shift_slot == target
+                || expr_touches_slot(dividend, target)
+                || expr_touches_slot(divisor, target)
+        }
+        SirExpr::Fma { a, b, c }
+        | SirExpr::Clamp(a, b, c)
+        | SirExpr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        } => {
+            expr_touches_slot(a, target)
+                || expr_touches_slot(b, target)
+                || expr_touches_slot(c, target)
+        }
+        SirExpr::Lea { base, index, .. } => {
+            base.as_ref().is_some_and(|b| expr_touches_slot(b, target))
+                || expr_touches_slot(index, target)
+        }
+        SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
+            args.iter().any(|x| expr_touches_slot(x, target))
+        }
+        SirExpr::ParReduce {
+            iter_slot,
+            start,
+            end,
+            init,
+            body_expr,
+            ..
+        } => {
+            *iter_slot == target
+                || expr_touches_slot(start, target)
+                || expr_touches_slot(end, target)
+                || expr_touches_slot(init, target)
+                || expr_touches_slot(body_expr, target)
+        }
+        _ => false,
+    }
+}
+
+fn stmts_touch_slot(stmts: &[SirStmt], target: usize) -> bool {
+    stmts.iter().any(|s| match s {
+        SirStmt::Let { slot, init } => *slot == target || expr_touches_slot(init, target),
+        SirStmt::Assign { slot, val } => *slot == target || expr_touches_slot(val, target),
+        SirStmt::IndexAssign {
+            base_slot,
+            idx,
+            val,
+        } => {
+            *base_slot == target
+                || expr_touches_slot(idx, target)
+                || expr_touches_slot(val, target)
+        }
+        SirStmt::FieldAssign { base_slot, val, .. } => {
+            *base_slot == target || expr_touches_slot(val, target)
+        }
+        SirStmt::Prefetch { base_slot, idx } => {
+            *base_slot == target || expr_touches_slot(idx, target)
+        }
+        SirStmt::Expr(e) | SirStmt::Return(Some(e)) => expr_touches_slot(e, target),
+        SirStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            expr_touches_slot(cond, target)
+                || stmts_touch_slot(then_body, target)
+                || stmts_touch_slot(else_body, target)
+        }
+        SirStmt::While { cond, body } => {
+            expr_touches_slot(cond, target) || stmts_touch_slot(body, target)
+        }
+        SirStmt::ForRange {
+            iter_slot,
+            start,
+            end,
+            body,
+        } => {
+            *iter_slot == target
+                || expr_touches_slot(start, target)
+                || expr_touches_slot(end, target)
+                || stmts_touch_slot(body, target)
+        }
+        SirStmt::Switch {
+            scrut,
+            cases,
+            default_body,
+        } => {
+            expr_touches_slot(scrut, target)
+                || cases.iter().any(|(_, b)| stmts_touch_slot(b, target))
+                || stmts_touch_slot(default_body, target)
+        }
+        SirStmt::SimdVecLoop {
+            kind,
+            dst_slot,
+            src_a,
+            src_b,
+            ..
+        } => {
+            *dst_slot == target
+                || *src_a == target
+                || src_b.is_some_and(|b| b == target)
+                || kind.dyn_len_slot().is_some_and(|l| l == target)
+        }
+        SirStmt::TailCallSelf { args } => args.iter().any(|a| expr_touches_slot(a, target)),
         _ => false,
     })
 }

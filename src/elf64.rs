@@ -132,3 +132,191 @@ pub fn build_elf64_for_machine(
     out[rodata_file_off..rodata_file_off + rodata.len()].copy_from_slice(rodata);
     out
 }
+
+/// Emits a full ELF64 executable with standard `.text`, `.rodata`, `.bss`, `.symtab`, `.strtab`,
+/// and `.shstrtab` section headers (`-g` / `--symbols`) so `objdump -d`, `nm`, `gdb`, `readelf -s`,
+/// and Linux `perf` resolve every Golda function and runtime helper with zero runtime RSS overhead!
+pub fn emit_elf64_with_symbols(
+    code: &[u8],
+    entry_offset_in_code: usize,
+    rodata: &[u8],
+    bss_size: usize,
+    symbols: &[(String, usize, usize)], // (name, code_offset, byte_size)
+) -> Vec<u8> {
+    let layout = compute_elf_layout(code.len());
+    let text_file_off = 0x100usize;
+    let rodata_file_off = align_up(text_file_off + code.len(), 16);
+    let load_end = rodata_file_off + rodata.len();
+
+    let mut out = emit_elf64(code, entry_offset_in_code, rodata, bss_size);
+
+    // Build `.strtab` and `Elf64_Sym` (24 bytes each; index 0 = STN_UNDEF)
+    let mut strtab = vec![0u8];
+    let mut symtab = vec![0u8; 24]; // Entry 0: STN_UNDEF (local)
+    for (name, off, sz) in symbols {
+        let name_off = strtab.len() as u32;
+        strtab.extend_from_slice(name.as_bytes());
+        strtab.push(0);
+
+        let mut sym = [0u8; 24];
+        sym[0..4].copy_from_slice(&name_off.to_le_bytes());
+        sym[4] = (1 << 4) | 2; // STB_GLOBAL (1) | STT_FUNC (2)
+        sym[5] = 0; // STV_DEFAULT
+        sym[6..8].copy_from_slice(&1u16.to_le_bytes()); // st_shndx = 1 (.text)
+        let vaddr = layout.text_vaddr + (*off as u64);
+        sym[8..16].copy_from_slice(&vaddr.to_le_bytes());
+        sym[16..24].copy_from_slice(&(*sz as u64).to_le_bytes());
+        symtab.extend_from_slice(&sym);
+    }
+
+    // Build `.shstrtab`
+    let shstrtab = b"\0.text\0.rodata\0.bss\0.symtab\0.strtab\0.shstrtab\0";
+    // Exact offsets in shstrtab:
+    // 0: ""
+    // 1: ".text"
+    // 7: ".rodata"
+    // 15: ".bss"
+    // 20: ".symtab"
+    // 28: ".strtab"
+    // 36: ".shstrtab"
+
+    while out.len() & 7 != 0 {
+        out.push(0);
+    }
+    let symtab_off = out.len();
+    out.extend_from_slice(&symtab);
+
+    let strtab_off = out.len();
+    out.extend_from_slice(&strtab);
+
+    let shstrtab_off = out.len();
+    out.extend_from_slice(shstrtab);
+
+    while out.len() & 7 != 0 {
+        out.push(0);
+    }
+    let shoff = out.len();
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_shdr(
+        buf: &mut Vec<u8>,
+        sh_name: u32,
+        sh_type: u32,
+        sh_flags: u64,
+        sh_addr: u64,
+        sh_offset: u64,
+        sh_size: u64,
+        sh_link: u32,
+        sh_info: u32,
+        sh_addralign: u64,
+        sh_entsize: u64,
+    ) {
+        let mut s = [0u8; 64];
+        s[0..4].copy_from_slice(&sh_name.to_le_bytes());
+        s[4..8].copy_from_slice(&sh_type.to_le_bytes());
+        s[8..16].copy_from_slice(&sh_flags.to_le_bytes());
+        s[16..24].copy_from_slice(&sh_addr.to_le_bytes());
+        s[24..32].copy_from_slice(&sh_offset.to_le_bytes());
+        s[32..40].copy_from_slice(&sh_size.to_le_bytes());
+        s[40..44].copy_from_slice(&sh_link.to_le_bytes());
+        s[44..48].copy_from_slice(&sh_info.to_le_bytes());
+        s[48..56].copy_from_slice(&sh_addralign.to_le_bytes());
+        s[56..64].copy_from_slice(&sh_entsize.to_le_bytes());
+        buf.extend_from_slice(&s);
+    }
+
+    // 0: SHT_NULL
+    push_shdr(&mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    // 1: .text (SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=6)
+    push_shdr(
+        &mut out,
+        1,
+        1,
+        6,
+        layout.text_vaddr,
+        text_file_off as u64,
+        code.len() as u64,
+        0,
+        0,
+        16,
+        0,
+    );
+    // 2: .rodata (SHT_PROGBITS=1, SHF_ALLOC=2)
+    push_shdr(
+        &mut out,
+        7,
+        1,
+        2,
+        layout.rodata_vaddr,
+        rodata_file_off as u64,
+        rodata.len() as u64,
+        0,
+        0,
+        8,
+        0,
+    );
+    // 3: .bss (SHT_NOBITS=8, SHF_ALLOC|SHF_WRITE=3)
+    push_shdr(
+        &mut out,
+        15,
+        8,
+        3,
+        layout.bss_vaddr,
+        load_end as u64,
+        bss_size as u64,
+        0,
+        0,
+        4096,
+        0,
+    );
+    // 4: .symtab (SHT_SYMTAB=2, sh_link=5 (.strtab), sh_info=1 (first global))
+    push_shdr(
+        &mut out,
+        20,
+        2,
+        0,
+        0,
+        symtab_off as u64,
+        symtab.len() as u64,
+        5,
+        1,
+        8,
+        24,
+    );
+    // 5: .strtab (SHT_STRTAB=3)
+    push_shdr(
+        &mut out,
+        28,
+        3,
+        0,
+        0,
+        strtab_off as u64,
+        strtab.len() as u64,
+        0,
+        0,
+        1,
+        0,
+    );
+    // 6: .shstrtab (SHT_STRTAB=3)
+    push_shdr(
+        &mut out,
+        36,
+        3,
+        0,
+        0,
+        shstrtab_off as u64,
+        shstrtab.len() as u64,
+        0,
+        0,
+        1,
+        0,
+    );
+
+    // Patch ELF64 header section-table pointers
+    out[40..48].copy_from_slice(&(shoff as u64).to_le_bytes()); // e_shoff
+    out[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+    out[60..62].copy_from_slice(&7u16.to_le_bytes()); // e_shnum = 7
+    out[62..64].copy_from_slice(&6u16.to_le_bytes()); // e_shstrndx = 6
+
+    out
+}
