@@ -775,6 +775,22 @@ fn extract_additive_update(val: &SirExpr, acc_slot: usize) -> Option<SirExpr> {
                 Some((**rhs).clone())
             } else if matches!(rhs.as_ref(), SirExpr::Var(s) if *s == acc_slot) {
                 Some((**lhs).clone())
+            } else if let Some(rem_l) = extract_additive_update(lhs, acc_slot) {
+                Some(SirExpr::Binary {
+                    op: BinOp::Add,
+                    lhs: Box::new(rem_l),
+                    rhs: rhs.clone(),
+                    lhs_iv: Interval::full_i64(),
+                    rhs_iv: Interval::full_i64(),
+                })
+            } else if let Some(rem_r) = extract_additive_update(rhs, acc_slot) {
+                Some(SirExpr::Binary {
+                    op: BinOp::Add,
+                    lhs: lhs.clone(),
+                    rhs: Box::new(rem_r),
+                    lhs_iv: Interval::full_i64(),
+                    rhs_iv: Interval::full_i64(),
+                })
             } else {
                 None
             }
@@ -795,34 +811,61 @@ fn extract_additive_update(val: &SirExpr, acc_slot: usize) -> Option<SirExpr> {
             }
         }
         SirExpr::Lea {
+            base: None,
+            index,
+            scale: 1,
+            disp,
+        } => {
+            if matches!(index.as_ref(), SirExpr::Var(s) if *s == acc_slot) {
+                Some(SirExpr::Int(*disp as i64))
+            } else if let Some(rem_idx) = extract_additive_update(index, acc_slot) {
+                if *disp == 0 {
+                    Some(rem_idx)
+                } else {
+                    Some(SirExpr::Binary {
+                        op: BinOp::Add,
+                        lhs: Box::new(rem_idx),
+                        rhs: Box::new(SirExpr::Int(*disp as i64)),
+                        lhs_iv: Interval::full_i64(),
+                        rhs_iv: Interval::exact(*disp as i64),
+                    })
+                }
+            } else {
+                None
+            }
+        }
+        SirExpr::Lea {
             base: Some(b),
             index,
             scale,
             disp,
         } => {
-            if matches!(b.as_ref(), SirExpr::Var(s) if *s == acc_slot) {
+            let mk_scaled_disp = |idx_expr: SirExpr| {
                 let scaled = if *scale == 1 {
-                    (**index).clone()
+                    idx_expr
                 } else {
                     SirExpr::Binary {
                         op: BinOp::Mul,
-                        lhs: index.clone(),
+                        lhs: Box::new(idx_expr),
                         rhs: Box::new(SirExpr::Int(*scale as i64)),
                         lhs_iv: Interval::full_i64(),
                         rhs_iv: Interval::exact(*scale as i64),
                     }
                 };
                 if *disp == 0 {
-                    Some(scaled)
+                    scaled
                 } else {
-                    Some(SirExpr::Binary {
+                    SirExpr::Binary {
                         op: BinOp::Add,
                         lhs: Box::new(scaled),
                         rhs: Box::new(SirExpr::Int(*disp as i64)),
                         lhs_iv: Interval::full_i64(),
                         rhs_iv: Interval::exact(*disp as i64),
-                    })
+                    }
                 }
+            };
+            if matches!(b.as_ref(), SirExpr::Var(s) if *s == acc_slot) {
+                Some(mk_scaled_disp((**index).clone()))
             } else if *scale == 1 && matches!(index.as_ref(), SirExpr::Var(s) if *s == acc_slot) {
                 if *disp == 0 {
                     Some((**b).clone())
@@ -835,17 +878,38 @@ fn extract_additive_update(val: &SirExpr, acc_slot: usize) -> Option<SirExpr> {
                         rhs_iv: Interval::exact(*disp as i64),
                     })
                 }
+            } else if let Some(rem_b) = extract_additive_update(b, acc_slot) {
+                Some(SirExpr::Binary {
+                    op: BinOp::Add,
+                    lhs: Box::new(rem_b),
+                    rhs: Box::new(mk_scaled_disp((**index).clone())),
+                    lhs_iv: Interval::full_i64(),
+                    rhs_iv: Interval::full_i64(),
+                })
+            } else if *scale == 1 {
+                extract_additive_update(index, acc_slot).map(|rem_idx| {
+                    let sum = SirExpr::Binary {
+                        op: BinOp::Add,
+                        lhs: b.clone(),
+                        rhs: Box::new(rem_idx),
+                        lhs_iv: Interval::full_i64(),
+                        rhs_iv: Interval::full_i64(),
+                    };
+                    if *disp == 0 {
+                        sum
+                    } else {
+                        SirExpr::Binary {
+                            op: BinOp::Add,
+                            lhs: Box::new(sum),
+                            rhs: Box::new(SirExpr::Int(*disp as i64)),
+                            lhs_iv: Interval::full_i64(),
+                            rhs_iv: Interval::exact(*disp as i64),
+                        }
+                    }
+                })
             } else {
                 None
             }
-        }
-        SirExpr::Lea {
-            base: None,
-            index,
-            scale: 1,
-            disp,
-        } if matches!(index.as_ref(), SirExpr::Var(s) if *s == acc_slot) => {
-            Some(SirExpr::Int(*disp as i64))
         }
         _ => None,
     }

@@ -1608,63 +1608,63 @@ fn stamp_nonneg_expr(e: &mut SirExpr, nonneg_slots: &HashSet<usize>) {
     }
 }
 
-fn try_reassociate_acc_add(slot: usize, val: &mut SirExpr) {
-    // Rewrite `(Var(slot) + a) + b` -> `Var(slot) + (a + b)` (exact 2's complement associativity!)
-    let taken = std::mem::replace(val, SirExpr::Int(0));
-    *val = match taken {
+fn extract_left_acc_add(e: &SirExpr, slot: usize) -> Option<SirExpr> {
+    match e {
         SirExpr::Binary {
             op: BinOp::Add,
             lhs,
-            rhs: b,
-            lhs_iv,
-            rhs_iv,
-        } => match *lhs {
-            SirExpr::Binary {
-                op: BinOp::Add,
-                lhs: inner_l,
-                rhs: inner_r,
-                ..
-            } if matches!(*inner_l, SirExpr::Var(s) if s == slot) => SirExpr::Binary {
-                op: BinOp::Add,
-                lhs: inner_l,
-                rhs: Box::new(SirExpr::Binary {
+            rhs,
+            ..
+        } => {
+            if matches!(lhs.as_ref(), SirExpr::Var(s) if *s == slot) {
+                Some((**rhs).clone())
+            } else if matches!(rhs.as_ref(), SirExpr::Var(s) if *s == slot) {
+                Some((**lhs).clone())
+            } else if let Some(rem_l) = extract_left_acc_add(lhs, slot) {
+                Some(SirExpr::Binary {
                     op: BinOp::Add,
-                    lhs: inner_r,
-                    rhs: b,
+                    lhs: Box::new(rem_l),
+                    rhs: rhs.clone(),
                     lhs_iv: Interval::full_i64(),
                     rhs_iv: Interval::full_i64(),
-                }),
-                lhs_iv: Interval::full_i64(),
-                rhs_iv: Interval::full_i64(),
-            },
-            SirExpr::Binary {
-                op: BinOp::Add,
-                lhs: inner_l,
-                rhs: inner_r,
-                ..
-            } if matches!(*inner_r, SirExpr::Var(s) if s == slot) => SirExpr::Binary {
-                op: BinOp::Add,
-                lhs: inner_r,
-                rhs: Box::new(SirExpr::Binary {
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn try_reassociate_acc_add(slot: usize, val: &mut SirExpr) {
+    // Recursively flatten `(((Var(slot) + a) + b) + c)` -> `Var(slot) + ((a + b) + c)`
+    // (exact 2's complement associativity) so `SirStmt::Assign` hits 1-cycle `add <hw>, rax`!
+    if let SirExpr::Binary {
+        op: BinOp::Add,
+        lhs,
+        rhs,
+        ..
+    } = val
+    {
+        if !matches!(lhs.as_ref(), SirExpr::Var(s) if *s == slot) {
+            if let Some(rem_l) = extract_left_acc_add(lhs, slot) {
+                let rhs_cloned = (**rhs).clone();
+                *val = SirExpr::Binary {
                     op: BinOp::Add,
-                    lhs: inner_l,
-                    rhs: b,
+                    lhs: Box::new(SirExpr::Var(slot)),
+                    rhs: Box::new(SirExpr::Binary {
+                        op: BinOp::Add,
+                        lhs: Box::new(rem_l),
+                        rhs: Box::new(rhs_cloned),
+                        lhs_iv: Interval::full_i64(),
+                        rhs_iv: Interval::full_i64(),
+                    }),
                     lhs_iv: Interval::full_i64(),
                     rhs_iv: Interval::full_i64(),
-                }),
-                lhs_iv: Interval::full_i64(),
-                rhs_iv: Interval::full_i64(),
-            },
-            other_lhs => SirExpr::Binary {
-                op: BinOp::Add,
-                lhs: Box::new(other_lhs),
-                rhs: b,
-                lhs_iv,
-                rhs_iv,
-            },
-        },
-        other => other,
-    };
+                };
+            }
+        }
+    }
 }
 
 fn collect_written_slots_stmt(s: &SirStmt, out: &mut HashSet<usize>) {
