@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
-    BinOp, Interval, LocalSlot, SirExpr, SirFunc, SirStmt, SuperoptReport, Type, UnaryOp,
+    BinOp, Interval, LocalSlot, SirCfgBlock, SirCfgTerm, SirExpr, SirFunc, SirStmt,
+    SuperoptReport, Type, UnaryOp,
 };
 use crate::stdlib::StdFn;
 use crate::superopt::is_side_effect_free;
@@ -153,15 +154,176 @@ pub fn run_ssa_mem_licm_dce(func: &mut SirFunc, report: &mut SuperoptReport) {
 
     // 2. SSA-Lite + MemorySSA Store-to-Load Forwarding + Memory-aware GVN
     let mut state = SsaMemState::default();
-    run_gvn_memssa_block(&mut func.body, &func.locals, &mut state, report);
+    run_gvn_memssa_block(&mut func.body, &mut func.locals, &mut state, report);
 
     // 3. LICM + Runtime Loop-Invariant Expensive-Op (Granlund-Montgomery Divider) Hoisting!
     let mut body = std::mem::take(&mut func.body);
     body = run_licm_and_runtime_hoist(body, &mut func.locals, report);
 
+    // 3b. Zero-register `len(text)` rematerialization for immutable `str` param 0 (`rsi` in leaf DFAs!)
+    if let Some((_, Type::Str, p0)) = func.params.first() {
+        let p0 = *p0;
+        if count_slot_writes(&body, p0) == 0 {
+            for idx in 0..body.len() {
+                let cand = match &body[idx] {
+                    SirStmt::Let {
+                        slot,
+                        init:
+                            SirExpr::StdCall {
+                                func: StdFn::StrLen,
+                                args,
+                            },
+                    } if args.len() == 1 && args[0] == SirExpr::Var(p0) => {
+                        Some((*slot, SirExpr::StdCall {
+                            func: StdFn::StrLen,
+                            args: vec![SirExpr::Var(p0)],
+                        }))
+                    }
+                    _ => None,
+                };
+                if let Some((n_slot, repl)) = cand {
+                    if count_slot_writes(&body[(idx + 1)..], n_slot) == 0 {
+                        replace_slot_with_expr_in_stmts(&mut body[(idx + 1)..], n_slot, &repl);
+                    }
+                }
+            }
+        }
+    }
+
     // 4. Dead Code Elimination (DCE) of unused pure `Let` bindings
     body = run_dce_stmts(body, report);
     func.body = body;
+}
+
+fn replace_slot_with_expr_in_stmts(stmts: &mut [SirStmt], slot: usize, repl: &SirExpr) {
+    let target = SirExpr::Var(slot);
+    for s in stmts.iter_mut() {
+        match s {
+            SirStmt::Let { init: e, .. }
+            | SirStmt::Assign { val: e, .. }
+            | SirStmt::FieldAssign { val: e, .. }
+            | SirStmt::Expr(e)
+            | SirStmt::Return(Some(e)) => replace_exact_subexpr(e, &target, usize::MAX),
+            _ => {}
+        }
+        subst_var_sentinel_stmt(s, slot, repl);
+    }
+}
+
+fn subst_var_sentinel_expr(e: &mut SirExpr, slot: usize, repl: &SirExpr) {
+    if matches!(e, SirExpr::Var(v) if *v == slot || *v == usize::MAX) {
+        *e = repl.clone();
+        return;
+    }
+    match e {
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a)
+        | SirExpr::Index { idx: a, .. }
+        | SirExpr::ArrayRepeat { val: a, .. } => subst_var_sentinel_expr(a, slot, repl),
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => {
+            subst_var_sentinel_expr(lhs, slot, repl);
+            subst_var_sentinel_expr(rhs, slot, repl);
+        }
+        SirExpr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        }
+        | SirExpr::Fma { a, b, c }
+        | SirExpr::Clamp(a, b, c) => {
+            subst_var_sentinel_expr(a, slot, repl);
+            subst_var_sentinel_expr(b, slot, repl);
+            subst_var_sentinel_expr(c, slot, repl);
+        }
+        SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
+            for a in args {
+                subst_var_sentinel_expr(a, slot, repl);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn subst_var_sentinel_stmt(s: &mut SirStmt, slot: usize, repl: &SirExpr) {
+    match s {
+        SirStmt::Let { init: e, .. }
+        | SirStmt::Assign { val: e, .. }
+        | SirStmt::FieldAssign { val: e, .. }
+        | SirStmt::Expr(e)
+        | SirStmt::Return(Some(e)) => subst_var_sentinel_expr(e, slot, repl),
+        SirStmt::IndexAssign { idx, val, .. } => {
+            subst_var_sentinel_expr(idx, slot, repl);
+            subst_var_sentinel_expr(val, slot, repl);
+        }
+        SirStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            subst_var_sentinel_expr(cond, slot, repl);
+            for x in then_body {
+                subst_var_sentinel_stmt(x, slot, repl);
+            }
+            for x in else_body {
+                subst_var_sentinel_stmt(x, slot, repl);
+            }
+        }
+        SirStmt::While { cond, body } => {
+            subst_var_sentinel_expr(cond, slot, repl);
+            for x in body {
+                subst_var_sentinel_stmt(x, slot, repl);
+            }
+        }
+        SirStmt::ForRange {
+            start, end, body, ..
+        } => {
+            subst_var_sentinel_expr(start, slot, repl);
+            subst_var_sentinel_expr(end, slot, repl);
+            for x in body {
+                subst_var_sentinel_stmt(x, slot, repl);
+            }
+        }
+        SirStmt::Switch {
+            scrut,
+            cases,
+            default_body,
+        } => {
+            subst_var_sentinel_expr(scrut, slot, repl);
+            for (_, b) in cases {
+                for x in b {
+                    subst_var_sentinel_stmt(x, slot, repl);
+                }
+            }
+            for x in default_body {
+                subst_var_sentinel_stmt(x, slot, repl);
+            }
+        }
+        SirStmt::CfgGraph { blocks, .. } => {
+            for b in blocks {
+                for x in &mut b.stmts {
+                    subst_var_sentinel_stmt(x, slot, repl);
+                }
+                match &mut b.term {
+                    SirCfgTerm::Branch { cond, .. } => subst_var_sentinel_expr(cond, slot, repl),
+                    SirCfgTerm::Return(Some(e)) => subst_var_sentinel_expr(e, slot, repl),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn run_dse_block(stmts: &mut Vec<SirStmt>, report: &mut SuperoptReport) {
@@ -187,6 +349,11 @@ fn run_dse_block(stmts: &mut Vec<SirStmt>, report: &mut SuperoptReport) {
                     run_dse_block(cb, report);
                 }
                 run_dse_block(default_body, report);
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for b in blocks.iter_mut() {
+                    run_dse_block(&mut b.stmts, report);
+                }
             }
             _ => {}
         }
@@ -275,7 +442,7 @@ fn run_dse_block(stmts: &mut Vec<SirStmt>, report: &mut SuperoptReport) {
 
 fn run_gvn_memssa_block(
     stmts: &mut [SirStmt],
-    locals: &[LocalSlot],
+    locals: &mut Vec<LocalSlot>,
     state: &mut SsaMemState,
     report: &mut SuperoptReport,
 ) {
@@ -479,7 +646,365 @@ fn run_gvn_memssa_block(
             SirStmt::SimdVecLoop { dst_slot, .. } => {
                 state.bump_mem(*dst_slot);
             }
+            SirStmt::CfgGraph { entry, blocks } => {
+                let mut mutated_scalars = HashSet::new();
+                let mut mutated_mems = HashSet::new();
+                for b in blocks.iter() {
+                    collect_mutations(&b.stmts, &mut mutated_scalars, &mut mutated_mems);
+                }
+                for &s in &mutated_scalars {
+                    state.bump_scalar(s);
+                }
+                for &m in &mutated_mems {
+                    state.bump_mem(m);
+                }
+                for b in blocks.iter_mut() {
+                    let mut blk_st = state.clone();
+                    run_gvn_memssa_block(&mut b.stmts, locals, &mut blk_st, report);
+                    match &mut b.term {
+                        SirCfgTerm::Branch { cond, .. } => {
+                            rewrite_expr_gvn_mem(cond, &blk_st, report);
+                        }
+                        SirCfgTerm::Return(Some(e)) => {
+                            rewrite_expr_gvn_mem(e, &blk_st, report);
+                        }
+                        _ => {}
+                    }
+                }
+                hoist_cfg_branch_chain_loads(*entry, blocks, locals, &mutated_mems, report);
+                dedup_identical_cfg_blocks(entry, blocks, report);
+            }
             _ => {}
+        }
+    }
+}
+
+/// Tail-merging / Identical Basic Block ICF on `SirStmt::CfgGraph`:
+/// Collapses duplicate trampoline/exit blocks with identical `(stmts, term)` into a single block,
+/// preferring the candidate that immediately precedes its `Jump(t)` target so `Jump(t)` falls through!
+fn dedup_identical_cfg_blocks(
+    entry: &mut usize,
+    blocks: &mut Vec<SirCfgBlock>,
+    report: &mut SuperoptReport,
+) {
+    for _ in 0..4 {
+        let mut groups: HashMap<(Vec<SirStmt>, SirCfgTerm), Vec<usize>> = HashMap::new();
+        for (idx, b) in blocks.iter().enumerate() {
+            groups
+                .entry((b.stmts.clone(), b.term.clone()))
+                .or_default()
+                .push(idx);
+        }
+        let mut remap: HashMap<usize, usize> = HashMap::new();
+        for ((_, term), idxs) in &groups {
+            if idxs.len() < 2 {
+                continue;
+            }
+            // Prefer the block `idx` whose next neighbor `blocks[idx + 1]` is its `Jump(t)` fallthrough!
+            let mut canon_idx = idxs[0];
+            if let SirCfgTerm::Jump(t) = term {
+                for &idx in idxs {
+                    if blocks.get(idx + 1).is_some_and(|nb| nb.id == *t) {
+                        canon_idx = idx;
+                        break;
+                    }
+                }
+            }
+            let canon_id = blocks[canon_idx].id;
+            for &idx in idxs {
+                if idx != canon_idx {
+                    remap.insert(blocks[idx].id, canon_id);
+                }
+            }
+        }
+        if remap.is_empty() {
+            break;
+        }
+        if let Some(&new_e) = remap.get(entry) {
+            *entry = new_e;
+        }
+        for b in blocks.iter_mut() {
+            match &mut b.term {
+                SirCfgTerm::Jump(t) => {
+                    if let Some(&nt) = remap.get(t) {
+                        *t = nt;
+                    }
+                }
+                SirCfgTerm::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    if let Some(&nt) = remap.get(then_bb) {
+                        *then_bb = nt;
+                    }
+                    if let Some(&ne) = remap.get(else_bb) {
+                        *else_bb = ne;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let before = blocks.len();
+        blocks.retain(|b| !remap.contains_key(&b.id));
+        // Maintain strict `blocks[idx].id == idx` invariant required by `codegen` & `trust`!
+        let mut dense_map: HashMap<usize, usize> = HashMap::with_capacity(blocks.len());
+        for (new_idx, b) in blocks.iter_mut().enumerate() {
+            dense_map.insert(b.id, new_idx);
+            b.id = new_idx;
+        }
+        if let Some(&ne) = dense_map.get(entry) {
+            *entry = ne;
+        }
+        for b in blocks.iter_mut() {
+            match &mut b.term {
+                SirCfgTerm::Jump(t) => {
+                    if let Some(&nt) = dense_map.get(t) {
+                        *t = nt;
+                    }
+                }
+                SirCfgTerm::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    if let Some(&nt) = dense_map.get(then_bb) {
+                        *then_bb = nt;
+                    }
+                    if let Some(&ne) = dense_map.get(else_bb) {
+                        *else_bb = ne;
+                    }
+                }
+                _ => {}
+            }
+        }
+        report.ssa_gvn_eliminations += before.saturating_sub(blocks.len());
+    }
+}
+
+fn extract_pure_cfg_load_in_cmp(cond: &SirExpr, mutated_mems: &HashSet<usize>) -> Option<SirExpr> {
+    let check = |e: &SirExpr| -> Option<SirExpr> {
+        match e {
+            SirExpr::StdCall {
+                func: StdFn::StrByteAt | StdFn::SliceGet { .. },
+                args,
+            } if args.len() == 2 => {
+                if let SirExpr::Var(s) = &args[0] {
+                    if !mutated_mems.contains(s) && is_side_effect_free(&args[1]) {
+                        return Some(e.clone());
+                    }
+                }
+                None
+            }
+            SirExpr::Index { base_slot, idx, .. } => {
+                if !mutated_mems.contains(base_slot) && is_side_effect_free(idx) {
+                    Some(e.clone())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+    if let SirExpr::Binary {
+        op: BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
+        lhs,
+        rhs,
+        ..
+    } = cond
+    {
+        check(lhs).or_else(|| check(rhs))
+    } else {
+        None
+    }
+}
+
+fn expr_contains_exact_subexpr(expr: &SirExpr, target: &SirExpr) -> bool {
+    if expr == target {
+        return true;
+    }
+    match expr {
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a) => expr_contains_exact_subexpr(a, target),
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => {
+            expr_contains_exact_subexpr(lhs, target) || expr_contains_exact_subexpr(rhs, target)
+        }
+        SirExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            expr_contains_exact_subexpr(cond, target)
+                || expr_contains_exact_subexpr(then_val, target)
+                || expr_contains_exact_subexpr(else_val, target)
+        }
+        _ => false,
+    }
+}
+
+fn replace_exact_subexpr(expr: &mut SirExpr, target: &SirExpr, slot: usize) {
+    if expr == target {
+        *expr = SirExpr::Var(slot);
+        return;
+    }
+    match expr {
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a) => replace_exact_subexpr(a, target, slot),
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => {
+            replace_exact_subexpr(lhs, target, slot);
+            replace_exact_subexpr(rhs, target, slot);
+        }
+        SirExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            replace_exact_subexpr(cond, target, slot);
+            replace_exact_subexpr(then_val, target, slot);
+            replace_exact_subexpr(else_val, target, slot);
+        }
+        _ => {}
+    }
+}
+
+/// Dominated single-predecessor branch-chain load CSE for `SirStmt::CfgGraph`
+/// (e.g. `3rd Futamura Projection` regex/lexer DFAs testing `str_byte_at(text, pos)` against
+/// `'a'`, `'b'`, `'c'` across single-pred empty-stmt decision states): hoists the byte/element
+/// load once into a register-allocated local at the chain head!
+fn hoist_cfg_branch_chain_loads(
+    entry: usize,
+    blocks: &mut [SirCfgBlock],
+    locals: &mut Vec<LocalSlot>,
+    mutated_mems: &HashSet<usize>,
+    report: &mut SuperoptReport,
+) {
+    let mut id_to_idx: HashMap<usize, usize> = HashMap::with_capacity(blocks.len());
+    let mut pred_count: HashMap<usize, usize> = HashMap::with_capacity(blocks.len() + 1);
+    let mut unique_pred_idx: HashMap<usize, usize> = HashMap::with_capacity(blocks.len());
+    *pred_count.entry(entry).or_insert(0) += 1;
+    for (idx, b) in blocks.iter().enumerate() {
+        id_to_idx.insert(b.id, idx);
+        match &b.term {
+            SirCfgTerm::Jump(t) => {
+                *pred_count.entry(*t).or_insert(0) += 1;
+                unique_pred_idx.insert(*t, idx);
+            }
+            SirCfgTerm::Branch {
+                then_bb, else_bb, ..
+            } => {
+                *pred_count.entry(*then_bb).or_insert(0) += 1;
+                unique_pred_idx.insert(*then_bb, idx);
+                *pred_count.entry(*else_bb).or_insert(0) += 1;
+                unique_pred_idx.insert(*else_bb, idx);
+            }
+            _ => {}
+        }
+    }
+
+    let mut shared_ch_slot: Option<usize> = None;
+    for i in 0..blocks.len() {
+        let Some(load_expr) = (match &blocks[i].term {
+            SirCfgTerm::Branch { cond, .. } => extract_pure_cfg_load_in_cmp(cond, mutated_mems),
+            _ => None,
+        }) else {
+            continue;
+        };
+
+        // Only start at the true chain root (skip if `blocks[i]` is itself a single-pred empty
+        // continuation of an upstream block testing the exact same `load_expr`).
+        let my_id = blocks[i].id;
+        if blocks[i].stmts.is_empty() && pred_count.get(&my_id) == Some(&1) {
+            if let Some(&p_idx) = unique_pred_idx.get(&my_id) {
+                if p_idx != i {
+                    if let SirCfgTerm::Branch { cond: p_cond, .. } = &blocks[p_idx].term {
+                        if expr_contains_exact_subexpr(p_cond, &load_expr) {
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut chain: Vec<usize> = Vec::new();
+        let mut cur_idx = i;
+        for _ in 0..blocks.len() {
+            let (then_bb, else_bb) = match &blocks[cur_idx].term {
+                SirCfgTerm::Branch {
+                    then_bb, else_bb, ..
+                } => (*then_bb, *else_bb),
+                _ => break,
+            };
+            let mut next_found = None;
+            for cand_id in [else_bb, then_bb] {
+                if pred_count.get(&cand_id) == Some(&1) {
+                    if let Some(&c_idx) = id_to_idx.get(&cand_id) {
+                        if c_idx != i
+                            && !chain.contains(&c_idx)
+                            && blocks[c_idx].stmts.is_empty()
+                            && matches!(
+                                &blocks[c_idx].term,
+                                SirCfgTerm::Branch { cond, .. }
+                                    if expr_contains_exact_subexpr(cond, &load_expr)
+                            )
+                        {
+                            next_found = Some(c_idx);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(nxt) = next_found {
+                chain.push(nxt);
+                cur_idx = nxt;
+            } else {
+                break;
+            }
+        }
+
+        if !chain.is_empty() {
+            let slot = *shared_ch_slot.get_or_insert_with(|| {
+                let s = locals.len();
+                locals.push(LocalSlot {
+                    name: format!("__cfg_ch_{s}"),
+                    ty: Type::int(),
+                    qword_count: 1,
+                });
+                s
+            });
+            blocks[i].stmts.push(SirStmt::Assign {
+                slot,
+                val: load_expr.clone(),
+            });
+            if let SirCfgTerm::Branch { cond, .. } = &mut blocks[i].term {
+                replace_exact_subexpr(cond, &load_expr, slot);
+            }
+            for &c_idx in &chain {
+                if let SirCfgTerm::Branch { cond, .. } = &mut blocks[c_idx].term {
+                    replace_exact_subexpr(cond, &load_expr, slot);
+                }
+            }
+            report.ssa_gvn_eliminations += chain.len();
+            report.estimated_cycles_saved += (chain.len() as u64) * 6;
         }
     }
 }
@@ -1112,6 +1637,20 @@ fn count_slot_reads_stmt(s: &SirStmt, target: usize) -> usize {
         SirStmt::Prefetch { base_slot, idx } => {
             usize::from(*base_slot == target) + count_slot_reads_expr(idx, target)
         }
+        SirStmt::CfgGraph { blocks, .. } => blocks
+            .iter()
+            .map(|b| {
+                b.stmts
+                    .iter()
+                    .map(|st| count_slot_reads_stmt(st, target))
+                    .sum::<usize>()
+                    + match &b.term {
+                        SirCfgTerm::Branch { cond, .. } => count_slot_reads_expr(cond, target),
+                        SirCfgTerm::Return(Some(e)) => count_slot_reads_expr(e, target),
+                        _ => 0,
+                    }
+            })
+            .sum(),
         SirStmt::Return(None) | SirStmt::Break | SirStmt::Continue => 0,
     }
 }
@@ -1199,7 +1738,12 @@ fn subst_slot_in_stmt_nonloop(s: &mut SirStmt, target: usize, repl: &SirExpr) ->
             if then_body
                 .iter()
                 .chain(else_body.iter())
-                .any(|x| matches!(x, SirStmt::ForRange { .. } | SirStmt::While { .. }))
+                .any(|x| {
+                    matches!(
+                        x,
+                        SirStmt::ForRange { .. } | SirStmt::While { .. } | SirStmt::CfgGraph { .. }
+                    )
+                })
             {
                 return false;
             }
@@ -1257,6 +1801,7 @@ fn forward_single_use_lets(mut stmts: Vec<SirStmt>, report: &mut SuperoptReport)
                             SirStmt::ForRange { .. }
                                 | SirStmt::While { .. }
                                 | SirStmt::Switch { .. }
+                                | SirStmt::CfgGraph { .. }
                         );
                     if can_subst {
                         let target_idx = i + 1 + rel_use;
@@ -1492,6 +2037,11 @@ fn collect_mutations(
             SirStmt::SimdVecLoop { dst_slot, .. } => {
                 mems.insert(*dst_slot);
             }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for b in blocks {
+                    collect_mutations(&b.stmts, scalars, mems);
+                }
+            }
             _ => {}
         }
     }
@@ -1672,6 +2222,16 @@ pub fn collect_read_slots_stmts(stmts: &[SirStmt], out: &mut HashSet<usize>) {
             SirStmt::TailCallSelf { args } => {
                 for a in args {
                     collect_read_slots_expr(a, out);
+                }
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for b in blocks {
+                    collect_read_slots_stmts(&b.stmts, out);
+                    match &b.term {
+                        SirCfgTerm::Branch { cond, .. } => collect_read_slots_expr(cond, out),
+                        SirCfgTerm::Return(Some(v)) => collect_read_slots_expr(v, out),
+                        _ => {}
+                    }
                 }
             }
             SirStmt::Return(None) | SirStmt::Break | SirStmt::Continue => {}
@@ -1894,6 +2454,13 @@ fn collect_written_slots_stmt(s: &SirStmt, out: &mut HashSet<usize>) {
                 collect_written_slots_stmt(bs, out);
             }
         }
+        SirStmt::CfgGraph { blocks, .. } => {
+            for b in blocks {
+                for bs in &b.stmts {
+                    collect_written_slots_stmt(bs, out);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -1989,6 +2556,28 @@ fn prep_stmts(stmts: &mut [SirStmt], nonneg_slots: &mut HashSet<usize>) {
             SirStmt::TailCallSelf { args } => {
                 for a in args {
                     stamp_nonneg_expr(a, nonneg_slots);
+                }
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                let mut body_mut = HashSet::new();
+                for b in blocks.iter() {
+                    for bs in &b.stmts {
+                        collect_written_slots_stmt(bs, &mut body_mut);
+                    }
+                }
+                let inner_base: HashSet<usize> = nonneg_slots
+                    .iter()
+                    .copied()
+                    .filter(|sl| !body_mut.contains(sl))
+                    .collect();
+                for b in blocks.iter_mut() {
+                    let mut b_set = inner_base.clone();
+                    prep_stmts(&mut b.stmts, &mut b_set);
+                    match &mut b.term {
+                        SirCfgTerm::Branch { cond, .. } => stamp_nonneg_expr(cond, &b_set),
+                        SirCfgTerm::Return(Some(e)) => stamp_nonneg_expr(e, &b_set),
+                        _ => {}
+                    }
                 }
             }
             _ => {}

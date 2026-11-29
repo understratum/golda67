@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use crate::ast::{BinOp, SirExpr, SirFunc, SirStmt, SuperoptReport, UnaryOp};
+use crate::ast::{BinOp, SirCfgTerm, SirExpr, SirFunc, SirStmt, SuperoptReport, UnaryOp};
 use crate::cost_model::expr_machine_cost;
 use crate::cpu::CpuFeatures;
 
@@ -471,6 +471,16 @@ pub fn run_stoke_pass(func: &mut SirFunc, cpu: &CpuFeatures, report: &mut Supero
                 }
                 SirStmt::ForRange { body, .. } | SirStmt::While { body, .. } => {
                     visit_stmts(body, cpu, report);
+                }
+                SirStmt::CfgGraph { blocks, .. } => {
+                    for b in blocks {
+                        visit_stmts(&mut b.stmts, cpu, report);
+                        match &mut b.term {
+                            SirCfgTerm::Branch { cond, .. } => visit_expr(cond, cpu, report),
+                            SirCfgTerm::Return(Some(v)) => visit_expr(v, cpu, report),
+                            _ => {}
+                        }
+                    }
                 }
                 _ => {}
             }

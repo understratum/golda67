@@ -10,6 +10,7 @@ pub mod diag;
 pub mod egraph;
 pub mod elf64;
 pub mod frontend;
+pub mod futamura;
 pub mod hw_safety;
 pub mod lexer;
 pub mod lir_x86_64;

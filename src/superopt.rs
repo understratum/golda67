@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
 use crate::ast::{
-    BinOp, Interval, LocalSlot, ReduceOp, SirExpr, SirFunc, SirStmt, SuperoptReport, UnaryOp,
+    BinOp, Interval, LocalSlot, ReduceOp, SirCfgBlock, SirCfgTerm, SirExpr, SirFunc, SirStmt,
+    SuperoptReport, UnaryOp,
 };
 
 pub fn superoptimize_function(
@@ -512,6 +513,34 @@ fn superopt_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport) -> Vec<SirSt
             }
             SirStmt::Return(Some(e)) => {
                 out.push(SirStmt::Return(Some(superopt_expr(e, report))));
+            }
+            SirStmt::CfgGraph { entry, blocks } => {
+                let new_blocks = blocks
+                    .into_iter()
+                    .map(|b| SirCfgBlock {
+                        id: b.id,
+                        stmts: superopt_stmts(b.stmts, report),
+                        term: match b.term {
+                            SirCfgTerm::Branch {
+                                cond,
+                                then_bb,
+                                else_bb,
+                            } => SirCfgTerm::Branch {
+                                cond: superopt_expr(cond, report),
+                                then_bb,
+                                else_bb,
+                            },
+                            SirCfgTerm::Return(Some(e)) => {
+                                SirCfgTerm::Return(Some(superopt_expr(e, report)))
+                            }
+                            other => other,
+                        },
+                    })
+                    .collect();
+                out.push(SirStmt::CfgGraph {
+                    entry,
+                    blocks: new_blocks,
+                });
             }
             other => out.push(other),
         }
@@ -1935,6 +1964,19 @@ fn estimate_stmts_cost(stmts: &[SirStmt]) -> u64 {
                 128 * (estimate_expr_cost(cond) + estimate_stmts_cost(body) + 2)
             }
             SirStmt::ForRange { body, .. } => 256 * (estimate_stmts_cost(body) + 2),
+            SirStmt::CfgGraph { blocks, .. } => {
+                64 * blocks
+                    .iter()
+                    .map(|b| {
+                        estimate_stmts_cost(&b.stmts)
+                            + match &b.term {
+                                SirCfgTerm::Branch { cond, .. } => estimate_expr_cost(cond) + 4,
+                                SirCfgTerm::Return(Some(e)) => estimate_expr_cost(e),
+                                _ => 1,
+                            }
+                    })
+                    .sum::<u64>()
+            }
             _ => 1,
         })
         .sum()

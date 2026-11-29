@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 
-use golda::ast::{OptTier, SirExpr, SirStmt, TargetOs};
+use golda::ast::{OptTier, SirCfgTerm, SirExpr, SirStmt, TargetOs};
 use golda::cost_model::simulate_loop_mca;
 use golda::cpu::CpuFeatures;
 use golda::frontend::SinglePassCompiler;
@@ -23,17 +23,18 @@ use golda::{
 
 fn print_help() {
     println!(
-        "\x1b[1;36mGolda Compiler (`golda`) v0.6.0\x1b[0m — Strictly LL(1), Zero-Unsafe Hardware/DMA/Kernel Super-Safety, True Register LIR, 67-Namespace `std`
+        "\x1b[1;36mGolda Compiler (`golda`) v0.7.0\x1b[0m — Strictly LL(1), Complete Futamura Projection Engine (1st+2nd+3rd), Zero-Unsafe MMIO/DMA/IRQ, True Register LIR, 67-Namespace `std`
 Written in 100% Safe Rust (`#![forbid(unsafe_code)]`) | Native Linux ELF64 (x86_64 / AArch64 / RISC-V64) & Windows PE32+
 
 \x1b[1mUSAGE:\x1b[0m
   golda [-O0..-O3] [-native] <file.gld>       Compile & execute immediately
   golda run [-O0..-O3] [-native] <file.gld>   Compile in-memory & execute immediately
   golda build [-O0..-O3] [-native] [-g|--symbols] <file.gld> [-o <out>] [--target <triple>] [--cpu <profile>] [--pgo <file>]
+  golda futamura [-native] <file.gld>         Show BTA division, 1st/2nd/3rd Futamura projections & zero-dispatch CFG disasm
   golda disasm [-O0..-O3] [-native] [--fn <name>] <file.gld>  Disassemble native `x86_64` machine code with symbol spans
   golda check [-O0..-O3] [-native] <file.gld> Verify LL(1) syntax, contracts, MMIO/DMA/IRQ proofs & Alive2 equivalence
-  golda inspect [-O0..-O3] [-native] <file.gld> Show 29-pillar optimizer, E-graph, STOKE, SCEV & ISA report
-  golda std [namespace | types | @intrinsics] Browse Golda's 67 `std` namespaces, 52 types & 98 `@...` intrinsics
+  golda inspect [-O0..-O3] [-native] <file.gld> Show 30-pillar optimizer, Futamura, E-graph, STOKE, SCEV & ISA report
+  golda std [namespace | types | @intrinsics] Browse Golda's 67 `std` namespaces, 63 types & 120 `@...` intrinsics
   golda mca [-native] <file.gld>              Run `uops.info` mini-`llvm-mca` port-pressure & loop throughput simulator
   golda prove                                 Run exhaustive formal `u8` proofs (Granlund–Montgomery, Gauss, XOR, BMI)
   golda fuzz [N]                              Run grammar-based differential fuzzer + Alive2 validator (-O0 vs -O3)
@@ -195,7 +196,9 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
                 subcommand = Some(a.to_string());
                 i += 1;
             }
-            "run" | "build" | "check" | "inspect" | "mca" | "disasm" if subcommand.is_none() => {
+            "run" | "build" | "check" | "inspect" | "mca" | "disasm" | "futamura"
+                if subcommand.is_none() =>
+            {
                 subcommand = Some(a.to_string());
                 i += 1;
             }
@@ -297,6 +300,16 @@ fn collect_loop_exprs<'a>(stmts: &'a [SirStmt], out: &mut Vec<&'a SirExpr>, stor
             }
             SirStmt::Prefetch { idx, .. } => out.push(idx),
             SirStmt::TailCallSelf { args } => out.extend(args.iter()),
+            SirStmt::CfgGraph { blocks, .. } => {
+                for b in blocks {
+                    collect_loop_exprs(&b.stmts, out, stores);
+                    match &b.term {
+                        SirCfgTerm::Branch { cond, .. } => out.push(cond),
+                        SirCfgTerm::Return(Some(e)) => out.push(e),
+                        _ => {}
+                    }
+                }
+            }
             SirStmt::SimdVecLoop { .. }
             | SirStmt::Return(None)
             | SirStmt::Break
@@ -325,7 +338,7 @@ fn main() {
         "version" | "--version" | "-V" => {
             let ll1 = verify_ll1_grammar();
             println!(
-                "golda 0.6.0 (strict LL(1) [{} prods, {} conflicts], zero-unsafe MMIO/DMA/IRQ/contracts, True Register LIR, {} `std` namespaces, {} `std` types, {} `@comptime` intrinsics, #![forbid(unsafe_code)], targets: linux-x86_64, windows-x86_64, linux-aarch64, linux-riscv64)",
+                "golda 0.7.0 (strict LL(1) [{} prods, {} conflicts], Complete Futamura 1st+2nd+3rd Projections + Direct LIR CFG, zero-unsafe MMIO/DMA/IRQ/contracts, True Register LIR, {} `std` namespaces, {} `std` types, {} `@comptime` intrinsics, #![forbid(unsafe_code)], targets: linux-x86_64, windows-x86_64, linux-aarch64, linux-riscv64)",
                 ll1.productions,
                 ll1.conflicts.len(),
                 golda::std_catalog::ALL_STD_NAMESPACES.len(),
@@ -342,7 +355,7 @@ fn main() {
                 .trim();
             if query.is_empty() {
                 println!(
-                    "\x1b[1;36m=== Golda v0.6.0 Zero-Bloat Standard Library & `@comptime` Catalog ===\x1b[0m"
+                    "\x1b[1;36m=== Golda v0.7.0 Zero-Bloat Standard Library & `@comptime` Catalog ===\x1b[0m"
                 );
                 println!(
                     "  Namespaces          : {} (100% Zig `std` coverage + 17 Golda/Rust modules)",
@@ -371,7 +384,7 @@ fn main() {
                 );
             } else if query == "types" {
                 println!(
-                    "\x1b[1;36m=== Golda v0.6.0 Standard Library Types ({}) ===\x1b[0m",
+                    "\x1b[1;36m=== Golda v0.7.0 Standard Library Types ({}) ===\x1b[0m",
                     golda::std_catalog::total_exported_types()
                 );
                 for m in golda::std_catalog::STD_MODULES {
@@ -385,7 +398,7 @@ fn main() {
                 }
             } else if query == "intrinsics" || query == "@intrinsics" || query.starts_with('@') {
                 println!(
-                    "\x1b[1;36m=== Golda v0.6.0 `@comptime` & Hardware Intrinsics ({}) ===\x1b[0m",
+                    "\x1b[1;36m=== Golda v0.7.0 `@comptime` & Hardware Intrinsics ({}) ===\x1b[0m",
                     golda::std_catalog::ALL_COMPTIME_INTRINSICS.len()
                 );
                 for (iname, sig) in golda::std_catalog::ALL_COMPTIME_INTRINSICS {
@@ -601,7 +614,7 @@ fn main() {
                 Ok(art) => {
                     let r = &art.program.report;
                     println!(
-                        "\x1b[1;36m=== Golda v0.6.0 Superoptimizing Compiler Report ===\x1b[0m"
+                        "\x1b[1;36m=== Golda v0.7.0 Superoptimizing Compiler Report ===\x1b[0m"
                     );
                     println!("  Source file                   : {}", path.display());
                     println!(
@@ -630,6 +643,21 @@ fn main() {
                         art.compile_duration.as_micros()
                     );
                     println!("  Standalone binary size        : {} bytes", art.bytes.len());
+                    println!("\x1b[1m--- Kleene–Futamura Projections & Zero-Dispatch Direct CFG ---\x1b[0m");
+                    println!(
+                        "  1st / 2nd / 3rd projections   : {} / {} / {}",
+                        r.futamura_1st_specializations,
+                        r.futamura_2nd_compilers,
+                        r.futamura_3rd_cogens
+                    );
+                    println!(
+                        "  Direct-jump CFG states        : {}",
+                        r.futamura_direct_cfg_states
+                    );
+                    println!(
+                        "  Const-indexed array SROA      : {}",
+                        r.sroa_scalarized_arrays
+                    );
                     println!("\x1b[1m--- Turchin Supercompilation & Whole-Program IPO ---\x1b[0m");
                     println!(
                         "  Driven configurations         : {}",
@@ -694,6 +722,84 @@ fn main() {
                         println!("\n\x1b[1mTransformations Applied:\x1b[0m");
                         for note in &r.notes {
                             println!("  • {note}");
+                        }
+                    }
+                }
+                Err(rendered) => {
+                    eprint!("{rendered}");
+                    process::exit(1);
+                }
+            }
+        }
+        "futamura" => {
+            let path = require_input(&opts, "futamura");
+            match compile_file_with_options(
+                path,
+                opts.target,
+                opts.cpu.clone(),
+                opts.tier,
+                opts.pgo_weights.as_ref(),
+            ) {
+                Ok(art) => {
+                    let r = &art.program.report;
+                    println!(
+                        "\x1b[1;36m=== Golda v0.7.0 Kleene–Futamura Projection & Direct-CFG Report ===\x1b[0m"
+                    );
+                    println!("  Source file                   : {}", path.display());
+                    println!(
+                        "  Compile time                  : {:.3} ms ({} µs)",
+                        art.compile_duration.as_secs_f64() * 1000.0,
+                        art.compile_duration.as_micros()
+                    );
+                    println!(
+                        "  1st Projections (target)      : {}",
+                        r.futamura_1st_specializations
+                    );
+                    println!(
+                        "  2nd Projections (compiler)    : {}",
+                        r.futamura_2nd_compilers
+                    );
+                    println!(
+                        "  3rd Projections (cogen)       : {}",
+                        r.futamura_3rd_cogens
+                    );
+                    println!(
+                        "  Direct-jump CFG states        : {}",
+                        r.futamura_direct_cfg_states
+                    );
+                    println!(
+                        "  Array SROA -> scalar regs     : {}",
+                        r.sroa_scalarized_arrays + r.sroa_scalarized_aggregates
+                    );
+                    println!(
+                        "  Futamura -> SIMD loops        : {}",
+                        r.loops_auto_vectorized
+                    );
+                    for f in &art.program.funcs {
+                        for st in &f.body {
+                            if let SirStmt::CfgGraph { entry, blocks } = st {
+                                let mut direct_jumps = 0usize;
+                                let mut cond_branches = 0usize;
+                                let mut returns = 0usize;
+                                for b in blocks {
+                                    match b.term {
+                                        SirCfgTerm::Jump(_) => direct_jumps += 1,
+                                        SirCfgTerm::Branch { .. } => cond_branches += 1,
+                                        SirCfgTerm::Return(_) | SirCfgTerm::ExitCfg => {
+                                            returns += 1;
+                                        }
+                                    }
+                                }
+                                println!(
+                                    "  \x1b[32m✓ fn {:<24}\x1b[0m entry=bb{} | blocks={:>2} | jmp={:>2} | jcc={:>2} | ret={:>2} (0 switch / 0 indirect jmp)",
+                                    f.name,
+                                    entry,
+                                    blocks.len(),
+                                    direct_jumps,
+                                    cond_branches,
+                                    returns
+                                );
+                            }
                         }
                     }
                 }

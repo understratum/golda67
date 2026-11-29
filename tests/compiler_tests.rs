@@ -1887,7 +1887,7 @@ fn test_v05_comptime_eval_and_intrinsics() {
     let (code, out) =
         compile_and_run_linux_with_cpu(src, "v05_comptime_intrinsics", CpuFeatures::native());
     assert_eq!(code, 0);
-    assert_eq!(out, "v0.6.0\n");
+    assert_eq!(out, "v0.7.0\n");
 }
 
 #[test]
@@ -2400,5 +2400,321 @@ fn test_v06_zero_unsafe_driver_showcase_o0_to_o3_native_parity() {
         assert_eq!(String::from_utf8_lossy(&out.stdout), expected_out);
     }
 }
+
+#[test]
+fn test_v07_futamura_1st_2nd_3rd_projections_and_comptime_params_o0_to_o3_parity() {
+    let src = r#"
+        fn interp_vm(code: &[int], x: int, y: int) -> int {
+            let mut regs = [x, y, 0, 0]
+            let mut pc = 0
+            while pc >= 0 and pc < len(code) {
+                let op = code[pc]
+                match op {
+                    0 => { return regs[code[pc + 1] & 3] }
+                    1 => {
+                        regs[code[pc + 1] & 3] = regs[code[pc + 2] & 3] + regs[code[pc + 3] & 3]
+                        pc = pc + 4
+                    }
+                    2 => {
+                        regs[code[pc + 1] & 3] = regs[code[pc + 2] & 3] * code[pc + 3]
+                        pc = pc + 4
+                    }
+                    3 => {
+                        regs[code[pc + 1] & 3] = regs[code[pc + 2] & 3] - regs[code[pc + 3] & 3]
+                        pc = pc + 4
+                    }
+                    4 => {
+                        if regs[code[pc + 1] & 3] == 0 {
+                            pc = code[pc + 2]
+                        } else {
+                            pc = pc + 3
+                        }
+                    }
+                    5 => {
+                        if regs[code[pc + 1] & 3] > regs[code[pc + 2] & 3] {
+                            pc = code[pc + 3]
+                        } else {
+                            pc = pc + 4
+                        }
+                    }
+                    6 => {
+                        pc = code[pc + 1]
+                    }
+                    _ => { return -1 }
+                }
+            }
+            return regs[0]
+        }
+
+        fn scale_bias_dsl(comptime k: int, comptime b: int, v: int) -> int {
+            return v * k + b
+        }
+
+        const LINEAR_PROG: [int; 10] = [2, 2, 0, 5, 1, 3, 2, 1, 0, 3]
+        const GCD_PROG: [int; 26] = [
+            4, 1, 22,
+            4, 0, 24,
+            5, 0, 1, 16,
+            3, 1, 1, 0,
+            6, 0,
+            3, 0, 0, 1,
+            6, 0,
+            0, 0,
+            0, 1
+        ]
+
+        // 1st Futamura Projection (`target = mix(interp, prog)`)
+        comptime fn f1_linear = @futamura_1(interp_vm, &LINEAR_PROG)
+        comptime fn f1_spec = @specialize(interp_vm, &LINEAR_PROG)
+
+        // 2nd Futamura Projection (`compiler = mix(mix, interp)`)
+        comptime vm_compiler = @futamura_2(interp_vm)
+        comptime fn f2_gcd = @futamura_compile(vm_compiler, &GCD_PROG)
+
+        // 3rd Futamura Projection (`cogen = mix(mix, mix)`)
+        comptime cogen = @futamura_3()
+        comptime cogen_vm_comp = @cogen_compiler(cogen, interp_vm)
+        comptime fn f3_gcd = @cogen_compile(cogen, interp_vm, &GCD_PROG)
+        comptime fn f3_via_comp = @futamura_compile(cogen_vm_comp, &LINEAR_PROG)
+
+        @comptime_assert(@is_futamura_specialized(f1_linear), "f1 specialized")
+        @comptime_assert(@is_futamura_specialized(f1_spec), "specialize alias")
+        @comptime_assert(@is_futamura_specialized(f2_gcd), "f2 specialized")
+        @comptime_assert(@is_futamura_specialized(f3_gcd), "f3 specialized")
+        @comptime_assert(!@is_futamura_specialized(interp_vm), "interp itself not specialized")
+        @comptime_assert(@bta_state_vars(interp_vm) >= 1, "pc state var")
+        @comptime_assert(@futamura_opcodes(vm_compiler) >= 7, "7 opcodes")
+
+        fn main() -> int {
+            let a = f1_linear(black_box(9), black_box(4))
+            let b = f1_spec(black_box(9), black_box(4))
+            let c = f3_via_comp(black_box(9), black_box(4))
+            let g2 = f2_gcd(black_box(252), black_box(105))
+            let g3 = f3_gcd(black_box(252), black_box(105))
+            let sb = scale_bias_dsl(7, 13, black_box(6))
+            println(a + b + c)
+            println(g2 * 100 + g3)
+            println(sb)
+            return 0
+        }
+    "#;
+
+    // Cross-target emission check across all 4 supported architectures/OSes!
+    for target in [
+        TargetOs::LinuxX86_64,
+        TargetOs::WindowsX86_64,
+        TargetOs::LinuxAarch64,
+        TargetOs::LinuxRiscv64,
+    ] {
+        let art = golda::compile_source_with_options(
+            src,
+            target,
+            CpuFeatures::baseline(),
+            golda::ast::OptTier::O3,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("cross-target {target:?} failed: {}", e.title));
+        assert!(!art.bytes.is_empty());
+        assert!(art.program.report.futamura_1st_specializations >= 2);
+        assert!(art.program.report.futamura_2nd_compilers >= 1);
+        assert!(art.program.report.futamura_3rd_cogens >= 1);
+        assert!(art.program.report.futamura_direct_cfg_states >= 10);
+    }
+
+    // Native execution parity across `-O0`, `-O1`, `-O2`, `-O3` baseline, and `-O3` native!
+    // `9*5 + 4 = 49` -> `a + b + c = 147`; `gcd(252, 105) = 21` -> `2121`; `6*7 + 13 = 55`
+    let expected = "147\n2121\n55\n";
+    for (idx, (tier, cpu)) in [
+        (golda::ast::OptTier::O0, CpuFeatures::baseline()),
+        (golda::ast::OptTier::O1, CpuFeatures::baseline()),
+        (golda::ast::OptTier::O2, CpuFeatures::baseline()),
+        (golda::ast::OptTier::O3, CpuFeatures::baseline()),
+        (golda::ast::OptTier::O3, CpuFeatures::native()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let art = golda::compile_source_with_options(src, TargetOs::LinuxX86_64, cpu, tier, None)
+            .expect("Futamura tier compile");
+        let bin_path = format!("/tmp/golda_v07_futa_tier_{}_{idx}", std::process::id());
+        std::fs::write(&bin_path, &art.bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&bin_path).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&bin_path, p).unwrap();
+        }
+        let out = exec_bin_retry_etxtbsy(&bin_path);
+        let _ = std::fs::remove_file(&bin_path);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+    }
+}
+
+#[test]
+fn test_v07_futamura_direct_lir_cfg_sroa_and_avx2_simd_disasm_audit() {
+    let asm_gcd = golda::disassemble_file(
+        Path::new("examples/13_v07_complete_futamura_projections.gld"),
+        CpuFeatures::native(),
+        golda::ast::OptTier::O3,
+        Some("fast_gcd"),
+    )
+    .expect("disassemble fast_gcd");
+    assert!(
+        asm_gcd.contains("; === fast_gcd @"),
+        "expected fast_gcd symbol in disassembly"
+    );
+    assert!(
+        !asm_gcd.contains("sub rsp"),
+        "expected zero stack frame (`0` spills, pure leaf GPRs after Array SROA) in `fast_gcd`:\n{asm_gcd}"
+    );
+    assert!(
+        asm_gcd.contains("jg ") && asm_gcd.contains("sub "),
+        "expected direct conditional branch & register subtraction in `fast_gcd`:\n{asm_gcd}"
+    );
+
+    let asm_collatz = golda::disassemble_file(
+        Path::new("examples/13_v07_complete_futamura_projections.gld"),
+        CpuFeatures::native(),
+        golda::ast::OptTier::O3,
+        Some("fast_collatz"),
+    )
+    .expect("disassemble fast_collatz");
+    assert!(
+        !asm_collatz.contains("sub rsp"),
+        "expected zero stack frame (`0` spills, pure leaf GPRs) in `fast_collatz`:\n{asm_collatz}"
+    );
+
+    if CpuFeatures::native().avx2 {
+        let asm_simd = golda::disassemble_file(
+            Path::new("examples/13_v07_complete_futamura_projections.gld"),
+            CpuFeatures::native(),
+            golda::ast::OptTier::O3,
+            Some("run_avx2_shader_pipeline"),
+        )
+        .expect("disassemble run_avx2_shader_pipeline");
+        assert!(
+            asm_simd.contains("vpaddq ymm0")
+                && asm_simd.contains("vpaddq ymm1")
+                && asm_simd.contains("vpaddq ymm2")
+                && asm_simd.contains("vpaddq ymm3"),
+            "expected 4-accumulator 128B/iter AVX2 `vpaddq ymm0..ymm3` cascade from Futamura-specialized VM:\n{asm_simd}"
+        );
+    }
+}
+
+#[test]
+fn test_v07_futamura_diagnostics_e0403_to_e0406() {
+    // 1. E0403: Passing a runtime value to a `comptime` parameter
+    expect_compile_err(
+        r#"
+        fn spec_mul(comptime k: int, x: int) -> int {
+            return x * k
+        }
+        fn main() -> int {
+            let rt = black_box(5)
+            return spec_mul(rt, 10)
+        }
+        "#,
+        "E0403",
+    );
+
+    // 2. E0403: Linear `OwnedBuf` forbidden as a `comptime` parameter
+    expect_compile_err(
+        r#"
+        fn bad_ct_buf(comptime b: OwnedBuf) -> int {
+            free_buf(b)
+            return 0
+        }
+        fn main() -> int {
+            return 0
+        }
+        "#,
+        "E0403",
+    );
+
+    // 3. E0404: `@futamura_1` missing static argument
+    expect_compile_err(
+        r#"
+        fn interp(p: &[int], x: int) -> int {
+            return p[0] + x
+        }
+        comptime fn bad_f1 = @futamura_1(interp)
+        fn main() -> int {
+            return 0
+        }
+        "#,
+        "E0404",
+    );
+
+    // 4. E0405: `@futamura_compile` given a non-compiler handle
+    expect_compile_err(
+        r#"
+        const PROG: [int; 2] = [1, 2]
+        comptime not_a_compiler = 42
+        comptime fn bad_f2 = @futamura_compile(not_a_compiler, &PROG)
+        fn main() -> int {
+            return 0
+        }
+        "#,
+        "E0405",
+    );
+
+    // 5. E0406: `@cogen_compile` given an invalid cogen handle
+    expect_compile_err(
+        r#"
+        fn interp(p: &[int], x: int) -> int {
+            return p[0] + x
+        }
+        const PROG: [int; 2] = [1, 2]
+        comptime bad_cogen = "invalid_handle"
+        comptime fn bad_f3 = @cogen_compile(bad_cogen, interp, &PROG)
+        fn main() -> int {
+            return 0
+        }
+        "#,
+        "E0406",
+    );
+}
+
+#[test]
+fn test_v07_complete_futamura_showcase_example_13_parity_and_alive2() {
+    let ll1 = verify_ll1_grammar();
+    assert_eq!(ll1.conflicts.len(), 0);
+
+    let expected_out = "155\n21\n111\n1100\n83776\n";
+    for (idx, (tier, cpu, with_syms)) in [
+        (golda::ast::OptTier::O0, CpuFeatures::baseline(), false),
+        (golda::ast::OptTier::O1, CpuFeatures::baseline(), false),
+        (golda::ast::OptTier::O2, CpuFeatures::baseline(), false),
+        (golda::ast::OptTier::O3, CpuFeatures::baseline(), false),
+        (golda::ast::OptTier::O3, CpuFeatures::native(), true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bin_path = format!("/tmp/golda_v07_showcase_{}_{idx}", std::process::id());
+        let art = golda::compile_file_to_path_with_symbols(
+            Path::new("examples/13_v07_complete_futamura_projections.gld"),
+            Path::new(&bin_path),
+            TargetOs::LinuxX86_64,
+            cpu,
+            tier,
+            None,
+            with_syms,
+        )
+        .unwrap_or_else(|e| panic!("v0.7 showcase failed at {tier:?}: {e}"));
+        if matches!(tier, golda::ast::OptTier::O3) {
+            assert!(art.program.report.loops_auto_vectorized >= 1);
+            assert!(art.program.report.futamura_direct_cfg_states >= 40);
+        }
+        let out = exec_bin_retry_etxtbsy(&bin_path);
+        let _ = std::fs::remove_file(&bin_path);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected_out);
+    }
+}
+
 
 

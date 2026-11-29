@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{LocalSlot, SirExpr, SirFunc, SirStmt, StructDef, SuperoptReport, Type};
+use crate::ast::{
+    LocalSlot, SirCfgBlock, SirCfgTerm, SirExpr, SirFunc, SirStmt, StructDef, SuperoptReport, Type,
+};
 use crate::stdlib::StdFn;
 
 /// Escape Analysis + SROA (Scalar Replacement of Aggregates) + Stack Promotion (`src/sroa_escape.rs`, Items #9 & #21).
@@ -79,6 +81,14 @@ pub fn run_escape_and_sroa(
 
     // 2. Stack Promotion of small constant-size non-escaping `OwnedBuf` (`alloc_buf(N)` for `1 <= N <= 64`)
     promote_non_escaping_small_bufs(func, report);
+
+    // 3. Constant-Index Small Array SROA (`let mut regs = [x, 0, 0, 0]` / `[0; K]`, `1 <= K <= 8`):
+    //    Shatters VM register files & small constant-indexed arrays into pure CPU registers!
+    scalarize_const_indexed_small_arrays(func, report);
+
+    // 4. Straight-Line Scalar Expression Tree Collapse:
+    //    Folds post-SROA straight-line VM register/stack chains into a single `Return(expr)`!
+    collapse_straightline_scalar_body(func);
 }
 
 fn find_escaping_struct_slots(
@@ -174,6 +184,27 @@ fn find_escaping_struct_slots(
             SirStmt::While { cond, body } => {
                 check_expr(cond, locals, escaping);
                 find_escaping_struct_slots(body, locals, escaping);
+            }
+            SirStmt::Switch {
+                scrut,
+                cases,
+                default_body,
+            } => {
+                check_expr(scrut, locals, escaping);
+                for (_, cb) in cases {
+                    find_escaping_struct_slots(cb, locals, escaping);
+                }
+                find_escaping_struct_slots(default_body, locals, escaping);
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for b in blocks {
+                    find_escaping_struct_slots(&b.stmts, locals, escaping);
+                    match &b.term {
+                        SirCfgTerm::Branch { cond, .. } => check_expr(cond, locals, escaping),
+                        SirCfgTerm::Return(Some(e)) => check_expr(e, locals, escaping),
+                        _ => {}
+                    }
+                }
             }
             _ => {}
         }
@@ -355,6 +386,43 @@ fn rewrite_sroa_stmts(stmts: Vec<SirStmt>, map: &HashMap<usize, Vec<usize>>) -> 
             SirStmt::While { cond, body } => out.push(SirStmt::While {
                 cond: rewrite_sroa_expr(cond, map),
                 body: rewrite_sroa_stmts(body, map),
+            }),
+            SirStmt::Switch {
+                scrut,
+                cases,
+                default_body,
+            } => out.push(SirStmt::Switch {
+                scrut: rewrite_sroa_expr(scrut, map),
+                cases: cases
+                    .into_iter()
+                    .map(|(vals, cb)| (vals, rewrite_sroa_stmts(cb, map)))
+                    .collect(),
+                default_body: rewrite_sroa_stmts(default_body, map),
+            }),
+            SirStmt::CfgGraph { entry, blocks } => out.push(SirStmt::CfgGraph {
+                entry,
+                blocks: blocks
+                    .into_iter()
+                    .map(|b| SirCfgBlock {
+                        id: b.id,
+                        stmts: rewrite_sroa_stmts(b.stmts, map),
+                        term: match b.term {
+                            SirCfgTerm::Branch {
+                                cond,
+                                then_bb,
+                                else_bb,
+                            } => SirCfgTerm::Branch {
+                                cond: rewrite_sroa_expr(cond, map),
+                                then_bb,
+                                else_bb,
+                            },
+                            SirCfgTerm::Return(Some(e)) => {
+                                SirCfgTerm::Return(Some(rewrite_sroa_expr(e, map)))
+                            }
+                            other => other,
+                        },
+                    })
+                    .collect(),
             }),
             other => out.push(other),
         }
@@ -643,3 +711,837 @@ fn rewrite_promoted_buf(
     }
     out
 }
+
+// ============================================================================
+// 3. CONSTANT-INDEX SMALL ARRAY SROA (`[T; K]`, `1 <= K <= 8` -> CPU REGISTERS)
+// ============================================================================
+
+fn scalarize_const_indexed_small_arrays(func: &mut SirFunc, report: &mut SuperoptReport) {
+    let param_slots: HashSet<usize> = func.params.iter().map(|(_, _, s)| *s).collect();
+    let mut candidate_lens: HashMap<usize, (Type, usize)> = HashMap::new();
+
+    for (slot, loc) in func.locals.iter().enumerate() {
+        if param_slots.contains(&slot) || loc.qword_count == 0 {
+            continue;
+        }
+        if let Type::Array(elem_ty, len) = &loc.ty {
+            if (1..=8).contains(len)
+                && matches!(
+                    elem_ty.as_ref(),
+                    Type::Int(_)
+                        | Type::BitInt { bits: 64, .. }
+                        | Type::Float(_)
+                        | Type::Bool
+                        | Type::Enum(_)
+                )
+            {
+                candidate_lens.insert(slot, ((**elem_ty).clone(), *len));
+            }
+        }
+    }
+
+    if candidate_lens.is_empty() {
+        return;
+    }
+
+    let mut def_counts: HashMap<usize, usize> = HashMap::new();
+    let mut disqualified: HashSet<usize> = HashSet::new();
+    scan_array_sroa_stmts(
+        &func.body,
+        &candidate_lens,
+        &mut def_counts,
+        &mut disqualified,
+    );
+
+    let mut array_slot_map: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut sorted_slots: Vec<usize> = candidate_lens.keys().copied().collect();
+    sorted_slots.sort_unstable();
+
+    for slot in sorted_slots {
+        if disqualified.contains(&slot) || def_counts.get(&slot).copied().unwrap_or(0) != 1 {
+            continue;
+        }
+        let (elem_ty, len) = candidate_lens[&slot].clone();
+        let base_name = func.locals[slot].name.clone();
+        let mut eslots = Vec::with_capacity(len);
+        for k in 0..len {
+            let ns = func.locals.len();
+            func.locals.push(LocalSlot {
+                name: format!("{base_name}${k}"),
+                ty: elem_ty.clone(),
+                qword_count: 1,
+            });
+            eslots.push(ns);
+        }
+        func.locals[slot].qword_count = 0;
+        array_slot_map.insert(slot, eslots);
+        report.sroa_scalarized_arrays += 1;
+        report.sroa_scalarized_aggregates += 1;
+        report.estimated_cycles_saved += (len as u64) * 24;
+        report.notes.push(format!(
+            "Array SROA: shattered `[_; {len}]` register file `{base_name}` into {len} pure CPU register slots"
+        ));
+    }
+
+    if array_slot_map.is_empty() {
+        return;
+    }
+
+    let body = std::mem::take(&mut func.body);
+    func.body = rewrite_array_sroa_stmts(body, &array_slot_map);
+}
+
+fn scan_array_sroa_expr(
+    e: &SirExpr,
+    candidates: &HashMap<usize, (Type, usize)>,
+    disqualified: &mut HashSet<usize>,
+) {
+    match e {
+        SirExpr::Var(s) => {
+            if candidates.contains_key(s) {
+                disqualified.insert(*s);
+            }
+        }
+        SirExpr::Index { base_slot, idx, .. } => {
+            if let Some((_, len)) = candidates.get(base_slot) {
+                match idx.as_ref() {
+                    SirExpr::Int(k) if *k >= 0 && (*k as usize) < *len => {}
+                    _ => {
+                        disqualified.insert(*base_slot);
+                    }
+                }
+            }
+            scan_array_sroa_expr(idx, candidates, disqualified);
+        }
+        SirExpr::SafeGetOr {
+            base_slot,
+            idx,
+            fallback,
+            ..
+        } => {
+            if let Some((_, len)) = candidates.get(base_slot) {
+                let pure_fb = matches!(
+                    fallback.as_ref(),
+                    SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::FloatBits(_) | SirExpr::Var(_)
+                );
+                match idx.as_ref() {
+                    SirExpr::Int(k) if *k >= 0 && (*k as usize) < *len && pure_fb => {}
+                    _ => {
+                        disqualified.insert(*base_slot);
+                    }
+                }
+            }
+            scan_array_sroa_expr(idx, candidates, disqualified);
+            scan_array_sroa_expr(fallback, candidates, disqualified);
+        }
+        SirExpr::FieldLoad { base_slot, .. } => {
+            if candidates.contains_key(base_slot) {
+                disqualified.insert(*base_slot);
+            }
+        }
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Abs(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::ArrayRepeat { val: a, .. } => scan_array_sroa_expr(a, candidates, disqualified),
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs)
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs) => {
+            scan_array_sroa_expr(lhs, candidates, disqualified);
+            scan_array_sroa_expr(rhs, candidates, disqualified);
+        }
+        SirExpr::Clamp(a, b, c)
+        | SirExpr::Fma { a, b, c }
+        | SirExpr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        } => {
+            scan_array_sroa_expr(a, candidates, disqualified);
+            scan_array_sroa_expr(b, candidates, disqualified);
+            scan_array_sroa_expr(c, candidates, disqualified);
+        }
+        SirExpr::Lea { base, index, .. } => {
+            if let Some(b) = base {
+                scan_array_sroa_expr(b, candidates, disqualified);
+            }
+            scan_array_sroa_expr(index, candidates, disqualified);
+        }
+        SirExpr::ArrayLit { elems, .. }
+        | SirExpr::StructLit { fields: elems, .. }
+        | SirExpr::Call { args: elems, .. }
+        | SirExpr::StdCall { args: elems, .. } => {
+            for el in elems {
+                scan_array_sroa_expr(el, candidates, disqualified);
+            }
+        }
+        SirExpr::ParReduce {
+            start,
+            end,
+            init,
+            body_expr,
+            ..
+        } => {
+            scan_array_sroa_expr(start, candidates, disqualified);
+            scan_array_sroa_expr(end, candidates, disqualified);
+            scan_array_sroa_expr(init, candidates, disqualified);
+            scan_array_sroa_expr(body_expr, candidates, disqualified);
+        }
+        _ => {}
+    }
+}
+
+fn scan_array_sroa_stmts(
+    stmts: &[SirStmt],
+    candidates: &HashMap<usize, (Type, usize)>,
+    def_counts: &mut HashMap<usize, usize>,
+    disqualified: &mut HashSet<usize>,
+) {
+    for st in stmts {
+        match st {
+            SirStmt::Let { slot, init } => {
+                if let Some((_, len)) = candidates.get(slot) {
+                    *def_counts.entry(*slot).or_insert(0) += 1;
+                    let valid_init = match init {
+                        SirExpr::ArrayLit { elems, .. } => elems.len() == *len,
+                        SirExpr::ArrayRepeat { len: rlen, .. } => *rlen == *len,
+                        _ => false,
+                    };
+                    if !valid_init {
+                        disqualified.insert(*slot);
+                    }
+                }
+                scan_array_sroa_expr(init, candidates, disqualified);
+            }
+            SirStmt::Assign { slot, val } => {
+                if candidates.contains_key(slot) {
+                    disqualified.insert(*slot);
+                }
+                scan_array_sroa_expr(val, candidates, disqualified);
+            }
+            SirStmt::IndexAssign { base_slot, idx, val } => {
+                if let Some((_, len)) = candidates.get(base_slot) {
+                    match idx {
+                        SirExpr::Int(k) if *k >= 0 && (*k as usize) < *len => {}
+                        _ => {
+                            disqualified.insert(*base_slot);
+                        }
+                    }
+                }
+                scan_array_sroa_expr(idx, candidates, disqualified);
+                scan_array_sroa_expr(val, candidates, disqualified);
+            }
+            SirStmt::FieldAssign { base_slot, val, .. } => {
+                if candidates.contains_key(base_slot) {
+                    disqualified.insert(*base_slot);
+                }
+                scan_array_sroa_expr(val, candidates, disqualified);
+            }
+            SirStmt::Prefetch { base_slot, idx } => {
+                if candidates.contains_key(base_slot) {
+                    disqualified.insert(*base_slot);
+                }
+                scan_array_sroa_expr(idx, candidates, disqualified);
+            }
+            SirStmt::SimdVecLoop {
+                dst_slot,
+                src_a,
+                src_b,
+                ..
+            } => {
+                disqualified.insert(*dst_slot);
+                disqualified.insert(*src_a);
+                if let Some(sb) = src_b {
+                    disqualified.insert(*sb);
+                }
+            }
+            SirStmt::TailCallSelf { args } => {
+                for a in args {
+                    scan_array_sroa_expr(a, candidates, disqualified);
+                }
+            }
+            SirStmt::Expr(e) | SirStmt::Return(Some(e)) => {
+                scan_array_sroa_expr(e, candidates, disqualified);
+            }
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                scan_array_sroa_expr(cond, candidates, disqualified);
+                scan_array_sroa_stmts(then_body, candidates, def_counts, disqualified);
+                scan_array_sroa_stmts(else_body, candidates, def_counts, disqualified);
+            }
+            SirStmt::While { cond, body } => {
+                scan_array_sroa_expr(cond, candidates, disqualified);
+                scan_array_sroa_stmts(body, candidates, def_counts, disqualified);
+            }
+            SirStmt::ForRange {
+                start, end, body, ..
+            } => {
+                scan_array_sroa_expr(start, candidates, disqualified);
+                scan_array_sroa_expr(end, candidates, disqualified);
+                scan_array_sroa_stmts(body, candidates, def_counts, disqualified);
+            }
+            SirStmt::Switch {
+                scrut,
+                cases,
+                default_body,
+            } => {
+                scan_array_sroa_expr(scrut, candidates, disqualified);
+                for (_, cb) in cases {
+                    scan_array_sroa_stmts(cb, candidates, def_counts, disqualified);
+                }
+                scan_array_sroa_stmts(default_body, candidates, def_counts, disqualified);
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for b in blocks {
+                    scan_array_sroa_stmts(&b.stmts, candidates, def_counts, disqualified);
+                    match &b.term {
+                        SirCfgTerm::Branch { cond, .. } => {
+                            scan_array_sroa_expr(cond, candidates, disqualified)
+                        }
+                        SirCfgTerm::Return(Some(e)) => {
+                            scan_array_sroa_expr(e, candidates, disqualified)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn rewrite_array_sroa_expr(e: SirExpr, map: &HashMap<usize, Vec<usize>>) -> SirExpr {
+    match e {
+        SirExpr::Index {
+            base_slot,
+            idx,
+            elem_size,
+        } => {
+            let r_idx = rewrite_array_sroa_expr(*idx, map);
+            if let (Some(eslots), SirExpr::Int(k)) = (map.get(&base_slot), &r_idx) {
+                if *k >= 0 && (*k as usize) < eslots.len() {
+                    return SirExpr::Var(eslots[*k as usize]);
+                }
+            }
+            SirExpr::Index {
+                base_slot,
+                idx: Box::new(r_idx),
+                elem_size,
+            }
+        }
+        SirExpr::SafeGetOr {
+            base_slot,
+            len,
+            idx,
+            fallback,
+        } => {
+            let r_idx = rewrite_array_sroa_expr(*idx, map);
+            let r_fb = rewrite_array_sroa_expr(*fallback, map);
+            if let (Some(eslots), SirExpr::Int(k)) = (map.get(&base_slot), &r_idx) {
+                if *k >= 0 && (*k as usize) < eslots.len() {
+                    return SirExpr::Var(eslots[*k as usize]);
+                }
+            }
+            SirExpr::SafeGetOr {
+                base_slot,
+                len,
+                idx: Box::new(r_idx),
+                fallback: Box::new(r_fb),
+            }
+        }
+        SirExpr::Unary { op, expr: a } => SirExpr::Unary {
+            op,
+            expr: Box::new(rewrite_array_sroa_expr(*a, map)),
+        },
+        SirExpr::Binary {
+            op,
+            lhs,
+            rhs,
+            lhs_iv,
+            rhs_iv,
+        } => SirExpr::Binary {
+            op,
+            lhs: Box::new(rewrite_array_sroa_expr(*lhs, map)),
+            rhs: Box::new(rewrite_array_sroa_expr(*rhs, map)),
+            lhs_iv,
+            rhs_iv,
+        },
+        SirExpr::FloatBin {
+            op,
+            lhs,
+            rhs,
+            fast_math,
+        } => SirExpr::FloatBin {
+            op,
+            lhs: Box::new(rewrite_array_sroa_expr(*lhs, map)),
+            rhs: Box::new(rewrite_array_sroa_expr(*rhs, map)),
+            fast_math,
+        },
+        SirExpr::Fma { a, b, c } => SirExpr::Fma {
+            a: Box::new(rewrite_array_sroa_expr(*a, map)),
+            b: Box::new(rewrite_array_sroa_expr(*b, map)),
+            c: Box::new(rewrite_array_sroa_expr(*c, map)),
+        },
+        SirExpr::Clamp(a, b, c) => SirExpr::Clamp(
+            Box::new(rewrite_array_sroa_expr(*a, map)),
+            Box::new(rewrite_array_sroa_expr(*b, map)),
+            Box::new(rewrite_array_sroa_expr(*c, map)),
+        ),
+        SirExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => SirExpr::Select {
+            cond: Box::new(rewrite_array_sroa_expr(*cond, map)),
+            then_val: Box::new(rewrite_array_sroa_expr(*then_val, map)),
+            else_val: Box::new(rewrite_array_sroa_expr(*else_val, map)),
+        },
+        SirExpr::Min(a, b) => SirExpr::Min(
+            Box::new(rewrite_array_sroa_expr(*a, map)),
+            Box::new(rewrite_array_sroa_expr(*b, map)),
+        ),
+        SirExpr::Max(a, b) => SirExpr::Max(
+            Box::new(rewrite_array_sroa_expr(*a, map)),
+            Box::new(rewrite_array_sroa_expr(*b, map)),
+        ),
+        SirExpr::Rotl(a, b) => SirExpr::Rotl(
+            Box::new(rewrite_array_sroa_expr(*a, map)),
+            Box::new(rewrite_array_sroa_expr(*b, map)),
+        ),
+        SirExpr::Rotr(a, b) => SirExpr::Rotr(
+            Box::new(rewrite_array_sroa_expr(*a, map)),
+            Box::new(rewrite_array_sroa_expr(*b, map)),
+        ),
+        SirExpr::AndNot(a, b) => SirExpr::AndNot(
+            Box::new(rewrite_array_sroa_expr(*a, map)),
+            Box::new(rewrite_array_sroa_expr(*b, map)),
+        ),
+        SirExpr::Popcnt(a) => SirExpr::Popcnt(Box::new(rewrite_array_sroa_expr(*a, map))),
+        SirExpr::Tzcnt(a) => SirExpr::Tzcnt(Box::new(rewrite_array_sroa_expr(*a, map))),
+        SirExpr::Lzcnt(a) => SirExpr::Lzcnt(Box::new(rewrite_array_sroa_expr(*a, map))),
+        SirExpr::Bswap(a) => SirExpr::Bswap(Box::new(rewrite_array_sroa_expr(*a, map))),
+        SirExpr::Abs(a) => SirExpr::Abs(Box::new(rewrite_array_sroa_expr(*a, map))),
+        SirExpr::Blsr(a) => SirExpr::Blsr(Box::new(rewrite_array_sroa_expr(*a, map))),
+        SirExpr::Blsi(a) => SirExpr::Blsi(Box::new(rewrite_array_sroa_expr(*a, map))),
+        SirExpr::Lea {
+            base,
+            index,
+            scale,
+            disp,
+        } => SirExpr::Lea {
+            base: base.map(|b| Box::new(rewrite_array_sroa_expr(*b, map))),
+            index: Box::new(rewrite_array_sroa_expr(*index, map)),
+            scale,
+            disp,
+        },
+        SirExpr::ArrayLit { slot, elems } => SirExpr::ArrayLit {
+            slot,
+            elems: elems
+                .into_iter()
+                .map(|el| rewrite_array_sroa_expr(el, map))
+                .collect(),
+        },
+        SirExpr::ArrayRepeat { slot, val, len } => SirExpr::ArrayRepeat {
+            slot,
+            val: Box::new(rewrite_array_sroa_expr(*val, map)),
+            len,
+        },
+        SirExpr::StructLit { slot, fields } => SirExpr::StructLit {
+            slot,
+            fields: fields
+                .into_iter()
+                .map(|f| rewrite_array_sroa_expr(f, map))
+                .collect(),
+        },
+        SirExpr::Call { func_name, args } => SirExpr::Call {
+            func_name,
+            args: args
+                .into_iter()
+                .map(|a| rewrite_array_sroa_expr(a, map))
+                .collect(),
+        },
+        SirExpr::StdCall { func, args } => SirExpr::StdCall {
+            func,
+            args: args
+                .into_iter()
+                .map(|a| rewrite_array_sroa_expr(a, map))
+                .collect(),
+        },
+        other => other,
+    }
+}
+
+fn rewrite_array_sroa_stmts(stmts: Vec<SirStmt>, map: &HashMap<usize, Vec<usize>>) -> Vec<SirStmt> {
+    let mut out = Vec::with_capacity(stmts.len());
+    for st in stmts {
+        match st {
+            SirStmt::Let { slot, init } if map.contains_key(&slot) => {
+                let eslots = &map[&slot];
+                match init {
+                    SirExpr::ArrayLit { elems, .. } => {
+                        for (&es, el) in eslots.iter().zip(elems.into_iter()) {
+                            out.push(SirStmt::Let {
+                                slot: es,
+                                init: rewrite_array_sroa_expr(el, map),
+                            });
+                        }
+                    }
+                    SirExpr::ArrayRepeat { val, .. } => {
+                        let v0 = rewrite_array_sroa_expr(*val, map);
+                        out.push(SirStmt::Let {
+                            slot: eslots[0],
+                            init: v0,
+                        });
+                        for &es in &eslots[1..] {
+                            out.push(SirStmt::Let {
+                                slot: es,
+                                init: SirExpr::Var(eslots[0]),
+                            });
+                        }
+                    }
+                    other => out.push(SirStmt::Let {
+                        slot,
+                        init: rewrite_array_sroa_expr(other, map),
+                    }),
+                }
+            }
+            SirStmt::IndexAssign {
+                base_slot,
+                idx: SirExpr::Int(k),
+                val,
+            } if map.contains_key(&base_slot) => {
+                let eslots = &map[&base_slot];
+                out.push(SirStmt::Assign {
+                    slot: eslots[k as usize],
+                    val: rewrite_array_sroa_expr(val, map),
+                });
+            }
+            SirStmt::Let { slot, init } => out.push(SirStmt::Let {
+                slot,
+                init: rewrite_array_sroa_expr(init, map),
+            }),
+            SirStmt::Assign { slot, val } => out.push(SirStmt::Assign {
+                slot,
+                val: rewrite_array_sroa_expr(val, map),
+            }),
+            SirStmt::IndexAssign { base_slot, idx, val } => out.push(SirStmt::IndexAssign {
+                base_slot,
+                idx: rewrite_array_sroa_expr(idx, map),
+                val: rewrite_array_sroa_expr(val, map),
+            }),
+            SirStmt::FieldAssign {
+                base_slot,
+                offset_slots,
+                val,
+            } => out.push(SirStmt::FieldAssign {
+                base_slot,
+                offset_slots,
+                val: rewrite_array_sroa_expr(val, map),
+            }),
+            SirStmt::Expr(e) => out.push(SirStmt::Expr(rewrite_array_sroa_expr(e, map))),
+            SirStmt::Return(Some(e)) => {
+                out.push(SirStmt::Return(Some(rewrite_array_sroa_expr(e, map))))
+            }
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => out.push(SirStmt::If {
+                cond: rewrite_array_sroa_expr(cond, map),
+                then_body: rewrite_array_sroa_stmts(then_body, map),
+                else_body: rewrite_array_sroa_stmts(else_body, map),
+            }),
+            SirStmt::While { cond, body } => out.push(SirStmt::While {
+                cond: rewrite_array_sroa_expr(cond, map),
+                body: rewrite_array_sroa_stmts(body, map),
+            }),
+            SirStmt::ForRange {
+                iter_slot,
+                start,
+                end,
+                body,
+            } => out.push(SirStmt::ForRange {
+                iter_slot,
+                start: rewrite_array_sroa_expr(start, map),
+                end: rewrite_array_sroa_expr(end, map),
+                body: rewrite_array_sroa_stmts(body, map),
+            }),
+            SirStmt::Switch {
+                scrut,
+                cases,
+                default_body,
+            } => out.push(SirStmt::Switch {
+                scrut: rewrite_array_sroa_expr(scrut, map),
+                cases: cases
+                    .into_iter()
+                    .map(|(vals, cb)| (vals, rewrite_array_sroa_stmts(cb, map)))
+                    .collect(),
+                default_body: rewrite_array_sroa_stmts(default_body, map),
+            }),
+            SirStmt::TailCallSelf { args } => out.push(SirStmt::TailCallSelf {
+                args: args
+                    .into_iter()
+                    .map(|a| rewrite_array_sroa_expr(a, map))
+                    .collect(),
+            }),
+            SirStmt::CfgGraph { entry, blocks } => out.push(SirStmt::CfgGraph {
+                entry,
+                blocks: blocks
+                    .into_iter()
+                    .map(|b| SirCfgBlock {
+                        id: b.id,
+                        stmts: rewrite_array_sroa_stmts(b.stmts, map),
+                        term: match b.term {
+                            SirCfgTerm::Branch {
+                                cond,
+                                then_bb,
+                                else_bb,
+                            } => SirCfgTerm::Branch {
+                                cond: rewrite_array_sroa_expr(cond, map),
+                                then_bb,
+                                else_bb,
+                            },
+                            SirCfgTerm::Return(Some(e)) => {
+                                SirCfgTerm::Return(Some(rewrite_array_sroa_expr(e, map)))
+                            }
+                            other => other,
+                        },
+                    })
+                    .collect(),
+            }),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn expr_is_pure_algebraic(e: &SirExpr) -> bool {
+    match e {
+        SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::Var(_) => true,
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a) => expr_is_pure_algebraic(a),
+        SirExpr::Binary { op, lhs, rhs, .. } => {
+            !matches!(op, crate::ast::BinOp::SafeDiv | crate::ast::BinOp::Rem)
+                && expr_is_pure_algebraic(lhs)
+                && expr_is_pure_algebraic(rhs)
+        }
+        SirExpr::AndNot(a, b) | SirExpr::Rotl(a, b) | SirExpr::Rotr(a, b) => {
+            expr_is_pure_algebraic(a) && expr_is_pure_algebraic(b)
+        }
+        SirExpr::Lea { base, index, .. } => {
+            base.as_ref().is_none_or(|b| expr_is_pure_algebraic(b))
+                && expr_is_pure_algebraic(index)
+        }
+        SirExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            expr_is_pure_algebraic(cond)
+                && expr_is_pure_algebraic(then_val)
+                && expr_is_pure_algebraic(else_val)
+        }
+        _ => false,
+    }
+}
+
+fn expr_ast_nodes(e: &SirExpr) -> usize {
+    match e {
+        SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::Var(_) => 1,
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a) => 1 + expr_ast_nodes(a),
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs) => 1 + expr_ast_nodes(lhs) + expr_ast_nodes(rhs),
+        SirExpr::Lea { base, index, .. } => {
+            1 + base.as_ref().map_or(0, |b| expr_ast_nodes(b)) + expr_ast_nodes(index)
+        }
+        SirExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => 1 + expr_ast_nodes(cond) + expr_ast_nodes(then_val) + expr_ast_nodes(else_val),
+        _ => 100,
+    }
+}
+
+fn subst_scalar_env(e: &SirExpr, env: &HashMap<usize, SirExpr>) -> SirExpr {
+    match e {
+        SirExpr::Var(s) => env.get(s).cloned().unwrap_or_else(|| SirExpr::Var(*s)),
+        SirExpr::Unary { op, expr: a } => SirExpr::Unary {
+            op: *op,
+            expr: Box::new(subst_scalar_env(a, env)),
+        },
+        SirExpr::Popcnt(a) => SirExpr::Popcnt(Box::new(subst_scalar_env(a, env))),
+        SirExpr::Tzcnt(a) => SirExpr::Tzcnt(Box::new(subst_scalar_env(a, env))),
+        SirExpr::Lzcnt(a) => SirExpr::Lzcnt(Box::new(subst_scalar_env(a, env))),
+        SirExpr::Bswap(a) => SirExpr::Bswap(Box::new(subst_scalar_env(a, env))),
+        SirExpr::Blsr(a) => SirExpr::Blsr(Box::new(subst_scalar_env(a, env))),
+        SirExpr::Blsi(a) => SirExpr::Blsi(Box::new(subst_scalar_env(a, env))),
+        SirExpr::AndNot(a, b) => SirExpr::AndNot(
+            Box::new(subst_scalar_env(a, env)),
+            Box::new(subst_scalar_env(b, env)),
+        ),
+        SirExpr::Rotl(a, b) => SirExpr::Rotl(
+            Box::new(subst_scalar_env(a, env)),
+            Box::new(subst_scalar_env(b, env)),
+        ),
+        SirExpr::Rotr(a, b) => SirExpr::Rotr(
+            Box::new(subst_scalar_env(a, env)),
+            Box::new(subst_scalar_env(b, env)),
+        ),
+        SirExpr::Binary {
+            op,
+            lhs,
+            rhs,
+            lhs_iv,
+            rhs_iv,
+        } => SirExpr::Binary {
+            op: *op,
+            lhs: Box::new(subst_scalar_env(lhs, env)),
+            rhs: Box::new(subst_scalar_env(rhs, env)),
+            lhs_iv: *lhs_iv,
+            rhs_iv: *rhs_iv,
+        },
+        SirExpr::Lea {
+            base,
+            index,
+            scale,
+            disp,
+        } => SirExpr::Lea {
+            base: base.as_ref().map(|b| Box::new(subst_scalar_env(b, env))),
+            index: Box::new(subst_scalar_env(index, env)),
+            scale: *scale,
+            disp: *disp,
+        },
+        SirExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => SirExpr::Select {
+            cond: Box::new(subst_scalar_env(cond, env)),
+            then_val: Box::new(subst_scalar_env(then_val, env)),
+            else_val: Box::new(subst_scalar_env(else_val, env)),
+        },
+        other => other.clone(),
+    }
+}
+
+fn collapse_straightline_scalar_body(func: &mut SirFunc) {
+    if func.name == "main" || !(2..=64).contains(&func.body.len()) {
+        return;
+    }
+    let last_idx = func.body.len() - 1;
+    let SirStmt::Return(Some(ret_expr)) = &func.body[last_idx] else {
+        return;
+    };
+    if !expr_is_pure_algebraic(ret_expr) {
+        return;
+    }
+
+    let mut env: HashMap<usize, SirExpr> = HashMap::new();
+    let mut param_slots = HashSet::new();
+    for (_, _, pslot) in &func.params {
+        param_slots.insert(*pslot);
+        env.insert(*pslot, SirExpr::Var(*pslot));
+    }
+
+    for st in &func.body[..last_idx] {
+        let (slot, rhs) = match st {
+            SirStmt::Let { slot, init } => (*slot, init),
+            SirStmt::Assign { slot, val } => (*slot, val),
+            _ => return,
+        };
+        let Some(loc) = func.locals.get(slot) else {
+            return;
+        };
+        if loc.qword_count != 1
+            || !matches!(
+                loc.ty,
+                Type::Int(_) | Type::BitInt { bits: 64, .. } | Type::Bool | Type::Enum(_)
+            )
+            || !expr_is_pure_algebraic(rhs)
+        {
+            return;
+        }
+        let sub_rhs = subst_scalar_env(rhs, &env);
+        if expr_ast_nodes(&sub_rhs) > 36 {
+            return;
+        }
+        env.insert(slot, sub_rhs);
+    }
+
+    let final_ret = subst_scalar_env(ret_expr, &env);
+    if expr_ast_nodes(&final_ret) > 40 {
+        return;
+    }
+
+    let mut used_vars = HashSet::new();
+    fn collect_vars(e: &SirExpr, out: &mut HashSet<usize>) {
+        match e {
+            SirExpr::Var(s) => {
+                out.insert(*s);
+            }
+            SirExpr::Unary { expr: a, .. }
+            | SirExpr::Popcnt(a)
+            | SirExpr::Tzcnt(a)
+            | SirExpr::Lzcnt(a)
+            | SirExpr::Bswap(a)
+            | SirExpr::Blsr(a)
+            | SirExpr::Blsi(a) => collect_vars(a, out),
+            SirExpr::Binary { lhs, rhs, .. }
+            | SirExpr::AndNot(lhs, rhs)
+            | SirExpr::Rotl(lhs, rhs)
+            | SirExpr::Rotr(lhs, rhs) => {
+                collect_vars(lhs, out);
+                collect_vars(rhs, out);
+            }
+            SirExpr::Lea { base, index, .. } => {
+                if let Some(b) = base {
+                    collect_vars(b, out);
+                }
+                collect_vars(index, out);
+            }
+            SirExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                collect_vars(cond, out);
+                collect_vars(then_val, out);
+                collect_vars(else_val, out);
+            }
+            _ => {}
+        }
+    }
+    collect_vars(&final_ret, &mut used_vars);
+    for (slot, loc) in func.locals.iter_mut().enumerate() {
+        if !param_slots.contains(&slot) && !used_vars.contains(&slot) {
+            loc.qword_count = 0;
+        }
+    }
+    func.body = vec![SirStmt::Return(Some(final_ret))];
+}
+

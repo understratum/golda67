@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
-    BinOp, CompiledProgram, ComptimeVal, EnumDef, Interval, LocalSlot, OptTier, ReduceOp, SirExpr,
-    SirFunc, SirStmt, StructDef, SuperoptReport, TargetOs, Type, UnaryOp,
+    BinOp, CompiledProgram, ComptimeVal, EnumDef, Interval, LocalSlot, OptTier, ReduceOp,
+    SirCfgTerm, SirExpr, SirFunc, SirStmt, StructDef, SuperoptReport, TargetOs, Type, UnaryOp,
 };
 use crate::cpu::CpuFeatures;
 use crate::diag::{suggest_closest, Diagnostic};
@@ -36,9 +36,11 @@ struct FnSig {
     #[allow(dead_code)]
     name: String,
     params: Vec<(String, Type)>,
+    comptime_params: Vec<bool>,
     ret_ty: Type,
     is_pure: bool,
     is_irq_safe: bool,
+    is_futamura_specialized: bool,
     requires: Vec<ContractClause>,
     ensures: Vec<ContractClause>,
 }
@@ -101,6 +103,9 @@ pub struct SinglePassCompiler {
     devices: Vec<DeviceDef>,
     claimed_devices: HashSet<String>,
     irq_safe_fns: HashSet<String>,
+    futamura_cache: HashMap<String, String>,
+    futamura_compilers: HashMap<String, crate::futamura::GeneratingExtension>,
+    futamura_cogens: HashMap<String, crate::futamura::CogenEngine>,
 
     // Active function state
     locals: Vec<LocalSlot>,
@@ -160,6 +165,9 @@ impl SinglePassCompiler {
             devices: Vec::new(),
             claimed_devices: HashSet::new(),
             irq_safe_fns: HashSet::new(),
+            futamura_cache: HashMap::new(),
+            futamura_compilers: HashMap::new(),
+            futamura_cogens: HashMap::new(),
             locals: Vec::new(),
             scopes: Vec::new(),
             scope_depth: 0,
@@ -787,7 +795,7 @@ impl SinglePassCompiler {
                     self.expect(&TokenKind::RBrace, "`}`")?;
                     Ok(())
                 } else if self.lexer.peek()?.kind == TokenKind::Fn {
-                    self.parse_fn_def(true, false)
+                    self.parse_comptime_fn_or_futamura_decl()
                 } else {
                     self.parse_top_const(true)
                 }
@@ -831,6 +839,7 @@ impl SinglePassCompiler {
     fn parse_top_comptime_stmt(&mut self) -> Result<(), Diagnostic> {
         let peek = self.lexer.peek()?.clone();
         match peek.kind {
+            TokenKind::Fn => self.parse_comptime_fn_or_futamura_decl(),
             TokenKind::Const | TokenKind::Let => {
                 self.lexer.next_token()?;
                 self.parse_top_const(true)
@@ -841,6 +850,363 @@ impl SinglePassCompiler {
             }
             _ => self.parse_top_const(true),
         }
+    }
+
+    fn parse_comptime_fn_or_futamura_decl(&mut self) -> Result<(), Diagnostic> {
+        let fn_tok = self.expect(&TokenKind::Fn, "`fn`")?;
+        let (name, name_span) = self.expect_ident("function")?;
+        if self.lexer.peek()?.kind != TokenKind::Eq {
+            return self.parse_fn_def_after_name(true, false, fn_tok.span, name, name_span);
+        }
+        self.expect(&TokenKind::Eq, "`=`")?;
+        let intr_tok = self.lexer.next_token()?;
+        let TokenKind::Intrinsic(intr_name) = intr_tok.kind else {
+            return Err(Diagnostic::error(
+                "E0404",
+                format!(
+                    "expected `@futamura_1(...)`, `@futamura_compile(...)`, or `@cogen_compile(...)` after `comptime fn {name} =`",
+                ),
+                intr_tok.span,
+                "expected Futamura projection intrinsic",
+            )
+            .with_fix(format!(
+                "write `comptime fn {name} = @futamura_1(interp_fn, &PROGRAM)`"
+            )));
+        };
+        self.expect(&TokenKind::LParen, "`(`")?;
+
+        match intr_name.as_str() {
+            "futamura_1" | "specialize" => {
+                let (interp_name, ispan) = self.expect_ident("interpreter function")?;
+                let mut static_vals = Vec::new();
+                while self.lexer.peek()?.kind == TokenKind::Comma {
+                    self.lexer.next_token()?;
+                    if self.lexer.peek()?.kind == TokenKind::RParen {
+                        break;
+                    }
+                    let arg = self.parse_expr()?;
+                    let sv = Self::extract_static_val_or_err(&arg, ispan, &interp_name)?;
+                    static_vals.push(sv);
+                }
+                let end = self.expect(&TokenKind::RParen, "`)`")?;
+                if static_vals.is_empty() {
+                    return Err(Diagnostic::error(
+                        "E0404",
+                        format!("`@{intr_name}` requires at least 1 compile-time static argument"),
+                        intr_tok.span.merge(end.span),
+                        "missing static program argument",
+                    )
+                    .with_fix(format!(
+                        "pass a static bytecode/pattern argument, e.g. `@{intr_name}({interp_name}, &BYTECODE)`"
+                    )));
+                }
+                let (interp_func, orig_sig, static_mask) = self.resolve_interp_and_mask(
+                    &interp_name,
+                    static_vals.len(),
+                    ispan.merge(end.span),
+                )?;
+                let target_func = crate::futamura::futamura_project_1(
+                    &interp_func,
+                    &static_mask,
+                    name,
+                    &static_vals,
+                    &mut self.strings,
+                    &mut self.report,
+                );
+                self.register_futamura_target(target_func, &orig_sig, &static_mask);
+            }
+            "futamura_compile" => {
+                let comp_expr = self.parse_expr()?;
+                let Some(ComptimeVal::Str(comp_key)) = comp_expr.comptime else {
+                    return Err(Diagnostic::error(
+                        "E0405",
+                        "`@futamura_compile` first argument must be a 2nd-Projection compiler created by `@futamura_2(interp)` or `@cogen_compiler(cogen, interp)`",
+                        intr_tok.span,
+                        "expected `GeneratingExtension` compiler handle",
+                    )
+                    .with_fix("declare `comptime my_compiler = @futamura_2(interp_fn)` first"));
+                };
+                let gen_ext = self
+                    .futamura_compilers
+                    .get(&comp_key)
+                    .cloned()
+                    .ok_or_else(|| {
+                        Diagnostic::error(
+                            "E0405",
+                            format!("unknown Futamura compiler handle `{comp_key}`"),
+                            intr_tok.span,
+                            "compiler handle not found",
+                        )
+                        .with_fix("declare `comptime my_compiler = @futamura_2(interp_fn)`")
+                    })?;
+                let mut static_vals = Vec::new();
+                while self.lexer.peek()?.kind == TokenKind::Comma {
+                    self.lexer.next_token()?;
+                    if self.lexer.peek()?.kind == TokenKind::RParen {
+                        break;
+                    }
+                    let arg = self.parse_expr()?;
+                    let sv = Self::extract_static_val_or_err(
+                        &arg,
+                        intr_tok.span,
+                        &gen_ext.interp_func.name,
+                    )?;
+                    static_vals.push(sv);
+                }
+                self.expect(&TokenKind::RParen, "`)`")?;
+                let orig_sig = self
+                    .fn_sigs
+                    .get(&gen_ext.interp_func.name)
+                    .cloned()
+                    .unwrap();
+                let static_mask: Vec<bool> = (0..orig_sig.params.len())
+                    .map(|i| gen_ext.bta.static_param_indices.contains(&i))
+                    .collect();
+                let target_func = gen_ext.compile_program(
+                    name,
+                    &static_vals,
+                    &mut self.strings,
+                    &mut self.report,
+                );
+                self.register_futamura_target(target_func, &orig_sig, &static_mask);
+            }
+            "cogen_compile" => {
+                let cogen_expr = self.parse_expr()?;
+                let Some(ComptimeVal::Str(cogen_key)) = cogen_expr.comptime else {
+                    return Err(Diagnostic::error(
+                        "E0406",
+                        "`@cogen_compile` first argument must be a 3rd-Projection cogen engine created by `@futamura_3()`",
+                        intr_tok.span,
+                        "expected `CogenEngine` handle",
+                    )
+                    .with_fix("declare `comptime cogen = @futamura_3()` first"));
+                };
+                self.expect(&TokenKind::Comma, "`,`")?;
+                let (interp_name, ispan) = self.expect_ident("interpreter function")?;
+                let mut static_vals = Vec::new();
+                while self.lexer.peek()?.kind == TokenKind::Comma {
+                    self.lexer.next_token()?;
+                    if self.lexer.peek()?.kind == TokenKind::RParen {
+                        break;
+                    }
+                    let arg = self.parse_expr()?;
+                    let sv = Self::extract_static_val_or_err(&arg, ispan, &interp_name)?;
+                    static_vals.push(sv);
+                }
+                let end = self.expect(&TokenKind::RParen, "`)`")?;
+                let (interp_func, orig_sig, static_mask) = self.resolve_interp_and_mask(
+                    &interp_name,
+                    static_vals.len(),
+                    ispan.merge(end.span),
+                )?;
+                let mut cogen = self
+                    .futamura_cogens
+                    .get(&cogen_key)
+                    .cloned()
+                    .ok_or_else(|| {
+                        Diagnostic::error(
+                            "E0406",
+                            format!("unknown 3rd-Projection cogen handle `{cogen_key}`"),
+                            intr_tok.span,
+                            "cogen handle not found",
+                        )
+                        .with_fix("declare `comptime cogen = @futamura_3()` first")
+                    })?;
+                let gen_ext =
+                    cogen.generate_compiler(&interp_func, &static_mask, &mut self.report);
+                self.futamura_cogens.insert(cogen_key, cogen);
+                let target_func = gen_ext.compile_program(
+                    name,
+                    &static_vals,
+                    &mut self.strings,
+                    &mut self.report,
+                );
+                self.register_futamura_target(target_func, &orig_sig, &static_mask);
+            }
+            other => {
+                return Err(Diagnostic::error(
+                    "E0404",
+                    format!(
+                        "unsupported intrinsic `@{other}` in `comptime fn {name} = ...` (expected `@futamura_1`, `@futamura_compile`, or `@cogen_compile`)"
+                    ),
+                    intr_tok.span,
+                    "not a function-producing Futamura projection",
+                )
+                .with_fix(format!(
+                    "use `comptime fn {name} = @futamura_1(interp_fn, &PROGRAM)`"
+                )));
+            }
+        }
+
+        self.eat_optional_semi()
+    }
+
+    fn comptime_to_static_val(cv: &ComptimeVal) -> Option<crate::futamura::StaticVal> {
+        use crate::futamura::StaticVal;
+        match cv {
+            ComptimeVal::Int(v) => Some(StaticVal::Int(*v)),
+            ComptimeVal::Bool(b) => Some(StaticVal::Bool(*b)),
+            ComptimeVal::Str(s) => Some(StaticVal::Str(s.clone())),
+            ComptimeVal::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        ComptimeVal::Int(v) => out.push(*v),
+                        ComptimeVal::Bool(b) => out.push(i64::from(*b)),
+                        _ => return None,
+                    }
+                }
+                Some(StaticVal::IntArray(out))
+            }
+            _ => None,
+        }
+    }
+
+    fn extract_static_val_or_err(
+        arg: &ExprOut,
+        span: Span,
+        fn_name: &str,
+    ) -> Result<crate::futamura::StaticVal, Diagnostic> {
+        let Some(ref cv) = arg.comptime else {
+            return Err(Diagnostic::error(
+                "E0403",
+                format!(
+                    "static argument to Futamura specialization of `{fn_name}` must be known at compile time"
+                ),
+                span,
+                "not a compile-time constant",
+            )
+            .with_fix("pass a `const` / `comptime` array slice `&BYTECODE`, string literal, or integer constant"));
+        };
+        Self::comptime_to_static_val(cv).ok_or_else(|| {
+            Diagnostic::error(
+                "E0403",
+                format!(
+                    "unsupported static value type `{}` for Futamura specialization of `{fn_name}`",
+                    arg.ty.display()
+                ),
+                span,
+                "expected `int`, `bool`, `str`, `[int; N]`, or `&[int]`",
+            )
+            .with_fix("encode the static DSL program as `[int; N]`, `&[int]`, `str`, or `int`")
+        })
+    }
+
+    fn resolve_interp_and_mask(
+        &self,
+        interp_name: &str,
+        num_static_supplied: usize,
+        span: Span,
+    ) -> Result<(SirFunc, FnSig, Vec<bool>), Diagnostic> {
+        let orig_sig = self.fn_sigs.get(interp_name).cloned().ok_or_else(|| {
+            Diagnostic::error(
+                "E0013",
+                format!("unknown interpreter function `{interp_name}`"),
+                span,
+                "function not found",
+            )
+            .with_fix(format!("define `fn {interp_name}(...)` above this Futamura projection"))
+        })?;
+        let interp_func = self
+            .funcs
+            .iter()
+            .find(|f| f.name == interp_name)
+            .cloned()
+            .ok_or_else(|| {
+                Diagnostic::error(
+                    "E0013",
+                    format!("interpreter function `{interp_name}` has no body available for specialization"),
+                    span,
+                    "missing function body",
+                )
+                .with_fix(format!("define the body of `{interp_name}` before specializing it"))
+            })?;
+        if num_static_supplied > orig_sig.params.len() {
+            return Err(Diagnostic::error(
+                "E0104",
+                format!(
+                    "`{interp_name}` has {} parameter(s), but {} static argument(s) were supplied",
+                    orig_sig.params.len(),
+                    num_static_supplied
+                ),
+                span,
+                "too many static arguments",
+            )
+            .with_fix(format!(
+                "pass at most {} static argument(s) to specialize `{interp_name}`",
+                orig_sig.params.len()
+            )));
+        }
+        let decl_ct_count = orig_sig.comptime_params.iter().filter(|&&c| c).count();
+        let static_mask = if decl_ct_count == num_static_supplied && decl_ct_count > 0 {
+            orig_sig.comptime_params.clone()
+        } else {
+            (0..orig_sig.params.len())
+                .map(|i| i < num_static_supplied)
+                .collect()
+        };
+        Ok((interp_func, orig_sig, static_mask))
+    }
+
+    fn register_futamura_target(
+        &mut self,
+        target_func: SirFunc,
+        orig_sig: &FnSig,
+        static_mask: &[bool],
+    ) {
+        let mut dyn_params = Vec::new();
+        for (i, p) in orig_sig.params.iter().enumerate() {
+            if !static_mask.get(i).copied().unwrap_or(false) {
+                dyn_params.push(p.clone());
+            }
+        }
+        let dyn_len = dyn_params.len();
+        if orig_sig.is_irq_safe {
+            self.irq_safe_fns.insert(target_func.name.clone());
+        }
+        self.fn_sigs.insert(
+            target_func.name.clone(),
+            FnSig {
+                name: target_func.name.clone(),
+                params: dyn_params,
+                comptime_params: vec![false; dyn_len],
+                ret_ty: target_func.ret_ty.clone(),
+                is_pure: target_func.is_pure,
+                is_irq_safe: orig_sig.is_irq_safe,
+                is_futamura_specialized: true,
+                requires: Vec::new(),
+                ensures: Vec::new(),
+            },
+        );
+        self.funcs.push(target_func);
+    }
+
+    fn get_or_create_futamura_1_target(
+        &mut self,
+        interp_name: &str,
+        static_mask: &[bool],
+        static_vals: &[crate::futamura::StaticVal],
+        span: Span,
+    ) -> Result<String, Diagnostic> {
+        let hash = crate::futamura::StaticVal::fnv1a_hash_slice(static_vals);
+        let cache_key = format!("{interp_name}:{static_mask:?}:{hash:016x}");
+        if let Some(existing) = self.futamura_cache.get(&cache_key) {
+            return Ok(existing.clone());
+        }
+        let (interp_func, orig_sig, _) =
+            self.resolve_interp_and_mask(interp_name, static_vals.len(), span)?;
+        let target_name = format!("__fut1_{interp_name}_{hash:016x}");
+        let target_func = crate::futamura::futamura_project_1(
+            &interp_func,
+            static_mask,
+            target_name.clone(),
+            static_vals,
+            &mut self.strings,
+            &mut self.report,
+        );
+        self.register_futamura_target(target_func, &orig_sig, static_mask);
+        self.futamura_cache.insert(cache_key, target_name.clone());
+        Ok(target_name)
     }
 
     fn parse_top_const(&mut self, already_ate_kw: bool) -> Result<(), Diagnostic> {
@@ -1520,6 +1886,17 @@ impl SinglePassCompiler {
     fn parse_fn_def(&mut self, is_pure_kw: bool, is_irq_safe_kw: bool) -> Result<(), Diagnostic> {
         let fn_tok = self.expect(&TokenKind::Fn, "`fn`")?;
         let (name, name_span) = self.expect_ident("function")?;
+        self.parse_fn_def_after_name(is_pure_kw, is_irq_safe_kw, fn_tok.span, name, name_span)
+    }
+
+    fn parse_fn_def_after_name(
+        &mut self,
+        is_pure_kw: bool,
+        is_irq_safe_kw: bool,
+        fn_span: Span,
+        name: String,
+        name_span: Span,
+    ) -> Result<(), Diagnostic> {
         self.expect(&TokenKind::LParen, "`(`")?;
 
         self.locals.clear();
@@ -1529,11 +1906,27 @@ impl SinglePassCompiler {
         self.in_loop_depth = 0;
 
         let mut params = Vec::new();
+        let mut comptime_params = Vec::new();
         let mut sir_params = Vec::new();
         while self.lexer.peek()?.kind != TokenKind::RParen {
+            let is_ct_param = if self.lexer.peek()?.kind == TokenKind::Comptime {
+                self.lexer.next_token()?;
+                true
+            } else {
+                false
+            };
             let (pname, pspan) = self.expect_ident("parameter")?;
             self.expect(&TokenKind::Colon, "`:`")?;
             let pty = self.parse_type()?;
+            if is_ct_param && pty.is_linear() {
+                return Err(Diagnostic::error(
+                    "E0403",
+                    format!("`comptime` parameter `{pname}` cannot have linear type `{}`", pty.display()),
+                    pspan,
+                    "linear resources exist only at runtime",
+                )
+                .with_fix(format!("use an immutable slice `&[int]`, array `[int; N]`, `str`, `int`, or `bool` for `comptime {pname}`")));
+            }
             let slot = self.alloc_local(pname.clone(), pty.clone());
             let ownership = if pty.is_linear() {
                 Ownership::Alive { created_at: pspan }
@@ -1552,6 +1945,7 @@ impl SinglePassCompiler {
                 comptime_val: None,
             });
             params.push((pname.clone(), pty.clone()));
+            comptime_params.push(is_ct_param);
             sir_params.push((pname, pty, slot));
             if self.lexer.peek()?.kind == TokenKind::Comma {
                 self.lexer.next_token()?;
@@ -1687,9 +2081,11 @@ impl SinglePassCompiler {
             FnSig {
                 name: name.clone(),
                 params,
+                comptime_params,
                 ret_ty: ret_ty.clone(),
                 is_pure,
                 is_irq_safe: is_irq_safe_kw,
+                is_futamura_specialized: false,
                 requires: requires_clauses,
                 ensures: ensures_clauses.clone(),
             },
@@ -1743,7 +2139,7 @@ impl SinglePassCompiler {
             is_pure: inferred_pure,
             locals: std::mem::take(&mut self.locals),
             body,
-            span: fn_tok.span.merge(name_span),
+            span: fn_span.merge(name_span),
         };
 
         self.funcs.push(sir_func);
@@ -1789,6 +2185,14 @@ impl SinglePassCompiler {
             }
             SirStmt::SimdVecLoop { .. } | SirStmt::Prefetch { .. } => true,
             SirStmt::TailCallSelf { args } => args.iter().all(|a| Self::expr_is_pure(a, sigs)),
+            SirStmt::CfgGraph { blocks, .. } => blocks.iter().all(|b| {
+                Self::stmts_are_pure(&b.stmts, sigs)
+                    && match &b.term {
+                        SirCfgTerm::Branch { cond, .. } => Self::expr_is_pure(cond, sigs),
+                        SirCfgTerm::Return(Some(e)) => Self::expr_is_pure(e, sigs),
+                        _ => true,
+                    }
+            }),
             SirStmt::Return(Some(e)) => Self::expr_is_pure(e, sigs),
             SirStmt::Return(None) | SirStmt::Break | SirStmt::Continue => true,
         })
@@ -3991,6 +4395,38 @@ impl SinglePassCompiler {
                     false
                 };
                 let (vname, vspan) = self.expect_ident("array variable")?;
+                if self.scopes.iter().rev().all(|b| b.name != vname) {
+                    if let Some(cv) = self.consts.get(&vname).cloned() {
+                        if mutable {
+                            return Err(Diagnostic::error(
+                                "E0109",
+                                format!("cannot take `&mut` slice of `const` array `{vname}`"),
+                                amp_tok.span.merge(vspan),
+                                "`const` arrays are immutable",
+                            )
+                            .with_fix(format!("use an immutable slice `&{vname}` or copy into `let mut`")));
+                        }
+                        if let ComptimeVal::Array(ref items) = cv {
+                            let elem_ty = match items.first() {
+                                Some(ComptimeVal::Bool(_)) => Type::Bool,
+                                Some(ComptimeVal::FloatBits(_)) => Type::float(),
+                                _ => Type::int(),
+                            };
+                            let arr_sir = self.comptime_val_to_sir(&cv);
+                            return Ok(ExprOut::simple(
+                                SirExpr::StdCall {
+                                    func: StdFn::SliceFromArray,
+                                    args: vec![arr_sir, SirExpr::Int(items.len() as i64)],
+                                },
+                                Type::Slice {
+                                    elem: Box::new(elem_ty),
+                                    mutable: false,
+                                },
+                                Some(cv),
+                            ));
+                        }
+                    }
+                }
                 let b = self
                     .scopes
                     .iter()
@@ -4004,6 +4440,7 @@ impl SinglePassCompiler {
                             vspan,
                             "not found in scope",
                         )
+                        .with_fix(format!("declare `const {vname} = [...]` or `let {vname} = [...]` before borrowing `&{vname}`"))
                     })?;
                 if mutable && !b.mutable {
                     return Err(Diagnostic::error(
@@ -4014,6 +4451,11 @@ impl SinglePassCompiler {
                     )
                     .with_fix(format!("declare `let mut {vname} = ...`")));
                 }
+                let ct_slice = if !mutable && !b.mutable {
+                    b.comptime_val.clone()
+                } else {
+                    None
+                };
                 match b.declared_ty {
                     Type::Array(elem_ty, len) => Ok(ExprOut::simple(
                         SirExpr::StdCall {
@@ -4024,7 +4466,7 @@ impl SinglePassCompiler {
                             elem: elem_ty,
                             mutable,
                         },
-                        None,
+                        ct_slice,
                     )),
                     Type::Slice { elem, mutable: sm } => {
                         if mutable && !sm {
@@ -4033,12 +4475,13 @@ impl SinglePassCompiler {
                                 format!("cannot reborrow immutable slice `{vname}` as `&mut`"),
                                 amp_tok.span.merge(vspan),
                                 "slice is immutable",
-                            ));
+                            )
+                            .with_fix("change the parameter or binding to `&mut [...]`"));
                         }
                         Ok(ExprOut::simple(
                             SirExpr::Var(b.slot),
                             Type::Slice { elem, mutable },
-                            None,
+                            ct_slice,
                         ))
                     }
                     other => Err(Diagnostic::error(
@@ -5093,7 +5536,7 @@ impl SinglePassCompiler {
                 )
             }
             "compiler_version" => {
-                let s = "0.6.0".to_string();
+                let s = "0.7.0".to_string();
                 let id = self.intern_string(s.clone());
                 ExprOut::simple(SirExpr::StrId(id), Type::Str, Some(ComptimeVal::Str(s)))
             }
@@ -5103,9 +5546,9 @@ impl SinglePassCompiler {
                 Some(ComptimeVal::Int(0)),
             ),
             "version_minor" => ExprOut::simple(
-                SirExpr::Int(6),
-                Type::Int(Interval::exact(6)),
-                Some(ComptimeVal::Int(6)),
+                SirExpr::Int(7),
+                Type::Int(Interval::exact(7)),
+                Some(ComptimeVal::Int(7)),
             ),
             "version_patch" => ExprOut::simple(
                 SirExpr::Int(0),
@@ -6265,6 +6708,453 @@ impl SinglePassCompiler {
                     Some(ComptimeVal::Bool(b)),
                 )
             }
+            "futamura_2" => {
+                let (interp_name, ispan) = self.expect_ident("interpreter function")?;
+                let explicit_n = if self.lexer.peek()?.kind == TokenKind::Comma {
+                    self.lexer.next_token()?;
+                    let ne = self.parse_expr()?;
+                    let Some(ComptimeVal::Int(n)) = ne.comptime else {
+                        return Err(Diagnostic::error(
+                            "E0405",
+                            "`@futamura_2` static parameter count must be a compile-time integer",
+                            ispan,
+                            "expected constant count",
+                        )
+                        .with_fix("pass an integer literal such as `1`"));
+                    };
+                    Some(n.max(1) as usize)
+                } else {
+                    None
+                };
+                let orig_sig = self.fn_sigs.get(&interp_name).cloned().ok_or_else(|| {
+                    Diagnostic::error(
+                        "E0013",
+                        format!("unknown interpreter function `{interp_name}`"),
+                        ispan,
+                        "function not found",
+                    )
+                    .with_fix(format!("define `fn {interp_name}(...)` before `@futamura_2({interp_name})`"))
+                })?;
+                let decl_ct = orig_sig.comptime_params.iter().filter(|&&c| c).count();
+                let n_stat = explicit_n.unwrap_or_else(|| if decl_ct > 0 { decl_ct } else { 1 });
+                let (interp_func, _, static_mask) =
+                    self.resolve_interp_and_mask(&interp_name, n_stat, ispan)?;
+                let gen_ext = crate::futamura::futamura_project_2(
+                    &interp_func,
+                    &static_mask,
+                    &mut self.report,
+                );
+                let key = format!("{}#{}", gen_ext.compiler_name, self.futamura_compilers.len());
+                self.futamura_compilers.insert(key.clone(), gen_ext);
+                let sid = self.intern_string(key.clone());
+                ExprOut::simple(SirExpr::StrId(sid), Type::Str, Some(ComptimeVal::Str(key)))
+            }
+            "futamura_3" => {
+                let cogen = crate::futamura::CogenEngine::new();
+                self.report.futamura_3rd_cogens += 1;
+                let key = format!("__fut3_cogen_{}", self.futamura_cogens.len());
+                self.futamura_cogens.insert(key.clone(), cogen);
+                let sid = self.intern_string(key.clone());
+                ExprOut::simple(SirExpr::StrId(sid), Type::Str, Some(ComptimeVal::Str(key)))
+            }
+            "cogen_compiler" => {
+                let cogen_expr = self.parse_expr()?;
+                let Some(ComptimeVal::Str(cogen_key)) = cogen_expr.comptime else {
+                    return Err(Diagnostic::error(
+                        "E0406",
+                        "`@cogen_compiler` first argument must be a `@futamura_3()` cogen handle",
+                        span,
+                        "expected `CogenEngine` handle",
+                    )
+                    .with_fix("declare `comptime cogen = @futamura_3()` first"));
+                };
+                self.expect(&TokenKind::Comma, "`,`")?;
+                let (interp_name, ispan) = self.expect_ident("interpreter function")?;
+                let orig_sig = self.fn_sigs.get(&interp_name).cloned().ok_or_else(|| {
+                    Diagnostic::error(
+                        "E0013",
+                        format!("unknown interpreter function `{interp_name}`"),
+                        ispan,
+                        "function not found",
+                    )
+                    .with_fix(format!("define `fn {interp_name}(...)` first"))
+                })?;
+                let decl_ct = orig_sig.comptime_params.iter().filter(|&&c| c).count();
+                let n_stat = if decl_ct > 0 { decl_ct } else { 1 };
+                let (interp_func, _, static_mask) =
+                    self.resolve_interp_and_mask(&interp_name, n_stat, ispan)?;
+                let mut cogen = self
+                    .futamura_cogens
+                    .get(&cogen_key)
+                    .cloned()
+                    .ok_or_else(|| {
+                        Diagnostic::error(
+                            "E0406",
+                            format!("unknown 3rd-Projection cogen handle `{cogen_key}`"),
+                            span,
+                            "cogen handle not found",
+                        )
+                        .with_fix("declare `comptime cogen = @futamura_3()` first")
+                    })?;
+                let gen_ext =
+                    cogen.generate_compiler(&interp_func, &static_mask, &mut self.report);
+                self.futamura_cogens.insert(cogen_key, cogen);
+                let key = format!("{}#cogen{}", gen_ext.compiler_name, self.futamura_compilers.len());
+                self.futamura_compilers.insert(key.clone(), gen_ext);
+                let sid = self.intern_string(key.clone());
+                ExprOut::simple(SirExpr::StrId(sid), Type::Str, Some(ComptimeVal::Str(key)))
+            }
+            "futamura_1" | "specialize" => {
+                let (interp_name, ispan) = self.expect_ident("interpreter function")?;
+                let orig_sig = self.fn_sigs.get(&interp_name).cloned().ok_or_else(|| {
+                    Diagnostic::error(
+                        "E0013",
+                        format!("unknown function `{interp_name}` in `@{name}`"),
+                        ispan,
+                        "function not found",
+                    )
+                    .with_fix(format!("define `fn {interp_name}(...)` before calling `@{name}`"))
+                })?;
+                let mut supplied = Vec::new();
+                while self.lexer.peek()?.kind == TokenKind::Comma {
+                    self.lexer.next_token()?;
+                    if self.lexer.peek()?.kind == TokenKind::RParen {
+                        break;
+                    }
+                    supplied.push(self.parse_expr()?);
+                }
+                if supplied.len() != orig_sig.params.len() {
+                    return Err(Diagnostic::error(
+                        "E0104",
+                        format!(
+                            "`@{name}({interp_name}, ...)` expects {} argument(s) matching `{interp_name}`, got {}",
+                            orig_sig.params.len(),
+                            supplied.len()
+                        ),
+                        span.merge(ispan),
+                        "argument count mismatch",
+                    )
+                    .with_fix(format!(
+                        "for standalone function generation without dynamic args, write `comptime fn target = @futamura_1({interp_name}, &PROG)`"
+                    )));
+                }
+                let decl_ct = orig_sig.comptime_params.iter().filter(|&&c| c).count();
+                let static_mask: Vec<bool> = if decl_ct > 0 {
+                    orig_sig.comptime_params.clone()
+                } else {
+                    (0..orig_sig.params.len()).map(|i| i == 0).collect()
+                };
+                let mut static_vals = Vec::new();
+                let mut dyn_sir_args = Vec::new();
+                for (i, arg) in supplied.into_iter().enumerate() {
+                    let (pname, pty) = &orig_sig.params[i];
+                    self.verify_type_compat(pty, &arg.ty, span, pname)?;
+                    if static_mask[i] {
+                        static_vals.push(Self::extract_static_val_or_err(
+                            &arg,
+                            span,
+                            &interp_name,
+                        )?);
+                    } else {
+                        dyn_sir_args.push(arg.sir);
+                    }
+                }
+                let target_fn = self.get_or_create_futamura_1_target(
+                    &interp_name,
+                    &static_mask,
+                    &static_vals,
+                    span.merge(ispan),
+                )?;
+                if !orig_sig.is_pure {
+                    self.check_effect_allowed(&target_fn, span)?;
+                }
+                ExprOut::simple(
+                    SirExpr::Call {
+                        func_name: target_fn,
+                        args: dyn_sir_args,
+                    },
+                    orig_sig.ret_ty,
+                    None,
+                )
+            }
+            "futamura_compile" => {
+                let comp_expr = self.parse_expr()?;
+                let Some(ComptimeVal::Str(comp_key)) = comp_expr.comptime else {
+                    return Err(Diagnostic::error(
+                        "E0405",
+                        "`@futamura_compile` first argument must be a `@futamura_2` compiler handle",
+                        span,
+                        "expected `GeneratingExtension` compiler handle",
+                    )
+                    .with_fix("declare `comptime my_compiler = @futamura_2(interp_fn)` first"));
+                };
+                let gen_ext = self
+                    .futamura_compilers
+                    .get(&comp_key)
+                    .cloned()
+                    .ok_or_else(|| {
+                        Diagnostic::error(
+                            "E0405",
+                            format!("unknown Futamura compiler `{comp_key}`"),
+                            span,
+                            "compiler not found",
+                        )
+                        .with_fix("declare `comptime my_compiler = @futamura_2(interp_fn)`")
+                    })?;
+                let orig_sig = self
+                    .fn_sigs
+                    .get(&gen_ext.interp_func.name)
+                    .cloned()
+                    .unwrap();
+                let mut supplied = Vec::new();
+                while self.lexer.peek()?.kind == TokenKind::Comma {
+                    self.lexer.next_token()?;
+                    if self.lexer.peek()?.kind == TokenKind::RParen {
+                        break;
+                    }
+                    supplied.push(self.parse_expr()?);
+                }
+                if supplied.len() != orig_sig.params.len() {
+                    return Err(Diagnostic::error(
+                        "E0104",
+                        format!(
+                            "`@futamura_compile` expects {} total (static + dynamic) argument(s) for `{}`, got {}",
+                            orig_sig.params.len(),
+                            orig_sig.name,
+                            supplied.len()
+                        ),
+                        span,
+                        "argument count mismatch",
+                    )
+                    .with_fix("use `comptime fn target = @futamura_compile(compiler, &PROG)` to generate a reusable function"));
+                }
+                let static_mask: Vec<bool> = (0..orig_sig.params.len())
+                    .map(|i| gen_ext.bta.static_param_indices.contains(&i))
+                    .collect();
+                let mut static_vals = Vec::new();
+                let mut dyn_sir_args = Vec::new();
+                for (i, arg) in supplied.into_iter().enumerate() {
+                    let (pname, pty) = &orig_sig.params[i];
+                    self.verify_type_compat(pty, &arg.ty, span, pname)?;
+                    if static_mask[i] {
+                        static_vals.push(Self::extract_static_val_or_err(
+                            &arg,
+                            span,
+                            &orig_sig.name,
+                        )?);
+                    } else {
+                        dyn_sir_args.push(arg.sir);
+                    }
+                }
+                let hash = crate::futamura::StaticVal::fnv1a_hash_slice(&static_vals);
+                let target_fn = format!("__fut2_{}_{hash:016x}", orig_sig.name);
+                if !self.fn_sigs.contains_key(&target_fn) {
+                    let tf = gen_ext.compile_program(
+                        target_fn.clone(),
+                        &static_vals,
+                        &mut self.strings,
+                        &mut self.report,
+                    );
+                    self.register_futamura_target(tf, &orig_sig, &static_mask);
+                }
+                ExprOut::simple(
+                    SirExpr::Call {
+                        func_name: target_fn,
+                        args: dyn_sir_args,
+                    },
+                    orig_sig.ret_ty,
+                    None,
+                )
+            }
+            "cogen_compile" => {
+                let cogen_expr = self.parse_expr()?;
+                let Some(ComptimeVal::Str(cogen_key)) = cogen_expr.comptime else {
+                    return Err(Diagnostic::error(
+                        "E0406",
+                        "`@cogen_compile` first argument must be a `@futamura_3()` cogen handle",
+                        span,
+                        "expected `CogenEngine` handle",
+                    )
+                    .with_fix("declare `comptime cogen = @futamura_3()` first"));
+                };
+                self.expect(&TokenKind::Comma, "`,`")?;
+                let (interp_name, ispan) = self.expect_ident("interpreter function")?;
+                let orig_sig = self.fn_sigs.get(&interp_name).cloned().ok_or_else(|| {
+                    Diagnostic::error(
+                        "E0013",
+                        format!("unknown interpreter `{interp_name}`"),
+                        ispan,
+                        "function not found",
+                    )
+                    .with_fix(format!("define `fn {interp_name}(...)` first"))
+                })?;
+                let mut supplied = Vec::new();
+                while self.lexer.peek()?.kind == TokenKind::Comma {
+                    self.lexer.next_token()?;
+                    if self.lexer.peek()?.kind == TokenKind::RParen {
+                        break;
+                    }
+                    supplied.push(self.parse_expr()?);
+                }
+                let decl_ct = orig_sig.comptime_params.iter().filter(|&&c| c).count();
+                let n_stat = if decl_ct > 0 { decl_ct } else { 1 };
+                let (interp_func, _, static_mask) =
+                    self.resolve_interp_and_mask(&interp_name, n_stat, ispan)?;
+                let mut static_vals = Vec::new();
+                let mut dyn_sir_args = Vec::new();
+                for (i, arg) in supplied.into_iter().enumerate() {
+                    let (pname, pty) = &orig_sig.params[i];
+                    self.verify_type_compat(pty, &arg.ty, span, pname)?;
+                    if static_mask[i] {
+                        static_vals.push(Self::extract_static_val_or_err(
+                            &arg,
+                            span,
+                            &interp_name,
+                        )?);
+                    } else {
+                        dyn_sir_args.push(arg.sir);
+                    }
+                }
+                let mut cogen = self
+                    .futamura_cogens
+                    .get(&cogen_key)
+                    .cloned()
+                    .ok_or_else(|| {
+                        Diagnostic::error(
+                            "E0406",
+                            format!("unknown 3rd-Projection cogen handle `{cogen_key}`"),
+                            span,
+                            "cogen handle not found",
+                        )
+                        .with_fix("declare `comptime cogen = @futamura_3()` first")
+                    })?;
+                let gen_ext =
+                    cogen.generate_compiler(&interp_func, &static_mask, &mut self.report);
+                self.futamura_cogens.insert(cogen_key, cogen);
+                let hash = crate::futamura::StaticVal::fnv1a_hash_slice(&static_vals);
+                let target_fn = format!("__fut3_{interp_name}_{hash:016x}");
+                if !self.fn_sigs.contains_key(&target_fn) {
+                    let tf = gen_ext.compile_program(
+                        target_fn.clone(),
+                        &static_vals,
+                        &mut self.strings,
+                        &mut self.report,
+                    );
+                    self.register_futamura_target(tf, &orig_sig, &static_mask);
+                }
+                ExprOut::simple(
+                    SirExpr::Call {
+                        func_name: target_fn,
+                        args: dyn_sir_args,
+                    },
+                    orig_sig.ret_ty,
+                    None,
+                )
+            }
+            "bta_state_vars" => {
+                let tok = self.lexer.next_token()?;
+                let fn_name = match tok.kind {
+                    TokenKind::Ident(s) | TokenKind::Str(s) => s,
+                    _ => {
+                        return Err(Diagnostic::error(
+                            "E0404",
+                            "`@bta_state_vars(...)` expects an interpreter function name",
+                            tok.span,
+                            "expected function name",
+                        )
+                        .with_fix("pass an interpreter function name such as `@bta_state_vars(run_vm)`"));
+                    }
+                };
+                let orig_sig = self.fn_sigs.get(&fn_name).cloned().ok_or_else(|| {
+                    Diagnostic::error(
+                        "E0013",
+                        format!("unknown function `{fn_name}`"),
+                        tok.span,
+                        "function not found",
+                    )
+                    .with_fix(format!("define `fn {fn_name}(...)` first"))
+                })?;
+                let decl_ct = orig_sig.comptime_params.iter().filter(|&&c| c).count();
+                let n_stat = if decl_ct > 0 { decl_ct } else { 1 };
+                let (interp_func, _, static_mask) =
+                    self.resolve_interp_and_mask(&fn_name, n_stat, tok.span)?;
+                let bta = crate::futamura::compute_bta_division(&interp_func, &static_mask);
+                let cnt = bta.state_slots.len() as i64;
+                ExprOut::simple(
+                    SirExpr::Int(cnt),
+                    Type::Int(Interval::exact(cnt)),
+                    Some(ComptimeVal::Int(cnt)),
+                )
+            }
+            "futamura_opcodes" => {
+                let tok = self.lexer.next_token()?;
+                let ident_or_str = match tok.kind {
+                    TokenKind::Ident(s) | TokenKind::Str(s) => s,
+                    _ => {
+                        return Err(Diagnostic::error(
+                            "E0405",
+                            "`@futamura_opcodes(...)` expects a compiler handle or interpreter function name",
+                            tok.span,
+                            "expected identifier",
+                        )
+                        .with_fix("pass `@futamura_opcodes(my_compiler)` or `@futamura_opcodes(run_vm)`"));
+                    }
+                };
+                let cnt = if let Some(ComptimeVal::Str(ckey)) = self.consts.get(&ident_or_str) {
+                    self.futamura_compilers
+                        .get(ckey)
+                        .map(|g| g.recognized_opcodes.len() as i64)
+                        .unwrap_or(0)
+                } else if let Some(g) = self.futamura_compilers.get(&ident_or_str) {
+                    g.recognized_opcodes.len() as i64
+                } else {
+                    let orig_sig = self.fn_sigs.get(&ident_or_str).cloned().ok_or_else(|| {
+                        Diagnostic::error(
+                            "E0013",
+                            format!("unknown compiler or function `{ident_or_str}`"),
+                            tok.span,
+                            "not found",
+                        )
+                        .with_fix("pass a compiler from `@futamura_2` or an interpreter function")
+                    })?;
+                    let decl_ct = orig_sig.comptime_params.iter().filter(|&&c| c).count();
+                    let n_stat = if decl_ct > 0 { decl_ct } else { 1 };
+                    let (interp_func, _, static_mask) =
+                        self.resolve_interp_and_mask(&ident_or_str, n_stat, tok.span)?;
+                    let mut dummy_rep = SuperoptReport::default();
+                    let g = crate::futamura::futamura_project_2(
+                        &interp_func,
+                        &static_mask,
+                        &mut dummy_rep,
+                    );
+                    g.recognized_opcodes.len() as i64
+                };
+                ExprOut::simple(
+                    SirExpr::Int(cnt),
+                    Type::Int(Interval::exact(cnt)),
+                    Some(ComptimeVal::Int(cnt)),
+                )
+            }
+            "is_futamura_specialized" => {
+                let tok = self.lexer.next_token()?;
+                let fn_name = match tok.kind {
+                    TokenKind::Ident(s) | TokenKind::Str(s) => s,
+                    _ => {
+                        return Err(Diagnostic::error(
+                            "E0404",
+                            "`@is_futamura_specialized(...)` expects a function name",
+                            tok.span,
+                            "expected function name",
+                        )
+                        .with_fix("pass a projected function name such as `@is_futamura_specialized(compiled_vm)`"));
+                    }
+                };
+                let b = self
+                    .fn_sigs
+                    .get(&fn_name)
+                    .is_some_and(|s| s.is_futamura_specialized);
+                ExprOut::simple(SirExpr::Bool(b), Type::Bool, Some(ComptimeVal::Bool(b)))
+            }
             _ => {
                 let cands: Vec<&str> = crate::std_catalog::ALL_COMPTIME_INTRINSICS
                     .iter()
@@ -6788,6 +7678,9 @@ impl SinglePassCompiler {
             ));
         }
 
+        let has_ct_params = sig.comptime_params.iter().any(|&c| c);
+        let mut static_param_vals = Vec::new();
+        let mut dyn_sir_args = Vec::new();
         let mut all_ct = sig.is_pure;
         let mut ct_args = Vec::with_capacity(args.len());
         let mut sir_args = Vec::with_capacity(args.len());
@@ -6809,7 +7702,12 @@ impl SinglePassCompiler {
 
         for (i, arg) in args.into_iter().enumerate() {
             let (pname, pty) = &sig.params[i];
+            let is_ct_param = sig.comptime_params.get(i).copied().unwrap_or(false);
             self.verify_type_compat(pty, &arg.ty, span.merge(end.span), pname)?;
+            if is_ct_param {
+                let sv = Self::extract_static_val_or_err(&arg, span.merge(end.span), &sig.name)?;
+                static_param_vals.push(sv);
+            }
             if pty.is_linear() {
                 if let SirExpr::Var(s) = arg.sir {
                     self.consume_linear_slot(s, span)?;
@@ -6830,6 +7728,9 @@ impl SinglePassCompiler {
                 ct_args.push(cv);
             } else {
                 all_ct = false;
+            }
+            if !is_ct_param {
+                dyn_sir_args.push(arg.sir.clone());
             }
             sir_args.push(arg.sir);
         }
@@ -6881,6 +7782,24 @@ impl SinglePassCompiler {
                 self.report.comptime_folds += 1;
                 return Ok(ExprOut::simple(sir, ty, Some(cv)));
             }
+        }
+
+        // Automatic First Futamura Projection for functions with `comptime` parameters!
+        if has_ct_params {
+            let target_fn = self.get_or_create_futamura_1_target(
+                &sig.name,
+                &sig.comptime_params,
+                &static_param_vals,
+                call_span,
+            )?;
+            return Ok(ExprOut::simple(
+                SirExpr::Call {
+                    func_name: target_fn,
+                    args: dyn_sir_args,
+                },
+                refined_ret_ty,
+                None,
+            ));
         }
 
         Ok(ExprOut::simple(
@@ -8172,6 +9091,46 @@ impl SinglePassCompiler {
                     for (i, v) in next_vals.into_iter().enumerate() {
                         if i < env.len() {
                             env[i] = v;
+                        }
+                    }
+                }
+                SirStmt::CfgGraph { entry, blocks } => {
+                    if !blocks.is_empty() {
+                        let mut cur_bb = *entry;
+                        loop {
+                            Self::tick_fuel(fuel, span)?;
+                            let Some(b) = blocks.get(cur_bb) else {
+                                break;
+                            };
+                            match self.eval_sir_stmts(&b.stmts, env, fuel, span)? {
+                                CtFlow::Next => {}
+                                CtFlow::Break => break,
+                                other => return Ok(other),
+                            }
+                            match &b.term {
+                                SirCfgTerm::Jump(dst) => cur_bb = *dst,
+                                SirCfgTerm::Branch {
+                                    cond,
+                                    then_bb,
+                                    else_bb,
+                                } => {
+                                    let c = self.eval_sir_expr(cond, env, fuel, span)?;
+                                    cur_bb = if matches!(c, ComptimeVal::Bool(true)) {
+                                        *then_bb
+                                    } else {
+                                        *else_bb
+                                    };
+                                }
+                                SirCfgTerm::Return(Some(e)) => {
+                                    return Ok(CtFlow::Return(
+                                        self.eval_sir_expr(e, env, fuel, span)?,
+                                    ));
+                                }
+                                SirCfgTerm::Return(None) => {
+                                    return Ok(CtFlow::Return(ComptimeVal::Void));
+                                }
+                                SirCfgTerm::ExitCfg => break,
+                            }
                         }
                     }
                 }

@@ -1,0 +1,269 @@
+// Golda v0.7.0 Showcase: Complete Kleene–Futamura Projection Engine
+// 1. Implicit `comptime` Parameter Specialization (Stack RPN VM -> Pure Register Algebra)
+// 2. 1st Futamura Projection (`@futamura_1`): Cyclic 4-Register Bytecode VM -> Direct LIR CFG
+// 3. 2nd Futamura Projection (`@futamura_2` + `@futamura_compile`): Reusable Generating Extension
+// 4. 3rd Futamura Projection (`@futamura_3` + `@cogen_compiler` + `@cogen_compile`): Self-Applicable Cogen Regex Compiler
+// 5. Futamura -> Array SROA -> Whole-Program Inlining -> 256-Bit `AVX2` SIMD Cascade
+
+const RPN_QUAD: [int; 18] = [
+    1, 1, 6,
+    3, 3, 1, 6, 2, 6, 4,
+    3, 2, 2, 6, 5,
+    3, 11, 4
+]
+
+// 1. Implicit `comptime` parameter: every call site specializes `eval_rpn`!
+fn eval_rpn(comptime code: &[int], x: int, y: int) -> int {
+    let mut stack = [0, 0, 0, 0, 0, 0, 0, 0]
+    let mut sp = 0
+    let mut pc = 0
+    while pc >= 0 and pc < len(code) {
+        let op = code[pc]
+        match op {
+            1 => {
+                stack[sp & 7] = x
+                sp = sp + 1
+                pc = pc + 1
+            }
+            2 => {
+                stack[sp & 7] = y
+                sp = sp + 1
+                pc = pc + 1
+            }
+            3 => {
+                stack[sp & 7] = code[pc + 1]
+                sp = sp + 1
+                pc = pc + 2
+            }
+            4 => {
+                let b = stack[(sp - 1) & 7]
+                let a = stack[(sp - 2) & 7]
+                stack[(sp - 2) & 7] = a + b
+                sp = sp - 1
+                pc = pc + 1
+            }
+            5 => {
+                let b = stack[(sp - 1) & 7]
+                let a = stack[(sp - 2) & 7]
+                stack[(sp - 2) & 7] = a - b
+                sp = sp - 1
+                pc = pc + 1
+            }
+            6 => {
+                let b = stack[(sp - 1) & 7]
+                let a = stack[(sp - 2) & 7]
+                stack[(sp - 2) & 7] = a * b
+                sp = sp - 1
+                pc = pc + 1
+            }
+            _ => {
+                return stack[(sp - 1) & 7]
+            }
+        }
+    }
+    return stack[(sp - 1) & 7]
+}
+
+// Turing-complete 4-register bytecode VM (`regs[0..3]` scalarized into CPU GPRs!)
+fn exec_reg_vm(code: &[int], a: int, b: int) -> int {
+    let mut regs = [a, b, 0, 0]
+    let mut pc = 0
+    while pc >= 0 and pc < len(code) {
+        let op = code[pc]
+        match op {
+            0 => {
+                return regs[code[pc + 1] & 3]
+            }
+            1 => {
+                regs[code[pc + 1] & 3] = code[pc + 2]
+                pc = pc + 3
+            }
+            2 => {
+                regs[code[pc + 1] & 3] = regs[code[pc + 2] & 3]
+                pc = pc + 3
+            }
+            3 => {
+                regs[code[pc + 1] & 3] = regs[code[pc + 2] & 3] + regs[code[pc + 3] & 3]
+                pc = pc + 4
+            }
+            4 => {
+                regs[code[pc + 1] & 3] = regs[code[pc + 2] & 3] - regs[code[pc + 3] & 3]
+                pc = pc + 4
+            }
+            5 => {
+                regs[code[pc + 1] & 3] = regs[code[pc + 2] & 3] * code[pc + 3]
+                pc = pc + 4
+            }
+            6 => {
+                regs[code[pc + 1] & 3] = regs[code[pc + 2] & 3] + code[pc + 3]
+                pc = pc + 4
+            }
+            7 => {
+                regs[code[pc + 1] & 3] = regs[code[pc + 2] & 3] & code[pc + 3]
+                pc = pc + 4
+            }
+            8 => {
+                regs[code[pc + 1] & 3] = regs[code[pc + 2] & 3] >> 1
+                pc = pc + 3
+            }
+            9 => {
+                if regs[code[pc + 1] & 3] == 0 {
+                    pc = code[pc + 2]
+                } else {
+                    pc = pc + 3
+                }
+            }
+            10 => {
+                if regs[code[pc + 1] & 3] > regs[code[pc + 2] & 3] {
+                    pc = code[pc + 3]
+                } else {
+                    pc = pc + 4
+                }
+            }
+            11 => {
+                pc = code[pc + 1]
+            }
+            _ => {
+                return -1
+            }
+        }
+    }
+    return regs[0]
+}
+
+// Euclidean `gcd(r0, r1)` bytecode with backward jumps (`JMP 0`)
+const GCD_PROG: [int; 26] = [
+    9, 1, 22,
+    9, 0, 24,
+    10, 0, 1, 16,
+    4, 1, 1, 0,
+    11, 0,
+    4, 0, 0, 1,
+    11, 0,
+    0, 0,
+    0, 1
+]
+
+// Collatz stopping-time bytecode (`3n + 1` / `n >> 1` loop)
+const COLLATZ_PROG: [int; 35] = [
+    6, 2, 0, -1,
+    9, 2, 33,
+    6, 1, 1, 1,
+    7, 2, 0, 1,
+    9, 2, 28,
+    5, 0, 0, 3,
+    6, 0, 0, 1,
+    11, 0,
+    8, 0, 0,
+    11, 0,
+    0, 1
+]
+
+// Affine shader bytecode `(x * 4) + 9` with forward jump over dead opcode
+const SHADER_PROG: [int; 16] = [
+    5, 2, 0, 4,
+    11, 10,
+    6, 2, 2, 9999,
+    6, 3, 2, 9,
+    0, 3
+]
+
+// 2. Explicit 1st Futamura Projection: `target = mix(exec_reg_vm, &GCD_PROG)`
+comptime fn fast_gcd = @futamura_1(exec_reg_vm, &GCD_PROG)
+
+// 3. 2nd Futamura Projection: `compiler = mix(mix, exec_reg_vm)`
+comptime reg_vm_compiler = @futamura_2(exec_reg_vm)
+comptime fn fast_collatz = @futamura_compile(reg_vm_compiler, &COLLATZ_PROG)
+comptime fn fast_shader = @futamura_compile(reg_vm_compiler, &SHADER_PROG)
+
+// Streaming Bytecode Regex / Protocol Matcher VM (`(a|b)+c!`)
+fn exec_regex_vm(prog: &[int], text: str) -> int {
+    let mut pos = 0
+    let mut pc = 0
+    let n = len(text)
+    while pc >= 0 and pc < len(prog) {
+        let op = prog[pc]
+        match op {
+            0 => {
+                if pos == n {
+                    return 1
+                } else {
+                    return 0
+                }
+            }
+            1 => {
+                if str_byte_at(text, pos) == prog[pc + 1] {
+                    pos = pos + 1
+                    pc = prog[pc + 2]
+                } else {
+                    pc = prog[pc + 3]
+                }
+            }
+            _ => {
+                return 0
+            }
+        }
+    }
+    return 0
+}
+
+const REGEX_AB_PLUS_C_BANG: [int; 26] = [
+    1, 97, 8, 4,
+    1, 98, 8, 24,
+    1, 97, 8, 12,
+    1, 98, 8, 16,
+    1, 99, 20, 24,
+    1, 33, 25, 24,
+    2,
+    0
+]
+
+// 4. 3rd Futamura Projection: `cogen = mix(mix, mix)` -> Compiler Generator!
+comptime cogen = @futamura_3()
+comptime regex_compiler = @cogen_compiler(cogen, exec_regex_vm)
+comptime fn match_ab_plus_c = @cogen_compile(cogen, exec_regex_vm, &REGEX_AB_PLUS_C_BANG)
+
+// Compile-time BTA & Futamura introspection assertions (`0` runtime instructions!)
+@comptime_assert(@is_futamura_specialized(fast_gcd), "1st projection must mark fast_gcd specialized")
+@comptime_assert(@is_futamura_specialized(fast_collatz), "2nd projection must mark fast_collatz specialized")
+@comptime_assert(@is_futamura_specialized(fast_shader), "2nd projection must mark fast_shader specialized")
+@comptime_assert(@is_futamura_specialized(match_ab_plus_c), "3rd projection cogen must mark match_ab_plus_c specialized")
+@comptime_assert(@bta_state_vars(exec_reg_vm) >= 1, "BTA must discover polyvariant `pc` state variable")
+@comptime_assert(@futamura_opcodes(exec_reg_vm) >= 10, "2nd projection must extract dispatch opcodes")
+
+fn run_avx2_shader_pipeline(data: &[int]) -> int {
+    let mut acc = 0
+    for i in 0..len(data) {
+        acc = acc + fast_shader(data[i], 0)
+    }
+    return acc
+}
+
+fn main() -> int {
+    let rpn_res = eval_rpn(&RPN_QUAD, black_box(7), black_box(5))
+    let g = fast_gcd(black_box(1071), black_box(462))
+    let c = fast_collatz(black_box(27), 0)
+    let dyn_s1 = if black_box(1) == 1 { "abbaaabbc!" } else { "zz" }
+    let dyn_s3 = if black_box(1) == 1 { "c!" } else { "ac!" }
+    let m1 = match_ab_plus_c(dyn_s1)
+    let m2 = match_ab_plus_c("ac!")
+    let m3 = match_ab_plus_c(dyn_s3)
+    let m4 = match_ab_plus_c("abbc?")
+
+    let mut samples = [0; 64]
+    for i in 0..64 {
+        samples[i] = (i + 1) * 10
+    }
+    let mut shaded = [0; 64]
+    for i in 0..64 {
+        shaded[i] = fast_shader(samples[i], 0)
+    }
+    let simd_sum = run_avx2_shader_pipeline(&samples) + shaded[black_box(0)] - 49
+
+    println(rpn_res)
+    println(g)
+    println(c)
+    println(m1 * 1000 + m2 * 100 + m3 * 10 + m4)
+    println(simd_sum)
+    return 0
+}
