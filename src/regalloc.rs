@@ -97,8 +97,12 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
     scalar_intervals.sort_by_key(|iv| (iv.start, std::cmp::Reverse(iv.hotness_score)));
 
     let mut active: Vec<(LiveInterval, u8)> = Vec::new();
-    let mut free_regs: Vec<u8> = PHYS_REGS_X64.to_vec();
-    free_regs.reverse(); // pop `r12` first, then `r13`, `r14`, `r15`
+    let mut free_regs: Vec<u8> = if contains_par_reduce(&func.body) {
+        PHYS_REGS_X64.to_vec()
+    } else {
+        vec![12, 13, 14, 15, 3] // `r12`, `r13`, `r14`, `r15`, `rbx` (5 physical callee-saved registers!)
+    };
+    free_regs.reverse(); // pop `r12` first, then `r13`, `r14`, `r15`, `rbx`
 
     for iv in &scalar_intervals {
         // Expire old intervals (`active_iv.end < iv.start`)
@@ -185,6 +189,11 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
                 current_offset += 8;
                 plan.stack_offset_of_slot.insert(slot_idx, current_offset);
                 reusable_scalar_slots.push((current_offset, e_pos));
+                continue;
+            } else if slot_idx >= func.params.len()
+                && !matches!(loc.ty, Type::Str | Type::Array(_, _) | Type::Struct(_))
+            {
+                // Completely dead/forwarded scalar local: needs zero stack space!
                 continue;
             }
         }
@@ -422,14 +431,18 @@ fn scan_liveness_stmts(
                 body,
             } => {
                 let loop_start_pos = *pos;
-                scan_liveness_expr(start, weight, pos, intervals, has_calls);
-                scan_liveness_expr(end, weight, pos, intervals, has_calls);
                 let inner_w = weight.saturating_mul(16);
+                scan_liveness_expr(start, weight, pos, intervals, has_calls);
+                scan_liveness_expr(end, inner_w, pos, intervals, has_calls);
                 touch_slot(intervals, *iter_slot, *pos, inner_w);
                 scan_liveness_stmts(body, inner_w, pos, intervals, has_calls);
-                let loop_end_pos = *pos + 1;
+                *pos += 1;
+                let loop_end_pos = *pos;
+                // `*iter_slot` is incremented and compared at the bottom of every iteration!
+                touch_slot(intervals, *iter_slot, loop_end_pos, inner_w);
                 // Extend any variable live across the loop header so it stays live for the entire loop!
                 let mut live_in_loop = HashSet::new();
+                crate::ssa_opt::collect_read_slots_expr(end, &mut live_in_loop);
                 crate::ssa_opt::collect_read_slots_stmts(body, &mut live_in_loop);
                 live_in_loop.insert(*iter_slot);
                 for s in live_in_loop {
@@ -511,3 +524,75 @@ fn contains_tail_call(stmts: &[SirStmt]) -> bool {
         _ => false,
     })
 }
+
+fn expr_has_par_reduce(e: &SirExpr) -> bool {
+    match e {
+        SirExpr::ParReduce { .. } => true,
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a) => expr_has_par_reduce(a),
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => expr_has_par_reduce(lhs) || expr_has_par_reduce(rhs),
+        SirExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        }
+        | SirExpr::Fma {
+            a: cond,
+            b: then_val,
+            c: else_val,
+        } => {
+            expr_has_par_reduce(cond)
+                || expr_has_par_reduce(then_val)
+                || expr_has_par_reduce(else_val)
+        }
+        SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
+            args.iter().any(expr_has_par_reduce)
+        }
+        _ => false,
+    }
+}
+
+fn contains_par_reduce(stmts: &[SirStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        SirStmt::Let { init: e, .. }
+        | SirStmt::Assign { val: e, .. }
+        | SirStmt::Expr(e)
+        | SirStmt::Return(Some(e)) => expr_has_par_reduce(e),
+        SirStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            expr_has_par_reduce(cond)
+                || contains_par_reduce(then_body)
+                || contains_par_reduce(else_body)
+        }
+        SirStmt::While { cond, body } => expr_has_par_reduce(cond) || contains_par_reduce(body),
+        SirStmt::ForRange {
+            start, end, body, ..
+        } => expr_has_par_reduce(start) || expr_has_par_reduce(end) || contains_par_reduce(body),
+        SirStmt::Switch {
+            scrut,
+            cases,
+            default_body,
+        } => {
+            expr_has_par_reduce(scrut)
+                || cases.iter().any(|(_, b)| contains_par_reduce(b))
+                || contains_par_reduce(default_body)
+        }
+        _ => false,
+    })
+}
+

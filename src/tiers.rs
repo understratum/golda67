@@ -171,6 +171,10 @@ fn optimize_single_function_cached(
         crate::vectorizer::run_auto_vectorizer(&mut func, cpu, &mut rep);
     }
 
+    // 9. Post-EGraph Scalar Codegen Prep: stamp proven non-negative loop induction intervals
+    //    (surviving E-Graph/STOKE extraction) + reassociate `(acc + a) + b -> acc + (a + b)`!
+    crate::ssa_opt::finalize_scalar_codegen_prep(&mut func);
+
     if let Ok(mut guard) = INCREMENTAL_FUNC_CACHE.lock() {
         let map = guard.get_or_insert_with(HashMap::new);
         if map.len() < 2048 {
