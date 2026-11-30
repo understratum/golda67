@@ -92,24 +92,28 @@ impl Interval {
     }
 
     pub fn add(self, rhs: Self) -> Self {
-        let lo = self.lo.saturating_add(rhs.lo);
-        let hi = self.hi.saturating_add(rhs.hi);
-        Self::range(lo, hi)
+        match (self.lo.checked_add(rhs.lo), self.hi.checked_add(rhs.hi)) {
+            (Some(lo),Some(hi)) => Self::range(lo,hi),
+            _ => Self::range(i128::MIN,i128::MAX),
+        }
     }
 
     pub fn sub(self, rhs: Self) -> Self {
-        let lo = self.lo.saturating_sub(rhs.hi);
-        let hi = self.hi.saturating_sub(rhs.lo);
-        Self::range(lo, hi)
+        match (self.lo.checked_sub(rhs.hi), self.hi.checked_sub(rhs.lo)) {
+            (Some(lo),Some(hi)) => Self::range(lo,hi),
+            _ => Self::range(i128::MIN,i128::MAX),
+        }
     }
 
     pub fn mul(self, rhs: Self) -> Self {
         let products = [
-            self.lo.saturating_mul(rhs.lo),
-            self.lo.saturating_mul(rhs.hi),
-            self.hi.saturating_mul(rhs.lo),
-            self.hi.saturating_mul(rhs.hi),
+            self.lo.checked_mul(rhs.lo),
+            self.lo.checked_mul(rhs.hi),
+            self.hi.checked_mul(rhs.lo),
+            self.hi.checked_mul(rhs.hi),
         ];
+        let [Some(a),Some(b),Some(c),Some(d)] = products else { return Self::range(i128::MIN,i128::MAX); };
+        let products = [a,b,c,d];
         let lo = *products.iter().min().unwrap();
         let hi = *products.iter().max().unwrap();
         let mut r = Self::range(lo, hi);
@@ -119,43 +123,41 @@ impl Interval {
         r
     }
 
+    /// No host panic and no truncated bound when the abstract domain exceeds i128.
     pub fn div(self, rhs: Self) -> Self {
         if rhs.lo > 0 || rhs.hi < 0 {
-            let quotients = [
-                self.lo / rhs.lo,
-                self.lo / rhs.hi,
-                self.hi / rhs.lo,
-                self.hi / rhs.hi,
-            ];
-            let lo = *quotients.iter().min().unwrap();
-            let hi = *quotients.iter().max().unwrap();
-            Self::range(lo, hi)
+            let pairs = [(self.lo,rhs.lo),(self.lo,rhs.hi),(self.hi,rhs.lo),(self.hi,rhs.hi)];
+            let mut lo = i128::MAX;
+            let mut hi = i128::MIN;
+            for (a,b) in pairs {
+                let Some(q) = a.checked_div(b) else { return Self::range(i128::MIN,i128::MAX); };
+                lo = lo.min(q); hi = hi.max(q);
+            }
+            Self::range(lo,hi)
         } else {
-            let max_mag = self.lo.abs().max(self.hi.abs());
-            Self::range(-max_mag, max_mag)
+            let Some(a) = self.lo.checked_abs() else { return Self::range(i128::MIN,i128::MAX); };
+            let Some(b) = self.hi.checked_abs() else { return Self::range(i128::MIN,i128::MAX); };
+            let max_mag = a.max(b);
+            Self::range(-max_mag,max_mag)
         }
     }
 
     pub fn rem(self, rhs: Self) -> Self {
-        let max_div = rhs.lo.abs().max(rhs.hi.abs());
-        if max_div <= 1 {
-            return Self::exact(0);
-        }
+        let Some(a) = rhs.lo.checked_abs() else { return Self::range(i128::MIN,i128::MAX); };
+        let Some(b) = rhs.hi.checked_abs() else { return Self::range(i128::MIN,i128::MAX); };
+        let max_div = a.max(b);
+        if max_div <= 1 { return Self::exact(0); }
         let bound = max_div - 1;
-        if self.lo >= 0 {
-            Self::range(0, self.hi.min(bound))
-        } else if self.hi <= 0 {
-            Self::range(self.lo.max(-bound), 0)
-        } else {
-            Self::range(-bound, bound)
-        }
+        if self.lo >= 0 { Self::range(0,self.hi.min(bound)) }
+        else if self.hi <= 0 { Self::range(self.lo.max(-bound),0) }
+        else { Self::range(-bound,bound) }
     }
 
     pub fn bit_and(self, rhs: Self) -> Self {
         if let Some(mask) = rhs.as_const() {
             if mask >= 0 {
                 let hi = if self.lo >= 0 {
-                    (self.hi as i64).min(mask) as i128
+                    self.hi.min(mask as i128)
                 } else {
                     mask as i128
                 };
@@ -165,7 +167,7 @@ impl Interval {
         if let Some(mask) = self.as_const() {
             if mask >= 0 {
                 let hi = if rhs.lo >= 0 {
-                    (rhs.hi as i64).min(mask) as i128
+                    rhs.hi.min(mask as i128)
                 } else {
                     mask as i128
                 };

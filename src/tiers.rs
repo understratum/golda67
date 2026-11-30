@@ -7,39 +7,60 @@ use crate::cpu::CpuFeatures;
 /// Compilation Budget Tiers (`-O0`..`-O3`) + Incremental Function-Hash Cache +
 /// Deterministic Scoped-Thread Parallel Optimizer (`src/tiers.rs`, Item #28).
 ///
-/// Guarantee:
-/// - `-O0`: Instantaneous sub-100µs debug compilation (zero mid-end passes, direct lowering).
+/// Optimization policy (latency is measured, not guaranteed):
+/// - `-O0`: No mid-end passes; diagnostic codegen with mandatory validation.
 /// - `-O1`: Fast local superoptimization + SSA/GVN/DCE + Linear-Scan RegAlloc.
 /// - `-O2` (Default): Turchin Supercompiler + Whole-Program Inlining/TCO/ICF + SROA/Escape +
 ///   SCEV + Loop-Nest + Equality Saturation E-Graphs + Auto-Vectorizer + PGO/Switch.
-/// - `-O3`: Full 28-pillar pipeline adding STOKE Bitvector Synthesis, Multi-Versioning, and Alive2 TV!
+/// - `-O3`: Full 28-pillar pipeline adding STOKE Bitvector Synthesis, Multi-Versioning, and bounded scalar differential validation.
 
-static INCREMENTAL_FUNC_CACHE: Mutex<Option<HashMap<u64, (SirFunc, SuperoptReport)>>> =
-    Mutex::new(None);
+// Hashes select buckets only. Exact inputs remain authoritative, including
+// layouts and every CPU field. This cache contains candidates, not proof receipts.
+const CACHE_SCHEMA: u32 = 2;
+#[derive(Default)]
+struct FunctionCache {
+    buckets: HashMap<u64, Vec<CacheEntry>>,
+    entries: usize,
+}
+struct CacheEntry {
+    input: SirFunc,
+    structs: Vec<StructDef>,
+    tier: OptTier,
+    cpu: CpuFeatures,
+    output: SirFunc,
+    report: SuperoptReport,
+}
+impl FunctionCache {
+    fn lookup(&self, hash:u64, input:&SirFunc, structs:&[StructDef], tier:OptTier, cpu:&CpuFeatures)
+        -> Option<(SirFunc,SuperoptReport)> {
+        self.buckets.get(&hash)?.iter().find(|e|
+            e.tier==tier && e.cpu==*cpu && e.structs==structs && e.input==*input)
+            .map(|e|(e.output.clone(),e.report.clone()))
+    }
+    fn insert(&mut self, hash:u64, entry:CacheEntry) {
+        if self.entries>=2048 { return; }
+        self.buckets.entry(hash).or_default().push(entry);
+        self.entries+=1;
+    }
+}
+static INCREMENTAL_FUNC_CACHE: Mutex<Option<FunctionCache>> = Mutex::new(None);
 
-fn fnv1a_hash_func(func: &SirFunc, tier: OptTier, cpu: &CpuFeatures) -> u64 {
-    use std::hash::{Hash, Hasher};
-    struct Fnv1aHasher(u64);
-    impl Hasher for Fnv1aHasher {
-        #[inline]
-        fn finish(&self) -> u64 {
-            self.0
-        }
-        #[inline]
-        fn write(&mut self, bytes: &[u8]) {
-            let mut h = self.0;
-            for &b in bytes {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(0x0100_0000_01b3);
-            }
-            self.0 = h;
+fn fnv1a_hash_func(func:&SirFunc, structs:&[StructDef], tier:OptTier, cpu:&CpuFeatures)->u64 {
+    use std::hash::{Hash,Hasher};
+    struct Fnv(u64);
+    impl Hasher for Fnv {
+        fn finish(&self)->u64 { self.0 }
+        fn write(&mut self,bytes:&[u8]) {
+            for b in bytes { self.0^=u64::from(*b); self.0=self.0.wrapping_mul(0x0100_0000_01b3); }
         }
     }
-    let mut hasher = Fnv1aHasher(0xcbf2_9ce4_8422_2325);
-    tier.hash(&mut hasher);
-    cpu.profile_name.hash(&mut hasher);
-    func.hash(&mut hasher);
-    hasher.finish()
+    let mut h=Fnv(0xcbf2_9ce4_8422_2325);
+    CACHE_SCHEMA.hash(&mut h);
+    func.hash(&mut h);
+    structs.hash(&mut h);
+    tier.hash(&mut h);
+    cpu.hash(&mut h);
+    h.finish()
 }
 
 pub fn optimize_program_with_tier(
@@ -47,11 +68,12 @@ pub fn optimize_program_with_tier(
     tier: OptTier,
     cpu: &CpuFeatures,
     pgo_weights: Option<&HashMap<String, u64>>,
-) -> SuperoptReport {
+) -> Result<SuperoptReport, crate::diag::Diagnostic> {
+    crate::sir_verify::verify_program(prog)?;
     let mut total_report = std::mem::take(&mut prog.report);
     if tier == OptTier::O0 {
         prog.report = total_report.clone();
-        return total_report;
+        return Ok(total_report);
     }
 
     // Snapshot unoptimized SIR at `-O3` for Alive2-style Translation Validation!
@@ -73,6 +95,8 @@ pub fn optimize_program_with_tier(
         }
     }
 
+    crate::sir_verify::verify_program(prog)?;
+
     // Phase A.0 (`O2`/`O3`): Pre-Supercompile Straight-Line Array-SROA + Scalar Collapse.
     // Collapses loop-free Futamura-specialized stack/register VMs (`regs[0..K]`, `stack[0..K]`)
     // into pure 1-statement `Return(expr)` bodies BEFORE `supercompile` and `whole_prog` inline
@@ -86,6 +110,8 @@ pub fn optimize_program_with_tier(
             }
         }
     }
+
+    crate::sir_verify::verify_program(prog)?;
 
     // Phase A (`O2`/`O3`): Turchin Supercompilation (Driving, Futamura, Deforestation, KMP, Homeomorphic Whistle)
     if matches!(tier, OptTier::O2 | OptTier::O3) {
@@ -102,10 +128,14 @@ pub fn optimize_program_with_tier(
         prog.funcs = completed;
     }
 
+    crate::sir_verify::verify_program(prog)?;
+
     // Phase B (`O2`/`O3`): Whole-Program Call-Graph TCO + ICF + Cost-Guided Inlining + Dead Function Pruning
     if matches!(tier, OptTier::O2 | OptTier::O3) {
         crate::whole_prog::run_whole_program_opt(prog, &mut total_report);
     }
+
+    crate::sir_verify::verify_program(prog)?;
 
     // Phase C: Per-Function Optimization Pipeline (cached + deterministic parallel execution when >= 4 functions!)
     let structs = prog.structs.clone();
@@ -144,24 +174,32 @@ pub fn optimize_program_with_tier(
     }
     prog.funcs = new_funcs;
 
+    crate::sir_verify::verify_program(prog)?;
+
     // Phase D (`O2`/`O3`): PGO / Ball–Larus Branch Layout, Switch Lowering & Pettis–Hansen `.text` Ordering
     if matches!(tier, OptTier::O2 | OptTier::O3) {
         crate::pgo_branch::run_pgo_layout_and_switch_opt(prog, pgo_weights, &mut total_report);
     }
+
+    crate::sir_verify::verify_program(prog)?;
 
     // Phase E (`O3`): Multi-versioning analysis + Alive2-Style Translation Validation
     if tier == OptTier::O3 {
         let mv = crate::multiversion::find_multiversion_candidates(&prog.funcs, cpu);
         total_report.multiversioned_funcs += mv.len();
         if let Some(ref pre) = pre_opt_snapshot {
-            if let Ok(validated) = crate::trust::validate_translation_equivalence(pre, prog) {
-                total_report.alive2_validated_rewrites += validated;
+            match crate::trust::validate_translation_equivalence(pre, prog) {
+                Ok(validated) => total_report.alive2_validated_rewrites += validated,
+                Err(message) => return Err(crate::diag::Diagnostic::error(
+                    "E0904",message,crate::span::Span::new(0,0),"optimizer changed the scalar reference result")
+                    .with_fix("report the source and compile with -O0 until the optimizer bug is fixed")),
             }
         }
     }
 
+    crate::sir_verify::verify_program(prog)?;
     prog.report = total_report.clone();
-    total_report
+    Ok(total_report)
 }
 
 fn optimize_single_function_cached(
@@ -170,15 +208,17 @@ fn optimize_single_function_cached(
     tier: OptTier,
     cpu: &CpuFeatures,
 ) -> (SirFunc, SuperoptReport, bool) {
-    let key = fnv1a_hash_func(&func, tier, cpu);
+    let key = fnv1a_hash_func(&func, structs, tier, cpu);
     if let Ok(guard) = INCREMENTAL_FUNC_CACHE.lock() {
         if let Some(map) = guard.as_ref() {
-            if let Some((cached_f, cached_rep)) = map.get(&key) {
-                return (cached_f.clone(), cached_rep.clone(), true);
+            if let Some((cached_f,cached_rep)) = map.lookup(key,&func,structs,tier,cpu) {
+                return (cached_f,cached_rep,true);
             }
         }
     }
 
+    // Preserve the actual pre-transform input, never the optimized output as key.
+    let original=func.clone();
     let mut rep = SuperoptReport::default();
 
     // 1. Escape Analysis + SROA + Small `OwnedBuf` Stack Promotion (`O2`/`O3`)
@@ -234,10 +274,9 @@ fn optimize_single_function_cached(
     }
 
     if let Ok(mut guard) = INCREMENTAL_FUNC_CACHE.lock() {
-        let map = guard.get_or_insert_with(HashMap::new);
-        if map.len() < 2048 {
-            map.insert(key, (func.clone(), rep.clone()));
-        }
+        let map = guard.get_or_insert_with(FunctionCache::default);
+        map.insert(key,CacheEntry { input:original,structs:structs.to_vec(),tier,
+            cpu:cpu.clone(),output:func.clone(),report:rep.clone() });
     }
 
     (func, rep, false)
@@ -312,4 +351,47 @@ fn is_loop_free_straightline(stmts: &[crate::ast::SirStmt]) -> bool {
         } => is_loop_free_straightline(then_body) && is_loop_free_straightline(else_body),
         _ => false,
     })
+}
+
+#[cfg(test)]
+mod cache_regressions {
+    use super::*;
+    fn input()->SirFunc {
+        crate::compile_to_sir_with_tier("fn main() -> int { return 7 }",OptTier::O0).unwrap().funcs.remove(0)
+    }
+    fn entry(f:&SirFunc, structs:&[StructDef], cpu:&CpuFeatures)->CacheEntry {
+        CacheEntry { input:f.clone(),structs:structs.to_vec(),tier:OptTier::O2,
+            cpu:cpu.clone(),output:f.clone(),report:SuperoptReport::default() }
+    }
+    #[test]
+    fn collisions_never_substitute_another_input() {
+        let a=input(); let mut b=a.clone();
+        b.body=vec![crate::ast::SirStmt::Return(Some(crate::ast::SirExpr::Int(19)))];
+        let cpu=CpuFeatures::baseline(); let mut cache=FunctionCache::default();
+        // Force equal bucket hashes, independently of the production hasher.
+        cache.insert(7,entry(&a,&[],&cpu)); cache.insert(7,entry(&b,&[],&cpu));
+        assert_eq!(cache.lookup(7,&a,&[],OptTier::O2,&cpu).unwrap().0,a);
+        assert_eq!(cache.lookup(7,&b,&[],OptTier::O2,&cpu).unwrap().0,b);
+        b.name="other".into();
+        assert!(cache.lookup(7,&b,&[],OptTier::O2,&cpu).is_none());
+        assert!(cache.lookup(7,&a,&[],OptTier::O3,&cpu).is_none());
+    }
+    #[test]
+    fn layouts_and_cpu_bits_are_exact_dependencies() {
+        let f=input(); let cpu=CpuFeatures::baseline(); let mut cache=FunctionCache::default();
+        let layout=StructDef { name:"Pair".into(),fields:vec![("a".into(),crate::ast::Type::int())],span:crate::span::Span::new(0,0) };
+        cache.insert(1,entry(&f,&[layout.clone()],&cpu));
+        let mut changed=layout.clone(); changed.fields.push(("b".into(),crate::ast::Type::Bool));
+        assert!(cache.lookup(1,&f,&[changed],OptTier::O2,&cpu).is_none());
+        assert!(cache.lookup(1,&f,&[],OptTier::O2,&cpu).is_none());
+        macro_rules! check_bits { ($($field:ident),*)=> { $(
+            let mut other=cpu.clone(); other.$field=!other.$field;
+            assert_eq!(other.profile_name,cpu.profile_name);
+            assert!(cache.lookup(1,&f,&[layout.clone()],OptTier::O2,&other).is_none(),stringify!($field));
+            assert_ne!(fnv1a_hash_func(&f,&[layout.clone()],OptTier::O2,&cpu),fnv1a_hash_func(&f,&[layout.clone()],OptTier::O2,&other));
+        )* }; }
+        check_bits!(is_native,sse4_2,popcnt,lzcnt,bmi1,bmi2,avx2,fma,avx512f,
+            avx512vl,avx512dq,avx512bw,avx512_vpopcntdq,movbe,adx,erms);
+        assert!(cache.lookup(1,&f,&[layout],OptTier::O2,&cpu).is_some());
+    }
 }

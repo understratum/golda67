@@ -33,12 +33,12 @@ Written in 100% Safe Rust (`#![forbid(unsafe_code)]`) | Native Linux ELF64 (x86_
   golda build [-O0..-O3] [-native] [-g|--symbols] <file.gld> [-o <out>] [--target <triple>] [--cpu <profile>] [--pgo <file>]
   golda futamura [-native] <file.gld>         Show BTA division, 1st/2nd/3rd Futamura projections & zero-dispatch CFG disasm
   golda disasm [-O0..-O3] [-native] [--fn <name>] <file.gld>  Disassemble native `x86_64` machine code with symbol spans
-  golda check [-O0..-O3] [-native] <file.gld> Verify LL(1) syntax, contracts, MMIO/DMA/IRQ proofs & Alive2 equivalence
+  golda check [-O0..-O3] [-native] <file.gld> Verify LL(1) syntax, contracts, MMIO/DMA/IRQ proofs & bounded scalar differential checks
   golda inspect [-O0..-O3] [-native] <file.gld> Show 30-pillar optimizer, Futamura, E-graph, STOKE, SCEV & ISA report
   golda std [namespace | types | @intrinsics] Browse Golda's 67 `std` namespaces, 63 types & 180 `@...` intrinsics
   golda mca [-native] <file.gld>              Run `uops.info` mini-`llvm-mca` port-pressure & loop throughput simulator
   golda prove                                 Run exhaustive formal `u8` proofs (Granlund–Montgomery, Gauss, XOR, BMI)
-  golda fuzz [N]                              Run grammar-based differential fuzzer + Alive2 validator (-O0 vs -O3)
+  golda fuzz [N]                              Run deterministic differential fuzzer (-O0 vs -O3)
   golda verify-ll1                            Run formal LL(1) grammar conflict proof (FIRST/FOLLOW table)
   golda cpu                                   Inspect host CPU model & `-native` hardware ISA features
   golda version                               Display compiler version, grammar class & multi-target support
@@ -494,7 +494,7 @@ fn main() {
         }
         "fuzz" => {
             println!(
-                "\x1b[1;36m=== Golda Differential Fuzzer + Alive2 Translation Validator ({} programs) ===\x1b[0m",
+                "\x1b[1;36m=== Golda Deterministic Differential Fuzzer ({} programs) ===\x1b[0m",
                 opts.fuzz_count
             );
             match run_differential_fuzzer(opts.fuzz_count) {
@@ -599,19 +599,23 @@ fn main() {
                 }
             };
             let mut prog = unopt.clone();
-            let _ = golda::tiers::optimize_program_with_tier(
+            if let Err(diag) = golda::tiers::optimize_program_with_tier(
                 &mut prog,
                 opts.tier,
                 &opts.cpu,
                 opts.pgo_weights.as_ref(),
-            );
-            if let Err(ve) = validate_translation_equivalence(&unopt, &prog) {
-                eprintln!("Alive2 translation validation error: {ve}");
+            ) {
+                eprint!("{}",diag.render(&sf,true));
                 process::exit(1);
             }
+            let validated = match validate_translation_equivalence(&unopt, &prog) {
+                Ok(n)=>n,
+                Err(ve)=> { eprintln!("bounded translation validation error: {ve}"); process::exit(1); }
+            };
+            println!("bounded scalar translation checks: {validated} (0 = inconclusive/unsupported; not a formal proof)");
             let us = t0.elapsed().as_micros();
             println!(
-                "\x1b[32;1m✓ OK\x1b[0m `{}` verified LL(1) ({} conflicts) + Alive2-validated in \x1b[1m{} µs\x1b[0m ({} fn(s), {} bounds proof(s), {:?}, CPU `{}`)",
+                "\x1b[32;1m✓ OK\x1b[0m `{}` verified LL(1) ({} conflicts) + SIR-checked in \x1b[1m{} µs\x1b[0m ({} fn(s), {} bounds proof(s), {:?}, CPU `{}`)",
                 path.display(),
                 ll1.conflicts.len(),
                 us,

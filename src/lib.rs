@@ -25,6 +25,10 @@ pub mod pgo_branch;
 pub mod regalloc;
 pub mod scev;
 pub mod span;
+pub mod sir_verify;
+pub mod verified;
+pub mod checked_arena;
+pub mod reference_eval;
 pub mod sroa_escape;
 pub mod ssa_opt;
 pub mod std_catalog;
@@ -97,14 +101,15 @@ pub fn compile_source_with_symbols(
     let t0 = Instant::now();
     let mut program =
         SinglePassCompiler::with_cpu_and_tier(src, target, cpu.clone(), tier).compile_unoptimized()?;
-    let _ = tiers::optimize_program_with_tier(&mut program, tier, &cpu, pgo_weights);
+    let _ = tiers::optimize_program_with_tier(&mut program, tier, &cpu, pgo_weights)?;
+    let verified=verified::VerifiedProgram::new(&program)?.for_target(target)?;
 
     let bytes = match target {
         TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64 => {
-            CodegenX86_64::emit_binary_with_options(&program, target, &cpu, emit_symbols)
+            CodegenX86_64::emit_verified(&verified, &cpu, emit_symbols, tier == OptTier::O0)?
         }
-        TargetOs::LinuxAarch64 => codegen_aarch64::emit_linux_aarch64_elf(&program),
-        TargetOs::LinuxRiscv64 => codegen_riscv64::emit_linux_riscv64_elf(&program),
+        TargetOs::LinuxAarch64 => codegen_aarch64::emit_verified(&verified)?,
+        TargetOs::LinuxRiscv64 => codegen_riscv64::emit_verified(&verified)?,
     };
     let compile_duration = t0.elapsed();
     Ok(BuildArtifact {
@@ -129,7 +134,9 @@ pub fn disassemble_source(
         tier,
     )
     .compile_unoptimized()?;
-    let _ = tiers::optimize_program_with_tier(&mut program, tier, &cpu, None);
+    sir_verify::verify_program(&program)?;
+    let _ = tiers::optimize_program_with_tier(&mut program, tier, &cpu, None)?;
+    sir_verify::verify_program(&program)?;
     Ok(CodegenX86_64::disassemble_program(&program, &cpu, filter_fn))
 }
 
@@ -144,7 +151,9 @@ pub fn compile_to_sir_with_tier(src: &str, tier: OptTier) -> Result<CompiledProg
     )
     .compile_unoptimized()
     .map_err(|d| d.render(&sf, false))?;
-    let _ = tiers::optimize_program_with_tier(&mut prog, tier, &CpuFeatures::baseline(), None);
+    sir_verify::verify_program(&prog).map_err(|d| d.render(&sf,false))?;
+    let _ = tiers::optimize_program_with_tier(&mut prog, tier, &CpuFeatures::baseline(), None).map_err(|d| d.render(&sf,false))?;
+    sir_verify::verify_program(&prog).map_err(|d| d.render(&sf,false))?;
     Ok(prog)
 }
 
@@ -158,7 +167,9 @@ pub fn compile_to_sir_with_tier_and_report(
         SinglePassCompiler::with_cpu_and_tier(src, TargetOs::LinuxX86_64, cpu.clone(), tier)
             .compile_unoptimized()
             .map_err(|d| d.render(&sf, false))?;
-    let rep = tiers::optimize_program_with_tier(&mut prog, tier, cpu, None);
+    sir_verify::verify_program(&prog).map_err(|d| d.render(&sf,false))?;
+    let rep = tiers::optimize_program_with_tier(&mut prog, tier, cpu, None).map_err(|d| d.render(&sf,false))?;
+    sir_verify::verify_program(&prog).map_err(|d| d.render(&sf,false))?;
     Ok((prog, rep))
 }
 
@@ -334,13 +345,14 @@ pub fn compile_tests_source(
     let mut program = SinglePassCompiler::with_cpu_and_tier(src, target, cpu.clone(), tier)
         .with_test_mode(filter.map(|s| s.to_string()))
         .compile_unoptimized()?;
-    let _ = tiers::optimize_program_with_tier(&mut program, tier, &cpu, None);
+    let _ = tiers::optimize_program_with_tier(&mut program, tier, &cpu, None)?;
+    let verified=verified::VerifiedProgram::new(&program)?.for_target(target)?;
     let bytes = match target {
         TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64 => {
-            CodegenX86_64::emit_binary_with_options(&program, target, &cpu, false)
+            CodegenX86_64::emit_verified(&verified, &cpu, false, tier == OptTier::O0)?
         }
-        TargetOs::LinuxAarch64 => codegen_aarch64::emit_linux_aarch64_elf(&program),
-        TargetOs::LinuxRiscv64 => codegen_riscv64::emit_linux_riscv64_elf(&program),
+        TargetOs::LinuxAarch64 => codegen_aarch64::emit_verified(&verified)?,
+        TargetOs::LinuxRiscv64 => codegen_riscv64::emit_verified(&verified)?,
     };
     let compile_duration = t0.elapsed();
     Ok(BuildArtifact {

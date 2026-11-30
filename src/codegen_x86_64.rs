@@ -52,6 +52,7 @@ struct LoopLabels {
 }
 
 pub struct CodegenX86_64 {
+    diagnostic: bool,
     target: TargetOs,
     cpu: CpuFeatures,
     code: Vec<u8>,
@@ -85,7 +86,7 @@ pub struct CodegenX86_64 {
 }
 
 impl CodegenX86_64 {
-    pub fn emit_binary(prog: &CompiledProgram, target: TargetOs) -> Vec<u8> {
+    pub fn emit_binary(prog: &CompiledProgram, target: TargetOs) -> Result<Vec<u8>,crate::diag::Diagnostic> {
         Self::emit_binary_with_cpu(prog, target, &CpuFeatures::baseline())
     }
 
@@ -93,7 +94,7 @@ impl CodegenX86_64 {
         prog: &CompiledProgram,
         target: TargetOs,
         cpu: &CpuFeatures,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>,crate::diag::Diagnostic> {
         Self::emit_binary_with_options(prog, target, cpu, false)
     }
 
@@ -102,11 +103,28 @@ impl CodegenX86_64 {
         target: TargetOs,
         cpu: &CpuFeatures,
         emit_symbols: bool,
-    ) -> Vec<u8> {
-        let (mut cg, entry_offset, symbols) = Self::compile_code_and_symbols(prog, target, cpu);
+    ) -> Result<Vec<u8>,crate::diag::Diagnostic> {
+        Self::emit_binary_with_mode(prog,target,cpu,emit_symbols,false)
+    }
+
+    /// Diagnostic lowering: dedicated stack slots; no register allocation,
+    /// coloring, red zone, shrink wrapping or scalar arithmetic peepholes.
+    pub fn emit_binary_with_mode(prog:&CompiledProgram,target:TargetOs,cpu:&CpuFeatures,emit_symbols:bool,diagnostic:bool)->Result<Vec<u8>,crate::diag::Diagnostic> {
+        let verified=crate::verified::VerifiedProgram::new(prog)?.for_target(target)?;
+        Self::emit_verified(&verified,cpu,emit_symbols,diagnostic)
+    }
+
+    pub fn emit_verified(verified:&crate::verified::TargetVerifiedProgram<'_>,cpu:&CpuFeatures,emit_symbols:bool,diagnostic:bool)->Result<Vec<u8>,crate::diag::Diagnostic> {
+        let prog=verified.program();
+        let target=verified.target();
+        if !matches!(target,TargetOs::LinuxX86_64|TargetOs::WindowsX86_64) {
+            return Err(crate::diag::Diagnostic::error("E0902","x86 emitter called for non-x86 target",crate::span::Span::new(0,0),"wrong backend")
+                .with_fix("select the emitter corresponding to the target architecture"));
+        }
+        let (mut cg, entry_offset, symbols) = Self::compile_code_with_mode(prog,target,cpu,diagnostic);
 
         // Finalize relocations & wrap into standalone ELF64 or PE32+ executable!
-        match target {
+        Ok(match target {
             TargetOs::LinuxX86_64 | TargetOs::LinuxAarch64 | TargetOs::LinuxRiscv64 => {
                 let layout = compute_elf_layout(cg.code.len());
                 cg.apply_relocs_elf(&layout);
@@ -127,7 +145,7 @@ impl CodegenX86_64 {
                 cg.apply_relocs_pe(&layout);
                 emit_pe64(&cg.code, entry_offset, &cg.rodata, BSS_TOTAL_SIZE)
             }
-        }
+        })
     }
 
     /// Compiles `prog` and returns a symbol-annotated `x86_64` disassembly (`golda disasm`).
@@ -187,6 +205,10 @@ impl CodegenX86_64 {
         target: TargetOs,
         cpu: &CpuFeatures,
     ) -> (Self, usize, Vec<(String, usize, usize)>) {
+        Self::compile_code_with_mode(prog,target,cpu,false)
+    }
+
+    fn compile_code_with_mode(prog:&CompiledProgram,target:TargetOs,cpu:&CpuFeatures,diagnostic:bool)->(Self,usize,Vec<(String,usize,usize)>) {
         let fat_ret_funcs: std::collections::HashSet<String> = prog
             .funcs
             .iter()
@@ -195,6 +217,7 @@ impl CodegenX86_64 {
             .collect();
 
         let mut cg = Self {
+            diagnostic,
             target,
             cpu: cpu.clone(),
             code: Vec::with_capacity(8192),
@@ -789,7 +812,16 @@ impl CodegenX86_64 {
 
     fn emit_function(&mut self, func: &SirFunc, name_to_idx: &HashMap<&str, usize>) {
         // Pillars #2 & #16: Poletto–Sarkar 7-GPR + 8-XMM Linear-Scan RegAlloc + Stack-Slot Coloring!
-        let plan = crate::regalloc::allocate_registers_and_frame(func, self.target);
+        let plan = if self.diagnostic {
+            let mut p = crate::regalloc::RegAllocPlan::default();
+            let mut off = 0i32;
+            for (i,l) in func.locals.iter().enumerate() {
+                // verify_program checked the representable frame bound first.
+                off += (l.qword_count.max(1) * 8) as i32;
+                p.stack_offset_of_slot.insert(i,off);
+            }
+            p
+        } else { crate::regalloc::allocate_registers_and_frame(func, self.target) };
         let map_phys = |r: u8| -> HwReg {
             match r {
                 3 => HwReg::Rbx,
@@ -876,7 +908,7 @@ impl CodegenX86_64 {
             .slot_hw_reg
             .iter()
             .any(|r| matches!(r, Some(HwReg::Rsi | HwReg::Rdi)));
-        self.pin_param0_str_rdi_rsi = if matches!(
+        self.pin_param0_str_rdi_rsi = if !self.diagnostic && matches!(
             self.target,
             TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64
         ) && func.name != "main"
@@ -5013,6 +5045,16 @@ impl CodegenX86_64 {
             return;
         }
 
+        if self.diagnostic {
+            self.emit_expr(lhs,func,name_to_idx);
+            self.code.push(0x50);
+            self.emit_expr(rhs,func,name_to_idx);
+            self.emit(&[0x48,0x89,0xC1]);
+            self.code.push(0x58);
+            self.emit_scalar_op_rcx(op);
+            return;
+        }
+
         // Granlund-Montgomery Magic Multiplier for division/modulo by positive constant `d >= 2`!
         if matches!(op, BinOp::Div | BinOp::Rem) {
             if let SirExpr::Int(d) = rhs {
@@ -5434,6 +5476,10 @@ impl CodegenX86_64 {
             self.code.push(0x58); // pop rax (lhs)
         }
 
+        self.emit_scalar_op_rcx(op);
+    }
+
+    fn emit_scalar_op_rcx(&mut self,op:BinOp) {
         match op {
             BinOp::Add => self.emit(&[0x48, 0x01, 0xC8]),    // add rax, rcx
             BinOp::Sub => self.emit(&[0x48, 0x29, 0xC8]),    // sub rax, rcx
@@ -5443,21 +5489,6 @@ impl CodegenX86_64 {
             }
             BinOp::SafeDiv => {
                 // Total safe division `a /? b`: returns 0 if `b == 0` or `(a == MIN_I64 && b == -1)`!
-                self.emit(&[0x48, 0x85, 0xC9]); // test rcx, rcx
-                self.emit(&[0x75, 0x04]); // jnz +4
-                self.emit(&[0x31, 0xC0]); // xor eax, eax
-                self.emit(&[0xEB, 0x16]); // jmp done (+22)
-                // Check rcx == -1 && rax == MIN_I64
-                self.emit(&[0x48, 0x83, 0xF9, 0xFF]); // cmp rcx, -1
-                self.emit(&[0x75, 0x0B]); // jne do_div (+11)
-                self.emit(&[0x48, 0xBA]); // movabs rdx, MIN_I64
-                self.emit(&i64::MIN.to_le_bytes());
-                self.emit(&[0x48, 0x39, 0xD0]); // cmp rax, rdx
-                self.emit(&[0x74, 0x05]); // je zero_out (+5) -> wait let's jump cleanly!
-                // Wait: let's use exact patched jumps so byte offsets are 100% foolproof!
-                // Rewind those 24 bytes and emit with `patch_rel32`!
-                let cur = self.code.len();
-                self.code.truncate(cur - 28);
                 self.emit(&[0x48, 0x85, 0xC9, 0x0F, 0x84]); // test rcx, rcx; jz ret_zero
                 let jz_zero = self.code.len();
                 self.emit(&[0, 0, 0, 0]);

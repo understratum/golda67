@@ -20,16 +20,27 @@ const EM_RISCV: u16 = 243;
 const EF_RISCV_FLOAT_ABI_DOUBLE: u32 = 0x0004;
 const BASE_VADDR_RV64: u64 = 0x0001_0000;
 
-pub fn emit_linux_riscv64_elf(prog: &CompiledProgram) -> Vec<u8> {
+pub fn emit_linux_riscv64_elf(prog: &CompiledProgram) -> Result<Vec<u8>, crate::diag::Diagnostic> {
+    let verified=crate::verified::VerifiedProgram::new(prog)?.for_target(crate::ast::TargetOs::LinuxRiscv64)?;
+    emit_verified(&verified)
+}
+
+pub fn emit_verified(verified:&crate::verified::TargetVerifiedProgram<'_>)->Result<Vec<u8>,crate::diag::Diagnostic> {
+    verified.require(crate::ast::TargetOs::LinuxRiscv64)?;
+    let prog=verified.program();
     let mut cg = Riscv64Emitter::new(prog);
     cg.emit_program();
-    build_elf64_for_machine(
+    if let Some(message)=cg.failure {
+        return Err(crate::diag::Diagnostic::error("E0902",message,crate::span::Span::new(0,0),"backend encoding range exceeded")
+            .with_fix("split the function/program or use the x86_64 backend"));
+    }
+    Ok(build_elf64_for_machine(
         &cg.code,
         &cg.rodata,
         BASE_VADDR_RV64,
         EM_RISCV,
         EF_RISCV_FLOAT_ABI_DOUBLE,
-    )
+    ))
 }
 
 struct CallFixupRv {
@@ -39,6 +50,7 @@ struct CallFixupRv {
 
 struct Riscv64Emitter<'a> {
     prog: &'a CompiledProgram,
+    failure: Option<String>,
     code: Vec<u8>,
     rodata: Vec<u8>,
     func_addrs: HashMap<String, usize>,
@@ -58,6 +70,7 @@ impl<'a> Riscv64Emitter<'a> {
         }
         Self {
             prog,
+            failure: None,
             code: Vec::with_capacity(4096),
             rodata,
             func_addrs: HashMap::new(),
@@ -206,10 +219,14 @@ impl<'a> Riscv64Emitter<'a> {
 
         for fix in &self.call_fixups {
             if let Some(&dst) = self.func_addrs.get(&fix.target) {
-                let rel = (dst as i32) - (fix.instr_off as i32);
+                let wide_rel=dst as i128-fix.instr_off as i128;
+                if !(-1_048_576..=1_048_574).contains(&wide_rel) {
+                    self.failure=Some("RV64 call displacement exceeds signed 21-bit range".into());
+                }
+                let rel = wide_rel as i32;
                 let jal = Self::enc_j(rel, 1, 0b1101111);
                 self.code[fix.instr_off..fix.instr_off + 4].copy_from_slice(&jal.to_le_bytes());
-            }
+            } else { self.failure=Some(format!("unresolved RV64 symbol `{}`",fix.target)); }
         }
     }
 
@@ -346,14 +363,18 @@ impl<'a> Riscv64Emitter<'a> {
                     self.emit32(Self::enc_j(0, 0, 0b1101111));
                 }
                 let else_pos = self.code.len();
-                let beq = Self::enc_b((else_pos as i32) - (beq_off as i32), 0, 10, 0b000, 0b1100011);
+                let rel=else_pos as i128-beq_off as i128;
+                if !(-4096..=4094).contains(&rel) { self.failure=Some("RV64 conditional branch exceeds signed 13-bit range".into()); }
+                let beq = Self::enc_b(rel as i32, 0, 10, 0b000, 0b1100011);
                 self.code[beq_off..beq_off + 4].copy_from_slice(&beq.to_le_bytes());
                 for s in else_body {
                     self.emit_stmt(s, tail_hdr);
                 }
                 if !else_body.is_empty() {
                     let end_pos = self.code.len();
-                    let j = Self::enc_j((end_pos as i32) - (j_end as i32), 0, 0b1101111);
+                    let rel=end_pos as i128-j_end as i128;
+                    if !(-1_048_576..=1_048_574).contains(&rel) { self.failure=Some("RV64 jump exceeds signed 21-bit range".into()); }
+                    let j = Self::enc_j(rel as i32, 0, 0b1101111);
                     self.code[j_end..j_end + 4].copy_from_slice(&j.to_le_bytes());
                 }
             }
@@ -438,7 +459,7 @@ impl<'a> Riscv64Emitter<'a> {
                     self.code[p_off..p_off + 4].copy_from_slice(&insn.to_le_bytes());
                 }
             }
-            _ => {}
+            _ => unreachable!("unsupported statement passed capability verifier")
         }
     }
 
@@ -572,7 +593,7 @@ impl<'a> Riscv64Emitter<'a> {
                 };
                 self.emit32(Self::enc_r(0b0000001, 11, 10, funct3, 10, 0b0110011));
             }
-            _ => self.emit_li(10, 0),
+            _ => unreachable!("unsupported RV64 expression passed capability verifier"),
         }
     }
 }

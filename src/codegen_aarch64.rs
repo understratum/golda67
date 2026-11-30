@@ -19,10 +19,21 @@ use crate::stdlib::StdFn;
 const EM_AARCH64: u16 = 183;
 const BASE_VADDR_A64: u64 = 0x0040_0000;
 
-pub fn emit_linux_aarch64_elf(prog: &CompiledProgram) -> Vec<u8> {
+pub fn emit_linux_aarch64_elf(prog: &CompiledProgram) -> Result<Vec<u8>, crate::diag::Diagnostic> {
+    let verified=crate::verified::VerifiedProgram::new(prog)?.for_target(crate::ast::TargetOs::LinuxAarch64)?;
+    emit_verified(&verified)
+}
+
+pub fn emit_verified(verified:&crate::verified::TargetVerifiedProgram<'_>)->Result<Vec<u8>,crate::diag::Diagnostic> {
+    verified.require(crate::ast::TargetOs::LinuxAarch64)?;
+    let prog=verified.program();
     let mut cg = Aarch64Emitter::new(prog);
     cg.emit_program();
-    build_elf64_for_machine(&cg.code, &cg.rodata, BASE_VADDR_A64, EM_AARCH64, 0)
+    if let Some(message)=cg.failure {
+        return Err(crate::diag::Diagnostic::error("E0902",message,crate::span::Span::new(0,0),"backend encoding range exceeded")
+            .with_fix("split the function/program or use the x86_64 backend"));
+    }
+    Ok(build_elf64_for_machine(&cg.code, &cg.rodata, BASE_VADDR_A64, EM_AARCH64, 0))
 }
 
 struct CallFixupA64 {
@@ -32,6 +43,7 @@ struct CallFixupA64 {
 
 struct Aarch64Emitter<'a> {
     prog: &'a CompiledProgram,
+    failure: Option<String>,
     code: Vec<u8>,
     rodata: Vec<u8>,
     str_offsets: Vec<(usize, usize)>,
@@ -55,6 +67,7 @@ impl<'a> Aarch64Emitter<'a> {
         }
         Self {
             prog,
+            failure: None,
             code: Vec::with_capacity(4096),
             rodata,
             str_offsets,
@@ -146,11 +159,14 @@ impl<'a> Aarch64Emitter<'a> {
         for fix in &self.call_fixups {
             if let Some(&target_off) = self.func_addrs.get(&fix.target) {
                 let rel_words = ((target_off as isize) - (fix.instr_byte_offset as isize)) / 4;
+                if !(-(1isize<<25)..(1isize<<25)).contains(&rel_words) {
+                    self.failure=Some("AArch64 call displacement exceeds signed 26-bit word range".into());
+                }
                 let imm26 = (rel_words as i32 as u32) & 0x03FF_FFFF;
                 let bl = 0x9400_0000 | imm26;
                 self.code[fix.instr_byte_offset..fix.instr_byte_offset + 4]
                     .copy_from_slice(&bl.to_le_bytes());
-            }
+            } else { self.failure=Some(format!("unresolved AArch64 symbol `{}`",fix.target)); }
         }
     }
 
@@ -459,6 +475,9 @@ impl<'a> Aarch64Emitter<'a> {
                 }
                 let else_target = self.code.len();
                 let rel_else = ((else_target as isize) - (cbz_off as isize)) / 4;
+                if !(-(1isize<<18)..(1isize<<18)).contains(&rel_else) {
+                    self.failure=Some("AArch64 conditional branch displacement exceeds signed 19-bit word range".into());
+                }
                 let cbz = 0xB400_0000 | (((rel_else as i32 as u32) & 0x7FFFF) << 5);
                 self.code[cbz_off..cbz_off + 4].copy_from_slice(&cbz.to_le_bytes());
                 for s in else_body {
@@ -467,6 +486,9 @@ impl<'a> Aarch64Emitter<'a> {
                 if !else_body.is_empty() {
                     let end_target = self.code.len();
                     let rel_end = ((end_target as isize) - (b_end_off as isize)) / 4;
+                    if !(-(1isize<<25)..(1isize<<25)).contains(&rel_end) {
+                        self.failure=Some("AArch64 branch displacement exceeds signed 26-bit word range".into());
+                    }
                     let b_insn = 0x1400_0000 | ((rel_end as i32 as u32) & 0x03FF_FFFF);
                     self.code[b_end_off..b_end_off + 4].copy_from_slice(&b_insn.to_le_bytes());
                 }
@@ -583,7 +605,7 @@ impl<'a> Aarch64Emitter<'a> {
                     self.code[p_off..p_off + 4].copy_from_slice(&insn.to_le_bytes());
                 }
             }
-            _ => {}
+            _ => unreachable!("unsupported statement passed capability verifier")
         }
     }
 
@@ -792,9 +814,9 @@ impl<'a> Aarch64Emitter<'a> {
                         self.emit32(0x9B40_7C20); // `SMULH X0, X1, X0`
                     }
                 }
-                _ => self.emit_mov64_imm(0, 0),
+                _ => unreachable!("unsupported AArch64 expression passed capability verifier"),
             },
-            _ => self.emit_mov64_imm(0, 0),
+            _ => unreachable!("unsupported AArch64 expression passed capability verifier"),
         }
     }
 }
