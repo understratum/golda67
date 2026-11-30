@@ -61,6 +61,18 @@ pub fn optimize_program_with_tier(
         None
     };
 
+    // Phase A.-1 (`O2`/`O3`): Zero-Annotation Automatic Futamura Projection for internal-const
+    // `while`-loop VMs/DFAs (`fn exec_vm(a, b)` referencing `CONST_PROG` with zero annotations!).
+    if matches!(tier, OptTier::O2 | OptTier::O3) {
+        for f in &mut prog.funcs {
+            crate::futamura::try_auto_specialize_internal_const_vm(
+                f,
+                &mut prog.strings,
+                &mut total_report,
+            );
+        }
+    }
+
     // Phase A.0 (`O2`/`O3`): Pre-Supercompile Straight-Line Array-SROA + Scalar Collapse.
     // Collapses loop-free Futamura-specialized stack/register VMs (`regs[0..K]`, `stack[0..K]`)
     // into pure 1-statement `Return(expr)` bodies BEFORE `supercompile` and `whole_prog` inline

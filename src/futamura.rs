@@ -3349,3 +3349,88 @@ fn stmt_mentions_slot(st: &SirStmt, target: usize) -> bool {
     collect_mutated_slots_in_stmt(st, &mut m);
     m.contains(&target)
 }
+
+pub fn stmts_contain_while(stmts: &[SirStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        SirStmt::While { .. } => true,
+        SirStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => stmts_contain_while(then_body) || stmts_contain_while(else_body),
+        SirStmt::ForRange { body, .. } => stmts_contain_while(body),
+        SirStmt::Switch {
+            cases,
+            default_body,
+            ..
+        } => {
+            cases.iter().any(|(_, b)| stmts_contain_while(b)) || stmts_contain_while(default_body)
+        }
+        _ => false,
+    })
+}
+
+fn stmts_have_const_int_array_lit(stmts: &[SirStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        SirStmt::Let {
+            init: SirExpr::ArrayLit { elems, .. },
+            ..
+        } => elems.len() >= 4 && elems.iter().all(|e| matches!(e, SirExpr::Int(_))),
+        SirStmt::Let {
+            init:
+                SirExpr::StdCall {
+                    func: StdFn::SliceFromArray,
+                    args,
+                },
+            ..
+        } => matches!(
+            args.first(),
+            Some(SirExpr::ArrayLit { elems, .. })
+                if elems.len() >= 4 && elems.iter().all(|e| matches!(e, SirExpr::Int(_)))
+        ),
+        SirStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => stmts_have_const_int_array_lit(then_body) || stmts_have_const_int_array_lit(else_body),
+        _ => false,
+    })
+}
+
+/// Zero-Annotation Automatic Futamura Projection for functions that embed a static `const`
+/// bytecode/DFA array directly inside their body (`fn exec_vm(a: int, b: int)` with `CONST_PROG`
+/// or `let code = &CONST_PROG`), requiring zero `comptime` or `@futamura_*` annotations!
+pub fn try_auto_specialize_internal_const_vm(
+    func: &mut SirFunc,
+    strings: &mut Vec<String>,
+    report: &mut SuperoptReport,
+) -> bool {
+    if func.name == "main"
+        || !stmts_contain_while(&func.body)
+        || func.body.iter().any(|s| matches!(s, SirStmt::CfgGraph { .. }))
+        || !stmts_have_const_int_array_lit(&func.body)
+    {
+        return false;
+    }
+    let mask = vec![false; func.params.len()];
+    let bta = compute_bta_division(func, &mask);
+    if bta.state_slots.is_empty() || bta.opcode_slots.is_empty() {
+        return false;
+    }
+    let mut tmp_rep = SuperoptReport::default();
+    let mut cogen = CogenEngine::new();
+    let compiler = cogen.generate_compiler(func, &mask, &mut tmp_rep);
+    let spec = compiler.compile_program(func.name.clone(), &[], strings, &mut tmp_rep);
+    if stmts_contain_while(&spec.body) {
+        return false;
+    }
+    *func = spec;
+    report.futamura_1st_specializations += 1;
+    report.futamura_2nd_compilers += tmp_rep.futamura_2nd_compilers;
+    report.futamura_3rd_cogens += tmp_rep.futamura_3rd_cogens;
+    report.futamura_direct_cfg_states += tmp_rep.futamura_direct_cfg_states;
+    report.supercomp_futamura_projections += 1;
+    report.notes.extend(tmp_rep.notes);
+    true
+}
+

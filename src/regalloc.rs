@@ -128,8 +128,14 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
         && !has_fat_or_agg_param
         && func.params.len() <= 2
         && !stmts_clobber_rsi_rdi(&func.body);
-    let allow_leaf_r8_r9 =
-        plan.is_pure_leaf && total_param_qwords <= 2 && !stmts_clobber_r8_r9(&func.body);
+    let max_r8_r9_qwords = if matches!(target, TargetOs::LinuxX86_64) {
+        4
+    } else {
+        2
+    };
+    let allow_leaf_r8_r9 = plan.is_pure_leaf
+        && total_param_qwords <= max_r8_r9_qwords
+        && !stmts_clobber_r8_r9(&func.body);
 
     let is_caller_saved_leaf_reg = |r: u8| -> bool {
         matches!(r, 8 | 9) || (matches!(target, TargetOs::LinuxX86_64) && matches!(r, 6 | 7))
@@ -160,10 +166,12 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
     free_regs.reverse(); // pop zero-cost leaf regs (`r8, r9, ...`) first, then `r12..r15, rbx`
 
     for iv in &scalar_intervals {
-        // Expire old intervals (`active_iv.end < iv.start`)
+        // Expire old intervals (`active_iv.end < iv.start`, or `==` when coalescing last-use `Var(src)`!)
         let mut i = 0;
         while i < active.len() {
-            if active[i].0.end < iv.start {
+            if active[i].0.end < iv.start
+                || (active[i].0.end == iv.start && iv.copy_hint_slot == Some(active[i].0.slot))
+            {
                 let (_, freed_reg) = active.remove(i);
                 free_regs.push(freed_reg);
             } else {
@@ -328,7 +336,8 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
         } else if slot_idx >= func.params.len() && !stmts_touch_slot(&func.body, slot_idx) {
             // Unreferenced temporary aggregate/array/slice slot (e.g. redirected `ArrayRepeat` / `ArrayLit`): zero stack space!
             continue;
-        } else if matches!(target, TargetOs::LinuxX86_64)
+        } else if matches!(target, TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64)
+            && func.name != "main"
             && plan.is_pure_leaf
             && !allow_leaf_rsi_rdi
             && !plan.reg_of_slot.values().any(|&r| matches!(r, 6 | 7))
@@ -339,7 +348,8 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
                 .is_some_and(|(_, ty, ps)| *ps == slot_idx && matches!(ty, Type::Str))
             && !stmts_write_slot_regalloc(&func.body, slot_idx)
         {
-            // Immutable SysV pure-leaf `str` param 0 stays pinned in `(rdi, rsi)` with zero stack space!
+            // Immutable pure-leaf `str` param 0 stays pinned in `(rdi, rsi)` with zero stack space
+            // (reads `rdi`/`rsi` without modifying them — 100% safe on both SysV and Win64!).
             continue;
         }
         // Multi-qword arrays/structs or un-ranged slots: align large arrays (`>= 4` qwords = 32B) to 16B
@@ -354,7 +364,8 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
 
     let aligned_bytes = (current_offset + 15) & !15;
     // SysV AMD64 ABI guarantees 128 bytes below `rsp` ("Red Zone") are untouched by signals/interrupts!
-    // For pure leaf functions on Linux x86_64 with `aligned_bytes <= 128`, we need ZERO `sub rsp` adjustment!
+    // On Windows x64, there is no Red Zone for `aligned_bytes > 0`, BUT when `aligned_bytes == 0`
+    // (pure register leaf touching 0 stack bytes and 0 non-volatile regs), shrink-wrapping is 100% valid on Win64 too!
     if matches!(target, TargetOs::LinuxX86_64)
         && plan.is_pure_leaf
         && plan.used_callee_saved.is_empty()
@@ -366,6 +377,16 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
         if aligned_bytes == 0 && !contains_tail_call(&func.body) {
             plan.shrink_wrapped_prologue = true;
         }
+    } else if matches!(target, TargetOs::WindowsX86_64)
+        && func.name != "main"
+        && plan.is_pure_leaf
+        && plan.used_callee_saved.is_empty()
+        && plan.xmm_save_rbp_off.is_empty()
+        && aligned_bytes == 0
+        && !contains_tail_call(&func.body)
+    {
+        plan.frame_bytes = 0;
+        plan.shrink_wrapped_prologue = true;
     } else {
         plan.frame_bytes = aligned_bytes;
     }

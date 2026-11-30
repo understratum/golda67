@@ -849,7 +849,10 @@ impl CodegenX86_64 {
             .slot_hw_reg
             .iter()
             .any(|r| matches!(r, Some(HwReg::Rsi | HwReg::Rdi)));
-        self.pin_param0_str_rdi_rsi = if matches!(self.target, TargetOs::LinuxX86_64)
+        self.pin_param0_str_rdi_rsi = if matches!(
+            self.target,
+            TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64
+        ) && func.name != "main"
             && plan.is_pure_leaf
             && !snapshot_rdi_rsi
             && !crate::regalloc::stmts_clobber_rsi_rdi(&func.body)
@@ -4621,9 +4624,11 @@ impl CodegenX86_64 {
                 if let Some(hw) = self.slot_hw_reg[*s] {
                     let (ext, low3) = Self::hw_reg_enc(hw);
                     if ext == 1 {
-                        self.emit(&[0x41, 0xF6, 0xC0 | low3, mask as u8]); // test r12b..r15b, imm8
+                        self.emit(&[0x41, 0xF6, 0xC0 | low3, mask as u8]); // test r8b..r15b, imm8
+                    } else if low3 >= 4 {
+                        self.emit(&[0x40, 0xF6, 0xC0 | low3, mask as u8]); // REX `test spl/bpl/sil/dil, imm8`
                     } else {
-                        self.emit(&[0xF6, 0xC0 | low3, mask as u8]); // test bl, imm8
+                        self.emit(&[0xF6, 0xC0 | low3, mask as u8]); // test al/cl/dl/bl, imm8
                     }
                     return;
                 }

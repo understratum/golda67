@@ -43,6 +43,9 @@ pub enum TokenKind {
     IrqSafe,
     Requires,
     Ensures,
+    Defer,
+    ErrDefer,
+    Test,
     Unsafe, // Recognized specifically to emit E0001!
 
     // Builtin primitive & SIMD type names (also usable in type position)
@@ -99,6 +102,7 @@ pub enum TokenKind {
     RBrace,    // }
     LBracket,  // [
     RBracket,  // ]
+    Question,  // ? (postfix Result/Option error propagation)
 
     Eof,
 }
@@ -110,6 +114,7 @@ pub struct Token {
     pub had_newline: bool,
 }
 
+#[derive(Clone)]
 pub struct Lexer {
     src: Vec<u8>,
     pos: usize,
@@ -123,6 +128,12 @@ impl Lexer {
             pos: 0,
             peeked: None,
         }
+    }
+
+    pub fn source_slice(&self, start: u32, end: u32) -> &str {
+        let s = (start as usize).min(self.src.len());
+        let e = (end as usize).min(self.src.len()).max(s);
+        std::str::from_utf8(&self.src[s..e]).unwrap_or("")
     }
 
     pub fn line_col(&self, byte_offset: u32) -> (i64, i64) {
@@ -302,6 +313,9 @@ impl Lexer {
                 "irq_safe" => TokenKind::IrqSafe,
                 "requires" => TokenKind::Requires,
                 "ensures" => TokenKind::Ensures,
+                "defer" => TokenKind::Defer,
+                "errdefer" => TokenKind::ErrDefer,
+                "test" => TokenKind::Test,
                 "unsafe" => TokenKind::Unsafe,
                 "int" => TokenKind::TyInt,
                 "float" => TokenKind::TyFloat,
@@ -651,6 +665,7 @@ impl Lexer {
             (b'}', _, _) => (TokenKind::RBrace, 1),
             (b'[', _, _) => (TokenKind::LBracket, 1),
             (b']', _, _) => (TokenKind::RBracket, 1),
+            (b'?', _, _) => (TokenKind::Question, 1),
             _ => {
                 return Err(Diagnostic::error(
                     "E0008",

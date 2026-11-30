@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod adt_generics;
 pub mod ast;
 pub mod codegen_aarch64;
 pub mod codegen_riscv64;
@@ -316,3 +317,70 @@ pub fn disassemble_file(
     let sf = SourceFile::new(input_path.display().to_string(), src.clone());
     disassemble_source(&src, cpu, tier, filter_fn).map_err(|d| d.render(&sf, true))
 }
+
+/// Compiles all `test "name" { ... }` blocks in `src` (optionally filtered by substring `filter`)
+/// into a standalone native test-runner executable (`ELF64` / `PE32+`)!
+pub fn compile_tests_source(
+    src: &str,
+    target: TargetOs,
+    cpu: CpuFeatures,
+    tier: OptTier,
+    filter: Option<&str>,
+) -> Result<BuildArtifact, Diagnostic> {
+    let t0 = Instant::now();
+    let mut program = SinglePassCompiler::with_cpu_and_tier(src, target, cpu.clone(), tier)
+        .with_test_mode(filter.map(|s| s.to_string()))
+        .compile_unoptimized()?;
+    let _ = tiers::optimize_program_with_tier(&mut program, tier, &cpu, None);
+    let bytes = match target {
+        TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64 => {
+            CodegenX86_64::emit_binary_with_options(&program, target, &cpu, false)
+        }
+        TargetOs::LinuxAarch64 => codegen_aarch64::emit_linux_aarch64_elf(&program),
+        TargetOs::LinuxRiscv64 => codegen_riscv64::emit_linux_riscv64_elf(&program),
+    };
+    let compile_duration = t0.elapsed();
+    Ok(BuildArtifact {
+        bytes,
+        program,
+        cpu,
+        tier,
+        compile_duration,
+    })
+}
+
+pub fn compile_tests_file_to_path(
+    input_path: &Path,
+    output_path: &Path,
+    target: TargetOs,
+    cpu: CpuFeatures,
+    tier: OptTier,
+    filter: Option<&str>,
+) -> Result<BuildArtifact, String> {
+    let raw_src = fs::read_to_string(input_path)
+        .map_err(|e| format!("failed to read `{}`: {e}", input_path.display()))?;
+    let mut visited = std::collections::HashSet::new();
+    let src = bundle_local_imports(input_path, &raw_src, &mut visited)?;
+    let sf = SourceFile::new(input_path.display().to_string(), src.clone());
+    let artifact = compile_tests_source(&src, target, cpu, tier, filter)
+        .map_err(|d| d.render(&sf, true))?;
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    fs::write(output_path, &artifact.bytes)
+        .map_err(|e| format!("failed to write `{}`: {e}", output_path.display()))?;
+
+    #[cfg(unix)]
+    if matches!(
+        target,
+        TargetOs::LinuxX86_64 | TargetOs::LinuxAarch64 | TargetOs::LinuxRiscv64
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(output_path, fs::Permissions::from_mode(0o755));
+    }
+
+    Ok(artifact)
+}
+

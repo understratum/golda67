@@ -689,6 +689,14 @@ fn decode_one_x86_64(b: &[u8], addr: u64, sym_map: &[(u64, &str)]) -> (usize, St
             };
             (p + used, format!("{mnem} {rm_s}"))
         }
+        0xA8 if p < b.len() => (p + 1, format!("test al, 0x{:x}", b[p])),
+        0xF6 if p + 1 < b.len() && ((b[p] >> 3) & 7) == 0 && (b[p] >> 6) == 3 => {
+            let rm = ((rex_b as usize) << 3) | ((b[p] & 7) as usize);
+            let r8_rex = ["al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b"];
+            let r8_norex = ["al", "cl", "dl", "bl", "ah", "ch", "dh", "bh"];
+            let rname = if rex != 0 { r8_rex[rm] } else { r8_norex[rm & 7] };
+            (p + 2, format!("test {rname}, 0x{:x}", b[p + 1]))
+        }
         0x70..=0x7F if p < b.len() => {
             let rel = b[p] as i8 as i64;
             let tgt = (addr as i64 + p as i64 + 1 + rel) as u64;

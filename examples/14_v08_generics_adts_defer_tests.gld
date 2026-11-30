@@ -1,0 +1,273 @@
+// Golda v0.8.0 Showcase:
+// 1. 100% Zero-Annotation Automatic Futamura Specialization (No `comptime`, No `@futamura_*`)
+// 2. Monomorphized Generics (`struct Pair[A, B]`, `enum Shape[T]`, `fn [T, const N: int]`) + HM-lite Inference
+// 3. Zero-Stack Tagged-Union ADTs (`Option[T]`, `Result[T, E]`), Exhaustive Destructuring `match` & `?`
+// 4. Scoped LIFO `defer` & Error-Unwinding `errdefer` Integrated with Linear `OwnedBuf` Safety
+// 5. Native Built-in `test "..." { ... }` Runner (`golda test`)
+
+// --- 1. Zero-Annotation Automatic Futamura VM Interpreter ---
+// Notice: ZERO `comptime` keyword and ZERO `@futamura_*` attributes!
+// Golda's BTA + self-applicable `cogen` automatically detects `&COLLATZ_BYTECODE` at call sites
+// and compiles the cyclic interpreter loop into a zero-dispatch native register state machine.
+const COLLATZ_BYTECODE: [int; 29] = [
+    1, 1, 1,
+    13, 0, 2, 27,
+    11, 0, 1, 19,
+    4, 0, 1,
+    5, 3, 1,
+    12, 3,
+    8, 0, 1,
+    5, 3, 1,
+    12, 3,
+    99, 3
+]
+
+fn run_vm_plain(prog: &[int], seed: int) -> int {
+    let mut r0 = seed
+    let mut r1 = 0
+    let mut r2 = 0
+    let mut r3 = 0
+    let mut pc = 0
+    while pc >= 0 and pc < len(prog) {
+        let op = prog[pc]
+        match op {
+            1 => {
+                let dst = prog[pc + 1]
+                let imm = prog[pc + 2]
+                if dst == 0 { r0 = imm }
+                else if dst == 1 { r1 = imm }
+                else if dst == 2 { r2 = imm }
+                else { r3 = imm }
+                pc = pc + 3
+            }
+            4 => {
+                let reg = prog[pc + 1]
+                let k = prog[pc + 2]
+                if reg == 0 { r0 = r0 * 3 + k }
+                else { r3 = r3 * 3 + k }
+                pc = pc + 3
+            }
+            5 => {
+                let reg = prog[pc + 1]
+                let k = prog[pc + 2]
+                if reg == 0 { r0 = r0 + k }
+                else if reg == 1 { r1 = r1 + k }
+                else if reg == 2 { r2 = r2 + k }
+                else { r3 = r3 + k }
+                pc = pc + 3
+            }
+            8 => {
+                let reg = prog[pc + 1]
+                let sh = prog[pc + 2]
+                if reg == 0 { r0 = r0 >> sh }
+                else { r3 = r3 >> sh }
+                pc = pc + 3
+            }
+            11 => {
+                let reg = prog[pc + 1]
+                let mask = prog[pc + 2]
+                let target = prog[pc + 3]
+                let v = if reg == 0 { r0 } else { r3 }
+                if (v & mask) == 0 { pc = target } else { pc = pc + 4 }
+            }
+            12 => {
+                pc = prog[pc + 1]
+            }
+            13 => {
+                let reg = prog[pc + 1]
+                let lim = prog[pc + 2]
+                let target = prog[pc + 3]
+                let v = if reg == 0 { r0 } else { r3 }
+                if v < lim { pc = target } else { pc = pc + 4 }
+            }
+            _ => {
+                return r3
+            }
+        }
+    }
+    return r3
+}
+
+// --- 2. Monomorphized Generics (`struct`, `enum`, `fn`, `const N: int`) ---
+struct Pair[A, B] {
+    first: A,
+    second: B,
+}
+
+enum Shape[T] {
+    Empty,
+    Square(T),
+    Rect(T, T),
+}
+
+fn make_pair[A, B](a: A, b: B) -> Pair[A, B] {
+    return new Pair[A, B] { first: a, second: b }
+}
+
+fn swap_pair[A, B](p: Pair[A, B]) -> Pair[B, A] {
+    return new Pair[B, A] { first: p.second, second: p.first }
+}
+
+fn shape_area(s: Shape[int]) -> int {
+    return match s {
+        Shape::Empty => 0,
+        Shape::Square(side) => side * side,
+        Shape::Rect(w, h) => w * h,
+    }
+}
+
+fn dot_fixed[const N: int](a: [int; N], b: [int; N]) -> int {
+    let mut acc = 0
+    for i in 0..N {
+        acc = acc + a[i] * b[i]
+    }
+    return acc
+}
+
+// --- 3. Zero-Stack `Option[T]`, `Result[T, E]`, and `?` Propagation ---
+fn safe_div(n: int, d: int) -> Result[int, int] {
+    if d <= 0 {
+        return Err(1001)
+    }
+    return Ok(n / d)
+}
+
+fn checked_quad_step(a: int, b: int, c: int) -> Result[int, int] {
+    let q1 = safe_div(a, b)?
+    let q2 = safe_div(q1 + 18, c)?
+    return Ok(q2 * 2 + 1)
+}
+
+fn find_positive_double(x: int) -> Option[int] {
+    if x <= 0 {
+        return None
+    }
+    return Some(x * 2)
+}
+
+fn add_optional_pair(a: int, b: int) -> Option[int] {
+    let x = find_positive_double(a)?
+    let y = find_positive_double(b)?
+    return Some(x + y)
+}
+
+// --- 4. Scoped LIFO `defer` + Error-Unwinding `errdefer` + Linear `OwnedBuf` ---
+fn lifo_defer_trace(trigger_err: bool) -> Result[int, int] {
+    let mut log = 0
+    let mut trace = [0, 0, 0, 0]
+    // Allocate linear heap buffer and guarantee zero-leak cleanup via `defer`!
+    let buf = std.mem.alloc_buf(64)
+    defer {
+        std.mem.free_buf(buf)
+        trace[0] = trace[0] * 10 + 1
+    }
+    defer {
+        trace[0] = trace[0] * 10 + 2
+    }
+    errdefer {
+        trace[0] = trace[0] * 10 + 9
+    }
+    if trigger_err {
+        // Unwinds `errdefer` (9), then `defer #2` (2), then `defer #1` (frees `buf`, 1) -> 921!
+        return Err(77)
+    }
+    log = 500
+    return Ok(log)
+}
+
+fn verify_lifo_order() -> int {
+    let mut state = 0
+    {
+        defer { state = state * 10 + 3 }
+        defer { state = state * 10 + 2 }
+        state = 1
+    }
+    return state
+}
+
+// --- 5. Built-in Native `test "..."` Suite (`golda test`) ---
+test "zero-annotation automatic Futamura Collatz VM" {
+    let steps_27 = run_vm_plain(&COLLATZ_BYTECODE, 27)
+    assert_eq(steps_27, 111)
+    let steps_97 = run_vm_plain(&COLLATZ_BYTECODE, 97)
+    assert_eq(steps_97, 118)
+}
+
+test "monomorphized generics, HM-lite inference & const N" {
+    let p = make_pair(42, 99)
+    let sw = swap_pair(p)
+    assert_eq(sw.first, 99)
+    assert_eq(sw.second, 42)
+
+    let s1 = Shape::[int]::Square(7)
+    let s2 = Shape::[int]::Rect(6, 9)
+    let s3 = Shape::[int]::Empty
+    assert_eq(shape_area(s1) + shape_area(s2) + shape_area(s3), 103)
+
+    let u = [2, 3, 5, 7]
+    let v = [11, 13, 17, 19]
+    assert_eq(dot_fixed(u, v), 279)
+}
+
+test "zero-stack Result/Option ADTs and ? early-return propagation" {
+    let ok_v = checked_quad_step(100, 5, 19)?
+    assert_eq(ok_v, 5)
+
+    let err_v = checked_quad_step(100, 0, 19)
+    assert(err_v.is_err())
+    assert_eq(err_v.unwrap_or(888), 888)
+
+    let opt_ok = add_optional_pair(10, 15)?
+    assert_eq(opt_ok, 50)
+    let opt_none = add_optional_pair(10, -3)
+    assert(opt_none.is_none())
+    assert_eq(opt_none.unwrap_or(77), 77)
+}
+
+test "LIFO defer & errdefer with linear OwnedBuf safety" {
+    assert_eq(verify_lifo_order(), 123)
+    let ok_res = lifo_defer_trace(false)?
+    assert_eq(ok_res, 500)
+    let fail_res = lifo_defer_trace(true)
+    assert(fail_res.is_err())
+    let err_code = match fail_res {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+    assert_eq(err_code, 77)
+}
+
+fn main() -> int {
+    println("=== Golda v0.8.0 Showcase ===")
+    let steps = run_vm_plain(&COLLATZ_BYTECODE, 27)
+    print("1. Zero-Annotation Futamura Collatz(27) steps = ")
+    println(steps)
+    assert_eq(steps, 111)
+
+    let p = swap_pair(make_pair(42, 99))
+    let area = shape_area(Shape::[int]::Rect(6, 9))
+    let dp = dot_fixed([2, 3, 5, 7], [11, 13, 17, 19])
+    print("2. Generics + Tagged Shape + Const Dot = ")
+    println(p.first + p.second + area + dp)
+    assert_eq(p.first + p.second + area + dp, 474)
+
+    let r_ok = checked_quad_step(100, 5, 19).unwrap_or(-1)
+    let r_err = checked_quad_step(100, 0, 19).unwrap_or(888)
+    let o_ok = add_optional_pair(10, 15).unwrap_or(-1)
+    print("3. Zero-Stack Result/Option + `?` = ")
+    println(r_ok + r_err + o_ok)
+    assert_eq(r_ok + r_err + o_ok, 943)
+
+    let lifo = verify_lifo_order()
+    let tr_ok = lifo_defer_trace(false).unwrap_or(0)
+    let tr_err = match lifo_defer_trace(true) {
+        Ok(_) => 0,
+        Err(code) => code,
+    }
+    print("4. LIFO defer/errdefer + Linear OwnedBuf = ")
+    println(lifo + tr_ok + tr_err)
+    assert_eq(lifo + tr_ok + tr_err, 700)
+
+    println("ALL Golda v0.8.0 checks PASSED!")
+    return 0
+}
