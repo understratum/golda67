@@ -112,6 +112,9 @@ pub struct SinglePassCompiler {
     generic_enums: HashMap<String, crate::adt_generics::GenericEnumTemplate>,
     generic_fns: HashMap<String, crate::adt_generics::GenericFnTemplate>,
     generic_inst_origins: HashMap<String, (String, Vec<crate::adt_generics::GenericArg>)>,
+    traits: HashMap<String, crate::traits::TraitDef>,
+    impl_blocks: Vec<crate::traits::ImplBlockRecord>,
+    next_impl_id: usize,
     type_param_env: HashMap<String, Type>,
     const_param_env: HashMap<String, ComptimeVal>,
 
@@ -133,6 +136,7 @@ pub struct SinglePassCompiler {
     in_parallel_depth: usize,
     parallel_outer_scope_cutoff: usize,
     in_loop_depth: usize,
+    local_slice_tainted_slots: HashSet<usize>,
     test_mode: bool,
     test_filter: Option<String>,
     in_test_block: bool,
@@ -166,7 +170,7 @@ impl SinglePassCompiler {
             "Option".to_string(),
             crate::adt_generics::GenericEnumTemplate {
                 name: "Option".to_string(),
-                params: vec![crate::adt_generics::GenericParam::TypeParam("T".to_string())],
+                params: vec![crate::adt_generics::GenericParam::unbounded("T")],
                 body_src: "{ None, Some(T) }".to_string(),
                 span: Span::new(0, 0),
             },
@@ -176,8 +180,8 @@ impl SinglePassCompiler {
             crate::adt_generics::GenericEnumTemplate {
                 name: "Result".to_string(),
                 params: vec![
-                    crate::adt_generics::GenericParam::TypeParam("T".to_string()),
-                    crate::adt_generics::GenericParam::TypeParam("E".to_string()),
+                    crate::adt_generics::GenericParam::unbounded("T"),
+                    crate::adt_generics::GenericParam::unbounded("E"),
                 ],
                 body_src: "{ Ok(T), Err(E) }".to_string(),
                 span: Span::new(0, 0),
@@ -214,6 +218,9 @@ impl SinglePassCompiler {
             generic_enums,
             generic_fns: HashMap::new(),
             generic_inst_origins: HashMap::new(),
+            traits: crate::traits::build_prelude_traits(),
+            impl_blocks: Vec::new(),
+            next_impl_id: 0,
             type_param_env: HashMap::new(),
             const_param_env: HashMap::new(),
             locals: Vec::new(),
@@ -233,6 +240,7 @@ impl SinglePassCompiler {
             in_parallel_depth: 0,
             parallel_outer_scope_cutoff: 0,
             in_loop_depth: 0,
+            local_slice_tainted_slots: HashSet::new(),
             test_mode: false,
             test_filter: None,
             in_test_block: false,
@@ -272,6 +280,7 @@ impl SinglePassCompiler {
         let saved_par_cutoff = std::mem::replace(&mut self.parallel_outer_scope_cutoff, 0);
         let saved_loop_depth = std::mem::replace(&mut self.in_loop_depth, 0);
         let saved_fast_math = std::mem::replace(&mut self.fast_math_depth, 0);
+        let saved_tainted = std::mem::take(&mut self.local_slice_tainted_slots);
 
         let res = f(self);
 
@@ -295,6 +304,7 @@ impl SinglePassCompiler {
         self.parallel_outer_scope_cutoff = saved_par_cutoff;
         self.in_loop_depth = saved_loop_depth;
         self.fast_math_depth = saved_fast_math;
+        self.local_slice_tainted_slots = saved_tainted;
 
         res
     }
@@ -589,6 +599,8 @@ impl SinglePassCompiler {
             TokenKind::Defer => "defer".into(),
             TokenKind::ErrDefer => "errdefer".into(),
             TokenKind::Test => "test".into(),
+            TokenKind::Trait => "trait".into(),
+            TokenKind::Impl => "impl".into(),
             TokenKind::Question => "?".into(),
             TokenKind::TyDmaBuf => "DmaBuf".into(),
             TokenKind::TyDmaInFlight => "DmaInFlight".into(),
@@ -934,6 +946,8 @@ impl SinglePassCompiler {
                 self.parse_fn_def(true, false)
             }
             TokenKind::Fn => self.parse_fn_def(false, false),
+            TokenKind::Trait => self.parse_trait_def(),
+            TokenKind::Impl => self.parse_impl_def(),
             TokenKind::Test => self.parse_test_block(),
             TokenKind::Intrinsic(ref name) if name == "comptime_assert" => {
                 let _ = self.parse_expr()?;
@@ -1430,7 +1444,64 @@ impl SinglePassCompiler {
                 });
             } else {
                 let (tname, _) = self.expect_ident("type parameter")?;
-                out.push(crate::adt_generics::GenericParam::TypeParam(tname));
+                let mut bounds = Vec::new();
+                if self.lexer.peek()?.kind == TokenKind::Colon {
+                    self.lexer.next_token()?;
+                    loop {
+                        let (bname, bspan) = self.expect_ident("trait bound")?;
+                        let Some(tdef_arity) =
+                            self.traits.get(&bname).map(|td| td.params.len())
+                        else {
+                            return Err(Diagnostic::error(
+                                "E0701",
+                                format!("unknown trait `{bname}` in generic bound `{tname}: {bname}`"),
+                                bspan,
+                                "trait not found",
+                            )
+                            .with_fix(format!(
+                                "declare `trait {bname} {{ ... }}` first, or use a prelude trait (`Eq`, `Ord`, `Hash`, `Default`)"
+                            )));
+                        };
+                        let mut bargs = Vec::new();
+                        if self.lexer.peek()?.kind == TokenKind::LBracket {
+                            self.lexer.next_token()?;
+                            while self.lexer.peek()?.kind != TokenKind::RBracket {
+                                bargs.push(self.parse_type_pat(&out)?);
+                                if self.lexer.peek()?.kind == TokenKind::Comma {
+                                    self.lexer.next_token()?;
+                                } else {
+                                    break;
+                                }
+                            }
+                            self.expect(&TokenKind::RBracket, "`]` closing trait bound arguments")?;
+                        }
+                        if bargs.len() != tdef_arity {
+                            return Err(Diagnostic::error(
+                                "E0604",
+                                format!(
+                                    "trait `{bname}` expects {tdef_arity} generic argument(s), found {}",
+                                    bargs.len()
+                                ),
+                                bspan,
+                                "trait generic argument count mismatch",
+                            )
+                            .with_fix(format!("pass {tdef_arity} type argument(s) to `{bname}`")));
+                        }
+                        bounds.push(crate::adt_generics::TraitBound {
+                            trait_name: bname,
+                            args: bargs,
+                        });
+                        if self.lexer.peek()?.kind == TokenKind::Plus {
+                            self.lexer.next_token()?;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                out.push(crate::adt_generics::GenericParam::TypeParam {
+                    name: tname,
+                    bounds,
+                });
             }
             if self.lexer.peek()?.kind == TokenKind::Comma {
                 self.lexer.next_token()?;
@@ -1566,12 +1637,13 @@ impl SinglePassCompiler {
                     "arity mismatch",
                 ));
             }
+            self.verify_generic_param_bounds(&stpl.params, &gargs, base_name, span)?;
             let saved_t = self.type_param_env.clone();
             let saved_c = self.const_param_env.clone();
             for (gp, ga) in stpl.params.iter().zip(gargs.iter()) {
                 match (gp, ga) {
                     (
-                        crate::adt_generics::GenericParam::TypeParam(n),
+                        crate::adt_generics::GenericParam::TypeParam { name: n, .. },
                         crate::adt_generics::GenericArg::TypeArg(t),
                     ) => {
                         self.type_param_env.insert(n.clone(), t.clone());
@@ -1608,6 +1680,7 @@ impl SinglePassCompiler {
                     "arity mismatch",
                 ));
             }
+            self.verify_generic_param_bounds(&etpl.params, &gargs, base_name, span)?;
             let kind = if base_name == "Option" {
                 let crate::adt_generics::GenericArg::TypeArg(ref st) = gargs[0] else {
                     unreachable!()
@@ -1634,7 +1707,7 @@ impl SinglePassCompiler {
             for (gp, ga) in etpl.params.iter().zip(gargs.iter()) {
                 match (gp, ga) {
                     (
-                        crate::adt_generics::GenericParam::TypeParam(n),
+                        crate::adt_generics::GenericParam::TypeParam { name: n, .. },
                         crate::adt_generics::GenericArg::TypeArg(t),
                     ) => {
                         self.type_param_env.insert(n.clone(), t.clone());
@@ -1867,6 +1940,7 @@ impl SinglePassCompiler {
         // Always typecheck and ownership-verify `test "..." { ... }`!
         self.locals.clear();
         self.scopes.clear();
+        self.local_slice_tainted_slots.clear();
         self.pending_stmts.clear();
         self.defers.clear();
         self.in_defer_depth = 0;
@@ -2638,6 +2712,1292 @@ impl SinglePassCompiler {
         }
     }
 
+    fn verify_generic_param_bounds(
+        &mut self,
+        gparams: &[crate::adt_generics::GenericParam],
+        gargs: &[crate::adt_generics::GenericArg],
+        item_name: &str,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let mut bound_type_env = self.type_param_env.clone();
+        for (gp, ga) in gparams.iter().zip(gargs.iter()) {
+            if let (
+                crate::adt_generics::GenericParam::TypeParam { name, .. },
+                crate::adt_generics::GenericArg::TypeArg(t),
+            ) = (gp, ga)
+            {
+                bound_type_env.insert(name.clone(), t.clone());
+            }
+        }
+        for (gp, ga) in gparams.iter().zip(gargs.iter()) {
+            if let (
+                crate::adt_generics::GenericParam::TypeParam { name, bounds },
+                crate::adt_generics::GenericArg::TypeArg(concrete_ty),
+            ) = (gp, ga)
+            {
+                for bound in bounds {
+                    let resolved_args: Vec<Type> = bound
+                        .args
+                        .iter()
+                        .filter_map(|ap| self.resolve_type_pat_for_impl(ap, &bound_type_env, span).ok())
+                        .collect();
+                    if resolved_args.len() != bound.args.len()
+                        || !self.type_satisfies_trait_with_args(
+                            concrete_ty,
+                            &bound.trait_name,
+                            &resolved_args,
+                            span,
+                        )
+                    {
+                        let disp_ty = self.pretty_type_display(concrete_ty);
+                        let bound_disp = if resolved_args.is_empty() {
+                            bound.trait_name.clone()
+                        } else {
+                            let ps: Vec<String> =
+                                resolved_args.iter().map(|t| self.pretty_type_display(t)).collect();
+                            format!("{}[{}]", bound.trait_name, ps.join(", "))
+                        };
+                        return Err(Diagnostic::error(
+                            "E0703",
+                            format!(
+                                "type `{disp_ty}` does not satisfy trait bound `{name}: {bound_disp}` required by `{item_name}`"
+                            ),
+                            span,
+                            format!("`{disp_ty}` does not implement `{bound_disp}`"),
+                        )
+                        .with_fix(format!(
+                            "add `impl {bound_disp} for {disp_ty} {{ ... }}` before calling `{item_name}`"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn pretty_type_display(&self, ty: &Type) -> String {
+        match ty {
+            Type::Struct(sn) | Type::Enum(sn) => {
+                if let Some((base, gargs)) = self.generic_inst_origins.get(sn) {
+                    crate::adt_generics::display_generic_name(base, gargs)
+                } else {
+                    sn.clone()
+                }
+            }
+            other => crate::traits::canonicalize_receiver_type(other).display(),
+        }
+    }
+
+    fn resolve_type_pat_for_impl(
+        &mut self,
+        pat: &crate::adt_generics::TypePat,
+        type_env: &HashMap<String, Type>,
+        span: Span,
+    ) -> Result<Type, Diagnostic> {
+        match pat {
+            crate::adt_generics::TypePat::Concrete(t) => Ok(t.clone()),
+            crate::adt_generics::TypePat::Param(n) => {
+                if let Some(t) = type_env.get(n) {
+                    return Ok(t.clone());
+                }
+                if let Ok(Some(zt)) = Type::parse_zig_width_type(n) {
+                    return Ok(zt);
+                }
+                if n == "f32" {
+                    return Ok(Type::F32);
+                }
+                if n == "f64" {
+                    return Ok(Type::float());
+                }
+                if self.structs.iter().any(|s| s.name == *n) {
+                    return Ok(Type::Struct(n.clone()));
+                }
+                if self.enums.iter().any(|e| e.name == *n) {
+                    return Ok(Type::Enum(n.clone()));
+                }
+                Err(Diagnostic::error(
+                    "E0012",
+                    format!("unknown type `{n}` in `impl` header"),
+                    span,
+                    "type not found",
+                )
+                .with_fix(format!("declare `struct {n}` or `enum {n}` before `impl`")))
+            }
+            crate::adt_generics::TypePat::Slice { elem, mutable } => Ok(Type::Slice {
+                elem: Box::new(self.resolve_type_pat_for_impl(elem, type_env, span)?),
+                mutable: *mutable,
+            }),
+            crate::adt_generics::TypePat::Array(elem, crate::adt_generics::ArrayLenPat::ConstVal(n)) => {
+                Ok(Type::Array(
+                    Box::new(self.resolve_type_pat_for_impl(elem, type_env, span)?),
+                    *n,
+                ))
+            }
+            crate::adt_generics::TypePat::App { base, args } => {
+                let mut gargs = Vec::with_capacity(args.len());
+                for a in args {
+                    gargs.push(crate::adt_generics::GenericArg::TypeArg(
+                        self.resolve_type_pat_for_impl(a, type_env, span)?,
+                    ));
+                }
+                self.instantiate_generic_type(base, gargs, span)
+            }
+            _ => Err(Diagnostic::error(
+                "E0012",
+                "unsupported type pattern in concrete context",
+                span,
+                "cannot resolve concrete type",
+            )
+            .with_fix("use a concrete type or declare generic parameters on `impl[...]`")),
+        }
+    }
+
+    fn type_satisfies_trait_with_args(
+        &mut self,
+        concrete_ty: &Type,
+        trait_name: &str,
+        trait_args: &[Type],
+        span: Span,
+    ) -> bool {
+        let canon_ty = crate::traits::canonicalize_receiver_type(concrete_ty);
+        let blocks = self.impl_blocks.clone();
+        for ib in &blocks {
+            let Some((ref tr_name, ref tr_arg_pats)) = ib.trait_ref else {
+                continue;
+            };
+            if tr_name != trait_name || tr_arg_pats.len() != trait_args.len() {
+                continue;
+            }
+            let mut bindings = HashMap::new();
+            if !crate::traits::try_match_type_pat_strict(
+                &ib.target_pat,
+                &canon_ty,
+                &ib.impl_params,
+                &self.generic_inst_origins,
+                &mut bindings,
+            ) {
+                continue;
+            }
+            let mut args_match = true;
+            for (tpat, tact) in tr_arg_pats.iter().zip(trait_args.iter()) {
+                if !crate::traits::try_match_type_pat_strict(
+                    tpat,
+                    tact,
+                    &ib.impl_params,
+                    &self.generic_inst_origins,
+                    &mut bindings,
+                ) {
+                    args_match = false;
+                    break;
+                }
+            }
+            if !args_match {
+                continue;
+            }
+            // Verify conditional bounds on `impl[T: Bound]`!
+            let mut sub_type_env = HashMap::new();
+            sub_type_env.insert("Self".to_string(), canon_ty.clone());
+            let mut all_bound = true;
+            for gp in &ib.impl_params {
+                if let Some(crate::adt_generics::GenericArg::TypeArg(t)) = bindings.get(gp.name()) {
+                    sub_type_env.insert(gp.name().to_string(), t.clone());
+                } else if bindings.get(gp.name()).is_none() {
+                    all_bound = false;
+                    break;
+                }
+            }
+            if !all_bound {
+                continue;
+            }
+            let mut bounds_ok = true;
+            for gp in &ib.impl_params {
+                if let crate::adt_generics::GenericParam::TypeParam { name, bounds } = gp {
+                    let Some(crate::adt_generics::GenericArg::TypeArg(sub_ty)) =
+                        bindings.get(name).cloned()
+                    else {
+                        bounds_ok = false;
+                        break;
+                    };
+                    for b in bounds {
+                        let sub_args: Vec<Type> = b
+                            .args
+                            .iter()
+                            .filter_map(|ap| {
+                                self.resolve_type_pat_for_impl(ap, &sub_type_env, span).ok()
+                            })
+                            .collect();
+                        if sub_args.len() != b.args.len()
+                            || !self.type_satisfies_trait_with_args(
+                                &sub_ty,
+                                &b.trait_name,
+                                &sub_args,
+                                span,
+                            )
+                        {
+                            bounds_ok = false;
+                            break;
+                        }
+                    }
+                    if !bounds_ok {
+                        break;
+                    }
+                }
+            }
+            if bounds_ok {
+                return true;
+            }
+        }
+        trait_args.is_empty()
+            && crate::traits::builtin_type_satisfies_prelude_trait(&canon_ty, trait_name)
+    }
+
+    fn parse_method_param_pats(
+        &mut self,
+        scope_gparams: &[crate::adt_generics::GenericParam],
+        allow_bare_self: bool,
+    ) -> Result<(bool, Vec<(String, crate::adt_generics::TypePat, bool)>), Diagnostic> {
+        self.expect(&TokenKind::LParen, "`(`")?;
+        let mut param_pats = Vec::new();
+        let mut idx = 0usize;
+        while self.lexer.peek()?.kind != TokenKind::RParen {
+            let is_ct = if self.lexer.peek()?.kind == TokenKind::Comptime {
+                self.lexer.next_token()?;
+                true
+            } else {
+                false
+            };
+            let (pname, pspan) = self.expect_ident("parameter")?;
+            let pat = if self.lexer.peek()?.kind == TokenKind::Colon {
+                self.lexer.next_token()?;
+                self.parse_type_pat(scope_gparams)?
+            } else if allow_bare_self && idx == 0 && pname == "self" {
+                crate::adt_generics::TypePat::Param("Self".to_string())
+            } else {
+                return Err(Diagnostic::error(
+                    "E0009",
+                    format!("parameter `{pname}` requires a `: <type>` annotation"),
+                    pspan,
+                    "missing parameter type",
+                )
+                .with_fix(format!("annotate the parameter as `{pname}: int` (only receiver `self` inside `trait`/`impl` may omit `: Self`)")));
+            };
+            param_pats.push((pname, pat, is_ct));
+            idx += 1;
+            if self.lexer.peek()?.kind == TokenKind::Comma {
+                self.lexer.next_token()?;
+            }
+        }
+        self.expect(&TokenKind::RParen, "`)`")?;
+        let has_self = param_pats.first().is_some_and(|(n, _, _)| n == "self");
+        Ok((has_self, param_pats))
+    }
+
+    fn parse_trait_def(&mut self) -> Result<(), Diagnostic> {
+        let kw = self.expect(&TokenKind::Trait, "`trait`")?;
+        let (tname, name_span) = self.expect_ident("trait")?;
+        let tparams = self.parse_opt_generic_params()?;
+        self.expect(&TokenKind::LBrace, "`{` opening trait body")?;
+        let mut methods = Vec::new();
+        while self.lexer.peek()?.kind != TokenKind::RBrace {
+            let is_pure_kw = if self.lexer.peek()?.kind == TokenKind::Pure {
+                self.lexer.next_token()?;
+                true
+            } else {
+                false
+            };
+            let fn_tok = self.expect(&TokenKind::Fn, "`fn` in trait declaration")?;
+            let (mname, mspan) = self.expect_ident("trait method")?;
+            let fn_params = self.parse_opt_generic_params()?;
+            let mut scope_gp = vec![crate::adt_generics::GenericParam::unbounded("Self")];
+            scope_gp.extend(tparams.iter().cloned());
+            scope_gp.extend(fn_params.iter().cloned());
+
+            let tail_start = self.lexer.peek()?.span.start;
+            let (has_self, param_pats) = self.parse_method_param_pats(&scope_gp, true)?;
+            let ret_pat = if self.lexer.peek()?.kind == TokenKind::Arrow {
+                self.lexer.next_token()?;
+                Some(self.parse_type_pat(&scope_gp)?)
+            } else {
+                None
+            };
+            while matches!(
+                self.lexer.peek()?.kind,
+                TokenKind::Requires | TokenKind::Ensures
+            ) {
+                self.lexer.next_token()?;
+                let _ = self.parse_expr()?;
+            }
+            let default_fn_tail_src = if self.lexer.peek()?.kind == TokenKind::LBrace {
+                let (_, bspan) = self.capture_braced_source_slice()?;
+                Some(
+                    self.lexer
+                        .source_slice(tail_start, bspan.end)
+                        .to_string(),
+                )
+            } else {
+                if self.lexer.peek()?.kind == TokenKind::Semi {
+                    self.lexer.next_token()?;
+                }
+                None
+            };
+            methods.push(crate::traits::TraitMethodSpec {
+                name: mname,
+                has_self,
+                fn_params,
+                param_pats,
+                ret_pat,
+                default_fn_tail_src,
+                is_pure_kw,
+                span: fn_tok.span.merge(mspan),
+            });
+        }
+        let close = self.expect(&TokenKind::RBrace, "`}` closing trait body")?;
+        self.traits.insert(
+            tname.clone(),
+            crate::traits::TraitDef {
+                name: tname,
+                params: tparams,
+                methods,
+                span: kw.span.merge(name_span).merge(close.span),
+            },
+        );
+        Ok(())
+    }
+
+    fn parse_impl_head_pat(
+        &mut self,
+        impl_params: &[crate::adt_generics::GenericParam],
+    ) -> Result<(crate::adt_generics::TypePat, Span), Diagnostic> {
+        let start = self.lexer.peek()?.span;
+        if self.lexer.peek()?.kind == TokenKind::LBracket {
+            return Err(Diagnostic::error(
+                "E0009",
+                "fixed-size array `[T; N]` after `impl` is ambiguous with `impl[T]` in strict LL(1); implement on `&[T]` or a wrapper `struct`",
+                start,
+                "disallowed `[` after `impl`",
+            )
+            .with_fix("write `impl[T] &[T] { ... }` or wrap `[T; N]` in a nominal `struct`"));
+        }
+        let pat = self.parse_type_pat(impl_params)?;
+        let end_pos = self.lexer.peek()?.span.start.max(start.end);
+        Ok((pat, Span::new(start.start, end_pos)))
+    }
+
+    fn parse_impl_def(&mut self) -> Result<(), Diagnostic> {
+        let kw = self.expect(&TokenKind::Impl, "`impl`")?;
+        let impl_params = self.parse_opt_generic_params()?;
+        let (head_pat, head_span) = self.parse_impl_head_pat(&impl_params)?;
+
+        let (trait_ref, target_pat, target_span) = if self.lexer.peek()?.kind == TokenKind::For {
+            self.lexer.next_token()?;
+            let (tr_name, tr_args) = match head_pat {
+                crate::adt_generics::TypePat::Param(tn) => (tn, Vec::new()),
+                crate::adt_generics::TypePat::Concrete(Type::Struct(tn) | Type::Enum(tn)) => {
+                    (tn, Vec::new())
+                }
+                crate::adt_generics::TypePat::App { base, args } => (base, args),
+                _ => {
+                    return Err(Diagnostic::error(
+                        "E0701",
+                        "expected trait name before `for` in `impl Trait for Type`",
+                        head_span,
+                        "not a trait name",
+                    )
+                    .with_fix("write `impl TraitName for TargetType { ... }`"));
+                }
+            };
+            let Some(tdef_arity) = self.traits.get(&tr_name).map(|td| td.params.len()) else {
+                return Err(Diagnostic::error(
+                    "E0701",
+                    format!("unknown trait `{tr_name}` in `impl {tr_name} for ...`"),
+                    head_span,
+                    "trait not found",
+                )
+                .with_fix(format!("declare `trait {tr_name} {{ ... }}` before implementing it")));
+            };
+            if tr_args.len() != tdef_arity {
+                return Err(Diagnostic::error(
+                    "E0604",
+                    format!(
+                        "trait `{tr_name}` expects {tdef_arity} generic argument(s), found {}",
+                        tr_args.len()
+                    ),
+                    head_span,
+                    "trait generic arity mismatch",
+                )
+                .with_fix(format!("pass {tdef_arity} generic argument(s) to `{tr_name}`")));
+            }
+            let tstart = self.lexer.peek()?.span;
+            let tpat = self.parse_type_pat(&impl_params)?;
+            let tend = self.lexer.peek()?.span.start.max(tstart.end);
+            (
+                Some((tr_name, tr_args)),
+                tpat,
+                Span::new(tstart.start, tend),
+            )
+        } else {
+            (None, head_pat, head_span)
+        };
+
+        // If `impl` has no generic parameters, eagerly instantiate any concrete generic target
+        // (e.g. `impl Pair[int, str]`) so `generic_inst_origins` knows about it immediately!
+        let concrete_self_ty_opt = if impl_params.is_empty() {
+            Some(self.resolve_type_pat_for_impl(&target_pat, &HashMap::new(), target_span)?)
+        } else {
+            None
+        };
+
+        self.expect(&TokenKind::LBrace, "`{` opening `impl` body")?;
+        let mut methods = Vec::new();
+        while self.lexer.peek()?.kind != TokenKind::RBrace {
+            let mut is_comptime_kw = false;
+            let mut is_irq_safe_kw = false;
+            let mut is_pure_kw = false;
+            if self.lexer.peek()?.kind == TokenKind::Comptime {
+                self.lexer.next_token()?;
+                is_comptime_kw = true;
+                is_pure_kw = true;
+            } else if self.lexer.peek()?.kind == TokenKind::IrqSafe {
+                self.lexer.next_token()?;
+                is_irq_safe_kw = true;
+                if self.lexer.peek()?.kind == TokenKind::Pure {
+                    self.lexer.next_token()?;
+                    is_pure_kw = true;
+                }
+            } else if self.lexer.peek()?.kind == TokenKind::Pure {
+                self.lexer.next_token()?;
+                is_pure_kw = true;
+            }
+            let fn_tok = self.expect(&TokenKind::Fn, "`fn` inside `impl` block")?;
+            let (mname, mspan) = self.expect_ident("method")?;
+            let fn_params = self.parse_opt_generic_params()?;
+
+            let mut scope_gp = vec![crate::adt_generics::GenericParam::unbounded("Self")];
+            scope_gp.extend(impl_params.iter().cloned());
+            scope_gp.extend(fn_params.iter().cloned());
+
+            let tail_start = self.lexer.peek()?.span.start;
+            let (has_self, param_pats) = self.parse_method_param_pats(&scope_gp, true)?;
+            let ret_pat = if self.lexer.peek()?.kind == TokenKind::Arrow {
+                self.lexer.next_token()?;
+                Some(self.parse_type_pat(&scope_gp)?)
+            } else {
+                None
+            };
+            while self.lexer.peek()?.kind != TokenKind::LBrace
+                && self.lexer.peek()?.kind != TokenKind::Eof
+            {
+                self.lexer.next_token()?;
+            }
+            let (_, body_span) = self.capture_braced_source_slice()?;
+            let fn_tail_src = self
+                .lexer
+                .source_slice(tail_start, body_span.end)
+                .to_string();
+            methods.push(crate::traits::ImplMethodTemplate {
+                name: mname,
+                has_self,
+                fn_params,
+                param_pats,
+                ret_pat,
+                fn_tail_src,
+                is_pure_kw,
+                is_irq_safe_kw,
+                is_comptime_kw,
+                span: fn_tok.span.merge(mspan),
+            });
+        }
+        let close = self.expect(&TokenKind::RBrace, "`}` closing `impl` body")?;
+        let full_span = kw.span.merge(close.span);
+
+        // Validate `impl Trait for Type` completeness, method signatures & inherit default trait methods!
+        if let Some((ref tr_name, ref tr_args)) = trait_ref {
+            let tdef = self.traits[tr_name].clone();
+            let mut tr_subst: HashMap<String, crate::adt_generics::TypePat> = HashMap::new();
+            for (gp, arg_pat) in tdef.params.iter().zip(tr_args.iter()) {
+                tr_subst.insert(gp.name().to_string(), arg_pat.clone());
+            }
+            for im in &methods {
+                let Some(tm) = tdef.methods.iter().find(|tm| tm.name == im.name) else {
+                    let cands: Vec<&str> = tdef.methods.iter().map(|m| m.name.as_str()).collect();
+                    let fix_msg = if let Some(sug) = suggest_closest(&im.name, cands) {
+                        format!("rename to `{sug}` or move `{}` into an inherent `impl` block", im.name)
+                    } else {
+                        format!("move `{}` into an inherent `impl` block or add it to `trait {tr_name}`", im.name)
+                    };
+                    return Err(Diagnostic::error(
+                        "E0702",
+                        format!("method `{}` is not declared in trait `{tr_name}`", im.name),
+                        im.span,
+                        "method not part of trait",
+                    )
+                    .with_fix(fix_msg));
+                };
+                if tm.has_self != im.has_self
+                    || tm.param_pats.len() != im.param_pats.len()
+                    || tm.fn_params.len() != im.fn_params.len()
+                {
+                    return Err(Diagnostic::error(
+                        "E0702",
+                        format!(
+                            "method `{}` in `impl {tr_name}` expects {} parameter(s) (has_self={}), found {} (has_self={})",
+                            im.name,
+                            tm.param_pats.len(),
+                            tm.has_self,
+                            im.param_pats.len(),
+                            im.has_self
+                        ),
+                        im.span,
+                        "incompatible trait method signature",
+                    )
+                    .with_fix(format!(
+                        "match the parameter list declared on `fn {}` in `trait {tr_name}`",
+                        im.name
+                    )));
+                }
+                let mut fn_param_subst = tr_subst.clone();
+                for (t_fp, i_fp) in tm.fn_params.iter().zip(im.fn_params.iter()) {
+                    fn_param_subst.insert(
+                        t_fp.name().to_string(),
+                        crate::adt_generics::TypePat::Param(i_fp.name().to_string()),
+                    );
+                }
+                for ((_, tp_pat, _), (_, ip_pat, _)) in
+                    tm.param_pats.iter().zip(im.param_pats.iter())
+                {
+                    let exp_pat = Self::subst_and_canon_trait_pat(tp_pat, &target_pat, &fn_param_subst);
+                    let got_pat = Self::subst_and_canon_trait_pat(ip_pat, &target_pat, &HashMap::new());
+                    if exp_pat != got_pat {
+                        return Err(Diagnostic::error(
+                            "E0702",
+                            format!(
+                                "parameter type mismatch in `fn {}` of `impl {tr_name}`",
+                                im.name
+                            ),
+                            im.span,
+                            "parameter type does not match trait declaration",
+                        )
+                        .with_fix(format!(
+                            "update parameter types of `fn {}` to match `trait {tr_name}`",
+                            im.name
+                        )));
+                    }
+                }
+                let exp_ret = tm
+                    .ret_pat
+                    .as_ref()
+                    .map(|p| Self::subst_and_canon_trait_pat(p, &target_pat, &fn_param_subst))
+                    .unwrap_or(crate::adt_generics::TypePat::Concrete(Type::Void));
+                let got_ret = im
+                    .ret_pat
+                    .as_ref()
+                    .map(|p| Self::subst_and_canon_trait_pat(p, &target_pat, &HashMap::new()))
+                    .unwrap_or(crate::adt_generics::TypePat::Concrete(Type::Void));
+                if exp_ret != got_ret {
+                    return Err(Diagnostic::error(
+                        "E0702",
+                        format!(
+                            "return type mismatch in `fn {}` of `impl {tr_name}`",
+                            im.name
+                        ),
+                        im.span,
+                        "return type does not match trait declaration",
+                    )
+                    .with_fix(format!(
+                        "change the return type of `fn {}` to match `trait {tr_name}`",
+                        im.name
+                    )));
+                }
+            }
+            for tm in &tdef.methods {
+                if methods.iter().all(|im| im.name != tm.name) {
+                    if let Some(ref def_src) = tm.default_fn_tail_src {
+                        methods.push(crate::traits::ImplMethodTemplate {
+                            name: tm.name.clone(),
+                            has_self: tm.has_self,
+                            fn_params: tm.fn_params.clone(),
+                            param_pats: tm.param_pats.clone(),
+                            ret_pat: tm.ret_pat.clone(),
+                            fn_tail_src: def_src.clone(),
+                            is_pure_kw: tm.is_pure_kw,
+                            is_irq_safe_kw: false,
+                            is_comptime_kw: false,
+                            span: full_span,
+                        });
+                    } else {
+                        return Err(Diagnostic::error(
+                            "E0702",
+                            format!(
+                                "not all trait items implemented: missing required method `{}` in `impl {tr_name}`",
+                                tm.name
+                            ),
+                            full_span,
+                            format!("missing `fn {}(...)`", tm.name),
+                        )
+                        .with_fix(format!(
+                            "implement `fn {}(...)` inside this `impl {tr_name}` block",
+                            tm.name
+                        )));
+                    }
+                }
+            }
+        }
+
+        let impl_id = self.next_impl_id;
+        self.next_impl_id += 1;
+        let record = crate::traits::ImplBlockRecord {
+            impl_id,
+            impl_params,
+            trait_ref,
+            target_pat,
+            methods,
+            span: full_span,
+        };
+        self.impl_blocks.push(record.clone());
+
+        // Eagerly compile concrete non-generic `impl` methods so body type errors are caught immediately!
+        if let Some(concrete_self) = concrete_self_ty_opt {
+            for im in &record.methods {
+                if im.fn_params.is_empty() {
+                    let _ = self.instantiate_impl_method(
+                        &record,
+                        im,
+                        &concrete_self,
+                        &HashMap::new(),
+                        &[],
+                        im.span,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn subst_and_canon_trait_pat(
+        pat: &crate::adt_generics::TypePat,
+        self_pat: &crate::adt_generics::TypePat,
+        subst: &HashMap<String, crate::adt_generics::TypePat>,
+    ) -> crate::adt_generics::TypePat {
+        use crate::adt_generics::TypePat;
+        match pat {
+            TypePat::Param(p) if p == "Self" => {
+                Self::subst_and_canon_trait_pat(self_pat, self_pat, &HashMap::new())
+            }
+            TypePat::Param(p) => {
+                if let Some(rep) = subst.get(p) {
+                    Self::subst_and_canon_trait_pat(rep, self_pat, &HashMap::new())
+                } else {
+                    TypePat::Param(p.clone())
+                }
+            }
+            TypePat::Concrete(t) => match t {
+                Type::Struct(s) | Type::Enum(s) => TypePat::App {
+                    base: s.clone(),
+                    args: Vec::new(),
+                },
+                Type::Int(_) => TypePat::Concrete(Type::int()),
+                Type::Float(_) => TypePat::Concrete(Type::float()),
+                other => TypePat::Concrete(other.clone()),
+            },
+            TypePat::Array(elem, len) => TypePat::Array(
+                Box::new(Self::subst_and_canon_trait_pat(elem, self_pat, subst)),
+                len.clone(),
+            ),
+            TypePat::Slice { elem, mutable } => TypePat::Slice {
+                elem: Box::new(Self::subst_and_canon_trait_pat(elem, self_pat, subst)),
+                mutable: *mutable,
+            },
+            TypePat::App { base, args } => TypePat::App {
+                base: base.clone(),
+                args: args
+                    .iter()
+                    .map(|a| Self::subst_and_canon_trait_pat(a, self_pat, subst))
+                    .collect(),
+            },
+        }
+    }
+
+    fn instantiate_impl_method(
+        &mut self,
+        ib: &crate::traits::ImplBlockRecord,
+        im: &crate::traits::ImplMethodTemplate,
+        self_ty: &Type,
+        impl_bindings: &HashMap<String, crate::adt_generics::GenericArg>,
+        fn_gargs: &[crate::adt_generics::GenericArg],
+        span: Span,
+    ) -> Result<FnSig, Diagnostic> {
+        let canon_self = crate::traits::canonicalize_receiver_type(self_ty);
+        let self_mangled = crate::adt_generics::mangle_type(&canon_self);
+        let kind_tag = match &ib.trait_ref {
+            None => format!("inh_{}", ib.impl_id),
+            Some((tn, _)) => format!("tr_{tn}_{}", ib.impl_id),
+        };
+        let base_sym = format!("__impl__{kind_tag}__{self_mangled}__{}", im.name);
+        let mangled = if fn_gargs.is_empty() {
+            base_sym
+        } else {
+            crate::adt_generics::mangle_generic_name(&base_sym, fn_gargs)
+        };
+        if let Some(sig) = self.fn_sigs.get(&mangled).cloned() {
+            return Ok(sig);
+        }
+
+        // Verify bounds on `impl[T: Bound]` and `fn m[U: Bound]`!
+        if !ib.impl_params.is_empty() {
+            let mut impl_arg_vec = Vec::with_capacity(ib.impl_params.len());
+            for gp in &ib.impl_params {
+                let Some(ga) = impl_bindings.get(gp.name()).cloned() else {
+                    return Err(Diagnostic::error(
+                        "E0604",
+                        format!("could not infer `impl` generic parameter `{}`", gp.name()),
+                        span,
+                        "unresolved `impl` parameter",
+                    )
+                    .with_fix("annotate receiver or generic arguments explicitly"));
+                };
+                impl_arg_vec.push(ga);
+            }
+            self.verify_generic_param_bounds(&ib.impl_params, &impl_arg_vec, &im.name, span)?;
+        }
+        if !im.fn_params.is_empty() {
+            self.verify_generic_param_bounds(&im.fn_params, fn_gargs, &im.name, span)?;
+        }
+
+        let saved_t = self.type_param_env.clone();
+        let saved_c = self.const_param_env.clone();
+        self.type_param_env
+            .insert("Self".to_string(), canon_self.clone());
+        for gp in &ib.impl_params {
+            match (gp, impl_bindings.get(gp.name())) {
+                (
+                    crate::adt_generics::GenericParam::TypeParam { name, .. },
+                    Some(crate::adt_generics::GenericArg::TypeArg(t)),
+                ) => {
+                    self.type_param_env.insert(name.clone(), t.clone());
+                }
+                (
+                    crate::adt_generics::GenericParam::ConstParam { name, .. },
+                    Some(crate::adt_generics::GenericArg::ConstArg { val, .. }),
+                ) => {
+                    self.const_param_env.insert(name.clone(), val.clone());
+                }
+                _ => {}
+            }
+        }
+        if let Some((_, ref tr_arg_pats)) = ib.trait_ref {
+            // Also bind trait type parameters if default method references them!
+            if let Some(ref tr_name) = ib.trait_ref.as_ref().map(|(n, _)| n.clone()) {
+                if let Some(tdef) = self.traits.get(tr_name).cloned() {
+                    let cur_tenv = self.type_param_env.clone();
+                    for (tp, tpat) in tdef.params.iter().zip(tr_arg_pats.iter()) {
+                        if let Ok(resolved) = self.resolve_type_pat_for_impl(tpat, &cur_tenv, span) {
+                            self.type_param_env.insert(tp.name().to_string(), resolved);
+                        }
+                    }
+                }
+            }
+        }
+        for (gp, ga) in im.fn_params.iter().zip(fn_gargs.iter()) {
+            match (gp, ga) {
+                (
+                    crate::adt_generics::GenericParam::TypeParam { name, .. },
+                    crate::adt_generics::GenericArg::TypeArg(t),
+                ) => {
+                    self.type_param_env.insert(name.clone(), t.clone());
+                }
+                (
+                    crate::adt_generics::GenericParam::ConstParam { name, .. },
+                    crate::adt_generics::GenericArg::ConstArg { val, .. },
+                ) => {
+                    self.const_param_env.insert(name.clone(), val.clone());
+                }
+                _ => {}
+            }
+        }
+
+        let m_clone = mangled.clone();
+        let res = self.with_saved_fn_state(&im.fn_tail_src, |this| {
+            this.parse_fn_def_after_name(
+                im.is_pure_kw,
+                im.is_irq_safe_kw,
+                im.span,
+                m_clone,
+                im.span,
+            )
+        });
+        self.type_param_env = saved_t;
+        self.const_param_env = saved_c;
+        res?;
+        Ok(self.fn_sigs[&mangled].clone())
+    }
+
+    fn instantiate_prelude_method(
+        &mut self,
+        self_ty: &Type,
+        method_name: &str,
+        tail_src: &str,
+        span: Span,
+    ) -> Result<FnSig, Diagnostic> {
+        let canon_self = crate::traits::canonicalize_receiver_type(self_ty);
+        let mangled = format!(
+            "__impl__pre__{}__{method_name}",
+            crate::adt_generics::mangle_type(&canon_self)
+        );
+        if let Some(sig) = self.fn_sigs.get(&mangled).cloned() {
+            return Ok(sig);
+        }
+        let saved_t = self.type_param_env.clone();
+        self.type_param_env
+            .insert("Self".to_string(), canon_self.clone());
+        let m_clone = mangled.clone();
+        let res = self.with_saved_fn_state(tail_src, |this| {
+            this.parse_fn_def_after_name(true, false, span, m_clone, span)
+        });
+        self.type_param_env = saved_t;
+        res?;
+        Ok(self.fn_sigs[&mangled].clone())
+    }
+
+    /// Resolves and dispatches `recv.method(arg0, ...)` across inherent `impl`, user `trait` `impl`,
+    /// and prelude `Eq`/`Ord`/`Hash` traits (`0` vtables, 100% static monomorphization)!
+    fn try_dispatch_instance_method(
+        &mut self,
+        recv: ExprOut,
+        method_name: &str,
+        span: Span,
+    ) -> Result<Option<ExprOut>, Diagnostic> {
+        let canon_recv = crate::traits::canonicalize_receiver_type(&recv.ty);
+        let blocks = self.impl_blocks.clone();
+
+        // Search inherent impls (`pass == 0`) before trait impls (`pass == 1`)!
+        let mut matched_candidate: Option<(
+            crate::traits::ImplBlockRecord,
+            crate::traits::ImplMethodTemplate,
+            HashMap<String, crate::adt_generics::GenericArg>,
+        )> = None;
+
+        'search: for pass in 0..2 {
+            for ib in &blocks {
+                if (pass == 0) != ib.trait_ref.is_none() {
+                    continue;
+                }
+                let Some(im) = ib
+                    .methods
+                    .iter()
+                    .find(|m| m.has_self && m.name == method_name)
+                else {
+                    continue;
+                };
+                let mut bindings = HashMap::new();
+                if crate::traits::try_match_type_pat_strict(
+                    &ib.target_pat,
+                    &canon_recv,
+                    &ib.impl_params,
+                    &self.generic_inst_origins,
+                    &mut bindings,
+                ) {
+                    matched_candidate = Some((ib.clone(), im.clone(), bindings));
+                    break 'search;
+                }
+            }
+        }
+
+        if let Some((ib, im, bindings)) = matched_candidate {
+            let outer_ret_hint = self.expected_ty_hint.clone();
+            self.expect(&TokenKind::LParen, "`(`")?;
+            let mut call_args = vec![recv];
+            while self.lexer.peek()?.kind != TokenKind::RParen {
+                let saved_h = self.expected_ty_hint.clone();
+                self.expected_ty_hint = None;
+                let a_res = self.parse_expr();
+                self.expected_ty_hint = saved_h;
+                call_args.push(a_res?);
+                if self.lexer.peek()?.kind == TokenKind::Comma {
+                    self.lexer.next_token()?;
+                }
+            }
+            let end = self.expect(&TokenKind::RParen, "`)`")?;
+            if call_args.len() != im.param_pats.len() {
+                return Err(Diagnostic::error(
+                    "E0113",
+                    format!(
+                        "method `{method_name}` expects {} argument(s), got {}",
+                        im.param_pats.len().saturating_sub(1),
+                        call_args.len().saturating_sub(1)
+                    ),
+                    span.merge(end.span),
+                    "wrong method argument count",
+                )
+                .with_fix(format!(
+                    "pass {} argument(s) to `.{method_name}(...)`",
+                    im.param_pats.len().saturating_sub(1)
+                )));
+            }
+            let mut fn_gargs = Vec::new();
+            if !im.fn_params.is_empty() {
+                let mut fn_inferred = HashMap::new();
+                for ((_, pat, _), arg) in im.param_pats.iter().zip(call_args.iter()) {
+                    crate::adt_generics::unify_type_pat(
+                        pat,
+                        &arg.ty,
+                        &im.fn_params,
+                        &self.generic_inst_origins,
+                        &mut fn_inferred,
+                    );
+                }
+                if let (Some(rpat), Some(rhint)) = (&im.ret_pat, &outer_ret_hint) {
+                    crate::adt_generics::unify_type_pat(
+                        rpat,
+                        rhint,
+                        &im.fn_params,
+                        &self.generic_inst_origins,
+                        &mut fn_inferred,
+                    );
+                }
+                for gp in &im.fn_params {
+                    let Some(ga) = fn_inferred.remove(gp.name()) else {
+                        return Err(Diagnostic::error(
+                            "E0604",
+                            format!(
+                                "cannot infer method generic parameter `{}` on `.{method_name}(...)`",
+                                gp.name()
+                            ),
+                            span.merge(end.span),
+                            "unresolved method type parameter",
+                        )
+                        .with_fix("annotate the destination binding so return-type inference resolves it"));
+                    };
+                    fn_gargs.push(ga);
+                }
+            }
+            let sig = self.instantiate_impl_method(
+                &ib,
+                &im,
+                &canon_recv,
+                &bindings,
+                &fn_gargs,
+                span.merge(end.span),
+            )?;
+            return Ok(Some(self.finish_user_fn_call_with_args(
+                sig,
+                call_args,
+                span,
+                end.span,
+            )?));
+        }
+
+        // Built-in prelude trait method (`Eq`, `Ord`, `Hash`) on primitive / unit enum!
+        if let Some((true, tail_src)) =
+            crate::traits::builtin_prelude_method_tail_src(&canon_recv, method_name)
+        {
+            let sig = self.instantiate_prelude_method(&canon_recv, method_name, &tail_src, span)?;
+            self.expect(&TokenKind::LParen, "`(`")?;
+            let mut call_args = vec![recv];
+            let mut idx = 1usize;
+            while self.lexer.peek()?.kind != TokenKind::RParen {
+                let saved_h = self.expected_ty_hint.clone();
+                self.expected_ty_hint = sig.params.get(idx).map(|(_, t)| t.clone());
+                let a_res = self.parse_expr();
+                self.expected_ty_hint = saved_h;
+                call_args.push(a_res?);
+                idx += 1;
+                if self.lexer.peek()?.kind == TokenKind::Comma {
+                    self.lexer.next_token()?;
+                }
+            }
+            let end = self.expect(&TokenKind::RParen, "`)`")?;
+            return Ok(Some(self.finish_user_fn_call_with_args(
+                sig,
+                call_args,
+                span,
+                end.span,
+            )?));
+        }
+
+        Ok(None)
+    }
+
+    /// Resolves `Type::method(args...)` / `T::method(args...)` / `int::default()` associated calls (and UFCS)!
+    fn parse_assoc_method_call(
+        &mut self,
+        target_ty: Type,
+        method_name: &str,
+        span: Span,
+    ) -> Result<ExprOut, Diagnostic> {
+        let canon_ty = crate::traits::canonicalize_receiver_type(&target_ty);
+        let blocks = self.impl_blocks.clone();
+        let mut matched: Option<(
+            crate::traits::ImplBlockRecord,
+            crate::traits::ImplMethodTemplate,
+            HashMap<String, crate::adt_generics::GenericArg>,
+        )> = None;
+
+        'search: for pass in 0..2 {
+            for ib in &blocks {
+                if (pass == 0) != ib.trait_ref.is_none() {
+                    continue;
+                }
+                let Some(im) = ib.methods.iter().find(|m| m.name == method_name) else {
+                    continue;
+                };
+                let mut bindings = HashMap::new();
+                if crate::traits::try_match_type_pat_strict(
+                    &ib.target_pat,
+                    &canon_ty,
+                    &ib.impl_params,
+                    &self.generic_inst_origins,
+                    &mut bindings,
+                ) {
+                    matched = Some((ib.clone(), im.clone(), bindings));
+                    break 'search;
+                }
+            }
+        }
+
+        if let Some((ib, im, bindings)) = matched {
+            let outer_ret_hint = self.expected_ty_hint.clone();
+            self.expect(&TokenKind::LParen, "`(`")?;
+            let mut call_args = Vec::new();
+            while self.lexer.peek()?.kind != TokenKind::RParen {
+                let saved_h = self.expected_ty_hint.clone();
+                self.expected_ty_hint = None;
+                let a_res = self.parse_expr();
+                self.expected_ty_hint = saved_h;
+                call_args.push(a_res?);
+                if self.lexer.peek()?.kind == TokenKind::Comma {
+                    self.lexer.next_token()?;
+                }
+            }
+            let end = self.expect(&TokenKind::RParen, "`)`")?;
+            if call_args.len() != im.param_pats.len() {
+                return Err(Diagnostic::error(
+                    "E0113",
+                    format!(
+                        "associated function `{}::{method_name}` expects {} argument(s), got {}",
+                        self.pretty_type_display(&canon_ty),
+                        im.param_pats.len(),
+                        call_args.len()
+                    ),
+                    span.merge(end.span),
+                    "wrong argument count",
+                )
+                .with_fix(format!(
+                    "pass {} argument(s) to `{method_name}(...)`",
+                    im.param_pats.len()
+                )));
+            }
+            let mut fn_gargs = Vec::new();
+            if !im.fn_params.is_empty() {
+                let mut fn_inferred = HashMap::new();
+                for ((_, pat, _), arg) in im.param_pats.iter().zip(call_args.iter()) {
+                    crate::adt_generics::unify_type_pat(
+                        pat,
+                        &arg.ty,
+                        &im.fn_params,
+                        &self.generic_inst_origins,
+                        &mut fn_inferred,
+                    );
+                }
+                if let (Some(rpat), Some(rhint)) = (&im.ret_pat, &outer_ret_hint) {
+                    crate::adt_generics::unify_type_pat(
+                        rpat,
+                        rhint,
+                        &im.fn_params,
+                        &self.generic_inst_origins,
+                        &mut fn_inferred,
+                    );
+                }
+                for gp in &im.fn_params {
+                    let Some(ga) = fn_inferred.remove(gp.name()) else {
+                        return Err(Diagnostic::error(
+                            "E0604",
+                            format!("cannot infer generic parameter `{}`", gp.name()),
+                            span.merge(end.span),
+                            "unresolved type parameter",
+                        )
+                        .with_fix("annotate destination type explicitly"));
+                    };
+                    fn_gargs.push(ga);
+                }
+            }
+            let sig = self.instantiate_impl_method(
+                &ib,
+                &im,
+                &canon_ty,
+                &bindings,
+                &fn_gargs,
+                span.merge(end.span),
+            )?;
+            return self.finish_user_fn_call_with_args(sig, call_args, span, end.span);
+        }
+
+        if let Some((_, tail_src)) =
+            crate::traits::builtin_prelude_method_tail_src(&canon_ty, method_name)
+        {
+            let sig = self.instantiate_prelude_method(&canon_ty, method_name, &tail_src, span)?;
+            return self.parse_user_fn_call(sig, span);
+        }
+
+        let disp = self.pretty_type_display(&canon_ty);
+        Err(Diagnostic::error(
+            "E0012",
+            format!("no associated function or variant `{method_name}` found on `{disp}`"),
+            span,
+            "unknown associated item",
+        )
+        .with_fix(format!(
+            "define `fn {method_name}(...)` inside `impl {disp} {{ ... }}`"
+        )))
+    }
+
+    /// HM-lite inference for unquantified generic struct/enum associated calls like `Pair::new(10, "hi")`!
+    fn parse_generic_type_assoc_call(
+        &mut self,
+        base_name: &str,
+        method_name: &str,
+        span: Span,
+    ) -> Result<ExprOut, Diagnostic> {
+        let blocks = self.impl_blocks.clone();
+        let mut candidate: Option<(
+            crate::traits::ImplBlockRecord,
+            crate::traits::ImplMethodTemplate,
+        )> = None;
+        'search: for pass in 0..2 {
+            for ib in &blocks {
+                if (pass == 0) != ib.trait_ref.is_none() {
+                    continue;
+                }
+                let matches_base = matches!(
+                    &ib.target_pat,
+                    crate::adt_generics::TypePat::App { base, .. } if base == base_name
+                );
+                if !matches_base {
+                    continue;
+                }
+                if let Some(im) = ib.methods.iter().find(|m| m.name == method_name) {
+                    candidate = Some((ib.clone(), im.clone()));
+                    break 'search;
+                }
+            }
+        }
+        let Some((ib, im)) = candidate else {
+            return Err(Diagnostic::error(
+                "E0012",
+                format!("generic type `{base_name}` has no associated function or variant `{method_name}`"),
+                span,
+                "unknown associated item",
+            )
+            .with_fix(format!(
+                "write `{base_name}::[TypeArgs]::{method_name}(...)` or define `fn {method_name}` inside `impl[...] {base_name}[...]`"
+            )));
+        };
+
+        let outer_ret_hint = self.expected_ty_hint.clone();
+        self.expect(&TokenKind::LParen, "`(`")?;
+        let mut call_args = Vec::new();
+        while self.lexer.peek()?.kind != TokenKind::RParen {
+            let saved_h = self.expected_ty_hint.clone();
+            self.expected_ty_hint = None;
+            let a_res = self.parse_expr();
+            self.expected_ty_hint = saved_h;
+            call_args.push(a_res?);
+            if self.lexer.peek()?.kind == TokenKind::Comma {
+                self.lexer.next_token()?;
+            }
+        }
+        let end = self.expect(&TokenKind::RParen, "`)`")?;
+        if call_args.len() != im.param_pats.len() {
+            return Err(Diagnostic::error(
+                "E0113",
+                format!(
+                    "`{base_name}::{method_name}` expects {} argument(s), got {}",
+                    im.param_pats.len(),
+                    call_args.len()
+                ),
+                span.merge(end.span),
+                "wrong argument count",
+            )
+            .with_fix(format!("pass {} argument(s)", im.param_pats.len())));
+        }
+
+        let mut all_params = ib.impl_params.clone();
+        all_params.extend(im.fn_params.iter().cloned());
+        let mut inferred = HashMap::new();
+        for ((_, pat, _), arg) in im.param_pats.iter().zip(call_args.iter()) {
+            crate::adt_generics::unify_type_pat(
+                pat,
+                &arg.ty,
+                &all_params,
+                &self.generic_inst_origins,
+                &mut inferred,
+            );
+        }
+        if let Some(rhint) = &outer_ret_hint {
+            if let Some(rpat) = &im.ret_pat {
+                let effective_rpat = match rpat {
+                    crate::adt_generics::TypePat::Param(s) if s == "Self" => &ib.target_pat,
+                    other => other,
+                };
+                crate::adt_generics::unify_type_pat(
+                    effective_rpat,
+                    rhint,
+                    &all_params,
+                    &self.generic_inst_origins,
+                    &mut inferred,
+                );
+            }
+        }
+
+        let mut tenv = HashMap::new();
+        let mut impl_bindings = HashMap::new();
+        for gp in &ib.impl_params {
+            let Some(ga) = inferred.get(gp.name()).cloned() else {
+                return Err(Diagnostic::error(
+                    "E0604",
+                    format!(
+                        "cannot infer `{}` for `{base_name}::{method_name}` without explicit type arguments",
+                        gp.name()
+                    ),
+                    span.merge(end.span),
+                    "type parameter cannot be inferred from arguments",
+                )
+                .with_fix(format!(
+                    "specify type arguments explicitly with `{base_name}::[...]:: {method_name}(...)`"
+                )));
+            };
+            if let crate::adt_generics::GenericArg::TypeArg(ref t) = ga {
+                tenv.insert(gp.name().to_string(), t.clone());
+            }
+            impl_bindings.insert(gp.name().to_string(), ga);
+        }
+        let concrete_self =
+            self.resolve_type_pat_for_impl(&ib.target_pat, &tenv, span.merge(end.span))?;
+
+        let mut fn_gargs = Vec::new();
+        for gp in &im.fn_params {
+            let Some(ga) = inferred.get(gp.name()).cloned() else {
+                return Err(Diagnostic::error(
+                    "E0604",
+                    format!("cannot infer method generic parameter `{}`", gp.name()),
+                    span.merge(end.span),
+                    "unresolved method generic parameter",
+                )
+                .with_fix("annotate destination binding explicitly"));
+            };
+            fn_gargs.push(ga);
+        }
+
+        let sig = self.instantiate_impl_method(
+            &ib,
+            &im,
+            &concrete_self,
+            &impl_bindings,
+            &fn_gargs,
+            span.merge(end.span),
+        )?;
+        self.finish_user_fn_call_with_args(sig, call_args, span, end.span)
+    }
+
     fn instantiate_generic_fn(
         &mut self,
         base_name: &str,
@@ -2668,12 +4028,13 @@ impl SinglePassCompiler {
                 "generic argument count mismatch",
             ));
         }
+        self.verify_generic_param_bounds(&tpl.params, &gargs, base_name, span)?;
         let saved_t = self.type_param_env.clone();
         let saved_c = self.const_param_env.clone();
         for (gp, ga) in tpl.params.iter().zip(gargs.iter()) {
             match (gp, ga) {
                 (
-                    crate::adt_generics::GenericParam::TypeParam(n),
+                    crate::adt_generics::GenericParam::TypeParam { name: n, .. },
                     crate::adt_generics::GenericArg::TypeArg(t),
                 ) => {
                     self.type_param_env.insert(n.clone(), t.clone());
@@ -2709,24 +4070,7 @@ impl SinglePassCompiler {
         if self.lexer.peek()?.kind == TokenKind::LBracket {
             let gparams = self.parse_opt_generic_params()?;
             let tail_start = self.lexer.peek()?.span.start;
-            self.expect(&TokenKind::LParen, "`(`")?;
-            let mut param_pats = Vec::new();
-            while self.lexer.peek()?.kind != TokenKind::RParen {
-                let is_ct = if self.lexer.peek()?.kind == TokenKind::Comptime {
-                    self.lexer.next_token()?;
-                    true
-                } else {
-                    false
-                };
-                let (pname, _) = self.expect_ident("parameter")?;
-                self.expect(&TokenKind::Colon, "`:`")?;
-                let pat = self.parse_type_pat(&gparams)?;
-                param_pats.push((pname, pat, is_ct));
-                if self.lexer.peek()?.kind == TokenKind::Comma {
-                    self.lexer.next_token()?;
-                }
-            }
-            self.expect(&TokenKind::RParen, "`)`")?;
+            let (_, param_pats) = self.parse_method_param_pats(&gparams, false)?;
             let ret_pat = if self.lexer.peek()?.kind == TokenKind::Arrow {
                 self.lexer.next_token()?;
                 Some(self.parse_type_pat(&gparams)?)
@@ -2776,6 +4120,7 @@ impl SinglePassCompiler {
         self.scopes.clear();
         self.pending_stmts.clear();
         self.defers.clear();
+        self.local_slice_tainted_slots.clear();
         self.in_defer_depth = 0;
         self.scope_depth = 1;
         self.in_parallel_depth = 0;
@@ -2793,8 +4138,28 @@ impl SinglePassCompiler {
                 false
             };
             let (pname, pspan) = self.expect_ident("parameter")?;
-            self.expect(&TokenKind::Colon, "`:`")?;
-            let pty = self.parse_type()?;
+            let pty = if self.lexer.peek()?.kind == TokenKind::Colon {
+                self.lexer.next_token()?;
+                self.parse_type()?
+            } else if params.is_empty() && pname == "self" {
+                self.type_param_env.get("Self").cloned().ok_or_else(|| {
+                    Diagnostic::error(
+                        "E0009",
+                        "`self` without `: <Type>` is only valid inside an `impl` or `trait` method",
+                        pspan,
+                        "no `Self` type in scope",
+                    )
+                    .with_fix("move this method inside `impl MyType { ... }` or write `self: MyType`")
+                })?
+            } else {
+                return Err(Diagnostic::error(
+                    "E0009",
+                    format!("parameter `{pname}` requires `: <Type>`"),
+                    pspan,
+                    "missing parameter type",
+                )
+                .with_fix(format!("annotate `{pname}: int`")));
+            };
             if is_ct_param && pty.is_linear() {
                 return Err(Diagnostic::error(
                     "E0403",
@@ -3392,6 +4757,54 @@ impl SinglePassCompiler {
         Ok(())
     }
 
+    fn type_contains_slice(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Slice { .. } => true,
+            Type::Array(elem, _) => self.type_contains_slice(elem),
+            Type::Struct(sname) => {
+                if let Some(adt) = self.adts.get(sname) {
+                    return adt
+                        .variants
+                        .iter()
+                        .any(|v| v.payload_tys.iter().any(|pt| self.type_contains_slice(pt)));
+                }
+                if let Some(ls) = self.logical_structs.get(sname) {
+                    return ls
+                        .logical_fields
+                        .iter()
+                        .any(|f| self.type_contains_slice(&f.ty));
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn expr_uses_local_frame_slice(expr: &SirExpr, tainted_slots: &HashSet<usize>) -> bool {
+        match expr {
+            SirExpr::Var(s) | SirExpr::FieldLoad { base_slot: s, .. } => {
+                tainted_slots.contains(s)
+            }
+            SirExpr::StdCall {
+                func: StdFn::SliceFromArray | StdFn::SliceFromBuf,
+                ..
+            } => true,
+            SirExpr::StdCall { args, .. } | SirExpr::Call { args, .. } => args
+                .iter()
+                .any(|a| Self::expr_uses_local_frame_slice(a, tainted_slots)),
+            SirExpr::StructLit { fields, .. } | SirExpr::ArrayLit { elems: fields, .. } => fields
+                .iter()
+                .any(|f| Self::expr_uses_local_frame_slice(f, tainted_slots)),
+            SirExpr::Select {
+                then_val, else_val, ..
+            } => {
+                Self::expr_uses_local_frame_slice(then_val, tainted_slots)
+                    || Self::expr_uses_local_frame_slice(else_val, tainted_slots)
+            }
+            _ => false,
+        }
+    }
+
     fn spill_struct_expr_to_slot(
         &mut self,
         expr: SirExpr,
@@ -3401,7 +4814,11 @@ impl SinglePassCompiler {
         if let SirExpr::Var(s) = expr {
             return s;
         }
+        let tainted = Self::expr_uses_local_frame_slice(&expr, &self.local_slice_tainted_slots);
         let slot = self.alloc_local("__agg_tmp".to_string(), ty.clone());
+        if tainted {
+            self.local_slice_tainted_slots.insert(slot);
+        }
         let fixed = match expr {
             SirExpr::StructLit { fields, .. } => SirExpr::StructLit { slot, fields },
             other => other,
@@ -3435,11 +4852,58 @@ impl SinglePassCompiler {
                     })
                     .collect()
             }
+            Type::Str | Type::Slice { mutable: false, .. } => {
+                if let SirExpr::StdCall {
+                    func: StdFn::FatPtrMake,
+                    args,
+                } = expr
+                {
+                    if args.len() == 2 {
+                        return args;
+                    }
+                    return vec![SirExpr::Int(0), SirExpr::Int(0)];
+                }
+                if matches!(expr, SirExpr::Var(_) | SirExpr::StrId(_)) {
+                    return vec![
+                        SirExpr::StdCall {
+                            func: StdFn::FatPtrRawPtr,
+                            args: vec![expr.clone()],
+                        },
+                        SirExpr::StdCall {
+                            func: StdFn::FatPtrRawLen,
+                            args: vec![expr],
+                        },
+                    ];
+                }
+                let tainted =
+                    Self::expr_uses_local_frame_slice(&expr, &self.local_slice_tainted_slots);
+                let tmp = self.alloc_local("__fat_val".to_string(), ty.clone());
+                if tainted {
+                    self.local_slice_tainted_slots.insert(tmp);
+                }
+                stmts_out.push(SirStmt::Let {
+                    slot: tmp,
+                    init: expr,
+                });
+                vec![
+                    SirExpr::StdCall {
+                        func: StdFn::FatPtrRawPtr,
+                        args: vec![SirExpr::Var(tmp)],
+                    },
+                    SirExpr::StdCall {
+                        func: StdFn::FatPtrRawLen,
+                        args: vec![SirExpr::Var(tmp)],
+                    },
+                ]
+            }
             Type::Array(elem, len) if *len <= 64 => {
                 let base_slot = match expr {
                     SirExpr::Var(s) => s,
                     SirExpr::ArrayLit { elems, .. }
-                        if !matches!(elem.as_ref(), Type::Struct(_) | Type::Array(_, _)) =>
+                        if !matches!(
+                            elem.as_ref(),
+                            Type::Struct(_) | Type::Array(_, _) | Type::Str | Type::Slice { .. }
+                        ) =>
                     {
                         return elems;
                     }
@@ -3607,6 +5071,11 @@ impl SinglePassCompiler {
                 };
 
                 let slot = self.alloc_local(name.clone(), declared_ty.clone());
+                let init_tainted = self.type_contains_slice(&declared_ty)
+                    && Self::expr_uses_local_frame_slice(&init.sir, &self.local_slice_tainted_slots);
+                if init_tainted {
+                    self.local_slice_tainted_slots.insert(slot);
+                }
                 match &mut init.sir {
                     SirExpr::ArrayLit { slot: s, elems } => {
                         if let Type::Array(ref elem_decl, _) = declared_ty {
@@ -3780,6 +5249,29 @@ impl SinglePassCompiler {
                     }
                     let expected = self.current_ret_ty.clone();
                     self.verify_type_compat(&expected, &val.ty, ret_tok.span, "return value")?;
+                    if self.type_contains_slice(&expected)
+                        && Self::expr_uses_local_frame_slice(
+                            &val.sir,
+                            &self.local_slice_tainted_slots,
+                        )
+                    {
+                        return Err(Diagnostic::error(
+                            "E0704",
+                            format!(
+                                "cannot return `{}` containing a slice derived from a stack-local array or buffer in `{}` (stack frame is deallocated on return)",
+                                self.pretty_type_display(&expected),
+                                self.current_fn_name
+                            ),
+                            ret_tok.span,
+                            "stack-local slice would dangle after `return`",
+                        )
+                        .with_why(
+                            "Golda enforces 100% memory-safe zero-copy slices without `'a` lifetime annotations by ensuring returned slices originate from caller slice parameters (`&[T]`) rather than stack-local arrays.",
+                        )
+                        .with_fix(
+                            "pass the backing slice `&[T]` in as a function parameter, or return an owned value (`[T; N]` / `OwnedBuf`) instead",
+                        ));
+                    }
                     if !self.current_ensures.is_empty() {
                         self.verify_ensures_on_return(Some(&val), ret_tok.span)?;
                     }
@@ -4452,6 +5944,11 @@ impl SinglePassCompiler {
                 continue;
             }
             let b_slot = self.alloc_local(bname.clone(), pty.clone());
+            if self.local_slice_tainted_slots.contains(&scrut_slot)
+                && self.type_contains_slice(pty)
+            {
+                self.local_slice_tainted_slots.insert(b_slot);
+            }
             let init_expr = match pty {
                 Type::Struct(_) => SirExpr::StructLit {
                     slot: b_slot,
@@ -4462,6 +5959,19 @@ impl SinglePassCompiler {
                             offset_slots: fi,
                         })
                         .collect(),
+                },
+                Type::Str | Type::Slice { mutable: false, .. } => SirExpr::StdCall {
+                    func: StdFn::FatPtrMake,
+                    args: vec![
+                        SirExpr::FieldLoad {
+                            base_slot: scrut_slot,
+                            offset_slots: f_indices[0],
+                        },
+                        SirExpr::FieldLoad {
+                            base_slot: scrut_slot,
+                            offset_slots: f_indices[1],
+                        },
+                    ],
                 },
                 Type::Array(elem, len) => {
                     let _ = (elem, len);
@@ -5287,6 +6797,14 @@ impl SinglePassCompiler {
 
                     self.verify_type_compat(&b.declared_ty, &val_ty, op_tok.span, &b.name)?;
                     let wrapped_sir = Self::wrap_sir_to_type(val_sir, &b.declared_ty);
+                    if self.type_contains_slice(&b.declared_ty)
+                        && Self::expr_uses_local_frame_slice(
+                            &wrapped_sir,
+                            &self.local_slice_tainted_slots,
+                        )
+                    {
+                        self.local_slice_tainted_slots.insert(slot);
+                    }
                     self.scopes[binding_idx].ty = match &b.declared_ty {
                         Type::BitInt { .. } | Type::F32 => b.declared_ty.clone(),
                         _ => val_ty,
@@ -6533,6 +8051,252 @@ impl SinglePassCompiler {
                 TokenKind::Dot => {
                     let dot_tok = self.lexer.next_token()?;
                     let (fname, fspan) = self.expect_ident("field or method")?;
+                    let is_call = self.lexer.peek()?.kind == TokenKind::LParen;
+
+                    // 1. Built-in zero-copy `str` & `&[T]` / `[T; N]` methods when followed by `(` (or `.len`)!
+                    if let Type::Str = &base.ty.clone() {
+                        if fname == "len" {
+                            if is_call {
+                                self.lexer.next_token()?;
+                                self.expect(&TokenKind::RParen, "`)`")?;
+                            }
+                            if let Some(ComptimeVal::Str(ref st)) = base.comptime {
+                                let l = st.len() as i64;
+                                base = ExprOut::simple(
+                                    SirExpr::Int(l),
+                                    Type::Int(Interval::exact(l)),
+                                    Some(ComptimeVal::Int(l)),
+                                );
+                            } else {
+                                base = ExprOut::simple(
+                                    SirExpr::StdCall {
+                                        func: StdFn::StrLen,
+                                        args: vec![base.sir],
+                                    },
+                                    Type::Int(Interval::range(0, Interval::MAX_I64)),
+                                    None,
+                                );
+                            }
+                            continue;
+                        }
+                        if is_call {
+                            match fname.as_str() {
+                                "is_empty" => {
+                                    self.lexer.next_token()?;
+                                    self.expect(&TokenKind::RParen, "`)`")?;
+                                    base = ExprOut::simple(
+                                        SirExpr::Binary {
+                                            op: BinOp::Eq,
+                                            lhs: Box::new(SirExpr::StdCall {
+                                                func: StdFn::StrLen,
+                                                args: vec![base.sir],
+                                            }),
+                                            rhs: Box::new(SirExpr::Int(0)),
+                                            lhs_iv: Interval::range(0, Interval::MAX_I64),
+                                            rhs_iv: Interval::exact(0),
+                                        },
+                                        Type::Bool,
+                                        None,
+                                    );
+                                    continue;
+                                }
+                                "trim" => {
+                                    self.lexer.next_token()?;
+                                    self.expect(&TokenKind::RParen, "`)`")?;
+                                    base = ExprOut::simple(
+                                        SirExpr::StdCall {
+                                            func: StdFn::StrTrim,
+                                            args: vec![base.sir],
+                                        },
+                                        Type::Str,
+                                        None,
+                                    );
+                                    continue;
+                                }
+                                "slice" | "subslice" => {
+                                    self.lexer.next_token()?;
+                                    let st = self.parse_expr()?;
+                                    self.expect(&TokenKind::Comma, "`,` in `.slice(start, end)`")?;
+                                    let en = self.parse_expr()?;
+                                    self.expect(&TokenKind::RParen, "`)`")?;
+                                    self.verify_type_compat(&Type::int(), &st.ty, fspan, "start")?;
+                                    self.verify_type_compat(&Type::int(), &en.ty, fspan, "end")?;
+                                    base = ExprOut::simple(
+                                        SirExpr::StdCall {
+                                            func: StdFn::StrSlice,
+                                            args: vec![base.sir, st.sir, en.sir],
+                                        },
+                                        Type::Str,
+                                        None,
+                                    );
+                                    continue;
+                                }
+                                "byte_at" => {
+                                    self.lexer.next_token()?;
+                                    let idx = self.parse_expr()?;
+                                    self.expect(&TokenKind::RParen, "`)`")?;
+                                    self.verify_type_compat(&Type::int(), &idx.ty, fspan, "index")?;
+                                    base = ExprOut::simple(
+                                        SirExpr::StdCall {
+                                            func: StdFn::StrByteAt,
+                                            args: vec![base.sir, idx.sir],
+                                        },
+                                        Type::int(),
+                                        None,
+                                    );
+                                    continue;
+                                }
+                                "starts_with" | "ends_with" | "contains" | "eq_ignore_case" => {
+                                    self.lexer.next_token()?;
+                                    let pat = self.parse_expr()?;
+                                    self.expect(&TokenKind::RParen, "`)`")?;
+                                    self.verify_type_compat(&Type::Str, &pat.ty, fspan, &fname)?;
+                                    let sfn = match fname.as_str() {
+                                        "starts_with" => StdFn::StrStartsWith,
+                                        "ends_with" => StdFn::StrEndsWith,
+                                        "contains" => StdFn::StrContains,
+                                        _ => StdFn::StrEqIgnoreCase,
+                                    };
+                                    base = ExprOut::simple(
+                                        SirExpr::StdCall {
+                                            func: sfn,
+                                            args: vec![base.sir, pat.sir],
+                                        },
+                                        Type::Bool,
+                                        None,
+                                    );
+                                    continue;
+                                }
+                                "find" => {
+                                    self.lexer.next_token()?;
+                                    let pat = self.parse_expr()?;
+                                    self.expect(&TokenKind::RParen, "`)`")?;
+                                    self.verify_type_compat(&Type::Str, &pat.ty, fspan, "find")?;
+                                    base = ExprOut::simple(
+                                        SirExpr::StdCall {
+                                            func: StdFn::StrFind,
+                                            args: vec![base.sir, pat.sir],
+                                        },
+                                        Type::int(),
+                                        None,
+                                    );
+                                    continue;
+                                }
+                                "parse_int" => {
+                                    self.lexer.next_token()?;
+                                    self.expect(&TokenKind::RParen, "`)`")?;
+                                    base = ExprOut::simple(
+                                        SirExpr::StdCall {
+                                            func: StdFn::StrParseInt,
+                                            args: vec![base.sir],
+                                        },
+                                        Type::int(),
+                                        None,
+                                    );
+                                    continue;
+                                }
+                                "parse_float" => {
+                                    self.lexer.next_token()?;
+                                    self.expect(&TokenKind::RParen, "`)`")?;
+                                    base = ExprOut::simple(
+                                        SirExpr::StdCall {
+                                            func: StdFn::StrParseFloat,
+                                            args: vec![base.sir],
+                                        },
+                                        Type::float(),
+                                        None,
+                                    );
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+
+                    if let Type::Slice { elem, mutable } = base.ty.clone() {
+                        if fname == "len" {
+                            if is_call {
+                                self.lexer.next_token()?;
+                                self.expect(&TokenKind::RParen, "`)`")?;
+                            }
+                            base = ExprOut::simple(
+                                SirExpr::StdCall {
+                                    func: StdFn::SliceLen,
+                                    args: vec![base.sir],
+                                },
+                                Type::Int(Interval::range(0, Interval::MAX_I64)),
+                                None,
+                            );
+                            continue;
+                        }
+                        if is_call {
+                            match fname.as_str() {
+                                "is_empty" => {
+                                    self.lexer.next_token()?;
+                                    self.expect(&TokenKind::RParen, "`)`")?;
+                                    base = ExprOut::simple(
+                                        SirExpr::Binary {
+                                            op: BinOp::Eq,
+                                            lhs: Box::new(SirExpr::StdCall {
+                                                func: StdFn::SliceLen,
+                                                args: vec![base.sir],
+                                            }),
+                                            rhs: Box::new(SirExpr::Int(0)),
+                                            lhs_iv: Interval::range(0, Interval::MAX_I64),
+                                            rhs_iv: Interval::exact(0),
+                                        },
+                                        Type::Bool,
+                                        None,
+                                    );
+                                    continue;
+                                }
+                                "slice" | "subslice" => {
+                                    self.lexer.next_token()?;
+                                    let st = self.parse_expr()?;
+                                    self.expect(&TokenKind::Comma, "`,` in `.slice(start, end)`")?;
+                                    let en = self.parse_expr()?;
+                                    self.expect(&TokenKind::RParen, "`)`")?;
+                                    self.verify_type_compat(&Type::int(), &st.ty, fspan, "start")?;
+                                    self.verify_type_compat(&Type::int(), &en.ty, fspan, "end")?;
+                                    let elem_sz = elem.byte_size(&self.structs).max(1) as u8;
+                                    base = ExprOut::simple(
+                                        SirExpr::StdCall {
+                                            func: StdFn::SliceSubslice { elem_size: elem_sz },
+                                            args: vec![base.sir, st.sir, en.sir],
+                                        },
+                                        Type::Slice { elem, mutable },
+                                        None,
+                                    );
+                                    continue;
+                                }
+                                "sum" if elem.is_int() => {
+                                    self.lexer.next_token()?;
+                                    self.expect(&TokenKind::RParen, "`)`")?;
+                                    let elem_size = elem.byte_size(&self.structs).max(1) as u8;
+                                    let (signed, bits) = match *elem {
+                                        Type::BitInt { signed, bits } => (signed, bits),
+                                        Type::Bool => (false, 1),
+                                        _ => (true, 64),
+                                    };
+                                    base = ExprOut::simple(
+                                        SirExpr::StdCall {
+                                            func: StdFn::SliceSum {
+                                                elem_size,
+                                                signed,
+                                                bits,
+                                            },
+                                            args: vec![base.sir],
+                                        },
+                                        Type::int(),
+                                        None,
+                                    );
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+
                     match &base.ty.clone() {
                         Type::Struct(sname) => {
                             // Built-in ergonomic `Option` / `Result` methods!
@@ -6584,8 +8348,6 @@ impl SinglePassCompiler {
                                             fspan,
                                             "unwrap_or",
                                         )?;
-                                        let res_slot =
-                                            self.alloc_local("__unwrap_or".into(), inner_ty.clone());
                                         let cond = SirExpr::Binary {
                                             op: BinOp::Eq,
                                             lhs: Box::new(tag_e),
@@ -6594,6 +8356,8 @@ impl SinglePassCompiler {
                                             rhs_iv: Interval::exact(ok_tag),
                                         };
                                         if matches!(inner_ty, Type::Struct(_)) {
+                                            let res_slot = self
+                                                .alloc_local("__unwrap_or".into(), inner_ty.clone());
                                             let zero_fields: Vec<SirExpr> = f_indices
                                                 .iter()
                                                 .map(|_| SirExpr::Int(0))
@@ -6640,6 +8404,41 @@ impl SinglePassCompiler {
                                                 inner_ty,
                                                 None,
                                             );
+                                        } else if matches!(
+                                            inner_ty,
+                                            Type::Str | Type::Slice { mutable: false, .. }
+                                        ) {
+                                            // Branchless 2-`cmov` `FatPtrMake(Select(ptr), Select(len))`!
+                                            let fb_leaves = self.extract_value_leaf_exprs(
+                                                fallback.sir,
+                                                &inner_ty,
+                                                &mut m_stmts,
+                                            );
+                                            let sel_ptr = SirExpr::Select {
+                                                cond: Box::new(cond.clone()),
+                                                then_val: Box::new(SirExpr::FieldLoad {
+                                                    base_slot: b_slot,
+                                                    offset_slots: f_indices[0],
+                                                }),
+                                                else_val: Box::new(fb_leaves[0].clone()),
+                                            };
+                                            let sel_len = SirExpr::Select {
+                                                cond: Box::new(cond),
+                                                then_val: Box::new(SirExpr::FieldLoad {
+                                                    base_slot: b_slot,
+                                                    offset_slots: f_indices[1],
+                                                }),
+                                                else_val: Box::new(fb_leaves[1].clone()),
+                                            };
+                                            self.pending_stmts.extend(m_stmts);
+                                            base = ExprOut::simple(
+                                                SirExpr::StdCall {
+                                                    func: StdFn::FatPtrMake,
+                                                    args: vec![sel_ptr, sel_len],
+                                                },
+                                                inner_ty,
+                                                None,
+                                            );
                                         } else {
                                             let ok_load = Self::wrap_sir_to_type(
                                                 SirExpr::FieldLoad {
@@ -6681,17 +8480,7 @@ impl SinglePassCompiler {
                                                 crate::adt_generics::AdtKind::Result { .. },
                                                 "is_err",
                                             ) => 1i64,
-                                            _ => {
-                                                return Err(Diagnostic::error(
-                                                    "E0012",
-                                                    format!(
-                                                        "method `{fname}` is not defined on `{}`",
-                                                        adt.display_name
-                                                    ),
-                                                    fspan,
-                                                    "invalid ADT predicate method",
-                                                ));
-                                            }
+                                            _ => unreachable!(),
                                         };
                                         self.pending_stmts.extend(m_stmts);
                                         base = ExprOut::simple(
@@ -6710,6 +8499,18 @@ impl SinglePassCompiler {
                                 }
                             }
 
+                            // 2. Zero-vtable `impl` / `trait` instance method call `s.method(...)`!
+                            if is_call {
+                                if let Some(dispatched) = self.try_dispatch_instance_method(
+                                    base.clone(),
+                                    &fname,
+                                    dot_tok.span.merge(fspan),
+                                )? {
+                                    base = dispatched;
+                                    continue;
+                                }
+                            }
+
                             if let Some(lstruct) = self.logical_structs.get(sname).cloned() {
                                 let lf = lstruct
                                     .logical_fields
@@ -6724,12 +8525,21 @@ impl SinglePassCompiler {
                                             .collect();
                                         let mut d = Diagnostic::error(
                                             "E0012",
-                                            format!("struct `{sname}` has no field `{fname}`"),
+                                            format!(
+                                                "`{}` has no {} `{fname}`",
+                                                self.pretty_type_display(&Type::Struct(sname.clone())),
+                                                if is_call { "method" } else { "field" }
+                                            ),
                                             fspan,
-                                            "unknown field",
+                                            if is_call { "unknown method" } else { "unknown field" },
                                         );
                                         if let Some(sug) = suggest_closest(&fname, cands) {
                                             d = d.with_fix(format!("did you mean `.{sug}`?"));
+                                        } else if is_call {
+                                            d = d.with_fix(format!(
+                                                "define `fn {fname}(self, ...)` inside `impl {} {{ ... }}`",
+                                                self.pretty_type_display(&Type::Struct(sname.clone()))
+                                            ));
                                         }
                                         d
                                     })?;
@@ -6747,6 +8557,11 @@ impl SinglePassCompiler {
                                 if matches!(lf.ty, Type::Struct(_)) {
                                     let sub_slot =
                                         self.alloc_local("__field_sub".into(), lf.ty.clone());
+                                    if self.local_slice_tainted_slots.contains(&base_slot)
+                                        && self.type_contains_slice(&lf.ty)
+                                    {
+                                        self.local_slice_tainted_slots.insert(sub_slot);
+                                    }
                                     let fields: Vec<SirExpr> = (0..lf.qword_len)
                                         .map(|k| SirExpr::FieldLoad {
                                             base_slot,
@@ -6762,6 +8577,27 @@ impl SinglePassCompiler {
                                     });
                                     base =
                                         ExprOut::simple(SirExpr::Var(sub_slot), lf.ty, None);
+                                } else if matches!(
+                                    lf.ty,
+                                    Type::Str | Type::Slice { mutable: false, .. }
+                                ) {
+                                    base = ExprOut::simple(
+                                        SirExpr::StdCall {
+                                            func: StdFn::FatPtrMake,
+                                            args: vec![
+                                                SirExpr::FieldLoad {
+                                                    base_slot,
+                                                    offset_slots: lf.qword_offset,
+                                                },
+                                                SirExpr::FieldLoad {
+                                                    base_slot,
+                                                    offset_slots: lf.qword_offset + 1,
+                                                },
+                                            ],
+                                        },
+                                        lf.ty,
+                                        None,
+                                    );
                                 } else if matches!(lf.ty, Type::Array(_, _)) {
                                     let arr_slot =
                                         self.alloc_local("__field_arr".into(), lf.ty.clone());
@@ -6810,17 +8646,19 @@ impl SinglePassCompiler {
                                     .iter()
                                     .position(|(n, _)| *n == fname)
                                     .ok_or_else(|| {
-                                        let cands: Vec<&str> =
-                                            sdef.fields.iter().map(|(n, _)| n.as_str()).collect();
+                                        let disp = self.pretty_type_display(&Type::Struct(sname.clone()));
                                         let mut d = Diagnostic::error(
                                             "E0012",
-                                            format!("struct `{sname}` has no field `{fname}`"),
+                                            format!(
+                                                "`{disp}` has no {} `{fname}`",
+                                                if is_call { "method" } else { "field" }
+                                            ),
                                             fspan,
-                                            "unknown field",
+                                            if is_call { "unknown method" } else { "unknown field" },
                                         );
-                                        if let Some(sug) = suggest_closest(&fname, cands) {
-                                            d = d.with_fix(format!("did you mean `.{sug}`?"));
-                                        }
+                                        d = d.with_fix(format!(
+                                            "define `fn {fname}(self, ...)` inside `impl {disp} {{ ... }}`"
+                                        ));
                                         d
                                     })?;
                                 let fty = sdef.fields[pos].1.clone();
@@ -6846,7 +8684,7 @@ impl SinglePassCompiler {
                             }
                         }
                         Type::Array(_, n) if fname == "len" => {
-                            if self.lexer.peek()?.kind == TokenKind::LParen {
+                            if is_call {
                                 self.lexer.next_token()?;
                                 self.expect(&TokenKind::RParen, "`)`")?;
                             }
@@ -6857,39 +8695,34 @@ impl SinglePassCompiler {
                                 Some(ComptimeVal::Int(len_i64)),
                             );
                         }
-                        Type::Str if fname == "len" => {
-                            if self.lexer.peek()?.kind == TokenKind::LParen {
-                                self.lexer.next_token()?;
-                                self.expect(&TokenKind::RParen, "`)`")?;
-                            }
-                            if let Some(ComptimeVal::Str(ref st)) = base.comptime {
-                                let l = st.len() as i64;
-                                base = ExprOut::simple(
-                                    SirExpr::Int(l),
-                                    Type::Int(Interval::exact(l)),
-                                    Some(ComptimeVal::Int(l)),
-                                );
-                            } else {
-                                base = ExprOut::simple(
-                                    SirExpr::StdCall {
-                                        func: StdFn::StrLen,
-                                        args: vec![base.sir],
-                                    },
-                                    Type::Int(Interval::range(0, Interval::MAX_I64)),
-                                    None,
-                                );
-                            }
-                        }
                         other => {
+                            if is_call {
+                                if let Some(dispatched) = self.try_dispatch_instance_method(
+                                    base.clone(),
+                                    &fname,
+                                    dot_tok.span.merge(fspan),
+                                )? {
+                                    base = dispatched;
+                                    continue;
+                                }
+                            }
+                            let disp = self.pretty_type_display(other);
                             return Err(Diagnostic::error(
                                 "E0012",
                                 format!(
-                                    "no field `{fname}` on type `{}`",
-                                    other.display()
+                                    "no {} `{fname}` on type `{disp}`",
+                                    if is_call { "method" } else { "field" }
                                 ),
                                 fspan,
-                                "unknown field access",
-                            ));
+                                if is_call {
+                                    "unknown method"
+                                } else {
+                                    "unknown field access"
+                                },
+                            )
+                            .with_fix(format!(
+                                "define `fn {fname}(self, ...)` inside `impl {disp} {{ ... }}`"
+                            )));
                         }
                     }
                 }
@@ -7036,6 +8869,26 @@ impl SinglePassCompiler {
                                     q_tok.span,
                                     "`?` error type",
                                 )?;
+                                if self.type_contains_slice(ret_err_ty)
+                                    && self.local_slice_tainted_slots.contains(&tmp_slot)
+                                {
+                                    return Err(Diagnostic::error(
+                                        "E0704",
+                                        format!(
+                                            "cannot propagate `Err` of type `{}` referencing a stack-local buffer from `{}` via `?`",
+                                            ret_err_ty.display(),
+                                            self.current_fn_name
+                                        ),
+                                        q_tok.span,
+                                        "early-returning slice view into stack frame that is destroyed on return",
+                                    )
+                                    .with_why(
+                                        "Golda guarantees memory safety with zero runtime overhead and zero lifetime annotations by forbidding stack-frame slices from escaping their frame.",
+                                    )
+                                    .with_fix(
+                                        "use a caller-passed slice parameter, a `str` slice, or return a by-value `[T; N]` array instead",
+                                    ));
+                                }
                                 sret_vals[0] = SirExpr::Int(1); // `Err`
                                 let dst_err_indices =
                                     &ret_adt.variants[1].payload_field_indices[0];
@@ -7099,6 +8952,11 @@ impl SinglePassCompiler {
                     if matches!(unwrapped_ty, Type::Struct(_)) {
                         let out_slot =
                             self.alloc_local("__unwrap_ok".into(), unwrapped_ty.clone());
+                        if self.local_slice_tainted_slots.contains(&tmp_slot)
+                            && self.type_contains_slice(&unwrapped_ty)
+                        {
+                            self.local_slice_tainted_slots.insert(out_slot);
+                        }
                         let fields: Vec<SirExpr> = ok_indices
                             .iter()
                             .map(|&fi| SirExpr::FieldLoad {
@@ -7115,6 +8973,28 @@ impl SinglePassCompiler {
                         });
                         self.pending_stmts.extend(pre);
                         base = ExprOut::simple(SirExpr::Var(out_slot), unwrapped_ty, None);
+                    } else if matches!(
+                        unwrapped_ty,
+                        Type::Str | Type::Slice { mutable: false, .. }
+                    ) {
+                        self.pending_stmts.extend(pre);
+                        base = ExprOut::simple(
+                            SirExpr::StdCall {
+                                func: StdFn::FatPtrMake,
+                                args: vec![
+                                    SirExpr::FieldLoad {
+                                        base_slot: tmp_slot,
+                                        offset_slots: ok_indices[0],
+                                    },
+                                    SirExpr::FieldLoad {
+                                        base_slot: tmp_slot,
+                                        offset_slots: ok_indices[1],
+                                    },
+                                ],
+                            },
+                            unwrapped_ty,
+                            None,
+                        );
                     } else if matches!(unwrapped_ty, Type::Array(_, _)) {
                         let out_slot =
                             self.alloc_local("__unwrap_arr".into(), unwrapped_ty.clone());
@@ -7222,6 +9102,17 @@ impl SinglePassCompiler {
                 let inner = self.parse_expr()?;
                 self.expect(&TokenKind::RParen, "`)`")?;
                 Ok(inner)
+            }
+            TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr => {
+                let prim_ty = match tok.kind {
+                    TokenKind::TyInt => Type::int(),
+                    TokenKind::TyFloat => Type::float(),
+                    TokenKind::TyBool => Type::Bool,
+                    _ => Type::Str,
+                };
+                self.expect(&TokenKind::ColonColon, "`::` after primitive type")?;
+                let (mname, mspan) = self.expect_ident("associated function")?;
+                self.parse_assoc_method_call(prim_ty, &mname, tok.span.merge(mspan))
             }
             TokenKind::New => {
                 let (mut sname, sspan) = self.expect_ident("struct type after `new`")?;
@@ -9912,34 +11803,48 @@ impl SinglePassCompiler {
                     self.expect(&TokenKind::ColonColon, "`::` after generic type arguments")?;
                     match inst_ty {
                         Type::Struct(inst_name) => {
-                            if let Some(adt) = self.adts.get(&inst_name).cloned() {
-                                let (vname, vspan) = self.expect_ident("ADT variant")?;
-                                return self.parse_adt_variant_ctor(&adt, &vname, span.merge(vspan));
+                            if self.lexer.peek()?.kind == TokenKind::LBrace {
+                                let sdef = self
+                                    .structs
+                                    .iter()
+                                    .find(|s| s.name == inst_name)
+                                    .cloned()
+                                    .unwrap();
+                                return self.parse_struct_lit_body(&inst_name, &sdef, span);
                             }
-                            let sdef = self
-                                .structs
-                                .iter()
-                                .find(|s| s.name == inst_name)
-                                .cloned()
-                                .unwrap();
-                            return self.parse_struct_lit_body(&inst_name, &sdef, span);
+                            let (vname, vspan) =
+                                self.expect_ident("ADT variant or associated function")?;
+                            if let Some(adt) = self.adts.get(&inst_name).cloned() {
+                                if adt.variants.iter().any(|v| v.name == vname) {
+                                    return self.parse_adt_variant_ctor(
+                                        &adt,
+                                        &vname,
+                                        span.merge(vspan),
+                                    );
+                                }
+                            }
+                            return self.parse_assoc_method_call(
+                                Type::Struct(inst_name),
+                                &vname,
+                                span.merge(vspan),
+                            );
                         }
                         Type::Enum(inst_name) => {
-                            let (vname, vspan) = self.expect_ident("enum variant")?;
+                            let (vname, vspan) =
+                                self.expect_ident("enum variant or associated function")?;
                             let key = format!("{inst_name}::{vname}");
-                            let Some(ComptimeVal::Int(val)) = self.consts.get(&key).cloned() else {
-                                return Err(Diagnostic::error(
-                                    "E0012",
-                                    format!("enum `{inst_name}` has no variant `{vname}`"),
-                                    vspan,
-                                    "unknown variant",
+                            if let Some(ComptimeVal::Int(val)) = self.consts.get(&key).cloned() {
+                                return Ok(ExprOut::simple(
+                                    SirExpr::Int(val),
+                                    Type::Enum(inst_name),
+                                    Some(ComptimeVal::Int(val)),
                                 ));
-                            };
-                            return Ok(ExprOut::simple(
-                                SirExpr::Int(val),
+                            }
+                            return self.parse_assoc_method_call(
                                 Type::Enum(inst_name),
-                                Some(ComptimeVal::Int(val)),
-                            ));
+                                &vname,
+                                span.merge(vspan),
+                            );
                         }
                         _ => unreachable!(),
                     }
@@ -9948,25 +11853,115 @@ impl SinglePassCompiler {
             self.lexer = saved_lex;
         }
 
-        // Resolve type-parameter alias if `name` is bound in `type_param_env` (e.g. `T::{ ... }`)
+        // 1d. Type parameter / `Self` / Zig bit-width associated call (`T::default()`, `Self::origin()`, `u8::default()`)!
+        if self.lexer.peek()?.kind == TokenKind::ColonColon {
+            let assoc_ty_opt = if let Some(bt) = self.type_param_env.get(&name).cloned() {
+                if !matches!(bt, Type::Struct(_) | Type::Enum(_)) {
+                    Some(bt)
+                } else {
+                    None
+                }
+            } else if name == "f32" {
+                Some(Type::F32)
+            } else if name == "f64" {
+                Some(Type::float())
+            } else if let Ok(Some(zt)) = Type::parse_zig_width_type(&name) {
+                Some(zt)
+            } else {
+                None
+            };
+            if let Some(assoc_ty) = assoc_ty_opt {
+                self.lexer.next_token()?;
+                let (mname, mspan) = self.expect_ident("associated function")?;
+                return self.parse_assoc_method_call(assoc_ty, &mname, span.merge(mspan));
+            }
+        }
+
+        // 1e. Unquantified generic struct/enum associated call or variant (`Pair::new(1, "hi")`, `Option::Some("hi")`, `Result::Ok(x)`)!
+        if self.lexer.peek()?.kind == TokenKind::ColonColon
+            && !self.type_param_env.contains_key(&name)
+        {
+            if self.generic_structs.contains_key(&name) {
+                self.lexer.next_token()?;
+                let (mname, mspan) = self.expect_ident("associated function")?;
+                return self.parse_generic_type_assoc_call(&name, &mname, span.merge(mspan));
+            }
+            if self.generic_enums.contains_key(&name) {
+                let saved_lex = self.lexer.clone();
+                self.lexer.next_token()?;
+                let (vname, vspan) = self.expect_ident("variant or associated function")?;
+                if (name == "Option" && matches!(vname.as_str(), "None" | "Some"))
+                    || (name == "Result" && matches!(vname.as_str(), "Ok" | "Err"))
+                {
+                    // Delegate directly to prelude `None` / `Some` / `Ok` / `Err` HM-lite constructor!
+                    return self.parse_prelude_opt_res_ctor(&vname, span.merge(vspan));
+                }
+                if self.lexer.peek()?.kind == TokenKind::LParen {
+                    // Check if `vname` is an associated `impl` function on `name`!
+                    let has_assoc_fn = self.impl_blocks.iter().any(|ib| {
+                        matches!(&ib.target_pat, crate::adt_generics::TypePat::App { base, .. } if base == &name)
+                            && ib.methods.iter().any(|m| m.name == vname)
+                    });
+                    if has_assoc_fn {
+                        return self.parse_generic_type_assoc_call(
+                            &name,
+                            &vname,
+                            span.merge(vspan),
+                        );
+                    }
+                }
+                // Check if `expected_ty_hint` (or `current_ret_ty`) already names an instantiation of `name`!
+                let hint_inst = self
+                    .expected_ty_hint
+                    .clone()
+                    .or_else(|| Some(self.current_ret_ty.clone()));
+                if let Some(Type::Struct(sn)) = hint_inst {
+                    if self
+                        .generic_inst_origins
+                        .get(&sn)
+                        .is_some_and(|(b, _)| b == &name)
+                    {
+                        if let Some(adt) = self.adts.get(&sn).cloned() {
+                            if adt.variants.iter().any(|v| v.name == vname) {
+                                return self.parse_adt_variant_ctor(
+                                    &adt,
+                                    &vname,
+                                    span.merge(vspan),
+                                );
+                            }
+                        }
+                    }
+                }
+                self.lexer = saved_lex;
+            }
+        }
+
+        // Resolve type-parameter alias if `name` is bound in `type_param_env` (e.g. `T::{ ... }`, `Self::origin()`)
         let resolved_type_name = match self.type_param_env.get(&name) {
             Some(Type::Struct(s)) | Some(Type::Enum(s)) => s.clone(),
             _ => name.clone(),
         };
 
-        // 2a. Tagged-Union ADT variant `AdtName::Variant(...)` or `AdtName::UnitVariant`!
+        // 2a. Tagged-Union ADT variant `AdtName::Variant(...)` or `AdtName::assoc_fn(...)`!
         if let Some(adt) = self.adts.get(&resolved_type_name).cloned() {
             if matches!(
                 self.lexer.peek()?.kind,
                 TokenKind::ColonColon | TokenKind::Dot
             ) {
                 self.lexer.next_token()?;
-                let (vname, vspan) = self.expect_ident("ADT variant")?;
-                return self.parse_adt_variant_ctor(&adt, &vname, span.merge(vspan));
+                let (vname, vspan) = self.expect_ident("ADT variant or associated function")?;
+                if adt.variants.iter().any(|v| v.name == vname) {
+                    return self.parse_adt_variant_ctor(&adt, &vname, span.merge(vspan));
+                }
+                return self.parse_assoc_method_call(
+                    Type::Struct(resolved_type_name),
+                    &vname,
+                    span.merge(vspan),
+                );
             }
         }
 
-        // 2b. Enum variant `EnumName::Variant` or `EnumName.Variant`
+        // 2b. Enum variant `EnumName::Variant` or associated `EnumName::assoc_fn(...)`!
         if self.enums.iter().any(|e| e.name == resolved_type_name)
             && matches!(
                 self.lexer.peek()?.kind,
@@ -9974,35 +11969,41 @@ impl SinglePassCompiler {
             )
         {
             self.lexer.next_token()?;
-            let (vname, vspan) = self.expect_ident("enum variant")?;
+            let (vname, vspan) = self.expect_ident("enum variant or associated function")?;
             let key = format!("{resolved_type_name}::{vname}");
-            let Some(ComptimeVal::Int(val)) = self.consts.get(&key).cloned() else {
-                let edef = self
-                    .enums
-                    .iter()
-                    .find(|e| e.name == resolved_type_name)
-                    .unwrap();
-                let cands: Vec<&str> = edef.variants.iter().map(|(n, _)| n.as_str()).collect();
-                let mut d = Diagnostic::error(
-                    "E0012",
-                    format!("enum `{resolved_type_name}` has no variant `{vname}`"),
-                    vspan,
-                    "unknown variant",
+            if let Some(ComptimeVal::Int(val)) = self.consts.get(&key).cloned() {
+                return Ok(ExprOut::simple(
+                    SirExpr::Int(val),
+                    Type::Enum(resolved_type_name),
+                    Some(ComptimeVal::Int(val)),
+                ));
+            }
+            if self.lexer.peek()?.kind == TokenKind::LParen {
+                return self.parse_assoc_method_call(
+                    Type::Enum(resolved_type_name),
+                    &vname,
+                    span.merge(vspan),
                 );
-                if let Some(sug) = suggest_closest(&vname, cands) {
-                    d = d.with_fix(format!("did you mean `{resolved_type_name}::{sug}`?"));
-                }
-                return Err(d);
-            };
-            return Ok(ExprOut::simple(
-                SirExpr::Int(val),
-                Type::Enum(resolved_type_name),
-                Some(ComptimeVal::Int(val)),
-            ));
+            }
+            let edef = self
+                .enums
+                .iter()
+                .find(|e| e.name == resolved_type_name)
+                .unwrap();
+            let cands: Vec<&str> = edef.variants.iter().map(|(n, _)| n.as_str()).collect();
+            let mut d = Diagnostic::error(
+                "E0012",
+                format!("enum `{resolved_type_name}` has no variant `{vname}`"),
+                vspan,
+                "unknown variant",
+            );
+            if let Some(sug) = suggest_closest(&vname, cands) {
+                d = d.with_fix(format!("did you mean `{resolved_type_name}::{sug}`?"));
+            }
+            return Err(d);
         }
 
-        // 3. Strict LL(1) Struct literal `StructName::{ f1: e1, f2: e2 }`
-        //    (or `new StructName { ... }` handled in `parse_primary`!)
+        // 3. Strict LL(1) Struct literal `StructName::{ f1: e1, f2: e2 }` OR associated `StructName::assoc(...)`!
         if matches!(
             self.lexer.peek()?.kind,
             TokenKind::ColonColon | TokenKind::LBrace
@@ -10018,7 +12019,15 @@ impl SinglePassCompiler {
             {
                 if self.lexer.peek()?.kind == TokenKind::ColonColon {
                     self.lexer.next_token()?;
-                    return self.parse_struct_lit_body(&resolved_type_name, &sdef, span);
+                    if self.lexer.peek()?.kind == TokenKind::LBrace {
+                        return self.parse_struct_lit_body(&resolved_type_name, &sdef, span);
+                    }
+                    let (mname, mspan) = self.expect_ident("associated function")?;
+                    return self.parse_assoc_method_call(
+                        Type::Struct(resolved_type_name),
+                        &mname,
+                        span.merge(mspan),
+                    );
                 }
                 if self.lexer.peek()?.kind == TokenKind::LBrace {
                     return Err(Diagnostic::error(
@@ -10044,127 +12053,11 @@ impl SinglePassCompiler {
             && !self.fn_sigs.contains_key(&name)
             && !self.generic_fns.contains_key(&name)
         {
-            if name == "None" && self.lexer.peek()?.kind != TokenKind::LParen {
-                let opt_ty = match &self.expected_ty_hint {
-                    Some(Type::Struct(sn))
-                        if self.adts.get(sn).is_some_and(|a| {
-                            matches!(a.kind, crate::adt_generics::AdtKind::Option { .. })
-                        }) =>
-                    {
-                        Type::Struct(sn.clone())
-                    }
-                    _ => {
-                        return Err(Diagnostic::error(
-                            "E0604",
-                            "cannot infer `T` for bare `None` without a type annotation",
-                            span,
-                            "type parameter `T` of `Option[T]` is unknown here",
-                        )
-                        .with_fix(
-                            "annotate the binding (`let x: Option[int] = None`) or write `Option::[int]::None`",
-                        ));
-                    }
-                };
-                let Type::Struct(ref sn) = opt_ty else {
-                    unreachable!()
-                };
-                let adt = self.adts[sn].clone();
-                return self.build_adt_variant_from_args(&adt, "None", Vec::new(), span);
-            }
-            if matches!(name.as_str(), "Some" | "Ok" | "Err")
-                && self.lexer.peek()?.kind == TokenKind::LParen
+            if (name == "None" && self.lexer.peek()?.kind != TokenKind::LParen)
+                || (matches!(name.as_str(), "Some" | "Ok" | "Err")
+                    && self.lexer.peek()?.kind == TokenKind::LParen)
             {
-                let outer_hint = self.expected_ty_hint.clone();
-                // Propagate inner payload type hint into `Some(inner)` / `Ok(inner)` / `Err(inner)`!
-                let inner_hint = match (&outer_hint, name.as_str()) {
-                    (Some(Type::Struct(sn)), "Some") => {
-                        self.adts.get(sn).and_then(|a| match &a.kind {
-                            crate::adt_generics::AdtKind::Option { some_ty } => {
-                                Some(some_ty.clone())
-                            }
-                            _ => None,
-                        })
-                    }
-                    (Some(Type::Struct(sn)), "Ok") => {
-                        self.adts.get(sn).and_then(|a| match &a.kind {
-                            crate::adt_generics::AdtKind::Result { ok_ty, .. } => {
-                                Some(ok_ty.clone())
-                            }
-                            _ => None,
-                        })
-                    }
-                    (Some(Type::Struct(sn)), "Err") => {
-                        self.adts.get(sn).and_then(|a| match &a.kind {
-                            crate::adt_generics::AdtKind::Result { err_ty, .. } => {
-                                Some(err_ty.clone())
-                            }
-                            _ => None,
-                        })
-                    }
-                    _ => None,
-                };
-                self.lexer.next_token()?; // `(`
-                let saved_h = self.expected_ty_hint.clone();
-                self.expected_ty_hint = inner_hint;
-                let arg_res = self.parse_expr();
-                self.expected_ty_hint = saved_h;
-                let arg = arg_res?;
-                let close = self.expect(&TokenKind::RParen, "`)`")?;
-                let arg_base_ty = match &arg.ty {
-                    Type::Int(_) => Type::int(),
-                    other => other.clone(),
-                };
-                let adt_ty = if name == "Some" {
-                    match &outer_hint {
-                        Some(Type::Struct(sn))
-                            if self.adts.get(sn).is_some_and(|a| {
-                                matches!(a.kind, crate::adt_generics::AdtKind::Option { .. })
-                            }) =>
-                        {
-                            Type::Struct(sn.clone())
-                        }
-                        _ => self.instantiate_generic_type(
-                            "Option",
-                            vec![crate::adt_generics::GenericArg::TypeArg(arg_base_ty)],
-                            span.merge(close.span),
-                        )?,
-                    }
-                } else {
-                    // `Ok` or `Err`: resolve `[T, E]` from `outer_hint` (or `current_ret_ty`!)
-                    let hint_res = outer_hint.or_else(|| Some(self.current_ret_ty.clone()));
-                    match hint_res {
-                        Some(Type::Struct(sn))
-                            if self.adts.get(&sn).is_some_and(|a| {
-                                matches!(a.kind, crate::adt_generics::AdtKind::Result { .. })
-                            }) =>
-                        {
-                            Type::Struct(sn)
-                        }
-                        _ => {
-                            return Err(Diagnostic::error(
-                                "E0604",
-                                format!(
-                                    "cannot infer full `Result[T, E]` type for `{name}(...)` without return/let type context"
-                                ),
-                                span.merge(close.span),
-                                "other type parameter of `Result[T, E]` is unknown here",
-                            )
-                            .with_fix(format!(
-                                "annotate `let r: Result[int, int] = {name}(...)` or write `Result::[int, int]::{name}(...)`"
-                            )));
-                        }
-                    }
-                };
-                let Type::Struct(ref sn) = adt_ty else {
-                    unreachable!()
-                };
-                let adt = self.adts[sn].clone();
-                return self.build_adt_variant_from_args(
-                    &adt,
-                    &name,
-                    vec![arg],
-                    span.merge(close.span),
-                );
+                return self.parse_prelude_opt_res_ctor(&name, span);
             }
         }
 
@@ -10609,6 +12502,113 @@ impl SinglePassCompiler {
         self.finish_user_fn_call_with_args(sig, args, span, end.span)
     }
 
+    fn parse_prelude_opt_res_ctor(
+        &mut self,
+        ctor_name: &str,
+        span: Span,
+    ) -> Result<ExprOut, Diagnostic> {
+        if ctor_name == "None" {
+            let opt_ty = match &self.expected_ty_hint {
+                Some(Type::Struct(sn))
+                    if self.adts.get(sn).is_some_and(|a| {
+                        matches!(a.kind, crate::adt_generics::AdtKind::Option { .. })
+                    }) =>
+                {
+                    Type::Struct(sn.clone())
+                }
+                _ => {
+                    return Err(Diagnostic::error(
+                        "E0604",
+                        "cannot infer `T` for `None` without a type annotation",
+                        span,
+                        "type parameter `T` of `Option[T]` is unknown here",
+                    )
+                    .with_fix(
+                        "annotate the binding (`let x: Option[int] = None`) or write `Option::[int]::None`",
+                    ));
+                }
+            };
+            let Type::Struct(ref sn) = opt_ty else {
+                unreachable!()
+            };
+            let adt = self.adts[sn].clone();
+            return self.build_adt_variant_from_args(&adt, "None", Vec::new(), span);
+        }
+
+        let outer_hint = self.expected_ty_hint.clone();
+        let inner_hint = match (&outer_hint, ctor_name) {
+            (Some(Type::Struct(sn)), "Some") => self.adts.get(sn).and_then(|a| match &a.kind {
+                crate::adt_generics::AdtKind::Option { some_ty } => Some(some_ty.clone()),
+                _ => None,
+            }),
+            (Some(Type::Struct(sn)), "Ok") => self.adts.get(sn).and_then(|a| match &a.kind {
+                crate::adt_generics::AdtKind::Result { ok_ty, .. } => Some(ok_ty.clone()),
+                _ => None,
+            }),
+            (Some(Type::Struct(sn)), "Err") => self.adts.get(sn).and_then(|a| match &a.kind {
+                crate::adt_generics::AdtKind::Result { err_ty, .. } => Some(err_ty.clone()),
+                _ => None,
+            }),
+            _ => None,
+        };
+        self.expect(&TokenKind::LParen, "`(`")?;
+        let saved_h = self.expected_ty_hint.clone();
+        self.expected_ty_hint = inner_hint;
+        let arg_res = self.parse_expr();
+        self.expected_ty_hint = saved_h;
+        let arg = arg_res?;
+        let close = self.expect(&TokenKind::RParen, "`)`")?;
+        let arg_base_ty = match &arg.ty {
+            Type::Int(_) => Type::int(),
+            other => other.clone(),
+        };
+        let adt_ty = if ctor_name == "Some" {
+            match &outer_hint {
+                Some(Type::Struct(sn))
+                    if self.adts.get(sn).is_some_and(|a| {
+                        matches!(a.kind, crate::adt_generics::AdtKind::Option { .. })
+                    }) =>
+                {
+                    Type::Struct(sn.clone())
+                }
+                _ => self.instantiate_generic_type(
+                    "Option",
+                    vec![crate::adt_generics::GenericArg::TypeArg(arg_base_ty)],
+                    span.merge(close.span),
+                )?,
+            }
+        } else {
+            let hint_res = outer_hint.or_else(|| Some(self.current_ret_ty.clone()));
+            match hint_res {
+                Some(Type::Struct(sn))
+                    if self.adts.get(&sn).is_some_and(|a| {
+                        matches!(a.kind, crate::adt_generics::AdtKind::Result { .. })
+                    }) =>
+                {
+                    Type::Struct(sn)
+                }
+                _ => {
+                    return Err(Diagnostic::error(
+                        "E0604",
+                        format!(
+                            "cannot infer full `Result[T, E]` type for `{ctor_name}(...)` without return/let type context"
+                        ),
+                        span.merge(close.span),
+                        "other type parameter of `Result[T, E]` is unknown here",
+                    )
+                    .with_fix(format!(
+                        "annotate `let r: Result[int, int] = {ctor_name}(...)` or write `Result::[int, int]::{ctor_name}(...)`"
+                    )));
+                }
+            }
+        };
+        let Type::Struct(ref sn) = adt_ty else {
+            unreachable!()
+        };
+        let adt = self.adts[sn].clone();
+        self.build_adt_variant_from_args(&adt, ctor_name, vec![arg], span.merge(close.span))
+    }
+
     fn finish_user_fn_call_with_args(
         &mut self,
         sig: FnSig,
@@ -10633,6 +12633,9 @@ impl SinglePassCompiler {
             ));
         }
 
+        let any_user_arg_tainted = args
+            .iter()
+            .any(|a| Self::expr_uses_local_frame_slice(&a.sir, &self.local_slice_tainted_slots));
         let has_struct_abi = matches!(sig.ret_ty, Type::Struct(_))
             || sig.params.iter().any(|(_, t)| matches!(t, Type::Struct(_)));
         let has_ct_params = sig.comptime_params.iter().any(|&c| c);
@@ -10769,6 +12772,9 @@ impl SinglePassCompiler {
                     args: sir_args,
                 }));
                 let res_slot = self.alloc_local("__call_res".into(), refined_ret_ty.clone());
+                if any_user_arg_tainted && self.type_contains_slice(&refined_ret_ty) {
+                    self.local_slice_tainted_slots.insert(res_slot);
+                }
                 let fields: Vec<SirExpr> = (0..n_qwords)
                     .map(|q| SirExpr::Index {
                         base_slot: sret_arr,

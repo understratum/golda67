@@ -806,8 +806,8 @@ fn eval_expr(
                         let val = av[idx + 1];
                         match tag {
                             1 => {
-                                if let Some(s) = strings.get(val as usize) {
-                                    stdout.push_str(s);
+                                if let Some(s) = resolve_interp_str(val, strings) {
+                                    stdout.push_str(&s);
                                 }
                             }
                             2 => stdout.push_str(if val != 0 { "true" } else { "false" }),
@@ -864,17 +864,15 @@ fn eval_expr(
                     mask
                 }
                 StdFn::Utf8IsValid => {
-                    let sid = av.first().copied().unwrap_or(0) as usize;
+                    let h = av.first().copied().unwrap_or(0);
                     i64::from(
-                        strings
-                            .get(sid)
+                        resolve_interp_str(h, strings)
                             .is_some_and(|s| std::str::from_utf8(s.as_bytes()).is_ok()),
                     )
                 }
                 StdFn::StrParseFloat => {
-                    let sid = av.first().copied().unwrap_or(0) as usize;
-                    let fv = strings
-                        .get(sid)
+                    let h = av.first().copied().unwrap_or(0);
+                    let fv = resolve_interp_str(h, strings)
                         .and_then(|s| crate::lexer::eisel_lemire_or_std_parse_f64(s.trim()))
                         .unwrap_or(0.0);
                     fv.to_bits() as i64
@@ -900,14 +898,109 @@ fn eval_expr(
                     };
                     out.to_bits() as i64
                 }
+                StdFn::StrLen => resolve_interp_str(av.first().copied().unwrap_or(0), strings)
+                    .map(|s| s.len() as i64)
+                    .unwrap_or(0),
+                StdFn::StrEq => {
+                    let s1 = resolve_interp_str(av.first().copied().unwrap_or(0), strings);
+                    let s2 = resolve_interp_str(av.get(1).copied().unwrap_or(0), strings);
+                    i64::from(matches!((s1, s2), (Some(a), Some(b)) if a == b))
+                }
+                StdFn::StrByteAt => {
+                    let idx = av.get(1).copied().unwrap_or(-1);
+                    resolve_interp_str(av.first().copied().unwrap_or(0), strings)
+                        .and_then(|s| {
+                            if idx >= 0 && (idx as usize) < s.len() {
+                                Some(s.as_bytes()[idx as usize] as i64)
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(-1)
+                }
+                StdFn::StrStartsWith => {
+                    let s1 = resolve_interp_str(av.first().copied().unwrap_or(0), strings);
+                    let s2 = resolve_interp_str(av.get(1).copied().unwrap_or(0), strings);
+                    i64::from(matches!((s1, s2), (Some(a), Some(b)) if a.starts_with(&b)))
+                }
+                StdFn::StrEndsWith => {
+                    let s1 = resolve_interp_str(av.first().copied().unwrap_or(0), strings);
+                    let s2 = resolve_interp_str(av.get(1).copied().unwrap_or(0), strings);
+                    i64::from(matches!((s1, s2), (Some(a), Some(b)) if a.ends_with(&b)))
+                }
+                StdFn::StrContains => {
+                    let s1 = resolve_interp_str(av.first().copied().unwrap_or(0), strings);
+                    let s2 = resolve_interp_str(av.get(1).copied().unwrap_or(0), strings);
+                    i64::from(matches!((s1, s2), (Some(a), Some(b)) if a.contains(&b)))
+                }
+                StdFn::StrFind => {
+                    let s1 = resolve_interp_str(av.first().copied().unwrap_or(0), strings);
+                    let s2 = resolve_interp_str(av.get(1).copied().unwrap_or(0), strings);
+                    match (s1, s2) {
+                        (Some(a), Some(b)) => a.find(&b).map(|i| i as i64).unwrap_or(-1),
+                        _ => -1,
+                    }
+                }
+                StdFn::StrParseInt => resolve_interp_str(av.first().copied().unwrap_or(0), strings)
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .unwrap_or(0),
+                StdFn::StrSlice => {
+                    let s = resolve_interp_str(av.first().copied().unwrap_or(0), strings)
+                        .unwrap_or_default();
+                    let len = s.len() as i64;
+                    let st = av.get(1).copied().unwrap_or(0).clamp(0, len) as usize;
+                    let en = av.get(2).copied().unwrap_or(0).clamp(st as i64, len) as usize;
+                    let sub = String::from_utf8_lossy(&s.as_bytes()[st..en]).into_owned();
+                    alloc_interp_str_heap(sub)
+                }
+                StdFn::StrTrim => {
+                    let s = resolve_interp_str(av.first().copied().unwrap_or(0), strings)
+                        .unwrap_or_default();
+                    alloc_interp_str_heap(s.trim_ascii().to_string())
+                }
+                StdFn::SliceSubslice { .. } => {
+                    let base_h = av.first().copied().unwrap_or(0);
+                    let elems = if base_h >= SLICE_HANDLE_BASE {
+                        read_interp_slice_heap((base_h - SLICE_HANDLE_BASE) as usize)
+                            .unwrap_or_default()
+                    } else if let Some(InterpVal::Array(arr)) = slots.get(base_h as usize) {
+                        arr.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    let len = elems.len() as i64;
+                    let st = av.get(1).copied().unwrap_or(0).clamp(0, len) as usize;
+                    let en = av.get(2).copied().unwrap_or(0).clamp(st as i64, len) as usize;
+                    alloc_interp_slice_heap(elems[st..en].to_vec())
+                }
+                StdFn::FatPtrRawPtr => av.first().copied().unwrap_or(-1) + 1,
+                StdFn::FatPtrMake => {
+                    let raw_ptr = av.first().copied().unwrap_or(0);
+                    let raw_len = av.get(1).copied().unwrap_or(0);
+                    if raw_ptr == 0 && raw_len == 0 {
+                        -1
+                    } else {
+                        raw_ptr - 1
+                    }
+                }
+                StdFn::FatPtrRawLen => {
+                    let h = av.first().copied().unwrap_or(0);
+                    if h >= SLICE_HANDLE_BASE {
+                        len_interp_slice_heap((h - SLICE_HANDLE_BASE) as usize) as i64
+                    } else {
+                        resolve_interp_str(h, strings)
+                            .map(|s| s.len() as i64)
+                            .unwrap_or(0)
+                    }
+                }
                 StdFn::StrEqIgnoreCase => {
-                    let s1 = strings.get(av.first().copied().unwrap_or(0) as usize);
-                    let s2 = strings.get(av.get(1).copied().unwrap_or(0) as usize);
-                    i64::from(matches!((s1, s2), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b)))
+                    let s1 = resolve_interp_str(av.first().copied().unwrap_or(0), strings);
+                    let s2 = resolve_interp_str(av.get(1).copied().unwrap_or(0), strings);
+                    i64::from(matches!((s1, s2), (Some(a), Some(b)) if a.eq_ignore_ascii_case(&b)))
                 }
                 StdFn::StrHash64 => {
                     let mut h: u64 = 0xcbf29ce484222325;
-                    if let Some(s) = strings.get(av.first().copied().unwrap_or(0) as usize) {
+                    if let Some(s) = resolve_interp_str(av.first().copied().unwrap_or(0), strings) {
                         for &b in s.as_bytes() {
                             h ^= u64::from(b);
                             h = h.wrapping_mul(0x100000001b3);
@@ -1173,15 +1266,42 @@ fn main() -> int {{
     Ok(num_programs)
 }
 
+const STR_HANDLE_BASE: i64 = 0x2000_0000;
 const SLICE_HANDLE_BASE: i64 = 0x4000_0000;
 
 std::thread_local! {
+    static INTERP_STR_HEAP: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     static INTERP_SLICE_HEAP: std::cell::RefCell<Vec<Vec<i64>>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn clear_interp_slice_heap() {
+    INTERP_STR_HEAP.with(|h| h.borrow_mut().clear());
     INTERP_SLICE_HEAP.with(|h| h.borrow_mut().clear());
+}
+
+fn alloc_interp_str_heap(s: String) -> i64 {
+    INTERP_STR_HEAP.with(|h| {
+        let mut heap = h.borrow_mut();
+        let id = heap.len();
+        heap.push(s);
+        STR_HANDLE_BASE + id as i64
+    })
+}
+
+fn resolve_interp_str(handle: i64, strings: &[String]) -> Option<String> {
+    if handle == -1 {
+        return Some(String::new());
+    }
+    if handle >= STR_HANDLE_BASE && handle < SLICE_HANDLE_BASE {
+        let id = (handle - STR_HANDLE_BASE) as usize;
+        INTERP_STR_HEAP.with(|h| h.borrow().get(id).cloned())
+    } else if handle >= 0 {
+        strings.get(handle as usize).cloned()
+    } else {
+        None
+    }
 }
 
 fn alloc_interp_slice_heap(vals: Vec<i64>) -> i64 {

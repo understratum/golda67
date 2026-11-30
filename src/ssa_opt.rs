@@ -629,7 +629,10 @@ fn run_gvn_memssa_block(
                 } else if let Some(k) = vk {
                     // Record non-trivial available expression for GVN!
                     if !matches!(k, ValueKey::SlotVer(_, _))
-                        && !matches!(locals[*slot].ty, Type::Array(_, _) | Type::Struct(_) | Type::Str)
+                        && !matches!(
+                            locals[*slot].ty,
+                            Type::Array(_, _) | Type::Struct(_) | Type::Str | Type::Slice { .. }
+                        )
                     {
                         state.gvn_available.insert(k, (*slot, new_ver));
                     }
@@ -648,7 +651,10 @@ fn run_gvn_memssa_block(
                     state.const_val.insert((*slot, new_ver), val.clone());
                 } else if let Some(k) = vk {
                     if !matches!(k, ValueKey::SlotVer(_, _))
-                        && !matches!(locals[*slot].ty, Type::Array(_, _) | Type::Struct(_) | Type::Str)
+                        && !matches!(
+                            locals[*slot].ty,
+                            Type::Array(_, _) | Type::Struct(_) | Type::Str | Type::Slice { .. }
+                        )
                     {
                         state.gvn_available.insert(k, (*slot, new_ver));
                     }
@@ -1204,6 +1210,39 @@ fn rewrite_expr_gvn_mem(expr: &mut SirExpr, state: &SsaMemState, report: &mut Su
             }
         }
         _ => {}
+    }
+
+    // 0. Algebraic `(ptr, len)` scalarization identity:
+    //    `FatPtrRawPtr(FatPtrMake(p, l))` -> `p`
+    //    `FatPtrRawLen|StrLen|SliceLen(FatPtrMake(p, l))` -> `l`
+    if let SirExpr::StdCall { func, args } = expr {
+        if args.len() == 1 {
+            if let SirExpr::StdCall {
+                func: StdFn::FatPtrMake,
+                args: inner,
+            } = &args[0]
+            {
+                if inner.len() == 2 {
+                    match func {
+                        StdFn::FatPtrRawPtr if is_side_effect_free(&inner[1]) => {
+                            *expr = inner[0].clone();
+                            report.ssa_gvn_eliminations += 1;
+                            report.estimated_cycles_saved += 2;
+                            return;
+                        }
+                        StdFn::FatPtrRawLen | StdFn::StrLen | StdFn::SliceLen
+                            if is_side_effect_free(&inner[0]) =>
+                        {
+                            *expr = inner[1].clone();
+                            report.ssa_gvn_eliminations += 1;
+                            report.estimated_cycles_saved += 2;
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 
     // 1. MemorySSA Store-to-Load Forwarding (`arr[idx]` or `buf_read(buf, idx)`)!

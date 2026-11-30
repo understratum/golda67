@@ -767,6 +767,20 @@ impl<'a> Aarch64Emitter<'a> {
                     self.emit_mov64_imm(8, 94);
                     self.emit32(0xD400_0001);
                 }
+                StdFn::FatPtrRawPtr => {
+                    self.emit_expr(&args[0]);
+                }
+                StdFn::FatPtrRawLen => {
+                    self.emit_expr(&args[0]);
+                    self.emit32(0xAA01_03E0); // `MOV X0, X1`
+                }
+                StdFn::FatPtrMake => {
+                    self.emit_expr(&args[0]);
+                    self.emit32(0xF81F_0FE0); // `STR X0, [SP, #-16]!`
+                    self.emit_expr(&args[1]);
+                    self.emit32(0xAA00_03E1); // `MOV X1, X0`
+                    self.emit32(0xF841_07E0); // `LDR X0, [SP], #16`
+                }
                 _ => self.emit_mov64_imm(0, 0),
             },
             _ => self.emit_mov64_imm(0, 0),

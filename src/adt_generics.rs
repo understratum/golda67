@@ -8,20 +8,40 @@ use crate::diag::Diagnostic;
 use crate::span::Span;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraitBound {
+    pub trait_name: String,
+    pub args: Vec<TypePat>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GenericParam {
-    TypeParam(String),
-    ConstParam { name: String, ty: Type },
+    TypeParam {
+        name: String,
+        bounds: Vec<TraitBound>,
+    },
+    ConstParam {
+        name: String,
+        ty: Type,
+    },
 }
 
 impl GenericParam {
+    pub fn unbounded(name: impl Into<String>) -> Self {
+        GenericParam::TypeParam {
+            name: name.into(),
+            bounds: Vec::new(),
+        }
+    }
+
     pub fn name(&self) -> &str {
         match self {
-            GenericParam::TypeParam(n) | GenericParam::ConstParam { name: n, .. } => n,
+            GenericParam::TypeParam { name: n, .. }
+            | GenericParam::ConstParam { name: n, .. } => n,
         }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GenericArg {
     TypeArg(Type),
     ConstArg { ty: Type, val: ComptimeVal },
@@ -127,13 +147,13 @@ pub struct GenericEnumTemplate {
     pub span: Span,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArrayLenPat {
     ConstVal(usize),
     ConstParam(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypePat {
     Param(String),
     Concrete(Type),
@@ -168,7 +188,7 @@ pub fn unify_type_pat(
         TypePat::Param(pname) => {
             if param_kinds
                 .iter()
-                .any(|p| matches!(p, GenericParam::TypeParam(n) if n == pname))
+                .any(|p| matches!(p, GenericParam::TypeParam { name: n, .. } if n == pname))
             {
                 // Widen singleton integer literal refinements (`int[42..42]` -> `int`) during generic inference!
                 let widened = match actual {
@@ -293,6 +313,26 @@ pub fn flatten_value_type_to_scalars(
         | Type::DmaBuf
         | Type::DmaInFlight
         | Type::DeviceCap(_) => Ok(vec![ty.clone()]),
+        // v0.9 Zero-Copy Fat Pointers (`str` & immutable `&[T]`): decompose into 2 scalar qwords `(ptr, len)`
+        // so `Option[str]`, `Result[str, E]`, `Option[&[T]]`, and structs containing slices scalarize into CPU registers!
+        Type::Str | Type::Slice { mutable: false, .. } => Ok(vec![Type::int(), Type::int()]),
+        Type::Slice {
+            elem,
+            mutable: true,
+        } => Err(Diagnostic::error(
+            "E0601",
+            format!(
+                "mutable slice `&mut [{}]` cannot be stored inside `{ctx_name}` (zero-aliasing safety permits immutable `str` and `&[T]` views in structs/ADTs, not `&mut [T]`)",
+                elem.display()
+            ),
+            span,
+            "mutable slice disallowed in aggregate",
+        )
+        .with_fix(format!(
+            "use an immutable zero-copy slice `&[{}]` inside `{ctx_name}`, or pass `&mut [{}]` directly as a function parameter",
+            elem.display(),
+            elem.display()
+        ))),
         Type::Array(elem, len) if *len <= 64 => {
             let sub = flatten_value_type_to_scalars(elem, structs, span, ctx_name)?;
             let mut out = Vec::with_capacity(sub.len() * (*len));
@@ -422,6 +462,10 @@ pub fn default_zero_sir_for_scalar(ty: &Type) -> crate::ast::SirExpr {
     match ty {
         Type::Float(_) | Type::F32 => crate::ast::SirExpr::FloatBits(0),
         Type::Bool => crate::ast::SirExpr::Bool(false),
+        Type::Str | Type::Slice { .. } => crate::ast::SirExpr::StdCall {
+            func: crate::stdlib::StdFn::FatPtrMake,
+            args: vec![crate::ast::SirExpr::Int(0), crate::ast::SirExpr::Int(0)],
+        },
         _ => crate::ast::SirExpr::Int(0),
     }
 }

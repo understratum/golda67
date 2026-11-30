@@ -536,6 +536,29 @@ impl<'a> Riscv64Emitter<'a> {
                 self.emit_li(17, 94);
                 self.emit32(0x0000_0073);
             }
+            SirExpr::StdCall {
+                func: StdFn::FatPtrRawPtr,
+                args,
+            } => {
+                self.emit_expr(&args[0]);
+            }
+            SirExpr::StdCall {
+                func: StdFn::FatPtrRawLen,
+                args,
+            } => {
+                self.emit_expr(&args[0]);
+                self.emit32(Self::enc_i(0, 11, 0, 10, 0b0010011)); // `MV a0, a1`
+            }
+            SirExpr::StdCall {
+                func: StdFn::FatPtrMake,
+                args,
+            } => {
+                self.emit_expr(&args[0]);
+                self.emit_push_a0();
+                self.emit_expr(&args[1]);
+                self.emit32(Self::enc_i(0, 10, 0, 11, 0b0010011)); // `MV a1, a0`
+                self.emit_pop_reg(10); // `a0 = ptr`
+            }
             _ => self.emit_li(10, 0),
         }
     }

@@ -82,6 +82,7 @@ pub fn optimize_program_with_tier(
         for f in &mut prog.funcs {
             if f.name != "main" && is_loop_free_straightline(&f.body) {
                 crate::sroa_escape::run_escape_and_sroa(f, &structs_snap, &mut total_report);
+                crate::ssa_opt::run_ssa_mem_licm_dce(f, &mut total_report);
             }
         }
     }
@@ -297,15 +298,18 @@ pub fn merge_report(dst: &mut SuperoptReport, src: SuperoptReport) {
     }
 }
 
-fn is_loop_free_straightline(stmts: &[ crate::ast::SirStmt ]) -> bool {
-    stmts.iter().all(|st| {
-        matches!(
-            st,
-            crate::ast::SirStmt::Let { .. }
-                | crate::ast::SirStmt::Assign { .. }
-                | crate::ast::SirStmt::IndexAssign { .. }
-                | crate::ast::SirStmt::FieldAssign { .. }
-                | crate::ast::SirStmt::Return(_)
-        )
+fn is_loop_free_straightline(stmts: &[crate::ast::SirStmt]) -> bool {
+    stmts.iter().all(|st| match st {
+        crate::ast::SirStmt::Let { .. }
+        | crate::ast::SirStmt::Assign { .. }
+        | crate::ast::SirStmt::IndexAssign { .. }
+        | crate::ast::SirStmt::FieldAssign { .. }
+        | crate::ast::SirStmt::Return(_) => true,
+        crate::ast::SirStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => is_loop_free_straightline(then_body) && is_loop_free_straightline(else_body),
+        _ => false,
     })
 }

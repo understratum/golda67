@@ -46,6 +46,8 @@ pub enum TokenKind {
     Defer,
     ErrDefer,
     Test,
+    Trait,
+    Impl,
     Unsafe, // Recognized specifically to emit E0001!
 
     // Builtin primitive & SIMD type names (also usable in type position)
@@ -316,6 +318,8 @@ impl Lexer {
                 "defer" => TokenKind::Defer,
                 "errdefer" => TokenKind::ErrDefer,
                 "test" => TokenKind::Test,
+                "trait" => TokenKind::Trait,
+                "impl" => TokenKind::Impl,
                 "unsafe" => TokenKind::Unsafe,
                 "int" => TokenKind::TyInt,
                 "float" => TokenKind::TyFloat,
