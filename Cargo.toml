@@ -1,10 +1,10 @@
 [package]
 name = "golda"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 license = "MIT"
 authors = ["Understratum"]
-description = "Golda v0.7.0: Complete Futamura Projection Engine (1st + 2nd + 3rd Projections, comptime Params, Direct LIR CFG, Array SROA -> AVX2 SIMD) + Zero-Unsafe MMIO/DMA/IRQ + True Register LIR + 67-Namespace Stdlib"
+description = "Golda v0.8.0: Zero-Annotation Futamura Projection Engine + Monomorphized Generics + Zero-Stack Tagged-Union ADTs & `?` + Linear-Safe `defer`/`errdefer` + Built-in `golda test` + Zero-Unsafe MMIO/DMA/IRQ + 67-Namespace Stdlib"
 
 [[bin]]
 name = "golda"

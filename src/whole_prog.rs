@@ -30,7 +30,8 @@ pub fn run_whole_program_opt(prog: &mut CompiledProgram, report: &mut SuperoptRe
     // 2. Identical Code Folding (ICF) for non-`main` functions with identical signature & SIR AST
     run_identical_code_folding(prog, report);
 
-    // 3. Cost-Guided Call-Graph Inliner (single-return pure/small callees -> inline expression/block)
+    // 3. Cost-Guided Call-Graph Inliner (single-return pure/small callees + `sret` ADT/struct callees)
+    run_sret_inliner(prog, report);
     run_callgraph_inliner(prog, report);
 
     // 4. Dead Function Elimination (prune functions unreachable from `main` in multi-fn programs)
@@ -1149,3 +1150,589 @@ fn rewrite_call_targets(stmts: &mut [SirStmt], redirect: &HashMap<String, String
         }
     }
 }
+
+/// Zero-overhead `sret` ADT/Struct Call Inliner:
+/// Inlines non-recursive functions returning multi-qword ADTs/structs via `__sret: &mut [int]`,
+/// rewriting `SliceSet(__sret, k, val)` directly into `IndexAssign { base_slot: caller_arr, idx: k, val }`
+/// so `sroa_escape` scalarizes `Option[T]`, `Result[T, E]`, and generic structs to `0` memory operations!
+fn run_sret_inliner(prog: &mut CompiledProgram, report: &mut SuperoptReport) {
+    let mut sret_callees: HashMap<String, (Vec<(usize, crate::ast::Type)>, usize, Vec<LocalSlot>, Vec<SirStmt>)> =
+        HashMap::new();
+
+    for f in &prog.funcs {
+        if f.name == "main" || f.body.len() > 28 {
+            continue;
+        }
+        let Some((pname, _, sret_slot)) = f.params.last() else {
+            continue;
+        };
+        if pname != "__sret" {
+            continue;
+        }
+        if stmts_call_func(&f.body, &f.name) {
+            continue;
+        }
+        let Some(norm_body) = normalize_sret_body(&f.body) else {
+            continue;
+        };
+        let regular_params: Vec<(usize, crate::ast::Type)> = f.params[..f.params.len() - 1]
+            .iter()
+            .map(|(_, ty, ps)| (*ps, ty.clone()))
+            .collect();
+        sret_callees.insert(
+            f.name.clone(),
+            (regular_params, *sret_slot, f.locals.clone(), norm_body),
+        );
+    }
+
+    if sret_callees.is_empty() {
+        return;
+    }
+
+    // Iterate 2 rounds so nested `sret` chains (`a()? -> b()?`) flatten completely!
+    for _round in 0..2 {
+        let mut any_round = false;
+        for idx in 0..prog.funcs.len() {
+            let fname = prog.funcs[idx].name.clone();
+            let body = std::mem::take(&mut prog.funcs[idx].body);
+            let mut inlined_here = 0usize;
+            let new_body = inline_sret_in_stmts(
+                body,
+                &fname,
+                &mut prog.funcs[idx].locals,
+                &sret_callees,
+                &mut inlined_here,
+            );
+            prog.funcs[idx].body = new_body;
+            if inlined_here > 0 {
+                any_round = true;
+                report.whole_prog_inlined += inlined_here;
+                report.estimated_cycles_saved += (inlined_here as u64) * 24;
+                // Update `sret_callees` entry if `fname` itself is an `sret` callee!
+                if sret_callees.contains_key(&fname) {
+                    if let Some(norm) = normalize_sret_body(&prog.funcs[idx].body) {
+                        if prog.funcs[idx].body.len() <= 32 {
+                            let regular_params: Vec<(usize, crate::ast::Type)> = prog.funcs[idx]
+                                .params[..prog.funcs[idx].params.len() - 1]
+                                .iter()
+                                .map(|(_, ty, ps)| (*ps, ty.clone()))
+                                .collect();
+                            let sret_slot = prog.funcs[idx].params.last().unwrap().2;
+                            sret_callees.insert(
+                                fname,
+                                (
+                                    regular_params,
+                                    sret_slot,
+                                    prog.funcs[idx].locals.clone(),
+                                    norm,
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !any_round {
+            break;
+        }
+    }
+}
+
+fn sret_stmts_all_return(stmts: &[SirStmt]) -> bool {
+    match stmts.last() {
+        Some(SirStmt::Return(_)) => true,
+        Some(SirStmt::If {
+            then_body,
+            else_body,
+            ..
+        }) => {
+            !else_body.is_empty()
+                && sret_stmts_all_return(then_body)
+                && sret_stmts_all_return(else_body)
+        }
+        Some(SirStmt::Switch {
+            cases,
+            default_body,
+            ..
+        }) => {
+            !default_body.is_empty()
+                && cases.iter().all(|(_, b)| sret_stmts_all_return(b))
+                && sret_stmts_all_return(default_body)
+        }
+        _ => false,
+    }
+}
+
+fn sret_has_any_return(stmts: &[SirStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        SirStmt::Return(_) => true,
+        SirStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => sret_has_any_return(then_body) || sret_has_any_return(else_body),
+        SirStmt::Switch {
+            cases,
+            default_body,
+            ..
+        } => {
+            cases.iter().any(|(_, b)| sret_has_any_return(b)) || sret_has_any_return(default_body)
+        }
+        SirStmt::While { body, .. } | SirStmt::ForRange { body, .. } => sret_has_any_return(body),
+        _ => false,
+    })
+}
+
+fn normalize_sret_body(stmts: &[SirStmt]) -> Option<Vec<SirStmt>> {
+    let mut out = Vec::new();
+    for (i, st) in stmts.iter().enumerate() {
+        match st {
+            SirStmt::While { .. }
+            | SirStmt::ForRange { .. }
+            | SirStmt::CfgGraph { .. }
+            | SirStmt::TailCallSelf { .. } => return None,
+            SirStmt::Return(_) => {
+                if i + 1 == stmts.len() {
+                    return Some(out);
+                }
+                return None;
+            }
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                if else_body.is_empty() && sret_stmts_all_return(then_body) {
+                    let nt = normalize_sret_body(then_body)?;
+                    let ne = normalize_sret_body(&stmts[(i + 1)..])?;
+                    out.push(SirStmt::If {
+                        cond: cond.clone(),
+                        then_body: nt,
+                        else_body: ne,
+                    });
+                    return Some(out);
+                } else if i + 1 == stmts.len()
+                    && !else_body.is_empty()
+                    && sret_stmts_all_return(then_body)
+                    && sret_stmts_all_return(else_body)
+                {
+                    let nt = normalize_sret_body(then_body)?;
+                    let ne = normalize_sret_body(else_body)?;
+                    out.push(SirStmt::If {
+                        cond: cond.clone(),
+                        then_body: nt,
+                        else_body: ne,
+                    });
+                    return Some(out);
+                } else if !sret_has_any_return(then_body) && !sret_has_any_return(else_body) {
+                    out.push(st.clone());
+                } else {
+                    return None;
+                }
+            }
+            SirStmt::Switch {
+                scrut,
+                cases,
+                default_body,
+            } => {
+                if i + 1 == stmts.len()
+                    && cases.iter().all(|(_, b)| sret_stmts_all_return(b))
+                    && (default_body.is_empty() || sret_stmts_all_return(default_body))
+                {
+                    let mut nc = Vec::with_capacity(cases.len());
+                    for (vs, b) in cases {
+                        nc.push((vs.clone(), normalize_sret_body(b)?));
+                    }
+                    let nd = if default_body.is_empty() {
+                        Vec::new()
+                    } else {
+                        normalize_sret_body(default_body)?
+                    };
+                    out.push(SirStmt::Switch {
+                        scrut: scrut.clone(),
+                        cases: nc,
+                        default_body: nd,
+                    });
+                    return Some(out);
+                } else if cases.iter().all(|(_, b)| !sret_has_any_return(b))
+                    && !sret_has_any_return(default_body)
+                {
+                    out.push(st.clone());
+                } else {
+                    return None;
+                }
+            }
+            other => {
+                if sret_has_any_return(std::slice::from_ref(other)) {
+                    return None;
+                }
+                out.push(other.clone());
+            }
+        }
+    }
+    Some(out)
+}
+
+fn inline_sret_in_stmts(
+    stmts: Vec<SirStmt>,
+    caller_name: &str,
+    caller_locals: &mut Vec<LocalSlot>,
+    sret_callees: &HashMap<
+        String,
+        (
+            Vec<(usize, crate::ast::Type)>,
+            usize,
+            Vec<LocalSlot>,
+            Vec<SirStmt>,
+        ),
+    >,
+    count: &mut usize,
+) -> Vec<SirStmt> {
+    let mut out = Vec::with_capacity(stmts.len());
+    for st in stmts {
+        match st {
+            SirStmt::Expr(SirExpr::Call {
+                ref func_name,
+                ref args,
+            }) if func_name != caller_name && sret_callees.contains_key(func_name) => {
+                let (reg_params, callee_sret_slot, callee_locals, norm_body) =
+                    &sret_callees[func_name];
+                if args.len() == reg_params.len() + 1 {
+                    if let Some(SirExpr::StdCall {
+                        func: crate::stdlib::StdFn::SliceFromArray,
+                        args: sargs,
+                    }) = args.last()
+                    {
+                        if let Some(SirExpr::Var(caller_arr_slot)) = sargs.first() {
+                            let mut slot_map: HashMap<usize, usize> = HashMap::new();
+                            for (old_idx, loc) in callee_locals.iter().enumerate() {
+                                if old_idx == *callee_sret_slot {
+                                    continue;
+                                }
+                                let new_slot = caller_locals.len();
+                                caller_locals.push(LocalSlot {
+                                    name: format!("__inl_{}_{}", func_name, loc.name),
+                                    ty: loc.ty.clone(),
+                                    qword_count: loc.qword_count,
+                                });
+                                slot_map.insert(old_idx, new_slot);
+                            }
+                            for ((old_ps, _), arg_expr) in
+                                reg_params.iter().zip(args[..reg_params.len()].iter())
+                            {
+                                let new_ps = slot_map[old_ps];
+                                out.push(SirStmt::Let {
+                                    slot: new_ps,
+                                    init: arg_expr.clone(),
+                                });
+                            }
+                            let rewritten = remap_sret_body(
+                                norm_body,
+                                &slot_map,
+                                *callee_sret_slot,
+                                *caller_arr_slot,
+                            );
+                            out.extend(rewritten);
+                            *count += 1;
+                            continue;
+                        }
+                    }
+                }
+                out.push(st);
+            }
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => out.push(SirStmt::If {
+                cond,
+                then_body: inline_sret_in_stmts(
+                    then_body,
+                    caller_name,
+                    caller_locals,
+                    sret_callees,
+                    count,
+                ),
+                else_body: inline_sret_in_stmts(
+                    else_body,
+                    caller_name,
+                    caller_locals,
+                    sret_callees,
+                    count,
+                ),
+            }),
+            SirStmt::Switch {
+                scrut,
+                cases,
+                default_body,
+            } => out.push(SirStmt::Switch {
+                scrut,
+                cases: cases
+                    .into_iter()
+                    .map(|(vs, b)| {
+                        (
+                            vs,
+                            inline_sret_in_stmts(
+                                b,
+                                caller_name,
+                                caller_locals,
+                                sret_callees,
+                                count,
+                            ),
+                        )
+                    })
+                    .collect(),
+                default_body: inline_sret_in_stmts(
+                    default_body,
+                    caller_name,
+                    caller_locals,
+                    sret_callees,
+                    count,
+                ),
+            }),
+            SirStmt::While { cond, body } => out.push(SirStmt::While {
+                cond,
+                body: inline_sret_in_stmts(body, caller_name, caller_locals, sret_callees, count),
+            }),
+            SirStmt::ForRange {
+                iter_slot,
+                start,
+                end,
+                body,
+            } => out.push(SirStmt::ForRange {
+                iter_slot,
+                start,
+                end,
+                body: inline_sret_in_stmts(body, caller_name, caller_locals, sret_callees, count),
+            }),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn remap_sret_expr(e: &SirExpr, slot_map: &HashMap<usize, usize>) -> SirExpr {
+    let map_s = |s: usize| -> usize { slot_map.get(&s).copied().unwrap_or(s) };
+    match e {
+        SirExpr::Var(s) => SirExpr::Var(map_s(*s)),
+        SirExpr::Index {
+            base_slot,
+            idx,
+            elem_size,
+        } => SirExpr::Index {
+            base_slot: map_s(*base_slot),
+            idx: Box::new(remap_sret_expr(idx, slot_map)),
+            elem_size: *elem_size,
+        },
+        SirExpr::SafeGetOr {
+            base_slot,
+            len,
+            idx,
+            fallback,
+        } => SirExpr::SafeGetOr {
+            base_slot: map_s(*base_slot),
+            len: *len,
+            idx: Box::new(remap_sret_expr(idx, slot_map)),
+            fallback: Box::new(remap_sret_expr(fallback, slot_map)),
+        },
+        SirExpr::FieldLoad {
+            base_slot,
+            offset_slots,
+        } => SirExpr::FieldLoad {
+            base_slot: map_s(*base_slot),
+            offset_slots: *offset_slots,
+        },
+        SirExpr::ArrayLit { slot, elems } => SirExpr::ArrayLit {
+            slot: map_s(*slot),
+            elems: elems.iter().map(|x| remap_sret_expr(x, slot_map)).collect(),
+        },
+        SirExpr::ArrayRepeat { slot, val, len } => SirExpr::ArrayRepeat {
+            slot: map_s(*slot),
+            val: Box::new(remap_sret_expr(val, slot_map)),
+            len: *len,
+        },
+        SirExpr::StructLit { slot, fields } => SirExpr::StructLit {
+            slot: map_s(*slot),
+            fields: fields.iter().map(|x| remap_sret_expr(x, slot_map)).collect(),
+        },
+        SirExpr::Unary { op, expr: a } => SirExpr::Unary {
+            op: *op,
+            expr: Box::new(remap_sret_expr(a, slot_map)),
+        },
+        SirExpr::Binary {
+            op,
+            lhs,
+            rhs,
+            lhs_iv,
+            rhs_iv,
+        } => SirExpr::Binary {
+            op: *op,
+            lhs: Box::new(remap_sret_expr(lhs, slot_map)),
+            rhs: Box::new(remap_sret_expr(rhs, slot_map)),
+            lhs_iv: *lhs_iv,
+            rhs_iv: *rhs_iv,
+        },
+        SirExpr::FloatBin {
+            op,
+            lhs,
+            rhs,
+            fast_math,
+        } => SirExpr::FloatBin {
+            op: *op,
+            lhs: Box::new(remap_sret_expr(lhs, slot_map)),
+            rhs: Box::new(remap_sret_expr(rhs, slot_map)),
+            fast_math: *fast_math,
+        },
+        SirExpr::Fma { a, b, c } => SirExpr::Fma {
+            a: Box::new(remap_sret_expr(a, slot_map)),
+            b: Box::new(remap_sret_expr(b, slot_map)),
+            c: Box::new(remap_sret_expr(c, slot_map)),
+        },
+        SirExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => SirExpr::Select {
+            cond: Box::new(remap_sret_expr(cond, slot_map)),
+            then_val: Box::new(remap_sret_expr(then_val, slot_map)),
+            else_val: Box::new(remap_sret_expr(else_val, slot_map)),
+        },
+        SirExpr::Lea {
+            base,
+            index,
+            scale,
+            disp,
+        } => SirExpr::Lea {
+            base: base.as_ref().map(|b| Box::new(remap_sret_expr(b, slot_map))),
+            index: Box::new(remap_sret_expr(index, slot_map)),
+            scale: *scale,
+            disp: *disp,
+        },
+        SirExpr::Popcnt(a) => SirExpr::Popcnt(Box::new(remap_sret_expr(a, slot_map))),
+        SirExpr::Tzcnt(a) => SirExpr::Tzcnt(Box::new(remap_sret_expr(a, slot_map))),
+        SirExpr::Lzcnt(a) => SirExpr::Lzcnt(Box::new(remap_sret_expr(a, slot_map))),
+        SirExpr::Bswap(a) => SirExpr::Bswap(Box::new(remap_sret_expr(a, slot_map))),
+        SirExpr::Blsr(a) => SirExpr::Blsr(Box::new(remap_sret_expr(a, slot_map))),
+        SirExpr::Blsi(a) => SirExpr::Blsi(Box::new(remap_sret_expr(a, slot_map))),
+        SirExpr::Abs(a) => SirExpr::Abs(Box::new(remap_sret_expr(a, slot_map))),
+        SirExpr::Rotl(a, b) => SirExpr::Rotl(
+            Box::new(remap_sret_expr(a, slot_map)),
+            Box::new(remap_sret_expr(b, slot_map)),
+        ),
+        SirExpr::Rotr(a, b) => SirExpr::Rotr(
+            Box::new(remap_sret_expr(a, slot_map)),
+            Box::new(remap_sret_expr(b, slot_map)),
+        ),
+        SirExpr::AndNot(a, b) => SirExpr::AndNot(
+            Box::new(remap_sret_expr(a, slot_map)),
+            Box::new(remap_sret_expr(b, slot_map)),
+        ),
+        SirExpr::Min(a, b) => SirExpr::Min(
+            Box::new(remap_sret_expr(a, slot_map)),
+            Box::new(remap_sret_expr(b, slot_map)),
+        ),
+        SirExpr::Max(a, b) => SirExpr::Max(
+            Box::new(remap_sret_expr(a, slot_map)),
+            Box::new(remap_sret_expr(b, slot_map)),
+        ),
+        SirExpr::Clamp(a, b, c) => SirExpr::Clamp(
+            Box::new(remap_sret_expr(a, slot_map)),
+            Box::new(remap_sret_expr(b, slot_map)),
+            Box::new(remap_sret_expr(c, slot_map)),
+        ),
+        SirExpr::Call { func_name, args } => SirExpr::Call {
+            func_name: func_name.clone(),
+            args: args.iter().map(|x| remap_sret_expr(x, slot_map)).collect(),
+        },
+        SirExpr::StdCall { func, args } => SirExpr::StdCall {
+            func: *func,
+            args: args.iter().map(|x| remap_sret_expr(x, slot_map)).collect(),
+        },
+        other => other.clone(),
+    }
+}
+
+fn remap_sret_body(
+    stmts: &[SirStmt],
+    slot_map: &HashMap<usize, usize>,
+    callee_sret_slot: usize,
+    caller_arr_slot: usize,
+) -> Vec<SirStmt> {
+    let map_s = |s: usize| -> usize { slot_map.get(&s).copied().unwrap_or(s) };
+    let mut out = Vec::with_capacity(stmts.len());
+    for st in stmts {
+        match st {
+            SirStmt::Expr(SirExpr::StdCall {
+                func: crate::stdlib::StdFn::SliceSet { .. },
+                args,
+            }) if args.len() == 3 && args[0] == SirExpr::Var(callee_sret_slot) => {
+                out.push(SirStmt::IndexAssign {
+                    base_slot: caller_arr_slot,
+                    idx: remap_sret_expr(&args[1], slot_map),
+                    val: remap_sret_expr(&args[2], slot_map),
+                });
+            }
+            SirStmt::Let { slot, init } => out.push(SirStmt::Let {
+                slot: map_s(*slot),
+                init: remap_sret_expr(init, slot_map),
+            }),
+            SirStmt::Assign { slot, val } => out.push(SirStmt::Assign {
+                slot: map_s(*slot),
+                val: remap_sret_expr(val, slot_map),
+            }),
+            SirStmt::FieldAssign {
+                base_slot,
+                offset_slots,
+                val,
+            } => out.push(SirStmt::FieldAssign {
+                base_slot: map_s(*base_slot),
+                offset_slots: *offset_slots,
+                val: remap_sret_expr(val, slot_map),
+            }),
+            SirStmt::IndexAssign {
+                base_slot,
+                idx,
+                val,
+            } => out.push(SirStmt::IndexAssign {
+                base_slot: map_s(*base_slot),
+                idx: remap_sret_expr(idx, slot_map),
+                val: remap_sret_expr(val, slot_map),
+            }),
+            SirStmt::Expr(e) => out.push(SirStmt::Expr(remap_sret_expr(e, slot_map))),
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => out.push(SirStmt::If {
+                cond: remap_sret_expr(cond, slot_map),
+                then_body: remap_sret_body(then_body, slot_map, callee_sret_slot, caller_arr_slot),
+                else_body: remap_sret_body(else_body, slot_map, callee_sret_slot, caller_arr_slot),
+            }),
+            SirStmt::Switch {
+                scrut,
+                cases,
+                default_body,
+            } => out.push(SirStmt::Switch {
+                scrut: remap_sret_expr(scrut, slot_map),
+                cases: cases
+                    .iter()
+                    .map(|(vs, b)| {
+                        (
+                            vs.clone(),
+                            remap_sret_body(b, slot_map, callee_sret_slot, caller_arr_slot),
+                        )
+                    })
+                    .collect(),
+                default_body: remap_sret_body(
+                    default_body,
+                    slot_map,
+                    callee_sret_slot,
+                    caller_arr_slot,
+                ),
+            }),
+            other => out.push(other.clone()),
+        }
+    }
+    out
+}
+

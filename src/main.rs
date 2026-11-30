@@ -18,17 +18,18 @@ use golda::trust::{
 };
 use golda::{
     compile_file_to_path_with_options, compile_file_to_path_with_symbols, compile_file_with_options,
-    compile_source_with_options, disassemble_file,
+    compile_source_with_options, compile_tests_file_to_path, disassemble_file,
 };
 
 fn print_help() {
     println!(
-        "\x1b[1;36mGolda Compiler (`golda`) v0.7.0\x1b[0m — Strictly LL(1), Complete Futamura Projection Engine (1st+2nd+3rd), Zero-Unsafe MMIO/DMA/IRQ, True Register LIR, 67-Namespace `std`
+        "\x1b[1;36mGolda Compiler (`golda`) v0.8.0\x1b[0m — Strictly LL(1), Zero-Annotation Futamura Engine, Monomorphized Generics, Zero-Stack ADTs + `?`, `defer`/`errdefer`, Built-in `golda test`
 Written in 100% Safe Rust (`#![forbid(unsafe_code)]`) | Native Linux ELF64 (x86_64 / AArch64 / RISC-V64) & Windows PE32+
 
 \x1b[1mUSAGE:\x1b[0m
   golda [-O0..-O3] [-native] <file.gld>       Compile & execute immediately
   golda run [-O0..-O3] [-native] <file.gld>   Compile in-memory & execute immediately
+  golda test [-O0..-O3] [-native] [filter] <file.gld>  Compile & execute built-in `test \"...\" {{ ... }}` suite
   golda build [-O0..-O3] [-native] [-g|--symbols] <file.gld> [-o <out>] [--target <triple>] [--cpu <profile>] [--pgo <file>]
   golda futamura [-native] <file.gld>         Show BTA division, 1st/2nd/3rd Futamura projections & zero-dispatch CFG disasm
   golda disasm [-O0..-O3] [-native] [--fn <name>] <file.gld>  Disassemble native `x86_64` machine code with symbol spans
@@ -91,6 +92,7 @@ struct CliOptions {
     fuzz_count: usize,
     emit_symbols: bool,
     filter_fn: Option<String>,
+    test_filter: Option<String>,
 }
 
 fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
@@ -104,6 +106,7 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
     let mut fuzz_count = 64usize;
     let mut emit_symbols = false;
     let mut filter_fn: Option<String> = None;
+    let mut test_filter: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -142,6 +145,17 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
             }
             _ if a.starts_with("--fn=") => {
                 filter_fn = Some(a["--fn=".len()..].to_string());
+                i += 1;
+            }
+            "--filter" => {
+                if i + 1 >= args.len() {
+                    return Err("expected filter substring after `--filter`".to_string());
+                }
+                test_filter = Some(args[i + 1].clone());
+                i += 2;
+            }
+            _ if a.starts_with("--filter=") => {
+                test_filter = Some(a["--filter=".len()..].to_string());
                 i += 1;
             }
             "--cpu" => {
@@ -196,7 +210,7 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
                 subcommand = Some(a.to_string());
                 i += 1;
             }
-            "run" | "build" | "check" | "inspect" | "mca" | "disasm" | "futamura"
+            "run" | "build" | "check" | "inspect" | "mca" | "disasm" | "futamura" | "test"
                 if subcommand.is_none() =>
             {
                 subcommand = Some(a.to_string());
@@ -220,6 +234,11 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
                         subcommand = Some("run".to_string());
                     }
                     i += 1;
+                } else if subcommand.as_deref() == Some("test") && test_filter.is_none() {
+                    // `golda test <filter> <file.gld>`!
+                    test_filter = input.take().map(|p| p.to_string_lossy().into_owned());
+                    input = Some(PathBuf::from(positional));
+                    i += 1;
                 } else {
                     return Err(format!("unexpected positional argument `{positional}`"));
                 }
@@ -238,6 +257,7 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
         fuzz_count,
         emit_symbols,
         filter_fn,
+        test_filter,
     })
 }
 
@@ -338,7 +358,7 @@ fn main() {
         "version" | "--version" | "-V" => {
             let ll1 = verify_ll1_grammar();
             println!(
-                "golda 0.7.0 (strict LL(1) [{} prods, {} conflicts], Complete Futamura 1st+2nd+3rd Projections + Direct LIR CFG, zero-unsafe MMIO/DMA/IRQ/contracts, True Register LIR, {} `std` namespaces, {} `std` types, {} `@comptime` intrinsics, #![forbid(unsafe_code)], targets: linux-x86_64, windows-x86_64, linux-aarch64, linux-riscv64)",
+                "golda 0.8.0 (strict LL(1) [{} prods, {} conflicts], Zero-Annotation Futamura Engine + Direct LIR CFG, Monomorphized Generics, Zero-Stack ADTs + `?`, `defer`/`errdefer`, Built-in `golda test`, {} `std` namespaces, {} `std` types, {} `@comptime` intrinsics, #![forbid(unsafe_code)], targets: linux-x86_64, windows-x86_64, linux-aarch64, linux-riscv64)",
                 ll1.productions,
                 ll1.conflicts.len(),
                 golda::std_catalog::ALL_STD_NAMESPACES.len(),
@@ -355,7 +375,7 @@ fn main() {
                 .trim();
             if query.is_empty() {
                 println!(
-                    "\x1b[1;36m=== Golda v0.7.0 Zero-Bloat Standard Library & `@comptime` Catalog ===\x1b[0m"
+                    "\x1b[1;36m=== Golda v0.8.0 Zero-Bloat Standard Library & `@comptime` Catalog ===\x1b[0m"
                 );
                 println!(
                     "  Namespaces          : {} (100% Zig `std` coverage + 17 Golda/Rust modules)",
@@ -857,6 +877,53 @@ fn main() {
                         art.bytes.len(),
                         art.compile_duration.as_micros()
                     );
+                }
+                Err(rendered) => {
+                    eprint!("{rendered}");
+                    process::exit(1);
+                }
+            }
+        }
+        "test" => {
+            let input = require_input(&opts, "test");
+            let ext = if opts.target == TargetOs::WindowsX86_64 {
+                ".exe"
+            } else {
+                ""
+            };
+            let tmp_bin = env::temp_dir().join(format!(
+                "golda_test_{}_{}{}",
+                process::id(),
+                input
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("tests"),
+                ext
+            ));
+            match compile_tests_file_to_path(
+                input,
+                &tmp_bin,
+                opts.target,
+                opts.cpu.clone(),
+                opts.tier,
+                opts.test_filter.as_deref(),
+            ) {
+                Ok(artifact) => {
+                    println!(
+                        "\x1b[1;36mCompiled\x1b[0m `{}` test suite in {:.2} ms ({} bytes)",
+                        input.display(),
+                        artifact.compile_duration.as_secs_f64() * 1000.0,
+                        artifact.bytes.len(),
+                    );
+                    let status = Command::new(&tmp_bin).status();
+                    let _ = fs::remove_file(&tmp_bin);
+                    match status {
+                        Ok(st) => process::exit(st.code().unwrap_or(1)),
+                        Err(e) => {
+                            eprintln!("error: failed to execute compiled test binary: {e}");
+                            process::exit(1);
+                        }
+                    }
                 }
                 Err(rendered) => {
                     eprint!("{rendered}");

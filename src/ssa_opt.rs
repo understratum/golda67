@@ -190,9 +190,159 @@ pub fn run_ssa_mem_licm_dce(func: &mut SirFunc, report: &mut SuperoptReport) {
         }
     }
 
-    // 4. Dead Code Elimination (DCE) of unused pure `Let` bindings
+    // 3c. Single-block `CfgGraph` branch-temp forwarding (`tmp = expr; Branch(cond(tmp))` -> `Branch(cond(expr))`):
+    //     eliminates temporary VM scratch registers (e.g. `regs[2]` in Collatz/GCD) so pure leaves fit in
+    //     volatile `r8, r9` with zero callee-saves and zero stack frame on both Linux ELF64 and Windows PE32+!
+    fold_cfg_block_local_branch_temps(&mut body, func.params.len(), &func.locals, report);
+
+    // 4. Whole-function dead scalar slot pruning (`Let` + `Assign` on slots with 0 reads anywhere)
+    //    + adjacent `Let s = 0; Assign s = val` collapse + recursive DCE!
+    let param_slots: HashSet<usize> = func.params.iter().map(|(_, _, ps)| *ps).collect();
+    for _ in 0..3 {
+        let mut global_reads = HashSet::new();
+        collect_read_slots_stmts(&body, &mut global_reads);
+        let mut changed = false;
+        body = prune_unread_and_collapse_stmts(body, &global_reads, &param_slots, report, &mut changed);
+        if !changed {
+            break;
+        }
+    }
     body = run_dce_stmts(body, report);
     func.body = body;
+}
+
+fn expr_is_trap_free_pure(e: &SirExpr) -> bool {
+    match e {
+        SirExpr::Int(_) | SirExpr::FloatBits(_) | SirExpr::Bool(_) | SirExpr::StrId(_) | SirExpr::Var(_) => true,
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a) => expr_is_trap_free_pure(a),
+        SirExpr::Binary { op, lhs, rhs, .. } => {
+            !matches!(op, BinOp::Div | BinOp::Rem)
+                && expr_is_trap_free_pure(lhs)
+                && expr_is_trap_free_pure(rhs)
+        }
+        SirExpr::Lea { base, index, .. } => {
+            base.as_ref().is_none_or(|b| expr_is_trap_free_pure(b)) && expr_is_trap_free_pure(index)
+        }
+        _ => false,
+    }
+}
+
+fn stmt_reads_slot(s: &SirStmt, target: usize) -> bool {
+    let mut r = HashSet::new();
+    collect_read_slots_stmts(std::slice::from_ref(s), &mut r);
+    r.contains(&target)
+}
+
+fn fold_cfg_block_local_branch_temps(
+    body: &mut [SirStmt],
+    num_params: usize,
+    locals: &[crate::ast::LocalSlot],
+    report: &mut SuperoptReport,
+) {
+    let has_cfg = body.iter().any(|s| matches!(s, SirStmt::CfgGraph { .. }));
+    if !has_cfg {
+        return;
+    }
+    for cand in num_params..locals.len() {
+        if locals[cand].qword_count != 1 || locals[cand].ty.is_fat_ptr() {
+            continue;
+        }
+        let mut ok = true;
+        let mut found_fold = false;
+        for st in body.iter() {
+            match st {
+                SirStmt::Let {
+                    slot,
+                    init: SirExpr::Int(_) | SirExpr::Bool(_),
+                } if *slot == cand => {}
+                SirStmt::CfgGraph { blocks, .. } => {
+                    for b in blocks {
+                        let n = b.stmts.len();
+                        let last_is_cand_assign = n > 0
+                            && matches!(
+                                &b.stmts[n - 1],
+                                SirStmt::Assign { slot, val }
+                                    if *slot == cand
+                                        && !stmt_reads_slot(&SirStmt::Expr(val.clone()), cand)
+                                        && expr_is_trap_free_pure(val)
+                            );
+                        let prefix_end = if last_is_cand_assign { n - 1 } else { n };
+                        for ps in &b.stmts[..prefix_end] {
+                            if stmt_reads_slot(ps, cand) || count_slot_writes(std::slice::from_ref(ps), cand) > 0 {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                        if last_is_cand_assign {
+                            match &b.term {
+                                SirCfgTerm::Branch { cond, .. }
+                                    if stmt_reads_slot(&SirStmt::Expr(cond.clone()), cand) =>
+                                {
+                                    found_fold = true;
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        } else {
+                            let term_reads = match &b.term {
+                                SirCfgTerm::Branch { cond: e, .. }
+                                | SirCfgTerm::Return(Some(e)) => {
+                                    stmt_reads_slot(&SirStmt::Expr(e.clone()), cand)
+                                }
+                                _ => false,
+                            };
+                            if term_reads {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                other => {
+                    if stmt_reads_slot(other, cand)
+                        || count_slot_writes(std::slice::from_ref(other), cand) > 0
+                    {
+                        ok = false;
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if ok && found_fold {
+            for st in body.iter_mut() {
+                if let SirStmt::CfgGraph { blocks, .. } = st {
+                    for b in blocks.iter_mut() {
+                        let should_pop = matches!(
+                            b.stmts.last(),
+                            Some(SirStmt::Assign { slot, .. }) if *slot == cand
+                        );
+                        if should_pop {
+                            if let Some(SirStmt::Assign { val, .. }) = b.stmts.pop() {
+                                if let SirCfgTerm::Branch { cond, .. } = &mut b.term {
+                                    subst_var_sentinel_expr(cond, cand, &val);
+                                    report.ssa_gvn_eliminations += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn replace_slot_with_expr_in_stmts(stmts: &mut [SirStmt], slot: usize, repl: &SirExpr) {
@@ -1379,6 +1529,171 @@ fn rewrite_div_to_runtime_magic(
         }
     }
     total
+}
+
+fn prune_unread_and_collapse_stmts(
+    stmts: Vec<SirStmt>,
+    global_reads: &HashSet<usize>,
+    param_slots: &HashSet<usize>,
+    report: &mut SuperoptReport,
+    changed: &mut bool,
+) -> Vec<SirStmt> {
+    let mut out: Vec<SirStmt> = Vec::with_capacity(stmts.len());
+    for s in stmts {
+        match s {
+            SirStmt::Let { slot, ref init }
+                if !param_slots.contains(&slot)
+                    && !global_reads.contains(&slot)
+                    && is_side_effect_free(init)
+                    && !matches!(
+                        init,
+                        SirExpr::ArrayLit { .. }
+                            | SirExpr::ArrayRepeat { .. }
+                            | SirExpr::StructLit { .. }
+                    ) =>
+            {
+                report.dce_eliminations += 1;
+                *changed = true;
+            }
+            SirStmt::Assign { slot, ref val }
+                if !param_slots.contains(&slot)
+                    && !global_reads.contains(&slot)
+                    && is_side_effect_free(val)
+                    && !matches!(
+                        val,
+                        SirExpr::ArrayLit { .. }
+                            | SirExpr::ArrayRepeat { .. }
+                            | SirExpr::StructLit { .. }
+                    ) =>
+            {
+                report.dce_eliminations += 1;
+                *changed = true;
+            }
+            SirStmt::Assign { slot, val } => {
+                // Collapse adjacent `Let { slot: s, init: pure_0 }; Assign { slot: s, val }` -> `Let { slot: s, init: val }`!
+                let can_collapse = match out.last() {
+                    Some(SirStmt::Let {
+                        slot: prev_slot,
+                        init: prev_init,
+                    }) => {
+                        *prev_slot == slot
+                            && is_side_effect_free(prev_init)
+                            && !matches!(
+                                prev_init,
+                                SirExpr::ArrayLit { .. }
+                                    | SirExpr::ArrayRepeat { .. }
+                                    | SirExpr::StructLit { .. }
+                            )
+                            && count_slot_reads_expr(&val, slot) == 0
+                    }
+                    _ => false,
+                };
+                if can_collapse {
+                    out.pop();
+                    out.push(SirStmt::Let { slot, init: val });
+                    *changed = true;
+                } else {
+                    out.push(SirStmt::Assign { slot, val });
+                }
+            }
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => out.push(SirStmt::If {
+                cond,
+                then_body: prune_unread_and_collapse_stmts(
+                    then_body,
+                    global_reads,
+                    param_slots,
+                    report,
+                    changed,
+                ),
+                else_body: prune_unread_and_collapse_stmts(
+                    else_body,
+                    global_reads,
+                    param_slots,
+                    report,
+                    changed,
+                ),
+            }),
+            SirStmt::ForRange {
+                iter_slot,
+                start,
+                end,
+                body,
+            } => out.push(SirStmt::ForRange {
+                iter_slot,
+                start,
+                end,
+                body: prune_unread_and_collapse_stmts(
+                    body,
+                    global_reads,
+                    param_slots,
+                    report,
+                    changed,
+                ),
+            }),
+            SirStmt::While { cond, body } => out.push(SirStmt::While {
+                cond,
+                body: prune_unread_and_collapse_stmts(
+                    body,
+                    global_reads,
+                    param_slots,
+                    report,
+                    changed,
+                ),
+            }),
+            SirStmt::Switch {
+                scrut,
+                cases,
+                default_body,
+            } => out.push(SirStmt::Switch {
+                scrut,
+                cases: cases
+                    .into_iter()
+                    .map(|(vs, cb)| {
+                        (
+                            vs,
+                            prune_unread_and_collapse_stmts(
+                                cb,
+                                global_reads,
+                                param_slots,
+                                report,
+                                changed,
+                            ),
+                        )
+                    })
+                    .collect(),
+                default_body: prune_unread_and_collapse_stmts(
+                    default_body,
+                    global_reads,
+                    param_slots,
+                    report,
+                    changed,
+                ),
+            }),
+            SirStmt::CfgGraph { entry, blocks } => out.push(SirStmt::CfgGraph {
+                entry,
+                blocks: blocks
+                    .into_iter()
+                    .map(|b| SirCfgBlock {
+                        id: b.id,
+                        stmts: prune_unread_and_collapse_stmts(
+                            b.stmts,
+                            global_reads,
+                            param_slots,
+                            report,
+                            changed,
+                        ),
+                        term: b.term,
+                    })
+                    .collect(),
+            }),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn run_dce_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport) -> Vec<SirStmt> {

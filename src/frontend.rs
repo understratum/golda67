@@ -106,6 +106,14 @@ pub struct SinglePassCompiler {
     futamura_cache: HashMap<String, String>,
     futamura_compilers: HashMap<String, crate::futamura::GeneratingExtension>,
     futamura_cogens: HashMap<String, crate::futamura::CogenEngine>,
+    adts: HashMap<String, crate::adt_generics::AdtDef>,
+    logical_structs: HashMap<String, crate::adt_generics::LogicalStructDef>,
+    generic_structs: HashMap<String, crate::adt_generics::GenericStructTemplate>,
+    generic_enums: HashMap<String, crate::adt_generics::GenericEnumTemplate>,
+    generic_fns: HashMap<String, crate::adt_generics::GenericFnTemplate>,
+    generic_inst_origins: HashMap<String, (String, Vec<crate::adt_generics::GenericArg>)>,
+    type_param_env: HashMap<String, Type>,
+    const_param_env: HashMap<String, ComptimeVal>,
 
     // Active function state
     locals: Vec<LocalSlot>,
@@ -116,10 +124,19 @@ pub struct SinglePassCompiler {
     current_fn_irq_safe: bool,
     current_ensures: Vec<ContractClause>,
     current_fn_name: String,
+    current_sret_slot: Option<usize>,
+    expected_ty_hint: Option<Type>,
+    pending_stmts: Vec<SirStmt>,
+    defers: Vec<crate::adt_generics::DeferEntry>,
+    in_defer_depth: usize,
     in_comptime_eval: bool,
     in_parallel_depth: usize,
     parallel_outer_scope_cutoff: usize,
     in_loop_depth: usize,
+    test_mode: bool,
+    test_filter: Option<String>,
+    in_test_block: bool,
+    parsed_tests: Vec<(String, String)>,
 }
 
 impl SinglePassCompiler {
@@ -143,6 +160,29 @@ impl SinglePassCompiler {
         consts.insert("SQRT2".to_string(), ComptimeVal::FloatBits(std::f64::consts::SQRT_2.to_bits()));
         consts.insert("LN2".to_string(), ComptimeVal::FloatBits(std::f64::consts::LN_2.to_bits()));
         consts.insert("LN10".to_string(), ComptimeVal::FloatBits(std::f64::consts::LN_10.to_bits()));
+
+        let mut generic_enums = HashMap::new();
+        generic_enums.insert(
+            "Option".to_string(),
+            crate::adt_generics::GenericEnumTemplate {
+                name: "Option".to_string(),
+                params: vec![crate::adt_generics::GenericParam::TypeParam("T".to_string())],
+                body_src: "{ None, Some(T) }".to_string(),
+                span: Span::new(0, 0),
+            },
+        );
+        generic_enums.insert(
+            "Result".to_string(),
+            crate::adt_generics::GenericEnumTemplate {
+                name: "Result".to_string(),
+                params: vec![
+                    crate::adt_generics::GenericParam::TypeParam("T".to_string()),
+                    crate::adt_generics::GenericParam::TypeParam("E".to_string()),
+                ],
+                body_src: "{ Ok(T), Err(E) }".to_string(),
+                span: Span::new(0, 0),
+            },
+        );
 
         Self {
             lexer: Lexer::new(src),
@@ -168,6 +208,14 @@ impl SinglePassCompiler {
             futamura_cache: HashMap::new(),
             futamura_compilers: HashMap::new(),
             futamura_cogens: HashMap::new(),
+            adts: HashMap::new(),
+            logical_structs: HashMap::new(),
+            generic_structs: HashMap::new(),
+            generic_enums,
+            generic_fns: HashMap::new(),
+            generic_inst_origins: HashMap::new(),
+            type_param_env: HashMap::new(),
+            const_param_env: HashMap::new(),
             locals: Vec::new(),
             scopes: Vec::new(),
             scope_depth: 0,
@@ -176,54 +224,68 @@ impl SinglePassCompiler {
             current_fn_irq_safe: false,
             current_ensures: Vec::new(),
             current_fn_name: "<top-level>".to_string(),
+            current_sret_slot: None,
+            expected_ty_hint: None,
+            pending_stmts: Vec::new(),
+            defers: Vec::new(),
+            in_defer_depth: 0,
             in_comptime_eval: false,
             in_parallel_depth: 0,
             parallel_outer_scope_cutoff: 0,
             in_loop_depth: 0,
+            test_mode: false,
+            test_filter: None,
+            in_test_block: false,
+            parsed_tests: Vec::new(),
         }
     }
 
-    fn ensure_std_module_loaded(
+    pub fn with_test_mode(mut self, filter: Option<String>) -> Self {
+        self.test_mode = true;
+        self.test_filter = filter;
+        self
+    }
+
+    fn with_saved_fn_state<T>(
         &mut self,
-        spec: &'static crate::std_catalog::StdModuleSpec,
-    ) -> Result<(), Diagnostic> {
-        if !self.loaded_std_modules.insert(spec.name) {
-            return Ok(());
-        }
-        let saved_lexer = std::mem::replace(&mut self.lexer, Lexer::new(spec.golda_source));
+        new_src: &str,
+        f: impl FnOnce(&mut Self) -> Result<T, Diagnostic>,
+    ) -> Result<T, Diagnostic> {
+        let saved_lexer = std::mem::replace(&mut self.lexer, Lexer::new(new_src));
         let saved_locals = std::mem::take(&mut self.locals);
         let saved_scopes = std::mem::take(&mut self.scopes);
         let saved_scope_depth = std::mem::replace(&mut self.scope_depth, 0);
         let saved_ret_ty = std::mem::replace(&mut self.current_ret_ty, Type::Void);
+        let saved_sret = self.current_sret_slot.take();
+        let saved_hint = self.expected_ty_hint.take();
+        let saved_pending = std::mem::take(&mut self.pending_stmts);
+        let saved_defers = std::mem::take(&mut self.defers);
+        let saved_defer_depth = std::mem::replace(&mut self.in_defer_depth, 0);
+        let saved_in_test = std::mem::replace(&mut self.in_test_block, false);
         let saved_fn_pure = std::mem::replace(&mut self.current_fn_pure, false);
         let saved_fn_irq = std::mem::replace(&mut self.current_fn_irq_safe, false);
         let saved_ensures = std::mem::take(&mut self.current_ensures);
         let saved_fn_name =
-            std::mem::replace(&mut self.current_fn_name, "<std_catalog>".to_string());
+            std::mem::replace(&mut self.current_fn_name, "<subparse>".to_string());
         let saved_in_ct = std::mem::replace(&mut self.in_comptime_eval, false);
         let saved_par_depth = std::mem::replace(&mut self.in_parallel_depth, 0);
         let saved_par_cutoff = std::mem::replace(&mut self.parallel_outer_scope_cutoff, 0);
         let saved_loop_depth = std::mem::replace(&mut self.in_loop_depth, 0);
         let saved_fast_math = std::mem::replace(&mut self.fast_math_depth, 0);
 
-        let mut load_res = Ok(());
-        while load_res.is_ok() {
-            match self.lexer.peek() {
-                Ok(t) if t.kind == TokenKind::Eof => break,
-                Ok(_) => {
-                    load_res = self.parse_top_level();
-                }
-                Err(e) => {
-                    load_res = Err(e);
-                }
-            }
-        }
+        let res = f(self);
 
         self.lexer = saved_lexer;
         self.locals = saved_locals;
         self.scopes = saved_scopes;
         self.scope_depth = saved_scope_depth;
         self.current_ret_ty = saved_ret_ty;
+        self.current_sret_slot = saved_sret;
+        self.expected_ty_hint = saved_hint;
+        self.pending_stmts = saved_pending;
+        self.defers = saved_defers;
+        self.in_defer_depth = saved_defer_depth;
+        self.in_test_block = saved_in_test;
         self.current_fn_pure = saved_fn_pure;
         self.current_fn_irq_safe = saved_fn_irq;
         self.current_ensures = saved_ensures;
@@ -234,7 +296,22 @@ impl SinglePassCompiler {
         self.in_loop_depth = saved_loop_depth;
         self.fast_math_depth = saved_fast_math;
 
-        load_res
+        res
+    }
+
+    fn ensure_std_module_loaded(
+        &mut self,
+        spec: &'static crate::std_catalog::StdModuleSpec,
+    ) -> Result<(), Diagnostic> {
+        if !self.loaded_std_modules.insert(spec.name) {
+            return Ok(());
+        }
+        self.with_saved_fn_state(spec.golda_source, |this| {
+            while this.lexer.peek()?.kind != TokenKind::Eof {
+                this.parse_top_level()?;
+            }
+            Ok(())
+        })
     }
 
     fn ensure_std_type_loaded(&mut self, type_name: &str) -> Result<(), Diagnostic> {
@@ -347,7 +424,43 @@ impl SinglePassCompiler {
             self.parse_top_level()?;
         }
 
-        if !self.fn_sigs.contains_key("main") {
+        if self.test_mode {
+            // Remove any existing `main` so `golda test` runs the synthesized native test runner!
+            self.funcs.retain(|f| f.name != "main");
+            self.fn_sigs.remove("main");
+            let total = self.parsed_tests.len();
+            let mut harness = String::new();
+            harness.push_str("fn main() -> int {\n");
+            harness.push_str(&format!("    println(\"running {total} tests\")\n"));
+            harness.push_str("    let t_suite = clock_ns()\n");
+            for (idx, (label, fn_name)) in self.parsed_tests.clone().iter().enumerate() {
+                let escaped: String = label
+                    .chars()
+                    .map(|c| match c {
+                        '"' => '\'',
+                        '\\' => '/',
+                        '\n' | '\r' => ' ',
+                        other => other,
+                    })
+                    .collect();
+                harness.push_str(&format!("    let __t0_{idx} = clock_ns()\n"));
+                harness.push_str(&format!("    {fn_name}()\n"));
+                harness.push_str(&format!(
+                    "    let __dt_us_{idx} = (clock_ns() - __t0_{idx}) / 1000\n"
+                ));
+                harness.push_str(&format!("    print(\"  [PASS] {escaped} (\")\n"));
+                harness.push_str(&format!("    print(__dt_us_{idx})\n"));
+                harness.push_str("    println(\" us)\")\n");
+            }
+            harness.push_str("    let __suite_us = (clock_ns() - t_suite) / 1000\n");
+            harness.push_str(&format!(
+                "    print(\"test result: ok. {total} passed; 0 failed (\")\n"
+            ));
+            harness.push_str("    print(__suite_us)\n");
+            harness.push_str("    println(\" us)\")\n");
+            harness.push_str("    return 0\n}\n");
+            self.with_saved_fn_state(&harness, |this| this.parse_top_level())?;
+        } else if !self.fn_sigs.contains_key("main") {
             return Err(Diagnostic::error(
                 "E0010",
                 "missing entry point `fn main() -> int`",
@@ -473,6 +586,10 @@ impl SinglePassCompiler {
             TokenKind::IrqSafe => "irq_safe".into(),
             TokenKind::Requires => "requires".into(),
             TokenKind::Ensures => "ensures".into(),
+            TokenKind::Defer => "defer".into(),
+            TokenKind::ErrDefer => "errdefer".into(),
+            TokenKind::Test => "test".into(),
+            TokenKind::Question => "?".into(),
             TokenKind::TyDmaBuf => "DmaBuf".into(),
             TokenKind::TyDmaInFlight => "DmaInFlight".into(),
             TokenKind::At => "@".into(),
@@ -740,6 +857,7 @@ impl SinglePassCompiler {
                 while matches!(
                     self.lexer.peek()?.kind,
                     TokenKind::Ident(_)
+                        | TokenKind::Test
                         | TokenKind::TyStr
                         | TokenKind::TyInt
                         | TokenKind::TyBool
@@ -753,6 +871,7 @@ impl SinglePassCompiler {
                     let tok = self.lexer.next_token()?;
                     match tok.kind {
                         TokenKind::Ident(s) => parts.push(s),
+                        TokenKind::Test => parts.push("test".to_string()),
                         TokenKind::TyStr => parts.push("str".to_string()),
                         TokenKind::TyInt => parts.push("int".to_string()),
                         TokenKind::TyBool => parts.push("bool".to_string()),
@@ -815,6 +934,7 @@ impl SinglePassCompiler {
                 self.parse_fn_def(true, false)
             }
             TokenKind::Fn => self.parse_fn_def(false, false),
+            TokenKind::Test => self.parse_test_block(),
             TokenKind::Intrinsic(ref name) if name == "comptime_assert" => {
                 let _ = self.parse_expr()?;
                 self.eat_optional_semi()
@@ -1209,6 +1329,56 @@ impl SinglePassCompiler {
         Ok(target_name)
     }
 
+    fn try_auto_futamura_target(
+        &mut self,
+        interp_name: &str,
+        static_mask: &[bool],
+        static_vals: &[crate::futamura::StaticVal],
+    ) -> Option<String> {
+        let hash = crate::futamura::StaticVal::fnv1a_hash_slice(static_vals);
+        let cache_key = format!("auto:{interp_name}:{static_mask:?}:{hash:016x}");
+        if let Some(existing) = self.futamura_cache.get(&cache_key) {
+            return Some(existing.clone());
+        }
+        let orig_sig = self.fn_sigs.get(interp_name)?.clone();
+        let interp_func = self.funcs.iter().find(|f| f.name == interp_name)?.clone();
+        if !crate::futamura::stmts_contain_while(&interp_func.body) {
+            return None;
+        }
+        let comp_key = format!("__auto_cogen:{interp_name}:{static_mask:?}");
+        let mut tmp_rep = SuperoptReport::default();
+        let gen_ext = if let Some(c) = self.futamura_compilers.get(&comp_key) {
+            c.clone()
+        } else {
+            let mut cogen = crate::futamura::CogenEngine::new();
+            let c = cogen.generate_compiler(&interp_func, static_mask, &mut tmp_rep);
+            if c.bta.state_slots.is_empty() {
+                return None;
+            }
+            self.futamura_compilers.insert(comp_key, c.clone());
+            c
+        };
+        let target_name = format!("__autofut_{interp_name}_{hash:016x}");
+        let spec_fn = gen_ext.compile_program(
+            target_name.clone(),
+            static_vals,
+            &mut self.strings,
+            &mut tmp_rep,
+        );
+        if crate::futamura::stmts_contain_while(&spec_fn.body) {
+            return None;
+        }
+        self.report.futamura_1st_specializations += 1;
+        self.report.futamura_2nd_compilers += tmp_rep.futamura_2nd_compilers;
+        self.report.futamura_3rd_cogens += tmp_rep.futamura_3rd_cogens;
+        self.report.futamura_direct_cfg_states += tmp_rep.futamura_direct_cfg_states;
+        self.report.supercomp_futamura_projections += 1;
+        self.report.notes.extend(tmp_rep.notes);
+        self.register_futamura_target(spec_fn, &orig_sig, static_mask);
+        self.futamura_cache.insert(cache_key, target_name.clone());
+        Some(target_name)
+    }
+
     fn parse_top_const(&mut self, already_ate_kw: bool) -> Result<(), Diagnostic> {
         if !already_ate_kw {
             self.lexer.next_token()?;
@@ -1240,16 +1410,295 @@ impl SinglePassCompiler {
         self.eat_optional_semi()
     }
 
-    fn parse_struct_def(&mut self) -> Result<(), Diagnostic> {
-        let kw = self.lexer.next_token()?;
-        let (name, name_span) = self.expect_ident("struct")?;
+    fn parse_opt_generic_params(
+        &mut self,
+    ) -> Result<Vec<crate::adt_generics::GenericParam>, Diagnostic> {
+        if self.lexer.peek()?.kind != TokenKind::LBracket {
+            return Ok(Vec::new());
+        }
+        self.lexer.next_token()?;
+        let mut out = Vec::new();
+        while self.lexer.peek()?.kind != TokenKind::RBracket {
+            if self.lexer.peek()?.kind == TokenKind::Const {
+                self.lexer.next_token()?;
+                let (cname, _) = self.expect_ident("const generic parameter")?;
+                self.expect(&TokenKind::Colon, "`:` after const generic parameter")?;
+                let cty = self.parse_type()?;
+                out.push(crate::adt_generics::GenericParam::ConstParam {
+                    name: cname,
+                    ty: cty,
+                });
+            } else {
+                let (tname, _) = self.expect_ident("type parameter")?;
+                out.push(crate::adt_generics::GenericParam::TypeParam(tname));
+            }
+            if self.lexer.peek()?.kind == TokenKind::Comma {
+                self.lexer.next_token()?;
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBracket, "`]` closing generic parameters")?;
+        Ok(out)
+    }
+
+    fn capture_braced_source_slice(&mut self) -> Result<(String, Span), Diagnostic> {
+        let open = self.expect(&TokenKind::LBrace, "`{`")?;
+        let mut depth = 1usize;
+        let mut end_span = open.span;
+        while depth > 0 {
+            let tok = self.lexer.next_token()?;
+            match tok.kind {
+                TokenKind::LBrace => depth += 1,
+                TokenKind::RBrace => {
+                    depth -= 1;
+                    end_span = tok.span;
+                }
+                TokenKind::Eof => {
+                    return Err(Diagnostic::error(
+                        "E0009",
+                        "unclosed `{` in generic or deferred body",
+                        open.span,
+                        "missing closing `}`",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let slice = self
+            .lexer
+            .source_slice(open.span.start, end_span.end)
+            .to_string();
+        Ok((slice, open.span.merge(end_span)))
+    }
+
+    fn parse_generic_args_for_params(
+        &mut self,
+        gparams: &[crate::adt_generics::GenericParam],
+        base_name: &str,
+        span: Span,
+    ) -> Result<Vec<crate::adt_generics::GenericArg>, Diagnostic> {
+        self.expect(&TokenKind::LBracket, "`[` in generic instantiation")?;
+        let mut args = Vec::new();
+        let mut idx = 0usize;
+        while self.lexer.peek()?.kind != TokenKind::RBracket {
+            let expect_const = matches!(
+                gparams.get(idx),
+                Some(crate::adt_generics::GenericParam::ConstParam { .. })
+            );
+            if expect_const {
+                let Some(crate::adt_generics::GenericParam::ConstParam { ty: expected_ty, .. }) =
+                    gparams.get(idx).cloned()
+                else {
+                    unreachable!()
+                };
+                let prev_ct = std::mem::replace(&mut self.in_comptime_eval, true);
+                let e_res = self.parse_expr();
+                self.in_comptime_eval = prev_ct;
+                let expr = e_res?;
+                self.verify_type_compat(&expected_ty, &expr.ty, span, base_name)?;
+                let Some(cval) = expr.comptime else {
+                    return Err(Diagnostic::error(
+                        "E0604",
+                        format!("const generic argument to `{base_name}` must be a compile-time constant"),
+                        span,
+                        "expected compile-time constant",
+                    ));
+                };
+                args.push(crate::adt_generics::GenericArg::ConstArg {
+                    ty: expected_ty,
+                    val: cval,
+                });
+            } else {
+                let ty = self.parse_type()?;
+                args.push(crate::adt_generics::GenericArg::TypeArg(ty));
+            }
+            idx += 1;
+            if self.lexer.peek()?.kind == TokenKind::Comma {
+                self.lexer.next_token()?;
+            } else {
+                break;
+            }
+        }
+        let close = self.expect(&TokenKind::RBracket, "`]`")?;
+        if args.len() != gparams.len() {
+            return Err(Diagnostic::error(
+                "E0604",
+                format!(
+                    "`{base_name}` expects {} generic argument(s), found {}",
+                    gparams.len(),
+                    args.len()
+                ),
+                span.merge(close.span),
+                "generic argument count mismatch",
+            ));
+        }
+        Ok(args)
+    }
+
+    fn instantiate_generic_type(
+        &mut self,
+        base_name: &str,
+        gargs: Vec<crate::adt_generics::GenericArg>,
+        span: Span,
+    ) -> Result<Type, Diagnostic> {
+        let mangled = crate::adt_generics::mangle_generic_name(base_name, &gargs);
+        if self.structs.iter().any(|s| s.name == mangled) {
+            return Ok(Type::Struct(mangled));
+        }
+        if self.enums.iter().any(|e| e.name == mangled) {
+            return Ok(Type::Enum(mangled));
+        }
+        let disp = crate::adt_generics::display_generic_name(base_name, &gargs);
+        self.generic_inst_origins
+            .insert(mangled.clone(), (base_name.to_string(), gargs.clone()));
+
+        if let Some(stpl) = self.generic_structs.get(base_name).cloned() {
+            if gargs.len() != stpl.params.len() {
+                return Err(Diagnostic::error(
+                    "E0604",
+                    format!(
+                        "generic struct `{base_name}` expects {} argument(s), found {}",
+                        stpl.params.len(),
+                        gargs.len()
+                    ),
+                    span,
+                    "arity mismatch",
+                ));
+            }
+            let saved_t = self.type_param_env.clone();
+            let saved_c = self.const_param_env.clone();
+            for (gp, ga) in stpl.params.iter().zip(gargs.iter()) {
+                match (gp, ga) {
+                    (
+                        crate::adt_generics::GenericParam::TypeParam(n),
+                        crate::adt_generics::GenericArg::TypeArg(t),
+                    ) => {
+                        self.type_param_env.insert(n.clone(), t.clone());
+                    }
+                    (
+                        crate::adt_generics::GenericParam::ConstParam { name: n, .. },
+                        crate::adt_generics::GenericArg::ConstArg { val, .. },
+                    ) => {
+                        self.const_param_env.insert(n.clone(), val.clone());
+                    }
+                    _ => {}
+                }
+            }
+            let m_clone = mangled.clone();
+            let res = self.with_saved_fn_state(&stpl.body_src, |this| {
+                this.parse_concrete_struct_body(m_clone, stpl.span)
+            });
+            self.type_param_env = saved_t;
+            self.const_param_env = saved_c;
+            res?;
+            return Ok(Type::Struct(mangled));
+        }
+
+        if let Some(etpl) = self.generic_enums.get(base_name).cloned() {
+            if gargs.len() != etpl.params.len() {
+                return Err(Diagnostic::error(
+                    "E0604",
+                    format!(
+                        "generic enum `{base_name}` expects {} argument(s), found {}",
+                        etpl.params.len(),
+                        gargs.len()
+                    ),
+                    span,
+                    "arity mismatch",
+                ));
+            }
+            let kind = if base_name == "Option" {
+                let crate::adt_generics::GenericArg::TypeArg(ref st) = gargs[0] else {
+                    unreachable!()
+                };
+                crate::adt_generics::AdtKind::Option {
+                    some_ty: st.clone(),
+                }
+            } else if base_name == "Result" {
+                let crate::adt_generics::GenericArg::TypeArg(ref ot) = gargs[0] else {
+                    unreachable!()
+                };
+                let crate::adt_generics::GenericArg::TypeArg(ref et) = gargs[1] else {
+                    unreachable!()
+                };
+                crate::adt_generics::AdtKind::Result {
+                    ok_ty: ot.clone(),
+                    err_ty: et.clone(),
+                }
+            } else {
+                crate::adt_generics::AdtKind::User
+            };
+            let saved_t = self.type_param_env.clone();
+            let saved_c = self.const_param_env.clone();
+            for (gp, ga) in etpl.params.iter().zip(gargs.iter()) {
+                match (gp, ga) {
+                    (
+                        crate::adt_generics::GenericParam::TypeParam(n),
+                        crate::adt_generics::GenericArg::TypeArg(t),
+                    ) => {
+                        self.type_param_env.insert(n.clone(), t.clone());
+                    }
+                    (
+                        crate::adt_generics::GenericParam::ConstParam { name: n, .. },
+                        crate::adt_generics::GenericArg::ConstArg { val, .. },
+                    ) => {
+                        self.const_param_env.insert(n.clone(), val.clone());
+                    }
+                    _ => {}
+                }
+            }
+            let m_clone = mangled.clone();
+            let res = self.with_saved_fn_state(&etpl.body_src, |this| {
+                this.parse_concrete_enum_body(m_clone, disp, kind, etpl.span)
+            });
+            self.type_param_env = saved_t;
+            self.const_param_env = saved_c;
+            res?;
+            if self.adts.contains_key(&mangled) {
+                return Ok(Type::Struct(mangled));
+            } else {
+                return Ok(Type::Enum(mangled));
+            }
+        }
+
+        Err(Diagnostic::error(
+            "E0012",
+            format!("unknown generic type `{base_name}`"),
+            span,
+            "generic type not found",
+        ))
+    }
+
+    fn parse_concrete_struct_body(
+        &mut self,
+        name: String,
+        head_span: Span,
+    ) -> Result<(), Diagnostic> {
         self.expect(&TokenKind::LBrace, "`{`")?;
-        let mut fields = Vec::new();
+        let mut flat_fields = Vec::new();
+        let mut logical_fields = Vec::new();
         while self.lexer.peek()?.kind != TokenKind::RBrace {
-            let (fname, _) = self.expect_ident("field")?;
+            let (fname, fspan) = self.expect_ident("field")?;
             self.expect(&TokenKind::Colon, "`:`")?;
             let fty = self.parse_type()?;
-            fields.push((fname, fty));
+            let leaves =
+                crate::adt_generics::flatten_value_type_to_scalars(&fty, &self.structs, fspan, &name)?;
+            let qword_offset = flat_fields.len();
+            let qword_len = leaves.len();
+            if qword_len == 1 && !matches!(fty, Type::Struct(_) | Type::Array(_, _)) {
+                flat_fields.push((fname.clone(), fty.clone()));
+            } else {
+                for (k, lty) in leaves.into_iter().enumerate() {
+                    flat_fields.push((format!("{fname}${k}"), lty));
+                }
+            }
+            logical_fields.push(crate::adt_generics::LogicalField {
+                name: fname,
+                ty: fty,
+                qword_offset,
+                qword_len,
+            });
             if self.lexer.peek()?.kind == TokenKind::Comma
                 || self.lexer.peek()?.kind == TokenKind::Semi
             {
@@ -1257,32 +1706,83 @@ impl SinglePassCompiler {
             }
         }
         let end = self.expect(&TokenKind::RBrace, "`}`")?;
+        self.logical_structs.insert(
+            name.clone(),
+            crate::adt_generics::LogicalStructDef {
+                name: name.clone(),
+                logical_fields,
+            },
+        );
         self.structs.push(StructDef {
             name,
-            fields,
-            span: kw.span.merge(end.span).merge(name_span),
+            fields: flat_fields,
+            span: head_span.merge(end.span),
         });
         Ok(())
     }
 
-    fn parse_enum_def(&mut self) -> Result<(), Diagnostic> {
+    fn parse_struct_def(&mut self) -> Result<(), Diagnostic> {
         let kw = self.lexer.next_token()?;
-        let (name, _) = self.expect_ident("enum")?;
+        let (name, name_span) = self.expect_ident("struct")?;
+        let gparams = self.parse_opt_generic_params()?;
+        if !gparams.is_empty() {
+            let (body_src, bspan) = self.capture_braced_source_slice()?;
+            self.generic_structs.insert(
+                name.clone(),
+                crate::adt_generics::GenericStructTemplate {
+                    name,
+                    params: gparams,
+                    body_src,
+                    span: kw.span.merge(name_span).merge(bspan),
+                },
+            );
+            return Ok(());
+        }
+        self.parse_concrete_struct_body(name, kw.span.merge(name_span))
+    }
+
+    fn parse_concrete_enum_body(
+        &mut self,
+        name: String,
+        display_name: String,
+        kind: crate::adt_generics::AdtKind,
+        head_span: Span,
+    ) -> Result<(), Diagnostic> {
         self.expect(&TokenKind::LBrace, "`{`")?;
-        let mut variants = Vec::new();
+        let mut unit_variants = Vec::new();
+        let mut adt_raw_variants: Vec<(String, Vec<Type>)> = Vec::new();
+        let mut has_payload = !matches!(kind, crate::adt_generics::AdtKind::User);
         let mut next_val = 0i64;
+
         while self.lexer.peek()?.kind != TokenKind::RBrace {
             let (vname, _) = self.expect_ident("enum variant")?;
-            if self.lexer.peek()?.kind == TokenKind::Eq {
+            if self.lexer.peek()?.kind == TokenKind::LParen {
+                has_payload = true;
+                self.lexer.next_token()?;
+                let mut ptys = Vec::new();
+                while self.lexer.peek()?.kind != TokenKind::RParen {
+                    ptys.push(self.parse_type()?);
+                    if self.lexer.peek()?.kind == TokenKind::Comma {
+                        self.lexer.next_token()?;
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RParen, "`)` in ADT variant payload")?;
+                adt_raw_variants.push((vname.clone(), ptys));
+                unit_variants.push((vname, next_val));
+            } else if self.lexer.peek()?.kind == TokenKind::Eq {
                 self.lexer.next_token()?;
                 let vexpr = self.parse_expr()?;
                 if let Some(ComptimeVal::Int(v)) = vexpr.comptime {
                     next_val = v;
                 }
+                adt_raw_variants.push((vname.clone(), Vec::new()));
+                unit_variants.push((vname, next_val));
+            } else {
+                adt_raw_variants.push((vname.clone(), Vec::new()));
+                unit_variants.push((vname, next_val));
             }
-            variants.push((vname.clone(), next_val));
-            self.consts
-                .insert(format!("{name}::{vname}"), ComptimeVal::Int(next_val));
             next_val += 1;
             if self.lexer.peek()?.kind == TokenKind::Comma
                 || self.lexer.peek()?.kind == TokenKind::Semi
@@ -1291,11 +1791,137 @@ impl SinglePassCompiler {
             }
         }
         let end = self.expect(&TokenKind::RBrace, "`}`")?;
-        self.enums.push(EnumDef {
+        let full_span = head_span.merge(end.span);
+
+        if has_payload {
+            let (sdef, adt) = crate::adt_generics::build_adt_and_struct(
+                name.clone(),
+                display_name,
+                kind,
+                adt_raw_variants,
+                &self.structs,
+                full_span,
+            )?;
+            self.structs.push(sdef);
+            self.adts.insert(name, adt);
+        } else {
+            for (vname, val) in &unit_variants {
+                self.consts
+                    .insert(format!("{name}::{vname}"), ComptimeVal::Int(*val));
+            }
+            self.enums.push(EnumDef {
+                name,
+                variants: unit_variants,
+                span: full_span,
+            });
+        }
+        Ok(())
+    }
+
+    fn parse_enum_def(&mut self) -> Result<(), Diagnostic> {
+        let kw = self.lexer.next_token()?;
+        let (name, name_span) = self.expect_ident("enum")?;
+        let gparams = self.parse_opt_generic_params()?;
+        if !gparams.is_empty() {
+            let (body_src, bspan) = self.capture_braced_source_slice()?;
+            self.generic_enums.insert(
+                name.clone(),
+                crate::adt_generics::GenericEnumTemplate {
+                    name,
+                    params: gparams,
+                    body_src,
+                    span: kw.span.merge(name_span).merge(bspan),
+                },
+            );
+            return Ok(());
+        }
+        let disp = name.clone();
+        self.parse_concrete_enum_body(
             name,
-            variants,
-            span: kw.span.merge(end.span),
-        });
+            disp,
+            crate::adt_generics::AdtKind::User,
+            kw.span.merge(name_span),
+        )
+    }
+
+    fn parse_test_block(&mut self) -> Result<(), Diagnostic> {
+        let t_tok = self.expect(&TokenKind::Test, "`test`")?;
+        let name_tok = self.lexer.next_token()?;
+        let label = match name_tok.kind {
+            TokenKind::Str(s) => s,
+            other => {
+                return Err(Diagnostic::error(
+                    "E0009",
+                    format!(
+                        "expected string literal name after `test`, found `{}`",
+                        Self::token_desc(&other)
+                    ),
+                    name_tok.span,
+                    "expected `test \"description\" { ... }`",
+                ));
+            }
+        };
+        let idx = self.parsed_tests.len();
+        let fn_name = format!("__golda_test_{idx}");
+
+        // Always typecheck and ownership-verify `test "..." { ... }`!
+        self.locals.clear();
+        self.scopes.clear();
+        self.pending_stmts.clear();
+        self.defers.clear();
+        self.in_defer_depth = 0;
+        self.scope_depth = 1;
+        self.in_parallel_depth = 0;
+        self.in_loop_depth = 0;
+        self.current_ret_ty = Type::Void;
+        self.current_sret_slot = None;
+        self.current_fn_pure = false;
+        self.current_fn_irq_safe = false;
+        self.current_ensures.clear();
+        self.current_fn_name = fn_name.clone();
+        self.in_test_block = true;
+
+        let mut body = self.parse_block(false)?;
+        self.in_test_block = false;
+
+        if !Self::stmts_definitely_diverge(&body) {
+            self.emit_scope_defers(1, 1, false, &mut body)?;
+            self.check_unfreed_linear_in_scope(1, t_tok.span)?;
+        }
+        self.defers.clear();
+
+        let locals = std::mem::take(&mut self.locals);
+        let matches_filter = self
+            .test_filter
+            .as_ref()
+            .is_none_or(|pat| label.contains(pat.as_str()));
+
+        if self.test_mode && matches_filter {
+            self.fn_sigs.insert(
+                fn_name.clone(),
+                FnSig {
+                    name: fn_name.clone(),
+                    params: Vec::new(),
+                    comptime_params: Vec::new(),
+                    ret_ty: Type::Void,
+                    is_pure: false,
+                    is_irq_safe: false,
+                    is_futamura_specialized: false,
+                    requires: Vec::new(),
+                    ensures: Vec::new(),
+                },
+            );
+            self.funcs.push(SirFunc {
+                name: fn_name.clone(),
+                params: Vec::new(),
+                ret_ty: Type::Void,
+                is_pure: false,
+                locals,
+                body,
+                span: t_tok.span.merge(name_tok.span),
+            });
+            self.parsed_tests.push((label, fn_name));
+        }
         Ok(())
     }
 
@@ -1667,6 +2293,20 @@ impl SinglePassCompiler {
                         ));
                     }
                 }
+                if let Some(bound_ty) = self.type_param_env.get(&name).cloned() {
+                    return Ok(bound_ty);
+                }
+                if self.lexer.peek()?.kind == TokenKind::LBracket {
+                    let gparams_opt = self
+                        .generic_structs
+                        .get(&name)
+                        .map(|g| g.params.clone())
+                        .or_else(|| self.generic_enums.get(&name).map(|g| g.params.clone()));
+                    if let Some(gparams) = gparams_opt {
+                        let gargs = self.parse_generic_args_for_params(&gparams, &name, tok.span)?;
+                        return self.instantiate_generic_type(&name, gargs, tok.span);
+                    }
+                }
                 self.ensure_std_type_loaded(&name)?;
                 if self.structs.iter().any(|s| s.name == name) {
                     Ok(Type::Struct(name))
@@ -1883,9 +2523,242 @@ impl SinglePassCompiler {
         Ok(())
     }
 
+    fn parse_type_pat(
+        &mut self,
+        gparams: &[crate::adt_generics::GenericParam],
+    ) -> Result<crate::adt_generics::TypePat, Diagnostic> {
+        let tok = self.lexer.next_token()?;
+        match tok.kind {
+            TokenKind::TyInt => {
+                if self.lexer.peek()?.kind == TokenKind::LBracket {
+                    self.lexer.next_token()?;
+                    while self.lexer.peek()?.kind != TokenKind::RBracket
+                        && self.lexer.peek()?.kind != TokenKind::Eof
+                    {
+                        self.lexer.next_token()?;
+                    }
+                    self.expect(&TokenKind::RBracket, "`]`")?;
+                }
+                Ok(crate::adt_generics::TypePat::Concrete(Type::int()))
+            }
+            TokenKind::TyFloat => Ok(crate::adt_generics::TypePat::Concrete(Type::float())),
+            TokenKind::TyBool => Ok(crate::adt_generics::TypePat::Concrete(Type::Bool)),
+            TokenKind::TyStr => Ok(crate::adt_generics::TypePat::Concrete(Type::Str)),
+            TokenKind::TyVoid => Ok(crate::adt_generics::TypePat::Concrete(Type::Void)),
+            TokenKind::TyOwnedBuf => Ok(crate::adt_generics::TypePat::Concrete(Type::OwnedBuf)),
+            TokenKind::TyDmaBuf => Ok(crate::adt_generics::TypePat::Concrete(Type::DmaBuf)),
+            TokenKind::TyDmaInFlight => {
+                Ok(crate::adt_generics::TypePat::Concrete(Type::DmaInFlight))
+            }
+            TokenKind::TyI64x4 => Ok(crate::adt_generics::TypePat::Concrete(Type::I64x4)),
+            TokenKind::TyF64x4 => Ok(crate::adt_generics::TypePat::Concrete(Type::F64x4)),
+            TokenKind::Amp => {
+                let mutable = if self.lexer.peek()?.kind == TokenKind::Mut {
+                    self.lexer.next_token()?;
+                    true
+                } else {
+                    false
+                };
+                self.expect(&TokenKind::LBracket, "`[`")?;
+                let elem = self.parse_type_pat(gparams)?;
+                self.expect(&TokenKind::RBracket, "`]`")?;
+                Ok(crate::adt_generics::TypePat::Slice {
+                    elem: Box::new(elem),
+                    mutable,
+                })
+            }
+            TokenKind::LBracket => {
+                let elem = self.parse_type_pat(gparams)?;
+                self.expect(&TokenKind::Semi, "`;`")?;
+                let len_tok = self.lexer.next_token()?;
+                let len_pat = match len_tok.kind {
+                    TokenKind::Ident(ref s)
+                        if gparams.iter().any(|p| p.name() == s.as_str()) =>
+                    {
+                        crate::adt_generics::ArrayLenPat::ConstParam(s.clone())
+                    }
+                    TokenKind::Int(n) if n > 0 => {
+                        crate::adt_generics::ArrayLenPat::ConstVal(n as usize)
+                    }
+                    _ => crate::adt_generics::ArrayLenPat::ConstVal(1),
+                };
+                while self.lexer.peek()?.kind != TokenKind::RBracket
+                    && self.lexer.peek()?.kind != TokenKind::Eof
+                {
+                    self.lexer.next_token()?;
+                }
+                self.expect(&TokenKind::RBracket, "`]`")?;
+                Ok(crate::adt_generics::TypePat::Array(Box::new(elem), len_pat))
+            }
+            TokenKind::Ident(mut id) => {
+                while self.lexer.peek()?.kind == TokenKind::Dot {
+                    self.lexer.next_token()?;
+                    if let TokenKind::Ident(seg) = self.lexer.next_token()?.kind {
+                        id = seg;
+                    }
+                }
+                if gparams.iter().any(|p| p.name() == id.as_str()) {
+                    return Ok(crate::adt_generics::TypePat::Param(id));
+                }
+                if self.lexer.peek()?.kind == TokenKind::LBracket {
+                    self.lexer.next_token()?;
+                    let mut args = Vec::new();
+                    while self.lexer.peek()?.kind != TokenKind::RBracket {
+                        args.push(self.parse_type_pat(gparams)?);
+                        if self.lexer.peek()?.kind == TokenKind::Comma {
+                            self.lexer.next_token()?;
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::RBracket, "`]`")?;
+                    return Ok(crate::adt_generics::TypePat::App { base: id, args });
+                }
+                if let Ok(Some(zt)) = Type::parse_zig_width_type(&id) {
+                    return Ok(crate::adt_generics::TypePat::Concrete(zt));
+                }
+                if self.structs.iter().any(|s| s.name == id) {
+                    return Ok(crate::adt_generics::TypePat::Concrete(Type::Struct(id)));
+                }
+                if self.enums.iter().any(|e| e.name == id) {
+                    return Ok(crate::adt_generics::TypePat::Concrete(Type::Enum(id)));
+                }
+                Ok(crate::adt_generics::TypePat::Param(id))
+            }
+            TokenKind::Int(_) => Ok(crate::adt_generics::TypePat::Concrete(Type::int())),
+            other => Err(Diagnostic::error(
+                "E0009",
+                format!(
+                    "expected type in generic signature, found `{}`",
+                    Self::token_desc(&other)
+                ),
+                tok.span,
+                "invalid generic parameter type",
+            )),
+        }
+    }
+
+    fn instantiate_generic_fn(
+        &mut self,
+        base_name: &str,
+        gargs: Vec<crate::adt_generics::GenericArg>,
+        span: Span,
+    ) -> Result<FnSig, Diagnostic> {
+        let mangled = crate::adt_generics::mangle_generic_name(base_name, &gargs);
+        if let Some(existing) = self.fn_sigs.get(&mangled).cloned() {
+            return Ok(existing);
+        }
+        let Some(tpl) = self.generic_fns.get(base_name).cloned() else {
+            return Err(Diagnostic::error(
+                "E0012",
+                format!("unknown generic function `{base_name}`"),
+                span,
+                "generic function not found",
+            ));
+        };
+        if gargs.len() != tpl.params.len() {
+            return Err(Diagnostic::error(
+                "E0604",
+                format!(
+                    "generic function `{base_name}` expects {} generic argument(s), found {}",
+                    tpl.params.len(),
+                    gargs.len()
+                ),
+                span,
+                "generic argument count mismatch",
+            ));
+        }
+        let saved_t = self.type_param_env.clone();
+        let saved_c = self.const_param_env.clone();
+        for (gp, ga) in tpl.params.iter().zip(gargs.iter()) {
+            match (gp, ga) {
+                (
+                    crate::adt_generics::GenericParam::TypeParam(n),
+                    crate::adt_generics::GenericArg::TypeArg(t),
+                ) => {
+                    self.type_param_env.insert(n.clone(), t.clone());
+                }
+                (
+                    crate::adt_generics::GenericParam::ConstParam { name: n, .. },
+                    crate::adt_generics::GenericArg::ConstArg { val, .. },
+                ) => {
+                    self.const_param_env.insert(n.clone(), val.clone());
+                }
+                _ => {}
+            }
+        }
+        let m_clone = mangled.clone();
+        let res = self.with_saved_fn_state(&tpl.fn_tail_src, |this| {
+            this.parse_fn_def_after_name(
+                tpl.is_pure_kw,
+                tpl.is_irq_safe_kw,
+                tpl.fn_span,
+                m_clone,
+                tpl.name_span,
+            )
+        });
+        self.type_param_env = saved_t;
+        self.const_param_env = saved_c;
+        res?;
+        Ok(self.fn_sigs[&mangled].clone())
+    }
+
     fn parse_fn_def(&mut self, is_pure_kw: bool, is_irq_safe_kw: bool) -> Result<(), Diagnostic> {
         let fn_tok = self.expect(&TokenKind::Fn, "`fn`")?;
         let (name, name_span) = self.expect_ident("function")?;
+        if self.lexer.peek()?.kind == TokenKind::LBracket {
+            let gparams = self.parse_opt_generic_params()?;
+            let tail_start = self.lexer.peek()?.span.start;
+            self.expect(&TokenKind::LParen, "`(`")?;
+            let mut param_pats = Vec::new();
+            while self.lexer.peek()?.kind != TokenKind::RParen {
+                let is_ct = if self.lexer.peek()?.kind == TokenKind::Comptime {
+                    self.lexer.next_token()?;
+                    true
+                } else {
+                    false
+                };
+                let (pname, _) = self.expect_ident("parameter")?;
+                self.expect(&TokenKind::Colon, "`:`")?;
+                let pat = self.parse_type_pat(&gparams)?;
+                param_pats.push((pname, pat, is_ct));
+                if self.lexer.peek()?.kind == TokenKind::Comma {
+                    self.lexer.next_token()?;
+                }
+            }
+            self.expect(&TokenKind::RParen, "`)`")?;
+            let ret_pat = if self.lexer.peek()?.kind == TokenKind::Arrow {
+                self.lexer.next_token()?;
+                Some(self.parse_type_pat(&gparams)?)
+            } else {
+                None
+            };
+            while self.lexer.peek()?.kind != TokenKind::LBrace
+                && self.lexer.peek()?.kind != TokenKind::Eof
+            {
+                self.lexer.next_token()?;
+            }
+            let (_, body_span) = self.capture_braced_source_slice()?;
+            let fn_tail_src = self
+                .lexer
+                .source_slice(tail_start, body_span.end)
+                .to_string();
+            self.generic_fns.insert(
+                name.clone(),
+                crate::adt_generics::GenericFnTemplate {
+                    name,
+                    params: gparams,
+                    param_pats,
+                    ret_pat,
+                    fn_tail_src,
+                    is_pure_kw,
+                    is_irq_safe_kw,
+                    fn_span: fn_tok.span,
+                    name_span,
+                },
+            );
+            return Ok(());
+        }
         self.parse_fn_def_after_name(is_pure_kw, is_irq_safe_kw, fn_tok.span, name, name_span)
     }
 
@@ -1901,6 +2774,9 @@ impl SinglePassCompiler {
 
         self.locals.clear();
         self.scopes.clear();
+        self.pending_stmts.clear();
+        self.defers.clear();
+        self.in_defer_depth = 0;
         self.scope_depth = 1;
         self.in_parallel_depth = 0;
         self.in_loop_depth = 0;
@@ -1908,6 +2784,7 @@ impl SinglePassCompiler {
         let mut params = Vec::new();
         let mut comptime_params = Vec::new();
         let mut sir_params = Vec::new();
+        let mut struct_param_prologue: Vec<SirStmt> = Vec::new();
         while self.lexer.peek()?.kind != TokenKind::RParen {
             let is_ct_param = if self.lexer.peek()?.kind == TokenKind::Comptime {
                 self.lexer.next_token()?;
@@ -1927,26 +2804,63 @@ impl SinglePassCompiler {
                 )
                 .with_fix(format!("use an immutable slice `&[int]`, array `[int; N]`, `str`, `int`, or `bool` for `comptime {pname}`")));
             }
-            let slot = self.alloc_local(pname.clone(), pty.clone());
-            let ownership = if pty.is_linear() {
-                Ownership::Alive { created_at: pspan }
+            if let Type::Struct(ref sname) = pty {
+                let sdef_fields = self
+                    .structs
+                    .iter()
+                    .find(|s| s.name == *sname)
+                    .map(|s| s.fields.clone())
+                    .unwrap_or_default();
+                let mut field_vars = Vec::with_capacity(sdef_fields.len());
+                for (fi, (_, fty)) in sdef_fields.iter().enumerate() {
+                    let fp_name = format!("__p_{pname}_{fi}");
+                    let fp_slot = self.alloc_local(fp_name.clone(), fty.clone());
+                    sir_params.push((fp_name, fty.clone(), fp_slot));
+                    field_vars.push(SirExpr::Var(fp_slot));
+                }
+                let slot = self.alloc_local(pname.clone(), pty.clone());
+                struct_param_prologue.push(SirStmt::Let {
+                    slot,
+                    init: SirExpr::StructLit {
+                        slot,
+                        fields: field_vars,
+                    },
+                });
+                self.scopes.push(VarBinding {
+                    name: pname.clone(),
+                    slot,
+                    ty: pty.clone(),
+                    declared_ty: pty.clone(),
+                    mutable: false,
+                    is_loop_induction: false,
+                    ownership: Ownership::Copyable,
+                    scope_depth: 1,
+                    comptime_val: None,
+                });
+                params.push((pname, pty));
+                comptime_params.push(is_ct_param);
             } else {
-                Ownership::Copyable
-            };
-            self.scopes.push(VarBinding {
-                name: pname.clone(),
-                slot,
-                ty: pty.clone(),
-                declared_ty: pty.clone(),
-                mutable: false,
-                is_loop_induction: false,
-                ownership,
-                scope_depth: 1,
-                comptime_val: None,
-            });
-            params.push((pname.clone(), pty.clone()));
-            comptime_params.push(is_ct_param);
-            sir_params.push((pname, pty, slot));
+                let slot = self.alloc_local(pname.clone(), pty.clone());
+                let ownership = if pty.is_linear() {
+                    Ownership::Alive { created_at: pspan }
+                } else {
+                    Ownership::Copyable
+                };
+                self.scopes.push(VarBinding {
+                    name: pname.clone(),
+                    slot,
+                    ty: pty.clone(),
+                    declared_ty: pty.clone(),
+                    mutable: false,
+                    is_loop_induction: false,
+                    ownership,
+                    scope_depth: 1,
+                    comptime_val: None,
+                });
+                params.push((pname.clone(), pty.clone()));
+                comptime_params.push(is_ct_param);
+                sir_params.push((pname, pty, slot));
+            }
             if self.lexer.peek()?.kind == TokenKind::Comma {
                 self.lexer.next_token()?;
             }
@@ -1958,6 +2872,18 @@ impl SinglePassCompiler {
             self.parse_type()?
         } else {
             Type::Void
+        };
+
+        let sret_slot_opt = if matches!(ret_ty, Type::Struct(_)) {
+            let sret_ty = Type::Slice {
+                elem: Box::new(Type::int()),
+                mutable: true,
+            };
+            let sret_slot = self.alloc_local("__sret".to_string(), sret_ty.clone());
+            sir_params.push(("__sret".to_string(), sret_ty, sret_slot));
+            Some(sret_slot)
+        } else {
+            None
         };
 
         // Parse optional `ContractList`: `requires <expr>` / `ensures <expr>` before `{`!
@@ -2091,21 +3017,31 @@ impl SinglePassCompiler {
             },
         );
 
+        let has_struct_abi = sret_slot_opt.is_some()
+            || self
+                .fn_sigs
+                .get(&name)
+                .is_some_and(|s| s.params.iter().any(|(_, t)| matches!(t, Type::Struct(_))));
+
         if self.lexer.peek()?.kind == TokenKind::Semi {
             self.lexer.next_token()?;
             return Ok(());
         }
 
         self.current_ret_ty = ret_ty.clone();
+        self.current_sret_slot = sret_slot_opt;
         self.current_fn_pure = is_pure;
         self.current_fn_irq_safe = is_irq_safe_kw;
         self.current_ensures = ensures_clauses;
         self.current_fn_name = name.clone();
 
         let body_start = self.lexer.peek()?.span;
-        let body = self.parse_block(false)?;
+        let parsed_body = self.parse_block(false)?;
+        let mut body = struct_param_prologue;
+        body.extend(parsed_body);
 
         if !Self::stmts_definitely_diverge(&body) {
+            self.emit_scope_defers(1, 1, false, &mut body)?;
             self.check_unfreed_linear_in_scope(1, name_span)?;
             if !matches!(ret_ty, Type::Void) {
                 return Err(Diagnostic::error(
@@ -2122,20 +3058,28 @@ impl SinglePassCompiler {
                 self.verify_ensures_on_return(None, name_span)?;
             }
         }
+        self.defers.clear();
+        self.current_sret_slot = None;
 
         self.current_fn_irq_safe = false;
         self.current_ensures.clear();
 
-        let inferred_pure =
-            is_pure || (name != "main" && Self::stmts_are_pure(&body, &self.fn_sigs));
+        let inferred_pure = !has_struct_abi
+            && (is_pure || (name != "main" && Self::stmts_are_pure(&body, &self.fn_sigs)));
         if let Some(sig) = self.fn_sigs.get_mut(&name) {
             sig.is_pure = inferred_pure;
         }
 
+        let sir_ret_ty = if sret_slot_opt.is_some() {
+            Type::int()
+        } else {
+            ret_ty
+        };
+
         let sir_func = SirFunc {
             name,
             params: sir_params,
-            ret_ty,
+            ret_ty: sir_ret_ty,
             is_pure: inferred_pure,
             locals: std::mem::take(&mut self.locals),
             body,
@@ -2319,6 +3263,219 @@ impl SinglePassCompiler {
         Ok(())
     }
 
+    fn parse_defer_stmt(&mut self, is_errdefer: bool) -> Result<(), Diagnostic> {
+        let kw_tok = self.lexer.next_token()?;
+        if is_errdefer
+            && !self.in_test_block
+            && !matches!(
+                &self.current_ret_ty,
+                Type::Struct(sname)
+                    if self.adts.get(sname).is_some_and(|a| matches!(
+                        a.kind,
+                        crate::adt_generics::AdtKind::Result { .. }
+                            | crate::adt_generics::AdtKind::Option { .. }
+                    ))
+            )
+        {
+            return Err(Diagnostic::error(
+                "E0603",
+                format!(
+                    "`errdefer` requires the enclosing function `{}` to return `Result[T, E]` or `Option[T]` (found `{}`)",
+                    self.current_fn_name,
+                    self.current_ret_ty.display()
+                ),
+                kw_tok.span,
+                "enclosing function cannot return an error variant",
+            )
+            .with_fix("use `defer` for unconditional cleanup or change return type to `Result[T, E]`"));
+        }
+
+        let body_src = if self.lexer.peek()?.kind == TokenKind::LBrace {
+            let (src, _) = self.capture_braced_source_slice()?;
+            src
+        } else {
+            let start = self.lexer.peek()?.span.start;
+            let mut end = start;
+            let mut depth = 0usize;
+            while self.lexer.peek()?.kind != TokenKind::Eof {
+                let pk = self.lexer.peek()?.clone();
+                if depth == 0 && (pk.kind == TokenKind::Semi || (pk.had_newline && end > start)) {
+                    break;
+                }
+                let t = self.lexer.next_token()?;
+                match t.kind {
+                    TokenKind::LParen | TokenKind::LBrace | TokenKind::LBracket => depth += 1,
+                    TokenKind::RParen | TokenKind::RBrace | TokenKind::RBracket => {
+                        depth = depth.saturating_sub(1);
+                    }
+                    _ => {}
+                }
+                end = t.span.end;
+            }
+            self.eat_optional_semi()?;
+            self.lexer.source_slice(start, end).to_string()
+        };
+
+        // Statically typecheck deferred body syntax immediately on a cloned scope snapshot so
+        // errors inside `defer` are reported even if all paths diverge, without prematurely consuming linear vars!
+        let saved_scopes = self.scopes.clone();
+        let saved_locals = self.locals.clone();
+        let saved_pending = std::mem::take(&mut self.pending_stmts);
+        self.in_defer_depth += 1;
+        let mut dry_stmts = Vec::new();
+        let check_res = if body_src.trim_start().starts_with('{') {
+            let saved_lex = std::mem::replace(&mut self.lexer, Lexer::new(&body_src));
+            let r = self.parse_block(true).map(|_| ());
+            self.lexer = saved_lex;
+            r
+        } else {
+            self.splice_and_parse_stmts(&body_src, &mut dry_stmts)
+        };
+        self.in_defer_depth -= 1;
+        self.scopes = saved_scopes;
+        self.locals = saved_locals;
+        self.pending_stmts = saved_pending;
+        check_res?;
+
+        self.defers.push(crate::adt_generics::DeferEntry {
+            scope_depth: self.scope_depth,
+            is_errdefer,
+            body_src,
+            span: kw_tok.span,
+        });
+        Ok(())
+    }
+
+    fn emit_single_defer_entry(
+        &mut self,
+        entry: &crate::adt_generics::DeferEntry,
+        out: &mut Vec<SirStmt>,
+    ) -> Result<(), Diagnostic> {
+        let saved_pending = std::mem::take(&mut self.pending_stmts);
+        self.in_defer_depth += 1;
+        let res = if entry.body_src.trim_start().starts_with('{') {
+            let saved_lex = std::mem::replace(&mut self.lexer, Lexer::new(&entry.body_src));
+            let r = self.parse_block(true);
+            self.lexer = saved_lex;
+            r.map(|blk| out.extend(blk))
+        } else {
+            self.splice_and_parse_stmts(&entry.body_src, out)
+        };
+        self.in_defer_depth -= 1;
+        self.pending_stmts = saved_pending;
+        res
+    }
+
+    /// Emits registered `defer` (and optionally `errdefer`) blocks in strict LIFO order
+    /// across `min_depth..=max_depth`!
+    fn emit_scope_defers(
+        &mut self,
+        min_depth: usize,
+        max_depth: usize,
+        include_errdefer: bool,
+        out: &mut Vec<SirStmt>,
+    ) -> Result<(), Diagnostic> {
+        let matching: Vec<crate::adt_generics::DeferEntry> = self
+            .defers
+            .iter()
+            .rev()
+            .filter(|d| {
+                d.scope_depth >= min_depth
+                    && d.scope_depth <= max_depth
+                    && (!d.is_errdefer || include_errdefer)
+            })
+            .cloned()
+            .collect();
+        for entry in matching {
+            self.emit_single_defer_entry(&entry, out)?;
+        }
+        Ok(())
+    }
+
+    fn spill_struct_expr_to_slot(
+        &mut self,
+        expr: SirExpr,
+        ty: &Type,
+        stmts_out: &mut Vec<SirStmt>,
+    ) -> usize {
+        if let SirExpr::Var(s) = expr {
+            return s;
+        }
+        let slot = self.alloc_local("__agg_tmp".to_string(), ty.clone());
+        let fixed = match expr {
+            SirExpr::StructLit { fields, .. } => SirExpr::StructLit { slot, fields },
+            other => other,
+        };
+        stmts_out.push(SirStmt::Let { slot, init: fixed });
+        slot
+    }
+
+    fn extract_value_leaf_exprs(
+        &mut self,
+        expr: SirExpr,
+        ty: &Type,
+        stmts_out: &mut Vec<SirStmt>,
+    ) -> Vec<SirExpr> {
+        match ty {
+            Type::Struct(sname) => {
+                if let SirExpr::StructLit { fields, .. } = expr {
+                    return fields;
+                }
+                let n = self
+                    .structs
+                    .iter()
+                    .find(|s| s.name == *sname)
+                    .map(|s| s.fields.len())
+                    .unwrap_or(1);
+                let base_slot = self.spill_struct_expr_to_slot(expr, ty, stmts_out);
+                (0..n)
+                    .map(|i| SirExpr::FieldLoad {
+                        base_slot,
+                        offset_slots: i,
+                    })
+                    .collect()
+            }
+            Type::Array(elem, len) if *len <= 64 => {
+                let base_slot = match expr {
+                    SirExpr::Var(s) => s,
+                    SirExpr::ArrayLit { elems, .. }
+                        if !matches!(elem.as_ref(), Type::Struct(_) | Type::Array(_, _)) =>
+                    {
+                        return elems;
+                    }
+                    other => {
+                        let tmp = self.alloc_local("__arr_val".to_string(), ty.clone());
+                        let fixed = match other {
+                            SirExpr::ArrayLit { elems, .. } => {
+                                SirExpr::ArrayLit { slot: tmp, elems }
+                            }
+                            SirExpr::ArrayRepeat { val, len: l, .. } => SirExpr::ArrayRepeat {
+                                slot: tmp,
+                                val,
+                                len: l,
+                            },
+                            x => x,
+                        };
+                        stmts_out.push(SirStmt::Let {
+                            slot: tmp,
+                            init: fixed,
+                        });
+                        tmp
+                    }
+                };
+                let elem_sz = elem.byte_size(&self.structs).max(1);
+                (0..*len)
+                    .map(|i| SirExpr::Index {
+                        base_slot,
+                        idx: Box::new(SirExpr::Int(i as i64)),
+                        elem_size: elem_sz,
+                    })
+                    .collect()
+            }
+            _ => vec![Self::wrap_sir_to_type(expr, ty)],
+        }
+    }
+
     fn parse_block(&mut self, push_new_scope: bool) -> Result<Vec<SirStmt>, Diagnostic> {
         self.expect(&TokenKind::LBrace, "`{`")?;
         if push_new_scope {
@@ -2342,8 +3499,10 @@ impl SinglePassCompiler {
         let end_tok = self.expect(&TokenKind::RBrace, "`}`")?;
         if push_new_scope {
             if !Self::stmts_definitely_diverge(&stmts) {
+                self.emit_scope_defers(target_depth, target_depth, false, &mut stmts)?;
                 self.check_unfreed_linear_in_scope(target_depth, end_tok.span)?;
             }
+            self.defers.retain(|d| d.scope_depth < target_depth);
             self.scopes.retain(|b| b.scope_depth < target_depth);
             self.scope_depth -= 1;
         }
@@ -2361,6 +3520,8 @@ impl SinglePassCompiler {
                 self.lexer.next_token()?;
                 Ok(())
             }
+            TokenKind::Defer => self.parse_defer_stmt(false),
+            TokenKind::ErrDefer => self.parse_defer_stmt(true),
             TokenKind::Let => {
                 self.lexer.next_token()?;
                 let mutable = if self.lexer.peek()?.kind == TokenKind::Mut {
@@ -2377,7 +3538,12 @@ impl SinglePassCompiler {
                     None
                 };
                 self.expect(&TokenKind::Eq, "`=`")?;
-                let mut init = self.parse_expr()?;
+                let prev_hint = self.expected_ty_hint.clone();
+                self.expected_ty_hint = explicit_ty.clone();
+                let init_res = self.parse_expr();
+                self.expected_ty_hint = prev_hint;
+                let mut init = init_res?;
+                out.append(&mut self.pending_stmts);
                 if matches!(init.ty, Type::Void) {
                     return Err(Diagnostic::error(
                         "E0111",
@@ -2460,6 +3626,27 @@ impl SinglePassCompiler {
                     }
                     SirExpr::StructLit { slot: s, .. } => {
                         *s = slot;
+                    }
+                    SirExpr::Var(src_slot) if matches!(declared_ty, Type::Struct(_)) => {
+                        let Type::Struct(ref sname) = declared_ty else {
+                            unreachable!()
+                        };
+                        let n = self
+                            .structs
+                            .iter()
+                            .find(|s| s.name == *sname)
+                            .map(|s| s.fields.len())
+                            .unwrap_or(1);
+                        let src = *src_slot;
+                        init.sir = SirExpr::StructLit {
+                            slot,
+                            fields: (0..n)
+                                .map(|i| SirExpr::FieldLoad {
+                                    base_slot: src,
+                                    offset_slots: i,
+                                })
+                                .collect(),
+                        };
                     }
                     _ => {
                         init.sir = Self::wrap_sir_to_type(init.sir, &declared_ty);
@@ -2565,26 +3752,156 @@ impl SinglePassCompiler {
             }
             TokenKind::Return => {
                 let ret_tok = self.lexer.next_token()?;
+                if self.in_defer_depth > 0 {
+                    return Err(Diagnostic::error(
+                        "E0603",
+                        "cannot `return` from inside a `defer` or `errdefer` block",
+                        ret_tok.span,
+                        "control-flow hijack inside `defer` is forbidden",
+                    )
+                    .with_fix("keep `defer` blocks strictly for cleanup side-effects"));
+                }
                 let next = self.lexer.peek()?;
                 let has_val = !next.had_newline
                     && next.kind != TokenKind::RBrace
                     && next.kind != TokenKind::Semi
                     && next.kind != TokenKind::Eof;
                 if has_val {
-                    let val = self.parse_expr()?;
+                    let prev_hint = self.expected_ty_hint.clone();
+                    self.expected_ty_hint = Some(self.current_ret_ty.clone());
+                    let val_res = self.parse_expr();
+                    self.expected_ty_hint = prev_hint;
+                    let val = val_res?;
+                    out.append(&mut self.pending_stmts);
                     if val.ty.is_linear() {
                         if let SirExpr::Var(src_slot) = val.sir {
                             self.consume_linear_slot(src_slot, ret_tok.span)?;
                         }
                     }
-                    self.check_unfreed_linear_in_scope(1, ret_tok.span)?;
                     let expected = self.current_ret_ty.clone();
                     self.verify_type_compat(&expected, &val.ty, ret_tok.span, "return value")?;
                     if !self.current_ensures.is_empty() {
                         self.verify_ensures_on_return(Some(&val), ret_tok.span)?;
                     }
-                    out.push(SirStmt::Return(Some(val.sir)));
+
+                    if let Some(sret_slot) = self.current_sret_slot {
+                        // Evaluate/spill struct return BEFORE running `defer`/`errdefer`!
+                        let leaf_exprs = if !self.defers.is_empty() {
+                            let tmp_s = self.spill_struct_expr_to_slot(val.sir, &expected, out);
+                            let n = match &expected {
+                                Type::Struct(sn) => self
+                                    .structs
+                                    .iter()
+                                    .find(|s| s.name == *sn)
+                                    .map(|s| s.fields.len())
+                                    .unwrap_or(1),
+                                _ => 1,
+                            };
+                            (0..n)
+                                .map(|q| SirExpr::FieldLoad {
+                                    base_slot: tmp_s,
+                                    offset_slots: q,
+                                })
+                                .collect::<Vec<_>>()
+                        } else {
+                            self.extract_value_leaf_exprs(val.sir, &expected, out)
+                        };
+
+                        let err_tag_opt = match &expected {
+                            Type::Struct(sn) => self.adts.get(sn).and_then(|a| match a.kind {
+                                crate::adt_generics::AdtKind::Option { .. } => Some(0i64),
+                                crate::adt_generics::AdtKind::Result { .. } => Some(1i64),
+                                _ => None,
+                            }),
+                            _ => None,
+                        };
+                        let has_errdefers = self.defers.iter().any(|d| d.is_errdefer);
+
+                        // Peek whether `val` was a direct `Ok`/`Err`/`Some`/`None` constructor if we spilled!
+                        let known_const_tag = if let Some(SirStmt::Let {
+                            init: SirExpr::StructLit { fields, .. },
+                            ..
+                        }) = out.last()
+                        {
+                            fields.first().and_then(|f| match f {
+                                SirExpr::Int(t) => Some(*t),
+                                _ => None,
+                            })
+                        } else {
+                            leaf_exprs.first().and_then(|f| match f {
+                                SirExpr::Int(t) => Some(*t),
+                                _ => None,
+                            })
+                        };
+
+                        if let (Some(err_tag), true) = (err_tag_opt, has_errdefers) {
+                            if let Some(ct_tag) = known_const_tag {
+                                self.emit_scope_defers(
+                                    1,
+                                    self.scope_depth,
+                                    ct_tag == err_tag,
+                                    out,
+                                )?;
+                            } else {
+                                // Dynamic `return res`: run `errdefer`s conditionally when `tag == err_tag`!
+                                let err_only: Vec<crate::adt_generics::DeferEntry> = self
+                                    .defers
+                                    .iter()
+                                    .rev()
+                                    .filter(|d| d.is_errdefer)
+                                    .cloned()
+                                    .collect();
+                                let saved_sc = self.scopes.clone();
+                                let mut err_stmts = Vec::new();
+                                for ed in err_only {
+                                    self.emit_single_defer_entry(&ed, &mut err_stmts)?;
+                                }
+                                self.scopes = saved_sc;
+                                if !err_stmts.is_empty() {
+                                    out.push(SirStmt::If {
+                                        cond: SirExpr::Binary {
+                                            op: BinOp::Eq,
+                                            lhs: Box::new(leaf_exprs[0].clone()),
+                                            rhs: Box::new(SirExpr::Int(err_tag)),
+                                            lhs_iv: Interval::full_i64(),
+                                            rhs_iv: Interval::exact(err_tag),
+                                        },
+                                        then_body: err_stmts,
+                                        else_body: Vec::new(),
+                                    });
+                                }
+                                self.emit_scope_defers(1, self.scope_depth, false, out)?;
+                            }
+                        } else {
+                            self.emit_scope_defers(1, self.scope_depth, false, out)?;
+                        }
+
+                        self.check_unfreed_linear_in_scope(1, ret_tok.span)?;
+                        for (q, le) in leaf_exprs.into_iter().enumerate() {
+                            out.push(SirStmt::Expr(SirExpr::StdCall {
+                                func: StdFn::SliceSet {
+                                    elem_size: 8,
+                                    is_f32: false,
+                                },
+                                args: vec![SirExpr::Var(sret_slot), SirExpr::Int(q as i64), le],
+                            }));
+                        }
+                        out.push(SirStmt::Return(Some(SirExpr::Int(0))));
+                    } else if !self.defers.is_empty() {
+                        let ret_tmp = self.alloc_local("__ret_val".to_string(), expected);
+                        out.push(SirStmt::Let {
+                            slot: ret_tmp,
+                            init: val.sir,
+                        });
+                        self.emit_scope_defers(1, self.scope_depth, false, out)?;
+                        self.check_unfreed_linear_in_scope(1, ret_tok.span)?;
+                        out.push(SirStmt::Return(Some(SirExpr::Var(ret_tmp))));
+                    } else {
+                        self.check_unfreed_linear_in_scope(1, ret_tok.span)?;
+                        out.push(SirStmt::Return(Some(val.sir)));
+                    }
                 } else {
+                    self.emit_scope_defers(1, self.scope_depth, false, out)?;
                     self.check_unfreed_linear_in_scope(1, ret_tok.span)?;
                     if !matches!(self.current_ret_ty, Type::Void) {
                         return Err(Diagnostic::error(
@@ -2610,6 +3927,14 @@ impl SinglePassCompiler {
             }
             TokenKind::Break => {
                 let t = self.lexer.next_token()?;
+                if self.in_defer_depth > 0 {
+                    return Err(Diagnostic::error(
+                        "E0603",
+                        "cannot `break` from inside a `defer` or `errdefer` block",
+                        t.span,
+                        "control-flow hijack inside `defer` is forbidden",
+                    ));
+                }
                 if self.in_loop_depth == 0 {
                     return Err(Diagnostic::error(
                         "E0014",
@@ -2618,11 +3943,20 @@ impl SinglePassCompiler {
                         "not inside `while` or `for`",
                     ));
                 }
+                self.emit_scope_defers(self.scope_depth, self.scope_depth, false, out)?;
                 out.push(SirStmt::Break);
                 self.eat_optional_semi()
             }
             TokenKind::Continue => {
                 let t = self.lexer.next_token()?;
+                if self.in_defer_depth > 0 {
+                    return Err(Diagnostic::error(
+                        "E0603",
+                        "cannot `continue` from inside a `defer` or `errdefer` block",
+                        t.span,
+                        "control-flow hijack inside `defer` is forbidden",
+                    ));
+                }
                 if self.in_loop_depth == 0 {
                     return Err(Diagnostic::error(
                         "E0014",
@@ -2631,6 +3965,7 @@ impl SinglePassCompiler {
                         "not inside `while` or `for`",
                     ));
                 }
+                self.emit_scope_defers(self.scope_depth, self.scope_depth, false, out)?;
                 out.push(SirStmt::Continue);
                 self.eat_optional_semi()
             }
@@ -2925,6 +4260,7 @@ impl SinglePassCompiler {
     fn parse_if_stmt(&mut self, out: &mut Vec<SirStmt>) -> Result<(), Diagnostic> {
         let if_tok = self.expect(&TokenKind::If, "`if`")?;
         let cond = self.parse_expr()?;
+        out.append(&mut self.pending_stmts);
         if !matches!(cond.ty, Type::Bool) {
             return Err(Diagnostic::error(
                 "E0100",
@@ -3016,9 +4352,567 @@ impl SinglePassCompiler {
         Ok(())
     }
 
+    fn parse_adt_arm_head(
+        &mut self,
+        adt: &crate::adt_generics::AdtDef,
+        scrut_slot: usize,
+        arm_scope_depth: usize,
+    ) -> Result<(Option<i64>, Vec<SirStmt>), Diagnostic> {
+        let peek = self.lexer.peek()?.clone();
+        if matches!(peek.kind, TokenKind::Ident(ref s) if s == "_") {
+            self.lexer.next_token()?;
+            return Ok((None, Vec::new()));
+        }
+        let (first_id, first_span) = self.expect_ident("ADT variant pattern")?;
+        let (vname, vspan) = if self.lexer.peek()?.kind == TokenKind::ColonColon
+            || self.lexer.peek()?.kind == TokenKind::Dot
+        {
+            self.lexer.next_token()?;
+            if self.lexer.peek()?.kind == TokenKind::LBracket {
+                // Allow `Option::[int]::Some(x)` qualified generic pattern!
+                self.lexer.next_token()?;
+                let mut d = 1usize;
+                while d > 0 && self.lexer.peek()?.kind != TokenKind::Eof {
+                    match self.lexer.next_token()?.kind {
+                        TokenKind::LBracket => d += 1,
+                        TokenKind::RBracket => d -= 1,
+                        _ => {}
+                    }
+                }
+                self.expect(&TokenKind::ColonColon, "`::` after generic arguments in pattern")?;
+            }
+            self.expect_ident("ADT variant name")?
+        } else {
+            (first_id, first_span)
+        };
+
+        let Some(variant) = adt.variants.iter().find(|v| v.name == vname).cloned() else {
+            let cands: Vec<&str> = adt.variants.iter().map(|v| v.name.as_str()).collect();
+            let mut diag = Diagnostic::error(
+                "E0012",
+                format!(
+                    "ADT `{}` has no variant `{vname}`",
+                    adt.display_name
+                ),
+                vspan,
+                "unknown ADT variant",
+            );
+            if let Some(sug) = suggest_closest(&vname, cands) {
+                diag = diag.with_fix(format!("did you mean `{sug}`?"));
+            }
+            return Err(diag);
+        };
+
+        let mut bindings: Vec<(String, Span)> = Vec::new();
+        if self.lexer.peek()?.kind == TokenKind::LParen {
+            self.lexer.next_token()?;
+            while self.lexer.peek()?.kind != TokenKind::RParen {
+                let (bname, bsp) = self.expect_ident("pattern binding or `_`")?;
+                bindings.push((bname, bsp));
+                if self.lexer.peek()?.kind == TokenKind::Comma {
+                    self.lexer.next_token()?;
+                } else {
+                    break;
+                }
+            }
+            let close = self.expect(&TokenKind::RParen, "`)` in destructuring pattern")?;
+            if bindings.len() != variant.payload_tys.len() {
+                return Err(Diagnostic::error(
+                    "E0104",
+                    format!(
+                        "variant `{}::{vname}` has {} payload field(s), but pattern binds {}",
+                        adt.display_name,
+                        variant.payload_tys.len(),
+                        bindings.len()
+                    ),
+                    vspan.merge(close.span),
+                    "destructuring arity mismatch",
+                ));
+            }
+        } else if !variant.payload_tys.is_empty() {
+            return Err(Diagnostic::error(
+                "E0104",
+                format!(
+                    "variant `{}::{vname}` carries {} payload value(s); destructure with `{vname}({})`",
+                    adt.display_name,
+                    variant.payload_tys.len(),
+                    vec!["_"; variant.payload_tys.len()].join(", ")
+                ),
+                vspan,
+                "missing payload bindings in `match` arm",
+            ));
+        }
+
+        let mut arm_prologue = Vec::new();
+        for ((bname, bsp), (pty, f_indices)) in bindings
+            .into_iter()
+            .zip(variant.payload_tys.iter().zip(variant.payload_field_indices.iter()))
+        {
+            if bname == "_" {
+                continue;
+            }
+            let b_slot = self.alloc_local(bname.clone(), pty.clone());
+            let init_expr = match pty {
+                Type::Struct(_) => SirExpr::StructLit {
+                    slot: b_slot,
+                    fields: f_indices
+                        .iter()
+                        .map(|&fi| SirExpr::FieldLoad {
+                            base_slot: scrut_slot,
+                            offset_slots: fi,
+                        })
+                        .collect(),
+                },
+                Type::Array(elem, len) => {
+                    let _ = (elem, len);
+                    SirExpr::ArrayLit {
+                        slot: b_slot,
+                        elems: f_indices
+                            .iter()
+                            .map(|&fi| SirExpr::FieldLoad {
+                                base_slot: scrut_slot,
+                                offset_slots: fi,
+                            })
+                            .collect(),
+                    }
+                }
+                _ => {
+                    let raw = SirExpr::FieldLoad {
+                        base_slot: scrut_slot,
+                        offset_slots: f_indices[0],
+                    };
+                    Self::wrap_sir_to_type(raw, pty)
+                }
+            };
+            arm_prologue.push(SirStmt::Let {
+                slot: b_slot,
+                init: init_expr,
+            });
+            let ownership = if pty.is_linear() {
+                Ownership::Alive { created_at: bsp }
+            } else {
+                Ownership::Copyable
+            };
+            self.scopes.push(VarBinding {
+                name: bname,
+                slot: b_slot,
+                ty: pty.clone(),
+                declared_ty: pty.clone(),
+                mutable: false,
+                is_loop_induction: false,
+                ownership,
+                scope_depth: arm_scope_depth,
+                comptime_val: None,
+            });
+        }
+
+        Ok((Some(variant.tag), arm_prologue))
+    }
+
+    fn check_adt_exhaustiveness(
+        adt: &crate::adt_generics::AdtDef,
+        covered_tags: &[i64],
+        has_wildcard: bool,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        if has_wildcard {
+            return Ok(());
+        }
+        let missing: Vec<String> = adt
+            .variants
+            .iter()
+            .filter(|v| !covered_tags.contains(&v.tag))
+            .map(|v| {
+                if v.payload_tys.is_empty() {
+                    format!("`{}::{}`", adt.display_name, v.name)
+                } else {
+                    let holes = vec!["_"; v.payload_tys.len()].join(", ");
+                    format!("`{}::{}({holes})`", adt.display_name, v.name)
+                }
+            })
+            .collect();
+        if !missing.is_empty() {
+            return Err(Diagnostic::error(
+                "E0108",
+                format!(
+                    "non-exhaustive `match` on `{}`: missing {}",
+                    adt.display_name,
+                    missing.join(", ")
+                ),
+                span,
+                "missing ADT variant(s)",
+            )
+            .with_fix(format!(
+                "handle {} or add a wildcard arm `_ => ...`",
+                missing[0]
+            )));
+        }
+        Ok(())
+    }
+
+    fn emit_adt_arms_as_stmts(
+        scrut_slot: usize,
+        mut arms: Vec<(Option<i64>, Vec<SirStmt>)>,
+        has_wildcard: bool,
+        out: &mut Vec<SirStmt>,
+    ) {
+        if !has_wildcard {
+            if let Some(last) = arms.last_mut() {
+                // Proven exhaustive ADT match: final variant needs zero extra branch!
+                last.0 = None;
+            }
+        }
+        let tag_load = SirExpr::FieldLoad {
+            base_slot: scrut_slot,
+            offset_slots: 0,
+        };
+        if arms.len() >= 3 {
+            let mut cases: Vec<(Vec<i64>, Vec<SirStmt>)> = Vec::new();
+            let mut default_body = Vec::new();
+            for (tag_opt, body) in arms {
+                match tag_opt {
+                    Some(t) => cases.push((vec![t], body)),
+                    None => default_body = body,
+                }
+            }
+            out.push(SirStmt::Switch {
+                scrut: tag_load,
+                cases,
+                default_body,
+            });
+        } else {
+            let mut current_else = Vec::new();
+            for (tag_opt, body) in arms.into_iter().rev() {
+                match tag_opt {
+                    None => current_else = body,
+                    Some(t) => {
+                        let cond = SirExpr::Binary {
+                            op: BinOp::Eq,
+                            lhs: Box::new(tag_load.clone()),
+                            rhs: Box::new(SirExpr::Int(t)),
+                            lhs_iv: Interval::full_i64(),
+                            rhs_iv: Interval::exact(t),
+                        };
+                        current_else = vec![SirStmt::If {
+                            cond,
+                            then_body: body,
+                            else_body: current_else,
+                        }];
+                    }
+                }
+            }
+            out.extend(current_else);
+        }
+    }
+
+    fn parse_adt_match_stmt(
+        &mut self,
+        adt: &crate::adt_generics::AdtDef,
+        scrut: ExprOut,
+        m_span: Span,
+        out: &mut Vec<SirStmt>,
+    ) -> Result<(), Diagnostic> {
+        let scrut_slot = self.spill_struct_expr_to_slot(scrut.sir, &scrut.ty, out);
+        self.expect(&TokenKind::LBrace, "`{`")?;
+        let mut arms: Vec<(Option<i64>, Vec<SirStmt>)> = Vec::new();
+        let mut covered_tags = Vec::new();
+        let mut has_wildcard = false;
+
+        while self.lexer.peek()?.kind != TokenKind::RBrace {
+            self.scope_depth += 1;
+            let arm_depth = self.scope_depth;
+            let (tag_opt, mut arm_stmts) =
+                self.parse_adt_arm_head(adt, scrut_slot, arm_depth)?;
+            if let Some(t) = tag_opt {
+                covered_tags.push(t);
+            } else {
+                has_wildcard = true;
+            }
+            self.expect(&TokenKind::FatArrow, "`=>`")?;
+            if self.lexer.peek()?.kind == TokenKind::LBrace {
+                let blk = self.parse_block(false)?;
+                arm_stmts.extend(blk);
+            } else {
+                self.parse_stmt(&mut arm_stmts)?;
+            }
+            if !Self::stmts_definitely_diverge(&arm_stmts) {
+                self.emit_scope_defers(arm_depth, arm_depth, false, &mut arm_stmts)?;
+                self.check_unfreed_linear_in_scope(arm_depth, m_span)?;
+            }
+            self.defers.retain(|d| d.scope_depth < arm_depth);
+            self.scopes.retain(|b| b.scope_depth < arm_depth);
+            self.scope_depth -= 1;
+
+            if self.lexer.peek()?.kind == TokenKind::Comma {
+                self.lexer.next_token()?;
+            }
+            arms.push((tag_opt, arm_stmts));
+        }
+        let end = self.expect(&TokenKind::RBrace, "`}`")?;
+        Self::check_adt_exhaustiveness(adt, &covered_tags, has_wildcard, m_span.merge(end.span))?;
+        Self::emit_adt_arms_as_stmts(scrut_slot, arms, has_wildcard, out);
+        Ok(())
+    }
+
+    fn parse_match_expr(&mut self, m_span: Span) -> Result<ExprOut, Diagnostic> {
+        let scrut = self.parse_expr()?;
+        let mut match_stmts = std::mem::take(&mut self.pending_stmts);
+
+        if let Type::Struct(ref sname) = scrut.ty {
+            if let Some(adt) = self.adts.get(sname).cloned() {
+                let scrut_slot =
+                    self.spill_struct_expr_to_slot(scrut.sir, &scrut.ty, &mut match_stmts);
+                self.expect(&TokenKind::LBrace, "`{`")?;
+                let mut raw_arms: Vec<(Option<i64>, Vec<SirStmt>, ExprOut)> = Vec::new();
+                let mut covered_tags = Vec::new();
+                let mut has_wildcard = false;
+
+                while self.lexer.peek()?.kind != TokenKind::RBrace {
+                    self.scope_depth += 1;
+                    let arm_depth = self.scope_depth;
+                    let (tag_opt, mut arm_stmts) =
+                        self.parse_adt_arm_head(&adt, scrut_slot, arm_depth)?;
+                    if let Some(t) = tag_opt {
+                        covered_tags.push(t);
+                    } else {
+                        has_wildcard = true;
+                    }
+                    self.expect(&TokenKind::FatArrow, "`=>`")?;
+                    let val = if self.lexer.peek()?.kind == TokenKind::LBrace {
+                        self.lexer.next_token()?;
+                        let v = self.parse_expr()?;
+                        arm_stmts.append(&mut self.pending_stmts);
+                        self.eat_optional_semi()?;
+                        self.expect(&TokenKind::RBrace, "`}`")?;
+                        v
+                    } else {
+                        let v = self.parse_expr()?;
+                        arm_stmts.append(&mut self.pending_stmts);
+                        v
+                    };
+                    self.emit_scope_defers(arm_depth, arm_depth, false, &mut arm_stmts)?;
+                    self.check_unfreed_linear_in_scope(arm_depth, m_span)?;
+                    self.defers.retain(|d| d.scope_depth < arm_depth);
+                    self.scopes.retain(|b| b.scope_depth < arm_depth);
+                    self.scope_depth -= 1;
+
+                    if self.lexer.peek()?.kind == TokenKind::Comma
+                        || self.lexer.peek()?.kind == TokenKind::Semi
+                    {
+                        self.lexer.next_token()?;
+                    }
+                    raw_arms.push((tag_opt, arm_stmts, val));
+                }
+                let end = self.expect(&TokenKind::RBrace, "`}`")?;
+                Self::check_adt_exhaustiveness(
+                    &adt,
+                    &covered_tags,
+                    has_wildcard,
+                    m_span.merge(end.span),
+                )?;
+                if raw_arms.is_empty() {
+                    return Err(Diagnostic::error(
+                        "E0108",
+                        "empty `match` expression",
+                        m_span.merge(end.span),
+                        "expected at least one arm",
+                    ));
+                }
+                let mut res_ty = match &raw_arms[0].2.ty {
+                    Type::Int(_) => Type::int(),
+                    other => other.clone(),
+                };
+                for (_, _, av) in &raw_arms[1..] {
+                    if !res_ty.same_base(&av.ty) {
+                        return Err(Diagnostic::error(
+                            "E0100",
+                            format!(
+                                "`match` expression arms have incompatible types `{}` and `{}`",
+                                res_ty.display(),
+                                av.ty.display()
+                            ),
+                            m_span.merge(end.span),
+                            "arm types must match",
+                        ));
+                    }
+                    if res_ty.is_int() {
+                        res_ty = Type::Int(res_ty.interval().join(av.ty.interval()));
+                    }
+                }
+                let res_slot = self.alloc_local("__match_res".to_string(), res_ty.clone());
+                // Initialize `res_slot` with zero/default `StructLit` or scalar so `sroa_escape` scalarizes cleanly!
+                let init_res = match &res_ty {
+                    Type::Struct(rs) => {
+                        let fields = self
+                            .structs
+                            .iter()
+                            .find(|s| s.name == *rs)
+                            .map(|s| {
+                                s.fields
+                                    .iter()
+                                    .map(|(_, ft)| crate::adt_generics::default_zero_sir_for_scalar(ft))
+                                    .collect()
+                            })
+                            .unwrap_or_else(|| vec![SirExpr::Int(0)]);
+                        SirExpr::StructLit {
+                            slot: res_slot,
+                            fields,
+                        }
+                    }
+                    other => crate::adt_generics::default_zero_sir_for_scalar(other),
+                };
+                match_stmts.push(SirStmt::Let {
+                    slot: res_slot,
+                    init: init_res,
+                });
+                let mut lowered_arms = Vec::with_capacity(raw_arms.len());
+                for (tag_opt, mut astmts, aval) in raw_arms {
+                    if matches!(res_ty, Type::Struct(_)) {
+                        let leaves =
+                            self.extract_value_leaf_exprs(aval.sir, &res_ty, &mut astmts);
+                        for (q, le) in leaves.into_iter().enumerate() {
+                            astmts.push(SirStmt::FieldAssign {
+                                base_slot: res_slot,
+                                offset_slots: q,
+                                val: le,
+                            });
+                        }
+                    } else {
+                        astmts.push(SirStmt::Assign {
+                            slot: res_slot,
+                            val: Self::wrap_sir_to_type(aval.sir, &res_ty),
+                        });
+                    }
+                    lowered_arms.push((tag_opt, astmts));
+                }
+                Self::emit_adt_arms_as_stmts(scrut_slot, lowered_arms, has_wildcard, &mut match_stmts);
+                self.pending_stmts.extend(match_stmts);
+                return Ok(ExprOut::simple(SirExpr::Var(res_slot), res_ty, None));
+            }
+        }
+
+        // Scalar / Enum `match` expression!
+        let tmp_slot = self.alloc_local("__match_scrut".into(), scrut.ty.clone());
+        match_stmts.push(SirStmt::Let {
+            slot: tmp_slot,
+            init: scrut.sir,
+        });
+        self.expect(&TokenKind::LBrace, "`{`")?;
+        let mut arms: Vec<(Option<SirExpr>, Vec<SirStmt>, ExprOut)> = Vec::new();
+        let mut covered_vals = Vec::new();
+        let mut has_wildcard = false;
+        while self.lexer.peek()?.kind != TokenKind::RBrace {
+            let pat = if matches!(self.lexer.peek()?.kind, TokenKind::Ident(ref s) if s == "_") {
+                self.lexer.next_token()?;
+                has_wildcard = true;
+                None
+            } else {
+                let pe = self.parse_expr()?;
+                if let Some(ComptimeVal::Int(v)) = pe.comptime {
+                    covered_vals.push(v);
+                }
+                Some(pe.sir)
+            };
+            self.expect(&TokenKind::FatArrow, "`=>`")?;
+            let mut arm_pre = Vec::new();
+            let val = if self.lexer.peek()?.kind == TokenKind::LBrace {
+                self.lexer.next_token()?;
+                let v = self.parse_expr()?;
+                arm_pre.append(&mut self.pending_stmts);
+                self.eat_optional_semi()?;
+                self.expect(&TokenKind::RBrace, "`}`")?;
+                v
+            } else {
+                let v = self.parse_expr()?;
+                arm_pre.append(&mut self.pending_stmts);
+                v
+            };
+            if self.lexer.peek()?.kind == TokenKind::Comma
+                || self.lexer.peek()?.kind == TokenKind::Semi
+            {
+                self.lexer.next_token()?;
+            }
+            arms.push((pat, arm_pre, val));
+        }
+        let end = self.expect(&TokenKind::RBrace, "`}`")?;
+        if let Type::Enum(ref ename) = scrut.ty {
+            if !has_wildcard {
+                if let Some(edef) = self.enums.iter().find(|e| e.name == *ename) {
+                    let missing: Vec<&str> = edef
+                        .variants
+                        .iter()
+                        .filter(|(_, val)| !covered_vals.contains(val))
+                        .map(|(n, _)| n.as_str())
+                        .collect();
+                    if !missing.is_empty() {
+                        return Err(Diagnostic::error(
+                            "E0108",
+                            format!(
+                                "non-exhaustive `match` on enum `{ename}`: missing {}",
+                                missing
+                                    .iter()
+                                    .map(|v| format!("`{ename}::{v}`"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                            m_span.merge(end.span),
+                            "missing enum variant(s)",
+                        ));
+                    }
+                }
+            }
+        }
+        let res_ty = match &arms[0].2.ty {
+            Type::Int(_) => Type::int(),
+            other => other.clone(),
+        };
+        let res_slot = self.alloc_local("__match_res".into(), res_ty.clone());
+        match_stmts.push(SirStmt::Let {
+            slot: res_slot,
+            init: crate::adt_generics::default_zero_sir_for_scalar(&res_ty),
+        });
+        let mut current_else = Vec::new();
+        let n_arms = arms.len();
+        for (idx, (pat, mut astmts, aval)) in arms.into_iter().enumerate().rev() {
+            astmts.push(SirStmt::Assign {
+                slot: res_slot,
+                val: Self::wrap_sir_to_type(aval.sir, &res_ty),
+            });
+            let is_last_exhaustive =
+                idx + 1 == n_arms && matches!(scrut.ty, Type::Enum(_)) && !has_wildcard;
+            match pat {
+                None => current_else = astmts,
+                Some(_) if is_last_exhaustive => current_else = astmts,
+                Some(pe) => {
+                    let cond = SirExpr::Binary {
+                        op: BinOp::Eq,
+                        lhs: Box::new(SirExpr::Var(tmp_slot)),
+                        rhs: Box::new(pe),
+                        lhs_iv: Interval::full_i64(),
+                        rhs_iv: Interval::full_i64(),
+                    };
+                    current_else = vec![SirStmt::If {
+                        cond,
+                        then_body: astmts,
+                        else_body: current_else,
+                    }];
+                }
+            }
+        }
+        match_stmts.extend(current_else);
+        self.pending_stmts.extend(match_stmts);
+        Ok(ExprOut::simple(SirExpr::Var(res_slot), res_ty, None))
+    }
+
     fn parse_match_stmt(&mut self, out: &mut Vec<SirStmt>) -> Result<(), Diagnostic> {
         let m_tok = self.expect(&TokenKind::Match, "`match`")?;
         let scrut = self.parse_expr()?;
+        out.append(&mut self.pending_stmts);
+        if let Type::Struct(ref sname) = scrut.ty {
+            if let Some(adt) = self.adts.get(sname).cloned() {
+                return self.parse_adt_match_stmt(&adt, scrut, m_tok.span, out);
+            }
+        }
         let tmp_slot = self.alloc_local("__match_scrut".into(), scrut.ty.clone());
         out.push(SirStmt::Let {
             slot: tmp_slot,
@@ -3303,6 +5197,7 @@ impl SinglePassCompiler {
         // Parse LHS or full expression
         let start_span = self.lexer.peek()?.span;
         let lhs = self.parse_expr()?;
+        out.append(&mut self.pending_stmts);
 
         let next_kind = self.lexer.peek()?.kind.clone();
         let assign_op = match next_kind {
@@ -3318,7 +5213,12 @@ impl SinglePassCompiler {
 
         if let Some(compound_op) = assign_op {
             let op_tok = self.lexer.next_token()?;
-            let rhs = self.parse_expr()?;
+            let prev_hint = self.expected_ty_hint.clone();
+            self.expected_ty_hint = Some(lhs.ty.clone());
+            let rhs_res = self.parse_expr();
+            self.expected_ty_hint = prev_hint;
+            let rhs = rhs_res?;
+            out.append(&mut self.pending_stmts);
 
             match lhs.sir {
                 SirExpr::Var(slot) => {
@@ -3392,10 +5292,22 @@ impl SinglePassCompiler {
                         _ => val_ty,
                     };
                     self.scopes[binding_idx].comptime_val = None;
-                    out.push(SirStmt::Assign {
-                        slot,
-                        val: wrapped_sir,
-                    });
+                    if matches!(b.declared_ty, Type::Struct(_)) {
+                        let leaves =
+                            self.extract_value_leaf_exprs(wrapped_sir, &b.declared_ty, out);
+                        for (q, le) in leaves.into_iter().enumerate() {
+                            out.push(SirStmt::FieldAssign {
+                                base_slot: slot,
+                                offset_slots: q,
+                                val: le,
+                            });
+                        }
+                    } else {
+                        out.push(SirStmt::Assign {
+                            slot,
+                            val: wrapped_sir,
+                        });
+                    }
                 }
                 SirExpr::Index { base_slot, idx, .. } => {
                     let b = self
@@ -4621,59 +6533,317 @@ impl SinglePassCompiler {
                 TokenKind::Dot => {
                     let dot_tok = self.lexer.next_token()?;
                     let (fname, fspan) = self.expect_ident("field or method")?;
-                    match &base.ty {
+                    match &base.ty.clone() {
                         Type::Struct(sname) => {
-                            let sdef = self
-                                .structs
-                                .iter()
-                                .find(|s| s.name == *sname)
-                                .cloned()
-                                .ok_or_else(|| {
-                                    Diagnostic::error(
-                                        "E0012",
-                                        format!("unknown struct `{sname}`"),
-                                        dot_tok.span,
-                                        "",
-                                    )
-                                })?;
-                            let pos = sdef
-                                .fields
-                                .iter()
-                                .position(|(n, _)| *n == fname)
-                                .ok_or_else(|| {
-                                    let cands: Vec<&str> =
-                                        sdef.fields.iter().map(|(n, _)| n.as_str()).collect();
-                                    let mut d = Diagnostic::error(
-                                        "E0012",
-                                        format!("struct `{sname}` has no field `{fname}`"),
-                                        fspan,
-                                        "unknown field",
+                            // Built-in ergonomic `Option` / `Result` methods!
+                            if let Some(adt) = self.adts.get(sname).cloned() {
+                                if matches!(
+                                    fname.as_str(),
+                                    "is_some" | "is_none" | "is_ok" | "is_err" | "unwrap_or"
+                                ) {
+                                    self.expect(&TokenKind::LParen, "`(` after ADT method")?;
+                                    let mut m_stmts = Vec::new();
+                                    let b_slot = self.spill_struct_expr_to_slot(
+                                        base.sir.clone(),
+                                        &base.ty,
+                                        &mut m_stmts,
                                     );
-                                    if let Some(sug) = suggest_closest(&fname, cands) {
-                                        d = d.with_fix(format!("did you mean `.{sug}`?"));
+                                    let tag_e = SirExpr::FieldLoad {
+                                        base_slot: b_slot,
+                                        offset_slots: 0,
+                                    };
+                                    if fname == "unwrap_or" {
+                                        let fallback = self.parse_expr()?;
+                                        self.expect(&TokenKind::RParen, "`)`")?;
+                                        let (ok_tag, inner_ty, f_indices) = match &adt.kind {
+                                            crate::adt_generics::AdtKind::Option { some_ty } => (
+                                                1i64,
+                                                some_ty.clone(),
+                                                adt.variants[1].payload_field_indices[0].clone(),
+                                            ),
+                                            crate::adt_generics::AdtKind::Result { ok_ty, .. } => (
+                                                0i64,
+                                                ok_ty.clone(),
+                                                adt.variants[0].payload_field_indices[0].clone(),
+                                            ),
+                                            _ => {
+                                                return Err(Diagnostic::error(
+                                                    "E0012",
+                                                    format!(
+                                                        "`unwrap_or` is only defined on `Option` and `Result`, not `{}`",
+                                                        adt.display_name
+                                                    ),
+                                                    fspan,
+                                                    "unsupported method",
+                                                ));
+                                            }
+                                        };
+                                        self.verify_type_compat(
+                                            &inner_ty,
+                                            &fallback.ty,
+                                            fspan,
+                                            "unwrap_or",
+                                        )?;
+                                        let res_slot =
+                                            self.alloc_local("__unwrap_or".into(), inner_ty.clone());
+                                        let cond = SirExpr::Binary {
+                                            op: BinOp::Eq,
+                                            lhs: Box::new(tag_e),
+                                            rhs: Box::new(SirExpr::Int(ok_tag)),
+                                            lhs_iv: Interval::full_i64(),
+                                            rhs_iv: Interval::exact(ok_tag),
+                                        };
+                                        if matches!(inner_ty, Type::Struct(_)) {
+                                            let zero_fields: Vec<SirExpr> = f_indices
+                                                .iter()
+                                                .map(|_| SirExpr::Int(0))
+                                                .collect();
+                                            m_stmts.push(SirStmt::Let {
+                                                slot: res_slot,
+                                                init: SirExpr::StructLit {
+                                                    slot: res_slot,
+                                                    fields: zero_fields,
+                                                },
+                                            });
+                                            let mut then_b = Vec::new();
+                                            for (q, &fi) in f_indices.iter().enumerate() {
+                                                then_b.push(SirStmt::FieldAssign {
+                                                    base_slot: res_slot,
+                                                    offset_slots: q,
+                                                    val: SirExpr::FieldLoad {
+                                                        base_slot: b_slot,
+                                                        offset_slots: fi,
+                                                    },
+                                                });
+                                            }
+                                            let mut else_b = Vec::new();
+                                            let fb_leaves = self.extract_value_leaf_exprs(
+                                                fallback.sir,
+                                                &inner_ty,
+                                                &mut else_b,
+                                            );
+                                            for (q, le) in fb_leaves.into_iter().enumerate() {
+                                                else_b.push(SirStmt::FieldAssign {
+                                                    base_slot: res_slot,
+                                                    offset_slots: q,
+                                                    val: le,
+                                                });
+                                            }
+                                            m_stmts.push(SirStmt::If {
+                                                cond,
+                                                then_body: then_b,
+                                                else_body: else_b,
+                                            });
+                                            self.pending_stmts.extend(m_stmts);
+                                            base = ExprOut::simple(
+                                                SirExpr::Var(res_slot),
+                                                inner_ty,
+                                                None,
+                                            );
+                                        } else {
+                                            let ok_load = Self::wrap_sir_to_type(
+                                                SirExpr::FieldLoad {
+                                                    base_slot: b_slot,
+                                                    offset_slots: f_indices[0],
+                                                },
+                                                &inner_ty,
+                                            );
+                                            let fb_wrapped =
+                                                Self::wrap_sir_to_type(fallback.sir, &inner_ty);
+                                            self.pending_stmts.extend(m_stmts);
+                                            base = ExprOut::simple(
+                                                SirExpr::Select {
+                                                    cond: Box::new(cond),
+                                                    then_val: Box::new(ok_load),
+                                                    else_val: Box::new(fb_wrapped),
+                                                },
+                                                inner_ty,
+                                                None,
+                                            );
+                                        }
+                                        continue;
+                                    } else {
+                                        self.expect(&TokenKind::RParen, "`)`")?;
+                                        let target_tag = match (&adt.kind, fname.as_str()) {
+                                            (
+                                                crate::adt_generics::AdtKind::Option { .. },
+                                                "is_some",
+                                            ) => 1i64,
+                                            (
+                                                crate::adt_generics::AdtKind::Option { .. },
+                                                "is_none",
+                                            ) => 0i64,
+                                            (
+                                                crate::adt_generics::AdtKind::Result { .. },
+                                                "is_ok",
+                                            ) => 0i64,
+                                            (
+                                                crate::adt_generics::AdtKind::Result { .. },
+                                                "is_err",
+                                            ) => 1i64,
+                                            _ => {
+                                                return Err(Diagnostic::error(
+                                                    "E0012",
+                                                    format!(
+                                                        "method `{fname}` is not defined on `{}`",
+                                                        adt.display_name
+                                                    ),
+                                                    fspan,
+                                                    "invalid ADT predicate method",
+                                                ));
+                                            }
+                                        };
+                                        self.pending_stmts.extend(m_stmts);
+                                        base = ExprOut::simple(
+                                            SirExpr::Binary {
+                                                op: BinOp::Eq,
+                                                lhs: Box::new(tag_e),
+                                                rhs: Box::new(SirExpr::Int(target_tag)),
+                                                lhs_iv: Interval::full_i64(),
+                                                rhs_iv: Interval::exact(target_tag),
+                                            },
+                                            Type::Bool,
+                                            None,
+                                        );
+                                        continue;
                                     }
-                                    d
-                                })?;
-                            let fty = sdef.fields[pos].1.clone();
-                            if let Some(ComptimeVal::Struct(_, ref kv)) = base.comptime {
-                                if let Some((_, cv)) = kv.iter().find(|(k, _)| *k == fname) {
-                                    let sir = self.comptime_val_to_sir(cv);
-                                    base = ExprOut::simple(sir, cv.to_type(), Some(cv.clone()));
-                                    continue;
                                 }
                             }
-                            let base_slot = match base.sir {
-                                SirExpr::Var(s) => s,
-                                _ => 0,
-                            };
-                            base = ExprOut::simple(
-                                SirExpr::FieldLoad {
-                                    base_slot,
-                                    offset_slots: pos,
-                                },
-                                fty,
-                                None,
-                            );
+
+                            if let Some(lstruct) = self.logical_structs.get(sname).cloned() {
+                                let lf = lstruct
+                                    .logical_fields
+                                    .iter()
+                                    .find(|f| f.name == fname)
+                                    .cloned()
+                                    .ok_or_else(|| {
+                                        let cands: Vec<&str> = lstruct
+                                            .logical_fields
+                                            .iter()
+                                            .map(|f| f.name.as_str())
+                                            .collect();
+                                        let mut d = Diagnostic::error(
+                                            "E0012",
+                                            format!("struct `{sname}` has no field `{fname}`"),
+                                            fspan,
+                                            "unknown field",
+                                        );
+                                        if let Some(sug) = suggest_closest(&fname, cands) {
+                                            d = d.with_fix(format!("did you mean `.{sug}`?"));
+                                        }
+                                        d
+                                    })?;
+                                if let Some(ComptimeVal::Struct(_, ref kv)) = base.comptime {
+                                    if let Some((_, cv)) = kv.iter().find(|(k, _)| *k == fname) {
+                                        let sir = self.comptime_val_to_sir(cv);
+                                        base = ExprOut::simple(sir, cv.to_type(), Some(cv.clone()));
+                                        continue;
+                                    }
+                                }
+                                let mut pre = Vec::new();
+                                let base_slot =
+                                    self.spill_struct_expr_to_slot(base.sir, &base.ty, &mut pre);
+                                self.pending_stmts.extend(pre);
+                                if matches!(lf.ty, Type::Struct(_)) {
+                                    let sub_slot =
+                                        self.alloc_local("__field_sub".into(), lf.ty.clone());
+                                    let fields: Vec<SirExpr> = (0..lf.qword_len)
+                                        .map(|k| SirExpr::FieldLoad {
+                                            base_slot,
+                                            offset_slots: lf.qword_offset + k,
+                                        })
+                                        .collect();
+                                    self.pending_stmts.push(SirStmt::Let {
+                                        slot: sub_slot,
+                                        init: SirExpr::StructLit {
+                                            slot: sub_slot,
+                                            fields,
+                                        },
+                                    });
+                                    base =
+                                        ExprOut::simple(SirExpr::Var(sub_slot), lf.ty, None);
+                                } else if matches!(lf.ty, Type::Array(_, _)) {
+                                    let arr_slot =
+                                        self.alloc_local("__field_arr".into(), lf.ty.clone());
+                                    let elems: Vec<SirExpr> = (0..lf.qword_len)
+                                        .map(|k| SirExpr::FieldLoad {
+                                            base_slot,
+                                            offset_slots: lf.qword_offset + k,
+                                        })
+                                        .collect();
+                                    self.pending_stmts.push(SirStmt::Let {
+                                        slot: arr_slot,
+                                        init: SirExpr::ArrayLit {
+                                            slot: arr_slot,
+                                            elems,
+                                        },
+                                    });
+                                    base =
+                                        ExprOut::simple(SirExpr::Var(arr_slot), lf.ty, None);
+                                } else {
+                                    let raw = SirExpr::FieldLoad {
+                                        base_slot,
+                                        offset_slots: lf.qword_offset,
+                                    };
+                                    base = ExprOut::simple(
+                                        Self::wrap_sir_to_type(raw, &lf.ty),
+                                        lf.ty,
+                                        None,
+                                    );
+                                }
+                            } else {
+                                let sdef = self
+                                    .structs
+                                    .iter()
+                                    .find(|s| s.name == *sname)
+                                    .cloned()
+                                    .ok_or_else(|| {
+                                        Diagnostic::error(
+                                            "E0012",
+                                            format!("unknown struct `{sname}`"),
+                                            dot_tok.span,
+                                            "",
+                                        )
+                                    })?;
+                                let pos = sdef
+                                    .fields
+                                    .iter()
+                                    .position(|(n, _)| *n == fname)
+                                    .ok_or_else(|| {
+                                        let cands: Vec<&str> =
+                                            sdef.fields.iter().map(|(n, _)| n.as_str()).collect();
+                                        let mut d = Diagnostic::error(
+                                            "E0012",
+                                            format!("struct `{sname}` has no field `{fname}`"),
+                                            fspan,
+                                            "unknown field",
+                                        );
+                                        if let Some(sug) = suggest_closest(&fname, cands) {
+                                            d = d.with_fix(format!("did you mean `.{sug}`?"));
+                                        }
+                                        d
+                                    })?;
+                                let fty = sdef.fields[pos].1.clone();
+                                if let Some(ComptimeVal::Struct(_, ref kv)) = base.comptime {
+                                    if let Some((_, cv)) = kv.iter().find(|(k, _)| *k == fname) {
+                                        let sir = self.comptime_val_to_sir(cv);
+                                        base = ExprOut::simple(sir, cv.to_type(), Some(cv.clone()));
+                                        continue;
+                                    }
+                                }
+                                let mut pre = Vec::new();
+                                let base_slot =
+                                    self.spill_struct_expr_to_slot(base.sir, &base.ty, &mut pre);
+                                self.pending_stmts.extend(pre);
+                                base = ExprOut::simple(
+                                    SirExpr::FieldLoad {
+                                        base_slot,
+                                        offset_slots: pos,
+                                    },
+                                    fty,
+                                    None,
+                                );
+                            }
                         }
                         Type::Array(_, n) if fname == "len" => {
                             if self.lexer.peek()?.kind == TokenKind::LParen {
@@ -4721,6 +6891,260 @@ impl SinglePassCompiler {
                                 "unknown field access",
                             ));
                         }
+                    }
+                }
+                TokenKind::Question if !peek.had_newline => {
+                    let q_tok = self.lexer.next_token()?;
+                    if self.in_defer_depth > 0 {
+                        return Err(Diagnostic::error(
+                            "E0603",
+                            "cannot use `?` early-return propagation inside a `defer` or `errdefer` block",
+                            q_tok.span,
+                            "early return inside `defer` is forbidden",
+                        )
+                        .with_fix("keep `defer` blocks strictly for cleanup side-effects"));
+                    }
+                    let Some(adt) = (match &base.ty {
+                        Type::Struct(sn) => self.adts.get(sn).cloned(),
+                        _ => None,
+                    }) else {
+                        return Err(Diagnostic::error(
+                            "E0602",
+                            format!(
+                                "`?` operator requires `Option[T]` or `Result[T, E]`, found `{}`",
+                                base.ty.display()
+                            ),
+                            q_tok.span,
+                            "expected `Option` or `Result`",
+                        )
+                        .with_fix("use `?` only on expressions returning `Option[T]` or `Result[T, E]`"));
+                    };
+
+                    let (ok_tag, unwrapped_ty, ok_indices, err_ty_opt, err_indices) =
+                        match &adt.kind {
+                            crate::adt_generics::AdtKind::Option { some_ty } => (
+                                1i64,
+                                some_ty.clone(),
+                                adt.variants[1].payload_field_indices[0].clone(),
+                                None,
+                                Vec::new(),
+                            ),
+                            crate::adt_generics::AdtKind::Result { ok_ty, err_ty } => (
+                                0i64,
+                                ok_ty.clone(),
+                                adt.variants[0].payload_field_indices[0].clone(),
+                                Some(err_ty.clone()),
+                                adt.variants[1].payload_field_indices[0].clone(),
+                            ),
+                            _ => {
+                                return Err(Diagnostic::error(
+                                    "E0602",
+                                    format!(
+                                        "`?` operator requires `Option[T]` or `Result[T, E]`, found `{}`",
+                                        adt.display_name
+                                    ),
+                                    q_tok.span,
+                                    "not `Option` or `Result`",
+                                )
+                                .with_fix("use `match` to destructure custom tagged-union enums"));
+                            }
+                        };
+
+                    let mut pre = Vec::new();
+                    let tmp_slot =
+                        self.spill_struct_expr_to_slot(base.sir, &base.ty, &mut pre);
+
+                    if self.in_test_block {
+                        let saved_sc = self.scopes.clone();
+                        let mut fail_body = Vec::new();
+                        self.emit_scope_defers(1, self.scope_depth, true, &mut fail_body)?;
+                        self.scopes = saved_sc;
+                        fail_body.push(SirStmt::Expr(SirExpr::StdCall {
+                            func: StdFn::Assert,
+                            args: vec![SirExpr::Bool(false)],
+                        }));
+                        pre.push(SirStmt::If {
+                            cond: SirExpr::Binary {
+                                op: BinOp::Ne,
+                                lhs: Box::new(SirExpr::FieldLoad {
+                                    base_slot: tmp_slot,
+                                    offset_slots: 0,
+                                }),
+                                rhs: Box::new(SirExpr::Int(ok_tag)),
+                                lhs_iv: Interval::full_i64(),
+                                rhs_iv: Interval::exact(ok_tag),
+                            },
+                            then_body: fail_body,
+                            else_body: Vec::new(),
+                        });
+                    } else {
+                        // Validate enclosing function return type matches `Option[_]` or `Result[_, E]`!
+                        let Some(ret_adt) = (match &self.current_ret_ty {
+                            Type::Struct(rsn) => self.adts.get(rsn).cloned(),
+                            _ => None,
+                        }) else {
+                            return Err(Diagnostic::error(
+                                "E0602",
+                                format!(
+                                    "cannot use `?` on `{}` in function `{}` returning `{}`",
+                                    adt.display_name,
+                                    self.current_fn_name,
+                                    self.current_ret_ty.display()
+                                ),
+                                q_tok.span,
+                                "incompatible enclosing return type for `?`",
+                            )
+                            .with_fix(format!(
+                                "change `{}`'s return type to `Option[...]` or `Result[..., E]`",
+                                self.current_fn_name
+                            )));
+                        };
+                        let sret_slot = self.current_sret_slot.ok_or_else(|| {
+                            Diagnostic::error(
+                                "E0602",
+                                "missing `sret` slot for `?` propagation",
+                                q_tok.span,
+                                "invalid return context",
+                            )
+                        })?;
+                        let ret_sdef_len = self
+                            .structs
+                            .iter()
+                            .find(|s| s.name == ret_adt.name)
+                            .map(|s| s.fields.len())
+                            .unwrap_or(2);
+
+                        let mut sret_vals: Vec<SirExpr> =
+                            (0..ret_sdef_len).map(|_| SirExpr::Int(0)).collect();
+                        match (&adt.kind, &ret_adt.kind) {
+                            (
+                                crate::adt_generics::AdtKind::Option { .. },
+                                crate::adt_generics::AdtKind::Option { .. },
+                            ) => {
+                                sret_vals[0] = SirExpr::Int(0); // `None`
+                            }
+                            (
+                                crate::adt_generics::AdtKind::Result { .. },
+                                crate::adt_generics::AdtKind::Result {
+                                    err_ty: ret_err_ty, ..
+                                },
+                            ) => {
+                                let src_err_ty = err_ty_opt.as_ref().unwrap();
+                                self.verify_type_compat(
+                                    ret_err_ty,
+                                    src_err_ty,
+                                    q_tok.span,
+                                    "`?` error type",
+                                )?;
+                                sret_vals[0] = SirExpr::Int(1); // `Err`
+                                let dst_err_indices =
+                                    &ret_adt.variants[1].payload_field_indices[0];
+                                for (&src_fi, &dst_fi) in
+                                    err_indices.iter().zip(dst_err_indices.iter())
+                                {
+                                    sret_vals[dst_fi] = SirExpr::FieldLoad {
+                                        base_slot: tmp_slot,
+                                        offset_slots: src_fi,
+                                    };
+                                }
+                            }
+                            _ => {
+                                return Err(Diagnostic::error(
+                                    "E0602",
+                                    format!(
+                                        "cannot propagate `{}` with `?` inside function returning `{}`",
+                                        adt.display_name, ret_adt.display_name
+                                    ),
+                                    q_tok.span,
+                                    "mismatched `Option` vs `Result`",
+                                )
+                                .with_fix("convert `Option` to `Result` with `match` before applying `?`, or align the enclosing return type"));
+                            }
+                        }
+
+                        // Snapshot scopes so linear cleanup inside early-return `errdefer`/`defer`
+                        // is verified on the error path while keeping resources alive on the `Ok` path!
+                        let saved_sc = self.scopes.clone();
+                        let mut early_body = Vec::new();
+                        self.emit_scope_defers(1, self.scope_depth, true, &mut early_body)?;
+                        self.check_unfreed_linear_in_scope(1, q_tok.span)?;
+                        self.scopes = saved_sc;
+
+                        for (q, sv) in sret_vals.into_iter().enumerate() {
+                            early_body.push(SirStmt::Expr(SirExpr::StdCall {
+                                func: StdFn::SliceSet {
+                                    elem_size: 8,
+                                    is_f32: false,
+                                },
+                                args: vec![SirExpr::Var(sret_slot), SirExpr::Int(q as i64), sv],
+                            }));
+                        }
+                        early_body.push(SirStmt::Return(Some(SirExpr::Int(0))));
+                        pre.push(SirStmt::If {
+                            cond: SirExpr::Binary {
+                                op: BinOp::Ne,
+                                lhs: Box::new(SirExpr::FieldLoad {
+                                    base_slot: tmp_slot,
+                                    offset_slots: 0,
+                                }),
+                                rhs: Box::new(SirExpr::Int(ok_tag)),
+                                lhs_iv: Interval::full_i64(),
+                                rhs_iv: Interval::exact(ok_tag),
+                            },
+                            then_body: early_body,
+                            else_body: Vec::new(),
+                        });
+                    }
+
+                    if matches!(unwrapped_ty, Type::Struct(_)) {
+                        let out_slot =
+                            self.alloc_local("__unwrap_ok".into(), unwrapped_ty.clone());
+                        let fields: Vec<SirExpr> = ok_indices
+                            .iter()
+                            .map(|&fi| SirExpr::FieldLoad {
+                                base_slot: tmp_slot,
+                                offset_slots: fi,
+                            })
+                            .collect();
+                        pre.push(SirStmt::Let {
+                            slot: out_slot,
+                            init: SirExpr::StructLit {
+                                slot: out_slot,
+                                fields,
+                            },
+                        });
+                        self.pending_stmts.extend(pre);
+                        base = ExprOut::simple(SirExpr::Var(out_slot), unwrapped_ty, None);
+                    } else if matches!(unwrapped_ty, Type::Array(_, _)) {
+                        let out_slot =
+                            self.alloc_local("__unwrap_arr".into(), unwrapped_ty.clone());
+                        let elems: Vec<SirExpr> = ok_indices
+                            .iter()
+                            .map(|&fi| SirExpr::FieldLoad {
+                                base_slot: tmp_slot,
+                                offset_slots: fi,
+                            })
+                            .collect();
+                        pre.push(SirStmt::Let {
+                            slot: out_slot,
+                            init: SirExpr::ArrayLit {
+                                slot: out_slot,
+                                elems,
+                            },
+                        });
+                        self.pending_stmts.extend(pre);
+                        base = ExprOut::simple(SirExpr::Var(out_slot), unwrapped_ty, None);
+                    } else {
+                        self.pending_stmts.extend(pre);
+                        let raw = SirExpr::FieldLoad {
+                            base_slot: tmp_slot,
+                            offset_slots: ok_indices[0],
+                        };
+                        base = ExprOut::simple(
+                            Self::wrap_sir_to_type(raw, &unwrapped_ty),
+                            unwrapped_ty,
+                            None,
+                        );
                     }
                 }
                 _ => break,
@@ -4800,7 +7224,28 @@ impl SinglePassCompiler {
                 Ok(inner)
             }
             TokenKind::New => {
-                let (sname, sspan) = self.expect_ident("struct type after `new`")?;
+                let (mut sname, sspan) = self.expect_ident("struct type after `new`")?;
+                if let Some(bound_ty) = self.type_param_env.get(&sname).cloned() {
+                    if let Type::Struct(resolved) = bound_ty {
+                        sname = resolved;
+                    }
+                } else if self.lexer.peek()?.kind == TokenKind::LBracket {
+                    let Some(gparams) = self.generic_structs.get(&sname).map(|g| g.params.clone())
+                    else {
+                        return Err(Diagnostic::error(
+                            "E0012",
+                            format!("`{sname}` is not a generic struct"),
+                            sspan,
+                            "unexpected generic arguments",
+                        ));
+                    };
+                    let gargs = self.parse_generic_args_for_params(&gparams, &sname, sspan)?;
+                    if let Type::Struct(inst_name) =
+                        self.instantiate_generic_type(&sname, gargs, sspan)?
+                    {
+                        sname = inst_name;
+                    }
+                }
                 self.ensure_std_type_loaded(&sname)?;
                 let Some(sdef) = self.structs.iter().find(|s| s.name == sname).cloned() else {
                     return Err(Diagnostic::error(
@@ -4933,6 +7378,53 @@ impl SinglePassCompiler {
                 if let Some(ComptimeVal::Bool(b)) = cond.comptime {
                     return Ok(if b { then_v } else { else_v });
                 }
+                if let Type::Struct(ref rs) = joined_ty {
+                    let res_slot = self.alloc_local("__if_struct".into(), joined_ty.clone());
+                    let zero_fields = self
+                        .structs
+                        .iter()
+                        .find(|s| s.name == *rs)
+                        .map(|s| {
+                            s.fields
+                                .iter()
+                                .map(|(_, ft)| crate::adt_generics::default_zero_sir_for_scalar(ft))
+                                .collect()
+                        })
+                        .unwrap_or_else(|| vec![SirExpr::Int(0)]);
+                    self.pending_stmts.push(SirStmt::Let {
+                        slot: res_slot,
+                        init: SirExpr::StructLit {
+                            slot: res_slot,
+                            fields: zero_fields,
+                        },
+                    });
+                    let mut tb = Vec::new();
+                    let t_leaves =
+                        self.extract_value_leaf_exprs(then_v.sir, &joined_ty, &mut tb);
+                    for (q, le) in t_leaves.into_iter().enumerate() {
+                        tb.push(SirStmt::FieldAssign {
+                            base_slot: res_slot,
+                            offset_slots: q,
+                            val: le,
+                        });
+                    }
+                    let mut eb = Vec::new();
+                    let e_leaves =
+                        self.extract_value_leaf_exprs(else_v.sir, &joined_ty, &mut eb);
+                    for (q, le) in e_leaves.into_iter().enumerate() {
+                        eb.push(SirStmt::FieldAssign {
+                            base_slot: res_slot,
+                            offset_slots: q,
+                            val: le,
+                        });
+                    }
+                    self.pending_stmts.push(SirStmt::If {
+                        cond: cond.sir,
+                        then_body: tb,
+                        else_body: eb,
+                    });
+                    return Ok(ExprOut::simple(SirExpr::Var(res_slot), joined_ty, None));
+                }
                 Ok(ExprOut::simple(
                     SirExpr::Select {
                         cond: Box::new(cond.sir),
@@ -4943,6 +7435,7 @@ impl SinglePassCompiler {
                     None,
                 ))
             }
+            TokenKind::Match => self.parse_match_expr(tok.span),
             TokenKind::ParReduce | TokenKind::ParMap => {
                 self.parse_par_reduce_expr(tok.span)
             }
@@ -7341,6 +9834,7 @@ impl SinglePassCompiler {
             let mod_tok = self.lexer.next_token()?;
             let (mod_or_fn, mspan) = match mod_tok.kind {
                 TokenKind::Ident(s) => (s, mod_tok.span),
+                TokenKind::Test => ("test".to_string(), mod_tok.span),
                 TokenKind::TyStr => ("str".to_string(), mod_tok.span),
                 TokenKind::TyInt => ("int".to_string(), mod_tok.span),
                 TokenKind::TyBool => ("bool".to_string(), mod_tok.span),
@@ -7397,8 +9891,83 @@ impl SinglePassCompiler {
             return self.resolve_std_member(&name, &fn_name, span, fspan);
         }
 
-        // 2. Enum variant `EnumName::Variant` or `EnumName.Variant`
-        if self.enums.iter().any(|e| e.name == name)
+        // 1c. Explicit generic turbofish `Name::[T1, T2](...)` / `Name::[T1]::Variant(...)` / `Name::[T1]::{ ... }`!
+        if self.lexer.peek()?.kind == TokenKind::ColonColon {
+            let saved_lex = self.lexer.clone();
+            self.lexer.next_token()?; // consume `::`
+            if self.lexer.peek()?.kind == TokenKind::LBracket {
+                if let Some(gf) = self.generic_fns.get(&name).cloned() {
+                    let gargs = self.parse_generic_args_for_params(&gf.params, &name, span)?;
+                    let sig = self.instantiate_generic_fn(&name, gargs, span)?;
+                    return self.parse_user_fn_call(sig, span);
+                }
+                let gparams_opt = self
+                    .generic_structs
+                    .get(&name)
+                    .map(|g| g.params.clone())
+                    .or_else(|| self.generic_enums.get(&name).map(|g| g.params.clone()));
+                if let Some(gparams) = gparams_opt {
+                    let gargs = self.parse_generic_args_for_params(&gparams, &name, span)?;
+                    let inst_ty = self.instantiate_generic_type(&name, gargs, span)?;
+                    self.expect(&TokenKind::ColonColon, "`::` after generic type arguments")?;
+                    match inst_ty {
+                        Type::Struct(inst_name) => {
+                            if let Some(adt) = self.adts.get(&inst_name).cloned() {
+                                let (vname, vspan) = self.expect_ident("ADT variant")?;
+                                return self.parse_adt_variant_ctor(&adt, &vname, span.merge(vspan));
+                            }
+                            let sdef = self
+                                .structs
+                                .iter()
+                                .find(|s| s.name == inst_name)
+                                .cloned()
+                                .unwrap();
+                            return self.parse_struct_lit_body(&inst_name, &sdef, span);
+                        }
+                        Type::Enum(inst_name) => {
+                            let (vname, vspan) = self.expect_ident("enum variant")?;
+                            let key = format!("{inst_name}::{vname}");
+                            let Some(ComptimeVal::Int(val)) = self.consts.get(&key).cloned() else {
+                                return Err(Diagnostic::error(
+                                    "E0012",
+                                    format!("enum `{inst_name}` has no variant `{vname}`"),
+                                    vspan,
+                                    "unknown variant",
+                                ));
+                            };
+                            return Ok(ExprOut::simple(
+                                SirExpr::Int(val),
+                                Type::Enum(inst_name),
+                                Some(ComptimeVal::Int(val)),
+                            ));
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            self.lexer = saved_lex;
+        }
+
+        // Resolve type-parameter alias if `name` is bound in `type_param_env` (e.g. `T::{ ... }`)
+        let resolved_type_name = match self.type_param_env.get(&name) {
+            Some(Type::Struct(s)) | Some(Type::Enum(s)) => s.clone(),
+            _ => name.clone(),
+        };
+
+        // 2a. Tagged-Union ADT variant `AdtName::Variant(...)` or `AdtName::UnitVariant`!
+        if let Some(adt) = self.adts.get(&resolved_type_name).cloned() {
+            if matches!(
+                self.lexer.peek()?.kind,
+                TokenKind::ColonColon | TokenKind::Dot
+            ) {
+                self.lexer.next_token()?;
+                let (vname, vspan) = self.expect_ident("ADT variant")?;
+                return self.parse_adt_variant_ctor(&adt, &vname, span.merge(vspan));
+            }
+        }
+
+        // 2b. Enum variant `EnumName::Variant` or `EnumName.Variant`
+        if self.enums.iter().any(|e| e.name == resolved_type_name)
             && matches!(
                 self.lexer.peek()?.kind,
                 TokenKind::ColonColon | TokenKind::Dot
@@ -7406,24 +9975,28 @@ impl SinglePassCompiler {
         {
             self.lexer.next_token()?;
             let (vname, vspan) = self.expect_ident("enum variant")?;
-            let key = format!("{name}::{vname}");
+            let key = format!("{resolved_type_name}::{vname}");
             let Some(ComptimeVal::Int(val)) = self.consts.get(&key).cloned() else {
-                let edef = self.enums.iter().find(|e| e.name == name).unwrap();
+                let edef = self
+                    .enums
+                    .iter()
+                    .find(|e| e.name == resolved_type_name)
+                    .unwrap();
                 let cands: Vec<&str> = edef.variants.iter().map(|(n, _)| n.as_str()).collect();
                 let mut d = Diagnostic::error(
                     "E0012",
-                    format!("enum `{name}` has no variant `{vname}`"),
+                    format!("enum `{resolved_type_name}` has no variant `{vname}`"),
                     vspan,
                     "unknown variant",
                 );
                 if let Some(sug) = suggest_closest(&vname, cands) {
-                    d = d.with_fix(format!("did you mean `{name}::{sug}`?"));
+                    d = d.with_fix(format!("did you mean `{resolved_type_name}::{sug}`?"));
                 }
                 return Err(d);
             };
             return Ok(ExprOut::simple(
                 SirExpr::Int(val),
-                Type::Enum(name),
+                Type::Enum(resolved_type_name),
                 Some(ComptimeVal::Int(val)),
             ));
         }
@@ -7434,28 +10007,164 @@ impl SinglePassCompiler {
             self.lexer.peek()?.kind,
             TokenKind::ColonColon | TokenKind::LBrace
         ) {
-            self.ensure_std_type_loaded(&name)?;
+            self.ensure_std_type_loaded(&resolved_type_name)?;
         }
-        if let Some(sdef) = self.structs.iter().find(|s| s.name == name).cloned() {
-            if self.lexer.peek()?.kind == TokenKind::ColonColon {
-                self.lexer.next_token()?;
-                return self.parse_struct_lit_body(&name, &sdef, span);
+        if !self.adts.contains_key(&resolved_type_name) {
+            if let Some(sdef) = self
+                .structs
+                .iter()
+                .find(|s| s.name == resolved_type_name)
+                .cloned()
+            {
+                if self.lexer.peek()?.kind == TokenKind::ColonColon {
+                    self.lexer.next_token()?;
+                    return self.parse_struct_lit_body(&resolved_type_name, &sdef, span);
+                }
+                if self.lexer.peek()?.kind == TokenKind::LBrace {
+                    return Err(Diagnostic::error(
+                        "E0015",
+                        format!(
+                            "bare `{name} {{ ... }}` is forbidden by Golda's strict LL(1) grammar"
+                        ),
+                        span,
+                        "ambiguous `{` lookahead with `if`/`while` blocks",
+                    )
+                    .with_why(
+                        "Golda enforces a pure 1-token lookahead LL(1) syntax with zero `FIRST/FOLLOW` conflicts on `{`.",
+                    )
+                    .with_fix(format!(
+                        "write `new {name} {{ ... }}` or `{name}::{{ ... }}`"
+                    )));
+                }
             }
-            if self.lexer.peek()?.kind == TokenKind::LBrace {
-                return Err(Diagnostic::error(
-                    "E0015",
-                    format!(
-                        "bare `{name} {{ ... }}` is forbidden by Golda's strict LL(1) grammar"
-                    ),
-                    span,
-                    "ambiguous `{` lookahead with `if`/`while` blocks",
-                )
-                .with_why(
-                    "Golda enforces a pure 1-token lookahead LL(1) syntax with zero `FIRST/FOLLOW` conflicts on `{`.",
-                )
-                .with_fix(format!(
-                    "write `new {name} {{ ... }}` or `{name}::{{ ... }}`"
-                )));
+        }
+
+        // 3b. Built-in `Option` / `Result` prelude constructors: `Some(x)`, `None`, `Ok(x)`, `Err(e)`!
+        if !self.scopes.iter().any(|b| b.name == name)
+            && !self.fn_sigs.contains_key(&name)
+            && !self.generic_fns.contains_key(&name)
+        {
+            if name == "None" && self.lexer.peek()?.kind != TokenKind::LParen {
+                let opt_ty = match &self.expected_ty_hint {
+                    Some(Type::Struct(sn))
+                        if self.adts.get(sn).is_some_and(|a| {
+                            matches!(a.kind, crate::adt_generics::AdtKind::Option { .. })
+                        }) =>
+                    {
+                        Type::Struct(sn.clone())
+                    }
+                    _ => {
+                        return Err(Diagnostic::error(
+                            "E0604",
+                            "cannot infer `T` for bare `None` without a type annotation",
+                            span,
+                            "type parameter `T` of `Option[T]` is unknown here",
+                        )
+                        .with_fix(
+                            "annotate the binding (`let x: Option[int] = None`) or write `Option::[int]::None`",
+                        ));
+                    }
+                };
+                let Type::Struct(ref sn) = opt_ty else {
+                    unreachable!()
+                };
+                let adt = self.adts[sn].clone();
+                return self.build_adt_variant_from_args(&adt, "None", Vec::new(), span);
+            }
+            if matches!(name.as_str(), "Some" | "Ok" | "Err")
+                && self.lexer.peek()?.kind == TokenKind::LParen
+            {
+                let outer_hint = self.expected_ty_hint.clone();
+                // Propagate inner payload type hint into `Some(inner)` / `Ok(inner)` / `Err(inner)`!
+                let inner_hint = match (&outer_hint, name.as_str()) {
+                    (Some(Type::Struct(sn)), "Some") => {
+                        self.adts.get(sn).and_then(|a| match &a.kind {
+                            crate::adt_generics::AdtKind::Option { some_ty } => {
+                                Some(some_ty.clone())
+                            }
+                            _ => None,
+                        })
+                    }
+                    (Some(Type::Struct(sn)), "Ok") => {
+                        self.adts.get(sn).and_then(|a| match &a.kind {
+                            crate::adt_generics::AdtKind::Result { ok_ty, .. } => {
+                                Some(ok_ty.clone())
+                            }
+                            _ => None,
+                        })
+                    }
+                    (Some(Type::Struct(sn)), "Err") => {
+                        self.adts.get(sn).and_then(|a| match &a.kind {
+                            crate::adt_generics::AdtKind::Result { err_ty, .. } => {
+                                Some(err_ty.clone())
+                            }
+                            _ => None,
+                        })
+                    }
+                    _ => None,
+                };
+                self.lexer.next_token()?; // `(`
+                let saved_h = self.expected_ty_hint.clone();
+                self.expected_ty_hint = inner_hint;
+                let arg_res = self.parse_expr();
+                self.expected_ty_hint = saved_h;
+                let arg = arg_res?;
+                let close = self.expect(&TokenKind::RParen, "`)`")?;
+                let arg_base_ty = match &arg.ty {
+                    Type::Int(_) => Type::int(),
+                    other => other.clone(),
+                };
+                let adt_ty = if name == "Some" {
+                    match &outer_hint {
+                        Some(Type::Struct(sn))
+                            if self.adts.get(sn).is_some_and(|a| {
+                                matches!(a.kind, crate::adt_generics::AdtKind::Option { .. })
+                            }) =>
+                        {
+                            Type::Struct(sn.clone())
+                        }
+                        _ => self.instantiate_generic_type(
+                            "Option",
+                            vec![crate::adt_generics::GenericArg::TypeArg(arg_base_ty)],
+                            span.merge(close.span),
+                        )?,
+                    }
+                } else {
+                    // `Ok` or `Err`: resolve `[T, E]` from `outer_hint` (or `current_ret_ty`!)
+                    let hint_res = outer_hint.or_else(|| Some(self.current_ret_ty.clone()));
+                    match hint_res {
+                        Some(Type::Struct(sn))
+                            if self.adts.get(&sn).is_some_and(|a| {
+                                matches!(a.kind, crate::adt_generics::AdtKind::Result { .. })
+                            }) =>
+                        {
+                            Type::Struct(sn)
+                        }
+                        _ => {
+                            return Err(Diagnostic::error(
+                                "E0604",
+                                format!(
+                                    "cannot infer full `Result[T, E]` type for `{name}(...)` without return/let type context"
+                                ),
+                                span.merge(close.span),
+                                "other type parameter of `Result[T, E]` is unknown here",
+                            )
+                            .with_fix(format!(
+                                "annotate `let r: Result[int, int] = {name}(...)` or write `Result::[int, int]::{name}(...)`"
+                            )));
+                        }
+                    }
+                };
+                let Type::Struct(ref sn) = adt_ty else {
+                    unreachable!()
+                };
+                let adt = self.adts[sn].clone();
+                return self.build_adt_variant_from_args(
+                    &adt,
+                    &name,
+                    vec![arg],
+                    span.merge(close.span),
+                );
             }
         }
 
@@ -7474,6 +10183,76 @@ impl SinglePassCompiler {
             }
             if let Some(sig) = self.fn_sigs.get(&name).cloned() {
                 return self.parse_user_fn_call(sig, span);
+            }
+            // Hindley–Milner-lite type-argument inference for generic `fn foo[T, const N: int](...)`!
+            if let Some(gf) = self.generic_fns.get(&name).cloned() {
+                let outer_ret_hint = self.expected_ty_hint.clone();
+                self.expect(&TokenKind::LParen, "`(`")?;
+                let mut args = Vec::new();
+                while self.lexer.peek()?.kind != TokenKind::RParen {
+                    let saved_h = self.expected_ty_hint.clone();
+                    self.expected_ty_hint = None;
+                    let a_res = self.parse_expr();
+                    self.expected_ty_hint = saved_h;
+                    args.push(a_res?);
+                    if self.lexer.peek()?.kind == TokenKind::Comma {
+                        self.lexer.next_token()?;
+                    }
+                }
+                let end = self.expect(&TokenKind::RParen, "`)`")?;
+                if args.len() != gf.param_pats.len() {
+                    return Err(Diagnostic::error(
+                        "E0113",
+                        format!(
+                            "generic function `{}` expects {} argument(s), got {}",
+                            gf.name,
+                            gf.param_pats.len(),
+                            args.len()
+                        ),
+                        span.merge(end.span),
+                        "wrong argument count",
+                    ));
+                }
+                let mut inferred = HashMap::new();
+                for ((_, pat, _), arg) in gf.param_pats.iter().zip(args.iter()) {
+                    crate::adt_generics::unify_type_pat(
+                        pat,
+                        &arg.ty,
+                        &gf.params,
+                        &self.generic_inst_origins,
+                        &mut inferred,
+                    );
+                }
+                if let (Some(ret_pat), Some(ret_hint)) = (&gf.ret_pat, &outer_ret_hint) {
+                    crate::adt_generics::unify_type_pat(
+                        ret_pat,
+                        ret_hint,
+                        &gf.params,
+                        &self.generic_inst_origins,
+                        &mut inferred,
+                    );
+                }
+                let mut gargs = Vec::with_capacity(gf.params.len());
+                for gp in &gf.params {
+                    let pname = gp.name();
+                    let Some(ga) = inferred.get(pname).cloned() else {
+                        return Err(Diagnostic::error(
+                            "E0604",
+                            format!(
+                                "cannot infer generic parameter `{pname}` for call to `{}`",
+                                gf.name
+                            ),
+                            span.merge(end.span),
+                            format!("unconstrained generic parameter `{pname}`"),
+                        )
+                        .with_fix(format!(
+                            "supply explicit generic arguments `{name}::[...](...)`"
+                        )));
+                    };
+                    gargs.push(ga);
+                }
+                let sig = self.instantiate_generic_fn(&name, gargs, span.merge(end.span))?;
+                return self.finish_user_fn_call_with_args(sig, args, span, end.span);
             }
             if let Some(std_fn) = StdFn::resolve(None, &name) {
                 return self.parse_std_call(std_fn, span);
@@ -7557,6 +10336,13 @@ impl SinglePassCompiler {
             return Ok(out);
         }
 
+        // 5b. Generic `const N: int` parameter in scope!
+        if let Some(cv) = self.const_param_env.get(&name).cloned() {
+            let sir = self.comptime_val_to_sir(&cv);
+            let ty = cv.to_type();
+            return Ok(ExprOut::simple(sir, ty, Some(cv)));
+        }
+
         // 6. Top-level constant / comptime value
         if let Some(cv) = self.consts.get(&name).cloned() {
             let sir = self.comptime_val_to_sir(&cv);
@@ -7586,19 +10372,133 @@ impl SinglePassCompiler {
         Err(diag)
     }
 
+    fn parse_adt_variant_ctor(
+        &mut self,
+        adt: &crate::adt_generics::AdtDef,
+        vname: &str,
+        span: Span,
+    ) -> Result<ExprOut, Diagnostic> {
+        let Some(vdef) = adt.variants.iter().find(|v| v.name == vname).cloned() else {
+            let cands: Vec<&str> = adt.variants.iter().map(|v| v.name.as_str()).collect();
+            let mut d = Diagnostic::error(
+                "E0012",
+                format!("`{}` has no variant `{vname}`", adt.display_name),
+                span,
+                "unknown variant",
+            );
+            if let Some(sug) = suggest_closest(vname, cands) {
+                d = d.with_fix(format!("did you mean `{sug}`?"));
+            }
+            return Err(d);
+        };
+        if vdef.payload_tys.is_empty() {
+            return self.build_adt_variant_from_args(adt, vname, Vec::new(), span);
+        }
+        self.expect(&TokenKind::LParen, "`(` for payload enum variant")?;
+        let mut args = Vec::new();
+        let mut idx = 0usize;
+        while self.lexer.peek()?.kind != TokenKind::RParen {
+            let saved_h = self.expected_ty_hint.clone();
+            self.expected_ty_hint = vdef.payload_tys.get(idx).cloned();
+            let e_res = self.parse_expr();
+            self.expected_ty_hint = saved_h;
+            args.push(e_res?);
+            idx += 1;
+            if self.lexer.peek()?.kind == TokenKind::Comma {
+                self.lexer.next_token()?;
+            }
+        }
+        let close = self.expect(&TokenKind::RParen, "`)`")?;
+        self.build_adt_variant_from_args(adt, vname, args, span.merge(close.span))
+    }
+
+    fn build_adt_variant_from_args(
+        &mut self,
+        adt: &crate::adt_generics::AdtDef,
+        vname: &str,
+        args: Vec<ExprOut>,
+        span: Span,
+    ) -> Result<ExprOut, Diagnostic> {
+        let Some(vdef) = adt.variants.iter().find(|v| v.name == vname).cloned() else {
+            return Err(Diagnostic::error(
+                "E0012",
+                format!("`{}` has no variant `{vname}`", adt.display_name),
+                span,
+                "unknown variant",
+            ));
+        };
+        if args.len() != vdef.payload_tys.len() {
+            return Err(Diagnostic::error(
+                "E0113",
+                format!(
+                    "variant `{}::{vname}` expects {} payload value(s), got {}",
+                    adt.display_name,
+                    vdef.payload_tys.len(),
+                    args.len()
+                ),
+                span,
+                "wrong variant payload count",
+            ));
+        }
+        let sdef = self
+            .structs
+            .iter()
+            .find(|s| s.name == adt.name)
+            .cloned()
+            .unwrap();
+        let mut fields: Vec<SirExpr> = sdef
+            .fields
+            .iter()
+            .map(|(_, ft)| crate::adt_generics::default_zero_sir_for_scalar(ft))
+            .collect();
+        fields[0] = SirExpr::Int(vdef.tag);
+        let mut pre = Vec::new();
+        for (i, arg) in args.into_iter().enumerate() {
+            let expected_pty = &vdef.payload_tys[i];
+            self.verify_type_compat(expected_pty, &arg.ty, span, vname)?;
+            if expected_pty.is_linear() {
+                if let SirExpr::Var(s) = arg.sir {
+                    self.consume_linear_slot(s, span)?;
+                }
+            }
+            let leaves = self.extract_value_leaf_exprs(arg.sir, expected_pty, &mut pre);
+            for (&dst_fi, le) in vdef.payload_field_indices[i].iter().zip(leaves.into_iter()) {
+                fields[dst_fi] = le;
+            }
+        }
+        self.pending_stmts.extend(pre);
+        let slot = self.alloc_local("__adt_lit".into(), Type::Struct(adt.name.clone()));
+        Ok(ExprOut::simple(
+            SirExpr::StructLit { slot, fields },
+            Type::Struct(adt.name.clone()),
+            None,
+        ))
+    }
+
     fn parse_struct_lit_body(
         &mut self,
         name: &str,
         sdef: &StructDef,
         span: Span,
     ) -> Result<ExprOut, Diagnostic> {
+        let logical_opt = self.logical_structs.get(name).cloned();
         self.expect(&TokenKind::LBrace, "`{` in struct initializer")?;
         let mut field_map: HashMap<String, ExprOut> = HashMap::new();
         while self.lexer.peek()?.kind != TokenKind::RBrace {
             let (fname, fspan) = self.expect_ident("field")?;
             self.expect(&TokenKind::Colon, "`:`")?;
-            let fval = self.parse_expr()?;
-            let Some((_, expected_ty)) = sdef.fields.iter().find(|(n, _)| *n == fname) else {
+            let expected_ty = if let Some(ref ldef) = logical_opt {
+                ldef.logical_fields
+                    .iter()
+                    .find(|f| f.name == fname)
+                    .map(|f| f.ty.clone())
+            } else {
+                sdef.fields
+                    .iter()
+                    .find(|(n, _)| *n == fname)
+                    .map(|(_, t)| t.clone())
+            };
+            let Some(expected_ty) = expected_ty else {
                 return Err(Diagnostic::error(
                     "E0012",
                     format!("struct `{name}` has no field `{fname}`"),
@@ -7606,7 +10506,17 @@ impl SinglePassCompiler {
                     "unknown field",
                 ));
             };
-            self.verify_type_compat(expected_ty, &fval.ty, fspan, &fname)?;
+            let saved_h = self.expected_ty_hint.clone();
+            self.expected_ty_hint = Some(expected_ty.clone());
+            let fval_res = self.parse_expr();
+            self.expected_ty_hint = saved_h;
+            let fval = fval_res?;
+            self.verify_type_compat(&expected_ty, &fval.ty, fspan, &fname)?;
+            if expected_ty.is_linear() {
+                if let SirExpr::Var(s) = fval.sir {
+                    self.consume_linear_slot(s, fspan)?;
+                }
+            }
             field_map.insert(fname, fval);
             if self.lexer.peek()?.kind == TokenKind::Comma {
                 self.lexer.next_token()?;
@@ -7616,25 +10526,54 @@ impl SinglePassCompiler {
         let mut ordered_sir = Vec::with_capacity(sdef.fields.len());
         let mut ordered_ct = Vec::with_capacity(sdef.fields.len());
         let mut all_ct = true;
-        for (fname, _) in &sdef.fields {
-            let Some(fv) = field_map.remove(fname) else {
-                return Err(Diagnostic::error(
-                    "E0112",
-                    format!("missing field `{fname}` in `{name}` initializer"),
-                    span.merge(end.span),
-                    format!("field `{fname}` required"),
-                )
-                .with_fix(format!(
-                    "provide `{fname}: <value>` inside `new {name} {{ ... }}`"
-                )));
-            };
-            if let Some(c) = fv.comptime {
-                ordered_ct.push((fname.clone(), c));
-            } else {
-                all_ct = false;
+        let mut pre = Vec::new();
+        if let Some(ref ldef) = logical_opt {
+            ordered_sir.resize(sdef.fields.len(), SirExpr::Int(0));
+            for uf in &ldef.logical_fields {
+                let Some(fv) = field_map.remove(&uf.name) else {
+                    return Err(Diagnostic::error(
+                        "E0112",
+                        format!("missing field `{}` in `{}` initializer", uf.name, ldef.name),
+                        span.merge(end.span),
+                        format!("field `{}` required", uf.name),
+                    )
+                    .with_fix(format!(
+                        "provide `{}: <value>` inside `new {} {{ ... }}`",
+                        uf.name, ldef.name
+                    )));
+                };
+                if let (Some(c), 1) = (&fv.comptime, uf.qword_len) {
+                    ordered_ct.push((uf.name.clone(), c.clone()));
+                } else {
+                    all_ct = false;
+                }
+                let leaves = self.extract_value_leaf_exprs(fv.sir, &uf.ty, &mut pre);
+                for (k, le) in leaves.into_iter().enumerate() {
+                    ordered_sir[uf.qword_offset + k] = le;
+                }
             }
-            ordered_sir.push(fv.sir);
+        } else {
+            for (fname, _) in &sdef.fields {
+                let Some(fv) = field_map.remove(fname) else {
+                    return Err(Diagnostic::error(
+                        "E0112",
+                        format!("missing field `{fname}` in `{name}` initializer"),
+                        span.merge(end.span),
+                        format!("field `{fname}` required"),
+                    )
+                    .with_fix(format!(
+                        "provide `{fname}: <value>` inside `new {name} {{ ... }}`"
+                    )));
+                };
+                if let Some(c) = fv.comptime {
+                    ordered_ct.push((fname.clone(), c));
+                } else {
+                    all_ct = false;
+                }
+                ordered_sir.push(fv.sir);
+            }
         }
+        self.pending_stmts.extend(pre);
         let slot = self.alloc_local("__struct_lit".into(), Type::Struct(name.to_string()));
         let ct = if all_ct {
             Some(ComptimeVal::Struct(name.to_string(), ordered_ct))
@@ -7652,18 +10591,34 @@ impl SinglePassCompiler {
     }
 
     fn parse_user_fn_call(&mut self, sig: FnSig, span: Span) -> Result<ExprOut, Diagnostic> {
-        if !sig.is_pure {
-            self.check_effect_allowed(&sig.name, span)?;
-        }
         self.expect(&TokenKind::LParen, "`(`")?;
         let mut args = Vec::new();
+        let mut idx = 0usize;
         while self.lexer.peek()?.kind != TokenKind::RParen {
-            args.push(self.parse_expr()?);
+            let saved_h = self.expected_ty_hint.clone();
+            self.expected_ty_hint = sig.params.get(idx).map(|(_, t)| t.clone());
+            let a_res = self.parse_expr();
+            self.expected_ty_hint = saved_h;
+            args.push(a_res?);
+            idx += 1;
             if self.lexer.peek()?.kind == TokenKind::Comma {
                 self.lexer.next_token()?;
             }
         }
         let end = self.expect(&TokenKind::RParen, "`)`")?;
+        self.finish_user_fn_call_with_args(sig, args, span, end.span)
+    }
+
+    fn finish_user_fn_call_with_args(
+        &mut self,
+        sig: FnSig,
+        args: Vec<ExprOut>,
+        span: Span,
+        end_span: Span,
+    ) -> Result<ExprOut, Diagnostic> {
+        if !sig.is_pure {
+            self.check_effect_allowed(&sig.name, span)?;
+        }
         if args.len() != sig.params.len() {
             return Err(Diagnostic::error(
                 "E0113",
@@ -7673,17 +10628,21 @@ impl SinglePassCompiler {
                     sig.params.len(),
                     args.len()
                 ),
-                span.merge(end.span),
+                span.merge(end_span),
                 "wrong argument count",
             ));
         }
 
+        let has_struct_abi = matches!(sig.ret_ty, Type::Struct(_))
+            || sig.params.iter().any(|(_, t)| matches!(t, Type::Struct(_)));
         let has_ct_params = sig.comptime_params.iter().any(|&c| c);
         let mut static_param_vals = Vec::new();
         let mut dyn_sir_args = Vec::new();
-        let mut all_ct = sig.is_pure;
+        let mut all_ct = sig.is_pure && !has_struct_abi;
         let mut ct_args = Vec::with_capacity(args.len());
-        let mut sir_args = Vec::with_capacity(args.len());
+        let mut auto_ct_opts: Vec<Option<ComptimeVal>> = Vec::with_capacity(args.len());
+        let mut sir_args = Vec::new();
+        let mut call_pre = Vec::new();
         let mut call_env: HashMap<String, Interval> = HashMap::new();
         let mut call_subst: HashMap<String, hw_safety::ContractExpr> = HashMap::new();
         let slot_names: HashMap<usize, String> = self
@@ -7703,9 +10662,9 @@ impl SinglePassCompiler {
         for (i, arg) in args.into_iter().enumerate() {
             let (pname, pty) = &sig.params[i];
             let is_ct_param = sig.comptime_params.get(i).copied().unwrap_or(false);
-            self.verify_type_compat(pty, &arg.ty, span.merge(end.span), pname)?;
+            self.verify_type_compat(pty, &arg.ty, span.merge(end_span), pname)?;
             if is_ct_param {
-                let sv = Self::extract_static_val_or_err(&arg, span.merge(end.span), &sig.name)?;
+                let sv = Self::extract_static_val_or_err(&arg, span.merge(end_span), &sig.name)?;
                 static_param_vals.push(sv);
             }
             if pty.is_linear() {
@@ -7724,19 +10683,28 @@ impl SinglePassCompiler {
                     call_subst.insert(pname.clone(), sym_arg);
                 }
             }
+            auto_ct_opts.push(arg.comptime.clone());
             if let Some(cv) = arg.comptime {
                 ct_args.push(cv);
             } else {
                 all_ct = false;
             }
-            if !is_ct_param {
-                dyn_sir_args.push(arg.sir.clone());
+            if matches!(pty, Type::Struct(_)) {
+                let leaves = self.extract_value_leaf_exprs(arg.sir, pty, &mut call_pre);
+                if !is_ct_param {
+                    dyn_sir_args.extend(leaves.iter().cloned());
+                }
+                sir_args.extend(leaves);
+            } else {
+                if !is_ct_param {
+                    dyn_sir_args.push(arg.sir.clone());
+                }
+                sir_args.push(arg.sir);
             }
-            sir_args.push(arg.sir);
         }
 
         // Static Precondition Verification (`requires`, `E0507`) at call site!
-        let call_span = span.merge(end.span);
+        let call_span = span.merge(end_span);
         for req in &sig.requires {
             let truth = hw_safety::eval_contract_truth(&req.expr, &call_env, &call_subst);
             if truth != Truth::True {
@@ -7771,6 +10739,64 @@ impl SinglePassCompiler {
             }
         }
 
+        if has_struct_abi {
+            if let Type::Struct(ref ret_sname) = refined_ret_ty {
+                let n_qwords = self
+                    .structs
+                    .iter()
+                    .find(|s| s.name == *ret_sname)
+                    .map(|s| s.fields.len())
+                    .unwrap_or(1)
+                    .max(1);
+                let sret_arr = self.alloc_local(
+                    "__sret_buf".into(),
+                    Type::Array(Box::new(Type::int()), n_qwords),
+                );
+                call_pre.push(SirStmt::Let {
+                    slot: sret_arr,
+                    init: SirExpr::ArrayRepeat {
+                        slot: sret_arr,
+                        val: Box::new(SirExpr::Int(0)),
+                        len: n_qwords,
+                    },
+                });
+                sir_args.push(SirExpr::StdCall {
+                    func: StdFn::SliceFromArray,
+                    args: vec![SirExpr::Var(sret_arr), SirExpr::Int(n_qwords as i64)],
+                });
+                call_pre.push(SirStmt::Expr(SirExpr::Call {
+                    func_name: sig.name,
+                    args: sir_args,
+                }));
+                let res_slot = self.alloc_local("__call_res".into(), refined_ret_ty.clone());
+                let fields: Vec<SirExpr> = (0..n_qwords)
+                    .map(|q| SirExpr::Index {
+                        base_slot: sret_arr,
+                        idx: Box::new(SirExpr::Int(q as i64)),
+                        elem_size: 8,
+                    })
+                    .collect();
+                call_pre.push(SirStmt::Let {
+                    slot: res_slot,
+                    init: SirExpr::StructLit {
+                        slot: res_slot,
+                        fields,
+                    },
+                });
+                self.pending_stmts.extend(call_pre);
+                return Ok(ExprOut::simple(SirExpr::Var(res_slot), refined_ret_ty, None));
+            }
+            self.pending_stmts.extend(call_pre);
+            return Ok(ExprOut::simple(
+                SirExpr::Call {
+                    func_name: sig.name,
+                    args: sir_args,
+                },
+                refined_ret_ty,
+                None,
+            ));
+        }
+
         // Automatic Compile-Time Partial Evaluation of pure calls with constant arguments!
         if all_ct {
             if let Ok(cv) = self.eval_named_fn_comptime(&sig.name, &ct_args, span) {
@@ -7800,6 +10826,50 @@ impl SinglePassCompiler {
                 refined_ret_ty,
                 None,
             ));
+        }
+
+        // Zero-Annotation Automatic Kleene–Futamura Specialization (`-O2`/`-O3`, default!):
+        // Even when the user wrote ordinary `exec_vm(&PROG, x, y)` with ZERO `comptime` or
+        // `@futamura_*` annotations, automatically specialize `while` interpreters via cached
+        // `cogen -> GeneratingExtension -> CfgGraph`!
+        if matches!(self.tier, OptTier::O2 | OptTier::O3)
+            && !self.in_comptime_eval
+            && sig.name != self.current_fn_name
+        {
+            let mut auto_mask = vec![false; sig.params.len()];
+            let mut auto_svals = Vec::new();
+            let mut auto_dyn = Vec::new();
+            for (idx, (_, pty)) in sig.params.iter().enumerate() {
+                let is_static_prog_ty = matches!(
+                    pty,
+                    Type::Slice { mutable: false, .. } | Type::Array(_, _)
+                );
+                if is_static_prog_ty {
+                    if let Some(Some(sv)) = auto_ct_opts
+                        .get(idx)
+                        .and_then(|o| o.as_ref().map(Self::comptime_to_static_val))
+                    {
+                        auto_mask[idx] = true;
+                        auto_svals.push(sv);
+                        continue;
+                    }
+                }
+                auto_dyn.push(sir_args[idx].clone());
+            }
+            if !auto_svals.is_empty() {
+                if let Some(target_fn) =
+                    self.try_auto_futamura_target(&sig.name, &auto_mask, &auto_svals)
+                {
+                    return Ok(ExprOut::simple(
+                        SirExpr::Call {
+                            func_name: target_fn,
+                            args: auto_dyn,
+                        },
+                        refined_ret_ty,
+                        None,
+                    ));
+                }
+            }
         }
 
         Ok(ExprOut::simple(

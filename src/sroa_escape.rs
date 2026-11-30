@@ -39,12 +39,17 @@ pub fn run_escape_and_sroa(
         let Some(sdef) = structs.iter().find(|d| d.name == *sname) else {
             continue;
         };
-        // Scalarizable if all fields are 1-qword scalar types (`int`, `float`, `bool`, `enum`)
+        // Scalarizable if all fields are 1-qword scalar types (`int`, `float`, `bool`, `enum`, `BitInt`, `F32`)
         if sdef.fields.is_empty()
             || !sdef.fields.iter().all(|(_, fty)| {
                 matches!(
                     fty,
-                    Type::Int(_) | Type::Float(_) | Type::Bool | Type::Enum(_)
+                    Type::Int(_)
+                        | Type::Float(_)
+                        | Type::F32
+                        | Type::BitInt { .. }
+                        | Type::Bool
+                        | Type::Enum(_)
                 )
             })
         {

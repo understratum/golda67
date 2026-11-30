@@ -2716,5 +2716,620 @@ fn test_v07_complete_futamura_showcase_example_13_parity_and_alive2() {
     }
 }
 
+#[test]
+fn test_v08_zero_annotation_automatic_futamura_and_79b_leaf_parity() {
+    // 1. Verify `fast_collatz` in `benchmarks/golda_06_futamura_cyclic_vm.gld` shrinks to <= 85 bytes
+    //    using zero `push`, zero `pop`, and zero `rbp` stack frame!
+    let asm_fc = golda::disassemble_file(
+        Path::new("benchmarks/golda_06_futamura_cyclic_vm.gld"),
+        CpuFeatures::native(),
+        golda::ast::OptTier::O3,
+        Some("fast_collatz"),
+    )
+    .expect("disassemble fast_collatz");
+    assert!(
+        asm_fc.contains("; === fast_collatz @") && asm_fc.contains("(79 bytes)"),
+        "expected 79-byte zero-frame leaf `fast_collatz`, got:\n{asm_fc}"
+    );
+    assert!(
+        !asm_fc.contains("push ") && !asm_fc.contains("pop ") && !asm_fc.contains("rbp"),
+        "expected zero callee-saves and zero stack frame in `fast_collatz`:\n{asm_fc}"
+    );
+
+    // 2. Verify 100% Zero-Annotation Automatic Futamura specialization on BOTH:
+    //    (a) call-site `&PROG` passed to an ordinary `fn run_vm(prog: &[int], x: int) -> int`
+    //    (b) internal-const `fn run_internal_vm(x: int) -> int` referencing `CONST_PROG` directly!
+    let src = r#"
+        const PROG_A: [int; 29] = [
+            1, 1, 1,
+            13, 0, 2, 27,
+            11, 0, 1, 19,
+            4, 0, 1,
+            5, 3, 1,
+            12, 3,
+            8, 0, 1,
+            5, 3, 1,
+            12, 3,
+            99, 3
+        ]
+
+        fn run_vm_plain(prog: &[int], seed: int) -> int {
+            let mut r0 = seed
+            let mut r3 = 0
+            let mut pc = 0
+            while pc >= 0 and pc < len(prog) {
+                let op = prog[pc]
+                match op {
+                    1 => { pc = pc + 3 }
+                    4 => { r0 = r0 * 3 + prog[pc + 2]; pc = pc + 3 }
+                    5 => { r3 = r3 + prog[pc + 2]; pc = pc + 3 }
+                    8 => { r0 = r0 >> prog[pc + 2]; pc = pc + 3 }
+                    11 => {
+                        if (r0 & prog[pc + 2]) == 0 { pc = prog[pc + 3] } else { pc = pc + 4 }
+                    }
+                    12 => { pc = prog[pc + 1] }
+                    13 => {
+                        if r0 < prog[pc + 2] { pc = prog[pc + 3] } else { pc = pc + 4 }
+                    }
+                    _ => { return r3 }
+                }
+            }
+            return r3
+        }
+
+        fn run_internal_const_vm(seed: int) -> int {
+            let prog = [
+                1, 1, 1,
+                13, 0, 2, 27,
+                11, 0, 1, 19,
+                4, 0, 1,
+                5, 3, 1,
+                12, 3,
+                8, 0, 1,
+                5, 3, 1,
+                12, 3,
+                99, 3,
+                0, 0, 0
+            ]
+            let mut r0 = seed
+            let mut r3 = 0
+            let mut pc = 0
+            while pc >= 0 and pc < 29 {
+                let op = prog[pc & 31]
+                match op {
+                    1 => { pc = pc + 3 }
+                    4 => { r0 = r0 * 3 + prog[(pc + 2) & 31]; pc = pc + 3 }
+                    5 => { r3 = r3 + prog[(pc + 2) & 31]; pc = pc + 3 }
+                    8 => { r0 = r0 >> prog[(pc + 2) & 31]; pc = pc + 3 }
+                    11 => {
+                        if (r0 & prog[(pc + 2) & 31]) == 0 { pc = prog[(pc + 3) & 31] } else { pc = pc + 4 }
+                    }
+                    12 => { pc = prog[(pc + 1) & 31] }
+                    13 => {
+                        if r0 < prog[(pc + 2) & 31] { pc = prog[(pc + 3) & 31] } else { pc = pc + 4 }
+                    }
+                    _ => { return r3 }
+                }
+            }
+            return r3
+        }
+
+        fn main() -> int {
+            let a = run_vm_plain(&PROG_A, black_box(27))
+            let b = run_internal_const_vm(black_box(27))
+            println(a * 1000 + b)
+            return 0
+        }
+    "#;
+
+    let full_asm = golda::disassemble_source(src, CpuFeatures::native(), golda::ast::OptTier::O3, None)
+        .expect("disassemble zero-annotation futamura");
+    assert!(
+        full_asm.contains("__autofut_run_vm_plain_"),
+        "expected automatic call-site Futamura specialization symbol `__autofut_run_vm_plain_*`:\n{full_asm}"
+    );
+
+    for (idx, tier) in [
+        golda::ast::OptTier::O0,
+        golda::ast::OptTier::O1,
+        golda::ast::OptTier::O2,
+        golda::ast::OptTier::O3,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let art = golda::compile_source_with_options(
+            src,
+            TargetOs::LinuxX86_64,
+            CpuFeatures::native(),
+            tier,
+            None,
+        )
+        .expect("compile zero-annotation futamura");
+        if matches!(tier, golda::ast::OptTier::O2 | golda::ast::OptTier::O3) {
+            assert!(art.program.report.futamura_1st_specializations >= 2);
+            assert!(art.program.report.futamura_direct_cfg_states >= 12);
+        }
+        let bin_path = format!("/tmp/golda_v08_autofut_{}_{idx}", std::process::id());
+        std::fs::write(&bin_path, &art.bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&bin_path).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&bin_path, p).unwrap();
+        }
+        let out = exec_bin_retry_etxtbsy(&bin_path);
+        let _ = std::fs::remove_file(&bin_path);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "111111\n");
+    }
+}
+
+#[test]
+fn test_v08_monomorphized_generics_const_generics_and_hm_inference() {
+    let src = r#"
+        struct Pair[A, B] {
+            first: A,
+            second: B,
+        }
+
+        struct Envelope[T] {
+            tag_id: int,
+            payload: Pair[T, bool],
+        }
+
+        enum ExprNode[T] {
+            Zero,
+            Val(T),
+            Add(T, T),
+        }
+
+        fn pack_pair[A, B](a: A, b: B) -> Pair[A, B] {
+            return new Pair[A, B] { first: a, second: b }
+        }
+
+        fn flip_pair[A, B](p: Pair[A, B]) -> Pair[B, A] {
+            return Pair::[B, A]::{ first: p.second, second: p.first }
+        }
+
+        fn sum_fixed[const N: int](arr: [int; N]) -> int {
+            let mut s = 0
+            for i in 0..N {
+                s = s + arr[i]
+            }
+            return s + N
+        }
+
+        fn eval_node(n: ExprNode[int]) -> int {
+            return match n {
+                ExprNode::Zero => 0,
+                ExprNode::Val(v) => v,
+                ExprNode::Add(a, b) => a + b,
+            }
+        }
+
+        fn main() -> int {
+            // HM-lite inferred generic calls + explicit turbofish calls!
+            let p1 = pack_pair(30, true)
+            let p2 = flip_pair(p1)
+            let p3 = pack_pair::[int, int](12, 34)
+            let env = new Envelope[int] {
+                tag_id: 7,
+                payload: new Pair[int, bool] { first: 50, second: p2.first },
+            }
+            let e_sum = eval_node(ExprNode::[int]::Zero)
+                + eval_node(ExprNode::[int]::Val(9))
+                + eval_node(ExprNode::[int]::Add(20, 22))
+            let c3 = sum_fixed([10, 20, 30])
+            let c5 = sum_fixed([1, 2, 3, 4, 5])
+            let flag_bonus = if env.payload.second { 100 } else { 0 }
+            println(p2.second + p3.first + p3.second + env.tag_id + env.payload.first + e_sum + c3 + c5 + flag_bonus)
+            return 0
+        }
+    "#;
+
+    // Cross-target check across all 4 targets!
+    for target in [
+        TargetOs::LinuxX86_64,
+        TargetOs::WindowsX86_64,
+        TargetOs::LinuxAarch64,
+        TargetOs::LinuxRiscv64,
+    ] {
+        let art = golda::compile_source_with_options(
+            src,
+            target,
+            CpuFeatures::baseline(),
+            golda::ast::OptTier::O3,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("generics cross-target {target:?} failed: {}", e.title));
+        assert!(!art.bytes.is_empty());
+    }
+
+    // Execution parity across `-O0`..`-O3` (`30 + 12 + 34 + 7 + 50 + 51 + 63 + 20 + 100 = 367`)
+    for (idx, tier) in [
+        golda::ast::OptTier::O0,
+        golda::ast::OptTier::O1,
+        golda::ast::OptTier::O2,
+        golda::ast::OptTier::O3,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let art = golda::compile_source_with_options(
+            src,
+            TargetOs::LinuxX86_64,
+            CpuFeatures::native(),
+            tier,
+            None,
+        )
+        .expect("generics tier compile");
+        let bin_path = format!("/tmp/golda_v08_gen_{}_{idx}", std::process::id());
+        std::fs::write(&bin_path, &art.bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&bin_path).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&bin_path, p).unwrap();
+        }
+        let out = exec_bin_retry_etxtbsy(&bin_path);
+        let _ = std::fs::remove_file(&bin_path);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "367\n");
+    }
+
+    // Negative E0604: bare `None` without type context
+    expect_compile_err(
+        r#"
+        fn main() -> int {
+            let x = None
+            return 0
+        }
+        "#,
+        "E0604",
+    );
+
+    // Negative E0604: unconstrained generic parameter
+    expect_compile_err(
+        r#"
+        fn ghost[T](x: int) -> int {
+            return x
+        }
+        fn main() -> int {
+            return ghost(5)
+        }
+        "#,
+        "E0604",
+    );
+}
+
+#[test]
+fn test_v08_zero_stack_result_option_question_mark_and_exhaustiveness() {
+    // 1. Disassembly proof: `Pair[A, B]` + `Option[int]` + destructuring `match` compiles to
+    //    100% pure registers with ZERO `push`, ZERO `pop`, ZERO `rbp`, and ZERO `[rbp-` memory ops!
+    let zero_stack_src = r#"
+        struct Pair[A, B] { first: A, second: B }
+        fn make_pair[A, B](a: A, b: B) -> Pair[A, B] {
+            return new Pair[A, B] { first: a, second: b }
+        }
+        fn swap_pair[A, B](p: Pair[A, B]) -> Pair[B, A] {
+            return new Pair[B, A] { first: p.second, second: p.first }
+        }
+        fn pos_double(x: int) -> Option[int] {
+            if x <= 0 { return None }
+            return Some(x * 2)
+        }
+        fn combine_pair_and_opt(a: int, b: int) -> int {
+            let p = swap_pair(make_pair(a, b))
+            return match pos_double(p.first + p.second) {
+                Some(v) => v + 7,
+                None => 0,
+            }
+        }
+        fn main() -> int {
+            return combine_pair_and_opt(black_box(10), black_box(15)) - 57
+        }
+    "#;
+    let asm = golda::disassemble_source(
+        zero_stack_src,
+        CpuFeatures::native(),
+        golda::ast::OptTier::O3,
+        Some("combine_pair_and_opt"),
+    )
+    .expect("disassemble combine_pair_and_opt");
+    assert!(
+        !asm.contains("push ") && !asm.contains("pop ") && !asm.contains("[rbp"),
+        "expected zero-stack pure-register scalarization of `Pair` + `Option` + `match`:\n{asm}"
+    );
+
+    // 2. Negative diagnostics:
+    //    - E0108: non-exhaustive ADT `match` missing `Err`
+    expect_compile_err(
+        r#"
+        fn bad_match(r: Result[int, int]) -> int {
+            return match r {
+                Ok(v) => v,
+            }
+        }
+        fn main() -> int {
+            return bad_match(Result::[int, int]::Ok(1))
+        }
+        "#,
+        "E0108",
+    );
+
+    //    - E0602: `?` operator used on non-`Option`/`Result` integer
+    expect_compile_err(
+        r#"
+        fn bad_q(x: int) -> Result[int, int] {
+            let y = x?
+            return Ok(y)
+        }
+        fn main() -> int {
+            return 0
+        }
+        "#,
+        "E0602",
+    );
+
+    //    - E0602: `?` propagating `Option` inside function returning `Result`
+    expect_compile_err(
+        r#"
+        fn get_opt(x: int) -> Option[int] {
+            return Some(x)
+        }
+        fn mismatch_q(x: int) -> Result[int, int] {
+            let v = get_opt(x)?
+            return Ok(v)
+        }
+        fn main() -> int {
+            return 0
+        }
+        "#,
+        "E0602",
+    );
+
+    //    - E0601: 2-qword `str` inside tagged-union ADT payload
+    expect_compile_err(
+        r#"
+        enum BadMsg {
+            Empty,
+            Text(str),
+        }
+        fn main() -> int {
+            return 0
+        }
+        "#,
+        "E0601",
+    );
+}
+
+#[test]
+fn test_v08_lifo_defer_errdefer_and_linear_owned_buf_safety() {
+    let src = r#"
+        fn step_div(a: int, b: int) -> Result[int, int] {
+            if b <= 0 {
+                return Err(55)
+            }
+            return Ok(a / b)
+        }
+
+        fn run_tx(a: int, b: int, passthrough_dyn: bool) -> Result[int, int] {
+            let mut log = [0]
+            let buf = alloc_buf(16)
+            defer {
+                free_buf(buf)
+                log[0] = log[0] * 10 + 1
+            }
+            defer {
+                log[0] = log[0] * 10 + 2
+            }
+            errdefer {
+                log[0] = log[0] * 10 + 9
+            }
+            if passthrough_dyn {
+                let dyn_r = step_div(a, b)
+                return dyn_r
+            }
+            let q = step_div(a, b)?
+            return Ok(q + log[0])
+        }
+
+        fn trace_scope_order(fail_mid: bool) -> int {
+            let mut order = 0
+            {
+                defer { order = order * 10 + 4 }
+                defer { order = order * 10 + 3 }
+                order = 1
+                if fail_mid {
+                    order = 2
+                }
+            }
+            return order
+        }
+
+        fn main() -> int {
+            let a = trace_scope_order(false)
+            let b = trace_scope_order(true)
+            let ok1 = run_tx(100, 5, false).unwrap_or(-1)
+            let er1 = match run_tx(100, 0, false) {
+                Ok(_) => 0,
+                Err(e) => e,
+            }
+            let ok2 = run_tx(80, 4, true).unwrap_or(-1)
+            let er2 = match run_tx(80, 0, true) {
+                Ok(_) => 0,
+                Err(e) => e,
+            }
+            println(a)
+            println(b)
+            println(ok1 * 100 + er1)
+            println(ok2 * 100 + er2)
+            return 0
+        }
+    "#;
+
+    for (idx, tier) in [golda::ast::OptTier::O0, golda::ast::OptTier::O3]
+        .into_iter()
+        .enumerate()
+    {
+        let art = golda::compile_source_with_options(
+            src,
+            TargetOs::LinuxX86_64,
+            CpuFeatures::native(),
+            tier,
+            None,
+        )
+        .expect("defer/errdefer compile");
+        let bin_path = format!("/tmp/golda_v08_defer_{}_{idx}", std::process::id());
+        std::fs::write(&bin_path, &art.bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&bin_path).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&bin_path, p).unwrap();
+        }
+        let out = exec_bin_retry_etxtbsy(&bin_path);
+        let _ = std::fs::remove_file(&bin_path);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "134\n234\n2055\n2055\n"
+        );
+    }
+
+    // Negative E0603: `return` inside `defer` is forbidden
+    expect_compile_err(
+        r#"
+        fn main() -> int {
+            defer { return 1 }
+            return 0
+        }
+        "#,
+        "E0603",
+    );
+
+    // Negative E0202: unfreed linear `OwnedBuf` on `?` early-return when NOT freed in `defer`!
+    expect_compile_err(
+        r#"
+        fn may_fail(x: int) -> Option[int] {
+            if x < 0 { return None }
+            return Some(x)
+        }
+        fn leak_on_q(x: int) -> Option[int] {
+            let b = alloc_buf(8)
+            let v = may_fail(x)?
+            free_buf(b)
+            return Some(v)
+        }
+        fn main() -> int {
+            let _ = leak_on_q(-1)
+            return 0
+        }
+        "#,
+        "E0202",
+    );
+}
+
+#[test]
+fn test_v08_builtin_golda_test_runner_filtering_and_showcase_14() {
+    let showcase_path = Path::new("examples/14_v08_generics_adts_defer_tests.gld");
+
+    // 1. Run `examples/14_v08_generics_adts_defer_tests.gld` as regular binary across `-O0`..`-O3 -native`
+    for (idx, (tier, cpu)) in [
+        (golda::ast::OptTier::O0, CpuFeatures::baseline()),
+        (golda::ast::OptTier::O2, CpuFeatures::baseline()),
+        (golda::ast::OptTier::O3, CpuFeatures::native()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bin_path = format!("/tmp/golda_v08_ex14_run_{}_{idx}", std::process::id());
+        golda::compile_file_to_path_with_options(
+            showcase_path,
+            Path::new(&bin_path),
+            TargetOs::LinuxX86_64,
+            cpu,
+            tier,
+            None,
+        )
+        .expect("compile showcase 14");
+        let out = exec_bin_retry_etxtbsy(&bin_path);
+        let _ = std::fs::remove_file(&bin_path);
+        assert_eq!(out.status.code(), Some(0));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("ALL Golda v0.8.0 checks PASSED!"), "{stdout}");
+    }
+
+    // 2. Run `compile_tests_file_to_path` unfiltered (`4 passed; 0 failed`) & filtered (`1 passed; 0 failed`)
+    let all_test_bin = format!("/tmp/golda_v08_ex14_tests_all_{}", std::process::id());
+    golda::compile_tests_file_to_path(
+        showcase_path,
+        Path::new(&all_test_bin),
+        TargetOs::LinuxX86_64,
+        CpuFeatures::native(),
+        golda::ast::OptTier::O3,
+        None,
+    )
+    .expect("compile all tests in showcase 14");
+    let out_all = exec_bin_retry_etxtbsy(&all_test_bin);
+    let _ = std::fs::remove_file(&all_test_bin);
+    assert_eq!(out_all.status.code(), Some(0));
+    let stdout_all = String::from_utf8_lossy(&out_all.stdout);
+    assert!(
+        stdout_all.contains("running 4 tests") && stdout_all.contains("4 passed; 0 failed"),
+        "{stdout_all}"
+    );
+
+    let filt_test_bin = format!("/tmp/golda_v08_ex14_tests_filt_{}", std::process::id());
+    golda::compile_tests_file_to_path(
+        showcase_path,
+        Path::new(&filt_test_bin),
+        TargetOs::LinuxX86_64,
+        CpuFeatures::native(),
+        golda::ast::OptTier::O3,
+        Some("LIFO defer"),
+    )
+    .expect("compile filtered tests in showcase 14");
+    let out_filt = exec_bin_retry_etxtbsy(&filt_test_bin);
+    let _ = std::fs::remove_file(&filt_test_bin);
+    assert_eq!(out_filt.status.code(), Some(0));
+    let stdout_filt = String::from_utf8_lossy(&out_filt.stdout);
+    assert!(
+        stdout_filt.contains("running 1 tests") && stdout_filt.contains("1 passed; 0 failed"),
+        "{stdout_filt}"
+    );
+
+    // 3. Failing `test` block must exit with non-zero status!
+    let fail_src = r#"
+        test "deliberate failure" {
+            assert_eq(2 + 2, 5)
+        }
+    "#;
+    let fail_art = golda::compile_tests_source(
+        fail_src,
+        TargetOs::LinuxX86_64,
+        CpuFeatures::baseline(),
+        golda::ast::OptTier::O2,
+        None,
+    )
+    .expect("compile failing test suite");
+    let fail_bin = format!("/tmp/golda_v08_fail_test_{}", std::process::id());
+    std::fs::write(&fail_bin, &fail_art.bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut p = std::fs::metadata(&fail_bin).unwrap().permissions();
+        p.set_mode(0o755);
+        std::fs::set_permissions(&fail_bin, p).unwrap();
+    }
+    let fail_out = exec_bin_retry_etxtbsy(&fail_bin);
+    let _ = std::fs::remove_file(&fail_bin);
+    assert_ne!(fail_out.status.code(), Some(0));
+}
+
 
 
