@@ -11,6 +11,22 @@ use crate::lexer::{Lexer, Token, TokenKind};
 use crate::span::Span;
 use crate::stdlib::StdFn;
 
+thread_local! { static CTFE_CALL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+struct CtfeCallGuard;
+impl CtfeCallGuard {
+    fn enter(span:Span)->Result<Self,Diagnostic> {
+        CTFE_CALL_DEPTH.with(|d| {
+            if d.get()>=32 {
+                Err(Diagnostic::error("E0903","comptime SIR call depth exceeds 32",span,"bounded evaluator recursion")
+                    .with_fix("rewrite recursive comptime evaluation as a bounded loop"))
+            } else { d.set(d.get()+1); Ok(Self) }
+        })
+    }
+}
+impl Drop for CtfeCallGuard {
+    fn drop(&mut self) { CTFE_CALL_DEPTH.with(|d|d.set(d.get()-1)); }
+}
+
 #[derive(Debug, Clone)]
 enum Ownership {
     Copyable,
@@ -454,7 +470,7 @@ impl SinglePassCompiler {
         let cpu = self.cpu.clone();
         let tier = self.tier;
         let mut prog = self.compile_unoptimized()?;
-        let _ = crate::tiers::optimize_program_with_tier(&mut prog, tier, &cpu, None);
+        let _ = crate::tiers::optimize_program_with_tier(&mut prog, tier, &cpu, None)?;
         Ok(prog)
     }
 
@@ -7794,7 +7810,7 @@ impl SinglePassCompiler {
                         )
                         .with_fix("use `wrapping_mul(a, b)` for modular arithmetic")
                     })?,
-                    BinOp::Div => a / b,
+                    BinOp::Div => a.checked_div(*b).ok_or_else(|| Self::mega_error("E0105", "invalid constant division (zero or signed overflow)", span))?,
                     BinOp::SafeDiv => {
                         if *b == 0 || (*a == i64::MIN && *b == -1) {
                             0
@@ -7802,7 +7818,7 @@ impl SinglePassCompiler {
                             a / b
                         }
                     }
-                    BinOp::Rem => a % b,
+                    BinOp::Rem => a.checked_rem(*b).ok_or_else(|| Self::mega_error("E0105", "invalid constant remainder (zero or signed overflow)", span))?,
                     BinOp::BitAnd => a & b,
                     BinOp::BitOr => a | b,
                     BinOp::BitXor => a ^ b,
@@ -14189,7 +14205,9 @@ impl SinglePassCompiler {
         fuel: &mut usize,
         span: Span,
     ) -> Result<ComptimeVal, Diagnostic> {
-        let mut env = vec![ComptimeVal::Int(0); f.locals.len().max(1)];
+        let _depth = CtfeCallGuard::enter(span)?;
+        if args.len() != f.params.len() { return Err(Self::mega_error("E0903", "comptime call arity mismatch", span)); }
+        let mut env = vec![ComptimeVal::Void; f.locals.len().max(1)];
         for (i, (_, _, slot)) in f.params.iter().enumerate() {
             if let Some(v) = args.get(i) {
                 env[*slot] = v.clone();
@@ -14227,16 +14245,18 @@ impl SinglePassCompiler {
             match s {
                 SirStmt::Let { slot, init } | SirStmt::Assign { slot, val: init } => {
                     let v = self.eval_sir_expr(init, env, fuel, span)?;
-                    env[*slot] = v;
+                    *env.get_mut(*slot).ok_or_else(|| Self::mega_error("E0903", "invalid comptime assignment slot", span))? = v;
                 }
                 SirStmt::IndexAssign { base_slot, idx, val } => {
                     let i = self.eval_sir_int(idx, env, fuel, span)?;
                     let v = self.eval_sir_expr(val, env, fuel, span)?;
-                    if let ComptimeVal::Array(ref mut arr) = env[*base_slot] {
+                    if let ComptimeVal::Array(ref mut arr) = *env.get_mut(*base_slot).ok_or_else(|| Self::mega_error("E0903", "invalid comptime base slot", span))? {
                         if i >= 0 && (i as usize) < arr.len() {
                             arr[i as usize] = v;
+                            continue;
                         }
                     }
+                    return Err(Self::mega_error("E0903", "invalid comptime indexed write", span));
                 }
                 SirStmt::FieldAssign {
                     base_slot,
@@ -14244,11 +14264,13 @@ impl SinglePassCompiler {
                     val,
                 } => {
                     let v = self.eval_sir_expr(val, env, fuel, span)?;
-                    if let ComptimeVal::Struct(_, ref mut fs) = env[*base_slot] {
+                    if let ComptimeVal::Struct(_, ref mut fs) = *env.get_mut(*base_slot).ok_or_else(|| Self::mega_error("E0903", "invalid comptime base slot", span))? {
                         if let Some(entry) = fs.get_mut(*offset_slots) {
                             entry.1 = v;
+                            continue;
                         }
                     }
+                    return Err(Self::mega_error("E0903", "invalid comptime field write", span));
                 }
                 SirStmt::Expr(e) => {
                     let _ = self.eval_sir_expr(e, env, fuel, span)?;
@@ -14258,8 +14280,7 @@ impl SinglePassCompiler {
                     then_body,
                     else_body,
                 } => {
-                    let c = self.eval_sir_expr(cond, env, fuel, span)?;
-                    if matches!(c, ComptimeVal::Bool(true)) {
+                    if self.eval_sir_bool(cond, env, fuel, span)? {
                         let fl = self.eval_sir_stmts(then_body, env, fuel, span)?;
                         if !matches!(fl, CtFlow::Next) {
                             return Ok(fl);
@@ -14272,10 +14293,7 @@ impl SinglePassCompiler {
                     }
                 }
                 SirStmt::While { cond, body } => {
-                    while matches!(
-                        self.eval_sir_expr(cond, env, fuel, span)?,
-                        ComptimeVal::Bool(true)
-                    ) {
+                    while self.eval_sir_bool(cond, env, fuel, span)? {
                         Self::tick_fuel(fuel, span)?;
                         match self.eval_sir_stmts(body, env, fuel, span)? {
                             CtFlow::Next | CtFlow::Continue => {}
@@ -14326,25 +14344,17 @@ impl SinglePassCompiler {
                         }
                     }
                 }
-                SirStmt::SimdVecLoop { .. } | SirStmt::Prefetch { .. } => {}
-                SirStmt::TailCallSelf { args } => {
-                    let mut next_vals = Vec::with_capacity(args.len());
-                    for a in args {
-                        next_vals.push(self.eval_sir_expr(a, env, fuel, span)?);
-                    }
-                    for (i, v) in next_vals.into_iter().enumerate() {
-                        if i < env.len() {
-                            env[i] = v;
-                        }
-                    }
+                SirStmt::Prefetch { .. } => {} // A non-semantic performance hint.
+                SirStmt::SimdVecLoop { .. } | SirStmt::TailCallSelf { .. } => {
+                    return Err(Self::mega_error("E0903", "unsupported comptime SIR statement", span));
                 }
                 SirStmt::CfgGraph { entry, blocks } => {
                     if !blocks.is_empty() {
                         let mut cur_bb = *entry;
                         loop {
                             Self::tick_fuel(fuel, span)?;
-                            let Some(b) = blocks.get(cur_bb) else {
-                                break;
+                            let Some(b) = blocks.iter().find(|b| b.id == cur_bb) else {
+                                return Err(Self::mega_error("E0903", "dangling comptime CFG target", span));
                             };
                             match self.eval_sir_stmts(&b.stmts, env, fuel, span)? {
                                 CtFlow::Next => {}
@@ -14358,8 +14368,7 @@ impl SinglePassCompiler {
                                     then_bb,
                                     else_bb,
                                 } => {
-                                    let c = self.eval_sir_expr(cond, env, fuel, span)?;
-                                    cur_bb = if matches!(c, ComptimeVal::Bool(true)) {
+                                    cur_bb = if self.eval_sir_bool(cond, env, fuel, span)? {
                                         *then_bb
                                     } else {
                                         *else_bb
@@ -14389,6 +14398,13 @@ impl SinglePassCompiler {
         Ok(CtFlow::Next)
     }
 
+    fn eval_sir_bool(&self,e:&SirExpr,env:&mut [ComptimeVal],fuel:&mut usize,span:Span)->Result<bool,Diagnostic> {
+        match self.eval_sir_expr(e,env,fuel,span)? {
+            ComptimeVal::Bool(b)=>Ok(b),
+            _=>Err(Self::mega_error("E0903", "comptime condition must be bool", span)),
+        }
+    }
+
     fn eval_sir_int(
         &self,
         e: &SirExpr,
@@ -14398,7 +14414,7 @@ impl SinglePassCompiler {
     ) -> Result<i64, Diagnostic> {
         match self.eval_sir_expr(e, env, fuel, span)? {
             ComptimeVal::Int(v) => Ok(v),
-            _ => Ok(0),
+            _ => Err(Self::mega_error("E0903", "comptime expected int, refusing an implicit zero", span)),
         }
     }
 
@@ -14414,29 +14430,37 @@ impl SinglePassCompiler {
             SirExpr::Int(v) => Ok(ComptimeVal::Int(*v)),
             SirExpr::FloatBits(b) => Ok(ComptimeVal::FloatBits(*b)),
             SirExpr::Bool(b) => Ok(ComptimeVal::Bool(*b)),
-            SirExpr::StrId(id) => Ok(ComptimeVal::Str(self.strings[*id].clone())),
-            SirExpr::Var(slot) => Ok(env[*slot].clone()),
+            SirExpr::StrId(id) => self.strings.get(*id).cloned().map(ComptimeVal::Str)
+                .ok_or_else(|| Self::mega_error("E0903", "invalid comptime string index", span)),
+            SirExpr::Var(slot) => match env.get(*slot) {
+                Some(v) if !matches!(v,ComptimeVal::Void) => Ok(v.clone()),
+                _ => Err(Self::mega_error("E0903", "comptime read of uninitialized or invalid slot", span)),
+            },
             SirExpr::Unary { op, expr } => {
                 let v = self.eval_sir_expr(expr, env, fuel, span)?;
                 Ok(match (op, v) {
                     (UnaryOp::Neg, ComptimeVal::Int(i)) => ComptimeVal::Int(i.wrapping_neg()),
                     (UnaryOp::BitNot, ComptimeVal::Int(i)) => ComptimeVal::Int(!i),
                     (UnaryOp::Not, ComptimeVal::Bool(b)) => ComptimeVal::Bool(!b),
-                    (_, other) => other,
+                    _ => return Err(Self::mega_error("E0903", "invalid comptime unary operand", span)),
                 })
             }
             SirExpr::Binary { op, lhs, rhs, .. } => {
                 let l = self.eval_sir_expr(lhs, env, fuel, span)?;
+                if matches!((op, &l), (BinOp::And, ComptimeVal::Bool(false)) | (BinOp::Or, ComptimeVal::Bool(true))) { return Ok(l); }
                 let r = self.eval_sir_expr(rhs, env, fuel, span)?;
                 Ok(match (l, r) {
                     (ComptimeVal::Int(a), ComptimeVal::Int(b)) => match op {
                         BinOp::Add => ComptimeVal::Int(a.wrapping_add(b)),
                         BinOp::Sub => ComptimeVal::Int(a.wrapping_sub(b)),
                         BinOp::Mul => ComptimeVal::Int(a.wrapping_mul(b)),
-                        BinOp::Div | BinOp::SafeDiv => {
-                            ComptimeVal::Int(if b == 0 { 0 } else { a.wrapping_div(b) })
+                        BinOp::SafeDiv => ComptimeVal::Int(if b == 0 || (a == i64::MIN && b == -1) { 0 } else { a / b }),
+                        BinOp::Div | BinOp::Rem => {
+                            if b == 0 { return Err(Self::mega_error("E0903", "division by zero in comptime SIR", span)); }
+                            let value = if *op == BinOp::Div { a.checked_div(b) } else { a.checked_rem(b) }
+                                .ok_or_else(|| Self::mega_error("E0903", "signed division overflow in comptime SIR", span))?;
+                            ComptimeVal::Int(value)
                         }
-                        BinOp::Rem => ComptimeVal::Int(if b == 0 { 0 } else { a.wrapping_rem(b) }),
                         BinOp::BitAnd => ComptimeVal::Int(a & b),
                         BinOp::BitOr => ComptimeVal::Int(a | b),
                         BinOp::BitXor => ComptimeVal::Int(a ^ b),
@@ -14448,16 +14472,16 @@ impl SinglePassCompiler {
                         BinOp::Le => ComptimeVal::Bool(a <= b),
                         BinOp::Gt => ComptimeVal::Bool(a > b),
                         BinOp::Ge => ComptimeVal::Bool(a >= b),
-                        _ => ComptimeVal::Int(0),
+                        _ => return Err(Self::mega_error("E0903", "unsupported comptime operands/operator", span)),
                     },
                     (ComptimeVal::Bool(a), ComptimeVal::Bool(b)) => match op {
                         BinOp::And => ComptimeVal::Bool(a && b),
                         BinOp::Or => ComptimeVal::Bool(a || b),
                         BinOp::Eq => ComptimeVal::Bool(a == b),
                         BinOp::Ne => ComptimeVal::Bool(a != b),
-                        _ => ComptimeVal::Bool(false),
+                        _ => return Err(Self::mega_error("E0903", "unsupported comptime boolean operator", span)),
                     },
-                    _ => ComptimeVal::Int(0),
+                    _ => return Err(Self::mega_error("E0903", "unsupported comptime operands/operator", span)),
                 })
             }
             SirExpr::FloatBin { op, lhs, rhs, .. } => {
@@ -14477,10 +14501,10 @@ impl SinglePassCompiler {
                         BinOp::Le => ComptimeVal::Bool(a <= b),
                         BinOp::Gt => ComptimeVal::Bool(a > b),
                         BinOp::Ge => ComptimeVal::Bool(a >= b),
-                        _ => ComptimeVal::FloatBits(0),
+                        _ => return Err(Self::mega_error("E0903", "unsupported comptime float operator", span)),
                     });
                 }
-                Ok(ComptimeVal::FloatBits(0))
+                Err(Self::mega_error("E0903", "invalid comptime float operands", span))
             }
             SirExpr::Fma { a, b, c } => {
                 let av = self.eval_sir_expr(a, env, fuel, span)?;
@@ -14495,7 +14519,7 @@ impl SinglePassCompiler {
                     let res = f64::from_bits(ab).mul_add(f64::from_bits(bb), f64::from_bits(cb));
                     return Ok(ComptimeVal::FloatBits(res.to_bits()));
                 }
-                Ok(ComptimeVal::FloatBits(0))
+                Err(Self::mega_error("E0903", "invalid comptime float operands", span))
             }
             SirExpr::RuntimeDivMagic {
                 dividend, divisor, ..
@@ -14548,10 +14572,7 @@ impl SinglePassCompiler {
                 then_val,
                 else_val,
             } => {
-                if matches!(
-                    self.eval_sir_expr(cond, env, fuel, span)?,
-                    ComptimeVal::Bool(true)
-                ) {
+                if self.eval_sir_bool(cond, env, fuel, span)? {
                     self.eval_sir_expr(then_val, env, fuel, span)
                 } else {
                     self.eval_sir_expr(else_val, env, fuel, span)
@@ -14570,7 +14591,9 @@ impl SinglePassCompiler {
                 }
                 let cnt = en - s;
                 let sum_i = cnt * (s + en - 1) / 2;
-                let total = (*coeff_a as i128) * sum_i + (*coeff_b as i128) * cnt;
+                let total = (*coeff_a as i128).checked_mul(sum_i)
+                    .and_then(|a| (*coeff_b as i128).checked_mul(cnt).and_then(|b| a.checked_add(b)))
+                    .ok_or_else(|| Self::mega_error("E0903", "comptime closed-form arithmetic exceeds i128", span))?;
                 Ok(ComptimeVal::Int(total as i64))
             }
             SirExpr::ClosedFormSquareSum { end } => {
@@ -14579,7 +14602,11 @@ impl SinglePassCompiler {
                     return Ok(ComptimeVal::Int(0));
                 }
                 let m = n - 1;
-                let total = m * (m + 1) * (2 * m + 1) / 6;
+                // Divide exact factors before multiplication, then reject a host-domain overflow.
+                let mut factors = [m,m+1,2*m+1];
+                for d in [2,3] { if let Some(x) = factors.iter_mut().find(|x| **x % d == 0) { *x /= d; } }
+                let total = factors[0].checked_mul(factors[1]).and_then(|v| v.checked_mul(factors[2]))
+                    .ok_or_else(|| Self::mega_error("E0903", "comptime square sum exceeds i128", span))?;
                 Ok(ComptimeVal::Int(total as i64))
             }
             SirExpr::ClosedFormXorZeroToN { end } => {
@@ -14625,12 +14652,12 @@ impl SinglePassCompiler {
             }
             SirExpr::Index { base_slot, idx, .. } => {
                 let i = self.eval_sir_int(idx, env, fuel, span)?;
-                if let ComptimeVal::Array(ref arr) = env[*base_slot] {
+                if let ComptimeVal::Array(ref arr) = *env.get_mut(*base_slot).ok_or_else(|| Self::mega_error("E0903", "invalid comptime base slot", span))? {
                     if i >= 0 && (i as usize) < arr.len() {
                         return Ok(arr[i as usize].clone());
                     }
                 }
-                Ok(ComptimeVal::Int(0))
+                Err(Self::mega_error("E0903", "comptime array index outside initialized storage", span))
             }
             SirExpr::SafeGetOr {
                 base_slot,
@@ -14639,10 +14666,13 @@ impl SinglePassCompiler {
                 ..
             } => {
                 let i = self.eval_sir_int(idx, env, fuel, span)?;
-                if let ComptimeVal::Array(ref arr) = env[*base_slot] {
+                if let ComptimeVal::Array(ref arr) = *env.get_mut(*base_slot).ok_or_else(|| Self::mega_error("E0903", "invalid comptime base slot", span))? {
                     if i >= 0 && (i as usize) < arr.len() {
                         return Ok(arr[i as usize].clone());
                     }
+                }
+                if !matches!(env.get(*base_slot),Some(ComptimeVal::Array(_))) {
+                    return Err(Self::mega_error("E0903", "invalid comptime get_or base", span));
                 }
                 self.eval_sir_expr(fallback, env, fuel, span)
             }
@@ -14657,12 +14687,12 @@ impl SinglePassCompiler {
                 base_slot,
                 offset_slots,
             } => {
-                if let ComptimeVal::Struct(_, ref fs) = env[*base_slot] {
+                if let ComptimeVal::Struct(_, ref fs) = *env.get_mut(*base_slot).ok_or_else(|| Self::mega_error("E0903", "invalid comptime base slot", span))? {
                     if let Some((_, v)) = fs.get(*offset_slots) {
                         return Ok(v.clone());
                     }
                 }
-                Ok(ComptimeVal::Int(0))
+                Err(Self::mega_error("E0903", "invalid comptime field load", span))
             }
             SirExpr::StdCall { func, args } => {
                 let mut ev = Vec::with_capacity(args.len());
@@ -14746,3 +14776,47 @@ enum CtFlow {
 include!("frontend_v10.rs");
 
 include!("frontend_v10_intrinsics.rs");
+
+#[cfg(test)]
+mod ctfe_safety_regressions {
+    use super::*;
+    fn binary(op:BinOp,a:SirExpr,b:SirExpr)->SirExpr {
+        SirExpr::Binary { op,lhs:Box::new(a),rhs:Box::new(b),lhs_iv:Interval::full_i64(),rhs_iv:Interval::full_i64() }
+    }
+    #[test]
+    fn invalid_ctfe_is_not_zero_and_short_circuit_is_lazy() {
+        let c=SinglePassCompiler::new("",TargetOs::LinuxX86_64);
+        let span=Span::new(0,0);
+        let mut env=[ComptimeVal::Void];
+        let bad=[
+            SirExpr::Var(0),SirExpr::Var(99),SirExpr::StrId(99),
+            binary(BinOp::Add,SirExpr::Bool(true),SirExpr::Int(1)),
+            binary(BinOp::Div,SirExpr::Int(3),SirExpr::Int(0)),
+            binary(BinOp::Div,SirExpr::Int(i64::MIN),SirExpr::Int(-1)),
+            SirExpr::Index { base_slot:99,idx:Box::new(SirExpr::Int(0)),elem_size:8 },
+            SirExpr::FloatBin { op:BinOp::Add,lhs:Box::new(SirExpr::Bool(true)),rhs:Box::new(SirExpr::Int(1)),fast_math:false },
+        ];
+        for e in bad { assert_eq!(c.eval_sir_expr(&e,&mut env,&mut 100,span).unwrap_err().code,"E0903","{e:?}"); }
+        for (op,left,want) in [(BinOp::And,false,false),(BinOp::Or,true,true)] {
+            let e=binary(op,SirExpr::Bool(left),SirExpr::Var(99));
+            assert!(matches!(c.eval_sir_expr(&e,&mut env,&mut 100,span).unwrap(),ComptimeVal::Bool(v) if v==want));
+        }
+        let e=binary(BinOp::SafeDiv,SirExpr::Int(i64::MIN),SirExpr::Int(-1));
+        assert!(matches!(c.eval_sir_expr(&e,&mut env,&mut 100,span).unwrap(),ComptimeVal::Int(0)));
+        assert!(c.eval_sir_bool(&SirExpr::Int(0),&mut env,&mut 100,span).is_err());
+        assert!(c.eval_sir_int(&SirExpr::Bool(false),&mut env,&mut 100,span).is_err());
+    }
+    #[test]
+    fn invalid_ctfe_writes_and_tail_calls_are_errors() {
+        let c=SinglePassCompiler::new("",TargetOs::LinuxX86_64);
+        let span=Span::new(0,0);
+        for statement in [
+            SirStmt::IndexAssign { base_slot:0,idx:SirExpr::Int(0),val:SirExpr::Int(1) },
+            SirStmt::FieldAssign { base_slot:0,offset_slots:1,val:SirExpr::Int(1) },
+            SirStmt::TailCallSelf { args:vec![] },
+        ] {
+            let mut env=[ComptimeVal::Int(0)];
+            assert!(c.eval_sir_stmts(&[statement],&mut env,&mut 100,span).is_err());
+        }
+    }
+}

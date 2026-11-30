@@ -1236,10 +1236,9 @@ fn superopt_binary(
             BinOp::Add => Some(SirExpr::Int(a.wrapping_add(*b))),
             BinOp::Sub => Some(SirExpr::Int(a.wrapping_sub(*b))),
             BinOp::Mul => Some(SirExpr::Int(a.wrapping_mul(*b))),
-            BinOp::Div | BinOp::SafeDiv => {
-                Some(SirExpr::Int(if *b == 0 { 0 } else { a.wrapping_div(*b) }))
-            }
-            BinOp::Rem => Some(SirExpr::Int(if *b == 0 { 0 } else { a.wrapping_rem(*b) })),
+            BinOp::Div => a.checked_div(*b).map(SirExpr::Int),
+            BinOp::SafeDiv => Some(SirExpr::Int(if *b == 0 || (*a == i64::MIN && *b == -1) { 0 } else { a / b })),
+            BinOp::Rem => a.checked_rem(*b).map(SirExpr::Int),
             BinOp::BitAnd => Some(SirExpr::Int(a & b)),
             BinOp::BitOr => Some(SirExpr::Int(a | b)),
             BinOp::BitXor => Some(SirExpr::Int(a ^ b)),

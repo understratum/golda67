@@ -9,7 +9,8 @@
 //! - **Zero binary bloat**: Unused modules consume 0 bytes and 0 µs of compile time.
 //! - **Dual `comptime` + native execution**: Every `pure fn` automatically evaluates at `comptime`
 //!   when called with constant arguments, AND compiles through Golda's 29-pass superoptimizer
-//!   to native `x86_64` ELF64, `Win64` PE32+, `AArch64` ELF64, and `RISC-V64` ELF64.
+//!   to native x86_64 ELF64/Win64 PE32+. AArch64/RISC-V64 currently accept only
+//!   the explicit scalar capability subset in sir_verify; see docs/SAFETY.md.
 
 pub struct StdModuleSpec {
     pub name: &'static str,

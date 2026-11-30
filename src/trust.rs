@@ -1068,26 +1068,20 @@ fn eval_expr(
     }
 }
 
-/// Alive2-Style Translation Validator: verifies `eval_sir_program(pre_opt) == eval_sir_program(post_opt)`
-/// on bounded deterministic programs!
+/// Bounded differential check using the independent fail-closed scalar oracle.
+/// A successful result of 0 means INCONCLUSIVE (unsupported or fuel exhausted),
+/// not a proof and not a count of verified functions. 1 checks only this `main`
+/// execution, not all possible function inputs. Kept under the legacy API name.
 pub fn validate_translation_equivalence(
     unoptimized: &CompiledProgram,
     optimized: &CompiledProgram,
 ) -> Result<usize, String> {
-    let out_o0 = eval_sir_program(unoptimized, 50_000);
-    if out_o0.halted_by_fuel {
-        // Large benchmark loop (`>50,000` steps) — skip full-program unoptimized trace and validate pure helpers
-        return Ok(optimized.funcs.len());
+    use crate::reference_eval::{compare_call,Comparison};
+    match compare_call(unoptimized,optimized,"main",&[],50_000) {
+        Comparison::AgreeOnCase { .. }=>Ok(1),
+        Comparison::Mismatch { baseline,candidate }=>Err(format!("bounded scalar translation mismatch: O0={baseline:?}, optimized={candidate:?}")),
+        Comparison::Inconclusive { .. }=>Ok(0),
     }
-    let out_o3 = eval_sir_program(optimized, 50_000);
-    if !out_o3.halted_by_fuel && (out_o0.return_code != out_o3.return_code || out_o0.stdout != out_o3.stdout)
-    {
-        return Err(format!(
-            "Alive2 Translation Validation Mismatch!\n  O0: rc={}, stdout={:?}\n  O3: rc={}, stdout={:?}",
-            out_o0.return_code, out_o0.stdout, out_o3.return_code, out_o3.stdout
-        ));
-    }
-    Ok(optimized.funcs.len())
 }
 
 /// Exhaustive 8-bit (`u8`) Formal Verification of Peephole / Closed-Form / Magic-Multiplier Identities!

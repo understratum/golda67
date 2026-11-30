@@ -1273,13 +1273,12 @@ fn test_v03_multitarget_aarch64_and_riscv64_elf64_and_trust_suite() {
         }
         fn main() -> int {
             let v = add_mul(7, 8)
-            println(v)
-            return 0
+            return v
         }
     "#;
 
     // 1. Linux AArch64 (`EM_AARCH64 = 183`)
-    let arm_art = compile_source(cross_src, TargetOs::LinuxAarch64)
+    let arm_art = golda::compile_source_with_options(cross_src, TargetOs::LinuxAarch64,CpuFeatures::baseline(),golda::ast::OptTier::O0,None)
         .expect("Linux AArch64 cross-compilation succeeds");
     assert_eq!(&arm_art.bytes[0..4], b"\x7fELF");
     let arm_machine = u16::from_le_bytes([arm_art.bytes[18], arm_art.bytes[19]]);
@@ -1293,7 +1292,7 @@ fn test_v03_multitarget_aarch64_and_riscv64_elf64_and_trust_suite() {
     );
 
     // 2. Linux RISC-V 64 (`EM_RISCV = 243`)
-    let rv_art = compile_source(cross_src, TargetOs::LinuxRiscv64)
+    let rv_art = golda::compile_source_with_options(cross_src, TargetOs::LinuxRiscv64,CpuFeatures::baseline(),golda::ast::OptTier::O0,None)
         .expect("Linux RISC-V64 cross-compilation succeeds");
     assert_eq!(&rv_art.bytes[0..4], b"\x7fELF");
     let rv_machine = u16::from_le_bytes([rv_art.bytes[18], rv_art.bytes[19]]);
@@ -1813,7 +1812,7 @@ fn test_v04_dynamic_autovectorizer_scale_bias_and_multifile_import() {
         art.program.report.loops_auto_vectorized
     );
 
-    let output = std::process::Command::new(&bin_path).output().unwrap();
+    let output = exec_bin_retry_etxtbsy(bin_path.to_str().unwrap());
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&output.stdout), "880\n66\n");
@@ -2506,6 +2505,13 @@ fn test_v07_futamura_1st_2nd_3rd_projections_and_comptime_params_o0_to_o3_parity
         TargetOs::LinuxAarch64,
         TargetOs::LinuxRiscv64,
     ] {
+        if matches!(target, TargetOs::LinuxAarch64 | TargetOs::LinuxRiscv64) {
+            // These programs previously only checked ELF headers; partial backends
+            // silently substituted zero for unsupported operations. Require rejection.
+            let d = golda::compile_source_with_options(src,target,CpuFeatures::baseline(),golda::ast::OptTier::O3,None).err().expect("partial backend must reject unsupported program");
+            assert_eq!(d.code,"E0902");
+            continue;
+        }
         let art = golda::compile_source_with_options(
             src,
             target,
@@ -2936,6 +2942,13 @@ fn test_v08_monomorphized_generics_const_generics_and_hm_inference() {
         TargetOs::LinuxAarch64,
         TargetOs::LinuxRiscv64,
     ] {
+        if matches!(target, TargetOs::LinuxAarch64 | TargetOs::LinuxRiscv64) {
+            // These programs previously only checked ELF headers; partial backends
+            // silently substituted zero for unsupported operations. Require rejection.
+            let d = golda::compile_source_with_options(src,target,CpuFeatures::baseline(),golda::ast::OptTier::O3,None).err().expect("partial backend must reject unsupported program");
+            assert_eq!(d.code,"E0902");
+            continue;
+        }
         let art = golda::compile_source_with_options(
             src,
             target,
@@ -3405,6 +3418,13 @@ fn test_v09_inherent_and_generic_impl_methods_assoc_fns_and_disasm_scalarization
         TargetOs::LinuxAarch64,
         TargetOs::LinuxRiscv64,
     ] {
+        if matches!(target, TargetOs::LinuxAarch64 | TargetOs::LinuxRiscv64) {
+            // These programs previously only checked ELF headers; partial backends
+            // silently substituted zero for unsupported operations. Require rejection.
+            let d = golda::compile_source_with_options(src,target,CpuFeatures::baseline(),golda::ast::OptTier::O3,None).err().expect("partial backend must reject unsupported program");
+            assert_eq!(d.code,"E0902");
+            continue;
+        }
         let art = golda::compile_source_with_options(
             src,
             target,
@@ -4100,6 +4120,11 @@ fn test_v10_targets_and_optimization_tiers() {
     let src = include_str!("../examples/16_v10_super_comptime_and_selfhost_kit.gld");
     for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64, TargetOs::LinuxAarch64, TargetOs::LinuxRiscv64] {
         for tier in [OptTier::O0, OptTier::O1, OptTier::O2, OptTier::O3] {
+            if matches!(target, TargetOs::LinuxAarch64 | TargetOs::LinuxRiscv64) {
+                let d = golda::compile_source_with_options(src,target,CpuFeatures::baseline(),tier,None).err().expect("unsupported advanced program");
+                assert_eq!(d.code,"E0902");
+                continue;
+            }
             let art = golda::compile_source_with_options(src, target, CpuFeatures::baseline(), tier, None)
                 .unwrap_or_else(|d| panic!("{target:?}/{tier:?}: {} {}", d.code, d.title));
             assert!(!art.bytes.is_empty());
@@ -4253,7 +4278,8 @@ fn main() -> int {
     let (c,o) = compile_and_run_linux(src,"v10_mulhi");
     assert_eq!(c,0,"{o}");
     for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64, TargetOs::LinuxAarch64, TargetOs::LinuxRiscv64] {
-        let art = golda::compile_source_with_options(src,target,CpuFeatures::baseline(),OptTier::O0,None).unwrap();
+        let scalar_src = "pure fn signed_hi(a: int, b: int) -> int { return @mul_hi64(a,b) }\npure fn unsigned_hi(a: int,b: int) -> int { return @umul_hi64(a,b) }\nfn main() -> int { return signed_hi(-1,2) }";
+        let art = golda::compile_source_with_options(scalar_src,target,CpuFeatures::baseline(),OptTier::O0,None).unwrap();
         let (signed,unsigned) = match target {
             TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64 => (vec![0x49,0xf7,0xea],vec![0x49,0xf7,0xe2]),
             TargetOs::LinuxAarch64 => (0x9b407c20u32.to_le_bytes().to_vec(),0x9bc07c20u32.to_le_bytes().to_vec()),

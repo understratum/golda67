@@ -576,9 +576,8 @@ pub fn eval_contract_interval(
                 BinOp::Mul => li.mul(ri),
                 BinOp::Div | BinOp::SafeDiv => {
                     if let (Some(a), Some(b)) = (li.as_const(), ri.as_const()) {
-                        if b != 0 {
-                            return Interval::exact(a.wrapping_div(b));
-                        }
+                        if *op == BinOp::SafeDiv && (b == 0 || (a == i64::MIN && b == -1)) { return Interval::exact(0); }
+                        if let Some(q) = a.checked_div(b) { return Interval::exact(q); }
                     }
                     if li.lo >= 0 && ri.lo >= 1 {
                         Interval::range(li.lo / ri.hi, li.hi / ri.lo)

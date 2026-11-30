@@ -7,7 +7,7 @@ use std::fs;
 /// When `-native` (`CpuFeatures::detect_host()`) is passed, Golda queries the host CPU
 /// (via `/proc/cpuinfo` on Linux or environment/arch capabilities) and unlocks native
 /// AVX-512, AVX2, BMI1, BMI2, ABM (`popcnt`/`lzcnt`), and SSE4.2 (`crc32c`) machine instructions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CpuFeatures {
     pub profile_name: String,
     pub model_name: String,
