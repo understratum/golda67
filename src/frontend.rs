@@ -82,6 +82,27 @@ struct RefineFact {
     not_equal: Option<i128>,
 }
 
+#[derive(Debug, Clone)]
+enum UserAtFnDef {
+    /// Untyped hygienic template `@fn name(p1, p2) => expr` or `@fn name(p1) { ... }` (usable in expressions, statements, and type positions!)
+    Template {
+        params: Vec<String>,
+        body_src: String,
+        is_expr: bool,
+    },
+    /// Typed `@fn name(p1: T1, ...) -> Ret { ... }` or `comptime fn @name(...) -> Ret { ... }`
+    /// Evaluates body at compile time with parameter bindings when args are constant (mapping `@comptime_assert`/`@compile_error` to caller span!)
+    /// and falls back to a cached ordinary `SirFunc` when called on runtime values.
+    Typed {
+        params: Vec<(String, String, bool)>, // (name, type_src, is_comptime_kw)
+        ret_type_src: Option<String>,
+        tail_src: String, // `(p1: T1, ...) -> Ret { ... }` for lazy runtime instantiation
+        body_src: String, // `{ ... }` for direct comptime specialization
+        force_comptime: bool,
+        runtime_fn_cache: Option<String>,
+    },
+}
+
 pub struct SinglePassCompiler {
     lexer: Lexer,
     target: TargetOs,
@@ -92,6 +113,10 @@ pub struct SinglePassCompiler {
     enums: Vec<EnumDef>,
     consts: HashMap<String, ComptimeVal>,
     macros: HashMap<String, MacroDef>,
+    user_at_fns: HashMap<String, UserAtFnDef>,
+    user_at_depth: usize,
+    pending_derives: Vec<(String, Span)>,
+    deferred_type_derives: HashMap<String, Vec<(String, Span)>>,
     fn_sigs: HashMap<String, FnSig>,
     funcs: Vec<SirFunc>,
     strings: Vec<String>,
@@ -198,6 +223,10 @@ impl SinglePassCompiler {
             enums: Vec::new(),
             consts,
             macros: HashMap::new(),
+            user_at_fns: HashMap::new(),
+            user_at_depth: 0,
+            pending_derives: Vec::new(),
+            deferred_type_derives: HashMap::new(),
             fn_sigs: HashMap::new(),
             funcs: Vec::new(),
             strings: Vec::new(),
@@ -432,6 +461,15 @@ impl SinglePassCompiler {
     pub fn compile_unoptimized(mut self) -> Result<CompiledProgram, Diagnostic> {
         while self.lexer.peek()?.kind != TokenKind::Eof {
             self.parse_top_level()?;
+        }
+        if let Some((_, dspan)) = self.pending_derives.first().cloned() {
+            return Err(Diagnostic::error(
+                "E0802",
+                "`@derive(...)` at end of file has no target `struct` or `enum`",
+                dspan,
+                "missing target `struct` or `enum`",
+            )
+            .with_fix("place `@derive(...)` directly above a `struct` or `enum` declaration"));
         }
 
         if self.test_mode {
@@ -858,6 +896,21 @@ impl SinglePassCompiler {
 
     fn parse_top_level(&mut self) -> Result<(), Diagnostic> {
         let peek = self.lexer.peek()?.clone();
+        if !self.pending_derives.is_empty()
+            && !matches!(peek.kind, TokenKind::Struct | TokenKind::Enum | TokenKind::Semi)
+            && !matches!(&peek.kind, TokenKind::Intrinsic(s) if s == "derive")
+        {
+            let (_, dspan) = self.pending_derives[0];
+            return Err(Diagnostic::error(
+                "E0802",
+                "`@derive(...)` must immediately precede a `struct` or `enum` declaration",
+                dspan,
+                "expected `struct` or `enum` after `@derive`",
+            )
+            .with_fix(
+                "place `@derive(Eq, Ord, ...)` directly above `struct Name { ... }` or `enum Name { ... }`",
+            ));
+        }
         match peek.kind {
             TokenKind::Unsafe => {
                 self.lexer.next_token()?;
@@ -949,7 +1002,9 @@ impl SinglePassCompiler {
             TokenKind::Trait => self.parse_trait_def(),
             TokenKind::Impl => self.parse_impl_def(),
             TokenKind::Test => self.parse_test_block(),
-            TokenKind::Intrinsic(ref name) if name == "comptime_assert" => {
+            TokenKind::Intrinsic(ref name) if name == "fn" => self.parse_user_at_fn_top(),
+            TokenKind::Intrinsic(ref name) if name == "derive" => self.parse_top_derive_attr(),
+            TokenKind::Intrinsic(_) => {
                 let _ = self.parse_expr()?;
                 self.eat_optional_semi()
             }
@@ -964,7 +1019,7 @@ impl SinglePassCompiler {
                     Self::token_desc(&peek.kind)
                 ),
                 peek.span,
-                "expected `fn`, `pure fn`, `struct`, `enum`, `const`, `comptime`, `macro`, or `import`",
+                "expected `fn`, `@fn`, `pure fn`, `struct`, `enum`, `trait`, `impl`, `const`, `comptime`, `macro`, or `import`",
             )
             .with_fix("place executable statements inside `fn main() -> int { ... }`")),
         }
@@ -978,6 +1033,8 @@ impl SinglePassCompiler {
                 self.lexer.next_token()?;
                 self.parse_top_const(true)
             }
+            TokenKind::Intrinsic(ref name) if name == "fn" => self.parse_user_at_fn_top(),
+            TokenKind::Intrinsic(ref name) if name == "derive" => self.parse_top_derive_attr(),
             TokenKind::Intrinsic(_) => {
                 let _ = self.parse_expr()?;
                 self.eat_optional_semi()
@@ -988,6 +1045,10 @@ impl SinglePassCompiler {
 
     fn parse_comptime_fn_or_futamura_decl(&mut self) -> Result<(), Diagnostic> {
         let fn_tok = self.expect(&TokenKind::Fn, "`fn`")?;
+        if let TokenKind::Intrinsic(at_name) = self.lexer.peek()?.kind.clone() {
+            let at_tok = self.lexer.next_token()?;
+            return self.parse_user_at_fn_after_name(at_name, fn_tok.span.merge(at_tok.span), true);
+        }
         let (name, name_span) = self.expect_ident("function")?;
         if self.lexer.peek()?.kind != TokenKind::Eq {
             return self.parse_fn_def_after_name(true, false, fn_tok.span, name, name_span);
@@ -1664,6 +1725,9 @@ impl SinglePassCompiler {
             self.type_param_env = saved_t;
             self.const_param_env = saved_c;
             res?;
+            if let Some(ds) = self.deferred_type_derives.get(base_name).cloned() {
+                self.apply_derives_to_struct(&mangled, &[], &ds)?;
+            }
             return Ok(Type::Struct(mangled));
         }
 
@@ -1728,6 +1792,9 @@ impl SinglePassCompiler {
             self.type_param_env = saved_t;
             self.const_param_env = saved_c;
             res?;
+            if let Some(ds) = self.deferred_type_derives.get(base_name).cloned() {
+                self.apply_derives_to_enum(&mangled, &ds)?;
+            }
             if self.adts.contains_key(&mangled) {
                 return Ok(Type::Struct(mangled));
             } else {
@@ -1795,6 +1862,7 @@ impl SinglePassCompiler {
     }
 
     fn parse_struct_def(&mut self) -> Result<(), Diagnostic> {
+        let derives = std::mem::take(&mut self.pending_derives);
         let kw = self.lexer.next_token()?;
         let (name, name_span) = self.expect_ident("struct")?;
         let gparams = self.parse_opt_generic_params()?;
@@ -1803,15 +1871,22 @@ impl SinglePassCompiler {
             self.generic_structs.insert(
                 name.clone(),
                 crate::adt_generics::GenericStructTemplate {
-                    name,
-                    params: gparams,
+                    name: name.clone(),
+                    params: gparams.clone(),
                     body_src,
                     span: kw.span.merge(name_span).merge(bspan),
                 },
             );
+            if !derives.is_empty() {
+                self.apply_derives_to_struct(&name, &gparams, &derives)?;
+            }
             return Ok(());
         }
-        self.parse_concrete_struct_body(name, kw.span.merge(name_span))
+        self.parse_concrete_struct_body(name.clone(), kw.span.merge(name_span))?;
+        if !derives.is_empty() {
+            self.apply_derives_to_struct(&name, &[], &derives)?;
+        }
+        Ok(())
     }
 
     fn parse_concrete_enum_body(
@@ -1892,10 +1967,12 @@ impl SinglePassCompiler {
     }
 
     fn parse_enum_def(&mut self) -> Result<(), Diagnostic> {
+        let derives = std::mem::take(&mut self.pending_derives);
         let kw = self.lexer.next_token()?;
         let (name, name_span) = self.expect_ident("enum")?;
         let gparams = self.parse_opt_generic_params()?;
         if !gparams.is_empty() {
+            self.deferred_type_derives.insert(name.clone(), derives);
             let (body_src, bspan) = self.capture_braced_source_slice()?;
             self.generic_enums.insert(
                 name.clone(),
@@ -1910,11 +1987,15 @@ impl SinglePassCompiler {
         }
         let disp = name.clone();
         self.parse_concrete_enum_body(
-            name,
+            name.clone(),
             disp,
             crate::adt_generics::AdtKind::User,
             kw.span.merge(name_span),
-        )
+        )?;
+        if !derives.is_empty() {
+            self.apply_derives_to_enum(&name, &derives)?;
+        }
+        Ok(())
     }
 
     fn parse_test_block(&mut self) -> Result<(), Diagnostic> {
@@ -2351,6 +2432,7 @@ impl SinglePassCompiler {
                     mutable,
                 })
             }
+            TokenKind::Intrinsic(name) => self.parse_type_intrinsic(&name, tok.span),
             TokenKind::Ident(mut name) => {
                 // Support qualified `std.<Type>` and `std.<ns>.<Type>` paths in strict LL(1) `TypeQualTail`!
                 while self.lexer.peek()?.kind == TokenKind::Dot {
@@ -2664,6 +2746,26 @@ impl SinglePassCompiler {
                 self.expect(&TokenKind::RBracket, "`]`")?;
                 Ok(crate::adt_generics::TypePat::Array(Box::new(elem), len_pat))
             }
+            TokenKind::Intrinsic(name) => {
+                if gparams.is_empty() {
+                    Ok(crate::adt_generics::TypePat::Concrete(self.parse_type_intrinsic(&name, tok.span)?))
+                } else {
+                    self.expect(&TokenKind::LParen, "`(`")?;
+                    let mut depth = 1usize;
+                    let mut end = tok.span.end;
+                    while depth > 0 {
+                        let t = self.lexer.next_token()?;
+                        match t.kind {
+                            TokenKind::LParen => depth += 1,
+                            TokenKind::RParen => depth -= 1,
+                            TokenKind::Eof => return Err(Self::mega_error("E0805", "unterminated computed type", tok.span)),
+                            _ => {}
+                        }
+                        end = t.span.end;
+                    }
+                    Ok(crate::adt_generics::TypePat::Computed(self.lexer.source_slice(tok.span.start, end).to_string()))
+                }
+            }
             TokenKind::Ident(mut id) => {
                 while self.lexer.peek()?.kind == TokenKind::Dot {
                     self.lexer.next_token()?;
@@ -2796,6 +2898,13 @@ impl SinglePassCompiler {
     ) -> Result<Type, Diagnostic> {
         match pat {
             crate::adt_generics::TypePat::Concrete(t) => Ok(t.clone()),
+            crate::adt_generics::TypePat::Computed(src) => {
+                let saved = self.type_param_env.clone();
+                self.type_param_env.extend(type_env.clone());
+                let r = self.with_saved_fn_state(src, |this| this.parse_type());
+                self.type_param_env = saved;
+                r
+            }
             crate::adt_generics::TypePat::Param(n) => {
                 if let Some(t) = type_env.get(n) {
                     return Ok(t.clone());
@@ -3390,6 +3499,7 @@ impl SinglePassCompiler {
                     TypePat::Param(p.clone())
                 }
             }
+            TypePat::Computed(src) => TypePat::Computed(src.clone()),
             TypePat::Concrete(t) => match t {
                 Type::Struct(s) | Type::Enum(s) => TypePat::App {
                     base: s.clone(),
@@ -4976,6 +5086,20 @@ impl SinglePassCompiler {
     fn parse_stmt(&mut self, out: &mut Vec<SirStmt>) -> Result<(), Diagnostic> {
         let peek = self.lexer.peek()?.clone();
         match peek.kind {
+            TokenKind::Intrinsic(ref n) if n == "fn" => self.parse_user_at_fn_top(),
+            TokenKind::Intrinsic(ref n) if matches!(self.user_at_fns.get(n), Some(UserAtFnDef::Template { is_expr: false, .. })) => {
+                self.lexer.next_token()?;
+                let (src, _) = self.mega_template_expansion(n, peek.span)?;
+                self.with_user_at_expansion(peek.span, |this| this.splice_and_parse_stmts(&src, out))
+                    .map_err(|mut d| { d.span = peek.span; d })?;
+                self.eat_optional_semi()
+            }
+            TokenKind::Intrinsic(_) => {
+                let e = self.parse_expr()?;
+                out.append(&mut self.pending_stmts);
+                out.push(SirStmt::Expr(e.sir));
+                self.eat_optional_semi()
+            }
             TokenKind::Unsafe => {
                 self.lexer.next_token()?;
                 Err(Self::unsafe_forbidden_diag(peek.span))
@@ -5764,6 +5888,21 @@ impl SinglePassCompiler {
                 "expected `bool` condition",
             )
             .with_fix("write an explicit comparison such as `x != 0` or `x > 0`"));
+        }
+
+        // Specializing an @fn must not execute diagnostics in a discarded branch.
+        if self.in_comptime_eval {
+            if let Some(ComptimeVal::Bool(take_then)) = cond.comptime {
+                if take_then { out.extend(self.parse_block(true)?); }
+                else { self.skip_balanced_braces_or_if()?; }
+                if self.lexer.peek()?.kind == TokenKind::Else {
+                    self.lexer.next_token()?;
+                    if take_then { self.skip_balanced_braces_or_if()?; }
+                    else if self.lexer.peek()?.kind == TokenKind::If { self.parse_if_stmt(out)?; }
+                    else { out.extend(self.parse_block(true)?); }
+                }
+                return Ok(());
+            }
         }
 
         let snapshot = self.scopes.clone();
@@ -9502,6 +9641,9 @@ impl SinglePassCompiler {
     }
 
     fn parse_intrinsic(&mut self, name: &str, span: Span) -> Result<ExprOut, Diagnostic> {
+        if self.user_at_fns.contains_key(name) {
+            return self.invoke_user_at_fn_expr(name, span);
+        }
         self.expect(&TokenKind::LParen, "`(` after intrinsic")?;
         let out = match name {
             "target_os" => {
@@ -9920,19 +10062,19 @@ impl SinglePassCompiler {
                 )
             }
             "compiler_version" => {
-                let s = "0.7.0".to_string();
+                let s = "1.0.0".to_string();
                 let id = self.intern_string(s.clone());
                 ExprOut::simple(SirExpr::StrId(id), Type::Str, Some(ComptimeVal::Str(s)))
             }
             "version_major" => ExprOut::simple(
+                SirExpr::Int(1),
+                Type::Int(Interval::exact(1)),
+                Some(ComptimeVal::Int(1)),
+            ),
+            "version_minor" => ExprOut::simple(
                 SirExpr::Int(0),
                 Type::Int(Interval::exact(0)),
                 Some(ComptimeVal::Int(0)),
-            ),
-            "version_minor" => ExprOut::simple(
-                SirExpr::Int(7),
-                Type::Int(Interval::exact(7)),
-                Some(ComptimeVal::Int(7)),
             ),
             "version_patch" => ExprOut::simple(
                 SirExpr::Int(0),
@@ -11540,20 +11682,32 @@ impl SinglePassCompiler {
                 ExprOut::simple(SirExpr::Bool(b), Type::Bool, Some(ComptimeVal::Bool(b)))
             }
             _ => {
-                let cands: Vec<&str> = crate::std_catalog::ALL_COMPTIME_INTRINSICS
-                    .iter()
-                    .map(|(n, _)| *n)
-                    .collect();
-                let mut d = Diagnostic::error(
-                    "E0012",
-                    format!("unknown compile-time intrinsic `@{name}`"),
-                    span,
-                    "intrinsic not found",
-                );
-                if let Some(sug) = suggest_closest(name, cands) {
-                    d = d.with_fix(format!("did you mean `@{sug}`?"));
+                if let Some(v10_out) = self.parse_v10_mega_intrinsic(name, span)? {
+                    v10_out
+                } else {
+                    let user_names: Vec<String> = self.user_at_fns.keys().cloned().collect();
+                    let mut cands: Vec<&str> = crate::std_catalog::ALL_COMPTIME_INTRINSICS
+                        .iter()
+                        .map(|(n, _)| *n)
+                        .collect();
+                    for u in &user_names {
+                        cands.push(u.as_str());
+                    }
+                    let mut d = Diagnostic::error(
+                        "E0012",
+                        format!("unknown compile-time intrinsic `@{name}`"),
+                        span,
+                        "intrinsic not found",
+                    );
+                    if let Some(sug) = suggest_closest(name, cands) {
+                        d = d.with_fix(format!("did you mean `@{sug}`?"));
+                    } else {
+                        d = d.with_fix(format!(
+                            "declare a user `@fn {name}(...)` or run `golda std @intrinsics` to view all 180 built-ins"
+                        ));
+                    }
+                    return Err(d);
                 }
-                return Err(d);
             }
         };
         self.expect(&TokenKind::RParen, "`)`")?;
@@ -11574,6 +11728,20 @@ impl SinglePassCompiler {
             | TokenKind::TyOwnedBuf
             | TokenKind::TyDmaBuf
             | TokenKind::TyDmaInFlight => Ok(true),
+            TokenKind::Intrinsic(ref s)
+                if matches!(
+                    s.as_str(),
+                    "IntFitting"
+                        | "UnsignedInt"
+                        | "SignedInt"
+                        | "TypeOf"
+                        | "ElemType"
+                        | "FieldType"
+                        | "SelectType"
+                ) || matches!(self.user_at_fns.get(s), Some(UserAtFnDef::Template { is_expr: true, .. })) =>
+            {
+                Ok(true)
+            }
             TokenKind::LBracket => {
                 let cur = self.lexer.save_cursor();
                 let _ = self.lexer.next_token();
@@ -14574,3 +14742,7 @@ enum CtFlow {
     Continue,
     Return(ComptimeVal),
 }
+
+include!("frontend_v10.rs");
+
+include!("frontend_v10_intrinsics.rs");

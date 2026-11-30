@@ -5,6 +5,8 @@ pub mod ast;
 pub mod codegen_aarch64;
 pub mod codegen_riscv64;
 pub mod codegen_x86_64;
+mod comptime_binary;
+pub mod comptime_mega;
 pub mod cost_model;
 pub mod cpu;
 pub mod diag;
@@ -384,4 +386,3 @@ pub fn compile_tests_file_to_path(
 
     Ok(artifact)
 }
-
