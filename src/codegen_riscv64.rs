@@ -144,18 +144,15 @@ impl<'a> Riscv64Emitter<'a> {
                 self.emit32(Self::enc_i(lo, rd, 0b000, rd, 0b0011011));
             }
         } else {
-            // General 64-bit constant: materialize high 32, shift left 32, add low 32
-            let hi32 = val >> 32;
-            let lo32 = (val & 0xFFFF_FFFF) as u64;
-            self.emit_li(rd, hi32);
-            // `SLLI rd, rd, 32`
-            self.emit32(Self::enc_i(32, rd, 0b001, rd, 0b0010011));
-            if lo32 != 0 {
-                self.emit_li(5, lo32 as i64); // `t0 = x5`
-                // Wipe upper sign extension on `t0` if bit 31 was set: `SLLI t0, t0, 32 ; SRLI t0, t0, 32`
-                self.emit32(Self::enc_i(32, 5, 0b001, 5, 0b0010011));
-                self.emit32(Self::enc_i(32, 5, 0b101, 5, 0b0010011));
-                self.emit32(Self::enc_r(0, 5, rd, 0, rd, 0b0110011)); // `ADD rd, rd, t0`
+            // Peel a signed 12-bit digit. Unlike splitting into unsigned low32,
+            // this strictly shrinks the value (0xffff_ffff previously recursed
+            // forever), handles i64::MAX rounding, and needs no scratch register.
+            let lo = (val << 52) >> 52;
+            let hi = ((val as i128 - lo as i128) >> 12) as i64;
+            self.emit_li(rd, hi);
+            self.emit32(Self::enc_i(12, rd, 0b001, rd, 0b0010011));
+            if lo != 0 {
+                self.emit32(Self::enc_i(lo as i32, rd, 0b000, rd, 0b0010011));
             }
         }
     }
@@ -558,6 +555,22 @@ impl<'a> Riscv64Emitter<'a> {
                 self.emit_expr(&args[1]);
                 self.emit32(Self::enc_i(0, 10, 0, 11, 0b0010011)); // `MV a1, a0`
                 self.emit_pop_reg(10); // `a0 = ptr`
+            }
+            SirExpr::StdCall {
+                func: func @ (StdFn::MulHi64 | StdFn::UMulHi64),
+                args,
+            } => {
+                self.emit_expr(&args[0]);
+                self.emit_push_a0();
+                self.emit_expr(&args[1]);
+                self.emit32(Self::enc_i(0, 10, 0, 11, 0b0010011)); // `MV a1, a0`
+                self.emit_pop_reg(10); // `a0 = lhs`
+                let funct3 = if matches!(func, StdFn::UMulHi64) {
+                    0b011 // `MULHU`
+                } else {
+                    0b001 // `MULH`
+                };
+                self.emit32(Self::enc_r(0b0000001, 11, 10, funct3, 10, 0b0110011));
             }
             _ => self.emit_li(10, 0),
         }

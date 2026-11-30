@@ -64,7 +64,12 @@ pub fn golda_ll1_productions() -> Vec<Production> {
         rule("TopItem", vec![T("trait"), T("Ident"), N("TypeParamsOpt"), T("{"), N("TraitItemList"), T("}")]),
         rule("TopItem", vec![T("impl"), N("TypeParamsOpt"), N("ImplHeadType"), N("ImplForOpt"), T("{"), N("ImplItemList"), T("}")]),
         rule("TopItem", vec![T("test"), N("TestNameOpt"), N("Block")]),
-        rule("TopItem", vec![T("@intrinsic"), T("("), N("ArgListOpt"), T(")"), T("StmtEnd")]),
+        rule("TopItem", vec![T("@intrinsic"), N("TopIntrinsicTail")]),
+
+        rule("TopIntrinsicTail", vec![T("("), N("IntrinsicPayload"), T(")"), T("StmtEnd")]),
+        rule("TopIntrinsicTail", vec![T("Ident"), N("TypeParamsOpt"), T("("), N("ParamListOpt"), T(")"), N("UserAtFnRest")]),
+        rule("UserAtFnRest", vec![T("=>"), N("Expr"), T("StmtEnd")]),
+        rule("UserAtFnRest", vec![N("RetTypeOpt"), N("ContractList"), N("Block")]),
 
         rule("TraitItemList", vec![N("TraitItem"), N("TraitItemList")]),
         rule("TraitItemList", vec![]),
@@ -107,13 +112,16 @@ pub fn golda_ll1_productions() -> Vec<Production> {
         rule("RegDeclSep", vec![T("StmtEnd")]),
         rule("RegDeclSep", vec![]),
 
-        // Left-factored `comptime` at top-level (`comptime { ... }`, `comptime fn f(...) { ... }`, `comptime fn f = @futamura_1(...)`, `comptime c = @futamura_2(...)`)
+        // Left-factored `comptime` at top-level (`comptime { ... }`, `comptime fn f(...) { ... }`, `comptime fn @f(...) { ... }`, `comptime fn f = @futamura_1(...)`, `comptime c = @futamura_2(...)`)
         rule("TopComptimeTail", vec![T("{"), N("StmtList"), T("}")]),
-        rule("TopComptimeTail", vec![T("fn"), T("Ident"), N("TopComptimeFnTail")]),
+        rule("TopComptimeTail", vec![T("fn"), N("FnOrAtIdent"), N("TopComptimeFnTail")]),
         rule("TopComptimeTail", vec![T("const"), T("Ident"), N("OptTypeAnnot"), T("="), N("Expr"), T("StmtEnd")]),
         rule("TopComptimeTail", vec![T("Ident"), N("OptTypeAnnot"), T("="), N("Expr"), T("StmtEnd")]),
 
-        rule("TopComptimeFnTail", vec![T("("), N("ParamListOpt"), T(")"), N("RetTypeOpt"), N("ContractList"), N("Block")]),
+        rule("FnOrAtIdent", vec![T("Ident")]),
+        rule("FnOrAtIdent", vec![T("@intrinsic")]),
+
+        rule("TopComptimeFnTail", vec![N("TypeParamsOpt"), T("("), N("ParamListOpt"), T(")"), N("UserAtFnRest")]),
         rule("TopComptimeFnTail", vec![T("="), N("Expr"), T("StmtEnd")]),
 
         rule("ModulePath", vec![T("Ident"), N("ModulePathTail")]),
@@ -189,6 +197,7 @@ pub fn golda_ll1_productions() -> Vec<Production> {
         rule("Type", vec![T("f64x4")]),
         rule("Type", vec![T("["), N("Type"), T(";"), N("Expr"), T("]")]),
         rule("Type", vec![T("&"), N("SliceTypeRest")]),
+        rule("Type", vec![T("@intrinsic"), T("("), N("IntrinsicPayload"), T(")")]),
         rule("Type", vec![T("Ident"), N("TypeQualTail"), N("TypeArgsOpt")]),
         rule("TypeQualTail", vec![T("."), T("Ident"), N("TypeQualTail")]),
         rule("TypeQualTail", vec![]),
@@ -373,7 +382,10 @@ pub fn golda_ll1_productions() -> Vec<Production> {
         rule("CorePrimary", vec![T("["), N("ArrayLitBody"), T("]")]),
         rule("CorePrimary", vec![T("new"), T("Ident"), N("TypeArgsOpt"), T("{"), N("StructInitList"), T("}")]),
         rule("CorePrimary", vec![T("par_reduce"), T("("), N("Expr"), T(".."), N("Expr"), T(","), N("Expr"), T(","), N("ReduceOp"), T(","), T("Ident"), T("=>"), N("Expr"), T(")")]),
-        rule("CorePrimary", vec![T("@intrinsic"), T("("), N("IntrinsicPayload"), T(")")]),
+        // Left-factor calls and local @fn declarations by their next token.
+        rule("CorePrimary", vec![T("@intrinsic"), N("AtPrimaryTail")]),
+        rule("AtPrimaryTail", vec![T("("), N("IntrinsicPayload"), T(")")]),
+        rule("AtPrimaryTail", vec![T("Ident"), T("("), N("ParamListOpt"), T(")"), N("UserAtFnRest")]),
         rule("CorePrimary", vec![T("Ident"), N("IdentPrimaryTail")]),
 
         // Left-factored `Ident` continuation in Primary:

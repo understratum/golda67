@@ -1887,7 +1887,7 @@ fn test_v05_comptime_eval_and_intrinsics() {
     let (code, out) =
         compile_and_run_linux_with_cpu(src, "v05_comptime_intrinsics", CpuFeatures::native());
     assert_eq!(code, 0);
-    assert_eq!(out, "v0.7.0\n");
+    assert_eq!(out, "v1.0.0\n");
 }
 
 #[test]
@@ -3926,3 +3926,357 @@ fn test_v09_escape_safety_e0704_and_showcase_15_test_runner() {
 
 
 
+
+#[test]
+fn test_v10_all_five_pillars() {
+    let src = include_str!("../examples/16_v10_super_comptime_and_selfhost_kit.gld");
+    let (code, out) = compile_and_run_linux(src, "v10_pillars");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out, "Golda v1.0.0: kind=42, small=-7, capacity=128\ndouble=42, token bytes=16\n");
+}
+
+#[test]
+fn test_v10_diagnostics() {
+    for src in [
+        "@fn align_up(x) => x\nfn main() -> int { return 0 }",
+        "@fn UnsignedInt(x) => x\nfn main() -> int { return 0 }",
+    ] { expect_compile_err(src, "E0801"); }
+    for src in [
+        "@derive(NoSuchTrait)\nstruct S { x: int }\nfn main() -> int { return 0 }",
+        "@derive(Eq)\nfn main() -> int { return 0 }",
+        "@derive(Eq)",
+    ] { expect_compile_err(src, "E0802"); }
+    expect_compile_err("fn main() -> int { @println_fmt(\"bad {\")\nreturn 0 }", "E0803");
+    expect_compile_err("fn main() -> int { let x = @regex_match(\"[bad\", \"x\")\nreturn 0 }", "E0804");
+    for ty in ["@UnsignedInt(0)", "@SignedInt(65)", "@ElemType(int)", "@IntFitting(9, 2)", "@FieldType(int, \"x\")"] {
+        expect_compile_err(&format!("fn main() -> int {{ let x: {ty} = 0\n return 0 }}"), "E0805");
+    }
+    let src = "@fn checked(n: int) -> int { @comptime_assert(n > 0)\nreturn n }\nfn main() -> int { return @checked(-1) }";
+    let d = compile_source(src, TargetOs::LinuxX86_64).err().expect("must fail");
+    assert_eq!(d.span.start as usize, src.rfind("@checked").unwrap());
+    assert!(d.title.contains("assert"));
+}
+
+#[test]
+fn test_v10_types_templates_and_runtime() {
+    let src = r#"
+@fn Width(n) => @UnsignedInt(n)
+@fn twice(x: int) -> int { return @wrap_mul(x, 2) }
+@fn add_to(x, n) { x = @wrap_add(x, n) }
+struct S { x: u16, data: str }
+pure fn answer() -> int { return 42 }
+fn main() -> int {
+    let x: @Width(8) = 255
+    let a: @SelectType(true, u8, i64) = 7
+    let b: @ElemType([u16; 4]) = 1234
+    let c: @FieldType(S, "x") = 65535
+    let d: @TypeOf(x) = 1
+    let e: @SignedInt(7) = -64
+    let arr = [1, 2, 3]
+    let n: @TypeOf(@black_box(21)) = @black_box(21)
+    assert(@twice(n) == 42)
+    let mut acc = 2
+    @add_to(acc, 5)
+    assert(acc == 7)
+    let s = new S { x: c, data: "hello" }
+    assert(str_eq(@field_get(s, 1), "hello"))
+    assert(@field_get(s, 0) == 65535)
+    assert(x == 255 and a == 7 and b == 1234 and c == 65535 and d == 1 and e == -64)
+    return 0
+}
+"#;
+    let (c,o) = compile_and_run_linux(src, "v10_types");
+    assert_eq!(c,0,"{o}");
+}
+
+#[test]
+fn test_v10_selfhost_intrinsic_kit() {
+    let src = r#"
+fn identity(x: int) -> int { return @black_box(x) }
+fn main() -> int {
+    assert(@ascii_class(65) == 21)
+    assert(@char_code("🦀") == 129408)
+    assert(@utf8_seq_len(193) == 0)
+    assert(@comptime_split_count("a::b::", "::") == 3)
+    assert(str_eq(@comptime_split_at("a::b::", "::", 2), ""))
+    assert(@comptime_starts_with("golda", "go"))
+    assert(@comptime_ends_with("golda", "da"))
+    assert(@comptime_find("λgolda", "g") == 2)
+    assert(@bitset_clear(@bitset_set(0, 63), 63) == 0)
+    assert(@bitset_has(@bitset_set(0, -1), 63))
+    assert(@bitset_next(0) == -1)
+    assert(@align_down(127, 64) == 64)
+    assert(@align_up(65, 64) == 128)
+    assert(@is_power_of_two(64) and not @is_power_of_two(0))
+    assert(@mul_hi64(0x8000000000000000, 2) == -1)
+    assert(@umul_hi64(-1, -1) == -2)
+    assert(@magic_div_mul(7) != 0)
+    assert(@magic_div_shift(7) >= 0)
+    assert(not @magic_div_add(7))
+    assert(@zigzag_encode(-1) == 1)
+    assert(@zigzag_decode(-1) == 0x8000000000000000)
+    assert(@uleb128_len(-1) == 10 and @uleb128_len(0) == 1)
+    assert(@x86_rex(1, 1, 0, 1) == 77)
+    assert(@x86_modrm(3, 1, 2) == 202)
+    assert(@x86_sib(2, 1, 4) == 140)
+    assert(@x86_rel32(10, 20) == -10)
+    assert(@arm64_add_imm(1, 0, 1, 12) == 2432708640)
+    assert(@rv64_itype(5, 0, 0, 1, 19) == 5243027)
+    assert(@pack_u16_le(18, 52) == 13330)
+    assert(@pack_u32_le(1, 2, 3, 4) == 67305985)
+    assert(@pack_u64_le(1, 2) == 8589934593)
+    assert(@hash_combine(1, 2) != @hash_combine(2, 1))
+    let v = identity(65)
+    assert(@align_up(v, 64) == 128)
+    assert(@ascii_class(identity(65)) == 21)
+    assert(@mul_hi64(identity(-1), 2) == -1)
+    assert(@umul_hi64(identity(-1), identity(-1)) == -2)
+    assert(@uleb128_len(identity(-1)) == 10)
+    assert(@zigzag_decode(@zigzag_encode(identity(-65))) == -65)
+    assert(@pack_u32_le(identity(1), 2, 3, 4) == 67305985)
+    return 0
+}
+"#;
+    let (c,o) = compile_and_run_linux(src, "v10_kit");
+    assert_eq!(c,0,"{o}");
+}
+
+#[test]
+fn test_v10_derive_payloads_and_generics() {
+    let src = r#"
+@derive(Eq, Ord, Hash, Default, Debug, Binary)
+struct Pair { x: int, s: str }
+@derive(Eq, Hash, Default, Debug, Binary)
+enum Event { Empty, Number(int), Text(str) }
+@derive(Eq, Hash)
+struct Boxed[T] { value: T }
+fn main() -> int {
+    let a = new Pair { x: 1, s: "hi" }
+    let b = new Pair { x: 1, s: "hi" }
+    assert(a.eq(b))
+    assert(a.cmp(b) == 0)
+    assert(a.hash() == b.hash())
+    let n = Event::Number(7)
+    assert(n.eq(Event::Number(7)))
+    assert(not n.eq(Event::Number(8)))
+    assert(Event::Text("hi").eq(Event::Text("hi")))
+    assert(@variant_tag(n) == 1)
+    assert(@variant_arity(Event, "Text") == 1)
+    let bx = new Boxed[int] { value: 42 }
+    assert(bx.eq(bx))
+    return 0
+}
+"#;
+    let (c,o) = compile_and_run_linux(src, "v10_derives");
+    assert_eq!(c,0,"{o}");
+}
+
+#[test]
+fn test_v10_regex_and_perfect_hash_runtime() {
+    let src = r#"
+fn scan(p: str) -> int { return @perfect_hash(p, "a", "b", "fn", "return", "while") }
+fn rx(p: str) -> bool { return @regex_match("^(ab|a)+b$", p) }
+fn find(p: str) -> int { return @regex_find("[0-9]+", p) }
+fn main() -> int {
+    assert(scan("a") == 0 and scan("b") == 1 and scan("fn") == 2 and scan("return") == 3 and scan("while") == 4)
+    assert(scan("zzz") == -1)
+    assert(rx("aab"))
+    assert(rx("abab"))
+    assert(not rx("abac"))
+    assert(find("abc123z") == 3)
+    assert(@regex_match("^(ab|a)+b$", "abab"))
+    assert(@regex_find("[0-9]+", "abc123z") == 3)
+    return 0
+}
+"#;
+    let (c,o) = compile_and_run_linux(src, "v10_dsl");
+    assert_eq!(c,0,"{o}");
+}
+
+#[test]
+fn test_v10_targets_and_optimization_tiers() {
+    use golda::ast::OptTier;
+    use std::os::unix::fs::PermissionsExt;
+    let src = include_str!("../examples/16_v10_super_comptime_and_selfhost_kit.gld");
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64, TargetOs::LinuxAarch64, TargetOs::LinuxRiscv64] {
+        for tier in [OptTier::O0, OptTier::O1, OptTier::O2, OptTier::O3] {
+            let art = golda::compile_source_with_options(src, target, CpuFeatures::baseline(), tier, None)
+                .unwrap_or_else(|d| panic!("{target:?}/{tier:?}: {} {}", d.code, d.title));
+            assert!(!art.bytes.is_empty());
+            if target == TargetOs::LinuxX86_64 {
+                let path = format!("/tmp/golda_v10_matrix_{}_{tier:?}", std::process::id());
+                std::fs::write(&path, &art.bytes).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let out = exec_bin_retry_etxtbsy(&path);
+                std::fs::remove_file(&path).unwrap();
+                assert_eq!(out.status.code(), Some(0), "{tier:?}: {}", String::from_utf8_lossy(&out.stdout));
+            }
+        }
+    }
+}
+
+#[test]
+fn test_v10_binary_encoder_and_embedding() {
+    let src = r#"
+@derive(Binary)
+struct Record { flag: bool, code: u16, text: str }
+@derive(Binary)
+enum E { Empty, Number(int), Text(str) }
+fn main() -> int {
+    let r = new Record { flag: true, code: 0x1234, text: "hi" }
+    assert(@implements(Record, Binary))
+    assert(r.binary_len() == 13)
+    let mut buf: [u8; 32] = [0; 32]
+    assert(r.write_binary(&mut buf) == 13)
+    assert(buf[0] == 1 and buf[1] == 52 and buf[2] == 18)
+    assert(buf[3] == 2 and buf[11] == 104 and buf[12] == 105)
+    let mut small: [u8; 1] = [99]
+    assert(r.write_binary(&mut small) == -1)
+    assert(small[0] == 99)
+    let e = E::Number(0x1234)
+    assert(e.binary_len() == 16)
+    assert(e.write_binary(&mut buf) == 16)
+    assert(buf[0] == 1 and buf[8] == 52 and buf[9] == 18)
+    return 0
+}
+"#;
+    let (c,o) = compile_and_run_linux(src,"v10_binary");
+    assert_eq!(c,0,"{o}");
+    let p = format!("/tmp/golda_embed_{}.dat", std::process::id());
+    std::fs::write(&p,[0u8, 255, 65, 128]).unwrap();
+    let src = format!("fn main() -> int {{ let data = @embed_bytes(\"{p}\")\n assert(@array_len(data) == 4)\n assert(data[0] == 0 and data[1] == 255 and data[3] == 128)\n return 0 }}");
+    let (c,o) = compile_and_run_linux(&src,"v10_embed");
+    std::fs::remove_file(&p).unwrap();
+    assert_eq!(c,0,"{o}");
+}
+
+#[test]
+fn test_v10_lazy_diagnostics_computed_generic_types_and_recursion_guard() {
+    let src = r#"
+@fn checked(n: int) -> int {
+    if n < 0 { @compile_error("negative size") }
+    return n
+}
+fn width[const N: int](x: @UnsignedInt(N)) -> @UnsignedInt(N) { return x }
+fn main() -> int {
+    let v: u8 = 12
+    assert(width::[8](v) == 12)
+    assert(@checked(3) == 3)
+    return 0
+}
+"#;
+    let (c,o) = compile_and_run_linux(src,"v10_lazy");
+    assert_eq!(c,0,"{o}");
+    expect_compile_err("@fn recurse(x) => @recurse(x)\nfn main() -> int { return @recurse(1) }", "E0801");
+    let src = "@fn checked(n: int) -> int { if n < 0 { @compile_error(\"negative\") }\nreturn n }\nfn main() -> int { return @checked(-1) }";
+    let d = compile_source(src, TargetOs::LinuxX86_64).err().expect("must fail");
+    assert_eq!(d.span.start as usize, src.rfind("@checked").unwrap());
+    assert!(d.title.contains("negative"));
+}
+
+#[test]
+fn test_v10_ordered_payloads_and_nullable_regex() {
+    let src = r#"
+@derive(Eq, Ord, Default)
+enum Packet { Data(int, str), Empty }
+fn nullable(s: str) -> bool { return @regex_match("^(a?)+$", s) }
+fn ambiguous(s: str) -> bool { return @regex_match("^(a|aa)*b$", s) }
+fn main() -> int {
+    assert(Packet::Data(1, "z").cmp(Packet::Data(2, "a")) < 0)
+    assert(Packet::Data(1, "a").cmp(Packet::Data(1, "z")) < 0)
+    assert(Packet::default().eq(Packet::Data(0, "")))
+    assert(@regex_match("^(a?)+$", ""))
+    assert(nullable(""))
+    assert(nullable("aaaa"))
+    assert(not nullable("aaab"))
+    assert(ambiguous("aaaaaaaaaaaaaaaaaaaaab"))
+    assert(not ambiguous("aaaaaaaaaaaaaaaaaaaaac"))
+    return 0
+}
+"#;
+    let (c,o) = compile_and_run_linux(src, "v10_nullable");
+    assert_eq!(c,0,"{o}");
+}
+
+#[test]
+fn test_v10_generic_enum_derives() {
+    let src = r#"
+@derive(Eq, Ord, Hash, Default, Debug, Binary)
+enum Message[T] { Value(T), Empty }
+@derive(Binary)
+struct Wrapper[T] { data: T }
+fn main() -> int {
+    let a = Message::[int]::Value(1)
+    let b = Message::[int]::Value(2)
+    assert(not a.eq(b))
+    assert(a.cmp(b) < 0)
+    assert(a.hash() != b.hash())
+    assert(a.binary_len() == 16)
+    let w = new Wrapper[u16] { data: 42 }
+    assert(w.binary_len() == 2)
+    let mut buf: [u8; 16] = [0; 16]
+    assert(w.write_binary(&mut buf) == 2)
+    assert(buf[0] == 42)
+    return 0
+}
+"#;
+    let (c,o) = compile_and_run_linux(src,"v10_generic_enum");
+    assert_eq!(c,0,"{o}");
+}
+
+#[test]
+fn test_v10_mulhi_codegen_and_introspection() {
+    use golda::ast::OptTier;
+    let src = r#"
+struct S { x: int, y: int }
+pure fn signed_hi(a: int, b: int) -> int { return @mul_hi64(a, b) }
+pure fn unsigned_hi(a: int, b: int) -> int { return @umul_hi64(a, b) }
+fn allocates() -> int { let b = alloc_buf(8)
+free_buf(b)
+return 1 }
+fn transitively_allocates() -> int { return allocates() }
+fn branch(x: int) -> int { if x > 0 { return 1 }
+return 0 }
+fn aggregate(s: S) -> int { return s.x }
+fn main() -> int {
+    assert(@fn_arity(aggregate) == 1)
+    assert(not @is_zero_alloc(allocates))
+    assert(not @is_zero_alloc(transitively_allocates))
+    assert(not @is_leaf_fn(transitively_allocates))
+    assert(not @is_branchless(branch))
+    assert(@call_depth(transitively_allocates) >= 1)
+    assert(signed_hi(@black_box(-1), @black_box(2)) == -1)
+    assert(unsigned_hi(@black_box(-1), @black_box(-1)) == -2)
+    return 0
+}
+"#;
+    let (c,o) = compile_and_run_linux(src,"v10_mulhi");
+    assert_eq!(c,0,"{o}");
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64, TargetOs::LinuxAarch64, TargetOs::LinuxRiscv64] {
+        let art = golda::compile_source_with_options(src,target,CpuFeatures::baseline(),OptTier::O0,None).unwrap();
+        let (signed,unsigned) = match target {
+            TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64 => (vec![0x49,0xf7,0xea],vec![0x49,0xf7,0xe2]),
+            TargetOs::LinuxAarch64 => (0x9b407c20u32.to_le_bytes().to_vec(),0x9bc07c20u32.to_le_bytes().to_vec()),
+            TargetOs::LinuxRiscv64 => (0x02b51533u32.to_le_bytes().to_vec(),0x02b53533u32.to_le_bytes().to_vec()),
+        };
+        assert!(art.bytes.windows(signed.len()).any(|w| w == signed),"signed high multiply: {target:?}");
+        assert!(art.bytes.windows(unsigned.len()).any(|w| w == unsigned),"unsigned high multiply: {target:?}");
+    }
+}
+
+#[test]
+fn test_v10_reflection_preserves_slice_escape_safety() {
+    expect_compile_err(r#"
+struct View { data: &[int] }
+fn escapes() -> &[int] {
+    let data = [1, 2, 3]
+    let v = new View { data: &data }
+    return @field_get(v, "data")
+}
+fn main() -> int { return 0 }
+"#, "E0704");
+    expect_compile_err("fn main() -> int { let s = @fmt(\"{1 2}\")\nreturn 0 }", "E0803");
+    let mut names = std::collections::HashSet::new();
+    for (n,_) in golda::std_catalog::ALL_COMPTIME_INTRINSICS { assert!(names.insert(n)); }
+    assert_eq!(names.len(),180);
+}

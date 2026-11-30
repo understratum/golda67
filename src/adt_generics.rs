@@ -157,6 +157,8 @@ pub enum ArrayLenPat {
 pub enum TypePat {
     Param(String),
     Concrete(Type),
+    /// Deferred type-level @fn; evaluated after generic bindings are installed.
+    Computed(String),
     Array(Box<TypePat>, ArrayLenPat),
     Slice { elem: Box<TypePat>, mutable: bool },
     App { base: String, args: Vec<TypePat> },
@@ -200,7 +202,7 @@ pub fn unify_type_pat(
                     .or_insert(GenericArg::TypeArg(widened));
             }
         }
-        TypePat::Concrete(_) => {}
+        TypePat::Concrete(_) | TypePat::Computed(_) => {}
         TypePat::Array(elem_pat, len_pat) => {
             if let Type::Array(act_elem, act_len) = actual {
                 unify_type_pat(elem_pat, act_elem, param_kinds, inst_origins, inferred);

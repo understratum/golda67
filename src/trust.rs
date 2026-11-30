@@ -993,6 +993,16 @@ fn eval_expr(
                             .unwrap_or(0)
                     }
                 }
+                StdFn::MulHi64 => {
+                    let a = av.first().copied().unwrap_or(0) as i128;
+                    let b = av.get(1).copied().unwrap_or(0) as i128;
+                    ((a * b) >> 64) as i64
+                }
+                StdFn::UMulHi64 => {
+                    let a = (av.first().copied().unwrap_or(0) as u64) as u128;
+                    let b = (av.get(1).copied().unwrap_or(0) as u64) as u128;
+                    ((a * b) >> 64) as i64
+                }
                 StdFn::StrEqIgnoreCase => {
                     let s1 = resolve_interp_str(av.first().copied().unwrap_or(0), strings);
                     let s2 = resolve_interp_str(av.get(1).copied().unwrap_or(0), strings);

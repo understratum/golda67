@@ -183,6 +183,10 @@ pub enum StdFn {
         elem_size: u8,
     },
 
+    // v1.0 Hardware 128-bit High-Half Multiply (`imul rdx` / `mul rdx` / `SMULH` / `MULH`)
+    MulHi64,
+    UMulHi64,
+
     // v0.6 Zero-Unsafe Hardware MMIO Capabilities & Phase-Typed Linear DMA (`sfence` / `lfence`)
     DeviceClaim,
     DeviceRelease,
@@ -734,6 +738,12 @@ impl StdFn {
             StdFn::WrappingMul => Some(ComptimeVal::Int(i(0)?.wrapping_mul(i(1)?))),
             StdFn::SaturatingAdd => Some(ComptimeVal::Int(i(0)?.saturating_add(i(1)?))),
             StdFn::SaturatingSub => Some(ComptimeVal::Int(i(0)?.saturating_sub(i(1)?))),
+            StdFn::MulHi64 => Some(ComptimeVal::Int(
+                (((i(0)? as i128) * (i(1)? as i128)) >> 64) as i64,
+            )),
+            StdFn::UMulHi64 => Some(ComptimeVal::Int(
+                ((((i(0)? as u64) as u128) * ((i(1)? as u64) as u128)) >> 64) as i64,
+            )),
 
             // Bits
             StdFn::Popcnt => Some(ComptimeVal::Int((i(0)? as u64).count_ones() as i64)),

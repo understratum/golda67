@@ -169,6 +169,19 @@ impl CodegenX86_64 {
         out
     }
 
+    /// Returns the exact compiled `x86_64` byte count of `fn_name` inside `prog` (`@code_size_of`).
+    pub fn measure_function_code_size(
+        prog: &CompiledProgram,
+        cpu: &CpuFeatures,
+        fn_name: &str,
+    ) -> Option<usize> {
+        let (_cg, _entry, symbols) =
+            Self::compile_code_and_symbols(prog, TargetOs::LinuxX86_64, cpu);
+        symbols
+            .into_iter()
+            .find_map(|(n, _off, sz)| if n == fn_name { Some(sz) } else { None })
+    }
+
     fn compile_code_and_symbols(
         prog: &CompiledProgram,
         target: TargetOs,
@@ -812,7 +825,11 @@ impl CodegenX86_64 {
             .unwrap_or(callee_bytes)
             .max(max_xmm_off);
         let total_aligned = (max_off.max(callee_bytes) + 15) & !15;
-        let sub_bytes = if plan.uses_sysv_red_zone && self.used_callee_regs.is_empty() && self.xmm_save_rbp_off.is_empty() {
+        let sub_bytes = if plan.uses_sysv_red_zone
+            && self.used_callee_regs.is_empty()
+            && self.xmm_save_rbp_off.is_empty()
+            && Self::red_zone_scratch_safe(&func.body)
+        {
             0
         } else {
             total_aligned - callee_bytes
@@ -1797,6 +1814,30 @@ impl CodegenX86_64 {
     }
 
     /// True if `e` never touches `r10` or `r11` (safe to hold intermediate subexpressions in `r10`/`r11`!)
+    // A leaf may still PUSH scratch operands. With RSP == RBP those pushes
+    // overwrite red-zone locals. Only prove the register-only straight-line
+    // subset safe; all other leaves reserve their normal frame below locals.
+    fn red_zone_scratch_safe(body: &[SirStmt]) -> bool {
+        fn expr(e: &SirExpr, depth: usize) -> bool {
+            match e {
+                SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::FloatBits(_)
+                | SirExpr::StrId(_) | SirExpr::Var(_) | SirExpr::FieldLoad { .. } => true,
+                SirExpr::Unary { expr: e, .. } | SirExpr::Abs(e)
+                | SirExpr::Popcnt(e) | SirExpr::Tzcnt(e) | SirExpr::Lzcnt(e)
+                | SirExpr::Bswap(e) | SirExpr::Blsr(e) | SirExpr::Blsi(e) => expr(e, depth),
+                SirExpr::Binary { lhs, rhs, .. } if depth < 2 =>
+                    expr(lhs, depth + 1) && expr(rhs, depth + 1),
+                _ => false,
+            }
+        }
+        body.iter().all(|s| match s {
+            SirStmt::Let { init, .. } | SirStmt::Assign { val: init, .. }
+            | SirStmt::Expr(init) | SirStmt::Return(Some(init)) => expr(init, 0),
+            SirStmt::Return(None) => true,
+            _ => false,
+        })
+    }
+
     fn expr_preserves_r10_r11(e: &SirExpr) -> bool {
         match e {
             SirExpr::Int(_)
@@ -7212,6 +7253,34 @@ impl CodegenX86_64 {
                 self.emit_expr(&args[1], func, name_to_idx);
                 self.emit(&[0x48, 0x89, 0xC2]); // mov rdx, rax (len)
                 self.code.push(0x58); // pop rax (ptr)
+            }
+            StdFn::MulHi64 | StdFn::UMulHi64 => {
+                let is_unsigned = matches!(sfn, StdFn::UMulHi64);
+                if self.scratch_depth == 0 && Self::expr_preserves_r10_r11(&args[1]) {
+                    self.emit_expr(&args[0], func, name_to_idx);
+                    self.emit(&[0x49, 0x89, 0xC2]); // mov r10, rax
+                    self.scratch_depth = 1;
+                    self.emit_expr(&args[1], func, name_to_idx);
+                    self.scratch_depth = 0;
+                    if is_unsigned {
+                        self.emit(&[0x49, 0xF7, 0xE2]); // mul r10 (unsigned RDX:RAX = RAX * R10)
+                    } else {
+                        self.emit(&[0x49, 0xF7, 0xEA]); // imul r10 (signed RDX:RAX = RAX * R10)
+                    }
+                    self.emit(&[0x48, 0x89, 0xD0]); // mov rax, rdx
+                } else {
+                    self.emit_expr(&args[0], func, name_to_idx);
+                    self.code.push(0x50); // push lhs
+                    self.emit_expr(&args[1], func, name_to_idx);
+                    self.emit(&[0x48, 0x89, 0xC1]); // mov rcx, rax (rhs)
+                    self.code.push(0x58); // pop rax (lhs)
+                    if is_unsigned {
+                        self.emit(&[0x48, 0xF7, 0xE1]); // mul rcx
+                    } else {
+                        self.emit(&[0x48, 0xF7, 0xE9]); // imul rcx
+                    }
+                    self.emit(&[0x48, 0x89, 0xD0]); // mov rax, rdx
+                }
             }
             StdFn::StrTrim => {
                 self.emit_expr(&args[0], func, name_to_idx); // rax = ptr, rdx = len

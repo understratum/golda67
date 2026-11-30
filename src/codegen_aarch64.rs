@@ -781,6 +781,17 @@ impl<'a> Aarch64Emitter<'a> {
                     self.emit32(0xAA00_03E1); // `MOV X1, X0`
                     self.emit32(0xF841_07E0); // `LDR X0, [SP], #16`
                 }
+                StdFn::MulHi64 | StdFn::UMulHi64 => {
+                    self.emit_expr(&args[0]);
+                    self.emit32(0xF81F_0FE0); // `STR X0, [SP, #-16]!`
+                    self.emit_expr(&args[1]);
+                    self.emit32(0xF841_07E1); // `LDR X1, [SP], #16`
+                    if matches!(func, StdFn::UMulHi64) {
+                        self.emit32(0x9BC0_7C20); // `UMULH X0, X1, X0`
+                    } else {
+                        self.emit32(0x9B40_7C20); // `SMULH X0, X1, X0`
+                    }
+                }
                 _ => self.emit_mov64_imm(0, 0),
             },
             _ => self.emit_mov64_imm(0, 0),

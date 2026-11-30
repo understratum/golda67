@@ -1242,6 +1242,24 @@ fn rewrite_expr_gvn_mem(expr: &mut SirExpr, state: &SsaMemState, report: &mut Su
                     }
                 }
             }
+        } else if args.len() == 2 {
+            if let (SirExpr::Int(a), SirExpr::Int(b)) = (&args[0], &args[1]) {
+                match func {
+                    StdFn::MulHi64 => {
+                        *expr = SirExpr::Int((((*a as i128) * (*b as i128)) >> 64) as i64);
+                        report.ssa_gvn_eliminations += 1;
+                        return;
+                    }
+                    StdFn::UMulHi64 => {
+                        *expr = SirExpr::Int(
+                            ((((*a as u64) as u128) * ((*b as u64) as u128)) >> 64) as i64,
+                        );
+                        report.ssa_gvn_eliminations += 1;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 

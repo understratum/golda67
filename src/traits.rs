@@ -103,6 +103,9 @@ pub fn try_match_type_pat_strict(
     let canon_actual = canonicalize_receiver_type(actual);
     match pat {
         TypePat::Concrete(cty) => canonicalize_receiver_type(cty) == canon_actual,
+        // Computed type constructors are checked after explicit generic substitution;
+        // their inverse need not exist, so they do not drive inference.
+        TypePat::Computed(_) => false,
         TypePat::Param(pname) => {
             if impl_params
                 .iter()
@@ -458,6 +461,25 @@ pub fn build_prelude_traits() -> HashMap<String, TraitDef> {
             span: sp,
         },
     );
+
+    // Structural derives expose ordinary statically dispatched interfaces.
+    let method = |name: &str, has_self: bool, extra: Vec<(String, TypePat, bool)>, ret: Type| {
+        let mut ps = if has_self { vec![("self".into(), TypePat::Param("Self".into()), false)] } else { Vec::new() };
+        ps.extend(extra);
+        TraitMethodSpec { name: name.into(), has_self, fn_params: Vec::new(), param_pats: ps,
+            ret_pat: Some(TypePat::Concrete(ret)), default_fn_tail_src: None, is_pure_kw: false, span: sp }
+    };
+    out.insert("Debug".into(), TraitDef { name: "Debug".into(), params: Vec::new(), span: sp, methods: vec![
+        method("debug_name", true, vec![], Type::Str),
+        method("print_debug", true, vec![], Type::Void),
+    ] });
+    out.insert("Binary".into(), TraitDef { name: "Binary".into(), params: Vec::new(), span: sp, methods: vec![
+        method("wire_size", false, vec![], Type::int()),
+        method("wire_checksum", true, vec![], Type::int()),
+        method("binary_len", true, vec![], Type::int()),
+        method("write_binary", true, vec![("out".into(), TypePat::Slice {
+            elem: Box::new(TypePat::Concrete(Type::BitInt { signed: false, bits: 8 })), mutable: true }, false)], Type::int()),
+    ] });
 
     out
 }
