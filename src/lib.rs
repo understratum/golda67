@@ -31,6 +31,7 @@ pub mod stoke;
 pub mod supercompile;
 pub mod superopt;
 pub mod tiers;
+pub mod traits;
 pub mod trust;
 pub mod vectorizer;
 pub mod whole_prog;

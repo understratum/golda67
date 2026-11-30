@@ -23,7 +23,7 @@ use golda::{
 
 fn print_help() {
     println!(
-        "\x1b[1;36mGolda Compiler (`golda`) v0.8.0\x1b[0m — Strictly LL(1), Zero-Annotation Futamura Engine, Monomorphized Generics, Zero-Stack ADTs + `?`, `defer`/`errdefer`, Built-in `golda test`
+        "\x1b[1;36mGolda Compiler (`golda`) v0.9.0\x1b[0m — Strictly LL(1), Zero-Vtable Static Traits & `impl`, Zero-Copy `str`/`&[T]` ADTs, Zero-Annotation Futamura Engine, Bounded Generics, `defer`/`errdefer`, Built-in `golda test`
 Written in 100% Safe Rust (`#![forbid(unsafe_code)]`) | Native Linux ELF64 (x86_64 / AArch64 / RISC-V64) & Windows PE32+
 
 \x1b[1mUSAGE:\x1b[0m
@@ -358,7 +358,7 @@ fn main() {
         "version" | "--version" | "-V" => {
             let ll1 = verify_ll1_grammar();
             println!(
-                "golda 0.8.0 (strict LL(1) [{} prods, {} conflicts], Zero-Annotation Futamura Engine + Direct LIR CFG, Monomorphized Generics, Zero-Stack ADTs + `?`, `defer`/`errdefer`, Built-in `golda test`, {} `std` namespaces, {} `std` types, {} `@comptime` intrinsics, #![forbid(unsafe_code)], targets: linux-x86_64, windows-x86_64, linux-aarch64, linux-riscv64)",
+                "golda 0.9.0 (strict LL(1) [{} prods, {} conflicts], Zero-Vtable Static Traits & `impl`, Zero-Copy `str`/`&[T]` ADTs, Zero-Annotation Futamura Engine + Direct LIR CFG, Bounded Generics, `defer`/`errdefer`, Built-in `golda test`, {} `std` namespaces, {} `std` types, {} `@comptime` intrinsics, #![forbid(unsafe_code)], targets: linux-x86_64, windows-x86_64, linux-aarch64, linux-riscv64)",
                 ll1.productions,
                 ll1.conflicts.len(),
                 golda::std_catalog::ALL_STD_NAMESPACES.len(),
@@ -375,7 +375,7 @@ fn main() {
                 .trim();
             if query.is_empty() {
                 println!(
-                    "\x1b[1;36m=== Golda v0.8.0 Zero-Bloat Standard Library & `@comptime` Catalog ===\x1b[0m"
+                    "\x1b[1;36m=== Golda v0.9.0 Zero-Bloat Standard Library & `@comptime` Catalog ===\x1b[0m"
                 );
                 println!(
                     "  Namespaces          : {} (100% Zig `std` coverage + 17 Golda/Rust modules)",

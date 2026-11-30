@@ -3091,12 +3091,12 @@ fn test_v08_zero_stack_result_option_question_mark_and_exhaustiveness() {
         "E0602",
     );
 
-    //    - E0601: 2-qword `str` inside tagged-union ADT payload
+    //    - E0601: mutable `&mut [int]` slice inside tagged-union ADT payload (`str` and `&[T]` are allowed in v0.9!)
     expect_compile_err(
         r#"
         enum BadMsg {
             Empty,
-            Text(str),
+            MutBuf(&mut [int]),
         }
         fn main() -> int {
             return 0
@@ -3330,6 +3330,599 @@ fn test_v08_builtin_golda_test_runner_filtering_and_showcase_14() {
     let _ = std::fs::remove_file(&fail_bin);
     assert_ne!(fail_out.status.code(), Some(0));
 }
+
+#[test]
+fn test_v09_inherent_and_generic_impl_methods_assoc_fns_and_disasm_scalarization() {
+    let src = r#"
+        struct Vec2 {
+            x: int,
+            y: int,
+        }
+
+        impl Vec2 {
+            fn origin() -> Self {
+                return Vec2::{ x: 0, y: 0 }
+            }
+
+            fn new_xy(x: int, y: int) -> Self {
+                return Vec2::{ x: x, y: y }
+            }
+
+            fn add(self, other: Self) -> Self {
+                return Vec2::{ x: self.x + other.x, y: self.y + other.y }
+            }
+
+            fn dot(self, other: Self) -> int {
+                return self.x * other.x + self.y * other.y
+            }
+
+            fn norm_sq(self) -> int {
+                return self.dot(self)
+            }
+        }
+
+        struct Pair[A, B] {
+            first: A,
+            second: B,
+        }
+
+        impl[A, B] Pair[A, B] {
+            fn make(first: A, second: B) -> Pair[A, B] {
+                return Pair::[A, B]::{ first: first, second: second }
+            }
+
+            fn swap(self) -> Pair[B, A] {
+                return Pair::[B, A]::{ first: self.second, second: self.first }
+            }
+        }
+
+        impl[T] Pair[T, T] {
+            fn sum_if_same(self, scale: int) -> T {
+                if scale > 0 {
+                    return self.second
+                }
+                return self.first
+            }
+        }
+
+        fn main() -> int {
+            let o = Vec2::origin()
+            let a = Vec2::new_xy(3, 4).add(o)
+            let b = Vec2::new_xy(5, 12)
+            let d = a.dot(b)
+            let n = a.norm_sq()
+            let p = Pair::[int, str]::make(11, "golda").swap()
+            let same = Pair::[int, int]::make(10, 20).sum_if_same(1)
+            println(d + n + p.second + p.first.len() + same)
+            return 0
+        }
+    "#;
+
+    // Cross-target verification across all 4 targets
+    for target in [
+        TargetOs::LinuxX86_64,
+        TargetOs::WindowsX86_64,
+        TargetOs::LinuxAarch64,
+        TargetOs::LinuxRiscv64,
+    ] {
+        let art = golda::compile_source_with_options(
+            src,
+            target,
+            CpuFeatures::baseline(),
+            golda::ast::OptTier::O3,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("v0.9 impl cross-target {target:?} failed: {}", e.title));
+        assert!(!art.bytes.is_empty());
+    }
+
+    // `-O0`..`-O3` native execution parity (`63 + 25 + 11 + 5 + 20 = 124`)
+    for (idx, tier) in [
+        golda::ast::OptTier::O0,
+        golda::ast::OptTier::O1,
+        golda::ast::OptTier::O2,
+        golda::ast::OptTier::O3,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let art = golda::compile_source_with_options(
+            src,
+            TargetOs::LinuxX86_64,
+            CpuFeatures::native(),
+            tier,
+            None,
+        )
+        .expect("v0.9 impl tier compile");
+        let bin_path = format!("/tmp/golda_v09_impl_{}_{idx}", std::process::id());
+        std::fs::write(&bin_path, &art.bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&bin_path).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&bin_path, p).unwrap();
+        }
+        let out = exec_bin_retry_etxtbsy(&bin_path);
+        let _ = std::fs::remove_file(&bin_path);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "124\n");
+    }
+
+    // Repeated-parameter specialization check: `Pair[int, str]` must NOT match `impl[T] Pair[T, T]`!
+    expect_compile_err(
+        r#"
+        struct Pair[A, B] { first: A, second: B }
+        impl[T] Pair[T, T] {
+            fn pick(self) -> T { return self.first }
+        }
+        fn main() -> int {
+            let p = Pair::[int, str]::{ first: 1, second: "no" }
+            let _ = p.pick()
+            return 0
+        }
+        "#,
+        "E0012",
+    );
+
+    // Zero-overhead inlining + SROA scalarization audit on `SpanView`:
+    // Both `SpanView::make` (`Option[SpanView]`) and `SpanView::weighted` must inline completely
+    // into `compute_view` at `-O3`, leaving zero `__impl__` helper symbols in `.text`!
+    let disasm_src = r#"
+        struct SpanView { label: str, nums: &[int] }
+        impl SpanView {
+            fn make(label: str, nums: &[int]) -> Option[SpanView] {
+                if nums.is_empty() { return None }
+                return Some(SpanView::{ label: label.trim(), nums: nums.slice(1, nums.len()) })
+            }
+            fn weighted(self) -> int {
+                return self.label.len() * 100 + self.nums.len()
+            }
+        }
+        fn compute_view(s: str, data: &[int]) -> int {
+            let opt = SpanView::make(s, data)
+            return match opt {
+                Some(v) => v.weighted(),
+                None => -1,
+            }
+        }
+        fn main() -> int {
+            let arr = [10, 20, 30, 40]
+            return compute_view("  ok  ", &arr)
+        }
+    "#;
+    let tmp_gld = format!("/tmp/golda_v09_disasm_{}.gld", std::process::id());
+    std::fs::write(&tmp_gld, disasm_src).unwrap();
+    let disasm = golda::disassemble_file(
+        Path::new(&tmp_gld),
+        CpuFeatures::native(),
+        golda::ast::OptTier::O3,
+        None,
+    )
+    .expect("disassemble SpanView");
+    let _ = std::fs::remove_file(&tmp_gld);
+    assert!(
+        disasm.contains("compute_view") && !disasm.contains("__impl__"),
+        "expected `SpanView::make` and `SpanView::weighted` to inline and prune completely:\n{disasm}"
+    );
+}
+
+#[test]
+fn test_v09_zero_vtable_traits_default_methods_prelude_eq_ord_hash_default_and_bounds() {
+    let src = r#"
+        trait Score {
+            fn base_score(self) -> int
+
+            fn bonus_score(self) -> int {
+                return self.base_score() * 3 + 1
+            }
+        }
+
+        struct Item {
+            weight: int,
+            priority: int,
+        }
+
+        impl Default for Item {
+            fn default() -> Self {
+                return Item::{ weight: 1, priority: 2 }
+            }
+        }
+
+        impl Eq for Item {
+            fn eq(self, other: Self) -> bool {
+                return self.weight == other.weight and self.priority == other.priority
+            }
+        }
+
+        impl Ord for Item {
+            fn cmp(self, other: Self) -> int {
+                let a = self.weight * 10 + self.priority
+                let b = other.weight * 10 + other.priority
+                return a.cmp(b)
+            }
+        }
+
+        impl Hash for Item {
+            fn hash(self) -> int {
+                return self.weight.hash() ^ self.priority.hash()
+            }
+        }
+
+        impl Score for Item {
+            fn base_score(self) -> int {
+                return self.weight + self.priority
+            }
+        }
+
+        impl Score for int {
+            fn base_score(self) -> int {
+                return self
+            }
+
+            fn bonus_score(self) -> int {
+                return self * 10
+            }
+        }
+
+        fn max_or_default[T: Ord + Default](opt: Option[T], floor: T) -> T {
+            let v = match opt {
+                Some(x) => x,
+                None => T::default(),
+            }
+            if v.lt(floor) {
+                return floor
+            }
+            return v
+        }
+
+        fn sum_bonuses[A: Score, B: Score](a: A, b: B) -> int {
+            return a.bonus_score() + b.bonus_score()
+        }
+
+        fn main() -> int {
+            let it_def = max_or_default(Option::[Item]::None, Item::{ weight: 2, priority: 5 })
+            let it_some = max_or_default(Some(Item::{ weight: 4, priority: 1 }), Item::default())
+            let sb = sum_bonuses(it_def, 6)
+            let prim_checks = if int::default() == 0
+                and str::default().is_empty()
+                and not bool::default()
+                and "alpha".lt("beta")
+                and (10).ne(20)
+                and it_some.gt(it_def)
+                and it_def.hash() != 0
+            {
+                1000
+            } else {
+                0
+            }
+            println(sb + prim_checks)
+            return 0
+        }
+    "#;
+
+    // `it_def` = (2, 5) -> base=7 -> bonus = 22; `6.bonus_score()` = 60 -> `sb = 82` + `1000` = `1082`
+    for (idx, tier) in [
+        golda::ast::OptTier::O0,
+        golda::ast::OptTier::O1,
+        golda::ast::OptTier::O2,
+        golda::ast::OptTier::O3,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let art = golda::compile_source_with_options(
+            src,
+            TargetOs::LinuxX86_64,
+            CpuFeatures::native(),
+            tier,
+            None,
+        )
+        .expect("v0.9 traits tier compile");
+        let bin_path = format!("/tmp/golda_v09_traits_{}_{idx}", std::process::id());
+        std::fs::write(&bin_path, &art.bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&bin_path).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&bin_path, p).unwrap();
+        }
+        let out = exec_bin_retry_etxtbsy(&bin_path);
+        let _ = std::fs::remove_file(&bin_path);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "1082\n");
+    }
+
+    // Negative E0701: implementing an unknown trait
+    expect_compile_err(
+        r#"
+        struct Boxed { v: int }
+        impl NonExistentTrait for Boxed {
+        }
+        fn main() -> int { return 0 }
+        "#,
+        "E0701",
+    );
+
+    // Negative E0702: missing required method in `impl Trait for Type`
+    expect_compile_err(
+        r#"
+        trait Renderable {
+            fn render_code(self) -> int
+        }
+        struct Boxed { v: int }
+        impl Renderable for Boxed {
+        }
+        fn main() -> int { return 0 }
+        "#,
+        "E0702",
+    );
+
+    // Negative E0702: wrong method return type in `impl Trait for Type`
+    expect_compile_err(
+        r#"
+        trait Renderable {
+            fn render_code(self) -> int
+        }
+        struct Boxed { v: int }
+        impl Renderable for Boxed {
+            fn render_code(self) -> bool {
+                return true
+            }
+        }
+        fn main() -> int { return 0 }
+        "#,
+        "E0702",
+    );
+
+    // Negative E0703: calling `[T: Ord]` generic function with a struct that does NOT implement `Ord`
+    expect_compile_err(
+        r#"
+        struct Unordered { x: int }
+        fn pick_min[T: Ord](a: T, b: T) -> T {
+            if a.lt(b) { return a }
+            return b
+        }
+        fn main() -> int {
+            let u1 = Unordered::{ x: 1 }
+            let u2 = Unordered::{ x: 2 }
+            let _ = pick_min(u1, u2)
+            return 0
+        }
+        "#,
+        "E0703",
+    );
+}
+
+#[test]
+fn test_v09_zero_copy_str_and_slice_in_structs_option_result_and_adts() {
+    let src = r#"
+        struct KvPair {
+            k: str,
+            v: str,
+        }
+
+        enum FrameView {
+            Ping,
+            Header(KvPair),
+            Samples(&[int]),
+        }
+
+        fn parse_kv(raw: str) -> Result[KvPair, str] {
+            let s = raw.trim()
+            let eq = s.find("=")
+            if eq <= 0 {
+                return Err("bad_kv")
+            }
+            let k = s.slice(0, eq).trim()
+            let v = s.slice(eq + 1, s.len()).trim()
+            if not k.starts_with("cfg_") or not v.ends_with("ms") {
+                return Err("bad_affix")
+            }
+            return Ok(KvPair::{ k: k, v: v })
+        }
+
+        fn extract_timeout_ms(raw: str) -> Result[int, str] {
+            let kv = parse_kv(raw)?
+            let digits = kv.v.slice(0, kv.v.len() - 2)
+            return Ok(digits.parse_int())
+        }
+
+        fn eval_frame(f: FrameView) -> int {
+            return match f {
+                Ping => 7,
+                Header(kv) => kv.k.len() * 10 + kv.v.len(),
+                Samples(xs) => xs.slice(1, xs.len() - 1).sum(),
+            }
+        }
+
+        fn middle_window(xs: &[int]) -> Option[&[int]] {
+            if xs.len() < 3 {
+                return None
+            }
+            return Some(xs.slice(1, xs.len() - 1))
+        }
+
+        fn main() -> int {
+            let ok_ms = extract_timeout_ms("  cfg_timeout = 250ms  ").unwrap_or(-1)
+            let err_tag = match extract_timeout_ms("invalid_line") {
+                Ok(_) => "none",
+                Err(e) => e,
+            }
+            let opt_s1: Option[str] = Some("alpha_beta")
+            let opt_s2: Option[str] = None
+            let s_score = opt_s1.unwrap_or("x").len() + opt_s2.unwrap_or("fallback").len()
+
+            let nums = [100, 15, 25, 35, 200]
+            let empty_fb = [9, 9]
+            let win = middle_window(&nums).unwrap_or(&empty_fb)
+            let win_none = middle_window(&empty_fb).unwrap_or(&empty_fb)
+
+            let kv_ok = parse_kv("cfg_mode = 40ms").unwrap_or(KvPair::{ k: "", v: "" })
+            let f_sum = eval_frame(FrameView::Ping)
+                + eval_frame(FrameView::Header(kv_ok))
+                + eval_frame(FrameView::Samples(&nums))
+
+            println(ok_ms + err_tag.len() + s_score + win.sum() + win_none.sum() + f_sum)
+            return 0
+        }
+    "#;
+
+    // `ok_ms` = 250, `err_tag.len()` = 6, `s_score` = 10 + 8 = 18, `win.sum()` = 75,
+    // `win_none.sum()` = 18, `f_sum` = 7 + (8*10 + 4) + 75 = 166 -> total = `533`!
+    for (idx, tier) in [
+        golda::ast::OptTier::O0,
+        golda::ast::OptTier::O1,
+        golda::ast::OptTier::O2,
+        golda::ast::OptTier::O3,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let art = golda::compile_source_with_options(
+            src,
+            TargetOs::LinuxX86_64,
+            CpuFeatures::native(),
+            tier,
+            None,
+        )
+        .expect("v0.9 zero-copy ADTs tier compile");
+        let bin_path = format!("/tmp/golda_v09_zc_{}_{idx}", std::process::id());
+        std::fs::write(&bin_path, &art.bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&bin_path).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&bin_path, p).unwrap();
+        }
+        let out = exec_bin_retry_etxtbsy(&bin_path);
+        let _ = std::fs::remove_file(&bin_path);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "533\n");
+    }
+}
+
+#[test]
+fn test_v09_escape_safety_e0704_and_showcase_15_test_runner() {
+    // 1. Direct return of stack-local array slice (`&local`) -> E0704
+    expect_compile_err(
+        r#"
+        fn bad_direct() -> &[int] {
+            let local = [1, 2, 3, 4]
+            return &local
+        }
+        fn main() -> int { return 0 }
+        "#,
+        "E0704",
+    );
+
+    // 2. Returning stack-local slice wrapped inside `Option[&[int]]` (`Some(s.slice(...))`) -> E0704
+    expect_compile_err(
+        r#"
+        fn bad_opt() -> Option[&[int]] {
+            let local = [10, 20, 30]
+            let sub = (&local).slice(0, 2)
+            return Some(sub)
+        }
+        fn main() -> int { return 0 }
+        "#,
+        "E0704",
+    );
+
+    // 3. Transitive escape via helper function returning a struct containing `&[int]` -> E0704
+    expect_compile_err(
+        r#"
+        struct SliceBox { data: &[int] }
+        fn wrap_box(s: &[int]) -> SliceBox {
+            return SliceBox::{ data: s }
+        }
+        fn bad_transitive() -> SliceBox {
+            let local = [7, 8, 9]
+            let boxed = wrap_box(&local)
+            return boxed
+        }
+        fn main() -> int { return 0 }
+        "#,
+        "E0704",
+    );
+
+    // 4. Early-return `?` propagation of `Err(&local)` -> E0704
+    expect_compile_err(
+        r#"
+        fn make_err(s: &[int]) -> Result[int, &[int]] {
+            return Err(s)
+        }
+        fn bad_question() -> Result[int, &[int]] {
+            let local = [4, 5, 6]
+            let v = make_err(&local)?
+            return Ok(v)
+        }
+        fn main() -> int { return 0 }
+        "#,
+        "E0704",
+    );
+
+    // 5. Mutable slice `&mut [int]` inside a `struct` remains forbidden (`E0601`)
+    expect_compile_err(
+        r#"
+        struct BadMutHolder {
+            buf: &mut [int],
+        }
+        fn main() -> int { return 0 }
+        "#,
+        "E0601",
+    );
+
+    // 6. Flagship `examples/15_v09_traits_impls_and_zerocopy_adts.gld` across `-O0`..`-O3` + `golda test`!
+    let showcase_path = Path::new("examples/15_v09_traits_impls_and_zerocopy_adts.gld");
+    for (idx, (tier, cpu)) in [
+        (golda::ast::OptTier::O0, CpuFeatures::baseline()),
+        (golda::ast::OptTier::O1, CpuFeatures::baseline()),
+        (golda::ast::OptTier::O2, CpuFeatures::baseline()),
+        (golda::ast::OptTier::O3, CpuFeatures::native()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bin = format!("/tmp/golda_v09_ex15_{}_{idx}", std::process::id());
+        golda::compile_file_to_path_with_options(
+            showcase_path,
+            Path::new(&bin),
+            TargetOs::LinuxX86_64,
+            cpu,
+            tier,
+            None,
+        )
+        .expect("compile showcase 15");
+        let out = exec_bin_retry_etxtbsy(&bin);
+        let _ = std::fs::remove_file(&bin);
+        assert_eq!(out.status.code(), Some(0));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("ALL Golda v0.9.0 checks PASSED!"), "{stdout}");
+    }
+
+    let test_bin = format!("/tmp/golda_v09_ex15_tests_{}", std::process::id());
+    golda::compile_tests_file_to_path(
+        showcase_path,
+        Path::new(&test_bin),
+        TargetOs::LinuxX86_64,
+        CpuFeatures::native(),
+        golda::ast::OptTier::O3,
+        None,
+    )
+    .expect("compile showcase 15 test suite");
+    let out_tests = exec_bin_retry_etxtbsy(&test_bin);
+    let _ = std::fs::remove_file(&test_bin);
+    assert_eq!(out_tests.status.code(), Some(0));
+    let stdout_tests = String::from_utf8_lossy(&out_tests.stdout);
+    assert!(
+        stdout_tests.contains("running 4 tests") && stdout_tests.contains("4 passed; 0 failed"),
+        "{stdout_tests}"
+    );
+}
+
 
 
 

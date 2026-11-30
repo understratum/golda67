@@ -175,6 +175,14 @@ pub enum StdFn {
     StrEqIgnoreCase,
     StrHash64,
 
+    // v0.9 Zero-Copy Fat-Pointer Aggregate Scalarization (`(ptr, len)` <-> 2 scalar qwords) & Subslice
+    FatPtrRawPtr,
+    FatPtrRawLen,
+    FatPtrMake,
+    SliceSubslice {
+        elem_size: u8,
+    },
+
     // v0.6 Zero-Unsafe Hardware MMIO Capabilities & Phase-Typed Linear DMA (`sfence` / `lfence`)
     DeviceClaim,
     DeviceRelease,
@@ -514,6 +522,9 @@ impl StdFn {
                 Interval::full_i64()
             }
             StdFn::Isqrt => Interval::range(0, 3_037_000_499),
+            StdFn::FatPtrRawLen | StdFn::SliceLen | StdFn::StrLen => {
+                Interval::range(0, Interval::MAX_I64)
+            }
             StdFn::SinFixed | StdFn::CosFixed => Interval::range(-1_000_000, 1_000_000),
             StdFn::RandRange => {
                 if arg_ivs.len() == 3 && arg_ivs[1].lo <= arg_ivs[2].hi {
