@@ -241,7 +241,7 @@ def main():
                    root+'/map.bin': b'GLDMAP1\x00'})
     snap('snapshot_collision', case='collision',
          extra_files={root+'/bundle.bin': b'occupied'},
-         status='driver status -18 phase 4 completed 0 cleanup 0 diagnostic 0 wait -1')
+         status='driver status -17 phase 4 completed 0 cleanup 0 diagnostic 0 wait -1')
     snap('snapshot_missing_file',
          absent=[src+'/a.gld'],
          status='driver status -2 phase 3 completed 0 cleanup 0 diagnostic 0 wait -1')
@@ -264,7 +264,7 @@ def main():
     snap('snapshot_dir_removed',
          extra_files={root+'/bundle.bin': b'occupied'},
          faults={'remove': 1},
-         status='driver status -18 phase 4 completed 0 cleanup -2 diagnostic 0 wait -1')
+         status='driver status -17 phase 4 completed 0 cleanup -2 diagnostic 0 wait -1')
     snap('snapshot_capacity',
          faults={'alloc': {'skip': 1, 'count': 1}},
          status='driver status -12 phase 2 completed 0 cleanup 0 diagnostic 0 wait -1')
@@ -283,11 +283,11 @@ def main():
 
     def ready(name, child_files, status, exit_code, check=None, absent=None,
               case=None, child_exit=37, child_stdout=capture, child_stderr=b'',
-              ready_exe=None):
+              ready_exe=None, faults=None):
         return snap(name, case=case, extra_files=child_files, status=status,
                     exit_code=exit_code, check=check, absent=absent,
                     child_exit=child_exit, child_stdout=child_stdout,
-                    child_stderr=child_stderr,
+                    child_stderr=child_stderr, faults=faults,
                     args=run_args(root, root+'/src/entry.gld',
                                   ready_exe or root+'/child.exe',
                                   root+'/exec-stage', root+'/exec',
@@ -332,6 +332,7 @@ def main():
                  'tmp_bench/windows_driver/stdout.bin': b''})
     ready('run_ready_open_failure',
           child_files={root+'/child.exe': stub_a},
+          faults={'open': 1},
           status='driver status -2 phase 2 completed 0 cleanup 0 diagnostic 0 wait -1',
           exit_code=1,
           child_stdout=b'', child_stderr=b'')
@@ -345,14 +346,12 @@ def main():
                        root+'/exec-stage', root+'/exec',
                        'tmp_bench/windows_driver/stdout.bin',
                        'tmp_bench/windows_driver/stderr.bin'))
-    snap('usage_too_few', args=['snapshot'], exit_code=64,
-         status='driver status 64 phase 0 completed 0 cleanup 0 diagnostic 0 wait -1')
-    snap('usage_bad_mode', args=['snapshotx']+snap_args(root, root+'/bundle.bin'), exit_code=64,
-         status='driver status 64 phase 0 completed 0 cleanup 0 diagnostic 0 wait -1')
+    # Usage errors: the driver returns 64 before printing any status line.
+    snap('usage_too_few', args=['snapshot'], exit_code=64)
+    snap('usage_bad_mode', args=['snapshotx']+snap_args(root, root+'/bundle.bin'), exit_code=64)
     snap('usage_too_many',
          args=['snapshot', root, 'stage-x', root+'/bundle.bin', 'stage-m',
-               root+'/map.bin', 'extra'], exit_code=64,
-         status='driver status 64 phase 0 completed 0 cleanup 0 diagnostic 0 wait -1')
+               root+'/map.bin', 'extra'], exit_code=64)
     def encode(value):
         if isinstance(value, bytes):
             return __import__('base64').b64encode(value).decode()

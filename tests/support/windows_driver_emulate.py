@@ -382,7 +382,9 @@ def run(image, expected):
             if schedule('rename') or src not in files:
                 result = fail(2)
             elif dst in files:
-                result = fail(17)
+                # MoveFileExW without MOVEFILE_REPLACE_EXISTING fails with
+                # ERROR_FILE_EXISTS (80); the host mapping turns it into -17.
+                result = fail(80)
             elif not dir_ok(dst):
                 result = fail(2)
             else:
@@ -460,7 +462,8 @@ def run(image, expected):
     uc.emu_start(base+u32(opt+16), 0, count=100000000)
     assert exit_code == expected['exit'], (expected['name'], exit_code, expected['exit'], bytes(streams[stderr_handle]))
     err = bytes(streams[stderr_handle])
-    assert err.rstrip(b'\r\n').endswith(expected['status'].encode('ascii')), (expected['name'], err)
+    if expected.get('status'):
+        assert err.rstrip(b'\r\n').endswith(expected['status'].encode('ascii')), (expected['name'], err)
     if expected.get('stderr_path'):
         # The driver's own status line goes to fd 2 (captured in streams above);
         # the stderr file receives only the child's captured output.
