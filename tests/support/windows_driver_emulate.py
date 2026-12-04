@@ -5,6 +5,7 @@ filesystem + Win64 API shims: multi-file project read, allocate/grow/free,
 write executable, run child, collect status/stdout/stderr. Explicit failure
 schedule, strict UTF-8/UTF-16 oracles, GWM1 identity metadata, resource checks.
 """
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -524,10 +525,18 @@ def main():
         record = dict(expected, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
         record['stats'] = run(path.read_bytes(), expected); record['passed'] = True; records.append(record)
         print('PASS', expected['name'], record['stats'], flush=True)
+    def encode(value):
+        if isinstance(value, (bytes, bytearray)):
+            return base64.b64encode(bytes(value)).decode('ascii')
+        if isinstance(value, dict):
+            return {k: encode(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [encode(v) for v in value]
+        return value
     receipt = dict(schema='golda.windows-driver.emulation.v1', native_windows=False,
         coverage='x86 CPU + instrumented Win64 file/process/metadata shims over a virtual FS; NOT native Windows',
         images=len(records), passed=sum(1 for r in records if r['passed']),
-        sha256=hashlib.sha256(json.dumps(records, sort_keys=True).encode()).hexdigest())
+        sha256=hashlib.sha256(json.dumps(encode(records), sort_keys=True).encode()).hexdigest())
     out = directory/'emulation_receipt.json'
     out.write_text(json.dumps(receipt, indent=2, sort_keys=True)+'\n')
     print(json.dumps(receipt, sort_keys=True))
