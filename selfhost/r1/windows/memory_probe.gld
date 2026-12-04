@@ -1,0 +1,48 @@
+import "../../../runtime/host/try_owned_buffer.gld"
+
+// Native Windows acceptance input; also executed with instrumented API shims
+// under an x86 CPU emulator. Emulation is NOT native Windows acceptance.
+fn windows_memory_live(a:int,b:int,c:int,d:int,e:int,f:int,g:int,text:str,x:f64,y:f64) -> int {
+    let mut status: [int; 3] = [71, 99, 72]
+    let view: &mut [int] = &mut status
+    let first = owned_try_alloc(black_box(3), view.slice(1, 2))
+    assert(status[0] == 71 and status[1] == 0 and status[2] == 72)
+    buf_write(first, 0, 17)
+    buf_write(first, 2, -1)
+    let grown = owned_try_resize(first, black_box(2097152), view.slice(1, 2))
+    assert(status[1] == 0 and buf_len(grown) == 2097152)
+    assert(buf_read(grown, 0, -2) == 17 and buf_read(grown, 2, -2) == -1)
+    assert(buf_read(grown, 3, -2) == 0 and buf_read(grown, 2097151, -2) == 0)
+    let refused = owned_try_resize(grown, black_box(576460752303423488), view.slice(1, 2))
+    assert(status[1] == -12 and buf_len(refused) == 2097152)
+    assert(buf_read(refused, 0, -2) == 17 and buf_read(refused, 2, -2) == -1)
+    let invalid = owned_try_resize(refused, black_box(-1), view.slice(1, 2))
+    assert(status[1] == -22 and buf_len(invalid) == 2097152)
+    let overflow = owned_try_resize(invalid, black_box(1152921504606846976), view.slice(1, 2))
+    assert(status[1] == -75 and buf_len(overflow) == 2097152)
+    let small = owned_try_resize(overflow, black_box(1), view.slice(1, 2))
+    assert(status[1] == 0 and buf_len(small) == 1 and buf_read(small, 0, -2) == 17)
+    free_buf(small)
+    for round in 0..16 {
+        let live = alloc_buf(black_box(2097152))
+        assert(buf_read(live, 0, -1) == 0 and buf_read(live, 2097151, -1) == 0)
+        buf_write(live, 2097151, 97)
+        let other = alloc_buf(black_box(2097152))
+        assert(buf_read(other, 2097151, -1) == 0)
+        buf_write(other, 2097151, round)
+        assert(buf_read(live, 2097151, -1) == 97)
+        free_buf(other)
+        free_buf(live)
+    }
+    let empty = empty_buf()
+    assert(buf_len(empty) == 0 and buf_read(empty, 0, 71) == 71)
+    free_buf(empty)
+    assert(text == "live across Win64 API boundary")
+    assert(x == 1.25 and y == -2.5 and x * y == -3.125)
+    return a+b+c+d+e+f+g
+}
+fn main() -> int {
+    assert(windows_memory_live(black_box(1),black_box(2),black_box(4),black_box(8),black_box(16),black_box(32),black_box(64),black_box("live across Win64 API boundary"),black_box(1.25),black_box(-2.5)) == 127)
+    println("windows memory probe ok")
+    return 0
+}

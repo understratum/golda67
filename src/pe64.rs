@@ -11,6 +11,27 @@ pub enum WinImport {
     QueryPerformanceCounter = 4,
     CreateFileA = 5,
     CloseHandle = 6,
+    VirtualAlloc = 7,
+    VirtualFree = 8,
+    GetLastError = 9,
+    MultiByteToWideChar = 10,
+    CreateFileW = 11,
+    GetCommandLineW = 12,
+    GetEnvironmentStringsW = 13,
+    FreeEnvironmentStringsW = 14,
+    WideCharToMultiByte = 15,
+    GetFileType = 16,
+    GetFileInformationByHandle = 17,
+    SetFilePointerEx = 18,
+    SetFileInformationByHandle = 19,
+    CreateDirectoryW = 20,
+    DeleteFileW = 21,
+    RemoveDirectoryW = 22,
+    MoveFileExW = 23,
+    GetFileInformationByHandleEx = 24,
+    WaitForSingleObject = 25,
+    GetExitCodeProcess = 26,
+    CreateProcessW = 27,
 }
 
 pub struct PeLayout {
@@ -26,7 +47,13 @@ const fn align_up(v: usize, align: usize) -> usize {
     (v + align - 1) & !(align - 1)
 }
 
-const IMPORT_BLOCK_SIZE: usize = 0x200; // First 512 bytes of `.rdata` hold IAT + IDT + ILT + Hint/Names
+const IMPORT_COUNT: usize = 28;
+const IAT_SIZE: usize = (IMPORT_COUNT + 1) * 8;
+const IDT_OFFSET: usize = IAT_SIZE;
+const ILT_OFFSET: usize = align_up(IDT_OFFSET + 40, 8);
+const DLL_OFFSET: usize = ILT_OFFSET + IAT_SIZE;
+const HINT_OFFSET: usize = align_up(DLL_OFFSET + b"KERNEL32.dll\0".len(), 2);
+const IMPORT_BLOCK_SIZE: usize = 0x800; // Import tables and names, disjoint from payload.
 
 impl PeLayout {
     pub fn iat_entry_rva(&self, imp: WinImport) -> u32 {
@@ -53,7 +80,7 @@ pub fn compute_pe_layout(code_len: usize, rodata_len: usize) -> PeLayout {
 
 fn build_import_block(rdata_rva: u32) -> [u8; IMPORT_BLOCK_SIZE] {
     let mut buf = [0u8; IMPORT_BLOCK_SIZE];
-    let names: [&[u8]; 7] = [
+    let names: [&[u8]; IMPORT_COUNT] = [
         b"GetStdHandle\0",
         b"WriteFile\0",
         b"ReadFile\0",
@@ -61,25 +88,42 @@ fn build_import_block(rdata_rva: u32) -> [u8; IMPORT_BLOCK_SIZE] {
         b"QueryPerformanceCounter\0",
         b"CreateFileA\0",
         b"CloseHandle\0",
+        b"VirtualAlloc\0",
+        b"VirtualFree\0",
+        b"GetLastError\0",
+        b"MultiByteToWideChar\0",
+        b"CreateFileW\0",
+        b"GetCommandLineW\0",
+        b"GetEnvironmentStringsW\0",
+        b"FreeEnvironmentStringsW\0",
+        b"WideCharToMultiByte\0",
+        b"GetFileType\0",
+        b"GetFileInformationByHandle\0",
+        b"SetFilePointerEx\0",
+        b"SetFileInformationByHandle\0",
+        b"CreateDirectoryW\0",
+        b"DeleteFileW\0",
+        b"RemoveDirectoryW\0",
+        b"MoveFileExW\0",
+        b"GetFileInformationByHandleEx\0",
+        b"WaitForSingleObject\0",
+        b"GetExitCodeProcess\0",
+        b"CreateProcessW\0",
     ];
 
-    // Layout inside `buf` (relative to `rdata_rva`):
-    // 0x000..0x040: IAT (7 * 8 + 8 null = 64 bytes)
-    // 0x040..0x068: Import Directory Table (2 * 20 = 40 bytes: KERNEL32 + null)
-    // 0x068..0x0A8: ILT / OriginalFirstThunk (7 * 8 + 8 null = 64 bytes)
-    // 0x0A8..0x0B8: "KERNEL32.dll\0"
-    // 0x0C0..0x1FF: Hint/Name entries (2-byte hint = 0 + ASCIIZ name, 2-byte aligned)
-
-    let dll_name_off = 0x0A8usize;
+    // IAT/IDT/ILT/name positions derive from the import count. Appending an
+    // import cannot silently overlap the descriptor or string payload.
+    let dll_name_off = DLL_OFFSET;
     let dll_bytes = b"KERNEL32.dll\0";
     buf[dll_name_off..dll_name_off + dll_bytes.len()].copy_from_slice(dll_bytes);
 
-    let mut hn_off = 0x0C0usize;
-    let mut hn_rvas = [0u64; 7];
+    let mut hn_off = HINT_OFFSET;
+    let mut hn_rvas = [0u64; IMPORT_COUNT];
     for (i, name) in names.iter().enumerate() {
         if hn_off & 1 == 1 {
             hn_off += 1;
         }
+        assert!(hn_off + 2 + name.len() <= IMPORT_BLOCK_SIZE, "PE import name extent");
         hn_rvas[i] = (rdata_rva + hn_off as u32) as u64;
         buf[hn_off..hn_off + 2].copy_from_slice(&0u16.to_le_bytes()); // Hint = 0
         hn_off += 2;
@@ -87,17 +131,17 @@ fn build_import_block(rdata_rva: u32) -> [u8; IMPORT_BLOCK_SIZE] {
         hn_off += name.len();
     }
 
-    // Populate IAT (0x000) and ILT (0x068)
+    // Populate IAT and ILT; trailing null entries stay zero.
     for (i, &rva) in hn_rvas.iter().enumerate() {
         let iat_pos = i * 8;
-        let ilt_pos = 0x068 + i * 8;
+        let ilt_pos = ILT_OFFSET + i * 8;
         buf[iat_pos..iat_pos + 8].copy_from_slice(&rva.to_le_bytes());
         buf[ilt_pos..ilt_pos + 8].copy_from_slice(&rva.to_le_bytes());
     }
 
-    // Populate Import Descriptor 0 at 0x040 (20 bytes)
-    let idt = 0x040usize;
-    let ilt_rva = rdata_rva + 0x068;
+    // Populate Import Descriptor 0 (20 bytes), followed by a zero descriptor.
+    let idt = IDT_OFFSET;
+    let ilt_rva = rdata_rva + ILT_OFFSET as u32;
     let dll_rva = rdata_rva + dll_name_off as u32;
     let iat_rva = rdata_rva;
     buf[idt..idt + 4].copy_from_slice(&ilt_rva.to_le_bytes()); // OriginalFirstThunk
@@ -181,12 +225,12 @@ pub fn emit_pe64(
 
     let dd = opt + 112;
     // Data Directory [1]: Import Table (offset +8)
-    let idt_rva = layout.rdata_rva + 0x040;
+    let idt_rva = layout.rdata_rva + IDT_OFFSET as u32;
     out[dd + 8..dd + 12].copy_from_slice(&idt_rva.to_le_bytes());
     out[dd + 12..dd + 16].copy_from_slice(&40u32.to_le_bytes());
     // Data Directory [12]: IAT (offset +96)
     out[dd + 96..dd + 100].copy_from_slice(&layout.rdata_rva.to_le_bytes());
-    out[dd + 100..dd + 104].copy_from_slice(&64u32.to_le_bytes());
+    out[dd + 100..dd + 104].copy_from_slice(&(IAT_SIZE as u32).to_le_bytes());
 
     // ==================== 4. SECTION HEADERS (0x188..0x200) ====================
     let sh0 = 0x188usize;

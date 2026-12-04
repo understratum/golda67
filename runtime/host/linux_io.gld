@@ -1,0 +1,51 @@
+// R1 checked byte-I/O layer. Native Linux x86-64 only at this increment.
+// Raw fd integers are OS handles, NOT linear Golda owners. Keep close explicit.
+// Err payload is negative Linux errno. Environment is not exposed by this API.
+fn host_open_input(path: str) -> Result[int, int] {
+    let fd = host_open(path, 0)
+    if fd < 0 { return Err(fd) }
+    return Ok(fd)
+}
+fn host_open_output(path: str) -> Result[int, int] {
+    let fd = host_open(path, 1)
+    if fd < 0 { return Err(fd) }
+    return Ok(fd)
+}
+fn host_next_byte(fd: int) -> Result[Option[u8], int] {
+    let status = host_read_byte(fd)
+    if status < 0 { return Err(status) }
+    if status == 256 { return Ok(None) }
+    return Ok(Some(u8(status)))
+}
+fn host_put_byte(fd: int, value: u8) -> Result[int, int] {
+    let status = host_write_byte(fd, value)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+fn host_close_checked(fd: int) -> Result[int, int] {
+    let status = host_close(fd)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+
+test "R1 negative descriptors remain explicit errors" {
+    let closed = host_close_checked(-1)
+    assert(closed.is_err())
+    let read = host_next_byte(-1)
+    assert(read.is_err())
+    let written = host_put_byte(-1, u8(65))
+    assert(written.is_err())
+}
+test "R1 EOF is Option None, not byte zero or an error" {
+    let fd = host_open_input("/dev/null").unwrap_or(-1)
+    assert(fd >= 0)
+    let read = host_next_byte(fd)
+    assert(read.is_ok())
+    assert(read.unwrap_or(Option::[u8]::None).is_none())
+    assert(host_close_checked(fd).is_ok())
+}
+test "R1 stdout stderr handles are not truncated from wide integers" {
+    assert(host_close(4294967296) == -9)
+    assert(host_write_byte(4294967297, 65) == -9)
+    assert(host_write_byte(1, 256) == -22)
+}

@@ -46,11 +46,57 @@ resource-limit аудитом frontend/codegen. Исчерпание лимит�
 - **E0904** — оптимизация изменила результат поддерживаемого исполнения
   независимого скалярного oracle.
 
-Verifier — не полная типизация SIR, не dominance/definite-initialization анализ
-и не доказательство borrow/lifetime. Bool и int допускаются в одном ABI-классе:
-существующее aggregate/SRET lowering хранит bool payload в integer word buffers.
-Неизвестные классы aggregate/intrinsic не объявляются проверенными. Внутренние
-подпроходы одной крупной фазы пока не имеют отдельных checkpoints.
+Текущее расширение P4 добавляет checked type/layout metadata, logical nominal/
+aggregate compatibility, operand/result-схемы всех 151 intrinsic, **строгое**
+различение Bool/Int, invariant typed array/slice element storage encoding
+(не только scalar register class), checked integer load/sum descriptors и subslice
+stride, definite initialization local storage по CFG fixed point
+и консервативный interprocedural frame-escape анализ. Direct packed arrays
+(`i/u1..32`, `f32`) имеют byte-level initialization facts: static writes не
+инициализируют соседний элемент того же qword; dynamic writes не создают фактов.
+Logical whole-array reads не требуют frame padding. Raw/indirect views и
+heap byte validity остаются вне этого локального доказательства. SRET bool/FP words теперь
+пакуются/распаковываются явно; x86 call word arity берётся из callee signature.
+SliceFromArray проверяет literal extent/address shape; x86 ArrayRepeat view
+возвращает адрес реального storage. Это не provenance certificate raw pointers.
+
+Это всё ещё **не полный** borrow/lifetime, byte-memory initialization,
+refinement или ABI-equivalence proof. В erased fat-pointer carriers остаются
+логические пробелы. Добавлен flow-sensitive local lifetime subset: direct owner
+move/free/DMA contracts, may-live leak checks и инвалидирование borrowed aliases
+после free/move/rebinding, включая payload loans в indirect memory.
+SIMD operand shape проверяется отдельным `sir_simd` gate: qword lanes, matching
+source/destination types, arity и array capacity. Static prefix writes устанавливают
+только записанные initialization words; dynamic writes — ни одного. Word-level
+origins сохраняются через vector copy. Reserved dot reductions отклоняются target
+gate с E0902, а не опускаются как no-op.
+Bounded x86 FP contract описан в [FP_MACHINE_CONTRACT.md](FP_MACHINE_CONTRACT.md):
+strict ops не fuse только из-за CPU capability; exact Fma/FmaF64 без hardware FMA
+отклоняются с E0902 (software lowering отсутствует). ScaleBiasF64 сохраняет два
+округления в chunks/tails. MXCSR 0x1F80 сохраняет subnormals; nested FP spills
+защищают live XMM temporaries. Это не общий FP/ABI equivalence proof.
+Object-level cells объединяют aliases при buffer/slice/DMA/atomic/vector accesses,
+copy/fill; calls/return/tail учитывают reachable payloads. `sir_effects` выводит
+transitive read-only summaries по bodies и call graph, включая recursive SCC;
+`is_pure` не используется как доказательство отсутствия записей. Read-only call
+не делает вымышленный memory writeback, но сохраняет invalid-read checks и
+conservative result loans. Для ограниченных straight-line leaf helpers дополнительно
+выводятся bounded snapshot plans для parameter/local values, memory loads/stores
+и acyclic callee composition. Updates последовательны и учитывают aliases;
+загрузки сохраняют snapshots до последующих stores. Result-only If/Switch имеют
+joins; conditional memory/loops/CFG/recursive loan plans ещё не поддержаны. Остальные
+callees сохраняют прежний fallback. Unknown/writer callees используют weak effects.
+Summaries пересчитываются для каждой verification revision. General guarded-memory/CFG/recursive/
+field-sensitive contracts и precise byte validity/init proof отсутствуют.
+Unknown indirect places и unclassified loan-bearing memory operations отклоняются.
+Это не pointer validity/bounds или byte initialization proof; linear resource
+aggregates пока отклоняются. Внутренние подпроходы одной крупной фазы пока не имеют отдельных checkpoints. Точные
+границы и лимиты: [P4_VERIFICATION_STATUS.md](P4_VERIFICATION_STATUS.md).
+Последовательный lifetime graph имеет checked one-pass path; CFG joins/loops
+по-прежнему требуют fixed point. Builder/replay scratch и effects call graph
+переиспользуются только в пределах того же verification input/run. Это устраняет
+повторную работу, не отключает guards и не кеширует факты между revisions.
+Измеренный paired verifier speedup не означает ускорение всей компиляции.
 
 ### 2. Явное консервативное подмножество ARM64/RV64
 
@@ -124,7 +170,7 @@ introspection code-size не обещает размер диагностиче�
 bool, locals, calls, `if`, `while`, return, wrapping add/sub/mul, masked shifts,
 signed compare, short-circuit, total division. Неподдерживаемые memory/I/O/float/
 intrinsic/aggregate/CFG операции возвращают `Unsupported`; неинициализированные
-locals — `Uninitialized`; есть fuel и call-depth 64. Совпадение двух ошибок
+locals — `Uninitialized`; есть fuel, общий recursion ceiling 64 для expression/statement/call paths и frame allocation ceiling 4096 locals. Превышение resource limits не является результатом языка. Совпадение двух ошибок
 не считается эквивалентностью.
 
 Legacy `trust::validate_translation_equivalence` теперь использует этот oracle:
@@ -184,3 +230,82 @@ short-circuit и arena generation exhaustion.
    размера программы/host stack/memory, затем расширение target capabilities.
 6. Зафиксировать оставшиеся language semantics без заимствования случайных
    особенностей x86. Только после этого — постепенный self-hosting с Rust oracle.
+
+
+## Дополнительные hardening gates
+
+`intrinsic_contracts.rs` задаёт exhaustive source/SIR arity и x86 capability
+catalogue. Source overloads не переносятся напрямую в SIR: print содержит пары
+literal-tag/value, короткие buf_fill/buf_copy разворачиваются. Нечётные print lists,
+недопустимые tags, некоторые malformed slice descriptors и неверные arities
+отклоняются до emission. Operand/effects/region schemas этим **не завершены**.
+
+Для runtime StdCall без явной x86 implementation теперь E0902 вместо старого
+молчаливого возврата первого argument. Некоторые injected std helpers поэтому
+блокируют O0/O1 даже без исполнения helper; пример — showcase 11 / runtime Binom.
+На O2/O3 удаление недостижимого helper может позволить сборку, но reachable
+unsupported StdCall отклоняется на любом tier. Это сознательный fail-closed отказ,
+не реализация всех std функций. Наличие emitter arm само по себе не доказывает
+его корректность: полный runtime/memory/FP audit остаётся необходимым.
+
+Intrinsic CTFE имеет per-call ceilings на input tree (100 000 values, depth 64,
+1 MiB string payload), дополнительные loop ceilings и checked intermediates.
+Scalar/string input preflight обходится без allocation worklist. Это **не** общий
+budget frontend/CTFE или гарантия успешного folding всех допустимых программ.
+В legacy Option API `None` означает «fold не получен», а не эквивалентность.
+
+Parallel per-function optimizer ограничен 4 participants, включая caller; spawn
+failure не теряет задачи. Это ограничивает дополнительное stack reservation, но
+не устанавливает общий RSS/allocator bound и не перехватывает optimizer panics.
+Сравнение полного compile pipeline: `examples/safety_pipeline_bench.rs`, отчёт
+`docs/SAFETY_BENCHMARK.md`. Self-hosting и performance release gates не открыты.
+
+
+## Owned immutable revisions и conservative transactions
+
+`verified::VerifiedRevision` содержит immutable owned program/environment и exact
+structural facts. `clone()` разделяет revision; `borrowed()` создаёт receipt без
+повторного structural scan. Main `compile_source_with_symbols` handoff использует
+этот API; target и encoding/layout checks не пропускаются. Legacy raw program,
+возвращаемый из BuildArtifact, не несёт переносимого receipt.
+
+`FuncId`/`LocalId` этого snapshot API nominal и связаны с точной revision и owner.
+Equal-content новая revision не принимает старые handles. Handle держит старый
+snapshot живым, поэтому allocator address reuse не позволяет ABA. Это пока не
+замена всех raw indices в AST/SIR и не proof initialization/regions/ABI.
+
+`EditTransaction` отделяет candidate от baseline; `program_mut()` всегда означает
+полное invalidation environment. Commit запускает полный verifier, а ошибка/drop
+не публикует candidate. `tiers::optimize_revision_with_tier` предоставляет такой
+adapter для реального legacy optimizer. Нет caller dirty flags, доверенных
+preserves-all annotations или незаслуженного incremental fast path. Snapshot
+clone/edit сейчас whole-program; function-level COW/deltas не реализованы.
+
+## Независимый scalar bytecode oracle и capsules
+
+`oracle_vm::PreparedProgram` отдельно подготавливает scalar bytecode, разрешает
+вызовы и исполняет его через explicit frame/value/local stacks без host recursion.
+Ни production optimizer, ни CTFE arithmetic, ни machine emitter не используются.
+Owned preparation связывает результат со всеми подготовленными callee bodies,
+а не только с именем функции. Scratch очищается до и после исполнения, включая
+ошибки; uninitialized locals не становятся нулями или прошлым результатом.
+
+Fuel единица на общем tree/VM subset: вошедшая function, statement или expression.
+Administrative jumps сами fuel не расходуют; каждый loop backedge снова проходит
+через semantic condition/body charges. Подготовка имеет отдельный work budget,
+execution — ceilings для frames/locals/value stack. Это **не** эквивалентность
+покрытия всех engines: tree depth ceiling и VM frame ceilings различаются.
+
+`oracle_capsule::ScalarCapsule` фиксирует explicit cases с IDs/fuel/arguments,
+независимые tree outcomes и owned baseline/candidate bytecode snapshots. Replay
+проверяет engines каждой стороны перед сравнением трансляции. Ошибки не
+считаются traps языка: одинаковые Unsupported/Fuel/Type/etc → Inconclusive.
+`OracleDisagreement` — отдельный исход, не optimizer proof. В API сохраняются
+результаты всех четырёх запусков. Нет persistent cache/receipt либо автоматического
+извлечения произвольного CFG region. Scalar snapshot не моделирует memory effects.
+
+В `golda check` подключён один diagnostic capsule case `main()`; mismatch приводит
+к ошибке, inconclusive печатается с причинами. Обычный compile/O3 gate сохраняет
+прежний tree oracle: в измерениях VM медленнее и не объявляется ускорением.
+Ни agreement одного main, ни 32-program native corpus не доказывают все rewrites.
+Подробности и числа — в SAFETY_BENCHMARK.md; P2/P3/P4/P5/P6/P7 целиком не закрыты.

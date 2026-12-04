@@ -61,6 +61,40 @@ struct FnSig {
     ensures: Vec<ContractClause>,
 }
 
+// Temporary B0 declaration ledger. Retire into Golda semantic/symbol phases.
+#[derive(Clone)]
+struct FunctionDeclaration {
+    signature: FnSig,
+    declared_pure: bool,
+    defined: bool,
+    span: Span,
+}
+impl FnSig {
+    fn declaration_matches(&self, other: &Self) -> bool {
+        // Alpha-equivalence of contract parameter names; exact expression trees,
+        // not a theorem proving/reordering pass. Ignore spans/source formatting.
+        fn contracts(sig: &FnSig, clauses: &[ContractClause], post: bool) -> Vec<Vec<String>> {
+            use hw_safety::ContractExpr as C;
+            clauses.iter().map(|clause| {
+                let mut key=Vec::new(); let mut stack=vec![&clause.expr];
+                while let Some(e)=stack.pop() {match e {
+                    C::Int(n)=>key.push(format!("i:{n}")),
+                    C::Bool(b)=>key.push(format!("b:{b}")),
+                    C::Var(name)=>key.push(if post && name=="result" && !matches!(sig.ret_ty,Type::Void) {"return".to_string()}else if let Some(i)=sig.params.iter().position(|(p,_)|p==name){format!("p:{i}")}else{format!("v:{name}")}),
+                    C::Unary {op,expr}=>{key.push(format!("u:{op:?}"));stack.push(expr);},
+                    C::Binary {op,lhs,rhs}=>{key.push(format!("o:{op:?}"));stack.push(rhs);stack.push(lhs);},
+                }} key
+            }).collect()
+        }
+        self.params.len()==other.params.len()
+            && self.params.iter().zip(&other.params).all(|((_,a),(_,b))|a==b)
+            && self.comptime_params==other.comptime_params && self.ret_ty==other.ret_ty
+            && self.is_irq_safe==other.is_irq_safe
+            && contracts(self,&self.requires,false)==contracts(other,&other.requires,false)
+            && contracts(self,&self.ensures,true)==contracts(other,&other.ensures,true)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct MacroDef {
     params: Vec<String>,
@@ -120,6 +154,8 @@ enum UserAtFnDef {
 }
 
 pub struct SinglePassCompiler {
+    dependent: crate::dependent::Kernel,
+    dependent_defs: HashMap<String,crate::dependent::Checked>,
     lexer: Lexer,
     target: TargetOs,
     cpu: CpuFeatures,
@@ -134,6 +170,7 @@ pub struct SinglePassCompiler {
     pending_derives: Vec<(String, Span)>,
     deferred_type_derives: HashMap<String, Vec<(String, Span)>>,
     fn_sigs: HashMap<String, FnSig>,
+    function_declarations: HashMap<String, FunctionDeclaration>,
     funcs: Vec<SirFunc>,
     strings: Vec<String>,
     string_dedup: HashMap<String, usize>,
@@ -230,6 +267,7 @@ impl SinglePassCompiler {
         );
 
         Self {
+            dependent:crate::dependent::Kernel::default(),dependent_defs:HashMap::new(),
             lexer: Lexer::new(src),
             target,
             cpu,
@@ -244,6 +282,7 @@ impl SinglePassCompiler {
             pending_derives: Vec::new(),
             deferred_type_derives: HashMap::new(),
             fn_sigs: HashMap::new(),
+            function_declarations: HashMap::new(),
             funcs: Vec::new(),
             strings: Vec::new(),
             string_dedup: HashMap::new(),
@@ -478,6 +517,11 @@ impl SinglePassCompiler {
         while self.lexer.peek()?.kind != TokenKind::Eof {
             self.parse_top_level()?;
         }
+        if let Some((name, declaration))=self.function_declarations.iter()
+            .filter(|(_,d)|!d.defined).min_by_key(|(name,d)|(d.span.start,name.as_str())) {
+            return Err(Diagnostic::error("E0113",format!("function `{name}` is declared but has no definition"),declaration.span,"missing Golda function body")
+                .with_fix("provide exactly one matching definition; declarations are not external linkage"));
+        }
         if let Some((_, dspan)) = self.pending_derives.first().cloned() {
             return Err(Diagnostic::error(
                 "E0802",
@@ -492,6 +536,7 @@ impl SinglePassCompiler {
             // Remove any existing `main` so `golda test` runs the synthesized native test runner!
             self.funcs.retain(|f| f.name != "main");
             self.fn_sigs.remove("main");
+            self.function_declarations.remove("main");
             let total = self.parsed_tests.len();
             let mut harness = String::new();
             harness.push_str("fn main() -> int {\n");
@@ -627,6 +672,7 @@ impl SinglePassCompiler {
             TokenKind::Ident(s) => s.clone(),
             TokenKind::Intrinsic(s) => format!("@{s}"),
             TokenKind::Fn => "fn".into(),
+            TokenKind::Dependent => "dependent".into(),
             TokenKind::Pure => "pure".into(),
             TokenKind::Let => "let".into(),
             TokenKind::Mut => "mut".into(),
@@ -1014,6 +1060,7 @@ impl SinglePassCompiler {
                 self.lexer.next_token()?;
                 self.parse_fn_def(true, false)
             }
+            TokenKind::Dependent=>self.parse_dependent_declaration(),
             TokenKind::Fn => self.parse_fn_def(false, false),
             TokenKind::Trait => self.parse_trait_def(),
             TokenKind::Impl => self.parse_impl_def(),
@@ -2167,6 +2214,7 @@ impl SinglePassCompiler {
             TokenKind::Ident(s) => s.clone(),
             TokenKind::Intrinsic(s) => format!("@{s}"),
             TokenKind::Fn => "fn".into(),
+            TokenKind::Dependent => "dependent".into(),
             TokenKind::Pure => "pure".into(),
             TokenKind::Let => "let".into(),
             TokenKind::Mut => "mut".into(),
@@ -2440,6 +2488,13 @@ impl SinglePassCompiler {
                 } else {
                     false
                 };
+                if self.lexer.peek()?.kind!=TokenKind::LBracket {
+                    if mutable {return Err(Diagnostic::error("E0114","mutable scalar references are not supported",tok.span,"use a shared `&T`"));}
+                    let inner=self.parse_type()?;
+                    if matches!(&inner,Type::Int(iv) if *iv!=Interval::full_i64()){return Err(Diagnostic::error("E0114","refined reference types require a dependent runtime contract",tok.span,"use `&int` and check the read value"));}
+                    if !(inner.is_int()||inner.is_float()||matches!(inner,Type::Bool)) {return Err(Diagnostic::error("E0114","shared references currently require a scalar referent",tok.span,"unsupported reference layout"));}
+                    return Ok(Type::Ref(Box::new(inner)));
+                }
                 self.expect(&TokenKind::LBracket, "`[` in slice type `&[T]`")?;
                 let elem_ty = self.parse_type()?;
                 self.expect(&TokenKind::RBracket, "`]` in slice type `&[T]`")?;
@@ -2539,7 +2594,7 @@ impl SinglePassCompiler {
     fn alloc_local(&mut self, name: String, ty: Type) -> usize {
         let qwords = match &ty {
             Type::Void => 1,
-            Type::Str | Type::Slice { .. } => 2,
+            Type::Str | Type::Ref(_) | Type::Slice { .. } => 2,
             Type::I64x4 | Type::F64x4 => 4,
             Type::Array(elem, len) => {
                 let total_bytes = elem.byte_size(&self.structs) * len;
@@ -2731,6 +2786,10 @@ impl SinglePassCompiler {
                 } else {
                     false
                 };
+                if self.lexer.peek()?.kind!=TokenKind::LBracket {
+                    if mutable{return Err(Diagnostic::error("E0114","mutable scalar references are not supported",tok.span,"use `&T`"));}
+                    return Ok(crate::adt_generics::TypePat::Ref(Box::new(self.parse_type_pat(gparams)?)));
+                }
                 self.expect(&TokenKind::LBracket, "`[`")?;
                 let elem = self.parse_type_pat(gparams)?;
                 self.expect(&TokenKind::RBracket, "`]`")?;
@@ -2948,6 +3007,7 @@ impl SinglePassCompiler {
                 )
                 .with_fix(format!("declare `struct {n}` or `enum {n}` before `impl`")))
             }
+            crate::adt_generics::TypePat::Ref(elem)=>Ok(Type::Ref(Box::new(self.resolve_type_pat_for_impl(elem,type_env,span)?))),
             crate::adt_generics::TypePat::Slice { elem, mutable } => Ok(Type::Slice {
                 elem: Box::new(self.resolve_type_pat_for_impl(elem, type_env, span)?),
                 mutable: *mutable,
@@ -3529,6 +3589,7 @@ impl SinglePassCompiler {
                 Box::new(Self::subst_and_canon_trait_pat(elem, self_pat, subst)),
                 len.clone(),
             ),
+            TypePat::Ref(elem)=>TypePat::Ref(Box::new(Self::subst_and_canon_trait_pat(elem,self_pat,subst))),
             TypePat::Slice { elem, mutable } => TypePat::Slice {
                 elem: Box::new(Self::subst_and_canon_trait_pat(elem, self_pat, subst)),
                 mutable: *mutable,
@@ -3735,9 +3796,11 @@ impl SinglePassCompiler {
             while self.lexer.peek()?.kind != TokenKind::RParen {
                 let saved_h = self.expected_ty_hint.clone();
                 self.expected_ty_hint = None;
-                let a_res = self.parse_expr();
+                let argument_start=self.pending_stmts.len();                let a_res = self.parse_expr();
                 self.expected_ty_hint = saved_h;
-                call_args.push(a_res?);
+                let argument=a_res?;
+                self.sequence_pending_operands(&mut call_args,argument_start);
+                call_args.push(argument);
                 if self.lexer.peek()?.kind == TokenKind::Comma {
                     self.lexer.next_token()?;
                 }
@@ -3823,9 +3886,11 @@ impl SinglePassCompiler {
             while self.lexer.peek()?.kind != TokenKind::RParen {
                 let saved_h = self.expected_ty_hint.clone();
                 self.expected_ty_hint = sig.params.get(idx).map(|(_, t)| t.clone());
-                let a_res = self.parse_expr();
+                let argument_start=self.pending_stmts.len();                let a_res = self.parse_expr();
                 self.expected_ty_hint = saved_h;
-                call_args.push(a_res?);
+                let argument=a_res?;
+                self.sequence_pending_operands(&mut call_args,argument_start);
+                call_args.push(argument);
                 idx += 1;
                 if self.lexer.peek()?.kind == TokenKind::Comma {
                     self.lexer.next_token()?;
@@ -3887,9 +3952,11 @@ impl SinglePassCompiler {
             while self.lexer.peek()?.kind != TokenKind::RParen {
                 let saved_h = self.expected_ty_hint.clone();
                 self.expected_ty_hint = None;
-                let a_res = self.parse_expr();
+                let argument_start=self.pending_stmts.len();                let a_res = self.parse_expr();
                 self.expected_ty_hint = saved_h;
-                call_args.push(a_res?);
+                let argument=a_res?;
+                self.sequence_pending_operands(&mut call_args,argument_start);
+                call_args.push(argument);
                 if self.lexer.peek()?.kind == TokenKind::Comma {
                     self.lexer.next_token()?;
                 }
@@ -4024,9 +4091,11 @@ impl SinglePassCompiler {
         while self.lexer.peek()?.kind != TokenKind::RParen {
             let saved_h = self.expected_ty_hint.clone();
             self.expected_ty_hint = None;
-            let a_res = self.parse_expr();
+            let argument_start=self.pending_stmts.len();            let a_res = self.parse_expr();
             self.expected_ty_hint = saved_h;
-            call_args.push(a_res?);
+            let argument=a_res?;
+            self.sequence_pending_operands(&mut call_args,argument_start);
+            call_args.push(argument);
             if self.lexer.peek()?.kind == TokenKind::Comma {
                 self.lexer.next_token()?;
             }
@@ -4193,6 +4262,9 @@ impl SinglePassCompiler {
     fn parse_fn_def(&mut self, is_pure_kw: bool, is_irq_safe_kw: bool) -> Result<(), Diagnostic> {
         let fn_tok = self.expect(&TokenKind::Fn, "`fn`")?;
         let (name, name_span) = self.expect_ident("function")?;
+        if self.generic_fns.contains_key(&name) || (self.lexer.peek()?.kind == TokenKind::LBracket && self.function_declarations.contains_key(&name)) {
+            return Err(Diagnostic::error("E0112",format!("duplicate function symbol `{name}`"),name_span,"function name is already declared"));
+        }
         if self.lexer.peek()?.kind == TokenKind::LBracket {
             let gparams = self.parse_opt_generic_params()?;
             let tail_start = self.lexer.peek()?.span.start;
@@ -4206,6 +4278,7 @@ impl SinglePassCompiler {
             while self.lexer.peek()?.kind != TokenKind::LBrace
                 && self.lexer.peek()?.kind != TokenKind::Eof
             {
+                if self.lexer.peek()?.kind==TokenKind::Semi {return Err(Diagnostic::error("E0112","generic function prototypes are not supported",name_span,"provide the generic template body before instantiation"));}
                 self.lexer.next_token()?;
             }
             let (_, body_span) = self.capture_braced_source_slice()?;
@@ -4366,10 +4439,8 @@ impl SinglePassCompiler {
         };
 
         let sret_slot_opt = if matches!(ret_ty, Type::Struct(_)) {
-            let sret_ty = Type::Slice {
-                elem: Box::new(Type::int()),
-                mutable: true,
-            };
+            let Type::Struct(ref name)=ret_ty else{unreachable!()};
+            let sret_ty = Type::Sret(name.clone());
             let sret_slot = self.alloc_local("__sret".to_string(), sret_ty.clone());
             sir_params.push(("__sret".to_string(), sret_ty, sret_slot));
             Some(sret_slot)
@@ -4488,25 +4559,43 @@ impl SinglePassCompiler {
             }
         }
 
+        // Preserve independently checkable unary preconditions in the lowered
+        // signature. Previously only the parser's temporary scope was refined;
+        // SIR consumers saw an unconstrained parameter paired with stronger
+        // arithmetic annotations. Call sites must establish these refinements.
+        for (_, ty, slot) in &mut sir_params {
+            if let Some(binding) = self.scopes.iter().find(|b| b.slot == *slot) {
+                if matches!((&*ty, &binding.ty), (Type::Int(_), Type::Int(_))) {
+                    *ty = binding.ty.clone();
+                    self.locals[*slot].ty = ty.clone();
+                }
+            }
+        }
+
         if is_irq_safe_kw {
             self.irq_safe_fns.insert(name.clone());
         }
 
         let is_pure = is_pure_kw && name != "main";
-        self.fn_sigs.insert(
-            name.clone(),
-            FnSig {
-                name: name.clone(),
-                params,
-                comptime_params,
-                ret_ty: ret_ty.clone(),
-                is_pure,
-                is_irq_safe: is_irq_safe_kw,
-                is_futamura_specialized: false,
-                requires: requires_clauses,
-                ensures: ensures_clauses.clone(),
-            },
-        );
+        let signature=FnSig {
+            name:name.clone(),params,comptime_params,ret_ty:ret_ty.clone(),is_pure,
+            is_irq_safe:is_irq_safe_kw,is_futamura_specialized:false,
+            requires:requires_clauses,ensures:ensures_clauses.clone(),
+        };
+        let declaration_only=self.lexer.peek()?.kind==TokenKind::Semi;
+        if let Some(previous)=self.function_declarations.get_mut(&name) {
+            if previous.declared_pure!=is_pure_kw || !previous.signature.declaration_matches(&signature) {
+                return Err(Diagnostic::error("E0112",format!("conflicting declaration of function `{name}`"),name_span,"signature, contracts or effect annotations differ"));
+            }
+            if !declaration_only && previous.defined {
+                return Err(Diagnostic::error("E0112",format!("duplicate definition of function `{name}`"),name_span,"function already has a body"));
+            }
+            previous.defined|=!declaration_only;
+        }else{
+            self.function_declarations.insert(name.clone(),FunctionDeclaration {signature:signature.clone(),declared_pure:is_pure_kw,defined:!declaration_only,span:name_span});
+        }
+        // A repeated prototype must not erase inferred purity or body information.
+        if !declaration_only || !self.fn_sigs.contains_key(&name) {self.fn_sigs.insert(name.clone(),signature);}
 
         let has_struct_abi = sret_slot_opt.is_some()
             || self
@@ -4978,7 +5067,7 @@ impl SinglePassCompiler {
                     })
                     .collect()
             }
-            Type::Str | Type::Slice { mutable: false, .. } => {
+            Type::Str | Type::Ref(_) | Type::Slice { mutable: false, .. } => {
                 if let SirExpr::StdCall {
                     func: StdFn::FatPtrMake,
                     args,
@@ -5028,7 +5117,7 @@ impl SinglePassCompiler {
                     SirExpr::ArrayLit { elems, .. }
                         if !matches!(
                             elem.as_ref(),
-                            Type::Struct(_) | Type::Array(_, _) | Type::Str | Type::Slice { .. }
+                            Type::Struct(_) | Type::Array(_, _) | Type::Str | Type::Ref(_) | Type::Slice { .. }
                         ) =>
                     {
                         return elems;
@@ -5509,13 +5598,10 @@ impl SinglePassCompiler {
                         }
 
                         self.check_unfreed_linear_in_scope(1, ret_tok.span)?;
-                        for (q, le) in leaf_exprs.into_iter().enumerate() {
+                        for (field, value) in leaf_exprs.into_iter().enumerate() {
                             out.push(SirStmt::Expr(SirExpr::StdCall {
-                                func: StdFn::SliceSet {
-                                    elem_size: 8,
-                                    is_f32: false,
-                                },
-                                args: vec![SirExpr::Var(sret_slot), SirExpr::Int(q as i64), le],
+                                func: StdFn::SretStore {field},
+                                args: vec![SirExpr::Var(sret_slot), value],
                             }));
                         }
                         out.push(SirStmt::Return(Some(SirExpr::Int(0))));
@@ -6115,7 +6201,7 @@ impl SinglePassCompiler {
                         })
                         .collect(),
                 },
-                Type::Str | Type::Slice { mutable: false, .. } => SirExpr::StdCall {
+                Type::Str | Type::Ref(_) | Type::Slice { mutable: false, .. } => SirExpr::StdCall {
                     func: StdFn::FatPtrMake,
                     args: vec![
                         SirExpr::FieldLoad {
@@ -6732,6 +6818,7 @@ impl SinglePassCompiler {
                 "expected `bool`",
             ));
         }
+        let mut condition_pre=std::mem::take(&mut self.pending_stmts);
         let snapshot = self.scopes.clone();
         self.apply_refine_facts(&cond.refine_facts_true);
         self.in_loop_depth += 1;
@@ -6740,10 +6827,12 @@ impl SinglePassCompiler {
         self.scopes = snapshot;
         self.widen_mutable_vars_for_loop();
 
-        out.push(SirStmt::While {
-            cond: cond.sir,
-            body,
-        });
+        if condition_pre.is_empty(){out.push(SirStmt::While {cond:cond.sir,body});}
+        else{
+            condition_pre.push(SirStmt::If {cond:cond.sir,then_body:Vec::new(),else_body:vec![SirStmt::Break]});
+            condition_pre.extend(body);
+            out.push(SirStmt::While {cond:SirExpr::Bool(true),body:condition_pre});
+        }
         Ok(())
     }
 
@@ -6861,7 +6950,7 @@ impl SinglePassCompiler {
 
         // Parse LHS or full expression
         let start_span = self.lexer.peek()?.span;
-        let lhs = self.parse_expr()?;
+        let mut lhs = self.parse_expr()?;
         out.append(&mut self.pending_stmts);
 
         let next_kind = self.lexer.peek()?.kind.clone();
@@ -6883,7 +6972,32 @@ impl SinglePassCompiler {
             let rhs_res = self.parse_expr();
             self.expected_ty_hint = prev_hint;
             let rhs = rhs_res?;
+            let rhs_pre=std::mem::take(&mut self.pending_stmts);
+            let rhs_effects=!rhs_pre.is_empty()||!Self::expr_is_pure(&rhs.sir,&self.fn_sigs);
+            // Capture the lvalue address before the RHS, without copying the
+            // aggregate that owns the destination. A compound assignment also
+            // reads its old value here, exactly once (including effectful idx).
+            match &mut lhs.sir{
+                SirExpr::Index {idx,..}=>{
+                    if rhs_effects||!Self::expr_is_pure(idx,&self.fn_sigs){
+                        let mut index=ExprOut::simple((**idx).clone(),Type::int(),None);
+                        self.snapshot_pending_operand(&mut index);**idx=index.sir;
+                    }
+                },
+                SirExpr::StdCall {func:StdFn::SliceGet {..},args} if args.len()==2=>{
+                    if rhs_effects||!Self::expr_is_pure(&args[1],&self.fn_sigs){
+                        let mut index=ExprOut::simple(args[1].clone(),Type::int(),None);
+                        self.snapshot_pending_operand(&mut index);args[1]=index.sir;
+                    }
+                },
+                _=>{},
+            }
+            let mut compound_value=if compound_op.is_some(){
+                let mut value=ExprOut::simple(lhs.sir.clone(),lhs.ty.clone(),None);
+                if rhs_effects{self.snapshot_pending_operand(&mut value);}Some(value)
+            }else{None};
             out.append(&mut self.pending_stmts);
+            out.extend(rhs_pre);
 
             match lhs.sir {
                 SirExpr::Var(slot) => {
@@ -6941,7 +7055,7 @@ impl SinglePassCompiler {
                     let (val_sir, val_ty) = if let Some(bin_op) = compound_op {
                         let comb = self.build_binary_expr(
                             bin_op,
-                            ExprOut::simple(SirExpr::Var(slot), b.ty.clone(), None),
+                            compound_value.take().unwrap(),
                             rhs,
                             op_tok.span,
                         )?;
@@ -7019,19 +7133,10 @@ impl SinglePassCompiler {
                         Type::Array(inner, _) => (**inner).clone(),
                         _ => Type::int(),
                     };
-                    let elem_sz = elem_ty.byte_size(&self.structs).max(1);
                     let val_sir = if let Some(bin_op) = compound_op {
                         let comb = self.build_binary_expr(
                             bin_op,
-                            ExprOut::simple(
-                                SirExpr::Index {
-                                    base_slot,
-                                    idx: idx.clone(),
-                                    elem_size: elem_sz,
-                                },
-                                elem_ty.clone(),
-                                None,
-                            ),
+                            compound_value.take().unwrap(),
                             rhs,
                             op_tok.span,
                         )?;
@@ -7090,22 +7195,7 @@ impl SinglePassCompiler {
                     let val_sir = if let Some(bin_op) = compound_op {
                         let comb = self.build_binary_expr(
                             bin_op,
-                            ExprOut::simple(
-                                SirExpr::StdCall {
-                                    func: StdFn::SliceGet {
-                                        elem_size,
-                                        signed: matches!(elem_ty.as_ref(), Type::BitInt { signed: true, .. } | Type::Int(_)),
-                                        bits: match elem_ty.as_ref() {
-                                            Type::BitInt { bits, .. } => *bits,
-                                            _ => 64,
-                                        },
-                                        is_f32,
-                                    },
-                                    args: vec![SirExpr::Var(slice_slot), idx_sir.clone()],
-                                },
-                                (**elem_ty).clone(),
-                                None,
-                            ),
+                            compound_value.take().unwrap(),
                             rhs,
                             op_tok.span,
                         )?;
@@ -7141,10 +7231,12 @@ impl SinglePassCompiler {
                         )
                         .with_fix(format!("declare `let mut {} = ...`", b.name)));
                     }
+                    let val=if let Some(op)=compound_op{self.build_binary_expr(op,compound_value.take().unwrap(),rhs,op_tok.span)?}else{rhs};
+                    self.verify_type_compat(&lhs.ty,&val.ty,op_tok.span,&b.name)?;
                     out.push(SirStmt::FieldAssign {
                         base_slot,
                         offset_slots,
-                        val: rhs.sir,
+                        val: Self::wrap_sir_to_type(val.sir,&lhs.ty),
                     });
                 }
                 _ => {
@@ -7170,11 +7262,40 @@ impl SinglePassCompiler {
         self.parse_or()
     }
 
+    fn snapshot_pending_operand(&mut self,value:&mut ExprOut){
+        if value.ty.is_linear()||matches!(value.sir,SirExpr::Int(_)|SirExpr::Bool(_)|SirExpr::FloatBits(_)|SirExpr::StrId(_)){return;}
+        let slot=self.alloc_local("__operand_snapshot".into(),value.ty.clone());
+        if Self::expr_uses_local_frame_slice(&value.sir,&self.local_slice_tainted_slots){self.local_slice_tainted_slots.insert(slot);}
+        let mut init=std::mem::replace(&mut value.sir,SirExpr::Var(slot));
+        match &mut init{SirExpr::StructLit {slot:target,..}|SirExpr::ArrayLit {slot:target,..}|SirExpr::ArrayRepeat {slot:target,..}=>*target=slot,_=>{}}
+        self.pending_stmts.push(SirStmt::Let {slot,init});
+    }
+    fn sequence_pending_operands(&mut self,values:&mut [ExprOut],start:usize){
+        if self.pending_stmts.len()==start{return;}
+        let pre=self.pending_stmts.split_off(start);
+        for value in values{self.snapshot_pending_operand(value);}
+        self.pending_stmts.extend(pre);
+    }
+
+    // Pending aggregate/SRET effects belong to the RHS evaluation region,
+    // not to its enclosing statement. Capture the LHS before entering it so
+    // neither short-circuit guards nor sibling snapshots are reordered.
+    fn guarded_rhs(&mut self,lhs:SirExpr,rhs:SirExpr,mut pre:Vec<SirStmt>,is_or:bool)->SirExpr{
+        let slot=self.alloc_local("__short_circuit".into(),Type::Bool);
+        self.pending_stmts.push(SirStmt::Let {slot,init:lhs});
+        pre.push(SirStmt::Assign {slot,val:rhs});
+        let (then_body,else_body)=if is_or{(Vec::new(),pre)}else{(pre,Vec::new())};
+        self.pending_stmts.push(SirStmt::If {cond:SirExpr::Var(slot),then_body,else_body});
+        SirExpr::Var(slot)
+    }
+
     fn parse_or(&mut self) -> Result<ExprOut, Diagnostic> {
         let mut lhs = self.parse_and()?;
         while self.lexer.peek()?.kind == TokenKind::Or {
             let op_tok = self.lexer.next_token()?;
+            let rhs_start=self.pending_stmts.len();
             let rhs = self.parse_and()?;
+            let rhs_pre=self.pending_stmts.split_off(rhs_start);
             if !matches!(lhs.ty, Type::Bool) || !matches!(rhs.ty, Type::Bool) {
                 return Err(Diagnostic::error(
                     "E0100",
@@ -7192,7 +7313,9 @@ impl SinglePassCompiler {
                 }
                 _ => None,
             };
-            let sir = if let Some(ComptimeVal::Bool(b)) = ct {
+            let sir = if !rhs_pre.is_empty(){
+                self.guarded_rhs(lhs.sir,rhs.sir,rhs_pre,true)
+            }else if let Some(ComptimeVal::Bool(b)) = ct {
                 SirExpr::Bool(b)
             } else {
                 SirExpr::Binary {
@@ -7218,7 +7341,9 @@ impl SinglePassCompiler {
         let mut lhs = self.parse_cmp()?;
         while self.lexer.peek()?.kind == TokenKind::And {
             let op_tok = self.lexer.next_token()?;
+            let rhs_start=self.pending_stmts.len();
             let rhs = self.parse_cmp()?;
+            let rhs_pre=self.pending_stmts.split_off(rhs_start);
             if !matches!(lhs.ty, Type::Bool) || !matches!(rhs.ty, Type::Bool) {
                 return Err(Diagnostic::error(
                     "E0100",
@@ -7235,7 +7360,9 @@ impl SinglePassCompiler {
                 }
                 _ => None,
             };
-            let sir = if let Some(ComptimeVal::Bool(b)) = ct {
+            let sir = if !rhs_pre.is_empty(){
+                self.guarded_rhs(lhs.sir,rhs.sir,rhs_pre,false)
+            }else if let Some(ComptimeVal::Bool(b)) = ct {
                 SirExpr::Bool(b)
             } else {
                 SirExpr::Binary {
@@ -7258,7 +7385,7 @@ impl SinglePassCompiler {
     }
 
     fn parse_cmp(&mut self) -> Result<ExprOut, Diagnostic> {
-        let lhs = self.parse_bitor()?;
+        let mut lhs = self.parse_bitor()?;
         let op = match self.lexer.peek()?.kind {
             TokenKind::EqEq => Some(BinOp::Eq),
             TokenKind::NotEq => Some(BinOp::Ne),
@@ -7270,7 +7397,9 @@ impl SinglePassCompiler {
         };
         if let Some(op) = op {
             let op_tok = self.lexer.next_token()?;
+            let rhs_start=self.pending_stmts.len();
             let rhs = self.parse_bitor()?;
+            self.sequence_pending_operands(std::slice::from_mut(&mut lhs),rhs_start);
             return self.build_cmp_expr(op, lhs, rhs, op_tok.span);
         }
         Ok(lhs)
@@ -7505,7 +7634,9 @@ impl SinglePassCompiler {
         let mut lhs = self.parse_bitxor()?;
         while self.lexer.peek()?.kind == TokenKind::Pipe {
             let op_tok = self.lexer.next_token()?;
+            let rhs_start=self.pending_stmts.len();
             let rhs = self.parse_bitxor()?;
+            self.sequence_pending_operands(std::slice::from_mut(&mut lhs),rhs_start);
             lhs = self.build_binary_expr(BinOp::BitOr, lhs, rhs, op_tok.span)?;
         }
         Ok(lhs)
@@ -7515,7 +7646,9 @@ impl SinglePassCompiler {
         let mut lhs = self.parse_bitand()?;
         while self.lexer.peek()?.kind == TokenKind::Caret {
             let op_tok = self.lexer.next_token()?;
+            let rhs_start=self.pending_stmts.len();
             let rhs = self.parse_bitand()?;
+            self.sequence_pending_operands(std::slice::from_mut(&mut lhs),rhs_start);
             lhs = self.build_binary_expr(BinOp::BitXor, lhs, rhs, op_tok.span)?;
         }
         Ok(lhs)
@@ -7525,7 +7658,9 @@ impl SinglePassCompiler {
         let mut lhs = self.parse_shift()?;
         while self.lexer.peek()?.kind == TokenKind::Amp {
             let op_tok = self.lexer.next_token()?;
+            let rhs_start=self.pending_stmts.len();
             let rhs = self.parse_shift()?;
+            self.sequence_pending_operands(std::slice::from_mut(&mut lhs),rhs_start);
             lhs = self.build_binary_expr(BinOp::BitAnd, lhs, rhs, op_tok.span)?;
         }
         Ok(lhs)
@@ -7540,7 +7675,9 @@ impl SinglePassCompiler {
                 _ => break,
             };
             let op_tok = self.lexer.next_token()?;
+            let rhs_start=self.pending_stmts.len();
             let rhs = self.parse_add()?;
+            self.sequence_pending_operands(std::slice::from_mut(&mut lhs),rhs_start);
             lhs = self.build_binary_expr(op, lhs, rhs, op_tok.span)?;
         }
         Ok(lhs)
@@ -7555,7 +7692,9 @@ impl SinglePassCompiler {
                 _ => break,
             };
             let op_tok = self.lexer.next_token()?;
+            let rhs_start=self.pending_stmts.len();
             let rhs = self.parse_mul()?;
+            self.sequence_pending_operands(std::slice::from_mut(&mut lhs),rhs_start);
             lhs = self.build_binary_expr(op, lhs, rhs, op_tok.span)?;
         }
         Ok(lhs)
@@ -7572,7 +7711,9 @@ impl SinglePassCompiler {
                 _ => break,
             };
             let op_tok = self.lexer.next_token()?;
+            let rhs_start=self.pending_stmts.len();
             let rhs = self.parse_unary()?;
+            self.sequence_pending_operands(std::slice::from_mut(&mut lhs),rhs_start);
             lhs = self.build_binary_expr(op, lhs, rhs, op_tok.span)?;
         }
         Ok(lhs)
@@ -7630,13 +7771,14 @@ impl SinglePassCompiler {
             };
             let sir = if let Some(ComptimeVal::FloatBits(bits)) = ct {
                 SirExpr::FloatBits(bits)
-            } else if fast && op == BinOp::Add {
-                // `@fast_math` FMA contraction: `(a * b) + c` -> single-rounding `SirExpr::Fma`!
+            } else if fast && self.cpu.fma && op == BinOp::Add {
+                // Both operations must permit contraction, and the target
+                // profile must have an exact lowering for the resulting Fma.
                 if let SirExpr::FloatBin {
                     op: BinOp::Mul,
                     lhs: ma,
                     rhs: mb,
-                    ..
+                    fast_math: true,
                 } = lhs.sir
                 {
                     self.report.fma_contractions += 1;
@@ -7855,6 +7997,12 @@ impl SinglePassCompiler {
     fn parse_unary(&mut self) -> Result<ExprOut, Diagnostic> {
         let peek = self.lexer.peek()?.clone();
         match peek.kind {
+            TokenKind::Star=>{
+                let tok=self.lexer.next_token()?;let inner=self.parse_unary()?;
+                let Type::Ref(elem)=inner.ty else{return Err(Diagnostic::error("E0114","dereference requires a shared reference",tok.span,"expected `&T`"));};
+                let kind=if elem.is_float(){crate::stdlib::RefKind::Float}else if matches!(*elem,Type::Bool){crate::stdlib::RefKind::Bool}else{crate::stdlib::RefKind::Int};
+                Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::SharedRead {kind},args:vec![inner.sir]},*elem,None))
+            }
             TokenKind::Minus => {
                 let op_tok = self.lexer.next_token()?;
                 let inner = self.parse_unary()?;
@@ -8069,6 +8217,7 @@ impl SinglePassCompiler {
                             ct_slice,
                         ))
                     }
+                    other if !mutable&&(other.is_int()||other.is_float()||matches!(other,Type::Bool)) => Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::SharedBorrow,args:vec![SirExpr::Var(b.slot)]},Type::Ref(Box::new(if matches!(other,Type::Int(_)){Type::int()}else{other})),None)),
                     other => Err(Diagnostic::error(
                         "E0100",
                         format!("cannot create slice from `{}` (expected `[T; N]`)", other.display()),
@@ -8088,7 +8237,11 @@ impl SinglePassCompiler {
             match peek.kind {
                 TokenKind::LBracket if !peek.had_newline => {
                     let lb = self.lexer.next_token()?;
+                    let index_start=self.pending_stmts.len();
                     let idx = self.parse_expr()?;
+                    let index_pre=self.pending_stmts.split_off(index_start);
+                    if !matches!(base.sir,SirExpr::Var(_))||(!index_pre.is_empty()&&!matches!(base.ty,Type::Array(..))){self.snapshot_pending_operand(&mut base);}
+                    self.pending_stmts.extend(index_pre);
                     let rb = self.expect(&TokenKind::RBracket, "`]`")?;
                     let idx_span = lb.span.merge(rb.span);
                     if !idx.ty.is_int() {
@@ -8152,7 +8305,7 @@ impl SinglePassCompiler {
                                 SirExpr::Var(s) => s,
                                 other => {
                                     let tmp = self.alloc_local("__arr_tmp".into(), base.ty.clone());
-                                    let _ = other;
+                                    self.pending_stmts.push(SirStmt::Let {slot:tmp,init:other});
                                     tmp
                                 }
                             };
@@ -8561,7 +8714,7 @@ impl SinglePassCompiler {
                                             );
                                         } else if matches!(
                                             inner_ty,
-                                            Type::Str | Type::Slice { mutable: false, .. }
+                                            Type::Str | Type::Ref(_) | Type::Slice { mutable: false, .. }
                                         ) {
                                             // Branchless 2-`cmov` `FatPtrMake(Select(ptr), Select(len))`!
                                             let fb_leaves = self.extract_value_leaf_exprs(
@@ -8734,7 +8887,7 @@ impl SinglePassCompiler {
                                         ExprOut::simple(SirExpr::Var(sub_slot), lf.ty, None);
                                 } else if matches!(
                                     lf.ty,
-                                    Type::Str | Type::Slice { mutable: false, .. }
+                                    Type::Str | Type::Ref(_) | Type::Slice { mutable: false, .. }
                                 ) {
                                     base = ExprOut::simple(
                                         SirExpr::StdCall {
@@ -9002,8 +9155,9 @@ impl SinglePassCompiler {
                             .map(|s| s.fields.len())
                             .unwrap_or(2);
 
-                        let mut sret_vals: Vec<SirExpr> =
-                            (0..ret_sdef_len).map(|_| SirExpr::Int(0)).collect();
+                        let mut sret_vals: Vec<SirExpr> = self.structs.iter().find(|s|s.name==ret_adt.name)
+                            .map(|s|s.fields.iter().map(|(_,ty)|match ty {Type::Bool=>SirExpr::Bool(false),Type::Float(_)|Type::F32=>SirExpr::FloatBits(0),_=>SirExpr::Int(0)}).collect())
+                            .unwrap_or_else(||(0..ret_sdef_len).map(|_|SirExpr::Int(0)).collect());
                         match (&adt.kind, &ret_adt.kind) {
                             (
                                 crate::adt_generics::AdtKind::Option { .. },
@@ -9080,11 +9234,8 @@ impl SinglePassCompiler {
 
                         for (q, sv) in sret_vals.into_iter().enumerate() {
                             early_body.push(SirStmt::Expr(SirExpr::StdCall {
-                                func: StdFn::SliceSet {
-                                    elem_size: 8,
-                                    is_f32: false,
-                                },
-                                args: vec![SirExpr::Var(sret_slot), SirExpr::Int(q as i64), sv],
+                                func: StdFn::SretStore {field:q},
+                                args: vec![SirExpr::Var(sret_slot), sv],
                             }));
                         }
                         early_body.push(SirStmt::Return(Some(SirExpr::Int(0))));
@@ -9130,7 +9281,7 @@ impl SinglePassCompiler {
                         base = ExprOut::simple(SirExpr::Var(out_slot), unwrapped_ty, None);
                     } else if matches!(
                         unwrapped_ty,
-                        Type::Str | Type::Slice { mutable: false, .. }
+                        Type::Str | Type::Ref(_) | Type::Slice { mutable: false, .. }
                     ) {
                         self.pending_stmts.extend(pre);
                         base = ExprOut::simple(
@@ -9343,7 +9494,9 @@ impl SinglePassCompiler {
                         if self.lexer.peek()?.kind == TokenKind::RBracket {
                             break;
                         }
+                        let element_start=self.pending_stmts.len();
                         let e = self.parse_expr()?;
+                        self.sequence_pending_operands(&mut elems,element_start);
                         if !elems[0].ty.same_base(&e.ty) {
                             return Err(Diagnostic::error(
                                 "E0100",
@@ -9396,12 +9549,15 @@ impl SinglePassCompiler {
                     ));
                 }
                 self.expect(&TokenKind::LBrace, "`{`")?;
+                let branch_start=self.pending_stmts.len();
                 let then_v = self.parse_expr()?;
+                let then_pre=self.pending_stmts.split_off(branch_start);
                 self.eat_optional_semi()?;
                 self.expect(&TokenKind::RBrace, "`}`")?;
                 self.expect(&TokenKind::Else, "`else` in `if` expression")?;
                 self.expect(&TokenKind::LBrace, "`{`")?;
                 let else_v = self.parse_expr()?;
+                let else_pre=self.pending_stmts.split_off(branch_start);
                 self.eat_optional_semi()?;
                 self.expect(&TokenKind::RBrace, "`}`")?;
                 if !then_v.ty.same_base(&else_v.ty) {
@@ -9422,6 +9578,7 @@ impl SinglePassCompiler {
                     then_v.ty.clone()
                 };
                 if let Some(ComptimeVal::Bool(b)) = cond.comptime {
+                    self.pending_stmts.extend(if b{then_pre}else{else_pre});
                     return Ok(if b { then_v } else { else_v });
                 }
                 if let Type::Struct(ref rs) = joined_ty {
@@ -9444,7 +9601,7 @@ impl SinglePassCompiler {
                             fields: zero_fields,
                         },
                     });
-                    let mut tb = Vec::new();
+                    let mut tb = then_pre;
                     let t_leaves =
                         self.extract_value_leaf_exprs(then_v.sir, &joined_ty, &mut tb);
                     for (q, le) in t_leaves.into_iter().enumerate() {
@@ -9454,7 +9611,7 @@ impl SinglePassCompiler {
                             val: le,
                         });
                     }
-                    let mut eb = Vec::new();
+                    let mut eb = else_pre;
                     let e_leaves =
                         self.extract_value_leaf_exprs(else_v.sir, &joined_ty, &mut eb);
                     for (q, le) in e_leaves.into_iter().enumerate() {
@@ -9470,6 +9627,14 @@ impl SinglePassCompiler {
                         else_body: eb,
                     });
                     return Ok(ExprOut::simple(SirExpr::Var(res_slot), joined_ty, None));
+                }
+                if !then_pre.is_empty()||!else_pre.is_empty(){
+                    let slot=self.alloc_local("__if_effect".into(),joined_ty.clone());
+                    if self.type_contains_slice(&joined_ty)&&(Self::expr_uses_local_frame_slice(&then_v.sir,&self.local_slice_tainted_slots)||Self::expr_uses_local_frame_slice(&else_v.sir,&self.local_slice_tainted_slots)){self.local_slice_tainted_slots.insert(slot);}
+                    let mut then_body=then_pre;then_body.push(SirStmt::Let {slot,init:then_v.sir});
+                    let mut else_body=else_pre;else_body.push(SirStmt::Let {slot,init:else_v.sir});
+                    self.pending_stmts.push(SirStmt::If {cond:cond.sir,then_body,else_body});
+                    return Ok(ExprOut::simple(SirExpr::Var(slot),joined_ty,None));
                 }
                 Ok(ExprOut::simple(
                     SirExpr::Select {
@@ -11776,7 +11941,7 @@ impl SinglePassCompiler {
                     let _ = self.lexer.next_token();
                     self.peek_starts_builtin_type().unwrap_or(false)
                 } else {
-                    false
+                    self.peek_starts_builtin_type().unwrap_or(false)
                 };
                 self.lexer.restore_cursor(cur);
                 Ok(is_slice_ty)
@@ -12269,9 +12434,11 @@ impl SinglePassCompiler {
                 while self.lexer.peek()?.kind != TokenKind::RParen {
                     let saved_h = self.expected_ty_hint.clone();
                     self.expected_ty_hint = None;
-                    let a_res = self.parse_expr();
+                    let argument_start=self.pending_stmts.len();                    let a_res = self.parse_expr();
                     self.expected_ty_hint = saved_h;
-                    args.push(a_res?);
+                    let argument=a_res?;
+                    self.sequence_pending_operands(&mut args,argument_start);
+                    args.push(argument);
                     if self.lexer.peek()?.kind == TokenKind::Comma {
                         self.lexer.next_token()?;
                     }
@@ -12477,9 +12644,12 @@ impl SinglePassCompiler {
         while self.lexer.peek()?.kind != TokenKind::RParen {
             let saved_h = self.expected_ty_hint.clone();
             self.expected_ty_hint = vdef.payload_tys.get(idx).cloned();
+            let argument_start=self.pending_stmts.len();
             let e_res = self.parse_expr();
             self.expected_ty_hint = saved_h;
-            args.push(e_res?);
+            let argument=e_res?;
+            self.sequence_pending_operands(&mut args,argument_start);
+            args.push(argument);
             idx += 1;
             if self.lexer.peek()?.kind == TokenKind::Comma {
                 self.lexer.next_token()?;
@@ -12561,6 +12731,7 @@ impl SinglePassCompiler {
         let logical_opt = self.logical_structs.get(name).cloned();
         self.expect(&TokenKind::LBrace, "`{` in struct initializer")?;
         let mut field_map: HashMap<String, ExprOut> = HashMap::new();
+        let mut parsed_fields:Vec<String>=Vec::new();
         while self.lexer.peek()?.kind != TokenKind::RBrace {
             let (fname, fspan) = self.expect_ident("field")?;
             self.expect(&TokenKind::Colon, "`:`")?;
@@ -12585,15 +12756,18 @@ impl SinglePassCompiler {
             };
             let saved_h = self.expected_ty_hint.clone();
             self.expected_ty_hint = Some(expected_ty.clone());
+            let field_start=self.pending_stmts.len();
             let fval_res = self.parse_expr();
             self.expected_ty_hint = saved_h;
             let fval = fval_res?;
+            if self.pending_stmts.len()!=field_start{let pre=self.pending_stmts.split_off(field_start);for name in &parsed_fields{self.snapshot_pending_operand(field_map.get_mut(name).unwrap());}self.pending_stmts.extend(pre);}
             self.verify_type_compat(&expected_ty, &fval.ty, fspan, &fname)?;
             if expected_ty.is_linear() {
                 if let SirExpr::Var(s) = fval.sir {
                     self.consume_linear_slot(s, fspan)?;
                 }
             }
+            parsed_fields.push(fname.clone());
             field_map.insert(fname, fval);
             if self.lexer.peek()?.kind == TokenKind::Comma {
                 self.lexer.next_token()?;
@@ -12674,9 +12848,12 @@ impl SinglePassCompiler {
         while self.lexer.peek()?.kind != TokenKind::RParen {
             let saved_h = self.expected_ty_hint.clone();
             self.expected_ty_hint = sig.params.get(idx).map(|(_, t)| t.clone());
+            let argument_start=self.pending_stmts.len();
             let a_res = self.parse_expr();
             self.expected_ty_hint = saved_h;
-            args.push(a_res?);
+            let argument=a_res?;
+            self.sequence_pending_operands(&mut args,argument_start);
+            args.push(argument);
             idx += 1;
             if self.lexer.peek()?.kind == TokenKind::Comma {
                 self.lexer.next_token()?;
@@ -12928,28 +13105,10 @@ impl SinglePassCompiler {
 
         if has_struct_abi {
             if let Type::Struct(ref ret_sname) = refined_ret_ty {
-                let n_qwords = self
-                    .structs
-                    .iter()
-                    .find(|s| s.name == *ret_sname)
-                    .map(|s| s.fields.len())
-                    .unwrap_or(1)
-                    .max(1);
-                let sret_arr = self.alloc_local(
-                    "__sret_buf".into(),
-                    Type::Array(Box::new(Type::int()), n_qwords),
-                );
-                call_pre.push(SirStmt::Let {
-                    slot: sret_arr,
-                    init: SirExpr::ArrayRepeat {
-                        slot: sret_arr,
-                        val: Box::new(SirExpr::Int(0)),
-                        len: n_qwords,
-                    },
-                });
+                let sret_arr = self.alloc_local("__sret_buf".into(),Type::Struct(ret_sname.clone()));
                 sir_args.push(SirExpr::StdCall {
-                    func: StdFn::SliceFromArray,
-                    args: vec![SirExpr::Var(sret_arr), SirExpr::Int(n_qwords as i64)],
+                    func: StdFn::SretBorrow,
+                    args: vec![SirExpr::Var(sret_arr)],
                 });
                 call_pre.push(SirStmt::Expr(SirExpr::Call {
                     func_name: sig.name,
@@ -12959,13 +13118,9 @@ impl SinglePassCompiler {
                 if any_user_arg_tainted && self.type_contains_slice(&refined_ret_ty) {
                     self.local_slice_tainted_slots.insert(res_slot);
                 }
-                let fields: Vec<SirExpr> = (0..n_qwords)
-                    .map(|q| SirExpr::Index {
-                        base_slot: sret_arr,
-                        idx: Box::new(SirExpr::Int(q as i64)),
-                        elem_size: 8,
-                    })
-                    .collect();
+                let return_fields=self.structs.iter().find(|s|s.name==*ret_sname).map(|s|s.fields.clone()).unwrap_or_default();
+                let fields: Vec<SirExpr> = return_fields.iter().enumerate()
+                    .map(|(q,_)| SirExpr::FieldLoad {base_slot:sret_arr,offset_slots:q}).collect();
                 call_pre.push(SirStmt::Let {
                     slot: res_slot,
                     init: SirExpr::StructLit {
@@ -13072,6 +13227,22 @@ impl SinglePassCompiler {
         ))
     }
 
+    fn pending_fallback_read(&mut self,mut target:ExprOut,index:ExprOut,fallback:ExprOut,mut pre:Vec<SirStmt>,len:Option<usize>,ty:Type)->ExprOut{
+        if !matches!(target.sir,SirExpr::Var(_)){
+            let slot=self.alloc_local("__read_target".into(),target.ty.clone());let mut init=std::mem::replace(&mut target.sir,SirExpr::Var(slot));
+            match &mut init{SirExpr::ArrayLit {slot:base,..}|SirExpr::ArrayRepeat {slot:base,..}=>*base=slot,_=>{}}
+            self.pending_stmts.push(SirStmt::Let {slot,init});
+        }
+        let index_slot=self.alloc_local("__read_index".into(),index.ty);self.pending_stmts.push(SirStmt::Let {slot:index_slot,init:index.sir});
+        let count=len.map_or_else(||SirExpr::StdCall {func:StdFn::BufLen,args:vec![target.sir.clone()]},|n|SirExpr::Int(n as i64));
+        let binary=|op,lhs,rhs|SirExpr::Binary {op,lhs:Box::new(lhs),rhs:Box::new(rhs),lhs_iv:Interval::full_i64(),rhs_iv:Interval::full_i64()};
+        let cond=binary(BinOp::And,binary(BinOp::Ge,SirExpr::Var(index_slot),SirExpr::Int(0)),binary(BinOp::Lt,SirExpr::Var(index_slot),count));
+        let read=if let Some(len)=len{let SirExpr::Var(base_slot)=target.sir else{unreachable!()};SirExpr::SafeGetOr {base_slot,len,idx:Box::new(SirExpr::Var(index_slot)),fallback:Box::new(crate::adt_generics::default_zero_sir_for_scalar(&ty))}}else{SirExpr::StdCall {func:StdFn::BufRead,args:vec![target.sir,SirExpr::Var(index_slot),SirExpr::Int(0)]}};
+        let slot=self.alloc_local("__read_value".into(),ty.clone());pre.push(SirStmt::Let {slot,init:fallback.sir});
+        self.pending_stmts.push(SirStmt::If {cond,then_body:vec![SirStmt::Let {slot,init:read}],else_body:pre});
+        ExprOut::simple(SirExpr::Var(slot),ty,None)
+    }
+
     fn parse_std_call(&mut self, func: StdFn, span: Span) -> Result<ExprOut, Diagnostic> {
         if !func.is_pure() {
             self.check_effect_allowed(&format!("{func:?}"), span)?;
@@ -13092,9 +13263,24 @@ impl SinglePassCompiler {
             return self.parse_hw_dma_std_call(func, span);
         }
         self.expect(&TokenKind::LParen, "`(`")?;
-        let mut args = Vec::new();
+        let mut args:Vec<ExprOut> = Vec::new();
+        let mut fallback_pre=Vec::new();
         while self.lexer.peek()?.kind != TokenKind::RParen {
-            args.push(self.parse_expr()?);
+            let argument_start=self.pending_stmts.len();
+            let argument=self.parse_expr()?;
+            if matches!(func,StdFn::BufRead|StdFn::GetOr)&&args.len()==2{fallback_pre=self.pending_stmts.split_off(argument_start);}
+            else if self.pending_stmts.len()!=argument_start{
+                let pre=self.pending_stmts.split_off(argument_start);
+                for value in &mut args{
+                    // Array intrinsics take backing addresses, not by-value
+                    // aggregate copies. Preserve a named target's identity;
+                    // materialize only an unevaluated inline constructor.
+                    if matches!(value.ty,Type::Array(..))&&matches!(value.sir,SirExpr::Var(_)){continue;}
+                    self.snapshot_pending_operand(value);
+                }
+                self.pending_stmts.extend(pre);
+            }
+            args.push(argument);
             if self.lexer.peek()?.kind == TokenKind::Comma {
                 self.lexer.next_token()?;
             }
@@ -13102,6 +13288,34 @@ impl SinglePassCompiler {
         let end = self.expect(&TokenKind::RParen, "`)`")?;
         let call_span = span.merge(end.span);
 
+        // Validate arity before CTFE or any argument indexing, including pure
+        // functions that otherwise silently fell through to partial codegen.
+        if !func.source_arity().accepts(args.len()) {
+            return Err(Diagnostic::error("E0113",format!("{func:?} expects {:?}, got {} arguments",func.source_arity(),args.len()),call_span,"invalid intrinsic argument count")
+                .with_fix("pass the documented number of arguments for this function"));
+        }
+        let signature=func.signature();
+        let source_args:&[crate::intrinsic_contracts::ArgKind]=match (func,args.len()) {
+            (StdFn::BufCopy,2)=>&[crate::intrinsic_contracts::ArgKind::Owned,crate::intrinsic_contracts::ArgKind::Owned],
+            _=>signature.arguments,
+        };
+        if !matches!(func,StdFn::Print|StdFn::Println|StdFn::Eprintln) {
+            for (i,(arg,expected)) in args.iter().zip(source_args).enumerate() {
+                if !expected.accepts_type(&arg.ty) {
+                    return Err(Diagnostic::error("E0113",format!("{func:?} argument {} expects {expected:?}, found `{}`",i+1,arg.ty.display()),call_span,"invalid intrinsic operand type"));
+                }
+            }
+        }
+        // Scalar operands of buffer/atomic operations must be integers before
+        // any lowering can reinterpret registers as indices or stored words.
+        let invalid_scalar=match func {
+            StdFn::BufWrite|StdFn::BufRead|StdFn::BufFill|StdFn::AtomicLoad|StdFn::AtomicStore|StdFn::AtomicFetchAdd|StdFn::AtomicCas=>args.iter().skip(1).any(|a|!a.ty.is_int()),
+            StdFn::BufCopy if args.len()==5=>[1,3,4].iter().any(|&i|!args[i].ty.is_int()),
+            _=>false,
+        };
+        if invalid_scalar {
+            return Err(Diagnostic::error("E0113",format!("{func:?}: index, length and word operands must be integers"),call_span,"invalid intrinsic operand type"));
+        }
         // Special typing & linear ownership checks for `std` functions
         match func {
             StdFn::Print | StdFn::Println | StdFn::Eprintln => {
@@ -13195,6 +13409,11 @@ impl SinglePassCompiler {
                     ));
                 };
                 self.verify_type_compat(&elem_ty, &args[2].ty, call_span, "fallback")?;
+                if !fallback_pre.is_empty(){
+                    let ty=if elem_ty.is_int(){Type::Int(elem_ty.interval().join(args[2].ty.interval()))}else{(*elem_ty).clone()};
+                    let target=args.remove(0);let index=args.remove(0);let fallback=args.remove(0);
+                    return Ok(self.pending_fallback_read(target,index,fallback,fallback_pre,Some(len),ty));
+                }
                 if args.iter().all(|a| a.comptime.is_some()) {
                     let cargs: Vec<ComptimeVal> =
                         args.iter().map(|a| a.comptime.clone().unwrap()).collect();
@@ -13203,10 +13422,8 @@ impl SinglePassCompiler {
                         return Ok(ExprOut::simple(sir, cv.to_type(), Some(cv)));
                     }
                 }
-                let base_slot = match args[0].sir {
-                    SirExpr::Var(s) => s,
-                    _ => 0,
-                };
+                if !matches!(args[0].sir,SirExpr::Var(_)){self.snapshot_pending_operand(&mut args[0]);}
+                let SirExpr::Var(base_slot)=args[0].sir else{unreachable!()};
                 let joined_ty = if elem_ty.is_int() {
                     Type::Int(elem_ty.interval().join(args[2].ty.interval()))
                 } else {
@@ -13222,6 +13439,17 @@ impl SinglePassCompiler {
                     joined_ty,
                     None,
                 ));
+            }
+            StdFn::EmptyBuf => {
+                return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::EmptyBuf,args:vec![]},Type::OwnedBuf,None));
+            }
+            StdFn::TryResizeBuf => {
+                let valid_status=args.get(2).is_some_and(|a|matches!(&a.ty,Type::Slice {elem,mutable:true} if matches!(elem.as_ref(),Type::Int(_))));
+                if args.len()!=3 || !matches!(args[0].ty,Type::OwnedBuf) || !args[1].ty.is_int() || !valid_status {
+                    return Err(Diagnostic::error("E0113","try_resize_buf expects (OwnedBuf, int, &mut [int])",call_span,"invalid transactional resize operands"));
+                }
+                if let SirExpr::Var(slot)=args[0].sir {self.consume_linear_slot(slot,call_span)?;}
+                return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::TryResizeBuf,args:args.into_iter().map(|a|a.sir).collect()},Type::OwnedBuf,None));
             }
             StdFn::AllocBuf => {
                 if args.len() != 1 || !args[0].ty.is_int() {
@@ -13304,6 +13532,7 @@ impl SinglePassCompiler {
                 if let SirExpr::Var(s) = args[0].sir {
                     self.check_linear_alive(s, call_span)?;
                 }
+                if !fallback_pre.is_empty(){let target=args.remove(0);let index=args.remove(0);let fallback=args.remove(0);return Ok(self.pending_fallback_read(target,index,fallback,fallback_pre,None,Type::int()));}
                 return Ok(ExprOut::simple(
                     SirExpr::StdCall {
                         func: StdFn::BufRead,
@@ -13589,6 +13818,16 @@ impl SinglePassCompiler {
             }
         }
 
+        if func==StdFn::Utf8IsValid {
+            if args.len()!=1 || !matches!(args[0].ty,Type::Str) {return Err(Diagnostic::error("E0100","utf8_is_valid expects one str",call_span,"invalid UTF-8 validator operand"));}
+            if self.loaded_std_modules.insert("$runtime.utf8") {
+                self.with_saved_fn_state(include_str!("../runtime/host/utf8.gld"),|this| {
+                    while this.lexer.peek()?.kind!=TokenKind::Eof {this.parse_top_level()?;}Ok(())
+                })?;
+            }
+            return Ok(ExprOut::simple(SirExpr::Call {func_name:"__golda_utf8_validate".to_string(),args:args.into_iter().map(|a|a.sir).collect()},Type::Bool,None));
+        }
+
         let arg_ivs: Vec<Interval> = args.iter().map(|a| a.ty.interval()).collect();
         let ret_ty = match func {
             StdFn::PrintInt
@@ -13619,7 +13858,7 @@ impl SinglePassCompiler {
             | StdFn::FileExists
             | StdFn::ArrayContains
             | StdFn::ConstantTimeEq => Type::Bool,
-            StdFn::StrSlice | StdFn::StrTrim => Type::Str,
+            StdFn::BytesAsStr | StdFn::HostEnvAt | StdFn::HostArgAt | StdFn::StrSlice | StdFn::StrTrim => Type::Str,
             StdFn::Fma => {
                 let max_ulp = args
                     .iter()
@@ -13643,7 +13882,7 @@ impl SinglePassCompiler {
             | StdFn::BitsToFloat
             | StdFn::IntToFloat
             | StdFn::StrParseFloat => Type::Float(0),
-            StdFn::RsqrtFast => Type::Float(2), // Static refinement: 2-ULP Newton-Raphson bound!
+            StdFn::RsqrtFast => Type::Float(0), // Strict RN(1 / RN(sqrt(x))), not an assumed global approximation refinement.
             StdFn::BlackBox => args.first().map(|a| a.ty.clone()).unwrap_or_else(Type::int),
             _ => Type::Int(func.result_interval(&arg_ivs)),
         };
@@ -14773,6 +15012,7 @@ enum CtFlow {
     Return(ComptimeVal),
 }
 
+include!("frontend_dependent.rs");
 include!("frontend_v10.rs");
 
 include!("frontend_v10_intrinsics.rs");

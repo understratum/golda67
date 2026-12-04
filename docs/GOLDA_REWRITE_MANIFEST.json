@@ -1,0 +1,2849 @@
+{
+  "version": 1,
+  "date": "2026-11-28",
+  "status": "R1_IN_PROGRESS",
+  "goal": "Golda-only implementation/build/test/release; no permanent Rust or host-language oracle",
+  "counts": {
+    "compiler_rust_files": 74,
+    "compiler_rust_lines": 70669,
+    "rust_test_files": 50,
+    "rust_test_lines": 12400,
+    "manifest_rows": 180
+  },
+  "rules": [
+    "New/changed source requires manifest refresh; hashes describe planning baseline, not a correctness receipt.",
+    "PLANNED -> CONTRACT -> IMPLEMENTED -> DIFFERENTIAL -> INTEGRATED -> SELFHOSTED -> RETIRED_LEGACY",
+    "Tests migrate with their modules; phase ranges denote continuous work, not delayed testing.",
+    "Final cutover requires no Rust/Python/C/shell/PowerShell implementation in the default build/test/release path."
+  ],
+  "items": [
+    {
+      "source": "src/adt_generics.rs",
+      "kind": "compiler_source",
+      "phase": "R5",
+      "targets": [
+        "compiler/semantic/adt_generics.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "7c69397356db43e732a2e3abe40f54ff23c36833213ec08fd117255c39c67bd5",
+      "source_lines": 486,
+      "acceptance": "Language/comptime/catalog parity; positive and negative Golda native tests; deterministic generation"
+    },
+    {
+      "source": "src/ast.rs",
+      "kind": "compiler_source",
+      "phase": "R3",
+      "targets": [
+        "compiler/ir/types.gld",
+        "compiler/ir/nodes.gld",
+        "compiler/ir/statements.gld",
+        "compiler/ir/program.gld",
+        "schemas/ir_nodes.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "9cea16652e2c823fcf5d399cf62a0f18a65215028a15f2ceea27cd0a3c1a7f70",
+      "source_lines": 1007,
+      "acceptance": "IR codec and malformed-IR tests; exhaustive visitors; owner/revision/target seal corruption tests"
+    },
+    {
+      "source": "src/checked_arena.rs",
+      "kind": "compiler_source",
+      "phase": "R2",
+      "targets": [
+        "compiler/core/checked_arena.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "918456c14f2b815f0c45af1cbe8a34e59997e6794b42db31f04d8d51c24f75c5",
+      "source_lines": 107,
+      "acceptance": "Independent collection/overflow/generation properties; invalidation and large-input tests"
+    },
+    {
+      "source": "src/codegen_aarch64.rs",
+      "kind": "compiler_source",
+      "phase": "R9",
+      "targets": [
+        "compiler/backend/aarch64/emit.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "e1a264f9c7f096923c7c7d25c97b7a3ec16439bd37d6c6cf04565c5b2c48d7c0",
+      "source_lines": 822,
+      "acceptance": "Target capability parity; independent encoding/ABI checks; native/emulated execution where claimed"
+    },
+    {
+      "source": "src/codegen_riscv64.rs",
+      "kind": "compiler_source",
+      "phase": "R9",
+      "targets": [
+        "compiler/backend/riscv64/emit.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "5daf73fe3366e5a1b163f291adc0faf9f498f92989a49b23095d90c415d8cc8d",
+      "source_lines": 599,
+      "acceptance": "Target capability parity; independent encoding/ABI checks; native/emulated execution where claimed"
+    },
+    {
+      "source": "src/codegen_x86_64.rs",
+      "kind": "compiler_source",
+      "phase": "R7",
+      "targets": [
+        "compiler/backend/x86_64/emit.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "8449ace4967c7e70c3f0ec43c286d0c1525e1620521519ae9f12437bbedd92e5",
+      "source_lines": 7837,
+      "acceptance": "Native Linux/Windows host/ABI tests; independent layout/image/FP checks; full G1/G2 build"
+    },
+    {
+      "source": "src/comptime_binary.rs",
+      "kind": "compiler_source",
+      "phase": "R5",
+      "targets": [
+        "compiler/comptime/binary_codec.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "935af21c1bf2e9243b7efff74faeb992aeb122e0d87ffd57c49a4856258c7317",
+      "source_lines": 99,
+      "acceptance": "Language/comptime/catalog parity; positive and negative Golda native tests; deterministic generation"
+    },
+    {
+      "source": "src/comptime_mega.rs",
+      "kind": "compiler_source",
+      "phase": "R5",
+      "targets": [
+        "compiler/comptime/intrinsics.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "d151c815f80e119b4cf96b81a9adaec082b9ac7d4e43b1b871b36bbf46c66eba",
+      "source_lines": 1507,
+      "acceptance": "Language/comptime/catalog parity; positive and negative Golda native tests; deterministic generation"
+    },
+    {
+      "source": "src/cost_model.rs",
+      "kind": "compiler_source",
+      "phase": "R8",
+      "targets": [
+        "compiler/opt/cost_model.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "0308c4f5147e91ad2ad233123019789a0bbefdb63a38bd2ee059e22bb74462d6",
+      "source_lines": 418,
+      "acceptance": "Per-pass pre/post verifier; independent semantics; old optimization-family tests; fuzz and cost reports"
+    },
+    {
+      "source": "src/cpu.rs",
+      "kind": "compiler_source",
+      "phase": "R1",
+      "targets": [
+        "compiler/driver/cpu.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "b2479683ffb25a6b5c902ab1c3f6b349edde2b074a575a9823e7768c5862de0b",
+      "source_lines": 297,
+      "acceptance": "CLI/host/API parity; executable capability tests; host errors and deterministic pipeline"
+    },
+    {
+      "source": "src/dependent.rs",
+      "kind": "compiler_source",
+      "phase": "R5",
+      "targets": [
+        "compiler/semantic/dependent_kernel.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "b515fb635bf9abe42d78b7a0898c06db3fdacbd3501cc1837f727a731d788311",
+      "source_lines": 147,
+      "acceptance": "Language/comptime/catalog parity; positive and negative Golda native tests; deterministic generation"
+    },
+    {
+      "source": "src/diag.rs",
+      "kind": "compiler_source",
+      "phase": "R4",
+      "targets": [
+        "compiler/syntax/diagnostics.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "10e08ffb18342be1a4d6c6dd6ef6be9cb06e30b6658c9712d3758fcfbe49609c",
+      "source_lines": 167,
+      "acceptance": "Valid/invalid syntax and diagnostics corpus; token/span comparison; LL(1) gate"
+    },
+    {
+      "source": "src/egraph.rs",
+      "kind": "compiler_source",
+      "phase": "R8",
+      "targets": [
+        "compiler/opt/egraph.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "70128e7e34d3ef154694547375f9b1bcb98a7e3673bd2addd9e179e92fb94f2c",
+      "source_lines": 897,
+      "acceptance": "Per-pass pre/post verifier; independent semantics; old optimization-family tests; fuzz and cost reports"
+    },
+    {
+      "source": "src/elf64.rs",
+      "kind": "compiler_source",
+      "phase": "R7",
+      "targets": [
+        "compiler/format/elf64.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "e51939454c3309d737d0d8bf68de377fd34093641080d94ebca77661421b6737",
+      "source_lines": 322,
+      "acceptance": "Native Linux/Windows host/ABI tests; independent layout/image/FP checks; full G1/G2 build"
+    },
+    {
+      "source": "src/fp_policy.rs",
+      "kind": "compiler_source",
+      "phase": "R7",
+      "targets": [
+        "runtime/fp_policy.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "b16827f66f44e37f30b9c80cdf9ddff59c0fb35f5b2f492de5116878fbfe7115",
+      "source_lines": 18,
+      "acceptance": "Native Linux/Windows host/ABI tests; independent layout/image/FP checks; full G1/G2 build"
+    },
+    {
+      "source": "src/frontend.rs",
+      "kind": "compiler_source",
+      "phase": "R4–R6",
+      "targets": [
+        "compiler/syntax/declarations.gld",
+        "compiler/syntax/expressions.gld",
+        "compiler/syntax/statements.gld",
+        "compiler/semantic/scopes.gld",
+        "compiler/semantic/check.gld",
+        "compiler/semantic/lowering.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "5fe8489750b16d45c398be347bac02138d3cf9d168300eeb259f717b2b4140e0",
+      "source_lines": 15062,
+      "acceptance": "All frontend syntax/semantic/lowering paths; evaluation-order and compile-fail corpus; macro source maps"
+    },
+    {
+      "source": "src/frontend_dependent.rs",
+      "kind": "compiler_source",
+      "phase": "R5",
+      "targets": [
+        "compiler/comptime/dependent_declarations.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "921351219152f417defc07e4731a3bcdd0f95a8a98ae2c5d6e47cb52f87f2df5",
+      "source_lines": 62,
+      "acceptance": "Language/comptime/catalog parity; positive and negative Golda native tests; deterministic generation"
+    },
+    {
+      "source": "src/frontend_v10.rs",
+      "kind": "compiler_source",
+      "phase": "R5",
+      "targets": [
+        "compiler/comptime/user_comptime.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "4588e761bd95bf136087154fa5f45b209705cae98cafee84af8a38667f554cd5",
+      "source_lines": 338,
+      "acceptance": "Language/comptime/catalog parity; positive and negative Golda native tests; deterministic generation"
+    },
+    {
+      "source": "src/frontend_v10_intrinsics.rs",
+      "kind": "compiler_source",
+      "phase": "R5",
+      "targets": [
+        "compiler/comptime/intrinsic_lowering.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "0d43c205b20e1d537f67f20a597d5420e87c1006dd5c5b41f12ed4ae85284865",
+      "source_lines": 309,
+      "acceptance": "Language/comptime/catalog parity; positive and negative Golda native tests; deterministic generation"
+    },
+    {
+      "source": "src/futamura.rs",
+      "kind": "compiler_source",
+      "phase": "R8",
+      "targets": [
+        "compiler/opt/futamura.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "51c5153e3381171a6593f165c16ae2b5b0f546f0f3f7dd6014d17c852df39204",
+      "source_lines": 3440,
+      "acceptance": "Per-pass pre/post verifier; independent semantics; old optimization-family tests; fuzz and cost reports"
+    },
+    {
+      "source": "src/host_runtime_x86.rs",
+      "kind": "compiler_source",
+      "phase": "R1–R7",
+      "targets": [
+        "runtime/host/linux_native.gld",
+        "compiler/backend/x86_64/host_primitives.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "3d3a04eea6656084c54a4bcee14cbf7f669137f586ac88bfce33d5f2fefdc785",
+      "source_lines": 587,
+      "acceptance": "Port native argv/environment/metadata/random-access byte-I/O, checked monotonic/boottime clocks, exclusive create/no-replace publication, process exec/wait/chmod, directory/path operations and transactional fallible OwnedBuf allocation/resize and mmap/munmap encodings and status/target/ABI contracts; retain negative and independent OS-boundary tests; no permanent Rust runtime helper"
+    },
+    {
+      "source": "src/hw_safety.rs",
+      "kind": "compiler_source",
+      "phase": "R6",
+      "targets": [
+        "compiler/verify/hw_safety.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "06b2f3b1a2e3624229618667b394d2ad5b1455e910aacc0d8cb84946f3e55499",
+      "source_lines": 1501,
+      "acceptance": "Independent rule invariants + positive/negative/CFG/recursive tests; mandatory phase and dependency gates"
+    },
+    {
+      "source": "src/intrinsic_contracts.rs",
+      "kind": "compiler_source",
+      "phase": "R5–R6",
+      "targets": [
+        "schemas/intrinsics.gld",
+        "compiler/verify/intrinsics.gld",
+        "compiler/comptime/intrinsic_catalog.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "c1901dd3c4bd58b96c8d0d6c57f2d66883da4ced609de68192bd8fc5890ed4a8",
+      "source_lines": 416,
+      "acceptance": "Every intrinsic signature/effect classified; malformed arity/type/effect tests; independent oracle expectations"
+    },
+    {
+      "source": "src/lexer.rs",
+      "kind": "compiler_source",
+      "phase": "R4",
+      "targets": [
+        "compiler/syntax/lexer.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "a6dc9d75b46fdd9adfb25ec3ea8e61a01ba26c0913e2b3baca6ae9b714aa925f",
+      "source_lines": 785,
+      "acceptance": "Valid/invalid syntax and diagnostics corpus; token/span comparison; LL(1) gate"
+    },
+    {
+      "source": "src/lib.rs",
+      "kind": "compiler_source",
+      "phase": "R1",
+      "targets": [
+        "compiler/driver/pipeline.gld",
+        "compiler/driver/api_protocol.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "7e8e9338232823ab6c9ebfde4366acb3ac58fb09da67e3da73afd192829cc035",
+      "source_lines": 430,
+      "acceptance": "CLI/host/API parity; executable capability tests; host errors and deterministic pipeline"
+    },
+    {
+      "source": "src/lir_x86_64.rs",
+      "kind": "compiler_source",
+      "phase": "R3",
+      "targets": [
+        "compiler/ir/lir_x86_64.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "5bc13bfc72ea2637d63d158637e9b6ebe757454cca8c9ee331f1f6e18830f81c",
+      "source_lines": 853,
+      "acceptance": "IR codec and malformed-IR tests; exhaustive visitors; owner/revision/target seal corruption tests"
+    },
+    {
+      "source": "src/ll1.rs",
+      "kind": "compiler_source",
+      "phase": "R4",
+      "targets": [
+        "compiler/syntax/grammar.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "65c92d06b12c3de8fd1486ba43701660e4b6e0d7c729013f5172dff33f8540d5",
+      "source_lines": 643,
+      "acceptance": "Valid/invalid syntax and diagnostics corpus; token/span comparison; LL(1) gate"
+    },
+    {
+      "source": "src/loop_nest.rs",
+      "kind": "compiler_source",
+      "phase": "R8",
+      "targets": [
+        "compiler/opt/loop_nest.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "aec0004ea3181f9549a2266334bb6e961dcf06401132c2d0113478018669da7e",
+      "source_lines": 407,
+      "acceptance": "Per-pass pre/post verifier; independent semantics; old optimization-family tests; fuzz and cost reports"
+    },
+    {
+      "source": "src/main.rs",
+      "kind": "compiler_source",
+      "phase": "R1",
+      "targets": [
+        "compiler/main.gld",
+        "compiler/driver/cli.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "1afb130e19db0f639e7f9174d7ad4770277efec3bd6e335e05a05564b6774f20",
+      "source_lines": 1003,
+      "acceptance": "CLI/host/API parity; executable capability tests; host errors and deterministic pipeline"
+    },
+    {
+      "source": "src/memory_oracle.rs",
+      "kind": "compiler_source",
+      "phase": "R10",
+      "targets": [
+        "oracles/concrete_memory.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "73fdb8c3cb4ae1068a65cfef70aa4d0f23dfe245d14ab16c03fe0dad8a666416",
+      "source_lines": 303,
+      "acceptance": "Different reference algorithm/representation from compiler; no error/error agreement; adversarial corpus"
+    },
+    {
+      "source": "src/multiversion.rs",
+      "kind": "compiler_source",
+      "phase": "R8",
+      "targets": [
+        "compiler/opt/multiversion.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "f0230ff95fc2f1100aed80cfb0bc13011b7c039043573b53f1baf43fcbd726c2",
+      "source_lines": 52,
+      "acceptance": "Per-pass pre/post verifier; independent semantics; old optimization-family tests; fuzz and cost reports"
+    },
+    {
+      "source": "src/oracle_capsule.rs",
+      "kind": "compiler_source",
+      "phase": "R10",
+      "targets": [
+        "oracles/capsule.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "8ea4dc723df0164679aa59ce4a6349347dfb31827182462ff37e71956699d3dc",
+      "source_lines": 115,
+      "acceptance": "Different reference algorithm/representation from compiler; no error/error agreement; adversarial corpus"
+    },
+    {
+      "source": "src/oracle_vm.rs",
+      "kind": "compiler_source",
+      "phase": "R10",
+      "targets": [
+        "oracles/scalar_vm.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "a05b2110805588b33c7fbcf6e304cd9dcf8f679a31467b0746e4b40a9b7f7dab",
+      "source_lines": 470,
+      "acceptance": "Different reference algorithm/representation from compiler; no error/error agreement; adversarial corpus"
+    },
+    {
+      "source": "src/pe64.rs",
+      "kind": "compiler_source",
+      "phase": "R7",
+      "targets": [
+        "compiler/format/pe64.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "83d235907b14b6771912d157153bd33b20a37a367702114b14573b660848e8a5",
+      "source_lines": 287,
+      "acceptance": "Native Linux/Windows host/ABI tests; independent layout/image/FP checks; full G1/G2 build"
+    },
+    {
+      "source": "src/pgo_branch.rs",
+      "kind": "compiler_source",
+      "phase": "R8",
+      "targets": [
+        "compiler/opt/pgo_branch.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "efdfb2c6c850fea8c47b88e1e84eb40727f5fcada46d1e497683eb1bdf0b2f0a",
+      "source_lines": 340,
+      "acceptance": "Per-pass pre/post verifier; independent semantics; old optimization-family tests; fuzz and cost reports"
+    },
+    {
+      "source": "src/reference_eval.rs",
+      "kind": "compiler_source",
+      "phase": "R10",
+      "targets": [
+        "oracles/scalar_tree.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "c908d7b95038f0307ed2a6dc58520e84bee3ddc3f0399294605dab5af8528a63",
+      "source_lines": 178,
+      "acceptance": "Different reference algorithm/representation from compiler; no error/error agreement; adversarial corpus"
+    },
+    {
+      "source": "src/regalloc.rs",
+      "kind": "compiler_source",
+      "phase": "R8",
+      "targets": [
+        "compiler/opt/regalloc.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "3da7d1363c0c66ef477fd2cc1be4558627faf8423178a7e35589b3b67c7f1a76",
+      "source_lines": 1261,
+      "acceptance": "Per-pass pre/post verifier; independent semantics; old optimization-family tests; fuzz and cost reports"
+    },
+    {
+      "source": "src/scev.rs",
+      "kind": "compiler_source",
+      "phase": "R8",
+      "targets": [
+        "compiler/opt/scev.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "999f8bfd75527ad587ee04df1b5778d9745178581cc5fcc931beb3237ad1ed4a",
+      "source_lines": 397,
+      "acceptance": "Per-pass pre/post verifier; independent semantics; old optimization-family tests; fuzz and cost reports"
+    },
+    {
+      "source": "src/sir_byte_masks.rs",
+      "kind": "compiler_source",
+      "phase": "R6",
+      "targets": [
+        "compiler/verify/byte_masks.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "72358db04d21641526e1bbae5de5f6b4b514c69dac7f363a5bd09b42bbc02cec",
+      "source_lines": 114,
+      "acceptance": "Independent rule invariants + positive/negative/CFG/recursive tests; mandatory phase and dependency gates"
+    },
+    {
+      "source": "src/sir_descriptors.rs",
+      "kind": "compiler_source",
+      "phase": "R6",
+      "targets": [
+        "compiler/verify/descriptors.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "5cd42b8e3baf37bcba795f94cda63e3bbee132e951a953eebebf7d4290ad76fc",
+      "source_lines": 134,
+      "acceptance": "Independent rule invariants + positive/negative/CFG/recursive tests; mandatory phase and dependency gates"
+    },
+    {
+      "source": "src/sir_effects.rs",
+      "kind": "compiler_source",
+      "phase": "R6",
+      "targets": [
+        "compiler/verify/effects.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "14334767d3bcafd5f085aa30fda29cc91b02e40b346387fdfd6f325b0126b91f",
+      "source_lines": 129,
+      "acceptance": "Independent rule invariants + positive/negative/CFG/recursive tests; mandatory phase and dependency gates"
+    },
+    {
+      "source": "src/sir_init.rs",
+      "kind": "compiler_source",
+      "phase": "R6",
+      "targets": [
+        "compiler/verify/init.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "3a246a0093ca663129e036745d268b33036c54466fa8ef9586fa7c87340be06e",
+      "source_lines": 425,
+      "acceptance": "Independent rule invariants + positive/negative/CFG/recursive tests; mandatory phase and dependency gates"
+    },
+    {
+      "source": "src/sir_layout.rs",
+      "kind": "compiler_source",
+      "phase": "R6",
+      "targets": [
+        "compiler/verify/layout.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "49dc1ae80461655f3ed9b74a587ca321587ff965414897cbf0d3b16e7c32533c",
+      "source_lines": 128,
+      "acceptance": "Independent rule invariants + positive/negative/CFG/recursive tests; mandatory phase and dependency gates"
+    },
+    {
+      "source": "src/sir_lifetime.rs",
+      "kind": "compiler_source",
+      "phase": "R6",
+      "targets": [
+        "compiler/verify/lifetime.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "badb85574fe34a75193ada8d635db144f939ef013835bdb7fbeb882c15beabff",
+      "source_lines": 1162,
+      "acceptance": "Independent rule invariants + positive/negative/CFG/recursive tests; mandatory phase and dependency gates"
+    },
+    {
+      "source": "src/sir_loan_memory.rs",
+      "kind": "compiler_source",
+      "phase": "R6",
+      "targets": [
+        "compiler/verify/loan_memory.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "cabd118b2ee9203691d9693ca44ab8468528c034ba6eb20c9214992c7fc3acd6",
+      "source_lines": 136,
+      "acceptance": "Independent rule invariants + positive/negative/CFG/recursive tests; mandatory phase and dependency gates"
+    },
+    {
+      "source": "src/sir_memory_contracts.rs",
+      "kind": "compiler_source",
+      "phase": "R6",
+      "targets": [
+        "compiler/verify/memory_contracts.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "00fd20343c8043143b4c1df455ccab7b4e7b9dad360ea6aea7f95764cdee16ce",
+      "source_lines": 778,
+      "acceptance": "Independent rule invariants + positive/negative/CFG/recursive tests; mandatory phase and dependency gates"
+    },
+    {
+      "source": "src/sir_param_contracts.rs",
+      "kind": "compiler_source",
+      "phase": "R6",
+      "targets": [
+        "compiler/verify/param_contracts.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "98cb5dca7e77ad43cf35fbfd1b13ce7585233c95dc073e56838d0f31ccb0ce81",
+      "source_lines": 283,
+      "acceptance": "Independent rule invariants + positive/negative/CFG/recursive tests; mandatory phase and dependency gates"
+    },
+    {
+      "source": "src/sir_physical_abi.rs",
+      "kind": "compiler_source",
+      "phase": "R6",
+      "targets": [
+        "compiler/verify/physical_abi.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "93f828b9f9d41454b9771f73556f1f22b96099af743ae762d5fdf48a425f5415",
+      "source_lines": 64,
+      "acceptance": "Independent rule invariants + positive/negative/CFG/recursive tests; mandatory phase and dependency gates"
+    },
+    {
+      "source": "src/sir_ranges.rs",
+      "kind": "compiler_source",
+      "phase": "R6",
+      "targets": [
+        "compiler/verify/ranges.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "0c014ef482734500e3a12a1a17e84fd054aa1c92af0e0800ad27e6c6e1c1f07b",
+      "source_lines": 388,
+      "acceptance": "Independent rule invariants + positive/negative/CFG/recursive tests; mandatory phase and dependency gates"
+    },
+    {
+      "source": "src/sir_regions.rs",
+      "kind": "compiler_source",
+      "phase": "R6",
+      "targets": [
+        "compiler/verify/regions.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "ff79d4f454722e4ced92f058dcd044289f3b5b9626d2aea237c1f1517403cae4",
+      "source_lines": 234,
+      "acceptance": "Independent rule invariants + positive/negative/CFG/recursive tests; mandatory phase and dependency gates"
+    },
+    {
+      "source": "src/sir_simd.rs",
+      "kind": "compiler_source",
+      "phase": "R6",
+      "targets": [
+        "compiler/verify/simd.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "72bb04c8da5dca7ce0097059f6d0cd74a9158b5f7e768c1a5e57905c2cbf144d",
+      "source_lines": 39,
+      "acceptance": "Independent rule invariants + positive/negative/CFG/recursive tests; mandatory phase and dependency gates"
+    },
+    {
+      "source": "src/sir_types.rs",
+      "kind": "compiler_source",
+      "phase": "R6",
+      "targets": [
+        "compiler/verify/types.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "4175ba5328c673ac5b9a081ad758a35b5ce764256f3b52ec1d69da2ce216e964",
+      "source_lines": 248,
+      "acceptance": "Independent rule invariants + positive/negative/CFG/recursive tests; mandatory phase and dependency gates"
+    },
+    {
+      "source": "src/sir_verify.rs",
+      "kind": "compiler_source",
+      "phase": "R6",
+      "targets": [
+        "compiler/verify/verify.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "717fbccade3173f1f4297468b51358a60203a28a3cfec76e49286a0cdf97922b",
+      "source_lines": 647,
+      "acceptance": "Independent rule invariants + positive/negative/CFG/recursive tests; mandatory phase and dependency gates"
+    },
+    {
+      "source": "src/soft_fma_x86.rs",
+      "kind": "compiler_source",
+      "phase": "R7",
+      "targets": [
+        "runtime/soft_fma.gld",
+        "compiler/backend/x86_64/soft_fma_image.gld",
+        "selfhost/tools/generate_runtime.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "78e40b7e252800b0025658f0e20bea32eac71924accad80e7c1343fe536d6756",
+      "source_lines": 108,
+      "acceptance": "Native Linux/Windows host/ABI tests; independent layout/image/FP checks; full G1/G2 build"
+    },
+    {
+      "source": "src/span.rs",
+      "kind": "compiler_source",
+      "phase": "R4",
+      "targets": [
+        "compiler/syntax/span.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "456abb2ae7246d4abf5595989f0982530c749b55e6c7ac7cc6b5476cdc67a4ef",
+      "source_lines": 76,
+      "acceptance": "Valid/invalid syntax and diagnostics corpus; token/span comparison; LL(1) gate"
+    },
+    {
+      "source": "src/sroa_escape.rs",
+      "kind": "compiler_source",
+      "phase": "R8",
+      "targets": [
+        "compiler/opt/sroa_escape.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "f538999b5118218e7532f1dbfe69a2199a17ff3716b4aa754e6ef36fe2804df5",
+      "source_lines": 1450,
+      "acceptance": "Per-pass pre/post verifier; independent semantics; old optimization-family tests; fuzz and cost reports"
+    },
+    {
+      "source": "src/ssa_opt.rs",
+      "kind": "compiler_source",
+      "phase": "R8",
+      "targets": [
+        "compiler/opt/ssa_opt.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "a929e608bba17926fba258068406c8cad4b57b1af7a6753fc209f6bd3491e69d",
+      "source_lines": 2893,
+      "acceptance": "Per-pass pre/post verifier; independent semantics; old optimization-family tests; fuzz and cost reports"
+    },
+    {
+      "source": "src/std_catalog.rs",
+      "kind": "compiler_source",
+      "phase": "R5",
+      "targets": [
+        "stdlib/catalog.gld",
+        "stdlib/modules/*.gld",
+        "schemas/stdlib_catalog.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "08c04e89416d629fcd77d2be3fe92b2213f27db98c90705ab52c6197fa72efe9",
+      "source_lines": 3116,
+      "acceptance": "Language/comptime/catalog parity; positive and negative Golda native tests; deterministic generation"
+    },
+    {
+      "source": "src/stdlib.rs",
+      "kind": "compiler_source",
+      "phase": "R5",
+      "targets": [
+        "stdlib/intrinsic_semantics.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "56280e845fe11d8dacfcb871fb9480e498652d0f66b3dee484a9f65d0927b341",
+      "source_lines": 1186,
+      "acceptance": "Language/comptime/catalog parity; positive and negative Golda native tests; deterministic generation"
+    },
+    {
+      "source": "src/stoke.rs",
+      "kind": "compiler_source",
+      "phase": "R8",
+      "targets": [
+        "compiler/opt/stoke.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "f43450a6a3ac9fa017ed44a21ae2a225c7b08f442d0b9e5c817fcf301acd7027",
+      "source_lines": 491,
+      "acceptance": "Per-pass pre/post verifier; independent semantics; old optimization-family tests; fuzz and cost reports"
+    },
+    {
+      "source": "src/supercompile.rs",
+      "kind": "compiler_source",
+      "phase": "R8",
+      "targets": [
+        "compiler/opt/supercompile.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "6ded17052917311f739eaa15bf19d790583bc34ecb075ca5584d35be24dedcd9",
+      "source_lines": 3686,
+      "acceptance": "Per-pass pre/post verifier; independent semantics; old optimization-family tests; fuzz and cost reports"
+    },
+    {
+      "source": "src/superopt.rs",
+      "kind": "compiler_source",
+      "phase": "R8",
+      "targets": [
+        "compiler/opt/superopt.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "f3d547cb80bd450e952100dcc910ad7b1f8b58b2c65ca8ff6c7dfe88791d712b",
+      "source_lines": 2029,
+      "acceptance": "Per-pass pre/post verifier; independent semantics; old optimization-family tests; fuzz and cost reports"
+    },
+    {
+      "source": "src/tiers.rs",
+      "kind": "compiler_source",
+      "phase": "R8",
+      "targets": [
+        "compiler/opt/tiers.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "392aba76af79b8e6306f7bf77f22f321b2e12c90f042b258186192917482a3c4",
+      "source_lines": 424,
+      "acceptance": "Per-pass pre/post verifier; independent semantics; old optimization-family tests; fuzz and cost reports"
+    },
+    {
+      "source": "src/traits.rs",
+      "kind": "compiler_source",
+      "phase": "R5",
+      "targets": [
+        "compiler/semantic/traits.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "069878ccb06359bbb31e663100b312afffdc23169e8413ecd586ae6f6cdab23f",
+      "source_lines": 672,
+      "acceptance": "Language/comptime/catalog parity; positive and negative Golda native tests; deterministic generation"
+    },
+    {
+      "source": "src/trust.rs",
+      "kind": "compiler_source",
+      "phase": "R10",
+      "targets": [
+        "oracles/translation_and_properties.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "f001efdf239ae39bdd502a8e9d5bce1f0623c06412c6447a253e5e2c6c3317ce",
+      "source_lines": 1344,
+      "acceptance": "Different reference algorithm/representation from compiler; no error/error agreement; adversarial corpus"
+    },
+    {
+      "source": "src/vectorizer.rs",
+      "kind": "compiler_source",
+      "phase": "R8",
+      "targets": [
+        "compiler/opt/vectorizer.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "b7760a060059d88fa167b52c445d7a2b9605beb9e67a51cc8148c641a238973e",
+      "source_lines": 1087,
+      "acceptance": "Per-pass pre/post verifier; independent semantics; old optimization-family tests; fuzz and cost reports"
+    },
+    {
+      "source": "src/verified.rs",
+      "kind": "compiler_source",
+      "phase": "R3",
+      "targets": [
+        "compiler/ir/verified_revision.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "8e8aa76db04afa0e18939441414ceec34c42d2609179cf28a95cca792e9b60cc",
+      "source_lines": 138,
+      "acceptance": "IR codec and malformed-IR tests; exhaustive visitors; owner/revision/target seal corruption tests"
+    },
+    {
+      "source": "src/whole_prog.rs",
+      "kind": "compiler_source",
+      "phase": "R8",
+      "targets": [
+        "compiler/opt/whole_prog.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "fde61ba182a858cccf86461da639d5a9f3c95ff0b1ae1420413f896ab499949f",
+      "source_lines": 1741,
+      "acceptance": "Per-pass pre/post verifier; independent semantics; old optimization-family tests; fuzz and cost reports"
+    },
+    {
+      "source": "src/windows_context_x86.rs",
+      "kind": "compiler_source",
+      "phase": "R1–R7",
+      "targets": [
+        "runtime/host/windows_context.gld",
+        "compiler/backend/x86_64/windows_context.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "6853dbc208e71cdecb90fcb417470e1f46f7e76b29dacc1b0beb5270c8038c28",
+      "source_lines": 215,
+      "acceptance": "Port native argv/environment/metadata/random-access byte-I/O, checked monotonic/boottime clocks, exclusive create/no-replace publication, process exec/wait/chmod, directory/path operations and transactional fallible OwnedBuf allocation/resize and mmap/munmap encodings and status/target/ABI contracts; retain negative and independent OS-boundary tests; no permanent Rust runtime helper"
+    },
+    {
+      "source": "src/windows_directory_x86.rs",
+      "kind": "compiler_source",
+      "phase": "R1–R7",
+      "targets": [
+        "runtime/host/windows_directory.gld",
+        "compiler/backend/x86_64/windows_directory.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "db3eff385fcd9d70d4671d448d264f6d10e25d5c7cc066aa002a7c2f886ee83f",
+      "source_lines": 275,
+      "acceptance": "Port native argv/environment/metadata/random-access byte-I/O, checked monotonic/boottime clocks, exclusive create/no-replace publication, process exec/wait/chmod, directory/path operations and transactional fallible OwnedBuf allocation/resize and mmap/munmap encodings and status/target/ABI contracts; retain negative and independent OS-boundary tests; no permanent Rust runtime helper"
+    },
+    {
+      "source": "src/windows_file_x86.rs",
+      "kind": "compiler_source",
+      "phase": "R1–R7",
+      "targets": [
+        "runtime/host/windows_file.gld",
+        "compiler/backend/x86_64/windows_file.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "f66fa67aff9e079068b94b806feb92c06981014f072cabb510c0579f96270c26",
+      "source_lines": 288,
+      "acceptance": "Port native argv/environment/metadata/random-access byte-I/O, checked monotonic/boottime clocks, exclusive create/no-replace publication, process exec/wait/chmod, directory/path operations and transactional fallible OwnedBuf allocation/resize and mmap/munmap encodings and status/target/ABI contracts; retain negative and independent OS-boundary tests; no permanent Rust runtime helper"
+    },
+    {
+      "source": "src/windows_memory_x86.rs",
+      "kind": "compiler_source",
+      "phase": "R1–R7",
+      "targets": [
+        "runtime/host/windows_native.gld",
+        "compiler/backend/x86_64/windows_memory.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "62a0286d4da1cf37bd2428afc7bfa86c65e97c1b523858880b1fe61a5b3bbd36",
+      "source_lines": 105,
+      "acceptance": "Port native argv/environment/metadata/random-access byte-I/O, checked monotonic/boottime clocks, exclusive create/no-replace publication, process exec/wait/chmod, directory/path operations and transactional fallible OwnedBuf allocation/resize and mmap/munmap encodings and status/target/ABI contracts; retain negative and independent OS-boundary tests; no permanent Rust runtime helper"
+    },
+    {
+      "source": "src/windows_metadata_x86.rs",
+      "kind": "compiler_source",
+      "phase": "R1–R7",
+      "targets": [
+        "runtime/host/windows_metadata.gld",
+        "compiler/backend/x86_64/windows_metadata.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "579c08f0c2197b65e06325374a412ee8011df779289277b7c9c07ae22d3d0e8a",
+      "source_lines": 153,
+      "acceptance": "Port native argv/environment/metadata/random-access byte-I/O, checked monotonic/boottime clocks, exclusive create/no-replace publication, process exec/wait/chmod, directory/path operations and transactional fallible OwnedBuf allocation/resize and mmap/munmap encodings and status/target/ABI contracts; retain negative and independent OS-boundary tests; no permanent Rust runtime helper"
+    },
+    {
+      "source": "src/windows_path_x86.rs",
+      "kind": "compiler_source",
+      "phase": "R1–R7",
+      "targets": [
+        "runtime/host/windows_path.gld",
+        "compiler/backend/x86_64/windows_path.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "65170ef583ac8301db0392bf98415ce7a9e575fdd1275b6da2327275fdc2904e",
+      "source_lines": 314,
+      "acceptance": "Port native argv/environment/metadata/random-access byte-I/O, checked monotonic/boottime clocks, exclusive create/no-replace publication, process exec/wait/chmod, directory/path operations and transactional fallible OwnedBuf allocation/resize and mmap/munmap encodings and status/target/ABI contracts; retain negative and independent OS-boundary tests; no permanent Rust runtime helper"
+    },
+    {
+      "source": "tests/aggregate_effect_order_tests.rs",
+      "kind": "test_suite",
+      "phase": "R3–R10",
+      "targets": [
+        "selfhost/tests/aggregate_effect_order_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "9836628fe7d523ec262401f33cf7d8ff9aec70b3188795c486a7cb41c2af48d7",
+      "source_lines": 140,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/allocator_runtime_tests.rs",
+      "kind": "test_suite",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/allocator_runtime_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "5803940e95e3c20c5f7fa5ea6d1d9fb196f8c414d1f031c88a6cc95662e2f8a8",
+      "source_lines": 120,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/artifact_runtime_tests.rs",
+      "kind": "test_suite",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/artifact_runtime_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "f09bb5476b3a89e49ac516950f715b05b7ebc3004181e56b0f2b530eaff7ee57",
+      "source_lines": 159,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/clock_runtime_tests.rs",
+      "kind": "test_suite",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/clock_runtime_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "9db78033d4e26e1137a494440de34c257a9518174ca50d68f95c6c64b5dac81d",
+      "source_lines": 127,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/compiler_tests.rs",
+      "kind": "test_suite",
+      "phase": "R4–R10",
+      "targets": [
+        "selfhost/tests/compiler_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "6087c9859d3e4c328302b591740238a71c3d8e0f1460c28e9791fc9d6c028747",
+      "source_lines": 4320,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/declaration_runtime_tests.rs",
+      "kind": "test_suite",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/declaration_runtime_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "fb128530a0ac78e03b8348f8ab03865fb0f1ab30fbb51db7a03967e13966a080",
+      "source_lines": 101,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/dependent_type_tests.rs",
+      "kind": "test_suite",
+      "phase": "R4–R10",
+      "targets": [
+        "selfhost/tests/dependent_type_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "5fb1afc12f0847177bc943084ef6265fa64a70c918201a32e8403b6bc8af4385",
+      "source_lines": 37,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/descriptor_byte_tests.rs",
+      "kind": "test_suite",
+      "phase": "R3–R10",
+      "targets": [
+        "selfhost/tests/descriptor_byte_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "108536dc714472c84ca79bcd723e6c5e107dce0fb271104265926d13a2141bc3",
+      "source_lines": 220,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/directory_runtime_tests.rs",
+      "kind": "test_suite",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/directory_runtime_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "38b0e54b361f3bf539034d0dc560a44f5a885c11f34f0310b5725726cbe48263",
+      "source_lines": 151,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/environment_runtime_tests.rs",
+      "kind": "test_suite",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/environment_runtime_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "95b14cb4ab07540a419f37b93e7384ae7f1efa814ed135d56a5a7ebf076cd0c2",
+      "source_lines": 114,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/fp_boundary_tests.rs",
+      "kind": "test_suite",
+      "phase": "R3–R10",
+      "targets": [
+        "selfhost/tests/fp_boundary_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "537316a26976534a01a76c42988f99fe3095e97479dd769a030a848a924d82f9",
+      "source_lines": 92,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/fp_contract_tests.rs",
+      "kind": "test_suite",
+      "phase": "R3–R10",
+      "targets": [
+        "selfhost/tests/fp_contract_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "b9d9940f75a017af475558d1292071906e98f22520bcca0c1ad5965a4ddf15c0",
+      "source_lines": 209,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/fp_oracle_tests.rs",
+      "kind": "test_suite",
+      "phase": "R2–R10",
+      "targets": [
+        "selfhost/tests/fp_oracle_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "1a9262992dd7b36c94d44103c5b1f929e4992ac016fd2cdc98ec10331680a3b9",
+      "source_lines": 67,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/host_bulk_tests.rs",
+      "kind": "test_suite",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/host_bulk_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "ac63454796ef34db38daa7603276d4a32206c005c4771d423ae4cc27c9d578ef",
+      "source_lines": 187,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/host_runtime_tests.rs",
+      "kind": "test_suite",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/host_runtime_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "f4f89864af443c34910e19f16e54bf302568d4415f1e57a018e588a8b8471f97",
+      "source_lines": 198,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/indirect_byte_mask_tests.rs",
+      "kind": "test_suite",
+      "phase": "R3–R10",
+      "targets": [
+        "selfhost/tests/indirect_byte_mask_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "cabeba3b141f801bfcdd0f2f3db72f543c90f110e904077f8723123c5a052947",
+      "source_lines": 219,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/indirect_loan_tests.rs",
+      "kind": "test_suite",
+      "phase": "R3–R10",
+      "targets": [
+        "selfhost/tests/indirect_loan_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "ecca19722422c2c7440e406a27b533c96555c222139005b831753cc09a7277f3",
+      "source_lines": 236,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/interprocedural_byte_contract_tests.rs",
+      "kind": "test_suite",
+      "phase": "R3–R10",
+      "targets": [
+        "selfhost/tests/interprocedural_byte_contract_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "552482de6ebbfefc06bca2e2b76cef73cfe2073e489fb229a3879e2dceff91af",
+      "source_lines": 400,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/interprocedural_owner_field_tests.rs",
+      "kind": "test_suite",
+      "phase": "R3–R10",
+      "targets": [
+        "selfhost/tests/interprocedural_owner_field_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "aba78c793f590d6b300deccc0536e3407692d26ee590a0b3356f9fff26b799fe",
+      "source_lines": 247,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/lifetime_tests.rs",
+      "kind": "test_suite",
+      "phase": "R3–R10",
+      "targets": [
+        "selfhost/tests/lifetime_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "935a42993fc2f8a7a1ebf2495ddd704da1e7220607e93beeb89d3abad98119fb",
+      "source_lines": 185,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/memory_effect_tests.rs",
+      "kind": "test_suite",
+      "phase": "R3–R10",
+      "targets": [
+        "selfhost/tests/memory_effect_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "4327c8405d84993bd065e12e420ad9a8b08256f7a65b773c1e109a7a627bbcb0",
+      "source_lines": 324,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/memory_oracle_tests.rs",
+      "kind": "test_suite",
+      "phase": "R2–R10",
+      "targets": [
+        "selfhost/tests/memory_oracle_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "07fd237e79ff37fb8d70e1b4bbb9e6c40d3db89509772d7d37f814c0e38128dc",
+      "source_lines": 170,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/metadata_runtime_tests.rs",
+      "kind": "test_suite",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/metadata_runtime_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "0e90ec927ce6a02fdaf664cb8042b565fd385427f780c4540715809f057edd96",
+      "source_lines": 119,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/oracle_vm_tests.rs",
+      "kind": "test_suite",
+      "phase": "R2–R10",
+      "targets": [
+        "selfhost/tests/oracle_vm_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "e6a3aff8b7c458ca1086b2f043edc4c9503ca7729f4d52de4f278d1894485188",
+      "source_lines": 275,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/p4_verify_tests.rs",
+      "kind": "test_suite",
+      "phase": "R3–R10",
+      "targets": [
+        "selfhost/tests/p4_verify_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "f796864fe154506e24f3e14f3e5b5072b464ab344a9f1907955559d626aed253",
+      "source_lines": 159,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/packed_init_tests.rs",
+      "kind": "test_suite",
+      "phase": "R3–R10",
+      "targets": [
+        "selfhost/tests/packed_init_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "a747cfdcec33a653ce8cfbb1b7a84d6ab235f7069b1ec74ebb83c69d47a15423",
+      "source_lines": 113,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/physical_abi_contract_tests.rs",
+      "kind": "test_suite",
+      "phase": "R3–R10",
+      "targets": [
+        "selfhost/tests/physical_abi_contract_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "67c28ec48c5a672648174571efcdb4b2819f71aa0f97699407d196f8dd9a14bf",
+      "source_lines": 104,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/process_runtime_tests.rs",
+      "kind": "test_suite",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/process_runtime_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "778b3892b193bef5f84f084b27bf74dac54d0e064fa0b5c4cdb62ca409d4aa04",
+      "source_lines": 174,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/project_diagnostic_runtime_tests.rs",
+      "kind": "test_suite",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/project_diagnostic_runtime_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "f152daee362cfabd86f5da0b56955adedbbbd32837e15344277be0bd53da1fa8",
+      "source_lines": 74,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/project_driver_runtime_tests.rs",
+      "kind": "test_suite",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/project_driver_runtime_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "23ec526ba53ae991fa9e9d9a45b267c7452a3894b21682f7834e253b27f5bf44",
+      "source_lines": 120,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/project_heap_runtime_tests.rs",
+      "kind": "test_suite",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/project_heap_runtime_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "ffb8bccb45d0d09323653308989247addcadcd8023dcb20e0d125d9ac282ca6d",
+      "source_lines": 128,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/project_loader_runtime_tests.rs",
+      "kind": "test_suite",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/project_loader_runtime_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "d23cd30177633cd5693e983b8c180aa983c73ba4a7bc9ea60d6ebeffbfdaf0eb",
+      "source_lines": 158,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/project_source_map_tests.rs",
+      "kind": "test_suite",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/project_source_map_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "aecfba8d2b2eb472d588ce2a30718129f09e10beda1c2c566d759d27a2dab4fa",
+      "source_lines": 94,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/publication_runtime_tests.rs",
+      "kind": "test_suite",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/publication_runtime_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "236f64d46a1a34c9abc945f94cf2fd23c89c2ec8ac0a4913fa9c9ada2d619d8a",
+      "source_lines": 130,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/random_io_runtime_tests.rs",
+      "kind": "test_suite",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/random_io_runtime_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "92dee0c9a700454d297f3b61fca957b79c281faeb7bf92ee2186d18994e839cf",
+      "source_lines": 208,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/range_contract_tests.rs",
+      "kind": "test_suite",
+      "phase": "R3–R10",
+      "targets": [
+        "selfhost/tests/range_contract_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "d5908993dfcaa08a0874e50d5108eb2326b1575a178ff7c927b241e52146fbf9",
+      "source_lines": 222,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/recoverable_allocator_tests.rs",
+      "kind": "test_suite",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/recoverable_allocator_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "a268291a20ebcb8ab5191c2dd0cb0a2f066cd739c4d276cf09a6a9f7cf2cc5b8",
+      "source_lines": 196,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/revision_tests.rs",
+      "kind": "test_suite",
+      "phase": "R3–R10",
+      "targets": [
+        "selfhost/tests/revision_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "74a8e6dbc1cc0af8719d761bd67277222a90673713d32a7a2673b2600e69a193",
+      "source_lines": 86,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/safety_tests.rs",
+      "kind": "test_suite",
+      "phase": "R3–R10",
+      "targets": [
+        "selfhost/tests/safety_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "2f8a8fc1da10095d493140b467e036256bda35339e640ee2f8cbe1ee1b867844",
+      "source_lines": 440,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/shared_reference_tests.rs",
+      "kind": "test_suite",
+      "phase": "R3–R10",
+      "targets": [
+        "selfhost/tests/shared_reference_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "c0aa125a28782328d5a9a05042900e53d23a4602feb2fe29cb2616fc2c610c17",
+      "source_lines": 111,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/simd_contract_tests.rs",
+      "kind": "test_suite",
+      "phase": "R3–R10",
+      "targets": [
+        "selfhost/tests/simd_contract_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "792f70fd0a6f8524e87d985f8b4e841c632550d35efa251584264240a07b74a1",
+      "source_lines": 176,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/source_io_runtime_tests.rs",
+      "kind": "test_suite",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/source_io_runtime_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "c4199cb5c36a8a1752753e49e2dd467ac309255823093f3878f899d158d4ceee",
+      "source_lines": 166,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/storage_contract_tests.rs",
+      "kind": "test_suite",
+      "phase": "R3–R10",
+      "targets": [
+        "selfhost/tests/storage_contract_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "b248d16ebea595911dac93dc2cdfee46a4a6c16fd7e593b08166368aff0cd658",
+      "source_lines": 128,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/typed_sret_contract_tests.rs",
+      "kind": "test_suite",
+      "phase": "R3–R10",
+      "targets": [
+        "selfhost/tests/typed_sret_contract_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "e13e6d6627f9d4625762e8afa5f0cf0658cc9bf39dc395bf12c7b18270f0ea1e",
+      "source_lines": 237,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/windows_context_tests.rs",
+      "kind": "test_suite",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/windows_context_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "7078a2bd54c9451492774af2305e382eaccc2dea8694cc5ac23814b7fea6a263",
+      "source_lines": 101,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/windows_directory_tests.rs",
+      "kind": "test_suite",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/windows_directory_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "ea9ae44c75d38fe24135fe3fc8cf226659cb302b3b0c15f913a8e12e095e4a65",
+      "source_lines": 169,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/windows_file_tests.rs",
+      "kind": "test_suite",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/windows_file_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "cf1a938ae847f7e1317dd21a94cef25f56cf8114f654882932ac7db8de5e0a56",
+      "source_lines": 142,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/windows_memory_tests.rs",
+      "kind": "test_suite",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/windows_memory_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "0520deb6255374aa34808d0f20f7d77312711cb051d3e24ca59ba01c40015df8",
+      "source_lines": 105,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/windows_metadata_tests.rs",
+      "kind": "test_suite",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/windows_metadata_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "6239a3f7bc4ca75df6478de4a584c08e1dd03dfa0ab2b22e1d86675ef9d584e4",
+      "source_lines": 105,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "tests/windows_path_tests.rs",
+      "kind": "test_suite",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/windows_path_tests.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "291ab405763b9376252a2d35ad93803d5871b1d39388a57ad81877ce9a243dec",
+      "source_lines": 137,
+      "acceptance": "Port every test/case generator/helper; preserve expected failures, native tier matrix, independent expectations and compile-fail fixtures"
+    },
+    {
+      "source": "examples/lifetime_bench.rs",
+      "kind": "benchmark",
+      "phase": "R10",
+      "targets": [
+        "selfhost/benchmarks/lifetime_bench.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "01f88781128fd1ff607e59f9d4ea2a53948e4c21de0fb168ad032dbac91bc405",
+      "source_lines": 108,
+      "acceptance": "Equivalent workloads/counters/output; Golda timing/reporting; no Rust runner"
+    },
+    {
+      "source": "examples/oracle_bench.rs",
+      "kind": "benchmark",
+      "phase": "R10",
+      "targets": [
+        "selfhost/benchmarks/oracle_bench.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "affdbecf85febab131e53eaf9d2d9e10f24ece7cbb3d3a7679acf75ff897366a",
+      "source_lines": 38,
+      "acceptance": "Equivalent workloads/counters/output; Golda timing/reporting; no Rust runner"
+    },
+    {
+      "source": "examples/safety_bench.rs",
+      "kind": "benchmark",
+      "phase": "R10",
+      "targets": [
+        "selfhost/benchmarks/safety_bench.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "3c1c7e1678e0eb8802d189b5b9b9db5f2c822dd753227e5a8d84bc924e200c02",
+      "source_lines": 42,
+      "acceptance": "Equivalent workloads/counters/output; Golda timing/reporting; no Rust runner"
+    },
+    {
+      "source": "examples/safety_pipeline_bench.rs",
+      "kind": "benchmark",
+      "phase": "R10",
+      "targets": [
+        "selfhost/benchmarks/safety_pipeline_bench.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "5a7a341dc7e9eb6741e92c191e8427765549fbc306b7a2ddc09081196d48b7c2",
+      "source_lines": 75,
+      "acceptance": "Equivalent workloads/counters/output; Golda timing/reporting; no Rust runner"
+    },
+    {
+      "source": "runtime/host/windows_directory_x86.s",
+      "kind": "support_or_build",
+      "phase": "R1–R7",
+      "targets": [
+        "compiler/backend/x86_64/windows_directory.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "ec1dbe1247cd0674fa6583dd442c9c73eac0653ec0a4d741bad5a8994f8353da",
+      "source_lines": 544,
+      "acceptance": "Temporary B0 handle-based directory iteration encoding, separate state fd namespace, bounded FILE_FULL_DIR_INFO parsing, pending/EOF/error state, strict Unicode, GWD1 and close cleanup; retire template/generator/generated Rust"
+    },
+    {
+      "source": "tests/support/windows_directory_emulate.py",
+      "kind": "support_or_build",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/windows_directory_abi.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "0c386f163d1110defa34a4b87a5f79ad029d970e72bf7600b1c2f09a3b9307c9",
+      "source_lines": 265,
+      "acceptance": "Independent CPU/WinAPI directory packer, multi-chunk Unicode and fault oracle; resource/ABI checks, no native acceptance; retire Python"
+    },
+    {
+      "source": "runtime/host/windows_path_x86.s",
+      "kind": "support_or_build",
+      "phase": "R1–R7",
+      "targets": [
+        "compiler/backend/x86_64/windows_path.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "82c9ccc2219ce290fe1a5d88a98b8b9a608ef4766fad91f8732b01458c78e6c8",
+      "source_lines": 395,
+      "acceptance": "Temporary B0 counted UTF-8 no-follow path GWP1 metadata, mkdir/remove/no-replace rename WinAPI template; preserve tag policy, cleanup, errors and ABI; retire assembler/generator/generated Rust"
+    },
+    {
+      "source": "tests/support/windows_path_emulate.py",
+      "kind": "support_or_build",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/windows_path_abi.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "83d50f5a67b74013cd272076f758b4be0bc6aa2029496e2349d4a6d6d5464b6a",
+      "source_lines": 303,
+      "acceptance": "Independent CPU/WinAPI path/reparse/publication model and fail schedules; no native acceptance; retire Python"
+    },
+    {
+      "source": "runtime/host/windows_metadata_x86.s",
+      "kind": "support_or_build",
+      "phase": "R1–R7",
+      "targets": [
+        "compiler/backend/x86_64/windows_metadata.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "7bb68eba78d86b46262ab8346775955ec1d23f2480b318bd30b9dc5216b23103",
+      "source_lines": 283,
+      "acceptance": "Temporary B0 descriptor metadata and random-access encoding template; preserve private disk-fd policy, versioned Windows record, 64-bit identity/offsets, cursor-preserving EOF and Win64 errors/ABI; retire assembler/generator/generated Rust, no production dependencies"
+    },
+    {
+      "source": "tests/support/windows_metadata_emulate.py",
+      "kind": "support_or_build",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/windows_metadata_abi.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "0eeac881476dda40bc22165f48bf484d034759ff77a7aaf202614e6ab1574491",
+      "source_lines": 263,
+      "acceptance": "Independent CPU/Win64-shim file/identity/cursor model, nonzero EOF extension, binary record oracle, partial-output failures and 64-bit values; never substitute for actual Windows; retire Python"
+    },
+    {
+      "source": "runtime/host/windows_context_x86.s",
+      "kind": "support_or_build",
+      "phase": "R1–R7",
+      "targets": [
+        "compiler/backend/x86_64/windows_context.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "c22ef9a1eee82a4468bed55fb3c5884a9f616179f151094c1f7189d20e6d65ee",
+      "source_lines": 340,
+      "acceptance": "Temporary B0 UTF-16 context snapshot template: preserve command parsing, strict conversion, bounded immutable lifetime, cached failures and Win64 ABI; no assembler in Cargo/runtime; retire template/generator/generated Rust"
+    },
+    {
+      "source": "tests/support/windows_context_emulate.py",
+      "kind": "support_or_build",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/windows_context_abi.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "20730151b47e4b8699b14506091988a27c3da3dad3a34f9a55cade6f07b1118b",
+      "source_lines": 190,
+      "acceptance": "Independent CPU/API-shim, CPython quoting encoder vectors, malformed UTF-16/size/fault/resource tests; never substitute for actual Windows; retire Python at cutover"
+    },
+    {
+      "source": "runtime/host/windows_file_x86.s",
+      "kind": "support_or_build",
+      "phase": "R1–R7",
+      "targets": [
+        "compiler/backend/x86_64/windows_file.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "d0984ce8330749c9c1ab89d19350303ee61f3d97b5d981b709fb159179876a8e",
+      "source_lines": 373,
+      "acceptance": "Temporary B0 encoding template only; retire together with generator/generated Rust; no assembler in Cargo or emitted executables; retain UTF-8/UTF-16, ABI, relocation and resource-failure contracts"
+    },
+    {
+      "source": "tests/support/windows_pe.rs",
+      "kind": "support_or_build",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/windows_pe.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "315c0025fc29de633ae625db7999f2e61b86229ecad7aad02e9e196ab54f1af8",
+      "source_lines": 60,
+      "acceptance": "Independent PE parsing/relocation checks and test-only instruction fault instrumentation; no production use"
+    },
+    {
+      "source": "tests/support/windows_file_emulate.py",
+      "kind": "support_or_build",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/windows_file_abi.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "5133afc31a44dd27caaae9231854963521daa4c9662163aef2f141c4bd2beb4c",
+      "source_lines": 224,
+      "acceptance": "Independent CPU/Win64-shim Unicode/ABI/fault/resource tests, NOT native Windows evidence; retire Python without weakening native gate"
+    },
+    {
+      "source": "tests/support/windows_memory_emulate.py",
+      "kind": "support_or_build",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/windows_memory_abi.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "39ec7e233d742f7af57ebc982aaf682aae7fa9f575417b6ef1bff183cdf94375",
+      "source_lines": 156,
+      "acceptance": "Temporary independent x86 CPU/Win64 API-shim instrumentation only; never count emulation as native Windows acceptance; preserve PE parsing, volatile-register poisoning, faults and resource accounting"
+    },
+    {
+      "source": ".github/workflows/windows-memory.yml",
+      "kind": "support_or_build",
+      "phase": "R10",
+      "targets": [
+        "selfhost/tools/windows_native_gate.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "4ddc8ba7e4175f52e54f519245f44e22f4cdfc8b8f181feb657a488cfb423f39",
+      "source_lines": 46,
+      "acceptance": "Preserve actual Windows x86-64 execution, complete/fresh receipt validation and negative gates; replace temporary Python/Cargo orchestration at cutover"
+    },
+    {
+      "source": "tests/support/linux_syscall_fault.py",
+      "kind": "support_or_build",
+      "phase": "R1–R10",
+      "targets": [
+        "selfhost/tests/allocator_faults.gld",
+        "selfhost/tools/test_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "2f0c0b4e0a92e13aade57ea9cda74530e4e1364d6c622894c389bb3f9293dbe7",
+      "source_lines": 89,
+      "acceptance": "Replace temporary ptrace errno injection with Golda OS-boundary instrumentation; preserve mmap/munmap fault schedule, RLIMIT_AS, syscall counts and resource checks; no runtime dependency"
+    },
+    {
+      "source": "runtime/soft_fma.c",
+      "kind": "support_or_build",
+      "phase": "R7",
+      "targets": [
+        "runtime/soft_fma.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "7e179c3abe3fe751498df52c14205fcfd1eda6bd633f431da593ddd307ec60d0",
+      "source_lines": 67,
+      "acceptance": "Independent IEEE edge/random comparisons; integer-only bootstrap-safe implementation"
+    },
+    {
+      "source": "runtime/check_soft_fma.c",
+      "kind": "support_or_build",
+      "phase": "R7–R10",
+      "targets": [
+        "selfhost/tests/soft_fma_reference.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "bfda0608acc227462d672141b0e9db04ed7883bb0a5c691456fb0b45cdee5ddb",
+      "source_lines": 27,
+      "acceptance": "Independent rounding/reference algorithm; retain special-value corpus; optional external IEEE audit"
+    },
+    {
+      "source": "runtime/generate_soft_fma.py",
+      "kind": "support_or_build",
+      "phase": "R7",
+      "targets": [
+        "selfhost/tools/generate_runtime.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "8143a858bf2ffc831bdf4a76305a1d50cc307e3eb4ef33a3eb0b8484dbf0b52d",
+      "source_lines": 36,
+      "acceptance": "Deterministic runtime generation without GCC/objcopy/Python; relocation-free checks"
+    },
+    {
+      "source": "benchmarks/c_baseline.c",
+      "kind": "support_or_build",
+      "phase": "R10",
+      "targets": [
+        "selfhost/benchmarks/baseline_kernels.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "e5fce4591229788a64256544496510b6c9aa7b66a40d054d183d5483978b7133",
+      "source_lines": 11,
+      "acceptance": "Preserve workload definitions in Golda; C compiler comparisons optional external executable inputs, not a bundled C dependency"
+    },
+    {
+      "source": "benchmarks/safety_pipeline_report.py",
+      "kind": "support_or_build",
+      "phase": "R10",
+      "targets": [
+        "selfhost/tools/safety_pipeline_report.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "70d70578ecbc8b5a7a34af71203b3280afb3102ec5bec5cb46a941767741410f",
+      "source_lines": 50,
+      "acceptance": "Same measured metrics, deterministic report format and failure classification"
+    },
+    {
+      "source": "benchmarks/test_verifier_ab.py",
+      "kind": "support_or_build",
+      "phase": "R10",
+      "targets": [
+        "selfhost/tests/verifier_ab_tests.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "d29b35a4662b0c5dde0f592fabc629f5f268f43782979a5586a5a3dc1923c8c6",
+      "source_lines": 61,
+      "acceptance": "Port harness tests incl. invalid input/timeout/nonzero exit/missing metrics"
+    },
+    {
+      "source": "benchmarks/verifier_ab.py",
+      "kind": "support_or_build",
+      "phase": "R10",
+      "targets": [
+        "selfhost/tools/verifier_ab.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "5b28eaa7e90b01afe9f628c3ab1d8c0fc6c54894806f0f0a04760e42f046e472",
+      "source_lines": 108,
+      "acceptance": "Paired baseline/candidate measurements; no weakening mandatory release checks"
+    },
+    {
+      "source": "benchmarks/run_benchmarks.sh",
+      "kind": "support_or_build",
+      "phase": "R10",
+      "targets": [
+        "selfhost/tools/bench_driver.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "d226c9feea32afd5e69f9250afc594b83743e4e25c824f84e2b10c4e4167bfd7",
+      "source_lines": 82,
+      "acceptance": "Golda process/timing/corpus runner; no shell implementation of pipeline"
+    },
+    {
+      "source": "benchmarks/run_v07_futamura_vs_c_cpp_rust.sh",
+      "kind": "support_or_build",
+      "phase": "R10",
+      "targets": [
+        "selfhost/tools/futamura_bench.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "cb9f6321a9760bc62d6a399ab8d7961fc9dfe1b3d2b664f40fc7f43f2b357db5",
+      "source_lines": 500,
+      "acceptance": "Port workloads and orchestration; remove embedded host-language source; optional comparisons accept external binaries"
+    },
+    {
+      "source": "benchmarks/run_v07_windows.ps1",
+      "kind": "support_or_build",
+      "phase": "R10",
+      "targets": [
+        "selfhost/tools/futamura_bench.gld",
+        "runtime/host/windows.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "7c763ba3d1b9b187c10a59d353a1eb268da286a992331e27eca1ca7c879a9533",
+      "source_lines": 534,
+      "acceptance": "Same benchmark protocol on Windows without PowerShell logic"
+    },
+    {
+      "source": "Cargo.toml",
+      "kind": "support_or_build",
+      "phase": "R11",
+      "targets": [
+        "selfhost/project.json",
+        "selfhost/tools/build.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "f4c621cb714c3a86f10f1832323941dd55439dbb51a4eaa7b8f139a87be3bbe9",
+      "source_lines": 20,
+      "acceptance": "All build/profile/entrypoint intent represented; delete Cargo requirement"
+    },
+    {
+      "source": "Cargo.lock",
+      "kind": "support_or_build",
+      "phase": "R11",
+      "targets": [
+        "selfhost/project.json",
+        "bootstrap/seed_manifest.json"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "87e80a7d3cddc46a339c881059cc753569320e23a917ba4321821a5884ae025e",
+      "source_lines": 7,
+      "acceptance": "Dependency/seed provenance recorded; delete Cargo lock after no-Rust bootstrap"
+    },
+    {
+      "source": ".cargo/config.toml",
+      "kind": "support_or_build",
+      "phase": "R11",
+      "targets": [
+        "selfhost/tools/test_driver.gld",
+        "selfhost/project.json"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "3651938f222d1ac0d9d573f2b212aad3d1e499e3c100034edc86e5b7b6272839",
+      "source_lines": 6,
+      "acceptance": "Port stack/resource policy explicitly; test compiler recursion bounds; delete Cargo config"
+    },
+    {
+      "source": "benchmarks/asm_01_series.s",
+      "kind": "support_or_build",
+      "phase": "R10",
+      "targets": [
+        "selfhost/benchmarks/asm_01_series.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "72ba3d10ef19628717885e68a8ff7ce59110020f6269dd04f882aa4f001dd5b6",
+      "source_lines": 25,
+      "acceptance": "Golda workload + independent expected result; historical assembly comparison optional external artifact, no bundled assembler dependency"
+    },
+    {
+      "source": "benchmarks/asm_02_popcnt.s",
+      "kind": "support_or_build",
+      "phase": "R10",
+      "targets": [
+        "selfhost/benchmarks/asm_02_popcnt.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "bea92a40888f284c271a4bcefaabd7bb061476681edfd8789885edff78531f73",
+      "source_lines": 30,
+      "acceptance": "Golda workload + independent expected result; historical assembly comparison optional external artifact, no bundled assembler dependency"
+    },
+    {
+      "source": "benchmarks/asm_03_div_branch.s",
+      "kind": "support_or_build",
+      "phase": "R10",
+      "targets": [
+        "selfhost/benchmarks/asm_03_div_branch.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "27ab6730e6ca3a0904d632befcf5a40259783c648c660a11395b2d7ba9ece9ba",
+      "source_lines": 58,
+      "acceptance": "Golda workload + independent expected result; historical assembly comparison optional external artifact, no bundled assembler dependency"
+    },
+    {
+      "source": "benchmarks/asm_04_array_sum.s",
+      "kind": "support_or_build",
+      "phase": "R10",
+      "targets": [
+        "selfhost/benchmarks/asm_04_array_sum.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "e1f97df522e3e8b02db8ab56c599d5e4662610dd72838d0d835b180358f74e4a",
+      "source_lines": 41,
+      "acceptance": "Golda workload + independent expected result; historical assembly comparison optional external artifact, no bundled assembler dependency"
+    },
+    {
+      "source": "selfhost/tools/generate_windows_context.py",
+      "kind": "support_or_build",
+      "phase": "R10–R11",
+      "targets": [
+        "selfhost/tools/generate_windows_context.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "e9fe2132c459d43e5557a8e568d45a8abf5e5acf3c62feb5bb43ee3598d60885",
+      "source_lines": 84,
+      "acceptance": "Temporary B0 orchestration only; port runner/inventory/receipt validation to Golda, preserve negative harness tests and remove Python from final build/test/release"
+    },
+    {
+      "source": "selfhost/tools/generate_windows_directory.py",
+      "kind": "support_or_build",
+      "phase": "R10–R11",
+      "targets": [
+        "selfhost/tools/generate_windows_directory.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "613c12f8680797dcb1efb31442755cdb212db71e91bec216279930870a969739",
+      "source_lines": 85,
+      "acceptance": "Temporary B0 orchestration only; port runner/inventory/receipt validation to Golda, preserve negative harness tests and remove Python from final build/test/release"
+    },
+    {
+      "source": "selfhost/tools/generate_windows_file.py",
+      "kind": "support_or_build",
+      "phase": "R10–R11",
+      "targets": [
+        "selfhost/tools/generate_windows_file.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "a10fd9baee7eb0fa5656a5f5138614e39bf6d348e83f83f86918316140e122c0",
+      "source_lines": 86,
+      "acceptance": "Temporary B0 orchestration only; port runner/inventory/receipt validation to Golda, preserve negative harness tests and remove Python from final build/test/release"
+    },
+    {
+      "source": "selfhost/tools/generate_windows_metadata.py",
+      "kind": "support_or_build",
+      "phase": "R10–R11",
+      "targets": [
+        "selfhost/tools/generate_windows_metadata.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "58a6a0b04cf6e48377aefa45498234aed8c77251287f61c7bf2331258bfae853",
+      "source_lines": 84,
+      "acceptance": "Temporary B0 orchestration only; port runner/inventory/receipt validation to Golda, preserve negative harness tests and remove Python from final build/test/release"
+    },
+    {
+      "source": "selfhost/tools/generate_windows_path.py",
+      "kind": "support_or_build",
+      "phase": "R10–R11",
+      "targets": [
+        "selfhost/tools/generate_windows_path.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "0367de74e497eb85dd4c56ea0762d30c4aaa2266b8a0d12d83860983d1355ca3",
+      "source_lines": 85,
+      "acceptance": "Temporary B0 orchestration only; port runner/inventory/receipt validation to Golda, preserve negative harness tests and remove Python from final build/test/release"
+    },
+    {
+      "source": "selfhost/tools/r0_baseline.py",
+      "kind": "support_or_build",
+      "phase": "R10–R11",
+      "targets": [
+        "selfhost/tools/r0_baseline.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "989423fa8f4124006b9f513bfe0f02c26409cc48b90282b3e57fc74f7845e96c",
+      "source_lines": 234,
+      "acceptance": "Temporary B0 orchestration only; port runner/inventory/receipt validation to Golda, preserve negative harness tests and remove Python from final build/test/release"
+    },
+    {
+      "source": "selfhost/tools/r0_verify.py",
+      "kind": "support_or_build",
+      "phase": "R10–R11",
+      "targets": [
+        "selfhost/tools/r0_verify.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "487ad87e1966f52090caaef84285e66172c4b072575ead506c66d05eb386c861",
+      "source_lines": 87,
+      "acceptance": "Temporary B0 orchestration only; port runner/inventory/receipt validation to Golda, preserve negative harness tests and remove Python from final build/test/release"
+    },
+    {
+      "source": "selfhost/tools/rewrite_inventory.py",
+      "kind": "support_or_build",
+      "phase": "R10–R11",
+      "targets": [
+        "selfhost/tools/rewrite_inventory.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "146d8262c5f321a5c14966c56705d4fb66e202b92d96758827b33dcd8b44b023",
+      "source_lines": 169,
+      "acceptance": "Temporary B0 orchestration only; port runner/inventory/receipt validation to Golda, preserve negative harness tests and remove Python from final build/test/release"
+    },
+    {
+      "source": "selfhost/tools/test_r0_tools.py",
+      "kind": "support_or_build",
+      "phase": "R10–R11",
+      "targets": [
+        "selfhost/tools/test_r0_tools.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "bbc1a2008c6b270521c3dc352fc5f745c92b6a91e7c78f93bb3c83b9a864b9e8",
+      "source_lines": 82,
+      "acceptance": "Temporary B0 orchestration only; port runner/inventory/receipt validation to Golda, preserve negative harness tests and remove Python from final build/test/release"
+    },
+    {
+      "source": "selfhost/tools/test_windows_context_gate.py",
+      "kind": "support_or_build",
+      "phase": "R10–R11",
+      "targets": [
+        "selfhost/tools/test_windows_context_gate.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "6fbc812796f41e27d79c058c516c177a86737f93631225dd6167891f6089ee4c",
+      "source_lines": 60,
+      "acceptance": "Temporary B0 orchestration only; port runner/inventory/receipt validation to Golda, preserve negative harness tests and remove Python from final build/test/release"
+    },
+    {
+      "source": "selfhost/tools/test_windows_directory_gate.py",
+      "kind": "support_or_build",
+      "phase": "R10–R11",
+      "targets": [
+        "selfhost/tools/test_windows_directory_gate.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "1a80234bbc2d624f2c172486d40f616654b2738dcfdae573e27657de354e80db",
+      "source_lines": 60,
+      "acceptance": "Temporary B0 orchestration only; port runner/inventory/receipt validation to Golda, preserve negative harness tests and remove Python from final build/test/release"
+    },
+    {
+      "source": "selfhost/tools/test_windows_file_gate.py",
+      "kind": "support_or_build",
+      "phase": "R10–R11",
+      "targets": [
+        "selfhost/tools/test_windows_file_gate.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "4000f216cac6ca8e9a3ed2b40cca924b4d66f86a214693bc6b6afb2d067e7014",
+      "source_lines": 60,
+      "acceptance": "Temporary B0 orchestration only; port runner/inventory/receipt validation to Golda, preserve negative harness tests and remove Python from final build/test/release"
+    },
+    {
+      "source": "selfhost/tools/test_windows_memory_gate.py",
+      "kind": "support_or_build",
+      "phase": "R10–R11",
+      "targets": [
+        "selfhost/tools/test_windows_memory_gate.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "f3eb9c4f0568ab2a7d07a0e8a41cecb6f2641ec7019a838f884f1181398486db",
+      "source_lines": 49,
+      "acceptance": "Temporary B0 orchestration only; port runner/inventory/receipt validation to Golda, preserve negative harness tests and remove Python from final build/test/release"
+    },
+    {
+      "source": "selfhost/tools/test_windows_metadata_gate.py",
+      "kind": "support_or_build",
+      "phase": "R10–R11",
+      "targets": [
+        "selfhost/tools/test_windows_metadata_gate.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "c3c4008a7d0105701a72735b56c26926e9ba8b5899d23d9142c79e02017c0642",
+      "source_lines": 60,
+      "acceptance": "Temporary B0 orchestration only; port runner/inventory/receipt validation to Golda, preserve negative harness tests and remove Python from final build/test/release"
+    },
+    {
+      "source": "selfhost/tools/test_windows_path_gate.py",
+      "kind": "support_or_build",
+      "phase": "R10–R11",
+      "targets": [
+        "selfhost/tools/test_windows_path_gate.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "a34008862dc5bf3084eeb0041d3ea2f4f876594c2d772b4b63cbed16a2949d50",
+      "source_lines": 60,
+      "acceptance": "Temporary B0 orchestration only; port runner/inventory/receipt validation to Golda, preserve negative harness tests and remove Python from final build/test/release"
+    },
+    {
+      "source": "selfhost/tools/windows_context_native_gate.py",
+      "kind": "support_or_build",
+      "phase": "R10–R11",
+      "targets": [
+        "selfhost/tools/windows_context_native_gate.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "da7fbe182e17c2ca1082999988951563f197401f5e283b086c5840b5319288f7",
+      "source_lines": 85,
+      "acceptance": "Temporary B0 orchestration only; port runner/inventory/receipt validation to Golda, preserve negative harness tests and remove Python from final build/test/release"
+    },
+    {
+      "source": "selfhost/tools/windows_directory_native_gate.py",
+      "kind": "support_or_build",
+      "phase": "R10–R11",
+      "targets": [
+        "selfhost/tools/windows_directory_native_gate.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "494412543b5e30b74f0d5e1fdc390792d69fba663ffb9af846b0677fa4ec64dc",
+      "source_lines": 91,
+      "acceptance": "Temporary B0 orchestration only; port runner/inventory/receipt validation to Golda, preserve negative harness tests and remove Python from final build/test/release"
+    },
+    {
+      "source": "selfhost/tools/windows_file_native_gate.py",
+      "kind": "support_or_build",
+      "phase": "R10–R11",
+      "targets": [
+        "selfhost/tools/windows_file_native_gate.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "1641ff49659a2eb97ad30268213c1384b3cbe8c27bb61ff4c4fbf46eeb2917a3",
+      "source_lines": 86,
+      "acceptance": "Temporary B0 orchestration only; port runner/inventory/receipt validation to Golda, preserve negative harness tests and remove Python from final build/test/release"
+    },
+    {
+      "source": "selfhost/tools/windows_memory_native_gate.py",
+      "kind": "support_or_build",
+      "phase": "R10–R11",
+      "targets": [
+        "selfhost/tools/windows_memory_native_gate.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "4784eb898ba2cc3a089094cfc9cb23c0a9efa5a06e9c056fbc302cdc8bdd4fc0",
+      "source_lines": 73,
+      "acceptance": "Temporary B0 orchestration only; port runner/inventory/receipt validation to Golda, preserve negative harness tests and remove Python from final build/test/release"
+    },
+    {
+      "source": "selfhost/tools/windows_metadata_native_gate.py",
+      "kind": "support_or_build",
+      "phase": "R10–R11",
+      "targets": [
+        "selfhost/tools/windows_metadata_native_gate.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "1ae87c2cc62710c956dde65b028661590f79da50487e36c3ebd7bc2d4394b8ae",
+      "source_lines": 84,
+      "acceptance": "Temporary B0 orchestration only; port runner/inventory/receipt validation to Golda, preserve negative harness tests and remove Python from final build/test/release"
+    },
+    {
+      "source": "selfhost/tools/windows_path_native_gate.py",
+      "kind": "support_or_build",
+      "phase": "R10–R11",
+      "targets": [
+        "selfhost/tools/windows_path_native_gate.gld"
+      ],
+      "status": "PLANNED",
+      "disposition": "replace_with_golda",
+      "source_sha256": "17be43adbb131620b75157684ba99100d55afbd6d8da70f35a8f1b9b84829954",
+      "source_lines": 88,
+      "acceptance": "Temporary B0 orchestration only; port runner/inventory/receipt validation to Golda, preserve negative harness tests and remove Python from final build/test/release"
+    }
+  ],
+  "golda_r1_assets": [
+    {
+      "source": "runtime/host/linux_io.gld",
+      "sha256": "1887cd445d79fded890b510a97d5adae4542b47e2a7518b0cd51bb57d4254f60",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "runtime/host/copy_probe.gld",
+      "sha256": "961d3311fc17479ebbd52c89a6bc989738c04d4518568878bdfe9bf19c4c1185",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "runtime/host/linux_bulk_io.gld",
+      "sha256": "233cdaab0b3931b36d5c3378626968c8ebf81e9e6d9fee9f34301e3c59800fab",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "runtime/host/bulk_copy_probe.gld",
+      "sha256": "92c1996c37837b971bfbb63b794c9a40a4110ca7f2b25789c1c47414be21578f",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "runtime/host/owned_buffer.gld",
+      "sha256": "2a0b9237b894e24ae27472960a04ffb4e5f1a0371afbbfc0738526bc7fb021a3",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "runtime/host/try_owned_buffer.gld",
+      "sha256": "96bf3295c9c2f8d097ac52902a6da0f79be21c9695bc996cca9e5b8c859ea17f",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "runtime/host/linux_process.gld",
+      "sha256": "e4b07355fb30edb710abcbe9d1c3da11fd5557059310774edf5121d07e14db0c",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "runtime/host/process_probe.gld",
+      "sha256": "a354c2cedefe289be75c13810668367e600a0fb7df481f8088553936aaabaac9",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "runtime/host/linux_directory.gld",
+      "sha256": "c25c0e09ebb2be4625478752db65b45e5fe19da2b28895167cfd67a922e23194",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "runtime/host/directory_probe.gld",
+      "sha256": "8dcca1e33968f89ddf93c5b9d887b44fec47fe699a2bba6869cec9e48a3c893c",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "runtime/host/linux_environment.gld",
+      "sha256": "2f3a69b734e33b812b691efad52022dc967ce282b0bf59042f863f8d8f61fda4",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "runtime/host/environment_probe.gld",
+      "sha256": "bd6d0a748366530221bffdb216f401da2e1519371196a988900e8e1288e5478f",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "runtime/host/linux_metadata.gld",
+      "sha256": "912038ac850fea8e314f26e307a94cee9ab8d01e726c6adcaf39fa303a874f3b",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "runtime/host/metadata_probe.gld",
+      "sha256": "71b0b9add6798d5a39e83175a8d356d68a065b8e863219c8e4a961411363249d",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "runtime/host/linux_publication.gld",
+      "sha256": "32f04dcd86898b8f2c65371db0cf06461c481f76671ef046431e2b46154e0190",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "runtime/host/linux_artifact.gld",
+      "sha256": "f21f4dda33228f5161c2632f55a70dddcccb7cb4fac5c52b149cd6772ecec562",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "runtime/host/linux_elf64_artifact.gld",
+      "sha256": "3c0d0289556055ead27ec0acb9be023141e3beb81678fe6ebd0eaaecc15966d0",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "runtime/host/binary_wire.gld",
+      "sha256": "342929de67231b405ef3cddb75612a844af934cceb675d0505d181a6828792f5",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "selfhost/driver/artifact_copy.gld",
+      "sha256": "82580caf703ad231d257a763ca146f071a6d76b67c5b700155cbbed329a833c5",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "selfhost/driver/project_driver_snapshot.gld",
+      "sha256": "c3fb64f87ade7a959dea893abeb7ffbe520a256716e858ca63872b0d3fde6049",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "selfhost/driver/project_driver_run.gld",
+      "sha256": "74a54acca11d3fef7459d0e0ddd16766fbee57a5093b344539fb08ff5e34a2d5",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "selfhost/driver/project_driver.gld",
+      "sha256": "ea421d02c104320037060f1fa00ed5c8486d2068f6d8e46d9a05385b39f033d9",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "selfhost/driver/project_map_artifact.gld",
+      "sha256": "a6c68767ff7ad7e50e7805ac939ca85fba28e6016b78868247452995d4b317ac",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "runtime/host/clock_decode.gld",
+      "sha256": "3a1816cd60eb272c8b8626962b21e9a56b70c3f438259c7237b2abc0a077f329",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "runtime/host/linux_clock.gld",
+      "sha256": "72b1ebfc2d190fb845c5be72c1e443114d42cd45ecf6bacfa7894e5c2190de49",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "runtime/host/linux_random_io.gld",
+      "sha256": "0e8c93eb95d5679164e27c35abedbc6e08674b239c658a943bb2d182d488c14f",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "runtime/host/random_file_probe.gld",
+      "sha256": "33cd14ce80f54b32d094164f96fd85be4e0eb17752e2594977262bbe505bde35",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "runtime/host/linux_source_io.gld",
+      "sha256": "9bb7b15afb7b292763dd73e9ce705d3769791ee24887374f4ab10bd4a84d6baf",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "runtime/host/source_read_probe.gld",
+      "sha256": "1953b1cb1d30bb7802a87972a17b9c4e33e5dabe3dacb64aaffe2a68bc4fcabc",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "runtime/host/utf8.gld",
+      "sha256": "a8f76c5561244a5e57789dd4fad2ba7ac862c5b1a1c4ba7fac0b288e55c453b7",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "selfhost/driver/project_scan.gld",
+      "sha256": "96e708ab0a8001d887ed127d884c0741e15c57da413d7659be009729c5fb351c",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "selfhost/driver/project_source_map.gld",
+      "sha256": "99fa99931bda52d79aac9eb163607ea46105ea9b586ef9dd6a1ef702b3044a85",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "selfhost/driver/project_source_diagnostic.gld",
+      "sha256": "2b2d206a51c25ce09689255bb6a360df40018a048c73a0734155f6b0869c96ed",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "selfhost/driver/project_bundle_diagnostic.gld",
+      "sha256": "6f4c39869d431fca3df7d599e6b99bc3bd71f30184df8288a22f303f318a924a",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "selfhost/driver/project_loader.gld",
+      "sha256": "4b141f16b83b3370f72622b652b200ef81a40b6c55f2c2db542ff56675b7ecf2",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "selfhost/driver/project_bundle.gld",
+      "sha256": "5e34a5b250f05befe612867038c193da97acc66406ad28263898b31059d238a7",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "selfhost/driver/project_diagnostic.gld",
+      "sha256": "750bd03c791b358ce5a20d96b73eee9ccf689c3398bc43ab518f98530273fc0c",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "selfhost/driver/project_heap.gld",
+      "sha256": "0e0a485ae2d296d043e1985bf52cad76b1d704548442f06bdf74d7549297d4ef",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "selfhost/driver/project_bundle_heap.gld",
+      "sha256": "25cec06ad9a2800440f8447eae4582c9866ad9eeb33ee3b2fb1c3675d15e7953",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "selfhost/driver/project_bundle_timed.gld",
+      "sha256": "7841d833a18e513151b5aba3ba426a1fb681c9086130fb8b944ef43cd483309c",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "selfhost/driver/project_publication.gld",
+      "sha256": "a35583fd1075a0268a97b47c42936a206b5b5924374da14b2d098e6ba12b3eda",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "selfhost/driver/project_bundle_new.gld",
+      "sha256": "a37b495aeb33f108c24ef0ef192f24232ee118408ff105cb2de25f47f53658c0",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "selfhost/r1/declarations/interface.gld",
+      "sha256": "f91dd0055cc026f7a3dffe62e1bf1a439f200afefa706e7cc21dc5eb05aace53",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "selfhost/r1/declarations/even.gld",
+      "sha256": "655189958eaa739e82fafd95237e855f0874cc135f425c5e162ec502e48dad0a",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "selfhost/r1/declarations/odd.gld",
+      "sha256": "3b07d91024269a5e88ff8b05dace168733fcf05d46a4ad1fb4444c5cd588f390",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "selfhost/r1/declarations/probe.gld",
+      "sha256": "af0e5f52fb09b0cbdfce5a4779b62e3ef76f647293d3a5c58f8ee2fc0a563a36",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "selfhost/r1/host_probe.gld",
+      "sha256": "84c0b10834be6f42bc9618fea5125be0f362c084301e853d937a89a361b319ef",
+      "status": "IMPLEMENTED_INCREMENT",
+      "disposition": "retain_golda",
+      "acceptance": "Native all-tier increment tests; not full R1 completion"
+    },
+    {
+      "source": "selfhost/r1/windows/memory_probe.gld",
+      "sha256": "dc7d9a8adcc80635d523645bde7a5f881eb09c9df69984bf467476e349f5f43e",
+      "status": "IMPLEMENTED_NATIVE_WINDOWS_PENDING",
+      "disposition": "retain_golda",
+      "acceptance": "O0–O3 normal/diagnostic PE CPU+Win64-shim execution; actual Windows native gate remains required, not full stage 5 parity"
+    },
+    {
+      "source": "runtime/host/windows_file.gld",
+      "sha256": "f18a6a5e00f53ca21e26786ebd06486cb271fe8e790fd83751ae82920401734b",
+      "status": "IMPLEMENTED_NATIVE_WINDOWS_PENDING",
+      "disposition": "retain_golda",
+      "acceptance": "Checked UTF-8/UTF-16 Windows file API; O0–O3 normal/diagnostic CPU/shim tests; actual Windows remains required; no full driver/self-hosting claim"
+    },
+    {
+      "source": "selfhost/r1/windows/file_probe.gld",
+      "sha256": "ad24804e4f178afb651f8466da7d6c9ea378db0e322184c58f0a2809f91323f4",
+      "status": "IMPLEMENTED_NATIVE_WINDOWS_PENDING",
+      "disposition": "retain_golda",
+      "acceptance": "Checked UTF-8/UTF-16 Windows file API; O0–O3 normal/diagnostic CPU/shim tests; actual Windows remains required; no full driver/self-hosting claim"
+    },
+    {
+      "source": "runtime/host/windows_context.gld",
+      "sha256": "3384fb04b9c4ea01b7bf667e22796f8336bb02792aded8710e8d14ee365167d0",
+      "status": "IMPLEMENTED_NATIVE_WINDOWS_PENDING",
+      "disposition": "retain_golda",
+      "acceptance": "Strict immutable UTF-16/UTF-8 context snapshot and defined argv/exact-env contracts; O0–O3 normal/diagnostic CPU/shim tests; actual Windows remains required; no full driver/self-hosting claim"
+    },
+    {
+      "source": "selfhost/r1/windows/context_probe.gld",
+      "sha256": "c1cf11999e4a3b0ed25a0c515870cba51c06700359b2ce8275a018d0725a2b98",
+      "status": "IMPLEMENTED_NATIVE_WINDOWS_PENDING",
+      "disposition": "retain_golda",
+      "acceptance": "Strict immutable UTF-16/UTF-8 context snapshot and defined argv/exact-env contracts; O0–O3 normal/diagnostic CPU/shim tests; actual Windows remains required; no full driver/self-hosting claim"
+    },
+    {
+      "source": "runtime/host/windows_metadata.gld",
+      "sha256": "136f12750b0c5ff5d2e68f976d9e8eb4f6aebe92d232f43e56f84d6a607d2b9f",
+      "status": "IMPLEMENTED_NATIVE_WINDOWS_PENDING",
+      "disposition": "retain_golda",
+      "acceptance": "GWM1 descriptor identity/size/timestamps, checked 64-bit seek/cursor-preserving EOF; O0–O3 normal/diagnostic CPU/shim tests; actual Windows remains required; no full driver/self-hosting claim"
+    },
+    {
+      "source": "selfhost/r1/windows/metadata_probe.gld",
+      "sha256": "bd62c8779354969da8f86fd5177c6ad01b7c530b815046c122abc83e40208779",
+      "status": "IMPLEMENTED_NATIVE_WINDOWS_PENDING",
+      "disposition": "retain_golda",
+      "acceptance": "GWM1 descriptor identity/size/timestamps, checked 64-bit seek/cursor-preserving EOF; O0–O3 normal/diagnostic CPU/shim tests; actual Windows remains required; no full driver/self-hosting claim"
+    },
+    {
+      "source": "runtime/host/windows_path.gld",
+      "sha256": "4743a5462e77ed4620e2441ef730cb25afb77f877cedfe683e93700cbb7329a2",
+      "status": "IMPLEMENTED_NATIVE_WINDOWS_PENDING",
+      "disposition": "retain_golda",
+      "acceptance": "GWP1 final-component no-follow metadata, opaque reparse classification and trusted-parent no-replace publication; O0–O3 normal/diagnostic CPU/shim tests; actual Windows remains required; no full driver/self-hosting claim"
+    },
+    {
+      "source": "selfhost/r1/windows/path_probe.gld",
+      "sha256": "0a6591e1f9ba2555dd35571dba5ac48253edb3c6d2b7c3fbcae096a639947b4f",
+      "status": "IMPLEMENTED_NATIVE_WINDOWS_PENDING",
+      "disposition": "retain_golda",
+      "acceptance": "GWP1 final-component no-follow metadata, opaque reparse classification and trusted-parent no-replace publication; O0–O3 normal/diagnostic CPU/shim tests; actual Windows remains required; no full driver/self-hosting claim"
+    },
+    {
+      "source": "runtime/host/windows_directory.gld",
+      "sha256": "6b5598842c973a16ec95190eec66eef941ce02b27aa9d960685915d492c9c93f",
+      "status": "IMPLEMENTED_NATIVE_WINDOWS_PENDING",
+      "disposition": "retain_golda",
+      "acceptance": "GWD1 handle-based iteration, strict UTF-16/UTF-8, retained pending records, EOF/error cache and explicit close; O0–O3 normal/diagnostic CPU/shim tests; actual Windows remains required; no full driver/self-hosting claim"
+    },
+    {
+      "source": "selfhost/r1/windows/directory_probe.gld",
+      "sha256": "0bc2d5519cbb6ec82be17c3e76ab2014867986fa5a3f3e9c97ea0189697bb415",
+      "status": "IMPLEMENTED_NATIVE_WINDOWS_PENDING",
+      "disposition": "retain_golda",
+      "acceptance": "GWD1 handle-based iteration, strict UTF-16/UTF-8, retained pending records, EOF/error cache and explicit close; O0–O3 normal/diagnostic CPU/shim tests; actual Windows remains required; no full driver/self-hosting claim"
+    }
+  ]
+}

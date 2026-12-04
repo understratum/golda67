@@ -671,7 +671,11 @@ fn specialize_with_bta(
         }
     }
 
-    let mut body = peval_block(&interp.body, &mut env, &mut locals, prog_strings, report);
+    // Materialize static inputs but retain runtime memory operations rather
+    // than interpreting a partially overwritten array as its initializer.
+    let mut body = if crate::host_runtime_x86::may_read_memory(&interp.body,&[]) {
+        interp.body.clone()
+    }else{peval_block(&interp.body, &mut env, &mut locals, prog_strings, report)};
 
     // Soundness fallback: if any static parameter slot is STILL read dynamically in `body`
     // (e.g., runtime table lookup `table[dyn_idx]`), materialize its static initializer!
@@ -2808,7 +2812,7 @@ fn record_scalar_fact(slot: usize, val: &SirExpr, env: &mut MixEnv) {
 
 fn invalidate_mutated_by_expr(e: &SirExpr, env: &mut MixEnv) {
     if let SirExpr::StdCall {
-        func: StdFn::SliceSet { .. } | StdFn::BufWrite | StdFn::ArraySort | StdFn::ArrayReverse,
+        func: StdFn::SretStore { .. } | StdFn::SliceSet { .. } | StdFn::BufWrite | StdFn::ArraySort | StdFn::ArrayReverse,
         args,
     } = e
     {
@@ -3405,7 +3409,7 @@ pub fn try_auto_specialize_internal_const_vm(
     strings: &mut Vec<String>,
     report: &mut SuperoptReport,
 ) -> bool {
-    if func.name == "main"
+    if crate::host_runtime_x86::may_read_memory(&func.body,&[]) || func.name == "main"
         || !stmts_contain_while(&func.body)
         || func.body.iter().any(|s| matches!(s, SirStmt::CfgGraph { .. }))
         || !stmts_have_const_int_array_lit(&func.body)

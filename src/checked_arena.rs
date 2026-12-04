@@ -5,6 +5,20 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_ARENA: AtomicU64 = AtomicU64::new(1);
+
+// Use the long-stable compare-exchange API rather than fetch_update/try_update:
+// this avoids deprecation warnings on new Rust without raising the minimum
+// toolchain version. Relaxed ordering suffices for allocating unique IDs.
+fn allocate_arena_id(counter: &AtomicU64) -> Option<u64> {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current.checked_add(1)?;
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some(current),
+            Err(observed) => current = observed,
+        }
+    }
+}
 #[derive(Debug,PartialEq,Eq)]
 pub struct Handle<T> { arena:u64, index:usize, generation:u64, marker:PhantomData<fn()->T> }
 impl<T> Copy for Handle<T> {}
@@ -23,7 +37,7 @@ struct Entry<T> { generation:u64, value:Option<T> }
 pub struct CheckedArena<T> { id:u64, entries:Vec<Entry<T>>, free:Vec<usize> }
 impl<T> CheckedArena<T> {
     pub fn new() -> Option<Self> {
-        let id = NEXT_ARENA.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).ok()?;
+        let id = allocate_arena_id(&NEXT_ARENA)?;
         Some(Self { id,entries:Vec::new(),free:Vec::new() })
     }
     pub fn insert(&mut self,value:T) -> Handle<T> {
@@ -57,6 +71,27 @@ impl<T> CheckedArena<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn arena_id_exhaustion_never_wraps() {
+        let counter = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(allocate_arena_id(&counter), Some(u64::MAX - 1));
+        assert_eq!(allocate_arena_id(&counter), None);
+        assert_eq!(allocate_arena_id(&counter), None);
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+    }
+    #[test]
+    fn concurrent_arena_ids_are_unique() {
+        let counter = AtomicU64::new(1);
+        let mut ids = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4).map(|_| {
+                let counter = &counter;
+                scope.spawn(move || (0..64).map(|_| allocate_arena_id(counter).unwrap()).collect::<Vec<_>>())
+            }).collect();
+            workers.into_iter().flat_map(|w| w.join().unwrap()).collect::<Vec<_>>()
+        });
+        ids.sort_unstable();
+        assert_eq!(ids, (1..=256).collect::<Vec<u64>>());
+    }
     #[test]
     fn generation_exhaustion_retires_slot() {
         let mut a=CheckedArena::new().unwrap();

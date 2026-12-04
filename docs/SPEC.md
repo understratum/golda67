@@ -34,6 +34,25 @@ Golda — статически типизированный компилируе
 - `enum Name { VariantA, VariantB = 10, ... }` — перечисление с обязательной проверкой полноты (`exhaustiveness`) в `match`.
 - `OwnedBuf` — **строгий линейный тип** владения динамическим буфером (создаётся через `alloc_buf(n)` и обязан быть ровно один раз освобождён через `free_buf(buf)` на каждом пути исполнения).
 
+### 3.1a. Shared scalar references и dependent declarations (P4 continuation)
+
+`&T`, `&local`, `*reference` добавлены для scalar referents; пока ссылка может
+быть использована, исходный local менять нельзя. После last use изменение снова
+допустимо. Несколько читающих aliases и generic `fn read[T](p: &T) -> T` разрешены.
+Aggregate/resource references и refined reference contracts ещё не реализованы.
+
+`dependent name : type = term` добавляет closed dependent declaration: Pi/Sigma,
+predicative universes, Eq/transport и Nat induction. Например:
+
+```golda
+dependent identity : Pi[A:U0] Pi[x:A] A = lam[A:U0] lam[x:A] x
+```
+
+Это настоящий dependent core, но пока **отдельный от runtime types**: его proofs
+не снимают runtime checks и не делают существующие interval annotations
+доказанными. Правила, budgets и открытый scope:
+[SHARED_REFERENCES_AND_DEPENDENT_TYPES.md](SHARED_REFERENCES_AND_DEPENDENT_TYPES.md).
+
 ### 3.2. Потоково-чувствительное сужение интервалов (Path-Sensitive Narrowing)
 Анализатор Golda вычисляет 128-битный интервал `[lo..hi]` для каждого выражения и автоматически уточняет интервалы переменных внутри веток `if` и после раннего `return`:
 - `if d > 0 { return x / d }` — внутри `then` доказано `d in [1..MAX_I64]`, деление разрешено.
@@ -155,8 +174,18 @@ macro swap_vals(a, b) {
 
 ### 9.1. Вещественная арифметика IEEE-754 `float`, `@fast_math` FMA и `@ulp_bound`
 - Тип `float` представлен 64-битным IEEE-754 `binary64` с отслеживанием статической верхней оценки ошибки округления `Type::Float(ulp_bound)` в системе типов.
-- Интринсик `@fast_math(expr)` локально разрешает алгебраическую контракцию `(a * b) + c -> SirExpr::Fma { a, b, c }` (аппаратная инструкция `vfmadd213sd` с единственным округлением и уменьшением ULP-границы), а `@ulp_bound(expr)` возвращает доказанную границу погрешности в ULP как `int` времени компиляции.
-- Преамбула `_start` настраивает регистр `MXCSR` (`ldmxcsr`, режимы `FTZ/DAZ` без ловушек денормализованных чисел).
+- `@fast_math(expr)` локально разрешает contraction `(a*b)+c -> Fma`, только если
+  обе операции разрешают contraction и CPU profile имеет FMA. Это изменение
+  rounding, не bitwise identity. На baseline fast-math expression может остаться
+  separate mul/add. `@ulp_bound(expr)` возвращает вычисленную frontend оценку;
+  независимый proof этих annotations пока не реализован.
+- x86 `_start` устанавливает `MXCSR=0x1F80`: round-to-nearest/ties-to-even,
+  masked exceptions, gradual underflow (FTZ/DAZ выключены).
+- Exact runtime `fma`/FmaF64 требуют FMA-capable profile; без него `E0902`, а не
+  nonfused fallback. Constant-folded FMA работает без этой runtime capability.
+  ScaleBiasF64 всегда two-rounding, включая vector chunks/tails.
+- Supported bounded contract, finite tests и открытые FP gates:
+  [FP_MACHINE_CONTRACT.md](FP_MACHINE_CONTRACT.md).
 
 ### 9.2. Конвейер оптимизаций `-O0..-O3` (`src/tiers.rs`)
 1. **Whole-Program IPO (`src/whole_prog.rs`)**: построение графа вызовов, преобразование хвостовой саморекурсии в `O(1)`-стековый регистровый цикл (`SirStmt::TailCallSelf`), слияние идентичных функций (`ICF`), cost-guided инлайнинг и удаление недостижимых функций.

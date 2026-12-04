@@ -1,0 +1,43 @@
+{
+  "binaries": {
+    "target/debug/golda": "c25c737d6ef21d66d336e57284597e727db715553197cea817e82e79f3987b17",
+    "target/release/golda": "1debb15816d12cd7ae0635a911a76628416ce0a65caada9e1fe5d33e42d7430b"
+  },
+  "capability_config": "selfhost/r1/capabilities.json",
+  "created_utc": "2026-12-04T13:45:58.189611+00:00",
+  "environment": {
+    "platform": "Linux-6.1.158+-x86_64-with-glibc2.36",
+    "python": "3.11.2",
+    "rust_min_stack": "16777216",
+    "rustflags": "-C linker=cc -C linker-features=-lld"
+  },
+  "full_build_tests": true,
+  "increment": "windows-process-launch-wait-capture",
+  "native_windows_execution": "NOT_RUN (no Windows host in this sandbox); shims are CPU/Win64 emulation, not native acceptance",
+  "passed": true,
+  "schema": "golda.r0.summary.v1",
+  "source_hashes": {
+    "docs/GOLDA_R1_PROCESS.md": "e54203e01f03c7162333d6092fd8de13e9f6ca412aa9e17dba4755ff5b7946d7",
+    "runtime/host/windows_process.gld": "7b7da275daf2fe824d652b93859e803c440947a17e89e0b21791f5ac981ace21",
+    "runtime/host/windows_process_x86.s": "42507c055b662f42f3993444bfd474d4599fc53865f8a3e51f278072234889d1",
+    "selfhost/r1/windows/process_probe.gld": "78817b364235e0a02036269a7185c32fe5e70713c494dad29db9af88b69f1c51",
+    "selfhost/tools/generate_windows_process.py": "5b434873af6aa78c6bf184a6549d606994fbcfd9947ba2c95d7550b9df6815f2",
+    "src/codegen_x86_64.rs": "c125acf70bf68a8128d9090ac02962ab4a808691b4470e56109b5cdefb840ca9",
+    "src/host_runtime_x86.rs": "3d3a04eea6656084c54a4bcee14cbf7f669137f586ac88bfce33d5f2fefdc785",
+    "src/lib.rs": "d44670f1c6a98888a1c6da70bc67eb4fe67de1df53538caa5734fd6d38ed9d44",
+    "src/pe64.rs": "0f444dabdf532fb876e1176882430ceebe0a48d46ba6b6d32573aedf7dc897ad",
+    "src/sir_verify.rs": "c157b330cec6da21d8dc06c95856f331517c10534b2136366797b463415d3646",
+    "src/stdlib.rs": "a3a839d08960e0dab3306bbf75365ed6aee86127382ec3d456aff62024a00e8f",
+    "src/windows_process_x86.rs": "5fdf51b0fbcb1d59e55b1e0e3d895585ddc8e96742da93a983f7369026db98b5",
+    "tests/support/windows_pe.rs": "b0de8aab87c662b01245c87c34ce41b2c0cf0aa36fee90fe09f0a75d614c473b",
+    "tests/support/windows_process_emulate.py": "12ae3c392325ee8344ed62654b3307b6e3c592ada72b1ef32b4caf70ad26ad81",
+    "tests/windows_process_tests.rs": "c2291343f4d636518b9adec6d8141971fc4273c00725515256681042a78cbe6b"
+  },
+  "tests": {
+    "cargo_test_binaries": 54,
+    "cargo_test_failures": 0,
+    "shim_receipt": "docs/GOLDA_R1_WINDOWS_PROCESS_EMULATION.json",
+    "windows_process_rust_gate": "3/3 PASS (160 PE images, layout/imports/guards)",
+    "windows_process_shim": "160/160 PASS"
+  }
+}

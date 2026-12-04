@@ -1166,6 +1166,8 @@ fn hoist_cfg_branch_chain_loads(
 }
 
 fn rewrite_expr_gvn_mem(expr: &mut SirExpr, state: &SsaMemState, report: &mut SuperoptReport) {
+    // An address operand denotes storage identity, not its current value.
+    if matches!(expr,SirExpr::StdCall {func:StdFn::SharedBorrow,..}){return;}
     // Bottom-up rewrite children first
     match expr {
         SirExpr::Unary { expr: a, .. }
@@ -1850,91 +1852,13 @@ fn is_pure_scalar_forwardable(e: &SirExpr) -> bool {
     }
 }
 
-fn count_slot_reads_expr(e: &SirExpr, target: usize) -> usize {
-    match e {
-        SirExpr::Var(s) => usize::from(*s == target),
-        SirExpr::Index { base_slot, idx, .. } => {
-            usize::from(*base_slot == target) + count_slot_reads_expr(idx, target)
-        }
-        SirExpr::SafeGetOr {
-            base_slot,
-            idx,
-            fallback,
-            ..
-        } => {
-            usize::from(*base_slot == target)
-                + count_slot_reads_expr(idx, target)
-                + count_slot_reads_expr(fallback, target)
-        }
-        SirExpr::FieldLoad { base_slot, .. } => usize::from(*base_slot == target),
-        SirExpr::ArrayLit { elems, .. } | SirExpr::StructLit { fields: elems, .. } => {
-            elems.iter().map(|x| count_slot_reads_expr(x, target)).sum()
-        }
-        SirExpr::ArrayRepeat { val, .. } => count_slot_reads_expr(val, target),
-        SirExpr::Unary { expr: a, .. }
-        | SirExpr::Popcnt(a)
-        | SirExpr::Tzcnt(a)
-        | SirExpr::Lzcnt(a)
-        | SirExpr::Bswap(a)
-        | SirExpr::Blsr(a)
-        | SirExpr::Blsi(a)
-        | SirExpr::Abs(a)
-        | SirExpr::ClosedFormSquareSum { end: a }
-        | SirExpr::ClosedFormXorZeroToN { end: a } => count_slot_reads_expr(a, target),
-        SirExpr::ClosedFormLinearSum { start, end, .. } => {
-            count_slot_reads_expr(start, target) + count_slot_reads_expr(end, target)
-        }
-        SirExpr::Binary { lhs, rhs, .. }
-        | SirExpr::FloatBin { lhs, rhs, .. }
-        | SirExpr::Rotl(lhs, rhs)
-        | SirExpr::Rotr(lhs, rhs)
-        | SirExpr::AndNot(lhs, rhs)
-        | SirExpr::Min(lhs, rhs)
-        | SirExpr::Max(lhs, rhs) => {
-            count_slot_reads_expr(lhs, target) + count_slot_reads_expr(rhs, target)
-        }
-        SirExpr::RuntimeDivMagic {
-            dividend,
-            divisor,
-            mul_slot,
-            shift_slot,
-        } => {
-            usize::from(*mul_slot == target)
-                + usize::from(*shift_slot == target)
-                + count_slot_reads_expr(dividend, target)
-                + count_slot_reads_expr(divisor, target)
-        }
-        SirExpr::Select {
-            cond: a,
-            then_val: b,
-            else_val: c,
-        }
-        | SirExpr::Fma { a, b, c } => {
-            count_slot_reads_expr(a, target)
-                + count_slot_reads_expr(b, target)
-                + count_slot_reads_expr(c, target)
-        }
-        SirExpr::Lea { base, index, .. } => {
-            base.as_ref().map_or(0, |b| count_slot_reads_expr(b, target))
-                + count_slot_reads_expr(index, target)
-        }
-        SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
-            args.iter().map(|a| count_slot_reads_expr(a, target)).sum()
-        }
-        SirExpr::ParReduce {
-            start,
-            end,
-            init,
-            body_expr,
-            ..
-        } => {
-            count_slot_reads_expr(start, target)
-                + count_slot_reads_expr(end, target)
-                + count_slot_reads_expr(init, target)
-                + count_slot_reads_expr(body_expr, target)
-        }
-        _ => 0,
-    }
+fn count_slot_reads_expr(e:&SirExpr,target:usize)->usize{
+    let implicit=match e{
+        SirExpr::Var(slot)|SirExpr::Index {base_slot:slot,..}|SirExpr::SafeGetOr {base_slot:slot,..}|SirExpr::FieldLoad {base_slot:slot,..}=>usize::from(*slot==target),
+        SirExpr::RuntimeDivMagic {mul_slot,shift_slot,..}=>usize::from(*mul_slot==target)+usize::from(*shift_slot==target),
+        _=>0,
+    };
+    implicit+crate::sir_verify::expr_children(e).map(|child|count_slot_reads_expr(child,target)).sum::<usize>()
 }
 
 fn count_slot_reads_stmt(s: &SirStmt, target: usize) -> usize {
@@ -2075,7 +1999,11 @@ fn subst_slot_in_expr(e: &mut SirExpr, target: usize, repl: &SirExpr) {
             }
             subst_slot_in_expr(index, target, repl);
         }
-        SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
+        SirExpr::ArrayRepeat {val,..}=>subst_slot_in_expr(val,target,repl),
+        SirExpr::RuntimeDivMagic {dividend,divisor,..}=>{subst_slot_in_expr(dividend,target,repl);subst_slot_in_expr(divisor,target,repl);},
+        SirExpr::Clamp(a,b,c)=>{subst_slot_in_expr(a,target,repl);subst_slot_in_expr(b,target,repl);subst_slot_in_expr(c,target,repl);},
+        SirExpr::ParReduce {iter_slot,start,end,init,body_expr,..}=>{subst_slot_in_expr(start,target,repl);subst_slot_in_expr(end,target,repl);subst_slot_in_expr(init,target,repl);if *iter_slot!=target{subst_slot_in_expr(body_expr,target,repl);}},
+        SirExpr::ArrayLit {elems:args,..}|SirExpr::StructLit {fields:args,..}|SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
             for a in args {
                 subst_slot_in_expr(a, target, repl);
             }
@@ -2090,6 +2018,7 @@ fn subst_slot_in_stmt_nonloop(s: &mut SirStmt, target: usize, repl: &SirExpr) ->
         | SirStmt::Assign { val: init, .. }
         | SirStmt::Expr(init)
         | SirStmt::Return(Some(init)) => {
+            if crate::sir_verify::takes_shared_address(init){return false;}
             subst_slot_in_expr(init, target, repl);
             true
         }
@@ -2098,6 +2027,7 @@ fn subst_slot_in_stmt_nonloop(s: &mut SirStmt, target: usize, repl: &SirExpr) ->
             idx,
             val,
         } if *base_slot != target => {
+            if crate::sir_verify::takes_shared_address(idx)||crate::sir_verify::takes_shared_address(val){return false;}
             subst_slot_in_expr(idx, target, repl);
             subst_slot_in_expr(val, target, repl);
             true
@@ -2119,6 +2049,7 @@ fn subst_slot_in_stmt_nonloop(s: &mut SirStmt, target: usize, repl: &SirExpr) ->
             {
                 return false;
             }
+            if crate::sir_verify::takes_shared_address(cond){return false;}
             subst_slot_in_expr(cond, target, repl);
             for x in then_body {
                 if !subst_slot_in_stmt_nonloop(x, target, repl) {
@@ -2133,6 +2064,7 @@ fn subst_slot_in_stmt_nonloop(s: &mut SirStmt, target: usize, repl: &SirExpr) ->
             true
         }
         SirStmt::TailCallSelf { args } => {
+            if args.iter().any(crate::sir_verify::takes_shared_address){return false;}
             for a in args {
                 subst_slot_in_expr(a, target, repl);
             }
@@ -2178,7 +2110,7 @@ fn forward_single_use_lets(mut stmts: Vec<SirStmt>, report: &mut SuperoptReport)
                     if can_subst {
                         let target_idx = i + 1 + rel_use;
                         let mut trial = stmts[target_idx].clone();
-                        if subst_slot_in_stmt_nonloop(&mut trial, slot, &init) {
+                        if subst_slot_in_stmt_nonloop(&mut trial, slot, &init)&&count_slot_reads_stmt(&trial,slot)==0 {
                             stmts[target_idx] = trial;
                             stmts.remove(i);
                             report.dce_eliminations += 1;
@@ -2285,7 +2217,7 @@ fn collect_expr_mem_mutations(e: &SirExpr, num_locals: usize, mems: &mut HashSet
             }
         }
         SirExpr::StdCall {
-            func: StdFn::SliceSet { .. },
+            func: StdFn::TryResizeBuf | StdFn::HostClockRead | StdFn::HostFstat | StdFn::HostLstat | StdFn::HostReadDir | StdFn::HostRead | StdFn::SretStore { .. } | StdFn::SliceSet { .. },
             args,
         } => {
             // Mutating through a slice variable may alias any local array/buffer in scope!
@@ -2300,15 +2232,17 @@ fn collect_expr_mem_mutations(e: &SirExpr, num_locals: usize, mems: &mut HashSet
             for a in args {
                 match a {
                     SirExpr::StdCall {
-                        func: StdFn::SliceFromArray | StdFn::SliceFromBuf,
+                        func: StdFn::SretBorrow | StdFn::SliceFromArray | StdFn::SliceFromBuf,
                         args: sargs,
                     } => {
                         if let Some(SirExpr::Var(bs)) = sargs.first() {
                             mems.insert(*bs);
                         }
                     }
-                    SirExpr::Var(_) => {
-                        // A slice `Var` passed to a call may alias a local array!
+                    SirExpr::Var(_) | SirExpr::Select {..} | SirExpr::Call {..} |
+                    SirExpr::StdCall {func:StdFn::SliceSubslice {..}|StdFn::FatPtrMake,args:_} => {
+                        // A slice variable, reborrow/subslice or returned view
+                        // may alias backing storage, not just its pointer slot.
                         for s in 0..num_locals {
                             mems.insert(s);
                         }

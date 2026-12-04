@@ -1,0 +1,16 @@
+import "project_heap.gld"
+import "project_diagnostic.gld"
+// Native adaptive source bundler, not an executable-producing compiler.
+fn main() -> int {
+    if host_arg_count() != 2 { return 64 }
+    let initial: [int; 4] = [64, 65536, 262144, 4096]
+    let limits: [int; 4] = [4096, 1048576, 16777216, 65536]
+    match project_bundle_heap(host_arg_at(1), 1, &initial, &limits) {
+        Err(error) => {
+            eprintln("project bundle failed")
+            project_error_number(error)
+            return 1
+        },
+        Ok(written) => { return 0 },
+    }
+}

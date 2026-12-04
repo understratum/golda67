@@ -267,6 +267,10 @@ pub fn supercompile_function(
     prog_strings: &[String],
     report: &mut SuperoptReport,
 ) {
+    // The static-memory driving lattice does not yet model partial external
+    // byte writes (including resize status outputs). Retain this function for other verified optimization passes;
+    // do not fabricate constant array contents across host reads or their calls.
+    if crate::host_runtime_x86::may_read_memory(&func.body,prior_funcs) {return;}
     let mut state = DriveEnv::new(prior_funcs, prog_strings);
     // Seed initial parameter intervals
     for (_, pty, slot) in &func.params {
@@ -917,6 +921,7 @@ impl<'a> DriveEnv<'a> {
                 }
                 rebuilt
             }
+            SirExpr::StdCall {func:StdFn::SharedBorrow,args}=>SirExpr::StdCall {func:StdFn::SharedBorrow,args},
             SirExpr::StdCall { func, args } => {
                 let d_args: Vec<SirExpr> = args
                     .into_iter()
@@ -969,7 +974,7 @@ impl<'a> DriveEnv<'a> {
                             }
                         }
                     }
-                    StdFn::SliceSet { .. }
+                    StdFn::SretStore { .. } | StdFn::SliceSet { .. }
                     | StdFn::ArraySort
                     | StdFn::ArrayReverse
                     | StdFn::BufWrite
@@ -1018,7 +1023,7 @@ impl<'a> DriveEnv<'a> {
                         match arg {
                             SirExpr::Var(s) => self.facts.invalidate_slot(*s),
                             SirExpr::StdCall {
-                                func: StdFn::SliceFromArray | StdFn::SliceFromBuf,
+                                func: StdFn::SretBorrow | StdFn::SliceFromArray | StdFn::SliceFromBuf,
                                 args: sargs,
                             } => {
                                 if let Some(SirExpr::Var(s)) = sargs.first() {
@@ -1261,6 +1266,7 @@ impl<'a> DriveEnv<'a> {
             return None;
         }
         let callee = self.prior_funcs.iter().find(|f| f.name == func_name)?;
+        if crate::sir_verify::has_shared_addresses(callee){return None;}
         if !callee.is_pure || callee.body.len() > 40 {
             return None;
         }
@@ -2456,7 +2462,7 @@ fn collect_mutated_slots_expr(e: &SirExpr, out: &mut Vec<usize>) {
     match e {
         SirExpr::StdCall {
             func:
-                StdFn::SliceSet { .. }
+                StdFn::SretStore { .. } | StdFn::SliceSet { .. }
                 | StdFn::ArraySort
                 | StdFn::ArrayReverse
                 | StdFn::BufWrite
@@ -2486,7 +2492,7 @@ fn collect_mutated_slots_expr(e: &SirExpr, out: &mut Vec<usize>) {
                         }
                     }
                     SirExpr::StdCall {
-                        func: StdFn::SliceFromArray | StdFn::SliceFromBuf,
+                        func: StdFn::SretBorrow | StdFn::SliceFromArray | StdFn::SliceFromBuf,
                         args: sargs,
                     } => {
                         if let Some(SirExpr::Var(s)) = sargs.first() {

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
-    CompiledProgram, LocalSlot, SirCfgBlock, SirCfgTerm, SirExpr, SirFunc, SirStmt, SuperoptReport,
+    CompiledProgram, Type, LocalSlot, SirCfgBlock, SirCfgTerm, SirExpr, SirFunc, SirStmt, SuperoptReport,
 };
 
 /// Whole-Program Optimizer (`src/whole_prog.rs`, Items #3 & #14):
@@ -133,12 +133,13 @@ fn run_identical_code_folding(prog: &mut CompiledProgram, report: &mut SuperoptR
 fn run_callgraph_inliner(prog: &mut CompiledProgram, report: &mut SuperoptReport) {
     // Identify inlineable expression-bodied or short pure single-return functions:
     // Case A: `fn foo(p0, p1, ...) -> T { return <expr>; }` (zero local allocations beyond params!)
-    let mut expr_callees: HashMap<String, (Vec<usize>, SirExpr)> = HashMap::new();
+    let mut expr_callees: HashMap<String, (Vec<(usize,Type)>, SirExpr)> = HashMap::new();
     // Case B: `fn foo(p0, ...) -> T { let ...; ...; return <expr>; }` (up to 6 simple `Let` bindings + `Return`)
     let mut block_callees: HashMap<String, (Vec<(usize, LocalSlot)>, Vec<(usize, SirExpr)>, SirExpr)> =
         HashMap::new();
 
     for f in &prog.funcs {
+        if crate::sir_verify::has_shared_addresses(f){continue;}
         if f.name == "main" || stmts_call_func(&f.body, &f.name) || has_tail_self(&f.body) {
             continue;
         }
@@ -146,7 +147,6 @@ fn run_callgraph_inliner(prog: &mut CompiledProgram, report: &mut SuperoptReport
         if f.params.iter().any(|(_, ty, _)| ty.qword_size(&[]) > 1) {
             continue;
         }
-        let param_slots: Vec<usize> = f.params.iter().map(|(_, _, s)| *s).collect();
 
         let mut cmov_synthesized_in_inliner = 0usize;
         let mut extract_terminal_ret_expr = |st: &SirStmt| -> Option<SirExpr> {
@@ -187,7 +187,7 @@ fn run_callgraph_inliner(prog: &mut CompiledProgram, report: &mut SuperoptReport
             if let Some(ret_e) = extract_terminal_ret_expr(&f.body[0]) {
                 if expr_cost_nodes(&ret_e) <= 28 {
                     report.branchless_selects += cmov_synthesized_in_inliner;
-                    expr_callees.insert(f.name.clone(), (param_slots, ret_e));
+                    expr_callees.insert(f.name.clone(), (f.params.iter().map(|(_,ty,s)|(*s,ty.clone())).collect(), ret_e));
                     continue;
                 }
             }
@@ -269,7 +269,7 @@ fn inline_in_stmts(
     stmts: Vec<SirStmt>,
     caller_name: &str,
     caller_locals: &mut Vec<LocalSlot>,
-    expr_callees: &HashMap<String, (Vec<usize>, SirExpr)>,
+    expr_callees: &HashMap<String, (Vec<(usize,Type)>, SirExpr)>,
     block_callees: &HashMap<String, (Vec<(usize, LocalSlot)>, Vec<(usize, SirExpr)>, SirExpr)>,
     func_param_slots: &HashMap<String, Vec<usize>>,
     count: &mut usize,
@@ -515,7 +515,7 @@ fn inline_in_expr(
     expr: SirExpr,
     caller_name: &str,
     caller_locals: &mut Vec<LocalSlot>,
-    expr_callees: &HashMap<String, (Vec<usize>, SirExpr)>,
+    expr_callees: &HashMap<String, (Vec<(usize,Type)>, SirExpr)>,
     block_callees: &HashMap<String, (Vec<(usize, LocalSlot)>, Vec<(usize, SirExpr)>, SirExpr)>,
     func_param_slots: &HashMap<String, Vec<usize>>,
     prelude: &mut Vec<SirStmt>,
@@ -543,22 +543,22 @@ fn inline_in_expr(
                 if pslots.len() == args.len() {
                     // Bind non-trivial arguments to fresh caller temporaries so each arg evaluates once!
                     let mut subst: HashMap<usize, SirExpr> = HashMap::new();
-                    for (&ps, arg_e) in pslots.iter().zip(args.into_iter()) {
+                    for ((ps, param_ty), arg_e) in pslots.iter().zip(args.into_iter()) {
                         if matches!(arg_e, SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::FloatBits(_) | SirExpr::Var(_))
                         {
-                            subst.insert(ps, arg_e);
+                            subst.insert(*ps, arg_e);
                         } else {
                             let tmp = caller_locals.len();
                             caller_locals.push(LocalSlot {
                                 name: format!("__inl_arg_{tmp}"),
-                                ty: crate::ast::Type::int(),
+                                ty: param_ty.clone(),
                                 qword_count: 1,
                             });
                             prelude.push(SirStmt::Let {
                                 slot: tmp,
                                 init: arg_e,
                             });
-                            subst.insert(ps, SirExpr::Var(tmp));
+                            subst.insert(*ps, SirExpr::Var(tmp));
                         }
                     }
                     *count += 1;
@@ -1152,8 +1152,8 @@ fn rewrite_call_targets(stmts: &mut [SirStmt], redirect: &HashMap<String, String
 }
 
 /// Zero-overhead `sret` ADT/Struct Call Inliner:
-/// Inlines non-recursive functions returning multi-qword ADTs/structs via `__sret: &mut [int]`,
-/// rewriting `SliceSet(__sret, k, val)` directly into `IndexAssign { base_slot: caller_arr, idx: k, val }`
+/// Inlines non-recursive functions returning nominal aggregates via `out<Schema>`,
+/// rewriting checked `SretStore` into typed `FieldAssign` on exact backing storage
 /// so `sroa_escape` scalarizes `Option[T]`, `Result[T, E]`, and generic structs to `0` memory operations!
 fn run_sret_inliner(prog: &mut CompiledProgram, report: &mut SuperoptReport) {
     let mut sret_callees: HashMap<String, (Vec<(usize, crate::ast::Type)>, usize, Vec<LocalSlot>, Vec<SirStmt>)> =
@@ -1399,7 +1399,7 @@ fn inline_sret_in_stmts(
                     &sret_callees[func_name];
                 if args.len() == reg_params.len() + 1 {
                     if let Some(SirExpr::StdCall {
-                        func: crate::stdlib::StdFn::SliceFromArray,
+                        func: crate::stdlib::StdFn::SretBorrow,
                         args: sargs,
                     }) = args.last()
                     {
@@ -1662,6 +1662,9 @@ fn remap_sret_body(
     let mut out = Vec::with_capacity(stmts.len());
     for st in stmts {
         match st {
+            SirStmt::Expr(SirExpr::StdCall {func:crate::stdlib::StdFn::SretStore {field},args}) if args.len()==2&&args[0]==SirExpr::Var(callee_sret_slot)=>{
+                out.push(SirStmt::FieldAssign {base_slot:caller_arr_slot,offset_slots:*field,val:remap_sret_expr(&args[1],slot_map)});
+            },
             SirStmt::Expr(SirExpr::StdCall {
                 func: crate::stdlib::StdFn::SliceSet { .. },
                 args,

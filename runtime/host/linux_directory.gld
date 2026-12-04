@@ -1,0 +1,94 @@
+// Linux byte-path policy: cwd-relative/absolute paths use OS lookup; no lexical
+// normalization, UTF-8 requirement, sandbox or recursive deletion. Keep close
+// explicit: fds are integers, not linear Golda owners.
+struct HostDirRecord {
+    next: int,
+    name_start: int,
+    name_end: int,
+    kind: u8,
+}
+
+fn host_mkdir_checked(path: str, mode: int) -> Result[int, int] {
+    let status = host_mkdir(path, mode)
+    if status < 0 { return Err(status) }
+    return Ok(status)
+}
+fn host_remove_checked(path: str, directory: bool) -> Result[int, int] {
+    let kind = if directory { 1 } else { 0 }
+    let status = host_remove(path, kind)
+    if status < 0 { return Err(status) }
+    return Ok(status)
+}
+fn host_rename_checked(source: str, destination: str) -> Result[int, int] {
+    let status = host_rename(source, destination)
+    if status < 0 { return Err(status) }
+    return Ok(status)
+}
+fn host_directory_open(path: str) -> Result[int, int] {
+    let fd = host_open_dir(path)
+    if fd < 0 { return Err(fd) }
+    return Ok(fd)
+}
+fn host_directory_read(fd: int, bytes: &mut [u8]) -> Result[int, int] {
+    let count = host_read_dir(fd, bytes)
+    if count < 0 { return Err(count) }
+    return Ok(count)
+}
+
+// Parse Linux dirent64 inside ONLY the returned prefix. Bounds are checked
+// independently of the syscall and caller-supplied used count. Preserve DT_UNKNOWN
+// and other d_type values: kind is a hint, not a verified file-type certificate.
+// Reject empty/slash-containing names; retain '.' and '..' for caller policy.
+fn host_directory_record(bytes: &[u8], at: int, used: int) -> Result[HostDirRecord, int] {
+    if used < 0 or used > len(bytes) or at < 0 or at > used { return Err(-22) }
+    if used - at < 24 { return Err(-5) }
+    let size = i64(bytes[at + 16]) + (i64(bytes[at + 17]) << 8)
+    if size < 24 or (size & 7) != 0 or size > used - at { return Err(-5) }
+    let next = at + size
+    let start = at + 19
+    let mut end = start
+    let mut terminated = false
+    while end < next and !terminated {
+        if bytes[end] == 0 {
+            terminated = true
+        } else {
+            if bytes[end] == 47 { return Err(-5) }
+            end = end + 1
+        }
+    }
+    if !terminated or end == start { return Err(-5) }
+    return Ok(HostDirRecord::{ next: next, name_start: start, name_end: end, kind: bytes[at + 18] })
+}
+
+test "R1 directory records use a bounded returned prefix" {
+    let mut bytes: [u8; 48] = [u8(0); 48]
+    let data: &mut [u8] = &mut bytes
+    data[16] = u8(24)
+    data[18] = u8(8)
+    data[19] = u8(97)
+    let entry = host_directory_record(data, 0, 24).unwrap_or(HostDirRecord::{ next: 0, name_start: 0, name_end: 0, kind: u8(0) })
+    assert(entry.next == 24)
+    assert(entry.name_start == 19)
+    assert(entry.name_end == 20)
+    assert(entry.kind == 8)
+    assert(host_directory_record(data, 0, 23).is_err())
+    assert(host_directory_record(data, 24, 24).is_err())
+    assert(host_directory_record(data, -1, 24).is_err())
+    assert(host_directory_record(data, 0, 49).is_err())
+}
+
+test "R1 malformed record length names and terminators are rejected" {
+    let mut bytes: [u8; 24] = [u8(65); 24]
+    let data: &mut [u8] = &mut bytes
+    data[16] = u8(24)
+    data[17] = u8(0)
+    assert(host_directory_record(data, 0, 24).is_err())
+    data[20] = u8(0)
+    data[19] = u8(47)
+    assert(host_directory_record(data, 0, 24).is_err())
+    data[19] = u8(0)
+    assert(host_directory_record(data, 0, 24).is_err())
+    data[19] = u8(97)
+    data[16] = u8(25)
+    assert(host_directory_record(data, 0, 24).is_err())
+}

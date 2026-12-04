@@ -981,7 +981,7 @@ pub fn sir_to_contract_expr(e: &SirExpr, slot_names: &HashMap<usize, String>) ->
 /// filesystem syscalls, sleep/clock syscalls, or process exit).
 pub fn std_fn_irq_violation(sfn: StdFn) -> Option<&'static str> {
     match sfn {
-        StdFn::AllocBuf | StdFn::FreeBuf => Some("heap/arena buffer allocation (`alloc_buf`/`free_buf`)"),
+        StdFn::EmptyBuf | StdFn::TryResizeBuf | StdFn::AllocBuf | StdFn::FreeBuf => Some("heap/arena buffer allocation (`alloc_buf`/`free_buf`)"),
         StdFn::DmaAlloc | StdFn::DmaFree => Some("dynamic DMA buffer allocation (`dma_alloc`/`dma_free`)"),
         StdFn::Print
         | StdFn::Println
@@ -992,6 +992,8 @@ pub fn std_fn_irq_violation(sfn: StdFn) -> Option<&'static str> {
         | StdFn::PrintJsonKvInt
         | StdFn::PrintJsonKvStr => Some("blocking OS console I/O syscall (`print`/`println`)"),
         StdFn::WriteFile => Some("blocking filesystem syscall (`write_file`)"),
+        StdFn::HostCreateNew | StdFn::HostRenameNew => Some("exclusive filesystem publication syscall"),
+        StdFn::HostClockRead => Some("checked OS clock syscall (`host_clock_read`)"),
         StdFn::ClockNs => Some("OS clock syscall (`clock_ns`)"),
         StdFn::Exit => Some("process termination syscall (`exit`)"),
         _ => None,

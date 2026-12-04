@@ -1,0 +1,74 @@
+import "linux_artifact.gld"
+
+// Linux x86-64 ELF64 ET_EXEC envelope for ALREADY EMITTED machine-code bytes.
+// One RX PT_LOAD plus non-executable GNU_STACK at 0x400000; entry is relative to code, NOT a file offset.
+// No assembler, linker, frontend, relocation, writable data or dynamic loader.
+fn host_elf64_word(header: &mut [u8], at: int, width: int, value: int) {
+    for i in 0..width { header[at + i] = u8((value >> (i * 8)) & 255) }
+}
+fn host_elf64_size(code: &[u8], entry: int) -> Result[int, int] {
+    if len(code) == 0 or entry < 0 or entry >= len(code) { return Err(-22) }
+    // Low canonical user address range; no address or signed-size overflow.
+    if len(code) > 140737484160847 { return Err(-75) }
+    return Ok(176 + len(code))
+}
+fn host_elf64_emit(fd: int, code: &[u8], entry: int) -> Result[int, int] {
+    let size = host_elf64_size(code, entry)?
+    let mut storage: [u8; 176] = [u8(0); 176]
+    let header: &mut [u8] = &mut storage
+    header[0] = u8(127)
+    header[1] = u8(69)
+    header[2] = u8(76)
+    header[3] = u8(70)
+    header[4] = u8(2)
+    header[5] = u8(1)
+    header[6] = u8(1)
+    host_elf64_word(header, 16, 2, 2)
+    host_elf64_word(header, 18, 2, 62)
+    host_elf64_word(header, 20, 4, 1)
+    host_elf64_word(header, 24, 8, 4194480 + entry)
+    host_elf64_word(header, 32, 8, 64)
+    host_elf64_word(header, 52, 2, 64)
+    host_elf64_word(header, 54, 2, 56)
+    host_elf64_word(header, 56, 2, 2)
+    host_elf64_word(header, 64, 4, 1)
+    host_elf64_word(header, 68, 4, 5)
+    host_elf64_word(header, 80, 8, 4194304)
+    host_elf64_word(header, 88, 8, 4194304)
+    host_elf64_word(header, 96, 8, size)
+    host_elf64_word(header, 104, 8, size)
+    host_elf64_word(header, 112, 8, 4096)
+    host_elf64_word(header, 120, 4, 1685382481)
+    host_elf64_word(header, 124, 4, 6)
+    host_elf64_word(header, 168, 8, 16)
+    host_write_all(fd, header, 0, 176)?
+    host_write_all(fd, code, 0, len(code))?
+    return Ok(size)
+}
+fn host_elf64_publish(stage: str, destination: str, code: &[u8], entry: int) -> HostPublication {
+    let mut valid = 0
+    match host_elf64_size(code, entry) {
+        Err(error) => { valid = error },
+        Ok(size) => {},
+    }
+    if valid != 0 { return HostPublication::{status: valid, cleanup: 0} }
+    let fd = host_create_new(stage)
+    if fd < 0 { return HostPublication::{status: fd, cleanup: 0} }
+    let mut work = 0
+    match host_elf64_emit(fd, code, entry) {
+        Err(error) => { work = error },
+        Ok(written) => {},
+    }
+    return host_artifact_finish(stage, destination, fd, work, HostArtifactKind::Executable)
+}
+
+test "ELF artifact rejects non-code entry offsets before touching stage" {
+    let code: [u8; 1] = [u8(195)]
+    let data: &[u8] = &code
+    assert(host_elf64_size(data, -1).is_err())
+    assert(host_elf64_size(data, 1).is_err())
+    assert(host_elf64_size(data.slice(0, 0), 0).is_err())
+    assert(host_elf64_size(data, 0).unwrap_or(-1) == 177)
+    let result = host_elf64_publish("bad\0stage", "bad\0destination", data, 1)
+    assert(result.status == -22 and result.cleanup == 0)
+}

@@ -1,0 +1,6 @@
+fn main() -> int {
+    let b = alloc_buf(1)
+    let bigger = grow_buf(b, 64)
+    free_buf(bigger)
+    return 0
+}

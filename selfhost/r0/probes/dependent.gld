@@ -1,0 +1,3 @@
+dependent identity : Pi[A:U0] Pi[x:A] A = lam[A:U0] lam[x:A] x
+dependent computed : Eq(Nat,app(app(identity,Nat),2),2) = refl(Nat,2)
+fn main() -> int { return 0 }

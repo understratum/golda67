@@ -613,6 +613,25 @@ fn main() {
                 Err(ve)=> { eprintln!("bounded translation validation error: {ve}"); process::exit(1); }
             };
             println!("bounded scalar translation checks: {validated} (0 = inconclusive/unsupported; not a formal proof)");
+            // Diagnostic-only dual-engine capsule. Do not replace the cheaper
+            // O3 tree gate or claim arbitrary-input equivalence from one case.
+            let cases=[golda::oracle_capsule::Case {id:0,arguments:vec![],fuel:50_000}];
+            match golda::oracle_capsule::ScalarCapsule::capture(&unopt,&prog,"main",&cases) {
+                Ok(capsule)=> {
+                    let report=capsule.replay();
+                    if report.has_mismatch() {
+                        eprintln!("scalar capsule mismatch: {report:?}");process::exit(1);
+                    }
+                    println!("tree/bytecode capsule: {} agreed case(s), {} inconclusive (scalar return only; not a formal proof)",report.agreements(),report.inconclusive());
+                    for case in &report.cases {
+                        if case.verdict==golda::oracle_capsule::Verdict::Inconclusive {
+                            println!("  case {}: baseline={:?}, candidate={:?}",case.id,case.baseline,case.candidate);
+                        }
+                    }
+                }
+                Err(reason)=>println!("tree/bytecode capsule: inconclusive during preparation: {reason:?}"),
+            }
+
             let us = t0.elapsed().as_micros();
             println!(
                 "\x1b[32;1m✓ OK\x1b[0m `{}` verified LL(1) ({} conflicts) + SIR-checked in \x1b[1m{} µs\x1b[0m ({} fn(s), {} bounds proof(s), {:?}, CPU `{}`)",

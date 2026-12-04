@@ -1,7 +1,13 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RefKind { Int, Bool, Float }
 use crate::ast::{ComptimeVal, Interval};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StdFn {
+    SretBorrow, // Address of exact nominal aggregate backing storage, write-only capability.
+    SretStore { field:usize }, // Typed physical word at a validated nominal field.
+    SharedBorrow, // Address of a stable, initialized scalar local.
+    SharedRead { kind: RefKind },
     // I/O & Formatting (std.io)
     Print,
     Println,
@@ -66,6 +72,8 @@ pub enum StdFn {
     ArraySort,
     BinarySearch,
     ArrayReverse,
+    EmptyBuf, // Linear zero-capacity owner, no allocation; Linux/Windows x86-64
+    TryResizeBuf, // consumes old; returns new or unchanged old; status[0]=0/-errno
     AllocBuf,   // Returns linear OwnedBuf
     BufWrite,   // Bounds-safe write to OwnedBuf
     BufRead,    // Bounds-safe read from OwnedBuf
@@ -111,6 +119,31 @@ pub enum StdFn {
     BlackBox,   // Prevents constant-folding in benchmarks while preserving runtime value!
     Exit,
     WriteFile,
+    // R1 Linux-only checked host boundary. Explicit -errno/status, no raw pointers.
+    HostEnvCount, // immutable inherited process snapshot; count or Windows init error
+    HostEnvAt, // raw entry, immutable process-lifetime str (Windows strict UTF-8)
+    HostArgCount,
+    HostArgAt,
+    HostOpen,
+    HostReadByte,
+    HostWriteByte,
+    HostClose,
+    HostRun, // (path, packed NUL-terminated argv bytes, stdin/out/err fd) -> raw wait status/-errno
+    HostMkdir,
+    HostRemove, // kind 0: unlink file/symlink, 1: remove empty directory
+    HostRename,
+    HostOpenDir,
+    HostCreateNew, // exclusive 0600 file create, no final symlink follow
+    HostRenameNew, // atomic renameat2(RENAME_NOREPLACE), no clobber/fallback
+    HostClockRead, // (clock id 1/7, initialized u8 storage) -> 16/-errno
+    HostSeek, // (fd, signed offset, whence 0..2) -> absolute offset/-errno
+    HostTruncate, // (fd, nonnegative length) -> 0/-errno; position unchanged
+    HostFstat, // (fd, &mut [u8]) -> 144-byte Linux x86-64 stat / -errno
+    HostLstat, // (path, &mut [u8]) -> 144-byte Linux x86-64 stat / -errno; no final symlink follow
+    HostReadDir, // (fd, &mut [u8]) -> getdents64 bytes / EOF 0 / -errno
+    HostChmod, // (path, permission bits 0..0777) -> 0/-errno
+    HostRead,  // (fd, &mut [u8], offset, count) -> bytes/EOF(0)/-errno
+    HostWrite, // (fd, &[u8], offset, count) -> bytes/-errno (may be short)
     Fence,
 
     // Testing & Assertions (std.test)
@@ -121,7 +154,7 @@ pub enum StdFn {
     // v0.3 Next-Gen Numerical, SIMD Data Structures & Serialization (Items #17, #18, #19)
     Fma,             // Fused multiply-add `fma(a, b, c) -> float` (`vfmadd213sd` / IEEE exact)
     Fsqrt,           // Hardware `sqrtsd` (`fsqrt(x) -> float`)
-    RsqrtFast,       // Fast reciprocal sqrt + Newton-Raphson refinement (`rsqrt_fast(x) -> float`)
+    RsqrtFast,       // Full binary64-domain RN(1 / RN(sqrt(x))) (`rsqrt_fast(x) -> float`)
     FloatToBits,     // Zero-cost bitcast `float -> int` (`movq rax, xmm0`)
     BitsToFloat,     // Zero-cost bitcast `int -> float` (`movq xmm0, rax`)
     IntToFloat,      // `cvtsi2sd` (`int -> float`)
@@ -170,6 +203,7 @@ pub enum StdFn {
     FileSize,
     BufCopy,
     BufFill,
+    BytesAsStr, // readonly borrowed byte-string view; u8 encoding only, no UTF-8 decoding
     StrSlice,
     StrTrim,
     StrEqIgnoreCase,
@@ -201,6 +235,16 @@ pub enum StdFn {
 }
 
 impl StdFn {
+    pub fn requires_linux_host(self)->bool {
+        matches!(self,Self::HostClockRead|Self::HostReadByte|Self::HostWriteByte|Self::HostRun|Self::HostChmod|Self::HostRename)
+    }
+
+    /// Intrinsics whose only implemented host encoding is Linux. `HostRun` has a
+    /// separate Win64 B0 encoding, so it is excluded from this stricter gate.
+    pub fn linux_only_host(self)->bool {
+        self.requires_linux_host() && !matches!(self,Self::HostRun)
+    }
+
     pub fn resolve(module: Option<&str>, name: &str) -> Option<StdFn> {
         match (module, name) {
             // Top-level prelude + std.io
@@ -269,6 +313,8 @@ impl StdFn {
             (Some("mem") | Some("array"), "sort") => Some(StdFn::ArraySort),
             (Some("mem") | Some("array"), "binary_search") => Some(StdFn::BinarySearch),
             (Some("mem") | Some("array"), "reverse") => Some(StdFn::ArrayReverse),
+            (None | Some("mem"), "empty_buf") => Some(StdFn::EmptyBuf),
+            (None | Some("mem"), "try_resize_buf") => Some(StdFn::TryResizeBuf),
             (None | Some("mem"), "alloc_buf") | (Some("mem") | Some("heap"), "alloc") => {
                 Some(StdFn::AllocBuf)
             }
@@ -329,6 +375,30 @@ impl StdFn {
             (None | Some("sys") | Some("os") | Some("process") | Some("posix"), "getpid") => {
                 Some(StdFn::GetPid)
             }
+            (None | Some("process"), "host_env_count") => Some(StdFn::HostEnvCount),
+            (None | Some("process"), "host_env_at") => Some(StdFn::HostEnvAt),
+            (None | Some("process"), "host_arg_count") => Some(StdFn::HostArgCount),
+            (None | Some("process"), "host_arg_at") => Some(StdFn::HostArgAt),
+            (None | Some("fs"), "host_open") => Some(StdFn::HostOpen),
+            (None | Some("fs"), "host_read_byte") => Some(StdFn::HostReadByte),
+            (None | Some("fs"), "host_write_byte") => Some(StdFn::HostWriteByte),
+            (None | Some("process"), "host_run") => Some(StdFn::HostRun),
+            (None | Some("fs"), "host_mkdir") => Some(StdFn::HostMkdir),
+            (None | Some("fs"), "host_remove") => Some(StdFn::HostRemove),
+            (None | Some("fs"), "host_create_new") => Some(StdFn::HostCreateNew),
+            (None | Some("fs"), "host_rename_new") => Some(StdFn::HostRenameNew),
+            (None | Some("fs"), "host_rename") => Some(StdFn::HostRename),
+            (None | Some("fs"), "host_open_dir") => Some(StdFn::HostOpenDir),
+            (None | Some("time"), "host_clock_read") => Some(StdFn::HostClockRead),
+            (None | Some("fs"), "host_seek") => Some(StdFn::HostSeek),
+            (None | Some("fs"), "host_truncate") => Some(StdFn::HostTruncate),
+            (None | Some("fs"), "host_fstat") => Some(StdFn::HostFstat),
+            (None | Some("fs"), "host_lstat") => Some(StdFn::HostLstat),
+            (None | Some("fs"), "host_read_dir") => Some(StdFn::HostReadDir),
+            (None | Some("fs"), "host_chmod") => Some(StdFn::HostChmod),
+            (None | Some("fs"), "host_read") => Some(StdFn::HostRead),
+            (None | Some("fs"), "host_write") => Some(StdFn::HostWrite),
+            (None | Some("fs"), "host_close") => Some(StdFn::HostClose),
             (None | Some("fs"), "write_file") => Some(StdFn::WriteFile),
             (None | Some("fs"), "file_exists") | (Some("fs"), "exists") => Some(StdFn::FileExists),
             (None | Some("fs"), "file_size") | (Some("fs"), "size") => Some(StdFn::FileSize),
@@ -380,6 +450,7 @@ impl StdFn {
             }
             (None | Some("str") | Some("unicode"), "utf8_is_valid") => Some(StdFn::Utf8IsValid),
             (None | Some("str") | Some("fmt"), "parse_float") => Some(StdFn::StrParseFloat),
+            (None | Some("str"), "bytes_as_str") => Some(StdFn::BytesAsStr),
             (None | Some("str"), "str_slice") | (Some("str"), "slice") => Some(StdFn::StrSlice),
             (None | Some("str") | Some("ascii"), "str_trim") | (Some("str"), "trim") => {
                 Some(StdFn::StrTrim)
@@ -416,10 +487,11 @@ impl StdFn {
             "buf_write", "buf_read", "buf_len", "buf_copy", "buf_fill", "free_buf",
             "claim_device", "release_device", "mmio_read", "mmio_write",
             "dma_alloc", "dma_read", "dma_write", "dma_submit", "dma_complete", "dma_free",
-            "str_len", "str_byte_at", "str_eq", "str_slice", "str_trim",
+            "bytes_as_str", "str_len", "str_byte_at", "str_eq", "str_slice", "str_trim",
             "str_eq_ignore_case", "str_hash64", "parse_int", "parse_float",
             "fnv1a_64", "wyhash64", "splitmix64", "crc32", "crc32c",
-            "clock_ns", "rdtsc", "getpid", "file_exists", "file_size", "write_file",
+            "host_env_count", "host_env_at", "host_arg_count", "host_arg_at", "host_open", "host_read_byte", "host_write_byte", "host_close", "host_read", "host_write", "host_run", "host_chmod", "host_mkdir", "host_remove", "host_rename", "host_open_dir", "host_read_dir", "host_lstat", "host_seek", "host_truncate", "host_fstat",
+            "empty_buf", "try_resize_buf", "host_create_new", "host_rename_new", "host_clock_read", "clock_ns", "rdtsc", "getpid", "file_exists", "file_size", "write_file",
             "spin_loop_hint", "atomic_load", "atomic_store", "atomic_fetch_add", "atomic_cas",
             "black_box", "exit", "assert", "assert_eq", "assert_ne",
         ]
@@ -428,7 +500,9 @@ impl StdFn {
     pub fn is_pure(&self) -> bool {
         !matches!(
             self,
-            StdFn::Print
+            StdFn::HostCreateNew | StdFn::HostRenameNew | StdFn::HostClockRead | StdFn::HostEnvCount | StdFn::HostEnvAt | StdFn::HostArgCount | StdFn::HostArgAt | StdFn::HostOpen | StdFn::HostReadByte | StdFn::HostWriteByte | StdFn::HostClose | StdFn::HostRead | StdFn::HostWrite | StdFn::HostRun | StdFn::HostChmod | StdFn::HostMkdir | StdFn::HostRemove | StdFn::HostRename | StdFn::HostOpenDir | StdFn::HostReadDir | StdFn::HostLstat | StdFn::HostSeek | StdFn::HostTruncate | StdFn::HostFstat
+                | StdFn::SretStore {..}
+                | StdFn::Print
                 | StdFn::Println
                 | StdFn::Eprintln
                 | StdFn::PrintInt
@@ -450,6 +524,7 @@ impl StdFn {
                 | StdFn::AtomicStore
                 | StdFn::AtomicFetchAdd
                 | StdFn::AtomicCas
+                | StdFn::EmptyBuf | StdFn::TryResizeBuf
                 | StdFn::AllocBuf
                 | StdFn::BufWrite
                 | StdFn::BufCopy
@@ -542,6 +617,9 @@ impl StdFn {
 
     /// Evaluates any pure `std` function at compile time (for `comptime` and automatic superoptimization).
     pub fn eval_comptime(&self, args: &[ComptimeVal]) -> Option<ComptimeVal> {
+        // This legacy Option API declines folding on work/representation
+        // limits; None must never be interpreted as an equivalence proof.
+        if !self.source_arity().accepts(args.len()) || !bounded_comptime_inputs(args) { return None; }
         let i = |idx: usize| -> Option<i64> {
             match args.get(idx)? {
                 ComptimeVal::Int(v) => Some(*v),
@@ -637,7 +715,7 @@ impl StdFn {
                 if b <= 0 {
                     return Some(ComptimeVal::Int(0));
                 }
-                Some(ComptimeVal::Int((a + b - 1) / b))
+                Some(ComptimeVal::Int(((a as i128 + b as i128 - 1) / b as i128) as i64))
             }
             StdFn::ModPow => {
                 let (base, mut exp, m) = (i(0)? as i128, i(1)?, i(2)? as i128);
@@ -660,13 +738,15 @@ impl StdFn {
                 if n <= 0 {
                     return Some(ComptimeVal::Int(0));
                 }
-                let (mut a, mut b) = (0i64, 1i64);
-                for _ in 1..n {
-                    let next = a.wrapping_add(b);
-                    a = b;
-                    b = next;
+                // Fast doubling preserves wrapping-i64 semantics while taking
+                // at most 63 steps even for adversarial i64::MAX input.
+                let (mut a,mut b)=(0i64,1i64);
+                for bit in (0..63).rev() {
+                    let c=a.wrapping_mul(b.wrapping_mul(2).wrapping_sub(a));
+                    let d=a.wrapping_mul(a).wrapping_add(b.wrapping_mul(b));
+                    if (n>>bit)&1==0 { a=c;b=d; } else { a=d;b=c.wrapping_add(d); }
                 }
-                Some(ComptimeVal::Int(b))
+                Some(ComptimeVal::Int(a))
             }
             StdFn::Factorial => {
                 let n = i(0)?;
@@ -685,9 +765,10 @@ impl StdFn {
                     return Some(ComptimeVal::Int(0));
                 }
                 let k = k.min(n - k);
+                if k>4096 { return None; }
                 let mut res: i128 = 1;
                 for j in 0..k {
-                    res = res * (n - j) as i128 / (j + 1) as i128;
+                    res = res.checked_mul((n-j) as i128)? / (j+1) as i128;
                 }
                 Some(ComptimeVal::Int(res as i64))
             }
@@ -703,7 +784,9 @@ impl StdFn {
                     return Some(ComptimeVal::Bool(false));
                 }
                 let mut d = 5i64;
+                let mut budget=100_000usize;
                 while (d as i128) * (d as i128) <= n as i128 {
+                    budget=budget.checked_sub(1)?;
                     if n % d == 0 || n % (d + 2) == 0 {
                         return Some(ComptimeVal::Bool(false));
                     }
@@ -722,7 +805,7 @@ impl StdFn {
                 Some(ComptimeVal::Int(sign * val))
             }
             StdFn::CosFixed => {
-                let deg = (i(0)? + 90).rem_euclid(360);
+                let deg = (i(0)?.rem_euclid(360) + 90).rem_euclid(360);
                 let sign = if deg >= 180 { -1i64 } else { 1i64 };
                 let x = if deg >= 180 { deg - 180 } else { deg };
                 let p = x * (180 - x);
@@ -732,7 +815,7 @@ impl StdFn {
             StdFn::Lerp => {
                 // lerp(a, b, t_permille) where t in 0..1000
                 let (a, b, t) = (i(0)?, i(1)?, i(2)?);
-                Some(ComptimeVal::Int(a + ((b - a) * t) / 1000))
+                Some(ComptimeVal::Int((a as i128 + (b as i128-a as i128).checked_mul(t as i128)?/1000) as i64))
             }
             StdFn::WrappingAdd => Some(ComptimeVal::Int(i(0)?.wrapping_add(i(1)?))),
             StdFn::WrappingMul => Some(ComptimeVal::Int(i(0)?.wrapping_mul(i(1)?))),
@@ -965,7 +1048,7 @@ impl StdFn {
             }
             StdFn::Base64EncodedLen => {
                 let n = i(0)?.max(0);
-                Some(ComptimeVal::Int(((n + 2) / 3) * 4))
+                Some(ComptimeVal::Int((((n as i128 + 2) / 3) * 4) as i64))
             }
             StdFn::Fma => {
                 let f = |idx: usize| match args.get(idx)? {
@@ -989,11 +1072,7 @@ impl StdFn {
                     ComptimeVal::Int(v) => *v as f64,
                     _ => return None,
                 };
-                let est = (1.0f32 / (fv as f32).sqrt()) as f64;
-                // 2 Newton-Raphson iterations: y_{n+1} = y_n * (1.5 - 0.5 * x * y_n^2)
-                let y1 = est * (1.5 - 0.5 * fv * est * est);
-                let y2 = y1 * (1.5 - 0.5 * fv * y1 * y1);
-                Some(ComptimeVal::FloatBits(y2.to_bits()))
+                Some(ComptimeVal::FloatBits((1.0/fv.sqrt()).to_bits()))
             }
             StdFn::FloatToBits => match args.first()? {
                 ComptimeVal::FloatBits(b) => Some(ComptimeVal::Int(*b as i64)),
@@ -1032,14 +1111,8 @@ impl StdFn {
                     ComptimeVal::Int(v) => *v as f64,
                     _ => return None,
                 };
-                let out = match self {
-                    StdFn::Fabs => fv.abs(),
-                    StdFn::Ffloor => fv.floor(),
-                    StdFn::Fceil => fv.ceil(),
-                    StdFn::Ftrunc => fv.trunc(),
-                    _ => fv.round_ties_even(),
-                };
-                Some(ComptimeVal::FloatBits(out.to_bits()))
+                let bits=if *self==StdFn::Fabs{fv.to_bits()&0x7fff_ffff_ffff_ffff}else{crate::fp_policy::round(fv.to_bits(),*self)};
+                Some(ComptimeVal::FloatBits(bits))
             }
             StdFn::Fmin | StdFn::Fmax | StdFn::Copysign => {
                 let f = |idx: usize| match args.get(idx)? {
@@ -1049,8 +1122,8 @@ impl StdFn {
                 };
                 let (a, b) = (f(0)?, f(1)?);
                 let out = match self {
-                    StdFn::Fmin => a.min(b),
-                    StdFn::Fmax => a.max(b),
+                    StdFn::Fmin => f64::from_bits(crate::fp_policy::minmax(a.to_bits(),b.to_bits(),true)),
+                    StdFn::Fmax => f64::from_bits(crate::fp_policy::minmax(a.to_bits(),b.to_bits(),false)),
                     _ => a.copysign(b),
                 };
                 Some(ComptimeVal::FloatBits(out.to_bits()))
@@ -1078,4 +1151,42 @@ impl StdFn {
             _ => None,
         }
     }
+}
+
+/// Bound all input-driven scans and recursive clones before entering a fold.
+/// Limits apply to this intrinsic call, not total compiler allocations.
+fn bounded_comptime_inputs(args:&[ComptimeVal])->bool {
+    let mut nodes=100_000usize;
+    let mut bytes=1024*1024usize;
+    if args.len()>nodes { return false; }
+    // Common scalar/string folds do not need a heap worklist.
+    if args.iter().all(|v|!matches!(v,ComptimeVal::Array(_)|ComptimeVal::Struct(_,_))) {
+        for v in args {
+            if let ComptimeVal::Str(s)=v {
+                let Some(n)=bytes.checked_sub(s.len()) else { return false; };bytes=n;
+            }
+        }
+        return true;
+    }
+    let mut pending:Vec<_>=args.iter().map(|v|(v,0usize)).collect();
+    while let Some((v,depth))=pending.pop() {
+        if depth>64 || nodes==0 { return false; } nodes-=1;
+        match v {
+            ComptimeVal::Str(s)=> { let Some(n)=bytes.checked_sub(s.len()) else { return false; };bytes=n; }
+            ComptimeVal::Array(a)=> {
+                if a.len()>nodes.saturating_sub(pending.len()) { return false; }
+                pending.extend(a.iter().map(|v|(v,depth+1)));
+            }
+            ComptimeVal::Struct(name,fields)=> {
+                let Some(n)=bytes.checked_sub(name.len()) else { return false; };bytes=n;
+                if fields.len()>nodes.saturating_sub(pending.len()) { return false; }
+                for (name,v) in fields {
+                    let Some(n)=bytes.checked_sub(name.len()) else { return false; };bytes=n;
+                    pending.push((v,depth+1));
+                }
+            }
+            ComptimeVal::Int(_)|ComptimeVal::FloatBits(_)|ComptimeVal::Bool(_)|ComptimeVal::Void=>{}
+        }
+    }
+    true
 }

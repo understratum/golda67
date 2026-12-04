@@ -1,0 +1,36 @@
+// Windows publication: caller owns a private/trusted staging directory and a
+// newly created regular file. host_rename_new/host_remove/host_close all have
+// Win64 B0 encodings. No hostile-directory race protection, fsync durability
+// or replace mode beyond MoveFileExW MOVEFILE_REPLACE_EXISTING semantics.
+struct HostPublication { status: int, cleanup: int }
+fn host_create_new_checked(path: str) -> Result[int, int] {
+    let fd = host_create_new(path)
+    if fd < 0 { return Err(fd) }
+    return Ok(fd)
+}
+fn host_rename_new_checked(source: str, destination: str) -> Result[int, int] {
+    let status = host_rename_new(source, destination)
+    if status < 0 { return Err(status) }
+    return Ok(status)
+}
+// Exactly one close; never retry close on failure. work_status is 0/-errno.
+// On failure unlink ONLY the staging name this caller created. Report both the
+// primary error and cleanup failure; cleanup failure may leave an orphan stage.
+fn host_publication_finish(stage: str, destination: str, fd: int, work_status: int) -> HostPublication {
+    let closed = host_close(fd)
+    let work = if work_status > 0 { -22 } else { work_status }
+    let ready = if work == 0 { closed } else { work }
+    let status = if ready == 0 { host_rename_new(stage, destination) } else { ready }
+    let mut cleanup = 0
+    if status != 0 {
+        let removed = host_remove(stage, 0)
+        if removed < 0 { cleanup = removed }
+    }
+    return HostPublication::{status: status, cleanup: cleanup}
+}
+
+test "R1 windows publication paths reject interior NUL before lookup" {
+    assert(host_create_new("not-created\0suffix") == -22)
+    assert(host_rename_new("not-renamed\0suffix", "destination") == -22)
+    assert(host_rename_new("not-renamed", "destination\0suffix") == -22)
+}

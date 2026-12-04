@@ -1,0 +1,142 @@
+import "windows_project_source_map.gld"
+import "windows_project_diagnostic.gld"
+
+// Checked ASCII output; arbitrary path bytes are escaped, never interpreted as
+// terminal controls. Return write errno, not success after a truncated record.
+fn project_diag_text(fd: int, text: str) -> Result[int, int] {
+    for i in 0..len(text) {
+        let status = windows_diag_put(fd, str_byte_at(text, i))
+        if status < 0 { return Err(status) }
+    }
+    return Ok(0)
+}
+fn project_diag_number(fd: int, number: int) -> Result[int, int] {
+    let mut digits: [u8; 20] = [u8(0); 20]
+    let data: &mut [u8] = &mut digits
+    let mut value = number
+    let mut used = 0
+    while true {
+        let digit = value % 10
+        data[used] = u8(48 + if digit < 0 { 0 - digit } else { digit })
+        used = used + 1
+        value = value / 10
+        if value == 0 { break }
+    }
+    if number < 0 { project_diag_text(fd, "-")? }
+    while used > 0 {
+        used = used - 1
+        let status = windows_diag_put(fd, i64(data[used]))
+        if status < 0 { return Err(status) }
+    }
+    return Ok(0)
+}
+fn project_diag_path(fd: int, path: &[u8]) -> Result[int, int] {
+    project_diag_text(fd, "\"")?
+    for i in 0..len(path) {
+        let byte = i64(path[i])
+        if byte >= 32 and byte <= 126 and byte != 34 and byte != 92 {
+            let status = windows_diag_put(fd, byte)
+            if status < 0 { return Err(status) }
+        } else {
+            project_diag_text(fd, "\\x")?
+            let high = byte / 16
+            let low = byte % 16
+            let first = windows_diag_put(fd, if high < 10 { 48 + high } else { 87 + high })
+            if first < 0 { return Err(first) }
+            let second = windows_diag_put(fd, if low < 10 { 48 + low } else { 87 + low })
+            if second < 0 { return Err(second) }
+        }
+    }
+    project_diag_text(fd, "\"")?
+    return Ok(0)
+}
+fn project_diag_position(fd: int, path: &[u8], offset: int, line: int, column: int) -> Result[int, int] {
+    project_diag_path(fd, path)?
+    project_diag_text(fd, ":")?
+    project_diag_number(fd, line)?
+    project_diag_text(fd, ":")?
+    project_diag_number(fd, column)?
+    project_diag_text(fd, " byte ")?
+    project_diag_number(fd, offset)?
+    return Ok(0)
+}
+// Compiler-facing mapped span renderer. Invalid/cross-fragment spans fail
+// BEFORE output. Uses snapshot paths/positions, never reopens changed files.
+fn project_render_span(fd: int, paths: &[u8], sources: &[u8], nodes: &[int], order: &[int], start: int, end: int) -> Result[int, int] {
+    let span = project_map_span(paths, sources, nodes, order, start, end)?
+    let at = span.node * 8
+    let begin = nodes[at + 2]
+    project_diag_text(fd, "source ")?
+    project_diag_position(fd, paths.slice(begin, begin + nodes[at + 3]), span.start, span.line, span.column)?
+    project_diag_text(fd, "..")?
+    project_diag_number(fd, span.end)?
+    project_diag_text(fd, " (byte columns)\n")?
+    return Ok(0)
+}
+// Read only an optional context captured by project_graph. Diagnostic output
+// has its OWN errno; it never replaces the graph's primary failure code.
+fn project_render_load_error(fd: int, entry: str, paths: &[u8], sources: &[u8], nodes: &[int], state: &[int], scratch: &[u8], error: int) -> Result[int, int] {
+    if len(state) < 8 { return Err(-22) }
+    let phase = state[4]
+    let node = state[5]
+    let anchor = state[6]
+    let candidate = state[7]
+    if phase < 1 or phase > 4 or candidate < 0 or candidate > len(scratch) { return Err(-22) }
+    if phase > 1 {
+        if node < 0 or node >= len(nodes) / 8 or node >= state[0] { return Err(-22) }
+        let at = node * 8
+        let path = nodes[at + 2]
+        let count = nodes[at + 3]
+        let base = nodes[at + 4]
+        let size = nodes[at + 5]
+        if path < 0 or path > len(paths) or count < 1 or count > len(paths) - path { return Err(-22) }
+        if base < 0 or base > len(sources) or size < 0 or size > len(sources) - base { return Err(-22) }
+        if anchor < 0 or anchor > size { return Err(-22) }
+    }
+    project_diag_text(fd, "project load error ")?
+    project_diag_number(fd, error)?
+    project_diag_text(fd, "\n")?
+    if phase == 1 {
+        // entry is a process-lifetime string. Escape via checked bytes without
+        // manufacturing a source slice from its raw address.
+        project_diag_text(fd, "entry \"")?
+        for i in 0..len(entry) {
+            let byte = str_byte_at(entry, i)
+            if byte >= 32 and byte <= 126 and byte != 34 and byte != 92 {
+                let status = windows_diag_put(fd, byte)
+                if status < 0 { return Err(status) }
+            } else {
+                project_diag_text(fd, "\\x")?
+                let high = byte / 16
+                let low = byte % 16
+                let first = windows_diag_put(fd, if high < 10 { 48 + high } else { 87 + high })
+                if first < 0 { return Err(first) }
+                let second = windows_diag_put(fd, if low < 10 { 48 + low } else { 87 + low })
+                if second < 0 { return Err(second) }
+            }
+        }
+        project_diag_text(fd, "\"\n")?
+    } else {
+        let at = node * 8
+        let base = nodes[at + 4]
+        let size = nodes[at + 5]
+        let point = project_map_position(sources.slice(base, base + size), node, anchor, 1)
+        project_diag_text(fd, if phase == 2 { "scan anchor " } else { "import anchor " })?
+        let begin = nodes[at + 2]
+        project_diag_position(fd, paths.slice(begin, begin + nodes[at + 3]), anchor, point.line, point.column)?
+        project_diag_text(fd, " (byte columns)\n")?
+        if phase == 4 {
+            project_diag_text(fd, "candidate ")?
+            project_diag_path(fd, scratch.slice(0, candidate))?
+            project_diag_text(fd, "\n")?
+        }
+    }
+    return Ok(0)
+}
+
+test "source diagnostic output errors remain explicit" {
+    assert(project_diag_text(-1, "diagnostic").is_err())
+    assert(project_diag_number(-1, 0x8000000000000000).is_err())
+    let path: [u8; 1] = [u8(255)]
+    assert(project_diag_path(-1, &path).is_err())
+}

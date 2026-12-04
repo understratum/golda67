@@ -1,11 +1,12 @@
 //! Independent scalar SIR oracle for differential migration tests. Deliberately
-//! excludes heap, I/O, floats, intrinsics and aggregates: unsupported is an error.
+//! excludes heap, I/O and aggregates. Binary64 scalar operations have a bounded
+//! bit-observable model; unspecified arithmetic NaN payloads remain Unsupported.
 use crate::ast::*;
 
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub enum Value { Int(i64), Bool(bool), Void }
+pub enum Value { Int(i64), Bool(bool), FloatBits(u64), Void }
 #[derive(Debug,Clone,PartialEq,Eq)]
-pub enum EvalError { Unsupported, Uninitialized, Type, Bounds, ZeroDivisor, Overflow, Fuel, MissingFunction, Arity }
+pub enum EvalError { Unsupported, Uninitialized, Type, Bounds, ZeroDivisor, Overflow, Fuel, MissingFunction, Arity, ResourceLimit }
 /// Evidence for exactly one call/input, never all possible inputs. Error pairs
 /// remain inconclusive; a VM failure is not a language-level observable trap.
 #[derive(Debug,Clone,PartialEq,Eq)]
@@ -39,6 +40,9 @@ fn evaluate_at_depth(p:&CompiledProgram,name:&str,args:&[Value],fuel:&mut usize,
     tick(fuel)?;
     let f=p.funcs.iter().find(|f| f.name==name).ok_or(EvalError::MissingFunction)?;
     if f.params.len()!=args.len() { return Err(EvalError::Arity); }
+    // Bound allocation independently of execution fuel. Each frame is small,
+    // and the shared recursion ceiling also caps aggregate live frame storage.
+    if f.locals.len()>4096 { return Err(EvalError::ResourceLimit); }
     let mut env=vec![None;f.locals.len()];
     for ((_,ty,s),v) in f.params.iter().zip(args) {
         value_type(v,ty)?;
@@ -51,16 +55,18 @@ fn evaluate_at_depth(p:&CompiledProgram,name:&str,args:&[Value],fuel:&mut usize,
 }
 fn value_type(v:&Value,t:&Type)->Result<(),EvalError> {
     match (v,t) {
-        (Value::Int(_),Type::Int(_))|(Value::Bool(_),Type::Bool)|(Value::Void,Type::Void)=>Ok(()),
-        (_,Type::Int(_)|Type::Bool|Type::Void)=>Err(EvalError::Type),
+        (Value::Int(_),Type::Int(_))|(Value::Bool(_),Type::Bool)|(Value::FloatBits(_),Type::Float(_))|(Value::Void,Type::Void)=>Ok(()),
+        (_,Type::Int(_)|Type::Bool|Type::Float(_)|Type::Void)=>Err(EvalError::Type),
         _=>Err(EvalError::Unsupported),
     }
 }
 fn expression(e:&SirExpr,env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut usize,depth:usize)->Result<Value,EvalError> {
+    if depth>=64 { return Err(EvalError::ResourceLimit); }
+    let depth=depth+1;
     tick(fuel)?;
     use SirExpr::*;
     Ok(match e {
-        Int(i)=>Value::Int(*i), Bool(b)=>Value::Bool(*b), Var(s)=>read(env,*s)?,
+        Int(i)=>Value::Int(*i), Bool(b)=>Value::Bool(*b),FloatBits(b)=>Value::FloatBits(*b), Var(s)=>read(env,*s)?,
         Unary { op,expr }=> {
             let v=expression(expr,env,p,fuel,depth)?;
             match op { UnaryOp::Neg=>Value::Int(int(v)?.wrapping_neg()), UnaryOp::BitNot=>Value::Int(!int(v)?), UnaryOp::Not=>Value::Bool(!boolean(v)?) }
@@ -87,6 +93,22 @@ fn expression(e:&SirExpr,env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut u
                 _=>return Err(EvalError::Type)
             }
         }
+        FloatBin {op,lhs,rhs,..}=>{
+            let a=float(expression(lhs,env,p,fuel,depth)?)?;let b=float(expression(rhs,env,p,fuel,depth)?)?;
+            match op{
+                BinOp::Add=>fp_result(a+b)?,BinOp::Sub=>fp_result(a-b)?,BinOp::Mul=>fp_result(a*b)?,BinOp::Div=>fp_result(a/b)?,
+                BinOp::Eq=>Value::Bool(a==b),BinOp::Ne=>Value::Bool(a!=b),BinOp::Lt=>Value::Bool(a<b),BinOp::Le=>Value::Bool(a<=b),BinOp::Gt=>Value::Bool(a>b),BinOp::Ge=>Value::Bool(a>=b),_=>return Err(EvalError::Unsupported),
+            }
+        },
+        Fma {a,b,c}=>{
+            let a=float(expression(a,env,p,fuel,depth)?)?;let b=float(expression(b,env,p,fuel,depth)?)?;let c=float(expression(c,env,p,fuel,depth)?)?;fp_result(a.mul_add(b,c))?
+        },
+        StdCall {func,args}=>{
+            use crate::stdlib::StdFn::*;
+            let arity=match func{BlackBox|FloatToBits|BitsToFloat|IntToFloat|FloatToInt|Fsqrt|RsqrtFast|Fabs|Ffloor|Fceil|Ftrunc|Fround=>1,Fmin|Fmax|Copysign=>2,crate::stdlib::StdFn::Fma=>3,_=>return Err(EvalError::Unsupported)};
+            if args.len()!=arity{return Err(EvalError::Arity);}
+            let a=args.iter().map(|a|expression(a,env,p,fuel,depth)).collect::<Result<Vec<_>,_>>()?;fp_intrinsic(*func,&a)?
+        },
         Select { cond,then_val,else_val }=>if boolean(expression(cond,env,p,fuel,depth)?)? { expression(then_val,env,p,fuel,depth)? } else { expression(else_val,env,p,fuel,depth)? },
         Call { func_name,args }=> {
             let av=args.iter().map(|a| expression(a,env,p,fuel,depth)).collect::<Result<Vec<_>,_>>()?;
@@ -97,6 +119,8 @@ fn expression(e:&SirExpr,env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut u
 }
 enum Flow { Next,Return(Value),Break,Continue }
 fn statements(ss:&[SirStmt],env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mut usize,depth:usize)->Result<Flow,EvalError> {
+    if depth>=64 { return Err(EvalError::ResourceLimit); }
+    let depth=depth+1;
     for s in ss {
         tick(fuel)?;
         match s {
@@ -118,4 +142,37 @@ fn statements(ss:&[SirStmt],env:&mut [Option<Value>],p:&CompiledProgram,fuel:&mu
         }
     }
     Ok(Flow::Next)
+}
+
+fn float(v:Value)->Result<f64,EvalError>{if let Value::FloatBits(b)=v{Ok(f64::from_bits(b))}else{Err(EvalError::Type)}}
+fn fp_result(x:f64)->Result<Value,EvalError>{if x.is_nan(){Err(EvalError::Unsupported)}else{Ok(Value::FloatBits(x.to_bits()))}}
+// Kept independent of fp_policy and VM dispatch. IEEE arithmetic uses the host
+// RN-even/gradual-underflow scalar operations, not production CTFE or lowering.
+fn fp_intrinsic(op:crate::stdlib::StdFn,a:&[Value])->Result<Value,EvalError>{
+    use crate::stdlib::StdFn::*;
+    match op{
+        BlackBox=>Ok(a[0].clone()),
+        BitsToFloat=>Ok(Value::FloatBits(int(a[0].clone())? as u64)),
+        FloatToBits=>if let Value::FloatBits(b)=a[0]{Ok(Value::Int(b as i64))}else{Err(EvalError::Type)},
+        IntToFloat=>Ok(Value::FloatBits((int(a[0].clone())? as f64).to_bits())),
+        FloatToInt=>Ok(Value::Int(float(a[0].clone())? as i64)),
+        _=>{
+            let x=float(a[0].clone())?;
+            let bits=match op{
+                Fabs=>x.to_bits()&!(1<<63),
+                Ffloor|Fceil|Ftrunc|Fround=>if x.abs()>=4503599627370496.0||x.is_nan(){x.to_bits()}else{match op{Ffloor=>x.floor(),Fceil=>x.ceil(),Ftrunc=>x.trunc(),_=>x.round_ties_even()}.to_bits()},
+                Fsqrt=>return fp_result(x.sqrt()),RsqrtFast=>return fp_result(1.0/x.sqrt()),
+                Fmin|Fmax=>{
+                    let y=float(a[1].clone())?;
+                    if x.is_nan(){if y.is_nan(){x.to_bits()|1<<51}else{y.to_bits()}}
+                    else if y.is_nan(){x.to_bits()}
+                    else if x==0.0&&y==0.0{let negative=if op==Fmin{x.is_sign_negative()||y.is_sign_negative()}else{x.is_sign_negative()&&y.is_sign_negative()};if negative{1<<63}else{0}}
+                    else if (x<y)==(op==Fmin){x.to_bits()}else{y.to_bits()}
+                },
+                Copysign=>{let y=float(a[1].clone())?;(x.to_bits()&!(1<<63))|(y.to_bits()&(1<<63))},
+                Fma=>return fp_result(x.mul_add(float(a[1].clone())?,float(a[2].clone())?)),
+                _=>return Err(EvalError::Unsupported),
+            };Ok(Value::FloatBits(bits))
+        }
+    }
 }

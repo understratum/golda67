@@ -1,0 +1,84 @@
+// Linux synchronous process policy: explicit path (no PATH search), empty env,
+// inherited cwd, supplied stdio; other descriptors are CLOEXEC in the child.
+// Packed argv is NUL-separated including argv[0], ends in NUL, <=65536 bytes
+// and <=4096 entries. All bytes must be initialized. No shell parsing.
+enum HostTermination {
+    Exited(u8),
+    Signaled(u7),
+}
+
+fn host_run_checked(path: str, arguments: &[u8], input: int, output: int, errors: int) -> Result[HostTermination, int] {
+    let raw = host_run(path, arguments, input, output, errors)
+    if raw < 0 { return Err(raw) }
+    let signal = raw & 127
+    if signal != 0 { return Ok(HostTermination::Signaled(u7(signal))) }
+    return Ok(HostTermination::Exited(u8((raw >> 8) & 255)))
+}
+
+// Append a single argument, preserving spaces, empty strings and arbitrary
+// non-NUL bytes. Validate before writing; caller tracks the returned end index.
+fn host_argv_append(data: &mut [u8], used: int, argument: str) -> Result[int, int] {
+    if used < 0 or used > len(data) { return Err(-22) }
+    if len(argument) >= len(data) - used { return Err(-7) }
+    for i in 0..len(argument) {
+        if str_byte_at(argument, i) == 0 { return Err(-22) }
+    }
+    for i in 0..len(argument) {
+        data[used + i] = u8(str_byte_at(argument, i))
+    }
+    let end = used + len(argument)
+    data[end] = u8(0)
+    return Ok(end + 1)
+}
+
+// File-backed capture drains both streams while the child runs, without pipe
+// buffer deadlock. Output files are create/truncate; no atomic-replace promise.
+// Returns the raw Linux wait status; negative values are host errors.
+fn host_run_to_files(path: str, arguments: &[u8], output_path: str, error_path: str) -> Result[int, int] {
+    let input = host_open("/dev/null", 0)
+    if input < 0 { return Err(input) }
+    let output = host_open(output_path, 1)
+    if output < 0 {
+        let closed = host_close(input)
+        return Err(output)
+    }
+    let errors = host_open(error_path, 1)
+    if errors < 0 {
+        let closed_output = host_close(output)
+        let closed_input = host_close(input)
+        return Err(errors)
+    }
+    let raw = host_run(path, arguments, input, output, errors)
+    let closed_errors = host_close(errors)
+    let closed_output = host_close(output)
+    let closed_input = host_close(input)
+    if raw < 0 { return Err(raw) }
+    if closed_errors < 0 { return Err(closed_errors) }
+    if closed_output < 0 { return Err(closed_output) }
+    if closed_input < 0 { return Err(closed_input) }
+    return Ok(raw)
+}
+
+test "R1 packed argv validates before appending" {
+    let mut bytes: [u8; 8] = [u8(90); 8]
+    let data: &mut [u8] = &mut bytes
+    let first = host_argv_append(data, 0, "a b").unwrap_or(-1)
+    assert(first == 4)
+    assert(data[1] == 32)
+    assert(data[3] == 0)
+    assert(host_argv_append(data, first, "").unwrap_or(-1) == 5)
+    assert(data[4] == 0)
+    assert(host_argv_append(data, 5, "too long").is_err())
+    assert(data[5] == 90)
+    assert(host_argv_append(data, -1, "").is_err())
+}
+
+test "R1 process boundary rejects malformed argv and fds" {
+    let mut bytes: [u8; 1] = [u8(65); 1]
+    let data: &mut [u8] = &mut bytes
+    assert(host_run("/not/executed", data, 0, 1, 2) == -22)
+    data[0] = u8(0)
+    assert(host_run("/not/executed", data, -1, 1, 2) == -9)
+    assert(host_run("/not/executed", data, 4294967296, 1, 2) == -9)
+    assert(host_chmod("/not/executed", 4096) == -22)
+}

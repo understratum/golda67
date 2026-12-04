@@ -84,6 +84,12 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
         }
     }
 
+    // The address of these locals escapes their direct-use interval. Keep a
+    // real stack word alive for the whole frame, not a register or a colored
+    // slot reused after `&x` but before the final `*r`.
+    let shared_storage=crate::sir_verify::shared_address_slots(func);
+    for slot in &shared_storage {if let Some(iv)=intervals.get_mut(slot){iv.start=0;iv.end=pos+2;}}
+
     // Partition candidate scalar slots (`qword_count == 1`) into:
     // 1. Integer/BitInt/Bool/Enum/OwnedBuf -> 7-GPR bank (`r12..r15, rbx` + `rsi, rdi` in pure scalar leaf!)
     // 2. Float/F32 -> Dedicated 8-XMM FPU bank (`xmm6..xmm13`, zero `movq` GPR<->XMM stalls!)
@@ -91,7 +97,7 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
     let mut float_intervals: Vec<LiveInterval> = Vec::new();
     for iv in intervals.into_values() {
         let loc = &func.locals[iv.slot];
-        if loc.qword_count != 1 {
+        if loc.qword_count != 1||shared_storage.contains(&iv.slot) {
             continue;
         }
         match loc.ty {
@@ -116,7 +122,7 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
         func.locals[*ps].qword_count > 1
             || matches!(
                 ty,
-                Type::Str | Type::Slice { .. } | Type::Array(_, _) | Type::Struct(_)
+                Type::Str | Type::Ref(_) | Type::Slice { .. } | Type::Array(_, _) | Type::Struct(_)
             )
     });
     let total_param_qwords: usize = func

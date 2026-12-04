@@ -1139,7 +1139,7 @@ fn expr_callees_and_alloc(
             }
         }
         SirExpr::StdCall { func, args } => {
-            if matches!(func, StdFn::AllocBuf | StdFn::DmaAlloc) {
+            if matches!(func, StdFn::TryResizeBuf | StdFn::AllocBuf | StdFn::DmaAlloc) {
                 *has_alloc = true;
                 *has_any_call = true;
             } else if !matches!(func,

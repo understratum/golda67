@@ -1,0 +1,29 @@
+// Shared scalar references: multiple readers, no mutation while live.
+fn read[T](value: &T) -> T {
+    return *value
+}
+
+// Predicative dependent functions, not const generics.
+dependent identity : Pi[A:U0] Pi[x:A] A = lam[A:U0] lam[x:A] x
+
+dependent Witness : U0 = Sigma[n:Nat] Eq(Nat, n, 2)
+dependent witness : Witness = pair(Witness, 2, refl(Nat, 2))
+dependent evidence : Eq(Nat, fst(witness), 2) = snd(witness)
+
+// Structural recursion on Nat, checked through its induction principle.
+dependent add : Pi[n:Nat] Pi[m:Nat] Nat = lam[n:Nat] lam[m:Nat] ind(lam[k:Nat] Nat, m, lam[k:Nat] lam[ih:Nat] succ(ih), n)
+dependent two_plus_three : Eq(Nat, app(app(add, 2), 3), 5) = refl(Nat, 5)
+
+// Equality elimination (transport) proves symmetry without an axiom.
+dependent symmetry : Pi[A:U0] Pi[x:A] Pi[y:A] Pi[p:Eq(A,x,y)] Eq(A,y,x) = lam[A:U0] lam[x:A] lam[y:A] lam[p:Eq(A,x,y)] transport(lam[z:A] Eq(A,z,x), p, refl(A,x))
+
+fn main() -> int {
+    let mut x = black_box(7)
+    let r: &int = &x
+    let s = &x
+    assert(read(r) + *s == 14)
+    // r and s have no further use: the borrow is over.
+    x = 9
+    assert(x == 9)
+    return 0
+}

@@ -1,0 +1,50 @@
+import "../../../runtime/host/windows_directory.gld"
+fn directory_print_entry(data:&[u8],used:int)->int {
+    let entry=windows_directory_record(data,used).unwrap_or(WindowsDirectoryRecord::{name_start:0,name_end:0,attributes:u32(0)})
+    assert(entry.name_start==24 and entry.name_end==used)
+    let is_directory=windows_directory_entry_is_directory(entry)
+    let is_reparse=windows_directory_entry_is_reparse(entry)
+    let is_regular=windows_directory_entry_is_regular(entry)
+    let name=bytes_as_str(data.slice(entry.name_start,entry.name_end))
+    assert(utf8_is_valid(name))
+    if name=="." or name==".." {return 0}
+    assert(name=="данные 😀.bin" or name=="empty" or name=="plain.txt" or name=="junction")
+    if name=="empty" {assert(is_directory)}
+    if name=="junction" {assert(is_reparse)}
+    if name=="plain.txt" or name=="данные 😀.bin" {assert(is_regular)}
+    print(name)
+    print("\0")
+    return 1
+}
+fn directory_live(path:str,a:int,b:int,c:int,d:int,e:int,f:int,g:int,x:f64,y:f64)->int {
+    let fd=windows_directory_open(path).unwrap_or(-1)
+    assert(fd==256)
+    let mut bytes:[u8;2050]=[u8(71);2050]
+    let data:&mut[u8]=(&mut bytes).slice(1,2049)
+    let mut count=0
+    let mut done=false
+    while not done {
+        // Small-but-valid output must not consume a pending nonempty entry.
+        assert(host_read_dir(fd,data.slice(0,24))==-34)
+        let used=windows_directory_read(fd,data).unwrap_or(-1)
+        assert(used>=25)
+        count=count+directory_print_entry(data,used)
+        // Peek using a full buffer; if non-EOF, decode it in the next loop below.
+        // Here one loop iteration only probes EOF with another small read.
+        let probe=host_read_dir(fd,data.slice(0,24))
+        assert(probe==0 or probe==-34)
+        if probe==0 {done=true}
+    }
+    assert(count==4 and bytes[0]==71 and bytes[2049]==71)
+    assert(host_read_dir(fd,data)==0 and host_read_dir(fd,data)==0)
+    assert(host_read(fd,data,0,1)==-9 and host_write(fd,data,0,1)==-9)
+    assert(host_seek(fd,0,0)==-9 and host_truncate(fd,0)==-9)
+    assert(windows_directory_close(fd).unwrap_or(-1)==0)
+    assert(host_read_dir(fd,data)==-9 and host_close(fd)==-9)
+    assert(path=="каталог 😀" and x==1.25 and y==-2.5 and x*y==-3.125)
+    return a+b+c+d+e+f+g
+}
+fn main()->int {
+    assert(directory_live(black_box("каталог 😀"),black_box(1),black_box(2),black_box(4),black_box(8),black_box(16),black_box(32),black_box(64),black_box(1.25),black_box(-2.5))==127)
+    return 0
+}

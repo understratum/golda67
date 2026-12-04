@@ -1,0 +1,121 @@
+import "windows_project_source_map.gld"
+import "../../../runtime/host/windows_binary_wire.gld"
+import "../../../runtime/host/windows_artifact.gld"
+
+// GLDMAP1\0, LE64 node_count, LE64 bundle_size. Then postorder records:
+// LE64 node_id, LE64 path_size, LE64 source_size, path bytes, original source.
+// No padding, pointers, inode, timestamps or host-endian struct serialization.
+fn project_map_artifact_emit(fd: int, paths: &[u8], sources: &[u8], nodes: &[int], order: &[int]) -> Result[int, int] {
+    let bundle_size = project_map_validate(paths, sources, nodes, order)?
+    let magic: [u8; 8] = [u8(71),u8(76),u8(68),u8(77),u8(65),u8(80),u8(49),u8(0)]
+    host_write_all(fd, &magic, 0, 8)?
+    wire_write_size(fd, len(order))?
+    wire_write_size(fd, bundle_size)?
+    for i in 0..len(order) {
+        let node = order[i]
+        let at = node * 8
+        wire_write_size(fd, node)?
+        wire_write_size(fd, nodes[at + 3])?
+        wire_write_size(fd, nodes[at + 5])?
+        host_write_all(fd, paths, nodes[at + 2], nodes[at + 3])?
+        host_write_all(fd, sources, nodes[at + 4], nodes[at + 5])?
+    }
+    return Ok(0)
+}
+fn project_map_artifact_publish(stage: str, destination: str, paths: &[u8], sources: &[u8], nodes: &[int], order: &[int]) -> HostPublication {
+    let mut valid = 0
+    match project_map_validate(paths, sources, nodes, order) { Err(error) => {valid = error}, Ok(size) => {}, }
+    if valid != 0 { return HostPublication::{status: valid, cleanup: 0} }
+    let fd = host_create_new(stage)
+    if fd < 0 { return HostPublication::{status: fd, cleanup: 0} }
+    let mut work = 0
+    match project_map_artifact_emit(fd, paths, sources, nodes, order) { Err(error) => {work = error}, Ok(written) => {}, }
+    return host_artifact_finish(stage, destination, fd, work, HostArtifactKind::Binary)
+}
+// Complete preflight BEFORE writing decoded storage. The input and four output
+// buffers must be disjoint initialized views. Invalid/trailing/duplicate records
+// fail closed. max path/source/node capacities are explicit caller policy.
+fn project_map_artifact_check(bytes: &[u8], paths_capacity: int, sources_capacity: int, nodes_capacity: int) -> Result[int, int] {
+    if len(bytes) < 24 or paths_capacity < 0 or sources_capacity < 0 or nodes_capacity < 0 { return Err(-22) }
+    let magic: [u8; 8] = [u8(71),u8(76),u8(68),u8(77),u8(65),u8(80),u8(49),u8(0)]
+    for i in 0..8 { if bytes[i] != magic[i] { return Err(-22) } }
+    let count = wire_read_size(bytes, 8)?
+    let expected = wire_read_size(bytes, 16)?
+    if count < 1 or count > 4096 { return Err(-22) }
+    if count > nodes_capacity { return Err(-7) }
+    let mut at = 24
+    let mut path_used = 0
+    let mut source_used = 0
+    let mut bundle_size = 0
+    for i in 0..count {
+        if len(bytes) - at < 24 { return Err(-22) }
+        let node = wire_read_size(bytes, at)?
+        let path_size = wire_read_size(bytes, at + 8)?
+        let source_size = wire_read_size(bytes, at + 16)?
+        if node >= count or path_size < 1 { return Err(-22) }
+        let mut previous = 24
+        for j in 0..i {
+            let other = wire_read_size(bytes, previous)?
+            if node == other { return Err(-22) }
+            let p = wire_read_size(bytes, previous + 8)?
+            let s = wire_read_size(bytes, previous + 16)?
+            previous = previous + 24 + p + s
+        }
+        at = at + 24
+        if path_size > len(bytes) - at { return Err(-22) }
+        if path_size > paths_capacity - path_used { return Err(-36) }
+        for j in at..at + path_size { if bytes[j] == 0 { return Err(-22) } }
+        path_used = path_used + path_size
+        at = at + path_size
+        if source_size > len(bytes) - at { return Err(-22) }
+        if source_size > sources_capacity - source_used { return Err(-27) }
+        let source = bytes.slice(at, at + source_size)
+        let valid = project_check_source(source, len(source))
+        if valid < 0 { return Err(valid) }
+        let size = project_map_module_size(source)?
+        if size > 9223372036854775807 - bundle_size { return Err(-75) }
+        bundle_size = bundle_size + size
+        source_used = source_used + source_size
+        at = at + source_size
+    }
+    if at != len(bytes) or bundle_size != expected { return Err(-22) }
+    return Ok(count)
+}
+fn project_map_artifact_decode(bytes: &[u8], paths: &mut [u8], sources: &mut [u8], nodes: &mut [int], order: &mut [int]) -> Result[int, int] {
+    let count = project_map_artifact_check(bytes, len(paths), len(sources), min(len(nodes) / 8, len(order)))?
+    let mut at = 24
+    let mut path_used = 0
+    let mut source_used = 0
+    for i in 0..count {
+        let node = wire_read_size(bytes, at)?
+        let path_size = wire_read_size(bytes, at + 8)?
+        let source_size = wire_read_size(bytes, at + 16)?
+        at = at + 24
+        for j in 0..path_size { paths[path_used + j] = bytes[at + j] }
+        at = at + path_size
+        for j in 0..source_size { sources[source_used + j] = bytes[at + j] }
+        at = at + source_size
+        let slot = node * 8
+        // Persisted maps carry no live filesystem identity and must NOT be
+        // resumed as a loading graph: use them only for map/emit diagnostics.
+        nodes[slot] = 0
+        nodes[slot + 1] = node
+        nodes[slot + 2] = path_used
+        nodes[slot + 3] = path_size
+        nodes[slot + 4] = source_used
+        nodes[slot + 5] = source_size
+        nodes[slot + 6] = 0
+        nodes[slot + 7] = 2
+        order[i] = node
+        path_used = path_used + path_size
+        source_used = source_used + source_size
+    }
+    return Ok(count)
+}
+
+test "persisted source map rejects truncated and foreign headers" {
+    let bytes: [u8; 24] = [u8(0); 24]
+    assert(project_map_artifact_check(&bytes, 16, 16, 16).is_err())
+    let data: &[u8] = &bytes
+    assert(project_map_artifact_check(data.slice(0, 23), 16, 16, 16).is_err())
+}

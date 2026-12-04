@@ -1,0 +1,25 @@
+import "linux_random_io.gld"
+import "linux_bulk_io.gld"
+// DESTRUCTIVE: creates/truncates argv[1]. Writes a tiny binary, patches header,
+// extends with zeroes, reports descriptor size. No external build/runtime helper.
+fn main() -> int {
+    if host_arg_count() != 2 { return 64 }
+    let fd = host_open(host_arg_at(1), 1)
+    if fd < 0 { print_int(fd)
+        return 1 }
+    defer { host_close(fd) }
+    let header: [u8; 8] = [u8(0); 8]
+    let payload: [u8; 4] = [u8(0), u8(255), u8(10), u8(65)]
+    if host_write_all(fd, &header, 0, 8).is_err() { return 2 }
+    if host_write_all(fd, &payload, 0, 4).is_err() { return 2 }
+    if host_seek_checked(fd, HostSeekFrom::Start(0)).unwrap_or(-1) != 0 { return 3 }
+    let patched: [u8; 8] = [u8(71), u8(76), u8(68), u8(0), u8(4), u8(0), u8(0), u8(0)]
+    if host_write_all(fd, &patched, 0, 8).is_err() { return 2 }
+    if host_truncate_checked(fd, 16).is_err() { return 4 }
+    match host_descriptor_metadata(fd) {
+        Err(error) => { print_int(error)
+            return 5 },
+        Ok(value) => { print_int(value.size) },
+    }
+    return 0
+}

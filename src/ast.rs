@@ -211,6 +211,9 @@ pub enum Type {
     DmaBuf,                  // Phase-typed linear DMA buffer (`CpuOwned`: CPU may read/write or submit)
     DmaInFlight,             // Phase-typed linear DMA token (`DeviceOwned`: CPU access forbidden until `dma_complete`!)
     DeviceCap(String),       // Linear exclusive hardware MMIO peripheral capability (`claim_device`..`release_device`)
+    AbiWord { view:Box<Type>, lane:u8 }, // Internal typed (pointer,length) storage lane.
+    Sret(String), // Internal nominal write-only aggregate output address. Not source syntax.
+    Ref(Box<Type>), // Shared immutable scalar borrow; physical (ptr, 1).
     Array(Box<Type>, usize), // Fixed-size safe array [T; N]
     Slice {
         elem: Box<Type>,
@@ -284,7 +287,7 @@ impl Type {
     }
 
     pub fn is_fat_ptr(&self) -> bool {
-        matches!(self, Type::Str | Type::Slice { .. })
+        matches!(self, Type::Str | Type::Slice { .. } | Type::Ref(_))
     }
 
     pub fn is_simd(&self) -> bool {
@@ -334,7 +337,8 @@ impl Type {
             | Type::DeviceCap(_)
             | Type::Enum(_) => 64,
             Type::I64x4 | Type::F64x4 => 256,
-            Type::Str | Type::Slice { .. } => 128,
+            Type::AbiWord {..}|Type::Sret(_) => 64,
+            Type::Str | Type::Slice { .. } | Type::Ref(_) => 128,
             Type::Void => 0,
             Type::Array(elem, len) => elem.byte_size(structs) * 8 * len,
             Type::Struct(_name) => self.byte_size(structs) * 8,
@@ -359,7 +363,8 @@ impl Type {
             | Type::DeviceCap(_)
             | Type::Enum(_) => 8,
             Type::I64x4 | Type::F64x4 => 32,
-            Type::Str | Type::Slice { .. } => 16, // (ptr, len) fat slice
+            Type::AbiWord {..}|Type::Sret(_) => 8,
+            Type::Str | Type::Slice { .. } | Type::Ref(_) => 16, // (ptr, len) fat slice
             Type::Void => 0,
             Type::Array(elem, len) => elem.byte_size(structs) * len,
             Type::Struct(name) => structs
@@ -398,6 +403,7 @@ impl Type {
             Type::DmaBuf => "DmaBuf".to_string(),
             Type::DmaInFlight => "DmaInFlight".to_string(),
             Type::DeviceCap(name) => name.clone(),
+            Type::Ref(inner) => format!("&{}",inner.display()),
             Type::Array(inner, n) => format!("[{}; {}]", inner.display(), n),
             Type::Slice { elem, mutable } => {
                 if *mutable {
@@ -406,6 +412,8 @@ impl Type {
                     format!("&[{}]", elem.display())
                 }
             }
+            Type::AbiWord {view,lane}=>format!("abi<{},{}>",view.display(),lane),
+            Type::Sret(name) => format!("out<{name}>"),
             Type::Struct(name) => name.clone(),
             Type::Enum(name) => name.clone(),
         }
@@ -433,12 +441,15 @@ impl Type {
             (Type::I64x4, Type::I64x4) => true,
             (Type::F64x4, Type::F64x4) => true,
             (Type::Bool, Type::Bool) => true,
+            (Type::AbiWord {view:a,lane:i},Type::AbiWord {view:b,lane:j})=>i==j&&a.same_base(b),
+            (Type::Sret(a),Type::Sret(b)) => a==b,
             (Type::Str, Type::Str) => true,
             (Type::Void, Type::Void) => true,
             (Type::OwnedBuf, Type::OwnedBuf) => true,
             (Type::DmaBuf, Type::DmaBuf) => true,
             (Type::DmaInFlight, Type::DmaInFlight) => true,
             (Type::DeviceCap(a), Type::DeviceCap(b)) => a == b,
+            (Type::Ref(a), Type::Ref(b)) => a.same_base(b),
             (Type::Array(a, na), Type::Array(b, nb)) => na == nb && a.same_base(b),
             (
                 Type::Slice {
@@ -570,7 +581,8 @@ pub enum VecLoopKind {
     CopyFillI64,
     /// `dst[i] = src_a[i] + src_b[i]` (`float` / `f64`)
     AddF64,
-    /// `dst[i] = fma(src_a[i], src_b[i], dst[i])` (`vfmadd213pd` / `fmla`)
+    /// Exact single-rounding `dst[i] = fma(src_a[i], src_b[i], dst[i])`.
+    /// Must not be lowered to a separately rounded multiply and add.
     FmaF64,
     /// Multi-accumulator dot product (`i64`)
     DotI64,
@@ -586,7 +598,8 @@ pub enum VecLoopKind {
         add_b: i64,
         dyn_len_slot: Option<usize>,
     },
-    /// Scalar-broadcast affine FMA SIMD `dst[i] = src_a[i] * mul + add` (`f64`)
+    /// Two-rounding affine SIMD `dst[i] = (src_a[i] * mul) + add` (`f64`).
+    /// Vector chunks and scalar tails must both keep separate rounding.
     ScaleBiasF64 {
         mul_bits: u64,
         add_bits: u64,
@@ -688,7 +701,8 @@ pub enum SirExpr {
         rhs: Box<SirExpr>,
         fast_math: bool,
     },
-    /// Hardware Fused Multiply-Add `a * b + c` (`vfmadd213sd` / `fmadd`)
+    /// Exact single-rounding fused `a * b + c` (`vfmadd213sd` / `fmadd`).
+    /// A backend without exact hardware/software FMA must reject this node.
     Fma {
         a: Box<SirExpr>,
         b: Box<SirExpr>,

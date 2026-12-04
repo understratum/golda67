@@ -75,6 +75,7 @@ pub fn mangle_type(ty: &Type) -> String {
         Type::F64x4 => "f64x4".to_string(),
         Type::Bool => "bool".to_string(),
         Type::Str => "str".to_string(),
+        Type::Ref(t)=>format!("Ref_{}",mangle_type(t)),
         Type::Void => "void".to_string(),
         Type::OwnedBuf => "OwnedBuf".to_string(),
         Type::DmaBuf => "DmaBuf".to_string(),
@@ -88,6 +89,8 @@ pub fn mangle_type(ty: &Type) -> String {
                 mangle_type(elem)
             )
         }
+        Type::AbiWord {view,lane}=>format!("__lane_{lane}_{}",view.display()),
+        Type::Sret(s)=>format!("__out_{s}"),
         Type::Struct(s) | Type::Enum(s) => s.clone(),
     }
 }
@@ -159,6 +162,7 @@ pub enum TypePat {
     Concrete(Type),
     /// Deferred type-level @fn; evaluated after generic bindings are installed.
     Computed(String),
+    Ref(Box<TypePat>),
     Array(Box<TypePat>, ArrayLenPat),
     Slice { elem: Box<TypePat>, mutable: bool },
     App { base: String, args: Vec<TypePat> },
@@ -214,6 +218,7 @@ pub fn unify_type_pat(
                 }
             }
         }
+        TypePat::Ref(elem)=>{if let Type::Ref(actual)=actual {unify_type_pat(elem,actual,param_kinds,inst_origins,inferred);}},
         TypePat::Slice { elem, .. } => {
             if let Type::Slice { elem: act_elem, .. } = actual {
                 unify_type_pat(elem, act_elem, param_kinds, inst_origins, inferred);
@@ -317,7 +322,7 @@ pub fn flatten_value_type_to_scalars(
         | Type::DeviceCap(_) => Ok(vec![ty.clone()]),
         // v0.9 Zero-Copy Fat Pointers (`str` & immutable `&[T]`): decompose into 2 scalar qwords `(ptr, len)`
         // so `Option[str]`, `Result[str, E]`, `Option[&[T]]`, and structs containing slices scalarize into CPU registers!
-        Type::Str | Type::Slice { mutable: false, .. } => Ok(vec![Type::int(), Type::int()]),
+        Type::Str | Type::Ref(_) | Type::Slice { mutable: false, .. } => Ok(vec![Type::AbiWord {view:Box::new(ty.clone()),lane:0},Type::AbiWord {view:Box::new(ty.clone()),lane:1}]),
         Type::Slice {
             elem,
             mutable: true,
@@ -464,7 +469,7 @@ pub fn default_zero_sir_for_scalar(ty: &Type) -> crate::ast::SirExpr {
     match ty {
         Type::Float(_) | Type::F32 => crate::ast::SirExpr::FloatBits(0),
         Type::Bool => crate::ast::SirExpr::Bool(false),
-        Type::Str | Type::Slice { .. } => crate::ast::SirExpr::StdCall {
+        Type::Str | Type::Ref(_) | Type::Slice { .. } => crate::ast::SirExpr::StdCall {
             func: crate::stdlib::StdFn::FatPtrMake,
             args: vec![crate::ast::SirExpr::Int(0), crate::ast::SirExpr::Int(0)],
         },

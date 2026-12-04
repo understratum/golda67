@@ -1,0 +1,8 @@
+// One flattened project namespace; signatures are declarations, not externs.
+struct DeclToken {
+    kind: u5,
+    payload: int,
+}
+fn declaration_even(n: int) -> bool;
+fn declaration_odd(n: int) -> bool;
+fn declaration_token(kind: u5, payload: int) -> DeclToken;

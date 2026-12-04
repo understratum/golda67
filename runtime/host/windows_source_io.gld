@@ -1,0 +1,59 @@
+// Windows source input. host_read_byte has no Win64 B0 encoding: EOF and
+// overflow detection use a one-byte host_read probe instead.
+// Caller owns initialized byte storage. Errors may leave a partial prefix in it.
+// No size-from-stat assumption: EOF, not metadata, determines the returned length.
+fn windows_read_fd_buffer(fd: int, buffer: &mut [u8]) -> Result[int, int] {
+    let mut used = 0
+    while used < len(buffer) {
+        let count = host_read(fd, buffer, used, len(buffer) - used)
+        if count < 0 { return Err(count) }
+        if count == 0 { return Ok(used) }
+        used = used + count
+    }
+    // Distinguish exact-capacity EOF from overflow, including capacity zero.
+    let mut probe: [u8; 1] = [u8(0)]
+    let extra = host_read(fd, &mut probe, 0, 1)
+    if extra < 0 { return Err(extra) }
+    if extra != 0 { return Err(-27) }
+    return Ok(used)
+}
+fn windows_read_buffer(path: str, buffer: &mut [u8]) -> Result[int, int] {
+    let fd = host_open(path, 0)
+    if fd < 0 { return Err(fd) }
+    defer { host_close(fd) }
+    return windows_read_fd_buffer(fd, buffer)
+}
+// Caller owns fd; this helper neither opens nor closes it.
+fn host_read_fd_buffer(fd: int, buffer: &mut [u8]) -> Result[int, int] {
+    return windows_read_fd_buffer(fd, buffer)
+}
+// Strict UTF-8 validation and a NUL-free source contract; shared semantics
+// with the Linux loader.
+fn host_source_validate(buffer: &[u8], used: int) -> Result[str, int] {
+    if used < 0 or used > len(buffer) { return Err(-22) }
+    let text = bytes_as_str(buffer.slice(0, used))
+    if !utf8_is_valid(text) { return Err(-84) }
+    for index in 0..len(text) {
+        if str_byte_at(text, index) == 0 { return Err(-22) }
+    }
+    return Ok(text)
+}
+fn windows_read_source(path: str, buffer: &mut [u8]) -> Result[str, int] {
+    match windows_read_buffer(path, buffer) {
+        Err(error) => { return Err(error) },
+        Ok(used) => {
+            match host_source_validate(buffer, used) {
+                Err(error) => { return Err(error) },
+                Ok(text) => { return Ok(text) },
+            }
+        },
+    }
+}
+
+test "windows source io rejects overflow and preserves EOF semantics" {
+    let mut data: [u8; 4] = [u8(90); 4]
+    let view: &mut [u8] = &mut data
+    assert(windows_read_fd_buffer(256, view).is_err())
+    assert(host_source_validate(view, -1).is_err())
+    assert(host_source_validate(view, 5).is_err())
+}

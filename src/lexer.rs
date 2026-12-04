@@ -12,6 +12,7 @@ pub enum TokenKind {
 
     // Keywords
     Fn,
+    Dependent,
     Pure,
     Let,
     Mut,
@@ -284,6 +285,7 @@ impl Lexer {
             let ident = std::str::from_utf8(&self.src[start..self.pos]).unwrap_or("");
             let kind = match ident {
                 "fn" => TokenKind::Fn,
+                "dependent" => TokenKind::Dependent,
                 "pure" => TokenKind::Pure,
                 "let" => TokenKind::Let,
                 "mut" => TokenKind::Mut,

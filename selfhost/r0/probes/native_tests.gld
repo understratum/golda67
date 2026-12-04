@@ -1,0 +1,11 @@
+fn bounded(x: u5) -> u5 { return x }
+test "R0 narrow integer native test" {
+    assert(bounded(u5(black_box(31))) == 31)
+}
+test "R0 owned buffer and defer" {
+    let b = alloc_buf(2)
+    defer { free_buf(b) }
+    buf_write(b, 0, 42)
+    assert_eq(buf_read(b, 0, 0), 42)
+}
+fn main() -> int { return 0 }

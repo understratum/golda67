@@ -1,0 +1,6 @@
+fn main() -> int {
+    let b = alloc_buf(1)
+    free_buf(b)
+    free_buf(b)
+    return 0
+}

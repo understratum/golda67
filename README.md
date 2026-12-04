@@ -4,13 +4,29 @@
 > программ Golda. ARM64/RV64 пока принимают только явное консервативное
 > подмножество; остальное завершается E0902, а не выдачей фиктивно успешного ELF.
 > Реализованные проверки, ограничения oracle/O0 и незакрытые пункты roadmap:
-> **[docs/SAFETY.md](docs/SAFETY.md)**. Self-hosting пока не начинается.
+> **[docs/SAFETY.md](docs/SAFETY.md)**. Подготовительный R0 полного rewrite завершён; Golda self-hosted compiler ещё не реализован.
+> R1 начат: **[argv и checked byte I/O](docs/GOLDA_R1_HOST_RUNTIME.md)** + **[bulk byte buffers / streaming copy](docs/GOLDA_R1_BULK_IO.md)** + **[OS-backed OwnedBuf / resize](docs/GOLDA_R1_ALLOCATOR.md)** + **[child execution / capture](docs/GOLDA_R1_PROCESS.md)** + **[directories / byte paths](docs/GOLDA_R1_DIRECTORY.md)** + **[inherited environment / Golda lookup](docs/GOLDA_R1_ENVIRONMENT.md)** + **[file metadata / Golda decoder](docs/GOLDA_R1_METADATA.md)** + **[random-access I/O / fd metadata](docs/GOLDA_R1_RANDOM_IO.md)** + **[explicit project declarations](docs/GOLDA_R1_DECLARATIONS.md)** + **[borrowed byte strings / source reader](docs/GOLDA_R1_SOURCE_IO.md)** + **[native Golda project loader / bundler](docs/GOLDA_R1_PROJECT_LOADER.md)** + **[adaptive heap-backed project storage](docs/GOLDA_R1_PROJECT_HEAP.md)** + **[checked monotonic / boottime timing](docs/GOLDA_R1_CLOCK.md)** + **[no-clobber artifact publication](docs/GOLDA_R1_PUBLICATION.md)** + **[recoverable allocation / grow](docs/GOLDA_R1_RECOVERABLE.md)** + **[project input / source mapping / diagnostics](docs/GOLDA_R1_PROJECT_INPUT.md)** + **[binary/executable artifacts / persisted map](docs/GOLDA_R1_ARTIFACT.md)** + **[integrated project/artifact driver](docs/GOLDA_R1_DRIVER.md)** (Linux x86-64; не полный R1).
+> Этап 5 начат: [Windows memory foundation](docs/GOLDA_R1_WINDOWS_MEMORY.md),
+> file/context/metadata/path increments и **[directory iteration](docs/GOLDA_R1_WINDOWS_DIRECTORY.md)**;
+> **native Windows execution ещё не выполнена**, Windows host I/O/driver parity не завершена.
+> Baseline и блокеры: **[docs/GOLDA_R0_BASELINE.md](docs/GOLDA_R0_BASELINE.md)**.
 
 
-**Golda v1.0.0** — системный, драйверный и прикладной язык программирования со **строгой грамматикой `LL(1)`** (124 нетерминала, 333 продукции, 1372 ячейки `M[A, t]`, **0 конфликтов**), **Zero-Vtable статическими трейтами (`trait`) и блоками методов (`impl`) с ограниченными дженериками (`[T: Ord + Default]`)** (100% статическая мономорфизация без таблиц виртуальных вызовов `vtable`, дефолтные методы трейтов, встроенные прелюд-трейты `Eq`/`Ord`/`Hash`/`Default`, специализация `impl[T] Pair[T, T]`, `E0701`–`E0703`), **Zero-Copy размещением `str` и `&[T]` внутри структур, `Option`, `Result` и алгебраических типов без lifetime-шума borrow-checker'а** (двухсловная скаляризация `(ptr, len)` прямо в регистры CPU с **0 аллокаций кучи** + статическое доказательство невыхода стековых срезов `E0704`), **100% безаннотационным движком всех трёх проекций Клини–Футамуры** (автоматическая специализация обычных `while`-интерпретаторов без `comptime` и `@futamura_*` + явные `1-я`, `2-я` и `3-я` проекции `cogen = mix(mix, mix)` + прямой граф `SirStmt::CfgGraph` + `79`-байтные бесфреймовые листовые ядра на Linux `ELF64` и Windows `PE32+`), **мономорфизируемыми дженериками и const-дженериками**, **Zero-Stack алгебраическими типами данных (`Option[T]`, `Result[T, E]`), исчерпывающим деструктурирующим `match` и оператором `?`**, **областными `defer` / `errdefer` со статическим доказательством линейных ресурсов `OwnedBuf`**, **встроенным нативным тест-раннером `golda test`**, **статическими проверками аппаратных контрактов, драйверов и ядра (не полным доказательством безопасности)** (`E0501`–`E0510`), **ленивой zero-bloat стандартной библиотекой из `67` пространств имён `std`, `63` типов и `453` функций**, **`180` встроенными `@comptime` и аппаратными интринсиками** и **35-модульным конвейером супероптимизации**, написанный на 100% безопасном Rust (`#![forbid(unsafe_code)]`, 0 внешних зависимостей).
+**Golda v1.0.0** — системный, драйверный и прикладной язык программирования со **строгой грамматикой `LL(1)`** (127 нетерминалов, 346 продукций, 1412 ячеек `M[A, t]`, **0 конфликтов**), **Zero-Vtable статическими трейтами (`trait`) и блоками методов (`impl`) с ограниченными дженериками (`[T: Ord + Default]`)** (100% статическая мономорфизация без таблиц виртуальных вызовов `vtable`, дефолтные методы трейтов, встроенные прелюд-трейты `Eq`/`Ord`/`Hash`/`Default`, специализация `impl[T] Pair[T, T]`, `E0701`–`E0703`), **Zero-Copy размещением `str` и `&[T]` внутри структур, `Option`, `Result` и алгебраических типов без lifetime-шума borrow-checker'а** (двухсловная скаляризация `(ptr, len)` прямо в регистры CPU с **0 аллокаций кучи** + статическое доказательство невыхода стековых срезов `E0704`), **100% безаннотационным движком всех трёх проекций Клини–Футамуры** (автоматическая специализация обычных `while`-интерпретаторов без `comptime` и `@futamura_*` + явные `1-я`, `2-я` и `3-я` проекции `cogen = mix(mix, mix)` + прямой граф `SirStmt::CfgGraph` + `79`-байтные бесфреймовые листовые ядра на Linux `ELF64` и Windows `PE32+`), **мономорфизируемыми дженериками и const-дженериками**, **Zero-Stack алгебраическими типами данных (`Option[T]`, `Result[T, E]`), исчерпывающим деструктурирующим `match` и оператором `?`**, **областными `defer` / `errdefer` со статическим доказательством линейных ресурсов `OwnedBuf`**, **встроенным нативным тест-раннером `golda test`**, **статическими проверками аппаратных контрактов, драйверов и ядра (не полным доказательством безопасности)** (`E0501`–`E0510`), **ленивой zero-bloat стандартной библиотекой из `67` пространств имён `std`, `63` типов и `453` функций**, **`180` встроенными `@comptime` и аппаратными интринсиками** и **35-модульным конвейером супероптимизации**, написанный на 100% безопасном Rust (`#![forbid(unsafe_code)]`, 0 внешних зависимостей).
 
 Компилятор напрямую генерирует автономные нативные исполняемые файлы в памяти за **~0.16–4.0 мс** без вызова `ld`, `gcc`, `clang`, `as` или LLVM — опережая `gcc -O3 -march=native -flto`, `g++ -O3 -march=native -flto` и `rustc 1.99.0 -C opt-level=3 -C target-cpu=native` как по скорости компиляции (**в 17–50 раз**), так и по скорости исполнения нативных бинарников (**в 2.0x – 33.2x быстрее C, C++ и Rust** на байткодовых шейдерах, полных по Тьюрингу ВМ и регулярных автоматах).
 
+
+## P4 continuation: читающие ссылки и dependent core
+
+Добавлены shared scalar references `&T`, чтение `*r`, проверка запрета записи
+до последнего использования и generic inference. Добавлено проверяемое dependent
+ядро с Pi/Sigma, universes, Eq/transport и индукцией Nat, доступное через
+`dependent`-объявления. Это не только const-generics, но **ещё не интеграция
+зависимых типов со всеми runtime fn/arrays/ABI**. P4 остаётся открытым.
+
+- [Семантика, синтаксис и ограничения](docs/SHARED_REFERENCES_AND_DEPENDENT_TYPES.md)
+- [Исполняемый пример](examples/17_shared_references_and_dependent_core.gld)
 
 ## Новое в v1.0.0: Super-Comptime и self-hosting kit
 
@@ -101,7 +117,7 @@ LL(1)-таблиц, bitset-регаллокатора и машинных код
    - С флагом **`-native`** компилятор анализирует процессор хоста (`/proc/cpuinfo` и аппаратный CPUID) и включает его реальные аппаратные блоки: **512-битный `AVX-512` (`zmm` `vmovdqu64` + `vpaddq`)**, **256-битный `AVX2` (`ymm`)**, **аппаратный `FMA` (`vfmadd213sd`)**, **`BMI1` (`andn`, `blsr`, `blsi`, `tzcnt`)**, **`BMI2` (`shlx`, `sarx`)**, **`ABM` (`lzcnt`)**, **`POPCNT`** и **`SSE4.2` (`crc32`)**, а также открывает `comptime`-интринсики `@is_native()`, `@cpu_model()` и `@cpu_has("avx512f")`.
 
 10. **Архитектура оптимизатора v0.3.0 (28 столпов, IEEE-754 `float`, мультитаргет и Alive2/BV верификация)**
-   - **IEEE-754 `float` + `@fast_math` FMA + `@ulp_bound`**: нативная кодогенерация SSE2/AVX/FMA (`addsd`, `mulsd`, `sqrtsd`, `ucomisd`, одноокруглённый `vfmadd213sd`), инициализация `MXCSR` (`FTZ/DAZ`) в `_start`, быстрый `rsqrt_fast` с двумя шагами Ньютона–Рафсона, форматирование Dragonbox и статическое отслеживание границы ошибки в ULP (`@ulp_bound(expr)`).
+   - **IEEE-754 `float` + `@fast_math` FMA + `@ulp_bound`**: нативная кодогенерация SSE2/AVX/FMA (`addsd`, `mulsd`, `sqrtsd`, `ucomisd`, одноокруглённый `vfmadd213sd`), инициализация `MXCSR` (RN-even, gradual underflow, FTZ/DAZ off) в `_start`, `rsqrt_fast` с полным binary64-доменом (`1 / sqrt(x)`) и integer-only software FMA на baseline, форматирование Dragonbox и статическое отслеживание границы ошибки в ULP (`@ulp_bound(expr)`).
    - **SSA GVN + LICM + MemorySSA + DSE + SROA + Escape Analysis**: продвижение не-убегающих агрегатов `struct` в чистые регистры процессора (`SROA`), пересылка `store -> load` через `MemorySSA` с анализом непересечения константных индексов и удаление мёртвых записей (`DSE`).
    - **E-Graph Equality Saturation + STOKE Superoptimizer**: насыщение графа эквивалентностей (`egraph.rs`) с извлечением минимальной стоимости по таблицам латентностей Agner Fog / `uops.info` (`cost_model.rs`) и стохастический/ограниченный синтез битовых шаблонов `STOKE` (`stoke.rs`) с проверкой на битовых векторах и кэшированием правил.
    - **SCEV (цепочки рекуррентностей `{start, +, step}`), авто-векторизатор SIMD (`vectorizer.rs`) и трансформация вложенных циклов (`loop_nest.rs`)**: автоматическая генерация 256-битных `AVX2` циклов `SimdVecLoop`, тайлинг/перестановка вложенных циклов и `prefetcht0`.
@@ -387,4 +403,31 @@ cargo test --release
 - `benchmarks/` — честные бенчмарки скорости компиляции и прямого сравнения с `rustc`, `gcc`, `g++` и рукописным `x86_64` ассемблером (на Linux `ELF64` и Windows `PE32+`).
 - `tests/compiler_tests.rs` — 49 интеграционных тест-сьютов `v0.1`–`v0.9` (Zero-Vtable `trait`/`impl`, прелюд-трейты, Zero-Copy `str`/`&[T]` в структурах и ADT, `E0701`–`E0704`, безаннотационный Futamura + `79 B` leaf, дженерики, Zero-Stack ADTs + `?`, `defer`/`errdefer`, `golda test`, `E0403`–`E0604`, `LIR`/`.symtab`/`disasm`, `LL(1)`, `-native`, суперкомпиляция, `BitInt`, `std` и `@comptime`).
 - `docs/SPEC.md` — полная спецификация языка и стандартной библиотеки `std`.
-- `docs/SELF_HOSTING.md` — архитектура компилятора и план самораскрутки (self-hosting) на языке Golda.
+- `docs/GOLDA_R1_DIRECTORY.md` — пятый R1 increment: directories, rename/remove, checked dirent parser на Golda и byte-path policy.
+- `docs/GOLDA_R1_ENVIRONMENT.md` — шестой R1 increment: readonly inherited env bytes и Golda lookup с различением missing/empty.
+- `docs/GOLDA_R1_METADATA.md` — седьмой R1 increment: Linux no-follow metadata, checked output и typed Golda decoder.
+- `docs/GOLDA_R1_RANDOM_IO.md` — восьмой R1 increment: seek/truncate/fstat, typed seek origin и native binary header patching.
+- `docs/GOLDA_R1_DECLARATIONS.md` — девятый R1 increment: sealed explicit signatures, cross-file mutual calls и duplicate/unresolved diagnostics.
+- `docs/GOLDA_R1_SOURCE_IO.md` — десятый R1 increment: readonly byte-string views, строгий UTF-8 и bounded Golda source reader.
+- `docs/GOLDA_R1_WINDOWS_PATH.md` — R1 этап 5, пятый increment: GWP1 final-component no-follow metadata, opaque reparse policy, directory/remove и no-replace publication; 208 CPU/WinAPI-shim images, native Windows NOT_RUN.
+- `docs/GOLDA_R1_WINDOWS_DIRECTORY.md` — R1 этап 5, шестой increment: handle-based directory iteration, отдельный descriptor namespace, 64 KiB `FILE_FULL_DIR_INFO`, retained pending record, latched EOF/error и GWD1; 272 CPU/WinAPI-shim images, native Windows NOT_RUN.
+- `docs/GOLDA_R1_WINDOWS_METADATA.md` — исторический четвёртый increment этапа 5: GWM1 descriptor metadata, 64-bit seek и cursor-preserving EOF; actual Windows native NOT_RUN.
+- `docs/GOLDA_R1_WINDOWS_CONTEXT.md` — R1 этап 5, третий increment: strict UTF-16 argv/environment snapshots, explicit command-line grammar и exact-key lookup; actual Windows native NOT_RUN.
+- `docs/GOLDA_R1_WINDOWS_FILE.md` — R1 этап 5, второй increment: checked Unicode file I/O, private descriptor table, 160 CPU/Win64-shim images; actual Windows native gate пока NOT_RUN, не полная parity.
+- `docs/GOLDA_R1_WINDOWS_MEMORY.md` — R1 этап 5, первый increment: Windows OS-backed memory lowering и PE/Win64-shim tests; native Windows execution pending, не полная parity.
+- `docs/GOLDA_R1_DRIVER.md` — R1 этап 4: integrated Linux snapshot/artifact/run-ready orchestration, no-clobber capture и explicit partial-completion report; не source compiler.
+- `docs/GOLDA_R1_ARTIFACT.md` — R1 этап 3: binary publication, ready-code ELF64 envelope и versioned persisted source map; не source compiler.
+- `docs/GOLDA_R1_PROJECT_INPUT.md` — R1 этап 2: project input contract v1, source-byte mapping и checked source/load diagnostics (runtime/API слой).
+- `docs/GOLDA_R1_RECOVERABLE.md` — R1 этап 1: fallible allocation/grow, сохранение старого owner при отказе, rollback частичных project allocations; без GC.
+- `docs/GOLDA_R1_PUBLICATION.md` — четырнадцатый R1 increment: exclusive create, atomic no-replace rename и Golda file-artifact publication с cleanup diagnostics.
+- `docs/GOLDA_R1_CLOCK.md` — тринадцатый R1 increment: checked clock syscall, Golda overflow-safe ns decoder и timed project bundler.
+- `docs/GOLDA_R1_PROJECT_HEAP.md` — двенадцатый R1 increment: OwnedBuf-backed project storage, capped allocate/free/reload retries и OS cleanup checks.
+- `docs/GOLDA_R1_PROJECT_LOADER.md` — одиннадцатый R1 increment: самостоятельный Golda dependency loader, inode identity, deterministic source bundling и native project tests.
+- `docs/GOLDA_R1_PROCESS.md` — четвёртый R1 increment: synchronous exec/wait, empty-env policy, typed termination, chmod и file-backed capture.
+- `docs/GOLDA_R1_ALLOCATOR.md` — третий R1 increment: Linux mmap/munmap, Golda resize, OS reclamation tests и current capability manifest.
+- `docs/GOLDA_R1_BULK_IO.md` — второй R1 increment: typed u8 bulk I/O, short operations, buffered Golda copy и свежий regression receipt.
+- `docs/GOLDA_R1_HOST_RUNTIME.md` — первый R1 increment: argv, checked byte I/O, Golda Result/Option wrappers и открытый backlog.
+- `docs/GOLDA_R0_BASELINE.md` — свежий R0 baseline, executable capabilities, target matrix и блокеры R1/R2/R6; `selfhost/tools/r0_baseline.py` — временный воспроизводимый B0 runner.
+- `docs/GOLDA_FULL_REWRITE_PLAN.md` — актуальный план полного rewrite на Golda, включая окончательное удаление Rust, проверки, tests и tooling.
+- `docs/GOLDA_REWRITE_INVENTORY.md` — пофайловая ведомость переноса; `docs/GOLDA_REWRITE_MANIFEST.json` — machine-readable ledger с hashes и acceptance criteria.
+- `docs/SELF_HOSTING.md` — историческое архитектурное описание и ссылка на актуальный план.

@@ -158,6 +158,7 @@ pub fn try_match_type_pat_strict(
             }
             try_match_type_pat_strict(elem_pat, act_elem, impl_params, inst_origins, bindings)
         }
+        TypePat::Ref(elem)=>{let Type::Ref(actual)=&canon_actual else{return false;};try_match_type_pat_strict(elem,actual,impl_params,inst_origins,bindings)},
         TypePat::Slice { elem, mutable } => {
             let Type::Slice {
                 elem: act_elem,
@@ -243,6 +244,7 @@ pub fn resolve_type_pat_in_env(
             }
             Some(Type::Struct(n.clone()))
         }
+        TypePat::Ref(elem)=>Some(Type::Ref(Box::new(resolve_type_pat_in_env(elem,type_env)?))),
         TypePat::Slice { elem, mutable } => Some(Type::Slice {
             elem: Box::new(resolve_type_pat_in_env(elem, type_env)?),
             mutable: *mutable,

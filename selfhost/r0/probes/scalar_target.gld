@@ -1,0 +1,1 @@
+fn main() -> int { return black_box(7) }

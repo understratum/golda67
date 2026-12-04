@@ -1,0 +1,2 @@
+struct OwnedEntry { buffer: OwnedBuf }
+fn main() -> int { return 0 }

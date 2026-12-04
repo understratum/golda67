@@ -1,0 +1,4285 @@
+{
+  "version": 1,
+  "scope": "Current R1 B0 source/API/IR-shape snapshot; historical R0 snapshot is immutable; no wire codec implemented by this JSON",
+  "cli": {
+    "commands": [
+      "run",
+      "build",
+      "check",
+      "inspect",
+      "mca",
+      "disasm",
+      "futamura",
+      "test",
+      "std",
+      "cpu",
+      "version",
+      "verify-ll1",
+      "prove",
+      "fuzz"
+    ],
+    "defaults": {
+      "cli_tier": "O3",
+      "library_compile_source_tier": "O2",
+      "cpu": "x86-64 portable baseline",
+      "fuzz_count": 64,
+      "target": "WindowsX86_64 on Windows host, LinuxX86_64 otherwise"
+    },
+    "aliases": {
+      "version": [
+        "--version",
+        "-V"
+      ],
+      "verify-ll1": [
+        "--verify-ll1"
+      ],
+      "cpu": [
+        "--cpu-info"
+      ]
+    },
+    "options": [
+      "-O0",
+      "-O1",
+      "-O2",
+      "-O3",
+      "-native",
+      "--native",
+      "-g",
+      "--symbols",
+      "--fn",
+      "--fn=",
+      "--filter",
+      "--filter=",
+      "--cpu",
+      "--cpu=",
+      "--pgo",
+      "--pgo=",
+      "-o",
+      "--output",
+      "--target",
+      "--target="
+    ]
+  },
+  "library_entry_points": [
+    "pub fn compile_source(src: &str, target: TargetOs) -> Result<BuildArtifact, Diagnostic>",
+    "pub fn compile_source_with_cpu(\n    src: &str,\n    target: TargetOs,\n    cpu: CpuFeatures,\n) -> Result<BuildArtifact, Diagnostic>",
+    "pub fn compile_source_with_options(\n    src: &str,\n    target: TargetOs,\n    cpu: CpuFeatures,\n    tier: OptTier,\n    pgo_weights: Option<&HashMap<String, u64>>,\n) -> Result<BuildArtifact, Diagnostic>",
+    "pub fn compile_source_with_symbols(\n    src: &str,\n    target: TargetOs,\n    cpu: CpuFeatures,\n    tier: OptTier,\n    pgo_weights: Option<&HashMap<String, u64>>,\n    emit_symbols: bool,\n) -> Result<BuildArtifact, Diagnostic>",
+    "pub fn disassemble_source(\n    src: &str,\n    cpu: CpuFeatures,\n    tier: OptTier,\n    filter_fn: Option<&str>,\n) -> Result<String, Diagnostic>",
+    "pub fn compile_to_sir_with_tier(src: &str, tier: OptTier) -> Result<CompiledProgram, String>",
+    "pub fn compile_to_sir_with_tier_and_report(\n    src: &str,\n    tier: OptTier,\n    cpu: &CpuFeatures,\n) -> Result<(CompiledProgram, SuperoptReport), String>",
+    "pub fn compile_file_to_path(\n    input_path: &Path,\n    output_path: &Path,\n    target: TargetOs,\n) -> Result<BuildArtifact, String>",
+    "pub fn compile_file_to_path_with_cpu(\n    input_path: &Path,\n    output_path: &Path,\n    target: TargetOs,\n    cpu: CpuFeatures,\n) -> Result<BuildArtifact, String>",
+    "pub fn compile_file_with_options(\n    input_path: &Path,\n    target: TargetOs,\n    cpu: CpuFeatures,\n    tier: OptTier,\n    pgo_weights: Option<&HashMap<String, u64>>,\n) -> Result<BuildArtifact, String>",
+    "pub fn compile_file_to_path_with_options(\n    input_path: &Path,\n    output_path: &Path,\n    target: TargetOs,\n    cpu: CpuFeatures,\n    tier: OptTier,\n    pgo_weights: Option<&HashMap<String, u64>>,\n) -> Result<BuildArtifact, String>",
+    "pub fn compile_file_to_path_with_symbols(\n    input_path: &Path,\n    output_path: &Path,\n    target: TargetOs,\n    cpu: CpuFeatures,\n    tier: OptTier,\n    pgo_weights: Option<&HashMap<String, u64>>,\n    emit_symbols: bool,\n) -> Result<BuildArtifact, String>",
+    "pub fn disassemble_file(\n    input_path: &Path,\n    cpu: CpuFeatures,\n    tier: OptTier,\n    filter_fn: Option<&str>,\n) -> Result<String, String>",
+    "pub fn compile_tests_source(\n    src: &str,\n    target: TargetOs,\n    cpu: CpuFeatures,\n    tier: OptTier,\n    filter: Option<&str>,\n) -> Result<BuildArtifact, Diagnostic>",
+    "pub fn compile_tests_file_to_path(\n    input_path: &Path,\n    output_path: &Path,\n    target: TargetOs,\n    cpu: CpuFeatures,\n    tier: OptTier,\n    filter: Option<&str>,\n) -> Result<BuildArtifact, String>"
+  ],
+  "public_modules": [
+    "adt_generics",
+    "ast",
+    "codegen_aarch64",
+    "codegen_riscv64",
+    "codegen_x86_64",
+    "comptime_mega",
+    "cost_model",
+    "cpu",
+    "diag",
+    "dependent",
+    "egraph",
+    "elf64",
+    "frontend",
+    "futamura",
+    "hw_safety",
+    "lexer",
+    "lir_x86_64",
+    "ll1",
+    "loop_nest",
+    "multiversion",
+    "pe64",
+    "pgo_branch",
+    "regalloc",
+    "scev",
+    "span",
+    "sir_verify",
+    "verified",
+    "checked_arena",
+    "reference_eval",
+    "oracle_vm",
+    "oracle_capsule",
+    "sroa_escape",
+    "ssa_opt",
+    "std_catalog",
+    "stdlib",
+    "intrinsic_contracts",
+    "stoke",
+    "supercompile",
+    "superopt",
+    "tiers",
+    "traits",
+    "trust",
+    "memory_oracle",
+    "vectorizer",
+    "whole_prog"
+  ],
+  "ir_declarations": {
+    "Interval": "pub struct Interval {\n    pub lo: i128,\n    pub hi: i128,\n    pub non_zero: bool,\n}",
+    "Type": "pub enum Type {\n    Int(Interval), // Refined or full 64-bit integer\n    /// Zig-style arbitrary-bitwidth integer (`i1..i64`, `u1..u64`, e.g. `i1`, `u8`, `u23`, `i32`)!\n    BitInt {\n        signed: bool,\n        bits: u8,\n    },\n    Float(u32), // 64-bit IEEE-754 float with static error bound in ULPs (0 = strict IEEE-754)\n    F32,        // 32-bit IEEE-754 float (`f32`, 4 bytes in arrays/slices!)\n    I64x4,      // Explicit 256-bit 4-lane i64 SIMD vector (`[i64; 4]`)\n    F64x4,      // Explicit 256-bit 4-lane f64 SIMD vector (`[f64; 4]`)\n    Bool,\n    Str,\n    Void,\n    OwnedBuf,                // Linear resource: must be freed exactly once, cannot be used after move\n    DmaBuf,                  // Phase-typed linear DMA buffer (`CpuOwned`: CPU may read/write or submit)\n    DmaInFlight,             // Phase-typed linear DMA token (`DeviceOwned`: CPU access forbidden until `dma_complete`!)\n    DeviceCap(String),       // Linear exclusive hardware MMIO peripheral capability (`claim_device`..`release_device`)\n    AbiWord { view:Box<Type>, lane:u8 }, // Internal typed (pointer,length) storage lane.\n    Sret(String), // Internal nominal write-only aggregate output address. Not source syntax.\n    Ref(Box<Type>), // Shared immutable scalar borrow; physical (ptr, 1).\n    Array(Box<Type>, usize), // Fixed-size safe array [T; N]\n    Slice {\n        elem: Box<Type>,\n        mutable: bool,\n    }, // Zero-copy fat-pointer slice `&[T]` / `&mut [T]` (`(ptr, len)`, 16 bytes)\n    Struct(String),          // Nominal struct type\n    Enum(String),            // Nominal enum type\n}",
+    "StructDef": "pub struct StructDef {\n    pub name: String,\n    pub fields: Vec<(String, Type)>,\n    pub span: Span,\n}",
+    "EnumDef": "pub struct EnumDef {\n    pub name: String,\n    pub variants: Vec<(String, i64)>,\n    pub span: Span,\n}",
+    "ComptimeVal": "pub enum ComptimeVal {\n    Int(i64),\n    FloatBits(u64),\n    Bool(bool),\n    Str(String),\n    Array(Vec<ComptimeVal>),\n    Struct(String, Vec<(String, ComptimeVal)>),\n    Void,\n}",
+    "BinOp": "pub enum BinOp {\n    Add,\n    Sub,\n    Mul,\n    Div,\n    SafeDiv,\n    Rem,\n    BitAnd,\n    BitOr,\n    BitXor,\n    Shl,\n    Shr,\n    Eq,\n    Ne,\n    Lt,\n    Le,\n    Gt,\n    Ge,\n    And,\n    Or,\n}",
+    "UnaryOp": "pub enum UnaryOp {\n    Neg,\n    Not,\n    BitNot,\n}",
+    "ReduceOp": "pub enum ReduceOp {\n    Add,\n    Mul,\n    BitXor,\n    BitAnd,\n    BitOr,\n    Min,\n    Max,\n}",
+    "VecLoopKind": "pub enum VecLoopKind {\n    /// `dst[i] = src_a[i] + src_b[i]` (`i64`)\n    AddI64,\n    /// `dst[i] = src_a[i] - src_b[i]` (`i64`)\n    SubI64,\n    /// `dst[i] = src_a[i] ^ src_b[i]` (`i64`)\n    XorI64,\n    /// `dst[i] = src_a[i]` or streaming fill (uses non-temporal `vmovntdq` + `sfence` when >= 256 KiB!)\n    CopyFillI64,\n    /// `dst[i] = src_a[i] + src_b[i]` (`float` / `f64`)\n    AddF64,\n    /// Exact single-rounding `dst[i] = fma(src_a[i], src_b[i], dst[i])`.\n    /// Must not be lowered to a separately rounded multiply and add.\n    FmaF64,\n    /// Multi-accumulator dot product (`i64`)\n    DotI64,\n    /// Multi-accumulator dot product (`f64`)\n    DotF64,\n    /// Dynamic-length `0..n` SIMD `dst[i] = src_a[i] + src_b[i]` (`i64`)\n    DynAddI64 { len_slot: usize },\n    /// Dynamic-length `0..n` SIMD `dst[i] = src_a[i] + src_b[i]` (`f64`)\n    DynAddF64 { len_slot: usize },\n    /// Scalar-broadcast affine SIMD `dst[i] = src_a[i] * mul_k + add_b` (`i64`)\n    ScaleBiasI64 {\n        mul_k: i64,\n        add_b: i64,\n        dyn_len_slot: Option<usize>,\n    },\n    /// Two-rounding affine SIMD `dst[i] = (src_a[i] * mul) + add` (`f64`).\n    /// Vector chunks and scalar tails must both keep separate rounding.\n    ScaleBiasF64 {\n        mul_bits: u64,\n        add_bits: u64,\n        dyn_len_slot: Option<usize>,\n    },\n}",
+    "OptTier": "pub enum OptTier {\n    /// Instant single-pass direct emit (zero mid-end passes)\n    O0,\n    /// SSA-lite + GVN + LICM + DCE + Linear-Scan Regalloc\n    O1,\n    /// Default: Turchin Supercompiler + Equality-Saturation E-Graphs + SCEV + MemorySSA + SROA + Vectorizer\n    O2,\n    /// Aggressive Whole-Program: Call-Graph/ICF/Devirt + Tail Calls + Modulo Scheduling + STOKE + PGO + Alive2 Validation\n    O3,\n}",
+    "SirExpr": "pub enum SirExpr {\n    Int(i64),\n    FloatBits(u64), // IEEE-754 f64 bit pattern (bit-exact Eq/Hash)\n    Bool(bool),\n    StrId(usize), // Index into Program rodata string pool\n    Var(usize),   // Local slot index\n    Binary {\n        op: BinOp,\n        lhs: Box<SirExpr>,\n        rhs: Box<SirExpr>,\n        lhs_iv: Interval,\n        rhs_iv: Interval,\n    },\n    FloatBin {\n        op: BinOp,\n        lhs: Box<SirExpr>,\n        rhs: Box<SirExpr>,\n        fast_math: bool,\n    },\n    /// Exact single-rounding fused `a * b + c` (`vfmadd213sd` / `fmadd`).\n    /// A backend without exact hardware/software FMA must reject this node.\n    Fma {\n        a: Box<SirExpr>,\n        b: Box<SirExpr>,\n        c: Box<SirExpr>,\n    },\n    /// Loop-hoisted runtime Granlund-Montgomery unsigned/positive divider (`mulhi_u64(x, mul) >> sh`)\n    RuntimeDivMagic {\n        dividend: Box<SirExpr>,\n        divisor: Box<SirExpr>,\n        mul_slot: usize,\n        shift_slot: usize,\n    },\n    Unary {\n        op: UnaryOp,\n        expr: Box<SirExpr>,\n    },\n    /// Synthesized hardware / superoptimized idioms!\n    Popcnt(Box<SirExpr>),\n    Tzcnt(Box<SirExpr>),\n    Lzcnt(Box<SirExpr>),\n    Bswap(Box<SirExpr>),\n    Rotl(Box<SirExpr>, Box<SirExpr>),\n    Rotr(Box<SirExpr>, Box<SirExpr>),\n    Abs(Box<SirExpr>),\n    Min(Box<SirExpr>, Box<SirExpr>),\n    Max(Box<SirExpr>, Box<SirExpr>),\n    Clamp(Box<SirExpr>, Box<SirExpr>, Box<SirExpr>),\n    /// BMI1 idioms (`~a & b` -> `andn`, `x & (x - 1)` -> `blsr`, `x & -x` -> `blsi`)\n    AndNot(Box<SirExpr>, Box<SirExpr>),\n    Blsr(Box<SirExpr>),\n    Blsi(Box<SirExpr>),\n    Select {\n        cond: Box<SirExpr>,\n        then_val: Box<SirExpr>,\n        else_val: Box<SirExpr>,\n    },\n    /// Closed-form O(1) arithmetic series: sum_{i = start}^{end - 1} (a * i + b)\n    ClosedFormLinearSum {\n        start: Box<SirExpr>,\n        end: Box<SirExpr>,\n        coeff_a: i64,\n        coeff_b: i64,\n    },\n    /// Closed-form O(1) sum of squares: sum_{i = 0}^{end - 1} i^2\n    ClosedFormSquareSum {\n        end: Box<SirExpr>,\n    },\n    /// Closed-form O(1) range XOR: xor_{i = 0}^{end - 1} i\n    ClosedFormXorZeroToN {\n        end: Box<SirExpr>,\n    },\n    /// 3-operand x86_64 LEA: base + index * scale + disp (scale in {1, 2, 4, 8})\n    Lea {\n        base: Option<Box<SirExpr>>,\n        index: Box<SirExpr>,\n        scale: u8,\n        disp: i32,\n    },\n    ArrayLit {\n        slot: usize,\n        elems: Vec<SirExpr>,\n    },\n    ArrayRepeat {\n        slot: usize,\n        val: Box<SirExpr>,\n        len: usize,\n    },\n    /// Proven bounds-check-free array element load!\n    Index {\n        base_slot: usize,\n        idx: Box<SirExpr>,\n        elem_size: usize,\n    },\n    /// Safe total array load with fallback when index is out of [0..len)\n    SafeGetOr {\n        base_slot: usize,\n        len: usize,\n        idx: Box<SirExpr>,\n        fallback: Box<SirExpr>,\n    },\n    StructLit {\n        slot: usize,\n        fields: Vec<SirExpr>,\n    },\n    FieldLoad {\n        base_slot: usize,\n        offset_slots: usize,\n    },\n    Call {\n        func_name: String,\n        args: Vec<SirExpr>,\n    },\n    StdCall {\n        func: crate::stdlib::StdFn,\n        args: Vec<SirExpr>,\n    },\n    ParReduce {\n        iter_slot: usize,\n        start: Box<SirExpr>,\n        end: Box<SirExpr>,\n        init: Box<SirExpr>,\n        op: ReduceOp,\n        body_expr: Box<SirExpr>,\n    },\n}",
+    "SirStmt": "pub enum SirStmt {\n    Let {\n        slot: usize,\n        init: SirExpr,\n    },\n    Assign {\n        slot: usize,\n        val: SirExpr,\n    },\n    IndexAssign {\n        base_slot: usize,\n        idx: SirExpr,\n        val: SirExpr,\n    },\n    FieldAssign {\n        base_slot: usize,\n        offset_slots: usize,\n        val: SirExpr,\n    },\n    Expr(SirExpr),\n    If {\n        cond: SirExpr,\n        then_body: Vec<SirStmt>,\n        else_body: Vec<SirStmt>,\n    },\n    While {\n        cond: SirExpr,\n        body: Vec<SirStmt>,\n    },\n    ForRange {\n        iter_slot: usize,\n        start: SirExpr,\n        end: SirExpr,\n        body: Vec<SirStmt>,\n    },\n    /// Multi-way switch lowered to Jump Table, 64-bit Bitmask (`bt`), Binary Tree, or Linear Chain!\n    Switch {\n        scrut: SirExpr,\n        cases: Vec<(Vec<i64>, Vec<SirStmt>)>,\n        default_body: Vec<SirStmt>,\n    },\n    /// General auto-vectorized + modulo-scheduled SIMD loop (`ymm`/`zmm`/`NEON`/`RVV`)\n    SimdVecLoop {\n        kind: VecLoopKind,\n        dst_slot: usize,\n        src_a: usize,\n        src_b: Option<usize>,\n        len: usize,\n        non_temporal: bool,\n    },\n    /// Hardware software-pipelined cache prefetch (`prefetcht0 [base + idx*8]`)\n    Prefetch {\n        base_slot: usize,\n        idx: SirExpr,\n    },\n    /// Zero-stack O(1) self-tail-call jump (`TailCallSelf`)\n    TailCallSelf {\n        args: Vec<SirExpr>,\n    },\n    /// Zero-dispatch native basic-block state machine produced by Polyvariant Futamura Projection:\n    /// transitions compile directly to machine `jmp rel32` / `jcc rel32` + fallthrough (0 `pc`, 0 `switch`!)\n    CfgGraph {\n        entry: usize,\n        blocks: Vec<SirCfgBlock>,\n    },\n    Return(Option<SirExpr>),\n    Break,\n    Continue,\n}",
+    "SirCfgBlock": "pub struct SirCfgBlock {\n    pub id: usize,\n    pub stmts: Vec<SirStmt>,\n    pub term: SirCfgTerm,\n}",
+    "SirCfgTerm": "pub enum SirCfgTerm {\n    Jump(usize),\n    Branch {\n        cond: SirExpr,\n        then_bb: usize,\n        else_bb: usize,\n    },\n    Return(Option<SirExpr>),\n    ExitCfg,\n}",
+    "LocalSlot": "pub struct LocalSlot {\n    pub name: String,\n    pub ty: Type,\n    pub qword_count: usize, // Number of 8-byte stack slots occupied\n}",
+    "SirFunc": "pub struct SirFunc {\n    pub name: String,\n    pub params: Vec<(String, Type, usize)>, // (name, type, local_slot_idx)\n    pub ret_ty: Type,\n    pub is_pure: bool,\n    pub locals: Vec<LocalSlot>,\n    pub body: Vec<SirStmt>,\n    pub span: Span,\n}",
+    "SuperoptReport": "pub struct SuperoptReport {\n    pub loops_collapsed_o1: usize,\n    pub hardware_idioms_synthesized: usize,\n    pub magic_divisions_synthesized: usize,\n    pub lea_fusions: usize,\n    pub branchless_selects: usize,\n    pub algebraic_rewrites: usize,\n    pub bounds_checks_eliminated_by_proof: usize,\n    pub comptime_folds: usize,\n    // Turchin Supercompilation metrics:\n    pub supercomp_driving_steps: usize,\n    pub supercomp_branches_pruned: usize,\n    pub supercomp_deforestations: usize,\n    pub supercomp_futamura_projections: usize,\n    pub supercomp_kmp_automata: usize,\n    pub supercomp_whistle_generalizations: usize,\n    // Advanced Next-Gen Compiler Pipeline metrics (Items #1–#28):\n    pub egraph_saturations: usize,\n    pub ssa_gvn_eliminations: usize,\n    pub licm_hoists: usize,\n    pub dce_eliminations: usize,\n    pub memory_ssa_forwards: usize,\n    pub dse_eliminations: usize,\n    pub sroa_scalarized_aggregates: usize,\n    pub escape_stack_promotions: usize,\n    pub scev_bounds_proven: usize,\n    pub scev_trip_counts: usize,\n    pub loop_nests_transformed: usize,\n    pub modulo_scheduled_loops: usize,\n    pub loops_auto_vectorized: usize,\n    pub runtime_invariants_hoisted: usize,\n    pub tail_calls_optimized: usize,\n    pub whole_prog_inlined: usize,\n    pub icf_merged_funcs: usize,\n    pub dead_funcs_pruned: usize,\n    pub switches_optimized: usize,\n    pub regalloc_coalesced_moves: usize,\n    pub regalloc_colored_slots: usize,\n    pub shrink_wrapped_funcs: usize,\n    pub fma_contractions: usize,\n    pub multiversioned_funcs: usize,\n    pub stoke_synthesized_blocks: usize,\n    pub alive2_validated_rewrites: usize,\n    pub incremental_cache_hits: usize,\n    // v0.7.0 Complete Futamura Projection Engine (1st + 2nd + 3rd Projections + Direct LIR CFG):\n    pub futamura_1st_specializations: usize,\n    pub futamura_2nd_compilers: usize,\n    pub futamura_3rd_cogens: usize,\n    pub futamura_direct_cfg_states: usize,\n    pub sroa_scalarized_arrays: usize,\n    pub estimated_cycles_saved: u64,\n    pub notes: Vec<String>,\n}",
+    "CompiledProgram": "pub struct CompiledProgram {\n    pub funcs: Vec<SirFunc>,\n    pub strings: Vec<String>,\n    pub structs: Vec<StructDef>,\n    pub enums: Vec<EnumDef>,\n    pub report: SuperoptReport,\n}",
+    "TargetOs": "pub enum TargetOs {\n    LinuxX86_64,\n    WindowsX86_64,\n    LinuxAarch64,\n    LinuxRiscv64,\n}"
+  },
+  "diagnostic_code_sites": {
+    "E0601": [
+      {
+        "path": "src/adt_generics.rs",
+        "line": 330
+      },
+      {
+        "path": "src/adt_generics.rs",
+        "line": 363
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3119
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3130
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3899
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3907
+      }
+    ],
+    "E0012": [
+      {
+        "path": "src/adt_generics.rs",
+        "line": 354
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 1869
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 2549
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 2569
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 3003
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 3031
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 4036
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 4078
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 4208
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 6125
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 7009
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 7107
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 7164
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 7177
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 7184
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 7223
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 8171
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 8643
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 8835
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 8946
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 8959
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 9019
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 9433
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 9449
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 9952
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10004
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10021
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10048
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10084
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10097
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10115
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10160
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11878
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 12054
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 12111
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 12344
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 12548
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 12606
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 12628
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 12671
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 12751
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 361
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3497
+      },
+      {
+        "path": "tests/declaration_runtime_tests.rs",
+        "line": 34
+      },
+      {
+        "path": "tests/declaration_runtime_tests.rs",
+        "line": 35
+      },
+      {
+        "path": "tests/shared_reference_tests.rs",
+        "line": 77
+      }
+    ],
+    "E0902": [
+      {
+        "path": "src/codegen_aarch64.rs",
+        "line": 33
+      },
+      {
+        "path": "src/codegen_riscv64.rs",
+        "line": 34
+      },
+      {
+        "path": "src/codegen_x86_64.rs",
+        "line": 128
+      },
+      {
+        "path": "src/intrinsic_contracts.rs",
+        "line": 274
+      },
+      {
+        "path": "src/intrinsic_contracts.rs",
+        "line": 278
+      },
+      {
+        "path": "src/intrinsic_contracts.rs",
+        "line": 279
+      },
+      {
+        "path": "src/sir_physical_abi.rs",
+        "line": 25
+      },
+      {
+        "path": "src/sir_verify.rs",
+        "line": 484
+      },
+      {
+        "path": "src/sir_verify.rs",
+        "line": 555
+      },
+      {
+        "path": "src/sir_verify.rs",
+        "line": 600
+      },
+      {
+        "path": "src/verified.rs",
+        "line": 42
+      },
+      {
+        "path": "tests/artifact_runtime_tests.rs",
+        "line": 10
+      },
+      {
+        "path": "tests/clock_runtime_tests.rs",
+        "line": 15
+      },
+      {
+        "path": "tests/clock_runtime_tests.rs",
+        "line": 34
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 1973
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2524
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2961
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3437
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 4137
+      },
+      {
+        "path": "tests/directory_runtime_tests.rs",
+        "line": 16
+      },
+      {
+        "path": "tests/environment_runtime_tests.rs",
+        "line": 14
+      },
+      {
+        "path": "tests/host_bulk_tests.rs",
+        "line": 24
+      },
+      {
+        "path": "tests/host_runtime_tests.rs",
+        "line": 33
+      },
+      {
+        "path": "tests/metadata_runtime_tests.rs",
+        "line": 15
+      },
+      {
+        "path": "tests/physical_abi_contract_tests.rs",
+        "line": 87
+      },
+      {
+        "path": "tests/physical_abi_contract_tests.rs",
+        "line": 93
+      },
+      {
+        "path": "tests/physical_abi_contract_tests.rs",
+        "line": 94
+      },
+      {
+        "path": "tests/physical_abi_contract_tests.rs",
+        "line": 98
+      },
+      {
+        "path": "tests/process_runtime_tests.rs",
+        "line": 19
+      },
+      {
+        "path": "tests/project_driver_runtime_tests.rs",
+        "line": 10
+      },
+      {
+        "path": "tests/project_heap_runtime_tests.rs",
+        "line": 19
+      },
+      {
+        "path": "tests/project_loader_runtime_tests.rs",
+        "line": 16
+      },
+      {
+        "path": "tests/publication_runtime_tests.rs",
+        "line": 17
+      },
+      {
+        "path": "tests/random_io_runtime_tests.rs",
+        "line": 15
+      },
+      {
+        "path": "tests/recoverable_allocator_tests.rs",
+        "line": 16
+      },
+      {
+        "path": "tests/safety_tests.rs",
+        "line": 94
+      },
+      {
+        "path": "tests/safety_tests.rs",
+        "line": 99
+      },
+      {
+        "path": "tests/safety_tests.rs",
+        "line": 226
+      },
+      {
+        "path": "tests/safety_tests.rs",
+        "line": 242
+      },
+      {
+        "path": "tests/safety_tests.rs",
+        "line": 243
+      },
+      {
+        "path": "tests/safety_tests.rs",
+        "line": 353
+      },
+      {
+        "path": "tests/simd_contract_tests.rs",
+        "line": 72
+      },
+      {
+        "path": "tests/simd_contract_tests.rs",
+        "line": 73
+      },
+      {
+        "path": "tests/source_io_runtime_tests.rs",
+        "line": 18
+      },
+      {
+        "path": "tests/source_io_runtime_tests.rs",
+        "line": 20
+      },
+      {
+        "path": "tests/windows_context_tests.rs",
+        "line": 84
+      },
+      {
+        "path": "tests/windows_directory_tests.rs",
+        "line": 134
+      },
+      {
+        "path": "tests/windows_directory_tests.rs",
+        "line": 136
+      },
+      {
+        "path": "tests/windows_file_tests.rs",
+        "line": 122
+      },
+      {
+        "path": "tests/windows_file_tests.rs",
+        "line": 123
+      },
+      {
+        "path": "tests/windows_memory_tests.rs",
+        "line": 92
+      },
+      {
+        "path": "tests/windows_metadata_tests.rs",
+        "line": 88
+      },
+      {
+        "path": "tests/windows_metadata_tests.rs",
+        "line": 89
+      },
+      {
+        "path": "tests/windows_path_tests.rs",
+        "line": 112
+      },
+      {
+        "path": "tests/windows_path_tests.rs",
+        "line": 113
+      }
+    ],
+    "E0903": [
+      {
+        "path": "src/frontend.rs",
+        "line": 20
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14448
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14487
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14492
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14498
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14506
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14512
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14588
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14596
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14643
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14656
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14673
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14676
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14684
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14698
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14700
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14714
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14721
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14723
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14743
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14746
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14761
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14835
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14848
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14894
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14899
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14908
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14914
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14929
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14934
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 15039
+      }
+    ],
+    "E0113": [
+      {
+        "path": "src/frontend.rs",
+        "line": 522
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 3811
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 3967
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 4106
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 12449
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 12679
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 12985
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13294
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13305
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13317
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13328
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13397
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13449
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13457
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13484
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13505
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13526
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13548
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13570
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13594
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13632
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13669
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13693
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13714
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13735
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13756
+      },
+      {
+        "path": "tests/declaration_runtime_tests.rs",
+        "line": 32
+      },
+      {
+        "path": "tests/declaration_runtime_tests.rs",
+        "line": 33
+      },
+      {
+        "path": "tests/declaration_runtime_tests.rs",
+        "line": 93
+      },
+      {
+        "path": "tests/host_runtime_tests.rs",
+        "line": 21
+      },
+      {
+        "path": "tests/p4_verify_tests.rs",
+        "line": 84
+      },
+      {
+        "path": "tests/safety_tests.rs",
+        "line": 322
+      },
+      {
+        "path": "tests/safety_tests.rs",
+        "line": 327
+      },
+      {
+        "path": "tests/shared_reference_tests.rs",
+        "line": 77
+      }
+    ],
+    "E0802": [
+      {
+        "path": "src/frontend.rs",
+        "line": 527
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 967
+      },
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 190
+      },
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 233
+      },
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 235
+      },
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 248
+      },
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 250
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3980
+      }
+    ],
+    "E0010": [
+      {
+        "path": "src/frontend.rs",
+        "line": 574
+      }
+    ],
+    "E0016": [
+      {
+        "path": "src/frontend.rs",
+        "line": 620
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 639
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 647
+      }
+    ],
+    "E0009": [
+      {
+        "path": "src/frontend.rs",
+        "line": 634
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 649
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 1654
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 2071
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 2586
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 2881
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 3162
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 3259
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 4346
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 4355
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 5169
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 5887
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 9656
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 12083
+      }
+    ],
+    "E0001": [
+      {
+        "path": "src/frontend.rs",
+        "line": 659
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 2516
+      },
+      {
+        "path": "src/lexer.rs",
+        "line": 52
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 98
+      }
+    ],
+    "E0109": [
+      {
+        "path": "src/frontend.rs",
+        "line": 796
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 7014
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 7026
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 7111
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 7188
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 7227
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 8135
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 8180
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 8207
+      }
+    ],
+    "E0100": [
+      {
+        "path": "src/frontend.rs",
+        "line": 810
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 5984
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 6479
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 6812
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 6854
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 7301
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 7349
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 7418
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 7480
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 7732
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 7811
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 8031
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 8068
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 8100
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 8222
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 8249
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 8351
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 9502
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 9545
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 9565
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 9803
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10365
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10492
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10520
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13386
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13405
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13779
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13822
+      }
+    ],
+    "E0103": [
+      {
+        "path": "src/frontend.rs",
+        "line": 831
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 857
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13465
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 209
+      }
+    ],
+    "E0201": [
+      {
+        "path": "src/frontend.rs",
+        "line": 892
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 914
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 247
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2273
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2284
+      }
+    ],
+    "E0303": [
+      {
+        "path": "src/frontend.rs",
+        "line": 934
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 311
+      }
+    ],
+    "E0301": [
+      {
+        "path": "src/frontend.rs",
+        "line": 946
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14430
+      },
+      {
+        "path": "tests/clock_runtime_tests.rs",
+        "line": 17
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 334
+      },
+      {
+        "path": "tests/publication_runtime_tests.rs",
+        "line": 19
+      },
+      {
+        "path": "tests/recoverable_allocator_tests.rs",
+        "line": 18
+      },
+      {
+        "path": "tests/recoverable_allocator_tests.rs",
+        "line": 19
+      }
+    ],
+    "E0011": [
+      {
+        "path": "src/frontend.rs",
+        "line": 1079
+      }
+    ],
+    "E0404": [
+      {
+        "path": "src/frontend.rs",
+        "line": 1123
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 1152
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 1286
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11298
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11767
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11851
+      },
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 10
+      },
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 101
+      },
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 124
+      },
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 125
+      },
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 126
+      },
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 137
+      },
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 138
+      },
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 143
+      },
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 174
+      },
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 191
+      },
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 214
+      },
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 224
+      },
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 233
+      },
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 234
+      },
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 249
+      },
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 257
+      },
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 263
+      },
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 264
+      },
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 301
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2655
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2666
+      }
+    ],
+    "E0405": [
+      {
+        "path": "src/frontend.rs",
+        "line": 1180
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 1193
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10474
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10975
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10983
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11425
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11591
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11604
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11802
+      },
+      {
+        "path": "src/std_catalog.rs",
+        "line": 86
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2669
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2679
+      }
+    ],
+    "E0406": [
+      {
+        "path": "src/frontend.rs",
+        "line": 1235
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 1266
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11471
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11499
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11680
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11731
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2682
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2695
+      }
+    ],
+    "E0403": [
+      {
+        "path": "src/frontend.rs",
+        "line": 1330
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 1341
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 2369
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 4364
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2627
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2638
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2641
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2652
+      }
+    ],
+    "E0013": [
+      {
+        "path": "src/frontend.rs",
+        "line": 1361
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 1375
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11438
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11482
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11518
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11691
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11777
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11820
+      }
+    ],
+    "E0104": [
+      {
+        "path": "src/frontend.rs",
+        "line": 1384
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 6154
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 6167
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11535
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11626
+      }
+    ],
+    "E0402": [
+      {
+        "path": "src/frontend.rs",
+        "line": 1535
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 5395
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 5766
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 5812
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 5850
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 9871
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 9971
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 9991
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10040
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10076
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10133
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10152
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10382
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10396
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10409
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10429
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10933
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10967
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10996
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11027
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11044
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11069
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11086
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11108
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11140
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11161
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11188
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11251
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11274
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11307
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11323
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11345
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14422
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14943
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14957
+      },
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 171
+      },
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 261
+      },
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 267
+      },
+      {
+        "path": "tests/declaration_runtime_tests.rs",
+        "line": 56
+      },
+      {
+        "path": "tests/environment_runtime_tests.rs",
+        "line": 13
+      },
+      {
+        "path": "tests/publication_runtime_tests.rs",
+        "line": 21
+      },
+      {
+        "path": "tests/random_io_runtime_tests.rs",
+        "line": 16
+      }
+    ],
+    "E0701": [
+      {
+        "path": "src/frontend.rs",
+        "line": 1580
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 3286
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 3296
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3669
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3677
+      }
+    ],
+    "E0604": [
+      {
+        "path": "src/frontend.rs",
+        "line": 1604
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 1697
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 1721
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 1754
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 1800
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 3305
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 3638
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 3849
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 4006
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 4151
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 4175
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 4216
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 12484
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 12882
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 12953
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3008
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3016
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3019
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3029
+      }
+    ],
+    "E0106": [
+      {
+        "path": "src/frontend.rs",
+        "line": 2422
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 2434
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 2444
+      }
+    ],
+    "E0107": [
+      {
+        "path": "src/frontend.rs",
+        "line": 2474
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 9468
+      }
+    ],
+    "E0114": [
+      {
+        "path": "src/frontend.rs",
+        "line": 2492
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 2494
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 2495
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 2790
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 8002
+      }
+    ],
+    "E0501": [
+      {
+        "path": "src/frontend.rs",
+        "line": 2629
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 2642
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 104
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 112
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 134
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 144
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2121
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2128
+      }
+    ],
+    "E0502": [
+      {
+        "path": "src/frontend.rs",
+        "line": 2656
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 2669
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 2696
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 105
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 171
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 179
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 204
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 227
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 245
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2131
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2137
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2140
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2146
+      }
+    ],
+    "E0504": [
+      {
+        "path": "src/frontend.rs",
+        "line": 2684
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14058
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14114
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 274
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 283
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 296
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 315
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 326
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 339
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2163
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2176
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2190
+      }
+    ],
+    "E0505": [
+      {
+        "path": "src/frontend.rs",
+        "line": 2713
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14150
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 316
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 378
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2193
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2205
+      }
+    ],
+    "E0805": [
+      {
+        "path": "src/frontend.rs",
+        "line": 2836
+      },
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 295
+      },
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 300
+      },
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 312
+      },
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 318
+      },
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 320
+      },
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 329
+      },
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 331
+      },
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 336
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3984
+      }
+    ],
+    "E0703": [
+      {
+        "path": "src/frontend.rs",
+        "line": 2938
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3711
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3726
+      }
+    ],
+    "E0702": [
+      {
+        "path": "src/frontend.rs",
+        "line": 3414
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 3426
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 3457
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 3483
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 3514
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3680
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3691
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3694
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3708
+      }
+    ],
+    "E0112": [
+      {
+        "path": "src/frontend.rs",
+        "line": 4266
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 4281
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 4588
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 4591
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 12786
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 12810
+      },
+      {
+        "path": "tests/declaration_runtime_tests.rs",
+        "line": 27
+      },
+      {
+        "path": "tests/declaration_runtime_tests.rs",
+        "line": 50
+      },
+      {
+        "path": "tests/declaration_runtime_tests.rs",
+        "line": 92
+      }
+    ],
+    "E0507": [
+      {
+        "path": "src/frontend.rs",
+        "line": 4496
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 4517
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13070
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13076
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 398
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2303
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2315
+      }
+    ],
+    "E0508": [
+      {
+        "path": "src/frontend.rs",
+        "line": 4496
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 4517
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 5737
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 398
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2318
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2329
+      }
+    ],
+    "E0110": [
+      {
+        "path": "src/frontend.rs",
+        "line": 4628
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 5626
+      }
+    ],
+    "E0202": [
+      {
+        "path": "src/frontend.rs",
+        "line": 4828
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 234
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3240
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3258
+      }
+    ],
+    "E0603": [
+      {
+        "path": "src/frontend.rs",
+        "line": 4861
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 5455
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 5650
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 5672
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 9041
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3229
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3237
+      }
+    ],
+    "E0111": [
+      {
+        "path": "src/frontend.rs",
+        "line": 5242
+      }
+    ],
+    "E0509": [
+      {
+        "path": "src/frontend.rs",
+        "line": 5436
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11403
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 978
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 1013
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 1026
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 1045
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 1347
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 1374
+      },
+      {
+        "path": "tests/clock_runtime_tests.rs",
+        "line": 16
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2332
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2341
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2344
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2351
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2354
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2363
+      },
+      {
+        "path": "tests/publication_runtime_tests.rs",
+        "line": 20
+      },
+      {
+        "path": "tests/recoverable_allocator_tests.rs",
+        "line": 17
+      }
+    ],
+    "E0704": [
+      {
+        "path": "src/frontend.rs",
+        "line": 5488
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 9185
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3841
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3850
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3853
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3863
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3866
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3880
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3883
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3896
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 4315
+      }
+    ],
+    "E0014": [
+      {
+        "path": "src/frontend.rs",
+        "line": 5658
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 5680
+      }
+    ],
+    "E0401": [
+      {
+        "path": "src/frontend.rs",
+        "line": 5823
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10060
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 10941
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 11331
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14464
+      }
+    ],
+    "E0203": [
+      {
+        "path": "src/frontend.rs",
+        "line": 6061
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 262
+      }
+    ],
+    "E0108": [
+      {
+        "path": "src/frontend.rs",
+        "line": 6287
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 6466
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 6600
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 6717
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 351
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3073
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3085
+      }
+    ],
+    "E0302": [
+      {
+        "path": "src/frontend.rs",
+        "line": 7040
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 7122
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 298
+      }
+    ],
+    "E0015": [
+      {
+        "path": "src/frontend.rs",
+        "line": 7244
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 12383
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 627
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 636
+      }
+    ],
+    "E0101": [
+      {
+        "path": "src/frontend.rs",
+        "line": 7831
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 113
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 124
+      }
+    ],
+    "E0105": [
+      {
+        "path": "src/frontend.rs",
+        "line": 7852
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 7865
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 7913
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 7930
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 7939
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 7948
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 7955
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 7963
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 8040
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 220
+      }
+    ],
+    "E0102": [
+      {
+        "path": "src/frontend.rs",
+        "line": 8272
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 162
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 174
+      }
+    ],
+    "E0602": [
+      {
+        "path": "src/frontend.rs",
+        "line": 9053
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 9082
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 9128
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 9145
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 9215
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3088
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3099
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3102
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3116
+      }
+    ],
+    "E0304": [
+      {
+        "path": "src/frontend.rs",
+        "line": 9688
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 9703
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 322
+      }
+    ],
+    "E0510": [
+      {
+        "path": "src/frontend.rs",
+        "line": 11377
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 978
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 1415
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 1425
+      },
+      {
+        "path": "src/hw_safety.rs",
+        "line": 1447
+      },
+      {
+        "path": "src/std_catalog.rs",
+        "line": 140
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2366
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2377
+      }
+    ],
+    "E0503": [
+      {
+        "path": "src/frontend.rs",
+        "line": 13977
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13988
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 13999
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14028
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14070
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14084
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14128
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14142
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2149
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2160
+      }
+    ],
+    "E0506": [
+      {
+        "path": "src/frontend.rs",
+        "line": 14198
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14223
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14235
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14263
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14275
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14299
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14307
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14334
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14343
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14370
+      },
+      {
+        "path": "src/frontend.rs",
+        "line": 14382
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2233
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2244
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2247
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2258
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2261
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 2270
+      }
+    ],
+    "E0910": [
+      {
+        "path": "src/frontend_dependent.rs",
+        "line": 5
+      },
+      {
+        "path": "tests/dependent_type_tests.rs",
+        "line": 5
+      }
+    ],
+    "E0801": [
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 32
+      },
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 53
+      },
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 62
+      },
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 79
+      },
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 95
+      },
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 100
+      },
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 112
+      },
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 122
+      },
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 135
+      },
+      {
+        "path": "src/frontend_v10.rs",
+        "line": 148
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3975
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 4207
+      }
+    ],
+    "E0803": [
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 36
+      },
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 37
+      },
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 42
+      },
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 45
+      },
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 52
+      },
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 58
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3981
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 4316
+      }
+    ],
+    "E0804": [
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 77
+      },
+      {
+        "path": "src/frontend_v10_intrinsics.rs",
+        "line": 78
+      },
+      {
+        "path": "tests/compiler_tests.rs",
+        "line": 3982
+      }
+    ],
+    "E0901": [
+      {
+        "path": "src/intrinsic_contracts.rs",
+        "line": 257
+      },
+      {
+        "path": "src/intrinsic_contracts.rs",
+        "line": 276
+      },
+      {
+        "path": "src/intrinsic_contracts.rs",
+        "line": 279
+      },
+      {
+        "path": "src/sir_byte_masks.rs",
+        "line": 25
+      },
+      {
+        "path": "src/sir_effects.rs",
+        "line": 15
+      },
+      {
+        "path": "src/sir_init.rs",
+        "line": 11
+      },
+      {
+        "path": "src/sir_layout.rs",
+        "line": 6
+      },
+      {
+        "path": "src/sir_lifetime.rs",
+        "line": 29
+      },
+      {
+        "path": "src/sir_memory_contracts.rs",
+        "line": 35
+      },
+      {
+        "path": "src/sir_param_contracts.rs",
+        "line": 12
+      },
+      {
+        "path": "src/sir_ranges.rs",
+        "line": 129
+      },
+      {
+        "path": "src/sir_regions.rs",
+        "line": 19
+      },
+      {
+        "path": "src/sir_regions.rs",
+        "line": 190
+      },
+      {
+        "path": "src/sir_simd.rs",
+        "line": 5
+      },
+      {
+        "path": "src/sir_types.rs",
+        "line": 7
+      },
+      {
+        "path": "src/sir_verify.rs",
+        "line": 10
+      },
+      {
+        "path": "src/verified.rs",
+        "line": 136
+      },
+      {
+        "path": "tests/clock_runtime_tests.rs",
+        "line": 28
+      },
+      {
+        "path": "tests/clock_runtime_tests.rs",
+        "line": 29
+      },
+      {
+        "path": "tests/clock_runtime_tests.rs",
+        "line": 33
+      },
+      {
+        "path": "tests/descriptor_byte_tests.rs",
+        "line": 22
+      },
+      {
+        "path": "tests/host_runtime_tests.rs",
+        "line": 45
+      },
+      {
+        "path": "tests/indirect_byte_mask_tests.rs",
+        "line": 23
+      },
+      {
+        "path": "tests/indirect_loan_tests.rs",
+        "line": 22
+      },
+      {
+        "path": "tests/interprocedural_byte_contract_tests.rs",
+        "line": 31
+      },
+      {
+        "path": "tests/interprocedural_owner_field_tests.rs",
+        "line": 24
+      },
+      {
+        "path": "tests/lifetime_tests.rs",
+        "line": 16
+      },
+      {
+        "path": "tests/lifetime_tests.rs",
+        "line": 101
+      },
+      {
+        "path": "tests/memory_effect_tests.rs",
+        "line": 24
+      },
+      {
+        "path": "tests/p4_verify_tests.rs",
+        "line": 11
+      },
+      {
+        "path": "tests/packed_init_tests.rs",
+        "line": 19
+      },
+      {
+        "path": "tests/packed_init_tests.rs",
+        "line": 93
+      },
+      {
+        "path": "tests/physical_abi_contract_tests.rs",
+        "line": 98
+      },
+      {
+        "path": "tests/project_loader_runtime_tests.rs",
+        "line": 154
+      },
+      {
+        "path": "tests/project_loader_runtime_tests.rs",
+        "line": 156
+      },
+      {
+        "path": "tests/publication_runtime_tests.rs",
+        "line": 30
+      },
+      {
+        "path": "tests/range_contract_tests.rs",
+        "line": 18
+      },
+      {
+        "path": "tests/range_contract_tests.rs",
+        "line": 162
+      },
+      {
+        "path": "tests/recoverable_allocator_tests.rs",
+        "line": 44
+      },
+      {
+        "path": "tests/recoverable_allocator_tests.rs",
+        "line": 49
+      },
+      {
+        "path": "tests/recoverable_allocator_tests.rs",
+        "line": 64
+      },
+      {
+        "path": "tests/recoverable_allocator_tests.rs",
+        "line": 69
+      },
+      {
+        "path": "tests/safety_tests.rs",
+        "line": 54
+      },
+      {
+        "path": "tests/safety_tests.rs",
+        "line": 55
+      },
+      {
+        "path": "tests/safety_tests.rs",
+        "line": 56
+      },
+      {
+        "path": "tests/safety_tests.rs",
+        "line": 246
+      },
+      {
+        "path": "tests/safety_tests.rs",
+        "line": 342
+      },
+      {
+        "path": "tests/safety_tests.rs",
+        "line": 435
+      },
+      {
+        "path": "tests/simd_contract_tests.rs",
+        "line": 13
+      },
+      {
+        "path": "tests/source_io_runtime_tests.rs",
+        "line": 37
+      },
+      {
+        "path": "tests/storage_contract_tests.rs",
+        "line": 15
+      },
+      {
+        "path": "tests/storage_contract_tests.rs",
+        "line": 109
+      },
+      {
+        "path": "tests/typed_sret_contract_tests.rs",
+        "line": 21
+      }
+    ],
+    "E0002": [
+      {
+        "path": "src/lexer.rs",
+        "line": 250
+      }
+    ],
+    "E0004": [
+      {
+        "path": "src/lexer.rs",
+        "line": 412
+      },
+      {
+        "path": "src/lexer.rs",
+        "line": 437
+      }
+    ],
+    "E0005": [
+      {
+        "path": "src/lexer.rs",
+        "line": 424
+      },
+      {
+        "path": "src/lexer.rs",
+        "line": 482
+      },
+      {
+        "path": "src/lexer.rs",
+        "line": 502
+      }
+    ],
+    "E0006": [
+      {
+        "path": "src/lexer.rs",
+        "line": 548
+      },
+      {
+        "path": "src/lexer.rs",
+        "line": 560
+      },
+      {
+        "path": "src/lexer.rs",
+        "line": 572
+      }
+    ],
+    "E0007": [
+      {
+        "path": "src/lexer.rs",
+        "line": 585
+      },
+      {
+        "path": "src/lexer.rs",
+        "line": 611
+      }
+    ],
+    "E0008": [
+      {
+        "path": "src/lexer.rs",
+        "line": 677
+      }
+    ],
+    "E0904": [
+      {
+        "path": "src/tiers.rs",
+        "line": 204
+      }
+    ]
+  },
+  "test_cases": {
+    "src/checked_arena.rs": [
+      "arena_id_exhaustion_never_wraps",
+      "concurrent_arena_ids_are_unique",
+      "generation_exhaustion_retires_slot"
+    ],
+    "src/frontend.rs": [
+      "invalid_ctfe_is_not_zero_and_short_circuit_is_lazy",
+      "invalid_ctfe_writes_and_tail_calls_are_errors"
+    ],
+    "src/intrinsic_contracts.rs": [
+      "all_intrinsics_reject_invalid_sir_arity_before_codegen",
+      "every_unimplemented_runtime_variant_fails_the_x86_gate",
+      "every_intrinsic_has_a_complete_operand_and_result_schema",
+      "source_overloads_and_lowered_forms_are_distinct"
+    ],
+    "src/oracle_capsule.rs": [
+      "oracle_disagreement_is_not_translation_evidence"
+    ],
+    "src/sir_byte_masks.rs": [
+      "byte_mask_operations_match_independent_boolean_model",
+      "ambiguous_aliases_and_unknown_offsets_cannot_create_definite_bytes",
+      "selected_fact_replacement_matches_independent_object_bytes"
+    ],
+    "src/sir_descriptors.rs": [
+      "repack_and_subslice_match_independent_byte_ranges",
+      "overflowing_unknown_or_mismatched_extents_never_become_proof",
+      "remapping_views_preserves_identity_generation_and_absolute_offset"
+    ],
+    "src/sir_effects.rs": [
+      "every_four_node_call_graph_matches_a_separate_closure",
+      "effect_classification_is_not_optimizer_purity",
+      "missing_summary_and_exhausted_traversal_fail_closed",
+      "exhausted_effect_solver_is_not_readonly"
+    ],
+    "src/sir_loan_memory.rs": [
+      "freeing_a_may_alias_preserves_other_possible_live_allocations",
+      "field_payload_transfers_match_an_independent_boolean_machine",
+      "payload_joins_are_may_unions_and_retirement_is_sticky",
+      "differing_backing_shapes_forget_exact_lanes_symmetrically",
+      "nominal_backing_joins_do_not_depend_on_predecessor_order"
+    ],
+    "src/sir_memory_contracts.rs": [
+      "exhausted_graph_and_replay_budgets_do_not_publish_a_contract",
+      "lost_descriptor_on_a_merge_is_not_pointer_evidence",
+      "generation_replay_distinguishes_two_owners_and_rejects_retired_alias",
+      "completion_cache_never_resurrects_an_earlier_generation",
+      "unsupported_allocation_rolls_back_partial_generation_effects",
+      "immutable_field_snapshots_do_not_revive_after_object_recycling",
+      "expression_branches_merge_nominal_backing_in_both_orders",
+      "recursive_output_projection_preserves_alias_relations",
+      "numeric_context_generalization_does_not_erase_memory_or_provenance",
+      "nominal_capability_join_cannot_fabricate_a_global_pointer"
+    ],
+    "src/sir_param_contracts.rs": [
+      "extraction_exhaustion_and_unknown_syntax_are_not_empty_certificates",
+      "store_limit_never_returns_a_truncated_plan",
+      "recursion_and_exponential_composition_do_not_fabricate_certificates",
+      "environment_and_pending_work_limits_retain_fallback"
+    ],
+    "src/sir_ranges.rs": [
+      "independent_machine_samples_are_contained_in_every_binary_transfer",
+      "interval_intersection_never_removes_a_common_concrete_value"
+    ],
+    "src/tiers.rs": [
+      "collisions_never_substitute_another_input",
+      "layouts_and_cpu_bits_are_exact_dependencies"
+    ],
+    "tests/aggregate_effect_order_tests.rs": [
+      "pending_aggregate_effects_keep_short_circuit_and_select_guards",
+      "pending_aggregate_while_condition_executes_on_every_backedge",
+      "aggregate_preludes_do_not_overtake_earlier_operand_snapshots",
+      "aggregate_fallback_preludes_are_lazy_for_owner_and_array_reads",
+      "sroa_and_ssa_preserve_snapshot_constructor_field_dependencies",
+      "indexed_assignment_captures_address_and_compound_value_once_before_rhs",
+      "slice_and_field_compound_assignments_preserve_lvalue_evaluation",
+      "memory_intrinsic_arguments_capture_values_without_copying_the_target"
+    ],
+    "tests/allocator_runtime_tests.rs": [
+      "resize_does_not_resurrect_consumed_owners_or_borrows",
+      "repeated_alloc_free_is_zeroed_nonoverlapping_and_preserves_live_parameters",
+      "resize_copies_an_independent_reference_sequence_and_zeroes_the_tail",
+      "os_exhaustion_is_a_checked_trap_before_publishing_a_header",
+      "free_returns_the_mapping_to_linux_not_just_a_zero_length_header"
+    ],
+    "tests/artifact_runtime_tests.rs": [
+      "artifact_host_target_and_nominal_byte_contracts_fail_closed",
+      "native_elf_publisher_emits_independent_headers_and_runs_binary_stdio_child",
+      "executable_permission_is_not_a_claim_of_valid_machine_code",
+      "streaming_binary_cli_preserves_all_bytes_large_inputs_collisions_and_modes",
+      "stream_limit_accepts_exact_eof_but_rolls_back_overflow_and_invalid_input",
+      "artifact_faults_never_publish_partial_bytes_or_hide_cleanup_failure",
+      "repeated_binary_publication_returns_every_fd_and_mapping_before_return",
+      "persisted_map_roundtrips_exact_versioned_bytes_and_original_module_identity",
+      "malformed_persisted_map_rejects_truncation_overflow_duplicates_and_trailing_bytes_without_mutation"
+    ],
+    "tests/clock_runtime_tests.rs": [
+      "checked_clock_signature_impurity_irq_and_target_boundaries",
+      "raw_sir_cannot_grant_initialization_or_write_through_readonly_clock_storage",
+      "clock_os_calls_are_not_oracle_agreement",
+      "portable_decoder_matches_independent_wide_integer_model_at_boundaries",
+      "native_clock_records_match_proc_uptime_and_preserve_bounds_and_live_registers",
+      "monotonic_elapsed_tracks_independent_instant_across_blocking_wait",
+      "syscall_failure_is_propagated_without_reading_or_publishing_private_timespec",
+      "timed_project_cli_preserves_source_stream_and_has_separate_timing_diagnostics"
+    ],
+    "tests/compiler_tests.rs": [
+      "test_zero_unsafe_strictly_rejected",
+      "test_division_by_zero_rejected_and_narrowing_accepted",
+      "test_static_bounds_proofs_and_rejection",
+      "test_refinement_types_and_compile_time_overflow",
+      "test_linear_owned_buf_leak_double_free_and_branch_safety",
+      "test_deterministic_parallelism_rejects_races_io_and_non_associative_ops",
+      "test_exhaustive_enum_match_and_typo_suggestion",
+      "test_comptime_reflection_bake_table_and_hygienic_macros",
+      "test_superoptimizer_passes_and_magic_division_exactness",
+      "test_deterministic_elf64_and_windows_pe64_cross_compilation",
+      "test_all_seven_showcase_examples_compile_and_run_cleanly",
+      "test_formal_ll1_grammar_zero_conflicts_and_struct_literal_syntax",
+      "test_native_cpu_isa_specialization_vs_portable_baseline_parity",
+      "test_turchin_homeomorphic_whistle_and_plotkin_msg",
+      "test_turchin_supercompiler_futamura_deforestation_and_kmp",
+      "test_v03_float_ieee754_fma_contraction_ulp_refinement_and_mxcsr",
+      "test_v03_ssa_memssa_dse_sroa_scev_egraph_and_stoke",
+      "test_v03_autovectorizer_simd_loop_tco_switch_and_pgo",
+      "test_v03_swisstable_eytzinger_and_opt_tiers_o0_to_o3_parity",
+      "test_v03_multitarget_aarch64_and_riscv64_elf64_and_trust_suite",
+      "test_v03_mod4_unroll_bmi2_mulx_and_static_avx2_arraysum",
+      "test_v04_zig_bitint_i1_u8_u23_f32_compact_memory_and_avx2_sum",
+      "test_v04_fat_pointer_slices_array_and_ownedbuf_interop",
+      "test_v04_polyvariant_first_futamura_while_vm_interpreter",
+      "test_v04_dedicated_xmm_regalloc_7gpr_leaf_and_1insn_sib",
+      "test_v04_dynamic_autovectorizer_scale_bias_and_multifile_import",
+      "test_v05_zero_bloat_lazy_std_and_all_63_types",
+      "test_v05_comptime_eval_and_intrinsics",
+      "test_v05_native_atomics_erms_mem_and_cross_targets",
+      "test_v05_showcase_rejects_unimplemented_low_tiers_and_checks_native_parity",
+      "test_v05_disassembly_audit_all_four_benchmarks_zero_hang_and_inlined_kernel",
+      "test_v06_variant_a_true_register_lir_machine_licm_symtab_and_disasm",
+      "test_v06_mmio_device_capabilities_and_static_hardware_proofs_e0501_to_e0505",
+      "test_v06_phase_typed_linear_dma_and_hardware_fences_e0506",
+      "test_v06_verified_contracts_irq_safe_and_max_stack_bytes_e0507_to_e0510",
+      "test_v06_zero_unsafe_driver_showcase_o0_to_o3_native_parity",
+      "test_v07_futamura_1st_2nd_3rd_projections_and_comptime_params_o0_to_o3_parity",
+      "test_v07_futamura_direct_lir_cfg_sroa_and_avx2_simd_disasm_audit",
+      "test_v07_futamura_diagnostics_e0403_to_e0406",
+      "test_v07_complete_futamura_showcase_example_13_parity_and_alive2",
+      "test_v08_zero_annotation_automatic_futamura_and_79b_leaf_parity",
+      "test_v08_monomorphized_generics_const_generics_and_hm_inference",
+      "test_v08_zero_stack_result_option_question_mark_and_exhaustiveness",
+      "test_v08_lifo_defer_errdefer_and_linear_owned_buf_safety",
+      "test_v08_builtin_golda_test_runner_filtering_and_showcase_14",
+      "test_v09_inherent_and_generic_impl_methods_assoc_fns_and_disasm_scalarization",
+      "test_v09_zero_vtable_traits_default_methods_prelude_eq_ord_hash_default_and_bounds",
+      "test_v09_zero_copy_str_and_slice_in_structs_option_result_and_adts",
+      "test_v09_escape_safety_e0704_and_showcase_15_test_runner",
+      "test_v10_all_five_pillars",
+      "test_v10_diagnostics",
+      "test_v10_types_templates_and_runtime",
+      "test_v10_selfhost_intrinsic_kit",
+      "test_v10_derive_payloads_and_generics",
+      "test_v10_regex_and_perfect_hash_runtime",
+      "test_v10_targets_and_optimization_tiers",
+      "test_v10_binary_encoder_and_embedding",
+      "test_v10_lazy_diagnostics_computed_generic_types_and_recursion_guard",
+      "test_v10_ordered_payloads_and_nullable_regex",
+      "test_v10_generic_enum_derives",
+      "test_v10_mulhi_codegen_and_introspection",
+      "test_v10_reflection_preserves_slice_escape_safety"
+    ],
+    "tests/declaration_runtime_tests.rs": [
+      "declaration_signature_and_single_definition_seals",
+      "unresolved_declarations_fail_even_when_unused_and_diagnostics_are_stable",
+      "contracts_alpha_rename_but_do_not_change_or_disappear",
+      "prototypes_do_not_fabricate_ctfe_purity_lifetimes_or_contract_proofs",
+      "mutual_recursion_agrees_with_independent_scalar_oracles_and_native",
+      "project_fixture_typed_returns_tests_and_deterministic_binary",
+      "cyclic_diamond_imports_share_declared_global_identity_and_reject_duplicates",
+      "forward_owned_and_borrowed_abi_retains_mandatory_safety_checks"
+    ],
+    "tests/dependent_type_tests.rs": [
+      "universe_polymorphic_identity_and_beta_conversion",
+      "dependent_sigma_projections_substitute_the_first_component",
+      "natural_induction_reduces_and_checks_step_types",
+      "equality_transport_proves_symmetry_without_an_axiom",
+      "induction_accepts_a_genuinely_value_dependent_motive",
+      "no_type_in_type_false_reflexivity_or_free_variable",
+      "capture_avoidance_under_shadowing_and_nested_binders",
+      "wrong_sigma_component_and_transport_evidence_are_rejected",
+      "kernel_ids_are_owner_bound_and_budgets_fail_closed",
+      "finite_addition_proofs_match_independent_natural_arithmetic",
+      "dependent_declarations_are_checked_at_all_optimization_tiers",
+      "budget_exhaustion_during_checking_never_yields_a_receipt"
+    ],
+    "tests/descriptor_byte_tests.rs": [
+      "raw_alias_repack_cannot_expand_initialized_array_extent",
+      "raw_packing_does_not_erase_stride_or_integer_encoding",
+      "descriptor_repack_preserves_readonly_and_length_snapshot_identity",
+      "known_descriptor_is_checked_at_erased_call_argument_boundary",
+      "readonly_string_pointer_cannot_be_laundered_into_a_store",
+      "subslice_repack_excludes_parent_bytes_and_frame_padding",
+      "packed_heap_binding_shrinks_reserved_qword_extent_to_logical_bytes",
+      "raw_pointer_snapshot_does_not_gain_extent_from_later_rebinding",
+      "native_allocation_rejects_negative_overflow_exhaustion_before_touching_memory",
+      "native_heap_view_checks_dynamic_count_against_real_allocation",
+      "native_partial_byte_writes_preserve_initialized_neighbours",
+      "native_fresh_qwords_are_initialized_and_dma_data_is_usable",
+      "cfg_descriptor_merge_preserves_the_smallest_proven_extent",
+      "guarded_pointer_length_pairs_are_correlated_not_cross_product",
+      "checked_pointer_offsets_reduce_extent_and_preserve_alignment",
+      "native_atomic_bounds_skip_the_entire_locked_instruction",
+      "native_copy_fill_clamp_ranges_without_touching_adjacent_allocations",
+      "numeric_addresses_cannot_manufacture_nonempty_descriptors",
+      "dynamic_heap_view_cannot_claim_elements_larger_than_reserved_qwords",
+      "string_boundary_shrinks_opaque_heap_reservation_to_byte_extent"
+    ],
+    "tests/directory_runtime_tests.rs": [
+      "directory_signatures_purity_and_unsupported_targets",
+      "directory_reads_do_not_certify_uninitialized_raw_sir",
+      "directory_operations_remain_unsupported_in_offline_os_oracles",
+      "mkdir_remove_rename_errno_and_symlink_policy_all_tiers",
+      "directory_listing_matches_os_byte_names_across_multiple_batches",
+      "readdir_invalidates_alias_constants_and_preserves_tail_eof_and_errors",
+      "rename_views_and_path_validation_preserve_live_registers",
+      "golda_dirent_parser_matches_a_separate_bounded_rust_decoder"
+    ],
+    "tests/environment_runtime_tests.rs": [
+      "environment_signatures_purity_ctfe_and_target_seals",
+      "raw_environment_values_cannot_be_laundered_into_writable_storage",
+      "environment_os_oracles_explicitly_refuse_to_invent_values",
+      "entry_stack_bounds_empty_environment_and_raw_enumeration",
+      "lookup_distinguishes_absent_empty_binary_case_and_large_values",
+      "raw_duplicate_malformed_and_empty_entries_have_explicit_lookup_policy",
+      "inherited_views_survive_returns_option_result_and_register_pressure",
+      "child_environment_remains_empty_and_parent_snapshot_is_not_modified"
+    ],
+    "tests/fp_boundary_tests.rs": [
+      "rounding_preserves_large_values_specials_and_signed_zero",
+      "float_to_int_is_saturating_with_nan_zero_like_constant_evaluation",
+      "minimum_maximum_have_explicit_nan_and_zero_tie_rules",
+      "reciprocal_square_root_does_not_overflow_the_f32_seed_domain",
+      "nan_comparison_materialization_branch_and_select_match_independent_oracles",
+      "software_fma_is_fused_and_handles_full_exponent_range"
+    ],
+    "tests/fp_contract_tests.rs": [
+      "egraph_requires_permission_and_hardware_for_contraction",
+      "exact_fma_receipt_supports_hardware_and_software_profiles",
+      "exact_fma_software_lowering_covers_cfg_terminators_and_vector_loops",
+      "baseline_source_fast_math_and_exact_runtime_fma_are_available",
+      "native_scalar_fma_is_fused_for_leaves_calls_and_register_accumulators",
+      "native_loop_fusion_and_scale_bias_rounding_agree_across_chunks_and_tails",
+      "native_strict_source_does_not_change_when_cpu_gains_fma",
+      "native_strict_fp_preserves_subnormal_inputs_results_and_signed_zero",
+      "native_nested_scalar_fma_preserves_live_temporaries",
+      "cpu_requirements_follow_immutable_revision_edits",
+      "source_fp_edge_contracts_survive_all_optimization_tiers_on_baseline"
+    ],
+    "tests/fp_oracle_tests.rs": [
+      "binary64_arithmetic_comparisons_and_exact_fuel_agree_between_engines",
+      "scalar_intrinsics_match_tree_and_vm_on_payload_and_boundary_matrix",
+      "independent_integer_mantissa_rounding_matches_host_over_deterministic_bit_patterns",
+      "minmax_ctfe_is_checked_against_both_independent_engines",
+      "fma_is_single_rounding_in_both_oracles_and_not_a_mul_add_alias",
+      "unspecified_nan_payloads_and_failed_runs_remain_inconclusive",
+      "floating_inputs_calls_short_circuit_and_scratch_snapshots_are_owned",
+      "malformed_float_arity_and_types_are_errors_not_fabricated_results"
+    ],
+    "tests/host_bulk_tests.rs": [
+      "bulk_contracts_reject_wrong_encoding_mutability_and_arity",
+      "raw_bulk_read_is_not_a_definite_initialization_certificate",
+      "bulk_requires_all_view_bytes_not_qword_padding_or_a_written_sibling",
+      "bulk_syscalls_are_explicitly_unsupported_by_offline_oracles",
+      "bulk_copy_streams_multimegabyte_binary_and_empty_files_all_tiers",
+      "partial_reads_preserve_sentinels_and_never_reuse_pre_read_constants",
+      "nonblocking_short_writes_keep_prefix_and_surface_eagain_without_spinning",
+      "partial_ranges_write_only_selected_bytes_and_report_os_errors"
+    ],
+    "tests/host_runtime_tests.rs": [
+      "host_arity_types_purity_and_ctfe_contracts",
+      "unsupported_hosts_fail_target_gate_at_all_tiers",
+      "malformed_host_sir_does_not_bypass_type_or_target_seals",
+      "host_operations_remain_unsupported_in_offline_oracles",
+      "argv_bytes_bounds_lifetimes_and_register_pressure",
+      "syscall_helpers_preserve_live_golda_registers_and_string_parameters",
+      "binary_copy_with_golda_result_option_and_real_argv_all_tiers",
+      "checked_paths_slices_errno_eof_and_descriptor_integer_boundaries"
+    ],
+    "tests/indirect_byte_mask_tests.rs": [
+      "forming_a_view_does_not_claim_its_payload_is_initialized",
+      "direct_and_indirect_accesses_share_one_byte_mask",
+      "an_indirect_write_does_not_initialize_a_neighbour_in_the_same_qword",
+      "every_supported_integer_storage_width_uses_its_own_physical_bytes",
+      "partial_f32_view_writes_do_not_initialize_the_other_half_of_a_qword",
+      "subslices_keep_absolute_object_offsets_instead_of_restarting_at_zero",
+      "raw_projection_offset_and_repack_preserve_byte_identity",
+      "a_dynamic_offset_does_not_create_definite_byte_facts",
+      "a_dynamic_read_requires_every_possible_byte_in_its_view",
+      "dynamic_read_of_a_fully_initialized_subview_does_not_require_the_parent",
+      "merged_alias_writes_are_weak_not_definite_writes_to_every_object",
+      "merged_alias_reads_require_all_possible_origins",
+      "cfg_predecessors_intersect_bytes_not_objects_or_containing_words",
+      "loop_backedges_cannot_initialize_the_zero_iteration_path",
+      "whole_view_reductions_require_exact_view_bytes_not_parent_padding",
+      "raw_pointer_snapshot_keeps_the_old_object_when_a_view_is_rebound",
+      "call_boundaries_apply_checked_byte_effects_without_initializing_neighbours",
+      "repeated_allocation_site_creates_a_fresh_snapshot_each_iteration",
+      "old_raw_snapshot_cannot_be_revived_by_rebinding_the_owner",
+      "fresh_borrow_after_an_owner_move_uses_the_same_initialized_allocation",
+      "rejected_edit_cannot_publish_a_stale_initialized_byte_receipt",
+      "static_direct_store_outside_the_object_is_rejected_even_when_fully_initialized",
+      "native_partial_views_and_direct_reads_share_real_storage",
+      "finite_store_schedule_oracle_compares_direct_and_indirect_masks",
+      "indirect_masks_cross_bitmap_words_without_certifying_padding",
+      "arithmetic_index_is_evaluated_not_inherited_from_equal_operands",
+      "unclassified_numeric_intrinsics_do_not_fabricate_an_index_snapshot",
+      "arithmetic_extent_cannot_reuse_the_constant_of_one_operand",
+      "numeric_intrinsics_cannot_forward_an_address_descriptor_as_identity"
+    ],
+    "tests/indirect_loan_tests.rs": [
+      "buffer_store_load_retains_loan_after_owner_free",
+      "loaded_snapshot_invalidated_even_before_the_owner_free",
+      "live_pointee_can_be_read_through_a_buffer_payload",
+      "numeric_buffer_payload_does_not_borrow_the_container",
+      "slice_aliases_and_subslices_share_the_same_backing_cell",
+      "slice_writes_are_visible_to_direct_array_loads",
+      "direct_array_store_is_visible_to_slice_loads",
+      "buf_copy_and_fill_do_not_erase_pointer_payloads",
+      "atomic_stores_and_read_modify_write_retain_loans",
+      "copy_of_a_container_owner_preserves_its_indirect_loans",
+      "fresh_owner_generation_does_not_revive_loans_in_other_memory",
+      "branch_only_store_is_a_possible_indirect_loan",
+      "unknown_pointer_places_are_not_treated_as_clean_memory",
+      "weak_partial_overwrite_does_not_certify_that_a_loan_was_erased",
+      "owned_return_cannot_hide_a_local_loan_in_the_buffer",
+      "external_destination_cannot_retain_a_local_resource_loan",
+      "transitive_pointer_chains_keep_each_memory_payload",
+      "callee_memory_effects_cannot_silently_drop_indirect_loans",
+      "opaque_call_cannot_read_an_already_invalid_reachable_payload",
+      "memory_only_helper_still_rejects_literal_unresolved_places",
+      "vector_copy_preserves_borrowed_payloads",
+      "cfg_join_preserves_a_store_on_one_predecessor",
+      "loop_backedge_cannot_reset_a_stored_loan_to_clean",
+      "memory_place_budget_is_a_failure_not_a_partial_success",
+      "exhaustive_single_cell_traces_match_an_independent_loan_model",
+      "native_live_indirect_payload_roundtrip",
+      "fat_length_cannot_launder_a_pointer_loan_into_a_clean_word",
+      "resource_derived_allocation_size_requires_a_header_contract",
+      "known_clean_slice_length_remains_an_independent_scalar",
+      "opaque_resource_return_does_not_discard_possible_header_loans",
+      "typed_heap_header_metadata_preserves_loans_without_borrowing_its_container",
+      "typed_slice_count_metadata_does_not_disappear_at_a_helper_boundary",
+      "metadata_projection_survives_pack_subview_and_container_retirement",
+      "metadata_depth_fallback_cannot_certify_a_clean_length_snapshot"
+    ],
+    "tests/interprocedural_byte_contract_tests.rs": [
+      "write_only_contract_initializes_exactly_one_byte",
+      "read_contract_requires_only_the_bytes_actually_read",
+      "write_after_read_cannot_retroactively_initialize_input",
+      "snapshot_before_parameter_rebinding_targets_the_old_object",
+      "parameter_index_is_instantiated_in_caller_byte_coordinates",
+      "guarded_write_is_not_speculated_into_the_other_arm",
+      "unknown_guard_intersects_must_writes",
+      "inactive_read_arm_does_not_require_initialized_payload",
+      "switch_guards_select_one_memory_path",
+      "zero_iteration_loop_does_not_initialize_payload",
+      "loop_backedge_does_not_overwrite_entry_facts",
+      "cfg_entry_and_terminators_define_reachability",
+      "transitive_effects_compose_independently_of_directory_order",
+      "returned_subview_keeps_absolute_offset_and_partial_init",
+      "returned_pointer_retains_extent_instead_of_becoming_erased_identity",
+      "immutable_formal_parameter_cannot_return_a_writable_alias",
+      "dynamic_length_identity_is_a_snapshot_not_a_numeric_guess",
+      "recursive_edge_never_assumes_its_own_must_write_summary",
+      "tail_self_backedge_cannot_mint_definite_writes",
+      "helper_edit_invalidates_byte_receipt",
+      "finite_guarded_effect_oracle_uses_separate_boolean_byte_states",
+      "native_helper_partial_write_survives_every_optimization_tier",
+      "sibling_evaluation_order_cannot_create_a_byte_precondition",
+      "unsupported_suffix_discards_all_speculative_prefix_writes",
+      "may_alias_parameter_write_is_weak_not_a_write_to_both_objects",
+      "readonly_local_downgrade_survives_a_raw_pointer_return",
+      "trim_is_a_payload_reader_not_just_metadata_projection",
+      "merged_zero_length_view_store_is_not_an_unconditional_write",
+      "exact_recursive_read_context_requires_only_the_bytes_it_reads",
+      "finite_guarded_recursion_can_initialize_disjoint_bytes",
+      "recursive_name_equality_does_not_conflate_distinct_alias_actuals",
+      "generalized_numeric_recursion_proves_only_actual_returning_writes",
+      "recursive_byte_schedules_match_independent_finite_execution",
+      "mutually_recursive_read_contexts_do_not_require_unread_tail_bytes",
+      "merged_view_capacity_is_not_the_full_read_footprint_of_every_return_arm",
+      "aggregate_local_copy_is_a_field_snapshot_not_a_late_read_of_the_source",
+      "aggregate_field_updates_follow_cfg_guards_and_preserve_sibling_fields",
+      "recursive_calls_keep_aggregate_derived_index_snapshots_per_invocation",
+      "by_value_aggregate_actual_fields_enter_the_context_snapshot",
+      "a_callee_mutates_its_by_value_aggregate_copy_not_the_callers_fields",
+      "aggregate_copy_and_field_schedules_match_an_independent_last_store_model",
+      "unknown_guard_joins_aggregate_fields_independently_without_inventing_an_index",
+      "unknown_allocation_extent_does_not_erase_the_owner_read_fallback_arm",
+      "returning_recursive_byte_effects_are_inductive_not_an_empty_return",
+      "recursive_read_before_the_call_is_checked_even_without_a_returning_path"
+    ],
+    "tests/interprocedural_owner_field_tests.rs": [
+      "indirect_reader_loads_one_owner_word_not_every_sibling_loan",
+      "offset_borrow_uses_absolute_owner_word_coordinates",
+      "indirect_writer_does_not_put_a_loan_in_the_adjacent_word",
+      "bounded_recursive_owner_move_preserves_live_object_but_not_old_borrows",
+      "recursive_owner_free_invalidates_aliases_stored_in_fields",
+      "owner_rebinding_does_not_revive_a_stale_field_snapshot",
+      "same_recursive_function_keeps_distinct_owner_generations",
+      "native_recursive_owner_move_and_typed_output_at_all_tiers",
+      "consuming_owner_helper_reads_only_the_selected_word_and_returns_same_object",
+      "freeing_one_owner_parameter_does_not_retire_an_independent_owner",
+      "owner_word_schedules_match_an_independent_two_word_loan_model",
+      "helper_local_aggregate_projection_does_not_merge_unrelated_sibling_loans",
+      "helper_aggregate_overwrite_cannot_change_a_previous_copy_snapshot",
+      "by_value_aggregate_parameter_preserves_independent_field_loans",
+      "guarded_reader_checks_only_the_executed_word_not_an_inactive_loan",
+      "guarded_writer_exports_only_the_executed_field_effect",
+      "allocating_helper_returns_a_fresh_zero_initialized_per_word_object",
+      "helper_allocation_reuse_does_not_revive_a_previous_borrow",
+      "replay_allocations_keep_payload_loans_separate_between_words",
+      "mutual_recursive_payload_fixed_point_cannot_memoize_a_clean_first_unfolding",
+      "recursive_allocator_preserves_fresh_result_and_per_word_effects",
+      "native_fresh_allocation_return_and_guarded_owner_transfer_all_tiers",
+      "recursive_allocator_with_an_unknown_guard_keeps_return_object_identity",
+      "recursive_allocated_result_carries_field_loans_through_unknown_guards"
+    ],
+    "tests/lifetime_tests.rs": [
+      "direct_use_after_free_and_double_free",
+      "moves_consume_the_source_not_the_destination",
+      "caller_linear_parameters_are_moves",
+      "live_owner_overwrite_and_exit_are_rejected",
+      "possible_leak_at_diamond_join_is_not_hidden_by_must_init",
+      "consume_on_one_branch_forbids_later_use",
+      "loop_cannot_consume_one_owner_twice",
+      "borrowed_alias_cannot_outlive_free",
+      "copying_alias_and_raw_roundtrip_do_not_erase_the_loan",
+      "rebinding_owner_and_fresh_borrow_do_not_revive_old_alias",
+      "moving_owner_conservatively_invalidates_its_existing_borrows",
+      "read_before_free_produces_an_independent_scalar",
+      "cfg_paths_invalidate_borrowed_aliases",
+      "borrowing_owned_parameter_cannot_be_returned",
+      "dma_state_transitions_consume_the_previous_handle",
+      "order_dependent_sibling_read_consume_is_rejected",
+      "returning_an_owner_transfers_it_without_leaking",
+      "source_alias_use_after_free_rejected_before_emission",
+      "nested_linear_resource_storage_fails_closed",
+      "exhaustive_small_direct_owner_traces_match_independent_state_machine",
+      "an_old_alias_stays_invalid_across_a_loop_reborrow_site",
+      "partial_field_updates_do_not_erase_an_embedded_loan",
+      "source_valid_buffer_slice_sequence_remains_accepted_at_all_tiers",
+      "unowned_resource_temporaries_are_not_silently_leaked",
+      "tail_reentry_transfers_ownership_into_fresh_parameter_state",
+      "tail_edge_does_not_revive_a_borrow_after_moving_its_owner",
+      "single_pass_matches_cfg_fixed_point_and_reference_generations"
+    ],
+    "tests/memory_effect_tests.rs": [
+      "readonly_call_does_not_invent_a_write_to_argument_memory",
+      "readonly_helper_can_receive_local_borrow_and_external_abi_word",
+      "readonly_is_transitive_through_user_calls",
+      "recursive_readonly_scc_is_not_a_writer",
+      "write_anywhere_in_recursive_scc_reaches_all_callers",
+      "is_pure_flag_cannot_certify_memory_readonly",
+      "readonly_call_still_rejects_invalid_reachable_payload",
+      "readonly_result_does_not_erase_argument_loans",
+      "callee_body_edit_recomputes_effects_in_new_revision",
+      "writer_nested_inside_call_operand_is_not_missed",
+      "cfg_return_and_loop_expressions_participate_in_effects",
+      "native_readonly_helper_preserves_caller_payload",
+      "parameter_contract_return_keeps_only_the_selected_argument",
+      "constant_result_does_not_inherit_an_ignored_argument_loan",
+      "loaded_numeric_result_borrows_neither_container_nor_unused_parameter",
+      "loaded_pointer_result_retains_its_pointee_loan",
+      "writer_contract_does_not_pollute_destination_with_unused_parameter",
+      "writer_contract_uses_only_the_actual_destination_parameter",
+      "aliased_parameters_observe_writes_before_return_load",
+      "sequential_contract_stores_forward_memory_payloads",
+      "contract_cannot_drop_a_nested_write_in_an_offset_operand",
+      "contract_edit_invalidates_parameter_dependencies_with_same_signature",
+      "control_flow_contracts_do_not_guess_an_empty_dependency_set",
+      "parameter_store_traces_match_an_independent_two_cell_loan_model",
+      "native_parameter_store_ignores_the_unrelated_pointer_loan",
+      "local_load_snapshot_is_not_replaced_by_a_later_store",
+      "local_snapshot_keeps_loan_even_after_later_numeric_store",
+      "local_parameter_reassignment_does_not_rewrite_an_earlier_snapshot",
+      "composed_contracts_preserve_argument_remapping_in_reverse_directory_order",
+      "composed_writer_uses_remapped_destination_and_source",
+      "composed_memory_load_is_evaluated_before_a_later_outer_write",
+      "result_only_if_merges_locals_without_inheriting_condition_loan",
+      "early_return_does_not_make_terminated_environment_reach_continuation",
+      "switch_result_dependencies_include_every_arm",
+      "recursive_result_contract_is_not_assumed_empty",
+      "snapshot_traces_match_an_independent_two_cell_model",
+      "native_composed_load_snapshot_survives_subsequent_store",
+      "reused_plan_scratch_does_not_leak_a_previous_calls_loan",
+      "reused_inline_remap_does_not_select_a_previous_calls_operand"
+    ],
+    "tests/memory_oracle_tests.rs": [
+      "concrete_bytes_do_not_read_initialized_sibling_or_padding",
+      "indirect_and_direct_bytes_share_the_same_concrete_storage",
+      "concrete_oracle_preserves_retired_pointer_identity_in_owner_payload",
+      "concrete_oracle_rejects_returned_frame_addresses_without_verifier_help",
+      "concrete_oracle_rejects_forged_expanded_and_fragmented_pointers",
+      "limits_and_unsupported_never_look_like_successful_execution",
+      "concrete_memory_call_abi_agrees_with_native_for_packed_arrays_and_many_lanes",
+      "concrete_sret_views_and_recursive_owner_moves_agree_with_native",
+      "concrete_byte_helpers_and_guarded_effect_order_agree_with_native",
+      "sret_schema_and_total_initialization_are_checked_by_concrete_storage",
+      "concrete_owner_transfer_retires_old_borrows_without_freeing_the_allocation",
+      "independent_resource_states_preserve_dma_kind_and_consumption",
+      "independent_view_storage_checks_do_not_allow_type_or_mutability_erasure",
+      "concrete_exit_does_not_silently_accept_leaked_linear_allocations"
+    ],
+    "tests/metadata_runtime_tests.rs": [
+      "metadata_signature_effects_ctfe_and_targets",
+      "metadata_raw_sir_does_not_certify_uninitialized_or_wrong_output",
+      "metadata_offline_oracles_are_unsupported",
+      "metadata_matches_independent_os_for_byte_paths_links_and_large_sparse_file",
+      "output_bounds_errno_guards_and_padding_are_explicit",
+      "final_symlink_trailing_slash_and_component_policy",
+      "metadata_result_survives_helper_return_register_pressure_and_path_subview",
+      "golda_decoder_matches_independent_little_endian_reference"
+    ],
+    "tests/oracle_vm_tests.rs": [
+      "integer_and_boolean_boundary_operations_tree_vm_agree",
+      "loops_calls_nested_break_continue_and_exact_fuel_units",
+      "short_circuit_and_select_do_not_execute_dead_unsupported_or_trapping_nodes",
+      "scratch_reset_prevents_initialization_leaks_after_return_and_error",
+      "snapshot_and_transitive_callee_bodies_are_owned_not_stale_borrows",
+      "limits_are_checked_during_preparation_and_execution",
+      "deep_preparation_and_recursion_use_explicit_stacks",
+      "errors_and_fuel_exhaustion_never_become_equivalence",
+      "raw_type_bounds_arity_missing_callee_and_unary_errors_match_tree",
+      "deterministic_generated_tree_vm_o0_o3_native_corpus",
+      "capsules_are_exact_immutable_replay_not_name_only_cache",
+      "capsule_limits_duplicate_case_ids_and_unknowns_are_explicit",
+      "explicit_oracle_stacks_work_on_a_small_host_thread_stack",
+      "check_command_reports_dual_engine_coverage_without_upgrading_unknowns"
+    ],
+    "tests/p4_verify_tests.rs": [
+      "initialization_is_not_inferred_from_local_metadata",
+      "diamond_meets_and_terminated_predecessors",
+      "loops_do_not_initialize_the_zero_iteration_path",
+      "cfg_backedges_diamonds_and_unreachable_blocks",
+      "struct_words_are_initialized_independently",
+      "array_words_and_dynamic_stores",
+      "checked_load_width_and_nominal_field_storage",
+      "all_known_scalar_kinds_are_distinct",
+      "print_tags_and_intrinsic_operands_are_typed",
+      "call_abi_keeps_nominal_types_and_mutability",
+      "metadata_cycles_unknown_types_widths_and_overflow_fail_closed",
+      "local_frame_escape_is_rejected_after_raw_fat_pointer_lowering",
+      "interprocedural_return_origins_reach_the_caller",
+      "caller_borrow_and_local_slice_length_are_accepted",
+      "immutable_slice_store_and_mismatched_element_descriptor_fail",
+      "partial_vector_loop_does_not_initialize_unwritten_storage",
+      "two_word_call_abi_comes_from_callee_not_expression_syntax"
+    ],
+    "tests/packed_init_tests.rs": [
+      "packed_byte_oracle_covers_neighbours_repeats_and_dynamic_writes",
+      "packed_cfg_meets_bytes_not_containing_words",
+      "whole_array_reads_require_all_logical_bytes_but_not_frame_padding",
+      "packed_parameters_and_full_initializers_define_all_bytes",
+      "packed_future_writes_and_exhausted_fact_budget_are_not_proof",
+      "native_partial_packed_writes_match_checked_byte_extents"
+    ],
+    "tests/physical_abi_contract_tests.rs": [
+      "aggregate_argument_matrix_crosses_register_and_stack_boundaries",
+      "aggregate_constructor_select_and_black_box_use_storage_not_last_rax",
+      "by_value_array_parameter_mutation_does_not_alias_the_caller",
+      "aggregate_select_assignment_copies_all_bytes",
+      "flat_struct_parameters_pass_all_fields_by_value",
+      "tail_self_aggregate_argument_is_a_parallel_storage_snapshot",
+      "aggregate_results_fail_closed_until_sret_lowered",
+      "fat_field_and_nested_array_cannot_be_silently_truncated_to_a_word",
+      "padding_metadata_and_frame_arithmetic_are_not_abi_authority",
+      "runtime_source_array_calls_work_at_all_optimization_tiers"
+    ],
+    "tests/process_runtime_tests.rs": [
+      "process_contracts_types_purity_and_targets",
+      "process_raw_sir_cannot_launder_uninitialized_or_wrong_encoding_argv",
+      "process_offline_oracles_are_unsupported_not_successful_noops",
+      "native_argv_binary_capture_exit_and_register_preservation_all_tiers",
+      "exec_errors_status_signals_and_permission_changes_are_distinct",
+      "large_stdout_and_stderr_use_files_without_pipe_buffer_deadlock",
+      "malformed_argv_bounds_and_failed_runs_do_not_leak_fds_or_children",
+      "redirects_work_with_closed_standard_fds_and_empty_child_environment"
+    ],
+    "tests/project_diagnostic_runtime_tests.rs": [
+      "dependency_failure_keeps_parent_anchor_and_escapes_arbitrary_byte_paths",
+      "scan_anchor_is_not_mislabeled_exact_error_and_diagnostic_write_errors_are_visible",
+      "mapped_renderer_uses_real_compiler_span_from_bundle_and_original_snapshot",
+      "malformed_context_and_synthetic_spans_fail_before_any_diagnostic_output",
+      "success_preserves_bundle_bytes_and_checked_number_format_handles_minimum_int"
+    ],
+    "tests/project_driver_runtime_tests.rs": [
+      "integrated_driver_rejects_unsupported_targets",
+      "adaptive_snapshot_publishes_matching_bundle_and_map_from_large_project",
+      "full_ready_pipeline_preserves_binary_capture_and_child_argv_exit",
+      "partial_completion_and_collisions_never_clobber_or_launch_early",
+      "load_failures_keep_import_diagnostic_and_create_no_stages",
+      "missing_and_invalid_ready_executables_are_not_source_compilation",
+      "allocator_failures_release_every_partial_owner_before_any_publication",
+      "capacity_and_diagnostic_failure_remain_distinct_and_return_all_resources",
+      "publication_fault_preserves_primary_cleanup_and_completed_prefix",
+      "signal_termination_is_a_wait_result_not_a_negative_host_errno"
+    ],
+    "tests/project_heap_runtime_tests.rs": [
+      "heap_views_do_not_survive_free_or_gain_write_authority",
+      "graph_and_source_grow_past_old_cli_limits_with_independent_output",
+      "aggregate_path_cache_grows_with_utf8_aliases_and_cycles",
+      "inclusive_configured_limits_fail_without_partial_graph_output",
+      "noncapacity_errors_and_output_failures_are_terminal",
+      "repeated_success_and_failures_return_all_mappings_and_fds_to_os"
+    ],
+    "tests/project_loader_runtime_tests.rs": [
+      "scanner_and_host_target_boundaries_remain_explicit",
+      "scanner_uses_byte_token_boundaries_not_lines_or_substrings",
+      "cyclic_diamond_project_has_independent_postorder_and_executable_output",
+      "inode_identity_deduplicates_aliases_and_keeps_first_spelling_base",
+      "byte_paths_false_imports_standard_imports_and_module_separators_are_preserved",
+      "errors_and_fixed_capacities_never_publish_a_truncated_project",
+      "repeated_graph_load_success_and_failure_close_every_open_descriptor",
+      "clamped_indices_and_synchronous_path_handles_do_not_fabricate_borrows"
+    ],
+    "tests/project_source_map_tests.rs": [
+      "every_bundle_byte_maps_to_independent_original_fragment_including_utf8_crlf_and_cycles",
+      "adjacent_imports_diamond_hardlinks_and_empty_module_have_unambiguous_boundaries",
+      "malformed_snapshot_tables_and_cross_fragment_spans_fail_before_output"
+    ],
+    "tests/publication_runtime_tests.rs": [
+      "publication_signatures_impurity_irq_and_linux_target_seal",
+      "raw_publication_contracts_fail_closed_and_os_oracles_remain_unsupported",
+      "exclusive_create_preserves_existing_aliases_and_publishes_private_cloexec_fd",
+      "no_replace_rename_keeps_collisions_byte_paths_and_legacy_rename_semantics",
+      "concurrent_publishers_have_exactly_one_winner_and_do_not_clobber",
+      "project_publication_grows_then_commits_once_without_touching_sources",
+      "emission_rename_and_cleanup_failures_do_not_masquerade_as_success",
+      "repeated_publication_releases_every_mapping_and_fd_before_return"
+    ],
+    "tests/random_io_runtime_tests.rs": [
+      "random_io_contracts_purity_and_target_seals",
+      "fstat_cannot_certify_uninitialized_storage_or_launder_readonly_bytes",
+      "random_io_os_oracles_are_explicitly_unsupported",
+      "signed_seek_sequences_match_independent_os_positions_and_errors",
+      "truncate_sparse_growth_shrink_holes_and_position_are_observed_as_bytes",
+      "errors_for_pipe_readonly_closed_wide_and_invalid_arguments",
+      "fd_metadata_keeps_open_identity_after_unlink_and_path_replacement",
+      "fstat_output_guards_padding_and_direct_helper_alias_invalidation",
+      "typed_seek_enum_and_metadata_result_preserve_live_registers",
+      "multi_file_native_binary_header_patch_matches_independent_golden_bytes"
+    ],
+    "tests/range_contract_tests.rs": [
+      "return_refinement_is_an_obligation_not_metadata",
+      "every_assignment_must_establish_the_local_refinement",
+      "parameter_contracts_are_checked_at_calls",
+      "caller_cannot_launder_a_narrow_register_parameter",
+      "callee_return_claim_must_be_established_by_its_body",
+      "branch_join_does_not_keep_only_the_favorable_predecessor",
+      "nonzero_guards_are_derived_from_control_flow",
+      "nonzero_contract_checks_zero_at_the_call_site",
+      "forged_nonzero_annotation_is_not_a_division_proof",
+      "signed_division_overflow_is_rejected_independently",
+      "forged_nonnegative_dividend_cannot_select_unsigned_magic",
+      "positive_divider_claim_is_checked_before_runtime_hoisting",
+      "machine_wraparound_does_not_prove_a_positive_result",
+      "recursive_calls_and_tail_calls_preserve_parameter_obligations",
+      "short_circuit_does_not_evaluate_a_dead_invalid_division",
+      "select_guards_prove_only_the_active_arm",
+      "cfg_branch_facts_and_backedges_are_not_source_annotations",
+      "backedge_that_changes_the_divisor_kills_the_entry_fact",
+      "loop_bounds_are_independently_derived_not_taken_from_iterator_type",
+      "refinement_metadata_must_fit_the_actual_machine_representation",
+      "sparse_enum_tags_are_not_just_an_interval_hull",
+      "coverage_never_claims_aggregate_range_proofs",
+      "editing_a_callee_contract_cannot_reuse_an_old_range_receipt",
+      "emit_boundary_does_not_accept_forged_unsigned_division_annotations",
+      "range_state_memory_budget_fails_closed_before_allocating_the_matrix",
+      "source_requires_survive_lowering_as_checked_parameter_ranges",
+      "all_tiers_keep_the_outer_iterator_invariant_through_a_nested_loop",
+      "runtime_magic_requires_its_own_unsigned_domain",
+      "lowered_absolute_value_preserves_a_proved_result_range",
+      "native_signed_and_guarded_division_match_all_tiers",
+      "implicit_range_writes_cannot_forge_a_nominal_enum",
+      "implicit_reduction_writes_cannot_forge_a_nominal_enum"
+    ],
+    "tests/recoverable_allocator_tests.rs": [
+      "transactional_allocation_signatures_effects_and_targets_are_sealed",
+      "transactional_moves_reject_stale_aliased_leaking_and_frozen_operands",
+      "raw_sir_resize_cannot_forge_initialization_types_or_owner_reuse",
+      "resize_does_not_erase_raw_stored_self_loans_or_readonly_status_authority",
+      "successful_resize_matches_reference_prefix_zero_tail_and_live_registers",
+      "raw_zero_allocation_cannot_create_an_unfreeable_empty_mapping",
+      "actual_mmap_refusal_is_recoverable_and_empty_status_traps_before_mapping",
+      "failed_grow_keeps_every_byte_and_repeated_attempts_release_mappings",
+      "refused_old_unmap_rolls_back_new_mapping_and_double_refusal_is_fail_stop",
+      "every_partial_project_allocation_rolls_back_before_io_and_publication"
+    ],
+    "tests/revision_tests.rs": [
+      "equal_content_is_not_equal_revision_and_handles_are_nominal_and_owner_bound",
+      "failed_or_abandoned_transactions_never_publish_candidate",
+      "arbitrary_mutation_is_whole_revision_invalidation_even_when_content_unchanged",
+      "reordering_functions_and_callee_edits_do_not_reuse_old_environment_facts",
+      "immutable_handoff_reuses_seal_and_raw_escape_cannot_mutate_shared_revision",
+      "actual_legacy_optimizer_can_publish_only_a_revalidated_candidate"
+    ],
+    "tests/safety_tests.rs": [
+      "stale_foreign_and_nominal_arena_handles",
+      "verifier_rejects_corrupt_representation_before_emission",
+      "unsupported_backends_fail_closed_expressions_and_statements",
+      "interval_extremes_and_exhaustive_small_domain",
+      "oracle_is_fuel_bounded_and_never_invents_zero",
+      "deterministic_scalar_differential_oracle_o0_o3_and_native_execution",
+      "safe_division_min_and_zero_agree_with_diagnostic_native",
+      "bounded_validation_never_counts_skipped_work_as_a_proof",
+      "recursive_oracle_has_an_independent_depth_limit",
+      "rv64_branch_range_is_rejected_not_truncated",
+      "borrowed_seals_preserve_exact_object_and_target",
+      "child_iterator_is_exact_bidirectional_and_borrows_wide_nodes",
+      "iterative_verifier_enforces_depth_width_and_visit_budgets",
+      "iterative_verifier_checks_cfg_return_abi_not_only_edges",
+      "structured_oracle_comparison_preserves_unknown_reasons",
+      "intrinsic_arity_is_checked_before_constant_folding",
+      "malformed_print_pairs_and_slice_descriptors_are_rejected",
+      "unsupported_x86_runtime_intrinsic_never_returns_first_argument",
+      "oracle_limits_expression_statement_depth_and_frame_allocation",
+      "intrinsic_comptime_work_and_overflow_are_bounded",
+      "integer_sqrt_native_boundary_corpus_all_tiers",
+      "raw_disassembly_and_code_size_cannot_bypass_mandatory_validation"
+    ],
+    "tests/shared_reference_tests.rs": [
+      "scalar_borrow_deref_and_multiple_readers",
+      "write_while_live_rejected",
+      "write_after_last_use_is_allowed",
+      "shared_local_cannot_escape",
+      "shared_referent_encoding_is_invariant",
+      "borrowed_parameter_can_be_returned",
+      "native_scalar_reference_reads_and_fat_abi_all_tiers",
+      "shared_alias_copy_and_return_keep_the_freeze",
+      "branches_and_backedges_respect_live_shared_references",
+      "constant_initialized_address_is_not_substituted_by_value",
+      "generic_shared_references_infer_the_referent",
+      "native_constant_referents_and_borrowed_by_value_parameters",
+      "rebinding_a_reference_releases_only_its_old_origin",
+      "corrupt_reference_encoding_and_forged_fat_carriers_fail_mandatory_gate",
+      "scalar_references_cannot_be_cast_to_raw_or_mutable_slices",
+      "reference_annotations_cannot_smuggle_unproved_nonzero_facts",
+      "native_multiple_references_cross_the_register_argument_limit",
+      "native_borrowed_storage_is_not_register_only_or_recolored_after_address_use",
+      "typed_aggregate_reference_field_keeps_its_referent_schema_and_freeze",
+      "native_recursive_aggregate_reference_output_reads_the_original_referent"
+    ],
+    "tests/simd_contract_tests.rs": [
+      "every_operation_checks_second_source_arity",
+      "array_extents_and_lane_kinds_are_mandatory",
+      "copy_is_bitwise_but_not_an_implicit_integer_float_conversion",
+      "dynamic_trip_count_is_an_integer_not_bool_or_float",
+      "reductions_require_scalar_destination_and_unimplemented_backend_is_rejected",
+      "prefix_write_initializes_only_the_written_words",
+      "dynamic_write_does_not_prove_even_the_first_word_initialized",
+      "fma_reads_the_existing_destination",
+      "zero_cap_is_noop_not_an_uninitialized_read_or_write",
+      "vector_copy_cannot_launder_a_frame_pointer_through_a_word_load",
+      "repeated_vector_origin_expansion_has_a_fail_closed_budget",
+      "native_integer_simd_matches_independent_scalar_model",
+      "native_f64_loops_and_bitwise_copy_preserve_qword_lanes"
+    ],
+    "tests/source_io_runtime_tests.rs": [
+      "byte_string_contracts_nominal_encoding_and_target_capabilities",
+      "byte_string_views_cannot_escape_uninitialized_storage_or_bypass_shared_freeze",
+      "concrete_memory_oracle_independently_observes_all_byte_values",
+      "borrowed_views_return_through_result_option_preserve_registers_and_exact_bytes",
+      "source_file_bytes_and_encoding_policy_match_independent_utf8_decoder",
+      "caller_capacity_exact_eof_overflow_binary_mode_and_guards",
+      "streaming_pipe_does_not_depend_on_stat_size",
+      "repeated_success_encoding_error_overflow_and_open_error_close_descriptors"
+    ],
+    "tests/storage_contract_tests.rs": [
+      "independent_storage_encoding_matrix_at_returns_and_calls",
+      "nested_arrays_cannot_change_element_width_at_storage_boundaries",
+      "storage_layout_is_checked_on_assign_field_tail_and_select_edges",
+      "mutability_downgrade_is_not_nested_storage_covariance",
+      "integer_load_and_sum_descriptors_require_exact_signedness_and_width",
+      "subslice_stride_cannot_reinterpret_typed_storage",
+      "f32_load_flag_and_noninteger_sum_cannot_lie_about_encoding",
+      "array_view_extent_and_address_shape_match_what_emitter_evaluates",
+      "scalar_register_compatibility_remains_separate_from_storage",
+      "native_array_repeat_view_is_not_a_null_pointer_fallback"
+    ],
+    "tests/typed_sret_contract_tests.rs": [
+      "nominal_output_initializes_all_typed_fields_without_zero_prefill",
+      "erased_int_slice_cannot_be_substituted_for_nominal_output",
+      "same_sized_different_nominal_output_schema_is_not_compatible",
+      "typed_output_rejects_wrong_encoding_out_of_schema_fields_and_missing_branch_writes",
+      "output_parameter_cannot_be_rebound_to_discharge_another_object",
+      "output_capability_cannot_escape_or_be_embedded_in_storage",
+      "pointer_lane_type_and_pair_order_are_independently_checked",
+      "a_typed_output_checks_pointer_length_relation_not_just_lane_labels",
+      "unrelated_scalar_field_remains_readable_after_sibling_loan_is_invalidated",
+      "overwritten_field_is_strong_but_other_field_loans_are_not_erased",
+      "nested_output_effect_cannot_initialize_a_sibling_read_in_one_backend_order_only",
+      "empty_nominal_output_has_zero_payload_not_one_word_of_frame_padding",
+      "exact_integer_output_tree_oracle_matches_independent_rust_values",
+      "two_well_typed_but_unrelated_unknown_view_lanes_do_not_prove_an_output_pair",
+      "aggregate_packing_rejects_a_length_from_a_larger_unrelated_string",
+      "flattened_call_arguments_must_satisfy_the_paired_entry_contract",
+      "an_integer_parameter_is_not_an_erased_external_pointer_certificate",
+      "typed_view_return_postcondition_requires_an_explicit_checked_return",
+      "erased_integer_roundtrip_cannot_change_a_shared_referent_encoding",
+      "opaque_heap_word_is_not_a_typed_shared_bool_referent_certificate",
+      "inactive_null_reference_pair_cannot_be_dereferenced_as_an_active_referent",
+      "multiple_outputs_require_disjoint_actual_backing_objects",
+      "guarded_output_fields_keep_their_actual_origins_not_the_union_of_all_inputs",
+      "intermediate_nominal_output_storage_preserves_each_view_source",
+      "recursive_nominal_outputs_are_alpha_renamed_without_merging_input_origins",
+      "revision_edits_cannot_reuse_a_guarded_output_origin_or_storage_schema_receipt",
+      "changing_numeric_recursion_keeps_precise_sret_origins_beyond_unfolding_depth"
+    ],
+    "tests/windows_context_tests.rs": [
+      "windows_context_pe_imports_and_snapshot_relocations",
+      "windows_context_keeps_readonly_effect_and_target_guards",
+      "native_windows_executes_context_images"
+    ],
+    "tests/windows_directory_tests.rs": [
+      "windows_directory_images_keep_pe_import_count_and_state_bounds",
+      "windows_directory_preserves_output_types_init_effect_and_target_guards",
+      "native_windows_executes_directory_images_and_compares_independent_names"
+    ],
+    "tests/windows_file_tests.rs": [
+      "windows_file_images_use_checked_pe_import_and_bss_relocations",
+      "windows_file_keeps_type_init_purity_and_unsupported_target_seals",
+      "native_windows_executes_file_images_and_checks_os_artifacts"
+    ],
+    "tests/windows_memory_tests.rs": [
+      "windows_memory_pe_layout_and_import_relocations_are_independent_of_payload",
+      "windows_memory_preserves_linear_guards_and_does_not_unlock_linux_io",
+      "native_windows_executes_all_memory_images"
+    ],
+    "tests/windows_metadata_tests.rs": [
+      "windows_metadata_pe_layout_and_target_capabilities",
+      "windows_metadata_preserves_process_seal_and_output_guards",
+      "native_windows_executes_metadata_images_and_checks_files"
+    ],
+    "tests/windows_path_tests.rs": [
+      "windows_path_pe_imports_and_manifest",
+      "windows_path_preserves_output_and_target_seals",
+      "native_windows_executes_path_images_and_checks_namespace"
+    ]
+  },
+  "doctest_sites": [
+    {
+      "path": "src/checked_arena.rs",
+      "line": 28,
+      "mode": "compile_fail"
+    },
+    {
+      "path": "src/verified.rs",
+      "line": 11,
+      "mode": "compile_fail"
+    },
+    {
+      "path": "src/verified.rs",
+      "line": 52,
+      "mode": "compile_fail"
+    },
+    {
+      "path": "src/verified.rs",
+      "line": 66,
+      "mode": "compile_fail"
+    }
+  ],
+  "embedded_catalog_golda": [
+    {
+      "index": 0,
+      "sha256": "793027b6aa4655fac7b4dc8fb894917de4d0af56c386f85b6092c2f806fcff62",
+      "lines": 47
+    },
+    {
+      "index": 1,
+      "sha256": "cd6d6f9590e04e660862e6d06d077c1bc6036bc1ba026ec87c413e2febb8aa6f",
+      "lines": 51
+    },
+    {
+      "index": 2,
+      "sha256": "b7492a007c2ab79bb911cc4a1104d5a69c3072f6127aad3b6ed4a37cad285304",
+      "lines": 55
+    },
+    {
+      "index": 3,
+      "sha256": "080357fcc5ac94bd6ad707c4d1d46c684672aabe9a529d617f3bd74d3ccc2e55",
+      "lines": 103
+    },
+    {
+      "index": 4,
+      "sha256": "dd6fe559c4f1e2e60fee10e57b234864f08b1bf3244076a3664737c03120327d",
+      "lines": 179
+    },
+    {
+      "index": 5,
+      "sha256": "c41fa9b10beeb65d087e2d114e6b4cd01ad5f8d9d587887671ea3588ba96be1c",
+      "lines": 111
+    },
+    {
+      "index": 6,
+      "sha256": "f4542b1ea7ac58ff84e3c1e90f7dd35b9cb9cd4d4b972e8d69917aa65319e2b8",
+      "lines": 81
+    },
+    {
+      "index": 7,
+      "sha256": "783b4110f5b7939dcbe441ea71d3e436bbf3b23f321e6b055f520221c51eb80f",
+      "lines": 106
+    },
+    {
+      "index": 8,
+      "sha256": "16e8854cb65c2f3a8302aaf48167440b12636d71021b1310594df8eeeb12ac37",
+      "lines": 37
+    },
+    {
+      "index": 9,
+      "sha256": "82e3e7bb433ebcd9bcc4b7de676d5fed96deecf86d53d0289de4547c85dc2d3c",
+      "lines": 20
+    },
+    {
+      "index": 10,
+      "sha256": "61054b2f951a5af8c3fbc16be5265353d331e98229aa4e9f14f55b362da039d0",
+      "lines": 118
+    },
+    {
+      "index": 11,
+      "sha256": "361790057fa0f73e32c77c7768e48da48b1b7cf87aa8f7a1c6bd3855198815fd",
+      "lines": 19
+    },
+    {
+      "index": 12,
+      "sha256": "fd1ce6e8ad791499541bbfce2e85e1d8aaa09b72d171f1de343d335a473f9416",
+      "lines": 116
+    },
+    {
+      "index": 13,
+      "sha256": "f04c781d3bc6f41c51127a0f7c91c63400b1b08b068963c43afa4653b6dff752",
+      "lines": 59
+    },
+    {
+      "index": 14,
+      "sha256": "c2cf331fb4703f59f7e023d50d7bc74f8f7825af1b2f67a63be28462eed775d1",
+      "lines": 64
+    },
+    {
+      "index": 15,
+      "sha256": "16126851b27d7d95a3ae29c5984dd46d0ac238640e56bd9ee7f794774d1f49b7",
+      "lines": 71
+    },
+    {
+      "index": 16,
+      "sha256": "f9262c9ad85ea99a348521ae550aa9d02f913c38c9fc514b1883bb979cfea8ba",
+      "lines": 41
+    },
+    {
+      "index": 17,
+      "sha256": "c6332a139dff4718cedc11ec51ed63b24279b90da12a3d8045a9ee069a1944fb",
+      "lines": 39
+    },
+    {
+      "index": 18,
+      "sha256": "e112f277dc61be8172f4d7c727d7897358a4d0ac73488dc47fc983cc9bed28f1",
+      "lines": 26
+    },
+    {
+      "index": 19,
+      "sha256": "b2c9d82207f23aa1f4dedb8f121ff2a7d723380662ba20cfe688cd6f0932e329",
+      "lines": 15
+    },
+    {
+      "index": 20,
+      "sha256": "644ab85de1a7bfebf232641049fc05e22cc099a67589428a8e246fcff4ae9605",
+      "lines": 49
+    },
+    {
+      "index": 21,
+      "sha256": "099adbf9271e5d0c122264745c5eeb4fe2d8f5422ae7ca7addb1bc36333cfbef",
+      "lines": 38
+    },
+    {
+      "index": 22,
+      "sha256": "2ee1ba91bb85135e7ab8a688853aa979e53a061817ecf2f7a914899a1f53e2bf",
+      "lines": 39
+    },
+    {
+      "index": 23,
+      "sha256": "036642b31498f116c30810eb4839f4d47306ff2bf4476e857694a7322ba77e96",
+      "lines": 42
+    },
+    {
+      "index": 24,
+      "sha256": "ef8dfab615663bf2736e9f3b79c0aa743e5d064fab9331c13d57ca051df51445",
+      "lines": 14
+    },
+    {
+      "index": 25,
+      "sha256": "5906f5769605c54201aff828a5b0f76057ca257c4cf118b902f70cae6d8c1881",
+      "lines": 21
+    },
+    {
+      "index": 26,
+      "sha256": "b6d59544e23c13e49a8c8d25142dcb0129598c8cb00e698faf18a244506a80a7",
+      "lines": 12
+    },
+    {
+      "index": 27,
+      "sha256": "ffbaded6ef0493f2379ff259e85f9d71f13947b47db3c607544eb29ee7538f1a",
+      "lines": 38
+    },
+    {
+      "index": 28,
+      "sha256": "ab8e4cccabf038302314386dd2bdcbad70e983cd8c7db1ac6718d231f651163e",
+      "lines": 17
+    },
+    {
+      "index": 29,
+      "sha256": "d22d08adba6117f1f0f52cdc60d62bf7c5318a99117c1142db4585051e0ada21",
+      "lines": 11
+    },
+    {
+      "index": 30,
+      "sha256": "94871c94d9bf73837a1d801381726d2668e022ecd792e0aa1d12352ad1ef9560",
+      "lines": 12
+    },
+    {
+      "index": 31,
+      "sha256": "9ef6e3df830ad963fadd179753aa3806eeabe9c1d8690e76ab4c36647129e499",
+      "lines": 7
+    },
+    {
+      "index": 32,
+      "sha256": "b27acc1605fd04f1f71ee63c21c52fcf64f44751c5ed030a8bdd9276554013d0",
+      "lines": 3
+    },
+    {
+      "index": 33,
+      "sha256": "22657cc815f34750ab46bcf21e0ae4fe54f8ef7ddd6b82a44890a047386249e4",
+      "lines": 9
+    },
+    {
+      "index": 34,
+      "sha256": "e58edd2390918bc73d2aea8343d017a9b2caff4fb676f1890825a6263e49afc2",
+      "lines": 7
+    },
+    {
+      "index": 35,
+      "sha256": "16df1342317beeed7a4ae7236f8b0ec23cebd6fd2376b18d3685e7d5de36e35c",
+      "lines": 14
+    },
+    {
+      "index": 36,
+      "sha256": "44d47ea6f8a7b3d312b236a0d65e01524b47d057ae64bbe53a53d44939f78135",
+      "lines": 10
+    },
+    {
+      "index": 37,
+      "sha256": "4c22560a7e9e6b7465970256b4987fa6802d6eaf3144f2c212f5a9eba61400b0",
+      "lines": 17
+    },
+    {
+      "index": 38,
+      "sha256": "90b72e83691632c0725efa6ea803cafb79397c5c96811855aed25286fa13d4ec",
+      "lines": 14
+    },
+    {
+      "index": 39,
+      "sha256": "fd4d20ac855845788fb4ae155e8118ca46232e2a579a278395fc7b6b79c02a53",
+      "lines": 12
+    },
+    {
+      "index": 40,
+      "sha256": "7c41a8faf66ee595f1af234c5014ed733f6c864fbfb16eda3ff4798ffbb3e374",
+      "lines": 11
+    },
+    {
+      "index": 41,
+      "sha256": "d12e8beb8eadef48d4087cbdd44776cdd159fa2ae2e6df7f0bf5d3fa1cf7d095",
+      "lines": 8
+    },
+    {
+      "index": 42,
+      "sha256": "83c4496dc1f41d65247c310736aa7f31218a094299fb2b5cd9725f1d7aef5d88",
+      "lines": 10
+    },
+    {
+      "index": 43,
+      "sha256": "75a84c781c2502de3b7696058ccd81592a11e207ddacdea4ad9228d59401451e",
+      "lines": 8
+    },
+    {
+      "index": 44,
+      "sha256": "86d987c4cbc286b394af96e90f5c98e6f923224fa9800f228e2664931a279a04",
+      "lines": 7
+    },
+    {
+      "index": 45,
+      "sha256": "6bd231fdef071eb76a1c0f266ba66387f9e56d8cb011a369f7cc390f550e8db5",
+      "lines": 7
+    },
+    {
+      "index": 46,
+      "sha256": "1296968e1bd8c53189d2b530c3417d11a5197d0b6b64a79c25df1097d23e1992",
+      "lines": 7
+    },
+    {
+      "index": 47,
+      "sha256": "092c640282d39c8223396a5430f62a8c00a7284a73a9ecf5b597a6bc4590f97d",
+      "lines": 20
+    },
+    {
+      "index": 48,
+      "sha256": "1a51aa751d0748d2d38f8950ca21d109eee1db9ee1f28344a5af2eb11239a179",
+      "lines": 13
+    },
+    {
+      "index": 49,
+      "sha256": "7d4e77be8d81d5374adc9b75972012858f6d987ef2919535fea10bee92643548",
+      "lines": 2
+    },
+    {
+      "index": 50,
+      "sha256": "0e4e4fd9f4fdaa4629f6a318805c92227315742fa170e8f77a4d237efbc6da21",
+      "lines": 9
+    },
+    {
+      "index": 51,
+      "sha256": "50c7d14a2cb0802d7bf25b08698fa8e8c56dd0277789104ec95da5e1c773c2a7",
+      "lines": 5
+    },
+    {
+      "index": 52,
+      "sha256": "b5e08ea6782c1b9e2522c2a1ce9102ba33d70faf4b3b1bdf9437ef874781ce31",
+      "lines": 20
+    },
+    {
+      "index": 53,
+      "sha256": "2f34a8ab14dcfaecc6856b331870164b758aa19d4659e5210708e5220d853e3e",
+      "lines": 13
+    },
+    {
+      "index": 54,
+      "sha256": "56b968b589efcaeda8e05d6c6c690042ec617b371ee942b9b27a946bc01296cb",
+      "lines": 39
+    },
+    {
+      "index": 55,
+      "sha256": "fb16f90849e24da44ece8bcc83718fa41780365f85d52af0e05c6313a762d06b",
+      "lines": 40
+    },
+    {
+      "index": 56,
+      "sha256": "0c024f81cf0d3cda5bd1b523ea7b16b6904371c57d818e94ce009de35810d503",
+      "lines": 14
+    },
+    {
+      "index": 57,
+      "sha256": "cc554f230ca79a095a45ff4a020c7d89a6422a492c43a71f5f8126e9d7a5c763",
+      "lines": 57
+    },
+    {
+      "index": 58,
+      "sha256": "847dd0f84cb4e296b6497131cd195e16cd8e3d9a6ecfc5a75748b1185d0756d8",
+      "lines": 16
+    }
+  ],
+  "embedded_catalog_note": "Hash each raw golda_source body; module exports alone do not establish host capability.",
+  "generated_helpers": [
+    {
+      "source": "src/soft_fma_x86.rs",
+      "generator": "runtime/generate_soft_fma.py",
+      "algorithm": "runtime/soft_fma.c",
+      "reference": "runtime/check_soft_fma.c"
+    }
+  ]
+}

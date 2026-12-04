@@ -86,7 +86,9 @@ pub fn optimize_program_with_tier(
     // Phase A.-1 (`O2`/`O3`): Zero-Annotation Automatic Futamura Projection for internal-const
     // `while`-loop VMs/DFAs (`fn exec_vm(a, b)` referencing `CONST_PROG` with zero annotations!).
     if matches!(tier, OptTier::O2 | OptTier::O3) {
-        for f in &mut prog.funcs {
+        let external_writes:Vec<_>=prog.funcs.iter().map(|f|crate::host_runtime_x86::may_read_memory(&f.body,&prog.funcs)).collect();
+        for (f,external_write) in prog.funcs.iter_mut().zip(external_writes) {
+            if external_write {continue;}
             crate::futamura::try_auto_specialize_internal_const_vm(
                 f,
                 &mut prog.strings,
@@ -137,31 +139,39 @@ pub fn optimize_program_with_tier(
 
     crate::sir_verify::verify_program(prog)?;
 
-    // Phase C: Per-Function Optimization Pipeline (cached + deterministic parallel execution when >= 4 functions!)
+    // Phase C: bounded workers, deterministic reassembly. Never reserve one
+    // 16 MiB thread stack for every input function. Spawn failure falls back to
+    // the caller draining the same queue, without losing any work.
     let structs = prog.structs.clone();
     let funcs_snapshot = std::mem::take(&mut prog.funcs);
-
-    let results: Vec<(SirFunc, SuperoptReport, bool)> = if funcs_snapshot.len() >= 4 {
-        std::thread::scope(|s| {
-            let handles: Vec<_> = funcs_snapshot
-                .into_iter()
-                .map(|f| {
-                    let st_ref = &structs;
-                    std::thread::Builder::new()
-                        .stack_size(16 * 1024 * 1024)
-                        .spawn_scoped(s, move || {
-                            optimize_single_function_cached(f, st_ref, tier, cpu)
-                        })
-                        .expect("spawn optimizer worker")
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
+    let workers=if funcs_snapshot.len()>=4 {
+        std::thread::available_parallelism().map_or(1,|n|n.get()).min(4)
+    } else { 1 };
+    let results: Vec<(SirFunc, SuperoptReport, bool)> = if workers>=2 && funcs_snapshot.len()>=4 {
+        let queue=Mutex::new(funcs_snapshot.into_iter().enumerate());
+        let run=|| {
+            let mut results=Vec::new();
+            loop {
+                let next=queue.lock().unwrap_or_else(|e|e.into_inner()).next();
+                let Some((index,f))=next else { break; };
+                results.push((index,optimize_single_function_cached(f,&structs,tier,cpu)));
+            }
+            results
+        };
+        std::thread::scope(|scope| {
+            let mut handles=Vec::new();
+            for _ in 1..workers {
+                if let Ok(handle)=std::thread::Builder::new().stack_size(16*1024*1024).spawn_scoped(scope,&run) {
+                    handles.push(handle);
+                }
+            }
+            let mut results=run();
+            for handle in handles { results.extend(handle.join().expect("optimizer worker panicked")); }
+            results.sort_unstable_by_key(|(index,_)|*index);
+            results.into_iter().map(|(_,r)|r).collect()
         })
     } else {
-        funcs_snapshot
-            .into_iter()
-            .map(|f| optimize_single_function_cached(f, &structs, tier, cpu))
-            .collect()
+        funcs_snapshot.into_iter().map(|f|optimize_single_function_cached(f,&structs,tier,cpu)).collect()
     };
 
     let mut new_funcs = Vec::with_capacity(results.len());
@@ -394,4 +404,21 @@ mod cache_regressions {
             avx512vl,avx512dq,avx512bw,avx512_vpopcntdq,movbe,adx,erms);
         assert!(cache.lookup(1,&f,&[layout],OptTier::O2,&cpu).is_some());
     }
+}
+
+/// Owned-revision adapter for legacy mutable passes. The entire candidate and
+/// environment are invalidated and rechecked; no per-pass preservation claims,
+/// caller-set dirty flags or incremental fast path are trusted here. Baseline
+/// remains usable on Result::Err. Cloning cost is explicit and currently whole-
+/// program, so this is not substituted silently for the latency-sensitive API.
+pub fn optimize_revision_with_tier(
+    baseline:&crate::verified::VerifiedRevision,
+    tier:OptTier,
+    cpu:&CpuFeatures,
+    pgo_weights:Option<&HashMap<String,u64>>,
+)->Result<(crate::verified::VerifiedRevision,SuperoptReport),crate::diag::Diagnostic> {
+    let mut transaction=baseline.edit();
+    let report=optimize_program_with_tier(transaction.program_mut(),tier,cpu,pgo_weights)?;
+    let candidate=transaction.commit()?;
+    Ok((candidate,report))
 }

@@ -22,6 +22,7 @@ pub fn superoptimize_function(
 /// Checks if a prior `SirFunc` is a straight-line pure kernel (`Let*` + `Return(Some(expr))`)
 /// suitable for zero-overhead inline expansion.
 fn is_inlineable_kernel(callee: &SirFunc) -> bool {
+    if crate::sir_verify::has_shared_addresses(callee){return false;}
     if !callee.is_pure || callee.body.is_empty() || callee.body.len() > 8 {
         return false;
     }

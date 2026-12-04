@@ -88,7 +88,7 @@ fn unsupported_backends_fail_closed_expressions_and_statements() {
         for body in [
             vec![SirStmt::Expr(SirExpr::FloatBits(0)),SirStmt::Return(Some(SirExpr::Int(0)))],
             vec![SirStmt::While { cond:SirExpr::Bool(false),body:vec![] }],
-            vec![SirStmt::Expr(SirExpr::StdCall { func:golda::stdlib::StdFn::Println,args:vec![SirExpr::Int(1)] })],
+            vec![SirStmt::Expr(SirExpr::StdCall { func:golda::stdlib::StdFn::Println,args:vec![SirExpr::Int(0),SirExpr::Int(1)] })],
         ] {
             let mut q=p.clone(); q.funcs[0].body=body;
             assert_eq!(verify_target(&q,target).unwrap_err().code,"E0902");
@@ -134,6 +134,8 @@ fn oracle_is_fuel_bounded_and_never_invents_zero() {
     p.funcs[0].params.clear();
     assert_eq!(evaluate(&p,"f",&[],&mut 100),Err(EvalError::Uninitialized));
     p.funcs[0].body=vec![SirStmt::Return(Some(SirExpr::FloatBits(0)))];
+    assert_eq!(evaluate(&p,"f",&[],&mut 100),Err(EvalError::Type));
+    p.funcs[0].body=vec![SirStmt::Return(Some(SirExpr::StdCall {func:golda::stdlib::StdFn::ClockNs,args:vec![]}))];
     assert_eq!(evaluate(&p,"f",&[],&mut 100),Err(EvalError::Unsupported));
     p.funcs[0].body=vec![SirStmt::While { cond:SirExpr::Bool(true),body:vec![] }];
     assert_eq!(evaluate(&p,"f",&[],&mut 100),Err(EvalError::Fuel));
@@ -210,7 +212,7 @@ fn recursive_oracle_has_an_independent_depth_limit() {
     let mut p=simple();
     p.funcs[0].body=vec![SirStmt::Return(Some(SirExpr::Call { func_name:"f".into(),args:vec![SirExpr::Var(0)] }))];
     let mut fuel=usize::MAX;
-    assert_eq!(evaluate(&p,"f",&[Value::Int(0)],&mut fuel),Err(EvalError::Fuel));
+    assert_eq!(evaluate(&p,"f",&[Value::Int(0)],&mut fuel),Err(EvalError::ResourceLimit));
 }
 
 #[test]
@@ -310,4 +312,129 @@ fn structured_oracle_comparison_preserves_unknown_reasons() {
     let mut q=p.clone();
     q.funcs.iter_mut().find(|f|f.name=="main").unwrap().body=vec![SirStmt::Return(Some(SirExpr::Int(99)))];
     assert!(matches!(compare_call(&p,&q,"main",&[],100),Comparison::Mismatch { baseline:Value::Int(7),candidate:Value::Int(99) }));
+}
+
+#[test]
+fn intrinsic_arity_is_checked_before_constant_folding() {
+    for expr in ["std.math.abs(1,2)","std.bits.popcnt()","std.math.fma(1.0,2.0)","std.crypto.crc32c(\"x\",1)"] {
+        let src=format!("fn main() -> int {{ let x = {expr}\nreturn 0 }}");
+        let err=golda::compile_to_sir_with_tier(&src,OptTier::O0).err().expect("invalid arity must fail");
+        assert!(err.contains("E0113"),"{expr}: {err}");
+    }
+    for expr in ["buf_write(b,\"bad\",1)","buf_read(b,0,1.0)","std.atomic.load(b,\"bad\")","std.mem.buf_fill(b,1.0)"] {
+        let src=format!("fn main() -> int {{ let b = alloc_buf(8)\n{expr}\nfree_buf(b)\nreturn 0 }}");
+        let err=golda::compile_to_sir_with_tier(&src,OptTier::O0).err().expect("invalid type must fail");
+        assert!(err.contains("E0113"),"{expr}: {err}");
+    }
+}
+
+#[test]
+fn malformed_print_pairs_and_slice_descriptors_are_rejected() {
+    use golda::stdlib::StdFn;
+    for e in [
+        SirExpr::StdCall { func:StdFn::Print,args:vec![SirExpr::Int(0)] },
+        SirExpr::StdCall { func:StdFn::Print,args:vec![SirExpr::Int(4),SirExpr::Int(0)] },
+        SirExpr::StdCall { func:StdFn::SliceGet { elem_size:0,signed:true,bits:64,is_f32:false },args:vec![SirExpr::Int(0);2] },
+        SirExpr::StdCall { func:StdFn::SliceSum { elem_size:1,signed:true,bits:64 },args:vec![SirExpr::Int(0)] },
+        SirExpr::StdCall { func:StdFn::SliceSet { elem_size:8,is_f32:true },args:vec![SirExpr::Int(0);3] },
+    ] {
+        let mut p=simple();p.funcs[0].body.insert(0,SirStmt::Expr(e));
+        assert_eq!(verify_program(&p).unwrap_err().code,"E0901");
+        assert!(golda::codegen_x86_64::CodegenX86_64::emit_binary(&p,TargetOs::LinuxX86_64).is_err());
+    }
+}
+
+#[test]
+fn unsupported_x86_runtime_intrinsic_never_returns_first_argument() {
+    let src="fn main() -> int { return std.math.binom(black_box(8),2) }";
+    for target in [TargetOs::LinuxX86_64,TargetOs::WindowsX86_64] {
+        for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {
+            let err=golda::compile_source_with_options(src,target,CpuFeatures::baseline(),tier,None).err().expect("runtime Binom must fail closed");
+            assert_eq!(err.code,"E0902");
+            assert!(err.title.contains("Binom"));
+        }
+    }
+}
+
+#[test]
+fn oracle_limits_expression_statement_depth_and_frame_allocation() {
+    let mut p=simple();
+    let mut expr=SirExpr::Int(0);
+    for _ in 0..128 { expr=SirExpr::Unary { op:UnaryOp::Neg,expr:Box::new(expr) }; }
+    p.funcs[0].body=vec![SirStmt::Return(Some(expr))];
+    assert_eq!(evaluate(&p,"f",&[Value::Int(0)],&mut {usize::MAX}),Err(EvalError::ResourceLimit));
+    let mut body=vec![SirStmt::Return(Some(SirExpr::Int(0)))];
+    for _ in 0..128 { body=vec![SirStmt::If { cond:SirExpr::Bool(true),then_body:body,else_body:vec![] }]; }
+    p.funcs[0].body=body;
+    assert_eq!(evaluate(&p,"f",&[Value::Int(0)],&mut {usize::MAX}),Err(EvalError::ResourceLimit));
+    let local=p.funcs[0].locals[0].clone();
+    p.funcs[0].locals.resize(4097,local);
+    assert_eq!(evaluate(&p,"f",&[Value::Int(0)],&mut {usize::MAX}),Err(EvalError::ResourceLimit));
+}
+
+#[test]
+fn intrinsic_comptime_work_and_overflow_are_bounded() {
+    use golda::stdlib::StdFn;
+    use ComptimeVal::Int as I;
+    assert!(StdFn::Binom.eval_comptime(&[I(i64::MAX),I(i64::MAX/2)]).is_none());
+    assert!(StdFn::Binom.eval_comptime(&[I(4096),I(2048)]).is_none());
+    assert!(StdFn::IsPrime.eval_comptime(&[I(2_305_843_009_213_693_951)]).is_none());
+    assert!(StdFn::CosFixed.eval_comptime(&[I(i64::MAX)]).is_some());
+    assert_eq!(StdFn::DivCeil.eval_comptime(&[I(i64::MAX),I(2)]),Some(I(4_611_686_018_427_387_904)));
+    assert_eq!(StdFn::Base64EncodedLen.eval_comptime(&[I(i64::MAX)]),Some(I((((i64::MAX as i128+2)/3)*4) as i64)));
+    assert!(StdFn::Lerp.eval_comptime(&[I(i64::MIN),I(i64::MAX),I(i64::MAX)]).is_some());
+    assert!(StdFn::StrLen.eval_comptime(&[ComptimeVal::Str("x".repeat(1024*1024+1))]).is_none());
+    let (mut a,mut b)=(0i64,1i64);
+    for n in 0..500 {
+        assert_eq!(StdFn::Fib.eval_comptime(&[I(n)]),Some(I(a)));
+        (a,b)=(b,a.wrapping_add(b));
+    }
+    assert!(StdFn::Fib.eval_comptime(&[I(i64::MAX)]).is_some());
+}
+
+#[test]
+fn integer_sqrt_native_boundary_corpus_all_tiers() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut values=vec![i64::MIN,-1,0,1,2,3,4,15,16,17,i64::MAX];
+    for r in [255i64,65535,1_000_000,3_037_000_499] {
+        for d in [-1,0,1] { values.push(r*r+d); }
+    }
+    let mut src="fn main() -> int {\n".to_string();
+    for n in values {
+        // Independent division-based integer binary search, no FP or CTFE helper.
+        let mut lo=0i64;let mut hi=3_037_000_500i64;
+        if n>0 {
+            while lo+1<hi { let mid=lo+(hi-lo)/2;if mid<=n/mid { lo=mid; } else { hi=mid; } }
+        }
+        let literal=if n==i64::MIN { "0x8000000000000000".to_string() } else { n.to_string() };
+        src.push_str(&format!("assert_eq(std.math.isqrt(black_box({literal})),{lo})\n"));
+    }
+    src.push_str("return 0 }");
+    for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {
+        let art=golda::compile_source_with_options(&src,TargetOs::LinuxX86_64,CpuFeatures::baseline(),tier,None).unwrap();
+        let path=std::env::temp_dir().join(format!("golda_sqrt_{}_{tier:?}",std::process::id()));
+        std::fs::write(&path,&art.bytes).unwrap();
+        std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let out=execute_retry(&path);std::fs::remove_file(path).unwrap();
+        assert_eq!(out.status.code(),Some(0),"{tier:?}");
+    }
+}
+
+#[test]
+fn raw_disassembly_and_code_size_cannot_bypass_mandatory_validation(){
+    use golda::codegen_x86_64::CodegenX86_64;
+    let base=simple();
+    let mut variants=Vec::new();
+    let mut q=base.clone();q.funcs[0].body=vec![SirStmt::Return(Some(SirExpr::Var(usize::MAX)))];variants.push(q);
+    let mut q=base.clone();q.funcs[0].body=vec![SirStmt::Return(Some(SirExpr::Var(0)))];q.funcs[0].params.clear();variants.push(q);
+    let mut q=base.clone();q.funcs[0].locals[0].ty=Type::Bool;variants.push(q);
+    let mut q=base.clone();q.funcs[0].body=vec![SirStmt::Return(Some(SirExpr::StdCall {func:golda::stdlib::StdFn::DivOr,args:vec![]}))];variants.push(q);
+    let mut q=base.clone();q.funcs[0].body=vec![SirStmt::Return(Some(SirExpr::Binary {op:BinOp::Div,lhs:Box::new(SirExpr::Var(0)),rhs:Box::new(SirExpr::Int(0)),lhs_iv:Interval::full_i64(),rhs_iv:Interval::exact(0)}))];variants.push(q);
+    for p in variants{
+        assert!(CodegenX86_64::try_disassemble_program(&p,&CpuFeatures::baseline(),None).is_err());
+        assert!(CodegenX86_64::disassemble_program(&p,&CpuFeatures::baseline(),None).starts_with("E0901:"));
+        assert_eq!(CodegenX86_64::measure_function_code_size(&p,&CpuFeatures::baseline(),"f"),None);
+    }
+    assert!(CodegenX86_64::try_disassemble_program(&base,&CpuFeatures::baseline(),Some("f")).unwrap().contains("; === f @"));
+    assert!(CodegenX86_64::measure_function_code_size(&base,&CpuFeatures::baseline(),"f").unwrap()>0);
 }

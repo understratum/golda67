@@ -14,7 +14,14 @@ const BSS_TOTAL_SIZE: usize = 16 * 1024 * 1024; // 16 MB demand-paged arena + sc
 // BSS layout offsets:
 // 0x0000..0x0100: Scratch I/O & formatting space (fmt buf, Win32 bytes_written, QPC counter)
 // 0x0100..0x0108: Bump allocator current offset (starts at 0x1000)
-// 0x1000..0x200000: Safe linear OwnedBuf bump arena (each allocation stores `[len, elem0, elem1, ...]`)
+// 0x0120..0x0128: Original Linux entry stack, only when argv intrinsics are used
+// 0x0200..0x0A00: Windows private descriptor table (256 raw HANDLE slots)
+// 0x0A00..0x0A10: Windows argv/environment snapshot state slots
+// 0x0B00..0x0F00: Windows directory state pointers (fds 256..383, not raw HANDLEs)
+// 0x1000..0x800000: legacy target/DMA arena (no address reuse)
+// 0x800000..0xC00008: reserved MMIO shadow, disjoint from the allocation arena
+const ARENA_START:usize=0x1000;
+const ARENA_END:usize=0x800000;
 
 #[derive(Debug, Clone, Copy)]
 enum RelocKind {
@@ -81,8 +88,8 @@ pub struct CodegenX86_64 {
     pin_param0_str_rdi_rsi: Option<usize>,
     /// True when prologue/epilogue omit `push rbp; mov rbp, rsp` and `pop rbp`!
     shrink_wrapped_prologue: bool,
-    /// Functions whose return ABI produces a 2-qword `(rax, rdx)` fat pointer (`str` or `&[T]`)
-    fat_ret_funcs: std::collections::HashSet<String>,
+    /// Checked internal parameter lanes, including views and by-value aggregates.
+    parameter_abi: HashMap<String,Vec<crate::sir_physical_abi::Class>>,
 }
 
 impl CodegenX86_64 {
@@ -121,6 +128,7 @@ impl CodegenX86_64 {
             return Err(crate::diag::Diagnostic::error("E0902","x86 emitter called for non-x86 target",crate::span::Span::new(0,0),"wrong backend")
                 .with_fix("select the emitter corresponding to the target architecture"));
         }
+        crate::sir_verify::verify_x86_cpu(verified,cpu)?;
         let (mut cg, entry_offset, symbols) = Self::compile_code_with_mode(prog,target,cpu,diagnostic);
 
         // Finalize relocations & wrap into standalone ELF64 or PE32+ executable!
@@ -154,6 +162,14 @@ impl CodegenX86_64 {
         cpu: &CpuFeatures,
         filter_fn: Option<&str>,
     ) -> String {
+        match Self::try_disassemble_program(prog,cpu,filter_fn){Ok(text)=>text,Err(d)=>format!("{}: {}\n",d.code,d.title)}
+    }
+
+    /// Checked raw-SIR entry point. Inspection/code-size requests may not skip
+    /// logical, lifetime, initialization or target-specific validation.
+    pub fn try_disassemble_program(prog:&CompiledProgram,cpu:&CpuFeatures,filter_fn:Option<&str>)->Result<String,crate::diag::Diagnostic>{
+        let verified=crate::verified::VerifiedProgram::new(prog)?.for_target(TargetOs::LinuxX86_64)?;
+        crate::sir_verify::verify_x86_cpu(&verified,cpu)?;
         let (mut cg, _entry, symbols) =
             Self::compile_code_and_symbols(prog, TargetOs::LinuxX86_64, cpu);
         let layout = compute_elf_layout(cg.code.len());
@@ -184,7 +200,7 @@ impl CodegenX86_64 {
             }
             out.push('\n');
         }
-        out
+        Ok(out)
     }
 
     /// Returns the exact compiled `x86_64` byte count of `fn_name` inside `prog` (`@code_size_of`).
@@ -193,6 +209,8 @@ impl CodegenX86_64 {
         cpu: &CpuFeatures,
         fn_name: &str,
     ) -> Option<usize> {
+        let verified=crate::verified::VerifiedProgram::new(prog).ok()?.for_target(TargetOs::LinuxX86_64).ok()?;
+        crate::sir_verify::verify_x86_cpu(&verified,cpu).ok()?;
         let (_cg, _entry, symbols) =
             Self::compile_code_and_symbols(prog, TargetOs::LinuxX86_64, cpu);
         symbols
@@ -209,12 +227,8 @@ impl CodegenX86_64 {
     }
 
     fn compile_code_with_mode(prog:&CompiledProgram,target:TargetOs,cpu:&CpuFeatures,diagnostic:bool)->(Self,usize,Vec<(String,usize,usize)>) {
-        let fat_ret_funcs: std::collections::HashSet<String> = prog
-            .funcs
-            .iter()
-            .filter(|f| matches!(f.ret_ty, Type::Str | Type::Slice { .. }))
-            .map(|f| f.name.clone())
-            .collect();
+        let parameter_abi:HashMap<String,Vec<crate::sir_physical_abi::Class>>=prog.funcs.iter()
+            .map(|f|(f.name.clone(),f.params.iter().map(|(_,ty,_)|crate::sir_physical_abi::parameter(ty,&prog.structs).expect("validated physical parameter ABI")).collect())).collect();
 
         let mut cg = Self {
             diagnostic,
@@ -239,7 +253,7 @@ impl CodegenX86_64 {
             hoisted_magic_r9: None,
             pin_param0_str_rdi_rsi: None,
             shrink_wrapped_prologue: false,
-            fat_ret_funcs,
+            parameter_abi,
         };
 
         // Pack all strings into `.rodata` (null-terminated for Win32 file path compatibility + exact len for slices!)
@@ -266,12 +280,12 @@ impl CodegenX86_64 {
 
         // 1. Emit `_start` OS entry stub at offset 0
         let entry_offset = cg.code.len();
-        cg.emit_entry_stub(main_idx);
+        cg.emit_entry_stub(main_idx,crate::host_runtime_x86::used(prog).iter().any(|s|matches!(*s,"__rt_host_env_count"|"__rt_host_env_at"|"__rt_host_arg_count"|"__rt_host_arg_at")));
         let entry_end = cg.code.len();
         symbols.push(("_start".to_string(), entry_offset, entry_end - entry_offset));
 
         // 2. Emit OS-specific & shared runtime helpers
-        cg.emit_runtime_helpers();
+        cg.emit_runtime_helpers(prog);
         let rt_end = cg.code.len();
         let mut rt_sorted: Vec<(&'static str, usize)> =
             cg.rt_offsets.iter().map(|(k, v)| (*k, *v)).collect();
@@ -519,19 +533,67 @@ impl CodegenX86_64 {
         self.code[patch_pos..patch_pos + 4].copy_from_slice(&disp.to_le_bytes());
     }
 
+    /// `rax` is a qword count. Check all extent/cursor arithmetic BEFORE
+    /// publishing a header or cursor. Linux/Windows OwnedBuf uses zeroed OS mappings;
+    /// legacy target/DMA ranges remain in BSS and never overlap MMIO scratch.
+    fn emit_checked_buffer_alloc(&mut self,dma:bool) {
+        if !dma && matches!(self.target,TargetOs::LinuxX86_64|TargetOs::WindowsX86_64) {
+            self.emit_owned_mapping_call("__rt_owned_alloc");
+            return;
+        }
+        let mut bad=Vec::new();
+        self.emit(&[0x48,0x3D]);self.emit(&(((ARENA_END-ARENA_START)/8-1) as u32).to_le_bytes());
+        self.emit(&[0x0F,0x87]);bad.push(self.code.len());self.emit(&[0,0,0,0]); // ja fail (also negatives)
+        self.emit_lea_r10_bss(0);
+        self.emit(&[0x49,0x8B,0x8A,0x00,0x01,0x00,0x00]); // rcx=cursor
+        self.emit(&[0x48,0x81,0xF9]);self.emit(&(ARENA_START as u32).to_le_bytes());
+        self.emit(&[0x0F,0x82]);bad.push(self.code.len());self.emit(&[0,0,0,0]);
+        self.emit(&[0x48,0x81,0xF9]);self.emit(&(ARENA_END as u32).to_le_bytes());
+        self.emit(&[0x0F,0x87]);bad.push(self.code.len());self.emit(&[0,0,0,0]);
+        if dma {
+            // Align DATA to 64 bytes; the header is eight bytes before it.
+            self.emit(&[0x48,0x83,0xC1,0x47,0x48,0x83,0xE1,0xC0,0x48,0x83,0xE9,0x08]);
+        }
+        self.emit(&[0x4C,0x8D,0x5C,0xC1,0x08]); // r11=cursor+count*8+8 (bounded above)
+        self.emit(&[0x49,0x81,0xFB]);self.emit(&(ARENA_END as u32).to_le_bytes());
+        self.emit(&[0x0F,0x87]);bad.push(self.code.len());self.emit(&[0,0,0,0]);
+        self.emit(&[0x49,0x8D,0x14,0x0A]); // rdx=BSS+cursor
+        self.emit(&[0x48,0x89,0x02]); // header=count
+        self.emit(&[0x4D,0x89,0x9A,0x00,0x01,0x00,0x00]); // publish cursor=r11
+        self.emit(&[0x48,0x89,0xD0]); // return handle
+        let done=self.emit_jmp_placeholder();let failure=self.code.len();
+        for patch in bad {self.patch_rel32(patch,failure);}
+        self.emit(&[0xBF,103,0,0,0]);self.emit_call_rt("__rt_exit");
+        let end=self.code.len();self.patch_rel32(done,end);
+    }
+
+    fn emit_owned_mapping_call(&mut self,name:&'static str) {
+        // Preserve the same Golda live/scratch registers as checked host I/O.
+        self.emit(&[0x57,0x56,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53,0x48,0x89,0xc7]);
+        self.emit_call_rt(name);
+        self.emit(&[0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,0x5e,0x5f]);
+    }
+
     // ==================== ENTRY STUB & OS RUNTIME HELPERS ====================
 
-    fn emit_entry_stub(&mut self, main_idx: usize) {
+    fn emit_entry_stub(&mut self, main_idx: usize, host_args:bool) {
+        if host_args && self.target==TargetOs::LinuxX86_64 {
+            // Save kernel argc/argv stack BEFORE alignment, CPUID or any push.
+            // BSS+0x120 is disjoint from formatting scratch/cursor/CPU flags.
+            self.emit_lea_r10_bss(0x120);
+            self.emit(&[0x49,0x89,0x22]); // mov [r10],rsp
+        }
         // Align stack to 16 bytes (`and rsp, -16`)
         self.emit(&[0x48, 0x83, 0xE4, 0xF0]);
 
-        // Pillar #19: Enable SSE/AVX FTZ (Flush-To-Zero) + DAZ (Denormals-Are-Zero) in `MXCSR` (`0x9FC0`)
-        // eliminating ~150-cycle subnormal microcode assists on every FP kernel!
+        // Round-to-nearest/ties-to-even, masked exceptions, gradual underflow.
+        // Strict FP must not silently enable FTZ/DAZ, even on an FMA-capable CPU.
+        // Fast-math permits contraction but does not require flushing subnormals.
         while self.rodata.len() & 7 != 0 {
             self.rodata.push(0);
         }
         let mxcsr_off = self.rodata.len();
-        self.rodata.extend_from_slice(&0x9FC0u32.to_le_bytes());
+        self.rodata.extend_from_slice(&0x1F80u32.to_le_bytes());
         self.rodata.extend_from_slice(&0u32.to_le_bytes());
         self.emit_lea_rax_rodata(mxcsr_off);
         self.emit(&[0x0F, 0xAE, 0x10]); // ldmxcsr dword ptr [rax]
@@ -550,7 +612,56 @@ impl CodegenX86_64 {
         self.emit_call_rt("__rt_exit");
     }
 
-    fn emit_runtime_helpers(&mut self) {
+    fn body_needs_fma(body:&[SirStmt])->bool{
+        let mut todo:Vec<_>=body.iter().collect();let mut expr=Vec::new();
+        while let Some(s)=todo.pop(){match s{
+            SirStmt::Let {init,..}|SirStmt::Assign {val:init,..}|SirStmt::Expr(init)|SirStmt::Return(Some(init))=>expr.push(init),
+            SirStmt::IndexAssign {idx,val,..}=>expr.extend([idx,val]),SirStmt::FieldAssign {val,..}=>expr.push(val),
+            SirStmt::If {cond,then_body,else_body}=>{expr.push(cond);todo.extend(then_body);todo.extend(else_body);},
+            SirStmt::While {cond,body}=>{expr.push(cond);todo.extend(body);},SirStmt::ForRange {start,end,body,..}=>{expr.extend([start,end]);todo.extend(body);},
+            SirStmt::Switch {scrut,cases,default_body}=>{expr.push(scrut);todo.extend(default_body);for(_,b)in cases{todo.extend(b);}},
+            SirStmt::CfgGraph {blocks,..}=>for b in blocks{todo.extend(&b.stmts);match &b.term{SirCfgTerm::Branch {cond,..}=>expr.push(cond),SirCfgTerm::Return(Some(e))=>expr.push(e),_=>{}}},
+            SirStmt::TailCallSelf {args}=>expr.extend(args),SirStmt::Prefetch {idx,..}=>expr.push(idx),SirStmt::SimdVecLoop {kind:crate::ast::VecLoopKind::FmaF64,..}=>return true,_=>{},
+        }}
+        while let Some(e)=expr.pop(){if matches!(e,SirExpr::Fma {..}){return true;}expr.extend(crate::sir_verify::expr_children(e));}false
+    }
+    fn emit_runtime_helpers(&mut self,prog:&CompiledProgram) {
+        for name in crate::host_runtime_x86::used(prog) {
+            self.rt_offsets.insert(name,self.code.len());
+            if self.target == TargetOs::WindowsX86_64 {
+                let (bytes, imports, bss) = if matches!(name,"__rt_host_open_dir"|"__rt_host_read_dir"|"__rt_host_close") {
+                    crate::windows_directory_x86::helper(name)
+                } else if matches!(name,"__rt_host_arg_count"|"__rt_host_arg_at"|"__rt_host_env_count"|"__rt_host_env_at") {
+                    crate::windows_context_x86::helper(name)
+                } else if matches!(name,"__rt_host_fstat"|"__rt_host_seek"|"__rt_host_truncate") {
+                    crate::windows_metadata_x86::helper(name)
+                } else if matches!(name,"__rt_host_lstat"|"__rt_host_mkdir"|"__rt_host_remove"|"__rt_host_rename_new") {
+                    crate::windows_path_x86::helper(name)
+                } else if name=="__rt_host_run" {
+                    crate::windows_process_x86::helper(name)
+                } else { crate::windows_file_x86::helper(name) };
+                let base = self.code.len();
+                self.emit(&bytes);
+                for (offset, import) in imports {
+                    self.relocs.push(Reloc { patch_pos: base + offset, next_rip: base + offset + 4, kind: RelocKind::WinIat(import) });
+                }
+                for (offset, address) in bss {
+                    self.relocs.push(Reloc { patch_pos: base + offset, next_rip: base + offset + 4, kind: RelocKind::BssOff(address) });
+                }
+            } else {
+                self.emit(&crate::host_runtime_x86::helper(name));
+            }
+        }
+        if !self.cpu.fma && prog.funcs.iter().any(|f|Self::body_needs_fma(&f.body)){
+        self.rt_offsets.insert("__rt_soft_fma",self.code.len());
+        // Wrapper preserves Golda's callee-live RSI/RDI/R8/R9 in addition to
+        // SysV callee-saved registers preserved by the integer-only helper.
+        self.emit(&[0x56,0x57,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53]);
+        self.emit(&[0x48,0x89,0xC7,0x48,0x89,0xCE]); // a=rax,b=rcx,c=rdx -> rdi,rsi,rdx
+        self.emit(&[0xE8,0x0B,0,0,0]); // call body after wrapper suffix
+        self.emit(&[0x41,0x5B,0x41,0x5A,0x41,0x59,0x41,0x58,0x5F,0x5E,0xC3]);
+        self.emit(crate::soft_fma_x86::SOFT_FMA);
+        }
         // 1. `__rt_exit(rdi = code)`
         self.rt_offsets.insert("__rt_exit", self.code.len());
         match self.target {
@@ -951,10 +1062,11 @@ impl CodegenX86_64 {
             &[0x4C, 0x89, 0xC8], // mov rax, r9
         ];
         let mut reg_cursor = 0usize;
-        for (_, pty, slot) in &func.params {
+        let parameter_abi=self.parameter_abi[&func.name].clone();
+        for ((_, _pty, slot),shape) in func.params.iter().zip(parameter_abi) {
             let off = self.slot_rbp_off[*slot];
-            if matches!(pty, Type::Str | Type::Slice { .. }) {
-                for sub_off in [off, off - 8] {
+            if shape.words()>1 {
+                for word in 0..shape.words() {let sub_off=off-word as i32*8;
                     if reg_cursor < 6 {
                         if self.pin_param0_str_rdi_rsi != Some(*slot) {
                             self.store_arg_reg(arg_regs[reg_cursor], sub_off);
@@ -1594,13 +1706,14 @@ impl CodegenX86_64 {
             SirExpr::Var(s) => func.locals.get(*s).is_some_and(|l| {
                 matches!(
                     l.ty,
-                    Type::Str | Type::Slice { .. } | Type::Array(_, _) | Type::Struct(_)
+                    Type::Str | Type::Ref(_) | Type::Slice { .. } | Type::Array(_, _) | Type::Struct(_)
                 ) || l.qword_count > 1
             }),
             SirExpr::StdCall { func: sfn, .. } => matches!(
                 sfn,
-                StdFn::SliceFromArray
+                StdFn::SretBorrow | StdFn::SharedBorrow | StdFn::SliceFromArray
                     | StdFn::SliceFromBuf
+                    | StdFn::BytesAsStr
                     | StdFn::StrSlice
                     | StdFn::StrTrim
                     | StdFn::FatPtrMake
@@ -2039,7 +2152,7 @@ impl CodegenX86_64 {
             SirExpr::Int(_) | SirExpr::Bool(_) => true,
             SirExpr::Var(s) => !matches!(
                 func.locals[*s].ty,
-                Type::Str | Type::Slice { .. } | Type::Array(_, _) | Type::Struct(_)
+                Type::Str | Type::Ref(_) | Type::Slice { .. } | Type::Array(_, _) | Type::Struct(_)
             ),
             _ => false,
         }
@@ -2555,23 +2668,12 @@ impl CodegenX86_64 {
             }
             SirStmt::TailCallSelf { args } => {
                 // Pillar #3: Zero-stack O(1) Tail-Call Optimization (`jmp tail_entry_pos`)!
-                for (a, (_, pty, _)) in args.iter().zip(func.params.iter()) {
-                    self.emit_expr(a, func, name_to_idx);
-                    if matches!(pty, Type::Str | Type::Slice { .. }) {
-                        self.code.push(0x52); // push rdx (len)
-                    }
-                    self.code.push(0x50); // push rax (val / ptr)
-                }
-                for (_, pty, pslot) in func.params.iter().rev() {
-                    self.code.push(0x58); // pop rax
-                    if matches!(pty, Type::Str | Type::Slice { .. }) {
-                        self.code.push(0x5A); // pop rdx
-                        let off = self.slot_rbp_off[*pslot];
-                        self.emit_store_rax_rbp(off);
-                        self.emit_store_rdx_rbp(off - 8);
-                    } else {
-                        self.store_rax_slot(*pslot);
-                    }
+                let parameter_abi=self.parameter_abi[&func.name].clone();
+                for (a,&shape) in args.iter().zip(&parameter_abi) {self.emit_push_argument(a,shape,func,name_to_idx);}
+                for ((_,_,pslot),shape) in func.params.iter().zip(parameter_abi).rev() {
+                    if shape.words()>1||matches!(shape,crate::sir_physical_abi::Class::Aggregate {..}) {
+                        for word in 0..shape.words(){self.code.push(0x58);self.emit_store_rax_rbp(self.slot_rbp_off[*pslot]-word as i32*8);}
+                    }else{self.code.push(0x58);self.store_rax_slot(*pslot);}
                 }
                 let jmp_tail = self.emit_jmp_placeholder();
                 self.patch_rel32(jmp_tail, self.tail_entry_pos);
@@ -3327,6 +3429,17 @@ impl CodegenX86_64 {
                 }
             }
         }
+        if matches!(func.locals[slot].ty,Type::Array(..)|Type::Struct(_)) {
+            match expr {
+                SirExpr::Select {cond,then_val,else_val}=>{
+                    self.emit_expr(cond,func,name_to_idx);self.emit(&[0x48,0x85,0xC0,0x0F,0x84]);let no=self.code.len();self.emit(&[0,0,0,0]);
+                    self.emit_store_expr_into_slot(slot,then_val,func,name_to_idx);let done=self.emit_jmp_placeholder();self.patch_rel32(no,self.code.len());
+                    self.emit_store_expr_into_slot(slot,else_val,func,name_to_idx);self.patch_rel32(done,self.code.len());return;
+                },
+                SirExpr::StdCall {func:StdFn::BlackBox,args}=>{self.emit_store_expr_into_slot(slot,&args[0],func,name_to_idx);return;},
+                _=>{},
+            }
+        }
         match expr {
             SirExpr::ArrayLit { elems, .. } => {
                 let (elem_size, _signed, is_f32) = Self::array_elem_layout(&func.locals[slot].ty);
@@ -3371,7 +3484,7 @@ impl CodegenX86_64 {
                     return;
                 }
                 self.emit_expr(expr, func, name_to_idx);
-                if matches!(ty, Type::Str | Type::Slice { .. }) {
+                if matches!(ty, Type::Str | Type::Ref(_) | Type::Slice { .. }) {
                     self.emit_store_rax_rbp(base_off);
                     self.emit_store_rdx_rbp(base_off - 8);
                 } else if matches!(ty, Type::Array(_, _) | Type::Struct(_)) {
@@ -3379,8 +3492,9 @@ impl CodegenX86_64 {
                     if let SirExpr::Var(src_slot) = expr {
                         let qwords = func.locals[slot].qword_count;
                         let src_off = self.slot_rbp_off[*src_slot];
+                        let bytes=if let Type::Array(elem,n)=ty {elem.byte_size(&[])*n}else{qwords*8};
                         for q in 0..qwords {
-                            self.emit_load_rax_rbp(src_off - (q as i32 * 8));
+                            self.emit_load_storage_word(src_off - (q as i32 * 8),bytes.saturating_sub(q*8).min(8));
                             self.emit_store_rax_rbp(base_off - (q as i32 * 8));
                         }
                     } else {
@@ -3417,7 +3531,7 @@ impl CodegenX86_64 {
                 }
             }
             SirExpr::Var(slot) => {
-                if matches!(func.locals[*slot].ty, Type::Str | Type::Slice { .. }) {
+                if matches!(func.locals[*slot].ty, Type::Str | Type::Ref(_) | Type::Slice { .. }) {
                     if self.pin_param0_str_rdi_rsi == Some(*slot) {
                         self.emit(&[0x48, 0x89, 0xF8]); // mov rax, rdi (ptr)
                         self.emit(&[0x48, 0x89, 0xF2]); // mov rdx, rsi (len)
@@ -4169,8 +4283,26 @@ impl CodegenX86_64 {
         }
     }
 
-    /// Evaluates a floating-point expression directly into scratch register `dst_xmm` (`0..=5`)
-    /// without GPR `movq` domain-crossing stalls or stack `push`/`pop`!
+    // Bounded scratch-demand hint, not a proof of FP equivalence. Exhausting
+    // its 64-node budget chooses spills; it never skips expression evaluation.
+    fn float_scratch_fits(expr:&SirExpr,dst:u8)->bool {
+        fn fits(expr:&SirExpr,dst:u8,work:&mut usize)->bool {
+            if dst>4||*work==0 {return false;}
+            *work-=1;
+            match expr {
+                SirExpr::FloatBits(_)|SirExpr::Var(_)=>true,
+                SirExpr::FloatBin {op:BinOp::Add|BinOp::Sub|BinOp::Mul|BinOp::Div,lhs,rhs,..}=>{
+                    fits(lhs,dst,work) && (matches!(rhs.as_ref(),SirExpr::Var(_)) || (dst<4&&fits(rhs,dst+1,work)))
+                }
+                SirExpr::Fma {a,b,c}=>dst<=2&&fits(a,dst,work)&&fits(b,dst+1,work)&&fits(c,dst+2,work),
+                _=>false,
+            }
+        }
+        fits(expr,dst,&mut 64)
+    }
+
+    /// Evaluate FP into scratch `dst_xmm`, spilling only when a nested subtree
+    /// cannot stay above its caller's lower live XMM temporaries.
     fn emit_float_into_xmm(
         &mut self,
         expr: &SirExpr,
@@ -4178,6 +4310,19 @@ impl CodegenX86_64 {
         func: &SirFunc,
         name_to_idx: &HashMap<&str, usize>,
     ) {
+        // Software FMA evaluates scalar arguments through emit_expr (XMM0).
+        // Its integer helper preserves XMM, but argument evaluation does not.
+        if dst_xmm>0 && (!Self::float_scratch_fits(expr,dst_xmm)||(!self.cpu.fma&&matches!(expr,SirExpr::Fma {..}))) {
+            for live in 0..dst_xmm {
+                self.emit_movq_rax_from_xmm(live);self.code.push(0x50);
+            }
+            self.emit_float_into_xmm(expr,0,func,name_to_idx);
+            self.emit_movsd_xmm_xmm(dst_xmm,0);
+            for live in (0..dst_xmm).rev() {
+                self.code.push(0x58);self.emit_movq_xmm_from_rax(live);
+            }
+            return;
+        }
         match expr {
             SirExpr::FloatBits(0) => {
                 self.emit(&[0x66, 0x0F, 0x57, 0xC0 | ((dst_xmm & 7) << 3) | (dst_xmm & 7)]);
@@ -4234,25 +4379,26 @@ impl CodegenX86_64 {
                 }
             }
             SirExpr::Fma { a, b, c } => {
+                if !self.cpu.fma{
+                    self.emit_expr(a,func,name_to_idx);self.code.push(0x50);
+                    self.emit_expr(b,func,name_to_idx);self.code.push(0x50);
+                    self.emit_expr(c,func,name_to_idx);self.emit(&[0x48,0x89,0xC2,0x59,0x58]);
+                    self.emit_call_rt("__rt_soft_fma");self.emit_movq_xmm_from_rax(dst_xmm);return;
+                }
                 if dst_xmm <= 2 && !Self::expr_has_any_call(b) && !Self::expr_has_any_call(c) {
                     let b_xmm = dst_xmm + 1;
                     let c_xmm = dst_xmm + 2;
                     self.emit_float_into_xmm(a, dst_xmm, func, name_to_idx);
                     self.emit_float_into_xmm(b, b_xmm, func, name_to_idx);
                     self.emit_float_into_xmm(c, c_xmm, func, name_to_idx);
-                    if self.cpu.fma {
-                        let vvvv = ((!b_xmm) & 0x0F) << 3;
-                        self.emit(&[
-                            0xC4,
-                            0xE2,
-                            0x81 | vvvv,
-                            0xA9,
-                            0xC0 | ((dst_xmm & 7) << 3) | (c_xmm & 7),
-                        ]);
-                    } else {
-                        self.emit_sse_sd_rr(0x59, dst_xmm, b_xmm);
-                        self.emit_sse_sd_rr(0x58, dst_xmm, c_xmm);
-                    }
+                    let vvvv = ((!b_xmm) & 0x0F) << 3;
+                    self.emit(&[
+                        0xC4,
+                        0xE2,
+                        0x81 | vvvv,
+                        0xA9,
+                        0xC0 | ((dst_xmm & 7) << 3) | (c_xmm & 7),
+                    ]);
                 } else {
                     self.emit_expr(a, func, name_to_idx);
                     self.code.push(0x50);
@@ -4264,12 +4410,7 @@ impl CodegenX86_64 {
                     self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC9]);
                     self.code.push(0x58);
                     self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]);
-                    if self.cpu.fma {
-                        self.emit(&[0xC4, 0xE2, 0xF1, 0xA9, 0xC2]);
-                    } else {
-                        self.emit(&[0xF2, 0x0F, 0x59, 0xC1]);
-                        self.emit(&[0xF2, 0x0F, 0x58, 0xC2]);
-                    }
+                    self.emit(&[0xC4, 0xE2, 0xF1, 0xA9, 0xC2]);
                     self.emit_movsd_xmm_xmm(dst_xmm, 0);
                 }
             }
@@ -4278,6 +4419,37 @@ impl CodegenX86_64 {
                 self.emit_movq_xmm_from_rax(dst_xmm);
             }
         }
+    }
+
+    // RN-even integral rounding over binary64. SSE2 fallback rounds the
+    // magnitude with 2^52, corrects floor/ceil/trunc, then restores the sign.
+    // Guarding |x|>=2^52 avoids integer-conversion overflow and preserves all
+    // NaN payloads/infinities. Signed zero is preserved on both CPU paths.
+    fn emit_float_round(&mut self,op:StdFn){
+        self.emit(&[0x48,0x89,0xC1,0x48,0x0F,0xBA,0xF0,0x3F,0x48,0xBA]); // rcx=original; rax=abs
+        self.emit(&0x4330_0000_0000_0000u64.to_le_bytes());
+        self.emit(&[0x48,0x39,0xD0,0x0F,0x83]);let passthrough=self.code.len();self.emit(&[0,0,0,0]);
+        if self.cpu.sse4_2{
+            self.emit(&[0x66,0x48,0x0F,0x6E,0xC1]); // signed original to xmm0
+            self.emit(&[0x66,0x0F,0x3A,0x0B,0xC0,match op{StdFn::Ffloor=>0x09,StdFn::Fceil=>0x0A,StdFn::Ftrunc=>0x0B,_=>0x08}]);self.emit_movq_rax_from_xmm(0);
+        }else{
+            self.emit_movq_xmm_from_rax(0);self.emit(&[0x66,0x48,0x0F,0x6E,0xCA]); // xmm1=2^52
+            self.emit(&[0xF2,0x0F,0x10,0xD0,0xF2,0x0F,0x58,0xD1,0xF2,0x0F,0x5C,0xD1]); // xmm2=RN(abs(x))
+            if op!=StdFn::Fround{
+                self.emit_mov_rax_imm(1.0f64.to_bits() as i64);self.emit_movq_xmm_from_rax(1);
+                if op==StdFn::Ftrunc{self.emit_round_adjust(false);}else{
+                    self.emit(&[0x48,0x85,0xC9,0x0F,0x88]);let negative=self.code.len();self.emit(&[0,0,0,0]);
+                    self.emit_round_adjust(op==StdFn::Fceil);let adjusted=self.emit_jmp_placeholder();
+                    self.patch_rel32(negative,self.code.len());self.emit_round_adjust(op==StdFn::Ffloor);self.patch_rel32(adjusted,self.code.len());
+                }
+            }
+            self.emit_movq_rax_from_xmm(2);self.emit(&[0x48,0xC1,0xE9,0x3F,0x48,0xC1,0xE1,0x3F,0x48,0x09,0xC8]);
+        }
+        let done=self.emit_jmp_placeholder();self.patch_rel32(passthrough,self.code.len());self.emit(&[0x48,0x89,0xC8]);self.patch_rel32(done,self.code.len());
+    }
+    fn emit_round_adjust(&mut self,ceil:bool){
+        self.emit(&[0x66,0x0F,0x2E,0xD0,0x0F,if ceil{0x83}else{0x86}]);let skip=self.code.len();self.emit(&[0,0,0,0]);
+        self.emit(&[0xF2,0x0F,if ceil{0x58}else{0x5C},0xD1]);self.patch_rel32(skip,self.code.len());
     }
 
     fn emit_float_binop(
@@ -4599,12 +4771,10 @@ impl CodegenX86_64 {
                     }
                 }
                 VecLoopKind::ScaleBiasF64 { .. } => {
-                    if self.cpu.fma {
-                        self.emit(&[0xC4, 0xE2, 0xED, 0xA8, 0xC3]); // vfmadd213pd ymm0, ymm2, ymm3
-                    } else {
-                        self.emit(&[0xC5, 0xFD, 0x59, 0xC2]); // vmulpd ymm0, ymm0, ymm2
-                        self.emit(&[0xC5, 0xFD, 0x58, 0xC3]); // vaddpd ymm0, ymm0, ymm3
-                    }
+                    // ScaleBiasF64 is two-rounding mul then add, just like its
+                    // scalar tail. ISA availability is not contraction permission.
+                    self.emit(&[0xC5, 0xFD, 0x59, 0xC2]); // vmulpd ymm0, ymm0, ymm2
+                    self.emit(&[0xC5, 0xFD, 0x58, 0xC3]); // vaddpd ymm0, ymm0, ymm3
                 }
                 VecLoopKind::CopyFillI64 => {}
                 _ => {}
@@ -4658,10 +4828,16 @@ impl CodegenX86_64 {
                     self.emit(&[0xF2, 0x0F, 0x11, 0x04, 0xCF]); // movsd [rdi + rcx*8], xmm0
                 }
                 VecLoopKind::FmaF64 => {
-                    self.emit(&[0xF2, 0x0F, 0x10, 0x04, 0xCE]); // movsd xmm0, [rsi + rcx*8]
-                    self.emit(&[0xF2, 0x0F, 0x59, 0x04, 0xCA]); // mulsd xmm0, [rdx + rcx*8]
-                    self.emit(&[0xF2, 0x0F, 0x58, 0x04, 0xCF]); // addsd xmm0, [rdi + rcx*8]
-                    self.emit(&[0xF2, 0x0F, 0x11, 0x04, 0xCF]); // movsd [rdi + rcx*8], xmm0
+                    if self.cpu.fma{
+                        self.emit(&[0xF2,0x0F,0x10,0x04,0xCE,0xF2,0x0F,0x10,0x0C,0xCA,0xF2,0x0F,0x10,0x14,0xCF]);
+                        self.emit(&[0xC4,0xE2,0xF1,0xA9,0xC2,0xF2,0x0F,0x11,0x04,0xCF]);
+                    }else{
+                        // Preserve the loop's pointer/index/length scratch state.
+                        self.emit(&[0x51,0x52,0x41,0x52,0x41,0x53]);
+                        self.emit(&[0x48,0x8B,0x04,0xCE,0x48,0x8B,0x14,0xCA,0x48,0x8B,0x0C,0xCF]); // a, b, c
+                        self.emit(&[0x48,0x87,0xCA]); // rcx=b, rdx=c
+                        self.emit_call_rt("__rt_soft_fma");self.emit(&[0x41,0x5B,0x41,0x5A,0x5A,0x59,0x48,0x89,0x04,0xCF]);
+                    }
                 }
                 VecLoopKind::ScaleBiasI64 { mul_k, add_b, .. } => {
                     self.emit(&[0x48, 0x8B, 0x04, 0xCE]); // mov rax, [rsi + rcx*8]
@@ -5317,7 +5493,7 @@ impl CodegenX86_64 {
         if let SirExpr::Var(s) = rhs {
             if !matches!(
                 func.locals[*s].ty,
-                Type::Str | Type::Slice { .. } | Type::Array(_, _) | Type::Struct(_)
+                Type::Str | Type::Ref(_) | Type::Slice { .. } | Type::Array(_, _) | Type::Struct(_)
             ) {
                 if let Some(hw) = self.slot_hw_reg[*s] {
                     let (ext, low3) = Self::hw_reg_enc(hw);
@@ -5391,8 +5567,8 @@ impl CodegenX86_64 {
             } = lhs
             {
                 if let (SirExpr::Var(s1), SirExpr::Var(s2)) = (l1.as_ref(), l2.as_ref()) {
-                    if !matches!(func.locals[*s1].ty, Type::Str | Type::Slice { .. })
-                        && !matches!(func.locals[*s2].ty, Type::Str | Type::Slice { .. })
+                    if !matches!(func.locals[*s1].ty, Type::Str | Type::Ref(_) | Type::Slice { .. })
+                        && !matches!(func.locals[*s2].ty, Type::Str | Type::Ref(_) | Type::Slice { .. })
                     {
                         if let (Some(hw1), Some(hw2)) =
                             (self.slot_hw_reg[*s1], self.slot_hw_reg[*s2])
@@ -5420,7 +5596,7 @@ impl CodegenX86_64 {
                     }
                 }
             } else if let SirExpr::Var(s) = lhs {
-                if !matches!(func.locals[*s].ty, Type::Str | Type::Slice { .. }) {
+                if !matches!(func.locals[*s].ty, Type::Str | Type::Ref(_) | Type::Slice { .. }) {
                     if let Some(hw) = self.slot_hw_reg[*s] {
                         let (ext, low3) = Self::hw_reg_enc(hw);
                         self.emit(&[0x49 | (ext << 2), 0x89, 0xC0 | (low3 << 3) | dst_low]); // `mov r10/r11, <hw>`!
@@ -5550,6 +5726,39 @@ impl CodegenX86_64 {
         }
     }
 
+    fn emit_load_storage_word(&mut self,off:i32,count:usize){
+        if count==8{self.emit_load_rax_rbp(off);}else{
+            self.emit(&[0x31,0xC9]); // xor ecx, ecx
+            for byte in (0..count).rev(){self.emit(&[0x48,0xC1,0xE1,0x08,0x0F,0xB6,0x85]);self.emit(&(-off+byte as i32).to_le_bytes());self.emit(&[0x48,0x09,0xC1]);}
+            self.emit(&[0x48,0x89,0xC8]);
+        }
+    }
+
+    // Marshal by the checked callee shape, never by the syntax's rax value.
+    // Aggregate constructors populate backing storage; their last scalar result
+    // is NOT the by-value aggregate. Packed tail bytes are loaded individually
+    // so frame padding cannot become an implicit initialized input byte.
+    fn emit_push_argument(&mut self,arg:&SirExpr,shape:crate::sir_physical_abi::Class,func:&SirFunc,names:&HashMap<&str,usize>){
+        use crate::sir_physical_abi::Class;
+        if let Class::Aggregate {bytes}=shape {
+            let slot=match arg{
+                SirExpr::Var(s)=>*s,
+                SirExpr::ArrayLit {slot,..}|SirExpr::ArrayRepeat {slot,..}|SirExpr::StructLit {slot,..}=>{self.emit_expr(arg,func,names);*slot},
+                SirExpr::StdCall {func:StdFn::BlackBox,args}=>{self.emit_push_argument(&args[0],shape,func,names);return;},
+                SirExpr::Select {cond,then_val,else_val}=>{
+                    self.emit_expr(cond,func,names);self.emit(&[0x48,0x85,0xC0,0x0F,0x84]);let no=self.code.len();self.emit(&[0,0,0,0]);
+                    self.emit_push_argument(then_val,shape,func,names);let done=self.emit_jmp_placeholder();self.patch_rel32(no,self.code.len());
+                    self.emit_push_argument(else_val,shape,func,names);self.patch_rel32(done,self.code.len());return;
+                },
+                _=>unreachable!("validated aggregate argument address form"),
+            };
+            for word in (0..shape.words()).rev(){let off=self.slot_rbp_off[slot]-word as i32*8;let count=bytes.saturating_sub(word*8).min(8);
+                self.emit_load_storage_word(off,count);self.code.push(0x50);
+            }return;
+        }
+        self.emit_expr(arg,func,names);if shape==Class::View{self.code.push(0x52);}self.code.push(0x50);
+    }
+
     fn emit_user_call(
         &mut self,
         func_name: &str,
@@ -5562,24 +5771,13 @@ impl CodegenX86_64 {
             .iter()
             .any(|r| matches!(r, Some(HwReg::Rsi | HwReg::Rdi | HwReg::R8 | HwReg::R9)));
 
+        // Verified callee signatures, not expression syntax, determine word
+        // arity. In particular Select/BlackBox can return a two-word value.
+        let arg_abi=self.parameter_abi.get(func_name).cloned().expect("verified callee ABI");
+
         // Fast path A: ANY 1-argument call needs zero stack push/pop (`mov rdi, rax` or fat-ptr `rdi/rsi`)!
-        if args.len() == 1 && no_leaf_arg_regs {
-            let is_fat_ptr = match &args[0] {
-                SirExpr::StrId(_) => true,
-                SirExpr::StdCall {
-                    func:
-                        StdFn::SliceFromArray
-                        | StdFn::SliceFromBuf
-                        | StdFn::StrSlice
-                        | StdFn::StrTrim
-                        | StdFn::FatPtrMake
-                        | StdFn::SliceSubslice { .. },
-                    ..
-                } => true,
-                SirExpr::Call { func_name: cn, .. } => self.fat_ret_funcs.contains(cn.as_str()),
-                SirExpr::Var(s) => matches!(func.locals[*s].ty, Type::Str | Type::Slice { .. }),
-                _ => false,
-            };
+        if args.len() == 1 && no_leaf_arg_regs && !matches!(arg_abi[0],crate::sir_physical_abi::Class::Aggregate {..}) {
+            let is_fat_ptr=arg_abi[0]==crate::sir_physical_abi::Class::View;
             self.emit_expr(&args[0], func, name_to_idx);
             self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax
             if is_fat_ptr {
@@ -5592,13 +5790,13 @@ impl CodegenX86_64 {
         }
 
         // Fast path B: Zero-push direct register argument setup when `<= 6` scalar args have no nested calls or `rsi`/`rdi` conflicts!
-        let all_direct_scalars = args.len() <= 6
+        let all_direct_scalars = arg_abi.iter().all(|c|*c==crate::sir_physical_abi::Class::Word) && args.len() <= 6
             && no_leaf_arg_regs
             && args.iter().all(|a| {
                 matches!(
                     a,
                     SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::FloatBits(_)
-                ) || matches!(a, SirExpr::Var(s) if !matches!(func.locals[*s].ty, Type::Str | Type::Slice { .. } | Type::Array(_, _) | Type::Struct(_)))
+                ) || matches!(a, SirExpr::Var(s) if !matches!(func.locals[*s].ty, Type::Str | Type::Ref(_) | Type::Slice { .. } | Type::Array(_, _) | Type::Struct(_)))
             });
 
         if all_direct_scalars {
@@ -5621,42 +5819,16 @@ impl CodegenX86_64 {
         }
 
         // General path (supports 2-qword fat-pointer `str` & `&[T]`/`&mut [T]` slices + arbitrary nested expressions!)
-        let arg_is_fat: Vec<bool> = args
-            .iter()
-            .map(|arg| match arg {
-                SirExpr::StrId(_) => true,
-                SirExpr::StdCall {
-                    func:
-                        StdFn::SliceFromArray
-                        | StdFn::SliceFromBuf
-                        | StdFn::StrSlice
-                        | StdFn::StrTrim
-                        | StdFn::FatPtrMake
-                        | StdFn::SliceSubslice { .. },
-                    ..
-                } => true,
-                SirExpr::Call { func_name: cn, .. } => self.fat_ret_funcs.contains(cn.as_str()),
-                SirExpr::Var(s) => matches!(func.locals[*s].ty, Type::Str | Type::Slice { .. }),
-                _ => false,
-            })
-            .collect();
-        let total_qwords: usize = arg_is_fat.iter().map(|&f| if f { 2 } else { 1 }).sum();
+        let total_qwords: usize = arg_abi.iter().map(|c|c.words()).sum();
         let pad_qwords = usize::from(total_qwords > 6 && ((total_qwords - 6) & 1 == 1));
         if pad_qwords > 0 {
             self.code.push(0x50); // 8-byte alignment pad so `rsp` is 16B-aligned at `call`!
         }
 
         let mut pushed_qwords = 0usize;
-        for (arg, &is_fat_ptr) in args.iter().zip(arg_is_fat.iter()).rev() {
-            self.emit_expr(arg, func, name_to_idx);
-            if is_fat_ptr {
-                self.code.push(0x52); // push rdx (len)
-                self.code.push(0x50); // push rax (ptr)
-                pushed_qwords += 2;
-            } else {
-                self.code.push(0x50);
-                pushed_qwords += 1;
-            }
+        for (arg, &shape) in args.iter().zip(arg_abi.iter()).rev() {
+            self.emit_push_argument(arg,shape,func,name_to_idx);
+            pushed_qwords+=shape.words();
         }
 
         // Pop up to 6 register qwords into rdi, rsi, rdx, rcx, r8, r9
@@ -5988,6 +6160,27 @@ impl CodegenX86_64 {
         name_to_idx: &HashMap<&str, usize>,
     ) {
         match sfn {
+            StdFn::Isqrt => {
+                // Exact restoring integer square root: no FP rounding and no
+                // overflowing square near i64::MAX. Negative inputs map to 0.
+                self.emit_expr(&args[0],func,name_to_idx);
+                self.emit(&[0x48,0x89,0xC1,0x31,0xC0]); // rcx=n; result=0
+                self.emit(&[0x48,0x85,0xC9,0x0F,0x8E]);
+                let nonpositive=self.code.len(); self.emit(&[0;4]);
+                self.emit(&[0x48,0xBA]); self.emit(&(1u64<<62).to_le_bytes());
+                let head=self.code.len();
+                self.emit(&[0x49,0x89,0xC0,0x49,0x01,0xD0]); // r8=result+bit
+                self.emit(&[0x4C,0x39,0xC1,0x0F,0x82]); // remainder < r8
+                let skip=self.code.len();self.emit(&[0;4]);
+                self.emit(&[0x4C,0x29,0xC1,0x48,0xD1,0xE8,0x48,0x01,0xD0]);
+                let next=self.emit_jmp_placeholder();
+                let skip_pos=self.code.len();self.patch_rel32(skip,skip_pos);
+                self.emit(&[0x48,0xD1,0xE8]);
+                let next_pos=self.code.len();self.patch_rel32(next,next_pos);
+                self.emit(&[0x48,0xC1,0xEA,0x02,0x0F,0x85]);
+                let back=self.code.len();self.emit(&[0;4]);self.patch_rel32(back,head);
+                let done=self.code.len();self.patch_rel32(nonpositive,done);
+            }
             StdFn::Print | StdFn::Println | StdFn::Eprintln => {
                 let fd: i64 = if sfn == StdFn::Eprintln { 2 } else { 1 };
                 for pair in args.chunks(2) {
@@ -6077,7 +6270,7 @@ impl CodegenX86_64 {
                 self.emit(&[0x0F, 0xAE, 0xE8, 0x0F, 0x31]);
                 self.emit(&[0x48, 0xC1, 0xE2, 0x20, 0x48, 0x09, 0xD0]);
             }
-            StdFn::BlackBox => {
+            StdFn::BytesAsStr | StdFn::BlackBox => {
                 // Evaluates argument natively at runtime without allowing compile-time constant folding!
                 self.emit_expr(&args[0], func, name_to_idx);
             }
@@ -6095,7 +6288,7 @@ impl CodegenX86_64 {
                         self.emit(&[0x48, 0x89, 0xF0]); // mov rax, rsi (zero-memory register len!)
                         return;
                     }
-                    if matches!(func.locals[*s].ty, Type::Str | Type::Slice { .. }) {
+                    if matches!(func.locals[*s].ty, Type::Str | Type::Ref(_) | Type::Slice { .. }) {
                         self.emit_load_rax_rbp(self.slot_rbp_off[*s] - 8);
                         return;
                     }
@@ -6138,7 +6331,7 @@ impl CodegenX86_64 {
                         self.emit(&[0x0F, 0xB6, 0x04, 0x0F]); // movzx eax, byte [rdi + rcx]
                         return;
                     }
-                    if matches!(func.locals[*s].ty, Type::Str | Type::Slice { .. }) {
+                    if matches!(func.locals[*s].ty, Type::Str | Type::Ref(_) | Type::Slice { .. }) {
                         let off = self.slot_rbp_off[*s];
                         self.emit_expr(&args[1], func, name_to_idx); // rax = idx
                         self.emit(&[0x48, 0x89, 0xC1]); // mov rcx, rax
@@ -6265,11 +6458,30 @@ impl CodegenX86_64 {
                 }
                 self.emit_mov_rax_imm(0);
             }
+            StdFn::SharedBorrow=>{
+                let SirExpr::Var(slot)=args[0] else{unreachable!("verified shared-borrow address");};
+                let off=-self.slot_rbp_off[slot];
+                self.emit(&[0x48,0x8D,0x85]);self.emit(&off.to_le_bytes());
+                self.emit(&[0xBA,1,0,0,0]);
+            }
+            StdFn::SharedRead {..}=>{
+                self.emit_expr(&args[0],func,name_to_idx);
+                self.emit(&[0x48,0x8B,0x00]); // scalar locals use register-word storage, also f32
+            }
+            StdFn::SretBorrow=>{let SirExpr::Var(slot)=args[0] else{unreachable!("checked SRET address form")};self.emit(&[0x48,0x8D,0x85]);self.emit(&(-self.slot_rbp_off[slot]).to_le_bytes());},
+            StdFn::SretStore {field}=>{
+                self.emit_expr(&args[1],func,name_to_idx);self.code.push(0x50);self.emit_expr(&args[0],func,name_to_idx);self.code.push(0x59);
+                self.emit(&[0x48,0x89,0x88]);self.emit(&((field*8) as i32).to_le_bytes());self.emit(&[0x31,0xC0]);
+            },
             StdFn::SliceFromArray => {
-                if let SirExpr::ArrayLit { slot: arr_slot, elems } = &args[0] {
+                let array_storage=match &args[0] {
+                    SirExpr::ArrayLit {slot,elems}=>Some((*slot,elems.len())),
+                    SirExpr::ArrayRepeat {slot,len,..}=>Some((*slot,*len)),
+                    _=>None,
+                };
+                if let Some((arr_slot,len))=array_storage {
                     self.emit_expr(&args[0], func, name_to_idx);
-                    let len = elems.len();
-                    let neg = -self.slot_rbp_off[*arr_slot];
+                    let neg = -self.slot_rbp_off[arr_slot];
                     if (-128..=127).contains(&neg) {
                         self.emit(&[0x48, 0x8D, 0x45, neg as u8]);
                     } else {
@@ -6310,6 +6522,14 @@ impl CodegenX86_64 {
                 self.emit_expr(&args[1], func, name_to_idx);
                 self.emit(&[0x48, 0x89, 0xC2]); // mov rdx, rax (len)
                 self.code.push(0x58); // pop rax (buf handle)
+                // All supported slice lanes are <=8 bytes. Reserving one
+                // initialized qword per element makes the erased constructor
+                // safe even before a contextual packed element type is known.
+                // Unsigned comparison also rejects negative counts.
+                self.emit(&[0x48, 0x3B, 0x10, 0x0F, 0x86]); // cmp rdx,[rax]; jbe valid
+                let valid=self.code.len();self.emit(&[0,0,0,0]);
+                self.emit(&[0xBF,102,0,0,0]);self.emit_call_rt("__rt_exit");
+                let done=self.code.len();self.patch_rel32(valid,done);
                 self.emit(&[0x48, 0x8D, 0x40, 0x08]); // lea rax, [rax + 8] (data start!)
             }
             StdFn::SliceLen => {
@@ -6406,20 +6626,24 @@ impl CodegenX86_64 {
                 }
                 self.emit_mov_rax_imm(0);
             }
+            StdFn::EmptyBuf => {
+                while self.rodata.len()&7!=0 {self.rodata.push(0);}
+                let off=self.rodata.len();self.rodata.extend_from_slice(&[0;8]);self.emit_lea_rax_rodata(off);
+            }
+            StdFn::TryResizeBuf => {
+                self.emit(&[0x57,0x56,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53]);
+                for (index,arg) in args.iter().enumerate(){self.emit_expr(arg,func,name_to_idx);self.code.push(0x50);if index==2{self.code.push(0x52);}}
+                self.emit(&[0x59,0x5a,0x5e,0x5f]);
+                self.emit_call_rt("__rt_owned_try_resize");
+                self.emit(&[0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,0x5e,0x5f]);
+            }
             StdFn::AllocBuf => {
-                // Bump-allocate `(len + 1) * 8` bytes in BSS arena; store `len` at `[ptr + 0]`, return `ptr`!
                 self.emit_expr(&args[0], func, name_to_idx);
-                self.emit_lea_r10_bss(0); // r10 = BSS base
-                // rcx = current offset [r10 + 0x100]
-                self.emit(&[0x49, 0x8B, 0x8A, 0x00, 0x01, 0x00, 0x00]);
-                // rdx = ptr = r10 + rcx
-                self.emit(&[0x49, 0x8D, 0x14, 0x0A]);
-                // store len (rax) at [rdx]
-                self.emit(&[0x48, 0x89, 0x02]);
-                // advance offset by (rax + 1) * 8
-                self.emit(&[0x48, 0x8D, 0x4C, 0xC1, 0x08]); // lea rcx, [rcx + rax*8 + 8]
-                self.emit(&[0x49, 0x89, 0x8A, 0x00, 0x01, 0x00, 0x00]);
-                self.emit(&[0x48, 0x89, 0xD0]); // mov rax, rdx (handle!)
+                self.emit_checked_buffer_alloc(false);
+            }
+            StdFn::FreeBuf if matches!(self.target,TargetOs::LinuxX86_64|TargetOs::WindowsX86_64)=>{
+                self.emit_expr(&args[0],func,name_to_idx);
+                self.emit_owned_mapping_call("__rt_owned_free");
             }
             StdFn::FreeBuf | StdFn::DmaFree => {
                 // Zero-out length header on free (defense-in-depth alongside compile-time linear check!)
@@ -6496,17 +6720,8 @@ impl CodegenX86_64 {
                 });
             }
             StdFn::DmaAlloc => {
-                // 64-byte cacheline-aligned DMA buffer allocation in BSS arena!
                 self.emit_expr(&args[0], func, name_to_idx);
-                self.emit_lea_r10_bss(0); // r10 = BSS base
-                self.emit(&[0x49, 0x8B, 0x8A, 0x00, 0x01, 0x00, 0x00]); // rcx = [r10 + 0x100]
-                self.emit(&[0x48, 0x83, 0xC1, 0x3F]); // add rcx, 63
-                self.emit(&[0x48, 0x83, 0xE1, 0xC0]); // and rcx, -64 (64B cacheline align!)
-                self.emit(&[0x49, 0x8D, 0x14, 0x0A]); // lea rdx, [r10 + rcx]
-                self.emit(&[0x48, 0x89, 0x02]); // mov [rdx], rax (len header)
-                self.emit(&[0x48, 0x8D, 0x4C, 0xC1, 0x08]); // lea rcx, [rcx + rax*8 + 8]
-                self.emit(&[0x49, 0x89, 0x8A, 0x00, 0x01, 0x00, 0x00]); // [r10 + 0x100] = rcx
-                self.emit(&[0x48, 0x89, 0xD0]); // mov rax, rdx
+                self.emit_checked_buffer_alloc(true);
             }
             StdFn::DmaWrite => {
                 // `dma_write(buf, idx, val)` — uses scratch `r10`/`rcx` (never clobbers `rsi`!)
@@ -6853,6 +7068,30 @@ impl CodegenX86_64 {
                 let p_done = self.code.len();
                 self.code[p_head + 4] = (p_done - (p_head + 5)) as u8;
             }
+            StdFn::HostCreateNew|StdFn::HostRenameNew|StdFn::HostClockRead|StdFn::HostEnvCount|StdFn::HostEnvAt|StdFn::HostArgCount|StdFn::HostArgAt|StdFn::HostOpen|StdFn::HostReadByte|StdFn::HostWriteByte|StdFn::HostClose|StdFn::HostRead|StdFn::HostWrite|StdFn::HostRun|StdFn::HostChmod|StdFn::HostMkdir|StdFn::HostRemove|StdFn::HostRename|StdFn::HostOpenDir|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostFstat|StdFn::HostSeek|StdFn::HostTruncate=>{
+                // Preserve Golda callee-live and expression scratch registers.
+                // Evaluate operands left-to-right before populating syscall ABI.
+                self.emit(&[0x57,0x56,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53]);
+                for (index,arg) in args.iter().enumerate() {
+                    self.emit_expr(arg,func,name_to_idx);self.code.push(0x50);
+                    if (matches!(sfn,StdFn::HostCreateNew|StdFn::HostRenameNew|StdFn::HostLstat|StdFn::HostOpen|StdFn::HostChmod|StdFn::HostMkdir|StdFn::HostRemove|StdFn::HostOpenDir|StdFn::HostRename|StdFn::HostRun) && index==0)||(matches!(sfn,StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostRenameNew|StdFn::HostRename|StdFn::HostRun)&&index==1) {self.code.push(0x52);}
+                }
+                match sfn {
+                    StdFn::HostEnvCount|StdFn::HostArgCount=>{if self.target==TargetOs::LinuxX86_64 {self.emit_lea_r10_bss(0x120);self.emit(&[0x49,0x8b,0x3a]);}},
+                    StdFn::HostEnvAt|StdFn::HostArgAt=>{self.code.push(0x5f);if self.target==TargetOs::LinuxX86_64 {self.emit_lea_r10_bss(0x120);self.emit(&[0x49,0x8b,0x32]);}},
+                    StdFn::HostRead|StdFn::HostWrite=>self.emit(&[0x41,0x58,0x59,0x5a,0x5e,0x5f]),
+                    StdFn::HostRun=>self.emit(&[0x41,0x5a,0x41,0x59,0x41,0x58,0x59,0x5a,0x5e,0x5f]),
+                    StdFn::HostCreateNew|StdFn::HostOpenDir=>self.emit(&[0x5e,0x5f]),
+                    StdFn::HostLstat=>self.emit(&[0x59,0x5a,0x5e,0x5f]),
+                    StdFn::HostClockRead|StdFn::HostSeek|StdFn::HostFstat|StdFn::HostReadDir=>self.emit(&[0x5a,0x5e,0x5f]),
+                    StdFn::HostRenameNew|StdFn::HostRename=>self.emit(&[0x59,0x5a,0x5e,0x5f]),
+                    StdFn::HostOpen|StdFn::HostChmod|StdFn::HostMkdir|StdFn::HostRemove=>self.emit(&[0x5a,0x5e,0x5f]),
+                    StdFn::HostTruncate|StdFn::HostWriteByte=>self.emit(&[0x5e,0x5f]),
+                    _=>self.code.push(0x5f),
+                }
+                self.emit_call_rt(crate::host_runtime_x86::name(sfn).unwrap());
+                self.emit(&[0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,0x5e,0x5f]);
+            }
             StdFn::WriteFile => {
                 // `std.fs.write_file(path_str, content_str) -> int (bytes written)`
                 if self.target == TargetOs::LinuxX86_64 {
@@ -6895,36 +7134,15 @@ impl CodegenX86_64 {
                 self.emit(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]); // movq rax, xmm0
             }
             StdFn::RsqrtFast => {
-                // Hardware `rsqrtss` seed + 2x Newton–Raphson `y = y * (1.5 - 0.5 * x * y * y)` (<= 2 ULP)!
-                while self.rodata.len() & 7 != 0 {
-                    self.rodata.push(0);
-                }
-                let half_off = self.rodata.len();
-                self.rodata.extend_from_slice(&0.5f64.to_bits().to_le_bytes());
-                let three_half_off = self.rodata.len();
-                self.rodata.extend_from_slice(&1.5f64.to_bits().to_le_bytes());
-
-                self.emit_expr(&args[0], func, name_to_idx);
-                self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax (x)
-                self.emit(&[0xF2, 0x0F, 0x5A, 0xC8]); // cvtsd2ss xmm1, xmm0
-                self.emit(&[0xF3, 0x0F, 0x52, 0xC9]); // rsqrtss xmm1, xmm1
-                self.emit(&[0xF3, 0x0F, 0x5A, 0xC9]); // cvtss2sd xmm1, xmm1 (y0)
-                // xmm2 = 0.5 * x
-                self.emit_lea_rax_rodata(half_off);
-                self.emit(&[0xF2, 0x0F, 0x10, 0x10]); // movsd xmm2, [rax] (0.5)
-                self.emit(&[0xF2, 0x0F, 0x59, 0xD0]); // mulsd xmm2, xmm0 (0.5 * x)
-                self.emit_lea_rax_rodata(three_half_off);
-                self.emit(&[0xF2, 0x0F, 0x10, 0x18]); // movsd xmm3, [rax] (1.5)
-                for _ in 0..2 {
-                    // xmm4 = xmm1 * xmm1 * xmm2; xmm5 = xmm3 - xmm4; xmm1 = xmm1 * xmm5
-                    self.emit(&[0xF2, 0x0F, 0x10, 0xE1]); // movsd xmm4, xmm1
-                    self.emit(&[0xF2, 0x0F, 0x59, 0xE1]); // mulsd xmm4, xmm1
-                    self.emit(&[0xF2, 0x0F, 0x59, 0xE2]); // mulsd xmm4, xmm2
-                    self.emit(&[0xF2, 0x0F, 0x10, 0xEB]); // movsd xmm5, xmm3
-                    self.emit(&[0xF2, 0x0F, 0x5C, 0xEC]); // subsd xmm5, xmm4
-                    self.emit(&[0xF2, 0x0F, 0x59, 0xCD]); // mulsd xmm1, xmm5
-                }
-                self.emit(&[0x66, 0x48, 0x0F, 0x7E, 0xC8]); // movq rax, xmm1
+                // Defined over the full binary64 domain as RN(1 / RN(sqrt(x))).
+                // A binary32 rsqrt seed is invalid for tiny/huge f64 operands,
+                // and two Newton steps do not establish the advertised bound.
+                self.emit_expr(&args[0],func,name_to_idx);
+                self.emit_movq_xmm_from_rax(0);
+                self.emit(&[0xF2,0x0F,0x51,0xC0]); // sqrtsd xmm0, xmm0
+                self.emit_mov_rax_imm(1.0f64.to_bits() as i64);self.emit_movq_xmm_from_rax(1);
+                self.emit(&[0xF2,0x0F,0x5E,0xC8]); // divsd xmm1, xmm0
+                self.emit_movq_rax_from_xmm(1);
             }
             StdFn::FloatToBits | StdFn::BitsToFloat => {
                 // Zero-cost bitcast (0 extra instructions — `float` is IEEE-754 bits in `rax`!)
@@ -6939,6 +7157,18 @@ impl CodegenX86_64 {
                 self.emit_expr(&args[0], func, name_to_idx);
                 self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
                 self.emit(&[0xF2, 0x48, 0x0F, 0x2C, 0xC0]); // cvttsd2si rax, xmm0
+                // CVTT's indefinite MIN sentinel is not the language's
+                // saturating conversion: NaN -> 0, positive overflow -> MAX.
+                self.emit(&[0x48,0x89,0xC1,0x48,0xF7,0xD9,0x0F,0x81]); // neg rcx; jno done
+                let normal=self.code.len();self.emit(&[0,0,0,0]);
+                self.emit(&[0x66,0x0F,0x2E,0xC0,0x0F,0x8A]); // unordered input
+                let nan=self.code.len();self.emit(&[0,0,0,0]);
+                self.emit_movq_rax_from_xmm(0);self.emit(&[0x48,0x85,0xC0,0x0F,0x88]);
+                let negative=self.code.len();self.emit(&[0,0,0,0]);
+                self.emit_mov_rax_imm(i64::MAX);let positive_done=self.emit_jmp_placeholder();
+                self.patch_rel32(negative,self.code.len());self.emit_mov_rax_imm(i64::MIN);let negative_done=self.emit_jmp_placeholder();
+                self.patch_rel32(nan,self.code.len());self.emit(&[0x31,0xC0]);
+                let done=self.code.len();for patch in [normal,positive_done,negative_done]{self.patch_rel32(patch,done);}
             }
             StdFn::SwissMatchMask => {
                 // Pillar #17: Hardware SSE2 `pcmpeqb` + `pmovmskb` 8-way SwissTable H2 control-byte probe!
@@ -7011,10 +7241,9 @@ impl CodegenX86_64 {
                 self.emit_mov_rax_imm(-1);
             }
             StdFn::Utf8IsValid => {
-                // Pillar #18: Fast SSE2 `pmovmskb` 16-byte ASCII fast-path + UTF-8 check!
-                // Since Golda `str` values are validated UTF-8 slices at construction/rodata, verify ASCII fast-path + return 1!
-                self.emit_expr(&args[0], func, name_to_idx); // rax = ptr, rdx = len
-                self.emit(&[0xB8, 1, 0, 0, 0]);
+                // Source calls lower to runtime/host/utf8.gld. Raw intrinsic SIR
+                // must fail the target gate, never report unconditional success.
+                self.emit(&[0x0f,0x0b]);
             }
             StdFn::Fabs => {
                 self.emit_expr(&args[0], func, name_to_idx);
@@ -7029,43 +7258,23 @@ impl CodegenX86_64 {
                 self.emit(&[0x48, 0xC1, 0xE8, 0x3F, 0x48, 0xC1, 0xE0, 0x3F, 0x48, 0x09, 0xC8]);
             }
             StdFn::Fmin | StdFn::Fmax => {
-                self.emit_expr(&args[0], func, name_to_idx);
-                self.code.push(0x50);
-                self.emit_expr(&args[1], func, name_to_idx);
-                self.code.push(0x59); // rcx = a, rax = b
-                self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC1]); // movq xmm0, rcx
-                self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC8]); // movq xmm1, rax
-                let op = if matches!(sfn, StdFn::Fmin) { 0x5D } else { 0x5F };
-                self.emit(&[0xF2, 0x0F, op, 0xC1]); // minsd/maxsd xmm0, xmm1
-                self.emit(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]); // movq rax, xmm0
+                self.emit_expr(&args[0],func,name_to_idx);self.code.push(0x50);
+                self.emit_expr(&args[1],func,name_to_idx);self.code.push(0x59); // rcx=a, rax=b
+                self.emit_movq_xmm_from_rax(1);self.emit(&[0x66,0x48,0x0F,0x6E,0xC1]); // xmm0=a
+                self.emit(&[0x66,0x0F,0x2E,0xC0,0x0F,0x8A]);let a_nan=self.code.len();self.emit(&[0,0,0,0]);
+                self.emit(&[0x66,0x0F,0x2E,0xC9,0x0F,0x8A]);let b_nan=self.code.len();self.emit(&[0,0,0,0]);
+                self.emit(&[0x66,0x0F,0x2E,0xC1,0x0F,0x85]);let unequal=self.code.len();self.emit(&[0,0,0,0]);
+                self.emit(if sfn==StdFn::Fmin{&[0x48,0x09,0xC8]}else{&[0x48,0x21,0xC8]}); // signed-zero tie
+                let equal_done=self.emit_jmp_placeholder();
+                self.patch_rel32(unequal,self.code.len());self.emit(&[0xF2,0x0F,if sfn==StdFn::Fmin{0x5D}else{0x5F},0xC1]);self.emit_movq_rax_from_xmm(0);let numeric_done=self.emit_jmp_placeholder();
+                self.patch_rel32(a_nan,self.code.len());self.emit(&[0x66,0x0F,0x2E,0xC9,0x0F,0x8B]);let b_numeric=self.code.len();self.emit(&[0,0,0,0]);
+                self.emit(&[0x48,0x89,0xC8,0x48,0x0F,0xBA,0xE8,0x33]); // both NaN: quiet first payload
+                let both_done=self.emit_jmp_placeholder();
+                self.patch_rel32(b_nan,self.code.len());self.emit(&[0x48,0x89,0xC8]);
+                let done=self.code.len();for patch in [equal_done,numeric_done,b_numeric,both_done]{self.patch_rel32(patch,done);}
             }
             StdFn::Ffloor | StdFn::Fceil | StdFn::Ftrunc | StdFn::Fround => {
-                self.emit_expr(&args[0], func, name_to_idx);
-                self.emit(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]); // movq xmm0, rax
-                if self.cpu.sse4_2 {
-                    let imm = match sfn {
-                        StdFn::Ffloor => 0x09,
-                        StdFn::Fceil => 0x0A,
-                        StdFn::Ftrunc => 0x0B,
-                        _ => 0x08,
-                    };
-                    self.emit(&[0x66, 0x0F, 0x3A, 0x0B, 0xC0, imm]); // roundsd xmm0, xmm0, imm
-                } else if matches!(sfn, StdFn::Fround) {
-                    self.emit(&[0xF2, 0x48, 0x0F, 0x2D, 0xC8]); // cvtsd2si rcx, xmm0 (nearest-even)
-                    self.emit(&[0xF2, 0x48, 0x0F, 0x2A, 0xC1]); // cvtsi2sd xmm0, rcx
-                } else {
-                    self.emit(&[0xF2, 0x48, 0x0F, 0x2C, 0xC8]); // cvttsd2si rcx, xmm0 (trunc)
-                    self.emit(&[0xF2, 0x48, 0x0F, 0x2A, 0xC9]); // cvtsi2sd xmm1, rcx
-                    if matches!(sfn, StdFn::Ffloor) {
-                        self.emit(&[0x66, 0x0F, 0x2E, 0xC8, 0x76, 0x08]); // ucomisd xmm1, xmm0; jbe +8
-                        self.emit(&[0x48, 0xFF, 0xC9, 0xF2, 0x48, 0x0F, 0x2A, 0xC9]); // dec rcx; cvtsi2sd xmm1, rcx
-                    } else if matches!(sfn, StdFn::Fceil) {
-                        self.emit(&[0x66, 0x0F, 0x2E, 0xC1, 0x76, 0x08]); // ucomisd xmm0, xmm1; jbe +8
-                        self.emit(&[0x48, 0xFF, 0xC1, 0xF2, 0x48, 0x0F, 0x2A, 0xC9]); // inc rcx; cvtsi2sd xmm1, rcx
-                    }
-                    self.emit(&[0x66, 0x0F, 0x28, 0xC1]); // movapd xmm0, xmm1
-                }
-                self.emit(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]); // movq rax, xmm0
+                self.emit_expr(&args[0],func,name_to_idx);self.emit_float_round(sfn);
             }
             StdFn::SpinLoopHint => {
                 self.emit(&[0xF3, 0x90, 0x31, 0xC0]); // pause; xor eax, eax
@@ -7095,7 +7304,7 @@ impl CodegenX86_64 {
                 self.code.push(0x50);
                 self.emit_expr(&args[2], func, name_to_idx);
                 self.emit(&[0x59, 0x5E]); // rcx = idx, rsi = buf, rax = delta
-                self.emit(&[0x48, 0x3B, 0x0E, 0x73, 0x06]); // cmp rcx, [rsi]; jae skip
+                self.emit(&[0x48, 0x3B, 0x0E, 0x73, 0x07]); // skip the entire 7-byte locked instruction
                 self.emit(&[0xF0, 0x48, 0x0F, 0xC1, 0x44, 0xCE, 0x08]); // lock xadd [rsi + rcx*8 + 8], rax
             }
             StdFn::AtomicCas => {
@@ -7107,7 +7316,7 @@ impl CodegenX86_64 {
                 self.code.push(0x50);
                 self.emit_expr(&args[3], func, name_to_idx);
                 self.emit(&[0x48, 0x89, 0xC2, 0x58, 0x59, 0x5E]); // rdx=desired, rax=expected, rcx=idx, rsi=buf
-                self.emit(&[0x48, 0x3B, 0x0E, 0x73, 0x06]); // cmp rcx, [rsi]; jae skip
+                self.emit(&[0x48, 0x3B, 0x0E, 0x73, 0x07]); // skip the entire 7-byte locked instruction
                 self.emit(&[0xF0, 0x48, 0x0F, 0xB1, 0x54, 0xCE, 0x08]); // lock cmpxchg [rsi + rcx*8 + 8], rdx
             }
             StdFn::BufFill => {
@@ -7517,13 +7726,7 @@ impl CodegenX86_64 {
                 let done_pos = self.code.len();
                 self.code[p_ws_done] = (done_pos - (p_ws_done + 1)) as u8;
             }
-            _ => {
-                if let Some(first) = args.first() {
-                    self.emit_expr(first, func, name_to_idx);
-                } else {
-                    self.emit_mov_rax_imm(0);
-                }
-            }
+            _ => unreachable!("unsupported runtime intrinsic passed target capability gate"),
         }
     }
 

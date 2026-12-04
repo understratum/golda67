@@ -1,0 +1,85 @@
+// Linux/Windows x86-64, word-oriented storage. No GC and no hidden fallback allocator.
+// status must be an initialized, writable, non-aliasing int slice of len >= 1.
+// A too-short status is programmer error (checked trap 102), not allocation OOM.
+// Always consume the input and use ONLY the returned owner, even on failure.
+// status[0]: 0 success; -22 invalid size; -75 arithmetic overflow.
+// Linux returns mmap/munmap -errno; Windows normalizes VirtualAlloc refusal
+// to -12 and old-owner release refusal to -5 after successful rollback.
+// On error len and all old payload bytes are unchanged. On success copy the
+// common prefix and zero the fresh tail. Kernel OOM-kill is NOT recoverable.
+fn owned_try_alloc(words: int, status: &mut [int]) -> OwnedBuf {
+    let empty = empty_buf()
+    return try_resize_buf(empty, words, status)
+}
+fn owned_try_resize(buffer: OwnedBuf, words: int, status: &mut [int]) -> OwnedBuf {
+    return try_resize_buf(buffer, words, status)
+}
+
+test "fallible allocate grow shrink preserve data and zero tail" {
+    let mut status: [int; 2] = [99, 71]
+    let first = owned_try_alloc(black_box(3), &mut status)
+    assert(status[0] == 0 and status[1] == 71)
+    assert(buf_len(first) == 3)
+    buf_write(first, 0, 17)
+    buf_write(first, 2, -1)
+    let grown = owned_try_resize(first, black_box(8193), &mut status)
+    assert(status[0] == 0 and status[1] == 71)
+    assert(buf_len(grown) == 8193)
+    assert(buf_read(grown, 0, -2) == 17)
+    assert(buf_read(grown, 2, -2) == -1)
+    assert(buf_read(grown, 8192, -2) == 0)
+    let small = owned_try_resize(grown, black_box(1), &mut status)
+    assert(status[0] == 0)
+    assert(buf_len(small) == 1)
+    assert(buf_read(small, 0, -2) == 17)
+    free_buf(small)
+}
+
+test "failed resize preserves original owner contents and permits retry" {
+    let mut status: [int; 1] = [0]
+    let first = owned_try_alloc(black_box(3), &mut status)
+    assert(status[0] == 0)
+    buf_write(first, 2, 93)
+    let failed = owned_try_resize(first, black_box(576460752303423488), &mut status)
+    assert(status[0] == -12)
+    assert(buf_len(failed) == 3)
+    assert(buf_read(failed, 2, -1) == 93)
+    let retry = owned_try_resize(failed, black_box(4), &mut status)
+    assert(status[0] == 0)
+    assert(buf_read(retry, 2, -1) == 93)
+    assert(buf_read(retry, 3, -1) == 0)
+    free_buf(retry)
+}
+
+test "failed first allocation produces a valid freeable empty owner" {
+    let mut status: [int; 1] = [0]
+    let failed = owned_try_alloc(black_box(576460752303423488), &mut status)
+    assert(status[0] == -12 and buf_len(failed) == 0)
+    assert(buf_read(failed, 0, 19) == 19)
+    buf_write(failed, 0, 42)
+    free_buf(failed)
+}
+
+test "invalid size and overflow leave old storage intact" {
+    let mut status: [int; 1] = [0]
+    let first = owned_try_alloc(black_box(3), &mut status)
+    buf_write(first, 0, 97)
+    let zero = owned_try_resize(first, black_box(0), &mut status)
+    assert(status[0] == -22 and buf_len(zero) == 3)
+    let negative = owned_try_resize(zero, black_box(-1), &mut status)
+    assert(status[0] == -22 and buf_len(negative) == 3)
+    let huge = owned_try_resize(negative, black_box(9223372036854775807), &mut status)
+    assert(status[0] == -75 and buf_len(huge) == 3)
+    assert(buf_read(huge, 0, -1) == 97)
+    free_buf(huge)
+}
+
+test "empty owner needs no mapping and has checked zero bounds" {
+    let empty = empty_buf()
+    assert(buf_len(empty) == 0)
+    assert(buf_read(empty, 0, 71) == 71)
+    buf_fill(empty, 0, 2, 99)
+    atomic_store(empty, 0, 99)
+    assert(atomic_load(empty, 0) == 0)
+    free_buf(empty)
+}

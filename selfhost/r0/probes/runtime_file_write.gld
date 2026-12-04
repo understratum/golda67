@@ -1,0 +1,6 @@
+fn main() -> int {
+    write_file("r0-probe.txt", "hello")
+    assert(file_exists("r0-probe.txt"))
+    assert(file_size("r0-probe.txt") == 5)
+    return 0
+}

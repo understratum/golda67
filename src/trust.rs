@@ -125,7 +125,7 @@ fn eval_func(
             .locals
             .iter()
             .map(|l| {
-                if l.qword_count > 1 {
+                if l.qword_count > 1 || matches!(l.ty,crate::ast::Type::Struct(_)|crate::ast::Type::Array(..)) {
                     InterpVal::Array(vec![0; l.qword_count])
                 } else {
                     InterpVal::Scalar(0)
@@ -257,7 +257,7 @@ fn eval_stmts(
                         }
                         VecLoopKind::FmaF64 => {
                             let cv = f64::from_bits(dst_vals[i] as u64);
-                            (f64::from_bits(av as u64) * f64::from_bits(bv as u64) + cv).to_bits()
+                            f64::from_bits(av as u64).mul_add(f64::from_bits(bv as u64), cv).to_bits()
                                 as i64
                         }
                         VecLoopKind::ScaleBiasI64 { mul_k, add_b, .. } => {
@@ -670,7 +670,7 @@ fn eval_expr(
             for a in args {
                 let v = eval_expr(a, slots, func_map, strings, stdout, steps);
                 if let SirExpr::StdCall {
-                    func: StdFn::SliceFromArray,
+                    func: StdFn::SliceFromArray | StdFn::SretBorrow,
                     args: sargs,
                 } = a
                 {
@@ -695,7 +695,7 @@ fn eval_expr(
             ret
         }
         SirExpr::StdCall { func, args } => {
-            if matches!(func, StdFn::SliceFromArray) {
+            if matches!(func, StdFn::SliceFromArray | StdFn::SretBorrow) {
                 if let Some(SirExpr::ArrayLit { elems, .. }) = args.first() {
                     let mut vals = Vec::with_capacity(elems.len());
                     for el in elems {
@@ -746,6 +746,9 @@ fn eval_expr(
                 av.push(eval_expr(a, slots, func_map, strings, stdout, steps));
             }
             match func {
+                StdFn::SretStore {field}=>{
+                    if av[0]>=SLICE_HANDLE_BASE{set_interp_slice_heap((av[0]-SLICE_HANDLE_BASE) as usize,*field as i64,av[1]);}return 0;
+                },
                 StdFn::SliceLen => {
                     if av[0] >= SLICE_HANDLE_BASE {
                         return len_interp_slice_heap((av[0] - SLICE_HANDLE_BASE) as usize) as i64;
@@ -842,10 +845,7 @@ fn eval_expr(
                 }
                 StdFn::RsqrtFast => {
                     let x = f64::from_bits(av.first().copied().unwrap_or(0) as u64);
-                    let est = (1.0f32 / (x as f32).sqrt()) as f64;
-                    let y1 = est * (1.5 - 0.5 * x * est * est);
-                    let y2 = y1 * (1.5 - 0.5 * x * y1 * y1);
-                    y2.to_bits() as i64
+                    (1.0/x.sqrt()).to_bits() as i64
                 }
                 StdFn::FloatToBits | StdFn::BitsToFloat => av.first().copied().unwrap_or(0),
                 StdFn::IntToFloat => (av.first().copied().unwrap_or(0) as f64).to_bits() as i64,
@@ -879,21 +879,14 @@ fn eval_expr(
                 }
                 StdFn::Fabs | StdFn::Ffloor | StdFn::Fceil | StdFn::Ftrunc | StdFn::Fround => {
                     let x = f64::from_bits(av.first().copied().unwrap_or(0) as u64);
-                    let out = match func {
-                        StdFn::Fabs => x.abs(),
-                        StdFn::Ffloor => x.floor(),
-                        StdFn::Fceil => x.ceil(),
-                        StdFn::Ftrunc => x.trunc(),
-                        _ => x.round_ties_even(),
-                    };
-                    out.to_bits() as i64
+                    (if *func==StdFn::Fabs{x.to_bits()&0x7fff_ffff_ffff_ffff}else{crate::fp_policy::round(x.to_bits(),*func)}) as i64
                 }
                 StdFn::Fmin | StdFn::Fmax | StdFn::Copysign => {
                     let a = f64::from_bits(av.first().copied().unwrap_or(0) as u64);
                     let b = f64::from_bits(av.get(1).copied().unwrap_or(0) as u64);
                     let out = match func {
-                        StdFn::Fmin => a.min(b),
-                        StdFn::Fmax => a.max(b),
+                        StdFn::Fmin => f64::from_bits(crate::fp_policy::minmax(a.to_bits(),b.to_bits(),true)),
+                        StdFn::Fmax => f64::from_bits(crate::fp_policy::minmax(a.to_bits(),b.to_bits(),false)),
                         _ => a.copysign(b),
                     };
                     out.to_bits() as i64

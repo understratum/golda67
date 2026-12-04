@@ -1939,7 +1939,7 @@ fn test_v05_native_atomics_erms_mem_and_cross_targets() {
 }
 
 #[test]
-fn test_v05_mega_showcase_o0_to_o3_native_parity() {
+fn test_v05_showcase_rejects_unimplemented_low_tiers_and_checks_native_parity() {
     let showcase_path = Path::new("examples/11_v05_mega_std_and_comptime.gld");
     let mut baseline_stdout: Option<String> = None;
 
@@ -1947,6 +1947,7 @@ fn test_v05_mega_showcase_o0_to_o3_native_parity() {
         (golda::ast::OptTier::O0, CpuFeatures::baseline()),
         (golda::ast::OptTier::O1, CpuFeatures::baseline()),
         (golda::ast::OptTier::O2, CpuFeatures::baseline()),
+        (golda::ast::OptTier::O3, CpuFeatures::baseline()),
         (golda::ast::OptTier::O3, CpuFeatures::native()),
     ]
     .into_iter()
@@ -1956,15 +1957,26 @@ fn test_v05_mega_showcase_o0_to_o3_native_parity() {
             "/tmp/golda_v05_showcase_{}_{idx}",
             std::process::id()
         );
-        let _art = golda::compile_file_to_path_with_options(
+        let result = golda::compile_file_to_path_with_options(
             showcase_path,
             Path::new(&bin_path),
             TargetOs::LinuxX86_64,
             cpu,
             tier,
             None,
-        )
-        .unwrap_or_else(|e| panic!("v0.5 showcase failed at {tier:?}: {e}"));
+        );
+        // O0/O1 retain injected std.math helpers containing runtime Binom.
+        // The old backend silently returned its first argument. Do not count
+        // executing that incorrect binary as native parity evidence.
+        if matches!(tier,golda::ast::OptTier::O0|golda::ast::OptTier::O1) {
+            match result {
+                Err(e)=>assert!(e.contains("E0902") && e.contains("runtime intrinsic Binom"),"unexpected rejection at {tier:?}: {e}"),
+                Ok(_)=>panic!("Binom needs a runtime implementation before this gate can be reopened"),
+            }
+            assert!(!Path::new(&bin_path).exists());
+            continue;
+        }
+        let _art=result.unwrap_or_else(|e|panic!("v0.5 showcase failed at {tier:?}: {e}"));
         let out = exec_bin_retry_etxtbsy(&bin_path);
         let _ = std::fs::remove_file(&bin_path);
         assert_eq!(
@@ -1974,9 +1986,9 @@ fn test_v05_mega_showcase_o0_to_o3_native_parity() {
         );
         let stdout_s = String::from_utf8_lossy(&out.stdout).to_string();
         assert!(stdout_s.contains("ALL v0.5.0 std namespaces"));
-        if idx < 3 {
+        if (2..4).contains(&idx) {
             if let Some(ref base) = baseline_stdout {
-                assert_eq!(&stdout_s, base, "O0/O1/O2 stdout mismatch at {tier:?}");
+                assert_eq!(&stdout_s, base, "O2/O3 stdout mismatch at {tier:?}");
             } else {
                 baseline_stdout = Some(stdout_s);
             }

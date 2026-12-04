@@ -51,6 +51,14 @@ pub fn golda_ll1_productions() -> Vec<Production> {
         rule("TopList", vec![]),
 
         // TopItem (pairwise disjoint FIRST sets; non-block items end with lexical StmtEnd `;`/newline!)
+        rule("TopItem", vec![T("dependent"),T("Ident"),T(":"),N("DepTerm"),T("="),N("DepTerm"),T("StmtEnd")]),
+        rule("DepTerm",vec![T("Ident"),N("DepSuffix")]),
+        rule("DepTerm",vec![T("IntLit")]),
+        rule("DepSuffix",vec![T("["),T("Ident"),T(":"),N("DepTerm"),T("]"),N("DepTerm")]),
+        rule("DepSuffix",vec![T("("),N("DepTerm"),N("DepArgsTail"),T(")")]),
+        rule("DepSuffix",vec![]),
+        rule("DepArgsTail",vec![T(","),N("DepTerm"),N("DepArgsTail")]),
+        rule("DepArgsTail",vec![]),
         rule("TopItem", vec![T("import"), N("ModulePath"), T("StmtEnd")]),
         rule("TopItem", vec![T("struct"), T("Ident"), N("TypeParamsOpt"), T("{"), N("FieldDeclList"), T("}")]),
         rule("TopItem", vec![T("enum"), T("Ident"), N("TypeParamsOpt"), T("{"), N("VariantList"), T("}")]),
@@ -210,6 +218,10 @@ pub fn golda_ll1_productions() -> Vec<Production> {
         rule("TypeArg", vec![T("IntLit")]),
         rule("TypeArg", vec![T("-"), T("IntLit")]),
 
+        rule("SliceTypeRest",vec![T("int"),N("IntRefineOpt")]),
+        rule("SliceTypeRest",vec![T("float")]),
+        rule("SliceTypeRest",vec![T("bool")]),
+        rule("SliceTypeRest",vec![T("Ident"),N("TypeQualTail"),N("TypeArgsOpt")]),
         rule("SliceTypeRest", vec![T("mut"), T("["), N("Type"), T("]")]),
         rule("SliceTypeRest", vec![T("["), N("Type"), T("]")]),
 
@@ -345,6 +357,7 @@ pub fn golda_ll1_productions() -> Vec<Production> {
         rule("MulOp", vec![T("/?")]),
         rule("MulOp", vec![T("%")]),
 
+        rule("UnaryExpr", vec![T("*"), N("UnaryExpr")]),
         rule("UnaryExpr", vec![T("-"), N("UnaryExpr")]),
         rule("UnaryExpr", vec![T("~"), N("UnaryExpr")]),
         rule("UnaryExpr", vec![T("not"), N("UnaryExpr")]),

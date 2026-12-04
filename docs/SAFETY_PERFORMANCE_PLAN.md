@@ -1,5 +1,14 @@
 # Golda: безопасный быстрый verifier и независимый oracle
 
+> **Изменение стратегии self-hosting, 2026-11-28:** пользователь выбрал полный
+> rewrite на Golda с удалением Rust из конечной реализации, tests/oracles и
+> build/release pipeline. См. [GOLDA_FULL_REWRITE_PLAN.md](GOLDA_FULL_REWRITE_PLAN.md).
+> Упоминания ниже о постоянном сохранении Rust oracle/только component migration
+> относятся к прежней стратегии. Safety invariants, mandatory checks и правило
+> «inconclusive не proof» остаются обязательными; сама безопасность не объявляется
+> завершённой сменой языка реализации.
+
+
 **Статус: проект архитектуры и план работ, не реализованная гарантия.**
 
 Дата: 2026-11-28. Базовое состояние реализации: [SAFETY.md](SAFETY.md).
@@ -7,6 +16,8 @@
 Self-hosting пока не начинается. Приоритет: корректность → измеримость → скорость.
 Фактический прогресс и незакрытые gates:
 [SAFETY_IMPLEMENTATION_STATUS.md](SAFETY_IMPLEMENTATION_STATUS.md).
+Реализованный инкремент P4 и незакрытые типовые/ABI/region границы:
+[P4_VERIFICATION_STATUS.md](P4_VERIFICATION_STATUS.md).
 
 ## 0. Что именно означает «практически бесплатно»
 

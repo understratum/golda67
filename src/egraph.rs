@@ -570,17 +570,18 @@ impl EGraph {
                                 _ => {}
                             }
                         }
-                        // Hardware FMA Contraction (`a * b + c -> vfmadd213sd`) when `cpu.fma` or `fast_math`!
-                        ENode::FloatBin(BinOp::Add, lhs, rhs, fm) if cpu.fma || fm => {
+                        // Contraction requires source permission AND an exact hardware lowering.
+                        // Merely enabling an ISA extension must not change strict FP rounding.
+                        ENode::FloatBin(BinOp::Add, lhs, rhs, true) if cpu.fma => {
                             let rl = self.find(lhs);
                             let rr = self.find(rhs);
                             for ln in &self.classes[rl].nodes {
-                                if let ENode::FloatBin(BinOp::Mul, a, b, _) = *ln {
+                                if let ENode::FloatBin(BinOp::Mul, a, b, true) = *ln {
                                     pending.push((cid, ENode::Fma(self.find(a), self.find(b), rr)));
                                 }
                             }
                             for rn in &self.classes[rr].nodes {
-                                if let ENode::FloatBin(BinOp::Mul, a, b, _) = *rn {
+                                if let ENode::FloatBin(BinOp::Mul, a, b, true) = *rn {
                                     pending.push((cid, ENode::Fma(self.find(a), self.find(b), rl)));
                                 }
                             }

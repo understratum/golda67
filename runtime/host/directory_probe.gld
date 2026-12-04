@@ -1,0 +1,43 @@
+import "linux_directory.gld"
+import "linux_bulk_io.gld"
+// Usage: directory_probe path. Output: NUL-separated byte names, including dot
+// entries, in OS iteration order (not sorted). Nothing is deleted or recursed.
+fn main() -> int {
+    if host_arg_count() != 2 { return 64 }
+    let opened = host_directory_open(host_arg_at(1))
+    if opened.is_err() { return 1 }
+    let fd = opened.unwrap_or(-1)
+    let mut bytes: [u8; 4096] = [u8(0); 4096]
+    let data: &mut [u8] = &mut bytes
+    let mut running = true
+    let mut failure = 0
+    while running {
+        let read = host_directory_read(fd, data)
+        if read.is_err() { failure = 1
+            running = false
+        } else {
+            let used = read.unwrap_or(0)
+            if used == 0 { running = false }
+            let mut offset = 0
+            while offset < used {
+                let parsed = host_directory_record(data, offset, used)
+                if parsed.is_err() {
+                    failure = 1
+                    break
+                } else {
+                    let entry = parsed.unwrap_or(HostDirRecord::{ next: 0, name_start: 0, name_end: 0, kind: u8(0) })
+                    let written = host_write_all(1, data, entry.name_start, entry.name_end - entry.name_start)
+                    if written.is_err() { failure = 1
+                        break }
+                    if host_write_byte(1, 0) < 0 { failure = 1
+                        break }
+                    offset = entry.next
+                }
+            }
+            if failure != 0 { running = false }
+        }
+    }
+    let closed = host_close(fd)
+    if closed < 0 { return 1 }
+    return failure
+}

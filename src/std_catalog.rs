@@ -3027,7 +3027,7 @@ pub const ALL_STD_NAMESPACES: &[(&str, &str)] = &[
     ("simd", "Hardware SIMD lane discovery, SwissTable mask & 8x8 SWAR vector ops"),
     ("sort", "Heapsort, Insertion sort, Eytzinger search & lower/upper bound"),
     ("spirv", "Khronos SPIR-V shader IR magic & instruction word codecs"),
-    ("start", "MXCSR FTZ/DAZ initialization & ABI stack invariants"),
+    ("start", "MXCSR RN-even/gradual-underflow initialization & ABI stack invariants"),
     ("static_string_map", "Compile-time & hash-indexed StaticStringMap"),
     ("tar", "POSIX USTAR 512-byte archive sizing & octal field parser"),
     ("testing", "Exact, range, slice & approximate floating-point test assertions"),

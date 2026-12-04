@@ -10,6 +10,7 @@ pub mod comptime_mega;
 pub mod cost_model;
 pub mod cpu;
 pub mod diag;
+pub mod dependent;
 pub mod egraph;
 pub mod elf64;
 pub mod frontend;
@@ -26,19 +27,47 @@ pub mod regalloc;
 pub mod scev;
 pub mod span;
 pub mod sir_verify;
+mod sir_layout;
+mod sir_init;
+mod sir_lifetime;
+mod sir_descriptors;
+mod sir_byte_masks;
+mod sir_memory_contracts;
+mod sir_loan_memory;
+mod sir_physical_abi;
+mod fp_policy;
+mod soft_fma_x86;
+mod host_runtime_x86;
+mod windows_memory_x86;
+mod windows_file_x86;
+mod windows_context_x86;
+mod windows_metadata_x86;
+mod windows_path_x86;
+mod windows_directory_x86;
+mod windows_process_x86;
+mod sir_types;
+mod sir_simd;
+mod sir_effects;
+mod sir_param_contracts;
+mod sir_regions;
+mod sir_ranges;
 pub mod verified;
 pub mod checked_arena;
 pub mod reference_eval;
+pub mod oracle_vm;
+pub mod oracle_capsule;
 pub mod sroa_escape;
 pub mod ssa_opt;
 pub mod std_catalog;
 pub mod stdlib;
+pub mod intrinsic_contracts;
 pub mod stoke;
 pub mod supercompile;
 pub mod superopt;
 pub mod tiers;
 pub mod traits;
 pub mod trust;
+pub mod memory_oracle;
 pub mod vectorizer;
 pub mod whole_prog;
 
@@ -102,7 +131,8 @@ pub fn compile_source_with_symbols(
     let mut program =
         SinglePassCompiler::with_cpu_and_tier(src, target, cpu.clone(), tier).compile_unoptimized()?;
     let _ = tiers::optimize_program_with_tier(&mut program, tier, &cpu, pgo_weights)?;
-    let verified=verified::VerifiedProgram::new(&program)?.for_target(target)?;
+    let revision=verified::VerifiedRevision::new(program)?;
+    let verified=revision.borrowed().for_target(target)?;
 
     let bytes = match target {
         TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64 => {
@@ -111,6 +141,7 @@ pub fn compile_source_with_symbols(
         TargetOs::LinuxAarch64 => codegen_aarch64::emit_verified(&verified)?,
         TargetOs::LinuxRiscv64 => codegen_riscv64::emit_verified(&verified)?,
     };
+    let program=revision.into_program();
     let compile_duration = t0.elapsed();
     Ok(BuildArtifact {
         bytes,
@@ -137,7 +168,7 @@ pub fn disassemble_source(
     sir_verify::verify_program(&program)?;
     let _ = tiers::optimize_program_with_tier(&mut program, tier, &cpu, None)?;
     sir_verify::verify_program(&program)?;
-    Ok(CodegenX86_64::disassemble_program(&program, &cpu, filter_fn))
+    CodegenX86_64::try_disassemble_program(&program, &cpu, filter_fn)
 }
 
 /// Compiles source to `CompiledProgram` SIR at a specific `OptTier` (used by `inspect`, `trust`, and fuzzing).

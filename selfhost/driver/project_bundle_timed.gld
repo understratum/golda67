@@ -1,0 +1,38 @@
+import "project_heap.gld"
+import "project_diagnostic.gld"
+import "../../runtime/host/linux_clock.gld"
+// Source output on stdout, checked CLOCK_MONOTONIC elapsed ns on stderr.
+// Timing covers graph retries and emission, not bootstrap build or compilation.
+fn main() -> int {
+    if host_arg_count() != 2 { return 64 }
+    let mut start = 0
+    match host_clock_now(HostClock::Monotonic) {
+        Err(error) => { eprintln("project clock failed")
+            project_error_number(error)
+            return 1 },
+        Ok(now) => { start = now },
+    }
+    let initial: [int; 4] = [64, 65536, 262144, 4096]
+    let limits: [int; 4] = [4096, 1048576, 16777216, 65536]
+    match project_bundle_heap(host_arg_at(1), 1, &initial, &limits) {
+        Err(error) => { eprintln("project bundle failed")
+            project_error_number(error)
+            return 1 },
+        Ok(written) => {},
+    }
+    let mut end = 0
+    match host_clock_now(HostClock::Monotonic) {
+        Err(error) => { eprintln("project clock failed")
+            project_error_number(error)
+            return 1 },
+        Ok(now) => { end = now },
+    }
+    match host_clock_elapsed(start, end) {
+        Err(error) => { eprintln("project clock failed")
+            project_error_number(error)
+            return 1 },
+        Ok(elapsed) => { eprintln("project elapsed ns")
+            project_error_number(elapsed)
+            return 0 },
+    }
+}

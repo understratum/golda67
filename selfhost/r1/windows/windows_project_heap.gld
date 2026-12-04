@@ -1,0 +1,138 @@
+import "windows_project_source_map.gld"
+import "../../../runtime/host/try_owned_buffer.gld"
+
+// Keep the completed order length in its view, not a scalar observer carrying
+// conservative may-origin facts into an impure Result-returning call.
+fn project_heap_emit(fd: int, paths: &[u8], sources: &[u8], nodes: &[int], order: &[int]) -> int {
+    match project_emit_mapped(fd, paths, sources, nodes.slice(0, len(order) * 8), order) {
+        Err(error) => { return 0 - error },
+        Ok(written) => { return 0 },
+    }
+}
+
+// Scalar status: negative graph errno, positive emission errno, zero success.
+// Emission errors never retry, even when they resemble capacity failures.
+fn project_heap_attempt(entry: str, fd: int, node_capacity: int, path_capacity: int, source_capacity: int, scratch_capacity: int) -> int {
+    if node_capacity < 1 or node_capacity > 4096 { return -22 }
+    if path_capacity < 1 or path_capacity > 1048576 { return -22 }
+    if source_capacity < 1 or source_capacity > 16777216 { return -22 }
+    if scratch_capacity < 1 or scratch_capacity > 65536 { return -22 }
+    // buf_slice reserves one word per lane even for u8 views. These byte
+    // capacities therefore cost eight times their logical size, by B0 contract.
+    let mut allocation_status: [int; 1] = [0]
+    let paths_owner = owned_try_alloc(path_capacity, &mut allocation_status)
+    if allocation_status[0] < 0 {
+        free_buf(paths_owner)
+        return allocation_status[0]
+    }
+    let sources_owner = owned_try_alloc(source_capacity, &mut allocation_status)
+    if allocation_status[0] < 0 {
+        free_buf(sources_owner)
+        free_buf(paths_owner)
+        return allocation_status[0]
+    }
+    let nodes_owner = owned_try_alloc(node_capacity * 8, &mut allocation_status)
+    if allocation_status[0] < 0 {
+        free_buf(nodes_owner)
+        free_buf(sources_owner)
+        free_buf(paths_owner)
+        return allocation_status[0]
+    }
+    let stack_owner = owned_try_alloc(node_capacity, &mut allocation_status)
+    if allocation_status[0] < 0 {
+        free_buf(stack_owner)
+        free_buf(nodes_owner)
+        free_buf(sources_owner)
+        free_buf(paths_owner)
+        return allocation_status[0]
+    }
+    let order_owner = owned_try_alloc(node_capacity, &mut allocation_status)
+    if allocation_status[0] < 0 {
+        free_buf(order_owner)
+        free_buf(stack_owner)
+        free_buf(nodes_owner)
+        free_buf(sources_owner)
+        free_buf(paths_owner)
+        return allocation_status[0]
+    }
+    let scratch_owner = owned_try_alloc(scratch_capacity, &mut allocation_status)
+    if allocation_status[0] < 0 {
+        free_buf(scratch_owner)
+        free_buf(order_owner)
+        free_buf(stack_owner)
+        free_buf(nodes_owner)
+        free_buf(sources_owner)
+        free_buf(paths_owner)
+        return allocation_status[0]
+    }
+    let paths: &mut [u8] = buf_slice(paths_owner, path_capacity)
+    let sources: &mut [u8] = buf_slice(sources_owner, source_capacity)
+    let nodes: &mut [int] = buf_slice(nodes_owner, node_capacity * 8)
+    let stack: &mut [int] = buf_slice(stack_owner, node_capacity)
+    let order: &mut [int] = buf_slice(order_owner, node_capacity)
+    let scratch: &mut [u8] = buf_slice(scratch_owner, scratch_capacity)
+    let mut state: [int; 4] = [0; 4]
+    let mut code = 0
+    match project_graph(entry, paths, sources, nodes, &mut state, stack, order, scratch) {
+        Err(error) => { code = error },
+        Ok(loaded) => {
+            code = project_heap_emit(fd, paths, sources, nodes, order.slice(0, loaded))
+        },
+    }
+    // B0 conservatively attaches observer loans to scalar Result payloads.
+    // Reify the finite Linux errno domain as fresh integer constants before
+    // retiring owners. Never return or retain the borrowed payload itself.
+    let mut status = -5
+    if code == 0 { status = 0 }
+    for errno in 1..4096 {
+        if code == errno { status = errno }
+        if code == 0 - errno { status = 0 - errno }
+    }
+    free_buf(scratch_owner)
+    free_buf(order_owner)
+    free_buf(stack_owner)
+    free_buf(nodes_owner)
+    free_buf(sources_owner)
+    free_buf(paths_owner)
+    return status
+}
+
+// Capacities are [nodes, path bytes, source bytes, scratch bytes]. Validation
+// precedes file access. Limits are inclusive; growth is capped without overflow.
+// Each retry reloads from entry after all previous owners/fds have been freed.
+// This is NOT an atomic filesystem snapshot; mmap refusal returns errno after rolling back partial owners.
+// Linux overcommit/OOM-kill is not a Result guarantee.
+fn project_bundle_heap(entry: str, fd: int, initial: &[int], limits: &[int]) -> Result[int, int] {
+    if len(initial) != 4 or len(limits) != 4 { return Err(-22) }
+    for i in 0..4 {
+        if initial[i] < 1 or initial[i] > limits[i] { return Err(-22) }
+    }
+    if limits[0] > 4096 or limits[1] > 1048576 or limits[2] > 16777216 or limits[3] > 65536 { return Err(-22) }
+    let mut nodes = initial[0]
+    let mut paths = initial[1]
+    let mut sources = initial[2]
+    let mut scratch = initial[3]
+    while true {
+        let attempt = project_heap_attempt(entry, fd, nodes, paths, sources, scratch)
+        if attempt == 0 { return Ok(0) }
+        if attempt > 0 { return Err(0 - attempt) }
+        if attempt == -7 and nodes < limits[0] {
+            nodes = min(nodes * 2, limits[0])
+        } else if attempt == -27 and sources < limits[2] {
+            sources = min(sources * 2, limits[2])
+        } else if attempt == -36 and (paths < limits[1] or scratch < limits[3]) {
+            // The bounded graph uses -36 for both path cache and scratch.
+            paths = min(paths * 2, limits[1])
+            scratch = min(scratch * 2, limits[3])
+        } else { return Err(attempt) }
+    }
+    return Err(-5)
+}
+
+test "R1 adaptive bundle validates policies before I/O" {
+    let initial: [int; 4] = [1, 1, 1, 1]
+    let invalid: [int; 4] = [0, 1, 1, 1]
+    let huge: [int; 4] = [4097, 1, 1, 1]
+    assert(project_bundle_heap("missing", 1, &initial, &invalid).is_err())
+    assert(project_bundle_heap("missing", 1, &initial, &huge).is_err())
+}
