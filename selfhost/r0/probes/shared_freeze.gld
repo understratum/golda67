@@ -1,0 +1,6 @@
+fn main() -> int {
+    let mut x = black_box(7)
+    let r = &x
+    x = 9
+    return *r
+}

@@ -1,0 +1,2 @@
+import "helper.gld"
+fn main() -> int { return helper() }

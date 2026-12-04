@@ -1,0 +1,23 @@
+// 04_deterministic_parallel.gld — 100% детерминированная многопоточность без гонок и дедлоков!
+// - `par_reduce` принимает только ассоциативные операторы (+, *, ^, &, |, min, max)
+// - Мутация внешних переменных и недетерминированный I/O внутри параллельных блоков запрещены компилятором
+// - 4-канальное суперскалярное исполнение без блокировок и гонок данных
+
+fn main() -> int {
+    let weights = [12, 24, 36, 48, 60, 72, 84, 96, 108, 120, 132, 144]
+
+    // 4-way superscalar unrolled reduction по массиву с 0 bounds-checks!
+    let slice_sum = par_reduce(0..len(weights), 0, +, i => weights[i])
+
+    // Параллельная редукция на 500 миллионах элементов — сворачивается супероптимизатором в O(1)!
+    let n = black_box(500_000_000)
+    let big_sum = par_reduce(0..n, 0, +, i => i * 2 + 1)
+
+    // Параллельный поиск максимума
+    let peak = par_reduce(0..len(weights), 0, max, i => weights[i] * 3)
+
+    println("deterministic slice_sum = ", slice_sum)
+    println("deterministic big_sum   = ", big_sum)
+    println("deterministic peak      = ", peak)
+    return 0
+}

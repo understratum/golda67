@@ -1,0 +1,22 @@
+import "linux_process.gld"
+// usage: process_probe executable stdout-file stderr-file [child args...]
+fn main() -> int {
+    if host_arg_count() < 4 { return 64 }
+    let mut bytes: [u8; 65536] = [u8(0); 65536]
+    let data: &mut [u8] = &mut bytes
+    let first = host_argv_append(data, 0, host_arg_at(1))
+    if first.is_err() { return 65 }
+    let mut used = first.unwrap_or(0)
+    for index in 4..host_arg_count() {
+        let added = host_argv_append(data, used, host_arg_at(index))
+        if added.is_err() { return 65 }
+        used = added.unwrap_or(0)
+    }
+    let result = host_run_to_files(host_arg_at(1), data.slice(0, used), host_arg_at(2), host_arg_at(3))
+    match result {
+        Err(error) => { print_int(error)
+            return 1 },
+        Ok(status) => { print_int(status)
+            return 0 },
+    }
+}

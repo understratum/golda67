@@ -1,0 +1,32 @@
+import "../../../runtime/host/windows_context.gld"
+
+fn windows_context_live(a:int,b:int,c:int,d:int,e:int,f:int,g:int,x:f64,y:f64)->int {
+    // Initialize from *_at before *_count; later calls must return same snapshot.
+    let first = host_arg_at(2)
+    let entry = host_env_at(0)
+    assert(windows_argument_count().unwrap_or(-1) == 6)
+    assert(len(host_arg_at(0)) > 0)
+    assert(windows_argument(1).unwrap_or(Some("bad")).unwrap_or("bad") == "")
+    assert(first == "space value")
+    assert(host_arg_at(3) == "quote\"inside")
+    assert(host_arg_at(4) == "back\\slash")
+    assert(host_arg_at(5) == "ключ 😀")
+    assert(len(host_arg_at(-1)) == 0 and len(host_arg_at(6)) == 0)
+    assert(len(host_arg_at(9223372036854775807)) == 0)
+    assert(windows_argument(6).unwrap_or(Some("bad")).is_none())
+    assert(windows_environment_count().unwrap_or(-1) >= 3)
+    assert(windows_env_lookup_exact("GOLDA_CASE").unwrap_or(Some("bad")).unwrap_or("bad") == "значение 😀")
+    assert(windows_env_lookup_exact("EMPTY").unwrap_or(Some("bad")).unwrap_or("bad") == "")
+    assert(windows_env_lookup_exact("EQUALS").unwrap_or(Some("bad")).unwrap_or("bad") == "one=two")
+    assert(windows_env_lookup_exact("golda_case").unwrap_or(Some("bad")).is_none())
+    assert(windows_env_lookup_exact("MISSING").unwrap_or(Some("bad")).is_none())
+    assert(len(host_env_at(-1)) == 0 and len(host_env_at(host_env_count())) == 0)
+    assert(first == host_arg_at(2) and entry == host_env_at(0))
+    assert(x == 1.25 and y == -2.5 and x*y == -3.125)
+    return a+b+c+d+e+f+g
+}
+fn main()->int {
+    assert(windows_context_live(black_box(1),black_box(2),black_box(4),black_box(8),black_box(16),black_box(32),black_box(64),black_box(1.25),black_box(-2.5)) == 127)
+    println("windows context probe ok")
+    return 0
+}

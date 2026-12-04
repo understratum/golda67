@@ -1,0 +1,8 @@
+// This measures the current runtime limit; a bounded bump pool is not a compiler allocator.
+fn main() -> int {
+    let first = alloc_buf(600000)
+    free_buf(first)
+    let second = alloc_buf(600000)
+    free_buf(second)
+    return 0
+}

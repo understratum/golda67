@@ -1,0 +1,1093 @@
+{
+  "schema": "golda.windows-memory.emulation.v1",
+  "native_windows": false,
+  "coverage": "x86 CPU + instrumented Win64 API shims, NOT native OS parity",
+  "manifest_sha256": "868a2583c4efdf9e3b87ec7fb29b6d0f4c521942709b8762cb802d44a5b4294d",
+  "records": [
+    {
+      "name": "success-O0-normal",
+      "file": "success-O0-normal.exe",
+      "exit": 0,
+      "stdout": "windows memory probe ok\n",
+      "sha256": "e3b480ca7245bc84ca06f785cd87685c59d0947e88b2b835c915376ff160107b",
+      "stats": {
+        "allocations": 35,
+        "allocation_refusals": 1,
+        "frees": 35,
+        "api_calls": 76,
+        "max_live_bytes": 33562624,
+        "syscalls": 0,
+        "exit": 0,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "success-O0-diagnostic",
+      "file": "success-O0-diagnostic.exe",
+      "exit": 0,
+      "stdout": "windows memory probe ok\n",
+      "sha256": "e3b480ca7245bc84ca06f785cd87685c59d0947e88b2b835c915376ff160107b",
+      "stats": {
+        "allocations": 35,
+        "allocation_refusals": 1,
+        "frees": 35,
+        "api_calls": 76,
+        "max_live_bytes": 33562624,
+        "syscalls": 0,
+        "exit": 0,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "allocation_refused-O0-normal",
+      "file": "allocation_refused-O0-normal.exe",
+      "exit": 0,
+      "stdout": "",
+      "sha256": "f7629788fdedbdd142d6122f2aa16c2b9584be3080ac36fb6724e98af0e53038",
+      "stats": {
+        "allocations": 0,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 1,
+        "max_live_bytes": 0,
+        "syscalls": 0,
+        "exit": 0,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "allocation_refused-O0-diagnostic",
+      "file": "allocation_refused-O0-diagnostic.exe",
+      "exit": 0,
+      "stdout": "",
+      "sha256": "f7629788fdedbdd142d6122f2aa16c2b9584be3080ac36fb6724e98af0e53038",
+      "stats": {
+        "allocations": 0,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 1,
+        "max_live_bytes": 0,
+        "syscalls": 0,
+        "exit": 0,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "rollback-O0-normal",
+      "file": "rollback-O0-normal.exe",
+      "exit": 0,
+      "stdout": "",
+      "sha256": "52411cf761b1b00d2169225df377e41269c606e5a635e4f1c5d0e14295409369",
+      "stats": {
+        "allocations": 2,
+        "allocation_refusals": 0,
+        "frees": 2,
+        "api_calls": 5,
+        "max_live_bytes": 8192,
+        "syscalls": 0,
+        "exit": 0,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "rollback-O0-diagnostic",
+      "file": "rollback-O0-diagnostic.exe",
+      "exit": 0,
+      "stdout": "",
+      "sha256": "52411cf761b1b00d2169225df377e41269c606e5a635e4f1c5d0e14295409369",
+      "stats": {
+        "allocations": 2,
+        "allocation_refusals": 0,
+        "frees": 2,
+        "api_calls": 5,
+        "max_live_bytes": 8192,
+        "syscalls": 0,
+        "exit": 0,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "rollback_fatal-O0-normal",
+      "file": "rollback_fatal-O0-normal.exe",
+      "exit": 103,
+      "stdout": "",
+      "sha256": "e84586358efdd763f955df94296e5a8dc41ba234a08e4b8845ea1202aad90885",
+      "stats": {
+        "allocations": 2,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 3,
+        "max_live_bytes": 8192,
+        "syscalls": 0,
+        "exit": 103,
+        "remaining_mappings": 2
+      },
+      "passed": true
+    },
+    {
+      "name": "rollback_fatal-O0-diagnostic",
+      "file": "rollback_fatal-O0-diagnostic.exe",
+      "exit": 103,
+      "stdout": "",
+      "sha256": "e84586358efdd763f955df94296e5a8dc41ba234a08e4b8845ea1202aad90885",
+      "stats": {
+        "allocations": 2,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 3,
+        "max_live_bytes": 8192,
+        "syscalls": 0,
+        "exit": 103,
+        "remaining_mappings": 2
+      },
+      "passed": true
+    },
+    {
+      "name": "free_fatal-O0-normal",
+      "file": "free_fatal-O0-normal.exe",
+      "exit": 103,
+      "stdout": "",
+      "sha256": "912c74d7ceb3e6beb8c7b02f5f7ff4f22836d77efc1fd14110a52ba8e67d33c7",
+      "stats": {
+        "allocations": 1,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 2,
+        "max_live_bytes": 4096,
+        "syscalls": 0,
+        "exit": 103,
+        "remaining_mappings": 1
+      },
+      "passed": true
+    },
+    {
+      "name": "free_fatal-O0-diagnostic",
+      "file": "free_fatal-O0-diagnostic.exe",
+      "exit": 103,
+      "stdout": "",
+      "sha256": "912c74d7ceb3e6beb8c7b02f5f7ff4f22836d77efc1fd14110a52ba8e67d33c7",
+      "stats": {
+        "allocations": 1,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 2,
+        "max_live_bytes": 4096,
+        "syscalls": 0,
+        "exit": 103,
+        "remaining_mappings": 1
+      },
+      "passed": true
+    },
+    {
+      "name": "short_status-O0-normal",
+      "file": "short_status-O0-normal.exe",
+      "exit": 102,
+      "stdout": "",
+      "sha256": "ac0c5895b3af097d817be0c0b6d09cb2bbf932bd9537cb3230372d4c31d13772",
+      "stats": {
+        "allocations": 0,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 1,
+        "max_live_bytes": 0,
+        "syscalls": 0,
+        "exit": 102,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "short_status-O0-diagnostic",
+      "file": "short_status-O0-diagnostic.exe",
+      "exit": 102,
+      "stdout": "",
+      "sha256": "ac0c5895b3af097d817be0c0b6d09cb2bbf932bd9537cb3230372d4c31d13772",
+      "stats": {
+        "allocations": 0,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 1,
+        "max_live_bytes": 0,
+        "syscalls": 0,
+        "exit": 102,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "raw_alloc_fatal-O0-normal",
+      "file": "raw_alloc_fatal-O0-normal.exe",
+      "exit": 103,
+      "stdout": "",
+      "sha256": "da96be164606707e66018886dbaa0fe91e7124915a24e12072d7c5fcdac3b8d5",
+      "stats": {
+        "allocations": 0,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 1,
+        "max_live_bytes": 0,
+        "syscalls": 0,
+        "exit": 103,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "raw_alloc_fatal-O0-diagnostic",
+      "file": "raw_alloc_fatal-O0-diagnostic.exe",
+      "exit": 103,
+      "stdout": "",
+      "sha256": "da96be164606707e66018886dbaa0fe91e7124915a24e12072d7c5fcdac3b8d5",
+      "stats": {
+        "allocations": 0,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 1,
+        "max_live_bytes": 0,
+        "syscalls": 0,
+        "exit": 103,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "success-O1-normal",
+      "file": "success-O1-normal.exe",
+      "exit": 0,
+      "stdout": "windows memory probe ok\n",
+      "sha256": "a453c24e53239ff036ce22224be2e6d4dca20c99ebc2ae782c05d7cca472544e",
+      "stats": {
+        "allocations": 35,
+        "allocation_refusals": 1,
+        "frees": 35,
+        "api_calls": 76,
+        "max_live_bytes": 33562624,
+        "syscalls": 0,
+        "exit": 0,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "success-O1-diagnostic",
+      "file": "success-O1-diagnostic.exe",
+      "exit": 0,
+      "stdout": "windows memory probe ok\n",
+      "sha256": "e3b480ca7245bc84ca06f785cd87685c59d0947e88b2b835c915376ff160107b",
+      "stats": {
+        "allocations": 35,
+        "allocation_refusals": 1,
+        "frees": 35,
+        "api_calls": 76,
+        "max_live_bytes": 33562624,
+        "syscalls": 0,
+        "exit": 0,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "allocation_refused-O1-normal",
+      "file": "allocation_refused-O1-normal.exe",
+      "exit": 0,
+      "stdout": "",
+      "sha256": "554c6dd77c4d3beea60edf1a5553ee9a5bc59490a28d2ca6454ba1beee7527d7",
+      "stats": {
+        "allocations": 0,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 1,
+        "max_live_bytes": 0,
+        "syscalls": 0,
+        "exit": 0,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "allocation_refused-O1-diagnostic",
+      "file": "allocation_refused-O1-diagnostic.exe",
+      "exit": 0,
+      "stdout": "",
+      "sha256": "f7629788fdedbdd142d6122f2aa16c2b9584be3080ac36fb6724e98af0e53038",
+      "stats": {
+        "allocations": 0,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 1,
+        "max_live_bytes": 0,
+        "syscalls": 0,
+        "exit": 0,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "rollback-O1-normal",
+      "file": "rollback-O1-normal.exe",
+      "exit": 0,
+      "stdout": "",
+      "sha256": "2435c522523a1d3a66416677872991f670951cc3db961e8a5d52e5ed3bd5afda",
+      "stats": {
+        "allocations": 2,
+        "allocation_refusals": 0,
+        "frees": 2,
+        "api_calls": 5,
+        "max_live_bytes": 8192,
+        "syscalls": 0,
+        "exit": 0,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "rollback-O1-diagnostic",
+      "file": "rollback-O1-diagnostic.exe",
+      "exit": 0,
+      "stdout": "",
+      "sha256": "52411cf761b1b00d2169225df377e41269c606e5a635e4f1c5d0e14295409369",
+      "stats": {
+        "allocations": 2,
+        "allocation_refusals": 0,
+        "frees": 2,
+        "api_calls": 5,
+        "max_live_bytes": 8192,
+        "syscalls": 0,
+        "exit": 0,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "rollback_fatal-O1-normal",
+      "file": "rollback_fatal-O1-normal.exe",
+      "exit": 103,
+      "stdout": "",
+      "sha256": "9c2bb151632a2e813389b2874f559acd1b6ff8175b45fc27a91f407d4834e2bc",
+      "stats": {
+        "allocations": 2,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 3,
+        "max_live_bytes": 8192,
+        "syscalls": 0,
+        "exit": 103,
+        "remaining_mappings": 2
+      },
+      "passed": true
+    },
+    {
+      "name": "rollback_fatal-O1-diagnostic",
+      "file": "rollback_fatal-O1-diagnostic.exe",
+      "exit": 103,
+      "stdout": "",
+      "sha256": "e84586358efdd763f955df94296e5a8dc41ba234a08e4b8845ea1202aad90885",
+      "stats": {
+        "allocations": 2,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 3,
+        "max_live_bytes": 8192,
+        "syscalls": 0,
+        "exit": 103,
+        "remaining_mappings": 2
+      },
+      "passed": true
+    },
+    {
+      "name": "free_fatal-O1-normal",
+      "file": "free_fatal-O1-normal.exe",
+      "exit": 103,
+      "stdout": "",
+      "sha256": "912c74d7ceb3e6beb8c7b02f5f7ff4f22836d77efc1fd14110a52ba8e67d33c7",
+      "stats": {
+        "allocations": 1,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 2,
+        "max_live_bytes": 4096,
+        "syscalls": 0,
+        "exit": 103,
+        "remaining_mappings": 1
+      },
+      "passed": true
+    },
+    {
+      "name": "free_fatal-O1-diagnostic",
+      "file": "free_fatal-O1-diagnostic.exe",
+      "exit": 103,
+      "stdout": "",
+      "sha256": "912c74d7ceb3e6beb8c7b02f5f7ff4f22836d77efc1fd14110a52ba8e67d33c7",
+      "stats": {
+        "allocations": 1,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 2,
+        "max_live_bytes": 4096,
+        "syscalls": 0,
+        "exit": 103,
+        "remaining_mappings": 1
+      },
+      "passed": true
+    },
+    {
+      "name": "short_status-O1-normal",
+      "file": "short_status-O1-normal.exe",
+      "exit": 102,
+      "stdout": "",
+      "sha256": "ad138059e4050a71034dd9f75f3a312c9cbdc462e9e5f392980fb7d2a018b23c",
+      "stats": {
+        "allocations": 0,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 1,
+        "max_live_bytes": 0,
+        "syscalls": 0,
+        "exit": 102,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "short_status-O1-diagnostic",
+      "file": "short_status-O1-diagnostic.exe",
+      "exit": 102,
+      "stdout": "",
+      "sha256": "ac0c5895b3af097d817be0c0b6d09cb2bbf932bd9537cb3230372d4c31d13772",
+      "stats": {
+        "allocations": 0,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 1,
+        "max_live_bytes": 0,
+        "syscalls": 0,
+        "exit": 102,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "raw_alloc_fatal-O1-normal",
+      "file": "raw_alloc_fatal-O1-normal.exe",
+      "exit": 103,
+      "stdout": "",
+      "sha256": "da96be164606707e66018886dbaa0fe91e7124915a24e12072d7c5fcdac3b8d5",
+      "stats": {
+        "allocations": 0,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 1,
+        "max_live_bytes": 0,
+        "syscalls": 0,
+        "exit": 103,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "raw_alloc_fatal-O1-diagnostic",
+      "file": "raw_alloc_fatal-O1-diagnostic.exe",
+      "exit": 103,
+      "stdout": "",
+      "sha256": "da96be164606707e66018886dbaa0fe91e7124915a24e12072d7c5fcdac3b8d5",
+      "stats": {
+        "allocations": 0,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 1,
+        "max_live_bytes": 0,
+        "syscalls": 0,
+        "exit": 103,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "success-O2-normal",
+      "file": "success-O2-normal.exe",
+      "exit": 0,
+      "stdout": "windows memory probe ok\n",
+      "sha256": "9976ae721c6daf095430be68a4cf0fa655c03a11b4465b6493f437efae764825",
+      "stats": {
+        "allocations": 35,
+        "allocation_refusals": 1,
+        "frees": 35,
+        "api_calls": 76,
+        "max_live_bytes": 33562624,
+        "syscalls": 0,
+        "exit": 0,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "success-O2-diagnostic",
+      "file": "success-O2-diagnostic.exe",
+      "exit": 0,
+      "stdout": "windows memory probe ok\n",
+      "sha256": "a307c5ac16fe3781f669f7c283f5ec14e2086db083e436ff6ccf8bb3503e1cc7",
+      "stats": {
+        "allocations": 35,
+        "allocation_refusals": 1,
+        "frees": 35,
+        "api_calls": 76,
+        "max_live_bytes": 33562624,
+        "syscalls": 0,
+        "exit": 0,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "allocation_refused-O2-normal",
+      "file": "allocation_refused-O2-normal.exe",
+      "exit": 0,
+      "stdout": "",
+      "sha256": "b67d7ac212f1f58de93154b5bcd6e97c4129d08c3e07c69e70278c1255f925fa",
+      "stats": {
+        "allocations": 0,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 1,
+        "max_live_bytes": 0,
+        "syscalls": 0,
+        "exit": 0,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "allocation_refused-O2-diagnostic",
+      "file": "allocation_refused-O2-diagnostic.exe",
+      "exit": 0,
+      "stdout": "",
+      "sha256": "b0bb3d12f8b543c0b97efb4b36eb5b95f6ac6f871845ba96085202c0852ce9f8",
+      "stats": {
+        "allocations": 0,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 1,
+        "max_live_bytes": 0,
+        "syscalls": 0,
+        "exit": 0,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "rollback-O2-normal",
+      "file": "rollback-O2-normal.exe",
+      "exit": 0,
+      "stdout": "",
+      "sha256": "2d8a0fb81f779925afe3369f3f85487da6ce421cd2fc5d18aa7a67939d94314c",
+      "stats": {
+        "allocations": 2,
+        "allocation_refusals": 0,
+        "frees": 2,
+        "api_calls": 5,
+        "max_live_bytes": 8192,
+        "syscalls": 0,
+        "exit": 0,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "rollback-O2-diagnostic",
+      "file": "rollback-O2-diagnostic.exe",
+      "exit": 0,
+      "stdout": "",
+      "sha256": "a368ab610d2a4628059ab15f23cb80739beceb3767e422b9afa2cea97ad720f8",
+      "stats": {
+        "allocations": 2,
+        "allocation_refusals": 0,
+        "frees": 2,
+        "api_calls": 5,
+        "max_live_bytes": 8192,
+        "syscalls": 0,
+        "exit": 0,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "rollback_fatal-O2-normal",
+      "file": "rollback_fatal-O2-normal.exe",
+      "exit": 103,
+      "stdout": "",
+      "sha256": "b8de15274360eb205a9166d925682e7d53bb3ae3425da68beab2b9710fadef91",
+      "stats": {
+        "allocations": 2,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 3,
+        "max_live_bytes": 8192,
+        "syscalls": 0,
+        "exit": 103,
+        "remaining_mappings": 2
+      },
+      "passed": true
+    },
+    {
+      "name": "rollback_fatal-O2-diagnostic",
+      "file": "rollback_fatal-O2-diagnostic.exe",
+      "exit": 103,
+      "stdout": "",
+      "sha256": "c2e98a160aead18e8b920c3e479672779b5d9becbbe8bcc6acac48e0eda8be15",
+      "stats": {
+        "allocations": 2,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 3,
+        "max_live_bytes": 8192,
+        "syscalls": 0,
+        "exit": 103,
+        "remaining_mappings": 2
+      },
+      "passed": true
+    },
+    {
+      "name": "free_fatal-O2-normal",
+      "file": "free_fatal-O2-normal.exe",
+      "exit": 103,
+      "stdout": "",
+      "sha256": "912c74d7ceb3e6beb8c7b02f5f7ff4f22836d77efc1fd14110a52ba8e67d33c7",
+      "stats": {
+        "allocations": 1,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 2,
+        "max_live_bytes": 4096,
+        "syscalls": 0,
+        "exit": 103,
+        "remaining_mappings": 1
+      },
+      "passed": true
+    },
+    {
+      "name": "free_fatal-O2-diagnostic",
+      "file": "free_fatal-O2-diagnostic.exe",
+      "exit": 103,
+      "stdout": "",
+      "sha256": "912c74d7ceb3e6beb8c7b02f5f7ff4f22836d77efc1fd14110a52ba8e67d33c7",
+      "stats": {
+        "allocations": 1,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 2,
+        "max_live_bytes": 4096,
+        "syscalls": 0,
+        "exit": 103,
+        "remaining_mappings": 1
+      },
+      "passed": true
+    },
+    {
+      "name": "short_status-O2-normal",
+      "file": "short_status-O2-normal.exe",
+      "exit": 102,
+      "stdout": "",
+      "sha256": "55415a1f35eeaf17f0a9da6e93f83b079eb3130fc1de667409f5fcb2b5b58b55",
+      "stats": {
+        "allocations": 0,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 1,
+        "max_live_bytes": 0,
+        "syscalls": 0,
+        "exit": 102,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "short_status-O2-diagnostic",
+      "file": "short_status-O2-diagnostic.exe",
+      "exit": 102,
+      "stdout": "",
+      "sha256": "7e17912c929f4ce2dcb1618a31bca266d5e13ff9f49395575c8a81241edf7f3e",
+      "stats": {
+        "allocations": 0,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 1,
+        "max_live_bytes": 0,
+        "syscalls": 0,
+        "exit": 102,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "raw_alloc_fatal-O2-normal",
+      "file": "raw_alloc_fatal-O2-normal.exe",
+      "exit": 103,
+      "stdout": "",
+      "sha256": "da96be164606707e66018886dbaa0fe91e7124915a24e12072d7c5fcdac3b8d5",
+      "stats": {
+        "allocations": 0,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 1,
+        "max_live_bytes": 0,
+        "syscalls": 0,
+        "exit": 103,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "raw_alloc_fatal-O2-diagnostic",
+      "file": "raw_alloc_fatal-O2-diagnostic.exe",
+      "exit": 103,
+      "stdout": "",
+      "sha256": "da96be164606707e66018886dbaa0fe91e7124915a24e12072d7c5fcdac3b8d5",
+      "stats": {
+        "allocations": 0,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 1,
+        "max_live_bytes": 0,
+        "syscalls": 0,
+        "exit": 103,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "success-O3-normal",
+      "file": "success-O3-normal.exe",
+      "exit": 0,
+      "stdout": "windows memory probe ok\n",
+      "sha256": "e67d686dd3d5c3c4c75f8b55208898ec987772dd145eaf38594422846ebf4521",
+      "stats": {
+        "allocations": 35,
+        "allocation_refusals": 1,
+        "frees": 35,
+        "api_calls": 76,
+        "max_live_bytes": 33562624,
+        "syscalls": 0,
+        "exit": 0,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "success-O3-diagnostic",
+      "file": "success-O3-diagnostic.exe",
+      "exit": 0,
+      "stdout": "windows memory probe ok\n",
+      "sha256": "a307c5ac16fe3781f669f7c283f5ec14e2086db083e436ff6ccf8bb3503e1cc7",
+      "stats": {
+        "allocations": 35,
+        "allocation_refusals": 1,
+        "frees": 35,
+        "api_calls": 76,
+        "max_live_bytes": 33562624,
+        "syscalls": 0,
+        "exit": 0,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "allocation_refused-O3-normal",
+      "file": "allocation_refused-O3-normal.exe",
+      "exit": 0,
+      "stdout": "",
+      "sha256": "b67d7ac212f1f58de93154b5bcd6e97c4129d08c3e07c69e70278c1255f925fa",
+      "stats": {
+        "allocations": 0,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 1,
+        "max_live_bytes": 0,
+        "syscalls": 0,
+        "exit": 0,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "allocation_refused-O3-diagnostic",
+      "file": "allocation_refused-O3-diagnostic.exe",
+      "exit": 0,
+      "stdout": "",
+      "sha256": "b0bb3d12f8b543c0b97efb4b36eb5b95f6ac6f871845ba96085202c0852ce9f8",
+      "stats": {
+        "allocations": 0,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 1,
+        "max_live_bytes": 0,
+        "syscalls": 0,
+        "exit": 0,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "rollback-O3-normal",
+      "file": "rollback-O3-normal.exe",
+      "exit": 0,
+      "stdout": "",
+      "sha256": "2d8a0fb81f779925afe3369f3f85487da6ce421cd2fc5d18aa7a67939d94314c",
+      "stats": {
+        "allocations": 2,
+        "allocation_refusals": 0,
+        "frees": 2,
+        "api_calls": 5,
+        "max_live_bytes": 8192,
+        "syscalls": 0,
+        "exit": 0,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "rollback-O3-diagnostic",
+      "file": "rollback-O3-diagnostic.exe",
+      "exit": 0,
+      "stdout": "",
+      "sha256": "a368ab610d2a4628059ab15f23cb80739beceb3767e422b9afa2cea97ad720f8",
+      "stats": {
+        "allocations": 2,
+        "allocation_refusals": 0,
+        "frees": 2,
+        "api_calls": 5,
+        "max_live_bytes": 8192,
+        "syscalls": 0,
+        "exit": 0,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "rollback_fatal-O3-normal",
+      "file": "rollback_fatal-O3-normal.exe",
+      "exit": 103,
+      "stdout": "",
+      "sha256": "b8de15274360eb205a9166d925682e7d53bb3ae3425da68beab2b9710fadef91",
+      "stats": {
+        "allocations": 2,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 3,
+        "max_live_bytes": 8192,
+        "syscalls": 0,
+        "exit": 103,
+        "remaining_mappings": 2
+      },
+      "passed": true
+    },
+    {
+      "name": "rollback_fatal-O3-diagnostic",
+      "file": "rollback_fatal-O3-diagnostic.exe",
+      "exit": 103,
+      "stdout": "",
+      "sha256": "c2e98a160aead18e8b920c3e479672779b5d9becbbe8bcc6acac48e0eda8be15",
+      "stats": {
+        "allocations": 2,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 3,
+        "max_live_bytes": 8192,
+        "syscalls": 0,
+        "exit": 103,
+        "remaining_mappings": 2
+      },
+      "passed": true
+    },
+    {
+      "name": "free_fatal-O3-normal",
+      "file": "free_fatal-O3-normal.exe",
+      "exit": 103,
+      "stdout": "",
+      "sha256": "912c74d7ceb3e6beb8c7b02f5f7ff4f22836d77efc1fd14110a52ba8e67d33c7",
+      "stats": {
+        "allocations": 1,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 2,
+        "max_live_bytes": 4096,
+        "syscalls": 0,
+        "exit": 103,
+        "remaining_mappings": 1
+      },
+      "passed": true
+    },
+    {
+      "name": "free_fatal-O3-diagnostic",
+      "file": "free_fatal-O3-diagnostic.exe",
+      "exit": 103,
+      "stdout": "",
+      "sha256": "912c74d7ceb3e6beb8c7b02f5f7ff4f22836d77efc1fd14110a52ba8e67d33c7",
+      "stats": {
+        "allocations": 1,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 2,
+        "max_live_bytes": 4096,
+        "syscalls": 0,
+        "exit": 103,
+        "remaining_mappings": 1
+      },
+      "passed": true
+    },
+    {
+      "name": "short_status-O3-normal",
+      "file": "short_status-O3-normal.exe",
+      "exit": 102,
+      "stdout": "",
+      "sha256": "55415a1f35eeaf17f0a9da6e93f83b079eb3130fc1de667409f5fcb2b5b58b55",
+      "stats": {
+        "allocations": 0,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 1,
+        "max_live_bytes": 0,
+        "syscalls": 0,
+        "exit": 102,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "short_status-O3-diagnostic",
+      "file": "short_status-O3-diagnostic.exe",
+      "exit": 102,
+      "stdout": "",
+      "sha256": "7e17912c929f4ce2dcb1618a31bca266d5e13ff9f49395575c8a81241edf7f3e",
+      "stats": {
+        "allocations": 0,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 1,
+        "max_live_bytes": 0,
+        "syscalls": 0,
+        "exit": 102,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "raw_alloc_fatal-O3-normal",
+      "file": "raw_alloc_fatal-O3-normal.exe",
+      "exit": 103,
+      "stdout": "",
+      "sha256": "da96be164606707e66018886dbaa0fe91e7124915a24e12072d7c5fcdac3b8d5",
+      "stats": {
+        "allocations": 0,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 1,
+        "max_live_bytes": 0,
+        "syscalls": 0,
+        "exit": 103,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    },
+    {
+      "name": "raw_alloc_fatal-O3-diagnostic",
+      "file": "raw_alloc_fatal-O3-diagnostic.exe",
+      "exit": 103,
+      "stdout": "",
+      "sha256": "da96be164606707e66018886dbaa0fe91e7124915a24e12072d7c5fcdac3b8d5",
+      "stats": {
+        "allocations": 0,
+        "allocation_refusals": 0,
+        "frees": 0,
+        "api_calls": 1,
+        "max_live_bytes": 0,
+        "syscalls": 0,
+        "exit": 103,
+        "remaining_mappings": 0
+      },
+      "passed": true
+    }
+  ],
+  "passed": true,
+  "source_hashes": {
+    "src/adt_generics.rs": "7c69397356db43e732a2e3abe40f54ff23c36833213ec08fd117255c39c67bd5",
+    "src/ast.rs": "9cea16652e2c823fcf5d399cf62a0f18a65215028a15f2ceea27cd0a3c1a7f70",
+    "src/checked_arena.rs": "918456c14f2b815f0c45af1cbe8a34e59997e6794b42db31f04d8d51c24f75c5",
+    "src/codegen_aarch64.rs": "e1a264f9c7f096923c7c7d25c97b7a3ec16439bd37d6c6cf04565c5b2c48d7c0",
+    "src/codegen_riscv64.rs": "5daf73fe3366e5a1b163f291adc0faf9f498f92989a49b23095d90c415d8cc8d",
+    "src/codegen_x86_64.rs": "d2a5f7235393c3999642d14db10b44481a95e7c52ec6a7202bd298a8b4cad51f",
+    "src/comptime_binary.rs": "935af21c1bf2e9243b7efff74faeb992aeb122e0d87ffd57c49a4856258c7317",
+    "src/comptime_mega.rs": "d151c815f80e119b4cf96b81a9adaec082b9ac7d4e43b1b871b36bbf46c66eba",
+    "src/cost_model.rs": "0308c4f5147e91ad2ad233123019789a0bbefdb63a38bd2ee059e22bb74462d6",
+    "src/cpu.rs": "b2479683ffb25a6b5c902ab1c3f6b349edde2b074a575a9823e7768c5862de0b",
+    "src/dependent.rs": "b515fb635bf9abe42d78b7a0898c06db3fdacbd3501cc1837f727a731d788311",
+    "src/diag.rs": "10e08ffb18342be1a4d6c6dd6ef6be9cb06e30b6658c9712d3758fcfbe49609c",
+    "src/egraph.rs": "70128e7e34d3ef154694547375f9b1bcb98a7e3673bd2addd9e179e92fb94f2c",
+    "src/elf64.rs": "e51939454c3309d737d0d8bf68de377fd34093641080d94ebca77661421b6737",
+    "src/fp_policy.rs": "b16827f66f44e37f30b9c80cdf9ddff59c0fb35f5b2f492de5116878fbfe7115",
+    "src/frontend.rs": "5fe8489750b16d45c398be347bac02138d3cf9d168300eeb259f717b2b4140e0",
+    "src/frontend_dependent.rs": "921351219152f417defc07e4731a3bcdd0f95a8a98ae2c5d6e47cb52f87f2df5",
+    "src/frontend_v10.rs": "4588e761bd95bf136087154fa5f45b209705cae98cafee84af8a38667f554cd5",
+    "src/frontend_v10_intrinsics.rs": "0d43c205b20e1d537f67f20a597d5420e87c1006dd5c5b41f12ed4ae85284865",
+    "src/futamura.rs": "51c5153e3381171a6593f165c16ae2b5b0f546f0f3f7dd6014d17c852df39204",
+    "src/host_runtime_x86.rs": "3d3a04eea6656084c54a4bcee14cbf7f669137f586ac88bfce33d5f2fefdc785",
+    "src/hw_safety.rs": "06b2f3b1a2e3624229618667b394d2ad5b1455e910aacc0d8cb84946f3e55499",
+    "src/intrinsic_contracts.rs": "c1901dd3c4bd58b96c8d0d6c57f2d66883da4ced609de68192bd8fc5890ed4a8",
+    "src/lexer.rs": "a6dc9d75b46fdd9adfb25ec3ea8e61a01ba26c0913e2b3baca6ae9b714aa925f",
+    "src/lib.rs": "d624e2cad83152f8ca47a043501673957712f58761aa92cd11d0775c41e7b3b7",
+    "src/lir_x86_64.rs": "5bc13bfc72ea2637d63d158637e9b6ebe757454cca8c9ee331f1f6e18830f81c",
+    "src/ll1.rs": "65c92d06b12c3de8fd1486ba43701660e4b6e0d7c729013f5172dff33f8540d5",
+    "src/loop_nest.rs": "aec0004ea3181f9549a2266334bb6e961dcf06401132c2d0113478018669da7e",
+    "src/main.rs": "1afb130e19db0f639e7f9174d7ad4770277efec3bd6e335e05a05564b6774f20",
+    "src/memory_oracle.rs": "73fdb8c3cb4ae1068a65cfef70aa4d0f23dfe245d14ab16c03fe0dad8a666416",
+    "src/multiversion.rs": "f0230ff95fc2f1100aed80cfb0bc13011b7c039043573b53f1baf43fcbd726c2",
+    "src/oracle_capsule.rs": "8ea4dc723df0164679aa59ce4a6349347dfb31827182462ff37e71956699d3dc",
+    "src/oracle_vm.rs": "a05b2110805588b33c7fbcf6e304cd9dcf8f679a31467b0746e4b40a9b7f7dab",
+    "src/pe64.rs": "11e203d0ee1472b86645e73be0e64d2fa775d20c23141da1d5e8b06b2ca64675",
+    "src/pgo_branch.rs": "efdfb2c6c850fea8c47b88e1e84eb40727f5fcada46d1e497683eb1bdf0b2f0a",
+    "src/reference_eval.rs": "c908d7b95038f0307ed2a6dc58520e84bee3ddc3f0399294605dab5af8528a63",
+    "src/regalloc.rs": "3da7d1363c0c66ef477fd2cc1be4558627faf8423178a7e35589b3b67c7f1a76",
+    "src/scev.rs": "999f8bfd75527ad587ee04df1b5778d9745178581cc5fcc931beb3237ad1ed4a",
+    "src/sir_byte_masks.rs": "72358db04d21641526e1bbae5de5f6b4b514c69dac7f363a5bd09b42bbc02cec",
+    "src/sir_descriptors.rs": "5cd42b8e3baf37bcba795f94cda63e3bbee132e951a953eebebf7d4290ad76fc",
+    "src/sir_effects.rs": "14334767d3bcafd5f085aa30fda29cc91b02e40b346387fdfd6f325b0126b91f",
+    "src/sir_init.rs": "3a246a0093ca663129e036745d268b33036c54466fa8ef9586fa7c87340be06e",
+    "src/sir_layout.rs": "49dc1ae80461655f3ed9b74a587ca321587ff965414897cbf0d3b16e7c32533c",
+    "src/sir_lifetime.rs": "badb85574fe34a75193ada8d635db144f939ef013835bdb7fbeb882c15beabff",
+    "src/sir_loan_memory.rs": "cabd118b2ee9203691d9693ca44ab8468528c034ba6eb20c9214992c7fc3acd6",
+    "src/sir_memory_contracts.rs": "00fd20343c8043143b4c1df455ccab7b4e7b9dad360ea6aea7f95764cdee16ce",
+    "src/sir_param_contracts.rs": "98cb5dca7e77ad43cf35fbfd1b13ce7585233c95dc073e56838d0f31ccb0ce81",
+    "src/sir_physical_abi.rs": "93f828b9f9d41454b9771f73556f1f22b96099af743ae762d5fdf48a425f5415",
+    "src/sir_ranges.rs": "0c014ef482734500e3a12a1a17e84fd054aa1c92af0e0800ad27e6c6e1c1f07b",
+    "src/sir_regions.rs": "ff79d4f454722e4ced92f058dcd044289f3b5b9626d2aea237c1f1517403cae4",
+    "src/sir_simd.rs": "72bb04c8da5dca7ce0097059f6d0cd74a9158b5f7e768c1a5e57905c2cbf144d",
+    "src/sir_types.rs": "4175ba5328c673ac5b9a081ad758a35b5ce764256f3b52ec1d69da2ce216e964",
+    "src/sir_verify.rs": "717fbccade3173f1f4297468b51358a60203a28a3cfec76e49286a0cdf97922b",
+    "src/soft_fma_x86.rs": "78e40b7e252800b0025658f0e20bea32eac71924accad80e7c1343fe536d6756",
+    "src/span.rs": "456abb2ae7246d4abf5595989f0982530c749b55e6c7ac7cc6b5476cdc67a4ef",
+    "src/sroa_escape.rs": "f538999b5118218e7532f1dbfe69a2199a17ff3716b4aa754e6ef36fe2804df5",
+    "src/ssa_opt.rs": "a929e608bba17926fba258068406c8cad4b57b1af7a6753fc209f6bd3491e69d",
+    "src/std_catalog.rs": "08c04e89416d629fcd77d2be3fe92b2213f27db98c90705ab52c6197fa72efe9",
+    "src/stdlib.rs": "88a8fd82071ba1b9ce8d34ed1ec896ee7b12ef01fc3a0dc4864419ae35c74734",
+    "src/stoke.rs": "f43450a6a3ac9fa017ed44a21ae2a225c7b08f442d0b9e5c817fcf301acd7027",
+    "src/supercompile.rs": "6ded17052917311f739eaa15bf19d790583bc34ecb075ca5584d35be24dedcd9",
+    "src/superopt.rs": "f3d547cb80bd450e952100dcc910ad7b1f8b58b2c65ca8ff6c7dfe88791d712b",
+    "src/tiers.rs": "392aba76af79b8e6306f7bf77f22f321b2e12c90f042b258186192917482a3c4",
+    "src/traits.rs": "069878ccb06359bbb31e663100b312afffdc23169e8413ecd586ae6f6cdab23f",
+    "src/trust.rs": "f001efdf239ae39bdd502a8e9d5bce1f0623c06412c6447a253e5e2c6c3317ce",
+    "src/vectorizer.rs": "b7760a060059d88fa167b52c445d7a2b9605beb9e67a51cc8148c641a238973e",
+    "src/verified.rs": "8e8aa76db04afa0e18939441414ceec34c42d2609179cf28a95cca792e9b60cc",
+    "src/whole_prog.rs": "fde61ba182a858cccf86461da639d5a9f3c95ff0b1ae1420413f896ab499949f",
+    "src/windows_memory_x86.rs": "62a0286d4da1cf37bd2428afc7bfa86c65e97c1b523858880b1fe61a5b3bbd36",
+    "tests/support/windows_memory_emulate.py": "39ec7e233d742f7af57ebc982aaf682aae7fa9f575417b6ef1bff183cdf94375",
+    "tests/windows_memory_tests.rs": "44289b28c0b8cf2a2b0a70393efd3cbaf15db206044290bf4c1755c5283cef2c",
+    "runtime/host/try_owned_buffer.gld": "96bf3295c9c2f8d097ac52902a6da0f79be21c9695bc996cca9e5b8c859ea17f",
+    "selfhost/r1/windows/memory_probe.gld": "dc7d9a8adcc80635d523645bde7a5f881eb09c9df69984bf467476e349f5f43e"
+  },
+  "tooling": "Unicorn 2.1.4; independent CPU/Win64-shim instrumentation, not native Windows"
+}

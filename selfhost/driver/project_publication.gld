@@ -1,0 +1,140 @@
+import "project_heap.gld"
+import "../../runtime/host/linux_publication.gld"
+
+// Graph is fully loaded BEFORE creating a stage. Missing entry/dependency cannot
+// accidentally become readable merely because its name equals the stage name.
+fn project_publish_emit(stage: str, destination: str, paths: &[u8], sources: &[u8], nodes: &[int], order: &[int]) -> HostPublication {
+    let fd = host_create_new(stage)
+    if fd < 0 { return HostPublication::{status: fd, cleanup: 0} }
+    let status = project_heap_emit(fd, paths, sources, nodes, order)
+    return host_publication_finish(stage, destination, fd, 0 - status)
+}
+
+// Same bounded allocation/reload policy as the stdout driver. Status sign is
+// internal: negative graph error may retry; positive publication error never does.
+fn project_publish_attempt(entry: str, stage: str, destination: str, node_capacity: int, path_capacity: int, source_capacity: int, scratch_capacity: int) -> HostPublication {
+    if node_capacity < 1 or node_capacity > 4096 { return HostPublication::{status: -22, cleanup: 0} }
+    if path_capacity < 1 or path_capacity > 1048576 { return HostPublication::{status: -22, cleanup: 0} }
+    if source_capacity < 1 or source_capacity > 16777216 { return HostPublication::{status: -22, cleanup: 0} }
+    if scratch_capacity < 1 or scratch_capacity > 65536 { return HostPublication::{status: -22, cleanup: 0} }
+    // buf_slice reserves one word per lane even for u8 views. These byte
+    // capacities therefore cost eight times their logical size, by B0 contract.
+    let mut allocation_status: [int; 1] = [0]
+    let paths_owner = owned_try_alloc(path_capacity, &mut allocation_status)
+    if allocation_status[0] < 0 {
+        free_buf(paths_owner)
+        return HostPublication::{status: allocation_status[0], cleanup: 0}
+    }
+    let sources_owner = owned_try_alloc(source_capacity, &mut allocation_status)
+    if allocation_status[0] < 0 {
+        free_buf(sources_owner)
+        free_buf(paths_owner)
+        return HostPublication::{status: allocation_status[0], cleanup: 0}
+    }
+    let nodes_owner = owned_try_alloc(node_capacity * 8, &mut allocation_status)
+    if allocation_status[0] < 0 {
+        free_buf(nodes_owner)
+        free_buf(sources_owner)
+        free_buf(paths_owner)
+        return HostPublication::{status: allocation_status[0], cleanup: 0}
+    }
+    let stack_owner = owned_try_alloc(node_capacity, &mut allocation_status)
+    if allocation_status[0] < 0 {
+        free_buf(stack_owner)
+        free_buf(nodes_owner)
+        free_buf(sources_owner)
+        free_buf(paths_owner)
+        return HostPublication::{status: allocation_status[0], cleanup: 0}
+    }
+    let order_owner = owned_try_alloc(node_capacity, &mut allocation_status)
+    if allocation_status[0] < 0 {
+        free_buf(order_owner)
+        free_buf(stack_owner)
+        free_buf(nodes_owner)
+        free_buf(sources_owner)
+        free_buf(paths_owner)
+        return HostPublication::{status: allocation_status[0], cleanup: 0}
+    }
+    let scratch_owner = owned_try_alloc(scratch_capacity, &mut allocation_status)
+    if allocation_status[0] < 0 {
+        free_buf(scratch_owner)
+        free_buf(order_owner)
+        free_buf(stack_owner)
+        free_buf(nodes_owner)
+        free_buf(sources_owner)
+        free_buf(paths_owner)
+        return HostPublication::{status: allocation_status[0], cleanup: 0}
+    }
+    let paths: &mut [u8] = buf_slice(paths_owner, path_capacity)
+    let sources: &mut [u8] = buf_slice(sources_owner, source_capacity)
+    let nodes: &mut [int] = buf_slice(nodes_owner, node_capacity * 8)
+    let stack: &mut [int] = buf_slice(stack_owner, node_capacity)
+    let order: &mut [int] = buf_slice(order_owner, node_capacity)
+    let scratch: &mut [u8] = buf_slice(scratch_owner, scratch_capacity)
+    let mut state: [int; 4] = [0; 4]
+    let mut code = 0
+    let mut cleanup = 0
+    match project_graph(entry, paths, sources, nodes, &mut state, stack, order, scratch) {
+        Err(error) => { code = error },
+        Ok(loaded) => {
+            let result = project_publish_emit(stage, destination, paths, sources, nodes, order.slice(0, loaded))
+            code = 0 - result.status
+            cleanup = result.cleanup
+        },
+    }
+    // B0 conservatively attaches observer loans to scalar Result payloads.
+    // Reify the finite Linux errno domain as fresh integer constants before
+    // retiring owners. Never return or retain the borrowed payload itself.
+    let mut status = -5
+    let mut cleanup_status = 0
+    if code == 0 { status = 0 }
+    for errno in 1..4096 {
+        if cleanup == 0 - errno { cleanup_status = 0 - errno }
+        if code == errno { status = errno }
+        if code == 0 - errno { status = 0 - errno }
+    }
+    free_buf(scratch_owner)
+    free_buf(order_owner)
+    free_buf(stack_owner)
+    free_buf(nodes_owner)
+    free_buf(sources_owner)
+    free_buf(paths_owner)
+    return HostPublication::{status: status, cleanup: cleanup_status}
+}
+
+fn project_publish_bundle(entry: str, stage: str, destination: str, initial: &[int], limits: &[int]) -> HostPublication {
+    if len(initial) != 4 or len(limits) != 4 { return HostPublication::{status: -22, cleanup: 0} }
+    for i in 0..4 {
+        if initial[i] < 1 or initial[i] > limits[i] { return HostPublication::{status: -22, cleanup: 0} }
+    }
+    if limits[0] > 4096 or limits[1] > 1048576 or limits[2] > 16777216 or limits[3] > 65536 { return HostPublication::{status: -22, cleanup: 0} }
+    let mut nodes = initial[0]
+    let mut paths = initial[1]
+    let mut sources = initial[2]
+    let mut scratch = initial[3]
+    while true {
+        let attempt = project_publish_attempt(entry, stage, destination, nodes, paths, sources, scratch)
+        if attempt.status == 0 { return attempt }
+        if attempt.status > 0 { return HostPublication::{status: 0 - attempt.status, cleanup: attempt.cleanup} }
+        if attempt.status == -7 and nodes < limits[0] {
+            nodes = min(nodes * 2, limits[0])
+        } else if attempt.status == -27 and sources < limits[2] {
+            sources = min(sources * 2, limits[2])
+        } else if attempt.status == -36 and (paths < limits[1] or scratch < limits[3]) {
+            // The bounded graph uses -36 for both path cache and scratch.
+            paths = min(paths * 2, limits[1])
+            scratch = min(scratch * 2, limits[3])
+        } else { return attempt }
+    }
+    return HostPublication::{status: -5, cleanup: 0}
+}
+
+test "R1 publication storage policy fails before stage creation" {
+    let initial: [int; 4] = [1, 1, 1, 1]
+    let short: [int; 3] = [1, 1, 1]
+    let huge: [int; 4] = [4097, 1, 1, 1]
+    let invalid = project_publish_bundle("missing", "not-created", "destination", &short, &initial)
+    assert(invalid.status == -22 and invalid.cleanup == 0)
+    let oversized = project_publish_bundle("missing", "not-created", "destination", &initial, &huge)
+    assert(oversized.status == -22 and oversized.cleanup == 0)
+}

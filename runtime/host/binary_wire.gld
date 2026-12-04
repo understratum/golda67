@@ -1,0 +1,18 @@
+import "linux_bulk_io.gld"
+// Versioned artifact metadata uses nonnegative signed-int-range LE64 values.
+// Payload bytes have no encoding restriction. No native struct/padding dumps.
+fn wire_read_size(bytes: &[u8], at: int) -> Result[int, int] {
+    if at < 0 or at > len(bytes) or len(bytes) - at < 8 { return Err(-22) }
+    if bytes[at + 7] >= 128 { return Err(-75) }
+    let mut value = 0
+    for i in 0..8 { value = value | (i64(bytes[at + i]) << (i * 8)) }
+    return Ok(value)
+}
+fn wire_write_size(fd: int, value: int) -> Result[int, int] {
+    if value < 0 { return Err(-22) }
+    let mut storage: [u8; 8] = [u8(0); 8]
+    let bytes: &mut [u8] = &mut storage
+    for i in 0..8 { bytes[i] = u8((value >> (i * 8)) & 255) }
+    host_write_all(fd, bytes, 0, 8)?
+    return Ok(8)
+}

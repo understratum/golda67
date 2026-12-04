@@ -1,0 +1,43 @@
+// Linux x86-64 timespec byte record; decoding/conversion itself is portable.
+// Nanoseconds are nonnegative signed int. No wraparound or wall-clock meaning.
+fn host_clock_combine(seconds: int, nanoseconds: int) -> Result[int, int] {
+    if seconds < 0 or nanoseconds < 0 or nanoseconds >= 1000000000 { return Err(-22) }
+    if seconds > 9223372036 { return Err(-75) }
+    if seconds == 9223372036 and nanoseconds > 854775807 { return Err(-75) }
+    return Ok(seconds * 1000000000 + nanoseconds)
+}
+fn host_clock_word(bytes: &[u8], at: int[0..8]) -> int {
+    let mut value = 0
+    for i in 0..8 { value = value | (i64(bytes[at + i]) << (i * 8)) }
+    return value
+}
+fn host_clock_decode(bytes: &[u8], used: int) -> Result[int, int] {
+    if used != 16 or len(bytes) < 16 { return Err(-22) }
+    return host_clock_combine(host_clock_word(bytes, 0), host_clock_word(bytes, 8))
+}
+fn host_clock_elapsed(start: int, end: int) -> Result[int, int] {
+    if start < 0 or end < start { return Err(-22) }
+    return Ok(end - start)
+}
+
+test "R1 clock conversion checks signed nanosecond overflow" {
+    assert(host_clock_combine(0, 0).unwrap_or(-1) == 0)
+    assert(host_clock_combine(1, 234567890).unwrap_or(-1) == 1234567890)
+    assert(host_clock_combine(9223372036, 854775807).unwrap_or(-1) == 9223372036854775807)
+    assert(host_clock_combine(9223372036, 854775808).is_err())
+    assert(host_clock_combine(9223372037, 0).is_err())
+    assert(host_clock_combine(-1, 0).is_err())
+    assert(host_clock_combine(0, -1).is_err())
+    assert(host_clock_combine(0, 1000000000).is_err())
+}
+test "R1 timespec extent and elapsed domain are explicit" {
+    let bytes: [u8; 16] = [u8(0); 16]
+    assert(host_clock_decode(&bytes, 16).unwrap_or(-1) == 0)
+    assert(host_clock_decode(&bytes, 15).is_err())
+    assert(host_clock_decode(&bytes, 17).is_err())
+    assert(host_clock_decode((&bytes).slice(0, 15), 16).is_err())
+    assert(host_clock_elapsed(0, 9223372036854775807).unwrap_or(-1) == 9223372036854775807)
+    assert(host_clock_elapsed(123, 123).unwrap_or(-1) == 0)
+    assert(host_clock_elapsed(124, 123).is_err())
+    assert(host_clock_elapsed(-1, 123).is_err())
+}

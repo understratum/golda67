@@ -1,0 +1,2893 @@
+use std::collections::{HashMap, HashSet};
+
+use crate::ast::{
+    BinOp, Interval, LocalSlot, SirCfgBlock, SirCfgTerm, SirExpr, SirFunc, SirStmt,
+    SuperoptReport, Type, UnaryOp,
+};
+use crate::stdlib::StdFn;
+use crate::superopt::is_side_effect_free;
+
+/// SSA-Lite Value Numbering + MemorySSA + GVN + Store-to-Load Forwarding + DSE + LICM +
+/// Runtime Loop-Invariant Granlund-Montgomery Divider Hoisting (`src/ssa_opt.rs`).
+///
+/// Key Insight (Item #8): Golda has NO raw pointers and `OwnedBuf` is strictly linear, so
+/// distinct local slots (`base_slot_a != base_slot_b`) are **`noalias` by construction**
+/// without needing Andersen/Steensgaard whole-program points-to analysis!
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ValueKey {
+    Int(i64),
+    FloatBits(u64),
+    Bool(bool),
+    Str(usize),
+    SlotVer(usize, u32), // SSA version `(slot, def_version)`
+    Unary(UnaryOp, Box<ValueKey>),
+    Bin(BinOp, Box<ValueKey>, Box<ValueKey>),
+    AndNot(Box<ValueKey>, Box<ValueKey>),
+    Blsr(Box<ValueKey>),
+    Blsi(Box<ValueKey>),
+    Popcnt(Box<ValueKey>),
+    Lea(Option<Box<ValueKey>>, Box<ValueKey>, u8, i32),
+    /// MemorySSA-versioned array element `(base_slot, mem_version, idx_key)`
+    MemLoad(usize, u32, Box<ValueKey>),
+    /// MemorySSA-versioned linear `OwnedBuf` element `(buf_slot, mem_version, idx_key)`
+    BufLoad(usize, u32, Box<ValueKey>),
+}
+
+#[derive(Default, Clone)]
+struct SsaMemState {
+    /// Current SSA version of each scalar local slot
+    scalar_ver: HashMap<usize, u32>,
+    /// Current MemorySSA `MemoryDef` version per `noalias` memory object (`base_slot`)
+    mem_ver: HashMap<usize, u32>,
+    /// Value numbering table: maps canonical `ValueKey` -> `(SirExpr, defining_slot_and_ver)`
+    gvn_available: HashMap<ValueKey, (usize, u32)>,
+    /// Known scalar constants at current SSA version
+    const_val: HashMap<(usize, u32), SirExpr>,
+    /// SSA scalar copy-propagation table: `(slot, ver) -> (src_slot, src_ver)`
+    copy_alias: HashMap<(usize, u32), (usize, u32)>,
+    /// MemorySSA Store-to-Load table: `(base_slot, mem_ver, idx_key) -> stored pure SirExpr`
+    store_forward: HashMap<(usize, u32, ValueKey), SirExpr>,
+}
+
+impl SsaMemState {
+    fn ver(&self, slot: usize) -> u32 {
+        self.scalar_ver.get(&slot).copied().unwrap_or(0)
+    }
+
+    fn bump_scalar(&mut self, slot: usize) -> u32 {
+        let next = self.ver(slot) + 1;
+        self.scalar_ver.insert(slot, next);
+        // Invalidate store-forward entries whose stored expression reads old `slot`
+        self.store_forward
+            .retain(|_, expr| !expr_reads_slot(expr, slot));
+        next
+    }
+
+    fn mem_version(&self, base_slot: usize) -> u32 {
+        self.mem_ver.get(&base_slot).copied().unwrap_or(0)
+    }
+
+    fn bump_mem(&mut self, base_slot: usize) -> u32 {
+        let next = self.mem_version(base_slot) + 1;
+        self.mem_ver.insert(base_slot, next);
+        next
+    }
+
+    fn value_key(&self, e: &SirExpr) -> Option<ValueKey> {
+        match e {
+            SirExpr::Int(v) => Some(ValueKey::Int(*v)),
+            SirExpr::FloatBits(b) => Some(ValueKey::FloatBits(*b)),
+            SirExpr::Bool(b) => Some(ValueKey::Bool(*b)),
+            SirExpr::StrId(s) => Some(ValueKey::Str(*s)),
+            SirExpr::Var(s) => {
+                let sv = self.ver(*s);
+                if let Some(c) = self.const_val.get(&(*s, sv)) {
+                    return self.value_key(c);
+                }
+                Some(ValueKey::SlotVer(*s, sv))
+            }
+            SirExpr::Unary { op, expr: a } => Some(ValueKey::Unary(*op, Box::new(self.value_key(a)?))),
+            SirExpr::Binary { op, lhs, rhs, .. }
+                if !matches!(op, BinOp::And | BinOp::Or | BinOp::Div | BinOp::Rem) =>
+            {
+                let mut lk = self.value_key(lhs)?;
+                let mut rk = self.value_key(rhs)?;
+                if matches!(
+                    op,
+                    BinOp::Add | BinOp::Mul | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Eq | BinOp::Ne
+                ) && format!("{lk:?}") > format!("{rk:?}")
+                {
+                    std::mem::swap(&mut lk, &mut rk);
+                }
+                Some(ValueKey::Bin(*op, Box::new(lk), Box::new(rk)))
+            }
+            SirExpr::AndNot(a, b) => Some(ValueKey::AndNot(
+                Box::new(self.value_key(a)?),
+                Box::new(self.value_key(b)?),
+            )),
+            SirExpr::Blsr(a) => Some(ValueKey::Blsr(Box::new(self.value_key(a)?))),
+            SirExpr::Blsi(a) => Some(ValueKey::Blsi(Box::new(self.value_key(a)?))),
+            SirExpr::Popcnt(a) => Some(ValueKey::Popcnt(Box::new(self.value_key(a)?))),
+            SirExpr::Lea {
+                base,
+                index,
+                scale,
+                disp,
+            } => {
+                let bk = match base {
+                    Some(b) => Some(Box::new(self.value_key(b)?)),
+                    None => None,
+                };
+                Some(ValueKey::Lea(bk, Box::new(self.value_key(index)?), *scale, *disp))
+            }
+            SirExpr::Index { base_slot, idx, .. } => {
+                let ik = self.value_key(idx)?;
+                Some(ValueKey::MemLoad(
+                    *base_slot,
+                    self.mem_version(*base_slot),
+                    Box::new(ik),
+                ))
+            }
+            SirExpr::StdCall {
+                func: StdFn::BufRead,
+                args,
+            } if args.len() == 2 => {
+                if let SirExpr::Var(buf_slot) = &args[0] {
+                    let ik = self.value_key(&args[1])?;
+                    return Some(ValueKey::BufLoad(
+                        *buf_slot,
+                        self.mem_version(*buf_slot),
+                        Box::new(ik),
+                    ));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+pub fn run_ssa_mem_licm_dce(func: &mut SirFunc, report: &mut SuperoptReport) {
+    // 1. Dead Store Elimination (DSE) on overwritten adjacent stores & dead local stores
+    run_dse_block(&mut func.body, report);
+
+    // 2. SSA-Lite + MemorySSA Store-to-Load Forwarding + Memory-aware GVN
+    let mut state = SsaMemState::default();
+    run_gvn_memssa_block(&mut func.body, &mut func.locals, &mut state, report);
+
+    // 3. LICM + Runtime Loop-Invariant Expensive-Op (Granlund-Montgomery Divider) Hoisting!
+    let mut body = std::mem::take(&mut func.body);
+    body = run_licm_and_runtime_hoist(body, &mut func.locals, report);
+
+    // 3b. Zero-register `len(text)` rematerialization for immutable `str` param 0 (`rsi` in leaf DFAs!)
+    if let Some((_, Type::Str, p0)) = func.params.first() {
+        let p0 = *p0;
+        if count_slot_writes(&body, p0) == 0 {
+            for idx in 0..body.len() {
+                let cand = match &body[idx] {
+                    SirStmt::Let {
+                        slot,
+                        init:
+                            SirExpr::StdCall {
+                                func: StdFn::StrLen,
+                                args,
+                            },
+                    } if args.len() == 1 && args[0] == SirExpr::Var(p0) => {
+                        Some((*slot, SirExpr::StdCall {
+                            func: StdFn::StrLen,
+                            args: vec![SirExpr::Var(p0)],
+                        }))
+                    }
+                    _ => None,
+                };
+                if let Some((n_slot, repl)) = cand {
+                    if count_slot_writes(&body[(idx + 1)..], n_slot) == 0 {
+                        replace_slot_with_expr_in_stmts(&mut body[(idx + 1)..], n_slot, &repl);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3c. Single-block `CfgGraph` branch-temp forwarding (`tmp = expr; Branch(cond(tmp))` -> `Branch(cond(expr))`):
+    //     eliminates temporary VM scratch registers (e.g. `regs[2]` in Collatz/GCD) so pure leaves fit in
+    //     volatile `r8, r9` with zero callee-saves and zero stack frame on both Linux ELF64 and Windows PE32+!
+    fold_cfg_block_local_branch_temps(&mut body, func.params.len(), &func.locals, report);
+
+    // 4. Whole-function dead scalar slot pruning (`Let` + `Assign` on slots with 0 reads anywhere)
+    //    + adjacent `Let s = 0; Assign s = val` collapse + recursive DCE!
+    let param_slots: HashSet<usize> = func.params.iter().map(|(_, _, ps)| *ps).collect();
+    for _ in 0..3 {
+        let mut global_reads = HashSet::new();
+        collect_read_slots_stmts(&body, &mut global_reads);
+        let mut changed = false;
+        body = prune_unread_and_collapse_stmts(body, &global_reads, &param_slots, report, &mut changed);
+        if !changed {
+            break;
+        }
+    }
+    body = run_dce_stmts(body, report);
+    func.body = body;
+}
+
+fn expr_is_trap_free_pure(e: &SirExpr) -> bool {
+    match e {
+        SirExpr::Int(_) | SirExpr::FloatBits(_) | SirExpr::Bool(_) | SirExpr::StrId(_) | SirExpr::Var(_) => true,
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a) => expr_is_trap_free_pure(a),
+        SirExpr::Binary { op, lhs, rhs, .. } => {
+            !matches!(op, BinOp::Div | BinOp::Rem)
+                && expr_is_trap_free_pure(lhs)
+                && expr_is_trap_free_pure(rhs)
+        }
+        SirExpr::Lea { base, index, .. } => {
+            base.as_ref().is_none_or(|b| expr_is_trap_free_pure(b)) && expr_is_trap_free_pure(index)
+        }
+        _ => false,
+    }
+}
+
+fn stmt_reads_slot(s: &SirStmt, target: usize) -> bool {
+    let mut r = HashSet::new();
+    collect_read_slots_stmts(std::slice::from_ref(s), &mut r);
+    r.contains(&target)
+}
+
+fn fold_cfg_block_local_branch_temps(
+    body: &mut [SirStmt],
+    num_params: usize,
+    locals: &[crate::ast::LocalSlot],
+    report: &mut SuperoptReport,
+) {
+    let has_cfg = body.iter().any(|s| matches!(s, SirStmt::CfgGraph { .. }));
+    if !has_cfg {
+        return;
+    }
+    for cand in num_params..locals.len() {
+        if locals[cand].qword_count != 1 || locals[cand].ty.is_fat_ptr() {
+            continue;
+        }
+        let mut ok = true;
+        let mut found_fold = false;
+        for st in body.iter() {
+            match st {
+                SirStmt::Let {
+                    slot,
+                    init: SirExpr::Int(_) | SirExpr::Bool(_),
+                } if *slot == cand => {}
+                SirStmt::CfgGraph { blocks, .. } => {
+                    for b in blocks {
+                        let n = b.stmts.len();
+                        let last_is_cand_assign = n > 0
+                            && matches!(
+                                &b.stmts[n - 1],
+                                SirStmt::Assign { slot, val }
+                                    if *slot == cand
+                                        && !stmt_reads_slot(&SirStmt::Expr(val.clone()), cand)
+                                        && expr_is_trap_free_pure(val)
+                            );
+                        let prefix_end = if last_is_cand_assign { n - 1 } else { n };
+                        for ps in &b.stmts[..prefix_end] {
+                            if stmt_reads_slot(ps, cand) || count_slot_writes(std::slice::from_ref(ps), cand) > 0 {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                        if last_is_cand_assign {
+                            match &b.term {
+                                SirCfgTerm::Branch { cond, .. }
+                                    if stmt_reads_slot(&SirStmt::Expr(cond.clone()), cand) =>
+                                {
+                                    found_fold = true;
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        } else {
+                            let term_reads = match &b.term {
+                                SirCfgTerm::Branch { cond: e, .. }
+                                | SirCfgTerm::Return(Some(e)) => {
+                                    stmt_reads_slot(&SirStmt::Expr(e.clone()), cand)
+                                }
+                                _ => false,
+                            };
+                            if term_reads {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                other => {
+                    if stmt_reads_slot(other, cand)
+                        || count_slot_writes(std::slice::from_ref(other), cand) > 0
+                    {
+                        ok = false;
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if ok && found_fold {
+            for st in body.iter_mut() {
+                if let SirStmt::CfgGraph { blocks, .. } = st {
+                    for b in blocks.iter_mut() {
+                        let should_pop = matches!(
+                            b.stmts.last(),
+                            Some(SirStmt::Assign { slot, .. }) if *slot == cand
+                        );
+                        if should_pop {
+                            if let Some(SirStmt::Assign { val, .. }) = b.stmts.pop() {
+                                if let SirCfgTerm::Branch { cond, .. } = &mut b.term {
+                                    subst_var_sentinel_expr(cond, cand, &val);
+                                    report.ssa_gvn_eliminations += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn replace_slot_with_expr_in_stmts(stmts: &mut [SirStmt], slot: usize, repl: &SirExpr) {
+    let target = SirExpr::Var(slot);
+    for s in stmts.iter_mut() {
+        match s {
+            SirStmt::Let { init: e, .. }
+            | SirStmt::Assign { val: e, .. }
+            | SirStmt::FieldAssign { val: e, .. }
+            | SirStmt::Expr(e)
+            | SirStmt::Return(Some(e)) => replace_exact_subexpr(e, &target, usize::MAX),
+            _ => {}
+        }
+        subst_var_sentinel_stmt(s, slot, repl);
+    }
+}
+
+fn subst_var_sentinel_expr(e: &mut SirExpr, slot: usize, repl: &SirExpr) {
+    if matches!(e, SirExpr::Var(v) if *v == slot || *v == usize::MAX) {
+        *e = repl.clone();
+        return;
+    }
+    match e {
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a)
+        | SirExpr::Index { idx: a, .. }
+        | SirExpr::ArrayRepeat { val: a, .. } => subst_var_sentinel_expr(a, slot, repl),
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => {
+            subst_var_sentinel_expr(lhs, slot, repl);
+            subst_var_sentinel_expr(rhs, slot, repl);
+        }
+        SirExpr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        }
+        | SirExpr::Fma { a, b, c }
+        | SirExpr::Clamp(a, b, c) => {
+            subst_var_sentinel_expr(a, slot, repl);
+            subst_var_sentinel_expr(b, slot, repl);
+            subst_var_sentinel_expr(c, slot, repl);
+        }
+        SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
+            for a in args {
+                subst_var_sentinel_expr(a, slot, repl);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn subst_var_sentinel_stmt(s: &mut SirStmt, slot: usize, repl: &SirExpr) {
+    match s {
+        SirStmt::Let { init: e, .. }
+        | SirStmt::Assign { val: e, .. }
+        | SirStmt::FieldAssign { val: e, .. }
+        | SirStmt::Expr(e)
+        | SirStmt::Return(Some(e)) => subst_var_sentinel_expr(e, slot, repl),
+        SirStmt::IndexAssign { idx, val, .. } => {
+            subst_var_sentinel_expr(idx, slot, repl);
+            subst_var_sentinel_expr(val, slot, repl);
+        }
+        SirStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            subst_var_sentinel_expr(cond, slot, repl);
+            for x in then_body {
+                subst_var_sentinel_stmt(x, slot, repl);
+            }
+            for x in else_body {
+                subst_var_sentinel_stmt(x, slot, repl);
+            }
+        }
+        SirStmt::While { cond, body } => {
+            subst_var_sentinel_expr(cond, slot, repl);
+            for x in body {
+                subst_var_sentinel_stmt(x, slot, repl);
+            }
+        }
+        SirStmt::ForRange {
+            start, end, body, ..
+        } => {
+            subst_var_sentinel_expr(start, slot, repl);
+            subst_var_sentinel_expr(end, slot, repl);
+            for x in body {
+                subst_var_sentinel_stmt(x, slot, repl);
+            }
+        }
+        SirStmt::Switch {
+            scrut,
+            cases,
+            default_body,
+        } => {
+            subst_var_sentinel_expr(scrut, slot, repl);
+            for (_, b) in cases {
+                for x in b {
+                    subst_var_sentinel_stmt(x, slot, repl);
+                }
+            }
+            for x in default_body {
+                subst_var_sentinel_stmt(x, slot, repl);
+            }
+        }
+        SirStmt::CfgGraph { blocks, .. } => {
+            for b in blocks {
+                for x in &mut b.stmts {
+                    subst_var_sentinel_stmt(x, slot, repl);
+                }
+                match &mut b.term {
+                    SirCfgTerm::Branch { cond, .. } => subst_var_sentinel_expr(cond, slot, repl),
+                    SirCfgTerm::Return(Some(e)) => subst_var_sentinel_expr(e, slot, repl),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn run_dse_block(stmts: &mut Vec<SirStmt>, report: &mut SuperoptReport) {
+    for s in stmts.iter_mut() {
+        match s {
+            SirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                run_dse_block(then_body, report);
+                run_dse_block(else_body, report);
+            }
+            SirStmt::ForRange { body, .. } | SirStmt::While { body, .. } => {
+                run_dse_block(body, report);
+            }
+            SirStmt::Switch {
+                cases,
+                default_body,
+                ..
+            } => {
+                for (_, cb) in cases.iter_mut() {
+                    run_dse_block(cb, report);
+                }
+                run_dse_block(default_body, report);
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for b in blocks.iter_mut() {
+                    run_dse_block(&mut b.stmts, report);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Eliminate overwritten stores `arr[idx] = v1; ... arr[idx] = v2` with no intervening read of `arr`!
+    let mut idx = 0;
+    while idx + 1 < stmts.len() {
+        let kill_current = match (&stmts[idx], &stmts[idx + 1]) {
+            (
+                SirStmt::IndexAssign {
+                    base_slot: b1,
+                    idx: i1,
+                    val: v1,
+                },
+                SirStmt::IndexAssign {
+                    base_slot: b2,
+                    idx: i2,
+                    val: v2,
+                },
+            ) if b1 == b2
+                && is_side_effect_free(i1)
+                && is_side_effect_free(v1)
+                && same_trivial_expr(i1, i2)
+                && !expr_reads_slot(i2, *b1)
+                && !expr_reads_slot(v2, *b1) =>
+            {
+                true
+            }
+            (
+                SirStmt::FieldAssign {
+                    base_slot: b1,
+                    offset_slots: o1,
+                    val: v1,
+                },
+                SirStmt::FieldAssign {
+                    base_slot: b2,
+                    offset_slots: o2,
+                    val: v2,
+                },
+            ) if b1 == b2 && o1 == o2 && is_side_effect_free(v1) && !expr_reads_slot(v2, *b1) => {
+                true
+            }
+            // Scalar dead-overwrite: `x = v1; x = v2` where `v2` doesn't read `x`!
+            (SirStmt::Assign { slot: s1, val: v1 }, SirStmt::Assign { slot: s2, val: v2 })
+                if s1 == s2 && is_side_effect_free(v1) && !expr_reads_slot(v2, *s1) =>
+            {
+                true
+            }
+            _ => false,
+        };
+
+        if kill_current {
+            stmts.remove(idx);
+            report.dse_eliminations += 1;
+            report.estimated_cycles_saved += 6;
+        } else {
+            idx += 1;
+        }
+    }
+
+    // Eliminate block-local trailing dead scalar assignments (`let mut x = ...; ...; x = 0` with no read of `x` after `idx`)!
+    let mut local_lets = HashSet::new();
+    let mut i = 0;
+    while i < stmts.len() {
+        if let SirStmt::Let { slot, .. } = &stmts[i] {
+            local_lets.insert(*slot);
+            i += 1;
+            continue;
+        }
+        if let SirStmt::Assign { slot, val } = &stmts[i] {
+            if local_lets.contains(slot) && is_side_effect_free(val) {
+                let mut later_reads = HashSet::new();
+                collect_read_slots_stmts(&stmts[i + 1..], &mut later_reads);
+                if !later_reads.contains(slot) {
+                    stmts.remove(i);
+                    report.dse_eliminations += 1;
+                    report.estimated_cycles_saved += 6;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn run_gvn_memssa_block(
+    stmts: &mut [SirStmt],
+    locals: &mut Vec<LocalSlot>,
+    state: &mut SsaMemState,
+    report: &mut SuperoptReport,
+) {
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            SirStmt::Let { slot, init } => {
+                rewrite_expr_gvn_mem(init, state, report);
+                let mut expr_mems = HashSet::new();
+                collect_expr_mem_mutations(init, locals.len(), &mut expr_mems);
+                for m in expr_mems {
+                    state.bump_mem(m);
+                }
+                let vk = state.value_key(init);
+                let new_ver = state.bump_scalar(*slot);
+                if matches!(init, SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::FloatBits(_)) {
+                    state.const_val.insert((*slot, new_ver), init.clone());
+                } else if let SirExpr::Var(src) = init {
+                    if *src != *slot
+                        && locals[*slot].ty == locals[*src].ty
+                        && matches!(
+                            locals[*slot].ty,
+                            Type::Int(_)
+                                | Type::BitInt { .. }
+                                | Type::Bool
+                                | Type::Enum(_)
+                                | Type::Float(_)
+                                | Type::F32
+                        )
+                    {
+                        state
+                            .copy_alias
+                            .insert((*slot, new_ver), (*src, state.ver(*src)));
+                    }
+                } else if let Some(k) = vk {
+                    // Record non-trivial available expression for GVN!
+                    if !matches!(k, ValueKey::SlotVer(_, _))
+                        && !matches!(
+                            locals[*slot].ty,
+                            Type::Array(_, _) | Type::Struct(_) | Type::Str | Type::Slice { .. }
+                        )
+                    {
+                        state.gvn_available.insert(k, (*slot, new_ver));
+                    }
+                }
+            }
+            SirStmt::Assign { slot, val } => {
+                rewrite_expr_gvn_mem(val, state, report);
+                let mut expr_mems = HashSet::new();
+                collect_expr_mem_mutations(val, locals.len(), &mut expr_mems);
+                for m in expr_mems {
+                    state.bump_mem(m);
+                }
+                let vk = state.value_key(val);
+                let new_ver = state.bump_scalar(*slot);
+                if matches!(val, SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::FloatBits(_)) {
+                    state.const_val.insert((*slot, new_ver), val.clone());
+                } else if let Some(k) = vk {
+                    if !matches!(k, ValueKey::SlotVer(_, _))
+                        && !matches!(
+                            locals[*slot].ty,
+                            Type::Array(_, _) | Type::Struct(_) | Type::Str | Type::Slice { .. }
+                        )
+                    {
+                        state.gvn_available.insert(k, (*slot, new_ver));
+                    }
+                }
+            }
+            SirStmt::IndexAssign {
+                base_slot,
+                idx,
+                val,
+            } => {
+                rewrite_expr_gvn_mem(idx, state, report);
+                rewrite_expr_gvn_mem(val, state, report);
+                let new_mver = state.bump_mem(*base_slot);
+                if is_cheap_forwardable(val) {
+                    if let Some(ik) = state.value_key(idx) {
+                        state
+                            .store_forward
+                            .insert((*base_slot, new_mver, ik), val.clone());
+                    }
+                }
+            }
+            SirStmt::Expr(SirExpr::StdCall {
+                func: StdFn::BufWrite,
+                args,
+            }) if args.len() == 3 => {
+                for a in args.iter_mut() {
+                    rewrite_expr_gvn_mem(a, state, report);
+                }
+                if let SirExpr::Var(buf_slot) = &args[0] {
+                    let bslot = *buf_slot;
+                    let new_mver = state.bump_mem(bslot);
+                    if is_cheap_forwardable(&args[2]) {
+                        if let Some(ik) = state.value_key(&args[1]) {
+                            state
+                                .store_forward
+                                .insert((bslot, new_mver, ik), args[2].clone());
+                        }
+                    }
+                }
+            }
+            SirStmt::FieldAssign { base_slot, val, .. } => {
+                rewrite_expr_gvn_mem(val, state, report);
+                state.bump_mem(*base_slot);
+            }
+            SirStmt::Expr(e) | SirStmt::Return(Some(e)) => {
+                rewrite_expr_gvn_mem(e, state, report);
+                let mut expr_mems = HashSet::new();
+                collect_expr_mem_mutations(e, locals.len(), &mut expr_mems);
+                for m in expr_mems {
+                    state.bump_mem(m);
+                }
+            }
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                rewrite_expr_gvn_mem(cond, state, report);
+                let mut then_st = state.clone();
+                let mut else_st = state.clone();
+                run_gvn_memssa_block(then_body, locals, &mut then_st, report);
+                run_gvn_memssa_block(else_body, locals, &mut else_st, report);
+                // MemoryPhi / ScalarPhi conservative merge: bump any slot/memory mutated in either branch!
+                let mut mutated_scalars = HashSet::new();
+                let mut mutated_mems = HashSet::new();
+                collect_mutations(then_body, &mut mutated_scalars, &mut mutated_mems);
+                collect_mutations(else_body, &mut mutated_scalars, &mut mutated_mems);
+                for s in mutated_scalars {
+                    state.bump_scalar(s);
+                }
+                for m in mutated_mems {
+                    state.bump_mem(m);
+                }
+            }
+            SirStmt::ForRange {
+                iter_slot,
+                start,
+                end,
+                body,
+            } => {
+                rewrite_expr_gvn_mem(start, state, report);
+                rewrite_expr_gvn_mem(end, state, report);
+                let mut mutated_scalars = HashSet::new();
+                let mut mutated_mems = HashSet::new();
+                mutated_scalars.insert(*iter_slot);
+                collect_mutations(body, &mut mutated_scalars, &mut mutated_mems);
+                for &s in &mutated_scalars {
+                    state.bump_scalar(s);
+                }
+                for &m in &mutated_mems {
+                    state.bump_mem(m);
+                }
+                let mut loop_state = state.clone();
+                run_gvn_memssa_block(body, locals, &mut loop_state, report);
+                for s in mutated_scalars {
+                    state.bump_scalar(s);
+                }
+                for m in mutated_mems {
+                    state.bump_mem(m);
+                }
+            }
+            SirStmt::While { cond, body } => {
+                let mut mutated_scalars = HashSet::new();
+                let mut mutated_mems = HashSet::new();
+                collect_mutations(body, &mut mutated_scalars, &mut mutated_mems);
+                for &s in &mutated_scalars {
+                    state.bump_scalar(s);
+                }
+                for &m in &mutated_mems {
+                    state.bump_mem(m);
+                }
+                rewrite_expr_gvn_mem(cond, state, report);
+                let mut loop_state = state.clone();
+                run_gvn_memssa_block(body, locals, &mut loop_state, report);
+                for s in mutated_scalars {
+                    state.bump_scalar(s);
+                }
+                for m in mutated_mems {
+                    state.bump_mem(m);
+                }
+            }
+            SirStmt::Switch {
+                scrut,
+                cases,
+                default_body,
+            } => {
+                rewrite_expr_gvn_mem(scrut, state, report);
+                let mut mutated_scalars = HashSet::new();
+                let mut mutated_mems = HashSet::new();
+                for (_, cb) in cases.iter_mut() {
+                    let mut arm_st = state.clone();
+                    run_gvn_memssa_block(cb, locals, &mut arm_st, report);
+                    collect_mutations(cb, &mut mutated_scalars, &mut mutated_mems);
+                }
+                let mut def_st = state.clone();
+                run_gvn_memssa_block(default_body, locals, &mut def_st, report);
+                collect_mutations(default_body, &mut mutated_scalars, &mut mutated_mems);
+                for s in mutated_scalars {
+                    state.bump_scalar(s);
+                }
+                for m in mutated_mems {
+                    state.bump_mem(m);
+                }
+            }
+            SirStmt::SimdVecLoop { dst_slot, .. } => {
+                state.bump_mem(*dst_slot);
+            }
+            SirStmt::CfgGraph { entry, blocks } => {
+                let mut mutated_scalars = HashSet::new();
+                let mut mutated_mems = HashSet::new();
+                for b in blocks.iter() {
+                    collect_mutations(&b.stmts, &mut mutated_scalars, &mut mutated_mems);
+                }
+                for &s in &mutated_scalars {
+                    state.bump_scalar(s);
+                }
+                for &m in &mutated_mems {
+                    state.bump_mem(m);
+                }
+                for b in blocks.iter_mut() {
+                    let mut blk_st = state.clone();
+                    run_gvn_memssa_block(&mut b.stmts, locals, &mut blk_st, report);
+                    match &mut b.term {
+                        SirCfgTerm::Branch { cond, .. } => {
+                            rewrite_expr_gvn_mem(cond, &blk_st, report);
+                        }
+                        SirCfgTerm::Return(Some(e)) => {
+                            rewrite_expr_gvn_mem(e, &blk_st, report);
+                        }
+                        _ => {}
+                    }
+                }
+                hoist_cfg_branch_chain_loads(*entry, blocks, locals, &mutated_mems, report);
+                dedup_identical_cfg_blocks(entry, blocks, report);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Tail-merging / Identical Basic Block ICF on `SirStmt::CfgGraph`:
+/// Collapses duplicate trampoline/exit blocks with identical `(stmts, term)` into a single block,
+/// preferring the candidate that immediately precedes its `Jump(t)` target so `Jump(t)` falls through!
+fn dedup_identical_cfg_blocks(
+    entry: &mut usize,
+    blocks: &mut Vec<SirCfgBlock>,
+    report: &mut SuperoptReport,
+) {
+    for _ in 0..4 {
+        let mut groups: HashMap<(Vec<SirStmt>, SirCfgTerm), Vec<usize>> = HashMap::new();
+        for (idx, b) in blocks.iter().enumerate() {
+            groups
+                .entry((b.stmts.clone(), b.term.clone()))
+                .or_default()
+                .push(idx);
+        }
+        let mut remap: HashMap<usize, usize> = HashMap::new();
+        for ((_, term), idxs) in &groups {
+            if idxs.len() < 2 {
+                continue;
+            }
+            // Prefer the block `idx` whose next neighbor `blocks[idx + 1]` is its `Jump(t)` fallthrough!
+            let mut canon_idx = idxs[0];
+            if let SirCfgTerm::Jump(t) = term {
+                for &idx in idxs {
+                    if blocks.get(idx + 1).is_some_and(|nb| nb.id == *t) {
+                        canon_idx = idx;
+                        break;
+                    }
+                }
+            }
+            let canon_id = blocks[canon_idx].id;
+            for &idx in idxs {
+                if idx != canon_idx {
+                    remap.insert(blocks[idx].id, canon_id);
+                }
+            }
+        }
+        if remap.is_empty() {
+            break;
+        }
+        if let Some(&new_e) = remap.get(entry) {
+            *entry = new_e;
+        }
+        for b in blocks.iter_mut() {
+            match &mut b.term {
+                SirCfgTerm::Jump(t) => {
+                    if let Some(&nt) = remap.get(t) {
+                        *t = nt;
+                    }
+                }
+                SirCfgTerm::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    if let Some(&nt) = remap.get(then_bb) {
+                        *then_bb = nt;
+                    }
+                    if let Some(&ne) = remap.get(else_bb) {
+                        *else_bb = ne;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let before = blocks.len();
+        blocks.retain(|b| !remap.contains_key(&b.id));
+        // Maintain strict `blocks[idx].id == idx` invariant required by `codegen` & `trust`!
+        let mut dense_map: HashMap<usize, usize> = HashMap::with_capacity(blocks.len());
+        for (new_idx, b) in blocks.iter_mut().enumerate() {
+            dense_map.insert(b.id, new_idx);
+            b.id = new_idx;
+        }
+        if let Some(&ne) = dense_map.get(entry) {
+            *entry = ne;
+        }
+        for b in blocks.iter_mut() {
+            match &mut b.term {
+                SirCfgTerm::Jump(t) => {
+                    if let Some(&nt) = dense_map.get(t) {
+                        *t = nt;
+                    }
+                }
+                SirCfgTerm::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    if let Some(&nt) = dense_map.get(then_bb) {
+                        *then_bb = nt;
+                    }
+                    if let Some(&ne) = dense_map.get(else_bb) {
+                        *else_bb = ne;
+                    }
+                }
+                _ => {}
+            }
+        }
+        report.ssa_gvn_eliminations += before.saturating_sub(blocks.len());
+    }
+}
+
+fn extract_pure_cfg_load_in_cmp(cond: &SirExpr, mutated_mems: &HashSet<usize>) -> Option<SirExpr> {
+    let check = |e: &SirExpr| -> Option<SirExpr> {
+        match e {
+            SirExpr::StdCall {
+                func: StdFn::StrByteAt | StdFn::SliceGet { .. },
+                args,
+            } if args.len() == 2 => {
+                if let SirExpr::Var(s) = &args[0] {
+                    if !mutated_mems.contains(s) && is_side_effect_free(&args[1]) {
+                        return Some(e.clone());
+                    }
+                }
+                None
+            }
+            SirExpr::Index { base_slot, idx, .. } => {
+                if !mutated_mems.contains(base_slot) && is_side_effect_free(idx) {
+                    Some(e.clone())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+    if let SirExpr::Binary {
+        op: BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge,
+        lhs,
+        rhs,
+        ..
+    } = cond
+    {
+        check(lhs).or_else(|| check(rhs))
+    } else {
+        None
+    }
+}
+
+fn expr_contains_exact_subexpr(expr: &SirExpr, target: &SirExpr) -> bool {
+    if expr == target {
+        return true;
+    }
+    match expr {
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a) => expr_contains_exact_subexpr(a, target),
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => {
+            expr_contains_exact_subexpr(lhs, target) || expr_contains_exact_subexpr(rhs, target)
+        }
+        SirExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            expr_contains_exact_subexpr(cond, target)
+                || expr_contains_exact_subexpr(then_val, target)
+                || expr_contains_exact_subexpr(else_val, target)
+        }
+        _ => false,
+    }
+}
+
+fn replace_exact_subexpr(expr: &mut SirExpr, target: &SirExpr, slot: usize) {
+    if expr == target {
+        *expr = SirExpr::Var(slot);
+        return;
+    }
+    match expr {
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a) => replace_exact_subexpr(a, target, slot),
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => {
+            replace_exact_subexpr(lhs, target, slot);
+            replace_exact_subexpr(rhs, target, slot);
+        }
+        SirExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        } => {
+            replace_exact_subexpr(cond, target, slot);
+            replace_exact_subexpr(then_val, target, slot);
+            replace_exact_subexpr(else_val, target, slot);
+        }
+        _ => {}
+    }
+}
+
+/// Dominated single-predecessor branch-chain load CSE for `SirStmt::CfgGraph`
+/// (e.g. `3rd Futamura Projection` regex/lexer DFAs testing `str_byte_at(text, pos)` against
+/// `'a'`, `'b'`, `'c'` across single-pred empty-stmt decision states): hoists the byte/element
+/// load once into a register-allocated local at the chain head!
+fn hoist_cfg_branch_chain_loads(
+    entry: usize,
+    blocks: &mut [SirCfgBlock],
+    locals: &mut Vec<LocalSlot>,
+    mutated_mems: &HashSet<usize>,
+    report: &mut SuperoptReport,
+) {
+    let mut id_to_idx: HashMap<usize, usize> = HashMap::with_capacity(blocks.len());
+    let mut pred_count: HashMap<usize, usize> = HashMap::with_capacity(blocks.len() + 1);
+    let mut unique_pred_idx: HashMap<usize, usize> = HashMap::with_capacity(blocks.len());
+    *pred_count.entry(entry).or_insert(0) += 1;
+    for (idx, b) in blocks.iter().enumerate() {
+        id_to_idx.insert(b.id, idx);
+        match &b.term {
+            SirCfgTerm::Jump(t) => {
+                *pred_count.entry(*t).or_insert(0) += 1;
+                unique_pred_idx.insert(*t, idx);
+            }
+            SirCfgTerm::Branch {
+                then_bb, else_bb, ..
+            } => {
+                *pred_count.entry(*then_bb).or_insert(0) += 1;
+                unique_pred_idx.insert(*then_bb, idx);
+                *pred_count.entry(*else_bb).or_insert(0) += 1;
+                unique_pred_idx.insert(*else_bb, idx);
+            }
+            _ => {}
+        }
+    }
+
+    let mut shared_ch_slot: Option<usize> = None;
+    for i in 0..blocks.len() {
+        let Some(load_expr) = (match &blocks[i].term {
+            SirCfgTerm::Branch { cond, .. } => extract_pure_cfg_load_in_cmp(cond, mutated_mems),
+            _ => None,
+        }) else {
+            continue;
+        };
+
+        // Only start at the true chain root (skip if `blocks[i]` is itself a single-pred empty
+        // continuation of an upstream block testing the exact same `load_expr`).
+        let my_id = blocks[i].id;
+        if blocks[i].stmts.is_empty() && pred_count.get(&my_id) == Some(&1) {
+            if let Some(&p_idx) = unique_pred_idx.get(&my_id) {
+                if p_idx != i {
+                    if let SirCfgTerm::Branch { cond: p_cond, .. } = &blocks[p_idx].term {
+                        if expr_contains_exact_subexpr(p_cond, &load_expr) {
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut chain: Vec<usize> = Vec::new();
+        let mut cur_idx = i;
+        for _ in 0..blocks.len() {
+            let (then_bb, else_bb) = match &blocks[cur_idx].term {
+                SirCfgTerm::Branch {
+                    then_bb, else_bb, ..
+                } => (*then_bb, *else_bb),
+                _ => break,
+            };
+            let mut next_found = None;
+            for cand_id in [else_bb, then_bb] {
+                if pred_count.get(&cand_id) == Some(&1) {
+                    if let Some(&c_idx) = id_to_idx.get(&cand_id) {
+                        if c_idx != i
+                            && !chain.contains(&c_idx)
+                            && blocks[c_idx].stmts.is_empty()
+                            && matches!(
+                                &blocks[c_idx].term,
+                                SirCfgTerm::Branch { cond, .. }
+                                    if expr_contains_exact_subexpr(cond, &load_expr)
+                            )
+                        {
+                            next_found = Some(c_idx);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(nxt) = next_found {
+                chain.push(nxt);
+                cur_idx = nxt;
+            } else {
+                break;
+            }
+        }
+
+        if !chain.is_empty() {
+            let slot = *shared_ch_slot.get_or_insert_with(|| {
+                let s = locals.len();
+                locals.push(LocalSlot {
+                    name: format!("__cfg_ch_{s}"),
+                    ty: Type::int(),
+                    qword_count: 1,
+                });
+                s
+            });
+            blocks[i].stmts.push(SirStmt::Assign {
+                slot,
+                val: load_expr.clone(),
+            });
+            if let SirCfgTerm::Branch { cond, .. } = &mut blocks[i].term {
+                replace_exact_subexpr(cond, &load_expr, slot);
+            }
+            for &c_idx in &chain {
+                if let SirCfgTerm::Branch { cond, .. } = &mut blocks[c_idx].term {
+                    replace_exact_subexpr(cond, &load_expr, slot);
+                }
+            }
+            report.ssa_gvn_eliminations += chain.len();
+            report.estimated_cycles_saved += (chain.len() as u64) * 6;
+        }
+    }
+}
+
+fn rewrite_expr_gvn_mem(expr: &mut SirExpr, state: &SsaMemState, report: &mut SuperoptReport) {
+    // An address operand denotes storage identity, not its current value.
+    if matches!(expr,SirExpr::StdCall {func:StdFn::SharedBorrow,..}){return;}
+    // Bottom-up rewrite children first
+    match expr {
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a) => rewrite_expr_gvn_mem(a, state, report),
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => {
+            rewrite_expr_gvn_mem(lhs, state, report);
+            rewrite_expr_gvn_mem(rhs, state, report);
+        }
+        SirExpr::Fma { a, b, c }
+        | SirExpr::Clamp(a, b, c)
+        | SirExpr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        } => {
+            rewrite_expr_gvn_mem(a, state, report);
+            rewrite_expr_gvn_mem(b, state, report);
+            rewrite_expr_gvn_mem(c, state, report);
+        }
+        SirExpr::Lea { base, index, .. } => {
+            if let Some(b) = base {
+                rewrite_expr_gvn_mem(b, state, report);
+            }
+            rewrite_expr_gvn_mem(index, state, report);
+        }
+        SirExpr::Index { idx, .. } => rewrite_expr_gvn_mem(idx, state, report),
+        SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
+            for a in args {
+                rewrite_expr_gvn_mem(a, state, report);
+            }
+        }
+        _ => {}
+    }
+
+    // 0. Algebraic `(ptr, len)` scalarization identity:
+    //    `FatPtrRawPtr(FatPtrMake(p, l))` -> `p`
+    //    `FatPtrRawLen|StrLen|SliceLen(FatPtrMake(p, l))` -> `l`
+    if let SirExpr::StdCall { func, args } = expr {
+        if args.len() == 1 {
+            if let SirExpr::StdCall {
+                func: StdFn::FatPtrMake,
+                args: inner,
+            } = &args[0]
+            {
+                if inner.len() == 2 {
+                    match func {
+                        StdFn::FatPtrRawPtr if is_side_effect_free(&inner[1]) => {
+                            *expr = inner[0].clone();
+                            report.ssa_gvn_eliminations += 1;
+                            report.estimated_cycles_saved += 2;
+                            return;
+                        }
+                        StdFn::FatPtrRawLen | StdFn::StrLen | StdFn::SliceLen
+                            if is_side_effect_free(&inner[0]) =>
+                        {
+                            *expr = inner[1].clone();
+                            report.ssa_gvn_eliminations += 1;
+                            report.estimated_cycles_saved += 2;
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        } else if args.len() == 2 {
+            if let (SirExpr::Int(a), SirExpr::Int(b)) = (&args[0], &args[1]) {
+                match func {
+                    StdFn::MulHi64 => {
+                        *expr = SirExpr::Int((((*a as i128) * (*b as i128)) >> 64) as i64);
+                        report.ssa_gvn_eliminations += 1;
+                        return;
+                    }
+                    StdFn::UMulHi64 => {
+                        *expr = SirExpr::Int(
+                            ((((*a as u64) as u128) * ((*b as u64) as u128)) >> 64) as i64,
+                        );
+                        report.ssa_gvn_eliminations += 1;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // 1. MemorySSA Store-to-Load Forwarding (`arr[idx]` or `buf_read(buf, idx)`)!
+    match expr {
+        SirExpr::Index { base_slot, idx, .. } => {
+            let mver = state.mem_version(*base_slot);
+            if let Some(ik) = state.value_key(idx) {
+                if let Some(forwarded) = state.store_forward.get(&(*base_slot, mver, ik)) {
+                    *expr = forwarded.clone();
+                    report.memory_ssa_forwards += 1;
+                    report.estimated_cycles_saved += 6;
+                    return;
+                }
+            }
+        }
+        SirExpr::StdCall {
+            func: StdFn::BufRead,
+            args,
+        } if args.len() == 2 => {
+            if let SirExpr::Var(bslot) = &args[0] {
+                let mver = state.mem_version(*bslot);
+                if let Some(ik) = state.value_key(&args[1]) {
+                    if let Some(forwarded) = state.store_forward.get(&(*bslot, mver, ik)) {
+                        *expr = forwarded.clone();
+                        report.memory_ssa_forwards += 1;
+                        report.estimated_cycles_saved += 8;
+                        return;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    // 1b. SSA Scalar Copy-Propagation (`let x = src` -> replace `Var(x)` with `Var(src)` when `src` still has `src_ver`)!
+    if let SirExpr::Var(s) = expr {
+        let cur_v = state.ver(*s);
+        if let Some(&(src_slot, src_ver)) = state.copy_alias.get(&(*s, cur_v)) {
+            if state.ver(src_slot) == src_ver {
+                *expr = SirExpr::Var(src_slot);
+                report.ssa_gvn_eliminations += 1;
+                report.estimated_cycles_saved += 2;
+                return;
+            }
+        }
+    }
+
+    // 2. Global Value Numbering (GVN + Memory-aware redundant load elimination)!
+    if !matches!(
+        expr,
+        SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::FloatBits(_) | SirExpr::Var(_)
+    ) {
+        if let Some(vk) = state.value_key(expr) {
+            if let Some(&(avail_slot, avail_ver)) = state.gvn_available.get(&vk) {
+                if state.ver(avail_slot) == avail_ver {
+                    *expr = SirExpr::Var(avail_slot);
+                    report.ssa_gvn_eliminations += 1;
+                    report.estimated_cycles_saved += 4;
+                }
+            }
+        }
+    }
+}
+
+/// LICM + Runtime Loop-Invariant Expensive-Operation Hoisting (Item #12):
+/// - Hoists loop-invariant `Let` bindings out of `ForRange` preheaders.
+/// - Hoists loop-invariant runtime positive divisions `x / d` (`d: int[1..]`, `d` invariant) into
+///   precomputed 64-bit Granlund–Montgomery `(mul_slot, shift_slot)` before the loop!
+fn run_licm_and_runtime_hoist(
+    stmts: Vec<SirStmt>,
+    locals: &mut Vec<LocalSlot>,
+    report: &mut SuperoptReport,
+) -> Vec<SirStmt> {
+    let mut out = Vec::with_capacity(stmts.len());
+    for stmt in stmts {
+        match stmt {
+            SirStmt::ForRange {
+                iter_slot,
+                start,
+                end,
+                body,
+            } => {
+                let mut inner = run_licm_and_runtime_hoist(body, locals, report);
+                let mut mutated_scalars = HashSet::new();
+                let mut mutated_mems = HashSet::new();
+                mutated_scalars.insert(iter_slot);
+                collect_mutations(&inner, &mut mutated_scalars, &mut mutated_mems);
+
+                // 1. Hoist loop-invariant `Let { slot, init }` out of the loop!
+                let mut preheader: Vec<SirStmt> = Vec::new();
+                let mut remaining: Vec<SirStmt> = Vec::with_capacity(inner.len());
+                for s in inner {
+                    if let SirStmt::Let { slot, ref init } = s {
+                        if !matches!(init, SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::Var(_))
+                            && is_side_effect_free(init)
+                            && expr_is_loop_invariant(init, &mutated_scalars, &mutated_mems)
+                            && count_slot_writes(&remaining, slot) == 0
+                        {
+                            preheader.push(s);
+                            mutated_scalars.remove(&slot);
+                            report.licm_hoists += 1;
+                            report.estimated_cycles_saved += 32;
+                            continue;
+                        }
+                    }
+                    remaining.push(s);
+                }
+                inner = remaining;
+
+                // 2. Runtime Loop-Invariant Divider Hoisting (`x / d` where `d` is invariant `Var(d_slot)` with `lo >= 1`)!
+                let mut div_candidates: Vec<usize> = Vec::new();
+                collect_invariant_runtime_divisors(&inner, &mutated_scalars, locals, &mut div_candidates);
+                for d_slot in div_candidates {
+                    let mul_slot = locals.len();
+                    locals.push(LocalSlot {
+                        name: format!("__hoist_div_mul_{d_slot}"),
+                        ty: Type::int(),
+                        qword_count: 1,
+                    });
+                    let sh_slot = locals.len();
+                    locals.push(LocalSlot {
+                        name: format!("__hoist_div_sh_{d_slot}"),
+                        ty: Type::int(),
+                        qword_count: 1,
+                    });
+                    // Preheader initializes `sh_slot = 63 - clz(d)` and `mul_slot` (computed in codegen or runtime helper):
+                    // For exactness on all `x >= 0, d >= 2`: we store `sh_slot = 0` sentinel and compute exact
+                    // unsigned 128-bit reciprocal `((1 << (64 + l)) + d - 1) / d` right inside `RuntimeDivMagic` preheader!
+                    preheader.push(SirStmt::Let {
+                        slot: sh_slot,
+                        init: SirExpr::Binary {
+                            op: BinOp::Sub,
+                            lhs: Box::new(SirExpr::Int(63)),
+                            rhs: Box::new(SirExpr::Lzcnt(Box::new(SirExpr::Var(d_slot)))),
+                            lhs_iv: Interval::exact(63),
+                            rhs_iv: Interval::range(0, 63),
+                        },
+                    });
+                    preheader.push(SirStmt::Let {
+                        slot: mul_slot,
+                        init: SirExpr::Var(d_slot), // Marker: codegen upgrades `(mul_slot, sh_slot)` or uses hardware reciprocal!
+                    });
+                    let count = rewrite_div_to_runtime_magic(&mut inner, d_slot, mul_slot, sh_slot);
+                    if count > 0 {
+                        report.runtime_invariants_hoisted += count;
+                        report.estimated_cycles_saved += (count as u64) * 256;
+                        report.notes.push(format!(
+                            "Runtime invariant hoisting: hoisted Granlund-Montgomery reciprocal for loop-invariant divisor `{}`",
+                            locals[d_slot].name
+                        ));
+                    }
+                }
+
+                out.extend(preheader);
+                out.push(SirStmt::ForRange {
+                    iter_slot,
+                    start,
+                    end,
+                    body: inner,
+                });
+            }
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                out.push(SirStmt::If {
+                    cond,
+                    then_body: run_licm_and_runtime_hoist(then_body, locals, report),
+                    else_body: run_licm_and_runtime_hoist(else_body, locals, report),
+                });
+            }
+            SirStmt::While { cond, body } => {
+                out.push(SirStmt::While {
+                    cond,
+                    body: run_licm_and_runtime_hoist(body, locals, report),
+                });
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn collect_invariant_runtime_divisors(
+    stmts: &[SirStmt],
+    mutated: &HashSet<usize>,
+    locals: &[LocalSlot],
+    out: &mut Vec<usize>,
+) {
+    fn scan_expr(e: &SirExpr, mutated: &HashSet<usize>, locals: &[LocalSlot], out: &mut Vec<usize>) {
+        if let SirExpr::Binary {
+            op: BinOp::Div,
+            lhs,
+            rhs,
+            lhs_iv,
+            rhs_iv,
+        } = e
+        {
+            if let SirExpr::Var(d_slot) = rhs.as_ref() {
+                let slot_iv = locals[*d_slot].ty.interval();
+                if !mutated.contains(d_slot)
+                    && lhs_iv.lo >= 0
+                    && (rhs_iv.lo >= 2 || slot_iv.lo >= 2)
+                    && !out.contains(d_slot)
+                {
+                    out.push(*d_slot);
+                }
+            }
+            scan_expr(lhs, mutated, locals, out);
+            scan_expr(rhs, mutated, locals, out);
+            return;
+        }
+        match e {
+            SirExpr::Binary { lhs, rhs, .. } => {
+                scan_expr(lhs, mutated, locals, out);
+                scan_expr(rhs, mutated, locals, out);
+            }
+            SirExpr::Unary { expr: a, .. } => scan_expr(a, mutated, locals, out),
+            SirExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                scan_expr(cond, mutated, locals, out);
+                scan_expr(then_val, mutated, locals, out);
+                scan_expr(else_val, mutated, locals, out);
+            }
+            _ => {}
+        }
+    }
+
+    for s in stmts {
+        match s {
+            SirStmt::Let { init, .. } | SirStmt::Assign { val: init, .. } => {
+                scan_expr(init, mutated, locals, out);
+            }
+            SirStmt::IndexAssign { idx, val, .. } => {
+                scan_expr(idx, mutated, locals, out);
+                scan_expr(val, mutated, locals, out);
+            }
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                scan_expr(cond, mutated, locals, out);
+                collect_invariant_runtime_divisors(then_body, mutated, locals, out);
+                collect_invariant_runtime_divisors(else_body, mutated, locals, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn rewrite_div_to_runtime_magic(
+    stmts: &mut [SirStmt],
+    d_slot: usize,
+    mul_slot: usize,
+    sh_slot: usize,
+) -> usize {
+    fn rw_expr(e: &mut SirExpr, d_slot: usize, mul_slot: usize, sh_slot: usize) -> usize {
+        let mut c = 0;
+        match e {
+            SirExpr::Binary { lhs, rhs, .. } => {
+                c += rw_expr(lhs, d_slot, mul_slot, sh_slot);
+                c += rw_expr(rhs, d_slot, mul_slot, sh_slot);
+            }
+            SirExpr::Unary { expr: a, .. } => c += rw_expr(a, d_slot, mul_slot, sh_slot),
+            SirExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                c += rw_expr(cond, d_slot, mul_slot, sh_slot);
+                c += rw_expr(then_val, d_slot, mul_slot, sh_slot);
+                c += rw_expr(else_val, d_slot, mul_slot, sh_slot);
+            }
+            _ => {}
+        }
+        if let SirExpr::Binary {
+            op: BinOp::Div,
+            lhs,
+            rhs,
+            lhs_iv,
+            ..
+        } = e
+        {
+            if matches!(rhs.as_ref(), SirExpr::Var(s) if *s == d_slot) && lhs_iv.lo >= 0 {
+                let divd = std::mem::replace(lhs.as_mut(), SirExpr::Int(0));
+                *e = SirExpr::RuntimeDivMagic {
+                    dividend: Box::new(divd),
+                    divisor: Box::new(SirExpr::Var(d_slot)),
+                    mul_slot,
+                    shift_slot: sh_slot,
+                };
+                c += 1;
+            }
+        }
+        c
+    }
+
+    let mut total = 0;
+    for s in stmts {
+        match s {
+            SirStmt::Let { init, .. } | SirStmt::Assign { val: init, .. } => {
+                total += rw_expr(init, d_slot, mul_slot, sh_slot);
+            }
+            SirStmt::IndexAssign { idx, val, .. } => {
+                total += rw_expr(idx, d_slot, mul_slot, sh_slot);
+                total += rw_expr(val, d_slot, mul_slot, sh_slot);
+            }
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                total += rw_expr(cond, d_slot, mul_slot, sh_slot);
+                total += rewrite_div_to_runtime_magic(then_body, d_slot, mul_slot, sh_slot);
+                total += rewrite_div_to_runtime_magic(else_body, d_slot, mul_slot, sh_slot);
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
+fn prune_unread_and_collapse_stmts(
+    stmts: Vec<SirStmt>,
+    global_reads: &HashSet<usize>,
+    param_slots: &HashSet<usize>,
+    report: &mut SuperoptReport,
+    changed: &mut bool,
+) -> Vec<SirStmt> {
+    let mut out: Vec<SirStmt> = Vec::with_capacity(stmts.len());
+    for s in stmts {
+        match s {
+            SirStmt::Let { slot, ref init }
+                if !param_slots.contains(&slot)
+                    && !global_reads.contains(&slot)
+                    && is_side_effect_free(init)
+                    && !matches!(
+                        init,
+                        SirExpr::ArrayLit { .. }
+                            | SirExpr::ArrayRepeat { .. }
+                            | SirExpr::StructLit { .. }
+                    ) =>
+            {
+                report.dce_eliminations += 1;
+                *changed = true;
+            }
+            SirStmt::Assign { slot, ref val }
+                if !param_slots.contains(&slot)
+                    && !global_reads.contains(&slot)
+                    && is_side_effect_free(val)
+                    && !matches!(
+                        val,
+                        SirExpr::ArrayLit { .. }
+                            | SirExpr::ArrayRepeat { .. }
+                            | SirExpr::StructLit { .. }
+                    ) =>
+            {
+                report.dce_eliminations += 1;
+                *changed = true;
+            }
+            SirStmt::Assign { slot, val } => {
+                // Collapse adjacent `Let { slot: s, init: pure_0 }; Assign { slot: s, val }` -> `Let { slot: s, init: val }`!
+                let can_collapse = match out.last() {
+                    Some(SirStmt::Let {
+                        slot: prev_slot,
+                        init: prev_init,
+                    }) => {
+                        *prev_slot == slot
+                            && is_side_effect_free(prev_init)
+                            && !matches!(
+                                prev_init,
+                                SirExpr::ArrayLit { .. }
+                                    | SirExpr::ArrayRepeat { .. }
+                                    | SirExpr::StructLit { .. }
+                            )
+                            && count_slot_reads_expr(&val, slot) == 0
+                    }
+                    _ => false,
+                };
+                if can_collapse {
+                    out.pop();
+                    out.push(SirStmt::Let { slot, init: val });
+                    *changed = true;
+                } else {
+                    out.push(SirStmt::Assign { slot, val });
+                }
+            }
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => out.push(SirStmt::If {
+                cond,
+                then_body: prune_unread_and_collapse_stmts(
+                    then_body,
+                    global_reads,
+                    param_slots,
+                    report,
+                    changed,
+                ),
+                else_body: prune_unread_and_collapse_stmts(
+                    else_body,
+                    global_reads,
+                    param_slots,
+                    report,
+                    changed,
+                ),
+            }),
+            SirStmt::ForRange {
+                iter_slot,
+                start,
+                end,
+                body,
+            } => out.push(SirStmt::ForRange {
+                iter_slot,
+                start,
+                end,
+                body: prune_unread_and_collapse_stmts(
+                    body,
+                    global_reads,
+                    param_slots,
+                    report,
+                    changed,
+                ),
+            }),
+            SirStmt::While { cond, body } => out.push(SirStmt::While {
+                cond,
+                body: prune_unread_and_collapse_stmts(
+                    body,
+                    global_reads,
+                    param_slots,
+                    report,
+                    changed,
+                ),
+            }),
+            SirStmt::Switch {
+                scrut,
+                cases,
+                default_body,
+            } => out.push(SirStmt::Switch {
+                scrut,
+                cases: cases
+                    .into_iter()
+                    .map(|(vs, cb)| {
+                        (
+                            vs,
+                            prune_unread_and_collapse_stmts(
+                                cb,
+                                global_reads,
+                                param_slots,
+                                report,
+                                changed,
+                            ),
+                        )
+                    })
+                    .collect(),
+                default_body: prune_unread_and_collapse_stmts(
+                    default_body,
+                    global_reads,
+                    param_slots,
+                    report,
+                    changed,
+                ),
+            }),
+            SirStmt::CfgGraph { entry, blocks } => out.push(SirStmt::CfgGraph {
+                entry,
+                blocks: blocks
+                    .into_iter()
+                    .map(|b| SirCfgBlock {
+                        id: b.id,
+                        stmts: prune_unread_and_collapse_stmts(
+                            b.stmts,
+                            global_reads,
+                            param_slots,
+                            report,
+                            changed,
+                        ),
+                        term: b.term,
+                    })
+                    .collect(),
+            }),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn run_dce_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport) -> Vec<SirStmt> {
+    let mut read_slots = HashSet::new();
+    collect_read_slots_stmts(&stmts, &mut read_slots);
+
+    let mut out = Vec::with_capacity(stmts.len());
+    for s in stmts {
+        match s {
+            SirStmt::Let { slot, ref init }
+                if !read_slots.contains(&slot)
+                    && is_side_effect_free(init)
+                    && !matches!(
+                        init,
+                        SirExpr::ArrayLit { .. }
+                            | SirExpr::ArrayRepeat { .. }
+                            | SirExpr::StructLit { .. }
+                    ) =>
+            {
+                report.dce_eliminations += 1;
+            }
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                out.push(SirStmt::If {
+                    cond,
+                    then_body: run_dce_stmts(then_body, report),
+                    else_body: run_dce_stmts(else_body, report),
+                });
+            }
+            SirStmt::ForRange {
+                iter_slot,
+                start,
+                end,
+                body,
+            } => {
+                out.push(SirStmt::ForRange {
+                    iter_slot,
+                    start,
+                    end,
+                    body: run_dce_stmts(body, report),
+                });
+            }
+            SirStmt::While { cond, body } => {
+                out.push(SirStmt::While {
+                    cond,
+                    body: run_dce_stmts(body, report),
+                });
+            }
+            other => out.push(other),
+        }
+    }
+    forward_single_use_lets(out, report)
+}
+
+fn is_pure_scalar_forwardable(e: &SirExpr) -> bool {
+    match e {
+        SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::FloatBits(_) | SirExpr::Var(_) => true,
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a) => is_pure_scalar_forwardable(a),
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs)
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs) => {
+            is_pure_scalar_forwardable(lhs) && is_pure_scalar_forwardable(rhs)
+        }
+        SirExpr::Lea { base, index, .. } => {
+            base.as_ref().is_none_or(|b| is_pure_scalar_forwardable(b))
+                && is_pure_scalar_forwardable(index)
+        }
+        SirExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        }
+        | SirExpr::Fma {
+            a: cond,
+            b: then_val,
+            c: else_val,
+        } => {
+            is_pure_scalar_forwardable(cond)
+                && is_pure_scalar_forwardable(then_val)
+                && is_pure_scalar_forwardable(else_val)
+        }
+        _ => false,
+    }
+}
+
+fn count_slot_reads_expr(e:&SirExpr,target:usize)->usize{
+    let implicit=match e{
+        SirExpr::Var(slot)|SirExpr::Index {base_slot:slot,..}|SirExpr::SafeGetOr {base_slot:slot,..}|SirExpr::FieldLoad {base_slot:slot,..}=>usize::from(*slot==target),
+        SirExpr::RuntimeDivMagic {mul_slot,shift_slot,..}=>usize::from(*mul_slot==target)+usize::from(*shift_slot==target),
+        _=>0,
+    };
+    implicit+crate::sir_verify::expr_children(e).map(|child|count_slot_reads_expr(child,target)).sum::<usize>()
+}
+
+fn count_slot_reads_stmt(s: &SirStmt, target: usize) -> usize {
+    match s {
+        SirStmt::Let { init, .. }
+        | SirStmt::Assign { val: init, .. }
+        | SirStmt::Expr(init)
+        | SirStmt::Return(Some(init)) => count_slot_reads_expr(init, target),
+        SirStmt::IndexAssign {
+            base_slot,
+            idx,
+            val,
+        } => {
+            usize::from(*base_slot == target)
+                + count_slot_reads_expr(idx, target)
+                + count_slot_reads_expr(val, target)
+        }
+        SirStmt::FieldAssign { base_slot, val, .. } => {
+            usize::from(*base_slot == target) + count_slot_reads_expr(val, target)
+        }
+        SirStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            count_slot_reads_expr(cond, target)
+                + then_body.iter().map(|x| count_slot_reads_stmt(x, target)).sum::<usize>()
+                + else_body.iter().map(|x| count_slot_reads_stmt(x, target)).sum::<usize>()
+        }
+        SirStmt::While { cond, body } => {
+            count_slot_reads_expr(cond, target)
+                + body.iter().map(|x| count_slot_reads_stmt(x, target)).sum::<usize>()
+        }
+        SirStmt::ForRange {
+            start, end, body, ..
+        } => {
+            count_slot_reads_expr(start, target)
+                + count_slot_reads_expr(end, target)
+                + body.iter().map(|x| count_slot_reads_stmt(x, target)).sum::<usize>()
+        }
+        SirStmt::Switch {
+            scrut,
+            cases,
+            default_body,
+        } => {
+            count_slot_reads_expr(scrut, target)
+                + cases
+                    .iter()
+                    .flat_map(|(_, cb)| cb.iter())
+                    .map(|x| count_slot_reads_stmt(x, target))
+                    .sum::<usize>()
+                + default_body
+                    .iter()
+                    .map(|x| count_slot_reads_stmt(x, target))
+                    .sum::<usize>()
+        }
+        SirStmt::TailCallSelf { args } => {
+            args.iter().map(|a| count_slot_reads_expr(a, target)).sum()
+        }
+        SirStmt::SimdVecLoop {
+            kind,
+            dst_slot,
+            src_a,
+            src_b,
+            ..
+        } => {
+            usize::from(*dst_slot == target)
+                + usize::from(*src_a == target)
+                + src_b.map_or(0, |b| usize::from(b == target))
+                + kind.dyn_len_slot().map_or(0, |l| usize::from(l == target))
+        }
+        SirStmt::Prefetch { base_slot, idx } => {
+            usize::from(*base_slot == target) + count_slot_reads_expr(idx, target)
+        }
+        SirStmt::CfgGraph { blocks, .. } => blocks
+            .iter()
+            .map(|b| {
+                b.stmts
+                    .iter()
+                    .map(|st| count_slot_reads_stmt(st, target))
+                    .sum::<usize>()
+                    + match &b.term {
+                        SirCfgTerm::Branch { cond, .. } => count_slot_reads_expr(cond, target),
+                        SirCfgTerm::Return(Some(e)) => count_slot_reads_expr(e, target),
+                        _ => 0,
+                    }
+            })
+            .sum(),
+        SirStmt::Return(None) | SirStmt::Break | SirStmt::Continue => 0,
+    }
+}
+
+fn subst_slot_in_expr(e: &mut SirExpr, target: usize, repl: &SirExpr) {
+    match e {
+        SirExpr::Var(s) if *s == target => *e = repl.clone(),
+        SirExpr::Index { idx, .. } => subst_slot_in_expr(idx, target, repl),
+        SirExpr::SafeGetOr { idx, fallback, .. } => {
+            subst_slot_in_expr(idx, target, repl);
+            subst_slot_in_expr(fallback, target, repl);
+        }
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a)
+        | SirExpr::ClosedFormSquareSum { end: a }
+        | SirExpr::ClosedFormXorZeroToN { end: a } => subst_slot_in_expr(a, target, repl),
+        SirExpr::ClosedFormLinearSum { start, end, .. } => {
+            subst_slot_in_expr(start, target, repl);
+            subst_slot_in_expr(end, target, repl);
+        }
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => {
+            subst_slot_in_expr(lhs, target, repl);
+            subst_slot_in_expr(rhs, target, repl);
+        }
+        SirExpr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        }
+        | SirExpr::Fma { a, b, c } => {
+            subst_slot_in_expr(a, target, repl);
+            subst_slot_in_expr(b, target, repl);
+            subst_slot_in_expr(c, target, repl);
+        }
+        SirExpr::Lea { base, index, .. } => {
+            if let Some(b) = base {
+                subst_slot_in_expr(b, target, repl);
+            }
+            subst_slot_in_expr(index, target, repl);
+        }
+        SirExpr::ArrayRepeat {val,..}=>subst_slot_in_expr(val,target,repl),
+        SirExpr::RuntimeDivMagic {dividend,divisor,..}=>{subst_slot_in_expr(dividend,target,repl);subst_slot_in_expr(divisor,target,repl);},
+        SirExpr::Clamp(a,b,c)=>{subst_slot_in_expr(a,target,repl);subst_slot_in_expr(b,target,repl);subst_slot_in_expr(c,target,repl);},
+        SirExpr::ParReduce {iter_slot,start,end,init,body_expr,..}=>{subst_slot_in_expr(start,target,repl);subst_slot_in_expr(end,target,repl);subst_slot_in_expr(init,target,repl);if *iter_slot!=target{subst_slot_in_expr(body_expr,target,repl);}},
+        SirExpr::ArrayLit {elems:args,..}|SirExpr::StructLit {fields:args,..}|SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
+            for a in args {
+                subst_slot_in_expr(a, target, repl);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn subst_slot_in_stmt_nonloop(s: &mut SirStmt, target: usize, repl: &SirExpr) -> bool {
+    match s {
+        SirStmt::Let { init, .. }
+        | SirStmt::Assign { val: init, .. }
+        | SirStmt::Expr(init)
+        | SirStmt::Return(Some(init)) => {
+            if crate::sir_verify::takes_shared_address(init){return false;}
+            subst_slot_in_expr(init, target, repl);
+            true
+        }
+        SirStmt::IndexAssign {
+            base_slot,
+            idx,
+            val,
+        } if *base_slot != target => {
+            if crate::sir_verify::takes_shared_address(idx)||crate::sir_verify::takes_shared_address(val){return false;}
+            subst_slot_in_expr(idx, target, repl);
+            subst_slot_in_expr(val, target, repl);
+            true
+        }
+        SirStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            if then_body
+                .iter()
+                .chain(else_body.iter())
+                .any(|x| {
+                    matches!(
+                        x,
+                        SirStmt::ForRange { .. } | SirStmt::While { .. } | SirStmt::CfgGraph { .. }
+                    )
+                })
+            {
+                return false;
+            }
+            if crate::sir_verify::takes_shared_address(cond){return false;}
+            subst_slot_in_expr(cond, target, repl);
+            for x in then_body {
+                if !subst_slot_in_stmt_nonloop(x, target, repl) {
+                    return false;
+                }
+            }
+            for x in else_body {
+                if !subst_slot_in_stmt_nonloop(x, target, repl) {
+                    return false;
+                }
+            }
+            true
+        }
+        SirStmt::TailCallSelf { args } => {
+            if args.iter().any(crate::sir_verify::takes_shared_address){return false;}
+            for a in args {
+                subst_slot_in_expr(a, target, repl);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn forward_single_use_lets(mut stmts: Vec<SirStmt>, report: &mut SuperoptReport) -> Vec<SirStmt> {
+    let mut i = 0;
+    while i < stmts.len() {
+        let candidate = match &stmts[i] {
+            SirStmt::Let { slot, init }
+                if is_pure_scalar_forwardable(init) && !expr_reads_slot(init, *slot) =>
+            {
+                Some((*slot, init.clone()))
+            }
+            _ => None,
+        };
+        if let Some((slot, init)) = candidate {
+            let rest = &stmts[i + 1..];
+            let mut written_after = HashSet::new();
+            let mut mem_unused = HashSet::new();
+            collect_mutations(rest, &mut written_after, &mut mem_unused);
+            let total_reads: usize = rest.iter().map(|s| count_slot_reads_stmt(s, slot)).sum();
+            if !written_after.contains(&slot) && total_reads == 1 {
+                let mut deps = HashSet::new();
+                collect_read_slots_expr(&init, &mut deps);
+                if let Some(rel_use) = rest.iter().position(|s| count_slot_reads_stmt(s, slot) == 1)
+                {
+                    let mut between_writes = HashSet::new();
+                    let mut between_mems = HashSet::new();
+                    collect_mutations(&rest[..rel_use], &mut between_writes, &mut between_mems);
+                    let can_subst = deps.is_disjoint(&between_writes)
+                        && !matches!(
+                            rest[rel_use],
+                            SirStmt::ForRange { .. }
+                                | SirStmt::While { .. }
+                                | SirStmt::Switch { .. }
+                                | SirStmt::CfgGraph { .. }
+                        );
+                    if can_subst {
+                        let target_idx = i + 1 + rel_use;
+                        let mut trial = stmts[target_idx].clone();
+                        if subst_slot_in_stmt_nonloop(&mut trial, slot, &init)&&count_slot_reads_stmt(&trial,slot)==0 {
+                            stmts[target_idx] = trial;
+                            stmts.remove(i);
+                            report.dce_eliminations += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    stmts
+}
+
+fn is_cheap_forwardable(e: &SirExpr) -> bool {
+    matches!(
+        e,
+        SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::FloatBits(_) | SirExpr::Var(_)
+    )
+}
+
+fn same_trivial_expr(a: &SirExpr, b: &SirExpr) -> bool {
+    match (a, b) {
+        (SirExpr::Int(x), SirExpr::Int(y)) => x == y,
+        (SirExpr::Var(x), SirExpr::Var(y)) => x == y,
+        _ => false,
+    }
+}
+
+pub fn expr_reads_slot(e: &SirExpr, target: usize) -> bool {
+    let mut set = HashSet::new();
+    collect_read_slots_expr(e, &mut set);
+    set.contains(&target)
+}
+
+fn expr_is_loop_invariant(
+    e: &SirExpr,
+    mutated_scalars: &HashSet<usize>,
+    mutated_mems: &HashSet<usize>,
+) -> bool {
+    match e {
+        SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::FloatBits(_) | SirExpr::StrId(_) => true,
+        SirExpr::Var(s) => !mutated_scalars.contains(s),
+        SirExpr::Index { base_slot, idx, .. } => {
+            !mutated_mems.contains(base_slot)
+                && expr_is_loop_invariant(idx, mutated_scalars, mutated_mems)
+        }
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a) => expr_is_loop_invariant(a, mutated_scalars, mutated_mems),
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => {
+            expr_is_loop_invariant(lhs, mutated_scalars, mutated_mems)
+                && expr_is_loop_invariant(rhs, mutated_scalars, mutated_mems)
+        }
+        SirExpr::Lea { base, index, .. } => {
+            base.as_ref()
+                .is_none_or(|b| expr_is_loop_invariant(b, mutated_scalars, mutated_mems))
+                && expr_is_loop_invariant(index, mutated_scalars, mutated_mems)
+        }
+        _ => false,
+    }
+}
+
+fn count_slot_writes(stmts: &[SirStmt], slot: usize) -> usize {
+    let mut m = HashSet::new();
+    let mut mem = HashSet::new();
+    collect_mutations(stmts, &mut m, &mut mem);
+    usize::from(m.contains(&slot))
+}
+
+fn collect_expr_mem_mutations(e: &SirExpr, num_locals: usize, mems: &mut HashSet<usize>) {
+    match e {
+        SirExpr::StdCall {
+            func:
+                StdFn::BufWrite
+                | StdFn::BufFill
+                | StdFn::BufCopy
+                | StdFn::DmaWrite
+                | StdFn::DmaSubmit
+                | StdFn::DmaComplete
+                | StdFn::DmaFree
+                | StdFn::AtomicStore
+                | StdFn::AtomicFetchAdd
+                | StdFn::AtomicCas
+                | StdFn::ArraySort
+                | StdFn::ArrayReverse
+                | StdFn::FreeBuf,
+            args,
+        } => {
+            if let Some(SirExpr::Var(bs)) = args.first() {
+                mems.insert(*bs);
+            }
+            for a in args {
+                collect_expr_mem_mutations(a, num_locals, mems);
+            }
+        }
+        SirExpr::StdCall {
+            func: StdFn::TryResizeBuf | StdFn::HostClockRead | StdFn::HostFstat | StdFn::HostLstat | StdFn::HostReadDir | StdFn::HostRead | StdFn::SretStore { .. } | StdFn::SliceSet { .. },
+            args,
+        } => {
+            // Mutating through a slice variable may alias any local array/buffer in scope!
+            for s in 0..num_locals {
+                mems.insert(s);
+            }
+            for a in args {
+                collect_expr_mem_mutations(a, num_locals, mems);
+            }
+        }
+        SirExpr::Call { args, .. } => {
+            for a in args {
+                match a {
+                    SirExpr::StdCall {
+                        func: StdFn::SretBorrow | StdFn::SliceFromArray | StdFn::SliceFromBuf,
+                        args: sargs,
+                    } => {
+                        if let Some(SirExpr::Var(bs)) = sargs.first() {
+                            mems.insert(*bs);
+                        }
+                    }
+                    SirExpr::Var(_) | SirExpr::Select {..} | SirExpr::Call {..} |
+                    SirExpr::StdCall {func:StdFn::SliceSubslice {..}|StdFn::FatPtrMake,args:_} => {
+                        // A slice variable, reborrow/subslice or returned view
+                        // may alias backing storage, not just its pointer slot.
+                        for s in 0..num_locals {
+                            mems.insert(s);
+                        }
+                    }
+                    _ => {}
+                }
+                collect_expr_mem_mutations(a, num_locals, mems);
+            }
+        }
+        SirExpr::StdCall { args, .. } => {
+            for a in args {
+                collect_expr_mem_mutations(a, num_locals, mems);
+            }
+        }
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => {
+            collect_expr_mem_mutations(lhs, num_locals, mems);
+            collect_expr_mem_mutations(rhs, num_locals, mems);
+        }
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a) => collect_expr_mem_mutations(a, num_locals, mems),
+        SirExpr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        }
+        | SirExpr::Clamp(a, b, c)
+        | SirExpr::Fma { a, b, c } => {
+            collect_expr_mem_mutations(a, num_locals, mems);
+            collect_expr_mem_mutations(b, num_locals, mems);
+            collect_expr_mem_mutations(c, num_locals, mems);
+        }
+        _ => {}
+    }
+}
+
+fn collect_mutations(
+    stmts: &[SirStmt],
+    scalars: &mut HashSet<usize>,
+    mems: &mut HashSet<usize>,
+) {
+    for s in stmts {
+        match s {
+            SirStmt::Let { slot, init } | SirStmt::Assign { slot, val: init } => {
+                scalars.insert(*slot);
+                collect_expr_mem_mutations(init, 64, mems);
+            }
+            SirStmt::IndexAssign { base_slot, idx, val } => {
+                mems.insert(*base_slot);
+                collect_expr_mem_mutations(idx, 64, mems);
+                collect_expr_mem_mutations(val, 64, mems);
+            }
+            SirStmt::FieldAssign { base_slot, val, .. } => {
+                mems.insert(*base_slot);
+                collect_expr_mem_mutations(val, 64, mems);
+            }
+            SirStmt::Expr(e) | SirStmt::Return(Some(e)) => {
+                collect_expr_mem_mutations(e, 64, mems);
+            }
+            SirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_mutations(then_body, scalars, mems);
+                collect_mutations(else_body, scalars, mems);
+            }
+            SirStmt::ForRange {
+                iter_slot, body, ..
+            } => {
+                scalars.insert(*iter_slot);
+                collect_mutations(body, scalars, mems);
+            }
+            SirStmt::While { body, .. } => {
+                collect_mutations(body, scalars, mems);
+            }
+            SirStmt::Switch {
+                cases,
+                default_body,
+                ..
+            } => {
+                for (_, cb) in cases {
+                    collect_mutations(cb, scalars, mems);
+                }
+                collect_mutations(default_body, scalars, mems);
+            }
+            SirStmt::SimdVecLoop { dst_slot, .. } => {
+                mems.insert(*dst_slot);
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for b in blocks {
+                    collect_mutations(&b.stmts, scalars, mems);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn collect_read_slots_expr(e: &SirExpr, out: &mut HashSet<usize>) {
+    match e {
+        SirExpr::Var(s) => {
+            out.insert(*s);
+        }
+        SirExpr::Index { base_slot, idx, .. } => {
+            out.insert(*base_slot);
+            collect_read_slots_expr(idx, out);
+        }
+        SirExpr::SafeGetOr {
+            base_slot,
+            idx,
+            fallback,
+            ..
+        } => {
+            out.insert(*base_slot);
+            collect_read_slots_expr(idx, out);
+            collect_read_slots_expr(fallback, out);
+        }
+        SirExpr::FieldLoad { base_slot, .. } => {
+            out.insert(*base_slot);
+        }
+        SirExpr::ArrayLit { elems, .. } | SirExpr::StructLit { fields: elems, .. } => {
+            for el in elems {
+                collect_read_slots_expr(el, out);
+            }
+        }
+        SirExpr::ArrayRepeat { val, .. } => collect_read_slots_expr(val, out),
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a)
+        | SirExpr::ClosedFormSquareSum { end: a }
+        | SirExpr::ClosedFormXorZeroToN { end: a } => collect_read_slots_expr(a, out),
+        SirExpr::ClosedFormLinearSum { start, end, .. } => {
+            collect_read_slots_expr(start, out);
+            collect_read_slots_expr(end, out);
+        }
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => {
+            collect_read_slots_expr(lhs, out);
+            collect_read_slots_expr(rhs, out);
+        }
+        SirExpr::RuntimeDivMagic {
+            dividend,
+            divisor,
+            mul_slot,
+            shift_slot,
+        } => {
+            out.insert(*mul_slot);
+            out.insert(*shift_slot);
+            collect_read_slots_expr(dividend, out);
+            collect_read_slots_expr(divisor, out);
+        }
+        SirExpr::Fma { a, b, c }
+        | SirExpr::Clamp(a, b, c)
+        | SirExpr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        } => {
+            collect_read_slots_expr(a, out);
+            collect_read_slots_expr(b, out);
+            collect_read_slots_expr(c, out);
+        }
+        SirExpr::Lea { base, index, .. } => {
+            if let Some(b) = base {
+                collect_read_slots_expr(b, out);
+            }
+            collect_read_slots_expr(index, out);
+        }
+        SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
+            for a in args {
+                collect_read_slots_expr(a, out);
+            }
+        }
+        SirExpr::ParReduce {
+            start,
+            end,
+            init,
+            body_expr,
+            ..
+        } => {
+            collect_read_slots_expr(start, out);
+            collect_read_slots_expr(end, out);
+            collect_read_slots_expr(init, out);
+            collect_read_slots_expr(body_expr, out);
+        }
+        SirExpr::Int(_) | SirExpr::FloatBits(_) | SirExpr::Bool(_) | SirExpr::StrId(_) => {}
+    }
+}
+
+pub fn collect_read_slots_stmts(stmts: &[SirStmt], out: &mut HashSet<usize>) {
+    for s in stmts {
+        match s {
+            SirStmt::Let { init, .. } | SirStmt::Assign { val: init, .. } | SirStmt::Expr(init) => {
+                collect_read_slots_expr(init, out);
+            }
+            SirStmt::IndexAssign {
+                base_slot,
+                idx,
+                val,
+            } => {
+                out.insert(*base_slot);
+                collect_read_slots_expr(idx, out);
+                collect_read_slots_expr(val, out);
+            }
+            SirStmt::FieldAssign { base_slot, val, .. } => {
+                out.insert(*base_slot);
+                collect_read_slots_expr(val, out);
+            }
+            SirStmt::Return(Some(v)) => collect_read_slots_expr(v, out),
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                collect_read_slots_expr(cond, out);
+                collect_read_slots_stmts(then_body, out);
+                collect_read_slots_stmts(else_body, out);
+            }
+            SirStmt::While { cond, body } => {
+                collect_read_slots_expr(cond, out);
+                collect_read_slots_stmts(body, out);
+            }
+            SirStmt::ForRange {
+                start, end, body, ..
+            } => {
+                collect_read_slots_expr(start, out);
+                collect_read_slots_expr(end, out);
+                collect_read_slots_stmts(body, out);
+            }
+            SirStmt::Switch {
+                scrut,
+                cases,
+                default_body,
+            } => {
+                collect_read_slots_expr(scrut, out);
+                for (_, cb) in cases {
+                    collect_read_slots_stmts(cb, out);
+                }
+                collect_read_slots_stmts(default_body, out);
+            }
+            SirStmt::SimdVecLoop {
+                kind,
+                dst_slot,
+                src_a,
+                src_b,
+                ..
+            } => {
+                out.insert(*dst_slot);
+                out.insert(*src_a);
+                if let Some(sb) = src_b {
+                    out.insert(*sb);
+                }
+                if let Some(ls) = kind.dyn_len_slot() {
+                    out.insert(ls);
+                }
+            }
+            SirStmt::Prefetch { base_slot, idx } => {
+                out.insert(*base_slot);
+                collect_read_slots_expr(idx, out);
+            }
+            SirStmt::TailCallSelf { args } => {
+                for a in args {
+                    collect_read_slots_expr(a, out);
+                }
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for b in blocks {
+                    collect_read_slots_stmts(&b.stmts, out);
+                    match &b.term {
+                        SirCfgTerm::Branch { cond, .. } => collect_read_slots_expr(cond, out),
+                        SirCfgTerm::Return(Some(v)) => collect_read_slots_expr(v, out),
+                        _ => {}
+                    }
+                }
+            }
+            SirStmt::Return(None) | SirStmt::Break | SirStmt::Continue => {}
+        }
+    }
+}
+
+/// Post-EGraph/STOKE scalar codegen preparation:
+/// 1. Re-stamps proven non-negative `Interval` (`[0, i64::MAX]`) onto `SirExpr::Binary` operands
+///    derived from `ForRange` induction variables (`start >= 0`), unlocking 3-instruction hoisted
+///    unsigned Granlund-Montgomery `mul r8`/`mul r9` and 2x scalar loop unrolling!
+/// 2. Reassociates `(acc + a) + b` -> `acc + (a + b)` on self-accumulating `Assign` statements
+///    so `acc` updates in-place (`add <hw_reg>, rax`) while keeping `a` at `scratch_depth == 0`!
+pub fn finalize_scalar_codegen_prep(func: &mut SirFunc) {
+    let mut nonneg = HashSet::new();
+    prep_stmts(&mut func.body, &mut nonneg);
+}
+
+fn expr_proven_nonneg(e: &SirExpr, nonneg_slots: &HashSet<usize>) -> bool {
+    match e {
+        SirExpr::Int(v) => *v >= 0,
+        SirExpr::Bool(_) => true,
+        SirExpr::Var(s) => nonneg_slots.contains(s),
+        SirExpr::Popcnt(_) | SirExpr::Tzcnt(_) | SirExpr::Lzcnt(_) => true,
+        SirExpr::Binary {
+            op: BinOp::BitAnd,
+            lhs,
+            rhs,
+            ..
+        } => expr_proven_nonneg(lhs, nonneg_slots) || expr_proven_nonneg(rhs, nonneg_slots),
+        SirExpr::Binary {
+            op: BinOp::Div | BinOp::Rem | BinOp::Shr,
+            lhs,
+            rhs,
+            ..
+        } => expr_proven_nonneg(lhs, nonneg_slots) && expr_proven_nonneg(rhs, nonneg_slots),
+        SirExpr::Select {
+            then_val, else_val, ..
+        } => expr_proven_nonneg(then_val, nonneg_slots) && expr_proven_nonneg(else_val, nonneg_slots),
+        _ => false,
+    }
+}
+
+fn stamp_nonneg_expr(e: &mut SirExpr, nonneg_slots: &HashSet<usize>) {
+    match e {
+        SirExpr::Binary {
+            lhs,
+            rhs,
+            lhs_iv,
+            rhs_iv,
+            ..
+        } => {
+            stamp_nonneg_expr(lhs, nonneg_slots);
+            stamp_nonneg_expr(rhs, nonneg_slots);
+            if lhs_iv.lo < 0 && expr_proven_nonneg(lhs, nonneg_slots) {
+                *lhs_iv = Interval::range(0, i128::from(i64::MAX));
+            }
+            if rhs_iv.lo < 0 && expr_proven_nonneg(rhs, nonneg_slots) {
+                *rhs_iv = Interval::range(0, i128::from(i64::MAX));
+            }
+        }
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a)
+        | SirExpr::Index { idx: a, .. } => stamp_nonneg_expr(a, nonneg_slots),
+        SirExpr::SafeGetOr { idx, fallback, .. } => {
+            stamp_nonneg_expr(idx, nonneg_slots);
+            stamp_nonneg_expr(fallback, nonneg_slots);
+        }
+        SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => {
+            stamp_nonneg_expr(lhs, nonneg_slots);
+            stamp_nonneg_expr(rhs, nonneg_slots);
+        }
+        SirExpr::Lea { base, index, .. } => {
+            if let Some(b) = base {
+                stamp_nonneg_expr(b, nonneg_slots);
+            }
+            stamp_nonneg_expr(index, nonneg_slots);
+        }
+        SirExpr::Select {
+            cond,
+            then_val,
+            else_val,
+        }
+        | SirExpr::Fma {
+            a: cond,
+            b: then_val,
+            c: else_val,
+        }
+        | SirExpr::Clamp(cond, then_val, else_val) => {
+            stamp_nonneg_expr(cond, nonneg_slots);
+            stamp_nonneg_expr(then_val, nonneg_slots);
+            stamp_nonneg_expr(else_val, nonneg_slots);
+        }
+        SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
+            for a in args {
+                stamp_nonneg_expr(a, nonneg_slots);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_left_acc_add(e: &SirExpr, slot: usize) -> Option<SirExpr> {
+    match e {
+        SirExpr::Binary {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+            ..
+        } => {
+            if matches!(lhs.as_ref(), SirExpr::Var(s) if *s == slot) {
+                Some((**rhs).clone())
+            } else if matches!(rhs.as_ref(), SirExpr::Var(s) if *s == slot) {
+                Some((**lhs).clone())
+            } else if let Some(rem_l) = extract_left_acc_add(lhs, slot) {
+                Some(SirExpr::Binary {
+                    op: BinOp::Add,
+                    lhs: Box::new(rem_l),
+                    rhs: rhs.clone(),
+                    lhs_iv: Interval::full_i64(),
+                    rhs_iv: Interval::full_i64(),
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn try_reassociate_acc_add(slot: usize, val: &mut SirExpr) {
+    // Recursively flatten `(((Var(slot) + a) + b) + c)` -> `Var(slot) + ((a + b) + c)`
+    // (exact 2's complement associativity) so `SirStmt::Assign` hits 1-cycle `add <hw>, rax`!
+    if let SirExpr::Binary {
+        op: BinOp::Add,
+        lhs,
+        rhs,
+        ..
+    } = val
+    {
+        if !matches!(lhs.as_ref(), SirExpr::Var(s) if *s == slot) {
+            if let Some(rem_l) = extract_left_acc_add(lhs, slot) {
+                let rhs_cloned = (**rhs).clone();
+                *val = SirExpr::Binary {
+                    op: BinOp::Add,
+                    lhs: Box::new(SirExpr::Var(slot)),
+                    rhs: Box::new(SirExpr::Binary {
+                        op: BinOp::Add,
+                        lhs: Box::new(rem_l),
+                        rhs: Box::new(rhs_cloned),
+                        lhs_iv: Interval::full_i64(),
+                        rhs_iv: Interval::full_i64(),
+                    }),
+                    lhs_iv: Interval::full_i64(),
+                    rhs_iv: Interval::full_i64(),
+                };
+            }
+        }
+    }
+}
+
+fn collect_written_slots_stmt(s: &SirStmt, out: &mut HashSet<usize>) {
+    match s {
+        SirStmt::Let { slot, .. } | SirStmt::Assign { slot, .. } => {
+            out.insert(*slot);
+        }
+        SirStmt::IndexAssign { base_slot, .. } | SirStmt::FieldAssign { base_slot, .. } => {
+            out.insert(*base_slot);
+        }
+        SirStmt::SimdVecLoop { dst_slot, .. } => {
+            out.insert(*dst_slot);
+        }
+        SirStmt::If {
+            then_body,
+            else_body,
+            ..
+        } => {
+            for bs in then_body {
+                collect_written_slots_stmt(bs, out);
+            }
+            for bs in else_body {
+                collect_written_slots_stmt(bs, out);
+            }
+        }
+        SirStmt::While { body, .. } => {
+            for bs in body {
+                collect_written_slots_stmt(bs, out);
+            }
+        }
+        SirStmt::ForRange {
+            iter_slot, body, ..
+        } => {
+            out.insert(*iter_slot);
+            for bs in body {
+                collect_written_slots_stmt(bs, out);
+            }
+        }
+        SirStmt::Switch {
+            cases,
+            default_body,
+            ..
+        } => {
+            for (_, cb) in cases {
+                for bs in cb {
+                    collect_written_slots_stmt(bs, out);
+                }
+            }
+            for bs in default_body {
+                collect_written_slots_stmt(bs, out);
+            }
+        }
+        SirStmt::CfgGraph { blocks, .. } => {
+            for b in blocks {
+                for bs in &b.stmts {
+                    collect_written_slots_stmt(bs, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn prep_stmts(stmts: &mut [SirStmt], nonneg_slots: &mut HashSet<usize>) {
+    // Collect any slot mutated anywhere in this block so we never mark mutated locals non-negative
+    let mut mutated = HashSet::new();
+    for s in stmts.iter() {
+        collect_written_slots_stmt(s, &mut mutated);
+    }
+    for s in stmts.iter_mut() {
+        match s {
+            SirStmt::Let { slot, init } => {
+                stamp_nonneg_expr(init, nonneg_slots);
+                if !mutated.contains(slot) && expr_proven_nonneg(init, nonneg_slots) {
+                    nonneg_slots.insert(*slot);
+                } else {
+                    nonneg_slots.remove(slot);
+                }
+            }
+            SirStmt::Assign { slot, val } => {
+                nonneg_slots.remove(slot);
+                try_reassociate_acc_add(*slot, val);
+                stamp_nonneg_expr(val, nonneg_slots);
+            }
+            SirStmt::IndexAssign { idx, val, .. } => {
+                stamp_nonneg_expr(idx, nonneg_slots);
+                stamp_nonneg_expr(val, nonneg_slots);
+            }
+            SirStmt::FieldAssign { val, .. } | SirStmt::Expr(val) => {
+                stamp_nonneg_expr(val, nonneg_slots);
+            }
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                stamp_nonneg_expr(cond, nonneg_slots);
+                let mut t_set = nonneg_slots.clone();
+                let mut e_set = nonneg_slots.clone();
+                prep_stmts(then_body, &mut t_set);
+                prep_stmts(else_body, &mut e_set);
+            }
+            SirStmt::While { cond, body } => {
+                let mut body_mut = HashSet::new();
+                for bs in body.iter() {
+                    collect_written_slots_stmt(bs, &mut body_mut);
+                }
+                let mut inner_set: HashSet<usize> = nonneg_slots
+                    .iter()
+                    .copied()
+                    .filter(|sl| !body_mut.contains(sl))
+                    .collect();
+                stamp_nonneg_expr(cond, &inner_set);
+                prep_stmts(body, &mut inner_set);
+            }
+            SirStmt::ForRange {
+                iter_slot,
+                start,
+                end,
+                body,
+            } => {
+                stamp_nonneg_expr(start, nonneg_slots);
+                stamp_nonneg_expr(end, nonneg_slots);
+                let mut body_mut = HashSet::new();
+                for bs in body.iter() {
+                    collect_written_slots_stmt(bs, &mut body_mut);
+                }
+                let mut inner_set: HashSet<usize> = nonneg_slots
+                    .iter()
+                    .copied()
+                    .filter(|sl| !body_mut.contains(sl))
+                    .collect();
+                if !body_mut.contains(iter_slot) && expr_proven_nonneg(start, nonneg_slots) {
+                    inner_set.insert(*iter_slot);
+                }
+                prep_stmts(body, &mut inner_set);
+            }
+            SirStmt::Switch {
+                scrut,
+                cases,
+                default_body,
+            } => {
+                stamp_nonneg_expr(scrut, nonneg_slots);
+                for (_, cb) in cases {
+                    let mut c_set = nonneg_slots.clone();
+                    prep_stmts(cb, &mut c_set);
+                }
+                let mut d_set = nonneg_slots.clone();
+                prep_stmts(default_body, &mut d_set);
+            }
+            SirStmt::Return(Some(e)) => stamp_nonneg_expr(e, nonneg_slots),
+            SirStmt::TailCallSelf { args } => {
+                for a in args {
+                    stamp_nonneg_expr(a, nonneg_slots);
+                }
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                let mut body_mut = HashSet::new();
+                for b in blocks.iter() {
+                    for bs in &b.stmts {
+                        collect_written_slots_stmt(bs, &mut body_mut);
+                    }
+                }
+                let inner_base: HashSet<usize> = nonneg_slots
+                    .iter()
+                    .copied()
+                    .filter(|sl| !body_mut.contains(sl))
+                    .collect();
+                for b in blocks.iter_mut() {
+                    let mut b_set = inner_base.clone();
+                    prep_stmts(&mut b.stmts, &mut b_set);
+                    match &mut b.term {
+                        SirCfgTerm::Branch { cond, .. } => stamp_nonneg_expr(cond, &b_set),
+                        SirCfgTerm::Return(Some(e)) => stamp_nonneg_expr(e, &b_set),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+

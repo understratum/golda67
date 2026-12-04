@@ -1,0 +1,4 @@
+fn main() -> int {
+    let text = black_box("hello")
+    return len(text)
+}

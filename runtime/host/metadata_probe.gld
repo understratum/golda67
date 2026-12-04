@@ -1,0 +1,22 @@
+import "linux_metadata.gld"
+// Output decimal mode|size|kind|permissions. Error: error:<negative errno>.
+fn main() -> int {
+    if host_arg_count() != 2 { return 64 }
+    match host_metadata(host_arg_at(1)) {
+        Err(error) => {
+            print("error:")
+            print_int(error)
+            return 1
+        },
+        Ok(value) => {
+            print_int(i64(value.mode))
+            print("|")
+            print_int(value.size)
+            print("|")
+            print_int(i64(host_metadata_kind(value.mode)))
+            print("|")
+            print_int(i64(host_metadata_permissions(value.mode)))
+        },
+    }
+    return 0
+}

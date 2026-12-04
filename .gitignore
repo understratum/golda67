@@ -1,0 +1,13 @@
+/target/
+*.exe
+*.elf
+*.out
+/tmp_bench/
+/benchmarks/bin/
+
+# Local development toolchains (not source artifacts).
+/.local/
+
+# Temporary B0 Python tooling bytecode.
+__pycache__/
+*.pyc

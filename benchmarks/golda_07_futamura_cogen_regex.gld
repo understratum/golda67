@@ -1,0 +1,64 @@
+// Benchmark 07: Futamura 3rd Projection (`cogen`) -> Zero-Table Direct-CFG Regex Engine
+// Executes 10,000,000 dynamic regex matches of `(a|b)+c!` (~100,000,000 character transitions)!
+
+fn exec_regex_vm(prog: &[int], text: str) -> int {
+    let mut pos = 0
+    let mut pc = 0
+    let n = len(text)
+    while pc >= 0 and pc < len(prog) {
+        let op = prog[pc]
+        match op {
+            0 => {
+                if pos == n {
+                    return 1
+                } else {
+                    return 0
+                }
+            }
+            1 => {
+                if str_byte_at(text, pos) == prog[pc + 1] {
+                    pos = pos + 1
+                    pc = prog[pc + 2]
+                } else {
+                    pc = prog[pc + 3]
+                }
+            }
+            _ => {
+                return 0
+            }
+        }
+    }
+    return 0
+}
+
+const REGEX_AB_PLUS_C_BANG: [int; 26] = [
+    1, 97, 8, 4,
+    1, 98, 8, 24,
+    1, 97, 8, 12,
+    1, 98, 8, 16,
+    1, 99, 20, 24,
+    1, 33, 25, 24,
+    2,
+    0
+]
+
+comptime cogen = @futamura_3()
+comptime fn match_ab_plus_c = @cogen_compile(cogen, exec_regex_vm, &REGEX_AB_PLUS_C_BANG)
+
+fn main() -> int {
+    let s_hit_0 = if black_box(1) == 1 { "abbaaabbc!" } else { "zz" }
+    let s_hit_1 = if black_box(1) == 1 { "babababbc!" } else { "zz" }
+    let s_miss_0 = if black_box(1) == 1 { "abbaaabbx!" } else { "ac!" }
+    let s_miss_1 = if black_box(1) == 1 { "babababbz!" } else { "bc!" }
+    let runs = black_box(5_000_000)
+    let mut hits = 0
+    for i in 0..runs {
+        if (i & 1) == 0 {
+            hits = hits + match_ab_plus_c(s_hit_0) + match_ab_plus_c(s_miss_0)
+        } else {
+            hits = hits + match_ab_plus_c(s_hit_1) + match_ab_plus_c(s_miss_1)
+        }
+    }
+    assert_eq(hits, 5_000_000)
+    return 0
+}

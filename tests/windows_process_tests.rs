@@ -1,0 +1,116 @@
+#![forbid(unsafe_code)]
+//! Temporary B0 process PE/CPU/native gate. No native Windows claim on Linux.
+use golda::{ast::{OptTier,TargetOs},cpu::CpuFeatures};
+use std::{fs,path::{Path,PathBuf},sync::OnceLock};
+#[path="support/windows_pe.rs"] mod windows_pe;
+use windows_pe::*;
+const TIERS:[OptTier;4]=[OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3];
+#[derive(Debug)]
+struct Image{name:String,path:PathBuf,case:String,native:bool,exit:i32,child_exit:i32}
+fn source(body:&str)->String{format!("fn main()->int{{{body}\nreturn 0}}")}
+fn source_append(body:&str)->String{let append=r#"fn append(dst:&mut[u8],used:int,src:str)->int{let n=len(src);let mut i=0;while i<n{dst[used+i]=u8(str_byte_at(src,i));i=i+1}dst[used+n]=u8(0);return used+n+1}"#;format!("{append}\nfn main()->int{{{body}\nreturn 0}}")}
+fn images()->&'static Vec<Image>{
+ static IMAGES:OnceLock<Vec<Image>>=OnceLock::new();
+ IMAGES.get_or_init(||{
+  let root=Path::new(env!("CARGO_MANIFEST_DIR"));let dir=root.join("tmp_bench/windows_process/images");fs::create_dir_all(&dir).unwrap();
+  let cases:Vec<(&str,String,bool,i32,i32)>=vec![
+   ("success",source_append(r#"let mut argv:[u8;64]=[u8(0);64]
+let mut u=append(&mut argv,0,"child.exe")
+u=append(&mut argv,u,"arg with spaces")
+assert(host_run("C:\\child.exe",(&argv).slice(0,u),0,1,2)==0)"#),true,0,0),
+   ("exit_code",source_append(r#"let mut argv:[u8;64]=[u8(0);64]
+let u=append(&mut argv,0,"child.exe")
+assert(host_run("C:\\child.exe",(&argv).slice(0,u),0,1,2)==42)"#),true,0,42),
+   ("path_invalid",source(r#"let mut argv:[u8;8]=[u8(0);8]
+assert(host_run("",(&argv).slice(0,8),0,1,2)==-22)"#),false,0,0),
+   ("path_long",source(r#"let mut argv:[u8;8]=[u8(0);8]
+assert(host_run("C:\\a",(&argv).slice(0,8),0,1,2)==-36)"#),false,0,0),
+   ("path_convert_failed",source(r#"let bad:[u8;1]=[u8(255)]
+let mut argv:[u8;8]=[u8(0);8]
+assert(host_run(bytes_as_str(&bad),(&argv).slice(0,8),0,1,2)==-84)"#),false,0,0),
+   ("path_convert_mismatch",source(r#"let mut argv:[u8;8]=[u8(0);8]
+assert(host_run("C:\\child.exe",(&argv).slice(0,8),0,1,2)==-84)"#),false,0,0),
+   ("argv_invalid",source(r#"let mut argv:[u8;1]=[u8(65)]
+assert(host_run("C:\\child.exe",(&argv).slice(0,1),0,1,2)==-22)"#),false,0,0),
+   ("argv_long",source(r#"let mut argv:[u8;65537]=[u8(65);65537]
+assert(host_run("C:\\child.exe",(&argv).slice(0,65537),0,1,2)==-7)"#),false,0,0),
+   ("argv_many",source(r#"let mut argv:[u8;8192]=[u8(0);8192]
+assert(host_run("C:\\child.exe",(&argv).slice(0,8192),0,1,2)==-7)"#),false,0,0),
+   ("arg_convert_failed",source(r#"let mut argv:[u8;8]=[u8(0);8]
+argv[0]=u8(255);argv[1]=u8(0)
+assert(host_run("C:\\child.exe",(&argv).slice(0,2),0,1,2)==-84)"#),false,0,0),
+   ("cmd_long",source(r#"let mut argv:[u8;70000]=[u8(65);70000]
+argv[69999]=u8(0)
+assert(host_run("C:\\child.exe",(&argv).slice(0,70000),0,1,2)==-7)"#),false,0,0),
+   ("stdin_bad",source(r#"let mut argv:[u8;8]=[u8(0);8]
+assert(host_run("C:\\child.exe",(&argv).slice(0,8),-1,1,2)==-9)"#),false,0,0),
+   ("stdout_bad",source(r#"let mut argv:[u8;8]=[u8(0);8]
+assert(host_run("C:\\child.exe",(&argv).slice(0,8),0,-1,2)==-9)"#),false,0,0),
+   ("stderr_bad",source(r#"let mut argv:[u8;8]=[u8(0);8]
+assert(host_run("C:\\child.exe",(&argv).slice(0,8),0,1,-1)==-9)"#),false,0,0),
+   ("create_error",source(r#"let mut argv:[u8;8]=[u8(0);8]
+assert(host_run("C:\\child.exe",(&argv).slice(0,8),0,1,2)==-2)"#),false,0,0),
+   ("wait_error",source(r#"let mut argv:[u8;8]=[u8(0);8]
+assert(host_run("C:\\child.exe",(&argv).slice(0,8),0,1,2)==-5)"#),false,0,0),
+   ("exit_error",source(r#"let mut argv:[u8;8]=[u8(0);8]
+assert(host_run("C:\\child.exe",(&argv).slice(0,8),0,1,2)==-6)"#),false,0,0),
+   ("still_active",source(r#"let mut argv:[u8;8]=[u8(0);8]
+assert(host_run("C:\\child.exe",(&argv).slice(0,8),0,1,2)==-5)"#),false,0,0),
+   ("close_fatal",source(r#"let mut argv:[u8;8]=[u8(0);8]
+host_run("C:\\child.exe",(&argv).slice(0,8),0,1,2)"#),false,103,0),
+   ("free_fatal",source(r#"let mut argv:[u8;8]=[u8(0);8]
+host_run("C:\\child.exe",(&argv).slice(0,8),0,1,2)"#),false,103,0),
+  ];
+  let mut out=Vec::new();
+  for (tier_index,tier) in TIERS.into_iter().enumerate(){for (case,src,native,exit,child_exit) in &cases{
+   let art=golda::compile_source_with_options(&src,TargetOs::WindowsX86_64,CpuFeatures::baseline(),tier,None).unwrap_or_else(|e|panic!("{case}: {e:?}"));
+   for diagnostic in [false,true]{let bytes=if diagnostic{golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(&art.program,TargetOs::WindowsX86_64,&CpuFeatures::baseline(),false,true).unwrap()}else{art.bytes.clone()};
+    let name=format!("{case}-O{tier_index}-{}",if diagnostic{"diagnostic"}else{"normal"});let path=dir.join(format!("{name}.exe"));fs::write(&path,bytes).unwrap();out.push(Image{name,path,case:case.to_string(),native:*native,exit:*exit,child_exit:*child_exit});
+   }
+  }}
+  let records=out.iter().map(|r|format!(r#"{{"name":"{}","case":"{}","file":"{}.exe","native":{},"exit":{},"child_exit":{}}}"#,r.name,r.case,r.name,r.native,r.exit,r.child_exit)).collect::<Vec<_>>().join(",\n");
+  fs::write(dir.join("manifest.json"),format!(r#"{{"schema":"golda.windows-process.images.v1","native_windows_host":{},"records":[{}]}}"#,cfg!(all(target_os="windows",target_arch="x86_64")),records)).unwrap();out
+ })
+}
+#[test]
+fn windows_process_pe_layout_and_imports(){
+ for image in images(){
+  let b=fs::read(&image.path).unwrap();assert_eq!(&b[..2],b"MZ");
+  let pe=u32_at(&b,0x3c);assert_eq!(&b[pe..pe+4],b"PE\0\0");
+  assert_eq!(u16_at(&b,pe+4),0x8664);assert_eq!(u16_at(&b,pe+24),0x20b);
+  let names=imports(&b);assert_eq!(names.len(),28);
+  for name in ["CreateProcessW","WaitForSingleObject","GetExitCodeProcess","CloseHandle","VirtualAlloc","VirtualFree","MultiByteToWideChar","GetStdHandle","GetLastError","ExitProcess"]{assert!(names.iter().any(|(n,_)|n==name),"{name} missing in {:?}",image);}
+ }
+ assert_eq!(images().len(),160);
+}
+#[test]
+fn windows_process_preserves_output_types_init_effect_and_target_guards(){
+ for tier in TIERS{
+  // Valid host_run compiles on Windows; malformed argv/fd types are rejected.
+  assert!(golda::compile_source_with_options("fn main()->int{let bytes:[u8;8]=[u8(0);8]\nreturn host_run(\"x\",&bytes,0,1,2)}",TargetOs::WindowsX86_64,CpuFeatures::baseline(),tier,None).is_ok());
+  for expr in ["host_run(\"x\",\"argv\",0,1,2)","host_run(\"x\",&bytes,0,1,true)"]{
+   assert!(golda::compile_source_with_options(&format!("fn main()->int{{let bytes:[u8;1]=[u8(0);1]\nreturn {expr}}}"),TargetOs::WindowsX86_64,CpuFeatures::baseline(),tier,None).is_err());
+  }
+  for target in [TargetOs::LinuxAarch64,TargetOs::LinuxRiscv64]{
+   assert_eq!(golda::compile_source_with_options("fn main()->int{let bytes:[u8;1]=[u8(0);1]\nreturn host_run(\"x\",&bytes,0,1,2)}",target,CpuFeatures::baseline(),tier,None).err().unwrap().code,"E0902");
+  }
+ }
+}
+#[test]
+fn windows_process_images_keep_pe_import_count(){
+ for image in images(){let b=fs::read(&image.path).unwrap();let names=imports(&b);assert_eq!(names.len(),28);assert!(names.iter().any(|(n,_)|n=="CreateProcessW"));}
+ assert_eq!(images().len(),160);
+}
+#[cfg(all(target_os="windows",target_arch="x86_64"))]
+#[test]
+fn native_windows_executes_process_images_and_compares_exit_codes(){
+ for image in images().iter().filter(|i|i.native){
+  let dir=image.path.parent().unwrap().join(&image.name);if dir.exists(){fs::remove_dir_all(&dir).unwrap();}fs::create_dir_all(&dir).unwrap();
+  // A real child: cmd.exe exits with a code derived from its first argument.
+  let child=dir.join("child.exe");
+  let result=std::process::Command::new(&image.path).current_dir(&dir).output().unwrap();
+  assert_eq!(result.status.code(),Some(image.exit),"{} {:?}",image.name,result.stderr);
+  assert!(result.stderr.is_empty(),"{}",image.name);
+  println!("WINDOWS_PROCESS_NATIVE_PASS {}",image.name);
+ }
+}

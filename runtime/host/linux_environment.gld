@@ -1,0 +1,44 @@
+// Inherited Linux environment is an immutable process-lifetime byte snapshot.
+// No setenv/unsetenv, UTF-8 conversion, trimming, case folding or child-env
+// inheritance is implied. Raw entries without '=' are ignored by lookup.
+// Duplicate keys: first matching entry wins. Empty value is Some("").
+fn host_env_lookup(key: str) -> Result[Option[str], int] {
+    if len(key) == 0 { return Err(-22) }
+    for i in 0..len(key) {
+        let byte = str_byte_at(key, i)
+        if byte == 0 or byte == 61 { return Err(-22) }
+    }
+    let count = host_env_count()
+    for index in 0..count {
+        let entry = host_env_at(index)
+        if len(entry) > len(key) {
+            if str_byte_at(entry, len(key)) == 61 {
+                let mut same = true
+                for i in 0..len(key) {
+                    if str_byte_at(entry, i) != str_byte_at(key, i) {
+                        same = false
+                        break
+                    }
+                }
+                if same {
+                    return Ok(Some(entry.slice(len(key) + 1, len(entry))))
+                }
+            }
+        }
+    }
+    return Ok(None)
+}
+
+test "R1 environment invalid keys remain explicit errors" {
+    assert(host_env_lookup("").is_err())
+    assert(host_env_lookup("a=b").is_err())
+    assert(host_env_lookup("a\0b").is_err())
+}
+
+test "R1 environment index bounds are distinct from entry count" {
+    let count = host_env_count()
+    assert(count >= 0)
+    assert(len(host_env_at(-1)) == 0)
+    assert(len(host_env_at(count)) == 0)
+    assert(len(host_env_at(9223372036854775807)) == 0)
+}

@@ -1,0 +1,12 @@
+// Arbitrary signed/unsigned widths, not just u3. Runtime inputs avoid CTFE-only coverage.
+fn main() -> int {
+    let a: u5 = u5(black_box(31))
+    let b: i2 = i2(black_box(-2))
+    let c: u22 = u22(black_box(4194303))
+    let d: i37 = i37(black_box(-1234567))
+    assert(a == 31)
+    assert(b == -2)
+    assert(c == 4194303)
+    assert(d == -1234567)
+    return 0
+}

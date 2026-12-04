@@ -1,0 +1,50 @@
+// 06_rich_stdlib.gld — Богатая стандартная библиотека `std` из коробки (0 внешних зависимостей!)
+
+fn main() -> int {
+    // 1. std.math
+    assert_eq(std.math.gcd(48, 180), 12)
+    assert_eq(std.math.lcm(12, 18), 36)
+    assert_eq(std.math.isqrt(144), 12)
+    assert_eq(std.math.pow(3, 10), 59049)
+    assert_eq(std.math.binom(10, 3), 120)
+    assert(std.math.is_prime(9973))
+    assert_eq(std.math.sin_fixed(30), 500000)
+
+    // 2. std.bits
+    assert_eq(std.bits.popcnt(0b10110111), 6)
+    assert_eq(std.bits.bit_set(0, 5), 32)
+    assert(std.bits.is_power_of_two(1024))
+    assert_eq(std.bits.next_pow2(1000), 1024)
+    let packed = std.bits.pack_u32(42, 99)
+    assert_eq(std.bits.unpack_lo(packed), 42)
+    assert_eq(std.bits.unpack_hi(packed), 99)
+
+    // 3. std.str
+    let msg = "golda-superopt-2026"
+    assert(std.str.starts_with(msg, "golda"))
+    assert(std.str.ends_with(msg, "2026"))
+    assert_eq(std.str.find(msg, "superopt"), 6)
+    assert_eq(std.str.parse_int("98765", 0), 98765)
+
+    // 4. std.crypto & std.rand
+    let h1 = std.crypto.fnv1a_64("golda")
+    let h2 = std.crypto.wyhash64(123456789)
+    let r1 = std.rand.range(42, 10, 20)
+    assert(r1 >= 10 and r1 <= 20)
+    assert(std.crypto.constant_time_eq(h1, h1))
+
+    // 5. std.mem / векторы
+    let a = [1, 2, 3, 4, 5, 6, 7, 8]
+    let b = [10, 20, 30, 40, 50, 60, 70, 80]
+    assert_eq(sum(a), 36)
+    assert_eq(dot_product(a, b), 2040)
+
+    // 6. std.json & hex вывод
+    print("fnv1a_64(\"golda\") = ")
+    print_hex(h1)
+    println("")
+    std.json.print_kv_int("wyhash_low16", h2 & 0xFFFF)
+    std.json.print_kv_int("dot_product", dot_product(a, b))
+    println("All stdlib assertions passed!")
+    return 0
+}

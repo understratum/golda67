@@ -1,0 +1,23 @@
+import "even.gld"
+import "odd.gld"
+fn main() -> int {
+    assert(declaration_even(20))
+    let token = declaration_token(u5(23), 71)
+    assert(token.kind == 23)
+    assert(token.payload == 71)
+    return 0
+}
+fn declaration_token(tag: u5, value: int) -> DeclToken {
+    return DeclToken::{ kind: tag, payload: value }
+}
+test "R1 explicit project declarations resolve cross-file mutual calls" {
+    for n in 0..24 {
+        assert(declaration_even(n) == ((n & 1) == 0))
+        assert(declaration_odd(n) == ((n & 1) != 0))
+    }
+}
+test "R1 forward nominal return uses a matching typed signature" {
+    let token = declaration_token(u5(31), 93)
+    assert(token.kind == 31)
+    assert(token.payload == 93)
+}

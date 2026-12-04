@@ -1,0 +1,18 @@
+fn main() -> int {
+    assert(host_arg_count() >= 1)
+    assert(str_len(host_arg_at(0)) > 0)
+    assert(str_len(host_arg_at(-1)) == 0)
+    assert(str_len(host_arg_at(host_arg_count())) == 0)
+    if host_arg_count() >= 2 {
+        let input = host_open(host_arg_at(1), 0)
+        assert(input >= 0)
+        let first = host_read_byte(input)
+        assert(first == 65)
+        assert(host_close(input) == 0)
+    }
+    assert(host_close(-1) == -9)
+    assert(host_close(4294967296) == -9)
+    assert(host_write_byte(1, 256) == -22)
+    assert(host_open("", 2) == -22)
+    return 0
+}

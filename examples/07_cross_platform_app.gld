@@ -1,0 +1,28 @@
+// 07_cross_platform_app.gld — Кроссплатформенная сборка под Linux ELF64 и Windows PE32+ (.exe)
+// `comptime if` выбирает платформенно-специфичную логику без C-препроцессора `#ifdef`!
+
+enum Mode {
+    Fast = 1,
+    Deterministic = 2,
+    Verified = 3,
+}
+
+fn describe_mode(m: Mode) -> int {
+    match m {
+        Mode::Fast => return 100,
+        Mode::Deterministic => return 200,
+        Mode::Verified => return 300,
+    }
+}
+
+fn main() -> int {
+    comptime if @target_os() == "windows" {
+        println("[Windows PE32+ x86_64] Running native KERNEL32.dll console executable!")
+    } else {
+        println("[Linux ELF64 x86_64] Running native zero-libc kernel-syscall executable!")
+    }
+
+    let score = describe_mode(Mode::Verified)
+    println("Mode::Verified score = ", score)
+    return 0
+}

@@ -1,0 +1,14 @@
+import "linux_source_io.gld"
+// Usage: source_read_probe path. Success: exact validated source bytes.
+// Fixed capacity is explicit; overflow is an error, never a truncated success.
+fn main() -> int {
+    if host_arg_count() != 2 { return 64 }
+    let mut bytes: [u8; 262144] = [u8(0); 262144]
+    match host_read_source(host_arg_at(1), &mut bytes) {
+        Err(error) => { print("error:")
+            print_int(error)
+            return 1 },
+        Ok(text) => { print(text) },
+    }
+    return 0
+}

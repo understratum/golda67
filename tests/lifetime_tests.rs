@@ -1,0 +1,185 @@
+#![forbid(unsafe_code)]
+use golda::{ast::*,sir_verify::verify_program,span::Span,stdlib::StdFn};
+fn call(func:StdFn,args:Vec<SirExpr>)->SirExpr{SirExpr::StdCall{func,args}}
+fn expr(e:SirExpr)->SirStmt{SirStmt::Expr(e)}
+fn var(s:usize)->SirExpr{SirExpr::Var(s)}
+fn alloc()->SirExpr{call(StdFn::AllocBuf,vec![SirExpr::Int(4)])}
+fn free(s:usize)->SirStmt{expr(call(StdFn::FreeBuf,vec![var(s)]))}
+fn bind(s:usize,e:SirExpr)->SirStmt{SirStmt::Let{slot:s,init:e}}
+fn ret()->SirStmt{SirStmt::Return(Some(SirExpr::Int(0)))}
+fn slice()->Type{Type::Slice{elem:Box::new(Type::int()),mutable:false}}
+fn view(s:usize)->SirExpr{call(StdFn::SliceFromBuf,vec![var(s),SirExpr::Int(4)])}
+fn sum(s:usize)->SirStmt{expr(call(StdFn::SliceSum{elem_size:8,signed:true,bits:64},vec![var(s)]))}
+fn function(name:&str,types:Vec<Type>,body:Vec<SirStmt>)->SirFunc{SirFunc{name:name.into(),params:vec![],ret_ty:Type::int(),is_pure:false,locals:types.into_iter().enumerate().map(|(i,ty)|LocalSlot{name:format!("v{i}"),qword_count:if matches!(ty,Type::Slice{..}|Type::Str){2}else{1},ty}).collect(),body,span:Span::new(0,0)}}
+fn program(types:Vec<Type>,body:Vec<SirStmt>)->CompiledProgram{CompiledProgram{funcs:vec![function("main",types,body)],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}}
+fn good(p:&CompiledProgram){verify_program(p).unwrap();}
+fn bad(p:&CompiledProgram){let e=verify_program(p).expect_err("invalid resource lifetime accepted");assert_eq!(e.code,"E0901");assert!(e.title.contains("lifetime")||e.title.contains("ownership"),"{}",e.title);}
+#[test]
+fn direct_use_after_free_and_double_free(){
+    for op in [free(0),expr(call(StdFn::BufLen,vec![var(0)])),expr(call(StdFn::BufRead,vec![var(0),SirExpr::Int(0),SirExpr::Int(0)]))]{bad(&program(vec![Type::OwnedBuf],vec![bind(0,alloc()),free(0),op,ret()]));}
+}
+#[test]
+fn moves_consume_the_source_not_the_destination(){
+    let mut p=program(vec![Type::OwnedBuf,Type::OwnedBuf],vec![bind(0,alloc()),bind(1,var(0)),free(1),ret()]);good(&p);p.funcs[0].body.insert(2,expr(call(StdFn::BufLen,vec![var(0)])));bad(&p);
+}
+#[test]
+fn caller_linear_parameters_are_moves(){
+    let mut consume=function("consume",vec![Type::OwnedBuf],vec![free(0),ret()]);consume.params.push(("v0".into(),Type::OwnedBuf,0));
+    let mut p=program(vec![Type::OwnedBuf],vec![bind(0,alloc()),expr(SirExpr::Call{func_name:"consume".into(),args:vec![var(0)]}),ret()]);p.funcs.push(consume);good(&p);p.funcs[0].body.insert(2,free(0));bad(&p);
+}
+#[test]
+fn live_owner_overwrite_and_exit_are_rejected(){
+    bad(&program(vec![Type::OwnedBuf],vec![bind(0,alloc()),bind(0,alloc()),free(0),ret()]));
+    bad(&program(vec![Type::OwnedBuf],vec![bind(0,alloc()),ret()]));
+    bad(&program(vec![Type::OwnedBuf],vec![bind(0,alloc())]));
+}
+#[test]
+fn possible_leak_at_diamond_join_is_not_hidden_by_must_init(){
+    let mut p=program(vec![Type::OwnedBuf],vec![bind(0,alloc()),SirStmt::If{cond:SirExpr::Bool(true),then_body:vec![free(0)],else_body:vec![]},ret()]);bad(&p);
+    let SirStmt::If{else_body,..}=&mut p.funcs[0].body[1]else{unreachable!()};else_body.push(free(0));good(&p);
+}
+#[test]
+fn consume_on_one_branch_forbids_later_use(){
+    bad(&program(vec![Type::OwnedBuf],vec![bind(0,alloc()),SirStmt::If{cond:SirExpr::Bool(true),then_body:vec![free(0)],else_body:vec![]},free(0),ret()]));
+}
+#[test]
+fn loop_cannot_consume_one_owner_twice(){
+    bad(&program(vec![Type::OwnedBuf],vec![bind(0,alloc()),SirStmt::While{cond:SirExpr::Bool(true),body:vec![free(0)]},ret()]));
+    good(&program(vec![Type::OwnedBuf],vec![SirStmt::While{cond:SirExpr::Bool(true),body:vec![bind(0,alloc()),free(0)]},ret()]));
+}
+#[test]
+fn borrowed_alias_cannot_outlive_free(){
+    bad(&program(vec![Type::OwnedBuf,slice()],vec![bind(0,alloc()),bind(1,view(0)),free(0),sum(1),ret()]));
+    good(&program(vec![Type::OwnedBuf,slice()],vec![bind(0,alloc()),bind(1,view(0)),sum(1),free(0),ret()]));
+}
+#[test]
+fn copying_alias_and_raw_roundtrip_do_not_erase_the_loan(){
+    let raw=call(StdFn::FatPtrRawPtr,vec![var(1)]);let rebuilt=call(StdFn::FatPtrMake,vec![var(2),SirExpr::Int(4)]);
+    bad(&program(vec![Type::OwnedBuf,slice(),Type::int(),slice()],vec![bind(0,alloc()),bind(1,view(0)),bind(2,raw),free(0),bind(3,rebuilt),sum(3),ret()]));
+    bad(&program(vec![Type::OwnedBuf,slice(),slice()],vec![bind(0,alloc()),bind(1,view(0)),bind(2,var(1)),free(0),sum(2),ret()]));
+}
+#[test]
+fn rebinding_owner_and_fresh_borrow_do_not_revive_old_alias(){
+    bad(&program(vec![Type::OwnedBuf,slice(),slice()],vec![bind(0,alloc()),bind(1,view(0)),free(0),bind(0,alloc()),bind(2,view(0)),sum(1),free(0),ret()]));
+    good(&program(vec![Type::OwnedBuf,slice()],vec![bind(0,alloc()),bind(1,view(0)),free(0),bind(0,alloc()),bind(1,view(0)),sum(1),free(0),ret()]));
+}
+#[test]
+fn moving_owner_conservatively_invalidates_its_existing_borrows(){
+    bad(&program(vec![Type::OwnedBuf,Type::OwnedBuf,slice()],vec![bind(0,alloc()),bind(2,view(0)),bind(1,var(0)),sum(2),free(1),ret()]));
+}
+#[test]
+fn read_before_free_produces_an_independent_scalar(){
+    good(&program(vec![Type::OwnedBuf,slice(),Type::int()],vec![bind(0,alloc()),bind(1,view(0)),bind(2,call(StdFn::SliceSum{elem_size:8,signed:true,bits:64},vec![var(1)])),free(0),SirStmt::Return(Some(var(2)))]));
+}
+#[test]
+fn cfg_paths_invalidate_borrowed_aliases(){
+    let blocks=vec![SirCfgBlock{id:0,stmts:vec![],term:SirCfgTerm::Branch{cond:SirExpr::Bool(true),then_bb:1,else_bb:2}},SirCfgBlock{id:1,stmts:vec![free(0)],term:SirCfgTerm::Jump(3)},SirCfgBlock{id:2,stmts:vec![free(0)],term:SirCfgTerm::Jump(3)},SirCfgBlock{id:3,stmts:vec![sum(1)],term:SirCfgTerm::Return(Some(SirExpr::Int(0)))}];
+    bad(&program(vec![Type::OwnedBuf,slice()],vec![bind(0,alloc()),bind(1,view(0)),SirStmt::CfgGraph{entry:0,blocks}]));
+}
+#[test]
+fn borrowing_owned_parameter_cannot_be_returned(){
+    let mut p=program(vec![Type::OwnedBuf,slice()],vec![bind(1,view(0)),free(0),SirStmt::Return(Some(var(1)))]);p.funcs[0].params.push(("v0".into(),Type::OwnedBuf,0));p.funcs[0].ret_ty=slice();bad(&p);
+}
+#[test]
+fn dma_state_transitions_consume_the_previous_handle(){
+    let mut p=program(vec![Type::DmaBuf,Type::DmaInFlight,Type::DmaBuf],vec![bind(0,call(StdFn::DmaAlloc,vec![SirExpr::Int(8)])),bind(1,call(StdFn::DmaSubmit,vec![var(0)])),bind(2,call(StdFn::DmaComplete,vec![var(1)])),expr(call(StdFn::DmaFree,vec![var(2)])),ret()]);good(&p);
+    p.funcs[0].body.insert(2,expr(call(StdFn::DmaRead,vec![var(0),SirExpr::Int(0),SirExpr::Int(8)])));bad(&p);
+}
+#[test]
+fn order_dependent_sibling_read_consume_is_rejected(){
+    let read=call(StdFn::BufRead,vec![var(0),SirExpr::Int(0),SirExpr::Int(0)]);let drop=SirExpr::Call{func_name:"consume".into(),args:vec![var(0)]};
+    let mut p=program(vec![Type::OwnedBuf],vec![bind(0,alloc()),SirStmt::Return(Some(SirExpr::Binary{op:BinOp::Add,lhs:Box::new(read),rhs:Box::new(drop),lhs_iv:Interval::full_i64(),rhs_iv:Interval::full_i64()}))]);
+    let mut consume=function("consume",vec![Type::OwnedBuf],vec![free(0),ret()]);consume.params.push(("v0".into(),Type::OwnedBuf,0));p.funcs.push(consume);bad(&p);
+}
+#[test]
+fn returning_an_owner_transfers_it_without_leaking(){
+    let mut p=program(vec![Type::OwnedBuf],vec![bind(0,alloc()),SirStmt::Return(Some(var(0)))]);p.funcs[0].ret_ty=Type::OwnedBuf;good(&p);
+}
+#[test]
+fn source_alias_use_after_free_rejected_before_emission(){
+    let src="fn main() -> int { let b = alloc_buf(4)\nlet s: &[int] = slice_from_buf(b, 4)\nfree_buf(b)\nreturn slice_sum(s) }";
+    let e=golda::compile_to_sir_with_tier(src,OptTier::O0).unwrap_err();assert!(e.contains("E0901")&&e.contains("lifetime"),"{e}");
+}
+#[test]
+fn nested_linear_resource_storage_fails_closed(){
+    bad(&program(vec![Type::Array(Box::new(Type::OwnedBuf),1)],vec![ret()]));
+    let mut p=program(vec![],vec![ret()]);p.structs.push(StructDef{name:"Bad".into(),fields:vec![("b".into(),Type::OwnedBuf)],span:Span::new(0,0)});bad(&p);
+}
+
+#[test]
+fn exhaustive_small_direct_owner_traces_match_independent_state_machine(){
+    // Independent finite reference model: no compiler/frontend transfer helper.
+    // Nop/acquire/read/free, all 4^5 sequences, including reacquire and overwrite.
+    for encoded in 0..4usize.pow(5){
+        let mut code=encoded;let mut body=Vec::new();let mut live=false;let mut valid=true;
+        for _ in 0..5 {match code%4 {
+            0=>body.push(expr(SirExpr::Int(0))),
+            1=>{valid&=!live;live=true;body.push(bind(0,alloc()));}
+            2=>{valid&=live;body.push(expr(call(StdFn::BufLen,vec![var(0)])));}
+            3=>{valid&=live;live=false;body.push(free(0));}
+            _=>unreachable!(),
+        }code/=4;}
+        valid&=!live;body.push(ret());
+        let result=verify_program(&program(vec![Type::OwnedBuf],body));
+        assert_eq!(result.is_ok(),valid,"trace {encoded}: {result:?}");
+    }
+}
+#[test]
+fn an_old_alias_stays_invalid_across_a_loop_reborrow_site(){
+    let p=program(vec![Type::OwnedBuf,slice(),slice()],vec![bind(0,alloc()),bind(1,view(0)),SirStmt::While{cond:SirExpr::Bool(true),body:vec![free(0),bind(0,alloc()),bind(2,view(0)),sum(1),SirStmt::Assign{slot:1,val:var(2)}]},free(0),ret()]);bad(&p);
+}
+#[test]
+fn partial_field_updates_do_not_erase_an_embedded_loan(){
+    let raw=call(StdFn::FatPtrRawPtr,vec![view(0)]);
+    let mut p=program(vec![Type::OwnedBuf,Type::Struct("Carrier".into())],vec![bind(0,alloc()),bind(1,SirExpr::StructLit{slot:1,fields:vec![raw]}),free(0),expr(SirExpr::FieldLoad{base_slot:1,offset_slots:0}),ret()]);
+    p.structs.push(StructDef{name:"Carrier".into(),fields:vec![("raw".into(),Type::int())],span:Span::new(0,0)});bad(&p);
+}
+#[test]
+fn source_valid_buffer_slice_sequence_remains_accepted_at_all_tiers(){
+    let src="fn main() -> int { let b = alloc_buf(4)\nbuf_write(b, 0, 7)\nlet s: &[int] = slice_from_buf(b, 4)\nlet total = slice_sum(s)\nfree_buf(b)\nreturn total }";
+    for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3]{golda::compile_to_sir_with_tier(src,tier).unwrap();}
+}
+
+#[test]
+fn unowned_resource_temporaries_are_not_silently_leaked(){
+    bad(&program(vec![],vec![expr(alloc()),ret()]));
+    bad(&program(vec![],vec![expr(call(StdFn::BufLen,vec![alloc()])),ret()]));
+    bad(&program(vec![],vec![expr(call(StdFn::SliceLen,vec![call(StdFn::SliceFromBuf,vec![alloc(),SirExpr::Int(4)])])),ret()]));
+    good(&program(vec![],vec![expr(call(StdFn::FreeBuf,vec![alloc()])),ret()]));
+}
+
+#[test]
+fn tail_reentry_transfers_ownership_into_fresh_parameter_state(){
+    let mut p=program(vec![Type::OwnedBuf,Type::Bool],vec![SirStmt::If{cond:var(1),then_body:vec![free(0),ret()],else_body:vec![SirStmt::TailCallSelf{args:vec![var(0),SirExpr::Bool(true)]}]}]);
+    p.funcs[0].params=vec![("b".into(),Type::OwnedBuf,0),("done".into(),Type::Bool,1)];good(&p);
+}
+#[test]
+fn tail_edge_does_not_revive_a_borrow_after_moving_its_owner(){
+    // Borrow argument evaluated BEFORE the owner move, so checking only the
+    // argument's initial read would miss the subsequent invalidation.
+    let mut p=program(vec![slice(),Type::OwnedBuf,Type::Bool,slice()],vec![bind(3,view(1)),SirStmt::TailCallSelf{args:vec![var(3),var(1),SirExpr::Bool(true)]}]);
+    p.funcs[0].params=vec![("s".into(),slice(),0),("b".into(),Type::OwnedBuf,1),("done".into(),Type::Bool,2)];bad(&p);
+}
+
+#[test]
+fn single_pass_matches_cfg_fixed_point_and_reference_generations(){
+    // Empty diamond forces the general CFG solver without changing semantics.
+    // Compare both paths against an independent live/borrow-generation model.
+    for encoded in 0..256usize {
+        let mut code=encoded;let mut live=true;let mut alias_valid=true;let mut valid=true;
+        let mut body=vec![bind(0,alloc()),bind(1,view(0))];
+        for _ in 0..4{match code%4{
+            0=>{valid&=live;alias_valid=live;body.push(bind(1,view(0)));}
+            1=>{valid&=live;live=false;alias_valid=false;body.push(free(0));}
+            2=>{valid&=!live;live=true;body.push(bind(0,alloc()));}
+            3=>{valid&=alias_valid;body.push(sum(1));}
+            _=>unreachable!(),
+        }code/=4;}
+        if live{body.push(free(0));}body.push(ret());
+        let q=program(vec![Type::OwnedBuf,slice()],body);let mut cfg=q.clone();
+        cfg.funcs[0].body.insert(2,SirStmt::If {cond:SirExpr::Bool(true),then_body:vec![],else_body:vec![]});
+        let direct=verify_program(&q);let fixed=verify_program(&cfg);
+        assert_eq!(direct.is_ok(),valid,"single pass trace {encoded}: {direct:?}");
+        assert_eq!(fixed.is_ok(),valid,"CFG trace {encoded}: {fixed:?}");
+    }
+}

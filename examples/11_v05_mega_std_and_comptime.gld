@@ -1,0 +1,183 @@
+// Golda v0.5.0 Showcase — 67-Namespace Zero-Bloat `std` & 108 `@comptime` Intrinsics
+// Demonstrates:
+// 1. Compile-time FIPS 180-4 SHA-256, WyHash, CRC-32C, Hex, SemVer, `@embed_str`, `@static_str_map`
+// 2. Reflection over arbitrary-width `[u23; 64]`, slices `&[u8]`, structs & enums (`@field_offset`, `@align_of`)
+// 3. Zig-parity + Golda-exclusive `std` containers & algorithms:
+//    `HashMap`, `PriorityQueue`, `DynamicBitSet` + Morton Z-order `pdep`/`pext`, `sort.heapsort`,
+//    `leb` (ULEB128/SLEB128/ZigZag), `compress` (RLE + Delta), `crypto` (XTEA-64), `tz` (Hinnant civil dates),
+//    `net` (IPv4 CIDR), `uri`/`http`/`path`, `linalg` (`Rational` + `Vec3`), `graph` (`DisjointSet` + `FenwickTree`),
+//    hardware `atomic` (`lock xadd` + `lock cmpxchg`) & zero-copy `str_slice`/`str_trim`!
+
+import std.sort
+import std.leb
+
+// Root-overridable `std.options` constant (Zig `pub const std_options` equivalent, zero boilerplate!)
+const OPT_log_level: int = 3
+
+enum CodecKind {
+    Raw = 0,
+    Uleb128 = 1,
+    Rle = 2,
+    Xtea64 = 3,
+}
+
+// Compile-time baked Catalan number lookup table (`C_0 .. C_7`) via `std.math.catalan`!
+pure fn gen_catalan(n: int) -> int {
+    return std.math.catalan(n)
+}
+
+const CATALAN_8: [int; 8] = @bake_table(8, gen_catalan)
+const SHA256_ABC_HI64: int = @comptime_sha256_u64("abc")
+const DEADBEEF: int = @comptime_hex("0xDEAD_BEEF")
+const GOLDA_SEMVER: int = @semver_pack(@version_major(), @version_minor(), @version_patch())
+const BANNER: str = @comptime_concat(
+    "Golda v", @compiler_version(),
+    " [arch=", @target_arch(),
+    ", abi=", @target_abi(),
+    ", simd=", @simd_width_bits(), "b]"
+)
+
+// Compile-time architectural & type-layout proofs (`0` runtime instructions!)
+@comptime_assert(@pointer_width() == 64, "64-bit target required")
+@comptime_assert(@size_of([u8; 64]) == 64, "compact [u8; 64] must be 64 bytes")
+@comptime_assert(@bit_size_of(u23) == 23 and @size_of([u23; 64]) == 256, "[u23; 64] must pack to 4B/elem")
+@comptime_assert(@is_unsigned(u23) and @is_signed(i17) and @is_slice(&[u8]))
+@comptime_assert(@enum_count(CodecKind) == 4 and @has_variant(CodecKind, "Xtea64"))
+@comptime_assert(@field_count(SemanticVersion) == 3 and @has_field(SemanticVersion, "minor"))
+@comptime_assert(SHA256_ABC_HI64 == @comptime_hex("0xba7816bf_8f01cfea"), "FIPS 180-4 SHA-256('abc') top 64 bits")
+@comptime_assert(DEADBEEF == 3735928559)
+
+fn main() {
+    println("=== ", BANNER, " ===")
+    println("  enclosing fn     : ", @fn_name(), " @ line ", @line())
+    println("  std.options.log  : ", std.options.log_level, " (page=", std.options.page_size, ")")
+    assert_eq(std.options.log_level, 3)
+    assert_eq(@option_or("log_level", 1), 3)
+    assert_eq(@option_or("custom_port", 8080), 8080)
+
+    // 1. Baked Catalan numbers + Euler totient + modular inverse at comptime & runtime
+    assert_eq(CATALAN_8[0], 1)
+    assert_eq(CATALAN_8[5], 42)
+    assert_eq(CATALAN_8[7], 429)
+    assert_eq(std.math.totient(36), 12)
+    assert_eq(std.math.mod_inv(3, 11), 4)
+    assert_eq(@div_floor(-7, 3), -3)
+    assert_eq(@mod_floor(-7, 3), 2)
+
+    // 2. Zero-copy UTF-8 string slicing, trimming, case-insensitive compare & `@static_str_map`
+    let raw_url = "   https://golda.lang/std/v05.gld   "
+    let clean = std.str.trim(raw_url)
+    assert_eq(clean, "https://golda.lang/std/v05.gld")
+    assert_eq(std.uri.default_port("HTTPS"), 443)
+    assert_eq(std.path.basename(clean), "v05.gld")
+    assert_eq(std.path.extension(clean), "gld")
+    assert(std.http.is_success(std.http.OK))
+    let status_code = @static_str_map("GET", "GET", 200, "POST", 201, "DELETE", 204, 405)
+    assert_eq(status_code, 200)
+
+    // 3. Hardware IEEE-754 float rounding/minmax + Exact Rational & Vec3 linear algebra
+    assert_eq(float_to_int(std.math.floor(-3.2)), -4)
+    assert_eq(float_to_int(std.math.ceil(3.2)), 4)
+    assert_eq(float_to_int(std.math.fmax(12.0, -5.0)), 12)
+    assert_eq(std.linalg.rat_add_num(1, 6, 1, 3), 1)
+    assert_eq(std.linalg.rat_add_den(1, 6, 1, 3), 2)
+    std.testing.expect_approx_eq_abs(std.linalg.vec3_len(3.0, 4.0, 12.0), 13.0, 0.000001)
+
+    // 4. Heapsort + binary lower_bound over `&mut [int]` slice
+    let mut data: [int; 8] = [64, 17, 99, 3, 42, 8, 42, 25]
+    sort.heapsort(&mut data)
+    assert(sort.is_sorted(&data))
+    assert_eq(data[0], 3)
+    assert_eq(data[7], 99)
+    assert_eq(sort.lower_bound(&data, 42), 4)
+    assert_eq(sort.upper_bound(&data, 42), 6)
+
+    // 5. Open-addressed WyHash `std.hash_map` + `PriorityQueue` min-heap
+    let mut hm_storage: [int; 48] = [0; 48]
+    std.hash_map.init_table(&mut hm_storage)
+    assert(std.hash_map.put(&mut hm_storage, 1001, 777))
+    assert(std.hash_map.put(&mut hm_storage, 2002, 888))
+    assert_eq(std.hash_map.get_or(&hm_storage, 1001, -1), 777)
+    assert_eq(std.hash_map.count(&hm_storage), 2)
+
+    let mut pq_buf: [int; 16] = [0; 16]
+    let mut pq_len = 0
+    pq_len = std.deque.pq_push_min(&mut pq_buf, pq_len, 50)
+    pq_len = std.deque.pq_push_min(&mut pq_buf, pq_len, 12)
+    pq_len = std.deque.pq_push_min(&mut pq_buf, pq_len, 35)
+    assert_eq(std.deque.pq_peek_min(&pq_buf, pq_len), 12)
+    pq_len = std.deque.pq_pop_min_len(&mut pq_buf, pq_len)
+    assert_eq(std.deque.pq_peek_min(&pq_buf, pq_len), 35)
+
+    // 6. DynamicBitSet + Morton 2D Z-order (`pdep`/`pext`) + DisjointSet + Fenwick Tree
+    let mut bits: [int; 4] = [0; 4]
+    std.bit_set.dyn_set(&mut bits, 5)
+    std.bit_set.dyn_set(&mut bits, 130)
+    assert(std.bit_set.dyn_is_set(&bits, 130))
+    assert_eq(std.bit_set.dyn_count(&bits), 2)
+    assert_eq(std.bit_set.dyn_find_first_set(&bits), 5)
+    let zcode = std.bit_set.morton2d_encode(37, 59)
+    assert_eq(std.bit_set.morton2d_decode_x(zcode), 37)
+    assert_eq(std.bit_set.morton2d_decode_y(zcode), 59)
+
+    let mut dsu: [int; 8] = [0; 8]
+    std.graph.dsu_init(&mut dsu)
+    assert(std.graph.dsu_union(&mut dsu, 1, 2))
+    assert(std.graph.dsu_union(&mut dsu, 2, 5))
+    assert_eq(std.graph.dsu_find(&mut dsu, 1), std.graph.dsu_find(&mut dsu, 5))
+
+    let mut bit_tree: [int; 9] = [0; 9]
+    std.graph.fenwick_add(&mut bit_tree, 2, 10)
+    std.graph.fenwick_add(&mut bit_tree, 5, 25)
+    std.graph.fenwick_add(&mut bit_tree, 7, 15)
+    assert_eq(std.graph.fenwick_range_sum(&bit_tree, 2, 7), 50)
+
+    // 7. DWARF/WASM ULEB128 + RLE Compression + XTEA-64 Block Cipher + Hinnant Calendar + IPv4 CIDR
+    let mut leb_buf: [int; 10] = [0; 10]
+    let nbytes = leb.encode_uleb128(&mut leb_buf, 0, 624485)
+    assert_eq(nbytes, 3)
+    assert_eq(leb.decode_uleb128_val(&leb_buf, 0), 624485)
+
+    let raw_runs: [int; 8] = [9, 9, 9, 4, 4, 7, 7, 7]
+    let mut rle_enc: [int; 8] = [0; 8]
+    let mut rle_dec: [int; 8] = [0; 8]
+    let enc_words = std.compress.rle_encode(&raw_runs, &mut rle_enc)
+    assert_eq(enc_words, 6)
+    let dec_len = std.compress.rle_decode(&rle_enc, enc_words, &mut rle_dec)
+    assert_eq(dec_len, 8)
+    assert(std.testing.slices_equal(&raw_runs, &rle_dec))
+
+    let plain = 1311768467463790320
+    let cipher = std.crypto.xtea_encrypt_u64(plain, 11, 22, 33, 44)
+    assert_eq(std.crypto.xtea_decrypt_u64(cipher, 11, 22, 33, 44), plain)
+
+    // 1970-01-01 == day 0; 2026-11-28 == day 20785!
+    assert_eq(std.tz.days_from_civil(1970, 1, 1), 0)
+    assert_eq(std.tz.civil_year_from_days(std.tz.days_from_civil(2026, 11, 28)), 2026)
+
+    let ip = std.net.ipv4_pack(192, 168, 1, 42)
+    let subnet = std.net.ipv4_pack(192, 168, 1, 0)
+    assert(std.net.ipv4_is_private(ip))
+    assert(std.net.ipv4_in_subnet(ip, subnet, 24))
+
+    // 8. Linear `OwnedBuf` + ERMS `buf_fill`/`buf_copy` + Hardware SeqCst Atomics (`lock xadd` / `lock cmpxchg`) + OS FS
+    let b1 = std.mem.alloc_buf(8)
+    let b2 = std.mem.alloc_buf(8)
+    std.mem.buf_fill(b1, 100)
+    let prev = std.atomic.fetch_add(b1, 0, 23)
+    assert_eq(prev, 100)
+    let old_cas = std.atomic.cas(b1, 0, 123, 999)
+    assert_eq(old_cas, 123)
+    assert_eq(std.atomic.load(b1, 0), 999)
+    std.mem.buf_copy(b2, b1)
+    assert_eq(std.mem.buf_read(b2, 0, 0), 999)
+    std.mem.free_buf(b1)
+    std.mem.free_buf(b2)
+
+    assert(std.process.getpid() > 0)
+    assert(std.fs.exists("Cargo.toml"))
+    assert(std.fs.file_size("Cargo.toml") > 50)
+    assert(GOLDA_SEMVER >= @semver_pack(0, 5, 0))
+
+    println("  ✓ ALL v0.5.0 std namespaces, containers, crypto, codecs, atomics & @comptime checks PASSED!")
+}

@@ -1,0 +1,159 @@
+// Showcase 08: Strict LL(1) Syntax + Turchin Supercompilation + `-native` Hardware ISA
+
+struct Vec2 {
+    x: int,
+    y: int,
+}
+
+// 1. First Futamura Projection:
+// A bytecode interpreter driven over a known program `[OP_MUL=1, 3, OP_ADD=2, 10, OP_SQ=3, 0]`.
+// Turchin Driving unrolls & specializes the interpreter loop + opcode dispatch into `(3*x + 10)^2`!
+pure fn interpret_linear_sq_vm(x: int) -> int {
+    let prog = [1, 3, 2, 10, 3, 0]
+    let mut acc = x
+    for step in 0..3 {
+        let op = prog[step * 2]
+        let arg = prog[step * 2 + 1]
+        if op == 1 {
+            acc = acc * arg
+        } else if op == 2 {
+            acc = acc + arg
+        } else if op == 3 {
+            acc = acc * acc
+        }
+    }
+    return acc
+}
+
+// 2. Recursive Pure Specialization + Homeomorphic Embedding Whistle (`s ◁ t` + Plotkin MSG):
+// - When called as `ipow(v, 5)`, Driving unfolds all 5 steps into straight-line multiplications!
+// - When called as `ipow(2, dyn_exp)` with a runtime exponent, Turchin's Homeomorphic Whistle
+//   detects `exp - 1 ◁ (exp - 1) - 1`, generalizes via MSG, and residualizes safely without
+//   infinite unfolding!
+pure fn ipow(base: int, exp: int) -> int {
+    if exp <= 0 {
+        return 1
+    }
+    return base * ipow(base, exp - 1)
+}
+
+// 3. Wadler–Turchin Deforestation:
+// Multi-pass intermediate arrays `stage1` and `stage2` are fused & eliminated completely!
+pure fn deforested_pipeline(seed: int) -> int {
+    let mut stage1 = [0; 32]
+    for i in 0..32 {
+        stage1[i] = i * 3 + seed
+    }
+    let mut stage2 = [0; 32]
+    for i in 0..32 {
+        stage2[i] = stage1[i] * 2 + 1
+    }
+    return sum(stage2)
+}
+
+// 4. Turchin's Classic KMP-Test:
+// Ordinary naive O(N * M) nested-loop substring matcher is supercompiled into an O(N) KMP DFA
+// with failure links `pi = [0, 0, 1, 0, 1, 2]` for `"ABACAB"`!
+pure fn kmp_search_abacab(text: str) -> int {
+    let limit = str_len(text) - 5
+    for i in 0..limit {
+        let mut ok = true
+        for j in 0..6 {
+            if str_byte_at(text, i + j) != str_byte_at("ABACAB", j) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return i
+        }
+    }
+    return -1
+}
+
+// 5. Positive & Negative Information Propagation:
+// Contradictory nested branches are proven unreachable and excised during Driving!
+pure fn classify_signal(sig: int) -> int {
+    if sig > 100 {
+        if sig <= 50 {
+            return -999999
+        }
+        return sig + 1
+    } else {
+        if sig > 200 {
+            return -888888
+        }
+        return sig * 2
+    }
+}
+
+// 6. `-native` BMI1 (`andn`, `blsr`, `blsi`) + BMI2 (`shlx`) + AVX-512 (`zmm` `vpaddq`) showcase:
+pure fn bmi_kernel(mask: int, val: int, sh: int[0..31]) -> int {
+    let cleared = val & (val - 1)   // BMI1 `blsr`
+    let lowest  = val & (-val)      // BMI1 `blsi`
+    let masked  = (~mask) & cleared // BMI1 `andn`
+    return (masked << sh) + lowest  // BMI2 `shlx`
+}
+
+fn main() -> int {
+    println("=== Golda v0.2: Strict LL(1) + Turchin Supercompiler + -native ===")
+    println("CPU Model        : ", @cpu_model())
+    println("Native ISA Mode  : ", @is_native())
+    println("AVX-512F Active  : ", @cpu_has("avx512f"))
+    println("BMI1+BMI2 Active : ", @cpu_has("bmi1") and @cpu_has("bmi2"))
+
+    // Strict LL(1) struct literals (`new Type { ... }` and `Type::{ ... }`):
+    let p1 = new Vec2 { x: 7, y: 11 }
+    let p2 = Vec2::{ x: 3, y: 5 }
+    assert_eq(p1.x + p2.x, 10)
+    assert_eq(p1.y + p2.y, 16)
+
+    // 1. Futamura 1st projection: `(3 * 4 + 10)^2 = 22^2 = 484`
+    let vm_out = interpret_linear_sq_vm(4)
+    assert_eq(vm_out, 484)
+    println("Futamura VM(4)   : ", vm_out)
+
+    // 2. Static unfolding `ipow(3, 5) = 243` + Whistle-guarded runtime `ipow(2, dyn_exp) = 128`
+    let dyn_exp = black_box(7)
+    let p_static = ipow(3, 5)
+    let p_dyn = ipow(2, dyn_exp)
+    assert_eq(p_static, 243)
+    assert_eq(p_dyn, 128)
+    println("ipow(3,5)+Whistl : ", p_static + p_dyn)
+
+    // 3. Deforested 3-pass pipeline: sum_{i=0..31} (2*(3*i + 5) + 1) = 32*11 + 6*(31*16) = 352 + 2976 = 3328
+    let def_sum = deforested_pipeline(5)
+    assert_eq(def_sum, 3328)
+    println("Deforested Sum   : ", def_sum)
+
+    // 4. KMP-specialized substring search on tricky overlapping prefix `"XXABABACABACABYY"` -> index 4 (`s[4..10] == "ABACAB"`)!
+    let runtime_hay = "XXABABACABACABYY"
+    let kmp_idx = kmp_search_abacab(runtime_hay)
+    println("KMP Match Index  : ", kmp_idx)
+    assert_eq(kmp_idx, 4)
+
+    // 5. Positive/negative branch pruning
+    assert_eq(classify_signal(120), 121)
+    assert_eq(classify_signal(20), 40)
+
+    // 6. BMI1/BMI2 + AVX-512 `sum` + SSE4.2 `crc32c`
+    let dyn_val = black_box(0b1110)
+    let bmi = bmi_kernel(0b0010, dyn_val, 2)
+    assert_eq(bmi, 50)
+    let mut vec64 = [0; 64]
+    for k in 0..64 {
+        vec64[k] = k + 1
+    }
+    let simd_total = sum(vec64)
+    assert_eq(simd_total, 2080)
+    let mut runtime_msg = ""
+    if dyn_val > 0 {
+        runtime_msg = "Golda-LL1-Supercompiler"
+    }
+    let digest = crc32c("Golda-LL1-Supercompiler")
+    assert_eq(crc32c(runtime_msg), digest)
+    println("AVX-512 Sum(64)  : ", simd_total)
+    println("CRC32C Digest    : ", digest)
+
+    return 0
+}

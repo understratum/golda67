@@ -1,0 +1,5 @@
+import "interface.gld"
+fn declaration_even(n: int) -> bool {
+    if n <= 0 { return true }
+    return declaration_odd(n - 1)
+}

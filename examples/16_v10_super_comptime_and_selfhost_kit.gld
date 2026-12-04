@@ -1,0 +1,58 @@
+// Golda v1.0: all five super-comptime pillars, no runtime library dependency.
+@fn TokenKind(bits) => @UnsignedInt(bits)
+@fn doubled(x) => @wrap_mul(x, 2)
+@fn lexer_capacity(n: int) -> int {
+    @comptime_assert(n > 0)
+    return @align_up(n, 64)
+}
+comptime fn @keyword_count(n: int) -> int { return n + 3 }
+
+@derive(Eq, Ord, Hash, Default, Debug, Binary)
+struct Token { kind: int, offset: int }
+
+@derive(Eq, Ord, Hash, Default, Debug, Binary)
+enum Phase { Lex, Parse, Emit }
+
+pure fn leaf(x: int) -> int { return x ^ 7 }
+fn classify(s: str) -> int { return @perfect_hash(s, "fn", "let", "return", "comptime") }
+fn identifier(s: str) -> bool { return @regex_match("^[a-zA-Z_][a-zA-Z_0-9]*$", s) }
+fn encode_rex(w: int) -> int { return @x86_rex(w, 0, 0, 1) }
+
+fn main() -> int {
+    let k: @TokenKind(8) = 42
+    let small: @IntFitting(-50, 50) = -7
+    let t = new Token { kind: 2, offset: @lexer_capacity(65) }
+    let same = new Token { kind: 2, offset: 128 }
+    assert(t.eq(same))
+    assert(@implements(Token, Eq))
+    assert(@field_get(t, "offset") == 128)
+    assert(@variant_tag(Phase::Emit) == 2)
+    assert(str_eq(@variant_name_at(Phase, 1), "Parse"))
+    assert(@variant_arity(Phase, 0) == 0)
+    assert(@fn_arity(leaf) == 1)
+    assert(@is_leaf_fn(leaf))
+    assert(@is_zero_alloc(leaf))
+    assert(@is_pure_fn(leaf))
+    assert(@is_branchless(leaf))
+    assert(@call_depth(leaf) == 0)
+    assert(@code_size_of(leaf) > 0)
+    assert(classify("return") == 2)
+    assert(classify("missing") == -1)
+    assert(identifier("token_123"))
+    assert(not identifier("123_token"))
+    assert(encode_rex(1) == 73)
+    assert(@char_code("λ") == 955)
+    assert(@utf8_seq_len(240) == 4)
+    assert(@bitset_next(@bitset_set(0, 9)) == 9)
+    assert(@align_up(65, 64) == 128)
+    assert(@uleb128_len(16384) == 3)
+    assert(@zigzag_decode(@zigzag_encode(-65)) == -65)
+    assert(@umul_hi64(-1, -1) == -2)
+    assert(@mul_hi64(-1, 2) == -1)
+    assert(str_eq(@comptime_split_at("lex/parse/emit", "/", 1), "parse"))
+    assert(@keyword_count(4) == 7)
+    const banner = @fmt("Golda v{@version_major()}.{@version_minor()}.{@version_patch()}")
+    @println_fmt("{banner}: kind={k}, small={small}, capacity={t.offset}")
+    @println_fmt("double={@doubled(21)}, token bytes={Token::wire_size()}")
+    return 0
+}

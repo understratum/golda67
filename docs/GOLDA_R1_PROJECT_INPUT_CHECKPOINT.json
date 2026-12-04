@@ -1,0 +1,57 @@
+{
+  "schema": "golda.r1.project-input.checkpoint.v1",
+  "status": "IN_PROGRESS",
+  "full_regression": false,
+  "scope": "Stage 2 partial: input contract v1, native snapshot point/span mapping and mapped heap sink; not full acceptance, compiler diagnostics or self-hosting",
+  "compiler_sha256": "e92e56b76e22c2c924a91071b3ae7d9abfd73680225fc1381fa4ca424bbaa844",
+  "sources": {
+    "selfhost/driver/project_source_map.gld": "99fa99931bda52d79aac9eb163607ea46105ea9b586ef9dd6a1ef702b3044a85",
+    "selfhost/driver/project_heap.gld": "0e0a485ae2d296d043e1985bf52cad76b1d704548442f06bdf74d7549297d4ef",
+    "selfhost/driver/project_publication.gld": "a35583fd1075a0268a97b47c42936a206b5b5924374da14b2d098e6ba12b3eda",
+    "tests/project_source_map_tests.rs": "aecfba8d2b2eb472d588ce2a30718129f09e10beda1c2c566d759d27a2dab4fa",
+    "selfhost/tools/rewrite_inventory.py": "1828b327a659d5c43bcace031d11670148db9053f624c720110d7d83b1d9e470"
+  },
+  "records": [
+    {
+      "path": "tmp_bench/source_map_native_final.log",
+      "sha256": "c5736413b5a381a7f442a3a0c35c96956908b13da48e2cf3e6767fdb3fe4941d",
+      "passed": 3,
+      "failed": 0
+    },
+    {
+      "path": "tmp_bench/project_input_integration.log",
+      "sha256": "c37cc93f64888454cd160ad8f5206df9ad281089ad6b2929880bfbe720389369",
+      "passed": 32,
+      "failed": 0
+    },
+    {
+      "path": "tmp_bench/source_map_golda_0.log",
+      "sha256": "e97a9781e419c3605d48ec7a25961bc5c3a56e27772cb8acd62c8e8337024db8",
+      "passed": 14,
+      "failed": 0
+    },
+    {
+      "path": "tmp_bench/source_map_golda_1.log",
+      "sha256": "038c38037e71ef73403b8e1c783fc5afcf48fd122691fda479868d46e44cc0f6",
+      "passed": 14,
+      "failed": 0
+    },
+    {
+      "path": "tmp_bench/source_map_golda_2.log",
+      "sha256": "288b3f7da7787f89b27a4361021404f383a7a08438bce05f1935f66c8e1637cd",
+      "passed": 14,
+      "failed": 0
+    },
+    {
+      "path": "tmp_bench/source_map_golda_3.log",
+      "sha256": "b0e5d586c0f15e7b6b4ea7ac3e821a803f5ab3a0320c14b3525b1bcdf9243220",
+      "passed": 14,
+      "failed": 0
+    }
+  ],
+  "remaining": [
+    "load-error context",
+    "compiler diagnostic rendering/integrated driver wiring",
+    "full debug/release baseline and stage acceptance"
+  ]
+}

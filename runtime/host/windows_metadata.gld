@@ -1,0 +1,97 @@
+// GWM1 is a Windows-only descriptor record, NOT Linux struct stat or POSIX mode.
+// Identity is volume serial + classic 64-bit file index, scoped to the filesystem.
+// FILETIME fields are raw 100ns ticks since 1601, NOT Unix nanoseconds.
+struct WindowsFileMetadata {
+    attributes: u32,
+    volume_serial: u32,
+    file_index: u64,
+    size: i64,
+    links: u32,
+    created: u64,
+    accessed: u64,
+    written: u64,
+}
+fn windows_metadata_word(bytes: &[u8], offset: int[0..56]) -> int {
+    return i64(bytes[offset]) | (i64(bytes[offset+1]) << 8) | (i64(bytes[offset+2]) << 16) | (i64(bytes[offset+3]) << 24) | (i64(bytes[offset+4]) << 32) | (i64(bytes[offset+5]) << 40) | (i64(bytes[offset+6]) << 48) | (i64(bytes[offset+7]) << 56)
+}
+fn windows_metadata_dword(bytes: &[u8], offset: int[0..60]) -> u32 {
+    return u32(i64(bytes[offset]) | (i64(bytes[offset+1]) << 8) | (i64(bytes[offset+2]) << 16) | (i64(bytes[offset+3]) << 24))
+}
+fn windows_metadata_decode(bytes: &[u8], used: int) -> Result[WindowsFileMetadata, int] {
+    if used != 64 or len(bytes) < 64 { return Err(-22) }
+    let magic = windows_metadata_dword(bytes, 0)
+    if magic != 827152199 { return Err(-22) }
+    let extent = windows_metadata_dword(bytes, 4)
+    if extent != 64 { return Err(-22) }
+    let kind = windows_metadata_dword(bytes, 36)
+    if kind != 1 { return Err(-95) }
+    let size = windows_metadata_word(bytes, 24)
+    if size < 0 { return Err(-75) }
+    let attributes = windows_metadata_dword(bytes, 8)
+    let volume_serial = windows_metadata_dword(bytes, 12)
+    let file_index = u64(windows_metadata_word(bytes, 16))
+    let links = windows_metadata_dword(bytes, 32)
+    let created = u64(windows_metadata_word(bytes, 40))
+    let accessed = u64(windows_metadata_word(bytes, 48))
+    let written = u64(windows_metadata_word(bytes, 56))
+    return Ok(WindowsFileMetadata::{ attributes:attributes, volume_serial:volume_serial, file_index:file_index, size:size, links:links, created:created, accessed:accessed, written:written })
+}
+fn windows_descriptor_metadata(fd: int) -> Result[WindowsFileMetadata, int] {
+    let mut bytes: [u8; 64] = [u8(0); 64]
+    let used = host_fstat(fd, &mut bytes)
+    if used < 0 { return Err(used) }
+    return windows_metadata_decode(&bytes, used)
+}
+fn windows_same_file(left: WindowsFileMetadata, right: WindowsFileMetadata) -> bool {
+    return left.volume_serial == right.volume_serial and left.file_index == right.file_index
+}
+enum WindowsSeekFrom { Start(int), Current(int), End(int) }
+fn windows_seek(fd: int, origin: WindowsSeekFrom) -> Result[int, int] {
+    let status = match origin {
+        Start(offset) => host_seek(fd, offset, 0),
+        Current(offset) => host_seek(fd, offset, 1),
+        End(offset) => host_seek(fd, offset, 2),
+    }
+    if status < 0 { return Err(status) }
+    return Ok(status)
+}
+fn windows_truncate(fd: int, length: int) -> Result[int, int] {
+    let status = host_truncate(fd, length)
+    if status < 0 { return Err(status) }
+    return Ok(status)
+}
+
+// Decoder tests are platform-independent; they do not call OS metadata APIs.
+fn windows_metadata_test_word(bytes: &mut [u8], offset: int, value: int) {
+    for i in 0..8 { bytes[offset + i] = u8((value >> (i * 8)) & 255) }
+}
+test "Windows GWM1 rejects Linux/short/wrong-version metadata records" {
+    let mut bytes: [u8; 144] = [u8(0); 144]
+    assert(windows_metadata_decode(&bytes, 144).is_err())
+    assert(windows_metadata_decode(&bytes, 64).is_err())
+    windows_metadata_test_word(&mut bytes, 0, 0x00000040314d5747)
+    assert(windows_metadata_decode(&bytes, 63).is_err())
+    assert(windows_metadata_decode((&bytes).slice(0, 63), 64).is_err())
+    assert(windows_metadata_decode(&bytes, 64).is_err())
+    windows_metadata_test_word(&mut bytes, 32, 0x0000000100000002)
+    windows_metadata_test_word(&mut bytes, 24, -1)
+    assert(windows_metadata_decode(&bytes, 64).is_err())
+}
+test "Windows GWM1 retains full identity size and raw FILETIME bits" {
+    let mut bytes: [u8; 64] = [u8(0); 64]
+    windows_metadata_test_word(&mut bytes, 0, 0x00000040314d5747)
+    windows_metadata_test_word(&mut bytes, 8, 0x89abcdef00000020)
+    windows_metadata_test_word(&mut bytes, 16, 0xfedcba9801234567)
+    windows_metadata_test_word(&mut bytes, 24, 5368709137)
+    windows_metadata_test_word(&mut bytes, 32, 0x0000000100000002)
+    windows_metadata_test_word(&mut bytes, 40, 0xffffffffffffffff)
+    let value = windows_metadata_decode(&bytes, 64).unwrap_or(WindowsFileMetadata::{ attributes:u32(0), volume_serial:u32(0), file_index:u64(0), size:-1, links:u32(0), created:u64(0), accessed:u64(0), written:u64(0) })
+    assert(value.size == 5368709137 and value.volume_serial == u32(0x89abcdef))
+    assert(value.file_index == u64(0xfedcba9801234567) and value.created == u64(-1))
+    assert(value.links == u32(2) and windows_same_file(value, value))
+}
+test "Windows random access wrappers keep numeric invalid descriptor errors" {
+    assert(windows_seek(-1, WindowsSeekFrom::Start(0)).is_err())
+    assert(windows_truncate(-1, 0).is_err())
+    assert(windows_descriptor_metadata(-1).is_err())
+}

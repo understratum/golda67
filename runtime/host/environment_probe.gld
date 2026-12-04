@@ -1,0 +1,19 @@
+import "linux_environment.gld"
+// Usage: environment_probe key. Exact bytes after a present/missing/error tag.
+fn main() -> int {
+    if host_arg_count() != 2 { return 64 }
+    let result = host_env_lookup(host_arg_at(1))
+    match result {
+        Err(error) => { print("error:")
+            print_int(error)
+            return 1 },
+        Ok(found) => {
+            match found {
+                None => { print("missing") },
+                Some(value) => { print("present:")
+                    print(value) },
+            }
+        },
+    }
+    return 0
+}

@@ -1,0 +1,27 @@
+import "project_loader.gld"
+// Native Golda source bundler. Build this tool once with B0; at runtime it does
+// not invoke B0, Rust, Python, a shell, or another helper process.
+import "project_diagnostic.gld"
+fn main() -> int {
+    if host_arg_count() != 2 { return 64 }
+    let mut paths: [u8; 65536] = [u8(0); 65536]
+    let mut sources: [u8; 262144] = [u8(0); 262144]
+    let mut nodes: [int; 512] = [0; 512]
+    let mut state: [int; 4] = [0; 4]
+    let mut stack: [int; 64] = [0; 64]
+    let mut order: [int; 64] = [0; 64]
+    let mut scratch: [u8; 4096] = [u8(0); 4096]
+    match project_graph(host_arg_at(1), &mut paths, &mut sources, &mut nodes, &mut state, &mut stack, &mut order, &mut scratch) {
+        Err(error) => { eprintln("project load failed")
+            project_error_number(error)
+            return 1 },
+        Ok(count) => {
+            match project_emit(1, &sources, &nodes, &order, count) {
+                Err(error) => { eprintln("project output failed")
+                    project_error_number(error)
+                    return 1 },
+                Ok(written) => { return 0 },
+            }
+        },
+    }
+}

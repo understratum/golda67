@@ -1,0 +1,71 @@
+// Linux x86-64 struct stat only; not a portable serialized format.
+// Final symlink is NOT followed (except OS trailing-slash traversal semantics).
+// Components before the final one still use normal OS lookup; no sandbox/TOCTOU guarantee.
+struct HostMetadata {
+    device_id: u64,
+    inode: u64,
+    links: u64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    size: i64,
+}
+
+// Bounds of each fixed field are established by host_metadata_decode first.
+fn host_metadata_word(bytes: &[u8], at: int[0..136]) -> int {
+    let mut value = 0
+    for i in 0..8 {
+        value = value | (i64(bytes[at + i]) << (i * 8))
+    }
+    return value
+}
+fn host_metadata_dword(bytes: &[u8], at: int[0..140]) -> u32 {
+    let mut value = 0
+    for i in 0..4 {
+        value = value | (i64(bytes[at + i]) << (i * 8))
+    }
+    return u32(value)
+}
+fn host_metadata_decode(bytes: &[u8], used: int) -> Result[HostMetadata, int] {
+    if used != 144 or len(bytes) < 144 { return Err(-22) }
+    return Ok(HostMetadata::{
+        device_id: u64(host_metadata_word(bytes, 0)),
+        inode: u64(host_metadata_word(bytes, 8)),
+        links: u64(host_metadata_word(bytes, 16)),
+        mode: host_metadata_dword(bytes, 24),
+        uid: host_metadata_dword(bytes, 28),
+        gid: host_metadata_dword(bytes, 32),
+        size: host_metadata_word(bytes, 48),
+    })
+}
+fn host_metadata(path: str) -> Result[HostMetadata, int] {
+    let mut bytes: [u8; 144] = [u8(0); 144]
+    let used = host_lstat(path, &mut bytes)
+    if used < 0 { return Err(used) }
+    return host_metadata_decode(&bytes, used)
+}
+fn host_metadata_kind(mode: u32) -> u4 {
+    return u4((i64(mode) >> 12) & 15)
+}
+fn host_metadata_permissions(mode: u32) -> u12 {
+    return u12(i64(mode) & 4095)
+}
+
+test "R1 metadata decoder checks exact Linux record extent" {
+    let bytes: [u8; 144] = [u8(0); 144]
+    assert(host_metadata_decode(&bytes, 143).is_err())
+    assert(host_metadata_decode(&bytes, 145).is_err())
+    assert(host_metadata_decode(&bytes, -1).is_err())
+    let short: [u8; 143] = [u8(0); 143]
+    assert(host_metadata_decode(&short, 144).is_err())
+    let value = host_metadata_decode(&bytes, 144).unwrap_or(HostMetadata::{ device_id: u64(1), inode: u64(1), links: u64(1), mode: u32(1), uid: u32(1), gid: u32(1), size: 1 })
+    assert(value.size == 0)
+    assert(value.mode == 0)
+}
+
+test "R1 metadata type and permission masks preserve domain widths" {
+    assert(host_metadata_kind(u32(33261)) == 8)
+    assert(host_metadata_permissions(u32(33261)) == 493)
+    assert(host_metadata_kind(u32(41471)) == 10)
+    assert(host_metadata_permissions(u32(65535)) == 4095)
+}

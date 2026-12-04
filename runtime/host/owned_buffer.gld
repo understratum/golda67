@@ -1,0 +1,36 @@
+// Word-oriented OwnedBuf (not a byte slice). Successful fresh storage is zeroed.
+// Allocation failure/invalid sizes retain alloc_buf's fail-stop exit 103 policy.
+// Passing an owner consumes it; old borrows cannot cross resize.
+fn owned_resize(buffer: OwnedBuf, words: int[1..9223372036854775807]) -> OwnedBuf {
+    let previous = buf_len(buffer)
+    let next = alloc_buf(words)
+    let copied = min(previous, words)
+    buf_copy(next, 0, buffer, 0, copied)
+    free_buf(buffer)
+    return next
+}
+
+test "resize preserves prefix and zero initializes growth" {
+    let first = alloc_buf(black_box(3))
+    buf_write(first, 0, 17)
+    buf_write(first, 2, -1)
+    let grown = owned_resize(first, black_box(8))
+    assert(buf_len(grown) == 8)
+    assert(buf_read(grown, 0, -2) == 17)
+    assert(buf_read(grown, 2, -2) == -1)
+    assert(buf_read(grown, 7, -2) == 0)
+    let shrunk = owned_resize(grown, black_box(1))
+    assert(buf_len(shrunk) == 1)
+    assert(buf_read(shrunk, 0, -2) == 17)
+    free_buf(shrunk)
+}
+
+test "grow crosses the old arena limit and frees storage" {
+    let first = alloc_buf(black_box(2097152))
+    buf_write(first, 2097151, 93)
+    let next = owned_resize(first, black_box(4194304))
+    assert(buf_len(next) == 4194304)
+    assert(buf_read(next, 2097151, -1) == 93)
+    assert(buf_read(next, 4194303, -1) == 0)
+    free_buf(next)
+}

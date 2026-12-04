@@ -1,0 +1,23 @@
+@fn Width(bits) => @UnsignedInt(bits)
+@fn capacity(n: int) -> int {
+    @comptime_assert(n > 0)
+    return @align_up(n, 8)
+}
+@derive(Eq, Ord, Hash, Default)
+struct Entry { key: u22, value: i37 }
+trait Score { fn score(self) -> int }
+impl Score for Entry {
+    fn score(self) -> int { return self.key + self.value }
+}
+fn measure[T: Score](item: T) -> int { return item.score() }
+fn main() -> int {
+    let width: @Width(5) = 31
+    let a = Entry::{key: 7, value: -2}
+    let b = Entry::{key: 7, value: -2}
+    assert(a.eq(b))
+    assert(measure(a) == 5)
+    assert(width == 31)
+    assert(@capacity(9) == 16)
+    assert(@perfect_hash("return", "fn", "let", "return") == 2)
+    return 0
+}

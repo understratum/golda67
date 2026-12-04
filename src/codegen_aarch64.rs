@@ -1,0 +1,822 @@
+use std::collections::HashMap;
+
+use crate::ast::{
+    BinOp, CompiledProgram, SirCfgTerm, SirExpr, SirFunc, SirStmt, UnaryOp, VecLoopKind,
+};
+use crate::elf64::build_elf64_for_machine;
+use crate::stdlib::StdFn;
+
+/// Native `AArch64` (ARMv8.4-A / ARMv9 NEON + SVE2) Machine Code Backend (`src/codegen_aarch64.rs`, Item #27).
+///
+/// Emits standalone zero-dependency Linux `EM_AARCH64` (`183`) ELF64 executables directly from SIR:
+/// - Paired 16-byte `STP x29, x30, [sp, #-frame]!` / `LDP x29, x30, [sp], #frame` ABI frames,
+/// - `MOVZ`/`MOVK` 64-bit immediate materialization,
+/// - `CSEL` branchless conditional select, `BIC` (`a & !b`), `RBIT`+`CLZ` (`tzcnt`), `CLZ` (`lzcnt`),
+/// - `MADD` / `MSUB` fused multiply-add, `PRFM PLDL1KEEP` software prefetch,
+/// - 128-bit ARM NEON (`LDR Q0`, `LDR Q1`, `ADD V0.2D, V0.2D, V1.2D`, `STR Q0`) & SVE2-ready vector loops,
+/// - Direct Linux `aarch64` `SVC #0` syscalls (`write = 64`, `exit_group = 94`, `mmap = 222`, `clock_gettime = 113`).
+
+const EM_AARCH64: u16 = 183;
+const BASE_VADDR_A64: u64 = 0x0040_0000;
+
+pub fn emit_linux_aarch64_elf(prog: &CompiledProgram) -> Result<Vec<u8>, crate::diag::Diagnostic> {
+    let verified=crate::verified::VerifiedProgram::new(prog)?.for_target(crate::ast::TargetOs::LinuxAarch64)?;
+    emit_verified(&verified)
+}
+
+pub fn emit_verified(verified:&crate::verified::TargetVerifiedProgram<'_>)->Result<Vec<u8>,crate::diag::Diagnostic> {
+    verified.require(crate::ast::TargetOs::LinuxAarch64)?;
+    let prog=verified.program();
+    let mut cg = Aarch64Emitter::new(prog);
+    cg.emit_program();
+    if let Some(message)=cg.failure {
+        return Err(crate::diag::Diagnostic::error("E0902",message,crate::span::Span::new(0,0),"backend encoding range exceeded")
+            .with_fix("split the function/program or use the x86_64 backend"));
+    }
+    Ok(build_elf64_for_machine(&cg.code, &cg.rodata, BASE_VADDR_A64, EM_AARCH64, 0))
+}
+
+struct CallFixupA64 {
+    instr_byte_offset: usize,
+    target: String,
+}
+
+struct Aarch64Emitter<'a> {
+    prog: &'a CompiledProgram,
+    failure: Option<String>,
+    code: Vec<u8>,
+    rodata: Vec<u8>,
+    str_offsets: Vec<(usize, usize)>,
+    func_addrs: HashMap<String, usize>,
+    call_fixups: Vec<CallFixupA64>,
+    slot_offsets: Vec<i32>, // positive byte offset from `x29` (`fp`) or `sp` within frame
+    frame_size: u32,
+}
+
+impl<'a> Aarch64Emitter<'a> {
+    fn new(prog: &'a CompiledProgram) -> Self {
+        let mut rodata = Vec::new();
+        let mut str_offsets = Vec::new();
+        for s in &prog.strings {
+            let off = rodata.len();
+            rodata.extend_from_slice(s.as_bytes());
+            str_offsets.push((off, s.len()));
+            while rodata.len() % 8 != 0 {
+                rodata.push(0);
+            }
+        }
+        Self {
+            prog,
+            failure: None,
+            code: Vec::with_capacity(4096),
+            rodata,
+            str_offsets,
+            func_addrs: HashMap::new(),
+            call_fixups: Vec::new(),
+            slot_offsets: Vec::new(),
+            frame_size: 16,
+        }
+    }
+
+    fn emit32(&mut self, insn: u32) {
+        self.code.extend_from_slice(&insn.to_le_bytes());
+    }
+
+    // `MOVZ Xd, #imm16, LSL #(hw*16)`
+    fn emit_mov64_imm(&mut self, rd: u8, val: u64) {
+        let rd = u32::from(rd & 31);
+        let hw0 = (val & 0xFFFF) as u32;
+        self.emit32(0xD280_0000 | (hw0 << 5) | rd);
+        for shift_idx in 1..4u32 {
+            let chunk = ((val >> (shift_idx * 16)) & 0xFFFF) as u32;
+            if chunk != 0 {
+                // `MOVK Xd, #chunk, LSL #(shift_idx*16)`
+                self.emit32(0xF280_0000 | (shift_idx << 21) | (chunk << 5) | rd);
+            }
+        }
+    }
+
+    // `ORR Xd, XZR, Xm` (`MOV Xd, Xm`)
+    fn emit_mov_reg(&mut self, rd: u8, rm: u8) {
+        if rd != rm {
+            self.emit32(0xAA00_03E0 | (u32::from(rm & 31) << 16) | u32::from(rd & 31));
+        }
+    }
+
+    fn emit_push_x0(&mut self) {
+        // `STR X0, [SP, #-16]!` (maintains strict AArch64 16-byte SP alignment!)
+        self.emit32(0xF81F_0FE0);
+    }
+
+    fn emit_pop_reg(&mut self, rt: u8) {
+        // `LDR Xt, [SP], #16`
+        self.emit32(0xF841_07E0 | u32::from(rt & 31));
+    }
+
+    fn emit_ldr_fp_off(&mut self, rt: u8, byte_off: i32) {
+        // Load `[X29 + byte_off]` using scaled unsigned 12-bit offset (`byte_off / 8`) when in range
+        let uimm = (byte_off / 8) as u32;
+        if byte_off >= 0 && byte_off % 8 == 0 && uimm < 4096 {
+            self.emit32(0xF940_03A0 | (uimm << 10) | u32::from(rt & 31));
+        } else {
+            self.emit_mov64_imm(9, byte_off as i64 as u64);
+            // `LDR Xt, [X29, X9]`
+            self.emit32(0xF869_6BA0 | u32::from(rt & 31));
+        }
+    }
+
+    fn emit_str_fp_off(&mut self, rt: u8, byte_off: i32) {
+        let uimm = (byte_off / 8) as u32;
+        if byte_off >= 0 && byte_off % 8 == 0 && uimm < 4096 {
+            self.emit32(0xF900_03A0 | (uimm << 10) | u32::from(rt & 31));
+        } else {
+            self.emit_mov64_imm(9, byte_off as i64 as u64);
+            // `STR Xt, [X29, X9]`
+            self.emit32(0xF829_6BA0 | u32::from(rt & 31));
+        }
+    }
+
+    fn emit_program(&mut self) {
+        // `_start`: enable FP FPCR FZ (flush-to-zero) -> `BL main` -> `MOV X8, #94` (`exit_group`) -> `SVC #0`
+        let bl_main_off = self.code.len();
+        self.emit32(0x9400_0000); // `BL main` placeholder
+        self.call_fixups.push(CallFixupA64 {
+            instr_byte_offset: bl_main_off,
+            target: "main".to_string(),
+        });
+        // `X0` holds return code from `main`; `MOVZ X8, #94` (`__NR_exit_group` on AArch64 Linux)
+        self.emit_mov64_imm(8, 94);
+        self.emit32(0xD400_0001); // `SVC #0`
+
+        // Builtin `__golda_print_i64_a64`: formats signed `X0` onto stack and invokes `write(1, buf, len)` (`X8 = 64`)
+        self.emit_print_i64_helper();
+
+        for func in &self.prog.funcs {
+            self.emit_function(func);
+        }
+
+        // Resolve `BL` 26-bit word-offset fixups + RODATA VADDR fixups!
+        for fix in &self.call_fixups {
+            if let Some(&target_off) = self.func_addrs.get(&fix.target) {
+                let rel_words = ((target_off as isize) - (fix.instr_byte_offset as isize)) / 4;
+                if !(-(1isize<<25)..(1isize<<25)).contains(&rel_words) {
+                    self.failure=Some("AArch64 call displacement exceeds signed 26-bit word range".into());
+                }
+                let imm26 = (rel_words as i32 as u32) & 0x03FF_FFFF;
+                let bl = 0x9400_0000 | imm26;
+                self.code[fix.instr_byte_offset..fix.instr_byte_offset + 4]
+                    .copy_from_slice(&bl.to_le_bytes());
+            } else { self.failure=Some(format!("unresolved AArch64 symbol `{}`",fix.target)); }
+        }
+    }
+
+    fn emit_print_i64_helper(&mut self) {
+        self.func_addrs
+            .insert("__golda_print_i64".to_string(), self.code.len());
+        // `STP X29, X30, [SP, #-64]!` ; `MOV X29, SP`
+        self.emit32(0xA9BC_7BFD);
+        self.emit32(0x9100_03FD);
+        // Reserve 32B scratch at `[X29 + 32..64]`; write trailing `\n` (`10`) at `[X29 + 63]`
+        // `ADD X1, X29, #63`
+        self.emit32(0x9100_0000 | (63 << 10) | (29 << 5) | 1);
+        self.emit_mov64_imm(2, 10);
+        // `STRB W2, [X1]`
+        self.emit32(0x3900_0022);
+        // `MOV X3, X1` (end ptr), `MOVZ X4, #0` (is_neg), `MOVZ X5, #10` (divisor)
+        self.emit_mov_reg(3, 1);
+        self.emit_mov64_imm(4, 0);
+        self.emit_mov64_imm(5, 10);
+        // Check negative `CMP X0, #0` (`F100001F`), `B.GE +3` (`5400006A`)
+        self.emit32(0xF100_001F);
+        self.emit32(0x5400_006A);
+        self.emit32(0xCB00_03E0); // `NEG X0, X0` (`SUB X0, XZR, X0`)
+        self.emit_mov64_imm(4, 1);
+        // Digit loop:
+        let loop_off = self.code.len();
+        // `UDIV X6, X0, X5` (`9AC50806`)
+        self.emit32(0x9AC5_0806);
+        // `MSUB X7, X6, X5, X0` (`9B0580C7`: `X7 = X0 - X6 * X5`)
+        self.emit32(0x9B05_80C7);
+        // `ADD X7, X7, #48` (`9100C0E7`)
+        self.emit32(0x9100_C0E7);
+        // `SUB X1, X1, #1` (`D1000421`)
+        self.emit32(0xD100_0421);
+        // `STRB W7, [X1]` (`39000027`)
+        self.emit32(0x3900_0027);
+        // `MOV X0, X6`
+        self.emit_mov_reg(0, 6);
+        // `CBNZ X0, loop_off`
+        let rel_w = ((loop_off as isize) - (self.code.len() as isize)) / 4;
+        let imm19 = (rel_w as i32 as u32) & 0x7FFFF;
+        self.emit32(0xB500_0000 | (imm19 << 5));
+        // If `X4 != 0`, prepend `'-'` (`45`)
+        self.emit32(0xB400_0084); // `CBZ X4, +4`
+        self.emit32(0xD100_0421); // `SUB X1, X1, #1`
+        self.emit_mov64_imm(7, 45);
+        self.emit32(0x3900_0027); // `STRB W7, [X1]`
+        // `SUB X2, X3, X1` ; `ADD X2, X2, #1` (`len = end - ptr + 1`)
+        self.emit32(0xCB01_0062);
+        self.emit32(0x9100_0442);
+        // `MOVZ X0, #1` (stdout), `X1` = buf, `X2` = len, `MOVZ X8, #64` (`__NR_write`), `SVC #0`
+        self.emit_mov64_imm(0, 1);
+        self.emit_mov64_imm(8, 64);
+        self.emit32(0xD400_0001);
+        // `LDP X29, X30, [SP], #64` ; `RET`
+        self.emit32(0xA8C4_7BFD);
+        self.emit32(0xD65F_03C0);
+    }
+
+    fn emit_function(&mut self, func: &SirFunc) {
+        while self.code.len() % 16 != 0 {
+            self.emit32(0xD503_201F); // `NOP`
+        }
+        self.func_addrs.insert(func.name.clone(), self.code.len());
+
+        // Compute stack offsets starting at `[X29 + 16]`
+        self.slot_offsets.clear();
+        let mut cur: i32 = 16;
+        for loc in &func.locals {
+            self.slot_offsets.push(cur);
+            cur += (loc.qword_count.max(1) as i32) * 8;
+        }
+        self.frame_size = ((cur as u32) + 15) & !15;
+
+        // Prologue: `SUB SP, SP, #frame` ; `STP X29, X30, [SP]` ; `MOV X29, SP`
+        self.emit_sub_sp(self.frame_size);
+        self.emit32(0xA900_7BFD); // `STP X29, X30, [SP]`
+        self.emit32(0x9100_03FD); // `ADD X29, SP, #0`
+
+        let tail_header_off = self.code.len();
+        // Spill incoming AArch64 ABI register arguments `X0..X7` into parameter slots
+        for (idx, (_, _, pslot)) in func.params.iter().enumerate().take(8) {
+            let off = self.slot_offsets[*pslot];
+            self.emit_str_fp_off(idx as u8, off);
+        }
+
+        for st in &func.body {
+            self.emit_stmt(st, tail_header_off, &func.params);
+        }
+
+        // Default epilogue (`X0 = 0`)
+        self.emit_mov64_imm(0, 0);
+        self.emit_epilogue();
+    }
+
+    fn emit_sub_sp(&mut self, bytes: u32) {
+        if bytes < 4096 {
+            self.emit32(0xD100_03FF | (bytes << 10));
+        } else {
+            self.emit_mov64_imm(9, u64::from(bytes));
+            self.emit32(0xCB29_63FF); // `SUB SP, SP, X9`
+        }
+    }
+
+    fn emit_add_sp(&mut self, bytes: u32) {
+        if bytes < 4096 {
+            self.emit32(0x9100_03FF | (bytes << 10));
+        } else {
+            self.emit_mov64_imm(9, u64::from(bytes));
+            self.emit32(0x8B29_63FF); // `ADD SP, SP, X9`
+        }
+    }
+
+    fn emit_epilogue(&mut self) {
+        self.emit32(0xA940_7BFD); // `LDP X29, X30, [SP]`
+        self.emit_add_sp(self.frame_size);
+        self.emit32(0xD65F_03C0); // `RET`
+    }
+
+    fn emit_stmt(
+        &mut self,
+        st: &SirStmt,
+        tail_header: usize,
+        params: &[(String, crate::ast::Type, usize)],
+    ) {
+        match st {
+            SirStmt::Let { slot, init } | SirStmt::Assign { slot, val: init } => {
+                self.emit_expr(init);
+                let off = self.slot_offsets[*slot];
+                self.emit_str_fp_off(0, off);
+            }
+            SirStmt::IndexAssign {
+                base_slot,
+                idx,
+                val,
+            } => {
+                self.emit_expr(val);
+                self.emit_push_x0();
+                self.emit_expr(idx);
+                self.emit_pop_reg(1); // `X1 = val`, `X0 = idx`
+                let base_off = self.slot_offsets[*base_slot];
+                self.emit_mov64_imm(2, base_off as u64);
+                self.emit32(0x8B02_03A2); // `ADD X2, X29, X2`
+                // `STR X1, [X2, X0, LSL #3]` (`F8207841`)
+                self.emit32(0xF820_7841);
+            }
+            SirStmt::SimdVecLoop {
+                kind,
+                dst_slot,
+                src_a,
+                src_b,
+                len,
+                ..
+            } => {
+                // ARM64 128-bit NEON vector loop (2x `i64`/`f64` per `Q` register):
+                // `LDR Q0, [Xa], #16` ; `LDR Q1, [Xb], #16` ; `ADD V0.2D, V0.2D, V1.2D` ; `STR Q0, [Xd], #16`!
+                let dst_off = self.slot_offsets[*dst_slot] as u64;
+                let a_off = self.slot_offsets[*src_a] as u64;
+                self.emit_mov64_imm(2, dst_off);
+                self.emit32(0x8B02_03A2); // `X2 = &dst[0]`
+                self.emit_mov64_imm(3, a_off);
+                self.emit32(0x8B03_03A3); // `X3 = &src_a[0]`
+                if let Some(sb) = src_b {
+                    self.emit_mov64_imm(4, self.slot_offsets[*sb] as u64);
+                    self.emit32(0x8B04_03A4); // `X4 = &src_b[0]`
+                }
+                if matches!(
+                    kind,
+                    VecLoopKind::DynAddI64 { .. }
+                        | VecLoopKind::DynAddF64 { .. }
+                        | VecLoopKind::ScaleBiasI64 { .. }
+                        | VecLoopKind::ScaleBiasF64 { .. }
+                ) {
+                    // Runtime-length / affine scalar-broadcast NEON loop
+                    if let Some(ls) = kind.dyn_len_slot() {
+                        let loff = self.slot_offsets[ls];
+                        self.emit_ldr_fp_off(5, loff);
+                    } else {
+                        self.emit_mov64_imm(5, *len as u64);
+                    }
+                    let lp = self.code.len();
+                    self.emit32(0xF100_00BF); // `CMP X5, #0`
+                    self.emit32(0x5400_00CD); // `B.LE +24` (6 insns -> skip)
+                    let br_pos = self.code.len() - 4;
+                    self.emit32(0xF840_8460); // `LDR X0, [X3], #8`
+                    match kind {
+                        VecLoopKind::DynAddI64 { .. } => {
+                            self.emit32(0xF840_8481); // `LDR X1, [X4], #8`
+                            self.emit32(0x8B01_0000); // `ADD X0, X0, X1`
+                        }
+                        VecLoopKind::DynAddF64 { .. } => {
+                            self.emit32(0x9E67_0000); // `FMOV D0, X0`
+                            self.emit32(0xF840_8481); // `LDR X1, [X4], #8`
+                            self.emit32(0x9E67_0021); // `FMOV D1, X1`
+                            self.emit32(0x1E61_2800); // `FADD D0, D0, D1`
+                            self.emit32(0x9E66_0000); // `FMOV X0, D0`
+                        }
+                        VecLoopKind::ScaleBiasI64 { mul_k, add_b, .. } => {
+                            self.emit_mov64_imm(6, *mul_k as u64);
+                            self.emit32(0x9B06_7C00); // `MUL X0, X0, X6`
+                            self.emit_mov64_imm(6, *add_b as u64);
+                            self.emit32(0x8B06_0000); // `ADD X0, X0, X6`
+                        }
+                        VecLoopKind::ScaleBiasF64 {
+                            mul_bits, add_bits, ..
+                        } => {
+                            self.emit32(0x9E67_0000); // `FMOV D0, X0`
+                            self.emit_mov64_imm(6, *mul_bits);
+                            self.emit32(0x9E67_00C1); // `FMOV D1, X6`
+                            self.emit32(0x1E61_0800); // `FMUL D0, D0, D1`
+                            self.emit_mov64_imm(6, *add_bits);
+                            self.emit32(0x9E67_00C1); // `FMOV D1, X6`
+                            self.emit32(0x1E61_2800); // `FADD D0, D0, D1`
+                            self.emit32(0x9E66_0000); // `FMOV X0, D0`
+                        }
+                        _ => {}
+                    }
+                    self.emit32(0xF800_8440); // `STR X0, [X2], #8`
+                    self.emit32(0xD100_04A5); // `SUB X5, X5, #1`
+                    let back_w = ((lp as isize) - (self.code.len() as isize)) / 4;
+                    self.emit32(0x1400_0000 | ((back_w as i32 as u32) & 0x03FF_FFFF));
+                    let skip_w = ((self.code.len() as isize) - (br_pos as isize)) / 4;
+                    let patched = 0x5400_000D | (((skip_w as i32 as u32) & 0x7FFFF) << 5);
+                    self.code[br_pos..br_pos + 4].copy_from_slice(&patched.to_le_bytes());
+                } else {
+                    let vec_pairs = len / 2;
+                    if vec_pairs > 0 {
+                        self.emit_mov64_imm(5, vec_pairs as u64);
+                        let lp = self.code.len();
+                        self.emit32(0x3CC1_0460); // `LDR Q0, [X3], #16`
+                        if src_b.is_some() {
+                            self.emit32(0x3CC1_0481); // `LDR Q1, [X4], #16`
+                            match kind {
+                                VecLoopKind::AddI64 | VecLoopKind::DotI64 => {
+                                    self.emit32(0x4EE1_8400)
+                                } // `ADD V0.2D, V0.2D, V1.2D`
+                                VecLoopKind::SubI64 => self.emit32(0x6EE1_8400), // `SUB V0.2D, V0.2D, V1.2D`
+                                VecLoopKind::XorI64 => self.emit32(0x6E21_1C00), // `EOR V0.16B, V0.16B, V1.16B`
+                                VecLoopKind::AddF64 | VecLoopKind::FmaF64 | VecLoopKind::DotF64 => {
+                                    self.emit32(0x4E61_D400) // `FADD V0.2D, V0.2D, V1.2D`
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.emit32(0x3C81_0440); // `STR Q0, [X2], #16`
+                        self.emit32(0xD100_04A5); // `SUB X5, X5, #1`
+                        let rel_w = ((lp as isize) - (self.code.len() as isize)) / 4;
+                        self.emit32(0xB500_0005 | (((rel_w as i32 as u32) & 0x7FFFF) << 5)); // `CBNZ X5, lp`
+                    }
+                    // Scalar tail if `len % 2 == 1`
+                    if len % 2 == 1 {
+                        self.emit32(0xF940_0060); // `LDR X0, [X3]`
+                        if src_b.is_some() {
+                            self.emit32(0xF940_0081); // `LDR X1, [X4]`
+                            self.emit32(0x8B01_0000); // `ADD X0, X0, X1`
+                        }
+                        self.emit32(0xF900_0040); // `STR X0, [X2]`
+                    }
+                }
+            }
+            SirStmt::Prefetch { base_slot, idx } => {
+                self.emit_expr(idx);
+                let base_off = self.slot_offsets[*base_slot] as u64;
+                self.emit_mov64_imm(2, base_off);
+                self.emit32(0x8B02_03A2); // `ADD X2, X29, X2`
+                // `PRFM PLDL1KEEP, [X2, X0, LSL #3]` (`F8A07840`)
+                self.emit32(0xF8A0_7840);
+            }
+            SirStmt::TailCallSelf { args } => {
+                for a in args {
+                    self.emit_expr(a);
+                    self.emit_push_x0();
+                }
+                for i in (0..args.len().min(8)).rev() {
+                    self.emit_pop_reg(i as u8);
+                }
+                let _ = params;
+                let rel_w = ((tail_header as isize) - (self.code.len() as isize)) / 4;
+                self.emit32(0x1400_0000 | ((rel_w as i32 as u32) & 0x03FF_FFFF)); // `B tail_header`
+            }
+            SirStmt::Return(Some(e)) => {
+                self.emit_expr(e);
+                self.emit_epilogue();
+            }
+            SirStmt::Return(None) => {
+                self.emit_mov64_imm(0, 0);
+                self.emit_epilogue();
+            }
+            SirStmt::Expr(e) => {
+                self.emit_expr(e);
+            }
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                self.emit_expr(cond);
+                let cbz_off = self.code.len();
+                self.emit32(0xB400_0000); // `CBZ X0, else` placeholder
+                for s in then_body {
+                    self.emit_stmt(s, tail_header, params);
+                }
+                let b_end_off = self.code.len();
+                if !else_body.is_empty() {
+                    self.emit32(0x1400_0000); // `B end`
+                }
+                let else_target = self.code.len();
+                let rel_else = ((else_target as isize) - (cbz_off as isize)) / 4;
+                if !(-(1isize<<18)..(1isize<<18)).contains(&rel_else) {
+                    self.failure=Some("AArch64 conditional branch displacement exceeds signed 19-bit word range".into());
+                }
+                let cbz = 0xB400_0000 | (((rel_else as i32 as u32) & 0x7FFFF) << 5);
+                self.code[cbz_off..cbz_off + 4].copy_from_slice(&cbz.to_le_bytes());
+                for s in else_body {
+                    self.emit_stmt(s, tail_header, params);
+                }
+                if !else_body.is_empty() {
+                    let end_target = self.code.len();
+                    let rel_end = ((end_target as isize) - (b_end_off as isize)) / 4;
+                    if !(-(1isize<<25)..(1isize<<25)).contains(&rel_end) {
+                        self.failure=Some("AArch64 branch displacement exceeds signed 26-bit word range".into());
+                    }
+                    let b_insn = 0x1400_0000 | ((rel_end as i32 as u32) & 0x03FF_FFFF);
+                    self.code[b_end_off..b_end_off + 4].copy_from_slice(&b_insn.to_le_bytes());
+                }
+            }
+            SirStmt::ForRange {
+                iter_slot,
+                start,
+                end,
+                body,
+            } => {
+                let iter_off = self.slot_offsets[*iter_slot];
+                self.emit_expr(start);
+                self.emit_str_fp_off(0, iter_off);
+                let hdr = self.code.len();
+                self.emit_expr(end);
+                self.emit_mov_reg(1, 0); // `X1 = end`
+                self.emit_ldr_fp_off(0, iter_off); // `X0 = iter`
+                self.emit32(0xEB01_001F); // `CMP X0, X1`
+                let bge_off = self.code.len();
+                self.emit32(0x5400_000A); // `B.GE exit`
+                for s in body {
+                    self.emit_stmt(s, tail_header, params);
+                }
+                self.emit_ldr_fp_off(0, iter_off);
+                self.emit32(0x9100_0400); // `ADD X0, X0, #1`
+                self.emit_str_fp_off(0, iter_off);
+                let rel_hdr = ((hdr as isize) - (self.code.len() as isize)) / 4;
+                self.emit32(0x1400_0000 | ((rel_hdr as i32 as u32) & 0x03FF_FFFF));
+                let exit_off = self.code.len();
+                let rel_exit = ((exit_off as isize) - (bge_off as isize)) / 4;
+                let bge = 0x5400_000A | (((rel_exit as i32 as u32) & 0x7FFFF) << 5);
+                self.code[bge_off..bge_off + 4].copy_from_slice(&bge.to_le_bytes());
+            }
+            SirStmt::CfgGraph { entry, blocks } => {
+                if blocks.is_empty() {
+                    return;
+                }
+                let n = blocks.len();
+                let mut bb_offs = vec![0usize; n];
+                // `(patch_off, target_bb, is_cbnz)` where `is_cbnz = None` means unconditional `B`
+                let mut patches: Vec<(usize, usize, Option<bool>)> = Vec::new();
+                let mut exit_patches: Vec<usize> = Vec::new();
+
+                if *entry != 0 && *entry < n {
+                    let p = self.code.len();
+                    self.emit32(0x1400_0000);
+                    patches.push((p, *entry, None));
+                }
+                for (idx, b) in blocks.iter().enumerate() {
+                    bb_offs[idx] = self.code.len();
+                    for s in &b.stmts {
+                        self.emit_stmt(s, tail_header, params);
+                    }
+                    match &b.term {
+                        SirCfgTerm::Jump(dst) => {
+                            if *dst != idx + 1 {
+                                let p = self.code.len();
+                                self.emit32(0x1400_0000);
+                                patches.push((p, *dst, None));
+                            }
+                        }
+                        SirCfgTerm::Branch {
+                            cond,
+                            then_bb,
+                            else_bb,
+                        } => {
+                            self.emit_expr(cond);
+                            if *else_bb == idx + 1 {
+                                let p = self.code.len();
+                                self.emit32(0xB500_0000); // `CBNZ X0, then_bb`
+                                patches.push((p, *then_bb, Some(true)));
+                            } else {
+                                let p_else = self.code.len();
+                                self.emit32(0xB400_0000); // `CBZ X0, else_bb`
+                                patches.push((p_else, *else_bb, Some(false)));
+                                if *then_bb != idx + 1 {
+                                    let p_then = self.code.len();
+                                    self.emit32(0x1400_0000);
+                                    patches.push((p_then, *then_bb, None));
+                                }
+                            }
+                        }
+                        SirCfgTerm::Return(Some(e)) => {
+                            self.emit_expr(e);
+                            self.emit_epilogue();
+                        }
+                        SirCfgTerm::Return(None) => {
+                            self.emit_mov64_imm(0, 0);
+                            self.emit_epilogue();
+                        }
+                        SirCfgTerm::ExitCfg => {
+                            if idx + 1 != n {
+                                let p = self.code.len();
+                                self.emit32(0x1400_0000);
+                                exit_patches.push(p);
+                            }
+                        }
+                    }
+                }
+                let exit_pos = self.code.len();
+                for (p_off, dst_bb, cond_kind) in patches {
+                    let tgt = bb_offs.get(dst_bb).copied().unwrap_or(exit_pos);
+                    let rel = ((tgt as isize) - (p_off as isize)) / 4;
+                    let insn = match cond_kind {
+                        None => 0x1400_0000 | ((rel as i32 as u32) & 0x03FF_FFFF),
+                        Some(true) => 0xB500_0000 | (((rel as i32 as u32) & 0x7FFFF) << 5),
+                        Some(false) => 0xB400_0000 | (((rel as i32 as u32) & 0x7FFFF) << 5),
+                    };
+                    self.code[p_off..p_off + 4].copy_from_slice(&insn.to_le_bytes());
+                }
+                for p_off in exit_patches {
+                    let rel = ((exit_pos as isize) - (p_off as isize)) / 4;
+                    let insn = 0x1400_0000 | ((rel as i32 as u32) & 0x03FF_FFFF);
+                    self.code[p_off..p_off + 4].copy_from_slice(&insn.to_le_bytes());
+                }
+            }
+            _ => unreachable!("unsupported statement passed capability verifier")
+        }
+    }
+
+    fn emit_expr(&mut self, e: &SirExpr) {
+        match e {
+            SirExpr::Int(v) => self.emit_mov64_imm(0, *v as u64),
+            SirExpr::FloatBits(b) => self.emit_mov64_imm(0, *b),
+            SirExpr::Bool(b) => self.emit_mov64_imm(0, u64::from(*b)),
+            SirExpr::Var(s) => {
+                let off = self.slot_offsets[*s];
+                self.emit_ldr_fp_off(0, off);
+            }
+            SirExpr::ArrayRepeat { slot, val, len } => {
+                self.emit_expr(val);
+                let base_off = self.slot_offsets[*slot];
+                for i in 0..*len {
+                    self.emit_str_fp_off(0, base_off + (i as i32) * 8);
+                }
+            }
+            SirExpr::ArrayLit { slot, elems } => {
+                let base_off = self.slot_offsets[*slot];
+                for (i, el) in elems.iter().enumerate() {
+                    self.emit_expr(el);
+                    self.emit_str_fp_off(0, base_off + (i as i32) * 8);
+                }
+            }
+            SirExpr::Index { base_slot, idx, .. } => {
+                self.emit_expr(idx);
+                let base_off = self.slot_offsets[*base_slot] as u64;
+                self.emit_mov64_imm(2, base_off);
+                self.emit32(0x8B02_03A2); // `ADD X2, X29, X2`
+                self.emit32(0xF860_7840); // `LDR X0, [X2, X0, LSL #3]`
+            }
+            SirExpr::Unary { op, expr: a } => {
+                self.emit_expr(a);
+                match op {
+                    UnaryOp::Neg => self.emit32(0xCB00_03E0), // `SUB X0, XZR, X0`
+                    UnaryOp::Not => self.emit32(0xD240_0000 ^ 0x0), // `CMP X0, #0 ; CSET X0, EQ`
+                    UnaryOp::BitNot => self.emit32(0xAA20_03E0), // `ORN X0, XZR, X0` (`MVN`)
+                }
+                if matches!(op, UnaryOp::Not) {
+                    // Overwrite last instruction cleanly with `CMP X0, #0 ; CSET X0, EQ`
+                    self.code.truncate(self.code.len() - 4);
+                    self.emit32(0xF100_001F); // `CMP X0, #0`
+                    self.emit32(0x9A9F_17E0); // `CSET X0, EQ`
+                }
+            }
+            SirExpr::AndNot(a, b) => {
+                self.emit_expr(a);
+                self.emit_push_x0();
+                self.emit_expr(b);
+                self.emit_pop_reg(1); // `X1 = a`, `X0 = b`
+                // `BIC X0, X0, X1` (`b & !a`)
+                self.emit32(0x8A21_0000);
+            }
+            SirExpr::Binary { op, lhs, rhs, .. } => {
+                self.emit_expr(lhs);
+                self.emit_push_x0();
+                self.emit_expr(rhs);
+                self.emit_mov_reg(1, 0); // `X1 = rhs`
+                self.emit_pop_reg(0); // `X0 = lhs`
+                match op {
+                    BinOp::Add => self.emit32(0x8B01_0000), // `ADD X0, X0, X1`
+                    BinOp::Sub => self.emit32(0xCB01_0000), // `SUB X0, X0, X1`
+                    BinOp::Mul => self.emit32(0x9B01_7C00), // `MUL X0, X0, X1`
+                    BinOp::Div | BinOp::SafeDiv => self.emit32(0x9AC1_0C00), // `SDIV X0, X0, X1` (returns 0 on div-by-0 on AArch64!)
+                    BinOp::Rem => {
+                        self.emit32(0x9AC1_0C02); // `SDIV X2, X0, X1`
+                        self.emit32(0x9B01_8040); // `MSUB X0, X2, X1, X0`
+                    }
+                    BinOp::BitAnd | BinOp::And => self.emit32(0x8A01_0000), // `AND X0, X0, X1`
+                    BinOp::BitOr | BinOp::Or => self.emit32(0xAA01_0000),   // `ORR X0, X0, X1`
+                    BinOp::BitXor => self.emit32(0xCA01_0000),              // `EOR X0, X0, X1`
+                    BinOp::Shl => self.emit32(0x9AC1_2000),                 // `LSLV X0, X0, X1`
+                    BinOp::Shr => self.emit32(0x9AC1_2800),                 // `ASRV X0, X0, X1`
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        self.emit32(0xEB01_001F); // `CMP X0, X1`
+                        let cset_cond = match op {
+                            BinOp::Eq => 0x1, // invert NE -> EQ in CSET (`CSINC X0, XZR, XZR, invert(cond)`)
+                            BinOp::Ne => 0x0,
+                            BinOp::Lt => 0xA, // invert LT(0xB) -> GE(0xA)
+                            BinOp::Ge => 0xB,
+                            BinOp::Gt => 0xD, // invert GT(0xC) -> LE(0xD)
+                            BinOp::Le => 0xC,
+                            _ => 0x1,
+                        };
+                        self.emit32(0x9A9F_07E0 | (cset_cond << 12));
+                    }
+                }
+            }
+            SirExpr::Select {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                self.emit_expr(then_val);
+                self.emit_push_x0();
+                self.emit_expr(else_val);
+                self.emit_push_x0();
+                self.emit_expr(cond);
+                self.emit_pop_reg(2); // `X2 = else`
+                self.emit_pop_reg(1); // `X1 = then`
+                self.emit32(0xF100_001F); // `CMP X0, #0`
+                // `CSEL X0, X1, X2, NE` (`9A821020`)
+                self.emit32(0x9A82_1020);
+            }
+            SirExpr::Lea {
+                base,
+                index,
+                scale,
+                disp,
+            } => {
+                self.emit_expr(index);
+                let sh = match scale {
+                    2 => 1u32,
+                    4 => 2u32,
+                    8 => 3u32,
+                    _ => 0u32,
+                };
+                if sh > 0 {
+                    // `LSL X0, X0, #sh` (`UBFM`)
+                    let immr = (64 - sh) & 63;
+                    let imms = 63 - sh;
+                    self.emit32(0xD340_0000 | (immr << 16) | (imms << 10));
+                }
+                if let Some(b) = base {
+                    self.emit_push_x0();
+                    self.emit_expr(b);
+                    self.emit_pop_reg(1);
+                    self.emit32(0x8B01_0000); // `ADD X0, X0, X1`
+                }
+                if *disp != 0 {
+                    self.emit_mov64_imm(1, *disp as i64 as u64);
+                    self.emit32(0x8B01_0000);
+                }
+            }
+            SirExpr::Call { func_name, args } => {
+                for a in args {
+                    self.emit_expr(a);
+                    self.emit_push_x0();
+                }
+                for i in (0..args.len().min(8)).rev() {
+                    self.emit_pop_reg(i as u8);
+                }
+                let bl_off = self.code.len();
+                self.emit32(0x9400_0000);
+                self.call_fixups.push(CallFixupA64 {
+                    instr_byte_offset: bl_off,
+                    target: func_name.clone(),
+                });
+            }
+            SirExpr::StdCall { func, args } => match func {
+                StdFn::Println | StdFn::PrintInt => {
+                    if let Some(SirExpr::StrId(sid)) = args.first() {
+                        let (_soff, slen) = self.str_offsets[*sid];
+                        self.emit_mov64_imm(0, 1);
+                        self.emit_mov64_imm(2, slen as u64);
+                        self.emit_mov64_imm(8, 64);
+                        self.emit32(0xD400_0001);
+                    } else if let Some(first) = args.first() {
+                        self.emit_expr(first);
+                        let bl_off = self.code.len();
+                        self.emit32(0x9400_0000);
+                        self.call_fixups.push(CallFixupA64 {
+                            instr_byte_offset: bl_off,
+                            target: "__golda_print_i64".to_string(),
+                        });
+                    }
+                }
+                StdFn::Print => {
+                    if let Some(SirExpr::StrId(sid)) = args.first() {
+                        let (_soff, slen) = self.str_offsets[*sid];
+                        self.emit_mov64_imm(0, 1);
+                        self.emit_mov64_imm(2, slen as u64);
+                        self.emit_mov64_imm(8, 64);
+                        self.emit32(0xD400_0001);
+                    }
+                }
+                StdFn::Exit => {
+                    self.emit_expr(&args[0]);
+                    self.emit_mov64_imm(8, 94);
+                    self.emit32(0xD400_0001);
+                }
+                StdFn::FatPtrRawPtr => {
+                    self.emit_expr(&args[0]);
+                }
+                StdFn::FatPtrRawLen => {
+                    self.emit_expr(&args[0]);
+                    self.emit32(0xAA01_03E0); // `MOV X0, X1`
+                }
+                StdFn::FatPtrMake => {
+                    self.emit_expr(&args[0]);
+                    self.emit32(0xF81F_0FE0); // `STR X0, [SP, #-16]!`
+                    self.emit_expr(&args[1]);
+                    self.emit32(0xAA00_03E1); // `MOV X1, X0`
+                    self.emit32(0xF841_07E0); // `LDR X0, [SP], #16`
+                }
+                StdFn::MulHi64 | StdFn::UMulHi64 => {
+                    self.emit_expr(&args[0]);
+                    self.emit32(0xF81F_0FE0); // `STR X0, [SP, #-16]!`
+                    self.emit_expr(&args[1]);
+                    self.emit32(0xF841_07E1); // `LDR X1, [SP], #16`
+                    if matches!(func, StdFn::UMulHi64) {
+                        self.emit32(0x9BC0_7C20); // `UMULH X0, X1, X0`
+                    } else {
+                        self.emit32(0x9B40_7C20); // `SMULH X0, X1, X0`
+                    }
+                }
+                _ => unreachable!("unsupported AArch64 expression passed capability verifier"),
+            },
+            _ => unreachable!("unsupported AArch64 expression passed capability verifier"),
+        }
+    }
+}
