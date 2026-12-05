@@ -968,6 +968,9 @@ pub struct SuperoptReport {
     pub futamura_3rd_cogens: usize,
     pub futamura_direct_cfg_states: usize,
     pub sroa_scalarized_arrays: usize,
+    // Density superoptimization (canonical-form search for loop-free sequences):
+    pub density_superoptimized_blocks: usize,
+    pub density_instructions_saved: u64,
     pub estimated_cycles_saved: u64,
     pub notes: Vec<String>,
 }

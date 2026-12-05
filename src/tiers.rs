@@ -339,6 +339,8 @@ pub fn merge_report(dst: &mut SuperoptReport, src: SuperoptReport) {
     dst.futamura_3rd_cogens += src.futamura_3rd_cogens;
     dst.futamura_direct_cfg_states += src.futamura_direct_cfg_states;
     dst.sroa_scalarized_arrays += src.sroa_scalarized_arrays;
+    dst.density_superoptimized_blocks += src.density_superoptimized_blocks;
+    dst.density_instructions_saved += src.density_instructions_saved;
     dst.estimated_cycles_saved += src.estimated_cycles_saved;
     for n in src.notes {
         if !dst.notes.contains(&n) {

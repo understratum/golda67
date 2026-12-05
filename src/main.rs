@@ -758,6 +758,14 @@ fn main() {
                     println!("  3-operand x86_64 LEA fusions  : {}", r.lea_fusions);
                     println!("  Branchless CMOV syntheses     : {}", r.branchless_selects);
                     println!(
+                        "  Density superoptimized blocks : {}",
+                        r.density_superoptimized_blocks
+                    );
+                    println!(
+                        "  Density instructions saved   : {}",
+                        r.density_instructions_saved
+                    );
+                    println!(
                         "  Estimated CPU cycles saved    : ~{}",
                         r.estimated_cycles_saved
                     );

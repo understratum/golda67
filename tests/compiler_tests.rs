@@ -4318,3 +4318,67 @@ fn main() -> int { return 0 }
     for (n,_) in golda::std_catalog::ALL_COMPTIME_INTRINSICS { assert!(names.insert(n)); }
     assert_eq!(names.len(),180);
 }
+
+#[test]
+fn test_density_superoptimizer_canonical_forms_and_sharing() {
+    // Density superoptimization: exhaustive canonical-form search over
+    // loop-free straight-line pure-integer-arithmetic blocks. It must
+    // rewrite `x*2` to the cheaper canonical form `x<<1`.
+    let src = r#"
+        fn main() -> int {
+            let x = black_box(7)
+            let a = x * 2
+            let b = x * 2
+            let c = x * 2
+            println(a + b + c)
+            return 0
+        }
+    "#;
+    let artifact = compile_source(src, TargetOs::LinuxX86_64).expect("density source compiles");
+    // The density pass should fire on the straight-line arithmetic block.
+    assert!(
+        artifact.program.report.density_superoptimized_blocks >= 1,
+        "expected at least one density-superoptimized block, report: {:?}",
+        artifact.program.report
+    );
+    assert!(artifact.program.report.density_instructions_saved >= 1);
+
+    let (code, out) = compile_and_run_linux(src, "density_exec");
+    assert_eq!(code, 0);
+    // x=7: a=b=c=14 -> 14+14+14 = 42
+    assert_eq!(out, "42\n");
+}
+
+#[test]
+fn test_density_superoptimizer_sharing_equivalent_forms() {
+    // `(x+y)` and `(y+x)` are structurally different but equivalent;
+    // syntactic CSE misses them, the density canonicalizer shares the
+    // computation across both outputs.
+    let src = r#"
+        fn main() -> int {
+            let x = black_box(7)
+            let y = black_box(3)
+            let a = (x + y) * (x - y)
+            let b = (y + x) * (x - y)
+            let c = (x + y) * (y - x)
+            let d = (y + x) * (y - x)
+            if a > 0 {
+                println(b)
+            } else {
+                println(c + d)
+            }
+            return 0
+        }
+    "#;
+    let artifact = compile_source(src, TargetOs::LinuxX86_64).expect("density sharing source compiles");
+    assert!(
+        artifact.program.report.density_superoptimized_blocks >= 1,
+        "expected density sharing to fire, report: {:?}",
+        artifact.program.report
+    );
+
+    let (code, out) = compile_and_run_linux(src, "density_share_exec");
+    assert_eq!(code, 0);
+    // x=7, y=3: a=40>0 -> print b=40
+    assert_eq!(out, "40\n");
+}
