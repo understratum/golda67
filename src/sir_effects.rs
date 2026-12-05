@@ -20,7 +20,8 @@ fn intrinsic_may_write(func:StdFn)->bool {
     match func {
         EmptyBuf|TryResizeBuf|HostCreateNew|HostRenameNew|HostClockRead|HostMkdir|HostRemove|HostRename|HostOpenDir|HostSeek|HostTruncate|HostFstat|HostLstat|HostReadDir|HostRun|HostChmod|HostRead|HostWrite|HostOpen|HostReadByte|HostWriteByte|HostClose|SretStore {..}|ArraySort|ArrayReverse|AllocBuf|BufWrite|FreeBuf|SliceSet {..}|
         AtomicStore|AtomicFetchAdd|AtomicCas|BufCopy|BufFill|WriteFile|
-        DeviceClaim|DeviceRelease|MmioWrite|DmaAlloc|DmaWrite|DmaSubmit|DmaComplete|DmaFree=>true,
+        DeviceClaim|DeviceRelease|MmioWrite|DmaAlloc|DmaWrite|DmaSubmit|DmaComplete|DmaFree|
+        IrqClaim|IrqRelease|IrqEnable|IrqDisable|IrqAck=>true,
         HostEnvCount|HostEnvAt|HostArgCount|HostArgAt|Print|Println|Eprintln|PrintInt|PrintHex|PrintBool|Abs|Min|Max|Clamp|Pow|
         Isqrt|Gcd|Lcm|DivOr|ModOr|DivCeil|ModPow|Fib|Factorial|Binom|IsPrime|
         SinFixed|CosFixed|Lerp|WrappingAdd|WrappingMul|SaturatingAdd|SaturatingSub|
@@ -36,7 +37,7 @@ fn intrinsic_may_write(func:StdFn)->bool {
         SliceGet {..}|SliceSum {..}|Fabs|Ffloor|Fceil|Ftrunc|Fround|Fmin|Fmax|Copysign|
         SpinLoopHint|AtomicLoad|GetPid|FileExists|FileSize|BytesAsStr|StrSlice|StrTrim|StrEqIgnoreCase|
         StrHash64|FatPtrRawPtr|FatPtrRawLen|FatPtrMake|SliceSubslice {..}|MulHi64|UMulHi64|
-        MmioRead|DmaRead=>false,
+        MmioRead|DmaRead|IrqPending=>false,
     }
 }
 fn propagate(writes:&mut [bool],callers:&[Vec<usize>],mut fuel:usize)->Result<(),Diagnostic>{

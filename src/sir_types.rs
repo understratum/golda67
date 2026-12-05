@@ -3,7 +3,7 @@
 use crate::{ast::*,diag::Diagnostic,sir_layout::Layouts,sir_verify::expr_children,stdlib::StdFn};
 use std::collections::HashMap;
 #[derive(Clone,Copy,Debug)]
-enum Ty<'a> { Zero, Lane(Option<&'a Type>,u8), Sret(&'a str), Decl(&'a Type), Int,Float,Bool,Str,Void,Ref(&'a Type),Owned,Dma,Flight,Device,Slice(Option<&'a Type>,bool),Fat }
+enum Ty<'a> { Zero, Lane(Option<&'a Type>,u8), Sret(&'a str), Decl(&'a Type), Int,Float,Bool,Str,Void,Ref(&'a Type),Owned,Dma,Flight,Device,Irq,Slice(Option<&'a Type>,bool),Fat }
 fn err(f:&SirFunc,msg:impl Into<String>)->Diagnostic {Diagnostic::error("E0901",format!("logical types in `{}`: {}",f.name,msg.into()),f.span,"invalid logical/physical SIR type contract")}
 fn normalize(t:Ty<'_>)->Ty<'_> {match t {
     Ty::Decl(Type::AbiWord {view,lane})=>Ty::Lane(Some(view),*lane),
@@ -54,6 +54,7 @@ fn compatible(actual:Ty<'_>,expected:Ty<'_>,f:&SirFunc)->Result<(),Diagnostic> {
         // still follows their payload through raw pointer/length operations.
         (Ty::Fat,Ty::Str|Ty::Slice(..))|(Ty::Str|Ty::Slice(..),Ty::Fat)|(Ty::Fat,Ty::Fat)=>{},
         (Ty::Device,Ty::Decl(Type::DeviceCap(_)))=>{},
+        (Ty::Irq,Ty::Decl(Type::IrqCap(_)))=>{},
         // Enum constructors lower to integer tags; tag validity is not a
         // semantic refinement proved by this checker.
         (Ty::Int|Ty::Zero,Ty::Decl(Type::Enum(_)))|(Ty::Decl(Type::Enum(_)),Ty::Int)=>{},
@@ -203,7 +204,7 @@ impl<'a> Checker<'a> {
                                 if *func==StdFn::ArrayContains{Ty::Bool}else{Ty::Int}
                             }
                             _=>match func.signature().result {
-                                R::Sret=>return Err(err(self.f,"missing nominal SRET contract")),R::Ref=>return Err(err(self.f,"missing reference intrinsic contract")),R::Int=>Ty::Int,R::Float=>Ty::Float,R::Bool=>Ty::Bool,R::Str=>Ty::Str,R::Void=>Ty::Void,R::Owned=>Ty::Owned,R::Dma=>Ty::Dma,R::Flight=>Ty::Flight,R::Device=>Ty::Device,R::Fat=>Ty::Fat,R::Slice=>Ty::Slice(None,true),R::Argument(i)=>*c.get(i).ok_or_else(||err(self.f,"dependent intrinsic result missing"))?,
+                                R::Sret=>return Err(err(self.f,"missing nominal SRET contract")),R::Ref=>return Err(err(self.f,"missing reference intrinsic contract")),R::Int=>Ty::Int,R::Float=>Ty::Float,R::Bool=>Ty::Bool,R::Str=>Ty::Str,R::Void=>Ty::Void,R::Owned=>Ty::Owned,R::Dma=>Ty::Dma,R::Flight=>Ty::Flight,R::Device=>Ty::Device,R::Irq=>Ty::Irq,R::Fat=>Ty::Fat,R::Slice=>Ty::Slice(None,true),R::Argument(i)=>*c.get(i).ok_or_else(||err(self.f,"dependent intrinsic result missing"))?,
                             }
                         }
                     }

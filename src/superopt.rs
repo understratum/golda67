@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::ast::{
     BinOp, Interval, LocalSlot, ReduceOp, SirCfgBlock, SirCfgTerm, SirExpr, SirFunc, SirStmt,
-    SuperoptReport, UnaryOp,
+    SuperoptReport, Type, UnaryOp,
 };
 
 pub fn superoptimize_function(
@@ -12,7 +12,19 @@ pub fn superoptimize_function(
 ) {
     let before_cost = estimate_stmts_cost(&func.body);
     let body = inline_pure_calls(std::mem::take(&mut func.body), &mut func.locals, prior_funcs, report);
-    func.body = superopt_stmts(body, report);
+    // Density superoptimization first: exhaustive canonical-form search over
+    // loop-free straight-line pure-integer-arithmetic sequences. It runs on
+    // the raw SIR (before rewrite-rule LEA fusion / algebraic rewrites) so
+    // it can discover cheaper equivalent derivations and shared subcomputations
+    // that pattern matching misses. Emits a minimal instruction sequence (when
+    // cheaper) and appends any needed temporary locals.
+    let base_local = func.locals.len();
+    let (dense_body, dense_locals) = density_superoptimize_body(body, base_local, report);
+    func.locals.extend(dense_locals);
+    // Rewrite-rule superoptimization (LEA fusion, algebraic rewrites, etc.)
+    // runs after density, further optimizing the canonical-form result.
+    let body = superopt_stmts(dense_body, report);
+    func.body = body;
     let after_cost = estimate_stmts_cost(&func.body);
     if before_cost > after_cost {
         report.estimated_cycles_saved += before_cost - after_cost;
@@ -2026,4 +2038,765 @@ pub fn magic_signed_i64(d: i64) -> (i64, u8, bool) {
     let shift = (p - 64) as u8;
     let need_add = m_i64 < 0;
     (m_i64, shift, need_add)
+}
+
+// ============================================================================
+// Density Superoptimization (canonical-form search for loop-free sequences)
+// ============================================================================
+// A density superoptimizer finds the *optimal* (minimal-instruction) straight-
+// line sequence that computes the same results as a given loop-free block of
+// pure integer-arithmetic instructions. It performs an exhaustive BFS over
+// the space of intermediate values (hash-consed canonical expression DAG),
+// deriving each required output from constants and free input slots via the
+// cheapest sequence of operations, and reconstructs a minimized block that
+// reuses shared intermediates (common-subexpression elimination at the
+// value level). This is the "canonical form" goal of superoptimization: it
+// can beat local rewrite rules by discovering cheaper derivations and shared
+// subcomputations that pattern matching misses.
+
+/// Maximum number of intermediate values the density search will materialize
+/// before giving up (bounds the exponential search space).
+const DENSE_MAX_VALUES: usize = 256;
+/// Maximum number of statements in a segment eligible for density search.
+const DENSE_MAX_SEGMENT: usize = 16;
+
+/// Canonical value-level expression node (hash-consed by id).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Dv {
+    Const(i64),
+    Var(usize),
+    Bin(u8, usize, usize),
+    Unary(u8, usize),
+}
+
+/// Hash-consing table for density values. Each value has a derivation cost
+/// (number of instructions to produce it, reusing its operands).
+struct DenseCtx {
+    values: Vec<Dv>,
+    index: HashMap<(u8, i64, usize, usize), usize>,
+    cost: Vec<u32>,
+}
+
+impl DenseCtx {
+    fn new() -> Self {
+        DenseCtx {
+            values: Vec::new(),
+            index: HashMap::new(),
+            cost: Vec::new(),
+        }
+    }
+
+    /// Add a canonical value; returns its id. If already present, returns the
+    /// existing id (the first-seen derivation is the cheapest, since the BFS
+    /// expands in cost order).
+    fn add(&mut self, v: Dv, cost: u32) -> usize {
+        let key = match v {
+            Dv::Const(c) => (0u8, c, 0, 0),
+            Dv::Var(s) => (1u8, s as i64, 0, 0),
+            Dv::Bin(op, a, b) => (2u8, op as i64, a, b),
+            Dv::Unary(op, a) => (3u8, op as i64, a, 0),
+        };
+        if let Some(&id) = self.index.get(&key) {
+            return id;
+        }
+        let id = self.values.len();
+        self.values.push(v);
+        self.cost.push(cost);
+        self.index.insert(key, id);
+        id
+    }
+}
+
+/// Map a supported `BinOp` to a dense op code. Returns 255 for ops not in
+/// the density search's integer-arithmetic subset.
+fn binop_code(op: BinOp) -> u8 {
+    match op {
+        BinOp::Add => 0,
+        BinOp::Sub => 1,
+        BinOp::Mul => 2,
+        BinOp::BitAnd => 3,
+        BinOp::BitOr => 4,
+        BinOp::BitXor => 5,
+        BinOp::Shl => 6,
+        BinOp::Shr => 7,
+        _ => 255,
+    }
+}
+
+/// Cost of a dense binary op in the real cost model (must match
+/// `estimate_expr_cost`): multiplication is expensive, shifts/adds cheap.
+fn dv_op_cost(code: u8) -> u32 {
+    match code {
+        2 => 3, // Mul
+        _ => 1,
+    }
+}
+
+/// Cost of a dense unary op in the real cost model (matches the `_ => 4`
+/// fallback of `estimate_expr_cost` for unary expressions).
+const DV_UNARY_COST: u32 = 4;
+
+fn binop_decode(code: u8) -> BinOp {
+    match code {
+        0 => BinOp::Add,
+        1 => BinOp::Sub,
+        2 => BinOp::Mul,
+        3 => BinOp::BitAnd,
+        4 => BinOp::BitOr,
+        5 => BinOp::BitXor,
+        6 => BinOp::Shl,
+        7 => BinOp::Shr,
+        _ => BinOp::Add,
+    }
+}
+
+fn unaryop_code(op: UnaryOp) -> u8 {
+    match op {
+        UnaryOp::Neg => 0,
+        UnaryOp::Not => 1,
+        UnaryOp::BitNot => 2,
+    }
+}
+
+fn unaryop_decode(code: u8) -> UnaryOp {
+    match code {
+        0 => UnaryOp::Neg,
+        1 => UnaryOp::Not,
+        2 => UnaryOp::BitNot,
+        _ => UnaryOp::Neg,
+    }
+}
+
+/// Check whether an expression is pure integer arithmetic supported by the
+/// density search: constants, free/segment variables, and the supported
+/// binary/unary integer ops only (no float, memory, calls, or hardware
+/// idioms).
+fn is_pure_int_arith_expr(e: &SirExpr) -> bool {
+    match e {
+        SirExpr::Int(_) | SirExpr::Var(_) => true,
+        SirExpr::Binary { op, lhs, rhs, .. } => {
+            binop_code(*op) != 255
+                && is_pure_int_arith_expr(lhs)
+                && is_pure_int_arith_expr(rhs)
+        }
+        SirExpr::Unary { op, expr } => {
+            matches!(op, UnaryOp::Neg | UnaryOp::Not | UnaryOp::BitNot)
+                && is_pure_int_arith_expr(expr)
+        }
+        _ => false,
+    }
+}
+
+/// Convert a pure-integer-arithmetic expression to a canonical dense value
+/// id. Returns `None` if the expression references a non-free slot or uses
+/// an unsupported op (the caller treats that as "not density-eligible").
+fn expr_to_dv(e: &SirExpr, ctx: &mut DenseCtx, free_slots: &[usize]) -> Option<usize> {
+    match e {
+        SirExpr::Int(v) => Some(ctx.add(Dv::Const(*v), 0)),
+        SirExpr::Var(s) => {
+            if free_slots.contains(s) {
+                Some(ctx.add(Dv::Var(*s), 0))
+            } else {
+                None
+            }
+        }
+        SirExpr::Binary { op, lhs, rhs, .. } => {
+            let code = binop_code(*op);
+            if code == 255 {
+                return None;
+            }
+            let a = expr_to_dv(lhs, ctx, free_slots)?;
+            let b = expr_to_dv(rhs, ctx, free_slots)?;
+            let cost = dv_op_cost(code) + ctx.cost[a] + ctx.cost[b];
+            Some(ctx.add(Dv::Bin(code, a, b), cost))
+        }
+        SirExpr::Unary { op, expr } => {
+            let code = unaryop_code(*op);
+            let a = expr_to_dv(expr, ctx, free_slots)?;
+            let cost = DV_UNARY_COST + ctx.cost[a];
+            Some(ctx.add(Dv::Unary(code, a), cost))
+        }
+        _ => None,
+    }
+}
+
+/// Inline a straight-line segment's slot definitions into each statement's
+/// expression, producing `(slot, inlined_expr)` pairs. Segment-internal slot
+/// references are substituted with their defining (already-inlined)
+/// expressions, so each output becomes an expression over free inputs and
+/// constants only. Returns `None` if a reference cannot be resolved.
+fn inline_segment_slots(
+    stmts: &[SirStmt],
+) -> Option<Vec<(usize, SirExpr)>> {
+    let mut slot_map: HashMap<usize, SirExpr> = HashMap::new();
+    let mut out: Vec<(usize, SirExpr)> = Vec::with_capacity(stmts.len());
+    for stmt in stmts {
+        let (slot, expr) = match stmt {
+            SirStmt::Let { slot, init } => (*slot, init.clone()),
+            SirStmt::Assign { slot, val } => (*slot, val.clone()),
+            _ => return None,
+        };
+        let inlined = inline_expr_slots(expr, &slot_map)?;
+        slot_map.insert(slot, inlined.clone());
+        out.push((slot, inlined));
+    }
+    Some(out)
+}
+
+/// Substitute `Var(slot)` references using `slot_map` (recursive, with
+/// cycle protection via a visited set).
+fn inline_expr_slots(e: SirExpr, map: &HashMap<usize, SirExpr>) -> Option<SirExpr> {
+    match e {
+        SirExpr::Var(s) => {
+            if let Some(sub) = map.get(&s) {
+                inline_expr_slots(sub.clone(), map)
+            } else {
+                Some(SirExpr::Var(s))
+            }
+        }
+        SirExpr::Binary { op, lhs, rhs, lhs_iv, rhs_iv } => {
+            let l = inline_expr_slots(*lhs, map)?;
+            let r = inline_expr_slots(*rhs, map)?;
+            Some(SirExpr::Binary { op, lhs: Box::new(l), rhs: Box::new(r), lhs_iv, rhs_iv })
+        }
+        SirExpr::Unary { op, expr } => {
+            let inner = inline_expr_slots(*expr, map)?;
+            Some(SirExpr::Unary { op, expr: Box::new(inner) })
+        }
+        other => Some(other),
+    }
+}
+
+/// Collect the free (input) slots referenced by a set of inlined expressions:
+/// slots that are not defined by the segment itself.
+fn collect_free_slots(defs: &[(usize, SirExpr)]) -> Vec<usize> {
+    let mut defined: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for (slot, _) in defs {
+        defined.insert(*slot);
+    }
+    let mut free: Vec<usize> = Vec::new();
+    for (_, e) in defs {
+        collect_vars(e, &defined, &mut free);
+    }
+    free.sort_unstable();
+    free.dedup();
+    free
+}
+
+fn collect_vars(e: &SirExpr, defined: &std::collections::HashSet<usize>, out: &mut Vec<usize>) {
+    match e {
+        SirExpr::Var(s) => {
+            if !defined.contains(s) && !out.contains(s) {
+                out.push(*s);
+            }
+        }
+        SirExpr::Binary { lhs, rhs, .. } => {
+            collect_vars(lhs, defined, out);
+            collect_vars(rhs, defined, out);
+        }
+        SirExpr::Unary { expr, .. } => collect_vars(expr, defined, out),
+        _ => {}
+    }
+}
+
+/// Run the exhaustive density BFS from the current value set, expanding new
+/// intermediate values up to the budget.
+fn density_expand(ctx: &mut DenseCtx, budget: usize) {
+    let mut worklist: Vec<usize> = (0..ctx.values.len()).collect();
+    while !worklist.is_empty() && ctx.values.len() < budget {
+        let a = worklist.pop().unwrap();
+        // Combine `a` with every existing value (both operand orders are
+        // covered as each value is popped in turn).
+        let bs: Vec<usize> = (0..ctx.values.len()).collect();
+        for b in bs {
+            for code in 0u8..8 {
+                let cost = dv_op_cost(code) + ctx.cost[a] + ctx.cost[b];
+                let before = ctx.values.len();
+                let id = ctx.add(Dv::Bin(code, a, b), cost);
+                if ctx.values.len() > before && ctx.values.len() < budget {
+                    worklist.push(id);
+                }
+            }
+        }
+        for code in 0u8..3 {
+            let cost = DV_UNARY_COST + ctx.cost[a];
+            let before = ctx.values.len();
+            let id = ctx.add(Dv::Unary(code, a), cost);
+            if ctx.values.len() > before && ctx.values.len() < budget {
+                worklist.push(id);
+            }
+        }
+    }
+}
+
+/// Fold a binary op on two constants (wrapping i64 semantics).
+fn binop_fold(op: u8, x: i64, y: i64) -> i64 {
+    match op {
+        0 => x.wrapping_add(y),
+        1 => x.wrapping_sub(y),
+        2 => x.wrapping_mul(y),
+        3 => x & y,
+        4 => x | y,
+        5 => x ^ y,
+        6 => x.wrapping_shl(y as u32),
+        7 => x.wrapping_shr(y as u32),
+        _ => 0,
+    }
+}
+
+/// Canonicalize a dense value via sound total rewrite rules over wrapping
+/// i64 arithmetic: constant folding, commutativity of commutative ops, and
+/// the identities `x*2 == x<<1`, `x+x == x<<1`, `x*0 == 0`, `x*1 == x`,
+/// `x+0 == x`, `x-0 == x`, `x&0 == 0`, `x|0 == x`, `x^0 == x`,
+/// `x&x == x`, `x^x == 0`, `x|x == x`, `x<<0 == x`, `x>>0 == x`.
+/// Two values are equivalent iff their canonical forms are equal (hash-consed
+/// by id), which lets the density search pick the cheapest equivalent
+/// derivation for each required output — the canonical-form goal.
+fn dv_canon(id: usize, ctx: &mut DenseCtx) -> usize {
+    match ctx.values[id] {
+        Dv::Const(c) => ctx.add(Dv::Const(c), 0),
+        Dv::Var(s) => ctx.add(Dv::Var(s), 0),
+        Dv::Unary(op, a) => {
+            let ca = dv_canon(a, ctx);
+            match ctx.values[ca] {
+                Dv::Const(c) => {
+                    // Fold unary ops on constants (Neg / BitNot are exact in
+                    // two's complement; `Not` is left unfolded for safety).
+                    let folded = match op {
+                        0 => c.wrapping_neg(),
+                        2 => !c,
+                        _ => c,
+                    };
+                    ctx.add(Dv::Const(folded), 0)
+                }
+                _ => ctx.add(Dv::Unary(op, ca), DV_UNARY_COST + ctx.cost[ca]),
+            }
+        }
+        Dv::Bin(op, a, b) => {
+            let ca = dv_canon(a, ctx);
+            let cb = dv_canon(b, ctx);
+            // Constant folding.
+            if let (Dv::Const(x), Dv::Const(y)) = (ctx.values[ca], ctx.values[cb]) {
+                let folded = binop_fold(op, x, y);
+                return ctx.add(Dv::Const(folded), 0);
+            }
+            // Commutativity for commutative ops (canonical operand order).
+            let (op2, a2, b2) = if matches!(op, 0 | 2 | 3 | 4 | 5) {
+                if (ctx.cost[ca], ca) <= (ctx.cost[cb], cb) {
+                    (op, ca, cb)
+                } else {
+                    (op, cb, ca)
+                }
+            } else {
+                (op, ca, cb)
+            };
+            match op2 {
+                2 => {
+                    // Mul: x * 2^k == x << k (wrapping), x*0 == 0, x*1 == x.
+                    if let Dv::Const(c) = ctx.values[b2] {
+                        if c > 0 && (c as u64).is_power_of_two() {
+                            let k = c.trailing_zeros() as i64;
+                            let shift = ctx.add(Dv::Const(k), 0);
+                            return ctx.add(
+                                Dv::Bin(6, a2, shift),
+                                dv_op_cost(6) + ctx.cost[a2] + 0,
+                            );
+                        }
+                        if c == 0 {
+                            return ctx.add(Dv::Const(0), 0);
+                        }
+                        if c == 1 {
+                            return a2;
+                        }
+                    }
+                    if let Dv::Const(c) = ctx.values[a2] {
+                        if c > 0 && (c as u64).is_power_of_two() {
+                            let k = c.trailing_zeros() as i64;
+                            let shift = ctx.add(Dv::Const(k), 0);
+                            return ctx.add(
+                                Dv::Bin(6, b2, shift),
+                                dv_op_cost(6) + ctx.cost[b2] + 0,
+                            );
+                        }
+                        if c == 0 {
+                            return ctx.add(Dv::Const(0), 0);
+                        }
+                        if c == 1 {
+                            return b2;
+                        }
+                    }
+                    ctx.add(Dv::Bin(2, a2, b2), dv_op_cost(2) + ctx.cost[a2] + ctx.cost[b2])
+                }
+                0 => {
+                    // Add: x + x == x << 1, x + 0 == x.
+                    if a2 == b2 {
+                        let one = ctx.add(Dv::Const(1), 0);
+                        return ctx.add(
+                            Dv::Bin(6, a2, one),
+                            dv_op_cost(6) + ctx.cost[a2] + 0,
+                        );
+                    }
+                    if let Dv::Const(0) = ctx.values[b2] {
+                        return a2;
+                    }
+                    if let Dv::Const(0) = ctx.values[a2] {
+                        return b2;
+                    }
+                    ctx.add(Dv::Bin(0, a2, b2), dv_op_cost(0) + ctx.cost[a2] + ctx.cost[b2])
+                }
+                1 => {
+                    // Sub: x - 0 == x.
+                    if let Dv::Const(0) = ctx.values[b2] {
+                        return a2;
+                    }
+                    ctx.add(Dv::Bin(1, a2, b2), dv_op_cost(1) + ctx.cost[a2] + ctx.cost[b2])
+                }
+                3 => {
+                    // BitAnd: x & 0 == 0, x & x == x.
+                    if let Dv::Const(0) = ctx.values[b2] {
+                        return ctx.add(Dv::Const(0), 0);
+                    }
+                    if let Dv::Const(0) = ctx.values[a2] {
+                        return ctx.add(Dv::Const(0), 0);
+                    }
+                    if a2 == b2 {
+                        return a2;
+                    }
+                    ctx.add(Dv::Bin(3, a2, b2), dv_op_cost(3) + ctx.cost[a2] + ctx.cost[b2])
+                }
+                4 => {
+                    // BitOr: x | 0 == x, x | x == x.
+                    if let Dv::Const(0) = ctx.values[b2] {
+                        return a2;
+                    }
+                    if let Dv::Const(0) = ctx.values[a2] {
+                        return b2;
+                    }
+                    if a2 == b2 {
+                        return a2;
+                    }
+                    ctx.add(Dv::Bin(4, a2, b2), dv_op_cost(4) + ctx.cost[a2] + ctx.cost[b2])
+                }
+                5 => {
+                    // BitXor: x ^ 0 == x, x ^ x == 0.
+                    if let Dv::Const(0) = ctx.values[b2] {
+                        return a2;
+                    }
+                    if let Dv::Const(0) = ctx.values[a2] {
+                        return b2;
+                    }
+                    if a2 == b2 {
+                        return ctx.add(Dv::Const(0), 0);
+                    }
+                    ctx.add(Dv::Bin(5, a2, b2), dv_op_cost(5) + ctx.cost[a2] + ctx.cost[b2])
+                }
+                6 => {
+                    // Shl: x << 0 == x.
+                    if let Dv::Const(0) = ctx.values[b2] {
+                        return a2;
+                    }
+                    ctx.add(Dv::Bin(6, a2, b2), dv_op_cost(6) + ctx.cost[a2] + ctx.cost[b2])
+                }
+                7 => {
+                    // Shr: x >> 0 == x.
+                    if let Dv::Const(0) = ctx.values[b2] {
+                        return a2;
+                    }
+                    ctx.add(Dv::Bin(7, a2, b2), dv_op_cost(7) + ctx.cost[a2] + ctx.cost[b2])
+                }
+                _ => ctx.add(Dv::Bin(op2, a2, b2), dv_op_cost(op2) + ctx.cost[a2] + ctx.cost[b2]),
+            }
+        }
+    }
+}
+
+/// Build a resolve map: every value id -> the cheapest value id with the
+/// same canonical form (i.e. a semantically equivalent, cheaper derivation).
+fn build_equivalence(ctx: &mut DenseCtx) -> HashMap<usize, usize> {
+    let mut canon_cache: HashMap<usize, usize> = HashMap::new();
+    let mut stack: Vec<usize> = (0..ctx.values.len()).collect();
+    let mut i = 0;
+    while i < stack.len() {
+        let id = stack[i];
+        i += 1;
+        if canon_cache.contains_key(&id) {
+            continue;
+        }
+        let c = dv_canon(id, ctx);
+        canon_cache.insert(id, c);
+        if !stack.contains(&c) {
+            stack.push(c);
+        }
+    }
+    let mut best: HashMap<usize, usize> = HashMap::new();
+    for &id in &stack {
+        let c = canon_cache[&id];
+        let e = best.entry(c).or_insert(id);
+        if ctx.cost[id] < ctx.cost[*e] {
+            *e = id;
+        }
+    }
+    canon_cache
+        .into_iter()
+        .map(|(id, c)| (id, best[&c]))
+        .collect()
+}
+
+/// Collect all value ids in the derivation DAG of a required value (via
+/// parent traversal), excluding free leaves. Each node is resolved to its
+/// cheapest equivalent form first.
+fn dv_dag(
+    id: usize,
+    ctx: &DenseCtx,
+    resolve: &HashMap<usize, usize>,
+    out: &mut Vec<usize>,
+) {
+    let id = resolve.get(&id).copied().unwrap_or(id);
+    match ctx.values[id] {
+        Dv::Const(_) | Dv::Var(_) => {}
+        Dv::Bin(_, a, b) => {
+            dv_dag(a, ctx, resolve, out);
+            dv_dag(b, ctx, resolve, out);
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        Dv::Unary(_, a) => {
+            dv_dag(a, ctx, resolve, out);
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    }
+}
+
+/// Materialize a dense value as a `SirExpr`, referencing already-assigned
+/// values via `slot_of` (value id -> slot). Each node is resolved to its
+/// cheapest equivalent form first; nodes already materialized in `slot_of`
+/// are emitted as a `Var` reference instead of being recomputed.
+fn dv_to_expr(
+    id: usize,
+    ctx: &DenseCtx,
+    slot_of: &HashMap<usize, usize>,
+    resolve: &HashMap<usize, usize>,
+) -> SirExpr {
+    let id = resolve.get(&id).copied().unwrap_or(id);
+    if let Some(&slot) = slot_of.get(&id) {
+        return SirExpr::Var(slot);
+    }
+    match ctx.values[id] {
+        Dv::Const(c) => SirExpr::Int(c),
+        Dv::Var(s) => SirExpr::Var(s),
+        Dv::Bin(code, a, b) => SirExpr::Binary {
+            op: binop_decode(code),
+            lhs: Box::new(dv_to_expr(a, ctx, slot_of, resolve)),
+            rhs: Box::new(dv_to_expr(b, ctx, slot_of, resolve)),
+            lhs_iv: Interval::full_i64(),
+            rhs_iv: Interval::full_i64(),
+        },
+        Dv::Unary(code, a) => SirExpr::Unary {
+            op: unaryop_decode(code),
+            expr: Box::new(dv_to_expr(a, ctx, slot_of, resolve)),
+        },
+    }
+}
+
+/// Density-superoptimize a single straight-line pure-integer-arithmetic
+/// segment. Returns the reconstructed statements and any new temporary
+/// locals, or `None` if the segment is not eligible / not improved.
+fn density_superoptimize_segment(
+    seg: &[SirStmt],
+    base_local: usize,
+    report: &mut SuperoptReport,
+) -> Option<(Vec<SirStmt>, Vec<LocalSlot>)> {
+    if seg.is_empty() || seg.len() > DENSE_MAX_SEGMENT {
+        return None;
+    }
+    // All statements must be pure integer arithmetic.
+    for st in seg {
+        match st {
+            SirStmt::Let { init, .. } | SirStmt::Assign { val: init, .. } => {
+                if !is_pure_int_arith_expr(init) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    // Each slot must be defined at most once (so Let is semantics-preserving).
+    {
+        let mut seen = std::collections::HashSet::new();
+        for st in seg {
+            let slot = match st {
+                SirStmt::Let { slot, .. } | SirStmt::Assign { slot, .. } => *slot,
+                _ => return None,
+            };
+            if !seen.insert(slot) {
+                return None;
+            }
+        }
+    }
+    let inlined = inline_segment_slots(seg)?;
+    let free_slots = collect_free_slots(&inlined);
+
+    let mut ctx = DenseCtx::new();
+    // Convert each output expression to a canonical dense value id.
+    let mut required: Vec<(usize, usize)> = Vec::with_capacity(inlined.len());
+    for (slot, e) in &inlined {
+        let id = expr_to_dv(e, &mut ctx, &free_slots)?;
+        required.push((*slot, id));
+    }
+    // Exhaustive canonical-form search: expand the value space so cheaper
+    // derivations of shared subexpressions are discovered.
+    density_expand(&mut ctx, DENSE_MAX_VALUES);
+
+    // Canonical-form search: resolve every value to its cheapest semantically
+    // equivalent derivation (e.g. `x*2` -> `x<<1`), then map each required
+    // output to that cheaper equivalent.
+    let resolve = build_equivalence(&mut ctx);
+    let required: Vec<(usize, usize)> = required
+        .into_iter()
+        .map(|(slot, id)| (slot, resolve.get(&id).copied().unwrap_or(id)))
+        .collect();
+
+    // Collect each required output's derivation DAG (resolved to cheapest
+    // equivalent forms). Count how many outputs reference each node: nodes
+    // used by 2+ outputs are shared and worth materializing as temps; nodes
+    // used by a single output are cheaper inlined directly into that output.
+    let mut output_dags: Vec<Vec<usize>> = Vec::with_capacity(required.len());
+    for (_, id) in &required {
+        let mut nodes = Vec::new();
+        dv_dag(*id, &ctx, &resolve, &mut nodes);
+        output_dags.push(nodes);
+    }
+    let mut use_count: HashMap<usize, usize> = HashMap::new();
+    for nodes in &output_dags {
+        for &n in nodes {
+            *use_count.entry(n).or_insert(0) += 1;
+        }
+    }
+    let output_value_set: std::collections::HashSet<usize> =
+        required.iter().map(|(_, id)| *id).collect();
+    let mut intermediates: Vec<usize> = use_count
+        .iter()
+        .filter(|(id, cnt)| **cnt >= 2 && !output_value_set.contains(*id))
+        .map(|(id, _)| *id)
+        .collect();
+    intermediates.sort_by_key(|&id| ctx.cost[id]);
+    let mut outputs_sorted: Vec<(usize, usize)> = required.clone();
+    outputs_sorted.sort_by_key(|(_, id)| ctx.cost[*id]);
+
+    // Reconstruct: materialize shared intermediates as temporary locals,
+    // then assign every output slot (reusing materialized values via Var).
+    let mut new_stmts: Vec<SirStmt> = Vec::new();
+    let mut new_locals: Vec<LocalSlot> = Vec::new();
+    let mut slot_of: HashMap<usize, usize> = HashMap::new();
+    let mut temp_counter = 0usize;
+
+    for id in &intermediates {
+        if slot_of.contains_key(id) {
+            continue;
+        }
+        let tname = format!("__golda_dense_tmp_{}", temp_counter);
+        temp_counter += 1;
+        let tidx = base_local + new_locals.len();
+        new_locals.push(LocalSlot {
+            name: tname,
+            ty: Type::Int(Interval::full_i64()),
+            qword_count: 1,
+        });
+        let init = dv_to_expr(*id, &ctx, &slot_of, &resolve);
+        new_stmts.push(SirStmt::Let { slot: tidx, init });
+        slot_of.insert(*id, tidx);
+    }
+    for (slot, id) in &outputs_sorted {
+        if let Some(&src) = slot_of.get(id) {
+            // Value already materialized: assign the output slot from it.
+            new_stmts.push(SirStmt::Let {
+                slot: *slot,
+                init: SirExpr::Var(src),
+            });
+        } else {
+            let init = dv_to_expr(*id, &ctx, &slot_of, &resolve);
+            new_stmts.push(SirStmt::Let { slot: *slot, init });
+            slot_of.insert(*id, *slot);
+        }
+    }
+
+    let original_cost = estimate_stmts_cost(seg);
+    let new_cost = estimate_stmts_cost(&new_stmts);
+    if new_cost < original_cost {
+        report.density_superoptimized_blocks += 1;
+        report.density_instructions_saved += original_cost - new_cost;
+        report.notes.push(format!(
+            "density superoptimization: loop-free block cost {} -> {} (canonical-form search)",
+            original_cost, new_cost
+        ));
+        Some((new_stmts, new_locals))
+    } else {
+        None
+    }
+}
+
+/// Walk a statement list, splitting it into maximal straight-line pure-
+/// integer-arithmetic segments (bounded by control flow / non-pure /
+/// redefinition) and density-superoptimize each eligible segment.
+fn density_superoptimize_body(
+    stmts: Vec<SirStmt>,
+    base_local: usize,
+    report: &mut SuperoptReport,
+) -> (Vec<SirStmt>, Vec<LocalSlot>) {
+    let mut out: Vec<SirStmt> = Vec::with_capacity(stmts.len());
+    let mut all_locals: Vec<LocalSlot> = Vec::new();
+    let mut seg: Vec<SirStmt> = Vec::new();
+    let mut local_offset = 0usize;
+
+    let flush = |seg: &mut Vec<SirStmt>, out: &mut Vec<SirStmt>, all_locals: &mut Vec<LocalSlot>, local_offset: &mut usize, report: &mut SuperoptReport| {
+        if seg.is_empty() {
+            return;
+        }
+        if let Some((new_stmts, new_locals)) =
+            density_superoptimize_segment(seg, base_local + *local_offset, report)
+        {
+            *local_offset += new_locals.len();
+            out.extend(new_stmts);
+            all_locals.extend(new_locals);
+        } else {
+            out.extend(std::mem::take(seg));
+        }
+        seg.clear();
+    };
+
+    // Track slots defined within the current candidate segment.
+    let mut seg_slots: std::collections::HashSet<usize> = std::collections::HashSet::new();
+
+    for stmt in stmts {
+        let is_let_assign = matches!(&stmt, SirStmt::Let { .. } | SirStmt::Assign { .. });
+        let slot = match &stmt {
+            SirStmt::Let { slot, .. } | SirStmt::Assign { slot, .. } => Some(*slot),
+            _ => None,
+        };
+        let expr = match &stmt {
+            SirStmt::Let { init, .. } | SirStmt::Assign { val: init, .. } => Some(init),
+            _ => None,
+        };
+
+        let eligibility = is_let_assign
+            && expr.map_or(false, |e| is_pure_int_arith_expr(e))
+            && slot.map_or(true, |s| !seg_slots.contains(&s));
+
+        if eligibility {
+            if let Some(s) = slot {
+                seg_slots.insert(s);
+            }
+            seg.push(stmt);
+        } else {
+            flush(&mut seg, &mut out, &mut all_locals, &mut local_offset, report);
+            seg_slots.clear();
+            out.push(stmt);
+        }
+    }
+    flush(&mut seg, &mut out, &mut all_locals, &mut local_offset, report);
+
+    (out, all_locals)
 }

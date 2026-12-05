@@ -82,13 +82,13 @@ pub(crate) fn shared_address_slots(f:&SirFunc)->HashSet<usize> {
 }
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-enum Scalar { Sret, Ref,Int,Bool,Float,Str,Void,Array,Slice,Struct,Owned,Dma,Flight,Device,Vector,Fat }
+enum Scalar { Sret, Ref,Int,Bool,Float,Str,Void,Array,Slice,Struct,Owned,Dma,Flight,Device,Irq,Vector,Fat }
 fn scalar_type(t:&Type)->Option<Scalar> {
     match t { Type::AbiWord {..}=>Some(Scalar::Int),Type::Sret(_)=>Some(Scalar::Sret),Type::Ref(_)=>Some(Scalar::Ref),Type::Int(_)|Type::BitInt { .. }=>Some(Scalar::Int),Type::Bool=>Some(Scalar::Bool),
         Type::Float(_)|Type::F32=>Some(Scalar::Float),Type::Str=>Some(Scalar::Str),Type::Void=>Some(Scalar::Void),
         Type::Array(..)=>Some(Scalar::Array),Type::Slice {..}=>Some(Scalar::Slice),Type::Struct(_)=>Some(Scalar::Struct),
         Type::OwnedBuf=>Some(Scalar::Owned),Type::DmaBuf=>Some(Scalar::Dma),Type::DmaInFlight=>Some(Scalar::Flight),
-        Type::DeviceCap(_)=>Some(Scalar::Device),Type::Enum(_)=>Some(Scalar::Int),Type::I64x4|Type::F64x4=>Some(Scalar::Vector) }
+        Type::DeviceCap(_)=>Some(Scalar::Device),Type::IrqCap(_)=>Some(Scalar::Irq),Type::Enum(_)=>Some(Scalar::Int),Type::I64x4|Type::F64x4=>Some(Scalar::Vector) }
 }
 fn compatible(a:Option<Scalar>,b:Option<Scalar>,f:&SirFunc)->Result<(),Diagnostic> {
     // Scalar logical Bool and Int are distinct; physical aggregate words are
@@ -475,7 +475,7 @@ pub fn verify_program_with_limits(p:&CompiledProgram,limits:VerificationLimits)-
 /// Conservative cross-target contract; unsupported expressions and statements
 /// are rejected before either partial backend runs.
 pub fn verify_target(p:&CompiledProgram,target:TargetOs)->Result<(),Diagnostic> {
-    if matches!(target,TargetOs::LinuxX86_64|TargetOs::WindowsX86_64) {
+    if matches!(target,TargetOs::LinuxX86_64|TargetOs::WindowsX86_64|TargetOs::BareMetalX86_64) {
         crate::sir_physical_abi::validate(p)?;
         return verify_x86_intrinsics(p,target,None);
     }
@@ -621,7 +621,7 @@ fn intrinsic_type(func:StdFn,args:&[SirExpr],actual:&[Option<Scalar>],f:&SirFunc
         match expected {
             A::Sret=>actual==S::Sret,A::Ref=>matches!(actual,S::Ref|S::Fat),A::Int=>actual==S::Int,A::Bool=>actual==S::Bool,A::Float=>actual==S::Float,A::Str=>matches!(actual,S::Str|S::Fat),
             A::Array=>actual==S::Array,A::Owned=>actual==S::Owned,A::Slice|A::ByteSlice {..}=>matches!(actual,S::Slice|S::Fat),
-            A::Device=>actual==S::Device,A::Dma=>actual==S::Dma,A::Flight=>actual==S::Flight,A::Any=>true,
+            A::Device=>actual==S::Device,A::Irq=>actual==S::Irq,A::Dma=>actual==S::Dma,A::Flight=>actual==S::Flight,A::Any=>true,
             A::ArrayOrSlice=>matches!(actual,S::Array|S::Slice|S::Fat),A::Word=>matches!(actual,S::Int|S::Bool|S::Float),
             A::FatPtr=>matches!(actual,S::Str|S::Slice|S::Ref|S::Fat),A::Hashable=>matches!(actual,S::Int|S::Str),
             A::Sized=>matches!(actual,S::Str|S::Slice|S::Array|S::Owned|S::Fat),
@@ -641,7 +641,7 @@ fn intrinsic_type(func:StdFn,args:&[SirExpr],actual:&[Option<Scalar>],f:&SirFunc
     if matches!(func,StdFn::AssertEq|StdFn::AssertNe){compatible(actual[0],actual[1],f)?;}
     Ok(match signature.result {
         R::Sret=>Some(S::Sret),R::Ref=>Some(S::Ref),R::Int=>Some(S::Int),R::Bool=>Some(S::Bool),R::Float=>Some(S::Float),R::Str=>Some(S::Str),R::Void=>Some(S::Void),
-        R::Owned=>Some(S::Owned),R::Slice=>Some(S::Slice),R::Device=>Some(S::Device),R::Dma=>Some(S::Dma),R::Flight=>Some(S::Flight),R::Fat=>Some(S::Fat),
+        R::Owned=>Some(S::Owned),R::Slice=>Some(S::Slice),R::Device=>Some(S::Device),R::Irq=>Some(S::Irq),R::Dma=>Some(S::Dma),R::Flight=>Some(S::Flight),R::Fat=>Some(S::Fat),
         R::Argument(i)=>actual.get(i).copied().ok_or_else(||error(f,"intrinsic dependent result argument missing"))?,
     })
 }

@@ -2413,6 +2413,156 @@ fn test_v06_zero_unsafe_driver_showcase_o0_to_o3_native_parity() {
 }
 
 #[test]
+fn test_v11_irq_controller_safety_model_e0511_e0512_and_baremetal_target() {
+    // Happy path: linear IRQ capability + vector mask/ack/pending compiles & runs on Linux.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        irq_controller Gic @ 0x4000_2000..0x4000_2100 { vectors 16 }
+        fn main() -> int {
+            let gic = irq_claim(Gic)
+            irq_enable(gic, 3)
+            irq_disable(gic, 5)
+            let pend = irq_pending(gic)
+            irq_ack(gic)
+            irq_release(gic)
+            return pend + 1
+        }
+        "#,
+        "irq_happy",
+    );
+    // `irq_pending` reads the (zeroed) BSS shadow, so `pend + 1` returns 1.
+    assert_eq!(code, 1, "IRQ controller happy path should exit with `pend + 1` = 1");
+
+    // E0511: overlapping IRQ controller apertures
+    expect_compile_err(
+        r#"
+        irq_controller A @ 0x4000_2000..0x4000_2100 { vectors 4 }
+        irq_controller B @ 0x4000_2080..0x4000_2200 { vectors 4 }
+        fn main() -> int { return 0 }
+        "#,
+        "E0511",
+    );
+
+    // E0511: zero vectors
+    expect_compile_err(
+        r#"
+        irq_controller Bad @ 0x4000_2000..0x4000_2100 { vectors 0 }
+        fn main() -> int { return 0 }
+        "#,
+        "E0511",
+    );
+
+    // E0512: duplicate `irq_claim` while capability is still active
+    expect_compile_err(
+        r#"
+        irq_controller Gic @ 0x4000_2000..0x4000_2100 { vectors 16 }
+        fn main() -> int {
+            let g1 = irq_claim(Gic)
+            let g2 = irq_claim(Gic)
+            irq_release(g1)
+            irq_release(g2)
+            return 0
+        }
+        "#,
+        "E0512",
+    );
+
+    // E0512: out-of-range IRQ vector
+    expect_compile_err(
+        r#"
+        irq_controller Gic @ 0x4000_2000..0x4000_2100 { vectors 4 }
+        fn main() -> int {
+            let g = irq_claim(Gic)
+            irq_enable(g, 9)
+            irq_release(g)
+            return 0
+        }
+        "#,
+        "E0512",
+    );
+
+    // E0512: unknown interrupt controller
+    expect_compile_err(
+        r#"
+        fn main() -> int {
+            let g = irq_claim(Nope)
+            irq_release(g)
+            return 0
+        }
+        "#,
+        "E0512",
+    );
+
+    // E0512: `irq_release` on a non-capability value
+    expect_compile_err(
+        r#"
+        irq_controller Gic @ 0x4000_2000..0x4000_2100 { vectors 16 }
+        fn main() -> int {
+            let g = irq_claim(Gic)
+            irq_release(3)
+            return 0
+        }
+        "#,
+        "E0512",
+    );
+
+    // E0201: use-after-release (linear capability consumed)
+    expect_compile_err(
+        r#"
+        irq_controller Gic @ 0x4000_2000..0x4000_2100 { vectors 16 }
+        fn main() -> int {
+            let g = irq_claim(Gic)
+            irq_release(g)
+            irq_enable(g, 3)
+            return 0
+        }
+        "#,
+        "E0201",
+    );
+
+    // Freestanding bare-metal target: builds a valid ELF64 with a `hlt` exit stub and NO
+    // dynamic interpreter (PT_INTERP), proving it is libc-free.
+    let bm_src = r#"
+        irq_controller Gic @ 0x4000_2000..0x4000_2100 { vectors 16 }
+        fn main() -> int {
+            let gic = irq_claim(Gic)
+            irq_enable(gic, 2)
+            irq_ack(gic)
+            irq_release(gic)
+            return 42
+        }
+        "#;
+    let art = golda::compile_source_with_options(
+        bm_src,
+        TargetOs::BareMetalX86_64,
+        CpuFeatures::baseline(),
+        golda::ast::OptTier::O3,
+        None,
+    )
+    .expect("bare-metal IRQ program should compile");
+    let bytes = &art.bytes;
+    assert_eq!(&bytes[0..4], b"\x7fELF", "bare-metal output must be an ELF64");
+    // `sti; hlt; jmp -2` freestanding exit stub is present.
+    assert!(
+        bytes.windows(4).any(|w| w == &[0xFB, 0xF4, 0xEB, 0xFE]),
+        "bare-metal binary must contain the `sti; hlt; jmp` exit stub"
+    );
+    // No PT_INTERP program header (freestanding: no libc/dynamic loader).
+    let phoff = u64::from_le_bytes(bytes[0x20..0x28].try_into().unwrap()) as usize;
+    let phentsize = u16::from_le_bytes(bytes[0x36..0x38].try_into().unwrap()) as usize;
+    let phnum = u16::from_le_bytes(bytes[0x44..0x46].try_into().unwrap()) as usize;
+    let mut has_interp = false;
+    for i in 0..phnum {
+        let off = phoff + i * phentsize;
+        let p_type = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        if p_type == 3 { // PT_INTERP
+            has_interp = true;
+        }
+    }
+    assert!(!has_interp, "bare-metal ELF must not have a PT_INTERP (libc) segment");
+}
+
+#[test]
 fn test_v07_futamura_1st_2nd_3rd_projections_and_comptime_params_o0_to_o3_parity() {
     let src = r#"
         fn interp_vm(code: &[int], x: int, y: int) -> int {
@@ -3028,6 +3178,149 @@ fn test_v08_monomorphized_generics_const_generics_and_hm_inference() {
         "#,
         "E0604",
     );
+}
+
+#[test]
+fn test_polymorphic_comptime_functions() {
+    let src = r#"
+        comptime fn id[T](x: T) -> T {
+            return x
+        }
+
+        comptime fn comptime_max[T](a: T, b: T) -> T {
+            if a > b { return a }
+            return b
+        }
+
+        comptime fn pick_first[T](a: T, b: T) -> T {
+            return id(a)
+        }
+
+        // Polymorphic comptime function with a trait bound.
+        comptime fn cmax[T: Ord](a: T, b: T) -> T {
+            if a > b { return a }
+            return b
+        }
+
+        comptime fn repeat_const[const N: int](v: int) -> int {
+            let mut acc = 0
+            let mut i = 0
+            while i < N {
+                acc = acc + v
+                i = i + 1
+            }
+            return acc
+        }
+
+        fn main() -> int {
+            // Type-inferred comptime calls: each type instantiation is a
+            // separate monomorphization, folded to a constant at compile time.
+            let a = id(42)
+            let b = id("hello")
+            let c = comptime_max(10, 30)
+            let d = comptime_max(7.5, 2.5)
+            let e = pick_first(100, 200)
+            let e2 = cmax(3, 8)
+            let e3 = cmax(2.5, 1.5)
+
+            // Explicit turbofish instantiation.
+            let f = id::[bool](true)
+            let g = comptime_max::[int](9, 4)
+
+            // Const-generic comptime call.
+            let h = repeat_const::[7](3)
+
+            assert_eq(a, 42)
+            assert_eq(b, "hello")
+            assert_eq(c, 30)
+            assert_eq(d, 7.5)
+            assert_eq(e, 100)
+            assert_eq(e2, 8)
+            assert_eq(e3, 2.5)
+            assert_eq(f, true)
+            assert_eq(g, 9)
+            assert_eq(h, 21)
+            return 0
+        }
+    "#;
+
+    // Compile + execute at every optimization tier.
+    for tier in [
+        golda::ast::OptTier::O0,
+        golda::ast::OptTier::O1,
+        golda::ast::OptTier::O2,
+        golda::ast::OptTier::O3,
+    ] {
+        let art = golda::compile_source_with_options(
+            src,
+            TargetOs::LinuxX86_64,
+            CpuFeatures::native(),
+            tier,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("poly comptime tier {tier:?} failed: {}", e.title));
+        assert!(!art.bytes.is_empty());
+        let bin_path = format!("/tmp/golda_polyct_{}_{}", std::process::id(), tier_rank(tier));
+        std::fs::write(&bin_path, &art.bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&bin_path).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&bin_path, p).unwrap();
+        }
+        let out = exec_bin_retry_etxtbsy(&bin_path);
+        let _ = std::fs::remove_file(&bin_path);
+        assert_eq!(out.status.code(), Some(0), "poly comptime tier {tier:?} must exit 0");
+    }
+
+    // A polymorphic comptime fn used in a runtime context still monomorphizes
+    // and evaluates correctly (pure functions are not restricted to comptime).
+    let src2 = r#"
+        comptime fn double[T](x: T) -> T {
+            return x + x - x + x
+        }
+        fn main() -> int {
+            let mut acc = 0
+            let mut i = 0
+            while i < 4 {
+                acc = acc + double(i)
+                i = i + 1
+            }
+            // double(i) = i + i - i + i = 2*i, so acc = 0 + 2 + 4 + 6 = 12.
+            assert_eq(acc, 12)
+            return 0
+        }
+    "#;
+    let art = golda::compile_source_with_options(
+        src2,
+        TargetOs::LinuxX86_64,
+        CpuFeatures::native(),
+        golda::ast::OptTier::O3,
+        None,
+    )
+    .expect("poly comptime runtime compile");
+    let bin_path = format!("/tmp/golda_polyct_rt_{}", std::process::id());
+    std::fs::write(&bin_path, &art.bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut p = std::fs::metadata(&bin_path).unwrap().permissions();
+        p.set_mode(0o755);
+        std::fs::set_permissions(&bin_path, p).unwrap();
+    }
+    let out = exec_bin_retry_etxtbsy(&bin_path);
+    let _ = std::fs::remove_file(&bin_path);
+    assert_eq!(out.status.code(), Some(0));
+}
+
+fn tier_rank(tier: golda::ast::OptTier) -> u8 {
+    match tier {
+        golda::ast::OptTier::O0 => 0,
+        golda::ast::OptTier::O1 => 1,
+        golda::ast::OptTier::O2 => 2,
+        golda::ast::OptTier::O3 => 3,
+    }
 }
 
 #[test]
@@ -4293,7 +4586,7 @@ fn main() -> int {
         let scalar_src = "pure fn signed_hi(a: int, b: int) -> int { return @mul_hi64(a,b) }\npure fn unsigned_hi(a: int,b: int) -> int { return @umul_hi64(a,b) }\nfn main() -> int { return signed_hi(-1,2) }";
         let art = golda::compile_source_with_options(scalar_src,target,CpuFeatures::baseline(),OptTier::O0,None).unwrap();
         let (signed,unsigned) = match target {
-            TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64 => (vec![0x49,0xf7,0xea],vec![0x49,0xf7,0xe2]),
+            TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64 | TargetOs::BareMetalX86_64 => (vec![0x49,0xf7,0xea],vec![0x49,0xf7,0xe2]),
             TargetOs::LinuxAarch64 => (0x9b407c20u32.to_le_bytes().to_vec(),0x9bc07c20u32.to_le_bytes().to_vec()),
             TargetOs::LinuxRiscv64 => (0x02b51533u32.to_le_bytes().to_vec(),0x02b53533u32.to_le_bytes().to_vec()),
         };
@@ -4317,4 +4610,68 @@ fn main() -> int { return 0 }
     let mut names = std::collections::HashSet::new();
     for (n,_) in golda::std_catalog::ALL_COMPTIME_INTRINSICS { assert!(names.insert(n)); }
     assert_eq!(names.len(),180);
+}
+
+#[test]
+fn test_density_superoptimizer_canonical_forms_and_sharing() {
+    // Density superoptimization: exhaustive canonical-form search over
+    // loop-free straight-line pure-integer-arithmetic blocks. It must
+    // rewrite `x*2` to the cheaper canonical form `x<<1`.
+    let src = r#"
+        fn main() -> int {
+            let x = black_box(7)
+            let a = x * 2
+            let b = x * 2
+            let c = x * 2
+            println(a + b + c)
+            return 0
+        }
+    "#;
+    let artifact = compile_source(src, TargetOs::LinuxX86_64).expect("density source compiles");
+    // The density pass should fire on the straight-line arithmetic block.
+    assert!(
+        artifact.program.report.density_superoptimized_blocks >= 1,
+        "expected at least one density-superoptimized block, report: {:?}",
+        artifact.program.report
+    );
+    assert!(artifact.program.report.density_instructions_saved >= 1);
+
+    let (code, out) = compile_and_run_linux(src, "density_exec");
+    assert_eq!(code, 0);
+    // x=7: a=b=c=14 -> 14+14+14 = 42
+    assert_eq!(out, "42\n");
+}
+
+#[test]
+fn test_density_superoptimizer_sharing_equivalent_forms() {
+    // `(x+y)` and `(y+x)` are structurally different but equivalent;
+    // syntactic CSE misses them, the density canonicalizer shares the
+    // computation across both outputs.
+    let src = r#"
+        fn main() -> int {
+            let x = black_box(7)
+            let y = black_box(3)
+            let a = (x + y) * (x - y)
+            let b = (y + x) * (x - y)
+            let c = (x + y) * (y - x)
+            let d = (y + x) * (y - x)
+            if a > 0 {
+                println(b)
+            } else {
+                println(c + d)
+            }
+            return 0
+        }
+    "#;
+    let artifact = compile_source(src, TargetOs::LinuxX86_64).expect("density sharing source compiles");
+    assert!(
+        artifact.program.report.density_superoptimized_blocks >= 1,
+        "expected density sharing to fire, report: {:?}",
+        artifact.program.report
+    );
+
+    let (code, out) = compile_and_run_linux(src, "density_share_exec");
+    assert_eq!(code, 0);
+    // x=7, y=3: a=40>0 -> print b=40
+    assert_eq!(out, "40\n");
 }

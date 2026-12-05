@@ -620,13 +620,39 @@ impl MixEnv {
     }
 }
 
-fn intern_str(pool: &mut Vec<String>, s: &str) -> usize {
-    if let Some(pos) = pool.iter().position(|x| x == s) {
-        pos
-    } else {
-        let id = pool.len();
-        pool.push(s.to_string());
+/// Hash-consing interning table for string constants: O(1) lookup instead of
+/// the O(n) linear scan previously used. Produces global `prog_strings` IDs
+/// directly (offset by the pool size at construction), so no post-hoc remapping
+/// is needed when the interned strings are flushed into the global pool.
+struct StrInterner {
+    offset: usize,
+    pool: Vec<String>,
+    index: std::collections::HashMap<String, usize>,
+}
+
+impl StrInterner {
+    fn new(offset: usize) -> Self {
+        StrInterner {
+            offset,
+            pool: Vec::new(),
+            index: std::collections::HashMap::new(),
+        }
+    }
+
+    fn intern(&mut self, s: &str) -> usize {
+        if let Some(&id) = self.index.get(s) {
+            return id;
+        }
+        let id = self.offset + self.pool.len();
+        self.pool.push(s.to_string());
+        self.index.insert(s.to_string(), id);
         id
+    }
+
+    /// Append interned strings to the global pool. IDs are already global
+    /// (computed as `offset + local_index`), so no remapping is required.
+    fn flush(&mut self, prog_strings: &mut Vec<String>) {
+        prog_strings.extend(self.pool.drain(..));
     }
 }
 
@@ -638,6 +664,7 @@ fn specialize_with_bta(
     prog_strings: &mut Vec<String>,
     report: &mut SuperoptReport,
 ) -> SirFunc {
+    let mut interner = StrInterner::new(prog_strings.len());
     let mut env = MixEnv::default();
     let mut locals = interp.locals.clone();
     let mut new_params = Vec::new();
@@ -657,7 +684,7 @@ fn specialize_with_bta(
                         env.bools.insert(*pslot, *b);
                     }
                     StaticVal::Str(s) => {
-                        let sid = intern_str(prog_strings, s);
+                        let sid = interner.intern(s);
                         env.strs.insert(*pslot, sid);
                     }
                     StaticVal::IntArray(arr) => {
@@ -694,7 +721,7 @@ fn specialize_with_bta(
                     init: SirExpr::Bool(b),
                 }),
                 StaticVal::Str(s) => {
-                    let sid = intern_str(prog_strings, &s);
+                    let sid = interner.intern(&s);
                     prologue_inits.push(SirStmt::Let {
                         slot: pslot,
                         init: SirExpr::StrId(sid),
@@ -741,6 +768,11 @@ fn specialize_with_bta(
 
     // Prune dead `Let`/`Assign` to slots that were fully folded away (never read dynamically!)
     prune_unused_static_slots(&mut body, &new_params, &mut locals);
+
+    // Flush interned string constants into the global pool. IDs were computed
+    // as `offset + local_index` at intern time, so they already resolve
+    // correctly against the extended pool — no remapping needed.
+    interner.flush(prog_strings);
 
     SirFunc {
         name: target_name,
@@ -1110,9 +1142,15 @@ fn try_build_direct_futamura_cfg(
         .collect();
     let mut primary_states = Vec::new();
     let mut all_state_slots = Vec::new();
+    let slot_roles = classify_state_slot_roles(
+        cond,
+        body,
+        &candidate_states,
+        &static_data_slots,
+        &static_env_slots,
+    );
     for &cs in &candidate_states {
-        let (is_primary, is_stack) =
-            classify_state_slot_role(cs, cond, body, &static_data_slots, &static_env_slots);
+        let (is_primary, is_stack) = slot_roles.get(&cs).copied().unwrap_or((false, false));
         if is_primary {
             primary_states.push(cs);
             all_state_slots.push(cs);
@@ -1159,62 +1197,68 @@ fn try_build_direct_futamura_cfg(
     Some(res)
 }
 
-fn classify_state_slot_role(
-    slot: usize,
+/// Classifies every candidate state slot's role (primary / stack) in a SINGLE
+/// walk of `cond` + `body`, instead of one full walk per slot. The per-slot
+/// version ran `expr_mentions_slot` for every expr node for every candidate
+/// slot; this version collects the mentioned-slot set once per classification
+/// event and updates all candidate slots at once. Semantics are identical to
+/// the previous per-slot `classify_state_slot_role`.
+fn classify_state_slot_roles(
     cond: &SirExpr,
     body: &[SirStmt],
+    candidate_states: &HashSet<usize>,
     static_data_slots: &HashSet<usize>,
     static_env_slots: &HashSet<usize>,
-) -> (bool, bool) {
-    let mut is_primary = false;
-    let mut is_stack = false;
+) -> HashMap<usize, (bool, bool)> {
+    type Role = (bool, bool);
+    let mut roles: HashMap<usize, Role> = HashMap::new();
+    let mut mentioned: HashSet<usize> = HashSet::new();
 
-    fn check_expr(
+    fn mark(
+        roles: &mut HashMap<usize, Role>,
+        candidate_states: &HashSet<usize>,
+        mentioned: &HashSet<usize>,
+        primary: bool,
+        stack: bool,
+    ) {
+        for &s in mentioned {
+            if candidate_states.contains(&s) {
+                let e = roles.entry(s).or_insert((false, false));
+                e.0 |= primary;
+                e.1 |= stack;
+            }
+        }
+    }
+
+    fn walk_expr(
         e: &SirExpr,
         in_guard: bool,
-        slot: usize,
+        roles: &mut HashMap<usize, Role>,
+        candidate_states: &HashSet<usize>,
         static_data_slots: &HashSet<usize>,
         static_env_slots: &HashSet<usize>,
-        is_primary: &mut bool,
-        is_stack: &mut bool,
+        mentioned: &mut HashSet<usize>,
     ) {
         match e {
             SirExpr::Index { base_slot, idx, .. } | SirExpr::SafeGetOr { base_slot, idx, .. } => {
-                if expr_mentions_slot(idx, slot) {
-                    if static_data_slots.contains(base_slot) {
-                        *is_primary = true;
-                    } else {
-                        *is_stack = true;
-                    }
-                }
-                check_expr(
-                    idx,
-                    false,
-                    slot,
-                    static_data_slots,
-                    static_env_slots,
-                    is_primary,
-                    is_stack,
-                );
+                mentioned.clear();
+                collect_read_slots_expr(idx, mentioned);
+                let primary = static_data_slots.contains(base_slot);
+                mark(roles, candidate_states, mentioned, primary, !primary);
+                walk_expr(idx, false, roles, candidate_states, static_data_slots, static_env_slots, mentioned);
             }
             SirExpr::StdCall { func, args } => {
                 if matches!(func, StdFn::SliceGet { .. } | StdFn::StrByteAt) && args.len() >= 2 {
                     if let SirExpr::Var(b) = &args[0] {
-                        if static_data_slots.contains(b) && expr_mentions_slot(&args[1], slot) {
-                            *is_primary = true;
+                        if static_data_slots.contains(b) {
+                            mentioned.clear();
+                            collect_read_slots_expr(&args[1], mentioned);
+                            mark(roles, candidate_states, mentioned, true, false);
                         }
                     }
                 }
                 for a in args {
-                    check_expr(
-                        a,
-                        false,
-                        slot,
-                        static_data_slots,
-                        static_env_slots,
-                        is_primary,
-                        is_stack,
-                    );
+                    walk_expr(a, false, roles, candidate_states, static_data_slots, static_env_slots, mentioned);
                 }
             }
             SirExpr::Binary {
@@ -1224,282 +1268,88 @@ fn classify_state_slot_role(
                 ..
             } => {
                 if in_guard
-                    && (expr_mentions_slot(lhs, slot) || expr_mentions_slot(rhs, slot))
                     && expr_only_uses_slots(lhs, static_env_slots)
                     && expr_only_uses_slots(rhs, static_env_slots)
                 {
-                    *is_primary = true;
+                    mentioned.clear();
+                    collect_read_slots_expr(lhs, mentioned);
+                    collect_read_slots_expr(rhs, mentioned);
+                    mark(roles, candidate_states, mentioned, true, false);
                 }
-                check_expr(
-                    lhs,
-                    in_guard,
-                    slot,
-                    static_data_slots,
-                    static_env_slots,
-                    is_primary,
-                    is_stack,
-                );
-                check_expr(
-                    rhs,
-                    in_guard,
-                    slot,
-                    static_data_slots,
-                    static_env_slots,
-                    is_primary,
-                    is_stack,
-                );
+                walk_expr(lhs, in_guard, roles, candidate_states, static_data_slots, static_env_slots, mentioned);
+                walk_expr(rhs, in_guard, roles, candidate_states, static_data_slots, static_env_slots, mentioned);
             }
             SirExpr::Binary { lhs, rhs, .. } => {
-                check_expr(
-                    lhs,
-                    in_guard,
-                    slot,
-                    static_data_slots,
-                    static_env_slots,
-                    is_primary,
-                    is_stack,
-                );
-                check_expr(
-                    rhs,
-                    in_guard,
-                    slot,
-                    static_data_slots,
-                    static_env_slots,
-                    is_primary,
-                    is_stack,
-                );
+                walk_expr(lhs, in_guard, roles, candidate_states, static_data_slots, static_env_slots, mentioned);
+                walk_expr(rhs, in_guard, roles, candidate_states, static_data_slots, static_env_slots, mentioned);
             }
-            SirExpr::Unary { expr, .. } => check_expr(
-                expr,
-                in_guard,
-                slot,
-                static_data_slots,
-                static_env_slots,
-                is_primary,
-                is_stack,
-            ),
-            SirExpr::Select {
-                cond,
-                then_val,
-                else_val,
-            } => {
-                check_expr(
-                    cond,
-                    true,
-                    slot,
-                    static_data_slots,
-                    static_env_slots,
-                    is_primary,
-                    is_stack,
-                );
-                check_expr(
-                    then_val,
-                    in_guard,
-                    slot,
-                    static_data_slots,
-                    static_env_slots,
-                    is_primary,
-                    is_stack,
-                );
-                check_expr(
-                    else_val,
-                    in_guard,
-                    slot,
-                    static_data_slots,
-                    static_env_slots,
-                    is_primary,
-                    is_stack,
-                );
+            SirExpr::Unary { expr, .. } => walk_expr(expr, in_guard, roles, candidate_states, static_data_slots, static_env_slots, mentioned),
+            SirExpr::Select { cond, then_val, else_val } => {
+                walk_expr(cond, true, roles, candidate_states, static_data_slots, static_env_slots, mentioned);
+                walk_expr(then_val, in_guard, roles, candidate_states, static_data_slots, static_env_slots, mentioned);
+                walk_expr(else_val, in_guard, roles, candidate_states, static_data_slots, static_env_slots, mentioned);
             }
             _ => {}
         }
     }
 
-    fn check_stmts(
+    fn walk_stmts(
         stmts: &[SirStmt],
-        slot: usize,
+        roles: &mut HashMap<usize, Role>,
+        candidate_states: &HashSet<usize>,
         static_data_slots: &HashSet<usize>,
         static_env_slots: &HashSet<usize>,
-        is_primary: &mut bool,
-        is_stack: &mut bool,
+        mentioned: &mut HashSet<usize>,
     ) {
         for st in stmts {
             match st {
                 SirStmt::Let { init: e, .. }
                 | SirStmt::Assign { val: e, .. }
                 | SirStmt::Expr(e)
-                | SirStmt::Return(Some(e)) => check_expr(
-                    e,
-                    false,
-                    slot,
-                    static_data_slots,
-                    static_env_slots,
-                    is_primary,
-                    is_stack,
-                ),
+                | SirStmt::Return(Some(e)) => {
+                    walk_expr(e, false, roles, candidate_states, static_data_slots, static_env_slots, mentioned)
+                }
                 SirStmt::IndexAssign { idx, val, .. } => {
-                    if expr_mentions_slot(idx, slot) {
-                        *is_stack = true;
-                    }
-                    check_expr(
-                        idx,
-                        false,
-                        slot,
-                        static_data_slots,
-                        static_env_slots,
-                        is_primary,
-                        is_stack,
-                    );
-                    check_expr(
-                        val,
-                        false,
-                        slot,
-                        static_data_slots,
-                        static_env_slots,
-                        is_primary,
-                        is_stack,
-                    );
+                    mentioned.clear();
+                    collect_read_slots_expr(idx, mentioned);
+                    mark(roles, candidate_states, mentioned, false, true);
+                    walk_expr(idx, false, roles, candidate_states, static_data_slots, static_env_slots, mentioned);
+                    walk_expr(val, false, roles, candidate_states, static_data_slots, static_env_slots, mentioned);
                 }
-                SirStmt::If {
-                    cond,
-                    then_body,
-                    else_body,
-                } => {
-                    check_expr(
-                        cond,
-                        true,
-                        slot,
-                        static_data_slots,
-                        static_env_slots,
-                        is_primary,
-                        is_stack,
-                    );
-                    check_stmts(
-                        then_body,
-                        slot,
-                        static_data_slots,
-                        static_env_slots,
-                        is_primary,
-                        is_stack,
-                    );
-                    check_stmts(
-                        else_body,
-                        slot,
-                        static_data_slots,
-                        static_env_slots,
-                        is_primary,
-                        is_stack,
-                    );
+                SirStmt::If { cond, then_body, else_body } => {
+                    walk_expr(cond, true, roles, candidate_states, static_data_slots, static_env_slots, mentioned);
+                    walk_stmts(then_body, roles, candidate_states, static_data_slots, static_env_slots, mentioned);
+                    walk_stmts(else_body, roles, candidate_states, static_data_slots, static_env_slots, mentioned);
                 }
-                SirStmt::Switch {
-                    scrut,
-                    cases,
-                    default_body,
-                } => {
-                    if expr_mentions_slot(scrut, slot) && expr_only_uses_slots(scrut, static_env_slots)
-                    {
-                        *is_primary = true;
+                SirStmt::Switch { scrut, cases, default_body } => {
+                    if expr_only_uses_slots(scrut, static_env_slots) {
+                        mentioned.clear();
+                        collect_read_slots_expr(scrut, mentioned);
+                        mark(roles, candidate_states, mentioned, true, false);
                     }
-                    check_expr(
-                        scrut,
-                        true,
-                        slot,
-                        static_data_slots,
-                        static_env_slots,
-                        is_primary,
-                        is_stack,
-                    );
+                    walk_expr(scrut, true, roles, candidate_states, static_data_slots, static_env_slots, mentioned);
                     for (_, cb) in cases {
-                        check_stmts(
-                            cb,
-                            slot,
-                            static_data_slots,
-                            static_env_slots,
-                            is_primary,
-                            is_stack,
-                        );
+                        walk_stmts(cb, roles, candidate_states, static_data_slots, static_env_slots, mentioned);
                     }
-                    check_stmts(
-                        default_body,
-                        slot,
-                        static_data_slots,
-                        static_env_slots,
-                        is_primary,
-                        is_stack,
-                    );
+                    walk_stmts(default_body, roles, candidate_states, static_data_slots, static_env_slots, mentioned);
                 }
                 SirStmt::While { cond, body } => {
-                    check_expr(
-                        cond,
-                        true,
-                        slot,
-                        static_data_slots,
-                        static_env_slots,
-                        is_primary,
-                        is_stack,
-                    );
-                    check_stmts(
-                        body,
-                        slot,
-                        static_data_slots,
-                        static_env_slots,
-                        is_primary,
-                        is_stack,
-                    );
+                    walk_expr(cond, true, roles, candidate_states, static_data_slots, static_env_slots, mentioned);
+                    walk_stmts(body, roles, candidate_states, static_data_slots, static_env_slots, mentioned);
                 }
-                SirStmt::ForRange {
-                    start, end, body, ..
-                } => {
-                    check_expr(
-                        start,
-                        false,
-                        slot,
-                        static_data_slots,
-                        static_env_slots,
-                        is_primary,
-                        is_stack,
-                    );
-                    check_expr(
-                        end,
-                        false,
-                        slot,
-                        static_data_slots,
-                        static_env_slots,
-                        is_primary,
-                        is_stack,
-                    );
-                    check_stmts(
-                        body,
-                        slot,
-                        static_data_slots,
-                        static_env_slots,
-                        is_primary,
-                        is_stack,
-                    );
+                SirStmt::ForRange { start, end, body, .. } => {
+                    walk_expr(start, false, roles, candidate_states, static_data_slots, static_env_slots, mentioned);
+                    walk_expr(end, false, roles, candidate_states, static_data_slots, static_env_slots, mentioned);
+                    walk_stmts(body, roles, candidate_states, static_data_slots, static_env_slots, mentioned);
                 }
                 _ => {}
             }
         }
     }
 
-    check_expr(
-        cond,
-        true,
-        slot,
-        static_data_slots,
-        static_env_slots,
-        &mut is_primary,
-        &mut is_stack,
-    );
-    check_stmts(
-        body,
-        slot,
-        static_data_slots,
-        static_env_slots,
-        &mut is_primary,
-        &mut is_stack,
-    );
-    (is_primary, is_stack)
+    walk_expr(cond, true, &mut roles, candidate_states, static_data_slots, static_env_slots, &mut mentioned);
+    walk_stmts(body, &mut roles, candidate_states, static_data_slots, static_env_slots, &mut mentioned);
+    roles
 }
 
 fn run_polyvariant_cfg_bfs(
@@ -1567,7 +1417,7 @@ fn run_polyvariant_cfg_bfs(
                 };
             }
             SirExpr::Bool(true) => {
-                let tree = trace_body_symbolic(body, &step_env, state_slots, prog_strings, report)?;
+                let tree = trace_body_symbolic(body, step_env, state_slots, prog_strings, report)?;
                 materialize_trace_tree(
                     tree,
                     entry_bb,
@@ -1608,7 +1458,7 @@ fn run_polyvariant_cfg_bfs(
                         else_bb: exit_bb,
                     },
                 };
-                let tree = trace_body_symbolic(body, &step_env, state_slots, prog_strings, report)?;
+                let tree = trace_body_symbolic(body, step_env, state_slots, prog_strings, report)?;
                 materialize_trace_tree(
                     tree,
                     body_bb,
@@ -1693,12 +1543,12 @@ fn run_polyvariant_cfg_bfs(
 
 fn trace_body_symbolic(
     stmts: &[SirStmt],
-    env: &MixEnv,
+    env: MixEnv,
     state_slots: &[usize],
     prog_strings: &mut Vec<String>,
     report: &mut SuperoptReport,
 ) -> Option<TraceTree> {
-    trace_slice(stmts, 0, env.clone(), state_slots, prog_strings, report)
+    trace_slice(stmts, 0, env, state_slots, prog_strings, report)
 }
 
 fn trace_slice(
@@ -2486,6 +2336,31 @@ fn peval_expr(e: &SirExpr, env: &MixEnv, prog_strings: &mut Vec<String>) -> SirE
             lhs_iv,
             rhs_iv,
         } => {
+            // Fast path: when one operand is a literal that makes the whole
+            // expression collapse to the other operand (or a constant), peval
+            // only the needed side. This avoids recursing into the literal and
+            // a Box allocation for the collapsed `Binary` node. Mirrors the
+            // algebraic-simplification match below, but applied to the raw
+            // (un-peval'd) operands before any recursion.
+            match (op, lhs.as_ref(), rhs.as_ref()) {
+                (BinOp::And, SirExpr::Bool(true), _) => return peval_expr(rhs, env, prog_strings),
+                (BinOp::And, _, SirExpr::Bool(true)) => return peval_expr(lhs, env, prog_strings),
+                (BinOp::And, SirExpr::Bool(false), _) => return SirExpr::Bool(false),
+                (BinOp::Or, SirExpr::Bool(false), _) => return peval_expr(rhs, env, prog_strings),
+                (BinOp::Or, _, SirExpr::Bool(false)) => return peval_expr(lhs, env, prog_strings),
+                (BinOp::Or, SirExpr::Bool(true), _) => return SirExpr::Bool(true),
+                (BinOp::Add | BinOp::Sub | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr, _, SirExpr::Int(0)) => {
+                    return peval_expr(lhs, env, prog_strings)
+                }
+                (BinOp::Add | BinOp::BitOr | BinOp::BitXor, SirExpr::Int(0), _) => {
+                    return peval_expr(rhs, env, prog_strings)
+                }
+                (BinOp::Mul, _, SirExpr::Int(1)) => return peval_expr(lhs, env, prog_strings),
+                (BinOp::Mul, SirExpr::Int(1), _) => return peval_expr(rhs, env, prog_strings),
+                (BinOp::Mul | BinOp::BitAnd, _, SirExpr::Int(0))
+                | (BinOp::Mul | BinOp::BitAnd, SirExpr::Int(0), _) => return SirExpr::Int(0),
+                _ => {}
+            }
             let l = peval_expr(lhs, env, prog_strings);
             let r = peval_expr(rhs, env, prog_strings);
             if let (SirExpr::Int(a), SirExpr::Int(b)) = (&l, &r) {
@@ -3338,20 +3213,176 @@ fn prune_stmts_rec(stmts: &mut Vec<SirStmt>, reads: &HashSet<usize>) {
 }
 
 fn expr_mentions_slot(e: &SirExpr, target: usize) -> bool {
-    let mut r = HashSet::new();
-    collect_read_slots_expr(e, &mut r);
-    r.contains(&target)
+    expr_mentions_slot_direct(e, target)
+}
+
+/// Direct single-slot containment check: mirrors `collect_read_slots_expr` but
+/// tests `== target` while recursing, avoiding a per-call `HashSet` allocation
+/// in the hot `classify_state_slot_role` walk (one check per expr node per
+/// candidate state slot).
+fn expr_mentions_slot_direct(e: &SirExpr, target: usize) -> bool {
+    match e {
+        SirExpr::Var(s) => *s == target,
+        SirExpr::Index { base_slot, idx, .. } => {
+            *base_slot == target || expr_mentions_slot_direct(idx, target)
+        }
+        SirExpr::SafeGetOr {
+            base_slot,
+            idx,
+            fallback,
+            ..
+        } => {
+            *base_slot == target
+                || expr_mentions_slot_direct(idx, target)
+                || expr_mentions_slot_direct(fallback, target)
+        }
+        SirExpr::FieldLoad { base_slot, .. } => *base_slot == target,
+        SirExpr::Unary { expr, .. }
+        | SirExpr::Popcnt(expr)
+        | SirExpr::Tzcnt(expr)
+        | SirExpr::Lzcnt(expr)
+        | SirExpr::Bswap(expr)
+        | SirExpr::Abs(expr)
+        | SirExpr::Blsr(expr)
+        | SirExpr::Blsi(expr)
+        | SirExpr::ArrayRepeat { val: expr, .. } => expr_mentions_slot_direct(expr, target),
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs)
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs) => {
+            expr_mentions_slot_direct(lhs, target) || expr_mentions_slot_direct(rhs, target)
+        }
+        SirExpr::Clamp(a, b, c)
+        | SirExpr::Fma { a, b, c }
+        | SirExpr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        } => {
+            expr_mentions_slot_direct(a, target)
+                || expr_mentions_slot_direct(b, target)
+                || expr_mentions_slot_direct(c, target)
+        }
+        SirExpr::Lea { base, index, .. } => {
+            base.as_deref().is_some_and(|b| expr_mentions_slot_direct(b, target))
+                || expr_mentions_slot_direct(index, target)
+        }
+        SirExpr::ArrayLit { elems, .. }
+        | SirExpr::StructLit { fields: elems, .. }
+        | SirExpr::StdCall { args: elems, .. }
+        | SirExpr::Call { args: elems, .. } => elems.iter().any(|a| expr_mentions_slot_direct(a, target)),
+        SirExpr::ParReduce {
+            start,
+            end,
+            init,
+            body_expr,
+            ..
+        } => {
+            expr_mentions_slot_direct(start, target)
+                || expr_mentions_slot_direct(end, target)
+                || expr_mentions_slot_direct(init, target)
+                || expr_mentions_slot_direct(body_expr, target)
+        }
+        _ => false,
+    }
 }
 
 fn stmt_mentions_slot(st: &SirStmt, target: usize) -> bool {
-    let mut r = HashSet::new();
-    collect_read_slots_stmts(std::slice::from_ref(st), &mut r);
-    if r.contains(&target) {
-        return true;
+    stmt_mentions_slot_direct(st, target)
+}
+
+/// Direct single-slot read/write containment check: mirrors
+/// `collect_read_slots_stmts` + `collect_mutated_slots_in_stmt` but tests
+/// `== target` while recursing, avoiding two per-call `HashSet` allocations in
+/// the `build_arm_cfg_block` prefix scan.
+fn stmt_mentions_slot_direct(st: &SirStmt, target: usize) -> bool {
+    match st {
+        SirStmt::Let { slot, init, .. } => {
+            *slot == target || expr_mentions_slot_direct(init, target)
+        }
+        SirStmt::Assign { slot, val, .. } => {
+            *slot == target || expr_mentions_slot_direct(val, target)
+        }
+        SirStmt::IndexAssign {
+            base_slot,
+            idx,
+            val,
+        } => {
+            *base_slot == target
+                || expr_mentions_slot_direct(idx, target)
+                || expr_mentions_slot_direct(val, target)
+        }
+        SirStmt::FieldAssign {
+            base_slot, val, ..
+        } => {
+            *base_slot == target || expr_mentions_slot_direct(val, target)
+        }
+        SirStmt::Expr(e) => expr_mentions_slot_direct(e, target),
+        SirStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            expr_mentions_slot_direct(cond, target)
+                || stmts_mention_slot_direct(then_body, target)
+                || stmts_mention_slot_direct(else_body, target)
+        }
+        SirStmt::While { cond, body } => {
+            expr_mentions_slot_direct(cond, target)
+                || stmts_mention_slot_direct(body, target)
+        }
+        SirStmt::ForRange {
+            iter_slot,
+            start,
+            end,
+            body,
+            ..
+        } => {
+            *iter_slot == target
+                || expr_mentions_slot_direct(start, target)
+                || expr_mentions_slot_direct(end, target)
+                || stmts_mention_slot_direct(body, target)
+        }
+        SirStmt::Switch {
+            scrut,
+            cases,
+            default_body,
+        } => {
+            expr_mentions_slot_direct(scrut, target)
+                || cases.iter().any(|(_, cb)| stmts_mention_slot_direct(cb, target))
+                || stmts_mention_slot_direct(default_body, target)
+        }
+        SirStmt::SimdVecLoop {
+            dst_slot,
+            src_a,
+            src_b,
+            ..
+        } => {
+            *dst_slot == target
+                || *src_a == target
+                || src_b.is_some_and(|sb| sb == target)
+        }
+        SirStmt::Prefetch { base_slot, idx } => {
+            *base_slot == target || expr_mentions_slot_direct(idx, target)
+        }
+        SirStmt::TailCallSelf { args } => args.iter().any(|a| expr_mentions_slot_direct(a, target)),
+        SirStmt::CfgGraph { blocks, .. } => blocks.iter().any(|b| {
+            stmts_mention_slot_direct(&b.stmts, target)
+                || match &b.term {
+                    SirCfgTerm::Branch { cond, .. } => expr_mentions_slot_direct(cond, target),
+                    SirCfgTerm::Return(Some(e)) => expr_mentions_slot_direct(e, target),
+                    _ => false,
+                }
+        }),
+        _ => false,
     }
-    let mut m = HashSet::new();
-    collect_mutated_slots_in_stmt(st, &mut m);
-    m.contains(&target)
+}
+
+fn stmts_mention_slot_direct(stmts: &[SirStmt], target: usize) -> bool {
+    stmts.iter().any(|st| stmt_mentions_slot_direct(st, target))
 }
 
 pub fn stmts_contain_while(stmts: &[SirStmt]) -> bool {

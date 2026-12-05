@@ -81,6 +81,7 @@ pub fn mangle_type(ty: &Type) -> String {
         Type::DmaBuf => "DmaBuf".to_string(),
         Type::DmaInFlight => "DmaInFlight".to_string(),
         Type::DeviceCap(d) => format!("Dev_{d}"),
+        Type::IrqCap(i) => format!("Irq_{i}"),
         Type::Array(elem, len) => format!("Arr_{len}_{}", mangle_type(elem)),
         Type::Slice { elem, mutable } => {
             format!(
@@ -319,7 +320,8 @@ pub fn flatten_value_type_to_scalars(
         | Type::OwnedBuf
         | Type::DmaBuf
         | Type::DmaInFlight
-        | Type::DeviceCap(_) => Ok(vec![ty.clone()]),
+        | Type::DeviceCap(_)
+        | Type::IrqCap(_) => Ok(vec![ty.clone()]),
         // v0.9 Zero-Copy Fat Pointers (`str` & immutable `&[T]`): decompose into 2 scalar qwords `(ptr, len)`
         // so `Option[str]`, `Result[str, E]`, `Option[&[T]]`, and structs containing slices scalarize into CPU registers!
         Type::Str | Type::Ref(_) | Type::Slice { mutable: false, .. } => Ok(vec![Type::AbiWord {view:Box::new(ty.clone()),lane:0},Type::AbiWord {view:Box::new(ty.clone()),lane:1}]),

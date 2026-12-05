@@ -48,6 +48,7 @@ Written in 100% Safe Rust (`#![forbid(unsafe_code)]`) | Native Linux ELF64 (x86_
   windows-x86_64     Standalone Windows PE32+ x86_64 (`kernel32.dll` IAT)
   linux-aarch64      Standalone Linux ELF64 AArch64 (`EM_AARCH64=183`, NEON / SVE2-ready)
   linux-riscv64      Standalone Linux ELF64 RISC-V (`EM_RISCV=243`, RV64GC + RVV VLA)
+  baremetal           Freestanding ELF64 x86_64 (no libc/syscalls; UART stdout, `hlt` exit, `rdtsc` clock)
 
 \x1b[1mOPTIMIZATION TIERS:\x1b[0m
   -O0                Instant single-pass direct emission (zero mid-end passes)
@@ -67,8 +68,11 @@ fn parse_target(s: &str) -> Result<TargetOs, String> {
         "riscv64" | "riscv" | "linux-riscv64" | "riscv64gc-unknown-linux" => {
             Ok(TargetOs::LinuxRiscv64)
         }
+        "baremetal" | "bare-metal" | "freestanding" | "x86_64-none" | "x86_64-baremetal" => {
+            Ok(TargetOs::BareMetalX86_64)
+        }
         other => Err(format!(
-            "unsupported target `{other}` (supported: `linux-x86_64`, `windows-x86_64`, `linux-aarch64`, `linux-riscv64`)"
+            "unsupported target `{other}` (supported: `linux-x86_64`, `windows-x86_64`, `linux-aarch64`, `linux-riscv64`, `baremetal`)"
         )),
     }
 }
@@ -757,6 +761,14 @@ fn main() {
                     );
                     println!("  3-operand x86_64 LEA fusions  : {}", r.lea_fusions);
                     println!("  Branchless CMOV syntheses     : {}", r.branchless_selects);
+                    println!(
+                        "  Density superoptimized blocks : {}",
+                        r.density_superoptimized_blocks
+                    );
+                    println!(
+                        "  Density instructions saved   : {}",
+                        r.density_instructions_saved
+                    );
                     println!(
                         "  Estimated CPU cycles saved    : ~{}",
                         r.estimated_cycles_saved
