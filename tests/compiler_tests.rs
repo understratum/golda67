@@ -3031,6 +3031,149 @@ fn test_v08_monomorphized_generics_const_generics_and_hm_inference() {
 }
 
 #[test]
+fn test_polymorphic_comptime_functions() {
+    let src = r#"
+        comptime fn id[T](x: T) -> T {
+            return x
+        }
+
+        comptime fn comptime_max[T](a: T, b: T) -> T {
+            if a > b { return a }
+            return b
+        }
+
+        comptime fn pick_first[T](a: T, b: T) -> T {
+            return id(a)
+        }
+
+        // Polymorphic comptime function with a trait bound.
+        comptime fn cmax[T: Ord](a: T, b: T) -> T {
+            if a > b { return a }
+            return b
+        }
+
+        comptime fn repeat_const[const N: int](v: int) -> int {
+            let mut acc = 0
+            let mut i = 0
+            while i < N {
+                acc = acc + v
+                i = i + 1
+            }
+            return acc
+        }
+
+        fn main() -> int {
+            // Type-inferred comptime calls: each type instantiation is a
+            // separate monomorphization, folded to a constant at compile time.
+            let a = id(42)
+            let b = id("hello")
+            let c = comptime_max(10, 30)
+            let d = comptime_max(7.5, 2.5)
+            let e = pick_first(100, 200)
+            let e2 = cmax(3, 8)
+            let e3 = cmax(2.5, 1.5)
+
+            // Explicit turbofish instantiation.
+            let f = id::[bool](true)
+            let g = comptime_max::[int](9, 4)
+
+            // Const-generic comptime call.
+            let h = repeat_const::[7](3)
+
+            assert_eq(a, 42)
+            assert_eq(b, "hello")
+            assert_eq(c, 30)
+            assert_eq(d, 7.5)
+            assert_eq(e, 100)
+            assert_eq(e2, 8)
+            assert_eq(e3, 2.5)
+            assert_eq(f, true)
+            assert_eq(g, 9)
+            assert_eq(h, 21)
+            return 0
+        }
+    "#;
+
+    // Compile + execute at every optimization tier.
+    for tier in [
+        golda::ast::OptTier::O0,
+        golda::ast::OptTier::O1,
+        golda::ast::OptTier::O2,
+        golda::ast::OptTier::O3,
+    ] {
+        let art = golda::compile_source_with_options(
+            src,
+            TargetOs::LinuxX86_64,
+            CpuFeatures::native(),
+            tier,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("poly comptime tier {tier:?} failed: {}", e.title));
+        assert!(!art.bytes.is_empty());
+        let bin_path = format!("/tmp/golda_polyct_{}_{}", std::process::id(), tier_rank(tier));
+        std::fs::write(&bin_path, &art.bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut p = std::fs::metadata(&bin_path).unwrap().permissions();
+            p.set_mode(0o755);
+            std::fs::set_permissions(&bin_path, p).unwrap();
+        }
+        let out = exec_bin_retry_etxtbsy(&bin_path);
+        let _ = std::fs::remove_file(&bin_path);
+        assert_eq!(out.status.code(), Some(0), "poly comptime tier {tier:?} must exit 0");
+    }
+
+    // A polymorphic comptime fn used in a runtime context still monomorphizes
+    // and evaluates correctly (pure functions are not restricted to comptime).
+    let src2 = r#"
+        comptime fn double[T](x: T) -> T {
+            return x + x - x + x
+        }
+        fn main() -> int {
+            let mut acc = 0
+            let mut i = 0
+            while i < 4 {
+                acc = acc + double(i)
+                i = i + 1
+            }
+            // double(i) = i + i - i + i = 2*i, so acc = 0 + 2 + 4 + 6 = 12.
+            assert_eq(acc, 12)
+            return 0
+        }
+    "#;
+    let art = golda::compile_source_with_options(
+        src2,
+        TargetOs::LinuxX86_64,
+        CpuFeatures::native(),
+        golda::ast::OptTier::O3,
+        None,
+    )
+    .expect("poly comptime runtime compile");
+    let bin_path = format!("/tmp/golda_polyct_rt_{}", std::process::id());
+    std::fs::write(&bin_path, &art.bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut p = std::fs::metadata(&bin_path).unwrap().permissions();
+        p.set_mode(0o755);
+        std::fs::set_permissions(&bin_path, p).unwrap();
+    }
+    let out = exec_bin_retry_etxtbsy(&bin_path);
+    let _ = std::fs::remove_file(&bin_path);
+    assert_eq!(out.status.code(), Some(0));
+}
+
+fn tier_rank(tier: golda::ast::OptTier) -> u8 {
+    match tier {
+        golda::ast::OptTier::O0 => 0,
+        golda::ast::OptTier::O1 => 1,
+        golda::ast::OptTier::O2 => 2,
+        golda::ast::OptTier::O3 => 3,
+    }
+}
+
+#[test]
 fn test_v08_zero_stack_result_option_question_mark_and_exhaustiveness() {
     // 1. Disassembly proof: `Pair[A, B]` + `Option[int]` + destructuring `match` compiles to
     //    100% pure registers with ZERO `push`, ZERO `pop`, ZERO `rbp`, and ZERO `[rbp-` memory ops!

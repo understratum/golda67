@@ -1117,6 +1117,54 @@ impl SinglePassCompiler {
             return self.parse_user_at_fn_after_name(at_name, fn_tok.span.merge(at_tok.span), true);
         }
         let (name, name_span) = self.expect_ident("function")?;
+        // Generic `comptime fn name<T, const N: int>(...) -> Ret { ... }`:
+        // store a monomorphizable template (is_pure_kw = true). Each type
+        // instantiation becomes its own comptime-evaluable SirFunc, so the
+        // same body can be folded at compile time for many element types.
+        if self.lexer.peek()?.kind == TokenKind::LBracket {
+            let gparams = self.parse_opt_generic_params()?;
+            let tail_start = self.lexer.peek()?.span.start;
+            let (_, param_pats) = self.parse_method_param_pats(&gparams, false)?;
+            let ret_pat = if self.lexer.peek()?.kind == TokenKind::Arrow {
+                self.lexer.next_token()?;
+                Some(self.parse_type_pat(&gparams)?)
+            } else {
+                None
+            };
+            while self.lexer.peek()?.kind != TokenKind::LBrace
+                && self.lexer.peek()?.kind != TokenKind::Eof
+            {
+                if self.lexer.peek()?.kind == TokenKind::Semi {
+                    return Err(Diagnostic::error(
+                        "E0112",
+                        "generic function prototypes are not supported",
+                        name_span,
+                        "provide the generic template body before instantiation",
+                    ));
+                }
+                self.lexer.next_token()?;
+            }
+            let (_, body_span) = self.capture_braced_source_slice()?;
+            let fn_tail_src = self
+                .lexer
+                .source_slice(tail_start, body_span.end)
+                .to_string();
+            self.generic_fns.insert(
+                name.clone(),
+                crate::adt_generics::GenericFnTemplate {
+                    name,
+                    params: gparams,
+                    param_pats,
+                    ret_pat,
+                    fn_tail_src,
+                    is_pure_kw: true,
+                    is_irq_safe_kw: false,
+                    fn_span: fn_tok.span,
+                    name_span,
+                },
+            );
+            return Ok(());
+        }
         if self.lexer.peek()?.kind != TokenKind::Eq {
             return self.parse_fn_def_after_name(true, false, fn_tok.span, name, name_span);
         }
