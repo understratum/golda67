@@ -1599,7 +1599,7 @@ fn run_polyvariant_cfg_bfs(
                 };
             }
             SirExpr::Bool(true) => {
-                let tree = trace_body_symbolic(body, &step_env, state_slots, prog_strings, report)?;
+                let tree = trace_body_symbolic(body, step_env, state_slots, prog_strings, report)?;
                 materialize_trace_tree(
                     tree,
                     entry_bb,
@@ -1640,7 +1640,7 @@ fn run_polyvariant_cfg_bfs(
                         else_bb: exit_bb,
                     },
                 };
-                let tree = trace_body_symbolic(body, &step_env, state_slots, prog_strings, report)?;
+                let tree = trace_body_symbolic(body, step_env, state_slots, prog_strings, report)?;
                 materialize_trace_tree(
                     tree,
                     body_bb,
@@ -1725,12 +1725,12 @@ fn run_polyvariant_cfg_bfs(
 
 fn trace_body_symbolic(
     stmts: &[SirStmt],
-    env: &MixEnv,
+    env: MixEnv,
     state_slots: &[usize],
     prog_strings: &mut Vec<String>,
     report: &mut SuperoptReport,
 ) -> Option<TraceTree> {
-    trace_slice(stmts, 0, env.clone(), state_slots, prog_strings, report)
+    trace_slice(stmts, 0, env, state_slots, prog_strings, report)
 }
 
 fn trace_slice(
@@ -3370,20 +3370,176 @@ fn prune_stmts_rec(stmts: &mut Vec<SirStmt>, reads: &HashSet<usize>) {
 }
 
 fn expr_mentions_slot(e: &SirExpr, target: usize) -> bool {
-    let mut r = HashSet::new();
-    collect_read_slots_expr(e, &mut r);
-    r.contains(&target)
+    expr_mentions_slot_direct(e, target)
+}
+
+/// Direct single-slot containment check: mirrors `collect_read_slots_expr` but
+/// tests `== target` while recursing, avoiding a per-call `HashSet` allocation
+/// in the hot `classify_state_slot_role` walk (one check per expr node per
+/// candidate state slot).
+fn expr_mentions_slot_direct(e: &SirExpr, target: usize) -> bool {
+    match e {
+        SirExpr::Var(s) => *s == target,
+        SirExpr::Index { base_slot, idx, .. } => {
+            *base_slot == target || expr_mentions_slot_direct(idx, target)
+        }
+        SirExpr::SafeGetOr {
+            base_slot,
+            idx,
+            fallback,
+            ..
+        } => {
+            *base_slot == target
+                || expr_mentions_slot_direct(idx, target)
+                || expr_mentions_slot_direct(fallback, target)
+        }
+        SirExpr::FieldLoad { base_slot, .. } => *base_slot == target,
+        SirExpr::Unary { expr, .. }
+        | SirExpr::Popcnt(expr)
+        | SirExpr::Tzcnt(expr)
+        | SirExpr::Lzcnt(expr)
+        | SirExpr::Bswap(expr)
+        | SirExpr::Abs(expr)
+        | SirExpr::Blsr(expr)
+        | SirExpr::Blsi(expr)
+        | SirExpr::ArrayRepeat { val: expr, .. } => expr_mentions_slot_direct(expr, target),
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs)
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs) => {
+            expr_mentions_slot_direct(lhs, target) || expr_mentions_slot_direct(rhs, target)
+        }
+        SirExpr::Clamp(a, b, c)
+        | SirExpr::Fma { a, b, c }
+        | SirExpr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        } => {
+            expr_mentions_slot_direct(a, target)
+                || expr_mentions_slot_direct(b, target)
+                || expr_mentions_slot_direct(c, target)
+        }
+        SirExpr::Lea { base, index, .. } => {
+            base.as_deref().is_some_and(|b| expr_mentions_slot_direct(b, target))
+                || expr_mentions_slot_direct(index, target)
+        }
+        SirExpr::ArrayLit { elems, .. }
+        | SirExpr::StructLit { fields: elems, .. }
+        | SirExpr::StdCall { args: elems, .. }
+        | SirExpr::Call { args: elems, .. } => elems.iter().any(|a| expr_mentions_slot_direct(a, target)),
+        SirExpr::ParReduce {
+            start,
+            end,
+            init,
+            body_expr,
+            ..
+        } => {
+            expr_mentions_slot_direct(start, target)
+                || expr_mentions_slot_direct(end, target)
+                || expr_mentions_slot_direct(init, target)
+                || expr_mentions_slot_direct(body_expr, target)
+        }
+        _ => false,
+    }
 }
 
 fn stmt_mentions_slot(st: &SirStmt, target: usize) -> bool {
-    let mut r = HashSet::new();
-    collect_read_slots_stmts(std::slice::from_ref(st), &mut r);
-    if r.contains(&target) {
-        return true;
+    stmt_mentions_slot_direct(st, target)
+}
+
+/// Direct single-slot read/write containment check: mirrors
+/// `collect_read_slots_stmts` + `collect_mutated_slots_in_stmt` but tests
+/// `== target` while recursing, avoiding two per-call `HashSet` allocations in
+/// the `build_arm_cfg_block` prefix scan.
+fn stmt_mentions_slot_direct(st: &SirStmt, target: usize) -> bool {
+    match st {
+        SirStmt::Let { slot, init, .. } => {
+            *slot == target || expr_mentions_slot_direct(init, target)
+        }
+        SirStmt::Assign { slot, val, .. } => {
+            *slot == target || expr_mentions_slot_direct(val, target)
+        }
+        SirStmt::IndexAssign {
+            base_slot,
+            idx,
+            val,
+        } => {
+            *base_slot == target
+                || expr_mentions_slot_direct(idx, target)
+                || expr_mentions_slot_direct(val, target)
+        }
+        SirStmt::FieldAssign {
+            base_slot, val, ..
+        } => {
+            *base_slot == target || expr_mentions_slot_direct(val, target)
+        }
+        SirStmt::Expr(e) => expr_mentions_slot_direct(e, target),
+        SirStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            expr_mentions_slot_direct(cond, target)
+                || stmts_mention_slot_direct(then_body, target)
+                || stmts_mention_slot_direct(else_body, target)
+        }
+        SirStmt::While { cond, body } => {
+            expr_mentions_slot_direct(cond, target)
+                || stmts_mention_slot_direct(body, target)
+        }
+        SirStmt::ForRange {
+            iter_slot,
+            start,
+            end,
+            body,
+            ..
+        } => {
+            *iter_slot == target
+                || expr_mentions_slot_direct(start, target)
+                || expr_mentions_slot_direct(end, target)
+                || stmts_mention_slot_direct(body, target)
+        }
+        SirStmt::Switch {
+            scrut,
+            cases,
+            default_body,
+        } => {
+            expr_mentions_slot_direct(scrut, target)
+                || cases.iter().any(|(_, cb)| stmts_mention_slot_direct(cb, target))
+                || stmts_mention_slot_direct(default_body, target)
+        }
+        SirStmt::SimdVecLoop {
+            dst_slot,
+            src_a,
+            src_b,
+            ..
+        } => {
+            *dst_slot == target
+                || *src_a == target
+                || src_b.is_some_and(|sb| sb == target)
+        }
+        SirStmt::Prefetch { base_slot, idx } => {
+            *base_slot == target || expr_mentions_slot_direct(idx, target)
+        }
+        SirStmt::TailCallSelf { args } => args.iter().any(|a| expr_mentions_slot_direct(a, target)),
+        SirStmt::CfgGraph { blocks, .. } => blocks.iter().any(|b| {
+            stmts_mention_slot_direct(&b.stmts, target)
+                || match &b.term {
+                    SirCfgTerm::Branch { cond, .. } => expr_mentions_slot_direct(cond, target),
+                    SirCfgTerm::Return(Some(e)) => expr_mentions_slot_direct(e, target),
+                    _ => false,
+                }
+        }),
+        _ => false,
     }
-    let mut m = HashSet::new();
-    collect_mutated_slots_in_stmt(st, &mut m);
-    m.contains(&target)
+}
+
+fn stmts_mention_slot_direct(stmts: &[SirStmt], target: usize) -> bool {
+    stmts.iter().any(|st| stmt_mentions_slot_direct(st, target))
 }
 
 pub fn stmts_contain_while(stmts: &[SirStmt]) -> bool {
