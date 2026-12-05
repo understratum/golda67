@@ -57,6 +57,17 @@ pub struct DeviceDef {
     pub span: Span,
 }
 
+/// Verified interrupt controller (`irq_controller Name @ BASE..END { vectors N }`).
+/// A linear exclusive capability grants masked/vectored access to an IRQ controller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrqControllerDef {
+    pub name: String,
+    pub base_addr: u64,
+    pub end_addr: u64,
+    pub num_vectors: u64,
+    pub span: Span,
+}
+
 /// Symbolic expression inside `requires` / `ensures` function contracts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContractExpr {
@@ -268,6 +279,92 @@ pub fn validate_device_decl(
         }
     }
 
+    Ok(())
+}
+
+/// Validates a newly declared `irq_controller Name @ BASE..END { vectors N }` against all
+/// previously declared controllers (`E0511` disjoint apertures, no duplicates, `vectors >= 1`).
+pub fn validate_irq_controller_decl(
+    existing: &[IrqControllerDef],
+    ctrl: &IrqControllerDef,
+) -> Result<(), Diagnostic> {
+    if ctrl.base_addr >= ctrl.end_addr {
+        return Err(Diagnostic::error(
+            "E0511",
+            format!(
+                "invalid IRQ controller aperture `0x{:x}..0x{:x}` on `{}`",
+                ctrl.base_addr, ctrl.end_addr, ctrl.name
+            ),
+            ctrl.span,
+            "aperture start address must be strictly less than end address",
+        )
+        .with_why(
+            "Every interrupt-controller capability owns a non-empty half-open physical MMIO range `[BASE, END)`.",
+        )
+        .with_fix(format!(
+            "specify an end address greater than `0x{:x}`",
+            ctrl.base_addr
+        )));
+    }
+    if ctrl.num_vectors == 0 {
+        return Err(Diagnostic::error(
+            "E0511",
+            format!("interrupt controller `{}` declares zero vectors", ctrl.name),
+            ctrl.span,
+            "expected `vectors N` with `N >= 1`",
+        )
+        .with_why("An IRQ controller must expose at least one vector for `irq_enable`/`irq_disable`."));
+    }
+    for prev in existing {
+        if prev.name == ctrl.name {
+            return Err(Diagnostic::error(
+                "E0511",
+                format!("duplicate interrupt controller declaration `{}`", ctrl.name),
+                ctrl.span,
+                "controller with this name was already declared",
+            ));
+        }
+        let overlap_lo = prev.base_addr.max(ctrl.base_addr);
+        let overlap_hi = prev.end_addr.min(ctrl.end_addr);
+        if overlap_lo < overlap_hi {
+            return Err(Diagnostic::error(
+                "E0511",
+                format!(
+                    "IRQ controller `{}` (`0x{:x}..0x{:x}`) overlaps physical aperture of `{}` (`0x{:x}..0x{:x}`)",
+                    ctrl.name, ctrl.base_addr, ctrl.end_addr, prev.name, prev.base_addr, prev.end_addr
+                ),
+                ctrl.span,
+                format!("aliasing MMIO range `0x{overlap_lo:x}..0x{overlap_hi:x}`"),
+            )
+            .with_why(
+                "Golda proves at compile time that all interrupt-controller capabilities own pairwise-disjoint physical MMIO regions.",
+            )
+            .with_fix("assign non-overlapping physical base..end ranges to each `irq_controller`"));
+        }
+    }
+    Ok(())
+}
+
+/// Validates an IRQ vector index against a controller's vector count (`E0512`).
+pub fn validate_irq_vector(ctrl: &IrqControllerDef, vector: i64, span: Span) -> Result<(), Diagnostic> {
+    if vector < 0 || vector as u64 >= ctrl.num_vectors {
+        return Err(Diagnostic::error(
+            "E0512",
+            format!(
+                "IRQ vector `{vector}` is out of range for controller `{}` (declared `vectors {}`)",
+                ctrl.name, ctrl.num_vectors
+            ),
+            span,
+            format!("valid vectors are `0..{}`", ctrl.num_vectors),
+        )
+        .with_why(
+            "Masking or acknowledging an undefined vector would alias another controller's interrupt line; Golda proves vector bounds at compile time.",
+        )
+        .with_fix(format!(
+            "use a vector in `0..{}` on controller `{}`",
+            ctrl.num_vectors, ctrl.name
+        )));
+    }
     Ok(())
 }
 

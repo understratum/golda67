@@ -211,6 +211,7 @@ pub enum Type {
     DmaBuf,                  // Phase-typed linear DMA buffer (`CpuOwned`: CPU may read/write or submit)
     DmaInFlight,             // Phase-typed linear DMA token (`DeviceOwned`: CPU access forbidden until `dma_complete`!)
     DeviceCap(String),       // Linear exclusive hardware MMIO peripheral capability (`claim_device`..`release_device`)
+    IrqCap(String),          // Linear exclusive interrupt-controller capability (`irq_claim`..`irq_release`)
     AbiWord { view:Box<Type>, lane:u8 }, // Internal typed (pointer,length) storage lane.
     Sret(String), // Internal nominal write-only aggregate output address. Not source syntax.
     Ref(Box<Type>), // Shared immutable scalar borrow; physical (ptr, 1).
@@ -320,7 +321,7 @@ impl Type {
     pub fn is_linear(&self) -> bool {
         matches!(
             self,
-            Type::OwnedBuf | Type::DmaBuf | Type::DmaInFlight | Type::DeviceCap(_)
+            Type::OwnedBuf | Type::DmaBuf | Type::DmaInFlight | Type::DeviceCap(_) | Type::IrqCap(_)
         )
     }
 
@@ -335,6 +336,7 @@ impl Type {
             | Type::DmaBuf
             | Type::DmaInFlight
             | Type::DeviceCap(_)
+            | Type::IrqCap(_)
             | Type::Enum(_) => 64,
             Type::I64x4 | Type::F64x4 => 256,
             Type::AbiWord {..}|Type::Sret(_) => 64,
@@ -361,6 +363,7 @@ impl Type {
             | Type::DmaBuf
             | Type::DmaInFlight
             | Type::DeviceCap(_)
+            | Type::IrqCap(_)
             | Type::Enum(_) => 8,
             Type::I64x4 | Type::F64x4 => 32,
             Type::AbiWord {..}|Type::Sret(_) => 8,
@@ -403,6 +406,7 @@ impl Type {
             Type::DmaBuf => "DmaBuf".to_string(),
             Type::DmaInFlight => "DmaInFlight".to_string(),
             Type::DeviceCap(name) => name.clone(),
+            Type::IrqCap(name) => name.clone(),
             Type::Ref(inner) => format!("&{}",inner.display()),
             Type::Array(inner, n) => format!("[{}; {}]", inner.display(), n),
             Type::Slice { elem, mutable } => {
@@ -449,6 +453,7 @@ impl Type {
             (Type::DmaBuf, Type::DmaBuf) => true,
             (Type::DmaInFlight, Type::DmaInFlight) => true,
             (Type::DeviceCap(a), Type::DeviceCap(b)) => a == b,
+            (Type::IrqCap(a), Type::IrqCap(b)) => a == b,
             (Type::Ref(a), Type::Ref(b)) => a.same_base(b),
             (Type::Array(a, na), Type::Array(b, nb)) => na == nb && a.same_base(b),
             (
@@ -990,6 +995,7 @@ pub enum TargetOs {
     WindowsX86_64,
     LinuxAarch64,
     LinuxRiscv64,
+    BareMetalX86_64,
 }
 
 impl TargetOs {
@@ -997,12 +1003,13 @@ impl TargetOs {
         match self {
             TargetOs::LinuxX86_64 | TargetOs::LinuxAarch64 | TargetOs::LinuxRiscv64 => "linux",
             TargetOs::WindowsX86_64 => "windows",
+            TargetOs::BareMetalX86_64 => "baremetal",
         }
     }
 
     pub fn arch_name(&self) -> &'static str {
         match self {
-            TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64 => "x86_64",
+            TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64 | TargetOs::BareMetalX86_64 => "x86_64",
             TargetOs::LinuxAarch64 => "aarch64",
             TargetOs::LinuxRiscv64 => "riscv64",
         }

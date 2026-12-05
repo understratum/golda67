@@ -135,7 +135,7 @@ pub fn compile_source_with_symbols(
     let verified=revision.borrowed().for_target(target)?;
 
     let bytes = match target {
-        TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64 => {
+        TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64 | TargetOs::BareMetalX86_64 => {
             CodegenX86_64::emit_verified(&verified, &cpu, emit_symbols, tier == OptTier::O0)?
         }
         TargetOs::LinuxAarch64 => codegen_aarch64::emit_verified(&verified)?,
@@ -379,7 +379,7 @@ pub fn compile_tests_source(
     let _ = tiers::optimize_program_with_tier(&mut program, tier, &cpu, None)?;
     let verified=verified::VerifiedProgram::new(&program)?.for_target(target)?;
     let bytes = match target {
-        TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64 => {
+        TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64 | TargetOs::BareMetalX86_64 => {
             CodegenX86_64::emit_verified(&verified, &cpu, false, tier == OptTier::O0)?
         }
         TargetOs::LinuxAarch64 => codegen_aarch64::emit_verified(&verified)?,

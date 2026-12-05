@@ -22,6 +22,8 @@ const BSS_TOTAL_SIZE: usize = 16 * 1024 * 1024; // 16 MB demand-paged arena + sc
 // 0x800000..0xC00008: reserved MMIO shadow, disjoint from the allocation arena
 const ARENA_START:usize=0x1000;
 const ARENA_END:usize=0x800000;
+// 0xC00008..: reserved IRQ-controller shadow (disjoint from MMIO shadow & arena)
+const IRQ_BSS_BASE:usize=0xC00008;
 
 #[derive(Debug, Clone, Copy)]
 enum RelocKind {
@@ -124,7 +126,7 @@ impl CodegenX86_64 {
     pub fn emit_verified(verified:&crate::verified::TargetVerifiedProgram<'_>,cpu:&CpuFeatures,emit_symbols:bool,diagnostic:bool)->Result<Vec<u8>,crate::diag::Diagnostic> {
         let prog=verified.program();
         let target=verified.target();
-        if !matches!(target,TargetOs::LinuxX86_64|TargetOs::WindowsX86_64) {
+        if !matches!(target,TargetOs::LinuxX86_64|TargetOs::WindowsX86_64|TargetOs::BareMetalX86_64) {
             return Err(crate::diag::Diagnostic::error("E0902","x86 emitter called for non-x86 target",crate::span::Span::new(0,0),"wrong backend")
                 .with_fix("select the emitter corresponding to the target architecture"));
         }
@@ -133,7 +135,7 @@ impl CodegenX86_64 {
 
         // Finalize relocations & wrap into standalone ELF64 or PE32+ executable!
         Ok(match target {
-            TargetOs::LinuxX86_64 | TargetOs::LinuxAarch64 | TargetOs::LinuxRiscv64 => {
+            TargetOs::LinuxX86_64 | TargetOs::LinuxAarch64 | TargetOs::LinuxRiscv64 | TargetOs::BareMetalX86_64 => {
                 let layout = compute_elf_layout(cg.code.len());
                 cg.apply_relocs_elf(&layout);
                 if emit_symbols {
@@ -415,6 +417,18 @@ impl CodegenX86_64 {
         });
     }
 
+    fn emit_lea_rax_bss(&mut self, bss_off: usize) {
+        // `lea rax, [rip + disp32]` -> 48 8D 05 <disp32>
+        self.emit(&[0x48, 0x8D, 0x05]);
+        let p = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.relocs.push(Reloc {
+            patch_pos: p,
+            next_rip: self.code.len(),
+            kind: RelocKind::BssOff(bss_off),
+        });
+    }
+
     /// Optimal immediate load into `rax`:
     /// - `0` -> 2-byte `xor eax, eax` (0 cycles, zero-idiom!)
     /// - `0..=i32::MAX` -> 5-byte `mov eax, imm32`
@@ -677,6 +691,12 @@ impl CodegenX86_64 {
                 self.emit_call_win_iat(WinImport::ExitProcess);
                 self.code.push(0xC3);
             }
+            TargetOs::BareMetalX86_64 => {
+                // Freestanding: enable interrupts and halt forever (no libc/syscall exit).
+                self.emit(&[0xFB]); // sti
+                self.emit(&[0xF4]); // hlt
+                self.emit(&[0xEB, 0xFE]); // jmp -2 (halt loop)
+            }
         }
 
         // 2. `__rt_write(rdi = fd [1=stdout, 2=stderr], rsi = ptr, rdx = len)`
@@ -715,6 +735,32 @@ impl CodegenX86_64 {
 
                 self.emit(&[0x48, 0x8D, 0x65, 0xE8]); // lea rsp, [rbp - 24]
                 self.emit(&[0x41, 0x5D, 0x41, 0x5C, 0x5B, 0x5D, 0xC3]); // pop r13, r12, rbx, rbp; ret
+            }
+            TargetOs::BareMetalX86_64 => {
+                // Freestanding 16550 UART write to COM1 (0x3F8). Poll LSR (0x3FD) bit 5 (TX empty),
+                // then `out` each byte. `fd` (rdi) is ignored — there is a single serial console.
+                self.emit(&[0x55]); // push rbp
+                self.emit(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
+                self.emit(&[0x41, 0x54, 0x41, 0x55]); // push r12, r13
+                self.emit(&[0x4C, 0x89, 0xF4]); // mov r12, rsi (ptr)
+                self.emit(&[0x4C, 0x89, 0xD5]); // mov r13, rdx (len)
+                let uart_loop = self.code.len();
+                self.emit(&[0x66, 0xBA, 0xFD, 0x03]); // mov dx, 0x3FD (LSR)
+                self.emit(&[0xEC]); // in al, dx
+                self.emit(&[0xA8, 0x20]); // test al, 0x20 (TX empty)
+                let uart_jz = self.code.len();
+                self.emit(&[0x74, 0x00]); // jz uart_loop (poll again)
+                self.emit(&[0x66, 0xBA, 0xF8, 0x03]); // mov dx, 0x3F8 (THR)
+                self.emit(&[0x8A, 0x04, 0x24]); // mov al, [r12]
+                self.emit(&[0xEE]); // out dx, al
+                self.emit(&[0x49, 0xFF, 0xC4]); // inc r12
+                self.emit(&[0x49, 0xFF, 0xCD]); // dec r13
+                self.emit(&[0x49, 0x85, 0xED]); // test r13, r13
+                let uart_jnz = self.code.len();
+                self.emit(&[0x75, 0x00]); // jnz uart_loop
+                self.code[uart_jz + 1] = (uart_loop as isize - (uart_jz as isize + 2)) as u8;
+                self.code[uart_jnz + 1] = (uart_loop as isize - (uart_jnz as isize + 2)) as u8;
+                self.emit(&[0x41, 0x5D, 0x41, 0x5C, 0x5D, 0xC3]); // pop r13, r12, rbp; ret
             }
         }
 
@@ -807,6 +853,10 @@ impl CodegenX86_64 {
                 self.emit(&[0x48, 0x8B, 0x44, 0x24, 0x20]); // mov rax, [rsp+32]
                 self.emit(&[0x48, 0x6B, 0xC0, 100]); // 64-bit `imul rax, rax, 100` (10MHz QPC -> ns)
                 self.emit(&[0x48, 0x89, 0xEC, 0x5D, 0xC3]);
+            }
+            TargetOs::BareMetalX86_64 => {
+                // Freestanding: `rdtsc` hardware timestamp counter (no OS clock).
+                self.emit(&[0x0F, 0x31, 0xC3]); // rdtsc; ret
             }
         }
 
@@ -6761,6 +6811,53 @@ impl CodegenX86_64 {
                 // Hardware DMA completion: serialize CPU loads (`lfence`) and transition `DmaInFlight -> DmaBuf`!
                 self.emit_expr(&args[0], func, name_to_idx);
                 self.emit(&[0x0F, 0xAE, 0xE8]); // lfence
+            }
+            StdFn::IrqClaim => {
+                // Load the IRQ-controller BSS shadow address into the linear capability handle `rax`.
+                // All `irq_enable`/`irq_disable`/`irq_ack`/`irq_pending` accesses then target this
+                // demand-paged shadow (never real MMIO), mirroring the MMIO device shadow model.
+                let base = match args[0] {
+                    SirExpr::Int(v) if v >= 0 => v as u64,
+                    _ => 0,
+                };
+                let irq_bss_off = IRQ_BSS_BASE + ((base as usize) & 0x3F_FFFF);
+                self.emit_lea_rax_bss(irq_bss_off);
+            }
+            StdFn::IrqRelease => {
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x31, 0xC0]); // xor eax, eax
+            }
+            StdFn::IrqEnable | StdFn::IrqDisable => {
+                // `args = [cap, Int(vector)]`. Cap (base address) in `rax` -> save to `r10`,
+                // then write the vector to the controller's enable (offset 0x0) or
+                // disable (offset 0x4) register. Compile-time vector bounds are already proven.
+                self.emit_expr(&args[0], func, name_to_idx); // rax = cap
+                self.emit(&[0x49, 0x89, 0xC2]); // mov r10, rax
+                let vector = match args[1] {
+                    SirExpr::Int(v) if v >= 0 && v < (1i64 << 32) => v as u32,
+                    _ => 0,
+                };
+                self.emit(&[0xB8]); // mov eax, imm32
+                self.emit(&vector.to_le_bytes());
+                if matches!(sfn, StdFn::IrqDisable) {
+                    self.emit(&[0x49, 0x89, 0x42, 0x04]); // mov dword ptr [r10 + 4], eax
+                } else {
+                    self.emit(&[0x49, 0x89, 0x02]); // mov dword ptr [r10], eax
+                }
+            }
+            StdFn::IrqAck => {
+                // Acknowledge pending interrupt: write 0 to controller ack register (offset 0x8).
+                // Save the cap (base address) in `r10` first: `xor eax,eax` only clears the low
+                // 32 bits of `rax` and would otherwise destroy the capability address!
+                self.emit_expr(&args[0], func, name_to_idx); // rax = cap
+                self.emit(&[0x49, 0x89, 0xC2]); // mov r10, rax
+                self.emit(&[0x31, 0xC0]); // xor eax, eax
+                self.emit(&[0x49, 0x89, 0x42, 0x08]); // mov dword ptr [r10 + 8], eax
+            }
+            StdFn::IrqPending => {
+                // Read pending-interrupt status from controller pending register (offset 0x8).
+                self.emit_expr(&args[0], func, name_to_idx); // rax = cap
+                self.emit(&[0x8B, 0x40, 0x08]); // mov eax, dword ptr [rax + 8]
             }
             StdFn::BufLen => {
                 self.emit_expr(&args[0], func, name_to_idx);

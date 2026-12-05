@@ -15,7 +15,7 @@ impl StdFn {
             SretBorrow | SharedBorrow | SharedRead {..} => Arity::Exact(1),
             SretStore {..} => Arity::Exact(2),
             EmptyBuf | HostEnvCount | HostArgCount | ClockNs | Rdtsc | Fence | SpinLoopHint | GetPid => Arity::Exact(0),
-            HostRenameNew | HostClockRead | HostFstat | HostTruncate | HostLstat | HostMkdir | HostRemove | HostRename | HostReadDir | HostChmod | HostOpen | HostWriteByte | Min | Max | Pow | Gcd | Lcm | DivCeil | Binom | WrappingAdd | WrappingMul | SaturatingAdd | SaturatingSub | Rotl | Rotr | BitGet | BitSet | BitClear | BitToggle | PackU32 | DotProduct | ArrayContains | ArrayCount | BinarySearch | StrEq | StrStartsWith | StrEndsWith | StrContains | StrFind | StrByteAt | StrCountByte | SiphashRound | ConstantTimeEq | XorCipher64 | PrintJsonKvInt | PrintJsonKvStr | WriteFile | AssertEq | AssertNe | SwissMatchMask | EytzingerSearch | SliceFromBuf | SliceGet { .. } | Fmin | Fmax | Copysign | AtomicLoad | StrEqIgnoreCase | FatPtrMake | MulHi64 | UMulHi64 => Arity::Exact(2),
+            HostRenameNew | HostClockRead | HostFstat | HostTruncate | HostLstat | HostMkdir | HostRemove | HostRename | HostReadDir | HostChmod | HostOpen | HostWriteByte | Min | Max | Pow | Gcd | Lcm | DivCeil | Binom | WrappingAdd | WrappingMul | SaturatingAdd | SaturatingSub | Rotl | Rotr | BitGet | BitSet | BitClear | BitToggle | PackU32 | DotProduct | ArrayContains | ArrayCount | BinarySearch | StrEq | StrStartsWith | StrEndsWith | StrContains | StrFind | StrByteAt | StrCountByte | SiphashRound | ConstantTimeEq | XorCipher64 | PrintJsonKvInt | PrintJsonKvStr | WriteFile | AssertEq | AssertNe | SwissMatchMask | EytzingerSearch | SliceFromBuf | SliceGet { .. } | Fmin | Fmax | Copysign | AtomicLoad | StrEqIgnoreCase | FatPtrMake | MulHi64 | UMulHi64 | IrqEnable | IrqDisable => Arity::Exact(2),
             TryResizeBuf | HostSeek | Clamp | DivOr | ModOr | ModPow | Lerp | GetOr | ChaChaQuarter | RandRange | Fma | SliceSet { .. } | AtomicStore | AtomicFetchAdd | StrSlice | SliceSubslice { .. } | DmaRead | DmaWrite => Arity::Exact(3),
             HostRead | HostWrite | AtomicCas | MmioRead | MmioWrite | BufFill => Arity::Exact(4),
             BufRead | BufWrite => Arity::Exact(3),
@@ -24,13 +24,13 @@ impl StdFn {
             Wyhash64 => Arity::OneOf(1,2),
             HostRun | BufCopy => Arity::Exact(5),
             Print | Println | Eprintln => Arity::TaggedPairs,
-            HostCreateNew | BytesAsStr | HostEnvAt | HostOpenDir | HostArgAt | HostReadByte | HostClose | PrintInt | PrintHex | PrintBool | Abs | Isqrt | Fib | Factorial | IsPrime | SinFixed | CosFixed | Popcnt | Clz | Ctz | Bswap | ReverseBits | Parity | IsPowerOfTwo | NextPow2 | UnpackLo | UnpackHi | Len | ArraySum | ArrayMin | ArrayMax | ArraySort | ArrayReverse | AllocBuf | BufLen | FreeBuf | StrLen | StrIsAscii | Fnv1a64 | Splitmix64 | Crc32Int | Crc32c | RandNext | HexNibble | Base64EncodedLen | BlackBox | Exit | Assert | Fsqrt | RsqrtFast | FloatToBits | BitsToFloat | IntToFloat | FloatToInt | Utf8IsValid | StrParseFloat | SliceLen | SliceSum { .. } | Fabs | Ffloor | Fceil | Ftrunc | Fround | FileExists | FileSize | StrTrim | StrHash64 | FatPtrRawPtr | FatPtrRawLen | DeviceClaim | DeviceRelease | DmaAlloc | DmaSubmit | DmaComplete | DmaFree => Arity::Exact(1),
+            HostCreateNew | BytesAsStr | HostEnvAt | HostOpenDir | HostArgAt | HostReadByte | HostClose | PrintInt | PrintHex | PrintBool | Abs | Isqrt | Fib | Factorial | IsPrime | SinFixed | CosFixed | Popcnt | Clz | Ctz | Bswap | ReverseBits | Parity | IsPowerOfTwo | NextPow2 | UnpackLo | UnpackHi | Len | ArraySum | ArrayMin | ArrayMax | ArraySort | ArrayReverse | AllocBuf | BufLen | FreeBuf | StrLen | StrIsAscii | Fnv1a64 | Splitmix64 | Crc32Int | Crc32c | RandNext | HexNibble | Base64EncodedLen | BlackBox | Exit | Assert | Fsqrt | RsqrtFast | FloatToBits | BitsToFloat | IntToFloat | FloatToInt | Utf8IsValid | StrParseFloat | SliceLen | SliceSum { .. } | Fabs | Ffloor | Fceil | Ftrunc | Fround | FileExists | FileSize | StrTrim | StrHash64 | FatPtrRawPtr | FatPtrRawLen | DeviceClaim | DeviceRelease | DmaAlloc | DmaSubmit | DmaComplete | DmaFree | IrqClaim | IrqRelease | IrqAck | IrqPending => Arity::Exact(1),
         }
     }
     /// Physical ownership transfer. Other operands are borrowed for the call.
     /// Polymorphic BlackBox is handled from its instantiated operand type.
     pub fn consumes_argument(self,index:usize)->bool {
-        index==0 && matches!(self,Self::TryResizeBuf|Self::FreeBuf|Self::DeviceRelease|Self::DmaSubmit|Self::DmaComplete|Self::DmaFree)
+            index==0 && matches!(self,Self::TryResizeBuf|Self::FreeBuf|Self::DeviceRelease|Self::DmaSubmit|Self::DmaComplete|Self::DmaFree|Self::IrqRelease)
     }
     pub fn source_arity(self)->Arity {
         match self {
@@ -47,7 +47,7 @@ impl StdFn {
     pub fn x86_runtime_supported(self)->bool {
         use StdFn::*;
         match self {
-            EmptyBuf | TryResizeBuf | HostCreateNew | HostRenameNew | HostClockRead | HostSeek | HostTruncate | HostFstat | HostLstat | HostEnvCount | HostEnvAt | HostArgCount | HostArgAt | HostOpen | HostReadByte | HostWriteByte | HostClose | HostRead | HostWrite | HostRun | HostChmod | HostMkdir | HostRemove | HostRename | HostOpenDir | HostReadDir | SretBorrow | SretStore {..} | SharedBorrow | SharedRead {..} | Isqrt | Print | Println | Eprintln | PrintInt | PrintHex | PrintBool | StrParseInt | BufWrite | BufRead | SliceFromArray | Wyhash64 | Pow | Gcd | DivOr | ModOr | WrappingAdd | WrappingMul | SaturatingAdd | SaturatingSub | BitGet | BitSet | BitClear | BitToggle | Parity | IsPowerOfTwo | PackU32 | UnpackLo | UnpackHi | ArraySum | DotProduct | AllocBuf | BufLen | FreeBuf | StrLen | StrEq | StrStartsWith | StrEndsWith | StrContains | StrFind | StrByteAt | Splitmix64 | Crc32c | ConstantTimeEq | XorCipher64 | RandNext | PrintJsonKvInt | ClockNs | Rdtsc | BlackBox | Exit | WriteFile | Fence | Assert | AssertEq | AssertNe | Fsqrt | RsqrtFast | FloatToBits | BitsToFloat | IntToFloat | FloatToInt | SwissMatchMask | EytzingerSearch | SliceFromBuf | SliceLen | SliceGet { .. } | SliceSet { .. } | SliceSum { .. } | Fabs | Ffloor | Fceil | Ftrunc | Fround | Fmin | Fmax | Copysign | SpinLoopHint | AtomicLoad | AtomicStore | AtomicFetchAdd | AtomicCas | GetPid | FileExists | FileSize | BufCopy | BufFill | BytesAsStr | StrSlice | StrTrim | StrEqIgnoreCase | StrHash64 | FatPtrRawPtr | FatPtrRawLen | FatPtrMake | SliceSubslice { .. } | MulHi64 | UMulHi64 | DeviceClaim | DeviceRelease | MmioRead | MmioWrite | DmaAlloc | DmaRead | DmaWrite | DmaSubmit | DmaComplete | DmaFree => true,
+            EmptyBuf | TryResizeBuf | HostCreateNew | HostRenameNew | HostClockRead | HostSeek | HostTruncate | HostFstat | HostLstat | HostEnvCount | HostEnvAt | HostArgCount | HostArgAt | HostOpen | HostReadByte | HostWriteByte | HostClose | HostRead | HostWrite | HostRun | HostChmod | HostMkdir | HostRemove | HostRename | HostOpenDir | HostReadDir | SretBorrow | SretStore {..} | SharedBorrow | SharedRead {..} | Isqrt | Print | Println | Eprintln | PrintInt | PrintHex | PrintBool | StrParseInt | BufWrite | BufRead | SliceFromArray | Wyhash64 | Pow | Gcd | DivOr | ModOr | WrappingAdd | WrappingMul | SaturatingAdd | SaturatingSub | BitGet | BitSet | BitClear | BitToggle | Parity | IsPowerOfTwo | PackU32 | UnpackLo | UnpackHi | ArraySum | DotProduct | AllocBuf | BufLen | FreeBuf | StrLen | StrEq | StrStartsWith | StrEndsWith | StrContains | StrFind | StrByteAt | Splitmix64 | Crc32c | ConstantTimeEq | XorCipher64 | RandNext | PrintJsonKvInt | ClockNs | Rdtsc | BlackBox | Exit | WriteFile | Fence | Assert | AssertEq | AssertNe | Fsqrt | RsqrtFast | FloatToBits | BitsToFloat | IntToFloat | FloatToInt | SwissMatchMask | EytzingerSearch | SliceFromBuf | SliceLen | SliceGet { .. } | SliceSet { .. } | SliceSum { .. } | Fabs | Ffloor | Fceil | Ftrunc | Fround | Fmin | Fmax | Copysign | SpinLoopHint | AtomicLoad | AtomicStore | AtomicFetchAdd | AtomicCas | GetPid | FileExists | FileSize | BufCopy | BufFill | BytesAsStr | StrSlice | StrTrim | StrEqIgnoreCase | StrHash64 | FatPtrRawPtr | FatPtrRawLen | FatPtrMake | SliceSubslice { .. } | MulHi64 | UMulHi64 | DeviceClaim | DeviceRelease | MmioRead | MmioWrite | DmaAlloc | DmaRead | DmaWrite | DmaSubmit | DmaComplete | DmaFree | IrqClaim | IrqRelease | IrqEnable | IrqDisable | IrqAck | IrqPending => true,
             Utf8IsValid | Abs | Min | Max | Clamp | Lcm | DivCeil | ModPow | Fib | Factorial | Binom | IsPrime | SinFixed | CosFixed | Lerp | Popcnt | Clz | Ctz | Bswap | Rotl | Rotr | ReverseBits | NextPow2 | Len | GetOr | ArrayMin | ArrayMax | ArrayContains | ArrayCount | ArraySort | BinarySearch | ArrayReverse | StrCountByte | StrIsAscii | Fnv1a64 | SiphashRound | Crc32Int | ChaChaQuarter | RandRange | HexNibble | Base64EncodedLen | PrintJsonKvStr | Fma | StrParseFloat => false,
         }
     }
@@ -303,9 +303,9 @@ mod tests {
 
 /// Lowered physical operand/result contracts, not a complete borrow/effects model.
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum ArgKind { Sret, Ref, Int,Bool,Float,Str,Array,Owned,Slice,ByteSlice {mutable:bool},Device,Dma,Flight,Any,ArrayOrSlice,Word,FatPtr,Hashable,Sized }
+pub enum ArgKind { Sret, Ref, Int,Bool,Float,Str,Array,Owned,Slice,ByteSlice {mutable:bool},Device,Irq,Dma,Flight,Any,ArrayOrSlice,Word,FatPtr,Hashable,Sized }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum ResultKind { Sret, Ref, Int,Bool,Float,Str,Void,Owned,Slice,Device,Dma,Flight,Fat,Argument(usize) }
+pub enum ResultKind { Sret, Ref, Int,Bool,Float,Str,Void,Owned,Slice,Device,Irq,Dma,Flight,Fat,Argument(usize) }
 pub struct Signature { pub arguments:&'static [ArgKind], pub result:ResultKind }
 impl StdFn {
     pub fn signature(self)->Signature {
@@ -394,6 +394,12 @@ impl StdFn {
             DmaSubmit => Signature {arguments:&[ArgKind::Dma],result:ResultKind::Flight},
             DmaComplete => Signature {arguments:&[ArgKind::Flight],result:ResultKind::Dma},
             DmaFree => Signature {arguments:&[ArgKind::Dma],result:ResultKind::Void},
+            IrqClaim => Signature {arguments:&[ArgKind::Int],result:ResultKind::Irq},
+            IrqRelease => Signature {arguments:&[ArgKind::Irq],result:ResultKind::Void},
+            IrqEnable => Signature {arguments:&[ArgKind::Irq,ArgKind::Int],result:ResultKind::Void},
+            IrqDisable => Signature {arguments:&[ArgKind::Irq,ArgKind::Int],result:ResultKind::Void},
+            IrqAck => Signature {arguments:&[ArgKind::Irq],result:ResultKind::Void},
+            IrqPending => Signature {arguments:&[ArgKind::Irq],result:ResultKind::Int},
         }
     }
 }
@@ -405,7 +411,7 @@ impl ArgKind {
             Self::Str=>matches!(t,Type::Str),Self::Array=>matches!(t,Type::Array(..)),
             Self::ByteSlice {mutable:write}=>matches!(t,Type::Slice {elem,mutable} if matches!(elem.as_ref(),Type::BitInt {signed:false,bits:8}) && (!write||*mutable)),
             Self::Owned=>matches!(t,Type::OwnedBuf),Self::Slice=>matches!(t,Type::Slice {..}),
-            Self::Device=>matches!(t,Type::DeviceCap(_)),Self::Dma=>matches!(t,Type::DmaBuf),Self::Flight=>matches!(t,Type::DmaInFlight),
+            Self::Device=>matches!(t,Type::DeviceCap(_)),Self::Irq=>matches!(t,Type::IrqCap(_)),Self::Dma=>matches!(t,Type::DmaBuf),Self::Flight=>matches!(t,Type::DmaInFlight),
             Self::Any=>true,Self::ArrayOrSlice=>matches!(t,Type::Array(..)|Type::Slice {..}),
             Self::Word=>t.is_int()||t.is_float()||matches!(t,Type::Bool|Type::Enum(_)),
             Self::FatPtr=>matches!(t,Type::Str|Type::Slice {..}|Type::Ref(_)),Self::Hashable=>t.is_int()||matches!(t,Type::Str),

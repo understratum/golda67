@@ -6,7 +6,7 @@ use crate::ast::{
 };
 use crate::cpu::CpuFeatures;
 use crate::diag::{suggest_closest, Diagnostic};
-use crate::hw_safety::{self, ContractClause, DeviceDef, RegDef, RegMode, Truth};
+use crate::hw_safety::{self, ContractClause, DeviceDef, IrqControllerDef, RegDef, RegMode, Truth};
 use crate::lexer::{Lexer, Token, TokenKind};
 use crate::span::Span;
 use crate::stdlib::StdFn;
@@ -183,6 +183,8 @@ pub struct SinglePassCompiler {
     imported_std_namespaces: Vec<String>,
     devices: Vec<DeviceDef>,
     claimed_devices: HashSet<String>,
+    irq_controllers: Vec<IrqControllerDef>,
+    claimed_irq_controllers: HashSet<String>,
     irq_safe_fns: HashSet<String>,
     futamura_cache: HashMap<String, String>,
     futamura_compilers: HashMap<String, crate::futamura::GeneratingExtension>,
@@ -296,6 +298,8 @@ impl SinglePassCompiler {
             imported_std_namespaces: Vec::new(),
             devices: Vec::new(),
             claimed_devices: HashSet::new(),
+            irq_controllers: Vec::new(),
+            claimed_irq_controllers: HashSet::new(),
             irq_safe_fns: HashSet::new(),
             futamura_cache: HashMap::new(),
             futamura_compilers: HashMap::new(),
@@ -697,6 +701,7 @@ impl SinglePassCompiler {
             TokenKind::Match => "match".into(),
             TokenKind::Return => "return".into(),
             TokenKind::Device => "device".into(),
+            TokenKind::IrqController => "irq_controller".into(),
             TokenKind::IrqSafe => "irq_safe".into(),
             TokenKind::Requires => "requires".into(),
             TokenKind::Ensures => "ensures".into(),
@@ -1032,6 +1037,7 @@ impl SinglePassCompiler {
                 self.eat_optional_semi()
             }
             TokenKind::Device => self.parse_device_def(),
+            TokenKind::IrqController => self.parse_irq_controller_def(),
             TokenKind::Struct => self.parse_struct_def(),
             TokenKind::Enum => self.parse_enum_def(),
             TokenKind::Const => self.parse_top_const(false),
@@ -2801,6 +2807,84 @@ impl SinglePassCompiler {
         };
         hw_safety::validate_device_decl(&self.devices, &dev)?;
         self.devices.push(dev);
+        Ok(())
+    }
+
+    fn parse_irq_controller_def(&mut self) -> Result<(), Diagnostic> {
+        let ctrl_tok = self.expect(&TokenKind::IrqController, "`irq_controller`")?;
+        let (ctrl_name, name_span) = self.expect_ident("irq_controller")?;
+        self.expect(&TokenKind::At, "`@` before physical IRQ controller address range")?;
+        let base_tok = self.lexer.next_token()?;
+        let base_addr = match base_tok.kind {
+            TokenKind::Int(v) if v >= 0 => v as u64,
+            _ => {
+                return Err(Diagnostic::error(
+                    "E0511",
+                    format!("expected non-negative physical base address on irq_controller `{ctrl_name}`"),
+                    base_tok.span,
+                    "expected physical base address literal (e.g. `0x4000_2000`)",
+                ));
+            }
+        };
+        self.expect(&TokenKind::DotDot, "`..` in physical IRQ controller range `BASE..END`")?;
+        let end_tok = self.lexer.next_token()?;
+        let end_addr = match end_tok.kind {
+            TokenKind::Int(v) if v >= 0 => v as u64,
+            _ => {
+                return Err(Diagnostic::error(
+                    "E0511",
+                    format!("expected non-negative physical end address on irq_controller `{ctrl_name}`"),
+                    end_tok.span,
+                    "expected physical end address literal (e.g. `0x4000_2100`)",
+                ));
+            }
+        };
+        self.expect(&TokenKind::LBrace, "`{`")?;
+
+        // Expect a single `vectors N` field.
+        let (kw, kw_span) = self.expect_ident("`vectors`")?;
+        if kw != "vectors" {
+            return Err(Diagnostic::error(
+                "E0511",
+                format!("expected `vectors N` inside `irq_controller {ctrl_name}`, found `{kw}`"),
+                kw_span,
+                "expected `vectors <N>`",
+            ));
+        }
+        let vtok = self.lexer.next_token()?;
+        let num_vectors = match vtok.kind {
+            TokenKind::Int(v) if v >= 1 => v as u64,
+            TokenKind::Int(0) => {
+                return Err(Diagnostic::error(
+                    "E0511",
+                    format!("interrupt controller `{ctrl_name}` declares zero vectors"),
+                    vtok.span,
+                    "expected `vectors N` with `N >= 1`",
+                )
+                .with_fix(format!(
+                    "declare at least one vector, e.g. `vectors 16` on `irq_controller {ctrl_name}`"
+                )));
+            }
+            _ => {
+                return Err(Diagnostic::error(
+                    "E0511",
+                    format!("expected a positive integer vector count on `irq_controller {ctrl_name}`"),
+                    vtok.span,
+                    "expected `vectors <N>`",
+                ));
+            }
+        };
+        let close_tok = self.expect(&TokenKind::RBrace, "`}`")?;
+
+        let ctrl = IrqControllerDef {
+            name: ctrl_name,
+            base_addr,
+            end_addr,
+            num_vectors,
+            span: ctrl_tok.span.merge(name_span).merge(close_tok.span),
+        };
+        hw_safety::validate_irq_controller_decl(&self.irq_controllers, &ctrl)?;
+        self.irq_controllers.push(ctrl);
         Ok(())
     }
 
@@ -10229,7 +10313,7 @@ impl SinglePassCompiler {
             "target_abi" => {
                 let s = match self.target {
                     TargetOs::WindowsX86_64 => "win64",
-                    TargetOs::LinuxX86_64 | TargetOs::LinuxAarch64 | TargetOs::LinuxRiscv64 => "sysv",
+                    TargetOs::LinuxX86_64 | TargetOs::LinuxAarch64 | TargetOs::LinuxRiscv64 | TargetOs::BareMetalX86_64 => "sysv",
                 }
                 .to_string();
                 let id = self.intern_string(s.clone());
@@ -10256,7 +10340,7 @@ impl SinglePassCompiler {
             ),
             "simd_width_bits" => {
                 let w: i64 = match self.target {
-                    TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64 => {
+                    TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64 | TargetOs::BareMetalX86_64 => {
                         if self.cpu.avx512f {
                             512
                         } else if self.cpu.avx2 {
@@ -13313,6 +13397,12 @@ impl SinglePassCompiler {
                 | StdFn::DmaSubmit
                 | StdFn::DmaComplete
                 | StdFn::DmaFree
+                | StdFn::IrqClaim
+                | StdFn::IrqRelease
+                | StdFn::IrqEnable
+                | StdFn::IrqDisable
+                | StdFn::IrqAck
+                | StdFn::IrqPending
         ) {
             return self.parse_hw_dma_std_call(func, span);
         }
@@ -14451,6 +14541,174 @@ impl SinglePassCompiler {
                         args: vec![buf.sir],
                     },
                     Type::Void,
+                    None,
+                ))
+            }
+            StdFn::IrqClaim => {
+                let tok = self.lexer.next_token()?;
+                let ctrl_name = match tok.kind {
+                    TokenKind::Ident(s) | TokenKind::Str(s) => s,
+                    _ => {
+                        return Err(Diagnostic::error(
+                            "E0512",
+                            "`irq_claim(ControllerName)` expects a declared `irq_controller` identifier",
+                            tok.span,
+                            "expected `irq_controller` name",
+                        ));
+                    }
+                };
+                let end = self.expect(&TokenKind::RParen, "`)`")?;
+                let call_span = span.merge(end.span);
+                let Some(ctrl) = self.irq_controllers.iter().find(|c| c.name == ctrl_name).cloned() else {
+                    return Err(Diagnostic::error(
+                        "E0512",
+                        format!("unknown interrupt controller `{ctrl_name}` in `irq_claim`"),
+                        call_span,
+                        "controller is not declared",
+                    )
+                    .with_fix(format!(
+                        "declare `irq_controller {ctrl_name} @ 0x... .. 0x... {{ vectors N }}` at top level before claiming it"
+                    )));
+                };
+                if !self.claimed_irq_controllers.insert(ctrl_name.clone()) {
+                    return Err(Diagnostic::error(
+                        "E0512",
+                        format!(
+                            "interrupt controller `{ctrl_name}` is already claimed; exclusive single-claim capability forbids concurrent IRQ aliasing"
+                        ),
+                        call_span,
+                        "duplicate `irq_claim` while capability is still active",
+                    )
+                    .with_why(
+                        "In Rust, two drivers can fabricate aliasing raw IRQ controller pointers via `unsafe`. Golda enforces linear single-claim IRQ controller capabilities (`0% unsafe`).",
+                    )
+                    .with_fix(format!(
+                        "pass the existing `{ctrl_name}` capability or call `irq_release(...)` before re-claiming `{ctrl_name}`"
+                    )));
+                }
+                Ok(ExprOut::simple(
+                    SirExpr::StdCall {
+                        func: StdFn::IrqClaim,
+                        args: vec![SirExpr::Int(ctrl.base_addr as i64)],
+                    },
+                    Type::IrqCap(ctrl_name),
+                    None,
+                ))
+            }
+            StdFn::IrqRelease => {
+                let cap = self.parse_expr()?;
+                let end = self.expect(&TokenKind::RParen, "`)`")?;
+                let call_span = span.merge(end.span);
+                let Type::IrqCap(ctrl_name) = &cap.ty else {
+                    return Err(Diagnostic::error(
+                        "E0512",
+                        format!(
+                            "`irq_release(ctrl)` expects a linear `irq_controller` capability, found `{}`",
+                            cap.ty.display()
+                        ),
+                        call_span,
+                        "expected `irq_controller` capability",
+                    )
+                    .with_fix("pass the capability returned by `irq_claim(...)`, not a raw value"));
+                };
+                if let SirExpr::Var(s) = cap.sir {
+                    self.consume_linear_slot(s, call_span)?;
+                }
+                self.claimed_irq_controllers.remove(ctrl_name);
+                Ok(ExprOut::simple(
+                    SirExpr::StdCall {
+                        func: StdFn::IrqRelease,
+                        args: vec![cap.sir],
+                    },
+                    Type::Void,
+                    None,
+                ))
+            }
+            StdFn::IrqEnable | StdFn::IrqDisable => {
+                let is_disable = matches!(func, StdFn::IrqDisable);
+                let cap = self.parse_expr()?;
+                self.expect(&TokenKind::Comma, "`,` after controller capability in `irq_*`")?;
+                let vec_expr = self.parse_expr()?;
+                let end = self.expect(&TokenKind::RParen, "`)`")?;
+                let call_span = span.merge(end.span);
+                let Type::IrqCap(ref ctrl_name) = cap.ty else {
+                    return Err(Diagnostic::error(
+                        "E0512",
+                        format!(
+                            "`irq_{}(ctrl, vector)` expects a linear `irq_controller` capability as 1st argument, found `{}`",
+                            if is_disable { "disable" } else { "enable" },
+                            cap.ty.display()
+                        ),
+                        call_span,
+                        "expected `irq_controller` capability",
+                    )
+                    .with_fix("pass the capability returned by `irq_claim(...)` as the 1st argument"));
+                };
+                if let SirExpr::Var(s) = cap.sir {
+                    self.check_linear_alive(s, call_span)?;
+                }
+                let Some(ctrl) = self.irq_controllers.iter().find(|c| c.name == *ctrl_name).cloned() else {
+                    return Err(Diagnostic::error(
+                        "E0512",
+                        format!("unknown interrupt controller `{ctrl_name}`"),
+                        call_span,
+                        "controller not declared",
+                    ));
+                };
+                let vector = match vec_expr.comptime {
+                    Some(ComptimeVal::Int(v)) => v,
+                    _ => {
+                        return Err(Diagnostic::error(
+                            "E0512",
+                            format!(
+                                "`irq_{}(ctrl, vector)` vector must be a constant integer literal",
+                                if is_disable { "disable" } else { "enable" }
+                            ),
+                            call_span,
+                            "expected a constant vector index",
+                        )
+                        .with_fix("pass a compile-time constant vector (e.g. `3`)"));
+                    }
+                };
+                hw_safety::validate_irq_vector(&ctrl, vector, call_span)?;
+                Ok(ExprOut::simple(
+                    SirExpr::StdCall {
+                        func: if is_disable { StdFn::IrqDisable } else { StdFn::IrqEnable },
+                        args: vec![cap.sir, SirExpr::Int(vector)],
+                    },
+                    Type::Void,
+                    None,
+                ))
+            }
+            StdFn::IrqAck | StdFn::IrqPending => {
+                let is_pending = matches!(func, StdFn::IrqPending);
+                let cap = self.parse_expr()?;
+                let end = self.expect(&TokenKind::RParen, "`)`")?;
+                let call_span = span.merge(end.span);
+                let Type::IrqCap(ref ctrl_name) = cap.ty else {
+                    return Err(Diagnostic::error(
+                        "E0512",
+                        format!(
+                            "`irq_{}(ctrl)` expects a linear `irq_controller` capability, found `{}`",
+                            if is_pending { "pending" } else { "ack" },
+                            cap.ty.display()
+                        ),
+                        call_span,
+                        "expected `irq_controller` capability",
+                    )
+                    .with_fix("pass the capability returned by `irq_claim(...)`"));
+                };
+                if let SirExpr::Var(s) = cap.sir {
+                    self.check_linear_alive(s, call_span)?;
+                }
+                let _ = self.irq_controllers.iter().find(|c| c.name == *ctrl_name);
+                let result_ty = if is_pending { Type::Int(Interval::full_i64()) } else { Type::Void };
+                Ok(ExprOut::simple(
+                    SirExpr::StdCall {
+                        func: if is_pending { StdFn::IrqPending } else { StdFn::IrqAck },
+                        args: vec![cap.sir],
+                    },
+                    result_ty,
                     None,
                 ))
             }

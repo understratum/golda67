@@ -232,6 +232,14 @@ pub enum StdFn {
     DmaSubmit,
     DmaComplete,
     DmaFree,
+
+    // Interrupt-controller capabilities (`std.irq` / prelude)
+    IrqClaim,
+    IrqRelease,
+    IrqEnable,
+    IrqDisable,
+    IrqAck,
+    IrqPending,
 }
 
 impl StdFn {
@@ -471,6 +479,14 @@ impl StdFn {
             (None | Some("dma") | Some("hw"), "dma_complete") => Some(StdFn::DmaComplete),
             (None | Some("dma") | Some("hw"), "dma_free") => Some(StdFn::DmaFree),
 
+            // Interrupt-controller capabilities (`std.irq` / prelude)
+            (None | Some("irq") | Some("hw"), "irq_claim") => Some(StdFn::IrqClaim),
+            (None | Some("irq") | Some("hw"), "irq_release") => Some(StdFn::IrqRelease),
+            (None | Some("irq") | Some("hw"), "irq_enable") => Some(StdFn::IrqEnable),
+            (None | Some("irq") | Some("hw"), "irq_disable") => Some(StdFn::IrqDisable),
+            (None | Some("irq") | Some("hw"), "irq_ack") => Some(StdFn::IrqAck),
+            (None | Some("irq") | Some("hw"), "irq_pending") => Some(StdFn::IrqPending),
+
             _ => None,
         }
     }
@@ -487,6 +503,7 @@ impl StdFn {
             "buf_write", "buf_read", "buf_len", "buf_copy", "buf_fill", "free_buf",
             "claim_device", "release_device", "mmio_read", "mmio_write",
             "dma_alloc", "dma_read", "dma_write", "dma_submit", "dma_complete", "dma_free",
+            "irq_claim", "irq_release", "irq_enable", "irq_disable", "irq_ack", "irq_pending",
             "bytes_as_str", "str_len", "str_byte_at", "str_eq", "str_slice", "str_trim",
             "str_eq_ignore_case", "str_hash64", "parse_int", "parse_float",
             "fnv1a_64", "wyhash64", "splitmix64", "crc32", "crc32c",
@@ -540,6 +557,12 @@ impl StdFn {
                 | StdFn::DmaSubmit
                 | StdFn::DmaComplete
                 | StdFn::DmaFree
+                | StdFn::IrqClaim
+                | StdFn::IrqRelease
+                | StdFn::IrqEnable
+                | StdFn::IrqDisable
+                | StdFn::IrqAck
+                | StdFn::IrqPending
                 | StdFn::Assert
                 | StdFn::AssertEq
                 | StdFn::AssertNe

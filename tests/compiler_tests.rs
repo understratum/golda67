@@ -2413,6 +2413,156 @@ fn test_v06_zero_unsafe_driver_showcase_o0_to_o3_native_parity() {
 }
 
 #[test]
+fn test_v11_irq_controller_safety_model_e0511_e0512_and_baremetal_target() {
+    // Happy path: linear IRQ capability + vector mask/ack/pending compiles & runs on Linux.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        irq_controller Gic @ 0x4000_2000..0x4000_2100 { vectors 16 }
+        fn main() -> int {
+            let gic = irq_claim(Gic)
+            irq_enable(gic, 3)
+            irq_disable(gic, 5)
+            let pend = irq_pending(gic)
+            irq_ack(gic)
+            irq_release(gic)
+            return pend + 1
+        }
+        "#,
+        "irq_happy",
+    );
+    // `irq_pending` reads the (zeroed) BSS shadow, so `pend + 1` returns 1.
+    assert_eq!(code, 1, "IRQ controller happy path should exit with `pend + 1` = 1");
+
+    // E0511: overlapping IRQ controller apertures
+    expect_compile_err(
+        r#"
+        irq_controller A @ 0x4000_2000..0x4000_2100 { vectors 4 }
+        irq_controller B @ 0x4000_2080..0x4000_2200 { vectors 4 }
+        fn main() -> int { return 0 }
+        "#,
+        "E0511",
+    );
+
+    // E0511: zero vectors
+    expect_compile_err(
+        r#"
+        irq_controller Bad @ 0x4000_2000..0x4000_2100 { vectors 0 }
+        fn main() -> int { return 0 }
+        "#,
+        "E0511",
+    );
+
+    // E0512: duplicate `irq_claim` while capability is still active
+    expect_compile_err(
+        r#"
+        irq_controller Gic @ 0x4000_2000..0x4000_2100 { vectors 16 }
+        fn main() -> int {
+            let g1 = irq_claim(Gic)
+            let g2 = irq_claim(Gic)
+            irq_release(g1)
+            irq_release(g2)
+            return 0
+        }
+        "#,
+        "E0512",
+    );
+
+    // E0512: out-of-range IRQ vector
+    expect_compile_err(
+        r#"
+        irq_controller Gic @ 0x4000_2000..0x4000_2100 { vectors 4 }
+        fn main() -> int {
+            let g = irq_claim(Gic)
+            irq_enable(g, 9)
+            irq_release(g)
+            return 0
+        }
+        "#,
+        "E0512",
+    );
+
+    // E0512: unknown interrupt controller
+    expect_compile_err(
+        r#"
+        fn main() -> int {
+            let g = irq_claim(Nope)
+            irq_release(g)
+            return 0
+        }
+        "#,
+        "E0512",
+    );
+
+    // E0512: `irq_release` on a non-capability value
+    expect_compile_err(
+        r#"
+        irq_controller Gic @ 0x4000_2000..0x4000_2100 { vectors 16 }
+        fn main() -> int {
+            let g = irq_claim(Gic)
+            irq_release(3)
+            return 0
+        }
+        "#,
+        "E0512",
+    );
+
+    // E0201: use-after-release (linear capability consumed)
+    expect_compile_err(
+        r#"
+        irq_controller Gic @ 0x4000_2000..0x4000_2100 { vectors 16 }
+        fn main() -> int {
+            let g = irq_claim(Gic)
+            irq_release(g)
+            irq_enable(g, 3)
+            return 0
+        }
+        "#,
+        "E0201",
+    );
+
+    // Freestanding bare-metal target: builds a valid ELF64 with a `hlt` exit stub and NO
+    // dynamic interpreter (PT_INTERP), proving it is libc-free.
+    let bm_src = r#"
+        irq_controller Gic @ 0x4000_2000..0x4000_2100 { vectors 16 }
+        fn main() -> int {
+            let gic = irq_claim(Gic)
+            irq_enable(gic, 2)
+            irq_ack(gic)
+            irq_release(gic)
+            return 42
+        }
+        "#;
+    let art = golda::compile_source_with_options(
+        bm_src,
+        TargetOs::BareMetalX86_64,
+        CpuFeatures::baseline(),
+        golda::ast::OptTier::O3,
+        None,
+    )
+    .expect("bare-metal IRQ program should compile");
+    let bytes = &art.bytes;
+    assert_eq!(&bytes[0..4], b"\x7fELF", "bare-metal output must be an ELF64");
+    // `sti; hlt; jmp -2` freestanding exit stub is present.
+    assert!(
+        bytes.windows(4).any(|w| w == &[0xFB, 0xF4, 0xEB, 0xFE]),
+        "bare-metal binary must contain the `sti; hlt; jmp` exit stub"
+    );
+    // No PT_INTERP program header (freestanding: no libc/dynamic loader).
+    let phoff = u64::from_le_bytes(bytes[0x20..0x28].try_into().unwrap()) as usize;
+    let phentsize = u16::from_le_bytes(bytes[0x36..0x38].try_into().unwrap()) as usize;
+    let phnum = u16::from_le_bytes(bytes[0x44..0x46].try_into().unwrap()) as usize;
+    let mut has_interp = false;
+    for i in 0..phnum {
+        let off = phoff + i * phentsize;
+        let p_type = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        if p_type == 3 { // PT_INTERP
+            has_interp = true;
+        }
+    }
+    assert!(!has_interp, "bare-metal ELF must not have a PT_INTERP (libc) segment");
+}
+
+#[test]
 fn test_v07_futamura_1st_2nd_3rd_projections_and_comptime_params_o0_to_o3_parity() {
     let src = r#"
         fn interp_vm(code: &[int], x: int, y: int) -> int {
@@ -4436,7 +4586,7 @@ fn main() -> int {
         let scalar_src = "pure fn signed_hi(a: int, b: int) -> int { return @mul_hi64(a,b) }\npure fn unsigned_hi(a: int,b: int) -> int { return @umul_hi64(a,b) }\nfn main() -> int { return signed_hi(-1,2) }";
         let art = golda::compile_source_with_options(scalar_src,target,CpuFeatures::baseline(),OptTier::O0,None).unwrap();
         let (signed,unsigned) = match target {
-            TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64 => (vec![0x49,0xf7,0xea],vec![0x49,0xf7,0xe2]),
+            TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64 | TargetOs::BareMetalX86_64 => (vec![0x49,0xf7,0xea],vec![0x49,0xf7,0xe2]),
             TargetOs::LinuxAarch64 => (0x9b407c20u32.to_le_bytes().to_vec(),0x9bc07c20u32.to_le_bytes().to_vec()),
             TargetOs::LinuxRiscv64 => (0x02b51533u32.to_le_bytes().to_vec(),0x02b53533u32.to_le_bytes().to_vec()),
         };
