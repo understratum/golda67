@@ -322,7 +322,7 @@ impl Run<'_,'_,'_>{
             let index=if let Some(i)=self.cycles.iter().position(|c|self.equivalent(&c.input,&input)){i}else{
                 let output_words=g.f.params.iter().map(|(_,t,_)|if let Type::Sret(name)=t{self.contracts.structs[name.as_str()].fields.len()}else{0}).sum::<usize>();
                 let cost=(input.args.len()+output_words)*std::mem::size_of::<Argument>()+input.bytes.bytes()*2+input.memory.as_ref().map_or(0,|m|m.bytes())*2+256;
-                if self.cycles.len()>=256||self.state_bytes+self.cache_bytes+self.aggregate_bytes+self.cycle_bytes+cost>32*1024*1024{return Err(err(g.f,"recursive payload relation budget exceeded"));}
+                if self.cycles.len()>=256||self.state_bytes.checked_add(self.cache_bytes).and_then(|n|n.checked_add(self.aggregate_bytes)).and_then(|n|n.checked_add(self.cycle_bytes)).and_then(|n|n.checked_add(cost)).is_some_and(|n|n>32*1024*1024){return Err(err(g.f,"recursive payload relation budget exceeded"));}
                 self.cycle_bytes+=cost;self.cycle_changed=true;let i=self.cycles.len();let outputs=self.output_bottom(g.f,i);let reachable=self.projection(&input).1;self.cycles.push(Cycle {generations:input.generations,input,result:None,bytes:None,memory:None,outputs,reachable});i
             };
             let cycle=&self.cycles[index];
@@ -340,8 +340,9 @@ impl Run<'_,'_,'_>{
             return Ok(Some(result));
         }
         if self.active.len()>=32{if args.iter().any(|a|a.storage.is_some()){return Ok(None);}return Ok(Some(self.fallback(g.f,args,caller,check)?));}
-        let snapshot=args.len().checked_mul(std::mem::size_of::<Argument>()).and_then(|n|n.checked_add(caller.bytes.bytes()+caller.memory.as_ref().map_or(0,|m|m.bytes())+128));
-        let per=g.slots.checked_mul(std::mem::size_of::<Argument>()+64).and_then(|n|n.checked_add(caller.bytes.bytes()+caller.memory.as_ref().map_or(0,|m|m.bytes())+128));
+        let caller_state=caller.bytes.bytes().saturating_add(caller.memory.as_ref().map_or(0,|m|m.bytes())).saturating_add(128);
+        let snapshot=args.len().checked_mul(std::mem::size_of::<Argument>()).and_then(|n|n.checked_add(caller_state));
+        let per=g.slots.checked_mul(std::mem::size_of::<Argument>()+64).and_then(|n|n.checked_add(caller_state));
         let memory=per.and_then(|n|n.checked_mul(g.nodes.len()+3)).and_then(|n|snapshot.and_then(|s|n.checked_add(s))).and_then(|n|n.checked_add(self.state_bytes));
         if memory.and_then(|n|n.checked_add(self.cache_bytes)).and_then(|n|n.checked_add(self.aggregate_bytes)).and_then(|n|n.checked_add(self.cycle_bytes)).map_or(true,|n|n>32*1024*1024){return Err(err(g.f,"replay state memory budget exceeded"));}
         let previous=self.state_bytes;self.state_bytes=memory.unwrap();
@@ -478,12 +479,12 @@ impl Run<'_,'_,'_>{
                         let id=if let Some(id)=self.storage_ids.get(&key){*id}else{
                             let next=self.storage_ids.len();if next>=4096{return Err(err(g.f,"nominal stack identity budget exceeded"));}
                             let cost=key.0.len()*std::mem::size_of::<&str>()+96;
-                            if self.aggregate_bytes.checked_add(cost).and_then(|n|n.checked_add(self.state_bytes+self.cache_bytes+self.cycle_bytes)).is_none_or(|n|n>32*1024*1024){return Err(err(g.f,"nominal stack identity memory budget exceeded"));}
+                            if self.aggregate_bytes.checked_add(cost).and_then(|n|n.checked_add(self.state_bytes)).and_then(|n|n.checked_add(self.cache_bytes)).and_then(|n|n.checked_add(self.cycle_bytes)).is_none_or(|n|n>32*1024*1024){return Err(err(g.f,"nominal stack identity memory budget exceeded"));}
                             self.aggregate_bytes+=cost;self.storage_ids.insert(key,next);next
                         };
                         let fields=state.locals[slot].aggregate.map(|id|self.aggregates[id].fields.clone()).unwrap_or_else(||vec![Argument {invalid:true,..Argument::default()};count]);
                         let Some(memory)=&mut state.memory else{return Ok(None);};memory.stack.insert(id,crate::sir_loan_memory::Cell {summary:fields.iter().copied().reduce(Argument::join).unwrap_or_default(),words:fields});state.local_storage.insert(slot,id);let payload_bytes=memory.bytes();let copies=self.active.iter().map(|a|self.contracts.graphs[a.name].nodes.len()+3).sum::<usize>();
-                        if payload_bytes.checked_mul(copies).and_then(|n|n.checked_add(self.state_bytes+self.cache_bytes+self.cycle_bytes+self.aggregate_bytes)).is_none_or(|n|n>32*1024*1024){return Err(err(g.f,"nominal local payload-state budget exceeded"));}id
+                        if payload_bytes.checked_mul(copies).and_then(|n|n.checked_add(self.state_bytes)).and_then(|n|n.checked_add(self.cache_bytes)).and_then(|n|n.checked_add(self.cycle_bytes)).and_then(|n|n.checked_add(self.aggregate_bytes)).is_none_or(|n|n>32*1024*1024){return Err(err(g.f,"nominal local payload-state budget exceeded"));}id
                     };
                     Argument {storage:Some(id),..Argument::default()}
                 },
@@ -520,7 +521,7 @@ impl Run<'_,'_,'_>{
                     let zero=Argument {number:Some(0),..Argument::default()};
                     memory.cells[index]=crate::sir_loan_memory::Cell {summary:zero,words:len.filter(|n|*n<=4096).map(|n|vec![zero;n as usize]).unwrap_or_default()};memory.dirty[index]=true;
                     let payload_bytes=memory.bytes();let copies=self.active.iter().map(|a|self.contracts.graphs[a.name].nodes.len()+3).sum::<usize>();
-                    if payload_bytes.checked_mul(copies).and_then(|n|n.checked_add(self.state_bytes+self.cache_bytes+self.cycle_bytes+self.aggregate_bytes)).is_none_or(|n|n>32*1024*1024){return Err(err(g.f,"allocation payload-state budget exceeded"));}
+                    if payload_bytes.checked_mul(copies).and_then(|n|n.checked_add(self.state_bytes)).and_then(|n|n.checked_add(self.cache_bytes)).and_then(|n|n.checked_add(self.cycle_bytes)).and_then(|n|n.checked_add(self.aggregate_bytes)).is_none_or(|n|n>32*1024*1024){return Err(err(g.f,"allocation payload-state budget exceeded"));}
                     self.retire_locals(g.f,state,object)?;
                     state.generations|=object;self.layout.define(&mut state.bytes,object);
                     Argument {objects:object,loans:a.loans,shared:a.shared,length_loans:a.loans,length_shared:a.shared,length_objects:a.objects|a.descriptor.map_or(0,|d|d.object),length_dirty:a.loans!=0||a.shared!=0||a.length_dirty,descriptor:Some(Descriptor {object,offset:Some(0),generation:Some(e as *const _ as usize),bytes,len,stride:Some(8),encoding:crate::sir_descriptors::Encoding::Opaque,writable:true,token:Some(e as *const _ as usize)}),..Argument::default()}

@@ -1364,8 +1364,7 @@ pub fn verify_all_irq_safe_functions(
 
     // Prove call subgraph of `irq_safe` functions is strictly acyclic (zero unbounded stack recursion!)
     for start_name in irq_safe_names {
-        let mut path = Vec::new();
-        if let Some(cycle) = find_call_cycle(start_name, &call_graph, &mut path) {
+        if let Some(cycle) = find_call_cycle(start_name, &call_graph) {
             let span = call_graph
                 .get(start_name)
                 .map(|(sp, _)| *sp)
@@ -1388,26 +1387,61 @@ pub fn verify_all_irq_safe_functions(
     Ok(())
 }
 
+/// Iterative cycle finder for the `irq_safe` call graph. Non-recursive (avoids
+/// stack overflow on deep call chains) and O(V+E): colors nodes white/gray/black
+/// and detects a back edge to a gray node, returning the cycle path.
 fn find_call_cycle(
-    cur: &str,
+    start: &str,
     graph: &HashMap<String, (Span, Vec<String>)>,
-    stack: &mut Vec<String>,
 ) -> Option<Vec<String>> {
-    if let Some(pos) = stack.iter().position(|x| x == cur) {
-        let mut cyc = stack[pos..].to_vec();
-        cyc.push(cur.to_string());
-        return Some(cyc);
+    struct Frame<'a> {
+        callees: std::slice::Iter<'a, String>,
     }
-    let Some((_, callees)) = graph.get(cur) else {
+    let mut color: HashMap<String, u8> = HashMap::new(); // 0=white, 1=gray, 2=black
+    let mut path: Vec<String> = Vec::new(); // gray nodes on the current DFS path
+    let Some((_, start_callees)) = graph.get(start) else {
         return None;
     };
-    stack.push(cur.to_string());
-    for next in callees {
-        if let Some(c) = find_call_cycle(next, graph, stack) {
-            return Some(c);
+    color.insert(start.to_string(), 1);
+    path.push(start.to_string());
+    let mut stack: Vec<Frame> = vec![Frame {
+        callees: start_callees.iter(),
+    }];
+    while let Some(frame) = stack.last_mut() {
+        if let Some(next) = frame.callees.next() {
+            let next = next.clone();
+            match color.get(&next).copied().unwrap_or(0) {
+                1 => {
+                    // Back edge: `next` is already gray on the current path.
+                    if let Some(pos) = path.iter().position(|x| x == &next) {
+                        let mut cyc = path[pos..].to_vec();
+                        cyc.push(next.clone());
+                        return Some(cyc);
+                    }
+                    return Some(vec![next.clone(), next.clone()]);
+                }
+                0 => {
+                    color.insert(next.clone(), 1);
+                    path.push(next.clone());
+                    match graph.get(&next) {
+                        Some((_, cs)) => {
+                            stack.push(Frame { callees: cs.iter() });
+                        }
+                        None => {
+                            // Dead end (not an irq_safe callee): no cycle through it.
+                            color.insert(next.clone(), 2);
+                            path.pop();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            // Frame exhausted: mark black and backtrack.
+            color.insert(path.pop().unwrap_or_default(), 2);
+            stack.pop();
         }
     }
-    stack.pop();
     None
 }
 
