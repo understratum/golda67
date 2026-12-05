@@ -1016,7 +1016,7 @@ pub(crate) fn verify<'a>(f:&'a SirFunc,nodes:&[Node<'_>],effects:&crate::sir_eff
     let mut field_types=vec![None;field_count];
     for(slot,l)in f.locals.iter().enumerate(){if places[slot]!=0{if let Some((base,n))=parts[places[slot].trailing_zeros() as usize]{let ty=match &l.ty{Type::Sret(name)=>Type::Struct(name.clone()),other=>other.clone()};for index in 0..n{field_types[base+index]=layouts.field(&ty,index);}}}}
 
-    let bytes=size.checked_add(cells).and_then(|n|n.checked_add(field_count)).and_then(|n|n.checked_mul(std::mem::size_of::<Value>())).and_then(|n|n.checked_add(field_count+f.locals.len())).and_then(|n|n.checked_mul(blocks.len().max(1)));
+    let bytes=size.checked_add(cells).and_then(|n|n.checked_add(field_count)).and_then(|n|n.checked_mul(std::mem::size_of::<Value>())).and_then(|n|n.checked_add(field_count)).and_then(|n|n.checked_add(f.locals.len())).and_then(|n|n.checked_mul(blocks.len().max(1)));
     if bytes.map_or(true,|n|n>64*1024*1024){return Err(error(f,"borrow-state memory budget exceeded"));}
     let byte_layout=crate::sir_byte_masks::Layout::new(f,&places,cells,layouts)?;
     let byte_initial=byte_layout.initial();

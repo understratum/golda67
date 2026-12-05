@@ -620,13 +620,39 @@ impl MixEnv {
     }
 }
 
-fn intern_str(pool: &mut Vec<String>, s: &str) -> usize {
-    if let Some(pos) = pool.iter().position(|x| x == s) {
-        pos
-    } else {
-        let id = pool.len();
-        pool.push(s.to_string());
+/// Hash-consing interning table for string constants: O(1) lookup instead of
+/// the O(n) linear scan previously used. Produces global `prog_strings` IDs
+/// directly (offset by the pool size at construction), so no post-hoc remapping
+/// is needed when the interned strings are flushed into the global pool.
+struct StrInterner {
+    offset: usize,
+    pool: Vec<String>,
+    index: std::collections::HashMap<String, usize>,
+}
+
+impl StrInterner {
+    fn new(offset: usize) -> Self {
+        StrInterner {
+            offset,
+            pool: Vec::new(),
+            index: std::collections::HashMap::new(),
+        }
+    }
+
+    fn intern(&mut self, s: &str) -> usize {
+        if let Some(&id) = self.index.get(s) {
+            return id;
+        }
+        let id = self.offset + self.pool.len();
+        self.pool.push(s.to_string());
+        self.index.insert(s.to_string(), id);
         id
+    }
+
+    /// Append interned strings to the global pool. IDs are already global
+    /// (computed as `offset + local_index`), so no remapping is required.
+    fn flush(&mut self, prog_strings: &mut Vec<String>) {
+        prog_strings.extend(self.pool.drain(..));
     }
 }
 
@@ -638,6 +664,7 @@ fn specialize_with_bta(
     prog_strings: &mut Vec<String>,
     report: &mut SuperoptReport,
 ) -> SirFunc {
+    let mut interner = StrInterner::new(prog_strings.len());
     let mut env = MixEnv::default();
     let mut locals = interp.locals.clone();
     let mut new_params = Vec::new();
@@ -657,7 +684,7 @@ fn specialize_with_bta(
                         env.bools.insert(*pslot, *b);
                     }
                     StaticVal::Str(s) => {
-                        let sid = intern_str(prog_strings, s);
+                        let sid = interner.intern(s);
                         env.strs.insert(*pslot, sid);
                     }
                     StaticVal::IntArray(arr) => {
@@ -694,7 +721,7 @@ fn specialize_with_bta(
                     init: SirExpr::Bool(b),
                 }),
                 StaticVal::Str(s) => {
-                    let sid = intern_str(prog_strings, &s);
+                    let sid = interner.intern(&s);
                     prologue_inits.push(SirStmt::Let {
                         slot: pslot,
                         init: SirExpr::StrId(sid),
@@ -741,6 +768,11 @@ fn specialize_with_bta(
 
     // Prune dead `Let`/`Assign` to slots that were fully folded away (never read dynamically!)
     prune_unused_static_slots(&mut body, &new_params, &mut locals);
+
+    // Flush interned string constants into the global pool. IDs were computed
+    // as `offset + local_index` at intern time, so they already resolve
+    // correctly against the extended pool — no remapping needed.
+    interner.flush(prog_strings);
 
     SirFunc {
         name: target_name,

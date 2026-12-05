@@ -162,6 +162,9 @@ pub struct SinglePassCompiler {
     tier: OptTier,
     fast_math_depth: usize,
     structs: Vec<StructDef>,
+    // O(1) index of struct names for `ensure_std_type_loaded` / duplicate checks,
+    // avoiding O(n) linear scans over `structs` on every type reference.
+    struct_names: std::collections::HashSet<String>,
     enums: Vec<EnumDef>,
     consts: HashMap<String, ComptimeVal>,
     macros: HashMap<String, MacroDef>,
@@ -274,6 +277,7 @@ impl SinglePassCompiler {
             tier,
             fast_math_depth: 0,
             structs: Vec::new(),
+            struct_names: std::collections::HashSet::new(),
             enums: Vec::new(),
             consts,
             macros: HashMap::new(),
@@ -409,7 +413,7 @@ impl SinglePassCompiler {
     }
 
     fn ensure_std_type_loaded(&mut self, type_name: &str) -> Result<(), Diagnostic> {
-        if self.structs.iter().any(|s| s.name == type_name) {
+        if self.struct_names.contains(type_name) {
             return Ok(());
         }
         if let Some(spec) = crate::std_catalog::find_module_defining_type(type_name) {
@@ -1916,6 +1920,7 @@ impl SinglePassCompiler {
                 logical_fields,
             },
         );
+        self.struct_names.insert(name.clone());
         self.structs.push(StructDef {
             name,
             fields: flat_fields,
@@ -2013,6 +2018,7 @@ impl SinglePassCompiler {
                 &self.structs,
                 full_span,
             )?;
+            self.struct_names.insert(sdef.name.clone());
             self.structs.push(sdef);
             self.adts.insert(name, adt);
         } else {

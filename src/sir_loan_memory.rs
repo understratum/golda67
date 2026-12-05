@@ -27,7 +27,7 @@ pub(crate) fn after_free(may_live:u128,targets:u128)->u128{
     if targets.count_ones()==1{may_live&!targets}else{may_live}
 }
 impl Memory {
-    pub fn bytes(&self)->usize{self.cells.iter().map(|c|64+c.words.len()*std::mem::size_of::<Argument>()).sum::<usize>()+self.dirty.len()+self.stack.values().map(|c|64+c.words.len()*std::mem::size_of::<Argument>()).sum::<usize>()}
+    pub fn bytes(&self)->usize{let cell=|c:&Cell|c.words.len().checked_mul(std::mem::size_of::<Argument>()).and_then(|n|n.checked_add(64)).unwrap_or(usize::MAX);self.cells.iter().map(cell).sum::<usize>().saturating_add(self.dirty.len()).saturating_add(self.stack.values().map(cell).sum::<usize>())}
     pub fn join(&mut self,b:&Self)->bool{
         let mut changed=false;let live=self.may_live|b.may_live;changed|=live!=self.may_live;self.may_live=live;let renewed=self.renewed|b.renewed;changed|=renewed!=self.renewed;self.renewed=renewed;
         for (a,b) in self.cells.iter_mut().zip(&b.cells){
