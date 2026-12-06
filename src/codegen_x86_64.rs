@@ -10,7 +10,7 @@ use crate::pe64::{compute_pe_layout, emit_pe64, WinImport};
 use crate::stdlib::StdFn;
 use crate::superopt::magic_signed_i64;
 
-const BSS_TOTAL_SIZE: usize = 16 * 1024 * 1024; // 16 MB demand-paged arena + scratch space (0 disk bytes!)
+const BSS_TOTAL_SIZE: usize = 0x1024_0000; // ~16.75 MB demand-paged arena + scratch + scheduler (0 disk bytes!)
 // BSS layout offsets:
 // 0x0000..0x0100: Scratch I/O & formatting space (fmt buf, Win32 bytes_written, QPC counter)
 // 0x0100..0x0108: Bump allocator current offset (starts at 0x1000)
@@ -24,6 +24,12 @@ const ARENA_START:usize=0x1000;
 const ARENA_END:usize=0x800000;
 // 0xC00008..: reserved IRQ-controller shadow (disjoint from MMIO shadow & arena)
 const IRQ_BSS_BASE:usize=0xC00008;
+// 0x1020000..0x1024000: Phase-2 deterministic cooperative scheduler state
+// (task table + counters), disjoint from arena, MMIO shadow & IRQ shadow.
+const SCHEDULER_BSS_BASE:usize=0x1020000;
+// Channel table base: immediately after the scheduler block (0x20 header +
+// 256*32-byte task entries = 0x2020 bytes).
+const CHANNEL_BSS_BASE:usize=0x1020000+0x2020;
 
 #[derive(Debug, Clone, Copy)]
 enum RelocKind {
@@ -3599,7 +3605,7 @@ impl CodegenX86_64 {
                 // Phase-1 futures resolve eagerly: the future slot holds the
                 // resolved value, so `await` is a plain load of that value.
                 let inner_ty = match &func.locals[*future_slot].ty {
-                    Type::Future(t) => t,
+                    Type::Future(t, _) => t,
                     other => other,
                 };
                 if matches!(inner_ty, Type::Str | Type::Ref(_) | Type::Slice { .. }) {
@@ -6874,6 +6880,113 @@ impl CodegenX86_64 {
                 // Read pending-interrupt status from controller pending register (offset 0x8).
                 self.emit_expr(&args[0], func, name_to_idx); // rax = cap
                 self.emit(&[0x8B, 0x40, 0x08]); // mov eax, dword ptr [rax + 8]
+            }
+            // ---- Phase-2 deterministic cooperative scheduler (`std.sched`) ----
+            // Every helper receives the BSS scheduler-state base in `r10`.
+            StdFn::SchedSpawn => {
+                // rdi = ready_after, rsi = value; r10 = base; -> rax = handle
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+                self.emit_expr(&args[1], func, name_to_idx);
+                self.emit(&[0x48, 0x89, 0xC6]); // mov rsi, rax  (ModRM reg=rax, rm=rsi)
+                self.emit_lea_r10_bss(SCHEDULER_BSS_BASE);
+                self.emit_call_rt("__rt_sched_spawn");
+            }
+            StdFn::SchedPoll | StdFn::SchedValue => {
+                // arg = &Future[int] (a SharedBorrow: rax = slot ptr). Load the
+                // handle from the slot, then dispatch.
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x48, 0x8B, 0x38]); // mov rdi, [rax] (handle)
+                self.emit_lea_r10_bss(SCHEDULER_BSS_BASE);
+                self.emit_call_rt(if matches!(sfn, StdFn::SchedPoll) {
+                    "__rt_sched_poll"
+                } else {
+                    "__rt_sched_value"
+                });
+            }
+            StdFn::SchedYield | StdFn::SchedRun => {
+                self.emit_lea_r10_bss(SCHEDULER_BSS_BASE);
+                self.emit_call_rt(if matches!(sfn, StdFn::SchedYield) {
+                    "__rt_sched_yield"
+                } else {
+                    "__rt_sched_run"
+                });
+            }
+            StdFn::SchedSelect2 => {
+                // rdi = handle a, rsi = handle b; r10 = base; -> rax = 0/1/-1
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x48, 0x8B, 0x38]); // mov rdi, [rax]
+                self.emit_expr(&args[1], func, name_to_idx);
+                self.emit(&[0x48, 0x8B, 0x30]); // mov rsi, [rax]
+                self.emit_lea_r10_bss(SCHEDULER_BSS_BASE);
+                self.emit_call_rt("__rt_sched_select2");
+            }
+            StdFn::SchedSelect3 => {
+                // rdi = a, rsi = b, rdx = c; r10 = base; -> rax = 0/1/2/-1
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x48, 0x8B, 0x38]); // mov rdi, [rax]
+                self.emit_expr(&args[1], func, name_to_idx);
+                self.emit(&[0x48, 0x8B, 0x30]); // mov rsi, [rax]
+                self.emit_expr(&args[2], func, name_to_idx);
+                self.emit(&[0x48, 0x8B, 0x10]); // mov rdx, [rax]  (ModRM reg=rdx, rm=rax)
+                self.emit_lea_r10_bss(SCHEDULER_BSS_BASE);
+                self.emit_call_rt("__rt_sched_select3");
+            }
+            StdFn::SchedFree => {
+                // `free(f)` consumes a linear `Future[int]` handle. The handle is
+                // just an index into the BSS task table (reclaimed at program
+                // end), so dropping it is an ownership no-op: evaluate the moved
+                // argument for side effects and return a void result.
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x48, 0x31, 0xC0]); // xor rax, rax  (void result)
+            }
+            StdFn::SchedCancel => {
+                // `cancel(f)` consumes a linear `Future[int]/pending` handle,
+                // marks the BSS task cancelled (state=4), and returns the same
+                // handle typed `Future[int]/cancelled` for deterministic drop.
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax  (handle)
+                self.emit_lea_r10_bss(SCHEDULER_BSS_BASE);
+                self.emit_call_rt("__rt_sched_cancel");
+            }
+            StdFn::ChanCreate => {
+                // `create()` -> Chan[int]/open. r10 = channel BSS base; rax = handle.
+                self.emit_lea_r10_bss(CHANNEL_BSS_BASE);
+                self.emit_call_rt("__rt_chan_create");
+            }
+            StdFn::ChanSend => {
+                // `send(&mut Chan[int]/open, value)`: rdi = handle (loaded from
+                // the &mut slot), rsi = value, r10 = base; rax = 0/1.
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x48, 0x8B, 0x38]); // mov rdi, [rax]  (handle)
+                self.emit_expr(&args[1], func, name_to_idx);
+                self.emit(&[0x48, 0x89, 0xC6]); // mov rsi, rax  (value)
+                self.emit_lea_r10_bss(CHANNEL_BSS_BASE);
+                self.emit_call_rt("__rt_chan_send");
+            }
+            StdFn::ChanReceive => {
+                // `receive(&mut Chan[int]/open)`: rdi = handle (from the &mut
+                // slot), r10 = base; rax = buffered value (0 if empty).
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x48, 0x8B, 0x38]); // mov rdi, [rax]  (handle)
+                self.emit_lea_r10_bss(CHANNEL_BSS_BASE);
+                self.emit_call_rt("__rt_chan_receive");
+            }
+            StdFn::ChanClose => {
+                // `close(Chan[int]/open)` consumes the open handle, marks the
+                // BSS entry closed, and returns the same handle typed
+                // `Chan[int]/closed`.
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax  (handle)
+                self.emit_lea_r10_bss(CHANNEL_BSS_BASE);
+                self.emit_call_rt("__rt_chan_close");
+            }
+            StdFn::ChanFree => {
+                // `free(c)` consumes a linear channel handle. The handle is an
+                // index into the BSS channel table (reclaimed at program end),
+                // so dropping it is an ownership no-op.
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x48, 0x31, 0xC0]); // xor rax, rax  (void result)
             }
             StdFn::BufLen => {
                 self.emit_expr(&args[0], func, name_to_idx);

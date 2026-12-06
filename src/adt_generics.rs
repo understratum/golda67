@@ -92,7 +92,8 @@ pub fn mangle_type(ty: &Type) -> String {
         }
         Type::AbiWord {view,lane}=>format!("__lane_{lane}_{}",view.display()),
         Type::Sret(s)=>format!("__out_{s}"),
-        Type::Future(inner)=>format!("Fut_{}", mangle_type(inner)),
+        Type::Future(inner, _)=>format!("Fut_{}", mangle_type(inner)),
+        Type::Chan(inner, ph)=>format!("Chan_{}{}", match ph { crate::ast::ChanPhase::Open => "O", crate::ast::ChanPhase::Closed => "C" }, mangle_type(inner)),
         Type::Struct(s) | Type::Enum(s) => s.clone(),
     }
 }

@@ -20,8 +20,8 @@ impl<'a> Layouts<'a> {
             Type::Struct(name)=>*self.bytes.get(name.as_str()).ok_or_else(||err("unknown struct layout"))?,
             Type::BitInt {bits,..}=>usize::from(*bits).div_ceil(8).next_power_of_two(),
             Type::F32=>4,Type::I64x4|Type::F64x4=>32,Type::Str|Type::Slice {..}|Type::Ref(_)=>16,Type::Void=>0,
-            Type::AbiWord {..}|Type::Sret(_)|Type::Int(_)|Type::Float(_)|Type::Bool|Type::OwnedBuf|Type::DmaBuf|Type::DmaInFlight|Type::DeviceCap(_)|Type::IrqCap(_)|Type::Enum(_)=>8,
-            Type::Future(inner)=>self.bytes(inner)?,
+            Type::AbiWord {..}|Type::Sret(_)|Type::Int(_)|Type::Float(_)|Type::Bool|Type::OwnedBuf|Type::DmaBuf|Type::DmaInFlight|Type::DeviceCap(_)|Type::IrqCap(_)|Type::Chan(..)|Type::Enum(_)=>8,
+            Type::Future(inner, _)=>self.bytes(inner)?,
             Type::Array(..)=>unreachable!(),
         };
         base.checked_mul(mult).ok_or_else(||err("type layout size overflow"))

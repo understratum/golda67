@@ -9,7 +9,7 @@ impl Class {pub(crate) fn words(self)->usize{match self{Self::Void=>0,Self::Word
 pub(crate) fn class(t:&Type)->Option<Class>{Some(match t{
     Type::Void=>Class::Void,
     Type::Str|Type::Slice {..}|Type::Ref(_)=>Class::View,
-    Type::AbiWord {..}|Type::Sret(_)|Type::Int(_)|Type::BitInt {..}|Type::Bool|Type::Float(_)|Type::F32|Type::Enum(_)|Type::OwnedBuf|Type::DmaBuf|Type::DmaInFlight|Type::DeviceCap(_)|Type::IrqCap(_)|Type::Future(_)=>Class::Word,
+    Type::AbiWord {..}|Type::Sret(_)|Type::Int(_)|Type::BitInt {..}|Type::Bool|Type::Float(_)|Type::F32|Type::Enum(_)|Type::OwnedBuf|Type::DmaBuf|Type::DmaInFlight|Type::DeviceCap(_)|Type::IrqCap(_)|Type::Chan(..)|Type::Future(..)=>Class::Word,
     Type::Array(..)|Type::Struct(_)|Type::I64x4|Type::F64x4=>return None,
 })}
 pub(crate) fn parameter(t:&Type,structs:&[StructDef])->Option<Class>{

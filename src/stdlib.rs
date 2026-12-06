@@ -240,6 +240,29 @@ pub enum StdFn {
     IrqDisable,
     IrqAck,
     IrqPending,
+
+    // Phase-2 deterministic cooperative scheduler (`std.async`)
+    // Single-threaded poll/yield/select over a set of linear `Future[T]`
+    // handles stored in a demand-paged BSS task table. No real concurrency.
+    SchedSpawn,     // spawn(ready_after, value) -> Future[int]
+    SchedPoll,      // poll(&Future[int]) -> int  (0 pending, 1 ready)
+    SchedValue,     // value(&Future[int]) -> int  (resolved value, 0 if not ready)
+    SchedYield,     // yield() -> int  (1 if a scheduler run is active)
+    SchedSelect2,   // select2(&a, &b) -> int  (0/1 ready index, -1 none)
+    SchedSelect3,   // select3(&a, &b, &c) -> int  (0/1/2 ready index, -1 none)
+    SchedRun,       // run() -> int  (number of tasks driven to completion)
+    SchedFree,      // free(Future[int]) -> ()  (drop a linear future handle)
+    SchedCancel,    // cancel(Future[int]/pending) -> Future[int]/cancelled  (Phase-3 cancellation)
+
+    // Phase-3 phase-typed channels (`std.chan`)
+    // Linear `Chan[T]` handles with an Open/Closed phase, backed by a BSS
+    // single-slot rendezvous table. `chan_close` transitions Open -> Closed;
+    // a closed channel may only be freed.
+    ChanCreate,     // create() -> Chan[int]/open
+    ChanSend,       // send(&mut Chan[int]/open, value) -> int  (1 buffered, 0 full)
+    ChanReceive,    // receive(&mut Chan[int]/open) -> int  (value, 0 if empty)
+    ChanClose,      // close(Chan[int]/open) -> Chan[int]/closed
+    ChanFree,       // free(Chan[int]/{open,closed}) -> ()
 }
 
 impl StdFn {
@@ -487,6 +510,24 @@ impl StdFn {
             (None | Some("irq") | Some("hw"), "irq_ack") => Some(StdFn::IrqAck),
             (None | Some("irq") | Some("hw"), "irq_pending") => Some(StdFn::IrqPending),
 
+            // Phase-2 deterministic cooperative scheduler (`std.sched`)
+            (Some("sched"), "spawn") => Some(StdFn::SchedSpawn),
+            (Some("sched"), "poll") => Some(StdFn::SchedPoll),
+            (Some("sched"), "value") => Some(StdFn::SchedValue),
+            (Some("sched"), "yield") => Some(StdFn::SchedYield),
+            (Some("sched"), "select2") => Some(StdFn::SchedSelect2),
+            (Some("sched"), "select3") => Some(StdFn::SchedSelect3),
+            (Some("sched"), "run") => Some(StdFn::SchedRun),
+            (Some("sched"), "free") => Some(StdFn::SchedFree),
+            (Some("sched"), "cancel") => Some(StdFn::SchedCancel),
+
+            // Phase-3 phase-typed channels (`std.chan`)
+            (Some("chan"), "create") => Some(StdFn::ChanCreate),
+            (Some("chan"), "send") => Some(StdFn::ChanSend),
+            (Some("chan"), "receive") => Some(StdFn::ChanReceive),
+            (Some("chan"), "close") => Some(StdFn::ChanClose),
+            (Some("chan"), "free") => Some(StdFn::ChanFree),
+
             _ => None,
         }
     }
@@ -511,6 +552,7 @@ impl StdFn {
             "empty_buf", "try_resize_buf", "host_create_new", "host_rename_new", "host_clock_read", "clock_ns", "rdtsc", "getpid", "file_exists", "file_size", "write_file",
             "spin_loop_hint", "atomic_load", "atomic_store", "atomic_fetch_add", "atomic_cas",
             "black_box", "exit", "assert", "assert_eq", "assert_ne",
+            "spawn", "poll", "value", "yield", "select2", "select3", "sched_run", "sched_free",
         ]
     }
 
@@ -568,6 +610,14 @@ impl StdFn {
                 | StdFn::AssertNe
                 | StdFn::SliceFromBuf
                 | StdFn::SliceSet { .. }
+                | StdFn::SchedSpawn
+                | StdFn::SchedPoll
+                | StdFn::SchedValue
+                | StdFn::SchedYield
+                | StdFn::SchedSelect2
+                | StdFn::SchedSelect3
+                | StdFn::SchedRun
+                | StdFn::SchedFree
         )
     }
 

@@ -58,7 +58,7 @@ impl<'a> Graph<'a> {
             SirExpr::Var(s)=>return self.f.locals[*s].ty.is_linear(),
             SirExpr::Call {func_name,..}=>return self.funcs[func_name.as_str()].ret_ty.is_linear(),
             SirExpr::Await { future_slot } => return match &self.f.locals[*future_slot].ty {
-                Type::Future(inner) => inner.is_linear(),
+                Type::Future(inner, _) => inner.is_linear(),
                 _ => false,
             },
             SirExpr::Select {then_val,..}=>e=then_val,
@@ -197,7 +197,7 @@ impl<'a> Graph<'a> {
                         // treated as a linear move of an Int slot.
                         let ret_linear = if self.f.is_async {
                             match &self.f.ret_ty {
-                                Type::Future(inner) => inner.is_linear(),
+                                Type::Future(inner, _) => inner.is_linear(),
                                 _ => self.f.ret_ty.is_linear(),
                             }
                         } else {
