@@ -41,6 +41,7 @@ mod soft_fma_x86;
 mod host_runtime_x86;
 mod async_scheduler_x86;
 mod async_channels_x86;
+mod par_threads_x86;
 mod windows_memory_x86;
 mod windows_file_x86;
 mod windows_context_x86;

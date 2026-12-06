@@ -25,6 +25,7 @@ fn intrinsic_may_write(func:StdFn)->bool {
         SchedSpawn|SchedPoll|SchedValue|SchedYield|SchedSelect2|SchedSelect3|SchedRun|SchedFree|SchedCancel=>true,
         ChanCreate|ChanSend|ChanReceive|ChanClose|ChanFree=>true,
         IoFuture|IrqFuture|SchedIoPoll=>true,
+        SchedMmap|SchedFork|SchedWait|SchedStore=>true,
         HostEnvCount|HostEnvAt|HostArgCount|HostArgAt|Print|Println|Eprintln|PrintInt|PrintHex|PrintBool|Abs|Min|Max|Clamp|Pow|
         Isqrt|Gcd|Lcm|DivOr|ModOr|DivCeil|ModPow|Fib|Factorial|Binom|IsPrime|
         SinFixed|CosFixed|Lerp|WrappingAdd|WrappingMul|SaturatingAdd|SaturatingSub|
@@ -40,7 +41,7 @@ fn intrinsic_may_write(func:StdFn)->bool {
         SliceGet {..}|SliceSum {..}|Fabs|Ffloor|Fceil|Ftrunc|Fround|Fmin|Fmax|Copysign|
         SpinLoopHint|AtomicLoad|GetPid|FileExists|FileSize|BytesAsStr|StrSlice|StrTrim|StrEqIgnoreCase|
         StrHash64|FatPtrRawPtr|FatPtrRawLen|FatPtrMake|SliceSubslice {..}|MulHi64|UMulHi64|
-        MmioRead|DmaRead|IrqPending=>false,
+        MmioRead|DmaRead|IrqPending|SchedLoad=>false,
     }
 }
 fn propagate(writes:&mut [bool],callers:&[Vec<usize>],mut fuel:usize)->Result<(),Diagnostic>{

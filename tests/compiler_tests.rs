@@ -5515,3 +5515,140 @@ fn test_io_future_await_not_folded_runtime_resolved() {
     );
     assert_eq!(code, 1, "io_future await must resolve at runtime to 1");
 }
+
+// ===================== Phase-6: deterministic multi-core =====================
+
+#[test]
+fn test_phase6_fork_shared_mmap_roundtrip() {
+    // 6a: fork a child that writes a value into a shared mmap region; the
+    // parent waits and reads it back. Cross-process visibility proves the
+    // MAP_SHARED mapping + wait4 join barrier work.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let base = std.sched.mmap(16)
+            if base < 0 {
+                return -1
+            }
+            let pid = std.sched.fork()
+            if pid == 0 {
+                std.sched.store(base + 0, 42)
+                exit(0)
+            }
+            std.sched.wait()
+            let v = std.sched.load(base + 0)
+            return v
+        }
+        "#,
+        "p6_roundtrip",
+    );
+    assert_eq!(code, 42, "child store must be visible to parent via shared mmap");
+}
+
+#[test]
+fn test_phase6_parallel_reduce_deterministic_across_workers() {
+    // 6a: index-partitioned workers + fixed-order combine => the sum is
+    // identical regardless of worker count (deterministic multi-core).
+    let template = r#"
+        fn main() -> int {
+            let n = 4096
+            let workers = WORKERS
+            let base = std.sched.mmap(workers * 8)
+            if base < 0 {
+                return -1
+            }
+            let mut i = 0
+            while i < workers {
+                let pid = std.sched.fork()
+                if pid == 0 {
+                    let cs = i * (n / workers)
+                    let ce = if i + 1 == workers { n } else { (i + 1) * (n / workers) }
+                    let mut acc = 0
+                    let mut k = cs
+                    while k < ce {
+                        acc = acc + (k * 7 + 3)
+                        k = k + 1
+                    }
+                    std.sched.store(base + i * 8, acc)
+                    exit(0)
+                }
+                i = i + 1
+            }
+            let mut w = 0
+            while w < workers {
+                std.sched.wait()
+                w = w + 1
+            }
+            let mut sum = 0
+            i = 0
+            while i < workers {
+                sum = sum + std.sched.load(base + i * 8)
+                i = i + 1
+            }
+            println(sum)
+            return 0
+        }
+        "#;
+    let expected = "58718208";
+    let mut results = Vec::new();
+    for workers in [1u32, 2, 4] {
+        let src = template.replace("WORKERS", &workers.to_string());
+        let (_code, stdout) = compile_and_run_linux(&src, &format!("p6_par{}", workers));
+        let s = stdout.trim().to_string();
+        assert_eq!(s, expected, "workers={workers} must produce the deterministic sum");
+        results.push(s);
+    }
+    assert_eq!(results[0], results[1], "1 vs 2 workers must agree");
+    assert_eq!(results[1], results[2], "2 vs 4 workers must agree");
+}
+
+#[test]
+fn test_phase6_parallel_reduce_stable_across_runs() {
+    // 6a: the same parallel reduction must be stable across repeated runs
+    // (kernel scheduling must not affect the result).
+    let src = r#"
+        fn main() -> int {
+            let n = 4096
+            let workers = 4
+            let base = std.sched.mmap(workers * 8)
+            if base < 0 {
+                return -1
+            }
+            let mut i = 0
+            while i < workers {
+                let pid = std.sched.fork()
+                if pid == 0 {
+                    let cs = i * (n / workers)
+                    let ce = if i + 1 == workers { n } else { (i + 1) * (n / workers) }
+                    let mut acc = 0
+                    let mut k = cs
+                    while k < ce {
+                        acc = acc + (k * 7 + 3)
+                        k = k + 1
+                    }
+                    std.sched.store(base + i * 8, acc)
+                    exit(0)
+                }
+                i = i + 1
+            }
+            let mut w = 0
+            while w < workers {
+                std.sched.wait()
+                w = w + 1
+            }
+            let mut sum = 0
+            i = 0
+            while i < workers {
+                sum = sum + std.sched.load(base + i * 8)
+                i = i + 1
+            }
+            println(sum)
+            return 0
+        }
+        "#;
+    let expected = "58718208";
+    for run in 0..3 {
+        let (_code, stdout) = compile_and_run_linux(src, &format!("p6_stable{}", run));
+        assert_eq!(stdout.trim(), expected, "run {run} must be deterministic");
+    }
+}

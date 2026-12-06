@@ -6994,6 +6994,37 @@ impl CodegenX86_64 {
                 self.emit_lea_r10_bss(SCHEDULER_BSS_BASE);
                 self.emit_call_rt("__rt_sched_io_poll");
             }
+            // ---- Phase-6 deterministic multi-core parallel primitives ----
+            // fork() + shared mmap + waitpid: index-partitioned workers, fixed-order
+            // combine => deterministic regardless of worker count / scheduling.
+            StdFn::SchedMmap => {
+                // mmap(len) -> ptr | -1. rdi = len, rax = mapping pointer.
+                self.emit_expr(&args[0], func, name_to_idx); // len -> rax
+                self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+                self.emit_call_rt("__rt_sched_mmap");
+            }
+            StdFn::SchedFork => {
+                // fork() -> pid (parent) | 0 (child).
+                self.emit_call_rt("__rt_sched_fork");
+            }
+            StdFn::SchedWait => {
+                // wait() -> reaped child pid | -1. Deterministic join barrier.
+                self.emit_call_rt("__rt_sched_wait");
+            }
+            StdFn::SchedLoad => {
+                // load(ptr) -> qword at [ptr]. rdi = ptr, rax = value.
+                self.emit_expr(&args[0], func, name_to_idx); // ptr -> rax
+                self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+                self.emit_call_rt("__rt_sched_load");
+            }
+            StdFn::SchedStore => {
+                // store(ptr, val) -> (). rdi = ptr, rax = val; void result.
+                self.emit_expr(&args[0], func, name_to_idx); // ptr -> rax
+                self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+                self.emit_expr(&args[1], func, name_to_idx); // val -> rax
+                self.emit_call_rt("__rt_sched_store");
+                self.emit(&[0x48, 0x31, 0xC0]); // xor rax, rax (void)
+            }
             StdFn::ChanCreate => {
                 // `create()` -> Chan[int]/open. r10 = channel BSS base; rax = handle.
                 self.emit_lea_r10_bss(CHANNEL_BSS_BASE);
