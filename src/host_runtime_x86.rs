@@ -22,6 +22,10 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
         | "__rt_sched_io_poll" => {
             return crate::async_scheduler_x86::helper(name);
         }
+        "__rt_sched_mmap" | "__rt_sched_fork" | "__rt_sched_wait" | "__rt_sched_load"
+        | "__rt_sched_store" => {
+            return crate::par_threads_x86::helper(name);
+        }
         "__rt_chan_create" | "__rt_chan_send" | "__rt_chan_receive" | "__rt_chan_close" => {
             return crate::async_channels_x86::helper(name);
         }
@@ -297,6 +301,7 @@ pub(crate) fn name(func:crate::stdlib::StdFn)->Option<&'static str> {
         HostArgCount=>"__rt_host_arg_count",HostArgAt=>"__rt_host_arg_at",HostOpen=>"__rt_host_open",
         HostReadByte=>"__rt_host_read_byte",HostWriteByte=>"__rt_host_write_byte",HostClose=>"__rt_host_close",HostRead=>"__rt_host_read",HostWrite=>"__rt_host_write",
         SchedSpawn|IoFuture|IrqFuture=>"__rt_sched_spawn",SchedPoll=>"__rt_sched_poll",SchedValue=>"__rt_sched_value",SchedYield=>"__rt_sched_yield",SchedSelect2=>"__rt_sched_select2",SchedSelect3=>"__rt_sched_select3",SchedRun=>"__rt_sched_run",SchedCancel=>"__rt_sched_cancel",SchedIoPoll=>"__rt_sched_io_poll",
+        SchedMmap=>"__rt_sched_mmap",SchedFork=>"__rt_sched_fork",SchedWait=>"__rt_sched_wait",SchedLoad=>"__rt_sched_load",SchedStore=>"__rt_sched_store",
         ChanCreate=>"__rt_chan_create",ChanSend=>"__rt_chan_send",ChanReceive=>"__rt_chan_receive",ChanClose=>"__rt_chan_close",
         _=>return None,
     })

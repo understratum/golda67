@@ -6,7 +6,7 @@ fn c(func:StdFn,args:Vec<SirExpr>)->SirExpr{SirExpr::StdCall {func,args}}
 fn fbin(op:BinOp)->SirExpr{SirExpr::FloatBin {op,lhs:Box::new(v(0)),rhs:Box::new(v(1)),fast_math:false}}
 fn p(ret:Type,n:usize,expr:SirExpr)->CompiledProgram{
     let locals:Vec<_>=(0..n).map(|s|LocalSlot {name:format!("a{s}"),ty:Type::float(),qword_count:1}).collect();
-    CompiledProgram {funcs:vec![SirFunc {name:"f".into(),params:locals.iter().enumerate().map(|(s,l)|(l.name.clone(),l.ty.clone(),s)).collect(),ret_ty:ret,locals,body:vec![SirStmt::Return(Some(expr))],is_pure:true,span:Span::new(0,0)}],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}
+    CompiledProgram {funcs:vec![SirFunc {name:"f".into(),params:locals.iter().enumerate().map(|(s,l)|(l.name.clone(),l.ty.clone(),s)).collect(),ret_ty:ret,locals,body:vec![SirStmt::Return(Some(expr))],is_pure:true,is_async:false,span:Span::new(0,0)}],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}
 }
 fn cases()->Vec<u64>{
     let mut out=vec![0,1,0x000f_ffff_ffff_ffff,0x0010_0000_0000_0000,0.5f64.to_bits(),1.0f64.to_bits(),1.5f64.to_bits(),2.5f64.to_bits(),4503599627370495.5f64.to_bits(),4503599627370496.0f64.to_bits(),(i64::MAX as f64).to_bits(),f64::MAX.to_bits(),f64::INFINITY.to_bits(),0x7ff8_0000_1234_5678,0x7ff0_0000_8765_4321];let negatives:Vec<_>=out.iter().map(|b|b|1<<63).collect();out.extend(negatives);out

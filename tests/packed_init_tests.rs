@@ -4,7 +4,7 @@
 use golda::{ast::*,sir_verify::verify_program,span::Span,stdlib::StdFn};
 fn program(elem:Type,len:usize,body:Vec<SirStmt>)->CompiledProgram {
     let size=match elem {Type::F32=>4,Type::BitInt {bits,..}=>usize::from(bits).div_ceil(8).next_power_of_two(),_=>unreachable!()};
-    CompiledProgram {funcs:vec![SirFunc {name:"main".into(),params:vec![],ret_ty:Type::int(),is_pure:false,
+    CompiledProgram {funcs:vec![SirFunc {name:"main".into(),params:vec![],ret_ty:Type::int(),is_pure:false,is_async:false,
         locals:vec![LocalSlot {name:"packed".into(),ty:Type::Array(Box::new(elem),len),qword_count:(size*len).div_ceil(8).max(1)}],
         body,span:Span::new(0,0)}],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}
 }

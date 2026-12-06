@@ -1056,6 +1056,8 @@ pub struct SuperoptReport {
     // Density superoptimization (canonical-form search for loop-free sequences):
     pub density_superoptimized_blocks: usize,
     pub density_instructions_saved: u64,
+    // Phase-5 across-await superoptimizer:
+    pub await_folds: usize,
     pub estimated_cycles_saved: u64,
     pub notes: Vec<String>,
 }

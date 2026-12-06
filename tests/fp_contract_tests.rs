@@ -11,7 +11,7 @@ fn fma(a:SirExpr,b:SirExpr,c:SirExpr)->SirExpr {SirExpr::Fma {a:Box::new(a),b:Bo
 fn done()->SirStmt {SirStmt::Return(Some(i(0)))}
 fn print(e:SirExpr)->SirStmt {SirStmt::Expr(c(StdFn::Println,vec![i(0),c(StdFn::FloatToBits,vec![e])]))}
 fn local(ty:Type,words:usize)->LocalSlot {LocalSlot {name:"x".into(),ty,qword_count:words}}
-fn function(name:&str,ret_ty:Type,locals:Vec<LocalSlot>,body:Vec<SirStmt>)->SirFunc {SirFunc {name:name.into(),params:vec![],ret_ty,is_pure:false,locals,body,span:Span::new(0,0)}}
+fn function(name:&str,ret_ty:Type,locals:Vec<LocalSlot>,body:Vec<SirStmt>)->SirFunc {SirFunc {name:name.into(),params:vec![],ret_ty,is_pure:false,is_async:false,locals,body,span:Span::new(0,0)}}
 fn program(locals:Vec<LocalSlot>,body:Vec<SirStmt>)->CompiledProgram {CompiledProgram {funcs:vec![function("main",Type::int(),locals,body)],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}}
 fn has_fma(e:&SirExpr)->bool {matches!(e,SirExpr::Fma {..})||golda::sir_verify::expr_children(e).any(has_fma)}
 fn cancellation()->(f64,f64,f64) {(1.0+2.0f64.powi(-27),1.0-2.0f64.powi(-27),-1.0)}

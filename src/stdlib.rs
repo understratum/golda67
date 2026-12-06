@@ -263,6 +263,17 @@ pub enum StdFn {
     IrqFuture,      // irq_future(cap: IrqCap) -> Future[int]/pending  (ready_after=-2)
     SchedIoPoll,    // io_poll(timeout: int) -> int  (tasks driven to readiness)
 
+    // Phase-6 deterministic multi-core (`std.sched` parallel primitives).
+    // Process-based workers (fork) + a shared anonymous mapping for partial
+    // results + waitpid as the deterministic join barrier. Index-partitioned
+    // chunks + fixed-order combine => identical results regardless of worker
+    // count or kernel scheduling. See src/par_threads_x86.rs.
+    SchedMmap,      // mmap(len: int) -> int  (shared anonymous mapping ptr | -1)
+    SchedFork,      // fork() -> int  (pid in parent, 0 in child)
+    SchedWait,      // wait() -> int  (reaped child pid | -1)
+    SchedLoad,      // load(ptr: int) -> int  (raw qword load from shared memory)
+    SchedStore,     // store(ptr: int, val: int) -> ()  (raw qword store)
+
     // Phase-3 phase-typed channels (`std.chan`)
     // Linear `Chan[T]` handles with an Open/Closed phase, backed by a BSS
     // single-slot rendezvous table. `chan_close` transitions Open -> Closed;
@@ -530,6 +541,13 @@ impl StdFn {
             (Some("sched"), "free") => Some(StdFn::SchedFree),
             (Some("sched"), "cancel") => Some(StdFn::SchedCancel),
 
+            // Phase-6 deterministic multi-core parallel primitives
+            (Some("sched"), "mmap") => Some(StdFn::SchedMmap),
+            (Some("sched"), "fork") => Some(StdFn::SchedFork),
+            (Some("sched"), "wait") => Some(StdFn::SchedWait),
+            (Some("sched"), "load") => Some(StdFn::SchedLoad),
+            (Some("sched"), "store") => Some(StdFn::SchedStore),
+
             // Phase-4 real async I/O (`std.async` / `std.io`)
             (Some("async"), "io_future") | (Some("io"), "io_future") => Some(StdFn::IoFuture),
             (Some("async"), "irq_future") | (Some("io"), "irq_future") => Some(StdFn::IrqFuture),
@@ -569,6 +587,7 @@ impl StdFn {
             "spawn", "poll", "value", "yield", "select2", "select3", "sched_run", "sched_free", "sched_cancel",
             "chan_create", "chan_send", "chan_receive", "chan_close", "chan_free",
             "io_future", "irq_future", "io_poll",
+            "mmap", "fork", "wait", "load", "store",
         ]
     }
 
@@ -634,6 +653,11 @@ impl StdFn {
                 | StdFn::SchedSelect3
                 | StdFn::SchedRun
                 | StdFn::SchedFree
+                | StdFn::SchedMmap
+                | StdFn::SchedFork
+                | StdFn::SchedWait
+                | StdFn::SchedLoad
+                | StdFn::SchedStore
         )
     }
 

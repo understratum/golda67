@@ -10,7 +10,7 @@ fn ret()->SirStmt{SirStmt::Return(Some(SirExpr::Int(0)))}
 fn slice()->Type{Type::Slice{elem:Box::new(Type::int()),mutable:false}}
 fn view(s:usize)->SirExpr{call(StdFn::SliceFromBuf,vec![var(s),SirExpr::Int(4)])}
 fn sum(s:usize)->SirStmt{expr(call(StdFn::SliceSum{elem_size:8,signed:true,bits:64},vec![var(s)]))}
-fn function(name:&str,types:Vec<Type>,body:Vec<SirStmt>)->SirFunc{SirFunc{name:name.into(),params:vec![],ret_ty:Type::int(),is_pure:false,locals:types.into_iter().enumerate().map(|(i,ty)|LocalSlot{name:format!("v{i}"),qword_count:if matches!(ty,Type::Slice{..}|Type::Str){2}else{1},ty}).collect(),body,span:Span::new(0,0)}}
+fn function(name:&str,types:Vec<Type>,body:Vec<SirStmt>)->SirFunc{SirFunc{name:name.into(),params:vec![],ret_ty:Type::int(),is_pure:false,is_async:false,locals:types.into_iter().enumerate().map(|(i,ty)|LocalSlot{name:format!("v{i}"),qword_count:if matches!(ty,Type::Slice{..}|Type::Str){2}else{1},ty}).collect(),body,span:Span::new(0,0)}}
 fn program(types:Vec<Type>,body:Vec<SirStmt>)->CompiledProgram{CompiledProgram{funcs:vec![function("main",types,body)],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}}
 fn good(p:&CompiledProgram){verify_program(p).unwrap();}
 fn bad(p:&CompiledProgram){let e=verify_program(p).expect_err("invalid resource lifetime accepted");assert_eq!(e.code,"E0901");assert!(e.title.contains("lifetime")||e.title.contains("ownership"),"{}",e.title);}

@@ -6,7 +6,7 @@ fn fl(n:f64)->SirExpr{bits(n.to_bits())}
 fn c(func:StdFn,args:Vec<SirExpr>)->SirExpr{SirExpr::StdCall {func,args}}
 fn program(values:Vec<SirExpr>)->CompiledProgram{
     let mut body:Vec<_>=values.into_iter().map(|v|SirStmt::Expr(c(StdFn::Println,vec![i(0),v]))).collect();body.push(SirStmt::Return(Some(i(0))));
-    CompiledProgram {funcs:vec![SirFunc {name:"main".into(),params:vec![],ret_ty:Type::int(),is_pure:false,locals:vec![],body,span:Span::new(0,0)}],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}
+    CompiledProgram {funcs:vec![SirFunc {name:"main".into(),params:vec![],ret_ty:Type::int(),is_pure:false,is_async:false,locals:vec![],body,span:Span::new(0,0)}],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}
 }
 fn native(p:&CompiledProgram,cpu:&CpuFeatures,expected:&[i64],label:&str){
     #[cfg(all(target_os="linux",target_arch="x86_64"))]{
@@ -65,7 +65,7 @@ fn nan_comparison_materialization_branch_and_select_match_independent_oracles(){
             1=>(Type::int(),vec![SirStmt::If {cond:condition,then_body:vec![SirStmt::Return(Some(i(1)))],else_body:vec![SirStmt::Return(Some(i(0)))]}]),
             _=>(Type::int(),vec![SirStmt::Return(Some(SirExpr::Select {cond:Box::new(condition),then_val:Box::new(i(1)),else_val:Box::new(i(0))}))]),
         };
-        let helper=SirFunc {name:"compare".into(),params:vec![("a".into(),Type::float(),0),("b".into(),Type::float(),1)],ret_ty,locals:vec![LocalSlot {name:"x".into(),ty:Type::float(),qword_count:1};2],is_pure:true,body,span:Span::new(0,0)};
+        let helper=SirFunc {name:"compare".into(),params:vec![("a".into(),Type::float(),0),("b".into(),Type::float(),1)],ret_ty,locals:vec![LocalSlot {name:"x".into(),ty:Type::float(),qword_count:1};2],is_pure:true,is_async:false,body,span:Span::new(0,0)};
         let mut p=program(vec![]);p.funcs.push(helper);let oracle=PreparedProgram::new(&p).unwrap();let mut expected=Vec::new();let mut output=Vec::new();
         for a in &all{for b in &all{
             let args=[Value::FloatBits(*a),Value::FloatBits(*b)];let tree=reference_eval::evaluate(&p,"compare",&args,&mut 100).unwrap();let vm=oracle.execute("compare",&args,&mut 100,&mut Scratch::default()).unwrap();assert_eq!(tree,vm);

@@ -5378,3 +5378,277 @@ fn test_irq_future_bad_operand_rejected() {
         "E0113",
     );
 }
+
+// ===================== Phase-5: across-await superoptimizer =====================
+
+#[test]
+fn test_await_folds_to_constant_after_run() {
+    // Phase-5: `sched_spawn(1, 42)` with constant args, then `run()` drives
+    // the task to readiness, so `.await` folds to the constant 42 at compile
+    // time — the `__rt_sched_value` round-trip is eliminated entirely.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let f = std.sched.spawn(1, 42)
+            std.sched.run()
+            let v = f.await
+            return v
+        }
+        "#,
+        "p5_await_fold_run",
+    );
+    assert_eq!(code, 42, "await must fold to the spawned constant after run()");
+}
+
+#[test]
+fn test_await_folds_after_poll_ready_after_one() {
+    // Phase-5: `sched_spawn(2, 7)` needs TWO polls before it is ready; after
+    // `run()` drives the scheduler, the `.await` still folds to the constant 7.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let f = std.sched.spawn(2, 7)
+            std.sched.run()
+            let v = f.await
+            return v
+        }
+        "#,
+        "p5_await_fold_poll",
+    );
+    assert_eq!(code, 7, "await must fold to the constant after run() drives a ready_after=2 task");
+}
+
+#[test]
+fn test_value_folds_to_constant_after_run() {
+    // Phase-5: `sched_value(&f)` on a provably-ready task folds to the stored
+    // constant instead of calling `__rt_sched_value`.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let f = std.sched.spawn(1, 99)
+            std.sched.run()
+            let v = std.sched.value(&f)
+            std.sched.free(f)
+            return v
+        }
+        "#,
+        "p5_value_fold_run",
+    );
+    assert_eq!(code, 99, "value must fold to the stored constant after run()");
+}
+
+#[test]
+fn test_poll_folds_to_one_after_run() {
+    // Phase-5: `sched_poll(&f)` on an already-ready task folds to 1.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let f = std.sched.spawn(1, 5)
+            std.sched.run()
+            let r = std.sched.poll(&f)
+            std.sched.free(f)
+            return r
+        }
+        "#,
+        "p5_poll_fold_run",
+    );
+    assert_eq!(code, 1, "poll on a ready task must fold to 1");
+}
+
+#[test]
+fn test_await_not_folded_before_run_still_works() {
+    // Phase-5 correctness: when the future is NOT provably ready (no run/poll
+    // before the await), the await must NOT fold — it falls through to the
+    // runtime `__rt_sched_value`, which returns 0 while pending. The await
+    // itself consumes the linear future slot, so no separate free is allowed.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let f = std.sched.spawn(1, 42)
+            let v = f.await
+            return v
+        }
+        "#,
+        "p5_await_no_fold",
+    );
+    assert_eq!(code, 0, "await before readiness must return 0 (pending), not fold");
+}
+
+#[test]
+fn test_await_fold_two_futures_independent() {
+    // Phase-5: two independent spawned futures, both driven by run(), each
+    // awaits fold to its own constant.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let a = std.sched.spawn(1, 11)
+            let b = std.sched.spawn(2, 22)
+            std.sched.run()
+            let va = a.await
+            let vb = b.await
+            return va + vb
+        }
+        "#,
+        "p5_await_fold_two",
+    );
+    assert_eq!(code, 33, "both awaits must fold to 11 and 22");
+}
+
+#[test]
+fn test_io_future_await_not_folded_runtime_resolved() {
+    // Phase-5 correctness: `io_future` spawns with a non-constant sentinel
+    // (ready_after=-1, value=fd), so the across-await pass must NOT fold its
+    // await — it resolves at runtime via io_poll. The await must still yield
+    // the resolved value (1 for a readable fd).
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let fd = std.fs.host_open("/dev/zero", 0)
+            let f = std.io.io_future(fd)
+            let _n = std.sched.io_poll(100)
+            let v = f.await
+            std.fs.host_close(fd)
+            return v
+        }
+        "#,
+        "p5_io_await_runtime",
+    );
+    assert_eq!(code, 1, "io_future await must resolve at runtime to 1");
+}
+
+// ===================== Phase-6: deterministic multi-core =====================
+
+#[test]
+fn test_phase6_fork_shared_mmap_roundtrip() {
+    // 6a: fork a child that writes a value into a shared mmap region; the
+    // parent waits and reads it back. Cross-process visibility proves the
+    // MAP_SHARED mapping + wait4 join barrier work.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let base = std.sched.mmap(16)
+            if base < 0 {
+                return -1
+            }
+            let pid = std.sched.fork()
+            if pid == 0 {
+                std.sched.store(base + 0, 42)
+                exit(0)
+            }
+            std.sched.wait()
+            let v = std.sched.load(base + 0)
+            return v
+        }
+        "#,
+        "p6_roundtrip",
+    );
+    assert_eq!(code, 42, "child store must be visible to parent via shared mmap");
+}
+
+#[test]
+fn test_phase6_parallel_reduce_deterministic_across_workers() {
+    // 6a: index-partitioned workers + fixed-order combine => the sum is
+    // identical regardless of worker count (deterministic multi-core).
+    let template = r#"
+        fn main() -> int {
+            let n = 4096
+            let workers = WORKERS
+            let base = std.sched.mmap(workers * 8)
+            if base < 0 {
+                return -1
+            }
+            let mut i = 0
+            while i < workers {
+                let pid = std.sched.fork()
+                if pid == 0 {
+                    let cs = i * (n / workers)
+                    let ce = if i + 1 == workers { n } else { (i + 1) * (n / workers) }
+                    let mut acc = 0
+                    let mut k = cs
+                    while k < ce {
+                        acc = acc + (k * 7 + 3)
+                        k = k + 1
+                    }
+                    std.sched.store(base + i * 8, acc)
+                    exit(0)
+                }
+                i = i + 1
+            }
+            let mut w = 0
+            while w < workers {
+                std.sched.wait()
+                w = w + 1
+            }
+            let mut sum = 0
+            i = 0
+            while i < workers {
+                sum = sum + std.sched.load(base + i * 8)
+                i = i + 1
+            }
+            println(sum)
+            return 0
+        }
+        "#;
+    let expected = "58718208";
+    let mut results = Vec::new();
+    for workers in [1u32, 2, 4] {
+        let src = template.replace("WORKERS", &workers.to_string());
+        let (_code, stdout) = compile_and_run_linux(&src, &format!("p6_par{}", workers));
+        let s = stdout.trim().to_string();
+        assert_eq!(s, expected, "workers={workers} must produce the deterministic sum");
+        results.push(s);
+    }
+    assert_eq!(results[0], results[1], "1 vs 2 workers must agree");
+    assert_eq!(results[1], results[2], "2 vs 4 workers must agree");
+}
+
+#[test]
+fn test_phase6_parallel_reduce_stable_across_runs() {
+    // 6a: the same parallel reduction must be stable across repeated runs
+    // (kernel scheduling must not affect the result).
+    let src = r#"
+        fn main() -> int {
+            let n = 4096
+            let workers = 4
+            let base = std.sched.mmap(workers * 8)
+            if base < 0 {
+                return -1
+            }
+            let mut i = 0
+            while i < workers {
+                let pid = std.sched.fork()
+                if pid == 0 {
+                    let cs = i * (n / workers)
+                    let ce = if i + 1 == workers { n } else { (i + 1) * (n / workers) }
+                    let mut acc = 0
+                    let mut k = cs
+                    while k < ce {
+                        acc = acc + (k * 7 + 3)
+                        k = k + 1
+                    }
+                    std.sched.store(base + i * 8, acc)
+                    exit(0)
+                }
+                i = i + 1
+            }
+            let mut w = 0
+            while w < workers {
+                std.sched.wait()
+                w = w + 1
+            }
+            let mut sum = 0
+            i = 0
+            while i < workers {
+                sum = sum + std.sched.load(base + i * 8)
+                i = i + 1
+            }
+            println(sum)
+            return 0
+        }
+        "#;
+    let expected = "58718208";
+    for run in 0..3 {
+        let (_code, stdout) = compile_and_run_linux(src, &format!("p6_stable{}", run));
+        assert_eq!(stdout.trim(), expected, "run {run} must be deterministic");
+    }
+}

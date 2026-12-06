@@ -17,7 +17,7 @@ fn put(s:usize,index:i64,value:SirExpr)->SirStmt{e(c(StdFn::BufWrite,vec![v(s),i
 fn get(s:SirExpr,index:SirExpr)->SirExpr{c(StdFn::SliceGet {elem_size:8,signed:true,bits:64,is_f32:false},vec![s,index])}
 fn f(name:&str,types:Vec<Type>,params:usize,ret_ty:Type,body:Vec<SirStmt>)->SirFunc{
     let locals:Vec<_>=types.into_iter().enumerate().map(|(slot,ty)|LocalSlot {name:format!("v{slot}"),qword_count:ty.byte_size(&[]).div_ceil(8).max(1),ty}).collect();
-    SirFunc {name:name.into(),params:locals.iter().take(params).enumerate().map(|(s,l)|(l.name.clone(),l.ty.clone(),s)).collect(),ret_ty,locals,body,is_pure:false,span:Span::new(0,0)}
+    SirFunc {name:name.into(),params:locals.iter().take(params).enumerate().map(|(s,l)|(l.name.clone(),l.ty.clone(),s)).collect(),ret_ty,locals,body,is_pure:false,is_async:false,span:Span::new(0,0)}
 }
 fn p(types:Vec<Type>,body:Vec<SirStmt>,helpers:Vec<SirFunc>)->CompiledProgram{let mut funcs=vec![f("main",types,0,Type::int(),body)];funcs.extend(helpers);CompiledProgram {funcs,strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}}
 fn good(p:&CompiledProgram){verify_program(p).unwrap();}

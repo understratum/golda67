@@ -12,7 +12,7 @@ fn array(n:usize)->Type{Type::Array(Box::new(byte()),n)}
 fn slice()->Type{Type::Slice {elem:Box::new(byte()),mutable:true}}
 fn function(name:&str,types:Vec<Type>,params:usize,ret_ty:Type,body:Vec<SirStmt>)->SirFunc{
     let locals:Vec<_>=types.into_iter().enumerate().map(|(s,t)|LocalSlot {name:format!("v{s}"),qword_count:t.byte_size(&[]).div_ceil(8).max(1),ty:t}).collect();
-    SirFunc {name:name.into(),params:locals.iter().take(params).enumerate().map(|(i,l)|(l.name.clone(),l.ty.clone(),i)).collect(),ret_ty,is_pure:false,locals,body,span:Span::new(0,0)}
+    SirFunc {name:name.into(),params:locals.iter().take(params).enumerate().map(|(i,l)|(l.name.clone(),l.ty.clone(),i)).collect(),ret_ty,is_pure:false,is_async:false,locals,body,span:Span::new(0,0)}
 }
 fn p(types:Vec<Type>,body:Vec<SirStmt>,helpers:Vec<SirFunc>)->CompiledProgram{
     let mut funcs=vec![function("main",types,0,Type::int(),body)];funcs.extend(helpers);

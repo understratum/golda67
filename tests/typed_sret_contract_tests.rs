@@ -14,7 +14,7 @@ fn store(slot:usize,index:usize,x:SirExpr)->SirStmt{e(c(StdFn::SretStore {field:
 fn call(name:&str,args:Vec<SirExpr>)->SirExpr{SirExpr::Call {func_name:name.into(),args}}
 fn fun(name:&str,types:Vec<Type>,params:usize,body:Vec<SirStmt>,fields:usize)->SirFunc{
     let locals:Vec<_>=types.into_iter().enumerate().map(|(slot,ty)|LocalSlot {name:format!("v{slot}"),qword_count:if matches!(ty,Type::Struct(_)){fields.max(1)}else{ty.byte_size(&[]).div_ceil(8).max(1)},ty}).collect();
-    SirFunc {name:name.into(),params:locals.iter().take(params).enumerate().map(|(s,l)|(l.name.clone(),l.ty.clone(),s)).collect(),ret_ty:Type::int(),locals,body,is_pure:false,span:Span::new(0,0)}
+    SirFunc {name:name.into(),params:locals.iter().take(params).enumerate().map(|(s,l)|(l.name.clone(),l.ty.clone(),s)).collect(),ret_ty:Type::int(),locals,body,is_pure:false,is_async:false,span:Span::new(0,0)}
 }
 fn program(fields:Vec<Type>,funcs:Vec<SirFunc>)->CompiledProgram{CompiledProgram {funcs,strings:vec!["hello".into()],structs:vec![StructDef {name:"S".into(),fields:fields.into_iter().enumerate().map(|(n,t)|(format!("f{n}"),t)).collect(),span:Span::new(0,0)}],enums:vec![],report:SuperoptReport::default()}}
 fn good(p:&CompiledProgram){verify_program(p).unwrap();for target in [TargetOs::LinuxX86_64,TargetOs::WindowsX86_64]{verify_target(p,target).unwrap();}}

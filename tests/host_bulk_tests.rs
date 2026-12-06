@@ -56,7 +56,7 @@ fn bulk_requires_all_view_bytes_not_qword_padding_or_a_written_sibling(){
     for op in [StdFn::HostRead,StdFn::HostWrite]{for count in [1,2,3]{
         let parent=call(StdFn::SliceFromArray,vec![v(0),i(3)]);
         let view=call(StdFn::SliceSubslice {elem_size:1},vec![parent,i(1),i(1+count)]);
-        let p=CompiledProgram {funcs:vec![SirFunc {name:"main".into(),params:vec![],ret_ty:Type::int(),is_pure:false,
+        let p=CompiledProgram {funcs:vec![SirFunc {name:"main".into(),params:vec![],ret_ty:Type::int(),is_pure:false,is_async:false,
             locals:vec![LocalSlot {name:"bytes".into(),ty:ty.clone(),qword_count:1}],span:Span::new(0,0),
             body:vec![SirStmt::IndexAssign {base_slot:0,idx:i(1),val:i(42)},
                 SirStmt::Expr(call(op,vec![i(-1),view,i(0),i(count)])),SirStmt::Return(Some(i(0)))]}],

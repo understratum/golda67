@@ -9,7 +9,7 @@ fn ret(x:SirExpr)->SirStmt{SirStmt::Return(Some(x))}
 fn call(name:&str,args:Vec<SirExpr>)->SirExpr{SirExpr::Call {func_name:name.into(),args}}
 fn fun(name:&str,types:Vec<Type>,params:usize,ret_ty:Type,body:Vec<SirStmt>)->SirFunc{
  let locals:Vec<_>=types.into_iter().enumerate().map(|(n,ty)|LocalSlot {name:format!("v{n}"),qword_count:if matches!(ty,Type::Struct(_)){4}else{ty.byte_size(&[]).div_ceil(8).max(1)},ty}).collect();
- SirFunc {name:name.into(),params:locals.iter().take(params).enumerate().map(|(i,l)|(l.name.clone(),l.ty.clone(),i)).collect(),ret_ty,locals,body,is_pure:false,span:Span::new(0,0)}
+ SirFunc {name:name.into(),params:locals.iter().take(params).enumerate().map(|(i,l)|(l.name.clone(),l.ty.clone(),i)).collect(),ret_ty,locals,body,is_pure:false,is_async:false,span:Span::new(0,0)}
 }
 fn p(types:Vec<Type>,body:Vec<SirStmt>)->CompiledProgram{CompiledProgram {funcs:vec![fun("main",types,0,Type::int(),body)],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}}
 fn run(p:&CompiledProgram)->std::result::Result<i64,OracleError>{execute(p,&[],Limits::default()).map(|r|r.return_code)}
