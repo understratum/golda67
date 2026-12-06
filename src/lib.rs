@@ -39,6 +39,7 @@ mod sir_physical_abi;
 mod fp_policy;
 mod soft_fma_x86;
 mod host_runtime_x86;
+mod async_scheduler_x86;
 mod windows_memory_x86;
 mod windows_file_x86;
 mod windows_context_x86;

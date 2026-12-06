@@ -178,7 +178,7 @@ impl Model<'_,'_> {
             match nodes[n].event {
                 Some(Event::Eval(e))=>{
                     def=Some(self.id(e));
-                    match e {SirExpr::Var(s)=>use_ids.push(*s),SirExpr::FieldLoad {base_slot,..}|SirExpr::Index {base_slot,..}|SirExpr::SafeGetOr {base_slot,..}=>use_ids.push(*base_slot),_=>{}}
+                    match e {SirExpr::Var(s)=>use_ids.push(*s),SirExpr::FieldLoad {base_slot,..}|SirExpr::Index {base_slot,..}|SirExpr::SafeGetOr {base_slot,..}=>use_ids.push(*base_slot),SirExpr::StdCall {args,..}=>use_ids.extend(args.iter().map(|a|self.id(a))),SirExpr::Call {args,..}=>use_ids.extend(args.iter().map(|a|self.id(a))),_=>{}}
                 }
                 Some(Event::Bind(s,e))=>{def=Some(s);use_ids.push(self.id(e));}
                 Some(Event::Store(s,e)|Event::Consume(s,e))=>{use_ids.push(s);use_ids.push(self.id(e));}
@@ -365,7 +365,7 @@ impl Model<'_,'_> {
                     // EOF/error/short read must NOT initialize the untouched tail.
                     StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite=>{if check{self.require_bytes(state,val(state,&args[1]),None,None)?;if *func==StdFn::HostLstat {self.require_bytes(state,val(state,&args[0]),None,None)?;}}},
                     // Metadata/address construction does not read payload.
-                    StdFn::SretBorrow|StdFn::SharedBorrow|StdFn::SliceFromArray|StdFn::SliceFromBuf|StdFn::SliceSubslice {..}|StdFn::StrSlice|StdFn::SliceLen|StdFn::StrLen|StdFn::Len|StdFn::BufLen|StdFn::FatPtrMake|StdFn::FatPtrRawPtr|StdFn::FatPtrRawLen|StdFn::BlackBox|StdFn::DmaSubmit|StdFn::DmaComplete|StdFn::TryResizeBuf|StdFn::EmptyBuf|StdFn::AllocBuf|StdFn::DmaAlloc=>{},
+                    StdFn::SretBorrow|StdFn::SharedBorrow|StdFn::SliceFromArray|StdFn::SliceFromBuf|StdFn::SliceSubslice {..}|StdFn::StrSlice|StdFn::SliceLen|StdFn::StrLen|StdFn::Len|StdFn::BufLen|StdFn::FatPtrMake|StdFn::FatPtrRawPtr|StdFn::FatPtrRawLen|StdFn::BlackBox|StdFn::DmaSubmit|StdFn::DmaComplete|StdFn::TryResizeBuf|StdFn::EmptyBuf|StdFn::AllocBuf|StdFn::DmaAlloc|StdFn::SchedFree=>{},
                     _=>if check{for arg in args {let value=val(state,arg);if value.descriptor.is_some(){self.require_bytes(state,value,None,None)?;}}},
                 }
             }
@@ -418,7 +418,8 @@ impl Model<'_,'_> {
             }
             Event::Exit=>if check{if !state.returned&&matches!(self.f.ret_ty,Type::Str|Type::Slice {..}|Type::Ref(_)|Type::OwnedBuf|Type::DmaBuf|Type::DmaInFlight){return Err(error(self.f,"typed pointer/owner return postcondition cannot be inferred from fallthrough"));}if state.live!=0{return Err(error(self.f,"an owner may still be live at function exit"));}self.outputs(state)?;},
             Event::Consume(slot,e)=>{
-                if check&&self.places[slot]&frozen!=0{return Err(error(self.f,"cannot consume an object while a shared reference is live"));}
+                if check&&self.places[slot]&frozen!=0{
+                    return Err(error(self.f,"cannot consume an object while a shared reference is live"));}
                 let owner=self.owners[slot];
                 if check&&state.live&owner==0{return Err(error(self.f,"owner already consumed"));}
                 self.invalidate(state,owner);state.live&=!owner;
@@ -938,6 +939,15 @@ impl Model<'_,'_> {
                         // for either numeric constants or physical descriptors.
                         if func.signature().arguments.iter().zip(args).any(|(kind,arg)|matches!(kind,crate::intrinsic_contracts::ArgKind::Int|crate::intrinsic_contracts::ArgKind::Float)&&state.values[self.id(arg)].descriptor.is_some()){value.unproved_address=true;}
                         value.descriptor=None;value.number=None;value.length_token=None;
+                        // A scalar/void result is a plain value, not a reference or
+                        // owner: it must not inherit `shared`/`places` (or loan
+                        // identity) from a reference-typed operand. Otherwise the
+                        // result (e.g. `poll(&f)`) would keep `f` frozen by a live
+                        // shared reference after the call has consumed the borrow.
+                        match func.signature().result {
+                            crate::intrinsic_contracts::ResultKind::Int|crate::intrinsic_contracts::ResultKind::Bool|crate::intrinsic_contracts::ResultKind::Float|crate::intrinsic_contracts::ResultKind::Void=>{value.shared=0;value.places=0;value.loans=0;value.invalid=false;},
+                            _=>{}
+                        }
                     }
                     _=>{
                         if expr_children(e).any(|child|state.values[self.id(child)].descriptor.is_some()){value.unproved_address=true;}

@@ -144,7 +144,7 @@ impl<'a> Checker<'a> {
                             },
                             StdFn::SharedBorrow=>{
                                 let Ty::Decl(t)=c[0] else{return Err(err(self.f,"shared borrow needs a stable scalar local"));};
-                                if !matches!(args[0],Var(_))||!(t.is_int()||t.is_float()||matches!(t,Type::Bool)){return Err(err(self.f,"shared borrow needs a stable scalar local"));}
+                                if !matches!(args[0],Var(_))||!(t.is_int()||t.is_float()||matches!(t,Type::Bool)||matches!(t,Type::Future(_))){return Err(err(self.f,"shared borrow needs a stable scalar local"));}
                                 Ty::Ref(t)
                             }
                             StdFn::SharedRead {kind}=>{
@@ -209,7 +209,7 @@ impl<'a> Checker<'a> {
                                 if *func==StdFn::ArrayContains{Ty::Bool}else{Ty::Int}
                             }
                             _=>match func.signature().result {
-                                R::Sret=>return Err(err(self.f,"missing nominal SRET contract")),R::Ref=>return Err(err(self.f,"missing reference intrinsic contract")),R::Int=>Ty::Int,R::Float=>Ty::Float,R::Bool=>Ty::Bool,R::Str=>Ty::Str,R::Void=>Ty::Void,R::Owned=>Ty::Owned,R::Dma=>Ty::Dma,R::Flight=>Ty::Flight,R::Device=>Ty::Device,R::Irq=>Ty::Irq,R::Fat=>Ty::Fat,R::Slice=>Ty::Slice(None,true),R::Argument(i)=>*c.get(i).ok_or_else(||err(self.f,"dependent intrinsic result missing"))?,
+                                R::Sret=>return Err(err(self.f,"missing nominal SRET contract")),R::Ref=>return Err(err(self.f,"missing reference intrinsic contract")),R::Int=>Ty::Int,R::Float=>Ty::Float,R::Bool=>Ty::Bool,R::Str=>Ty::Str,R::Void=>Ty::Void,R::Owned=>Ty::Owned,R::Dma=>Ty::Dma,R::Flight=>Ty::Flight,R::Device=>Ty::Device,R::Irq=>Ty::Irq,R::Fat=>Ty::Fat,R::Slice=>Ty::Slice(None,true),R::Argument(i)=>*c.get(i).ok_or_else(||err(self.f,"dependent intrinsic result missing"))?,R::Future=>Ty::Decl(Box::leak(Box::new(Type::Future(Box::new(Type::int()))))),
                             }
                         }
                     }

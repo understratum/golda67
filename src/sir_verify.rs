@@ -655,5 +655,6 @@ fn intrinsic_type(func:StdFn,args:&[SirExpr],actual:&[Option<Scalar>],f:&SirFunc
         R::Sret=>Some(S::Sret),R::Ref=>Some(S::Ref),R::Int=>Some(S::Int),R::Bool=>Some(S::Bool),R::Float=>Some(S::Float),R::Str=>Some(S::Str),R::Void=>Some(S::Void),
         R::Owned=>Some(S::Owned),R::Slice=>Some(S::Slice),R::Device=>Some(S::Device),R::Irq=>Some(S::Irq),R::Dma=>Some(S::Dma),R::Flight=>Some(S::Flight),R::Fat=>Some(S::Fat),
         R::Argument(i)=>actual.get(i).copied().ok_or_else(||error(f,"intrinsic dependent result argument missing"))?,
+        R::Future=>Some(S::Int),
     })
 }

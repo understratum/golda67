@@ -17,6 +17,10 @@ impl Code {
 pub(crate) fn helper(name:&str)->Vec<u8> {
     let mut c=Code::default();
     match name {
+        "__rt_sched_spawn" | "__rt_sched_poll" | "__rt_sched_value" | "__rt_sched_yield"
+        | "__rt_sched_select2" | "__rt_sched_select3" | "__rt_sched_run" => {
+            return crate::async_scheduler_x86::helper(name);
+        }
         "__rt_host_clock_read"=>{
             // rdi=clock id, rsi=caller bytes, rdx=capacity. Only CLOCK_MONOTONIC
             // and CLOCK_BOOTTIME; reject wide ids before any int truncation.
@@ -287,7 +291,9 @@ pub(crate) fn name(func:crate::stdlib::StdFn)->Option<&'static str> {
         HostRun=>"__rt_host_run",HostChmod=>"__rt_host_chmod",
         AllocBuf=>"__rt_owned_alloc",FreeBuf=>"__rt_owned_free",
         HostArgCount=>"__rt_host_arg_count",HostArgAt=>"__rt_host_arg_at",HostOpen=>"__rt_host_open",
-        HostReadByte=>"__rt_host_read_byte",HostWriteByte=>"__rt_host_write_byte",HostClose=>"__rt_host_close",HostRead=>"__rt_host_read",HostWrite=>"__rt_host_write",_=>return None,
+        HostReadByte=>"__rt_host_read_byte",HostWriteByte=>"__rt_host_write_byte",HostClose=>"__rt_host_close",HostRead=>"__rt_host_read",HostWrite=>"__rt_host_write",
+        SchedSpawn=>"__rt_sched_spawn",SchedPoll=>"__rt_sched_poll",SchedValue=>"__rt_sched_value",SchedYield=>"__rt_sched_yield",SchedSelect2=>"__rt_sched_select2",SchedSelect3=>"__rt_sched_select3",SchedRun=>"__rt_sched_run",
+        _=>return None,
     })
 }
 /// Traverse only verified programs; sorted helper names make emission deterministic.

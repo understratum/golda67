@@ -4804,3 +4804,224 @@ fn test_await_reuses_moved_future_rejected() {
         "E0201",
     );
 }
+
+// ============================================================================
+// Phase-2 deterministic cooperative scheduler (`std.sched`) regression tests
+// ============================================================================
+
+#[test]
+fn test_sched_spawn_poll_value_roundtrip() {
+    // spawn(1, 42) -> poll makes the task ready (state 2) and returns 1;
+    // value then returns the stored value 42.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let f = std.sched.spawn(1, 42)
+            let r = std.sched.poll(&f)
+            let v = std.sched.value(&f)
+            std.sched.free(f)
+            if r != 1 { return 1 }
+            if v != 42 { return 2 }
+            return 0
+        }
+        "#,
+        "sched_roundtrip",
+    );
+    assert_eq!(code, 0, "spawn/poll/value roundtrip must succeed");
+}
+
+#[test]
+fn test_sched_poll_returns_poll_result() {
+    // Returning the raw poll result exercises the poll -> int lowering path.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let f = std.sched.spawn(1, 99)
+            let r = std.sched.poll(&f)
+            std.sched.free(f)
+            return r
+        }
+        "#,
+        "sched_poll_ret",
+    );
+    assert_eq!(code, 1, "poll of a ready-after-1 task must return 1");
+}
+
+#[test]
+fn test_sched_value_returns_stored_value() {
+    // Returning the raw value result exercises the value -> int lowering path.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let f = std.sched.spawn(1, 42)
+            let r = std.sched.poll(&f)
+            let v = std.sched.value(&f)
+            std.sched.free(f)
+            return v
+        }
+        "#,
+        "sched_value_ret",
+    );
+    assert_eq!(code, 42, "value of a ready task must return the stored value");
+}
+
+#[test]
+fn test_sched_value_before_ready_is_zero() {
+    // A freshly spawned task is pending (state 1); value before any poll must
+    // return 0 because the value is not yet resolved.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let f = std.sched.spawn(1, 42)
+            let v = std.sched.value(&f)
+            std.sched.free(f)
+            return v
+        }
+        "#,
+        "sched_value_pending",
+    );
+    assert_eq!(code, 0, "value of a pending task must be 0");
+}
+
+#[test]
+fn test_sched_two_tasks_independent() {
+    // Two spawned tasks keep independent state; polling one does not resolve
+    // the other until it is polled enough times.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let f = std.sched.spawn(1, 11)
+            let g = std.sched.spawn(2, 22)
+            let r1 = std.sched.poll(&f)
+            let v1 = std.sched.value(&f)
+            let r2 = std.sched.poll(&g)
+            let v2 = std.sched.value(&g)
+            std.sched.free(f)
+            std.sched.free(g)
+            if r1 != 1 { return 1 }
+            if v1 != 11 { return 2 }
+            if r2 != 0 { return 3 }
+            if v2 != 0 { return 4 }
+            return 0
+        }
+        "#,
+        "sched_two_tasks",
+    );
+    assert_eq!(code, 0, "two independent tasks must keep separate state");
+}
+
+#[test]
+fn test_sched_yield_and_run() {
+    // yield() returns 0 outside run(); run() drives all pending tasks to
+    // completion and returns the task count.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let f = std.sched.spawn(1, 5)
+            let y = std.sched.yield()
+            let n = std.sched.run()
+            let v = std.sched.value(&f)
+            std.sched.free(f)
+            if y != 0 { return 1 }
+            if n != 1 { return 2 }
+            if v != 5 { return 3 }
+            return 0
+        }
+        "#,
+        "sched_yield_run",
+    );
+    assert_eq!(code, 0, "yield/run/value must behave deterministically");
+}
+
+#[test]
+fn test_sched_select2_picks_ready_branch() {
+    // select2 polls a first: when a is ready it returns 0; otherwise it polls
+    // b and returns 1 if b is ready, else -1.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let a = std.sched.spawn(1, 1)
+            let b = std.sched.spawn(1, 2)
+            let s = std.sched.select2(&a, &b)
+            let v = std.sched.value(&a)
+            std.sched.free(a)
+            std.sched.free(b)
+            if s != 0 { return 1 }
+            if v != 1 { return 2 }
+            return 0
+        }
+        "#,
+        "sched_select2",
+    );
+    assert_eq!(code, 0, "select2 must report the first ready branch (0)");
+}
+
+#[test]
+fn test_sched_select3_picks_first_ready() {
+    // select3 polls a, b, c in order and returns 0/1/2 for the first ready,
+    // else -1. Here a is ready immediately so it must return 0.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let a = std.sched.spawn(1, 1)
+            let b = std.sched.spawn(1, 2)
+            let c = std.sched.spawn(1, 3)
+            let s = std.sched.select3(&a, &b, &c)
+            std.sched.free(a)
+            std.sched.free(b)
+            std.sched.free(c)
+            if s != 0 { return 1 }
+            return 0
+        }
+        "#,
+        "sched_select3",
+    );
+    assert_eq!(code, 0, "select3 must report the first ready branch (0)");
+}
+
+#[test]
+fn test_sched_free_is_ownership_noop() {
+    // free(f) consumes the linear handle without affecting the task table;
+    // the program must compile and run cleanly.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let f = std.sched.spawn(1, 42)
+            std.sched.free(f)
+            return 0
+        }
+        "#,
+        "sched_free",
+    );
+    assert_eq!(code, 0, "free must compile and run cleanly");
+}
+
+#[test]
+fn test_sched_leak_rejected() {
+    // E0202: a spawned future that is never freed is a linear-resource leak.
+    expect_compile_err(
+        r#"
+        fn main() -> int {
+            let f = std.sched.spawn(1, 42)
+            return 0
+        }
+        "#,
+        "E0202",
+    );
+}
+
+#[test]
+fn test_sched_double_free_rejected() {
+    // E0201: freeing the same linear handle twice is a use-after-move.
+    expect_compile_err(
+        r#"
+        fn main() -> int {
+            let f = std.sched.spawn(1, 42)
+            std.sched.free(f)
+            std.sched.free(f)
+            return 0
+        }
+        "#,
+        "E0201",
+    );
+}

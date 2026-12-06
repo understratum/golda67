@@ -5387,6 +5387,7 @@ impl SinglePassCompiler {
             }
             TokenKind::Intrinsic(_) => {
                 let e = self.parse_expr()?;
+
                 out.append(&mut self.pending_stmts);
                 out.push(SirStmt::Expr(e.sir));
                 self.eat_optional_semi()
@@ -8403,7 +8404,7 @@ impl SinglePassCompiler {
                             ct_slice,
                         ))
                     }
-                    other if !mutable&&(other.is_int()||other.is_float()||matches!(other,Type::Bool)) => Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::SharedBorrow,args:vec![SirExpr::Var(b.slot)]},Type::Ref(Box::new(if matches!(other,Type::Int(_)){Type::int()}else{other})),None)),
+                    other if !mutable&&(other.is_int()||other.is_float()||matches!(other,Type::Bool)||matches!(other,Type::Future(_))) => Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::SharedBorrow,args:vec![SirExpr::Var(b.slot)]},Type::Ref(Box::new(if matches!(other,Type::Int(_)){Type::int()}else{other})),None)),
                     other => Err(Diagnostic::error(
                         "E0100",
                         format!("cannot create slice from `{}` (expected `[T; N]`)", other.display()),
@@ -13558,6 +13559,57 @@ impl SinglePassCompiler {
         };
         if invalid_scalar {
             return Err(Diagnostic::error("E0113",format!("{func:?}: index, length and word operands must be integers"),call_span,"invalid intrinsic operand type"));
+        }
+        // Phase-2 deterministic cooperative scheduler (`std.sched`): poll/yield/
+        // select/run over a set of linear `Future[int]` handles. `spawn` mints a
+        // fresh linear future; `poll`/`value`/`select` borrow (`&Future[int]`) so
+        // a future can be polled repeatedly without being consumed.
+        if matches!(func, StdFn::SchedSpawn | StdFn::SchedPoll | StdFn::SchedValue | StdFn::SchedYield | StdFn::SchedSelect2 | StdFn::SchedSelect3 | StdFn::SchedRun | StdFn::SchedFree) {
+            let is_future_ref = |a: &ExprOut| matches!(&a.ty, Type::Ref(inner) if matches!(**inner, Type::Future(_)));
+            match func {
+                StdFn::SchedSpawn => {
+                    if args.len() != 2 || !args[0].ty.is_int() || !args[1].ty.is_int() {
+                        return Err(Diagnostic::error("E0113",format!("{func:?} expects (ready_after: int, value: int)"),call_span,"invalid scheduler spawn operands")
+                            .with_fix("pass two integers: the poll count before readiness and the resolved value"));
+                    }
+                    return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::Future(Box::new(Type::int())),None));
+                }
+                StdFn::SchedPoll | StdFn::SchedValue => {
+                    if args.len() != 1 || !is_future_ref(&args[0]) {
+                        return Err(Diagnostic::error("E0113",format!("{func:?} expects a `&Future[int]` borrow"),call_span,"invalid scheduler operand type")
+                            .with_fix("pass a shared borrow of a `Future[int]`, e.g. `std.sched.poll(&f)`"));
+                    }
+                    return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
+                }
+                StdFn::SchedYield | StdFn::SchedRun => {
+                    return Ok(ExprOut::simple(SirExpr::StdCall {func,args:vec![]},Type::int(),None));
+                }
+                StdFn::SchedSelect2 => {
+                    if args.len() != 2 || !is_future_ref(&args[0]) || !is_future_ref(&args[1]) {
+                        return Err(Diagnostic::error("E0113",format!("{func:?} expects two `&Future[int]` borrows"),call_span,"invalid scheduler operand type")
+                            .with_fix("pass two shared borrows of `Future[int]` values"));
+                    }
+                    return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
+                }
+                StdFn::SchedSelect3 => {
+                    if args.len() != 3 || !is_future_ref(&args[0]) || !is_future_ref(&args[1]) || !is_future_ref(&args[2]) {
+                        return Err(Diagnostic::error("E0113",format!("{func:?} expects three `&Future[int]` borrows"),call_span,"invalid scheduler operand type")
+                            .with_fix("pass three shared borrows of `Future[int]` values"));
+                    }
+                    return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
+                }
+                StdFn::SchedFree => {
+                    if args.len() != 1 || !matches!(&args[0].ty, Type::Future(_)) {
+                        return Err(Diagnostic::error("E0113",format!("{func:?} expects a `Future[int]` value to drop"),call_span,"invalid scheduler operand type")
+                            .with_fix("pass a `Future[int]` value, e.g. `std.sched.free(f)`"));
+                    }
+                    if let SirExpr::Var(s) = args[0].sir {
+                        self.consume_linear_slot(s, call_span)?;
+                    }
+                    return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::Void,None));
+                }
+                _ => {}
+            }
         }
         // Special typing & linear ownership checks for `std` functions
         match func {

@@ -71,6 +71,14 @@ impl Analysis {
                         StdFn::HostClockRead|StdFn::HostCreateNew|StdFn::HostRenameNew|StdFn::HostOpen|StdFn::HostEnvCount|StdFn::HostEnvAt|StdFn::HostMkdir|StdFn::HostRemove|StdFn::HostRename|StdFn::HostOpenDir|StdFn::HostSeek|StdFn::HostTruncate|StdFn::HostFstat|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRun|StdFn::HostChmod|StdFn::HostRead|StdFn::HostWrite|StdFn::SliceLen|StdFn::FatPtrRawLen|StdFn::BufLen|StdFn::Len|StdFn::StrLen|StdFn::StrByteAt|StdFn::StrCountByte|
                         StdFn::Print|StdFn::Println|StdFn::Eprintln|StdFn::PrintInt|StdFn::PrintHex|StdFn::PrintBool|
                         StdFn::Assert|StdFn::AssertEq|StdFn::AssertNe|StdFn::FreeBuf|StdFn::DmaFree|StdFn::DeviceRelease=>{},
+                        // Phase-2 scheduler (`std.sched`): spawn mints a fresh
+                        // BSS task-table handle; poll/value/yield/run/select
+                        // return plain scalar status/values; free drops a handle.
+                        // None of these produce or propagate a current-frame
+                        // pointer region, so they must not join their operands'
+                        // region facts (a `&Future[int]` borrow would otherwise
+                        // leak its FRAME region into the scalar result).
+                        StdFn::SchedSpawn|StdFn::SchedPoll|StdFn::SchedValue|StdFn::SchedYield|StdFn::SchedRun|StdFn::SchedSelect2|StdFn::SchedSelect3|StdFn::SchedFree=>{},
                         _=>self.rules.push(Rule::Join(out,inputs)),
                     },
                     Unary {..}|Binary {..}|FloatBin {..}|Fma {..}|Popcnt(_)|Tzcnt(_)|Lzcnt(_)|Bswap(_)|Rotl(..)|Rotr(..)|Abs(_)|Min(..)|Max(..)|Clamp(..)|AndNot(..)|Blsr(_)|Blsi(_)|Lea {..}|ClosedFormLinearSum {..}|ClosedFormSquareSum {..}|ClosedFormXorZeroToN {..}|RuntimeDivMagic {..}=>self.rules.push(Rule::Join(out,inputs)),
