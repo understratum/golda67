@@ -275,8 +275,7 @@ fn visit_stmts(
                 iter_slot,
                 start,
                 end,
-                body,
-            } => {
+                body, ..            } => {
                 visit_expr(start, env, report);
                 visit_expr(end, env, report);
                 let s_iv = eval_scev(start, env).interval();

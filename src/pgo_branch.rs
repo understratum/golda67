@@ -200,11 +200,13 @@ fn optimize_branches_and_switches(
                 start,
                 end,
                 body,
+                is_parallel,
             } => out.push(SirStmt::ForRange {
                 iter_slot,
                 start,
                 end,
                 body: optimize_branches_and_switches(body, report),
+                is_parallel,
             }),
             SirStmt::While { cond, body } => out.push(SirStmt::While {
                 cond,

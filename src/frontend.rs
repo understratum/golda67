@@ -7112,6 +7112,7 @@ impl SinglePassCompiler {
             start: start_e.sir,
             end: end_e.sir,
             body,
+            is_parallel,
         });
         Ok(())
     }
@@ -15175,7 +15176,7 @@ impl SinglePassCompiler {
                     iter_slot,
                     start,
                     end,
-                    body,
+                    body, ..
                 } => {
                     let s = self.eval_sir_int(start, env, fuel, span)?;
                     let e = self.eval_sir_int(end, env, fuel, span)?;

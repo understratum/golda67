@@ -497,7 +497,7 @@ impl<'a> Aarch64Emitter<'a> {
                 iter_slot,
                 start,
                 end,
-                body,
+                body, ..
             } => {
                 let iter_off = self.slot_offsets[*iter_slot];
                 self.emit_expr(start);

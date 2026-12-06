@@ -337,7 +337,7 @@ fn eval_stmts(
                 iter_slot,
                 start,
                 end,
-                body,
+                body, ..
             } => {
                 let s = eval_expr(start, slots, func_map, strings, stdout, steps);
                 let mut cur = s;

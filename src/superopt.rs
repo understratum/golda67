@@ -102,12 +102,14 @@ fn inline_pure_calls(
                 start,
                 end,
                 body,
+                is_parallel,
             } => {
                 out.push(SirStmt::ForRange {
                     iter_slot,
                     start,
                     end,
                     body: inline_pure_calls(body, caller_locals, prior_funcs, report),
+                    is_parallel,
                 });
             }
             other => out.push(other),
@@ -505,6 +507,7 @@ fn superopt_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport) -> Vec<SirSt
                 start,
                 end,
                 body,
+                is_parallel,
             } => {
                 let start_opt = superopt_expr(start, report);
                 let end_opt = superopt_expr(end, report);
@@ -522,6 +525,7 @@ fn superopt_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport) -> Vec<SirSt
                     start: start_opt,
                     end: end_opt,
                     body: body_opt,
+                    is_parallel,
                 });
             }
             SirStmt::Return(Some(e)) => {

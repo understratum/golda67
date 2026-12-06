@@ -45,7 +45,7 @@ impl<'a> Builder<'a,'_>{
             SirStmt::Return(e)=>self.node(Op::Return(e.as_ref()),vec![])?,
             SirStmt::If {cond,then_body,else_body}=>{let a=self.body(then_body,next,loops,depth+1)?;let b=self.body(else_body,next,loops,depth+1)?;self.node(Op::Branch(cond),vec![a,b])?},
             SirStmt::While {cond,body}=>{let h=self.node(Op::Branch(cond),vec![])?;let run=self.body(body,h,Some((next,h)),depth+1)?;self.nodes[h].next=vec![run,next];h},
-            SirStmt::ForRange {iter_slot,start,end,body}=>{let bound=self.slots;self.slots+=1;let h=self.node(Op::RangeTest(*iter_slot,bound),vec![])?;let step=self.node(Op::Step(*iter_slot),vec![h])?;let run=self.body(body,step,Some((next,step)),depth+1)?;self.nodes[h].next=vec![run,next];self.node(Op::RangeInit(*iter_slot,bound,start,end),vec![h])?},
+            SirStmt::ForRange {iter_slot,start,end,body,..}=>{let bound=self.slots;self.slots+=1;let h=self.node(Op::RangeTest(*iter_slot,bound),vec![])?;let step=self.node(Op::Step(*iter_slot),vec![h])?;let run=self.body(body,step,Some((next,step)),depth+1)?;self.nodes[h].next=vec![run,next];self.node(Op::RangeInit(*iter_slot,bound,start,end),vec![h])?},
             SirStmt::Break|SirStmt::Continue=>{let(done,step)=loops?;self.node(Op::Nop,vec![if matches!(s,SirStmt::Break){done}else{step}])?},
             SirStmt::Switch {scrut,cases,default_body}=>{let mut successors=vec![self.body(default_body,next,loops,depth+1)?];for(_,b)in cases{successors.push(self.body(b,next,loops,depth+1)?);}self.node(Op::Switch(scrut,cases),successors)?},
             SirStmt::CfgGraph {entry,blocks}=>{

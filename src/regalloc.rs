@@ -646,7 +646,7 @@ fn scan_liveness_stmts(
                 iter_slot,
                 start,
                 end,
-                body,
+                body, ..
             } => {
                 let loop_start_pos = *pos;
                 let inner_w = weight.saturating_mul(16);
@@ -1219,7 +1219,7 @@ fn stmts_touch_slot(stmts: &[SirStmt], target: usize) -> bool {
             iter_slot,
             start,
             end,
-            body,
+            body, ..
         } => {
             *iter_slot == target
                 || expr_touches_slot(start, target)

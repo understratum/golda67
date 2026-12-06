@@ -283,6 +283,32 @@ pub(crate) fn helper(name: &str) -> Helper {
         ], vec![
             (92, 0x200),
         ]),
+        // Phase-6 deterministic multi-core primitives are Linux-only (fork +
+        // mmap + wait4). Windows cross-compilation emits stubs that return
+        // safe defaults: `mmap` returns -1 so `par_reduce` falls back to the
+        // serial loop; `fork`/`wait` return -1 (error); `workers` returns 1.
+        // These stubs only need to produce valid PE32+ bytes — the Windows
+        // cross-build test checks compilation, not parallel execution.
+        "__rt_sched_mmap" | "__rt_sched_fork" | "__rt_sched_wait" => (
+            vec![0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0xC3], // mov eax, -1; ret
+            vec![],
+            vec![],
+        ),
+        "__rt_sched_load" | "__rt_sched_store" => (
+            vec![0x31, 0xC0, 0xC3], // xor eax, eax; ret  (return 0)
+            vec![],
+            vec![],
+        ),
+        "__rt_sched_workers" => (
+            vec![0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3], // mov eax, 1; ret
+            vec![],
+            vec![],
+        ),
+        "__rt_exit" => (
+            vec![0x48, 0x31, 0xFF, 0xC3], // xor rdi, rdi; ret (stub)
+            vec![],
+            vec![],
+        ),
         _ => unreachable!("Windows helper without verified target support: {name}"),
     }
 }

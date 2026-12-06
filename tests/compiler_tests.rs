@@ -5652,3 +5652,204 @@ fn test_phase6_parallel_reduce_stable_across_runs() {
         assert_eq!(stdout.trim(), expected, "run {run} must be deterministic");
     }
 }
+
+// ===================== Phase-6b: `par_reduce` on real cores =====================
+// `par_reduce` is re-plumbed onto the Phase-6a fork + shared-mmap + wait4
+// primitives. Each worker is a forked process computing a fixed index-
+// partitioned chunk; the parent reaps all workers and combines the partials
+// in a fixed order. The result is deterministic regardless of worker count
+// or kernel scheduling.
+
+#[test]
+fn test_phase6b_par_reduce_add_deterministic() {
+    // The `par_reduce` Add path must produce the correct sum and be stable
+    // across repeated runs (deterministic by construction).
+    let src = r#"
+        fn main() -> int {
+            let s = par_reduce(0..4096, 0, +, i => i * 7 + 3)
+            println(s)
+            return 0
+        }
+        "#;
+    let expected = "58718208";
+    for run in 0..3 {
+        let (code, stdout) = compile_and_run_linux(src, &format!("p6b_add{}", run));
+        assert_eq!(code, 0, "run {run} must exit cleanly");
+        assert_eq!(stdout.trim(), expected, "run {run} Add must be deterministic");
+    }
+}
+
+#[test]
+fn test_phase6b_par_reduce_mul_fork_path() {
+    // Mul is not comptime-folded for a small range, so this exercises the
+    // real fork path. 1..11 = 1*1*2*...*10 = 10! = 3628800.
+    let src = r#"
+        fn main() -> int {
+            let s = par_reduce(1..11, 1, *, i => i)
+            println(s)
+            return 0
+        }
+        "#;
+    let (code, stdout) = compile_and_run_linux(src, "p6b_mul");
+    assert_eq!(code, 0, "Mul par_reduce must exit cleanly");
+    assert_eq!(stdout.trim(), "3628800", "Mul par_reduce must compute 10!");
+}
+
+#[test]
+fn test_phase6b_par_reduce_nonzero_start() {
+    // The fork path must honour a non-zero range start: the body sees the
+    // absolute index, so 100..1100 sums to 599500 (not 0..1000).
+    let src = r#"
+        fn main() -> int {
+            let s = par_reduce(100..1100, 0, +, i => i)
+            println(s)
+            return 0
+        }
+        "#;
+    let (code, stdout) = compile_and_run_linux(src, "p6b_start");
+    assert_eq!(code, 0);
+    assert_eq!(stdout.trim(), "599500", "par_reduce must honour the start offset");
+}
+
+#[test]
+fn test_phase6b_par_reduce_all_ops() {
+    // Every supported ReduceOp must produce the correct fold over 0..200.
+    let cases: &[(&str, &str, i64)] = &[
+        ("+", "0", 19900),          // sum 0..199
+        ("*", "1", 0),              // contains 0 => product 0
+        ("^", "0", 0),              // xor 0..199
+        ("&", "0", 0),              // and 0..199
+        ("|", "0", 255),            // or 0..199
+        ("min", "1000000", 0),      // min of i is 0
+        ("max", "-1000000", 199),   // max of i is 199
+    ];
+    for (op, init, expected) in cases {
+        let src = format!(
+            "fn main() -> int {{\n    let s = par_reduce(0..200, {init}, {op}, i => i)\n    println(s)\n    return 0\n}}\n"
+        );
+        let (code, stdout) = compile_and_run_linux(&src, &format!("p6b_op_{}", op));
+        assert_eq!(code, 0, "op {op} must exit cleanly");
+        assert_eq!(
+            stdout.trim(),
+            expected.to_string(),
+            "op {op} over 0..200 must fold correctly"
+        );
+    }
+}
+
+#[test]
+fn test_phase6b_par_reduce_min_max_with_body() {
+    // Min/Max with a non-trivial body and a non-zero start.
+    let src = r#"
+        fn main() -> int {
+            let mn = par_reduce(10..1000, 1000000, min, i => i * 3)
+            let mx = par_reduce(10..1000, -1000000, max, i => i * 3)
+            println(mn)
+            println(mx)
+            return 0
+        }
+        "#;
+    let (code, stdout) = compile_and_run_linux(src, "p6b_minmax");
+    assert_eq!(code, 0);
+    let lines: Vec<&str> = stdout.trim().lines().collect();
+    assert_eq!(lines.len(), 2, "expected two lines");
+    assert_eq!(lines[0], "30", "min(i*3) for i in 10..1000 is 30");
+    assert_eq!(lines[1], "2997", "max(i*3) for i in 10..1000 is 2997");
+}
+
+#[test]
+fn test_phase6b_par_reduce_deterministic_across_runs_mul() {
+    // The fork path must be stable across runs: the same Mul reduction over
+    // 1..50 (50! is huge, so use a smaller range that still forks) must agree.
+    let src = r#"
+        fn main() -> int {
+            let s = par_reduce(1..20, 1, *, i => i)
+            println(s)
+            return 0
+        }
+        "#;
+    let expected = "121645100408832000"; // 19! (1..20 => 1*2*...*19)
+    let mut results = Vec::new();
+    for run in 0..3 {
+        let (code, stdout) = compile_and_run_linux(src, &format!("p6b_det{}", run));
+        assert_eq!(code, 0, "run {run} must exit cleanly");
+        assert_eq!(stdout.trim(), expected, "run {run} must be deterministic");
+        results.push(stdout.trim().to_string());
+    }
+    assert_eq!(results[0], results[1], "runs must agree");
+    assert_eq!(results[1], results[2], "runs must agree");
+}
+
+#[test]
+fn test_phase6b_par_for_runs_deterministically() {
+    // `par_for` is a deterministic parallel loop over an index-partitioned
+    // range. The body is pure (no I/O, no outer mutation), so the loop
+    // produces no observable result — the test verifies it runs cleanly and
+    // is stable across repeated runs.
+    let src = r#"
+        fn main() -> int {
+            par_for i in 0..1000 {
+                let x = i * i + i
+                let y = x / 3
+            }
+            return 0
+        }
+        "#;
+    for run in 0..3 {
+        let (code, _) = compile_and_run_linux(src, &format!("p6b_parfor{}", run));
+        assert_eq!(code, 0, "run {run} par_for must exit cleanly");
+    }
+}
+
+#[test]
+fn test_phase6b_par_for_with_control_flow() {
+    // `par_for` body may contain nested pure control flow (if/let).
+    let src = r#"
+        fn main() -> int {
+            par_for i in 0..500 {
+                let x = i * 7
+                if x > 100 {
+                    let y = x - 50
+                    let z = y * 2
+                }
+            }
+            return 0
+        }
+        "#;
+    let (code, _) = compile_and_run_linux(src, "p6b_parfor_if");
+    assert_eq!(code, 0, "par_for with nested if must exit cleanly");
+}
+
+#[test]
+fn test_phase6b_par_for_rejects_outer_mutation() {
+    // The frontend must reject shared mutable state inside `par_for`
+    // (determinism guarantee).
+    expect_compile_err(
+        r#"
+        fn main() -> int {
+            let mut shared = 0
+            par_for i in 0..10 {
+                shared = shared + i
+            }
+            return shared
+        }
+        "#,
+        "E0302",
+    );
+}
+
+#[test]
+fn test_phase6b_par_for_rejects_io() {
+    // I/O inside `par_for` breaks determinism and must be rejected.
+    expect_compile_err(
+        r#"
+        fn main() -> int {
+            par_for i in 0..4 {
+                println(i)
+            }
+            return 0
+        }
+        "#,
+        "E0303",
+    );
+}

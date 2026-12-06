@@ -257,11 +257,13 @@ fn rewrite_sroa_stmts(stmts: Vec<SirStmt>, map: &HashMap<usize, Vec<usize>>) -> 
                 start,
                 end,
                 body,
+                is_parallel,
             } => out.push(SirStmt::ForRange {
                 iter_slot,
                 start: rewrite_sroa_expr(start, map),
                 end: rewrite_sroa_expr(end, map),
                 body: rewrite_sroa_stmts(body, map),
+                is_parallel,
             }),
             SirStmt::While { cond, body } => out.push(SirStmt::While {
                 cond: rewrite_sroa_expr(cond, map),
@@ -579,11 +581,13 @@ fn rewrite_promoted_buf(
                 start,
                 end,
                 body,
+                is_parallel,
             } => out.push(SirStmt::ForRange {
                 iter_slot,
                 start: rw_e(start, bslot, arr_slot, len),
                 end: rw_e(end, bslot, arr_slot, len),
                 body: rewrite_promoted_buf(body, bslot, arr_slot, len),
+                is_parallel,
             }),
             SirStmt::While { cond, body } => out.push(SirStmt::While {
                 cond: rw_e(cond, bslot, arr_slot, len),
@@ -1163,11 +1167,13 @@ fn rewrite_array_sroa_stmts(stmts: Vec<SirStmt>, map: &HashMap<usize, Vec<usize>
                 start,
                 end,
                 body,
+                is_parallel,
             } => out.push(SirStmt::ForRange {
                 iter_slot,
                 start: rewrite_array_sroa_expr(start, map),
                 end: rewrite_array_sroa_expr(end, map),
                 body: rewrite_array_sroa_stmts(body, map),
+                is_parallel,
             }),
             SirStmt::Switch {
                 scrut,

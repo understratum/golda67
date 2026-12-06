@@ -34,7 +34,7 @@ impl StdFn {
             ChanReceive | ChanClose | ChanFree | IoFuture | IrqFuture | SchedIoPoll => Arity::Exact(1),
             // Phase-6 deterministic multi-core parallel primitives
             SchedMmap | SchedLoad => Arity::Exact(1),
-            SchedFork | SchedWait => Arity::Exact(0),
+            SchedFork | SchedWait | SchedWorkers => Arity::Exact(0),
             SchedStore => Arity::Exact(2),
         }
     }
@@ -62,7 +62,7 @@ impl StdFn {
             SchedSpawn | SchedPoll | SchedValue | SchedYield | SchedSelect2 | SchedSelect3 | SchedRun | SchedFree | SchedCancel => true,
             ChanCreate | ChanSend | ChanReceive | ChanClose | ChanFree => true,
             IoFuture | IrqFuture | SchedIoPoll => true,
-            SchedMmap | SchedFork | SchedWait | SchedLoad | SchedStore => true,
+            SchedMmap | SchedFork | SchedWait | SchedLoad | SchedStore | SchedWorkers => true,
             Utf8IsValid | Abs | Min | Max | Clamp | Lcm | DivCeil | ModPow | Fib | Factorial | Binom | IsPrime | SinFixed | CosFixed | Lerp | Popcnt | Clz | Ctz | Bswap | Rotl | Rotr | ReverseBits | NextPow2 | Len | GetOr | ArrayMin | ArrayMax | ArrayContains | ArrayCount | ArraySort | BinarySearch | ArrayReverse | StrCountByte | StrIsAscii | Fnv1a64 | SiphashRound | Crc32Int | ChaChaQuarter | RandRange | HexNibble | Base64EncodedLen | PrintJsonKvStr | Fma | StrParseFloat => false,
         }
     }
@@ -276,6 +276,7 @@ pub(crate) const ALL: &[StdFn] = &[
     StdFn::SchedWait,
     StdFn::SchedLoad,
     StdFn::SchedStore,
+    StdFn::SchedWorkers,
 ];
 
 #[cfg(test)]
@@ -319,7 +320,7 @@ mod tests {
     }
     #[test]
     fn every_intrinsic_has_a_complete_operand_and_result_schema() {
-        assert_eq!(ALL.len(),206);
+        assert_eq!(ALL.len(),207);
         for &func in ALL {
             if matches!(func,StdFn::Print|StdFn::Println|StdFn::Eprintln){continue;}
             let signature=func.signature();
@@ -455,7 +456,7 @@ impl StdFn {
             SchedIoPoll => Signature {arguments:&[ArgKind::Int],result:ResultKind::Int},
             // Phase-6 deterministic multi-core parallel primitives
             SchedMmap => Signature {arguments:&[ArgKind::Int],result:ResultKind::Int},
-            SchedFork | SchedWait => Signature {arguments:&[],result:ResultKind::Int},
+            SchedFork | SchedWait | SchedWorkers => Signature {arguments:&[],result:ResultKind::Int},
             SchedLoad => Signature {arguments:&[ArgKind::Int],result:ResultKind::Int},
             SchedStore => Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Void},
         }
