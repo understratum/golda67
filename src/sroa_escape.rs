@@ -186,7 +186,7 @@ fn rewrite_sroa_expr(mut expr:SirExpr,map:&HashMap<usize,Vec<usize>>)->SirExpr{
     // keep a reference to a backing slot that SROA has reduced to zero words.
     use SirExpr::*;
     match &mut expr{
-        Int(_)|FloatBits(_)|Bool(_)|StrId(_)|Var(_)|FieldLoad {..}=>{},
+        Int(_)|FloatBits(_)|Bool(_)|StrId(_)|Var(_)|FieldLoad {..}|Await {..}=>{},
         Unary {expr,..}|Popcnt(expr)|Tzcnt(expr)|Lzcnt(expr)|Bswap(expr)|Abs(expr)|Blsr(expr)|Blsi(expr)|ArrayRepeat {val:expr,..}|ClosedFormSquareSum {end:expr}|ClosedFormXorZeroToN {end:expr}=>rewrite(expr),
         Binary {lhs,rhs,..}|FloatBin {lhs,rhs,..}|Rotl(lhs,rhs)|Rotr(lhs,rhs)|Min(lhs,rhs)|Max(lhs,rhs)|AndNot(lhs,rhs)|RuntimeDivMagic {dividend:lhs,divisor:rhs,..}|ClosedFormLinearSum {start:lhs,end:rhs,..}=>{rewrite(lhs);rewrite(rhs);},
         Clamp(a,b,c)|Fma {a,b,c}|Select {cond:a,then_val:b,else_val:c}=>{rewrite(a);rewrite(b);rewrite(c);},

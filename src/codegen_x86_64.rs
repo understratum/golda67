@@ -2902,6 +2902,7 @@ impl CodegenX86_64 {
     fn expr_reads_slot(e: &SirExpr, target: usize) -> bool {
         match e {
             SirExpr::Var(s) => *s == target,
+            SirExpr::Await { future_slot } => *future_slot == target,
             SirExpr::Index { base_slot, idx, .. } => {
                 *base_slot == target || Self::expr_reads_slot(idx, target)
             }
@@ -3592,6 +3593,21 @@ impl CodegenX86_64 {
                     }
                 } else {
                     self.load_rax_slot(*slot);
+                }
+            }
+            SirExpr::Await { future_slot } => {
+                // Phase-1 futures resolve eagerly: the future slot holds the
+                // resolved value, so `await` is a plain load of that value.
+                let inner_ty = match &func.locals[*future_slot].ty {
+                    Type::Future(t) => t,
+                    other => other,
+                };
+                if matches!(inner_ty, Type::Str | Type::Ref(_) | Type::Slice { .. }) {
+                    let off = self.slot_rbp_off[*future_slot];
+                    self.emit_load_rax_rbp(off);
+                    self.emit_load_rdx_rbp(off - 8);
+                } else {
+                    self.load_rax_slot(*future_slot);
                 }
             }
             SirExpr::Unary { op, expr: inner } => {

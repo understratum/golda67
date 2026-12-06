@@ -47,6 +47,7 @@ fn compatible(actual:Ty<'_>,expected:Ty<'_>,f:&SirFunc)->Result<(),Diagnostic> {
         (Ty::Decl(Type::Array(a,n)),Ty::Decl(Type::Array(b,m))) if n==m=>storage_compatible(a,b,f)?,
         (Ty::Decl(Type::Struct(a)),Ty::Decl(Type::Struct(b)))|(Ty::Decl(Type::Enum(a)),Ty::Decl(Type::Enum(b))) if a==b=>{},
         (Ty::Decl(Type::DeviceCap(a)),Ty::Decl(Type::DeviceCap(b))) if a==b=>{},
+        (Ty::Decl(Type::Future(a)),Ty::Decl(Type::Future(b)))=>storage_compatible(a,b,f)?,
         (Ty::Decl(Type::I64x4),Ty::Decl(Type::I64x4))|(Ty::Decl(Type::F64x4),Ty::Decl(Type::F64x4))=>{},
         (Ty::Ref(a),Ty::Ref(b))=>storage_compatible(a,b,f)?,
         (Ty::Slice(a,am),Ty::Slice(b,bm)) if am||!bm=>{if let (Some(a),Some(b))=(a,b){storage_compatible(a,b,f)?;}},
@@ -73,6 +74,10 @@ impl<'a> Checker<'a> {
                 use SirExpr::*;
                 let ty=match e {
                     Int(0)=>Ty::Zero,Int(_)=>Ty::Int,FloatBits(_)=>Ty::Float,Bool(_)=>Ty::Bool,StrId(_)=>Ty::Str,Var(s)=>Ty::Decl(&self.f.locals[*s].ty),
+                    Await { future_slot } => match &self.f.locals[*future_slot].ty {
+                        Type::Future(inner) => Ty::Decl(inner),
+                        _ => return Err(err(self.f, "await requires a linear Future value")),
+                    },
                     FieldLoad {base_slot,offset_slots}=>Ty::Decl(self.layouts.field(&self.f.locals[*base_slot].ty,*offset_slots).ok_or_else(||err(self.f,"field load is not a declared struct field"))?),
                     ArrayLit {slot,..}|ArrayRepeat {slot,..}=>{
                         let Type::Array(elem,_)=&self.f.locals[*slot].ty else{return Err(err(self.f,"array storage type"));};
@@ -233,7 +238,7 @@ pub(crate) fn verify<'a>(f:&'a SirFunc,funcs:&'a HashMap<&'a str,&'a SirFunc>,la
         }
         SirStmt::FieldAssign {base_slot,offset_slots,val}=>c.expect(val,layouts.field(&f.locals[*base_slot].ty,*offset_slots).ok_or_else(||err(f,"store to undeclared struct field"))?)?,
         SirStmt::Expr(e)=>{c.expression(e)?;}
-        SirStmt::Return(Some(e))=>c.expect(e,&f.ret_ty)?,SirStmt::Return(None)=>{},
+        SirStmt::Return(Some(e))=>{let exp:&Type=match &f.ret_ty{Type::Future(inner)=>&**inner,t=>t};c.expect(e,exp)?;},SirStmt::Return(None)=>{},
         SirStmt::If {cond,then_body,else_body}=>{c.expression(cond)?;stmts.extend(then_body);stmts.extend(else_body);}
         SirStmt::While {cond,body}=>{c.expression(cond)?;stmts.extend(body);}
         SirStmt::ForRange {start,end,body,..}=>{c.expression(start)?;c.expression(end)?;stmts.extend(body);}
@@ -241,7 +246,7 @@ pub(crate) fn verify<'a>(f:&'a SirFunc,funcs:&'a HashMap<&'a str,&'a SirFunc>,la
         SirStmt::TailCallSelf {args}=>for (e,(_,ty,_)) in args.iter().zip(&f.params){c.expect(e,ty)?;},
         SirStmt::Prefetch {idx,..}=>{c.expression(idx)?;}
         SirStmt::CfgGraph {blocks,..}=>for b in blocks{stmts.extend(&b.stmts);match &b.term {
-            SirCfgTerm::Branch {cond,..}=>{c.expression(cond)?;},SirCfgTerm::Return(Some(e))=>c.expect(e,&f.ret_ty)?,_=>{}
+            SirCfgTerm::Branch {cond,..}=>{c.expression(cond)?;},SirCfgTerm::Return(Some(e))=>{let exp:&Type=match &f.ret_ty{Type::Future(inner)=>&**inner,t=>t};c.expect(e,exp)?;},_=>{}
         }},
         SirStmt::SimdVecLoop {kind,dst_slot,src_a,src_b,len,..}=>crate::sir_simd::verify(f,*kind,*dst_slot,*src_a,*src_b,*len)?,
         SirStmt::Break|SirStmt::Continue=>{},

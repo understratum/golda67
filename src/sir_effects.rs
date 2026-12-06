@@ -119,7 +119,7 @@ mod tests {
     #[test]
     fn missing_summary_and_exhausted_traversal_fail_closed(){
         assert!(Summaries::default().may_write("missing"));
-        let p=CompiledProgram {funcs:vec![SirFunc {name:"f".into(),params:vec![],ret_ty:Type::Void,is_pure:false,locals:vec![],body:vec![SirStmt::Return(None)],span:crate::span::Span::new(0,0)}],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()};
+        let p=CompiledProgram {funcs:vec![SirFunc {name:"f".into(),params:vec![],ret_ty:Type::Void,is_pure:false,is_async:false,locals:vec![],body:vec![SirStmt::Return(None)],span:crate::span::Span::new(0,0)}],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()};
         assert!(analyze(&p,0).is_err());
         assert!(!analyze(&p,10).unwrap().may_write("f"));
     }

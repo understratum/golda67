@@ -140,6 +140,10 @@ fn run_callgraph_inliner(prog: &mut CompiledProgram, report: &mut SuperoptReport
 
     for f in &prog.funcs {
         if crate::sir_verify::has_shared_addresses(f){continue;}
+        // Async functions return `Future[T]`; inlining their value-body would
+        // drop the `Future` wrapper and break the call-site type. Phase-1 keeps
+        // async calls as real calls (the comptime-async fold handles them).
+        if f.is_async {continue;}
         if f.name == "main" || stmts_call_func(&f.body, &f.name) || has_tail_self(&f.body) {
             continue;
         }

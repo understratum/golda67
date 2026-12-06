@@ -779,6 +779,7 @@ fn specialize_with_bta(
         params: new_params,
         ret_ty: interp.ret_ty.clone(),
         is_pure: interp.is_pure,
+        is_async: false,
         locals,
         body,
         span: interp.span,

@@ -212,6 +212,7 @@ pub enum Type {
     DmaInFlight,             // Phase-typed linear DMA token (`DeviceOwned`: CPU access forbidden until `dma_complete`!)
     DeviceCap(String),       // Linear exclusive hardware MMIO peripheral capability (`claim_device`..`release_device`)
     IrqCap(String),          // Linear exclusive interrupt-controller capability (`irq_claim`..`irq_release`)
+    Future(Box<Type>),       // Linear async future: consumed exactly once by `await` (0% unsafe, no Pin)
     AbiWord { view:Box<Type>, lane:u8 }, // Internal typed (pointer,length) storage lane.
     Sret(String), // Internal nominal write-only aggregate output address. Not source syntax.
     Ref(Box<Type>), // Shared immutable scalar borrow; physical (ptr, 1).
@@ -321,7 +322,7 @@ impl Type {
     pub fn is_linear(&self) -> bool {
         matches!(
             self,
-            Type::OwnedBuf | Type::DmaBuf | Type::DmaInFlight | Type::DeviceCap(_) | Type::IrqCap(_)
+            Type::OwnedBuf | Type::DmaBuf | Type::DmaInFlight | Type::DeviceCap(_) | Type::IrqCap(_) | Type::Future(_)
         )
     }
 
@@ -343,6 +344,7 @@ impl Type {
             Type::Str | Type::Slice { .. } | Type::Ref(_) => 128,
             Type::Void => 0,
             Type::Array(elem, len) => elem.byte_size(structs) * 8 * len,
+            Type::Future(inner) => inner.bit_size(structs),
             Type::Struct(_name) => self.byte_size(structs) * 8,
         }
     }
@@ -370,6 +372,7 @@ impl Type {
             Type::Str | Type::Slice { .. } | Type::Ref(_) => 16, // (ptr, len) fat slice
             Type::Void => 0,
             Type::Array(elem, len) => elem.byte_size(structs) * len,
+            Type::Future(inner) => inner.byte_size(structs),
             Type::Struct(name) => structs
                 .iter()
                 .find(|s| s.name == *name)
@@ -418,6 +421,7 @@ impl Type {
             }
             Type::AbiWord {view,lane}=>format!("abi<{},{}>",view.display(),lane),
             Type::Sret(name) => format!("out<{name}>"),
+            Type::Future(inner) => format!("Future[{}]", inner.display()),
             Type::Struct(name) => name.clone(),
             Type::Enum(name) => name.clone(),
         }
@@ -454,6 +458,7 @@ impl Type {
             (Type::DmaInFlight, Type::DmaInFlight) => true,
             (Type::DeviceCap(a), Type::DeviceCap(b)) => a == b,
             (Type::IrqCap(a), Type::IrqCap(b)) => a == b,
+            (Type::Future(a), Type::Future(b)) => a.same_base(b),
             (Type::Ref(a), Type::Ref(b)) => a.same_base(b),
             (Type::Array(a, na), Type::Array(b, nb)) => na == nb && a.same_base(b),
             (
@@ -812,6 +817,12 @@ pub enum SirExpr {
         op: ReduceOp,
         body_expr: Box<SirExpr>,
     },
+    /// `.await` on a linear future: consumes the future in place and yields the
+    /// resolved value T. The future slot is moved out (linearly consumed) — the
+    /// compiler proves it is not used again after the await.
+    Await {
+        future_slot: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -917,6 +928,10 @@ pub struct SirFunc {
     pub params: Vec<(String, Type, usize)>, // (name, type, local_slot_idx)
     pub ret_ty: Type,
     pub is_pure: bool,
+    /// `async fn`: body may contain `await`. The declared return type is the
+    /// *value* type T; the generated function actually returns `Future[T]`.
+    /// Phase-1 futures are linear stack values (no heap, no Pin).
+    pub is_async: bool,
     pub locals: Vec<LocalSlot>,
     pub body: Vec<SirStmt>,
     pub span: Span,

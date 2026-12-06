@@ -12,6 +12,7 @@ pub mod cpu;
 pub mod diag;
 pub mod dependent;
 pub mod egraph;
+pub mod async_safety;
 pub mod elf64;
 pub mod frontend;
 pub mod futamura;
