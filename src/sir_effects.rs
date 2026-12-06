@@ -24,6 +24,7 @@ fn intrinsic_may_write(func:StdFn)->bool {
         IrqClaim|IrqRelease|IrqEnable|IrqDisable|IrqAck=>true,
         SchedSpawn|SchedPoll|SchedValue|SchedYield|SchedSelect2|SchedSelect3|SchedRun|SchedFree|SchedCancel=>true,
         ChanCreate|ChanSend|ChanReceive|ChanClose|ChanFree=>true,
+        IoFuture|IrqFuture|SchedIoPoll=>true,
         HostEnvCount|HostEnvAt|HostArgCount|HostArgAt|Print|Println|Eprintln|PrintInt|PrintHex|PrintBool|Abs|Min|Max|Clamp|Pow|
         Isqrt|Gcd|Lcm|DivOr|ModOr|DivCeil|ModPow|Fib|Factorial|Binom|IsPrime|
         SinFixed|CosFixed|Lerp|WrappingAdd|WrappingMul|SaturatingAdd|SaturatingSub|

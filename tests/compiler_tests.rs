@@ -5246,3 +5246,135 @@ fn test_chan_leak_rejected() {
         "E0202",
     );
 }
+
+#[test]
+fn test_io_future_poll_ready() {
+    // Phase-4: bind a future to a file descriptor. /dev/zero is always
+    // readable, so io_poll resolves the future immediately; poll returns 1
+    // and value returns 1 (ready).
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let fd = std.fs.host_open("/dev/zero", 0)
+            let f = std.io.io_future(fd)
+            let _n = std.sched.io_poll(100)
+            let ready = std.sched.poll(&f)
+            let v = std.sched.value(&f)
+            std.sched.free(f)
+            std.fs.host_close(fd)
+            return ready + v
+        }
+        "#,
+        "io_future_poll",
+    );
+    assert_eq!(code, 2, "io_future must resolve to ready (poll=1, value=1)");
+}
+
+#[test]
+fn test_io_future_await() {
+    // Phase-4: an I/O-bound future can be awaited. io_poll resolves it, then
+    // .await yields the resolved value (1 = ready).
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let fd = std.fs.host_open("/dev/zero", 0)
+            let f = std.io.io_future(fd)
+            let _n = std.sched.io_poll(100)
+            let v = f.await
+            std.fs.host_close(fd)
+            return v
+        }
+        "#,
+        "io_future_await",
+    );
+    assert_eq!(code, 1, "await on a resolved io_future must yield 1");
+}
+
+#[test]
+fn test_io_future_not_ready_before_poll() {
+    // Before io_poll drives the OS, the I/O-bound future is not ready: poll
+    // returns 0 and value returns 0.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let fd = std.fs.host_open("/dev/zero", 0)
+            let f = std.io.io_future(fd)
+            let ready = std.sched.poll(&f)
+            let v = std.sched.value(&f)
+            std.sched.free(f)
+            std.fs.host_close(fd)
+            return ready + v
+        }
+        "#,
+        "io_future_not_ready",
+    );
+    assert_eq!(code, 0, "io_future must be pending before io_poll");
+}
+
+#[test]
+fn test_irq_future_binding_lifecycle() {
+    // Phase-4: bind a future to an IRQ controller. With no interrupt pending,
+    // io_poll does not resolve it; the future stays pending (poll=0) and can
+    // still be freed.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        irq_controller Gic @ 0x4000_2000..0x4000_2100 { vectors 16 }
+        fn main() -> int {
+            let cap = std.irq.irq_claim(Gic)
+            let f = std.io.irq_future(cap)
+            let _n = std.sched.io_poll(0)
+            let ready = std.sched.poll(&f)
+            std.sched.free(f)
+            return ready
+        }
+        "#,
+        "irq_future_lifecycle",
+    );
+    assert_eq!(code, 0, "irq_future must stay pending when no IRQ is pending");
+}
+
+#[test]
+fn test_io_future_leak_rejected() {
+    // E0202: an unfreed I/O-bound future is a linear-resource leak.
+    expect_compile_err(
+        r#"
+        fn main() -> int {
+            let fd = std.fs.host_open("/dev/zero", 0)
+            let f = std.io.io_future(fd)
+            let _n = std.sched.io_poll(100)
+            return 0
+        }
+        "#,
+        "E0202",
+    );
+}
+
+#[test]
+fn test_io_future_bad_operand_rejected() {
+    // E0113: io_future requires an integer file descriptor.
+    expect_compile_err(
+        r#"
+        fn main() -> int {
+            let f = std.io.io_future("not an fd")
+            std.sched.free(f)
+            return 0
+        }
+        "#,
+        "E0113",
+    );
+}
+
+#[test]
+fn test_irq_future_bad_operand_rejected() {
+    // E0113: irq_future requires a linear IrqCap handle.
+    expect_compile_err(
+        r#"
+        fn main() -> int {
+            let f = std.io.irq_future(42)
+            std.sched.free(f)
+            return 0
+        }
+        "#,
+        "E0113",
+    );
+}

@@ -200,8 +200,13 @@ impl Interval {
 /// that can no longer be awaited/polled and may only be freed.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum FuturePhase {
-    /// Live future: can be polled, valued, awaited, cancelled or freed.
+    /// Live future produced by an `async fn`: resolves eagerly, the future
+    /// slot holds the resolved value, and `.await` is a plain load.
     Pending,
+    /// Live future backed by the Phase-2/4 scheduler (`sched.spawn`,
+    /// `io.io_future`, `io.irq_future`): the future slot holds a scheduler
+    /// task handle, and `.await` resolves it via `__rt_sched_value`.
+    Scheduled,
     /// Cancelled future (terminal token): produced by `sched.cancel`, may only
     /// be freed. Cannot be awaited, polled or valued.
     Cancelled,
@@ -478,6 +483,7 @@ impl Type {
             Type::Sret(name) => format!("out<{name}>"),
             Type::Future(inner, ph) => format!("Future[{}]/{}", inner.display(), match ph {
                 FuturePhase::Pending => "pending",
+                FuturePhase::Scheduled => "scheduled",
                 FuturePhase::Cancelled => "cancelled",
             }),
             Type::Struct(name) => name.clone(),

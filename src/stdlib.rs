@@ -254,6 +254,15 @@ pub enum StdFn {
     SchedFree,      // free(Future[int]) -> ()  (drop a linear future handle)
     SchedCancel,    // cancel(Future[int]/pending) -> Future[int]/cancelled  (Phase-3 cancellation)
 
+    // Phase-4 real async I/O (`std.async` / `std.io`)
+    // Futures bound to explicit OS resources. `io_future` binds a future to a
+    // file descriptor (socket/file), resolved by `poll(2)`; `irq_future` binds
+    // a future to an IRQ controller, resolved when its pending register is set.
+    // `io_poll` drives all bound futures to readiness via the OS.
+    IoFuture,       // io_future(fd: int) -> Future[int]/pending  (ready_after=-1)
+    IrqFuture,      // irq_future(cap: IrqCap) -> Future[int]/pending  (ready_after=-2)
+    SchedIoPoll,    // io_poll(timeout: int) -> int  (tasks driven to readiness)
+
     // Phase-3 phase-typed channels (`std.chan`)
     // Linear `Chan[T]` handles with an Open/Closed phase, backed by a BSS
     // single-slot rendezvous table. `chan_close` transitions Open -> Closed;
@@ -521,6 +530,11 @@ impl StdFn {
             (Some("sched"), "free") => Some(StdFn::SchedFree),
             (Some("sched"), "cancel") => Some(StdFn::SchedCancel),
 
+            // Phase-4 real async I/O (`std.async` / `std.io`)
+            (Some("async"), "io_future") | (Some("io"), "io_future") => Some(StdFn::IoFuture),
+            (Some("async"), "irq_future") | (Some("io"), "irq_future") => Some(StdFn::IrqFuture),
+            (Some("sched"), "io_poll") | (Some("async"), "io_poll") | (Some("io"), "io_poll") => Some(StdFn::SchedIoPoll),
+
             // Phase-3 phase-typed channels (`std.chan`)
             (Some("chan"), "create") => Some(StdFn::ChanCreate),
             (Some("chan"), "send") => Some(StdFn::ChanSend),
@@ -552,7 +566,9 @@ impl StdFn {
             "empty_buf", "try_resize_buf", "host_create_new", "host_rename_new", "host_clock_read", "clock_ns", "rdtsc", "getpid", "file_exists", "file_size", "write_file",
             "spin_loop_hint", "atomic_load", "atomic_store", "atomic_fetch_add", "atomic_cas",
             "black_box", "exit", "assert", "assert_eq", "assert_ne",
-            "spawn", "poll", "value", "yield", "select2", "select3", "sched_run", "sched_free",
+            "spawn", "poll", "value", "yield", "select2", "select3", "sched_run", "sched_free", "sched_cancel",
+            "chan_create", "chan_send", "chan_receive", "chan_close", "chan_free",
+            "io_future", "irq_future", "io_poll",
         ]
     }
 

@@ -28,8 +28,9 @@ const IRQ_BSS_BASE:usize=0xC00008;
 // (task table + counters), disjoint from arena, MMIO shadow & IRQ shadow.
 const SCHEDULER_BSS_BASE:usize=0x1020000;
 // Channel table base: immediately after the scheduler block (0x20 header +
-// 256*32-byte task entries = 0x2020 bytes).
-const CHANNEL_BSS_BASE:usize=0x1020000+0x2020;
+// 256*32-byte task entries + Phase-4 pollfd table (0x2000) + io-handle table
+// (0x1000) = 0x5020 bytes).
+const CHANNEL_BSS_BASE:usize=0x1020000+0x5020;
 
 #[derive(Debug, Clone, Copy)]
 enum RelocKind {
@@ -3602,18 +3603,32 @@ impl CodegenX86_64 {
                 }
             }
             SirExpr::Await { future_slot } => {
-                // Phase-1 futures resolve eagerly: the future slot holds the
-                // resolved value, so `await` is a plain load of that value.
-                let inner_ty = match &func.locals[*future_slot].ty {
-                    Type::Future(t, _) => t,
-                    other => other,
-                };
-                if matches!(inner_ty, Type::Str | Type::Ref(_) | Type::Slice { .. }) {
-                    let off = self.slot_rbp_off[*future_slot];
-                    self.emit_load_rax_rbp(off);
-                    self.emit_load_rdx_rbp(off - 8);
+                // Phase-1 `async fn` futures resolve eagerly: the future slot
+                // holds the resolved value, so `await` is a plain load. Phase-2/4
+                // scheduler-backed futures (`sched.spawn`, `io.io_future`,
+                // `io.irq_future`) hold a task *handle* in the slot, so `await`
+                // resolves the value via `__rt_sched_value` (0 while pending).
+                let is_scheduled = matches!(
+                    &func.locals[*future_slot].ty,
+                    Type::Future(_, crate::ast::FuturePhase::Scheduled)
+                );
+                if is_scheduled {
+                    self.load_rax_slot(*future_slot);          // handle -> rax
+                    self.emit(&[0x48, 0x89, 0xC7]);             // mov rdi, rax
+                    self.emit_lea_r10_bss(SCHEDULER_BSS_BASE);
+                    self.emit_call_rt("__rt_sched_value");
                 } else {
-                    self.load_rax_slot(*future_slot);
+                    let inner_ty = match &func.locals[*future_slot].ty {
+                        Type::Future(t, _) => t,
+                        other => other,
+                    };
+                    if matches!(inner_ty, Type::Str | Type::Ref(_) | Type::Slice { .. }) {
+                        let off = self.slot_rbp_off[*future_slot];
+                        self.emit_load_rax_rbp(off);
+                        self.emit_load_rdx_rbp(off - 8);
+                    } else {
+                        self.load_rax_slot(*future_slot);
+                    }
                 }
             }
             SirExpr::Unary { op, expr: inner } => {
@@ -6948,6 +6963,36 @@ impl CodegenX86_64 {
                 self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax  (handle)
                 self.emit_lea_r10_bss(SCHEDULER_BSS_BASE);
                 self.emit_call_rt("__rt_sched_cancel");
+            }
+            StdFn::IoFuture => {
+                // Phase-4: bind a future to a file descriptor. Spawns a task
+                // with the I/O-bound sentinel `ready_after = -1` and the fd in
+                // `value`; `__rt_sched_io_poll` resolves it via `poll(2)`.
+                self.emit(&[0x48, 0xC7, 0xC7, 0xFF, 0xFF, 0xFF, 0xFF]); // mov rdi, -1
+                self.emit_expr(&args[0], func, name_to_idx); // fd -> rax
+                self.emit(&[0x48, 0x89, 0xC6]); // mov rsi, rax  (value = fd)
+                self.emit_lea_r10_bss(SCHEDULER_BSS_BASE);
+                self.emit_call_rt("__rt_sched_spawn");
+            }
+            StdFn::IrqFuture => {
+                // Phase-4: bind a future to an IRQ controller. Spawns a task
+                // with the IRQ-bound sentinel `ready_after = -2` and the cap
+                // address in `value`; `__rt_sched_io_poll` resolves it when the
+                // controller's pending register is set.
+                self.emit(&[0x48, 0xC7, 0xC7, 0xFE, 0xFF, 0xFF, 0xFF]); // mov rdi, -2
+                self.emit_expr(&args[0], func, name_to_idx); // cap -> rax
+                self.emit(&[0x48, 0x89, 0xC6]); // mov rsi, rax  (value = cap)
+                self.emit_lea_r10_bss(SCHEDULER_BSS_BASE);
+                self.emit_call_rt("__rt_sched_spawn");
+            }
+            StdFn::SchedIoPoll => {
+                // Phase-4: drive all I/O-bound and IRQ-bound futures to
+                // readiness. rdi = timeout (ms), r10 = scheduler base;
+                // rax = number of tasks driven to readiness.
+                self.emit_expr(&args[0], func, name_to_idx); // timeout -> rax
+                self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+                self.emit_lea_r10_bss(SCHEDULER_BSS_BASE);
+                self.emit_call_rt("__rt_sched_io_poll");
             }
             StdFn::ChanCreate => {
                 // `create()` -> Chan[int]/open. r10 = channel BSS base; rax = handle.
