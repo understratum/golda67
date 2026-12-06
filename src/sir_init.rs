@@ -57,6 +57,10 @@ impl<'a> Graph<'a> {
         loop {match e {
             SirExpr::Var(s)=>return self.f.locals[*s].ty.is_linear(),
             SirExpr::Call {func_name,..}=>return self.funcs[func_name.as_str()].ret_ty.is_linear(),
+            SirExpr::Await { future_slot } => return match &self.f.locals[*future_slot].ty {
+                Type::Future(inner) => inner.is_linear(),
+                _ => false,
+            },
             SirExpr::Select {then_val,..}=>e=then_val,
             SirExpr::StdCall {func:StdFn::BlackBox,args}=>e=&args[0],
             SirExpr::StdCall {func,..}=>return matches!(func.signature().result,crate::intrinsic_contracts::ResultKind::Owned|crate::intrinsic_contracts::ResultKind::Dma|crate::intrinsic_contracts::ResultKind::Flight|crate::intrinsic_contracts::ResultKind::Device),
@@ -105,6 +109,12 @@ impl<'a> Graph<'a> {
                     if !matches!(e,SirExpr::Select {..}){self.push(Task::Life(Event::Eval(e)))?;}
                     match e {
                         SirExpr::Var(s)=>{let a=self.all(*s,false)?;self.push(Task::Access(a))?;continue;}
+                        SirExpr::Await { future_slot } => {
+                            let (b,n)=self.range(*future_slot)?;
+                            self.push(Task::Life(Event::Consume(*future_slot,e)))?;
+                            self.push(Task::Access(Access::Consume(b,n)))?;
+                            continue;
+                        }
                         SirExpr::FieldLoad {base_slot,offset_slots}=>{let a=self.word(*base_slot,*offset_slots,false)?;self.push(Task::Access(a))?;continue;}
                         SirExpr::Index {base_slot,idx,..}=>{
                             let a=match idx.as_ref() {SirExpr::Int(k) if *k>=0=>self.array_element(*base_slot,*k as usize,false)?,_=>self.all(*base_slot,false)?};
@@ -180,7 +190,20 @@ impl<'a> Graph<'a> {
                     },
                     SirStmt::Return(e)=>{self.push(Task::Stop)?;if let Some(e)=e{
                         self.push(Task::Life(Event::Return(e)))?;
-                        self.push(if self.f.ret_ty.is_linear(){Task::Move(e)}else{Task::Expr(e)})?;
+                        // An `async fn`'s SirFunc ret_ty is `Future[T]` (linear),
+                        // but the body's `return` yields the value `T`. Decide
+                        // linearity by the *produced* value type, not the Future
+                        // wrapper — otherwise a plain `return <int>` would be
+                        // treated as a linear move of an Int slot.
+                        let ret_linear = if self.f.is_async {
+                            match &self.f.ret_ty {
+                                Type::Future(inner) => inner.is_linear(),
+                                _ => self.f.ret_ty.is_linear(),
+                            }
+                        } else {
+                            self.f.ret_ty.is_linear()
+                        };
+                        self.push(if ret_linear{Task::Move(e)}else{Task::Expr(e)})?;
                     }}
                     SirStmt::FieldAssign {base_slot,offset_slots,val}=>{
                         self.push(Task::Life(Event::Store(*base_slot,val)))?;

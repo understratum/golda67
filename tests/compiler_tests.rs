@@ -4675,3 +4675,132 @@ fn test_density_superoptimizer_sharing_equivalent_forms() {
     // x=7, y=3: a=40>0 -> print b=40
     assert_eq!(out, "40\n");
 }
+
+// ── Phase-1 async/await regression tests ────────────────────────────────────
+
+#[test]
+fn test_async_await_basic_e2e() {
+    // A minimal async pipeline: `compute` awaits an inner future and sums the
+    // result; `main` awaits the outer future. Phase-1 futures resolve eagerly,
+    // so `.await` is a plain load of the resolved value.
+    let src = r#"
+        async fn inner() -> int {
+            return 41
+        }
+        async fn compute(n: int) -> int {
+            let x = n * 2
+            let y = inner().await
+            return x + y
+        }
+        fn main() -> int {
+            let f = compute(10)
+            let r = f.await
+            println(r)
+            return 0
+        }
+    "#;
+    let (code, out) = compile_and_run_linux(src, "async_basic");
+    assert_eq!(code, 0);
+    // 10*2 + 41 = 61
+    assert_eq!(out, "61\n");
+}
+
+#[test]
+fn test_async_await_arguments_and_multiple_awaits() {
+    // Multiple awaits in one function and arguments threaded through async calls.
+    let src = r#"
+        async fn add(a: int, b: int) -> int {
+            return a + b
+        }
+        async fn pipeline(n: int) -> int {
+            let a = add(n, 1).await
+            let b = add(a, 2).await
+            let c = add(b, 3).await
+            return c
+        }
+        fn main() -> int {
+            let r = pipeline(10).await
+            println(r)
+            return 0
+        }
+    "#;
+    let (code, out) = compile_and_run_linux(src, "async_multi");
+    assert_eq!(code, 0);
+    // 10+1=11, 11+2=13, 13+3=16
+    assert_eq!(out, "16\n");
+}
+
+#[test]
+fn test_async_comptime_fold_eliminates_future() {
+    // `inner(20).await` with a constant argument is folded entirely at compile
+    // time: no runtime future slot, no allocation. The resolved value is `41`.
+    let src = r#"
+        async fn inner(x: int) -> int {
+            return x * 2 + 1
+        }
+        fn main() -> int {
+            let r = inner(20).await
+            println(r)
+            return 0
+        }
+    "#;
+    let artifact = compile_source(src, TargetOs::LinuxX86_64).expect("comptime-async source compiles");
+    assert!(
+        artifact.program.report.comptime_folds >= 1,
+        "expected the async call to fold at compile time, report: {:?}",
+        artifact.program.report
+    );
+    let (code, out) = compile_and_run_linux(src, "async_fold");
+    assert_eq!(code, 0);
+    assert_eq!(out, "41\n");
+}
+
+#[test]
+fn test_await_forbidden_in_irq_safe_fn() {
+    // E0517: `.await` may suspend and is forbidden in interrupt context.
+    let rendered = expect_compile_err(
+        r#"
+        async fn f() -> int { return 1 }
+        irq_safe fn bad() -> int {
+            let x = f().await
+            return x
+        }
+        fn main() -> int { return 0 }
+        "#,
+        "E0517",
+    );
+    assert!(rendered.contains("`.await` is forbidden in `irq_safe fn`"));
+}
+
+#[test]
+fn test_await_non_future_operand_rejected() {
+    // E0515: `.await` requires a linear `Future[T]` value.
+    expect_compile_err(
+        r#"
+        fn main() -> int {
+            let x = 5
+            let y = x.await
+            return y
+        }
+        "#,
+        "E0515",
+    );
+}
+
+#[test]
+fn test_await_reuses_moved_future_rejected() {
+    // E0201: `.await` consumes the linear future; awaiting the same slot twice
+    // is a use-after-move.
+    expect_compile_err(
+        r#"
+        async fn f() -> int { return 7 }
+        fn main() -> int {
+            let fu = f()
+            let a = fu.await
+            let b = fu.await
+            return a + b
+        }
+        "#,
+        "E0201",
+    );
+}

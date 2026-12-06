@@ -12,6 +12,7 @@ pub enum TokenKind {
 
     // Keywords
     Fn,
+    Async,
     Dependent,
     Pure,
     Let,
@@ -32,6 +33,7 @@ pub enum TokenKind {
     ParMap,
     Match,
     Return,
+    Await,
     Break,
     Continue,
     True,
@@ -286,6 +288,7 @@ impl Lexer {
             let ident = std::str::from_utf8(&self.src[start..self.pos]).unwrap_or("");
             let kind = match ident {
                 "fn" => TokenKind::Fn,
+                "async" => TokenKind::Async,
                 "dependent" => TokenKind::Dependent,
                 "pure" => TokenKind::Pure,
                 "let" => TokenKind::Let,
@@ -306,6 +309,7 @@ impl Lexer {
                 "par_map" => TokenKind::ParMap,
                 "match" => TokenKind::Match,
                 "return" => TokenKind::Return,
+                "await" => TokenKind::Await,
                 "break" => TokenKind::Break,
                 "continue" => TokenKind::Continue,
                 "true" => TokenKind::True,

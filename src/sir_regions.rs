@@ -30,6 +30,7 @@ impl Analysis {
                 match e {
                     Int(_)|FloatBits(_)|Bool(_)|StrId(_)=>{},
                     Var(s)=>{self.rules.push(Rule::Copy(out,self.functions[fi].locals[*s]));self.parts.insert(out,self.functions[fi].words[*s].clone());},
+                    Await { future_slot } => self.rules.push(Rule::Copy(out, self.functions[fi].locals[*future_slot])),
                     FieldLoad {base_slot,offset_slots}=>self.rules.push(Rule::Copy(out,self.functions[fi].words[*base_slot][*offset_slots])),
                     Index {base_slot,idx,..}|SafeGetOr {base_slot,idx,..}=>{
                         let src=if let Int(k)=idx.as_ref(){usize::try_from(*k).ok().and_then(|i|self.functions[fi].words[*base_slot].get(i).copied()).unwrap_or(self.functions[fi].locals[*base_slot])}else{self.functions[fi].locals[*base_slot]};

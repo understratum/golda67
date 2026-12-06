@@ -240,7 +240,7 @@ fn analyze_standalone(p:&CompiledProgram,max_work:usize)->Result<HashMap<&str,Co
 #[cfg(test)]
 mod tests{
     use super::*;
-    fn f(body:Vec<SirStmt>)->SirFunc{SirFunc {name:"f".into(),params:vec![],ret_ty:Type::int(),is_pure:false,locals:vec![],body,span:crate::span::Span::new(0,0)}}
+    fn f(body:Vec<SirStmt>)->SirFunc{SirFunc {name:"f".into(),params:vec![],ret_ty:Type::int(),is_pure:false,is_async:false,locals:vec![],body,span:crate::span::Span::new(0,0)}}
     #[test]
     fn extraction_exhaustion_and_unknown_syntax_are_not_empty_certificates(){
         let q=f(vec![SirStmt::Return(Some(SirExpr::Int(7)))]);assert!(extract(&q,&HashMap::new(),&mut 0).is_err());
@@ -259,7 +259,7 @@ mod tests{
     fn recursion_and_exponential_composition_do_not_fabricate_certificates(){
         fn wrapper(name:String,callee:String)->SirFunc{
             let call=||SirExpr::Call {func_name:callee.clone(),args:vec![SirExpr::Var(0)]};
-            SirFunc {name,params:vec![("a".into(),Type::int(),0)],ret_ty:Type::int(),is_pure:false,
+            SirFunc {name,params:vec![("a".into(),Type::int(),0)],ret_ty:Type::int(),is_pure:false,is_async:false,
                 locals:vec![LocalSlot {name:"a".into(),ty:Type::int(),qword_count:1}],
                 body:vec![SirStmt::Return(Some(SirExpr::Binary {op:BinOp::Add,lhs:Box::new(call()),rhs:Box::new(call()),lhs_iv:Interval::full_i64(),rhs_iv:Interval::full_i64()}))],span:crate::span::Span::new(0,0)}
         }

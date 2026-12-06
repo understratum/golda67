@@ -158,7 +158,7 @@ impl SinglePassCompiler {
                     let ty = this.with_saved_fn_state(t, |p| p.parse_type())?;
                     this.verify_type_compat(&ty, &a.ty, span, n)?;
                 }
-                this.parse_fn_def_after_name(false, false, span, inst_name.clone(), span)?;
+                this.parse_fn_def_after_name(false, false, false, span, inst_name.clone(), span)?;
                 let f = this.funcs.iter().find(|f| f.name == inst_name).unwrap();
                 let mut fuel = 1_000_000;
                 this.eval_sir_fn(f, &[], &mut fuel, span)
@@ -172,7 +172,7 @@ impl SinglePassCompiler {
         }
         let runtime_name = runtime_fn_cache.unwrap_or_else(|| format!("__user_at_fn__{name}"));
         if !self.fn_sigs.contains_key(&runtime_name) {
-            self.with_saved_fn_state(&tail_src, |this| this.parse_fn_def_after_name(false, false, span, runtime_name.clone(), span))
+            self.with_saved_fn_state(&tail_src, |this| this.parse_fn_def_after_name(false, false, false, span, runtime_name.clone(), span))
                 .map_err(|mut d| { d.span = span; d })?;
             if let Some(UserAtFnDef::Typed { runtime_fn_cache, .. }) = self.user_at_fns.get_mut(name) { *runtime_fn_cache = Some(runtime_name.clone()); }
         }

@@ -40,6 +40,7 @@ pub struct ImplMethodTemplate {
     pub is_pure_kw: bool,
     pub is_irq_safe_kw: bool,
     pub is_comptime_kw: bool,
+    pub is_async_kw: bool,
     pub span: Span,
 }
 

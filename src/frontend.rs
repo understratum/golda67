@@ -1061,17 +1061,21 @@ impl SinglePassCompiler {
                 self.lexer.next_token()?;
                 if self.lexer.peek()?.kind == TokenKind::Pure {
                     self.lexer.next_token()?;
-                    self.parse_fn_def(true, true)
+                    self.parse_fn_def(true, true, false)
                 } else {
-                    self.parse_fn_def(false, true)
+                    self.parse_fn_def(false, true, false)
                 }
             }
             TokenKind::Pure => {
                 self.lexer.next_token()?;
-                self.parse_fn_def(true, false)
+                self.parse_fn_def(true, false, false)
             }
             TokenKind::Dependent=>self.parse_dependent_declaration(),
-            TokenKind::Fn => self.parse_fn_def(false, false),
+            TokenKind::Async => {
+                self.lexer.next_token()?;
+                self.parse_fn_def(false, false, true)
+            }
+            TokenKind::Fn => self.parse_fn_def(false, false, false),
             TokenKind::Trait => self.parse_trait_def(),
             TokenKind::Impl => self.parse_impl_def(),
             TokenKind::Test => self.parse_test_block(),
@@ -1165,6 +1169,7 @@ impl SinglePassCompiler {
                     fn_tail_src,
                     is_pure_kw: true,
                     is_irq_safe_kw: false,
+                    is_async_kw: false,
                     fn_span: fn_tok.span,
                     name_span,
                 },
@@ -1172,7 +1177,7 @@ impl SinglePassCompiler {
             return Ok(());
         }
         if self.lexer.peek()?.kind != TokenKind::Eq {
-            return self.parse_fn_def_after_name(true, false, fn_tok.span, name, name_span);
+            return self.parse_fn_def_after_name(true, false, false, fn_tok.span, name, name_span);
         }
         self.expect(&TokenKind::Eq, "`=`")?;
         let intr_tok = self.lexer.next_token()?;
@@ -2194,6 +2199,7 @@ impl SinglePassCompiler {
                 params: Vec::new(),
                 ret_ty: Type::Void,
                 is_pure: false,
+                is_async: false,
                 locals,
                 body,
                 span: t_tok.span.merge(name_tok.span),
@@ -3476,6 +3482,7 @@ impl SinglePassCompiler {
             let mut is_comptime_kw = false;
             let mut is_irq_safe_kw = false;
             let mut is_pure_kw = false;
+            let mut is_async_kw = false;
             if self.lexer.peek()?.kind == TokenKind::Comptime {
                 self.lexer.next_token()?;
                 is_comptime_kw = true;
@@ -3490,6 +3497,9 @@ impl SinglePassCompiler {
             } else if self.lexer.peek()?.kind == TokenKind::Pure {
                 self.lexer.next_token()?;
                 is_pure_kw = true;
+            } else if self.lexer.peek()?.kind == TokenKind::Async {
+                self.lexer.next_token()?;
+                is_async_kw = true;
             }
             let fn_tok = self.expect(&TokenKind::Fn, "`fn` inside `impl` block")?;
             let (mname, mspan) = self.expect_ident("method")?;
@@ -3527,6 +3537,7 @@ impl SinglePassCompiler {
                 is_pure_kw,
                 is_irq_safe_kw,
                 is_comptime_kw,
+                is_async_kw,
                 span: fn_tok.span.merge(mspan),
             });
         }
@@ -3645,6 +3656,7 @@ impl SinglePassCompiler {
                             is_pure_kw: tm.is_pure_kw,
                             is_irq_safe_kw: false,
                             is_comptime_kw: false,
+                            is_async_kw: false,
                             span: full_span,
                         });
                     } else {
@@ -3845,6 +3857,7 @@ impl SinglePassCompiler {
             this.parse_fn_def_after_name(
                 im.is_pure_kw,
                 im.is_irq_safe_kw,
+                im.is_async_kw,
                 im.span,
                 m_clone,
                 im.span,
@@ -3876,7 +3889,7 @@ impl SinglePassCompiler {
             .insert("Self".to_string(), canon_self.clone());
         let m_clone = mangled.clone();
         let res = self.with_saved_fn_state(tail_src, |this| {
-            this.parse_fn_def_after_name(true, false, span, m_clone, span)
+            this.parse_fn_def_after_name(true, false, false, span, m_clone, span)
         });
         self.type_param_env = saved_t;
         res?;
@@ -4386,6 +4399,7 @@ impl SinglePassCompiler {
             this.parse_fn_def_after_name(
                 tpl.is_pure_kw,
                 tpl.is_irq_safe_kw,
+                tpl.is_async_kw,
                 tpl.fn_span,
                 m_clone,
                 tpl.name_span,
@@ -4397,7 +4411,7 @@ impl SinglePassCompiler {
         Ok(self.fn_sigs[&mangled].clone())
     }
 
-    fn parse_fn_def(&mut self, is_pure_kw: bool, is_irq_safe_kw: bool) -> Result<(), Diagnostic> {
+    fn parse_fn_def(&mut self, is_pure_kw: bool, is_irq_safe_kw: bool, is_async_kw: bool) -> Result<(), Diagnostic> {
         let fn_tok = self.expect(&TokenKind::Fn, "`fn`")?;
         let (name, name_span) = self.expect_ident("function")?;
         if self.generic_fns.contains_key(&name) || (self.lexer.peek()?.kind == TokenKind::LBracket && self.function_declarations.contains_key(&name)) {
@@ -4434,19 +4448,21 @@ impl SinglePassCompiler {
                     fn_tail_src,
                     is_pure_kw,
                     is_irq_safe_kw,
+                    is_async_kw,
                     fn_span: fn_tok.span,
                     name_span,
                 },
             );
             return Ok(());
         }
-        self.parse_fn_def_after_name(is_pure_kw, is_irq_safe_kw, fn_tok.span, name, name_span)
+        self.parse_fn_def_after_name(is_pure_kw, is_irq_safe_kw, is_async_kw, fn_tok.span, name, name_span)
     }
 
     fn parse_fn_def_after_name(
         &mut self,
         is_pure_kw: bool,
         is_irq_safe_kw: bool,
+        is_async_kw: bool,
         fn_span: Span,
         name: String,
         name_span: Span,
@@ -4710,13 +4726,38 @@ impl SinglePassCompiler {
             }
         }
 
+        if is_async_kw {
+            if is_irq_safe_kw {
+                return Err(Diagnostic::error(
+                    "E0513",
+                    format!("`async fn {name}` cannot be `irq_safe`"),
+                    name_span,
+                    "async functions may suspend and are not allowed in interrupt context",
+                ));
+            }
+            if is_pure_kw {
+                return Err(Diagnostic::error(
+                    "E0514",
+                    format!("`async fn {name}` cannot be `pure`"),
+                    name_span,
+                    "async functions may suspend on real I/O and are never compile-time pure",
+                ));
+            }
+        }
+
         if is_irq_safe_kw {
             self.irq_safe_fns.insert(name.clone());
         }
 
-        let is_pure = is_pure_kw && name != "main";
+        let is_pure = is_pure_kw && name != "main" && !is_async_kw;
+        // An `async fn` returns `Future[T]`; the body's `return` yields the value `T`.
+        let sir_ret_ty_async = if is_async_kw {
+            Type::Future(Box::new(ret_ty.clone()))
+        } else {
+            ret_ty.clone()
+        };
         let signature=FnSig {
-            name:name.clone(),params,comptime_params,ret_ty:ret_ty.clone(),is_pure,
+            name:name.clone(),params,comptime_params,ret_ty:sir_ret_ty_async.clone(),is_pure,
             is_irq_safe:is_irq_safe_kw,is_futamura_specialized:false,
             requires:requires_clauses,ensures:ensures_clauses.clone(),
         };
@@ -4782,14 +4823,19 @@ impl SinglePassCompiler {
         self.current_fn_irq_safe = false;
         self.current_ensures.clear();
 
-        let inferred_pure = !has_struct_abi
+        let inferred_pure = !is_async_kw
+            && !has_struct_abi
             && (is_pure || (name != "main" && Self::stmts_are_pure(&body, &self.fn_sigs)));
         if let Some(sig) = self.fn_sigs.get_mut(&name) {
             sig.is_pure = inferred_pure;
         }
 
+        // SIR ret_ty is `Future[T]` for async fns so callers see the future;
+        // the body's `return` yields the value `T` (unwrapped at verification).
         let sir_ret_ty = if sret_slot_opt.is_some() {
             Type::int()
+        } else if is_async_kw {
+            Type::Future(Box::new(ret_ty.clone()))
         } else {
             ret_ty
         };
@@ -4799,6 +4845,7 @@ impl SinglePassCompiler {
             params: sir_params,
             ret_ty: sir_ret_ty,
             is_pure: inferred_pure,
+            is_async: is_async_kw,
             locals: std::mem::take(&mut self.locals),
             body,
             span: fn_span.merge(name_span),
@@ -4867,6 +4914,7 @@ impl SinglePassCompiler {
             | SirExpr::Bool(_)
             | SirExpr::StrId(_)
             | SirExpr::Var(_) => true,
+            SirExpr::Await { .. } => false, // may suspend on real I/O
             SirExpr::Binary { lhs, rhs, .. }
             | SirExpr::FloatBin { lhs, rhs, .. }
             | SirExpr::Rotl(lhs, rhs)
@@ -8496,6 +8544,57 @@ impl SinglePassCompiler {
                 }
                 TokenKind::Dot => {
                     let dot_tok = self.lexer.next_token()?;
+                    // `.await` on a linear future: consume it and yield T.
+                    if self.lexer.peek()?.kind == TokenKind::Await {
+                        let aw = self.lexer.next_token()?;
+                        let span = dot_tok.span.merge(aw.span);
+                        if self.current_fn_irq_safe {
+                            return Err(Diagnostic::error(
+                                "E0517",
+                                "`.await` is forbidden in `irq_safe fn`",
+                                span,
+                                "await may suspend, which is not allowed in interrupt context",
+                            )
+                            .with_fix("remove the `await` or move the logic into a non-`irq_safe` function"));
+                        }
+                        let inner = match &base.ty {
+                            Type::Future(t) => (**t).clone(),
+                            other => {
+                                return Err(Diagnostic::error(
+                                    "E0515",
+                                    format!("cannot `.await` a value of type `{}`", other.display()),
+                                    span,
+                                    "await requires a linear `Future[T]` value produced by an `async fn`",
+                                )
+                                .with_fix("await a value returned by an `async fn`; the operand must be a linear `Future[T]`"));
+                            }
+                        };
+                        // Comptime-async fold: `async_fn(comptime args).await` with a
+                        // body free of real I/O resolves entirely at compile time —
+                        // zero runtime future, zero allocation, zero overhead.
+                        if let SirExpr::Call { func_name, args } = &base.sir {
+                            if let Some(resolved) = self.try_eval_async_call_comptime(func_name, args, span) {
+                                let sir = self.comptime_val_to_sir(&resolved);
+                                self.report.comptime_folds += 1;
+                                base = ExprOut::simple(sir, inner, Some(resolved));
+                                continue;
+                            }
+                        }
+                        let future_slot = match base.sir {
+                            SirExpr::Var(s) => s,
+                            other => {
+                                let tmp = self.alloc_local("__future_tmp".into(), base.ty.clone());
+                                self.pending_stmts.push(SirStmt::Let { slot: tmp, init: other });
+                                tmp
+                            }
+                        };
+                        // Linear consumption: the future is moved out here and
+                        // must never be awaited or used again (E0201 on reuse).
+                        self.consume_linear_slot(future_slot, span)?;
+                        let resolved = base.comptime.clone();
+                        base = ExprOut::simple(SirExpr::Await { future_slot }, inner, resolved);
+                        continue;
+                    }
                     let (fname, fspan) = self.expect_ident("field or method")?;
                     let is_call = self.lexer.peek()?.kind == TokenKind::LParen;
 
@@ -14749,6 +14848,34 @@ impl SinglePassCompiler {
         self.eval_sir_fn(f, args, &mut fuel, span)
     }
 
+    /// Comptime-async fold: evaluate an `async fn` call at compile time when all
+    /// arguments are compile-time constants and the body is free of real I/O.
+    /// Phase-1 futures resolve eagerly, so the resolved value `T` is the future
+    /// itself. Returns `None` if the call cannot be folded (non-async callee,
+    /// non-constant args, or a body that performs real suspension/I/O).
+    fn try_eval_async_call_comptime(
+        &self,
+        func_name: &str,
+        args: &[SirExpr],
+        span: Span,
+    ) -> Option<ComptimeVal> {
+        let f = self.funcs.iter().find(|f| f.name == func_name)?;
+        if !f.is_async {
+            return None;
+        }
+        // Evaluate arguments at comptime with a minimal (empty) environment.
+        // Non-constant args (e.g. local `Var`s) fail here and skip the fold.
+        let mut env = vec![ComptimeVal::Void; 1];
+        let mut ct_args = Vec::with_capacity(args.len());
+        for a in args {
+            let mut fuel = 500_000usize;
+            let v = self.eval_sir_expr(a, &mut env, &mut fuel, span).ok()?;
+            ct_args.push(v);
+        }
+        let mut fuel = 500_000usize;
+        self.eval_sir_fn(f, &ct_args, &mut fuel, span).ok()
+    }
+
     fn eval_sir_fn(
         &self,
         f: &SirFunc,
@@ -14986,6 +15113,10 @@ impl SinglePassCompiler {
             SirExpr::Var(slot) => match env.get(*slot) {
                 Some(v) if !matches!(v,ComptimeVal::Void) => Ok(v.clone()),
                 _ => Err(Self::mega_error("E0903", "comptime read of uninitialized or invalid slot", span)),
+            },
+            SirExpr::Await { future_slot } => match env.get(*future_slot) {
+                Some(v) if !matches!(v,ComptimeVal::Void) => Ok(v.clone()),
+                _ => Err(Self::mega_error("E0903", "comptime await of an unresolved future", span)),
             },
             SirExpr::Unary { op, expr } => {
                 let v = self.eval_sir_expr(expr, env, fuel, span)?;

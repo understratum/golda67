@@ -39,7 +39,7 @@ impl ExactSizeIterator for ExprChildren<'_> {
 pub fn expr_children(e:&SirExpr)->ExprChildren<'_> {
     use SirExpr::*;
     let a=match e {
-        Int(_)|FloatBits(_)|Bool(_)|StrId(_)|Var(_)|FieldLoad { .. }=>[None;4],
+        Int(_)|FloatBits(_)|Bool(_)|StrId(_)|Var(_)|FieldLoad { .. }|Await { .. }=>[None;4],
         Unary { expr,.. }|Popcnt(expr)|Tzcnt(expr)|Lzcnt(expr)|Bswap(expr)|Abs(expr)
         |Blsr(expr)|Blsi(expr)|ArrayRepeat { val:expr,.. }|ClosedFormSquareSum { end:expr }
         |ClosedFormXorZeroToN { end:expr }=>[Some(expr.as_ref()),None,None,None],
@@ -88,7 +88,7 @@ fn scalar_type(t:&Type)->Option<Scalar> {
         Type::Float(_)|Type::F32=>Some(Scalar::Float),Type::Str=>Some(Scalar::Str),Type::Void=>Some(Scalar::Void),
         Type::Array(..)=>Some(Scalar::Array),Type::Slice {..}=>Some(Scalar::Slice),Type::Struct(_)=>Some(Scalar::Struct),
         Type::OwnedBuf=>Some(Scalar::Owned),Type::DmaBuf=>Some(Scalar::Dma),Type::DmaInFlight=>Some(Scalar::Flight),
-        Type::DeviceCap(_)=>Some(Scalar::Device),Type::IrqCap(_)=>Some(Scalar::Irq),Type::Enum(_)=>Some(Scalar::Int),Type::I64x4|Type::F64x4=>Some(Scalar::Vector) }
+        Type::DeviceCap(_)=>Some(Scalar::Device),Type::IrqCap(_)=>Some(Scalar::Irq),Type::Future(_)=>Some(Scalar::Int),Type::Enum(_)=>Some(Scalar::Int),Type::I64x4|Type::F64x4=>Some(Scalar::Vector) }
 }
 fn compatible(a:Option<Scalar>,b:Option<Scalar>,f:&SirFunc)->Result<(),Diagnostic> {
     // Scalar logical Bool and Int are distinct; physical aggregate words are
@@ -122,6 +122,13 @@ fn leaf_type(e:&SirExpr,f:&SirFunc,p:&CompiledProgram,layouts:&crate::sir_layout
             if *offset_slots>=local.qword_count { return Err(error(f,"field offset outside aggregate storage")); }
             let ty=layouts.field(&local.ty,*offset_slots).ok_or_else(||error(f,"field offset is not a declared struct field"))?;
             Some(scalar_type(ty))
+        }
+        SirExpr::Await { future_slot } => {
+            let local=f.locals.get(*future_slot).ok_or_else(||error(f,"invalid await future slot"))?;
+            match &local.ty {
+                Type::Future(inner)=>Some(scalar_type(inner)),
+                _=>return Err(error(f,"await requires a linear Future value")),
+            }
         }
         _=>None,
     };
@@ -313,6 +320,10 @@ pub fn verify_program_with_limits(p:&CompiledProgram,limits:VerificationLimits)-
                     let result=match e {
                         Int(_)=>Some(Scalar::Int),Bool(_)=>Some(Scalar::Bool),FloatBits(_)=>Some(Scalar::Float),StrId(_)=>Some(Scalar::Str),
                         Var(s)=>scalar_type(&f.locals[*s].ty),
+                        Await { future_slot } => match &f.locals[*future_slot].ty {
+                            Type::Future(inner) => scalar_type(inner),
+                            _ => None,
+                        },
                         Unary { op,.. }=> {
                             compatible(c[0],Some(if *op==UnaryOp::Not { Scalar::Bool } else { Scalar::Int }),f)?;
                             if *op==UnaryOp::Not { Some(Scalar::Bool) } else { c[0] }
@@ -456,6 +467,7 @@ pub fn verify_program_with_limits(p:&CompiledProgram,limits:VerificationLimits)-
         }
         if !types.is_empty() { return Err(error(f,"verifier type stack not empty at function boundary")); }
         crate::sir_types::verify(f,&funcs,&layouts)?;
+        crate::async_safety::verify_async_safety_fn(f)?;
     }
     // Effects inspect bodies from this exact program only, after all callees
     // have passed structural/logical validation. Never trust is_pure metadata.

@@ -2358,6 +2358,9 @@ pub fn collect_read_slots_expr(e: &SirExpr, out: &mut HashSet<usize>) {
         SirExpr::Var(s) => {
             out.insert(*s);
         }
+        SirExpr::Await { future_slot } => {
+            out.insert(*future_slot);
+        }
         SirExpr::Index { base_slot, idx, .. } => {
             out.insert(*base_slot);
             collect_read_slots_expr(idx, out);

@@ -612,7 +612,7 @@ impl Run<'_,'_,'_>{
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn p(body:Vec<SirStmt>)->CompiledProgram{CompiledProgram {funcs:vec![SirFunc {name:"f".into(),params:vec![],ret_ty:Type::int(),is_pure:false,locals:vec![],body,span:crate::span::Span::new(0,0)}],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}}
+    fn p(body:Vec<SirStmt>)->CompiledProgram{CompiledProgram {funcs:vec![SirFunc {name:"f".into(),params:vec![],ret_ty:Type::int(),is_pure:false,is_async:false,locals:vec![],body,span:crate::span::Span::new(0,0)}],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}}
     #[test]
     fn exhausted_graph_and_replay_budgets_do_not_publish_a_contract(){
         let p=p(vec![SirStmt::Return(Some(SirExpr::Int(7)))]);
@@ -635,7 +635,7 @@ mod tests {
     }
     fn owner_graph(body:Vec<SirStmt>,types:Vec<Type>)->CompiledProgram{
         let locals:Vec<_>=types.into_iter().enumerate().map(|(i,ty)|LocalSlot {name:format!("a{i}"),qword_count:1,ty}).collect();
-        CompiledProgram {funcs:vec![SirFunc {name:"f".into(),params:locals.iter().enumerate().map(|(i,l)|(l.name.clone(),l.ty.clone(),i)).collect(),ret_ty:Type::int(),locals,body,is_pure:false,span:crate::span::Span::new(0,0)}],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}
+        CompiledProgram {funcs:vec![SirFunc {name:"f".into(),params:locals.iter().enumerate().map(|(i,l)|(l.name.clone(),l.ty.clone(),i)).collect(),ret_ty:Type::int(),locals,body,is_pure:false,is_async:false,span:crate::span::Span::new(0,0)}],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}
     }
     fn intrinsic(func:StdFn,args:Vec<SirExpr>)->SirStmt{SirStmt::Expr(SirExpr::StdCall {func,args})}
     fn owner_argument(object:u128)->Argument{Argument {descriptor:Some(Descriptor {object,offset:Some(0),generation:Some(object as usize),bytes:Some(16),len:Some(2),stride:Some(8),encoding:crate::sir_descriptors::Encoding::Opaque,writable:true,token:Some(object as usize)}),..Argument::default()}}

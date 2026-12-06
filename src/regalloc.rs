@@ -464,6 +464,7 @@ fn scan_liveness_expr(
     *pos += 1;
     match e {
         SirExpr::Var(s) => touch_slot(intervals, *s, *pos, weight),
+        SirExpr::Await { future_slot } => touch_slot(intervals, *future_slot, *pos, weight),
         SirExpr::Index { base_slot, idx, .. } => {
             touch_slot(intervals, *base_slot, *pos, weight);
             scan_liveness_expr(idx, weight, pos, intervals, has_calls);

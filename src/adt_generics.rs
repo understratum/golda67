@@ -92,6 +92,7 @@ pub fn mangle_type(ty: &Type) -> String {
         }
         Type::AbiWord {view,lane}=>format!("__lane_{lane}_{}",view.display()),
         Type::Sret(s)=>format!("__out_{s}"),
+        Type::Future(inner)=>format!("Fut_{}", mangle_type(inner)),
         Type::Struct(s) | Type::Enum(s) => s.clone(),
     }
 }
@@ -179,6 +180,7 @@ pub struct GenericFnTemplate {
     pub fn_tail_src: String,
     pub is_pure_kw: bool,
     pub is_irq_safe_kw: bool,
+    pub is_async_kw: bool,
     pub fn_span: Span,
     pub name_span: Span,
 }

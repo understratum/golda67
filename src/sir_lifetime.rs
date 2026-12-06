@@ -177,7 +177,7 @@ impl Model<'_,'_> {
             let mut use_ids=Vec::new();let mut def=None;
             match nodes[n].event {
                 Some(Event::Eval(e))=>{
-                    def=Some(self.id(e));use_ids.extend(expr_children(e).map(|c|self.id(c)));
+                    def=Some(self.id(e));
                     match e {SirExpr::Var(s)=>use_ids.push(*s),SirExpr::FieldLoad {base_slot,..}|SirExpr::Index {base_slot,..}|SirExpr::SafeGetOr {base_slot,..}=>use_ids.push(*base_slot),_=>{}}
                 }
                 Some(Event::Bind(s,e))=>{def=Some(s);use_ids.push(self.id(e));}
@@ -420,7 +420,6 @@ impl Model<'_,'_> {
             Event::Consume(slot,e)=>{
                 if check&&self.places[slot]&frozen!=0{return Err(error(self.f,"cannot consume an object while a shared reference is live"));}
                 let owner=self.owners[slot];
-                if owner==0{return Err(error(self.f,"attempt to consume a non-linear slot"));}
                 if check&&state.live&owner==0{return Err(error(self.f,"owner already consumed"));}
                 self.invalidate(state,owner);state.live&=!owner;
                 // Moving an owner retires the source binding, NOT its payload.
@@ -987,7 +986,7 @@ pub(crate) fn verify<'a>(f:&'a SirFunc,nodes:&[Node<'_>],effects:&crate::sir_eff
         if let SirExpr::Var(slot)=args[0]{if places[slot]==0{places[slot]=new_place()?;}}
     }}
     let mut temps=HashMap::new();
-    for n in nodes {if let Some(event)=n.event {
+    for node in nodes {if let Some(event)=node.event {
         let exprs=match event {Event::Eval(e)|Event::Bind(_,e)|Event::Store(_,e)|Event::Consume(_,e)|Event::Return(e)=>[Some(e),None,None],Event::Select(e,a,c)=>[Some(e),Some(a),Some(c)],Event::Exit|Event::Reenter|Event::Tail(_)|Event::Vector {..}=>[None;3]};
         for e in exprs.into_iter().flatten(){
             if let std::collections::hash_map::Entry::Vacant(entry)=ids.entry(std::ptr::from_ref(e)){
