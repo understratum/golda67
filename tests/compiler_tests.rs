@@ -5378,3 +5378,140 @@ fn test_irq_future_bad_operand_rejected() {
         "E0113",
     );
 }
+
+// ===================== Phase-5: across-await superoptimizer =====================
+
+#[test]
+fn test_await_folds_to_constant_after_run() {
+    // Phase-5: `sched_spawn(1, 42)` with constant args, then `run()` drives
+    // the task to readiness, so `.await` folds to the constant 42 at compile
+    // time — the `__rt_sched_value` round-trip is eliminated entirely.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let f = std.sched.spawn(1, 42)
+            std.sched.run()
+            let v = f.await
+            return v
+        }
+        "#,
+        "p5_await_fold_run",
+    );
+    assert_eq!(code, 42, "await must fold to the spawned constant after run()");
+}
+
+#[test]
+fn test_await_folds_after_poll_ready_after_one() {
+    // Phase-5: `sched_spawn(2, 7)` needs TWO polls before it is ready; after
+    // `run()` drives the scheduler, the `.await` still folds to the constant 7.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let f = std.sched.spawn(2, 7)
+            std.sched.run()
+            let v = f.await
+            return v
+        }
+        "#,
+        "p5_await_fold_poll",
+    );
+    assert_eq!(code, 7, "await must fold to the constant after run() drives a ready_after=2 task");
+}
+
+#[test]
+fn test_value_folds_to_constant_after_run() {
+    // Phase-5: `sched_value(&f)` on a provably-ready task folds to the stored
+    // constant instead of calling `__rt_sched_value`.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let f = std.sched.spawn(1, 99)
+            std.sched.run()
+            let v = std.sched.value(&f)
+            std.sched.free(f)
+            return v
+        }
+        "#,
+        "p5_value_fold_run",
+    );
+    assert_eq!(code, 99, "value must fold to the stored constant after run()");
+}
+
+#[test]
+fn test_poll_folds_to_one_after_run() {
+    // Phase-5: `sched_poll(&f)` on an already-ready task folds to 1.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let f = std.sched.spawn(1, 5)
+            std.sched.run()
+            let r = std.sched.poll(&f)
+            std.sched.free(f)
+            return r
+        }
+        "#,
+        "p5_poll_fold_run",
+    );
+    assert_eq!(code, 1, "poll on a ready task must fold to 1");
+}
+
+#[test]
+fn test_await_not_folded_before_run_still_works() {
+    // Phase-5 correctness: when the future is NOT provably ready (no run/poll
+    // before the await), the await must NOT fold — it falls through to the
+    // runtime `__rt_sched_value`, which returns 0 while pending. The await
+    // itself consumes the linear future slot, so no separate free is allowed.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let f = std.sched.spawn(1, 42)
+            let v = f.await
+            return v
+        }
+        "#,
+        "p5_await_no_fold",
+    );
+    assert_eq!(code, 0, "await before readiness must return 0 (pending), not fold");
+}
+
+#[test]
+fn test_await_fold_two_futures_independent() {
+    // Phase-5: two independent spawned futures, both driven by run(), each
+    // awaits fold to its own constant.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let a = std.sched.spawn(1, 11)
+            let b = std.sched.spawn(2, 22)
+            std.sched.run()
+            let va = a.await
+            let vb = b.await
+            return va + vb
+        }
+        "#,
+        "p5_await_fold_two",
+    );
+    assert_eq!(code, 33, "both awaits must fold to 11 and 22");
+}
+
+#[test]
+fn test_io_future_await_not_folded_runtime_resolved() {
+    // Phase-5 correctness: `io_future` spawns with a non-constant sentinel
+    // (ready_after=-1, value=fd), so the across-await pass must NOT fold its
+    // await — it resolves at runtime via io_poll. The await must still yield
+    // the resolved value (1 for a readable fd).
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let fd = std.fs.host_open("/dev/zero", 0)
+            let f = std.io.io_future(fd)
+            let _n = std.sched.io_poll(100)
+            let v = f.await
+            std.fs.host_close(fd)
+            return v
+        }
+        "#,
+        "p5_io_await_runtime",
+    );
+    assert_eq!(code, 1, "io_future await must resolve at runtime to 1");
+}

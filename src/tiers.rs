@@ -252,6 +252,11 @@ fn optimize_single_function_cached(
     // 5. Algebraic / Closed-Form / Granlund–Montgomery Constant Superoptimizer (`O1`..`O3`)
     crate::superopt::superoptimize_function(&mut func, &[], &mut rep);
 
+    // 5b. Phase-5 across-await superoptimizer: folds `.await` / `poll` / `value`
+    //     on scheduler futures whose resolved value is statically known and
+    //     provably ready, eliminating the `__rt_sched_value` round-trip.
+    crate::across_await::run_across_await(&mut func, &mut rep);
+
     // 6. Cranelift-Style Equality Saturation E-Graph + Machine-Cost DP Extraction (`O2`/`O3`)
     if matches!(tier, OptTier::O2 | OptTier::O3) {
         crate::egraph::saturate_function_egraph(&mut func, cpu, &mut rep);
@@ -341,6 +346,7 @@ pub fn merge_report(dst: &mut SuperoptReport, src: SuperoptReport) {
     dst.sroa_scalarized_arrays += src.sroa_scalarized_arrays;
     dst.density_superoptimized_blocks += src.density_superoptimized_blocks;
     dst.density_instructions_saved += src.density_instructions_saved;
+    dst.await_folds += src.await_folds;
     dst.estimated_cycles_saved += src.estimated_cycles_saved;
     for n in src.notes {
         if !dst.notes.contains(&n) {

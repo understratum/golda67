@@ -67,6 +67,7 @@ pub mod intrinsic_contracts;
 pub mod stoke;
 pub mod supercompile;
 pub mod superopt;
+pub mod across_await;
 pub mod tiers;
 pub mod traits;
 pub mod trust;
