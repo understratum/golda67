@@ -78,7 +78,14 @@ impl Analysis {
                         // pointer region, so they must not join their operands'
                         // region facts (a `&Future[int]` borrow would otherwise
                         // leak its FRAME region into the scalar result).
-                        StdFn::SchedSpawn|StdFn::SchedPoll|StdFn::SchedValue|StdFn::SchedYield|StdFn::SchedRun|StdFn::SchedSelect2|StdFn::SchedSelect3|StdFn::SchedFree=>{},
+                        StdFn::SchedSpawn|StdFn::SchedPoll|StdFn::SchedValue|StdFn::SchedYield|StdFn::SchedRun|StdFn::SchedSelect2|StdFn::SchedSelect3|StdFn::SchedFree|StdFn::SchedCancel=>{},
+                        // Phase-3 channels (`std.chan`): create mints a BSS channel
+                        // handle; send/receive return plain scalar status/values;
+                        // close returns a handle; free drops a handle. None produce
+                        // or propagate a current-frame pointer region, so they must
+                        // not join their operands' region facts (a `&Chan[T]`
+                        // borrow would otherwise leak its FRAME region).
+                        StdFn::ChanCreate|StdFn::ChanSend|StdFn::ChanReceive|StdFn::ChanClose|StdFn::ChanFree=>{},
                         _=>self.rules.push(Rule::Join(out,inputs)),
                     },
                     Unary {..}|Binary {..}|FloatBin {..}|Fma {..}|Popcnt(_)|Tzcnt(_)|Lzcnt(_)|Bswap(_)|Rotl(..)|Rotr(..)|Abs(_)|Min(..)|Max(..)|Clamp(..)|AndNot(..)|Blsr(_)|Blsi(_)|Lea {..}|ClosedFormLinearSum {..}|ClosedFormSquareSum {..}|ClosedFormXorZeroToN {..}|RuntimeDivMagic {..}=>self.rules.push(Rule::Join(out,inputs)),

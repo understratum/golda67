@@ -192,6 +192,48 @@ impl Interval {
     }
 }
 
+/// Phase-typed state of a linear `Future[T]` handle (Phase 3: cancellation).
+///
+/// The scheduler tracks the *runtime* task state (pending/ready/done/cancelled)
+/// in its BSS task table. The type-level phase only distinguishes the linear
+/// *handle* states, so that a cancelled future becomes a distinct terminal token
+/// that can no longer be awaited/polled and may only be freed.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum FuturePhase {
+    /// Live future: can be polled, valued, awaited, cancelled or freed.
+    Pending,
+    /// Cancelled future (terminal token): produced by `sched.cancel`, may only
+    /// be freed. Cannot be awaited, polled or valued.
+    Cancelled,
+}
+
+impl FuturePhase {
+    /// The initial phase assigned to a freshly spawned future.
+    pub const fn initial() -> Self {
+        Self::Pending
+    }
+}
+
+/// Phase-typed state of a linear `Chan[T]` handle (Phase 3: channels).
+///
+/// An open channel can be sent to and received from; `chan_close` transitions
+/// it to the closed phase, after which it can only be freed.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ChanPhase {
+    /// Live channel: can be sent to / received from, or closed.
+    Open,
+    /// Closed channel (terminal token): produced by `chan_close`, may only
+    /// be freed. Cannot be sent to or received from.
+    Closed,
+}
+
+impl ChanPhase {
+    /// The initial phase assigned to a freshly created channel.
+    pub const fn initial() -> Self {
+        Self::Open
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Type {
     Int(Interval), // Refined or full 64-bit integer
@@ -212,7 +254,14 @@ pub enum Type {
     DmaInFlight,             // Phase-typed linear DMA token (`DeviceOwned`: CPU access forbidden until `dma_complete`!)
     DeviceCap(String),       // Linear exclusive hardware MMIO peripheral capability (`claim_device`..`release_device`)
     IrqCap(String),          // Linear exclusive interrupt-controller capability (`irq_claim`..`irq_release`)
-    Future(Box<Type>),       // Linear async future: consumed exactly once by `await` (0% unsafe, no Pin)
+    /// Phase-typed linear channel (Phase 3): a rendezvous/message channel whose
+    /// handle carries an `Open`/`Closed` phase. `chan_close` transitions
+    /// `Open` -> `Closed`; a closed channel may only be freed.
+    Chan(Box<Type>, ChanPhase),
+    /// Linear async future: consumed exactly once by `await` (0% unsafe, no Pin).
+    /// Phase-typed (Phase 3): the phase tracks the linear-handle state so a
+    /// cancelled future is a distinct terminal token that can only be freed.
+    Future(Box<Type>, FuturePhase),
     AbiWord { view:Box<Type>, lane:u8 }, // Internal typed (pointer,length) storage lane.
     Sret(String), // Internal nominal write-only aggregate output address. Not source syntax.
     Ref(Box<Type>), // Shared immutable scalar borrow; physical (ptr, 1).
@@ -322,7 +371,7 @@ impl Type {
     pub fn is_linear(&self) -> bool {
         matches!(
             self,
-            Type::OwnedBuf | Type::DmaBuf | Type::DmaInFlight | Type::DeviceCap(_) | Type::IrqCap(_) | Type::Future(_)
+            Type::OwnedBuf | Type::DmaBuf | Type::DmaInFlight | Type::DeviceCap(_) | Type::IrqCap(_) | Type::Chan(..) | Type::Future(..)
         )
     }
 
@@ -338,13 +387,14 @@ impl Type {
             | Type::DmaInFlight
             | Type::DeviceCap(_)
             | Type::IrqCap(_)
+            | Type::Chan(..)
             | Type::Enum(_) => 64,
             Type::I64x4 | Type::F64x4 => 256,
             Type::AbiWord {..}|Type::Sret(_) => 64,
             Type::Str | Type::Slice { .. } | Type::Ref(_) => 128,
             Type::Void => 0,
             Type::Array(elem, len) => elem.byte_size(structs) * 8 * len,
-            Type::Future(inner) => inner.bit_size(structs),
+            Type::Future(inner, _) => inner.bit_size(structs),
             Type::Struct(_name) => self.byte_size(structs) * 8,
         }
     }
@@ -366,13 +416,14 @@ impl Type {
             | Type::DmaInFlight
             | Type::DeviceCap(_)
             | Type::IrqCap(_)
+            | Type::Chan(..)
             | Type::Enum(_) => 8,
             Type::I64x4 | Type::F64x4 => 32,
             Type::AbiWord {..}|Type::Sret(_) => 8,
             Type::Str | Type::Slice { .. } | Type::Ref(_) => 16, // (ptr, len) fat slice
             Type::Void => 0,
             Type::Array(elem, len) => elem.byte_size(structs) * len,
-            Type::Future(inner) => inner.byte_size(structs),
+            Type::Future(inner, _) => inner.byte_size(structs),
             Type::Struct(name) => structs
                 .iter()
                 .find(|s| s.name == *name)
@@ -408,6 +459,10 @@ impl Type {
             Type::OwnedBuf => "OwnedBuf".to_string(),
             Type::DmaBuf => "DmaBuf".to_string(),
             Type::DmaInFlight => "DmaInFlight".to_string(),
+            Type::Chan(inner, ph) => format!("Chan[{}]/{}", inner.display(), match ph {
+                ChanPhase::Open => "open",
+                ChanPhase::Closed => "closed",
+            }),
             Type::DeviceCap(name) => name.clone(),
             Type::IrqCap(name) => name.clone(),
             Type::Ref(inner) => format!("&{}",inner.display()),
@@ -421,7 +476,10 @@ impl Type {
             }
             Type::AbiWord {view,lane}=>format!("abi<{},{}>",view.display(),lane),
             Type::Sret(name) => format!("out<{name}>"),
-            Type::Future(inner) => format!("Future[{}]", inner.display()),
+            Type::Future(inner, ph) => format!("Future[{}]/{}", inner.display(), match ph {
+                FuturePhase::Pending => "pending",
+                FuturePhase::Cancelled => "cancelled",
+            }),
             Type::Struct(name) => name.clone(),
             Type::Enum(name) => name.clone(),
         }
@@ -456,9 +514,10 @@ impl Type {
             (Type::OwnedBuf, Type::OwnedBuf) => true,
             (Type::DmaBuf, Type::DmaBuf) => true,
             (Type::DmaInFlight, Type::DmaInFlight) => true,
+            (Type::Chan(a, pa), Type::Chan(b, pb)) => *pa == *pb && a.same_base(b),
             (Type::DeviceCap(a), Type::DeviceCap(b)) => a == b,
             (Type::IrqCap(a), Type::IrqCap(b)) => a == b,
-            (Type::Future(a), Type::Future(b)) => a.same_base(b),
+            (Type::Future(a, pa), Type::Future(b, pb)) => *pa == *pb && a.same_base(b),
             (Type::Ref(a), Type::Ref(b)) => a.same_base(b),
             (Type::Array(a, na), Type::Array(b, nb)) => na == nb && a.same_base(b),
             (

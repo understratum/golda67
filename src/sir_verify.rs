@@ -88,7 +88,7 @@ fn scalar_type(t:&Type)->Option<Scalar> {
         Type::Float(_)|Type::F32=>Some(Scalar::Float),Type::Str=>Some(Scalar::Str),Type::Void=>Some(Scalar::Void),
         Type::Array(..)=>Some(Scalar::Array),Type::Slice {..}=>Some(Scalar::Slice),Type::Struct(_)=>Some(Scalar::Struct),
         Type::OwnedBuf=>Some(Scalar::Owned),Type::DmaBuf=>Some(Scalar::Dma),Type::DmaInFlight=>Some(Scalar::Flight),
-        Type::DeviceCap(_)=>Some(Scalar::Device),Type::IrqCap(_)=>Some(Scalar::Irq),Type::Future(_)=>Some(Scalar::Int),Type::Enum(_)=>Some(Scalar::Int),Type::I64x4|Type::F64x4=>Some(Scalar::Vector) }
+        Type::DeviceCap(_)=>Some(Scalar::Device),Type::IrqCap(_)=>Some(Scalar::Irq),Type::Future(..)=>Some(Scalar::Int),Type::Chan(..)=>Some(Scalar::Int),Type::Enum(_)=>Some(Scalar::Int),Type::I64x4|Type::F64x4=>Some(Scalar::Vector) }
 }
 fn compatible(a:Option<Scalar>,b:Option<Scalar>,f:&SirFunc)->Result<(),Diagnostic> {
     // Scalar logical Bool and Int are distinct; physical aggregate words are
@@ -126,7 +126,7 @@ fn leaf_type(e:&SirExpr,f:&SirFunc,p:&CompiledProgram,layouts:&crate::sir_layout
         SirExpr::Await { future_slot } => {
             let local=f.locals.get(*future_slot).ok_or_else(||error(f,"invalid await future slot"))?;
             match &local.ty {
-                Type::Future(inner)=>Some(scalar_type(inner)),
+                Type::Future(inner, _)=>Some(scalar_type(inner)),
                 _=>return Err(error(f,"await requires a linear Future value")),
             }
         }
@@ -321,7 +321,7 @@ pub fn verify_program_with_limits(p:&CompiledProgram,limits:VerificationLimits)-
                         Int(_)=>Some(Scalar::Int),Bool(_)=>Some(Scalar::Bool),FloatBits(_)=>Some(Scalar::Float),StrId(_)=>Some(Scalar::Str),
                         Var(s)=>scalar_type(&f.locals[*s].ty),
                         Await { future_slot } => match &f.locals[*future_slot].ty {
-                            Type::Future(inner) => scalar_type(inner),
+                            Type::Future(inner, _) => scalar_type(inner),
                             _ => None,
                         },
                         Unary { op,.. }=> {
@@ -656,5 +656,6 @@ fn intrinsic_type(func:StdFn,args:&[SirExpr],actual:&[Option<Scalar>],f:&SirFunc
         R::Owned=>Some(S::Owned),R::Slice=>Some(S::Slice),R::Device=>Some(S::Device),R::Irq=>Some(S::Irq),R::Dma=>Some(S::Dma),R::Flight=>Some(S::Flight),R::Fat=>Some(S::Fat),
         R::Argument(i)=>actual.get(i).copied().ok_or_else(||error(f,"intrinsic dependent result argument missing"))?,
         R::Future=>Some(S::Int),
+        R::Chan=>Some(S::Int),
     })
 }

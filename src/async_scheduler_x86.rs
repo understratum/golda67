@@ -13,7 +13,7 @@
 //!   +0x20  task table   : [ { state, value, ready_after, poll_count }; 256 ]
 //!
 //! Task entry (32 bytes, offsets from the entry base):
-//!   +0x00  state       : i64  1=pending, 2=ready, 3=done
+//!   +0x00  state       : i64  1=pending, 2=ready, 3=done, 4=cancelled
 //!   +0x08  value       : i64  resolved value (valid once state >= 2)
 //!   +0x10  ready_after : i64  polls required before the task becomes ready
 //!   +0x18  poll_count  : i64  polls performed so far
@@ -37,6 +37,7 @@ pub(crate) fn helper(name: &str) -> Vec<u8> {
         "__rt_sched_select2" => SELECT2.to_vec(),
         "__rt_sched_select3" => SELECT3.to_vec(),
         "__rt_sched_run" => RUN.to_vec(),
+        "__rt_sched_cancel" => CANCEL.to_vec(),
         other => panic!("unknown scheduler helper {other}"),
     }
 }
@@ -143,3 +144,13 @@ const RUN: &[u8] = &[
     0, 0, 73, 139, 2, 195,
 ];
 
+
+// ---- __rt_sched_cancel: rdi=handle, r10=base -> rax=handle ---------------
+// Cancels a live future: if the handle is in range, mark its task state 4
+// (cancelled) so it is never run again and its BSS slot is reclaimed. Returns
+// the same handle (now typed Future[T]/cancelled) for deterministic drop.
+const CANCEL: &[u8] = &[
+    72, 131, 255, 0, 124, 30, 73, 139, 10, 72, 57, 207, 125, 22,
+    72, 141, 20, 189, 0, 0, 0, 0, 72, 193, 226, 3, 76, 1, 210,
+    72, 199, 2, 4, 0, 0, 0, 72, 137, 248, 195,
+];

@@ -27,6 +27,9 @@ const IRQ_BSS_BASE:usize=0xC00008;
 // 0x1020000..0x1024000: Phase-2 deterministic cooperative scheduler state
 // (task table + counters), disjoint from arena, MMIO shadow & IRQ shadow.
 const SCHEDULER_BSS_BASE:usize=0x1020000;
+// Channel table base: immediately after the scheduler block (0x20 header +
+// 256*32-byte task entries = 0x2020 bytes).
+const CHANNEL_BSS_BASE:usize=0x1020000+0x2020;
 
 #[derive(Debug, Clone, Copy)]
 enum RelocKind {
@@ -3602,7 +3605,7 @@ impl CodegenX86_64 {
                 // Phase-1 futures resolve eagerly: the future slot holds the
                 // resolved value, so `await` is a plain load of that value.
                 let inner_ty = match &func.locals[*future_slot].ty {
-                    Type::Future(t) => t,
+                    Type::Future(t, _) => t,
                     other => other,
                 };
                 if matches!(inner_ty, Type::Str | Type::Ref(_) | Type::Slice { .. }) {
@@ -6934,6 +6937,54 @@ impl CodegenX86_64 {
                 // just an index into the BSS task table (reclaimed at program
                 // end), so dropping it is an ownership no-op: evaluate the moved
                 // argument for side effects and return a void result.
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x48, 0x31, 0xC0]); // xor rax, rax  (void result)
+            }
+            StdFn::SchedCancel => {
+                // `cancel(f)` consumes a linear `Future[int]/pending` handle,
+                // marks the BSS task cancelled (state=4), and returns the same
+                // handle typed `Future[int]/cancelled` for deterministic drop.
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax  (handle)
+                self.emit_lea_r10_bss(SCHEDULER_BSS_BASE);
+                self.emit_call_rt("__rt_sched_cancel");
+            }
+            StdFn::ChanCreate => {
+                // `create()` -> Chan[int]/open. r10 = channel BSS base; rax = handle.
+                self.emit_lea_r10_bss(CHANNEL_BSS_BASE);
+                self.emit_call_rt("__rt_chan_create");
+            }
+            StdFn::ChanSend => {
+                // `send(&mut Chan[int]/open, value)`: rdi = handle (loaded from
+                // the &mut slot), rsi = value, r10 = base; rax = 0/1.
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x48, 0x8B, 0x38]); // mov rdi, [rax]  (handle)
+                self.emit_expr(&args[1], func, name_to_idx);
+                self.emit(&[0x48, 0x89, 0xC6]); // mov rsi, rax  (value)
+                self.emit_lea_r10_bss(CHANNEL_BSS_BASE);
+                self.emit_call_rt("__rt_chan_send");
+            }
+            StdFn::ChanReceive => {
+                // `receive(&mut Chan[int]/open)`: rdi = handle (from the &mut
+                // slot), r10 = base; rax = buffered value (0 if empty).
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x48, 0x8B, 0x38]); // mov rdi, [rax]  (handle)
+                self.emit_lea_r10_bss(CHANNEL_BSS_BASE);
+                self.emit_call_rt("__rt_chan_receive");
+            }
+            StdFn::ChanClose => {
+                // `close(Chan[int]/open)` consumes the open handle, marks the
+                // BSS entry closed, and returns the same handle typed
+                // `Chan[int]/closed`.
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax  (handle)
+                self.emit_lea_r10_bss(CHANNEL_BSS_BASE);
+                self.emit_call_rt("__rt_chan_close");
+            }
+            StdFn::ChanFree => {
+                // `free(c)` consumes a linear channel handle. The handle is an
+                // index into the BSS channel table (reclaimed at program end),
+                // so dropping it is an ownership no-op.
                 self.emit_expr(&args[0], func, name_to_idx);
                 self.emit(&[0x48, 0x31, 0xC0]); // xor rax, rax  (void result)
             }

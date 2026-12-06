@@ -4752,7 +4752,7 @@ impl SinglePassCompiler {
         let is_pure = is_pure_kw && name != "main" && !is_async_kw;
         // An `async fn` returns `Future[T]`; the body's `return` yields the value `T`.
         let sir_ret_ty_async = if is_async_kw {
-            Type::Future(Box::new(ret_ty.clone()))
+            Type::Future(Box::new(ret_ty.clone()), crate::ast::FuturePhase::Pending)
         } else {
             ret_ty.clone()
         };
@@ -4835,7 +4835,7 @@ impl SinglePassCompiler {
         let sir_ret_ty = if sret_slot_opt.is_some() {
             Type::int()
         } else if is_async_kw {
-            Type::Future(Box::new(ret_ty.clone()))
+            Type::Future(Box::new(ret_ty.clone()), crate::ast::FuturePhase::Pending)
         } else {
             ret_ty
         };
@@ -8404,7 +8404,7 @@ impl SinglePassCompiler {
                             ct_slice,
                         ))
                     }
-                    other if !mutable&&(other.is_int()||other.is_float()||matches!(other,Type::Bool)||matches!(other,Type::Future(_))) => Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::SharedBorrow,args:vec![SirExpr::Var(b.slot)]},Type::Ref(Box::new(if matches!(other,Type::Int(_)){Type::int()}else{other})),None)),
+                    other if !mutable&&(other.is_int()||other.is_float()||matches!(other,Type::Bool)||matches!(other,Type::Future(..))||matches!(other,Type::Chan(..))) => Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::SharedBorrow,args:vec![SirExpr::Var(b.slot)]},Type::Ref(Box::new(if matches!(other,Type::Int(_)){Type::int()}else{other})),None)),
                     other => Err(Diagnostic::error(
                         "E0100",
                         format!("cannot create slice from `{}` (expected `[T; N]`)", other.display()),
@@ -8559,7 +8559,16 @@ impl SinglePassCompiler {
                             .with_fix("remove the `await` or move the logic into a non-`irq_safe` function"));
                         }
                         let inner = match &base.ty {
-                            Type::Future(t) => (**t).clone(),
+                            Type::Future(t, crate::ast::FuturePhase::Pending) => (**t).clone(),
+                            Type::Future(..) => {
+                                return Err(Diagnostic::error(
+                                    "E0522",
+                                    "cannot `.await` a cancelled future",
+                                    span,
+                                    "a cancelled future is a terminal token: it may only be freed",
+                                )
+                                .with_fix("drop the cancelled future with `std.sched.free(f)`; it cannot be awaited or polled"));
+                            }
                             other => {
                                 return Err(Diagnostic::error(
                                     "E0515",
@@ -13564,15 +13573,15 @@ impl SinglePassCompiler {
         // select/run over a set of linear `Future[int]` handles. `spawn` mints a
         // fresh linear future; `poll`/`value`/`select` borrow (`&Future[int]`) so
         // a future can be polled repeatedly without being consumed.
-        if matches!(func, StdFn::SchedSpawn | StdFn::SchedPoll | StdFn::SchedValue | StdFn::SchedYield | StdFn::SchedSelect2 | StdFn::SchedSelect3 | StdFn::SchedRun | StdFn::SchedFree) {
-            let is_future_ref = |a: &ExprOut| matches!(&a.ty, Type::Ref(inner) if matches!(**inner, Type::Future(_)));
+        if matches!(func, StdFn::SchedSpawn | StdFn::SchedPoll | StdFn::SchedValue | StdFn::SchedYield | StdFn::SchedSelect2 | StdFn::SchedSelect3 | StdFn::SchedRun | StdFn::SchedFree | StdFn::SchedCancel) {
+            let is_future_ref = |a: &ExprOut| matches!(&a.ty, Type::Ref(inner) if matches!(**inner, Type::Future(_, crate::ast::FuturePhase::Pending)));
             match func {
                 StdFn::SchedSpawn => {
                     if args.len() != 2 || !args[0].ty.is_int() || !args[1].ty.is_int() {
                         return Err(Diagnostic::error("E0113",format!("{func:?} expects (ready_after: int, value: int)"),call_span,"invalid scheduler spawn operands")
                             .with_fix("pass two integers: the poll count before readiness and the resolved value"));
                     }
-                    return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::Future(Box::new(Type::int())),None));
+                    return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::Future(Box::new(Type::int()), crate::ast::FuturePhase::Pending),None));
                 }
                 StdFn::SchedPoll | StdFn::SchedValue => {
                     if args.len() != 1 || !is_future_ref(&args[0]) {
@@ -13599,9 +13608,106 @@ impl SinglePassCompiler {
                     return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
                 }
                 StdFn::SchedFree => {
-                    if args.len() != 1 || !matches!(&args[0].ty, Type::Future(_)) {
+                    if args.len() != 1 || !matches!(&args[0].ty, Type::Future(..)) {
                         return Err(Diagnostic::error("E0113",format!("{func:?} expects a `Future[int]` value to drop"),call_span,"invalid scheduler operand type")
                             .with_fix("pass a `Future[int]` value, e.g. `std.sched.free(f)`"));
+                    }
+                    if let SirExpr::Var(s) = args[0].sir {
+                        self.consume_linear_slot(s, call_span)?;
+                    }
+                    return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::Void,None));
+                }
+                StdFn::SchedCancel => {
+                    // Phase-3 cancellation: consumes a live `Future[T]/pending`
+                    // and returns the same handle typed `Future[T]/cancelled`.
+                    // A cancelled future is a terminal token: it may only be
+                    // freed, never awaited/polled/valued again.
+                    let fut_ty = match &args[0].ty {
+                        Type::Future(inner, crate::ast::FuturePhase::Pending) => (**inner).clone(),
+                        Type::Future(..) => {
+                            return Err(Diagnostic::error("E0521",format!("{func:?} expects a live `Future[T]/pending` handle"),call_span,"cannot cancel an already-cancelled future")
+                                .with_fix("cancel each future at most once; a cancelled future may only be freed"));
+                        }
+                        _ => {
+                            return Err(Diagnostic::error("E0113",format!("{func:?} expects a `Future[T]` value to cancel"),call_span,"invalid scheduler operand type")
+                                .with_fix("pass a `Future[T]` value, e.g. `std.sched.cancel(f)`"));
+                        }
+                    };
+                    if args.len() != 1 {
+                        return Err(Diagnostic::error("E0113",format!("{func:?} expects exactly one `Future[T]` operand"),call_span,"invalid scheduler operand count")
+                            .with_fix("pass exactly one future handle to cancel"));
+                    }
+                    if let SirExpr::Var(s) = args[0].sir {
+                        self.consume_linear_slot(s, call_span)?;
+                    }
+                    return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::Future(Box::new(fut_ty), crate::ast::FuturePhase::Cancelled),None));
+                }
+                _ => {}
+            }
+        }
+        // Phase-3 phase-typed channels (`std.chan`): linear `Chan[T]` handles
+        // with an Open/Closed phase, backed by a BSS single-slot rendezvous
+        // table. `create` mints an open channel; `send`/`receive` take a shared
+        // `&Chan[T]/open` borrow (the slot is only a pointer, mutation is in
+        // BSS); `close` transitions Open -> Closed; `free` drops either phase.
+        if matches!(func, StdFn::ChanCreate | StdFn::ChanSend | StdFn::ChanReceive | StdFn::ChanClose | StdFn::ChanFree) {
+            let chan_ref_open = |a: &ExprOut| -> Option<Type> {
+                match &a.ty {
+                    Type::Ref(inner) => match &**inner {
+                        Type::Chan(t, crate::ast::ChanPhase::Open) => Some(t.as_ref().clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            };
+            match func {
+                StdFn::ChanCreate => {
+                    if !args.is_empty() {
+                        return Err(Diagnostic::error("E0113",format!("{func:?} expects no operands"),call_span,"invalid channel operand count")
+                            .with_fix("call `std.chan.create()` with no arguments"));
+                    }
+                    return Ok(ExprOut::simple(SirExpr::StdCall {func,args:vec![]},Type::Chan(Box::new(Type::int()), crate::ast::ChanPhase::Open),None));
+                }
+                StdFn::ChanSend => {
+                    if args.len() != 2 || chan_ref_open(&args[0]).is_none() {
+                        return Err(Diagnostic::error("E0113",format!("{func:?} expects `(&Chan[T]/open, T)`"),call_span,"invalid channel operand type")
+                            .with_fix("pass a shared borrow of an open channel and a value to send"));
+                    }
+                    return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
+                }
+                StdFn::ChanReceive => {
+                    if args.len() != 1 || chan_ref_open(&args[0]).is_none() {
+                        return Err(Diagnostic::error("E0113",format!("{func:?} expects a `&Chan[T]/open` borrow"),call_span,"invalid channel operand type")
+                            .with_fix("pass a shared borrow of an open channel, e.g. `std.chan.receive(&c)`"));
+                    }
+                    return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
+                }
+                StdFn::ChanClose => {
+                    // Consumes a live `Chan[T]/open` and returns `Chan[T]/closed`.
+                    let elem = match &args[0].ty {
+                        Type::Chan(t, crate::ast::ChanPhase::Open) => t.as_ref().clone(),
+                        Type::Chan(..) => {
+                            return Err(Diagnostic::error("E0523",format!("{func:?} expects an open `Chan[T]` handle"),call_span,"cannot close an already-closed channel")
+                                .with_fix("close each channel at most once; a closed channel may only be freed"));
+                        }
+                        _ => {
+                            return Err(Diagnostic::error("E0113",format!("{func:?} expects a `Chan[T]` value to close"),call_span,"invalid channel operand type")
+                                .with_fix("pass a `Chan[T]` value, e.g. `std.chan.close(c)`"));
+                        }
+                    };
+                    if args.len() != 1 {
+                        return Err(Diagnostic::error("E0113",format!("{func:?} expects exactly one `Chan[T]` operand"),call_span,"invalid channel operand count")
+                            .with_fix("pass exactly one channel handle to close"));
+                    }
+                    if let SirExpr::Var(s) = args[0].sir {
+                        self.consume_linear_slot(s, call_span)?;
+                    }
+                    return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::Chan(Box::new(elem), crate::ast::ChanPhase::Closed),None));
+                }
+                StdFn::ChanFree => {
+                    if args.len() != 1 || !matches!(&args[0].ty, Type::Chan(..)) {
+                        return Err(Diagnostic::error("E0113",format!("{func:?} expects a `Chan[T]` value to drop"),call_span,"invalid channel operand type")
+                            .with_fix("pass a `Chan[T]` value, e.g. `std.chan.free(c)`"));
                     }
                     if let SirExpr::Var(s) = args[0].sir {
                         self.consume_linear_slot(s, call_span)?;

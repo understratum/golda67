@@ -293,7 +293,7 @@ fn collect_used_slots_expr(e: &SirExpr, out: &mut Vec<usize>) {
 /// Verify the async/await safety contract for a single function.
 pub fn verify_async_safety_fn(f: &SirFunc) -> Result<(), Diagnostic> {
     // Invariant: an `async fn` returns `Future[T]`.
-    if f.is_async && !matches!(&f.ret_ty, Type::Future(_)) {
+    if f.is_async && !matches!(&f.ret_ty, Type::Future(..)) {
         return Err(err(
             f,
             "E0520",
@@ -311,7 +311,7 @@ pub fn verify_async_safety_fn(f: &SirFunc) -> Result<(), Diagnostic> {
         let Some(local) = f.locals.get(*future_slot) else {
             return Err(err(f, "E0518", format!("await of out-of-range slot {future_slot}"), f.span));
         };
-        if !matches!(&local.ty, Type::Future(_)) {
+        if !matches!(&local.ty, Type::Future(..)) {
             return Err(err(
                 f,
                 "E0518",

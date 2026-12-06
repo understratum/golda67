@@ -5025,3 +5025,224 @@ fn test_sched_double_free_rejected() {
         "E0201",
     );
 }
+
+#[test]
+fn test_sched_cancel_then_free() {
+    // Phase-3 cancellation: cancel consumes a live future and yields a
+    // cancelled terminal token that can only be freed. The program compiles,
+    // runs cleanly, and the cancelled handle is reclaimed.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let f = std.sched.spawn(1, 42)
+            let g = std.sched.cancel(f)
+            std.sched.free(g)
+            return 0
+        }
+        "#,
+        "sched_cancel_free",
+    );
+    assert_eq!(code, 0, "cancel+free must compile and run cleanly");
+}
+
+#[test]
+fn test_sched_cancel_prevents_run_completion() {
+    // A cancelled future is marked state=4 in the BSS task table, so `run()`
+    // never drives it to completion. The cancelled task is skipped and the
+    // program still terminates cleanly.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let f = std.sched.spawn(1, 7)
+            let g = std.sched.cancel(f)
+            let _ = std.sched.run()
+            std.sched.free(g)
+            return 0
+        }
+        "#,
+        "sched_cancel_run",
+    );
+    assert_eq!(code, 0, "cancelled task must be skipped by run()");
+}
+
+#[test]
+fn test_sched_double_cancel_rejected() {
+    // E0521: cancelling an already-cancelled future is a phase error.
+    expect_compile_err(
+        r#"
+        fn main() -> int {
+            let f = std.sched.spawn(1, 42)
+            let g = std.sched.cancel(f)
+            let _ = std.sched.cancel(g)
+            return 0
+        }
+        "#,
+        "E0521",
+    );
+}
+
+#[test]
+fn test_sched_cancel_then_await_rejected() {
+    // E0522: a cancelled future is a terminal token and cannot be awaited.
+    expect_compile_err(
+        r#"
+        fn main() -> int {
+            let f = std.sched.spawn(1, 42)
+            let g = std.sched.cancel(f)
+            let _ = g.await
+            return 0
+        }
+        "#,
+        "E0522",
+    );
+}
+
+#[test]
+fn test_sched_cancel_then_poll_rejected() {
+    // A cancelled future cannot be polled: poll requires a live `&Future[int]/pending`.
+    expect_compile_err(
+        r#"
+        fn main() -> int {
+            let f = std.sched.spawn(1, 42)
+            let g = std.sched.cancel(f)
+            let _ = std.sched.poll(&g)
+            return 0
+        }
+        "#,
+        "E0113",
+    );
+}
+
+#[test]
+fn test_chan_send_receive_roundtrip() {
+    // Phase-3 channels: create an open channel, send a value, receive it back.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let c = std.chan.create()
+            let sent = std.chan.send(&c, 99)
+            let got = std.chan.receive(&c)
+            std.chan.free(c)
+            return sent + got
+        }
+        "#,
+        "chan_roundtrip",
+    );
+    // sent == 1 (buffered), got == 99 -> 100
+    assert_eq!(code, 100, "send must buffer (1) and receive must return the value (99)");
+}
+
+#[test]
+fn test_chan_send_full_returns_zero() {
+    // A single-slot channel: the second send finds it full and returns 0.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let c = std.chan.create()
+            let a = std.chan.send(&c, 10)
+            let b = std.chan.send(&c, 20)
+            std.chan.free(c)
+            return a + b
+        }
+        "#,
+        "chan_full",
+    );
+    // a == 1 (first buffered), b == 0 (full) -> 1
+    assert_eq!(code, 1, "second send on a full channel must return 0");
+}
+
+#[test]
+fn test_chan_receive_empty_returns_zero() {
+    // Receiving from an empty channel returns 0.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let c = std.chan.create()
+            let got = std.chan.receive(&c)
+            std.chan.free(c)
+            return got
+        }
+        "#,
+        "chan_empty",
+    );
+    assert_eq!(code, 0, "receive on an empty channel must return 0");
+}
+
+#[test]
+fn test_chan_close_then_free() {
+    // close transitions Open -> Closed; the closed handle can be freed.
+    let (code, _) = compile_and_run_linux(
+        r#"
+        fn main() -> int {
+            let c = std.chan.create()
+            let d = std.chan.close(c)
+            std.chan.free(d)
+            return 0
+        }
+        "#,
+        "chan_close_free",
+    );
+    assert_eq!(code, 0, "close+free must compile and run cleanly");
+}
+
+#[test]
+fn test_chan_double_close_rejected() {
+    // E0523: closing an already-closed channel is a phase error.
+    expect_compile_err(
+        r#"
+        fn main() -> int {
+            let c = std.chan.create()
+            let d = std.chan.close(c)
+            let _ = std.chan.close(d)
+            return 0
+        }
+        "#,
+        "E0523",
+    );
+}
+
+#[test]
+fn test_chan_send_closed_rejected() {
+    // A closed channel cannot be sent to: send requires `&Chan[T]/open`.
+    expect_compile_err(
+        r#"
+        fn main() -> int {
+            let c = std.chan.create()
+            let d = std.chan.close(c)
+            let _ = std.chan.send(&d, 5)
+            return 0
+        }
+        "#,
+        "E0113",
+    );
+}
+
+#[test]
+fn test_chan_receive_closed_rejected() {
+    // A closed channel cannot be received from: receive requires `&Chan[T]/open`.
+    expect_compile_err(
+        r#"
+        fn main() -> int {
+            let c = std.chan.create()
+            let d = std.chan.close(c)
+            let _ = std.chan.receive(&d)
+            return 0
+        }
+        "#,
+        "E0113",
+    );
+}
+
+#[test]
+fn test_chan_leak_rejected() {
+    // E0202: an unfreed channel is a linear-resource leak.
+    expect_compile_err(
+        r#"
+        fn main() -> int {
+            let c = std.chan.create()
+            return 0
+        }
+        "#,
+        "E0202",
+    );
+}

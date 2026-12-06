@@ -252,6 +252,17 @@ pub enum StdFn {
     SchedSelect3,   // select3(&a, &b, &c) -> int  (0/1/2 ready index, -1 none)
     SchedRun,       // run() -> int  (number of tasks driven to completion)
     SchedFree,      // free(Future[int]) -> ()  (drop a linear future handle)
+    SchedCancel,    // cancel(Future[int]/pending) -> Future[int]/cancelled  (Phase-3 cancellation)
+
+    // Phase-3 phase-typed channels (`std.chan`)
+    // Linear `Chan[T]` handles with an Open/Closed phase, backed by a BSS
+    // single-slot rendezvous table. `chan_close` transitions Open -> Closed;
+    // a closed channel may only be freed.
+    ChanCreate,     // create() -> Chan[int]/open
+    ChanSend,       // send(&mut Chan[int]/open, value) -> int  (1 buffered, 0 full)
+    ChanReceive,    // receive(&mut Chan[int]/open) -> int  (value, 0 if empty)
+    ChanClose,      // close(Chan[int]/open) -> Chan[int]/closed
+    ChanFree,       // free(Chan[int]/{open,closed}) -> ()
 }
 
 impl StdFn {
@@ -508,6 +519,14 @@ impl StdFn {
             (Some("sched"), "select3") => Some(StdFn::SchedSelect3),
             (Some("sched"), "run") => Some(StdFn::SchedRun),
             (Some("sched"), "free") => Some(StdFn::SchedFree),
+            (Some("sched"), "cancel") => Some(StdFn::SchedCancel),
+
+            // Phase-3 phase-typed channels (`std.chan`)
+            (Some("chan"), "create") => Some(StdFn::ChanCreate),
+            (Some("chan"), "send") => Some(StdFn::ChanSend),
+            (Some("chan"), "receive") => Some(StdFn::ChanReceive),
+            (Some("chan"), "close") => Some(StdFn::ChanClose),
+            (Some("chan"), "free") => Some(StdFn::ChanFree),
 
             _ => None,
         }
