@@ -7,7 +7,7 @@ fn v(slot:usize)->SirExpr {SirExpr::Var(slot)}
 fn i(n:i64)->SirExpr {SirExpr::Int(n)}
 fn ret(e:SirExpr)->SirStmt {SirStmt::Return(Some(e))}
 fn local(ty:Type,words:usize)->LocalSlot {LocalSlot {name:"x".into(),ty,qword_count:words}}
-fn f(name:&str,ty:Type,locals:Vec<LocalSlot>,body:Vec<SirStmt>)->SirFunc {SirFunc {name:name.into(),params:vec![],ret_ty:ty,is_pure:false,locals,body,span:Span::new(0,0)}}
+fn f(name:&str,ty:Type,locals:Vec<LocalSlot>,body:Vec<SirStmt>)->SirFunc {SirFunc {name:name.into(),params:vec![],ret_ty:ty,is_pure:false,is_async:false,locals,body,span:Span::new(0,0)}}
 fn p(f:SirFunc)->CompiledProgram {CompiledProgram {funcs:vec![f],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}}
 fn slice(elem:Type,mutable:bool)->Type {Type::Slice {elem:Box::new(elem),mutable}}
 fn param(name:&str,ty:Type,result:Type,body:Vec<SirStmt>)->SirFunc {let mut out=f(name,result,vec![local(ty.clone(),2)],body);out.params.push(("x".into(),ty,0));out}

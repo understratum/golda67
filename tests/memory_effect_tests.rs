@@ -15,7 +15,7 @@ fn get(src:SirExpr)->SirExpr{c(StdFn::SliceGet {elem_size:8,signed:true,bits:64,
 fn read(s:usize)->SirExpr{c(StdFn::BufRead,vec![v(s),i(0),i(0)])}
 fn call(name:&str,args:Vec<SirExpr>)->SirExpr{SirExpr::Call {func_name:name.into(),args}}
 fn function(name:&str,types:Vec<Type>,params:usize,body:Vec<SirStmt>)->SirFunc{
-    SirFunc {name:name.into(),params:types.iter().take(params).enumerate().map(|(s,t)|(format!("a{s}"),t.clone(),s)).collect(),ret_ty:Type::int(),is_pure:false,locals:types.into_iter().enumerate().map(|(s,ty)|LocalSlot {name:format!("v{s}"),qword_count:if matches!(ty,Type::Slice {..}){2}else{1},ty}).collect(),body,span:Span::new(0,0)}
+    SirFunc {name:name.into(),params:types.iter().take(params).enumerate().map(|(s,t)|(format!("a{s}"),t.clone(),s)).collect(),ret_ty:Type::int(),is_pure:false,is_async:false,locals:types.into_iter().enumerate().map(|(s,ty)|LocalSlot {name:format!("v{s}"),qword_count:if matches!(ty,Type::Slice {..}){2}else{1},ty}).collect(),body,span:Span::new(0,0)}
 }
 fn p(main:SirFunc,others:Vec<SirFunc>)->CompiledProgram{let mut funcs=vec![main];funcs.extend(others);CompiledProgram {funcs,strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}}
 fn helper(name:&str,body:Vec<SirStmt>)->SirFunc{function(name,vec![slice(),Type::int()],2,body)}

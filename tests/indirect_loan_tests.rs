@@ -18,7 +18,7 @@ fn array()->Type{Type::Array(Box::new(Type::int()),1)}
 fn arrview(s:usize)->SirExpr{c(StdFn::SliceFromArray,vec![v(s),i(1)])}
 fn set(view:SirExpr,value:SirExpr)->SirStmt{e(c(StdFn::SliceSet{elem_size:8,is_f32:false},vec![view,i(0),value]))}
 fn get(view:SirExpr)->SirExpr{c(StdFn::SliceGet{elem_size:8,signed:true,bits:64,is_f32:false},vec![view,i(0)])}
-fn p(types:Vec<Type>,body:Vec<SirStmt>)->CompiledProgram{CompiledProgram{funcs:vec![SirFunc{name:"main".into(),params:vec![],ret_ty:Type::int(),is_pure:false,locals:types.into_iter().enumerate().map(|(s,ty)|LocalSlot{name:format!("v{s}"),qword_count:if matches!(ty,Type::Slice{..}|Type::Str){2}else{1},ty}).collect(),body,span:Span::new(0,0)}],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}}
+fn p(types:Vec<Type>,body:Vec<SirStmt>)->CompiledProgram{CompiledProgram{funcs:vec![SirFunc{name:"main".into(),params:vec![],ret_ty:Type::int(),is_pure:false,is_async:false,locals:types.into_iter().enumerate().map(|(s,ty)|LocalSlot{name:format!("v{s}"),qword_count:if matches!(ty,Type::Slice{..}|Type::Str){2}else{1},ty}).collect(),body,span:Span::new(0,0)}],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}}
 fn bad(p:&CompiledProgram){let err=verify_program(p).expect_err("indirect loan was forgotten");assert_eq!(err.code,"E0901");assert!(err.title.contains("lifetime"),"{}",err.title);}
 fn good(p:&CompiledProgram){verify_program(p).unwrap();}
 fn init_array(slot:usize)->SirStmt{b(slot,SirExpr::ArrayRepeat{slot,val:Box::new(i(0)),len:1})}

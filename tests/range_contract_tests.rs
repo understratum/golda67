@@ -10,7 +10,7 @@ fn assign(s:usize,e:SirExpr)->SirStmt{SirStmt::Assign {slot:s,val:e}}
 fn bin(op:BinOp,l:SirExpr,r:SirExpr)->SirExpr{SirExpr::Binary {op,lhs:Box::new(l),rhs:Box::new(r),lhs_iv:Interval::full_i64(),rhs_iv:Interval::full_i64()}}
 fn call(name:&str,args:Vec<SirExpr>)->SirExpr{SirExpr::Call {func_name:name.into(),args}}
 fn fun(name:&str,types:Vec<Type>,params:usize,result:Type,body:Vec<SirStmt>)->SirFunc{
-    SirFunc {name:name.into(),params:types.iter().take(params).enumerate().map(|(s,t)|(format!("p{s}"),t.clone(),s)).collect(),ret_ty:result,is_pure:false,locals:types.into_iter().map(local).collect(),body,span:Span::new(0,0)}
+    SirFunc {name:name.into(),params:types.iter().take(params).enumerate().map(|(s,t)|(format!("p{s}"),t.clone(),s)).collect(),ret_ty:result,is_pure:false,is_async:false,locals:types.into_iter().map(local).collect(),body,span:Span::new(0,0)}
 }
 fn p(f:SirFunc)->CompiledProgram{CompiledProgram {funcs:vec![f],structs:vec![],enums:vec![],strings:vec![],report:SuperoptReport::default()}}
 fn one(result:Type,e:SirExpr)->CompiledProgram{p(fun("f",vec![],0,result,vec![ret(e)]))}

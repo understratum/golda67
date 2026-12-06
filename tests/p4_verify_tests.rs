@@ -2,7 +2,7 @@
 use golda::{ast::*,sir_verify::verify_program,span::Span,stdlib::StdFn};
 fn local(name:&str,ty:Type,n:usize)->LocalSlot{LocalSlot{name:name.into(),ty,qword_count:n}}
 fn function(name:&str,ret_ty:Type,locals:Vec<LocalSlot>,body:Vec<SirStmt>)->SirFunc{
-    SirFunc{name:name.into(),params:vec![],ret_ty,is_pure:false,locals,body,span:Span::new(0,0)}
+    SirFunc{name:name.into(),params:vec![],ret_ty,is_pure:false,is_async:false,locals,body,span:Span::new(0,0)}
 }
 fn program(f:SirFunc)->CompiledProgram{CompiledProgram{funcs:vec![f],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}}
 fn intlocal()->LocalSlot{local("x",Type::int(),1)}

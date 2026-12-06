@@ -7,7 +7,7 @@ fn bin(op:BinOp,a:SirExpr,b:SirExpr)->SirExpr{SirExpr::Binary {op,lhs:Box::new(a
 fn sum(xs:Vec<SirExpr>)->SirExpr{xs.into_iter().fold(i(0),|a,b|bin(BinOp::Add,a,b))}
 fn ret(e:SirExpr)->SirStmt{SirStmt::Return(Some(e))}
 fn local(ty:Type)->LocalSlot{let qword_count=ty.byte_size(&[]).div_ceil(8).max(1);LocalSlot {name:"x".into(),ty,qword_count}}
-fn f(name:&str,types:Vec<Type>,params:usize,body:Vec<SirStmt>)->SirFunc{let locals:Vec<_>=types.into_iter().map(local).collect();SirFunc {name:name.into(),params:locals.iter().take(params).enumerate().map(|(s,l)|(format!("a{s}"),l.ty.clone(),s)).collect(),ret_ty:Type::int(),locals,body,is_pure:false,span:Span::new(0,0)}}
+fn f(name:&str,types:Vec<Type>,params:usize,body:Vec<SirStmt>)->SirFunc{let locals:Vec<_>=types.into_iter().map(local).collect();SirFunc {name:name.into(),params:locals.iter().take(params).enumerate().map(|(s,l)|(format!("a{s}"),l.ty.clone(),s)).collect(),ret_ty:Type::int(),locals,body,is_pure:false,is_async:false,span:Span::new(0,0)}}
 fn p(funcs:Vec<SirFunc>)->CompiledProgram{CompiledProgram {funcs,strings:vec!["abcde".into()],structs:vec![],enums:vec![],report:SuperoptReport::default()}}
 fn arr(n:usize)->Type{Type::Array(Box::new(Type::BitInt {signed:false,bits:8}),n)}
 fn idx(s:usize,n:usize,size:usize)->SirExpr{SirExpr::Index {base_slot:s,idx:Box::new(i(n as i64)),elem_size:size}}

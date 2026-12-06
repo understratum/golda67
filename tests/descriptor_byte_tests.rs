@@ -11,7 +11,7 @@ fn slice(elem:Type,mutable:bool)->Type {Type::Slice {elem:Box::new(elem),mutable
 fn bytes()->Type {Type::BitInt {signed:false,bits:8}}
 fn p(types:Vec<Type>,body:Vec<SirStmt>)->CompiledProgram {
     let locals=types.into_iter().enumerate().map(|(s,ty)|{let size=ty.byte_size(&[]);LocalSlot {name:format!("v{s}"),ty,qword_count:size.div_ceil(8).max(1)}}).collect();
-    CompiledProgram {funcs:vec![SirFunc {name:"main".into(),params:vec![],ret_ty:Type::int(),is_pure:false,locals,body,span:Span::new(0,0)}],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}
+    CompiledProgram {funcs:vec![SirFunc {name:"main".into(),params:vec![],ret_ty:Type::int(),is_pure:false,is_async:false,locals,body,span:Span::new(0,0)}],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}
 }
 fn raw(view:SirExpr)->SirExpr {c(StdFn::FatPtrRawPtr,vec![view])}
 fn pack(ptr:SirExpr,len:SirExpr)->SirExpr {c(StdFn::FatPtrMake,vec![ptr,len])}

@@ -11,7 +11,7 @@ fn array(t:Type,n:usize)->Type{Type::Array(Box::new(t),n)}
 fn slice(t:Type)->Type{Type::Slice {elem:Box::new(t),mutable:true}}
 fn p(types:Vec<Type>,body:Vec<SirStmt>)->CompiledProgram{
     let locals=types.into_iter().enumerate().map(|(s,t)|LocalSlot {name:format!("v{s}"),qword_count:t.byte_size(&[]).div_ceil(8).max(1),ty:t}).collect();
-    CompiledProgram {funcs:vec![SirFunc {name:"main".into(),params:vec![],ret_ty:Type::int(),is_pure:false,locals,body,span:Span::new(0,0)}],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}
+    CompiledProgram {funcs:vec![SirFunc {name:"main".into(),params:vec![],ret_ty:Type::int(),is_pure:false,is_async:false,locals,body,span:Span::new(0,0)}],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}
 }
 fn view(s:usize,n:i64)->SirExpr{c(StdFn::SliceFromArray,vec![v(s),i(n)])}
 fn sub(x:SirExpr,a:i64,b:i64)->SirExpr{c(StdFn::SliceSubslice {elem_size:1},vec![x,i(a),i(b)])}

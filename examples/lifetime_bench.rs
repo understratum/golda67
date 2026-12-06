@@ -43,7 +43,7 @@ fn indirect()->CompiledProgram {
     let raw=c(StdFn::FatPtrRawPtr,vec![c(StdFn::SliceFromBuf,vec![v(0),i(4)])]);
     let pointer=c(StdFn::BufRead,vec![v(1),i(0),i(0)]);
     let result=c(StdFn::SliceGet {elem_size:8,signed:true,bits:64,is_f32:false},vec![c(StdFn::FatPtrMake,vec![pointer,i(4)]),i(0)]);
-    CompiledProgram {funcs:vec![SirFunc {name:"main".into(),params:vec![],ret_ty:Type::int(),is_pure:false,
+    CompiledProgram {funcs:vec![SirFunc {name:"main".into(),params:vec![],ret_ty:Type::int(),is_pure:false,is_async:false,
         locals:[Type::OwnedBuf,Type::OwnedBuf,Type::int()].into_iter().enumerate().map(|(s,ty)|LocalSlot {name:format!("v{s}"),ty,qword_count:1}).collect(),
         body:vec![SirStmt::Let {slot:0,init:c(StdFn::AllocBuf,vec![i(4)])},SirStmt::Let {slot:1,init:c(StdFn::AllocBuf,vec![i(4)])},
             SirStmt::Expr(c(StdFn::BufWrite,vec![v(0),i(0),i(7)])),SirStmt::Expr(c(StdFn::BufWrite,vec![v(1),i(0),raw])),
@@ -77,7 +77,7 @@ fn readonly()->CompiledProgram {
         SirStmt::Expr(c(StdFn::FreeBuf,vec![v(0)])),SirStmt::Expr(c(StdFn::BufRead,vec![v(1),i(0),i(0)])),
         SirStmt::Expr(c(StdFn::FreeBuf,vec![v(1)])),SirStmt::Return(Some(i(0)))];
     let slice=Type::Slice {elem:Box::new(Type::int()),mutable:true};
-    p.funcs.push(SirFunc {name:"peek".into(),params:vec![("s".into(),slice.clone(),0),("word".into(),Type::int(),1)],ret_ty:Type::int(),is_pure:false,
+    p.funcs.push(SirFunc {name:"peek".into(),params:vec![("s".into(),slice.clone(),0),("word".into(),Type::int(),1)],ret_ty:Type::int(),is_pure:false,is_async:false,
         locals:vec![LocalSlot {name:"s".into(),ty:slice,qword_count:2},LocalSlot {name:"word".into(),ty:Type::int(),qword_count:1}],
         body:vec![SirStmt::Expr(c(StdFn::SliceGet {elem_size:8,signed:true,bits:64,is_f32:false},vec![v(0),i(0)])),SirStmt::Return(Some(i(0)))],span:Span::new(0,0)});p
 }

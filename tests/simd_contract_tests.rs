@@ -8,7 +8,7 @@ fn ret()->SirStmt{SirStmt::Return(Some(i(0)))}
 fn init(slot:usize,float:bool,len:usize)->SirStmt{SirStmt::Let {slot,init:SirExpr::ArrayRepeat {slot,val:Box::new(if float{SirExpr::FloatBits(0)}else{i(0)}),len}}}
 fn op(kind:VecLoopKind,len:usize,b:Option<usize>)->SirStmt{SirStmt::SimdVecLoop {kind,dst_slot:0,src_a:1,src_b:b,len,non_temporal:false}}
 fn p(types:Vec<Type>,body:Vec<SirStmt>)->CompiledProgram{
-    CompiledProgram {funcs:vec![SirFunc {name:"main".into(),params:vec![],ret_ty:Type::int(),is_pure:false,locals:types.into_iter().enumerate().map(|(s,ty)|LocalSlot {name:format!("v{s}"),qword_count:if let Type::Array(_,n)=&ty{*n}else{1},ty}).collect(),body,span:Span::new(0,0)}],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}
+    CompiledProgram {funcs:vec![SirFunc {name:"main".into(),params:vec![],ret_ty:Type::int(),is_pure:false,is_async:false,locals:types.into_iter().enumerate().map(|(s,ty)|LocalSlot {name:format!("v{s}"),qword_count:if let Type::Array(_,n)=&ty{*n}else{1},ty}).collect(),body,span:Span::new(0,0)}],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}
 }
 fn bad(p:&CompiledProgram,part:&str){let err=verify_program(p).expect_err("corrupt SIMD accepted");assert_eq!(err.code,"E0901");assert!(err.title.contains(part),"{}; expected {part}",err.title);}
 fn good(p:&CompiledProgram){verify_program(p).unwrap();}
