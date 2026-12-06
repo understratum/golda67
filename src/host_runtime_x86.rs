@@ -18,7 +18,8 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
     let mut c=Code::default();
     match name {
         "__rt_sched_spawn" | "__rt_sched_poll" | "__rt_sched_value" | "__rt_sched_yield"
-        | "__rt_sched_select2" | "__rt_sched_select3" | "__rt_sched_run" | "__rt_sched_cancel" => {
+        | "__rt_sched_select2" | "__rt_sched_select3" | "__rt_sched_run" | "__rt_sched_cancel"
+        | "__rt_sched_io_poll" => {
             return crate::async_scheduler_x86::helper(name);
         }
         "__rt_chan_create" | "__rt_chan_send" | "__rt_chan_receive" | "__rt_chan_close" => {
@@ -295,7 +296,7 @@ pub(crate) fn name(func:crate::stdlib::StdFn)->Option<&'static str> {
         AllocBuf=>"__rt_owned_alloc",FreeBuf=>"__rt_owned_free",
         HostArgCount=>"__rt_host_arg_count",HostArgAt=>"__rt_host_arg_at",HostOpen=>"__rt_host_open",
         HostReadByte=>"__rt_host_read_byte",HostWriteByte=>"__rt_host_write_byte",HostClose=>"__rt_host_close",HostRead=>"__rt_host_read",HostWrite=>"__rt_host_write",
-        SchedSpawn=>"__rt_sched_spawn",SchedPoll=>"__rt_sched_poll",SchedValue=>"__rt_sched_value",SchedYield=>"__rt_sched_yield",SchedSelect2=>"__rt_sched_select2",SchedSelect3=>"__rt_sched_select3",SchedRun=>"__rt_sched_run",SchedCancel=>"__rt_sched_cancel",
+        SchedSpawn|IoFuture|IrqFuture=>"__rt_sched_spawn",SchedPoll=>"__rt_sched_poll",SchedValue=>"__rt_sched_value",SchedYield=>"__rt_sched_yield",SchedSelect2=>"__rt_sched_select2",SchedSelect3=>"__rt_sched_select3",SchedRun=>"__rt_sched_run",SchedCancel=>"__rt_sched_cancel",SchedIoPoll=>"__rt_sched_io_poll",
         ChanCreate=>"__rt_chan_create",ChanSend=>"__rt_chan_send",ChanReceive=>"__rt_chan_receive",ChanClose=>"__rt_chan_close",
         _=>return None,
     })
@@ -324,7 +325,7 @@ fn scan<'a>(mut stmts:Vec<&'a crate::ast::SirStmt>,funcs:&'a [crate::ast::SirFun
         S::CfgGraph {blocks,..}=>for b in blocks{stmts.extend(&b.stmts);match &b.term{T::Branch {cond,..}|T::Return(Some(cond))=>exprs.push(cond),_=>{}}},
         S::TailCallSelf {args}=>exprs.extend(args),S::Prefetch {idx,..}=>exprs.push(idx),_=>{},
     }}
-    while let Some(e)=exprs.pop(){if follow{if let E::Call {func_name,..}=e{if seen.insert(func_name.as_str()){if let Some(f)=funcs.iter().find(|f|f.name==*func_name){stmts.extend(&f.body);}else{names.insert("__rt_host_read");}}}}if let E::StdCall {func,..}=e{if let Some(n)=name(*func){names.insert(n);}}exprs.extend(crate::sir_verify::expr_children(e));}
+    while let Some(e)=exprs.pop(){if follow{if let E::Call {func_name,..}=e{if seen.insert(func_name.as_str()){if let Some(f)=funcs.iter().find(|f|f.name==*func_name){stmts.extend(&f.body);}else{names.insert("__rt_host_read");}}}}if let E::StdCall {func,..}=e{if let Some(n)=name(*func){names.insert(n);}}if matches!(e,E::Await{..}){names.insert("__rt_sched_value");}exprs.extend(crate::sir_verify::expr_children(e));}
     if stmts.is_empty(){break;}
     }
     names

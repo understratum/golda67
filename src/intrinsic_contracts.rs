@@ -31,13 +31,13 @@ impl StdFn {
             SchedYield | SchedRun | ChanCreate => Arity::Exact(0),
             SchedSelect2 | ChanSend => Arity::Exact(2),
             SchedSelect3 => Arity::Exact(3),
-            ChanReceive | ChanClose | ChanFree => Arity::Exact(1),
+            ChanReceive | ChanClose | ChanFree | IoFuture | IrqFuture | SchedIoPoll => Arity::Exact(1),
         }
     }
     /// Physical ownership transfer. Other operands are borrowed for the call.
     /// Polymorphic BlackBox is handled from its instantiated operand type.
     pub fn consumes_argument(self,index:usize)->bool {
-            index==0 && matches!(self,Self::TryResizeBuf|Self::FreeBuf|Self::DeviceRelease|Self::DmaSubmit|Self::DmaComplete|Self::DmaFree|Self::IrqRelease|Self::SchedFree|Self::SchedCancel|Self::ChanClose|Self::ChanFree)
+            index==0 && matches!(self,Self::TryResizeBuf|Self::FreeBuf|Self::DeviceRelease|Self::DmaSubmit|Self::DmaComplete|Self::DmaFree|Self::IrqRelease|Self::SchedFree|Self::SchedCancel|Self::ChanClose|Self::ChanFree|Self::IrqFuture)
     }
     pub fn source_arity(self)->Arity {
         match self {
@@ -57,6 +57,7 @@ impl StdFn {
             EmptyBuf | TryResizeBuf | HostCreateNew | HostRenameNew | HostClockRead | HostSeek | HostTruncate | HostFstat | HostLstat | HostEnvCount | HostEnvAt | HostArgCount | HostArgAt | HostOpen | HostReadByte | HostWriteByte | HostClose | HostRead | HostWrite | HostRun | HostChmod | HostMkdir | HostRemove | HostRename | HostOpenDir | HostReadDir | SretBorrow | SretStore {..} | SharedBorrow | SharedRead {..} | Isqrt | Print | Println | Eprintln | PrintInt | PrintHex | PrintBool | StrParseInt | BufWrite | BufRead | SliceFromArray | Wyhash64 | Pow | Gcd | DivOr | ModOr | WrappingAdd | WrappingMul | SaturatingAdd | SaturatingSub | BitGet | BitSet | BitClear | BitToggle | Parity | IsPowerOfTwo | PackU32 | UnpackLo | UnpackHi | ArraySum | DotProduct | AllocBuf | BufLen | FreeBuf | StrLen | StrEq | StrStartsWith | StrEndsWith | StrContains | StrFind | StrByteAt | Splitmix64 | Crc32c | ConstantTimeEq | XorCipher64 | RandNext | PrintJsonKvInt | ClockNs | Rdtsc | BlackBox | Exit | WriteFile | Fence | Assert | AssertEq | AssertNe | Fsqrt | RsqrtFast | FloatToBits | BitsToFloat | IntToFloat | FloatToInt | SwissMatchMask | EytzingerSearch | SliceFromBuf | SliceLen | SliceGet { .. } | SliceSet { .. } | SliceSum { .. } | Fabs | Ffloor | Fceil | Ftrunc | Fround | Fmin | Fmax | Copysign | SpinLoopHint | AtomicLoad | AtomicStore | AtomicFetchAdd | AtomicCas | GetPid | FileExists | FileSize | BufCopy | BufFill | BytesAsStr | StrSlice | StrTrim | StrEqIgnoreCase | StrHash64 | FatPtrRawPtr | FatPtrRawLen | FatPtrMake | SliceSubslice { .. } | MulHi64 | UMulHi64 | DeviceClaim | DeviceRelease | MmioRead | MmioWrite | DmaAlloc | DmaRead | DmaWrite | DmaSubmit | DmaComplete | DmaFree | IrqClaim | IrqRelease | IrqEnable | IrqDisable | IrqAck | IrqPending => true,
             SchedSpawn | SchedPoll | SchedValue | SchedYield | SchedSelect2 | SchedSelect3 | SchedRun | SchedFree | SchedCancel => true,
             ChanCreate | ChanSend | ChanReceive | ChanClose | ChanFree => true,
+            IoFuture | IrqFuture | SchedIoPoll => true,
             Utf8IsValid | Abs | Min | Max | Clamp | Lcm | DivCeil | ModPow | Fib | Factorial | Binom | IsPrime | SinFixed | CosFixed | Lerp | Popcnt | Clz | Ctz | Bswap | Rotl | Rotr | ReverseBits | NextPow2 | Len | GetOr | ArrayMin | ArrayMax | ArrayContains | ArrayCount | ArraySort | BinarySearch | ArrayReverse | StrCountByte | StrIsAscii | Fnv1a64 | SiphashRound | Crc32Int | ChaChaQuarter | RandRange | HexNibble | Base64EncodedLen | PrintJsonKvStr | Fma | StrParseFloat => false,
         }
     }
@@ -262,6 +263,9 @@ pub(crate) const ALL: &[StdFn] = &[
     StdFn::ChanReceive,
     StdFn::ChanClose,
     StdFn::ChanFree,
+    StdFn::IoFuture,
+    StdFn::IrqFuture,
+    StdFn::SchedIoPoll,
 ];
 
 #[cfg(test)]
@@ -305,7 +309,7 @@ mod tests {
     }
     #[test]
     fn every_intrinsic_has_a_complete_operand_and_result_schema() {
-        assert_eq!(ALL.len(),198);
+        assert_eq!(ALL.len(),201);
         for &func in ALL {
             if matches!(func,StdFn::Print|StdFn::Println|StdFn::Eprintln){continue;}
             let signature=func.signature();
@@ -436,6 +440,9 @@ impl StdFn {
             ChanReceive => Signature {arguments:&[ArgKind::Ref],result:ResultKind::Int},
             ChanClose => Signature {arguments:&[ArgKind::Any],result:ResultKind::Chan},
             ChanFree => Signature {arguments:&[ArgKind::Any],result:ResultKind::Void},
+            IoFuture => Signature {arguments:&[ArgKind::Int],result:ResultKind::Future},
+            IrqFuture => Signature {arguments:&[ArgKind::Irq],result:ResultKind::Future},
+            SchedIoPoll => Signature {arguments:&[ArgKind::Int],result:ResultKind::Int},
         }
     }
 }

@@ -8559,7 +8559,7 @@ impl SinglePassCompiler {
                             .with_fix("remove the `await` or move the logic into a non-`irq_safe` function"));
                         }
                         let inner = match &base.ty {
-                            Type::Future(t, crate::ast::FuturePhase::Pending) => (**t).clone(),
+                            Type::Future(t, crate::ast::FuturePhase::Pending | crate::ast::FuturePhase::Scheduled) => (**t).clone(),
                             Type::Future(..) => {
                                 return Err(Diagnostic::error(
                                     "E0522",
@@ -13555,7 +13555,8 @@ impl SinglePassCompiler {
         if !matches!(func,StdFn::Print|StdFn::Println|StdFn::Eprintln) {
             for (i,(arg,expected)) in args.iter().zip(source_args).enumerate() {
                 if !expected.accepts_type(&arg.ty) {
-                    return Err(Diagnostic::error("E0113",format!("{func:?} argument {} expects {expected:?}, found `{}`",i+1,arg.ty.display()),call_span,"invalid intrinsic operand type"));
+                    return Err(Diagnostic::error("E0113",format!("{func:?} argument {} expects {expected:?}, found `{}`",i+1,arg.ty.display()),call_span,"invalid intrinsic operand type")
+                        .with_fix(format!("pass an operand of type {expected:?} for `{func:?}` argument {}",i+1)));
                 }
             }
         }
@@ -13573,15 +13574,15 @@ impl SinglePassCompiler {
         // select/run over a set of linear `Future[int]` handles. `spawn` mints a
         // fresh linear future; `poll`/`value`/`select` borrow (`&Future[int]`) so
         // a future can be polled repeatedly without being consumed.
-        if matches!(func, StdFn::SchedSpawn | StdFn::SchedPoll | StdFn::SchedValue | StdFn::SchedYield | StdFn::SchedSelect2 | StdFn::SchedSelect3 | StdFn::SchedRun | StdFn::SchedFree | StdFn::SchedCancel) {
-            let is_future_ref = |a: &ExprOut| matches!(&a.ty, Type::Ref(inner) if matches!(**inner, Type::Future(_, crate::ast::FuturePhase::Pending)));
+        if matches!(func, StdFn::SchedSpawn | StdFn::SchedPoll | StdFn::SchedValue | StdFn::SchedYield | StdFn::SchedSelect2 | StdFn::SchedSelect3 | StdFn::SchedRun | StdFn::SchedFree | StdFn::SchedCancel | StdFn::IoFuture | StdFn::IrqFuture | StdFn::SchedIoPoll) {
+            let is_future_ref = |a: &ExprOut| matches!(&a.ty, Type::Ref(inner) if matches!(**inner, Type::Future(_, crate::ast::FuturePhase::Pending | crate::ast::FuturePhase::Scheduled)));
             match func {
                 StdFn::SchedSpawn => {
                     if args.len() != 2 || !args[0].ty.is_int() || !args[1].ty.is_int() {
                         return Err(Diagnostic::error("E0113",format!("{func:?} expects (ready_after: int, value: int)"),call_span,"invalid scheduler spawn operands")
                             .with_fix("pass two integers: the poll count before readiness and the resolved value"));
                     }
-                    return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::Future(Box::new(Type::int()), crate::ast::FuturePhase::Pending),None));
+                    return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::Future(Box::new(Type::int()), crate::ast::FuturePhase::Scheduled),None));
                 }
                 StdFn::SchedPoll | StdFn::SchedValue => {
                     if args.len() != 1 || !is_future_ref(&args[0]) {
@@ -13623,7 +13624,7 @@ impl SinglePassCompiler {
                     // A cancelled future is a terminal token: it may only be
                     // freed, never awaited/polled/valued again.
                     let fut_ty = match &args[0].ty {
-                        Type::Future(inner, crate::ast::FuturePhase::Pending) => (**inner).clone(),
+                        Type::Future(inner, crate::ast::FuturePhase::Pending | crate::ast::FuturePhase::Scheduled) => (**inner).clone(),
                         Type::Future(..) => {
                             return Err(Diagnostic::error("E0521",format!("{func:?} expects a live `Future[T]/pending` handle"),call_span,"cannot cancel an already-cancelled future")
                                 .with_fix("cancel each future at most once; a cancelled future may only be freed"));
@@ -13641,6 +13642,38 @@ impl SinglePassCompiler {
                         self.consume_linear_slot(s, call_span)?;
                     }
                     return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::Future(Box::new(fut_ty), crate::ast::FuturePhase::Cancelled),None));
+                }
+                StdFn::IoFuture => {
+                    // Phase-4: bind a future to a file descriptor (socket/file).
+                    // The future resolves to 1 (ready) when the fd becomes
+                    // readable, driven by `std.sched.io_poll` via `poll(2)`.
+                    if args.len() != 1 || !args[0].ty.is_int() {
+                        return Err(Diagnostic::error("E0113",format!("{func:?} expects a file-descriptor integer"),call_span,"invalid io_future operand type")
+                            .with_fix("pass an integer file descriptor, e.g. `std.async.io_future(fd)`"));
+                    }
+                    return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::Future(Box::new(Type::int()), crate::ast::FuturePhase::Scheduled),None));
+                }
+                StdFn::IrqFuture => {
+                    // Phase-4: bind a future to an IRQ controller. Consumes the
+                    // linear IrqCap; the future resolves to 1 (ready) when the
+                    // controller's pending register is set, driven by io_poll.
+                    if args.len() != 1 || !matches!(&args[0].ty, Type::IrqCap(_)) {
+                        return Err(Diagnostic::error("E0113",format!("{func:?} expects a linear `IrqCap` handle"),call_span,"invalid irq_future operand type")
+                            .with_fix("pass an IRQ capability handle, e.g. `std.async.irq_future(cap)`"));
+                    }
+                    if let SirExpr::Var(s) = args[0].sir {
+                        self.consume_linear_slot(s, call_span)?;
+                    }
+                    return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::Future(Box::new(Type::int()), crate::ast::FuturePhase::Scheduled),None));
+                }
+                StdFn::SchedIoPoll => {
+                    // Phase-4: drive all I/O-bound and IRQ-bound futures to
+                    // readiness. Returns the number of tasks resolved.
+                    if args.len() != 1 || !args[0].ty.is_int() {
+                        return Err(Diagnostic::error("E0113",format!("{func:?} expects a timeout integer (milliseconds)"),call_span,"invalid io_poll operand type")
+                            .with_fix("pass a non-negative timeout in milliseconds, e.g. `std.sched.io_poll(100)`"));
+                    }
+                    return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
                 }
                 _ => {}
             }

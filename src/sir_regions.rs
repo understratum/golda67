@@ -86,6 +86,10 @@ impl Analysis {
                         // not join their operands' region facts (a `&Chan[T]`
                         // borrow would otherwise leak its FRAME region).
                         StdFn::ChanCreate|StdFn::ChanSend|StdFn::ChanReceive|StdFn::ChanClose|StdFn::ChanFree=>{},
+                        // Phase-4 real async I/O: io_future/irq_future mint a BSS
+                        // task handle (like spawn); io_poll returns a plain scalar
+                        // ready-count. None propagate a current-frame pointer region.
+                        StdFn::IoFuture|StdFn::IrqFuture|StdFn::SchedIoPoll=>{},
                         _=>self.rules.push(Rule::Join(out,inputs)),
                     },
                     Unary {..}|Binary {..}|FloatBin {..}|Fma {..}|Popcnt(_)|Tzcnt(_)|Lzcnt(_)|Bswap(_)|Rotl(..)|Rotr(..)|Abs(_)|Min(..)|Max(..)|Clamp(..)|AndNot(..)|Blsr(_)|Blsi(_)|Lea {..}|ClosedFormLinearSum {..}|ClosedFormSquareSum {..}|ClosedFormXorZeroToN {..}|RuntimeDivMagic {..}=>self.rules.push(Rule::Join(out,inputs)),
