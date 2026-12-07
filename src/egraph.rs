@@ -736,6 +736,20 @@ impl EGraph {
             next_dirty.sort_unstable();
             next_dirty.dedup();
             next_dirty.retain(|c| self.find(*c) == *c);
+            // Reader tracking: a rule on class X reads the nodes of its operand
+            // classes. When an operand class changes, every class X that
+            // references it must be re-examined, otherwise downstream rules
+            // (e.g. BMI1 synthesis reading a freshly-built `Lea`) are skipped
+            // and saturation is incomplete. Add all readers of changed classes.
+            let readers = self.readers_of(&next_dirty);
+            for r in readers {
+                if !next_dirty.contains(&r) {
+                    next_dirty.push(r);
+                }
+            }
+            next_dirty.sort_unstable();
+            next_dirty.dedup();
+            next_dirty.retain(|c| self.find(*c) == *c);
             if !changed {
                 break;
             }
@@ -746,6 +760,47 @@ impl EGraph {
 
     fn const_node_pending(&self, v: i64) -> i64 {
         v
+    }
+
+    /// Operand class ids referenced by a node (for reader tracking).
+    fn node_operands(n: &ENode) -> Vec<EClassId> {
+        match n {
+            ENode::Int(_)
+            | ENode::FloatBits(_)
+            | ENode::Bool(_)
+            | ENode::Var(_)
+            | ENode::Opaque(_) => Vec::new(),
+            ENode::Unary(_, c) => vec![*c],
+            ENode::Bin(_, a, b) | ENode::FloatBin(_, a, b, _) => vec![*a, *b],
+            ENode::Fma(a, b, c) => vec![*a, *b, *c],
+            ENode::AndNot(a, b) | ENode::Min(a, b) | ENode::Max(a, b) => vec![*a, *b],
+            ENode::Blsr(a) | ENode::Blsi(a) | ENode::Popcnt(a) | ENode::Abs(a) => vec![*a],
+            ENode::Lea { base, index, .. } => {
+                base.into_iter().chain(std::iter::once(*index)).collect()
+            }
+        }
+    }
+
+    /// Classes (roots) that reference any of `targets` as an operand. A rule
+    /// on class X reads the nodes of its operand classes, so when an operand
+    /// class changes, every reader X must be re-examined — otherwise
+    /// downstream rules (e.g. BMI1 synthesis reading a freshly-built `Lea`)
+    /// are skipped and saturation is incomplete.
+    fn readers_of(&self, targets: &[EClassId]) -> Vec<EClassId> {
+        let set: std::collections::HashSet<EClassId> = targets.iter().copied().collect();
+        let mut readers = Vec::new();
+        for cid in 0..self.classes.len() {
+            if self.find(cid) != cid {
+                continue;
+            }
+            for n in &self.classes[cid].nodes {
+                if Self::node_operands(n).iter().any(|c| set.contains(c)) {
+                    readers.push(cid);
+                    break;
+                }
+            }
+        }
+        readers
     }
 
     fn copy_class_into(&self, src: EClassId, dst: EClassId, pending: &mut Vec<(EClassId, ENode)>) {
