@@ -21,12 +21,70 @@ use golda::{
     compile_source_with_options, compile_tests_file_to_path, disassemble_file,
 };
 
+/// Terminal ANSI color support detection.
+///
+/// Emits ANSI escape sequences only when the current terminal is known to render
+/// them. On Windows, the classic console (`conhost.exe`, `cmd.exe`) does **not**
+/// interpret ANSI sequences unless the process enables virtual-terminal
+/// processing via `SetConsoleMode` — which requires `unsafe` WinAPI calls that
+/// this crate forbids (`#![forbid(unsafe_code)]`). Windows Terminal sets
+/// `WT_SESSION` and renders ANSI natively, so colors are kept there. Everything
+/// else (cmd/conhost, redirected output, `NO_COLOR`) gets clean plain text.
+mod color {
+    use std::io::IsTerminal;
+
+    pub fn enabled() -> bool {
+        // `NO_COLOR` convention (https://no-color.org): disable when requested.
+        if std::env::var_os("NO_COLOR").is_some() {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            // Only terminals that render ANSI natively (Windows Terminal) keep colors.
+            // conhost/cmd cannot be enabled safely, so they get plain text.
+            std::env::var_os("WT_SESSION").is_some() && std::io::stdout().is_terminal()
+        }
+        #[cfg(not(windows))]
+        {
+            if std::env::var_os("TERM").map(|t| t == "dumb").unwrap_or(false) {
+                return false;
+            }
+            std::io::stdout().is_terminal()
+        }
+    }
+
+    /// Wrap `text` with ANSI `open`/`close` codes when colors are supported,
+    /// otherwise return the text unchanged.
+    pub fn paint(open: &str, text: &str, close: &str) -> String {
+        if enabled() {
+            format!("{open}{text}{close}")
+        } else {
+            text.to_string()
+        }
+    }
+
+    pub fn bold_cyan(t: &str) -> String {
+        paint("\x1b[1;36m", t, "\x1b[0m")
+    }
+    pub fn bold(t: &str) -> String {
+        paint("\x1b[1m", t, "\x1b[0m")
+    }
+    pub fn green(t: &str) -> String {
+        paint("\x1b[32m", t, "\x1b[0m")
+    }
+    pub fn bold_green(t: &str) -> String {
+        paint("\x1b[32;1m", t, "\x1b[0m")
+    }
+    pub fn yellow(t: &str) -> String {
+        paint("\x1b[33m", t, "\x1b[0m")
+    }
+}
+
 fn print_help() {
-    println!(
-        "\x1b[1;36mGolda Compiler (`golda`) v1.0.0\x1b[0m — Super-Comptime @fn & Self-Hosting Intrinsics, Strictly LL(1), Zero-Vtable Static Traits & `impl`, Zero-Copy `str`/`&[T]` ADTs, Zero-Annotation Futamura Engine, Bounded Generics, `defer`/`errdefer`, Built-in `golda test`
+        "{} — Super-Comptime @fn & Self-Hosting Intrinsics, Strictly LL(1), Zero-Vtable Static Traits & `impl`, Zero-Copy `str`/`&[T]` ADTs, Zero-Annotation Futamura Engine, Bounded Generics, `defer`/`errdefer`, Built-in `golda test`
 Written in 100% Safe Rust (`#![forbid(unsafe_code)]`) | Native Linux ELF64 (x86_64 / AArch64 / RISC-V64) & Windows PE32+
 
-\x1b[1mUSAGE:\x1b[0m
+{}
   golda [-O0..-O3] [-native] <file.gld>       Compile & execute immediately
   golda run [-O0..-O3] [-native] <file.gld>   Compile in-memory & execute immediately
   golda test [-O0..-O3] [-native] [filter] <file.gld>  Compile & execute built-in `test \"...\" {{ ... }}` suite
@@ -43,18 +101,22 @@ Written in 100% Safe Rust (`#![forbid(unsafe_code)]`) | Native Linux ELF64 (x86_
   golda cpu                                   Inspect host CPU model & `-native` hardware ISA features
   golda version                               Display compiler version, grammar class & multi-target support
 
-\x1b[1mTARGETS (`--target`):\x1b[0m
+{}
   linux-x86_64       Standalone Linux ELF64 x86_64 (AVX-512 / AVX2 / FMA / BMI2 / POPCNT)
   windows-x86_64     Standalone Windows PE32+ x86_64 (`kernel32.dll` IAT)
   linux-aarch64      Standalone Linux ELF64 AArch64 (`EM_AARCH64=183`, NEON / SVE2-ready)
   linux-riscv64      Standalone Linux ELF64 RISC-V (`EM_RISCV=243`, RV64GC + RVV VLA)
   baremetal           Freestanding ELF64 x86_64 (no libc/syscalls; UART stdout, `hlt` exit, `rdtsc` clock)
 
-\x1b[1mOPTIMIZATION TIERS:\x1b[0m
+{}
   -O0                Instant single-pass direct emission (zero mid-end passes)
   -O1                SSA/MemorySSA + GVN + LICM + DSE + Linear-Scan Regalloc
   -O2                + Turchin Supercompiler + SCEV + SROA + E-Graph + Auto-Vectorizer + TCO/Inlining
-  -O3 (default)      + STOKE Machine Superoptimizer + Multi-Versioning + PGO Pettis–Hansen Layout"
+  -O3 (default)      + STOKE Machine Superoptimizer + Multi-Versioning + PGO Pettis–Hansen Layout",
+        color::bold_cyan("Golda Compiler (`golda`) v1.0.0"),
+        color::bold("USAGE:"),
+        color::bold("TARGETS (`--target`):"),
+        color::bold("OPTIMIZATION TIERS:"),
     );
 }
 
@@ -379,7 +441,8 @@ fn main() {
                 .trim();
             if query.is_empty() {
                 println!(
-                    "\x1b[1;36m=== Golda v1.0.0 Zero-Bloat Standard Library & `@comptime` Catalog ===\x1b[0m"
+                    "{}",
+                    color::bold_cyan("=== Golda v1.0.0 Zero-Bloat Standard Library & `@comptime` Catalog ===")
                 );
                 println!(
                     "  Namespaces          : {} (100% Zig `std` coverage + 17 Golda/Rust modules)",
@@ -399,50 +462,56 @@ fn main() {
                     "  `@comptime` Builtins: {} intrinsics (`golda std @intrinsics`)",
                     golda::std_catalog::ALL_COMPTIME_INTRINSICS.len()
                 );
-                println!("\n\x1b[1mNamespaces:\x1b[0m");
+                println!("\n{}", color::bold("Namespaces:"));
                 for (ns, desc) in golda::std_catalog::ALL_STD_NAMESPACES {
-                    println!("  \x1b[32mstd.{ns:<19}\x1b[0m {desc}");
+                    println!("  {} {desc}", color::green(format!("std.{ns:<19}")));
                 }
                 println!(
                     "\nTip: run `golda std <namespace>`, `golda std types`, or `golda std @intrinsics`."
                 );
             } else if query == "types" {
                 println!(
-                    "\x1b[1;36m=== Golda v0.7.0 Standard Library Types ({}) ===\x1b[0m",
-                    golda::std_catalog::total_exported_types()
+                    "{}",
+                    color::bold_cyan(format!(
+                        "=== Golda v0.7.0 Standard Library Types ({}) ===",
+                        golda::std_catalog::total_exported_types()
+                    ))
                 );
                 for m in golda::std_catalog::STD_MODULES {
                     if !m.exported_types.is_empty() {
                         println!(
-                            "  \x1b[32mstd.{:<18}\x1b[0m {}",
-                            m.name,
+                            "  {} {}",
+                            color::green(format!("std.{:<18}", m.name)),
                             m.exported_types.join(", ")
                         );
                     }
                 }
             } else if query == "intrinsics" || query == "@intrinsics" || query.starts_with('@') {
                 println!(
-                    "\x1b[1;36m=== Golda v0.7.0 `@comptime` & Hardware Intrinsics ({}) ===\x1b[0m",
-                    golda::std_catalog::ALL_COMPTIME_INTRINSICS.len()
+                    "{}",
+                    color::bold_cyan(format!(
+                        "=== Golda v0.7.0 `@comptime` & Hardware Intrinsics ({}) ===",
+                        golda::std_catalog::ALL_COMPTIME_INTRINSICS.len()
+                    ))
                 );
                 for (iname, sig) in golda::std_catalog::ALL_COMPTIME_INTRINSICS {
-                    println!("  \x1b[33m@{iname:<20}\x1b[0m {sig}");
+                    println!("  {} {sig}", color::yellow(format!("@{iname:<20}")));
                 }
             } else {
                 let ns = query.strip_prefix("std.").unwrap_or(query);
                 if let Some(spec) = golda::std_catalog::find_module(ns) {
                     println!(
-                        "\x1b[1;36m=== `std.{}` ({}) ===\x1b[0m\n  {}",
-                        ns, spec.category, spec.summary
+                        "{}",
+                        color::bold_cyan(format!("=== `std.{}` ({}) ===\n  {}", ns, spec.category, spec.summary))
                     );
                     if !spec.exported_types.is_empty() {
-                        println!("  \x1b[1mTypes    :\x1b[0m {}", spec.exported_types.join(", "));
+                        println!("  {} {}", color::bold("Types    :"), spec.exported_types.join(", "));
                     }
                     if !spec.exported_consts.is_empty() {
-                        println!("  \x1b[1mConstants:\x1b[0m {}", spec.exported_consts.join(", "));
+                        println!("  {} {}", color::bold("Constants:"), spec.exported_consts.join(", "));
                     }
                     if !spec.exported_fns.is_empty() {
-                        println!("  \x1b[1mFunctions:\x1b[0m {}", spec.exported_fns.join(", "));
+                        println!("  {} {}", color::bold("Functions:"), spec.exported_fns.join(", "));
                     }
                 } else if golda::std_catalog::ALL_STD_NAMESPACES
                     .iter()
@@ -453,7 +522,10 @@ fn main() {
                         .find(|(n, _)| *n == ns)
                         .unwrap()
                         .1;
-                    println!("\x1b[1;36m=== `std.{ns}` (Core Native Module) ===\x1b[0m\n  {desc}");
+                    println!(
+                        "{}",
+                        color::bold_cyan(format!("=== `std.{ns}` (Core Native Module) ===\n  {desc}"))
+                    );
                 } else {
                     eprintln!("error: unknown std namespace `{query}`");
                     process::exit(1);
@@ -462,7 +534,7 @@ fn main() {
         }
         "verify-ll1" | "--verify-ll1" => {
             let rep = verify_ll1_grammar();
-            println!("\x1b[1;36m=== Golda Formal LL(1) Grammar Verification ===\x1b[0m");
+            println!("{}", color::bold_cyan("=== Golda Formal LL(1) Grammar Verification ==="));
             println!("  Nonterminals                  : {}", rep.non_terminals);
             println!("  Productions                   : {}", rep.productions);
             println!("  Predictive M[A, t] cells      : {}", rep.table_entries);
@@ -472,7 +544,8 @@ fn main() {
             );
             if rep.conflicts.is_empty() {
                 println!(
-                    "\x1b[32;1m✓ PROVEN STRICTLY LL(1)\x1b[0m — 1-token lookahead, zero backtracking, zero parser ambiguity."
+                    "{} — 1-token lookahead, zero backtracking, zero parser ambiguity.",
+                    color::bold_green("✓ PROVEN STRICTLY LL(1)")
                 );
             } else {
                 for c in &rep.conflicts {
@@ -485,10 +558,11 @@ fn main() {
             }
         }
         "prove" => {
-            println!("\x1b[1;36m=== Golda Exhaustive Formal Bitvector Proof Engine ===\x1b[0m");
+            println!("{}", color::bold_cyan("=== Golda Exhaustive Formal Bitvector Proof Engine ==="));
             match prove_peephole_identities_exhaustive() {
                 Ok(n) => println!(
-                    "\x1b[32;1m✓ PROVEN\x1b[0m {n} exhaustive bitvector theorem cases verified (Granlund–Montgomery magic mul, Gauss sum, XOR-0..N, BMI1 BLSR/BLSI/ANDN)."
+                    "{} {n} exhaustive bitvector theorem cases verified (Granlund–Montgomery magic mul, Gauss sum, XOR-0..N, BMI1 BLSR/BLSI/ANDN).",
+                    color::bold_green("✓ PROVEN")
                 ),
                 Err(e) => {
                     eprintln!("proof failure: {e}");
@@ -498,12 +572,13 @@ fn main() {
         }
         "fuzz" => {
             println!(
-                "\x1b[1;36m=== Golda Deterministic Differential Fuzzer ({} programs) ===\x1b[0m",
-                opts.fuzz_count
+                "{}",
+                color::bold_cyan(format!("=== Golda Deterministic Differential Fuzzer ({} programs) ===", opts.fuzz_count))
             );
             match run_differential_fuzzer(opts.fuzz_count) {
                 Ok(n) => println!(
-                    "\x1b[32;1m✓ VERIFIED\x1b[0m {n}/{n} generated programs bit-identical across `-O0` vs `-O3` + native ELF64 execution!"
+                    "{} {n}/{n} generated programs bit-identical across `-O0` vs `-O3` + native ELF64 execution!",
+                    color::bold_green("✓ VERIFIED")
                 ),
                 Err(e) => {
                     eprintln!("differential fuzz mismatch:\n{e}");
@@ -514,7 +589,7 @@ fn main() {
         "cpu" | "--cpu-info" => {
             let host = CpuFeatures::native();
             let base = CpuFeatures::baseline();
-            println!("\x1b[1;36m=== Golda Host CPU & `-native` ISA Profile ===\x1b[0m");
+            println!("{}", color::bold_cyan("=== Golda Host CPU & `-native` ISA Profile ==="));
             println!("  Detected Host CPU             : {}", host.model_name);
             println!(
                 "  `-native` Enabled Extensions  : {}",
@@ -546,7 +621,8 @@ fn main() {
             ) {
                 Ok(art) => {
                     println!(
-                        "\x1b[1;36m=== Golda `uops.info` Mini-`llvm-mca` Port-Pressure Report ===\x1b[0m"
+                        "{}",
+                        color::bold_cyan("=== Golda `uops.info` Mini-`llvm-mca` Port-Pressure Report ===")
                     );
                     println!(
                         "  CPU Profile: {} ({}-bit SIMD)",
@@ -638,10 +714,11 @@ fn main() {
 
             let us = t0.elapsed().as_micros();
             println!(
-                "\x1b[32;1m✓ OK\x1b[0m `{}` verified LL(1) ({} conflicts) + SIR-checked in \x1b[1m{} µs\x1b[0m ({} fn(s), {} bounds proof(s), {:?}, CPU `{}`)",
+                "{} `{}` verified LL(1) ({} conflicts) + SIR-checked in {} µs ({} fn(s), {} bounds proof(s), {:?}, CPU `{}`)",
+                color::bold_green("✓ OK"),
                 path.display(),
                 ll1.conflicts.len(),
-                us,
+                color::bold(&us.to_string()),
                 prog.funcs.len(),
                 prog.report.bounds_checks_eliminated_by_proof,
                 opts.tier,
@@ -661,7 +738,8 @@ fn main() {
                 Ok(art) => {
                     let r = &art.program.report;
                     println!(
-                        "\x1b[1;36m=== Golda v0.7.0 Superoptimizing Compiler Report ===\x1b[0m"
+                        "{}",
+                        color::bold_cyan("=== Golda v0.7.0 Superoptimizing Compiler Report ===")
                     );
                     println!("  Source file                   : {}", path.display());
                     println!(
@@ -690,7 +768,7 @@ fn main() {
                         art.compile_duration.as_micros()
                     );
                     println!("  Standalone binary size        : {} bytes", art.bytes.len());
-                    println!("\x1b[1m--- Kleene–Futamura Projections & Zero-Dispatch Direct CFG ---\x1b[0m");
+                    println!("{}", color::bold("--- Kleene–Futamura Projections & Zero-Dispatch Direct CFG ---"));
                     println!(
                         "  1st / 2nd / 3rd projections   : {} / {} / {}",
                         r.futamura_1st_specializations,
@@ -705,7 +783,7 @@ fn main() {
                         "  Const-indexed array SROA      : {}",
                         r.sroa_scalarized_arrays
                     );
-                    println!("\x1b[1m--- Turchin Supercompilation & Whole-Program IPO ---\x1b[0m");
+                    println!("{}", color::bold("--- Turchin Supercompilation & Whole-Program IPO ---"));
                     println!(
                         "  Driven configurations         : {}",
                         r.supercomp_driving_steps
@@ -724,7 +802,7 @@ fn main() {
                         "  ICF merged / dead fns pruned  : {} / {}",
                         r.icf_merged_funcs, r.dead_funcs_pruned
                     );
-                    println!("\x1b[1m--- SSA/MemorySSA, SCEV, SROA, E-Graph & STOKE ---\x1b[0m");
+                    println!("{}", color::bold("--- SSA/MemorySSA, SCEV, SROA, E-Graph & STOKE ---"));
                     println!(
                         "  SSA GVN + LICM + MemSSA + DSE : {}",
                         r.ssa_gvn_eliminations
@@ -774,7 +852,7 @@ fn main() {
                         r.estimated_cycles_saved
                     );
                     if !r.notes.is_empty() {
-                        println!("\n\x1b[1mTransformations Applied:\x1b[0m");
+                        println!("\n{}", color::bold("Transformations Applied:"));
                         for note in &r.notes {
                             println!("  • {note}");
                         }
@@ -798,7 +876,8 @@ fn main() {
                 Ok(art) => {
                     let r = &art.program.report;
                     println!(
-                        "\x1b[1;36m=== Golda v0.7.0 Kleene–Futamura Projection & Direct-CFG Report ===\x1b[0m"
+                        "{}",
+                        color::bold_cyan("=== Golda v0.7.0 Kleene–Futamura Projection & Direct-CFG Report ===")
                     );
                     println!("  Source file                   : {}", path.display());
                     println!(
@@ -846,8 +925,8 @@ fn main() {
                                     }
                                 }
                                 println!(
-                                    "  \x1b[32m✓ fn {:<24}\x1b[0m entry=bb{} | blocks={:>2} | jmp={:>2} | jcc={:>2} | ret={:>2} (0 switch / 0 indirect jmp)",
-                                    f.name,
+                                    "  {} entry=bb{} | blocks={:>2} | jmp={:>2} | jcc={:>2} | ret={:>2} (0 switch / 0 indirect jmp)",
+                                    color::green(format!("✓ fn {:<24}", f.name)),
                                     entry,
                                     blocks.len(),
                                     direct_jumps,
@@ -903,14 +982,15 @@ fn main() {
             ) {
                 Ok(art) => {
                     println!(
-                        "\x1b[32;1m✓ Built\x1b[0m `{}` ({}-{}, {:?}, profile `{}`, {} bytes) in \x1b[1m{} µs\x1b[0m",
+                        "{} `{}` ({}-{}, {:?}, profile `{}`, {} bytes) in {} µs",
+                        color::bold_green("✓ Built"),
                         out_path.display(),
                         opts.target.os_name(),
                         opts.target.arch_name(),
                         opts.tier,
                         art.cpu.profile_name,
                         art.bytes.len(),
-                        art.compile_duration.as_micros()
+                        color::bold(&art.compile_duration.as_micros().to_string())
                     );
                 }
                 Err(rendered) => {
@@ -945,7 +1025,8 @@ fn main() {
             ) {
                 Ok(artifact) => {
                     println!(
-                        "\x1b[1;36mCompiled\x1b[0m `{}` test suite in {:.2} ms ({} bytes)",
+                        "{} `{}` test suite in {:.2} ms ({} bytes)",
+                        color::bold_cyan("Compiled"),
                         input.display(),
                         artifact.compile_duration.as_secs_f64() * 1000.0,
                         artifact.bytes.len(),
