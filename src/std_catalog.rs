@@ -706,14 +706,6 @@ pure fn __std_math_ilog10(x: int) -> int {
     }
     return d
 }
-pure fn __std_math_log2(x: f64) -> f64 {
-    if x <= 0.0 { return 0.0 }
-    return __std_math_ln_approx(x) / 0.6931471805599453
-}
-pure fn __std_math_log10(x: f64) -> f64 {
-    if x <= 0.0 { return 0.0 }
-    return __std_math_ln_approx(x) / 2.302585092994046
-}
 pure fn __std_math_lcm(a: int, b: int) -> int {
     if a == 0 or b == 0 { return 0 }
     let g = gcd(abs(a), abs(b))
@@ -803,6 +795,14 @@ pure fn __std_math_ln_approx(x: f64) -> f64 {
     let u2 = u * u
     return 8.0 * u * (1.0 + u2 * (0.3333333333333333 + u2 * (0.2 + u2 * 0.14285714285714285)))
 }
+pure fn __std_math_log2(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    return __std_math_ln_approx(x) / 0.6931471805599453
+}
+pure fn __std_math_log10(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    return __std_math_ln_approx(x) / 2.302585092994046
+}
 pure fn __std_math_pow_approx(x: f64, y: f64) -> f64 {
     if x <= 0.0 { return 0.0 }
     return __std_math_exp_approx(y * __std_math_ln_approx(x))
@@ -845,6 +845,16 @@ pure fn __std_math_sin_deg(deg: f64) -> f64 {
 pure fn __std_math_cos_deg(deg: f64) -> f64 {
     return __std_math_cos_rad(__std_math_deg_to_rad(deg))
 }
+pure fn __std_math_clamp_unit(x: f64) -> f64 {
+    let mut cx = x
+    if cx < -1.0 { cx = -1.0 }
+    if cx > 1.0 { cx = 1.0 }
+    return cx
+}
+pure fn __std_math_atan_approx(x: f64) -> f64 {
+    let ax = fabs(x)
+    return x / (1.0 + 0.28125 * ax * ax)
+}
 pure fn __std_math_atan2_rad(y: f64, x: f64) -> f64 {
     if x > 0.0 { return __std_math_atan_approx(y / x) }
     if x < 0.0 {
@@ -856,12 +866,6 @@ pure fn __std_math_atan2_rad(y: f64, x: f64) -> f64 {
     if y < 0.0 { return 0.0 - 1.5707963267948966 }
     return 0.0
 }
-pure fn __std_math_clamp_unit(x: f64) -> f64 {
-    let mut cx = x
-    if cx < -1.0 { cx = -1.0 }
-    if cx > 1.0 { cx = 1.0 }
-    return cx
-}
 pure fn __std_math_asin_rad(x: f64) -> f64 {
     let cx = __std_math_clamp_unit(x)
     return __std_math_atan_approx(cx / fsqrt(1.0 - cx * cx))
@@ -869,10 +873,6 @@ pure fn __std_math_asin_rad(x: f64) -> f64 {
 pure fn __std_math_acos_rad(x: f64) -> f64 {
     let cx = __std_math_clamp_unit(x)
     return 1.5707963267948966 - __std_math_asin_rad(cx)
-}
-pure fn __std_math_atan_approx(x: f64) -> f64 {
-    let ax = fabs(x)
-    return x / (1.0 + 0.28125 * ax * ax)
 }
 pure fn __std_math_atan_deg(x: f64) -> f64 {
     return __std_math_rad_to_deg(__std_math_atan_approx(x))
@@ -990,10 +990,6 @@ pure fn __std_math_popcount(x: int) -> int { return popcnt(x) }
 pure fn __std_math_leading_zeros(x: int) -> int { return clz(x) }
 pure fn __std_math_trailing_zeros(x: int) -> int { return ctz(x) }
 pure fn __std_math_parity(x: int) -> int { return parity(x) }
-pure fn __std_math_catalan(n: int) -> int {
-    if n <= 0 { return 1 }
-    return div_or(__std_math_binom(2 * n, n), n + 1, 1)
-}
 pure fn __std_math_fib(n: int) -> int {
     if n <= 0 { return 0 }
     if n <= 1 { return 1 }
@@ -1026,6 +1022,10 @@ pure fn __std_math_binom(n: int, k: int) -> int {
         i = i + 1
     }
     return res
+}
+pure fn __std_math_catalan(n: int) -> int {
+    if n <= 0 { return 1 }
+    return div_or(__std_math_binom(2 * n, n), n + 1, 1)
 }
 pure fn __std_math_lucas(n: int) -> int {
     if n <= 0 { return 2 }
