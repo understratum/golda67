@@ -346,6 +346,24 @@ impl EGraph {
                                     if ca == Some(0) {
                                         self.copy_class_into(rb, cid, &mut pending);
                                     }
+                                    // Sign normalization: merge `x + (-y)` with `x - y`,
+                                    // and `(-x) + y` with `y - x` (lets Sub rules fire).
+                                    for an in &self.classes[ra].nodes {
+                                        if let ENode::Unary(UnaryOp::Neg, z) = *an {
+                                            pending.push((
+                                                cid,
+                                                ENode::Bin(BinOp::Sub, rb, self.find(*z)),
+                                            ));
+                                        }
+                                    }
+                                    for bn in &self.classes[rb].nodes {
+                                        if let ENode::Unary(UnaryOp::Neg, z) = *bn {
+                                            pending.push((
+                                                cid,
+                                                ENode::Bin(BinOp::Sub, ra, self.find(*z)),
+                                            ));
+                                        }
+                                    }
                                     if ra == rb {
                                         // x + x == x << 1 == lea [x*2]
                                         let one = self.const_node_pending(1);
@@ -437,6 +455,10 @@ impl EGraph {
                                     if cb == Some(0) {
                                         self.copy_class_into(ra, cid, &mut pending);
                                     }
+                                    // `0 - x -> -x` (sign normalization)
+                                    if ca == Some(0) {
+                                        pending.push((cid, ENode::Unary(UnaryOp::Neg, rb)));
+                                    }
                                     if ra == rb {
                                         pending.push((cid, ENode::Int(0)));
                                     }
@@ -511,6 +533,16 @@ impl EGraph {
                                     if ra == rb {
                                         self.copy_class_into(ra, cid, &mut pending);
                                     }
+                                    // Identity / all-ones: `x & 0 -> 0`, `x & -1 -> x`
+                                    if cb == Some(0) || ca == Some(0) {
+                                        pending.push((cid, ENode::Int(0)));
+                                    }
+                                    if cb == Some(-1) {
+                                        self.copy_class_into(ra, cid, &mut pending);
+                                    }
+                                    if ca == Some(-1) {
+                                        self.copy_class_into(rb, cid, &mut pending);
+                                    }
                                     // BMI1 Synthesis inside the E-graph!
                                     // `~x & y -> AndNot(x, y)`
                                     for an in &self.classes[ra].nodes {
@@ -560,6 +592,16 @@ impl EGraph {
                                     if ra == rb {
                                         self.copy_class_into(ra, cid, &mut pending);
                                     }
+                                    // Identity / all-ones: `x | 0 -> x`, `x | -1 -> -1`
+                                    if cb == Some(0) {
+                                        self.copy_class_into(ra, cid, &mut pending);
+                                    }
+                                    if ca == Some(0) {
+                                        self.copy_class_into(rb, cid, &mut pending);
+                                    }
+                                    if cb == Some(-1) || ca == Some(-1) {
+                                        pending.push((cid, ENode::Int(-1)));
+                                    }
                                     // Absorption `(x & y) | AndNot(y, x) -> x`
                                     for an in &self.classes[ra].nodes {
                                         if let ENode::Bin(BinOp::BitAnd, x, y) = *an {
@@ -584,6 +626,26 @@ impl EGraph {
                                                     }
                                                 }
                                             }
+                                        }
+                                    }
+                                }
+                                BinOp::Shl => {
+                                    if cb == Some(0) {
+                                        self.copy_class_into(ra, cid, &mut pending);
+                                    }
+                                    // Strength reduction: x << {1,2,3} -> LEA [x * {2,4,8}]
+                                    // (single-instruction addressing; chains into base+idx LEA synthesis).
+                                    if let Some(k) = cb {
+                                        if (1..=3).contains(&k) {
+                                            pending.push((
+                                                cid,
+                                                ENode::Lea {
+                                                    base: None,
+                                                    index: ra,
+                                                    scale: (1u64 << k) as u8,
+                                                    disp: 0,
+                                                },
+                                            ));
                                         }
                                     }
                                 }
