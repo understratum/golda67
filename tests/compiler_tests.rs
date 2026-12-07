@@ -4421,7 +4421,6 @@ fn main() -> int {
 #[test]
 fn test_v10_targets_and_optimization_tiers() {
     use golda::ast::OptTier;
-    use std::os::unix::fs::PermissionsExt;
     let src = include_str!("../examples/16_v10_super_comptime_and_selfhost_kit.gld");
     for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64, TargetOs::LinuxAarch64, TargetOs::LinuxRiscv64] {
         for tier in [OptTier::O0, OptTier::O1, OptTier::O2, OptTier::O3] {
@@ -4433,7 +4432,10 @@ fn test_v10_targets_and_optimization_tiers() {
             let art = golda::compile_source_with_options(src, target, CpuFeatures::baseline(), tier, None)
                 .unwrap_or_else(|d| panic!("{target:?}/{tier:?}: {} {}", d.code, d.title));
             assert!(!art.bytes.is_empty());
+            #[cfg(unix)]
             if target == TargetOs::LinuxX86_64 {
+                #[cfg(unix)]
+                use std::os::unix::fs::PermissionsExt;
                 let path = format!("/tmp/golda_v10_matrix_{}_{tier:?}", std::process::id());
                 std::fs::write(&path, &art.bytes).unwrap();
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
