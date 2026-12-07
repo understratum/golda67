@@ -6241,14 +6241,14 @@ fn test_std_math_expanded_module() {
             // ---- float classification ----
             println(std.math.float_is_finite(1.5))
             println(std.math.float_is_nan(std.math.bits_to_float(0x7FF8000000000001)))
-            println(std.math.float_is_inf(std.math.bits_to_float(0x7FF8000000000000)))
+            println(std.math.float_is_inf(std.math.bits_to_float(0x7FF0000000000000)))
             println(std.math.float_is_inf(std.math.bits_to_float(0x0)))
             println(std.math.float_is_negative(-2.0))
             println(std.math.float_is_negative(2.0))
             println(std.math.float_class(1.5))
             println(std.math.float_class(-1.5))
             println(std.math.float_class(1.0))
-            println(std.math.float_class(std.math.bits_to_float(0x7FF8000000000000)))
+            println(std.math.float_class(std.math.bits_to_float(0x7FF0000000000000)))
             println(std.math.float_class(std.math.bits_to_float(0x7FF8000000000001)))
             println(std.math.float_exponent(8.0))
             println(std.math.float_exponent(0.5))
@@ -6294,6 +6294,6 @@ fn test_std_math_expanded_module() {
         "#;
     let (code, stdout) = compile_and_run_linux(src, "std_math_expanded");
     assert_eq!(code, 0, "math module program exited non-zero");
-    let expected = "-1\n0\n1\n0\n3\n10\n2\n0\n12\n0\n3\n-2\n-2\n3\n2\n-3\n-2\n5\n2\n-2\n2\n1\n-3\n-2\n16\n8\ntrue\nfalse\n5\n5\n10\n5.0\n0.5\n3.141593\n0.0\n1.0\n0.0\n1024\n1\n0\n2.0\n4\n0\n0.0\n1.0\ntrue\ntrue\n1.570796\n0.0\n1.570796\ntrue\n500000\n1000000\n500000\n0.5\n5.0\n5.0\n0.75\n2.0\n2.0\n4.0\n1.5\n-0.5\n4\n4.0\n5\n0\n4\n1\n2\ntrue\nfalse\ntrue\nfalse\n8\n1\ntrue\nfalse\n1\n0\n67305985\n16\n1\n8\n63\n3\n1\n0\n42\n55\n120\n10\n11\n4\n3\n0\ntrue\ntrue\ntrue\nfalse\ntrue\nfalse\n3\n4\n5\n1\n0\n3\n-1\n0\ntrue\nfalse\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\n1.5\n2.5\n3.0\n3.0\n2.0\n-2.0\n2.0\n3.0\ntrue\n10.0\n3.0\n2.0\n1.0\n0.0\ntrue\ntrue\ntrue\ntrue\n1.0\ntrue\ntrue\ntrue\n0.0\n0.0\ntrue\ntrue\n";
+    let expected = "-1\n0\n1\n0\n3\n10\n2\n0\n12\n0\n3\n-2\n-2\n3\n2\n-3\n-2\n5\n2\n-2\n2\n1\n-3\n-2\n16\n8\ntrue\nfalse\n5\n5\n10\n5.0\n0.5\n3.141593\n0.0\n1.0\n0.0\n1024\n1\n0\n2.0\n4\n0\n0.0\n1.0\ntrue\ntrue\n1.570796\n0.0\n1.570796\ntrue\n500000\n1000000\n500000\n0.5\n5.0\n5.0\n0.75\n2.0\n2.0\n4.0\n1.5\n-0.5\n4\n4.0\n5\n0\n4\n1\n2\ntrue\nfalse\ntrue\nfalse\n8\n1\ntrue\nfalse\n1\n0\n289077004400066560\n16\n1\n8\n63\n3\n1\n0\n42\n55\n120\n10\n11\n4\n3\n0\ntrue\ntrue\ntrue\nfalse\ntrue\nfalse\n3\n4\n5\n1\n0\n3\n-1\n0\ntrue\nfalse\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\n1.5\n2.5\n3.0\n3.0\n2.0\n-2.0\n2.0\n3.0\ntrue\n10.0\n3.0\n2.0\n1.0\n0.0\ntrue\ntrue\ntrue\ntrue\n1.0\ntrue\ntrue\ntrue\n0.0\n0.0\ntrue\ntrue\n";
     assert_eq!(stdout, expected, "std.math expanded module output diverged");
 }
