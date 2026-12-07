@@ -3333,60 +3333,60 @@ fn __std_io_eprintln_float(f: f64) { eprintln(f) }
 fn __std_io_eprintln_str(s: str) { eprintln(s) }
 
 // ---- byte codecs & buffer transforms ----
-fn __std_io_hex_encode(out: &mut [int], in: &[int]) -> int {
-    let n = len(in)
+fn __std_io_hex_encode(out: &mut [int], src: &[int]) -> int {
+    let n = len(src)
     if 2 * n > len(out) { return 0 }
     let mut i = 0
     while i < n {
-        let b = in[i] & 255
+        let b = src[i] & 255
         out[2 * i] = __std_io_hex_digit_lower(b >> 4)
         out[2 * i + 1] = __std_io_hex_digit_lower(b & 15)
         i = i + 1
     }
     return 2 * n
 }
-fn __std_io_hex_encode_upper(out: &mut [int], in: &[int]) -> int {
-    let n = len(in)
+fn __std_io_hex_encode_upper(out: &mut [int], src: &[int]) -> int {
+    let n = len(src)
     if 2 * n > len(out) { return 0 }
     let mut i = 0
     while i < n {
-        let b = in[i] & 255
+        let b = src[i] & 255
         out[2 * i] = __std_io_hex_digit_upper(b >> 4)
         out[2 * i + 1] = __std_io_hex_digit_upper(b & 15)
         i = i + 1
     }
     return 2 * n
 }
-fn __std_io_hex_decode(out: &mut [int], in: &[int]) -> int {
-    let n = len(in)
+fn __std_io_hex_decode(out: &mut [int], src: &[int]) -> int {
+    let n = len(src)
     let out_n = n / 2
     if out_n > len(out) { return 0 }
     let mut i = 0
     while i < out_n {
-        let hi = __std_io_char_to_digit(in[2 * i])
-        let lo = __std_io_char_to_digit(in[2 * i + 1])
+        let hi = __std_io_char_to_digit(src[2 * i])
+        let lo = __std_io_char_to_digit(src[2 * i + 1])
         if hi < 0 or lo < 0 { return i }
         out[i] = (hi << 4) | lo
         i = i + 1
     }
     return out_n
 }
-fn __std_io_nibble_swap(out: &mut [int], in: &[int]) -> int {
-    let n = len(in)
+fn __std_io_nibble_swap(out: &mut [int], src: &[int]) -> int {
+    let n = len(src)
     if n > len(out) { return 0 }
     let mut i = 0
     while i < n {
-        out[i] = ((in[i] & 15) << 4) | ((in[i] >> 4) & 15)
+        out[i] = ((src[i] & 15) << 4) | ((src[i] >> 4) & 15)
         i = i + 1
     }
     return n
 }
-fn __std_io_reverse_bytes(out: &mut [int], in: &[int]) -> int {
-    let n = len(in)
+fn __std_io_reverse_bytes(out: &mut [int], src: &[int]) -> int {
+    let n = len(src)
     if n > len(out) { return 0 }
     let mut i = 0
     while i < n {
-        out[i] = in[n - 1 - i]
+        out[i] = src[n - 1 - i]
         i = i + 1
     }
     return n
