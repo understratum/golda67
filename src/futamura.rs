@@ -307,7 +307,7 @@ fn propagate_bta_stmts(
                 iter_slot,
                 start,
                 end,
-                body,
+                body, ..
             } => {
                 let bounds_dyn = expr_bt(start, slot_bt) == BindingTime::Dynamic
                     || expr_bt(end, slot_bt) == BindingTime::Dynamic;
@@ -917,6 +917,7 @@ fn peval_block(
                 start,
                 end,
                 body,
+                is_parallel,
             } => {
                 let p_start = peval_expr(start, env, prog_strings);
                 let p_end = peval_expr(end, env, prog_strings);
@@ -964,6 +965,7 @@ fn peval_block(
                     start: p_start,
                     end: p_end,
                     body: d_body,
+                    is_parallel: *is_parallel,
                 });
             }
             SirStmt::While { cond, body } => {
@@ -2105,6 +2107,7 @@ fn rewrite_switch_loops(
                 start,
                 end,
                 body,
+                is_parallel,
             } => {
                 known_const_ints.clear();
                 out.push(SirStmt::ForRange {
@@ -2112,6 +2115,7 @@ fn rewrite_switch_loops(
                     start,
                     end,
                     body: rewrite_switch_loops(body, _used_outside, report),
+                    is_parallel,
                 });
             }
             other => {

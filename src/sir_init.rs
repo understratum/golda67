@@ -231,7 +231,7 @@ impl<'a> Graph<'a> {
                         self.body(body,Some((end,head)))?;self.push(Task::Label(run))?;
                         self.push(Task::Branch(run,end))?;self.push(Task::Expr(cond))?;self.push(Task::Label(head))?;
                     }
-                    SirStmt::ForRange {iter_slot,start,end,body}=>{
+                    SirStmt::ForRange {iter_slot,start,end,body,..}=>{
                         let head=self.label()?;let run=self.label()?;let done=self.label()?;
                         self.push(Task::Label(done))?;self.push(Task::Jump(head))?;
                         self.body(body,Some((done,head)))?;self.push(Task::Label(run))?;

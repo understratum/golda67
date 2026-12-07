@@ -416,6 +416,7 @@ fn inline_in_stmts(
                 start,
                 end,
                 body,
+                is_parallel,
             } => {
                 out.push(SirStmt::ForRange {
                     iter_slot,
@@ -430,6 +431,7 @@ fn inline_in_stmts(
                         func_param_slots,
                         count,
                     ),
+                    is_parallel,
                 });
             }
             SirStmt::While { cond, body } => {
@@ -1503,11 +1505,13 @@ fn inline_sret_in_stmts(
                 start,
                 end,
                 body,
+                is_parallel,
             } => out.push(SirStmt::ForRange {
                 iter_slot,
                 start,
                 end,
                 body: inline_sret_in_stmts(body, caller_name, caller_locals, sret_callees, count),
+                is_parallel,
             }),
             other => out.push(other),
         }

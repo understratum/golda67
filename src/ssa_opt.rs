@@ -733,7 +733,7 @@ fn run_gvn_memssa_block(
                 iter_slot,
                 start,
                 end,
-                body,
+                body, ..
             } => {
                 rewrite_expr_gvn_mem(start, state, report);
                 rewrite_expr_gvn_mem(end, state, report);
@@ -1344,6 +1344,7 @@ fn run_licm_and_runtime_hoist(
                 start,
                 end,
                 body,
+                is_parallel,
             } => {
                 let mut inner = run_licm_and_runtime_hoist(body, locals, report);
                 let mut mutated_scalars = HashSet::new();
@@ -1422,6 +1423,7 @@ fn run_licm_and_runtime_hoist(
                     start,
                     end,
                     body: inner,
+                    is_parallel,
                 });
             }
             SirStmt::If {
@@ -1681,6 +1683,7 @@ fn prune_unread_and_collapse_stmts(
                 start,
                 end,
                 body,
+                is_parallel,
             } => out.push(SirStmt::ForRange {
                 iter_slot,
                 start,
@@ -1692,6 +1695,7 @@ fn prune_unread_and_collapse_stmts(
                     report,
                     changed,
                 ),
+                is_parallel,
             }),
             SirStmt::While { cond, body } => out.push(SirStmt::While {
                 cond,
@@ -1790,12 +1794,14 @@ fn run_dce_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport) -> Vec<SirStm
                 start,
                 end,
                 body,
+                is_parallel,
             } => {
                 out.push(SirStmt::ForRange {
                     iter_slot,
                     start,
                     end,
                     body: run_dce_stmts(body, report),
+                    is_parallel,
                 });
             }
             SirStmt::While { cond, body } => {
@@ -2830,7 +2836,7 @@ fn prep_stmts(stmts: &mut [SirStmt], nonneg_slots: &mut HashSet<usize>) {
                 iter_slot,
                 start,
                 end,
-                body,
+                body, ..
             } => {
                 stamp_nonneg_expr(start, nonneg_slots);
                 stamp_nonneg_expr(end, nonneg_slots);

@@ -1,0 +1,44 @@
+// 18_phase6_fork_parallel_scaling.gld — Phase-6b: deterministic multi-core
+// parallelism on real fork + shared-mmap + wait4 primitives.
+//
+// `par_reduce` is re-plumbed onto the Phase-6a primitives: each worker is a
+// forked process computing a fixed, index-partitioned chunk into a shared
+// anonymous mapping; the parent reaps all workers with wait4 and combines
+// the partials in a fixed order. The result is identical regardless of the
+// worker count or kernel scheduling — Golda's #1 advantage (determinism)
+// is preserved when scaling out.
+//
+// `par_for` is a deterministic parallel loop: the body is pure (no I/O, no
+// outer mutation), so workers run their chunks independently and join via
+// the wait4 barrier.
+
+fn main() -> int {
+    // --- par_reduce: associative folds over a range ---
+
+    // Sum of i*7+3 for i in 0..4096 — deterministic for any worker count.
+    let n = 4096
+    let sum = par_reduce(0..n, 0, +, i => i * 7 + 3)
+
+    // Product 1*2*...*19 = 19! — exercises the real fork path (not folded).
+    let fact = par_reduce(1..20, 1, *, i => i)
+
+    // Bitwise XOR over 0..200.
+    let xor = par_reduce(0..200, 0, ^, i => i)
+
+    // Min/Max with a non-trivial body and a non-zero start.
+    let mn = par_reduce(10..1000, 1000000, min, i => i * 3)
+    let mx = par_reduce(10..1000, -1000000, max, i => i * 3)
+
+    // --- par_for: deterministic parallel map (pure body, no shared state) ---
+    par_for i in 0..2000 {
+        let x = i * i + i
+        let y = x / 3
+    }
+
+    println("sum  = ", sum)
+    println("fact = ", fact)
+    println("xor  = ", xor)
+    println("min  = ", mn)
+    println("max  = ", mx)
+    return 0
+}

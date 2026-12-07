@@ -5418,6 +5418,185 @@ fn test_await_folds_after_poll_ready_after_one() {
     assert_eq!(code, 7, "await must fold to the constant after run() drives a ready_after=2 task");
 }
 
+// ===================== Async on Windows (cross-compile) =====================
+// The cooperative scheduler (`__rt_sched_spawn/poll/value/yield/select/run`)
+// and async channels (`__rt_chan_*`) are platform-independent: pure x86-64
+// memory manipulation over a BSS state block with NO syscalls. The same
+// helper bytes are emitted for Windows x86-64, so `async`/`.await`/`std.sched`
+// and `std.chan` cross-compile to a valid PE32+. Async I/O polling
+// (`__rt_sched_io_poll`) is also ported: on Windows it drives I/O-bound tasks
+// to readiness via the Win32 `WaitForMultipleObjects` API (step 2).
+
+#[test]
+fn test_async_cross_compiles_to_windows() {
+    // A pipeline with multiple `.await`s exercises the cooperative scheduler
+    // helpers (`__rt_sched_spawn`, `__rt_sched_value`). Cross-compiled to
+    // Windows it must produce a valid PE32+ image.
+    let src = r#"
+        async fn add(a: int, b: int) -> int {
+            return a + b
+        }
+        async fn pipeline(n: int) -> int {
+            let x = add(n, 1).await
+            let y = add(x, 2).await
+            let z = add(y, 3).await
+            return z
+        }
+        fn main() -> int {
+            let r = pipeline(10).await
+            return r
+        }
+        "#;
+    let artifact = compile_source_with_cpu(src, TargetOs::WindowsX86_64, CpuFeatures::native())
+        .expect("async pipeline must cross-compile to Windows");
+    assert_eq!(&artifact.bytes[0..2], b"MZ", "async pipeline must produce a PE32+ image");
+}
+
+#[test]
+fn test_sched_and_channels_cross_compile_to_windows() {
+    // `std.sched` (spawn/poll/value/select) and `std.chan` (create/send/
+    // receive/close) all route through the platform-independent cooperative
+    // scheduler + channel helpers. Cross-compiled to Windows they must
+    // produce a valid PE32+ image.
+    let src = r#"
+        fn main() -> int {
+            let a = std.sched.spawn(1, 11)
+            let b = std.sched.spawn(1, 22)
+            let s = std.sched.select2(&a, &b)
+            let v = std.sched.value(&a)
+            std.sched.free(a)
+            std.sched.free(b)
+            let c = std.chan.create()
+            std.chan.send(&c, 99)
+            let got = std.chan.receive(&c)
+            std.chan.close(c)
+            if s != 0 { return 1 }
+            if v != 11 { return 2 }
+            if got != 99 { return 3 }
+            return 0
+        }
+        "#;
+    let artifact = compile_source_with_cpu(src, TargetOs::WindowsX86_64, CpuFeatures::native())
+        .expect("sched+channels must cross-compile to Windows");
+    assert_eq!(&artifact.bytes[0..2], b"MZ", "sched+channels must produce a PE32+ image");
+}
+
+#[test]
+fn test_io_poll_cross_compiles_to_windows_with_waitformultipleobjects() {
+    // Step 2: the async I/O driver (`__rt_sched_io_poll`) is ported to Windows
+    // using the Win32 `WaitForMultipleObjects` API. An `io.io_future` program
+    // must cross-compile to a valid PE32+ image whose import table pulls in
+    // `WaitForMultipleObjects` from KERNEL32 (proving the I/O driver is wired
+    // to the real Win32 API, not the deterministic "nothing ready" stub).
+    let src = r#"
+        fn main() -> int {
+            let fd = std.fs.host_open("NUL", 0)
+            let f = std.io.io_future(fd)
+            let _n = std.sched.io_poll(100)
+            let ready = std.sched.poll(&f)
+            std.sched.free(f)
+            std.fs.host_close(fd)
+            return ready
+        }
+        "#;
+    let artifact = compile_source_with_cpu(src, TargetOs::WindowsX86_64, CpuFeatures::native())
+        .expect("async I/O must cross-compile to Windows");
+    assert_eq!(&artifact.bytes[0..2], b"MZ", "async I/O must produce a PE32+ image");
+    assert!(
+        artifact.bytes.windows(22).any(|w| w == b"WaitForMultipleObjects"),
+        "Windows async I/O driver must import WaitForMultipleObjects from KERNEL32"
+    );
+}
+
+#[test]
+fn test_async_cross_compiles_to_baremetal() {
+    // Async portability step 3: a computation-only async pipeline (`async fn` /
+    // `.await`) must cross-compile to a valid bare-metal x86-64 ELF64. The
+    // cooperative scheduler helpers are pure memory (no syscalls), so they
+    // run natively on bare metal.
+    let src = r#"
+        async fn add(a: int, b: int) -> int {
+            return a + b
+        }
+        async fn pipeline(n: int) -> int {
+            let x = add(n, 1).await
+            let y = add(x, 2).await
+            let z = add(y, 3).await
+            return z
+        }
+        fn main() -> int {
+            let r = pipeline(10).await
+            return r
+        }
+        "#;
+    let artifact = compile_source_with_cpu(src, TargetOs::BareMetalX86_64, CpuFeatures::native())
+        .expect("async pipeline must cross-compile to bare metal");
+    assert_eq!(&artifact.bytes[0..4], b"\x7fELF", "async pipeline must produce an ELF64 image");
+    assert!(
+        !artifact.bytes.windows(2).any(|w| w == b"\x0f\x05"),
+        "bare-metal async pipeline must be syscall-free (pure-memory scheduler)"
+    );
+}
+
+#[test]
+fn test_sched_and_channels_cross_compile_to_baremetal() {
+    // `std.sched` (spawn/poll/value/select) and `std.chan` are platform-
+    // independent pure-memory helpers; they cross-compile to bare metal.
+    let src = r#"
+        fn main() -> int {
+            let a = std.sched.spawn(1, 11)
+            let b = std.sched.spawn(1, 22)
+            let s = std.sched.select2(&a, &b)
+            let v = std.sched.value(&a)
+            std.sched.free(a)
+            std.sched.free(b)
+            let c = std.chan.create()
+            std.chan.send(&c, 99)
+            let got = std.chan.receive(&c)
+            std.chan.close(c)
+            if s != 0 { return 1 }
+            if v != 11 { return 2 }
+            if got != 99 { return 3 }
+            return 0
+        }
+        "#;
+    let artifact = compile_source_with_cpu(src, TargetOs::BareMetalX86_64, CpuFeatures::native())
+        .expect("sched+channels must cross-compile to bare metal");
+    assert_eq!(&artifact.bytes[0..4], b"\x7fELF", "sched+channels must produce an ELF64 image");
+}
+
+#[test]
+fn test_io_poll_cross_compiles_to_baremetal_syscall_free() {
+    // Async I/O driver on bare metal: `__rt_sched_io_poll` must NOT emit the
+    // Linux `ppoll` syscall (there is no kernel). The bare-metal driver is a
+    // non-blocking, syscall-free MMIO poll + IRQ scan. Verify the emitted
+    // image contains the bare-metal io_poll helper signature and zero
+    // `syscall` (0f 05) instructions.
+    let src = r#"
+        fn main() -> int {
+            let fd = 0x1000_0000
+            let f = std.io.io_future(fd)
+            let n = std.sched.io_poll(100)
+            let ready = std.sched.poll(&f)
+            std.sched.free(f)
+            return ready + n
+        }
+        "#;
+    let artifact = compile_source_with_cpu(src, TargetOs::BareMetalX86_64, CpuFeatures::native())
+        .expect("async I/O must cross-compile to bare metal");
+    assert_eq!(&artifact.bytes[0..4], b"\x7fELF", "async I/O must produce an ELF64 image");
+    // Bare-metal io_poll driver starts with `mov r12, r10` (4d 89 d4) and
+    // contains no `syscall` instruction anywhere.
+    assert!(
+        artifact.bytes.windows(3).any(|w| w == b"\x4d\x89\xd4"),
+        "bare-metal io_poll driver must be emitted"
+    );
+    assert!(
+        !artifact.bytes.windows(2).any(|w| w == b"\x0f\x05"),
+        "bare-metal io_poll must not emit a syscall (no kernel on bare metal)"
+    );
+}
+
 #[test]
 fn test_value_folds_to_constant_after_run() {
     // Phase-5: `sched_value(&f)` on a provably-ready task folds to the stored
@@ -5651,4 +5830,205 @@ fn test_phase6_parallel_reduce_stable_across_runs() {
         let (_code, stdout) = compile_and_run_linux(src, &format!("p6_stable{}", run));
         assert_eq!(stdout.trim(), expected, "run {run} must be deterministic");
     }
+}
+
+// ===================== Phase-6b: `par_reduce` on real cores =====================
+// `par_reduce` is re-plumbed onto the Phase-6a fork + shared-mmap + wait4
+// primitives. Each worker is a forked process computing a fixed index-
+// partitioned chunk; the parent reaps all workers and combines the partials
+// in a fixed order. The result is deterministic regardless of worker count
+// or kernel scheduling.
+
+#[test]
+fn test_phase6b_par_reduce_add_deterministic() {
+    // The `par_reduce` Add path must produce the correct sum and be stable
+    // across repeated runs (deterministic by construction).
+    let src = r#"
+        fn main() -> int {
+            let s = par_reduce(0..4096, 0, +, i => i * 7 + 3)
+            println(s)
+            return 0
+        }
+        "#;
+    let expected = "58718208";
+    for run in 0..3 {
+        let (code, stdout) = compile_and_run_linux(src, &format!("p6b_add{}", run));
+        assert_eq!(code, 0, "run {run} must exit cleanly");
+        assert_eq!(stdout.trim(), expected, "run {run} Add must be deterministic");
+    }
+}
+
+#[test]
+fn test_phase6b_par_reduce_mul_fork_path() {
+    // Mul is not comptime-folded for a small range, so this exercises the
+    // real fork path. 1..11 = 1*1*2*...*10 = 10! = 3628800.
+    let src = r#"
+        fn main() -> int {
+            let s = par_reduce(1..11, 1, *, i => i)
+            println(s)
+            return 0
+        }
+        "#;
+    let (code, stdout) = compile_and_run_linux(src, "p6b_mul");
+    assert_eq!(code, 0, "Mul par_reduce must exit cleanly");
+    assert_eq!(stdout.trim(), "3628800", "Mul par_reduce must compute 10!");
+}
+
+#[test]
+fn test_phase6b_par_reduce_nonzero_start() {
+    // The fork path must honour a non-zero range start: the body sees the
+    // absolute index, so 100..1100 sums to 599500 (not 0..1000).
+    let src = r#"
+        fn main() -> int {
+            let s = par_reduce(100..1100, 0, +, i => i)
+            println(s)
+            return 0
+        }
+        "#;
+    let (code, stdout) = compile_and_run_linux(src, "p6b_start");
+    assert_eq!(code, 0);
+    assert_eq!(stdout.trim(), "599500", "par_reduce must honour the start offset");
+}
+
+#[test]
+fn test_phase6b_par_reduce_all_ops() {
+    // Every supported ReduceOp must produce the correct fold over 0..200.
+    let cases: &[(&str, &str, i64)] = &[
+        ("+", "0", 19900),          // sum 0..199
+        ("*", "1", 0),              // contains 0 => product 0
+        ("^", "0", 0),              // xor 0..199
+        ("&", "0", 0),              // and 0..199
+        ("|", "0", 255),            // or 0..199
+        ("min", "1000000", 0),      // min of i is 0
+        ("max", "-1000000", 199),   // max of i is 199
+    ];
+    for (op, init, expected) in cases {
+        let src = format!(
+            "fn main() -> int {{\n    let s = par_reduce(0..200, {init}, {op}, i => i)\n    println(s)\n    return 0\n}}\n"
+        );
+        let (code, stdout) = compile_and_run_linux(&src, &format!("p6b_op_{}", op));
+        assert_eq!(code, 0, "op {op} must exit cleanly");
+        assert_eq!(
+            stdout.trim(),
+            expected.to_string(),
+            "op {op} over 0..200 must fold correctly"
+        );
+    }
+}
+
+#[test]
+fn test_phase6b_par_reduce_min_max_with_body() {
+    // Min/Max with a non-trivial body and a non-zero start.
+    let src = r#"
+        fn main() -> int {
+            let mn = par_reduce(10..1000, 1000000, min, i => i * 3)
+            let mx = par_reduce(10..1000, -1000000, max, i => i * 3)
+            println(mn)
+            println(mx)
+            return 0
+        }
+        "#;
+    let (code, stdout) = compile_and_run_linux(src, "p6b_minmax");
+    assert_eq!(code, 0);
+    let lines: Vec<&str> = stdout.trim().lines().collect();
+    assert_eq!(lines.len(), 2, "expected two lines");
+    assert_eq!(lines[0], "30", "min(i*3) for i in 10..1000 is 30");
+    assert_eq!(lines[1], "2997", "max(i*3) for i in 10..1000 is 2997");
+}
+
+#[test]
+fn test_phase6b_par_reduce_deterministic_across_runs_mul() {
+    // The fork path must be stable across runs: the same Mul reduction over
+    // 1..50 (50! is huge, so use a smaller range that still forks) must agree.
+    let src = r#"
+        fn main() -> int {
+            let s = par_reduce(1..20, 1, *, i => i)
+            println(s)
+            return 0
+        }
+        "#;
+    let expected = "121645100408832000"; // 19! (1..20 => 1*2*...*19)
+    let mut results = Vec::new();
+    for run in 0..3 {
+        let (code, stdout) = compile_and_run_linux(src, &format!("p6b_det{}", run));
+        assert_eq!(code, 0, "run {run} must exit cleanly");
+        assert_eq!(stdout.trim(), expected, "run {run} must be deterministic");
+        results.push(stdout.trim().to_string());
+    }
+    assert_eq!(results[0], results[1], "runs must agree");
+    assert_eq!(results[1], results[2], "runs must agree");
+}
+
+#[test]
+fn test_phase6b_par_for_runs_deterministically() {
+    // `par_for` is a deterministic parallel loop over an index-partitioned
+    // range. The body is pure (no I/O, no outer mutation), so the loop
+    // produces no observable result — the test verifies it runs cleanly and
+    // is stable across repeated runs.
+    let src = r#"
+        fn main() -> int {
+            par_for i in 0..1000 {
+                let x = i * i + i
+                let y = x / 3
+            }
+            return 0
+        }
+        "#;
+    for run in 0..3 {
+        let (code, _) = compile_and_run_linux(src, &format!("p6b_parfor{}", run));
+        assert_eq!(code, 0, "run {run} par_for must exit cleanly");
+    }
+}
+
+#[test]
+fn test_phase6b_par_for_with_control_flow() {
+    // `par_for` body may contain nested pure control flow (if/let).
+    let src = r#"
+        fn main() -> int {
+            par_for i in 0..500 {
+                let x = i * 7
+                if x > 100 {
+                    let y = x - 50
+                    let z = y * 2
+                }
+            }
+            return 0
+        }
+        "#;
+    let (code, _) = compile_and_run_linux(src, "p6b_parfor_if");
+    assert_eq!(code, 0, "par_for with nested if must exit cleanly");
+}
+
+#[test]
+fn test_phase6b_par_for_rejects_outer_mutation() {
+    // The frontend must reject shared mutable state inside `par_for`
+    // (determinism guarantee).
+    expect_compile_err(
+        r#"
+        fn main() -> int {
+            let mut shared = 0
+            par_for i in 0..10 {
+                shared = shared + i
+            }
+            return shared
+        }
+        "#,
+        "E0302",
+    );
+}
+
+#[test]
+fn test_phase6b_par_for_rejects_io() {
+    // I/O inside `par_for` breaks determinism and must be rejected.
+    expect_compile_err(
+        r#"
+        fn main() -> int {
+            par_for i in 0..4 {
+                println(i)
+            }
+            return 0
+        }
+        "#,
+        "E0303",
+    );
 }

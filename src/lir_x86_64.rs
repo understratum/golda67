@@ -13,7 +13,7 @@
 //!    machine code bytes per symbol for `golda disasm` inspection.
 
 use crate::ast::{BinOp, SirCfgTerm, SirExpr, SirStmt};
-use crate::superopt::magic_signed_i64;
+use crate::superopt::magic_unsigned_i64;
 
 /// Collects distinct 64-bit immediates (`!i32::try_from(v).is_ok()`) used inside `stmts`
 /// (in order of frequency / appearance) that benefit from Machine LICM register hoisting!
@@ -116,8 +116,10 @@ fn scan_expr_imm64(e: &SirExpr, counts: &mut Vec<(i64, usize)>) {
                 if let SirExpr::Int(d) = rhs.as_ref() {
                     let ad = d.unsigned_abs();
                     if *d >= 2 && !ad.is_power_of_two() {
-                        let (magic_m, _, _) = magic_signed_i64(*d);
-                        record_imm64(magic_m, counts);
+                        // Hoist the *unsigned* magic multiplier (what the unsigned codegen path uses).
+                        if let Some((magic_m, _)) = magic_unsigned_i64(*d) {
+                            record_imm64(magic_m as i64, counts);
+                        }
                     }
                 }
             }

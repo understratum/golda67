@@ -246,6 +246,7 @@ fn fold_stmts(stmts: Vec<SirStmt>, env: &mut Env, report: &mut SuperoptReport) -
                 start,
                 end,
                 body,
+                is_parallel,
             } => {
                 let folded_start = fold_expr(start, env, report);
                 let folded_end = fold_expr(end, env, report);
@@ -259,6 +260,7 @@ fn fold_stmts(stmts: Vec<SirStmt>, env: &mut Env, report: &mut SuperoptReport) -
                     start: folded_start,
                     end: folded_end,
                     body,
+                    is_parallel,
                 });
             }
             SirStmt::CfgGraph { entry, blocks } => {

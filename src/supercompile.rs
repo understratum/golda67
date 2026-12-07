@@ -579,6 +579,7 @@ impl<'a> DriveEnv<'a> {
                     start,
                     end,
                     body,
+                    is_parallel,
                 } => {
                     let d_start = self.drive_expr(start, locals, &mut out, report);
                     let d_end = self.drive_expr(end, locals, &mut out, report);
@@ -634,6 +635,7 @@ impl<'a> DriveEnv<'a> {
                         start: d_start,
                         end: d_end,
                         body: d_body,
+                        is_parallel,
                     });
                 }
                 SirStmt::While { cond, body } => {
@@ -1866,8 +1868,7 @@ fn deforest_array_pipelines(
                     iter_slot,
                     start,
                     end,
-                    body,
-                } if body.len() == 1 => match &body[0] {
+                    body, ..                } if body.len() == 1 => match &body[0] {
                     SirStmt::IndexAssign {
                         base_slot,
                         idx: SirExpr::Var(idx_var),
@@ -1904,6 +1905,7 @@ fn deforest_array_pipelines(
                     start: c_start,
                     end: c_end,
                     body: c_body,
+                    ..
                 } = st_j
                 {
                     if exprs_identical(&p_start, c_start)
@@ -1943,6 +1945,7 @@ fn deforest_array_pipelines(
                                     iter_slot: p_iter,
                                     start: p_start.clone(),
                                     end: p_end.clone(),
+                                    is_parallel: false,
                                     body: vec![SirStmt::Assign {
                                         slot: *dst,
                                         val: SirExpr::Binary {
@@ -1985,6 +1988,7 @@ fn deforest_array_pipelines(
                             iter_slot: p_iter,
                             start: p_start.clone(),
                             end: p_end.clone(),
+                            is_parallel: false,
                             body: vec![SirStmt::Assign {
                                 slot: acc_slot,
                                 val: SirExpr::Binary {
@@ -2154,7 +2158,7 @@ fn try_match_naive_substr_loop(
         iter_slot: outer_i,
         start: SirExpr::Int(0),
         end: outer_end,
-        body: outer_body,
+        body: outer_body, ..
     } = stmt
     else {
         return None;
@@ -2176,7 +2180,7 @@ fn try_match_naive_substr_loop(
         iter_slot: inner_j,
         start: SirExpr::Int(0),
         end: SirExpr::Int(pat_len_i64),
-        body: inner_body,
+        body: inner_body, ..
     } = &outer_body[1]
     else {
         return None;
@@ -2420,6 +2424,7 @@ fn try_match_naive_substr_loop(
             start: SirExpr::Int(0),
             end: SirExpr::Var(n_slot),
             body: kmp_body,
+            is_parallel: false,
         },
     ])
 }
@@ -3097,7 +3102,7 @@ fn stmts_mention_slot(stmts: &[SirStmt], target: usize) -> bool {
             iter_slot,
             start,
             end,
-            body,
+            body, ..
         } => {
             *iter_slot == target
                 || expr_mentions_slot(start, target)
@@ -3463,11 +3468,13 @@ fn remap_stmts(stmts: &[SirStmt], map: &HashMap<usize, usize>) -> Vec<SirStmt> {
                 start,
                 end,
                 body,
+                is_parallel,
             } => SirStmt::ForRange {
                 iter_slot: m(iter_slot),
                 start: remap_expr(start, map),
                 end: remap_expr(end, map),
                 body: remap_stmts(body, map),
+                is_parallel: *is_parallel,
             },
             SirStmt::Switch {
                 scrut,

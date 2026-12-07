@@ -1,0 +1,11 @@
+# AFTER optimization (-O2) — unsigned magic division/modulo for non-negative dividends
+# harness: /tmp/bench/bench2.sh (N=5, date +%s%N + awk timing, target/release/golda)
+# bench   min_ms  avg_ms  exit
+arith         6     6.40    128
+reduce        2     2.60    192
+fib           1     1.00    231
+branch       16    16.40     87
+branch_for   12    12.60     87
+call          5     5.00    128
+muldiv        5     5.20    107
+bitop         6     6.00     48

@@ -405,7 +405,7 @@ pub fn verify_program_with_limits(p:&CompiledProgram,limits:VerificationLimits)-
                             if body.len()>remaining { return Err(error(f,"verification body-count limit exceeded")); }
                             push_stmts(&mut tasks,body,loops+1,depth+1);push_expr(&mut tasks,cond,Some(Scalar::Bool),depth+1);
                         }
-                        SirStmt::ForRange { iter_slot,start,end,body }=> {
+                        SirStmt::ForRange { iter_slot,start,end,body,.. }=> {
                             slot(*iter_slot)?;
                             if !f.locals[*iter_slot].ty.is_int(){return Err(error(f,"range iterator requires integer storage, not a nominal tag"));}
                             if body.len()>remaining { return Err(error(f,"verification body-count limit exceeded")); }

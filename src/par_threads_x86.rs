@@ -34,8 +34,85 @@ pub(crate) fn helper(name: &str) -> Vec<u8> {
         "__rt_sched_wait" => WAIT.to_vec(),
         "__rt_sched_load" => LOAD.to_vec(),
         "__rt_sched_store" => STORE.to_vec(),
+        "__rt_sched_workers" => sched_workers(),
         other => panic!("unknown par-thread helper {other}"),
     }
+}
+
+/// `__rt_sched_workers`: () -> rax = number of CPUs the calling process may
+/// run on (the bit-count of the `sched_getaffinity(0, ...)` mask), >= 1.
+///
+/// `sched_getaffinity` (syscall 204) respects cgroup CPU affinity, so this is
+/// the true "real usable core" count. Built with a tiny label resolver so the
+/// rel8 jump offsets are always correct. The bit-count is a portable
+/// `n &= n-1` loop (no `popcnt` dependency), so the helper runs on any
+/// x86-64 kernel without a CPU-feature guard.
+fn sched_workers() -> Vec<u8> {
+    use std::collections::HashMap;
+    let mut b: Vec<u8> = Vec::new();
+    let mut labels: HashMap<&'static str, usize> = HashMap::new();
+    let mut fwd: Vec<(usize, &'static str)> = Vec::new();
+    macro_rules! emit {
+        ($($x:expr),* $(,)?) => { b.extend_from_slice(&[$($x),*]); };
+    }
+    macro_rules! lab {
+        ($n:expr) => { labels.insert($n, b.len()); };
+    }
+    macro_rules! jcc {
+        ($op:expr, $n:expr) => { let p = b.len(); b.extend_from_slice(&[$op, 0u8]); fwd.push((p, $n)); };
+    }
+    macro_rules! jmp {
+        ($op:expr, $n:expr) => { let p = b.len(); b.extend_from_slice(&[$op, 0u8]); fwd.push((p, $n)); };
+    }
+
+    emit![0x48, 0x81, 0xEC, 0x90, 0, 0, 0];  // sub rsp, 144 (128-byte mask + pad; imm32 — 144 > 127 so imm8 would sign-extend to -112)
+    emit![0x48, 0x31, 0xFF];                  // xor rdi, rdi        (pid = 0 = self)
+    emit![0x48, 0xC7, 0xC6, 0x80, 0, 0, 0];   // mov rsi, 128        (cpusetsize)
+    emit![0x48, 0x89, 0xE2];                  // mov rdx, rsp        (mask buffer)
+    emit![0xB8, 0xCC, 0, 0, 0];               // mov eax, 204        (sys_sched_getaffinity)
+    emit![0x0F, 0x05];                        // syscall
+    emit![0x48, 0x85, 0xC0];                  // test rax, rax
+    jcc![0x78, "fallback"];                   // js fallback (errno)
+    // rax = bytes written (<= cpusetsize = 128), no clamp needed.
+    emit![0x4D, 0x31, 0xC9];                  // xor r9, r9          (total = 0)
+    emit![0x48, 0x31, 0xF6];                  // xor rsi, rsi        (byte index = 0)
+    lab!("count_loop");
+    emit![0x48, 0x39, 0xF0];                  // cmp rax, rsi
+    jcc![0x7D, "done"];                       // jge done
+    emit![0x48, 0x0F, 0xB6, 0x14, 0x34];     // movzx rdx, byte [rsp+rsi]
+    emit![0x4D, 0x31, 0xC0];                  // xor r8, r8          (per-byte count = 0)
+    lab!("byte_loop");
+    emit![0x48, 0x85, 0xD2];                  // test rdx, rdx
+    jcc![0x74, "next_byte"];                  // jz next_byte
+    emit![0x49, 0x89, 0xD0];                  // mov r8, rdx         (n)
+    emit![0x49, 0x83, 0xE8, 0x01];            // sub r8, 1           (n-1)
+    emit![0x4C, 0x23, 0xC2];                  // and rdx, r8         (n &= n-1)
+    emit![0x48, 0xFF, 0xC1];                  // inc rcx             (count++)
+    jmp![0xEB, "byte_loop"];
+    lab!("next_byte");
+    emit![0x49, 0x01, 0xC9];                  // add r9, rcx         (total += per-byte)
+    emit![0x48, 0xFF, 0xC6];                  // inc rsi             (next byte)
+    jmp![0xEB, "count_loop"];
+    lab!("done");
+    emit![0x4D, 0x85, 0xC9];                  // test r9, r9
+    jcc![0x75, "ret"];                        // jnz ret
+    emit![0x49, 0xC7, 0xC1, 0x01, 0, 0, 0];   // mov r9, 1           (>= 1)
+    jmp![0xEB, "ret"];
+    lab!("ret");
+    emit![0x48, 0x81, 0xC4, 0x90, 0, 0, 0];  // add rsp, 144 (imm32, matching the sub above)
+    emit![0x4C, 0x89, 0xC8];                  // mov rax, r9
+    emit![0xC3];                              // ret
+    lab!("fallback");
+    emit![0xB8, 0x01, 0, 0, 0];               // mov eax, 1
+    jmp![0xEB, "ret"];
+
+    for (pos, label) in fwd {
+        let target = *labels.get(label).expect("sched_workers: missing label");
+        let end = pos + 2;
+        let off = target as i32 - end as i32;
+        b[pos + 1] = off as u8;
+    }
+    b
 }
 
 // ---- __rt_sched_mmap: rdi = len (bytes) -> rax = ptr | -1 (MAP_FAILED) -----

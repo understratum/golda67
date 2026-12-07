@@ -33,6 +33,7 @@ fn vectorize_stmts(
                 start,
                 end,
                 body,
+                is_parallel,
             } => {
                 let body = vectorize_stmts(body, locals, cpu, report);
                 let fused_single = fuse_loop_let_into_single_stmt(&body, iter_slot);
@@ -101,6 +102,7 @@ fn vectorize_stmts(
                     start,
                     end,
                     body,
+                    is_parallel,
                 });
             }
             SirStmt::If {

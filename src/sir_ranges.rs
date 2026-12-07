@@ -80,7 +80,7 @@ impl<'a> Builder<'a>{
                 let a=self.node(Op::Assume(cond,true),vec![run])?;let b=self.node(Op::Assume(cond,false),vec![next])?;
                 self.nodes[head].next=vec![a,b];head
             }
-            SirStmt::ForRange {iter_slot,start,end,body}=>{
+            SirStmt::ForRange {iter_slot,start,end,body,..}=>{
                 let bound=self.slots;self.slots+=1;
                 let head=self.node(Op::Nop,vec![])?;let mut writes=written_slots(body,&mut self.fuel)?;writes.push(*iter_slot);writes.sort_unstable();writes.dedup();self.set_widen(head,writes)?;let step=self.node(Op::Step(*iter_slot),vec![head])?;
                 let run=self.body(body,step,Some((next,step)),depth+1)?;
@@ -293,7 +293,7 @@ fn scalar_fragment<'a>(p:&'a CompiledProgram)->HashSet<&'a str>{
                 SirStmt::Let {init,..}|SirStmt::Assign {val:init,..}|SirStmt::Expr(init)|SirStmt::Return(Some(init))=>expressions.push(init),
                 SirStmt::If {cond,then_body,else_body}=>{expressions.push(cond);statements.extend(then_body);statements.extend(else_body);},
                 SirStmt::While {cond,body}=>{expressions.push(cond);statements.extend(body);},
-                SirStmt::ForRange {iter_slot,start,end,body}=>{
+                SirStmt::ForRange {iter_slot,start,end,body,..}=>{
                     if !matches!(f.locals[*iter_slot].ty,Type::Int(_)|Type::BitInt {..}) {covered.remove(f.name.as_str());}
                     expressions.extend([start,end]);statements.extend(body);
                 },

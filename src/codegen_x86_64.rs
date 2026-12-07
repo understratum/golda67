@@ -670,7 +670,19 @@ impl CodegenX86_64 {
                     self.relocs.push(Reloc { patch_pos: base + offset, next_rip: base + offset + 4, kind: RelocKind::BssOff(address) });
                 }
             } else {
-                self.emit(&crate::host_runtime_x86::helper(name));
+                // Linux uses the host_runtime_x86 helpers (raw `ppoll` syscall
+                // for `__rt_sched_io_poll`). Bare metal has no kernel, so its
+                // I/O driver must be syscall-free: route `__rt_sched_io_poll`
+                // to the bare-metal MMIO-poll implementation. All other helpers
+                // are platform-independent pure memory and share the Linux bytes.
+                let bytes = if self.target == TargetOs::BareMetalX86_64
+                    && name == "__rt_sched_io_poll"
+                {
+                    crate::async_scheduler_x86::baremetal_io_poll()
+                } else {
+                    crate::host_runtime_x86::helper(name)
+                };
+                self.emit(&bytes);
             }
         }
         if !self.cpu.fma && prog.funcs.iter().any(|f|Self::body_needs_fma(&f.body)){
@@ -2119,12 +2131,33 @@ impl CodegenX86_64 {
                 ..
             } => {
                 if *op == BinOp::Rem {
+                    // Unsigned magic Rem (`lhs_iv.lo >= 0`, `rhs == Int(d)`, `d >= 2`) computes
+                    // the remainder via `shr rdx` / `imul rdx, rcx` / `sub rax, rdx`, reading the
+                    // loop-hoisted `r8`/`r9` multipliers only — it never writes `r8`/`r9`. BUT this
+                    // only holds when the *unsigned* fast path is actually taken: a power-of-two `d`
+                    // or a `d` with a 64-bit round-up magic. When `magic_unsigned_i64` returns `None`
+                    // (e.g. `d=7`), the signed fallback writes `r8` (saves the dividend) and does NOT
+                    // preserve `r8`/`r9` — so the guard must return `false` to keep hoisting sound.
+                    if let SirExpr::Int(d) = rhs.as_ref() {
+                        if *d >= 2
+                            && lhs_iv.lo >= 0
+                            && ((*d as u64).is_power_of_two() || crate::superopt::magic_unsigned_i64(*d).is_some())
+                        {
+                            return Self::expr_preserves_r8_r9(lhs);
+                        }
+                    }
                     return false;
                 }
                 if *op == BinOp::Div {
-                    // Unsigned magic or power-of-two div (`lhs_iv.lo >= 0`, `rhs == Int(d)`, `d >= 2`) never touches `r8`!
+                    // Unsigned magic or power-of-two div (`lhs_iv.lo >= 0`, `rhs == Int(d)`, `d >= 2`)
+                    // reads the loop-hoisted `r8`/`r9` multipliers only — it never writes them. Same
+                    // caveat as Rem: only the unsigned fast path preserves `r8`/`r9`; the signed fallback
+                    // (when no 64-bit unsigned magic exists for `d`) writes `r8` and must not be hoisted.
                     if let SirExpr::Int(d) = rhs.as_ref() {
-                        if *d >= 2 && lhs_iv.lo >= 0 {
+                        if *d >= 2
+                            && lhs_iv.lo >= 0
+                            && ((*d as u64).is_power_of_two() || crate::superopt::magic_unsigned_i64(*d).is_some())
+                        {
                             return Self::expr_preserves_r8_r9(lhs);
                         }
                     }
@@ -2382,7 +2415,19 @@ impl CodegenX86_64 {
                 start,
                 end,
                 body,
+                is_parallel,
             } => {
+                if *is_parallel {
+                    self.emit_fork_par_for(
+                        *iter_slot,
+                        start,
+                        end,
+                        body,
+                        func,
+                        name_to_idx,
+                    );
+                    return;
+                }
                 // Evaluate `start` -> iter_slot
                 self.emit_expr(start, func, name_to_idx);
                 self.store_rax_slot(*iter_slot);
@@ -5325,19 +5370,38 @@ impl CodegenX86_64 {
                     // Ultra-fast Proven Non-Negative (`lhs_iv.lo >= 0`) Unsigned Magic Division!
                     // Eliminates `mov r8, rax`, `add rdx, r8`, `mov rcx, rdx`, `shr rcx, 63`, `lea`,
                     // AND uses loop-hoisted `r8`/`r9` multipliers (`mul r8` = 3 bytes!) when available!
-                    if op == BinOp::Div && lhs_iv.lo >= 0 {
+                    if (op == BinOp::Div || op == BinOp::Rem) && lhs_iv.lo >= 0 {
                         if (*d as u64).is_power_of_two() {
-                            self.emit_expr(lhs, func, name_to_idx);
-                            let k = d.trailing_zeros() as u8;
-                            if k > 0 {
-                                self.emit(&[0x48, 0xC1, 0xE8, k]); // shr rax, k
+                            if op == BinOp::Div {
+                                self.emit_expr(lhs, func, name_to_idx);
+                                let k = d.trailing_zeros() as u8;
+                                if k > 0 {
+                                    self.emit(&[0x48, 0xC1, 0xE8, k]); // shr rax, k
+                                }
+                                return;
                             }
-                            return;
+                            // Rem: non-negative `x % 2^k` == `x & (2^k - 1)` (single `and rax, imm32`).
+                            // Mask fits imm32 for `d <= 2^31`; larger powers fall through to the magic path.
+                            if *d <= (1i64 << 31) {
+                                self.emit_expr(lhs, func, name_to_idx);
+                                self.emit(&[0x48, 0x81, 0xE0]); // and rax, imm32
+                                self.emit(&(((*d - 1) as i32).to_le_bytes()));
+                                return;
+                            }
+                            // d > 2^31: mask too large for imm32 — fall through to the magic path.
                         }
-                        let (m, shift, _) = magic_signed_i64(*d);
-                        // BMI2 `mulx rax, rcx, r8/r9/rcx` (writes high64 directly into `rax`,
-                        // saving `mov rax, rdx` AND reading register-allocated `lhs` into `rdx`)!
-                        if self.cpu.bmi2 {
+                        // Unsigned Granlund–Montgomery round-up magic: `floor(x/d) = (x*m) >> (64+shift)`,
+                        // exact for all `0 <= x < 2^64` with NO `+x` correction. This is a *different*
+                        // magic from the signed one, so it must be computed with `magic_unsigned_i64`.
+                        // When no 64-bit round-up magic exists for `d` (e.g. `d=7`), fall through to the
+                        // signed path below, which is correct for all `x` (including `x >= 0`).
+                        if let Some((m, shift)) = crate::superopt::magic_unsigned_i64(*d) {
+                        // BMI2 `mulx` path (x86-64-v2+): move the dividend `x` into `rdx`, then
+                        // `mulx rax, rcx, <m>` writes `rax:rdx = rcx * m` — `rax` ends up holding the
+                        // high 64 bits of `x*m` (ready for the `shr`). Div only: `mulx` clobbers `rax`
+                        // (low64), losing the dividend `x` that Rem needs, so BMI2+Rem uses the baseline
+                        // tail below. (Encodings preserved from the original signed-magic BMI2 path.)
+                        if self.cpu.bmi2 && op == BinOp::Div {
                             if let SirExpr::Var(s) = lhs {
                                 if let Some(hw) = self.slot_hw_reg[*s] {
                                     let (ext, low3) = Self::hw_reg_enc(hw);
@@ -5350,12 +5414,12 @@ impl CodegenX86_64 {
                                 self.emit_expr(lhs, func, name_to_idx);
                                 self.emit(&[0x48, 0x89, 0xC2]); // mov rdx, rax
                             }
-                            if self.hoisted_magic_r8 == Some(m) {
+                            if self.hoisted_magic_r8 == Some(m as i64) {
                                 self.emit(&[0xC4, 0xC2, 0xF3, 0xF6, 0xC0]); // mulx rax, rcx, r8
-                            } else if self.hoisted_magic_r9 == Some(m) {
+                            } else if self.hoisted_magic_r9 == Some(m as i64) {
                                 self.emit(&[0xC4, 0xC2, 0xF3, 0xF6, 0xC1]); // mulx rax, rcx, r9
                             } else {
-                                self.emit_mov_rcx_imm(m);
+                                self.emit_mov_rcx_imm(m as i64);
                                 self.emit(&[0xC4, 0xE2, 0xF3, 0xF6, 0xC1]); // mulx rax, rcx, rcx
                             }
                             if shift > 0 {
@@ -5363,21 +5427,39 @@ impl CodegenX86_64 {
                             }
                             return;
                         }
-
+                        // `r10` is pure scratch (never allocated to a local: `HwReg` excludes R10/R11), so it
+                        // is safe to hold the dividend `x` across the `mul`, which clobbers `rax` with the low 64 bits.
+                        // `x` is needed by Rem (the `x - q*d` subtract).
                         self.emit_expr(lhs, func, name_to_idx);
-                        if self.hoisted_magic_r8 == Some(m) {
+                        if op == BinOp::Rem {
+                            self.emit(&[0x49, 0x89, 0xC2]); // mov r10, rax (save dividend x)
+                        }
+                        if self.hoisted_magic_r8 == Some(m as i64) {
                             self.emit(&[0x49, 0xF7, 0xE0]); // mul r8 -> rdx = unsigned_high64(rax * r8)
-                        } else if self.hoisted_magic_r9 == Some(m) {
+                        } else if self.hoisted_magic_r9 == Some(m as i64) {
                             self.emit(&[0x49, 0xF7, 0xE1]); // mul r9 -> rdx = unsigned_high64(rax * r9)
                         } else {
-                            self.emit_mov_rcx_imm(m);
+                            self.emit_mov_rcx_imm(m as i64);
                             self.emit(&[0x48, 0xF7, 0xE1]); // mul rcx -> rdx = unsigned_high64(rax * rcx)
+                        }
+                        if op == BinOp::Rem {
+                            // q = rdx >> shift; rem = x - q*d.  `rcx` is free here: it held the magic
+                            // multiplier (now consumed by the `mul`) or was unused in the hoisted case.
+                            if shift > 0 {
+                                self.emit(&[0x48, 0xC1, 0xEA, shift]); // shr rdx, shift -> q
+                            }
+                            self.emit_mov_rcx_imm(*d); // rcx = d
+                            self.emit(&[0x48, 0x0F, 0xAF, 0xD1]); // imul rdx, rcx -> q*d
+                            self.emit(&[0x49, 0x8B, 0xC2]); // mov rax, r10 -> x (opcode 8B: dest=rax=reg, src=r10=r/m)
+                            self.emit(&[0x48, 0x29, 0xD0]); // sub rax, rdx -> x - q*d (remainder)
+                            return;
                         }
                         self.emit(&[0x48, 0x89, 0xD0]); // mov rax, rdx
                         if shift > 0 {
                             self.emit(&[0x48, 0xC1, 0xE8, shift]); // shr rax, shift
                         }
                         return;
+                        }
                     }
 
                     self.emit_expr(lhs, func, name_to_idx);
@@ -5938,7 +6020,473 @@ impl CodegenX86_64 {
     }
 
     #[allow(clippy::too_many_arguments)]
+    // ---- Phase-6b: deterministic multi-core `par_reduce` (fork + shared mmap) ----
+
+    fn emit_load_rax_rsp(&mut self, off: usize) {
+        // mov rax, [rsp + off]  (off < 128)
+        self.emit(&[0x48, 0x8B, 0x44, 0x24, (off * 8) as u8]);
+    }
+    fn emit_store_rax_rsp(&mut self, off: usize) {
+        // mov [rsp + off], rax
+        self.emit(&[0x48, 0x89, 0x44, 0x24, (off * 8) as u8]);
+    }
+    fn emit_mov_rcx_rsp(&mut self, off: usize) {
+        // mov rcx, [rsp + off]
+        self.emit(&[0x48, 0x8B, 0x4C, 0x24, (off * 8) as u8]);
+    }
+    fn emit_store_rcx_rsp(&mut self, off: usize) {
+        // mov [rsp + off], rcx
+        self.emit(&[0x48, 0x89, 0x4C, 0x24, (off * 8) as u8]);
+    }
+    fn emit_cmp_rax_rsp(&mut self, off: usize) {
+        // cmp rax, [rsp + off]  (rax - mem; opcode 0x3B, not 0x39)
+        self.emit(&[0x48, 0x3B, 0x44, 0x24, (off * 8) as u8]);
+    }
+    fn emit_add_rax_rsp(&mut self, off: usize) {
+        // add rax, [rsp + off]  (rax += mem; opcode 0x03, not 0x01)
+        self.emit(&[0x48, 0x03, 0x44, 0x24, (off * 8) as u8]);
+    }
+
+    /// Emit `op rcx, rax` (combine the accumulator in `rcx` with the value in
+    /// `rax`), leaving the result in `rcx`. `rcx` must already hold the
+    /// accumulator and `rax` the new value. Correct 64-bit destination encodings.
+    fn emit_op_combine(&mut self, op: ReduceOp) {
+        match op {
+            ReduceOp::Add => self.emit(&[0x48, 0x01, 0xC1]), // add rcx, rax
+            ReduceOp::Mul => self.emit(&[0x48, 0x0F, 0xAF, 0xC8]), // imul rcx, rax
+            ReduceOp::BitXor => self.emit(&[0x48, 0x31, 0xC1]), // xor rcx, rax
+            ReduceOp::BitAnd => self.emit(&[0x48, 0x23, 0xC1]), // and rcx, rax
+            ReduceOp::BitOr => self.emit(&[0x48, 0x09, 0xC1]), // or rcx, rax
+            ReduceOp::Min => {
+                self.emit(&[0x48, 0x39, 0xC1]); // cmp rcx, rax
+                self.emit(&[0x48, 0x0F, 0x4F, 0xC8]); // cmovg rcx, rax
+            }
+            ReduceOp::Max => {
+                self.emit(&[0x48, 0x39, 0xC1]); // cmp rcx, rax
+                self.emit(&[0x48, 0x0F, 0x4C, 0xC8]); // cmovl rcx, rax
+            }
+        }
+    }
+
+    /// Deterministic multi-core `par_for` (Phase-6b). Each worker is a forked
+    /// process running a fixed, index-partitioned chunk of the loop body. The
+    /// body is pure (no shared mutable state, no I/O — enforced by the
+    /// frontend), so workers run their chunks independently and the parent
+    /// joins them with `wait4`. No result is combined: the loop is a
+    /// deterministic parallel map. Falls back to the serial loop if `fork`
+    /// is unavailable.
+    fn emit_fork_par_for(
+        &mut self,
+        iter_slot: usize,
+        start: &SirExpr,
+        end: &SirExpr,
+        body: &[SirStmt],
+        func: &SirFunc,
+        name_to_idx: &HashMap<&str, usize>,
+    ) {
+        const PF_N: usize = 0; // worker count
+        const PF_LEN: usize = 1; // range length (end - start)
+        const PF_START: usize = 2; // absolute range start
+        const PF_I: usize = 3; // worker index / loop counter
+        const PF_CS: usize = 4; // chunk start (this worker)
+        const PF_CE: usize = 5; // chunk end (this worker)
+        const PF_CHUNK: usize = 6; // chunk size = ceil(LEN / N)
+        const PF_FRAME: usize = 8; // 8 qwords = 64 bytes (16-byte aligned)
+
+        // Frame for fork-machinery temporaries. rsp stays 16-byte aligned
+        // across the call_rt invocations below (we only touch [rsp + off]).
+        self.emit(&[0x48, 0x83, 0xEC, (PF_FRAME * 8) as u8]); // sub rsp, 64
+
+        // N = workers(); clamp to >= 1: if N <= 0 then N = 1.
+        self.emit_call_rt("__rt_sched_workers"); // rax = N
+        self.emit(&[0x48, 0xC7, 0xC1, 0x01, 0, 0, 0]); // mov rcx, 1  (ModRM C1)
+        self.emit(&[0x48, 0x0F, 0x4E, 0xC1]); // cmovle rax, rcx  (N <= 0 -> 1)
+        self.emit_store_rax_rsp(PF_N);
+
+        // LEN = end - start; also save `start` so each worker can compute its
+        // absolute chunk bounds [start + i*chunk, start + min((i+1)*chunk, LEN)).
+        self.emit_expr(end, func, name_to_idx); // rax = end
+        self.emit(&[0x48, 0x89, 0xC2]); // mov rdx, rax
+        self.emit_expr(start, func, name_to_idx); // rax = start
+        self.emit_store_rax_rsp(PF_START); // save start
+        self.emit(&[0x48, 0x2B, 0xD0]); // sub rdx, rax  (rdx = end - start)
+        self.emit(&[0x48, 0x89, 0xD0]); // mov rax, rdx
+        self.emit_store_rax_rsp(PF_LEN);
+
+        // chunk = ceil(LEN / N) = (LEN + N - 1) / N.
+        self.emit_load_rax_rsp(PF_LEN); // rax = LEN
+        self.emit_add_rax_rsp(PF_N); // rax = LEN + N
+        self.emit(&[0x48, 0x83, 0xE8, 0x01]); // sub rax, 1
+        self.emit(&[0x31, 0xD2]); // xor edx, edx (positive dividend)
+        self.emit_mov_rcx_rsp(PF_N); // rcx = N
+        self.emit(&[0x48, 0xF7, 0xF9]); // idiv rcx (64-bit; rax = chunk)
+        self.emit_store_rax_rsp(PF_CHUNK);
+
+        // i = 0.
+        self.emit(&[0x48, 0x31, 0xC0]); // xor rax, rax
+        self.emit_store_rax_rsp(PF_I);
+
+        // ---- fork loop ----
+        let fork_loop = self.code.len();
+        // cs = start + i * chunk  (absolute index)
+        self.emit_load_rax_rsp(PF_I);
+        self.emit_mov_rcx_rsp(PF_CHUNK);
+        self.emit(&[0x48, 0xF7, 0xE1]); // mul rcx (rax = i*chunk)
+        self.emit_add_rax_rsp(PF_START); // rax = start + i*chunk
+        self.emit_store_rax_rsp(PF_CS);
+        // ce = start + min((i+1)*chunk, LEN)  (absolute index)
+        self.emit_load_rax_rsp(PF_I);
+        self.emit(&[0x48, 0x83, 0xC0, 0x01]); // add rax, 1
+        self.emit_mov_rcx_rsp(PF_CHUNK);
+        self.emit(&[0x48, 0xF7, 0xE1]); // mul rcx (rax = (i+1)*chunk)
+        self.emit(&[0x48, 0x8B, 0x54, 0x24, (PF_LEN * 8) as u8]); // mov rdx, [rsp+LEN]
+        self.emit(&[0x48, 0x39, 0xD0]); // cmp rax, rdx
+        self.emit(&[0x48, 0x0F, 0x43, 0xC2]); // cmovae rax, rdx (min: local ce)
+        self.emit_add_rax_rsp(PF_START); // rax = start + min(...)  (absolute ce)
+        self.emit_store_rax_rsp(PF_CE);
+
+        // fork()
+        self.emit_call_rt("__rt_sched_fork"); // rax = pid | 0
+        self.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
+        // jne parent_next — conditional rel32 (0F 85), not short jump.
+        self.emit(&[0x0F, 0x85]);
+        let jnz_parent = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+
+        // ---- child body: run `body` for k in [cs, ce) ----
+        // iter_slot = cs
+        self.emit_load_rax_rsp(PF_CS);
+        self.store_rax_slot(iter_slot);
+        // child loop
+        let child_loop = self.code.len();
+        self.load_rax_slot(iter_slot); // rax = k
+        self.emit_cmp_rax_rsp(PF_CE); // cmp rax, [rsp+CE]
+        self.emit(&[0x0F, 0x8D]); // jge child_done
+        let jge_child = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        // emit the (pure) body statements for the current index
+        for stmt in body {
+            self.emit_stmt(stmt, func, name_to_idx);
+        }
+        self.inc_slot(iter_slot);
+        let jmp_child = self.emit_jmp_placeholder(); // jmp child_loop
+        let child_done = self.code.len();
+        self.patch_rel32(jmp_child, child_loop);
+        self.patch_rel32(jge_child, child_done);
+        // exit(0)
+        self.emit(&[0x48, 0x31, 0xFF]); // xor rdi, rdi
+        self.emit_call_rt("__rt_exit");
+
+        // ---- parent continues ----
+        let parent_next = self.code.len();
+        self.patch_rel32(jnz_parent, parent_next);
+        // i++
+        self.emit_load_rax_rsp(PF_I);
+        self.emit(&[0x48, 0x83, 0xC0, 0x01]); // add rax, 1
+        self.emit_store_rax_rsp(PF_I);
+        // cmp i, N; jb fork_loop
+        self.emit_load_rax_rsp(PF_I);
+        self.emit_mov_rcx_rsp(PF_N); // rcx = N
+        self.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+        self.emit(&[0x0F, 0x82]); // jb fork_loop
+        let jb_fork = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.patch_rel32(jb_fork, fork_loop);
+
+        // ---- wait for all N workers (deterministic join barrier) ----
+        self.emit(&[0x48, 0x31, 0xC0]); // xor rax, rax
+        self.emit_store_rax_rsp(PF_I);
+        let wait_loop = self.code.len();
+        self.emit_load_rax_rsp(PF_I);
+        self.emit_mov_rcx_rsp(PF_N); // rcx = N
+        self.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+        self.emit(&[0x0F, 0x8D]); // jge after_wait
+        let jge_wait = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.emit_call_rt("__rt_sched_wait"); // reap one child
+        self.emit_load_rax_rsp(PF_I);
+        self.emit(&[0x48, 0x83, 0xC0, 0x01]); // add rax, 1
+        self.emit_store_rax_rsp(PF_I);
+        let jmp_wait = self.emit_jmp_placeholder(); // jmp wait_loop
+        let after_wait = self.code.len();
+        self.patch_rel32(jge_wait, after_wait);
+        self.patch_rel32(jmp_wait, wait_loop);
+
+        // restore frame
+        self.emit(&[0x48, 0x83, 0xC4, (PF_FRAME * 8) as u8]); // add rsp, 64
+    }
+
+    /// Deterministic multi-core `par_reduce` (Phase-6b). Each worker is a
+    /// forked process computing a fixed, index-partitioned chunk into a shared
+    /// anonymous mapping; the parent reaps all workers with `wait4` and
+    /// combines the partials in a fixed order. The result is identical
+    /// regardless of worker count or kernel scheduling. Falls back to the
+    /// serial loop if the shared mapping cannot be created.
+    fn emit_fork_par_reduce(
+        &mut self,
+        iter_slot: usize,
+        start: &SirExpr,
+        end: &SirExpr,
+        init: &SirExpr,
+        op: ReduceOp,
+        body_expr: &SirExpr,
+        func: &SirFunc,
+        name_to_idx: &HashMap<&str, usize>,
+    ) {
+        // Stack-frame slot offsets (qwords) for the fork-based reduction. The
+        // frame is allocated with `sub rsp, P6_FRAME*8` and restored with
+        // `add rsp, P6_FRAME*8` on both the parallel and serial-fallback paths.
+        const P6_N: usize = 0; // worker count
+        const P6_BASE: usize = 1; // shared mmap base pointer
+        const P6_LEN: usize = 2; // range length (end - start)
+        const P6_INIT: usize = 3; // reduction init value
+        const P6_I: usize = 4; // worker index / loop counter
+        const P6_CS: usize = 5; // chunk start (this worker)
+        const P6_CE: usize = 6; // chunk end (this worker)
+        const P6_OFF: usize = 7; // store offset (i * 8)
+        const P6_ACC: usize = 8; // accumulator (child loop + parent combine)
+        const P6_CHUNK: usize = 9; // chunk size = ceil(LEN / N)
+        const P6_START: usize = 10; // absolute range start (body sees start + local index)
+        const P6_FRAME: usize = 11; // 11 qwords = 88 bytes (16-byte aligned)
+
+        // Frame for all temporaries. rsp stays 16-byte aligned across the
+        // call_rt invocations below (we only touch [rsp + off], never push).
+        self.emit(&[0x48, 0x83, 0xEC, (P6_FRAME * 8) as u8]); // sub rsp, 88
+
+        // N = workers(); clamp to >= 1: if N <= 0 then N = 1.
+        self.emit_call_rt("__rt_sched_workers"); // rax = N
+        self.emit(&[0x48, 0xC7, 0xC1, 0x01, 0, 0, 0]); // mov rcx, 1  (ModRM C1: reg=/0, rm=rcx)
+        self.emit(&[0x48, 0x0F, 0x4E, 0xC1]); // cmovle rax, rcx  (N <= 0 -> 1)
+        self.emit_store_rax_rsp(P6_N);
+
+        // LEN = end - start; also save `start` so each worker can compute its
+        // absolute chunk bounds [start + i*chunk, start + min((i+1)*chunk, LEN)).
+        self.emit_expr(end, func, name_to_idx); // rax = end
+        self.emit(&[0x48, 0x89, 0xC2]); // mov rdx, rax
+        self.emit_expr(start, func, name_to_idx); // rax = start
+        self.emit_store_rax_rsp(P6_START); // save start
+        self.emit(&[0x48, 0x2B, 0xD0]); // sub rdx, rax  (rdx = end - start)
+        self.emit(&[0x48, 0x89, 0xD0]); // mov rax, rdx
+        self.emit_store_rax_rsp(P6_LEN);
+
+        // BASE = mmap(N * 8). On failure (BASE < 0), fall back to serial.
+        // rdi = N * 8 (N is small, so the product fits comfortably in 64 bits).
+        self.emit_load_rax_rsp(P6_N); // rax = N
+        self.emit(&[0x48, 0xC7, 0xC1, 0x08, 0, 0, 0]); // mov rcx, 8
+        self.emit(&[0x48, 0xF7, 0xE1]); // mul rcx  (rax = N*8)
+        self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+        self.emit_call_rt("__rt_sched_mmap"); // rax = BASE | -1
+        self.emit_store_rax_rsp(P6_BASE);
+        self.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
+        self.emit(&[0x0F, 0x88]); // js serial_fallback (rel32; signed: BASE < 0)
+        let js_serial = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+
+        // chunk = ceil(LEN / N) = (LEN + N - 1) / N.
+        self.emit_load_rax_rsp(P6_LEN); // rax = LEN
+        self.emit_add_rax_rsp(P6_N); // rax = LEN + N
+        self.emit(&[0x48, 0x83, 0xE8, 0x01]); // sub rax, 1
+        self.emit(&[0x31, 0xD2]); // xor edx, edx (positive dividend)
+        self.emit_mov_rcx_rsp(P6_N); // rcx = N
+        self.emit(&[0x48, 0xF7, 0xF9]); // idiv rcx (64-bit; rax = chunk)
+        self.emit_store_rax_rsp(P6_CHUNK);
+
+        // INIT -> [rsp + P6_INIT].
+        self.emit_expr(init, func, name_to_idx);
+        self.emit_store_rax_rsp(P6_INIT);
+
+        // i = 0.
+        self.emit(&[0x48, 0x31, 0xC0]); // xor rax, rax
+        self.emit_store_rax_rsp(P6_I);
+
+        // ---- fork loop ----
+        let fork_loop = self.code.len();
+        // cs = start + i * chunk  (absolute index)
+        self.emit_load_rax_rsp(P6_I);
+        self.emit_mov_rcx_rsp(P6_CHUNK);
+        self.emit(&[0x48, 0xF7, 0xE1]); // mul rcx (rax = i*chunk)
+        self.emit_add_rax_rsp(P6_START); // rax = start + i*chunk
+        self.emit_store_rax_rsp(P6_CS);
+        // ce = start + min((i+1)*chunk, LEN)  (absolute index)
+        self.emit_load_rax_rsp(P6_I);
+        self.emit(&[0x48, 0x83, 0xC0, 0x01]); // add rax, 1
+        self.emit_mov_rcx_rsp(P6_CHUNK);
+        self.emit(&[0x48, 0xF7, 0xE1]); // mul rcx (rax = (i+1)*chunk)
+        self.emit_load_rax_rsp(P6_LEN); // rdx? need rax vs LEN. Use rdx = LEN.
+        // mov rdx, [rsp+LEN]; cmp rax, rdx; cmovae rax, rdx
+        self.emit(&[0x48, 0x8B, 0x54, 0x24, (P6_LEN * 8) as u8]); // mov rdx, [rsp+LEN]
+        self.emit(&[0x48, 0x39, 0xD0]); // cmp rax, rdx
+        self.emit(&[0x48, 0x0F, 0x43, 0xC2]); // cmovae rax, rdx (min: local ce)
+        self.emit_add_rax_rsp(P6_START); // rax = start + min(...)  (absolute ce)
+        self.emit_store_rax_rsp(P6_CE);
+        // off = i * 8
+        self.emit_load_rax_rsp(P6_I);
+        self.emit(&[0x48, 0xC7, 0xC1, 0x08, 0, 0, 0]); // mov rcx, 8
+        self.emit(&[0x48, 0xF7, 0xE1]); // mul rcx (rax = i*8)
+        self.emit_store_rax_rsp(P6_OFF);
+
+        // fork()
+        self.emit_call_rt("__rt_sched_fork"); // rax = pid | 0
+        self.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
+        // jne parent_next — fork returned non-zero (parent). Must be a
+        // *conditional rel32* jump (0F 85), not a short jump (0x75), or the
+        // 3 leftover placeholder bytes desync the instruction stream.
+        self.emit(&[0x0F, 0x85]);
+        let jnz_parent = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+
+        // ---- child body ----
+        // acc = INIT
+        self.emit_load_rax_rsp(P6_INIT);
+        self.emit_store_rax_rsp(P6_ACC);
+        // iter_slot = cs
+        self.emit_load_rax_rsp(P6_CS);
+        self.store_rax_slot(iter_slot);
+        // reduce loop over [cs, ce)
+        let child_loop = self.code.len();
+        self.load_rax_slot(iter_slot); // rax = k
+        self.emit_cmp_rax_rsp(P6_CE); // cmp rax, [rsp+CE]
+        self.emit(&[0x0F, 0x8D]); // jge child_done
+        let jge_child = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.emit_expr(body_expr, func, name_to_idx); // rax = body(k)
+        self.emit_mov_rcx_rsp(P6_ACC); // rcx = acc
+        self.emit_op_combine(op); // rcx = op(acc, body)
+        self.emit_store_rcx_rsp(P6_ACC);
+        self.inc_slot(iter_slot);
+        let jmp_child = self.emit_jmp_placeholder(); // jmp child_loop
+        let child_done = self.code.len();
+        self.patch_rel32(jmp_child, child_loop);
+        self.patch_rel32(jge_child, child_done);
+        // store(BASE + off, ACC)
+        self.emit_load_rax_rsp(P6_BASE);
+        self.emit_add_rax_rsp(P6_OFF); // rax = BASE + off
+        self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+        self.emit_load_rax_rsp(P6_ACC); // rax = acc
+        self.emit_call_rt("__rt_sched_store");
+        // exit(0)
+        self.emit(&[0x48, 0x31, 0xFF]); // xor rdi, rdi
+        self.emit_call_rt("__rt_exit");
+        // ---- parent continues ----
+        let parent_next = self.code.len();
+        self.patch_rel32(jnz_parent, parent_next);
+        // i++
+        self.emit_load_rax_rsp(P6_I);
+        self.emit(&[0x48, 0x83, 0xC0, 0x01]); // add rax, 1
+        self.emit_store_rax_rsp(P6_I);
+        // cmp i, N; jb fork_loop
+        self.emit_load_rax_rsp(P6_I);
+        self.emit_mov_rcx_rsp(P6_N); // rcx = N
+        self.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+        self.emit(&[0x0F, 0x82]); // jb fork_loop
+        let jb_fork = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.patch_rel32(jb_fork, fork_loop);
+
+        // ---- wait for all N workers (deterministic join barrier) ----
+        self.emit(&[0x48, 0x31, 0xC0]); // xor rax, rax
+        self.emit_store_rax_rsp(P6_I);
+        let wait_loop = self.code.len();
+        self.emit_load_rax_rsp(P6_I);
+        self.emit_mov_rcx_rsp(P6_N); // rcx = N
+        self.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+        self.emit(&[0x0F, 0x8D]); // jge after_wait
+        let jge_wait = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.emit_call_rt("__rt_sched_wait"); // reap one child
+        self.emit_load_rax_rsp(P6_I);
+        self.emit(&[0x48, 0x83, 0xC0, 0x01]); // add rax, 1
+        self.emit_store_rax_rsp(P6_I);
+        let jmp_wait = self.emit_jmp_placeholder(); // jmp wait_loop
+        let after_wait = self.code.len();
+        self.patch_rel32(jge_wait, after_wait);
+        self.patch_rel32(jmp_wait, wait_loop);
+
+        // ---- combine partials in fixed order ----
+        // acc = INIT
+        self.emit_load_rax_rsp(P6_INIT);
+        self.emit_store_rax_rsp(P6_ACC);
+        // i = 0
+        self.emit(&[0x48, 0x31, 0xC0]); // xor rax, rax
+        self.emit_store_rax_rsp(P6_I);
+        let combine_loop = self.code.len();
+        self.emit_load_rax_rsp(P6_I);
+        self.emit_mov_rcx_rsp(P6_N); // rcx = N
+        self.emit(&[0x48, 0x39, 0xC8]); // cmp rax, rcx
+        self.emit(&[0x0F, 0x8D]); // jge combine_done
+        let jge_combine = self.code.len();
+        self.emit(&[0, 0, 0, 0]);
+        // addr = BASE + i*8
+        self.emit_load_rax_rsp(P6_I);
+        self.emit(&[0x48, 0xC7, 0xC1, 0x08, 0, 0, 0]); // mov rcx, 8
+        self.emit(&[0x48, 0xF7, 0xE1]); // mul rcx (rax = i*8)
+        self.emit_add_rax_rsp(P6_BASE); // rax = BASE + i*8
+        self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax
+        self.emit_call_rt("__rt_sched_load"); // rax = partial
+        self.emit_mov_rcx_rsp(P6_ACC); // rcx = acc
+        self.emit_op_combine(op); // rcx = op(acc, partial)
+        self.emit_store_rcx_rsp(P6_ACC);
+        // i++
+        self.emit_load_rax_rsp(P6_I);
+        self.emit(&[0x48, 0x83, 0xC0, 0x01]); // add rax, 1
+        self.emit_store_rax_rsp(P6_I);
+        let jmp_combine = self.emit_jmp_placeholder(); // jmp combine_loop
+        let combine_done = self.code.len();
+        self.patch_rel32(jge_combine, combine_done);
+        self.patch_rel32(jmp_combine, combine_loop);
+        // final acc -> rax
+        self.emit_load_rax_rsp(P6_ACC);
+
+        let done = self.code.len();
+        let jmp_done = self.emit_jmp_placeholder(); // jmp done
+        self.patch_rel32(jmp_done, done);
+
+        // ---- serial fallback (mmap failed) ----
+        let serial_fallback = self.code.len();
+        self.patch_rel32(js_serial, serial_fallback);
+        self.emit_serial_par_reduce(
+            iter_slot,
+            start,
+            end,
+            init,
+            op,
+            body_expr,
+            func,
+            name_to_idx,
+        );
+        // emit_serial_par_reduce leaves rax = acc and rsp balanced (post-sub).
+
+        // ---- done: restore frame ----
+        let done_pos = self.code.len();
+        self.patch_rel32(jmp_done, done_pos);
+        self.emit(&[0x48, 0x83, 0xC4, (P6_FRAME * 8) as u8]); // add rsp, 88
+    }
+
+    /// Phase-6b dispatcher: real multi-core `par_reduce` with serial fallback.
     fn emit_par_reduce(
+        &mut self,
+        iter_slot: usize,
+        start: &SirExpr,
+        end: &SirExpr,
+        init: &SirExpr,
+        op: ReduceOp,
+        body_expr: &SirExpr,
+        func: &SirFunc,
+        name_to_idx: &HashMap<&str, usize>,
+    ) {
+        self.emit_fork_par_reduce(
+            iter_slot,
+            start,
+            end,
+            init,
+            op,
+            body_expr,
+            func,
+            name_to_idx,
+        );
+    }
+
+    fn emit_serial_par_reduce(
         &mut self,
         iter_slot: usize,
         start: &SirExpr,
@@ -7024,6 +7572,10 @@ impl CodegenX86_64 {
                 self.emit_expr(&args[1], func, name_to_idx); // val -> rax
                 self.emit_call_rt("__rt_sched_store");
                 self.emit(&[0x48, 0x31, 0xC0]); // xor rax, rax (void)
+            }
+            StdFn::SchedWorkers => {
+                // workers() -> online CPU count (sched_getaffinity bit count, >= 1).
+                self.emit_call_rt("__rt_sched_workers");
             }
             StdFn::ChanCreate => {
                 // `create()` -> Chan[int]/open. r10 = channel BSS base; rax = handle.

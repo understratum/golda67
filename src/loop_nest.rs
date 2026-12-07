@@ -35,6 +35,7 @@ fn unswitch_and_interchange_stmts(
                 start,
                 end,
                 body,
+                is_parallel,
             } => {
                 let body = unswitch_and_interchange_stmts(body, locals, report);
 
@@ -44,8 +45,7 @@ fn unswitch_and_interchange_stmts(
                         iter_slot: inner_slot,
                         start: ref in_start,
                         end: ref in_end,
-                        body: ref in_body,
-                    } = body[0]
+                        body: ref in_body, ..                    } = body[0]
                     {
                         if is_loop_bound_invariant(in_start, iter_slot)
                             && is_loop_bound_invariant(in_end, iter_slot)
@@ -57,6 +57,7 @@ fn unswitch_and_interchange_stmts(
                                 start: is,
                                 end: ie,
                                 body: ib,
+                                ..
                             } = body.into_iter().next().unwrap()
                             else {
                                 unreachable!()
@@ -71,10 +72,12 @@ fn unswitch_and_interchange_stmts(
                                 iter_slot: inner_s,
                                 start: is,
                                 end: ie,
+                                is_parallel: false,
                                 body: vec![SirStmt::ForRange {
                                     iter_slot,
                                     start,
                                     end,
+                                    is_parallel: false,
                                     body: ib,
                                 }],
                             });
@@ -113,6 +116,7 @@ fn unswitch_and_interchange_stmts(
                                     start: start.clone(),
                                     end: end.clone(),
                                     body: t_body,
+                                    is_parallel: false,
                                 }],
                                 else_body: if e_body.is_empty() {
                                     Vec::new()
@@ -122,6 +126,7 @@ fn unswitch_and_interchange_stmts(
                                         start,
                                         end,
                                         body: e_body,
+                                        is_parallel: false,
                                     }]
                                 },
                             });
@@ -135,6 +140,7 @@ fn unswitch_and_interchange_stmts(
                     start,
                     end,
                     body,
+                    is_parallel,
                 });
             }
             SirStmt::If {
@@ -169,6 +175,7 @@ fn inject_software_prefetch(
                 start,
                 end,
                 body,
+                is_parallel,
             } => {
                 let mut body = inject_software_prefetch(body, cpu, report);
                 // Check if inner loop has large constant or unknown trip count (`>= 64`) and accesses an array indexed by `iter_slot`
@@ -227,6 +234,7 @@ fn inject_software_prefetch(
                     start,
                     end,
                     body,
+                    is_parallel,
                 });
             }
             SirStmt::If {

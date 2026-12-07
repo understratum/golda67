@@ -273,6 +273,7 @@ pub enum StdFn {
     SchedWait,      // wait() -> int  (reaped child pid | -1)
     SchedLoad,      // load(ptr: int) -> int  (raw qword load from shared memory)
     SchedStore,     // store(ptr: int, val: int) -> ()  (raw qword store)
+    SchedWorkers,   // workers() -> int  (online CPU count via sched_getaffinity, >= 1)
 
     // Phase-3 phase-typed channels (`std.chan`)
     // Linear `Chan[T]` handles with an Open/Closed phase, backed by a BSS
@@ -547,6 +548,7 @@ impl StdFn {
             (Some("sched"), "wait") => Some(StdFn::SchedWait),
             (Some("sched"), "load") => Some(StdFn::SchedLoad),
             (Some("sched"), "store") => Some(StdFn::SchedStore),
+            (Some("sched"), "workers") => Some(StdFn::SchedWorkers),
 
             // Phase-4 real async I/O (`std.async` / `std.io`)
             (Some("async"), "io_future") | (Some("io"), "io_future") => Some(StdFn::IoFuture),
@@ -587,7 +589,7 @@ impl StdFn {
             "spawn", "poll", "value", "yield", "select2", "select3", "sched_run", "sched_free", "sched_cancel",
             "chan_create", "chan_send", "chan_receive", "chan_close", "chan_free",
             "io_future", "irq_future", "io_poll",
-            "mmap", "fork", "wait", "load", "store",
+            "mmap", "fork", "wait", "load", "store", "workers",
         ]
     }
 
@@ -658,6 +660,7 @@ impl StdFn {
                 | StdFn::SchedWait
                 | StdFn::SchedLoad
                 | StdFn::SchedStore
+                | StdFn::SchedWorkers
         )
     }
 

@@ -102,12 +102,14 @@ fn inline_pure_calls(
                 start,
                 end,
                 body,
+                is_parallel,
             } => {
                 out.push(SirStmt::ForRange {
                     iter_slot,
                     start,
                     end,
                     body: inline_pure_calls(body, caller_locals, prior_funcs, report),
+                    is_parallel,
                 });
             }
             other => out.push(other),
@@ -505,6 +507,7 @@ fn superopt_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport) -> Vec<SirSt
                 start,
                 end,
                 body,
+                is_parallel,
             } => {
                 let start_opt = superopt_expr(start, report);
                 let end_opt = superopt_expr(end, report);
@@ -522,6 +525,7 @@ fn superopt_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport) -> Vec<SirSt
                     start: start_opt,
                     end: end_opt,
                     body: body_opt,
+                    is_parallel,
                 });
             }
             SirStmt::Return(Some(e)) => {
@@ -2038,6 +2042,39 @@ pub fn magic_signed_i64(d: i64) -> (i64, u8, bool) {
     let shift = (p - 64) as u8;
     let need_add = m_i64 < 0;
     (m_i64, shift, need_add)
+}
+
+/// Unsigned magic multiplier for division/modulo by a positive constant `d >= 2`
+/// that is **not** a power of two. Returns `Some((m, shift))` such that
+/// `floor(x / d) == (x * m) >> (64 + shift)` for all `0 <= x < 2^64`, or `None` when no
+/// 64-bit round-up magic exists for `d` (the caller must then fall back to the signed path).
+///
+/// This is the Granlund–Montgomery **round-up** magic: `m = ceil(2^(64+s) / d)` for the
+/// smallest shift `s` satisfying the admissibility bound `(2^64 - 1) * e < 2^(64+s)`, where
+/// `e = m*d - 2^(64+s)` (the round-up error, always in `[0, d)`). Unlike the signed magic,
+/// the unsigned variant needs **no** `+x` correction — the shift alone makes it exact. The
+/// multiplier must also fit in a `u64` (`m < 2^64`); some divisors (e.g. `d=7`) admit no such
+/// round-up magic and return `None`.
+///
+/// NOTE: this is a *different* magic from [`magic_signed_i64`] for most divisors (e.g. `d=5`
+/// gives `m=0xcccccccccccccccd, shift=2` here vs `m=0x0666666666666667, shift=1` signed),
+/// so the unsigned codegen path must use this function, not the signed one.
+pub fn magic_unsigned_i64(d: i64) -> Option<(u64, u8)> {
+    let d = d as u64;
+    debug_assert!(d >= 2 && !d.is_power_of_two());
+    let mut s: u32 = 0;
+    while s <= 63 {
+        let m128 = ((1u128 << (64 + s)) + d as u128 - 1) / d as u128; // ceil(2^(64+s)/d)
+        if m128 < (1u128 << 64) {
+            let m = m128 as u64;
+            let e = (m as u128) * (d as u128) - (1u128 << (64 + s)); // m*d - 2^(64+s), in [0, d)
+            if ((1u128 << 64) - 1) * e < (1u128 << (64 + s)) {
+                return Some((m, s as u8));
+            }
+        }
+        s += 1;
+    }
+    None
 }
 
 // ============================================================================

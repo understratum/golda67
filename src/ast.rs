@@ -925,6 +925,11 @@ pub enum SirStmt {
         start: SirExpr,
         end: SirExpr,
         body: Vec<SirStmt>,
+        /// `true` for `par_for` (deterministic parallel loop over an
+        /// index-partitioned range). The body is pure and has no shared
+        /// mutable state, so workers run their chunks independently and
+        /// join via the wait4 barrier. `false` for an ordinary serial `for`.
+        is_parallel: bool,
     },
     /// Multi-way switch lowered to Jump Table, 64-bit Bitmask (`bt`), Binary Tree, or Linear Chain!
     Switch {
