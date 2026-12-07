@@ -5423,8 +5423,9 @@ fn test_await_folds_after_poll_ready_after_one() {
 // and async channels (`__rt_chan_*`) are platform-independent: pure x86-64
 // memory manipulation over a BSS state block with NO syscalls. The same
 // helper bytes are emitted for Windows x86-64, so `async`/`.await`/`std.sched`
-// and `std.chan` cross-compile to a valid PE32+. (Async I/O polling —
-// `__rt_sched_io_poll`, which uses a Linux `ppoll` syscall — is step 2.)
+// and `std.chan` cross-compile to a valid PE32+. Async I/O polling
+// (`__rt_sched_io_poll`) is also ported: on Windows it drives I/O-bound tasks
+// to readiness via the Win32 `WaitForMultipleObjects` API (step 2).
 
 #[test]
 fn test_async_cross_compiles_to_windows() {
@@ -5478,6 +5479,33 @@ fn test_sched_and_channels_cross_compile_to_windows() {
     let artifact = compile_source_with_cpu(src, TargetOs::WindowsX86_64, CpuFeatures::native())
         .expect("sched+channels must cross-compile to Windows");
     assert_eq!(&artifact.bytes[0..2], b"MZ", "sched+channels must produce a PE32+ image");
+}
+
+#[test]
+fn test_io_poll_cross_compiles_to_windows_with_waitformultipleobjects() {
+    // Step 2: the async I/O driver (`__rt_sched_io_poll`) is ported to Windows
+    // using the Win32 `WaitForMultipleObjects` API. An `io.io_future` program
+    // must cross-compile to a valid PE32+ image whose import table pulls in
+    // `WaitForMultipleObjects` from KERNEL32 (proving the I/O driver is wired
+    // to the real Win32 API, not the deterministic "nothing ready" stub).
+    let src = r#"
+        fn main() -> int {
+            let fd = std.fs.host_open("NUL", 0)
+            let f = std.io.io_future(fd)
+            let _n = std.sched.io_poll(100)
+            let ready = std.sched.poll(&f)
+            std.sched.free(f)
+            std.fs.host_close(fd)
+            return ready
+        }
+        "#;
+    let artifact = compile_source_with_cpu(src, TargetOs::WindowsX86_64, CpuFeatures::native())
+        .expect("async I/O must cross-compile to Windows");
+    assert_eq!(&artifact.bytes[0..2], b"MZ", "async I/O must produce a PE32+ image");
+    assert!(
+        artifact.bytes.windows(22).any(|w| w == b"WaitForMultipleObjects"),
+        "Windows async I/O driver must import WaitForMultipleObjects from KERNEL32"
+    );
 }
 
 #[test]
