@@ -948,9 +948,9 @@ pub fn saturate_function_egraph(
             | Fma { .. }
             | FloatBin { .. }
             | Lea { .. } => true,
-            // Opaque binary ops that `insert_sir` maps to `Opaque`: their
-            // operands are still rewritten (handled below), but the node
-            // itself is not rewriteable. Check children for rewriteable ops.
+            // Opaque binary ops that `insert_sir` maps to `Opaque`: the
+            // node itself is not rewriteable, but its operands are. Must
+            // come before the generic `Binary { .. } => true` arm.
             Binary { op, lhs, rhs, .. }
                 if matches!(
                     op,
@@ -959,8 +959,10 @@ pub fn saturate_function_egraph(
             {
                 has_rewriteable_op(lhs) || has_rewriteable_op(rhs)
             }
-            Binary { .. }
-            | Rotl(..)
+            // Any non-opaque Binary (`insert_sir` maps these to real
+            // `ENode::Bin`), so the node itself is rewriteable.
+            | Binary { .. } => true,
+            Rotl(..)
             | Rotr(..)
             | RuntimeDivMagic { .. }
             | Clamp(..)
