@@ -543,7 +543,6 @@ fn __std_leb_decode_sleb128_val(inp: &[int], offset: int) -> int {
         category: "Math & Numerics",
         summary: "Extended number theory, Euclidean division, modular arithmetic, approximations, bit manipulation, and float classification",
         exported_types: &[],
-        exported_structs: &[],
 
         exported_fns: &[
             "signum",
