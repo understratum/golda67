@@ -63,20 +63,20 @@ mod color {
         }
     }
 
-    pub fn bold_cyan(t: &str) -> String {
-        paint("\x1b[1;36m", t, "\x1b[0m")
+    pub fn bold_cyan(t: impl AsRef<str>) -> String {
+        paint("\x1b[1;36m", t.as_ref(), "\x1b[0m")
     }
-    pub fn bold(t: &str) -> String {
-        paint("\x1b[1m", t, "\x1b[0m")
+    pub fn bold(t: impl AsRef<str>) -> String {
+        paint("\x1b[1m", t.as_ref(), "\x1b[0m")
     }
-    pub fn green(t: &str) -> String {
-        paint("\x1b[32m", t, "\x1b[0m")
+    pub fn green(t: impl AsRef<str>) -> String {
+        paint("\x1b[32m", t.as_ref(), "\x1b[0m")
     }
-    pub fn bold_green(t: &str) -> String {
-        paint("\x1b[32;1m", t, "\x1b[0m")
+    pub fn bold_green(t: impl AsRef<str>) -> String {
+        paint("\x1b[32;1m", t.as_ref(), "\x1b[0m")
     }
-    pub fn yellow(t: &str) -> String {
-        paint("\x1b[33m", t, "\x1b[0m")
+    pub fn yellow(t: impl AsRef<str>) -> String {
+        paint("\x1b[33m", t.as_ref(), "\x1b[0m")
     }
 }
 
