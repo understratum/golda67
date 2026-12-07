@@ -35,27 +35,38 @@ fn expect_compile_err(src: &str, expected_code: &str) -> String {
     }
 }
 
-fn exec_bin_retry_etxtbsy(bin_path: &str) -> std::process::Output {
+fn host_target() -> TargetOs {
+    // Compile for the host OS so the produced binary can actually be executed:
+    // PE images for Windows hosts, ELF64 for Unix hosts.
+    if cfg!(windows) { TargetOs::WindowsX86_64 } else { TargetOs::LinuxX86_64 }
+}
+
+fn host_bin_ext() -> &'static str {
+    if cfg!(windows) { "exe" } else { "bin" }
+}
+
+fn exec_bin_retry_etxtbsy(bin_path: impl AsRef<std::ffi::OsStr>) -> std::process::Output {
     for attempt in 0..20 {
         match Command::new(bin_path).output() {
             Ok(out) => return out,
             Err(e) if e.raw_os_error() == Some(26) && attempt < 19 => {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
-            Err(e) => panic!("execute compiled Linux ELF64 binary `{bin_path}`: {e:?}"),
+            Err(e) => panic!("execute compiled binary `{:?}`: {e:?}", bin_path.as_ref()),
         }
     }
     unreachable!()
 }
 
 fn compile_and_run_linux(src: &str, tag: &str) -> (i32, String) {
-    let src_path = format!("/tmp/golda_test_{tag}_{}.gld", std::process::id());
-    let bin_path = format!("/tmp/golda_test_{tag}_{}.bin", std::process::id());
+    let dir = std::env::temp_dir();
+    let src_path = dir.join(format!("golda_test_{tag}_{}.gld", std::process::id()));
+    let bin_path = dir.join(format!("golda_test_{tag}_{}.{}", std::process::id(), host_bin_ext()));
     std::fs::write(&src_path, src).expect("write temp source");
     compile_file_to_path(
-        Path::new(&src_path),
-        Path::new(&bin_path),
-        TargetOs::LinuxX86_64,
+        &src_path,
+        &bin_path,
+        host_target(),
     )
     .unwrap_or_else(|err_str| panic!("unexpected compile error in `{tag}`:\n{err_str}"));
     let output = exec_bin_retry_etxtbsy(&bin_path);
@@ -67,13 +78,14 @@ fn compile_and_run_linux(src: &str, tag: &str) -> (i32, String) {
 }
 
 fn compile_and_run_linux_with_cpu(src: &str, tag: &str, cpu: CpuFeatures) -> (i32, String) {
-    let src_path = format!("/tmp/golda_test_{tag}_{}.gld", std::process::id());
-    let bin_path = format!("/tmp/golda_test_{tag}_{}.bin", std::process::id());
+    let dir = std::env::temp_dir();
+    let src_path = dir.join(format!("golda_test_{tag}_{}.gld", std::process::id()));
+    let bin_path = dir.join(format!("golda_test_{tag}_{}.{}", std::process::id(), host_bin_ext()));
     std::fs::write(&src_path, src).expect("write temp source");
     compile_file_to_path_with_cpu(
-        Path::new(&src_path),
-        Path::new(&bin_path),
-        TargetOs::LinuxX86_64,
+        &src_path,
+        &bin_path,
+        host_target(),
         cpu,
     )
     .unwrap_or_else(|err_str| panic!("unexpected compile error in `{tag}`:\n{err_str}"));
