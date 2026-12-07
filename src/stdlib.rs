@@ -828,10 +828,25 @@ impl StdFn {
             }
             StdFn::DivCeil => {
                 let (a, b) = (i(0)?, i(1)?);
-                if b <= 0 {
+                if b == 0 {
                     return Some(ComptimeVal::Int(0));
                 }
-                Some(ComptimeVal::Int(((a as i128 + b as i128 - 1) / b as i128) as i64))
+                // Rust `div_ceil`: ceiling toward +infinity. Use truncating
+                // quotient/remainder, then round up only when the remainder is
+                // non-zero and `a`, `b` share a sign (so `a/b` is positive).
+                let a128 = a as i128;
+                let b128 = b as i128;
+                let q = a128 / b128;
+                let r = a128 % b128;
+                let res = if r == 0 {
+                    q
+                } else {
+                    q + if (a >= 0) == (b >= 0) { 1 } else { 0 }
+                };
+                if res < i64::MIN as i128 || res > i64::MAX as i128 {
+                    return Some(ComptimeVal::Int(0));
+                }
+                Some(ComptimeVal::Int(res as i64))
             }
             StdFn::ModPow => {
                 let (base, mut exp, m) = (i(0)? as i128, i(1)?, i(2)? as i128);

@@ -919,14 +919,15 @@ pure fn __std_math_mod_inv(a: int, m: int) -> int {
     while new_r != 0 {
         let q = div_or(r, new_r, 0)
         let tmp_t = t - q * new_t
+        let tmp_r = __std_math_rem_euclid(r, new_r)
         t = new_t
         new_t = tmp_t
         r = new_r
-        new_r = __std_math_rem_euclid(r, new_r)
+        new_r = tmp_r
     }
     if r > 1 { return 0 }
-    if new_t < 0 { return new_t + m }
-    return new_t
+    if t < 0 { return t + m }
+    return t
 }
 pure fn __std_math_totient(n_in: int) -> int {
     if n_in <= 0 { return 0 }
