@@ -32,8 +32,28 @@ use golda::{
 /// else (cmd/conhost, redirected output, `NO_COLOR`) gets clean plain text.
 mod color {
     use std::io::IsTerminal;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    // Color mode override: 0 = auto-detect, 1 = force on, 2 = force off.
+    static COLOR_MODE: AtomicU8 = AtomicU8::new(0);
+
+    /// Override automatic color detection. `Some(true)` forces colors on,
+    /// `Some(false)` forces them off; `None` restores auto-detection.
+    pub fn set_override(v: Option<bool>) {
+        COLOR_MODE.store(match v {
+            Some(true) => 1,
+            Some(false) => 2,
+            None => 0,
+        }, Ordering::Relaxed);
+    }
 
     pub fn enabled() -> bool {
+        // Explicit `--color` / `--no-color` override wins over auto-detection.
+        match COLOR_MODE.load(Ordering::Relaxed) {
+            1 => return true,
+            2 => return false,
+            _ => {}
+        }
         // `NO_COLOR` convention (https://no-color.org): disable when requested.
         if std::env::var_os("NO_COLOR").is_some() {
             return false;
@@ -101,6 +121,7 @@ Written in 100% Safe Rust (`#![forbid(unsafe_code)]`) | Native Linux ELF64 (x86_
   golda verify-ll1                            Run formal LL(1) grammar conflict proof (FIRST/FOLLOW table)
   golda cpu                                   Inspect host CPU model & `-native` hardware ISA features
   golda version                               Display compiler version, grammar class & multi-target support
+  golda --color | --no-color                 Force colored or plain CLI output (default: auto)
 
 {}
   linux-x86_64       Standalone Linux ELF64 x86_64 (AVX-512 / AVX2 / FMA / BMI2 / POPCNT)
@@ -160,6 +181,7 @@ struct CliOptions {
     emit_symbols: bool,
     filter_fn: Option<String>,
     test_filter: Option<String>,
+    color: Option<bool>,
 }
 
 fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
@@ -174,6 +196,7 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
     let mut emit_symbols = false;
     let mut filter_fn: Option<String> = None;
     let mut test_filter: Option<String> = None;
+    let mut color: Option<bool> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -201,6 +224,14 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
             }
             "-g" | "--symbols" => {
                 emit_symbols = true;
+                i += 1;
+            }
+            "--color" => {
+                color = Some(true);
+                i += 1;
+            }
+            "--no-color" => {
+                color = Some(false);
                 i += 1;
             }
             "--fn" => {
@@ -325,6 +356,7 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
         emit_symbols,
         filter_fn,
         test_filter,
+        color,
     })
 }
 
@@ -419,6 +451,10 @@ fn main() {
             process::exit(1);
         }
     };
+
+    // Apply the explicit `--color` / `--no-color` override (if any) before any
+    // colored output is produced.
+    color::set_override(opts.color);
 
     match opts.subcommand.as_str() {
         "help" => print_help(),
