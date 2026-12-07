@@ -352,7 +352,7 @@ impl EGraph {
                                         if let ENode::Unary(UnaryOp::Neg, z) = *an {
                                             pending.push((
                                                 cid,
-                                                ENode::Bin(BinOp::Sub, rb, self.find(*z)),
+                                                ENode::Bin(BinOp::Sub, rb, self.find(z)),
                                             ));
                                         }
                                     }
@@ -360,7 +360,7 @@ impl EGraph {
                                         if let ENode::Unary(UnaryOp::Neg, z) = *bn {
                                             pending.push((
                                                 cid,
-                                                ENode::Bin(BinOp::Sub, ra, self.find(*z)),
+                                                ENode::Bin(BinOp::Sub, ra, self.find(z)),
                                             ));
                                         }
                                     }
@@ -787,12 +787,12 @@ impl EGraph {
                 cost(4, 1) + base.map_or(0, get).saturating_add(get(index))
             }
             ENode::AndNot(a, b) => {
-                let (b, l) = if cpu.bmi1 { (5, 1) } else { (6, 2) };
-                cost(b, l) + get(a).saturating_add(get(b))
+                let (cb, cl) = if cpu.bmi1 { (5, 1) } else { (6, 2) };
+                cost(cb, cl) + get(a).saturating_add(get(b))
             }
             ENode::Blsr(a) | ENode::Blsi(a) => {
-                let (b, l) = if cpu.bmi1 { (5, 1) } else { (6, 2) };
-                cost(b, l) + get(a)
+                let (cb, cl) = if cpu.bmi1 { (5, 1) } else { (6, 2) };
+                cost(cb, cl) + get(a)
             }
             ENode::Fma(a, b, c) => {
                 cost(5, 4)
@@ -801,8 +801,8 @@ impl EGraph {
                     .saturating_add(get(c))
             }
             ENode::Popcnt(a) => {
-                let (b, l) = if cpu.popcnt { (5, 3) } else { (48, 12) };
-                cost(b, l) + get(a)
+                let (cb, cl) = if cpu.popcnt { (5, 3) } else { (48, 12) };
+                cost(cb, cl) + get(a)
             }
             ENode::Abs(a) => cost(7, 2) + get(a),
             ENode::Min(a, b) | ENode::Max(a, b) => {
@@ -810,7 +810,7 @@ impl EGraph {
             }
             ENode::Unary(_, a) => cost(3, 1) + get(a),
             ENode::Bin(op, a, b) => {
-                let (b, l) = match op {
+                let (cb, cl) = match op {
                     BinOp::Add | BinOp::Sub | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
                         (3, 1)
                     }
@@ -825,15 +825,15 @@ impl EGraph {
                     BinOp::Div | BinOp::Rem | BinOp::SafeDiv => (12, 35),
                     _ => (6, 1),
                 };
-                cost(b, l) + get(a).saturating_add(get(b))
+                cost(cb, cl) + get(a).saturating_add(get(b))
             }
             ENode::FloatBin(op, a, b, _) => {
-                let (b, l) = match op {
+                let (cb, cl) = match op {
                     BinOp::Add | BinOp::Sub | BinOp::Mul => (4, 4),
                     BinOp::Div => (4, 14),
                     _ => (5, 3),
                 };
-                cost(b, l) + get(a).saturating_add(get(b))
+                cost(cb, cl) + get(a).saturating_add(get(b))
             }
             ENode::Opaque(_) => cost(25, 4),
         }
