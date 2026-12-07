@@ -989,7 +989,7 @@ pure fn __std_math_rotate_right(x: int, n: int) -> int { return rotr(x, n) }
 pure fn __std_math_popcount(x: int) -> int { return popcnt(x) }
 pure fn __std_math_leading_zeros(x: int) -> int { return clz(x) }
 pure fn __std_math_trailing_zeros(x: int) -> int { return ctz(x) }
-pure fn __std_math_parity(x: int) -> int { return parity(x) }
+pure fn __std_math_parity(x: int) -> int { return popcnt(x) & 1 }
 pure fn __std_math_fib(n: int) -> int {
     if n <= 0 { return 0 }
     if n <= 1 { return 1 }
