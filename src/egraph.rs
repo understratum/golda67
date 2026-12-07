@@ -920,6 +920,67 @@ pub fn saturate_function_egraph(
     cpu: &CpuFeatures,
     report: &mut SuperoptReport,
 ) {
+    /// Locality gate: returns true if the expression contains at least one
+    /// node the E-graph rule library can actually rewrite (a node that
+    /// `insert_sir` maps to a real `ENode`, not `Opaque`). Leaves, pure
+    /// loads, and opaque constructs (`And`/`Or`/`Div`/`Rem`/`SafeDiv`
+    /// binaries, `Index`, `FieldLoad`, `Call` bodies handled elsewhere)
+    /// have no rewriteable operations — saturating them is pure overhead,
+    /// so they are skipped. This keeps compile time proportional to the
+    /// merges that actually happen rather than the total expression count.
+    fn has_rewriteable_op(e: &SirExpr) -> bool {
+        use SirExpr::*;
+        match e {
+            Int(_) | FloatBits(_) | Bool(_) | StrId(_) | Var(_) | FieldLoad { .. } | Await { .. } => {
+                false
+            }
+            Unary { .. }
+            | Popcnt(_)
+            | Tzcnt(_)
+            | Lzcnt(_)
+            | Bswap(_)
+            | Abs(_)
+            | Blsr(_)
+            | Blsi(_)
+            | AndNot(..)
+            | Min(.., ..)
+            | Max(.., ..)
+            | Fma { .. }
+            | FloatBin { .. }
+            | Lea { .. } => true,
+            // Opaque binary ops that `insert_sir` maps to `Opaque`: their
+            // operands are still rewritten (handled below), but the node
+            // itself is not rewriteable. Check children for rewriteable ops.
+            Binary { op, lhs, rhs, .. }
+                if matches!(
+                    op,
+                    BinOp::And | BinOp::Or | BinOp::Div | BinOp::Rem | BinOp::SafeDiv
+                ) =>
+            {
+                has_rewriteable_op(lhs) || has_rewriteable_op(rhs)
+            }
+            Binary { .. }
+            | Rotl(..)
+            | Rotr(..)
+            | RuntimeDivMagic { .. }
+            | Clamp(..)
+            | Select { .. }
+            | Index { .. }
+            | SafeGetOr { .. }
+            | ArrayRepeat { .. }
+            | ClosedFormSquareSum { .. }
+            | ClosedFormXorZeroToN { .. }
+            | ClosedFormLinearSum { .. }
+            | ParReduce { .. }
+            | ArrayLit { .. }
+            | StructLit { .. }
+            | Call { .. }
+            | StdCall { .. } => {
+                crate::sir_verify::expr_children(e).any(has_rewriteable_op)
+            }
+        }
+    }
+
     fn opt_expr(e: &mut SirExpr, cpu: &CpuFeatures, report: &mut SuperoptReport) {
         // Optimize nested expressions inside opaque constructs first
         match e {
@@ -940,6 +1001,11 @@ pub fn saturate_function_egraph(
                 return;
             }
             _ => {}
+        }
+        // Locality gate: skip expressions with no rewriteable operations.
+        if !has_rewriteable_op(e) {
+            report.egraph_skipped_by_locality += 1;
+            return;
         }
         let mut eg = EGraph::new();
         let root = eg.insert_sir(e);

@@ -1026,6 +1026,7 @@ pub struct SuperoptReport {
     pub supercomp_whistle_generalizations: usize,
     // Advanced Next-Gen Compiler Pipeline metrics (Items #1–#28):
     pub egraph_saturations: usize,
+    pub egraph_skipped_by_locality: usize,
     pub ssa_gvn_eliminations: usize,
     pub licm_hoists: usize,
     pub dce_eliminations: usize,

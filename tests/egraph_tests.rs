@@ -241,3 +241,57 @@ fn recycled_egraph_calibrated_cost_model_picks_hardware_forms() {
         out2
     );
 }
+
+#[test]
+fn recycled_egraph_locality_gate_skips_non_rewriteable_expressions() {
+    // Locality: expressions with no rewriteable operations (leaves, opaque
+    // data movement) must be skipped — no saturation is attempted, and the
+    // skip counter is bumped. Rewriteable expressions still saturate.
+    let cpu = CpuFeatures {
+        bmi1: true,
+        ..CpuFeatures::baseline()
+    };
+
+    // (a) A bare leaf: returning a `Var` — nothing to rewrite.
+    let mut leaf_fn = function(
+        "egraph_locality_leaf",
+        Type::int(),
+        vec![local(); 1],
+        vec![SirStmt::Return(Some(v(0)))],
+    );
+    let mut leaf_rep = SuperoptReport::default();
+    golda::egraph::saturate_function_egraph(&mut leaf_fn, &cpu, &mut leaf_rep);
+    assert_eq!(
+        leaf_rep.egraph_saturations, 0,
+        "leaf expression must not saturate"
+    );
+    assert!(
+        leaf_rep.egraph_skipped_by_locality >= 1,
+        "leaf must be counted as skipped by locality (got {})",
+        leaf_rep.egraph_skipped_by_locality
+    );
+
+    // (b) A rewriteable expression: `x + x` must still saturate and
+    //     extract to LEA, proving the gate does not suppress real work.
+    let mut add_fn = function(
+        "egraph_locality_add",
+        Type::int(),
+        vec![local(); 2],
+        vec![SirStmt::Return(Some(bin(BinOp::Add, v(0), v(0))))],
+    );
+    let mut add_rep = SuperoptReport::default();
+    golda::egraph::saturate_function_egraph(&mut add_fn, &cpu, &mut add_rep);
+    assert!(
+        add_rep.egraph_saturations >= 1,
+        "rewriteable expression must still saturate (got {})",
+        add_rep.egraph_saturations
+    );
+    let SirStmt::Return(Some(out)) = &add_fn.body[0] else {
+        unreachable!()
+    };
+    assert!(
+        has_node(out, &|e| matches!(e, SirExpr::Lea { .. })),
+        "rewriteable x+x must still extract to LEA, got {:?}",
+        out
+    );
+}
