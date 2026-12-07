@@ -44,9 +44,6 @@ fn fbin(op: BinOp, a: SirExpr, b: SirExpr) -> SirExpr {
         fast_math: true,
     }
 }
-fn and_not(a: SirExpr, b: SirExpr) -> SirExpr {
-    SirExpr::AndNot(Box::new(a), Box::new(b))
-}
 fn min(a: SirExpr, b: SirExpr) -> SirExpr {
     SirExpr::Min(Box::new(a), Box::new(b))
 }
