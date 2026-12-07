@@ -943,8 +943,8 @@ pub fn saturate_function_egraph(
             | Blsr(_)
             | Blsi(_)
             | AndNot(..)
-            | Min(.., ..)
-            | Max(.., ..)
+            | Min(_, _)
+            | Max(_, _)
             | Fma { .. }
             | FloatBin { .. }
             | Lea { .. } => true,
