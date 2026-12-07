@@ -1,0 +1,10 @@
+# BASELINE (-O2, BEFORE optimizations) — captured before code edits
+# harness: /tmp/bench/run.sh (N=5, date +%s%N + awk timing)
+# bench   min_ms  exit
+arith    6.84    128
+reduce   2.83    192
+fib      1.48    231
+branch   15.92   87
+call     5.01    128
+muldiv   5.88    107
+bitop    6.04    48
