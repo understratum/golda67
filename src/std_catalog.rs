@@ -541,19 +541,153 @@ fn __std_leb_decode_sleb128_val(inp: &[int], offset: int) -> int {
     StdModuleSpec {
         name: "math",
         category: "Math & Numerics",
-        summary: "Extended number theory, Euclidean division, modular inverse, approximations, and alignments",
+        summary: "Extended number theory, Euclidean division, modular arithmetic, approximations, bit manipulation, and float classification",
         exported_types: &[],
+        exported_structs: &[],
+
         exported_fns: &[
-            "signum", "ilog2", "ilog10", "div_floor", "div_trunc", "div_exact",
-            "mod_floor", "rem_euclid", "div_euclid", "align_up", "align_down", "is_aligned",
-            "midpoint", "lerp_f64", "smoothstep", "deg_to_rad", "rad_to_deg",
-            "exp_approx", "ln_approx", "sin_rad", "cos_rad", "atan_approx", "sigmoid",
-            "mod_inv", "totient", "is_square", "catalan", "lucas", "tribonacci",
+            "signum",
+            "ilog2",
+            "ilog10",
+            "log2",
+            "log10",
+            "lcm",
+            "div_ceil",
+            "div_floor",
+            "div_trunc",
+            "div_exact",
+            "mod_floor",
+            "rem_euclid",
+            "div_euclid",
+            "align_up",
+            "align_down",
+            "is_aligned",
+            "midpoint",
+            "lerp",
+            "lerp_f64",
+            "smoothstep",
+            "deg_to_rad",
+            "rad_to_deg",
+            "degrees",
+            "radians",
+            "exp_approx",
+            "ln_approx",
+            "pow_approx",
+            "pow_int",
+            "exp2_approx",
+            "sqrt_approx",
+            "sqrt_int",
+            "sin_rad",
+            "cos_rad",
+            "sin_deg",
+            "cos_deg",
+            "atan2_rad",
+            "asin_rad",
+            "acos_rad",
+            "atan_approx",
+            "atan_deg",
+            "asin_deg",
+            "acos_deg",
+            "atan2_deg",
+            "sin_fixed",
+            "cos_fixed",
+            "sigmoid",
+            "log2_approx",
+            "log10_approx",
+            "mod_inv",
+            "totient",
+            "gcd_all",
+            "is_prime",
+            "is_square",
+            "next_pow2",
+            "is_power_of_two_minus1",
+            "reverse_bits",
+            "byte_swap",
+            "rotate_left",
+            "rotate_right",
+            "popcount",
+            "leading_zeros",
+            "trailing_zeros",
+            "parity",
+            "catalan",
+            "fib",
+            "factorial",
+            "binom",
+            "lucas",
+            "tribonacci",
+            "hypot",
+            "dist",
+            "clamp_int",
+            "frac_part",
+            "int_part",
+            "round_even",
+            "float_exponent",
+            "float_mantissa_bits",
+            "float_is_finite",
+            "float_is_nan",
+            "float_is_inf",
+            "float_is_negative",
+            "float_class",
+            "float_min",
+            "float_max",
+            "float_epsilon",
+            "float_is_power_of_two",
+            "float_next",
+            "float_prev",
+            "fmod",
+            "remainder",
+            "frexp",
+            "ldexp",
+            "gamma_approx",
+            "erf_approx",
+            "erfc_approx",
+            "lgamma_approx",
+            "copysign_f",
+            "fdim",
+            "fmin",
+            "fmax",
+            "fma_f",
+            "fsqrt_f",
+            "fabs",
+            "fceil",
+            "ffloor",
+            "ftrunc",
+            "fround",
+            "rsqrt_fast"
         ],
-        exported_consts: &["GOLDEN_RATIO_BITS", "SQRT2_MICRO"],
+
+        exported_consts: &[
+            "GOLDEN_RATIO_BITS",
+            "SQRT2_MICRO",
+            "PI_BITS",
+            "TAU_BITS",
+            "E_BITS",
+            "LN2_BITS",
+            "LN10_BITS",
+            "SQRT2_BITS",
+            "SQRT3_BITS",
+            "SQRT5_BITS",
+            "DEG2RAD_BITS",
+            "RAD2DEG_BITS",
+            "LOG2_E_BITS",
+            "EULER_GAMMA_BITS"
+        ],
+
         golda_source: r#"
 const __STD_MATH_GOLDEN_RATIO_BITS: int = 4609967262077667022
 const __STD_MATH_SQRT2_MICRO: int = 1414214
+const __STD_MATH_PI_BITS: int = 4614256656552045848
+const __STD_MATH_TAU_BITS: int = 4618760256179416344
+const __STD_MATH_E_BITS: int = 4613303445314885481
+const __STD_MATH_LN2_BITS: int = 4604418534313441775
+const __STD_MATH_LN10_BITS: int = 4612367379483415830
+const __STD_MATH_SQRT2_BITS: int = 4609047870845172685
+const __STD_MATH_SQRT3_BITS: int = 4610479282544200874
+const __STD_MATH_SQRT5_BITS: int = 4612217596255138984
+const __STD_MATH_DEG2RAD_BITS: int = 4580687790476533049
+const __STD_MATH_RAD2DEG_BITS: int = 4633260481411531256
+const __STD_MATH_LOG2_E_BITS: int = 4609176140021203710
+const __STD_MATH_EULER_GAMMA_BITS: int = 4603374316052002329
 pure fn __std_math_signum(x: int) -> int {
     if x > 0 { return 1 }
     if x < 0 { return -1 }
@@ -572,6 +706,26 @@ pure fn __std_math_ilog10(x: int) -> int {
         d = d + 1
     }
     return d
+}
+pure fn __std_math_log2(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    return __std_math_ln_approx(x) / 0.6931471805599453
+}
+pure fn __std_math_log10(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    return __std_math_ln_approx(x) / 2.302585092994046
+}
+pure fn __std_math_lcm(a: int, b: int) -> int {
+    if a == 0 or b == 0 { return 0 }
+    let g = gcd(abs(a), abs(b))
+    return div_or(a, g, 0) * b
+}
+pure fn __std_math_div_ceil(a: int, b: int) -> int {
+    if b == 0 { return 0 }
+    let q = div_or(a, b, 0)
+    let r = mod_or(a, b, 0)
+    if r != 0 and ((r < 0) == (b < 0)) { return q + 1 }
+    return q
 }
 pure fn __std_math_div_trunc(a: int, b: int) -> int { return div_or(a, b, 0) }
 pure fn __std_math_div_floor(a: int, b: int) -> int {
@@ -617,6 +771,11 @@ pure fn __std_math_is_aligned(addr: int, align: int) -> bool {
 pure fn __std_math_midpoint(a: int, b: int) -> int {
     return (a & b) + ((a ^ b) >> 1)
 }
+pure fn __std_math_lerp(a: int, b: int, t: int) -> int {
+    if t <= 0 { return a }
+    if t >= 1000 { return b }
+    return a + div_or((b - a) * t, 1000, 0)
+}
 pure fn __std_math_lerp_f64(a: f64, b: f64, t: f64) -> f64 {
     return a + (b - a) * t
 }
@@ -629,8 +788,9 @@ pure fn __std_math_smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
 }
 pure fn __std_math_deg_to_rad(deg: f64) -> f64 { return deg * 0.017453292519943295 }
 pure fn __std_math_rad_to_deg(rad: f64) -> f64 { return rad * 57.29577951308232 }
+pure fn __std_math_degrees(deg: f64) -> f64 { return __std_math_rad_to_deg(deg) }
+pure fn __std_math_radians(rad: f64) -> f64 { return __std_math_deg_to_rad(rad) }
 pure fn __std_math_exp_approx(x: f64) -> f64 {
-    // 7th-order Estrin/Horner Padé-like series around 0 with halving reduction!
     let h = x * 0.125
     let mut p = 1.0 + h * (1.0 + h * (0.5 + h * (0.16666666666666666 + h * 0.041666666666666664)))
     p = p * p
@@ -639,11 +799,38 @@ pure fn __std_math_exp_approx(x: f64) -> f64 {
 }
 pure fn __std_math_ln_approx(x: f64) -> f64 {
     if x <= 0.0 { return 0.0 }
-    // Halley / Padé rational step after sqrt range reduction!
     let s1 = fsqrt(fsqrt(x))
     let u = (s1 - 1.0) / (s1 + 1.0)
     let u2 = u * u
     return 8.0 * u * (1.0 + u2 * (0.3333333333333333 + u2 * (0.2 + u2 * 0.14285714285714285)))
+}
+pure fn __std_math_pow_approx(x: f64, y: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    return __std_math_exp_approx(y * __std_math_ln_approx(x))
+}
+pure fn __std_math_pow_int(base: int, exp: int) -> int {
+    if exp < 0 { return 0 }
+    if exp == 0 { return 1 }
+    let mut result = 1
+    let mut b = base
+    let mut e = exp
+    while e != 0 {
+        if (e & 1) != 0 { result = wrapping_mul(result, b) }
+        b = wrapping_mul(b, b)
+        e = e >> 1
+    }
+    return result
+}
+pure fn __std_math_exp2_approx(x: f64) -> f64 {
+    return __std_math_exp_approx(x * 0.6931471805599453)
+}
+pure fn __std_math_sqrt_approx(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    return fsqrt(x)
+}
+pure fn __std_math_sqrt_int(n: int) -> int {
+    if n < 0 { return 0 }
+    return isqrt(n)
 }
 pure fn __std_math_sin_rad(x: f64) -> f64 {
     let x2 = x * x
@@ -653,12 +840,76 @@ pure fn __std_math_cos_rad(x: f64) -> f64 {
     let x2 = x * x
     return 1.0 - x2 * (0.5 - x2 * (0.041666666666666664 - x2 * (0.001388888888888889 - x2 * 0.0000248015873015873)))
 }
+pure fn __std_math_sin_deg(deg: f64) -> f64 {
+    return __std_math_sin_rad(__std_math_deg_to_rad(deg))
+}
+pure fn __std_math_cos_deg(deg: f64) -> f64 {
+    return __std_math_cos_rad(__std_math_deg_to_rad(deg))
+}
+pure fn __std_math_atan2_rad(y: f64, x: f64) -> f64 {
+    if x > 0.0 { return __std_math_atan_approx(y / x) }
+    if x < 0.0 {
+        let t = __std_math_atan_approx(y / x)
+        if y >= 0.0 { return t + 3.141592653589793 }
+        return t - 3.141592653589793
+    }
+    if y > 0.0 { return 1.5707963267948966 }
+    if y < 0.0 { return 0.0 - 1.5707963267948966 }
+    return 0.0
+}
+pure fn __std_math_clamp_unit(x: f64) -> f64 {
+    let mut cx = x
+    if cx < -1.0 { cx = -1.0 }
+    if cx > 1.0 { cx = 1.0 }
+    return cx
+}
+pure fn __std_math_asin_rad(x: f64) -> f64 {
+    let cx = __std_math_clamp_unit(x)
+    return __std_math_atan_approx(cx / fsqrt(1.0 - cx * cx))
+}
+pure fn __std_math_acos_rad(x: f64) -> f64 {
+    let cx = __std_math_clamp_unit(x)
+    return 1.5707963267948966 - __std_math_asin_rad(cx)
+}
 pure fn __std_math_atan_approx(x: f64) -> f64 {
     let ax = fabs(x)
     return x / (1.0 + 0.28125 * ax * ax)
 }
+pure fn __std_math_atan_deg(x: f64) -> f64 {
+    return __std_math_rad_to_deg(__std_math_atan_approx(x))
+}
+pure fn __std_math_asin_deg(x: f64) -> f64 {
+    return __std_math_rad_to_deg(__std_math_asin_rad(x))
+}
+pure fn __std_math_acos_deg(x: f64) -> f64 {
+    return __std_math_rad_to_deg(__std_math_acos_rad(x))
+}
+pure fn __std_math_atan2_deg(y: f64, x: f64) -> f64 {
+    return __std_math_rad_to_deg(__std_math_atan2_rad(y, x))
+}
+pure fn __std_math_sin_fixed(deg: int) -> int {
+    let mut x = deg % 360
+    if x < 0 { x = x + 360 }
+    let mut neg = false
+    if x >= 180 { neg = true; x = x - 180 }
+    let x2 = x * (180 - x)
+    let den = 40500 - x2
+    if den == 0 { return 0 }
+    let q = 4000000 * x2 / den
+    if neg { return 0 - q }
+    return q
+}
+pure fn __std_math_cos_fixed(deg: int) -> int {
+    return __std_math_sin_fixed(deg + 90)
+}
 pure fn __std_math_sigmoid(x: f64) -> f64 {
     return 1.0 / (1.0 + __std_math_exp_approx(0.0 - x))
+}
+pure fn __std_math_log2_approx(x: f64) -> f64 {
+    return __std_math_log2(x)
+}
+pure fn __std_math_log10_approx(x: f64) -> f64 {
+    return __std_math_log10(x)
 }
 pure fn __std_math_mod_inv(a: int, m: int) -> int {
     if m <= 1 { return 0 }
@@ -671,38 +922,111 @@ pure fn __std_math_mod_inv(a: int, m: int) -> int {
         let tmp_t = t - q * new_t
         t = new_t
         new_t = tmp_t
-        let tmp_r = r - q * new_r
         r = new_r
-        new_r = tmp_r
+        new_r = __std_math_rem_euclid(r, new_r)
     }
-    if r > 1 { return -1 }
-    return if t < 0 { t + m } else { t }
+    if r > 1 { return 0 }
+    if new_t < 0 { return new_t + m }
+    return new_t
 }
 pure fn __std_math_totient(n_in: int) -> int {
     if n_in <= 0 { return 0 }
     let mut n = n_in
-    let mut res = n_in
+    let mut res = n
     let mut p = 2
     while p * p <= n {
-        if mod_or(n, p, 1) == 0 {
-            while mod_or(n, p, 1) == 0 {
-                n = div_or(n, p, 1)
-            }
-            res = res - div_or(res, p, 0)
+        if (n % p) == 0 {
+            while (n % p) == 0 { n = n / p }
+            res = res - res / p
         }
         p = p + 1
     }
-    if n > 1 { res = res - div_or(res, n, 0) }
+    if n > 1 { res = res - res / n }
     return res
+}
+pure fn __std_math_gcd_all(a: int, b: int, c: int) -> int {
+    return gcd(gcd(a, b), c)
+}
+pure fn __std_math_is_prime(n: int) -> bool {
+    if n < 2 { return false }
+    if n < 4 { return true }
+    if (n & 1) == 0 { return false }
+    if (n % 3) == 0 { return false }
+    let mut i = 5
+    while i * i <= n {
+        if (n % i) == 0 { return false }
+        if (n % (i + 2)) == 0 { return false }
+        i = i + 6
+    }
+    return true
 }
 pure fn __std_math_is_square(n: int) -> bool {
     if n < 0 { return false }
     let r = isqrt(n)
     return r * r == n
 }
+pure fn __std_math_next_pow2(n: int) -> int {
+    if n <= 1 { return 1 }
+    return 1 << (64 - clz(n - 1))
+}
+pure fn __std_math_is_power_of_two_minus1(n: int) -> bool {
+    if n < 0 { return false }
+    return (n & (n + 1)) == 0
+}
+pure fn __std_math_reverse_bits(x: int) -> int {
+    let mut v = x
+    let mut r = 0
+    let mut i = 0
+    while i < 64 {
+        r = (r << 1) | (v & 1)
+        v = v >> 1
+        i = i + 1
+    }
+    return r
+}
+pure fn __std_math_byte_swap(x: int) -> int { return bswap(x) }
+pure fn __std_math_rotate_left(x: int, n: int) -> int { return rotl(x, n) }
+pure fn __std_math_rotate_right(x: int, n: int) -> int { return rotr(x, n) }
+pure fn __std_math_popcount(x: int) -> int { return popcnt(x) }
+pure fn __std_math_leading_zeros(x: int) -> int { return clz(x) }
+pure fn __std_math_trailing_zeros(x: int) -> int { return ctz(x) }
+pure fn __std_math_parity(x: int) -> int { return parity(x) }
 pure fn __std_math_catalan(n: int) -> int {
     if n <= 0 { return 1 }
-    return div_or(binom(2 * n, n), n + 1, 1)
+    return div_or(__std_math_binom(2 * n, n), n + 1, 1)
+}
+pure fn __std_math_fib(n: int) -> int {
+    if n <= 0 { return 0 }
+    if n <= 1 { return 1 }
+    let mut a = 0
+    let mut b = 1
+    for _ in 2..(n + 1) {
+        let c = a + b
+        a = b
+        b = c
+    }
+    return b
+}
+pure fn __std_math_factorial(n: int) -> int {
+    if n < 0 { return 0 }
+    let mut r = 1
+    let mut i = 2
+    while i <= n {
+        r = r * i
+        i = i + 1
+    }
+    return r
+}
+pure fn __std_math_binom(n: int, k: int) -> int {
+    if k < 0 or k > n { return 0 }
+    if k == 0 or k == n { return 1 }
+    let mut res = 1
+    let mut i = 1
+    while i <= k {
+        res = res * (n - k + i) / i
+        i = i + 1
+    }
+    return res
 }
 pure fn __std_math_lucas(n: int) -> int {
     if n <= 0 { return 2 }
@@ -729,6 +1053,215 @@ pure fn __std_math_tribonacci(n: int) -> int {
         c = d
     }
     return c
+}
+pure fn __std_math_hypot(x: f64, y: f64) -> f64 {
+    return fsqrt(x * x + y * y)
+}
+pure fn __std_math_dist(x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    return __std_math_hypot(x2 - x1, y2 - y1)
+}
+pure fn __std_math_clamp_int(x: int, lo: int, hi: int) -> int {
+    return clamp(x, lo, hi)
+}
+pure fn __std_math_frac_part(x: f64) -> f64 {
+    return x - ftrunc(x)
+}
+pure fn __std_math_int_part(x: f64) -> f64 {
+    return ftrunc(x)
+}
+pure fn __std_math_round_even(x: f64) -> f64 {
+    let fl = ffloor(x)
+    let d = x - fl
+    if d > 0.5 { return fl + 1.0 }
+    if d < 0.5 { return fl }
+    let n = float_to_int(fl)
+    if (n & 1) != 0 { return fl + 1.0 }
+    return fl
+}
+pure fn __std_math_float_exponent(x: f64) -> int {
+    let b = float_to_bits(x)
+    let e = (b >> 52) & 2047
+    if e == 2047 { return 0 }
+    if e == 0 { return -1074 }
+    return e - 1023
+}
+pure fn __std_math_float_mantissa_bits(x: f64) -> int {
+    return float_to_bits(x) & 0x000FFFFFFFFFFFFF
+}
+pure fn __std_math_float_is_finite(f: f64) -> bool {
+    let b = float_to_bits(f)
+    return ((b >> 52) & 2047) != 2047
+}
+pure fn __std_math_float_is_nan(f: f64) -> bool {
+    let b = float_to_bits(f)
+    return ((b >> 52) & 2047) == 2047 and ((b & 0x000FFFFFFFFFFFFF) != 0)
+}
+pure fn __std_math_float_is_inf(f: f64) -> bool {
+    let b = float_to_bits(f)
+    return ((b >> 52) & 2047) == 2047 and ((b & 0x000FFFFFFFFFFFFF) == 0)
+}
+pure fn __std_math_float_is_negative(f: f64) -> bool {
+    return (float_to_bits(f) >> 63) != 0
+}
+pure fn __std_math_float_class(f: f64) -> int {
+    let b = float_to_bits(f)
+    let exp = (b >> 52) & 2047
+    let mant = b & 0x000FFFFFFFFFFFFF
+    if exp == 2047 {
+        if mant == 0 { return if (b >> 63) != 0 { 2 } else { 1 } }
+        return 0
+    }
+    let neg = (b >> 63) != 0
+    if exp == 0 { return if neg { 8 } else { 7 } }
+    if mant == 0 { return if neg { 6 } else { 5 } }
+    return if neg { 4 } else { 3 }
+}
+pure fn __std_math_float_min(f: f64) -> f64 {
+    return bits_to_float(0x0010000000000000)
+}
+pure fn __std_math_float_max(f: f64) -> f64 {
+    return bits_to_float(0x7FE0000000000000)
+}
+pure fn __std_math_float_epsilon(f: f64) -> f64 {
+    return bits_to_float(0x3F00000000000000)
+}
+pure fn __std_math_float_is_power_of_two(f: f64) -> bool {
+    let b = float_to_bits(f)
+    if b == 0 { return false }
+    let exp = (b >> 52) & 2047
+    if exp == 2047 { return false }
+    return (b & 0x000FFFFFFFFFFFFF) == 0
+}
+pure fn __std_math_float_next(x: f64, y: f64) -> f64 {
+    let ux = float_to_bits(x)
+    let uy = float_to_bits(y)
+    if ux == 0x7FF8000000000000 { return y }
+    if ux == 0xFFF8000000000000 { return y }
+    if ux == uy { return x }
+    let sx = (ux >> 63) & 1
+    let sy = (uy >> 63) & 1
+    let ax = ux & 0x7FFFFFFFFFFFFFFF
+    let ay = uy & 0x7FFFFFFFFFFFFFFF
+    if sx != sy {
+        if ax > ay {
+            return bits_to_float((ux & 0x8000000000000000) | (ax - 1))
+        }
+        return bits_to_float((uy & 0x8000000000000000) | (ay - 1))
+    }
+    if sx == 0 {
+        if ay > ax { return bits_to_float((ux & 0x8000000000000000) | (ax + 1)) }
+        return bits_to_float((ux & 0x8000000000000000) | (ax - 1))
+    }
+    if ay < ax { return bits_to_float((ux & 0x8000000000000000) | (ax - 1)) }
+    return bits_to_float((ux & 0x8000000000000000) | (ax + 1))
+}
+pure fn __std_math_float_prev(x: f64, y: f64) -> f64 {
+    let ux = float_to_bits(x)
+    let sx = (ux >> 63) & 1
+    let ax = ux & 0x7FFFFFFFFFFFFFFF
+    if sx == 0 {
+        if ax == 0 { return bits_to_float(0x8000000000000000) }
+        return bits_to_float((ux & 0x8000000000000000) | (ax - 1))
+    }
+    return bits_to_float((ux & 0x8000000000000000) | (ax + 1))
+}
+pure fn __std_math_fmod(x: f64, y: f64) -> f64 {
+    if y == 0.0 { return 0.0 }
+    let q = ftrunc(x / y)
+    return x - q * y
+}
+pure fn __std_math_remainder(x: f64, y: f64) -> f64 {
+    if y == 0.0 { return 0.0 }
+    let n = fround(x / y)
+    return x - n * y
+}
+pure fn __std_math_frexp(x: f64) -> int {
+    let b = float_to_bits(x)
+    let e = (b >> 52) & 2047
+    if e == 2047 or b == 0 { return 0 }
+    return e - 1022
+}
+pure fn __std_math_ldexp(m: f64, e: int) -> f64 {
+    if e >= -1022 and e <= 1023 {
+        return m * bits_to_float((e + 1023) << 52)
+    }
+    if e > 0 {
+        return m * __std_math_exp_approx(0.6931471805599453 * int_to_float(e))
+    }
+    let mag = 0 - e
+    return m * __std_math_exp_approx(0.0 - 0.6931471805599453 * int_to_float(mag))
+}
+pure fn __std_math_gamma_approx(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    if x < 0.5 {
+        return 3.141592653589793 / (__std_math_sin_rad(3.141592653589793 * x) * __std_math_gamma_approx(1.0 - x))
+    }
+    let mut z = x - 1.0
+    let mut ser = 0.99999999999980993
+    ser = ser + 676.5203681218851 / (z + 1.0)
+    ser = ser - 1259.1392167224028 / (z + 2.0)
+    ser = ser + 771.32342877765313 / (z + 3.0)
+    ser = ser - 176.61502916214059 / (z + 4.0)
+    ser = ser + 12.507343278686905 / (z + 5.0)
+    ser = ser - 0.13857109526572012 / (z + 6.0)
+    ser = ser + 0.000009984369578019572 / (z + 7.0)
+    ser = ser + 0.00000000015056327351493116 / (z + 8.0)
+    let t = z + 7.5
+    return 2.5066282746310005 * __std_math_exp_approx((z + 0.5) * __std_math_ln_approx(t) - t) * ser
+}
+pure fn __std_math_erf_approx(x: f64) -> f64 {
+    let ax = fabs(x)
+    let t = 1.0 / (1.0 + 0.3275911 * ax)
+    let mut p = 1.061405429 * t - 1.453152027
+    p = p * t + 1.421413741
+    p = p * t - 0.284496736
+    p = p * t + 0.254829592
+    let ans = 1.0 - p * t * __std_math_exp_approx(0.0 - ax * ax)
+    if x < 0.0 { return 0.0 - ans }
+    return ans
+}
+pure fn __std_math_erfc_approx(x: f64) -> f64 {
+    return 1.0 - __std_math_erf_approx(x)
+}
+pure fn __std_math_lgamma_approx(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    return __std_math_ln_approx(__std_math_gamma_approx(x))
+}
+pure fn __std_math_copysign_f(x: f64, y: f64) -> f64 {
+    return copysign(x, y)
+}
+pure fn __std_math_fdim(x: f64, y: f64) -> f64 {
+    return fmax(x - y, 0.0)
+}
+pure fn __std_math_fmin(x: f64, y: f64) -> f64 {
+    return fmin(x, y)
+}
+pure fn __std_math_fmax(x: f64, y: f64) -> f64 {
+    return fmax(x, y)
+}
+pure fn __std_math_fma_f(a: f64, b: f64, c: f64) -> f64 {
+    return fma(a, b, c)
+}
+pure fn __std_math_fsqrt_f(x: f64) -> f64 {
+    return fsqrt(x)
+}
+pure fn __std_math_fabs(x: f64) -> f64 {
+    return fabs(x)
+}
+pure fn __std_math_fceil(x: f64) -> f64 {
+    return fceil(x)
+}
+pure fn __std_math_ffloor(x: f64) -> f64 {
+    return ffloor(x)
+}
+pure fn __std_math_ftrunc(x: f64) -> f64 {
+    return ftrunc(x)
+}
+pure fn __std_math_fround(x: f64) -> f64 {
+    return fround(x)
+}
+pure fn __std_math_rsqrt_fast(x: f64) -> f64 {
+    return rsqrt_fast(x)
 }
 "#,
     },
