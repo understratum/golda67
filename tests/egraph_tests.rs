@@ -30,6 +30,12 @@ fn not(a: SirExpr) -> SirExpr {
         expr: Box::new(a),
     }
 }
+fn neg(a: SirExpr) -> SirExpr {
+    SirExpr::Unary {
+        op: UnaryOp::Neg,
+        expr: Box::new(a),
+    }
+}
 fn local() -> LocalSlot {
     LocalSlot {
         name: "x".into(),
@@ -101,4 +107,55 @@ fn recycled_egraph_saturates_and_extracts_optimizations() {
         "~x & y must extract to an AndNot node (BMI1), got {:?}",
         d3_out
     );
+}
+
+#[test]
+fn recycled_egraph_expanded_rule_library() {
+    // New rules added on top of the recycled engine: identity/all-ones for
+    // bitwise ops, sign normalization for add/sub, and shift strength
+    // reduction into LEA. Each must saturate and extract the cheaper form.
+    let cpu = CpuFeatures::baseline();
+
+    let cases: Vec<(String, SirExpr, Box<dyn Fn(&SirExpr) -> bool>)> = vec![
+        // x & 0 -> 0
+        ("x & 0", bin(BinOp::BitAnd, v(0), i(0)), Box::new(|e| matches!(e, SirExpr::Int(0)))),
+        // x | -1 -> -1
+        ("x | -1", bin(BinOp::BitOr, v(0), i(-1)), Box::new(|e| matches!(e, SirExpr::Int(-1)))),
+        // 0 - x -> -x
+        ("0 - x", bin(BinOp::Sub, i(0), v(0)), Box::new(|e| matches!(e, SirExpr::Unary { op: UnaryOp::Neg, .. }))),,
+        // x + (-y) -> x - y
+        (
+            "x + (-y)",
+            bin(BinOp::Add, v(0), neg(v(1))),
+            Box::new(|e| matches!(e, SirExpr::Binary { op: BinOp::Sub, .. })),
+        ),
+        // x << 1 -> LEA [x*2]
+        ("x << 1", bin(BinOp::Shl, v(0), i(1)), Box::new(|e| matches!(e, SirExpr::Lea { .. }))),
+        // x << 3 -> LEA [x*8]
+        ("x << 3", bin(BinOp::Shl, v(0), i(3)), Box::new(|e| matches!(e, SirExpr::Lea { .. }))),
+    ];
+
+    for (name, expr, pred) in cases {
+        let mut fun = function(
+            &format!("egraph_{name}"),
+            Type::int(),
+            vec![local(); 2],
+            vec![SirStmt::Return(Some(expr))],
+        );
+        let mut report = SuperoptReport::default();
+        golda::egraph::saturate_function_egraph(&mut fun, &cpu, &mut report);
+        assert!(
+            report.egraph_saturations >= 1,
+            "{name}: recycled E-graph must produce unions (got {})",
+            report.egraph_saturations
+        );
+        let SirStmt::Return(Some(out)) = &fun.body[0] else {
+            unreachable!()
+        };
+        assert!(
+            has_node(out, &pred),
+            "{name}: expected optimized form, got {:?}",
+            out
+        );
+    }
 }
