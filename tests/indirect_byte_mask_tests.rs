@@ -139,7 +139,7 @@ fn call_boundaries_apply_checked_byte_effects_without_initializing_neighbours(){
 }
 #[test]
 fn repeated_allocation_site_creates_a_fresh_snapshot_each_iteration(){
-    let test=p(vec![Type::OwnedBuf,slice(byte()),Type::int()],vec![SirStmt::ForRange {iter_slot:2,start:i(0),end:i(3),body:vec![bind(0,c(StdFn::AllocBuf,vec![i(2)])),bind(1,c(StdFn::SliceFromBuf,vec![v(0),i(2)])),e(get(v(1),i(0))),e(c(StdFn::FreeBuf,vec![v(0)]))]},ret(i(0))]);good(&test);
+    let test=p(vec![Type::OwnedBuf,slice(byte()),Type::int()],vec![SirStmt::ForRange {iter_slot:2,start:i(0),end:i(3),body:vec![bind(0,c(StdFn::AllocBuf,vec![i(2)])),bind(1,c(StdFn::SliceFromBuf,vec![v(0),i(2)])),e(get(v(1),i(0))),e(c(StdFn::FreeBuf,vec![v(0)]))],is_parallel:false},ret(i(0))]);good(&test);
 }
 #[test]
 fn old_raw_snapshot_cannot_be_revived_by_rebinding_the_owner(){

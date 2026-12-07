@@ -170,6 +170,7 @@ fn raw_type_bounds_arity_missing_callee_and_unary_errors_match_tree() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn deterministic_generated_tree_vm_o0_o3_native_corpus() {
     use golda::cpu::CpuFeatures;
