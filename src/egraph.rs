@@ -518,13 +518,27 @@ impl EGraph {
                                     if cb == Some(0) {
                                         self.copy_class_into(ra, cid, &mut pending);
                                     }
-                                    // `(x ^ y) ^ y -> x`
-                                    for an in &self.classes[ra].nodes {
-                                        if let ENode::Bin(BinOp::BitXor, x, y) = *an {
-                                            if self.find(y) == rb {
-                                                self.copy_class_into(self.find(x), cid, &mut pending);
-                                            } else if self.find(x) == rb {
-                                                self.copy_class_into(self.find(y), cid, &mut pending);
+                                    // `(x ^ y) ^ y -> x`. BitXor is commutative and its
+                                    // operands are canonicalized (swapped by id), so the
+                                    // inner `(x ^ y)` may sit on either side of the
+                                    // outer node. Check both operand classes for the
+                                    // inner pattern and match against the other operand.
+                                    for (side, other) in [(ra, rb), (rb, ra)] {
+                                        for an in &self.classes[side].nodes {
+                                            if let ENode::Bin(BinOp::BitXor, x, y) = *an {
+                                                if self.find(y) == other {
+                                                    self.copy_class_into(
+                                                        self.find(x),
+                                                        cid,
+                                                        &mut pending,
+                                                    );
+                                                } else if self.find(x) == other {
+                                                    self.copy_class_into(
+                                                        self.find(y),
+                                                        cid,
+                                                        &mut pending,
+                                                    );
+                                                }
                                             }
                                         }
                                     }
