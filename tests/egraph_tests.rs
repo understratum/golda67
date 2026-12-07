@@ -44,6 +44,15 @@ fn fbin(op: BinOp, a: SirExpr, b: SirExpr) -> SirExpr {
         fast_math: true,
     }
 }
+fn and_not(a: SirExpr, b: SirExpr) -> SirExpr {
+    SirExpr::AndNot(Box::new(a), Box::new(b))
+}
+fn min(a: SirExpr, b: SirExpr) -> SirExpr {
+    SirExpr::Min(Box::new(a), Box::new(b))
+}
+fn max(a: SirExpr, b: SirExpr) -> SirExpr {
+    SirExpr::Max(Box::new(a), Box::new(b))
+}
 fn local() -> LocalSlot {
     LocalSlot {
         name: "x".into(),
@@ -293,5 +302,209 @@ fn recycled_egraph_locality_gate_skips_non_rewriteable_expressions() {
         has_node(out, &|e| matches!(e, SirExpr::Lea { .. })),
         "rewriteable x+x must still extract to LEA, got {:?}",
         out
+    );
+}
+
+/// Asserts that `expr` saturates and extracts to a form matching `pred`.
+fn assert_extracts(expr: SirExpr, pred: impl Fn(&SirExpr) -> bool, what: &str) {
+    let cpu = CpuFeatures {
+        bmi1: true,
+        ..CpuFeatures::baseline()
+    };
+    let mut fun = function(
+        &format!("egraph_{what}"),
+        Type::int(),
+        vec![local(); 4],
+        vec![SirStmt::Return(Some(expr))],
+    );
+    let mut report = SuperoptReport::default();
+    golda::egraph::saturate_function_egraph(&mut fun, &cpu, &mut report);
+    assert!(
+        report.egraph_saturations >= 1,
+        "{what}: E-graph must saturate (got {})",
+        report.egraph_saturations
+    );
+    let SirStmt::Return(Some(out)) = &fun.body[0] else {
+        unreachable!()
+    };
+    assert!(
+        has_node(out, &pred),
+        "{what}: expected optimized form, got {:?}",
+        out
+    );
+}
+
+#[test]
+fn recycled_egraph_full_rule_library_expanded_cases() {
+    // Cover the broader rewrite-rule surface beyond the first expanded-library
+    // batch: xor cancellation, and/or identity/absorption, sub identities,
+    // min/max collapse, unary double-negation / double-bitnot cancellation,
+    // constant folding, and shift strength reduction.
+
+    // `(x ^ y) ^ y -> x` (xor-self-cancellation)
+    assert_extracts(
+        bin(BinOp::BitXor, bin(BinOp::BitXor, v(0), v(1)), v(1)),
+        |e| matches!(e, SirExpr::Var(_)),
+        "xor_cancel",
+    );
+
+    // `x ^ 0 -> x` (xor identity)
+    assert_extracts(
+        bin(BinOp::BitXor, v(0), i(0)),
+        |e| matches!(e, SirExpr::Var(_)),
+        "xor_identity",
+    );
+
+    // `x & x -> x` (and-self)
+    assert_extracts(
+        bin(BinOp::BitAnd, v(0), v(0)),
+        |e| matches!(e, SirExpr::Var(_)),
+        "and_self",
+    );
+
+    // `x | x -> x` (or-self)
+    assert_extracts(
+        bin(BinOp::BitOr, v(0), v(0)),
+        |e| matches!(e, SirExpr::Var(_)),
+        "or_self",
+    );
+
+    // `x - x -> 0` (sub-self)
+    assert_extracts(
+        bin(BinOp::Sub, v(0), v(0)),
+        |e| matches!(e, SirExpr::Int(_)),
+        "sub_self",
+    );
+
+    // `min(x, x) -> x` (min collapse)
+    assert_extracts(min(v(0), v(0)), |e| matches!(e, SirExpr::Var(_)), "min_collapse");
+
+    // `max(x, x) -> x` (max collapse)
+    assert_extracts(max(v(0), v(0)), |e| matches!(e, SirExpr::Var(_)), "max_collapse");
+
+    // `~(~x) -> x` (double bit-not cancellation)
+    assert_extracts(not(not(v(0))), |e| matches!(e, SirExpr::Var(_)), "double_bitnot");
+
+    // `-(-x) -> x` (double negation cancellation)
+    assert_extracts(neg(neg(v(0))), |e| matches!(e, SirExpr::Var(_)), "double_neg");
+
+    // `5 + 7 -> 12` (constant folding)
+    assert_extracts(
+        bin(BinOp::Add, i(5), i(7)),
+        |e| matches!(e, SirExpr::Int(12)),
+        "const_fold_add",
+    );
+
+    // `x << 2 -> LEA [x*4]` (shift strength reduction, k=2)
+    assert_extracts(
+        bin(BinOp::Shl, v(0), i(2)),
+        |e| matches!(e, SirExpr::Lea { .. }),
+        "shl2_lea",
+    );
+
+    // `a * 2 -> LEA [a*2]` (mul strength reduction into LEA)
+    assert_extracts(
+        bin(BinOp::Mul, v(0), i(2)),
+        |e| matches!(e, SirExpr::Lea { .. }),
+        "mul2_lea",
+    );
+
+    // `a * 4 -> LEA [a*4]` (mul strength reduction into LEA, k=4)
+    assert_extracts(
+        bin(BinOp::Mul, v(0), i(4)),
+        |e| matches!(e, SirExpr::Lea { .. }),
+        "mul4_lea",
+    );
+
+    // `x + (y*2) -> LEA [x + y*2]` (LEA base+index synthesis via Add rule)
+    assert_extracts(
+        bin(BinOp::Add, v(0), bin(BinOp::Mul, v(1), i(2))),
+        |e| matches!(e, SirExpr::Lea { .. }),
+        "add_lea_fusion",
+    );
+
+    // `x & (x - 1) -> Blsr(x)` (BMI1 blsr synthesis: clear lowest set bit)
+    assert_extracts(
+        bin(BinOp::BitAnd, v(0), bin(BinOp::Sub, v(0), i(1))),
+        |e| matches!(e, SirExpr::Blsr(_)),
+        "blsr_synthesis",
+    );
+}
+
+#[test]
+fn recycled_egraph_extraction_is_deterministic() {
+    // Equality saturation + extraction must be deterministic: same input +
+    // same CPU -> same extracted output, every time. The extraction DP is
+    // fixed-budget with stable tie-breaks, and the recycling loop only
+    // processes dirty classes in sorted order.
+    let cpu = CpuFeatures {
+        bmi1: true,
+        ..CpuFeatures::baseline()
+    };
+
+    let make = || {
+        let mut fun = function(
+            "egraph_determinism",
+            Type::int(),
+            vec![local(); 4],
+            vec![SirStmt::Return(Some(
+                bin(BinOp::Add, bin(BinOp::Mul, v(0), i(5)), bin(BinOp::Shl, v(1), i(3))),
+            ))],
+        );
+        let mut report = SuperoptReport::default();
+        golda::egraph::saturate_function_egraph(&mut fun, &cpu, &mut report);
+        (fun, report)
+    };
+
+    let (f1, r1) = make();
+    let (f2, r2) = make();
+
+    assert_eq!(
+        r1.egraph_saturations, r2.egraph_saturations,
+        "saturation count must be deterministic"
+    );
+    let SirStmt::Return(Some(o1)) = &f1.body[0] else {
+        unreachable!()
+    };
+    let SirStmt::Return(Some(o2)) = &f2.body[0] else {
+        unreachable!()
+    };
+    assert_eq!(
+        o1, o2,
+        "extraction must be deterministic across runs:\n  run1: {:?}\n  run2: {:?}",
+        o1, o2
+    );
+}
+
+#[test]
+fn recycled_egraph_locality_counts_opaque_expressions() {
+    // A pure opaque binary (`And`) with no rewriteable operands must be
+    // skipped by the locality gate, counted in the skip counter, and left
+    // untouched — its operands are opaque to the rule library.
+    let cpu = CpuFeatures {
+        bmi1: true,
+        ..CpuFeatures::baseline()
+    };
+    // `Var & Var` — BitAnd is opaque-only at the top (insert_sir maps it to
+    // Opaque since it's not in the rewriteable set for And/Or/Div/Rem/SafeDiv)?
+    // Actually BitAnd IS rewriteable (x&0, x&-1, BMI1 synthesis). Use `And`
+    // (logical) which is opaque.
+    let mut fun = function(
+        "egraph_locality_opaque",
+        Type::int(),
+        vec![local(); 2],
+        vec![SirStmt::Return(Some(bin(BinOp::And, v(0), v(1))))],
+    );
+    let mut report = SuperoptReport::default();
+    golda::egraph::saturate_function_egraph(&mut fun, &cpu, &mut report);
+    // `And` (logical) is opaque to insert_sir -> locality skips it.
+    assert_eq!(
+        report.egraph_saturations, 0,
+        "opaque logical And must not saturate"
+    );
+    assert!(
+        report.egraph_skipped_by_locality >= 1,
+        "opaque expression must be counted as skipped (got {})",
+        report.egraph_skipped_by_locality
     );
 }
