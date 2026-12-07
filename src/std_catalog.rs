@@ -3203,6 +3203,7 @@ fn __std_io_format_bool(out: &mut [int], b: bool) -> int {
     return 4
 }
 fn __std_io_format_float_fixed(out: &mut [int], f: f64, prec: int) -> int {
+    let mut prec = prec
     if prec < 0 { prec = 0 }
     if prec > 18 { prec = 18 }
     let mut p10 = 1
@@ -3254,6 +3255,7 @@ fn __std_io_format_float_fixed(out: &mut [int], f: f64, prec: int) -> int {
     return total
 }
 fn __std_io_format_int_padded(out: &mut [int], n: int, width: int, pad: int) -> int {
+    let mut width = width
     let neg = n < 0
     let mut v = n
     if neg { v = 0 - v }
@@ -3281,6 +3283,7 @@ fn __std_io_format_int_padded(out: &mut [int], n: int, width: int, pad: int) -> 
     return width
 }
 fn __std_io_format_hex_padded(out: &mut [int], n: int, width: int, pad: int) -> int {
+    let mut width = width
     let neg = n < 0
     let mut v = n
     if neg { v = 0 - v }
@@ -3578,6 +3581,7 @@ pure fn __std_io_unique_count(buf: &[int]) -> int {
 
 // ---- padding / fill ----
 fn __std_io_pad_left(out: &mut [int], content: &[int], width: int, pad: int) -> int {
+    let mut width = width
     let clen = len(content)
     if clen > width { width = clen }
     if width > len(out) { return 0 }
@@ -3595,6 +3599,7 @@ fn __std_io_pad_left(out: &mut [int], content: &[int], width: int, pad: int) -> 
     return i
 }
 fn __std_io_pad_right(out: &mut [int], content: &[int], width: int, pad: int) -> int {
+    let mut width = width
     let clen = len(content)
     if clen > width { width = clen }
     if width > len(out) { return 0 }
