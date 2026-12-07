@@ -3226,7 +3226,7 @@ fn __std_io_format_float_fixed(out: &mut [int], f: f64, prec: int) -> int {
         t = t / 10
     }
     if pos >= 0 { out[pos] = 48 }
-    let int_len = if n > prec { n - prec } else if prec > 0 { 1 } else { n }
+    let int_len = if n > prec { n - prec } else { if prec > 0 { 1 } else { n } }
     let sign_len = if neg { 1 } else { 0 }
     let dot_len = if prec > 0 { 1 } else { 0 }
     let total = sign_len + int_len + dot_len + prec
