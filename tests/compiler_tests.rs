@@ -5418,6 +5418,68 @@ fn test_await_folds_after_poll_ready_after_one() {
     assert_eq!(code, 7, "await must fold to the constant after run() drives a ready_after=2 task");
 }
 
+// ===================== Async on Windows (cross-compile) =====================
+// The cooperative scheduler (`__rt_sched_spawn/poll/value/yield/select/run`)
+// and async channels (`__rt_chan_*`) are platform-independent: pure x86-64
+// memory manipulation over a BSS state block with NO syscalls. The same
+// helper bytes are emitted for Windows x86-64, so `async`/`.await`/`std.sched`
+// and `std.chan` cross-compile to a valid PE32+. (Async I/O polling —
+// `__rt_sched_io_poll`, which uses a Linux `ppoll` syscall — is step 2.)
+
+#[test]
+fn test_async_cross_compiles_to_windows() {
+    // A pipeline with multiple `.await`s exercises the cooperative scheduler
+    // helpers (`__rt_sched_spawn`, `__rt_sched_value`). Cross-compiled to
+    // Windows it must produce a valid PE32+ image.
+    let src = r#"
+        async fn add(a: int, b: int) -> int {
+            return a + b
+        }
+        async fn pipeline(n: int) -> int {
+            let x = add(n, 1).await
+            let y = add(x, 2).await
+            let z = add(y, 3).await
+            return z
+        }
+        fn main() -> int {
+            let r = pipeline(10).await
+            return r
+        }
+        "#;
+    let artifact = compile_source_with_cpu(src, TargetOs::WindowsX86_64, CpuFeatures::native())
+        .expect("async pipeline must cross-compile to Windows");
+    assert_eq!(&artifact.bytes[0..2], b"MZ", "async pipeline must produce a PE32+ image");
+}
+
+#[test]
+fn test_sched_and_channels_cross_compile_to_windows() {
+    // `std.sched` (spawn/poll/value/select) and `std.chan` (create/send/
+    // receive/close) all route through the platform-independent cooperative
+    // scheduler + channel helpers. Cross-compiled to Windows they must
+    // produce a valid PE32+ image.
+    let src = r#"
+        fn main() -> int {
+            let a = std.sched.spawn(1, 11)
+            let b = std.sched.spawn(1, 22)
+            let s = std.sched.select2(&a, &b)
+            let v = std.sched.value(&a)
+            std.sched.free(a)
+            std.sched.free(b)
+            let c = std.chan.create()
+            std.chan.send(&c, 99)
+            let got = std.chan.receive(&c)
+            std.chan.close(c)
+            if s != 0 { return 1 }
+            if v != 11 { return 2 }
+            if got != 99 { return 3 }
+            return 0
+        }
+        "#;
+    let artifact = compile_source_with_cpu(src, TargetOs::WindowsX86_64, CpuFeatures::native())
+        .expect("sched+channels must cross-compile to Windows");
+    assert_eq!(&artifact.bytes[0..2], b"MZ", "sched+channels must produce a PE32+ image");
+}
+
 #[test]
 fn test_value_folds_to_constant_after_run() {
     // Phase-5: `sched_value(&f)` on a provably-ready task folds to the stored

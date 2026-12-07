@@ -309,6 +309,36 @@ pub(crate) fn helper(name: &str) -> Helper {
             vec![],
             vec![],
         ),
+        // Phase-2 cooperative scheduler + async channels are platform-
+        // independent: pure x86-64 memory manipulation over a BSS state block
+        // (base passed in `r10`), with NO syscalls. The same helper bytes work
+        // on Linux and Windows x86-64 (identical ISA, identical register
+        // convention). Reuse the Linux byte constants directly so `async` /
+        // `.await` / channels execute natively on Windows.
+        "__rt_sched_spawn" | "__rt_sched_poll" | "__rt_sched_value"
+        | "__rt_sched_yield" | "__rt_sched_select2" | "__rt_sched_select3"
+        | "__rt_sched_run" | "__rt_sched_cancel" => (
+            crate::async_scheduler_x86::helper(name),
+            vec![],
+            vec![],
+        ),
+        "__rt_chan_create" | "__rt_chan_send" | "__rt_chan_receive"
+        | "__rt_chan_close" => (
+            crate::async_channels_x86::helper(name),
+            vec![],
+            vec![],
+        ),
+        // `__rt_sched_io_poll` (the async I/O driver) is Linux-only: it uses a
+        // raw `ppoll(271)` syscall. Step-1 scope covers the cooperative
+        // scheduler (computation-only futures); async I/O polling on Windows is
+        // step 2. Emit a deterministic stub that reports "nothing ready" so
+        // async-I/O programs still cross-compile and run (the I/O operation
+        // simply does not progress until step 2 provides a Win32 driver).
+        "__rt_sched_io_poll" => (
+            vec![0x31, 0xC0, 0xC3], // xor eax, eax; ret  (0 fds ready)
+            vec![],
+            vec![],
+        ),
         _ => unreachable!("Windows helper without verified target support: {name}"),
     }
 }
