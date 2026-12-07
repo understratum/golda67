@@ -137,7 +137,7 @@ fn recycled_egraph_expanded_rule_library() {
         // x | -1 -> -1
         ("x | -1", bin(BinOp::BitOr, v(0), i(-1)), Box::new(|e| matches!(e, SirExpr::Int(-1)))),
         // 0 - x -> -x
-        ("0 - x", bin(BinOp::Sub, i(0), v(0)), Box::new(|e| matches!(e, SirExpr::Unary { op: UnaryOp::Neg, .. }))),,
+        ("0 - x", bin(BinOp::Sub, i(0), v(0)), Box::new(|e| matches!(e, SirExpr::Unary { op: UnaryOp::Neg, .. }))),
         // x + (-y) -> x - y
         (
             "x + (-y)",
