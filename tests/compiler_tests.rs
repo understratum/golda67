@@ -47,7 +47,7 @@ fn host_bin_ext() -> &'static str {
 
 fn exec_bin_retry_etxtbsy(bin_path: impl AsRef<std::ffi::OsStr>) -> std::process::Output {
     for attempt in 0..20 {
-        match Command::new(bin_path).output() {
+        match Command::new(&bin_path).output() {
             Ok(out) => return out,
             Err(e) if e.raw_os_error() == Some(26) && attempt < 19 => {
                 std::thread::sleep(std::time::Duration::from_millis(2));
