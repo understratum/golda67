@@ -894,7 +894,7 @@ pure fn __std_math_sin_fixed(deg: int) -> int {
     let x2 = x * (180 - x)
     let den = 40500 - x2
     if den == 0 { return 0 }
-    let q = 4000000 * x2 / den
+    let q = div_or(4000000 * x2, den, 0)
     if neg { return 0 - q }
     return q
 }
@@ -934,13 +934,13 @@ pure fn __std_math_totient(n_in: int) -> int {
     let mut res = n
     let mut p = 2
     while p * p <= n {
-        if (n % p) == 0 {
-            while (n % p) == 0 { n = n / p }
-            res = res - res / p
+        if mod_or(n, p, 0) == 0 {
+            while mod_or(n, p, 0) == 0 { n = div_or(n, p, 0) }
+            res = res - div_or(res, p, 0)
         }
         p = p + 1
     }
-    if n > 1 { res = res - res / n }
+    if n > 1 { res = res - div_or(res, n, 0) }
     return res
 }
 pure fn __std_math_gcd_all(a: int, b: int, c: int) -> int {
@@ -953,8 +953,8 @@ pure fn __std_math_is_prime(n: int) -> bool {
     if (n % 3) == 0 { return false }
     let mut i = 5
     while i * i <= n {
-        if (n % i) == 0 { return false }
-        if (n % (i + 2)) == 0 { return false }
+        if mod_or(n, i, 0) == 0 { return false }
+        if mod_or(n, i + 2, 0) == 0 { return false }
         i = i + 6
     }
     return true
@@ -1018,7 +1018,7 @@ pure fn __std_math_binom(n: int, k: int) -> int {
     let mut res = 1
     let mut i = 1
     while i <= k {
-        res = res * (n - k + i) / i
+        res = div_or(res * (n - k + i), i, 0)
         i = i + 1
     }
     return res
