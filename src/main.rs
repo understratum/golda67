@@ -81,6 +81,7 @@ mod color {
 }
 
 fn print_help() {
+    println!(
         "{} — Super-Comptime @fn & Self-Hosting Intrinsics, Strictly LL(1), Zero-Vtable Static Traits & `impl`, Zero-Copy `str`/`&[T]` ADTs, Zero-Annotation Futamura Engine, Bounded Generics, `defer`/`errdefer`, Built-in `golda test`
 Written in 100% Safe Rust (`#![forbid(unsafe_code)]`) | Native Linux ELF64 (x86_64 / AArch64 / RISC-V64) & Windows PE32+
 

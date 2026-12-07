@@ -30,7 +30,7 @@ pub struct Kernel { owner:u64, nodes:Vec<Term>, depths:Vec<usize>, fuel:usize, m
 impl Default for Kernel {fn default()->Self{Self::new(100_000,1_000_000)}}
 impl Kernel {
     pub fn new(max_nodes:usize,fuel:usize)->Self {
-        let owner=NEXT.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).expect("dependent kernel identity exhaustion");
+        let owner=NEXT.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).expect("dependent kernel identity exhaustion");
         Self {owner,nodes:Vec::new(),depths:Vec::new(),fuel,max_nodes:max_nodes.min(100_000)}
     }
     fn tick(&mut self)->Result<()> {self.fuel=self.fuel.checked_sub(1).ok_or(Error::Fuel)?;Ok(())}
