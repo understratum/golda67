@@ -774,46 +774,68 @@ impl EGraph {
 
     fn node_cost(&self, node: &ENode, costs: &[u64], cpu: &CpuFeatures) -> u64 {
         let get = |id: EClassId| costs[self.find(id)];
+        // Calibrated scalar cost aligned with `crate::cost_model::profile_sir_expr`
+        // (uops.info-calibrated): `code_bytes * 10 + latency`. Instruction count
+        // dominates; latency only breaks ties (and reflects genuinely slow ops
+        // like division). This makes extraction pick the genuinely cheaper form
+        // and, being accurate, reduces the saturation depth needed to find it.
+        let cost = |code_bytes: u32, latency: u32| code_bytes as u64 * 10 + latency as u64;
         match *node {
-            ENode::Int(_) | ENode::Bool(_) | ENode::FloatBits(_) => 2,
-            ENode::Var(_) => 3,
+            ENode::Int(_) | ENode::Bool(_) | ENode::FloatBits(_) => cost(5, 0),
+            ENode::Var(_) => cost(3, 1),
             ENode::Lea { base, index, .. } => {
-                12 + base.map_or(0, get).saturating_add(get(index))
+                cost(4, 1) + base.map_or(0, get).saturating_add(get(index))
             }
             ENode::AndNot(a, b) => {
-                let op = if cpu.bmi1 { 11 } else { 22 };
-                op + get(a).saturating_add(get(b))
+                let (b, l) = if cpu.bmi1 { (5, 1) } else { (6, 2) };
+                cost(b, l) + get(a).saturating_add(get(b))
             }
             ENode::Blsr(a) | ENode::Blsi(a) => {
-                let op = if cpu.bmi1 { 11 } else { 22 };
-                op + get(a)
+                let (b, l) = if cpu.bmi1 { (5, 1) } else { (6, 2) };
+                cost(b, l) + get(a)
             }
             ENode::Fma(a, b, c) => {
-                let op = if cpu.fma { 32 } else { 95 };
-                op + get(a).saturating_add(get(b)).saturating_add(get(c))
+                cost(5, 4)
+                    + get(a)
+                    .saturating_add(get(b))
+                    .saturating_add(get(c))
             }
-            ENode::Popcnt(a) => (if cpu.popcnt { 25 } else { 90 }) + get(a),
-            ENode::Abs(a) => 18 + get(a),
-            ENode::Min(a, b) | ENode::Max(a, b) => 18 + get(a).saturating_add(get(b)),
-            ENode::Unary(_, a) => 12 + get(a),
+            ENode::Popcnt(a) => {
+                let (b, l) = if cpu.popcnt { (5, 3) } else { (48, 12) };
+                cost(b, l) + get(a)
+            }
+            ENode::Abs(a) => cost(7, 2) + get(a),
+            ENode::Min(a, b) | ENode::Max(a, b) => {
+                cost(7, 2) + get(a).saturating_add(get(b))
+            }
+            ENode::Unary(_, a) => cost(3, 1) + get(a),
             ENode::Bin(op, a, b) => {
-                let self_c = match op {
-                    BinOp::Add | BinOp::Sub | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => 14,
-                    BinOp::Shl | BinOp::Shr => if cpu.bmi2 { 13 } else { 18 },
-                    BinOp::Mul => 34,
-                    _ => 18,
+                let (b, l) = match op {
+                    BinOp::Add | BinOp::Sub | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                        (3, 1)
+                    }
+                    BinOp::Shl | BinOp::Shr => {
+                        if cpu.bmi2 {
+                            (5, 1)
+                        } else {
+                            (3, 1)
+                        }
+                    }
+                    BinOp::Mul => (4, 3),
+                    BinOp::Div | BinOp::Rem | BinOp::SafeDiv => (12, 35),
+                    _ => (6, 1),
                 };
-                self_c + get(a).saturating_add(get(b))
+                cost(b, l) + get(a).saturating_add(get(b))
             }
             ENode::FloatBin(op, a, b, _) => {
-                let self_c = match op {
-                    BinOp::Add | BinOp::Sub | BinOp::Mul => 38,
-                    BinOp::Div => 120,
-                    _ => 30,
+                let (b, l) = match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul => (4, 4),
+                    BinOp::Div => (4, 14),
+                    _ => (5, 3),
                 };
-                self_c + get(a).saturating_add(get(b))
+                cost(b, l) + get(a).saturating_add(get(b))
             }
-            ENode::Opaque(_) => 25,
+            ENode::Opaque(_) => cost(25, 4),
         }
     }
 

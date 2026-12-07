@@ -36,10 +36,25 @@ fn neg(a: SirExpr) -> SirExpr {
         expr: Box::new(a),
     }
 }
+fn fbin(op: BinOp, a: SirExpr, b: SirExpr) -> SirExpr {
+    SirExpr::FloatBin {
+        op,
+        lhs: Box::new(a),
+        rhs: Box::new(b),
+        fast_math: true,
+    }
+}
 fn local() -> LocalSlot {
     LocalSlot {
         name: "x".into(),
         ty: Type::int(),
+        qword_count: 1,
+    }
+}
+fn local_float() -> LocalSlot {
+    LocalSlot {
+        name: "x".into(),
+        ty: Type::float(),
         qword_count: 1,
     }
 }
@@ -158,4 +173,64 @@ fn recycled_egraph_expanded_rule_library() {
             out
         );
     }
+}
+
+#[test]
+fn recycled_egraph_calibrated_cost_model_picks_hardware_forms() {
+    // The calibrated cost model (code_bytes * 10 + latency, aligned with
+    // cost_model::profile_sir_expr) must pick genuinely hardware-cheaper
+    // forms: FMA contraction over separate Mul+Add, and hardware popcnt
+    // over a software fallback.
+    let cpu_fma = CpuFeatures {
+        fma: true,
+        ..CpuFeatures::baseline()
+    };
+
+    // (a * b) + c with fast_math -> Fma (1 instruction, latency 4) beats
+    // separate FloatBin Mul + FloatBin Add.
+    let expr = fbin(BinOp::Add, fbin(BinOp::Mul, v(0), v(1)), v(2));
+    let mut fun = function(
+        "egraph_fma",
+        Type::float(),
+        vec![local_float(); 3],
+        vec![SirStmt::Return(Some(expr))],
+    );
+    let mut report = SuperoptReport::default();
+    golda::egraph::saturate_function_egraph(&mut fun, &cpu_fma, &mut report);
+    assert!(
+        report.egraph_saturations >= 1,
+        "FMA contraction must saturate (got {})",
+        report.egraph_saturations
+    );
+    let SirStmt::Return(Some(out)) = &fun.body[0] else {
+        unreachable!()
+    };
+    assert!(
+        has_node(out, &|e| matches!(e, SirExpr::Fma { .. })),
+        "calibrated model must extract Fma, got {:?}",
+        out
+    );
+
+    // Hardware popcnt must beat the software fallback when the CPU has it.
+    let cpu_popcnt = CpuFeatures {
+        popcnt: true,
+        ..CpuFeatures::baseline()
+    };
+    let mut fun2 = function(
+        "egraph_popcnt",
+        Type::int(),
+        vec![local(); 1],
+        vec![SirStmt::Return(Some(SirExpr::Popcnt(Box::new(v(0)))))],
+    );
+    let mut report2 = SuperoptReport::default();
+    golda::egraph::saturate_function_egraph(&mut fun2, &cpu_popcnt, &mut report2);
+    let SirStmt::Return(Some(out2)) = &fun2.body[0] else {
+        unreachable!()
+    };
+    // With popcnt hardware, Popcnt is the cheapest form and stays selected.
+    assert!(
+        has_node(out2, &|e| matches!(e, SirExpr::Popcnt(_))),
+        "calibrated model must keep hardware Popcnt, got {:?}",
+        out2
+    );
 }
