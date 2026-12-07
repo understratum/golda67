@@ -1100,6 +1100,48 @@ fn test_v03_ssa_memssa_dse_sroa_scev_egraph_and_stoke() {
 }
 
 #[test]
+fn test_egraph_recycling_preserves_optimizations() {
+    // Exercises the recycled E-graph (egg-style incremental equality
+    // saturation). The recycling engine must preserve every
+    // algebraic / BMI / LEA / strength-reduction / abs-kernel transformation
+    // while only re-processing e-classes whose node set changed.
+    let src = r#"
+        fn egraph_exprs(a: int, b: int, v: int) -> int {
+            // x + x  ->  x*2  ->  LEA [x*2]
+            let d1 = v + v
+            // a*5  ->  LEA [a*4 + a] (3-operand strength reduction)
+            let d2 = a * 5
+            // bit identities: x & 0 -> 0, x ^ x -> 0
+            let d3 = b & 0
+            let d4 = b ^ b
+            // abs bit-trick kernel: (v ^ (v>>63)) - (v>>63) -> Abs(v)
+            let d5 = (v ^ (v >> 63)) - (v >> 63)
+            return d1 + d2 + d3 + d4 + d5
+        }
+
+        fn main() -> int {
+            println(egraph_exprs(3, 7, -6))
+            return 0
+        }
+    "#;
+
+    let art = compile_source_with_cpu(src, TargetOs::LinuxX86_64, CpuFeatures::native())
+        .expect("recycled E-graph compiles");
+    let rep = &art.program.report;
+    assert!(
+        rep.egraph_saturations >= 1,
+        "recycled E-graph must still run saturation (got {})",
+        rep.egraph_saturations
+    );
+
+    let (code, out) =
+        compile_and_run_linux_with_cpu(src, "egraph_recycling", CpuFeatures::native());
+    assert_eq!(code, 0);
+    // v=-6: d1=-12; d2=15; d3=0; d4=0; d5=abs(-6)=6; total=9
+    assert_eq!(out, "9\n");
+}
+
+#[test]
 fn test_v03_autovectorizer_simd_loop_tco_switch_and_pgo() {
     let src = r#"
         fn tail_acc(n: int, acc: int) -> int {
