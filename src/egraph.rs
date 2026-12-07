@@ -156,23 +156,31 @@ impl EGraph {
         true
     }
 
-    pub fn rebuild(&mut self) {
+    pub fn rebuild(&mut self) -> Vec<EClassId> {
         let mut new_memo = HashMap::with_capacity(self.memo.len());
+        // Classes whose canonical node set changed during this rebuild — the
+        // recycling engine feeds these back as the next iteration's work set.
+        let mut dirty: Vec<EClassId> = Vec::new();
         for cid in 0..self.classes.len() {
             if self.find(cid) != cid {
                 continue;
             }
-            let mut dedup = Vec::with_capacity(self.classes[cid].nodes.len());
-            for n in &self.classes[cid].nodes {
+            let old = std::mem::take(&mut self.classes[cid].nodes);
+            let mut dedup = Vec::with_capacity(old.len());
+            for n in &old {
                 let cn = self.canonicalize(n);
                 new_memo.insert(cn.clone(), cid);
                 if !dedup.contains(&cn) {
                     dedup.push(cn);
                 }
             }
+            if old != dedup {
+                dirty.push(cid);
+            }
             self.classes[cid].nodes = dedup;
         }
         self.memo = new_memo;
+        dirty
     }
 
     pub fn insert_sir(&mut self, expr: &SirExpr) -> EClassId {
@@ -276,13 +284,25 @@ impl EGraph {
     /// algebraic, BMI1/BMI2, 3-operand LEA, and FMA representations simultaneously!
     pub fn saturate(&mut self, cpu: &CpuFeatures, max_iters: usize) -> usize {
         let mut unions = 0usize;
+        // Recycling (egg-style incremental saturation): each iteration re-applies
+        // rewrite rules only to classes whose node set changed since the last
+        // rebuild, instead of re-scanning the entire e-graph. Cost becomes
+        // proportional to actual merges/canonicalization changes, so a large
+        // rule library stays cheap. The first iteration processes every root
+        // class; later iterations process only the recycled dirty set.
+        let mut dirty: Vec<EClassId> = (0..self.classes.len())
+            .filter(|c| self.find(*c) == *c)
+            .collect();
         for _ in 0..max_iters {
             if self.classes.len() > 512 {
                 break;
             }
+            if dirty.is_empty() {
+                break;
+            }
             let mut pending: Vec<(EClassId, ENode)> = Vec::new();
 
-            for cid in 0..self.classes.len() {
+            for &cid in &dirty {
                 if self.find(cid) != cid {
                     continue;
                 }
@@ -616,17 +636,34 @@ impl EGraph {
                 break;
             }
             let mut changed = false;
+            // Classes that received a new node or were merged this round.
+            let mut touched: Vec<EClassId> = Vec::with_capacity(pending.len() * 2);
             for (target_cid, new_node) in pending {
                 let nid = self.add(new_node);
+                touched.push(target_cid);
+                touched.push(nid);
                 if self.union(target_cid, nid) {
                     unions += 1;
                     changed = true;
                 }
             }
-            self.rebuild();
+            // Rebuild (congruence closure). The returned set covers classes whose
+            // canonical node set changed; union in the classes that were touched
+            // directly so their rules are re-examined. Keep only root classes.
+            let mut next_dirty = self.rebuild();
+            for t in touched {
+                let rt = self.find(t);
+                if !next_dirty.contains(&rt) {
+                    next_dirty.push(rt);
+                }
+            }
+            next_dirty.sort_unstable();
+            next_dirty.dedup();
+            next_dirty.retain(|c| self.find(*c) == *c);
             if !changed {
                 break;
             }
+            dirty = next_dirty;
         }
         unions
     }
