@@ -78,7 +78,14 @@ fn has_node<F: Fn(&SirExpr) -> bool>(e: &SirExpr, pred: &F) -> bool {
 
 #[test]
 fn recycled_egraph_saturates_and_extracts_optimizations() {
-    let cpu = CpuFeatures::baseline();
+    // BMI1 enabled: the `~x & y -> AndNot(x, y)` synthesis only pays off on
+    // hardware with BANDNOT (BMI1). Without it the calibrated cost model
+    // correctly keeps the direct `~x & y` (AndNot's fallback cost equals
+    // the two-instruction form).
+    let cpu = CpuFeatures {
+        bmi1: true,
+        ..CpuFeatures::baseline()
+    };
 
     // Three expressions the E-graph uniquely optimizes via its rule library:
     //   x + x      -> LEA [x*2]            (add self => 3-operand LEA)
