@@ -131,7 +131,7 @@ fn recycled_egraph_expanded_rule_library() {
     // reduction into LEA. Each must saturate and extract the cheaper form.
     let cpu = CpuFeatures::baseline();
 
-    let cases: Vec<(String, SirExpr, Box<dyn Fn(&SirExpr) -> bool>)> = vec![
+    let cases: Vec<(&str, SirExpr, Box<dyn Fn(&SirExpr) -> bool>)> = vec![
         // x & 0 -> 0
         ("x & 0", bin(BinOp::BitAnd, v(0), i(0)), Box::new(|e| matches!(e, SirExpr::Int(0)))),
         // x | -1 -> -1
