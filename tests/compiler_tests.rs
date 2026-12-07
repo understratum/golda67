@@ -6032,3 +6032,85 @@ fn test_phase6b_par_for_rejects_io() {
         "E0303",
     );
 }
+
+#[test]
+fn test_std_io_expanded_module() {
+    let src = r#"
+        fn main() -> int {
+            // ---- pure helpers ----
+            println(std.io.count_digits10(12345))
+            println(std.io.count_digits_hex(255))
+            println(std.io.count_digits_oct(64))
+            println(std.io.count_digits_bin(8))
+            println(std.io.byte_swap16(0x00FF))
+            println(std.io.byte_swap32(0x000000FF))
+            println(std.io.hex_digit_upper(15))
+            println(std.io.hex_digit_lower(15))
+            println(std.io.is_hex_digit(70))
+            println(std.io.float_is_finite(1.5))
+            println(std.io.float_is_negative(-2.0))
+
+            // ---- buffer transforms ----
+            let arr = [72, 105, 33]
+            println(std.io.checksum_sum(&arr))
+            println(std.io.count_nonzero(&arr))
+            println(std.io.max_of_buf(&arr))
+            println(std.io.min_of_buf(&arr))
+            println(std.io.find_byte(&arr, 33))
+            println(std.io.is_sorted_asc(&arr))
+            let sorted = [1, 2, 3]
+            println(std.io.is_sorted_asc(&sorted))
+            println(std.io.unique_count(&arr))
+
+            // ---- format-to-buffer ----
+            let mut buf = [0; 32]
+            let n1 = std.io.format_int(&mut buf, 123)
+            println(n1)
+            println(buf[0])
+            println(buf[1])
+            println(buf[2])
+            let n2 = std.io.format_hex(&mut buf, 255)
+            println(n2)
+            println(buf[0])
+            println(buf[1])
+            let n3 = std.io.format_oct(&mut buf, 64)
+            println(n3)
+            println(buf[0])
+            println(buf[1])
+            println(buf[2])
+            let n4 = std.io.format_bin(&mut buf, 5)
+            println(n4)
+            println(buf[0])
+            println(buf[1])
+            println(buf[2])
+            let n5 = std.io.format_bool(&mut buf, true)
+            println(n5)
+            println(buf[0])
+            println(buf[1])
+            println(buf[2])
+            println(buf[3])
+            let n6 = std.io.format_float_fixed(&mut buf, 3.5, 1)
+            println(n6)
+            println(buf[0])
+            println(buf[1])
+            println(buf[2])
+
+            // ---- console wrappers ----
+            std.io.println_int(42)
+            std.io.println_uint(7)
+            std.io.println_hex(255)
+            std.io.println_bool(true)
+            std.io.println_str("hi")
+            std.io.print_newline()
+            return 0
+        }
+        "#;
+    let (code, stdout) = compile_and_run_linux(src, "std_io_expanded");
+    assert_eq!(code, 0, "io module program exited non-zero");
+    let expected = "5\n2\n3\n4\n65280\n4278190080\n70\n102\ntrue\ntrue\ntrue\n\
+                    210\n3\n105\n33\n2\nfalse\ntrue\n3\n\
+                    3\n49\n50\n51\n2\n102\n102\n3\n49\n48\n48\n3\n49\n48\n49\n\
+                    4\n116\n114\n117\n101\n3\n51\n46\n53\n\
+                    42\n7\n0x00000000000000FF\ntrue\nhi\n\n";
+    assert_eq!(stdout, expected, "std.io expanded module output diverged");
+}

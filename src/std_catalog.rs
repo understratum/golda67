@@ -2984,6 +2984,653 @@ pure fn __std_color_lerp_channel(c0: int, c1: int, alpha_255: int) -> int {
 }
 "#,
     },
+    // ==================== IO (expanded: console, formatting, byte codecs) ====================
+    StdModuleSpec {
+        name: "io",
+        category: "Systems & OS",
+        summary: "Console output, radix/float formatting, byte codecs, checksums & file helpers",
+        exported_types: &[],
+        exported_fns: &[
+            "format_int", "format_uint", "format_hex", "format_hex_upper", "format_oct", "format_bin", "format_bool", "format_float_fixed",
+            "format_int_padded", "format_hex_padded", "float_is_finite", "float_is_negative", "count_digits10", "count_digits_hex", "count_digits_oct", "count_digits_bin",
+            "digit_to_char", "char_to_digit", "hex_digit_lower", "hex_digit_upper", "is_digit", "is_hex_digit", "is_oct_digit", "print_uint",
+            "print_float", "print_str", "println_int", "println_uint", "println_hex", "println_bool", "println_float", "println_str",
+            "print_newline", "eprintln_int", "eprintln_float", "eprintln_str", "hex_encode", "hex_encode_upper", "hex_decode", "nibble_swap",
+            "reverse_bytes", "reverse_in_place", "byte_swap16", "byte_swap32", "byte_swap64", "checksum_sum", "checksum_xor", "checksum_nibble",
+            "count_nonzero", "count_zero", "count_set_bits", "parity", "find_byte", "last_index_of", "prefix_match", "suffix_match",
+            "max_of_buf", "min_of_buf", "is_sorted_asc", "is_sorted_desc", "unique_count", "pad_left", "pad_right", "repeat_into",
+            "write_text", "file_size", "file_exists"
+        ],
+        exported_consts: &[],
+        golda_source: r#"// std.io — expanded I/O toolkit: console output, radix/float formatting,
+// byte codecs, checksums, buffer utilities & file helpers.
+// Format-to-buffer functions write digit/char byte codes (as ints) into the
+// caller-provided `out` buffer and return the number of bytes written.
+
+// ---- char / digit helpers (pure) ----
+pure fn __std_io_digit_to_char(d: int) -> int {
+    let v = clamp(d, 0, 35)
+    return if v < 10 { 48 + v } else { 65 + v - 10 }
+}
+pure fn __std_io_char_to_digit(c: int) -> int {
+    if c >= 48 and c <= 57 { return c - 48 }
+    if c >= 65 and c <= 70 { return c - 55 }
+    if c >= 97 and c <= 102 { return c - 87 }
+    return -1
+}
+pure fn __std_io_hex_digit_lower(d: int) -> int {
+    let v = d & 15
+    return if v < 10 { 48 + v } else { 97 + v - 10 }
+}
+pure fn __std_io_hex_digit_upper(d: int) -> int {
+    let v = d & 15
+    return if v < 10 { 48 + v } else { 65 + v - 10 }
+}
+pure fn __std_io_is_digit(c: int) -> bool { return c >= 48 and c <= 57 }
+pure fn __std_io_is_hex_digit(c: int) -> bool {
+    return (c >= 48 and c <= 57) or (c >= 65 and c <= 70) or (c >= 97 and c <= 102)
+}
+pure fn __std_io_is_oct_digit(c: int) -> bool { return c >= 48 and c <= 55 }
+
+// ---- digit counting (pure) ----
+pure fn __std_io_count_digits10(n: int) -> int {
+    if n == 0 { return 1 }
+    let mut v = n
+    let mut c = 0
+    while v > 0 {
+        c = c + 1
+        v = v / 10
+    }
+    return c
+}
+pure fn __std_io_count_digits_hex(n: int) -> int {
+    if n == 0 { return 1 }
+    let mut v = n
+    let mut c = 0
+    while v > 0 {
+        c = c + 1
+        v = v >> 4
+    }
+    return c
+}
+pure fn __std_io_count_digits_oct(n: int) -> int {
+    if n == 0 { return 1 }
+    let mut v = n
+    let mut c = 0
+    while v > 0 {
+        c = c + 1
+        v = v >> 3
+    }
+    return c
+}
+pure fn __std_io_count_digits_bin(n: int) -> int {
+    if n == 0 { return 1 }
+    let mut v = n
+    let mut c = 0
+    while v > 0 {
+        c = c + 1
+        v = v >> 1
+    }
+    return c
+}
+
+// ---- float helpers (pure) ----
+pure fn __std_io_float_is_finite(f: f64) -> bool {
+    let b = float_to_bits(f)
+    return ((b >> 52) & 2047) != 2047
+}
+pure fn __std_io_float_is_negative(f: f64) -> bool {
+    return ((float_to_bits(f) >> 63) & 1) == 1
+}
+
+// ---- format-to-buffer ----
+fn __std_io_format_int(out: &mut [int], n: int) -> int {
+    let neg = n < 0
+    let mut v = n
+    if neg { v = 0 - v }
+    let dlen = __std_io_count_digits10(v)
+    let off = if neg { 1 } else { 0 }
+    if off + dlen > len(out) { return 0 }
+    let mut pos = off + dlen - 1
+    let mut t = v
+    while t > 0 {
+        out[pos] = 48 + (t % 10)
+        pos = pos - 1
+        t = t / 10
+    }
+    if pos >= off { out[pos] = 48 }
+    if neg { out[0] = 45 }
+    return off + dlen
+}
+fn __std_io_format_uint(out: &mut [int], n: int) -> int {
+    let dlen = __std_io_count_digits10(n)
+    if dlen > len(out) { return 0 }
+    let mut pos = dlen - 1
+    let mut t = n
+    while t > 0 {
+        out[pos] = 48 + (t % 10)
+        pos = pos - 1
+        t = t / 10
+    }
+    if pos >= 0 { out[pos] = 48 }
+    return dlen
+}
+fn __std_io_format_hex(out: &mut [int], n: int) -> int {
+    let neg = n < 0
+    let mut v = n
+    if neg { v = 0 - v }
+    let dlen = __std_io_count_digits_hex(v)
+    let off = if neg { 1 } else { 0 }
+    if off + dlen > len(out) { return 0 }
+    let mut pos = off + dlen - 1
+    let mut t = v
+    while t > 0 {
+        out[pos] = __std_io_hex_digit_lower(t & 15)
+        pos = pos - 1
+        t = t >> 4
+    }
+    if pos >= off { out[pos] = 48 }
+    if neg { out[0] = 45 }
+    return off + dlen
+}
+fn __std_io_format_hex_upper(out: &mut [int], n: int) -> int {
+    let neg = n < 0
+    let mut v = n
+    if neg { v = 0 - v }
+    let dlen = __std_io_count_digits_hex(v)
+    let off = if neg { 1 } else { 0 }
+    if off + dlen > len(out) { return 0 }
+    let mut pos = off + dlen - 1
+    let mut t = v
+    while t > 0 {
+        out[pos] = __std_io_hex_digit_upper(t & 15)
+        pos = pos - 1
+        t = t >> 4
+    }
+    if pos >= off { out[pos] = 48 }
+    if neg { out[0] = 45 }
+    return off + dlen
+}
+fn __std_io_format_oct(out: &mut [int], n: int) -> int {
+    let neg = n < 0
+    let mut v = n
+    if neg { v = 0 - v }
+    let dlen = __std_io_count_digits_oct(v)
+    let off = if neg { 1 } else { 0 }
+    if off + dlen > len(out) { return 0 }
+    let mut pos = off + dlen - 1
+    let mut t = v
+    while t > 0 {
+        out[pos] = 48 + (t % 8)
+        pos = pos - 1
+        t = t >> 3
+    }
+    if pos >= off { out[pos] = 48 }
+    if neg { out[0] = 45 }
+    return off + dlen
+}
+fn __std_io_format_bin(out: &mut [int], n: int) -> int {
+    let neg = n < 0
+    let mut v = n
+    if neg { v = 0 - v }
+    let dlen = __std_io_count_digits_bin(v)
+    let off = if neg { 1 } else { 0 }
+    if off + dlen > len(out) { return 0 }
+    let mut pos = off + dlen - 1
+    let mut t = v
+    while t > 0 {
+        out[pos] = 48 + (t & 1)
+        pos = pos - 1
+        t = t >> 1
+    }
+    if pos >= off { out[pos] = 48 }
+    if neg { out[0] = 45 }
+    return off + dlen
+}
+fn __std_io_format_bool(out: &mut [int], b: bool) -> int {
+    if len(out) < 4 { return 0 }
+    if b {
+        out[0] = 116
+        out[1] = 114
+        out[2] = 117
+        out[3] = 101
+        return 4
+    }
+    out[0] = 102
+    out[1] = 97
+    out[2] = 115
+    out[3] = 108
+    return 4
+}
+fn __std_io_format_float_fixed(out: &mut [int], f: f64, prec: int) -> int {
+    if prec < 0 { prec = 0 }
+    if prec > 18 { prec = 18 }
+    let mut p10 = 1
+    let mut i = 0
+    while i < prec {
+        p10 = p10 * 10
+        i = i + 1
+    }
+    let mut scaled = float_to_int(f * int_to_float(p10))
+    let neg = scaled < 0
+    let mut av = scaled
+    if neg { av = 0 - av }
+    let n = __std_io_count_digits10(av)
+    if n > len(out) { return 0 }
+    let mut pos = n - 1
+    let mut t = av
+    while t > 0 {
+        out[pos] = 48 + (t % 10)
+        pos = pos - 1
+        t = t / 10
+    }
+    if pos >= 0 { out[pos] = 48 }
+    let int_len = if n > prec { n - prec } else if prec > 0 { 1 } else { n }
+    let sign_len = if neg { 1 } else { 0 }
+    let dot_len = if prec > 0 { 1 } else { 0 }
+    let total = sign_len + int_len + dot_len + prec
+    if total > len(out) { return 0 }
+    let mut p = total - 1
+    let mut di = n - 1
+    let mut fr = prec
+    while fr > 0 {
+        let d = if di >= int_len { out[di] } else { 48 }
+        out[p] = d
+        p = p - 1
+        fr = fr - 1
+        di = di - 1
+    }
+    if prec > 0 {
+        out[p] = 46
+        p = p - 1
+    }
+    let mut ii = int_len - 1
+    while ii >= 0 {
+        out[p] = out[ii]
+        p = p - 1
+        ii = ii - 1
+    }
+    if neg { out[p] = 45 }
+    return total
+}
+fn __std_io_format_int_padded(out: &mut [int], n: int, width: int, pad: int) -> int {
+    let neg = n < 0
+    let mut v = n
+    if neg { v = 0 - v }
+    let dlen = __std_io_count_digits10(v)
+    let sign_len = if neg { 1 } else { 0 }
+    let total = dlen + sign_len
+    if total > width { width = total }
+    if width > len(out) { return 0 }
+    let off = width - total
+    let dig_off = off + sign_len
+    let mut pos = dig_off + dlen - 1
+    let mut t = v
+    while t > 0 {
+        out[pos] = 48 + (t % 10)
+        pos = pos - 1
+        t = t / 10
+    }
+    if pos >= dig_off { out[pos] = 48 }
+    if neg { out[off] = 45 }
+    let mut i = 0
+    while i < off {
+        out[i] = pad
+        i = i + 1
+    }
+    return width
+}
+fn __std_io_format_hex_padded(out: &mut [int], n: int, width: int, pad: int) -> int {
+    let neg = n < 0
+    let mut v = n
+    if neg { v = 0 - v }
+    let dlen = __std_io_count_digits_hex(v)
+    let sign_len = if neg { 1 } else { 0 }
+    let total = dlen + sign_len
+    if total > width { width = total }
+    if width > len(out) { return 0 }
+    let off = width - total
+    let dig_off = off + sign_len
+    let mut pos = dig_off + dlen - 1
+    let mut t = v
+    while t > 0 {
+        out[pos] = __std_io_hex_digit_lower(t & 15)
+        pos = pos - 1
+        t = t >> 4
+    }
+    if pos >= dig_off { out[pos] = 48 }
+    if neg { out[off] = 45 }
+    let mut i = 0
+    while i < off {
+        out[i] = pad
+        i = i + 1
+    }
+    return width
+}
+
+// ---- console output (wrap native print / println / eprintln) ----
+fn __std_io_print_uint(n: int) { print(n) }
+fn __std_io_print_float(f: f64) { print(f) }
+fn __std_io_print_str(s: str) { print(s) }
+fn __std_io_println_int(n: int) { println(n) }
+fn __std_io_println_uint(n: int) { println(n) }
+fn __std_io_println_hex(n: int) {
+    print_hex(n)
+    println("")
+}
+fn __std_io_println_bool(b: bool) {
+    print_bool(b)
+    println("")
+}
+fn __std_io_println_float(f: f64) { println(f) }
+fn __std_io_println_str(s: str) { println(s) }
+fn __std_io_print_newline() { println("") }
+fn __std_io_eprintln_int(n: int) { eprintln(n) }
+fn __std_io_eprintln_float(f: f64) { eprintln(f) }
+fn __std_io_eprintln_str(s: str) { eprintln(s) }
+
+// ---- byte codecs & buffer transforms ----
+fn __std_io_hex_encode(out: &mut [int], in: &[int]) -> int {
+    let n = len(in)
+    if 2 * n > len(out) { return 0 }
+    let mut i = 0
+    while i < n {
+        let b = in[i] & 255
+        out[2 * i] = __std_io_hex_digit_lower(b >> 4)
+        out[2 * i + 1] = __std_io_hex_digit_lower(b & 15)
+        i = i + 1
+    }
+    return 2 * n
+}
+fn __std_io_hex_encode_upper(out: &mut [int], in: &[int]) -> int {
+    let n = len(in)
+    if 2 * n > len(out) { return 0 }
+    let mut i = 0
+    while i < n {
+        let b = in[i] & 255
+        out[2 * i] = __std_io_hex_digit_upper(b >> 4)
+        out[2 * i + 1] = __std_io_hex_digit_upper(b & 15)
+        i = i + 1
+    }
+    return 2 * n
+}
+fn __std_io_hex_decode(out: &mut [int], in: &[int]) -> int {
+    let n = len(in)
+    let out_n = n / 2
+    if out_n > len(out) { return 0 }
+    let mut i = 0
+    while i < out_n {
+        let hi = __std_io_char_to_digit(in[2 * i])
+        let lo = __std_io_char_to_digit(in[2 * i + 1])
+        if hi < 0 or lo < 0 { return i }
+        out[i] = (hi << 4) | lo
+        i = i + 1
+    }
+    return out_n
+}
+fn __std_io_nibble_swap(out: &mut [int], in: &[int]) -> int {
+    let n = len(in)
+    if n > len(out) { return 0 }
+    let mut i = 0
+    while i < n {
+        out[i] = ((in[i] & 15) << 4) | ((in[i] >> 4) & 15)
+        i = i + 1
+    }
+    return n
+}
+fn __std_io_reverse_bytes(out: &mut [int], in: &[int]) -> int {
+    let n = len(in)
+    if n > len(out) { return 0 }
+    let mut i = 0
+    while i < n {
+        out[i] = in[n - 1 - i]
+        i = i + 1
+    }
+    return n
+}
+fn __std_io_reverse_in_place(buf: &mut [int]) {
+    let n = len(buf)
+    let mut i = 0
+    let mut j = n - 1
+    while i < j {
+        let t = buf[i]
+        buf[i] = buf[j]
+        buf[j] = t
+        i = i + 1
+        j = j - 1
+    }
+}
+pure fn __std_io_byte_swap16(x: int) -> int {
+    return ((x & 255) << 8) | ((x >> 8) & 255)
+}
+pure fn __std_io_byte_swap32(x: int) -> int {
+    let b0 = x & 255
+    let b1 = (x >> 8) & 255
+    let b2 = (x >> 16) & 255
+    let b3 = (x >> 24) & 255
+    return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+pure fn __std_io_byte_swap64(x: int) -> int {
+    let mut r = 0
+    let mut i = 0
+    while i < 8 {
+        r = r | (((x >> (i * 8)) & 255) << ((7 - i) * 8))
+        i = i + 1
+    }
+    return r
+}
+pure fn __std_io_checksum_sum(buf: &[int]) -> int {
+    let mut s = 0
+    let mut i = 0
+    while i < len(buf) {
+        s = s + (buf[i] & 255)
+        i = i + 1
+    }
+    return s
+}
+pure fn __std_io_checksum_xor(buf: &[int]) -> int {
+    let mut s = 0
+    let mut i = 0
+    while i < len(buf) {
+        s = s ^ (buf[i] & 255)
+        i = i + 1
+    }
+    return s
+}
+pure fn __std_io_checksum_nibble(buf: &[int]) -> int {
+    let mut s = 0
+    let mut i = 0
+    while i < len(buf) {
+        s = s + (buf[i] & 15) + ((buf[i] >> 4) & 15)
+        i = i + 1
+    }
+    return s & 255
+}
+pure fn __std_io_count_nonzero(buf: &[int]) -> int {
+    let mut c = 0
+    let mut i = 0
+    while i < len(buf) {
+        if buf[i] != 0 { c = c + 1 }
+        i = i + 1
+    }
+    return c
+}
+pure fn __std_io_count_zero(buf: &[int]) -> int {
+    let mut c = 0
+    let mut i = 0
+    while i < len(buf) {
+        if buf[i] == 0 { c = c + 1 }
+        i = i + 1
+    }
+    return c
+}
+pure fn __std_io_count_set_bits(buf: &[int]) -> int {
+    let mut c = 0
+    let mut i = 0
+    while i < len(buf) {
+        c = c + popcnt(buf[i] & 255)
+        i = i + 1
+    }
+    return c
+}
+pure fn __std_io_parity(buf: &[int]) -> int {
+    let mut p = 0
+    let mut i = 0
+    while i < len(buf) {
+        p = p ^ (buf[i] & 255)
+        i = i + 1
+    }
+    return p & 1
+}
+pure fn __std_io_find_byte(buf: &[int], b: int) -> int {
+    let mut i = 0
+    while i < len(buf) {
+        if buf[i] == b { return i }
+        i = i + 1
+    }
+    return -1
+}
+pure fn __std_io_last_index_of(buf: &[int], b: int) -> int {
+    let n = len(buf)
+    let mut i = n - 1
+    while i >= 0 {
+        if buf[i] == b { return i }
+        i = i - 1
+    }
+    return -1
+}
+pure fn __std_io_prefix_match(buf: &[int], prefix: &[int]) -> bool {
+    if len(prefix) > len(buf) { return false }
+    let mut i = 0
+    while i < len(prefix) {
+        if buf[i] != prefix[i] { return false }
+        i = i + 1
+    }
+    return true
+}
+pure fn __std_io_suffix_match(buf: &[int], suffix: &[int]) -> bool {
+    let n = len(buf)
+    let m = len(suffix)
+    if m > n { return false }
+    let mut i = 0
+    while i < m {
+        if buf[n - m + i] != suffix[i] { return false }
+        i = i + 1
+    }
+    return true
+}
+pure fn __std_io_max_of_buf(buf: &[int]) -> int {
+    let n = len(buf)
+    if n == 0 { return 0 }
+    let mut m = buf[0]
+    let mut i = 1
+    while i < n {
+        if buf[i] > m { m = buf[i] }
+        i = i + 1
+    }
+    return m
+}
+pure fn __std_io_min_of_buf(buf: &[int]) -> int {
+    let n = len(buf)
+    if n == 0 { return 0 }
+    let mut m = buf[0]
+    let mut i = 1
+    while i < n {
+        if buf[i] < m { m = buf[i] }
+        i = i + 1
+    }
+    return m
+}
+pure fn __std_io_is_sorted_asc(buf: &[int]) -> bool {
+    let n = len(buf)
+    let mut i = 1
+    while i < n {
+        if buf[i] < buf[i - 1] { return false }
+        i = i + 1
+    }
+    return true
+}
+pure fn __std_io_is_sorted_desc(buf: &[int]) -> bool {
+    let n = len(buf)
+    let mut i = 1
+    while i < n {
+        if buf[i] > buf[i - 1] { return false }
+        i = i + 1
+    }
+    return true
+}
+pure fn __std_io_unique_count(buf: &[int]) -> int {
+    let n = len(buf)
+    let mut c = 0
+    let mut i = 0
+    while i < n {
+        let mut seen = false
+        let mut j = 0
+        while j < i {
+            if buf[j] == buf[i] { seen = true }
+            j = j + 1
+        }
+        if not seen { c = c + 1 }
+        i = i + 1
+    }
+    return c
+}
+
+// ---- padding / fill ----
+fn __std_io_pad_left(out: &mut [int], content: &[int], width: int, pad: int) -> int {
+    let clen = len(content)
+    if clen > width { width = clen }
+    if width > len(out) { return 0 }
+    let mut i = 0
+    while i < width - clen {
+        out[i] = pad
+        i = i + 1
+    }
+    let mut j = 0
+    while j < clen {
+        out[i] = content[j]
+        i = i + 1
+        j = j + 1
+    }
+    return i
+}
+fn __std_io_pad_right(out: &mut [int], content: &[int], width: int, pad: int) -> int {
+    let clen = len(content)
+    if clen > width { width = clen }
+    if width > len(out) { return 0 }
+    let mut i = 0
+    while i < clen {
+        out[i] = content[i]
+        i = i + 1
+    }
+    while i < width {
+        out[i] = pad
+        i = i + 1
+    }
+    return i
+}
+fn __std_io_repeat_into(out: &mut [int], ch: int, n: int) -> int {
+    if n < 0 { return 0 }
+    if n > len(out) { return 0 }
+    let mut i = 0
+    while i < n {
+        out[i] = ch
+        i = i + 1
+    }
+    return n
+}
+
+// ---- file helpers (wrap native std.fs) ----
+fn __std_io_write_text(path: str, text: str) -> int {
+    return write_file(path, text)
+}
+fn __std_io_file_size(path: str) -> int {
+    return file_size(path)
+}
+fn __std_io_file_exists(path: str) -> bool {
+    return file_exists(path)
+}"#,
+    },
 ];
 
 /// Canonical namespace alias table — maps every Zig & Rust & Golda namespace name
@@ -3041,7 +3688,7 @@ pub const ALL_STD_NAMESPACES: &[(&str, &str)] = &[
     ("zon", "Zig Object Notation (`std.zon`) token & literal helpers"),
     ("options", "Root-overridable compile-time `std.options` settings"),
     // Plus 14 additional Golda & Rust systems/scientific namespaces:
-    ("io", "Zero-libc formatted console/stderr output (`print`, `println`, `eprintln`)"),
+    ("io", "Console output (`print`/`println`), radix & float formatting, byte codecs, checksums & file helpers"),
     ("str", "Zero-copy UTF-8 string slicing, trimming, case-folding, hashing & parsing"),
     ("bits", "Hardware BMI1/BMI2/ABM bit manipulation (`popcnt`, `clz`, `ctz`, `bswap`, `rotl`)"),
     ("rand", "Deterministic SplitMix64, Xorshift64*, PCG32 & Fisher-Yates shuffle"),
