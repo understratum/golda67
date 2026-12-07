@@ -1,0 +1,191 @@
+import "project_scan.gld"
+import "../../runtime/host/linux_source_io.gld"
+import "../../runtime/host/linux_metadata.gld"
+import "../../runtime/host/linux_bulk_io.gld"
+
+// Node = [device, inode, path offset, path length, source offset, source length,
+//         scan cursor, color]. State = [node count, path bytes, source bytes, order count].
+// All storage is caller-owned and initialized. No borrowed pointer is persisted.
+fn project_check_source(bytes: &[u8], used: int) -> int {
+    match host_source_validate(bytes, used) {
+        Err(error) => { return error },
+        Ok(text) => { return 0 },
+    }
+}
+fn project_load_fd(fd: int, path: &[u8], paths: &mut [u8], sources: &mut [u8], nodes: &mut [int], state: &mut [int]) -> Result[int, int] {
+    let mut metadata: [u8; 144] = [u8(0); 144]
+    let count = host_fstat(fd, &mut metadata)
+    if count < 0 { return Err(count) }
+    if count != 144 { return Err(-5) }
+    if host_metadata_kind(host_metadata_dword(&metadata, 24)) != 8 { return Err(-22) }
+    let device_id = host_metadata_word(&metadata, 0)
+    let inode = host_metadata_word(&metadata, 8)
+    for i in 0..state[0] {
+        if nodes[i * 8] == device_id and nodes[i * 8 + 1] == inode { return Ok(i) }
+    }
+    if state[0] >= len(nodes) / 8 { return Err(-7) }
+    let path_at = state[1]
+    if len(path) > len(paths) - path_at { return Err(-36) }
+    let source_at = state[2]
+    let mut used = 0
+    match host_read_fd_buffer(fd, sources.slice(source_at, len(sources))) {
+        Err(error) => { return Err(error) },
+        Ok(length) => { used = length },
+    }
+    let valid = project_check_source(sources.slice(source_at, len(sources)), used)
+    if valid < 0 { return Err(valid) }
+    // Publish a node only after the full read and encoding validation succeed.
+    for i in 0..len(path) { paths[path_at + i] = path[i] }
+    let node = state[0]
+    let at = node * 8
+    nodes[at] = device_id
+    nodes[at + 1] = inode
+    nodes[at + 2] = path_at
+    nodes[at + 3] = len(path)
+    nodes[at + 4] = source_at
+    nodes[at + 5] = used
+    nodes[at + 6] = 0
+    nodes[at + 7] = 0
+    state[0] = node + 1
+    state[1] = path_at + len(path)
+    state[2] = source_at + used
+    return Ok(node)
+}
+// Slice-taking boundaries keep temporary path/source views out of mutable graph state.
+fn project_open_candidate(candidate: &[u8], used: int) -> int {
+    return host_open(bytes_as_str(candidate.slice(0, used)), 0)
+}
+fn project_load_candidate(candidate: &[u8], used: int, paths: &mut [u8], sources: &mut [u8], nodes: &mut [int], state: &mut [int]) -> Result[int, int] {
+    let fd = project_open_candidate(candidate, used)
+    if fd < 0 { return Err(fd) }
+    defer { host_close(fd) }
+    return project_load_fd(fd, candidate.slice(0, used), paths, sources, nodes, state)
+}
+fn project_scan_node(sources: &[u8], nodes: &[int], node: int) -> Result[ProjectImport, int] {
+    let at = node * 8
+    let begin = nodes[at + 4]
+    return project_next_import(sources.slice(begin, begin + nodes[at + 5]), nodes[at + 6])
+}
+fn project_edge_path(paths: &[u8], sources: &[u8], nodes: &[int], node: int, start: int, end: int, scratch: &mut [u8]) -> Result[int, int] {
+    let at = node * 8
+    let begin = nodes[at + 2]
+    let source_at = nodes[at + 4]
+    return project_join_path(paths.slice(begin, begin + nodes[at + 3]), sources.slice(source_at + start, source_at + end), scratch)
+}
+// Optional diagnostic tail in state[4..8]: phase, node, scan/import anchor,
+// candidate length. Legacy four-word callers retain exactly the old contract.
+// phase 0 success/no context, 1 entry load, 2 scanner anchor (NOT exact error
+// token), 3 path join (candidate unavailable), 4 dependency load (scratch path).
+fn project_graph_context(state: &mut [int], phase: int, node: int, anchor: int, candidate: int) {
+    if len(state) >= 8 {
+        state[4] = phase
+        state[5] = node
+        state[6] = anchor
+        state[7] = candidate
+    }
+}
+fn project_graph(entry: str, paths: &mut [u8], sources: &mut [u8], nodes: &mut [int], state: &mut [int], stack: &mut [int], order: &mut [int], scratch: &mut [u8]) -> Result[int, int] {
+    project_graph_context(state, 0, -1, 0, 0)
+    let capacity = len(nodes) / 8
+    if capacity == 0 or len(nodes) % 8 != 0 or len(state) < 4 { return Err(-22) }
+    if len(stack) < capacity or len(order) < capacity { return Err(-22) }
+    for i in 0..4 { state[i] = 0 }
+    project_graph_context(state, 1, -1, 0, 0)
+    if len(entry) > len(scratch) { return Err(-36) }
+    for i in 0..len(entry) { scratch[i] = u8(str_byte_at(entry, i)) }
+    project_graph_context(state, 1, -1, 0, len(entry))
+    match project_load_candidate(scratch, len(entry), paths, sources, nodes, state) {
+        Err(error) => { return Err(error) },
+        Ok(root) => { stack[0] = root
+            nodes[root * 8 + 7] = 1 },
+    }
+    let mut depth = 1
+    while depth > 0 {
+        let node = stack[depth - 1]
+        let mut edge = ProjectImport::{ directive: 0, start: 0, end: 0, next: 0, found: 0 }
+        project_graph_context(state, 2, node, nodes[node * 8 + 6], 0)
+        match project_scan_node(sources, nodes, node) {
+            Err(error) => { return Err(error) },
+            Ok(item) => { edge = item },
+        }
+        if edge.found == 0 {
+            nodes[node * 8 + 7] = 2
+            order[state[3]] = node
+            state[3] = state[3] + 1
+            depth = depth - 1
+        } else {
+            nodes[node * 8 + 6] = edge.next
+            let mut length = 0
+            project_graph_context(state, 3, node, edge.directive, 0)
+            match project_edge_path(paths, sources, nodes, node, edge.start, edge.end, scratch) {
+                Err(error) => { return Err(error) },
+                Ok(used) => { length = used },
+            }
+            let mut child = 0
+            project_graph_context(state, 4, node, edge.directive, length)
+            match project_load_candidate(scratch, length, paths, sources, nodes, state) {
+                Err(error) => { return Err(error) },
+                Ok(loaded) => { child = loaded },
+            }
+            // Gray cycle edges and black diamond/alias edges do not push again.
+            if nodes[child * 8 + 7] == 0 {
+                nodes[child * 8 + 7] = 1
+                stack[depth] = child
+                depth = depth + 1
+            }
+        }
+    }
+    project_graph_context(state, 0, -1, 0, 0)
+    return Ok(state[0])
+}
+fn project_scan_bytes(bytes: &[u8], at: int) -> Result[ProjectImport, int] {
+    return project_next_import(bytes, at)
+}
+fn project_emit_module(fd: int, bytes: &[u8]) -> Result[int, int] {
+    let mut at = 0
+    let mut written = 0
+    while at < len(bytes) {
+        let mut edge = ProjectImport::{ directive: 0, start: 0, end: 0, next: 0, found: 0 }
+        match project_scan_bytes(bytes, at) {
+            Err(error) => { return Err(error) },
+            Ok(item) => { edge = item },
+        }
+        match host_write_all(fd, bytes, at, edge.directive - at) {
+            Err(error) => { return Err(error) },
+            Ok(count) => { written = written + count },
+        }
+        at = edge.next
+        if edge.found != 0 {
+            // Token separation even for adjacent same-line import directives.
+            let separated = host_write_byte(fd, 10)
+            if separated < 0 { return Err(separated) }
+            written = written + 1
+        }
+    }
+    let separated = host_write_byte(fd, 10)
+    if separated < 0 { return Err(separated) }
+    return Ok(written + 1)
+}
+fn project_emit(fd: int, sources: &[u8], nodes: &[int], order: &[int], count: int) -> Result[int, int] {
+    let mut written = 0
+    for i in 0..count {
+        let at = order[i] * 8
+        let begin = nodes[at + 4]
+        match project_emit_module(fd, sources.slice(begin, begin + nodes[at + 5])) {
+            Err(error) => { return Err(error) },
+            Ok(length) => { written = written + length },
+        }
+    }
+    return Ok(written)
+}
+
+test "R1 project graph rejects malformed caller storage before touching files" {
+    let mut paths: [u8; 1] = [u8(0); 1]
+    let mut sources: [u8; 1] = [u8(0); 1]
+    let mut nodes: [int; 7] = [0; 7]
+    let mut state: [int; 4] = [0; 4]
+    let mut stack: [int; 1] = [0; 1]
+    let mut order: [int; 1] = [0; 1]
+    let mut scratch: [u8; 1] = [u8(0); 1]
+    assert(project_graph("missing", &mut paths, &mut sources, &mut nodes, &mut state, &mut stack, &mut order, &mut scratch).is_err())
+}

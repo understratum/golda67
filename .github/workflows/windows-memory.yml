@@ -1,0 +1,46 @@
+name: Windows runtime native gates
+on:
+  workflow_dispatch:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  memory-native:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      RUST_MIN_STACK: '16777216'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select complete Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup default stable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Execute PE images on Windows, not just cross-compile
+        run: python selfhost/tools/windows_memory_native_gate.py
+      - name: Execute checked file I/O on Windows
+        run: python selfhost/tools/windows_file_native_gate.py
+      - name: Execute argv/environment context on Windows
+        run: python selfhost/tools/windows_context_native_gate.py
+      - name: Execute descriptor metadata and random access on Windows
+        run: python selfhost/tools/windows_metadata_native_gate.py
+      - name: Execute no-follow paths and no-replace publication on Windows
+        run: python selfhost/tools/windows_path_native_gate.py
+      - name: Execute handle-based directory iteration on Windows
+        run: python selfhost/tools/windows_directory_native_gate.py
+      - name: Preserve evidence, including failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-memory-native-evidence
+          path: |
+            tmp_bench/windows_memory/
+            tmp_bench/windows_file/
+            tmp_bench/windows_context/
+            tmp_bench/windows_metadata/
+            tmp_bench/windows_path/
+            tmp_bench/windows_directory/
+          if-no-files-found: warn

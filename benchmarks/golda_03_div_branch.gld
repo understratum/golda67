@@ -1,0 +1,31 @@
+// Golda equivalent of benchmarks/asm_03_div_branch.s
+// Runs the EXACT same 30,000,000 iterations & xorshift sequence!
+// Golda's interval prover proves `x: int[0..1048575]` (`x & 0xFFFFF`), enabling:
+// - `x / 16` -> 1-cycle `shr 4`
+// - `x / 10` -> 3-cycle Granlund-Montgomery magic multiplier (no 35-cycle `idiv`!)
+// - `if q > 80000` -> branchless `cmov` (0 branch mispredictions!)
+
+pure fn step_kernel(x: int[0..1048575]) -> int {
+    let q = (x / 10) + (x / 16)
+    if q > 80000 {
+        return q * 9 + 7
+    } else {
+        return q * 5 + 3
+    }
+}
+
+fn main() -> int {
+    let iters = black_box(30_000_000)
+    let mut state = black_box(1234567)
+    let mut checksum = 0
+    for _ in 0..iters {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        // Bitwise `& 0xFFFFF` proves `[0..1048575]` at compile time!
+        let x = state & 0xFFFFF
+        checksum = wrapping_add(checksum, step_kernel(x))
+    }
+    assert(checksum != 0)
+    return 0
+}

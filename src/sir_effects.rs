@@ -1,0 +1,134 @@
+//! Body-derived transitive may-write summaries and bounded parameter snapshot
+//! plans. Neither is a purity/termination or byte-validity proof.
+//! No frontend `is_pure` bit or cross-revision cache is trusted.
+use crate::{ast::*,diag::Diagnostic,sir_verify::expr_children,stdlib::StdFn};
+use std::collections::{HashMap,VecDeque};
+use crate::sir_param_contracts::Contract;
+pub(crate) struct Summary { pub may_write:bool,pub may_allocate:bool, pub contract:Option<Contract> }
+#[derive(Default)]
+pub(crate) struct Summaries<'a> { functions:HashMap<&'a str,Summary>, pub(crate) memory:crate::sir_memory_contracts::Contracts<'a> }
+impl Summaries<'_> {
+    pub(crate) fn may_write(&self,name:&str)->bool {self.functions.get(name).map_or(true,|s|s.may_write)}
+    pub(crate) fn may_allocate(&self,name:&str)->bool{self.functions.get(name).is_some_and(|s|s.may_allocate)}
+    pub(crate) fn contract(&self,name:&str)->Option<&Contract>{self.functions.get(name)?.contract.as_ref()}
+}
+fn error(msg:&str)->Diagnostic {Diagnostic::error("E0901",format!("memory effects: {msg}"),crate::span::Span::new(0,0),"unproved interprocedural memory effects")}
+// Exhaustive classification: new StdFn variants require an explicit decision.
+// Deliberately separate from is_pure(): ArraySort/ArrayReverse are mutating.
+fn intrinsic_may_write(func:StdFn)->bool {
+    use StdFn::*;
+    match func {
+        EmptyBuf|TryResizeBuf|HostCreateNew|HostRenameNew|HostClockRead|HostMkdir|HostRemove|HostRename|HostOpenDir|HostSeek|HostTruncate|HostFstat|HostLstat|HostReadDir|HostRun|HostChmod|HostRead|HostWrite|HostOpen|HostReadByte|HostWriteByte|HostClose|SretStore {..}|ArraySort|ArrayReverse|AllocBuf|BufWrite|FreeBuf|SliceSet {..}|
+        AtomicStore|AtomicFetchAdd|AtomicCas|BufCopy|BufFill|WriteFile|
+        DeviceClaim|DeviceRelease|MmioWrite|DmaAlloc|DmaWrite|DmaSubmit|DmaComplete|DmaFree|
+        IrqClaim|IrqRelease|IrqEnable|IrqDisable|IrqAck=>true,
+        SchedSpawn|SchedPoll|SchedValue|SchedYield|SchedSelect2|SchedSelect3|SchedRun|SchedFree|SchedCancel=>true,
+        ChanCreate|ChanSend|ChanReceive|ChanClose|ChanFree=>true,
+        IoFuture|IrqFuture|SchedIoPoll=>true,
+        SchedMmap|SchedFork|SchedWait|SchedStore=>true,
+        HostEnvCount|HostEnvAt|HostArgCount|HostArgAt|Print|Println|Eprintln|PrintInt|PrintHex|PrintBool|Abs|Min|Max|Clamp|Pow|
+        Isqrt|Gcd|Lcm|DivOr|ModOr|DivCeil|ModPow|Fib|Factorial|Binom|IsPrime|
+        SinFixed|CosFixed|Lerp|WrappingAdd|WrappingMul|SaturatingAdd|SaturatingSub|
+        Popcnt|Clz|Ctz|Bswap|Rotl|Rotr|BitGet|BitSet|BitClear|BitToggle|ReverseBits|
+        Parity|IsPowerOfTwo|NextPow2|PackU32|UnpackLo|UnpackHi|Len|GetOr|ArraySum|
+        ArrayMin|ArrayMax|DotProduct|ArrayContains|ArrayCount|BinarySearch|BufRead|BufLen|
+        StrLen|StrEq|StrStartsWith|StrEndsWith|StrContains|StrFind|StrByteAt|StrParseInt|
+        StrCountByte|StrIsAscii|Fnv1a64|Wyhash64|Splitmix64|SiphashRound|Crc32Int|Crc32c|
+        ChaChaQuarter|ConstantTimeEq|XorCipher64|RandNext|RandRange|HexNibble|Base64EncodedLen|
+        PrintJsonKvInt|PrintJsonKvStr|ClockNs|Rdtsc|BlackBox|Exit|Fence|Assert|AssertEq|AssertNe|
+        Fma|Fsqrt|RsqrtFast|FloatToBits|BitsToFloat|IntToFloat|FloatToInt|SwissMatchMask|
+        SretBorrow|SharedBorrow|SharedRead {..}|EytzingerSearch|Utf8IsValid|StrParseFloat|SliceFromArray|SliceFromBuf|SliceLen|
+        SliceGet {..}|SliceSum {..}|Fabs|Ffloor|Fceil|Ftrunc|Fround|Fmin|Fmax|Copysign|
+        SpinLoopHint|AtomicLoad|GetPid|FileExists|FileSize|BytesAsStr|StrSlice|StrTrim|StrEqIgnoreCase|
+        StrHash64|FatPtrRawPtr|FatPtrRawLen|FatPtrMake|SliceSubslice {..}|MulHi64|UMulHi64|
+        MmioRead|DmaRead|IrqPending|SchedLoad|SchedWorkers=>false,
+    }
+}
+fn propagate(writes:&mut [bool],callers:&[Vec<usize>],mut fuel:usize)->Result<(),Diagnostic>{
+    let mut queue:VecDeque<_>=writes.iter().enumerate().filter_map(|(i,&w)|w.then_some(i)).collect();
+    while let Some(callee)=queue.pop_front(){for &caller in &callers[callee]{
+        fuel=fuel.checked_sub(1).ok_or_else(||error("summary edge-work budget exceeded"))?;
+        if !writes[caller]{writes[caller]=true;queue.push_back(caller);}
+    }}Ok(())
+}
+/// Called only after structural/logical validation of the complete directory.
+/// Unreachable operations remain in the may-effect summary deliberately.
+pub(crate) fn analyze(p:&CompiledProgram,max_work:usize)->Result<Summaries<'_>,Diagnostic>{
+    let directory:HashMap<_,_>=p.funcs.iter().enumerate().map(|(i,f)|(f.name.as_str(),i)).collect();
+    let mut writes=vec![false;p.funcs.len()];let mut allocations=vec![false;p.funcs.len()];let mut callers=vec![Vec::new();p.funcs.len()];let mut fuel=max_work;
+    for (fi,f) in p.funcs.iter().enumerate(){
+        let mut stmts:Vec<_>=f.body.iter().collect();let mut exprs=Vec::new();
+        while let Some(s)=stmts.pop(){
+            fuel=fuel.checked_sub(1).ok_or_else(||error("summary traversal budget exceeded"))?;
+            match s {
+                SirStmt::Let {slot,init}|SirStmt::Assign {slot,val:init}=>{
+                    writes[fi]|=matches!(f.locals[*slot].ty,Type::Array(..)|Type::Struct(_));exprs.push(init);
+                }
+                SirStmt::IndexAssign {idx,val,..}=>{writes[fi]=true;exprs.extend([idx,val]);}
+                SirStmt::FieldAssign {val,..}=>{writes[fi]=true;exprs.push(val);}
+                SirStmt::Expr(e)|SirStmt::Return(Some(e))=>exprs.push(e),
+                SirStmt::If {cond,then_body,else_body}=>{exprs.push(cond);stmts.extend(then_body);stmts.extend(else_body);}
+                SirStmt::While {cond,body}=>{exprs.push(cond);stmts.extend(body);}
+                SirStmt::ForRange {start,end,body,..}=>{exprs.extend([start,end]);stmts.extend(body);}
+                SirStmt::Switch {scrut,cases,default_body}=>{exprs.push(scrut);for (_,body) in cases{stmts.extend(body);}stmts.extend(default_body);}
+                SirStmt::CfgGraph {blocks,..}=>for b in blocks{stmts.extend(&b.stmts);match &b.term{SirCfgTerm::Branch {cond,..}|SirCfgTerm::Return(Some(cond))=>exprs.push(cond),_=>{}}},
+                SirStmt::TailCallSelf {args}=>exprs.extend(args), // A self edge cannot introduce a new write site.
+                SirStmt::SimdVecLoop {len,..}=>writes[fi]|=*len!=0,
+                SirStmt::Prefetch {idx,..}=>exprs.push(idx),
+                SirStmt::Return(None)|SirStmt::Break|SirStmt::Continue=>{},
+            }
+        }
+        while let Some(e)=exprs.pop(){
+            fuel=fuel.checked_sub(1).ok_or_else(||error("summary traversal budget exceeded"))?;
+            match e {
+                SirExpr::Call {func_name,..}=>{
+                    let callee=*directory.get(func_name.as_str()).ok_or_else(||error("unknown callee"))?;callers[callee].push(fi);
+                }
+                SirExpr::StdCall {func,..}=>{writes[fi]|=intrinsic_may_write(*func);allocations[fi]|=matches!(func,StdFn::EmptyBuf|StdFn::TryResizeBuf|StdFn::AllocBuf|StdFn::DmaAlloc);},
+                SirExpr::ArrayLit {..}|SirExpr::ArrayRepeat {..}|SirExpr::StructLit {..}=>writes[fi]=true,
+                _=>{},
+            }
+            exprs.extend(expr_children(e));
+        }
+    }
+    propagate(&mut writes,&callers,max_work)?;propagate(&mut allocations,&callers,max_work)?;
+    let mut contracts=crate::sir_param_contracts::analyze(p,max_work,&callers)?;
+    let functions=p.funcs.iter().zip(writes).zip(allocations).map(|((f,may_write),may_allocate)|(f.name.as_str(),Summary {may_write,may_allocate,contract:contracts.remove(f.name.as_str())})).collect();
+    Ok(Summaries {functions,memory:crate::sir_memory_contracts::Contracts::analyze(p,max_work)?})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn every_four_node_call_graph_matches_a_separate_closure(){
+        // All 65536 graphs, all four placements of one writer, and no writer.
+        // Reference uses repeated full scans, production uses reverse worklist.
+        for graph in 0..65536usize {
+            let mut callers=vec![Vec::new();4];
+            for caller in 0..4{for callee in 0..4{if graph&(1<<(4*caller+callee))!=0{callers[callee].push(caller);}}}
+            for seed in 0..5 {
+                let mut actual=vec![false;4];if seed<4{actual[seed]=true;}let mut expected=actual.clone();
+                loop{let old=expected.clone();for caller in 0..4{for callee in 0..4{if graph&(1<<(4*caller+callee))!=0&&old[callee]{expected[caller]=true;}}}if expected==old{break;}}
+                propagate(&mut actual,&callers,100).unwrap();assert_eq!(actual,expected,"graph={graph}, seed={seed}");
+            }
+        }
+    }
+    #[test]
+    fn effect_classification_is_not_optimizer_purity(){
+        assert!(StdFn::ArraySort.is_pure());assert!(intrinsic_may_write(StdFn::ArraySort));
+        assert!(intrinsic_may_write(StdFn::ArrayReverse));assert!(!intrinsic_may_write(StdFn::AtomicLoad));
+        assert!(intrinsic_may_write(StdFn::AtomicStore));
+    }
+    #[test]
+    fn missing_summary_and_exhausted_traversal_fail_closed(){
+        assert!(Summaries::default().may_write("missing"));
+        let p=CompiledProgram {funcs:vec![SirFunc {name:"f".into(),params:vec![],ret_ty:Type::Void,is_pure:false,is_async:false,locals:vec![],body:vec![SirStmt::Return(None)],span:crate::span::Span::new(0,0)}],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()};
+        assert!(analyze(&p,0).is_err());
+        assert!(!analyze(&p,10).unwrap().may_write("f"));
+    }
+    #[test]
+    fn exhausted_effect_solver_is_not_readonly(){
+        assert!(propagate(&mut [false,true],&[vec![],vec![0]],0).is_err());
+    }
+}

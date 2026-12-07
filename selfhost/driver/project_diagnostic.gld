@@ -1,0 +1,21 @@
+// Shared CLI diagnostics; signed formatting includes the minimum int.
+fn project_error_number(code: int) {
+    let mut digits: [u8; 20] = [u8(0); 20]
+    let data: &mut [u8] = &mut digits
+    let mut value = code
+    let mut used = 0
+    while true {
+        let digit = value % 10
+        let positive = if digit < 0 { 0 - digit } else { digit }
+        data[used] = u8(48 + positive)
+        used = used + 1
+        value = value / 10
+        if value == 0 { break }
+    }
+    if code < 0 { host_write_byte(2, 45) }
+    while used > 0 {
+        used = used - 1
+        host_write_byte(2, i64(data[used]))
+    }
+    host_write_byte(2, 10)
+}

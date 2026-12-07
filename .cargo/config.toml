@@ -1,0 +1,6 @@
+# The unoptimized recursive-descent frontend can parse generated @fn / DSL
+# functions while parsing their callers. Rust's test-worker default (2 MiB)
+# is too small for these debug frames. This affects Cargo-launched worker
+# threads only; it does not change the generated program's stack or ABI.
+[env]
+RUST_MIN_STACK = { value = "16777216", force = false }

@@ -1,0 +1,304 @@
+{
+  "version": 1,
+  "scope": "Current R1 observations; versioned separately from frozen R0. Only allocator_reuse changed by the mmap increment.",
+  "cases": [
+    {
+      "id": "all_integer_widths",
+      "source": "selfhost/r0/probes/all_integer_widths.gld",
+      "expect": "native",
+      "classification": "available_on_cases",
+      "meaning": "All i1..i64/u1..u64 syntax, typed conversion and packed-array roundtrip. i64 uses -1; u64 uses 2^63-1, not an exhaustive value-domain proof.",
+      "tiers": [
+        "O0",
+        "O1",
+        "O2",
+        "O3"
+      ],
+      "native_exit": 0
+    },
+    {
+      "id": "bit_widths",
+      "source": "selfhost/r0/probes/bit_widths.gld",
+      "expect": "native",
+      "classification": "available_on_cases",
+      "meaning": "Runtime u5/i2/u22/i37 scalar examples; semantic widths do not imply bit-packed scalar ABI.",
+      "tiers": [
+        "O0",
+        "O1",
+        "O2",
+        "O3"
+      ],
+      "native_exit": 0
+    },
+    {
+      "id": "comptime_traits",
+      "source": "selfhost/r0/probes/comptime_traits.gld",
+      "expect": "native",
+      "classification": "available_on_cases",
+      "meaning": "User typed/type @fn, derive, static trait generic dispatch and perfect_hash.",
+      "tiers": [
+        "O0",
+        "O1",
+        "O2",
+        "O3"
+      ],
+      "native_exit": 0
+    },
+    {
+      "id": "dependent",
+      "source": "selfhost/r0/probes/dependent.gld",
+      "expect": "native",
+      "classification": "available_on_cases",
+      "meaning": "Dependent identity/equality declarations are checked and coexist with runtime main.",
+      "tiers": [
+        "O0",
+        "O1",
+        "O2",
+        "O3"
+      ],
+      "native_exit": 0
+    },
+    {
+      "id": "native_tests",
+      "source": "selfhost/r0/probes/native_tests.gld",
+      "expect": "native_tests",
+      "classification": "available_on_cases",
+      "meaning": "Built-in test blocks execute; main-only compilation is not a test receipt.",
+      "tiers": [
+        "O0",
+        "O1",
+        "O2",
+        "O3"
+      ],
+      "test_count": 2
+    },
+    {
+      "id": "owned_buffer",
+      "source": "selfhost/r0/probes/owned_buffer.gld",
+      "expect": "native",
+      "classification": "available_on_cases",
+      "meaning": "Owned allocation, borrow, indexed read and explicit free at small capacity.",
+      "tiers": [
+        "O0",
+        "O1",
+        "O2",
+        "O3"
+      ],
+      "native_exit": 0
+    },
+    {
+      "id": "runtime_file_write",
+      "source": "selfhost/r0/probes/runtime_file_write.gld",
+      "expect": "native",
+      "classification": "available_on_cases",
+      "meaning": "Runtime write_file/file_exists/file_size in isolated working directory.",
+      "tiers": [
+        "O0",
+        "O1",
+        "O2",
+        "O3"
+      ],
+      "native_exit": 0,
+      "artifact": {
+        "path": "r0-probe.txt",
+        "text": "hello"
+      }
+    },
+    {
+      "id": "shared_freeze",
+      "source": "selfhost/r0/probes/shared_freeze.gld",
+      "expect": "reject",
+      "classification": "safety_rejection",
+      "meaning": "Writing a scalar while a later shared borrow read remains live must reject.",
+      "tiers": [
+        "O0",
+        "O1",
+        "O2",
+        "O3"
+      ],
+      "diagnostic": "E0901"
+    },
+    {
+      "id": "owner_double_free",
+      "source": "selfhost/r0/probes/owner_double_free.gld",
+      "expect": "reject",
+      "classification": "safety_rejection",
+      "meaning": "Linear owner cannot be freed twice.",
+      "tiers": [
+        "O0",
+        "O1",
+        "O2",
+        "O3"
+      ],
+      "diagnostic": "E0201"
+    },
+    {
+      "id": "invalid_dependent",
+      "source": "selfhost/r0/probes/invalid_dependent.gld",
+      "expect": "reject",
+      "classification": "safety_rejection",
+      "meaning": "False equality evidence must reject.",
+      "tiers": [
+        "O0",
+        "O1",
+        "O2",
+        "O3"
+      ],
+      "diagnostic": "E0910"
+    },
+    {
+      "id": "owned_field",
+      "source": "selfhost/r0/probes/owned_field.gld",
+      "expect": "reject",
+      "classification": "current_language_limit",
+      "meaning": "Nested owned field rejected by mandatory layout gate even without runtime use.",
+      "tiers": [
+        "O0",
+        "O1",
+        "O2",
+        "O3"
+      ],
+      "diagnostic": "E0901",
+      "blocker": "R6-FIELD-OWNERSHIP",
+      "contains": "field ownership"
+    },
+    {
+      "id": "many_objects_limit",
+      "source": "selfhost/r0/probes/many_objects_limit.gld",
+      "expect": "reject",
+      "classification": "current_analysis_limit",
+      "meaning": "One function containing the width matrix exceeds the current 127-object solver budget; split matrix is a separate positive probe.",
+      "tiers": [
+        "O0",
+        "O1",
+        "O2",
+        "O3"
+      ],
+      "diagnostic": "E0901",
+      "blocker": "R2-SCALABLE-FACTS",
+      "contains": "memory-place budget"
+    },
+    {
+      "id": "allocator_reuse",
+      "source": "selfhost/r0/probes/allocator_reuse.gld",
+      "expect": "native",
+      "classification": "available_on_cases",
+      "meaning": "Linux OwnedBuf uses anonymous mmap/munmap. Two sequential alloc/free requests of 600000 words succeed; address identity is not promised. DMA and non-Linux allocators still use the bounded arena.",
+      "tiers": [
+        "O0",
+        "O1",
+        "O2",
+        "O3"
+      ],
+      "native_exit": 0
+    },
+    {
+      "id": "forward_call",
+      "source": "selfhost/r0/probes/forward_call.gld",
+      "expect": "reject",
+      "classification": "current_language_limit",
+      "meaning": "A later top-level function is unresolved at the earlier call site in this source form.",
+      "tiers": [
+        "O0",
+        "O1",
+        "O2",
+        "O3"
+      ],
+      "diagnostic": "E0012",
+      "blocker": "R1-DECLARATIONS",
+      "contains": "later"
+    },
+    {
+      "id": "argv_candidate",
+      "source": "selfhost/r0/probes/argv_candidate.gld",
+      "expect": "reject",
+      "classification": "candidate_api_rejected",
+      "meaning": "Candidate spelling args_len is unresolved; this alone is NOT a proof that every alternative API is absent. Correlate with std_catalog/stdlib body audit.",
+      "tiers": [
+        "O0",
+        "O1",
+        "O2",
+        "O3"
+      ],
+      "diagnostic": "E0012",
+      "blocker": "R1-ARGV",
+      "contains": "args_len"
+    },
+    {
+      "id": "read_file_candidate",
+      "source": "selfhost/r0/probes/read_file_candidate.gld",
+      "expect": "reject",
+      "classification": "candidate_api_rejected",
+      "meaning": "Candidate spelling read_file is unresolved; this alone is NOT a proof that every alternative API is absent. Correlate with std_catalog/stdlib body audit.",
+      "tiers": [
+        "O0",
+        "O1",
+        "O2",
+        "O3"
+      ],
+      "diagnostic": "E0012",
+      "blocker": "R1-READ",
+      "contains": "read_file"
+    },
+    {
+      "id": "process_candidate",
+      "source": "selfhost/r0/probes/process_candidate.gld",
+      "expect": "reject",
+      "classification": "candidate_api_rejected",
+      "meaning": "Candidate spelling process_run is unresolved; this alone is NOT a proof that every alternative API is absent. Correlate with std_catalog/stdlib body audit.",
+      "tiers": [
+        "O0",
+        "O1",
+        "O2",
+        "O3"
+      ],
+      "diagnostic": "E0012",
+      "blocker": "R1-PROCESS",
+      "contains": "process_run"
+    },
+    {
+      "id": "grow_candidate",
+      "source": "selfhost/r0/probes/grow_candidate.gld",
+      "expect": "reject",
+      "classification": "candidate_api_rejected",
+      "meaning": "Candidate spelling grow_buf is unresolved; this alone is NOT a proof that every alternative API is absent. Correlate with std_catalog/stdlib body audit.",
+      "tiers": [
+        "O0",
+        "O1",
+        "O2",
+        "O3"
+      ],
+      "diagnostic": "E0012",
+      "blocker": "R1-GROW",
+      "contains": "grow_buf"
+    },
+    {
+      "id": "module_candidate",
+      "source": "selfhost/r0/probes/module_candidate.gld",
+      "expect": "reject",
+      "classification": "missing_module_rejected",
+      "meaning": "helper.gld is absent beside this probe: the bundler leaves the line, then frontend emits E0016. Positive sibling fixture demonstrates the supported import form.",
+      "tiers": [
+        "O0",
+        "O1",
+        "O2",
+        "O3"
+      ],
+      "diagnostic": "E0016"
+    },
+    {
+      "id": "module_import",
+      "source": "selfhost/r0/fixtures/module_import.gld",
+      "expect": "native",
+      "classification": "available_on_cases",
+      "meaning": "File API recursively bundles an existing sibling module before parsing; source-string API does not run the filesystem bundler.",
+      "native_exit": 0,
+      "tiers": [
+        "O0",
+        "O1",
+        "O2",
+        "O3"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,92 @@
+// Windows-only GWD1 one-entry directory records, NOT Linux getdents64.
+// Dedicated explicit-close descriptors 256..383; not ordinary file descriptors.
+// Directory is opened by HANDLE, final reparse points and trailing separators
+// rejected. Earlier components still follow normal Windows path resolution.
+// Iteration is unordered, not a snapshot, not recursive, and names/type hints
+// are NOT authority for a later open. Callers must explicitly skip '.'/'..'.
+struct WindowsDirectoryRecord { name_start: int, name_end: int, attributes: u32 }
+pure fn windows_directory_dword(bytes: &[u8], at: int[0..20]) -> int {
+    return i64(bytes[at]) | (i64(bytes[at+1]) << 8) | (i64(bytes[at+2]) << 16) | (i64(bytes[at+3]) << 24)
+}
+pure fn windows_directory_record(bytes: &[u8], used: int) -> Result[WindowsDirectoryRecord,int] {
+    if used < 25 or used > len(bytes) or used > 131092 { return Err(-22) }
+    let magic = windows_directory_dword(bytes,0)
+    let extent = windows_directory_dword(bytes,4)
+    let attributes = u32(windows_directory_dword(bytes,8))
+    let name_length = windows_directory_dword(bytes,12)
+    let kind = windows_directory_dword(bytes,16)
+    let policy = windows_directory_dword(bytes,20)
+    if magic != 0x31445747 or extent != used or name_length != used-24 { return Err(-5) }
+    if kind != 1 or policy != 1 { return Err(-95) }
+    for at in 24..used {
+        if bytes[at] == 0 or bytes[at] == 47 or bytes[at] == 92 { return Err(-5) }
+    }
+    let text = bytes_as_str(bytes.slice(24,used))
+    if not utf8_is_valid(text) { return Err(-84) }
+    return Ok(WindowsDirectoryRecord::{name_start:24,name_end:used,attributes:attributes})
+}
+fn windows_directory_open(path: str) -> Result[int,int] {
+    let fd = host_open_dir(path)
+    if fd < 0 { return Err(fd) }
+    return Ok(fd)
+}
+// Returns one GWD1 record, 0 EOF or -errno. Output unchanged on EOF/error.
+// -34 means insufficient output: pending entry is retained; retry with a larger
+// buffer. Other post-query errors are latched until close (no silent skipping).
+fn windows_directory_read(fd: int, bytes: &mut [u8]) -> Result[int,int] {
+    let used = host_read_dir(fd,bytes)
+    if used < 0 { return Err(used) }
+    return Ok(used)
+}
+fn windows_directory_close(fd: int) -> Result[int,int] {
+    let status = host_close(fd)
+    if status < 0 { return Err(status) }
+    return Ok(status)
+}
+// Attributes are enumeration hints only, no reparse-tag/identity certificate.
+pure fn windows_directory_entry_is_reparse(entry: WindowsDirectoryRecord) -> bool {
+    return (i64(entry.attributes) & 1024) != 0
+}
+pure fn windows_directory_entry_is_directory(entry: WindowsDirectoryRecord) -> bool {
+    return (i64(entry.attributes) & 1040) == 16
+}
+pure fn windows_directory_entry_is_regular(entry: WindowsDirectoryRecord) -> bool {
+    return (i64(entry.attributes) & 1104) == 0
+}
+fn windows_directory_test_dword(bytes: &mut [u8], at: int, value: int) {
+    for i in 0..4 { bytes[at+i] = u8((value >> (i*8)) & 255) }
+}
+test "Windows GWD1 decoder rejects wrong version extent policy and names" {
+    let mut bytes:[u8;32]=[u8(0);32]
+    let data:&mut[u8]=&mut bytes
+    assert(windows_directory_record(data,25).is_err())
+    windows_directory_test_dword(data,0,0x31445747)
+    windows_directory_test_dword(data,4,25)
+    windows_directory_test_dword(data,12,1)
+    windows_directory_test_dword(data,16,1)
+    windows_directory_test_dword(data,20,1)
+    assert(windows_directory_record(data,25).is_err())
+    data[24]=u8(97)
+    assert(windows_directory_record(data,25).is_ok())
+    assert(windows_directory_record(data,24).is_err())
+    assert(windows_directory_record(data,26).is_err())
+    assert(windows_directory_record(data.slice(0,24),25).is_err())
+    data[24]=u8(47)
+    assert(windows_directory_record(data,25).is_err())
+    data[24]=u8(92)
+    assert(windows_directory_record(data,25).is_err())
+    data[24]=u8(255)
+    assert(windows_directory_record(data,25).is_err())
+    data[24]=u8(97)
+    windows_directory_test_dword(data,20,2)
+    assert(windows_directory_record(data,25).is_err())
+}
+test "Windows directory entry hints exclude opaque reparse objects" {
+    let file=WindowsDirectoryRecord::{name_start:24,name_end:25,attributes:u32(32)}
+    let directory=WindowsDirectoryRecord::{name_start:24,name_end:25,attributes:u32(16)}
+    let junction=WindowsDirectoryRecord::{name_start:24,name_end:25,attributes:u32(1040)}
+    assert(windows_directory_entry_is_regular(file))
+    assert(windows_directory_entry_is_directory(directory))
+    assert(windows_directory_entry_is_reparse(junction))
+    assert(not windows_directory_entry_is_regular(junction) and not windows_directory_entry_is_directory(junction))
+}

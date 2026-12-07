@@ -1,0 +1,61 @@
+import "project_driver_snapshot.gld"
+import "../../runtime/host/linux_process.gld"
+
+// Captures are exclusive-created, not truncate-opened. On second-create failure
+// only the first file created by this call is removed. Once both exist they are
+// retained, even on exec/close failure; report bit8 records that ownership fact.
+// Synchronous trusted child, no timeout/output quota/sandbox; empty env, /dev/null stdin.
+fn project_driver_capture(executable: str, arguments: &[u8], output_path: str, error_path: str, report: &mut [int]) -> int {
+    if len(report) < 5 { return -22 }
+    report[0] = 7
+    let input = host_open("/dev/null", 0)
+    if input < 0 { return input }
+    let output = host_create_new(output_path)
+    if output < 0 {
+        report[1] = host_close(input)
+        return output
+    }
+    let errors = host_create_new(error_path)
+    if errors < 0 {
+        let closed_output = host_close(output)
+        let closed_input = host_close(input)
+        let removed = host_remove(output_path, 0)
+        if closed_output < 0 { report[1] = closed_output }
+        if closed_input < 0 and report[1] == 0 { report[1] = closed_input }
+        if removed < 0 { report[1] = removed }
+        return errors
+    }
+    report[3] = report[3] | 8
+    report[0] = 8
+    let raw = host_run(executable, arguments, input, output, errors)
+    let closed_errors = host_close(errors)
+    let closed_output = host_close(output)
+    let closed_input = host_close(input)
+    let close_status = if closed_errors < 0 { closed_errors } else { if closed_output < 0 { closed_output } else { closed_input } }
+    if raw < 0 { report[1] = close_status; return raw }
+    report[3] = report[3] | 16
+    report[4] = raw
+    if close_status < 0 { report[0] = 7; return close_status }
+    report[0] = 9
+    return 0
+}
+// Call ONLY after successful snapshot (completed=3). READY executable input is
+// explicit and is NOT generated from the loaded project. No compiler subprocess.
+fn project_driver_run_ready(ready: str, stage: str, executable: str, arguments: &[u8], output_path: str, error_path: str, report: &mut [int]) -> int {
+    if len(report) < 5 { return -22 }
+    if report[0] != 9 or report[3] != 3 or report[4] != -1 { return -22 }
+    report[0] = 6
+    let mut scratch: [u8; 8192] = [u8(0); 8192]
+    let published = host_artifact_publish_file(ready, stage, executable, &mut scratch, 1073741824, HostArtifactKind::Executable)
+    report[1] = published.cleanup
+    if published.status != 0 { return published.status }
+    report[3] = 7
+    return project_driver_capture(executable, arguments, output_path, error_path, report)
+}
+
+test "ready run requires a completed snapshot before touching files" {
+    let mut report: [int; 5] = [0, 0, 0, 0, -1]
+    let argv: [u8; 2] = [u8(120), u8(0)]
+    assert(project_driver_run_ready("missing", "stage", "exe", &argv, "out", "err", &mut report) == -22)
+    assert(report[3] == 0)
+}

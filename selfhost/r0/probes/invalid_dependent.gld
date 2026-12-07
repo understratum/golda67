@@ -1,0 +1,2 @@
+dependent false_evidence : Eq(Nat,0,1) = refl(Nat,0)
+fn main() -> int { return 0 }

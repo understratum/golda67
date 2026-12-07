@@ -1,0 +1,1308 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RefKind { Int, Bool, Float }
+use crate::ast::{ComptimeVal, Interval};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StdFn {
+    SretBorrow, // Address of exact nominal aggregate backing storage, write-only capability.
+    SretStore { field:usize }, // Typed physical word at a validated nominal field.
+    SharedBorrow, // Address of a stable, initialized scalar local.
+    SharedRead { kind: RefKind },
+    // I/O & Formatting (std.io)
+    Print,
+    Println,
+    Eprintln,
+    PrintInt,
+    PrintHex,
+    PrintBool,
+
+    // Math (std.math)
+    Abs,
+    Min,
+    Max,
+    Clamp,
+    Pow,
+    Isqrt,
+    Gcd,
+    Lcm,
+    DivOr,
+    ModOr,
+    DivCeil,
+    ModPow,
+    Fib,
+    Factorial,
+    Binom,
+    IsPrime,
+    SinFixed, // Fixed-point sin * 1_000_000 (deterministic across all CPUs!)
+    CosFixed, // Fixed-point cos * 1_000_000
+    Lerp,
+    WrappingAdd,
+    WrappingMul,
+    SaturatingAdd,
+    SaturatingSub,
+
+    // Bit Manipulation & Hardware Intrinsics (std.bits)
+    Popcnt,
+    Clz,
+    Ctz,
+    Bswap,
+    Rotl,
+    Rotr,
+    BitGet,
+    BitSet,
+    BitClear,
+    BitToggle,
+    ReverseBits,
+    Parity,
+    IsPowerOfTwo,
+    NextPow2,
+    PackU32,
+    UnpackLo,
+    UnpackHi,
+
+    // Memory, Safe Linear Buffers & Slice/Array Algorithms (std.mem / std.array)
+    Len,
+    GetOr,
+    ArraySum,
+    ArrayMin,
+    ArrayMax,
+    DotProduct,
+    ArrayContains,
+    ArrayCount,
+    ArraySort,
+    BinarySearch,
+    ArrayReverse,
+    EmptyBuf, // Linear zero-capacity owner, no allocation; Linux/Windows x86-64
+    TryResizeBuf, // consumes old; returns new or unchanged old; status[0]=0/-errno
+    AllocBuf,   // Returns linear OwnedBuf
+    BufWrite,   // Bounds-safe write to OwnedBuf
+    BufRead,    // Bounds-safe read from OwnedBuf
+    BufLen,     // Length of OwnedBuf
+    FreeBuf,    // Consumes linear OwnedBuf
+
+    // Strings (std.str)
+    StrLen,
+    StrEq,
+    StrStartsWith,
+    StrEndsWith,
+    StrContains,
+    StrFind,
+    StrByteAt,
+    StrParseInt,
+    StrCountByte,
+    StrIsAscii,
+
+    // Crypto & Hashing (std.crypto)
+    Fnv1a64,
+    Wyhash64,
+    Splitmix64,
+    SiphashRound,
+    Crc32Int,
+    Crc32c,
+    ChaChaQuarter,
+    ConstantTimeEq,
+    XorCipher64,
+
+    // Deterministic Randomness (std.rand)
+    RandNext,
+    RandRange,
+
+    // Encoding & Structured Data (std.encoding / std.json)
+    HexNibble,
+    Base64EncodedLen,
+    PrintJsonKvInt,
+    PrintJsonKvStr,
+
+    // System, Filesystem, High-Res Timers & Benchmarking (std.sys / std.fs / std.time)
+    ClockNs,
+    Rdtsc,
+    BlackBox,   // Prevents constant-folding in benchmarks while preserving runtime value!
+    Exit,
+    WriteFile,
+    // R1 Linux-only checked host boundary. Explicit -errno/status, no raw pointers.
+    HostEnvCount, // immutable inherited process snapshot; count or Windows init error
+    HostEnvAt, // raw entry, immutable process-lifetime str (Windows strict UTF-8)
+    HostArgCount,
+    HostArgAt,
+    HostOpen,
+    HostReadByte,
+    HostWriteByte,
+    HostClose,
+    HostRun, // (path, packed NUL-terminated argv bytes, stdin/out/err fd) -> raw wait status/-errno
+    HostMkdir,
+    HostRemove, // kind 0: unlink file/symlink, 1: remove empty directory
+    HostRename,
+    HostOpenDir,
+    HostCreateNew, // exclusive 0600 file create, no final symlink follow
+    HostRenameNew, // atomic renameat2(RENAME_NOREPLACE), no clobber/fallback
+    HostClockRead, // (clock id 1/7, initialized u8 storage) -> 16/-errno
+    HostSeek, // (fd, signed offset, whence 0..2) -> absolute offset/-errno
+    HostTruncate, // (fd, nonnegative length) -> 0/-errno; position unchanged
+    HostFstat, // (fd, &mut [u8]) -> 144-byte Linux x86-64 stat / -errno
+    HostLstat, // (path, &mut [u8]) -> 144-byte Linux x86-64 stat / -errno; no final symlink follow
+    HostReadDir, // (fd, &mut [u8]) -> getdents64 bytes / EOF 0 / -errno
+    HostChmod, // (path, permission bits 0..0777) -> 0/-errno
+    HostRead,  // (fd, &mut [u8], offset, count) -> bytes/EOF(0)/-errno
+    HostWrite, // (fd, &[u8], offset, count) -> bytes/-errno (may be short)
+    Fence,
+
+    // Testing & Assertions (std.test)
+    Assert,
+    AssertEq,
+    AssertNe,
+
+    // v0.3 Next-Gen Numerical, SIMD Data Structures & Serialization (Items #17, #18, #19)
+    Fma,             // Fused multiply-add `fma(a, b, c) -> float` (`vfmadd213sd` / IEEE exact)
+    Fsqrt,           // Hardware `sqrtsd` (`fsqrt(x) -> float`)
+    RsqrtFast,       // Full binary64-domain RN(1 / RN(sqrt(x))) (`rsqrt_fast(x) -> float`)
+    FloatToBits,     // Zero-cost bitcast `float -> int` (`movq rax, xmm0`)
+    BitsToFloat,     // Zero-cost bitcast `int -> float` (`movq xmm0, rax`)
+    IntToFloat,      // `cvtsi2sd` (`int -> float`)
+    FloatToInt,      // `cvttsd2si` (`float -> int`)
+    SwissMatchMask,  // 8-byte SWAR/SIMD SwissTable control-byte match bitmask (`0..255`)
+    EytzingerSearch, // Branchless `cmov` + prefetch Eytzinger binary search
+    Utf8IsValid,     // Fast SIMD/SWAR UTF-8 validation (`str -> bool`)
+    StrParseFloat,   // Eisel-Lemire decimal `str -> float` parser
+
+    // v0.4 Zero-Copy Slices `&[T]` / `&mut [T]` & Heap-Backed Typed Slice Operations
+    SliceFromArray, // `(&arr, len)` -> `(ptr in rax, len in rdx)`
+    SliceFromBuf,   // `(buf, elem_count)` -> borrows `OwnedBuf` as `(ptr, len)` without consuming `buf`
+    SliceLen,       // `(slice)` -> `len` in `rax`
+    SliceGet {
+        elem_size: u8,
+        signed: bool,
+        bits: u8,
+        is_f32: bool,
+    },
+    SliceSet {
+        elem_size: u8,
+        is_f32: bool,
+    },
+    SliceSum {
+        elem_size: u8,
+        signed: bool,
+        bits: u8,
+    },
+
+    // v0.5 Hardware IEEE-754 Float, Atomics, OS/FS, Zero-Copy String & Buffer Primitives
+    Fabs,
+    Ffloor,
+    Fceil,
+    Ftrunc,
+    Fround,
+    Fmin,
+    Fmax,
+    Copysign,
+    SpinLoopHint,
+    AtomicLoad,
+    AtomicStore,
+    AtomicFetchAdd,
+    AtomicCas,
+    GetPid,
+    FileExists,
+    FileSize,
+    BufCopy,
+    BufFill,
+    BytesAsStr, // readonly borrowed byte-string view; u8 encoding only, no UTF-8 decoding
+    StrSlice,
+    StrTrim,
+    StrEqIgnoreCase,
+    StrHash64,
+
+    // v0.9 Zero-Copy Fat-Pointer Aggregate Scalarization (`(ptr, len)` <-> 2 scalar qwords) & Subslice
+    FatPtrRawPtr,
+    FatPtrRawLen,
+    FatPtrMake,
+    SliceSubslice {
+        elem_size: u8,
+    },
+
+    // v1.0 Hardware 128-bit High-Half Multiply (`imul rdx` / `mul rdx` / `SMULH` / `MULH`)
+    MulHi64,
+    UMulHi64,
+
+    // v0.6 Zero-Unsafe Hardware MMIO Capabilities & Phase-Typed Linear DMA (`sfence` / `lfence`)
+    DeviceClaim,
+    DeviceRelease,
+    MmioRead,
+    MmioWrite,
+    DmaAlloc,
+    DmaRead,
+    DmaWrite,
+    DmaSubmit,
+    DmaComplete,
+    DmaFree,
+
+    // Interrupt-controller capabilities (`std.irq` / prelude)
+    IrqClaim,
+    IrqRelease,
+    IrqEnable,
+    IrqDisable,
+    IrqAck,
+    IrqPending,
+
+    // Phase-2 deterministic cooperative scheduler (`std.async`)
+    // Single-threaded poll/yield/select over a set of linear `Future[T]`
+    // handles stored in a demand-paged BSS task table. No real concurrency.
+    SchedSpawn,     // spawn(ready_after, value) -> Future[int]
+    SchedPoll,      // poll(&Future[int]) -> int  (0 pending, 1 ready)
+    SchedValue,     // value(&Future[int]) -> int  (resolved value, 0 if not ready)
+    SchedYield,     // yield() -> int  (1 if a scheduler run is active)
+    SchedSelect2,   // select2(&a, &b) -> int  (0/1 ready index, -1 none)
+    SchedSelect3,   // select3(&a, &b, &c) -> int  (0/1/2 ready index, -1 none)
+    SchedRun,       // run() -> int  (number of tasks driven to completion)
+    SchedFree,      // free(Future[int]) -> ()  (drop a linear future handle)
+    SchedCancel,    // cancel(Future[int]/pending) -> Future[int]/cancelled  (Phase-3 cancellation)
+
+    // Phase-4 real async I/O (`std.async` / `std.io`)
+    // Futures bound to explicit OS resources. `io_future` binds a future to a
+    // file descriptor (socket/file), resolved by `poll(2)`; `irq_future` binds
+    // a future to an IRQ controller, resolved when its pending register is set.
+    // `io_poll` drives all bound futures to readiness via the OS.
+    IoFuture,       // io_future(fd: int) -> Future[int]/pending  (ready_after=-1)
+    IrqFuture,      // irq_future(cap: IrqCap) -> Future[int]/pending  (ready_after=-2)
+    SchedIoPoll,    // io_poll(timeout: int) -> int  (tasks driven to readiness)
+
+    // Phase-6 deterministic multi-core (`std.sched` parallel primitives).
+    // Process-based workers (fork) + a shared anonymous mapping for partial
+    // results + waitpid as the deterministic join barrier. Index-partitioned
+    // chunks + fixed-order combine => identical results regardless of worker
+    // count or kernel scheduling. See src/par_threads_x86.rs.
+    SchedMmap,      // mmap(len: int) -> int  (shared anonymous mapping ptr | -1)
+    SchedFork,      // fork() -> int  (pid in parent, 0 in child)
+    SchedWait,      // wait() -> int  (reaped child pid | -1)
+    SchedLoad,      // load(ptr: int) -> int  (raw qword load from shared memory)
+    SchedStore,     // store(ptr: int, val: int) -> ()  (raw qword store)
+    SchedWorkers,   // workers() -> int  (online CPU count via sched_getaffinity, >= 1)
+
+    // Phase-3 phase-typed channels (`std.chan`)
+    // Linear `Chan[T]` handles with an Open/Closed phase, backed by a BSS
+    // single-slot rendezvous table. `chan_close` transitions Open -> Closed;
+    // a closed channel may only be freed.
+    ChanCreate,     // create() -> Chan[int]/open
+    ChanSend,       // send(&mut Chan[int]/open, value) -> int  (1 buffered, 0 full)
+    ChanReceive,    // receive(&mut Chan[int]/open) -> int  (value, 0 if empty)
+    ChanClose,      // close(Chan[int]/open) -> Chan[int]/closed
+    ChanFree,       // free(Chan[int]/{open,closed}) -> ()
+}
+
+impl StdFn {
+    pub fn requires_linux_host(self)->bool {
+        matches!(self,Self::HostClockRead|Self::HostReadByte|Self::HostWriteByte|Self::HostRun|Self::HostChmod|Self::HostRename)
+    }
+
+    /// Intrinsics whose only implemented host encoding is Linux. `HostRun` has a
+    /// separate Win64 B0 encoding, so it is excluded from this stricter gate.
+    pub fn linux_only_host(self)->bool {
+        self.requires_linux_host() && !matches!(self,Self::HostRun)
+    }
+
+    pub fn resolve(module: Option<&str>, name: &str) -> Option<StdFn> {
+        match (module, name) {
+            // Top-level prelude + std.io
+            (None | Some("io"), "print") => Some(StdFn::Print),
+            (None | Some("io"), "println") => Some(StdFn::Println),
+            (None | Some("io"), "eprintln") => Some(StdFn::Eprintln),
+            (None | Some("io"), "print_int") => Some(StdFn::PrintInt),
+            (None | Some("io"), "print_hex") => Some(StdFn::PrintHex),
+            (None | Some("io"), "print_bool") => Some(StdFn::PrintBool),
+
+            // Math
+            (None | Some("math"), "abs") => Some(StdFn::Abs),
+            (None | Some("math"), "min") => Some(StdFn::Min),
+            (None | Some("math"), "max") => Some(StdFn::Max),
+            (None | Some("math"), "clamp") => Some(StdFn::Clamp),
+            (None | Some("math"), "pow") => Some(StdFn::Pow),
+            (None | Some("math"), "isqrt") | (Some("math"), "sqrt") => Some(StdFn::Isqrt),
+            (None | Some("math"), "gcd") => Some(StdFn::Gcd),
+            (None | Some("math"), "lcm") => Some(StdFn::Lcm),
+            (None | Some("math"), "div_or") => Some(StdFn::DivOr),
+            (None | Some("math"), "mod_or") => Some(StdFn::ModOr),
+            (None | Some("math"), "div_ceil") => Some(StdFn::DivCeil),
+            (None | Some("math"), "mod_pow") => Some(StdFn::ModPow),
+            (None | Some("math"), "fib") => Some(StdFn::Fib),
+            (None | Some("math"), "factorial") => Some(StdFn::Factorial),
+            (None | Some("math"), "binom") => Some(StdFn::Binom),
+            (None | Some("math"), "is_prime") => Some(StdFn::IsPrime),
+            (Some("math"), "sin_fixed") => Some(StdFn::SinFixed),
+            (Some("math"), "cos_fixed") => Some(StdFn::CosFixed),
+            (Some("math"), "lerp") => Some(StdFn::Lerp),
+            (None | Some("math"), "wrapping_add") => Some(StdFn::WrappingAdd),
+            (None | Some("math"), "wrapping_mul") => Some(StdFn::WrappingMul),
+            (None | Some("math"), "saturating_add") => Some(StdFn::SaturatingAdd),
+            (None | Some("math"), "saturating_sub") => Some(StdFn::SaturatingSub),
+
+            // Bits
+            (None | Some("bits"), "popcnt") => Some(StdFn::Popcnt),
+            (None | Some("bits"), "clz") => Some(StdFn::Clz),
+            (None | Some("bits"), "ctz") => Some(StdFn::Ctz),
+            (None | Some("bits"), "bswap") => Some(StdFn::Bswap),
+            (None | Some("bits"), "rotl") => Some(StdFn::Rotl),
+            (None | Some("bits"), "rotr") => Some(StdFn::Rotr),
+            (Some("bits"), "bit_get") => Some(StdFn::BitGet),
+            (Some("bits"), "bit_set") => Some(StdFn::BitSet),
+            (Some("bits"), "bit_clear") => Some(StdFn::BitClear),
+            (Some("bits"), "bit_toggle") => Some(StdFn::BitToggle),
+            (Some("bits"), "reverse_bits") => Some(StdFn::ReverseBits),
+            (Some("bits"), "parity") => Some(StdFn::Parity),
+            (None | Some("bits"), "is_power_of_two") => Some(StdFn::IsPowerOfTwo),
+            (None | Some("bits"), "next_pow2") => Some(StdFn::NextPow2),
+            (Some("bits"), "pack_u32") => Some(StdFn::PackU32),
+            (Some("bits"), "unpack_lo") => Some(StdFn::UnpackLo),
+            (Some("bits"), "unpack_hi") => Some(StdFn::UnpackHi),
+
+            // Mem / Array / Slice
+            (None | Some("mem") | Some("array"), "len") => Some(StdFn::Len),
+            (None | Some("mem") | Some("array"), "get_or") => Some(StdFn::GetOr),
+            (None | Some("mem") | Some("array"), "sum")
+            | (None | Some("mem") | Some("array"), "array_sum")
+            | (None | Some("mem") | Some("array"), "slice_sum") => Some(StdFn::ArraySum),
+            (Some("mem") | Some("array"), "min_slice") => Some(StdFn::ArrayMin),
+            (Some("mem") | Some("array"), "max_slice") => Some(StdFn::ArrayMax),
+            (None | Some("mem") | Some("array"), "dot_product") => Some(StdFn::DotProduct),
+            (Some("mem") | Some("array"), "contains") => Some(StdFn::ArrayContains),
+            (Some("mem") | Some("array"), "count") => Some(StdFn::ArrayCount),
+            (Some("mem") | Some("array"), "sort") => Some(StdFn::ArraySort),
+            (Some("mem") | Some("array"), "binary_search") => Some(StdFn::BinarySearch),
+            (Some("mem") | Some("array"), "reverse") => Some(StdFn::ArrayReverse),
+            (None | Some("mem"), "empty_buf") => Some(StdFn::EmptyBuf),
+            (None | Some("mem"), "try_resize_buf") => Some(StdFn::TryResizeBuf),
+            (None | Some("mem"), "alloc_buf") | (Some("mem") | Some("heap"), "alloc") => {
+                Some(StdFn::AllocBuf)
+            }
+            (None | Some("mem"), "buf_write") => Some(StdFn::BufWrite),
+            (None | Some("mem"), "buf_read") => Some(StdFn::BufRead),
+            (None | Some("mem"), "buf_len") => Some(StdFn::BufLen),
+            (None | Some("mem"), "buf_slice") | (None | Some("mem"), "slice_from_buf") => {
+                Some(StdFn::SliceFromBuf)
+            }
+            (None | Some("mem"), "free_buf") | (Some("mem") | Some("heap"), "free") => {
+                Some(StdFn::FreeBuf)
+            }
+
+            // Str
+            (None | Some("str"), "str_len") | (Some("str"), "len") => Some(StdFn::StrLen),
+            (None | Some("str"), "str_eq") | (Some("str"), "eq") => Some(StdFn::StrEq),
+            (Some("str"), "starts_with") => Some(StdFn::StrStartsWith),
+            (Some("str"), "ends_with") => Some(StdFn::StrEndsWith),
+            (Some("str"), "contains") => Some(StdFn::StrContains),
+            (Some("str"), "find") => Some(StdFn::StrFind),
+            (None | Some("str"), "str_byte_at") | (Some("str"), "byte_at") => {
+                Some(StdFn::StrByteAt)
+            }
+            (None | Some("str"), "parse_int") => Some(StdFn::StrParseInt),
+            (Some("str"), "count_byte") => Some(StdFn::StrCountByte),
+            (Some("str"), "is_ascii") => Some(StdFn::StrIsAscii),
+
+            // Crypto & Hash
+            (None | Some("crypto") | Some("hash"), "fnv1a_64") => Some(StdFn::Fnv1a64),
+            (None | Some("crypto") | Some("hash"), "wyhash64") => Some(StdFn::Wyhash64),
+            (None | Some("crypto") | Some("rand"), "splitmix64") => Some(StdFn::Splitmix64),
+            (Some("crypto") | Some("hash"), "siphash_round") => Some(StdFn::SiphashRound),
+            (None | Some("crypto") | Some("hash"), "crc32") => Some(StdFn::Crc32Int),
+            (None | Some("crypto") | Some("hash"), "crc32c") => Some(StdFn::Crc32c),
+            (Some("crypto"), "chacha_quarter") => Some(StdFn::ChaChaQuarter),
+            (Some("crypto"), "constant_time_eq") => Some(StdFn::ConstantTimeEq),
+            (Some("crypto"), "xor_cipher64") => Some(StdFn::XorCipher64),
+
+            // Deterministic Rand
+            (Some("rand"), "next") => Some(StdFn::RandNext),
+            (Some("rand"), "range") => Some(StdFn::RandRange),
+
+            // Encoding & JSON
+            (Some("encoding"), "hex_nibble") => Some(StdFn::HexNibble),
+            (Some("encoding"), "base64_len") => Some(StdFn::Base64EncodedLen),
+            (Some("json"), "print_kv_int") => Some(StdFn::PrintJsonKvInt),
+            (Some("json"), "print_kv_str") => Some(StdFn::PrintJsonKvStr),
+
+            // Time / Sys / FS / Sync / Atomic / OS / Posix / Process
+            (None | Some("time") | Some("os") | Some("posix"), "clock_ns") => Some(StdFn::ClockNs),
+            (None | Some("time"), "rdtsc") => Some(StdFn::Rdtsc),
+            (None | Some("bench") | Some("sys") | Some("mem"), "black_box") => {
+                Some(StdFn::BlackBox)
+            }
+            (None | Some("sys") | Some("os") | Some("process") | Some("posix"), "exit") => {
+                Some(StdFn::Exit)
+            }
+            (None | Some("sys") | Some("os") | Some("process") | Some("posix"), "getpid") => {
+                Some(StdFn::GetPid)
+            }
+            (None | Some("process"), "host_env_count") => Some(StdFn::HostEnvCount),
+            (None | Some("process"), "host_env_at") => Some(StdFn::HostEnvAt),
+            (None | Some("process"), "host_arg_count") => Some(StdFn::HostArgCount),
+            (None | Some("process"), "host_arg_at") => Some(StdFn::HostArgAt),
+            (None | Some("fs"), "host_open") => Some(StdFn::HostOpen),
+            (None | Some("fs"), "host_read_byte") => Some(StdFn::HostReadByte),
+            (None | Some("fs"), "host_write_byte") => Some(StdFn::HostWriteByte),
+            (None | Some("process"), "host_run") => Some(StdFn::HostRun),
+            (None | Some("fs"), "host_mkdir") => Some(StdFn::HostMkdir),
+            (None | Some("fs"), "host_remove") => Some(StdFn::HostRemove),
+            (None | Some("fs"), "host_create_new") => Some(StdFn::HostCreateNew),
+            (None | Some("fs"), "host_rename_new") => Some(StdFn::HostRenameNew),
+            (None | Some("fs"), "host_rename") => Some(StdFn::HostRename),
+            (None | Some("fs"), "host_open_dir") => Some(StdFn::HostOpenDir),
+            (None | Some("time"), "host_clock_read") => Some(StdFn::HostClockRead),
+            (None | Some("fs"), "host_seek") => Some(StdFn::HostSeek),
+            (None | Some("fs"), "host_truncate") => Some(StdFn::HostTruncate),
+            (None | Some("fs"), "host_fstat") => Some(StdFn::HostFstat),
+            (None | Some("fs"), "host_lstat") => Some(StdFn::HostLstat),
+            (None | Some("fs"), "host_read_dir") => Some(StdFn::HostReadDir),
+            (None | Some("fs"), "host_chmod") => Some(StdFn::HostChmod),
+            (None | Some("fs"), "host_read") => Some(StdFn::HostRead),
+            (None | Some("fs"), "host_write") => Some(StdFn::HostWrite),
+            (None | Some("fs"), "host_close") => Some(StdFn::HostClose),
+            (None | Some("fs"), "write_file") => Some(StdFn::WriteFile),
+            (None | Some("fs"), "file_exists") | (Some("fs"), "exists") => Some(StdFn::FileExists),
+            (None | Some("fs"), "file_size") | (Some("fs"), "size") => Some(StdFn::FileSize),
+            (Some("sync") | Some("par") | Some("atomic"), "fence") => Some(StdFn::Fence),
+            (None | Some("atomic") | Some("sync"), "spin_loop_hint") => Some(StdFn::SpinLoopHint),
+            (None | Some("atomic"), "atomic_load") | (Some("atomic"), "load") => {
+                Some(StdFn::AtomicLoad)
+            }
+            (None | Some("atomic"), "atomic_store") | (Some("atomic"), "store") => {
+                Some(StdFn::AtomicStore)
+            }
+            (None | Some("atomic"), "atomic_fetch_add") | (Some("atomic"), "fetch_add") => {
+                Some(StdFn::AtomicFetchAdd)
+            }
+            (None | Some("atomic"), "atomic_cas")
+            | (Some("atomic"), "cas" | "cmpxchg" | "compare_and_swap") => Some(StdFn::AtomicCas),
+            (None | Some("mem"), "buf_copy") | (Some("mem"), "copy") => Some(StdFn::BufCopy),
+            (None | Some("mem"), "buf_fill") | (Some("mem"), "fill") => Some(StdFn::BufFill),
+
+            // Test / Testing / Debug
+            (None | Some("test") | Some("testing") | Some("debug"), "assert") => {
+                Some(StdFn::Assert)
+            }
+            (None | Some("test") | Some("testing"), "assert_eq")
+            | (Some("testing"), "expect_equal") => Some(StdFn::AssertEq),
+            (None | Some("test") | Some("testing"), "assert_ne") => Some(StdFn::AssertNe),
+
+            // v0.3 & v0.5 Next-Gen Numerical, SwissTable, Eytzinger & String/Float Serialization
+            (None | Some("math"), "fma") => Some(StdFn::Fma),
+            (None | Some("math"), "fsqrt") => Some(StdFn::Fsqrt),
+            (None | Some("math"), "rsqrt_fast") => Some(StdFn::RsqrtFast),
+            (None | Some("math"), "fabs") => Some(StdFn::Fabs),
+            (None | Some("math"), "ffloor") | (Some("math"), "floor") => Some(StdFn::Ffloor),
+            (None | Some("math"), "fceil") | (Some("math"), "ceil") => Some(StdFn::Fceil),
+            (None | Some("math"), "ftrunc") | (Some("math"), "trunc") => Some(StdFn::Ftrunc),
+            (None | Some("math"), "fround") | (Some("math"), "round") => Some(StdFn::Fround),
+            (None | Some("math"), "fmin") => Some(StdFn::Fmin),
+            (None | Some("math"), "fmax") => Some(StdFn::Fmax),
+            (None | Some("math"), "copysign") => Some(StdFn::Copysign),
+            (None | Some("math"), "float_to_bits") => Some(StdFn::FloatToBits),
+            (None | Some("math"), "bits_to_float") => Some(StdFn::BitsToFloat),
+            (None | Some("math"), "int_to_float") => Some(StdFn::IntToFloat),
+            (None | Some("math"), "float_to_int") => Some(StdFn::FloatToInt),
+            (None | Some("ds") | Some("mem") | Some("simd"), "swiss_match_mask") => {
+                Some(StdFn::SwissMatchMask)
+            }
+            (None | Some("ds") | Some("array") | Some("sort"), "eytzinger_search") => {
+                Some(StdFn::EytzingerSearch)
+            }
+            (None | Some("str") | Some("unicode"), "utf8_is_valid") => Some(StdFn::Utf8IsValid),
+            (None | Some("str") | Some("fmt"), "parse_float") => Some(StdFn::StrParseFloat),
+            (None | Some("str"), "bytes_as_str") => Some(StdFn::BytesAsStr),
+            (None | Some("str"), "str_slice") | (Some("str"), "slice") => Some(StdFn::StrSlice),
+            (None | Some("str") | Some("ascii"), "str_trim") | (Some("str"), "trim") => {
+                Some(StdFn::StrTrim)
+            }
+            (None | Some("str") | Some("ascii"), "str_eq_ignore_case")
+            | (Some("ascii"), "eql_ignore_case") => Some(StdFn::StrEqIgnoreCase),
+            (None | Some("str") | Some("hash"), "str_hash64") => Some(StdFn::StrHash64),
+
+            // Hardware MMIO Capabilities & Phase-Typed Linear DMA (`std.hw` / `std.dma` / prelude)
+            (None | Some("hw") | Some("mmio"), "claim_device") => Some(StdFn::DeviceClaim),
+            (None | Some("hw") | Some("mmio"), "release_device") => Some(StdFn::DeviceRelease),
+            (None | Some("hw") | Some("mmio"), "mmio_read") => Some(StdFn::MmioRead),
+            (None | Some("hw") | Some("mmio"), "mmio_write") => Some(StdFn::MmioWrite),
+            (None | Some("dma") | Some("hw"), "dma_alloc") => Some(StdFn::DmaAlloc),
+            (None | Some("dma") | Some("hw"), "dma_read") => Some(StdFn::DmaRead),
+            (None | Some("dma") | Some("hw"), "dma_write") => Some(StdFn::DmaWrite),
+            (None | Some("dma") | Some("hw"), "dma_submit") => Some(StdFn::DmaSubmit),
+            (None | Some("dma") | Some("hw"), "dma_complete") => Some(StdFn::DmaComplete),
+            (None | Some("dma") | Some("hw"), "dma_free") => Some(StdFn::DmaFree),
+
+            // Interrupt-controller capabilities (`std.irq` / prelude)
+            (None | Some("irq") | Some("hw"), "irq_claim") => Some(StdFn::IrqClaim),
+            (None | Some("irq") | Some("hw"), "irq_release") => Some(StdFn::IrqRelease),
+            (None | Some("irq") | Some("hw"), "irq_enable") => Some(StdFn::IrqEnable),
+            (None | Some("irq") | Some("hw"), "irq_disable") => Some(StdFn::IrqDisable),
+            (None | Some("irq") | Some("hw"), "irq_ack") => Some(StdFn::IrqAck),
+            (None | Some("irq") | Some("hw"), "irq_pending") => Some(StdFn::IrqPending),
+
+            // Phase-2 deterministic cooperative scheduler (`std.sched`)
+            (Some("sched"), "spawn") => Some(StdFn::SchedSpawn),
+            (Some("sched"), "poll") => Some(StdFn::SchedPoll),
+            (Some("sched"), "value") => Some(StdFn::SchedValue),
+            (Some("sched"), "yield") => Some(StdFn::SchedYield),
+            (Some("sched"), "select2") => Some(StdFn::SchedSelect2),
+            (Some("sched"), "select3") => Some(StdFn::SchedSelect3),
+            (Some("sched"), "run") => Some(StdFn::SchedRun),
+            (Some("sched"), "free") => Some(StdFn::SchedFree),
+            (Some("sched"), "cancel") => Some(StdFn::SchedCancel),
+
+            // Phase-6 deterministic multi-core parallel primitives
+            (Some("sched"), "mmap") => Some(StdFn::SchedMmap),
+            (Some("sched"), "fork") => Some(StdFn::SchedFork),
+            (Some("sched"), "wait") => Some(StdFn::SchedWait),
+            (Some("sched"), "load") => Some(StdFn::SchedLoad),
+            (Some("sched"), "store") => Some(StdFn::SchedStore),
+            (Some("sched"), "workers") => Some(StdFn::SchedWorkers),
+
+            // Phase-4 real async I/O (`std.async` / `std.io`)
+            (Some("async"), "io_future") | (Some("io"), "io_future") => Some(StdFn::IoFuture),
+            (Some("async"), "irq_future") | (Some("io"), "irq_future") => Some(StdFn::IrqFuture),
+            (Some("sched"), "io_poll") | (Some("async"), "io_poll") | (Some("io"), "io_poll") => Some(StdFn::SchedIoPoll),
+
+            // Phase-3 phase-typed channels (`std.chan`)
+            (Some("chan"), "create") => Some(StdFn::ChanCreate),
+            (Some("chan"), "send") => Some(StdFn::ChanSend),
+            (Some("chan"), "receive") => Some(StdFn::ChanReceive),
+            (Some("chan"), "close") => Some(StdFn::ChanClose),
+            (Some("chan"), "free") => Some(StdFn::ChanFree),
+
+            _ => None,
+        }
+    }
+
+    pub fn all_names() -> &'static [&'static str] {
+        &[
+            "print", "println", "eprintln", "print_int", "print_hex", "print_bool",
+            "abs", "min", "max", "clamp", "pow", "isqrt", "gcd", "lcm", "div_or",
+            "mod_or", "div_ceil", "mod_pow", "fib", "factorial", "binom", "is_prime",
+            "wrapping_add", "wrapping_mul", "saturating_add", "saturating_sub",
+            "fabs", "ffloor", "fceil", "ftrunc", "fround", "fmin", "fmax", "copysign",
+            "popcnt", "clz", "ctz", "bswap", "rotl", "rotr", "is_power_of_two",
+            "next_pow2", "len", "get_or", "sum", "dot_product", "alloc_buf",
+            "buf_write", "buf_read", "buf_len", "buf_copy", "buf_fill", "free_buf",
+            "claim_device", "release_device", "mmio_read", "mmio_write",
+            "dma_alloc", "dma_read", "dma_write", "dma_submit", "dma_complete", "dma_free",
+            "irq_claim", "irq_release", "irq_enable", "irq_disable", "irq_ack", "irq_pending",
+            "bytes_as_str", "str_len", "str_byte_at", "str_eq", "str_slice", "str_trim",
+            "str_eq_ignore_case", "str_hash64", "parse_int", "parse_float",
+            "fnv1a_64", "wyhash64", "splitmix64", "crc32", "crc32c",
+            "host_env_count", "host_env_at", "host_arg_count", "host_arg_at", "host_open", "host_read_byte", "host_write_byte", "host_close", "host_read", "host_write", "host_run", "host_chmod", "host_mkdir", "host_remove", "host_rename", "host_open_dir", "host_read_dir", "host_lstat", "host_seek", "host_truncate", "host_fstat",
+            "empty_buf", "try_resize_buf", "host_create_new", "host_rename_new", "host_clock_read", "clock_ns", "rdtsc", "getpid", "file_exists", "file_size", "write_file",
+            "spin_loop_hint", "atomic_load", "atomic_store", "atomic_fetch_add", "atomic_cas",
+            "black_box", "exit", "assert", "assert_eq", "assert_ne",
+            "spawn", "poll", "value", "yield", "select2", "select3", "sched_run", "sched_free", "sched_cancel",
+            "chan_create", "chan_send", "chan_receive", "chan_close", "chan_free",
+            "io_future", "irq_future", "io_poll",
+            "mmap", "fork", "wait", "load", "store", "workers",
+        ]
+    }
+
+    pub fn is_pure(&self) -> bool {
+        !matches!(
+            self,
+            StdFn::HostCreateNew | StdFn::HostRenameNew | StdFn::HostClockRead | StdFn::HostEnvCount | StdFn::HostEnvAt | StdFn::HostArgCount | StdFn::HostArgAt | StdFn::HostOpen | StdFn::HostReadByte | StdFn::HostWriteByte | StdFn::HostClose | StdFn::HostRead | StdFn::HostWrite | StdFn::HostRun | StdFn::HostChmod | StdFn::HostMkdir | StdFn::HostRemove | StdFn::HostRename | StdFn::HostOpenDir | StdFn::HostReadDir | StdFn::HostLstat | StdFn::HostSeek | StdFn::HostTruncate | StdFn::HostFstat
+                | StdFn::SretStore {..}
+                | StdFn::Print
+                | StdFn::Println
+                | StdFn::Eprintln
+                | StdFn::PrintInt
+                | StdFn::PrintHex
+                | StdFn::PrintBool
+                | StdFn::PrintJsonKvInt
+                | StdFn::PrintJsonKvStr
+                | StdFn::ClockNs
+                | StdFn::Rdtsc
+                | StdFn::BlackBox
+                | StdFn::Exit
+                | StdFn::GetPid
+                | StdFn::WriteFile
+                | StdFn::FileExists
+                | StdFn::FileSize
+                | StdFn::Fence
+                | StdFn::SpinLoopHint
+                | StdFn::AtomicLoad
+                | StdFn::AtomicStore
+                | StdFn::AtomicFetchAdd
+                | StdFn::AtomicCas
+                | StdFn::EmptyBuf | StdFn::TryResizeBuf
+                | StdFn::AllocBuf
+                | StdFn::BufWrite
+                | StdFn::BufCopy
+                | StdFn::BufFill
+                | StdFn::FreeBuf
+                | StdFn::DeviceClaim
+                | StdFn::DeviceRelease
+                | StdFn::MmioRead
+                | StdFn::MmioWrite
+                | StdFn::DmaAlloc
+                | StdFn::DmaRead
+                | StdFn::DmaWrite
+                | StdFn::DmaSubmit
+                | StdFn::DmaComplete
+                | StdFn::DmaFree
+                | StdFn::IrqClaim
+                | StdFn::IrqRelease
+                | StdFn::IrqEnable
+                | StdFn::IrqDisable
+                | StdFn::IrqAck
+                | StdFn::IrqPending
+                | StdFn::Assert
+                | StdFn::AssertEq
+                | StdFn::AssertNe
+                | StdFn::SliceFromBuf
+                | StdFn::SliceSet { .. }
+                | StdFn::SchedSpawn
+                | StdFn::SchedPoll
+                | StdFn::SchedValue
+                | StdFn::SchedYield
+                | StdFn::SchedSelect2
+                | StdFn::SchedSelect3
+                | StdFn::SchedRun
+                | StdFn::SchedFree
+                | StdFn::SchedMmap
+                | StdFn::SchedFork
+                | StdFn::SchedWait
+                | StdFn::SchedLoad
+                | StdFn::SchedStore
+                | StdFn::SchedWorkers
+        )
+    }
+
+    /// Static output interval proof for pure std functions!
+    pub fn result_interval(&self, arg_ivs: &[Interval]) -> Interval {
+        match self {
+            StdFn::Popcnt | StdFn::Clz | StdFn::Ctz => Interval::range(0, 64),
+            StdFn::Parity => Interval::range(0, 1),
+            StdFn::BitGet => Interval::range(0, 1),
+            StdFn::HexNibble => Interval::range(48, 70), // '0'..'F'
+            StdFn::Abs => {
+                if let Some(a) = arg_ivs.first() {
+                    if a.lo > Interval::MIN_I64 {
+                        let hi = a.lo.abs().max(a.hi.abs());
+                        let lo = if a.lo <= 0 && a.hi >= 0 {
+                            0
+                        } else {
+                            a.lo.abs().min(a.hi.abs())
+                        };
+                        return Interval::range(lo, hi);
+                    }
+                }
+                Interval::range(0, Interval::MAX_I64)
+            }
+            StdFn::Min => {
+                if arg_ivs.len() == 2 {
+                    return Interval::range(
+                        arg_ivs[0].lo.min(arg_ivs[1].lo),
+                        arg_ivs[0].hi.min(arg_ivs[1].hi),
+                    );
+                }
+                Interval::full_i64()
+            }
+            StdFn::Max => {
+                if arg_ivs.len() == 2 {
+                    return Interval::range(
+                        arg_ivs[0].lo.max(arg_ivs[1].lo),
+                        arg_ivs[0].hi.max(arg_ivs[1].hi),
+                    );
+                }
+                Interval::full_i64()
+            }
+            StdFn::Clamp => {
+                if arg_ivs.len() == 3 {
+                    let lo = arg_ivs[1].lo;
+                    let hi = arg_ivs[2].hi;
+                    if lo <= hi {
+                        return Interval::range(
+                            arg_ivs[0].lo.max(lo).min(hi),
+                            arg_ivs[0].hi.min(hi).max(lo),
+                        );
+                    }
+                }
+                Interval::full_i64()
+            }
+            StdFn::Isqrt => Interval::range(0, 3_037_000_499),
+            StdFn::FatPtrRawLen | StdFn::SliceLen | StdFn::StrLen => {
+                Interval::range(0, Interval::MAX_I64)
+            }
+            StdFn::SinFixed | StdFn::CosFixed => Interval::range(-1_000_000, 1_000_000),
+            StdFn::RandRange => {
+                if arg_ivs.len() == 3 && arg_ivs[1].lo <= arg_ivs[2].hi {
+                    return Interval::range(arg_ivs[1].lo, arg_ivs[2].hi);
+                }
+                Interval::full_i64()
+            }
+            _ => Interval::full_i64(),
+        }
+    }
+
+    /// Evaluates any pure `std` function at compile time (for `comptime` and automatic superoptimization).
+    pub fn eval_comptime(&self, args: &[ComptimeVal]) -> Option<ComptimeVal> {
+        // This legacy Option API declines folding on work/representation
+        // limits; None must never be interpreted as an equivalence proof.
+        if !self.source_arity().accepts(args.len()) || !bounded_comptime_inputs(args) { return None; }
+        let i = |idx: usize| -> Option<i64> {
+            match args.get(idx)? {
+                ComptimeVal::Int(v) => Some(*v),
+                _ => None,
+            }
+        };
+        let s = |idx: usize| -> Option<&str> {
+            match args.get(idx)? {
+                ComptimeVal::Str(v) => Some(v.as_str()),
+                _ => None,
+            }
+        };
+
+        match self {
+            StdFn::Abs => Some(ComptimeVal::Int(i(0)?.wrapping_abs())),
+            StdFn::Min => Some(ComptimeVal::Int(i(0)?.min(i(1)?))),
+            StdFn::Max => Some(ComptimeVal::Int(i(0)?.max(i(1)?))),
+            StdFn::Clamp => {
+                let (v, lo, hi) = (i(0)?, i(1)?, i(2)?);
+                Some(ComptimeVal::Int(v.max(lo).min(hi)))
+            }
+            StdFn::Pow => {
+                let (mut base, mut exp) = (i(0)?, i(1)?);
+                if exp < 0 {
+                    return Some(ComptimeVal::Int(0));
+                }
+                let mut res = 1i64;
+                while exp > 0 {
+                    if exp & 1 == 1 {
+                        res = res.wrapping_mul(base);
+                    }
+                    base = base.wrapping_mul(base);
+                    exp >>= 1;
+                }
+                Some(ComptimeVal::Int(res))
+            }
+            StdFn::Isqrt => {
+                let n = i(0)?;
+                if n <= 0 {
+                    return Some(ComptimeVal::Int(0));
+                }
+                let mut x = (n as f64).sqrt() as i64;
+                while (x as i128 + 1) * (x as i128 + 1) <= n as i128 {
+                    x += 1;
+                }
+                while (x as i128) * (x as i128) > n as i128 {
+                    x -= 1;
+                }
+                Some(ComptimeVal::Int(x))
+            }
+            StdFn::Gcd => {
+                let (mut a, mut b) = (i(0)?.unsigned_abs(), i(1)?.unsigned_abs());
+                while b != 0 {
+                    let t = b;
+                    b = a % b;
+                    a = t;
+                }
+                Some(ComptimeVal::Int(a as i64))
+            }
+            StdFn::Lcm => {
+                let (a, b) = (i(0)?, i(1)?);
+                if a == 0 || b == 0 {
+                    return Some(ComptimeVal::Int(0));
+                }
+                let (mut ua, mut ub) = (a.unsigned_abs(), b.unsigned_abs());
+                while ub != 0 {
+                    let t = ub;
+                    ub = ua % ub;
+                    ua = t;
+                }
+                Some(ComptimeVal::Int(
+                    ((a.unsigned_abs() / ua).wrapping_mul(b.unsigned_abs())) as i64,
+                ))
+            }
+            StdFn::DivOr => {
+                let (a, b, fb) = (i(0)?, i(1)?, i(2)?);
+                if b == 0 || (a == i64::MIN && b == -1) {
+                    Some(ComptimeVal::Int(fb))
+                } else {
+                    Some(ComptimeVal::Int(a / b))
+                }
+            }
+            StdFn::ModOr => {
+                let (a, b, fb) = (i(0)?, i(1)?, i(2)?);
+                if b == 0 || (a == i64::MIN && b == -1) {
+                    Some(ComptimeVal::Int(fb))
+                } else {
+                    Some(ComptimeVal::Int(a % b))
+                }
+            }
+            StdFn::DivCeil => {
+                let (a, b) = (i(0)?, i(1)?);
+                if b <= 0 {
+                    return Some(ComptimeVal::Int(0));
+                }
+                Some(ComptimeVal::Int(((a as i128 + b as i128 - 1) / b as i128) as i64))
+            }
+            StdFn::ModPow => {
+                let (base, mut exp, m) = (i(0)? as i128, i(1)?, i(2)? as i128);
+                if m <= 0 || exp < 0 {
+                    return Some(ComptimeVal::Int(0));
+                }
+                let mut res = 1i128 % m;
+                let mut b = base.rem_euclid(m);
+                while exp > 0 {
+                    if exp & 1 == 1 {
+                        res = (res * b) % m;
+                    }
+                    b = (b * b) % m;
+                    exp >>= 1;
+                }
+                Some(ComptimeVal::Int(res as i64))
+            }
+            StdFn::Fib => {
+                let n = i(0)?;
+                if n <= 0 {
+                    return Some(ComptimeVal::Int(0));
+                }
+                // Fast doubling preserves wrapping-i64 semantics while taking
+                // at most 63 steps even for adversarial i64::MAX input.
+                let (mut a,mut b)=(0i64,1i64);
+                for bit in (0..63).rev() {
+                    let c=a.wrapping_mul(b.wrapping_mul(2).wrapping_sub(a));
+                    let d=a.wrapping_mul(a).wrapping_add(b.wrapping_mul(b));
+                    if (n>>bit)&1==0 { a=c;b=d; } else { a=d;b=c.wrapping_add(d); }
+                }
+                Some(ComptimeVal::Int(a))
+            }
+            StdFn::Factorial => {
+                let n = i(0)?;
+                if n <= 1 {
+                    return Some(ComptimeVal::Int(1));
+                }
+                let mut acc = 1i64;
+                for k in 2..=n.min(20) {
+                    acc = acc.wrapping_mul(k);
+                }
+                Some(ComptimeVal::Int(acc))
+            }
+            StdFn::Binom => {
+                let (n, k) = (i(0)?, i(1)?);
+                if k < 0 || k > n {
+                    return Some(ComptimeVal::Int(0));
+                }
+                let k = k.min(n - k);
+                if k>4096 { return None; }
+                let mut res: i128 = 1;
+                for j in 0..k {
+                    res = res.checked_mul((n-j) as i128)? / (j+1) as i128;
+                }
+                Some(ComptimeVal::Int(res as i64))
+            }
+            StdFn::IsPrime => {
+                let n = i(0)?;
+                if n < 2 {
+                    return Some(ComptimeVal::Bool(false));
+                }
+                if n == 2 || n == 3 {
+                    return Some(ComptimeVal::Bool(true));
+                }
+                if n % 2 == 0 || n % 3 == 0 {
+                    return Some(ComptimeVal::Bool(false));
+                }
+                let mut d = 5i64;
+                let mut budget=100_000usize;
+                while (d as i128) * (d as i128) <= n as i128 {
+                    budget=budget.checked_sub(1)?;
+                    if n % d == 0 || n % (d + 2) == 0 {
+                        return Some(ComptimeVal::Bool(false));
+                    }
+                    d += 6;
+                }
+                Some(ComptimeVal::Bool(true))
+            }
+            StdFn::SinFixed => {
+                // Deterministic Bhaskara / integer polynomial approximation for milliradians!
+                let deg = i(0)?.rem_euclid(360);
+                let sign = if deg >= 180 { -1i64 } else { 1i64 };
+                let x = if deg >= 180 { deg - 180 } else { deg };
+                // Bhaskara I's formula: sin(x°) ≈ 4x(180 - x) / (40500 - x(180 - x))
+                let p = x * (180 - x);
+                let val = (4_000_000 * p) / (40500 - p);
+                Some(ComptimeVal::Int(sign * val))
+            }
+            StdFn::CosFixed => {
+                let deg = (i(0)?.rem_euclid(360) + 90).rem_euclid(360);
+                let sign = if deg >= 180 { -1i64 } else { 1i64 };
+                let x = if deg >= 180 { deg - 180 } else { deg };
+                let p = x * (180 - x);
+                let val = (4_000_000 * p) / (40500 - p);
+                Some(ComptimeVal::Int(sign * val))
+            }
+            StdFn::Lerp => {
+                // lerp(a, b, t_permille) where t in 0..1000
+                let (a, b, t) = (i(0)?, i(1)?, i(2)?);
+                Some(ComptimeVal::Int((a as i128 + (b as i128-a as i128).checked_mul(t as i128)?/1000) as i64))
+            }
+            StdFn::WrappingAdd => Some(ComptimeVal::Int(i(0)?.wrapping_add(i(1)?))),
+            StdFn::WrappingMul => Some(ComptimeVal::Int(i(0)?.wrapping_mul(i(1)?))),
+            StdFn::SaturatingAdd => Some(ComptimeVal::Int(i(0)?.saturating_add(i(1)?))),
+            StdFn::SaturatingSub => Some(ComptimeVal::Int(i(0)?.saturating_sub(i(1)?))),
+            StdFn::MulHi64 => Some(ComptimeVal::Int(
+                (((i(0)? as i128) * (i(1)? as i128)) >> 64) as i64,
+            )),
+            StdFn::UMulHi64 => Some(ComptimeVal::Int(
+                ((((i(0)? as u64) as u128) * ((i(1)? as u64) as u128)) >> 64) as i64,
+            )),
+
+            // Bits
+            StdFn::Popcnt => Some(ComptimeVal::Int((i(0)? as u64).count_ones() as i64)),
+            StdFn::Clz => Some(ComptimeVal::Int((i(0)? as u64).leading_zeros() as i64)),
+            StdFn::Ctz => Some(ComptimeVal::Int((i(0)? as u64).trailing_zeros() as i64)),
+            StdFn::Bswap => Some(ComptimeVal::Int((i(0)? as u64).swap_bytes() as i64)),
+            StdFn::Rotl => Some(ComptimeVal::Int(
+                (i(0)? as u64).rotate_left(i(1)? as u32) as i64,
+            )),
+            StdFn::Rotr => Some(ComptimeVal::Int(
+                (i(0)? as u64).rotate_right(i(1)? as u32) as i64,
+            )),
+            StdFn::BitGet => Some(ComptimeVal::Int(((i(0)? as u64 >> (i(1)? & 63)) & 1) as i64)),
+            StdFn::BitSet => Some(ComptimeVal::Int(
+                ((i(0)? as u64) | (1u64 << (i(1)? & 63))) as i64,
+            )),
+            StdFn::BitClear => Some(ComptimeVal::Int(
+                ((i(0)? as u64) & !(1u64 << (i(1)? & 63))) as i64,
+            )),
+            StdFn::BitToggle => Some(ComptimeVal::Int(
+                ((i(0)? as u64) ^ (1u64 << (i(1)? & 63))) as i64,
+            )),
+            StdFn::ReverseBits => Some(ComptimeVal::Int((i(0)? as u64).reverse_bits() as i64)),
+            StdFn::Parity => Some(ComptimeVal::Int(((i(0)? as u64).count_ones() & 1) as i64)),
+            StdFn::IsPowerOfTwo => {
+                let v = i(0)?;
+                Some(ComptimeVal::Bool(v > 0 && (v as u64).is_power_of_two()))
+            }
+            StdFn::NextPow2 => {
+                let v = i(0)?;
+                if v <= 1 {
+                    Some(ComptimeVal::Int(1))
+                } else {
+                    Some(ComptimeVal::Int((v as u64).next_power_of_two() as i64))
+                }
+            }
+            StdFn::PackU32 => {
+                let (lo, hi) = (i(0)? as u64 & 0xFFFF_FFFF, i(1)? as u64 & 0xFFFF_FFFF);
+                Some(ComptimeVal::Int((lo | (hi << 32)) as i64))
+            }
+            StdFn::UnpackLo => Some(ComptimeVal::Int((i(0)? as u64 & 0xFFFF_FFFF) as i64)),
+            StdFn::UnpackHi => Some(ComptimeVal::Int(((i(0)? as u64) >> 32) as i64)),
+
+            // Arrays & Strings
+            StdFn::Len => match args.first()? {
+                ComptimeVal::Array(a) => Some(ComptimeVal::Int(a.len() as i64)),
+                ComptimeVal::Str(st) => Some(ComptimeVal::Int(st.len() as i64)),
+                _ => None,
+            },
+            StdFn::GetOr => match args.first()? {
+                ComptimeVal::Array(a) => {
+                    let idx = i(1)?;
+                    if idx >= 0 && (idx as usize) < a.len() {
+                        Some(a[idx as usize].clone())
+                    } else {
+                        args.get(2).cloned()
+                    }
+                }
+                _ => None,
+            },
+            StdFn::ArraySum => match args.first()? {
+                ComptimeVal::Array(a) => {
+                    let mut sum = 0i64;
+                    for item in a {
+                        if let ComptimeVal::Int(v) = item {
+                            sum = sum.wrapping_add(*v);
+                        }
+                    }
+                    Some(ComptimeVal::Int(sum))
+                }
+                _ => None,
+            },
+            StdFn::ArrayMin => match args.first()? {
+                ComptimeVal::Array(a) => {
+                    let mut m = i64::MAX;
+                    for item in a {
+                        if let ComptimeVal::Int(v) = item {
+                            m = m.min(*v);
+                        }
+                    }
+                    Some(ComptimeVal::Int(m))
+                }
+                _ => None,
+            },
+            StdFn::ArrayMax => match args.first()? {
+                ComptimeVal::Array(a) => {
+                    let mut m = i64::MIN;
+                    for item in a {
+                        if let ComptimeVal::Int(v) = item {
+                            m = m.max(*v);
+                        }
+                    }
+                    Some(ComptimeVal::Int(m))
+                }
+                _ => None,
+            },
+            StdFn::DotProduct => match (args.first()?, args.get(1)?) {
+                (ComptimeVal::Array(a), ComptimeVal::Array(b)) => {
+                    let mut sum = 0i64;
+                    for (x, y) in a.iter().zip(b.iter()) {
+                        if let (ComptimeVal::Int(vx), ComptimeVal::Int(vy)) = (x, y) {
+                            sum = sum.wrapping_add(vx.wrapping_mul(*vy));
+                        }
+                    }
+                    Some(ComptimeVal::Int(sum))
+                }
+                _ => None,
+            },
+            StdFn::StrLen => Some(ComptimeVal::Int(s(0)?.len() as i64)),
+            StdFn::StrEq => Some(ComptimeVal::Bool(s(0)? == s(1)?)),
+            StdFn::StrStartsWith => Some(ComptimeVal::Bool(s(0)?.starts_with(s(1)?))),
+            StdFn::StrEndsWith => Some(ComptimeVal::Bool(s(0)?.ends_with(s(1)?))),
+            StdFn::StrContains => Some(ComptimeVal::Bool(s(0)?.contains(s(1)?))),
+            StdFn::StrFind => Some(ComptimeVal::Int(
+                s(0)?.find(s(1)?).map(|p| p as i64).unwrap_or(-1),
+            )),
+            StdFn::StrByteAt => {
+                let bytes = s(0)?.as_bytes();
+                let idx = i(1)?;
+                if idx >= 0 && (idx as usize) < bytes.len() {
+                    Some(ComptimeVal::Int(bytes[idx as usize] as i64))
+                } else {
+                    Some(ComptimeVal::Int(-1))
+                }
+            }
+            StdFn::StrParseInt => Some(ComptimeVal::Int(
+                s(0)?.trim().parse::<i64>().unwrap_or(i(1).unwrap_or(0)),
+            )),
+            StdFn::StrCountByte => {
+                let target = i(1)? as u8;
+                let cnt = s(0)?.as_bytes().iter().filter(|&&b| b == target).count();
+                Some(ComptimeVal::Int(cnt as i64))
+            }
+            StdFn::StrIsAscii => Some(ComptimeVal::Bool(s(0)?.is_ascii())),
+
+            // Crypto & Hashing
+            StdFn::Fnv1a64 => {
+                let mut hash: u64 = 0xcbf29ce484222325;
+                match args.first()? {
+                    ComptimeVal::Str(text) => {
+                        for &b in text.as_bytes() {
+                            hash ^= b as u64;
+                            hash = hash.wrapping_mul(0x100000001b3);
+                        }
+                    }
+                    ComptimeVal::Int(v) => {
+                        for b in (*v as u64).to_le_bytes() {
+                            hash ^= b as u64;
+                            hash = hash.wrapping_mul(0x100000001b3);
+                        }
+                    }
+                    _ => return None,
+                }
+                Some(ComptimeVal::Int(hash as i64))
+            }
+            StdFn::Wyhash64 | StdFn::Splitmix64 | StdFn::RandNext => {
+                let mut z = (i(0)? as u64).wrapping_add(0x9e3779b97f4a7c15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+                z = z ^ (z >> 31);
+                Some(ComptimeVal::Int(z as i64))
+            }
+            StdFn::SiphashRound => {
+                let (mut v0, mut v1) = (i(0)? as u64, i(1)? as u64);
+                v0 = v0.wrapping_add(v1);
+                v1 = v1.rotate_left(13) ^ v0;
+                v0 = v0.rotate_left(32);
+                Some(ComptimeVal::Int((v0 ^ v1) as i64))
+            }
+            StdFn::Crc32Int => {
+                let mut crc: u32 = 0xFFFF_FFFF;
+                for b in (i(0)? as u64).to_le_bytes() {
+                    crc ^= b as u32;
+                    for _ in 0..8 {
+                        let mask = (crc & 1).wrapping_neg();
+                        crc = (crc >> 1) ^ (0xEDB88320 & mask);
+                    }
+                }
+                Some(ComptimeVal::Int((!crc) as u64 as i64))
+            }
+            StdFn::Crc32c => {
+                let bytes = s(0)?.as_bytes();
+                let mut crc: u32 = 0xFFFF_FFFF;
+                for &b in bytes {
+                    crc ^= u32::from(b);
+                    for _ in 0..8 {
+                        let mask = (crc & 1).wrapping_neg();
+                        crc = (crc >> 1) ^ (0x82F63B78 & mask);
+                    }
+                }
+                Some(ComptimeVal::Int((!crc) as u64 as i64))
+            }
+            StdFn::ChaChaQuarter => {
+                let (mut a, b, mut c) = (i(0)? as u32, i(1)? as u32, i(2)? as u32);
+                a = a.wrapping_add(b);
+                c ^= a;
+                c = c.rotate_left(16);
+                Some(ComptimeVal::Int(((a as u64) | ((c as u64) << 32)) as i64))
+            }
+            StdFn::ConstantTimeEq => Some(ComptimeVal::Bool(i(0)? == i(1)?)),
+            StdFn::XorCipher64 => Some(ComptimeVal::Int(i(0)? ^ i(1)?)),
+            StdFn::RandRange => {
+                let (seed, lo, hi) = (i(0)? as u64, i(1)?, i(2)?);
+                if hi <= lo {
+                    return Some(ComptimeVal::Int(lo));
+                }
+                let mut z = seed.wrapping_add(0x9e3779b97f4a7c15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+                z ^= z >> 31;
+                let span = (hi as i128 - lo as i128 + 1) as u128;
+                let offset = ((z as u128) % span) as i128;
+                Some(ComptimeVal::Int((lo as i128 + offset) as i64))
+            }
+            StdFn::HexNibble => {
+                let nib = (i(0)? & 0xF) as u8;
+                let ch = if nib < 10 { b'0' + nib } else { b'A' + (nib - 10) };
+                Some(ComptimeVal::Int(ch as i64))
+            }
+            StdFn::Base64EncodedLen => {
+                let n = i(0)?.max(0);
+                Some(ComptimeVal::Int((((n as i128 + 2) / 3) * 4) as i64))
+            }
+            StdFn::Fma => {
+                let f = |idx: usize| match args.get(idx)? {
+                    ComptimeVal::FloatBits(b) => Some(f64::from_bits(*b)),
+                    ComptimeVal::Int(v) => Some(*v as f64),
+                    _ => None,
+                };
+                Some(ComptimeVal::FloatBits(f(0)?.mul_add(f(1)?, f(2)?).to_bits()))
+            }
+            StdFn::Fsqrt => {
+                let fv = match args.first()? {
+                    ComptimeVal::FloatBits(b) => f64::from_bits(*b),
+                    ComptimeVal::Int(v) => *v as f64,
+                    _ => return None,
+                };
+                Some(ComptimeVal::FloatBits(fv.sqrt().to_bits()))
+            }
+            StdFn::RsqrtFast => {
+                let fv = match args.first()? {
+                    ComptimeVal::FloatBits(b) => f64::from_bits(*b),
+                    ComptimeVal::Int(v) => *v as f64,
+                    _ => return None,
+                };
+                Some(ComptimeVal::FloatBits((1.0/fv.sqrt()).to_bits()))
+            }
+            StdFn::FloatToBits => match args.first()? {
+                ComptimeVal::FloatBits(b) => Some(ComptimeVal::Int(*b as i64)),
+                _ => None,
+            },
+            StdFn::BitsToFloat => Some(ComptimeVal::FloatBits(i(0)? as u64)),
+            StdFn::IntToFloat => Some(ComptimeVal::FloatBits((i(0)? as f64).to_bits())),
+            StdFn::FloatToInt => match args.first()? {
+                ComptimeVal::FloatBits(b) => Some(ComptimeVal::Int(f64::from_bits(*b) as i64)),
+                _ => None,
+            },
+            StdFn::SwissMatchMask => {
+                // 8-byte SWAR SwissTable H2 control-byte probe!
+                let ctrl = i(0)? as u64;
+                let tag = (i(1)? as u64) & 0x7F;
+                let broadcast = tag.wrapping_mul(0x0101_0101_0101_0101);
+                let x = ctrl ^ broadcast;
+                // Zero-byte detection (`((x - 0x0101...) & ~x & 0x8080...)`) packed to 8-bit mask!
+                let high_bits = x.wrapping_sub(0x0101_0101_0101_0101) & (!x) & 0x8080_8080_8080_8080;
+                let mut mask = 0i64;
+                for lane in 0..8 {
+                    if ((high_bits >> (lane * 8 + 7)) & 1) == 1 {
+                        mask |= 1 << lane;
+                    }
+                }
+                Some(ComptimeVal::Int(mask))
+            }
+            StdFn::Utf8IsValid => Some(ComptimeVal::Bool(std::str::from_utf8(s(0)?.as_bytes()).is_ok())),
+            StdFn::StrParseFloat => {
+                let fv = crate::lexer::eisel_lemire_or_std_parse_f64(s(0)?.trim()).unwrap_or(0.0);
+                Some(ComptimeVal::FloatBits(fv.to_bits()))
+            }
+            StdFn::Fabs | StdFn::Ffloor | StdFn::Fceil | StdFn::Ftrunc | StdFn::Fround => {
+                let fv = match args.first()? {
+                    ComptimeVal::FloatBits(b) => f64::from_bits(*b),
+                    ComptimeVal::Int(v) => *v as f64,
+                    _ => return None,
+                };
+                let bits=if *self==StdFn::Fabs{fv.to_bits()&0x7fff_ffff_ffff_ffff}else{crate::fp_policy::round(fv.to_bits(),*self)};
+                Some(ComptimeVal::FloatBits(bits))
+            }
+            StdFn::Fmin | StdFn::Fmax | StdFn::Copysign => {
+                let f = |idx: usize| match args.get(idx)? {
+                    ComptimeVal::FloatBits(b) => Some(f64::from_bits(*b)),
+                    ComptimeVal::Int(v) => Some(*v as f64),
+                    _ => None,
+                };
+                let (a, b) = (f(0)?, f(1)?);
+                let out = match self {
+                    StdFn::Fmin => f64::from_bits(crate::fp_policy::minmax(a.to_bits(),b.to_bits(),true)),
+                    StdFn::Fmax => f64::from_bits(crate::fp_policy::minmax(a.to_bits(),b.to_bits(),false)),
+                    _ => a.copysign(b),
+                };
+                Some(ComptimeVal::FloatBits(out.to_bits()))
+            }
+            StdFn::StrSlice => {
+                let bytes = s(0)?.as_bytes();
+                let len = bytes.len() as i64;
+                let st = i(1)?.clamp(0, len) as usize;
+                let en = i(2)?.clamp(st as i64, len) as usize;
+                let sub = String::from_utf8_lossy(&bytes[st..en]).into_owned();
+                Some(ComptimeVal::Str(sub))
+            }
+            StdFn::StrTrim => Some(ComptimeVal::Str(s(0)?.trim_ascii().to_string())),
+            StdFn::StrEqIgnoreCase => {
+                Some(ComptimeVal::Bool(s(0)?.eq_ignore_ascii_case(s(1)?)))
+            }
+            StdFn::StrHash64 => {
+                let mut h: u64 = 0xcbf29ce484222325;
+                for &b in s(0)?.as_bytes() {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x100000001b3);
+                }
+                Some(ComptimeVal::Int(h as i64))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Bound all input-driven scans and recursive clones before entering a fold.
+/// Limits apply to this intrinsic call, not total compiler allocations.
+fn bounded_comptime_inputs(args:&[ComptimeVal])->bool {
+    let mut nodes=100_000usize;
+    let mut bytes=1024*1024usize;
+    if args.len()>nodes { return false; }
+    // Common scalar/string folds do not need a heap worklist.
+    if args.iter().all(|v|!matches!(v,ComptimeVal::Array(_)|ComptimeVal::Struct(_,_))) {
+        for v in args {
+            if let ComptimeVal::Str(s)=v {
+                let Some(n)=bytes.checked_sub(s.len()) else { return false; };bytes=n;
+            }
+        }
+        return true;
+    }
+    let mut pending:Vec<_>=args.iter().map(|v|(v,0usize)).collect();
+    while let Some((v,depth))=pending.pop() {
+        if depth>64 || nodes==0 { return false; } nodes-=1;
+        match v {
+            ComptimeVal::Str(s)=> { let Some(n)=bytes.checked_sub(s.len()) else { return false; };bytes=n; }
+            ComptimeVal::Array(a)=> {
+                if a.len()>nodes.saturating_sub(pending.len()) { return false; }
+                pending.extend(a.iter().map(|v|(v,depth+1)));
+            }
+            ComptimeVal::Struct(name,fields)=> {
+                let Some(n)=bytes.checked_sub(name.len()) else { return false; };bytes=n;
+                if fields.len()>nodes.saturating_sub(pending.len()) { return false; }
+                for (name,v) in fields {
+                    let Some(n)=bytes.checked_sub(name.len()) else { return false; };bytes=n;
+                    pending.push((v,depth+1));
+                }
+            }
+            ComptimeVal::Int(_)|ComptimeVal::FloatBits(_)|ComptimeVal::Bool(_)|ComptimeVal::Void=>{}
+        }
+    }
+    true
+}

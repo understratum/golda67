@@ -1,0 +1,448 @@
+//! Definite storage initialization on an explicit control-flow graph. Reachable
+//! predecessor facts meet by INTERSECTION; loops/CFG backedges reach a fixed
+//! point before reads are checked. Packed scalar arrays use one fact per byte;
+//! other carrier/owner locals retain word facts. Array payload reads are
+//! delegated to the shared object byte masks in mandatory lifetime replay, so
+//! direct and indirect accesses cannot disagree on initializedness.
+use crate::{ast::*,diag::Diagnostic,sir_verify::expr_children};
+use std::collections::{VecDeque,HashMap};
+use crate::{stdlib::StdFn,sir_lifetime::Event};
+fn error(f:&SirFunc,msg:impl Into<String>)->Diagnostic {
+    Diagnostic::error("E0901",format!("initialization in `{}`: {}",f.name,msg.into()),f.span,"SIR definite-initialization invariant violated")
+}
+#[derive(Clone,Copy)]
+enum Access { Read(usize,usize), Write(usize,usize), Consume(usize,usize), Define(usize,usize), Exit, Reset }
+pub(crate) struct Node<'a> { access:Option<Access>, pub(crate) event:Option<Event<'a>>, pub(crate) next:Vec<usize> }
+enum Task<'a> {
+    Expr(&'a SirExpr), Move(&'a SirExpr), Life(Event<'a>), Stmt(&'a SirStmt,Option<(usize,usize)>),
+    CfgTerm(&'a SirCfgTerm,usize,usize), EntryJump, TermDispatch(usize),
+    Access(Access), Label(usize), Jump(usize), Branch(usize,usize), Stop,
+}
+struct Graph<'a> {
+    f:&'a SirFunc, tasks:Vec<Task<'a>>, nodes:Vec<Node<'a>>, labels:Vec<Option<usize>>,
+    offsets:Vec<usize>, words:usize, funcs:&'a HashMap<&'a str,&'a SirFunc>, lifetime:bool,
+}
+impl<'a> Graph<'a> {
+    fn range(&self,slot:usize)->Result<(usize,usize),Diagnostic> {
+        let l=self.f.locals.get(slot).ok_or_else(||error(self.f,"invalid local slot"))?;
+        if l.qword_count==0 {return Err(error(self.f,"use of retired local storage"));}
+        Ok((self.offsets[slot],self.offsets[slot+1]-self.offsets[slot]))
+    }
+    fn all(&self,s:usize,write:bool)->Result<Access,Diagnostic> {
+        let (b,n)=self.range(s)?;Ok(if write {Access::Write(b,n)} else {Access::Read(b,n)})
+    }
+    fn word(&self,s:usize,q:usize,write:bool)->Result<Access,Diagnostic> {
+        let (b,n)=self.range(s)?;if q>=n {return Err(error(self.f,"word offset outside local storage"));}
+        Ok(if write {Access::Write(b+q,1)} else {Access::Read(b+q,1)})
+    }
+    fn label(&mut self)->Result<usize,Diagnostic> {
+        if self.labels.len()>=1_000_000{return Err(error(self.f,"initialization label limit"));}
+        let n=self.labels.len();self.labels.push(None);Ok(n)
+    }
+    fn push(&mut self,t:Task<'a>)->Result<(),Diagnostic> {
+        if !self.lifetime&&matches!(t,Task::Life(_)){return Ok(());}
+        if self.tasks.len()>=1_000_000{return Err(error(self.f,"initialization pending-work limit"));}
+        self.tasks.push(t);Ok(())
+    }
+    fn body(&mut self,body:&'a [SirStmt],loops:Option<(usize,usize)>)->Result<(),Diagnostic> {
+        if body.len()>1_000_000usize.saturating_sub(self.tasks.len()){return Err(error(self.f,"initialization body width limit"));}
+        self.tasks.extend(body.iter().rev().map(|s|Task::Stmt(s,loops)));Ok(())
+    }
+    fn node(&mut self,access:Option<Access>,next:Vec<usize>)->Result<(),Diagnostic> {
+        if self.nodes.len()>=1_000_000{return Err(error(self.f,"initialization graph limit"));}
+        let event=if self.lifetime{match access{Some(Access::Exit)=>Some(Event::Exit),Some(Access::Reset)=>Some(Event::Reenter),_=>None}}else{None};
+        self.nodes.push(Node {access,event,next});Ok(())
+    }
+    fn linear_result(&self,mut e:&SirExpr)->bool {
+        loop {match e {
+            SirExpr::Var(s)=>return self.f.locals[*s].ty.is_linear(),
+            SirExpr::Call {func_name,..}=>return self.funcs[func_name.as_str()].ret_ty.is_linear(),
+            SirExpr::Await { future_slot } => return match &self.f.locals[*future_slot].ty {
+                Type::Future(inner, _) => inner.is_linear(),
+                _ => false,
+            },
+            SirExpr::Select {then_val,..}=>e=then_val,
+            SirExpr::StdCall {func:StdFn::BlackBox,args}=>e=&args[0],
+            SirExpr::StdCall {func,..}=>return matches!(func.signature().result,crate::intrinsic_contracts::ResultKind::Owned|crate::intrinsic_contracts::ResultKind::Dma|crate::intrinsic_contracts::ResultKind::Flight|crate::intrinsic_contracts::ResultKind::Device),
+            _=>return false,
+        }}
+    }
+    fn build(&mut self)->Result<(),Diagnostic> {
+        self.body(&self.f.body,None)?;
+        // Every implicit fallthrough has a successor. Label references are
+        // encoded separately from sequential indices until final resolution.
+        const LABEL:usize=1usize<<(usize::BITS-1);
+        let mut cfg_label_storage:Vec<Vec<usize>>=Vec::new();
+        // CFG term tasks borrow original blocks, but their labels need stable
+        // ownership. Use block-set indices instead of references into this Vec.
+        while let Some(t)=self.tasks.pop() {
+            match t {
+                Task::Label(l)=>self.labels[l]=Some(self.nodes.len()),
+                Task::Access(a)=>self.node(Some(a),vec![self.nodes.len()+1])?,
+                Task::Jump(l)=>self.node(None,vec![l|LABEL])?,
+                Task::Branch(a,b)=>self.node(None,vec![a|LABEL,b|LABEL])?,
+                Task::Stop=>{self.node(Some(Access::Exit),vec![])?;}
+                Task::Life(event)=>if self.lifetime {
+                    self.node(None,vec![self.nodes.len()+1])?;
+                    self.nodes.last_mut().unwrap().event=Some(event);
+                },
+                Task::Move(e)=>{
+                    match e {
+                        SirExpr::Var(s)=>{
+                            let (b,n)=self.range(*s)?;
+                            self.push(Task::Life(Event::Consume(*s,e)))?;
+                            self.push(Task::Access(Access::Consume(b,n)))?;
+                            self.push(Task::Expr(e))?;
+                        }
+                        SirExpr::Select {cond,then_val,else_val}=>{
+                            let yes=self.label()?;let no=self.label()?;let end=self.label()?;
+                            self.push(Task::Label(end))?;
+                            self.push(Task::Life(Event::Select(e,else_val,cond)))?;self.push(Task::Move(else_val))?;self.push(Task::Label(no))?;
+                            self.push(Task::Jump(end))?;
+                            self.push(Task::Life(Event::Select(e,then_val,cond)))?;self.push(Task::Move(then_val))?;self.push(Task::Label(yes))?;
+                            self.push(Task::Branch(yes,no))?;self.push(Task::Expr(cond))?;
+                        }
+                        _=>self.push(Task::Expr(e))?,
+                    }
+                }
+                Task::Expr(e)=>{
+                    if !matches!(e,SirExpr::Select {..}){self.push(Task::Life(Event::Eval(e)))?;}
+                    match e {
+                        SirExpr::Var(s)=>{let a=self.all(*s,false)?;self.push(Task::Access(a))?;continue;}
+                        SirExpr::Await { future_slot } => {
+                            let (b,n)=self.range(*future_slot)?;
+                            self.push(Task::Life(Event::Consume(*future_slot,e)))?;
+                            self.push(Task::Access(Access::Consume(b,n)))?;
+                            continue;
+                        }
+                        SirExpr::FieldLoad {base_slot,offset_slots}=>{let a=self.word(*base_slot,*offset_slots,false)?;self.push(Task::Access(a))?;continue;}
+                        SirExpr::Index {base_slot,idx,..}=>{
+                            let a=match idx.as_ref() {SirExpr::Int(k) if *k>=0=>self.array_element(*base_slot,*k as usize,false)?,_=>self.all(*base_slot,false)?};
+                            self.push(Task::Access(a))?;
+                        }
+                        SirExpr::SafeGetOr {base_slot,..}=>{let a=self.all(*base_slot,false)?;self.push(Task::Access(a))?;}
+                        SirExpr::ArrayLit {slot,..}|SirExpr::ArrayRepeat {slot,..}|SirExpr::StructLit {slot,..}=>{
+                            let a=self.all(*slot,true)?;self.push(Task::Access(a))?;
+                        }
+                        SirExpr::Select {cond,then_val,else_val}=>{
+                            let yes=self.label()?;let no=self.label()?;let end=self.label()?;
+                            self.push(Task::Label(end))?;
+                            self.push(Task::Life(Event::Select(e,else_val,cond)))?;self.push(Task::Expr(else_val))?;self.push(Task::Label(no))?;
+                            self.push(Task::Jump(end))?;self.push(Task::Life(Event::Select(e,then_val,cond)))?;self.push(Task::Expr(then_val))?;self.push(Task::Label(yes))?;
+                            self.push(Task::Branch(yes,no))?;self.push(Task::Expr(cond))?;continue;
+                        }
+                        SirExpr::Binary {op:BinOp::And|BinOp::Or,lhs,rhs,..}=>{
+                            let run=self.label()?;let end=self.label()?;
+                            self.push(Task::Label(end))?;self.push(Task::Expr(rhs))?;self.push(Task::Label(run))?;
+                            self.push(Task::Branch(run,end))?;self.push(Task::Expr(lhs))?;continue;
+                        }
+                        SirExpr::ParReduce {iter_slot,start,end,init,body_expr,..}=>{
+                            // Body may execute zero times. Its iter is defined
+                            // before each body evaluation; body writes do not
+                            // initialize values on the empty-range path.
+                            let run=self.label()?;let done=self.label()?;
+                            self.push(Task::Label(done))?;self.push(Task::Expr(body_expr))?;
+                            let a=self.all(*iter_slot,true)?;self.push(Task::Access(a))?;
+                            self.push(Task::Label(run))?;self.push(Task::Branch(run,done))?;
+                            self.push(Task::Expr(init))?;self.push(Task::Expr(end))?;self.push(Task::Expr(start))?;continue;
+                        }
+                        SirExpr::Call {func_name,args}=>{
+                            let params=&self.funcs[func_name.as_str()].params;
+                            for (arg,(_,ty,_)) in args.iter().zip(params).rev(){self.push(if ty.is_linear(){Task::Move(arg)}else{Task::Expr(arg)})?;}
+                            continue;
+                        }
+                        SirExpr::StdCall {func:StdFn::SretBorrow,args}=>{
+                            // Address formation does not read uninitialized output.
+                            self.push(Task::Life(Event::Eval(&args[0])))?;continue;
+                        }
+                        SirExpr::StdCall {func,args}=>{
+                            for (i,arg) in args.iter().enumerate().rev(){
+                                let linear=self.linear_result(arg);
+                                let consumes=func.consumes_argument(i)||(*func==StdFn::BlackBox&&linear);
+                                if linear&&!consumes&&!matches!(arg,SirExpr::Var(_)) {
+                                    return Err(error(self.f,"resource lifetime: a borrowed resource operand requires a stable owner local"));
+                                }
+                                self.push(if consumes{Task::Move(arg)}else{Task::Expr(arg)})?;
+                            }
+                            continue;
+                        }
+                        SirExpr::RuntimeDivMagic {mul_slot,shift_slot,..}=>{
+                            let a=self.all(*mul_slot,false)?;self.push(Task::Access(a))?;
+                            let a=self.all(*shift_slot,false)?;self.push(Task::Access(a))?;
+                        }
+                        _=>{}
+                    }
+                    let children=expr_children(e);
+                    if children.len()>1_000_000usize.saturating_sub(self.tasks.len()){return Err(error(self.f,"initialization expression width limit"));}
+                    for c in children.rev(){self.push(Task::Expr(c))?;}
+                }
+                Task::Stmt(s,loops)=>match s {
+                    SirStmt::Let {slot,init}|SirStmt::Assign {slot,val:init}=>{
+                        let linear=self.f.locals[*slot].ty.is_linear();
+                        self.push(Task::Life(Event::Bind(*slot,init)))?;
+                        let (b,n)=self.range(*slot)?;
+                        self.push(Task::Access(if linear{Access::Define(b,n)}else{Access::Write(b,n)}))?;
+                        self.push(if linear{Task::Move(init)}else{Task::Expr(init)})?;
+                    }
+                    SirStmt::Expr(e)=>{
+                        if self.linear_result(e){return Err(error(self.f,"resource lifetime: discarded linear resource result"));}
+                        self.push(Task::Expr(e))?;
+                    },
+                    SirStmt::Return(e)=>{self.push(Task::Stop)?;if let Some(e)=e{
+                        self.push(Task::Life(Event::Return(e)))?;
+                        // An `async fn`'s SirFunc ret_ty is `Future[T]` (linear),
+                        // but the body's `return` yields the value `T`. Decide
+                        // linearity by the *produced* value type, not the Future
+                        // wrapper — otherwise a plain `return <int>` would be
+                        // treated as a linear move of an Int slot.
+                        let ret_linear = if self.f.is_async {
+                            match &self.f.ret_ty {
+                                Type::Future(inner, _) => inner.is_linear(),
+                                _ => self.f.ret_ty.is_linear(),
+                            }
+                        } else {
+                            self.f.ret_ty.is_linear()
+                        };
+                        self.push(if ret_linear{Task::Move(e)}else{Task::Expr(e)})?;
+                    }}
+                    SirStmt::FieldAssign {base_slot,offset_slots,val}=>{
+                        self.push(Task::Life(Event::Store(*base_slot,val)))?;
+                        let a=self.word(*base_slot,*offset_slots,true)?;self.push(Task::Access(a))?;self.push(Task::Expr(val))?;
+                    }
+                    SirStmt::IndexAssign {base_slot,idx,val}=>{
+                        self.push(Task::Life(Event::Store(*base_slot,val)))?;
+                        // A dynamic store cannot prove which element was
+                        // initialized. Fixed stores establish only their element
+                        // bytes in packed arrays, or their word otherwise.
+                        if let SirExpr::Int(k)=idx {
+                            if *k>=0 {let a=self.array_element(*base_slot,*k as usize,true)?;self.push(Task::Access(a))?;}
+                        }
+                        self.push(Task::Expr(val))?;self.push(Task::Expr(idx))?;
+                    }
+                    SirStmt::If {cond,then_body,else_body}=>{
+                        let yes=self.label()?;let no=self.label()?;let end=self.label()?;
+                        self.push(Task::Label(end))?;self.body(else_body,loops)?;self.push(Task::Label(no))?;
+                        self.push(Task::Jump(end))?;self.body(then_body,loops)?;self.push(Task::Label(yes))?;
+                        self.push(Task::Branch(yes,no))?;self.push(Task::Expr(cond))?;
+                    }
+                    SirStmt::While {cond,body}=>{
+                        let head=self.label()?;let run=self.label()?;let end=self.label()?;
+                        self.push(Task::Label(end))?;self.push(Task::Jump(head))?;
+                        self.body(body,Some((end,head)))?;self.push(Task::Label(run))?;
+                        self.push(Task::Branch(run,end))?;self.push(Task::Expr(cond))?;self.push(Task::Label(head))?;
+                    }
+                    SirStmt::ForRange {iter_slot,start,end,body,..}=>{
+                        let head=self.label()?;let run=self.label()?;let done=self.label()?;
+                        self.push(Task::Label(done))?;self.push(Task::Jump(head))?;
+                        self.body(body,Some((done,head)))?;self.push(Task::Label(run))?;
+                        self.push(Task::Branch(run,done))?;self.push(Task::Expr(end))?;self.push(Task::Label(head))?;
+                        let a=self.all(*iter_slot,true)?;self.push(Task::Access(a))?;self.push(Task::Expr(start))?;
+                    }
+                    SirStmt::Break|SirStmt::Continue=>{
+                        let (end,head)=loops.ok_or_else(||error(self.f,"loop control outside loop"))?;
+                        self.push(Task::Jump(if matches!(s,SirStmt::Break){end}else{head}))?;
+                    }
+                    SirStmt::Switch {scrut,cases,default_body}=>{
+                        let done=self.label()?;let default=self.label()?;
+                        let mut starts=Vec::new();for _ in cases {starts.push(self.label()?);}
+                        self.push(Task::Label(done))?;self.body(default_body,loops)?;self.push(Task::Label(default))?;
+                        for ((_,body),&start) in cases.iter().zip(&starts).rev(){
+                            self.push(Task::Jump(done))?;self.body(body,loops)?;self.push(Task::Label(start))?;
+                        }
+                        // All arms are reachable unless a preceding analysis
+                        // has physically removed them. No trusted interval flags.
+                        let mut edges:Vec<_>=starts.into_iter().map(|n|n|LABEL).collect();edges.push(default|LABEL);
+                        // The scrutinee is evaluated before multiway dispatch.
+                        cfg_label_storage.push(edges);
+                        self.push(Task::TermDispatch(cfg_label_storage.len()-1))?;
+                        self.push(Task::Expr(scrut))?;
+                    }
+                    SirStmt::TailCallSelf {args}=>{
+                        self.push(Task::EntryJump)?;
+                        self.push(Task::Access(Access::Reset))?;
+                        self.push(Task::Access(Access::Exit))?;
+                        self.push(Task::Life(Event::Tail(args)))?;
+                        for (e,(_,ty,_)) in args.iter().zip(&self.f.params).rev(){self.push(if ty.is_linear(){Task::Move(e)}else{Task::Expr(e)})?;}
+                    }
+                    SirStmt::Prefetch {idx,..}=>self.push(Task::Expr(idx))?,
+                    SirStmt::SimdVecLoop {dst_slot,src_a,src_b,kind,len,..}=>{
+                        // A zero-cap loop is a no-op even if its sources have
+                        // never been initialized. Shape/type checks still run.
+                        if *len==0 {continue;}
+                        self.push(Task::Life(Event::Vector {dst:*dst_slot,a:*src_a,b:*src_b,read_dst:matches!(kind,VecLoopKind::FmaF64),len:kind.dyn_len_slot(),count:*len,reduction:matches!(kind,VecLoopKind::DotI64|VecLoopKind::DotF64)}))?;
+                        let reduction=matches!(kind,VecLoopKind::DotI64|VecLoopKind::DotF64);
+                        let (dst,_) = self.range(*dst_slot)?;
+                        if reduction {self.push(Task::Access(Access::Write(dst,1)))?;}
+                        else if kind.dyn_len_slot().is_none(){self.push(Task::Access(Access::Write(dst,*len)))?;}
+                        if matches!(kind,VecLoopKind::FmaF64){self.push(Task::Access(Access::Read(dst,*len)))?;}
+                        let (a,_) = self.range(*src_a)?;self.push(Task::Access(Access::Read(a,*len)))?;
+                        if let Some(s)=src_b{let (b,_) = self.range(*s)?;self.push(Task::Access(Access::Read(b,*len)))?;}
+                        if let Some(s)=kind.dyn_len_slot(){let a=self.all(s,false)?;self.push(Task::Access(a))?;}
+                    }
+                    SirStmt::CfgGraph {entry,blocks}=>{
+                        let done=self.label()?;
+                        let mut labels=Vec::new();for _ in blocks{labels.push(self.label()?);}
+                        let first=*labels.get(*entry).ok_or_else(||error(self.f,"invalid CFG entry"))?;
+                        cfg_label_storage.push(labels);let set=cfg_label_storage.len()-1;
+                        self.push(Task::Label(done))?;
+                        for (b,&l) in blocks.iter().zip(&cfg_label_storage[set]).rev().collect::<Vec<_>>() {
+                            // Copy index labels, never borrow mutable label Vec.
+                            self.push(Task::CfgTerm(&b.term,set,done))?;
+                            self.body(&b.stmts,loops)?;self.push(Task::Label(l))?;
+                        }
+                        self.push(Task::Jump(first))?;
+                    }
+                },
+                Task::EntryJump=>self.node(None,vec![0])?,
+                Task::TermDispatch(set)=>self.node(None,cfg_label_storage[set].clone())?,
+                Task::CfgTerm(term,set,done)=>match term {
+                    SirCfgTerm::Jump(b)=>self.push(Task::Jump(*cfg_label_storage[set].get(*b).ok_or_else(||error(self.f,"dangling CFG edge"))?))?,
+                    SirCfgTerm::Branch {cond,then_bb,else_bb}=>{
+                        let yes=*cfg_label_storage[set].get(*then_bb).ok_or_else(||error(self.f,"dangling CFG edge"))?;
+                        let no=*cfg_label_storage[set].get(*else_bb).ok_or_else(||error(self.f,"dangling CFG edge"))?;
+                        self.push(Task::Branch(yes,no))?;self.push(Task::Expr(cond))?;
+                    }
+                    SirCfgTerm::Return(e)=>{self.push(Task::Stop)?;if let Some(e)=e{
+                        self.push(Task::Life(Event::Return(e)))?;
+                        self.push(if self.f.ret_ty.is_linear(){Task::Move(e)}else{Task::Expr(e)})?;
+                    }}
+                    SirCfgTerm::ExitCfg=>self.push(Task::Jump(done))?,
+                },
+            }
+        }
+        self.node(Some(Access::Exit),vec![])?;
+        for node in &mut self.nodes {for next in &mut node.next {
+            if *next&LABEL!=0 {*next=self.labels.get(*next&!LABEL).and_then(|n|*n).ok_or_else(||error(self.f,"unresolved initialization label"))?;}
+        }}
+        Ok(())
+    }
+    fn array_element(&self,s:usize,index:usize,write:bool)->Result<Access,Diagnostic> {
+        let l=&self.f.locals[s];
+        let Type::Array(elem,len)=&l.ty else{return Err(error(self.f,"indexed non-array storage"));};
+        if index>=*len {return self.all(s,false);}
+        if let Some(size)=packed_element_bytes(elem) {
+            // Metadata preflight checked size*len and storage extent. Each
+            // physical element includes its unused high bits (e.g. u23 uses
+            // four bytes), but never the next element or frame padding.
+            let (base,count)=self.range(s)?;
+            let offset=index.checked_mul(size).ok_or_else(||error(self.f,"packed element offset overflow"))?;
+            if offset.checked_add(size).map_or(true,|end|end>count){return Err(error(self.f,"packed element outside storage facts"));}
+            return Ok(if write {Access::Write(base+offset,size)} else {Access::Read(base+offset,size)});
+        }
+        self.word(s,index,write)
+    }
+    fn initial(&self)->Result<Vec<u64>,Diagnostic> {
+        let mut bits=vec![0;self.words.div_ceil(64)];
+        for (_,_,s) in &self.f.params {let (b,n)=self.range(*s)?;set(&mut bits,b,n);}
+        Ok(bits)
+    }
+    fn solve(&self)->Result<(),Diagnostic> {
+        if self.words>1_000_000{return Err(error(self.f,"initialization fact limit"));}
+        let initial=self.initial()?;
+        // Common branch-free path: no per-node fact snapshots or dataflow queue.
+        if self.nodes.iter().enumerate().all(|(i,n)|n.next.is_empty()||n.next==[i+1]) {
+            let mut bits=initial.clone();
+            for n in &self.nodes {
+                self.transfer(n,&mut bits,&initial,true)?;
+                if n.next.is_empty(){break;}
+            }
+            return Ok(());
+        }
+        let bytes=initial.len().checked_mul(8).and_then(|n|n.checked_mul(self.nodes.len())).ok_or_else(||error(self.f,"initialization state size overflow"))?;
+        if bytes>64*1024*1024{return Err(error(self.f,"initialization state memory limit"));}
+        let mut incoming:Vec<Option<Vec<u64>>>=vec![None;self.nodes.len()];
+        incoming[0]=Some(initial.clone());
+        let mut queue=VecDeque::from([0]);let mut queued=vec![false;self.nodes.len()];queued[0]=true;
+        let mut work=20_000_000usize;
+        while let Some(i)=queue.pop_front() {
+            queued[i]=false;
+            let mut out=incoming[i].as_ref().unwrap().clone();
+            work=work.checked_sub(out.len().max(1)).ok_or_else(||error(self.f,"initialization solver work limit"))?;
+            self.transfer(&self.nodes[i],&mut out,&initial,false)?;
+            for &next in &self.nodes[i].next {
+                work=work.checked_sub(out.len().max(1)).ok_or_else(||error(self.f,"initialization edge-work limit"))?;
+                let changed=match &mut incoming[next] {
+                    None=>{incoming[next]=Some(out.clone());true}
+                    Some(previous)=>{
+                        let mut changed=false;
+                        for (a,b) in previous.iter_mut().zip(&out){let v=*a&b;changed|=v!=*a;*a=v;}changed
+                    }
+                };
+                if changed && !queued[next] {queued[next]=true;queue.push_back(next);}
+            }
+        }
+        for (node,state) in self.nodes.iter().zip(&incoming) {
+            if let Some(state)=state {let mut scratch=state.clone();self.transfer(node,&mut scratch,&initial,true)?;}
+        }
+        Ok(())
+    }
+    fn transfer(&self,n:&Node<'_>,state:&mut [u64],initial:&[u64],check:bool)->Result<(),Diagnostic> {
+        match n.access {
+            Some(Access::Define(b,n))=>{
+                if check && (b..b+n).any(|bit|state[bit/64]&(1u64<<(bit%64))!=0){return Err(error(self.f,"resource lifetime: overwriting a live linear owner"));}
+                set(state,b,n);
+            }
+            Some(Access::Write(b,n))=>set(state,b,n),
+            Some(Access::Consume(b,n))=>{
+                for bit in b..b+n {
+                    if check && state[bit/64]&(1u64<<(bit%64))==0{return Err(error(self.f,"resource lifetime: double consume or use after move/free"));}
+                    state[bit/64]&=!(1u64<<(bit%64));
+                }
+            }
+            Some(Access::Exit) if check&&self.lifetime=>{
+                for (s,l) in self.f.locals.iter().enumerate().filter(|(_,l)|l.ty.is_linear()&&l.qword_count!=0) {
+                    let b=self.offsets[s];
+                    if state[b/64]&(1u64<<(b%64))!=0{return Err(error(self.f,format!("resource lifetime: live owner `{}` not consumed at exit",l.name)));}
+                }
+            },
+            Some(Access::Reset)=>state.copy_from_slice(initial),
+            Some(Access::Read(b,n)) if check=>for bit in b..b+n {
+                if state[bit/64]&(1u64<<(bit%64))==0 {
+                    let slot=self.offsets.partition_point(|&start|start<=bit).saturating_sub(1);
+                    // All array payload reads now use the shared direct/indirect
+                    // object byte masks in lifetime replay. Scalar ownership and
+                    // descriptor carrier initialization stay mandatory here.
+                    if self.lifetime&&matches!(self.f.locals[slot].ty,Type::Array(..)|Type::Struct(_)){continue;}
+                    let message=if self.f.locals[slot].ty.is_linear(){"resource lifetime: use before acquisition or after move/free"}else{"read before definite initialization"};
+                    return Err(error(self.f,format!("{message} of `{}` ({} {})",self.f.locals[slot].name,if packed_array_bytes(&self.f.locals[slot].ty).is_some(){"byte"}else{"word"},bit-self.offsets[slot])));
+                }
+            },
+            _=>{}
+        }Ok(())
+    }
+}
+// Only direct, packed scalar arrays change granularity. Scalars and qword
+// arrays keep the hot-path bitmap size and the existing resource semantics.
+fn packed_element_bytes(ty:&Type)->Option<usize> {
+    match ty {
+        Type::F32=>Some(4),
+        Type::BitInt {bits,..} if *bits<33=>Some(usize::from(*bits).div_ceil(8).next_power_of_two()),
+        _=>None,
+    }
+}
+fn packed_array_bytes(ty:&Type)->Option<(usize,usize)> {
+    if let Type::Array(elem,len)=ty {packed_element_bytes(elem).map(|size|(size,*len))}else{None}
+}
+fn set(bits:&mut [u64],base:usize,count:usize){for b in base..base+count{bits[b/64]|=1u64<<(b%64);}}
+pub(crate) fn verify<'a>(f:&'a SirFunc,funcs:&'a HashMap<&'a str,&'a SirFunc>,effects:&crate::sir_effects::Summaries<'a>,layouts:&'a crate::sir_layout::Layouts<'a>,strings:&'a [String])->Result<(),Diagnostic> {
+    let mut words=0usize;let mut offsets=Vec::new();
+    for l in &f.locals {
+        let count=if l.qword_count==0 {0} else if let Some((size,len))=packed_array_bytes(&l.ty) {
+            // Do not require frame padding to be initialized to read a logical
+            // array. Empty arrays keep one sentinel fact, as other zero-sized
+            // locals do. Payload reads use the common object byte facts in
+            // lifetime replay; these facts still serve carrier/owner checks.
+            size.checked_mul(len).ok_or_else(||error(f,"packed initialization extent overflow"))?.max(1)
+        } else {l.qword_count};
+        offsets.push(words);
+        words=words.checked_add(count).ok_or_else(||error(f,"initialization fact size overflow"))?;
+    }
+    // A sentinel yields each fact extent without another per-local Vec.
+    offsets.push(words);
+    if words>1_000_000{return Err(error(f,"initialization fact limit"));}
+    let lifetime=crate::sir_lifetime::needed(f);
+    let mut g=Graph {f,tasks:Vec::new(),nodes:Vec::new(),labels:Vec::new(),offsets,words,funcs,lifetime};
+    g.build()?;g.solve()?;
+    if lifetime {crate::sir_lifetime::verify(f,&g.nodes,effects,layouts,strings,funcs)?;}
+    Ok(())
+}

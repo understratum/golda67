@@ -1,0 +1,54 @@
+import "utf8.gld"
+
+// Windows: lazy immutable UTF-8 snapshots. Raw *_count may return a cached
+// negative initialization error; raw *_at returns empty on error/out-of-range.
+// Check count first. Successful borrowed strings are stable to process exit.
+fn windows_argument_count() -> Result[int, int] {
+    let count = host_arg_count()
+    if count < 0 { return Err(count) }
+    return Ok(count)
+}
+fn windows_environment_count() -> Result[int, int] {
+    let count = host_env_count()
+    if count < 0 { return Err(count) }
+    return Ok(count)
+}
+fn windows_argument(index: int) -> Result[Option[str], int] {
+    if index < 0 { return Err(-22) }
+    let count = windows_argument_count()?
+    if index >= count { return Ok(None) }
+    return Ok(Some(host_arg_at(index)))
+}
+// Deliberately exact UTF-8 key matching, NOT Win32 Unicode case folding.
+// First matching raw entry wins. Hidden =drive entries / no '=' are ignored.
+fn windows_env_lookup_exact(key: str) -> Result[Option[str], int] {
+    if len(key) == 0 { return Err(-22) }
+    if not __golda_utf8_validate(key) { return Err(-84) }
+    for i in 0..len(key) {
+        let byte = str_byte_at(key, i)
+        if byte == 0 or byte == 61 { return Err(-22) }
+    }
+    let count = windows_environment_count()?
+    for index in 0..count {
+        let entry = host_env_at(index)
+        if len(entry) > len(key) {
+            if str_byte_at(entry, len(key)) == 61 {
+                let mut same = true
+                for i in 0..len(key) {
+                    if str_byte_at(entry, i) != str_byte_at(key, i) { same = false; break }
+                }
+                if same { return Ok(Some(entry.slice(len(key) + 1, len(entry)))) }
+            }
+        }
+    }
+    return Ok(None)
+}
+
+test "Windows snapshot wrappers preserve invalid-key and index errors" {
+    assert(windows_argument(-1).is_err())
+    assert(windows_env_lookup_exact("").is_err())
+    assert(windows_env_lookup_exact("a=b").is_err())
+    assert(windows_env_lookup_exact("a\0b").is_err())
+    let invalid: [u8; 2] = [u8(192), u8(128)]
+    assert(windows_env_lookup_exact(bytes_as_str(&invalid)).is_err())
+}

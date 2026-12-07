@@ -1,0 +1,39 @@
+// R1 bulk boundary. Views must be fully initialized u8 storage before BOTH
+// calls: short reads/errors never grant initialization of an untouched tail.
+// host_read/host_write have Win64 B0 encodings; no byte-intrinsic dependency.
+fn host_read_some(fd: int, data: &mut [u8], offset: int, count: int) -> Result[int, int] {
+    let status = host_read(fd, data, offset, count)
+    if status < 0 { return Err(status) }
+    return Ok(status)
+}
+fn host_write_some(fd: int, data: &[u8], offset: int, count: int) -> Result[int, int] {
+    let status = host_write(fd, data, offset, count)
+    if status < 0 { return Err(status) }
+    return Ok(status)
+}
+fn host_write_all(fd: int, data: &[u8], offset: int, count: int) -> Result[int, int] {
+    // Windows descriptors are HANDLEs (large u64 values): no POSIX fd cap here.
+    // Invalid/negative descriptors are rejected by host_write itself (-9).
+    if fd < 0 { return Err(-9) }
+    if offset < 0 or count < 0 or offset > len(data) { return Err(-22) }
+    if count > len(data) - offset { return Err(-22) }
+    let mut done = 0
+    while done < count {
+        let status = host_write(fd, data, offset + done, count - done)
+        if status < 0 { return Err(status) }
+        if status == 0 { return Err(-5) }
+        done = done + status
+    }
+    return Ok(done)
+}
+
+test "R1 windows bulk bounds reject instead of clamp or wrap" {
+    let mut bytes: [u8; 8] = [u8(90); 8]
+    let data: &mut [u8] = &mut bytes
+    assert(host_read(0, data, -1, 1) == -22)
+    assert(host_read(0, data, 0, 9) == -22)
+    assert(host_write_all(1, data, 1, 0).unwrap_or(-1) == 0)
+    let mut one: [u8; 1] = [u8(0)]
+    let slot: &mut [u8] = &mut one
+    assert(host_write_all(1, slot, 2, 0).is_err())
+}

@@ -1,0 +1,171 @@
+import "project_map_artifact.gld"
+import "project_source_diagnostic.gld"
+import "../../runtime/host/try_owned_buffer.gld"
+
+// report: [phase, secondary_cleanup_errno, diagnostic_errno, completed_bits, raw_wait].
+// phase: 1 policy, 2 allocate, 3 load, 4 bundle, 5 map, 6 executable,
+// 7 capture setup/close, 8 exec/wait, 9 complete. bits: bundle1,map2,exe4,captures8,child16.
+// Negative return is host/graph errno; child exit is report[4], NEVER an errno.
+fn project_driver_policy(initial: &[int], limits: &[int]) -> bool {
+    if len(initial) != 4 or len(limits) != 4 { return false }
+    for i in 0..4 { if initial[i] < 1 or initial[i] > limits[i] { return false } }
+    return limits[0] <= 4096 and limits[1] <= 1048576 and limits[2] <= 16777216 and limits[3] <= 65536
+}
+fn project_driver_retry(error: int, capacity: &[int], limits: &[int]) -> bool {
+    if error == -7 { return capacity[0] < limits[0] }
+    if error == -27 { return capacity[2] < limits[2] }
+    if error == -36 { return capacity[1] < limits[1] or capacity[3] < limits[3] }
+    return false
+}
+// One immutable loaded snapshot feeds BOTH artifacts. No file reopen between
+// bundle and map; no claim of atomic filesystem snapshot or two-file commit.
+fn project_driver_snapshot_io(entry: str, bundle_stage: str, bundle: str, map_stage: str, map: str, paths: &mut [u8], sources: &mut [u8], nodes: &mut [int], stack: &mut [int], order: &mut [int], scratch: &mut [u8], capacity: &[int], limits: &[int], diagnostic_fd: int, report: &mut [int]) -> int {
+    let mut state: [int; 8] = [0; 8]
+    report[0] = 3
+    match project_graph(entry, paths, sources, nodes, &mut state, stack, order, scratch) {
+        Err(error) => {
+            if not project_driver_retry(error, capacity, limits) {
+                match project_render_load_error(diagnostic_fd, entry, paths, sources, nodes, &state, scratch, error) {
+                    Err(output_error) => { report[2] = output_error }, Ok(written) => {},
+                }
+            }
+            return error
+        },
+        Ok(count) => {
+            let table: &[int] = nodes.slice(0, count * 8)
+            let sequence: &[int] = order.slice(0, count)
+            // Validate before ANY stage creation, not after writing a prefix.
+            match project_map_validate(paths, sources, table, sequence) { Err(error) => { return error }, Ok(size) => {}, }
+            report[0] = 4
+            let fd = host_create_new(bundle_stage)
+            if fd < 0 { return fd }
+            let mut work = 0
+            match project_emit_mapped(fd, paths, sources, table, sequence) { Err(error) => { work = error }, Ok(written) => {}, }
+            let published = host_publication_finish(bundle_stage, bundle, fd, work)
+            report[1] = published.cleanup
+            if published.status != 0 { return published.status }
+            report[3] = 1
+            report[0] = 5
+            let mapped = project_map_artifact_publish(map_stage, map, paths, sources, table, sequence)
+            report[1] = mapped.cleanup
+            if mapped.status != 0 { return mapped.status }
+            report[3] = 3
+            report[0] = 9
+            return 0
+        },
+    }
+    return -5
+}
+
+fn project_driver_attempt(entry: str, bundle_stage: str, bundle: str, map_stage: str, map: str, capacity: &[int], limits: &[int], diagnostic_fd: int, report: &mut [int]) -> int {
+    report[0] = 2
+    let node_capacity = capacity[0]
+    let path_capacity = capacity[1]
+    let source_capacity = capacity[2]
+    let scratch_capacity = capacity[3]
+    // buf_slice reserves one word per lane even for u8 views. These byte
+    // capacities therefore cost eight times their logical size, by B0 contract.
+    let mut allocation_status: [int; 1] = [0]
+    let paths_owner = owned_try_alloc(path_capacity, &mut allocation_status)
+    if allocation_status[0] < 0 {
+        free_buf(paths_owner)
+        return allocation_status[0]
+    }
+    let sources_owner = owned_try_alloc(source_capacity, &mut allocation_status)
+    if allocation_status[0] < 0 {
+        free_buf(sources_owner)
+        free_buf(paths_owner)
+        return allocation_status[0]
+    }
+    let nodes_owner = owned_try_alloc(node_capacity * 8, &mut allocation_status)
+    if allocation_status[0] < 0 {
+        free_buf(nodes_owner)
+        free_buf(sources_owner)
+        free_buf(paths_owner)
+        return allocation_status[0]
+    }
+    let stack_owner = owned_try_alloc(node_capacity, &mut allocation_status)
+    if allocation_status[0] < 0 {
+        free_buf(stack_owner)
+        free_buf(nodes_owner)
+        free_buf(sources_owner)
+        free_buf(paths_owner)
+        return allocation_status[0]
+    }
+    let order_owner = owned_try_alloc(node_capacity, &mut allocation_status)
+    if allocation_status[0] < 0 {
+        free_buf(order_owner)
+        free_buf(stack_owner)
+        free_buf(nodes_owner)
+        free_buf(sources_owner)
+        free_buf(paths_owner)
+        return allocation_status[0]
+    }
+    let scratch_owner = owned_try_alloc(scratch_capacity, &mut allocation_status)
+    if allocation_status[0] < 0 {
+        free_buf(scratch_owner)
+        free_buf(order_owner)
+        free_buf(stack_owner)
+        free_buf(nodes_owner)
+        free_buf(sources_owner)
+        free_buf(paths_owner)
+        return allocation_status[0]
+    }
+    let paths: &mut [u8] = buf_slice(paths_owner, path_capacity)
+    let sources: &mut [u8] = buf_slice(sources_owner, source_capacity)
+    let nodes: &mut [int] = buf_slice(nodes_owner, node_capacity * 8)
+    let stack: &mut [int] = buf_slice(stack_owner, node_capacity)
+    let order: &mut [int] = buf_slice(order_owner, node_capacity)
+    let scratch: &mut [u8] = buf_slice(scratch_owner, scratch_capacity)
+    let mut local_report: [int; 5] = [0, 0, 0, 0, -1]
+    let code = project_driver_snapshot_io(entry, bundle_stage, bundle, map_stage, map, paths, sources, nodes, stack, order, scratch, capacity, limits, diagnostic_fd, &mut local_report)
+    // Reify errno constants before retiring conservative scalar observer loans.
+    let mut status = -5
+    if code == 0 { status = 0 }
+    for errno in 1..4096 { if code == 0 - errno { status = 0 - errno } }
+    // No observer payload is stored into caller memory: only fresh constants.
+    for i in 0..4 {
+        report[i] = 0
+        for value in 1..4096 {
+            if local_report[i] == 0 - value { report[i] = 0 - value }
+            if local_report[i] == value { report[i] = value }
+        }
+    }
+    free_buf(scratch_owner)
+    free_buf(order_owner)
+    free_buf(stack_owner)
+    free_buf(nodes_owner)
+    free_buf(sources_owner)
+    free_buf(paths_owner)
+    return status
+}
+
+fn project_driver_snapshot(entry: str, bundle_stage: str, bundle: str, map_stage: str, map: str, initial: &[int], limits: &[int], diagnostic_fd: int, report: &mut [int]) -> int {
+    if len(report) < 5 { return -22 }
+    for i in 0..5 { report[i] = 0 }
+    report[0] = 1
+    report[4] = -1
+    if not project_driver_policy(initial, limits) { return -22 }
+    let mut storage: [int; 4] = [0; 4]
+    let capacity: &mut [int] = &mut storage
+    for i in 0..4 { capacity[i] = initial[i] }
+    while true {
+        let status = project_driver_attempt(entry, bundle_stage, bundle, map_stage, map, capacity, limits, diagnostic_fd, report)
+        if status == 0 or report[0] != 3 or not project_driver_retry(status, capacity, limits) { return status }
+        if status == -7 { capacity[0] = min(capacity[0] * 2, limits[0]) }
+        if status == -27 { capacity[2] = min(capacity[2] * 2, limits[2]) }
+        if status == -36 {
+            capacity[1] = min(capacity[1] * 2, limits[1])
+            capacity[3] = min(capacity[3] * 2, limits[3])
+        }
+    }
+    return -5
+}
+
+test "integrated snapshot validates policy and report before filesystem access" {
+    let initial: [int; 4] = [1, 1, 1, 1]
+    let invalid: [int; 4] = [4097, 1, 1, 1]
+    let mut report: [int; 5] = [99; 5]
+    assert(project_driver_snapshot("missing", "stage", "out", "map-stage", "map", &initial, &invalid, -1, &mut report) == -22)
+    assert(report[0] == 1 and report[3] == 0 and report[4] == -1)
+}

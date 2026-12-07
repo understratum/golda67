@@ -1,0 +1,2 @@
+fn main() -> int { return later(7) - 7 }
+fn later(x: int) -> int { return x }

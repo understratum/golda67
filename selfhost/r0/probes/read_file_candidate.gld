@@ -1,0 +1,5 @@
+// Candidate spelling plus std-catalog audit; @embed_str is a different, CTFE capability.
+fn main() -> int {
+    let data = read_file("input.txt")
+    return len(data)
+}

@@ -1,0 +1,9 @@
+fn main() -> int {
+    let b = alloc_buf(4)
+    buf_write(b, 3, black_box(42))
+    let s: &[int] = slice_from_buf(b, 4)
+    assert(s[3] == 42)
+    assert(buf_len(b) == 4)
+    free_buf(b)
+    return 0
+}

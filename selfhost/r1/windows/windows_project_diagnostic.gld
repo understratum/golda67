@@ -1,0 +1,51 @@
+// Shared CLI diagnostics for the Windows driver; signed formatting includes
+// the minimum int. host_write_byte has no Win64 encoding: single-byte
+// host_write probes carry the same checked-output contract.
+fn windows_diag_put(fd: int, byte: int) -> int {
+    let value = u8(byte & 255)
+    let one: [u8; 1] = [value]
+    return host_write(fd, &one, 0, 1)
+}
+// Checked ASCII text output; returns the first write errno, never a success
+// after a truncated record.
+fn windows_diag_text(fd: int, text: str) -> Result[int, int] {
+    for i in 0..len(text) {
+        let status = windows_diag_put(fd, str_byte_at(text, i))
+        if status < 0 { return Err(status) }
+    }
+    return Ok(0)
+}
+fn project_error_number_checked(fd: int, code: int) -> Result[int, int] {
+    let mut digits: [u8; 20] = [u8(0); 20]
+    let data: &mut [u8] = &mut digits
+    let mut value = code
+    let mut used = 0
+    while true {
+        let digit = value % 10
+        let positive = if digit < 0 { 0 - digit } else { digit }
+        data[used] = u8(48 + positive)
+        used = used + 1
+        value = value / 10
+        if value == 0 { break }
+    }
+    if code < 0 {
+        let status = windows_diag_put(fd, u8(45))
+        if status < 0 { return Err(status) }
+    }
+    while used > 0 {
+        used = used - 1
+        let status = windows_diag_put(fd, data[used])
+        if status < 0 { return Err(status) }
+    }
+    return Ok(0)
+}
+fn project_error_number(code: int) {
+    project_error_number_checked(2, code)
+    windows_diag_put(2, u8(10))
+}
+
+test "windows diagnostics render negative and minimal values" {
+    project_error_number(-1)
+    project_error_number(0)
+    project_error_number(9223372036854775807)
+}

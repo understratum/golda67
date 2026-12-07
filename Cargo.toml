@@ -1,0 +1,20 @@
+[package]
+name = "golda"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+authors = ["Understratum"]
+description = "Golda v1.0.0: Super-Comptime @fn & Self-Hosting Intrinsics + Zero-Vtable Static Traits & `impl` Methods + Zero-Copy `str`/`&[T]` in Structs & ADTs + Zero-Annotation Futamura Engine + Monomorphized Generics + Linear-Safe `defer`/`errdefer` + Built-in `golda test` + Zero-Unsafe MMIO/DMA/IRQ + 67-Namespace Stdlib"
+
+[[bin]]
+name = "golda"
+path = "src/main.rs"
+
+[lib]
+name = "golda"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

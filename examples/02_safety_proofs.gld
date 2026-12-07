@@ -1,0 +1,45 @@
+// 02_safety_proofs.gld — Безопасность ВЫШЕ Rust: 100% без unsafe, статические доказательства!
+// - Деление на 0 невозможно (доказывается на этапе компиляции через интервалы / guard-условия)
+// - Выход за границы массива невозможен (0 рантайм паник, 0 лишних проверок в машинном коде!)
+// - Строгие линейные ресурсы OwnedBuf (невозможно забыть освободить или использовать после free!)
+
+pure fn safe_average(sum_val: int, count: int) -> int {
+    // Early-return сужает тип `count` до `!= 0` и `>= 1` автоматически!
+    if count <= 0 {
+        return 0
+    }
+    return sum_val / count
+}
+
+pure fn ring_lookup(idx: int) -> int {
+    let table = [100, 200, 300, 400, 500, 600, 700, 800]
+    // Маска `& 7` математически доказывает компилятору интервал [0..7] для ЛЮБОГО `idx: int`!
+    // В сгенерированном x86_64 коде НЕТ bounds check (0 лишних инструкций)!
+    return table[idx & 7]
+}
+
+pure fn clamp_percent(x: int[0..100]) -> int[0..100] {
+    return x
+}
+
+fn main() -> int {
+    println("safe_average(250, 5) = ", safe_average(250, 5))
+    println("safe_average(250, 0) = ", safe_average(250, 0))
+    println("ring_lookup(999)     = ", ring_lookup(999))
+
+    let raw = 142
+    let bounded = clamp(raw, 0, 100)
+    // Компилятор знает, что `clamp(raw, 0, 100)` возвращает `int[0..100]`!
+    println("clamped percent      = ", clamp_percent(bounded))
+
+    // Линейный буфер OwnedBuf: компилятор гарантирует ровно один `free_buf` и отсутствие утечек
+    let buf = alloc_buf(8)
+    buf_write(buf, 0, 777)
+    buf_write(buf, 1, 888)
+    let v0 = buf_read(buf, 0, 0)
+    let v1 = buf_read(buf, 1, 0)
+    println("linear buf sum       = ", v0 + v1)
+    free_buf(buf)
+
+    return 0
+}

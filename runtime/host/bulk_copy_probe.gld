@@ -1,0 +1,50 @@
+import "linux_io.gld"
+import "linux_bulk_io.gld"
+fn host_copy(input: str, output: str) -> Result[int, int] {
+    let src = host_open_input(input)?
+    let dst_result = host_open_output(output)
+    if dst_result.is_err() {
+        let closed = host_close_checked(src)
+        return dst_result
+    }
+    let dst = dst_result?
+    let mut bytes: [u8; 8192] = [u8(0); 8192]
+    let data: &mut [u8] = &mut bytes
+    let mut count = 0
+    let mut failure = 0
+    let mut running = true
+    while running {
+        let read_result = host_read_some(src, data, 0, len(data))
+        match read_result {
+            Err(e) => {
+                failure = e
+                running = false
+            },
+            Ok(n) => {
+                if n == 0 { running = false } else {
+                    let written = host_write_all(dst, data, 0, n)
+                    match written {
+                        Err(e) => {
+                            failure = e
+                            running = false
+                        },
+                        Ok(k) => { count = count + k },
+                    }
+                }
+            },
+        }
+    }
+    let closed_dst = host_close(dst)
+    let closed_src = host_close(src)
+    if failure < 0 { return Err(failure) }
+    if closed_dst < 0 { return Err(closed_dst) }
+    if closed_src < 0 { return Err(closed_src) }
+    return Ok(count)
+}
+fn main() -> int {
+    if host_arg_count() != 3 { return 64 }
+    let result = host_copy(host_arg_at(1), host_arg_at(2))
+    if result.is_err() { return 1 }
+    println(result.unwrap_or(-1))
+    return 0
+}

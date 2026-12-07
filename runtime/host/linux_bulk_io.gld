@@ -1,0 +1,45 @@
+// R1 bulk boundary. Views must be fully initialized u8 storage before BOTH
+// calls: short reads/errors never grant initialization of an untouched tail.
+fn host_read_some(fd: int, data: &mut [u8], offset: int, count: int) -> Result[int, int] {
+    let status = host_read(fd, data, offset, count)
+    if status < 0 { return Err(status) }
+    return Ok(status)
+}
+fn host_write_some(fd: int, data: &[u8], offset: int, count: int) -> Result[int, int] {
+    let status = host_write(fd, data, offset, count)
+    if status < 0 { return Err(status) }
+    return Ok(status)
+}
+fn host_write_all(fd: int, data: &[u8], offset: int, count: int) -> Result[int, int] {
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    if offset < 0 or count < 0 or offset > len(data) { return Err(-22) }
+    if count > len(data) - offset { return Err(-22) }
+    let mut done = 0
+    while done < count {
+        let status = host_write(fd, data, offset + done, count - done)
+        if status < 0 { return Err(status) }
+        if status == 0 { return Err(-5) }
+        done = done + status
+    }
+    return Ok(done)
+}
+
+test "R1 bulk bounds reject instead of clamp or wrap" {
+    let mut bytes: [u8; 8] = [u8(90); 8]
+    let data: &mut [u8] = &mut bytes
+    assert(host_read(0, data, -1, 1) == -22)
+    assert(host_read(0, data, 0, -1) == -22)
+    assert(host_read(0, data, 7, 2) == -22)
+    assert(host_write(1, data, 9223372036854775807, 2) == -22)
+    assert(host_write(1, data, 7, 9223372036854775807) == -22)
+    assert(host_write(1, data, 8, 0) == 0)
+    assert(data[0] == 90)
+}
+test "R1 bulk invalid fd and zero-length policy" {
+    let mut bytes: [u8; 1] = [u8(0); 1]
+    let data: &mut [u8] = &mut bytes
+    assert(host_read(4294967296, data, 0, 0) == -9)
+    assert(host_write(-1, data, 0, 0) == -9)
+    assert(host_write_all(1, data, 1, 0).unwrap_or(-1) == 0)
+    assert(host_write_all(1, data, 2, 0).is_err())
+}

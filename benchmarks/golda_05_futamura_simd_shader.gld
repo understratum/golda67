@@ -1,0 +1,62 @@
+// Benchmark 05: Futamura 2nd Projection -> Array SROA -> 4-Accumulator AVX2 SIMD Cascade
+// Evaluates a 16-word 4-register bytecode shader (`4*x + 9` with forward `JMP`) across a
+// dynamically mutated 64-element slice for 2,000,000 passes (128,000,000 VM evaluations)!
+
+fn exec_reg_vm(code: &[int], a: int, b: int) -> int {
+    let mut regs = [a, b, 0, 0]
+    let mut pc = 0
+    while pc >= 0 and pc < len(code) {
+        let op = code[pc]
+        match op {
+            0 => { return regs[code[pc + 1] & 3] }
+            5 => {
+                regs[code[pc + 1] & 3] = regs[code[pc + 2] & 3] * code[pc + 3]
+                pc = pc + 4
+            }
+            6 => {
+                regs[code[pc + 1] & 3] = regs[code[pc + 2] & 3] + code[pc + 3]
+                pc = pc + 4
+            }
+            11 => {
+                pc = code[pc + 1]
+            }
+            _ => { return -1 }
+        }
+    }
+    return regs[0]
+}
+
+const SHADER_PROG: [int; 16] = [
+    5, 2, 0, 4,
+    11, 10,
+    6, 2, 2, 9999,
+    6, 3, 2, 9,
+    0, 3
+]
+
+comptime vm_compiler = @futamura_2(exec_reg_vm)
+comptime fn fast_shader = @futamura_compile(vm_compiler, &SHADER_PROG)
+
+fn run_shader_pass(data: &[int]) -> int {
+    let mut acc = 0
+    for i in 0..len(data) {
+        acc = acc + fast_shader(data[i], 0)
+    }
+    return acc
+}
+
+fn main() -> int {
+    let mut samples = [0; 64]
+    let seed = black_box(1)
+    for i in 0..64 {
+        samples[i] = (i + seed) * 10
+    }
+    let passes = black_box(2_000_000)
+    let mut total = 0
+    for p in 0..passes {
+        samples[0] = p & 1
+        total = total + run_shader_pass(&samples)
+    }
+    assert_eq(total, 167_476_000_000)
+    return 0
+}

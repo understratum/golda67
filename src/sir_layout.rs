@@ -1,0 +1,129 @@
+//! Checked metadata/layout preflight. Never call the legacy recursive byte_size
+//! on untrusted SIR: named cycles, malformed widths and overflow must fail first.
+use crate::{ast::*,diag::Diagnostic,sir_verify::VerificationLimits};
+use std::collections::{HashMap,HashSet};
+fn err(message:impl Into<String>)->Diagnostic {
+    Diagnostic::error("E0901",message,crate::span::Span::new(0,0),"invalid SIR type/layout metadata")
+}
+pub(crate) struct Layouts<'a> { structs:HashMap<&'a str,&'a StructDef>, bytes:HashMap<&'a str,usize> }
+impl<'a> Layouts<'a> {
+    pub(crate) fn sret_bytes(&self,name:&str)->Result<usize,Diagnostic>{self.structs.get(name).and_then(|s|s.fields.len().checked_mul(8)).ok_or_else(||err("invalid SRET storage extent"))}
+
+    pub(crate) fn field(&self,ty:&Type,offset:usize)->Option<&'a Type> {
+        match ty {Type::Struct(name)=>self.structs.get(name.as_str())?.fields.get(offset).map(|(_,t)|t),_=>None}
+    }
+    pub(crate) fn bytes(&self,ty:&Type)->Result<usize,Diagnostic> {
+        // Array nesting was bounded in preflight. Use an iterative multiplier.
+        let mut ty=ty;let mut mult=1usize;
+        while let Type::Array(elem,n)=ty {mult=mult.checked_mul(*n).ok_or_else(||err("array layout size overflow"))?;ty=elem;}
+        let base=match ty {
+            Type::Struct(name)=>*self.bytes.get(name.as_str()).ok_or_else(||err("unknown struct layout"))?,
+            Type::BitInt {bits,..}=>usize::from(*bits).div_ceil(8).next_power_of_two(),
+            Type::F32=>4,Type::I64x4|Type::F64x4=>32,Type::Str|Type::Slice {..}|Type::Ref(_)=>16,Type::Void=>0,
+            Type::AbiWord {..}|Type::Sret(_)|Type::Int(_)|Type::Float(_)|Type::Bool|Type::OwnedBuf|Type::DmaBuf|Type::DmaInFlight|Type::DeviceCap(_)|Type::IrqCap(_)|Type::Chan(..)|Type::Enum(_)=>8,
+            Type::Future(inner, _)=>self.bytes(inner)?,
+            Type::Array(..)=>unreachable!(),
+        };
+        base.checked_mul(mult).ok_or_else(||err("type layout size overflow"))
+    }
+}
+pub(crate) fn validate(p:&CompiledProgram,limits:VerificationLimits)->Result<Layouts<'_>,Diagnostic> {
+    let mut budget=limits.max_nodes;
+    let mut spend=|n:usize|->Result<(),Diagnostic>{budget=budget.checked_sub(n).ok_or_else(||err("type metadata work limit exceeded"))?;Ok(())};
+    spend(p.structs.len())?;spend(p.enums.len())?;spend(p.strings.len())?;
+    let mut structs=HashMap::new();let mut enums=HashSet::new();
+    for s in &p.structs {
+        if structs.insert(s.name.as_str(),s).is_some(){return Err(err("duplicate struct layout"));}
+        spend(s.fields.len())?;
+        let mut names=HashSet::new();for (name,_) in &s.fields {if !names.insert(name){return Err(err("duplicate struct field"));}}
+    }
+    for e in &p.enums {
+        if !enums.insert(e.name.as_str()){return Err(err("duplicate enum type"));}
+        spend(e.variants.len())?;
+        let mut names=HashSet::new();for (name,_) in &e.variants {if !names.insert(name){return Err(err("duplicate enum variant"));}}
+    }
+    enum Task<'a>{Ty(&'a Type,usize),Struct(&'a str,usize),Finish(&'a str)}
+    let mut tasks=Vec::new();
+    for s in &p.structs {tasks.push(Task::Struct(&s.name,0));}
+    for f in &p.funcs {
+        spend(f.locals.len())?;spend(f.params.len())?;
+        tasks.push(Task::Ty(&f.ret_ty,0));
+        for l in &f.locals {tasks.push(Task::Ty(&l.ty,0));}
+        for (_,t,_) in &f.params {tasks.push(Task::Ty(t,0));}
+    }
+    let mut colors=HashMap::new();let mut layouts=Layouts {structs,bytes:HashMap::new()};
+    while let Some(t)=tasks.pop() {
+        spend(1)?;
+        match t {
+            Task::Ty(ty,depth)=>{
+                if depth>limits.max_depth{return Err(err("type metadata nesting limit exceeded"));}
+                match ty {
+                    Type::BitInt {bits,..} if !(1..=64).contains(bits)=>return Err(err("integer type width outside 1..64")),
+                    Type::Int(iv) if iv.lo>iv.hi=>return Err(err("empty/inverted integer refinement")),
+                    Type::Int(iv) if iv.lo<Interval::MIN_I64||iv.hi>Interval::MAX_I64=>return Err(err("integer refinement outside machine representation")),
+                    Type::Int(iv) if iv.lo==0&&iv.hi==0&&iv.non_zero=>return Err(err("empty nonzero integer refinement")),
+                    Type::Array(elem,_)|Type::Slice {elem,..}=>{
+                        if matches!(elem.as_ref(),Type::Sret(_)|Type::AbiWord {..}){return Err(err("internal ABI capabilities cannot be array or slice elements"));}
+                        if elem.is_linear(){return Err(err("linear resource elements require unimplemented per-element ownership tracking"));}
+                        tasks.push(Task::Ty(elem,depth+1));
+                    },
+                    Type::Ref(elem)=>{
+                        if matches!(elem.as_ref(),Type::Int(iv) if *iv!=Interval::full_i64()){return Err(err("refined reference requires an unimplemented dependent runtime contract"));}
+                        if !(elem.is_int()||elem.is_float()||matches!(elem.as_ref(),Type::Bool)){return Err(err("unsupported shared reference referent layout"));}
+                        tasks.push(Task::Ty(elem,depth+1));
+                    },
+                    Type::AbiWord {view,lane}=>{
+                        if *lane>1||!matches!(view.as_ref(),Type::Str|Type::Ref(_)|Type::Slice {mutable:false,..}){return Err(err("invalid typed ABI view lane"));}
+                        tasks.push(Task::Ty(view,depth+1));
+                    },
+                    Type::Sret(name)=>{if !layouts.structs.contains_key(name.as_str()){return Err(err("unknown nominal SRET schema"));}},
+                    Type::Struct(name)=>tasks.push(Task::Struct(name,depth+1)),
+                    Type::Enum(name) if !enums.contains(name.as_str())=>return Err(err(format!("unknown enum type `{name}`"))),
+                    _=>{}
+                }
+            }
+            Task::Struct(name,depth)=>{
+                if depth>limits.max_depth{return Err(err("named type nesting limit exceeded"));}
+                match colors.get(name) {Some(2)=>continue,Some(1)=>return Err(err("cyclic struct layout")),_=>{}}
+                let s=layouts.structs.get(name).ok_or_else(||err(format!("unknown struct type `{name}`")))?;
+                colors.insert(name,1u8);tasks.push(Task::Finish(name));
+                for (_,ty) in s.fields.iter().rev(){tasks.push(Task::Ty(ty,depth+1));}
+            }
+            Task::Finish(name)=>{
+                let mut total=0usize;
+                for (_,ty) in &layouts.structs[name].fields {
+                    if matches!(ty,Type::Sret(_)){return Err(err("SRET capability cannot be stored in aggregate fields"));}
+                    if ty.is_linear(){return Err(err("linear resource fields require unimplemented field ownership tracking"));}
+                    total=total.checked_add(layouts.bytes(ty)?).ok_or_else(||err("struct layout size overflow"))?;
+                }
+                layouts.bytes.insert(name,total);colors.insert(name,2);
+            }
+        }
+        if tasks.len()>limits.max_nodes{return Err(err("type metadata pending-work limit exceeded"));}
+    }
+    fn pairs<'a>(types:impl IntoIterator<Item=&'a Type>)->Result<(),Diagnostic>{
+        let mut pending:Option<&Type>=None;
+        for ty in types{match ty{
+            Type::AbiWord {view,lane:0} if pending.is_none()=>pending=Some(view),
+            Type::AbiWord {view,lane:1} if pending.is_some_and(|a|a==view.as_ref())=>pending=None,
+            _ if pending.is_some()||matches!(ty,Type::AbiWord {..})=>return Err(err("typed ABI pointer/length lanes must form adjacent matching schema pairs")),_=>{},
+        }}if pending.is_some(){return Err(err("unpaired typed ABI pointer lane"));}Ok(())
+    }
+    for s in &p.structs{pairs(s.fields.iter().map(|(_,t)|t))?;}
+    for f in &p.funcs {
+        pairs(f.params.iter().map(|(_,t,_)|t))?;
+        if matches!(f.ret_ty,Type::Sret(_)|Type::AbiWord {..}){return Err(err("unpaired internal ABI capability cannot escape as a return value"));}
+        layouts.bytes(&f.ret_ty)?;
+        for (_,t,_) in &f.params {layouts.bytes(t)?;}
+        for l in &f.locals {
+            let required=match &l.ty {
+                Type::Struct(name)=>layouts.structs[name.as_str()].fields.len().max(1),
+                _=>layouts.bytes(&l.ty)?.checked_add(7).ok_or_else(||err("local layout alignment overflow"))?/8,
+            }.max(1);
+            // Zero-sized entries are retired by SROA. Uses are forbidden below
+            // in the structural checker rather than silently resurrected.
+            if l.qword_count!=0 && l.qword_count<required{return Err(err(format!("local `{}` storage smaller than type layout",l.name)));}
+        }
+    }
+    Ok(layouts)
+}

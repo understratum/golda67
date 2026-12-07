@@ -1,0 +1,2 @@
+// Candidate spelling only: rejection is not a proof that no possible argv API exists.
+fn main() -> int { return args_len() }

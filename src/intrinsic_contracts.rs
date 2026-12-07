@@ -1,0 +1,481 @@
+//! Exhaustive ABI arity contracts. Source-level overloads are resolved before
+//! SIR; print SIR contains tag/value pairs, not source argument lists.
+use crate::stdlib::StdFn;
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum Arity { Exact(usize), OneOf(usize,usize), Variadic, TaggedPairs }
+impl Arity {
+    pub fn accepts(self,n:usize)->bool {
+        match self { Self::Exact(k)=>n==k,Self::OneOf(a,b)=>n==a||n==b,Self::Variadic=>true,Self::TaggedPairs=>n%2==0 }
+    }
+}
+impl StdFn {
+    pub fn sir_arity(self)->Arity {
+        use StdFn::*;
+        match self {
+            SretBorrow | SharedBorrow | SharedRead {..} => Arity::Exact(1),
+            SretStore {..} => Arity::Exact(2),
+            EmptyBuf | HostEnvCount | HostArgCount | ClockNs | Rdtsc | Fence | SpinLoopHint | GetPid => Arity::Exact(0),
+            HostRenameNew | HostClockRead | HostFstat | HostTruncate | HostLstat | HostMkdir | HostRemove | HostRename | HostReadDir | HostChmod | HostOpen | HostWriteByte | Min | Max | Pow | Gcd | Lcm | DivCeil | Binom | WrappingAdd | WrappingMul | SaturatingAdd | SaturatingSub | Rotl | Rotr | BitGet | BitSet | BitClear | BitToggle | PackU32 | DotProduct | ArrayContains | ArrayCount | BinarySearch | StrEq | StrStartsWith | StrEndsWith | StrContains | StrFind | StrByteAt | StrCountByte | SiphashRound | ConstantTimeEq | XorCipher64 | PrintJsonKvInt | PrintJsonKvStr | WriteFile | AssertEq | AssertNe | SwissMatchMask | EytzingerSearch | SliceFromBuf | SliceGet { .. } | Fmin | Fmax | Copysign | AtomicLoad | StrEqIgnoreCase | FatPtrMake | MulHi64 | UMulHi64 | IrqEnable | IrqDisable => Arity::Exact(2),
+            TryResizeBuf | HostSeek | Clamp | DivOr | ModOr | ModPow | Lerp | GetOr | ChaChaQuarter | RandRange | Fma | SliceSet { .. } | AtomicStore | AtomicFetchAdd | StrSlice | SliceSubslice { .. } | DmaRead | DmaWrite => Arity::Exact(3),
+            HostRead | HostWrite | AtomicCas | MmioRead | MmioWrite | BufFill => Arity::Exact(4),
+            BufRead | BufWrite => Arity::Exact(3),
+            SliceFromArray => Arity::Exact(2),
+            StrParseInt => Arity::OneOf(1,2),
+            Wyhash64 => Arity::OneOf(1,2),
+            HostRun | BufCopy => Arity::Exact(5),
+            Print | Println | Eprintln => Arity::TaggedPairs,
+            HostCreateNew | BytesAsStr | HostEnvAt | HostOpenDir | HostArgAt | HostReadByte | HostClose | PrintInt | PrintHex | PrintBool | Abs | Isqrt | Fib | Factorial | IsPrime | SinFixed | CosFixed | Popcnt | Clz | Ctz | Bswap | ReverseBits | Parity | IsPowerOfTwo | NextPow2 | UnpackLo | UnpackHi | Len | ArraySum | ArrayMin | ArrayMax | ArraySort | ArrayReverse | AllocBuf | BufLen | FreeBuf | StrLen | StrIsAscii | Fnv1a64 | Splitmix64 | Crc32Int | Crc32c | RandNext | HexNibble | Base64EncodedLen | BlackBox | Exit | Assert | Fsqrt | RsqrtFast | FloatToBits | BitsToFloat | IntToFloat | FloatToInt | Utf8IsValid | StrParseFloat | SliceLen | SliceSum { .. } | Fabs | Ffloor | Fceil | Ftrunc | Fround | FileExists | FileSize | StrTrim | StrHash64 | FatPtrRawPtr | FatPtrRawLen | DeviceClaim | DeviceRelease | DmaAlloc | DmaSubmit | DmaComplete | DmaFree | IrqClaim | IrqRelease | IrqAck | IrqPending => Arity::Exact(1),
+            // Phase-2 deterministic cooperative scheduler (`std.sched`)
+            SchedSpawn => Arity::Exact(2),
+            SchedPoll | SchedValue | SchedFree | SchedCancel => Arity::Exact(1),
+            SchedYield | SchedRun | ChanCreate => Arity::Exact(0),
+            SchedSelect2 | ChanSend => Arity::Exact(2),
+            SchedSelect3 => Arity::Exact(3),
+            ChanReceive | ChanClose | ChanFree | IoFuture | IrqFuture | SchedIoPoll => Arity::Exact(1),
+            // Phase-6 deterministic multi-core parallel primitives
+            SchedMmap | SchedLoad => Arity::Exact(1),
+            SchedFork | SchedWait | SchedWorkers => Arity::Exact(0),
+            SchedStore => Arity::Exact(2),
+        }
+    }
+    /// Physical ownership transfer. Other operands are borrowed for the call.
+    /// Polymorphic BlackBox is handled from its instantiated operand type.
+    pub fn consumes_argument(self,index:usize)->bool {
+            index==0 && matches!(self,Self::TryResizeBuf|Self::FreeBuf|Self::DeviceRelease|Self::DmaSubmit|Self::DmaComplete|Self::DmaFree|Self::IrqRelease|Self::SchedFree|Self::SchedCancel|Self::ChanClose|Self::ChanFree|Self::IrqFuture)
+    }
+    pub fn source_arity(self)->Arity {
+        match self {
+            Self::Print|Self::Println|Self::Eprintln=>Arity::Variadic,
+            Self::BufFill=>Arity::OneOf(2,4),
+            Self::BufCopy=>Arity::OneOf(2,5),
+            Self::MmioRead=>Arity::Exact(2),
+            Self::MmioWrite=>Arity::Exact(3),
+            _=>self.sir_arity(),
+        }
+    }
+    /// Only nodes actually lowered in emit_std_call are accepted at runtime.
+    /// Other functions may still fold at comptime or lower to dedicated nodes.
+    pub fn x86_runtime_supported(self)->bool {
+        use StdFn::*;
+        match self {
+            EmptyBuf | TryResizeBuf | HostCreateNew | HostRenameNew | HostClockRead | HostSeek | HostTruncate | HostFstat | HostLstat | HostEnvCount | HostEnvAt | HostArgCount | HostArgAt | HostOpen | HostReadByte | HostWriteByte | HostClose | HostRead | HostWrite | HostRun | HostChmod | HostMkdir | HostRemove | HostRename | HostOpenDir | HostReadDir | SretBorrow | SretStore {..} | SharedBorrow | SharedRead {..} | Isqrt | Print | Println | Eprintln | PrintInt | PrintHex | PrintBool | StrParseInt | BufWrite | BufRead | SliceFromArray | Wyhash64 | Pow | Gcd | DivOr | ModOr | WrappingAdd | WrappingMul | SaturatingAdd | SaturatingSub | BitGet | BitSet | BitClear | BitToggle | Parity | IsPowerOfTwo | PackU32 | UnpackLo | UnpackHi | ArraySum | DotProduct | AllocBuf | BufLen | FreeBuf | StrLen | StrEq | StrStartsWith | StrEndsWith | StrContains | StrFind | StrByteAt | Splitmix64 | Crc32c | ConstantTimeEq | XorCipher64 | RandNext | PrintJsonKvInt | ClockNs | Rdtsc | BlackBox | Exit | WriteFile | Fence | Assert | AssertEq | AssertNe | Fsqrt | RsqrtFast | FloatToBits | BitsToFloat | IntToFloat | FloatToInt | SwissMatchMask | EytzingerSearch | SliceFromBuf | SliceLen | SliceGet { .. } | SliceSet { .. } | SliceSum { .. } | Fabs | Ffloor | Fceil | Ftrunc | Fround | Fmin | Fmax | Copysign | SpinLoopHint | AtomicLoad | AtomicStore | AtomicFetchAdd | AtomicCas | GetPid | FileExists | FileSize | BufCopy | BufFill | BytesAsStr | StrSlice | StrTrim | StrEqIgnoreCase | StrHash64 | FatPtrRawPtr | FatPtrRawLen | FatPtrMake | SliceSubslice { .. } | MulHi64 | UMulHi64 | DeviceClaim | DeviceRelease | MmioRead | MmioWrite | DmaAlloc | DmaRead | DmaWrite | DmaSubmit | DmaComplete | DmaFree | IrqClaim | IrqRelease | IrqEnable | IrqDisable | IrqAck | IrqPending => true,
+            SchedSpawn | SchedPoll | SchedValue | SchedYield | SchedSelect2 | SchedSelect3 | SchedRun | SchedFree | SchedCancel => true,
+            ChanCreate | ChanSend | ChanReceive | ChanClose | ChanFree => true,
+            IoFuture | IrqFuture | SchedIoPoll => true,
+            SchedMmap | SchedFork | SchedWait | SchedLoad | SchedStore | SchedWorkers => true,
+            Utf8IsValid | Abs | Min | Max | Clamp | Lcm | DivCeil | ModPow | Fib | Factorial | Binom | IsPrime | SinFixed | CosFixed | Lerp | Popcnt | Clz | Ctz | Bswap | Rotl | Rotr | ReverseBits | NextPow2 | Len | GetOr | ArrayMin | ArrayMax | ArrayContains | ArrayCount | ArraySort | BinarySearch | ArrayReverse | StrCountByte | StrIsAscii | Fnv1a64 | SiphashRound | Crc32Int | ChaChaQuarter | RandRange | HexNibble | Base64EncodedLen | PrintJsonKvStr | Fma | StrParseFloat => false,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) const ALL: &[StdFn] = &[
+    StdFn::EmptyBuf,
+    StdFn::TryResizeBuf,
+    StdFn::HostCreateNew,
+    StdFn::HostRenameNew,
+    StdFn::HostClockRead,
+    StdFn::HostEnvCount,
+    StdFn::HostEnvAt,
+    StdFn::HostArgCount,
+    StdFn::HostArgAt,
+    StdFn::HostOpen,
+    StdFn::HostReadByte,
+    StdFn::HostWriteByte,
+    StdFn::HostClose,
+    StdFn::HostRun,
+    StdFn::HostChmod,
+    StdFn::HostMkdir,
+    StdFn::HostRemove,
+    StdFn::HostRename,
+    StdFn::HostOpenDir,
+    StdFn::HostReadDir,
+    StdFn::HostLstat,
+    StdFn::HostSeek,
+    StdFn::HostTruncate,
+    StdFn::HostFstat,
+    StdFn::HostRead,
+    StdFn::HostWrite,
+    StdFn::SretBorrow,
+    StdFn::SretStore {field:0},
+    StdFn::SharedBorrow,
+    StdFn::SharedRead {kind:crate::stdlib::RefKind::Int},
+    StdFn::SharedRead {kind:crate::stdlib::RefKind::Bool},
+    StdFn::SharedRead {kind:crate::stdlib::RefKind::Float},
+    StdFn::Print,
+    StdFn::Println,
+    StdFn::Eprintln,
+    StdFn::PrintInt,
+    StdFn::PrintHex,
+    StdFn::PrintBool,
+    StdFn::Abs,
+    StdFn::Min,
+    StdFn::Max,
+    StdFn::Clamp,
+    StdFn::Pow,
+    StdFn::Isqrt,
+    StdFn::Gcd,
+    StdFn::Lcm,
+    StdFn::DivOr,
+    StdFn::ModOr,
+    StdFn::DivCeil,
+    StdFn::ModPow,
+    StdFn::Fib,
+    StdFn::Factorial,
+    StdFn::Binom,
+    StdFn::IsPrime,
+    StdFn::SinFixed,
+    StdFn::CosFixed,
+    StdFn::Lerp,
+    StdFn::WrappingAdd,
+    StdFn::WrappingMul,
+    StdFn::SaturatingAdd,
+    StdFn::SaturatingSub,
+    StdFn::Popcnt,
+    StdFn::Clz,
+    StdFn::Ctz,
+    StdFn::Bswap,
+    StdFn::Rotl,
+    StdFn::Rotr,
+    StdFn::BitGet,
+    StdFn::BitSet,
+    StdFn::BitClear,
+    StdFn::BitToggle,
+    StdFn::ReverseBits,
+    StdFn::Parity,
+    StdFn::IsPowerOfTwo,
+    StdFn::NextPow2,
+    StdFn::PackU32,
+    StdFn::UnpackLo,
+    StdFn::UnpackHi,
+    StdFn::Len,
+    StdFn::GetOr,
+    StdFn::ArraySum,
+    StdFn::ArrayMin,
+    StdFn::ArrayMax,
+    StdFn::DotProduct,
+    StdFn::ArrayContains,
+    StdFn::ArrayCount,
+    StdFn::ArraySort,
+    StdFn::BinarySearch,
+    StdFn::ArrayReverse,
+    StdFn::AllocBuf,
+    StdFn::BufWrite,
+    StdFn::BufRead,
+    StdFn::BufLen,
+    StdFn::FreeBuf,
+    StdFn::StrLen,
+    StdFn::StrEq,
+    StdFn::StrStartsWith,
+    StdFn::StrEndsWith,
+    StdFn::StrContains,
+    StdFn::StrFind,
+    StdFn::StrByteAt,
+    StdFn::StrParseInt,
+    StdFn::StrCountByte,
+    StdFn::StrIsAscii,
+    StdFn::Fnv1a64,
+    StdFn::Wyhash64,
+    StdFn::Splitmix64,
+    StdFn::SiphashRound,
+    StdFn::Crc32Int,
+    StdFn::Crc32c,
+    StdFn::ChaChaQuarter,
+    StdFn::ConstantTimeEq,
+    StdFn::XorCipher64,
+    StdFn::RandNext,
+    StdFn::RandRange,
+    StdFn::HexNibble,
+    StdFn::Base64EncodedLen,
+    StdFn::PrintJsonKvInt,
+    StdFn::PrintJsonKvStr,
+    StdFn::ClockNs,
+    StdFn::Rdtsc,
+    StdFn::BlackBox,
+    StdFn::Exit,
+    StdFn::WriteFile,
+    StdFn::Fence,
+    StdFn::Assert,
+    StdFn::AssertEq,
+    StdFn::AssertNe,
+    StdFn::Fma,
+    StdFn::Fsqrt,
+    StdFn::RsqrtFast,
+    StdFn::FloatToBits,
+    StdFn::BitsToFloat,
+    StdFn::IntToFloat,
+    StdFn::FloatToInt,
+    StdFn::SwissMatchMask,
+    StdFn::EytzingerSearch,
+    StdFn::Utf8IsValid,
+    StdFn::StrParseFloat,
+    StdFn::SliceFromArray,
+    StdFn::SliceFromBuf,
+    StdFn::SliceLen,
+    StdFn::SliceGet { elem_size:8,signed:true,bits:64,is_f32:false },
+    StdFn::SliceSet { elem_size:8,is_f32:false },
+    StdFn::SliceSum { elem_size:8,signed:true,bits:64 },
+    StdFn::Fabs,
+    StdFn::Ffloor,
+    StdFn::Fceil,
+    StdFn::Ftrunc,
+    StdFn::Fround,
+    StdFn::Fmin,
+    StdFn::Fmax,
+    StdFn::Copysign,
+    StdFn::SpinLoopHint,
+    StdFn::AtomicLoad,
+    StdFn::AtomicStore,
+    StdFn::AtomicFetchAdd,
+    StdFn::AtomicCas,
+    StdFn::GetPid,
+    StdFn::FileExists,
+    StdFn::FileSize,
+    StdFn::BufCopy,
+    StdFn::BufFill,
+    StdFn::BytesAsStr,
+    StdFn::StrSlice,
+    StdFn::StrTrim,
+    StdFn::StrEqIgnoreCase,
+    StdFn::StrHash64,
+    StdFn::FatPtrRawPtr,
+    StdFn::FatPtrRawLen,
+    StdFn::FatPtrMake,
+    StdFn::SliceSubslice { elem_size:8 },
+    StdFn::MulHi64,
+    StdFn::UMulHi64,
+    StdFn::DeviceClaim,
+    StdFn::DeviceRelease,
+    StdFn::MmioRead,
+    StdFn::MmioWrite,
+    StdFn::DmaAlloc,
+    StdFn::DmaRead,
+    StdFn::DmaWrite,
+    StdFn::DmaSubmit,
+    StdFn::DmaComplete,
+    StdFn::DmaFree,
+    StdFn::SchedSpawn,
+    StdFn::SchedPoll,
+    StdFn::SchedValue,
+    StdFn::SchedYield,
+    StdFn::SchedSelect2,
+    StdFn::SchedSelect3,
+    StdFn::SchedRun,
+    StdFn::SchedFree,
+    StdFn::SchedCancel,
+    StdFn::ChanCreate,
+    StdFn::ChanSend,
+    StdFn::ChanReceive,
+    StdFn::ChanClose,
+    StdFn::ChanFree,
+    StdFn::IoFuture,
+    StdFn::IrqFuture,
+    StdFn::SchedIoPoll,
+    StdFn::SchedMmap,
+    StdFn::SchedFork,
+    StdFn::SchedWait,
+    StdFn::SchedLoad,
+    StdFn::SchedStore,
+    StdFn::SchedWorkers,
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn all_intrinsics_reject_invalid_sir_arity_before_codegen() {
+        use crate::ast::*;
+        let base=crate::compile_to_sir_with_tier("fn main() -> int { return 0 }",OptTier::O0).unwrap();
+        for &func in ALL {
+            for n in 0..8 {
+                if func.sir_arity().accepts(n) { continue; }
+                let mut p=base.clone();
+                p.funcs[0].body.insert(0,SirStmt::Expr(SirExpr::StdCall { func,args:vec![SirExpr::Int(0);n] }));
+                let err=crate::sir_verify::verify_program(&p).unwrap_err();
+                assert_eq!(err.code,"E0901","{func:?}/{n}");
+                assert!(err.title.contains("intrinsic arity"),"{func:?}/{n}: {}",err.title);
+                assert!(crate::codegen_x86_64::CodegenX86_64::emit_binary(&p,TargetOs::LinuxX86_64).is_err());
+            }
+        }
+    }
+    #[test]
+    fn every_unimplemented_runtime_variant_fails_the_x86_gate() {
+        use crate::ast::*;
+        let base=crate::compile_to_sir_with_tier("fn main() -> int { return 0 }",OptTier::O0).unwrap();
+        for &func in ALL {
+            if func.x86_runtime_supported() { continue; }
+            let n=(0..8).find(|&n|func.sir_arity().accepts(n)).unwrap();
+            let mut p=base.clone();
+            p.funcs[0].body.insert(0,SirStmt::Expr(SirExpr::StdCall { func,args:vec![SirExpr::Int(0);n] }));
+            // Deliberately bogus scalar placeholders may now fail the type
+            // gate before capability checking. Target validation itself still
+            // has to reject every unsupported intrinsic with E0902.
+            let structural=crate::sir_verify::verify_program(&p);
+            if let Err(e)=&structural {assert_eq!(e.code,"E0901");}
+            for target in [TargetOs::LinuxX86_64,TargetOs::WindowsX86_64] {
+                assert_eq!(crate::sir_verify::verify_target(&p,target).unwrap_err().code,"E0902","{func:?}");
+                assert_eq!(crate::codegen_x86_64::CodegenX86_64::emit_binary(&p,target).unwrap_err().code,if structural.is_ok(){"E0902"}else{"E0901"},"{func:?}");
+            }
+        }
+    }
+    #[test]
+    fn every_intrinsic_has_a_complete_operand_and_result_schema() {
+        assert_eq!(ALL.len(),207);
+        for &func in ALL {
+            if matches!(func,StdFn::Print|StdFn::Println|StdFn::Eprintln){continue;}
+            let signature=func.signature();
+            assert!(func.sir_arity().accepts(signature.arguments.len()),"{func:?}");
+            if let ResultKind::Argument(i)=signature.result {assert!(i<signature.arguments.len(),"{func:?}");}
+        }
+    }
+    #[test]
+    fn source_overloads_and_lowered_forms_are_distinct() {
+        assert!(StdFn::BufFill.source_arity().accepts(2));
+        assert!(!StdFn::BufFill.sir_arity().accepts(2));
+        assert!(StdFn::Print.source_arity().accepts(3));
+        assert!(!StdFn::Print.sir_arity().accepts(3));
+        assert!(StdFn::MmioRead.source_arity().accepts(2));
+        assert!(!StdFn::MmioRead.sir_arity().accepts(2));
+    }
+}
+
+/// Lowered physical operand/result contracts, not a complete borrow/effects model.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum ArgKind { Sret, Ref, Int,Bool,Float,Str,Array,Owned,Slice,ByteSlice {mutable:bool},Device,Irq,Dma,Flight,Any,ArrayOrSlice,Word,FatPtr,Hashable,Sized }
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum ResultKind { Sret, Ref, Int,Bool,Float,Str,Void,Owned,Slice,Device,Irq,Dma,Flight,Fat,Argument(usize),Future,Chan }
+pub struct Signature { pub arguments:&'static [ArgKind], pub result:ResultKind }
+impl StdFn {
+    pub fn signature(self)->Signature {
+        use StdFn::*;
+        match self {
+            EmptyBuf=>Signature {arguments:&[],result:ResultKind::Owned},
+            TryResizeBuf=>Signature {arguments:&[ArgKind::Owned,ArgKind::Int,ArgKind::Slice],result:ResultKind::Owned},
+            HostLstat=>Signature {arguments:&[ArgKind::Str,ArgKind::ByteSlice {mutable:true}],result:ResultKind::Int},
+            HostSeek=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostTruncate=>Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostClockRead|HostFstat|HostReadDir=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:true}],result:ResultKind::Int},
+            HostCreateNew|HostOpenDir=>Signature {arguments:&[ArgKind::Str],result:ResultKind::Int},
+            HostRenameNew|HostRename=>Signature {arguments:&[ArgKind::Str,ArgKind::Str],result:ResultKind::Int},
+            HostRun=>Signature {arguments:&[ArgKind::Str,ArgKind::ByteSlice {mutable:false},ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostRead|HostWrite=>Signature {arguments:if self==HostRead {&[ArgKind::Int,ArgKind::ByteSlice {mutable:true},ArgKind::Int,ArgKind::Int]}else{&[ArgKind::Int,ArgKind::ByteSlice {mutable:false},ArgKind::Int,ArgKind::Int]},result:ResultKind::Int},
+            HostEnvCount|HostArgCount=>Signature {arguments:&[],result:ResultKind::Int},
+            HostEnvAt|HostArgAt=>Signature {arguments:&[ArgKind::Int],result:ResultKind::Str},
+            HostOpen|HostChmod|HostMkdir|HostRemove=>Signature {arguments:&[ArgKind::Str,ArgKind::Int],result:ResultKind::Int},
+            HostReadByte|HostClose=>Signature {arguments:&[ArgKind::Int],result:ResultKind::Int},
+            HostWriteByte=>Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            SretBorrow=>Signature {arguments:&[ArgKind::Any],result:ResultKind::Sret},
+            SretStore {..}=>Signature {arguments:&[ArgKind::Sret,ArgKind::Any],result:ResultKind::Void},
+            SharedBorrow=>Signature {arguments:&[ArgKind::Any],result:ResultKind::Ref},
+            SharedRead {kind}=>Signature {arguments:&[ArgKind::Ref],result:match kind {crate::stdlib::RefKind::Int=>ResultKind::Int,crate::stdlib::RefKind::Bool=>ResultKind::Bool,crate::stdlib::RefKind::Float=>ResultKind::Float}},
+            SliceGet {is_f32:true,..}=>Signature {arguments:&[ArgKind::Slice,ArgKind::Int],result:ResultKind::Float},
+            Print | Println | Eprintln | Fence | SpinLoopHint => Signature {arguments:&[],result:ResultKind::Void},
+            PrintInt | PrintHex | Exit => Signature {arguments:&[ArgKind::Int],result:ResultKind::Void},
+            PrintBool | Assert => Signature {arguments:&[ArgKind::Bool],result:ResultKind::Void},
+            Abs | Isqrt | Fib | Factorial | SinFixed | CosFixed | Popcnt | Clz | Ctz | Bswap | ReverseBits | Parity | NextPow2 | UnpackLo | UnpackHi | Splitmix64 | Crc32Int | RandNext | HexNibble | Base64EncodedLen => Signature {arguments:&[ArgKind::Int],result:ResultKind::Int},
+            Min | Max | Pow | Gcd | Lcm | DivCeil | Binom | WrappingAdd | WrappingMul | SaturatingAdd | SaturatingSub | Rotl | Rotr | BitGet | BitSet | BitClear | BitToggle | PackU32 | Wyhash64 | SiphashRound | XorCipher64 | SwissMatchMask | MulHi64 | UMulHi64 => Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            Clamp | DivOr | ModOr | ModPow | Lerp | ChaChaQuarter | RandRange => Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            IsPrime | IsPowerOfTwo => Signature {arguments:&[ArgKind::Int],result:ResultKind::Bool},
+            Len => Signature {arguments:&[ArgKind::Sized],result:ResultKind::Int},
+            GetOr => Signature {arguments:&[ArgKind::Array,ArgKind::Int,ArgKind::Any],result:ResultKind::Argument(2)},
+            ArraySum | ArrayMin | ArrayMax => Signature {arguments:&[ArgKind::ArrayOrSlice],result:ResultKind::Int},
+            DotProduct => Signature {arguments:&[ArgKind::Array,ArgKind::Array],result:ResultKind::Int},
+            ArrayContains => Signature {arguments:&[ArgKind::Array,ArgKind::Any],result:ResultKind::Bool},
+            ArrayCount | BinarySearch => Signature {arguments:&[ArgKind::Array,ArgKind::Any],result:ResultKind::Int},
+            ArraySort | ArrayReverse => Signature {arguments:&[ArgKind::Array],result:ResultKind::Void},
+            AllocBuf => Signature {arguments:&[ArgKind::Int],result:ResultKind::Owned},
+            BufWrite | AtomicStore => Signature {arguments:&[ArgKind::Owned,ArgKind::Int,ArgKind::Int],result:ResultKind::Void},
+            BufRead | AtomicFetchAdd => Signature {arguments:&[ArgKind::Owned,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            BufLen => Signature {arguments:&[ArgKind::Owned],result:ResultKind::Int},
+            FreeBuf => Signature {arguments:&[ArgKind::Owned],result:ResultKind::Void},
+            StrLen | Crc32c | FileSize | StrHash64 => Signature {arguments:&[ArgKind::Str],result:ResultKind::Int},
+            StrEq | StrStartsWith | StrEndsWith | StrContains | StrEqIgnoreCase => Signature {arguments:&[ArgKind::Str,ArgKind::Str],result:ResultKind::Bool},
+            StrFind => Signature {arguments:&[ArgKind::Str,ArgKind::Str],result:ResultKind::Int},
+            StrByteAt | StrParseInt | StrCountByte => Signature {arguments:&[ArgKind::Str,ArgKind::Int],result:ResultKind::Int},
+            StrIsAscii | Utf8IsValid | FileExists => Signature {arguments:&[ArgKind::Str],result:ResultKind::Bool},
+            Fnv1a64 => Signature {arguments:&[ArgKind::Hashable],result:ResultKind::Int},
+            ConstantTimeEq => Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Bool},
+            PrintJsonKvInt => Signature {arguments:&[ArgKind::Str,ArgKind::Int],result:ResultKind::Void},
+            PrintJsonKvStr | WriteFile => Signature {arguments:&[ArgKind::Str,ArgKind::Str],result:ResultKind::Void},
+            ClockNs | Rdtsc | GetPid => Signature {arguments:&[],result:ResultKind::Int},
+            BlackBox => Signature {arguments:&[ArgKind::Any],result:ResultKind::Argument(0)},
+            AssertEq | AssertNe => Signature {arguments:&[ArgKind::Any,ArgKind::Any],result:ResultKind::Void},
+            Fma => Signature {arguments:&[ArgKind::Float,ArgKind::Float,ArgKind::Float],result:ResultKind::Float},
+            Fsqrt | RsqrtFast | Fabs | Ffloor | Fceil | Ftrunc | Fround => Signature {arguments:&[ArgKind::Float],result:ResultKind::Float},
+            FloatToBits | FloatToInt => Signature {arguments:&[ArgKind::Float],result:ResultKind::Int},
+            BitsToFloat | IntToFloat => Signature {arguments:&[ArgKind::Int],result:ResultKind::Float},
+            EytzingerSearch => Signature {arguments:&[ArgKind::ArrayOrSlice,ArgKind::Int],result:ResultKind::Int},
+            StrParseFloat => Signature {arguments:&[ArgKind::Str],result:ResultKind::Float},
+            SliceFromArray => Signature {arguments:&[ArgKind::Array,ArgKind::Int],result:ResultKind::Slice},
+            SliceFromBuf => Signature {arguments:&[ArgKind::Owned,ArgKind::Int],result:ResultKind::Slice},
+            SliceLen | SliceSum { .. } => Signature {arguments:&[ArgKind::Slice],result:ResultKind::Int},
+            SliceGet { .. } => Signature {arguments:&[ArgKind::Slice,ArgKind::Int],result:ResultKind::Int},
+            SliceSet { .. } => Signature {arguments:&[ArgKind::Slice,ArgKind::Int,ArgKind::Word],result:ResultKind::Void},
+            Fmin | Fmax | Copysign => Signature {arguments:&[ArgKind::Float,ArgKind::Float],result:ResultKind::Float},
+            AtomicLoad => Signature {arguments:&[ArgKind::Owned,ArgKind::Int],result:ResultKind::Int},
+            AtomicCas => Signature {arguments:&[ArgKind::Owned,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            BufCopy => Signature {arguments:&[ArgKind::Owned,ArgKind::Int,ArgKind::Owned,ArgKind::Int,ArgKind::Int],result:ResultKind::Void},
+            BufFill => Signature {arguments:&[ArgKind::Owned,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Void},
+            BytesAsStr => Signature {arguments:&[ArgKind::ByteSlice {mutable:false}],result:ResultKind::Str},
+            StrSlice => Signature {arguments:&[ArgKind::Str,ArgKind::Int,ArgKind::Int],result:ResultKind::Str},
+            StrTrim => Signature {arguments:&[ArgKind::Str],result:ResultKind::Str},
+            FatPtrRawPtr | FatPtrRawLen => Signature {arguments:&[ArgKind::FatPtr],result:ResultKind::Int},
+            FatPtrMake => Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Fat},
+            SliceSubslice { .. } => Signature {arguments:&[ArgKind::Slice,ArgKind::Int,ArgKind::Int],result:ResultKind::Slice},
+            DeviceClaim => Signature {arguments:&[ArgKind::Int],result:ResultKind::Device},
+            DeviceRelease => Signature {arguments:&[ArgKind::Device],result:ResultKind::Void},
+            MmioRead => Signature {arguments:&[ArgKind::Device,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            MmioWrite => Signature {arguments:&[ArgKind::Device,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Void},
+            DmaAlloc => Signature {arguments:&[ArgKind::Int],result:ResultKind::Dma},
+            DmaRead => Signature {arguments:&[ArgKind::Dma,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            DmaWrite => Signature {arguments:&[ArgKind::Dma,ArgKind::Int,ArgKind::Int],result:ResultKind::Void},
+            DmaSubmit => Signature {arguments:&[ArgKind::Dma],result:ResultKind::Flight},
+            DmaComplete => Signature {arguments:&[ArgKind::Flight],result:ResultKind::Dma},
+            DmaFree => Signature {arguments:&[ArgKind::Dma],result:ResultKind::Void},
+            IrqClaim => Signature {arguments:&[ArgKind::Int],result:ResultKind::Irq},
+            IrqRelease => Signature {arguments:&[ArgKind::Irq],result:ResultKind::Void},
+            IrqEnable => Signature {arguments:&[ArgKind::Irq,ArgKind::Int],result:ResultKind::Void},
+            IrqDisable => Signature {arguments:&[ArgKind::Irq,ArgKind::Int],result:ResultKind::Void},
+            IrqAck => Signature {arguments:&[ArgKind::Irq],result:ResultKind::Void},
+            IrqPending => Signature {arguments:&[ArgKind::Irq],result:ResultKind::Int},
+            // Phase-2 deterministic cooperative scheduler (`std.sched`)
+            SchedSpawn => Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Future},
+            SchedPoll | SchedValue => Signature {arguments:&[ArgKind::Ref],result:ResultKind::Int},
+            SchedYield | SchedRun => Signature {arguments:&[],result:ResultKind::Int},
+            SchedSelect2 => Signature {arguments:&[ArgKind::Ref,ArgKind::Ref],result:ResultKind::Int},
+            SchedSelect3 => Signature {arguments:&[ArgKind::Ref,ArgKind::Ref,ArgKind::Ref],result:ResultKind::Int},
+            SchedFree => Signature {arguments:&[ArgKind::Any],result:ResultKind::Void},
+            SchedCancel => Signature {arguments:&[ArgKind::Any],result:ResultKind::Future},
+            ChanCreate => Signature {arguments:&[],result:ResultKind::Chan},
+            ChanSend => Signature {arguments:&[ArgKind::Ref,ArgKind::Int],result:ResultKind::Int},
+            ChanReceive => Signature {arguments:&[ArgKind::Ref],result:ResultKind::Int},
+            ChanClose => Signature {arguments:&[ArgKind::Any],result:ResultKind::Chan},
+            ChanFree => Signature {arguments:&[ArgKind::Any],result:ResultKind::Void},
+            IoFuture => Signature {arguments:&[ArgKind::Int],result:ResultKind::Future},
+            IrqFuture => Signature {arguments:&[ArgKind::Irq],result:ResultKind::Future},
+            SchedIoPoll => Signature {arguments:&[ArgKind::Int],result:ResultKind::Int},
+            // Phase-6 deterministic multi-core parallel primitives
+            SchedMmap => Signature {arguments:&[ArgKind::Int],result:ResultKind::Int},
+            SchedFork | SchedWait | SchedWorkers => Signature {arguments:&[],result:ResultKind::Int},
+            SchedLoad => Signature {arguments:&[ArgKind::Int],result:ResultKind::Int},
+            SchedStore => Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Void},
+        }
+    }
+}
+impl ArgKind {
+    pub fn accepts_type(self,t:&crate::ast::Type)->bool {
+        use crate::ast::Type;
+        match self {
+            Self::Int=>t.is_int()||matches!(t,Type::Enum(_)),Self::Bool=>matches!(t,Type::Bool),Self::Float=>t.is_float(),
+            Self::Str=>matches!(t,Type::Str),Self::Array=>matches!(t,Type::Array(..)),
+            Self::ByteSlice {mutable:write}=>matches!(t,Type::Slice {elem,mutable} if matches!(elem.as_ref(),Type::BitInt {signed:false,bits:8}) && (!write||*mutable)),
+            Self::Owned=>matches!(t,Type::OwnedBuf),Self::Slice=>matches!(t,Type::Slice {..}),
+            Self::Device=>matches!(t,Type::DeviceCap(_)),Self::Irq=>matches!(t,Type::IrqCap(_)),Self::Dma=>matches!(t,Type::DmaBuf),Self::Flight=>matches!(t,Type::DmaInFlight),
+            Self::Any=>true,Self::ArrayOrSlice=>matches!(t,Type::Array(..)|Type::Slice {..}),
+            Self::Word=>t.is_int()||t.is_float()||matches!(t,Type::Bool|Type::Enum(_)),
+            Self::FatPtr=>matches!(t,Type::Str|Type::Slice {..}|Type::Ref(_)),Self::Hashable=>t.is_int()||matches!(t,Type::Str),
+            Self::Sret=>matches!(t,Type::Sret(_)),Self::Ref=>matches!(t,Type::Ref(_)),
+            Self::Sized=>matches!(t,Type::Str|Type::Slice {..}|Type::Array(..)|Type::OwnedBuf),
+        }
+    }
+}
