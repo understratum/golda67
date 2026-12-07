@@ -5509,6 +5509,95 @@ fn test_io_poll_cross_compiles_to_windows_with_waitformultipleobjects() {
 }
 
 #[test]
+fn test_async_cross_compiles_to_baremetal() {
+    // Async portability step 3: a computation-only async pipeline (`async fn` /
+    // `.await`) must cross-compile to a valid bare-metal x86-64 ELF64. The
+    // cooperative scheduler helpers are pure memory (no syscalls), so they
+    // run natively on bare metal.
+    let src = r#"
+        async fn add(a: int, b: int) -> int {
+            return a + b
+        }
+        async fn pipeline(n: int) -> int {
+            let x = add(n, 1).await
+            let y = add(x, 2).await
+            let z = add(y, 3).await
+            return z
+        }
+        fn main() -> int {
+            let r = pipeline(10).await
+            return r
+        }
+        "#;
+    let artifact = compile_source_with_cpu(src, TargetOs::BareMetalX86_64, CpuFeatures::native())
+        .expect("async pipeline must cross-compile to bare metal");
+    assert_eq!(&artifact.bytes[0..4], b"\x7fELF", "async pipeline must produce an ELF64 image");
+    assert!(
+        !artifact.bytes.windows(2).any(|w| w == b"\x0f\x05"),
+        "bare-metal async pipeline must be syscall-free (pure-memory scheduler)"
+    );
+}
+
+#[test]
+fn test_sched_and_channels_cross_compile_to_baremetal() {
+    // `std.sched` (spawn/poll/value/select) and `std.chan` are platform-
+    // independent pure-memory helpers; they cross-compile to bare metal.
+    let src = r#"
+        fn main() -> int {
+            let a = std.sched.spawn(1, 11)
+            let b = std.sched.spawn(1, 22)
+            let s = std.sched.select2(&a, &b)
+            let v = std.sched.value(&a)
+            std.sched.free(a)
+            std.sched.free(b)
+            let c = std.chan.create()
+            std.chan.send(&c, 99)
+            let got = std.chan.receive(&c)
+            std.chan.close(c)
+            if s != 0 { return 1 }
+            if v != 11 { return 2 }
+            if got != 99 { return 3 }
+            return 0
+        }
+        "#;
+    let artifact = compile_source_with_cpu(src, TargetOs::BareMetalX86_64, CpuFeatures::native())
+        .expect("sched+channels must cross-compile to bare metal");
+    assert_eq!(&artifact.bytes[0..4], b"\x7fELF", "sched+channels must produce an ELF64 image");
+}
+
+#[test]
+fn test_io_poll_cross_compiles_to_baremetal_syscall_free() {
+    // Async I/O driver on bare metal: `__rt_sched_io_poll` must NOT emit the
+    // Linux `ppoll` syscall (there is no kernel). The bare-metal driver is a
+    // non-blocking, syscall-free MMIO poll + IRQ scan. Verify the emitted
+    // image contains the bare-metal io_poll helper signature and zero
+    // `syscall` (0f 05) instructions.
+    let src = r#"
+        fn main() -> int {
+            let fd = 0x1000_0000
+            let f = std.io.io_future(fd)
+            let n = std.sched.io_poll(100)
+            let ready = std.sched.poll(&f)
+            std.sched.free(f)
+            return ready + n
+        }
+        "#;
+    let artifact = compile_source_with_cpu(src, TargetOs::BareMetalX86_64, CpuFeatures::native())
+        .expect("async I/O must cross-compile to bare metal");
+    assert_eq!(&artifact.bytes[0..4], b"\x7fELF", "async I/O must produce an ELF64 image");
+    // Bare-metal io_poll driver starts with `mov r12, r10` (4d 89 d4) and
+    // contains no `syscall` instruction anywhere.
+    assert!(
+        artifact.bytes.windows(3).any(|w| w == b"\x4d\x89\xd4"),
+        "bare-metal io_poll driver must be emitted"
+    );
+    assert!(
+        !artifact.bytes.windows(2).any(|w| w == b"\x0f\x05"),
+        "bare-metal io_poll must not emit a syscall (no kernel on bare metal)"
+    );
+}
+
+#[test]
 fn test_value_folds_to_constant_after_run() {
     // Phase-5: `sched_value(&f)` on a provably-ready task folds to the stored
     // constant instead of calling `__rt_sched_value`.

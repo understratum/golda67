@@ -670,7 +670,19 @@ impl CodegenX86_64 {
                     self.relocs.push(Reloc { patch_pos: base + offset, next_rip: base + offset + 4, kind: RelocKind::BssOff(address) });
                 }
             } else {
-                self.emit(&crate::host_runtime_x86::helper(name));
+                // Linux uses the host_runtime_x86 helpers (raw `ppoll` syscall
+                // for `__rt_sched_io_poll`). Bare metal has no kernel, so its
+                // I/O driver must be syscall-free: route `__rt_sched_io_poll`
+                // to the bare-metal MMIO-poll implementation. All other helpers
+                // are platform-independent pure memory and share the Linux bytes.
+                let bytes = if self.target == TargetOs::BareMetalX86_64
+                    && name == "__rt_sched_io_poll"
+                {
+                    crate::async_scheduler_x86::baremetal_io_poll()
+                } else {
+                    crate::host_runtime_x86::helper(name)
+                };
+                self.emit(&bytes);
             }
         }
         if !self.cpu.fma && prog.funcs.iter().any(|f|Self::body_needs_fma(&f.body)){
