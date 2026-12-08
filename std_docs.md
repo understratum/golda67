@@ -312,9 +312,10 @@ reverse_slice, min_in_slice, max_in_slice`
 
 ### 4.6 Crypto, Hashing & Compression (3 модуля)
 
-**`std.hash`** — 8 функций, 2 константы (`XXH_PRIME64_1`, `MOD_ADLER`)
+**`std.hash`** — 14 функций, 2 константы (`XXH_PRIME64_1`, `MOD_ADLER`)
 `xxhash64_avalanche, murmur3_fmix64, murmur3_fmix32, adler32_str, djb2_str, sdbm_str,
-fibonacci_index, combine`
+fibonacci_index, combine, crc32_str, crc32c_str, fnv1a64_str, fnv1a32_str, maphash64_str,
+xor_fold64`
 
 **`std.crypto`** — 12 функций, 1 константа (`SHA256_IV0`)
 `rotr32, sha256_ch, sha256_maj, sha256_sigma0, sha256_sigma1, sha256_cap_sigma0,

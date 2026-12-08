@@ -6533,3 +6533,39 @@ fn test_std_color_expanded_module() {
                     4278190335\n16711935\n65535\n2139062271\n2130706687\n";
     assert_eq!(stdout, expected, "std.color expanded module output diverged");
 }
+
+#[test]
+fn test_std_hash_expanded_module() {
+    let src = r#"
+        fn main() -> int {
+            // ---- CRC-32 (IEEE 802.3) ----
+            println(std.hash.crc32_str("123456789"))
+            println(std.hash.crc32_str("hello"))
+            // ---- CRC-32C (Castagnoli) ----
+            println(std.hash.crc32c_str("123456789"))
+            println(std.hash.crc32c_str("hello"))
+            // ---- FNV-1a ----
+            println(std.hash.fnv1a64_str("hello"))
+            println(std.hash.fnv1a64_str(""))
+            println(std.hash.fnv1a32_str("hello"))
+            println(std.hash.fnv1a32_str(""))
+            // ---- maphash64 (accumulate + murmur3 finalizer) ----
+            println(std.hash.maphash64_str("hello"))
+            println(std.hash.maphash64_str(""))
+            // ---- xor_fold64 (64 -> 32 bit fold) ----
+            println(std.hash.xor_fold64(0x123456789ABCDEF0))
+            println(std.hash.xor_fold64(-1))
+            println(std.hash.xor_fold64(0))
+            return 0
+        }
+        "#;
+    let (code, stdout) = compile_and_run_linux(src, "std_hash_expanded");
+    assert_eq!(code, 0, "hash module program exited non-zero");
+    let expected = "3421780262\n907060870\n\
+                    3808858755\n2591144780\n\
+                    -6615550055289275125\n-3750763034362895579\n\
+                    1335831723\n2166136261\n\
+                    8955554101386185020\n0\n\
+                    2290649224\n0\n0\n";
+    assert_eq!(stdout, expected, "std.hash expanded module output diverged");
+}

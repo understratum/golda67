@@ -1998,11 +1998,13 @@ fn __std_sort_max_in_slice(s: &[int]) -> int {
     StdModuleSpec {
         name: "hash",
         category: "Crypto, Hashing & Compression",
-        summary: "XXHash64, Murmur3, Adler32, DJB2, SDBM, Fibonacci & hash-combining functions",
+        summary: "XXHash64, Murmur3, CRC-32/CRC-32C, FNV-1a, Adler32, DJB2, SDBM, maphash & combine",
         exported_types: &[],
         exported_fns: &[
             "xxhash64_avalanche", "murmur3_fmix64", "murmur3_fmix32", "adler32_str",
             "djb2_str", "sdbm_str", "fibonacci_index", "combine",
+            "crc32_str", "crc32c_str", "fnv1a64_str", "fnv1a32_str", "maphash64_str",
+            "xor_fold64",
         ],
         exported_consts: &["XXH_PRIME64_1", "MOD_ADLER"],
         golda_source: r#"
@@ -2063,6 +2065,71 @@ pure fn __std_hash_fibonacci_index(h: int, shift_bits: int) -> int {
 }
 pure fn __std_hash_combine(seed: int, val: int) -> int {
     return seed ^ wrapping_add(val, wrapping_add(-7046029254386353131, (seed << 6) + ((seed >> 2) & 4611686018427387903)))
+}
+pure fn __std_hash_crc32_str(s: str) -> int {
+    let mut crc = 4294967295
+    let n = str_len(s)
+    let mut i = 0
+    while i < n {
+        crc = crc ^ str_byte_at(s, i)
+        let mut bit = 0
+        while bit < 8 {
+            if (crc & 1) == 1 {
+                crc = (crc >> 1) ^ 3988292384
+            } else {
+                crc = crc >> 1
+            }
+            bit = bit + 1
+        }
+        i = i + 1
+    }
+    return crc ^ 4294967295
+}
+pure fn __std_hash_crc32c_str(s: str) -> int {
+    let mut crc = 4294967295
+    let n = str_len(s)
+    let mut i = 0
+    while i < n {
+        crc = crc ^ str_byte_at(s, i)
+        let mut bit = 0
+        while bit < 8 {
+            if (crc & 1) == 1 {
+                crc = (crc >> 1) ^ 2197175160
+            } else {
+                crc = crc >> 1
+            }
+            bit = bit + 1
+        }
+        i = i + 1
+    }
+    return crc ^ 4294967295
+}
+pure fn __std_hash_fnv1a64_str(s: str) -> int {
+    let mut h = -3750763034362895579
+    let n = str_len(s)
+    for i in 0..n {
+        h = wrapping_mul(h ^ str_byte_at(s, i), 1099511628211)
+    }
+    return h
+}
+pure fn __std_hash_fnv1a32_str(s: str) -> int {
+    let mut h = 2166136261
+    let n = str_len(s)
+    for i in 0..n {
+        h = ((h ^ str_byte_at(s, i)) * 16777619) & 4294967295
+    }
+    return h
+}
+pure fn __std_hash_maphash64_str(s: str) -> int {
+    let mut h = 0
+    let n = str_len(s)
+    for i in 0..n {
+        h = wrapping_add(wrapping_mul(h, 31), str_byte_at(s, i))
+    }
+    return __std_hash_murmur3_fmix64(h)
+}
+pure fn __std_hash_xor_fold64(c: int) -> int {
+    return ((c >> 32) & 4294967295) ^ (c & 4294967295)
 }
 "#,
     },
