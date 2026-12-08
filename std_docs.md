@@ -339,8 +339,10 @@ zlib_make_header, zlib_valid_header, bitpack_bits_needed`
 apply_utc_offset_mins, hhmm_to_mins, ns_to_ms, ms_to_ns`
 (Howard Hinnant proleptic Gregorian calendar)
 
-**`std.path`** — 5 функций (zero-allocation)
-`is_sep, is_absolute, basename, dirname, extension`
+**`std.path`** — 17 функций (zero-allocation)
+`is_sep, is_absolute, basename, dirname, extension, filename, strip_extension, has_extension,
+extension_index, last_index_of_sep, has_trailing_sep, is_hidden, depth, common_prefix,
+compare_order, leading_sep_count, is_root`
 
 **`std.posix`** — 1 тип (`DynLib`), 3 функции, 10 констант
 `is_retryable_errno, wexitstatus, wifexited`
