@@ -6637,3 +6637,60 @@ fn test_std_dsp_expanded_module() {
                     1.0\n0.5\n3.082207\n0.5\n0.5\n0.7\n";
     assert_eq!(stdout, expected, "std.dsp expanded module output diverged");
 }
+
+fn test_std_rand_expanded_module() {
+    let src = r#"
+        fn main() -> int {
+            // ---- Existing primitives ----
+            println(std.rand.xorshift64star(88172645463325252))
+            println(std.rand.xorshift64star(42))
+            println(std.rand.pcg32_step(42, 540611))
+            println(std.rand.pcg32_output(1))
+            println(std.rand.wang_hash64(0))
+            println(std.rand.wang_hash64(123))
+            // ---- 32-bit primitives ----
+            println(std.rand.mulberry32(0))
+            println(std.rand.mulberry32(1))
+            println(std.rand.mulberry32(12345))
+            println(std.rand.wang_hash32(0))
+            println(std.rand.wang_hash32(123))
+            // ---- Draw helpers ----
+            println(std.rand.next_bool(0))
+            println(std.rand.next_bool(1))
+            println(std.rand.next_bool(2))
+            println(std.rand.next_u32(0))
+            println(std.rand.next_u32(1))
+            println(std.rand.next_float01(0))
+            println(std.rand.next_float01(1))
+            println(std.rand.reseed(42))
+            println(std.rand.next_int_range(0, 10, 20))
+            println(std.rand.next_int_range(5, 0, 1))
+            println(std.rand.next_int_range(7, 0, 0))
+            println(std.rand.pick_index(0, 7))
+            println(std.rand.pick_index(3, 5))
+            println(std.rand.chance(0, 0.5))
+            println(std.rand.chance(1, 0.5))
+            println(std.rand.sample_two(0, 10, 20))
+            println(std.rand.sample_two(2, 10, 20))
+            // ---- Mutating slice helpers ----
+            let mut arr = [0, 0, 0, 0]
+            std.rand.fill_slice(&mut arr, 0)
+            println(arr[0])
+            println(arr[1])
+            println(arr[2])
+            println(arr[3])
+            let mut sh = [10, 20, 30, 40, 50]
+            std.rand.shuffle_slice(&mut sh, 42)
+            println(sh[0])
+            println(sh[1])
+            println(sh[2])
+            println(sh[3])
+            println(sh[4])
+            return 0
+        }
+        "#;
+    let (code, stdout) = compile_and_run_linux(src, "std_rand_expanded");
+    assert_eq!(code, 0, "rand module program exited non-zero");
+    let expected = "-1826313096650830037\n6255019084209693600\n9039304369632124197\n0\n8633297058295171728\n2085723870385664770\n3150886013\n1682680148\n101505506\n3604841764\n3346369443\n1\n1\n0\n2065550767\n359774081\n0.979465\n0.379846\n5581399165500443861\n13\n0\n0\n0\n3\n0\n1\n10\n20\n2152535661182045615\n2363307550280103809\n5337932413640079118\n2092789425003139053\n10\n40\n30\n50\n20\n";
+    assert_eq!(stdout, expected, "std.rand expanded module output diverged");
+}

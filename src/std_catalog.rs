@@ -2302,10 +2302,12 @@ pure fn __std_compress_bitpack_bits_needed(max_unsigned: int) -> int {
     StdModuleSpec {
         name: "rand",
         category: "Math & Numerics",
-        summary: "Zig Random state + Xorshift64*, PCG32, WangHash64, Fisher-Yates slice shuffle",
+        summary: "Xorshift64*, PCG32, SplitMix64, Mulberry32, WangHash32/64, draw helpers & Fisher-Yates shuffle",
         exported_types: &["Random"],
         exported_fns: &[
-            "xorshift64star", "pcg32_step", "pcg32_output", "wang_hash64", "shuffle_slice",
+            "xorshift64star", "pcg32_step", "pcg32_output", "wang_hash64", "mulberry32", "wang_hash32",
+            "next_bool", "next_u32", "next_float01", "reseed", "next_int_range", "pick_index",
+            "chance", "sample_two", "fill_slice", "shuffle_slice",
         ],
         exported_consts: &[],
         golda_source: r#"
@@ -2334,6 +2336,60 @@ pure fn __std_rand_wang_hash64(k_in: int) -> int {
     k = wrapping_mul(k, 21)
     k = k ^ ((k >> 28) & 68719476735)
     return wrapping_add(k, k << 31)
+}
+pure fn __std_rand_mulberry32(state: int) -> int {
+    let mut s = state & 4294967295
+    s = wrapping_add(s, 1831565813) & 4294967295
+    let mut t = s
+    t = wrapping_mul(t ^ (t >> 15), t | 1) & 4294967295
+    t = wrapping_mul(t ^ (t >> 7), t | 2) & 4294967295
+    return (t ^ (t >> 14)) & 4294967295
+}
+pure fn __std_rand_wang_hash32(k_in: int) -> int {
+    let mut k = ((~k_in) + (k_in << 15)) & 4294967295
+    k = wrapping_mul(k ^ ((k >> 12) & 65535), 2246822519) & 4294967295
+    k = wrapping_mul(k ^ ((k >> 13) & 16777215), 3266489921) & 4294967295
+    return wrapping_add(k, k >> 16) & 4294967295
+}
+pure fn __std_rand_next_bool(state: int) -> int {
+    let bit = splitmix64(state) & 1
+    if bit == 1 { return 1 }
+    return 0
+}
+pure fn __std_rand_next_u32(state: int) -> int {
+    return splitmix64(state) & 4294967295
+}
+pure fn __std_rand_next_float01(state: int) -> f64 {
+    let u = splitmix64(state) & 9007199254740991
+    return int_to_float(u) / 9007199254740992.0
+}
+pure fn __std_rand_reseed(state: int) -> int {
+    return splitmix64(state)
+}
+pure fn __std_rand_next_int_range(state: int, lo: int, hi: int) -> int {
+    if hi < lo { return lo }
+    let span = hi - lo + 1
+    return lo + mod_or(splitmix64(state) & 9223372036854775807, span, 0)
+}
+pure fn __std_rand_pick_index(state: int, n: int) -> int {
+    if n <= 0 { return 0 }
+    return mod_or(splitmix64(state) & 9223372036854775807, n, 0)
+}
+pure fn __std_rand_chance(state: int, p: f64) -> int {
+    if __std_rand_next_float01(state) < p { return 1 }
+    return 0
+}
+pure fn __std_rand_sample_two(state: int, a: int, b: int) -> int {
+    if __std_rand_next_bool(state) { return a }
+    return b
+}
+fn __std_rand_fill_slice(arr: &mut [int], seed_in: int) {
+    let n = len(arr)
+    let mut i = 0
+    while i < n {
+        arr[i] = splitmix64(seed_in + i)
+        i = i + 1
+    }
 }
 fn __std_rand_shuffle_slice(s: &mut [int], seed_in: int) {
     let n = len(s)
@@ -4923,7 +4979,7 @@ pub const ALL_STD_NAMESPACES: &[(&str, &str)] = &[
     ("io", "Console output (`print`/`println`), radix & float formatting, byte codecs, checksums & file helpers"),
     ("str", "Zero-copy UTF-8 string slicing, trimming, case-folding, hashing & parsing"),
     ("bits", "Hardware BMI1/BMI2/ABM bit manipulation (`popcnt`, `clz`, `ctz`, `bswap`, `rotl`)"),
-    ("rand", "Deterministic SplitMix64, Xorshift64*, PCG32 & Fisher-Yates shuffle"),
+    ("rand", "Xorshift64*, PCG32, SplitMix64, Mulberry32, WangHash32/64, draw helpers & shuffle"),
     ("path", "Zero-allocation cross-platform `basename`, `dirname` & `extension`"),
     ("net", "IPv4 packing, CIDR subnet checks, network endianness & RFC 1071 checksum"),
     ("uri", "RFC 3986 URI scheme/port discovery & percent-encoding"),
