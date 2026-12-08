@@ -2320,9 +2320,6 @@ pure fn __std_fmt_count_digits_bin(x: int) -> int {
     if x == 0 { return 1 }
     return 64 - clz(x)
 }
-pure fn __std_fmt_count_digits_oct(x: int) -> int {
-    return __std_fmt_count_digits_base(x, 8)
-}
 pure fn __std_fmt_count_digits_base(x: int, radix: int) -> int {
     if radix < 2 { return 1 }
     if x == 0 { return 1 }
@@ -2333,6 +2330,9 @@ pure fn __std_fmt_count_digits_base(x: int, radix: int) -> int {
         n = n + 1
     }
     return n
+}
+pure fn __std_fmt_count_digits_oct(x: int) -> int {
+    return __std_fmt_count_digits_base(x, 8)
 }
 pure fn __std_fmt_digit_to_char(d: int) -> int {
     let v = clamp(d, 0, 35)
