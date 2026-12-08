@@ -6569,3 +6569,71 @@ fn test_std_hash_expanded_module() {
                     2290649224\n0\n0\n";
     assert_eq!(stdout, expected, "std.hash expanded module output diverged");
 }
+
+#[test]
+fn test_std_dsp_expanded_module() {
+    let src = r#"
+        fn main() -> int {
+            // ---- Filters ----
+            println(std.dsp.ema_step(0.0, 1.0, 0.5))
+            println(std.dsp.ema_step(1.0, 0.0, 0.25))
+            println(std.dsp.biquad_step(1.0, 1.0, 2.0, 1.0, -1.5, 0.5, 0.0, 0.0, 0.0, 0.0))
+            println(std.dsp.dc_block_step(0.5, 0.2, 0.8, 0.9))
+            // ---- Window functions ----
+            println(std.dsp.hann_window(0, 8))
+            println(std.dsp.hann_window(4, 8))
+            println(std.dsp.hamming_window(0, 8))
+            println(std.dsp.hamming_window(7, 8))
+            println(std.dsp.blackman_window(0, 8))
+            println(std.dsp.blackman_window(4, 8))
+            println(std.dsp.rect_window(3, 8))
+            println(std.dsp.triangular_window(0, 8))
+            println(std.dsp.triangular_window(4, 8))
+            // ---- Goertzel resonator ----
+            println(std.dsp.goertzel_step(1.0, 1.5, 0.5, 0.25))
+            println(std.dsp.goertzel_coeff(1, 8))
+            println(std.dsp.goertzel_coeff(3, 8))
+            println(std.dsp.goertzel_coeff(4, 8))
+            // ---- Distortion / nonlinear ----
+            println(std.dsp.soft_clip(0.5))
+            println(std.dsp.soft_clip(2.0))
+            println(std.dsp.soft_clip(-2.0))
+            println(std.dsp.tanh_approx(0.0))
+            println(std.dsp.tanh_approx(1.0))
+            println(std.dsp.tanh_approx(-1.0))
+            println(std.dsp.tanh_approx(5.0))
+            println(std.dsp.hard_clip(2.0, 1.0))
+            println(std.dsp.hard_clip(-2.0, 1.0))
+            println(std.dsp.hard_clip(0.5, 1.0))
+            // ---- Conversion ----
+            println(std.dsp.db_to_linear(0.0))
+            println(std.dsp.db_to_linear(6.0))
+            println(std.dsp.db_to_linear(-6.0))
+            println(std.dsp.linear_to_db(1.0))
+            println(std.dsp.linear_to_db(2.0))
+            println(std.dsp.linear_to_db(0.5))
+            println(std.dsp.midi_to_freq(69))
+            println(std.dsp.midi_to_freq(60))
+            println(std.dsp.midi_to_freq(81))
+            // ---- Metering ----
+            println(std.dsp.rms_step(0.0, 1.0, 1))
+            println(std.dsp.rms_step(0.0, 1.0, 4))
+            println(std.dsp.rms_step(3.0, 4.0, 2))
+            println(std.dsp.peak_hold(0.0, 0.5))
+            println(std.dsp.peak_hold(0.5, 0.3))
+            println(std.dsp.peak_hold(0.5, -0.7))
+            return 0
+        }
+        "#;
+    let (code, stdout) = compile_and_run_linux(src, "std_dsp_expanded");
+    assert_eq!(code, 0, "dsp module program exited non-zero");
+    let expected = "0.5\n0.75\n1.0\n1.07\n\
+                    0.000078\n0.950481\n0.080072\n0.080072\n0.000066\n0.92036\n1.0\n0.0\n0.857143\n\
+                    1.5\n1.414213\n-1.414213\n-1.999686\n\
+                    0.481481\n1.0\n-1.0\n0.0\n0.761583\n-0.761577\n0.999902\n\
+                    1.0\n-1.0\n0.5\n\
+                    1.0\n1.995262\n0.501187\n0.0\n6.0206\n-6.0206\n\
+                    440.0\n261.625587\n879.999733\n\
+                    1.0\n0.5\n3.082207\n0.5\n0.5\n0.7\n";
+    assert_eq!(stdout, expected, "std.dsp expanded module output diverged");
+}
