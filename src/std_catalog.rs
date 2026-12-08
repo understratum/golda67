@@ -3888,23 +3888,140 @@ fn __std_stats_range_span(data: &[int]) -> int {
     StdModuleSpec {
         name: "dsp",
         category: "Scientific, Graph & DSP",
-        summary: "Digital Signal Processing: EMA filter, 1-pole lowpass, Hann/Hamming window, Goertzel step",
+        summary: "Digital Signal Processing: IIR/FIR filters, window functions, Goertzel resonator, distortion, dB/MIDI conversion, metering",
         exported_types: &[],
-        exported_fns: &["ema_step", "hann_midpoint", "hamming_endpoint", "goertzel_step", "soft_clip"],
+        exported_fns: &[
+            "ema_step", "biquad_step", "dc_block_step",
+            "hann_midpoint", "hamming_endpoint",
+            "hann_window", "hamming_window", "blackman_window", "rect_window", "triangular_window",
+            "goertzel_step", "goertzel_coeff",
+            "soft_clip", "tanh_approx", "hard_clip",
+            "db_to_linear", "linear_to_db", "midi_to_freq",
+            "rms_step", "peak_hold",
+        ],
         exported_consts: &[],
         golda_source: r#"
+// ===== Local math helpers (module is self-contained; no cross-module calls) =====
+// Range-reduced sin via ffloor, then 4-term Taylor on [0, pi/2].
+pure fn __std_dsp_sin(x: f64) -> f64 {
+    let two_pi = 6.283185307179586
+    let pi = 3.141592653589793
+    let half_pi = 1.5707963267948966
+    let k = ffloor((x + pi) / two_pi)
+    let mut xx = x - k * two_pi
+    let mut s = 1.0
+    if xx < 0.0 {
+        s = -1.0
+        xx = 0.0 - xx
+    }
+    if xx > half_pi {
+        xx = pi - xx
+    }
+    let x2 = xx * xx
+    return s * xx * (1.0 - x2 * (0.16666666666666666 - x2 * (0.008333333333333333 - x2 * 0.0001984126984126984)))
+}
+pure fn __std_dsp_cos(x: f64) -> f64 {
+    return __std_dsp_sin(x + 1.5707963267948966)
+}
+pure fn __std_dsp_exp(x: f64) -> f64 {
+    let h = x * 0.125
+    let mut p = 1.0 + h * (1.0 + h * (0.5 + h * (0.16666666666666666 + h * 0.041666666666666664)))
+    p = p * p
+    p = p * p
+    return p * p
+}
+pure fn __std_dsp_ln(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let s1 = fsqrt(fsqrt(x))
+    let u = (s1 - 1.0) / (s1 + 1.0)
+    let u2 = u * u
+    return 8.0 * u * (1.0 + u2 * (0.3333333333333333 + u2 * (0.2 + u2 * 0.14285714285714285)))
+}
+
+// ===== Filters =====
 pure fn __std_dsp_ema_step(prev: f64, sample: f64, alpha: f64) -> f64 {
     return prev + alpha * (sample - prev)
 }
+pure fn __std_dsp_biquad_step(x: f64, b0: f64, b1: f64, b2: f64, a1: f64, a2: f64, x1: f64, x2: f64, y1: f64, y2: f64) -> f64 {
+    return b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+}
+pure fn __std_dsp_dc_block_step(prev_y: f64, prev_x: f64, x: f64, r: f64) -> f64 {
+    return x + r * (prev_y - prev_x)
+}
+
+// ===== Window functions =====
 pure fn __std_dsp_hann_midpoint() -> f64 { return 1.0 }
 pure fn __std_dsp_hamming_endpoint() -> f64 { return 0.08 }
+pure fn __std_dsp_hann_window(i: int, n: int) -> f64 {
+    if n <= 1 { return 1.0 }
+    let theta = 6.283185307179586 * int_to_float(i) / int_to_float(n - 1)
+    return 0.5 * (1.0 - __std_dsp_cos(theta))
+}
+pure fn __std_dsp_hamming_window(i: int, n: int) -> f64 {
+    if n <= 1 { return 1.0 }
+    let theta = 6.283185307179586 * int_to_float(i) / int_to_float(n - 1)
+    return 0.54 - 0.46 * __std_dsp_cos(theta)
+}
+pure fn __std_dsp_blackman_window(i: int, n: int) -> f64 {
+    if n <= 1 { return 1.0 }
+    let theta = 6.283185307179586 * int_to_float(i) / int_to_float(n - 1)
+    return 0.42 - 0.5 * __std_dsp_cos(theta) + 0.08 * __std_dsp_cos(theta + theta)
+}
+pure fn __std_dsp_rect_window(i: int, n: int) -> f64 {
+    return 1.0
+}
+pure fn __std_dsp_triangular_window(i: int, n: int) -> f64 {
+    if n <= 1 { return 1.0 }
+    let t = int_to_float(i) / int_to_float(n - 1)
+    return 1.0 - 2.0 * fabs(t - 0.5)
+}
+
+// ===== Goertzel resonator =====
 pure fn __std_dsp_goertzel_step(sample: f64, coeff: f64, s1: f64, s2: f64) -> f64 {
     return sample + coeff * s1 - s2
 }
+pure fn __std_dsp_goertzel_coeff(k: int, n: int) -> f64 {
+    if n <= 0 { return 0.0 }
+    let theta = 6.283185307179586 * int_to_float(k) / int_to_float(n)
+    return 2.0 * __std_dsp_cos(theta)
+}
+
+// ===== Distortion / nonlinear =====
 pure fn __std_dsp_soft_clip(x: f64) -> f64 {
     if x >= 1.5 { return 1.0 }
     if x <= -1.5 { return -1.0 }
     return x - (x * x * x) * 0.14814814814814814
+}
+pure fn __std_dsp_tanh_approx(x: f64) -> f64 {
+    if x > 8.0 { return 1.0 }
+    if x < -8.0 { return -1.0 }
+    let e = __std_dsp_exp(2.0 * x)
+    return (e - 1.0) / (e + 1.0)
+}
+pure fn __std_dsp_hard_clip(x: f64, sat: f64) -> f64 {
+    let hi = fmin(sat, x)
+    return fmax(0.0 - sat, hi)
+}
+
+// ===== Conversion =====
+pure fn __std_dsp_db_to_linear(db: f64) -> f64 {
+    return __std_dsp_exp(db * 0.1151292546497023)
+}
+pure fn __std_dsp_linear_to_db(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    return 20.0 * __std_dsp_ln(x) / 2.302585092994046
+}
+pure fn __std_dsp_midi_to_freq(m: int) -> f64 {
+    return 440.0 * __std_dsp_exp((int_to_float(m) - 69.0) * 0.05776226504614273)
+}
+
+// ===== Metering =====
+pure fn __std_dsp_rms_step(prev_ss: f64, x: f64, n: int) -> f64 {
+    if n <= 0 { return 0.0 }
+    return fsqrt((prev_ss + x * x) / int_to_float(n))
+}
+pure fn __std_dsp_peak_hold(prev_peak: f64, x: f64) -> f64 {
+    return fmax(prev_peak, fabs(x))
 }
 "#,
     },
@@ -4814,7 +4931,7 @@ pub const ALL_STD_NAMESPACES: &[(&str, &str)] = &[
     ("uuid", "RFC 9562 UUID v4 generation & version extraction"),
     ("linalg", "Vec2/Vec3/Vec4, Mat2, Quat, Complex & exact Rational math"),
     ("stats", "Welford RunningStats, Histogram, mean, variance & median"),
-    ("dsp", "EMA filter, soft-clipping, window functions & Goertzel resonator"),
+    ("dsp", "IIR/FIR filters, window functions, Goertzel, distortion, dB/MIDI, metering"),
     ("graph", "Disjoint-Set Union-Find, 1-indexed Fenwick Tree, BloomFilter & LruCache"),
     ("color", "Packed RGBA8888, alpha lerp & BT.709 perceptual luminance"),
     ("deque", "Deque, RingBuffer, PriorityQueue, PriorityDequeue, LinkedLists & Treap"),

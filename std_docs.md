@@ -461,8 +461,11 @@ sum_squares_f64, rms_f64, harmonic_mean_f64, skewness_f64, kurtosis_f64, percent
 quartile_q1_sorted, quartile_q3_sorted, iqr_sorted, coefficient_of_variation, covariance_f64,
 pearson_r, zscore`
 
-**`std.dsp`** — 5 функций
-`ema_step, hann_midpoint, hamming_endpoint, goertzel_step, soft_clip`
+**`std.dsp`** — 20 функций
+`ema_step, biquad_step, dc_block_step, hann_midpoint, hamming_endpoint, hann_window,
+hamming_window, blackman_window, rect_window, triangular_window, goertzel_step,
+goertzel_coeff, soft_clip, tanh_approx, hard_clip, db_to_linear, linear_to_db,
+midi_to_freq, rms_step, peak_hold`
 
 **`std.graph`** — 4 типа (`DisjointSet, FenwickTree, BloomFilter, LruCache`), 8 функций
 `dsu_init, dsu_find, dsu_union, fenwick_add, fenwick_prefix_sum, fenwick_range_sum,
