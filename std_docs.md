@@ -34,7 +34,7 @@
 | `std.json` | `print_json_kv_int`, `print_json_kv_str` — структурный JSON-вывод |
 | `std.options` | Root-overridable компиляторные настройки (Zig-style) |
 
-### Слой B — Lazy catalog (`src/std_catalog.rs`, 59 модулей `StdModuleSpec`)
+### Слой B — Lazy catalog (`src/std_catalog.rs`, 61 модуль `StdModuleSpec`)
 
 Каталог Zig-style `std`-модулей. Каждый модуль хранит:
 - `name`, `category`, `summary`,
@@ -51,11 +51,11 @@ net, uri, csv, ini, path, lang, builtin, meta, valgrind, zig, deque, zon...).
 
 | Показатель | Значение |
 |---|---|
-| Namespaces (`ALL_STD_NAMESPACES`) | **67** (59 catalog + 8 core native) |
+| Namespaces (`ALL_STD_NAMESPACES`) | **67** (61 catalog + 6 core native) |
 | Нативных интринсиков (`StdFn`) | **~211** вариантов enum, **149** имён в `all_names()` |
-| Catalog-функций (`total_catalog_fns`) | **360** |
-| Catalog-констант (`total_catalog_consts`) | **74** (+ ~10 нативных) |
-| Exported-типов (`total_exported_types`) | **63** zero-overhead структур/контейнеров |
+| Catalog-функций (`total_catalog_fns`) | **653** |
+| Catalog-констант (`total_catalog_consts`) | **101** (+ ~10 нативных) |
+| Exported-типов (`total_exported_types`) | **66** zero-overhead структур/контейнеров |
 | `@comptime` intrinsics (`ALL_COMPTIME_INTRINSICS`) | **180** |
 
 > Примечание: старый заголовок в `std_catalog.rs` гласит «92 intrinsics, 52 types, 430+ fns» —
@@ -160,6 +160,8 @@ golda std std.array_list     # тоже, что и `golda std array_list`
   `HostRenameNew` (atomic `renameat2(RENAME_NOREPLACE)`), `HostClockRead`.
 - Утилита: `WriteFile`, `FileExists`, `FileSize`.
 - `HostRun` — выполнение процесса (wait status / -errno).
+- **Также есть catalog-layer** `std.fs` (§4.7): 57 пользовательских обёрток, stat-декодеры,
+  итераторы (FileIter/LineIter/DirIter) и константы — над этими же интринсиками.
 
 ### 3.12 `std.test` — тестирование
 `Assert`, `AssertEq`, `AssertNe`.
@@ -206,7 +208,7 @@ Linear `Chan[T]` handles, single-slot rendezvous table.
 
 ---
 
-## 4. Слой B — Catalog-модули (59), по категориям
+## 4. Слой B — Catalog-модули (61), по категориям
 
 Категории: **Text & Encoding**, **Binary & Serialization**, **Math & Numerics**,
 **Containers & Bits**, **Algorithms**, **Crypto, Hashing & Compression**, **Systems & OS**,
@@ -365,6 +367,24 @@ O_TRUNC, SIGINT, SIGTERM`
 
 **`std.start`** — 2 функции
 `default_mxcsr_ftz_daz` (инит MXCSR: FTZ+DAZ, RN), `abi_stack_alignment`
+
+**`std.fs`** — 57 функций, 15 констант, 3 типа (`FileIter`, `LineIter`, `DirIter`)
+Host-border-обёртки над интринсиками `std.fs` (§3.11): `open, open_dir, create, close,
+read_byte, write_byte, read, write, seek, truncate, read_dir, mkdir, remove, rename,
+rename_new, chmod`. Информация о путях: `exists, size, write_text, read_text`.
+Декодирование stat (144-byte stat): `lstat, fstat, stat_size, stat_mode, stat_type,
+stat_permissions, stat_inode, stat_links, stat_uid, stat_gid, stat_is_file, stat_is_dir,
+stat_is_symlink`. Итераторы (собственное состояние в структуре, буфер `&mut [u8]`
+от caller на каждом шаге):
+- `FileIter` (байты/чанки): `file_iter_from_fd, file_iter_from_path, iter_fill,
+  iter_next_byte, iter_next_chunk, iter_item, iter_pos, iter_eof, iter_close, iter_seek`.
+- `LineIter` (строки): `line_iter_from_fd, line_iter_from_path, line_next, line_item,
+  line_pos, line_eof, line_close`.
+- `DirIter` (entries директории, getdents64): `dir_iter_from_fd, dir_iter_from_path,
+  dir_next, dir_item, dir_item_type, dir_eof, dir_close`.
+Константы: `O_RDONLY, O_WRONLY, SEEK_SET, SEEK_CUR, SEEK_END, REMOVE_FILE, REMOVE_DIR,
+FT_UNKNOWN, FT_FIFO, FT_CHAR_DEV, FT_DIR, FT_BLOCK_DEV, FT_REG_FILE, FT_SYMLINK, FT_SOCKET`.
+(+ native-часть в §3.11: `HostOpen, HostRead, HostWrite, ...`)
 
 ### 4.8 Networking & Web (3 модуля)
 
