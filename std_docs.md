@@ -443,8 +443,10 @@ MACHINE_AMD64, MACHINE_ARM64`)
 **`std.uuid`** — 1 тип (`Uuid`), 3 функции (RFC 9562)
 `v4_hi, v4_lo, extract_version`
 
-**`std.color`** — 1 тип (`ColorRgba`), 7 функций
-`pack_rgba, r, g, b, a, luma_bt709, lerp_channel`
+**`std.color`** — 1 тип (`ColorRgba`), 20 функций
+`pack_rgba, r, g, b, a, luma_bt709, lerp_channel, from_rgb, luminance, lerp, blend_over,
+with_alpha, without_alpha, is_opaque, is_transparent, invert, grayscale, adjust_brightness,
+premultiply, hsl_to_rgb`
 
 ### 4.12 Scientific, Graph & DSP (4 модуля)
 

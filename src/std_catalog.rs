@@ -3916,9 +3916,14 @@ pure fn __std_graph_bloom64_may_contain(bits: int, item: int) -> bool {
     StdModuleSpec {
         name: "color",
         category: "Data Types & Formats",
-        summary: "Packed RGBA8888 colors, alpha compositing, BT.709 luminance (`ColorRgba`)",
+        summary: "Packed RGBA8888 colors, alpha compositing, blend, HSL conversion (`ColorRgba`)",
         exported_types: &["ColorRgba"],
-        exported_fns: &["pack_rgba", "r", "g", "b", "a", "luma_bt709", "lerp_channel"],
+        exported_fns: &[
+            "pack_rgba", "r", "g", "b", "a", "luma_bt709", "lerp_channel",
+            "from_rgb", "luminance", "lerp", "blend_over", "with_alpha", "without_alpha",
+            "is_opaque", "is_transparent", "invert", "grayscale", "adjust_brightness",
+            "premultiply", "hsl_to_rgb",
+        ],
         exported_consts: &[],
         golda_source: r#"
 struct ColorRgba { packed: int }
@@ -3935,6 +3940,90 @@ pure fn __std_color_luma_bt709(r: int, g: int, b: int) -> int {
 pure fn __std_color_lerp_channel(c0: int, c1: int, alpha_255: int) -> int {
     let a = clamp(alpha_255, 0, 255)
     return ((c0 & 255) * (255 - a) + (c1 & 255) * a) / 255
+}
+pure fn __std_color_from_rgb(r: int, g: int, b: int) -> int {
+    return __std_color_pack_rgba(r, g, b, 255)
+}
+pure fn __std_color_luminance(c: int) -> int {
+    return __std_color_luma_bt709(__std_color_r(c), __std_color_g(c), __std_color_b(c))
+}
+pure fn __std_color_lerp(c0: int, c1: int, t: int) -> int {
+    let tt = clamp(t, 0, 255)
+    let rr = __std_color_lerp_channel(__std_color_r(c0), __std_color_r(c1), tt)
+    let rg = __std_color_lerp_channel(__std_color_g(c0), __std_color_g(c1), tt)
+    let rb = __std_color_lerp_channel(__std_color_b(c0), __std_color_b(c1), tt)
+    let ra = __std_color_lerp_channel(__std_color_a(c0), __std_color_a(c1), tt)
+    return __std_color_pack_rgba(rr, rg, rb, ra)
+}
+pure fn __std_color_blend_over(src: int, dst: int) -> int {
+    let sa = __std_color_a(src)
+    let da = __std_color_a(dst)
+    if sa == 255 { return src }
+    let inv_sa = 255 - sa
+    let dst_contrib = (da * inv_sa) / 255
+    let out_a = sa + dst_contrib
+    if out_a == 0 { return 0 }
+    let sr = __std_color_r(src)
+    let sg = __std_color_g(src)
+    let sb = __std_color_b(src)
+    let dr = __std_color_r(dst)
+    let dg = __std_color_g(dst)
+    let db = __std_color_b(dst)
+    let or = (sr * sa + dr * dst_contrib) / out_a
+    let og = (sg * sa + dg * dst_contrib) / out_a
+    let ob = (sb * sa + db * dst_contrib) / out_a
+    return __std_color_pack_rgba(or, og, ob, out_a)
+}
+pure fn __std_color_with_alpha(c: int, alpha: int) -> int {
+    return (c - (c & 255)) | (alpha & 255)
+}
+pure fn __std_color_without_alpha(c: int) -> int {
+    return (c - (c & 255)) | 255
+}
+pure fn __std_color_is_opaque(c: int) -> bool { return __std_color_a(c) == 255 }
+pure fn __std_color_is_transparent(c: int) -> bool { return __std_color_a(c) == 0 }
+pure fn __std_color_invert(c: int) -> int {
+    return __std_color_pack_rgba(255 - __std_color_r(c), 255 - __std_color_g(c),
+        255 - __std_color_b(c), __std_color_a(c))
+}
+pure fn __std_color_grayscale(c: int) -> int {
+    let l = __std_color_luminance(c)
+    return __std_color_pack_rgba(l, l, l, __std_color_a(c))
+}
+pure fn __std_color_adjust_brightness(c: int, delta: int) -> int {
+    return __std_color_pack_rgba(
+        clamp(__std_color_r(c) + delta, 0, 255),
+        clamp(__std_color_g(c) + delta, 0, 255),
+        clamp(__std_color_b(c) + delta, 0, 255),
+        __std_color_a(c))
+}
+pure fn __std_color_premultiply(c: int) -> int {
+    let aa = __std_color_a(c)
+    return __std_color_pack_rgba(
+        (__std_color_r(c) * aa) / 255,
+        (__std_color_g(c) * aa) / 255,
+        (__std_color_b(c) * aa) / 255,
+        aa)
+}
+pure fn __std_color_hsl_to_rgb(h: int, s: f64, l: f64) -> int {
+    let hh = int_to_float(clamp(h, 0, 359)) / 60.0
+    let c = (1.0 - fabs(2.0 * l - 1.0)) * s
+    let rem = hh - ffloor(hh / 2.0) * 2.0
+    let x = c * (1.0 - fabs(rem - 1.0))
+    let m = l - c / 2.0
+    let mut rr = 0.0
+    let mut gg = 0.0
+    let mut bb = 0.0
+    if hh < 1.0 { rr = c; gg = x; bb = 0.0 }
+    else if hh < 2.0 { rr = x; gg = c; bb = 0.0 }
+    else if hh < 3.0 { rr = 0.0; gg = c; bb = x }
+    else if hh < 4.0 { rr = 0.0; gg = x; bb = c }
+    else if hh < 5.0 { rr = x; gg = 0.0; bb = c }
+    else { rr = c; gg = 0.0; bb = x }
+    let r8 = float_to_int(fmin(fmax(rr + m, 0.0), 1.0) * 255.0)
+    let g8 = float_to_int(fmin(fmax(gg + m, 0.0), 1.0) * 255.0)
+    let b8 = float_to_int(fmin(fmax(bb + m, 0.0), 1.0) * 255.0)
+    return __std_color_pack_rgba(r8, g8, b8, 255)
 }
 "#,
     },
