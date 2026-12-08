@@ -776,7 +776,7 @@ impl EGraph {
             ENode::AndNot(a, b) | ENode::Min(a, b) | ENode::Max(a, b) => vec![*a, *b],
             ENode::Blsr(a) | ENode::Blsi(a) | ENode::Popcnt(a) | ENode::Abs(a) => vec![*a],
             ENode::Lea { base, index, .. } => {
-                base.into_iter().chain(std::iter::once(*index)).collect()
+                base.into_iter().copied().chain(std::iter::once(*index)).collect()
             }
         }
     }
