@@ -2326,7 +2326,7 @@ pure fn __std_fmt_count_digits_base(x: int, radix: int) -> int {
     let mut v = abs(x)
     let mut n = 0
     while v > 0 {
-        v = div_or(v, radix)
+        v = div_or(v, radix, 0)
         n = n + 1
     }
     return n
@@ -2374,7 +2374,7 @@ pure fn __std_fmt_repeat_count(content_len: int, width: int, unit_len: int) -> i
     let need = width - content_len
     if need <= 0 { return 0 }
     if unit_len <= 0 { return 0 }
-    return div_or(need + unit_len - 1, unit_len)
+    return div_or(need + unit_len - 1, unit_len, 0)
 }
 pure fn __std_fmt_bytes_to_kib_ceil(bytes: int) -> int {
     if bytes <= 0 { return 0 }
