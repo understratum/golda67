@@ -6297,3 +6297,89 @@ fn test_std_math_expanded_module() {
     let expected = "-1\n0\n1\n0\n3\n10\n2\n0\n12\n0\n3\n-2\n-2\n3\n2\n-3\n-2\n5\n2\n-2\n2\n1\n-3\n-2\n16\n8\ntrue\nfalse\n5\n5\n10\n5.0\n0.5\n3.141593\n0.0\n1.0\n0.0\n1024\n1\n0\n2.0\n4\n0\n0.0\n1.0\ntrue\ntrue\n1.570796\n0.0\n1.570796\ntrue\n500000\n1000000\n500000\n0.5\n5.0\n5.0\n0.75\n2.0\n2.0\n4.0\n1.5\n-0.5\n4\n4.0\n5\n0\n4\n1\n2\ntrue\nfalse\ntrue\nfalse\n8\n1\ntrue\nfalse\n1\n0\n289077004400066560\n16\n1\n8\n63\n3\n1\n0\n42\n55\n120\n10\n11\n4\n3\n0\ntrue\ntrue\ntrue\nfalse\ntrue\nfalse\n3\n4\n5\n1\n0\n3\n-1\n0\ntrue\nfalse\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\n1.5\n2.5\n3.0\n3.0\n2.0\n-2.0\n2.0\n3.0\ntrue\n10.0\n3.0\n2.0\n1.0\n0.0\ntrue\ntrue\ntrue\ntrue\n1.0\ntrue\ntrue\ntrue\n0.0\n0.0\ntrue\ntrue\n";
     assert_eq!(stdout, expected, "std.math expanded module output diverged");
 }
+
+#[test]
+fn test_std_fmt_expanded_module() {
+    let src = r#"
+        fn main() -> int {
+            // ---- digit counting ----
+            println(std.fmt.count_digits10(12345))
+            println(std.fmt.count_digits10(0))
+            println(std.fmt.count_digits10(-12345))
+            println(std.fmt.count_digits_hex(255))
+            println(std.fmt.count_digits_hex(0))
+            println(std.fmt.count_digits_bin(8))
+            println(std.fmt.count_digits_bin(0))
+            println(std.fmt.count_digits_oct(64))
+            println(std.fmt.count_digits_oct(0))
+            println(std.fmt.count_digits_base(1000, 16))
+            println(std.fmt.count_digits_base(1, 3))
+            println(std.fmt.count_digits_base(0, 7))
+            // ---- digit codecs ----
+            println(std.fmt.digit_to_char(9))
+            println(std.fmt.digit_to_char(10))
+            println(std.fmt.digit_to_char(35))
+            println(std.fmt.char_to_digit(65, 16))
+            println(std.fmt.char_to_digit(48, 10))
+            println(std.fmt.char_to_digit(97, 16))
+            println(std.fmt.char_to_digit(70, 10))
+            // ---- padding / alignment ----
+            println(std.fmt.pad_needed(3, 10))
+            println(std.fmt.pad_needed(12, 5))
+            println(std.fmt.center_left_pad(4, 10))
+            println(std.fmt.center_right_pad(4, 10))
+            println(std.fmt.center_left_pad(12, 4))
+            println(std.fmt.align_pad(4, 10, 0))
+            println(std.fmt.align_pad(4, 10, 1))
+            println(std.fmt.align_pad(4, 10, 2))
+            println(std.fmt.repeat_count(3, 10, 2))
+            println(std.fmt.repeat_count(12, 4, 3))
+            // ---- human-readable bytes ----
+            println(std.fmt.bytes_to_kib_ceil(0))
+            println(std.fmt.bytes_to_kib_ceil(1024))
+            println(std.fmt.bytes_to_kib_ceil(1025))
+            println(std.fmt.bytes_to_human_unit(1023))
+            println(std.fmt.bytes_to_human_unit(1024))
+            println(std.fmt.bytes_to_human_unit(1500000))
+            println(std.fmt.bytes_to_human_exp(1500000))
+            println(std.fmt.bytes_to_human_value(1500000))
+            println(std.fmt.bytes_to_human_value(1048576))
+            // ---- thousands grouping ----
+            println(std.fmt.thousands_sep_count(123))
+            println(std.fmt.thousands_sep_count(1234))
+            println(std.fmt.thousands_sep_count(123456789))
+            println(std.fmt.thousands_leading_group(123))
+            println(std.fmt.thousands_leading_group(1234))
+            println(std.fmt.thousands_leading_group(12345))
+            println(std.fmt.thousands_leading_group(-9876543))
+            // ---- float exponents ----
+            println(std.fmt.float_sci_exp(150.0))
+            println(std.fmt.float_sci_exp(0.005))
+            println(std.fmt.float_sci_exp(1234567.0))
+            println(std.fmt.float_sci_exp(0.0))
+            println(std.fmt.float_eng_exp(150.0))
+            println(std.fmt.float_eng_exp(0.005))
+            println(std.fmt.float_eng_exp(1234567.0))
+            println(std.fmt.float_eng_exp(0.0))
+            // ---- radix char count / max value ----
+            println(std.fmt.int_radix_char_count(-255, 16))
+            println(std.fmt.int_radix_char_count(255, 16))
+            println(std.fmt.int_radix_char_count(8, 2))
+            println(std.fmt.int_radix_char_count(0, 10))
+            println(std.fmt.max_int_digits(10, 3))
+            println(std.fmt.max_int_digits(16, 2))
+            println(std.fmt.max_int_digits(10, 0))
+            return 0
+        }
+        "#;
+    let (code, stdout) = compile_and_run_linux(src, "std_fmt_expanded");
+    assert_eq!(code, 0, "fmt module program exited non-zero");
+    let expected = "5\n1\n6\n2\n1\n4\n1\n3\n1\n3\n1\n1\n\
+                    57\n65\n122\n11\n0\n13\n-1\n\
+                    7\n0\n3\n3\n0\n0\n6\n7\n3\n\
+                    0\n1\n2\n0\n1\n2\n2\n2\n0\n\
+                    0\n1\n1\n2\n1\n2\n3\n3\n3\n2\n\
+                    2\n-3\n6\n0\n2\n-3\n6\n0\n\
+                    3\n2\n4\n1\n999\n255\n0\n";
+    assert_eq!(stdout, expected, "std.fmt expanded module output diverged");
+}
