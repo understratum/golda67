@@ -6482,3 +6482,54 @@ fn test_std_path_expanded_module() {
                     true\ntrue\n.gitignore\narchive.tar\nfalse\nfalse\n0\nabc\n2\nfalse\n";
     assert_eq!(stdout, expected, "std.path expanded module output diverged");
 }
+
+#[test]
+fn test_std_color_expanded_module() {
+    let src = r#"
+        fn main() -> int {
+            // ---- existing ----
+            println(std.color.pack_rgba(18, 52, 86, 120))
+            println(std.color.r(std.color.pack_rgba(18, 52, 86, 120)))
+            println(std.color.g(std.color.pack_rgba(18, 52, 86, 120)))
+            println(std.color.b(std.color.pack_rgba(18, 52, 86, 120)))
+            println(std.color.a(std.color.pack_rgba(18, 52, 86, 120)))
+            println(std.color.luma_bt709(255, 255, 255))
+            println(std.color.lerp_channel(0, 255, 128))
+            // ---- construction / luminance ----
+            println(std.color.from_rgb(10, 20, 30))
+            println(std.color.luminance(std.color.from_rgb(255, 255, 255)))
+            // ---- blending / interpolation ----
+            println(std.color.lerp(std.color.from_rgb(255, 0, 0), std.color.from_rgb(0, 0, 255), 128))
+            println(std.color.blend_over(std.color.pack_rgba(255, 0, 0, 128), std.color.from_rgb(0, 0, 255)))
+            // ---- alpha helpers ----
+            println(std.color.with_alpha(std.color.pack_rgba(1, 2, 3, 4), 200))
+            println(std.color.without_alpha(std.color.pack_rgba(1, 2, 3, 4)))
+            println(std.color.is_opaque(std.color.pack_rgba(1, 2, 3, 255)))
+            println(std.color.is_transparent(std.color.pack_rgba(1, 2, 3, 0)))
+            println(std.color.is_opaque(std.color.pack_rgba(1, 2, 3, 128)))
+            println(std.color.is_transparent(std.color.pack_rgba(1, 2, 3, 255)))
+            // ---- transforms ----
+            println(std.color.invert(std.color.pack_rgba(10, 20, 30, 40)))
+            println(std.color.grayscale(std.color.from_rgb(255, 0, 0)))
+            println(std.color.adjust_brightness(std.color.pack_rgba(100, 150, 200, 255), 30))
+            println(std.color.adjust_brightness(std.color.pack_rgba(250, 10, 10, 255), 20))
+            println(std.color.premultiply(std.color.pack_rgba(255, 255, 255, 128)))
+            // ---- HSL conversion ----
+            println(std.color.hsl_to_rgb(0, 1.0, 0.5))
+            println(std.color.hsl_to_rgb(120, 1.0, 0.5))
+            println(std.color.hsl_to_rgb(240, 1.0, 0.5))
+            println(std.color.hsl_to_rgb(0, 0.0, 0.5))
+            println(std.color.hsl_to_rgb(0, 1.0, 0.25))
+            return 0
+        }
+        "#;
+    let (code, stdout) = compile_and_run_linux(src, "std_color_expanded");
+    assert_eq!(code, 0, "color module program exited non-zero");
+    let expected = "305419896\n18\n52\n86\n120\n255\n128\n\
+                    169090815\n255\n\
+                    2130739455\n2147516415\n\
+                    16909256\n16909311\ntrue\ntrue\nfalse\nfalse\n\
+                    4125876520\n909522687\n2192893695\n4280164095\n2155905152\n\
+                    4278190335\n16711935\n65535\n2139062271\n2130706687\n";
+    assert_eq!(stdout, expected, "std.color expanded module output diverged");
+}
