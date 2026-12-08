@@ -2289,11 +2289,15 @@ fn __std_rand_shuffle_slice(s: &mut [int], seed_in: int) {
     StdModuleSpec {
         name: "fmt",
         category: "Text & Encoding",
-        summary: "Formatted width calculators, radix digit codecs, human-readable byte scaling",
+        summary: "Radix width/codec calculators, alignment & centering, thousands grouping, human-readable byte scaling, scientific/engineering float exponents",
         exported_types: &["Io"],
         exported_fns: &[
-            "count_digits10", "count_digits_hex", "count_digits_bin",
-            "digit_to_char", "char_to_digit", "pad_needed", "bytes_to_kib_ceil",
+            "count_digits10", "count_digits_hex", "count_digits_bin", "count_digits_oct", "count_digits_base",
+            "digit_to_char", "char_to_digit", "pad_needed", "center_left_pad", "center_right_pad", "align_pad", "repeat_count",
+            "bytes_to_kib_ceil", "bytes_to_human_value", "bytes_to_human_unit", "bytes_to_human_exp",
+            "thousands_sep_count", "thousands_leading_group",
+            "float_sci_exp", "float_eng_exp",
+            "int_radix_char_count", "max_int_digits",
         ],
         exported_consts: &[],
         golda_source: r#"
@@ -2316,6 +2320,20 @@ pure fn __std_fmt_count_digits_bin(x: int) -> int {
     if x == 0 { return 1 }
     return 64 - clz(x)
 }
+pure fn __std_fmt_count_digits_oct(x: int) -> int {
+    return __std_fmt_count_digits_base(x, 8)
+}
+pure fn __std_fmt_count_digits_base(x: int, radix: int) -> int {
+    if radix < 2 { return 1 }
+    if x == 0 { return 1 }
+    let mut v = abs(x)
+    let mut n = 0
+    while v > 0 {
+        v = div_or(v, radix)
+        n = n + 1
+    }
+    return n
+}
 pure fn __std_fmt_digit_to_char(d: int) -> int {
     let v = clamp(d, 0, 35)
     return if v < 10 { 48 + v } else { 87 + v }
@@ -2331,9 +2349,118 @@ pure fn __std_fmt_char_to_digit(c: int, radix: int) -> int {
 pure fn __std_fmt_pad_needed(content_len: int, width: int) -> int {
     return max(0, width - content_len)
 }
+// Centering: split the needed padding between left and right.
+pure fn __std_fmt_center_left_pad(content_len: int, width: int) -> int {
+    let need = width - content_len
+    if need <= 0 { return 0 }
+    return need / 2
+}
+pure fn __std_fmt_center_right_pad(content_len: int, width: int) -> int {
+    let need = width - content_len
+    if need <= 0 { return 0 }
+    return need - __std_fmt_center_left_pad(content_len, width)
+}
+// align: 0 = left (pad right), 1 = right (pad left), 2 = center.
+// Returns the number of pad chars to place on the LEFT.
+pure fn __std_fmt_align_pad(content_len: int, width: int, align: int) -> int {
+    let need = width - content_len
+    if need <= 0 { return 0 }
+    if align == 1 { return need }
+    if align == 2 { return __std_fmt_center_left_pad(content_len, width) }
+    return 0
+}
+// How many times a unit of length `unit_len` must repeat to fill the gap.
+pure fn __std_fmt_repeat_count(content_len: int, width: int, unit_len: int) -> int {
+    let need = width - content_len
+    if need <= 0 { return 0 }
+    if unit_len <= 0 { return 0 }
+    return div_or(need + unit_len - 1, unit_len)
+}
 pure fn __std_fmt_bytes_to_kib_ceil(bytes: int) -> int {
     if bytes <= 0 { return 0 }
     return (bytes + 1023) >> 10
+}
+pure fn __std_fmt_bytes_to_human_unit(bytes: int) -> int {
+    if bytes <= 0 { return 0 }
+    let mut v = bytes
+    let mut k = 0
+    while k < 6 and v >= 1024 {
+        v = v / 1024
+        k = k + 1
+    }
+    return k
+}
+pure fn __std_fmt_bytes_to_human_exp(bytes: int) -> int {
+    return __std_fmt_bytes_to_human_unit(bytes)
+}
+pure fn __std_fmt_bytes_to_human_value(bytes: int) -> int {
+    if bytes <= 0 { return 0 }
+    let mut v = bytes
+    let mut k = 0
+    while k < 6 and v >= 1024 {
+        v = v / 1024
+        k = k + 1
+    }
+    return v
+}
+// Thousands grouping: number of separators and leading-group size for |x|.
+pure fn __std_fmt_thousands_sep_count(x: int) -> int {
+    let d = __std_fmt_count_digits10(abs(x))
+    if d <= 3 { return 0 }
+    return (d - 1) / 3
+}
+pure fn __std_fmt_thousands_leading_group(x: int) -> int {
+    let d = __std_fmt_count_digits10(abs(x))
+    let r = d % 3
+    if r == 0 { return 3 }
+    return r
+}
+// Scientific notation exponent: floor(log10(|x|)); 0 for x == 0.
+pure fn __std_fmt_float_sci_exp(x: float) -> int {
+    if x == 0.0 { return 0 }
+    let mut v = if x < 0.0 { -x } else { x }
+    let mut e = 0
+    while v < 1.0 {
+        v = v * 10.0
+        e = e - 1
+    }
+    while v >= 10.0 {
+        v = v / 10.0
+        e = e + 1
+    }
+    return e
+}
+// Engineering notation exponent (multiple of 3); 0 for x == 0.
+pure fn __std_fmt_float_eng_exp(x: float) -> int {
+    if x == 0.0 { return 0 }
+    let mut v = if x < 0.0 { -x } else { x }
+    let mut e = 0
+    while v >= 1000.0 {
+        v = v / 1000.0
+        e = e + 3
+    }
+    while v < 1.0 {
+        v = v * 1000.0
+        e = e - 3
+    }
+    return e
+}
+// Total characters (sign included) needed to render x in `radix`.
+pure fn __std_fmt_int_radix_char_count(x: int, radix: int) -> int {
+    let d = __std_fmt_count_digits_base(x, radix)
+    if x < 0 { return d + 1 }
+    return d
+}
+// Max positive value representable with `digits` digits in `radix`.
+pure fn __std_fmt_max_int_digits(radix: int, digits: int) -> int {
+    if digits <= 0 or radix < 2 { return 0 }
+    let mut r = 1
+    let mut i = 0
+    while i < digits {
+        r = r * radix
+        i = i + 1
+    }
+    return r - 1
 }
 "#,
     },
