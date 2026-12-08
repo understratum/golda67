@@ -230,9 +230,12 @@ RFC 4648 Standard & URL-safe: `encoded_len, encoded_len_no_pad, decoded_max_len,
 encode_sextet, encode_sextet_url, decode_char, decode_char_url, is_valid_char,
 pack_triplet_sextets`
 
-**`std.fmt`** — 1 тип (`Io`), 7 функций
-`count_digits10, count_digits_hex, count_digits_bin, digit_to_char, char_to_digit,
-pad_needed, bytes_to_kib_ceil`
+**`std.fmt`** — 1 тип (`Io`), 22 функции
+`count_digits10, count_digits_hex, count_digits_bin, count_digits_oct, count_digits_base,
+digit_to_char, char_to_digit, pad_needed, center_left_pad, center_right_pad, align_pad, repeat_count,
+bytes_to_kib_ceil, bytes_to_human_unit, bytes_to_human_exp, bytes_to_human_value,
+thousands_sep_count, thousands_leading_group, float_sci_exp, float_eng_exp,
+int_radix_char_count, max_int_digits`
 
 **`std.zon`** — 4 функции (Zig Object Notation валидаторы)
 `is_ident_start, is_ident_cont, has_dot_brace_prefix, count_fields_hint`
