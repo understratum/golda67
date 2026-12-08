@@ -125,7 +125,7 @@ fn backedge_that_changes_the_divisor_kills_the_entry_fact(){
 }
 #[test]
 fn loop_bounds_are_independently_derived_not_taken_from_iterator_type(){
-    let mut test=p(fun("f",vec![ty(2,3)],0,Type::int(),vec![SirStmt::ForRange {iter_slot:0,start:i(0),end:i(4),body:vec![SirStmt::Expr(v(0))]},ret(i(0))]));
+    let mut test=p(fun("f",vec![ty(2,3)],0,Type::int(),vec![SirStmt::ForRange {iter_slot:0,start:i(0),end:i(4),body:vec![SirStmt::Expr(v(0))],is_parallel:false},ret(i(0))]));
     bad(&test,"declared refinement");test.funcs[0].locals[0].ty=ty(0,3);good(&test);
 }
 #[test]
@@ -211,7 +211,7 @@ fn native_signed_and_guarded_division_match_all_tiers(){
 
 #[test]
 fn implicit_range_writes_cannot_forge_a_nominal_enum(){
-    let mut test=p(fun("f",vec![Type::Enum("E".into())],0,Type::int(),vec![SirStmt::ForRange {iter_slot:0,start:i(0),end:i(3),body:vec![]},ret(i(0))]));
+    let mut test=p(fun("f",vec![Type::Enum("E".into())],0,Type::int(),vec![SirStmt::ForRange {iter_slot:0,start:i(0),end:i(3),body:vec![],is_parallel:false},ret(i(0))]));
     test.enums.push(EnumDef {name:"E".into(),variants:vec![("A".into(),0)],span:Span::new(0,0)});bad(&test,"range iterator");
 }
 #[test]
