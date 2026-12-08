@@ -2835,9 +2835,14 @@ pure fn __std_ini_eq_pos(line: str) -> int {
     StdModuleSpec {
         name: "path",
         category: "Systems & OS",
-        summary: "Zero-allocation POSIX/Windows path slicing (`basename`, `dirname`, `extension`)",
+        summary: "Zero-allocation POSIX/Windows path slicing, extension & ordering helpers",
         exported_types: &[],
-        exported_fns: &["is_sep", "is_absolute", "basename", "dirname", "extension"],
+        exported_fns: &[
+            "is_sep", "is_absolute", "basename", "dirname", "extension",
+            "filename", "strip_extension", "has_extension", "extension_index",
+            "last_index_of_sep", "has_trailing_sep", "is_hidden", "depth",
+            "common_prefix", "compare_order", "leading_sep_count", "is_root",
+        ],
         exported_consts: &[],
         golda_source: r#"
 pure fn __std_path_is_sep(b: int) -> bool { return b == 47 or b == 92 }
@@ -2876,6 +2881,132 @@ pure fn __std_path_extension(p: str) -> str {
         k = k - 1
     }
     return ""
+}
+pure fn __std_path_filename(p: str) -> str {
+    let bn = __std_path_basename(p)
+    let n = str_len(bn)
+    let mut k = n - 1
+    while k > 0 {
+        if str_byte_at(bn, k) == 46 { return str_slice(bn, 0, k) }
+        k = k - 1
+    }
+    return bn
+}
+pure fn __std_path_strip_extension(p: str) -> str {
+    let n = str_len(p)
+    if n == 0 { return p }
+    let mut s = -1
+    let mut k = n - 1
+    while k >= 0 {
+        if __std_path_is_sep(str_byte_at(p, k)) { s = k; break }
+        k = k - 1
+    }
+    let mut d = -1
+    let mut k = n - 1
+    while k > s {
+        if str_byte_at(p, k) == 46 { d = k; break }
+        k = k - 1
+    }
+    if d == -1 { return p }
+    if d <= s + 1 { return p }
+    return str_slice(p, 0, d)
+}
+pure fn __std_path_has_extension(p: str) -> bool {
+    let bn = __std_path_basename(p)
+    let n = str_len(bn)
+    let mut k = n - 1
+    while k > 0 {
+        if str_byte_at(bn, k) == 46 { return true }
+        k = k - 1
+    }
+    return false
+}
+pure fn __std_path_extension_index(p: str) -> int {
+    let n = str_len(p)
+    let mut s = -1
+    let mut k = n - 1
+    while k >= 0 {
+        if __std_path_is_sep(str_byte_at(p, k)) { s = k; break }
+        k = k - 1
+    }
+    let mut d = -1
+    let mut k = n - 1
+    while k > s {
+        if str_byte_at(p, k) == 46 { d = k; break }
+        k = k - 1
+    }
+    if d == -1 { return -1 }
+    if d <= s + 1 { return -1 }
+    return d
+}
+pure fn __std_path_last_index_of_sep(p: str) -> int {
+    let n = str_len(p)
+    let mut k = n - 1
+    while k >= 0 {
+        if __std_path_is_sep(str_byte_at(p, k)) { return k }
+        k = k - 1
+    }
+    return -1
+}
+pure fn __std_path_has_trailing_sep(p: str) -> bool {
+    let n = str_len(p)
+    if n == 0 { return false }
+    return __std_path_is_sep(str_byte_at(p, n - 1))
+}
+pure fn __std_path_is_hidden(p: str) -> bool {
+    let bn = __std_path_basename(p)
+    let n = str_len(bn)
+    if n == 0 { return false }
+    return str_byte_at(bn, 0) == 46
+}
+pure fn __std_path_depth(p: str) -> int {
+    let n = str_len(p)
+    let mut c = 0
+    let mut k = 0
+    while k < n {
+        if __std_path_is_sep(str_byte_at(p, k)) { c = c + 1 }
+        k = k + 1
+    }
+    return c
+}
+pure fn __std_path_common_prefix(a: str, b: str) -> str {
+    let na = str_len(a)
+    let nb = str_len(b)
+    let m = if na < nb { na } else { nb }
+    let mut k = 0
+    while k < m {
+        if str_byte_at(a, k) != str_byte_at(b, k) { return str_slice(a, 0, k) }
+        k = k + 1
+    }
+    return str_slice(a, 0, m)
+}
+pure fn __std_path_compare_order(a: str, b: str) -> int {
+    let na = str_len(a)
+    let nb = str_len(b)
+    let m = if na < nb { na } else { nb }
+    let mut k = 0
+    while k < m {
+        let ca = str_byte_at(a, k)
+        let cb = str_byte_at(b, k)
+        if ca < cb { return -1 }
+        if ca > cb { return 1 }
+        k = k + 1
+    }
+    if na < nb { return -1 }
+    if na > nb { return 1 }
+    return 0
+}
+pure fn __std_path_leading_sep_count(p: str) -> int {
+    let n = str_len(p)
+    let mut c = 0
+    while c < n and __std_path_is_sep(str_byte_at(p, c)) {
+        c = c + 1
+    }
+    return c
+}
+pure fn __std_path_is_root(p: str) -> bool {
+    if not __std_path_is_absolute(p) { return false }
+    return str_len(__std_path_basename(p)) == 0
 }
 "#,
     },

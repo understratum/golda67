@@ -6434,3 +6434,51 @@ fn test_std_stats_expanded_module() {
                     0.4\n4.0\ntrue\n2.0\n";
     assert_eq!(stdout, expected, "std.stats expanded module output diverged");
 }
+
+#[test]
+fn test_std_path_expanded_module() {
+    let src = r#"
+        fn main() -> int {
+            // ---- existing ----
+            println(std.path.is_sep(47))
+            println(std.path.is_absolute("/abs"))
+            println(std.path.basename("foo/bar.txt"))
+            println(std.path.dirname("foo/bar.txt"))
+            println(std.path.extension("foo/bar.txt"))
+            // ---- filename / extension helpers ----
+            println(std.path.filename("foo/bar.txt"))
+            println(std.path.strip_extension("foo/bar.txt"))
+            println(std.path.has_extension("foo/bar.txt"))
+            println(std.path.extension_index("foo/bar.txt"))
+            println(std.path.last_index_of_sep("foo/bar.txt"))
+            println(std.path.has_trailing_sep("foo/bar.txt/"))
+            println(std.path.is_hidden(".gitignore"))
+            println(std.path.depth("a/b/c"))
+            // ---- ordering / prefix ----
+            println(std.path.common_prefix("/usr/bin", "/usr/lib"))
+            println(std.path.compare_order("/usr/bin", "/usr/lib"))
+            println(std.path.leading_sep_count("//a"))
+            println(std.path.is_root("/"))
+            // ---- extra cases ----
+            println(std.path.is_absolute("C:/x"))
+            println(std.path.is_root("C:/"))
+            println(std.path.filename(".gitignore"))
+            println(std.path.strip_extension("archive.tar.gz"))
+            println(std.path.has_extension(".gitignore"))
+            println(std.path.is_hidden("foo/bar"))
+            println(std.path.compare_order("a", "a"))
+            println(std.path.common_prefix("abc", "abc"))
+            println(std.path.depth("/a/b"))
+            println(std.path.is_root("/home"))
+            return 0
+        }
+        "#;
+    let (code, stdout) = compile_and_run_linux(src, "std_path_expanded");
+    assert_eq!(code, 0, "path module program exited non-zero");
+    let expected = "true\ntrue\nbar.txt\nfoo\ntxt\n\
+                    bar\nfoo/bar\ntrue\n7\n3\n\
+                    true\ntrue\n2\n\
+                    /usr/\n-1\n2\ntrue\n\
+                    true\ntrue\n.gitignore\narchive.tar\nfalse\nfalse\n0\nabc\n2\nfalse\n";
+    assert_eq!(stdout, expected, "std.path expanded module output diverged");
+}
