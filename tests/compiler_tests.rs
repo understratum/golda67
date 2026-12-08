@@ -6383,3 +6383,54 @@ fn test_std_fmt_expanded_module() {
                     3\n2\n4\n1\n999\n255\n0\n";
     assert_eq!(stdout, expected, "std.fmt expanded module output diverged");
 }
+
+#[test]
+fn test_std_stats_expanded_module() {
+    let src = r#"
+        fn main() -> int {
+            let data = [2, 4, 4, 4, 5, 5, 7, 9]
+            let a = [1, 2, 3, 4, 5]
+            let b = [2, 4, 6, 8, 10]
+            let h = [1, 1, 2]
+            let r2 = [2, 2]
+            let ss = [1, 2, 3]
+
+            // ---- existing ----
+            println(std.stats.mean_f64(&data))
+            println(std.stats.variance_f64(&data))
+            println(std.stats.median_sorted(&data))
+            println(std.stats.range_span(&data))
+            // ---- basic moments / dispersion ----
+            println(std.stats.sum(&data))
+            println(std.stats.min_of(&data))
+            println(std.stats.max_of(&data))
+            println(std.stats.stddev_f64(&data))
+            println(std.stats.midrange_f64(&data))
+            println(std.stats.sum_squares_f64(&ss))
+            println(std.stats.rms_f64(&r2))
+            println(std.stats.harmonic_mean_f64(&h))
+            // ---- higher moments ----
+            println(std.stats.skewness_f64(&data))
+            println(std.stats.kurtosis_f64(&data))
+            // ---- percentiles / quartiles ----
+            println(std.stats.percentile_sorted(&data, 50))
+            println(std.stats.quartile_q1_sorted(&data))
+            println(std.stats.quartile_q3_sorted(&data))
+            println(std.stats.iqr_sorted(&data))
+            // ---- correlation ----
+            println(std.stats.coefficient_of_variation(&data))
+            println(std.stats.covariance_f64(&a, &b))
+            println(std.stats.pearson_r(&a, &b) > 0.999 and std.stats.pearson_r(&a, &b) < 1.001)
+            println(std.stats.zscore(&data, 9))
+            return 0
+        }
+        "#;
+    let (code, stdout) = compile_and_run_linux(src, "std_stats_expanded");
+    assert_eq!(code, 0, "stats module program exited non-zero");
+    let expected = "5.0\n4.0\n4.5\n7\n\
+                    40\n2\n9\n2.0\n5.5\n14.0\n2.0\n1.2\n\
+                    0.65625\n-0.21875\n\
+                    4.5\n4.0\n5.5\n1.5\n\
+                    0.4\n4.0\ntrue\n2.0\n";
+    assert_eq!(stdout, expected, "std.stats expanded module output diverged");
+}

@@ -3477,9 +3477,15 @@ pure fn __std_linalg_rat_add_den(n1: int, d1: int, n2: int, d2: int) -> int {
     StdModuleSpec {
         name: "stats",
         category: "Scientific, Graph & DSP",
-        summary: "Online Welford RunningStats, Histogram, mean, variance & median over slices",
+        summary: "Descriptive statistics over slices: moments, percentiles, dispersion, correlation",
         exported_types: &["RunningStats", "Histogram"],
-        exported_fns: &["mean_f64", "variance_f64", "median_sorted", "range_span"],
+        exported_fns: &[
+            "mean_f64", "variance_f64", "median_sorted", "range_span",
+            "sum", "min_of", "max_of", "stddev_f64", "midrange_f64", "sum_squares_f64",
+            "rms_f64", "harmonic_mean_f64", "skewness_f64", "kurtosis_f64",
+            "percentile_sorted", "quartile_q1_sorted", "quartile_q3_sorted", "iqr_sorted",
+            "coefficient_of_variation", "covariance_f64", "pearson_r", "zscore",
+        ],
         exported_consts: &[],
         golda_source: r#"
 struct RunningStats { count: int, mean: f64, m2: f64 }
@@ -3502,6 +3508,163 @@ fn __std_stats_variance_f64(data: &[int]) -> f64 {
         acc = acc + d * d
     }
     return acc / int_to_float(n)
+}
+fn __std_stats_sum(data: &[int]) -> int {
+    let n = len(data)
+    let mut s = 0
+    for i in 0..n { s = s + data[i] }
+    return s
+}
+fn __std_stats_min_of(data: &[int]) -> int {
+    let n = len(data)
+    if n == 0 { return 0 }
+    let mut lo = data[0]
+    for i in 1..n {
+        if data[i] < lo { lo = data[i] }
+    }
+    return lo
+}
+fn __std_stats_max_of(data: &[int]) -> int {
+    let n = len(data)
+    if n == 0 { return 0 }
+    let mut hi = data[0]
+    for i in 1..n {
+        if data[i] > hi { hi = data[i] }
+    }
+    return hi
+}
+fn __std_stats_stddev_f64(data: &[int]) -> f64 {
+    return fsqrt(__std_stats_variance_f64(data))
+}
+fn __std_stats_midrange_f64(data: &[int]) -> f64 {
+    let n = len(data)
+    if n == 0 { return 0.0 }
+    let lo = __std_stats_min_of(data)
+    let hi = __std_stats_max_of(data)
+    return (int_to_float(lo) + int_to_float(hi)) * 0.5
+}
+fn __std_stats_sum_squares_f64(data: &[int]) -> f64 {
+    let n = len(data)
+    if n == 0 { return 0.0 }
+    let mut acc = 0.0
+    for i in 0..n {
+        let v = int_to_float(data[i])
+        acc = acc + v * v
+    }
+    return acc
+}
+fn __std_stats_rms_f64(data: &[int]) -> f64 {
+    let n = len(data)
+    if n == 0 { return 0.0 }
+    return fsqrt(__std_stats_sum_squares_f64(data) / int_to_float(n))
+}
+fn __std_stats_harmonic_mean_f64(data: &[int]) -> f64 {
+    let n = len(data)
+    if n == 0 { return 0.0 }
+    let mut acc = 0.0
+    for i in 0..n {
+        let v = int_to_float(data[i])
+        if v == 0.0 { return 0.0 }
+        acc = acc + 1.0 / v
+    }
+    return int_to_float(n) / acc
+}
+fn __std_stats_skewness_f64(data: &[int]) -> f64 {
+    let n = len(data)
+    if n <= 2 { return 0.0 }
+    let mu = __std_stats_mean_f64(data)
+    let mut m2 = 0.0
+    let mut m3 = 0.0
+    for i in 0..n {
+        let d = int_to_float(data[i]) - mu
+        m2 = m2 + d * d
+        m3 = m3 + d * d * d
+    }
+    m2 = m2 / int_to_float(n)
+    m3 = m3 / int_to_float(n)
+    if m2 <= 0.0 { return 0.0 }
+    return m3 / (m2 * fsqrt(m2))
+}
+fn __std_stats_kurtosis_f64(data: &[int]) -> f64 {
+    let n = len(data)
+    if n <= 2 { return 0.0 }
+    let mu = __std_stats_mean_f64(data)
+    let mut m2 = 0.0
+    let mut m4 = 0.0
+    for i in 0..n {
+        let d = int_to_float(data[i]) - mu
+        m2 = m2 + d * d
+        let d2 = d * d
+        m4 = m4 + d2 * d2
+    }
+    m2 = m2 / int_to_float(n)
+    m4 = m4 / int_to_float(n)
+    if m2 <= 0.0 { return 0.0 }
+    return m4 / (m2 * m2) - 3.0
+}
+fn __std_stats_percentile_sorted(sorted: &[int], p: int) -> f64 {
+    let pv = clamp(p, 0, 100)
+    let n = len(sorted)
+    if n == 0 { return 0.0 }
+    if n == 1 { return int_to_float(sorted[0]) }
+    let span = n - 1
+    let num = pv * span
+    let lo = num / 100
+    let mut hi = lo + 1
+    if hi > span { hi = lo }
+    let frac = int_to_float(num % 100) / 100.0
+    return int_to_float(sorted[lo]) + frac * (int_to_float(sorted[hi]) - int_to_float(sorted[lo]))
+}
+fn __std_stats_quartile_q1_sorted(sorted: &[int]) -> f64 {
+    return __std_stats_percentile_sorted(sorted, 25)
+}
+fn __std_stats_quartile_q3_sorted(sorted: &[int]) -> f64 {
+    return __std_stats_percentile_sorted(sorted, 75)
+}
+fn __std_stats_iqr_sorted(sorted: &[int]) -> f64 {
+    return __std_stats_quartile_q3_sorted(sorted) - __std_stats_quartile_q1_sorted(sorted)
+}
+fn __std_stats_coefficient_of_variation(data: &[int]) -> f64 {
+    let n = len(data)
+    if n == 0 { return 0.0 }
+    let mu = __std_stats_mean_f64(data)
+    if mu == 0.0 { return 0.0 }
+    return __std_stats_stddev_f64(data) / fabs(mu)
+}
+fn __std_stats_covariance_f64(a: &[int], b: &[int]) -> f64 {
+    let na = len(a)
+    let nb = len(b)
+    let n = if na < nb { na } else { nb }
+    if n < 2 { return 0.0 }
+    let mut sa = 0
+    for i in 0..n { sa = sa + a[i] }
+    let mut sb = 0
+    for i in 0..n { sb = sb + b[i] }
+    let mu_a = int_to_float(sa) / int_to_float(n)
+    let mu_b = int_to_float(sb) / int_to_float(n)
+    let mut acc = 0.0
+    for i in 0..n {
+        let da = int_to_float(a[i]) - mu_a
+        let db = int_to_float(b[i]) - mu_b
+        acc = acc + da * db
+    }
+    return acc / int_to_float(n)
+}
+fn __std_stats_pearson_r(a: &[int], b: &[int]) -> f64 {
+    let cov = __std_stats_covariance_f64(a, b)
+    let sa = __std_stats_stddev_f64(a)
+    let sb = __std_stats_stddev_f64(b)
+    let denom = sa * sb
+    if denom <= 0.0 { return 0.0 }
+    return cov / denom
+}
+fn __std_stats_zscore(data: &[int], x: int) -> f64 {
+    let n = len(data)
+    if n == 0 { return 0.0 }
+    let mu = __std_stats_mean_f64(data)
+    let sd = __std_stats_stddev_f64(data)
+    if sd <= 0.0 { return 0.0 }
+    return (int_to_float(x) - mu) / sd
 }
 fn __std_stats_median_sorted(sorted: &[int]) -> f64 {
     let n = len(sorted)
