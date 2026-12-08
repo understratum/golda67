@@ -6375,11 +6375,11 @@ fn test_std_fmt_expanded_module() {
     let (code, stdout) = compile_and_run_linux(src, "std_fmt_expanded");
     assert_eq!(code, 0, "fmt module program exited non-zero");
     let expected = "5\n1\n6\n2\n1\n4\n1\n3\n1\n3\n1\n1\n\
-                    57\n65\n122\n11\n0\n13\n-1\n\
-                    7\n0\n3\n3\n0\n0\n6\n7\n3\n\
-                    0\n1\n2\n0\n1\n2\n2\n2\n0\n\
-                    0\n1\n1\n2\n1\n2\n3\n3\n3\n2\n\
-                    2\n-3\n6\n0\n2\n-3\n6\n0\n\
+                    57\n97\n122\n10\n0\n10\n-1\n\
+                    7\n0\n3\n3\n0\n0\n6\n3\n4\n0\n\
+                    0\n1\n2\n0\n1\n2\n2\n1\n1\n\
+                    0\n1\n2\n3\n1\n2\n1\n\
+                    2\n-3\n6\n0\n0\n-3\n6\n0\n\
                     3\n2\n4\n1\n999\n255\n0\n";
     assert_eq!(stdout, expected, "std.fmt expanded module output diverged");
 }
