@@ -450,8 +450,11 @@ MACHINE_AMD64, MACHINE_ARM64`)
 `vec2_dot, vec2_cross, vec3_dot, vec3_len, mat2_det, mat2_trace, complex_mul_re,
 complex_mul_im, complex_norm_sq, rat_norm_num, rat_norm_den, rat_add_num, rat_add_den`
 
-**`std.stats`** — 2 типа (`RunningStats, Histogram`), 4 функции
-`mean_f64, variance_f64, median_sorted, range_span`
+**`std.stats`** — 2 типа (`RunningStats, Histogram`), 22 функции
+`mean_f64, variance_f64, median_sorted, range_span, sum, min_of, max_of, stddev_f64, midrange_f64,
+sum_squares_f64, rms_f64, harmonic_mean_f64, skewness_f64, kurtosis_f64, percentile_sorted,
+quartile_q1_sorted, quartile_q3_sorted, iqr_sorted, coefficient_of_variation, covariance_f64,
+pearson_r, zscore`
 
 **`std.dsp`** — 5 функций
 `ema_step, hann_midpoint, hamming_endpoint, goertzel_step, soft_clip`
