@@ -6694,3 +6694,101 @@ fn test_std_rand_expanded_module() {
     let expected = "-1826313096650830037\n6255019084209693600\n9039304369632124197\n0\n8633297058295171728\n2085723870385664770\n3150886013\n1682680148\n101505506\n3604841764\n3346369443\n1\n1\n0\n2065550767\n359774081\n0.979465\n0.379846\n5581399165500443861\n13\n0\n0\n0\n3\n0\n1\n10\n20\n2152535661182045615\n2363307550280103809\n5337932413640079118\n2092789425003139053\n10\n40\n30\n50\n20\n";
     assert_eq!(stdout, expected, "std.rand expanded module output diverged");
 }
+
+#[test]
+fn test_std_fs_expanded_module() {
+    let src = r#"
+        fn main() -> int {
+            // ---- constants (comptime) ----
+            println(std.fs.O_RDONLY)
+            println(std.fs.O_WRONLY)
+            println(std.fs.SEEK_SET)
+            println(std.fs.SEEK_CUR)
+            println(std.fs.SEEK_END)
+            println(std.fs.REMOVE_FILE)
+            println(std.fs.REMOVE_DIR)
+            println(std.fs.FT_REG_FILE)
+            println(std.fs.FT_DIR)
+            println(std.fs.FT_SYMLINK)
+            // ---- setup: clean + create dir/files ----
+            let dir = "/tmp/golda_fs_it_test"
+            std.fs.remove("/tmp/golda_fs_it_test/a.txt", std.fs.REMOVE_FILE)
+            std.fs.remove("/tmp/golda_fs_it_test/b.txt", std.fs.REMOVE_FILE)
+            std.fs.remove("/tmp/golda_fs_it_test/c.txt", std.fs.REMOVE_FILE)
+            std.fs.remove(dir, std.fs.REMOVE_DIR)
+            std.fs.mkdir(dir, 448)
+            std.fs.write_text("/tmp/golda_fs_it_test/a.txt", "hello\nworld\n")
+            std.fs.write_text("/tmp/golda_fs_it_test/b.txt", "alpha\nbeta\n")
+            std.fs.write_text("/tmp/golda_fs_it_test/c.txt", "x")
+            // ---- path info ----
+            println(std.fs.exists("/tmp/golda_fs_it_test/a.txt"))
+            println(std.fs.exists("/tmp/golda_fs_it_test/nope.txt"))
+            println(std.fs.size("/tmp/golda_fs_it_test/a.txt"))
+            println(std.fs.size("/tmp/golda_fs_it_test/c.txt"))
+            // ---- read_text ----
+            let mut rbuf: [u8; 64] = [u8(0); 64]
+            let txt = std.fs.read_text("/tmp/golda_fs_it_test/a.txt", &mut rbuf)
+            println(txt)
+            // ---- stat ----
+            let mut sbuf: [u8; 144] = [u8(0); 144]
+            println(std.fs.lstat("/tmp/golda_fs_it_test/a.txt", &mut sbuf))
+            println(std.fs.stat_size(&sbuf))
+            println(std.fs.stat_is_file(&sbuf))
+            println(std.fs.stat_is_dir(&sbuf))
+            println(std.fs.lstat(dir, &mut sbuf))
+            println(std.fs.stat_is_dir(&sbuf))
+            println(std.fs.stat_is_file(&sbuf))
+            // ---- FileIter: byte iterator ----
+            let mut it = std.fs.file_iter_from_path("/tmp/golda_fs_it_test/c.txt", std.fs.O_RDONLY)
+            let mut bbuf: [u8; 8] = [u8(0); 8]
+            let b1 = std.fs.iter_next_byte(it, &mut bbuf)
+            println(std.fs.iter_item(b1))
+            let b2 = std.fs.iter_next_byte(b1, &mut bbuf)
+            println(std.fs.iter_item(b2))
+            println(std.fs.iter_eof(b2))
+            std.fs.iter_close(b2)
+            // ---- FileIter: chunk iterator ----
+            let mut cit = std.fs.file_iter_from_path("/tmp/golda_fs_it_test/a.txt", std.fs.O_RDONLY)
+            let mut cbuf: [u8; 8] = [u8(0); 8]
+            let c1 = std.fs.iter_next_chunk(cit, &mut cbuf)
+            println(std.fs.iter_item(c1))
+            let c2 = std.fs.iter_next_chunk(c1, &mut cbuf)
+            println(std.fs.iter_item(c2))
+            let c3 = std.fs.iter_next_chunk(c2, &mut cbuf)
+            println(std.fs.iter_eof(c3))
+            std.fs.iter_close(c3)
+            // ---- LineIter ----
+            let mut lit = std.fs.line_iter_from_path("/tmp/golda_fs_it_test/a.txt", std.fs.O_RDONLY)
+            let mut lbuf: [u8; 32] = [u8(0); 32]
+            let l1 = std.fs.line_next(lit, &mut lbuf)
+            println(std.fs.line_item(l1))
+            let l2 = std.fs.line_next(l1, &mut lbuf)
+            println(std.fs.line_item(l2))
+            let l3 = std.fs.line_next(l2, &mut lbuf)
+            println(std.fs.line_item(l3))
+            println(std.fs.line_eof(l3))
+            std.fs.line_close(l3)
+            // ---- DirIter (count of non-dot entries) ----
+            let mut dit = std.fs.dir_iter_from_path(dir)
+            let mut dbuf: [u8; 256] = [u8(0); 256]
+            let mut dcount = 0
+            let mut cur = dit
+            while std.fs.dir_eof(cur) == 0 {
+                cur = std.fs.dir_next(cur, &mut dbuf)
+                dcount = dcount + 1
+            }
+            println(dcount)
+            std.fs.dir_close(cur)
+            // ---- cleanup ----
+            std.fs.remove("/tmp/golda_fs_it_test/a.txt", std.fs.REMOVE_FILE)
+            std.fs.remove("/tmp/golda_fs_it_test/b.txt", std.fs.REMOVE_FILE)
+            std.fs.remove("/tmp/golda_fs_it_test/c.txt", std.fs.REMOVE_FILE)
+            std.fs.remove(dir, std.fs.REMOVE_DIR)
+            return 0
+        }
+        "#;
+    let (code, stdout) = compile_and_run_linux(src, "std_fs_expanded");
+    assert_eq!(code, 0, "fs module program exited non-zero");
+    let expected = "0\n1\n0\n1\n2\n0\n1\n8\n4\n10\ntrue\nfalse\n12\n1\nhello\nworld\n\n144\n12\n1\n0\n144\n1\n0\n120\n0\n1\n8\n4\n1\nhello\nworld\n\n1\n3\n";
+    assert_eq!(stdout, expected, "std.fs expanded module output diverged");
+}
