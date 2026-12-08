@@ -262,8 +262,10 @@ deg_to_rad, rad_to_deg, exp_approx, ln_approx, sin_rad, cos_rad, atan_approx,
 sigmoid, mod_inv, totient, is_square, catalan, lucas, tribonacci`
 (+ native-часть в §3.3: `abs, min, max, clamp, pow, isqrt, gcd, lcm, ...`)
 
-**`std.rand`** — 1 тип (`Random`), 5 функций
-`xorshift64star, pcg32_step, pcg32_output, wang_hash64, shuffle_slice`
+**`std.rand`** — 1 тип (`Random`), 16 функций
+`xorshift64star, pcg32_step, pcg32_output, wang_hash64, mulberry32, wang_hash32,
+next_bool, next_u32, next_float01, reseed, next_int_range, pick_index,
+chance, sample_two, fill_slice, shuffle_slice`
 
 **`std.simd`** — 5 функций (SWAR 8x8-bit)
 `suggest_vector_len_i64, suggest_vector_len_u8, swar_splat_u8, swar_add_u8x8,
