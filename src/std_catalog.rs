@@ -3969,9 +3969,9 @@ pure fn __std_color_blend_over(src: int, dst: int) -> int {
     let dr = __std_color_r(dst)
     let dg = __std_color_g(dst)
     let db = __std_color_b(dst)
-    let orr = (sr * sa + dr * dst_contrib) / out_a
-    let og = (sg * sa + dg * dst_contrib) / out_a
-    let ob = (sb * sa + db * dst_contrib) / out_a
+    let orr = div_or(sr * sa + dr * dst_contrib, out_a, 0)
+    let og = div_or(sg * sa + dg * dst_contrib, out_a, 0)
+    let ob = div_or(sb * sa + db * dst_contrib, out_a, 0)
     return __std_color_pack_rgba(orr, og, ob, out_a)
 }
 pure fn __std_color_with_alpha(c: int, alpha: int) -> int {
