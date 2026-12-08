@@ -4015,11 +4015,11 @@ pure fn __std_color_hsl_to_rgb(h: int, s: f64, l: f64) -> int {
     let mut gg = 0.0
     let mut bb = 0.0
     if hh < 1.0 { rr = c; gg = x; bb = 0.0 }
-    else if hh < 2.0 { rr = x; gg = c; bb = 0.0 }
-    else if hh < 3.0 { rr = 0.0; gg = c; bb = x }
-    else if hh < 4.0 { rr = 0.0; gg = x; bb = c }
-    else if hh < 5.0 { rr = x; gg = 0.0; bb = c }
-    else { rr = c; gg = 0.0; bb = x }
+    if hh >= 1.0 and hh < 2.0 { rr = x; gg = c; bb = 0.0 }
+    if hh >= 2.0 and hh < 3.0 { rr = 0.0; gg = c; bb = x }
+    if hh >= 3.0 and hh < 4.0 { rr = 0.0; gg = x; bb = c }
+    if hh >= 4.0 and hh < 5.0 { rr = x; gg = 0.0; bb = c }
+    if hh >= 5.0 { rr = c; gg = 0.0; bb = x }
     let r8 = float_to_int(fmin(fmax(rr + m, 0.0), 1.0) * 255.0)
     let g8 = float_to_int(fmin(fmax(gg + m, 0.0), 1.0) * 255.0)
     let b8 = float_to_int(fmin(fmax(bb + m, 0.0), 1.0) * 255.0)
