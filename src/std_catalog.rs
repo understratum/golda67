@@ -5311,6 +5311,58 @@ fn __std_fs_truncate_file(path: str, len: int) -> int {
     return r
 }
 
+// ---- LineIter cursor: reads one line (no trailing newline) into buf ----
+// Returns line length, -1 on EOF with no line, 0 for an empty line.
+fn __std_fs_line_next(fd: int, buf: &mut [u8]) -> int {
+    let cap = len(buf)
+    let mut total = 0
+    while total < cap {
+        let n = host_read(fd, buf, total, cap - total)
+        if n <= 0 {
+            if total == 0 { return -1 }
+            return total
+        }
+        let mut i = 0
+        while i < n {
+            if buf[total + i] == 10 {
+                buf[total + i] = 0
+                return total + i
+            }
+            i = i + 1
+        }
+        total = total + n
+    }
+    return total
+}
+
+// ---- DirIter cursor: reads a chunk, returns count of non-dot entries ----
+// Returns 0 on EOF. Linux getdents64 packs multiple dirent64 records; Windows
+// GWD1 returns one entry per call. '.' and '..' are skipped.
+fn __std_fs_dir_next(fd: int, buf: &mut [u8]) -> int {
+    let n = host_read_dir(fd, buf)
+    if n <= 0 { return 0 }
+    if __std_fs_is_windows_dir(buf) {
+        // Windows GWD1: one entry, name @24..n
+        let name = bytes_as_str(buf.slice(24, n))
+        if name.eq(".") or name.eq("..") { return 0 }
+        return 1
+    }
+    // Linux getdents64: packed dirent64 records
+    let mut ep = 0
+    let mut count = 0
+    while ep + 24 <= n {
+        let reclen = buf[ep + 16] + (buf[ep + 17] << 8)
+        if reclen <= 0 or ep + reclen > n { break }
+        let name_start = ep + 19
+        let limit = ep + reclen
+        let mut name_end = name_start
+        while name_end < limit and buf[name_end] != 0 { name_end = name_end + 1 }
+        let name = bytes_as_str(buf.slice(name_start, name_end))
+        if not name.eq(".") and not name.eq("..") { count = count + 1 }
+        ep = ep + reclen
+    }
+    return count
+}
 // ---- text helpers ----
 fn __std_fs_read_line(path: str, buf: &mut [u8]) -> str {
     let fd = host_open(path, 0)
@@ -5402,58 +5454,7 @@ fn __std_fs_file_next_chunk(fd: int, buf: &mut [u8]) -> int {
     return host_read(fd, buf, 0, len(buf))
 }
 
-// ---- LineIter cursor: reads one line (no trailing newline) into buf ----
-// Returns line length, -1 on EOF with no line, 0 for an empty line.
-fn __std_fs_line_next(fd: int, buf: &mut [u8]) -> int {
-    let cap = len(buf)
-    let mut total = 0
-    while total < cap {
-        let n = host_read(fd, buf, total, cap - total)
-        if n <= 0 {
-            if total == 0 { return -1 }
-            return total
-        }
-        let mut i = 0
-        while i < n {
-            if buf[total + i] == 10 {
-                buf[total + i] = 0
-                return total + i
-            }
-            i = i + 1
-        }
-        total = total + n
-    }
-    return total
-}
 
-// ---- DirIter cursor: reads a chunk, returns count of non-dot entries ----
-// Returns 0 on EOF. Linux getdents64 packs multiple dirent64 records; Windows
-// GWD1 returns one entry per call. '.' and '..' are skipped.
-fn __std_fs_dir_next(fd: int, buf: &mut [u8]) -> int {
-    let n = host_read_dir(fd, buf)
-    if n <= 0 { return 0 }
-    if __std_fs_is_windows_dir(buf) {
-        // Windows GWD1: one entry, name @24..n
-        let name = bytes_as_str(buf.slice(24, n))
-        if name.eq(".") or name.eq("..") { return 0 }
-        return 1
-    }
-    // Linux getdents64: packed dirent64 records
-    let mut ep = 0
-    let mut count = 0
-    while ep + 24 <= n {
-        let reclen = buf[ep + 16] + (buf[ep + 17] << 8)
-        if reclen <= 0 or ep + reclen > n { break }
-        let name_start = ep + 19
-        let limit = ep + reclen
-        let mut name_end = name_start
-        while name_end < limit and buf[name_end] != 0 { name_end = name_end + 1 }
-        let name = bytes_as_str(buf.slice(name_start, name_end))
-        if not name.eq(".") and not name.eq("..") { count = count + 1 }
-        ep = ep + reclen
-    }
-    return count
-}
 "#,
     },
 ];
