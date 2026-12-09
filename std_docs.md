@@ -160,8 +160,8 @@ golda std std.array_list     # тоже, что и `golda std array_list`
   `HostRenameNew` (atomic `renameat2(RENAME_NOREPLACE)`), `HostClockRead`.
 - Утилита: `WriteFile`, `FileExists`, `FileSize`.
 - `HostRun` — выполнение процесса (wait status / -errno).
-- **Также есть catalog-layer** `std.fs` (§4.7): 57 пользовательских обёрток, stat-декодеры,
-  итераторы (FileIter/LineIter/DirIter) и константы — над этими же интринсиками.
+- **Также есть catalog-layer** `std.fs` (§4.7): 37 пользовательских обёрток, кроссплатформенные
+  stat-декодеры, курсорные итераторы и константы — над этими же интринсиками.
 
 ### 3.12 `std.test` — тестирование
 `Assert`, `AssertEq`, `AssertNe`.
@@ -368,20 +368,18 @@ O_TRUNC, SIGINT, SIGTERM`
 **`std.start`** — 2 функции
 `default_mxcsr_ftz_daz` (инит MXCSR: FTZ+DAZ, RN), `abi_stack_alignment`
 
-**`std.fs`** — 57 функций, 15 констант, 3 типа (`FileIter`, `LineIter`, `DirIter`)
+**`std.fs`** — 37 функций, 15 констант (кроссплатформенный: Linux + Windows)
 Host-border-обёртки над интринсиками `std.fs` (§3.11): `open, open_dir, create, close,
 read_byte, write_byte, read, write, seek, truncate, read_dir, mkdir, remove, rename,
 rename_new, chmod`. Информация о путях: `exists, size, write_text, read_text`.
-Декодирование stat (144-byte stat): `lstat, fstat, stat_size, stat_mode, stat_type,
-stat_permissions, stat_inode, stat_links, stat_uid, stat_gid, stat_is_file, stat_is_dir,
-stat_is_symlink`. Итераторы (собственное состояние в структуре, буфер `&mut [u8]`
-от caller на каждом шаге):
-- `FileIter` (байты/чанки): `file_iter_from_fd, file_iter_from_path, iter_fill,
-  iter_next_byte, iter_next_chunk, iter_item, iter_pos, iter_eof, iter_close, iter_seek`.
-- `LineIter` (строки): `line_iter_from_fd, line_iter_from_path, line_next, line_item,
-  line_pos, line_eof, line_close`.
-- `DirIter` (entries директории, getdents64): `dir_iter_from_fd, dir_iter_from_path,
-  dir_next, dir_item, dir_item_type, dir_eof, dir_close`.
+Декодирование stat — **кроссплатформенное** (платформа определяется по magic-слову в
+буфере): Linux — 144-byte `struct stat`; Windows — 64-byte GWM1-рекорд.
+`lstat, fstat, stat_size, stat_mode, stat_type, stat_permissions, stat_inode, stat_links,
+stat_uid, stat_gid, stat_is_file, stat_is_dir, stat_is_symlink`.
+Итераторы — **курсорные** (fd + буфер `&mut [u8]` от caller; позиция fd авто-продвигается,
+структур-состояния нет): `file_next_byte` (байт или -1 EOF), `file_next_chunk` (кол-во
+байт, 0 = EOF), `line_next` (длина строки без `\n`, -1 = EOF), `dir_next` (кол-во
+non-dot entries в чанке, 0 = EOF; Linux getdents64 / Windows GWD1, `.`/`..` пропускаются).
 Константы: `O_RDONLY, O_WRONLY, SEEK_SET, SEEK_CUR, SEEK_END, REMOVE_FILE, REMOVE_DIR,
 FT_UNKNOWN, FT_FIFO, FT_CHAR_DEV, FT_DIR, FT_BLOCK_DEV, FT_REG_FILE, FT_SYMLINK, FT_SOCKET`.
 (+ native-часть в §3.11: `HostOpen, HostRead, HostWrite, ...`)
