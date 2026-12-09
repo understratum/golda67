@@ -5006,10 +5006,10 @@ pure fn __std_fs_dword(bytes: &[u8], at: int) -> int {
 }
 
 // ---- platform detection (pure) ----
-pure fn __std_fs_is_windows_stat(buf: &[u8]) -> int {
+pure fn __std_fs_is_windows_stat(buf: &[u8]) -> bool {
     return __std_fs_dword(buf, 0) == 827152199
 }
-pure fn __std_fs_is_windows_dir(buf: &[u8]) -> int {
+pure fn __std_fs_is_windows_dir(buf: &[u8]) -> bool {
     return __std_fs_dword(buf, 0) == 826562375
 }
 
@@ -5019,15 +5019,15 @@ pure fn __std_fs_is_windows_dir(buf: &[u8]) -> int {
 // Windows GWM1: attributes@8, file_index@16, size@24, links@32,
 //               FILETIME creation@40, access@48, write@56.
 pure fn __std_fs_stat_size(buf: &[u8]) -> int {
-    if __std_fs_is_windows_stat(buf) == 1 { return __std_fs_word(buf, 24) }
+    if __std_fs_is_windows_stat(buf) { return __std_fs_word(buf, 24) }
     return __std_fs_word(buf, 48)
 }
 pure fn __std_fs_stat_mode(buf: &[u8]) -> int {
-    if __std_fs_is_windows_stat(buf) == 1 { return 0 }
+    if __std_fs_is_windows_stat(buf) { return 0 }
     return __std_fs_dword(buf, 24)
 }
 pure fn __std_fs_stat_type(buf: &[u8]) -> int {
-    if __std_fs_is_windows_stat(buf) == 1 {
+    if __std_fs_is_windows_stat(buf) {
         let a = __std_fs_dword(buf, 8)
         if (a & 16) != 0 { return 4 }
         if (a & 1024) != 0 { return 10 }
@@ -5036,89 +5036,89 @@ pure fn __std_fs_stat_type(buf: &[u8]) -> int {
     return (__std_fs_dword(buf, 24) >> 12) & 15
 }
 pure fn __std_fs_stat_permissions(buf: &[u8]) -> int {
-    if __std_fs_is_windows_stat(buf) == 1 { return 0 }
+    if __std_fs_is_windows_stat(buf) { return 0 }
     return __std_fs_dword(buf, 24) & 4095
 }
 pure fn __std_fs_stat_inode(buf: &[u8]) -> int {
-    if __std_fs_is_windows_stat(buf) == 1 { return __std_fs_word(buf, 16) }
+    if __std_fs_is_windows_stat(buf) { return __std_fs_word(buf, 16) }
     return __std_fs_word(buf, 8)
 }
 pure fn __std_fs_stat_links(buf: &[u8]) -> int {
-    if __std_fs_is_windows_stat(buf) == 1 { return __std_fs_dword(buf, 32) }
+    if __std_fs_is_windows_stat(buf) { return __std_fs_dword(buf, 32) }
     return __std_fs_word(buf, 16)
 }
 pure fn __std_fs_stat_uid(buf: &[u8]) -> int {
-    if __std_fs_is_windows_stat(buf) == 1 { return 0 }
+    if __std_fs_is_windows_stat(buf) { return 0 }
     return __std_fs_dword(buf, 28)
 }
 pure fn __std_fs_stat_gid(buf: &[u8]) -> int {
-    if __std_fs_is_windows_stat(buf) == 1 { return 0 }
+    if __std_fs_is_windows_stat(buf) { return 0 }
     return __std_fs_dword(buf, 32)
 }
 pure fn __std_fs_stat_dev(buf: &[u8]) -> int {
-    if __std_fs_is_windows_stat(buf) == 1 { return 0 }
+    if __std_fs_is_windows_stat(buf) { return 0 }
     return __std_fs_word(buf, 0)
 }
 pure fn __std_fs_stat_rdev(buf: &[u8]) -> int {
-    if __std_fs_is_windows_stat(buf) == 1 { return 0 }
+    if __std_fs_is_windows_stat(buf) { return 0 }
     return __std_fs_word(buf, 36)
 }
 pure fn __std_fs_stat_blksize(buf: &[u8]) -> int {
-    if __std_fs_is_windows_stat(buf) == 1 { return 0 }
+    if __std_fs_is_windows_stat(buf) { return 0 }
     return __std_fs_word(buf, 56)
 }
 pure fn __std_fs_stat_blocks(buf: &[u8]) -> int {
-    if __std_fs_is_windows_stat(buf) == 1 { return 0 }
+    if __std_fs_is_windows_stat(buf) { return 0 }
     return __std_fs_word(buf, 64)
 }
 pure fn __std_fs_stat_atime(buf: &[u8]) -> int {
-    if __std_fs_is_windows_stat(buf) == 1 { return __std_fs_word(buf, 48) }
+    if __std_fs_is_windows_stat(buf) { return __std_fs_word(buf, 48) }
     return __std_fs_word(buf, 72)
 }
 pure fn __std_fs_stat_mtime(buf: &[u8]) -> int {
-    if __std_fs_is_windows_stat(buf) == 1 { return __std_fs_word(buf, 56) }
+    if __std_fs_is_windows_stat(buf) { return __std_fs_word(buf, 56) }
     return __std_fs_word(buf, 88)
 }
 pure fn __std_fs_stat_ctime(buf: &[u8]) -> int {
-    if __std_fs_is_windows_stat(buf) == 1 { return __std_fs_word(buf, 40) }
+    if __std_fs_is_windows_stat(buf) { return __std_fs_word(buf, 40) }
     return __std_fs_word(buf, 104)
 }
-pure fn __std_fs_stat_is_file(buf: &[u8]) -> int {
+pure fn __std_fs_stat_is_file(buf: &[u8]) -> bool {
     return __std_fs_stat_type(buf) == 8
 }
-pure fn __std_fs_stat_is_dir(buf: &[u8]) -> int {
+pure fn __std_fs_stat_is_dir(buf: &[u8]) -> bool {
     return __std_fs_stat_type(buf) == 4
 }
-pure fn __std_fs_stat_is_symlink(buf: &[u8]) -> int {
+pure fn __std_fs_stat_is_symlink(buf: &[u8]) -> bool {
     return __std_fs_stat_type(buf) == 10
 }
-pure fn __std_fs_stat_is_fifo(buf: &[u8]) -> int {
+pure fn __std_fs_stat_is_fifo(buf: &[u8]) -> bool {
     return __std_fs_stat_type(buf) == 1
 }
-pure fn __std_fs_stat_is_char_dev(buf: &[u8]) -> int {
+pure fn __std_fs_stat_is_char_dev(buf: &[u8]) -> bool {
     return __std_fs_stat_type(buf) == 2
 }
-pure fn __std_fs_stat_is_block_dev(buf: &[u8]) -> int {
+pure fn __std_fs_stat_is_block_dev(buf: &[u8]) -> bool {
     return __std_fs_stat_type(buf) == 6
 }
-pure fn __std_fs_stat_is_socket(buf: &[u8]) -> int {
+pure fn __std_fs_stat_is_socket(buf: &[u8]) -> bool {
     return __std_fs_stat_type(buf) == 12
 }
-pure fn __std_fs_stat_is_unknown(buf: &[u8]) -> int {
+pure fn __std_fs_stat_is_unknown(buf: &[u8]) -> bool {
     return __std_fs_stat_type(buf) == 0
 }
 
 // ---- mode / permission helpers (pure) ----
-pure fn __std_fs_mode_has_bits(mode: int, bits: int) -> int {
+pure fn __std_fs_mode_has_bits(mode: int, bits: int) -> bool {
     return (mode & bits) == bits
 }
-pure fn __std_fs_mode_is_readable(mode: int) -> int {
+pure fn __std_fs_mode_is_readable(mode: int) -> bool {
     return (mode & 292) != 0
 }
-pure fn __std_fs_mode_is_writable(mode: int) -> int {
+pure fn __std_fs_mode_is_writable(mode: int) -> bool {
     return (mode & 146) != 0
 }
-pure fn __std_fs_mode_is_executable(mode: int) -> int {
+pure fn __std_fs_mode_is_executable(mode: int) -> bool {
     return (mode & 73) != 0
 }
 
@@ -5168,19 +5168,19 @@ fn __std_fs_lstat_type(path: str, buf: &mut [u8]) -> int {
     if r < 0 { return -1 }
     return __std_fs_stat_type(buf)
 }
-fn __std_fs_lstat_is_file(path: str, buf: &mut [u8]) -> int {
+fn __std_fs_lstat_is_file(path: str, buf: &mut [u8]) -> bool {
     let r = host_lstat(path, buf)
-    if r < 0 { return 0 }
+    if r < 0 { return false }
     return __std_fs_stat_is_file(buf)
 }
-fn __std_fs_lstat_is_dir(path: str, buf: &mut [u8]) -> int {
+fn __std_fs_lstat_is_dir(path: str, buf: &mut [u8]) -> bool {
     let r = host_lstat(path, buf)
-    if r < 0 { return 0 }
+    if r < 0 { return false }
     return __std_fs_stat_is_dir(buf)
 }
-fn __std_fs_lstat_is_symlink(path: str, buf: &mut [u8]) -> int {
+fn __std_fs_lstat_is_symlink(path: str, buf: &mut [u8]) -> bool {
     let r = host_lstat(path, buf)
-    if r < 0 { return 0 }
+    if r < 0 { return false }
     return __std_fs_stat_is_symlink(buf)
 }
 fn __std_fs_fstat_size(fd: int, buf: &mut [u8]) -> int {
@@ -5193,36 +5193,36 @@ fn __std_fs_fstat_type(fd: int, buf: &mut [u8]) -> int {
     if r < 0 { return -1 }
     return __std_fs_stat_type(buf)
 }
-fn __std_fs_fstat_is_file(fd: int, buf: &mut [u8]) -> int {
+fn __std_fs_fstat_is_file(fd: int, buf: &mut [u8]) -> bool {
     let r = host_fstat(fd, buf)
-    if r < 0 { return 0 }
+    if r < 0 { return false }
     return __std_fs_stat_is_file(buf)
 }
-fn __std_fs_fstat_is_dir(fd: int, buf: &mut [u8]) -> int {
+fn __std_fs_fstat_is_dir(fd: int, buf: &mut [u8]) -> bool {
     let r = host_fstat(fd, buf)
-    if r < 0 { return 0 }
+    if r < 0 { return false }
     return __std_fs_stat_is_dir(buf)
 }
-fn __std_fs_fstat_is_symlink(fd: int, buf: &mut [u8]) -> int {
+fn __std_fs_fstat_is_symlink(fd: int, buf: &mut [u8]) -> bool {
     let r = host_fstat(fd, buf)
-    if r < 0 { return 0 }
+    if r < 0 { return false }
     return __std_fs_stat_is_symlink(buf)
 }
 
 // ---- file-type convenience (lstat + type check in one call) ----
-fn __std_fs_is_file(path: str, buf: &mut [u8]) -> int {
+fn __std_fs_is_file(path: str, buf: &mut [u8]) -> bool {
     let r = host_lstat(path, buf)
-    if r < 0 { return 0 }
+    if r < 0 { return false }
     return __std_fs_stat_is_file(buf)
 }
-fn __std_fs_is_dir(path: str, buf: &mut [u8]) -> int {
+fn __std_fs_is_dir(path: str, buf: &mut [u8]) -> bool {
     let r = host_lstat(path, buf)
-    if r < 0 { return 0 }
+    if r < 0 { return false }
     return __std_fs_stat_is_dir(buf)
 }
-fn __std_fs_is_symlink(path: str, buf: &mut [u8]) -> int {
+fn __std_fs_is_symlink(path: str, buf: &mut [u8]) -> bool {
     let r = host_lstat(path, buf)
-    if r < 0 { return 0 }
+    if r < 0 { return false }
     return __std_fs_stat_is_symlink(buf)
 }
 fn __std_fs_file_type(path: str, buf: &mut [u8]) -> int {
@@ -5432,7 +5432,7 @@ fn __std_fs_line_next(fd: int, buf: &mut [u8]) -> int {
 fn __std_fs_dir_next(fd: int, buf: &mut [u8]) -> int {
     let n = host_read_dir(fd, buf)
     if n <= 0 { return 0 }
-    if __std_fs_is_windows_dir(buf) == 1 {
+    if __std_fs_is_windows_dir(buf) {
         // Windows GWD1: one entry, name @24..n
         let name = bytes_as_str(buf.slice(24, n))
         if name.eq(".") or name.eq("..") { return 0 }
