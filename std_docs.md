@@ -160,8 +160,8 @@ golda std std.array_list     # тоже, что и `golda std array_list`
   `HostRenameNew` (atomic `renameat2(RENAME_NOREPLACE)`), `HostClockRead`.
 - Утилита: `WriteFile`, `FileExists`, `FileSize`.
 - `HostRun` — выполнение процесса (wait status / -errno).
-- **Также есть catalog-layer** `std.fs` (§4.7): 37 пользовательских обёрток, кроссплатформенные
-  stat-декодеры, курсорные итераторы и константы — над этими же интринсиками.
+- **Также есть catalog-layer** `std.fs` (§4.7): 86 пользовательских обёрток, кроссплатформенные
+  stat-декодеры, курсорные итераторы, бинарный/текстовый I/O и константы — над этими же интринсиками.
 
 ### 3.12 `std.test` — тестирование
 `Assert`, `AssertEq`, `AssertNe`.
@@ -368,20 +368,40 @@ O_TRUNC, SIGINT, SIGTERM`
 **`std.start`** — 2 функции
 `default_mxcsr_ftz_daz` (инит MXCSR: FTZ+DAZ, RN), `abi_stack_alignment`
 
-**`std.fs`** — 37 функций, 15 констант (кроссплатформенный: Linux + Windows)
+**`std.fs`** — 86 функций, 23 константы (кроссплатформенный: Linux + Windows)
 Host-border-обёртки над интринсиками `std.fs` (§3.11): `open, open_dir, create, close,
 read_byte, write_byte, read, write, seek, truncate, read_dir, mkdir, remove, rename,
 rename_new, chmod`. Информация о путях: `exists, size, write_text, read_text`.
 Декодирование stat — **кроссплатформенное** (платформа определяется по magic-слову в
-буфере): Linux — 144-byte `struct stat`; Windows — 64-byte GWM1-рекорд.
-`lstat, fstat, stat_size, stat_mode, stat_type, stat_permissions, stat_inode, stat_links,
-stat_uid, stat_gid, stat_is_file, stat_is_dir, stat_is_symlink`.
+буфере): Linux — 144-byte `struct stat` (dev@0, inode@8, links@16, mode@24, uid@28,
+gid@32, rdev@36, size@48, blksize@56, blocks@64, atim@72, mtim@88, ctim@104);
+Windows — 64-byte GWM1-рекорд (attributes@8, file_index@16, size@24, links@32,
+FILETIME creation@40 / access@48 / write@56).
+Поля stat: `stat_size, stat_mode, stat_type, stat_permissions, stat_inode, stat_links,
+stat_uid, stat_gid, stat_dev, stat_rdev, stat_blksize, stat_blocks, stat_atime,
+stat_mtime, stat_ctime`. Проверки типа: `stat_is_file, stat_is_dir, stat_is_symlink,
+stat_is_fifo, stat_is_char_dev, stat_is_block_dev, stat_is_socket, stat_is_unknown`.
+Утилиты режима (pure): `mode_has_bits, mode_is_readable, mode_is_writable,
+mode_is_executable` (биты 0o444/0o222/0o111 по всем трём группам).
+Утилиты типа пути (lstat + проверка): `is_file, is_dir, is_symlink, file_type`.
+Унифицированные lstat/fstat-обёртки: `lstat_size, lstat_type, lstat_is_file,
+lstat_is_dir, lstat_is_symlink, fstat_size, fstat_type, fstat_is_file, fstat_is_dir,
+fstat_is_symlink`.
+Seek: `tell, seek_start, seek_cur, seek_end`.
+Буферизованный I/O: `read_all` (заполняет буфер до капа/EOF), `write_all` (пишет
+count байт с учётом частичных записей), `read_n` (до count байт), `append_bytes`
+(открывает, seek-END, пишет).
+Файлы: `copy_file` (копирует через буфер, возвращает биты), `truncate_file`.
+Текст: `read_line` (первая строка файла), `count_lines` (кол-во строк).
+Директории: `dir_count` (общее кол-во non-dot entries).
+Бинарный little-endian: `read_u16, read_u32, read_u64, write_u16, write_u32, write_u64`.
 Итераторы — **курсорные** (fd + буфер `&mut [u8]` от caller; позиция fd авто-продвигается,
 структур-состояния нет): `file_next_byte` (байт или -1 EOF), `file_next_chunk` (кол-во
 байт, 0 = EOF), `line_next` (длина строки без `\n`, -1 = EOF), `dir_next` (кол-во
 non-dot entries в чанке, 0 = EOF; Linux getdents64 / Windows GWD1, `.`/`..` пропускаются).
 Константы: `O_RDONLY, O_WRONLY, SEEK_SET, SEEK_CUR, SEEK_END, REMOVE_FILE, REMOVE_DIR,
-FT_UNKNOWN, FT_FIFO, FT_CHAR_DEV, FT_DIR, FT_BLOCK_DEV, FT_REG_FILE, FT_SYMLINK, FT_SOCKET`.
+FT_UNKNOWN, FT_FIFO, FT_CHAR_DEV, FT_DIR, FT_BLOCK_DEV, FT_REG_FILE, FT_SYMLINK, FT_SOCKET,
+S_IFMT, S_IFREG, S_IFDIR, S_IFLNK, S_IFIFO, S_IFCHR, S_IFBLK, S_IFSOCK`.
 (+ native-часть в §3.11: `HostOpen, HostRead, HostWrite, ...`)
 
 ### 4.8 Networking & Web (3 модуля)
