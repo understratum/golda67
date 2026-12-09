@@ -6124,7 +6124,12 @@ impl SinglePassCompiler {
                     if let Type::Int(mut iv) = b.ty {
                         if let Some(ex) = fact.exact {
                             iv = Interval::range(ex, ex);
-                            b.comptime_val = Some(ComptimeVal::Int(ex as i64));
+                            // Only immutable bindings may be folded to a comptime
+                            // constant: a `mut` variable stays a live slot so it
+                            // remains a valid assignment target (E0015 guard).
+                            if !b.mutable {
+                                b.comptime_val = Some(ComptimeVal::Int(ex as i64));
+                            }
                         } else {
                             if let Some(lo) = fact.min_lo {
                                 iv.lo = iv.lo.max(lo);
