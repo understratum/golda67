@@ -5141,9 +5141,9 @@ fn __std_fs_rename_new(src: str, dst: str) -> int { return host_rename_new(src, 
 fn __std_fs_chmod(path: str, mode: int) -> int { return host_chmod(path, mode) }
 
 // ---- path info ----
-fn __std_fs_exists(path: str) -> int { return file_exists(path) }
+fn __std_fs_exists(path: str) -> bool { return file_exists(path) }
 fn __std_fs_size(path: str) -> int { return file_size(path) }
-fn __std_fs_write_text(path: str, text: str) -> int { return write_file(path, text) }
+fn __std_fs_write_text(path: str, text: str) -> bool { return write_file(path, text) }
 fn __std_fs_read_text(path: str, buf: &mut [u8]) -> str {
     let fd = host_open(path, 0)
     if fd < 0 { return "" }
