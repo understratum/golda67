@@ -4922,24 +4922,39 @@ fn __std_io_file_exists(path: str) -> bool {
     StdModuleSpec {
         name: "fs",
         category: "Systems & OS",
-        summary: "Host-border file I/O wrappers, cross-platform stat decoding, path info, byte/line/dir cursor iterators & FS constants",
+        summary: "Host-border file I/O wrappers, cross-platform stat/mode decoding, binary & text helpers, path info, cursor iterators & FS constants",
         exported_types: &[],
         exported_fns: &[
             "open", "open_dir", "create", "close", "read_byte", "write_byte", "read", "write", "seek", "truncate", "read_dir",
             "mkdir", "remove", "rename", "rename_new", "chmod",
             "exists", "size", "write_text", "read_text",
-            "lstat", "fstat", "stat_size", "stat_mode", "stat_type", "stat_permissions", "stat_inode", "stat_links", "stat_uid", "stat_gid", "stat_is_file", "stat_is_dir", "stat_is_symlink",
+            "lstat", "fstat",
+            "stat_size", "stat_mode", "stat_type", "stat_permissions", "stat_inode", "stat_links", "stat_uid", "stat_gid",
+            "stat_is_file", "stat_is_dir", "stat_is_symlink",
+            "stat_is_fifo", "stat_is_char_dev", "stat_is_block_dev", "stat_is_socket", "stat_is_unknown",
+            "stat_dev", "stat_rdev", "stat_blksize", "stat_blocks", "stat_atime", "stat_mtime", "stat_ctime",
+            "mode_has_bits", "mode_is_readable", "mode_is_writable", "mode_is_executable",
+            "is_file", "is_dir", "is_symlink", "file_type",
+            "tell", "seek_start", "seek_cur", "seek_end",
+            "read_all", "write_all", "read_n", "append_bytes",
+            "copy_file", "truncate_file",
+            "read_line", "count_lines", "dir_count",
+            "read_u16", "read_u32", "read_u64", "write_u16", "write_u32", "write_u64",
+            "lstat_size", "lstat_type", "lstat_is_file", "lstat_is_dir", "lstat_is_symlink",
+            "fstat_size", "fstat_type", "fstat_is_file", "fstat_is_dir", "fstat_is_symlink",
             "file_next_byte", "file_next_chunk", "line_next", "dir_next",
         ],
         exported_consts: &[
             "O_RDONLY", "O_WRONLY", "SEEK_SET", "SEEK_CUR", "SEEK_END", "REMOVE_FILE", "REMOVE_DIR",
             "FT_UNKNOWN", "FT_FIFO", "FT_CHAR_DEV", "FT_DIR", "FT_BLOCK_DEV", "FT_REG_FILE", "FT_SYMLINK", "FT_SOCKET",
+            "S_IFMT", "S_IFREG", "S_IFDIR", "S_IFLNK", "S_IFIFO", "S_IFCHR", "S_IFBLK", "S_IFSOCK",
         ],
         golda_source: r#"// std.fs — filesystem toolkit: host-border I/O wrappers, cross-platform
-// stat decoding, path info, and cursor-based iterators (byte / chunk / line /
-// directory). Iterators are cursor-style: each step takes the fd and a
-// caller-owned &mut [u8] buffer; the fd file position auto-advances, so no
-// struct state (and no struct field access) is required.
+// stat decoding, mode/permission helpers, binary read/write, text helpers,
+// path info, and cursor-based iterators (byte / chunk / line / directory).
+// Iterators are cursor-style: each step takes the fd and a caller-owned
+// &mut [u8] buffer; the fd file position auto-advances, so no struct state
+// (and no struct field access) is required.
 //
 // stat buffer layout is platform-specific; the platform is detected by magic:
 //   Linux  : 144-byte struct stat (host_lstat/host_fstat), no magic word.
@@ -4961,6 +4976,14 @@ const __STD_FS_FT_BLOCK_DEV: int = 6
 const __STD_FS_FT_REG_FILE: int = 8
 const __STD_FS_FT_SYMLINK: int = 10
 const __STD_FS_FT_SOCKET: int = 12
+const __STD_FS_S_IFMT: int = 61440
+const __STD_FS_S_IFREG: int = 32768
+const __STD_FS_S_IFDIR: int = 16384
+const __STD_FS_S_IFLNK: int = 40960
+const __STD_FS_S_IFIFO: int = 4096
+const __STD_FS_S_IFCHR: int = 8192
+const __STD_FS_S_IFBLK: int = 24576
+const __STD_FS_S_IFSOCK: int = 49152
 
 // ---- little-endian byte readers (pure) ----
 pure fn __std_fs_word(bytes: &[u8], at: int) -> int {
@@ -4991,8 +5014,10 @@ pure fn __std_fs_is_windows_dir(buf: &[u8]) -> int {
 }
 
 // ---- stat field accessors (pure; cross-platform) ----
-// Linux: mode@24, size@48, inode@8, links@16, uid@28, gid@32.
-// Windows GWM1: attributes@8, size@24, links@32, file_index@16.
+// Linux 144B: dev@0, inode@8, links@16, mode@24, uid@28, gid@32, rdev@36,
+//             size@48, blksize@56, blocks@64, atim@72, mtim@88, ctim@104.
+// Windows GWM1: attributes@8, file_index@16, size@24, links@32,
+//               FILETIME creation@40, access@48, write@56.
 pure fn __std_fs_stat_size(buf: &[u8]) -> int {
     if __std_fs_is_windows_stat(buf) == 1 { return __std_fs_word(buf, 24) }
     return __std_fs_word(buf, 48)
@@ -5005,7 +5030,7 @@ pure fn __std_fs_stat_type(buf: &[u8]) -> int {
     if __std_fs_is_windows_stat(buf) == 1 {
         let a = __std_fs_dword(buf, 8)
         if (a & 16) != 0 { return 4 }
-        if (a & 512) != 0 { return 10 }
+        if (a & 1024) != 0 { return 10 }
         return 8
     }
     return (__std_fs_dword(buf, 24) >> 12) & 15
@@ -5030,6 +5055,34 @@ pure fn __std_fs_stat_gid(buf: &[u8]) -> int {
     if __std_fs_is_windows_stat(buf) == 1 { return 0 }
     return __std_fs_dword(buf, 32)
 }
+pure fn __std_fs_stat_dev(buf: &[u8]) -> int {
+    if __std_fs_is_windows_stat(buf) == 1 { return 0 }
+    return __std_fs_word(buf, 0)
+}
+pure fn __std_fs_stat_rdev(buf: &[u8]) -> int {
+    if __std_fs_is_windows_stat(buf) == 1 { return 0 }
+    return __std_fs_word(buf, 36)
+}
+pure fn __std_fs_stat_blksize(buf: &[u8]) -> int {
+    if __std_fs_is_windows_stat(buf) == 1 { return 0 }
+    return __std_fs_word(buf, 56)
+}
+pure fn __std_fs_stat_blocks(buf: &[u8]) -> int {
+    if __std_fs_is_windows_stat(buf) == 1 { return 0 }
+    return __std_fs_word(buf, 64)
+}
+pure fn __std_fs_stat_atime(buf: &[u8]) -> int {
+    if __std_fs_is_windows_stat(buf) == 1 { return __std_fs_word(buf, 48) }
+    return __std_fs_word(buf, 72)
+}
+pure fn __std_fs_stat_mtime(buf: &[u8]) -> int {
+    if __std_fs_is_windows_stat(buf) == 1 { return __std_fs_word(buf, 56) }
+    return __std_fs_word(buf, 88)
+}
+pure fn __std_fs_stat_ctime(buf: &[u8]) -> int {
+    if __std_fs_is_windows_stat(buf) == 1 { return __std_fs_word(buf, 40) }
+    return __std_fs_word(buf, 104)
+}
 pure fn __std_fs_stat_is_file(buf: &[u8]) -> int {
     return __std_fs_stat_type(buf) == 8
 }
@@ -5038,6 +5091,35 @@ pure fn __std_fs_stat_is_dir(buf: &[u8]) -> int {
 }
 pure fn __std_fs_stat_is_symlink(buf: &[u8]) -> int {
     return __std_fs_stat_type(buf) == 10
+}
+pure fn __std_fs_stat_is_fifo(buf: &[u8]) -> int {
+    return __std_fs_stat_type(buf) == 1
+}
+pure fn __std_fs_stat_is_char_dev(buf: &[u8]) -> int {
+    return __std_fs_stat_type(buf) == 2
+}
+pure fn __std_fs_stat_is_block_dev(buf: &[u8]) -> int {
+    return __std_fs_stat_type(buf) == 6
+}
+pure fn __std_fs_stat_is_socket(buf: &[u8]) -> int {
+    return __std_fs_stat_type(buf) == 12
+}
+pure fn __std_fs_stat_is_unknown(buf: &[u8]) -> int {
+    return __std_fs_stat_type(buf) == 0
+}
+
+// ---- mode / permission helpers (pure) ----
+pure fn __std_fs_mode_has_bits(mode: int, bits: int) -> int {
+    return (mode & bits) == bits
+}
+pure fn __std_fs_mode_is_readable(mode: int) -> int {
+    return (mode & 292) != 0
+}
+pure fn __std_fs_mode_is_writable(mode: int) -> int {
+    return (mode & 146) != 0
+}
+pure fn __std_fs_mode_is_executable(mode: int) -> int {
+    return (mode & 73) != 0
 }
 
 // ---- host-border I/O wrappers ----
@@ -5074,6 +5156,240 @@ fn __std_fs_read_text(path: str, buf: &mut [u8]) -> str {
 // ---- stat entry points ----
 fn __std_fs_lstat(path: str, buf: &mut [u8]) -> int { return host_lstat(path, buf) }
 fn __std_fs_fstat(fd: int, buf: &mut [u8]) -> int { return host_fstat(fd, buf) }
+
+// ---- combined lstat/fstat convenience wrappers ----
+fn __std_fs_lstat_size(path: str, buf: &mut [u8]) -> int {
+    let r = host_lstat(path, buf)
+    if r < 0 { return -1 }
+    return __std_fs_stat_size(buf)
+}
+fn __std_fs_lstat_type(path: str, buf: &mut [u8]) -> int {
+    let r = host_lstat(path, buf)
+    if r < 0 { return -1 }
+    return __std_fs_stat_type(buf)
+}
+fn __std_fs_lstat_is_file(path: str, buf: &mut [u8]) -> int {
+    let r = host_lstat(path, buf)
+    if r < 0 { return 0 }
+    return __std_fs_stat_is_file(buf)
+}
+fn __std_fs_lstat_is_dir(path: str, buf: &mut [u8]) -> int {
+    let r = host_lstat(path, buf)
+    if r < 0 { return 0 }
+    return __std_fs_stat_is_dir(buf)
+}
+fn __std_fs_lstat_is_symlink(path: str, buf: &mut [u8]) -> int {
+    let r = host_lstat(path, buf)
+    if r < 0 { return 0 }
+    return __std_fs_stat_is_symlink(buf)
+}
+fn __std_fs_fstat_size(fd: int, buf: &mut [u8]) -> int {
+    let r = host_fstat(fd, buf)
+    if r < 0 { return -1 }
+    return __std_fs_stat_size(buf)
+}
+fn __std_fs_fstat_type(fd: int, buf: &mut [u8]) -> int {
+    let r = host_fstat(fd, buf)
+    if r < 0 { return -1 }
+    return __std_fs_stat_type(buf)
+}
+fn __std_fs_fstat_is_file(fd: int, buf: &mut [u8]) -> int {
+    let r = host_fstat(fd, buf)
+    if r < 0 { return 0 }
+    return __std_fs_stat_is_file(buf)
+}
+fn __std_fs_fstat_is_dir(fd: int, buf: &mut [u8]) -> int {
+    let r = host_fstat(fd, buf)
+    if r < 0 { return 0 }
+    return __std_fs_stat_is_dir(buf)
+}
+fn __std_fs_fstat_is_symlink(fd: int, buf: &mut [u8]) -> int {
+    let r = host_fstat(fd, buf)
+    if r < 0 { return 0 }
+    return __std_fs_stat_is_symlink(buf)
+}
+
+// ---- file-type convenience (lstat + type check in one call) ----
+fn __std_fs_is_file(path: str, buf: &mut [u8]) -> int {
+    let r = host_lstat(path, buf)
+    if r < 0 { return 0 }
+    return __std_fs_stat_is_file(buf)
+}
+fn __std_fs_is_dir(path: str, buf: &mut [u8]) -> int {
+    let r = host_lstat(path, buf)
+    if r < 0 { return 0 }
+    return __std_fs_stat_is_dir(buf)
+}
+fn __std_fs_is_symlink(path: str, buf: &mut [u8]) -> int {
+    let r = host_lstat(path, buf)
+    if r < 0 { return 0 }
+    return __std_fs_stat_is_symlink(buf)
+}
+fn __std_fs_file_type(path: str, buf: &mut [u8]) -> int {
+    let r = host_lstat(path, buf)
+    if r < 0 { return -1 }
+    return __std_fs_stat_type(buf)
+}
+
+// ---- seek helpers ----
+fn __std_fs_tell(fd: int) -> int { return host_seek(fd, 0, 1) }
+fn __std_fs_seek_start(fd: int, off: int) -> int { return host_seek(fd, off, 0) }
+fn __std_fs_seek_cur(fd: int, off: int) -> int { return host_seek(fd, off, 1) }
+fn __std_fs_seek_end(fd: int, off: int) -> int { return host_seek(fd, off, 2) }
+
+// ---- buffered read/write helpers ----
+// read_all: fills buf to capacity or EOF; returns total bytes read.
+fn __std_fs_read_all(fd: int, buf: &mut [u8]) -> int {
+    let cap = len(buf)
+    let mut total = 0
+    while total < cap {
+        let n = host_read(fd, buf, total, cap - total)
+        if n <= 0 { break }
+        total = total + n
+    }
+    return total
+}
+// write_all: writes count bytes from data[offset..]; returns bytes written.
+fn __std_fs_write_all(fd: int, data: &[u8], offset: int, count: int) -> int {
+    let mut done = 0
+    while done < count {
+        let n = host_write(fd, data, offset + done, count - done)
+        if n <= 0 { break }
+        done = done + n
+    }
+    return done
+}
+// read_n: reads up to count bytes (capped by buf capacity); returns bytes read.
+fn __std_fs_read_n(fd: int, buf: &mut [u8], count: int) -> int {
+    let cap = len(buf)
+    let mut total = 0
+    while total < count and total < cap {
+        let n = host_read(fd, buf, total, cap - total)
+        if n <= 0 { break }
+        total = total + n
+        if total >= count { break }
+    }
+    return total
+}
+// append_bytes: opens path for writing, seeks to end, writes data; returns n.
+fn __std_fs_append_bytes(path: str, data: &[u8]) -> int {
+    let fd = host_open(path, 1)
+    if fd < 0 { return -1 }
+    host_seek(fd, 0, 2)
+    let n = host_write(fd, data, 0, len(data))
+    host_close(fd)
+    return n
+}
+
+// ---- file copy / truncate-by-path ----
+// copy_file: copies src to dst through buf; returns bytes copied (-1 on error).
+fn __std_fs_copy_file(src: str, dst: str, buf: &mut [u8]) -> int {
+    let in_fd = host_open(src, 0)
+    if in_fd < 0 { return -1 }
+    let out_fd = host_open(dst, 1)
+    if out_fd < 0 {
+        host_close(in_fd)
+        return -1
+    }
+    let mut total = 0
+    while true {
+        let n = host_read(in_fd, buf, 0, len(buf))
+        if n <= 0 { break }
+        let w = host_write(out_fd, buf, 0, n)
+        if w <= 0 { break }
+        total = total + w
+    }
+    host_close(in_fd)
+    host_close(out_fd)
+    return total
+}
+fn __std_fs_truncate_file(path: str, len: int) -> int {
+    let fd = host_open(path, 1)
+    if fd < 0 { return -1 }
+    let r = host_truncate(fd, len)
+    host_close(fd)
+    return r
+}
+
+// ---- text helpers ----
+fn __std_fs_read_line(path: str, buf: &mut [u8]) -> str {
+    let fd = host_open(path, 0)
+    if fd < 0 { return "" }
+    let n = __std_fs_line_next(fd, buf)
+    host_close(fd)
+    if n <= 0 { return "" }
+    return bytes_as_str(buf.slice(0, n))
+}
+fn __std_fs_count_lines(path: str, buf: &mut [u8]) -> int {
+    let fd = host_open(path, 0)
+    if fd < 0 { return -1 }
+    let mut count = 0
+    while true {
+        let n = __std_fs_line_next(fd, buf)
+        if n < 0 { break }
+        count = count + 1
+    }
+    host_close(fd)
+    return count
+}
+
+// ---- directory helpers ----
+// dir_count: total non-dot entries in the directory; -1 if it cannot be opened.
+fn __std_fs_dir_count(path: str, buf: &mut [u8]) -> int {
+    let fd = host_open_dir(path)
+    if fd < 0 { return -1 }
+    let mut count = 0
+    while true {
+        let n = __std_fs_dir_next(fd, buf)
+        if n == 0 { break }
+        count = count + n
+    }
+    host_close(fd)
+    return count
+}
+
+// ---- binary little-endian read/write ----
+fn __std_fs_read_u16(fd: int, buf: &mut [u8]) -> int {
+    let n = host_read(fd, buf, 0, 2)
+    if n < 2 { return -1 }
+    return buf[0] + (buf[1] << 8)
+}
+fn __std_fs_read_u32(fd: int, buf: &mut [u8]) -> int {
+    let n = host_read(fd, buf, 0, 4)
+    if n < 4 { return -1 }
+    return buf[0] + (buf[1] << 8) + (buf[2] << 16) + (buf[3] << 24)
+}
+fn __std_fs_read_u64(fd: int, buf: &mut [u8]) -> int {
+    let n = host_read(fd, buf, 0, 8)
+    if n < 8 { return -1 }
+    let mut v = 0
+    let mut i = 0
+    while i < 8 {
+        v = v | (i64(buf[i]) << (i * 8))
+        i = i + 1
+    }
+    return v
+}
+fn __std_fs_write_u16(fd: int, value: int, buf: &mut [u8]) -> int {
+    buf[0] = value & 255
+    buf[1] = (value >> 8) & 255
+    return host_write(fd, buf, 0, 2)
+}
+fn __std_fs_write_u32(fd: int, value: int, buf: &mut [u8]) -> int {
+    buf[0] = value & 255
+    buf[1] = (value >> 8) & 255
+    buf[2] = (value >> 16) & 255
+    buf[3] = (value >> 24) & 255
+    return host_write(fd, buf, 0, 4)
+}
+fn __std_fs_write_u64(fd: int, value: int, buf: &mut [u8]) -> int {
+    let mut i = 0
+    while i < 8 {
+        buf[i] = (value >> (i * 8)) & 255
+        i = i + 1
+    }
+    return host_write(fd, buf, 0, 8)
+}
 
 // ---- FileIter cursor: byte / chunk ----
 // The fd file position auto-advances on each host_read.
