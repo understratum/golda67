@@ -4922,25 +4922,30 @@ fn __std_io_file_exists(path: str) -> bool {
     StdModuleSpec {
         name: "fs",
         category: "Systems & OS",
-        summary: "Host-border file I/O wrappers, stat decoding, path info, byte/line/dir iterators & FS constants",
-        exported_types: &["FileIter", "LineIter", "DirIter"],
+        summary: "Host-border file I/O wrappers, cross-platform stat decoding, path info, byte/line/dir cursor iterators & FS constants",
+        exported_types: &[],
         exported_fns: &[
             "open", "open_dir", "create", "close", "read_byte", "write_byte", "read", "write", "seek", "truncate", "read_dir",
             "mkdir", "remove", "rename", "rename_new", "chmod",
             "exists", "size", "write_text", "read_text",
             "lstat", "fstat", "stat_size", "stat_mode", "stat_type", "stat_permissions", "stat_inode", "stat_links", "stat_uid", "stat_gid", "stat_is_file", "stat_is_dir", "stat_is_symlink",
-            "file_iter_from_fd", "file_iter_from_path", "iter_fill", "iter_next_byte", "iter_next_chunk", "iter_item", "iter_pos", "iter_eof", "iter_close", "iter_seek",
-            "line_iter_from_fd", "line_iter_from_path", "line_next", "line_item", "line_pos", "line_eof", "line_close",
-            "dir_iter_from_fd", "dir_iter_from_path", "dir_next", "dir_item", "dir_item_type", "dir_eof", "dir_close",
+            "file_next_byte", "file_next_chunk", "line_next", "dir_next",
         ],
         exported_consts: &[
             "O_RDONLY", "O_WRONLY", "SEEK_SET", "SEEK_CUR", "SEEK_END", "REMOVE_FILE", "REMOVE_DIR",
             "FT_UNKNOWN", "FT_FIFO", "FT_CHAR_DEV", "FT_DIR", "FT_BLOCK_DEV", "FT_REG_FILE", "FT_SYMLINK", "FT_SOCKET",
         ],
-        golda_source: r#"// std.fs — filesystem toolkit: host-border I/O wrappers, stat decoding,
-// path info, and stateful iterators (byte / chunk / line / directory).
-// Iterators carry their own state in a struct; the caller supplies a
-// caller-owned mutable byte buffer (`&mut [u8]`) to each `next` step.
+        golda_source: r#"// std.fs — filesystem toolkit: host-border I/O wrappers, cross-platform
+// stat decoding, path info, and cursor-based iterators (byte / chunk / line /
+// directory). Iterators are cursor-style: each step takes the fd and a
+// caller-owned &mut [u8] buffer; the fd file position auto-advances, so no
+// struct state (and no struct field access) is required.
+//
+// stat buffer layout is platform-specific; the platform is detected by magic:
+//   Linux  : 144-byte struct stat (host_lstat/host_fstat), no magic word.
+//   Windows: 64-byte GWM1 record; magic dword @0 == 827152199 (0x314d5747).
+// Directory records are detected similarly: Linux getdents64 (packed dirent64)
+// vs Windows GWD1 (one entry, magic dword @0 == 826562375).
 const __STD_FS_O_RDONLY: int = 0
 const __STD_FS_O_WRONLY: int = 1
 const __STD_FS_SEEK_SET: int = 0
@@ -4956,10 +4961,6 @@ const __STD_FS_FT_BLOCK_DEV: int = 6
 const __STD_FS_FT_REG_FILE: int = 8
 const __STD_FS_FT_SYMLINK: int = 10
 const __STD_FS_FT_SOCKET: int = 12
-
-struct FileIter { fd: int, pos: int, buf_len: int, buf_pos: int, item: int, done: int }
-struct LineIter { fd: int, pos: int, line_end: int, item: str, done: int }
-struct DirIter { fd: int, entry_pos: int, buf_len: int, item: str, item2: int, done: int }
 
 // ---- little-endian byte readers (pure) ----
 pure fn __std_fs_word(bytes: &[u8], at: int) -> int {
@@ -4981,18 +4982,63 @@ pure fn __std_fs_dword(bytes: &[u8], at: int) -> int {
     return v
 }
 
-// ---- stat field accessors (pure; 144-byte Linux x86-64 stat) ----
-pure fn __std_fs_stat_size(buf: &[u8]) -> int { return __std_fs_word(buf, 48) }
-pure fn __std_fs_stat_mode(buf: &[u8]) -> int { return __std_fs_dword(buf, 24) }
-pure fn __std_fs_stat_type(buf: &[u8]) -> int { return (__std_fs_dword(buf, 24) >> 12) & 15 }
-pure fn __std_fs_stat_permissions(buf: &[u8]) -> int { return __std_fs_dword(buf, 24) & 4095 }
-pure fn __std_fs_stat_inode(buf: &[u8]) -> int { return __std_fs_word(buf, 8) }
-pure fn __std_fs_stat_links(buf: &[u8]) -> int { return __std_fs_word(buf, 16) }
-pure fn __std_fs_stat_uid(buf: &[u8]) -> int { return __std_fs_dword(buf, 28) }
-pure fn __std_fs_stat_gid(buf: &[u8]) -> int { return __std_fs_dword(buf, 32) }
-pure fn __std_fs_stat_is_file(buf: &[u8]) -> int { return __std_fs_stat_type(buf) == 8 }
-pure fn __std_fs_stat_is_dir(buf: &[u8]) -> int { return __std_fs_stat_type(buf) == 4 }
-pure fn __std_fs_stat_is_symlink(buf: &[u8]) -> int { return __std_fs_stat_type(buf) == 10 }
+// ---- platform detection (pure) ----
+pure fn __std_fs_is_windows_stat(buf: &[u8]) -> int {
+    return __std_fs_dword(buf, 0) == 827152199
+}
+pure fn __std_fs_is_windows_dir(buf: &[u8]) -> int {
+    return __std_fs_dword(buf, 0) == 826562375
+}
+
+// ---- stat field accessors (pure; cross-platform) ----
+// Linux: mode@24, size@48, inode@8, links@16, uid@28, gid@32.
+// Windows GWM1: attributes@8, size@24, links@32, file_index@16.
+pure fn __std_fs_stat_size(buf: &[u8]) -> int {
+    if __std_fs_is_windows_stat(buf) == 1 { return __std_fs_word(buf, 24) }
+    return __std_fs_word(buf, 48)
+}
+pure fn __std_fs_stat_mode(buf: &[u8]) -> int {
+    if __std_fs_is_windows_stat(buf) == 1 { return 0 }
+    return __std_fs_dword(buf, 24)
+}
+pure fn __std_fs_stat_type(buf: &[u8]) -> int {
+    if __std_fs_is_windows_stat(buf) == 1 {
+        let a = __std_fs_dword(buf, 8)
+        if (a & 16) != 0 { return 4 }
+        if (a & 512) != 0 { return 10 }
+        return 8
+    }
+    return (__std_fs_dword(buf, 24) >> 12) & 15
+}
+pure fn __std_fs_stat_permissions(buf: &[u8]) -> int {
+    if __std_fs_is_windows_stat(buf) == 1 { return 0 }
+    return __std_fs_dword(buf, 24) & 4095
+}
+pure fn __std_fs_stat_inode(buf: &[u8]) -> int {
+    if __std_fs_is_windows_stat(buf) == 1 { return __std_fs_word(buf, 16) }
+    return __std_fs_word(buf, 8)
+}
+pure fn __std_fs_stat_links(buf: &[u8]) -> int {
+    if __std_fs_is_windows_stat(buf) == 1 { return __std_fs_dword(buf, 32) }
+    return __std_fs_word(buf, 16)
+}
+pure fn __std_fs_stat_uid(buf: &[u8]) -> int {
+    if __std_fs_is_windows_stat(buf) == 1 { return 0 }
+    return __std_fs_dword(buf, 28)
+}
+pure fn __std_fs_stat_gid(buf: &[u8]) -> int {
+    if __std_fs_is_windows_stat(buf) == 1 { return 0 }
+    return __std_fs_dword(buf, 32)
+}
+pure fn __std_fs_stat_is_file(buf: &[u8]) -> int {
+    return __std_fs_stat_type(buf) == 8
+}
+pure fn __std_fs_stat_is_dir(buf: &[u8]) -> int {
+    return __std_fs_stat_type(buf) == 4
+}
+pure fn __std_fs_stat_is_symlink(buf: &[u8]) -> int {
+    return __std_fs_stat_type(buf) == 10
+}
 
 // ---- host-border I/O wrappers ----
 fn __std_fs_open(path: str, flags: int) -> int { return host_open(path, flags) }
@@ -5008,163 +5054,90 @@ fn __std_fs_truncate(fd: int, len: int) -> int { return host_truncate(fd, len) }
 fn __std_fs_read_dir(fd: int, buf: &mut [u8]) -> int { return host_read_dir(fd, buf) }
 fn __std_fs_mkdir(path: str, mode: int) -> int { return host_mkdir(path, mode) }
 fn __std_fs_remove(path: str, kind: int) -> int { return host_remove(path, kind) }
-fn __std_fs_rename(old: str, new: str) -> int { return host_rename(old, new) }
-fn __std_fs_rename_new(old: str, new: str) -> int { return host_rename_new(old, new) }
+fn __std_fs_rename(src: str, dst: str) -> int { return host_rename(src, dst) }
+fn __std_fs_rename_new(src: str, dst: str) -> int { return host_rename_new(src, dst) }
 fn __std_fs_chmod(path: str, mode: int) -> int { return host_chmod(path, mode) }
 
 // ---- path info ----
-fn __std_fs_exists(path: str) -> bool { return file_exists(path) }
+fn __std_fs_exists(path: str) -> int { return file_exists(path) }
 fn __std_fs_size(path: str) -> int { return file_size(path) }
 fn __std_fs_write_text(path: str, text: str) -> int { return write_file(path, text) }
 fn __std_fs_read_text(path: str, buf: &mut [u8]) -> str {
     let fd = host_open(path, 0)
     if fd < 0 { return "" }
     let n = host_read(fd, buf, 0, len(buf))
-    let s = if n > 0 { bytes_as_str(buf.slice(0, n)) } else { "" }
     host_close(fd)
-    return s
+    if n <= 0 { return "" }
+    return bytes_as_str(buf.slice(0, n))
 }
 
-// ---- stat syscalls ----
+// ---- stat entry points ----
 fn __std_fs_lstat(path: str, buf: &mut [u8]) -> int { return host_lstat(path, buf) }
 fn __std_fs_fstat(fd: int, buf: &mut [u8]) -> int { return host_fstat(fd, buf) }
 
-// ---- FileIter: byte / chunk iterator ----
-fn __std_fs_file_iter_from_fd(fd: int) -> FileIter {
-    return new FileIter { fd: fd, pos: 0, buf_len: 0, buf_pos: 0, item: 0, done: 0 }
+// ---- FileIter cursor: byte / chunk ----
+// The fd file position auto-advances on each host_read.
+fn __std_fs_file_next_byte(fd: int, buf: &mut [u8]) -> int {
+    let n = host_read(fd, buf, 0, 1)
+    if n <= 0 { return -1 }
+    return buf[0]
 }
-fn __std_fs_file_iter_from_path(path: str, flags: int) -> FileIter {
-    let fd = host_open(path, flags)
-    if fd < 0 {
-        return new FileIter { fd: 0, pos: 0, buf_len: 0, buf_pos: 0, item: 0, done: 1 }
-    }
-    return new FileIter { fd: fd, pos: 0, buf_len: 0, buf_pos: 0, item: 0, done: 0 }
-}
-fn __std_fs_iter_fill(it: FileIter, buf: &mut [u8]) -> FileIter {
-    if it.done != 0 { return it }
-    let n = host_read(it.fd, buf, 0, len(buf))
-    if n <= 0 {
-        return new FileIter { fd: it.fd, pos: it.pos, buf_len: 0, buf_pos: 0, item: it.item, done: 1 }
-    }
-    return new FileIter { fd: it.fd, pos: it.pos + n, buf_len: n, buf_pos: 0, item: it.item, done: 0 }
-}
-fn __std_fs_iter_next_byte(it: FileIter, buf: &mut [u8]) -> FileIter {
-    if it.done != 0 { return it }
-    if it.buf_pos < it.buf_len {
-        let b = buf[it.buf_pos]
-        return new FileIter { fd: it.fd, pos: it.pos, buf_len: it.buf_len, buf_pos: it.buf_pos + 1, item: b, done: 0 }
-    }
-    let filled = __std_fs_iter_fill(it, buf)
-    if filled.done != 0 or filled.buf_len <= 0 { return filled }
-    return new FileIter { fd: filled.fd, pos: filled.pos, buf_len: filled.buf_len, buf_pos: 1, item: buf[0], done: 0 }
-}
-fn __std_fs_iter_next_chunk(it: FileIter, buf: &mut [u8]) -> FileIter {
-    let filled = __std_fs_iter_fill(it, buf)
-    if filled.done != 0 {
-        return new FileIter { fd: filled.fd, pos: filled.pos, buf_len: 0, buf_pos: 0, item: 0, done: 1 }
-    }
-    return new FileIter { fd: filled.fd, pos: filled.pos, buf_len: filled.buf_len, buf_pos: 0, item: filled.buf_len, done: 0 }
-}
-fn __std_fs_iter_item(it: FileIter) -> int { return it.item }
-fn __std_fs_iter_pos(it: FileIter) -> int { return it.pos }
-fn __std_fs_iter_eof(it: FileIter) -> int { return it.done }
-fn __std_fs_iter_close(it: FileIter) -> int { return host_close(it.fd) }
-fn __std_fs_iter_seek(it: FileIter, offset: int, whence: int) -> FileIter {
-    let np = host_seek(it.fd, offset, whence)
-    if np < 0 {
-        return new FileIter { fd: it.fd, pos: it.pos, buf_len: 0, buf_pos: 0, item: it.item, done: 1 }
-    }
-    return new FileIter { fd: it.fd, pos: np, buf_len: 0, buf_pos: 0, item: it.item, done: 0 }
+fn __std_fs_file_next_chunk(fd: int, buf: &mut [u8]) -> int {
+    return host_read(fd, buf, 0, len(buf))
 }
 
-// ---- LineIter: line iterator ----
-fn __std_fs_line_iter_from_fd(fd: int) -> LineIter {
-    return new LineIter { fd: fd, pos: 0, line_end: 0, item: "", done: 0 }
-}
-fn __std_fs_line_iter_from_path(path: str, flags: int) -> LineIter {
-    let fd = host_open(path, flags)
-    if fd < 0 {
-        return new LineIter { fd: 0, pos: 0, line_end: 0, item: "", done: 1 }
-    }
-    return new LineIter { fd: fd, pos: 0, line_end: 0, item: "", done: 0 }
-}
-fn __std_fs_line_next(it: LineIter, buf: &mut [u8]) -> LineIter {
-    if it.done != 0 { return it }
+// ---- LineIter cursor: reads one line (no trailing newline) into buf ----
+// Returns line length, -1 on EOF with no line, 0 for an empty line.
+fn __std_fs_line_next(fd: int, buf: &mut [u8]) -> int {
     let cap = len(buf)
-    let mut line_end = 0
-    let mut pos = it.pos
-    let mut done = 0
-    let mut found = 0
-    while line_end < cap {
-        let n = host_read(it.fd, buf, 0, 1)
-        if n <= 0 { done = 1; break }
-        pos = pos + 1
-        let b = buf[0]
-        if b == 10 { found = 1; break }
-        buf[line_end] = b
-        line_end = line_end + 1
-    }
-    if found == 0 and done == 0 and line_end >= cap { done = 1 }
-    let item = bytes_as_str(buf.slice(0, line_end))
-    return new LineIter { fd: it.fd, pos: pos, line_end: 0, item: item, done: done }
-}
-fn __std_fs_line_item(it: LineIter) -> str { return it.item }
-fn __std_fs_line_pos(it: LineIter) -> int { return it.pos }
-fn __std_fs_line_eof(it: LineIter) -> int { return it.done }
-fn __std_fs_line_close(it: LineIter) -> int { return host_close(it.fd) }
-
-// ---- DirIter: directory entry iterator ----
-fn __std_fs_dir_iter_from_fd(fd: int) -> DirIter {
-    return new DirIter { fd: fd, entry_pos: 0, buf_len: 0, item: "", item2: 0, done: 0 }
-}
-fn __std_fs_dir_iter_from_path(path: str) -> DirIter {
-    let fd = host_open_dir(path)
-    if fd < 0 {
-        return new DirIter { fd: 0, entry_pos: 0, buf_len: 0, item: "", item2: 0, done: 1 }
-    }
-    return new DirIter { fd: fd, entry_pos: 0, buf_len: 0, item: "", item2: 0, done: 0 }
-}
-fn __std_fs_dir_next(it: DirIter, buf: &mut [u8]) -> DirIter {
-    let mut cur = it
-    while cur.done == 0 {
-        let mut ep = cur.entry_pos
-        let mut blen = cur.buf_len
-        if ep >= blen {
-            let n = host_read_dir(cur.fd, buf)
-            if n <= 0 {
-                return new DirIter { fd: cur.fd, entry_pos: 0, buf_len: 0, item: "", item2: 0, done: 1 }
+    let mut total = 0
+    while total < cap {
+        let n = host_read(fd, buf, total, cap - total)
+        if n <= 0 {
+            if total == 0 { return -1 }
+            return total
+        }
+        let mut i = 0
+        while i < n {
+            if buf[total + i] == 10 {
+                buf[total + i] = 0
+                return total + i
             }
-            blen = n
-            ep = 0
+            i = i + 1
         }
-        if ep + 24 > blen {
-            return new DirIter { fd: cur.fd, entry_pos: ep, buf_len: blen, item: "", item2: 0, done: 1 }
-        }
-        let reclen = buf[ep + 16] + (buf[ep + 17] << 8)
-        if reclen <= 0 or ep + reclen > blen {
-            return new DirIter { fd: cur.fd, entry_pos: ep, buf_len: blen, item: "", item2: 0, done: 1 }
-        }
-        let etype = buf[ep + 18]
-        let name_start = ep + 19
-        let ne_limit = name_start + reclen - 20
-        let limit = if ne_limit < blen { ne_limit } else { blen }
-        let mut name_end = name_start
-        while name_end < limit {
-            if buf[name_end] == 0 { break }
-            name_end = name_end + 1
-        }
-        let name = bytes_as_str(buf.slice(name_start, name_end))
-        cur = new DirIter { fd: cur.fd, entry_pos: ep + reclen, buf_len: blen, item: name, item2: etype, done: 0 }
-        if not name.eq(".") and not name.eq("..") {
-            return cur
-        }
+        total = total + n
     }
-    return cur
+    return total
 }
-fn __std_fs_dir_item(it: DirIter) -> str { return it.item }
-fn __std_fs_dir_item_type(it: DirIter) -> int { return it.item2 }
-fn __std_fs_dir_eof(it: DirIter) -> int { return it.done }
-fn __std_fs_dir_close(it: DirIter) -> int { return host_close(it.fd) }
+
+// ---- DirIter cursor: reads a chunk, returns count of non-dot entries ----
+// Returns 0 on EOF. Linux getdents64 packs multiple dirent64 records; Windows
+// GWD1 returns one entry per call. '.' and '..' are skipped.
+fn __std_fs_dir_next(fd: int, buf: &mut [u8]) -> int {
+    let n = host_read_dir(fd, buf)
+    if n <= 0 { return 0 }
+    if __std_fs_is_windows_dir(buf) == 1 {
+        // Windows GWD1: one entry, name @24..n
+        let name = bytes_as_str(buf.slice(24, n))
+        if name.eq(".") or name.eq("..") { return 0 }
+        return 1
+    }
+    // Linux getdents64: packed dirent64 records
+    let mut ep = 0
+    let mut count = 0
+    while ep + 24 <= n {
+        let reclen = buf[ep + 16] + (buf[ep + 17] << 8)
+        if reclen <= 0 or ep + reclen > n { break }
+        let name_start = ep + 19
+        let limit = ep + reclen
+        let mut name_end = name_start
+        while name_end < limit and buf[name_end] != 0 { name_end = name_end + 1 }
+        let name = bytes_as_str(buf.slice(name_start, name_end))
+        if not name.eq(".") and not name.eq("..") { count = count + 1 }
+        ep = ep + reclen
+    }
+    return count
+}
 "#,
     },
 ];
