@@ -14291,6 +14291,7 @@ impl SinglePassCompiler {
             | StdFn::StrIsAscii
             | StdFn::Utf8IsValid
             | StdFn::FileExists
+            | StdFn::WriteFile
             | StdFn::ArrayContains
             | StdFn::ConstantTimeEq => Type::Bool,
             StdFn::BytesAsStr | StdFn::HostEnvAt | StdFn::HostArgAt | StdFn::StrSlice | StdFn::StrTrim => Type::Str,
