@@ -397,7 +397,7 @@ impl StdFn {
             ConstantTimeEq => Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Bool},
             PrintJsonKvInt => Signature {arguments:&[ArgKind::Str,ArgKind::Int],result:ResultKind::Void},
             PrintJsonKvStr => Signature {arguments:&[ArgKind::Str,ArgKind::Str],result:ResultKind::Void},
-            WriteFile => Signature {arguments:&[ArgKind::Str,ArgKind::Str],result:ResultKind::Int},
+            WriteFile => Signature {arguments:&[ArgKind::Str,ArgKind::Str],result:ResultKind::Bool},
             ClockNs | Rdtsc | GetPid => Signature {arguments:&[],result:ResultKind::Int},
             BlackBox => Signature {arguments:&[ArgKind::Any],result:ResultKind::Argument(0)},
             AssertEq | AssertNe => Signature {arguments:&[ArgKind::Any,ArgKind::Any],result:ResultKind::Void},
