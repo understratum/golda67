@@ -657,10 +657,11 @@ impl CodegenX86_64 {
                 names.insert(name);
             }
             // HostRename is routed to __rt_host_rename_new by codegen, and
-            // HostChmod is a codegen no-op: neither has a Win64 helper, so
-            // drop them to avoid unreachable!() in the helper dispatch.
+            // HostChmod/HostClockRead are codegen no-ops: none have a Win64
+            // helper, so drop them to avoid unreachable!() in dispatch.
             names.remove("__rt_host_rename");
             names.remove("__rt_host_chmod");
+            names.remove("__rt_host_clock_read");
         }
         for name in names {
             self.rt_offsets.insert(name,self.code.len());
@@ -7945,16 +7946,40 @@ impl CodegenX86_64 {
                     self.emit_expr(arg,func,name_to_idx);self.code.push(0x50);
                     if (matches!(sfn,StdFn::HostCreateNew|StdFn::HostRenameNew|StdFn::HostLstat|StdFn::HostOpen|StdFn::HostChmod|StdFn::HostMkdir|StdFn::HostRemove|StdFn::HostOpenDir|StdFn::HostRename|StdFn::HostRun) && index==0)||(matches!(sfn,StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostRenameNew|StdFn::HostRename|StdFn::HostRun)&&index==1) {self.code.push(0x52);}
                 }
+                // Win64 host helpers use an rdx-based ABI (rdi/rsi = first pair,
+                // rdx/rcx = second pair, r8 = count); the Linux helpers use the
+                // rcx/rbx-based ABI below. Pop into the registers each target's
+                // helpers actually read.
+                let win = self.target == TargetOs::WindowsX86_64;
                 match sfn {
                     StdFn::HostEnvCount|StdFn::HostArgCount=>{if self.target==TargetOs::LinuxX86_64 {self.emit_lea_r10_bss(0x120);self.emit(&[0x49,0x8b,0x3a]);}},
                     StdFn::HostEnvAt|StdFn::HostArgAt=>{self.code.push(0x5f);if self.target==TargetOs::LinuxX86_64 {self.emit_lea_r10_bss(0x120);self.emit(&[0x49,0x8b,0x32]);}},
-                    StdFn::HostRead|StdFn::HostWrite=>self.emit(&[0x41,0x58,0x59,0x5a,0x5e,0x5f]),
+                    StdFn::HostRead|StdFn::HostWrite=>{
+                        if win { self.emit(&[0x41,0x58,0x5a,0x5b,0x5e,0x5f]); } // r8=count, rcx=offset, rdx=len, rsi=ptr, rdi=fd
+                        else { self.emit(&[0x41,0x58,0x59,0x5a,0x5e,0x5f]); }
+                    },
                     StdFn::HostRun=>self.emit(&[0x41,0x5a,0x41,0x59,0x41,0x58,0x59,0x5a,0x5e,0x5f]),
                     StdFn::HostCreateNew|StdFn::HostOpenDir=>self.emit(&[0x5e,0x5f]),
-                    StdFn::HostLstat=>self.emit(&[0x59,0x5a,0x5e,0x5f]),
-                    StdFn::HostClockRead|StdFn::HostSeek|StdFn::HostFstat|StdFn::HostReadDir=>self.emit(&[0x5a,0x5e,0x5f]),
-                    StdFn::HostRenameNew|StdFn::HostRename=>self.emit(&[0x59,0x5a,0x5e,0x5f]),
-                    StdFn::HostOpen|StdFn::HostChmod|StdFn::HostMkdir|StdFn::HostRemove=>self.emit(&[0x5a,0x5e,0x5f]),
+                    StdFn::HostLstat=>{
+                        if win { self.emit(&[0x59,0x5b,0x5e,0x5f]); } // rbx=buf_len, rdx=buf, rsi=len, rdi=path
+                        else { self.emit(&[0x59,0x5a,0x5e,0x5f]); }
+                    },
+                    StdFn::HostClockRead=>{
+                        if !win { self.emit(&[0x5a,0x5e,0x5f]); }
+                        // Windows: no __rt_host_clock_read helper; no-op below.
+                    },
+                    StdFn::HostSeek|StdFn::HostFstat|StdFn::HostReadDir=>{
+                        if win { self.emit(&[0x5b,0x5e,0x5f]); } // rdx=extra, rsi=second, rdi=first
+                        else { self.emit(&[0x5a,0x5e,0x5f]); }
+                    },
+                    StdFn::HostRenameNew|StdFn::HostRename=>{
+                        if win { self.emit(&[0x5a,0x5b,0x5e,0x5f]); } // rcx=dst_len, rdx=dst, rsi=src_len, rdi=src
+                        else { self.emit(&[0x59,0x5a,0x5e,0x5f]); }
+                    },
+                    StdFn::HostOpen|StdFn::HostChmod|StdFn::HostMkdir|StdFn::HostRemove=>{
+                        if win { self.emit(&[0x5b,0x5e,0x5f]); } // rdx=flags/mode/kind, rsi=len, rdi=path
+                        else { self.emit(&[0x5a,0x5e,0x5f]); }
+                    },
                     StdFn::HostTruncate|StdFn::HostWriteByte=>self.emit(&[0x5e,0x5f]),
                     _=>self.code.push(0x5f),
                 }
@@ -7968,6 +7993,9 @@ impl CodegenX86_64 {
                 // link. POSIX mode is only meaningful on Linux.
                 if self.target == TargetOs::WindowsX86_64 && matches!(sfn, StdFn::HostChmod) {
                     self.emit(&[0x31, 0xC0]); // xor eax, eax (success)
+                } else if self.target == TargetOs::WindowsX86_64 && matches!(sfn, StdFn::HostClockRead) {
+                    // No __rt_host_clock_read Win64 helper: return 0 (epoch 0).
+                    self.emit(&[0x31, 0xC0]); // xor eax, eax
                 } else if self.target == TargetOs::WindowsX86_64 && matches!(sfn, StdFn::HostRename) {
                     // No __rt_host_rename Win64 helper: route to __rt_host_rename_new
                     // (MoveFileExW). Same ABI (rdi/rsi = src, rdx/rcx = dst).
@@ -8026,19 +8054,22 @@ impl CodegenX86_64 {
                     self.emit(&[0x48, 0x85, 0xC0, 0x0F, 0x8C]);
                     let p_err = self.code.len();
                     self.emit(&[0, 0, 0, 0]);
-                    // Success: rax=fd. Save fd in r12 (callee-saved in Win64; host funcs preserve it).
-                    self.emit(&[0x49, 0x89, 0xD4]); // mov r12, rax (save fd)
-                    // Pop content from stack: rdx=content_len, rsi=content_ptr
+                    // Success: rax=fd. Keep the fd on the stack (no callee-saved
+                    // scratch: emit_function only pushes allocator-used callee
+                    // regs, so r12-r15 are not safe to clobber here).
+                    self.code.push(0x50); // push fd (rax) -> [fd, content_ptr, content_len]
+                    // Pop content from stack: rdx=content_len, rsi=content_ptr, rdi=fd
                     self.code.push(0x5A); // pop rdx = content_len
                     self.code.push(0x5E); // pop rsi = content_ptr
-                    // write: rdi=fd(r12), rsi=content_ptr, rdx=content_len(buf_len), rcx=0(offset), r8=content_len(count)
-                    self.emit(&[0x4C, 0x89, 0xF8]); // mov rdi, r12 (fd)
+                    self.code.push(0x5F); // pop rdi = fd
+                    self.code.push(0x5F); // push rdi (fd) for close after write -> [fd]
+                    // write: rdi=fd, rsi=content_ptr, rdx=content_len(buf_len), rcx=0(offset), r8=content_len(count)
                     self.emit(&[0x31, 0xC9]); // xor ecx, ecx (offset = 0)
                     self.emit(&[0x4C, 0x89, 0xC8]); // mov r8, rdx (count = content_len)
                     self.emit_call_rt("__rt_host_write"); // rax = bytes_written
                     // Save result, close fd, restore result
-                    self.code.push(0x50); // push bytes_written
-                    self.emit(&[0x4C, 0x89, 0xF8]); // mov rdi, r12 (fd)
+                    self.code.push(0x50); // push bytes_written -> [bytes, fd]
+                    self.code.push(0x5F); // pop rdi = fd
                     self.emit_call_rt("__rt_host_close");
                     self.code.push(0x58); // pop rax = bytes_written
                     self.emit(&[0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,0x5e,0x5f]); // restore callee-live
@@ -8389,10 +8420,10 @@ impl CodegenX86_64 {
                     self.emit(&[0x31, 0xF6]); // xor esi, esi (offset = 0)
                     self.emit(&[0xBA, 0x02, 0x00, 0x00, 0x00]); // mov edx, 2 (SEEK_END)
                     self.emit_call_rt("__rt_host_seek"); // rax = new_pos (file size)
-                    self.code.push(0x50); // push size
-                    self.code.push(0x5F); // pop rdi = fd
+                    self.emit(&[0x48, 0x89, 0xC2]); // mov rdx, rax (save size; rdx is free scratch here)
+                    self.code.push(0x5F); // pop rdi = fd (for close)
                     self.emit_call_rt("__rt_host_close");
-                    self.code.push(0x58); // pop rax = size
+                    self.emit(&[0x48, 0x89, 0xD0]); // mov rax, rdx (restore size)
                     self.emit(&[0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,0x5e,0x5f]); // restore callee-live
                     let p_skip3 = self.emit_jmp_placeholder(); // jmp done
                     // Missing: return -1, restore callee-live
