@@ -6739,6 +6739,7 @@ fn test_std_fs_expanded_module() {
             std.fs.remove("/tmp/golda_fs_it_test/c.txt", std.fs.REMOVE_FILE)
             std.fs.remove("/tmp/golda_fs_it_test/d.txt", std.fs.REMOVE_FILE)
             std.fs.remove("/tmp/golda_fs_it_test/e.txt", std.fs.REMOVE_FILE)
+            std.fs.remove("/tmp/golda_fs_it_test/nope.txt", std.fs.REMOVE_FILE)
             std.fs.remove(dir, std.fs.REMOVE_DIR)
             std.fs.mkdir(dir, 448)
             std.fs.write_text("/tmp/golda_fs_it_test/a.txt", "hello\nworld\n")

@@ -336,7 +336,7 @@ __rt_host_read_dir:
     xor eax, eax
     rep stosq
     mov rcx, [rbx]
-    mov edx, 14
+    mov edx, 9
     lea r8, [rbx+65536]
     mov r9d, 65536
     WIN GetFileInformationByHandleEx
