@@ -5264,7 +5264,7 @@ fn __std_fs_read_n(fd: int, buf: &mut [u8], count: int) -> int {
     let cap = len(buf)
     let mut total = 0
     while total < count and total < cap {
-        let n = host_read(fd, buf, total, cap - total)
+        let n = host_read(fd, buf, total, count - total)
         if n <= 0 { break }
         total = total + n
         if total >= count { break }
@@ -5273,7 +5273,7 @@ fn __std_fs_read_n(fd: int, buf: &mut [u8], count: int) -> int {
 }
 // append_bytes: opens path for writing, seeks to end, writes data; returns n.
 fn __std_fs_append_bytes(path: str, data: &[u8]) -> int {
-    let fd = host_open(path, 1)
+    let fd = host_open(path, 3)
     if fd < 0 { return -1 }
     host_seek(fd, 0, 2)
     let n = host_write(fd, data, 0, len(data))
@@ -5304,7 +5304,7 @@ fn __std_fs_copy_file(src: str, dst: str, buf: &mut [u8]) -> int {
     return total
 }
 fn __std_fs_truncate_file(path: str, len: int) -> int {
-    let fd = host_open(path, 1)
+    let fd = host_open(path, 3)
     if fd < 0 { return -1 }
     let r = host_truncate(fd, len)
     host_close(fd)
@@ -5326,7 +5326,9 @@ fn __std_fs_line_next(fd: int, buf: &mut [u8]) -> int {
         while i < n {
             if buf[total + i] == 10 {
                 buf[total + i] = 0
-                return total + i
+                let line_len = total + i
+                host_seek(fd, line_len + 1, 0)
+                return line_len
             }
             i = i + 1
         }

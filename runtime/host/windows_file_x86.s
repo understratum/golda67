@@ -221,10 +221,13 @@
     mov eax, 3
     cmp QWORD PTR [rsp+160], 0
     je .L\name\()_disposition
-    mov eax, 2
-    cmp QWORD PTR [rsp+160], 2
-    jne .L\name\()_disposition
     mov eax, 1
+    cmp QWORD PTR [rsp+160], 2
+    je .L\name\()_disposition
+    mov eax, 3
+    cmp QWORD PTR [rsp+160], 3
+    je .L\name\()_disposition
+    mov eax, 2
 .L\name\()_disposition:
     mov [rsp+32], rax
     mov QWORD PTR [rsp+40], 0x80
