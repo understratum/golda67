@@ -8037,21 +8037,20 @@ impl CodegenX86_64 {
                     self.emit(&[0x48, 0x85, 0xC0, 0x0F, 0x8C]);
                     let p_err = self.code.len();
                     self.emit(&[0, 0, 0, 0]);
-                    // Success: rax=fd. Stack is [content_ptr, content_len]
-                    // (content evaluated first). Pop content, then keep fd on
-                    // the stack for write+close (no callee-saved scratch:
-                    // emit_function only pushes allocator-used callee regs).
+                    // Success: rax=fd. Save fd in r12 (callee-saved in Win64;
+                    // the host helpers preserve it via FRAME, and WriteFile
+                    // uses no other r12 scratch). Pop content from the stack.
+                    self.emit(&[0x49, 0x89, 0xD4]); // mov r12, rax (save fd)
                     self.code.push(0x5A); // pop rdx = content_len
                     self.code.push(0x5E); // pop rsi = content_ptr
-                    self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax (fd)
-                    self.code.push(0x57); // push rdi (fd) for close -> [fd]
-                    // write: rdi=fd, rsi=content_ptr, rdx=content_len(buf_len), rcx=0(offset), r8=content_len(count)
+                    // write: rdi=fd(r12), rsi=content_ptr, rdx=content_len(buf_len), rcx=0(offset), r8=content_len(count)
+                    self.emit(&[0x4C, 0x89, 0xF8]); // mov rdi, r12 (fd)
                     self.emit(&[0x31, 0xC9]); // xor ecx, ecx (offset = 0)
                     self.emit(&[0x4C, 0x89, 0xC8]); // mov r8, rdx (count = content_len)
-                    self.emit_call_rt("__rt_host_write"); // rax = bytes_written, stack=[fd]
-                    // Close fd (rax clobbered), then restore bytes_written.
-                    self.code.push(0x5F); // pop rdi = fd, stack=[]
-                    self.code.push(0x50); // push rax (bytes_written) -> [bytes]
+                    self.emit_call_rt("__rt_host_write"); // rax = bytes_written
+                    // Save result, close fd, restore result
+                    self.code.push(0x50); // push bytes_written
+                    self.emit(&[0x4C, 0x89, 0xF8]); // mov rdi, r12 (fd)
                     self.emit_call_rt("__rt_host_close");
                     self.code.push(0x58); // pop rax = bytes_written
                     self.emit(&[0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,0x5e,0x5f]); // restore callee-live
