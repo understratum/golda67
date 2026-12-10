@@ -5315,6 +5315,7 @@ fn __std_fs_truncate_file(path: str, len: int) -> int {
 // Returns line length, -1 on EOF with no line, 0 for an empty line.
 fn __std_fs_line_next(fd: int, buf: &mut [u8]) -> int {
     let cap = len(buf)
+    let start = host_seek(fd, 0, 1)
     let mut total = 0
     while total < cap {
         let n = host_read(fd, buf, total, cap - total)
@@ -5326,9 +5327,9 @@ fn __std_fs_line_next(fd: int, buf: &mut [u8]) -> int {
         while i < n {
             if buf[total + i] == 10 {
                 buf[total + i] = 0
-                let line_len = total + i
-                host_seek(fd, line_len + 1, 0)
-                return line_len
+                let abs = start + total + i
+                host_seek(fd, abs + 1, 0)
+                return total + i
             }
             i = i + 1
         }

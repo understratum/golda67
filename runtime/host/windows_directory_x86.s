@@ -349,9 +349,10 @@ __rt_host_read_dir:
     cmp r15, 65466
     ja .Lread_malformed
     lea r12, [rbx+r15+65536]
-    mov eax, [r12+60]
+    mov eax, [r12+64]
     test eax, eax
     jz .Lread_malformed
+    add eax, eax
     test eax, 1
     jnz .Lread_malformed
     mov [rsp+264], rax
@@ -441,7 +442,7 @@ __rt_host_read_dir:
     add [rbx+16], rax
     jmp .Lread_success
 .Lread_consumed:
-    mov QWORD PTR [rbx+8], 1
+    mov QWORD PTR [rbx+8], 0
 .Lread_success:
     mov rax, [rsp+280]
     jmp .Lread_return

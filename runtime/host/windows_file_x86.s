@@ -145,7 +145,7 @@
 .if \exclusive
     mov edx, 2
 .else
-    cmp rdx, 1
+    cmp rdx, 3
     ja .L\name\()_invalid
 .endif
     mov [rsp+160], rdx
@@ -219,13 +219,10 @@
     mov r8d, 7
     xor r9d, r9d
     mov eax, 3
-    cmp QWORD PTR [rsp+160], 0
+    cmp QWORD PTR [rsp+160], 1
     je .L\name\()_disposition
     mov eax, 1
     cmp QWORD PTR [rsp+160], 2
-    je .L\name\()_disposition
-    mov eax, 3
-    cmp QWORD PTR [rsp+160], 3
     je .L\name\()_disposition
     mov eax, 2
 .L\name\()_disposition:
