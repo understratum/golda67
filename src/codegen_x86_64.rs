@@ -8045,7 +8045,7 @@ impl CodegenX86_64 {
                     self.code.push(0x5E); // pop rsi = content_ptr
                     // write: rdi=fd(r12), rsi=content_ptr, rdx=content_len(buf_len), rcx=0(offset), r8=content_len(count)
                     self.emit(&[0x4C, 0x89, 0xE7]); // mov rdi, r12 (fd)
-                    self.emit(&[0x31, 0xC9]); // xor ecx, ecx (offset = 0)
+                    self.emit(&[0x48, 0x31, 0xC9]); // xor rcx, rcx (offset = 0, full 64-bit)
                     self.emit(&[0x49, 0x89, 0xD0]); // mov r8, rdx (count = content_len)
                     self.emit_call_rt("__rt_host_write"); // rax = bytes_written
                     // Save result, close fd, restore result
@@ -8372,7 +8372,7 @@ impl CodegenX86_64 {
                     self.emit(&[0x48, 0x85, 0xC0, 0x78, 0x00]); // test rax, rax; js missing
                     let p_miss = self.code.len() - 1;
                     self.emit(&[0x48, 0x89, 0xC7, 0x57]); // mov rdi, rax; push rdi (fd)
-                    self.emit(&[0x31, 0xF6, 0xBA, 2, 0, 0, 0]); // rsi=0, edx=SEEK_END(2)
+                    self.emit(&[0x48, 0x31, 0xF6, 0xBA, 2, 0, 0, 0]); // rsi=0 (64-bit), edx=SEEK_END(2)
                     self.emit(&[0xB8, 8, 0, 0, 0, 0x0F, 0x05]); // sys_lseek -> rax = size
                     self.emit(&[0x5F, 0x50]); // pop rdi(fd); push rax(size)
                     self.emit(&[0xB8, 3, 0, 0, 0, 0x0F, 0x05]); // sys_close
@@ -8399,7 +8399,7 @@ impl CodegenX86_64 {
                     // close, so the size rides the stack across it).
                     self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax (fd)
                     self.code.push(0x57); // push rdi (fd) for close -> [fd]
-                    self.emit(&[0x31, 0xF6]); // xor esi, esi (offset = 0)
+                    self.emit(&[0x48, 0x31, 0xF6]); // xor rsi, rsi (offset = 0, full 64-bit)
                     self.emit(&[0xBA, 0x02, 0x00, 0x00, 0x00]); // mov edx, 2 (SEEK_END)
                     self.emit_call_rt("__rt_host_seek"); // rax = new_pos (file size)
                     self.code.push(0x5F); // pop rdi = fd (for close), stack=[]
