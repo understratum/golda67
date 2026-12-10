@@ -653,9 +653,14 @@ impl CodegenX86_64 {
         // used() won't see them. Ensure they're registered and their helper
         // bytes emitted so rt_offsets has valid entries for reloc resolution.
         if self.target == TargetOs::WindowsX86_64 {
-            for name in ["__rt_host_open","__rt_host_write","__rt_host_close","__rt_host_seek"] {
+            for name in ["__rt_host_open","__rt_host_write","__rt_host_close","__rt_host_seek","__rt_host_rename_new"] {
                 names.insert(name);
             }
+            // HostRename is routed to __rt_host_rename_new by codegen, and
+            // HostChmod is a codegen no-op: neither has a Win64 helper, so
+            // drop them to avoid unreachable!() in the helper dispatch.
+            names.remove("__rt_host_rename");
+            names.remove("__rt_host_chmod");
         }
         for name in names {
             self.rt_offsets.insert(name,self.code.len());
@@ -7953,7 +7958,23 @@ impl CodegenX86_64 {
                     StdFn::HostTruncate|StdFn::HostWriteByte=>self.emit(&[0x5e,0x5f]),
                     _=>self.code.push(0x5f),
                 }
-                self.emit_call_rt(crate::host_runtime_x86::name(sfn).unwrap());
+                // Windows __rt_host_mkdir accepts only mode == 0 (default inherited
+                // DACL; no POSIX permission mapping). Force mode to 0 on Windows.
+                if self.target == TargetOs::WindowsX86_64 && matches!(sfn, StdFn::HostMkdir) {
+                    self.emit(&[0x31, 0xD2]); // xor edx, edx (mode = 0)
+                }
+                // Windows has no POSIX permission bits and no __rt_host_chmod
+                // helper: make chmod a successful no-op instead of failing to
+                // link. POSIX mode is only meaningful on Linux.
+                if self.target == TargetOs::WindowsX86_64 && matches!(sfn, StdFn::HostChmod) {
+                    self.emit(&[0x31, 0xC0]); // xor eax, eax (success)
+                } else if self.target == TargetOs::WindowsX86_64 && matches!(sfn, StdFn::HostRename) {
+                    // No __rt_host_rename Win64 helper: route to __rt_host_rename_new
+                    // (MoveFileExW). Same ABI (rdi/rsi = src, rdx/rcx = dst).
+                    self.emit_call_rt("__rt_host_rename_new");
+                } else {
+                    self.emit_call_rt(crate::host_runtime_x86::name(sfn).unwrap());
+                }
                 self.emit(&[0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,0x5e,0x5f]);
             }
             StdFn::WriteFile => {
