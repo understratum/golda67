@@ -647,7 +647,17 @@ impl CodegenX86_64 {
         while let Some(e)=expr.pop(){if matches!(e,SirExpr::Fma {..}){return true;}expr.extend(crate::sir_verify::expr_children(e));}false
     }
     fn emit_runtime_helpers(&mut self,prog:&CompiledProgram) {
-        for name in crate::host_runtime_x86::used(prog) {
+        let mut names: std::collections::BTreeSet<&'static str> = crate::host_runtime_x86::used(prog);
+        // StdFn::WriteFile/FileExists/FileSize on Windows directly emit calls to
+        // these host intrinsics without going through StdCall expressions, so
+        // used() won't see them. Ensure they're registered and their helper
+        // bytes emitted so rt_offsets has valid entries for reloc resolution.
+        if self.target == TargetOs::WindowsX86_64 {
+            for name in ["__rt_host_open","__rt_host_write","__rt_host_close","__rt_host_seek"] {
+                names.insert(name);
+            }
+        }
+        for name in names {
             self.rt_offsets.insert(name,self.code.len());
             if self.target == TargetOs::WindowsX86_64 {
                 let (bytes, imports, bss) = if matches!(name,"__rt_host_open_dir"|"__rt_host_read_dir"|"__rt_host_close") {
@@ -7978,7 +7988,48 @@ impl CodegenX86_64 {
                     let end_wf = self.code.len();
                     self.code[js_pos] = (end_wf - (js_pos + 1)) as u8;
                 } else {
-                    self.emit_mov_rax_imm(0);
+                    // Windows: __rt_host_open(path, 1) -> fd; __rt_host_write(fd, content, 0, len); __rt_host_close(fd)
+                    self.emit(&[0x57,0x56,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53]); // push rdi,rsi,r8,r9,r10,r11
+                    // Evaluate content FIRST so it sits deeper on the stack; path evaluated last is on top.
+                    self.emit_expr(&args[1], func, name_to_idx); // rax=content_ptr, rdx=content_len
+                    self.code.push(0x50); // push content_ptr
+                    self.code.push(0x52); // push content_len (rdx)
+                    // Evaluate path: rax=path_ptr, rdx=path_len
+                    self.emit_expr(&args[0], func, name_to_idx);
+                    // open: rdi=path_ptr, rsi=path_len, rdx=1 (write mode, CREATE_ALWAYS)
+                    self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax (path_ptr)
+                    self.emit(&[0x48, 0x89, 0xD6]); // mov rsi, rdx (path_len)
+                    self.emit(&[0xBA, 0x01, 0x00, 0x00, 0x00]); // mov edx, 1
+                    self.emit_call_rt("__rt_host_open"); // rax = fd
+                    // test rax, rax; js error (rel32) — negative fd = open failed
+                    self.emit(&[0x48, 0x85, 0xC0, 0x0F, 0x8C]);
+                    let p_err = self.code.len();
+                    self.emit(&[0, 0, 0, 0]);
+                    // Success: rax=fd. Save fd in r12 (callee-saved in Win64; host funcs preserve it).
+                    self.emit(&[0x49, 0x89, 0xD4]); // mov r12, rax (save fd)
+                    // Pop content from stack: rdx=content_len, rsi=content_ptr
+                    self.code.push(0x5A); // pop rdx = content_len
+                    self.code.push(0x5E); // pop rsi = content_ptr
+                    // write: rdi=fd(r12), rsi=content_ptr, rdx=content_len(buf_len), rcx=0(offset), r8=content_len(count)
+                    self.emit(&[0x4C, 0x89, 0xF8]); // mov rdi, r12 (fd)
+                    self.emit(&[0x31, 0xC9]); // xor ecx, ecx (offset = 0)
+                    self.emit(&[0x4C, 0x89, 0xC8]); // mov r8, rdx (count = content_len)
+                    self.emit_call_rt("__rt_host_write"); // rax = bytes_written
+                    // Save result, close fd, restore result
+                    self.code.push(0x50); // push bytes_written
+                    self.emit(&[0x4C, 0x89, 0xF8]); // mov rdi, r12 (fd)
+                    self.emit_call_rt("__rt_host_close");
+                    self.code.push(0x58); // pop rax = bytes_written
+                    self.emit(&[0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,0x5e,0x5f]); // restore callee-live
+                    let p_skip = self.emit_jmp_placeholder(); // jmp done
+                    // Error path: rax = negative fd (error code), survives restore (restore doesn't touch rax)
+                    let err_pos = self.code.len();
+                    self.patch_rel32(p_err, err_pos);
+                    self.code.push(0x5B); // pop r11 (discard content_len)
+                    self.code.push(0x5B); // pop r11 (discard content_ptr)
+                    self.emit(&[0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,0x5e,0x5f]); // restore callee-live
+                    let end_pos = self.code.len();
+                    self.patch_rel32(p_skip, end_pos);
                 }
             }
             StdFn::Fsqrt => {
@@ -8249,7 +8300,31 @@ impl CodegenX86_64 {
                     self.code[p_miss] = (miss_pos - (p_miss + 1)) as u8;
                     self.emit(&[0x31, 0xC0]); // xor eax, eax
                 } else {
-                    self.emit_mov_rax_imm(0);
+                    // Windows: __rt_host_open(path, 0) -> fd; if fd >= 0: __rt_host_close(fd); true else false
+                    self.emit(&[0x57,0x56,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53]); // push rdi,rsi,r8,r9,r10,r11
+                    self.emit_expr(&args[0], func, name_to_idx);
+                    self.code.push(0x50); // push path_ptr
+                    self.code.push(0x52); // push path_len (rdx)
+                    self.code.push(0x5E); // pop rsi = path_len
+                    self.code.push(0x5F); // pop rdi = path_ptr
+                    self.emit(&[0x31, 0xD2]); // xor edx, edx (rdx = 0, read mode)
+                    self.emit_call_rt("__rt_host_open"); // rax = fd
+                    // test rax, rax; js missing (rel32)
+                    self.emit(&[0x48, 0x85, 0xC0, 0x0F, 0x8C]);
+                    let p_miss2 = self.code.len();
+                    self.emit(&[0, 0, 0, 0]);
+                    // Success: close fd, return true, then restore callee-live
+                    self.emit(&[0x48, 0x89, 0xC7]); // mov rdi, rax (fd)
+                    self.emit_call_rt("__rt_host_close");
+                    self.emit(&[0xB8, 1, 0, 0, 0]); // mov eax, 1
+                    self.emit(&[0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,0x5e,0x5f]); // restore callee-live
+                    let p_skip = self.emit_jmp_placeholder(); // jmp done
+                    // Missing: return false, restore callee-live
+                    self.emit(&[0x31, 0xC0]); // xor eax, eax
+                    self.emit(&[0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,0x5e,0x5f]); // restore callee-live
+                    let done_pos = self.code.len();
+                    self.patch_rel32(p_miss2, done_pos);
+                    self.patch_rel32(p_skip, done_pos);
                 }
             }
             StdFn::FileSize => {
@@ -8271,7 +8346,38 @@ impl CodegenX86_64 {
                     self.code[p_miss] = (miss_pos - (p_miss + 1)) as u8;
                     self.emit(&[0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]); // mov rax, -1
                 } else {
-                    self.emit_mov_rax_imm(-1);
+                    // Windows: __rt_host_open(path, 0) -> fd; __rt_host_seek(fd, 0, 2=END) -> size; __rt_host_close(fd)
+                    self.emit(&[0x57,0x56,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53]); // push rdi,rsi,r8,r9,r10,r11
+                    self.emit_expr(&args[0], func, name_to_idx);
+                    self.code.push(0x50); // push path_ptr
+                    self.code.push(0x52); // push path_len (rdx)
+                    self.code.push(0x5E); // pop rsi = path_len
+                    self.code.push(0x5F); // pop rdi = path_ptr
+                    self.emit(&[0x31, 0xD2]); // xor edx, edx (rdx = 0, read mode)
+                    self.emit_call_rt("__rt_host_open"); // rax = fd
+                    // test rax, rax; js missing (rel32)
+                    self.emit(&[0x48, 0x85, 0xC0, 0x0F, 0x8C]);
+                    let p_miss3 = self.code.len();
+                    self.emit(&[0, 0, 0, 0]);
+                    // Success: save fd, seek to end, close, return size
+                    self.code.push(0x50); // push fd (rax)
+                    self.code.push(0x5F); // pop rdi = fd
+                    self.code.push(0x50); // push rdi (fd) for close
+                    self.emit(&[0x31, 0xF6]); // xor esi, esi (offset = 0)
+                    self.emit(&[0xBA, 0x02, 0x00, 0x00, 0x00]); // mov edx, 2 (SEEK_END)
+                    self.emit_call_rt("__rt_host_seek"); // rax = new_pos (file size)
+                    self.code.push(0x50); // push size
+                    self.code.push(0x5F); // pop rdi = fd
+                    self.emit_call_rt("__rt_host_close");
+                    self.code.push(0x58); // pop rax = size
+                    self.emit(&[0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,0x5e,0x5f]); // restore callee-live
+                    let p_skip3 = self.emit_jmp_placeholder(); // jmp done
+                    // Missing: return -1, restore callee-live
+                    self.emit(&[0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]); // mov rax, -1
+                    self.emit(&[0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,0x5e,0x5f]); // restore callee-live
+                    let done_pos3 = self.code.len();
+                    self.patch_rel32(p_miss3, done_pos3);
+                    self.patch_rel32(p_skip3, done_pos3);
                 }
             }
             StdFn::StrSlice | StdFn::SliceSubslice { .. } => {
