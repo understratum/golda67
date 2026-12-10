@@ -8320,10 +8320,12 @@ impl CodegenX86_64 {
                     self.emit(&[0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,0x5e,0x5f]); // restore callee-live
                     let p_skip = self.emit_jmp_placeholder(); // jmp done
                     // Missing: return false, restore callee-live
+                    let missing_start = self.code.len();
                     self.emit(&[0x31, 0xC0]); // xor eax, eax
                     self.emit(&[0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,0x5e,0x5f]); // restore callee-live
                     let done_pos = self.code.len();
-                    self.patch_rel32(p_miss2, done_pos);
+                    // js must land ON the missing branch, not past it (else rax keeps raw negative errno).
+                    self.patch_rel32(p_miss2, missing_start);
                     self.patch_rel32(p_skip, done_pos);
                 }
             }
@@ -8373,10 +8375,12 @@ impl CodegenX86_64 {
                     self.emit(&[0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,0x5e,0x5f]); // restore callee-live
                     let p_skip3 = self.emit_jmp_placeholder(); // jmp done
                     // Missing: return -1, restore callee-live
+                    let missing_start3 = self.code.len();
                     self.emit(&[0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF]); // mov rax, -1
                     self.emit(&[0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,0x5e,0x5f]); // restore callee-live
                     let done_pos3 = self.code.len();
-                    self.patch_rel32(p_miss3, done_pos3);
+                    // js must land ON the missing branch, not past it (else rax keeps raw negative errno).
+                    self.patch_rel32(p_miss3, missing_start3);
                     self.patch_rel32(p_skip3, done_pos3);
                 }
             }
