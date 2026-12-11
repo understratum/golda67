@@ -343,7 +343,7 @@ __rt_host_read_dir:
     mov WORD PTR [rbx+64+rcx+2], 0x002a
     mov WORD PTR [rbx+64+rcx+4], 0
     lea rdx, [rbx+65536]
-    mov rcx, [rbx+64]
+    lea rcx, [rbx+64]
     WIN FindFirstFileW
     cmp rax, -1
     je .Lread_first_error
