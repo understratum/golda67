@@ -33,6 +33,9 @@ pub enum WinImport {
     GetExitCodeProcess = 26,
     CreateProcessW = 27,
     WaitForMultipleObjects = 28,
+    FindFirstFileW = 29,
+    FindNextFileW = 30,
+    FindClose = 31,
 }
 
 pub struct PeLayout {
@@ -48,7 +51,7 @@ const fn align_up(v: usize, align: usize) -> usize {
     (v + align - 1) & !(align - 1)
 }
 
-const IMPORT_COUNT: usize = 29;
+const IMPORT_COUNT: usize = 32;
 const IAT_SIZE: usize = (IMPORT_COUNT + 1) * 8;
 const IDT_OFFSET: usize = IAT_SIZE;
 const ILT_OFFSET: usize = align_up(IDT_OFFSET + 40, 8);
@@ -111,6 +114,9 @@ fn build_import_block(rdata_rva: u32) -> [u8; IMPORT_BLOCK_SIZE] {
         b"GetExitCodeProcess\0",
         b"CreateProcessW\0",
         b"WaitForMultipleObjects\0",
+        b"FindFirstFileW\0",
+        b"FindNextFileW\0",
+        b"FindClose\0",
     ];
 
     // IAT/IDT/ILT/name positions derive from the import count. Appending an

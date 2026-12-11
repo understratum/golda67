@@ -192,8 +192,9 @@
 # Dedicated fd namespace 256..383. Table at BSS 0xb00..0xf00 stores allocation
 # pointers, NOT HANDLEs. Disjoint from file fds and context snapshots.
 # Allocation 262144: +0 HANDLE, +8 state (1=query,2=pending,0=EOF,-errno=latched),
-# +16 raw offset; +64 path scratch, +65536 raw FILE_FULL_DIR_INFO[65536],
-# +131072 converted UTF-8 name scratch. No stack frame exceeds a guard page.
+# +16 reserved; +24 search HANDLE, +64 wide path scratch, +65536
+# WIN32_FIND_DATAW scratch (1024 used; cFileName @44), +131072 converted
+# UTF-8 name scratch. No stack frame exceeds a guard page.
 .global __rt_host_open_dir
 .type __rt_host_open_dir, @function
 __rt_host_open_dir:
@@ -329,73 +330,68 @@ __rt_host_read_dir:
     test rax, rax
     jle .Lread_return
     cmp rax, 2
-    je .Lread_record
-    # Zeroing bounds stale/partial provider writes; API has no byte-count result.
-    lea rdi, [rbx+65536]
-    mov ecx, 8192
-    xor eax, eax
-    rep stosq
-    mov rcx, [rbx]
-    mov edx, 9
-    lea r8, [rbx+65536]
-    mov r9d, 65536
-    WIN GetFileInformationByHandleEx
-    test eax, eax
-    jz .Lread_query_error
-    mov QWORD PTR [rbx+16], 0
-    mov QWORD PTR [rbx+8], 2
-.Lread_record:
-    mov r15, [rbx+16]
-    cmp r15, 65466
-    ja .Lread_malformed
-    lea r12, [rbx+r15+65536]
-    mov eax, [r12+64]
-    test eax, eax
-    jz .Lread_malformed
-    add eax, eax
-    test eax, 1
-    jnz .Lread_malformed
-    mov [rsp+264], rax
-    lea rcx, [r15+rax+68]
-    cmp rcx, 65536
-    ja .Lread_malformed
-    mov eax, [r12]
-    mov [rsp+256], rax
-    test eax, eax
-    jz .Lread_name
-    test eax, 7
-    jnz .Lread_malformed
-    mov rdx, [rsp+264]
-    add rdx, 68
-    cmp rax, rdx
-    jb .Lread_malformed
-    lea rcx, [r15+rax]
-    cmp rcx, 65466
-    ja .Lread_malformed
-.Lread_name:
-    xor ecx, ecx
-.Lread_scan:
-    cmp rcx, [rsp+264]
-    je .Lread_scanned
-    movzx eax, WORD PTR [r12+rcx+68]
-    test eax, eax
-    jz .Lread_malformed
-    cmp eax, 47
-    je .Lread_malformed
-    cmp eax, 92
-    je .Lread_malformed
+    je .Lread_ready
+    # state 1: append "\*" to the cached wide path, open the search.
+    xor rcx, rcx
+.Lread_path_scan:
+    cmp WORD PTR [rbx+64+rcx], 0
+    je .Lread_path_end
     add rcx, 2
-    jmp .Lread_scan
-.Lread_scanned:
+    jmp .Lread_path_scan
+.Lread_path_end:
+    mov WORD PTR [rbx+64+rcx], 0x005c
+    mov WORD PTR [rbx+64+rcx+2], 0x002a
+    mov WORD PTR [rbx+64+rcx+4], 0
+    lea rdx, [rbx+65536]
+    mov rcx, [rbx+64]
+    WIN FindFirstFileW
+    cmp rax, -1
+    je .Lread_first_error
+    mov [rbx+24], rax
+    mov QWORD PTR [rbx+8], 2
+    lea r12, [rbx+65536]
+    jmp .Lread_load
+.Lread_ready:
+    lea r12, [rbx+65536]
+    jmp .Lread_load
+.Lread_load:
+    # skip "." and ".." records from the current find-data entry
+    mov eax, [r12+44]
+    cmp eax, 0x0000002e
+    je .Lread_next
+    cmp eax, 0x002e002e
+    je .Lread_next
+    jmp .Lread_emit
+.Lread_next:
+    mov rcx, [rbx+24]
+    lea rdx, [r12]
+    WIN FindNextFileW
+    test eax, eax
+    jnz .Lread_load
+.Lread_next_fail:
+    WIN GetLastError
+    cmp eax, 18
+    je .Lread_eof
+    MAP_ERROR .Lread_advance, 1
+    jmp .Lread_latch
+.Lread_emit:
+    # cFileName is UTF-16LE, null-terminated, at r12+44
+    xor ecx, ecx
+.Lread_name_scan:
+    cmp WORD PTR [r12+44+rcx], 0
+    je .Lread_name_end
+    inc ecx
+    cmp ecx, 260
+    ja .Lread_malformed
+    jmp .Lread_name_scan
+.Lread_name_end:
+    mov r15, rcx
+    mov r9, r15
     mov ecx, 65001
     mov edx, 0x80
-    lea r8, [r12+68]
-    mov r9, [rsp+264]
-    shr r9, 1
+    lea r8, [r12+44]
     mov QWORD PTR [rsp+32], 0
     mov QWORD PTR [rsp+40], 0
-    mov QWORD PTR [rsp+48], 0
-    mov QWORD PTR [rsp+56], 0
     WIN WideCharToMultiByte
     test eax, eax
     jz .Lread_api_error
@@ -407,9 +403,8 @@ __rt_host_read_dir:
     ja .Lread_short
     mov ecx, 65001
     mov edx, 0x80
-    lea r8, [r12+68]
-    mov r9, [rsp+264]
-    shr r9, 1
+    lea r8, [r12+44]
+    mov r9, r15
     lea rax, [rbx+131072]
     mov [rsp+32], rax
     mov rax, [rsp+272]
@@ -425,7 +420,7 @@ __rt_host_read_dir:
     mov DWORD PTR [r13], 0x31445747
     lea rax, [rax+24]
     mov [r13+4], eax
-    mov edx, [r12+56]
+    mov edx, [r12+32]
     mov [r13+8], edx
     mov edx, [rsp+272]
     mov [r13+12], edx
@@ -436,33 +431,44 @@ __rt_host_read_dir:
     lea rsi, [rbx+131072]
     mov rcx, [rsp+272]
     rep movsb
-    mov rax, [rsp+256]
-    test rax, rax
-    jz .Lread_consumed
-    add [rbx+16], rax
-    jmp .Lread_success
-.Lread_consumed:
-    mov QWORD PTR [rbx+8], 0
-.Lread_success:
-    mov rax, [rsp+280]
-    jmp .Lread_return
-.Lread_query_error:
+    jmp .Lread_next
+.Lread_first_error:
     WIN GetLastError
     cmp eax, 18
     je .Lread_eof
-    MAP_ERROR .Lread_query, 1
+    MAP_ERROR .Lread_first, 1
     jmp .Lread_latch
 .Lread_api_error:
     MAP_ERROR .Lread_api
     jmp .Lread_latch
 .Lread_malformed: mov rax, -5
 .Lread_latch:
+    mov rcx, [rbx+24]
+    test rcx, rcx
+    jz .Lread_latch_store
+    WIN FindClose
+    test eax, eax
+    jz .Lread_fatal
+    mov QWORD PTR [rbx+24], 0
+.Lread_latch_store:
     mov [rbx+8], rax
     jmp .Lread_return
 .Lread_eof:
+    mov rcx, [rbx+24]
+    test rcx, rcx
+    jz .Lread_eof_done
+    WIN FindClose
+    test eax, eax
+    jz .Lread_fatal
+    mov QWORD PTR [rbx+24], 0
+.Lread_eof_done:
     mov QWORD PTR [rbx+8], 0
     xor eax, eax
     jmp .Lread_return
+.Lread_fatal:
+    mov ecx, 103
+    WIN ExitProcess
+    ud2
 .Lread_short: mov rax, -34
     jmp .Lread_return
 .Lread_invalid: mov rax, -22
@@ -497,6 +503,11 @@ __rt_host_close:
     test rbx, rbx
     jz .Lclose_badfd
     mov QWORD PTR [rax+rdi*8], 0
+    mov rcx, [rbx+24]
+    test rcx, rcx
+    jz .Lclose_dir_handle
+    WIN FindClose
+.Lclose_dir_handle:
     mov rcx, [rbx]
     WIN CloseHandle
     test eax, eax
