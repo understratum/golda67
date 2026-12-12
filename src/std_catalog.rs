@@ -5392,14 +5392,10 @@ fn __std_fs_count_lines(path: str, buf: &mut [u8]) -> int {
 // dir_count: total non-dot entries in the directory; -1 if it cannot be opened.
 fn __std_fs_dir_count(path: str, buf: &mut [u8]) -> int {
     let fd = host_open_dir(path)
-    println("DIAG_DC_FD")
-    println(fd)
     if fd < 0 { return -1 }
     let mut count = 0
     while true {
         let n = host_read_dir(fd, buf)
-        println("DIAG_DC_N")
-        println(n)
         if n <= 0 { break }
         count = count + 1
     }
