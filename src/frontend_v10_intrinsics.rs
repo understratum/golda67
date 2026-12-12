@@ -53,13 +53,13 @@ impl SinglePassCompiler {
         use crate::comptime_mega as m;
         let out = match name {
             "fmt" | "print_fmt" | "println_fmt" => {
-                let template = self.mega_ct_str(span).map_err(|mut d| { d.code = "E0803"; d })?;
+                let template = self.mega_ct_str(span).map_err(|mut d| { if !d.original_source_span { d.code = "E0803"; } d })?;
                 let pieces = m::parse_fmt_template(&template).map_err(|e| Self::mega_error("E0803", e, span))?;
                 let mut vals = Vec::new();
                 for p in pieces {
                     let e = match p {
                         m::FmtPiece::Lit(s) => self.mega_value(ComptimeVal::Str(s)),
-                        m::FmtPiece::Expr(src) => self.mega_full_expr(&src).map_err(|mut d| { d.code = "E0803"; d.span = span; d })?
+                        m::FmtPiece::Expr(src) => self.mega_full_expr(&src).map_err(|d| d.remap_expansion(span, Some("E0803")))?
                     };
                     if !matches!(e.ty, Type::Int(_) | Type::BitInt { .. } | Type::Bool | Type::Str | Type::Float(_) | Type::F32) {
                         return Err(Self::mega_error("E0803", "format interpolation needs a scalar or str", span));
@@ -94,7 +94,8 @@ impl SinglePassCompiler {
                 }
             }
             "regex_match" | "regex_find" => {
-                let pat = self.mega_ct_str(span).map_err(|mut d| { d.code = "E0804"; d })?;
+                self.materialize_prior_hygiene_users()?;
+                let pat = self.mega_ct_str(span).map_err(|mut d| { if !d.original_source_span { d.code = "E0804"; } d })?;
                 let rx = m::compile_regex(&pat).map_err(|e| Self::mega_error("E0804", e, span))?;
                 self.expect(&TokenKind::Comma, "`,`")?;
                 let text = self.parse_expr()?;
@@ -125,6 +126,7 @@ impl SinglePassCompiler {
                 }
             }
             "perfect_hash" => {
+                self.materialize_prior_hygiene_users()?;
                 let key = self.parse_expr()?;
                 self.verify_type_compat(&Type::Str, &key.ty, span, "key")?;
                 let mut keys = Vec::new();

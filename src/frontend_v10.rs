@@ -134,7 +134,7 @@ impl SinglePassCompiler {
         if let UserAtFnDef::Template { is_expr, .. } = &def {
             if !is_expr { return Err(Self::mega_error("E0801", "block @fn must be used as a statement", span)); }
             let (src, _) = self.mega_template_expansion(name, span)?;
-            return self.mega_full_expr(&src).map_err(|mut d| { d.span = span; d });
+            return self.mega_full_expr(&src).map_err(|d| d.remap_expansion(span, None));
         }
         let UserAtFnDef::Typed { params, ret_type_src, tail_src, body_src, force_comptime, runtime_fn_cache } = def else { unreachable!() };
         self.expect(&TokenKind::LParen, "`(`")?;
@@ -147,6 +147,7 @@ impl SinglePassCompiler {
         self.expect(&TokenKind::RParen, "`)`")?;
         if args.len() != params.len() { return Err(Self::mega_error("E0801", format!("@{name} expects {} arguments", params.len()), span)); }
         if args.iter().all(|a| a.comptime.is_some()) {
+            self.materialize_prior_hygiene_users()?;
             let saved_consts = self.consts.clone();
             let saved_const_context = self.const_context;
             for ((n, _, _), a) in params.iter().zip(&args) { self.set_compile_const(n.clone(), a.comptime.clone().unwrap()); }
@@ -166,7 +167,7 @@ impl SinglePassCompiler {
             });
             self.consts = saved_consts;
             self.const_context = saved_const_context;
-            let v = res.map_err(|mut d| { d.span = span; d })?;
+            let v = res.map_err(|d| d.remap_expansion(span, None))?;
             return Ok(self.mega_value(v));
         }
         if force_comptime || params.iter().zip(&args).any(|(p,a)| p.2 && a.comptime.is_none()) {
@@ -175,7 +176,7 @@ impl SinglePassCompiler {
         let runtime_name = runtime_fn_cache.unwrap_or_else(|| format!("__user_at_fn__{name}"));
         if !self.fn_sigs.contains_key(&runtime_name) {
             self.with_saved_fn_state(&tail_src, |this| this.parse_fn_def_after_name(false, false, false, span, runtime_name.clone(), span))
-                .map_err(|mut d| { d.span = span; d })?;
+                .map_err(|d| d.remap_expansion(span, None))?;
             if let Some(UserAtFnDef::Typed { runtime_fn_cache, .. }) = self.user_at_fns.get_mut(name) { *runtime_fn_cache = Some(runtime_name.clone()); }
         }
         let sig = self.fn_sigs[&runtime_name].clone();
@@ -204,7 +205,7 @@ impl SinglePassCompiler {
         self.with_saved_fn_state(src, |this| {
             while this.lexer.peek()?.kind != TokenKind::Eof { this.parse_top_level()?; }
             Ok(())
-        }).map_err(|mut d| { d.span = span; d })
+        }).map_err(|d| d.remap_expansion(span, None))
     }
 
     fn apply_derives_to_struct(&mut self, name: &str, gp: &[crate::adt_generics::GenericParam], ds: &[(String, Span)]) -> Result<(), Diagnostic> {
@@ -285,7 +286,7 @@ impl SinglePassCompiler {
                 Ok(t)
             })();
             self.lexer = lex;
-            return r.map_err(|mut d| { d.span = span; d });
+            return r.map_err(|d| d.remap_expansion(span, None));
         }
         let r = (|| {
             self.expect(&TokenKind::LParen, "`(`")?;
@@ -335,6 +336,6 @@ impl SinglePassCompiler {
             self.expect(&TokenKind::RParen, "`)`")?;
             Ok(ty)
         })();
-        r.map_err(|mut d| { d.code = "E0805"; d.span = span; d })
+        r.map_err(|d| d.remap_expansion(span, Some("E0805")))
     }
 }

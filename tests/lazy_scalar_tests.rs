@@ -1464,7 +1464,7 @@ fn type_query_locals_obey_visibility_and_shadowing() {
 
 #[test]
 fn ambiguous_type_query_expressions_continue_to_use_eager_parser() {
-    for arg in ["(GLOBAL + 1)", "missing", "(missing)"] {
+    for arg in ["missing", "(missing)"] {
         let src = format!("const GLOBAL = 1; fn bad() -> int {{ @size_of({arg}); return true }} fn main() -> int {{ return 0 }}");
         assert!(compile(&src).is_err(), "ambiguous query unexpectedly deferred: {arg}");
     }
@@ -2960,7 +2960,7 @@ fn user_statement_assignment_template_delays_semantic_errors() {
 
 #[test]
 fn unsupported_statement_templates_stay_eager() {
-    for template in ["@fn bad(x) { let y = x; x = y + true }"] {
+    for template in ["@fn bad(x) { x = unknown(x) }"] {
         let src = format!("{template}\nfn f(v: int) -> int {{ let mut x = v; @bad(x); return x }} fn main() -> int {{ return 0 }}");
         assert!(compile(&src).is_err(), "{template}");
     }
@@ -3343,7 +3343,7 @@ fn user_template_primitive_queries_compile_for_targets_and_tiers() {
 
 #[test]
 fn user_template_richer_type_queries_keep_eager_fallback() {
-    for body in ["@size_of(1 + 2)", "@size_of((1 + 2))"] {
+    for body in ["@size_of([int; 2])"] {
         let src = format!("@fn inspect() => {body}\nfn f() -> int {{ @inspect(); return 0 }} fn main() -> int {{ return 0 }}");
         let p = compile(&src).unwrap_or_else(|e| panic!("{body}: {} {}", e.code, e.title));
         assert!(p.funcs.iter().any(|f| f.name == "f"), "{body}");
@@ -3572,4 +3572,3605 @@ fn template_value_type_queries_execute_with_later_name_shadowing() {
     let status = std::process::Command::new(&path).status().unwrap();
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(8));
+}
+
+#[test]
+fn expression_template_type_queries_capture_complex_values_and_calls() {
+    let src = "const VALUE = 3; fn inc(x: int) -> int { return x + 1 } @fn size(x) => @size_of((inc(x) + VALUE))\n@fn same(x) => @type_eq((x + VALUE), int)\nfn f(x: int) -> int { if @same(x) { return @size(x) } return 0 } const VALUE = \"later\"; struct VALUE { n: int } macro inc(x) => x + true\nfn main() -> int { return f(2) }";
+    let unused = compile(&src.replace("return f(2)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    let args = [golda::reference_eval::Value::Int(2)];
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &args, &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(8));
+}
+
+#[test]
+fn statement_template_type_queries_capture_complex_values() {
+    let src = "const C = 3; @fn set(x, y) { x = @size_of((y + C)); x += @size_of(1 + 2) }\nfn f(v: int) -> int { let mut n = 0; @set(n, v); return n } const C = \"late\"; struct C { n: int } fn main() -> int { return f(2) }";
+    let unused = compile(&src.replace("return f(2)", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let args = [golda::reference_eval::Value::Int(2)];
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &args, &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(16));
+}
+
+#[test]
+fn complex_template_type_queries_keep_ambiguous_and_malformed_forms_eager() {
+    for body in ["@size_of((missing + 1))", "@size_of((x + ))"] {
+        let src = format!("const VALUE = 3; @fn bad(x) => {body}\nfn f(x: int) -> int {{ @bad(x); return true }} fn main() -> int {{ return 0 }}");
+        assert!(compile(&src).is_err(), "{body}");
+    }
+}
+
+#[test]
+fn complex_template_type_queries_preserve_diagnostics_and_scope() {
+    let defs = "@fn bad(x) => @size_of((x + true))\nfn f(x: int) -> int { return @bad(x) } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ return f(2) }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+    let shadow = "const V = 5; @fn check() => @is_float((V + 1.0))\nfn f() -> bool { let V: float = 2.0; return @check() } const V = 99; struct V { n: int } fn main() -> int { if f() { return 1 } return 0 }";
+    let unused = compile(&shadow.replace("if f() { return 1 } return 0", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(shadow).unwrap();
+    let eager = SinglePassCompiler::new(shadow, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true));
+}
+
+#[test]
+fn complex_template_type_queries_compile_for_targets_and_tiers() {
+    let src = "const C = 3; @fn n(x) => @size_of((x + C))\n@fn assign(x, y) { x = @n(y); x += @size_of(1 + 2) }\nfn f(y: int) -> int { let mut x = 0; @assign(x, y); return x } const C = \"late\"; struct C { n: int } fn main() -> int { return f(2) - 16 }";
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn complex_template_type_queries_execute_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "const C = 3; @fn n(x) => @size_of((x + C))\n@fn assign(x, y) { x = @n(y); x += @size_of(1 + 2) }\nfn f(y: int) -> int { let mut x = 0; @assign(x, y); return x } const C = \"late\"; struct C { n: int } fn main() -> int { return f(2) }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_complex_template_query_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(&path).status().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(status.code(), Some(16));
+}
+
+#[test]
+fn complex_template_type_query_preserves_bare_global_as_value() {
+    let src = "const VALUE = 7; @fn size() => @size_of(VALUE + 1)\n@fn same() => @type_eq(VALUE + 1, 8)\nfn f() -> int { if @same() { return @size() } return 0 } const VALUE = \"later\"; struct VALUE { n: int } fn main() -> int { return f() }";
+    let unused = compile(&src.replace("return f()", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(8));
+}
+
+#[test]
+fn complex_template_type_query_with_known_type_name_stays_eager() {
+    let src = "struct VALUE { n: int } const VALUE = 7; @fn size() => @size_of(VALUE + 1)\nfn f() -> int { return @size() } fn main() -> int { return 0 }";
+    assert!(compile(src).is_err());
+}
+
+#[test]
+fn direct_type_queries_capture_complex_scalar_values_and_calls() {
+    let src = "const GLOBAL = 4; fn inc(x: int) -> int { return x + 1 } fn f(x: int) -> int { let n = @size_of(GLOBAL + x); if @is_int((inc(x) + GLOBAL)) { return n + @size_of(1 + 2) } return 0 } const GLOBAL = \"late\"; struct GLOBAL { n: int } macro inc(x) => x + true\nfn main() -> int { return f(2) }";
+    let unused = compile(&src.replace("return f(2)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    let args = [golda::reference_eval::Value::Int(2)];
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &args, &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(16));
+}
+
+#[test]
+fn direct_complex_type_query_errors_are_delayed_and_syntax_checked() {
+    let defs = "const GLOBAL = 4; fn f() -> int { return @size_of(GLOBAL + true) } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ return f() }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+    for expr in ["@size_of((1 + ))", "@type_eq((1 + 2),)", "@size_of((missing + 1))"] {
+        let src = format!("fn f() -> int {{ return {expr} }} fn main() -> int {{ return 0 }}");
+        assert!(compile(&src).is_err(), "{expr}");
+    }
+}
+
+#[test]
+fn direct_complex_type_query_for_ranges_compiles_for_targets_and_tiers() {
+    let src = "const C = 3; fn f(x: int) -> int { let mut n = 0; for i in 0..@size_of((x + C)) { n += 1 } return n } const C = \"late\"; struct C { n: int } fn main() -> int { return f(2) - 8 }";
+    let unused = compile(&src.replace("return f(2) - 8", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn direct_complex_type_query_executes_after_shadowing() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "const GLOBAL = 4; fn inc(x: int) -> int { return x + 1 } fn f(x: int) -> int { let n = @size_of(GLOBAL + x); if @is_int((inc(x) + GLOBAL)) { return n + @size_of(1 + 2) } return 0 } const GLOBAL = \"late\"; struct GLOBAL { n: int } macro inc(x) => x + true\nfn main() -> int { return f(2) }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_direct_complex_query_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(&path).status().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(status.code(), Some(16));
+}
+
+#[test]
+fn nested_numeric_intrinsics_in_type_queries_are_lazy() {
+    let src = "const C = 3; fn inc(x: int) -> int { return x + 1 } fn f(x: int) -> int { let n = @size_of(@max(inc(x), C)); if @is_int(@abs(x)) and @type_eq(@wrap_add(x, C), int) { return n } return 0 } const C = \"late\"; struct C { n: int } macro inc(x) => x + true\nfn main() -> int { return f(2) }";
+    let unused = compile(&src.replace("return f(2)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    let args = [golda::reference_eval::Value::Int(2)];
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &args, &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(8));
+}
+
+#[test]
+fn nested_intrinsics_in_template_type_queries_capture_caller_bindings() {
+    let src = "const LIMIT = 4; @fn check(x) => @is_int(@max(x, LIMIT))\n@fn size(x) => @size_of(@wrap_add(x, LIMIT))\n@fn assign(x, v) { x = @size(v); x += @size_of(@abs(v)) }\nfn f(x: int) -> int { let mut n = 0; @assign(n, x); if @check(x) { return n } return 0 } const LIMIT = \"late\"; struct LIMIT { n: int } fn main() -> int { return f(2) }";
+    let unused = compile(&src.replace("return f(2)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn nested_comptime_string_intrinsics_in_type_queries_match_eager() {
+    let src = "const KEY = \"golda\"; fn f() -> bool { return @is_str(@comptime_upper(KEY)) and @is_int(@comptime_hash(KEY)) } const KEY = \"late\"; struct KEY { n: int } fn main() -> int { if f() { return 1 } return 0 }";
+    let unused = compile(&src.replace("if f() { return 1 } return 0", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true));
+}
+
+#[test]
+fn nested_type_query_intrinsic_arity_and_semantic_errors() {
+    for expr in ["@size_of(@abs())", "@is_int(@max(1))", "@type_eq(@abs(1, 2), int)"] {
+        let src = format!("fn bad() -> int {{ {expr}; return 0 }} fn main() -> int {{ return 0 }}");
+        assert!(compile(&src).is_err(), "{expr}");
+    }
+    let defs = "fn bad() -> int { return @size_of(@comptime_upper(1)) } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "bad"));
+    let src = format!("{defs}fn main() -> int {{ return bad() }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn nested_declaration_queries_in_type_queries_capture_each_context() {
+    let src = r#"
+        const C = 3;
+        fn before() -> bool { return @is_int(@option_or("C", 0)) and @is_bool(@has_const("LATER")) }
+        const C = "late"; const LATER = 7;
+        fn after() -> bool { return @is_str(@option_or("C", "fallback")) }
+        fn main() -> int { if before() and after() { return 1 } return 0 }
+    "#;
+    let unused = compile(&src.replace("if before() and after() { return 1 } return 0", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "before" || f.name == "after"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    for name in ["before", "after"] {
+        let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, name, &[], &mut 1000).unwrap();
+        assert_eq!(run(&lazy), run(&eager), "{name}");
+        assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true));
+    }
+}
+
+#[test]
+fn nested_declaration_queries_in_template_type_queries_are_deferred() {
+    let src = "const C = 3; @fn check() => @is_int(@option_or(\"C\", 0))\n@fn set(x) { x = @size_of(@option_or(\"C\", 0)) }\nfn f() -> int { let mut n = 0; @set(n); if @check() { return n } return 0 } const C = \"late\"; fn main() -> int { return f() }";
+    let unused = compile(&src.replace("return f()", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(8));
+}
+
+#[test]
+fn nested_comptime_effects_in_type_queries_follow_materialization() {
+    for (expr, code) in [("@compile_error(\"no\")", "E0405"), ("@comptime_eval(x)", "E0402")] {
+        let defs = format!("fn bad(x: int) -> int {{ return @size_of({expr}) }} ");
+        let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+        assert!(!unused.funcs.iter().any(|f| f.name == "bad"), "{expr}");
+        let src = format!("{defs}fn main() -> int {{ return bad(1) }}");
+        let lazy = compile(&src).unwrap_err();
+        let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+        assert_eq!(lazy.code, code, "{expr}");
+        assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end), "{expr}");
+    }
+}
+
+#[test]
+fn embed_str_nested_in_type_query_reads_only_when_materialized() {
+    let path = std::env::temp_dir().join(format!("golda_nested_type_embed_missing_{}", std::process::id()));
+    let path = path.to_string_lossy().replace('\\', "\\\\");
+    let defs = format!("fn bad() -> int {{ return @size_of(@embed_str(\"{path}\")) }} ");
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "bad"));
+    let src = format!("{defs}fn main() -> int {{ return bad() }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn nested_intrinsics_in_type_queries_compile_for_targets_and_tiers() {
+    let src = "const N = 3; fn f(x: int) -> int { let n = @size_of(@max(x, N)); if @is_int(@option_or(\"N\", 0)) and @is_int(@abs(x)) { return n } return 0 } const N = \"late\"; struct N { n: int } fn main() -> int { return f(2) - 8 }";
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn nested_intrinsics_in_type_queries_execute_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "const N = 3; fn f(x: int) -> int { let n = @size_of(@max(x, N)); if @is_int(@option_or(\"N\", 0)) and @is_int(@abs(x)) { return n } return 0 } const N = \"late\"; struct N { n: int } fn main() -> int { return f(2) }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_nested_intrinsic_type_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(&path).status().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(status.code(), Some(8));
+}
+
+#[test]
+fn parenthesized_user_templates_in_type_queries_capture_caller_bindings() {
+    let src = "const C = 3; fn inc(x: int) -> int { return x + 1 } @fn inner(x) => inc(x) + C\n@fn outer(x) => @is_int((@inner(x)))\nfn f(x: int) -> bool { return @outer(x) } const C = \"late\"; struct C { n: int } macro inc(x) => x + true\nfn main() -> int { if f(2) { return 1 } return 0 }";
+    let unused = compile(&src.replace("if f(2) { return 1 } return 0", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    let args = [golda::reference_eval::Value::Int(2)];
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &args, &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true));
+}
+
+#[test]
+fn nested_type_query_template_free_name_is_not_outer_parameter() {
+    let src = "const x = 4; @fn inner(y) => x + y\n@fn outer(x) => @size_of((@inner(x)))\nfn f(v: int) -> int { return @outer(v) } const x = \"late\"; struct x { n: int } fn main() -> int { return f(2) }";
+    let unused = compile(&src.replace("return f(2)", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let args = [golda::reference_eval::Value::Int(2)];
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &args, &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(8));
+}
+
+#[test]
+fn type_query_user_templates_reject_recursion_and_keep_type_position_eager() {
+    let recursive = "@fn rec(x) => @is_int((@rec(x)))\nfn f(x: int) -> bool { return @rec(x) } fn main() -> int { return 0 }";
+    assert_eq!(compile(recursive).unwrap_err().code, "E0801");
+    let type_position = "@fn T() => int\nfn f() -> bool { return @is_int(@T()) } fn main() -> int { return 0 }";
+    let p = compile(type_position).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(p.funcs.iter().any(|f| f.name == "f"));
+}
+
+#[test]
+fn nested_user_template_type_query_semantic_errors_are_delayed() {
+    let defs = "@fn inner(x) => x + true\nfn bad(x: int) -> int { return @size_of((@inner(x))) } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "bad"));
+    let src = format!("{defs}fn main() -> int {{ return bad(1) }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn builtins_in_parenthesized_templates_preserve_type_query_context() {
+    let src = r#"
+        const N = 3;
+        @fn calc(x) => @wrap_add(@abs(x), N)
+        @fn lookup() => @option_or("N", 0)
+        @fn missing() => @has_const("LATER")
+        fn f(x: int) -> bool {
+            return @is_int((@calc(x))) and @is_int((@lookup())) and @is_bool((@missing()))
+        }
+        const N = "late"; const LATER = 7; struct N { n: int }
+        fn main() -> int { if f(2) { return 1 } return 0 }
+    "#;
+    let unused = compile(&src.replace("if f(2) { return 1 } return 0", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let args = [golda::reference_eval::Value::Int(2)];
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &args, &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn builtin_errors_in_parenthesized_templates_are_deferred_only_when_well_formed() {
+    let defs = "@fn inner(x) => @comptime_upper(x)\nfn bad() -> int { return @size_of((@inner(1))) } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "bad"));
+    let src = format!("{defs}fn main() -> int {{ return bad() }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+    let malformed = "@fn inner(x) => @abs(x, 1)\nfn bad() -> int { return @size_of((@inner(1))) } fn main() -> int { return 0 }";
+    assert!(compile(malformed).is_err());
+}
+
+#[test]
+fn builtin_parenthesized_template_queries_compile_at_all_tiers_and_targets() {
+    let src = "const N = 3; @fn calc(x) => @wrap_add(@abs(x), N)\n@fn lookup() => @option_or(\"N\", 0)\nfn f(x: int) -> int { if @is_int((@calc(x))) { return @size_of((@lookup())) } return 0 } const N = \"late\"; fn main() -> int { return f(2) - 8 }";
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[test]
+fn parenthesized_template_with_builtins_in_statement_template_query() {
+    let src = "const N = 3; @fn lookup() => @option_or(\"N\", 0)\n@fn assign(x) { x = @size_of((@lookup())) }\nfn f() -> int { let mut x = 0; @assign(x); return x } const N = \"later\"; fn main() -> int { return f() }";
+    let unused = compile(&src.replace("return f()", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(8));
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn builtin_parenthesized_template_queries_execute_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "const N = 3; @fn calc(x) => @wrap_add(@abs(x), N)\n@fn lookup() => @option_or(\"N\", 0)\nfn f(x: int) -> int { if @is_int((@calc(x))) { return @size_of((@lookup())) } return 0 } const N = \"late\"; fn main() -> int { return f(2) }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_template_builtin_query_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(&path).status().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(status.code(), Some(8));
+}
+
+#[test]
+fn helper_query_inside_parenthesized_template_materializes_prior_generator() {
+    let src = "@fn seen() => @has_fn(\"__golda_mega_ph_1\")\nfn first(s: str) -> int { return @perfect_hash(s, \"a\") } fn query() -> bool { return @is_bool((@seen())) } fn main() -> int { if query() { return 1 } return 0 }";
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    assert!(lazy.funcs.iter().any(|f| f.name == "first"));
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "query", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true));
+}
+
+#[test]
+fn nested_template_graph_in_type_query_captures_bindings_and_context() {
+    let src = r#"
+        const C = 3;
+        @fn leaf(y) => @wrap_add(y, C)
+        @fn middle(x) => @leaf(@abs(x))
+        @fn outer(z) => @middle(z) + @option_or("C", 0)
+        @fn check(v) => @is_int((@outer(v)))
+        fn f(v: int) -> bool { return @check(v) }
+        const C = "late"; struct C { n: int }
+        fn main() -> int { if f(2) { return 1 } return 0 }
+    "#;
+    let unused = compile(&src.replace("if f(2) { return 1 } return 0", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let args = [golda::reference_eval::Value::Int(2)];
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &args, &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn nested_template_graph_errors_in_type_query_match_eager() {
+    let defs = "@fn leaf(y) => @comptime_upper(y)\n@fn middle(x) => @leaf(x)\nfn bad() -> int { return @size_of((@middle(1))) } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "bad"));
+    let src = format!("{defs}fn main() -> int {{ return bad() }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+    let malformed = "@fn leaf(x) => @abs(x, 2)\n@fn middle(x) => @leaf(x)\nfn f() -> int { return @size_of((@middle(1))) } fn main() -> int { return 0 }";
+    assert!(compile(malformed).is_err());
+}
+
+#[test]
+fn nested_template_graph_in_statement_type_query_is_deferred() {
+    let src = "const C = 3; @fn leaf() => @option_or(\"C\", 0)\n@fn middle() => @leaf()\n@fn assign(x) { x = @size_of((@middle())) }\nfn f() -> int { let mut x = 0; @assign(x); return x } const C = \"late\"; fn main() -> int { return f() }";
+    let unused = compile(&src.replace("return f()", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(8));
+}
+
+#[test]
+fn nested_template_graph_type_query_compiles_for_targets_and_tiers() {
+    let src = "const C = 3; @fn leaf() => @option_or(\"C\", 0)\n@fn middle() => @leaf()\n@fn assign(x) { x = @size_of((@middle())) }\nfn f() -> int { let mut x = 0; @assign(x); return x } const C = \"late\"; fn main() -> int { return f() - 8 }";
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn nested_template_graph_type_query_executes_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "const C = 3; @fn leaf() => @option_or(\"C\", 0)\n@fn middle() => @leaf()\n@fn assign(x) { x = @size_of((@middle())) }\nfn f() -> int { let mut x = 0; @assign(x); return x } const C = \"late\"; fn main() -> int { return f() }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_nested_template_graph_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(&path).status().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(status.code(), Some(8));
+}
+
+#[test]
+fn nested_template_graph_resolves_free_locals_separately_from_outer_parameters() {
+    let src = "const x = \"global\"; @fn leaf(y) => x + y\n@fn middle(x) => @leaf(x)\nfn f(v: int) -> int { let x = 4; return @size_of((@middle(v))) } const x = \"late\"; fn main() -> int { return f(2) }";
+    let unused = compile(&src.replace("return f(2)", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let args = [golda::reference_eval::Value::Int(2)];
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &args, &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(8));
+}
+
+#[test]
+fn nested_template_graph_with_simple_inner_type_query_is_deferred() {
+    let defs = "@fn leaf(x) => @is_int(x)\n@fn middle(x) => @leaf(x)\nfn f(v: int) -> bool { return @is_bool((@middle(v))) } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ if f(2) {{ return 1 }} return 0 }}");
+    let lazy = compile(&src).unwrap();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let args = [golda::reference_eval::Value::Int(2)];
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &args, &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true));
+    let complex = "@fn leaf() => @is_int(@is_int(int))\n@fn middle() => @leaf()\nfn f() -> bool { return @is_bool((@middle())) } fn main() -> int { return 0 }";
+    assert!(compile(complex).unwrap().funcs.iter().any(|f| f.name == "f"));
+}
+
+#[test]
+fn redefined_template_after_lazy_function_is_still_rejected() {
+    let src = "@fn leaf(x) => x + 1\n@fn outer(x) => @leaf(x)\nfn f(v: int) -> bool { return @is_int((@outer(v))) } @fn leaf(x) => \"later\"\nfn main() -> int { return 0 }";
+    let lazy = compile(src).unwrap_err();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!(lazy.code, "E0801");
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn nested_query_templates_capture_named_types_and_bare_values() {
+    let src = r#"
+        const VALUE = 4;
+        @fn bits() => @bit_size_of(u23)
+        @fn value_is_int() => @is_int(VALUE)
+        @fn outer() => @bits() + @size_of(VALUE)
+        fn f() -> bool {
+            return @is_int((@outer())) and @is_bool((@value_is_int()))
+        }
+        const VALUE = "late"; struct VALUE { n: int } struct u23 { n: int }
+        fn main() -> int { if f() { return 1 } return 0 }
+    "#;
+    let unused = compile(&src.replace("if f() { return 1 } return 0", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn nested_query_template_named_bindings_work_in_statement_templates() {
+    let src = "const VALUE = 4; @fn leaf() => @bit_size_of(u23) + @size_of(VALUE)\n@fn middle() => @leaf()\n@fn set(x) { x = @size_of((@middle())) }\nfn f() -> int { let mut n = 0; @set(n); return n } const VALUE = \"late\"; struct VALUE { n: int } struct u23 { n: int } fn main() -> int { return f() }";
+    let unused = compile(&src.replace("return f()", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(8));
+}
+
+#[test]
+fn nested_query_template_named_binding_semantic_errors_are_deferred() {
+    let defs = "const VALUE = 4; @fn bad() => @array_len(VALUE)\n@fn inner() => @bad()\nfn f() -> int { return @size_of((@inner())) } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ return f() }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn nested_query_template_named_bindings_compile_at_all_tiers_and_targets() {
+    let src = "const VALUE = 4; @fn leaf() => @bit_size_of(u23) + @size_of(VALUE)\n@fn middle() => @leaf()\n@fn set(x) { x = @size_of((@middle())) }\nfn f() -> int { let mut n = 0; @set(n); return n } const VALUE = \"late\"; struct VALUE { n: int } struct u23 { n: int } fn main() -> int { return f() - 8 }";
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn nested_query_template_named_bindings_execute_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "const VALUE = 4; @fn leaf() => @bit_size_of(u23) + @size_of(VALUE)\n@fn middle() => @leaf()\n@fn set(x) { x = @size_of((@middle())) }\nfn f() -> int { let mut n = 0; @set(n); return n } const VALUE = \"late\"; struct VALUE { n: int } struct u23 { n: int } fn main() -> int { return f() }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_nested_named_query_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(&path).status().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(status.code(), Some(8));
+}
+
+#[test]
+fn nested_query_template_casts_capture_named_types_and_values() {
+    let src = "const N = 2; @fn leaf(x) => @int_cast(u8, x + N)\n@fn middle(x) => @leaf(x)\nfn f(x: int) -> int { return @size_of((@middle(x))) } const N = \"late\"; struct u8 { n: int } fn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let args = [golda::reference_eval::Value::Int(3)];
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &args, &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(1));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn nested_query_template_cast_errors_and_ambiguous_types() {
+    let defs = "@fn leaf(x) => @int_cast(u8, x + true)\n@fn middle(x) => @leaf(x)\nfn f() -> int { return @size_of((@middle(1))) } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ return f() }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+    let malformed = "@fn leaf(x) => @int_cast(u8, x, 1)\nfn f() -> int { return @size_of((@leaf(1))) } fn main() -> int { return 0 }";
+    assert!(compile(malformed).is_err());
+}
+
+#[test]
+fn nested_query_template_casts_compile_for_targets_and_tiers() {
+    let src = "const N = 2; @fn leaf(x) => @int_cast(u8, x + N)\n@fn middle(x) => @leaf(x)\n@fn set(dst, v) { dst = @size_of((@middle(v))) }\nfn f(x: int) -> int { let mut n = 0; @set(n, x); return n } const N = \"late\"; struct u8 { n: int } fn main() -> int { return f(3) - 1 }";
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn nested_query_template_casts_execute_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "const N = 2; @fn leaf(x) => @int_cast(u8, x + N)\n@fn middle(x) => @leaf(x)\n@fn set(dst, v) { dst = @size_of((@middle(v))) }\nfn f(x: int) -> int { let mut n = 0; @set(n, x); return n } const N = \"late\"; struct u8 { n: int } fn main() -> int { return f(3) }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_nested_query_cast_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(&path).status().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(status.code(), Some(1));
+}
+
+#[test]
+fn recursive_template_type_query_reports_depth_on_normal_test_stack() {
+    let src = "@fn rec(x) => @is_int((@rec(x)))\nfn f(x: int) -> bool { return @rec(x) } fn main() -> int { return 0 }";
+    let error = compile(src).unwrap_err();
+    assert_eq!(error.code, "E0801");
+}
+
+#[test]
+fn recursive_template_numeric_intrinsic_reports_depth_on_normal_test_stack() {
+    let src = "@fn rec(x) => @abs(@rec(x))\nfn f(x: int) -> int { return @rec(x) } fn main() -> int { return 0 }";
+    let error = compile(src).unwrap_err();
+    assert_eq!(error.code, "E0801");
+}
+
+#[test]
+fn recursive_type_position_template_reports_depth_on_normal_test_stack() {
+    let src = "@fn rec() => @rec()\nfn f() -> bool { return @is_int(@rec()) } fn main() -> int { return 0 }";
+    let error = compile(src).unwrap_err();
+    assert_eq!(error.code, "E0801");
+}
+
+#[test]
+fn nested_finite_template_arguments_keep_existing_depth_limit() {
+    for count in [1, 8, 16] {
+        let mut expr = "1".to_string();
+        for _ in 0..count { expr = format!("@identity({expr})"); }
+        let src = format!("@fn identity(x) => x\nfn main() -> int {{ return {expr} }}");
+        let p = compile(&src).unwrap_or_else(|e| panic!("{count}: {} {}", e.code, e.title));
+        assert_eq!(golda::reference_eval::evaluate(&p, "main", &[], &mut 1000).unwrap(), golda::reference_eval::Value::Int(1));
+    }
+    let mut expr = "1".to_string();
+    for _ in 0..17 { expr = format!("@identity({expr})"); }
+    let src = format!("@fn identity(x) => x\nfn main() -> int {{ return {expr} }}");
+    assert_eq!(compile(&src).unwrap_err().code, "E0801");
+}
+
+#[test]
+fn mutually_recursive_and_statement_templates_report_depth_on_normal_test_stack() {
+    for src in [
+        "@fn first(x) => @second(x)\n@fn second(x) => @first(x)\nfn main() -> int { return @first(1) }",
+        "@fn loop() { @loop() }\nfn main() -> int { @loop(); return 0 }",
+    ] {
+        let error = compile(src).unwrap_err();
+        assert_eq!(error.code, "E0801");
+    }
+}
+
+#[test]
+fn complex_builtin_queries_in_nested_template_graph_capture_context() {
+    let src = "const N = 3; @fn leaf(x) => @is_int(@max(x, N)) and @is_int(@option_or(\"N\", 0))\n@fn middle(x) => @leaf(x)\nfn f(x: int) -> bool { return @is_bool((@middle(x))) } const N = \"late\"; struct N { n: int } fn main() -> int { if f(2) { return 1 } return 0 }";
+    let unused = compile(&src.replace("if f(2) { return 1 } return 0", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let args = [golda::reference_eval::Value::Int(2)];
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &args, &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn complex_builtin_queries_in_nested_templates_delay_semantic_errors() {
+    let defs = "@fn leaf(x) => @is_int(@comptime_upper(x))\n@fn middle(x) => @leaf(x)\nfn f() -> bool { return @is_bool((@middle(1))) } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ if f() {{ return 1 }} return 0 }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+    let malformed = "@fn leaf(x) => @is_int(@max(x))\n@fn middle(x) => @leaf(x)\nfn f() -> bool { return @is_bool((@middle(1))) } fn main() -> int { return 0 }";
+    assert!(compile(malformed).is_err());
+}
+
+#[test]
+fn complex_builtin_queries_in_nested_templates_compile_for_targets_and_tiers() {
+    let src = "const N = 3; @fn leaf(x) => @is_int(@max(x, N)) and @is_int(@option_or(\"N\", 0))\n@fn middle(x) => @leaf(x)\n@fn set(dst, x) { dst = @size_of((@middle(x))) }\nfn f(x: int) -> int { let mut n = 0; @set(n, x); return n } const N = \"late\"; struct N { n: int } fn main() -> int { return f(2) - 8 }";
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn complex_builtin_queries_in_nested_templates_execute_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "const N = 3; @fn leaf(x) => @is_int(@max(x, N)) and @is_int(@option_or(\"N\", 0))\n@fn middle(x) => @leaf(x)\n@fn set(dst, x) { dst = @size_of((@middle(x))) }\nfn f(x: int) -> int { let mut n = 0; @set(n, x); return n } const N = \"late\"; struct N { n: int } fn main() -> int { return f(2) }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_complex_nested_query_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(&path).status().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(status.code(), Some(8));
+}
+
+#[test]
+fn leaf_template_in_nested_type_query_preserves_caller_bindings() {
+    let src = "const N = 3; @fn leaf(x) => @wrap_add(x, N)\n@fn check(x) => @is_int((@leaf(x)))\n@fn outer(x) => @is_bool((@check(x)))\nfn f(x: int) -> bool { return @outer(x) } const N = \"late\"; struct N { n: int } fn main() -> int { if f(2) { return 1 } return 0 }";
+    let unused = compile(&src.replace("if f(2) { return 1 } return 0", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let args = [golda::reference_eval::Value::Int(2)];
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &args, &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn leaf_template_in_nested_type_query_preserves_declaration_context() {
+    let src = "const N = 3; @fn leaf() => @option_or(\"N\", 0)\n@fn check() => @is_int((@leaf()))\n@fn outer() => @is_bool((@check()))\nfn f() -> bool { return @outer() } const N = \"late\"; fn main() -> int { if f() { return 1 } return 0 }";
+    let unused = compile(&src.replace("if f() { return 1 } return 0", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true));
+}
+
+#[test]
+fn leaf_template_in_nested_type_query_delays_errors_and_rejects_bad_arity() {
+    let defs = "@fn leaf(x) => @comptime_upper(x)\n@fn check(x) => @is_str((@leaf(x)))\nfn f() -> bool { return @is_bool((@check(1))) } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ if f() {{ return 1 }} return 0 }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+    let malformed = "@fn leaf(x) => @abs(x)\n@fn check(x) => @is_int((@leaf()))\nfn f() -> bool { return @is_bool((@check(1))) } fn main() -> int { return 0 }";
+    assert!(compile(malformed).is_err());
+}
+
+#[test]
+fn leaf_template_with_cast_and_type_queries_preserves_named_bindings() {
+    let src = "const N = 3; @fn leaf() => @int_cast(u8, @bit_size_of(u23) + @size_of(N))\n@fn check() => @is_int((@leaf()))\nfn f() -> int { return @size_of((@check())) } const N = \"late\"; struct N { n: int } struct u8 { n: int } struct u23 { n: int } fn main() -> int { return f() }";
+    let unused = compile(&src.replace("return f()", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(8));
+}
+
+#[test]
+fn non_leaf_template_in_nested_type_query_stays_eager() {
+    let src = "@fn leaf(x) => x + 1\n@fn nonleaf(x) => @leaf(x)\n@fn check(x) => @is_int((@nonleaf(x)))\nfn f(x: int) -> bool { return @is_bool((@check(x))) } fn main() -> int { return 0 }";
+    let p = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(p.funcs.iter().any(|f| f.name == "f"));
+}
+
+#[test]
+fn leaf_template_in_nested_type_query_materializes_prior_generated_helper() {
+    let src = "@fn leaf() => @has_fn(\"__golda_mega_ph_1\")\n@fn check() => @is_bool((@leaf()))\nfn first(s: str) -> int { return @perfect_hash(s, \"a\") } fn query() -> bool { return @is_bool((@check())) } fn main() -> int { if query() { return 1 } return 0 }";
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    assert!(lazy.funcs.iter().any(|f| f.name == "first"));
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "query", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true));
+}
+
+#[test]
+fn leaf_template_in_nested_type_query_compiles_for_targets_and_tiers() {
+    let src = "const N = 3; @fn leaf(x) => @wrap_add(x, N)\n@fn check(x) => @is_int((@leaf(x)))\n@fn set(dst, v) { dst = @size_of((@check(v))) }\nfn f(x: int) -> int { let mut n = 0; @set(n, x); return n } const N = \"late\"; struct N { n: int } fn main() -> int { return f(2) - 8 }";
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn leaf_template_in_nested_type_query_executes_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "const N = 3; @fn leaf(x) => @wrap_add(x, N)\n@fn check(x) => @is_int((@leaf(x)))\n@fn set(dst, v) { dst = @size_of((@check(v))) }\nfn f(x: int) -> int { let mut n = 0; @set(n, x); return n } const N = \"late\"; struct N { n: int } fn main() -> int { return f(2) }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_leaf_nested_query_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(&path).status().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(status.code(), Some(8));
+}
+
+#[test]
+fn statement_template_hygienic_locals_capture_caller_bindings() {
+    let src = "const K = 3; @fn bump(dst, value) { let temp = @wrap_add(value, K); dst = temp + value }\nfn f(v: int) -> int { let temp = 10; let mut n = 0; @bump(n, temp); return n + temp + v } const K = 99; fn main() -> int { return f(1) }";
+    let unused = compile(&src.replace("return f(1)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let args = [golda::reference_eval::Value::Int(1)];
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &args, &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(34));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn statement_template_hygienic_locals_support_typed_and_mutable_bindings() {
+    let src = "const OFFSET = 2; @fn work(dst, val) { let mut tmp: u8 = @int_cast(u8, val + OFFSET); tmp += 1; dst = tmp }\nfn f(v: int) -> int { let mut n = 0; @work(n, v); return n } const OFFSET = 100; struct u8 { n: int } fn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let args = [golda::reference_eval::Value::Int(3)];
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &args, &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(6));
+}
+
+#[test]
+fn statement_template_hygienic_local_errors_are_delayed() {
+    let defs = "@fn bad(dst) { let temp = dst + true; dst = temp }\nfn f(v: int) -> int { let mut n = v; @bad(n); return n } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ return f(1) }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+    for body in ["let temp = ; dst = 1", "let temp = 1 dst = temp", "let temp = temp + 1; dst = temp"] {
+        let src = format!("const temp = 9; @fn bad(dst) {{ {body} }}\nfn f() -> int {{ let mut n = 0; @bad(n); return n }} fn main() -> int {{ return 0 }}");
+        assert!(compile(&src).is_err(), "{body}");
+    }
+}
+
+#[test]
+fn statement_template_hygienic_local_generated_name_references_remain_eager() {
+    let src = "@fn work(dst) { let tmp = 1; dst = tmp }\nfn f() -> int { let mut n = 0; @work(n); return n } const __hyg_1_tmp = 3; fn main() -> int { return 0 }";
+    let p = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(p.funcs.iter().any(|f| f.name == "f"));
+}
+
+#[test]
+fn statement_template_local_hygiene_order_keeps_generated_helper_names() {
+    let src = "@fn work(dst) { let tmp = 1; dst = tmp }\nfn first() -> int { let mut n = 0; @work(n); return n } fn second(s: str) -> int { return @perfect_hash(s, \"a\") } fn query() -> bool { return @has_fn(\"__golda_mega_ph_2\") } fn main() -> int { if query() { return 1 } return 0 }";
+    let lazy = compile(src).unwrap();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "query", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+}
+
+#[test]
+fn hygiene_order_before_direct_runtime_generation_matches_eager() {
+    for (generator, query) in [
+        ("@perfect_hash(s, \"a\")", "__golda_mega_ph_2"),
+        ("@regex_match(\"a\", s)", "__rx_2_match"),
+    ] {
+        let return_type = if generator.contains("regex") { "bool" } else { "int" };
+        let src = format!("@fn identity(x) => x\nfn first(v: int) -> int {{ return @identity(v) }} fn second(s: str) -> {return_type} {{ return {generator} }} fn query() -> bool {{ return @has_fn(\"{query}\") }} fn main() -> int {{ second(\"a\"); if query() {{ return 1 }} return 0 }}");
+        let lazy = compile(&src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+        let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+        let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "query", &[], &mut 1000).unwrap();
+        assert_eq!(run(&lazy), run(&eager), "{generator}");
+        assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true));
+    }
+}
+
+#[test]
+fn hygiene_order_materializes_earlier_templates_without_forcing_later_ones() {
+    let src = "@fn identity(x) => x\nfn first(v: int) -> int { return @identity(v) } fn second(v: int) -> int { return @identity(v) } fn future(v: int) -> int { return @identity(v) } fn main() -> int { return second(3) }";
+    let p = compile(src).unwrap();
+    assert!(p.funcs.iter().any(|f| f.name == "first"));
+    assert!(p.funcs.iter().any(|f| f.name == "second"));
+    // main itself invokes second after all declarations; parsing its template
+    // body must not force a later, unrelated deferred body.
+    assert!(!p.funcs.iter().any(|f| f.name == "future"));
+}
+
+#[test]
+fn hygiene_order_can_surface_prior_unused_template_errors() {
+    let defs = "@fn bad(x) => x + true\n@fn identity(x) => x\nfn broken(x: int) -> int { return @bad(x) } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "broken"));
+    let src = format!("{defs}fn main() -> int {{ return @identity(1) }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn hygiene_order_before_typed_comptime_specialization_matches_eager() {
+    let src = "@fn identity(x) => x\nfn first(v: int) -> int { return @identity(v) } @fn twice(x: int) -> int { return x * 2 }\ncomptime N = @twice(2)\nfn query() -> bool { return @has_fn(\"__user_at_fn__twice_2\") } fn main() -> int { if query() { return N } return 0 }";
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "query", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true));
+}
+
+#[test]
+fn statement_template_hygienic_locals_compile_for_targets_and_tiers() {
+    let src = "const K = 3; @fn bump(dst, value) { let temp = @wrap_add(value, K); dst = temp + value }\nfn f(v: int) -> int { let temp = 10; let mut n = 0; @bump(n, temp); return n + temp + v } const K = 99; fn main() -> int { return f(1) - 34 }";
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn statement_template_hygienic_locals_execute_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "const K = 3; @fn bump(dst, value) { let temp = @wrap_add(value, K); dst = temp + value }\nfn f(v: int) -> int { let temp = 10; let mut n = 0; @bump(n, temp); return n + temp + v } const K = 99; fn main() -> int { return f(1) }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_statement_locals_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(&path).status().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(status.code(), Some(34));
+}
+
+#[test]
+fn statement_template_conditional_blocks_preserve_bindings_and_scopes() {
+    let src = r#"
+        const K = 3;
+        @fn apply(dst, val) {
+            if val > 0 {
+                let local = val + K
+                dst = local
+            } else if val == 0 {
+                dst = @option_or("MISSING", 2)
+            } else {
+                dst = 9
+            }
+        }
+        fn f(v: int) -> int { let local = 100; let mut n = 0; @apply(n, v); return n + local }
+        const K = 1000; const MISSING = 90;
+        fn main() -> int { return f(4) }
+    "#;
+    let unused = compile(&src.replace("return f(4)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    for (v, expected) in [(4, 107), (0, 102), (-1, 109)] {
+        let args = [golda::reference_eval::Value::Int(v)];
+        let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &args, &mut 1000).unwrap();
+        assert_eq!(run(&lazy), run(&eager));
+        assert_eq!(run(&lazy), golda::reference_eval::Value::Int(expected));
+    }
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn statement_template_loop_blocks_are_deferred() {
+    let src = "@fn count(dst, val) { let mut n = val; while n > 0 { dst += n; n -= 1 } }\nfn f(v: int) -> int { let mut x = 0; @count(x, v); return x } fn main() -> int { return f(4) }";
+    let unused = compile(&src.replace("return f(4)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let args = [golda::reference_eval::Value::Int(4)];
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &args, &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(10));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn statement_template_control_flow_errors_and_fallback_match_eager() {
+    let defs = "@fn bad(dst) { if dst > 0 { let t = dst + true; dst = t } }\nfn f(v: int) -> int { let mut x = v; @bad(x); return x } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ return f(1) }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+    for body in ["if x > { x = 1 }", "while x > 0 { x = x + }", "if x > 0 { let t = 1 } x = t"] {
+        let source = format!("@fn bad(x) {{ {body} }}\nfn f() -> int {{ let mut n = 0; @bad(n); return n }} fn main() -> int {{ return 0 }}");
+        assert!(compile(&source).is_err(), "{body}");
+    }
+    let ambiguous = "@fn guard(x, condition) { if condition { x = 1 } }\nfn f(flag: bool) -> int { let mut n = 0; @guard(n, flag); return n } fn main() -> int { return 0 }";
+    assert!(compile(ambiguous).unwrap().funcs.iter().any(|f| f.name == "f"));
+}
+
+#[test]
+fn statement_template_control_flow_compiles_for_targets_and_tiers() {
+    let src = "const K = 3; @fn work(dst, v) { let mut n = v; while n > 0 { if n > 2 { dst += K } else { dst += 1 } n -= 1 } }\nfn f(v: int) -> int { let mut n = 0; @work(n, v); return n } const K = 90; fn main() -> int { return f(4) - 8 }";
+    let unused = compile(&src.replace("return f(4) - 8", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn statement_template_control_flow_executes_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "const K = 3; @fn work(dst, v) { let mut n = v; while n > 0 { if n > 2 { dst += K } else { dst += 1 } n -= 1 } }\nfn f(v: int) -> int { let mut n = 0; @work(n, v); return n } const K = 90; fn main() -> int { return f(4) }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_statement_control_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(&path).status().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(status.code(), Some(8));
+}
+
+#[test]
+fn statement_template_for_bounds_and_iteration_scope_match_eager() {
+    let src = "const i = 2; @fn sum(dst) { for i in i..=4 { dst += i } }\nfn f() -> int { let mut n = 0; @sum(n); return n } const i = 100; fn main() -> int { return f() }";
+    let unused = compile(&src.replace("return f()", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn statement_template_for_nested_bounds_resolve_caller_scope() {
+    let src = "const LIMIT = 4; @fn calc(dst) { for i in 0..@min(LIMIT, 3) { for j in 0..=1 { dst += i + j } } dst += i }\nfn f() -> int { let i = 10; let mut n = 0; @calc(n); return n } const LIMIT = 99; fn main() -> int { return f() }";
+    let unused = compile(&src.replace("return f()", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+}
+
+#[test]
+fn statement_template_for_errors_and_ambiguous_bounds_match_eager() {
+    for body in ["for i in false..3 { dst += i }", "for i in 0..3 { i += 1 }"] {
+        let defs = format!("@fn bad(dst) {{ {body} }}\nfn f() -> int {{ let mut n = 0; @bad(n); return n }} ");
+        let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+        assert!(!unused.funcs.iter().any(|f| f.name == "f"), "{body}");
+        let src = format!("{defs}fn main() -> int {{ return f() }}");
+        let lazy = compile(&src).unwrap_err();
+        let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+        assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end), "{body}");
+    }
+    for body in ["for i in 0.. { dst += i }", "for i in i..2 { dst += i }", "for i in 0..2 { dst += i } dst += i"] {
+        let src = format!("@fn bad(dst) {{ {body} }}\nfn f() -> int {{ let mut n = 0; @bad(n); return n }} fn main() -> int {{ return 0 }}");
+        assert!(compile(&src).is_err(), "{body}");
+    }
+    let ambiguous = "@fn sum(dst, limit) { for i in 0..limit { dst += i } }\nfn f(limit: int) -> int { let mut n = 0; @sum(n, limit); return n } fn main() -> int { return 0 }";
+    assert!(compile(ambiguous).unwrap().funcs.iter().any(|f| f.name == "f"));
+}
+
+#[test]
+fn statement_template_for_compiles_for_targets_and_tiers() {
+    let src = "const i = 2; @fn sum(dst) { for i in i..=4 { dst += i } }\nfn f() -> int { let mut n = 0; @sum(n); return n } const i = 100; fn main() -> int { return f() - 9 }";
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn statement_template_for_executes_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let cases = [
+        ("const i = 2; @fn sum(dst) { for i in i..=4 { dst += i } }\nfn f() -> int { let mut n = 0; @sum(n); return n } const i = 100; fn main() -> int { return f() }", 9),
+        ("const LIMIT = 4; @fn calc(dst) { for i in 0..@min(LIMIT, 3) { for j in 0..=1 { dst += i + j } } dst += i }\nfn f() -> int { let i = 10; let mut n = 0; @calc(n); return n } const LIMIT = 99; fn main() -> int { return f() }", 19),
+    ];
+    for (index, (src, expected)) in cases.into_iter().enumerate() {
+        let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+        let path = std::env::temp_dir().join(format!("golda_lazy_statement_for_{}_{}", std::process::id(), index));
+        std::fs::write(&path, artifact.bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let status = std::process::Command::new(&path).status().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(status.code(), Some(expected));
+    }
+}
+
+#[test]
+fn statement_template_for_type_query_resolves_before_iteration_binding() {
+    let src = "const i = 2; @fn count(dst) { for i in 0..@size_of(i) { dst += 1 } }\nfn f() -> int { let mut n = 0; @count(n); return n } const i = \"late\"; struct i { n: int } fn main() -> int { return f() }";
+    let unused = compile(&src.replace("return f()", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn hygiene_order_for_multiple_generators_matches_eager_when_used_in_reverse() {
+    let src = r#"
+        @fn identity(x) => x
+        fn first(v: int) -> int { return @identity(v) }
+        fn hash(s: str) -> int { return @perfect_hash(s, "a") }
+        fn regex(s: str) -> bool { return @regex_match("a", s) }
+        fn query() -> bool { return @has_fn("__golda_mega_ph_2") and @has_fn("__rx_3_match") }
+        fn main() -> int { regex("a"); if query() { return 1 } return 0 }
+    "#;
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    for name in ["first", "hash", "regex"] { assert!(lazy.funcs.iter().any(|f| f.name == name), "{name}"); }
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "query", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true));
+}
+
+#[test]
+fn statement_template_for_can_shadow_its_hygienic_local() {
+    let src = "@fn sum(dst) { let i = 2; for i in i..=3 { dst += i } dst += i }\nfn f() -> int { let i = 100; let mut n = 0; @sum(n); return n + i } fn main() -> int { return f() }";
+    let unused = compile(&src.replace("return f()", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn nested_statement_templates_capture_aliasing_and_caller_context() {
+    let src = "const K = 3; @fn add(dst, value) { dst += value + K }\n@fn twice(dst, value) { @add(dst, value); @add(dst, value) }\nfn f(v: int) -> int { let K = 2; let mut n = v; @twice(n, n); return n } const K = 90; fn main() -> int { return f(1) }";
+    let unused = compile(&src.replace("return f(1)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let args = [golda::reference_eval::Value::Int(1)];
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &args, &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(10));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn nested_statement_templates_support_control_flow_and_free_constants() {
+    let src = "const N = 2; @fn add(dst, v) { dst += v + N }\n@fn apply(dst, v) { if v > 0 { @add(dst, v) } else { @add(dst, 1) } }\nfn f(v: int) -> int { let mut n = 0; @apply(n, v); return n } const N = 90; fn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    for (v, expected) in [(3, 5), (-1, 3)] {
+        let args = [golda::reference_eval::Value::Int(v)];
+        let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &args, &mut 1000).unwrap();
+        assert_eq!(run(&lazy), run(&eager));
+        assert_eq!(run(&lazy), golda::reference_eval::Value::Int(expected));
+    }
+}
+
+#[test]
+fn nested_statement_template_can_assign_outer_hygienic_local() {
+    let src = "@fn inc(x) { x += 1 }\n@fn outer(dst) { let mut tmp = dst; @inc(tmp); dst = tmp }\nfn f(v: int) -> int { let tmp = 100; let mut n = v; @outer(n); return n + tmp } fn main() -> int { return f(2) }";
+    let unused = compile(&src.replace("return f(2)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let args = [golda::reference_eval::Value::Int(2)];
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &args, &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(103));
+}
+
+#[test]
+fn nested_statement_template_declaration_queries_use_original_context() {
+    let src = "const C = 3; @fn assign(x) { x = @option_or(\"C\", 0) }\n@fn outer(x) { @assign(x) }\nfn f() -> int { let mut n = 0; @outer(n); return n } const C = 100; fn main() -> int { return f() }";
+    let unused = compile(&src.replace("return f()", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(3));
+}
+
+#[test]
+fn nested_statement_templates_keep_syntax_errors_eager_and_semantics_delayed() {
+    let defs = "@fn inner(x) { x = x + true }\n@fn outer(x) { @inner(x) }\nfn f() -> int { let mut n = 1; @outer(n); return n } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ return f() }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+    for call in ["@inner()", "@inner(x, 1)", "@inner(x + )"] {
+        let source = format!("@fn inner(x) {{ x = 1 }}\n@fn outer(x) {{ {call} }}\nfn f() -> int {{ let mut n = 0; @outer(n); return n }} fn main() -> int {{ return 0 }}");
+        assert!(compile(&source).is_err(), "{call}");
+    }
+}
+
+#[test]
+fn nested_statement_template_with_own_hygienic_local_is_deferred() {
+    let src = "const N = 2; @fn inner(dst, v) { let tmp = v + N; dst = tmp }\n@fn outer(dst, v) { @inner(dst, v) }\nfn f(v: int) -> int { let tmp = 10; let mut n = 0; @outer(n, v); return tmp + n } const N = 99; fn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let args = [golda::reference_eval::Value::Int(3)];
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &args, &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(15));
+}
+
+#[test]
+fn nested_statement_template_inside_range_loop_resolves_iteration_binding() {
+    let src = "const N = 2; @fn add(dst, x) { dst += x + N }\n@fn outer(dst) { for i in 0..3 { @add(dst, i) } }\nfn f() -> int { let mut n = 0; @outer(n); return n } const N = 100; fn main() -> int { return f() }";
+    let unused = compile(&src.replace("return f()", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn nested_statement_templates_compile_for_targets_and_tiers() {
+    let src = "const N = 2; @fn add(dst, x) { dst += x + N }\n@fn outer(dst) { for i in 0..3 { @add(dst, i) } }\nfn f() -> int { let mut n = 0; @outer(n); return n } const N = 100; fn main() -> int { return f() - 9 }";
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn nested_statement_templates_execute_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "const N = 2; @fn add(dst, x) { dst += x + N }\n@fn outer(dst) { for i in 0..3 { @add(dst, i) } }\nfn f() -> int { let mut n = 0; @outer(n); return n } const N = 100; fn main() -> int { return f() }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_nested_statement_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(&path).status().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(status.code(), Some(9));
+}
+
+#[test]
+fn nested_statement_templates_with_overlapping_hygienic_scopes_are_deferred() {
+    let src = "@fn inner(dst) { let t = 1; dst += t }\n@fn outer(dst) { let t = 2; @inner(dst); dst += t }\nfn f() -> int { let mut n = 0; @outer(n); return n } fn main() -> int { return f() }";
+    let unused = compile(&src.replace("return f()", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(3));
+}
+
+#[test]
+fn nested_hygienic_statement_locals_preserve_three_scopes_and_bindings() {
+    let src = r#"
+        const C = 2;
+        fn step(x: int) -> int { return x + 1 }
+        @fn leaf(dst, value) { let tmp = step(value) + C; dst += tmp }
+        @fn middle(dst, value) { let tmp = value + 1; @leaf(dst, tmp); dst += tmp }
+        @fn outer(dst, value) { let tmp = 2; @middle(dst, value); dst += tmp }
+        fn f(v: int) -> int { let tmp = 100; let mut n = 0; @outer(n, v); return n + tmp }
+        const C = 90; macro step(x) => x + 1000
+        fn main() -> int { return f(3) }
+    "#;
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let args = [golda::reference_eval::Value::Int(3)];
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &args, &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(113));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn nested_hygienic_statement_locals_pass_outer_variable_by_reference() {
+    let src = "@fn increment(dst) { let tmp = 4; dst += tmp }\n@fn outer(dst) { let mut tmp = 3; @increment(tmp); dst = tmp }\nfn f() -> int { let mut n = 0; @outer(n); return n } fn main() -> int { return f() }";
+    let unused = compile(&src.replace("return f()", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(7));
+}
+
+#[test]
+fn nested_hygienic_statement_local_errors_and_fallback_match_eager() {
+    let defs = "@fn inner(dst) { let tmp = 1; dst = tmp + true }\n@fn outer(dst) { let tmp = 2; @inner(dst); dst += tmp }\nfn f() -> int { let mut n = 0; @outer(n); return n } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ return f() }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+    let self_reference = "const tmp = 7; @fn inner(dst) { let tmp = tmp + 1; dst = tmp }\n@fn outer(dst) { let tmp = 2; @inner(dst); dst += tmp }\nfn f() -> int { let mut n = 0; @outer(n); return n } fn main() -> int { return 0 }";
+    assert!(compile(self_reference).is_err());
+    let explicit_generated = "@fn inner(dst) { let tmp = 1; dst += tmp }\n@fn outer(dst) { let tmp = 2; @inner(dst); dst += tmp }\nfn f() -> int { let mut n = 0; @outer(n); return n } const __hyg_1_tmp = 7; fn main() -> int { return 0 }";
+    assert!(compile(explicit_generated).unwrap().funcs.iter().any(|f| f.name == "f"));
+}
+
+#[test]
+fn nested_hygienic_statement_locals_in_loop_compile_at_all_tiers() {
+    let src = "const C = 2; @fn step(dst, val) { let tmp = val + C; dst += tmp }\n@fn outer(dst) { let mut tmp = 1; while tmp < 4 { @step(dst, tmp); tmp += 1 } }\nfn f() -> int { let mut n = 0; @outer(n); return n } const C = 99; fn main() -> int { return f() - 12 }";
+    let unused = compile(&src.replace("return f() - 12", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(12));
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn nested_hygienic_statement_locals_execute_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "const C = 2; @fn step(dst, val) { let tmp = val + C; dst += tmp }\n@fn outer(dst) { let mut tmp = 1; while tmp < 4 { @step(dst, tmp); tmp += 1 } }\nfn f() -> int { let mut n = 0; @outer(n); return n } const C = 99; fn main() -> int { return f() }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_nested_hygiene_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(&path).status().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(status.code(), Some(12));
+}
+
+#[test]
+fn statement_template_format_intrinsic_captures_interpolation_bindings() {
+    let src = "const C = 3; const EXPECTED = @comptime_hash(@fmt(\"x={C}\")); @fn render(dst) { dst = @comptime_hash(@fmt(\"x={C}\")) }\nfn f() -> int { let mut n = 0; @render(n); return n } const C = 99; fn main() -> int { if f() == EXPECTED { return 1 } return 0 }";
+    let unused = compile(&src.replace("if f() == EXPECTED { return 1 } return 0", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn statement_template_standalone_assertions_follow_materialization() {
+    let defs = "@fn check(dst) { @comptime_assert(false, \"no\"); dst = 1 }\nfn f() -> int { let mut n = 0; @check(n); return n } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ return f() }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn statement_template_format_interpolation_obeys_macro_hygiene() {
+    let src = "const tmp = 2; const EXPECTED = @comptime_hash(@fmt(\"{tmp}\")); @fn render(dst) { let tmp = 99; dst = @comptime_hash(@fmt(\"{tmp}\")) }\nfn f() -> int { let mut n = 0; @render(n); return n } const tmp = 100; fn main() -> int { if f() == EXPECTED { return 1 } return 0 }";
+    let unused = compile(&src.replace("if f() == EXPECTED { return 1 } return 0", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+}
+
+#[test]
+fn statement_template_format_invalid_syntax_and_nonconstant_errors() {
+    let bad = "@fn render(dst) { dst = @fmt(\"{1 2}\") }\nfn f() -> str { let mut n = \"\"; @render(n); return n } fn main() -> int { return 0 }";
+    assert!(compile(bad).is_err());
+    let defs = "@fn render(dst) { dst = @fmt(\"{x}\") }\nfn f(x: int) -> str { let mut n = \"\"; @render(n); return n } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ f(3); return 0 }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn statement_template_standalone_print_captures_interpolation_context() {
+    let src = "const LABEL = \"old\"; @fn output(dst) { @println_fmt(\"{LABEL}={x}\"); dst += 1 }\nfn f(x: int) -> int { let mut n = x; @output(n); return n } const LABEL = \"new\"; fn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| {
+        let mut body = format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+        for (id, value) in p.strings.iter().enumerate() {
+            body = body.replace(&format!("StrId({id})"), &format!("String({value:?})"));
+        }
+        body
+    };
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn statement_template_standalone_print_executes_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "const LABEL = \"old\"; @fn output(dst) { @println_fmt(\"{LABEL}={x}\"); dst += 1 }\nfn f(x: int) -> int { let mut n = x; @output(n); return n } const LABEL = \"new\"; fn main() -> int { return f(3) }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_stmt_print_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let output = std::process::Command::new(&path).output().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(output.stdout, b"old=3\n");
+}
+
+#[test]
+fn statement_template_print_interpolation_captures_direct_calls() {
+    let src = "pure fn twice(x: int) -> int { return x * 2 } @fn output(dst) { @println_fmt(\"x={twice(x)}\"); dst += 1 }\nfn f(x: int) -> int { let mut n = x; @output(n); return n } macro twice(x) => x + 100\nfn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(lazy.funcs.iter().any(|f| f.name == "twice"));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+        let path = std::env::temp_dir().join(format!("golda_lazy_stmt_print_call_{}", std::process::id()));
+        std::fs::write(&path, artifact.bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let output = std::process::Command::new(&path).output().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(output.status.code(), Some(4));
+        assert_eq!(output.stdout, b"x=6\n");
+    }
+}
+
+#[test]
+fn statement_template_format_and_print_compile_for_targets_and_tiers() {
+    let src = "const LABEL = \"old\"; const EXPECTED = @comptime_hash(@fmt(\"{LABEL}\")); @fn output(dst) { @println_fmt(\"{LABEL}={x}\"); dst = @comptime_hash(@fmt(\"{LABEL}\")) }\nfn f(x: int) -> int { let mut n = x; @output(n); return n } const LABEL = \"new\"; fn main() -> int { if f(3) == EXPECTED { return 0 } return 1 }";
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[test]
+fn statement_template_direct_call_statements_capture_original_binding() {
+    let src = "pure fn check(x: int) -> int { return x + 1 } @fn work(dst) { check(dst); dst += 1 }\nfn f(x: int) -> int { let mut n = x; @work(n); return n } macro check(x) => x + 100\nfn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[golda::reference_eval::Value::Int(3)], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(4));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn statement_template_direct_call_macro_collision_stays_eager() {
+    let src = "pure fn check(x: int) -> int { return x } macro check(x) => x + 1\n@fn work(dst) { check(dst); dst += 1 }\nfn f(x: int) -> int { let mut n = x; @work(n); return n } fn main() -> int { return 0 }";
+    let p = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(p.funcs.iter().any(|f| f.name == "f"));
+}
+
+#[test]
+fn statement_template_direct_call_preserves_effect_diagnostics() {
+    let defs = "fn effect(x: int) -> int { println(x); return x } @fn work(dst) { effect(dst); dst += 1 }\npure fn f(x: int) -> int { let mut n = x; @work(n); return n } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ return f(3) }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn statement_template_direct_call_preserves_runtime_effects() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "fn effect(x: int) -> int { println(x); return x } @fn work(dst) { effect(dst); dst += 1 }\nfn f(x: int) -> int { let mut n = x; @work(n); return n } fn main() -> int { return f(3) }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_stmt_call_effect_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let output = std::process::Command::new(&path).output().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(output.stdout, b"3\n");
+}
+
+#[test]
+fn statement_template_call_arguments_preserve_nested_context_and_errors() {
+    let src = "const C = 3; pure fn check(x: int) -> int { return x } @fn inner(dst) { check(dst + C); dst += C }\n@fn outer(dst) { let tmp = 2; @inner(dst); dst += tmp }\nfn f(x: int) -> int { let mut n = x; @outer(n); return n } const C = 100; macro check(x) => x + 100\nfn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[golda::reference_eval::Value::Int(3)], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(8));
+    let invalid = src.replace("check(dst + C)", "check(dst, C)");
+    assert!(!compile(&invalid.replace("return f(3)", "return 0")).unwrap().funcs.iter().any(|f| f.name == "f"));
+    let lazy_err = compile(&invalid).unwrap_err();
+    let eager_err = SinglePassCompiler::new(&invalid, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy_err.code, lazy_err.span.start, lazy_err.span.end), (eager_err.code, eager_err.span.start, eager_err.span.end));
+}
+
+#[test]
+fn statement_template_direct_calls_compile_for_targets_and_tiers() {
+    let src = "fn effect(x: int) { println(x); return } @fn work(dst) { effect(dst); dst += 1 }\nfn f(x: int) -> int { let mut n = x; @work(n); return n } fn main() -> int { return f(3) }";
+    assert!(!compile(&src.replace("return f(3)", "return 0")).unwrap().funcs.iter().any(|f| f.name == "f"));
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[test]
+fn reflection_in_expression_and_statement_templates_is_lazy() {
+    let defs = r#"
+        struct Pair { a: int, b: bool }
+        enum Color { Red, Green }
+        fn leaf(x: int) -> int { return x + 1 }
+        @fn fields() => @field_count(Pair) + @field_offset(Pair, "b")
+        @fn inspect(dst) { dst = @fields() + @enum_count(Color) }
+        fn f() -> int { let mut n = 0; @inspect(n); return n }
+    "#;
+    let unused = compile(&format!("{defs} fn main() -> int {{ return 0 }}")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs} fn main() -> int {{ return f() }}");
+    let lazy = compile(&src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn reflection_in_template_parameter_name_and_forward_definition_stay_eager() {
+    let missing = "@fn fields() => @field_count(Later)\nfn f() -> int { return @fields() } struct Later { x: int } fn main() -> int { return 0 }";
+    assert_eq!(compile(missing).unwrap_err().code, "E0012");
+    let param = "struct Pair { x: int } struct T { x: int, y: int } @fn fields(T) => @field_count(T)\nfn f() -> int { return @fields(Pair) } fn main() -> int { return 0 }";
+    let lazy = compile(param).unwrap_err();
+    let eager = SinglePassCompiler::new(param, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn template_reflection_materializes_function_and_preserves_diagnostics() {
+    let defs = "fn broken() -> int { return 1 + true } @fn inspect() => @fn_arity(broken)\nfn f() -> int { return @inspect() } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f" || f.name == "broken"));
+    let src = format!("{defs}fn main() -> int {{ return f() }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn template_reflection_invalid_literal_selector_is_delayed() {
+    let defs = "struct Pair { a: int } @fn field() => @field_offset(Pair, \"missing\")\nfn f() -> int { return @field() } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ return f() }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn template_reflection_compiles_for_targets_and_tiers() {
+    let src = "struct Pair { a: int, b: bool } enum Color { Red, Green } fn leaf(x: int) -> int { return x + 1 } @fn fields() => @field_count(Pair) + @field_offset(Pair, \"b\")\n@fn inspect(dst) { dst = @fields() + @enum_count(Color) }\nfn f() -> int { let mut n = 0; @inspect(n); return n } fn main() -> int { return f() }";
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn template_reflection_executes_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "struct Pair { a: int, b: bool } enum Color { Red, Green } @fn fields() => @field_count(Pair)\n@fn inspect(dst) { dst = @fields() + @enum_count(Color) }\nfn f() -> int { let mut n = 0; @inspect(n); return n } fn main() -> int { return f() }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_template_reflection_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(&path).status().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(status.code(), Some(4));
+}
+
+#[test]
+fn statement_template_reflection_substitutes_type_and_field_names() {
+    let src = "struct Pair { a: int, b: bool } @fn inspect(dst, typ, field) { dst = @field_count(typ) + @field_offset(typ, field) }\nfn f() -> int { let mut n = 0; @inspect(n, Pair, \"b\"); return n } fn main() -> int { return f() }";
+    let unused = compile(&src.replace("return f()", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+}
+
+#[test]
+fn expression_template_format_captures_caller_interpolations() {
+    let src = "const C = 3; @fn render() => @comptime_hash(@fmt(\"x={C}\"))\nfn f() -> int { return @render() } const C = 99; fn main() -> int { return f() }";
+    let unused = compile(&src.replace("return f()", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn expression_template_format_parameter_does_not_shadow_string_interpolation() {
+    let src = "const x = 3; @fn render(x) => @comptime_hash(@fmt(\"{x}\"))\nfn f() -> int { return @render(99) } const x = 100; fn main() -> int { return f() }";
+    let unused = compile(&src.replace("return f()", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+}
+
+#[test]
+fn expression_template_format_parameter_argument_stays_eager() {
+    let src = "const fmt = \"a\"; @fn render(fmt) => @comptime_hash(@fmt(fmt))\nfn f() -> int { return @render(\"b\") } fn main() -> int { return 0 }";
+    let p = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(p.funcs.iter().any(|f| f.name == "f"));
+}
+
+#[test]
+fn nested_expression_template_print_captures_caller_and_function() {
+    let src = "const C = 3; pure fn twice(x: int) -> int { return x * 2 } @fn render() => @println_fmt(\"{C}:{twice(x)}\")\n@fn outer() => @render()\nfn f(x: int) -> int { @outer(); return x + C } const C = 99; macro twice(x) => x + 100\nfn main() -> int { return f(4) }";
+    let unused = compile(&src.replace("return f(4)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+        let path = std::env::temp_dir().join(format!("golda_lazy_expr_tpl_fmt_{}", std::process::id()));
+        std::fs::write(&path, artifact.bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let out = std::process::Command::new(&path).output().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(out.status.code(), Some(7));
+        assert_eq!(out.stdout, b"3:8\n");
+    }
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[test]
+fn expression_template_format_delayed_error_and_syntax_fallback() {
+    let defs = "@fn render() => @fmt(\"{x}\")\nfn f(x: int) -> str { return @render() } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ f(3); return 0 }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+    let invalid = "@fn render() => @fmt(\"{1 2}\")\nfn f() -> str { return @render() } fn main() -> int { return 0 }";
+    assert!(compile(invalid).is_err());
+}
+
+#[test]
+fn expression_template_constant_regex_and_hash_capture_caller_constants() {
+    let src = "const PAT = \"a+\"; const WORD = \"aa\"; @fn matches() => @regex_match(PAT, WORD)\n@fn index() => @perfect_hash(WORD, \"b\", WORD)\n@fn outer() => @select(@matches(), @index() + 2, 0)\nfn f() -> int { return @outer() } const PAT = \"z+\"; const WORD = \"z\"; fn main() -> int { return f() }";
+    let unused = compile(&src.replace("return f()", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(3));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn expression_template_regex_parameter_and_runtime_key_are_lazy() {
+    let parameter = "const PAT = \"a\"; @fn matches(PAT) => @regex_match(PAT, \"a\")\nfn f() -> bool { return @matches(\"b\") } fn main() -> int { return 0 }";
+    assert!(!compile(parameter).unwrap().funcs.iter().any(|f| f.name == "f"));
+    let used = parameter.replace("return 0", "if f() { return 1 } return 0");
+    let lazy = compile(&used).unwrap();
+    let eager = SinglePassCompiler::new(&used, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(false));
+    let runtime = "@fn matches() => @regex_match(\"a\", s)\nfn f(s: str) -> bool { return @matches() } fn main() -> int { return 0 }";
+    assert!(!compile(runtime).unwrap().funcs.iter().any(|f| f.name == "f"));
+}
+
+#[test]
+fn expression_template_constant_regex_delays_errors_and_preserves_fallback() {
+    let defs = "@fn matches() => @regex_match(\"[\", \"a\")\nfn f() -> bool { return @matches() } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ if f() {{ return 1 }} return 0 }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+    let syntax = "@fn matches() => @regex_match(\"a\",)\nfn f() -> bool { return @matches() } fn main() -> int { return 0 }";
+    assert!(compile(syntax).is_err());
+}
+
+#[test]
+fn expression_template_static_dsl_preserves_generated_helper_order() {
+    let src = "@fn matches() => @regex_match(\"a\", \"a\")\nfn first() -> bool { return @matches() } fn second(s: str) -> bool { return @regex_match(\"a\", s) } fn query() -> bool { return @has_fn(\"__rx_2_match\") } fn main() -> int { if query() { return 1 } return 0 }";
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "query", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true));
+}
+
+#[test]
+fn expression_template_static_dsl_compiles_for_targets_and_tiers() {
+    let src = "const PAT = \"a+\"; const WORD = \"aa\"; @fn matches() => @regex_match(PAT, WORD)\n@fn index() => @perfect_hash(WORD, \"b\", WORD)\nfn f() -> int { return @select(@matches(), @index() + 2, 0) } const PAT = \"z+\"; const WORD = \"z\"; fn main() -> int { return f() }";
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+        let path = std::env::temp_dir().join(format!("golda_lazy_expr_static_dsl_{}", std::process::id()));
+        std::fs::write(&path, artifact.bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let status = std::process::Command::new(&path).status().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(status.code(), Some(3));
+    }
+}
+
+#[test]
+fn static_dsl_and_templates_inside_type_queries_are_lazy() {
+    let defs = "const PAT = \"a+\"; const WORD = \"aa\"; @fn matches() => @regex_match(PAT, WORD)\nfn f() -> bool { return @is_bool((@matches())) and @is_int((@perfect_hash(WORD, \"b\", WORD))) } const PAT = \"z\"; const WORD = \"z\"; ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ if f() {{ return 1 }} return 0 }}");
+    let lazy = compile(&src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true));
+}
+
+#[test]
+fn dsl_type_queries_keep_cycles_eager_and_delay_errors() {
+    let runtime = "fn f(s: str) -> bool { return @is_bool((@regex_match(\"a\", s))) } fn main() -> int { return 0 }";
+    assert!(!compile(runtime).unwrap().funcs.iter().any(|f| f.name == "f"));
+    let recursive = "@fn a() => @is_bool((@a()))\nfn f() -> bool { return @is_bool((@a())) } fn main() -> int { return 0 }";
+    assert_eq!(compile(recursive).unwrap_err().code, "E0801");
+    let defs = "@fn matches() => @regex_match(\"[\", \"a\")\nfn f() -> bool { return @is_bool((@matches())) } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ if f() {{ return 1 }} return 0 }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn format_inside_type_query_template_captures_interpolation() {
+    let defs = "const C = 3; @fn render() => @fmt(\"{C}\")\nfn f() -> bool { return @is_str((@render())) and @is_str((@fmt(\"{C}\"))) } const C = 100; ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ if f() {{ return 1 }} return 0 }}");
+    let lazy = compile(&src).unwrap();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true));
+}
+
+#[test]
+fn runtime_dsl_expression_templates_keep_helper_order_and_visibility() {
+    let src = r#"
+        const WORD = "a";
+        @fn hash(s) => @perfect_hash(s, WORD, "b")
+        @fn matches(s) => @regex_match("a+", s)
+        @fn nested(s) => @hash(s)
+        fn f(s: str) -> int {
+            let before = @has_fn("__golda_mega_ph_3");
+            let n = @nested(s);
+            let after = @has_fn("__golda_mega_ph_3");
+            if before or not after or @has_fn("future") { return 70 }
+            if @matches(s) { return n + 1 }
+            return 0
+        }
+        const WORD = "wrong";
+        macro str_eq(a, b) => false
+        fn future() -> int { return 0 }
+        fn main() -> int { return f("a") }
+    "#;
+    let unused = compile(&src.replace("return f(\"a\")", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+        let path = std::env::temp_dir().join(format!("golda_lazy_expr_runtime_dsl_{}", std::process::id()));
+        std::fs::write(&path, artifact.bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let output = std::process::Command::new(&path).output().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(output.status.code(), Some(1));
+    }
+}
+
+#[test]
+fn runtime_dsl_template_existing_helper_collisions_stay_eager() {
+    let src = "macro str_eq(a, b) => false\n@fn hash(s) => @perfect_hash(s, \"a\")\nfn f(s: str) -> int { return @hash(s) } fn main() -> int { return 0 }";
+    let p = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(p.funcs.iter().any(|f| f.name == "f"));
+}
+
+#[test]
+fn runtime_dsl_template_delays_errors_and_compiles_for_targets() {
+    let defs = "@fn hash(s) => @perfect_hash(s, s)\nfn f(s: str) -> int { return @hash(s) } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ return f(\"a\") }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+    let good = "@fn hash(s) => @perfect_hash(s, \"a\", \"b\")\n@fn matches(s) => @regex_match(\"a+\", s)\nfn f(s: str) -> int { if @matches(s) { return @hash(s) + 1 } return 0 } fn main() -> int { return f(\"a\") }";
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(good, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[test]
+fn runtime_dsl_type_queries_preserve_generated_helpers_and_shadowing() {
+    let src = r#"
+        @fn matches(s) => @regex_match("a+", s)
+        fn f(s: str) -> int {
+            let before = @has_fn("__rx_2_match");
+            let is_bool = @is_bool((@matches(s)));
+            let after = @has_fn("__rx_2_match");
+            if before or not after or not is_bool == true { return 2 }
+            return 1
+        }
+        macro str_len(s) => 0
+        fn main() -> int { return f("aaa") }
+    "#;
+    let unused = compile(&src.replace("return f(\"aaa\")", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+        let path = std::env::temp_dir().join(format!("golda_lazy_runtime_type_query_{}", std::process::id()));
+        std::fs::write(&path, artifact.bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let out = std::process::Command::new(&path).output().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(out.status.code(), Some(1));
+    }
+}
+
+#[test]
+fn runtime_dsl_type_queries_preserve_fallback_and_error_timing() {
+    let early = "macro str_len(s) => 0\nfn f(s: str) -> bool { return @is_bool((@regex_match(\"a\", s))) } fn main() -> int { return 0 }";
+    assert!(compile(early).unwrap().funcs.iter().any(|f| f.name == "f"));
+    let defs = "@fn matches(s) => @regex_match(\"[\", s)\nfn f(s: str) -> bool { return @is_bool((@matches(s))) } ";
+    assert!(!compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap().funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ if f(\"a\") {{ return 1 }} return 0 }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn runtime_hash_type_queries_compile_for_targets_and_tiers() {
+    let src = "@fn hash(s) => @perfect_hash(s, \"a\", \"b\")\nfn f(s: str) -> bool { return @is_int((@hash(s))) and @is_int((@perfect_hash(s, \"a\"))) } fn main() -> int { if f(\"a\") { return 1 } return 0 }";
+    let unused = compile(&src.replace("if f(\"a\") { return 1 } return 0", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[test]
+fn existing_typed_runtime_specialization_can_defer_direct_parameter_return() {
+    let src = "const N = 2; @fn add(x: int) -> int { return x + N }\nfn first(x: int) -> int { return @add(x) } const N = 40; fn second(x: int) -> int { return @add(x) } fn main() -> int { return second(3) }";
+    let unused = compile(&src.replace("return second(3)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(unused.funcs.iter().any(|f| f.name == "first"));
+    assert!(!unused.funcs.iter().any(|f| f.name == "second"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "second", &[golda::reference_eval::Value::Int(3)], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(5));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn typed_runtime_specialization_fallback_preserves_first_call_and_constant_arguments() {
+    let first = "@fn add(x: int) -> int { return x + 1 }\nfn f(x: int) -> int { return @add(x) } fn main() -> int { return 0 }";
+    assert!(compile(first).unwrap().funcs.iter().any(|f| f.name == "f"));
+    let constant = "@fn add(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @add(x) } fn f() -> int { return @add(1) } fn main() -> int { return 0 }";
+    assert!(compile(constant).unwrap().funcs.iter().any(|f| f.name == "f"));
+    let branch = "@fn add(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @add(x) } fn f(x: int) -> int { if x == 3 { return @add(x) } return 0 } fn main() -> int { return 0 }";
+    assert!(compile(branch).unwrap().funcs.iter().any(|f| f.name == "f"));
+}
+
+#[test]
+fn typed_runtime_direct_parameter_return_delays_type_errors() {
+    let defs = "@fn add(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @add(x) } fn bad(x: bool) -> int { return @add(x) } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "bad"));
+    let src = format!("{defs}fn main() -> int {{ return bad(true) }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn existing_typed_runtime_specialization_direct_return_executes_for_targets() {
+    let src = "const N = 2; @fn add(x: int) -> int { return x + N }\nfn first(x: int) -> int { return @add(x) } const N = 40; fn second(x: int) -> int { return @add(x) } fn main() -> int { return second(3) }";
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+        let path = std::env::temp_dir().join(format!("golda_lazy_existing_typed_{}", std::process::id()));
+        std::fs::write(&path, artifact.bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let status = std::process::Command::new(&path).status().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(status.code(), Some(5));
+    }
+}
+
+#[test]
+fn existing_typed_runtime_preserves_purity_diagnostics() {
+    let defs = "@fn effect(x: int) -> int { println(x); return x }\nfn first(x: int) -> int { return @effect(x) } pure fn bad(x: int) -> int { return @effect(x) } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "bad"));
+    let src = format!("{defs}fn main() -> int {{ return bad(3) }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn existing_typed_runtime_specialization_accepts_multiple_caller_parameters() {
+    let src = "const N = 2; @fn combine(x: int, y: int, z: int) -> int { return x + y * z + N }\nfn first(x: int, y: int, z: int) -> int { return @combine(x, y, z) } const N = 40; fn second(a: int, b: int) -> int { return @combine(b, a, a) } fn main() -> int { return second(3, 4) }";
+    let unused = compile(&src.replace("return second(3, 4)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(unused.funcs.iter().any(|f| f.name == "first"));
+    assert!(!unused.funcs.iter().any(|f| f.name == "second"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let args = [golda::reference_eval::Value::Int(3), golda::reference_eval::Value::Int(4)];
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "second", &args, &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(15));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+        let path = std::env::temp_dir().join(format!("golda_lazy_typed_multiple_{}", std::process::id()));
+        std::fs::write(&path, artifact.bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let status = std::process::Command::new(&path).status().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(status.code(), Some(15));
+    }
+}
+
+#[test]
+fn typed_multiple_runtime_arguments_preserve_errors_and_eager_fallback() {
+    let defs = "@fn combine(x: int, y: int) -> int { return x + y }\nfn first(x: int, y: int) -> int { return @combine(x, y) } fn bad(a: int, b: bool) -> int { return @combine(a, b) } ";
+    assert!(!compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap().funcs.iter().any(|f| f.name == "bad"));
+    let src = format!("{defs}fn main() -> int {{ return bad(1, true) }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+    let constant = "@fn combine(x: int, y: int) -> int { return x + y }\nfn first(x: int, y: int) -> int { return @combine(x, y) } fn f() -> int { return @combine(2, 1) } fn main() -> int { return 0 }";
+    assert!(compile(constant).unwrap().funcs.iter().any(|f| f.name == "f"));
+    let invalid = "@fn combine(x: int, y: int) -> int { return x + y }\nfn first(x: int, y: int) -> int { return @combine(x, y) } fn f(x: int) -> int { return @combine(x,) } fn main() -> int { return 0 }";
+    assert!(compile(invalid).is_err());
+}
+
+#[test]
+fn typed_runtime_specialization_reuses_literal_and_runtime_arguments() {
+    let src = "const N = 2; @fn combine(x: int, y: int) -> int { return x * y + N }\nfn first(x: int, y: int) -> int { return @combine(x, y) } const N = 100; fn f(x: int) -> int { return @combine(x, 4) } fn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[golda::reference_eval::Value::Int(3)], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(14));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[test]
+fn typed_runtime_mixed_arguments_keep_all_constant_calls_eager() {
+    let expr = "@fn combine(x: int, y: int) -> int { return x + y }\nfn first(x: int, y: int) -> int { return @combine(x, y) } const C = 1; fn f(x: int) -> int { return @combine(x, C) } fn main() -> int { return 0 }";
+    assert!(!compile(expr).unwrap().funcs.iter().any(|f| f.name == "f"));
+    let all_constant = "@fn combine(x: int, y: int) -> int { return x + y }\nfn first(x: int, y: int) -> int { return @combine(x, y) } fn f() -> int { return @combine(1, 2) } fn main() -> int { return 0 }";
+    assert!(compile(all_constant).unwrap().funcs.iter().any(|f| f.name == "f"));
+    let invalid = "@fn combine(x: int, y: int) -> int { return x + y }\nfn first(x: int, y: int) -> int { return @combine(x, y) } fn f(x: int) -> int { return @combine(x, true) } ";
+    assert!(!compile(&format!("{invalid}fn main() -> int {{ return 0 }}")).unwrap().funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{invalid}fn main() -> int {{ return f(1) }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn typed_existing_specialization_accepts_runtime_scalar_expressions() {
+    let src = "const N = 2; @fn combine(x: int, y: int) -> int { return x + y + N }\nfn first(x: int, y: int) -> int { return @combine(x, y) } const N = 100; fn f(x: int) -> int { return @combine((x + 2) * 3, 2 * 2) } fn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[golda::reference_eval::Value::Int(3)], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(21));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[test]
+fn typed_runtime_scalar_expression_does_not_create_comptime_specialization() {
+    let src = "@fn add(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @add(x) } fn f(x: int) -> int { return @add(x * 0) } fn query() -> bool { return @has_fn(\"__user_at_fn__add_1\") } fn main() -> int { if query() { return 9 } return f(3) }";
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "query", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(false));
+}
+
+#[test]
+fn typed_runtime_scalar_expressions_reject_intrinsics_and_invalid_syntax() {
+    let prefix = "pure fn id(x: int) -> int { return x } @fn add(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @add(x) } ";
+    for expr in ["@int_cast(int, x)", "1 + 2"] {
+        let src = format!("{prefix}fn f(x: int) -> int {{ return @add({expr}) }} fn main() -> int {{ return 0 }}");
+        let p = compile(&src).unwrap_or_else(|e| panic!("{expr}: {} {}", e.code, e.title));
+        assert!(p.funcs.iter().any(|f| f.name == "f"), "{expr}");
+    }
+    let invalid = format!("{prefix}fn f(x: int) -> int {{ return @add(x +) }} fn main() -> int {{ return 0 }}");
+    assert!(compile(&invalid).is_err());
+}
+
+#[test]
+fn typed_runtime_scalar_expression_errors_delayed_with_original_diagnostics() {
+    let defs = "@fn add(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @add(x) } fn bad(x: bool) -> int { return @add(x + 1) } ";
+    assert!(!compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap().funcs.iter().any(|f| f.name == "bad"));
+    let src = format!("{defs}fn main() -> int {{ return bad(true) }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn typed_existing_specialization_runtime_expressions_execute_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "const N = 2; @fn combine(x: int, y: int) -> int { return x + y + N }\nfn first(x: int, y: int) -> int { return @combine(x, y) } const N = 100; fn f(x: int) -> int { return @combine((x + 2) * 3, 2 * 2) } fn main() -> int { return f(3) }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_typed_expr_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(&path).status().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(status.code(), Some(21));
+}
+
+#[test]
+fn typed_runtime_scalar_arguments_capture_globals_and_local_shadowing() {
+    let src = "const C = 5; @fn combine(x: int, y: int) -> int { return x + y }\nfn first(x: int, y: int) -> int { return @combine(x, y) } fn f(x: int) -> int { return @combine(x + C, C * 2) } fn shadow(C: int) -> int { return @combine(C, C) } const C = 90; fn main() -> int { return f(3) + shadow(2) }";
+    let unused = compile(&src.replace("return f(3) + shadow(2)", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f" || f.name == "shadow"));
+    let lazy = compile(src).unwrap();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram, name, arg| golda::reference_eval::evaluate(p, name, &[golda::reference_eval::Value::Int(arg)], &mut 1000).unwrap();
+    assert_eq!(run(&lazy, "f", 3), run(&eager, "f", 3));
+    assert_eq!(run(&lazy, "f", 3), golda::reference_eval::Value::Int(18));
+    assert_eq!(run(&lazy, "shadow", 2), run(&eager, "shadow", 2));
+    assert_eq!(run(&lazy, "shadow", 2), golda::reference_eval::Value::Int(4));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn typed_existing_runtime_specialization_captures_nested_direct_calls() {
+    let src = "const C = 2; pure fn twice(x: int) -> int { return x * C } pure fn add(x: int, y: int) -> int { return x + y } @fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } fn f(x: int) -> int { return @work(add(twice(x), C)) } const C = 99; macro twice(x) => x + 100\nfn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[golda::reference_eval::Value::Int(3)], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(9));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[test]
+fn typed_existing_runtime_specialization_direct_calls_keep_collisions_eager() {
+    let src = "pure fn id(x: int) -> int { return x } macro id(x) => x + 1\n@fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } fn f(x: int) -> int { return @work(id(x)) } fn main() -> int { return 0 }";
+    let p = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(p.funcs.iter().any(|f| f.name == "f"));
+}
+
+#[test]
+fn typed_existing_runtime_specialization_direct_call_delays_purity_error() {
+    let defs = "fn effect(x: int) -> int { println(x); return x } @fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } pure fn f(x: int) -> int { return @work(effect(x)) } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ return f(3) }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn typed_existing_runtime_specialization_argument_effects_execute_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "fn effect(x: int) -> int { println(x); return x + 1 } @fn work(x: int) -> int { return x + 2 }\nfn first(x: int) -> int { return @work(x) } fn f(x: int) -> int { return @work(effect(x)) } fn main() -> int { return f(3) }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_typed_call_effect_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let out = std::process::Command::new(&path).output().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(out.status.code(), Some(6));
+    assert_eq!(out.stdout, b"3\n");
+}
+
+#[test]
+fn typed_runtime_nested_call_constant_folding_does_not_create_specialization() {
+    let src = "pure fn constant(x: int) -> int { return 5 } @fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } fn f(x: int) -> int { return @work(constant(x)) } fn query() -> bool { return @has_fn(\"__user_at_fn__work_1\") } fn main() -> int { if query() { return 9 } return f(3) }";
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "query", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(false));
+}
+
+#[test]
+fn typed_existing_runtime_with_intrinsic_argument_captures_declaration_context() {
+    let src = r#"
+        @fn work(x: int, flag: bool) -> int { if flag { return x + 10 } return x }
+        fn first(x: int, b: bool) -> int { return @work(x, b) }
+        fn f(x: int) -> int { return @work(x, @has_const("LATER")) }
+        const LATER = 4;
+        fn main() -> int { return f(3) }
+    "#;
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[golda::reference_eval::Value::Int(3)], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(3));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[test]
+fn typed_existing_runtime_intrinsic_alone_does_not_prove_runtime() {
+    let src = "@fn work(flag: bool) -> bool { return flag }\nfn first(x: bool) -> bool { return @work(x) } fn f(x: int) -> bool { return @work(@is_int((x))) } fn main() -> int { return 0 }";
+    let p = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(p.funcs.iter().any(|f| f.name == "f"));
+}
+
+#[test]
+fn typed_runtime_intrinsic_argument_generated_helper_visibility_and_order() {
+    let src = "@fn work(x: int, flag: bool) -> int { if flag { return x + 1 } return x }\nfn first(x: int, b: bool) -> int { return @work(x, b) } fn f(x: int, s: str) -> int { return @work(x, @regex_match(\"a\", s)) } macro str_len(s) => 0\nfn query() -> bool { return @has_fn(\"__rx_1_match\") } fn main() -> int { if query() { return f(3, \"a\") } return 9 }";
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "query", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+        let path = std::env::temp_dir().join(format!("golda_lazy_typed_inner_regex_{}", std::process::id()));
+        std::fs::write(&path, artifact.bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let out = std::process::Command::new(&path).output().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(out.status.code(), Some(4));
+    }
+}
+
+#[test]
+fn typed_runtime_intrinsic_argument_errors_and_fallback() {
+    let defs = "@fn work(x: int, flag: bool) -> int { if flag { return x + 1 } return x }\nfn first(x: int, b: bool) -> int { return @work(x, b) } fn bad(x: int) -> int { return @work(x, @compile_error(\"bad\")) } ";
+    assert!(!compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap().funcs.iter().any(|f| f.name == "bad"));
+    let src = format!("{defs}fn main() -> int {{ return bad(2) }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+    let unsupported = "@fn work(x: int, flag: bool) -> int { if flag { return x + 1 } return x }\nfn first(x: int, b: bool) -> int { return @work(x, b) } fn f(x: int) -> int { return @work(x, @has_const(\"X\",)) } fn main() -> int { return 0 }";
+    assert!(compile(unsupported).is_err());
+}
+
+#[test]
+fn typed_runtime_intrinsic_argument_nested_template_and_type_capture() {
+    let src = "const C = 2; @fn get() => @int_cast(u8, C)\n@fn work(x: int, y: int) -> int { return x + y }\nfn first(x: int, y: int) -> int { return @work(x, y) } fn f(x: int) -> int { return @work(x, @get()) } struct u8 { val: int } const C = 99; fn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[golda::reference_eval::Value::Int(3)], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(5));
+}
+
+#[test]
+fn typed_existing_specialization_return_expression_captures_suffix_bindings() {
+    let src = "const C = 2; pure fn twice(x: int) -> int { return x * C } @fn work(x: int) -> int { return x + C }\nfn first(x: int) -> int { return @work(x) } fn f(x: int) -> int { return @work(x) + twice(x) + C } const C = 90; macro twice(x) => x + 100\nfn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[golda::reference_eval::Value::Int(3)], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(13));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn typed_existing_specialization_return_suffix_keeps_declaration_context() {
+    let src = "@fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } fn f(x: int) -> int { return @work(x) + @select(@has_const(\"LATER\"), 10, 0) } const LATER = 1; fn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[golda::reference_eval::Value::Int(3)], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(4));
+}
+
+#[test]
+fn typed_existing_specialization_return_suffix_delays_errors_and_checks_syntax() {
+    let defs = "@fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } fn bad(x: int) -> int { return @work(x) + true } ";
+    assert!(!compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap().funcs.iter().any(|f| f.name == "bad"));
+    let src = format!("{defs}fn main() -> int {{ return bad(3) }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+    let invalid = "@fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } fn bad(x: int) -> int { return @work(x) + } fn main() -> int { return 0 }";
+    assert!(compile(invalid).is_err());
+}
+
+#[test]
+fn typed_existing_specialization_return_suffix_compiles_and_runs() {
+    let src = "const C = 2; pure fn twice(x: int) -> int { return x * C } @fn work(x: int) -> int { return x + C }\nfn first(x: int) -> int { return @work(x) } fn f(x: int) -> int { return @work(x) + twice(x) + C } const C = 90; macro twice(x) => x + 100\nfn main() -> int { return f(3) }";
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+        let path = std::env::temp_dir().join(format!("golda_lazy_typed_suffix_{}", std::process::id()));
+        std::fs::write(&path, artifact.bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let out = std::process::Command::new(&path).output().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(out.status.code(), Some(13));
+    }
+}
+
+#[test]
+fn typed_existing_specialization_return_suffix_keeps_dynamic_helper_order() {
+    let src = "@fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } fn f(x: int, s: str) -> int { return @work(x) + @perfect_hash(s, \"a\") } fn query() -> bool { return @has_fn(\"__golda_mega_ph_1\") } fn main() -> int { if query() { return f(3, \"a\") } return 9 }";
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "query", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true));
+}
+
+#[test]
+fn typed_existing_specialization_return_prefix_captures_bindings() {
+    let src = "const C = 2; pure fn twice(x: int) -> int { return x * C } @fn work(x: int) -> int { return x + C }\nfn first(x: int) -> int { return @work(x) } fn f(x: int) -> int { return twice(x) + @work(x) + C } const C = 90; macro twice(x) => x + 100\nfn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[golda::reference_eval::Value::Int(3)], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(13));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[test]
+fn typed_existing_specialization_return_prefix_preserves_context_and_errors() {
+    let src = "@fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } fn f(x: int) -> int { return @select(@has_const(\"LATER\"), 10, 0) + @work(x) } const LATER = 1; fn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[golda::reference_eval::Value::Int(3)], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(4));
+    let defs = "@fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } fn bad(x: int) -> int { return true + @work(x) } ";
+    assert!(!compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap().funcs.iter().any(|f| f.name == "bad"));
+    let src = format!("{defs}fn main() -> int {{ return bad(3) }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn typed_existing_specialization_return_prefix_preserves_effect_order() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "fn before(x: int) -> int { println(x); return x } @fn work(x: int) -> int { println(x + 1); return x + 2 }\nfn first(x: int) -> int { return @work(x) } fn f(x: int) -> int { return before(x) + @work(x) } fn main() -> int { return f(3) }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_typed_prefix_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let out = std::process::Command::new(&path).output().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(out.status.code(), Some(8));
+    assert_eq!(out.stdout, b"3\n4\n");
+}
+
+#[test]
+fn typed_existing_specialization_return_prefix_generated_helpers_keep_order() {
+    let src = "@fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } fn f(x: int, s: str) -> int { return @perfect_hash(s, \"a\") + @work(x) } fn query() -> bool { return @has_fn(\"__golda_mega_ph_1\") } fn main() -> int { if query() { return f(3, \"a\") } return 9 }";
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "query", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true));
+}
+
+#[test]
+fn typed_existing_specialization_return_prefix_unsupported_cases_fall_back() {
+    let prefix = "@fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } ";
+    let nested = format!("{prefix}fn f(x: int) -> int {{ return 1 + (@work(x)) }} fn main() -> int {{ return 0 }}");
+    assert!(!compile(&nested).unwrap().funcs.iter().any(|f| f.name == "f"));
+    let enclosing = format!("{prefix}fn f(x: int) -> int {{ return @abs(@work(x)) }} fn main() -> int {{ return 0 }}");
+    assert!(!compile(&enclosing).unwrap().funcs.iter().any(|f| f.name == "f"));
+    let type_query = format!("{prefix}fn f(x: int) -> bool {{ return @is_int((@work(x))) }} fn main() -> int {{ return 0 }}");
+    assert!(compile(&type_query).unwrap().funcs.iter().any(|f| f.name == "f"));
+    let constant = format!("{prefix}fn f(x: int) -> int {{ return x + @work(3) }} fn main() -> int {{ return 0 }}");
+    assert!(compile(&constant).unwrap().funcs.iter().any(|f| f.name == "f"));
+    let invalid = format!("{prefix}fn f(x: int) -> int {{ return 1 + + @work(x) }} fn main() -> int {{ return 0 }}");
+    assert!(compile(&invalid).is_err());
+}
+
+#[test]
+fn typed_existing_runtime_parenthesized_return_preserves_binding_and_precedence() {
+    let src = "const C = 2; pure fn twice(x: int) -> int { return x * C } @fn work(x: int) -> int { return x + C }\nfn first(x: int) -> int { return @work(x) } fn f(x: int) -> int { return twice(x) * ((@work(x)) + C) } const C = 90; macro twice(x) => x + 100\nfn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[golda::reference_eval::Value::Int(3)], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(42));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn typed_existing_runtime_parenthesized_return_executes_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "const C = 2; pure fn twice(x: int) -> int { return x * C } @fn work(x: int) -> int { return x + C }\nfn first(x: int) -> int { return @work(x) } fn f(x: int) -> int { return twice(x) * ((@work(x)) + C) } const C = 90; macro twice(x) => x + 100\nfn main() -> int { return f(3) }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_typed_parenthesized_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let out = std::process::Command::new(&path).output().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(out.status.code(), Some(42));
+}
+
+#[test]
+fn typed_existing_runtime_enclosing_template_argument_remains_eager() {
+    let prefix = "@fn work(x: int) -> int { return x + 1 }\n@fn ignore(x) => 7\n@fn twice(x) => x + x\nfn first(x: int) -> int { return @work(x) } ";
+    for name in ["ignore", "twice"] {
+        let src = format!("{prefix}fn f(x: int) -> int {{ return @{name}(@work(x)) }} fn main() -> int {{ return 0 }}");
+        let p = compile(&src).unwrap_or_else(|e| panic!("{name}: {} {}", e.code, e.title));
+        assert!(p.funcs.iter().any(|f| f.name == "f"));
+    }
+}
+
+#[test]
+fn typed_existing_runtime_parenthesized_return_preserves_delayed_errors() {
+    let defs = "@fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } fn bad(x: int) -> int { return 1 + ((@work(x)) + true) } ";
+    assert!(!compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap().funcs.iter().any(|f| f.name == "bad"));
+    let src = format!("{defs}fn main() -> int {{ return bad(3) }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn typed_existing_runtime_inside_direct_scalar_calls_is_lazy() {
+    let src = "const C = 2; pure fn twice(x: int) -> int { return x * C } pure fn plus(x: int, y: int) -> int { return x + y } @fn work(x: int) -> int { return x + C }\nfn first(x: int) -> int { return @work(x) } fn f(x: int) -> int { return plus(twice((@work(x))), C) } const C = 90; macro twice(x) => x + 100\nfn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[golda::reference_eval::Value::Int(3)], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(12));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn typed_existing_runtime_inside_direct_call_keeps_effect_order() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "fn before(x: int) -> int { println(x); return x } fn outer(x: int, y: int) -> int { println(9); return x + y } @fn work(x: int) -> int { println(x + 1); return x + 2 }\nfn first(x: int) -> int { return @work(x) } fn f(x: int) -> int { return outer(before(x), @work(x)) } fn main() -> int { return f(3) }";
+    let lazy = compile(src).unwrap();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_typed_outer_call_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let out = std::process::Command::new(&path).output().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(out.status.code(), Some(8));
+    // Existing backend evaluates these argument expressions right-to-left.
+    assert_eq!(out.stdout, b"4\n3\n9\n");
+}
+
+#[test]
+fn typed_existing_runtime_inside_direct_call_preserves_eager_collisions_and_errors() {
+    let prefix = "pure fn id(x: int) -> int { return x } @fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } ";
+    let collision = format!("{prefix}macro id(x) => x + 1\nfn f(x: int) -> int {{ return id(@work(x)) }} fn main() -> int {{ return 0 }}");
+    assert!(compile(&collision).unwrap().funcs.iter().any(|f| f.name == "f"));
+    let defs = format!("{prefix}fn bad(x: int) -> int {{ return id(@work(x), 2) }} ");
+    assert!(!compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap().funcs.iter().any(|f| f.name == "bad"));
+    let src = format!("{defs}fn main() -> int {{ return bad(3) }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn typed_existing_runtime_inside_numeric_intrinsics_is_lazy() {
+    let src = "const C = 2; @fn work(x: int) -> int { return x + C }\nfn first(x: int) -> int { return @work(x) } fn f(x: int) -> int { return @max(@abs(@work(x)), C) } const C = 90; fn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+        let path = std::env::temp_dir().join(format!("golda_lazy_typed_numeric_intrinsic_{}", std::process::id()));
+        std::fs::write(&path, artifact.bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let out = std::process::Command::new(&path).output().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(out.status.code(), Some(5));
+    }
+}
+
+#[test]
+fn typed_existing_runtime_inside_numeric_intrinsic_delays_errors() {
+    let defs = "@fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } fn bad(x: int) -> int { return @min(@work(x + true), 1) } ";
+    assert!(!compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap().funcs.iter().any(|f| f.name == "bad"));
+    let src = format!("{defs}fn main() -> int {{ return bad(3) }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn multiple_existing_typed_runtime_calls_preserve_bindings_and_order() {
+    let src = "const C = 2; @fn add(x: int) -> int { return x + C }\n@fn mul(x: int) -> int { return x * C }\nfn first(x: int) -> int { return @add(x) + @mul(x) } fn f(x: int) -> int { return @add(x) + @mul(x) + (@add(x + 1) * C) } const C = 90; fn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[golda::reference_eval::Value::Int(3)], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(23));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+        let path = std::env::temp_dir().join(format!("golda_lazy_multiple_typed_{}", std::process::id()));
+        std::fs::write(&path, artifact.bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let out = std::process::Command::new(&path).output().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(out.status.code(), Some(23));
+    }
+}
+
+#[test]
+fn multiple_existing_typed_runtime_calls_each_require_runtime_proof() {
+    let prefix = "@fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } ";
+    for expr in ["@work(x) + @work(3)", "@work(x) + @work(@abs(x))", "@work(x) + @work(@work(x))"] {
+        let src = format!("{prefix}fn f(x: int) -> int {{ return {expr} }} fn main() -> int {{ return 0 }}");
+        assert!(compile(&src).unwrap_or_else(|e| panic!("{expr}: {} {}", e.code, e.title)).funcs.iter().any(|f| f.name == "f"), "{expr}");
+    }
+}
+
+#[test]
+fn multiple_typed_runtime_calls_keep_context_and_delay_errors() {
+    let src = "@fn work(x: int, flag: bool) -> int { if flag { return x + 10 } return x }\nfn first(x: int, b: bool) -> int { return @work(x, b) } fn f(x: int) -> int { return @work(x, @has_const(\"LATER\")) + @work(x, @has_const(\"LATER\")) } const LATER = 1; fn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[golda::reference_eval::Value::Int(3)], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(6));
+    let invalid = src.replace("@work(x, @has_const(\"LATER\")) + @work(x, @has_const(\"LATER\"))", "@work(x, @has_const(\"LATER\")) + @work(x, 3)");
+    assert!(!compile(&invalid.replace("return f(3)", "return 0")).unwrap().funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(&invalid).unwrap_err();
+    let eager = SinglePassCompiler::new(&invalid, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn multiple_typed_runtime_calls_have_bounded_preflight() {
+    let prefix = "@fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } ";
+    let build = |n| format!("{prefix}fn f(x: int) -> int {{ return {} }} fn main() -> int {{ return 0 }}", vec!["@work(x)"; n].join(" + "));
+    assert!(!compile(&build(16)).unwrap().funcs.iter().any(|f| f.name == "f"));
+    assert!(compile(&build(17)).unwrap().funcs.iter().any(|f| f.name == "f"));
+}
+
+#[test]
+fn multiple_typed_runtime_calls_do_not_change_generated_helper_order() {
+    let src = "@fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } fn f(x: int, s: str) -> int { return @work(x) + @perfect_hash(s, \"a\") + @work(x + 1) } fn query() -> bool { return @has_fn(\"__golda_mega_ph_1\") } fn main() -> int { if query() { return f(3, \"a\") } return 9 }";
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "query", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn typed_existing_runtime_first_initializer_defers_straight_line_body() {
+    let src = "const C = 2; @fn work(x: int) -> int { return x + C }\nfn first(x: int) -> int { return @work(x) } fn f(x: int) -> int { let C = @work(x + C); let mut y = C * 2; y += 1; return y } const C = 90; fn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[golda::reference_eval::Value::Int(3)], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(15));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+        let path = std::env::temp_dir().join(format!("golda_lazy_typed_first_initializer_{}", std::process::id()));
+        std::fs::write(&path, artifact.bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let out = std::process::Command::new(&path).output().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(out.status.code(), Some(15));
+    }
+}
+
+#[test]
+fn typed_first_initializer_preserves_later_branch_and_declaration_context() {
+    let src = "@fn work(x: int, flag: bool) -> int { if flag { return x + 10 } return x }\nfn first(x: int, b: bool) -> int { return @work(x, b) } fn f(x: int) -> int { let y: int = @work(x, @has_const(\"LATER\")); if y > 0 { return y + 1 } return 0 } const LATER = 1; fn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[golda::reference_eval::Value::Int(3)], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(4));
+}
+
+#[test]
+fn typed_first_initializer_checks_syntax_and_delays_semantics() {
+    let defs = "@fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } fn bad(x: bool) -> int { let y = @work(x); return y } ";
+    assert!(!compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap().funcs.iter().any(|f| f.name == "bad"));
+    let src = format!("{defs}fn main() -> int {{ return bad(true) }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+    let invalid = "@fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } fn bad(x: int) -> int { let y = @work(x) + ; return y } fn main() -> int { return 0 }";
+    assert!(compile(invalid).is_err());
+}
+
+#[test]
+fn typed_first_initializer_preserves_generated_helper_visibility() {
+    let src = "@fn work(x: int, b: bool) -> int { if b { return x + 1 } return x }\nfn first(x: int, b: bool) -> int { return @work(x, b) } fn f(x: int, s: str) -> int { let y = @work(x, @regex_match(\"a\", s)); if @has_fn(\"__rx_1_match\") { return y } return 9 } macro str_len(s) => 0\nfn main() -> int { return f(3, \"a\") }";
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+        let path = std::env::temp_dir().join(format!("golda_lazy_typed_initializer_helper_{}", std::process::id()));
+        std::fs::write(&path, artifact.bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let out = std::process::Command::new(&path).output().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(out.status.code(), Some(4));
+    }
+}
+
+#[test]
+fn typed_initializers_defer_later_let_but_not_first_specialization() {
+    let src = "@fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { let y = @work(x); return y } fn second(x: int) -> int { let y = 1; let z = @work(x); return y + z } fn main() -> int { return 0 }";
+    let p = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(p.funcs.iter().any(|f| f.name == "first"));
+    assert!(!p.funcs.iter().any(|f| f.name == "second"));
+}
+
+#[test]
+fn typed_initializers_after_independent_lets_preserve_bindings() {
+    let src = "const C = 2; @fn work(x: int) -> int { return x + C }\nfn first(x: int) -> int { return @work(x) } fn f(x: int) -> int { let q = x + C; let y = @work(x); let z = @work(x + 1); return q + y + z } const C = 90; fn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[golda::reference_eval::Value::Int(3)], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(16));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+        let path = std::env::temp_dir().join(format!("golda_lazy_typed_several_lets_{}", std::process::id()));
+        std::fs::write(&path, artifact.bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let out = std::process::Command::new(&path).output().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(out.status.code(), Some(16));
+    }
+}
+
+#[test]
+fn typed_initializers_after_lets_fall_back_on_shadowing_and_comptime_only_calls() {
+    let defs = "const C = 2; @fn work(x: int, y: int) -> int { return x + y }\nfn first(x: int, y: int) -> int { return @work(x, y) } ";
+    for body in ["let x = 5; let z = @work(x, C); return z", "let C = 5; let z = @work(x, C); return z", "let q = 5; let z = @work(1, q); return z"] {
+        let src = format!("{defs}fn f(x: int) -> int {{ {body} }} fn main() -> int {{ return 0 }}");
+        let p = compile(&src).unwrap_or_else(|e| panic!("{body}: {} {}", e.code, e.title));
+        assert!(p.funcs.iter().any(|f| f.name == "f"), "{body}");
+    }
+}
+
+#[test]
+fn typed_initializer_after_let_rejects_hidden_template_capture() {
+    let src = "const C = 2; @fn get() => C\n@fn work(x: int, y: int) -> int { return x + y }\nfn first(x: int, y: int) -> int { return @work(x, y) } fn f(x: int) -> int { let C = 7; let z = @work(x, @get()); return z } fn main() -> int { return 0 }";
+    let p = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(p.funcs.iter().any(|f| f.name == "f"));
+}
+
+#[test]
+fn typed_initializer_after_let_sees_helper_generated_by_prior_let() {
+    let src = "@fn work(x: int, b: bool) -> int { if b { return x + 1 } return x }\nfn first(x: int, b: bool) -> int { return @work(x, b) } fn f(x: int, s: str) -> int { let q = @perfect_hash(s, \"a\"); let z = @work(x, @has_fn(\"__golda_mega_ph_1\")); return q + z } fn main() -> int { return f(3, \"a\") }";
+    let unused = compile(&src.replace("return f(3, \"a\")", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+        let path = std::env::temp_dir().join(format!("golda_lazy_typed_prior_helper_{}", std::process::id()));
+        std::fs::write(&path, artifact.bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let out = std::process::Command::new(&path).output().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(out.status.code(), Some(4));
+    }
+}
+
+#[test]
+fn typed_preflight_skips_non_intrinsic_text_but_finds_later_typed_let() {
+    let src = "@fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } fn f(x: int) -> int { let text = \"@work(x)\"; let value = @work(x); return value } fn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| {
+        let mut text = format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+        for (id, value) in p.strings.iter().enumerate() { text = text.replace(&format!("StrId({id})"), &format!("String({value:?})")); }
+        text
+    };
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn typed_preflight_guard_does_not_change_other_lazy_functions() {
+    for defs in ["", "@fn compute(x: int) -> int { return x + 1 }\n", "@fn compute(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @compute(x) } "] {
+        let src = format!("{defs}fn f(x: int) -> int {{ let mut y = x + 1; if y > 3 {{ y += 2 }} return y }} fn main() -> int {{ return 0 }}");
+        let p = compile(&src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+        assert!(!p.funcs.iter().any(|f| f.name == "f"));
+    }
+}
+
+#[test]
+fn deferred_original_diagnostics_survive_nested_expansions() {
+    let cases = [
+        ("@fn inspect() => @fn_arity(broken)\n@fn outer() => @inspect()\n", "return @outer()"),
+        ("@fn inspect(dst) { dst = @fn_arity(broken) }\n", "let mut n = 0; @inspect(n); return n"),
+        ("@fn inspect(x: int) -> int { return @fn_arity(broken) + x }\n", "return @inspect(3)"),
+        ("@fn inspect() => @fmt(\"{@fn_arity(broken)}\")\n", "let text = @inspect(); return 0"),
+        ("@fn inspect() => @IntFitting(@fn_arity(broken), 10)\n", "let value: @inspect() = 1; return 0"),
+    ];
+    for (defs, body) in cases {
+        let src = format!("fn broken() -> int {{ return 1 + true }}\n{defs}fn main() -> int {{ {body} }}");
+        let lazy = compile(&src).unwrap_err();
+        let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+        assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end), "{defs}\nlazy={lazy:?}\neager={eager:?}");
+        assert_eq!((&lazy.title, &lazy.label, &lazy.why, &lazy.fix), (&eager.title, &eager.label, &eager.why, &eager.fix), "{defs}");
+    }
+}
+
+#[test]
+fn expansion_errors_keep_call_site_when_deferred_body_is_the_expansion() {
+    for (defs, body) in [
+        ("@fn invalid() => 1 + true\n", "return @invalid()"),
+        ("@fn invalid(dst) { dst = 1 + true }\n", "let mut n = 0; @invalid(n); return n"),
+        ("@fn invalid() => @fmt(\"{1 + true}\")\n", "let text = @invalid(); return 0"),
+    ] {
+        let src = format!("{defs}fn f() -> int {{ {body} }} fn main() -> int {{ return f() }}");
+        let lazy = compile(&src).unwrap_err();
+        let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+        assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end), "{defs}\nlazy={lazy:?}\neager={eager:?}");
+    }
+}
+
+#[test]
+fn diagnostic_provenance_tracks_deepest_original_function() {
+    let src = "fn broken() -> int { return 1 + true }\nfn relay() -> int { return broken() }\n@fn inner() => @fn_arity(relay)\n@fn outer() => @inner()\nfn main() -> int { return @outer() }";
+    let lazy = compile(src).unwrap_err();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+    assert_eq!(&src[lazy.span.start as usize..lazy.span.end as usize], &src[eager.span.start as usize..eager.span.end as usize]);
+}
+
+#[test]
+fn function_reflection_in_expression_templates_is_lazy_and_matches_eager() {
+    let expressions = [
+        "@fn_arity(leaf)", "@code_size_of(leaf)", "@call_depth(leaf)",
+        "@max_stack_bytes(leaf)", "@max_stack_bytes(\"leaf\")",
+        "@bta_state_vars(leaf)", "@bta_state_vars(\"leaf\")",
+        "@select(@is_leaf_fn(leaf), 1, 0)", "@select(@is_zero_alloc(leaf), 1, 0)",
+        "@select(@is_pure_fn(leaf), 1, 0)", "@select(@is_branchless(leaf), 1, 0)",
+        "@select(@is_irq_safe(leaf), 1, 0)",
+    ];
+    for expr in expressions {
+        let defs = format!("pure fn leaf(x: int) -> int {{ return x + 1 }}\n@fn inspect() => {expr}\n@fn outer() => @inspect()\nfn f() -> int {{ return @outer() }}\n");
+        let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}"))
+            .unwrap_or_else(|e| panic!("{expr}: {} {}", e.code, e.title));
+        assert!(!unused.funcs.iter().any(|f| f.name == "f" || f.name == "leaf"), "{expr}");
+        let src = format!("{defs}fn main() -> int {{ return f() }}");
+        let lazy = compile(&src).unwrap_or_else(|e| panic!("{expr} lazy: {} {}", e.code, e.title));
+        let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized()
+            .unwrap_or_else(|e| panic!("{expr} eager: {} {}", e.code, e.title));
+        let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+        assert_eq!(run(&lazy), run(&eager), "{expr}");
+    }
+}
+
+#[test]
+fn function_reflection_template_parameter_name_and_unknown_target_remain_eager() {
+    let param = "fn leaf(x: int) -> int { return x } @fn inspect(target) => @fn_arity(target)\nfn f() -> int { return @inspect(leaf) } fn main() -> int { return 0 }";
+    let lazy = compile(param).unwrap_err();
+    let eager = SinglePassCompiler::new(param, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+    let unknown = "@fn inspect() => @fn_arity(later)\nfn f() -> int { return @inspect() } fn later() -> int { return 1 } fn main() -> int { return 0 }";
+    let lazy = compile(unknown).unwrap_err();
+    let eager = SinglePassCompiler::new(unknown, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn function_reflection_in_statement_templates() {
+    let defs = "pure fn leaf(x: int) -> int { return x + 1 }\n@fn arity() => @fn_arity(leaf)\n@fn set(dst) { dst = @arity() + @select(@is_leaf_fn(leaf), 1, 0) }\nfn f() -> int { let mut n = 0; @set(n); return n }\n";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f" || f.name == "leaf"));
+    let src = format!("{defs}fn main() -> int {{ return f() }}");
+    let lazy = compile(&src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(&src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[test]
+fn function_reflection_template_preserves_hygiene_and_helper_order() {
+    let src = "fn leaf(s: str) -> bool { return @regex_match(\"a+\", s) }\n@fn inspect() => @fn_arity(leaf)\nfn f() -> int { return @inspect() }\nfn entry() -> int { if @has_fn(\"__rx_1_match\") { return f() } return 0 } fn main() -> int { return entry() }";
+    let lazy = compile(src).unwrap_or_else(|e| panic!("lazy {} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_or_else(|e| panic!("eager {} {}", e.code, e.title));
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "entry").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    assert!(lazy.funcs.iter().any(|f| f.name == "__rx_1_match"));
+}
+
+#[test]
+fn function_reflection_inside_scalar_type_query_is_lazy() {
+    for expr in ["@size_of((@arity()))", "@size_of((@fn_arity(leaf)))", "@size_of((@middle()))"] {
+        let defs = format!("pure fn leaf(x: int) -> int {{ return x + 1 }}\n@fn arity() => @fn_arity(leaf)\n@fn middle() => @arity()\nfn f() -> int {{ return {expr} }}\n");
+        let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap_or_else(|e| panic!("{expr}: {} {}", e.code, e.title));
+        assert!(!unused.funcs.iter().any(|f| f.name == "f" || f.name == "leaf"), "{expr}");
+        let src = format!("{defs}fn main() -> int {{ return f() }}");
+        let lazy = compile(&src).unwrap_or_else(|e| panic!("{expr}: {} {}", e.code, e.title));
+        let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+        let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+        assert_eq!(run(&lazy), run(&eager), "{expr}");
+        assert_eq!(run(&lazy), golda::reference_eval::Value::Int(8));
+    }
+}
+
+#[test]
+fn function_reflection_nested_type_query_preserves_diagnostics_and_fallback() {
+    for expr in ["@size_of((@fn_arity(broken)))", "@size_of((@arity()))", "@size_of((@middle()))"] {
+        let defs = format!("fn broken() -> int {{ return 1 + true }}\n@fn arity() => @fn_arity(broken)\n@fn middle() => @arity()\nfn f() -> int {{ return {expr} }}\n");
+        let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+        assert!(!unused.funcs.iter().any(|f| f.name == "f" || f.name == "broken"), "{expr}");
+        let src = format!("{defs}fn main() -> int {{ return f() }}");
+        let lazy = compile(&src).unwrap_err();
+        let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+        assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end), "{expr}");
+    }
+    let unknown = "@fn arity() => @fn_arity(later)\nfn f() -> int { return @size_of((@arity())) } fn later() -> int { return 1 } fn main() -> int { return 0 }";
+    let lazy = compile(unknown).unwrap_err();
+    let eager = SinglePassCompiler::new(unknown, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn recursive_reflection_type_query_templates_still_fail_with_depth_guard() {
+    let src = "fn leaf() -> int { return 1 } @fn a() => @fn_arity(leaf) + @size_of((@a()))\nfn f() -> int { return @size_of((@a())) } fn main() -> int { return 0 }";
+    assert_eq!(compile(src).unwrap_err().code, "E0801");
+}
+
+#[test]
+fn function_reflection_in_type_queries_compiles_for_targets_and_tiers() {
+    let src = "fn leaf(x: int) -> int { return x + 1 } @fn arity() => @fn_arity(leaf)\n@fn middle() => @arity()\nfn f() -> int { return @size_of((@middle())) } fn main() -> int { return f() - 8 }";
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[test]
+fn declaration_reflection_inside_scalar_type_query_is_lazy() {
+    let defs = "struct Pair { a: int, b: bool } enum Color { Red, Green } @fn fields() => @field_count(Pair)\nfn f() -> int { return @size_of((@fields())) + @size_of((@field_offset(Pair, \"b\"))) + @size_of((@enum_count(Color))) } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ return f() }}");
+    let lazy = compile(&src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(24));
+}
+
+#[test]
+fn statement_template_returns_are_lazy_and_match_eager() {
+    let src = "const C = 4; fn step(x: int) -> int { return x + 1 }\n@fn done(x) { return step(x) + C }\n@fn guard(x) { if x > 3 { @done(x) } }\nfn f(x: int) -> int { @guard(x); return x } const C = 90; macro step(x) => x + 1000\nfn main() -> int { return f(5) }";
+    let unused = compile(&src.replace("return f(5)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    for (n, expected) in [(2, 2), (5, 10)] {
+        let args = [golda::reference_eval::Value::Int(n)];
+        let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &args, &mut 1000).unwrap();
+        assert_eq!(run(&lazy), run(&eager));
+        assert_eq!(run(&lazy), golda::reference_eval::Value::Int(expected));
+    }
+}
+
+#[test]
+fn statement_template_return_errors_and_unsupported_control_flow() {
+    for template in ["@fn done() { return 1 + true }", "@fn done() { return }", "@fn done() { return @comptime_hex(\"zz\") }"] {
+        let defs = format!("{template}\nfn f() -> int {{ @done(); return 0 }} ");
+        let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap_or_else(|e| panic!("{template}: {} {}", e.code, e.title));
+        assert!(!unused.funcs.iter().any(|f| f.name == "f"), "{template}");
+        let src = format!("{defs}fn main() -> int {{ return f() }}");
+        let lazy = compile(&src).unwrap_err();
+        let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+        assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end), "{template}");
+    }
+    // Current eager expansion serializes these tokens as identifiers. Until
+    // that language behavior changes, lazy preflight must not silently accept
+    // them as loop control instead.
+    for control in ["break", "continue"] {
+        let src = format!("@fn quit() {{ {control} }}\nfn f() -> int {{ while true {{ @quit(); }} return 0 }} fn main() -> int {{ return 0 }}");
+        let lazy = compile(&src).unwrap_err();
+        let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+        assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end), "{control}");
+    }
+}
+
+#[test]
+fn void_statement_template_return_is_lazy() {
+    let src = "@fn done() { return }\nfn f() { @done(); } fn main() -> int { f(); return 0 }";
+    let unused = compile(&src.replace("f(); return 0", "return 0")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+}
+
+#[test]
+fn statement_template_returns_capture_scopes_and_intrinsics() {
+    let src = "const C = 3; @fn done(v) { let tmp = v + C; if tmp > 4 { return @max(tmp, C) } }\nfn f(x: int) -> int { let tmp = 100; @done(x); return tmp } const C = 90; fn main() -> int { return f(4) }";
+    let unused = compile(&src.replace("return f(4)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn statement_template_return_executes_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "@fn done(v) { if v > 3 { return v + 2 } }\nfn f(x: int) -> int { @done(x); return 9 } fn main() -> int { return f(5) }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_template_return_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(&path).status().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(status.code(), Some(7));
+}
+
+#[test]
+fn typed_initializers_capture_previous_locals_with_independent_runtime_argument() {
+    let src = "const C = 2; @fn work(x: int, y: int) -> int { return x + y }\nfn first(x: int, y: int) -> int { return @work(x, y) } fn f(x: int) -> int { let q = x + C; let z = @work(x, q); let w = @work(x, z + q); return q + z + w } const C = 90; fn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &[golda::reference_eval::Value::Int(3)], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Int(29));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[test]
+fn typed_initializer_local_in_intrinsic_and_surrounding_expression() {
+    let src = "@fn work(x: int, y: int) -> int { return x + y }\nfn first(x: int, y: int) -> int { return @work(x, y) } fn f(x: int) -> int { let q = x + 1; let z = q + @work(x, @max(q, 3)); return z } fn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn typed_initializer_previous_local_diagnostics_and_template_fallback() {
+    let defs = "@fn work(x: int, y: int) -> int { return x + y }\nfn first(x: int, y: int) -> int { return @work(x, y) } fn f(x: int) -> int { let q = 2; let z = @work(x, q + true); return z } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ return f(3) }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+    let template = "@fn get() => q\n@fn work(x: int, y: int) -> int { return x + y }\nfn first(x: int, y: int) -> int { return @work(x, y) } fn f(x: int) -> int { let q = 7; let z = @work(x, @get()); return z } fn main() -> int { return 0 }";
+    let p = compile(template).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(p.funcs.iter().any(|f| f.name == "f"));
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn typed_initializer_previous_local_executes_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "@fn work(x: int, y: int) -> int { return x + y }\nfn first(x: int, y: int) -> int { return @work(x, y) } fn f(x: int) -> int { let q = x + 2; let z = q + @work(x, @max(q, 3)); return z } fn main() -> int { return f(3) }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_typed_prior_local_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(&path).status().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(status.code(), Some(13));
+}
+
+#[test]
+fn typed_runtime_return_after_lets_captures_locals_and_initializers() {
+    let src = "const C = 2; @fn work(x: int, y: int) -> int { return x + y }\nfn first(x: int, y: int) -> int { return @work(x, y) } fn f(x: int) -> int { let q = x + C; let z = @work(x, q); return q + @work(x, z) + @work(x, @max(q, z)) } const C = 90; fn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[test]
+fn typed_runtime_return_after_lets_keeps_ambiguous_cases_eager() {
+    let defs = "@fn work(x: int, y: int) -> int { return x + y }\nfn first(x: int, y: int) -> int { return @work(x, y) } ";
+    for body in ["let x = 1; return @work(x, 2)", "let q = 1; return @work(1, q)", "let q = 1; return @work(@select(true, 1, x), q)", "let q = 1; return @work(x, @get())"] {
+        let src = format!("@fn get() => q\n{defs}fn f(x: int) -> int {{ {body} }} fn main() -> int {{ return 0 }}");
+        let p = compile(&src).unwrap_or_else(|e| panic!("{body}: {} {}", e.code, e.title));
+        assert!(p.funcs.iter().any(|f| f.name == "f"), "{body}");
+    }
+}
+
+#[test]
+fn typed_runtime_return_after_lets_preserves_errors() {
+    let defs = "@fn work(x: int, y: int) -> int { return x + y }\nfn first(x: int, y: int) -> int { return @work(x, y) } fn f(x: int) -> int { let q = 2; return @work(x, q + true) } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ return f(3) }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn typed_runtime_proof_distinguishes_short_circuit_from_select_folding() {
+    let defs = "@fn work(b: bool) -> bool { return b }\nfn first(b: bool) -> bool { return @work(b) } ";
+    for (expr, expect_lazy, expect_specialization) in [("false and x", true, false), ("true or x", true, false), ("@select(true, false, x)", false, true), ("@select(false, x, true)", false, true)] {
+        let src = format!("{defs}fn f(x: bool) -> bool {{ return @work({expr}) }} fn main() -> int {{ return 0 }}");
+        let p = compile(&src).unwrap_or_else(|e| panic!("{expr}: {} {}", e.code, e.title));
+        assert_eq!(!p.funcs.iter().any(|f| f.name == "f"), expect_lazy, "{expr}");
+        let query = format!("{defs}fn f(x: bool) -> bool {{ return @work({expr}) }} fn inspect() -> bool {{ return @has_fn(\"__user_at_fn__work_1\") }} fn main() -> int {{ if inspect() {{ return 1 }} return 0 }}");
+        let lazy = compile(&query).unwrap_or_else(|e| panic!("{expr}: {} {}", e.code, e.title));
+        let eager = SinglePassCompiler::new(&query, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+        let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "inspect", &[], &mut 1000).unwrap();
+        assert_eq!(run(&lazy), run(&eager), "{expr}");
+        assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(expect_specialization), "{expr}");
+    }
+}
+
+#[test]
+fn typed_runtime_return_after_lets_obeys_bounded_prefix_and_syntax() {
+    let prefix = "@fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } ";
+    let build = |n: usize| format!("{prefix}fn f(x: int) -> int {{ {} return @work(x) }} fn main() -> int {{ return 0 }}", (0..n).map(|i| format!("let q{i} = {i}; ")).collect::<String>());
+    assert!(!compile(&build(32)).unwrap().funcs.iter().any(|f| f.name == "f"));
+    assert!(compile(&build(33)).unwrap().funcs.iter().any(|f| f.name == "f"));
+    let malformed = format!("{prefix}fn f(x: int) -> int {{ let q = 1; return @work(x) + }} fn main() -> int {{ return 0 }}");
+    assert!(compile(&malformed).is_err());
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn typed_runtime_return_after_lets_executes_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "@fn work(x: int, y: int) -> int { return x + y }\nfn first(x: int, y: int) -> int { return @work(x, y) } fn f(x: int) -> int { let q = x + 2; let z = @work(x, q); return q + @work(x, z) } fn main() -> int { return f(3) }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_typed_return_prior_lets_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(&path).status().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(status.code(), Some(16));
+}
+
+#[test]
+fn typed_runtime_first_if_condition_is_lazy_and_matches_eager() {
+    let src = "const C = 2; @fn work(x: int, y: int) -> bool { return x > y }\nfn first(x: int, y: int) -> bool { return @work(x, y) } fn f(x: int) -> int { if @work(x, C) { return 7 } else { return 3 } } const C = 90; fn main() -> int { return f(4) }";
+    let unused = compile(&src.replace("return f(4)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("lazy {} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    for (n, expected) in [(1, 3), (4, 7)] {
+        let args = [golda::reference_eval::Value::Int(n)];
+        let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &args, &mut 1000).unwrap();
+        assert_eq!(run(&lazy), run(&eager));
+        assert_eq!(run(&lazy), golda::reference_eval::Value::Int(expected));
+    }
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[test]
+fn typed_runtime_first_if_condition_preserves_errors_and_fallback() {
+    let defs = "@fn work(x: int) -> bool { return x > 0 }\nfn first(x: int) -> bool { return @work(x) } fn f(x: int) -> int { if @work(x + true) { return 1 } return 0 } ";
+    assert!(!compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap().funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ return f(1) }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+    let defs = "@fn work(x: int) -> bool { return x > 0 }\nfn first(x: int) -> bool { return @work(x) } ";
+    for body in ["if @work(1) { return 1 } return 0", "if @work(@select(true, 1, x)) { return 1 } return 0", "if @work(x) and flag { return 1 } return 0", "if x == 1 { if @work(x) { return 1 } } return 0"] {
+        let src = format!("const flag = true; {defs}fn f(x: int) -> int {{ {body} }} fn main() -> int {{ return 0 }}");
+        let p = compile(&src).unwrap_or_else(|e| panic!("{body}: {} {}", e.code, e.title));
+        assert!(p.funcs.iter().any(|f| f.name == "f"), "{body}");
+    }
+}
+
+#[test]
+fn typed_call_after_equality_refinement_stays_eager_and_specializes() {
+    let defs = "@fn work(x: int) -> int { return x + 2 }\nfn first(x: int) -> int { return @work(x) } ";
+    for body in ["if x == 1 { return @work(x) } return 0", "if x != 1 { return 0 } return @work(x)"] {
+        let src = format!("{defs}fn f(x: int) -> int {{ {body} }} fn inspect() -> bool {{ return @has_fn(\"__user_at_fn__work_1\") }} fn main() -> int {{ if inspect() {{ return 1 }} return 0 }}");
+        let lazy = compile(&src).unwrap_or_else(|e| panic!("{body}: {} {}", e.code, e.title));
+        let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+        assert!(lazy.funcs.iter().any(|f| f.name == "f"), "{body}");
+        let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "inspect", &[], &mut 1000).unwrap();
+        assert_eq!(run(&lazy), run(&eager), "{body}");
+        assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true), "{body}");
+    }
+}
+
+#[test]
+fn typed_first_if_condition_keeps_helper_order_and_binding_context() {
+    let src = "@fn work(x: int, b: bool) -> bool { return b }\nfn first(x: int, b: bool) -> bool { return @work(x, b) } fn f(x: int, s: str) -> int { if @work(x, @regex_match(\"a+\", s)) { return 1 } return 0 } macro str_len(s) => 0\nfn inspect() -> bool { return @has_fn(\"__rx_1_match\") } fn main() -> int { if inspect() { return f(3, \"a\") } return 9 }";
+    let lazy = compile(src).unwrap_or_else(|e| panic!("lazy {} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "inspect", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn typed_first_if_condition_executes_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "@fn work(x: int) -> bool { return x > 2 }\nfn first(x: int) -> bool { return @work(x) } fn f(x: int) -> int { if @work(x) { return 7 } return 3 } fn main() -> int { return f(4) }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_typed_first_if_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(&path).status().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(status.code(), Some(7));
+}
+
+#[test]
+fn typed_runtime_first_while_condition_is_lazy() {
+    let src = "@fn work(x: int) -> bool { return x > 2 }\nfn first(x: int) -> bool { return @work(x) } fn f(x: int) -> int { while @work(x) { return 7 } return 3 } fn main() -> int { return f(4) }";
+    let unused = compile(&src.replace("return f(4)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    for n in [1, 4] {
+        let args = [golda::reference_eval::Value::Int(n)];
+        let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "f", &args, &mut 1000).unwrap();
+        assert_eq!(run(&lazy), run(&eager));
+    }
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[test]
+fn typed_initial_conditions_keep_bounds_and_syntax_checks() {
+    let defs = "@fn work(x: int) -> bool { return x > 0 }\nfn first(x: int) -> bool { return @work(x) } ";
+    for keyword in ["if", "while"] {
+        let build = |n| format!("{defs}fn f(x: int) -> int {{ {keyword} {} {{ return 1 }} return 0 }} fn main() -> int {{ return 0 }}", vec!["@work(x)"; n].join(" or "));
+        assert!(!compile(&build(16)).unwrap().funcs.iter().any(|f| f.name == "f"), "{keyword}");
+        assert!(compile(&build(17)).unwrap().funcs.iter().any(|f| f.name == "f"), "{keyword}");
+        let broken = format!("{defs}fn f(x: int) -> int {{ {keyword} @work(x) and {{ return 1 }} return 0 }} fn main() -> int {{ return 0 }}");
+        assert!(compile(&broken).is_err(), "{keyword}");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn typed_first_while_condition_executes_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "@fn work(x: int) -> bool { return x > 2 }\nfn first(x: int) -> bool { return @work(x) } fn f(x: int) -> int { while @work(x) { return 7 } return 3 } fn main() -> int { return f(4) }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_typed_first_while_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(&path).status().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(status.code(), Some(7));
+}
+
+#[test]
+fn typed_runtime_first_for_bounds_are_lazy_and_keep_induction_scope() {
+    let src = "const C = 1; @fn work(x: int) -> int { return x + C }\nfn first(x: int) -> int { return @work(x) } fn f(x: int) -> int { for x in @work(x)..=@work(x + 2) { return x } return 0 } const C = 90; fn main() -> int { return f(3) }";
+    let unused = compile(&src.replace("return f(3)", "return 0")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let lazy = compile(src).unwrap_or_else(|e| panic!("lazy {} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[test]
+fn typed_runtime_first_for_bounds_errors_and_eager_fallback() {
+    let defs = "@fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } ";
+    let bad = format!("{defs}fn f(x: int) -> int {{ for i in @work(x + true)..4 {{ return i }} return 0 }} ");
+    assert!(!compile(&format!("{bad}fn main() -> int {{ return 0 }}")).unwrap().funcs.iter().any(|f| f.name == "f"));
+    let used = format!("{bad}fn main() -> int {{ return f(1) }}");
+    let lazy = compile(&used).unwrap_err();
+    let eager = SinglePassCompiler::new(&used, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+    for bounds in ["@work(1)..4", "@work(x)..@work(1)", "0..@work(@select(true, 1, x))", "@work(x)..x"] {
+        let src = format!("{defs}fn f(x: int) -> int {{ for i in {bounds} {{ return i }} return 0 }} fn main() -> int {{ return 0 }}");
+        let p = compile(&src).unwrap_or_else(|e| panic!("{bounds}: {} {}", e.code, e.title));
+        assert!(p.funcs.iter().any(|f| f.name == "f"), "{bounds}");
+    }
+    let malformed = format!("{defs}fn f(x: int) -> int {{ for i in @work(x).. {{ return i }} return 0 }} fn main() -> int {{ return 0 }}");
+    assert!(compile(&malformed).is_err());
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn typed_runtime_first_for_bounds_execute_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "@fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } fn f(x: int) -> int { for x in @work(x)..=@work(x + 2) { return x } return 0 } fn main() -> int { return f(3) }";
+    let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+    let path = std::env::temp_dir().join(format!("golda_lazy_typed_first_for_{}", std::process::id()));
+    std::fs::write(&path, artifact.bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let status = std::process::Command::new(&path).status().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(status.code(), Some(4));
+}
+
+#[test]
+fn typed_initial_for_bound_argument_effect_order_matches_eager_sir() {
+    let src = "fn effect(x: int) -> int { println(x); return x } @fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } fn f(x: int) -> int { for i in @work(effect(x))..@work(effect(x + 2)) { return i } return 0 } fn main() -> int { return f(3) }";
+    let lazy = compile(src).unwrap();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn typed_initial_for_bound_argument_effect_order_executes_at_all_tiers() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = "fn effect(x: int) -> int { println(x); return x } @fn work(x: int) -> int { return x + 1 }\nfn first(x: int) -> int { return @work(x) } fn f(x: int) -> int { for i in @work(effect(x))..@work(effect(x + 2)) { return i } return 0 } fn main() -> int { return f(3) }";
+    for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+        let artifact = golda::compile_source_with_options(src, TargetOs::LinuxX86_64, Default::default(), tier, None).unwrap();
+        let path = std::env::temp_dir().join(format!("golda_lazy_typed_for_effects_{}", std::process::id()));
+        std::fs::write(&path, artifact.bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let out = std::process::Command::new(&path).output().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(out.status.code(), Some(4), "{tier:?}");
+        assert_eq!(out.stdout, b"3\n5\n", "{tier:?}");
+    }
+}
+
+#[test]
+fn typed_control_headers_after_lets_capture_local_values() {
+    let defs = "const C = 2; @fn work(x: int, y: int) -> int { return x + y }\nfn first(x: int, y: int) -> int { return @work(x, y) } ";
+    for body in [
+        "let q = x + C; let z = @work(x, q); if @work(x, z) > 10 { return z } return q",
+        "let q = x + C; let z = @work(x, q); while @work(x, z) < 0 { return z } return q",
+        "let q = x + C; let z = @work(x, q); for i in @work(x, q)..@work(x, z) { return i } return 0",
+    ] {
+        let src = format!("{defs}fn f(x: int) -> int {{ {body} }} const C = 90; fn main() -> int {{ return f(3) }}");
+        let unused = compile(&src.replace("return f(3)", "return 0")).unwrap_or_else(|e| panic!("{body}: {} {}", e.code, e.title));
+        assert!(!unused.funcs.iter().any(|f| f.name == "f"), "{body}");
+        let lazy = compile(&src).unwrap_or_else(|e| panic!("{body}: {} {}", e.code, e.title));
+        let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+        let sir = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+        assert_eq!(sir(&lazy), sir(&eager), "{body}");
+        golda::sir_verify::verify_program(&lazy).unwrap();
+        for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+            for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+                golda::compile_source_with_options(&src, target, Default::default(), tier, None)
+                    .unwrap_or_else(|e| panic!("{body} {target:?} {tier:?}: {} {}", e.code, e.title));
+            }
+        }
+    }
+}
+
+#[test]
+fn typed_control_headers_after_lets_reject_hidden_or_comptime_inputs() {
+    let defs = "const C = 2; @fn get() => q\n@fn work(x: int, y: int) -> int { return x + y }\nfn first(x: int, y: int) -> int { return @work(x, y) } ";
+    for body in [
+        "let x = 1; if @work(x, 1) > 0 { return 1 } return 0",
+        "let C = 1; if @work(x, C) > 0 { return 1 } return 0",
+        "let q = 1; if @work(x, @get()) > 0 { return 1 } return 0",
+        "let q = 1; if @work(1, q) > 0 { return 1 } return 0",
+        "let q = 1; while @work(1, q) > 0 { return 1 } return 0",
+        "let q = 1; for i in @work(1, q)..4 { return i } return 0",
+        "let q = 1; if x != 1 { return 0 } if @work(x, q) > 0 { return 1 } return 0",
+    ] {
+        let src = format!("{defs}fn f(x: int) -> int {{ {body} }} fn main() -> int {{ return 0 }}");
+        let p = compile(&src).unwrap_or_else(|e| panic!("{body}: {} {}", e.code, e.title));
+        assert!(p.funcs.iter().any(|f| f.name == "f"), "{body}");
+    }
+}
+
+#[test]
+fn typed_control_headers_after_lets_keep_diagnostic_spans_and_syntax() {
+    let defs = "@fn work(x: int, y: int) -> int { return x + y }\nfn first(x: int, y: int) -> int { return @work(x, y) } ";
+    for body in [
+        "let q = 1; if @work(x, q + true) > 0 { return 1 } return 0",
+        "let q = 1; while @work(x, q + true) > 0 { return 1 } return 0",
+        "let q = 1; for i in @work(x, q + true)..3 { return i } return 0",
+    ] {
+        let defs = format!("{defs}fn f(x: int) -> int {{ {body} }} ");
+        let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap_or_else(|e| panic!("{body}: {} {}", e.code, e.title));
+        assert!(!unused.funcs.iter().any(|f| f.name == "f"), "{body}");
+        let src = format!("{defs}fn main() -> int {{ return f(3) }}");
+        let lazy = compile(&src).unwrap_err();
+        let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+        assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end), "{body}");
+    }
+    let malformed = format!("{defs}fn f(x: int) -> int {{ let q = 1; if @work(x, q) + {{ return 1 }} return 0 }} fn main() -> int {{ return 0 }}");
+    assert!(compile(&malformed).is_err());
+}
+
+#[test]
+fn typed_control_header_after_let_keeps_generated_helper_context() {
+    let src = "@fn work(x: int, b: bool) -> bool { return b }\nfn first(x: int, b: bool) -> bool { return @work(x, b) } fn f(x: int, s: str) -> int { let q = @perfect_hash(s, \"a\"); if @work(x, @has_fn(\"__golda_mega_ph_1\")) { return q + 3 } return 9 } fn inspect() -> bool { return @has_fn(\"__golda_mega_ph_1\") } fn main() -> int { if inspect() { return f(3, \"a\") } return 10 }";
+    let lazy = compile(src).unwrap_or_else(|e| panic!("lazy {} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let run = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "inspect", &[], &mut 1000).unwrap();
+    assert_eq!(run(&lazy), run(&eager));
+    assert_eq!(run(&lazy), golda::reference_eval::Value::Bool(true));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let artifact = golda::compile_source(src, TargetOs::LinuxX86_64).unwrap();
+        let path = std::env::temp_dir().join(format!("golda_lazy_typed_control_prior_helper_{}", std::process::id()));
+        std::fs::write(&path, artifact.bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let status = std::process::Command::new(&path).status().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(status.code(), Some(3));
+    }
+}
+
+#[test]
+fn typed_control_header_after_lets_obeys_preflight_limits() {
+    let defs = "@fn work(x: int, y: int) -> int { return x + y }\nfn first(x: int, y: int) -> int { return @work(x, y) } ";
+    let build = |n: usize| format!("{defs}fn f(x: int) -> int {{ {} if @work(x, q0) > 0 {{ return 1 }} return 0 }} fn main() -> int {{ return 0 }}", (0..n).map(|i| format!("let q{i} = {i}; ")).collect::<String>());
+    assert!(!compile(&build(32)).unwrap().funcs.iter().any(|f| f.name == "f"));
+    assert!(compile(&build(33)).unwrap().funcs.iter().any(|f| f.name == "f"));
+    let typed = |n: usize| format!("{defs}fn f(x: int) -> int {{ {} if @work(x, 1) > 0 {{ return 1 }} return 0 }} fn main() -> int {{ return 0 }}", (0..n).map(|i| format!("let q{i} = @work(x, {i}); ")).collect::<String>());
+    assert!(!compile(&typed(15)).unwrap().funcs.iter().any(|f| f.name == "f"));
+    assert!(compile(&typed(16)).unwrap().funcs.iter().any(|f| f.name == "f"));
+}
+
+#[test]
+fn typed_first_expression_statement_after_lets_is_lazy() {
+    let defs = "@fn work(x: int, y: int) -> int { return x + y }\nfn first(x: int, y: int) -> int { return @work(x, y) } ";
+    for body in ["@work(x, 2); return 7", "let q = x + 1; @work(x, q); return q", "let q = x + 1; @work(x, q) + 1; if x > 0 { return q } return 0"] {
+        let src = format!("{defs}fn f(x: int) -> int {{ {body} }} fn main() -> int {{ return f(3) }}");
+        let unused = compile(&src.replace("return f(3)", "return 0")).unwrap_or_else(|e| panic!("{body}: {} {}", e.code, e.title));
+        assert!(!unused.funcs.iter().any(|f| f.name == "f"), "{body}");
+        let lazy = compile(&src).unwrap();
+        let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+        let body_sir = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+        assert_eq!(body_sir(&lazy), body_sir(&eager), "{body}");
+        golda::sir_verify::verify_program(&lazy).unwrap();
+    }
+}
+
+#[test]
+fn typed_first_expression_statement_preserves_fallback_and_errors() {
+    let defs = "@fn work(x: int, y: int) -> int { return x + y }\nfn first(x: int, y: int) -> int { return @work(x, y) } ";
+    for body in ["let x = 1; @work(x, 2); return 0", "let q = 1; @work(1, q); return 0", "if x == 1 { return 0 } @work(x, 2); return 0"] {
+        let src = format!("{defs}fn f(x: int) -> int {{ {body} }} fn main() -> int {{ return 0 }}");
+        assert!(compile(&src).unwrap().funcs.iter().any(|f| f.name == "f"), "{body}");
+    }
+    let src = format!("{defs}fn f(x: int) -> int {{ let q = 1; @work(x, q + true); return 0 }} fn main() -> int {{ return f(3) }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
 }

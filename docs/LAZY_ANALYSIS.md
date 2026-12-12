@@ -27,15 +27,49 @@ compiler version, source location (`@file`, `@line`, `@column`, `@fn_name`),
 and `@is_comptime`. They use the original function and source context.
 `@has_fn`, `@has_const`, `@has_type`, and `@option_or` capture the relevant
 function, constant, and concrete-type environment at definition time, including
-nested materialization. Simple type and layout queries such as
+nested materialization. Simple struct and enum reflection with already defined
+targets and literal selectors is also supported inside eligible expression and
+statement templates. Reflection on previously defined functions is also supported
+in expression templates with fixed function names, including nested templates;
+parameterized name positions in expression templates remain eager. The same fixed
+reflection forms are also supported in eligible scalar type-query value
+expressions, including bounded nested templates; richer forms remain eager. If a template, formatting
+interpolation, typed `@fn`, or type query materializes a deferred function from
+the original source and that function fails, its diagnostic retains its original
+span and code through those expansion layers. Errors originating in generated
+source still use the existing expansion-site mapping. This tracks original-source
+identity, not a general source map: imported/generated source and all other
+expansion paths require further audit. `Diagnostic` now carries a hidden public
+provenance field; downstream Rust code constructing it with struct literals must
+initialize that field (using `Diagnostic::error` avoids this compatibility issue).
+Simple type and layout queries such as
 `@size_of(u8)`, `@is_float(f32)`, and `@type_eq(int, bool)` are also deferred
 with explicit supported primitive types, local values, literals, or parenthesized
 previously defined scalar/string constants, including bare globals when their
 value binding is unambiguous at definition. Simple unary `-`, `not`, and `~`
 expressions over those values are supported. Named primitive, constant, and
-value-versus-type bindings are captured against later shadowing. `@interval_lo`
-and `@interval_hi` also accept these simple values. More complex expressions
-and user types stay eager for these queries. These supported queries may also
+value-versus-type bindings are captured against later shadowing. Scalar value
+expressions using supported operators, known direct calls, and selected nested
+scalar, string and declaration-query intrinsics are also deferred when their
+value-versus-type resolution is unambiguous. Parenthesized calls to expression
+`@fn` templates containing supported scalar, string, location, interval, or
+declaration-query builtins and other eligible expression templates are supported
+in these value expressions; free names and declaration-query contexts are captured
+in the caller's scope. Template graphs are checked for cycles and bounded in depth
+and size. Simple type queries over primitive types, unambiguous named scalar
+width types and values, as well as scalar casts to those types, are supported
+inside these templates. Queries over scalar expressions with supported operators,
+direct calls and selected nested builtin value intrinsics are also supported.
+Their bindings and value-versus-type decisions are captured before later
+shadowing. Queries inside nested templates can additionally call leaf expression
+`@fn` templates whose bodies contain supported builtins but no user-template
+calls; their bindings and declaration context are captured too. Deeper template
+calls within such queries, further type queries in their arguments, generated
+declarations, and other richer intrinsic forms fall back to the eager parser.
+Nested compile-time errors and
+`@embed_str` follow the same materialization-time policy. `@interval_lo` and
+`@interval_hi` accept the simpler values. User types and unsupported expression
+forms stay eager for these queries. These supported queries may also
 appear in `for` range bounds. Argument counts are checked before
 deferral. Intrinsic argument lookahead is
 limited to 1024 tokens per invocation; larger expressions use the eager parser
@@ -60,34 +94,85 @@ expression `@fn` templates are deferred for supported scalar expressions,
 including free local values, previously defined scalar constants, direct known
 calls, supported nested expression templates, and selected numeric, interval,
 string, target, source-location, declaration-query and assertion intrinsics.
-Inside supported templates, type queries accept builtin type keywords, scalar
+Literal or captured-constant `@fmt`/`@print_fmt`/`@println_fmt` in expression
+templates capture supported interpolation names in the caller's scope; a template
+parameter used as the format argument itself still falls back to eager analysis.
+Literal or captured-constant regex and perfect-hash expressions are also supported
+in expression templates and supported scalar type-query expressions, including
+through preflighted template calls. Expression templates also support runtime
+regex text and perfect-hash keys, including substituted scalar parameters; existing
+collisions with helper dependencies remain eager. The same runtime forms are
+supported in eligible scalar type-query expressions, including preflighted template
+calls; their generated helpers retain declaration order and visibility. Inside supported templates, type queries accept builtin type keywords, scalar
 literals, expression-template parameters, local values, scalar constants and
-unambiguous named scalar width types, including simple parenthesized or unary
-value expressions; scalar casts accept builtin and unambiguous named scalar
-destinations. The bindings and value-versus-type resolution are
+unambiguous named scalar width types, including scalar expressions with operators and known direct calls when
+their value-versus-type interpretation is unambiguous; scalar casts accept
+builtin and unambiguous named scalar destinations. The bindings and value-versus-type resolution are
 captured before later shadowing. User-defined types
 and richer type-query forms still fall back to eager analysis. Declaration queries use
 the caller function's definition-time context, including through nested
 `@fn` expansions. `@has_fn` also sees helpers created earlier while materializing
 the same body, while hiding unrelated later declarations. A query for an internal
-regex or perfect-hash helper name materializes earlier deferred bodies that may
-generate such helpers, in declaration order; this can surface their diagnostics.
-Bodies without such a generator are not forced by that query. `@embed_str` reads
+regex, perfect-hash, or typed-`@fn` helper name materializes earlier deferred
+bodies that may use the shared hygiene counter, in declaration order. Later
+macro/template expansions and helper generation likewise force earlier possible
+counter users first, so generated names remain stable. This conservative ordering
+can surface diagnostics from otherwise unused functions; bodies without a counter
+use are not forced by it. `@embed_str` reads
 its file at materialization, and compile-time
 assertions/errors in an unused deferred function are not executed. Free names
 are bound at the template's call site, not its declaration or an outer template's
-parameters. Statement `@fn` templates can also be deferred for a bounded
-sequence of assignments to existing locals with supported scalar right-hand
-sides. Scalar expression arguments use the language's unparenthesized textual
-substitution rules; unused arguments are not evaluated. Bindings and declaration-
-query context in that expansion are captured at the caller; declarations, nested
-blocks and other complex statement templates remain eager. Recursion, excessive nesting or scanning work, unknown names, richer
-nested intrinsics and typed `@fn` also fall back to eager analysis. In
-particular, a typed `@fn` runtime specialization is created at its first call,
-can capture then-current constants, and its generated name is visible to
-`@has_fn`. Skipping an earlier unused caller could change both that binding and
-subsequent declaration queries, so deferring typed calls requires preserving
-those effects rather than merely postponing the call. This is not full intrinsic
+parameters. Statement `@fn` templates can also be deferred for bounded
+sequences of assignments and hygienic scalar local declarations, including
+supported primitive and scalar width annotations. Bounded `if`/`else`, `while`,
+and range `for` blocks over supported scalar conditions, bounds and statements
+are also supported. Statement templates may contain bare `return` or `return`
+with a supported scalar expression, including inside nested blocks and nested
+statement templates. The return type and other semantics are checked on
+materialization. `break` and `continue` in templates remain eager: the current
+expander serializes these tokens as identifiers, so accepting them as loop
+control in preflight would change the existing behavior. `for` bounds resolve before the induction variable is bound,
+which is scoped to the loop body. Calls to supported nested statement templates
+are handled with shared depth and work limits. Supported builtin intrinsics may
+also be used as statements or in assignments, including literal/captured-constant
+format templates with supported scalar interpolations. Standalone calls to known
+scalar functions are supported too; existing macro collisions remain eager and
+call effects and diagnostics are checked when the body is materialized. Nested hygienic locals use
+distinct speculative names, including when their original names overlap; recursion
+and explicit references to generated hygiene names fall back to eager parsing.
+Scalar expression arguments use the language's unparenthesized textual substitution
+rules; unused arguments are not evaluated. Bindings and declaration-query context in that expansion are
+captured at the caller. Ambiguous bare-name conditions, explicit references to
+generated hygiene names, parameter bindings used as local declarations, and
+other complex statement templates remain eager. Recursion, excessive nesting or scanning work, unknown names and richer
+nested intrinsics also fall back to eager analysis. Typed `@fn` calls normally
+remain eager: the first runtime specialization captures then-current constants
+and its name is visible to `@has_fn`. One narrow exception is an ordinary scalar
+function whose entire body is a supported scalar return expression containing
+up to 16 `@typed(arguments)` calls, including grouping parentheses or nesting
+inside known ordinary scalar calls and selected scalar numeric intrinsics. Each
+typed function must already have a runtime specialization and have only non-comptime
+parameters; each argument must be a supported scalar expression over literals,
+captured constants, the caller's parameters, known direct scalar calls and supported
+intrinsic calls. At least one argument of each call must use a caller parameter without involving intrinsics,
+which may produce comptime values even from runtime inputs. The same restricted
+expression is also supported in a bounded prefix of `let` initializers and in
+a final `return` after that prefix, provided earlier locals cannot shadow captured bindings. Previous locals may be used in
+supported initializers, but they do not prove that the typed call is runtime;
+an independent parameter-dependent argument remains mandatory. Initializers
+with user templates after previous locals remain eager to avoid hidden captures.
+The remaining body must pass the ordinary scalar preflight. The condition of
+the first `if` or `while` statement and the bounds of the first range `for`
+can use the same restricted typed calls, including after the bounded `let`
+prefix: those expressions are analyzed before branch refinement or introduction
+of the loop variable. The same shadowing, template-capture and runtime-proof
+restrictions apply. A first expression statement beginning with a supported typed
+call can likewise be deferred after that prefix; statements following it are not
+scanned for additional typed calls. Calls inside branches
+or after preceding control flow remain eager, because an equality fact can make
+an immutable runtime parameter compile-time constant. All-constant
+calls, other typed calls after non-`let` statements and first specializations remain eager. Nesting inside unsupported intrinsic or
+template calls, and existing macro collisions for direct calls, also remain eager. This is not full intrinsic
 support.
 Self-recursion and mutual recursion through pure prototypes are supported.
 Eligible call signatures have only plain `int`/`isize`/`usize`/`float`/`f32`/`f64`/`bool`/`str`/fixed-width
@@ -198,3 +283,23 @@ medians of 1.194–1.208 ms versus 1.113–1.151 ms for unused functions, and
 seven samples. This compares only the scan-deduplication change, not general lazy
 versus eager compilation; it is a small synthetic workload, not an end-to-end
 or application performance claim. Remaining conservative checks still exist.
+
+After adding typed-runtime preflight, a guard was added to skip it when no typed
+runtime specialization exists, and speculative initializer parsing is skipped
+when no typed intrinsic occurs. For the same benchmark without typed `@fn`, three
+alternating runs before/after the guard measured 1.747–1.769 / 1.224–1.234 ms
+unused and 4.536–4.612 / 3.963–4.106 ms called. These seven-sample medians
+measure this guard against the immediately preceding implementation, not against
+an eager compiler or a real project.
+
+### Existing native loop-bound failure found during testing
+
+A Linux x86-64 example whose `for` bounds each call a typed `@fn` with an
+impure ordinary call as argument previously printed both expected values then
+terminated with SIGSEGV at O1–O3, while O0 worked. The same behavior was
+reproduced on base commit `51cb522`, and with eager frontend parsing. The cause
+was a saved dynamic range bound left on the stack when a loop returned or made
+a tail call. The x86-64 backend now unwinds active dynamic bounds on those
+paths, including CFG returns. Tests cover nested loops, break/continue,
+recursive and SIR tail returns on Linux and Windows/Wine; the original native
+example runs at O0–O3 on both. This does not prove other backend paths safe.
