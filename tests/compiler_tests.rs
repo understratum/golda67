@@ -6,6 +6,7 @@ use std::process::Command;
 use golda::ast::{BinOp, TargetOs};
 use golda::cpu::CpuFeatures;
 use golda::ll1::verify_ll1_grammar;
+use golda::pe64;
 use golda::span::SourceFile;
 use golda::supercompile::{
     compute_kmp_prefix_table, homeomorphic_embeds, msg_terms, subst_sym_term, SymTerm,
@@ -59,17 +60,21 @@ fn exec_bin_retry_etxtbsy(bin_path: impl AsRef<std::ffi::OsStr>) -> std::process
 }
 
 fn compile_and_run_linux(src: &str, tag: &str) -> (i32, String) {
+    compile_and_run_host(src, tag, |path, _| exec_bin_retry_etxtbsy(path))
+}
+
+fn compile_and_run_host(
+    src: &str,
+    tag: &str,
+    run: impl FnOnce(&Path, &golda::BuildArtifact) -> std::process::Output,
+) -> (i32, String) {
     let dir = std::env::temp_dir();
     let src_path = dir.join(format!("golda_test_{tag}_{}.gld", std::process::id()));
     let bin_path = dir.join(format!("golda_test_{tag}_{}.{}", std::process::id(), host_bin_ext()));
     std::fs::write(&src_path, src).expect("write temp source");
-    compile_file_to_path(
-        &src_path,
-        &bin_path,
-        host_target(),
-    )
-    .unwrap_or_else(|err_str| panic!("unexpected compile error in `{tag}`:\n{err_str}"));
-    let output = exec_bin_retry_etxtbsy(&bin_path);
+    let artifact = compile_file_to_path(&src_path, &bin_path, host_target())
+        .unwrap_or_else(|err_str| panic!("unexpected compile error in `{tag}`:\n{err_str}"));
+    let output = run(&bin_path, &artifact);
     let _ = std::fs::remove_file(&src_path);
     let _ = std::fs::remove_file(&bin_path);
     let code = output.status.code().unwrap_or(-1);
@@ -6695,6 +6700,104 @@ fn test_std_rand_expanded_module() {
     assert_eq!(stdout, expected, "std.rand expanded module output diverged");
 }
 
+#[path = "support/windows_pe.rs"]
+mod windows_pe;
+// Test-only reference, independent of the emitter's chosen runtime offsets.
+#[path = "../src/windows_directory_x86.rs"]
+mod windows_directory_x86;
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    })
+}
+
+fn check_windows_read_dir(pe: &[u8]) {
+    let (text_rva, file, size) = windows_pe::section(pe, b".text");
+    let text = &pe[file..file + size];
+    let iat = windows_pe::imports(pe);
+    let data = windows_pe::section(pe, b".data").0;
+    let (expected, imports, bss) = windows_directory_x86::helper("__rt_host_read_dir");
+    let relocs: Vec<_> = imports.into_iter().map(|(p, imp)| {
+        let (name, rva) = &iat[imp as usize];
+        assert_eq!(name, &format!("{imp:?}"), "wrong import at helper+{p:#x}");
+        (p, *rva)
+    }).chain(bss.into_iter().map(|(p, off)| (p, data + off))).collect();
+
+    // Locate the unique unrelocated prefix, then validate every RIP-relative
+    // operand before normalizing it to the zero placeholder in the template.
+    let prefix = relocs.iter().map(|&(p, _)| p).min().unwrap();
+    let mut matches = text.windows(prefix).enumerate()
+        .filter(|(_, w)| *w == &expected[..prefix]);
+    let (start, _) = matches.next().expect("missing __rt_host_read_dir in PE .text");
+    assert!(matches.next().is_none(), "ambiguous __rt_host_read_dir");
+    let raw = &text[start..start + expected.len()];
+    let mut actual = raw.to_vec();
+    for (p, target) in relocs {
+        let disp = windows_pe::u32_at(raw, p) as i32;
+        assert_eq!((text_rva + start + p + 4) as i64 + i64::from(disp), target as i64);
+        actual[p..p + 4].fill(0);
+    }
+    eprintln!("__rt_host_read_dir .text+{start:#x} size={} fnv1a64={:016x} normalized={:016x} expected={:016x}",
+        raw.len(), fnv1a64(raw), fnv1a64(&actual), fnv1a64(&expected));
+    assert!(actual == expected, "PE __rt_host_read_dir differs from the generated helper");
+}
+
+#[test]
+fn test_std_fs_dir_dot_chunks_and_conversion_errors() {
+    let src = r#"
+        fn main() -> int {
+            let mut buf: [u8; 32] = [u8(90); 32]
+            comptime if @target_os() == "windows" {
+                let fd = host_open_dir(".")
+                assert(fd >= 0)
+                let n = host_read_dir(fd, &mut buf)
+                if n < 0 {
+                    assert(host_read_dir(fd, &mut buf) == n)
+                    for i in 0..32 { assert(buf[i] == 90) }
+                    println("latched")
+                    return host_close(fd)
+                }
+                assert(n == 28 and buf[4] == 28 and buf[12] == 4)
+                assert(bytes_as_str((&buf).slice(0, 4)) == "GWD1")
+                assert(bytes_as_str((&buf).slice(24, n)) == "..я")
+                assert(host_read_dir(fd, &mut buf) == 0)
+                assert(host_close(fd) == 0)
+            }
+            // On Linux each dot entry can fill a separate getdents64 chunk.
+            println(std.fs.dir_count(".", &mut buf))
+            return 0
+        }
+    "#;
+    let (code, stdout) = compile_and_run_host(src, "std_fs_dir", |path, artifact| {
+        let dir = path.with_extension("dir");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("..я"), []).unwrap();
+        let run = |exe: &Path| Command::new(exe).current_dir(&dir).output().unwrap();
+        let output = run(path);
+        if cfg!(windows) {
+            // Fail the length query and the conversion separately, only in copies.
+            for site in 0..2 {
+                let mut bytes = artifact.bytes.clone();
+                windows_pe::refuse_calls(&mut bytes, "WideCharToMultiByte", &[site]);
+                let copy = path.with_extension(format!("fail{site}.exe"));
+                std::fs::write(&copy, bytes).unwrap();
+                let failed = run(&copy);
+                let _ = std::fs::remove_file(copy);
+                assert!(failed.status.success(), "conversion site {site}: {failed:?}");
+                assert_eq!(failed.stdout, b"latched\n");
+            }
+        } else {
+            check_windows_read_dir(&compile_source(src, TargetOs::WindowsX86_64).unwrap().bytes);
+        }
+        std::fs::remove_file(dir.join("..я")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        output
+    });
+    assert_eq!(code, 0);
+    assert_eq!(stdout, "1\n");
+}
+
 #[test]
 fn test_std_fs_expanded_module() {
     let src = r#"
@@ -6908,7 +7011,25 @@ fn test_std_fs_expanded_module() {
         .to_string_lossy()
         .replace('\\', "/");
     let src = src.replace("/tmp/golda_fs_it_test", &temp_base);
-    let (code, stdout) = compile_and_run_linux(&src, "std_fs_expanded");
+    let (code, stdout) = compile_and_run_host(&src, "std_fs_expanded", |path, artifact| {
+        eprintln!("target={:?} cpu={} tier={:?}", host_target(), artifact.cpu.profile_name, artifact.tier);
+        assert!(path.is_absolute());
+        assert_eq!(path.parent(), Some(std::env::temp_dir().as_path()));
+        assert_eq!(path.extension().unwrap(), host_bin_ext());
+        let inspect = |stage: &str| {
+            let bytes = std::fs::read(path).expect("read compiled program");
+            eprintln!("{stage}: {} size={} fnv1a64={:016x}", path.display(), bytes.len(), fnv1a64(&bytes));
+            assert!(bytes == artifact.bytes, "{stage}: executable differs from compiler output");
+            bytes
+        };
+        let before = inspect("before");
+        if host_target() == TargetOs::WindowsX86_64 {
+            check_windows_read_dir(&before);
+        }
+        let output = exec_bin_retry_etxtbsy(path);
+        inspect("after");
+        output
+    });
     if code != 0 {
         eprintln!("=== CAPTURED STDOUT (code={}) ===", code);
         eprint!("{}", stdout);

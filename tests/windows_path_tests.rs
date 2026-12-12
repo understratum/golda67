@@ -102,7 +102,7 @@ assert(a.reparse_tag==u32(0x80000099))"#))),false,0),
 }
 #[test]
 fn windows_path_pe_imports_and_manifest(){
- for image in images(){let b=fs::read(&image.path).unwrap();let names=imports(&b);assert_eq!(names.len(),28);for name in ["CreateDirectoryW","DeleteFileW","RemoveDirectoryW","MoveFileExW","GetFileInformationByHandleEx"]{assert!(names.iter().any(|(n,_)|n==name));}}
+ for image in images(){let b=fs::read(&image.path).unwrap();let names=imports(&b);assert_eq!(names.len(),KERNEL32_IMPORT_COUNT);for name in ["CreateDirectoryW","DeleteFileW","RemoveDirectoryW","MoveFileExW","GetFileInformationByHandleEx"]{assert!(names.iter().any(|(n,_)|n==name));}}
  assert_eq!(images().len(),208);assert_eq!(images().iter().filter(|i|i.native).count(),48);
 }
 #[test]

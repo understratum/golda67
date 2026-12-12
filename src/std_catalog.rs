@@ -5338,33 +5338,37 @@ fn __std_fs_line_next(fd: int, buf: &mut [u8]) -> int {
     return total
 }
 
-// ---- DirIter cursor: reads a chunk, returns count of non-dot entries ----
-// Returns 0 on EOF. Linux getdents64 packs multiple dirent64 records; Windows
-// GWD1 returns one entry per call. '.' and '..' are skipped.
-fn __std_fs_dir_next(fd: int, buf: &mut [u8]) -> int {
-    let n = host_read_dir(fd, buf)
-    println("DIAG_DN_N")
-    println(n)
-    if n <= 0 { return 0 }
+// ---- DirIter cursor: count non-dot entries in a returned chunk ----
+fn __std_fs_dir_entries(buf: &[u8], n: int) -> int {
     if __std_fs_is_windows_dir(buf) {
         // Windows GWD1: one entry, name @24..n
         let name = bytes_as_str(buf.slice(24, n))
-        if name.eq(".") or name.eq("..") { return 0 }
+        if name == "." or name == ".." { return 0 }
         return 1
     }
     // Linux getdents64: packed dirent64 records
     let mut ep = 0
     let mut count = 0
     while ep + 24 <= n {
-        let reclen = buf[ep + 16] + (buf[ep + 17] << 8)
-        if reclen <= 0 or ep + reclen > n { break }
+        let reclen = i64(buf[ep + 16]) + (i64(buf[ep + 17]) << 8)
+        if reclen < 24 or ep + reclen > n { break }
         let name_start = ep + 19
         let limit = ep + reclen
         let mut name_end = name_start
         while name_end < limit and buf[name_end] != 0 { name_end = name_end + 1 }
         let name = bytes_as_str(buf.slice(name_start, name_end))
-        if not name.eq(".") and not name.eq("..") { count = count + 1 }
+        if name != "." and name != ".." { count = count + 1 }
         ep = ep + reclen
+    }
+    return count
+}
+fn __std_fs_dir_next(fd: int, buf: &mut [u8]) -> int {
+    // A chunk containing only '.' or '..' is not EOF.
+    let mut count = 0
+    while count == 0 {
+        let n = host_read_dir(fd, buf)
+        if n <= 0 { return 0 }
+        count = __std_fs_dir_entries(buf, n)
     }
     return count
 }
@@ -5394,20 +5398,12 @@ fn __std_fs_count_lines(path: str, buf: &mut [u8]) -> int {
 // dir_count: total non-dot entries in the directory; -1 if it cannot be opened.
 fn __std_fs_dir_count(path: str, buf: &mut [u8]) -> int {
     let fd = host_open_dir(path)
-    println("DIAG_DC_FD")
-    println(fd)
     if fd < 0 { return -1 }
     let mut count = 0
     while true {
-        let n = host_read_dir(fd, buf)
-        println("DIAG_DC_N")
-        println(n)
-        println("DIAG_DC_MAGIC")
-        println(__std_fs_dword(buf, 0))
-        println("DIAG_DC_NFIELD")
-        println(__std_fs_dword(buf, 4))
+        let n = __std_fs_dir_next(fd, buf)
         if n <= 0 { break }
-        count = count + 1
+        count = count + n
     }
     host_close(fd)
     return count

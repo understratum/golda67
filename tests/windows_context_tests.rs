@@ -68,7 +68,7 @@ assert(host_env_count()==7 and first==host_env_at(1))"#),false,0),
 }
 #[test]
 fn windows_context_pe_imports_and_snapshot_relocations(){
- for image in images(){let b=fs::read(&image.path).unwrap();let names=imports(&b);assert_eq!(names.len(),28);for name in ["GetCommandLineW","GetEnvironmentStringsW","FreeEnvironmentStringsW","WideCharToMultiByte"]{assert!(names.iter().any(|(n,_)|n==name));}}
+ for image in images(){let b=fs::read(&image.path).unwrap();let names=imports(&b);assert_eq!(names.len(),KERNEL32_IMPORT_COUNT);for name in ["GetCommandLineW","GetEnvironmentStringsW","FreeEnvironmentStringsW","WideCharToMultiByte"]{assert!(names.iter().any(|(n,_)|n==name));}}
  assert_eq!(images().len(),176);assert_eq!(images().iter().filter(|i|i.native).count(),40);
 }
 #[test]

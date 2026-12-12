@@ -124,7 +124,14 @@ host_close(fd)"#),false,103));
 }
 #[test]
 fn windows_directory_images_keep_pe_import_count_and_state_bounds(){
- for image in images(){let b=fs::read(&image.path).unwrap();let names=imports(&b);assert_eq!(names.len(),28);assert!(names.iter().any(|(n,_)|n=="GetFileInformationByHandleEx"));}
+ for image in images(){
+  let b=fs::read(&image.path).unwrap();
+  let names=imports(&b);
+  assert_eq!(names.len(),KERNEL32_IMPORT_COUNT);
+  for name in ["GetFileInformationByHandleEx","FindFirstFileW","FindNextFileW","WideCharToMultiByte","FindClose"]{
+   assert!(names.iter().any(|(n,_)|n==name),"{name} missing in {}",image.name);
+  }
+ }
  assert_eq!(images().len(),272);assert_eq!(images().iter().filter(|i|i.native).count(),56);
 }
 #[test]

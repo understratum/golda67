@@ -128,13 +128,24 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.label("empty");c.b(&[0x31,0xc0,0x31,0xd2]);
             c.label("done");c.b(&[0xc3]);
         }
-        // rdi=path bytes, rsi=length, rdx=mode (0 read, 1 create/truncate).
+        // rdi=path bytes, rsi=length, rdx=mode (0 read, 1 create/truncate,
+        // 3 open/create for writing without truncating, as on Windows).
         // Copy to private stack, validating NUL/length before openat. Never
         // assumes a str slice has a trailing NUL. Linux raw -errno is returned.
         "__rt_host_create_new"|"__rt_host_open"|"__rt_host_chmod"|"__rt_host_mkdir"|"__rt_host_remove"|"__rt_host_open_dir"=>{
             c.b(&[0x48,0x81,0xec,0x08,0x10,0,0]); // sub rsp,4104
             c.b(&[0x48,0x81,0xfe,0xff,0x0f,0,0]);c.branch(&[0x0f,0x87],"long");
-            if !matches!(name,"__rt_host_open_dir"|"__rt_host_create_new"){c.b(&[0x48,0x81,0xfa]);c.b(&(if matches!(name,"__rt_host_chmod"|"__rt_host_mkdir"){511u32}else{1u32}).to_le_bytes());c.branch(&[0x0f,0x87],"invalid");}
+            if name=="__rt_host_open" {
+                // Map the full-width mode to openat flags. Mode 2 remains invalid.
+                c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x84],"flags"); // 0: O_RDONLY
+                c.b(&[0x48,0x83,0xfa,1]);c.branch(&[0x0f,0x84],"truncate");
+                c.b(&[0x48,0x83,0xfa,3]);c.branch(&[0x0f,0x85],"invalid");
+                c.b(&[0xba,0x41,0,0,0]);c.branch(&[0xe9],"flags"); // O_WRONLY | O_CREAT
+                c.label("truncate");c.b(&[0xba,0x41,0x02,0,0]); // also O_TRUNC
+                c.label("flags");
+            } else if matches!(name,"__rt_host_chmod"|"__rt_host_mkdir"|"__rt_host_remove") {
+                c.b(&[0x48,0x81,0xfa]);c.b(&(if name=="__rt_host_remove"{1u32}else{511u32}).to_le_bytes());c.branch(&[0x0f,0x87],"invalid");
+            }
             c.b(&[0x31,0xc9]);c.label("copy");c.b(&[0x48,0x39,0xf1]);c.branch(&[0x0f,0x84],"copied");
             c.b(&[0x0f,0xb6,0x04,0x0f,0x84,0xc0]);c.branch(&[0x0f,0x84],"invalid"); // reject interior NUL
             c.b(&[0x88,0x04,0x0c,0x48,0xff,0xc1]);c.branch(&[0xe9],"copy");
@@ -151,10 +162,6 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
                 _=>{
                     if name=="__rt_host_create_new"{c.b(&[0xba,0xc1,0,0x0a,0]);}
                     else if name=="__rt_host_open_dir"{c.b(&[0xba,0,0,9,0]);} // O_DIRECTORY | O_CLOEXEC
-                    else{
-                        c.b(&[0x31,0xc0,0x48,0x85,0xd2]);c.branch(&[0x0f,0x84],"flags");c.b(&[0xb8,0x41,0x02,0,0]);
-                        c.label("flags");c.b(&[0x89,0xc2]);
-                    }
                     c.b(&[0x48,0x89,0xe6,0x48,0xc7,0xc7,0x9c,0xff,0xff,0xff,0x41,0xba]);c.b(&(if name=="__rt_host_create_new"{384u32}else{420u32}).to_le_bytes());
                     c.label("open");c.b(&[0xb8,0x01,0x01,0,0,0x0f,0x05,0x48,0x83,0xf8,0xfc]);c.branch(&[0x0f,0x84],"open");
                 }
