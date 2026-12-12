@@ -6,6 +6,7 @@ impl SinglePassCompiler {
             let src = format!("pure fn {fn_name}{signature} {{\n{body}\n}}\n");
             self.mega_parse_generated(&src, span)?;
         }
+        self.materialize_scalar_function(&fn_name)?;
         let sig = self.fn_sigs[&fn_name].clone();
         if args.len() != sig.params.len() { return Err(Self::mega_error("E0404", format!("@{key} expects {} arguments", sig.params.len()), span)); }
         for (a,(p,t)) in args.iter().zip(&sig.params) { self.verify_type_compat(t, &a.ty, span, p)?; }
@@ -17,6 +18,25 @@ impl SinglePassCompiler {
             return Ok(self.mega_value(v));
         }
         Ok(ExprOut::simple(SirExpr::Call { func_name: fn_name, args: args.into_iter().map(|a| a.sir).collect() }, sig.ret_ty, None))
+    }
+
+    // Generated DSL helpers must resolve their internal standard functions as
+    // they did at the deferred body's definition. Earlier shadowing prevents
+    // deferral; later shadowing is hidden only while compiling the helper.
+    fn with_deferred_dsl_builtins<T>(&mut self, names: &[&str], f: impl FnOnce(&mut Self) -> Result<T, Diagnostic>) -> Result<T, Diagnostic> {
+        let mut hidden = Vec::new();
+        if self.deferred_constants.is_some() {
+            for &n in names {
+                hidden.push((n, self.macros.remove(n), self.fn_sigs.remove(n), self.generic_fns.remove(n)));
+            }
+        }
+        let result = f(self);
+        for (n, mac, sig, generic) in hidden {
+            if let Some(v) = mac { self.macros.insert(n.to_owned(), v); }
+            if let Some(v) = sig { self.fn_sigs.insert(n.to_owned(), v); }
+            if let Some(v) = generic { self.generic_fns.insert(n.to_owned(), v); }
+        }
+        result
     }
 
     fn mega_args(&mut self) -> Result<Vec<ExprOut>, Diagnostic> {
@@ -83,11 +103,25 @@ impl SinglePassCompiler {
                     if name == "regex_match" { self.mega_value(ComptimeVal::Bool(rx.is_match(s))) }
                     else { self.mega_value(ComptimeVal::Int(rx.find_first(s))) }
                 } else {
-                    self.macro_hygiene_counter += 1;
-                    let prefix = format!("__rx_{}", self.macro_hygiene_counter);
+                    // Materialization can happen after additional declarations.
+                    // Never let those names or macros capture generated helpers.
+                    let prefix = loop {
+                        self.macro_hygiene_counter += 1;
+                        let candidate = format!("__rx_{}", self.macro_hygiene_counter);
+                        let occupied = ["find", "match"].iter().any(|suffix| {
+                            let name = format!("{candidate}_{suffix}");
+                            self.fn_sigs.contains_key(&name) || self.generic_fns.contains_key(&name)
+                                || self.macros.contains_key(&name)
+                        });
+                        if !occupied { break candidate; }
+                    };
                     let src = m::synthesize_regex_golda_fns(&prefix, &rx.root);
-                    self.mega_parse_generated(&src, span)?;
-                    ExprOut::simple(SirExpr::Call { func_name: format!("{prefix}_{}", if name == "regex_match" { "match" } else { "find" }), args: vec![text.sir] }, if name == "regex_match" { Type::Bool } else { Type::int() }, None)
+                    let entry = format!("{prefix}_{}", if name == "regex_match" { "match" } else { "find" });
+                    self.with_deferred_dsl_builtins(&["str_len", "str_byte_at"], |this| {
+                        this.mega_parse_generated(&src, span)?;
+                        this.materialize_scalar_function(&entry)
+                    })?;
+                    ExprOut::simple(SirExpr::Call { func_name: entry, args: vec![text.sir] }, if name == "regex_match" { Type::Bool } else { Type::int() }, None)
                 }
             }
             "perfect_hash" => {
@@ -103,8 +137,13 @@ impl SinglePassCompiler {
                     self.mega_value(ComptimeVal::Int(keys.iter().position(|k| k == s).map(|i| i as i64).unwrap_or(-1)))
                 } else {
                     // The generated collision-free table dispatches one candidate; equality rejects nonmembers.
-                    self.macro_hygiene_counter += 1;
-                    let unique = format!("ph_{}", self.macro_hygiene_counter);
+                    let unique = loop {
+                        self.macro_hygiene_counter += 1;
+                        let candidate = format!("ph_{}", self.macro_hygiene_counter);
+                        let symbol = format!("__golda_mega_{candidate}");
+                        if !self.fn_sigs.contains_key(&symbol) && !self.generic_fns.contains_key(&symbol)
+                            && !self.macros.contains_key(&symbol) { break candidate; }
+                    };
                     let mask = (1u64 << plan.table_bits) - 1;
                     let mut body = format!("let mut h = {}\nlet mut i = 0\nwhile i < str_len(s) {{\n h = @wrap_mul(h ^ str_byte_at(s, i), 1099511628211)\n i = i + 1\n}}\nlet slot = (h ^ ((h >> 32) & 4294967295)) & {}\n", plan.seed as i64, mask);
                     body.push_str("return match slot {\n");
@@ -116,7 +155,9 @@ impl SinglePassCompiler {
                         body.push_str(&format!("{slot} => {expr},\n"));
                     }
                     body.push_str("_ => -1\n}");
-                    self.mega_helper(&unique, "(s: str) -> int", &body, vec![key], span)?
+                    self.with_deferred_dsl_builtins(&["str_len", "str_byte_at", "str_eq"], |this| {
+                        this.mega_helper(&unique, "(s: str) -> int", &body, vec![key], span)
+                    })?
                 }
             }
             "embed_bytes" => {
@@ -211,6 +252,7 @@ impl SinglePassCompiler {
             }
             "code_size_of" | "is_leaf_fn" | "is_zero_alloc" | "is_pure_fn" | "is_branchless" | "fn_arity" | "call_depth" => {
                 let (n, _) = self.expect_ident("previously defined function name")?;
+                self.materialize_scalar_function(&n)?;
                 let f = self.funcs.iter().find(|f| f.name == n).ok_or_else(|| Self::mega_error("E0404", format!("function `{n}` must be defined before introspection"), span))?;
                 let val = match name {
                     "fn_arity" => ComptimeVal::Int(self.fn_sigs[&n].params.len() as i64),

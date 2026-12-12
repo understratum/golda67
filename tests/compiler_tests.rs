@@ -4602,7 +4602,8 @@ fn main() -> int {
     let (c,o) = compile_and_run_linux(src,"v10_mulhi");
     assert_eq!(c,0,"{o}");
     for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64, TargetOs::LinuxAarch64, TargetOs::LinuxRiscv64] {
-        let scalar_src = "pure fn signed_hi(a: int, b: int) -> int { return @mul_hi64(a,b) }\npure fn unsigned_hi(a: int,b: int) -> int { return @umul_hi64(a,b) }\nfn main() -> int { return signed_hi(-1,2) }";
+        // Both helpers must be reachable: ordinary unused functions are lazy.
+        let scalar_src = "pure fn signed_hi(a: int, b: int) -> int { return @mul_hi64(a,b) }\npure fn unsigned_hi(a: int,b: int) -> int { return @umul_hi64(a,b) }\nfn main() -> int { return signed_hi(-1,2) + unsigned_hi(-1,-1) }";
         let art = golda::compile_source_with_options(scalar_src,target,CpuFeatures::baseline(),OptTier::O0,None).unwrap();
         let (signed,unsigned) = match target {
             TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64 | TargetOs::BareMetalX86_64 => (vec![0x49,0xf7,0xea],vec![0x49,0xf7,0xe2]),

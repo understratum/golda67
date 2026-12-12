@@ -557,7 +557,7 @@ pub struct EnumDef {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ComptimeVal {
     Int(i64),
     FloatBits(u64),

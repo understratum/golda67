@@ -18,6 +18,7 @@ pub mod frontend;
 pub mod futamura;
 pub mod hw_safety;
 pub mod lexer;
+mod lazy_syntax;
 pub mod lir_x86_64;
 pub mod ll1;
 pub mod loop_nest;

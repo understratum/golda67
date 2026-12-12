@@ -148,7 +148,8 @@ impl SinglePassCompiler {
         if args.len() != params.len() { return Err(Self::mega_error("E0801", format!("@{name} expects {} arguments", params.len()), span)); }
         if args.iter().all(|a| a.comptime.is_some()) {
             let saved_consts = self.consts.clone();
-            for ((n, _, _), a) in params.iter().zip(&args) { self.consts.insert(n.clone(), a.comptime.clone().unwrap()); }
+            let saved_const_context = self.const_context;
+            for ((n, _, _), a) in params.iter().zip(&args) { self.set_compile_const(n.clone(), a.comptime.clone().unwrap()); }
             self.macro_hygiene_counter += 1;
             let inst_name = format!("__user_at_fn__{name}_{}", self.macro_hygiene_counter);
             let src = format!("() {} {body_src}", ret_type_src.as_ref().map(|r| format!("-> {r}")).unwrap_or_default());
@@ -164,6 +165,7 @@ impl SinglePassCompiler {
                 this.eval_sir_fn(f, &[], &mut fuel, span)
             });
             self.consts = saved_consts;
+            self.const_context = saved_const_context;
             let v = res.map_err(|mut d| { d.span = span; d })?;
             return Ok(self.mega_value(v));
         }
