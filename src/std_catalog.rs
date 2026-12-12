@@ -5393,8 +5393,6 @@ fn __std_fs_count_lines(path: str, buf: &mut [u8]) -> int {
 fn __std_fs_dir_count(path: str, buf: &mut [u8]) -> int {
     let fd = host_open_dir(path)
     if fd < 0 { return -1 }
-    println("DIAG_OPENDIR_OK")
-    println(fd)
     let mut count = 0
     while true {
         let n = __std_fs_dir_next(fd, buf)
