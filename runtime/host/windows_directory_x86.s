@@ -327,11 +327,17 @@ __rt_host_read_dir:
     mov rbx, [rax+rdi*8]
     test rbx, rbx
     jz .Lread_badfd
+    lea r12, [rbx+65536]
     mov rax, [rbx+8]
     test rax, rax
     jle .Lread_return
-    cmp rax, 2
-    je .Lread_ready
+    cmp rax, 1
+    je .Lread_open
+    cmp rax, 3
+    je .Lread_advance
+    # state 2: current entry is ready; check for dots, else emit one record.
+    jmp .Lread_check
+.Lread_open:
     # state 1: append "\*" to the cached wide path, open the search.
     xor rcx, rcx
 .Lread_path_scan:
@@ -350,36 +356,29 @@ __rt_host_read_dir:
     je .Lread_first_error
     mov [rbx+24], rax
     mov QWORD PTR [rbx+8], 2
-    lea r12, [rbx+65536]
-    jmp .Lread_load
-.Lread_ready:
-    lea r12, [rbx+65536]
-    jmp .Lread_load
-.Lread_load:
-    # skip "." and ".." records from the current find-data entry
-    mov eax, [r12+44]
-    cmp eax, 0x0000002e
-    je .Lread_next
-    cmp eax, 0x002e002e
-    je .Lread_next
-    jmp .Lread_emit
-.Lread_next:
+    jmp .Lread_check
+.Lread_advance:
+    # state 3: advance to the next entry before checking.
     mov rcx, [rbx+24]
     lea rdx, [r12]
     WIN FindNextFileW
     test eax, eax
-    jnz .Lread_load
-.Lread_next_fail:
-    WIN GetLastError
-    cmp eax, 18
-    je .Lread_eof
-    MAP_ERROR .Lread_advance, 1
-    jmp .Lread_latch
+    jz .Lread_next_fail
+    mov QWORD PTR [rbx+8], 2
+    jmp .Lread_check
+.Lread_check:
+    # skip "." and ".." (cFileName @ r12+48; first two WCHARs read as DWORD)
+    mov eax, [r12+48]
+    cmp eax, 0x0000002e
+    je .Lread_advance
+    cmp eax, 0x002e002e
+    je .Lread_advance
+    jmp .Lread_emit
 .Lread_emit:
-    # cFileName is UTF-16LE, null-terminated, at r12+44
+    # cFileName is UTF-16LE, null-terminated, at r12+48
     xor ecx, ecx
 .Lread_name_scan:
-    cmp WORD PTR [r12+44+rcx], 0
+    cmp WORD PTR [r12+48+rcx*2], 0
     je .Lread_name_end
     inc ecx
     cmp ecx, 260
@@ -390,7 +389,7 @@ __rt_host_read_dir:
     mov r9, r15
     mov ecx, 65001
     mov edx, 0x80
-    lea r8, [r12+44]
+    lea r8, [r12+48]
     mov QWORD PTR [rsp+32], 0
     mov QWORD PTR [rsp+40], 0
     WIN WideCharToMultiByte
@@ -404,7 +403,7 @@ __rt_host_read_dir:
     ja .Lread_short
     mov ecx, 65001
     mov edx, 0x80
-    lea r8, [r12+44]
+    lea r8, [r12+48]
     mov r9, r15
     lea rax, [rbx+131072]
     mov [rsp+32], rax
@@ -421,7 +420,7 @@ __rt_host_read_dir:
     mov DWORD PTR [r13], 0x31445747
     lea rax, [rax+24]
     mov [r13+4], eax
-    mov edx, [r12+32]
+    mov edx, [r12+0]
     mov [r13+8], edx
     mov edx, [rsp+272]
     mov [r13+12], edx
@@ -432,7 +431,15 @@ __rt_host_read_dir:
     lea rsi, [rbx+131072]
     mov rcx, [rsp+272]
     rep movsb
-    jmp .Lread_next
+    mov QWORD PTR [rbx+8], 3
+    mov rax, [rsp+280]
+    jmp .Lread_return
+.Lread_next_fail:
+    WIN GetLastError
+    cmp eax, 18
+    je .Lread_eof
+    MAP_ERROR .Lread_advance, 1
+    jmp .Lread_latch
 .Lread_first_error:
     WIN GetLastError
     cmp eax, 18
