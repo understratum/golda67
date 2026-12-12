@@ -263,6 +263,7 @@ __rt_host_open_dir:
     mov [rbx], r12
     mov QWORD PTR [rbx+8], 1
     mov QWORD PTR [rbx+16], 0
+    mov QWORD PTR [rbx+24], 0
     lea rax, [rip+__golda_dir_table]
     mov [rax+r13*8], rbx
     lea rax, [r13+256]
