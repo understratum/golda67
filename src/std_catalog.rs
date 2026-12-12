@@ -5402,6 +5402,10 @@ fn __std_fs_dir_count(path: str, buf: &mut [u8]) -> int {
         let n = host_read_dir(fd, buf)
         println("DIAG_DC_N")
         println(n)
+        println("DIAG_DC_MAGIC")
+        println(__std_fs_dword(buf, 0))
+        println("DIAG_DC_NFIELD")
+        println(__std_fs_dword(buf, 4))
         if n <= 0 { break }
         count = count + 1
     }
