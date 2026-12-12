@@ -62,6 +62,16 @@ struct FnSig {
 }
 
 // Temporary B0 declaration ledger. Retire into Golda semantic/symbol phases.
+// Generic bodies may refer to bindings from an enclosing specialization.
+// Sorted snapshots make hash/equality independent of HashMap iteration order.
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct GenericFnContext {
+    const_context: u128,
+    type_bindings: Vec<(String, Type)>,
+    const_bindings: Vec<(String, ComptimeVal)>,
+}
+
 #[derive(Clone)]
 struct FunctionDeclaration {
     signature: FnSig,
@@ -153,6 +163,35 @@ enum UserAtFnDef {
     },
 }
 
+struct DeferredDeclContext {
+    functions: HashSet<String>,
+    constants: HashMap<String, ComptimeVal>,
+    types: HashSet<String>,
+}
+
+struct DeferredScalarFunction {
+    lexer: Lexer,
+    fn_span: Span,
+    name_span: Span,
+    is_pure: bool,
+    // At declaration these names resolved to ordinary functions, not macros.
+    called_functions: HashSet<String>,
+    constants: HashMap<String, ComptimeVal>,
+    type_bindings: HashMap<String, Type>,
+    value_query_names: HashSet<String>,
+    decl_context: Option<DeferredDeclContext>,
+    may_generate_helpers: bool,
+    declaration_order: u64,
+}
+
+struct DeferredScalarRefs {
+    calls: HashSet<String>,
+    constants: HashMap<String, ComptimeVal>,
+    local_types: HashMap<String, Type>,
+    value_query_names: HashSet<String>,
+    needs_decl_context: bool,
+}
+
 pub struct SinglePassCompiler {
     dependent: crate::dependent::Kernel,
     dependent_defs: HashMap<String,crate::dependent::Checked>,
@@ -167,6 +206,10 @@ pub struct SinglePassCompiler {
     struct_names: std::collections::HashSet<String>,
     enums: Vec<EnumDef>,
     consts: HashMap<String, ComptimeVal>,
+    // Unique context IDs change whenever compile-time bindings change. Scoped
+    // @fn evaluation restores the previous ID along with the bindings.
+    const_context: u128,
+    next_const_context: u128,
     macros: HashMap<String, MacroDef>,
     user_at_fns: HashMap<String, UserAtFnDef>,
     user_at_depth: usize,
@@ -174,6 +217,15 @@ pub struct SinglePassCompiler {
     deferred_type_derives: HashMap<String, Vec<(String, Span)>>,
     fn_sigs: HashMap<String, FnSig>,
     function_declarations: HashMap<String, FunctionDeclaration>,
+    deferred_scalar_functions: HashMap<String, DeferredScalarFunction>,
+    next_deferred_order: u64,
+    deferred_constants: Option<HashMap<String, ComptimeVal>>,
+    deferred_value_query_names: Option<HashSet<String>>,
+    deferred_decl_context: Option<DeferredDeclContext>,
+    // Functions present before the current materialization are not necessarily
+    // visible in its declaration-time context; newly generated functions are.
+    materialization_fn_start: Option<HashSet<String>>,
+    referenced_functions: HashSet<String>,
     funcs: Vec<SirFunc>,
     strings: Vec<String>,
     string_dedup: HashMap<String, usize>,
@@ -194,6 +246,10 @@ pub struct SinglePassCompiler {
     generic_structs: HashMap<String, crate::adt_generics::GenericStructTemplate>,
     generic_enums: HashMap<String, crate::adt_generics::GenericEnumTemplate>,
     generic_fns: HashMap<String, crate::adt_generics::GenericFnTemplate>,
+    // Mangled names are symbols, not cache keys: distinct types may mangle alike.
+    generic_fn_instances: HashMap<(String, Vec<crate::adt_generics::GenericArg>, GenericFnContext), String>,
+    generic_fn_in_progress: HashMap<(String, Vec<crate::adt_generics::GenericArg>), String>,
+    generic_fn_symbols: HashSet<String>,
     generic_inst_origins: HashMap<String, (String, Vec<crate::adt_generics::GenericArg>)>,
     traits: HashMap<String, crate::traits::TraitDef>,
     impl_blocks: Vec<crate::traits::ImplBlockRecord>,
@@ -282,6 +338,8 @@ impl SinglePassCompiler {
             struct_names: std::collections::HashSet::new(),
             enums: Vec::new(),
             consts,
+            const_context: 0,
+            next_const_context: 0,
             macros: HashMap::new(),
             user_at_fns: HashMap::new(),
             user_at_depth: 0,
@@ -289,6 +347,13 @@ impl SinglePassCompiler {
             deferred_type_derives: HashMap::new(),
             fn_sigs: HashMap::new(),
             function_declarations: HashMap::new(),
+            deferred_scalar_functions: HashMap::new(),
+            next_deferred_order: 0,
+            deferred_constants: None,
+            deferred_value_query_names: None,
+            deferred_decl_context: None,
+            materialization_fn_start: None,
+            referenced_functions: HashSet::new(),
             funcs: Vec::new(),
             strings: Vec::new(),
             string_dedup: HashMap::new(),
@@ -309,6 +374,9 @@ impl SinglePassCompiler {
             generic_structs: HashMap::new(),
             generic_enums,
             generic_fns: HashMap::new(),
+            generic_fn_instances: HashMap::new(),
+            generic_fn_in_progress: HashMap::new(),
+            generic_fn_symbols: HashSet::new(),
             generic_inst_origins: HashMap::new(),
             traits: crate::traits::build_prelude_traits(),
             impl_blocks: Vec::new(),
@@ -1414,11 +1482,12 @@ impl SinglePassCompiler {
     }
 
     fn resolve_interp_and_mask(
-        &self,
+        &mut self,
         interp_name: &str,
         num_static_supplied: usize,
         span: Span,
     ) -> Result<(SirFunc, FnSig, Vec<bool>), Diagnostic> {
+        self.materialize_scalar_function(interp_name)?;
         let orig_sig = self.fn_sigs.get(interp_name).cloned().ok_or_else(|| {
             Diagnostic::error(
                 "E0013",
@@ -1580,6 +1649,15 @@ impl SinglePassCompiler {
         Some(target_name)
     }
 
+    fn set_compile_const(&mut self, name: String, val: ComptimeVal) {
+        if self.consts.get(&name) != Some(&val) {
+            self.next_const_context = self.next_const_context.checked_add(1)
+                .expect("compile-time constant context counter exhausted");
+            self.const_context = self.next_const_context;
+        }
+        self.consts.insert(name, val);
+    }
+
     fn parse_top_const(&mut self, already_ate_kw: bool) -> Result<(), Diagnostic> {
         if !already_ate_kw {
             self.lexer.next_token()?;
@@ -1606,7 +1684,7 @@ impl SinglePassCompiler {
         if let Some(decl_ty) = explicit_ty {
             self.verify_type_compat(&decl_ty, &expr.ty, span, &name)?;
         }
-        self.consts.insert(name, val);
+        self.set_compile_const(name, val);
         self.report.comptime_folds += 1;
         self.eat_optional_semi()
     }
@@ -2082,8 +2160,7 @@ impl SinglePassCompiler {
             self.adts.insert(name, adt);
         } else {
             for (vname, val) in &unit_variants {
-                self.consts
-                    .insert(format!("{name}::{vname}"), ComptimeVal::Int(*val));
+                self.set_compile_const(format!("{name}::{vname}"), ComptimeVal::Int(*val));
             }
             self.enums.push(EnumDef {
                 name,
@@ -4350,9 +4427,21 @@ impl SinglePassCompiler {
         gargs: Vec<crate::adt_generics::GenericArg>,
         span: Span,
     ) -> Result<FnSig, Diagnostic> {
-        let mangled = crate::adt_generics::mangle_generic_name(base_name, &gargs);
-        if let Some(existing) = self.fn_sigs.get(&mangled).cloned() {
-            return Ok(existing);
+        let active_key = (base_name.to_owned(), gargs.clone());
+        if let Some(symbol) = self.generic_fn_in_progress.get(&active_key) {
+            return self.fn_sigs.get(symbol).cloned().ok_or_else(|| {
+                Diagnostic::error("E0903", "recursive generic signature is not available yet", span,
+                    "specialization is still being declared")
+            });
+        }
+        let mut type_bindings: Vec<_> = self.type_param_env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut const_bindings: Vec<_> = self.const_param_env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        type_bindings.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        const_bindings.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let context = GenericFnContext { const_context: self.const_context, type_bindings, const_bindings };
+        let key = (base_name.to_owned(), gargs.clone(), context);
+        if let Some(symbol) = self.generic_fn_instances.get(&key) {
+            return Ok(self.fn_sigs[symbol].clone());
         }
         let Some(tpl) = self.generic_fns.get(base_name).cloned() else {
             return Err(Diagnostic::error(
@@ -4375,6 +4464,18 @@ impl SinglePassCompiler {
             ));
         }
         self.verify_generic_param_bounds(&tpl.params, &gargs, base_name, span)?;
+        let base_symbol = crate::adt_generics::mangle_generic_name(base_name, &gargs);
+        let mut mangled = base_symbol.clone();
+        let mut suffix = 0usize;
+        while self.fn_sigs.contains_key(&mangled) || self.generic_fn_symbols.contains(&mangled)
+            || self.generic_fns.contains_key(&mangled) {
+            suffix += 1;
+            mangled = format!("{base_symbol}__spec{suffix}");
+        }
+        // Register before compiling the body so recursion with the same arguments
+        // can resolve the signature once parse_fn_def_after_name installs it.
+        self.generic_fn_in_progress.insert(active_key.clone(), mangled.clone());
+        self.generic_fn_symbols.insert(mangled.clone());
         let saved_t = self.type_param_env.clone();
         let saved_c = self.const_param_env.clone();
         for (gp, ga) in tpl.params.iter().zip(gargs.iter()) {
@@ -4407,8 +4508,1008 @@ impl SinglePassCompiler {
         });
         self.type_param_env = saved_t;
         self.const_param_env = saved_c;
-        res?;
+        self.generic_fn_in_progress.remove(&active_key);
+        if let Err(err) = res {
+            self.generic_fn_symbols.remove(&mangled);
+            return Err(err);
+        }
+        self.generic_fn_instances.insert(key, mangled.clone());
         Ok(self.fn_sigs[&mangled].clone())
+    }
+
+    fn is_deferred_simple_type(ty: &Type) -> bool {
+        *ty == Type::int() || *ty == Type::float() || matches!(ty, Type::Bool | Type::F32 | Type::Str | Type::BitInt { .. })
+    }
+
+    // Capture named scalar type bindings: a later struct or caller's generic
+    // type parameter named `u8` or `f32` must not change the signature.
+    fn scalar_signature_types(mut lexer: Lexer, params: &[(String, Type, usize)]) -> Option<HashMap<String, Type>> {
+        let mut types = HashMap::new();
+        let mut expects_type = false;
+        loop {
+            let token = lexer.next_token().ok()?;
+            match token.kind {
+                TokenKind::LBrace if !expects_type => return Some(types),
+                TokenKind::Colon | TokenKind::Arrow if !expects_type => expects_type = true,
+                TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr | TokenKind::TyVoid if expects_type => expects_type = false,
+                TokenKind::Ident(ref name) if expects_type => {
+                    let ty = Type::parse_zig_width_type(name).ok()??;
+                    if !Self::is_deferred_simple_type(&ty) { return None; }
+                    types.insert(name.clone(), ty);
+                    expects_type = false;
+                }
+                TokenKind::Ident(ref name) if !expects_type && params.iter().any(|(p, _, _)| p == name) => {},
+                TokenKind::LParen | TokenKind::RParen | TokenKind::Comma if !expects_type => {},
+                _ => return None,
+            }
+        }
+    }
+
+    fn scalar_expression_token(kind: &TokenKind) -> bool {
+        matches!(kind, TokenKind::Int(_) | TokenKind::FloatBits(_) | TokenKind::Str(_) | TokenKind::True | TokenKind::False | TokenKind::Plus
+            | TokenKind::Minus | TokenKind::Star | TokenKind::Slash | TokenKind::SafeDiv
+            | TokenKind::Percent | TokenKind::Pipe | TokenKind::Caret | TokenKind::Tilde
+            | TokenKind::Shl | TokenKind::Shr | TokenKind::LParen | TokenKind::RParen
+            | TokenKind::And | TokenKind::Or | TokenKind::Not | TokenKind::EqEq
+            | TokenKind::NotEq | TokenKind::Lt | TokenKind::Le | TokenKind::Gt | TokenKind::Ge)
+    }
+
+    // These built-ins parse scalar expression arguments and have no declaration-
+    // time side effects. Their names are reserved against user @fn definitions;
+    // all other intrinsics continue through the ordinary eager path.
+    fn deferred_scalar_intrinsic_parameters(name: &str) -> Option<(usize, usize)> {
+        match name {
+            "target_os" | "target_arch" | "target_abi" | "target_endian" | "target_exe_format"
+            | "pointer_width" | "simd_width_bits" | "cache_line_bytes" | "page_size_bytes"
+            | "cpu_model" | "is_native" | "opt_tier" | "compiler_version" | "version_major"
+            | "version_minor" | "version_patch" | "file" | "line" | "column" | "fn_name"
+            | "is_comptime" | "unreachable" => Some((0, 0)),
+            "abs" | "clz" | "ctz" | "pop_count" | "byte_swap" | "bit_reverse"
+            | "likely" | "unlikely" | "sqrt" | "fast_math" | "ulp_bound" | "black_box" | "cpu_has"
+            | "comptime_hash" | "comptime_crc32" | "comptime_sha256_u64" | "comptime_hex"
+            | "comptime_upper" | "comptime_lower" | "comptime_trim" | "comptime_eval" | "compile_error"
+            | "has_fn" | "has_const" | "has_type" | "embed_str" | "embed_bytes" | "char_code" | "magic_div_mul"
+            | "magic_div_shift" | "magic_div_add" => Some((1, 1)),
+            "comptime_wyhash" | "comptime_assert" => Some((1, 2)),
+            // The lexer lookahead has a 1024-token budget; longer calls use
+            // the normal eager parser instead of imposing a language limit.
+            "comptime_concat" => Some((0, 1024)),
+            "perfect_hash" => Some((1, 1024)),
+            "static_str_map" => Some((2, 1024)),
+            "min" | "max" | "rotl" | "rotr" | "sat_add" | "sat_sub"
+            | "wrap_add" | "wrap_sub" | "wrap_mul" | "overflow_add" | "overflow_sub"
+            | "overflow_mul" | "div_trunc" | "div_floor" | "div_exact" | "mod_floor" | "option_or"
+            | "comptime_split_count" | "comptime_starts_with" | "comptime_ends_with" | "comptime_find"
+            | "regex_match" | "regex_find" | "mul_hi64" | "umul_hi64" => Some((2, 2)),
+            "clamp" | "select" | "fma" | "semver_pack" | "comptime_split_at" => Some((3, 3)),
+            _ => None,
+        }
+    }
+
+    fn is_deferred_scalar_intrinsic(&self, name: &str) -> bool {
+        let internal_names: &[&str] = match name {
+            "regex_match" | "regex_find" => &["str_len", "str_byte_at"],
+            "perfect_hash" => &["str_len", "str_byte_at", "str_eq"],
+            _ => &[],
+        };
+        // Generated DSL helpers resolve these as ordinary calls. Existing
+        // shadowing keeps the body eager; later shadowing is isolated.
+        if internal_names.iter().any(|n| self.macros.contains_key(*n)
+            || self.fn_sigs.contains_key(*n) || self.generic_fns.contains_key(*n)) { return false; }
+        Self::deferred_scalar_intrinsic_parameters(name).is_some() && !self.user_at_fns.contains_key(name)
+    }
+
+    // Expression templates are expanded in the caller's scope. Capture free
+    // scalar values and known function calls at that point, not at @fn's own
+    // declaration. Nested templates are inspected with the same caller scope;
+    // their parameters belong to their own expansion, not the outer template.
+    fn capture_user_template(&self, name: &str, scopes: &[HashSet<String>]) -> Option<(usize, HashMap<String, ComptimeVal>, HashSet<String>, HashMap<String, Type>, HashSet<String>, bool)> {
+        self.capture_user_template_inner(name, scopes, &mut Vec::new(), &mut 4096)
+    }
+
+    fn capture_user_template_inner(&self, name: &str, scopes: &[HashSet<String>], stack: &mut Vec<String>, budget: &mut usize) -> Option<(usize, HashMap<String, ComptimeVal>, HashSet<String>, HashMap<String, Type>, HashSet<String>, bool)> {
+        // The ordinary expander rejects recursion and depth >= 16. Fallback
+        // eagerly rather than changing the timing of those diagnostics.
+        if stack.len() >= 16 || stack.iter().any(|n| n == name) { return None; }
+        stack.push(name.to_owned());
+        let result = self.capture_user_template_body(name, scopes, stack, budget);
+        stack.pop();
+        result
+    }
+
+    fn capture_user_template_body(&self, name: &str, scopes: &[HashSet<String>], stack: &mut Vec<String>, budget: &mut usize) -> Option<(usize, HashMap<String, ComptimeVal>, HashSet<String>, HashMap<String, Type>, HashSet<String>, bool)> {
+        let UserAtFnDef::Template { params, body_src, is_expr: true } = self.user_at_fns.get(name)? else { return None; };
+        if body_src.len() > 8192 || params.len() > 128 { return None; }
+        let mut syntax = crate::lazy_syntax::expression_end(Lexer::new(body_src))?;
+        if !matches!(syntax.peek(), Ok(t) if t.kind == TokenKind::Eof) { return None; }
+        let mut lexer = Lexer::new(body_src);
+        let mut constants = HashMap::new();
+        let mut calls = HashSet::new();
+        let mut types = HashMap::new();
+        let mut value_queries = HashSet::new();
+        let mut needs_decl_context = false;
+        for _ in 0..1024 {
+            *budget = budget.checked_sub(1)?;
+            let token = lexer.next_token().ok()?;
+            match token.kind {
+                TokenKind::Eof => return Some((params.len(), constants, calls, types, value_queries, needs_decl_context)),
+                TokenKind::Intrinsic(ref n) if matches!(n.as_str(),
+                    "abs" | "clz" | "ctz" | "pop_count" | "byte_swap" | "bit_reverse" | "likely" | "unlikely"
+                    | "min" | "max" | "rotl" | "rotr" | "sat_add" | "sat_sub" | "wrap_add" | "wrap_sub" | "wrap_mul"
+                    | "overflow_add" | "overflow_sub" | "overflow_mul" | "div_trunc" | "div_floor" | "div_exact" | "mod_floor"
+                    | "sqrt" | "fma" | "clamp" | "select" | "fast_math" | "ulp_bound" | "black_box"
+                    | "target_os" | "target_arch" | "target_abi" | "target_endian" | "target_exe_format"
+                    | "pointer_width" | "simd_width_bits" | "cache_line_bytes" | "page_size_bytes"
+                    | "cpu_model" | "is_native" | "opt_tier" | "compiler_version" | "version_major"
+                    | "version_minor" | "version_patch" | "file" | "line" | "column" | "fn_name"
+                    | "is_comptime" | "cpu_has" | "unreachable"
+                    | "comptime_hash" | "comptime_crc32" | "comptime_sha256_u64" | "comptime_hex"
+                    | "comptime_upper" | "comptime_lower" | "comptime_trim" | "comptime_wyhash"
+                    | "comptime_concat" | "comptime_split_count" | "comptime_starts_with"
+                    | "comptime_ends_with" | "comptime_find" | "comptime_split_at"
+                    | "char_code" | "magic_div_mul" | "magic_div_shift" | "magic_div_add"
+                    | "mul_hi64" | "umul_hi64" | "semver_pack"
+                    | "comptime_eval" | "comptime_assert" | "compile_error" | "embed_str"
+                    | "has_fn" | "has_const" | "has_type" | "option_or") => {
+                    let bounds = Self::deferred_scalar_intrinsic_parameters(n)?;
+                    if matches!(n.as_str(), "has_fn" | "has_const" | "has_type" | "option_or") { needs_decl_context = true; }
+                    if !self.is_deferred_scalar_intrinsic(n) || !Self::scalar_intrinsic_arity(n, lexer.clone(), bounds) { return None; }
+                }
+                TokenKind::Intrinsic(ref n) if matches!(n.as_str(), "interval_lo" | "interval_hi") => {
+                    if self.user_at_fns.contains_key(n) || !Self::scalar_intrinsic_arity(n, lexer.clone(), (1, 1)) { return None; }
+                }
+                TokenKind::Intrinsic(ref n) if self.skip_template_type_query(n, &mut lexer, params, scopes, &mut types, &mut constants, &mut value_queries) => {},
+                TokenKind::Intrinsic(ref n) if self.skip_template_cast_prefix(n, &mut lexer, params, &mut types) => {},
+                TokenKind::Intrinsic(ref n) => {
+                    let (arity, nested_constants, nested_calls, nested_types, nested_value_queries, nested_needs_context) = self.capture_user_template_inner(n, scopes, stack, budget)?;
+                    if !Self::scalar_intrinsic_arity(n, lexer.clone(), (arity, arity)) { return None; }
+                    constants.extend(nested_constants);
+                    calls.extend(nested_calls);
+                    types.extend(nested_types);
+                    value_queries.extend(nested_value_queries);
+                    needs_decl_context |= nested_needs_context;
+                }
+                TokenKind::Ident(ref n) if matches!(lexer.peek(), Ok(t) if t.kind == TokenKind::LParen) => {
+                    if params.contains(n) || !self.is_deferred_scalar_call(n) { return None; }
+                    calls.insert(n.clone());
+                }
+                TokenKind::Ident(ref n) if params.contains(n) || scopes.iter().rev().any(|scope| scope.contains(n)) => {},
+                TokenKind::Ident(ref n) if self.capture_scalar_constant(n, &mut constants) => {},
+                TokenKind::Amp | TokenKind::Comma => {},
+                ref kind if Self::scalar_expression_token(kind) => {},
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn accepts_deferred_intrinsic(&self, name: &str, scan: Lexer, scopes: &[HashSet<String>], constants: &mut HashMap<String, ComptimeVal>, calls: &mut HashSet<String>, types: &mut HashMap<String, Type>, value_queries: &mut HashSet<String>, needs_decl_context: &mut bool) -> bool {
+        if self.is_deferred_scalar_intrinsic(name) {
+            return Self::deferred_scalar_intrinsic_parameters(name).is_some_and(|bounds| Self::scalar_intrinsic_arity(name, scan, bounds));
+        }
+        let Some((arity, captured, captured_calls, captured_types, captured_value_queries, captured_needs_context)) = self.capture_user_template(name, scopes) else { return false; };
+        if !Self::scalar_intrinsic_arity(name, scan, (arity, arity)) { return false; }
+        constants.extend(captured);
+        calls.extend(captured_calls);
+        types.extend(captured_types);
+        value_queries.extend(captured_value_queries);
+        *needs_decl_context |= captured_needs_context;
+        true
+    }
+
+    // Validate only intrinsic argument boundaries here; the normal parser still
+    // checks each expression and all types when the function is materialized.
+    fn scalar_intrinsic_arity(name: &str, mut scan: Lexer, (min_arity, max_arity): (usize, usize)) -> bool {
+        if scan.next_token().ok().map(|t| t.kind) != Some(TokenKind::LParen) { return false; }
+        if matches!(scan.peek(), Ok(t) if t.kind == TokenKind::RParen) {
+            return min_arity == 0;
+        }
+        if max_arity == 0 { return false; }
+        let mut depth = 1;
+        let mut args = 1;
+        let mut last_can_end = false;
+        // Lookahead is repeated for nested intrinsics; bound it to avoid
+        // quadratic work on very large expressions. Falling back is safe:
+        // the normal parser performs the full validation eagerly.
+        let mut budget = 1024usize;
+        loop {
+            if budget == 0 { return false; }
+            budget -= 1;
+            let Some(token) = scan.next_token().ok() else { return false; };
+            match token.kind {
+                TokenKind::LParen => { depth += 1; last_can_end = false; }
+                TokenKind::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return last_can_end && (min_arity..=max_arity).contains(&args)
+                            && (name != "static_str_map" || args % 2 == 0);
+                    }
+                    last_can_end = true;
+                }
+                TokenKind::Comma if depth == 1 => {
+                    if !last_can_end { return false; }
+                    args += 1;
+                    last_can_end = false;
+                }
+                TokenKind::Eof | TokenKind::LBrace | TokenKind::RBrace | TokenKind::Semi => return false,
+                TokenKind::Ident(_) | TokenKind::Int(_) | TokenKind::FloatBits(_) | TokenKind::Str(_) | TokenKind::True | TokenKind::False => last_can_end = true,
+                _ => last_can_end = false,
+            }
+        }
+    }
+
+    // Expression-template parameters are parenthesized at expansion, hence a
+    // bare parameter in a type query is always parsed as a value. Other
+    // arguments may use locals, scalar constants, builtin keywords, scalar
+    // literals or unambiguous width types. Capture both values and whether a
+    // name resolved as a value rather than a type.
+    fn skip_template_type_query(&self, name: &str, scan: &mut Lexer, params: &[String], scopes: &[HashSet<String>], types: &mut HashMap<String, Type>, constants: &mut HashMap<String, ComptimeVal>, value_queries: &mut HashSet<String>) -> bool {
+        if self.user_at_fns.contains_key(name) { return false; }
+        let arity = match name {
+            "type_name" | "size_of" | "bit_size_of" | "align_of" | "min_val" | "max_val" | "array_len"
+            | "is_int" | "is_signed" | "is_unsigned" | "is_float" | "is_bool" | "is_str"
+            | "is_array" | "is_slice" | "is_struct" | "is_enum" | "is_linear" => 1,
+            "type_eq" => 2,
+            _ => return false,
+        };
+        let mut look = scan.clone();
+        let mut captured_types = HashMap::new();
+        let mut captured_constants = HashMap::new();
+        let mut captured_value_queries = HashSet::new();
+        if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::LParen) { return false; }
+        for index in 0..arity {
+            if index > 0 && !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::Comma) { return false; }
+            let mut parens = 0;
+            while matches!(look.peek(), Ok(t) if t.kind == TokenKind::LParen) {
+                if parens == 64 || look.next_token().is_err() { return false; }
+                parens += 1;
+            }
+            let mut prefixes = 0;
+            while matches!(look.peek(), Ok(t) if matches!(t.kind, TokenKind::Minus | TokenKind::Not | TokenKind::Tilde)) {
+                if prefixes == 64 || look.next_token().is_err() { return false; }
+                prefixes += 1;
+            }
+            match look.next_token() {
+                Ok(t) if parens == 0 && prefixes == 0 && matches!(t.kind, TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr | TokenKind::TyVoid) => {},
+                Ok(t) if matches!(t.kind, TokenKind::Int(_) | TokenKind::FloatBits(_) | TokenKind::Str(_) | TokenKind::True | TokenKind::False) => {},
+                Ok(t) if matches!(&t.kind, TokenKind::Ident(n) if params.contains(n) || scopes.iter().rev().any(|scope| scope.contains(n))) => {},
+                Ok(t) if matches!(&t.kind, TokenKind::Ident(n) if (parens > 0 || prefixes > 0) && self.capture_scalar_constant(n, &mut captured_constants)) => {},
+                Ok(t) if parens == 0 && prefixes == 0 && matches!(&t.kind, TokenKind::Ident(n) if self.capture_local_width_type(n, &mut captured_types)) => {},
+                Ok(t) if parens == 0 && prefixes == 0 && matches!(&t.kind, TokenKind::Ident(n)
+                    if !self.struct_names.contains(n) && !self.enums.iter().any(|e| e.name == *n)
+                    && !self.devices.iter().any(|d| d.name == *n) && !self.type_param_env.contains_key(n)
+                    && crate::std_catalog::find_module_defining_type(n).is_none()
+                    && !matches!(Type::parse_zig_width_type(n), Ok(Some(_)))
+                    && self.capture_scalar_constant(n, &mut captured_constants)) => {
+                        if let TokenKind::Ident(n) = t.kind { captured_value_queries.insert(n); }
+                    }
+                _ => return false,
+            }
+            for _ in 0..parens {
+                if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::RParen) { return false; }
+            }
+        }
+        if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::RParen) { return false; }
+        types.extend(captured_types);
+        constants.extend(captured_constants);
+        value_queries.extend(captured_value_queries);
+        scan.restore_cursor(look.save_cursor());
+        true
+    }
+
+    // Capture keyword and unambiguous width destination types. Template
+    // parameters cannot be used as types because their substitution is textual.
+    fn skip_template_cast_prefix(&self, name: &str, scan: &mut Lexer, params: &[String], types: &mut HashMap<String, Type>) -> bool {
+        if self.user_at_fns.contains_key(name) || !matches!(name, "int_cast" | "float_cast" | "truncate" | "bit_cast") { return false; }
+        let mut look = scan.clone();
+        if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::LParen) { return false; }
+        let mut captured_types = HashMap::new();
+        match look.next_token() {
+            Ok(t) if matches!(t.kind, TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr | TokenKind::TyVoid) => {},
+            Ok(t) if matches!(&t.kind, TokenKind::Ident(n) if !params.contains(n) && self.capture_local_width_type(n, &mut captured_types)) => {},
+            _ => return false,
+        }
+        if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::Comma) { return false; }
+        let Some(mut end) = crate::lazy_syntax::expression_end(look.clone()) else { return false; };
+        if !matches!(end.peek(), Ok(t) if t.kind == TokenKind::RParen) { return false; }
+        types.extend(captured_types);
+        scan.restore_cursor(look.save_cursor());
+        true
+    }
+
+    // Recognize simple types and values while preserving whether each bare
+    // global was resolved as a value rather than a type at definition time.
+    fn skip_simple_type_query(&self, name: &str, scan: &mut Lexer, scopes: &[HashSet<String>], types: &mut HashMap<String, Type>, constants: &mut HashMap<String, ComptimeVal>, value_queries: &mut HashSet<String>) -> bool {
+        let expression_only = matches!(name, "interval_lo" | "interval_hi");
+        let arity = match name {
+            "type_name" | "size_of" | "bit_size_of" | "align_of" | "min_val" | "max_val" | "array_len"
+            | "is_int" | "is_signed" | "is_unsigned" | "is_float" | "is_bool" | "is_str"
+            | "is_array" | "is_slice" | "is_struct" | "is_enum" | "is_linear"
+            | "interval_lo" | "interval_hi" => 1,
+            "type_eq" => 2,
+            _ => return false,
+        };
+        let mut look = scan.clone();
+        let mut captured_types = HashMap::new();
+        let mut captured_constants = HashMap::new();
+        let mut captured_value_queries = HashSet::new();
+        if look.next_token().ok().map(|t| t.kind) != Some(TokenKind::LParen) { return false; }
+        for index in 0..arity {
+            if index > 0 && look.next_token().ok().map(|t| t.kind) != Some(TokenKind::Comma) { return false; }
+            let mut parens = 0;
+            while matches!(look.peek(), Ok(t) if t.kind == TokenKind::LParen) {
+                if parens == 64 { return false; }
+                if look.next_token().is_err() { return false; }
+                parens += 1;
+            }
+            let mut prefixes = 0;
+            while matches!(look.peek(), Ok(t) if matches!(t.kind, TokenKind::Minus | TokenKind::Not | TokenKind::Tilde)) {
+                if prefixes == 64 { return false; }
+                if look.next_token().is_err() { return false; }
+                prefixes += 1;
+            }
+            match look.next_token().ok().map(|t| t.kind) {
+                Some(TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr | TokenKind::TyVoid) if !expression_only && parens == 0 && prefixes == 0 => {},
+                Some(TokenKind::Int(_) | TokenKind::FloatBits(_) | TokenKind::Str(_) | TokenKind::True | TokenKind::False) => {},
+                Some(TokenKind::Ident(ref n)) if scopes.iter().rev().any(|scope| scope.contains(n)) => {},
+                Some(TokenKind::Ident(ref n)) if (expression_only || parens > 0 || prefixes > 0) && self.capture_scalar_constant(n, &mut captured_constants) => {},
+                Some(TokenKind::Ident(ref n)) if !expression_only && parens == 0 && prefixes == 0 && self.capture_local_width_type(n, &mut captured_types) => {},
+                Some(TokenKind::Ident(ref n)) if !expression_only && parens == 0 && prefixes == 0
+                    && !self.struct_names.contains(n) && !self.enums.iter().any(|e| e.name == *n)
+                    && !self.devices.iter().any(|d| d.name == *n) && !self.type_param_env.contains_key(n)
+                    && crate::std_catalog::find_module_defining_type(n).is_none()
+                    && !matches!(Type::parse_zig_width_type(n), Ok(Some(_)))
+                    && self.capture_scalar_constant(n, &mut captured_constants) => { captured_value_queries.insert(n.clone()); },
+                _ => return false,
+            }
+            for _ in 0..parens {
+                if look.next_token().ok().map(|t| t.kind) != Some(TokenKind::RParen) { return false; }
+            }
+        }
+        if look.next_token().ok().map(|t| t.kind) != Some(TokenKind::RParen) { return false; }
+        types.extend(captured_types);
+        constants.extend(captured_constants);
+        value_queries.extend(captured_value_queries);
+        scan.restore_cursor(look.save_cursor());
+        true
+    }
+
+    // Consume the opening parenthesis, simple type and comma of a cast;
+    // its expression argument is still scanned normally for bindings/calls.
+    fn skip_scalar_cast_prefix(&self, name: &str, scan: &mut Lexer, types: &mut HashMap<String, Type>) -> bool {
+        if !matches!(name, "int_cast" | "float_cast" | "truncate" | "bit_cast") { return false; }
+        let mut look = scan.clone();
+        if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::LParen) { return false; }
+        let mut captured = HashMap::new();
+        match look.next_token() {
+            Ok(t) => match t.kind {
+                TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr | TokenKind::TyVoid => {},
+                TokenKind::Ident(ref n) if self.capture_local_width_type(n, &mut captured) => {},
+                _ => return false,
+            },
+            Err(_) => return false,
+        }
+        if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::Comma) { return false; }
+        let Some(mut end) = crate::lazy_syntax::expression_end(look.clone()) else { return false; };
+        if !matches!(end.peek(), Ok(t) if t.kind == TokenKind::RParen) { return false; }
+        types.extend(captured);
+        scan.restore_cursor(look.save_cursor());
+        true
+    }
+
+    // Validate a format interpolation without evaluating it. Only expressions
+    // with ordinary scalar bindings and direct known calls are supported; any
+    // richer form falls back to the ordinary frontend.
+    fn capture_format_expr(&self, source: &str, scopes: &[HashSet<String>], constants: &mut HashMap<String, ComptimeVal>, calls: &mut HashSet<String>) -> bool {
+        if source.len() > 8192 { return false; }
+        let mut syntax = match crate::lazy_syntax::expression_end(Lexer::new(source)) { Some(s) => s, None => return false };
+        if !matches!(syntax.peek(), Ok(t) if t.kind == TokenKind::Eof) { return false; }
+        let mut lexer = Lexer::new(source);
+        for _ in 0..1024 {
+            let token = match lexer.next_token() { Ok(t) => t, Err(_) => return false };
+            match token.kind {
+                TokenKind::Eof => return true,
+                TokenKind::Ident(ref n) if matches!(lexer.peek(), Ok(t) if t.kind == TokenKind::LParen) => {
+                    if !self.is_deferred_scalar_call(n) { return false; }
+                    calls.insert(n.clone());
+                }
+                TokenKind::Ident(ref n) if scopes.iter().rev().any(|scope| scope.contains(n)) => {},
+                TokenKind::Ident(ref n) if self.capture_scalar_constant(n, constants) => {},
+                TokenKind::Amp | TokenKind::Comma => {},
+                ref kind if Self::scalar_expression_token(kind) => {},
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    // Literal and captured-constant DSL inputs avoid generated helper code.
+    // Supported format interpolations have their bindings captured separately.
+    fn skip_literal_dsl(&self, name: &str, scan: &mut Lexer, scopes: &[HashSet<String>], constants: &mut HashMap<String, ComptimeVal>, calls: &mut HashSet<String>) -> bool {
+        let (min, max) = match name {
+            "regex_match" | "regex_find" => (2, 2),
+            "perfect_hash" => (1, 512),
+            "fmt" | "print_fmt" | "println_fmt" => (1, 1),
+            _ => return false,
+        };
+        if self.user_at_fns.contains_key(name) { return false; }
+        let mut look = scan.clone();
+        if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::LParen) { return false; }
+        let mut count = 0;
+        let mut captured = HashMap::new();
+        let mut captured_calls = HashSet::new();
+        loop {
+            let text = match look.next_token() {
+                Ok(t) => match t.kind {
+                    TokenKind::Str(s) => s,
+                    TokenKind::Ident(n) if !scopes.iter().rev().any(|scope| scope.contains(&n)) => {
+                        if !self.capture_scalar_constant(&n, &mut captured) { return false; }
+                        match captured.get(&n) { Some(ComptimeVal::Str(s)) => s.clone(), _ => return false }
+                    }
+                    _ => return false,
+                },
+                Err(_) => return false,
+            };
+            if matches!(name, "fmt" | "print_fmt" | "println_fmt") {
+                let pieces = match crate::comptime_mega::parse_fmt_template(&text) { Ok(p) => p, Err(_) => return false };
+                for piece in pieces {
+                    if let crate::comptime_mega::FmtPiece::Expr(src) = piece {
+                        if !self.capture_format_expr(&src, scopes, &mut captured, &mut captured_calls) { return false; }
+                    }
+                }
+            }
+            count += 1;
+            if count > max { return false; }
+            match look.next_token() {
+                Ok(t) if t.kind == TokenKind::RParen => break,
+                Ok(t) if t.kind == TokenKind::Comma => {},
+                _ => return false,
+            }
+        }
+        if count < min { return false; }
+        constants.extend(captured);
+        calls.extend(captured_calls);
+        scan.restore_cursor(look.save_cursor());
+        true
+    }
+
+    // Reflection arguments are names, not value expressions. Restrict this
+    // path to already-existing definitions and literal selector arguments, so
+    // later declarations cannot change resolution.
+    fn skip_simple_reflection(&self, name: &str, scan: &mut Lexer) -> bool {
+        let function_query = matches!(name, "max_stack_bytes" | "is_irq_safe" | "code_size_of" | "is_leaf_fn"
+            | "is_zero_alloc" | "is_pure_fn" | "is_branchless" | "fn_arity" | "call_depth" | "bta_state_vars");
+        let struct_query = matches!(name, "field_count" | "has_field" | "field_offset" | "field_name" | "field_type_name");
+        let enum_query = matches!(name, "enum_count" | "has_variant" | "enum_name");
+        if !function_query && !struct_query && !enum_query { return false; }
+        let mut look = scan.clone();
+        if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::LParen) { return false; }
+        let target = match look.next_token() {
+            Ok(t) => match t.kind {
+                TokenKind::Ident(n) => n,
+                TokenKind::Str(n) if matches!(name, "max_stack_bytes" | "is_irq_safe" | "bta_state_vars") => n,
+                _ => return false,
+            },
+            Err(_) => return false,
+        };
+        if function_query && !self.funcs.iter().any(|f| f.name == target)
+            && !self.deferred_scalar_functions.contains_key(&target) { return false; }
+        if struct_query && !self.structs.iter().any(|s| s.name == target) { return false; }
+        if enum_query && !self.enums.iter().any(|e| e.name == target) { return false; }
+        if matches!(name, "has_field" | "field_offset" | "field_name" | "field_type_name" | "has_variant" | "enum_name") {
+            if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::Comma) { return false; }
+            if !matches!(look.next_token(), Ok(t) if matches!(t.kind, TokenKind::Str(_) | TokenKind::Int(_))) { return false; }
+        }
+        if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::RParen) { return false; }
+        scan.restore_cursor(look.save_cursor());
+        true
+    }
+
+    // Conservatively recognize statement templates that expand to a bounded
+    // sequence of assignments to existing locals. Arguments are substituted
+    // without changing hygiene state; richer macros stay eager.
+    fn skip_assignment_user_template(&self, name: &str, scan: &mut Lexer, scopes: &[HashSet<String>], constants: &mut HashMap<String, ComptimeVal>, calls: &mut HashSet<String>, types: &mut HashMap<String, Type>, value_queries: &mut HashSet<String>, needs_decl_context: &mut bool) -> bool {
+        let Some(UserAtFnDef::Template { params, body_src, is_expr: false }) = self.user_at_fns.get(name) else { return false; };
+        if body_src.len() > 8192 || params.len() > 128 { return false; }
+        let mut call = scan.clone();
+        if !matches!(call.next_token(), Ok(t) if t.kind == TokenKind::LParen) { return false; }
+        let mut args = Vec::new();
+        let mut budget = 1024usize;
+        while !matches!(call.peek(), Ok(t) if t.kind == TokenKind::RParen) {
+            let mut pieces = Vec::new();
+            let mut depth = 0usize;
+            loop {
+                let Ok(next) = call.peek() else { return false; };
+                if next.kind == TokenKind::Eof { return false; }
+                if depth == 0 && matches!(next.kind, TokenKind::Comma | TokenKind::RParen) { break; }
+                let Some(remaining) = budget.checked_sub(1) else { return false; };
+                budget = remaining;
+                let Ok(token) = call.next_token() else { return false; };
+                match token.kind {
+                    TokenKind::LParen => depth += 1,
+                    TokenKind::RParen if depth > 0 => depth -= 1,
+                    TokenKind::LBrace | TokenKind::RBrace | TokenKind::LBracket | TokenKind::RBracket => return false,
+                    _ => {},
+                }
+                pieces.push(Self::token_to_source(&token.kind));
+            }
+            if pieces.is_empty() { return false; }
+            args.push(pieces.join(" "));
+            if matches!(call.peek(), Ok(t) if t.kind == TokenKind::Comma) { if call.next_token().is_err() { return false; } }
+            else { break; }
+        }
+        if args.len() != params.len() || !matches!(call.next_token(), Ok(t) if t.kind == TokenKind::RParen) { return false; }
+        let Ok(boundary) = call.peek() else { return false; };
+        if !boundary.had_newline && !matches!(boundary.kind, TokenKind::Semi | TokenKind::RBrace) { return false; }
+        let mut body = Lexer::new(body_src);
+        let mut pieces = Vec::new();
+        let mut closed = false;
+        let mut expanded_bytes = 0usize;
+        for _ in 0..1024 {
+            let Ok(token) = body.next_token() else { return false; };
+            if token.kind == TokenKind::Eof { closed = true; break; }
+            if token.had_newline { pieces.push("\n".to_owned()); }
+            let piece = match token.kind {
+                TokenKind::Ident(ref n) if params.contains(n) => args[params.iter().position(|p| p == n).unwrap()].clone(),
+                other => Self::token_to_source(&other),
+            };
+            expanded_bytes = match expanded_bytes.checked_add(piece.len() + 2) { Some(n) if n <= 32768 => n, _ => return false };
+            pieces.push(piece);
+        }
+        if !closed { return false; }
+        let expanded = pieces.join(" ");
+        let mut lexer = Lexer::new(&expanded);
+        if !matches!(lexer.next_token(), Ok(t) if t.kind == TokenKind::LBrace) { return false; }
+        let mut captured_constants = HashMap::new();
+        let mut captured_calls = HashSet::new();
+        let mut captured_types = HashMap::new();
+        let mut captured_value_queries = HashSet::new();
+        let mut captured_context = false;
+        let mut assignments = 0;
+        loop {
+            let Ok(lhs) = lexer.next_token() else { return false; };
+            let TokenKind::Ident(lhs) = lhs.kind else { return false; };
+            if !scopes.iter().rev().any(|scope| scope.contains(&lhs)) { return false; }
+            if !matches!(lexer.next_token(), Ok(t) if matches!(t.kind, TokenKind::Eq | TokenKind::PlusEq | TokenKind::MinusEq | TokenKind::StarEq | TokenKind::CaretEq | TokenKind::PipeEq | TokenKind::AmpEq)) { return false; }
+            let Ok(first) = lexer.peek() else { return false; };
+            let start = first.span.start;
+            let Some(mut end) = crate::lazy_syntax::expression_end(lexer.clone()) else { return false; };
+            let Ok(boundary) = end.peek().cloned() else { return false; };
+            let rhs = end.source_slice(start, boundary.span.start);
+            if !self.capture_assignment_template_expr(rhs, scopes, &mut captured_constants, &mut captured_calls, &mut captured_types, &mut captured_value_queries, &mut captured_context) { return false; }
+            assignments += 1;
+            if assignments > 128 { return false; }
+            lexer = end;
+            if boundary.kind == TokenKind::Semi {
+                while matches!(lexer.peek(), Ok(t) if t.kind == TokenKind::Semi) { if lexer.next_token().is_err() { return false; } }
+            } else if !boundary.had_newline && boundary.kind != TokenKind::RBrace { return false; }
+            if matches!(lexer.peek(), Ok(t) if t.kind == TokenKind::RBrace) {
+                if lexer.next_token().is_err() || !matches!(lexer.peek(), Ok(t) if t.kind == TokenKind::Eof) { return false; }
+                break;
+            }
+        }
+        constants.extend(captured_constants);
+        calls.extend(captured_calls);
+        types.extend(captured_types);
+        value_queries.extend(captured_value_queries);
+        *needs_decl_context |= captured_context;
+        scan.restore_cursor(call.save_cursor());
+        true
+    }
+
+    fn capture_assignment_template_expr(&self, source: &str, scopes: &[HashSet<String>], constants: &mut HashMap<String, ComptimeVal>, calls: &mut HashSet<String>, types: &mut HashMap<String, Type>, value_queries: &mut HashSet<String>, needs_decl_context: &mut bool) -> bool {
+        let Some(mut syntax) = crate::lazy_syntax::expression_end(Lexer::new(source)) else { return false; };
+        if !matches!(syntax.peek(), Ok(t) if t.kind == TokenKind::Eof) { return false; }
+        let mut lexer = Lexer::new(source);
+        for _ in 0..1024 {
+            let Ok(token) = lexer.next_token() else { return false; };
+            match token.kind {
+                TokenKind::Eof => return true,
+                TokenKind::Intrinsic(ref n) if matches!(n.as_str(), "interval_lo" | "interval_hi") => {
+                    if self.user_at_fns.contains_key(n) || !Self::scalar_intrinsic_arity(n, lexer.clone(), (1, 1)) { return false; }
+                }
+                TokenKind::Intrinsic(ref n) if self.skip_template_type_query(n, &mut lexer, &[], scopes, types, constants, value_queries) => {},
+                TokenKind::Intrinsic(ref n) if self.skip_template_cast_prefix(n, &mut lexer, &[], types) => {},
+                TokenKind::Intrinsic(ref n) => {
+                    if matches!(n.as_str(), "has_fn" | "has_const" | "has_type" | "option_or") { *needs_decl_context = true; }
+                    if !self.accepts_deferred_intrinsic(n, lexer.clone(), scopes, constants, calls, types, value_queries, needs_decl_context) { return false; }
+                }
+                TokenKind::Ident(ref n) if matches!(lexer.peek(), Ok(t) if t.kind == TokenKind::LParen) => {
+                    if !self.is_deferred_scalar_call(n) { return false; }
+                    calls.insert(n.clone());
+                }
+                TokenKind::Ident(ref n) if scopes.iter().rev().any(|scope| scope.contains(n)) => {},
+                TokenKind::Ident(ref n) if self.capture_scalar_constant(n, constants) => {},
+                TokenKind::Amp | TokenKind::Comma => {},
+                ref kind if Self::scalar_expression_token(kind) => {},
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    // A pure prototype also has stable effect semantics before its definition.
+    // Ordinary prototypes remain eager because their inferred purity may change.
+    fn is_deferred_scalar_call(&self, name: &str) -> bool {
+        let Some(sig) = self.fn_sigs.get(name) else { return false; };
+        self.function_declarations.get(name).is_some_and(|d| d.defined || d.declared_pure)
+            // Statement macros also take precedence for a call used as a
+            // statement. We do not track that context here, so keep all
+            // pre-existing macro collisions on the ordinary parser path.
+            && !self.macros.contains_key(name)
+            && !sig.is_irq_safe && !sig.is_futamura_specialized
+            && sig.requires.is_empty() && sig.ensures.is_empty()
+            && !sig.comptime_params.iter().any(|&ct| ct)
+            && (Self::is_deferred_simple_type(&sig.ret_ty) || sig.ret_ty == Type::Void)
+            && sig.params.iter().all(|(_, ty)| Self::is_deferred_simple_type(ty))
+    }
+
+    fn capture_scalar_constant(&self, name: &str, captured: &mut HashMap<String, ComptimeVal>) -> bool {
+        // `None` is a prelude constructor resolved before top-level constants.
+        if name == "None" { return false; }
+        match self.consts.get(name) {
+            Some(value @ (ComptimeVal::Int(_) | ComptimeVal::FloatBits(_) | ComptimeVal::Bool(_) | ComptimeVal::Str(_))) => {
+                captured.insert(name.to_owned(), value.clone());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    // Mirror the precedence of parse_type without loading modules during a
+    // speculative scan. If a name could resolve to a user/catalog type, use
+    // the normal eager path instead of guessing it is a builtin scalar type.
+    fn capture_local_width_type(&self, name: &str, types: &mut HashMap<String, Type>) -> bool {
+        if self.type_param_env.contains_key(name) || self.struct_names.contains(name)
+            || self.enums.iter().any(|e| e.name == name)
+            || self.devices.iter().any(|d| d.name == name)
+            || crate::std_catalog::find_module_defining_type(name).is_some() {
+            return false;
+        }
+        match Type::parse_zig_width_type(name) {
+            Ok(Some(ty)) if Self::is_deferred_simple_type(&ty) => { types.insert(name.to_owned(), ty); true }
+            _ => false,
+        }
+    }
+
+    // This is a lexical eligibility check, not a replacement for parsing or
+    // type checking. Unsupported names and call targets stay eager.
+    fn skip_scalar_body(&mut self, params: &[(String, Type, usize)]) -> Option<DeferredScalarRefs> {
+        let mut scan = self.lexer.clone();
+        // The structural pass has no access to compiler semantics. If it does
+        // not recognize a body, the ordinary parser remains authoritative.
+        crate::lazy_syntax::body_end(scan.clone())?;
+        let result = (|| -> Option<DeferredScalarRefs> {
+            if scan.next_token().ok()?.kind != TokenKind::LBrace { return None; }
+            let mut scopes: Vec<HashSet<String>> = vec![params.iter().map(|(n, _, _)| n.clone()).collect()];
+            let mut calls = HashSet::new();
+            let mut constants = HashMap::new();
+            let mut local_types = HashMap::new();
+            let mut value_query_names = HashSet::new();
+            let mut needs_decl_context = false;
+            // Keep delimiter validation independent of semantic analysis. A
+            // mismatched delimiter must fall back to the regular parser even
+            // when the function is never called.
+            let mut delimiters = vec![TokenKind::LBrace];
+            // A for variable is visible in the body, not in either range bound.
+            // Defer introducing it until the header's opening brace.
+            let mut loop_header: Option<(String, usize, bool)> = None;
+            let mut previous_ident = false;
+            let mut previous_operand = false;
+            let mut previous_kind: Option<TokenKind> = None;
+            loop {
+                let statement_start = scan.clone();
+                let token = scan.next_token().ok()?;
+                if matches!(&token.kind, TokenKind::Intrinsic(n) if matches!(n.as_str(), "has_fn" | "has_const" | "has_type" | "option_or")) {
+                    needs_decl_context = true;
+                }
+                // At unambiguous statement boundaries, recognize expression
+                // statements and assignments independently of semantic checks.
+                if loop_header.is_none() && delimiters.last() == Some(&TokenKind::LBrace)
+                    && matches!(&previous_kind, None | Some(TokenKind::LBrace | TokenKind::RBrace | TokenKind::Semi))
+                    && matches!(token.kind, TokenKind::Ident(_) | TokenKind::Intrinsic(_) | TokenKind::LParen
+                        | TokenKind::Int(_) | TokenKind::FloatBits(_) | TokenKind::Str(_) | TokenKind::True | TokenKind::False
+                        | TokenKind::Minus | TokenKind::Not | TokenKind::Tilde) {
+                    let mut syntax = crate::lazy_syntax::expression_statement_end(statement_start)?;
+                    let boundary = syntax.peek().ok()?;
+                    if !boundary.had_newline && !matches!(boundary.kind, TokenKind::Semi | TokenKind::RBrace) { return None; }
+                }
+                // These tokens cannot finish an expression. Fall back to the
+                // parser at a statement/block boundary rather than silently
+                // accepting an unused body with a missing operand.
+                if matches!(token.kind, TokenKind::Semi | TokenKind::RBrace | TokenKind::RParen | TokenKind::Comma | TokenKind::LBrace)
+                    && previous_kind.as_ref().is_some_and(|kind| matches!(kind,
+                        TokenKind::Plus | TokenKind::Minus | TokenKind::Star | TokenKind::Slash | TokenKind::SafeDiv
+                        | TokenKind::Percent | TokenKind::Amp | TokenKind::Pipe | TokenKind::Caret | TokenKind::Tilde
+                        | TokenKind::Shl | TokenKind::Shr | TokenKind::And | TokenKind::Or | TokenKind::Not
+                        | TokenKind::EqEq | TokenKind::NotEq | TokenKind::Lt | TokenKind::Le | TokenKind::Gt | TokenKind::Ge
+                        | TokenKind::Eq | TokenKind::PlusEq | TokenKind::MinusEq | TokenKind::StarEq
+                        | TokenKind::CaretEq | TokenKind::PipeEq | TokenKind::AmpEq)) {
+                    return None;
+                }
+                if token.kind == TokenKind::LBrace && matches!(previous_kind, Some(TokenKind::If | TokenKind::While)) { return None; }
+                let statement_position = loop_header.is_none() && delimiters.last() == Some(&TokenKind::LBrace)
+                    && (matches!(&previous_kind, None | Some(TokenKind::LBrace | TokenKind::RBrace | TokenKind::Semi))
+                        || (token.had_newline && previous_operand));
+                previous_kind = Some(token.kind.clone());
+                if let Some((_, depth, seen_range)) = loop_header.as_mut() {
+                    match token.kind {
+                        TokenKind::DotDot | TokenKind::DotDotEq if !*seen_range && previous_operand && delimiters.len() == *depth => *seen_range = true,
+                        TokenKind::LBrace if *seen_range && previous_operand && delimiters.len() == *depth => {},
+                        TokenKind::Ident(_) | TokenKind::Amp | TokenKind::Comma => {},
+                        // The regular intrinsic/type-query match below still
+                        // validates and captures the complete invocation.
+                        TokenKind::Intrinsic(_) => {},
+                        ref kind if Self::scalar_expression_token(kind) => {},
+                        _ => return None,
+                    }
+                }
+                if previous_ident && matches!(token.kind, TokenKind::LParen | TokenKind::Not) { return None; }
+                // `&` is also unary borrow. Admit it only after a token that can
+                // end an operand; a borrow must use the ordinary eager path.
+                if token.kind == TokenKind::Amp && !previous_operand { return None; }
+                previous_ident = matches!(token.kind, TokenKind::Ident(_));
+                previous_operand = matches!(token.kind, TokenKind::Ident(_) | TokenKind::Int(_) | TokenKind::FloatBits(_) | TokenKind::Str(_)
+                    | TokenKind::True | TokenKind::False | TokenKind::RParen);
+                match token.kind {
+                    TokenKind::LBrace => {
+                        delimiters.push(TokenKind::LBrace);
+                        let mut scope = HashSet::new();
+                        if let Some((name, _, _)) = loop_header.take() { scope.insert(name); }
+                        scopes.push(scope);
+                    }
+                    TokenKind::RBrace => {
+                        if delimiters.pop()? != TokenKind::LBrace { return None; }
+                        scopes.pop()?;
+                        if scopes.is_empty() { break; }
+                    }
+                    TokenKind::LParen => delimiters.push(TokenKind::LParen),
+                    TokenKind::RParen => {
+                        if delimiters.pop()? != TokenKind::LParen { return None; }
+                    }
+                    TokenKind::Intrinsic(ref name) if statement_position && self.skip_assignment_user_template(name, &mut scan, &scopes, &mut constants, &mut calls, &mut local_types, &mut value_query_names, &mut needs_decl_context) => {
+                        previous_ident = false;
+                        previous_operand = true;
+                        previous_kind = Some(TokenKind::RParen);
+                    }
+                    TokenKind::Intrinsic(ref name) if self.skip_literal_dsl(name, &mut scan, &scopes, &mut constants, &mut calls) => {
+                        previous_ident = false;
+                        previous_operand = true;
+                        previous_kind = Some(TokenKind::RParen);
+                    }
+                    TokenKind::Intrinsic(ref name) if self.skip_scalar_cast_prefix(name, &mut scan, &mut local_types) => {
+                        delimiters.push(TokenKind::LParen);
+                        previous_ident = false;
+                        previous_operand = false;
+                        previous_kind = Some(TokenKind::Comma);
+                    }
+                    TokenKind::Intrinsic(ref name) if self.skip_simple_reflection(name, &mut scan) => {
+                        previous_ident = false;
+                        previous_operand = true;
+                        previous_kind = Some(TokenKind::RParen);
+                    }
+                    TokenKind::Intrinsic(ref name) if self.skip_simple_type_query(name, &mut scan, &scopes, &mut local_types, &mut constants, &mut value_query_names) => {
+                        previous_ident = false;
+                        previous_operand = true;
+                        previous_kind = Some(TokenKind::RParen);
+                    }
+                    TokenKind::Intrinsic(ref name) if self.accepts_deferred_intrinsic(name, scan.clone(), &scopes, &mut constants, &mut calls, &mut local_types, &mut value_query_names, &mut needs_decl_context) => {},
+                    TokenKind::Ident(ref name) if scan.peek().ok()?.kind == TokenKind::LParen => {
+                        if !self.is_deferred_scalar_call(name) { return None; }
+                        calls.insert(name.clone());
+                        previous_ident = false;
+                    }
+                    // The ordinary parser checks for a bare struct literal before
+                    // local-name resolution. A struct introduced later could change
+                    // the meaning of `if flag { ... }`; keep this case eager.
+                    TokenKind::Ident(_) if scan.peek().ok()?.kind == TokenKind::LBrace => return None,
+                    TokenKind::Ident(ref name) if scopes.iter().rev().any(|scope| scope.contains(name)) => {},
+                    TokenKind::Ident(ref name) if self.capture_scalar_constant(name, &mut constants) => {},
+                    TokenKind::For => {
+                        let TokenKind::Ident(name) = scan.next_token().ok()?.kind else { return None; };
+                        if scan.next_token().ok()?.kind != TokenKind::In { return None; }
+                        // The body syntax pass has already checked the range;
+                        // this scan only captures its definition-time bindings.
+                        loop_header = Some((name, delimiters.len(), false));
+                        previous_ident = false;
+                        previous_operand = false;
+                        previous_kind = None;
+                    }
+                    TokenKind::DotDot | TokenKind::DotDotEq if loop_header.is_some() => {},
+                    binding_kind @ (TokenKind::Let | TokenKind::Const) => {
+                        // Newlines are safe inside balanced parentheses. At
+                        // top level require a semicolon, closing brace, or an
+                        // unambiguous newline before the next statement. The name
+                        // becomes visible after the initializer, as in parse_stmt.
+                        if binding_kind == TokenKind::Let && scan.peek().ok()?.kind == TokenKind::Mut {
+                            scan.next_token().ok()?;
+                        }
+                        let TokenKind::Ident(name) = scan.next_token().ok()?.kind else { return None; };
+                        if scan.peek().ok()?.kind == TokenKind::Colon {
+                            scan.next_token().ok()?;
+                            match scan.next_token().ok()?.kind {
+                                TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr => {},
+                                TokenKind::Ident(ref type_name) if self.capture_local_width_type(type_name, &mut local_types) => {},
+                                _ => return None,
+                            }
+                        }
+                        if scan.next_token().ok()?.kind != TokenKind::Eq { return None; }
+                        // Syntax was checked by the independent body pass;
+                        // retain conservative boundary and binding rules here.
+                        let initializer_depth = delimiters.len();
+                        let mut init_count = 0;
+                        let mut init_ident = false;
+                        let mut can_end = false;
+                        loop {
+                            let next = scan.peek().ok()?;
+                            // A bare identifier followed by `{` can be reinterpreted
+                            // as a struct literal if a struct is declared later.
+                            let safe_block_boundary = next.kind != TokenKind::LBrace || !init_ident;
+                            if delimiters.len() == initializer_depth && can_end && (next.kind == TokenKind::RBrace || (next.had_newline && safe_block_boundary && matches!(next.kind,
+                                TokenKind::Let | TokenKind::Const | TokenKind::If | TokenKind::While | TokenKind::For | TokenKind::Return
+                                | TokenKind::Break | TokenKind::Continue | TokenKind::Ident(_) | TokenKind::Intrinsic(_) | TokenKind::LBrace
+                                | TokenKind::Int(_) | TokenKind::FloatBits(_) | TokenKind::Str(_) | TokenKind::True | TokenKind::False))) {
+                                break;
+                            }
+                            let next = scan.next_token().ok()?;
+                            if matches!(&next.kind, TokenKind::Intrinsic(n) if matches!(n.as_str(), "has_fn" | "has_const" | "has_type" | "option_or")) {
+                                needs_decl_context = true;
+                            }
+                            if next.kind == TokenKind::Semi && can_end { break; }
+                            if (next.had_newline && delimiters.len() == initializer_depth)
+                                || (init_ident && matches!(next.kind, TokenKind::LParen | TokenKind::Not)) { return None; }
+                            let left_operand = can_end;
+                            init_ident = matches!(next.kind, TokenKind::Ident(_));
+                            can_end = matches!(next.kind, TokenKind::Ident(_) | TokenKind::Int(_) | TokenKind::FloatBits(_) | TokenKind::Str(_)
+                                | TokenKind::True | TokenKind::False | TokenKind::RParen);
+                            match next.kind {
+                                TokenKind::LParen => delimiters.push(TokenKind::LParen),
+                                TokenKind::RParen => {
+                                    if delimiters.len() <= initializer_depth || delimiters.pop()? != TokenKind::LParen { return None; }
+                                }
+                                TokenKind::Intrinsic(ref n) if self.skip_literal_dsl(n, &mut scan, &scopes, &mut constants, &mut calls) => {
+                                    init_ident = false;
+                                    can_end = true;
+                                }
+                                TokenKind::Intrinsic(ref n) if self.skip_scalar_cast_prefix(n, &mut scan, &mut local_types) => {
+                                    delimiters.push(TokenKind::LParen);
+                                    init_ident = false;
+                                    can_end = false;
+                                }
+                                TokenKind::Intrinsic(ref n) if self.skip_simple_reflection(n, &mut scan) => {
+                                    init_ident = false;
+                                    can_end = true;
+                                }
+                                TokenKind::Intrinsic(ref n) if self.skip_simple_type_query(n, &mut scan, &scopes, &mut local_types, &mut constants, &mut value_query_names) => {
+                                    init_ident = false;
+                                    can_end = true;
+                                }
+                                TokenKind::Intrinsic(ref n) if self.accepts_deferred_intrinsic(n, scan.clone(), &scopes, &mut constants, &mut calls, &mut local_types, &mut value_query_names, &mut needs_decl_context) => {},
+                                TokenKind::Ident(ref n) if scan.peek().ok()?.kind == TokenKind::LParen => {
+                                    if !self.is_deferred_scalar_call(n) { return None; }
+                                    calls.insert(n.clone());
+                                    init_ident = false;
+                                    can_end = false;
+                                }
+                                TokenKind::Ident(ref n) if scopes.iter().rev().any(|scope| scope.contains(n)) => {},
+                                TokenKind::Ident(ref n) if self.capture_scalar_constant(n, &mut constants) => {},
+                                TokenKind::Amp if left_operand => {},
+                                TokenKind::Comma => {},
+                                ref kind if Self::scalar_expression_token(kind) => {},
+                                _ => return None,
+                            }
+                            init_count += 1;
+                        }
+                        if init_count == 0 || delimiters.len() != initializer_depth { return None; }
+                        scopes.last_mut()?.insert(name);
+                        previous_ident = false;
+                        previous_operand = false;
+                        previous_kind = None;
+                    }
+                    TokenKind::If | TokenKind::While => {}
+                    TokenKind::Return => {
+                        let next = scan.peek().ok()?;
+                        if !next.had_newline && !matches!(next.kind, TokenKind::Semi | TokenKind::RBrace | TokenKind::Eof) {
+                            let mut syntax = crate::lazy_syntax::expression_end(scan.clone())?;
+                            let boundary = syntax.peek().ok()?;
+                            if !boundary.had_newline && !matches!(boundary.kind, TokenKind::Semi | TokenKind::RBrace) { return None; }
+                        }
+                    }
+                    TokenKind::Else | TokenKind::Break | TokenKind::Continue | TokenKind::Semi | TokenKind::Eq | TokenKind::Comma
+                    | TokenKind::PlusEq | TokenKind::MinusEq | TokenKind::StarEq
+                    | TokenKind::CaretEq | TokenKind::PipeEq | TokenKind::AmpEq | TokenKind::Amp => {},
+                    ref kind if Self::scalar_expression_token(kind) => {},
+                    _ => return None,
+                }
+            }
+            Some(DeferredScalarRefs { calls, constants, local_types, value_query_names, needs_decl_context })
+        })();
+        if result.is_some() { self.lexer.restore_cursor(scan.save_cursor()); }
+        result
+    }
+
+    // An explicit query for a compiler-generated helper observes generation by
+    // earlier bodies on the eager path. Recognize possible generators without
+    // expanding macros or evaluating the body; uncertainty is conservative.
+    fn source_may_generate_dsl_helpers(&self, source: &str, active: &mut HashSet<String>, budget: &mut usize) -> bool {
+        let mut lexer = Lexer::new(source);
+        loop {
+            let Some(remaining) = budget.checked_sub(1) else { return true; };
+            *budget = remaining;
+            let Ok(token) = lexer.next_token() else { return true; };
+            match token.kind {
+                TokenKind::Eof => return false,
+                TokenKind::Intrinsic(ref n) if matches!(n.as_str(), "regex_match" | "regex_find" | "perfect_hash") => return true,
+                TokenKind::Intrinsic(ref n) => {
+                    if let Some(UserAtFnDef::Template { body_src, .. }) = self.user_at_fns.get(n) {
+                        if !active.insert(n.clone()) { return true; }
+                        let found = self.source_may_generate_dsl_helpers(body_src, active, budget);
+                        active.remove(n);
+                        if found { return true; }
+                    }
+                }
+                _ => {},
+            }
+        }
+    }
+
+    fn materialize_prior_dsl_helpers(&mut self, query: &str) -> Result<(), Diagnostic> {
+        if !query.starts_with("__rx_") && !query.starts_with("__golda_mega_ph_") { return Ok(()); }
+        let mut candidates: Vec<_> = self.deferred_scalar_functions.iter()
+            .filter(|(name, def)| def.may_generate_helpers && self.deferred_decl_context.as_ref()
+                .is_none_or(|ctx| ctx.functions.contains(*name)))
+            .map(|(name, def)| (def.declaration_order, name.clone())).collect();
+        candidates.sort_unstable();
+        for (_, name) in candidates { self.materialize_scalar_function(&name)?; }
+        Ok(())
+    }
+
+    fn materialize_scalar_function(&mut self, name: &str) -> Result<(), Diagnostic> {
+        self.referenced_functions.insert(name.to_owned());
+        let Some(deferred) = self.deferred_scalar_functions.remove(name) else { return Ok(()); };
+        let generated_before = deferred.may_generate_helpers.then(|| self.fn_sigs.keys().cloned().collect::<HashSet<_>>());
+        let declaration_order = deferred.declaration_order;
+        // The signature was checked at declaration; reparse it to reconstruct
+        // the original parameter scope while retaining declaration checks.
+        if let Some(decl) = self.function_declarations.get_mut(name) { decl.defined = false; }
+        // A later expression or statement macro may have acquired the same
+        // name. The deferred body bound these calls to functions, so hide macros only while
+        // analyzing this body, then restore the caller's environment even on error.
+        let hidden_macros: Vec<_> = deferred.called_functions.iter()
+            .filter_map(|n| self.macros.remove(n).map(|m| (n.clone(), m))).collect();
+        let previous_types: Vec<_> = deferred.type_bindings.into_iter().map(|(n, ty)| {
+            let previous = self.type_param_env.insert(n.clone(), ty);
+            (n, previous)
+        }).collect();
+        let previous_constants = self.deferred_constants.replace(deferred.constants);
+        let previous_value_queries = self.deferred_value_query_names.replace(deferred.value_query_names);
+        let previous_decl_context = std::mem::replace(&mut self.deferred_decl_context, deferred.decl_context);
+        let fn_start = self.deferred_decl_context.as_ref().map(|_| self.fn_sigs.keys().cloned().collect());
+        let previous_fn_start = std::mem::replace(&mut self.materialization_fn_start, fn_start);
+        let result = self.with_saved_fn_state("", |this| {
+            this.lexer = deferred.lexer;
+            this.parse_fn_def_after_name(deferred.is_pure, false, false, deferred.fn_span, name.to_owned(), deferred.name_span)
+        });
+        self.deferred_constants = previous_constants;
+        self.deferred_value_query_names = previous_value_queries;
+        self.deferred_decl_context = previous_decl_context;
+        self.materialization_fn_start = previous_fn_start;
+        for (name, previous) in previous_types {
+            if let Some(ty) = previous { self.type_param_env.insert(name, ty); }
+            else { self.type_param_env.remove(&name); }
+        }
+        self.macros.extend(hidden_macros);
+        if result.is_ok() {
+            if let Some(before) = generated_before {
+                let generated: Vec<_> = self.fn_sigs.keys().filter(|n| !before.contains(*n)).cloned().collect();
+                for other in self.deferred_scalar_functions.values_mut() {
+                    if other.declaration_order > declaration_order {
+                        if let Some(ctx) = other.decl_context.as_mut() { ctx.functions.extend(generated.iter().cloned()); }
+                    }
+                }
+            }
+        }
+        result
     }
 
     fn parse_fn_def(&mut self, is_pure_kw: bool, is_irq_safe_kw: bool, is_async_kw: bool) -> Result<(), Diagnostic> {
@@ -4455,10 +5556,18 @@ impl SinglePassCompiler {
             );
             return Ok(());
         }
-        self.parse_fn_def_after_name(is_pure_kw, is_irq_safe_kw, is_async_kw, fn_tok.span, name, name_span)
+        let tail = self.lexer.clone();
+        self.parse_fn_def_with_defer(is_pure_kw, is_irq_safe_kw, is_async_kw, fn_tok.span, name, name_span, Some(tail))
     }
 
     fn parse_fn_def_after_name(
+        &mut self, is_pure_kw: bool, is_irq_safe_kw: bool, is_async_kw: bool,
+        fn_span: Span, name: String, name_span: Span,
+    ) -> Result<(), Diagnostic> {
+        self.parse_fn_def_with_defer(is_pure_kw, is_irq_safe_kw, is_async_kw, fn_span, name, name_span, None)
+    }
+
+    fn parse_fn_def_with_defer(
         &mut self,
         is_pure_kw: bool,
         is_irq_safe_kw: bool,
@@ -4466,6 +5575,7 @@ impl SinglePassCompiler {
         fn_span: Span,
         name: String,
         name_span: Span,
+        deferred_tail: Option<Lexer>,
     ) -> Result<(), Diagnostic> {
         self.expect(&TokenKind::LParen, "`(`")?;
 
@@ -4785,6 +5895,44 @@ impl SinglePassCompiler {
         if self.lexer.peek()?.kind == TokenKind::Semi {
             self.lexer.next_token()?;
             return Ok(());
+        }
+
+        if let Some(tail) = deferred_tail {
+            let signature = &self.fn_sigs[&name];
+            let can_defer = name != "main" && !self.test_mode && !self.referenced_functions.contains(&name)
+                && !is_irq_safe_kw && !is_async_kw && !has_struct_abi
+                && self.type_param_env.is_empty() && self.const_param_env.is_empty()
+                && signature.requires.is_empty() && ensures_clauses.is_empty()
+                && !signature.comptime_params.iter().any(|&ct| ct)
+                && (Self::is_deferred_simple_type(&ret_ty) || ret_ty == Type::Void)
+                && sir_params.len() == self.locals.len() && sir_params.len() == self.scopes.len()
+                && sir_params.iter().all(|(_, ty, _)| Self::is_deferred_simple_type(ty));
+            if can_defer {
+                if let Some(mut type_bindings) = Self::scalar_signature_types(tail.clone(), &sir_params) {
+                    let body_start = self.lexer.peek()?.span.start;
+                    if let Some(refs) = self.skip_scalar_body(&sir_params) {
+                        let body_end = self.lexer.peek()?.span.start;
+                        let may_generate_helpers = self.source_may_generate_dsl_helpers(
+                            self.lexer.source_slice(body_start, body_end), &mut HashSet::new(), &mut 4096);
+                        type_bindings.extend(refs.local_types);
+                        let decl_context = refs.needs_decl_context.then(|| DeferredDeclContext {
+                            functions: self.fn_sigs.keys().cloned().collect(),
+                            constants: self.consts.clone(),
+                            types: self.structs.iter().map(|s| s.name.clone())
+                                .chain(self.enums.iter().map(|e| e.name.clone())).collect(),
+                        });
+                        let declaration_order = self.next_deferred_order;
+                        self.next_deferred_order = self.next_deferred_order.saturating_add(1);
+                        self.deferred_scalar_functions.insert(name, DeferredScalarFunction {
+                            lexer: tail, fn_span, name_span, is_pure: is_pure_kw,
+                            called_functions: refs.calls, constants: refs.constants, type_bindings,
+                            value_query_names: refs.value_query_names, decl_context,
+                            may_generate_helpers, declaration_order,
+                        });
+                        return Ok(());
+                    }
+                }
+            }
         }
 
         self.current_ret_ty = ret_ty.clone();
@@ -10638,7 +11786,12 @@ impl SinglePassCompiler {
                         "expected string literal",
                     ));
                 };
-                let has = self.fn_sigs.contains_key(&fn_q)
+                self.materialize_prior_dsl_helpers(&fn_q)?;
+                let has = self.deferred_decl_context.as_ref().map_or_else(
+                    || self.fn_sigs.contains_key(&fn_q),
+                    |ctx| ctx.functions.contains(&fn_q)
+                        || (self.materialization_fn_start.as_ref().is_some_and(|start| !start.contains(&fn_q))
+                            && self.fn_sigs.contains_key(&fn_q)))
                     || StdFn::resolve(None, &fn_q).is_some();
                 ExprOut::simple(SirExpr::Bool(has), Type::Bool, Some(ComptimeVal::Bool(has)))
             }
@@ -10652,7 +11805,8 @@ impl SinglePassCompiler {
                         "expected string literal",
                     ));
                 };
-                let has = self.consts.contains_key(&cq);
+                let has = self.deferred_decl_context.as_ref().map_or_else(
+                    || self.consts.contains_key(&cq), |ctx| ctx.constants.contains_key(&cq));
                 ExprOut::simple(SirExpr::Bool(has), Type::Bool, Some(ComptimeVal::Bool(has)))
             }
             "has_type" => {
@@ -10665,8 +11819,9 @@ impl SinglePassCompiler {
                         "expected string literal",
                     ));
                 };
-                let has = self.structs.iter().any(|s| s.name == tq)
-                    || self.enums.iter().any(|en| en.name == tq)
+                let has = self.deferred_decl_context.as_ref().map_or_else(
+                    || self.structs.iter().any(|s| s.name == tq) || self.enums.iter().any(|en| en.name == tq),
+                    |ctx| ctx.types.contains(&tq))
                     || crate::std_catalog::find_module_defining_type(&tq).is_some()
                     || matches!(Type::parse_zig_width_type(&tq), Ok(Some(_)))
                     || matches!(
@@ -10687,10 +11842,9 @@ impl SinglePassCompiler {
                 };
                 self.expect(&TokenKind::Comma, "`,`")?;
                 let def = self.parse_expr()?;
-                if let Some(cv) = self
-                    .consts
-                    .get(&opt_key)
-                    .or_else(|| self.consts.get(&format!("OPT_{opt_key}")))
+                let constants = self.deferred_decl_context.as_ref().map_or(&self.consts, |ctx| &ctx.constants);
+                if let Some(cv) = constants.get(&opt_key)
+                    .or_else(|| constants.get(&format!("OPT_{opt_key}")))
                     .cloned()
                 {
                     let sir = self.comptime_val_to_sir(&cv);
@@ -11592,7 +12746,15 @@ impl SinglePassCompiler {
                 let mut lo = i128::MAX;
                 let mut hi = i128::MIN;
                 for i in 0..n {
-                    let v = self.eval_named_fn_comptime(&fn_name, &[ComptimeVal::Int(i)], fn_span)?;
+                    let args = [ComptimeVal::Int(i)];
+                    let v = match self.eval_named_fn_comptime(&fn_name, &args, fn_span) {
+                        Ok(value) => value,
+                        Err(_) if self.deferred_scalar_functions.contains_key(&fn_name) => {
+                            self.materialize_scalar_function(&fn_name)?;
+                            self.eval_named_fn_comptime(&fn_name, &args, fn_span)?
+                        }
+                        Err(error) => return Err(error),
+                    };
                     let ComptimeVal::Int(iv) = v else {
                         return Err(Diagnostic::error(
                             "E0402",
@@ -11634,6 +12796,9 @@ impl SinglePassCompiler {
                         ));
                     }
                 };
+                // This intrinsic inspects SIR directly, bypassing normal call
+                // resolution; materialize the target and its transitive calls.
+                self.materialize_scalar_function(&fn_name)?;
                 let bytes = hw_safety::compute_max_stack_bytes(
                     &self.funcs,
                     &fn_name,
@@ -12199,6 +13364,7 @@ impl SinglePassCompiler {
                 self.lexer.restore_cursor(cur);
                 Ok(is_slice_ty)
             }
+            TokenKind::Ident(ref name) if self.deferred_value_query_names.as_ref().is_some_and(|names| names.contains(name)) => Ok(false),
             TokenKind::Ident(ref name) if name == "std" => {
                 let cur = self.lexer.save_cursor();
                 let _ = self.lexer.next_token(); // `std`
@@ -12386,7 +13552,7 @@ impl SinglePassCompiler {
 
         // 1c. Explicit generic turbofish `Name::[T1, T2](...)` / `Name::[T1]::Variant(...)` / `Name::[T1]::{ ... }`!
         if self.lexer.peek()?.kind == TokenKind::ColonColon {
-            let saved_lex = self.lexer.clone();
+            let saved_cursor = self.lexer.save_cursor();
             self.lexer.next_token()?; // consume `::`
             if self.lexer.peek()?.kind == TokenKind::LBracket {
                 if let Some(gf) = self.generic_fns.get(&name).cloned() {
@@ -12452,7 +13618,7 @@ impl SinglePassCompiler {
                     }
                 }
             }
-            self.lexer = saved_lex;
+            self.lexer.restore_cursor(saved_cursor);
         }
 
         // 1d. Type parameter / `Self` / Zig bit-width associated call (`T::default()`, `Self::origin()`, `u8::default()`)!
@@ -12489,7 +13655,7 @@ impl SinglePassCompiler {
                 return self.parse_generic_type_assoc_call(&name, &mname, span.merge(mspan));
             }
             if self.generic_enums.contains_key(&name) {
-                let saved_lex = self.lexer.clone();
+                let saved_cursor = self.lexer.save_cursor();
                 self.lexer.next_token()?;
                 let (vname, vspan) = self.expect_ident("variant or associated function")?;
                 if (name == "Option" && matches!(vname.as_str(), "None" | "Some"))
@@ -12534,7 +13700,7 @@ impl SinglePassCompiler {
                         }
                     }
                 }
-                self.lexer = saved_lex;
+                self.lexer.restore_cursor(saved_cursor);
             }
         }
 
@@ -12831,6 +13997,14 @@ impl SinglePassCompiler {
                 let _ = &mut out;
             }
             return Ok(out);
+        }
+
+        // Deferred ordinary bodies bind eligible globals at definition time,
+        // before any generic const environment of the eventual caller exists.
+        if let Some(cv) = self.deferred_constants.as_ref().and_then(|values| values.get(&name)).cloned() {
+            let sir = self.comptime_val_to_sir(&cv);
+            let ty = cv.to_type();
+            return Ok(ExprOut::simple(sir, ty, Some(cv)));
         }
 
         // 5b. Generic `const N: int` parameter in scope!
@@ -13230,6 +14404,8 @@ impl SinglePassCompiler {
         span: Span,
         end_span: Span,
     ) -> Result<ExprOut, Diagnostic> {
+        self.materialize_scalar_function(&sig.name)?;
+        let sig = self.fn_sigs.get(&sig.name).cloned().unwrap_or(sig);
         if !sig.is_pure {
             self.check_effect_allowed(&sig.name, span)?;
         }

@@ -41,7 +41,7 @@ impl GenericParam {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum GenericArg {
     TypeArg(Type),
     ConstArg { ty: Type, val: ComptimeVal },

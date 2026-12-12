@@ -122,7 +122,7 @@ pub struct Token {
 
 #[derive(Clone)]
 pub struct Lexer {
-    src: Vec<u8>,
+    src: std::sync::Arc<[u8]>,
     pos: usize,
     peeked: Option<Token>,
 }
@@ -130,7 +130,7 @@ pub struct Lexer {
 impl Lexer {
     pub fn new(src: &str) -> Self {
         Self {
-            src: src.as_bytes().to_vec(),
+            src: std::sync::Arc::from(src.as_bytes()),
             pos: 0,
             peeked: None,
         }
@@ -478,11 +478,14 @@ impl Lexer {
                         self.pos += 1;
                     }
                 }
-                let raw: String = std::str::from_utf8(&self.src[start..self.pos])
-                    .unwrap_or("0.0")
-                    .chars()
-                    .filter(|&c| c != '_')
-                    .collect();
+                let literal = std::str::from_utf8(&self.src[start..self.pos]).unwrap_or("0.0");
+                // Most literals need no normalization. Borrow directly from the source;
+                // allocate only when separators actually have to be removed.
+                let raw = if literal.as_bytes().contains(&b'_') {
+                    std::borrow::Cow::Owned(literal.replace('_', ""))
+                } else {
+                    std::borrow::Cow::Borrowed(literal)
+                };
                 let fval = eisel_lemire_or_std_parse_f64(&raw).ok_or_else(|| {
                     Diagnostic::error(
                         "E0005",
@@ -521,13 +524,26 @@ impl Lexer {
             });
         }
 
-        // String literal
+        // String literal. Lexer input is UTF-8, and the ASCII quote and
+        // backslash bytes cannot occur inside a multibyte character.
         if b == b'"' {
             self.pos += 1;
-            let mut s = String::new();
-            while self.pos < self.src.len() {
-                let c = self.src[self.pos];
-                if c == b'"' {
+            let mut chunk_start = self.pos;
+            let mut decoded: Option<String> = None;
+            loop {
+                while self.pos < self.src.len() && !matches!(self.src[self.pos], b'"' | b'\\') {
+                    self.pos += 1;
+                }
+                let chunk = std::str::from_utf8(&self.src[chunk_start..self.pos])
+                    .expect("string chunk boundaries are valid UTF-8");
+                if self.pos == self.src.len() { break; }
+                if self.src[self.pos] == b'"' {
+                    let s = if let Some(mut s) = decoded {
+                        s.push_str(chunk);
+                        s
+                    } else {
+                        chunk.to_owned()
+                    };
                     self.pos += 1;
                     return Ok(Token {
                         kind: TokenKind::Str(s),
@@ -535,44 +551,30 @@ impl Lexer {
                         had_newline,
                     });
                 }
-                if c == b'\\' {
-                    self.pos += 1;
-                    if self.pos >= self.src.len() {
-                        break;
-                    }
-                    let esc = self.src[self.pos];
-                    self.pos += 1;
-                    match esc {
-                        b'n' => s.push('\n'),
-                        b'r' => s.push('\r'),
-                        b't' => s.push('\t'),
-                        b'0' => s.push('\0'),
-                        b'\\' => s.push('\\'),
-                        b'"' => s.push('"'),
-                        _ => {
-                            return Err(Diagnostic::error(
-                                "E0006",
-                                format!("unknown escape sequence `\\{}`", esc as char),
-                                Span::new((self.pos - 2) as u32, self.pos as u32),
-                                "invalid string escape",
-                            )
-                            .with_fix("supported escapes are `\\n`, `\\r`, `\\t`, `\\0`, `\\\\`, `\\\"`"));
-                        }
-                    }
-                } else {
-                    // Advance UTF-8 char properly
-                    let rest = std::str::from_utf8(&self.src[self.pos..]).map_err(|_| {
-                        Diagnostic::error(
+                let s = decoded.get_or_insert_with(String::new);
+                s.push_str(chunk);
+                self.pos += 1;
+                if self.pos >= self.src.len() { break; }
+                let esc = self.src[self.pos];
+                self.pos += 1;
+                match esc {
+                    b'n' => s.push('\n'),
+                    b'r' => s.push('\r'),
+                    b't' => s.push('\t'),
+                    b'0' => s.push('\0'),
+                    b'\\' => s.push('\\'),
+                    b'"' => s.push('"'),
+                    _ => {
+                        return Err(Diagnostic::error(
                             "E0006",
-                            "invalid UTF-8 inside string literal",
-                            Span::new(self.pos as u32, (self.pos + 1) as u32),
-                            "invalid UTF-8 byte",
+                            format!("unknown escape sequence `\\{}`", esc as char),
+                            Span::new((self.pos - 2) as u32, self.pos as u32),
+                            "invalid string escape",
                         )
-                    })?;
-                    let ch = rest.chars().next().unwrap();
-                    s.push(ch);
-                    self.pos += ch.len_utf8();
+                        .with_fix("supported escapes are `\\n`, `\\r`, `\\t`, `\\0`, `\\\\`, `\\\"`"));
+                    }
                 }
+                chunk_start = self.pos;
             }
             return Err(Diagnostic::error(
                 "E0006",
