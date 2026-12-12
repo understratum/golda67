@@ -6732,6 +6732,7 @@ fn test_std_fs_expanded_module() {
             println(std.fs.mode_is_readable(0))
             println(std.fs.mode_is_writable(0))
             println(std.fs.mode_is_executable(0))
+            println("MARK1")
             // ---- setup: clean + create dir/files ----
             let dir = "/tmp/golda_fs_it_test"
             std.fs.remove("/tmp/golda_fs_it_test/a.txt", std.fs.REMOVE_FILE)
@@ -6745,15 +6746,18 @@ fn test_std_fs_expanded_module() {
             std.fs.write_text("/tmp/golda_fs_it_test/a.txt", "hello\nworld\n")
             std.fs.write_text("/tmp/golda_fs_it_test/b.txt", "alpha\nbeta\n")
             std.fs.write_text("/tmp/golda_fs_it_test/c.txt", "x")
+            println("MARK2_setup")
             // ---- path info ----
             println(std.fs.exists("/tmp/golda_fs_it_test/a.txt"))
             println(std.fs.exists("/tmp/golda_fs_it_test/nope.txt"))
             println(std.fs.size("/tmp/golda_fs_it_test/a.txt"))
             println(std.fs.size("/tmp/golda_fs_it_test/c.txt"))
+            println("MARK3_pathinfo")
             // ---- read_text ----
             let mut rbuf: [u8; 64] = [u8(0); 64]
             let txt = std.fs.read_text("/tmp/golda_fs_it_test/a.txt", &mut rbuf)
             println(txt)
+            println("MARK4_readtext")
             // ---- stat decoders (cross-platform; platform-varying fields via >= 0) ----
             let mut sbuf: [u8; 144] = [u8(0); 144]
             std.fs.lstat("/tmp/golda_fs_it_test/a.txt", &mut sbuf)
@@ -6782,6 +6786,7 @@ fn test_std_fs_expanded_module() {
             println(std.fs.stat_is_dir(&sbuf))
             println(std.fs.stat_is_file(&sbuf))
             println(std.fs.stat_type(&sbuf))
+            println("MARK5_stat_dir")
             // ---- file-type convenience ----
             println(std.fs.is_file("/tmp/golda_fs_it_test/a.txt", &mut sbuf))
             println(std.fs.is_dir("/tmp/golda_fs_it_test/a.txt", &mut sbuf))
@@ -6791,6 +6796,7 @@ fn test_std_fs_expanded_module() {
             println(std.fs.is_dir(dir, &mut sbuf))
             println(std.fs.is_symlink(dir, &mut sbuf))
             println(std.fs.file_type(dir, &mut sbuf))
+            println("MARK6_filetype")
             // ---- combined lstat wrappers ----
             println(std.fs.lstat_size("/tmp/golda_fs_it_test/a.txt", &mut sbuf))
             println(std.fs.lstat_type("/tmp/golda_fs_it_test/a.txt", &mut sbuf))
@@ -6806,6 +6812,7 @@ fn test_std_fs_expanded_module() {
             println(std.fs.fstat_is_dir(fd_a, &mut sbuf))
             println(std.fs.fstat_is_symlink(fd_a, &mut sbuf))
             std.fs.close(fd_a)
+            println("MARK7_fstat")
             // ---- seek helpers ----
             let fd_s = std.fs.open("/tmp/golda_fs_it_test/a.txt", std.fs.O_RDONLY)
             let mut sbuf2: [u8; 32] = [u8(0); 32]
@@ -6820,11 +6827,13 @@ fn test_std_fs_expanded_module() {
             println(std.fs.seek_start(fd_s, 0))
             println(std.fs.read_all(fd_s, &mut sbuf2))
             std.fs.close(fd_s)
+            println("MARK8_seek")
             // ---- text helpers ----
             println(std.fs.read_line("/tmp/golda_fs_it_test/a.txt", &mut rbuf))
             println(std.fs.count_lines("/tmp/golda_fs_it_test/a.txt", &mut rbuf))
             println(std.fs.read_line("/tmp/golda_fs_it_test/b.txt", &mut rbuf))
             println(std.fs.count_lines("/tmp/golda_fs_it_test/b.txt", &mut rbuf))
+            println("MARK9_text")
             // ---- copy_file ----
             println(std.fs.copy_file("/tmp/golda_fs_it_test/a.txt", "/tmp/golda_fs_it_test/d.txt", &mut rbuf))
             println(std.fs.exists("/tmp/golda_fs_it_test/d.txt"))
@@ -6854,9 +6863,11 @@ fn test_std_fs_expanded_module() {
             println(std.fs.size("/tmp/golda_fs_it_test/d.txt"))
             let txt_t = std.fs.read_text("/tmp/golda_fs_it_test/d.txt", &mut rbuf)
             println(txt_t)
+            println("MARK10_truncate")
             // ---- directory helpers ----
             let mut dbuf0: [u8; 256] = [u8(0); 256]
             println(std.fs.dir_count(dir, &mut dbuf0))
+            println("MARK11_dircount")
             // ---- DirIter cursor (count of non-dot entries) ----
             let dfd = std.fs.open_dir(dir)
             let mut dbuf: [u8; 256] = [u8(0); 256]
@@ -6867,6 +6878,7 @@ fn test_std_fs_expanded_module() {
                 if n <= 0 { dmore = 0 } else { dcount = dcount + n }
             }
             println(dcount)
+            println("MARK12_diriter")
             std.fs.close(dfd)
             // ---- FileIter cursor: byte ----
             let fd_c = std.fs.open("/tmp/golda_fs_it_test/c.txt", std.fs.O_RDONLY)
@@ -6909,6 +6921,11 @@ fn test_std_fs_expanded_module() {
         .replace('\\', "/");
     let src = src.replace("/tmp/golda_fs_it_test", &temp_base);
     let (code, stdout) = compile_and_run_linux(&src, "std_fs_expanded");
+    if code != 0 {
+        eprintln!("=== CAPTURED STDOUT (code={}) ===", code);
+        eprint!("{}", stdout);
+        eprintln!("=== END CAPTURED STDOUT ===");
+    }
     assert_eq!(code, 0, "fs module program exited non-zero");
     let expected = "0\n1\n0\n1\n2\n0\n1\n0\n1\n2\n4\n6\n8\n10\n12\n61440\n32768\n16384\n40960\n4096\n8192\n24576\n49152\ntrue\nfalse\ntrue\ntrue\ntrue\nfalse\nfalse\nfalse\ntrue\nfalse\n12\n1\nhello\nworld\n\n12\ntrue\nfalse\n8\nfalse\nfalse\nfalse\nfalse\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\nfalse\n4\ntrue\nfalse\nfalse\n8\nfalse\ntrue\nfalse\n4\n12\n8\ntrue\nfalse\nfalse\ntrue\n12\n8\ntrue\nfalse\nfalse\n0\n12\n12\n6\n6\n5\n11\n12\n0\n12\nhello\n2\nalpha\n2\n12\ntrue\n12\nhello\nworld\n\n4\n5\nx!!!!\n2\n4\n8\n48879\n3735928559\n81985529216486895\n0\n5\nhello\n5\n5\n120\n33\n33\n8\n4\n0\n5\n5\n-1\n";
     assert_eq!(stdout, expected, "std.fs expanded module output diverged");
