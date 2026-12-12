@@ -8,6 +8,10 @@ pub struct Diagnostic {
     pub label: String,
     pub why: Option<String>,
     pub fix: Option<String>,
+    // An error from a deferred body in the original source must not be
+    // attributed to the generated expansion that happened to request it.
+    #[doc(hidden)]
+    pub original_source_span: bool,
 }
 
 impl Diagnostic {
@@ -24,7 +28,16 @@ impl Diagnostic {
             label: label.into(),
             why: None,
             fix: None,
+            original_source_span: false,
         }
+    }
+
+    pub(crate) fn remap_expansion(mut self, span: Span, code: Option<&'static str>) -> Self {
+        if !self.original_source_span {
+            self.span = span;
+            if let Some(code) = code { self.code = code; }
+        }
+        self
     }
 
     pub fn with_why(mut self, why: impl Into<String>) -> Self {

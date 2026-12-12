@@ -136,6 +136,10 @@ impl Lexer {
         }
     }
 
+    pub(crate) fn shares_source_with(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.src, &other.src)
+    }
+
     pub fn source_slice(&self, start: u32, end: u32) -> &str {
         let s = (start as usize).min(self.src.len());
         let e = (end as usize).min(self.src.len()).max(s);

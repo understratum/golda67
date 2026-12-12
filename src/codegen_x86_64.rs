@@ -62,6 +62,8 @@ enum HwReg {
 }
 
 struct LoopLabels {
+    // Dynamic range ends occupy two stack words until the loop exits.
+    pushed_end: bool,
     break_patches: Vec<usize>,
     continue_target: Option<usize>,
     continue_patches: Vec<usize>,
@@ -1248,7 +1250,16 @@ impl CodegenX86_64 {
         }
     }
 
+    // Return and tail-call paths leave all enclosing loops without taking their
+    // normal exit edge. Discard saved dynamic bounds before restoring the frame;
+    // this is required even when frame_bytes == 0 or there is no frame pointer.
+    fn emit_unwind_loop_bounds(&mut self) {
+        let count = self.loop_stack.iter().filter(|l| l.pushed_end).count();
+        for _ in 0..count { self.emit(&[0x48, 0x83, 0xC4, 0x10]); }
+    }
+
     fn emit_epilogue(&mut self) {
+        self.emit_unwind_loop_bounds();
         if self.shrink_wrapped_prologue {
             self.code.push(0xC3); // single-byte `ret` (zero frame / zero callee-saves!)
             return;
@@ -2407,6 +2418,7 @@ impl CodegenX86_64 {
                 }
                 let head_pos = self.code.len();
                 self.loop_stack.push(LoopLabels {
+                    pushed_end: false,
                     break_patches: Vec::new(),
                     continue_target: Some(head_pos),
                     continue_patches: Vec::new(),
@@ -2704,6 +2716,7 @@ impl CodegenX86_64 {
 
                     let body_top = self.code.len();
                     self.loop_stack.push(LoopLabels {
+                        pushed_end,
                         break_patches: Vec::new(),
                         continue_target: None,
                         continue_patches: Vec::new(),
@@ -2793,6 +2806,7 @@ impl CodegenX86_64 {
                         for word in 0..shape.words(){self.code.push(0x58);self.emit_store_rax_rbp(self.slot_rbp_off[*pslot]-word as i32*8);}
                     }else{self.code.push(0x58);self.store_rax_slot(*pslot);}
                 }
+                self.emit_unwind_loop_bounds();
                 let jmp_tail = self.emit_jmp_placeholder();
                 self.patch_rel32(jmp_tail, self.tail_entry_pos);
             }
