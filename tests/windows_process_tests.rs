@@ -78,7 +78,7 @@ fn windows_process_pe_layout_and_imports(){
   let b=fs::read(&image.path).unwrap();assert_eq!(&b[..2],b"MZ");
   let pe=u32_at(&b,0x3c);assert_eq!(&b[pe..pe+4],b"PE\0\0");
   assert_eq!(u16_at(&b,pe+4),0x8664);assert_eq!(u16_at(&b,pe+24),0x20b);
-  let names=imports(&b);assert_eq!(names.len(),28);
+  let names=imports(&b);assert_eq!(names.len(),KERNEL32_IMPORT_COUNT);
   for name in ["CreateProcessW","WaitForSingleObject","GetExitCodeProcess","CloseHandle","VirtualAlloc","VirtualFree","MultiByteToWideChar","GetStdHandle","GetLastError","ExitProcess"]{assert!(names.iter().any(|(n,_)|n==name),"{name} missing in {:?}",image);}
  }
  assert_eq!(images().len(),160);
@@ -98,7 +98,7 @@ fn windows_process_preserves_output_types_init_effect_and_target_guards(){
 }
 #[test]
 fn windows_process_images_keep_pe_import_count(){
- for image in images(){let b=fs::read(&image.path).unwrap();let names=imports(&b);assert_eq!(names.len(),28);assert!(names.iter().any(|(n,_)|n=="CreateProcessW"));}
+ for image in images(){let b=fs::read(&image.path).unwrap();let names=imports(&b);assert_eq!(names.len(),KERNEL32_IMPORT_COUNT);assert!(names.iter().any(|(n,_)|n=="CreateProcessW"));}
  assert_eq!(images().len(),160);
 }
 #[cfg(all(target_os="windows",target_arch="x86_64"))]

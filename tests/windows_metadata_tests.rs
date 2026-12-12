@@ -78,7 +78,7 @@ assert(host_close(fd)==0)"#),false),
 }
 #[test]
 fn windows_metadata_pe_layout_and_target_capabilities(){
- for image in images(){let b=fs::read(&image.path).unwrap();let names=imports(&b);assert_eq!(names.len(),28);for name in ["GetFileType","GetFileInformationByHandle","SetFilePointerEx","SetFileInformationByHandle"]{assert!(names.iter().any(|(n,_)|n==name));}}
+ for image in images(){let b=fs::read(&image.path).unwrap();let names=imports(&b);assert_eq!(names.len(),KERNEL32_IMPORT_COUNT);for name in ["GetFileType","GetFileInformationByHandle","SetFilePointerEx","SetFileInformationByHandle"]{assert!(names.iter().any(|(n,_)|n==name));}}
  assert_eq!(images().len(),112);assert_eq!(images().iter().filter(|i|i.native).count(),24);
 }
 #[test]

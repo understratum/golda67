@@ -102,7 +102,7 @@ assert(host_write(2,&data,1,4)==4)"#),true,0),
 }
 #[test]
 fn windows_file_images_use_checked_pe_import_and_bss_relocations(){
-    for image in images(){let b=fs::read(&image.path).unwrap();let names=imports(&b);assert_eq!(names.len(),28);assert!(names.iter().any(|(n,_)|n=="CreateFileW"));
+    for image in images(){let b=fs::read(&image.path).unwrap();let names=imports(&b);assert_eq!(names.len(),KERNEL32_IMPORT_COUNT);assert!(names.iter().any(|(n,_)|n=="CreateFileW"));
         let (text_rva,text_at,text_size)=section(&b,b".text");let (bss,_,_)=section(&b,b".data");
         let mut table_refs=0;
         for at in text_at..text_at+text_size-7 {

@@ -1,5 +1,8 @@
 #![allow(dead_code)]
 //! Temporary independent PE parser / instruction-level fault instrumentation.
+// The fixed KERNEL32 table includes WaitForMultipleObjects and the three Find* APIs.
+pub const KERNEL32_IMPORT_COUNT: usize = 32;
+
 pub fn u16_at(b: &[u8], p: usize) -> usize { u16::from_le_bytes(b[p..p+2].try_into().unwrap()) as usize }
 pub fn u32_at(b: &[u8], p: usize) -> usize { u32::from_le_bytes(b[p..p+4].try_into().unwrap()) as usize }
 pub fn u64_at(b: &[u8], p: usize) -> u64 { u64::from_le_bytes(b[p..p+8].try_into().unwrap()) }
@@ -30,17 +33,20 @@ pub fn imports(b: &[u8]) -> Vec<(String, usize)> {
     let iat_rva = u32_at(b,desc+16);
     let iat = rva(b,iat_rva);
     assert_eq!(iat_rva,u32_at(b,opt+208));
-    assert_eq!(u32_at(b,opt+212),232);
+    let terminator = KERNEL32_IMPORT_COUNT * 8;
+    let table_size = terminator + 8;
+    assert_eq!(u32_at(b,opt+212),table_size);
+    assert!(iat+table_size<=desc && desc+40<=ilt && ilt+table_size<=rva(b,u32_at(b,desc+12)));
     let mut out = Vec::new();
-    for i in 0..28 {
+    for i in 0..KERNEL32_IMPORT_COUNT {
         let name_rva=u64_at(b,ilt+i*8) as usize;
         assert_eq!(u64_at(b,iat+i*8) as usize,name_rva);
         let name=rva(b,name_rva);
         assert_eq!(u16_at(b,name),0);
         out.push((String::from_utf8(cstr(b,name+2).to_vec()).unwrap(),iat_rva+i*8));
     }
-    assert_eq!(u64_at(b,ilt+224),0); assert_eq!(u64_at(b,iat+224),0);
-    assert!(iat+232<=desc && desc+40<=ilt && ilt+232<=rva(b,u32_at(b,desc+12)));
+    assert_eq!(u64_at(b,ilt+terminator),0);
+    assert_eq!(u64_at(b,iat+terminator),0);
     out
 }
 // Instrument only emitted call sites in TEST images. No DLL/production helper

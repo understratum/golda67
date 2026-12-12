@@ -191,7 +191,7 @@
 
 # Dedicated fd namespace 256..383. Table at BSS 0xb00..0xf00 stores allocation
 # pointers, NOT HANDLEs. Disjoint from file fds and context snapshots.
-# Allocation 262144: +0 HANDLE, +8 state (1=query,2=pending,0=EOF,-errno=latched),
+# Allocation 262144: +0 HANDLE, +8 state (1=open,2=pending,3=advance,0=EOF,-errno=latched),
 # +16 reserved; +24 search HANDLE, +64 wide path scratch, +65536
 # WIN32_FIND_DATAW scratch (1024 used; cFileName @44), +131072 converted
 # UTF-8 name scratch. No stack frame exceeds a guard page.
@@ -367,31 +367,39 @@ __rt_host_read_dir:
     mov QWORD PTR [rbx+8], 2
     jmp .Lread_check
 .Lread_check:
-    # skip "." and ".." (cFileName @ r12+48; first two WCHARs read as DWORD)
-    mov eax, [r12+48]
+    # WIN32_FIND_DATAW.cFileName is WCHAR[260] at byte 44. Skip only
+    # the complete names "." and "..", not a prefix such as "..log".
+    lea rdi, [r12+44]
+    mov eax, [rdi]
     cmp eax, 0x0000002e
     je .Lread_advance
     cmp eax, 0x002e002e
+    jne .Lread_emit
+    cmp WORD PTR [rdi+4], 0
     je .Lread_advance
-    jmp .Lread_emit
 .Lread_emit:
-    # cFileName is UTF-16LE, null-terminated, at r12+48
     xor ecx, ecx
 .Lread_name_scan:
-    cmp WORD PTR [r12+48+rcx*2], 0
+    cmp WORD PTR [rdi+rcx*2], 0
     je .Lread_name_end
     inc ecx
     cmp ecx, 260
-    ja .Lread_malformed
+    jae .Lread_malformed
     jmp .Lread_name_scan
 .Lread_name_end:
+    test ecx, ecx
+    jz .Lread_malformed
     mov r15, rcx
     mov r9, r15
     mov ecx, 65001
     mov edx, 0x80
-    lea r8, [r12+48]
+    mov r8, rdi
+    # CP_UTF8 requires both default-character arguments to be NULL even
+    # when querying the required size.
     mov QWORD PTR [rsp+32], 0
     mov QWORD PTR [rsp+40], 0
+    mov QWORD PTR [rsp+48], 0
+    mov QWORD PTR [rsp+56], 0
     WIN WideCharToMultiByte
     test eax, eax
     jz .Lread_api_error
@@ -403,7 +411,7 @@ __rt_host_read_dir:
     ja .Lread_short
     mov ecx, 65001
     mov edx, 0x80
-    lea r8, [r12+48]
+    mov r8, rdi
     mov r9, r15
     lea rax, [rbx+131072]
     mov [rsp+32], rax
@@ -451,15 +459,16 @@ __rt_host_read_dir:
     jmp .Lread_latch
 .Lread_malformed: mov rax, -5
 .Lread_latch:
+    # Latch the negative errno before FindClose overwrites eax with BOOL.
+    mov [rbx+8], rax
     mov rcx, [rbx+24]
     test rcx, rcx
-    jz .Lread_latch_store
+    jz .Lread_return
     WIN FindClose
     test eax, eax
     jz .Lread_fatal
     mov QWORD PTR [rbx+24], 0
-.Lread_latch_store:
-    mov [rbx+8], rax
+    mov rax, [rbx+8]
     jmp .Lread_return
 .Lread_eof:
     mov rcx, [rbx+24]
