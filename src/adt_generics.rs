@@ -488,4 +488,6 @@ pub struct DeferEntry {
     pub is_errdefer: bool,
     pub body_src: String,
     pub span: Span,
+    // Offset of body_src within the source being parsed; used for diagnostics.
+    pub body_start: u32,
 }

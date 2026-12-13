@@ -249,7 +249,13 @@ impl SinglePassCompiler {
                     }
                     self.expect(&TokenKind::RBracket, "`]`")?;
                 }
-                let yes = self.type_satisfies_trait_with_args(&t, &tr, &ta, span);
+                let prior = self.deferred_decl_context.as_ref().map(|c| c.impl_blocks.clone());
+                let yes = if let Some(blocks) = prior {
+                    let current = std::mem::replace(&mut self.impl_blocks, blocks);
+                    let result = self.type_satisfies_trait_with_args(&t, &tr, &ta, span);
+                    self.impl_blocks = current;
+                    result
+                } else { self.type_satisfies_trait_with_args(&t, &tr, &ta, span) };
                 self.mega_value(ComptimeVal::Bool(yes))
             }
             "code_size_of" | "is_leaf_fn" | "is_zero_alloc" | "is_pure_fn" | "is_branchless" | "fn_arity" | "call_depth" => {

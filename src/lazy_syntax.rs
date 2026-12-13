@@ -27,11 +27,47 @@ fn expression(lexer: &mut Lexer, min_precedence: u8, depth: usize) -> Option<()>
     let token = lexer.next_token().ok()?;
     match token.kind {
         TokenKind::Minus | TokenKind::Not | TokenKind::Tilde => expression(lexer, 10, depth + 1)?,
+        // Dereference of a potential reference. Reject an immediate literal:
+        // the ordinary parser diagnoses `1 + * 2` at parse time, and this
+        // syntax-only recognizer must not hide it in an unused function.
+        TokenKind::Star => {
+            if !matches!(lexer.peek().ok()?.kind, TokenKind::Ident(_) | TokenKind::Amp | TokenKind::LParen | TokenKind::Star) { return None; }
+            expression(lexer, 10, depth + 1)?;
+        }
+        TokenKind::Amp => {
+            if lexer.peek().ok()?.kind == TokenKind::Mut { lexer.next_token().ok()?; }
+            if !matches!(lexer.next_token().ok()?.kind, TokenKind::Ident(_)) { return None; }
+        }
         TokenKind::LParen => {
             expression(lexer, 1, depth + 1)?;
             if lexer.next_token().ok()?.kind != TokenKind::RParen { return None; }
         }
+        TokenKind::New => {
+            if !matches!(lexer.next_token().ok()?.kind, TokenKind::Ident(_))
+                || lexer.next_token().ok()?.kind != TokenKind::LBrace { return None; }
+            while lexer.peek().ok()?.kind != TokenKind::RBrace {
+                if !matches!(lexer.next_token().ok()?.kind, TokenKind::Ident(_))
+                    || lexer.next_token().ok()?.kind != TokenKind::Colon { return None; }
+                expression(lexer, 1, depth + 1)?;
+                if lexer.peek().ok()?.kind == TokenKind::Comma { lexer.next_token().ok()?; }
+            }
+            lexer.next_token().ok()?;
+        }
         TokenKind::Ident(_) | TokenKind::Intrinsic(_) => {
+            // A qualified std call is parsed as a single primary, not as a
+            // field followed by a method call. Semantic eligibility is still
+            // decided by the frontend; other method calls remain eager.
+            if matches!(&token.kind, TokenKind::Ident(n) if n == "std")
+                && matches!(lexer.peek().ok()?.kind, TokenKind::Dot | TokenKind::ColonColon) {
+                lexer.next_token().ok()?;
+                if !matches!(lexer.next_token().ok()?.kind, TokenKind::Ident(_) | TokenKind::TyStr | TokenKind::TyInt | TokenKind::TyBool | TokenKind::Test) { return None; }
+                if !matches!(lexer.next_token().ok()?.kind, TokenKind::Dot | TokenKind::ColonColon)
+                    || !matches!(lexer.next_token().ok()?.kind, TokenKind::Ident(_))
+                    || lexer.peek().ok()?.kind != TokenKind::LParen { return None; }
+            } else if matches!(token.kind, TokenKind::Ident(_)) && lexer.peek().ok()?.kind == TokenKind::ColonColon {
+                lexer.next_token().ok()?;
+                if !matches!(lexer.next_token().ok()?.kind, TokenKind::Ident(_)) { return None; }
+            }
             if lexer.peek().ok()?.kind == TokenKind::LParen {
                 lexer.next_token().ok()?;
                 if lexer.peek().ok()?.kind != TokenKind::RParen {
@@ -47,9 +83,45 @@ fn expression(lexer: &mut Lexer, min_precedence: u8, depth: usize) -> Option<()>
                 return None;
             }
         }
+        // Fixed-size type, repeat value, or array literal. Semantic
+        // eligibility is checked separately by the frontend.
+        TokenKind::LBracket => {
+            expression(lexer, 1, depth + 1)?;
+            if lexer.peek().ok()?.kind == TokenKind::Semi {
+                lexer.next_token().ok()?;
+                expression(lexer, 1, depth + 1)?;
+            } else {
+                while lexer.peek().ok()?.kind == TokenKind::Comma {
+                    lexer.next_token().ok()?;
+                    if lexer.peek().ok()?.kind == TokenKind::RBracket { break; }
+                    expression(lexer, 1, depth + 1)?;
+                }
+            }
+            if lexer.next_token().ok()?.kind != TokenKind::RBracket { return None; }
+        }
         TokenKind::Int(_) | TokenKind::FloatBits(_) | TokenKind::Str(_) | TokenKind::True | TokenKind::False
         | TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr | TokenKind::TyVoid => {},
         _ => return None,
+    }
+    // Postfix indexing and field access bind more tightly than binary operators.
+    // A newline terminates an index exactly as in the ordinary parser.
+    loop {
+        let next = lexer.peek().ok()?.clone();
+        match next.kind {
+            TokenKind::LBracket if !next.had_newline => {
+                lexer.next_token().ok()?;
+                expression(lexer, 1, depth + 1)?;
+                if lexer.next_token().ok()?.kind != TokenKind::RBracket { return None; }
+            }
+            TokenKind::Dot => {
+                lexer.next_token().ok()?;
+                let field = lexer.next_token().ok()?.kind;
+                if !matches!(field, TokenKind::Ident(_) | TokenKind::Await) { return None; }
+                // Method calls use a separate semantic path and stay eager.
+                if matches!(field, TokenKind::Ident(_)) && lexer.peek().ok()?.kind == TokenKind::LParen { return None; }
+            }
+            _ => break,
+        }
     }
     let mut saw_comparison = false;
     while let Some(op_precedence) = precedence(&lexer.peek().ok()?.kind) {
@@ -101,11 +173,51 @@ fn conditional(lexer: &mut Lexer, depth: usize) -> Option<()> {
     Some(())
 }
 
+// Recognize a bounded local type annotation without resolving named types.
+// The frontend separately checks whether each type is safe to defer.
+fn local_type(lexer: &mut Lexer, depth: usize) -> Option<()> {
+    if depth >= MAX_DEPTH { return None; }
+    match lexer.next_token().ok()?.kind {
+        TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr | TokenKind::TyOwnedBuf | TokenKind::Ident(_) => Some(()),
+        TokenKind::Amp => {
+            if lexer.peek().ok()?.kind == TokenKind::Mut { lexer.next_token().ok()?; }
+            if lexer.peek().ok()?.kind == TokenKind::LBracket {
+                lexer.next_token().ok()?;
+                local_type(lexer, depth + 1)?;
+                if lexer.next_token().ok()?.kind != TokenKind::RBracket { return None; }
+            } else { local_type(lexer, depth + 1)?; }
+            Some(())
+        }
+        TokenKind::LBracket => {
+            local_type(lexer, depth + 1)?;
+            if lexer.next_token().ok()?.kind != TokenKind::Semi
+                || !matches!(lexer.next_token().ok()?.kind, TokenKind::Int(_))
+                || lexer.next_token().ok()?.kind != TokenKind::RBracket { return None; }
+            Some(())
+        }
+        _ => None,
+    }
+}
+
 fn statement(lexer: &mut Lexer, depth: usize) -> Option<()> {
     if depth >= MAX_DEPTH { return None; }
     match lexer.peek().ok()?.kind {
         TokenKind::Semi => { lexer.next_token().ok()?; }
         TokenKind::LBrace => block(lexer, depth + 1)?,
+        TokenKind::Defer => {
+            lexer.next_token().ok()?;
+            if lexer.peek().ok()?.kind == TokenKind::LBrace {
+                block(lexer, depth + 1)?;
+            } else {
+                // The regular parser captures an unbraced defer through the
+                // next semicolon or newline, not through an enclosing `}`.
+                let mut end = expression_statement_end(lexer.clone())?;
+                let next = end.peek().ok()?;
+                if next.kind != TokenKind::Semi && !next.had_newline { return None; }
+                lexer.restore_cursor(end.save_cursor());
+                optional_semi(lexer)?;
+            }
+        }
         TokenKind::If => conditional(lexer, depth + 1)?,
         TokenKind::While => {
             lexer.next_token().ok()?;
@@ -127,8 +239,7 @@ fn statement(lexer: &mut Lexer, depth: usize) -> Option<()> {
             if !matches!(lexer.next_token().ok()?.kind, TokenKind::Ident(_)) { return None; }
             if lexer.peek().ok()?.kind == TokenKind::Colon {
                 lexer.next_token().ok()?;
-                if !matches!(lexer.next_token().ok()?.kind, TokenKind::TyInt | TokenKind::TyFloat
-                    | TokenKind::TyBool | TokenKind::TyStr | TokenKind::Ident(_)) { return None; }
+                local_type(lexer, 0)?;
             }
             if lexer.next_token().ok()?.kind != TokenKind::Eq { return None; }
             expression(lexer, 1, 0)?;

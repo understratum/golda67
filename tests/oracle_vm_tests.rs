@@ -4,7 +4,7 @@ use golda::oracle_vm::{Limits, PreparedProgram, Scratch};
 use golda::reference_eval::{self, Comparison, EvalError, Value};
 
 fn program() -> CompiledProgram {
-    golda::compile_to_sir_with_tier("pure fn f(a: int,b: int) -> int { return a }\nfn main() -> int { return 0 }",OptTier::O0).unwrap()
+    golda::compile_to_sir_with_tier("pure fn f(a: int,b: int) -> int { return a }\nfn main() -> int { return f(0, 0) }",OptTier::O0).unwrap()
 }
 fn function(p: &mut CompiledProgram) -> &mut SirFunc { p.funcs.iter_mut().find(|f|f.name=="f").unwrap() }
 fn bin(op: BinOp, a: SirExpr, b: SirExpr) -> SirExpr {
