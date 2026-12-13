@@ -164,6 +164,7 @@ enum UserAtFnDef {
 }
 
 struct DeferredDeclContext {
+    impl_blocks: Vec<crate::traits::ImplBlockRecord>,
     functions: HashSet<String>,
     constants: HashMap<String, ComptimeVal>,
     types: HashSet<String>,
@@ -174,8 +175,10 @@ struct DeferredScalarFunction {
     fn_span: Span,
     name_span: Span,
     is_pure: bool,
+    is_async: bool,
     // At declaration these names resolved to ordinary functions, not macros.
     called_functions: HashSet<String>,
+    std_calls: HashSet<String>,
     constants: HashMap<String, ComptimeVal>,
     type_bindings: HashMap<String, Type>,
     value_query_names: HashSet<String>,
@@ -190,6 +193,13 @@ struct StatementTemplateScan {
     statements: usize,
     synthetic_names: HashSet<String>,
     next_synthetic: usize,
+}
+
+struct TypedWrapperScan {
+    stack: Vec<String>,
+    token_budget: usize,
+    byte_budget: usize,
+    statements: usize,
 }
 
 struct DeferredScalarRefs {
@@ -230,6 +240,7 @@ pub struct SinglePassCompiler {
     next_deferred_order: u64,
     current_materialization_order: Option<u64>,
     deferred_constants: Option<HashMap<String, ComptimeVal>>,
+    deferred_std_calls: Option<HashSet<String>>,
     deferred_value_query_names: Option<HashSet<String>>,
     deferred_decl_context: Option<DeferredDeclContext>,
     // Functions present before the current materialization are not necessarily
@@ -363,6 +374,7 @@ impl SinglePassCompiler {
             next_deferred_order: 0,
             current_materialization_order: None,
             deferred_constants: None,
+            deferred_std_calls: None,
             deferred_value_query_names: None,
             deferred_decl_context: None,
             materialization_fn_start: None,
@@ -4535,25 +4547,45 @@ impl SinglePassCompiler {
         *ty == Type::int() || *ty == Type::float() || matches!(ty, Type::Bool | Type::F32 | Type::Str | Type::BitInt { .. })
     }
 
-    // Capture named scalar type bindings: a later struct or caller's generic
-    // type parameter named `u8` or `f32` must not change the signature.
-    fn scalar_signature_types(mut lexer: Lexer, params: &[(String, Type, usize)]) -> Option<HashMap<String, Type>> {
+    // Limit aggregate signatures to already defined, plain scalar-field
+    // structs. Resources, slices, ADTs, and generic instances remain eager.
+    fn is_deferred_signature_type(&self, ty: &Type) -> bool {
+        if Self::is_deferred_simple_type(ty) || matches!(ty, Type::Void | Type::OwnedBuf) { return true; }
+        if let Type::Array(elem, len) = ty { return *len > 0 && Self::is_deferred_simple_type(elem); }
+        if let Type::Slice { elem, .. } | Type::Ref(elem) = ty { return Self::is_deferred_simple_type(elem) && !matches!(elem.as_ref(), Type::Str); }
+        if let Type::Enum(name) = ty {
+            return !self.adts.contains_key(name) && !self.generic_inst_origins.contains_key(name)
+                && self.enums.iter().any(|e| &e.name == name);
+        }
+        let Type::Struct(name) = ty else { return false; };
+        !self.adts.contains_key(name) && !self.generic_inst_origins.contains_key(name)
+            && self.structs.iter().find(|s| &s.name == name)
+                .is_some_and(|s| s.fields.iter().all(|(_, t)| Self::is_deferred_simple_type(t)))
+    }
+
+    // Capture named signature type bindings so caller generic parameters and
+    // later declarations cannot change the signature on materialization.
+    fn scalar_signature_types(&self, mut lexer: Lexer, params: &[(String, Type, usize)]) -> Option<HashMap<String, Type>> {
         let mut types = HashMap::new();
         let mut expects_type = false;
+        let mut in_contract = false;
         loop {
-            let token = lexer.next_token().ok()?;
-            match token.kind {
-                TokenKind::LBrace if !expects_type => return Some(types),
-                TokenKind::Colon | TokenKind::Arrow if !expects_type => expects_type = true,
-                TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr | TokenKind::TyVoid if expects_type => expects_type = false,
-                TokenKind::Ident(ref name) if expects_type => {
-                    let ty = Type::parse_zig_width_type(name).ok()??;
-                    if !Self::is_deferred_simple_type(&ty) { return None; }
-                    types.insert(name.clone(), ty);
-                    expects_type = false;
-                }
-                TokenKind::Ident(ref name) if !expects_type && params.iter().any(|(p, _, _)| p == name) => {},
-                TokenKind::LParen | TokenKind::RParen | TokenKind::Comma if !expects_type => {},
+            if expects_type {
+                if !self.skip_deferred_type(&mut lexer, &mut types, 0) { return None; }
+                expects_type = false;
+                continue;
+            }
+            match lexer.next_token().ok()?.kind {
+                TokenKind::LBrace => return Some(types),
+                TokenKind::Requires | TokenKind::Ensures => in_contract = true,
+                TokenKind::Ident(ref name) if (params.iter().any(|(p, _, _)| p == name)
+                    || (in_contract && name == "result"))
+                    && (!in_contract || lexer.peek().ok()?.kind != TokenKind::LParen) => {},
+                TokenKind::Colon | TokenKind::Arrow if !in_contract => expects_type = true,
+                TokenKind::LParen | TokenKind::RParen | TokenKind::Comma if !in_contract => {},
+                // Contracts have already been parsed and checked at declaration.
+                // Limit replay to expressions without external binding or effects.
+                ref kind if in_contract && Self::scalar_expression_token(kind) => {},
                 _ => return None,
             }
         }
@@ -4568,9 +4600,9 @@ impl SinglePassCompiler {
             | TokenKind::NotEq | TokenKind::Lt | TokenKind::Le | TokenKind::Gt | TokenKind::Ge)
     }
 
-    // These built-ins parse scalar expression arguments and have no declaration-
-    // time side effects. Their names are reserved against user @fn definitions;
-    // all other intrinsics continue through the ordinary eager path.
+    // Supported scalar-expression argument counts. Some intrinsics create
+    // observable helpers on first use; is_deferred_scalar_intrinsic separately
+    // checks that such a helper has already been materialized.
     fn deferred_scalar_intrinsic_parameters(name: &str) -> Option<(usize, usize)> {
         match name {
             "target_os" | "target_arch" | "target_abi" | "target_endian" | "target_exe_format"
@@ -4583,7 +4615,8 @@ impl SinglePassCompiler {
             | "comptime_hash" | "comptime_crc32" | "comptime_sha256_u64" | "comptime_hex"
             | "comptime_upper" | "comptime_lower" | "comptime_trim" | "comptime_eval" | "compile_error"
             | "has_fn" | "has_const" | "has_type" | "embed_str" | "embed_bytes" | "char_code" | "magic_div_mul"
-            | "magic_div_shift" | "magic_div_add" => Some((1, 1)),
+            | "magic_div_shift" | "magic_div_add" | "ascii_class" | "utf8_seq_len" | "bitset_next"
+            | "is_power_of_two" | "zigzag_encode" | "zigzag_decode" | "uleb128_len" => Some((1, 1)),
             "comptime_wyhash" | "comptime_assert" => Some((1, 2)),
             // The lexer lookahead has a 1024-token budget; longer calls use
             // the normal eager parser instead of imposing a language limit.
@@ -4594,13 +4627,31 @@ impl SinglePassCompiler {
             | "wrap_add" | "wrap_sub" | "wrap_mul" | "overflow_add" | "overflow_sub"
             | "overflow_mul" | "div_trunc" | "div_floor" | "div_exact" | "mod_floor" | "option_or"
             | "comptime_split_count" | "comptime_starts_with" | "comptime_ends_with" | "comptime_find"
-            | "regex_match" | "regex_find" | "mul_hi64" | "umul_hi64" => Some((2, 2)),
-            "clamp" | "select" | "fma" | "semver_pack" | "comptime_split_at" => Some((3, 3)),
+            | "regex_match" | "regex_find" | "mul_hi64" | "umul_hi64" | "bitset_set" | "bitset_clear" | "bitset_has"
+            | "align_up" | "align_down" | "splat" | "x86_rel32" | "pack_u16_le" | "pack_u64_le" | "hash_combine" => Some((2, 2)),
+            "clamp" | "select" | "fma" | "semver_pack" | "comptime_split_at" | "x86_modrm" | "x86_sib" => Some((3, 3)),
+            "x86_rex" | "arm64_add_imm" | "pack_u32_le" => Some((4, 4)),
+            "rv64_itype" => Some((5, 5)),
             _ => None,
         }
     }
 
+    fn is_generated_scalar_helper_intrinsic(name: &str) -> bool {
+        matches!(name, "ascii_class" | "utf8_seq_len" | "bitset_set" | "bitset_clear" | "bitset_has" | "bitset_next"
+            | "align_up" | "align_down" | "is_power_of_two" | "zigzag_encode" | "zigzag_decode" | "uleb128_len"
+            | "x86_rex" | "x86_modrm" | "x86_sib" | "x86_rel32" | "arm64_add_imm" | "rv64_itype"
+            | "pack_u16_le" | "pack_u32_le" | "pack_u64_le" | "hash_combine")
+    }
+
     fn is_deferred_scalar_intrinsic(&self, name: &str) -> bool {
+        // These v10 intrinsics synthesize a globally visible helper on first
+        // use. A previously materialized helper has already fixed its
+        // declaration context and visibility, so later calls may be delayed.
+        // Keep first use eager, including user-defined collisions/prototypes.
+        if Self::is_generated_scalar_helper_intrinsic(name) {
+            let helper = format!("__golda_mega_{name}");
+            if !self.funcs.iter().any(|f| f.name == helper) || !self.is_deferred_scalar_call(&helper) { return false; }
+        }
         let internal_names: &[&str] = match name {
             "regex_match" | "regex_find" => &["str_len", "str_byte_at"],
             "perfect_hash" => &["str_len", "str_byte_at", "str_eq"],
@@ -4669,6 +4720,10 @@ impl SinglePassCompiler {
                     if matches!(n.as_str(), "has_fn" | "has_const" | "has_type" | "option_or") { needs_decl_context = true; }
                     if !self.is_deferred_scalar_intrinsic(n) || !Self::scalar_intrinsic_arity(n, lexer.clone(), bounds) { return None; }
                 }
+                TokenKind::Intrinsic(ref n) if Self::is_generated_scalar_helper_intrinsic(n) => {
+                    let bounds = Self::deferred_scalar_intrinsic_parameters(n)?;
+                    if !self.is_deferred_scalar_intrinsic(n) || !Self::scalar_intrinsic_arity(n, lexer.clone(), bounds) { return None; }
+                }
                 TokenKind::Intrinsic(ref n) if matches!(n.as_str(), "interval_lo" | "interval_hi") => {
                     if self.user_at_fns.contains_key(n) || !Self::scalar_intrinsic_arity(n, lexer.clone(), (1, 1)) { return None; }
                 }
@@ -4677,7 +4732,8 @@ impl SinglePassCompiler {
                     let bounds = Self::deferred_scalar_intrinsic_parameters(n)?;
                     if !self.is_deferred_scalar_intrinsic(n) || !Self::scalar_intrinsic_arity(n, lexer.clone(), bounds) { return None; }
                 }
-                TokenKind::Intrinsic(ref n) if self.skip_template_reflection(n, &mut lexer, params) => {},
+                TokenKind::Intrinsic(ref n) if self.skip_deferred_special_intrinsic(n, &mut lexer, params, &mut calls, &mut types, &mut needs_decl_context) => {},
+                TokenKind::Intrinsic(ref n) if self.skip_template_reflection(n, &mut lexer, params, &mut types) => {},
                 TokenKind::Intrinsic(ref n) if self.skip_template_type_query(n, &mut lexer, params, scopes, &mut types, &mut constants, &mut value_queries) => {},
                 TokenKind::Intrinsic(ref n) if self.skip_scalar_expression_type_query(n, &mut lexer, params, scopes, &mut constants, &mut calls, &mut types, &mut value_queries, &mut needs_decl_context) => {},
                 TokenKind::Intrinsic(ref n) if self.skip_template_cast_prefix(n, &mut lexer, params, &mut types) => {},
@@ -4690,8 +4746,9 @@ impl SinglePassCompiler {
                     value_queries.extend(nested_value_queries);
                     needs_decl_context |= nested_needs_context;
                 }
+                TokenKind::Ident(ref n) if !params.contains(n) && self.skip_deferred_qualified_std(n, &mut lexer) => {},
                 TokenKind::Ident(ref n) if matches!(lexer.peek(), Ok(t) if t.kind == TokenKind::LParen) => {
-                    if params.contains(n) || !self.is_deferred_scalar_call(n) { return None; }
+                    if params.contains(n) || (!self.is_deferred_scalar_call(n) && !self.is_deferred_std_call(n, lexer.clone())) { return None; }
                     calls.insert(n.clone());
                 }
                 TokenKind::Ident(ref n) if params.contains(n) || scopes.iter().rev().any(|scope| scope.contains(n)) => {},
@@ -4759,6 +4816,82 @@ impl SinglePassCompiler {
         }
     }
 
+    // A baked generator must not acquire new call targets or CTFE dependencies
+    // between declaration and materialization. Keep this first subset to one
+    // pure return of arithmetic over parameters and literals.
+    fn stable_bake_expr(expr: &SirExpr, budget: &mut usize) -> bool {
+        let Some(left) = budget.checked_sub(1) else { return false; };
+        *budget = left;
+        match expr {
+            SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::Var(_) => true,
+            SirExpr::Unary { expr, .. } => Self::stable_bake_expr(expr, budget),
+            SirExpr::Binary { lhs, rhs, .. } => Self::stable_bake_expr(lhs, budget) && Self::stable_bake_expr(rhs, budget),
+            _ => false,
+        }
+    }
+
+    // Special value intrinsics whose arguments contain names or aggregate
+    // values instead of only ordinary scalar expressions. The restrictions
+    // preserve definition-time resolution; unsupported shapes stay eager.
+    fn skip_deferred_special_intrinsic(&self, name: &str, scan: &mut Lexer, params: &[String], calls: &mut HashSet<String>, types: &mut HashMap<String, Type>, needs_decl_context: &mut bool) -> bool {
+        if self.user_at_fns.contains_key(name) || !matches!(name, "variant_tag" | "field_get" | "bake_table" | "implements") { return false; }
+        let mut look = scan.clone();
+        if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::LParen) { return false; }
+        let mut captured_call = None;
+        let mut captured_type = None;
+        match name {
+            "variant_tag" => {
+                let Ok(t) = look.next_token() else { return false; };
+                let TokenKind::Ident(en) = t.kind else { return false; };
+                if params.contains(&en) || self.type_param_env.contains_key(&en) || !self.enums.iter().any(|e| e.name == en) { return false; }
+                if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::ColonColon) { return false; }
+                let Ok(t) = look.next_token() else { return false; };
+                let TokenKind::Ident(v) = t.kind else { return false; };
+                if !self.enums.iter().any(|e| e.name == en && e.variants.iter().any(|(n, _)| n == &v)) { return false; }
+                captured_type = Some((en.clone(), Type::Enum(en)));
+            }
+            "field_get" => {
+                let Ok(t) = look.next_token() else { return false; };
+                let TokenKind::Ident(f) = t.kind else { return false; };
+                if params.contains(&f) { return false; }
+                let Some(sig) = self.fn_sigs.get(&f) else { return false; };
+                if StdFn::resolve(None, &f).is_some() || self.macros.contains_key(&f)
+                    || !self.function_declarations.get(&f).is_some_and(|d| d.defined)
+                    || !sig.params.is_empty() || !matches!(sig.ret_ty, Type::Struct(_))
+                    || sig.is_irq_safe || sig.is_futamura_specialized || !sig.requires.is_empty() || !sig.ensures.is_empty()
+                    || !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::LParen)
+                    || !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::RParen)
+                    || !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::Comma)
+                    || !matches!(look.next_token(), Ok(t) if matches!(t.kind, TokenKind::Str(_) | TokenKind::Int(_))) { return false; }
+                captured_call = Some(f);
+            }
+            "bake_table" => {
+                if !matches!(look.next_token(), Ok(t) if matches!(t.kind, TokenKind::Int(_)))
+                    || !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::Comma) { return false; }
+                let Ok(t) = look.next_token() else { return false; };
+                let TokenKind::Ident(f) = t.kind else { return false; };
+                if params.contains(&f) || StdFn::resolve(None, &f).is_some() || !self.funcs.iter().any(|v| v.name == f && v.is_pure
+                    && matches!(v.body.as_slice(), [SirStmt::Return(Some(e))] if Self::stable_bake_expr(e, &mut 256)))
+                    || !self.function_declarations.get(&f).is_some_and(|d| d.defined) { return false; }
+                captured_call = Some(f);
+            }
+            "implements" => {
+                let Ok(t) = look.next_token() else { return false; };
+                if !matches!(t.kind, TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr) { return false; }
+                if !self.impl_blocks.iter().all(|b| b.impl_params.is_empty())
+                    || !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::Comma)
+                    || !matches!(look.next_token(), Ok(t) if matches!(t.kind, TokenKind::Ident(ref n) if !params.contains(n))) { return false; }
+            }
+            _ => unreachable!(),
+        }
+        if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::RParen) { return false; }
+        if let Some(f) = captured_call { calls.insert(f); }
+        if let Some((n, ty)) = captured_type { types.insert(n, ty); }
+        if name == "implements" { *needs_decl_context = true; }
+        scan.restore_cursor(look.save_cursor());
+        true
+    }
+
     // Expression-template parameters are parenthesized at expansion, hence a
     // bare parameter in a type query is always parsed as a value. Other
     // arguments may use locals, scalar constants, builtin keywords, scalar
@@ -4780,6 +4913,15 @@ impl SinglePassCompiler {
         if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::LParen) { return false; }
         for index in 0..arity {
             if index > 0 && !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::Comma) { return false; }
+            if matches!(look.peek(), Ok(t) if matches!(t.kind, TokenKind::Intrinsic(_))) {
+                let mut trial = look.clone();
+                let mut trial_types = captured_types.clone();
+                if self.skip_deferred_type(&mut trial, &mut trial_types, 0) && !params.iter().any(|p| trial_types.contains_key(p)) {
+                    look = trial;
+                    captured_types = trial_types;
+                    continue;
+                }
+            }
             let mut parens = 0;
             while matches!(look.peek(), Ok(t) if t.kind == TokenKind::LParen) {
                 if parens == 64 || look.next_token().is_err() { return false; }
@@ -4883,7 +5025,10 @@ impl SinglePassCompiler {
     fn scalar_type_query_value_intrinsic_arity(&self, name: &str) -> Option<(usize, usize)> {
         if self.user_at_fns.contains_key(name) { return None; }
         match name {
-            "regex_match" | "regex_find" | "perfect_hash" if self.is_deferred_scalar_intrinsic(name) => Self::deferred_scalar_intrinsic_parameters(name),
+            "regex_match" | "regex_find" | "perfect_hash" | "ascii_class" | "utf8_seq_len" | "bitset_set" | "bitset_clear" | "bitset_has" | "bitset_next"
+            | "align_up" | "align_down" | "is_power_of_two" | "zigzag_encode" | "zigzag_decode" | "uleb128_len"
+            | "x86_rex" | "x86_modrm" | "x86_sib" | "x86_rel32" | "arm64_add_imm" | "rv64_itype"
+            | "pack_u16_le" | "pack_u32_le" | "pack_u64_le" | "hash_combine" if self.is_deferred_scalar_intrinsic(name) => Self::deferred_scalar_intrinsic_parameters(name),
             "interval_lo" | "interval_hi" => Some((1, 1)),
             "abs" | "clz" | "ctz" | "pop_count" | "byte_swap" | "bit_reverse" | "likely" | "unlikely"
             | "min" | "max" | "rotl" | "rotr" | "sat_add" | "sat_sub" | "wrap_add" | "wrap_sub" | "wrap_mul"
@@ -4914,7 +5059,7 @@ impl SinglePassCompiler {
             let Ok(t) = lexer.next_token() else { return false; };
             match t.kind {
                 TokenKind::Eof => return true,
-                TokenKind::Intrinsic(ref n) if self.skip_template_reflection(n, &mut lexer, params) => {},
+                TokenKind::Intrinsic(ref n) if self.skip_template_reflection(n, &mut lexer, params, &mut HashMap::new()) => {},
                 TokenKind::Intrinsic(ref n) if self.scalar_type_query_value_intrinsic_arity(n).is_none() => {
                     if self.user_at_fns.contains_key(n) || !matches!(n.as_str(),
                         "type_name" | "size_of" | "bit_size_of" | "align_of" | "min_val" | "max_val" | "array_len"
@@ -4942,7 +5087,7 @@ impl SinglePassCompiler {
                     depth -= 1;
                     if depth == 0 { return true; }
                 }
-                TokenKind::Intrinsic(ref n) if self.skip_template_reflection(n, &mut lexer, &[]) => {},
+                TokenKind::Intrinsic(ref n) if self.skip_template_reflection(n, &mut lexer, &[], &mut HashMap::new()) => {},
                 TokenKind::Intrinsic(ref n) if self.scalar_type_query_value_intrinsic_arity(n).is_none()
                     && !self.is_type_query_leaf_template(n) => return false,
                 _ => {}
@@ -4972,7 +5117,7 @@ impl SinglePassCompiler {
                         let mut calls = HashSet::new();
                         let mut context = false;
                         if !self.skip_template_literal_dsl(n, &mut lexer, params, scopes, &mut constants, &mut calls)
-                            && !self.skip_template_reflection(n, &mut lexer, params)
+                            && !self.skip_template_reflection(n, &mut lexer, params, &mut types)
                             && !self.skip_template_type_query(n, &mut lexer, params, scopes, &mut types, &mut constants, &mut values)
                             && !self.skip_template_cast_prefix(n, &mut lexer, params, &mut types)
                             && !(self.type_query_arguments_are_reentry_safe(lexer.clone())
@@ -4999,7 +5144,7 @@ impl SinglePassCompiler {
             match token.kind {
                 TokenKind::Eof => return true,
                 TokenKind::Intrinsic(ref n) if self.skip_template_literal_dsl(n, &mut lexer, params, scopes, constants, calls) => {},
-                TokenKind::Intrinsic(ref n) if self.skip_template_reflection(n, &mut lexer, params) => {},
+                TokenKind::Intrinsic(ref n) if self.skip_template_reflection(n, &mut lexer, params, types) => {},
                 TokenKind::Intrinsic(ref n) => {
                     if let Some(arity) = self.scalar_type_query_value_intrinsic_arity(n) {
                         if !Self::scalar_intrinsic_arity(n, lexer.clone(), arity) { return false; }
@@ -5049,6 +5194,80 @@ impl SinglePassCompiler {
         true
     }
 
+    // Syntax-only bounded computed types. Never evaluates user code or loads
+    // types: only already-known bindings and literal scalar expressions are
+    // accepted. On any uncertainty the normal eager parser remains in charge.
+    fn skip_deferred_literal_expr(scan: &mut Lexer) -> bool {
+        let mut tokens = scan.clone();
+        let Some(mut end) = crate::lazy_syntax::expression_end(scan.clone()) else { return false; };
+        let Ok(boundary) = end.peek().cloned() else { return false; };
+        if !matches!(boundary.kind, TokenKind::Comma | TokenKind::RParen | TokenKind::RBracket) { return false; }
+        for _ in 0..128 {
+            let Ok(t) = tokens.next_token() else { return false; };
+            if t.span.start >= boundary.span.start { *scan = end; return true; }
+            if !Self::scalar_expression_token(&t.kind) && t.kind != TokenKind::Amp { return false; }
+        }
+        false
+    }
+
+    fn skip_deferred_type(&self, scan: &mut Lexer, types: &mut HashMap<String, Type>, depth: usize) -> bool {
+        if depth >= 16 { return false; }
+        let Ok(tok) = scan.next_token() else { return false; };
+        match tok.kind {
+            TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr | TokenKind::TyVoid | TokenKind::TyOwnedBuf => true,
+            TokenKind::Ident(n) => {
+                if self.capture_local_width_type(&n, types) { return true; }
+                if self.type_param_env.contains_key(&n) || crate::std_catalog::find_module_defining_type(&n).is_some() { return false; }
+                let ty = if self.structs.iter().any(|s| s.name == n) { Type::Struct(n.clone()) }
+                    else if self.enums.iter().any(|e| e.name == n) { Type::Enum(n.clone()) }
+                    else { return false; };
+                types.insert(n, ty);
+                true
+            }
+            TokenKind::Amp => {
+                let mutable = matches!(scan.peek(), Ok(t) if t.kind == TokenKind::Mut);
+                if mutable && scan.next_token().is_err() { return false; }
+                let slice = matches!(scan.peek(), Ok(t) if t.kind == TokenKind::LBracket);
+                if !slice && mutable { return false; }
+                if slice && scan.next_token().is_err() { return false; }
+                let Ok(t) = scan.next_token() else { return false; };
+                let scalar = match t.kind {
+                    TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool => true,
+                    TokenKind::Ident(n) => self.capture_local_width_type(&n, types),
+                    _ => false,
+                };
+                scalar && (!slice || matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::RBracket))
+            }
+            TokenKind::LBracket => {
+                self.skip_deferred_type(scan, types, depth + 1)
+                    && matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::Semi)
+                    && matches!(scan.next_token(), Ok(t) if matches!(t.kind, TokenKind::Int(_)))
+                    && matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::RBracket)
+            }
+            TokenKind::Intrinsic(n) if !self.user_at_fns.contains_key(&n) => {
+                if !matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::LParen) { return false; }
+                let ok = match n.as_str() {
+                    "UnsignedInt" | "SignedInt" | "TypeOf" => Self::skip_deferred_literal_expr(scan),
+                    "IntFitting" => Self::skip_deferred_literal_expr(scan)
+                        && matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::Comma)
+                        && Self::skip_deferred_literal_expr(scan),
+                    "ElemType" => self.skip_deferred_type(scan, types, depth + 1),
+                    "FieldType" => self.skip_deferred_type(scan, types, depth + 1)
+                        && matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::Comma)
+                        && matches!(scan.next_token(), Ok(t) if matches!(t.kind, TokenKind::Str(_))),
+                    "SelectType" => Self::skip_deferred_literal_expr(scan)
+                        && matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::Comma)
+                        && self.skip_deferred_type(scan, types, depth + 1)
+                        && matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::Comma)
+                        && self.skip_deferred_type(scan, types, depth + 1),
+                    _ => false,
+                };
+                ok && matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::RParen)
+            }
+            _ => false,
+        }
+    }
+
     // Recognize simple types and values while preserving whether each bare
     // global was resolved as a value rather than a type at definition time.
     fn skip_simple_type_query(&self, name: &str, scan: &mut Lexer, scopes: &[HashSet<String>], types: &mut HashMap<String, Type>, constants: &mut HashMap<String, ComptimeVal>, value_queries: &mut HashSet<String>) -> bool {
@@ -5068,6 +5287,15 @@ impl SinglePassCompiler {
         if look.next_token().ok().map(|t| t.kind) != Some(TokenKind::LParen) { return false; }
         for index in 0..arity {
             if index > 0 && look.next_token().ok().map(|t| t.kind) != Some(TokenKind::Comma) { return false; }
+            if matches!(look.peek(), Ok(t) if matches!(t.kind, TokenKind::Intrinsic(_))) {
+                let mut trial = look.clone();
+                let mut trial_types = captured_types.clone();
+                if self.skip_deferred_type(&mut trial, &mut trial_types, 0) {
+                    look = trial;
+                    captured_types = trial_types;
+                    continue;
+                }
+            }
             let mut parens = 0;
             while matches!(look.peek(), Ok(t) if t.kind == TokenKind::LParen) {
                 if parens == 64 { return false; }
@@ -5113,14 +5341,7 @@ impl SinglePassCompiler {
         let mut look = scan.clone();
         if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::LParen) { return false; }
         let mut captured = HashMap::new();
-        match look.next_token() {
-            Ok(t) => match t.kind {
-                TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr | TokenKind::TyVoid => {},
-                TokenKind::Ident(ref n) if self.capture_local_width_type(n, &mut captured) => {},
-                _ => return false,
-            },
-            Err(_) => return false,
-        }
+        if !self.skip_deferred_type(&mut look, &mut captured, 0) { return false; }
         if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::Comma) { return false; }
         let Some(mut end) = crate::lazy_syntax::expression_end(look.clone()) else { return false; };
         if !matches!(end.peek(), Ok(t) if t.kind == TokenKind::RParen) { return false; }
@@ -5226,31 +5447,59 @@ impl SinglePassCompiler {
     // Reflection arguments are names, not value expressions. Restrict this
     // path to already-existing definitions and literal selector arguments, so
     // later declarations cannot change resolution.
-    fn skip_simple_reflection(&self, name: &str, scan: &mut Lexer) -> bool {
+    fn skip_simple_reflection(&self, name: &str, scan: &mut Lexer, types: &mut HashMap<String, Type>) -> bool {
+        if self.user_at_fns.contains_key(name) { return false; }
+        let variant_query = matches!(name, "variant_name_at" | "variant_arity");
         let function_query = matches!(name, "max_stack_bytes" | "is_irq_safe" | "code_size_of" | "is_leaf_fn"
-            | "is_zero_alloc" | "is_pure_fn" | "is_branchless" | "fn_arity" | "call_depth" | "bta_state_vars");
+            | "is_zero_alloc" | "is_pure_fn" | "is_branchless" | "fn_arity" | "call_depth" | "bta_state_vars" | "is_futamura_specialized");
         let struct_query = matches!(name, "field_count" | "has_field" | "field_offset" | "field_name" | "field_type_name");
         let enum_query = matches!(name, "enum_count" | "has_variant" | "enum_name");
-        if !function_query && !struct_query && !enum_query { return false; }
+        if !function_query && !struct_query && !enum_query && !variant_query { return false; }
         let mut look = scan.clone();
         if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::LParen) { return false; }
         let target = match look.next_token() {
             Ok(t) => match t.kind {
                 TokenKind::Ident(n) => n,
-                TokenKind::Str(n) if matches!(name, "max_stack_bytes" | "is_irq_safe" | "bta_state_vars") => n,
+                TokenKind::Str(n) if matches!(name, "max_stack_bytes" | "is_irq_safe" | "bta_state_vars" | "is_futamura_specialized") => n,
                 _ => return false,
             },
             Err(_) => return false,
         };
         if function_query && !self.funcs.iter().any(|f| f.name == target)
             && !self.deferred_scalar_functions.contains_key(&target) { return false; }
+        // For a defined function, its specialization status is fixed. Unknown
+        // names remain eager: a later projected function could change the answer.
+        if name == "is_futamura_specialized" && !self.fn_sigs.contains_key(&target) { return false; }
         if struct_query && !self.structs.iter().any(|s| s.name == target) { return false; }
         if enum_query && !self.enums.iter().any(|e| e.name == target) { return false; }
-        if matches!(name, "has_field" | "field_offset" | "field_name" | "field_type_name" | "has_variant" | "enum_name") {
+        // ADT and enum definitions must already exist. Avoid ambiguous type
+        // names: parse_type resolves generic bindings and catalog types first.
+        if variant_query && (!self.enums.iter().any(|e| e.name == target) && !self.adts.contains_key(&target)
+            || self.type_param_env.contains_key(&target) || crate::std_catalog::find_module_defining_type(&target).is_some()) { return false; }
+        if variant_query || matches!(name, "has_field" | "field_offset" | "field_name" | "field_type_name" | "has_variant" | "enum_name") {
             if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::Comma) { return false; }
-            if !matches!(look.next_token(), Ok(t) if matches!(t.kind, TokenKind::Str(_) | TokenKind::Int(_))) { return false; }
+            // Literal-only selector expressions have no environment bindings
+            // or generated declarations. Validate their complete syntax before
+            // deferring; unknown names and nested calls retain the eager path.
+            let mut tokens = look.clone();
+            let Some(mut end) = crate::lazy_syntax::expression_end(look.clone()) else { return false; };
+            let Ok(boundary) = end.peek().cloned() else { return false; };
+            if boundary.kind != TokenKind::RParen { return false; }
+            let mut budget = 128usize;
+            loop {
+                if budget == 0 { return false; }
+                budget -= 1;
+                let Ok(tok) = tokens.next_token() else { return false; };
+                if tok.span.start >= boundary.span.start { break; }
+                if !Self::scalar_expression_token(&tok.kind) && tok.kind != TokenKind::Amp { return false; }
+            }
+            look = end;
         }
         if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::RParen) { return false; }
+        if variant_query {
+            let ty = if self.structs.iter().any(|s| s.name == target) { Type::Struct(target.clone()) } else { Type::Enum(target.clone()) };
+            types.insert(target, ty);
+        }
         scan.restore_cursor(look.save_cursor());
         true
     }
@@ -5258,13 +5507,13 @@ impl SinglePassCompiler {
     // An expression template substitutes parameters textually, including in
     // name positions. Do not resolve a parameter to an unrelated declaration
     // with the same spelling at the template's call site.
-    fn skip_template_reflection(&self, name: &str, scan: &mut Lexer, params: &[String]) -> bool {
+    fn skip_template_reflection(&self, name: &str, scan: &mut Lexer, params: &[String], types: &mut HashMap<String, Type>) -> bool {
         if self.user_at_fns.contains_key(name) { return false; }
         let mut look = scan.clone();
         if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::LParen) { return false; }
         let Ok(target) = look.next_token() else { return false; };
         if matches!(&target.kind, TokenKind::Ident(n) if params.contains(n)) { return false; }
-        self.skip_simple_reflection(name, scan)
+        self.skip_simple_reflection(name, scan, types)
     }
 
     // Conservatively recognize bounded statement templates, including nested
@@ -5421,6 +5670,9 @@ impl SinglePassCompiler {
                         *lexer = end;
                     }
                 }
+                TokenKind::LBrace => {
+                    if !self.capture_statement_template_block(lexer, scopes, renamed, refs, state, depth + 1) { return false; }
+                }
                 TokenKind::If | TokenKind::While => {
                     if !self.capture_statement_template_control(lexer, scopes, renamed, refs, state, depth + 1) { return false; }
                 }
@@ -5450,6 +5702,38 @@ impl SinglePassCompiler {
                     let Ok(boundary) = end.peek().cloned() else { return false; };
                     let expression = end.source_slice(start, boundary.span.start);
                     if !self.capture_assignment_template_expr(expression, scopes, &mut refs.constants, &mut refs.calls, &mut refs.local_types, &mut refs.value_query_names, &mut refs.needs_decl_context) { return false; }
+                    *lexer = end;
+                }
+                TokenKind::Const => {
+                    if lexer.next_token().is_err() { return false; }
+                    let Ok(name) = lexer.next_token() else { return false; };
+                    let TokenKind::Ident(name) = name.kind else { return false; };
+                    // Unlike `let`, the real expander does not hygienically
+                    // rename const bindings. Reject collisions rather than
+                    // speculate about substituted names or hidden captures.
+                    if scopes.iter().any(|scope| scope.contains(&name))
+                        || self.consts.contains_key(&name) || self.fn_sigs.contains_key(&name)
+                        || self.generic_fns.contains_key(&name) || self.macros.contains_key(&name)
+                        || self.struct_names.contains(&name) || self.type_param_env.contains_key(&name)
+                        || self.enums.iter().any(|e| e.name == name) || self.devices.iter().any(|d| d.name == name)
+                        || Type::parse_zig_width_type(&name).ok().flatten().is_some()
+                        || crate::std_catalog::find_module_defining_type(&name).is_some() { return false; }
+                    if matches!(lexer.peek(), Ok(t) if t.kind == TokenKind::Colon) {
+                        if lexer.next_token().is_err() { return false; }
+                        match lexer.next_token() {
+                            Ok(t) if matches!(t.kind, TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr) => {},
+                            Ok(t) if matches!(&t.kind, TokenKind::Ident(n) if self.capture_local_width_type(n, &mut refs.local_types)) => {},
+                            _ => return false,
+                        }
+                    }
+                    if !matches!(lexer.next_token(), Ok(t) if t.kind == TokenKind::Eq) { return false; }
+                    let Ok(first) = lexer.peek() else { return false; };
+                    let start = first.span.start;
+                    let Some(mut end) = crate::lazy_syntax::expression_end(lexer.clone()) else { return false; };
+                    let Ok(boundary) = end.peek().cloned() else { return false; };
+                    let init = end.source_slice(start, boundary.span.start);
+                    if !self.capture_assignment_template_expr(init, scopes, &mut refs.constants, &mut refs.calls, &mut refs.local_types, &mut refs.value_query_names, &mut refs.needs_decl_context) { return false; }
+                    scopes.last_mut().unwrap().insert(name);
                     *lexer = end;
                 }
                 TokenKind::Let | TokenKind::Ident(_) => {
@@ -5561,7 +5845,8 @@ impl SinglePassCompiler {
             match token.kind {
                 TokenKind::Eof => return true,
                 TokenKind::Intrinsic(ref n) if self.skip_literal_dsl(n, &mut lexer, scopes, constants, calls) => {},
-                TokenKind::Intrinsic(ref n) if self.skip_template_reflection(n, &mut lexer, &[]) => {},
+                TokenKind::Intrinsic(ref n) if self.skip_deferred_special_intrinsic(n, &mut lexer, &[], calls, types, needs_decl_context) => {},
+                TokenKind::Intrinsic(ref n) if self.skip_template_reflection(n, &mut lexer, &[], types) => {},
                 TokenKind::Intrinsic(ref n) if matches!(n.as_str(), "interval_lo" | "interval_hi") => {
                     if self.user_at_fns.contains_key(n) || !Self::scalar_intrinsic_arity(n, lexer.clone(), (1, 1)) { return false; }
                 }
@@ -5572,18 +5857,41 @@ impl SinglePassCompiler {
                     if matches!(n.as_str(), "has_fn" | "has_const" | "has_type" | "option_or") { *needs_decl_context = true; }
                     if !self.accepts_deferred_intrinsic(n, lexer.clone(), scopes, constants, calls, types, value_queries, needs_decl_context) { return false; }
                 }
+                TokenKind::Ident(ref n) if self.skip_deferred_enum_variant(n, &mut lexer, types) => {},
+                TokenKind::Ident(ref n) if self.skip_deferred_qualified_std(n, &mut lexer) => {},
                 TokenKind::Ident(ref n) if matches!(lexer.peek(), Ok(t) if t.kind == TokenKind::LParen) => {
-                    if !self.is_deferred_scalar_call(n) { return false; }
+                    if !self.is_deferred_scalar_call(n) && !self.is_deferred_aggregate_producer(n)
+                        && !self.is_deferred_async_call(n) && !self.is_deferred_std_call(n, lexer.clone()) { return false; }
                     calls.insert(n.clone());
                 }
+                TokenKind::Ident(ref n) if scopes.iter().rev().any(|scope| scope.contains(n))
+                    && self.skip_deferred_local_postfix(&mut lexer, scopes, constants, calls, types, value_queries, needs_decl_context) => {},
                 TokenKind::Ident(ref n) if scopes.iter().rev().any(|scope| scope.contains(n)) => {},
                 TokenKind::Ident(ref n) if self.capture_scalar_constant(n, constants) => {},
+                TokenKind::Dot if matches!(lexer.next_token(), Ok(t) if t.kind == TokenKind::Await) => {},
+                TokenKind::Amp if matches!(lexer.peek(), Ok(t) if matches!(t.kind, TokenKind::Mut | TokenKind::Ident(_))) => {
+                    if !Self::skip_deferred_borrow(&mut lexer, scopes) { return false; }
+                }
                 TokenKind::Amp | TokenKind::Comma => {},
                 ref kind if Self::scalar_expression_token(kind) => {},
                 _ => return false,
             }
         }
         false
+    }
+
+    // Returning a local slice is a declaration-time E0704 safety seal. Only
+    // defer the obvious identity shape until richer escape preflight exists.
+    fn has_trivial_slice_return(&self, mut scan: Lexer, params: &[(String, Type)]) -> bool {
+        if !matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::LBrace)
+            || !matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::Return) { return false; }
+        let Ok(tok) = scan.next_token() else { return false; };
+        let TokenKind::Ident(name) = tok.kind else { return false; };
+        if tok.had_newline || !params.iter().any(|(n, ty)| *n == name && matches!(ty, Type::Slice { .. })) { return false; }
+        while matches!(scan.peek(), Ok(t) if t.kind == TokenKind::Semi) {
+            if scan.next_token().is_err() { return false; }
+        }
+        matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::RBrace)
     }
 
     // A pure prototype also has stable effect semantics before its definition.
@@ -5596,7 +5904,6 @@ impl SinglePassCompiler {
             // pre-existing macro collisions on the ordinary parser path.
             && !self.macros.contains_key(name)
             && !sig.is_irq_safe && !sig.is_futamura_specialized
-            && sig.requires.is_empty() && sig.ensures.is_empty()
             && !sig.comptime_params.iter().any(|&ct| ct)
             && (Self::is_deferred_simple_type(&sig.ret_ty) || sig.ret_ty == Type::Void)
             && sig.params.iter().all(|(_, ty)| Self::is_deferred_simple_type(ty))
@@ -5630,26 +5937,750 @@ impl SinglePassCompiler {
         }
     }
 
+    // Local annotations use a deliberately non-linear subset of types. Save
+    // named bindings at definition time; type errors remain deferred with the body.
+    fn skip_deferred_local_type(&self, scan: &mut Lexer, types: &mut HashMap<String, Type>, depth: usize) -> bool {
+        if depth >= 16 { return false; }
+        let Ok(tok) = scan.next_token() else { return false; };
+        match tok.kind {
+            TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr | TokenKind::TyOwnedBuf => true,
+            TokenKind::Ident(name) => {
+                if self.capture_local_width_type(&name, types) { return true; }
+                let ty = Type::Struct(name.clone());
+                // Primitive-looking names have special parsing precedence; do
+                // not reinterpret a colliding declaration as an ordinary struct.
+                if matches!(name.as_str(), "isize" | "usize" | "f32" | "f64")
+                    || matches!(Type::parse_zig_width_type(&name), Ok(Some(_)) | Err(_))
+                    || self.type_param_env.contains_key(&name) || !self.is_deferred_signature_type(&ty)
+                    || crate::std_catalog::find_module_defining_type(&name).is_some() { return false; }
+                types.insert(name, ty);
+                true
+            }
+            TokenKind::Amp if depth == 0 => {
+                let mutable = matches!(scan.peek(), Ok(t) if t.kind == TokenKind::Mut);
+                if mutable && scan.next_token().is_err() { return false; }
+                let slice = matches!(scan.peek(), Ok(t) if t.kind == TokenKind::LBracket);
+                if !slice && mutable { return false; }
+                if slice && scan.next_token().is_err() { return false; }
+                let Ok(t) = scan.next_token() else { return false; };
+                let scalar = match t.kind {
+                    TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool => true,
+                    TokenKind::Ident(n) => self.capture_local_width_type(&n, types),
+                    _ => false,
+                };
+                scalar && (!slice || matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::RBracket))
+            }
+            TokenKind::LBracket if depth == 0 => {
+                !matches!(scan.peek(), Ok(t) if t.kind == TokenKind::TyOwnedBuf)
+                    && self.skip_deferred_local_type(scan, types, depth + 1)
+                    && matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::Semi)
+                    && matches!(scan.next_token(), Ok(t) if matches!(t.kind, TokenKind::Int(_)))
+                    && matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::RBracket)
+            }
+            _ => false,
+        }
+    }
+
+    // Preflight array literals and repeats without evaluating their elements.
+    // Parse each bounded expression independently and retain its bindings.
+    fn skip_deferred_array_literal(&self, scan: &mut Lexer, scopes: &[HashSet<String>], constants: &mut HashMap<String, ComptimeVal>, calls: &mut HashSet<String>, types: &mut HashMap<String, Type>, value_queries: &mut HashSet<String>, needs_decl_context: &mut bool) -> bool {
+        let mut look = scan.clone();
+        let mut captured_constants = HashMap::new();
+        let mut captured_calls = HashSet::new();
+        let mut captured_types = HashMap::new();
+        let mut captured_queries = HashSet::new();
+        let mut captured_context = false;
+        let mut repeat = false;
+        for _ in 0..128 {
+            let Ok(start) = look.peek().map(|t| t.span.start) else { return false; };
+            let Some(mut end) = crate::lazy_syntax::expression_end(look.clone()) else { return false; };
+            let Ok(boundary) = end.peek().cloned() else { return false; };
+            if !matches!(boundary.kind, TokenKind::Comma | TokenKind::Semi | TokenKind::RBracket) { return false; }
+            let source = end.source_slice(start, boundary.span.start);
+            if !self.capture_assignment_template_expr(source, scopes, &mut captured_constants, &mut captured_calls, &mut captured_types, &mut captured_queries, &mut captured_context) { return false; }
+            look = end;
+            match boundary.kind {
+                TokenKind::RBracket => { if look.next_token().is_err() { return false; } },
+                TokenKind::Comma if !repeat => {
+                    if look.next_token().is_err() { return false; }
+                    if !matches!(look.peek(), Ok(t) if t.kind == TokenKind::RBracket) { continue; }
+                    if look.next_token().is_err() { return false; }
+                }
+                TokenKind::Semi if !repeat => { repeat = true; if look.next_token().is_err() { return false; } continue; },
+                _ => return false,
+            }
+            constants.extend(captured_constants); calls.extend(captured_calls);
+            types.extend(captured_types); value_queries.extend(captured_queries);
+            *needs_decl_context |= captured_context;
+            scan.restore_cursor(look.save_cursor());
+            return true;
+        }
+        false
+    }
+
+    // Preflight a concrete `new Struct { field: expression, ... }` without
+    // constructing a value. Field expressions reuse the normal bounded
+    // capture logic, preserving their declaration-time names and call targets.
+    fn skip_deferred_struct_literal(&self, scan: &mut Lexer, scopes: &[HashSet<String>], constants: &mut HashMap<String, ComptimeVal>, calls: &mut HashSet<String>, types: &mut HashMap<String, Type>, value_queries: &mut HashSet<String>, needs_decl_context: &mut bool) -> bool {
+        let mut look = scan.clone();
+        let Ok(name) = look.next_token() else { return false; };
+        let TokenKind::Ident(name) = name.kind else { return false; };
+        if self.type_param_env.contains_key(&name) || !self.is_deferred_signature_type(&Type::Struct(name.clone()))
+            || crate::std_catalog::find_module_defining_type(&name).is_some()
+            || !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::LBrace) { return false; }
+        let mut captured_constants = HashMap::new();
+        let mut captured_calls = HashSet::new();
+        let mut captured_types = HashMap::new();
+        let mut captured_queries = HashSet::new();
+        let mut captured_context = false;
+        for _ in 0..128 {
+            let Ok(next) = look.peek().cloned() else { return false; };
+            if next.kind == TokenKind::RBrace {
+                if look.next_token().is_err() { return false; }
+                captured_types.insert(name.clone(), Type::Struct(name));
+                constants.extend(captured_constants); calls.extend(captured_calls);
+                types.extend(captured_types); value_queries.extend(captured_queries);
+                *needs_decl_context |= captured_context;
+                scan.restore_cursor(look.save_cursor());
+                return true;
+            }
+            if !matches!(look.next_token(), Ok(t) if matches!(t.kind, TokenKind::Ident(_)))
+                || !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::Colon) { return false; }
+            let Ok(start) = look.peek().map(|t| t.span.start) else { return false; };
+            let Some(mut end) = crate::lazy_syntax::expression_end(look.clone()) else { return false; };
+            let Ok(boundary) = end.peek().cloned() else { return false; };
+            if !matches!(boundary.kind, TokenKind::Comma | TokenKind::RBrace | TokenKind::Ident(_)) { return false; }
+            let source = end.source_slice(start, boundary.span.start);
+            if !self.capture_assignment_template_expr(source, scopes, &mut captured_constants, &mut captured_calls, &mut captured_types, &mut captured_queries, &mut captured_context) { return false; }
+            look = end;
+            if matches!(look.peek(), Ok(t) if t.kind == TokenKind::Comma) && look.next_token().is_err() { return false; }
+        }
+        false
+    }
+
+    // A simple enum variant has a stable declaration-time type and tag.
+    // Payload ADTs and associated methods use different lowering and stay eager.
+    fn skip_deferred_enum_variant(&self, name: &str, scan: &mut Lexer, types: &mut HashMap<String, Type>) -> bool {
+        if self.type_param_env.contains_key(name) || self.adts.contains_key(name)
+            || self.generic_inst_origins.contains_key(name)
+            || crate::std_catalog::find_module_defining_type(name).is_some() { return false; }
+        let Some(def) = self.enums.iter().find(|e| e.name == name) else { return false; };
+        let mut look = scan.clone();
+        if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::ColonColon) { return false; }
+        let Ok(tok) = look.next_token() else { return false; };
+        let TokenKind::Ident(variant) = tok.kind else { return false; };
+        if !def.variants.iter().any(|(v, _)| v == &variant)
+            || matches!(look.peek(), Ok(t) if t.kind == TokenKind::LParen) { return false; }
+        types.insert(name.to_owned(), Type::Enum(name.to_owned()));
+        scan.restore_cursor(look.save_cursor());
+        true
+    }
+
+    // Qualified native functions cannot be captured by a later prelude
+    // declaration or macro. Exclude catalog functions and resource operations:
+    // loading a catalog module mutates declaration state, while resources have
+    // declaration-time purity seals. Leave both to the eager parser.
+    fn skip_deferred_qualified_std(&self, name: &str, scan: &mut Lexer) -> bool {
+        if name != "std" { return false; }
+        let mut look = scan.clone();
+        if !matches!(look.next_token(), Ok(t) if matches!(t.kind, TokenKind::Dot | TokenKind::ColonColon)) { return false; }
+        let Ok(module) = look.next_token() else { return false; };
+        let module = match module.kind {
+            TokenKind::Ident(n) => n,
+            TokenKind::TyStr => "str".to_owned(),
+            TokenKind::TyInt => "int".to_owned(),
+            TokenKind::TyBool => "bool".to_owned(),
+            TokenKind::Test => "test".to_owned(),
+            _ => return false,
+        };
+        if !matches!(look.next_token(), Ok(t) if matches!(t.kind, TokenKind::Dot | TokenKind::ColonColon)) { return false; }
+        let Ok(item) = look.next_token() else { return false; };
+        let TokenKind::Ident(item) = item.kind else { return false; };
+        let Some(f) = StdFn::resolve(Some(&module), &item) else { return false; };
+        if !matches!(f, StdFn::Abs | StdFn::Min | StdFn::Max | StdFn::Clamp | StdFn::Pow | StdFn::Isqrt | StdFn::Gcd | StdFn::Lcm
+            | StdFn::DivOr | StdFn::ModOr | StdFn::DivCeil | StdFn::ModPow | StdFn::Fib | StdFn::Factorial | StdFn::Binom | StdFn::IsPrime
+            | StdFn::WrappingAdd | StdFn::WrappingMul | StdFn::SaturatingAdd | StdFn::SaturatingSub | StdFn::Popcnt | StdFn::Clz
+            | StdFn::Ctz | StdFn::Bswap | StdFn::Rotl | StdFn::Rotr | StdFn::IsPowerOfTwo | StdFn::NextPow2
+            | StdFn::StrLen | StdFn::StrEq | StdFn::StrStartsWith | StdFn::StrEndsWith | StdFn::StrContains | StdFn::StrFind
+            | StdFn::StrByteAt | StdFn::StrParseInt | StdFn::Fnv1a64 | StdFn::Wyhash64 | StdFn::Splitmix64 | StdFn::Crc32Int
+            | StdFn::Crc32c | StdFn::Fma | StdFn::Fsqrt | StdFn::RsqrtFast | StdFn::Fabs | StdFn::Ffloor | StdFn::Fceil
+            | StdFn::Ftrunc | StdFn::Fround | StdFn::Fmin | StdFn::Fmax | StdFn::Copysign | StdFn::FloatToBits
+            | StdFn::BitsToFloat | StdFn::IntToFloat | StdFn::FloatToInt | StdFn::Utf8IsValid | StdFn::StrParseFloat
+            | StdFn::StrSlice | StdFn::StrTrim | StdFn::StrEqIgnoreCase | StdFn::StrHash64) { return false; }
+        use crate::intrinsic_contracts::Arity;
+        let valid = match f.source_arity() {
+            Arity::Exact(n) => Self::scalar_intrinsic_arity(&item, look.clone(), (n, n)),
+            Arity::OneOf(a, b) => Self::scalar_intrinsic_arity(&item, look.clone(), (a, a)) || Self::scalar_intrinsic_arity(&item, look.clone(), (b, b)),
+            _ => false,
+        };
+        if valid { scan.restore_cursor(look.save_cursor()); }
+        valid
+    }
+
+    // Ordinary prelude calls whose source-level arity and direct lowering are
+    // stable. The binding is saved per deferred body so a later user function
+    // with the same spelling cannot capture it during materialization.
+    fn is_deferred_std_call(&self, name: &str, scan: Lexer) -> bool {
+        if self.fn_sigs.contains_key(name) || self.generic_fns.contains_key(name) || self.macros.contains_key(name) { return false; }
+        let Some(f) = StdFn::resolve(None, name) else { return false; };
+        if !matches!(f, StdFn::Print | StdFn::Println | StdFn::Eprintln | StdFn::PrintInt | StdFn::PrintHex | StdFn::PrintBool
+            | StdFn::Abs | StdFn::Min | StdFn::Max | StdFn::Clamp | StdFn::Pow | StdFn::Isqrt | StdFn::Gcd | StdFn::Lcm
+            | StdFn::DivOr | StdFn::ModOr | StdFn::DivCeil | StdFn::ModPow | StdFn::Fib | StdFn::Factorial | StdFn::Binom | StdFn::IsPrime
+            | StdFn::WrappingAdd | StdFn::WrappingMul | StdFn::SaturatingAdd | StdFn::SaturatingSub
+            | StdFn::Popcnt | StdFn::Clz | StdFn::Ctz | StdFn::Bswap | StdFn::Rotl | StdFn::Rotr | StdFn::IsPowerOfTwo | StdFn::NextPow2
+            | StdFn::Len | StdFn::GetOr | StdFn::ArraySum | StdFn::DotProduct | StdFn::StrLen | StdFn::StrEq | StdFn::StrStartsWith
+            | StdFn::StrEndsWith | StdFn::StrContains | StdFn::StrFind | StdFn::StrByteAt | StdFn::StrParseInt
+            | StdFn::Fnv1a64 | StdFn::Wyhash64 | StdFn::Splitmix64 | StdFn::Crc32Int | StdFn::Crc32c
+            | StdFn::Fma | StdFn::Fsqrt | StdFn::RsqrtFast | StdFn::Fabs | StdFn::Ffloor | StdFn::Fceil | StdFn::Ftrunc
+            | StdFn::Fround | StdFn::Fmin | StdFn::Fmax | StdFn::Copysign | StdFn::FloatToBits | StdFn::BitsToFloat
+            | StdFn::IntToFloat | StdFn::FloatToInt | StdFn::SwissMatchMask | StdFn::EytzingerSearch | StdFn::Utf8IsValid
+            | StdFn::StrParseFloat | StdFn::StrSlice | StdFn::StrTrim | StdFn::StrEqIgnoreCase | StdFn::StrHash64
+            | StdFn::MulHi64 | StdFn::UMulHi64
+            | StdFn::Assert | StdFn::AssertEq | StdFn::AssertNe | StdFn::BlackBox
+            // Local linear buffer operations: ownership and effect checks are
+            // performed by the ordinary parser when the body is materialized.
+            | StdFn::EmptyBuf | StdFn::AllocBuf | StdFn::FreeBuf | StdFn::BufLen | StdFn::BufRead | StdFn::BufWrite
+            | StdFn::BufFill | StdFn::BufCopy | StdFn::TryResizeBuf | StdFn::SliceFromBuf | StdFn::SliceLen | StdFn::SliceGet { .. } | StdFn::SliceSet { .. } | StdFn::SliceSum { .. } | StdFn::AtomicLoad | StdFn::AtomicStore | StdFn::AtomicFetchAdd | StdFn::AtomicCas) { return false; }
+        use crate::intrinsic_contracts::Arity;
+        match f.source_arity() {
+            Arity::Exact(n) => Self::scalar_intrinsic_arity(name, scan, (n, n)),
+            Arity::OneOf(a, b) => Self::scalar_intrinsic_arity(name, scan.clone(), (a, a)) || Self::scalar_intrinsic_arity(name, scan, (b, b)),
+            Arity::Variadic => Self::scalar_intrinsic_arity(name, scan, (0, 1024)),
+            Arity::TaggedPairs => false,
+        }
+    }
+
+    // Known ordinary calls with simple scalar/plain-struct signatures can be
+    // captured as well. Resource, generic/IRQ functions and macro collisions
+    // remain on the eager path; call-site contract proofs run on materialization.
+    fn is_deferred_aggregate_producer(&self, name: &str) -> bool {
+        let Some(sig) = self.fn_sigs.get(name) else { return false; };
+        self.function_declarations.get(name).is_some_and(|d| d.defined)
+            && !self.macros.contains_key(name) && !sig.is_irq_safe && !sig.is_futamura_specialized
+            && !sig.comptime_params.iter().any(|v| *v)
+            && self.is_deferred_signature_type(&sig.ret_ty)
+            && sig.params.iter().all(|(_, ty)| self.is_deferred_signature_type(ty))
+            && !matches!(sig.ret_ty, Type::Array(..))
+            && (matches!(sig.ret_ty, Type::Struct(_) | Type::Enum(_) | Type::OwnedBuf | Type::Slice { .. } | Type::Ref(_)) || sig.params.iter().any(|(_, ty)| matches!(ty, Type::Struct(_) | Type::Enum(_) | Type::Array(..) | Type::OwnedBuf | Type::Slice { .. } | Type::Ref(_))))
+    }
+
+    // Async ordinary calls with non-resource inputs and result can be captured
+    // like other function calls. The future itself remains a linear value and
+    // is checked by the normal parser on materialization.
+    fn is_deferred_async_call(&self, name: &str) -> bool {
+        let Some(sig) = self.fn_sigs.get(name) else { return false; };
+        let Type::Future(inner, crate::ast::FuturePhase::Pending) = &sig.ret_ty else { return false; };
+        self.function_declarations.get(name).is_some_and(|d| d.defined)
+            && !self.macros.contains_key(name) && !sig.is_irq_safe && !sig.is_futamura_specialized
+            && !sig.comptime_params.iter().any(|ct| *ct)
+            && self.is_deferred_signature_type(inner) && !inner.is_linear() && !matches!(inner.as_ref(), Type::Slice { .. } | Type::Ref(_))
+            && sig.params.iter().all(|(_, ty)| self.is_deferred_signature_type(ty) && !ty.is_linear() && !matches!(ty, Type::Slice { .. } | Type::Ref(_)))
+    }
+
+    // The ordinary borrow grammar is `&[mut] local`. Globals, members and
+    // more complex places stay eager; ownership is checked on materialization.
+    fn skip_deferred_borrow(scan: &mut Lexer, scopes: &[HashSet<String>]) -> bool {
+        let mut look = scan.clone();
+        if matches!(look.peek(), Ok(t) if t.kind == TokenKind::Mut) && look.next_token().is_err() { return false; }
+        let Ok(t) = look.next_token() else { return false; };
+        let TokenKind::Ident(name) = t.kind else { return false; };
+        if !scopes.iter().rev().any(|scope| scope.contains(&name)) { return false; }
+        scan.restore_cursor(look.save_cursor());
+        true
+    }
+
+    // Consume local field and index postfixes, capturing the complete index
+    // expression transactionally. Method calls and unrecognized syntax stay eager.
+    fn skip_deferred_local_postfix(&self, scan: &mut Lexer, scopes: &[HashSet<String>], constants: &mut HashMap<String, ComptimeVal>, calls: &mut HashSet<String>, types: &mut HashMap<String, Type>, value_queries: &mut HashSet<String>, needs_decl_context: &mut bool) -> bool {
+        let mut look = scan.clone();
+        let mut found = false;
+        let mut captured = HashMap::new();
+        let mut captured_calls = HashSet::new();
+        let mut captured_types = HashMap::new();
+        let mut captured_queries = HashSet::new();
+        let mut captured_context = false;
+        for _ in 0..64 {
+            let Ok(next) = look.peek().cloned() else { return false; };
+            match next.kind {
+                TokenKind::Dot => {
+                    if look.next_token().is_err() { return false; }
+                    let Ok(field) = look.next_token() else { return false; };
+                    if !matches!(field.kind, TokenKind::Ident(_) | TokenKind::Await) { return false; }
+                    if matches!(field.kind, TokenKind::Ident(_)) && matches!(look.peek(), Ok(t) if t.kind == TokenKind::LParen) { return false; }
+                    found = true;
+                }
+                TokenKind::LBracket if !next.had_newline => {
+                    if look.next_token().is_err() { return false; }
+                    let Ok(start) = look.peek().map(|t| t.span.start) else { return false; };
+                    let Some(mut end) = crate::lazy_syntax::expression_end(look.clone()) else { return false; };
+                    let Ok(boundary) = end.peek().cloned() else { return false; };
+                    if boundary.kind != TokenKind::RBracket { return false; }
+                    let source = end.source_slice(start, boundary.span.start);
+                    if !self.capture_assignment_template_expr(source, scopes, &mut captured, &mut captured_calls,
+                        &mut captured_types, &mut captured_queries, &mut captured_context) { return false; }
+                    if end.next_token().is_err() { return false; }
+                    look = end;
+                    found = true;
+                }
+                _ => {
+                    if found {
+                        constants.extend(captured); calls.extend(captured_calls); types.extend(captured_types);
+                        value_queries.extend(captured_queries); *needs_decl_context |= captured_context;
+                        scan.restore_cursor(look.save_cursor());
+                    }
+                    return found;
+                }
+            }
+        }
+        false
+    }
+
+    // Calls whose ordinary expression parsing is compatible with masking a
+    // previously specialized typed call in their arguments. Queries, unchecked
+    // casts, templates and unknown calls can reinterpret arguments and remain eager.
+    fn is_safe_typed_call_container(&self, token: &TokenKind) -> Option<bool> {
+        match token {
+            TokenKind::Ident(name) => Some(self.is_deferred_scalar_call(name)),
+            // Type syntax and arity are still validated on the masked source
+            // by capture_assignment_template_expr and skip_template_cast_prefix.
+            TokenKind::Intrinsic(name) if matches!(name.as_str(), "float_cast" | "bit_cast" | "int_cast" | "truncate") => Some(!self.user_at_fns.contains_key(name)),
+            TokenKind::Intrinsic(name) => Some((Self::is_generated_scalar_helper_intrinsic(name) || matches!(name.as_str(),
+                "abs" | "clz" | "ctz" | "pop_count" | "byte_swap" | "bit_reverse"
+                | "likely" | "unlikely" | "min" | "max" | "rotl" | "rotr" | "sat_add" | "sat_sub"
+                | "wrap_add" | "wrap_sub" | "wrap_mul" | "overflow_add" | "overflow_sub" | "overflow_mul"
+                | "div_trunc" | "div_floor" | "div_exact" | "mod_floor" | "mul_hi64" | "umul_hi64" | "sqrt" | "fma"
+                | "clamp" | "select" | "fast_math" | "ulp_bound" | "black_box"))
+                && self.is_deferred_scalar_intrinsic(name)),
+            _ => None,
+        }
+    }
+
+    // Type queries can reinterpret an unparenthesized intrinsic as a type.
+    // Only an explicitly grouped value operand is safe to mask while scanning
+    // an already-specialized typed call; the query itself never proves runtime.
+    fn is_grouped_typed_query_container(&self, token: &TokenKind, after_name: &Lexer) -> bool {
+        let TokenKind::Intrinsic(name) = token else { return false; };
+        if self.user_at_fns.contains_key(name) || !matches!(name.as_str(),
+            "type_name" | "size_of" | "bit_size_of" | "align_of" | "min_val" | "max_val" | "array_len"
+            | "is_int" | "is_signed" | "is_unsigned" | "is_float" | "is_bool" | "is_str"
+            | "is_array" | "is_slice" | "is_struct" | "is_enum" | "is_linear") { return false; }
+        let mut scan = after_name.clone();
+        matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::LParen)
+            && matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::LParen)
+    }
+
+    // A directly marked parameter lowers to Var, and an independently
+    // validated typed runtime call lowers to Call (or an aggregate result
+    // slot), never a literal Int. Grouping does not change that property.
+    fn runtime_marker_is_direct_value(source: &str, marker: &str) -> bool {
+        let mut scan = Lexer::new(source);
+        let mut parens = 0usize;
+        loop {
+            match scan.peek() {
+                Ok(t) if t.kind == TokenKind::LParen => {
+                    if parens >= 64 || scan.next_token().is_err() { return false; }
+                    parens += 1;
+                }
+                _ => break,
+            }
+        }
+        if !matches!(scan.next_token(), Ok(t) if matches!(t.kind, TokenKind::Ident(ref name) if name == marker)) { return false; }
+        for _ in 0..parens {
+            if !matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::RParen) { return false; }
+        }
+        matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::Eof)
+    }
+
+    // These intrinsic lowerings and ordinary scalar runtime calls construct a
+    // non-literal SIR node. Unlike pass-through intrinsics, they are safe under
+    // integer casts, which also inspect the SIR shape to infer comptime values.
+    fn runtime_marker_has_nonliteral_sir(&self, source: &str, marker: &str, depth: usize, budget: &mut usize) -> bool {
+        if depth >= 32 { return false; }
+        let Some(left) = budget.checked_sub(1) else { return false; };
+        *budget = left;
+        if Self::runtime_marker_is_direct_value(source, marker) { return true; }
+        // Arithmetic, comparisons and short-circuit binary operators emit
+        // Binary/FloatBin/Var (or a string equality call) when not comptime;
+        // the parser does not simplify them to an integer literal here.
+        let mut operators = Lexer::new(source);
+        let mut nesting = 0usize;
+        let mut previous_ends_operand = false;
+        for _ in 0..1024 {
+            let Ok(token) = operators.next_token() else { return false; };
+            if token.kind == TokenKind::Eof { break; }
+            if nesting == 0 && previous_ends_operand && matches!(token.kind,
+                TokenKind::Plus | TokenKind::Minus | TokenKind::Star | TokenKind::Slash | TokenKind::SafeDiv
+                | TokenKind::Percent | TokenKind::Amp | TokenKind::Pipe | TokenKind::Caret | TokenKind::Shl | TokenKind::Shr
+                | TokenKind::EqEq | TokenKind::NotEq | TokenKind::Lt | TokenKind::Le | TokenKind::Gt | TokenKind::Ge
+                | TokenKind::And | TokenKind::Or) {
+                return self.runtime_marker_flows_through_calls(source, marker, depth + 1, budget);
+            }
+            match token.kind {
+                TokenKind::LParen | TokenKind::LBracket => { nesting += 1; if nesting > 128 { return false; } }
+                TokenKind::RParen | TokenKind::RBracket => { let Some(n) = nesting.checked_sub(1) else { return false; }; nesting = n; }
+                TokenKind::LBrace | TokenKind::RBrace => return false,
+                _ => {},
+            }
+            previous_ends_operand = matches!(token.kind, TokenKind::Int(_) | TokenKind::FloatBits(_) | TokenKind::Str(_)
+                | TokenKind::Ident(_) | TokenKind::True | TokenKind::False | TokenKind::RParen | TokenKind::RBracket);
+        }
+        let mut scan = Lexer::new(source);
+        let Ok(token) = scan.next_token() else { return false; };
+        match token.kind {
+            TokenKind::Minus | TokenKind::Not | TokenKind::Tilde =>
+                self.runtime_marker_flows_through_calls(source, marker, depth + 1, budget),
+            TokenKind::LParen => {
+                let Ok(start) = scan.peek().map(|t| t.span.start) else { return false; };
+                let Some(mut end) = crate::lazy_syntax::expression_end(scan) else { return false; };
+                let Ok(boundary) = end.peek().cloned() else { return false; };
+                if boundary.kind != TokenKind::RParen { return false; }
+                let nested = end.source_slice(start, boundary.span.start);
+                if !self.runtime_marker_has_nonliteral_sir(nested, marker, depth + 1, budget) { return false; }
+                end.next_token().is_ok() && matches!(end.next_token(), Ok(t) if t.kind == TokenKind::Eof)
+            }
+            TokenKind::Ident(name) if self.is_deferred_scalar_call(&name) =>
+                self.runtime_marker_flows_through_calls(source, marker, depth + 1, budget),
+            TokenKind::Intrinsic(name) if name == "select" && self.is_deferred_scalar_intrinsic(&name) => {
+                if !matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::LParen) { return false; }
+                let mut args = Vec::new();
+                for i in 0..3 {
+                    if i > 0 && !matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::Comma) { return false; }
+                    let Ok(start) = scan.peek().map(|t| t.span.start) else { return false; };
+                    let Some(mut end) = crate::lazy_syntax::expression_end(scan) else { return false; };
+                    let Ok(boundary) = end.peek().cloned() else { return false; };
+                    if !matches!(boundary.kind, TokenKind::Comma | TokenKind::RParen) { return false; }
+                    args.push(end.source_slice(start, boundary.span.start).to_owned());
+                    scan = end;
+                }
+                if !matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::RParen)
+                    || !matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::Eof) { return false; }
+                // A runtime condition constructs Select itself; a comptime
+                // condition returns one branch unchanged, including its SIR.
+                if args[0].contains(marker) && self.runtime_marker_flows_through_calls(&args[0], marker, depth + 1, budget) { return true; }
+                let mut condition = Lexer::new(&args[0]);
+                let selected = match (condition.next_token(), condition.next_token()) {
+                    (Ok(t), Ok(end)) if end.kind == TokenKind::Eof => match t.kind {
+                        TokenKind::True => Some(1), TokenKind::False => Some(2), _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(index) = selected {
+                    self.runtime_marker_has_nonliteral_sir(&args[index], marker, depth + 1, budget)
+                } else {
+                    self.runtime_marker_has_nonliteral_sir(&args[1], marker, depth + 1, budget)
+                        && self.runtime_marker_has_nonliteral_sir(&args[2], marker, depth + 1, budget)
+                }
+            }
+            TokenKind::Intrinsic(name) if (Self::is_generated_scalar_helper_intrinsic(&name)
+                || matches!(name.as_str(), "abs" | "clz" | "ctz" | "pop_count" | "byte_swap" | "bit_reverse" | "black_box"
+                    | "rotl" | "rotr" | "min" | "max" | "sat_add" | "sat_sub" | "wrap_add" | "wrap_sub" | "wrap_mul"
+                    | "overflow_add" | "overflow_sub" | "overflow_mul" | "div_trunc" | "div_floor" | "div_exact" | "mod_floor"
+                    | "mul_hi64" | "umul_hi64" | "clamp" | "sqrt" | "fma")) && self.is_deferred_scalar_intrinsic(&name) =>
+                self.runtime_marker_flows_through_calls(source, marker, depth + 1, budget),
+            _ => false,
+        }
+    }
+
+    // Follow validated runtime markers through grouping, scalar calls and
+    // audited intrinsic implementations. Any runtime argument prevents ordinary
+    // pure-call CTFE. The marker never enters the real parser.
+    fn runtime_marker_flows_through_calls(&self, source: &str, marker: &str, depth: usize, budget: &mut usize) -> bool {
+        if depth >= 32 { return false; }
+        let Some(left) = budget.checked_sub(1) else { return false; };
+        *budget = left;
+        // Binary operators in the ordinary expression parser only set a
+        // comptime result when both operands are comptime. Split at a
+        // top-level operator and recursively prove either operand. This is
+        // deliberately syntax-only: calls, @select and other subexpressions
+        // must still prove their own result runtime.
+        let mut operators = Lexer::new(source);
+        let mut parens = 0usize;
+        let mut brackets = 0usize;
+        let mut previous_ends_operand = false;
+        let mut finished = false;
+        for _ in 0..1024 {
+            let Ok(token) = operators.next_token() else { return false; };
+            if token.kind == TokenKind::Eof { finished = true; break; }
+            if parens == 0 && brackets == 0 && previous_ends_operand && matches!(token.kind,
+                TokenKind::Plus | TokenKind::Minus | TokenKind::Star | TokenKind::Slash | TokenKind::SafeDiv
+                | TokenKind::Percent | TokenKind::Amp | TokenKind::Pipe | TokenKind::Caret | TokenKind::Shl | TokenKind::Shr
+                | TokenKind::EqEq | TokenKind::NotEq | TokenKind::Lt | TokenKind::Le | TokenKind::Gt | TokenKind::Ge
+                | TokenKind::And | TokenKind::Or) {
+                let lhs = operators.source_slice(0, token.span.start);
+                let rhs = operators.source_slice(token.span.end, u32::try_from(source.len()).unwrap_or(u32::MAX));
+                if lhs.contains(marker) && self.runtime_marker_flows_through_calls(lhs, marker, depth + 1, budget) { return true; }
+                if rhs.contains(marker) && self.runtime_marker_flows_through_calls(rhs, marker, depth + 1, budget) { return true; }
+                return false;
+            }
+            match token.kind {
+                TokenKind::LParen => { parens += 1; if parens > 128 { return false; } }
+                TokenKind::RParen => { let Some(n) = parens.checked_sub(1) else { return false; }; parens = n; }
+                TokenKind::LBracket => { brackets += 1; if brackets > 128 { return false; } }
+                TokenKind::RBracket => { let Some(n) = brackets.checked_sub(1) else { return false; }; brackets = n; }
+                TokenKind::LBrace | TokenKind::RBrace => return false,
+                _ => {},
+            }
+            previous_ends_operand = matches!(token.kind, TokenKind::Int(_) | TokenKind::FloatBits(_) | TokenKind::Str(_)
+                | TokenKind::Ident(_) | TokenKind::True | TokenKind::False | TokenKind::RParen | TokenKind::RBracket);
+        }
+        if !finished || parens != 0 || brackets != 0 { return false; }
+        let mut scan = Lexer::new(source);
+        let Ok(first) = scan.next_token() else { return false; };
+        match first.kind {
+            TokenKind::Minus | TokenKind::Not | TokenKind::Tilde => {
+                let rest = scan.source_slice(first.span.end, u32::try_from(source.len()).unwrap_or(u32::MAX));
+                self.runtime_marker_flows_through_calls(rest, marker, depth + 1, budget)
+            }
+            TokenKind::Ident(ref name) if name == marker => matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::Eof),
+            TokenKind::LParen => {
+                let Ok(start) = scan.peek().map(|t| t.span.start) else { return false; };
+                let Some(mut end) = crate::lazy_syntax::expression_end(scan) else { return false; };
+                let Ok(boundary) = end.peek().cloned() else { return false; };
+                if boundary.kind != TokenKind::RParen { return false; }
+                let nested = end.source_slice(start, boundary.span.start);
+                if !self.runtime_marker_flows_through_calls(nested, marker, depth + 1, budget) { return false; }
+                end.next_token().is_ok() && matches!(end.next_token(), Ok(t) if t.kind == TokenKind::Eof)
+            }
+            TokenKind::Intrinsic(name) if matches!(name.as_str(), "float_cast" | "bit_cast" | "int_cast" | "truncate") => {
+                // Destination type parsing is not an expression and never
+                // contributes a runtime proof. Reuse the conservative cast
+                // prefix recognizer before inspecting only the source value.
+                let mut types = HashMap::new();
+                if !self.skip_template_cast_prefix(&name, &mut scan, &[], &mut types) { return false; }
+                let Ok(start) = scan.peek().map(|t| t.span.start) else { return false; };
+                let Some(mut end) = crate::lazy_syntax::expression_end(scan) else { return false; };
+                let Ok(boundary) = end.peek().cloned() else { return false; };
+                if boundary.kind != TokenKind::RParen { return false; }
+                let value = end.source_slice(start, boundary.span.start);
+                let proven = if matches!(name.as_str(), "int_cast" | "truncate") {
+                    // Unlike the other casts, these can produce comptime from
+                    // a literal SIR even when their source has no comptime value.
+                    self.runtime_marker_has_nonliteral_sir(value, marker, depth + 1, budget)
+                } else {
+                    value.contains(marker) && self.runtime_marker_flows_through_calls(value, marker, depth + 1, budget)
+                };
+                if !proven { return false; }
+                end.next_token().is_ok() && matches!(end.next_token(), Ok(t) if t.kind == TokenKind::Eof)
+            }
+            kind @ (TokenKind::Ident(_) | TokenKind::Intrinsic(_)) => {
+                // Each listed intrinsic returns a runtime result when any one
+                // argument is runtime. @select is different: its result may
+                // be a compile-time selected branch, checked separately below.
+                let (arity, runtime_position) = match &kind {
+                    TokenKind::Ident(name) if self.is_deferred_scalar_call(name) => {
+                        let Some(sig) = self.fn_sigs.get(name) else { return false; };
+                        (sig.params.len(), None)
+                    }
+                    TokenKind::Intrinsic(name) if self.is_deferred_scalar_intrinsic(name) => match name.as_str() {
+                        "abs" | "clz" | "ctz" | "pop_count" | "byte_swap" | "bit_reverse" | "likely" | "unlikely" | "black_box" | "sqrt" | "fast_math" => (1, None),
+                        "rotl" | "rotr" | "min" | "max" | "sat_add" | "sat_sub" | "wrap_add" | "wrap_sub" | "wrap_mul"
+                        | "overflow_add" | "overflow_sub" | "overflow_mul" | "div_trunc" | "div_floor" | "div_exact" | "mod_floor" | "mul_hi64" | "umul_hi64" => (2, None),
+                        "clamp" | "fma" => (3, None),
+                        "select" => (3, Some(0)),
+                        // These helpers are already materialized (enforced by
+                        // is_deferred_scalar_intrinsic). mega_helper returns
+                        // comptime only when every argument is comptime.
+                        n if Self::is_generated_scalar_helper_intrinsic(n) => {
+                            let Some((min, max)) = Self::deferred_scalar_intrinsic_parameters(n) else { return false; };
+                            if min != max { return false; }
+                            (min, None)
+                        }
+                        _ => return false,
+                    },
+                    _ => return false,
+                };
+                if arity == 0 || arity > 128 || !matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::LParen) { return false; }
+                let is_select = matches!(&kind, TokenKind::Intrinsic(name) if name == "select");
+                let mut saw_runtime = false;
+                let mut select_runtime = [false; 3];
+                let mut select_literal = None;
+                for i in 0..arity {
+                    let Some(left) = budget.checked_sub(1) else { return false; };
+                    *budget = left;
+                    if i > 0 && !matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::Comma) { return false; }
+                    let Ok(start) = scan.peek().map(|t| t.span.start) else { return false; };
+                    let Some(mut end) = crate::lazy_syntax::expression_end(scan) else { return false; };
+                    let Ok(boundary) = end.peek().cloned() else { return false; };
+                    if !matches!(boundary.kind, TokenKind::Comma | TokenKind::RParen) { return false; }
+                    let arg = end.source_slice(start, boundary.span.start);
+                    if is_select && i == 0 {
+                        let mut literal = Lexer::new(arg);
+                        select_literal = match (literal.next_token(), literal.next_token()) {
+                            (Ok(t), Ok(end)) if end.kind == TokenKind::Eof => match t.kind {
+                                TokenKind::True => Some(true),
+                                TokenKind::False => Some(false),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                    }
+                    if arg.contains(marker) && (is_select || !saw_runtime)
+                        && (is_select || runtime_position.map_or(true, |position| position == i))
+                        && self.runtime_marker_flows_through_calls(arg, marker, depth + 1, budget) {
+                        if is_select { select_runtime[i] = true; }
+                        else { saw_runtime = true; }
+                    }
+                    scan = end;
+                }
+                if is_select {
+                    // A runtime condition produces a runtime Select. For a
+                    // comptime condition, both branches being runtime is safe;
+                    // for a literal condition only its chosen branch matters.
+                    saw_runtime = select_runtime[0] || (select_runtime[1] && select_runtime[2])
+                        || match select_literal {
+                            Some(true) => select_runtime[1],
+                            Some(false) => select_runtime[2],
+                            None => false,
+                        };
+                }
+                saw_runtime && matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::RParen)
+                    && matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::Eof)
+            }
+            _ => false,
+        }
+    }
+
+    // Mask validated typed calls in a scalar argument before capturing its
+    // remaining bindings. Only known scalar calls and numeric intrinsics may
+    // surround a typed call; other constructs may reinterpret their arguments.
+    fn capture_composed_typed_argument(&self, source: &str, params: &[(String, Type, usize)], locals: &[String], refs: &mut DeferredScalarRefs, remaining: &mut usize, depth: usize, max_depth: usize) -> Option<bool> {
+        let mut scan = Lexer::new(source);
+        let mut unsafe_parens = Vec::new();
+        let mut previous_call_is_safe = None;
+        const RUNTIME_MARKER: &str = "__golda_runtime_proof_marker_2147483647";
+        let marker_available = !source.contains(RUNTIME_MARKER);
+        let mut masked = String::new();
+        let mut proof_source = String::new();
+        let mut segment_start = 0;
+        let mut proof_segment_start = 0;
+        let mut complete = false;
+        let mut typed_count = 0usize;
+        let mut runtime_markers = 0usize;
+        let mut runtime_result_chain = true;
+        for _ in 0..1024 {
+            let token = scan.next_token().ok()?;
+            if token.kind == TokenKind::Eof {
+                if !unsafe_parens.is_empty() { return None; }
+                masked.push_str(scan.source_slice(segment_start, token.span.start));
+                proof_source.push_str(scan.source_slice(proof_segment_start, token.span.start));
+                complete = true;
+                break;
+            }
+            if let TokenKind::Intrinsic(name) = &token.kind {
+                if matches!(self.user_at_fns.get(name), Some(UserAtFnDef::Typed { .. })) {
+                    if unsafe_parens.iter().any(|&v| v) { return None; }
+                    masked.push_str(scan.source_slice(segment_start, token.span.start));
+                    masked.push_str(" 0 ");
+                    proof_source.push_str(scan.source_slice(proof_segment_start, token.span.start));
+                    proof_source.push(' ');
+                    proof_source.push_str(RUNTIME_MARKER);
+                    proof_source.push(' ');
+                    self.capture_existing_typed_runtime_call(name, &mut scan, params, locals, refs, remaining, depth + 1, max_depth)?;
+                    typed_count += 1;
+                    runtime_markers += 1;
+                    segment_start = scan.peek().ok()?.span.start;
+                    proof_segment_start = segment_start;
+                    previous_call_is_safe = None;
+                    continue;
+                }
+            }
+            // Caller parameters are runtime before any control-flow refinement.
+            // Previous locals cannot prove runtime, even if they shadow a name.
+            if let TokenKind::Ident(ref name) = token.kind {
+                if params.iter().any(|(param, _, _)| param == name) && !locals.contains(name)
+                    && !matches!(scan.peek(), Ok(t) if t.kind == TokenKind::LParen) {
+                    proof_source.push_str(scan.source_slice(proof_segment_start, token.span.start));
+                    proof_source.push(' ');
+                    proof_source.push_str(RUNTIME_MARKER);
+                    proof_source.push(' ');
+                    proof_segment_start = token.span.end;
+                    runtime_markers += 1;
+                }
+            }
+            match token.kind {
+                TokenKind::LParen => {
+                    if typed_count != 0 { runtime_result_chain = false; }
+                    unsafe_parens.push(previous_call_is_safe == Some(false));
+                }
+                TokenKind::RParen => {
+                    if typed_count != 1 { runtime_result_chain = false; }
+                    unsafe_parens.pop()?;
+                }
+                TokenKind::Ident(ref name) if typed_count == 0
+                    && matches!(scan.peek(), Ok(t) if t.kind == TokenKind::LParen)
+                    && self.is_deferred_scalar_call(name)
+                    && self.fn_sigs.get(name).is_some_and(|sig| sig.params.len() == 1) => {},
+                TokenKind::Intrinsic(ref name) if typed_count == 0
+                    && matches!(scan.peek(), Ok(t) if t.kind == TokenKind::LParen)
+                    && matches!(name.as_str(), "abs" | "clz" | "ctz" | "pop_count" | "byte_swap" | "bit_reverse" | "likely" | "unlikely" | "black_box" | "fast_math")
+                    && self.is_deferred_scalar_intrinsic(name) => {},
+                _ => { runtime_result_chain = false; },
+            }
+            previous_call_is_safe = if self.is_grouped_typed_query_container(&token.kind, &scan) {
+                Some(true)
+            } else { self.is_safe_typed_call_container(&token.kind) };
+        }
+        if !complete { return None; }
+        let scopes = vec![params.iter().map(|(name, _, _)| name.clone()).chain(locals.iter().cloned()).collect()];
+        if !self.capture_assignment_template_expr(&masked, &scopes, &mut refs.constants, &mut refs.calls, &mut refs.local_types, &mut refs.value_query_names, &mut refs.needs_decl_context) { return None; }
+        // A checked typed runtime call returns ExprOut with no comptime value.
+        // Grouping, audited scalar operators, known scalar calls and selected
+        // intrinsics preserve that fact. Other constructs may fold a runtime
+        // input, so the bounded proof must inspect each enclosing expression.
+        Some((typed_count == 1 && runtime_result_chain) || (runtime_markers > 0 && marker_available
+            && self.runtime_marker_flows_through_calls(&proof_source, RUNTIME_MARKER, 0, &mut 256)))
+    }
+
     // Validate a call to an already instantiated typed runtime function. A
-    // simple parameter-dependent argument proves it cannot take the CTFE path;
-    // intrinsics may turn runtime values into comptime and do not count as proof.
-    fn capture_existing_typed_runtime_call(&self, name: &str, scan: &mut Lexer, params: &[(String, Type, usize)], locals: &[String], refs: &mut DeferredScalarRefs) -> Option<()> {
+    // parameter-dependent scalar argument or an independently proven nested
+    // runtime typed result (possibly through grouping or selected unary calls)
+    // proves it cannot take the CTFE path. Other intrinsic expressions may
+    // produce comptime values and do not prove it.
+    fn capture_existing_typed_runtime_call(&self, name: &str, scan: &mut Lexer, params: &[(String, Type, usize)], locals: &[String], refs: &mut DeferredScalarRefs, remaining: &mut usize, depth: usize, max_depth: usize) -> Option<()> {
+        if depth > max_depth { return None; }
+        *remaining = remaining.checked_sub(1)?;
         let Some(UserAtFnDef::Typed { params: typed_params, force_comptime: false, runtime_fn_cache: Some(runtime), .. }) = self.user_at_fns.get(name) else { return None; };
-        if typed_params.is_empty() || typed_params.len() > 128 || typed_params.iter().any(|p| p.2)
-            || !self.fn_sigs.contains_key(runtime) { return None; }
+        if typed_params.is_empty() || typed_params.len() > 128 || !self.fn_sigs.contains_key(runtime) { return None; }
+        let sig = self.fn_sigs.get(runtime)?;
+        let static_mask: Vec<_> = typed_params.iter().map(|p| p.2).collect();
+        if sig.comptime_params != static_mask || sig.params.len() != typed_params.len() { return None; }
         if scan.next_token().ok()?.kind != TokenKind::LParen { return None; }
         let mut has_runtime_argument = false;
-        let scopes = vec![params.iter().map(|(name, _, _)| name.clone()).chain(locals.iter().cloned()).collect()];
-        for (i, _) in typed_params.iter().enumerate() {
+        let mut static_values = Vec::new();
+        for (i, typed_param) in typed_params.iter().enumerate() {
             if i > 0 && scan.next_token().ok()?.kind != TokenKind::Comma { return None; }
             let start = scan.peek().ok()?.span.start;
             let mut end = crate::lazy_syntax::expression_end(scan.clone())?;
             let boundary = end.peek().ok()?.clone();
             if !matches!(boundary.kind, TokenKind::Comma | TokenKind::RParen) { return None; }
             let source = end.source_slice(start, boundary.span.start);
-            // Intrinsics may produce comptime results even from runtime input.
-            // Capture them normally, but do not use their argument as proof that
-            // the typed call is runtime; another argument must provide that proof.
+            if typed_param.2 {
+                // Accept literal integers and booleans or a captured scalar
+                // constant that cannot be shadowed by a parameter or local.
+                // Do not interpret expressions or interpolated strings.
+                let mut literal = Lexer::new(source);
+                let value = match literal.next_token().ok()?.kind {
+                    TokenKind::Int(v) => crate::futamura::StaticVal::Int(v),
+                    TokenKind::True => crate::futamura::StaticVal::Bool(true),
+                    TokenKind::False => crate::futamura::StaticVal::Bool(false),
+                    TokenKind::Ident(ref name) if self.deferred_constants.is_none()
+                        && !params.iter().any(|(p, _, _)| p == name) && !locals.contains(name)
+                        && self.capture_scalar_constant(name, &mut refs.constants) =>
+                        Self::comptime_to_static_val(refs.constants.get(name)?)?,
+                    TokenKind::Minus => match literal.next_token().ok()?.kind {
+                        TokenKind::Int(v) => crate::futamura::StaticVal::Int(v.checked_neg()?),
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                if literal.next_token().ok()?.kind != TokenKind::Eof { return None; }
+                static_values.push(value);
+                *scan = end;
+                continue;
+            }
+            // Some intrinsics produce comptime results even from runtime input.
+            // Capture the expression, and prove runtime only through audited
+            // operations that preserve non-comptime values.
             let mut probe = Lexer::new(source);
             let mut has_intrinsic = false;
             let mut probe_finished = false;
@@ -5662,7 +6693,10 @@ impl SinglePassCompiler {
             }
             if !probe_finished { return None; }
             if has_intrinsic {
-                if !self.capture_assignment_template_expr(source, &scopes, &mut refs.constants, &mut refs.calls, &mut refs.local_types, &mut refs.value_query_names, &mut refs.needs_decl_context) { return None; }
+                // A direct nested runtime typed result, optionally grouped or
+                // passed through known scalar calls or selected unary intrinsics,
+                // proves runtime. Other expressions may fold runtime inputs.
+                has_runtime_argument |= self.capture_composed_typed_argument(source, params, locals, refs, remaining, depth, max_depth)?;
                 *scan = end;
                 continue;
             }
@@ -5690,13 +6724,22 @@ impl SinglePassCompiler {
             *scan = end;
         }
         if !has_runtime_argument || scan.next_token().ok()?.kind != TokenKind::RParen { return None; }
+        if !static_values.is_empty() {
+            // Mixed calls normally generate a visible Futamura function. A
+            // lazy caller may only reuse a projection created earlier, so it
+            // cannot change declaration order or @has_fn results.
+            let hash = crate::futamura::StaticVal::fnv1a_hash_slice(&static_values);
+            let key = format!("{runtime}:{static_mask:?}:{hash:016x}");
+            let target = self.futamura_cache.get(&key)?;
+            if !self.fn_sigs.contains_key(target) { return None; }
+        }
         Some(())
     }
 
     // Eligible bodies contain a single return expression. Mask each validated
     // runtime call before capturing surrounding references, without executing or
     // instantiating anything during the speculative scan.
-    fn skip_existing_typed_runtime_body(&mut self, params: &[(String, Type, usize)], locals: &[String]) -> Option<DeferredScalarRefs> {
+    fn skip_existing_typed_runtime_body(&mut self, params: &[(String, Type, usize)], locals: &[String], max_depth: usize) -> Option<DeferredScalarRefs> {
         let mut scan = self.lexer.clone();
         if scan.next_token().ok()?.kind != TokenKind::LBrace { return None; }
         if scan.next_token().ok()?.kind != TokenKind::Return { return None; }
@@ -5714,6 +6757,7 @@ impl SinglePassCompiler {
         let mut masked = String::new();
         let mut segment_start = first.span.start;
         let mut call_count = 0usize;
+        let mut remaining_calls = 16usize;
         let mut complete = false;
         for _ in 0..1024 {
             let token = scan.peek().ok()?.clone();
@@ -5724,7 +6768,7 @@ impl SinglePassCompiler {
                     if parens_are_unsafe_calls.iter().any(|&unsafe_call| unsafe_call) || call_count >= 16 { return None; }
                     masked.push_str(scan.source_slice(segment_start, token.span.start));
                     masked.push_str(" 0 ");
-                    self.capture_existing_typed_runtime_call(name, &mut scan, params, locals, &mut refs)?;
+                    self.capture_existing_typed_runtime_call(name, &mut scan, params, locals, &mut refs, &mut remaining_calls, 1, max_depth)?;
                     segment_start = scan.peek().ok()?.span.start;
                     call_count += 1;
                     previous_call_is_safe = None;
@@ -5736,17 +6780,9 @@ impl SinglePassCompiler {
                 TokenKind::RParen => { parens_are_unsafe_calls.pop()?; },
                 _ => {},
             }
-            previous_call_is_safe = match &token.kind {
-                TokenKind::Ident(name) => Some(self.is_deferred_scalar_call(name)),
-                TokenKind::Intrinsic(name) => Some(matches!(name.as_str(),
-                    "abs" | "clz" | "ctz" | "pop_count" | "byte_swap" | "bit_reverse"
-                    | "likely" | "unlikely" | "min" | "max" | "rotl" | "rotr" | "sat_add" | "sat_sub"
-                    | "wrap_add" | "wrap_sub" | "wrap_mul" | "overflow_add" | "overflow_sub" | "overflow_mul"
-                    | "div_trunc" | "div_floor" | "div_exact" | "mod_floor" | "sqrt" | "fma"
-                    | "clamp" | "select" | "fast_math" | "ulp_bound" | "black_box")
-                    && self.is_deferred_scalar_intrinsic(name)),
-                _ => None,
-            };
+            previous_call_is_safe = if self.is_grouped_typed_query_container(&token.kind, &scan) {
+                Some(true)
+            } else { self.is_safe_typed_call_container(&token.kind) };
         }
         if !complete || call_count == 0 || !parens_are_unsafe_calls.is_empty() || segment_start > expression_boundary.span.start { return None; }
         masked.push_str(scan.source_slice(segment_start, expression_boundary.span.start));
@@ -5760,7 +6796,7 @@ impl SinglePassCompiler {
 
     // The synthetic return reuses the same conservative typed-call scanner for
     // initializers and final returns. Its lexer is always restored on failure.
-    fn capture_typed_prefix_expression(&mut self, source: &str, params: &[(String, Type, usize)], locals: &[String]) -> Option<DeferredScalarRefs> {
+    fn capture_typed_prefix_expression(&mut self, source: &str, params: &[(String, Type, usize)], locals: &[String], max_depth: usize) -> Option<DeferredScalarRefs> {
         if !source.contains('@') { return None; }
         let mut lexer = Lexer::new(source);
         let mut has_typed = false;
@@ -5777,12 +6813,171 @@ impl SinglePassCompiler {
         if !finished || !has_typed { return None; }
         let fake = format!("{{ return {source} }}");
         let original = std::mem::replace(&mut self.lexer, Lexer::new(&fake));
-        let result = self.skip_existing_typed_runtime_body(params, locals);
+        let result = self.skip_existing_typed_runtime_body(params, locals, max_depth);
         self.lexer = original;
         result
     }
 
-    // Scan a bounded prefix of `let` bindings. Earlier locals must not shadow
+    // Recognize bounded straight-line typed-call templates without actually
+    // expanding them or changing the real hygiene counter. Assignments,
+    // control flow and ambiguous arguments stay on the eager path.
+    fn capture_typed_statement_wrapper(&mut self, scan: &Lexer, params: &[(String, Type, usize)], locals: &[String]) -> Option<(Lexer, DeferredScalarRefs)> {
+        let mut state = TypedWrapperScan { stack: Vec::new(), token_budget: 4096, byte_budget: 131072, statements: 0 };
+        self.capture_typed_statement_wrapper_inner(scan, params, locals, &mut state)
+    }
+
+    fn capture_typed_statement_wrapper_inner(&mut self, scan: &Lexer, params: &[(String, Type, usize)], locals: &[String], state: &mut TypedWrapperScan) -> Option<(Lexer, DeferredScalarRefs)> {
+        let mut probe = scan.clone();
+        let TokenKind::Intrinsic(name) = probe.next_token().ok()?.kind else { return None; };
+        // The final typed invocation itself consumes one expansion-depth
+        // slot, so at most 15 template wrappers can surround it.
+        if state.stack.len() >= 15 || state.stack.contains(&name) { return None; }
+        state.stack.push(name);
+        let result = self.capture_typed_statement_wrapper_body(scan, params, locals, state);
+        state.stack.pop();
+        result
+    }
+
+    fn capture_typed_statement_wrapper_body(&mut self, scan: &Lexer, params: &[(String, Type, usize)], locals: &[String], state: &mut TypedWrapperScan) -> Option<(Lexer, DeferredScalarRefs)> {
+        let mut call = scan.clone();
+        let TokenKind::Intrinsic(name) = call.next_token().ok()?.kind else { return None; };
+        let Some(UserAtFnDef::Template { params: template_params, body_src, is_expr: false }) = self.user_at_fns.get(&name).cloned() else { return None; };
+        if template_params.len() > 128 || body_src.len() > 8192 || call.next_token().ok()?.kind != TokenKind::LParen { return None; }
+        let mut args = Vec::new();
+        let mut budget = 1024usize;
+        while !matches!(call.peek(), Ok(t) if t.kind == TokenKind::RParen) {
+            let mut parts = Vec::new();
+            let mut depth = 0usize;
+            loop {
+                let next = call.peek().ok()?;
+                if depth == 0 && matches!(next.kind, TokenKind::Comma | TokenKind::RParen) { break; }
+                budget = budget.checked_sub(1)?;
+                state.token_budget = state.token_budget.checked_sub(1)?;
+                let token = call.next_token().ok()?;
+                match token.kind {
+                    TokenKind::LParen => { depth = depth.checked_add(1)?; if depth > 64 { return None; } }
+                    TokenKind::RParen if depth > 0 => depth -= 1,
+                    TokenKind::Eof | TokenKind::LBrace | TokenKind::RBrace | TokenKind::LBracket | TokenKind::RBracket => return None,
+                    _ => {},
+                }
+                parts.push(Self::token_to_source(&token.kind));
+            }
+            if parts.is_empty() { return None; }
+            args.push(parts.join(" "));
+            if args.len() > template_params.len() { return None; }
+            if matches!(call.peek(), Ok(t) if t.kind == TokenKind::Comma) { call.next_token().ok()?; }
+            else { break; }
+        }
+        if args.len() != template_params.len() || call.next_token().ok()?.kind != TokenKind::RParen { return None; }
+        let boundary = call.peek().ok()?.clone();
+        if !boundary.had_newline && !matches!(boundary.kind, TokenKind::Semi | TokenKind::RBrace) { return None; }
+        let mut body = Lexer::new(&body_src);
+        let mut pieces = Vec::new();
+        let mut expanded_bytes = 0usize;
+        let mut closed = false;
+        for _ in 0..1024 {
+            state.token_budget = state.token_budget.checked_sub(1)?;
+            let token = body.next_token().ok()?;
+            if token.kind == TokenKind::Eof { closed = true; break; }
+            if token.had_newline {
+                expanded_bytes = expanded_bytes.checked_add(2)?;
+                state.byte_budget = state.byte_budget.checked_sub(2)?;
+                if expanded_bytes > 32768 { return None; }
+                pieces.push("\n".to_owned());
+            }
+            let piece = match &token.kind {
+                TokenKind::Ident(n) if template_params.contains(n) => args[template_params.iter().position(|p| p == n)?].clone(),
+                _ => Self::token_to_source(&token.kind),
+            };
+            expanded_bytes = expanded_bytes.checked_add(piece.len() + 1)?;
+            state.byte_budget = state.byte_budget.checked_sub(piece.len() + 1)?;
+            if expanded_bytes > 32768 { return None; }
+            pieces.push(piece);
+        }
+        if !closed { return None; }
+        let expanded = pieces.join(" ");
+        if expanded.len() > 32768 { return None; }
+        let mut lex = Lexer::new(&expanded);
+        if lex.next_token().ok()?.kind != TokenKind::LBrace { return None; }
+        let mut refs = DeferredScalarRefs { calls: HashSet::new(), constants: HashMap::new(), local_types: HashMap::new(), value_query_names: HashSet::new(), needs_decl_context: false };
+        let mut captured = false;
+        let mut block_depth = 1usize;
+        loop {
+            let first = lex.peek().ok()?.clone();
+            if first.kind == TokenKind::RBrace {
+                lex.next_token().ok()?;
+                block_depth = block_depth.checked_sub(1)?;
+                if block_depth == 0 { break; }
+                continue;
+            }
+            if first.kind == TokenKind::LBrace {
+                block_depth = block_depth.checked_add(1)?;
+                if block_depth > 32 { return None; }
+                lex.next_token().ok()?;
+                continue;
+            }
+            if first.kind == TokenKind::Semi { lex.next_token().ok()?; continue; }
+            state.statements = state.statements.checked_add(1)?;
+            if state.statements > 128 { return None; }
+            let (mut end, found) = match &first.kind {
+                TokenKind::Intrinsic(inner) if matches!(self.user_at_fns.get(inner), Some(UserAtFnDef::Typed { .. })) => {
+                    let mut end = crate::lazy_syntax::expression_end(lex)?;
+                    let expr_end = end.peek().ok()?.clone();
+                    let source = &expanded[first.span.start as usize..expr_end.span.start as usize];
+                    let found = self.capture_typed_prefix_expression(source, params, locals, 16 - state.stack.len())?;
+                    captured = true;
+                    (end, found)
+                }
+                TokenKind::Intrinsic(inner) if matches!(self.user_at_fns.get(inner), Some(UserAtFnDef::Template { is_expr: false, .. })) => {
+                    let result = self.capture_typed_statement_wrapper_inner(&lex, params, locals, state)?;
+                    captured = true;
+                    result
+                }
+                TokenKind::Intrinsic(_) | TokenKind::Ident(_) if matches!(&first.kind, TokenKind::Intrinsic(_) ) || matches!(&first.kind, TokenKind::Ident(name) if self.is_deferred_scalar_call(name)) => {
+                    let mut end = crate::lazy_syntax::expression_end(lex)?;
+                    let expr_end = end.peek().ok()?.clone();
+                    let source = &expanded[first.span.start as usize..expr_end.span.start as usize];
+                    if let Some(found) = self.capture_typed_prefix_expression(source, params, locals, 16 - state.stack.len()) {
+                        captured = true;
+                        (end, found)
+                    } else {
+                        // A failed typed-call proof must never fall through to
+                        // the more general scanner (which can consume whole
+                        // intrinsic arguments for reflection and type queries).
+                        let mut probe = Lexer::new(source);
+                        let mut finished = false;
+                        for _ in 0..1024 {
+                            match probe.next_token().ok()?.kind {
+                                TokenKind::Eof => { finished = true; break; }
+                                TokenKind::Intrinsic(n) if matches!(self.user_at_fns.get(&n), Some(UserAtFnDef::Typed { .. })) => return None,
+                                _ => {},
+                            }
+                        }
+                        if !finished { return None; }
+                        let scopes = vec![params.iter().map(|(name, _, _)| name.clone()).chain(locals.iter().cloned()).collect()];
+                        let mut found = DeferredScalarRefs { calls: HashSet::new(), constants: HashMap::new(), local_types: HashMap::new(), value_query_names: HashSet::new(), needs_decl_context: false };
+                        if !self.capture_assignment_template_expr(source, &scopes, &mut found.constants, &mut found.calls, &mut found.local_types, &mut found.value_query_names, &mut found.needs_decl_context) { return None; }
+                        (end, found)
+                    }
+                }
+                _ => return None,
+            };
+            let boundary = end.peek().ok()?.clone();
+            if boundary.kind == TokenKind::Semi { end.next_token().ok()?; }
+            else if !boundary.had_newline && boundary.kind != TokenKind::RBrace { return None; }
+            refs.calls.extend(found.calls);
+            refs.constants.extend(found.constants);
+            refs.local_types.extend(found.local_types);
+            refs.value_query_names.extend(found.value_query_names);
+            refs.needs_decl_context |= found.needs_decl_context;
+            lex = end;
+        }
+        if !captured || lex.next_token().ok()?.kind != TokenKind::Eof { return None; }
+        Some((call, refs))
+    }
+
+    // Scan a bounded straight-line prefix of `let` bindings and typed calls.
+    // Earlier locals must not shadow
     // parameters or captured declarations. Earlier locals may be referenced,
     // but only an independent caller parameter can prove a call is runtime.
     // Mask only validated initializers, the final return, or the first control
@@ -5798,46 +6993,96 @@ impl SinglePassCompiler {
         let mut ranges = Vec::new();
         let mut previous_locals: Vec<String> = Vec::new();
         let mut unsafe_scope = false;
-        for _ in 0..32 {
-            if !matches!(scan.peek(), Ok(t) if t.kind == TokenKind::Let) { break; }
-            scan.next_token().ok()?;
-            if matches!(scan.peek(), Ok(t) if t.kind == TokenKind::Mut) { scan.next_token().ok()?; }
-            let TokenKind::Ident(name) = scan.next_token().ok()?.kind else { return None; };
-            if matches!(scan.peek(), Ok(t) if t.kind == TokenKind::Colon) {
+        // Straight-line lets and validated typed expression statements may
+        // alternate. Locals are recorded only after their initializer; any
+        // assignment, unrelated statement or control flow ends this scan.
+        let mut let_count = 0usize;
+        for _ in 0..48 {
+            if matches!(scan.peek(), Ok(t) if t.kind == TokenKind::Let) {
+                if let_count >= 32 { return None; }
+                let_count += 1;
                 scan.next_token().ok()?;
-                if !matches!(scan.next_token().ok()?.kind, TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr | TokenKind::Ident(_)) { return None; }
+                if matches!(scan.peek(), Ok(t) if t.kind == TokenKind::Mut) { scan.next_token().ok()?; }
+                let TokenKind::Ident(name) = scan.next_token().ok()?.kind else { return None; };
+                if matches!(scan.peek(), Ok(t) if t.kind == TokenKind::Colon) {
+                    scan.next_token().ok()?;
+                    if !matches!(scan.next_token().ok()?.kind, TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr | TokenKind::Ident(_)) { return None; }
+                }
+                if scan.next_token().ok()?.kind != TokenKind::Eq { return None; }
+                let init_start = scan.peek().ok()?.span.start;
+                let mut init_end = crate::lazy_syntax::expression_end(scan.clone())?;
+                let boundary = init_end.peek().ok()?.clone();
+                if !boundary.had_newline && !matches!(boundary.kind, TokenKind::Semi | TokenKind::RBrace) { return None; }
+                let init = self.lexer.source_slice(init_start, boundary.span.start).to_owned();
+                let init_refs = self.capture_typed_prefix_expression(&init, params, &previous_locals, 16);
+                if let Some(found) = init_refs {
+                    if unsafe_scope { return None; }
+                    if ranges.len() >= 16 { return None; }
+                    let masked_end = if boundary.had_newline {
+                        init_start.checked_add(u32::try_from(init.trim_end().len()).ok()?)?
+                    } else { boundary.span.start };
+                    ranges.push((init_start, masked_end));
+                    refs.calls.extend(found.calls);
+                    refs.constants.extend(found.constants);
+                    refs.local_types.extend(found.local_types);
+                    refs.value_query_names.extend(found.value_query_names);
+                    refs.needs_decl_context |= found.needs_decl_context;
+                }
+                // A local may shadow free bindings hidden inside an intrinsic or a
+                // called template, so fail closed rather than resolve it as a global.
+                unsafe_scope |= params.iter().any(|(p, _, _)| p == &name)
+                    || self.consts.contains_key(&name) || self.fn_sigs.contains_key(&name)
+                    || self.generic_fns.contains_key(&name) || self.macros.contains_key(&name)
+                    || self.struct_names.contains(&name) || self.type_param_env.contains_key(&name)
+                    || self.enums.iter().any(|e| e.name == name) || self.devices.iter().any(|d| d.name == name)
+                    || Type::parse_zig_width_type(&name).ok().flatten().is_some()
+                    || crate::std_catalog::find_module_defining_type(&name).is_some();
+                previous_locals.push(name);
+                scan = init_end;
+                while matches!(scan.peek(), Ok(t) if t.kind == TokenKind::Semi) { scan.next_token().ok()?; }
+                continue;
             }
-            if scan.next_token().ok()?.kind != TokenKind::Eq { return None; }
-            let init_start = scan.peek().ok()?.span.start;
-            let mut init_end = crate::lazy_syntax::expression_end(scan.clone())?;
-            let boundary = init_end.peek().ok()?.clone();
-            if !boundary.had_newline && !matches!(boundary.kind, TokenKind::Semi | TokenKind::RBrace) { return None; }
-            let init = self.lexer.source_slice(init_start, boundary.span.start).to_owned();
-            let init_refs = self.capture_typed_prefix_expression(&init, params, &previous_locals);
-            if let Some(found) = init_refs {
-                if unsafe_scope { return None; }
-                if ranges.len() >= 16 { return None; }
-                ranges.push((init_start, boundary.span.start));
+            if !matches!(scan.peek(), Ok(t) if matches!(t.kind, TokenKind::Intrinsic(_))) { break; }
+            let first = scan.peek().ok()?.clone();
+            if let Some((mut end, found)) = self.capture_typed_statement_wrapper(&scan, params, &previous_locals) {
+                if unsafe_scope || ranges.len() >= 16 { return None; }
+                let boundary = end.peek().ok()?.clone();
+                // Preserve trailing whitespace/newlines between statements.
+                let source = self.lexer.source_slice(first.span.start, boundary.span.start);
+                let masked_end = first.span.start.checked_add(u32::try_from(source.trim_end().len()).ok()?)?;
+                ranges.push((first.span.start, masked_end));
                 refs.calls.extend(found.calls);
                 refs.constants.extend(found.constants);
                 refs.local_types.extend(found.local_types);
                 refs.value_query_names.extend(found.value_query_names);
                 refs.needs_decl_context |= found.needs_decl_context;
+                if boundary.kind == TokenKind::Semi { end.next_token().ok()?; }
+                else if !boundary.had_newline { break; }
+                scan = end;
+                continue;
             }
-            // A local may shadow free bindings hidden inside an intrinsic or a
-            // called template, so fail closed rather than resolve it as a global.
-            unsafe_scope |= params.iter().any(|(p, _, _)| p == &name)
-                || self.consts.contains_key(&name) || self.fn_sigs.contains_key(&name)
-                || self.generic_fns.contains_key(&name) || self.macros.contains_key(&name)
-                || self.struct_names.contains(&name) || self.type_param_env.contains_key(&name)
-                || self.enums.iter().any(|e| e.name == name) || self.devices.iter().any(|d| d.name == name)
-                || Type::parse_zig_width_type(&name).ok().flatten().is_some()
-                || crate::std_catalog::find_module_defining_type(&name).is_some();
-            previous_locals.push(name);
-            scan = init_end;
-            while matches!(scan.peek(), Ok(t) if t.kind == TokenKind::Semi) { scan.next_token().ok()?; }
+            let mut expr_end = crate::lazy_syntax::expression_end(scan.clone())?;
+            let boundary = expr_end.peek().ok()?.clone();
+            if !boundary.had_newline && !matches!(boundary.kind, TokenKind::Semi | TokenKind::RBrace) { break; }
+            let source = self.lexer.source_slice(first.span.start, boundary.span.start).to_owned();
+            // Keep the whitespace separating newline-terminated statements in
+            // the masked body, including when it follows a trailing comment.
+            let masked_end = if boundary.had_newline {
+                first.span.start.checked_add(u32::try_from(source.trim_end().len()).ok()?)?
+            } else { boundary.span.start };
+            let Some(found) = self.capture_typed_prefix_expression(&source, params, &previous_locals, 16) else { break; };
+            if unsafe_scope || ranges.len() >= 16 { return None; }
+            ranges.push((first.span.start, masked_end));
+            refs.calls.extend(found.calls);
+            refs.constants.extend(found.constants);
+            refs.local_types.extend(found.local_types);
+            refs.value_query_names.extend(found.value_query_names);
+            refs.needs_decl_context |= found.needs_decl_context;
+            if boundary.kind == TokenKind::Semi { expr_end.next_token().ok()?; }
+            else if !boundary.had_newline { break; }
+            scan = expr_end;
         }
-        // A first control header after the let prefix is still evaluated before
+        // The first control header after the straight-line prefix is evaluated before
         // branch narrowing or loop-variable binding. Later headers are excluded:
         // equality facts can turn an immutable runtime parameter into comptime.
         if matches!(scan.peek(), Ok(t) if matches!(t.kind, TokenKind::If | TokenKind::While | TokenKind::For)) {
@@ -5855,7 +7100,7 @@ impl SinglePassCompiler {
                     if !matches!(boundary.kind, TokenKind::DotDot | TokenKind::DotDotEq) { return None; }
                 } else if boundary.kind != TokenKind::LBrace { return None; }
                 let source = self.lexer.source_slice(first.span.start, boundary.span.start).to_owned();
-                if let Some(found) = self.capture_typed_prefix_expression(&source, params, &previous_locals) {
+                if let Some(found) = self.capture_typed_prefix_expression(&source, params, &previous_locals, 16) {
                     // A trailing bare name before `{` can later resolve as a
                     // struct literal; masking it must not hide that ambiguity.
                     if unsafe_scope || ranges.len() >= 16 || (index + 1 == bounds && Self::scalar_source_may_end_in_bare_name(&source)) { return None; }
@@ -5868,26 +7113,6 @@ impl SinglePassCompiler {
                 }
                 header = expr_end;
                 if index + 1 < bounds { header.next_token().ok()?; }
-            }
-        }
-        // The first expression statement also executes before any flow
-        // refinement. Do not scan past it: subsequent statements may mutate
-        // parameters, and a branch can change comptime classification.
-        if matches!(scan.peek(), Ok(t) if matches!(t.kind, TokenKind::Intrinsic(_))) {
-            let first = scan.peek().ok()?.clone();
-            let mut expr_end = crate::lazy_syntax::expression_end(scan.clone())?;
-            let boundary = expr_end.peek().ok()?.clone();
-            if boundary.had_newline || matches!(boundary.kind, TokenKind::Semi | TokenKind::RBrace) {
-                let source = self.lexer.source_slice(first.span.start, boundary.span.start).to_owned();
-                if let Some(found) = self.capture_typed_prefix_expression(&source, params, &previous_locals) {
-                    if unsafe_scope || ranges.len() >= 16 { return None; }
-                    ranges.push((first.span.start, boundary.span.start));
-                    refs.calls.extend(found.calls);
-                    refs.constants.extend(found.constants);
-                    refs.local_types.extend(found.local_types);
-                    refs.value_query_names.extend(found.value_query_names);
-                    refs.needs_decl_context |= found.needs_decl_context;
-                }
             }
         }
         // A final return may reference the same preceding locals. Only mask a
@@ -5903,7 +7128,7 @@ impl SinglePassCompiler {
                 if matches!(boundary.kind, TokenKind::Semi) { expr_end.next_token().ok()?; }
                 if matches!(expr_end.peek(), Ok(t) if t.kind == TokenKind::RBrace) {
                     let source = self.lexer.source_slice(first.span.start, boundary.span.start).to_owned();
-                    if let Some(found) = self.capture_typed_prefix_expression(&source, params, &previous_locals) {
+                    if let Some(found) = self.capture_typed_prefix_expression(&source, params, &previous_locals, 16) {
                         if unsafe_scope || ranges.len() >= 16 { return None; }
                         ranges.push((first.span.start, boundary.span.start));
                         refs.calls.extend(found.calls);
@@ -5937,13 +7162,80 @@ impl SinglePassCompiler {
         Some(refs)
     }
 
+    // Restrict early preparation to primitive signatures and a single scalar
+    // return. Other typed bodies may depend on caller state, expand templates,
+    // or have effects while being parsed and require the normal eager path.
+    fn first_typed_helper_is_context_safe(&self, params: &[(String, String, bool)], ret: &Option<String>, body: &str) -> bool {
+        let primitive = |src: &str| {
+            let mut lexer = Lexer::new(src);
+            matches!(lexer.next_token(), Ok(t) if matches!(t.kind, TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr))
+                && matches!(lexer.next_token(), Ok(t) if t.kind == TokenKind::Eof)
+        };
+        if !params.iter().all(|(_, ty, _)| primitive(ty)) || !ret.as_ref().is_some_and(|ty| primitive(ty)) { return false; }
+        let mut scan = Lexer::new(body);
+        if !matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::LBrace)
+            || !matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::Return) { return false; }
+        let mut end = match crate::lazy_syntax::expression_end(scan.clone()) { Some(end) => end, None => return false };
+        let boundary = match end.peek() { Ok(t) => t.span.start, Err(_) => return false };
+        let mut count = 0usize;
+        loop {
+            let token = match scan.next_token() { Ok(t) => t, Err(_) => return false };
+            if token.span.start >= boundary { break; }
+            count += 1;
+            if count > 1024 { return false; }
+            match token.kind {
+                TokenKind::Ident(ref name) if !matches!(scan.peek(), Ok(t) if t.kind == TokenKind::LParen)
+                    && (params.iter().any(|p| &p.0 == name) || self.capture_scalar_constant(name, &mut HashMap::new())) => {},
+                ref kind if Self::scalar_expression_token(kind) => {},
+                _ => return false,
+            }
+        }
+        if count == 0 { return false; }
+        if matches!(end.peek(), Ok(t) if t.kind == TokenKind::Semi) && end.next_token().is_err() { return false; }
+        matches!(end.next_token(), Ok(t) if t.kind == TokenKind::RBrace)
+            && matches!(end.next_token(), Ok(t) if t.kind == TokenKind::Eof)
+    }
+
+    // A direct first typed call with only caller parameters has no argument
+    // parsing effects and necessarily takes the runtime path. Prepare its
+    // helper at the original declaration point, before deferring the caller.
+    // This deliberately does not attempt speculative parsing of expressions,
+    // nested calls, locals, or any other source that could have effects.
+    fn prepare_direct_first_typed_runtime_call(&mut self, params: &[(String, Type, usize)]) -> Result<(), Diagnostic> {
+        let candidate = (|| -> Option<(String, String, Span)> {
+            let mut scan = self.lexer.clone();
+            if scan.next_token().ok()?.kind != TokenKind::LBrace || scan.next_token().ok()?.kind != TokenKind::Return { return None; }
+            let call = scan.next_token().ok()?;
+            if call.had_newline { return None; }
+            let TokenKind::Intrinsic(name) = call.kind else { return None; };
+            let Some(UserAtFnDef::Typed { params: typed_params, ret_type_src, body_src, force_comptime: false, runtime_fn_cache: None, tail_src, .. }) = self.user_at_fns.get(&name) else { return None; };
+            if typed_params.is_empty() || typed_params.len() > 128 || typed_params.iter().any(|p| p.2)
+                || !self.first_typed_helper_is_context_safe(typed_params, ret_type_src, body_src)
+                || self.fn_sigs.contains_key(&format!("__user_at_fn__{name}")) { return None; }
+            if scan.next_token().ok()?.kind != TokenKind::LParen { return None; }
+            for i in 0..typed_params.len() {
+                if i > 0 && scan.next_token().ok()?.kind != TokenKind::Comma { return None; }
+                let arg = scan.next_token().ok()?;
+                if !matches!(arg.kind, TokenKind::Ident(ref n) if params.iter().any(|(p, _, _)| p == n)) { return None; }
+            }
+            if scan.next_token().ok()?.kind != TokenKind::RParen { return None; }
+            if matches!(scan.peek(), Ok(t) if t.kind == TokenKind::Semi) { scan.next_token().ok()?; }
+            if scan.next_token().ok()?.kind != TokenKind::RBrace { return None; }
+            Some((name, tail_src.clone(), call.span))
+        })();
+        if let Some((name, tail, span)) = candidate {
+            self.with_user_at_expansion(span, |this| this.ensure_typed_runtime_specialization(&name, &tail, None, span))?;
+        }
+        Ok(())
+    }
+
     // This is a lexical eligibility check, not a replacement for parsing or
     // type checking. Unsupported names and call targets stay eager.
     fn skip_scalar_body(&mut self, params: &[(String, Type, usize)]) -> Option<DeferredScalarRefs> {
         // Neither typed fast path is eligible before any runtime specialization
         // exists. Avoid re-scanning ordinary bodies in the common case.
         if self.user_at_fns.values().any(|def| matches!(def, UserAtFnDef::Typed { force_comptime: false, runtime_fn_cache: Some(_), .. })) {
-            if let Some(refs) = self.skip_existing_typed_runtime_body(params, &[]) { return Some(refs); }
+            if let Some(refs) = self.skip_existing_typed_runtime_body(params, &[], 16) { return Some(refs); }
             if let Some(refs) = self.skip_typed_runtime_prefix(params) { return Some(refs); }
         }
         self.skip_scalar_body_general(params)
@@ -5969,12 +7261,16 @@ impl SinglePassCompiler {
             // A for variable is visible in the body, not in either range bound.
             // Defer introducing it until the header's opening brace.
             let mut loop_header: Option<(String, usize, bool)> = None;
+            let mut pending_defer = false;
+            let mut defer_braces = Vec::new();
             let mut previous_ident = false;
             let mut previous_operand = false;
             let mut previous_kind: Option<TokenKind> = None;
             loop {
                 let statement_start = scan.clone();
                 let token = scan.next_token().ok()?;
+                if !defer_braces.is_empty() && matches!(token.kind, TokenKind::Return | TokenKind::Break | TokenKind::Continue | TokenKind::Defer | TokenKind::ErrDefer) { return None; }
+                if pending_defer && token.kind != TokenKind::LBrace { return None; }
                 if matches!(&token.kind, TokenKind::Intrinsic(n) if matches!(n.as_str(), "has_fn" | "has_const" | "has_type" | "option_or")) {
                     needs_decl_context = true;
                 }
@@ -6022,21 +7318,45 @@ impl SinglePassCompiler {
                 if previous_ident && matches!(token.kind, TokenKind::LParen | TokenKind::Not) { return None; }
                 // `&` is also unary borrow. Admit it only after a token that can
                 // end an operand; a borrow must use the ordinary eager path.
-                if token.kind == TokenKind::Amp && !previous_operand { return None; }
+                let unary_borrow = token.kind == TokenKind::Amp && !previous_operand;
                 previous_ident = matches!(token.kind, TokenKind::Ident(_));
                 previous_operand = matches!(token.kind, TokenKind::Ident(_) | TokenKind::Int(_) | TokenKind::FloatBits(_) | TokenKind::Str(_)
                     | TokenKind::True | TokenKind::False | TokenKind::RParen);
                 match token.kind {
+                    TokenKind::Amp if unary_borrow => {
+                        if !Self::skip_deferred_borrow(&mut scan, &scopes) { return None; }
+                        previous_ident = false;
+                        previous_operand = true;
+                        previous_kind = Some(TokenKind::RParen);
+                    }
+                    TokenKind::LBracket if self.skip_deferred_array_literal(&mut scan, &scopes, &mut constants, &mut calls, &mut local_types, &mut value_query_names, &mut needs_decl_context) => {
+                        previous_ident = false;
+                        previous_operand = true;
+                        previous_kind = Some(TokenKind::RParen);
+                    }
+                    TokenKind::New if self.skip_deferred_struct_literal(&mut scan, &scopes, &mut constants, &mut calls, &mut local_types, &mut value_query_names, &mut needs_decl_context) => {
+                        previous_ident = false;
+                        previous_operand = true;
+                        previous_kind = Some(TokenKind::RParen);
+                    }
+                    TokenKind::Defer => { pending_defer = matches!(scan.peek(), Ok(t) if t.kind == TokenKind::LBrace); }
                     TokenKind::LBrace => {
                         delimiters.push(TokenKind::LBrace);
+                        if pending_defer { defer_braces.push(delimiters.len()); pending_defer = false; }
                         let mut scope = HashSet::new();
                         if let Some((name, _, _)) = loop_header.take() { scope.insert(name); }
                         scopes.push(scope);
                     }
                     TokenKind::RBrace => {
+                        if defer_braces.last() == Some(&delimiters.len()) { defer_braces.pop(); }
                         if delimiters.pop()? != TokenKind::LBrace { return None; }
                         scopes.pop()?;
                         if scopes.is_empty() { break; }
+                    }
+                    TokenKind::Dot if matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::Await) => {
+                        previous_ident = false;
+                        previous_operand = true;
+                        previous_kind = Some(TokenKind::RParen);
                     }
                     TokenKind::LParen => delimiters.push(TokenKind::LParen),
                     TokenKind::RParen => {
@@ -6058,7 +7378,12 @@ impl SinglePassCompiler {
                         previous_operand = false;
                         previous_kind = Some(TokenKind::Comma);
                     }
-                    TokenKind::Intrinsic(ref name) if self.skip_simple_reflection(name, &mut scan) => {
+                    TokenKind::Intrinsic(ref name) if self.skip_deferred_special_intrinsic(name, &mut scan, &[], &mut calls, &mut local_types, &mut needs_decl_context) => {
+                        previous_ident = false;
+                        previous_operand = true;
+                        previous_kind = Some(TokenKind::RParen);
+                    }
+                    TokenKind::Intrinsic(ref name) if self.skip_simple_reflection(name, &mut scan, &mut local_types) => {
                         previous_ident = false;
                         previous_operand = true;
                         previous_kind = Some(TokenKind::RParen);
@@ -6074,8 +7399,17 @@ impl SinglePassCompiler {
                         previous_kind = Some(TokenKind::RParen);
                     }
                     TokenKind::Intrinsic(ref name) if self.accepts_deferred_intrinsic(name, scan.clone(), &scopes, &mut constants, &mut calls, &mut local_types, &mut value_query_names, &mut needs_decl_context) => {},
+                    TokenKind::Ident(ref name) if self.skip_deferred_enum_variant(name, &mut scan, &mut local_types) => {
+                        previous_ident = false;
+                        previous_operand = true;
+                        previous_kind = Some(TokenKind::RParen);
+                    }
+                    TokenKind::Ident(ref name) if self.skip_deferred_qualified_std(name, &mut scan) => {
+                        previous_ident = false;
+                    }
                     TokenKind::Ident(ref name) if scan.peek().ok()?.kind == TokenKind::LParen => {
-                        if !self.is_deferred_scalar_call(name) { return None; }
+                        if !self.is_deferred_scalar_call(name) && !self.is_deferred_aggregate_producer(name)
+                            && !self.is_deferred_async_call(name) && !self.is_deferred_std_call(name, scan.clone()) { return None; }
                         calls.insert(name.clone());
                         previous_ident = false;
                     }
@@ -6083,6 +7417,12 @@ impl SinglePassCompiler {
                     // local-name resolution. A struct introduced later could change
                     // the meaning of `if flag { ... }`; keep this case eager.
                     TokenKind::Ident(_) if scan.peek().ok()?.kind == TokenKind::LBrace => return None,
+                    TokenKind::Ident(ref name) if scopes.iter().rev().any(|scope| scope.contains(name))
+                        && self.skip_deferred_local_postfix(&mut scan, &scopes, &mut constants, &mut calls, &mut local_types, &mut value_query_names, &mut needs_decl_context) => {
+                        previous_ident = false;
+                        previous_operand = true;
+                        previous_kind = Some(TokenKind::RParen);
+                    }
                     TokenKind::Ident(ref name) if scopes.iter().rev().any(|scope| scope.contains(name)) => {},
                     TokenKind::Ident(ref name) if self.capture_scalar_constant(name, &mut constants) => {},
                     TokenKind::For => {
@@ -6107,11 +7447,7 @@ impl SinglePassCompiler {
                         let TokenKind::Ident(name) = scan.next_token().ok()?.kind else { return None; };
                         if scan.peek().ok()?.kind == TokenKind::Colon {
                             scan.next_token().ok()?;
-                            match scan.next_token().ok()?.kind {
-                                TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr => {},
-                                TokenKind::Ident(ref type_name) if self.capture_local_width_type(type_name, &mut local_types) => {},
-                                _ => return None,
-                            }
+                            if !self.skip_deferred_local_type(&mut scan, &mut local_types, 0) { return None; }
                         }
                         if scan.next_token().ok()?.kind != TokenKind::Eq { return None; }
                         // Syntax was checked by the independent body pass;
@@ -6143,6 +7479,18 @@ impl SinglePassCompiler {
                             can_end = matches!(next.kind, TokenKind::Ident(_) | TokenKind::Int(_) | TokenKind::FloatBits(_) | TokenKind::Str(_)
                                 | TokenKind::True | TokenKind::False | TokenKind::RParen);
                             match next.kind {
+                                TokenKind::LBracket if self.skip_deferred_array_literal(&mut scan, &scopes, &mut constants, &mut calls, &mut local_types, &mut value_query_names, &mut needs_decl_context) => {
+                                    init_ident = false;
+                                    can_end = true;
+                                }
+                                TokenKind::New if self.skip_deferred_struct_literal(&mut scan, &scopes, &mut constants, &mut calls, &mut local_types, &mut value_query_names, &mut needs_decl_context) => {
+                                    init_ident = false;
+                                    can_end = true;
+                                }
+                                TokenKind::Dot if matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::Await) => {
+                                    init_ident = false;
+                                    can_end = true;
+                                }
                                 TokenKind::LParen => delimiters.push(TokenKind::LParen),
                                 TokenKind::RParen => {
                                     if delimiters.len() <= initializer_depth || delimiters.pop()? != TokenKind::LParen { return None; }
@@ -6156,7 +7504,11 @@ impl SinglePassCompiler {
                                     init_ident = false;
                                     can_end = false;
                                 }
-                                TokenKind::Intrinsic(ref n) if self.skip_simple_reflection(n, &mut scan) => {
+                                TokenKind::Intrinsic(ref n) if self.skip_deferred_special_intrinsic(n, &mut scan, &[], &mut calls, &mut local_types, &mut needs_decl_context) => {
+                                    init_ident = false;
+                                    can_end = true;
+                                }
+                                TokenKind::Intrinsic(ref n) if self.skip_simple_reflection(n, &mut scan, &mut local_types) => {
                                     init_ident = false;
                                     can_end = true;
                                 }
@@ -6169,14 +7521,28 @@ impl SinglePassCompiler {
                                     can_end = true;
                                 }
                                 TokenKind::Intrinsic(ref n) if self.accepts_deferred_intrinsic(n, scan.clone(), &scopes, &mut constants, &mut calls, &mut local_types, &mut value_query_names, &mut needs_decl_context) => {},
+                                TokenKind::Ident(ref n) if self.skip_deferred_enum_variant(n, &mut scan, &mut local_types) => {
+                                    init_ident = false;
+                                    can_end = true;
+                                }
                                 TokenKind::Ident(ref n) if scan.peek().ok()?.kind == TokenKind::LParen => {
-                                    if !self.is_deferred_scalar_call(n) { return None; }
+                                    if !self.is_deferred_scalar_call(n) && !self.is_deferred_aggregate_producer(n)
+                                        && !self.is_deferred_async_call(n) && !self.is_deferred_std_call(n, scan.clone()) { return None; }
                                     calls.insert(n.clone());
                                     init_ident = false;
                                     can_end = false;
                                 }
+                                TokenKind::Ident(ref n) if scopes.iter().rev().any(|scope| scope.contains(n))
+                                    && self.skip_deferred_local_postfix(&mut scan, &scopes, &mut constants, &mut calls, &mut local_types, &mut value_query_names, &mut needs_decl_context) => {
+                                    init_ident = false;
+                                    can_end = true;
+                                }
                                 TokenKind::Ident(ref n) if scopes.iter().rev().any(|scope| scope.contains(n)) => {},
                                 TokenKind::Ident(ref n) if self.capture_scalar_constant(n, &mut constants) => {},
+                                TokenKind::Amp if !left_operand && Self::skip_deferred_borrow(&mut scan, &scopes) => {
+                                    init_ident = false;
+                                    can_end = true;
+                                }
                                 TokenKind::Amp if left_operand => {},
                                 TokenKind::Comma => {},
                                 ref kind if Self::scalar_expression_token(kind) => {},
@@ -6270,6 +7636,7 @@ impl SinglePassCompiler {
             (n, previous)
         }).collect();
         let previous_constants = self.deferred_constants.replace(deferred.constants);
+        let previous_std_calls = self.deferred_std_calls.replace(deferred.std_calls);
         let previous_value_queries = self.deferred_value_query_names.replace(deferred.value_query_names);
         let previous_decl_context = std::mem::replace(&mut self.deferred_decl_context, deferred.decl_context);
         let fn_start = self.deferred_decl_context.as_ref().map(|_| self.fn_sigs.keys().cloned().collect());
@@ -6277,9 +7644,10 @@ impl SinglePassCompiler {
         let original_source = deferred.lexer.shares_source_with(&self.root_lexer);
         let result = self.with_saved_fn_state("", |this| {
             this.lexer = deferred.lexer;
-            this.parse_fn_def_after_name(deferred.is_pure, false, false, deferred.fn_span, name.to_owned(), deferred.name_span)
+            this.parse_fn_def_after_name(deferred.is_pure, false, deferred.is_async, deferred.fn_span, name.to_owned(), deferred.name_span)
         });
         self.deferred_constants = previous_constants;
+        self.deferred_std_calls = previous_std_calls;
         self.deferred_value_query_names = previous_value_queries;
         self.deferred_decl_context = previous_decl_context;
         self.materialization_fn_start = previous_fn_start;
@@ -6665,6 +8033,7 @@ impl SinglePassCompiler {
             requires:requires_clauses,ensures:ensures_clauses.clone(),
         };
         let declaration_only=self.lexer.peek()?.kind==TokenKind::Semi;
+        let had_previous_declaration = self.function_declarations.contains_key(&name);
         if let Some(previous)=self.function_declarations.get_mut(&name) {
             if previous.declared_pure!=is_pure_kw || !previous.signature.declaration_matches(&signature) {
                 return Err(Diagnostic::error("E0112",format!("conflicting declaration of function `{name}`"),name_span,"signature, contracts or effect annotations differ"));
@@ -6693,22 +8062,50 @@ impl SinglePassCompiler {
         if let Some(tail) = deferred_tail {
             let signature = &self.fn_sigs[&name];
             let can_defer = name != "main" && !self.test_mode && !self.referenced_functions.contains(&name)
-                && !is_irq_safe_kw && !is_async_kw && !has_struct_abi
+                && !is_irq_safe_kw
                 && self.type_param_env.is_empty() && self.const_param_env.is_empty()
-                && signature.requires.is_empty() && ensures_clauses.is_empty()
+                // Preserve the established eager proof when a definition completes
+                // a prototype or is explicitly pure. Other standalone contract
+                // bodies can be checked on first use.
+                && (!(had_previous_declaration || is_pure_kw) || (signature.requires.is_empty() && ensures_clauses.is_empty()))
                 && !signature.comptime_params.iter().any(|&ct| ct)
-                && (Self::is_deferred_simple_type(&ret_ty) || ret_ty == Type::Void)
-                && sir_params.len() == self.locals.len() && sir_params.len() == self.scopes.len()
-                && sir_params.iter().all(|(_, ty, _)| Self::is_deferred_simple_type(ty));
+                && self.is_deferred_signature_type(&ret_ty) && !matches!(ret_ty, Type::Array(..))
+                && (!matches!(ret_ty, Type::Slice { .. }) || self.has_trivial_slice_return(self.lexer.clone(), &signature.params))
+                // Definitions completing reference-returning prototypes keep
+                // the existing eager escape/lifetime guarantee.
+                && !(had_previous_declaration && matches!(ret_ty, Type::Slice { .. } | Type::Ref(_)))
+                && (!is_async_kw || (!ret_ty.is_linear() && !matches!(ret_ty, Type::Slice { .. } | Type::Ref(_))))
+                && self.scopes.len() == signature.params.len()
+                && signature.params.iter().all(|(_, ty)| self.is_deferred_signature_type(ty) && (!is_async_kw || (!ty.is_linear() && !matches!(ty, Type::Slice { .. } | Type::Ref(_)))));
             if can_defer {
-                if let Some(mut type_bindings) = Self::scalar_signature_types(tail.clone(), &sir_params) {
+                let source_params: Vec<_> = self.scopes.iter().map(|v| (v.name.clone(), v.declared_ty.clone(), v.slot)).collect();
+                if let Some(mut type_bindings) = self.scalar_signature_types(tail.clone(), &source_params) {
                     let body_start = self.lexer.peek()?.span.start;
-                    if let Some(refs) = self.skip_scalar_body(&sir_params) {
+                    // Typed-runtime proofs assume scalar parameters and ABI.
+                    let has_aggregate_params = has_struct_abi || source_params.iter().any(|(_, ty, _)| !Self::is_deferred_simple_type(ty));
+                    let has_contracts = !signature.requires.is_empty() || !ensures_clauses.is_empty();
+                    if !has_aggregate_params && !has_contracts && !is_async_kw { self.prepare_direct_first_typed_runtime_call(&source_params)?; }
+                    let body_cursor = self.lexer.save_cursor();
+                    let refs = if has_aggregate_params || has_contracts || is_async_kw { self.skip_scalar_body_general(&source_params) } else { self.skip_scalar_body(&source_params) };
+                    // The resource API explicitly seals these operations in
+                    // pure functions, including unused definitions. Preserve
+                    // that existing guarantee while other effect diagnostics
+                    // continue to follow the established lazy policy.
+                    let impure_pure_body = is_pure_kw && refs.as_ref().is_some_and(|refs| refs.calls.iter().any(|call| {
+                        !self.fn_sigs.contains_key(call) && matches!(StdFn::resolve(None, call),
+                            Some(StdFn::EmptyBuf | StdFn::AllocBuf | StdFn::FreeBuf | StdFn::BufLen | StdFn::BufRead | StdFn::BufWrite
+                                | StdFn::BufFill | StdFn::BufCopy | StdFn::TryResizeBuf | StdFn::SliceFromBuf
+                                | StdFn::AtomicLoad | StdFn::AtomicStore | StdFn::AtomicFetchAdd | StdFn::AtomicCas))
+                    }));
+                    if impure_pure_body {
+                        self.lexer.restore_cursor(body_cursor);
+                    } else if let Some(refs) = refs {
                         let body_end = self.lexer.peek()?.span.start;
                         let may_use_hygiene = self.source_may_use_hygiene(
                             self.lexer.source_slice(body_start, body_end), &mut 4096);
                         type_bindings.extend(refs.local_types);
                         let decl_context = refs.needs_decl_context.then(|| DeferredDeclContext {
+                            impl_blocks: self.impl_blocks.clone(),
                             functions: self.fn_sigs.keys().cloned().collect(),
                             constants: self.consts.clone(),
                             types: self.structs.iter().map(|s| s.name.clone())
@@ -6716,9 +8113,11 @@ impl SinglePassCompiler {
                         });
                         let declaration_order = self.next_deferred_order;
                         self.next_deferred_order = self.next_deferred_order.saturating_add(1);
+                        let std_calls = refs.calls.iter().filter(|n| !self.fn_sigs.contains_key(*n)
+                            && !self.generic_fns.contains_key(*n) && StdFn::resolve(None, n).is_some()).cloned().collect();
                         self.deferred_scalar_functions.insert(name, DeferredScalarFunction {
-                            lexer: tail, fn_span, name_span, is_pure: is_pure_kw,
-                            called_functions: refs.calls, constants: refs.constants, type_bindings,
+                            lexer: tail, fn_span, name_span, is_pure: is_pure_kw, is_async: is_async_kw,
+                            called_functions: refs.calls, std_calls, constants: refs.constants, type_bindings,
                             value_query_names: refs.value_query_names, decl_context,
                             may_use_hygiene, declaration_order,
                         });
@@ -6997,9 +8396,9 @@ impl SinglePassCompiler {
             .with_fix("use `defer` for unconditional cleanup or change return type to `Result[T, E]`"));
         }
 
-        let body_src = if self.lexer.peek()?.kind == TokenKind::LBrace {
-            let (src, _) = self.capture_braced_source_slice()?;
-            src
+        let (body_src, body_start) = if self.lexer.peek()?.kind == TokenKind::LBrace {
+            let (src, span) = self.capture_braced_source_slice()?;
+            (src, span.start)
         } else {
             let start = self.lexer.peek()?.span.start;
             let mut end = start;
@@ -7020,7 +8419,7 @@ impl SinglePassCompiler {
                 end = t.span.end;
             }
             self.eat_optional_semi()?;
-            self.lexer.source_slice(start, end).to_string()
+            (self.lexer.source_slice(start, end).to_string(), start)
         };
 
         // Statically typecheck deferred body syntax immediately on a cloned scope snapshot so
@@ -7042,13 +8441,20 @@ impl SinglePassCompiler {
         self.scopes = saved_scopes;
         self.locals = saved_locals;
         self.pending_stmts = saved_pending;
-        check_res?;
+        check_res.map_err(|mut d| {
+            if !d.original_source_span {
+                d.span.start = d.span.start.saturating_add(body_start);
+                d.span.end = d.span.end.saturating_add(body_start);
+            }
+            d
+        })?;
 
         self.defers.push(crate::adt_generics::DeferEntry {
             scope_depth: self.scope_depth,
             is_errdefer,
             body_src,
             span: kw_tok.span,
+            body_start,
         });
         Ok(())
     }
@@ -7070,7 +8476,13 @@ impl SinglePassCompiler {
         };
         self.in_defer_depth -= 1;
         self.pending_stmts = saved_pending;
-        res
+        res.map_err(|mut d| {
+            if !d.original_source_span {
+                d.span.start = d.span.start.saturating_add(entry.body_start);
+                d.span.end = d.span.end.saturating_add(entry.body_start);
+            }
+            d
+        })
     }
 
     /// Emits registered `defer` (and optionally `errdefer`) blocks in strict LIFO order
@@ -10128,7 +11540,15 @@ impl SinglePassCompiler {
         Ok(ExprOut::simple(sir, Type::Int(clamped_iv), ct))
     }
 
+    // Intrinsic-heavy nested expressions are common in @fn arguments. Avoid
+    // retaining the large unary parser frame when no prefix operator is present.
     fn parse_unary(&mut self) -> Result<ExprOut, Diagnostic> {
+        if matches!(self.lexer.peek()?.kind, TokenKind::Intrinsic(_)) { self.parse_postfix() }
+        else { self.parse_unary_slow() }
+    }
+
+    #[inline(never)]
+    fn parse_unary_slow(&mut self) -> Result<ExprOut, Diagnostic> {
         let peek = self.lexer.peek()?.clone();
         match peek.kind {
             TokenKind::Star=>{
@@ -10365,7 +11785,16 @@ impl SinglePassCompiler {
     }
 
     fn parse_postfix(&mut self) -> Result<ExprOut, Diagnostic> {
-        let mut base = self.parse_primary()?;
+        let base = self.parse_primary()?;
+        let peek = self.lexer.peek()?;
+        if matches!(peek.kind, TokenKind::Dot)
+            || (!peek.had_newline && matches!(peek.kind, TokenKind::LBracket | TokenKind::Question)) {
+            self.parse_postfix_tail(base)
+        } else { Ok(base) }
+    }
+
+    #[inline(never)]
+    fn parse_postfix_tail(&mut self, mut base: ExprOut) -> Result<ExprOut, Diagnostic> {
         loop {
             let peek = self.lexer.peek()?;
             match peek.kind {
@@ -11567,6 +12996,15 @@ impl SinglePassCompiler {
     }
 
     fn parse_primary(&mut self) -> Result<ExprOut, Diagnostic> {
+        if matches!(self.lexer.peek()?.kind, TokenKind::Intrinsic(_)) {
+            let token = self.lexer.next_token()?;
+            let TokenKind::Intrinsic(name) = token.kind else { unreachable!() };
+            self.parse_intrinsic(&name, token.span)
+        } else { self.parse_primary_slow() }
+    }
+
+    #[inline(never)]
+    fn parse_primary_slow(&mut self) -> Result<ExprOut, Diagnostic> {
         let tok = self.lexer.next_token()?;
         match tok.kind {
             TokenKind::Unsafe => Err(Self::unsafe_forbidden_diag(tok.span)),
@@ -12025,7 +13463,442 @@ impl SinglePassCompiler {
             | "is_array" | "is_slice" | "is_struct" | "is_enum" | "is_linear" | "type_eq" | "array_len") {
             return self.parse_type_predicate_intrinsic(name, span);
         }
+        if matches!(name, "bit_cast" | "int_cast" | "truncate" | "float_cast" | "clz" | "ctz" | "pop_count" | "byte_swap" | "bit_reverse" | "abs"
+            | "rotl" | "rotr" | "min" | "max" | "sat_add" | "sat_sub" | "wrap_add" | "wrap_sub" | "wrap_mul"
+            | "overflow_add" | "overflow_sub" | "overflow_mul" | "clamp" | "sqrt" | "fma" | "select"
+            | "div_trunc" | "div_exact" | "div_floor" | "mod_floor") {
+            return self.parse_numeric_intrinsic(name, span);
+        }
         self.parse_builtin_intrinsic(name, span)
+    }
+
+    // Keep recursively nested scalar intrinsics out of the much larger builtin
+    // parser frame; typed @fn expansion depth must be checked before the host
+    // thread stack is exhausted. The lowering and bookkeeping are unchanged.
+    #[inline(never)]
+    fn parse_numeric_intrinsic(&mut self, name: &str, span: Span) -> Result<ExprOut, Diagnostic> {
+        self.expect(&TokenKind::LParen, "`(` after intrinsic")?;
+        let out = match name {
+            "bit_cast" => {
+                let dst_ty = self.parse_type()?;
+                self.expect(&TokenKind::Comma, "`,`")?;
+                let src = self.parse_expr()?;
+                let dst_sz = dst_ty.byte_size(&self.structs);
+                let src_sz = src.ty.byte_size(&self.structs);
+                if dst_sz != src_sz {
+                    return Err(Diagnostic::error(
+                        "E0100",
+                        format!(
+                            "`@bit_cast` size mismatch: `{}` is {dst_sz} bytes, `{}` is {src_sz} bytes",
+                            dst_ty.display(),
+                            src.ty.display()
+                        ),
+                        span,
+                        "types must have identical byte size",
+                    ));
+                }
+                if dst_ty.is_float() && src.ty.is_int() {
+                    if let Some(ComptimeVal::Int(bits)) = src.comptime {
+                        let cv = ComptimeVal::FloatBits(bits as u64);
+                        ExprOut::simple(SirExpr::FloatBits(bits as u64), dst_ty, Some(cv))
+                    } else {
+                        ExprOut::simple(
+                            SirExpr::StdCall {
+                                func: StdFn::BitsToFloat,
+                                args: vec![src.sir],
+                            },
+                            dst_ty,
+                            None,
+                        )
+                    }
+                } else if dst_ty.is_int() && src.ty.is_float() {
+                    if let Some(ComptimeVal::FloatBits(bits)) = src.comptime {
+                        let iv = bits as i64;
+                        ExprOut::simple(SirExpr::Int(iv), dst_ty, Some(ComptimeVal::Int(iv)))
+                    } else {
+                        ExprOut::simple(
+                            SirExpr::StdCall {
+                                func: StdFn::FloatToBits,
+                                args: vec![src.sir],
+                            },
+                            dst_ty,
+                            None,
+                        )
+                    }
+                } else {
+                    let wrapped = Self::wrap_sir_to_type(src.sir, &dst_ty);
+                    ExprOut::simple(wrapped, dst_ty, src.comptime)
+                }
+            }
+            "int_cast" | "truncate" => {
+                let dst_ty = self.parse_type()?;
+                self.expect(&TokenKind::Comma, "`,`")?;
+                let src = self.parse_expr()?;
+                let base_sir = if src.ty.is_float() {
+                    SirExpr::StdCall {
+                        func: StdFn::FloatToInt,
+                        args: vec![src.sir],
+                    }
+                } else {
+                    src.sir
+                };
+                let wrapped = Self::wrap_sir_to_type(base_sir, &dst_ty);
+                let ct = match (&wrapped, &src.comptime) {
+                    (SirExpr::Int(v), _) => Some(ComptimeVal::Int(*v)),
+                    (_, Some(ComptimeVal::FloatBits(b))) => {
+                        let iv = f64::from_bits(*b) as i64;
+                        if let SirExpr::Int(wv) = Self::wrap_sir_to_type(SirExpr::Int(iv), &dst_ty) {
+                            Some(ComptimeVal::Int(wv))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                let sir_final = if let Some(ComptimeVal::Int(v)) = ct {
+                    SirExpr::Int(v)
+                } else {
+                    wrapped
+                };
+                ExprOut::simple(sir_final, dst_ty, ct)
+            }
+            "float_cast" => {
+                let dst_ty = self.parse_type()?;
+                self.expect(&TokenKind::Comma, "`,`")?;
+                let src = self.parse_expr()?;
+                if src.ty.is_int() {
+                    if let Some(ComptimeVal::Int(v)) = src.comptime {
+                        let bits = (v as f64).to_bits();
+                        ExprOut::simple(
+                            SirExpr::FloatBits(bits),
+                            dst_ty,
+                            Some(ComptimeVal::FloatBits(bits)),
+                        )
+                    } else {
+                        ExprOut::simple(
+                            SirExpr::StdCall {
+                                func: StdFn::IntToFloat,
+                                args: vec![src.sir],
+                            },
+                            dst_ty,
+                            None,
+                        )
+                    }
+                } else {
+                    ExprOut::simple(src.sir, dst_ty, src.comptime)
+                }
+            }
+            "clz" | "ctz" | "pop_count" | "byte_swap" | "bit_reverse" | "abs" => {
+                let e = self.parse_expr()?;
+                let sfn = match name {
+                    "clz" => StdFn::Clz,
+                    "ctz" => StdFn::Ctz,
+                    "pop_count" => StdFn::Popcnt,
+                    "byte_swap" => StdFn::Bswap,
+                    "bit_reverse" => StdFn::ReverseBits,
+                    _ => StdFn::Abs,
+                };
+                if let Some(cv) = e.comptime.as_ref().and_then(|c| sfn.eval_comptime(std::slice::from_ref(c))) {
+                    let sir = self.comptime_val_to_sir(&cv);
+                    ExprOut::simple(sir, cv.to_type(), Some(cv))
+                } else {
+                    let sir = match sfn {
+                        StdFn::Clz => SirExpr::Lzcnt(Box::new(e.sir)),
+                        StdFn::Ctz => SirExpr::Tzcnt(Box::new(e.sir)),
+                        StdFn::Popcnt => SirExpr::Popcnt(Box::new(e.sir)),
+                        StdFn::Bswap => SirExpr::Bswap(Box::new(e.sir)),
+                        StdFn::Abs => SirExpr::Abs(Box::new(e.sir)),
+                        _ => SirExpr::StdCall {
+                            func: sfn,
+                            args: vec![e.sir],
+                        },
+                    };
+                    ExprOut::simple(sir, Type::int(), None)
+                }
+            }
+            "rotl" | "rotr" | "min" | "max" | "sat_add" | "sat_sub" | "wrap_add" | "wrap_sub"
+            | "wrap_mul" => {
+                let a = self.parse_expr()?;
+                self.expect(&TokenKind::Comma, "`,`")?;
+                let b = self.parse_expr()?;
+                if let (Some(ComptimeVal::Int(va)), Some(ComptimeVal::Int(vb))) =
+                    (&a.comptime, &b.comptime)
+                {
+                    let r = match name {
+                        "rotl" => (*va as u64).rotate_left((*vb & 63) as u32) as i64,
+                        "rotr" => (*va as u64).rotate_right((*vb & 63) as u32) as i64,
+                        "min" => (*va).min(*vb),
+                        "max" => (*va).max(*vb),
+                        "sat_add" => va.saturating_add(*vb),
+                        "sat_sub" => va.saturating_sub(*vb),
+                        "wrap_add" => va.wrapping_add(*vb),
+                        "wrap_sub" => va.wrapping_sub(*vb),
+                        _ => va.wrapping_mul(*vb),
+                    };
+                    ExprOut::simple(
+                        SirExpr::Int(r),
+                        Type::Int(Interval::exact(r)),
+                        Some(ComptimeVal::Int(r)),
+                    )
+                } else {
+                    let sir = match name {
+                        "rotl" => SirExpr::Rotl(Box::new(a.sir), Box::new(b.sir)),
+                        "rotr" => SirExpr::Rotr(Box::new(a.sir), Box::new(b.sir)),
+                        "min" => SirExpr::Min(Box::new(a.sir), Box::new(b.sir)),
+                        "max" => SirExpr::Max(Box::new(a.sir), Box::new(b.sir)),
+                        "sat_add" => SirExpr::StdCall {
+                            func: StdFn::SaturatingAdd,
+                            args: vec![a.sir, b.sir],
+                        },
+                        "sat_sub" => SirExpr::StdCall {
+                            func: StdFn::SaturatingSub,
+                            args: vec![a.sir, b.sir],
+                        },
+                        "wrap_add" => SirExpr::StdCall {
+                            func: StdFn::WrappingAdd,
+                            args: vec![a.sir, b.sir],
+                        },
+                        "wrap_sub" => SirExpr::StdCall {
+                            func: StdFn::WrappingAdd,
+                            args: vec![
+                                a.sir,
+                                SirExpr::StdCall {
+                                    func: StdFn::WrappingMul,
+                                    args: vec![b.sir, SirExpr::Int(-1)],
+                                },
+                            ],
+                        },
+                        _ => SirExpr::StdCall {
+                            func: StdFn::WrappingMul,
+                            args: vec![a.sir, b.sir],
+                        },
+                    };
+                    ExprOut::simple(sir, Type::int(), None)
+                }
+            }
+            "overflow_add" | "overflow_sub" | "overflow_mul" => {
+                let a = self.parse_expr()?;
+                self.expect(&TokenKind::Comma, "`,`")?;
+                let b = self.parse_expr()?;
+                if let (Some(ComptimeVal::Int(va)), Some(ComptimeVal::Int(vb))) =
+                    (&a.comptime, &b.comptime)
+                {
+                    let ov = match name {
+                        "overflow_add" => va.overflowing_add(*vb).1,
+                        "overflow_sub" => va.overflowing_sub(*vb).1,
+                        _ => va.overflowing_mul(*vb).1,
+                    };
+                    ExprOut::simple(SirExpr::Bool(ov), Type::Bool, Some(ComptimeVal::Bool(ov)))
+                } else {
+                    // Runtime signed overflow predicate: `wrapping != saturating`!
+                    let sat_fn = if name == "overflow_sub" {
+                        StdFn::SaturatingSub
+                    } else {
+                        StdFn::SaturatingAdd
+                    };
+                    let wrap_expr = match name {
+                        "overflow_add" => SirExpr::StdCall {
+                            func: StdFn::WrappingAdd,
+                            args: vec![a.sir.clone(), b.sir.clone()],
+                        },
+                        "overflow_sub" => SirExpr::StdCall {
+                            func: StdFn::WrappingAdd,
+                            args: vec![
+                                a.sir.clone(),
+                                SirExpr::StdCall {
+                                    func: StdFn::WrappingMul,
+                                    args: vec![b.sir.clone(), SirExpr::Int(-1)],
+                                },
+                            ],
+                        },
+                        _ => SirExpr::StdCall {
+                            func: StdFn::WrappingMul,
+                            args: vec![a.sir.clone(), b.sir.clone()],
+                        },
+                    };
+                    let rhs_expr = if name == "overflow_mul" {
+                        SirExpr::Binary {
+                            op: BinOp::Ne,
+                            lhs: Box::new(SirExpr::StdCall {
+                                func: StdFn::DivOr,
+                                args: vec![wrap_expr, b.sir, SirExpr::Int(0)],
+                            }),
+                            rhs: Box::new(a.sir),
+                            lhs_iv: Interval::full_i64(),
+                            rhs_iv: Interval::full_i64(),
+                        }
+                    } else {
+                        SirExpr::Binary {
+                            op: BinOp::Ne,
+                            lhs: Box::new(wrap_expr),
+                            rhs: Box::new(SirExpr::StdCall {
+                                func: sat_fn,
+                                args: vec![a.sir, b.sir],
+                            }),
+                            lhs_iv: Interval::full_i64(),
+                            rhs_iv: Interval::full_i64(),
+                        }
+                    };
+                    ExprOut::simple(rhs_expr, Type::Bool, None)
+                }
+            }
+            "clamp" => {
+                let v = self.parse_expr()?;
+                self.expect(&TokenKind::Comma, "`,`")?;
+                let lo = self.parse_expr()?;
+                self.expect(&TokenKind::Comma, "`,`")?;
+                let hi = self.parse_expr()?;
+                if let (
+                    Some(ComptimeVal::Int(vv)),
+                    Some(ComptimeVal::Int(vl)),
+                    Some(ComptimeVal::Int(vh)),
+                ) = (&v.comptime, &lo.comptime, &hi.comptime)
+                {
+                    let r = (*vv).max(*vl).min(*vh);
+                    ExprOut::simple(
+                        SirExpr::Int(r),
+                        Type::Int(Interval::exact(r)),
+                        Some(ComptimeVal::Int(r)),
+                    )
+                } else {
+                    ExprOut::simple(
+                        SirExpr::Clamp(Box::new(v.sir), Box::new(lo.sir), Box::new(hi.sir)),
+                        Type::int(),
+                        None,
+                    )
+                }
+            }
+            "sqrt" => {
+                let x = self.parse_expr()?;
+                if let Some(ComptimeVal::FloatBits(b)) = x.comptime {
+                    let r = f64::from_bits(b).sqrt().to_bits();
+                    ExprOut::simple(
+                        SirExpr::FloatBits(r),
+                        Type::Float(0),
+                        Some(ComptimeVal::FloatBits(r)),
+                    )
+                } else {
+                    ExprOut::simple(
+                        SirExpr::StdCall {
+                            func: StdFn::Fsqrt,
+                            args: vec![x.sir],
+                        },
+                        Type::Float(0),
+                        None,
+                    )
+                }
+            }
+            "fma" => {
+                let a = self.parse_expr()?;
+                self.expect(&TokenKind::Comma, "`,`")?;
+                let b = self.parse_expr()?;
+                self.expect(&TokenKind::Comma, "`,`")?;
+                let c = self.parse_expr()?;
+                if let (
+                    Some(ComptimeVal::FloatBits(ba)),
+                    Some(ComptimeVal::FloatBits(bb)),
+                    Some(ComptimeVal::FloatBits(bc)),
+                ) = (&a.comptime, &b.comptime, &c.comptime)
+                {
+                    let r = f64::from_bits(*ba)
+                        .mul_add(f64::from_bits(*bb), f64::from_bits(*bc))
+                        .to_bits();
+                    ExprOut::simple(
+                        SirExpr::FloatBits(r),
+                        Type::Float(0),
+                        Some(ComptimeVal::FloatBits(r)),
+                    )
+                } else {
+                    self.report.fma_contractions += 1;
+                    ExprOut::simple(
+                        SirExpr::Fma {
+                            a: Box::new(a.sir),
+                            b: Box::new(b.sir),
+                            c: Box::new(c.sir),
+                        },
+                        Type::Float(0),
+                        None,
+                    )
+                }
+            }
+            "select" => {
+                let cond = self.parse_expr()?;
+                self.expect(&TokenKind::Comma, "`,`")?;
+                let t_val = self.parse_expr()?;
+                self.expect(&TokenKind::Comma, "`,`")?;
+                let f_val = self.parse_expr()?;
+                if let Some(ComptimeVal::Bool(b)) = cond.comptime {
+                    if b { t_val } else { f_val }
+                } else {
+                    let ty = t_val.ty.clone();
+                    ExprOut::simple(
+                        SirExpr::Select {
+                            cond: Box::new(cond.sir),
+                            then_val: Box::new(t_val.sir),
+                            else_val: Box::new(f_val.sir),
+                        },
+                        ty,
+                        None,
+                    )
+                }
+            }
+            "div_trunc" | "div_exact" | "div_floor" | "mod_floor" => {
+                let a = self.parse_expr()?;
+                self.expect(&TokenKind::Comma, "`,`")?;
+                let b = self.parse_expr()?;
+                if let (Some(ComptimeVal::Int(va)), Some(ComptimeVal::Int(vb))) =
+                    (&a.comptime, &b.comptime)
+                {
+                    let r = if *vb == 0 {
+                        0
+                    } else {
+                        match name {
+                            "div_floor" => {
+                                let q = va.wrapping_div(*vb);
+                                let rem = va.wrapping_rem(*vb);
+                                if rem != 0 && ((rem < 0) != (*vb < 0)) {
+                                    q - 1
+                                } else {
+                                    q
+                                }
+                            }
+                            "mod_floor" => {
+                                let rem = va.wrapping_rem(*vb);
+                                if rem != 0 && ((rem < 0) != (*vb < 0)) {
+                                    rem + *vb
+                                } else {
+                                    rem
+                                }
+                            }
+                            _ => va.wrapping_div(*vb),
+                        }
+                    };
+                    ExprOut::simple(
+                        SirExpr::Int(r),
+                        Type::Int(Interval::exact(r)),
+                        Some(ComptimeVal::Int(r)),
+                    )
+                } else {
+                    let sfn = if name == "mod_floor" {
+                        StdFn::ModOr
+                    } else {
+                        StdFn::DivOr
+                    };
+                    ExprOut::simple(
+                        SirExpr::StdCall {
+                            func: sfn,
+                            args: vec![a.sir, b.sir, SirExpr::Int(0)],
+                        },
+                        Type::int(),
+                        None,
+                    )
+                }
+            }
+            _ => unreachable!("numeric intrinsic dispatcher"),
+        };
+        self.expect(&TokenKind::RParen, "`)`")?;
+        self.report.comptime_folds += 1;
+        Ok(out)
     }
 
     fn parse_type_predicate_intrinsic(&mut self, name: &str, span: Span) -> Result<ExprOut, Diagnostic> {
@@ -12729,421 +14602,6 @@ impl SinglePassCompiler {
                     ty,
                     None,
                 )
-            }
-            "bit_cast" => {
-                let dst_ty = self.parse_type()?;
-                self.expect(&TokenKind::Comma, "`,`")?;
-                let src = self.parse_expr()?;
-                let dst_sz = dst_ty.byte_size(&self.structs);
-                let src_sz = src.ty.byte_size(&self.structs);
-                if dst_sz != src_sz {
-                    return Err(Diagnostic::error(
-                        "E0100",
-                        format!(
-                            "`@bit_cast` size mismatch: `{}` is {dst_sz} bytes, `{}` is {src_sz} bytes",
-                            dst_ty.display(),
-                            src.ty.display()
-                        ),
-                        span,
-                        "types must have identical byte size",
-                    ));
-                }
-                if dst_ty.is_float() && src.ty.is_int() {
-                    if let Some(ComptimeVal::Int(bits)) = src.comptime {
-                        let cv = ComptimeVal::FloatBits(bits as u64);
-                        ExprOut::simple(SirExpr::FloatBits(bits as u64), dst_ty, Some(cv))
-                    } else {
-                        ExprOut::simple(
-                            SirExpr::StdCall {
-                                func: StdFn::BitsToFloat,
-                                args: vec![src.sir],
-                            },
-                            dst_ty,
-                            None,
-                        )
-                    }
-                } else if dst_ty.is_int() && src.ty.is_float() {
-                    if let Some(ComptimeVal::FloatBits(bits)) = src.comptime {
-                        let iv = bits as i64;
-                        ExprOut::simple(SirExpr::Int(iv), dst_ty, Some(ComptimeVal::Int(iv)))
-                    } else {
-                        ExprOut::simple(
-                            SirExpr::StdCall {
-                                func: StdFn::FloatToBits,
-                                args: vec![src.sir],
-                            },
-                            dst_ty,
-                            None,
-                        )
-                    }
-                } else {
-                    let wrapped = Self::wrap_sir_to_type(src.sir, &dst_ty);
-                    ExprOut::simple(wrapped, dst_ty, src.comptime)
-                }
-            }
-            "int_cast" | "truncate" => {
-                let dst_ty = self.parse_type()?;
-                self.expect(&TokenKind::Comma, "`,`")?;
-                let src = self.parse_expr()?;
-                let base_sir = if src.ty.is_float() {
-                    SirExpr::StdCall {
-                        func: StdFn::FloatToInt,
-                        args: vec![src.sir],
-                    }
-                } else {
-                    src.sir
-                };
-                let wrapped = Self::wrap_sir_to_type(base_sir, &dst_ty);
-                let ct = match (&wrapped, &src.comptime) {
-                    (SirExpr::Int(v), _) => Some(ComptimeVal::Int(*v)),
-                    (_, Some(ComptimeVal::FloatBits(b))) => {
-                        let iv = f64::from_bits(*b) as i64;
-                        if let SirExpr::Int(wv) = Self::wrap_sir_to_type(SirExpr::Int(iv), &dst_ty) {
-                            Some(ComptimeVal::Int(wv))
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
-                let sir_final = if let Some(ComptimeVal::Int(v)) = ct {
-                    SirExpr::Int(v)
-                } else {
-                    wrapped
-                };
-                ExprOut::simple(sir_final, dst_ty, ct)
-            }
-            "float_cast" => {
-                let dst_ty = self.parse_type()?;
-                self.expect(&TokenKind::Comma, "`,`")?;
-                let src = self.parse_expr()?;
-                if src.ty.is_int() {
-                    if let Some(ComptimeVal::Int(v)) = src.comptime {
-                        let bits = (v as f64).to_bits();
-                        ExprOut::simple(
-                            SirExpr::FloatBits(bits),
-                            dst_ty,
-                            Some(ComptimeVal::FloatBits(bits)),
-                        )
-                    } else {
-                        ExprOut::simple(
-                            SirExpr::StdCall {
-                                func: StdFn::IntToFloat,
-                                args: vec![src.sir],
-                            },
-                            dst_ty,
-                            None,
-                        )
-                    }
-                } else {
-                    ExprOut::simple(src.sir, dst_ty, src.comptime)
-                }
-            }
-            "clz" | "ctz" | "pop_count" | "byte_swap" | "bit_reverse" | "abs" => {
-                let e = self.parse_expr()?;
-                let sfn = match name {
-                    "clz" => StdFn::Clz,
-                    "ctz" => StdFn::Ctz,
-                    "pop_count" => StdFn::Popcnt,
-                    "byte_swap" => StdFn::Bswap,
-                    "bit_reverse" => StdFn::ReverseBits,
-                    _ => StdFn::Abs,
-                };
-                if let Some(cv) = e.comptime.as_ref().and_then(|c| sfn.eval_comptime(std::slice::from_ref(c))) {
-                    let sir = self.comptime_val_to_sir(&cv);
-                    ExprOut::simple(sir, cv.to_type(), Some(cv))
-                } else {
-                    let sir = match sfn {
-                        StdFn::Clz => SirExpr::Lzcnt(Box::new(e.sir)),
-                        StdFn::Ctz => SirExpr::Tzcnt(Box::new(e.sir)),
-                        StdFn::Popcnt => SirExpr::Popcnt(Box::new(e.sir)),
-                        StdFn::Bswap => SirExpr::Bswap(Box::new(e.sir)),
-                        StdFn::Abs => SirExpr::Abs(Box::new(e.sir)),
-                        _ => SirExpr::StdCall {
-                            func: sfn,
-                            args: vec![e.sir],
-                        },
-                    };
-                    ExprOut::simple(sir, Type::int(), None)
-                }
-            }
-            "rotl" | "rotr" | "min" | "max" | "sat_add" | "sat_sub" | "wrap_add" | "wrap_sub"
-            | "wrap_mul" => {
-                let a = self.parse_expr()?;
-                self.expect(&TokenKind::Comma, "`,`")?;
-                let b = self.parse_expr()?;
-                if let (Some(ComptimeVal::Int(va)), Some(ComptimeVal::Int(vb))) =
-                    (&a.comptime, &b.comptime)
-                {
-                    let r = match name {
-                        "rotl" => (*va as u64).rotate_left((*vb & 63) as u32) as i64,
-                        "rotr" => (*va as u64).rotate_right((*vb & 63) as u32) as i64,
-                        "min" => (*va).min(*vb),
-                        "max" => (*va).max(*vb),
-                        "sat_add" => va.saturating_add(*vb),
-                        "sat_sub" => va.saturating_sub(*vb),
-                        "wrap_add" => va.wrapping_add(*vb),
-                        "wrap_sub" => va.wrapping_sub(*vb),
-                        _ => va.wrapping_mul(*vb),
-                    };
-                    ExprOut::simple(
-                        SirExpr::Int(r),
-                        Type::Int(Interval::exact(r)),
-                        Some(ComptimeVal::Int(r)),
-                    )
-                } else {
-                    let sir = match name {
-                        "rotl" => SirExpr::Rotl(Box::new(a.sir), Box::new(b.sir)),
-                        "rotr" => SirExpr::Rotr(Box::new(a.sir), Box::new(b.sir)),
-                        "min" => SirExpr::Min(Box::new(a.sir), Box::new(b.sir)),
-                        "max" => SirExpr::Max(Box::new(a.sir), Box::new(b.sir)),
-                        "sat_add" => SirExpr::StdCall {
-                            func: StdFn::SaturatingAdd,
-                            args: vec![a.sir, b.sir],
-                        },
-                        "sat_sub" => SirExpr::StdCall {
-                            func: StdFn::SaturatingSub,
-                            args: vec![a.sir, b.sir],
-                        },
-                        "wrap_add" => SirExpr::StdCall {
-                            func: StdFn::WrappingAdd,
-                            args: vec![a.sir, b.sir],
-                        },
-                        "wrap_sub" => SirExpr::StdCall {
-                            func: StdFn::WrappingAdd,
-                            args: vec![
-                                a.sir,
-                                SirExpr::StdCall {
-                                    func: StdFn::WrappingMul,
-                                    args: vec![b.sir, SirExpr::Int(-1)],
-                                },
-                            ],
-                        },
-                        _ => SirExpr::StdCall {
-                            func: StdFn::WrappingMul,
-                            args: vec![a.sir, b.sir],
-                        },
-                    };
-                    ExprOut::simple(sir, Type::int(), None)
-                }
-            }
-            "overflow_add" | "overflow_sub" | "overflow_mul" => {
-                let a = self.parse_expr()?;
-                self.expect(&TokenKind::Comma, "`,`")?;
-                let b = self.parse_expr()?;
-                if let (Some(ComptimeVal::Int(va)), Some(ComptimeVal::Int(vb))) =
-                    (&a.comptime, &b.comptime)
-                {
-                    let ov = match name {
-                        "overflow_add" => va.overflowing_add(*vb).1,
-                        "overflow_sub" => va.overflowing_sub(*vb).1,
-                        _ => va.overflowing_mul(*vb).1,
-                    };
-                    ExprOut::simple(SirExpr::Bool(ov), Type::Bool, Some(ComptimeVal::Bool(ov)))
-                } else {
-                    // Runtime signed overflow predicate: `wrapping != saturating`!
-                    let sat_fn = if name == "overflow_sub" {
-                        StdFn::SaturatingSub
-                    } else {
-                        StdFn::SaturatingAdd
-                    };
-                    let wrap_expr = match name {
-                        "overflow_add" => SirExpr::StdCall {
-                            func: StdFn::WrappingAdd,
-                            args: vec![a.sir.clone(), b.sir.clone()],
-                        },
-                        "overflow_sub" => SirExpr::StdCall {
-                            func: StdFn::WrappingAdd,
-                            args: vec![
-                                a.sir.clone(),
-                                SirExpr::StdCall {
-                                    func: StdFn::WrappingMul,
-                                    args: vec![b.sir.clone(), SirExpr::Int(-1)],
-                                },
-                            ],
-                        },
-                        _ => SirExpr::StdCall {
-                            func: StdFn::WrappingMul,
-                            args: vec![a.sir.clone(), b.sir.clone()],
-                        },
-                    };
-                    let rhs_expr = if name == "overflow_mul" {
-                        SirExpr::Binary {
-                            op: BinOp::Ne,
-                            lhs: Box::new(SirExpr::StdCall {
-                                func: StdFn::DivOr,
-                                args: vec![wrap_expr, b.sir, SirExpr::Int(0)],
-                            }),
-                            rhs: Box::new(a.sir),
-                            lhs_iv: Interval::full_i64(),
-                            rhs_iv: Interval::full_i64(),
-                        }
-                    } else {
-                        SirExpr::Binary {
-                            op: BinOp::Ne,
-                            lhs: Box::new(wrap_expr),
-                            rhs: Box::new(SirExpr::StdCall {
-                                func: sat_fn,
-                                args: vec![a.sir, b.sir],
-                            }),
-                            lhs_iv: Interval::full_i64(),
-                            rhs_iv: Interval::full_i64(),
-                        }
-                    };
-                    ExprOut::simple(rhs_expr, Type::Bool, None)
-                }
-            }
-            "clamp" => {
-                let v = self.parse_expr()?;
-                self.expect(&TokenKind::Comma, "`,`")?;
-                let lo = self.parse_expr()?;
-                self.expect(&TokenKind::Comma, "`,`")?;
-                let hi = self.parse_expr()?;
-                if let (
-                    Some(ComptimeVal::Int(vv)),
-                    Some(ComptimeVal::Int(vl)),
-                    Some(ComptimeVal::Int(vh)),
-                ) = (&v.comptime, &lo.comptime, &hi.comptime)
-                {
-                    let r = (*vv).max(*vl).min(*vh);
-                    ExprOut::simple(
-                        SirExpr::Int(r),
-                        Type::Int(Interval::exact(r)),
-                        Some(ComptimeVal::Int(r)),
-                    )
-                } else {
-                    ExprOut::simple(
-                        SirExpr::Clamp(Box::new(v.sir), Box::new(lo.sir), Box::new(hi.sir)),
-                        Type::int(),
-                        None,
-                    )
-                }
-            }
-            "sqrt" => {
-                let x = self.parse_expr()?;
-                if let Some(ComptimeVal::FloatBits(b)) = x.comptime {
-                    let r = f64::from_bits(b).sqrt().to_bits();
-                    ExprOut::simple(
-                        SirExpr::FloatBits(r),
-                        Type::Float(0),
-                        Some(ComptimeVal::FloatBits(r)),
-                    )
-                } else {
-                    ExprOut::simple(
-                        SirExpr::StdCall {
-                            func: StdFn::Fsqrt,
-                            args: vec![x.sir],
-                        },
-                        Type::Float(0),
-                        None,
-                    )
-                }
-            }
-            "fma" => {
-                let a = self.parse_expr()?;
-                self.expect(&TokenKind::Comma, "`,`")?;
-                let b = self.parse_expr()?;
-                self.expect(&TokenKind::Comma, "`,`")?;
-                let c = self.parse_expr()?;
-                if let (
-                    Some(ComptimeVal::FloatBits(ba)),
-                    Some(ComptimeVal::FloatBits(bb)),
-                    Some(ComptimeVal::FloatBits(bc)),
-                ) = (&a.comptime, &b.comptime, &c.comptime)
-                {
-                    let r = f64::from_bits(*ba)
-                        .mul_add(f64::from_bits(*bb), f64::from_bits(*bc))
-                        .to_bits();
-                    ExprOut::simple(
-                        SirExpr::FloatBits(r),
-                        Type::Float(0),
-                        Some(ComptimeVal::FloatBits(r)),
-                    )
-                } else {
-                    self.report.fma_contractions += 1;
-                    ExprOut::simple(
-                        SirExpr::Fma {
-                            a: Box::new(a.sir),
-                            b: Box::new(b.sir),
-                            c: Box::new(c.sir),
-                        },
-                        Type::Float(0),
-                        None,
-                    )
-                }
-            }
-            "select" => {
-                let cond = self.parse_expr()?;
-                self.expect(&TokenKind::Comma, "`,`")?;
-                let t_val = self.parse_expr()?;
-                self.expect(&TokenKind::Comma, "`,`")?;
-                let f_val = self.parse_expr()?;
-                if let Some(ComptimeVal::Bool(b)) = cond.comptime {
-                    if b { t_val } else { f_val }
-                } else {
-                    let ty = t_val.ty.clone();
-                    ExprOut::simple(
-                        SirExpr::Select {
-                            cond: Box::new(cond.sir),
-                            then_val: Box::new(t_val.sir),
-                            else_val: Box::new(f_val.sir),
-                        },
-                        ty,
-                        None,
-                    )
-                }
-            }
-            "div_trunc" | "div_exact" | "div_floor" | "mod_floor" => {
-                let a = self.parse_expr()?;
-                self.expect(&TokenKind::Comma, "`,`")?;
-                let b = self.parse_expr()?;
-                if let (Some(ComptimeVal::Int(va)), Some(ComptimeVal::Int(vb))) =
-                    (&a.comptime, &b.comptime)
-                {
-                    let r = if *vb == 0 {
-                        0
-                    } else {
-                        match name {
-                            "div_floor" => {
-                                let q = va.wrapping_div(*vb);
-                                let rem = va.wrapping_rem(*vb);
-                                if rem != 0 && ((rem < 0) != (*vb < 0)) {
-                                    q - 1
-                                } else {
-                                    q
-                                }
-                            }
-                            "mod_floor" => {
-                                let rem = va.wrapping_rem(*vb);
-                                if rem != 0 && ((rem < 0) != (*vb < 0)) {
-                                    rem + *vb
-                                } else {
-                                    rem
-                                }
-                            }
-                            _ => va.wrapping_div(*vb),
-                        }
-                    };
-                    ExprOut::simple(
-                        SirExpr::Int(r),
-                        Type::Int(Interval::exact(r)),
-                        Some(ComptimeVal::Int(r)),
-                    )
-                } else {
-                    let sfn = if name == "mod_floor" {
-                        StdFn::ModOr
-                    } else {
-                        StdFn::DivOr
-                    };
-                    ExprOut::simple(
-                        SirExpr::StdCall {
-                            func: sfn,
-                            args: vec![a.sir, b.sir, SirExpr::Int(0)],
-                        },
-                        Type::int(),
-                        None,
-                    )
-                }
             }
             "splat" => {
                 let len_e = self.parse_expr()?;
@@ -14641,6 +16099,14 @@ impl SinglePassCompiler {
             {
                 return self.parse_prelude_opt_res_ctor(&name, span);
             }
+        }
+
+        // A deferred body may have bound this name to a prelude function
+        // before a later ordinary/generic function was declared. Re-entering
+        // a different deferred body replaces this snapshot for that body.
+        if self.deferred_std_calls.as_ref().is_some_and(|calls| calls.contains(&name))
+            && self.lexer.peek()?.kind == TokenKind::LParen {
+            if let Some(std_fn) = StdFn::resolve(None, &name) { return self.parse_std_call(std_fn, span); }
         }
 
         // 4. Function or Expression Macro or Prelude Std Call `name(...)` / `name!(...)`

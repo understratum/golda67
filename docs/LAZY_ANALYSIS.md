@@ -78,7 +78,14 @@ accept simple primitive target types. Reflection on already defined functions,
 structs, and enums supports simple name and literal-selector arguments; unknown
 or more complex references fall back to eager parsing. Scalar-only string
 scanners, magic division, multiply-high, `@static_str_map`, and file embedding
-also support deferred bodies. Embedded files are read when the function is
+also support deferred bodies. The v10 scalar intrinsic helpers for ASCII/UTF-8,
+bitsets, alignment, zigzag/LEB128, instruction encodings, packing and hash
+combining can be deferred only after their named helper has already been
+materialized with an eligible scalar signature. Already-specialized typed
+`@fn` calls may also appear inside those helper arguments when runtime proof and
+the other typed-call restrictions hold. Their first use remains eager
+because it creates a globally visible function; unsupported helper collisions
+and incomplete prototypes also stay eager. Embedded files are read when the function is
 materialized, not when it is declared. `@regex_match` and `@regex_find` support
 both constant and runtime text; runtime forms generate their helpers when the
 body is materialized. Existing shadowing of their internal string functions
@@ -124,7 +131,10 @@ assertions/errors in an unused deferred function are not executed. Free names
 are bound at the template's call site, not its declaration or an outer template's
 parameters. Statement `@fn` templates can also be deferred for bounded
 sequences of assignments and hygienic scalar local declarations, including
-supported primitive and scalar width annotations. Bounded `if`/`else`, `while`,
+supported primitive and scalar width annotations. Bare nested blocks and local
+`const` bindings without collisions are also supported; local `const` names are
+not hygienically renamed by the existing expander, so collisions stay eager.
+Constantness is checked on materialization. Bounded `if`/`else`, `while`,
 and range `for` blocks over supported scalar conditions, bounds and statements
 are also supported. Statement templates may contain bare `return` or `return`
 with a supported scalar expression, including inside nested blocks and nested
@@ -147,15 +157,62 @@ generated hygiene names, parameter bindings used as local declarations, and
 other complex statement templates remain eager. Recursion, excessive nesting or scanning work, unknown names and richer
 nested intrinsics also fall back to eager analysis. Typed `@fn` calls normally
 remain eager: the first runtime specialization captures then-current constants
-and its name is visible to `@has_fn`. One narrow exception is an ordinary scalar
+and its name is visible to `@has_fn`. For an ordinary scalar function consisting
+only of `return @typed(caller_parameters)`, the compiler can prepare that first
+helper at the original declaration point and defer the caller. This applies only
+to primitive typed signatures, non-comptime parameters and a single scalar
+return in the helper, with no calls, templates or unknown names. The helper is
+not deferred past its original point: the original constant context, name
+visibility and symbol collisions remain observable. Semantic errors in the
+caller may be delayed; helper errors follow the ordinary helper parser. Other
+first-specialization forms remain eager. A separate exception is an ordinary scalar
 function whose entire body is a supported scalar return expression containing
 up to 16 `@typed(arguments)` calls, including grouping parentheses or nesting
 inside known ordinary scalar calls and selected scalar numeric intrinsics. Each
-typed function must already have a runtime specialization and have only non-comptime
-parameters; each argument must be a supported scalar expression over literals,
+typed function must already have a runtime specialization. A typed function with
+comptime parameters is eligible only when its static arguments are supported
+integer/bool literals or captured scalar constants and the exact Futamura cache
+key already exists with a registered target. A new static combination remains
+eager because generating its projection is visible through `@has_fn`; this
+reuses the existing Futamura cache, not a semantic analysis cache. At least one
+non-comptime argument must be proven runtime; its supported scalar expression may use literals,
 captured constants, the caller's parameters, known direct scalar calls and supported
-intrinsic calls. At least one argument of each call must use a caller parameter without involving intrinsics,
-which may produce comptime values even from runtime inputs. The same restricted
+intrinsic calls. An argument may contain already-specialized typed runtime
+calls recursively, including grouped scalar expressions and short-circuit
+operators. Each call must prove runtime independently: an eligible caller
+parameter or a direct nested typed runtime call can prove its argument runtime
+when passed through the audited operations below. At least one non-comptime
+argument prevents ordinary pure-call CTFE. A grouped chain may also pass through `abs`, `clz`, `ctz`,
+`pop_count`, `byte_swap`, `bit_reverse`, `likely`, `unlikely` or `black_box`.
+The bounded proof also follows runtime values through scalar unary and binary
+operators (including comparisons and short-circuit expressions), audited numeric,
+overflow, division, clamp, float and already-created v10 scalar helpers. For `select`, a
+runtime condition, two runtime branches, or a literal condition selecting a
+runtime branch proves its result runtime; an unselected runtime branch does not.
+`float_cast` and `bit_cast` can carry proof from their value operand for
+unambiguous supported destination types, including nested typed calls.
+`int_cast` and `truncate` can derive a comptime result from literal SIR, so
+their proof accepts a direct runtime parameter or validated typed call, known
+scalar function calls with a proven runtime argument, and runtime operands of
+the audited numeric, overflow, division, float, multiply-high, `black_box`,
+and already-created v10 generated-helper lowerings, and runtime unary/binary
+operators. These create non-literal SIR. `select` is accepted only when its runtime condition constructs a Select,
+or the selected branch (or both possible branches) independently proves a
+non-literal SIR result. These forms may be grouped within the bounded proof;
+other composed operands stay conservative. Explicitly grouped value arguments
+of supported type queries may contain already-specialized typed calls, but the
+query result itself does not prove runtime. The multi-argument proof handles multiple nested typed calls, each independently
+validated, within the shared scan budget; ambiguous and more complex expressions
+fall back. Other intrinsic-containing expressions do not provide that proof. Native codegen for
+runtime `bit_reverse` is still unsupported at O0/O1 on x86-64 (E0902),
+independently of lazy analysis. Known scalar calls, selected numeric intrinsics
+and explicitly grouped supported type queries may surround the nested call;
+other type queries, expression templates, unknown calls and first-use generated
+helpers still fall back. The combined
+scan is limited to 16 typed calls and to the real expansion-depth limit, counting
+surrounding statement-template wrappers. Each call must ultimately derive its
+runtime proof from a caller parameter; arbitrary intrinsics cannot be used as
+proof because they may produce comptime values even from runtime inputs. The same restricted
 expression is also supported in a bounded prefix of `let` initializers and in
 a final `return` after that prefix, provided earlier locals cannot shadow captured bindings. Previous locals may be used in
 supported initializers, but they do not prove that the typed call is runtime;
@@ -166,12 +223,28 @@ the first `if` or `while` statement and the bounds of the first range `for`
 can use the same restricted typed calls, including after the bounded `let`
 prefix: those expressions are analyzed before branch refinement or introduction
 of the loop variable. The same shadowing, template-capture and runtime-proof
-restrictions apply. A first expression statement beginning with a supported typed
-call can likewise be deferred after that prefix; statements following it are not
-scanned for additional typed calls. Calls inside branches
+restrictions apply. A bounded sequence of semicolon- or newline-separated expression
+statements beginning with supported typed calls can likewise be deferred, and
+may alternate with supported `let` bindings in the straight-line prefix. Later
+initializers and calls see preceding locals, but those locals do not by themselves
+prove a runtime argument. The prefix may end with a final supported typed return or the first supported
+`if`/`while` condition or `for` bounds. Scanning stops before other statements,
+assignments or control flow; the combined masked-expression limit remains 16.
+Statement-template wrappers containing bounded straight-line sequences of
+supported expressions with existing typed calls, nested supported wrappers,
+known direct scalar calls, supported builtin intrinsic statements, and bare
+nested blocks may also appear in that prefix.
+Supported scalar-expression arguments retain
+unparenthesized textual substitution, and unused arguments are not evaluated.
+The same runtime proof, shadowing and hygiene-order restrictions apply; wrapper
+assignments, control flow, recursive chains and excessive expansion work still
+fall back. If typed-call runtime proof fails inside a wrapper expression, the
+general expression scanner cannot accept that expression as a fallback: the
+containing function stays eager. Tests also check first-use helper visibility
+through wrappers for all 22 supported generated scalar helpers. Calls inside branches
 or after preceding control flow remain eager, because an equality fact can make
 an immutable runtime parameter compile-time constant. All-constant
-calls, other typed calls after non-`let` statements and first specializations remain eager. Nesting inside unsupported intrinsic or
+calls, other typed calls after non-`let` statements and first specializations outside the direct-call case above remain eager. Nesting inside unsupported intrinsic or
 template calls, and existing macro collisions for direct calls, also remain eager. This is not full intrinsic
 support.
 Self-recursion and mutual recursion through pure prototypes are supported.
@@ -245,6 +318,27 @@ cases against test mode, which disables ordinary-function deferral. They compare
 reference-evaluated results or diagnostic codes and source spans. This is a small
 regression corpus, not a full differential test of the language.
 
+## Typed-call intrinsic audit boundaries
+
+The typed-call proof is not a blanket classification of the intrinsic catalog:
+
+- Numeric and selected bit/float operations have runtime proof only for the
+  audited lowerings described above. The 22 v10 scalar helper calls require an
+  already materialized, eligible helper; first use stays eager. Both runtime
+  multiply-high operations create `StdCall` without a generated helper.
+- Type/layout queries return comptime results even when they inspect a runtime
+  expression. Explicit grouping permits a checked nested typed call, but never
+  makes the query a runtime proof. Untested query forms fall back.
+- Compile-time evaluation, hashes, formatting and diagnostics may fold, fail,
+  read files, or depend on source context; only separately recognized forms are
+  eligible and none are treated as a generic runtime-value proof.
+- Regex/perfect-hash helpers, first Futamura projections and typed first
+  specializations have observable creation order and names. Their unsupported
+  first-use forms stay eager rather than being silently reordered.
+- Aggregate/type constructors, structural reflection, arbitrary templates and
+  call-graph or machine-code introspection require separate context and SIR
+  audits; the typed scanner does not claim general support for these categories.
+
 ## Remaining work toward general ordinary-function laziness
 
 The current whitelist is an incremental implementation, not an estimate of
@@ -303,3 +397,179 @@ a tail call. The x86-64 backend now unwinds active dynamic bounds on those
 paths, including CFG returns. Tests cover nested loops, break/continue,
 recursive and SIR tail returns on Linux and Windows/Wine; the original native
 example runs at O0–O3 on both. This does not prove other backend paths safe.
+
+### Existing optimization-tier difference in argument effects
+
+For a call to `@pack_u16_le(@work(x), effect(x + 1))`, where both argument
+calls print, x86-64 O0/O1 print the second argument first while O2/O3 print the
+first argument first. This difference also reproduces in eager parsing and on
+base commit `51cb522`; the O2/O3 inliner hoists the two calls in a different
+order. The lazy/eager native regression compares the two modes separately at
+each tier. This pre-existing optimizer inconsistency has not been fixed here.
+
+### Typed nested diagnostics and depth checks (steps 9–10)
+
+Differential tests cover malformed nested scalar intrinsics and argument counts,
+plus delayed semantic errors and source spans after materialization, for Linux
+and Windows targets. A nested typed-call/cast/generated-helper/numeric expression
+is deferred at depth 4; at depth 17 conservative fallback preserves the eager
+`E0801` diagnostic and span on both targets. The same depth-17 case originally
+exhausted a standard test thread's stack in eager parsing before reaching the
+guard. Smaller parser frames on the intrinsic path allow this case to reach the
+existing guard without changing its limit. This is not a proof of bounded stack
+use for arbitrary syntax or imported/generated source provenance.
+
+The selected Linux suites pass (53 unit, 8 declaration, 12 dependent type,
+10 generic cache, 684 lazy scalar, 3 lexer, and 42 native loop/effect tests).
+The selected Windows/Wine suites pass (4 declaration, 10 generic cache, 649 lazy
+scalar, 3 lexer, and 42 native loop/effect tests). Native differential cases
+compare lazy and eager independently at O0–O3, not effects across tiers. The
+compiler suite remains at 133/139, with the same six failures previously
+reproduced on base commit `51cb522`. These selected tests do not establish full
+lazy intrinsic or typed-`@fn` coverage; unsupported cases remain eager.
+
+### Reflection extensions
+
+`@variant_name_at` and `@variant_arity` may be deferred when the enum or ADT
+is already defined and the selector is a bounded, literal-only scalar expression.
+The resolved type is captured to prevent a generic caller's type parameter from
+changing it. `@is_futamura_specialized` may be deferred for an already-defined
+function; unknown or forward names remain eager because a later specialization
+can change the answer. Reflection selector expressions composed only of scalar
+literals and operators are also accepted for `@has_field`, `@field_offset`,
+`@field_name`, `@field_type_name`, `@has_variant`, and `@enum_name`. Names,
+calls, malformed syntax, and longer selectors use the eager path. Expression
+templates and eligible type-query expressions use the same restrictions.
+
+The six other intrinsics above already had narrower lazy support and now accept
+additional selector expressions. Additional bounded cases are described below;
+the intrinsic catalog as a whole is not yet covered.
+
+### Twelve additional intrinsic forms
+
+The following seven type constructors can be deferred in eligible type queries
+and scalar cast destinations: `@IntFitting`, `@UnsignedInt`, `@SignedInt`,
+`@TypeOf`, `@ElemType`, `@FieldType` and `@SelectType`. The recognizer is bounded
+to 16 type levels and literal-only value expressions, simple primitive/named
+existing types, and literal array lengths. It captures previously declared
+struct/enum/width type bindings. Richer expressions, generic constructors,
+unknown or ambiguous types, unsupported syntax, and excessive nesting fall
+back to the ordinary parser. Successful syntax recognition is not semantic
+validation; semantic errors are reported when a deferred body is materialized.
+
+Five value intrinsics have additional bounded lazy cases: `@splat` with scalar
+arguments; `@bake_table` with a literal length and an already-materialized
+pure generator whose entire SIR is one call-free arithmetic return;
+`@variant_tag` of a previously defined simple enum variant; `@field_get` from a
+zero-argument, already-defined struct-returning ordinary function with a literal
+selector; and `@implements` on a primitive type with a bare trait name, provided
+the earlier implementation set contains no generic implementation blocks.
+The latter snapshots implementation blocks at declaration time and uses that
+snapshot only for the trait query. Later implementations cannot change the
+answer. Other shapes remain eager; in particular these rules do not claim full
+aggregate, user-type, trait-bound, CTFE, or type-constructor support.
+
+Together with the three earlier reflection cases, this is 15 newly deferred
+intrinsic names for these documented forms, not complete lazy coverage for all
+forms of these names. Differential tests compare bodies/diagnostics and the
+trait snapshot; tests compile all twelve forms at O0–O3 for Linux and Windows,
+and execute a combined program and compare field-access effects natively on
+both targets (Windows through Wine). More complex signature, template, imported
+source and generated-code contexts still need independent coverage.
+
+Final selected regression run after this group: Linux 53 unit, 8 declaration,
+12 dependent-type, 10 generic-cache, 699 lazy-scalar, 3 lexer, and 45 native
+loop/effect tests; Windows/Wine 4 declaration, 10 generic-cache, 664
+lazy-scalar, 3 lexer, and 45 native loop/effect tests. The separate compiler
+suite remains at 133/139, with the same six previously reproduced baseline
+failures. These numbers describe the selected runs, not the entire repository.
+
+### Plain aggregates and selected prelude calls
+
+Eligible ordinary functions can also defer simple scalar-field struct parameters
+and returns, scalar array parameters, local array literals/repeats, and plain
+struct construction, field access and indexing. Named types are captured at the
+function definition; arrays cannot yet be returned lazily. Struct construction
+is restricted to the same plain types as signatures, rather than recursively
+assuming that resource-containing aggregates are safe. Unsupported forms retain
+the eager path. This does not establish general aggregate or ownership support.
+
+A selected whitelist of ordinary prelude calls (printing, basic numeric and
+string queries, assertions and black-boxing) is deferred only for recognized
+source arities and eligible argument syntax. The prelude binding is captured at
+the declaration so a subsequent ordinary function with the same name does not
+change it. Unlisted calls, including scheduler operations, remain eager; the
+restricted buffer cases described below are also supported. Qualified native
+`std.module.function(...)` and `std::module::function(...)` calls are deferred
+for a separate whitelist of numeric and string operations, including calls in
+eligible expression templates. Their arity is checked before deferral; unknown
+or catalog-backed members and resource operations still fall back to eager
+analysis. This is not complete standard-library, intrinsic, or language coverage;
+semantic errors in otherwise eligible unused bodies are delayed until use.
+
+### Contracted functions, local annotations, and simple async bodies
+
+Standalone non-`pure` functions can defer bodies with `requires` and `ensures`
+clauses that refer only to parameters, `result`, literals and scalar operators.
+The clauses and their types are checked at declaration; call preconditions and
+body postconditions are checked when the body/call is analyzed. An invalid
+postcondition in an unused eligible function is therefore reported later. To
+preserve existing declaration guarantees, explicitly pure functions and
+prototype-completing definitions with contracts remain eager. Contracts with
+external names or calls also stay eager. Eligible callers of previously declared
+contracted functions can be deferred; their call-site proofs are not skipped.
+
+Local annotations can name supported plain structs and arrays with literal
+lengths; index expressions can contain supported scalar operations, known calls,
+and nested local accesses, subject to the usual bounded syntax and binding
+capture. Primitive-looking names shadowed by a struct remain eager. Resource and
+generic aggregates are not covered.
+
+Simple `async fn` bodies with eligible signatures and syntax can be deferred;
+the async flag is preserved during materialization and future creation/await
+semantics are unchanged on tested cases. Eligible calls to previously declared
+simple async functions and `.await` on local futures or call results can also be
+deferred; unsupported syntax and resource-bearing async signatures stay eager. CTFE await was tested for Linux and Windows
+at O0–O3; runtime-effectful await was tested on Linux. Windows runtime await for
+the effectful test reaches the pre-existing missing `__rt_sched_value` backend
+helper, reproduced at the base revision. IRQ-safe functions remain eager.
+
+Previously declared plain enums can be used as deferred parameter/return types,
+and known payload-free `Enum::Variant` values can appear in eligible bodies.
+The enum type binding is captured at declaration. Payload ADTs, generic enum
+instances and associated methods are not covered by this rule.
+
+
+### Linear buffers, borrows and composed async calls
+
+For eligible ordinary functions, `OwnedBuf` parameters/returns and locally
+annotated values, selected buffer operations (including transactional resize),
+scalar shared references and scalar-element slices can be deferred. Direct
+local `&x` and `&mut x` borrows, dereferences, and supported slice parameters,
+returns and calls are captured without performing ownership transitions during
+preflight. The regular parser and mandatory SIR verifier still enforce move,
+leak, borrow, mutability, lifetime, and effect obligations when the function is
+materialized and before the program is accepted. Thus an error in an unused
+eligible body can appear only when the body is used. Slice-returning bodies are
+currently limited to returning a slice parameter directly, so the existing
+immediate E0704 local-slice escape diagnostic is preserved. Definitions
+completing a reference-returning prototype stay eager, as do unsupported
+aggregate/resource shapes; this does not establish general ownership or device/DMA/IRQ support.
+Direct resource operations in explicitly `pure fn` stay eager to preserve the
+existing resource effect seal. Definition-time prelude binding is retained even
+if a later user function has the same spelling.
+
+Previously declared simple async functions can call one another and await their
+local futures or direct results; those futures remain linear and are checked on
+materialization. Async signatures containing resources or borrowed values and
+unsupported future operations remain eager. Native runtime-effectful await is
+only exercised on Linux because the baseline Windows backend lacks the required
+scheduler helper; CTFE-only await is cross-compiled for both targets.
+
+Braced and semicolon/newline-terminated unbraced `defer` bodies composed of
+eligible statements can also be deferred. The normal parser performs its
+existing dry-run type/ownership checks and emits cleanups on materialization;
+LIFO order and buffer cleanup are tested natively. Diagnostics inside captured
+defer source are rebased to their enclosing source position, including through
+outer expansions. Nested defer and control-flow exits inside a defer block remain
+eager, as do `errdefer` forms not recognized by this preflight.

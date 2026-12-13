@@ -2,7 +2,7 @@
 use golda::ast::*;
 use golda::verified::VerifiedRevision;
 fn source()->CompiledProgram {
-    golda::compile_to_sir_with_tier("pure fn f(x: int) -> int { return x }\npure fn g(y: int) -> int { return y }\nfn main() -> int { return 0 }",OptTier::O0).unwrap()
+    golda::compile_to_sir_with_tier("pure fn f(x: int) -> int { return x }\npure fn g(y: int) -> int { return y }\nfn main() -> int { return f(0) + g(0) }",OptTier::O0).unwrap()
 }
 #[test]
 fn equal_content_is_not_equal_revision_and_handles_are_nominal_and_owner_bound() {

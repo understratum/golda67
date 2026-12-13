@@ -173,14 +173,22 @@ impl SinglePassCompiler {
         if force_comptime || params.iter().zip(&args).any(|(p,a)| p.2 && a.comptime.is_none()) {
             return Err(Self::mega_error("E0402", format!("@{name} requires compile-time arguments"), span));
         }
-        let runtime_name = runtime_fn_cache.unwrap_or_else(|| format!("__user_at_fn__{name}"));
+        let runtime_name = self.ensure_typed_runtime_specialization(name, &tail_src, runtime_fn_cache, span)?;
+        let sig = self.fn_sigs[&runtime_name].clone();
+        self.finish_user_fn_call_with_args(sig, args, span, span)
+    }
+
+    // Create the runtime helper at the same source-order point as an eager
+    // first call. This is also used by the narrow lazy-body preflight, after
+    // it has proven that argument parsing has no semantic effects.
+    fn ensure_typed_runtime_specialization(&mut self, name: &str, tail_src: &str, cached: Option<String>, span: Span) -> Result<String, Diagnostic> {
+        let runtime_name = cached.unwrap_or_else(|| format!("__user_at_fn__{name}"));
         if !self.fn_sigs.contains_key(&runtime_name) {
-            self.with_saved_fn_state(&tail_src, |this| this.parse_fn_def_after_name(false, false, false, span, runtime_name.clone(), span))
+            self.with_saved_fn_state(tail_src, |this| this.parse_fn_def_after_name(false, false, false, span, runtime_name.clone(), span))
                 .map_err(|d| d.remap_expansion(span, None))?;
             if let Some(UserAtFnDef::Typed { runtime_fn_cache, .. }) = self.user_at_fns.get_mut(name) { *runtime_fn_cache = Some(runtime_name.clone()); }
         }
-        let sig = self.fn_sigs[&runtime_name].clone();
-        self.finish_user_fn_call_with_args(sig, args, span, span)
+        Ok(runtime_name)
     }
 
     fn parse_top_derive_attr(&mut self) -> Result<(), Diagnostic> {
