@@ -4713,8 +4713,8 @@ impl SinglePassCompiler {
                     | "comptime_concat" | "comptime_split_count" | "comptime_starts_with"
                     | "comptime_ends_with" | "comptime_find" | "comptime_split_at"
                     | "char_code" | "magic_div_mul" | "magic_div_shift" | "magic_div_add"
-                    | "mul_hi64" | "umul_hi64" | "semver_pack"
-                    | "comptime_eval" | "comptime_assert" | "compile_error" | "embed_str"
+                    | "mul_hi64" | "umul_hi64" | "semver_pack" | "splat" | "static_str_map"
+                    | "comptime_eval" | "comptime_assert" | "compile_error" | "embed_str" | "embed_bytes"
                     | "has_fn" | "has_const" | "has_type" | "option_or") => {
                     let bounds = Self::deferred_scalar_intrinsic_parameters(n)?;
                     if matches!(n.as_str(), "has_fn" | "has_const" | "has_type" | "option_or") { needs_decl_context = true; }
@@ -4732,6 +4732,9 @@ impl SinglePassCompiler {
                     let bounds = Self::deferred_scalar_intrinsic_parameters(n)?;
                     if !self.is_deferred_scalar_intrinsic(n) || !Self::scalar_intrinsic_arity(n, lexer.clone(), bounds) { return None; }
                 }
+                TokenKind::Intrinsic(ref n) if self.skip_deferred_cached_second_projection(n, &mut lexer, params, scopes, &mut constants) => {},
+                TokenKind::Intrinsic(ref n) if self.skip_deferred_cached_projection(n, &mut lexer, params, scopes) => {},
+                TokenKind::Intrinsic(ref n) if self.skip_deferred_local_meta(n, &mut lexer, params, scopes) => {},
                 TokenKind::Intrinsic(ref n) if self.skip_deferred_special_intrinsic(n, &mut lexer, params, &mut calls, &mut types, &mut needs_decl_context) => {},
                 TokenKind::Intrinsic(ref n) if self.skip_template_reflection(n, &mut lexer, params, &mut types) => {},
                 TokenKind::Intrinsic(ref n) if self.skip_template_type_query(n, &mut lexer, params, scopes, &mut types, &mut constants, &mut value_queries) => {},
@@ -4830,11 +4833,122 @@ impl SinglePassCompiler {
         }
     }
 
+    // Existing first-projection specializations are stable, visible already,
+    // and require no new helper or CTFE work at the call site. Deferring a
+    // *first* specialization would change @has_fn and generation order, so
+    // only recognize literal static values whose exact cache entry exists.
+    fn skip_deferred_cached_projection(&self, name: &str, scan: &mut Lexer, params: &[String], scopes: &[HashSet<String>]) -> bool {
+        if self.user_at_fns.contains_key(name) || !matches!(name, "futamura_1" | "specialize") { return false; }
+        let mut look = scan.clone();
+        if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::LParen) { return false; }
+        let Ok(tok) = look.next_token() else { return false; };
+        let TokenKind::Ident(interp) = tok.kind else { return false; };
+        if params.contains(&interp) { return false; }
+        let Some(sig) = self.fn_sigs.get(&interp) else { return false; };
+        if sig.params.is_empty() || sig.params.len() > 128 || !self.function_declarations.get(&interp).is_some_and(|d| d.defined) { return false; }
+        let declared = sig.comptime_params.iter().any(|v| *v);
+        let mask: Vec<bool> = if declared { sig.comptime_params.clone() } else { (0..sig.params.len()).map(|i| i == 0).collect() };
+        if mask.len() != sig.params.len() || !mask[0] || mask.iter().skip(1).any(|v| *v) { return false; }
+        if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::Comma) { return false; }
+        use crate::futamura::StaticVal;
+        let static_value = match look.next_token() {
+            Ok(t) => match t.kind {
+                TokenKind::Int(n) => StaticVal::Int(n),
+                TokenKind::True => StaticVal::Bool(true),
+                TokenKind::False => StaticVal::Bool(false),
+                TokenKind::Str(s) => StaticVal::Str(s),
+                _ => return false,
+            },
+            Err(_) => return false,
+        };
+        for _ in 1..sig.params.len() {
+            if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::Comma) { return false; }
+            let Ok(arg) = look.next_token() else { return false; };
+            if !matches!(&arg.kind, TokenKind::Int(_) | TokenKind::FloatBits(_) | TokenKind::Str(_) | TokenKind::True | TokenKind::False)
+                && !matches!(&arg.kind, TokenKind::Ident(n) if params.contains(n) || scopes.iter().rev().any(|s| s.contains(n))) { return false; }
+        }
+        if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::RParen) { return false; }
+        let hash = StaticVal::fnv1a_hash_slice(&[static_value]);
+        let key = format!("{interp}:{mask:?}:{hash:016x}");
+        let Some(target) = self.futamura_cache.get(&key) else { return false; };
+        if !self.fn_sigs.contains_key(target) || !self.funcs.iter().any(|f| f.name == *target) { return false; }
+        scan.restore_cursor(look.save_cursor());
+        true
+    }
+
+    // The second projection also reuses an existing target by name. Capture
+    // its compiler-handle constant at definition; first generation remains
+    // eager because it creates an observable function.
+    fn skip_deferred_cached_second_projection(&self, name: &str, scan: &mut Lexer, params: &[String], scopes: &[HashSet<String>], constants: &mut HashMap<String, ComptimeVal>) -> bool {
+        if name != "futamura_compile" || self.user_at_fns.contains_key(name) { return false; }
+        let mut look = scan.clone();
+        if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::LParen) { return false; }
+        let Ok(token) = look.next_token() else { return false; };
+        let mut captured = HashMap::new();
+        let key = match token.kind {
+            TokenKind::Str(s) => s,
+            TokenKind::Ident(n) if !params.contains(&n) && !scopes.iter().rev().any(|s| s.contains(&n)) => {
+                if !self.capture_scalar_constant(&n, &mut captured) { return false; }
+                let Some(ComptimeVal::Str(s)) = captured.get(&n) else { return false; };
+                s.clone()
+            }
+            _ => return false,
+        };
+        let Some(generator) = self.futamura_compilers.get(&key) else { return false; };
+        let Some(sig) = self.fn_sigs.get(&generator.interp_func.name) else { return false; };
+        if sig.params.is_empty() || sig.params.len() > 128
+            || generator.bta.static_param_indices.as_slice() != [0] { return false; }
+        if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::Comma) { return false; }
+        use crate::futamura::StaticVal;
+        let static_value = match look.next_token() {
+            Ok(t) => match t.kind {
+                TokenKind::Int(n) => StaticVal::Int(n),
+                TokenKind::True => StaticVal::Bool(true),
+                TokenKind::False => StaticVal::Bool(false),
+                TokenKind::Str(s) => StaticVal::Str(s),
+                _ => return false,
+            },
+            Err(_) => return false,
+        };
+        for _ in 1..sig.params.len() {
+            if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::Comma) { return false; }
+            let Ok(arg) = look.next_token() else { return false; };
+            if !matches!(&arg.kind, TokenKind::Int(_) | TokenKind::FloatBits(_) | TokenKind::Str(_) | TokenKind::True | TokenKind::False)
+                && !matches!(&arg.kind, TokenKind::Ident(n) if params.contains(n) || scopes.iter().rev().any(|s| s.contains(n))) { return false; }
+        }
+        if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::RParen) { return false; }
+        let hash = StaticVal::fnv1a_hash_slice(&[static_value]);
+        let target = format!("__fut2_{}_{hash:016x}", sig.name);
+        if !self.fn_sigs.contains_key(&target) { return false; }
+        constants.extend(captured);
+        scan.restore_cursor(look.save_cursor());
+        true
+    }
+
+    // A local identifier has an already fixed lexical binding. Capturing the
+    // identifier rather than its inferred type lets the ordinary parser perform
+    // the aggregate/type/ownership checks when the enclosing function is used.
+    // A template parameter is also safe: the expander parenthesizes the
+    // substituted value, which is parsed normally at materialization.
+    fn skip_deferred_local_meta(&self, name: &str, scan: &mut Lexer, params: &[String], scopes: &[HashSet<String>]) -> bool {
+        if self.user_at_fns.contains_key(name) || !matches!(name, "field_get" | "variant_tag") { return false; }
+        let mut look = scan.clone();
+        if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::LParen) { return false; }
+        let Ok(t) = look.next_token() else { return false; };
+        let TokenKind::Ident(local) = t.kind else { return false; };
+        if !params.contains(&local) && !scopes.iter().rev().any(|s| s.contains(&local)) { return false; }
+        if name == "field_get" && (!matches!(look.next_token(), Ok(t) if t.kind == TokenKind::Comma)
+            || !matches!(look.next_token(), Ok(t) if matches!(t.kind, TokenKind::Int(_) | TokenKind::Str(_)))) { return false; }
+        if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::RParen) { return false; }
+        scan.restore_cursor(look.save_cursor());
+        true
+    }
+
     // Special value intrinsics whose arguments contain names or aggregate
     // values instead of only ordinary scalar expressions. The restrictions
     // preserve definition-time resolution; unsupported shapes stay eager.
     fn skip_deferred_special_intrinsic(&self, name: &str, scan: &mut Lexer, params: &[String], calls: &mut HashSet<String>, types: &mut HashMap<String, Type>, needs_decl_context: &mut bool) -> bool {
-        if self.user_at_fns.contains_key(name) || !matches!(name, "variant_tag" | "field_get" | "bake_table" | "implements") { return false; }
+        if self.user_at_fns.contains_key(name) || !matches!(name, "variant_tag" | "field_get" | "bake_table" | "implements" | "futamura_opcodes") { return false; }
         let mut look = scan.clone();
         if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::LParen) { return false; }
         let mut captured_call = None;
@@ -4875,6 +4989,29 @@ impl SinglePassCompiler {
                     || !self.function_declarations.get(&f).is_some_and(|d| d.defined) { return false; }
                 captured_call = Some(f);
             }
+            "futamura_opcodes" => {
+                let Ok(t) = look.next_token() else { return false; };
+                let f = match t.kind {
+                    TokenKind::Ident(n) if !params.contains(&n) => n,
+                    TokenKind::Str(n) => n,
+                    _ => return false,
+                };
+                // Existing compiler handles are immutable; unknown handles
+                // could be created later and therefore stay eager. Snapshot
+                // the constant lookup that selects a handle over a function.
+                let handle = match self.consts.get(&f) {
+                    Some(ComptimeVal::Str(key)) => Some(key),
+                    _ if self.futamura_compilers.contains_key(&f) => Some(&f),
+                    _ => None,
+                };
+                if let Some(key) = handle {
+                    if !self.futamura_compilers.contains_key(key) { return false; }
+                } else {
+                    if !self.fn_sigs.contains_key(&f)
+                        || !self.function_declarations.get(&f).is_some_and(|d| d.defined) { return false; }
+                    captured_call = Some(f);
+                }
+            }
             "implements" => {
                 let Ok(t) = look.next_token() else { return false; };
                 if !matches!(t.kind, TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr) { return false; }
@@ -4887,7 +5024,7 @@ impl SinglePassCompiler {
         if !matches!(look.next_token(), Ok(t) if t.kind == TokenKind::RParen) { return false; }
         if let Some(f) = captured_call { calls.insert(f); }
         if let Some((n, ty)) = captured_type { types.insert(n, ty); }
-        if name == "implements" { *needs_decl_context = true; }
+        if matches!(name, "implements" | "futamura_opcodes") { *needs_decl_context = true; }
         scan.restore_cursor(look.save_cursor());
         true
     }
@@ -5041,8 +5178,8 @@ impl SinglePassCompiler {
             | "comptime_hash" | "comptime_crc32" | "comptime_sha256_u64" | "comptime_hex"
             | "comptime_upper" | "comptime_lower" | "comptime_trim" | "comptime_wyhash" | "comptime_concat"
             | "comptime_split_count" | "comptime_starts_with" | "comptime_ends_with" | "comptime_find" | "comptime_split_at"
-            | "char_code" | "magic_div_mul" | "magic_div_shift" | "magic_div_add" | "mul_hi64" | "umul_hi64" | "semver_pack"
-            | "has_fn" | "has_const" | "has_type" | "option_or" | "comptime_eval" | "comptime_assert" | "compile_error" | "embed_str" => {
+            | "char_code" | "magic_div_mul" | "magic_div_shift" | "magic_div_add" | "mul_hi64" | "umul_hi64" | "semver_pack" | "splat" | "static_str_map"
+            | "has_fn" | "has_const" | "has_type" | "option_or" | "comptime_eval" | "comptime_assert" | "compile_error" | "embed_str" | "embed_bytes" => {
                 Self::deferred_scalar_intrinsic_parameters(name)
             }
             _ => None,
@@ -5845,6 +5982,9 @@ impl SinglePassCompiler {
             match token.kind {
                 TokenKind::Eof => return true,
                 TokenKind::Intrinsic(ref n) if self.skip_literal_dsl(n, &mut lexer, scopes, constants, calls) => {},
+                TokenKind::Intrinsic(ref n) if self.skip_deferred_cached_second_projection(n, &mut lexer, &[], scopes, constants) => {},
+                TokenKind::Intrinsic(ref n) if self.skip_deferred_cached_projection(n, &mut lexer, &[], scopes) => {},
+                TokenKind::Intrinsic(ref n) if self.skip_deferred_local_meta(n, &mut lexer, &[], scopes) => {},
                 TokenKind::Intrinsic(ref n) if self.skip_deferred_special_intrinsic(n, &mut lexer, &[], calls, types, needs_decl_context) => {},
                 TokenKind::Intrinsic(ref n) if self.skip_template_reflection(n, &mut lexer, &[], types) => {},
                 TokenKind::Intrinsic(ref n) if matches!(n.as_str(), "interval_lo" | "interval_hi") => {
@@ -7378,6 +7518,21 @@ impl SinglePassCompiler {
                         previous_operand = false;
                         previous_kind = Some(TokenKind::Comma);
                     }
+                    TokenKind::Intrinsic(ref name) if self.skip_deferred_cached_second_projection(name, &mut scan, &[], &scopes, &mut constants) => {
+                        previous_ident = false;
+                        previous_operand = true;
+                        previous_kind = Some(TokenKind::RParen);
+                    }
+                    TokenKind::Intrinsic(ref name) if self.skip_deferred_cached_projection(name, &mut scan, &[], &scopes) => {
+                        previous_ident = false;
+                        previous_operand = true;
+                        previous_kind = Some(TokenKind::RParen);
+                    }
+                    TokenKind::Intrinsic(ref name) if self.skip_deferred_local_meta(name, &mut scan, &[], &scopes) => {
+                        previous_ident = false;
+                        previous_operand = true;
+                        previous_kind = Some(TokenKind::RParen);
+                    }
                     TokenKind::Intrinsic(ref name) if self.skip_deferred_special_intrinsic(name, &mut scan, &[], &mut calls, &mut local_types, &mut needs_decl_context) => {
                         previous_ident = false;
                         previous_operand = true;
@@ -7503,6 +7658,18 @@ impl SinglePassCompiler {
                                     delimiters.push(TokenKind::LParen);
                                     init_ident = false;
                                     can_end = false;
+                                }
+                                TokenKind::Intrinsic(ref n) if self.skip_deferred_cached_second_projection(n, &mut scan, &[], &scopes, &mut constants) => {
+                                    init_ident = false;
+                                    can_end = true;
+                                }
+                                TokenKind::Intrinsic(ref n) if self.skip_deferred_cached_projection(n, &mut scan, &[], &scopes) => {
+                                    init_ident = false;
+                                    can_end = true;
+                                }
+                                TokenKind::Intrinsic(ref n) if self.skip_deferred_local_meta(n, &mut scan, &[], &scopes) => {
+                                    init_ident = false;
+                                    can_end = true;
                                 }
                                 TokenKind::Intrinsic(ref n) if self.skip_deferred_special_intrinsic(n, &mut scan, &[], &mut calls, &mut local_types, &mut needs_decl_context) => {
                                     init_ident = false;
@@ -15497,7 +15664,8 @@ impl SinglePassCompiler {
                         .with_fix("pass `@futamura_opcodes(my_compiler)` or `@futamura_opcodes(run_vm)`"));
                     }
                 };
-                let cnt = if let Some(ComptimeVal::Str(ckey)) = self.consts.get(&ident_or_str) {
+                let constants = self.deferred_decl_context.as_ref().map_or(&self.consts, |ctx| &ctx.constants);
+                let cnt = if let Some(ComptimeVal::Str(ckey)) = constants.get(&ident_or_str) {
                     self.futamura_compilers
                         .get(ckey)
                         .map(|g| g.recognized_opcodes.len() as i64)

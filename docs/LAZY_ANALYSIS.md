@@ -573,3 +573,26 @@ LIFO order and buffer cleanup are tested natively. Diagnostics inside captured
 defer source are rebased to their enclosing source position, including through
 outer expansions. Nested defer and control-flow exits inside a defer block remain
 eager, as do `errdefer` forms not recognized by this preflight.
+
+### Additional local metadata and existing Futamura projections
+
+`@field_get(local, literal)` and `@variant_tag(local)` can be deferred when
+`local` is an in-scope binding; the ordinary parser performs all type, field and
+ownership checks on materialization. These forms also work with parameters of
+eligible expression templates. `@embed_bytes`, `@splat` and `@static_str_map`
+can occur in eligible expression templates and value-type queries. File reads
+are deliberately postponed, as for `@embed_str`: a missing or changed file may
+therefore produce a different result or error than eager definition-time CTFE.
+
+`@futamura_opcodes` can be deferred for a previously defined interpreter or an
+already existing compiler handle; constant-name resolution is snapshotted.
+Unknown handles remain eager because a compiler may appear later.
+`@futamura_1` and `@specialize` can be deferred for an already materialized
+first-projection cache entry with a literal first static argument and simple
+dynamic arguments. The same restricted reuse works for `@futamura_compile`
+when its second-projection target already exists, while capturing the compiler
+handle binding. An initial specialization remains eager, since the generated
+function is observable by `@has_fn` and generation order. `@futamura_2`,
+`@futamura_3`, and compiler/cogen projection creation remain eager: they
+allocate globally visible handles and depend on generation order. This is not
+full lazy support for these intrinsics or for all argument forms.

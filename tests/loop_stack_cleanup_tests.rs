@@ -1024,3 +1024,21 @@ fn deferred_qualified_std_calls_execute_at_all_tiers() {
     let src = "fn f(x: int) -> int { let a = [std.math.gcd(x, 6), x]; return std::math::gcd(a[0] + x, 15) } fn main() -> int { return f(@black_box(9)) }";
     run(src, "deferred_qualified_std", 3);
 }
+
+#[test]
+fn deferred_local_aggregate_meta_intrinsics_run_at_all_tiers() {
+    let src = "struct Pair { x: int, y: int } enum Color { Red, Blue } fn f(p: Pair, c: Color) -> int { let v = @field_get(p, 1); return v + @variant_tag(c) } fn main() -> int { return f(new Pair { x: @black_box(3), y: @black_box(4) }, Color::Blue) }";
+    run(src, "deferred_local_meta", 5);
+}
+
+#[test]
+fn cached_first_projection_runs_at_all_tiers() {
+    let src = "pure fn vm(op: int, x: int) -> int { return op + x } fn prime(x: int) -> int { return @futamura_1(vm, 2, x) } fn f(x: int) -> int { return @specialize(vm, 2, x) } fn main() -> int { return prime(@black_box(3)) + f(@black_box(4)) }";
+    run(src, "cached_first_projection", 11);
+}
+
+#[test]
+fn cached_second_projection_runs_at_all_tiers() {
+    let src = "pure fn vm(op: int, x: int) -> int { return op + x } comptime compiler = @futamura_2(vm); fn prime(x: int) -> int { return @futamura_compile(compiler, 2, x) } fn f(x: int) -> int { return @futamura_compile(compiler, 2, x) } fn main() -> int { return prime(@black_box(3)) + f(@black_box(4)) }";
+    run(src, "cached_second_projection", 11);
+}
