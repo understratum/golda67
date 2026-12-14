@@ -1,0 +1,24 @@
+{
+  "executables": {
+    "baseline": {
+      "path": "/home/user/golda67/.local/target/release/examples/lifetime_bench",
+      "sha256": "3eaf5c321689c996b50cf41eeaace635cad2be8b33d3a033158deec180da2271"
+    },
+    "candidate": {
+      "path": "/home/user/golda67/.local/target-verifier-after/release/examples/lifetime_bench",
+      "sha256": "27b6e9b7b805bb5c71ee543c1a83df833849ecd697abd4fdf385d2efe9ddd413"
+    }
+  },
+  "platform": "Linux-6.1.158+-x86_64-with-glibc2.36",
+  "cpu": 0,
+  "allowed_cpus": [
+    0,
+    1
+  ],
+  "pairs": 11,
+  "iterations": 1200,
+  "samples": 9,
+  "order": "AB on even pair indices; BA on odd pair indices",
+  "scope": "full verify_program only; not whole-pipeline compilation or native runtime",
+  "harness_sha256": "4f120f91bb02a1326302871c0034bf1076704de7293ecc6a8399bb7c2039d467"
+}

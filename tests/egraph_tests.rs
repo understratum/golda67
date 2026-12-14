@@ -505,3 +505,105 @@ fn recycled_egraph_locality_counts_opaque_expressions() {
         report.egraph_skipped_by_locality
     );
 }
+
+#[test]
+fn budget_exhaustion_is_deterministic_and_fallible() {
+    use golda::egraph::{EGraph, EGraphLimits};
+    let expr = bin(BinOp::Add, v(0), i(0));
+    for limits in [
+        EGraphLimits { max_nodes: 1, ..Default::default() },
+        EGraphLimits { max_candidates: 0, ..Default::default() },
+        EGraphLimits { max_work: 0, ..Default::default() },
+    ] {
+        for _ in 0..3 {
+            let mut graph = EGraph::new();
+            let root = graph.insert_sir(&expr);
+            assert_eq!(graph.saturate_with_limits(&CpuFeatures::baseline(), 4, limits), None);
+            assert_eq!(graph.extract_best(root, &CpuFeatures::baseline()), None);
+        }
+    }
+    let mut graph = EGraph::new();
+    let root = graph.insert_sir(&expr);
+    assert_eq!(graph.extract_best_with_limits(root, &CpuFeatures::baseline(), EGraphLimits { max_output_nodes: 0, ..Default::default() }), None);
+    assert_eq!(graph.extract_best_with_limits(root, &CpuFeatures::baseline(), EGraphLimits { max_depth: 0, ..Default::default() }), None);
+}
+
+#[test]
+fn egraph_deep_input_never_replaces_a_subtree_with_zero() {
+    let mut expr = v(0);
+    for _ in 0..160 { expr = bin(BinOp::Add, expr, i(1)); }
+    let original = expr.clone();
+    let mut fun = function("deep", Type::int(), vec![local()], vec![SirStmt::Return(Some(expr))]);
+    golda::egraph::saturate_function_egraph(&mut fun, &CpuFeatures::baseline(), &mut SuperoptReport::default());
+    assert_eq!(fun.body, vec![SirStmt::Return(Some(original))]);
+}
+
+#[test]
+fn egraph_never_erases_effects_or_traps_hidden_in_opaque_operands() {
+    use golda::stdlib::StdFn;
+    let effect = SirExpr::StdCall { func: StdFn::Println, args: vec![i(123)] };
+    let call = SirExpr::Call { func_name: "effect".into(), args: vec![] };
+    let trap = bin(BinOp::Div, v(0), i(0));
+    for operand in [effect, call, trap] {
+        let expr = bin(BinOp::Mul, operand, i(0));
+        let mut fun = function("preserve", Type::int(), vec![local()], vec![SirStmt::Return(Some(expr.clone()))]);
+        golda::egraph::saturate_function_egraph(&mut fun, &CpuFeatures::baseline(), &mut SuperoptReport::default());
+        assert_eq!(fun.body, vec![SirStmt::Return(Some(expr))]);
+    }
+}
+
+#[test]
+fn bounded_egraph_output_is_repeatable() {
+    let expr = bin(BinOp::Add, bin(BinOp::Mul, v(0), i(5)), bin(BinOp::Add, v(1), i(0)));
+    let mut outputs = Vec::new();
+    for _ in 0..20 {
+        let mut fun = function("repeat", Type::int(), vec![local(), local()], vec![SirStmt::Return(Some(expr.clone()))]);
+        golda::egraph::saturate_function_egraph(&mut fun, &CpuFeatures::baseline(), &mut SuperoptReport::default());
+        outputs.push(fun.body);
+    }
+    assert!(outputs.windows(2).all(|pair| pair[0] == pair[1]));
+}
+
+#[test]
+fn exhausted_budget_keeps_the_entire_original_expression() {
+    use golda::egraph::{EGraphLimits, saturate_function_egraph_with_limits};
+    let expr = bin(BinOp::Add, v(0), i(0));
+    for limits in [
+        EGraphLimits { max_nodes: 1, ..Default::default() },
+        EGraphLimits { max_candidates: 0, ..Default::default() },
+        EGraphLimits { max_work: 0, ..Default::default() },
+        EGraphLimits { max_output_nodes: 0, ..Default::default() },
+    ] {
+        let mut fun = function("budget", Type::int(), vec![local()], vec![SirStmt::Return(Some(expr.clone()))]);
+        let mut report = SuperoptReport::default();
+        saturate_function_egraph_with_limits(&mut fun, &CpuFeatures::baseline(), &mut report, limits);
+        assert_eq!(fun.body, vec![SirStmt::Return(Some(expr.clone()))]);
+        assert_eq!(report.egraph_saturations, 0);
+    }
+}
+
+#[test]
+fn extraction_preserves_deep_valid_arithmetic_without_inventing_zero() {
+    fn eval(e: &SirExpr, args: &[i64]) -> i64 {
+        match e {
+            SirExpr::Int(n) => *n,
+            SirExpr::Var(slot) => args[*slot],
+            SirExpr::Binary { op: BinOp::Add, lhs, rhs, .. } => eval(lhs, args).wrapping_add(eval(rhs, args)),
+            SirExpr::Binary { op: BinOp::Sub, lhs, rhs, .. } => eval(lhs, args).wrapping_sub(eval(rhs, args)),
+            SirExpr::Lea { base, index, scale, disp } => base.as_deref().map_or(0, |x| eval(x, args)).wrapping_add(eval(index, args).wrapping_mul(*scale as i64)).wrapping_add(*disp as i64),
+            other => panic!("unexpected egraph expression {other:?}"),
+        }
+    }
+    let mut nested = v(0);
+    for slot in 1..40 { nested = bin(BinOp::Sub, nested, v(slot)); }
+    let input = bin(BinOp::Add, nested, i(0));
+    let mut fun = function("deep_valid", Type::int(), vec![local(); 40], vec![SirStmt::Return(Some(input.clone()))]);
+    let mut report = SuperoptReport::default();
+    golda::egraph::saturate_function_egraph(&mut fun, &CpuFeatures::baseline(), &mut report);
+    assert!(report.egraph_saturations > 0, "the expression should exercise extraction");
+    let SirStmt::Return(Some(actual)) = &fun.body[0] else { panic!("missing return") };
+    for seed in [-100, -1, 0, 1, 100, i64::MAX] {
+        let args: Vec<_> = (0..40).map(|i| seed.wrapping_add(i * 13)).collect();
+        assert_eq!(eval(actual, &args), eval(&input, &args), "seed {seed}");
+    }
+}
