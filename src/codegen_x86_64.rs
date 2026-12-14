@@ -779,8 +779,11 @@ impl CodegenX86_64 {
                 self.emit(&[0x55]); // push rbp
                 self.emit(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
                 self.emit(&[0x41, 0x54, 0x41, 0x55]); // push r12, r13
-                self.emit(&[0x4C, 0x89, 0xF4]); // mov r12, rsi (ptr)
-                self.emit(&[0x4C, 0x89, 0xD5]); // mov r13, rdx (len)
+                self.emit(&[0x49, 0x89, 0xF4]); // mov r12, rsi (ptr)
+                self.emit(&[0x49, 0x89, 0xD5]); // mov r13, rdx (len)
+                self.emit(&[0x4D, 0x85, 0xED]); // test r13, r13
+                let uart_empty = self.code.len();
+                self.emit(&[0x74, 0x00]); // jz uart_done
                 let uart_loop = self.code.len();
                 self.emit(&[0x66, 0xBA, 0xFD, 0x03]); // mov dx, 0x3FD (LSR)
                 self.emit(&[0xEC]); // in al, dx
@@ -788,15 +791,16 @@ impl CodegenX86_64 {
                 let uart_jz = self.code.len();
                 self.emit(&[0x74, 0x00]); // jz uart_loop (poll again)
                 self.emit(&[0x66, 0xBA, 0xF8, 0x03]); // mov dx, 0x3F8 (THR)
-                self.emit(&[0x8A, 0x04, 0x24]); // mov al, [r12]
+                self.emit(&[0x41, 0x8A, 0x04, 0x24]); // mov al, [r12]
                 self.emit(&[0xEE]); // out dx, al
                 self.emit(&[0x49, 0xFF, 0xC4]); // inc r12
                 self.emit(&[0x49, 0xFF, 0xCD]); // dec r13
-                self.emit(&[0x49, 0x85, 0xED]); // test r13, r13
+                self.emit(&[0x4D, 0x85, 0xED]); // test r13, r13
                 let uart_jnz = self.code.len();
                 self.emit(&[0x75, 0x00]); // jnz uart_loop
                 self.code[uart_jz + 1] = (uart_loop as isize - (uart_jz as isize + 2)) as u8;
                 self.code[uart_jnz + 1] = (uart_loop as isize - (uart_jnz as isize + 2)) as u8;
+                self.code[uart_empty + 1] = (self.code.len() - (uart_empty + 2)) as u8;
                 self.emit(&[0x41, 0x5D, 0x41, 0x5C, 0x5D, 0xC3]); // pop r13, r12, rbp; ret
             }
         }

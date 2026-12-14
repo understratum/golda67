@@ -66,7 +66,25 @@ fn expression(lexer: &mut Lexer, min_precedence: u8, depth: usize) -> Option<()>
                     || lexer.peek().ok()?.kind != TokenKind::LParen { return None; }
             } else if matches!(token.kind, TokenKind::Ident(_)) && lexer.peek().ok()?.kind == TokenKind::ColonColon {
                 lexer.next_token().ok()?;
-                if !matches!(lexer.next_token().ok()?.kind, TokenKind::Ident(_)) { return None; }
+                if lexer.peek().ok()?.kind == TokenKind::LBracket {
+                    // Explicit generic arguments are syntax only here. The
+                    // frontend must still resolve their bindings and effects
+                    // before a body can actually be deferred.
+                    lexer.next_token().ok()?;
+                    if lexer.peek().ok()?.kind != TokenKind::RBracket {
+                        loop {
+                            expression(lexer, 1, depth + 1)?;
+                            if lexer.peek().ok()?.kind != TokenKind::Comma { break; }
+                            lexer.next_token().ok()?;
+                            if lexer.peek().ok()?.kind == TokenKind::RBracket { break; }
+                        }
+                    }
+                    if lexer.next_token().ok()?.kind != TokenKind::RBracket { return None; }
+                    if lexer.peek().ok()?.kind == TokenKind::ColonColon {
+                        lexer.next_token().ok()?;
+                        if !matches!(lexer.next_token().ok()?.kind, TokenKind::Ident(_)) { return None; }
+                    }
+                } else if !matches!(lexer.next_token().ok()?.kind, TokenKind::Ident(_)) { return None; }
             }
             if lexer.peek().ok()?.kind == TokenKind::LParen {
                 lexer.next_token().ok()?;
@@ -338,6 +356,26 @@ mod tests {
         }
         for source in ["x = 1 + * 2;", "x += f(1,,2);", "call(1 + );"] {
             assert!(expression_statement_end(Lexer::new(source)).is_none(), "{source}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod generic_syntax_tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_explicit_generic_calls_without_resolving_them() {
+        for source in ["identity::[int](2)", "f::[int, 3,](x)", "f::[[int; 2]](x)", "Box::[int]::make(2)"] {
+            let mut end = expression_end(Lexer::new(source)).unwrap_or_else(|| panic!("{source}"));
+            assert_eq!(end.peek().unwrap().kind, TokenKind::Eof, "{source}");
+        }
+    }
+
+    #[test]
+    fn rejects_incomplete_explicit_generic_calls() {
+        for source in ["f::[int(2)", "f::[int,,bool](2)", "f::[int]::(2)"] {
+            assert!(expression_end(Lexer::new(source)).is_none(), "{source}");
         }
     }
 }

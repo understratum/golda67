@@ -14,7 +14,7 @@ use crate::superopt::is_side_effect_free;
 /// distinct local slots (`base_slot_a != base_slot_b`) are **`noalias` by construction**
 /// without needing Andersen/Steensgaard whole-program points-to analysis!
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum ValueKey {
     Int(i64),
     FloatBits(u64),
@@ -93,10 +93,12 @@ impl SsaMemState {
             {
                 let mut lk = self.value_key(lhs)?;
                 let mut rk = self.value_key(rhs)?;
+                // A total structural order canonicalizes commutative operands
+                // without allocating Debug strings or relying on their format.
                 if matches!(
                     op,
                     BinOp::Add | BinOp::Mul | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Eq | BinOp::Ne
-                ) && format!("{lk:?}") > format!("{rk:?}")
+                ) && lk > rk
                 {
                     std::mem::swap(&mut lk, &mut rk);
                 }
@@ -2900,3 +2902,111 @@ fn prep_stmts(stmts: &mut [SirStmt], nonneg_slots: &mut HashSet<usize>) {
     }
 }
 
+
+#[cfg(test)]
+mod value_key_tests {
+    use super::*;
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    fn binary(op: BinOp, lhs: SirExpr, rhs: SirExpr) -> SirExpr {
+        SirExpr::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs),
+            lhs_iv: Interval::full_i64(), rhs_iv: Interval::full_i64() }
+    }
+
+    fn hash(key: &ValueKey) -> u64 {
+        let mut h = DefaultHasher::new();
+        key.hash(&mut h);
+        h.finish()
+    }
+
+    #[test]
+    fn structural_order_is_total_and_consistent_with_equality_and_hashing() {
+        let x = || Box::new(ValueKey::SlotVer(7, 2));
+        let values = vec![
+            ValueKey::Int(-1), ValueKey::Int(10), ValueKey::FloatBits(u64::MAX),
+            ValueKey::Bool(false), ValueKey::Str(8), ValueKey::SlotVer(7, 2),
+            ValueKey::SlotVer(7, 3), ValueKey::Unary(UnaryOp::Neg, x()),
+            ValueKey::Bin(BinOp::Add, x(), Box::new(ValueKey::Int(2))),
+            ValueKey::AndNot(x(), Box::new(ValueKey::Int(0))), ValueKey::Blsr(x()),
+            ValueKey::Blsi(x()), ValueKey::Popcnt(x()), ValueKey::Lea(None, x(), 2, -1),
+            ValueKey::Lea(Some(x()), x(), 2, -1), ValueKey::MemLoad(1, 2, x()),
+            ValueKey::BufLoad(1, 2, x()),
+        ];
+        for a in &values { for b in &values {
+            assert_eq!(a.cmp(b), b.cmp(a).reverse());
+            assert_eq!(a.cmp(b).is_eq(), a == b);
+            if a == b { assert_eq!(hash(a), hash(b)); }
+            for c in &values {
+                if a <= b && b <= c { assert!(a <= c); }
+            }
+        }}
+    }
+
+    #[test]
+    fn commutative_keys_match_recursively_but_ordered_operations_do_not() {
+        let state = SsaMemState::default();
+        let a = binary(BinOp::Sub, SirExpr::Var(10), SirExpr::Int(-4));
+        let b = binary(BinOp::BitXor, SirExpr::Var(2), SirExpr::Int(100));
+        for op in [BinOp::Add, BinOp::Mul, BinOp::BitAnd, BinOp::BitOr,
+            BinOp::BitXor, BinOp::Eq, BinOp::Ne] {
+            let lhs = state.value_key(&binary(op, a.clone(), b.clone())).unwrap();
+            let rhs = state.value_key(&binary(op, b.clone(), a.clone())).unwrap();
+            assert_eq!(lhs, rhs, "{op:?}");
+            assert_eq!(hash(&lhs), hash(&rhs));
+        }
+        for op in [BinOp::Sub, BinOp::Shl, BinOp::Shr, BinOp::Lt, BinOp::Le,
+            BinOp::Gt, BinOp::Ge, BinOp::SafeDiv] {
+            assert_ne!(state.value_key(&binary(op, a.clone(), b.clone())),
+                       state.value_key(&binary(op, b.clone(), a.clone())), "{op:?}");
+        }
+        for op in [BinOp::And, BinOp::Or, BinOp::Div, BinOp::Rem] {
+            assert!(state.value_key(&binary(op, a.clone(), b.clone())).is_none());
+        }
+    }
+
+    #[test]
+    fn gvn_reuses_commuted_expression_but_not_after_scalar_redefinition() {
+        let mut locals = vec![LocalSlot { name: "x".into(), ty: Type::int(), qword_count: 1 }; 6];
+        let mut body = vec![
+            SirStmt::Let { slot: 2, init: binary(BinOp::Add, SirExpr::Var(0), SirExpr::Var(1)) },
+            SirStmt::Let { slot: 3, init: binary(BinOp::Add, SirExpr::Var(1), SirExpr::Var(0)) },
+            SirStmt::Assign { slot: 0, val: SirExpr::Int(9) },
+            SirStmt::Let { slot: 4, init: binary(BinOp::Add, SirExpr::Var(1), SirExpr::Var(0)) },
+        ];
+        let mut report = SuperoptReport::default();
+        run_gvn_memssa_block(&mut body, &mut locals, &mut SsaMemState::default(), &mut report);
+        assert!(matches!(&body[1], SirStmt::Let { init: SirExpr::Var(2), .. }));
+        assert!(!matches!(&body[3], SirStmt::Let { init: SirExpr::Var(2), .. }));
+        assert!(report.ssa_gvn_eliminations > 0);
+    }
+
+    #[test]
+    fn gvn_does_not_move_or_eliminate_effectful_operands() {
+        let mut state = SsaMemState::default();
+        let effect = || SirExpr::StdCall { func: StdFn::Exit, args: vec![SirExpr::Int(101)] };
+        let mut expr = binary(BinOp::Mul, effect(), SirExpr::Int(0));
+        let original = expr.clone();
+        let mut report = SuperoptReport::default();
+        assert!(state.value_key(&expr).is_none());
+        rewrite_expr_gvn_mem(&mut expr, &state, &mut report);
+        assert_eq!(expr, original);
+        state.bump_mem(0);
+    }
+
+    #[test]
+    fn versions_and_memory_objects_are_distinct_even_when_nested_in_commutative_keys() {
+        let mut state = SsaMemState::default();
+        let load = || SirExpr::StdCall { func: StdFn::BufRead, args: vec![SirExpr::Var(7), SirExpr::Var(4)] };
+        let expr = || binary(BinOp::Add, load(), SirExpr::Var(3));
+        let first = state.value_key(&expr()).unwrap();
+        state.bump_mem(7);
+        let second = state.value_key(&expr()).unwrap();
+        state.bump_scalar(3);
+        let third = state.value_key(&expr()).unwrap();
+        assert_ne!(first, second);
+        assert_ne!(second, third);
+        assert_ne!(ValueKey::MemLoad(7, 1, Box::new(ValueKey::Int(0))),
+                   ValueKey::BufLoad(7, 1, Box::new(ValueKey::Int(0))));
+    }
+}

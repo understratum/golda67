@@ -592,7 +592,30 @@ first-projection cache entry with a literal first static argument and simple
 dynamic arguments. The same restricted reuse works for `@futamura_compile`
 when its second-projection target already exists, while capturing the compiler
 handle binding. An initial specialization remains eager, since the generated
-function is observable by `@has_fn` and generation order. `@futamura_2`,
-`@futamura_3`, and compiler/cogen projection creation remain eager: they
-allocate globally visible handles and depend on generation order. This is not
-full lazy support for these intrinsics or for all argument forms.
+function is observable by `@has_fn` and generation order.
+
+`@futamura_2`, `@futamura_3`, `@cogen_compiler`, and `@cogen_compile` can
+now occur in eligible deferred bodies and expression templates, including
+supported value-type queries. The scanner handles already-defined and named
+generated interpreters, captured or local cogen handles, nested `@futamura_3()`,
+scalar expressions, selected calls and aggregate-valued intrinsics, nested
+projections/templates, nested array/repeat and simple struct literals, and captured
+aggregate constants, including indexed constants and `&PROG`. The cogen call's
+trailing comma is accepted. Nested
+projection and aggregate preflight uses a shared 16-level re-entry guard. It does not support every
+expression or context, excessive depth, or ambiguous binding; those cases
+retain eager fallback. A previously instantiated pure scalar generic function
+can now be called with explicit builtin type and literal integer/bool const
+arguments, including inside a projection argument. An already-instantiated
+one-parameter identity-shaped generic signature can also use inference from a
+single scalar literal. Its exact existing generated symbol is bound at the
+ordinary function's declaration, and replacing a comptime generic first
+materializes its earlier deferred users. This does not make a first generic
+instantiation, general inferred generic calls, bounded type parameters,
+nonliteral const generic arguments, or arbitrary generic bodies lazy. The ordinary projection parser itself expects an
+already-resolved interpreter name rather than generic instantiation syntax. The compiler records potentially generating
+bodies, then materializes earlier bodies in declaration order when a later
+Futamura operation or generated-function observer requires that state. This
+preserves tested handle and residual-name order, at the cost of materializing an
+otherwise unused earlier body. It is not unconditional laziness or a proof for
+all possible compiler interactions.

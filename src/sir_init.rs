@@ -12,7 +12,18 @@ fn error(f:&SirFunc,msg:impl Into<String>)->Diagnostic {
 }
 #[derive(Clone,Copy)]
 enum Access { Read(usize,usize), Write(usize,usize), Consume(usize,usize), Define(usize,usize), Exit, Reset }
-pub(crate) struct Node<'a> { access:Option<Access>, pub(crate) event:Option<Event<'a>>, pub(crate) next:Vec<usize> }
+// Most initialization graph nodes have zero, one or two successors. Keep
+// those edges inline instead of allocating a Vec for every access and event.
+// Larger dispatch tables retain their original order in a boxed slice.
+pub(crate) enum Successors { None, One([usize;1]), Two([usize;2]), Many(Box<[usize]>) }
+impl Successors {
+    fn from_slice(edges:&[usize])->Self {
+        match edges { []=>Self::None, [a]=>Self::One([*a]), [a,b]=>Self::Two([*a,*b]), _=>Self::Many(edges.into()) }
+    }
+    pub(crate) fn as_slice(&self)->&[usize] {match self {Self::None=>&[],Self::One(a)=>a,Self::Two(a)=>a,Self::Many(a)=>a}}
+    fn as_mut_slice(&mut self)->&mut [usize] {match self {Self::None=>&mut [],Self::One(a)=>a,Self::Two(a)=>a,Self::Many(a)=>a}}
+}
+pub(crate) struct Node<'a> { access:Option<Access>, pub(crate) event:Option<Event<'a>>, pub(crate) next:Successors }
 enum Task<'a> {
     Expr(&'a SirExpr), Move(&'a SirExpr), Life(Event<'a>), Stmt(&'a SirStmt,Option<(usize,usize)>),
     CfgTerm(&'a SirCfgTerm,usize,usize), EntryJump, TermDispatch(usize),
@@ -48,7 +59,7 @@ impl<'a> Graph<'a> {
         if body.len()>1_000_000usize.saturating_sub(self.tasks.len()){return Err(error(self.f,"initialization body width limit"));}
         self.tasks.extend(body.iter().rev().map(|s|Task::Stmt(s,loops)));Ok(())
     }
-    fn node(&mut self,access:Option<Access>,next:Vec<usize>)->Result<(),Diagnostic> {
+    fn node(&mut self,access:Option<Access>,next:Successors)->Result<(),Diagnostic> {
         if self.nodes.len()>=1_000_000{return Err(error(self.f,"initialization graph limit"));}
         let event=if self.lifetime{match access{Some(Access::Exit)=>Some(Event::Exit),Some(Access::Reset)=>Some(Event::Reenter),_=>None}}else{None};
         self.nodes.push(Node {access,event,next});Ok(())
@@ -78,12 +89,12 @@ impl<'a> Graph<'a> {
         while let Some(t)=self.tasks.pop() {
             match t {
                 Task::Label(l)=>self.labels[l]=Some(self.nodes.len()),
-                Task::Access(a)=>self.node(Some(a),vec![self.nodes.len()+1])?,
-                Task::Jump(l)=>self.node(None,vec![l|LABEL])?,
-                Task::Branch(a,b)=>self.node(None,vec![a|LABEL,b|LABEL])?,
-                Task::Stop=>{self.node(Some(Access::Exit),vec![])?;}
+                Task::Access(a)=>self.node(Some(a),Successors::One([self.nodes.len()+1]))?,
+                Task::Jump(l)=>self.node(None,Successors::One([l|LABEL]))?,
+                Task::Branch(a,b)=>self.node(None,Successors::Two([a|LABEL,b|LABEL]))?,
+                Task::Stop=>{self.node(Some(Access::Exit),Successors::None)?;}
                 Task::Life(event)=>if self.lifetime {
-                    self.node(None,vec![self.nodes.len()+1])?;
+                    self.node(None,Successors::One([self.nodes.len()+1]))?;
                     self.nodes.last_mut().unwrap().event=Some(event);
                 },
                 Task::Move(e)=>{
@@ -293,8 +304,8 @@ impl<'a> Graph<'a> {
                         self.push(Task::Jump(first))?;
                     }
                 },
-                Task::EntryJump=>self.node(None,vec![0])?,
-                Task::TermDispatch(set)=>self.node(None,cfg_label_storage[set].clone())?,
+                Task::EntryJump=>self.node(None,Successors::One([0]))?,
+                Task::TermDispatch(set)=>self.node(None,Successors::from_slice(&cfg_label_storage[set]))?,
                 Task::CfgTerm(term,set,done)=>match term {
                     SirCfgTerm::Jump(b)=>self.push(Task::Jump(*cfg_label_storage[set].get(*b).ok_or_else(||error(self.f,"dangling CFG edge"))?))?,
                     SirCfgTerm::Branch {cond,then_bb,else_bb}=>{
@@ -310,8 +321,8 @@ impl<'a> Graph<'a> {
                 },
             }
         }
-        self.node(Some(Access::Exit),vec![])?;
-        for node in &mut self.nodes {for next in &mut node.next {
+        self.node(Some(Access::Exit),Successors::None)?;
+        for node in &mut self.nodes {for next in node.next.as_mut_slice() {
             if *next&LABEL!=0 {*next=self.labels.get(*next&!LABEL).and_then(|n|*n).ok_or_else(||error(self.f,"unresolved initialization label"))?;}
         }}
         Ok(())
@@ -340,11 +351,11 @@ impl<'a> Graph<'a> {
         if self.words>1_000_000{return Err(error(self.f,"initialization fact limit"));}
         let initial=self.initial()?;
         // Common branch-free path: no per-node fact snapshots or dataflow queue.
-        if self.nodes.iter().enumerate().all(|(i,n)|n.next.is_empty()||n.next==[i+1]) {
+        if self.nodes.iter().enumerate().all(|(i,n)|n.next.as_slice().is_empty()||n.next.as_slice()==[i+1]) {
             let mut bits=initial.clone();
             for n in &self.nodes {
                 self.transfer(n,&mut bits,&initial,true)?;
-                if n.next.is_empty(){break;}
+                if n.next.as_slice().is_empty(){break;}
             }
             return Ok(());
         }
@@ -354,12 +365,15 @@ impl<'a> Graph<'a> {
         incoming[0]=Some(initial.clone());
         let mut queue=VecDeque::from([0]);let mut queued=vec![false;self.nodes.len()];queued[0]=true;
         let mut work=20_000_000usize;
+        // Reuse the transfer buffer, not analysis results; every node and
+        // edge is still visited and charged against the same work budget.
+        let mut out=Vec::new();
         while let Some(i)=queue.pop_front() {
             queued[i]=false;
-            let mut out=incoming[i].as_ref().unwrap().clone();
+            out.clone_from(incoming[i].as_ref().unwrap());
             work=work.checked_sub(out.len().max(1)).ok_or_else(||error(self.f,"initialization solver work limit"))?;
             self.transfer(&self.nodes[i],&mut out,&initial,false)?;
-            for &next in &self.nodes[i].next {
+            for &next in self.nodes[i].next.as_slice() {
                 work=work.checked_sub(out.len().max(1)).ok_or_else(||error(self.f,"initialization edge-work limit"))?;
                 let changed=match &mut incoming[next] {
                     None=>{incoming[next]=Some(out.clone());true}
@@ -372,22 +386,20 @@ impl<'a> Graph<'a> {
             }
         }
         for (node,state) in self.nodes.iter().zip(&incoming) {
-            if let Some(state)=state {let mut scratch=state.clone();self.transfer(node,&mut scratch,&initial,true)?;}
+            if let Some(state)=state {out.clone_from(state);self.transfer(node,&mut out,&initial,true)?;}
         }
         Ok(())
     }
     fn transfer(&self,n:&Node<'_>,state:&mut [u64],initial:&[u64],check:bool)->Result<(),Diagnostic> {
         match n.access {
             Some(Access::Define(b,n))=>{
-                if check && (b..b+n).any(|bit|state[bit/64]&(1u64<<(bit%64))!=0){return Err(error(self.f,"resource lifetime: overwriting a live linear owner"));}
+                if check && first_bit(state,b,n,true).is_some(){return Err(error(self.f,"resource lifetime: overwriting a live linear owner"));}
                 set(state,b,n);
             }
             Some(Access::Write(b,n))=>set(state,b,n),
             Some(Access::Consume(b,n))=>{
-                for bit in b..b+n {
-                    if check && state[bit/64]&(1u64<<(bit%64))==0{return Err(error(self.f,"resource lifetime: double consume or use after move/free"));}
-                    state[bit/64]&=!(1u64<<(bit%64));
-                }
+                if check && first_bit(state,b,n,false).is_some(){return Err(error(self.f,"resource lifetime: double consume or use after move/free"));}
+                apply_bits(state,b,n,false);
             }
             Some(Access::Exit) if check&&self.lifetime=>{
                 for (s,l) in self.f.locals.iter().enumerate().filter(|(_,l)|l.ty.is_linear()&&l.qword_count!=0) {
@@ -423,7 +435,33 @@ fn packed_element_bytes(ty:&Type)->Option<usize> {
 fn packed_array_bytes(ty:&Type)->Option<(usize,usize)> {
     if let Type::Array(elem,len)=ty {packed_element_bytes(elem).map(|size|(size,*len))}else{None}
 }
-fn set(bits:&mut [u64],base:usize,count:usize){for b in base..base+count{bits[b/64]|=1u64<<(b%64);}}
+// Apply an exact half-open bit range without a branch for every individual
+// bit. The callers have already checked the extent against the local layout.
+fn apply_bits(bits:&mut [u64],base:usize,count:usize,value:bool) {
+    if count==0{return;}
+    let end=base+count;
+    let first=base/64;
+    let last=(end-1)/64;
+    for word in first..=last {
+        let low=if word==first {base%64} else {0};
+        let high=if word==last {(end-1)%64+1} else {64};
+        let mask=(u64::MAX << low) & (u64::MAX >> (64-high));
+        if value {bits[word]|=mask;}else{bits[word]&=!mask;}
+    }
+}
+fn set(bits:&mut [u64],base:usize,count:usize){apply_bits(bits,base,count,true);}
+fn first_bit(bits:&[u64],base:usize,count:usize,want_set:bool)->Option<usize> {
+    if count==0{return None;}
+    let end=base+count;let first=base/64;let last=(end-1)/64;
+    for word in first..=last {
+        let low=if word==first {base%64} else {0};
+        let high=if word==last {(end-1)%64+1} else {64};
+        let mask=(u64::MAX << low) & (u64::MAX >> (64-high));
+        let candidates=(if want_set {bits[word]} else {!bits[word]}) & mask;
+        if candidates!=0{return Some(word*64+candidates.trailing_zeros() as usize);}
+    }
+    None
+}
 pub(crate) fn verify<'a>(f:&'a SirFunc,funcs:&'a HashMap<&'a str,&'a SirFunc>,effects:&crate::sir_effects::Summaries<'a>,layouts:&'a crate::sir_layout::Layouts<'a>,strings:&'a [String])->Result<(),Diagnostic> {
     let mut words=0usize;let mut offsets=Vec::new();
     for l in &f.locals {
@@ -445,4 +483,38 @@ pub(crate) fn verify<'a>(f:&'a SirFunc,funcs:&'a HashMap<&'a str,&'a SirFunc>,ef
     g.build()?;g.solve()?;
     if lifetime {crate::sir_lifetime::verify(f,&g.nodes,effects,layouts,strings,funcs)?;}
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::{apply_bits,first_bit,Successors};
+
+    #[test]
+    fn compact_successors_preserve_order_and_mutable_label_resolution() {
+        for edges in [vec![],vec![7],vec![9,2],vec![7,3,7,10],(0..100).collect()] {
+            let mut compact=Successors::from_slice(&edges);
+            assert_eq!(compact.as_slice(),edges);
+            for edge in compact.as_mut_slice() {*edge+=1;}
+            assert_eq!(compact.as_slice(),edges.iter().map(|v|v+1).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn word_masks_match_independent_bit_by_bit_model() {
+        let patterns=[0, u64::MAX, 0xaaaaaaaaaaaaaaaa, 0x5555555555555555, 0x8000000000000001];
+        for pattern in patterns {
+            for base in 0..=192 {for count in 0..=192-base {
+                let original=[pattern,pattern.rotate_left(17),!pattern];
+                for wanted in [false,true] {
+                    let expected=(base..base+count).find(|bit|((original[bit/64]>>(bit%64))&1!=0)==wanted);
+                    assert_eq!(first_bit(&original,base,count,wanted),expected,"base={base}, count={count}, wanted={wanted}");
+                    let mut actual=original;let mut reference=original;
+                    apply_bits(&mut actual,base,count,wanted);
+                    for bit in base..base+count {if wanted {reference[bit/64]|=1u64<<(bit%64);}else{reference[bit/64]&=!(1u64<<(bit%64));}}
+                    assert_eq!(actual,reference,"base={base}, count={count}, wanted={wanted}");
+                }
+            }}
+        }
+    }
 }

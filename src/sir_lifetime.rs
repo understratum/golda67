@@ -169,11 +169,11 @@ impl Model<'_,'_> {
         if bytes.map_or(true,|n|n>16*1024*1024||n.checked_add(state_bytes).map_or(true,|total|total>64*1024*1024)){return Err(error(self.f,"shared-reference liveness state limit"));}
         let mut live=vec![vec![0u64;words];nodes.len()];
         let mut predecessors=vec![Vec::new();nodes.len()];
-        for (n,node) in nodes.iter().enumerate(){for &s in &node.next{predecessors[s].push(n);}}
+        for (n,node) in nodes.iter().enumerate(){for &s in node.next.as_slice(){predecessors[s].push(n);}}
         let mut queue:VecDeque<_>=(0..nodes.len()).rev().collect();let mut queued=vec![true;nodes.len()];
         while let Some(n)=queue.pop_front(){queued[n]=false;
-            *fuel=fuel.checked_sub(words+nodes[n].next.len()*words+1).ok_or_else(||error(self.f,"shared-reference liveness work limit"))?;
-            let mut bits=vec![0u64;words];for &s in &nodes[n].next{for (a,b) in bits.iter_mut().zip(&live[s]){*a|=*b;}}
+            *fuel=fuel.checked_sub(words+nodes[n].next.as_slice().len()*words+1).ok_or_else(||error(self.f,"shared-reference liveness work limit"))?;
+            let mut bits=vec![0u64;words];for &s in nodes[n].next.as_slice(){for (a,b) in bits.iter_mut().zip(&live[s]){*a|=*b;}}
             let mut use_ids=Vec::new();let mut def=None;
             match nodes[n].event {
                 Some(Event::Eval(e))=>{
@@ -1016,7 +1016,7 @@ pub(crate) fn verify<'a>(f:&'a SirFunc,nodes:&[Node<'_>],effects:&crate::sir_eff
     // not which memory/lifetime rules are mandatory.
     // A physically sequential graph needs neither reachability/leader arrays
     // nor block/edge allocation. Stop at the first reachable terminal below.
-    let linear=nodes.iter().enumerate().all(|(i,n)|n.next.is_empty()||n.next==[i+1]);
+    let linear=nodes.iter().enumerate().all(|(i,n)|n.next.as_slice().is_empty()||n.next.as_slice()==[i+1]);
     let blocks=if linear{Vec::new()}else{basic_blocks(nodes)};
     let mut parts=vec![None;cells];let mut field_count=0usize;
     for(slot,l)in f.locals.iter().enumerate(){if places[slot]!=0&&l.qword_count!=0{let count=match &l.ty{Type::Struct(_)=>l.qword_count,Type::Sret(name)=>layouts.sret_bytes(name)?/8,_=>0};if count!=0{parts[places[slot].trailing_zeros() as usize]=Some((field_count,count));field_count=field_count.checked_add(count).ok_or_else(||error(f,"field state extent overflow"))?;}}}
@@ -1073,7 +1073,7 @@ pub(crate) fn verify<'a>(f:&'a SirFunc,nodes:&[Node<'_>],effects:&crate::sir_eff
         for (n,node) in nodes.iter().enumerate(){
             work=work.checked_sub(model.event_work(node.event).max(1)).ok_or_else(||error(f,"borrow solver work limit"))?;
             model.transfer(node.event,&mut initial,true,&mut plan_values,live.get(n).map(Vec::as_slice),&mut work)?;
-            if node.next.is_empty(){break;}
+            if node.next.as_slice().is_empty(){break;}
         }return Ok(());
     }
     if blocks.len()==1&&blocks[0].next.is_empty(){
@@ -1147,25 +1147,25 @@ pub(crate) fn needed(f:&SirFunc)->bool {
 struct Block {nodes:Vec<usize>,next:Vec<usize>}
 fn basic_blocks(nodes:&[Node<'_>])->Vec<Block>{
     let mut reachable=vec![false;nodes.len()];let mut pending=vec![0];reachable[0]=true;
-    while let Some(n)=pending.pop(){for &next in &nodes[n].next{if !reachable[next]{reachable[next]=true;pending.push(next);}}}
+    while let Some(n)=pending.pop(){for &next in nodes[n].next.as_slice(){if !reachable[next]{reachable[next]=true;pending.push(next);}}}
     let mut indegree=vec![0usize;nodes.len()];
-    for (n,node) in nodes.iter().enumerate(){if reachable[n]{for &next in &node.next{indegree[next]+=1;}}}
+    for (n,node) in nodes.iter().enumerate(){if reachable[n]{for &next in node.next.as_slice(){indegree[next]+=1;}}}
     let mut leaders=vec![false;nodes.len()];leaders[0]=true;
     for (n,node) in nodes.iter().enumerate(){if reachable[n]{
         if indegree[n]!=1{leaders[n]=true;}
-        if node.next.len()!=1{for &next in &node.next{leaders[next]=true;}}
+        if node.next.as_slice().len()!=1{for &next in node.next.as_slice(){leaders[next]=true;}}
     }}
     let mut owner=vec![usize::MAX;nodes.len()];let mut blocks=Vec::new();
     for start in 0..nodes.len(){if reachable[start]&&leaders[start]{
         let id=blocks.len();let mut sequence=Vec::new();let mut n=start;
         loop {
             owner[n]=id;sequence.push(n);
-            if nodes[n].next.len()!=1||leaders[nodes[n].next[0]]{break;}
-            n=nodes[n].next[0];
+            if nodes[n].next.as_slice().len()!=1||leaders[nodes[n].next.as_slice()[0]]{break;}
+            n=nodes[n].next.as_slice()[0];
         }
         blocks.push(Block {nodes:sequence,next:Vec::new()});
     }}
     // start zero is always the first leader, so the entry block is zero.
-    for block in &mut blocks{block.next=nodes[*block.nodes.last().unwrap()].next.iter().map(|&n|owner[n]).collect();}
+    for block in &mut blocks{block.next=nodes[*block.nodes.last().unwrap()].next.as_slice().iter().map(|&n|owner[n]).collect();}
     blocks
 }

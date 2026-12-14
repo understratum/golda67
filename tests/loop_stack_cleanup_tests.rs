@@ -1042,3 +1042,59 @@ fn cached_second_projection_runs_at_all_tiers() {
     let src = "pure fn vm(op: int, x: int) -> int { return op + x } comptime compiler = @futamura_2(vm); fn prime(x: int) -> int { return @futamura_compile(compiler, 2, x) } fn f(x: int) -> int { return @futamura_compile(compiler, 2, x) } fn main() -> int { return prime(@black_box(3)) + f(@black_box(4)) }";
     run(src, "cached_second_projection", 11);
 }
+
+#[test]
+fn deferred_four_futamura_generators_run_at_all_tiers() {
+    let src = "pure fn vm(op: int, x: int) -> int { return op + x } comptime engine = @futamura_3(); fn mk3() -> str { return @futamura_3() } fn mk2() -> str { return @futamura_2(vm) } fn mkcompiler() -> str { return @cogen_compiler(engine, vm) } fn f(x: int) -> int { return @cogen_compile(engine, vm, 2, x) } fn main() -> int { mk3(); mk2(); mkcompiler(); return f(@black_box(5)) }";
+    run(src, "four_futamura_generators", 7);
+}
+
+#[test]
+fn deferred_cogen_static_array_capture_runs_at_all_tiers() {
+    let src = "pure fn vm(prog: &[int], x: int) -> int { return x + prog[0] } comptime engine = @futamura_3(); const PROG = [2, 3]; fn f(x: int) -> int { return @cogen_compile(engine, vm, &PROG, x) } const PROG = [8, 9]; fn main() -> int { return f(@black_box(5)) }";
+    run(src, "cogen_static_array_capture", 7);
+}
+
+#[test]
+fn deferred_cogen_indexed_constant_and_trailing_comma_run_at_all_tiers() {
+    let src = "pure fn vm(op: int, x: int) -> int { return op + x } comptime engine = @futamura_3(); const PROG = [3, 8]; fn f(x: int) -> int { return @cogen_compile(engine, vm, PROG[0] + 1, x,) } const PROG = [9, 10]; fn main() -> int { return f(@black_box(5)) }";
+    run(src, "cogen_indexed_const_trailing", 9);
+}
+
+#[test]
+fn deferred_cogen_array_literal_runs_at_all_tiers() {
+    let src = "pure fn vm(prog: [int; 2], x: int) -> int { return prog[0] + x } comptime engine = @futamura_3(); fn f(x: int) -> int { return @cogen_compile(engine, vm, [2, 3], x) } fn main() -> int { return f(@black_box(5)) }";
+    run(src, "cogen_array_literal", 7);
+}
+
+#[test]
+fn deferred_known_generic_projection_executes_at_all_tiers() {
+    let src = "pure fn identity[T](v: T) -> T { return v } pure fn vm(op: int, x: int) -> int { return op + x } comptime engine = @futamura_3(); fn prime(x: int) -> int { return identity::[int](x) } fn f(x: int) -> int { return @cogen_compile(engine, vm, identity::[int](2), x) } fn main() -> int { return f(@black_box(5)) }";
+    run(src, "known_generic_projection", 7);
+}
+
+#[test]
+fn egraph_preserves_effect_at_all_tiers() {
+    let effect = "fn effect() -> int { println(17); return 3 } fn main() -> int { return effect() * 0 }";
+    for tier in [OptTier::O0, OptTier::O1, OptTier::O2, OptTier::O3] {
+        let artifact = golda::compile_source_with_options(effect, native_target(), Default::default(), tier, None).unwrap();
+        let path = executable_path("egraph_preserve_effect");
+        std::fs::write(&path, artifact.bytes).unwrap(); make_executable(&path);
+        let out = std::process::Command::new(&path).output().unwrap(); std::fs::remove_file(path).unwrap();
+        assert_eq!(out.status.code(), Some(0), "{tier:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "17\n", "{tier:?}");
+
+    }
+}
+
+#[test]
+fn egraph_does_not_remove_termination_inside_multiplication() {
+    let src = "fn fail() -> int { @unreachable(); return 7 } fn main() -> int { return fail() * 0 }";
+    run(src, "egraph_preserve_termination", 101);
+}
+
+#[test]
+fn gvn_commutative_reuse_keeps_versions_and_noncommutative_results() {
+    let src = "fn calc(x: int, y: int) -> int { let a = (x + 7) * (y + 3); let b = (y + 3) * (x + 7); let c = x - y; let d = y - x; return a + b + c - d } fn main() -> int { let x = @black_box(5); let y = @black_box(2); return calc(x, y) }";
+    run(src, "gvn_structural_keys", 126);
+}

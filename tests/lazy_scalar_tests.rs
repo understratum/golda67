@@ -11041,3 +11041,553 @@ fn first_second_projection_is_not_deferred_and_new_static_value_generates() {
     let result = golda::reference_eval::evaluate(&lazy, "check", &[], &mut 1000).unwrap();
     assert_eq!(result, golda::reference_eval::Value::Bool(true));
 }
+
+#[test]
+fn unused_cogen_factory_is_deferred_until_a_futamura_observer() {
+    let defs = "fn f() -> str { return @futamura_3() } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let used = format!("{defs}fn main() -> int {{ f(); return 0 }}");
+    let lazy = compile(&used).unwrap();
+    let eager = SinglePassCompiler::new(&used, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let strings = |p: &golda::ast::CompiledProgram| p.strings.clone();
+    assert!(strings(&lazy).contains(&"__fut3_cogen_0".to_string()));
+    assert!(strings(&eager).contains(&"__fut3_cogen_0".to_string()));
+}
+
+#[test]
+fn four_futamura_generators_defer_when_unused_and_match_eager() {
+    for (prefix, function, call) in [
+        ("", "fn f() -> str { return @futamura_3() }", "f(); return 0"),
+        ("fn vm(op: int, x: int) -> int { return op + x }", "fn f() -> str { return @futamura_2(vm) }", "f(); return 0"),
+        ("fn vm(op: int, x: int) -> int { return op + x } comptime cogen = @futamura_3();", "fn f() -> str { return @cogen_compiler(cogen, vm) }", "f(); return 0"),
+        ("fn vm(op: int, x: int) -> int { return op + x } comptime cogen = @futamura_3();", "fn f(x: int) -> int { return @cogen_compile(cogen, vm, 2, x) }", "return f(5)"),
+    ] {
+        let defs = format!("{prefix} {function} ");
+        for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+            let unused = SinglePassCompiler::new(&format!("{defs}fn main() -> int {{ return 0 }}"), target).compile_unoptimized().unwrap_or_else(|e| panic!("{function}: {} {}", e.code, e.title));
+            assert!(!unused.funcs.iter().any(|f| f.name == "f"), "{function}");
+            let src = format!("{defs}fn main() -> int {{ {call} }}");
+            let lazy = SinglePassCompiler::new(&src, target).compile_unoptimized().unwrap_or_else(|e| panic!("{function}: {} {}", e.code, e.title));
+            let eager = SinglePassCompiler::new(&src, target).with_test_mode(None).compile_unoptimized().unwrap();
+            let body = |p: &golda::ast::CompiledProgram| {
+                let mut text = format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+                for (i, st) in p.strings.iter().enumerate() { text = text.replace(&format!("StrId({i})"), &format!("String({st:?})")); }
+                text
+            };
+            assert_eq!(body(&lazy), body(&eager), "{function}");
+            golda::sir_verify::verify_program(&lazy).unwrap();
+        }
+    }
+}
+
+#[test]
+fn deferred_futamura_compiler_and_cogen_order_matches_eager() {
+    let cases = [
+        "fn vm(op: int, x: int) -> int { return op + x } fn f() -> str { return @futamura_2(vm) } comptime C = @futamura_2(vm); fn check() -> str { return C } fn main() -> int { check(); return 0 }",
+        "fn vm(op: int, x: int) -> int { return op + x } comptime engine = @futamura_3(); fn f() -> str { return @cogen_compiler(engine, vm) } comptime C = @cogen_compiler(engine, vm); fn check() -> str { return C } fn main() -> int { check(); return 0 }",
+    ];
+    for src in cases {
+        let lazy = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+        let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+        assert!(lazy.funcs.iter().any(|f| f.name == "f"));
+        let body = |p: &golda::ast::CompiledProgram| {
+            let mut text = format!("{:?}", p.funcs.iter().find(|f| f.name == "check").unwrap().body);
+            for (i, st) in p.strings.iter().enumerate() { text = text.replace(&format!("StrId({i})"), &format!("String({st:?})")); }
+            text
+        };
+        assert_eq!(body(&lazy), body(&eager), "{src}");
+    }
+}
+
+#[test]
+fn deferred_cogen_residual_is_visible_to_source_and_reflection() {
+    let hash = golda::futamura::StaticVal::fnv1a_hash_slice(&[golda::futamura::StaticVal::Int(2)]);
+    let target = format!("__fut3_vm_{hash:016x}");
+    let src = format!("pure fn vm(op: int, x: int) -> int {{ return op + x }} comptime engine = @futamura_3(); fn f(x: int) -> int {{ return @cogen_compile(engine, vm, 2, x) }} fn check() -> bool {{ return @has_fn(\"{target}\") }} fn main() -> int {{ if check() {{ return {target}(5) }} return 0 }}");
+    let lazy = compile(&src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let result = |p: &golda::ast::CompiledProgram| golda::reference_eval::evaluate(p, "check", &[], &mut 1000).unwrap();
+    assert_eq!(result(&lazy), result(&eager));
+    assert_eq!(result(&lazy), golda::reference_eval::Value::Bool(true));
+    assert!(lazy.funcs.iter().any(|f| f.name == target));
+}
+
+#[test]
+fn four_generators_in_expression_templates_are_lazy() {
+    let cases = [
+        ("", "@fn gen() => @futamura_3()\n", "fn f() -> str { return @gen() }", "f(); return 0"),
+        ("fn vm(op: int, x: int) -> int { return op + x }", "@fn gen() => @futamura_2(vm)\n", "fn f() -> str { return @gen() }", "f(); return 0"),
+        ("fn vm(op: int, x: int) -> int { return op + x } comptime engine = @futamura_3();", "@fn gen() => @cogen_compiler(engine, vm)\n", "fn f() -> str { return @gen() }", "f(); return 0"),
+        ("fn vm(op: int, x: int) -> int { return op + x } comptime engine = @futamura_3();", "@fn gen(x) => @cogen_compile(engine, vm, 2, x)\n", "fn f(x: int) -> int { return @gen(x) }", "return f(5)"),
+    ];
+    for (prefix, template, func, call) in cases {
+        let defs = format!("{prefix} {template}{func} ");
+        let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap_or_else(|e| panic!("{template}: {} {}", e.code, e.title));
+        assert!(!unused.funcs.iter().any(|f| f.name == "f"), "{template}");
+        let src = format!("{defs}fn main() -> int {{ {call} }}");
+        let lazy = compile(&src).unwrap_or_else(|e| panic!("{template}: {} {}", e.code, e.title));
+        let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+        let body = |p: &golda::ast::CompiledProgram| {
+            let mut text = format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+            for (i, st) in p.strings.iter().enumerate() { text = text.replace(&format!("StrId({i})"), &format!("String({st:?})")); }
+            text
+        };
+        assert_eq!(body(&lazy), body(&eager), "{template}");
+    }
+}
+
+#[test]
+fn cogen_projection_binding_and_invalid_interpreters_match_eager() {
+    let defs = "fn vm(op: int, x: int) -> int { return op + x } comptime engine = @futamura_3(); fn f(x: int) -> int { return @cogen_compile(engine, vm, 2, x) } ";
+    let src = format!("{defs}const engine = \"not-a-cogen\"; fn main() -> int {{ return f(5) }}");
+    let lazy = compile(&src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    for expr in ["@futamura_2(later)", "@cogen_compiler(engine, later)", "@cogen_compile(engine, later, 2, x)"] {
+        let src = format!("comptime engine = @futamura_3(); fn f(x: int) -> int {{ {expr}; return x }} fn later(op: int, x: int) -> int {{ return op + x }} fn main() -> int {{ return 0 }}");
+        let a = compile(&src).unwrap_err();
+        let b = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+        assert_eq!((a.code, a.span.start, a.span.end), (b.code, b.span.start, b.span.end), "{expr}");
+    }
+}
+
+#[test]
+fn deferred_cogen_target_can_be_referenced_directly() {
+    let hash = golda::futamura::StaticVal::fnv1a_hash_slice(&[golda::futamura::StaticVal::Int(2)]);
+    let target = format!("__fut3_vm_{hash:016x}");
+    let src = format!("pure fn vm(op: int, x: int) -> int {{ return op + x }} comptime engine = @futamura_3(); fn f(x: int) -> int {{ return @cogen_compile(engine, vm, 2, x) }} fn main() -> int {{ return {target}(5) }}");
+    let lazy = compile(&src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(lazy.funcs.iter().any(|f| f.name == target));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn futamura_generator_errors_keep_syntax_and_used_diagnostic_spans() {
+    for expr in ["@futamura_3(1)", "@futamura_2(vm, )", "@cogen_compiler(engine)"] {
+        let src = format!("fn vm(op: int, x: int) -> int {{ return op + x }} comptime engine = @futamura_3(); fn f() -> int {{ {expr}; return 0 }} fn main() -> int {{ return 0 }}");
+        let lazy = compile(&src).unwrap_err();
+        let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+        assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end), "{expr}");
+    }
+    let defs = "fn vm(op: int, x: int) -> int { return op + x } comptime engine = @futamura_3(); fn f() -> int { return @cogen_compile(engine, vm, 2, true) } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ return f() }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn local_nested_cogen_inputs_and_comptime_count_defer() {
+    let cases = [
+        ("fn vm(op: int, x: int) -> int { return op + x } fn f() -> str { let e = @futamura_3(); return @cogen_compiler(e, vm) }", "f(); return 0"),
+        ("fn vm(op: int, x: int) -> int { return op + x } fn f() -> str { return @cogen_compiler(@futamura_3(), vm) }", "f(); return 0"),
+        ("fn vm(op: int, x: int) -> int { return op + x } fn f(x: int) -> int { let e = @futamura_3(); return @cogen_compile(e, vm, 2, x) }", "return f(5)"),
+        ("fn vm(op: int, x: int) -> int { return op + x } const N = 1; fn f() -> str { return @futamura_2(vm, N) }", "f(); return 0"),
+    ];
+    for (defs, call) in cases {
+        let unused = compile(&format!("{defs} fn main() -> int {{ return 0 }}")).unwrap_or_else(|e| panic!("{defs}: {} {}", e.code, e.title));
+        assert!(!unused.funcs.iter().any(|f| f.name == "f"), "{defs}");
+        let src = format!("{defs} fn main() -> int {{ {call} }}");
+        let lazy = compile(&src).unwrap_or_else(|e| panic!("{defs}: {} {}", e.code, e.title));
+        let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+        let body = |p: &golda::ast::CompiledProgram| {
+            let mut text = format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+            for (i, st) in p.strings.iter().enumerate() { text = text.replace(&format!("StrId({i})"), &format!("String({st:?})")); }
+            text
+        };
+        assert_eq!(body(&lazy), body(&eager), "{defs}");
+    }
+}
+
+#[test]
+fn futamura_generators_in_type_queries_are_deferred() {
+    for expr in ["@futamura_3()", "@futamura_2(vm)", "@cogen_compiler(engine, vm)", "@cogen_compile(engine, vm, 2, x)"] {
+        let defs = format!("fn vm(op: int, x: int) -> int {{ return op + x }} comptime engine = @futamura_3(); fn f(x: int) -> int {{ return @size_of(({expr})) }} ");
+        let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap_or_else(|e| panic!("{expr}: {} {}", e.code, e.title));
+        assert!(!unused.funcs.iter().any(|f| f.name == "f"), "{expr}");
+        let src = format!("{defs}fn main() -> int {{ return f(5) }}");
+        let lazy = compile(&src).unwrap_or_else(|e| panic!("{expr}: {} {}", e.code, e.title));
+        let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+        let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+        assert_eq!(body(&lazy), body(&eager), "{expr}");
+    }
+}
+
+#[test]
+fn four_futamura_generators_compile_for_targets_and_tiers() {
+    let src = "pure fn vm(op: int, x: int) -> int { return op + x } comptime engine = @futamura_3(); fn mk3() -> str { return @futamura_3() } fn mk2() -> str { return @futamura_2(vm) } fn mkcompiler() -> str { return @cogen_compiler(engine, vm) } fn f(x: int) -> int { return @cogen_compile(engine, vm, 2, x) } fn main() -> int { mk3(); mk2(); mkcompiler(); return f(@black_box(5)) }";
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[test]
+fn futamura_generators_materialize_in_declaration_order_when_called_out_of_order() {
+    let src = "fn first() -> str { return @futamura_3() } fn second() -> str { return @futamura_3() } fn main() -> int { second(); return 0 }";
+    let lazy = compile(src).unwrap();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    for name in ["first", "second"] {
+        let body = |p: &golda::ast::CompiledProgram| {
+            let mut text = format!("{:?}", p.funcs.iter().find(|f| f.name == name).unwrap().body);
+            for (i, st) in p.strings.iter().enumerate() { text = text.replace(&format!("StrId({i})"), &format!("String({st:?})")); }
+            text
+        };
+        assert_eq!(body(&lazy), body(&eager), "{name}");
+    }
+}
+
+#[test]
+fn futamura_generator_scalar_expressions_capture_definition_bindings() {
+    let defs = "pure fn vm(op: int, x: int) -> int { return op + x } comptime engine = @futamura_3(); const N = 2; fn f(x: int) -> int { return @cogen_compile(engine, vm, N + 1, x * 2) } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}const N = 99; fn main() -> int {{ return f(5) }}");
+    let lazy = compile(&src).unwrap();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+    let defs = "fn vm(op: int, x: int) -> int { return op + x } const N = 1; fn f() -> str { return @futamura_2(vm, N + 0) } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+}
+
+#[test]
+fn deferred_cogen_compile_captures_static_const_array() {
+    let defs = "pure fn vm(prog: &[int], x: int) -> int { return x + prog[0] } comptime engine = @futamura_3(); const PROG = [2, 3]; fn f(x: int) -> int { return @cogen_compile(engine, vm, &PROG, x) } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}const PROG = [8, 9]; fn main() -> int {{ return f(5) }}");
+    let lazy = compile(&src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn forward_cogen_handle_resolution_does_not_change() {
+    let src = "fn vm(op: int, x: int) -> int { return op + x } const engine = \"__fut3_cogen_0\"; fn f() -> str { return @cogen_compiler(engine, vm) } comptime later = @futamura_3(); fn main() -> int { f(); return 0 }";
+    let lazy = compile(src).unwrap_err();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn futamura_projection_arguments_support_calls_intrinsics_and_aggregate_values() {
+    let cases = [
+        ("pure fn vm(op: int, x: int) -> int { return op + x } pure fn bump(x: int) -> int { return x + 1 } comptime engine = @futamura_3(); fn f(x: int) -> int { return @cogen_compile(engine, vm, @abs(-3), bump(x)) }", "return f(5)"),
+        ("fn vm(op: int, x: int) -> int { return op + x } fn f() -> str { return @futamura_2(vm, @abs(-1)) }", "f(); return 0"),
+        ("pure fn vm(prog: [int; 2], x: int) -> int { return prog[0] + x } comptime engine = @futamura_3(); fn f(x: int) -> int { return @cogen_compile(engine, vm, @splat(2, 3), x) }", "return f(5)"),
+    ];
+    for (defs, call) in cases {
+        let unused = compile(&format!("{defs} fn main() -> int {{ return 0 }}")).unwrap_or_else(|e| panic!("{defs}: {} {}", e.code, e.title));
+        assert!(!unused.funcs.iter().any(|f| f.name == "f"), "{defs}");
+        let src = format!("{defs} fn main() -> int {{ {call} }}");
+        let lazy = compile(&src).unwrap_or_else(|e| panic!("{defs}: {} {}", e.code, e.title));
+        let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+        let body = |p: &golda::ast::CompiledProgram| {
+            let mut text = format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+            for (i, st) in p.strings.iter().enumerate() { text = text.replace(&format!("StrId({i})"), &format!("String({st:?})")); }
+            text
+        };
+        assert_eq!(body(&lazy), body(&eager), "{defs}");
+        golda::sir_verify::verify_program(&lazy).unwrap();
+    }
+}
+
+#[test]
+fn cogen_handle_can_be_a_comptime_expression_and_keeps_creation_order() {
+    let defs = "pure fn vm(op: int, x: int) -> int { return op + x } comptime engine = @futamura_3(); fn f(x: int) -> int { return @cogen_compile(@comptime_concat(\"__fut3_\", \"cogen_0\"), vm, 2, x) } ";
+    let unused = compile(&format!("{defs}fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs}fn main() -> int {{ return f(5) }}");
+    let lazy = compile(&src).unwrap();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+}
+
+#[test]
+fn futamura_projection_arguments_support_nested_templates_and_projections() {
+    let cases = [
+        ("@fn bump(v) => v + 1\npure fn vm(op: int, x: int) -> int { return op + x } comptime engine = @futamura_3(); fn f(x: int) -> int { return @cogen_compile(engine, vm, 2, @bump(x)) }", "return f(5)"),
+        ("pure fn vm(handle: str, x: int) -> int { return x } comptime engine = @futamura_3(); fn f(x: int) -> int { return @cogen_compile(engine, vm, @futamura_3(), x) }", "return f(5)"),
+        ("fn vm(op: int, x: int) -> int { return op + x } @fn n() => 1\nfn f() -> str { return @futamura_2(vm, @n()) }", "f(); return 0"),
+    ];
+    for (defs, call) in cases {
+        let unused = compile(&format!("{defs} fn main() -> int {{ return 0 }}")).unwrap_or_else(|e| panic!("{defs}: {} {}", e.code, e.title));
+        assert!(!unused.funcs.iter().any(|f| f.name == "f"), "{defs}");
+        let src = format!("{defs} fn main() -> int {{ {call} }}");
+        let lazy = compile(&src).unwrap_or_else(|e| panic!("{defs}: {} {}", e.code, e.title));
+        let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+        let body = |p: &golda::ast::CompiledProgram| {
+            let mut text = format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+            for (i, st) in p.strings.iter().enumerate() { text = text.replace(&format!("StrId({i})"), &format!("String({st:?})")); }
+            text
+        };
+        assert_eq!(body(&lazy), body(&eager), "{defs}");
+        golda::sir_verify::verify_program(&lazy).unwrap();
+    }
+}
+
+#[test]
+fn recursive_projection_templates_fail_boundedly_and_restore_preflight() {
+    let src = "pure fn vm(op: int, x: int) -> int { return op + x } comptime engine = @futamura_3(); @fn recur(v) => @cogen_compile(engine, vm, @recur(v), v)\nfn f(x: int) -> int { return @recur(x) } fn main() -> int { return 0 }";
+    let a = compile(src).unwrap_err();
+    let b = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((a.code, a.span.start, a.span.end), (b.code, b.span.start, b.span.end));
+    assert_eq!(a.code, "E0801");
+    let good = "fn vm(op: int, x: int) -> int { return op + x } comptime engine = @futamura_3(); fn f(x: int) -> int { return @cogen_compile(engine, vm, 2, x) } fn main() -> int { return 0 }";
+    let ok = compile(good).unwrap();
+    assert!(!ok.funcs.iter().any(|f| f.name == "f"));
+}
+
+#[test]
+fn projection_arguments_capture_non_integer_aggregate_constants() {
+    let cases = [
+        ("pure fn vm(op: int, data: [float; 2]) -> int { return op } comptime engine = @futamura_3(); const DATA = [1.0, 2.0]; fn f(x: int) -> int { return @cogen_compile(engine, vm, 3, DATA) + x }", "const DATA = [9.0, 8.0];"),
+        ("struct Pair { a: int, b: int } pure fn vm(op: int, data: Pair) -> int { return op } comptime engine = @futamura_3(); const DATA = new Pair { a: 1, b: 2 }; fn f(x: int) -> int { return @cogen_compile(engine, vm, 3, DATA) + x }", "const DATA = new Pair { a: 9, b: 8 };"),
+    ];
+    for (defs, shadow) in cases {
+        let unused = compile(&format!("{defs} fn main() -> int {{ return 0 }}")).unwrap_or_else(|e| panic!("{defs}: {} {}", e.code, e.title));
+        assert!(!unused.funcs.iter().any(|f| f.name == "f"), "{defs}");
+        let src = format!("{defs} {shadow} fn main() -> int {{ return f(5) }}");
+        let lazy = compile(&src).unwrap_or_else(|e| panic!("lazy: {} {}", e.code, e.title));
+        let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_or_else(|e| panic!("eager: {} {}", e.code, e.title));
+        let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+        assert_eq!(body(&lazy), body(&eager), "{defs}");
+        assert_eq!(golda::sir_verify::verify_program(&lazy).is_ok(), golda::sir_verify::verify_program(&eager).is_ok());
+    }
+}
+
+#[test]
+fn cogen_compile_trailing_comma_is_deferred_and_matches_eager() {
+    let defs = "pure fn vm(op: int, x: int) -> int { return op + x } comptime engine = @futamura_3(); fn f(x: int) -> int { return @cogen_compile(engine, vm, 2, x,) }";
+    let unused = compile(&format!("{defs} fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs} fn main() -> int {{ return f(5) }}");
+    let lazy = compile(&src).unwrap();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn cogen_argument_captures_indexed_aggregate_constant() {
+    let defs = "pure fn vm(op: int, x: int) -> int { return op + x } comptime engine = @futamura_3(); const PROG = [3, 8]; fn f(x: int) -> int { return @cogen_compile(engine, vm, PROG[0] + 1, x) }";
+    let unused = compile(&format!("{defs} fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs} const PROG = [9, 10]; fn main() -> int {{ return f(5) }}");
+    let lazy = compile(&src).unwrap();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn futamura_projection_supports_large_interpreter_arity() {
+    let params = (0..129).map(|i| format!("p{i}: int")).collect::<Vec<_>>().join(", ");
+    let defs = format!("fn vm({params}) -> int {{ return p0 }} fn f() -> str {{ return @futamura_2(vm) }}");
+    let unused = compile(&format!("{defs} fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs} fn main() -> int {{ f(); return 0 }}");
+    let lazy = compile(&src).unwrap();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let text = |p: &golda::ast::CompiledProgram| {
+        let mut result = format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+        for (i, st) in p.strings.iter().enumerate() { result = result.replace(&format!("StrId({i})"), &format!("String({st:?})")); }
+        result
+    };
+    assert_eq!(text(&lazy), text(&eager));
+}
+
+#[test]
+fn projections_accept_named_generated_interpreters() {
+    let prefix = "pure fn vm(a: int, b: int, x: int) -> int { return a + b + x } comptime fn inner = @futamura_1(vm, 2); comptime engine = @futamura_3();";
+    let cases = [
+        ("fn f() -> str { return @futamura_2(inner) }", "f(); return 0"),
+        ("fn f() -> str { return @cogen_compiler(engine, inner) }", "f(); return 0"),
+        ("fn f(x: int) -> int { return @cogen_compile(engine, inner, 3, x) }", "return f(5)"),
+    ];
+    for (def, call) in cases {
+        let unused = compile(&format!("{prefix} {def} fn main() -> int {{ return 0 }}")).unwrap();
+        assert!(!unused.funcs.iter().any(|f| f.name == "f"), "{def}");
+        let src = format!("{prefix} {def} fn main() -> int {{ {call} }}");
+        let lazy = compile(&src).unwrap();
+        let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+        let text = |p: &golda::ast::CompiledProgram| {
+            let mut result = format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+            for (i, st) in p.strings.iter().enumerate() { result = result.replace(&format!("StrId({i})"), &format!("String({st:?})")); }
+            result
+        };
+        assert_eq!(text(&lazy), text(&eager), "{def}");
+        golda::sir_verify::verify_program(&lazy).unwrap();
+    }
+}
+
+#[test]
+fn projection_arguments_support_array_and_struct_literals() {
+    let cases = [
+        "pure fn vm(prog: [int; 2], x: int) -> int { return prog[0] + x } comptime engine = @futamura_3(); fn f(x: int) -> int { return @cogen_compile(engine, vm, [2, 3], x) }",
+        "pure fn vm(prog: [int; 2], x: int) -> int { return prog[0] + x } comptime engine = @futamura_3(); fn f(x: int) -> int { return @cogen_compile(engine, vm, [2; 2], x) }",
+        "struct Pair { a: int, b: int } pure fn vm(op: int, data: Pair) -> int { return op } comptime engine = @futamura_3(); fn f(x: int) -> int { return @cogen_compile(engine, vm, 3, new Pair { a: x, b: 2 }) }",
+    ];
+    for defs in cases {
+        let unused = compile(&format!("{defs} fn main() -> int {{ return 0 }}")).unwrap_or_else(|e| panic!("unused: {} {}", e.code, e.title));
+        assert!(!unused.funcs.iter().any(|f| f.name == "f"), "{defs}");
+        let src = format!("{defs} fn main() -> int {{ return f(5) }}");
+        let lazy = compile(&src).unwrap_or_else(|e| panic!("lazy: {} {}", e.code, e.title));
+        let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_or_else(|e| panic!("eager: {} {}", e.code, e.title));
+        let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+        assert_eq!(body(&lazy), body(&eager), "{defs}");
+        assert_eq!(golda::sir_verify::verify_program(&lazy).is_ok(), golda::sir_verify::verify_program(&eager).is_ok());
+    }
+}
+
+#[test]
+fn projection_argument_supports_nested_array_literals() {
+    let defs = "pure fn vm(op: int, data: [[int; 2]; 2]) -> int { return op } comptime engine = @futamura_3(); fn f(x: int) -> int { return @cogen_compile(engine, vm, 3, [[x, 2], [3, 4]]) }";
+    let unused = compile(&format!("{defs} fn main() -> int {{ return 0 }}")).unwrap_or_else(|e| panic!("unused: {} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs} fn main() -> int {{ return f(5) }}");
+    let lazy = compile(&src).unwrap_or_else(|e| panic!("lazy: {} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_or_else(|e| panic!("eager: {} {}", e.code, e.title));
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    assert_eq!(golda::sir_verify::verify_program(&lazy).is_ok(), golda::sir_verify::verify_program(&eager).is_ok());
+}
+
+#[test]
+fn projection_argument_can_nest_immutable_constant_array_borrow() {
+    let defs = "pure fn vm(op: int, data: &[int]) -> int { return op + data[0] } comptime engine = @futamura_3(); const DATA = [3, 4]; fn f(x: int) -> int { return @cogen_compile(engine, vm, 2, @black_box(&DATA)) + x }";
+    let unused = compile(&format!("{defs} fn main() -> int {{ return 0 }}")).unwrap_or_else(|e| panic!("unused: {} {}", e.code, e.title));
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs} const DATA = [8, 9]; fn main() -> int {{ return f(5) }}");
+    let lazy = compile(&src).unwrap_or_else(|e| panic!("lazy: {} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_or_else(|e| panic!("eager: {} {}", e.code, e.title));
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    assert_eq!(golda::sir_verify::verify_program(&lazy).is_ok(), golda::sir_verify::verify_program(&eager).is_ok());
+}
+
+#[test]
+fn nested_projection_array_borrow_respects_local_shadowing() {
+    let src = "pure fn vm(op: int, data: &[int]) -> int { return op + data[0] } comptime engine = @futamura_3(); const DATA = [3, 4]; fn f(x: int) -> int { let DATA = [x, 5]; return @cogen_compile(engine, vm, 2, @black_box(&DATA)) } fn main() -> int { return f(5) }";
+    let lazy = compile(src).unwrap_or_else(|e| panic!("lazy: {} {}", e.code, e.title));
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_or_else(|e| panic!("eager: {} {}", e.code, e.title));
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+}
+
+#[test]
+fn generic_call_inside_projection_argument_currently_falls_back_eagerly() {
+    let src = "pure fn identity[T](v: T) -> T { return v } pure fn vm(op: int, x: int) -> int { return op + x } comptime engine = @futamura_3(); fn f(x: int) -> int { return @cogen_compile(engine, vm, identity::[int](2), x) } fn main() -> int { return 0 }";
+    let program = compile(src).unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+    assert!(program.funcs.iter().any(|f| f.name == "f"));
+}
+
+#[test]
+fn generated_interpreter_and_indexed_cogen_arguments_compile_for_both_targets() {
+    let src = "pure fn vm(a: int, b: int, x: int) -> int { return a + b + x } comptime fn inner = @futamura_1(vm, 2); comptime engine = @futamura_3(); const DATA = [3, 4]; fn f(x: int) -> int { return @cogen_compile(engine, inner, DATA[0], x,) } fn main() -> int { return f(@black_box(5)) }";
+    for target in [TargetOs::LinuxX86_64, TargetOs::WindowsX86_64] {
+        for tier in [golda::ast::OptTier::O0, golda::ast::OptTier::O1, golda::ast::OptTier::O2, golda::ast::OptTier::O3] {
+            golda::compile_source_with_options(src, target, Default::default(), tier, None)
+                .unwrap_or_else(|e| panic!("{target:?} {tier:?}: {} {}", e.code, e.title));
+        }
+    }
+}
+
+#[test]
+fn previously_instantiated_explicit_generic_in_projection_is_deferred() {
+    let defs = "pure fn identity[T](v: T) -> T { return v } pure fn vm(op: int, x: int) -> int { return op + x } comptime engine = @futamura_3(); fn prime(x: int) -> int { return identity::[int](x) } fn f(x: int) -> int { return @cogen_compile(engine, vm, identity::[int](2), x) }";
+    let unused = compile(&format!("{defs} fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs} fn main() -> int {{ return f(5) }}");
+    let lazy = compile(&src).unwrap();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn deferred_explicit_generic_binding_ignores_later_caller_context() {
+    let defs = "pure fn identity[T](v: T) -> T { return v } fn prime(x: int) -> int { return identity::[int](x) } fn f(x: int) -> int { return identity::[int](x) + 1 } ";
+    let unused = compile(&format!("{defs} fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs} const LATER = 7; fn wrap[const N: int](x: int) -> int {{ return f(x) + N }} fn main() -> int {{ return wrap::[3](5) }}");
+    let lazy = compile(&src).unwrap();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn deferred_known_generic_reports_argument_errors_on_use() {
+    let defs = "pure fn identity[T](v: T) -> T { return v } fn prime(x: int) -> int { return identity::[int](x) } fn f() -> int { return identity::[int](true) } ";
+    let unused = compile(&format!("{defs} fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs} fn main() -> int {{ return f() }}");
+    let lazy = compile(&src).unwrap_err();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap_err();
+    assert_eq!((lazy.code, lazy.span.start, lazy.span.end), (eager.code, eager.span.start, eager.span.end));
+}
+
+#[test]
+fn replacing_a_comptime_generic_materializes_prior_users_first() {
+    let src = "comptime fn identity[T](v: T) -> T { return v } fn prime(x: int) -> int { return identity::[int](x) } fn f(x: int) -> int { return identity::[int](x) } comptime fn identity[T](v: T) -> T { return v + v } fn main() -> int { return f(5) }";
+    let lazy = compile(src).unwrap();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn previously_instantiated_const_generic_call_is_deferred() {
+    for (param, value) in [("const N: int", "-2"), ("const N: bool", "true")] {
+        let defs = format!("pure fn generic[{param}](x: int) -> int {{ return x }} fn prime(x: int) -> int {{ return generic::[{value}](x) }} fn f(x: int) -> int {{ return generic::[{value}](x) }}");
+        let unused = compile(&format!("{defs} fn main() -> int {{ return 0 }}")).unwrap();
+        assert!(!unused.funcs.iter().any(|f| f.name == "f"), "{param}");
+        let src = format!("{defs} const LATER = 7; fn main() -> int {{ return f(5) }}");
+        let lazy = compile(&src).unwrap();
+        let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+        let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+        assert_eq!(body(&lazy), body(&eager));
+        golda::sir_verify::verify_program(&lazy).unwrap();
+    }
+}
+
+#[test]
+fn previously_instantiated_inferred_generic_literal_in_projection_is_deferred() {
+    let defs = "pure fn identity[T](v: T) -> T { return v } pure fn vm(op: int, x: int) -> int { return op + x } comptime engine = @futamura_3(); fn prime(x: int) -> int { return identity::[int](x) } fn f(x: int) -> int { return @cogen_compile(engine, vm, identity(2), x) }";
+    let unused = compile(&format!("{defs} fn main() -> int {{ return 0 }}")).unwrap();
+    assert!(!unused.funcs.iter().any(|f| f.name == "f"));
+    let src = format!("{defs} const LATER = 9; fn main() -> int {{ return f(5) }}");
+    let lazy = compile(&src).unwrap();
+    let eager = SinglePassCompiler::new(&src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    golda::sir_verify::verify_program(&lazy).unwrap();
+}
+
+#[test]
+fn replacing_generic_specialization_symbol_materializes_earlier_user() {
+    let src = "pure fn identity[T](v: T) -> T { return v } fn prime(x: int) -> int { return identity::[int](x) } fn f(x: int) -> int { return identity::[int](x) } pure fn vm(a: int, x: int) -> int { return a + x } comptime fn identity__int = @futamura_1(vm, 2); fn main() -> int { return f(5) }";
+    let lazy = compile(src).unwrap();
+    let eager = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).with_test_mode(None).compile_unoptimized().unwrap();
+    let body = |p: &golda::ast::CompiledProgram| format!("{:?}", p.funcs.iter().find(|f| f.name == "f").unwrap().body);
+    assert_eq!(body(&lazy), body(&eager));
+    assert_eq!(golda::sir_verify::verify_program(&lazy).is_ok(), golda::sir_verify::verify_program(&eager).is_ok());
+}

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
     BinOp, Interval, SirCfgTerm, SirExpr, SirFunc, SirStmt, SuperoptReport, UnaryOp,
@@ -12,6 +12,40 @@ use crate::cpu::CpuFeatures;
 /// `~a & b` vs `andn(a, b)`, `x * y + z` vs `fma(x, y, z)`) inside equivalence classes (`EClass`)
 /// and extracting the globally minimum-cost machine tree according to `CpuFeatures`!
 pub type EClassId = usize;
+
+/// Deterministic per-attempt limits, not a whole-function time or memory cap.
+/// Production checks the input before insertion, and an exhausted saturation or
+/// failed extraction leaves that attempted expression unchanged. Select arms
+/// and call arguments are separate attempts and may already have been optimized.
+/// `max_work` conservatively charges rule dispatch, not every operation in the
+/// compiler. Direct callers of `add`, `insert_sir` or `rebuild` must bound their
+/// own input before constructing the graph.
+#[derive(Debug, Clone, Copy)]
+pub struct EGraphLimits {
+    pub max_nodes: usize,
+    pub max_candidates: usize,
+    pub max_work: usize,
+    pub max_depth: usize,
+    pub max_output_nodes: usize,
+}
+
+impl Default for EGraphLimits {
+    fn default() -> Self {
+        Self { max_nodes: 512, max_candidates: 8192, max_work: 32_000_000, max_depth: 128, max_output_nodes: 4096 }
+    }
+}
+
+struct Pending {
+    entries: Vec<(EClassId, ENode)>,
+    limit: usize,
+    exhausted: bool,
+}
+impl Pending {
+    fn push(&mut self, entry: (EClassId, ENode)) {
+        if self.entries.len() >= self.limit { self.exhausted = true; }
+        else { self.entries.push(entry); }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ENode {
@@ -49,6 +83,7 @@ pub struct EGraph {
     classes: Vec<EClass>,
     memo: HashMap<ENode, EClassId>,
     opaques: Vec<SirExpr>,
+    exhausted: bool,
 }
 
 impl Default for EGraph {
@@ -64,6 +99,7 @@ impl EGraph {
             classes: Vec::new(),
             memo: HashMap::new(),
             opaques: Vec::new(),
+            exhausted: false,
         }
     }
 
@@ -167,12 +203,11 @@ impl EGraph {
             }
             let old = std::mem::take(&mut self.classes[cid].nodes);
             let mut dedup = Vec::with_capacity(old.len());
+            let mut seen = HashSet::with_capacity(old.len());
             for n in &old {
                 let cn = self.canonicalize(n);
                 new_memo.insert(cn.clone(), cid);
-                if !dedup.contains(&cn) {
-                    dedup.push(cn);
-                }
+                if seen.insert(cn.clone()) { dedup.push(cn); }
             }
             if old != dedup {
                 dirty.push(cid);
@@ -283,7 +318,22 @@ impl EGraph {
     /// Runs bounded Equality Saturation (`max_iters` rounds) populating all equivalent
     /// algebraic, BMI1/BMI2, 3-operand LEA, and FMA representations simultaneously!
     pub fn saturate(&mut self, cpu: &CpuFeatures, max_iters: usize) -> usize {
+        self.saturate_with_limits(cpu, max_iters, EGraphLimits::default()).unwrap_or(0)
+    }
+
+    /// Returns None if the bounded speculative graph must not be extracted.
+    pub fn saturate_with_limits(&mut self, cpu: &CpuFeatures, max_iters: usize, limits: EGraphLimits) -> Option<usize> {
+        if self.exhausted { return None; }
+        let result = self.saturate_bounded(cpu, max_iters, limits);
+        if result.is_none() { self.exhausted = true; }
+        result
+    }
+
+    fn saturate_bounded(&mut self, cpu: &CpuFeatures, max_iters: usize, limits: EGraphLimits) -> Option<usize> {
+        if self.classes.len() > limits.max_nodes { return None; }
         let mut unions = 0usize;
+        let mut candidates_left = limits.max_candidates;
+        let mut work_left = limits.max_work;
         // Recycling (egg-style incremental saturation): each iteration re-applies
         // rewrite rules only to classes whose node set changed since the last
         // rebuild, instead of re-scanning the entire e-graph. Cost becomes
@@ -294,13 +344,14 @@ impl EGraph {
             .filter(|c| self.find(*c) == *c)
             .collect();
         for _ in 0..max_iters {
-            if self.classes.len() > 512 {
-                break;
-            }
             if dirty.is_empty() {
                 break;
             }
-            let mut pending: Vec<(EClassId, ENode)> = Vec::new();
+            let node_count = self.classes.iter().map(|c| c.nodes.len()).sum::<usize>();
+            // Some rules inspect pairs of nodes in operand classes. Charge a
+            // conservative quadratic upper bound before each rule dispatch.
+            let per_dispatch = node_count.saturating_mul(node_count).saturating_mul(2).saturating_add(1);
+            let mut pending = Pending { entries: Vec::new(), limit: candidates_left, exhausted: false };
 
             for &cid in &dirty {
                 if self.find(cid) != cid {
@@ -308,6 +359,7 @@ impl EGraph {
                 }
                 let snapshot = self.classes[cid].nodes.clone();
                 for node in &snapshot {
+                    work_left = work_left.checked_sub(per_dispatch)?;
                     match *node {
                         // Constant folding + algebraic identities
                         ENode::Bin(op, a, b) => {
@@ -705,16 +757,20 @@ impl EGraph {
                         }
                         _ => {}
                     }
+                    if pending.exhausted { return None; }
                 }
             }
 
-            if pending.is_empty() {
-                break;
-            }
+            candidates_left = candidates_left.checked_sub(pending.entries.len())?;
+            if pending.entries.is_empty() { break; }
+            // Union and rebuild also perform bounded linear/quadratic scans.
+            let maintenance = node_count.saturating_add(pending.entries.len()).saturating_pow(2);
+            work_left = work_left.checked_sub(maintenance)?;
             let mut changed = false;
-            // Classes that received a new node or were merged this round.
-            let mut touched: Vec<EClassId> = Vec::with_capacity(pending.len() * 2);
-            for (target_cid, new_node) in pending {
+            let mut touched: Vec<EClassId> = Vec::with_capacity(pending.entries.len().saturating_mul(2));
+            for (target_cid, new_node) in pending.entries {
+                let canon = self.canonicalize(&new_node);
+                if self.classes.len() >= limits.max_nodes && !self.memo.contains_key(&canon) { return None; }
                 let nid = self.add(new_node);
                 touched.push(target_cid);
                 touched.push(nid);
@@ -727,12 +783,7 @@ impl EGraph {
             // canonical node set changed; union in the classes that were touched
             // directly so their rules are re-examined. Keep only root classes.
             let mut next_dirty = self.rebuild();
-            for t in touched {
-                let rt = self.find(t);
-                if !next_dirty.contains(&rt) {
-                    next_dirty.push(rt);
-                }
-            }
+            next_dirty.extend(touched.into_iter().map(|t| self.find(t)));
             next_dirty.sort_unstable();
             next_dirty.dedup();
             next_dirty.retain(|c| self.find(*c) == *c);
@@ -742,11 +793,7 @@ impl EGraph {
             // (e.g. BMI1 synthesis reading a freshly-built `Lea`) are skipped
             // and saturation is incomplete. Add all readers of changed classes.
             let readers = self.readers_of(&next_dirty);
-            for r in readers {
-                if !next_dirty.contains(&r) {
-                    next_dirty.push(r);
-                }
-            }
+            next_dirty.extend(readers);
             next_dirty.sort_unstable();
             next_dirty.dedup();
             next_dirty.retain(|c| self.find(*c) == *c);
@@ -755,55 +802,36 @@ impl EGraph {
             }
             dirty = next_dirty;
         }
-        unions
+        Some(unions)
     }
 
     fn const_node_pending(&self, v: i64) -> i64 {
         v
     }
 
-    /// Operand class ids referenced by a node (for reader tracking).
-    fn node_operands(n: &ENode) -> Vec<EClassId> {
+    /// Return true without allocating a temporary operand vector per node.
+    fn node_reads_any(n: &ENode, targets: &HashSet<EClassId>) -> bool {
         match n {
-            ENode::Int(_)
-            | ENode::FloatBits(_)
-            | ENode::Bool(_)
-            | ENode::Var(_)
-            | ENode::Opaque(_) => Vec::new(),
-            ENode::Unary(_, c) => vec![*c],
-            ENode::Bin(_, a, b) | ENode::FloatBin(_, a, b, _) => vec![*a, *b],
-            ENode::Fma(a, b, c) => vec![*a, *b, *c],
-            ENode::AndNot(a, b) | ENode::Min(a, b) | ENode::Max(a, b) => vec![*a, *b],
-            ENode::Blsr(a) | ENode::Blsi(a) | ENode::Popcnt(a) | ENode::Abs(a) => vec![*a],
-            ENode::Lea { base, index, .. } => {
-                base.into_iter().copied().chain(std::iter::once(*index)).collect()
-            }
+            ENode::Int(_) | ENode::FloatBits(_) | ENode::Bool(_) | ENode::Var(_) | ENode::Opaque(_) => false,
+            ENode::Unary(_, a) | ENode::Blsr(a) | ENode::Blsi(a) | ENode::Popcnt(a) | ENode::Abs(a) => targets.contains(a),
+            ENode::Bin(_, a, b) | ENode::FloatBin(_, a, b, _) | ENode::AndNot(a, b) | ENode::Min(a, b) | ENode::Max(a, b) => targets.contains(a) || targets.contains(b),
+            ENode::Fma(a, b, c) => targets.contains(a) || targets.contains(b) || targets.contains(c),
+            ENode::Lea { base, index, .. } => base.is_some_and(|a| targets.contains(&a)) || targets.contains(index),
         }
     }
 
-    /// Classes (roots) that reference any of `targets` as an operand. A rule
-    /// on class X reads the nodes of its operand classes, so when an operand
-    /// class changes, every reader X must be re-examined — otherwise
-    /// downstream rules (e.g. BMI1 synthesis reading a freshly-built `Lea`)
-    /// are skipped and saturation is incomplete.
     fn readers_of(&self, targets: &[EClassId]) -> Vec<EClassId> {
-        let set: std::collections::HashSet<EClassId> = targets.iter().copied().collect();
+        let set: HashSet<EClassId> = targets.iter().copied().collect();
         let mut readers = Vec::new();
         for cid in 0..self.classes.len() {
-            if self.find(cid) != cid {
-                continue;
-            }
-            for n in &self.classes[cid].nodes {
-                if Self::node_operands(n).iter().any(|c| set.contains(c)) {
-                    readers.push(cid);
-                    break;
-                }
+            if self.find(cid) == cid && self.classes[cid].nodes.iter().any(|n| Self::node_reads_any(n, &set)) {
+                readers.push(cid);
             }
         }
         readers
     }
 
-    fn copy_class_into(&self, src: EClassId, dst: EClassId, pending: &mut Vec<(EClassId, ENode)>) {
+    fn copy_class_into(&self, src: EClassId, dst: EClassId, pending: &mut Pending) {
         if src == dst {
             return;
         }
@@ -813,8 +841,15 @@ impl EGraph {
     }
 
     /// Bottom-up DP extraction of the globally minimum-cost `SirExpr` from `root` under `cpu`!
-    pub fn extract_best(&self, root: EClassId, cpu: &CpuFeatures) -> SirExpr {
+    pub fn extract_best(&self, root: EClassId, cpu: &CpuFeatures) -> Option<SirExpr> {
+        self.extract_best_with_limits(root, cpu, EGraphLimits::default())
+    }
+
+    pub fn extract_best_with_limits(&self, root: EClassId, cpu: &CpuFeatures, limits: EGraphLimits) -> Option<SirExpr> {
         let n_classes = self.classes.len();
+        if self.exhausted || root >= n_classes || n_classes > limits.max_nodes { return None; }
+        let work = self.classes.iter().map(|c| c.nodes.len()).sum::<usize>().saturating_mul(8);
+        if work > limits.max_work { return None; }
         let mut best_cost: Vec<u64> = vec![u64::MAX / 4; n_classes];
         let mut best_node: Vec<Option<ENode>> = vec![None; n_classes];
 
@@ -838,7 +873,9 @@ impl EGraph {
             }
         }
 
-        self.materialize(self.find(root), &best_node, 0)
+        let mut active = vec![false; n_classes];
+        let mut remaining = limits.max_output_nodes;
+        self.materialize(self.find(root), &best_node, 0, &mut active, &mut remaining, limits.max_depth)
     }
 
     fn node_cost(&self, node: &ENode, costs: &[u64], cpu: &CpuFeatures) -> u64 {
@@ -908,64 +945,61 @@ impl EGraph {
         }
     }
 
-    fn materialize(&self, cid: EClassId, best: &[Option<ENode>], depth: usize) -> SirExpr {
-        if depth > 24 {
-            return SirExpr::Int(0);
-        }
-        let node = best[cid]
-            .as_ref()
-            .or_else(|| self.classes[cid].nodes.first())
-            .expect("non-empty eclass");
-        match node {
+    fn materialize(&self, cid: EClassId, best: &[Option<ENode>], depth: usize, active: &mut [bool], remaining: &mut usize, max_depth: usize) -> Option<SirExpr> {
+        if depth > max_depth || active.get(cid).copied()? || *remaining == 0 { return None; }
+        *remaining -= 1;
+        active[cid] = true;
+        let node = best.get(cid)?.as_ref()?;
+        let result = (|| Some(match node {
             ENode::Int(v) => SirExpr::Int(*v),
             ENode::FloatBits(b) => SirExpr::FloatBits(*b),
             ENode::Bool(b) => SirExpr::Bool(*b),
             ENode::Var(s) => SirExpr::Var(*s),
             ENode::Unary(op, a) => SirExpr::Unary {
                 op: *op,
-                expr: Box::new(self.materialize(self.find(*a), best, depth + 1)),
+                expr: Box::new(self.materialize(self.find(*a), best, depth + 1, active, remaining, max_depth)?),
             },
             ENode::Bin(op, a, b) => SirExpr::Binary {
                 op: *op,
-                lhs: Box::new(self.materialize(self.find(*a), best, depth + 1)),
-                rhs: Box::new(self.materialize(self.find(*b), best, depth + 1)),
+                lhs: Box::new(self.materialize(self.find(*a), best, depth + 1, active, remaining, max_depth)?),
+                rhs: Box::new(self.materialize(self.find(*b), best, depth + 1, active, remaining, max_depth)?),
                 lhs_iv: Interval::full_i64(),
                 rhs_iv: Interval::full_i64(),
             },
             ENode::FloatBin(op, a, b, fm) => SirExpr::FloatBin {
                 op: *op,
-                lhs: Box::new(self.materialize(self.find(*a), best, depth + 1)),
-                rhs: Box::new(self.materialize(self.find(*b), best, depth + 1)),
+                lhs: Box::new(self.materialize(self.find(*a), best, depth + 1, active, remaining, max_depth)?),
+                rhs: Box::new(self.materialize(self.find(*b), best, depth + 1, active, remaining, max_depth)?),
                 fast_math: *fm,
             },
             ENode::Fma(a, b, c) => SirExpr::Fma {
-                a: Box::new(self.materialize(self.find(*a), best, depth + 1)),
-                b: Box::new(self.materialize(self.find(*b), best, depth + 1)),
-                c: Box::new(self.materialize(self.find(*c), best, depth + 1)),
+                a: Box::new(self.materialize(self.find(*a), best, depth + 1, active, remaining, max_depth)?),
+                b: Box::new(self.materialize(self.find(*b), best, depth + 1, active, remaining, max_depth)?),
+                c: Box::new(self.materialize(self.find(*c), best, depth + 1, active, remaining, max_depth)?),
             },
             ENode::AndNot(a, b) => SirExpr::AndNot(
-                Box::new(self.materialize(self.find(*a), best, depth + 1)),
-                Box::new(self.materialize(self.find(*b), best, depth + 1)),
+                Box::new(self.materialize(self.find(*a), best, depth + 1, active, remaining, max_depth)?),
+                Box::new(self.materialize(self.find(*b), best, depth + 1, active, remaining, max_depth)?),
             ),
             ENode::Blsr(a) => {
-                SirExpr::Blsr(Box::new(self.materialize(self.find(*a), best, depth + 1)))
+                SirExpr::Blsr(Box::new(self.materialize(self.find(*a), best, depth + 1, active, remaining, max_depth)?))
             }
             ENode::Blsi(a) => {
-                SirExpr::Blsi(Box::new(self.materialize(self.find(*a), best, depth + 1)))
+                SirExpr::Blsi(Box::new(self.materialize(self.find(*a), best, depth + 1, active, remaining, max_depth)?))
             }
             ENode::Popcnt(a) => {
-                SirExpr::Popcnt(Box::new(self.materialize(self.find(*a), best, depth + 1)))
+                SirExpr::Popcnt(Box::new(self.materialize(self.find(*a), best, depth + 1, active, remaining, max_depth)?))
             }
             ENode::Abs(a) => {
-                SirExpr::Abs(Box::new(self.materialize(self.find(*a), best, depth + 1)))
+                SirExpr::Abs(Box::new(self.materialize(self.find(*a), best, depth + 1, active, remaining, max_depth)?))
             }
             ENode::Min(a, b) => SirExpr::Min(
-                Box::new(self.materialize(self.find(*a), best, depth + 1)),
-                Box::new(self.materialize(self.find(*b), best, depth + 1)),
+                Box::new(self.materialize(self.find(*a), best, depth + 1, active, remaining, max_depth)?),
+                Box::new(self.materialize(self.find(*b), best, depth + 1, active, remaining, max_depth)?),
             ),
             ENode::Max(a, b) => SirExpr::Max(
-                Box::new(self.materialize(self.find(*a), best, depth + 1)),
-                Box::new(self.materialize(self.find(*b), best, depth + 1)),
+                Box::new(self.materialize(self.find(*a), best, depth + 1, active, remaining, max_depth)?),
+                Box::new(self.materialize(self.find(*b), best, depth + 1, active, remaining, max_depth)?),
             ),
             ENode::Lea {
                 base,
@@ -973,13 +1007,29 @@ impl EGraph {
                 scale,
                 disp,
             } => SirExpr::Lea {
-                base: base.map(|x| Box::new(self.materialize(self.find(x), best, depth + 1))),
-                index: Box::new(self.materialize(self.find(*index), best, depth + 1)),
+                base: match base { Some(x) => Some(Box::new(self.materialize(self.find(*x), best, depth + 1, active, remaining, max_depth)?)), None => None },
+                index: Box::new(self.materialize(self.find(*index), best, depth + 1, active, remaining, max_depth)?),
                 scale: *scale,
                 disp: *disp,
             },
-            ENode::Opaque(oid) => self.opaques[*oid].clone(),
-        }
+            ENode::Opaque(oid) => {
+                let opaque = self.opaques.get(*oid)?;
+                let mut stack = vec![(opaque, depth)];
+                let mut first = true;
+                while let Some((expr, level)) = stack.pop() {
+                    if level > max_depth { return None; }
+                    // The opaque root was charged at entry to materialize.
+                    if first { first = false; } else { *remaining = remaining.checked_sub(1)?; }
+                    for child in crate::sir_verify::expr_children(expr) {
+                        if stack.len() >= *remaining { return None; }
+                        stack.push((child, level + 1));
+                    }
+                }
+                opaque.clone()
+            },
+        }))();
+        active[cid] = false;
+        result
     }
 }
 
@@ -988,6 +1038,16 @@ pub fn saturate_function_egraph(
     func: &mut SirFunc,
     cpu: &CpuFeatures,
     report: &mut SuperoptReport,
+) {
+    saturate_function_egraph_with_limits(func, cpu, report, EGraphLimits::default());
+}
+
+/// Apply deterministic limits independently to each expression.
+pub fn saturate_function_egraph_with_limits(
+    func: &mut SirFunc,
+    cpu: &CpuFeatures,
+    report: &mut SuperoptReport,
+    limits: EGraphLimits,
 ) {
     /// Locality gate: returns true if the expression contains at least one
     /// node the E-graph rule library can actually rewrite (a node that
@@ -1052,7 +1112,49 @@ pub fn saturate_function_egraph(
         }
     }
 
-    fn opt_expr(e: &mut SirExpr, cpu: &CpuFeatures, report: &mut SuperoptReport) {
+    // Bound traversal before entering even the opaque-expression recursion.
+    fn within_input_limits(root: &SirExpr, limits: EGraphLimits) -> bool {
+        let mut stack = vec![(root, 0usize)];
+        let mut count = 0usize;
+        while let Some((e, depth)) = stack.pop() {
+            count += 1;
+            if count > limits.max_nodes || depth > limits.max_depth { return false; }
+            for child in crate::sir_verify::expr_children(e) {
+                if count.saturating_add(stack.len()) >= limits.max_nodes { return false; }
+                stack.push((child, depth + 1));
+            }
+        }
+        true
+    }
+
+    // Do not let algebraic rules erase, duplicate, or reorder opaque effects,
+    // trapping operations, memory reads, or short-circuit expressions. This
+    // also bounds recursive insertion before it allocates the graph.
+    fn safe_bounded_input(root: &SirExpr, limits: EGraphLimits) -> bool {
+        let mut stack = vec![(root, 0usize)];
+        let mut count = 0usize;
+        while let Some((e, depth)) = stack.pop() {
+            count += 1;
+            if count > limits.max_nodes || depth > limits.max_depth { return false; }
+            match e {
+                SirExpr::Int(_) | SirExpr::FloatBits(_) | SirExpr::Bool(_) | SirExpr::Var(_)
+                | SirExpr::Unary { .. } | SirExpr::Fma { .. } | SirExpr::AndNot(..)
+                | SirExpr::Blsr(_) | SirExpr::Blsi(_) | SirExpr::Popcnt(_) | SirExpr::Abs(_)
+                | SirExpr::Min(..) | SirExpr::Max(..) | SirExpr::Lea { .. } => {},
+                SirExpr::Binary { op, .. } if !matches!(op, BinOp::And | BinOp::Or | BinOp::Div | BinOp::Rem | BinOp::SafeDiv) => {},
+                SirExpr::FloatBin { op, .. } if !matches!(op, BinOp::Div | BinOp::Rem | BinOp::SafeDiv) => {},
+                _ => return false,
+            }
+            for child in crate::sir_verify::expr_children(e) {
+                if count.saturating_add(stack.len()) >= limits.max_nodes { return false; }
+                stack.push((child, depth + 1));
+            }
+        }
+        true
+    }
+
+    fn opt_expr(e: &mut SirExpr, cpu: &CpuFeatures, report: &mut SuperoptReport, limits: EGraphLimits) {
+        if !within_input_limits(e, limits) { return; }
         // Optimize nested expressions inside opaque constructs first
         match e {
             SirExpr::Select {
@@ -1060,14 +1162,14 @@ pub fn saturate_function_egraph(
                 then_val,
                 else_val,
             } => {
-                opt_expr(cond, cpu, report);
-                opt_expr(then_val, cpu, report);
-                opt_expr(else_val, cpu, report);
+                opt_expr(cond, cpu, report, limits);
+                opt_expr(then_val, cpu, report, limits);
+                opt_expr(else_val, cpu, report, limits);
                 return;
             }
             SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
                 for a in args {
-                    opt_expr(a, cpu, report);
+                    opt_expr(a, cpu, report, limits);
                 }
                 return;
             }
@@ -1078,11 +1180,12 @@ pub fn saturate_function_egraph(
             report.egraph_skipped_by_locality += 1;
             return;
         }
+        if !safe_bounded_input(e, limits) { return; }
         let mut eg = EGraph::new();
         let root = eg.insert_sir(e);
-        let u = eg.saturate(cpu, 4);
+        let Some(u) = eg.saturate_with_limits(cpu, 4, limits) else { return; };
         if u > 0 {
-            let candidate = eg.extract_best(root, cpu);
+            let Some(candidate) = eg.extract_best_with_limits(root, cpu, limits) else { return; };
             if matches!(candidate, SirExpr::Fma { .. }) && !matches!(e, SirExpr::Fma { .. }) {
                 report.fma_contractions += 1;
             }
@@ -1091,57 +1194,57 @@ pub fn saturate_function_egraph(
         }
     }
 
-    fn opt_stmts(stmts: &mut [SirStmt], cpu: &CpuFeatures, report: &mut SuperoptReport) {
+    fn opt_stmts(stmts: &mut [SirStmt], cpu: &CpuFeatures, report: &mut SuperoptReport, limits: EGraphLimits) {
         for s in stmts {
             match s {
                 SirStmt::Let { init, .. } | SirStmt::Assign { val: init, .. } => {
-                    opt_expr(init, cpu, report);
+                    opt_expr(init, cpu, report, limits);
                 }
                 SirStmt::IndexAssign { idx, val, .. } => {
-                    opt_expr(idx, cpu, report);
-                    opt_expr(val, cpu, report);
+                    opt_expr(idx, cpu, report, limits);
+                    opt_expr(val, cpu, report, limits);
                 }
                 SirStmt::FieldAssign { val, .. } | SirStmt::Expr(val) => {
-                    opt_expr(val, cpu, report);
+                    opt_expr(val, cpu, report, limits);
                 }
-                SirStmt::Return(Some(v)) => opt_expr(v, cpu, report),
+                SirStmt::Return(Some(v)) => opt_expr(v, cpu, report, limits),
                 SirStmt::If {
                     cond,
                     then_body,
                     else_body,
                 } => {
-                    opt_expr(cond, cpu, report);
-                    opt_stmts(then_body, cpu, report);
-                    opt_stmts(else_body, cpu, report);
+                    opt_expr(cond, cpu, report, limits);
+                    opt_stmts(then_body, cpu, report, limits);
+                    opt_stmts(else_body, cpu, report, limits);
                 }
                 SirStmt::While { cond, body } => {
-                    opt_expr(cond, cpu, report);
-                    opt_stmts(body, cpu, report);
+                    opt_expr(cond, cpu, report, limits);
+                    opt_stmts(body, cpu, report, limits);
                 }
                 SirStmt::ForRange {
                     start, end, body, ..
                 } => {
-                    opt_expr(start, cpu, report);
-                    opt_expr(end, cpu, report);
-                    opt_stmts(body, cpu, report);
+                    opt_expr(start, cpu, report, limits);
+                    opt_expr(end, cpu, report, limits);
+                    opt_stmts(body, cpu, report, limits);
                 }
                 SirStmt::Switch {
                     scrut,
                     cases,
                     default_body,
                 } => {
-                    opt_expr(scrut, cpu, report);
+                    opt_expr(scrut, cpu, report, limits);
                     for (_, cb) in cases {
-                        opt_stmts(cb, cpu, report);
+                        opt_stmts(cb, cpu, report, limits);
                     }
-                    opt_stmts(default_body, cpu, report);
+                    opt_stmts(default_body, cpu, report, limits);
                 }
                 SirStmt::CfgGraph { blocks, .. } => {
                     for b in blocks {
-                        opt_stmts(&mut b.stmts, cpu, report);
+                        opt_stmts(&mut b.stmts, cpu, report, limits);
                         match &mut b.term {
-                            SirCfgTerm::Branch { cond, .. } => opt_expr(cond, cpu, report),
-                            SirCfgTerm::Return(Some(v)) => opt_expr(v, cpu, report),
+                            SirCfgTerm::Branch { cond, .. } => opt_expr(cond, cpu, report, limits),
+                            SirCfgTerm::Return(Some(v)) => opt_expr(v, cpu, report, limits),
                             _ => {}
                         }
                     }
@@ -1151,5 +1254,20 @@ pub fn saturate_function_egraph(
         }
     }
 
-    opt_stmts(&mut func.body, cpu, report);
+    opt_stmts(&mut func.body, cpu, report, limits);
+}
+
+#[cfg(test)]
+mod bounded_extraction_tests {
+    use super::*;
+
+    #[test]
+    fn cyclic_selected_node_is_rejected() {
+        let mut g = EGraph::new();
+        let root = g.add(ENode::Var(0));
+        let best = vec![Some(ENode::Unary(UnaryOp::Neg, root))];
+        let mut active = vec![false];
+        let mut remaining = 100;
+        assert_eq!(g.materialize(root, &best, 0, &mut active, &mut remaining, 32), None);
+    }
 }
