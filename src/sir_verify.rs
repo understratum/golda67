@@ -563,7 +563,11 @@ fn verify_x86_intrinsics(p:&CompiledProgram,target:TargetOs,_cpu:Option<&crate::
                         crate::sir_physical_abi::argument_forms(f,args,callee,p)?;
                     }
                     if let SirExpr::StdCall { func,.. }=e {
-                        if !func.x86_runtime_supported() || (func.linux_only_host() && target!=TargetOs::LinuxX86_64) {
+                        if !func.x86_runtime_supported() || (func.linux_only_host() && target!=TargetOs::LinuxX86_64)
+                            // The fallible resize helper uses mmap/munmap on Linux;
+                            // bare metal must not silently emit those syscalls.
+                            || (*func==StdFn::TryResizeBuf && target==TargetOs::BareMetalX86_64)
+                            || (target!=TargetOs::LinuxX86_64 && matches!(func,StdFn::SchedMmap|StdFn::SchedFork|StdFn::SchedWait|StdFn::SchedLoad|StdFn::SchedStore|StdFn::SchedWorkers)) {
                             return Err(Diagnostic::error("E0902",format!("{target:?}: runtime intrinsic {func:?} is not implemented"),f.span,"unsupported backend operation")
                                 .with_fix("use constant arguments for comptime evaluation, or implement this operation with supported source functions"));
                         }

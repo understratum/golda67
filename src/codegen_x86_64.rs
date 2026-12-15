@@ -10,7 +10,10 @@ use crate::pe64::{compute_pe_layout, emit_pe64, WinImport};
 use crate::stdlib::StdFn;
 use crate::superopt::magic_signed_i64;
 
-const BSS_TOTAL_SIZE: usize = 0x1024_0000; // ~16.75 MB demand-paged arena + scratch + scheduler (0 disk bytes!)
+// 16 MiB of legacy/MMIO/IRQ space, followed by scheduler and channel tables.
+// Keep this bounded: virtual size counts against RLIMIT_AS even before pages
+// are touched. The previous 0x1024_0000 reserved 258 MiB by mistake.
+const BSS_TOTAL_SIZE: usize = 0x0103_0000;
 // BSS layout offsets:
 // 0x0000..0x0100: Scratch I/O & formatting space (fmt buf, Win32 bytes_written, QPC counter)
 // 0x0100..0x0108: Bump allocator current offset (starts at 0x1000)
@@ -24,13 +27,15 @@ const ARENA_START:usize=0x1000;
 const ARENA_END:usize=0x800000;
 // 0xC00008..: reserved IRQ-controller shadow (disjoint from MMIO shadow & arena)
 const IRQ_BSS_BASE:usize=0xC00008;
-// 0x1020000..0x1024000: Phase-2 deterministic cooperative scheduler state
+// 0x1020000..0x1025020: cooperative scheduler state
 // (task table + counters), disjoint from arena, MMIO shadow & IRQ shadow.
 const SCHEDULER_BSS_BASE:usize=0x1020000;
 // Channel table base: immediately after the scheduler block (0x20 header +
 // 256*32-byte task entries + Phase-4 pollfd table (0x2000) + io-handle table
 // (0x1000) = 0x5020 bytes).
 const CHANNEL_BSS_BASE:usize=0x1020000+0x5020;
+// Channel table = count plus 256 entries of three qwords each.
+const _: () = assert!(CHANNEL_BSS_BASE + 8 + 256 * 24 <= BSS_TOTAL_SIZE);
 
 #[derive(Debug, Clone, Copy)]
 enum RelocKind {
@@ -654,6 +659,12 @@ impl CodegenX86_64 {
         // these host intrinsics without going through StdCall expressions, so
         // used() won't see them. Ensure they're registered and their helper
         // bytes emitted so rt_offsets has valid entries for reloc resolution.
+        if self.target != TargetOs::LinuxX86_64 {
+            // Parallel loops/reductions use deterministic serial lowering on
+            // targets without Linux fork/shared-mmap. Direct uses of these
+            // helpers are rejected by the target verifier.
+            for name in ["__rt_sched_mmap", "__rt_sched_fork", "__rt_sched_wait", "__rt_sched_load", "__rt_sched_store", "__rt_sched_workers"] { names.remove(name); }
+        }
         if self.target == TargetOs::WindowsX86_64 {
             for name in ["__rt_host_open","__rt_host_write","__rt_host_close","__rt_host_seek","__rt_host_rename_new"] {
                 names.insert(name);
@@ -667,8 +678,14 @@ impl CodegenX86_64 {
         }
         for name in names {
             self.rt_offsets.insert(name,self.code.len());
-            if self.target == TargetOs::WindowsX86_64 {
-                let (bytes, imports, bss) = if matches!(name,"__rt_host_open_dir"|"__rt_host_read_dir"|"__rt_host_close") {
+            if self.target == TargetOs::WindowsX86_64 && (name.starts_with("__rt_chan_") || (name.starts_with("__rt_sched_") && name != "__rt_sched_io_poll")) {
+                // Pure in-memory cooperative helpers use Golda's internal ABI
+                // on both OS targets; unlike io_poll they make no syscalls.
+                self.emit(&crate::host_runtime_x86::helper(name));
+            } else if self.target == TargetOs::WindowsX86_64 {
+                let (bytes, imports, bss) = if name=="__rt_sched_io_poll" {
+                    crate::windows_scheduler_x86::helper(name)
+                } else if matches!(name,"__rt_host_open_dir"|"__rt_host_read_dir"|"__rt_host_close") {
                     crate::windows_directory_x86::helper(name)
                 } else if matches!(name,"__rt_host_arg_count"|"__rt_host_arg_at"|"__rt_host_env_count"|"__rt_host_env_at") {
                     crate::windows_context_x86::helper(name)
@@ -2449,7 +2466,7 @@ impl CodegenX86_64 {
                 body,
                 is_parallel,
             } => {
-                if *is_parallel {
+                if *is_parallel && self.target == TargetOs::LinuxX86_64 {
                     self.emit_fork_par_for(
                         *iter_slot,
                         start,
@@ -6508,16 +6525,11 @@ impl CodegenX86_64 {
         func: &SirFunc,
         name_to_idx: &HashMap<&str, usize>,
     ) {
-        self.emit_fork_par_reduce(
-            iter_slot,
-            start,
-            end,
-            init,
-            op,
-            body_expr,
-            func,
-            name_to_idx,
-        );
+        if self.target == TargetOs::LinuxX86_64 {
+            self.emit_fork_par_reduce(iter_slot, start, end, init, op, body_expr, func, name_to_idx);
+        } else {
+            self.emit_serial_par_reduce(iter_slot, start, end, init, op, body_expr, func, name_to_idx);
+        }
     }
 
     fn emit_serial_par_reduce(

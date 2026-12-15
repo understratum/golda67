@@ -1,0 +1,20 @@
+fn main() -> int {
+    let mut s: [int; 1] = [99]
+    let b = std.heap.try_alloc(black_box(4), &mut s)
+    assert(s[0] == 0)
+    std.heap.buf_write(b, 0, 7)
+    assert(std.heap.buf_len(b) == 4)
+    assert(std.heap.buf_read(b, 0, -1) == 7)
+    let grown = std.heap.try_resize(b, black_box(9), &mut s)
+    assert(s[0] == 0 and std.heap.buf_len(grown) == 9)
+    assert(std.heap.buf_read(grown, 0, -1) == 7)
+    assert(std.heap.buf_read(grown, 8, -1) == 0)
+    let failed = std.heap.try_resize(grown, black_box(-1), &mut s)
+    assert(s[0] == -22 and std.heap.buf_len(failed) == 9)
+    assert(std.heap.buf_read(failed, 0, -1) == 7)
+    std.heap.free(failed)
+    let failed_first = std.heap.try_alloc(black_box(-1), &mut s)
+    assert(s[0] == -22 and std.heap.buf_len(failed_first) == 0)
+    std.heap.free(failed_first)
+    return 0
+}

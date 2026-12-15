@@ -1,0 +1,83 @@
+struct Client { a: std.mem.Allocator }
+fn moving(c: Client, s: &mut [int], cap: int) -> int {
+    assert(std.mem.region_init(c.a, s, cap) == 0)
+    let old = std.mem.region_alloc(c.a, s, 2)
+    assert(old >= 0 and std.mem.region_size(c.a, s, old) == 2)
+    assert(std.mem.region_write(c.a, s, old, 0, 100) == 0)
+    assert(std.mem.region_write(c.a, s, old, 1, 101) == 0)
+    let blocker = std.mem.region_alloc(c.a, s, 1)
+    assert(blocker >= 0)
+    let grown = std.mem.region_resize(c.a, s, old, 4)
+    assert(grown >= 0 and grown != old)
+    assert(std.mem.region_size(c.a, s, old) == -1)
+    assert(std.mem.region_size(c.a, s, grown) == 4)
+    assert(std.mem.region_read_or(c.a, s, grown, 0, -1) == 100)
+    assert(std.mem.region_read_or(c.a, s, grown, 1, -1) == 101)
+    assert(std.mem.region_resize(c.a, s, grown, 2) == grown)
+    assert(std.mem.region_size(c.a, s, grown) == 4)
+    assert(std.mem.region_resize(c.a, s, grown, 20) == -12)
+    assert(std.mem.region_read_or(c.a, s, grown, 1, -1) == 101)
+    assert(std.mem.region_resize(c.a, s, grown, 0) == -22)
+    assert(std.mem.region_free(c.a, s, grown) == 0)
+    assert(std.mem.region_free(c.a, s, blocker) == 0)
+    assert(std.mem.region_resize(c.a, s, grown, 1) == -2)
+    return 0
+}
+fn main()->int {
+    let buddy = new Client {a: std.mem.buddy_pool_allocator()}
+    let list = new Client {a: std.mem.freelist_allocator()}
+    let fixed = std.mem.fixed_pool_allocator(2)
+    let arena = std.mem.arena_allocator()
+    let mut b:[int;40] = [0;40]
+    let mut l:[int;27] = [0;27]
+    assert(moving(buddy, &mut b, 8)==0)
+    assert(moving(list, &mut l, 8)==0)
+    let mut promote:[int;40] = [0;40]
+    assert(std.mem.region_init(buddy.a, &mut promote, 8)==0)
+    let small=std.mem.region_alloc(buddy.a, &mut promote, 2)
+    assert(std.mem.region_write(buddy.a, &mut promote, small, 0, 77)==0)
+    assert(std.mem.region_write(buddy.a, &mut promote, small, 1, 78)==0)
+    let large=std.mem.region_resize(buddy.a, &mut promote, small, 8)
+    assert(large>=0 and large!=small)
+    assert(std.mem.region_size(buddy.a, &promote, small)==-1)
+    assert(std.mem.region_size(buddy.a, &promote, large)==8)
+    assert(std.mem.region_read_or(buddy.a, &promote, large, 0, -1)==77)
+    assert(std.mem.region_read_or(buddy.a, &promote, large, 1, -1)==78)
+    assert(std.mem.region_free(buddy.a, &mut promote, large)==0)
+    let again=std.mem.region_alloc(buddy.a, &mut promote, 8)
+    assert(again>=0 and again!=large)
+    assert(std.mem.region_size(buddy.a, &promote, large)==-1)
+    assert(std.mem.region_free(buddy.a, &mut promote, again)==0)
+    let fresh=std.mem.region_alloc(buddy.a, &mut promote, 2)
+    assert(fresh>=0 and fresh!=small)
+    assert(std.mem.region_size(buddy.a, &promote, small)==-1)
+    assert(std.mem.region_free(buddy.a, &mut promote, fresh)==0)
+    let mut in_place:[int;15] = [0;15]
+    assert(std.mem.region_init(list.a, &mut in_place, 4)==0)
+    let lp=std.mem.region_alloc(list.a, &mut in_place, 2)
+    assert(std.mem.region_write(list.a, &mut in_place, lp, 1, 81)==0)
+    assert(std.mem.region_resize(list.a, &mut in_place, lp, 4)==lp)
+    assert(std.mem.region_size(list.a, &in_place, lp)==4)
+    assert(std.mem.region_read_or(list.a, &in_place, lp, 1, -1)==81)
+    assert(std.mem.region_free(list.a, &mut in_place, lp)==0)
+    let mut f:[int;11] = [0;11]
+    assert(std.mem.region_init(fixed, &mut f, 2)==0)
+    let ft=std.mem.region_alloc(fixed, &mut f, 1)
+    assert(std.mem.region_size(fixed, &f, ft)==2)
+    assert(std.mem.region_resize(fixed, &mut f, ft, 3)==-12)
+    assert(std.mem.region_free(fixed, &mut f, ft)==0)
+    let mut a:[int;20] = [0;20]
+    assert(std.mem.region_init(arena, &mut a, 8)==0)
+    let at=std.mem.region_alloc(arena, &mut a, 2)
+    assert(std.mem.region_size(arena, &a, at)==2)
+    assert(std.mem.region_write(arena, &mut a, at, 0, 123)==0)
+    assert(std.mem.region_resize(arena, &mut a, at, 3)==at)
+    assert(std.mem.region_size(arena, &a, at)==3)
+    assert(std.mem.region_read_or(arena, &a, at, 0, -1)==123)
+    let last=std.mem.region_alloc(arena, &mut a, 2)
+    assert(std.mem.region_resize(arena, &mut a, at, 4)==-16)
+    assert(std.mem.region_resize(arena, &mut a, last, 6)==-12)
+    assert(std.mem.region_free(arena, &mut a, last)==0)
+    assert(std.mem.region_free(arena, &mut a, at)==0)
+    return 0
+}

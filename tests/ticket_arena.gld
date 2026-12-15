@@ -1,0 +1,53 @@
+struct Client { allocator: std.mem.Allocator }
+fn init(c: Client, s: &mut [int]) -> int { return std.mem.arena_init(c.allocator, s, 12, 3) }
+fn alloc(c: Client, s: &mut [int], n: int, alignment: int) -> int {
+    return std.mem.arena_alloc(c.allocator, s, n, alignment)
+}
+fn main() -> int {
+    let c = new Client {allocator: std.mem.arena_allocator()}
+    let mut s:[int;16] = [0;16]
+    let mut data:[int;12] = [0;12]
+    assert(init(c, &mut s) == 0)
+    assert(init(c, &mut s) == -22)
+    let a = alloc(c, &mut s, 3, 1)
+    let b = alloc(c, &mut s, 3, 4)
+    assert(a >= 0 and b >= 0 and a != b)
+    assert(s[2] == 7 and s[8] == 4)
+    assert(std.mem.arena_write(c.allocator, &s, &mut data, a, 2, 42) == 0)
+    assert(std.mem.arena_write(c.allocator, &s, &mut data, b, 2, 99) == 0)
+    assert(std.mem.arena_read_or(c.allocator, &s, &data, a, 2, -1) == 42)
+    assert(std.mem.arena_read_or(c.allocator, &s, &data, b, 2, -1) == 99)
+    assert(std.mem.arena_write(c.allocator, &s, &mut data, b, 3, 7) == -22)
+    assert(alloc(c, &mut s, 1, 3) == -22)
+    assert(alloc(c, &mut s, 6, 1) == -12)
+    assert(s[2] == 7)
+    let d = alloc(c, &mut s, 1, 1)
+    assert(d >= 0)
+    assert(alloc(c, &mut s, 1, 1) == -12)
+    assert(std.mem.arena_pop(c.allocator, &mut s, a) == -16)
+    assert(s[2] == 8)
+    assert(std.mem.arena_pop(c.allocator, &mut s, d) == 0)
+    assert(s[2] == 7)
+    assert(std.mem.arena_pop(c.allocator, &mut s, d) == -2)
+    assert(std.mem.arena_pop(c.allocator, &mut s, b) == 0)
+    assert(s[2] == 3)
+    let f = alloc(c, &mut s, 3, 4)
+    assert(f >= 0 and f != b)
+    assert(std.mem.arena_read_or(c.allocator, &s, &data, b, 0, -1) == -1)
+    assert(std.mem.arena_reset(c.allocator, &mut s) == 0)
+    assert(std.mem.arena_read_or(c.allocator, &s, &data, a, 2, -1) == -1)
+    let e = alloc(c, &mut s, 3, 1)
+    assert(e >= 0 and e != a)
+    assert(std.mem.arena_write(c.allocator, &s, &mut data, a, 0, 10) == -22)
+    assert(std.mem.arena_write(c.allocator, &s, &mut data, e, 0, 10) == 0)
+    assert(std.mem.arena_reset(std.mem.buddy_pool_allocator(), &mut s) == -22)
+    assert(std.mem.pool_alloc(std.mem.buddy_pool_allocator(), &mut s, 1) == -22)
+    let mut raw:[int;7] = [16, 0, 1, 0, 0, 9223372036854775807, 0]
+    assert(std.heap.ticket_arena_alloc(&mut raw, 1, 1) == -75)
+    assert(raw[1] == 0 and raw[6] == 0)
+    let mut invalid:[int;11] = [8, 4, 2, 0, 3, 1, 1, 2, 2, 1, 1]
+    assert(std.heap.ticket_arena_alloc(&mut invalid, 1, 1) == -22)
+    assert(std.heap.ticket_arena_reset(&mut invalid) == -22)
+    assert(invalid[1] == 4)
+    return 0
+}

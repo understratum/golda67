@@ -1,0 +1,69 @@
+struct Client { a: std.mem.Allocator }
+fn initialize(c: Client, state: &mut [int], capacity: int) -> int {
+    return std.mem.pool_init(c.a, state, capacity)
+}
+fn reserve(c: Client, state: &mut [int], words: int) -> int {
+    return std.mem.pool_alloc(c.a, state, words)
+}
+fn release(c: Client, state: &mut [int], ticket: int) -> int {
+    return std.mem.pool_free(c.a, state, ticket)
+}
+fn run(c: Client, state: &mut [int], data: &mut [int], capacity: int) -> int {
+    assert(initialize(c, state, capacity) == 0)
+    let first = reserve(c, state, 2)
+    let second = reserve(c, state, 2)
+    assert(first >= 0 and second >= 0 and first != second)
+    assert(std.mem.pool_write(c.a, state, data, first, 0, 11) == 0)
+    assert(std.mem.pool_write(c.a, state, data, second, 0, 22) == 0)
+    assert(std.mem.pool_read_or(c.a, state, data, first, 0, -1) == 11)
+    assert(std.mem.pool_read_or(c.a, state, data, second, 0, -1) == 22)
+    assert(release(c, state, first) == 0)
+    assert(release(c, state, first) == -2)
+    let third = reserve(c, state, 2)
+    assert(third >= 0 and third != first)
+    assert(std.mem.pool_read_or(c.a, state, data, first, 0, -1) == -1)
+    assert(release(c, state, second) == 0)
+    assert(release(c, state, third) == 0)
+    return 0
+}
+// Restrict release order to LIFO, which is supported by all three policies.
+fn lifo(c: Client, state: &mut [int], data: &mut [int], capacity: int) -> int {
+    assert(initialize(c, state, capacity) == 0)
+    let a = reserve(c, state, 2)
+    let b = reserve(c, state, 2)
+    assert(a >= 0 and b >= 0)
+    assert(std.mem.pool_write(c.a, state, data, a, 0, 31) == 0)
+    assert(std.mem.pool_write(c.a, state, data, b, 0, 52) == 0)
+    assert(std.mem.pool_read_or(c.a, state, data, a, 0, -1) == 31)
+    assert(std.mem.pool_read_or(c.a, state, data, b, 0, -1) == 52)
+    assert(release(c, state, b) == 0)
+    assert(release(c, state, a) == 0)
+    assert(std.mem.pool_read_or(c.a, state, data, a, 0, -1) == -1)
+    return 0
+}
+fn main() -> int {
+    let fixed = new Client {a: std.mem.fixed_pool_allocator(2)}
+    let buddy = new Client {a: std.mem.buddy_pool_allocator()}
+    let arena = new Client {a: std.mem.arena_allocator()}
+    let mut arena_state: [int;16] = [0;16]
+    let mut arena_data: [int;8] = [0;8]
+    let mut lifo_fixed: [int;11] = [0;11]
+    let mut lifo_buddy: [int;32] = [0;32]
+    let mut lifo_data: [int;8] = [0;8]
+    assert(lifo(arena, &mut arena_state, &mut arena_data, 8) == 0)
+    assert(lifo(fixed, &mut lifo_fixed, &mut lifo_data, 4) == 0)
+    assert(lifo(buddy, &mut lifo_buddy, &mut lifo_data, 8) == 0)
+    let mut fixed_state: [int;11] = [0;11]
+    let mut buddy_state: [int;32] = [0;32]
+    let mut fixed_data: [int;8] = [0;8]
+    let mut buddy_data: [int;8] = [0;8]
+    assert(run(fixed, &mut fixed_state, &mut fixed_data, 4) == 0)
+    assert(run(buddy, &mut buddy_state, &mut buddy_data, 8) == 0)
+    assert(std.mem.pool_alloc(fixed.a, &mut buddy_state, 2) == -22)
+    assert(std.mem.pool_alloc(buddy.a, &mut fixed_state, 2) == -22)
+    let wrong = std.mem.fixed_pool_allocator(3)
+    assert(std.mem.pool_alloc(wrong, &mut fixed_state, 2) == -22)
+    assert(std.mem.pool_write(wrong, &fixed_state, &mut fixed_data, 1, 0, 7) == -22)
+    assert(std.mem.pool_alloc(std.mem.system_allocator(), &mut fixed_state, 1) == -22)
+    return 0
+}

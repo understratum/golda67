@@ -1,0 +1,100 @@
+struct Client { a: std.mem.Allocator }
+fn exercise(c: Client, s: &mut [int], capacity: int) -> int {
+    assert(std.mem.region_init(c.a, s, capacity)==0)
+    assert(std.mem.region_capacity(c.a, s)==8)
+    assert(std.mem.region_free_words(c.a, s)==8)
+    let a=std.mem.region_alloc(c.a, s, 2)
+    let b=std.mem.region_alloc(c.a, s, 2)
+    assert(a>=0 and b>=0 and a!=b)
+    assert(std.mem.region_free_words(c.a, s)==4)
+    assert(std.mem.region_write(c.a, s, a, 0, 41)==0)
+    assert(std.mem.region_write(c.a, s, b, 0, 42)==0)
+    assert(std.mem.region_reset(c.a, s)==0)
+    assert(std.mem.region_free_words(c.a, s)==8)
+    assert(std.mem.region_size(c.a, s, a)==-1)
+    assert(std.mem.region_size(c.a, s, b)==-1)
+    assert(std.mem.region_read_or(c.a, s, a, 0, -1)==-1)
+    let next=std.mem.region_alloc(c.a, s, 2)
+    assert(next>=0 and next!=a and next!=b)
+    assert(std.mem.region_size(c.a, s, a)==-1)
+    assert(std.mem.region_free(c.a, s, next)==0)
+    assert(std.mem.region_reset(c.a, s)==0)
+    assert(std.mem.region_reset(c.a, s)==0)
+    assert(std.mem.region_free_words(c.a, s)==8)
+    return 0
+}
+fn corruption_is_rejected() -> int {
+    let a=std.mem.freelist_allocator()
+    let mut s:[int;27]=[0;27]
+    assert(std.mem.region_init(a,&mut s,8)==0)
+    let t=std.mem.region_alloc(a,&mut s,2)
+    assert(t>=0)
+    s[6]=9
+    assert(std.mem.region_free_words(a,&s)==-1)
+    assert(std.mem.region_capacity(a,&s)==-1)
+    assert(std.mem.region_reset(a,&mut s)==-22)
+    assert(s[6]==9)
+    s[6]=1
+    assert(std.mem.region_free(a,&mut s,t)==0)
+    return 0
+}
+fn invalid_metadata(c: Client, s: &mut [int], capacity: int, index: int) -> int {
+    assert(std.mem.region_init(c.a,s,capacity)==0)
+    let t=std.mem.region_alloc(c.a,s,2)
+    assert(t>=0)
+    let old=s[index]
+    s[index]=9
+    assert(std.mem.region_free_words(c.a,s)==-1)
+    assert(std.mem.region_capacity(c.a,s)==-1)
+    assert(std.mem.region_reset(c.a,s)==-22)
+    assert(s[index]==9)
+    s[index]=old
+    assert(std.mem.region_size(c.a,s,t)>=2)
+    assert(std.mem.region_reset(c.a,s)==0)
+    return 0
+}
+fn fragmented(c: Client, s: &mut [int]) -> int {
+    assert(std.mem.region_init(c.a,s,8)==0)
+    let a=std.mem.region_alloc(c.a,s,2)
+    let b=std.mem.region_alloc(c.a,s,2)
+    let d=std.mem.region_alloc(c.a,s,2)
+    let e=std.mem.region_alloc(c.a,s,2)
+    assert(a>=0 and b>=0 and d>=0 and e>=0)
+    assert(std.mem.region_free(c.a,s,a)==0)
+    assert(std.mem.region_free(c.a,s,d)==0)
+    assert(std.mem.region_free_words(c.a,s)==4)
+    assert(std.mem.region_alloc(c.a,s,4)==-12)
+    assert(std.mem.region_reset(c.a,s)==0)
+    assert(std.mem.region_free_words(c.a,s)==8)
+    assert(std.mem.region_size(c.a,s,b)==-1)
+    assert(std.mem.region_size(c.a,s,e)==-1)
+    return 0
+}
+fn main()->int {
+    let fixed=new Client {a:std.mem.fixed_pool_allocator(2)}
+    let buddy=new Client {a:std.mem.buddy_pool_allocator()}
+    let arena=new Client {a:std.mem.arena_allocator()}
+    let free=new Client {a:std.mem.freelist_allocator()}
+    let mut f:[int;19]=[0;19]
+    let mut b:[int;40]=[0;40]
+    let mut a:[int;24]=[0;24]
+    let mut g:[int;27]=[0;27]
+    assert(exercise(fixed,&mut f,4)==0)
+    assert(exercise(buddy,&mut b,8)==0)
+    assert(exercise(arena,&mut a,8)==0)
+    assert(exercise(free,&mut g,8)==0)
+    assert(corruption_is_rejected()==0)
+    let mut f2:[int;19]=[0;19]
+    let mut b2:[int;40]=[0;40]
+    let mut a2:[int;24]=[0;24]
+    let mut g2:[int;27]=[0;27]
+    assert(invalid_metadata(fixed,&mut f2,4,3)==0)
+    assert(invalid_metadata(buddy,&mut b2,8,2)==0)
+    assert(invalid_metadata(arena,&mut a2,8,7)==0)
+    assert(invalid_metadata(free,&mut g2,8,6)==0)
+    let mut b3:[int;40]=[0;40]
+    let mut g3:[int;27]=[0;27]
+    assert(fragmented(buddy,&mut b3)==0)
+    assert(fragmented(free,&mut g3)==0)
+    return 0
+}

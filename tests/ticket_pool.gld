@@ -1,0 +1,38 @@
+fn main() -> int {
+    let mut exhausted:[int;4] = [1, 1, 0, 9223372036854775807]
+    assert(std.heap.ticket_pool_alloc(&mut exhausted) == -75)
+    assert(exhausted[2] == 0 and exhausted[3] == 9223372036854775807)
+    let mut too_small:[int;2] = [0, 0]
+    assert(std.heap.ticket_pool_init(&mut too_small, 1, 1) == -22)
+    assert(too_small[0] == 0 and too_small[1] == 0)
+    let mut state:[int;6] = [0;6]
+    let mut data:[int;6] = [0;6]
+    assert(std.heap.ticket_pool_init(&mut state, 3, 2) == 0)
+    let a = std.heap.ticket_pool_alloc(&mut state)
+    let b = std.heap.ticket_pool_alloc(&mut state)
+    assert(a >= 0 and b >= 0 and a != b)
+    assert(std.heap.ticket_pool_alloc(&mut state) == -12)
+    assert(std.heap.ticket_pool_write(&state, &mut data, a, 0, 77) == 0)
+    assert(std.heap.ticket_pool_write(&state, &mut data, b, 2, 91) == 0)
+    assert(std.heap.ticket_pool_read_or(&state, &data, a, 0, -9) == 77)
+    assert(std.heap.ticket_pool_read_or(&state, &data, b, 2, -9) == 91)
+    assert(std.heap.ticket_pool_write(&state, &mut data, a, 3, 1) == -22)
+    assert(std.heap.ticket_pool_init(&mut state, 3, 2) == -17)
+    assert(std.heap.ticket_pool_free(&mut state, a) == 0)
+    assert(std.heap.ticket_pool_free(&mut state, a) == -2)
+    assert(std.heap.ticket_pool_read_or(&state, &data, a, 0, -9) == -9)
+    let c = std.heap.ticket_pool_alloc(&mut state)
+    assert(c >= 0 and c != a)
+    assert(std.heap.ticket_pool_write(&state, &mut data, a, 0, 1) == -22)
+    assert(std.heap.ticket_pool_free(&mut state, a) == -2)
+    assert(std.heap.ticket_pool_read_or(&state, &data, c, 0, -9) == 77)
+    assert(std.heap.ticket_pool_write(&state, &mut data, c, 0, 23) == 0)
+    assert(std.heap.ticket_pool_read_or(&state, &data, c, 0, -9) == 23)
+    let mut short:[int;1] = [7]
+    assert(std.heap.ticket_pool_write(&state, &mut short, b, 0, 3) == -22)
+    assert(short[0] == 7)
+    state[2] = 7
+    assert(std.heap.ticket_pool_free(&mut state, b) == -22)
+    assert(std.heap.ticket_pool_alloc(&mut state) == -22)
+    return 0
+}

@@ -49,6 +49,7 @@ mod windows_context_x86;
 mod windows_metadata_x86;
 mod windows_path_x86;
 mod windows_directory_x86;
+mod windows_scheduler_x86;
 mod windows_process_x86;
 mod sir_types;
 mod sir_simd;

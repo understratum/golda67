@@ -1,0 +1,55 @@
+fn main() -> int {
+    let mut short:[int;1] = [0]
+    assert(std.heap.buddy_pool_init(&mut short, 8) == -22)
+    assert(short[0] == 0)
+    let mut bad:[int;31] = [0;31]
+    assert(std.heap.buddy_pool_init(&mut bad, 3) == -22)
+    assert(bad[0] == 0)
+    assert(std.heap.buddy_pool_init(&mut bad, 8) == 0)
+    assert(std.heap.buddy_pool_init(&mut bad, 8) == -17)
+    bad[2] = 9223372036854775807
+    assert(std.heap.buddy_pool_alloc(&mut bad, 8) == -75)
+    assert(bad[1] == 0 and bad[2] == 9223372036854775807)
+    let mut alternate:[int;31] = [0;31]
+    assert(std.heap.buddy_pool_init(&mut alternate, 8) == 0)
+    alternate[16] = 9223372036854775807
+    let next_slot = std.heap.buddy_pool_alloc(&mut alternate, 1)
+    assert(next_slot == 23 and alternate[16] == 9223372036854775807)
+    assert(std.heap.buddy_pool_free(&mut alternate, next_slot) == 0)
+    let mut state:[int;31] = [0;31]
+    let mut data:[int;8] = [0;8]
+    assert(std.heap.buddy_pool_init(&mut state, 8) == 0)
+    let a = std.heap.buddy_pool_alloc(&mut state, 3)
+    let b = std.heap.buddy_pool_alloc(&mut state, 1)
+    let c = std.heap.buddy_pool_alloc(&mut state, 2)
+    let d = std.heap.buddy_pool_alloc(&mut state, 1)
+    assert(a >= 0 and b >= 0 and c >= 0 and d >= 0)
+    assert(std.heap.buddy_pool_alloc(&mut state, 1) == -12)
+    assert(std.heap.buddy_pool_write(&state, &mut data, a, 3, 11) == 0)
+    assert(std.heap.buddy_pool_write(&state, &mut data, b, 0, 22) == 0)
+    assert(std.heap.buddy_pool_write(&state, &mut data, c, 1, 33) == 0)
+    assert(std.heap.buddy_pool_write(&state, &mut data, d, 0, 44) == 0)
+    assert(std.heap.buddy_pool_read_or(&state, &data, a, 3, -1) == 11)
+    assert(std.heap.buddy_pool_read_or(&state, &data, b, 0, -1) == 22)
+    assert(std.heap.buddy_pool_read_or(&state, &data, c, 1, -1) == 33)
+    assert(std.heap.buddy_pool_read_or(&state, &data, d, 0, -1) == 44)
+    assert(std.heap.buddy_pool_write(&state, &mut data, b, 1, 9) == -22)
+    assert(std.heap.buddy_pool_free(&mut state, b) == 0)
+    assert(std.heap.buddy_pool_free(&mut state, b) == -2)
+    let e = std.heap.buddy_pool_alloc(&mut state, 1)
+    assert(e >= 0 and e != b)
+    assert(std.heap.buddy_pool_read_or(&state, &data, b, 0, -1) == -1)
+    assert(std.heap.buddy_pool_free(&mut state, a) == 0)
+    assert(std.heap.buddy_pool_free(&mut state, c) == 0)
+    assert(std.heap.buddy_pool_free(&mut state, d) == 0)
+    assert(std.heap.buddy_pool_free(&mut state, e) == 0)
+    let full = std.heap.buddy_pool_alloc(&mut state, 8)
+    assert(full >= 0)
+    assert(std.heap.buddy_pool_write(&state, &mut data, full, 7, 55) == 0)
+    assert(std.heap.buddy_pool_read_or(&state, &data, full, 7, -1) == 55)
+    assert(std.heap.buddy_pool_free(&mut state, full) == 0)
+    state[3] = 2
+    state[4] = 1
+    assert(std.heap.buddy_pool_alloc(&mut state, 1) == -22)
+    return 0
+}
