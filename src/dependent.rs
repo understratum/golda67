@@ -3,6 +3,18 @@
 //! Terms are immutable, owner-scoped DAG handles, not raw arena indices.
 use std::sync::atomic::{AtomicU64,Ordering};
 static NEXT:AtomicU64=AtomicU64::new(1);
+// Unique identity allocation without unstable atomic APIs. Overflow leaves
+// the counter unchanged and cannot publish a duplicate owner identity.
+fn allocate_identity(counter:&AtomicU64)->Option<u64>{
+    let mut current=counter.load(Ordering::Relaxed);
+    loop {
+        let next=current.checked_add(1)?;
+        match counter.compare_exchange_weak(current,next,Ordering::Relaxed,Ordering::Relaxed) {
+            Ok(_)=>return Some(current),
+            Err(observed)=>current=observed,
+        }
+    }
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub struct Id { owner:u64, index:usize }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -30,7 +42,7 @@ pub struct Kernel { owner:u64, nodes:Vec<Term>, depths:Vec<usize>, fuel:usize, m
 impl Default for Kernel {fn default()->Self{Self::new(100_000,1_000_000)}}
 impl Kernel {
     pub fn new(max_nodes:usize,fuel:usize)->Self {
-        let owner=NEXT.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)).expect("dependent kernel identity exhaustion");
+        let owner=allocate_identity(&NEXT).expect("dependent kernel identity exhaustion");
         Self {owner,nodes:Vec::new(),depths:Vec::new(),fuel,max_nodes:max_nodes.min(100_000)}
     }
     fn tick(&mut self)->Result<()> {self.fuel=self.fuel.checked_sub(1).ok_or(Error::Fuel)?;Ok(())}
@@ -145,3 +157,28 @@ impl Kernel {
 #[derive(Clone,Copy,Debug)]
 pub struct Checked { term:Id, ty:Id }
 impl Checked {pub fn term(self)->Id{self.term}pub fn ty(self)->Id{self.ty}}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    #[test]
+    fn overflow_does_not_wrap_or_publish_an_identity() {
+        let counter=AtomicU64::new(u64::MAX-1);
+        assert_eq!(allocate_identity(&counter),Some(u64::MAX-1));
+        assert_eq!(allocate_identity(&counter),None);
+        assert_eq!(counter.load(Ordering::Relaxed),u64::MAX);
+    }
+    #[test]
+    fn concurrent_identity_allocation_is_unique() {
+        let counter=AtomicU64::new(1);
+        let mut ids=std::thread::scope(|scope| {
+            let mut handles=Vec::new();
+            for _ in 0..8 {let counter=&counter;handles.push(scope.spawn(move || {
+                (0..1000).map(|_|allocate_identity(counter).unwrap()).collect::<Vec<_>>()
+            }));}
+            handles.into_iter().flat_map(|h|h.join().unwrap()).collect::<Vec<_>>()
+        });
+        ids.sort_unstable();
+        assert_eq!(ids,(1..=8000).collect::<Vec<_>>());
+    }
+}
