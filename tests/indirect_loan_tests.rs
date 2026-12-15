@@ -128,6 +128,18 @@ fn vector_copy_preserves_borrowed_payloads(){
         SirStmt::SimdVecLoop {kind:VecLoopKind::ScaleBiasI64 {mul_k:1,add_b:0,dyn_len_slot:Some(3)},dst_slot:2,src_a:1,src_b:None,len:1,non_temporal:false},ret()]));
 }
 #[test]
+fn numeric_intrinsics_cannot_erase_owner_loans() {
+    // Each result is storable as scalar bits even though it is no longer
+    // certified as a pointer. Retirement must invalidate it in that storage.
+    for transformed in [
+        c(StdFn::WrappingAdd,vec![raw(0),i(0)]),
+        c(StdFn::FloatToBits,vec![c(StdFn::BitsToFloat,vec![raw(0)])]),
+    ] {
+        bad(&p(vec![Type::OwnedBuf,Type::OwnedBuf],vec![b(0,alloc()),b(1,alloc()),write(1,transformed),free(0),e(read(1)),free(1),ret()]));
+    }
+}
+
+#[test]
 fn cfg_join_preserves_a_store_on_one_predecessor(){
     let blocks=vec![SirCfgBlock{id:0,stmts:vec![],term:SirCfgTerm::Branch{cond:SirExpr::Bool(true),then_bb:1,else_bb:2}},SirCfgBlock{id:1,stmts:vec![write(1,raw(0))],term:SirCfgTerm::Jump(3)},SirCfgBlock{id:2,stmts:vec![],term:SirCfgTerm::Jump(3)},SirCfgBlock{id:3,stmts:vec![free(0),deref(read(1)),free(1)],term:SirCfgTerm::Return(Some(i(0)))}];
     bad(&p(vec![Type::OwnedBuf,Type::OwnedBuf],vec![b(0,alloc()),b(1,alloc()),SirStmt::CfgGraph{entry:0,blocks}]));

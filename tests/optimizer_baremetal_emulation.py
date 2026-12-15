@@ -117,7 +117,7 @@ def run_baremetal(data, probe_uart=False, probe_irq=False):
     return result
 
 
-def run_windows_emulated(data):
+def run_windows_emulated(data, wait_hook=None):
     # Minimal PE32+ mapping and only the kernel32 calls used by these cases.
     # This is NOT Windows and cannot validate the OS loader/ABI in general.
     if data[:2] != b"MZ":
@@ -188,6 +188,12 @@ def run_windows_emulated(data):
             uc.emu_stop()
         elif symbol == "GetStdHandle":
             uc.reg_write(UC_X86_REG_RAX, 1)
+        elif symbol == "WaitForMultipleObjects" and wait_hook is not None:
+            count, wait_all, timeout = rcx, uc.reg_read(UC_X86_REG_R8), uc.reg_read(UC_X86_REG_R9)
+            if count != 1 or wait_all != 0 or timeout not in (0, 1):
+                raise AssertionError(f"unexpected wait arguments: {count}, {wait_all}, {timeout}")
+            handle = struct.unpack("<Q", uc.mem_read(rdx, 8))[0]
+            uc.reg_write(UC_X86_REG_RAX, wait_hook(handle, timeout))
         elif symbol == "WriteFile":
             length, written = uc.reg_read(UC_X86_REG_R8), uc.reg_read(UC_X86_REG_R9)
             if rcx != 1 or length > 65536: raise AssertionError("unexpected WriteFile")

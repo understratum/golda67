@@ -1,0 +1,47 @@
+struct Client { allocator: std.mem.Allocator }
+struct AllocatorBox[T] { value: T }
+
+fn client_alloc(client: Client, words: int, status: &mut [int]) -> OwnedBuf {
+    return std.mem.allocate(client.allocator, words, status)
+}
+fn client_resize(client: Client, owner: OwnedBuf, words: int, status: &mut [int]) -> OwnedBuf {
+    return std.mem.resize(client.allocator, owner, words, status)
+}
+fn main() -> int {
+    let system: std.mem.Allocator = std.mem.system_allocator()
+    let fail: std.mem.Allocator = std.mem.failing_allocator()
+    let limited: std.mem.Allocator = std.mem.limited_allocator(4)
+    assert(std.mem.allocator_valid(system))
+    assert(std.mem.allocator_valid(fail))
+    assert(std.mem.allocator_valid(limited))
+    assert(std.mem.allocator_kind(system) == 1)
+    assert(std.mem.allocator_limit(limited) == 4)
+    let bad: Allocator = new Allocator {kind: 99, max_words: 0}
+    assert(not std.mem.allocator_valid(bad))
+    let box = new AllocatorBox[Allocator] {value: system}
+    let client = new Client {allocator: box.value}
+    let mut status: [int;1] = [77]
+    let b = client_alloc(client, black_box(4), &mut status)
+    assert(status[0] == 0 and buf_len(b) == 4)
+    buf_write(b, 0, 73)
+    let grown = client_resize(client, b, black_box(8), &mut status)
+    assert(status[0] == 0 and buf_len(grown) == 8 and buf_read(grown, 0, 0) == 73)
+    let unchanged = std.mem.resize(limited, grown, black_box(9), &mut status)
+    assert(status[0] == -12 and buf_len(unchanged) == 8 and buf_read(unchanged, 0, 0) == 73)
+    let again = std.mem.resize(bad, unchanged, black_box(5), &mut status)
+    assert(status[0] == -22 and buf_len(again) == 8 and buf_read(again, 0, 0) == 73)
+    free_buf(again)
+    let too_big = std.mem.allocate(limited, black_box(5), &mut status)
+    assert(status[0] == -12 and buf_len(too_big) == 0)
+    free_buf(too_big)
+    let unsupported = std.mem.allocate(std.mem.buddy_pool_allocator(), black_box(1), &mut status)
+    assert(status[0] == -22 and buf_len(unsupported) == 0)
+    free_buf(unsupported)
+    let denied = std.mem.allocate(fail, black_box(1), &mut status)
+    assert(status[0] == -12 and buf_len(denied) == 0)
+    free_buf(denied)
+    let invalid = std.mem.allocate(bad, black_box(1), &mut status)
+    assert(status[0] == -22 and buf_len(invalid) == 0)
+    free_buf(invalid)
+    return 0
+}

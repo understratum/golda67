@@ -11,14 +11,14 @@ pub(crate) enum Event<'a> {
     Vector {dst:usize,a:usize,b:Option<usize>,read_dst:bool,len:Option<usize>,count:usize,reduction:bool}, Select(&'a SirExpr,&'a SirExpr,&'a SirExpr), Return(&'a SirExpr), Tail(&'a [SirExpr]), Reenter, Exit,
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
-struct Value { shared:u128,loans:u128, invalid:bool, places:u128, reads:u128, moves:u128, length_clean:bool, length_places:u128, length_loans:u128, length_shared:u128, descriptor:Option<Descriptor>, number:Option<i64>, length_token:Option<usize>, unproved_address:bool }
+struct Value { shared:u128,loans:u128, invalid:bool, places:u128, reads:u128, moves:u128, length_clean:bool, length_places:u128, length_loans:u128, length_shared:u128, descriptor:Option<Descriptor>, number:Option<i64>, length_token:Option<usize>, unproved_address:bool, ticket_origin:u8 }
 impl Default for Value {
-    fn default()->Self {Self {shared:0,loans:0,invalid:false,places:0,reads:0,moves:0,length_clean:true,length_places:0,length_loans:0,length_shared:0,descriptor:None,number:None,length_token:None,unproved_address:false}}
+    fn default()->Self {Self {shared:0,loans:0,invalid:false,places:0,reads:0,moves:0,length_clean:true,length_places:0,length_loans:0,length_shared:0,descriptor:None,number:None,length_token:None,unproved_address:false,ticket_origin:0}}
 }
 impl Value {
     // All address/content facts are may facts. Clean metadata is the opposite:
     // it must hold on every predecessor before length extraction drops a loan.
-    fn join(self,b:Self)->Self {Self {shared:self.shared|b.shared,loans:self.loans|b.loans,invalid:self.invalid|b.invalid,places:self.places|b.places,reads:self.reads|b.reads,moves:self.moves|b.moves,length_clean:self.length_clean&&b.length_clean,length_places:self.length_places|b.length_places,length_loans:self.length_loans|b.length_loans,length_shared:self.length_shared|b.length_shared,descriptor:match (self.descriptor,b.descriptor) {(Some(a),Some(b))=>a.merge(b),_=>None},number:if self.number==b.number {self.number}else{None},length_token:if self.length_token==b.length_token {self.length_token}else{None},unproved_address:self.unproved_address||b.unproved_address}}
+    fn join(self,b:Self)->Self {Self {shared:self.shared|b.shared,loans:self.loans|b.loans,invalid:self.invalid|b.invalid,places:self.places|b.places,reads:self.reads|b.reads,moves:self.moves|b.moves,length_clean:self.length_clean&&b.length_clean,length_places:self.length_places|b.length_places,length_loans:self.length_loans|b.length_loans,length_shared:self.length_shared|b.length_shared,descriptor:match (self.descriptor,b.descriptor) {(Some(a),Some(b))=>a.merge(b),_=>None},number:if self.number==b.number {self.number}else{None},length_token:if self.length_token==b.length_token {self.length_token}else{None},unproved_address:self.unproved_address||b.unproved_address,ticket_origin:if self.ticket_origin==b.ticket_origin{self.ticket_origin}else{0}}}
     fn stored(self)->Self {Self {reads:0,moves:0,..self}}
     fn argument(self)->crate::sir_memory_contracts::Argument{crate::sir_memory_contracts::Argument {descriptor:self.descriptor,number:self.number,length_token:self.length_token,unproved:self.unproved_address,aggregate:None,loans:self.loans,shared:self.shared,objects:self.places,invalid:self.invalid,length_dirty:!self.length_clean,length_objects:self.length_places,length_loans:self.length_loans,length_shared:self.length_shared,storage:None}}
     fn from_argument(a:crate::sir_memory_contracts::Argument)->Self{Self {descriptor:a.descriptor,number:a.number,length_token:a.length_token,unproved_address:a.unproved,loans:a.loans,shared:a.shared,places:a.descriptor.map_or(a.objects,|d|d.object),invalid:a.invalid,length_clean:!a.length_dirty,length_places:a.length_objects,length_loans:a.length_loans,length_shared:a.length_shared,..Self::default()}}
@@ -490,8 +490,31 @@ impl Model<'_,'_> {
             }
             Event::Eval(e)=>{
                 let mut memory_result=None;let mut loan_memory=None;
+                // A best-effort diagnostic for simple, exact local regions.
+                // Numeric tickets remain forgeable: unknown provenance is NOT
+                // a certificate and is deliberately not claimed as safe.
+                let mut ticket_result_origin=0;
                 if let SirExpr::Call {func_name,args}=e {
                     let callee=self.funcs[func_name.as_str()];
+                    let is_region_alloc=matches!(func_name.as_str(),"__std_mem_pool_runtime_region_alloc"|"__std_mem_pool_runtime_region_resize");
+                    let is_region_ticket=matches!(func_name.as_str(),"__std_mem_pool_runtime_region_free"|"__std_mem_pool_runtime_region_size"|"__std_mem_pool_runtime_region_read_or"|"__std_mem_pool_runtime_region_write"|"__std_mem_pool_runtime_region_resize");
+                    if is_region_alloc || is_region_ticket {
+                        if let Some(index)=callee.params.iter().position(|(_,ty,_)|matches!(ty,Type::Slice {..})) {
+                            // A compact singleton object ID keeps the verifier
+                            // state budget unchanged. Different subregions of
+                            // the same object remain intentionally unknown.
+                            let region=state.values[self.id(&args[index])].descriptor.map_or(0,|d|{
+                                if d.object!=1 && d.object.count_ones()==1 {(d.object.trailing_zeros()+1) as u8}else{0}
+                            });
+                            if check && is_region_ticket && index+1<args.len() {
+                                let ticket=state.values[self.id(&args[index+1])].ticket_origin;
+                                if ticket!=0 && region!=0 && ticket!=region {
+                                    return Err(error(self.f,"region ticket belongs to a different local backing object"));
+                                }
+                            }
+                            if is_region_alloc {ticket_result_origin=region;}
+                        }
+                    }
                     if check&&callee.params.iter().any(|(_,t,_)|matches!(t,Type::Sret(_)))&&!self.precise_calls.contains(&std::ptr::from_ref(e)){return Err(error(self.f,"output call requires an explicitly sequenced statement, not sibling evaluation-order speculation"));}
                     if check{for(index,(_,ty,_))in callee.params.iter().enumerate(){if matches!(ty,Type::AbiWord {lane:0,..}){self.check_pair(state.values[self.id(&args[index])],state.values[self.id(&args[index+1])],&args[index],&args[index+1],state)?;}}}
                     // Callee output postconditions are proved for distinct
@@ -503,6 +526,27 @@ impl Model<'_,'_> {
                         let places=Self::memory_places(state.values[self.id(arg)]);
                         if check&&places&output_places!=0{return Err(error(self.f,"overlapping output capabilities do not satisfy independent SRET postconditions"));}output_places|=places;
                     }}
+                    // Pool writes require separate metadata and data. Ordinary
+                    // Golda calls can intentionally alias slices, so this is an
+                    // API-specific diagnostic, not a general borrow rule. It
+                    // rejects overlap and uncertain ranges when both slices
+                    // refer to the same known local object. Unknown/external
+                    // objects remain unverified.
+                    if check && crate::sir_descriptors::is_pool_write(func_name) {
+                        for i in 0..callee.params.len() {
+                            let Type::Slice {mutable: left_mut,..}=&callee.params[i].1 else {continue};
+                            let Some(left)=state.values[self.id(&args[i])].descriptor else {continue};
+                            for j in i+1..callee.params.len() {
+                                *work=work.checked_sub(1).ok_or_else(||error(self.f,"borrow solver work limit"))?;
+                                let Type::Slice {mutable: right_mut,..}=&callee.params[j].1 else {continue};
+                                if !left_mut && !right_mut {continue}
+                                let Some(right)=state.values[self.id(&args[j])].descriptor else {continue};
+                                if crate::sir_descriptors::local_ranges_may_overlap(left,right) {
+                                    return Err(error(self.f,"pool metadata and data slices overlap or are not proven disjoint"));
+                                }
+                            }
+                        }
+                    }
                     let mut actual=Vec::new();let mut aggregate_fields=Vec::new();
                     let mut needs=self.effects.may_allocate(func_name);
                     for (arg,(_,ty,_)) in args.iter().zip(&callee.params) {
@@ -539,6 +583,7 @@ impl Model<'_,'_> {
                 }
                 if check&&value.invalid{return Err(error(self.f,"use of an alias after its owner was moved, freed or rebound"));}
                 let trace=(value.reads,value.moves);
+                value.ticket_origin=0;
                 match e {
                     SirExpr::Int(n)=>value.number=Some(*n),
                     SirExpr::Bool(b)=>value.number=Some(i64::from(*b)),
@@ -921,6 +966,20 @@ impl Model<'_,'_> {
                         let writes=if memory_result.is_some(){loan_memory.as_ref().map_or(write_places,|m|m.dirty.iter().enumerate().filter(|(_,dirty)|**dirty).fold(0,|bits,(i,_)|bits|(1u128<<i)))}else{write_places};
                         if check&&self.effects.may_write(func_name)&&writes&frozen!=0{return Err(error(self.f,"callee may write an object frozen by a shared reference"));}
                         value=self.expect_descriptor(value,ret,check)?;
+                        // Preserve only the precise source of a direct result;
+                        // arbitrary arithmetic, storage and unknown calls may
+                        // erase this diagnostic information.
+                        value.ticket_origin=if ticket_result_origin!=0 {ticket_result_origin}
+                            else if let Some(contract)=self.effects.contract(func_name) {
+                                // Only an exact body-derived identity result is
+                                // an identity transfer. Arithmetic/join/load or
+                                // unknown calls do not prove ticket provenance.
+                                if !contract.writes {
+                                    if let Some(crate::sir_param_contracts::Op::Input(index))=contract.ops.get(contract.result) {
+                                        args.get(*index).map_or(0,|a|state.values[self.id(a)].ticket_origin)
+                                    }else{0}
+                                }else{0}
+                            }else{0};
                     }
                     SirExpr::StdCall {func,args}=>{
                         // Descriptor/move/IO operations below do not copy words
@@ -945,7 +1004,17 @@ impl Model<'_,'_> {
                         // result (e.g. `poll(&f)`) would keep `f` frozen by a live
                         // shared reference after the call has consumed the borrow.
                         match func.signature().result {
-                            crate::intrinsic_contracts::ResultKind::Int|crate::intrinsic_contracts::ResultKind::Bool|crate::intrinsic_contracts::ResultKind::Float|crate::intrinsic_contracts::ResultKind::Void=>{value.shared=0;value.places=0;value.loans=0;value.invalid=false;},
+                            crate::intrinsic_contracts::ResultKind::Int|crate::intrinsic_contracts::ResultKind::Bool|crate::intrinsic_contracts::ResultKind::Float|crate::intrinsic_contracts::ResultKind::Void=>{
+                                value.shared=0;value.places=0;
+                                // Numeric operations can preserve or transform
+                                // erased address bits (notably bitcasts and
+                                // wrapping_add(x, 0)). Keep numeric input loans,
+                                // but never interpret them as pointer evidence.
+                                let numeric_loans=func.signature().arguments.iter().zip(args).filter(|(kind,_)|matches!(kind,crate::intrinsic_contracts::ArgKind::Int|crate::intrinsic_contracts::ArgKind::Float|crate::intrinsic_contracts::ArgKind::Word)).fold(0,|loans,(_,arg)|loans|state.values[self.id(arg)].loans);
+                                value.loans=numeric_loans;
+                                value.unproved_address|=numeric_loans!=0;
+                                value.invalid=false;
+                            },
                             _=>{}
                         }
                     }

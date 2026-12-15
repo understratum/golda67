@@ -2588,6 +2588,40 @@ pure fn __std_fmt_max_int_digits(radix: int, digits: int) -> int {
 "#,
     },
 
+    // A stateless allocator policy. Owner values remain linear and are never
+    // stored in this trivially copyable descriptor. See docs/STD_ALLOCATOR.md.
+    StdModuleSpec {
+        name: "mem",
+        category: "Systems & OS",
+        summary: "Passable allocator policy for fallible owned buffers",
+        exported_types: &["Allocator"],
+        exported_fns: &["system_allocator", "failing_allocator", "limited_allocator",
+                        "allocator_kind", "allocator_limit", "allocator_valid", "allocate", "resize",
+                        "fixed_pool_allocator", "buddy_pool_allocator", "arena_allocator", "freelist_allocator", "pool_init", "pool_alloc", "pool_free", "pool_read_or", "pool_write", "arena_init", "arena_alloc", "arena_pop", "arena_reset", "arena_read_or", "arena_write", "region_init", "region_alloc", "region_free", "region_size", "region_capacity", "region_free_words", "region_reset", "region_resize", "region_read_or", "region_write"],
+        exported_consts: &[],
+        golda_source: r#"
+// kind 1: OS-backed, 2: deterministic failure, 3: OS-backed per-request limit.
+// This value has no mutable state and may be copied, passed, or stored.
+struct Allocator { kind: int, max_words: int }
+pure fn __std_mem_system_allocator() -> Allocator { return new Allocator {kind: 1, max_words: 0} }
+pure fn __std_mem_failing_allocator() -> Allocator { return new Allocator {kind: 2, max_words: 0} }
+pure fn __std_mem_limited_allocator(max_words: int) -> Allocator { return new Allocator {kind: 3, max_words: max_words} }
+pure fn __std_mem_fixed_pool_allocator(block_words: int) -> Allocator { return new Allocator {kind: 4, max_words: block_words} }
+pure fn __std_mem_buddy_pool_allocator() -> Allocator { return new Allocator {kind: 5, max_words: 0} }
+pure fn __std_mem_arena_allocator() -> Allocator { return new Allocator {kind: 6, max_words: 0} }
+pure fn __std_mem_freelist_allocator() -> Allocator { return new Allocator {kind: 7, max_words: 0} }
+pure fn __std_mem_allocator_kind(a: Allocator) -> int { return a.kind }
+pure fn __std_mem_allocator_limit(a: Allocator) -> int { return a.max_words }
+pure fn __std_mem_allocator_valid(a: Allocator) -> bool {
+    if a.kind == 1 or a.kind == 2 { return a.max_words == 0 }
+    if a.kind == 3 { return a.max_words >= 0 }
+    if a.kind == 4 { return a.max_words > 0 }
+    return (a.kind == 5 or a.kind == 6 or a.kind == 7) and a.max_words == 0
+}
+
+"#,
+    },
+
     // ==================== 19. MEM & HEAP (Zig `std.mem`, `std.heap`) ====================
     StdModuleSpec {
         name: "heap",
@@ -2596,6 +2630,22 @@ pure fn __std_fmt_max_int_digits(radix: int, digits: int) -> int {
         exported_types: &[],
         exported_fns: &[
             "page_size", "pages_needed", "bump_next", "slab_size_class", "buddy_order",
+            "is_power_of_two", "checked_add", "checked_mul", "checked_align_up", "align_down",
+            "is_aligned", "alignment_padding", "checked_array_bytes", "checked_layout_extend",
+            "checked_stride", "checked_array_end", "range_valid", "range_end", "range_contains",
+            "ranges_overlap", "range_intersection_len", "range_remaining", "range_fits",
+            "checked_page_count", "checked_page_bytes", "checked_page_round_up", "page_offset",
+            "checked_bump_start", "checked_bump_end", "bump_remaining", "bump_can_alloc",
+            "checked_growth", "checked_double_capacity", "checked_word_bytes", "checked_bytes_to_words",
+            "words_for_bytes", "checked_word_offset", "slot_offset", "slot_index", "slot_count", "try_alloc",
+            "word_arena_init", "word_arena_capacity", "word_arena_used", "word_arena_remaining",
+            "word_arena_reserve", "word_arena_reset",
+            "word_pool_init", "word_pool_capacity", "word_pool_used", "word_pool_reserve", "word_pool_release",
+            "ticket_pool_init", "ticket_pool_alloc", "ticket_pool_free", "ticket_pool_size", "ticket_pool_free_words", "ticket_pool_reset", "ticket_pool_read_or", "ticket_pool_write",
+            "buddy_pool_init", "buddy_pool_alloc", "buddy_pool_free", "buddy_pool_size", "buddy_pool_free_words", "buddy_pool_reset", "buddy_pool_read_or", "buddy_pool_write",
+            "ticket_arena_init", "ticket_arena_alloc", "ticket_arena_pop", "ticket_arena_reset", "ticket_arena_size", "ticket_arena_free_words", "ticket_arena_read_or", "ticket_arena_write",
+            "freelist_init", "freelist_alloc", "freelist_free", "freelist_size", "freelist_free_words", "freelist_reset", "freelist_read_or", "freelist_write",
+
         ],
         exported_consts: &["PAGE_SIZE"],
         golda_source: r#"
@@ -2624,6 +2674,842 @@ pure fn __std_heap_buddy_order(bytes: int, min_block: int) -> int {
     }
     return order
 }
+// Allocates word-oriented storage using the existing linear, fallible owner.
+// status[0] is zero on success, otherwise a negative error; it must be a
+// writable slice of at least one word. Always use the returned owner.
+fn __std_heap_try_alloc(words: int, status: &mut [int]) -> OwnedBuf {
+    let empty = empty_buf()
+    return try_resize_buf(empty, words, status)
+}
+
+// Checked helpers return -1 for invalid input or signed overflow; zero is a
+// valid size and offset. They do not allocate or establish pointer validity.
+pure fn __std_heap_is_power_of_two(n: int) -> bool { return n > 0 and (n & (n - 1)) == 0 }
+pure fn __std_heap_checked_add(a: int, b: int) -> int {
+    if a < 0 or b < 0 { return -1 }
+    if a > 9223372036854775807 - b { return -1 }
+    return a + b
+}
+pure fn __std_heap_checked_mul(a: int, b: int) -> int {
+    if a < 0 or b < 0 { return -1 }
+    if a == 0 or b == 0 { return 0 }
+    if a > div_or(9223372036854775807, b, 0) { return -1 }
+    return a * b
+}
+pure fn __std_heap_checked_align_up(n: int, alignment: int) -> int {
+    if n < 0 or not __std_heap_is_power_of_two(alignment) { return -1 }
+    let mask = alignment - 1
+    let sum = __std_heap_checked_add(n, mask)
+    if sum < 0 { return -1 }
+    return sum & (~mask)
+}
+pure fn __std_heap_align_down(n: int, alignment: int) -> int {
+    if n < 0 or not __std_heap_is_power_of_two(alignment) { return -1 }
+    return n & (~(alignment - 1))
+}
+pure fn __std_heap_is_aligned(n: int, alignment: int) -> bool {
+    if n < 0 or not __std_heap_is_power_of_two(alignment) { return false }
+    return (n & (alignment - 1)) == 0
+}
+pure fn __std_heap_alignment_padding(n: int, alignment: int) -> int {
+    let aligned = __std_heap_checked_align_up(n, alignment)
+    if aligned < 0 { return -1 }
+    return aligned - n
+}
+pure fn __std_heap_checked_array_bytes(count: int, size: int) -> int { return __std_heap_checked_mul(count, size) }
+pure fn __std_heap_checked_stride(size: int, alignment: int) -> int { return __std_heap_checked_align_up(size, alignment) }
+pure fn __std_heap_checked_layout_extend(offset: int, size: int, alignment: int) -> int {
+    let start = __std_heap_checked_align_up(offset, alignment)
+    if start < 0 { return -1 }
+    return __std_heap_checked_add(start, size)
+}
+pure fn __std_heap_checked_array_end(offset: int, count: int, size: int) -> int {
+    let bytes = __std_heap_checked_mul(count, size)
+    if bytes < 0 { return -1 }
+    return __std_heap_checked_add(offset, bytes)
+}
+pure fn __std_heap_range_valid(start: int, len: int) -> bool { return __std_heap_checked_add(start, len) >= 0 }
+pure fn __std_heap_range_end(start: int, len: int) -> int { return __std_heap_checked_add(start, len) }
+pure fn __std_heap_range_contains(start: int, len: int, pos: int) -> bool {
+    let end = __std_heap_range_end(start, len)
+    return end >= 0 and pos >= start and pos < end
+}
+pure fn __std_heap_ranges_overlap(a: int, an: int, b: int, bn: int) -> bool {
+    let ae = __std_heap_range_end(a, an)
+    let be = __std_heap_range_end(b, bn)
+    return ae >= 0 and be >= 0 and an > 0 and bn > 0 and a < be and b < ae
+}
+pure fn __std_heap_range_intersection_len(a: int, an: int, b: int, bn: int) -> int {
+    let ae = __std_heap_range_end(a, an)
+    let be = __std_heap_range_end(b, bn)
+    if ae < 0 or be < 0 { return -1 }
+    return max(0, min(ae, be) - max(a, b))
+}
+pure fn __std_heap_range_remaining(capacity: int, offset: int) -> int {
+    if capacity < 0 or offset < 0 or offset > capacity { return -1 }
+    return capacity - offset
+}
+pure fn __std_heap_range_fits(capacity: int, offset: int, len: int) -> bool {
+    let rest = __std_heap_range_remaining(capacity, offset)
+    return rest >= 0 and len >= 0 and len <= rest
+}
+pure fn __std_heap_checked_page_count(bytes: int) -> int {
+    if bytes < 0 { return -1 }
+    let q = div_or(bytes, 4096, 0)
+    if (bytes & 4095) == 0 { return q }
+    return q + 1
+}
+pure fn __std_heap_checked_page_bytes(pages: int) -> int { return __std_heap_checked_mul(pages, 4096) }
+pure fn __std_heap_checked_page_round_up(bytes: int) -> int { return __std_heap_checked_align_up(bytes, 4096) }
+pure fn __std_heap_page_offset(offset: int) -> int {
+    if offset < 0 { return -1 }
+    return offset & 4095
+}
+pure fn __std_heap_checked_bump_start(offset: int, alignment: int) -> int { return __std_heap_checked_align_up(offset, alignment) }
+pure fn __std_heap_checked_bump_end(offset: int, size: int, alignment: int) -> int { return __std_heap_checked_layout_extend(offset, size, alignment) }
+pure fn __std_heap_bump_remaining(capacity: int, offset: int) -> int { return __std_heap_range_remaining(capacity, offset) }
+pure fn __std_heap_bump_can_alloc(capacity: int, offset: int, size: int, alignment: int) -> bool {
+    let end = __std_heap_checked_bump_end(offset, size, alignment)
+    return end >= 0 and capacity >= 0 and end <= capacity
+}
+pure fn __std_heap_checked_growth(current: int, required: int) -> int {
+    if current < 0 or required < 0 { return -1 }
+    if required <= current { return current }
+    let doubled = __std_heap_checked_mul(current, 2)
+    if doubled < 0 { return required }
+    return max(required, max(8, doubled))
+}
+pure fn __std_heap_checked_double_capacity(current: int) -> int { return __std_heap_checked_mul(current, 2) }
+pure fn __std_heap_checked_word_bytes(words: int) -> int { return __std_heap_checked_mul(words, 8) }
+pure fn __std_heap_checked_bytes_to_words(bytes: int) -> int {
+    if bytes < 0 or (bytes & 7) != 0 { return -1 }
+    return div_or(bytes, 8, 0)
+}
+pure fn __std_heap_words_for_bytes(bytes: int) -> int {
+    if bytes < 0 { return -1 }
+    let q = div_or(bytes, 8, 0)
+    if (bytes & 7) == 0 { return q }
+    return q + 1
+}
+pure fn __std_heap_checked_word_offset(words: int) -> int { return __std_heap_checked_word_bytes(words) }
+pure fn __std_heap_slot_offset(index: int, stride: int) -> int { return __std_heap_checked_mul(index, stride) }
+pure fn __std_heap_slot_index(offset: int, stride: int) -> int {
+    if offset < 0 or stride <= 0 { return -1 }
+    if mod_or(offset, stride, 0) != 0 { return -1 }
+    return div_or(offset, stride, 0)
+}
+pure fn __std_heap_slot_count(bytes: int, stride: int) -> int {
+    if bytes < 0 or stride <= 0 { return -1 }
+    return div_or(bytes, stride, 0)
+}
+
+
+// Fixed-capacity word-offset bump arena. The caller owns the backing buffer
+// and the state [cursor, capacity]; no pointer is forged or stored. The result
+// is an offset, not a reference or an OwnedBuf. The caller must validate that
+// backing storage matches the capacity and must not use old offsets after reset.
+fn __std_heap_word_arena_init(state: &mut [int], capacity: int) -> int {
+    if len(state) < 2 or capacity < 0 { return -22 }
+    state[0] = 0
+    state[1] = capacity
+    return 0
+}
+fn __std_heap_word_arena_capacity(state: &[int]) -> int {
+    if len(state) < 2 { return -1 }
+    if state[1] < 0 or state[0] < 0 or state[0] > state[1] { return -1 }
+    return state[1]
+}
+fn __std_heap_word_arena_used(state: &[int]) -> int {
+    if __std_heap_word_arena_capacity(state) < 0 { return -1 }
+    return state[0]
+}
+fn __std_heap_word_arena_remaining(state: &[int]) -> int {
+    let cap = __std_heap_word_arena_capacity(state)
+    if cap < 0 { return -1 }
+    return cap - state[0]
+}
+fn __std_heap_word_arena_reserve(state: &mut [int], words: int, alignment: int) -> int {
+    if len(state) < 2 or words <= 0 or not __std_heap_is_power_of_two(alignment) { return -22 }
+    let pos = state[0]
+    let cap = state[1]
+    if pos < 0 or cap < 0 or pos > cap { return -22 }
+    let start = __std_heap_checked_align_up(pos, alignment)
+    if start < 0 { return -75 }
+    let end = __std_heap_checked_add(start, words)
+    if end < 0 { return -75 }
+    if end > cap { return -12 }
+    state[0] = end
+    return start
+}
+fn __std_heap_word_arena_reset(state: &mut [int]) -> int {
+    if len(state) < 2 { return -22 }
+    if state[1] < 0 or state[0] < 0 or state[0] > state[1] { return -22 }
+    state[0] = 0
+    return 0
+}
+
+// Offset-only fixed-block pool. Caller supplies initialized metadata storage
+// [block_words, block_count, allocation_flag...]. It does not own backing
+// storage and cannot enforce stale-offset lifetimes; see STD_ALLOCATOR.md.
+fn __std_heap_word_pool_init(state: &mut [int], block_words: int, count: int) -> int {
+    if len(state) < 2 or block_words <= 0 or count <= 0 { return -22 }
+    if count > len(state) - 2 { return -22 }
+    if __std_heap_checked_mul(block_words, count) < 0 { return -75 }
+    state[0] = block_words
+    state[1] = count
+    let mut i = 0
+    while i < count {
+        state[i + 2] = 0
+        i = i + 1
+    }
+    return 0
+}
+fn __std_heap_word_pool_capacity(state: &[int]) -> int {
+    if len(state) < 2 { return -1 }
+    let block = state[0]
+    let count = state[1]
+    if block <= 0 or count <= 0 or count > len(state) - 2 { return -1 }
+    return __std_heap_checked_mul(block, count)
+}
+fn __std_heap_word_pool_used(state: &[int]) -> int {
+    if __std_heap_word_pool_capacity(state) < 0 { return -1 }
+    let mut i = 0
+    let mut used = 0
+    while i < state[1] {
+        if state[i + 2] != 0 and state[i + 2] != 1 { return -1 }
+        used = used + state[i + 2]
+        i = i + 1
+    }
+    return used
+}
+fn __std_heap_word_pool_reserve(state: &mut [int]) -> int {
+    if len(state) < 2 { return -22 }
+    let block = state[0]
+    let count = state[1]
+    if block <= 0 or count <= 0 or count > len(state) - 2 { return -22 }
+    if __std_heap_checked_mul(block, count) < 0 { return -75 }
+    // Validate the entire bitmap before changing it, not just a free prefix.
+    let mut i = 0
+    let mut free = -1
+    while i < count {
+        let flag = state[i + 2]
+        if flag != 0 and flag != 1 { return -22 }
+        if flag == 0 and free < 0 { free = i }
+        i = i + 1
+    }
+    if free < 0 { return -12 }
+    state[free + 2] = 1
+    return free * block
+}
+fn __std_heap_word_pool_release(state: &mut [int], offset: int) -> int {
+    if len(state) < 2 { return -22 }
+    let block = state[0]
+    let count = state[1]
+    if block <= 0 or count <= 0 or count > len(state) - 2 or offset < 0 { return -22 }
+    let capacity = __std_heap_checked_mul(block, count)
+    if capacity < 0 { return -75 }
+    if offset >= capacity or mod_or(offset, block, 0) != 0 { return -22 }
+    let index = div_or(offset, block, 0)
+    // Reject corrupted metadata without publishing any partial change.
+    let mut i = 0
+    while i < count {
+        if state[i + 2] != 0 and state[i + 2] != 1 { return -22 }
+        i = i + 1
+    }
+    if state[index + 2] == 0 { return -2 }
+    state[index + 2] = 0
+    return 0
+}
+
+// Fixed-block pool with checked generation tickets. Metadata is caller-owned:
+// [block_words, slots, live0, gen0, live1, gen1, ...]. All lengths and
+// arithmetic are checked before writes. Tickets are NOT unforgeable and are
+// not bound to a pool identity; never mix pools or mutate metadata directly.
+fn __std_heap_ticket_pool_valid(state: &[int]) -> bool {
+    if len(state) < 2 { return false }
+    let block = state[0]
+    let count = state[1]
+    if block <= 0 or count <= 0 or count > div_or(len(state) - 2, 2, 0) { return false }
+    if __std_heap_checked_mul(block, count) < 0 { return false }
+    let mut i = 0
+    while i < count {
+        let active = state[2 + i * 2]
+        let gen = state[3 + i * 2]
+        if (active != 0 and active != 1) or gen < 0 or (active == 1 and gen == 0) { return false }
+        i = i + 1
+    }
+    return true
+}
+fn __std_heap_ticket_pool_init(state: &mut [int], block: int, count: int) -> int {
+    if len(state) < 2 or block <= 0 or count <= 0 { return -22 }
+    if count > div_or(len(state) - 2, 2, 0) { return -22 }
+    if __std_heap_checked_mul(block, count) < 0 { return -75 }
+    // No implicit reset of generations: existing tickets must never be
+    // revived by calling init again on the same unchanged metadata.
+    let mut probe = 0
+    while probe < 2 + count * 2 {
+        if state[probe] != 0 { return -17 }
+        probe = probe + 1
+    }
+    state[0] = block
+    state[1] = count
+    let mut i = 0
+    while i < count {
+        state[2 + i * 2] = 0
+        state[3 + i * 2] = 0
+        i = i + 1
+    }
+    return 0
+}
+fn __std_heap_ticket_pool_alloc(state: &mut [int]) -> int {
+    if not __std_heap_ticket_pool_valid(state) { return -22 }
+    let count = state[1]
+    let mut i = 0
+    let mut overflow = false
+    while i < count {
+        if state[2 + i * 2] == 0 {
+            let generation = __std_heap_checked_add(state[3 + i * 2], 1)
+            if generation < 0 { overflow = true } else {
+                let scaled = __std_heap_checked_mul(generation, count)
+                let ticket = __std_heap_checked_add(scaled, i)
+                if ticket < 0 { overflow = true } else {
+                    state[2 + i * 2] = 1
+                    state[3 + i * 2] = generation
+                    return ticket
+                }
+            }
+        }
+        i = i + 1
+    }
+    if overflow { return -75 }
+    return -12
+}
+// Returns the offset of the requested word, or -1 if the ticket is stale,
+// forged, out of bounds, or metadata is invalid. Does not prove backing size.
+fn __std_heap_ticket_pool_offset(state: &[int], ticket: int, index: int) -> int {
+    if not __std_heap_ticket_pool_valid(state) or ticket < 0 or index < 0 { return -1 }
+    let block = state[0]
+    let count = state[1]
+    let gen = div_or(ticket, count, 0)
+    let slot = mod_or(ticket, count, 0)
+    if gen <= 0 or index >= block { return -1 }
+    if state[2 + slot * 2] != 1 or state[3 + slot * 2] != gen { return -1 }
+    return slot * block + index
+}
+fn __std_heap_ticket_pool_free(state: &mut [int], ticket: int) -> int {
+    if len(state) < 2 or ticket < 0 { return -22 }
+    let block = state[0]
+    let count = state[1]
+    if block <= 0 or count <= 0 or count > div_or(len(state) - 2, 2, 0) { return -22 }
+    if __std_heap_checked_mul(block, count) < 0 { return -75 }
+    let mut i = 0
+    while i < count {
+        let active = state[2 + i * 2]
+        let gen = state[3 + i * 2]
+        if (active != 0 and active != 1) or gen < 0 or (active == 1 and gen == 0) { return -22 }
+        i = i + 1
+    }
+    let gen = div_or(ticket, count, 0)
+    let slot = mod_or(ticket, count, 0)
+    if gen <= 0 or state[2 + slot * 2] != 1 or state[3 + slot * 2] != gen { return -2 }
+    state[2 + slot * 2] = 0
+    return 0
+}
+fn __std_heap_ticket_pool_free_words(s: &[int]) -> int {
+    if not __std_heap_ticket_pool_valid(s) { return -1 }
+    let mut free = 0
+    let mut i = 0
+    while i < s[1] { if s[2 + i * 2] == 0 { free = free + 1 }
+        i = i + 1 }
+    return __std_heap_checked_mul(free, s[0])
+}
+fn __std_heap_ticket_pool_reset(s: &mut [int]) -> int {
+    if not __std_heap_ticket_pool_valid(s) { return -22 }
+    let mut i = 0
+    while i < s[1] { s[2 + i * 2] = 0
+        i = i + 1 }
+    return 0
+}
+fn __std_heap_ticket_pool_size(s: &[int], ticket: int) -> int {
+    if __std_heap_ticket_pool_offset(s, ticket, 0) < 0 { return -1 }
+    return s[0]
+}
+fn __std_heap_ticket_pool_read_or(state: &[int], data: &[int], ticket: int, index: int, fallback: int) -> int {
+    let offset = __std_heap_ticket_pool_offset(state, ticket, index)
+    if offset < 0 or offset >= len(data) { return fallback }
+    return data[offset]
+}
+fn __std_heap_ticket_pool_write(state: &[int], data: &mut [int], ticket: int, index: int, value: int) -> int {
+    let offset = __std_heap_ticket_pool_offset(state, ticket, index)
+    if offset < 0 or offset >= len(data) { return -22 }
+    data[offset] = value
+    return 0
+}
+
+// Bump arena with generation-checked handles. The caller owns both metadata
+// and backing words; handles are not unforgeable or bound to either object.
+// Metadata: [capacity, cursor, slots, start, size, generation, live, ...].
+fn __std_heap_ticket_arena_valid(s: &[int]) -> bool {
+    if len(s) < 3 { return false }
+    let capacity = s[0]
+    let cursor = s[1]
+    let count = s[2]
+    if capacity <= 0 or cursor < 0 or cursor > capacity or count <= 0 or count > div_or(len(s) - 3, 4, 0) { return false }
+    let mut i = 0
+    let mut max_end = 0
+    while i < count {
+        let base = 3 + i * 4
+        let start = s[base]
+        let size = s[base + 1]
+        let generation = s[base + 2]
+        let live = s[base + 3]
+        if start < 0 or size < 0 or generation < 0 or (live != 0 and live != 1) { return false }
+        if live == 1 {
+            if generation == 0 or size == 0 or start > cursor or size > cursor - start { return false }
+            if start + size > max_end { max_end = start + size }
+            let mut j = 0
+            while j < i {
+                let other = 3 + j * 4
+                if s[other + 3] == 1 and start < s[other] + s[other + 1] and s[other] < start + size { return false }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    return max_end == cursor
+}
+fn __std_heap_ticket_arena_init(s: &mut [int], capacity: int, count: int) -> int {
+    if len(s) < 3 or capacity <= 0 or count <= 0 or count > div_or(len(s) - 3, 4, 0) { return -22 }
+    let mut i = 0
+    while i < 3 + count * 4 {
+        if s[i] != 0 { return -17 }
+        i = i + 1
+    }
+    s[0] = capacity
+    s[1] = 0
+    s[2] = count
+    return 0
+}
+fn __std_heap_ticket_arena_alloc(s: &mut [int], words: int, alignment: int) -> int {
+    if not __std_heap_ticket_arena_valid(s) or words <= 0 or not __std_heap_is_power_of_two(alignment) { return -22 }
+    let start = __std_heap_checked_align_up(s[1], alignment)
+    if start < 0 { return -75 }
+    let end = __std_heap_checked_add(start, words)
+    if end < 0 { return -75 }
+    if end > s[0] { return -12 }
+    let count = s[2]
+    let mut i = 0
+    let mut overflow = false
+    while i < count {
+        let base = 3 + i * 4
+        if s[base + 3] == 0 {
+            let gen = __std_heap_checked_add(s[base + 2], 1)
+            if gen < 0 { overflow = true } else {
+                let scaled = __std_heap_checked_mul(gen, count)
+                let ticket = __std_heap_checked_add(scaled, i)
+                if scaled < 0 or ticket < 0 { overflow = true } else {
+                    s[base] = start
+                    s[base + 1] = words
+                    s[base + 2] = gen
+                    s[base + 3] = 1
+                    s[1] = end
+                    return ticket
+                }
+            }
+        }
+        i = i + 1
+    }
+    if overflow { return -75 }
+    return -12
+}
+// LIFO release also restores alignment padding. Non-top tickets are rejected.
+fn __std_heap_ticket_arena_pop(s: &mut [int], ticket: int) -> int {
+    if not __std_heap_ticket_arena_valid(s) or ticket < 0 { return -22 }
+    let count = s[2]
+    let gen = div_or(ticket, count, 0)
+    let slot = mod_or(ticket, count, 0)
+    let base = 3 + slot * 4
+    if gen <= 0 or s[base + 3] != 1 or s[base + 2] != gen { return -2 }
+    if s[base] + s[base + 1] != s[1] { return -16 }
+    let mut cursor = 0
+    let mut i = 0
+    while i < count {
+        let other = 3 + i * 4
+        if i != slot and s[other + 3] == 1 {
+            let end = s[other] + s[other + 1]
+            if end > cursor { cursor = end }
+        }
+        i = i + 1
+    }
+    s[base + 3] = 0
+    s[1] = cursor
+    return 0
+}
+fn __std_heap_ticket_arena_reset(s: &mut [int]) -> int {
+    if not __std_heap_ticket_arena_valid(s) { return -22 }
+    let mut i = 0
+    while i < s[2] {
+        s[3 + i * 4 + 3] = 0
+        i = i + 1
+    }
+    s[1] = 0
+    return 0
+}
+fn __std_heap_ticket_arena_offset(s: &[int], ticket: int, index: int) -> int {
+    if not __std_heap_ticket_arena_valid(s) or ticket < 0 or index < 0 { return -1 }
+    let count = s[2]
+    let generation = div_or(ticket, count, 0)
+    let slot = mod_or(ticket, count, 0)
+    let base = 3 + slot * 4
+    if generation <= 0 or s[base + 3] != 1 or s[base + 2] != generation or index >= s[base + 1] { return -1 }
+    return s[base] + index
+}
+fn __std_heap_ticket_arena_free_words(s: &[int]) -> int {
+    if not __std_heap_ticket_arena_valid(s) { return -1 }
+    return s[0] - s[1]
+}
+fn __std_heap_ticket_arena_size(s: &[int], ticket: int) -> int {
+    if __std_heap_ticket_arena_offset(s, ticket, 0) < 0 { return -1 }
+    let slot = mod_or(ticket, s[2], 0)
+    return s[3 + slot * 4 + 1]
+}
+fn __std_heap_ticket_arena_read_or(s: &[int], data: &[int], ticket: int, index: int, fallback: int) -> int {
+    let offset = __std_heap_ticket_arena_offset(s, ticket, index)
+    if offset < 0 or offset >= len(data) { return fallback }
+    return data[offset]
+}
+fn __std_heap_ticket_arena_write(s: &[int], data: &mut [int], ticket: int, index: int, value: int) -> int {
+    let offset = __std_heap_ticket_arena_offset(s, ticket, index)
+    if offset < 0 or offset >= len(data) { return -22 }
+    data[offset] = value
+    return 0
+}
+
+// First-fit variable-size allocator. Free space is reconstructed as gaps in
+// live intervals, so adjacent gaps coalesce without separate free-list nodes.
+// Caller-owned metadata: [capacity, slots, (start, size, generation, live)...].
+// Tickets are forgeable integers and have no allocator/backing identity.
+fn __std_heap_freelist_valid(s: &[int]) -> bool {
+    if len(s) < 2 { return false }
+    let capacity = s[0]
+    let count = s[1]
+    if capacity <= 0 or count <= 0 or count > div_or(len(s) - 2, 4, 0) { return false }
+    let mut i = 0
+    while i < count {
+        let base = 2 + i * 4
+        let start = s[base]
+        let size = s[base + 1]
+        let generation = s[base + 2]
+        let live = s[base + 3]
+        if start < 0 or size < 0 or generation < 0 or (live != 0 and live != 1) { return false }
+        if live == 1 {
+            if generation == 0 or size == 0 or start > capacity or size > capacity - start { return false }
+            let mut j = 0
+            while j < i {
+                let other = 2 + j * 4
+                if s[other + 3] == 1 and start < s[other] + s[other + 1] and s[other] < start + size { return false }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    return true
+}
+fn __std_heap_freelist_init(s: &mut [int], capacity: int, count: int) -> int {
+    if len(s) < 2 or capacity <= 0 or count <= 0 or count > div_or(len(s) - 2, 4, 0) { return -22 }
+    let mut i = 0
+    while i < 2 + count * 4 {
+        if s[i] != 0 { return -17 }
+        i = i + 1
+    }
+    s[0] = capacity
+    s[1] = count
+    return 0
+}
+fn __std_heap_freelist_alloc(s: &mut [int], words: int) -> int {
+    if not __std_heap_freelist_valid(s) or words <= 0 { return -22 }
+    let capacity = s[0]
+    let count = s[1]
+    if words > capacity { return -12 }
+    let mut slot = -1
+    let mut next_gen = 0
+    let mut ticket = 0
+    let mut overflow = false
+    let mut i = 0
+    while i < count {
+        let base = 2 + i * 4
+        if s[base + 3] == 0 {
+            let gen = __std_heap_checked_add(s[base + 2], 1)
+            let scaled = __std_heap_checked_mul(gen, count)
+            let candidate = __std_heap_checked_add(scaled, i)
+            if gen < 0 or scaled < 0 or candidate < 0 { overflow = true } else {
+                slot = i
+                next_gen = gen
+                ticket = candidate
+                break
+            }
+        }
+        i = i + 1
+    }
+    if slot < 0 { if overflow { return -75 } else { return -12 } }
+    let mut start = 0
+    while start <= capacity - words {
+        let end = start + words
+        let mut next = start
+        let mut k = 0
+        while k < count {
+            let base = 2 + k * 4
+            if s[base + 3] == 1 and s[base] < end and start < s[base] + s[base + 1] {
+                let after = s[base] + s[base + 1]
+                if after > next { next = after }
+            }
+            k = k + 1
+        }
+        if next == start {
+            let base = 2 + slot * 4
+            s[base] = start
+            s[base + 1] = words
+            s[base + 2] = next_gen
+            s[base + 3] = 1
+            return ticket
+        }
+        start = next
+    }
+    return -12
+}
+fn __std_heap_freelist_offset(s: &[int], ticket: int, index: int) -> int {
+    if not __std_heap_freelist_valid(s) or ticket < 0 or index < 0 { return -1 }
+    let count = s[1]
+    let generation = div_or(ticket, count, 0)
+    let slot = mod_or(ticket, count, 0)
+    let base = 2 + slot * 4
+    if generation <= 0 or s[base + 3] != 1 or s[base + 2] != generation or index >= s[base + 1] { return -1 }
+    return s[base] + index
+}
+fn __std_heap_freelist_free(s: &mut [int], ticket: int) -> int {
+    if not __std_heap_freelist_valid(s) or ticket < 0 { return -22 }
+    let count = s[1]
+    let generation = div_or(ticket, count, 0)
+    let slot = mod_or(ticket, count, 0)
+    let base = 2 + slot * 4
+    if generation <= 0 or s[base + 3] != 1 or s[base + 2] != generation { return -2 }
+    s[base + 3] = 0
+    return 0
+}
+fn __std_heap_freelist_free_words(s: &[int]) -> int {
+    if not __std_heap_freelist_valid(s) { return -1 }
+    let mut used = 0
+    let mut i = 0
+    while i < s[1] {
+        let base = 2 + i * 4
+        if s[base + 3] == 1 { used = used + s[base + 1] }
+        i = i + 1
+    }
+    return s[0] - used
+}
+fn __std_heap_freelist_reset(s: &mut [int]) -> int {
+    if not __std_heap_freelist_valid(s) { return -22 }
+    let mut i = 0
+    while i < s[1] { s[2 + i * 4 + 3] = 0
+        i = i + 1 }
+    return 0
+}
+fn __std_heap_freelist_size(s: &[int], ticket: int) -> int {
+    if __std_heap_freelist_offset(s, ticket, 0) < 0 { return -1 }
+    let slot = mod_or(ticket, s[1], 0)
+    return s[2 + slot * 4 + 1]
+}
+fn __std_heap_freelist_read_or(s: &[int], data: &[int], ticket: int, index: int, fallback: int) -> int {
+    let offset = __std_heap_freelist_offset(s, ticket, index)
+    if offset < 0 or offset >= len(data) { return fallback }
+    return data[offset]
+}
+fn __std_heap_freelist_write(s: &[int], data: &mut [int], ticket: int, index: int, value: int) -> int {
+    let offset = __std_heap_freelist_offset(s, ticket, index)
+    if offset < 0 or offset >= len(data) { return -22 }
+    data[offset] = value
+    return 0
+}
+
+// Binary buddy pool over caller-owned initialized words. Metadata layout is
+// [capacity, flag0, gen0, flag1, gen1, ...], where flags are free(0),
+// split(1) or allocated(2). Tickets are integers, not capabilities: they
+// have no pool identity and must not be mixed between instances. No pointers
+// or references escape these functions. See docs/BUDDY_POOL.md.
+fn __std_heap_buddy_pool_nodes(n: int) -> int {
+    if not __std_heap_is_power_of_two(n) { return -1 }
+    let twice = __std_heap_checked_mul(n, 2)
+    if twice < 0 { return -1 }
+    return twice - 1
+}
+fn __std_heap_buddy_pool_valid(s: &[int]) -> bool {
+    if len(s) < 1 { return false }
+    let nodes = __std_heap_buddy_pool_nodes(s[0])
+    if nodes < 0 { return false }
+    let twice = __std_heap_checked_mul(nodes, 2)
+    let needed = __std_heap_checked_add(twice, 1)
+    if needed < 0 or needed > len(s) { return false }
+    let mut i = 0
+    while i < nodes {
+        let flag = s[1 + i * 2]
+        let gen = s[2 + i * 2]
+        if flag < 0 or flag > 2 or gen < 0 or (flag == 2 and gen == 0) { return false }
+        if i >= s[0] - 1 and flag == 1 { return false }
+        if i > 0 and flag != 0 {
+            let parent = div_or(i - 1, 2, 0)
+            if s[1 + parent * 2] != 1 { return false }
+        }
+        i = i + 1
+    }
+    return true
+}
+fn __std_heap_buddy_pool_init(s: &mut [int], capacity_words: int) -> int {
+    if len(s) < 1 { return -22 }
+    let nodes = __std_heap_buddy_pool_nodes(capacity_words)
+    if nodes < 0 { return -22 }
+    let twice = __std_heap_checked_mul(nodes, 2)
+    let needed = __std_heap_checked_add(twice, 1)
+    if needed < 0 { return -75 }
+    if needed > len(s) { return -22 }
+    let mut i = 0
+    while i < needed {
+        if s[i] != 0 { return -17 }
+        i = i + 1
+    }
+    s[0] = capacity_words
+    return 0
+}
+fn __std_heap_buddy_pool_accessible(s: &[int], node: int) -> bool {
+    let mut p = node
+    while p > 0 {
+        p = div_or(p - 1, 2, 0)
+        if s[1 + p * 2] != 1 { return false }
+    }
+    return true
+}
+fn __std_heap_buddy_pool_alloc(s: &mut [int], words: int) -> int {
+    if not __std_heap_buddy_pool_valid(s) or words <= 0 { return -22 }
+    let capacity = s[0]
+    if words > capacity { return -12 }
+    let nodes = __std_heap_buddy_pool_nodes(capacity)
+    let mut target = 1
+    while target < words { target = target * 2 }
+    let mut span = target
+    let mut overflow = false
+    while span <= capacity {
+        let width = div_or(capacity, span, 0)
+        let first = width - 1
+        let mut i = 0
+        while i < width {
+            let node = first + i
+            if s[1 + node * 2] == 0 and __std_heap_buddy_pool_accessible(s, node) {
+                let leaf_count = div_or(span, target, 0)
+                let first_leaf = (node + 1) * leaf_count - 1
+                let mut j = 0
+                while j < leaf_count {
+                    let leaf = first_leaf + j
+                    let next = __std_heap_checked_add(s[2 + leaf * 2], 1)
+                    let ticket = __std_heap_checked_add(__std_heap_checked_mul(next, nodes), leaf)
+                    if ticket < 0 { overflow = true } else {
+                        let mut current = node
+                        let mut rem = span
+                        while rem > target {
+                            let width_at_target = div_or(rem, target, 0)
+                            let first_at_target = (current + 1) * width_at_target - 1
+                            s[1 + current * 2] = 1
+                            if leaf < first_at_target + div_or(width_at_target, 2, 0) {
+                                current = current * 2 + 1
+                            } else {
+                                current = current * 2 + 2
+                            }
+                            rem = div_or(rem, 2, 0)
+                        }
+                        s[1 + leaf * 2] = 2
+                        s[2 + leaf * 2] = next
+                        return ticket
+                    }
+                    j = j + 1
+                }
+            }
+            i = i + 1
+        }
+        if span == capacity { break }
+        span = span * 2
+    }
+    if overflow { return -75 }
+    return -12
+}
+fn __std_heap_buddy_pool_free(s: &mut [int], ticket: int) -> int {
+    if not __std_heap_buddy_pool_valid(s) or ticket < 0 { return -22 }
+    let nodes = __std_heap_buddy_pool_nodes(s[0])
+    let gen = div_or(ticket, nodes, 0)
+    let node = mod_or(ticket, nodes, 0)
+    if gen <= 0 or s[1 + node * 2] != 2 or s[2 + node * 2] != gen { return -2 }
+    s[1 + node * 2] = 0
+    let mut cur = node
+    while cur > 0 {
+        let parent = div_or(cur - 1, 2, 0)
+        let left = parent * 2 + 1
+        let right = left + 1
+        if s[1 + parent * 2] != 1 or s[1 + left * 2] != 0 or s[1 + right * 2] != 0 { break }
+        s[1 + parent * 2] = 0
+        cur = parent
+    }
+    return 0
+}
+fn __std_heap_buddy_pool_offset(s: &[int], ticket: int, index: int) -> int {
+    if not __std_heap_buddy_pool_valid(s) or ticket < 0 or index < 0 { return -1 }
+    let nodes = __std_heap_buddy_pool_nodes(s[0])
+    let gen = div_or(ticket, nodes, 0)
+    let node = mod_or(ticket, nodes, 0)
+    if gen <= 0 or s[1 + node * 2] != 2 or s[2 + node * 2] != gen { return -1 }
+    let mut width = 1
+    while node >= width * 2 - 1 { width = width * 2 }
+    let span = div_or(s[0], width, 0)
+    if index >= span { return -1 }
+    return (node - (width - 1)) * span + index
+}
+fn __std_heap_buddy_pool_free_words(s: &[int]) -> int {
+    if not __std_heap_buddy_pool_valid(s) { return -1 }
+    let nodes = __std_heap_buddy_pool_nodes(s[0])
+    let mut used = 0
+    let mut width = 1
+    let mut i = 0
+    while i < nodes {
+        if i >= width * 2 - 1 { width = width * 2 }
+        if s[1 + i * 2] == 2 { used = used + div_or(s[0], width, 0) }
+        i = i + 1
+    }
+    return s[0] - used
+}
+fn __std_heap_buddy_pool_reset(s: &mut [int]) -> int {
+    if not __std_heap_buddy_pool_valid(s) { return -22 }
+    let nodes = __std_heap_buddy_pool_nodes(s[0])
+    let mut i = 0
+    while i < nodes { s[1 + i * 2] = 0
+        i = i + 1 }
+    return 0
+}
+fn __std_heap_buddy_pool_size(s: &[int], ticket: int) -> int {
+    if __std_heap_buddy_pool_offset(s, ticket, 0) < 0 { return -1 }
+    let nodes = __std_heap_buddy_pool_nodes(s[0])
+    let node = mod_or(ticket, nodes, 0)
+    let mut width = 1
+    while node >= width * 2 - 1 { width = width * 2 }
+    return div_or(s[0], width, 0)
+}
+fn __std_heap_buddy_pool_read_or(s: &[int], data: &[int], ticket: int, index: int, fallback: int) -> int {
+    let offset = __std_heap_buddy_pool_offset(s, ticket, index)
+    if offset < 0 or offset >= len(data) { return fallback }
+    return data[offset]
+}
+fn __std_heap_buddy_pool_write(s: &[int], data: &mut [int], ticket: int, index: int, value: int) -> int {
+    let offset = __std_heap_buddy_pool_offset(s, ticket, index)
+    if offset < 0 or offset >= len(data) { return -22 }
+    data[offset] = value
+    return 0
+}
+
 "#,
     },
 
@@ -4909,7 +5795,7 @@ fn __std_io_repeat_into(out: &mut [int], ch: int, n: int) -> int {
 }
 
 // ---- file helpers (wrap native std.fs) ----
-fn __std_io_write_text(path: str, text: str) -> int {
+fn __std_io_write_text(path: str, text: str) -> bool {
     return write_file(path, text)
 }
 fn __std_io_file_size(path: str) -> int {
@@ -5470,6 +6356,375 @@ fn __std_fs_file_next_chunk(fd: int, buf: &mut [u8]) -> int {
 
 /// Canonical namespace alias table — maps every Zig & Rust & Golda namespace name
 /// (all 64 namespaces!) either to its `StdModuleSpec` or built-in native `StdFn` family.
+    // Kept separate so importing or passing an Allocator does not force a
+    // host runtime into freestanding programs that never allocate.
+const MEM_ALLOCATOR_RUNTIME: StdModuleSpec = StdModuleSpec {
+        name: "mem_allocator_runtime",
+        category: "Internal",
+        summary: "Fallible allocator operations",
+        exported_types: &[],
+        exported_fns: &["allocate", "resize"],
+        exported_consts: &[],
+        golda_source: r#"
+// Always returns a freeable linear owner, even when status indicates failure.
+// Invalid descriptor/size: -22; denied allocation: -12; overflow/OS errors
+// come from the underlying transactional OS allocation.
+fn __std_mem_allocator_runtime_allocate(a: Allocator, words: int, status: &mut [int]) -> OwnedBuf {
+    if not __std_mem_allocator_valid(a) or words <= 0 {
+        status[0] = -22
+        return empty_buf()
+    }
+    if a.kind == 2 or (a.kind == 3 and words > a.max_words) {
+        status[0] = -12
+        return empty_buf()
+    }
+    if a.kind != 1 and a.kind != 3 { status[0] = -22
+ return empty_buf() }
+    let empty = empty_buf()
+    return try_resize_buf(empty, words, status)
+}
+// An unsuccessful resize returns the original owner, not an invalid pointer.
+fn __std_mem_allocator_runtime_resize(a: Allocator, buffer: OwnedBuf, words: int, status: &mut [int]) -> OwnedBuf {
+    if not __std_mem_allocator_valid(a) or words <= 0 {
+        status[0] = -22
+        return buffer
+    }
+    if a.kind == 2 or (a.kind == 3 and words > a.max_words) {
+        status[0] = -12
+        return buffer
+    }
+    if a.kind != 1 and a.kind != 3 { status[0] = -22
+ return buffer }
+    return try_resize_buf(buffer, words, status)
+}
+"#,
+    };
+
+
+// Runtime dispatch for caller-owned pool metadata. Separated from OS-backed
+// allocation so freestanding programs do not pull in mmap/VirtualAlloc.
+const MEM_POOL_RUNTIME: StdModuleSpec = StdModuleSpec {
+    name: "mem_pool_runtime", category: "Internal", summary: "Caller-owned pool dispatch",
+    exported_types: &[], exported_fns: &["pool_init", "pool_alloc", "pool_free", "pool_read_or", "pool_write", "arena_init", "arena_alloc", "arena_pop", "arena_reset", "arena_read_or", "arena_write", "region_init", "region_alloc", "region_free", "region_size", "region_capacity", "region_free_words", "region_reset", "region_resize", "region_read_or", "region_write"], exported_consts: &[],
+    golda_source: r#"
+// The leading marker prevents interpreting a fixed pool as a buddy pool or
+// vice versa. It does not bind tickets to individual pool instances.
+fn __std_mem_pool_runtime_arena_init(a: Allocator, state: &mut [int], capacity: int, slots: int) -> int {
+    if a.kind != 6 or not __std_mem_allocator_valid(a) or len(state) < 2 or state[0] != 0 { return -22 }
+    let result = std.heap.ticket_arena_init(state.slice(1, len(state)), capacity, slots)
+    if result == 0 { state[0] = 7146046 }
+    return result
+}
+fn __std_mem_pool_runtime_arena_alloc(a: Allocator, state: &mut [int], words: int, alignment: int) -> int {
+    if a.kind != 6 or not __std_mem_allocator_valid(a) or len(state) < 2 or state[0] != 7146046 { return -22 }
+    return std.heap.ticket_arena_alloc(state.slice(1, len(state)), words, alignment)
+}
+fn __std_mem_pool_runtime_arena_pop(a: Allocator, state: &mut [int], ticket: int) -> int {
+    if a.kind != 6 or not __std_mem_allocator_valid(a) or len(state) < 2 or state[0] != 7146046 { return -22 }
+    return std.heap.ticket_arena_pop(state.slice(1, len(state)), ticket)
+}
+fn __std_mem_pool_runtime_arena_reset(a: Allocator, state: &mut [int]) -> int {
+    if a.kind != 6 or not __std_mem_allocator_valid(a) or len(state) < 2 or state[0] != 7146046 { return -22 }
+    return std.heap.ticket_arena_reset(state.slice(1, len(state)))
+}
+fn __std_mem_pool_runtime_arena_read_or(a: Allocator, state: &[int], data: &[int], ticket: int, index: int, fallback: int) -> int {
+    if a.kind != 6 or not __std_mem_allocator_valid(a) or len(state) < 2 or state[0] != 7146046 { return fallback }
+    return std.heap.ticket_arena_read_or(state.slice(1, len(state)), data, ticket, index, fallback)
+}
+fn __std_mem_pool_runtime_arena_write(a: Allocator, state: &[int], data: &mut [int], ticket: int, index: int, value: int) -> int {
+    if a.kind != 6 or not __std_mem_allocator_valid(a) or len(state) < 2 or state[0] != 7146046 { return -22 }
+    return std.heap.ticket_arena_write(state.slice(1, len(state)), data, ticket, index, value)
+}
+fn __std_mem_pool_runtime_pool_init(a: Allocator, state: &mut [int], capacity: int) -> int {
+    if len(state) < 2 or state[0] != 0 or not __std_mem_allocator_valid(a) { return -22 }
+    if a.kind == 4 {
+        let r = std.heap.ticket_pool_init(state.slice(1, len(state)), a.max_words, capacity)
+        if r == 0 { state[0] = 7146044 }
+        return r
+    }
+    if a.kind == 5 {
+        let r = std.heap.buddy_pool_init(state.slice(1, len(state)), capacity)
+        if r == 0 { state[0] = 7146045 }
+        return r
+    }
+    if a.kind == 6 {
+        let slots = div_or(len(state) - 4, 4, 0)
+        let r = std.heap.ticket_arena_init(state.slice(1, len(state)), capacity, slots)
+        if r == 0 { state[0] = 7146046 }
+        return r
+    }
+    if a.kind == 7 {
+        let slots = div_or(len(state) - 3, 4, 0)
+        let r = std.heap.freelist_init(state.slice(1, len(state)), capacity, slots)
+        if r == 0 { state[0] = 7146047 }
+        return r
+    }
+    return -22
+}
+fn __std_mem_pool_runtime_pool_alloc(a: Allocator, state: &mut [int], words: int) -> int {
+    if len(state) < 2 or not __std_mem_allocator_valid(a) or words <= 0 { return -22 }
+    if a.kind == 4 and state[0] == 7146044 and state[1] == a.max_words {
+        if words > a.max_words { return -12 }
+        return std.heap.ticket_pool_alloc(state.slice(1, len(state)))
+    }
+    if a.kind == 5 and state[0] == 7146045 { return std.heap.buddy_pool_alloc(state.slice(1, len(state)), words) }
+    if a.kind == 6 and state[0] == 7146046 { return std.heap.ticket_arena_alloc(state.slice(1, len(state)), words, 1) }
+    if a.kind == 7 and state[0] == 7146047 { return std.heap.freelist_alloc(state.slice(1, len(state)), words) }
+    return -22
+}
+fn __std_mem_pool_runtime_pool_free(a: Allocator, state: &mut [int], ticket: int) -> int {
+    if len(state) < 2 or not __std_mem_allocator_valid(a) { return -22 }
+    if a.kind == 4 and state[0] == 7146044 and state[1] == a.max_words { return std.heap.ticket_pool_free(state.slice(1, len(state)), ticket) }
+    if a.kind == 5 and state[0] == 7146045 { return std.heap.buddy_pool_free(state.slice(1, len(state)), ticket) }
+    if a.kind == 6 and state[0] == 7146046 { return std.heap.ticket_arena_pop(state.slice(1, len(state)), ticket) }
+    if a.kind == 7 and state[0] == 7146047 { return std.heap.freelist_free(state.slice(1, len(state)), ticket) }
+    return -22
+}
+fn __std_mem_pool_runtime_pool_size(a: Allocator, state: &[int], ticket: int) -> int {
+    if len(state) < 2 or not __std_mem_allocator_valid(a) { return -1 }
+    if a.kind == 4 and state[0] == 7146044 and state[1] == a.max_words { return std.heap.ticket_pool_size(state.slice(1, len(state)), ticket) }
+    if a.kind == 5 and state[0] == 7146045 { return std.heap.buddy_pool_size(state.slice(1, len(state)), ticket) }
+    if a.kind == 6 and state[0] == 7146046 { return std.heap.ticket_arena_size(state.slice(1, len(state)), ticket) }
+    if a.kind == 7 and state[0] == 7146047 { return std.heap.freelist_size(state.slice(1, len(state)), ticket) }
+    return -1
+}
+fn __std_mem_pool_runtime_pool_read_or(a: Allocator, state: &[int], data: &[int], ticket: int, index: int, fallback: int) -> int {
+    if len(state) < 2 or not __std_mem_allocator_valid(a) { return fallback }
+    if a.kind == 4 and state[0] == 7146044 and state[1] == a.max_words { return std.heap.ticket_pool_read_or(state.slice(1, len(state)), data, ticket, index, fallback) }
+    if a.kind == 5 and state[0] == 7146045 { return std.heap.buddy_pool_read_or(state.slice(1, len(state)), data, ticket, index, fallback) }
+    if a.kind == 6 and state[0] == 7146046 { return std.heap.ticket_arena_read_or(state.slice(1, len(state)), data, ticket, index, fallback) }
+    if a.kind == 7 and state[0] == 7146047 { return std.heap.freelist_read_or(state.slice(1, len(state)), data, ticket, index, fallback) }
+    return fallback
+}
+fn __std_mem_pool_runtime_pool_write(a: Allocator, state: &[int], data: &mut [int], ticket: int, index: int, value: int) -> int {
+    if len(state) < 2 or not __std_mem_allocator_valid(a) { return -22 }
+    if a.kind == 4 and state[0] == 7146044 and state[1] == a.max_words { return std.heap.ticket_pool_write(state.slice(1, len(state)), data, ticket, index, value) }
+    if a.kind == 5 and state[0] == 7146045 { return std.heap.buddy_pool_write(state.slice(1, len(state)), data, ticket, index, value) }
+    if a.kind == 6 and state[0] == 7146046 { return std.heap.ticket_arena_write(state.slice(1, len(state)), data, ticket, index, value) }
+    if a.kind == 7 and state[0] == 7146047 { return std.heap.freelist_write(state.slice(1, len(state)), data, ticket, index, value) }
+    return -22
+}
+// Single-storage region: a checked metadata prefix is disjoint by construction
+// from the trailing data. This avoids accidental metadata/data overlap inside
+// this API, but the caller still owns and can alter or substitute storage.
+fn __std_mem_pool_runtime_region_meta_len(a: Allocator, storage: &[int]) -> int {
+    if not __std_mem_allocator_valid(a) or len(storage) < 4 { return -1 }
+    let mut metadata = -1
+    let mut words = -1
+    if a.kind == 4 and storage[0] == 7146044 and storage[1] == a.max_words {
+        let count = storage[2]
+        if count <= 0 { return -1 }
+        metadata = std.heap.checked_add(3, std.heap.checked_mul(2, count))
+        words = std.heap.checked_mul(count, a.max_words)
+    }
+    if a.kind == 5 and storage[0] == 7146045 {
+        let capacity = storage[1]
+        if not std.heap.is_power_of_two(capacity) { return -1 }
+        metadata = std.heap.checked_mul(4, capacity)
+        words = capacity
+    }
+    if a.kind == 6 and storage[0] == 7146046 {
+        let count = storage[3]
+        if count <= 0 { return -1 }
+        metadata = std.heap.checked_add(4, std.heap.checked_mul(4, count))
+        words = storage[1]
+    }
+    if a.kind == 7 and storage[0] == 7146047 {
+        let count = storage[2]
+        if count <= 0 { return -1 }
+        metadata = std.heap.checked_add(3, std.heap.checked_mul(4, count))
+        words = storage[1]
+    }
+    if metadata < 0 or words <= 0 { return -1 }
+    let total = std.heap.checked_add(metadata, words)
+    if total < 0 or total > len(storage) { return -1 }
+    return metadata
+}
+fn __std_mem_pool_runtime_region_init(a: Allocator, storage: &mut [int], capacity: int) -> int {
+    if not __std_mem_allocator_valid(a) or (a.kind != 4 and a.kind != 5 and a.kind != 6 and a.kind != 7) or capacity <= 0 or len(storage) < 4 or storage[0] != 0 { return -22 }
+    let mut metadata = -1
+    let mut words = -1
+    if a.kind == 4 {
+        metadata = std.heap.checked_add(3, std.heap.checked_mul(2, capacity))
+        words = std.heap.checked_mul(a.max_words, capacity)
+    }
+    if a.kind == 5 {
+        if not std.heap.is_power_of_two(capacity) { return -22 }
+        metadata = std.heap.checked_mul(4, capacity)
+        words = capacity
+    }
+    if a.kind == 6 {
+        if capacity > len(storage) - 4 { return -22 }
+        let slots = div_or(len(storage) - capacity - 4, 4, 0)
+        if slots <= 0 { return -22 }
+        metadata = std.heap.checked_add(4, std.heap.checked_mul(4, slots))
+        words = capacity
+    }
+    if a.kind == 7 {
+        if capacity > len(storage) - 3 { return -22 }
+        let slots = div_or(len(storage) - capacity - 3, 4, 0)
+        if slots <= 0 { return -22 }
+        metadata = std.heap.checked_add(3, std.heap.checked_mul(4, slots))
+        words = capacity
+    }
+    if metadata < 0 or words < 0 { return -75 }
+    let total = std.heap.checked_add(metadata, words)
+    if total < 0 { return -75 }
+    if total > len(storage) { return -22 }
+    return __std_mem_pool_runtime_pool_init(a, storage.slice(0, metadata), capacity)
+}
+fn __std_mem_pool_runtime_region_alloc(a: Allocator, storage: &mut [int], words: int) -> int {
+    let metadata = __std_mem_pool_runtime_region_meta_len(a, storage)
+    if metadata < 0 { return -22 }
+    return __std_mem_pool_runtime_pool_alloc(a, storage.slice(0, metadata), words)
+}
+fn __std_mem_pool_runtime_region_free(a: Allocator, storage: &mut [int], ticket: int) -> int {
+    let metadata = __std_mem_pool_runtime_region_meta_len(a, storage)
+    if metadata < 0 { return -22 }
+    return __std_mem_pool_runtime_pool_free(a, storage.slice(0, metadata), ticket)
+}
+fn __std_mem_pool_runtime_region_size(a: Allocator, storage: &[int], ticket: int) -> int {
+    let metadata = __std_mem_pool_runtime_region_meta_len(a, storage)
+    if metadata < 0 { return -1 }
+    return __std_mem_pool_runtime_pool_size(a, storage.slice(0, metadata), ticket)
+}
+// Space is reported in words. Arena reports only its unused tail; for
+// first-fit and buddy, total free space need not form one contiguous block.
+fn __std_mem_pool_runtime_region_free_words(a: Allocator, storage: &[int]) -> int {
+    let metadata = __std_mem_pool_runtime_region_meta_len(a, storage)
+    if metadata < 0 { return -1 }
+    let state = storage.slice(1, metadata)
+    if a.kind == 4 { return std.heap.ticket_pool_free_words(state) }
+    if a.kind == 5 { return std.heap.buddy_pool_free_words(state) }
+    if a.kind == 6 { return std.heap.ticket_arena_free_words(state) }
+    if a.kind == 7 { return std.heap.freelist_free_words(state) }
+    return -1
+}
+fn __std_mem_pool_runtime_region_capacity(a: Allocator, storage: &[int]) -> int {
+    if __std_mem_pool_runtime_region_free_words(a, storage) < 0 { return -1 }
+    if a.kind == 4 { return std.heap.checked_mul(storage[1], storage[2]) }
+    return storage[1]
+}
+fn __std_mem_pool_runtime_region_reset(a: Allocator, storage: &mut [int]) -> int {
+    let metadata = __std_mem_pool_runtime_region_meta_len(a, storage)
+    if metadata < 0 { return -22 }
+    let state = storage.slice(1, metadata)
+    if a.kind == 4 { return std.heap.ticket_pool_reset(state) }
+    if a.kind == 5 { return std.heap.buddy_pool_reset(state) }
+    if a.kind == 6 { return std.heap.ticket_arena_reset(state) }
+    if a.kind == 7 { return std.heap.freelist_reset(state) }
+    return -22
+}
+fn __std_mem_pool_runtime_region_read_or(a: Allocator, storage: &[int], ticket: int, index: int, fallback: int) -> int {
+    let metadata = __std_mem_pool_runtime_region_meta_len(a, storage)
+    if metadata < 0 { return fallback }
+    return __std_mem_pool_runtime_pool_read_or(a, storage.slice(0, metadata), storage.slice(metadata, len(storage)), ticket, index, fallback)
+}
+fn __std_mem_pool_runtime_region_write(a: Allocator, storage: &mut [int], ticket: int, index: int, value: int) -> int {
+    let metadata = __std_mem_pool_runtime_region_meta_len(a, storage)
+    if metadata < 0 { return -22 }
+    return __std_mem_pool_runtime_pool_write(a, storage.slice(0, metadata), storage.slice(metadata, len(storage)), ticket, index, value)
+}
+
+// A successful shrink preserves the original capacity. Arena grows its top
+// block in place; other strategies allocate and copy before releasing.
+fn __std_mem_pool_runtime_region_resize(a: Allocator, storage: &mut [int], ticket: int, words: int) -> int {
+    if words <= 0 or __std_mem_pool_runtime_region_meta_len(a, storage) < 0 { return -22 }
+    let old_size = __std_mem_pool_runtime_region_size(a, storage, ticket)
+    if old_size <= 0 { return -2 }
+    if words <= old_size { return ticket }
+    // Buddy can promote a left-hand allocation if every sibling on the
+    // required path is free. Validate the whole path and new ticket before
+    // changing flags, so failure leaves the original allocation untouched.
+    if a.kind == 5 {
+        let capacity = storage[1]
+        if words <= capacity {
+            let nodes = std.heap.checked_mul(2, capacity) - 1
+            let old_node = mod_or(ticket, nodes, 0)
+            let mut target = old_node
+            let mut span = old_size
+            let mut possible = true
+            while span < words {
+                if target <= 0 or mod_or(target, 2, 0) != 1 { possible = false
+                    break }
+                let sibling = target + 1
+                if storage[2 + sibling * 2] != 0 { possible = false
+                    break }
+                target = div_or(target - 1, 2, 0)
+                span = span * 2
+            }
+            if possible {
+                let generation = std.heap.checked_add(storage[3 + target * 2], 1)
+                let scaled = std.heap.checked_mul(generation, nodes)
+                let next_ticket = std.heap.checked_add(scaled, target)
+                if generation > 0 and scaled >= 0 and next_ticket >= 0 {
+                    let mut current = old_node
+                    while current != target {
+                        storage[2 + current * 2] = 0
+                        current = div_or(current - 1, 2, 0)
+                    }
+                    storage[2 + target * 2] = 2
+                    storage[3 + target * 2] = generation
+                    return next_ticket
+                }
+            }
+        }
+    }
+    // Grow a first-fit allocation without moving it when the following
+    // interval is free. region_size above validates all metadata and ticket.
+    if a.kind == 7 {
+        let count = storage[2]
+        let slot = mod_or(ticket, count, 0)
+        let base = 3 + slot * 4
+        let start = storage[base]
+        if words <= storage[1] - start {
+            let end = start + words
+            let mut clear = true
+            let mut i = 0
+            while i < count {
+                let other = 3 + i * 4
+                if i != slot and storage[other + 3] == 1 and storage[other] < end and start < storage[other] + storage[other + 1] { clear = false }
+                i = i + 1
+            }
+            if clear { storage[base + 1] = words
+                return ticket }
+        }
+    }
+    if a.kind == 6 {
+        let slot = mod_or(ticket, storage[3], 0)
+        let base = 4 + slot * 4
+        let start = storage[base]
+        if start + old_size != storage[2] { return -16 }
+        if words > storage[1] - start { return -12 }
+        storage[base + 1] = words
+        storage[2] = start + words
+        return ticket
+    }
+    let next = __std_mem_pool_runtime_region_alloc(a, storage, words)
+    if next < 0 { return next }
+    let mut i = 0
+    while i < old_size {
+        let value = __std_mem_pool_runtime_region_read_or(a, storage, ticket, i, 0)
+        let status = __std_mem_pool_runtime_region_write(a, storage, next, i, value)
+        if status != 0 {
+            let rollback = __std_mem_pool_runtime_region_free(a, storage, next)
+            if rollback != 0 { return -5 }
+            return status
+        }
+        i = i + 1
+    }
+    let status = __std_mem_pool_runtime_region_free(a, storage, ticket)
+    if status != 0 {
+        let rollback = __std_mem_pool_runtime_region_free(a, storage, next)
+        if rollback != 0 { return -5 }
+        return status
+    }
+    return next
+}
+
+"#,
+};
+
 pub const ALL_STD_NAMESPACES: &[(&str, &str)] = &[
     // All 50 Zig `std` namespaces:
     ("array_hash_map", "Insertion-order dense ArrayHashMap & AutoArrayHashMapUnmanaged"),
@@ -5568,7 +6823,11 @@ pub fn find_module_defining_type(type_name: &str) -> Option<&'static StdModuleSp
 }
 
 pub fn catalog_mangled_fn(ns: &str, fn_name: &str) -> Option<(&'static StdModuleSpec, String)> {
-    let m = find_module(ns)?;
+    // Runtime operations are separate from the pure descriptor to keep
+    // unused OS allocation helpers out of freestanding builds.
+    let m = if ns == "mem" && matches!(fn_name, "allocate" | "resize") { &MEM_ALLOCATOR_RUNTIME }
+        else if ns == "mem" && matches!(fn_name, "pool_init" | "pool_alloc" | "pool_free" | "pool_read_or" | "pool_write" | "arena_init" | "arena_alloc" | "arena_pop" | "arena_reset" | "arena_read_or" | "arena_write" | "region_init" | "region_alloc" | "region_free" | "region_size" | "region_capacity" | "region_free_words" | "region_reset" | "region_resize" | "region_read_or" | "region_write") { &MEM_POOL_RUNTIME }
+        else { find_module(ns)? };
     if m.exported_fns.contains(&fn_name) {
         Some((m, format!("__std_{}_{}", m.name, fn_name)))
     } else {

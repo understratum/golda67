@@ -32,6 +32,17 @@ struct Graph<'a>{f:&'a SirFunc,nodes:Vec<Node<'a>>,entry:usize,slots:usize}
 pub(crate) struct Contracts<'a>{graphs:HashMap<&'a str,Graph<'a>>,strings:&'a [String],structs:HashMap<&'a str,&'a StructDef>}
 fn memory_type(t:&Type)->bool{matches!(t,Type::Struct(_)|Type::OwnedBuf|Type::DmaBuf|Type::DmaInFlight|Type::Sret(_)|Type::Slice {..}|Type::Str|Type::Ref(_))}
 fn supported_type(t:&Type)->bool{matches!(t,Type::Struct(_)|Type::OwnedBuf|Type::DmaBuf|Type::DmaInFlight|Type::AbiWord {..}|Type::Sret(_)|Type::Int(_)|Type::BitInt {..}|Type::Bool|Type::Float(_)|Type::F32|Type::Enum(_)|Type::Void|Type::Slice {..}|Type::Str|Type::Ref(_))}
+// Prove the common partition `s.slice(0,k), s.slice(k,len(s))` without
+// assuming anything about k. Both primitives clamp to the same base length;
+// all repeated operands are side-effect-free locals evaluated without writes.
+fn is_adjacent_partition(left:&SirExpr,right:&SirExpr)->bool {
+    let SirExpr::StdCall {func:StdFn::SliceSubslice {elem_size:lw},args:l}=left else{return false};
+    let SirExpr::StdCall {func:StdFn::SliceSubslice {elem_size:rw},args:r}=right else{return false};
+    if lw!=rw || l.len()!=3 || r.len()!=3 {return false;}
+    let (SirExpr::Var(base),SirExpr::Int(0),SirExpr::Var(split))=(&l[0],&l[1],&l[2]) else{return false};
+    let (SirExpr::Var(other),SirExpr::Var(other_split),SirExpr::StdCall {func:StdFn::SliceLen|StdFn::Len,args:end})=(&r[0],&r[1],&r[2]) else{return false};
+    base==other && split==other_split && matches!(end.as_slice(),[SirExpr::Var(s)] if s==base)
+}
 fn err(f:&SirFunc,msg:&str)->Diagnostic{Diagnostic::error("E0901",format!("memory contract in `{}`: lifetime/byte invariant: {msg}",f.name),f.span,"unproved guarded byte/descriptor contract")}
 struct Builder<'a,'b>{f:&'a SirFunc,nodes:Vec<Node<'a>>,slots:usize,fuel:&'b mut usize}
 impl<'a> Builder<'a,'_>{
@@ -288,6 +299,24 @@ impl Run<'_,'_,'_>{
         }Ok(None)
     }
     fn call(&mut self,g:&Graph<'_>,args:&[Argument],caller:&mut Frame,check:bool)->Result<Option<Argument>,Diagnostic>{
+        // Replay can instantiate a wrapper's otherwise external slice
+        // parameters with caller-local ranges. Reject a proven overlap even
+        // on a speculative reachable path; unsupported replay remains
+        // explicitly inconclusive.
+        if crate::sir_descriptors::is_pool_write(&g.f.name) {
+            for i in 0..args.len() {
+                let Some((_,Type::Slice {mutable:left_mut,..},_))=g.f.params.get(i) else {continue};
+                let Some(left)=args[i].descriptor else {continue};
+                for j in i+1..args.len() {
+                    self.spend(g.f,1)?;
+                    let Some((_,Type::Slice {mutable:right_mut,..},_))=g.f.params.get(j) else {continue};
+                    if !left_mut && !right_mut {continue}
+                    if args[j].descriptor.is_some_and(|right|crate::sir_descriptors::concrete_overlap(left,right)) {
+                        return Err(err(g.f,"pool metadata and data slices overlap"));
+                    }
+                }
+            }
+        }
         // Renewal is an effect of this invocation, not a historical sticky bit.
         // In particular a second reuse of the same ID must invalidate aliases
         // created between the two calls just as the first reuse did.
@@ -465,7 +494,28 @@ impl Run<'_,'_,'_>{
                     }
                 }else{Argument {number:if !unknown.unproved&&index.descriptor.is_none(){base.number.zip(index.number).map(|(base,index)|base.wrapping_add(index.wrapping_mul(i64::from(*scale))).wrapping_add(i64::from(*disp)))}else{None},unproved:unknown.unproved||index.descriptor.is_some(),..unknown}}
             },
-            Call {func_name,..}=>{let Some(callee)=self.contracts.graphs.get(func_name.as_str())else{return Ok(None);};if !root{return Ok(None);}let Some(result)=self.call(callee,&args,state,check)?else{return Ok(None);};result},
+            Call {func_name,args:source_args}=>{
+                let Some(callee)=self.contracts.graphs.get(func_name.as_str())else{return Ok(None);};
+                if !root{return Ok(None);}
+                if crate::sir_descriptors::is_pool_write(func_name) {
+                    for i in 0..args.len() {
+                        let Some((_,Type::Slice {mutable:left_mut,..},_))=callee.f.params.get(i) else {continue};
+                        let Some(left)=args[i].descriptor else {continue};
+                        for j in i+1..args.len() {
+                            self.spend(g.f,1)?;
+                            let Some((_,Type::Slice {mutable:right_mut,..},_))=callee.f.params.get(j) else {continue};
+                            if !left_mut && !right_mut {continue}
+                            let Some(right)=args[j].descriptor else {continue};
+                            if crate::sir_descriptors::local_ranges_may_overlap(left,right)
+                                && !is_adjacent_partition(&source_args[i],&source_args[j])
+                                && !is_adjacent_partition(&source_args[j],&source_args[i]) {
+                                return Err(err(g.f,"pool metadata and data slices overlap or are not proven disjoint"));
+                            }
+                        }
+                    }
+                }
+                let Some(result)=self.call(callee,&args,state,check)?else{return Ok(None);};result
+            },
             StdCall {func,..}=>match func{
                 StdFn::HostArgAt|StdFn::HostEnvAt=>Argument {objects:1,descriptor:Some(Descriptor {object:1,offset:Some(0),generation:None,bytes:None,len:None,stride:Some(1),encoding:crate::sir_descriptors::Encoding::Bytes,writable:false,token:Some(e as *const _ as usize)}),..Argument::default()},
                 StdFn::SretBorrow=>{
@@ -612,6 +662,24 @@ impl Run<'_,'_,'_>{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn adjacent_partition_proof_checks_shape_and_clamping() {
+        let slice=|base,first,last|SirExpr::StdCall {func:StdFn::SliceSubslice {elem_size:8},args:vec![SirExpr::Var(base),first,last]};
+        let len=|base|SirExpr::StdCall {func:StdFn::SliceLen,args:vec![SirExpr::Var(base)]};
+        let left=slice(0,SirExpr::Int(0),SirExpr::Var(1));
+        let right=slice(0,SirExpr::Var(1),len(0));
+        assert!(is_adjacent_partition(&left,&right));
+        assert!(!is_adjacent_partition(&left,&slice(0,SirExpr::Var(2),len(0))));
+        assert!(!is_adjacent_partition(&left,&slice(2,SirExpr::Var(1),len(2))));
+        assert!(!is_adjacent_partition(&left,&slice(0,SirExpr::Var(1),len(2))));
+        assert!(!is_adjacent_partition(&slice(0,SirExpr::Int(1),SirExpr::Var(1)),&right));
+        for size in 0..32i64 {for split in -35..=35i64 {
+            let bounded=split.max(0).min(size);
+            let first:Vec<_>=(0..size).filter(|i|*i<bounded).collect();
+            let second:Vec<_>=(0..size).filter(|i|*i>=bounded).collect();
+            assert!(first.iter().all(|i|!second.contains(i)));
+        }}
+    }
     fn p(body:Vec<SirStmt>)->CompiledProgram{CompiledProgram {funcs:vec![SirFunc {name:"f".into(),params:vec![],ret_ty:Type::int(),is_pure:false,is_async:false,locals:vec![],body,span:crate::span::Span::new(0,0)}],strings:vec![],structs:vec![],enums:vec![],report:SuperoptReport::default()}}
     #[test]
     fn exhausted_graph_and_replay_budgets_do_not_publish_a_contract(){

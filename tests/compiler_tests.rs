@@ -1846,8 +1846,9 @@ fn test_v05_zero_bloat_lazy_std_and_all_63_types() {
         minimal.bytes.len()
     );
 
-    // 2. Verify catalog counts & `import std.*` across all 59 modules and all 63 exported types!
-    assert_eq!(golda::std_catalog::STD_MODULES.len(), 59);
+    // 2. Verify the catalog has at least the historical 59 modules, then
+    // exercise every currently registered module/type (the catalog can grow).
+    assert!(golda::std_catalog::STD_MODULES.len() >= 59);
     assert!(golda::std_catalog::total_exported_types() >= 63);
     assert!(golda::std_catalog::ALL_COMPTIME_INTRINSICS.len() >= 90);
 
@@ -1956,7 +1957,7 @@ fn test_v05_native_atomics_erms_mem_and_cross_targets() {
 }
 
 #[test]
-fn test_v05_showcase_rejects_unimplemented_low_tiers_and_checks_native_parity() {
+fn test_v05_showcase_lazy_helpers_and_checks_native_parity() {
     let showcase_path = Path::new("examples/11_v05_mega_std_and_comptime.gld");
     let mut baseline_stdout: Option<String> = None;
 
@@ -1982,17 +1983,8 @@ fn test_v05_showcase_rejects_unimplemented_low_tiers_and_checks_native_parity() 
             tier,
             None,
         );
-        // O0/O1 retain injected std.math helpers containing runtime Binom.
-        // The old backend silently returned its first argument. Do not count
-        // executing that incorrect binary as native parity evidence.
-        if matches!(tier,golda::ast::OptTier::O0|golda::ast::OptTier::O1) {
-            match result {
-                Err(e)=>assert!(e.contains("E0902") && e.contains("runtime intrinsic Binom"),"unexpected rejection at {tier:?}: {e}"),
-                Ok(_)=>panic!("Binom needs a runtime implementation before this gate can be reopened"),
-            }
-            assert!(!Path::new(&bin_path).exists());
-            continue;
-        }
+        // Lazy analysis no longer retains the unused Binom helper at low
+        // tiers. Direct runtime Binom remains rejected in safety_tests.rs.
         let _art=result.unwrap_or_else(|e|panic!("v0.5 showcase failed at {tier:?}: {e}"));
         let out = exec_bin_retry_etxtbsy(&bin_path);
         let _ = std::fs::remove_file(&bin_path);
@@ -2003,9 +1995,9 @@ fn test_v05_showcase_rejects_unimplemented_low_tiers_and_checks_native_parity() 
         );
         let stdout_s = String::from_utf8_lossy(&out.stdout).to_string();
         assert!(stdout_s.contains("ALL v0.5.0 std namespaces"));
-        if (2..4).contains(&idx) {
+        if idx < 4 {
             if let Some(ref base) = baseline_stdout {
-                assert_eq!(&stdout_s, base, "O2/O3 stdout mismatch at {tier:?}");
+                assert_eq!(&stdout_s, base, "showcase stdout mismatch at {tier:?}");
             } else {
                 baseline_stdout = Some(stdout_s);
             }

@@ -1,0 +1,36 @@
+fn main() -> int {
+    let mut short: [int;1] = [55]
+    assert(std.heap.word_arena_init(&mut short, 4) == -22)
+    assert(short[0] == 55)
+    assert(std.heap.word_arena_reserve(&mut short, 1, 1) == -22)
+    let mut invalid: [int;2] = [7, 5]
+    assert(std.heap.word_arena_reserve(&mut invalid, 1, 1) == -22)
+    assert(invalid[0] == 7 and invalid[1] == 5)
+    let mut extreme: [int;2] = [9223372036854775807, 9223372036854775807]
+    assert(std.heap.word_arena_reserve(&mut extreme, 1, 1) == -75)
+    assert(extreme[0] == 9223372036854775807)
+    let mut state: [int;2] = [77, 88]
+    assert(std.heap.word_arena_init(&mut state, 16) == 0)
+    assert(std.heap.word_arena_capacity(&state) == 16)
+    assert(std.heap.word_arena_used(&state) == 0)
+    assert(std.heap.word_arena_remaining(&state) == 16)
+    let first = std.heap.word_arena_reserve(&mut state, 3, 1)
+    let second = std.heap.word_arena_reserve(&mut state, 4, 4)
+    assert(first == 0 and second == 4)
+    assert(std.heap.word_arena_used(&state) == 8)
+    let failed = std.heap.word_arena_reserve(&mut state, 9, 1)
+    assert(failed == -12 and std.heap.word_arena_used(&state) == 8)
+    assert(std.heap.word_arena_reserve(&mut state, 1, 3) == -22)
+    assert(std.heap.word_arena_used(&state) == 8)
+    let mut data: [int;16] = [0;16]
+    if first >= 0 and first < 16 and second >= 0 and second < 16 {
+        data[first] = 3
+        data[second] = 4
+        assert(data[first] + data[second] == 7)
+    } else { return 1 }
+    assert(std.heap.word_arena_reset(&mut state) == 0)
+    assert(std.heap.word_arena_used(&state) == 0)
+    let reused = std.heap.word_arena_reserve(&mut state, 16, 1)
+    assert(reused == 0 and std.heap.word_arena_remaining(&state) == 0)
+    return 0
+}

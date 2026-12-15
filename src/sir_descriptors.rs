@@ -23,6 +23,36 @@ pub(crate) struct Descriptor {
     /// Identity of this descriptor's current length snapshot, not a numeric IR annotation.
     pub token:Option<usize>,
 }
+// Diagnostic only: unknown ranges are not considered disjoint or proven to
+// overlap. These functions do not certify exclusive access or provenance.
+pub(crate) fn is_pool_write(name:&str)->bool {
+    matches!(name,"__std_mem_pool_runtime_pool_write" | "__std_mem_pool_runtime_arena_write" |
+        "__std_heap_ticket_pool_write" | "__std_heap_buddy_pool_write" |
+        "__std_heap_ticket_arena_write" | "__std_heap_freelist_write")
+}
+// At a direct pool call, reject uncertain ranges on the same known local
+// object. This is intentionally stricter than the replay diagnostic because
+// independently-projected regions lose symbolic partition relationships.
+pub(crate) fn local_ranges_may_overlap(a:Descriptor,b:Descriptor)->bool {
+    if a.object!=b.object || a.object.count_ones()!=1 || a.object==1 {return false;}
+    // `bytes` is a joined minimum capacity, not an exact extent. A branch
+    // merge can have bytes=0 while the actual slice is nonempty. Only an
+    // exact logical length and stride establish a disjoint range.
+    if a.len==Some(0) || b.len==Some(0) {return false;}
+    let extent=|d:Descriptor|d.len.zip(d.stride).and_then(|(n,w)|n.checked_mul(u64::from(w)));
+    if let (Some(x),Some(n),Some(y),Some(m))=(a.offset,extent(a),b.offset,extent(b)) {
+        return !x.checked_add(n).zip(y.checked_add(m)).is_some_and(|(xe,ye)|xe<=y || ye<=x);
+    }
+    true
+}
+pub(crate) fn concrete_overlap(a:Descriptor,b:Descriptor)->bool {
+    if a.object!=b.object || a.object.count_ones()!=1 || a.object==1 {return false;}
+    if let (Some(start),Some(n),Some(other),Some(m))=(a.offset,a.bytes,b.offset,b.bytes) {
+        return n!=0 && m!=0 && start.checked_add(n).zip(other.checked_add(m))
+            .is_some_and(|(end,other_end)|start<other_end && other<end);
+    }
+    false
+}
 impl Descriptor {
     pub(crate) fn repack(self,len:Option<i64>,token:Option<usize>,fresh:usize)->Result<Self,&'static str> {
         if self.encoding==Encoding::Conflict {return Err("conflicting pointer descriptor encodings at CFG merge");}
@@ -98,6 +128,37 @@ impl Descriptor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn proven_overlap_matches_independent_occupied_bytes() {
+        let d=Descriptor {object:2,offset:Some(0),generation:None,bytes:Some(0),len:None,stride:Some(1),encoding:Encoding::Bytes,writable:true,token:None};
+        for a in 0..9u64 {for n in 0..9u64 {for b in 0..9u64 {for m in 0..9u64 {
+            let left=Descriptor {offset:Some(a),bytes:Some(n),..d};
+            let right=Descriptor {offset:Some(b),bytes:Some(m),..d};
+            let expected=(a..a+n).any(|x|(b..b+m).contains(&x));
+            assert_eq!(concrete_overlap(left,right),expected,"{a} {n} {b} {m}");
+            assert_eq!(concrete_overlap(right,left),expected);
+            let exact_left=Descriptor {len:Some(n),..left};
+            let exact_right=Descriptor {len:Some(m),..right};
+            assert_eq!(local_ranges_may_overlap(exact_left,exact_right),expected,"exact {a} {n} {b} {m}");
+        }}}}
+        let left=Descriptor {bytes:Some(4),..d};
+        assert!(!concrete_overlap(left,Descriptor {offset:None,..left}));
+        let exact=Descriptor {len:Some(4),..left};
+        assert!(local_ranges_may_overlap(exact,Descriptor {offset:None,..exact}));
+        assert!(!local_ranges_may_overlap(exact,Descriptor {len:Some(0),offset:None,..exact}));
+        assert!(!local_ranges_may_overlap(exact,Descriptor {offset:Some(4),..exact}));
+        assert!(local_ranges_may_overlap(exact,Descriptor {offset:Some(3),..exact}));
+        assert!(local_ranges_may_overlap(exact,Descriptor {offset:Some(4),len:None,bytes:Some(0),..exact}));
+        let empty=Descriptor {offset:Some(4),len:Some(0),bytes:Some(0),..exact};
+        let nonempty=Descriptor {offset:Some(4),len:Some(4),bytes:Some(4),..exact};
+        let merged=empty.merge(nonempty).unwrap();
+        assert_eq!(merged.bytes,Some(0));assert_eq!(merged.len,None);
+        assert!(local_ranges_may_overlap(exact,merged));
+        assert!(!concrete_overlap(left,Descriptor {bytes:None,..left}));
+        assert!(!concrete_overlap(left,Descriptor {object:1,..left}));
+        assert!(!concrete_overlap(left,Descriptor {object:6,..left}));
+        assert!(!concrete_overlap(Descriptor {offset:Some(u64::MAX),..left},left));
+    }
     #[test]
     fn repack_and_subslice_match_independent_byte_ranges() {
         // 4 widths * 9 extents * 15 starts * 15 ends * 12 lengths.

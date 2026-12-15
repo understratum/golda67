@@ -365,15 +365,15 @@ impl StdFn {
             (Some("mem") | Some("array"), "sort") => Some(StdFn::ArraySort),
             (Some("mem") | Some("array"), "binary_search") => Some(StdFn::BinarySearch),
             (Some("mem") | Some("array"), "reverse") => Some(StdFn::ArrayReverse),
-            (None | Some("mem"), "empty_buf") => Some(StdFn::EmptyBuf),
-            (None | Some("mem"), "try_resize_buf") => Some(StdFn::TryResizeBuf),
+            (None | Some("mem") | Some("heap"), "empty_buf") => Some(StdFn::EmptyBuf),
+            (None | Some("mem") | Some("heap"), "try_resize_buf") | (Some("heap"), "try_resize") => Some(StdFn::TryResizeBuf),
             (None | Some("mem"), "alloc_buf") | (Some("mem") | Some("heap"), "alloc") => {
                 Some(StdFn::AllocBuf)
             }
-            (None | Some("mem"), "buf_write") => Some(StdFn::BufWrite),
-            (None | Some("mem"), "buf_read") => Some(StdFn::BufRead),
-            (None | Some("mem"), "buf_len") => Some(StdFn::BufLen),
-            (None | Some("mem"), "buf_slice") | (None | Some("mem"), "slice_from_buf") => {
+            (None | Some("mem") | Some("heap"), "buf_write") => Some(StdFn::BufWrite),
+            (None | Some("mem") | Some("heap"), "buf_read") => Some(StdFn::BufRead),
+            (None | Some("mem") | Some("heap"), "buf_len") => Some(StdFn::BufLen),
+            (None | Some("mem") | Some("heap"), "buf_slice") | (None | Some("mem") | Some("heap"), "slice_from_buf") => {
                 Some(StdFn::SliceFromBuf)
             }
             (None | Some("mem"), "free_buf") | (Some("mem") | Some("heap"), "free") => {
@@ -467,8 +467,8 @@ impl StdFn {
             }
             (None | Some("atomic"), "atomic_cas")
             | (Some("atomic"), "cas" | "cmpxchg" | "compare_and_swap") => Some(StdFn::AtomicCas),
-            (None | Some("mem"), "buf_copy") | (Some("mem"), "copy") => Some(StdFn::BufCopy),
-            (None | Some("mem"), "buf_fill") | (Some("mem"), "fill") => Some(StdFn::BufFill),
+            (None | Some("mem") | Some("heap"), "buf_copy") | (Some("mem") | Some("heap"), "copy") => Some(StdFn::BufCopy),
+            (None | Some("mem") | Some("heap"), "buf_fill") | (Some("mem") | Some("heap"), "fill") => Some(StdFn::BufFill),
 
             // Test / Testing / Debug
             (None | Some("test") | Some("testing") | Some("debug"), "assert") => {

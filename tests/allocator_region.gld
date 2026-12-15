@@ -1,0 +1,52 @@
+struct Client { a: std.mem.Allocator }
+fn run(c: Client, storage: &mut [int], capacity: int) -> int {
+    assert(std.mem.region_init(c.a, storage, capacity) == 0)
+    let x = std.mem.region_alloc(c.a, storage, 2)
+    let y = std.mem.region_alloc(c.a, storage, 2)
+    assert(x >= 0 and y >= 0 and x != y)
+    let marker = storage[0]
+    let header = storage[1]
+    let counter = storage[2]
+    assert(std.mem.region_write(c.a, storage, x, 0, 71) == 0)
+    assert(std.mem.region_write(c.a, storage, y, 1, 93) == 0)
+    assert(storage[0] == marker and storage[1] == header and storage[2] == counter)
+    assert(std.mem.region_read_or(c.a, storage, x, 0, -1) == 71)
+    assert(std.mem.region_read_or(c.a, storage, y, 1, -1) == 93)
+    assert(std.mem.region_write(c.a, storage, x, 2, 99) == -22)
+    assert(std.mem.region_free(c.a, storage, y) == 0)
+    assert(std.mem.region_free(c.a, storage, y) == -2)
+    assert(std.mem.region_read_or(c.a, storage, y, 1, -1) == -1)
+    assert(std.mem.region_free(c.a, storage, x) == 0)
+    return 0
+}
+fn main() -> int {
+    let fixed = new Client {a: std.mem.fixed_pool_allocator(2)}
+    let buddy = new Client {a: std.mem.buddy_pool_allocator()}
+    let arena = new Client {a: std.mem.arena_allocator()}
+    let freelist = new Client {a: std.mem.freelist_allocator()}
+    let mut fs: [int;19] = [0;19]
+    let mut bs: [int;40] = [0;40]
+    let mut as: [int;24] = [0;24]
+    let mut gs: [int;27] = [0;27]
+    assert(run(fixed, &mut fs, 4) == 0)
+    assert(run(buddy, &mut bs, 8) == 0)
+    assert(run(arena, &mut as, 8) == 0)
+    assert(run(freelist, &mut gs, 8) == 0)
+    assert(std.mem.region_alloc(buddy.a, &mut fs, 2) == -22)
+    assert(std.mem.region_read_or(buddy.a, &fs, 3, 0, -9) == -9)
+    let mut short: [int;6] = [0;6]
+    assert(std.mem.region_init(fixed.a, &mut short, 4) == -22)
+    assert(short[0] == 0)
+    assert(std.mem.region_init(std.mem.system_allocator(), &mut short, 1) == -22)
+    assert(std.mem.region_init(buddy.a, &mut short, 3) == -22)
+    assert(std.mem.region_init(fixed.a, &mut short, 9223372036854775807) == -75)
+    assert(short[0] == 0)
+    let mut stack: [int;20] = [0;20]
+    assert(std.mem.region_init(arena.a, &mut stack, 8) == 0)
+    let first = std.mem.region_alloc(arena.a, &mut stack, 1)
+    let second = std.mem.region_alloc(arena.a, &mut stack, 1)
+    assert(std.mem.region_free(arena.a, &mut stack, first) == -16)
+    assert(std.mem.region_free(arena.a, &mut stack, second) == 0)
+    assert(std.mem.region_free(arena.a, &mut stack, first) == 0)
+    return 0
+}

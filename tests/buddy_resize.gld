@@ -1,0 +1,52 @@
+fn right_child_moves() -> int {
+    let a=std.mem.buddy_pool_allocator()
+    let mut s:[int;40]=[0;40]
+    assert(std.mem.region_init(a,&mut s,8)==0)
+    let left=std.mem.region_alloc(a,&mut s,2)
+    let right=std.mem.region_alloc(a,&mut s,2)
+    assert(std.mem.region_write(a,&mut s,right,0,42)==0)
+    assert(std.mem.region_free(a,&mut s,left)==0)
+    let moved=std.mem.region_resize(a,&mut s,right,4)
+    assert(moved>=0 and moved!=right)
+    assert(std.mem.region_size(a,&s,right)==-1)
+    assert(std.mem.region_read_or(a,&s,moved,0,-1)==42)
+    assert(std.mem.region_free(a,&mut s,moved)==0)
+    return 0
+}
+fn occupied_preserves_old() -> int {
+    let a=std.mem.buddy_pool_allocator()
+    let mut s:[int;40]=[0;40]
+    assert(std.mem.region_init(a,&mut s,8)==0)
+    let x=std.mem.region_alloc(a,&mut s,2)
+    let y=std.mem.region_alloc(a,&mut s,2)
+    let z=std.mem.region_alloc(a,&mut s,2)
+    let w=std.mem.region_alloc(a,&mut s,2)
+    assert(std.mem.region_write(a,&mut s,x,0,51)==0)
+    assert(std.mem.region_resize(a,&mut s,x,4)==-12)
+    assert(std.mem.region_read_or(a,&s,x,0,-1)==51)
+    assert(std.mem.region_free(a,&mut s,x)==0)
+    assert(std.mem.region_free(a,&mut s,y)==0)
+    assert(std.mem.region_free(a,&mut s,z)==0)
+    assert(std.mem.region_free(a,&mut s,w)==0)
+    return 0
+}
+fn overflow_preserves_old() -> int {
+    let a=std.mem.buddy_pool_allocator()
+    let mut s:[int;40]=[0;40]
+    assert(std.mem.region_init(a,&mut s,8)==0)
+    s[3]=9223372036854775807
+    let x=std.mem.region_alloc(a,&mut s,2)
+    assert(x>=0)
+    assert(std.mem.region_write(a,&mut s,x,0,62)==0)
+    assert(std.mem.region_resize(a,&mut s,x,8)<0)
+    assert(std.mem.region_size(a,&s,x)==2)
+    assert(std.mem.region_read_or(a,&s,x,0,-1)==62)
+    assert(std.mem.region_free(a,&mut s,x)==0)
+    return 0
+}
+fn main()->int {
+    assert(right_child_moves()==0)
+    assert(occupied_preserves_old()==0)
+    assert(overflow_preserves_old()==0)
+    return 0
+}
