@@ -12,6 +12,18 @@ fn main() -> int {
     assert(bad[1] == 0 and bad[2] == 9223372036854775807)
     let mut alternate:[int;31] = [0;31]
     assert(std.heap.buddy_pool_init(&mut alternate, 8) == 0)
+    // A split node with no allocated descendants is not a valid buddy tree.
+    // Reject it without mutating metadata, rather than reporting exhaustion.
+    alternate[1] = 1
+    assert(std.heap.buddy_pool_alloc(&mut alternate, 8) == -22)
+    assert(std.heap.buddy_pool_free_words(&alternate) == -1)
+    assert(std.heap.buddy_pool_reset(&mut alternate) == -22)
+    assert(alternate[1] == 1 and alternate[3] == 0 and alternate[5] == 0)
+    alternate[3] = 1
+    assert(std.heap.buddy_pool_alloc(&mut alternate, 8) == -22)
+    assert(alternate[1] == 1 and alternate[3] == 1 and alternate[7] == 0 and alternate[9] == 0)
+    alternate[1] = 0
+    alternate[3] = 0
     alternate[16] = 9223372036854775807
     let next_slot = std.heap.buddy_pool_alloc(&mut alternate, 1)
     assert(next_slot == 23 and alternate[16] == 9223372036854775807)

@@ -3355,6 +3355,11 @@ fn __std_heap_buddy_pool_valid(s: &[int]) -> bool {
         let gen = s[2 + i * 2]
         if flag < 0 or flag > 2 or gen < 0 or (flag == 2 and gen == 0) { return false }
         if i >= s[0] - 1 and flag == 1 { return false }
+        // A split must have a live or split descendant in at least one child.
+        // Normal allocation creates the path before returning, and free
+        // coalesces empty siblings. An empty split is corrupted metadata: if
+        // accepted, larger allocations can fail despite all words being free.
+        if flag == 1 and s[1 + (i * 2 + 1) * 2] == 0 and s[1 + (i * 2 + 2) * 2] == 0 { return false }
         if i > 0 and flag != 0 {
             let parent = div_or(i - 1, 2, 0)
             if s[1 + parent * 2] != 1 { return false }
