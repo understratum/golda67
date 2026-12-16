@@ -6613,6 +6613,12 @@ fn __std_mem_pool_runtime_region_capacity(a: Allocator, storage: &[int]) -> int 
 fn __std_mem_pool_runtime_region_reset(a: Allocator, storage: &mut [int]) -> int {
     let metadata = __std_mem_pool_runtime_region_meta_len(a, storage)
     if metadata < 0 { return -22 }
+    // A reset must not silently invalidate outstanding region allocations.
+    // Require a fully coalesced/empty allocator state, regardless of strategy.
+    let capacity = __std_mem_pool_runtime_region_capacity(a, storage)
+    let free = __std_mem_pool_runtime_region_free_words(a, storage)
+    if capacity <= 0 or free < 0 { return -22 }
+    if free != capacity { return -16 }
     let state = storage.slice(1, metadata)
     if a.kind == 4 { return std.heap.ticket_pool_reset(state) }
     if a.kind == 5 { return std.heap.buddy_pool_reset(state) }

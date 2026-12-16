@@ -70,4 +70,4 @@ Verifier требует использовать или передавать п�
 
 ## Общий интерфейс для caller-owned region
 
-`region_init/alloc/free/read_or/write` принимают один backing-срез и общий `Allocator` для fixed, buddy, arena и first-fit. Они сами разделяют метаданные и данные; в arena `free` допускает только LIFO. Это не устраняет возможность подмены или прямого изменения backing и подделки билетов. Контракт и размеры — в `docs/ALLOCATOR_REGION.md`; first-fit подробно описан в `docs/FREELIST_ALLOCATOR.md`.
+`region_init/alloc/free/read_or/write` принимают один backing-срез и общий `Allocator` для fixed, buddy, arena и first-fit. Они сами разделяют метаданные и данные; в arena `free` допускает только LIFO, а `region_reset` теперь отказывает (`-16`), пока есть живые выдачи. Это не устраняет возможность подмены или прямого изменения backing и подделки билетов. Контракт и размеры — в `docs/ALLOCATOR_REGION.md`; first-fit подробно описан в `docs/FREELIST_ALLOCATOR.md`.

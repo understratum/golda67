@@ -9,6 +9,11 @@ fn exercise(c: Client, s: &mut [int], capacity: int) -> int {
     assert(std.mem.region_free_words(c.a, s)==4)
     assert(std.mem.region_write(c.a, s, a, 0, 41)==0)
     assert(std.mem.region_write(c.a, s, b, 0, 42)==0)
+    assert(std.mem.region_reset(c.a, s)==-16)
+    assert(std.mem.region_read_or(c.a, s, a, 0, -1)==41)
+    assert(std.mem.region_read_or(c.a, s, b, 0, -1)==42)
+    assert(std.mem.region_free(c.a, s, b)==0)
+    assert(std.mem.region_free(c.a, s, a)==0)
     assert(std.mem.region_reset(c.a, s)==0)
     assert(std.mem.region_free_words(c.a, s)==8)
     assert(std.mem.region_size(c.a, s, a)==-1)
@@ -50,6 +55,8 @@ fn invalid_metadata(c: Client, s: &mut [int], capacity: int, index: int) -> int 
     assert(s[index]==9)
     s[index]=old
     assert(std.mem.region_size(c.a,s,t)>=2)
+    assert(std.mem.region_reset(c.a,s)==-16)
+    assert(std.mem.region_free(c.a,s,t)==0)
     assert(std.mem.region_reset(c.a,s)==0)
     return 0
 }
@@ -80,6 +87,9 @@ fn fragmented(c: Client, s: &mut [int]) -> int {
     assert(std.mem.region_free(c.a,s,d)==0)
     assert(std.mem.region_free_words(c.a,s)==4)
     assert(std.mem.region_alloc(c.a,s,4)==-12)
+    assert(std.mem.region_reset(c.a,s)==-16)
+    assert(std.mem.region_free(c.a,s,b)==0)
+    assert(std.mem.region_free(c.a,s,e)==0)
     assert(std.mem.region_reset(c.a,s)==0)
     assert(std.mem.region_free_words(c.a,s)==8)
     assert(std.mem.region_size(c.a,s,b)==-1)
