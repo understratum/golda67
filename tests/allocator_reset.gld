@@ -53,6 +53,22 @@ fn invalid_metadata(c: Client, s: &mut [int], capacity: int, index: int) -> int 
     assert(std.mem.region_reset(c.a,s)==0)
     return 0
 }
+fn buddy_empty_split_is_rejected() -> int {
+    let a=std.mem.buddy_pool_allocator()
+    let mut s:[int;40]=[0;40]
+    assert(std.mem.region_init(a,&mut s,8)==0)
+    s[2]=1
+    assert(std.mem.region_alloc(a,&mut s,8)==-22)
+    assert(std.mem.region_capacity(a,&s)==-1)
+    assert(std.mem.region_free_words(a,&s)==-1)
+    assert(std.mem.region_reset(a,&mut s)==-22)
+    assert(s[2]==1 and s[4]==0 and s[6]==0)
+    s[2]=0
+    let t=std.mem.region_alloc(a,&mut s,8)
+    assert(t>=0)
+    assert(std.mem.region_free(a,&mut s,t)==0)
+    return 0
+}
 fn fragmented(c: Client, s: &mut [int]) -> int {
     assert(std.mem.region_init(c.a,s,8)==0)
     let a=std.mem.region_alloc(c.a,s,2)
@@ -84,6 +100,7 @@ fn main()->int {
     assert(exercise(arena,&mut a,8)==0)
     assert(exercise(free,&mut g,8)==0)
     assert(corruption_is_rejected()==0)
+    assert(buddy_empty_split_is_rejected()==0)
     let mut f2:[int;19]=[0;19]
     let mut b2:[int;40]=[0;40]
     let mut a2:[int;24]=[0;24]
