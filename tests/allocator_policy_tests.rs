@@ -368,3 +368,22 @@ fn region_zeroed_clears_reused_capacity_without_disturbing_live_neighbors() {
         }
     }}
 }
+
+#[test]
+fn cleared_region_release_wipes_full_block_and_preserves_failed_release() {
+    let src=include_str!("allocator_clear.gld");
+    for tier in TIERS {for target in [TargetOs::LinuxX86_64,TargetOs::WindowsX86_64,TargetOs::BareMetalX86_64] {
+        let art=golda::compile_source_with_options(src,target,CpuFeatures::baseline(),tier,None)
+            .unwrap_or_else(|e|panic!("{target:?} {tier:?}: {} {}",e.code,e.title));
+        golda::sir_verify::verify_program(&art.program).unwrap();
+        golda::sir_verify::verify_target(&art.program,target).unwrap();
+        #[cfg(all(target_os="linux",target_arch="x86_64"))]
+        if target==TargetOs::LinuxX86_64 {
+            use std::{fs,os::unix::fs::PermissionsExt,process::Command};
+            let path=std::env::temp_dir().join(format!("golda-region-clear-{}-{tier:?}",std::process::id()));
+            fs::write(&path,&art.bytes).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
+            let out=Command::new(&path).output().unwrap();let _=fs::remove_file(&path);
+            assert_eq!(out.status.code(),Some(0),"{tier:?} {}",String::from_utf8_lossy(&out.stderr));
+        }
+    }}
+}

@@ -1,0 +1,45 @@
+struct Client { a: std.mem.Allocator }
+fn exercise(c: Client, storage: &mut [int], capacity: int) -> int {
+    assert(std.mem.region_init(c.a, storage, capacity)==0)
+    let first=std.mem.region_alloc(c.a,storage,3)
+    let last=std.mem.region_alloc(c.a,storage,3)
+    assert(first>=0 and last>=0)
+    let count=std.mem.region_size(c.a,storage,last)
+    let mut i=0
+    while i<count {
+        assert(std.mem.region_write(c.a,storage,last,i,123)==0)
+        i=i+1
+    }
+    assert(std.mem.region_write(c.a,storage,first,0,77)==0)
+    if std.mem.allocator_kind(c.a)==6 {
+        assert(std.mem.region_free_clear(c.a,storage,first)==-16)
+        assert(std.mem.region_read_or(c.a,storage,first,0,-1)==77)
+    }
+    assert(std.mem.region_free_clear(c.a,storage,-1)==-22)
+    assert(std.mem.region_read_or(c.a,storage,last,0,-1)==123)
+    assert(std.mem.region_free_clear(c.a,storage,last)==0)
+    assert(std.mem.region_free_clear(c.a,storage,last)==-2)
+    assert(std.mem.region_read_or(c.a,storage,first,0,-1)==77)
+    let recycled=std.mem.region_alloc(c.a,storage,3)
+    assert(recycled>=0 and recycled!=last)
+    assert(std.mem.region_size(c.a,storage,recycled)==count)
+    i=0
+    while i<count {
+        assert(std.mem.region_read_or(c.a,storage,recycled,i,-1)==0)
+        i=i+1
+    }
+    assert(std.mem.region_free_clear(c.a,storage,recycled)==0)
+    assert(std.mem.region_free_clear(c.a,storage,first)==0)
+    return 0
+}
+fn main()->int {
+    let mut f:[int;19]=[0;19]
+    let mut b:[int;40]=[0;40]
+    let mut a:[int;24]=[0;24]
+    let mut g:[int;27]=[0;27]
+    assert(exercise(new Client {a:std.mem.fixed_pool_allocator(4)},&mut f,2)==0)
+    assert(exercise(new Client {a:std.mem.buddy_pool_allocator()},&mut b,8)==0)
+    assert(exercise(new Client {a:std.mem.arena_allocator()},&mut a,8)==0)
+    assert(exercise(new Client {a:std.mem.freelist_allocator()},&mut g,8)==0)
+    return 0
+}

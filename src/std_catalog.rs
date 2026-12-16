@@ -2597,7 +2597,7 @@ pure fn __std_fmt_max_int_digits(radix: int, digits: int) -> int {
         exported_types: &["Allocator"],
         exported_fns: &["system_allocator", "failing_allocator", "limited_allocator",
                         "allocator_kind", "allocator_limit", "allocator_valid", "allocate", "resize",
-                        "fixed_pool_allocator", "buddy_pool_allocator", "arena_allocator", "freelist_allocator", "pool_init", "pool_alloc", "pool_free", "pool_read_or", "pool_write", "arena_init", "arena_alloc", "arena_pop", "arena_reset", "arena_read_or", "arena_write", "region_init", "region_alloc", "region_alloc_zeroed", "region_free", "region_size", "region_capacity", "region_free_words", "region_reset", "region_resize", "region_read_or", "region_write"],
+                        "fixed_pool_allocator", "buddy_pool_allocator", "arena_allocator", "freelist_allocator", "pool_init", "pool_alloc", "pool_free", "pool_read_or", "pool_write", "arena_init", "arena_alloc", "arena_pop", "arena_reset", "arena_read_or", "arena_write", "region_init", "region_alloc", "region_alloc_zeroed", "region_free", "region_free_clear", "region_size", "region_capacity", "region_free_words", "region_reset", "region_resize", "region_read_or", "region_write"],
         exported_consts: &[],
         golda_source: r#"
 // kind 1: OS-backed, 2: deterministic failure, 3: OS-backed per-request limit.
@@ -6405,7 +6405,7 @@ fn __std_mem_allocator_runtime_resize(a: Allocator, buffer: OwnedBuf, words: int
 // allocation so freestanding programs do not pull in mmap/VirtualAlloc.
 const MEM_POOL_RUNTIME: StdModuleSpec = StdModuleSpec {
     name: "mem_pool_runtime", category: "Internal", summary: "Caller-owned pool dispatch",
-    exported_types: &[], exported_fns: &["pool_init", "pool_alloc", "pool_free", "pool_read_or", "pool_write", "arena_init", "arena_alloc", "arena_pop", "arena_reset", "arena_read_or", "arena_write", "region_init", "region_alloc", "region_alloc_zeroed", "region_free", "region_size", "region_capacity", "region_free_words", "region_reset", "region_resize", "region_read_or", "region_write"], exported_consts: &[],
+    exported_types: &[], exported_fns: &["pool_init", "pool_alloc", "pool_free", "pool_read_or", "pool_write", "arena_init", "arena_alloc", "arena_pop", "arena_reset", "arena_read_or", "arena_write", "region_init", "region_alloc", "region_alloc_zeroed", "region_free", "region_free_clear", "region_size", "region_capacity", "region_free_words", "region_reset", "region_resize", "region_read_or", "region_write"], exported_consts: &[],
     golda_source: r#"
 // The leading marker prevents interpreting a fixed pool as a buddy pool or
 // vice versa. It does not bind tickets to individual pool instances.
@@ -6624,6 +6624,31 @@ fn __std_mem_pool_runtime_region_write(a: Allocator, storage: &mut [int], ticket
     let metadata = __std_mem_pool_runtime_region_meta_len(a, storage)
     if metadata < 0 { return -22 }
     return __std_mem_pool_runtime_pool_write(a, storage.slice(0, metadata), storage.slice(metadata, len(storage)), ticket, index, value)
+}
+
+// Release first, then clear the saved validated data interval. A failing
+// release (including arena non-LIFO) cannot overwrite a live allocation.
+// This clears caller-owned words, not registers, caches or external copies.
+fn __std_mem_pool_runtime_region_free_clear(a: Allocator, storage: &mut [int], ticket: int) -> int {
+    let metadata = __std_mem_pool_runtime_region_meta_len(a, storage)
+    if metadata < 0 { return -22 }
+    let count = __std_mem_pool_runtime_region_size(a, storage, ticket)
+    if count <= 0 { return __std_mem_pool_runtime_region_free(a, storage, ticket) }
+    let state = storage.slice(1, metadata)
+    let mut offset = -1
+    if a.kind == 4 { offset = __std_heap_ticket_pool_offset(state, ticket, 0) }
+    if a.kind == 5 { offset = __std_heap_buddy_pool_offset(state, ticket, 0) }
+    if a.kind == 6 { offset = __std_heap_ticket_arena_offset(state, ticket, 0) }
+    if a.kind == 7 { offset = __std_heap_freelist_offset(state, ticket, 0) }
+    if offset < 0 or offset > len(storage) - metadata or count > len(storage) - metadata - offset { return -22 }
+    let status = __std_mem_pool_runtime_region_free(a, storage, ticket)
+    if status != 0 { return status }
+    let mut i = 0
+    while i < count {
+        storage[metadata + offset + i] = 0
+        i = i + 1
+    }
+    return 0
 }
 
 // Zero every word in the actual capacity, including fixed-block/buddy slack.
@@ -6852,7 +6877,7 @@ pub fn catalog_mangled_fn(ns: &str, fn_name: &str) -> Option<(&'static StdModule
     // Runtime operations are separate from the pure descriptor to keep
     // unused OS allocation helpers out of freestanding builds.
     let m = if ns == "mem" && matches!(fn_name, "allocate" | "resize") { &MEM_ALLOCATOR_RUNTIME }
-        else if ns == "mem" && matches!(fn_name, "pool_init" | "pool_alloc" | "pool_free" | "pool_read_or" | "pool_write" | "arena_init" | "arena_alloc" | "arena_pop" | "arena_reset" | "arena_read_or" | "arena_write" | "region_init" | "region_alloc" | "region_alloc_zeroed" | "region_free" | "region_size" | "region_capacity" | "region_free_words" | "region_reset" | "region_resize" | "region_read_or" | "region_write") { &MEM_POOL_RUNTIME }
+        else if ns == "mem" && matches!(fn_name, "pool_init" | "pool_alloc" | "pool_free" | "pool_read_or" | "pool_write" | "arena_init" | "arena_alloc" | "arena_pop" | "arena_reset" | "arena_read_or" | "arena_write" | "region_init" | "region_alloc" | "region_alloc_zeroed" | "region_free" | "region_free_clear" | "region_size" | "region_capacity" | "region_free_words" | "region_reset" | "region_resize" | "region_read_or" | "region_write") { &MEM_POOL_RUNTIME }
         else { find_module(ns)? };
     if m.exported_fns.contains(&fn_name) {
         Some((m, format!("__std_{}_{}", m.name, fn_name)))

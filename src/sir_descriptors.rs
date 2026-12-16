@@ -38,7 +38,7 @@ pub(crate) fn different_regions(ticket:u16,region:u16)->bool {
     object!=0 && other!=0 && (object!=other || (offset!=0 && other_offset!=0 && offset!=other_offset))
 }
 pub(crate) fn region_ticket_call(name:&str)->bool {
-    matches!(name,"__std_mem_pool_runtime_region_free"|"__std_mem_pool_runtime_region_size"|"__std_mem_pool_runtime_region_read_or"|"__std_mem_pool_runtime_region_write"|"__std_mem_pool_runtime_region_resize")
+    matches!(name,"__std_mem_pool_runtime_region_free"|"__std_mem_pool_runtime_region_free_clear"|"__std_mem_pool_runtime_region_size"|"__std_mem_pool_runtime_region_read_or"|"__std_mem_pool_runtime_region_write"|"__std_mem_pool_runtime_region_resize")
 }
 // Diagnostic only: unknown ranges are not considered disjoint or proven to
 // overlap. These functions do not certify exclusive access or provenance.
