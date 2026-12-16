@@ -4,7 +4,7 @@ import copy
 import io
 import unittest
 from unittest.mock import patch
-from windows_memory_native_gate import validate_native_output, main
+from windows_memory_native_gate import validate_native_output, failure_annotation, main
 
 
 class NativeWindowsGateTests(unittest.TestCase):
@@ -37,6 +37,14 @@ class NativeWindowsGateTests(unittest.TestCase):
         cases.append((0,stdout,wrong,True))
         for args in cases:
             self.assertFalse(all(validate_native_output(*args).values()))
+
+    def test_failure_annotation_escapes_workflow_commands_and_is_bounded(self):
+        text = failure_annotation(101, 'a'*4000 + '\n::warning::spoof', 'error 10%\r\nfailed')
+        self.assertTrue(text.startswith('::error::native gate exit 101'))
+        self.assertIn('%0A::warning::spoof', text)
+        self.assertIn('10%25%0D%0Afailed', text)
+        self.assertNotIn('\n', text)
+        self.assertLess(len(text), 6000)
 
     def test_non_windows_host_fails_before_running_cargo(self):
         with patch('windows_memory_native_gate.sys.platform','linux'), patch('subprocess.run') as run:

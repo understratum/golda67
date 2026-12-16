@@ -10,6 +10,7 @@ import platform
 import re
 import subprocess
 import sys
+from windows_memory_native_gate import failure_annotation
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = ('listing','bounds','open_policy','empty','many','reuse','slots',
@@ -86,6 +87,8 @@ def main():
                    checks=checks,source_hashes=hashes,records=image_records,passed=all(checks.values()))
     (out/'native.json').write_text(json.dumps(receipt,indent=2)+'\n')
     print('WINDOWS DIRECTORY NATIVE','PASS' if receipt['passed'] else 'FAIL',checks)
+    if not receipt['passed'] and os.environ.get('GITHUB_ACTIONS') == 'true':
+        print(failure_annotation(process.returncode, process.stdout, process.stderr))
     return 0 if receipt['passed'] else 1
 
 if __name__ == '__main__': raise SystemExit(main())

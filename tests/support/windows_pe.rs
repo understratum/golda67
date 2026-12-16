@@ -64,3 +64,28 @@ pub fn refuse_calls(b: &mut [u8], name: &str, selected: &[usize]) {
     assert!(!sites.is_empty());
     for &i in selected { let at=sites[i]; b[at..at+6].copy_from_slice(&[0x31,0xc0,0x90,0x90,0x90,0x90]); }
 }
+
+// Fault injection must target the owning-buffer helper, not the first IAT call
+// in the image: unrelated Windows runtime helpers also use VirtualAlloc/Free.
+// Match the complete fixed argument-setup sequence and require exactly one
+// occurrence, so a codegen change fails the test instead of silently patching
+// the wrong call site. These bytes are test instrumentation, not runtime code.
+pub fn refuse_owned_call(b: &mut [u8], call: &str) {
+    let (import, prefix): (&str, &[u8]) = match call {
+        "allocate" => ("VirtualAlloc", &[0x31,0xc9,0x4a,0x8d,0x14,0xed,8,0,0,0,0x41,0xb8,0,0x30,0,0,0x41,0xb9,4,0,0,0]),
+        "free" => ("VirtualFree", &[0x48,0x89,0xf9,0x31,0xd2,0x41,0xb8,0,0x80,0,0]),
+        "resize_old" => ("VirtualFree", &[0x4c,0x89,0xe1,0x31,0xd2,0x41,0xb8,0,0x80,0,0]),
+        "resize_rollback" => ("VirtualFree", &[0x4c,0x89,0xf9,0x31,0xd2,0x41,0xb8,0,0x80,0,0]),
+        _ => panic!("unknown owned-buffer fault site"),
+    };
+    let slot=imports(b).into_iter().find(|(n,_)|n==import).unwrap().1;
+    let (text_rva,text_at,size)=section(b,b".text");
+    let mut sites=Vec::new();
+    for at in text_at+prefix.len()..text_at+size-5 {
+        if &b[at-prefix.len()..at]!=prefix || b[at..at+2]!=[0xff,0x15] {continue;}
+        let disp=i32::from_le_bytes(b[at+2..at+6].try_into().unwrap()) as i64;
+        if text_rva as i64+(at-text_at+6) as i64+disp==slot as i64 {sites.push(at);}
+    }
+    assert_eq!(sites.len(),1,"expected exactly one owned-buffer {call} call site, got {sites:?}");
+    b[sites[0]..sites[0]+6].copy_from_slice(&[0x31,0xc0,0x90,0x90,0x90,0x90]);
+}

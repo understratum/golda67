@@ -29,6 +29,16 @@ def validate_native_output(exit_code, stdout, manifest, stable):
     return checks
 
 
+def failure_annotation(exit_code, stdout, stderr):
+    """Bounded Actions annotation so failure evidence survives unavailable logs.
+
+    The full, unmodified logs remain in the normal job output/artifact. Escape
+    workflow-command control characters so test output cannot forge commands.
+    """
+    detail = f"native gate exit {exit_code}\nstdout tail:\n{stdout[-2500:]}\nstderr tail:\n{stderr[-2500:]}"
+    return '::error::' + detail.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+
+
 def main():
     if sys.platform != 'win32' or platform.machine().lower() not in ('amd64', 'x86_64'):
         print('NATIVE_WINDOWS_REQUIRED: this gate cannot pass on a non-Windows-x86-64 host', file=sys.stderr)
@@ -66,6 +76,8 @@ def main():
                    passed=all(checks.values()))
     (out/'native.json').write_text(json.dumps(receipt,indent=2)+'\n')
     print('WINDOWS MEMORY NATIVE', 'PASS' if receipt['passed'] else 'FAIL', checks)
+    if not receipt['passed'] and os.environ.get('GITHUB_ACTIONS') == 'true':
+        print(failure_annotation(process.returncode, process.stdout, process.stderr))
     return 0 if receipt['passed'] else 1
 
 
