@@ -1,0 +1,45 @@
+struct Client { a: std.mem.Allocator }
+fn run(c: Client, storage: &mut [int], capacity: int) -> int {
+    assert(std.mem.region_init(c.a, storage, capacity) == 0)
+    let kept = std.mem.region_alloc(c.a, storage, 1)
+    assert(kept >= 0)
+    assert(std.mem.region_write(c.a, storage, kept, 0, 42) == 0)
+    let old = std.mem.region_alloc(c.a, storage, 3)
+    assert(old >= 0)
+    let actual = std.mem.region_size(c.a, storage, old)
+    let mut i = 0
+    while i < actual {
+        assert(std.mem.region_write(c.a, storage, old, i, 91) == 0)
+        i = i + 1
+    }
+    assert(std.mem.region_free(c.a, storage, old) == 0)
+    let now = std.mem.region_alloc_zeroed(c.a, storage, 3)
+    assert(now >= 0 and now != old)
+    let size = std.mem.region_size(c.a, storage, now)
+    assert(size == actual)
+    i = 0
+    while i < size {
+        assert(std.mem.region_read_or(c.a, storage, now, i, -1) == 0)
+        i = i + 1
+    }
+    assert(std.mem.region_read_or(c.a, storage, kept, 0, -1) == 42)
+    let remaining = std.mem.region_free_words(c.a, storage)
+    assert(std.mem.region_alloc_zeroed(c.a, storage, 0) == -22)
+    assert(std.mem.region_alloc_zeroed(c.a, storage, 999) == -12)
+    assert(std.mem.region_free_words(c.a, storage) == remaining)
+    assert(std.mem.region_read_or(c.a, storage, kept, 0, -1) == 42)
+    assert(std.mem.region_free(c.a, storage, now) == 0)
+    assert(std.mem.region_free(c.a, storage, kept) == 0)
+    return 0
+}
+fn main() -> int {
+    let mut f: [int;19] = [0;19]
+    let mut b: [int;40] = [0;40]
+    let mut a: [int;24] = [0;24]
+    let mut g: [int;27] = [0;27]
+    assert(run(new Client {a:std.mem.fixed_pool_allocator(4)}, &mut f, 2) == 0)
+    assert(run(new Client {a:std.mem.buddy_pool_allocator()}, &mut b, 8) == 0)
+    assert(run(new Client {a:std.mem.arena_allocator()}, &mut a, 8) == 0)
+    assert(run(new Client {a:std.mem.freelist_allocator()}, &mut g, 8) == 0)
+    return 0
+}

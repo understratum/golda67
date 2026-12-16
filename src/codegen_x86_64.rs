@@ -7996,11 +7996,6 @@ impl CodegenX86_64 {
                     StdFn::HostTruncate|StdFn::HostWriteByte=>self.emit(&[0x5e,0x5f]),
                     _=>self.code.push(0x5f),
                 }
-                // Windows __rt_host_mkdir accepts only mode == 0 (default inherited
-                // DACL; no POSIX permission mapping). Force mode to 0 on Windows.
-                if self.target == TargetOs::WindowsX86_64 && matches!(sfn, StdFn::HostMkdir) {
-                    self.emit(&[0x31, 0xD2]); // xor edx, edx (mode = 0)
-                }
                 // Windows has no POSIX permission bits and no __rt_host_chmod
                 // helper: make chmod a successful no-op instead of failing to
                 // link. POSIX mode is only meaningful on Linux.

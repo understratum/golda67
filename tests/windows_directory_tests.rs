@@ -159,10 +159,10 @@ fn native_windows_executes_directory_images_and_compares_independent_names(){
    for name in ["данные 😀.bin","plain.txt"]{fs::write(target.join(name),b"keep").unwrap();expected.insert(name.to_string());}
    fs::create_dir(target.join("empty")).unwrap();expected.insert("empty".into());
    let junction=if image.case=="listing"{target.join("junction")}else{dir.join("junction")};
-   let result=std::process::Command::new("cmd").args(["/D","/C","mklink","/J"]).arg(&junction).arg(dir.join("empty")).output().unwrap();assert!(result.status.success(),"{:?}",result);
+   let result=std::process::Command::new("cmd").args(["/D","/C","mklink","/J"]).arg(junction.to_string_lossy().replace('/', "\\")).arg(dir.join("empty").to_string_lossy().replace('/', "\\")).output().unwrap();assert!(result.status.success(),"{:?}",result);
    expected.insert("junction".into());
    if image.case=="open_policy"{
-    fs::create_dir(dir.join("gone")).unwrap();let result=std::process::Command::new("cmd").args(["/D","/C","mklink","/J"]).arg(dir.join("dangling")).arg(dir.join("gone")).output().unwrap();assert!(result.status.success(),"{:?}",result);fs::remove_dir(dir.join("gone")).unwrap();
+    fs::create_dir(dir.join("gone")).unwrap();let result=std::process::Command::new("cmd").args(["/D","/C","mklink","/J"]).arg(dir.join("dangling").to_string_lossy().replace('/', "\\")).arg(dir.join("gone").to_string_lossy().replace('/', "\\")).output().unwrap();assert!(result.status.success(),"{:?}",result);fs::remove_dir(dir.join("gone")).unwrap();
    }
   }
   if image.case=="many"{fs::create_dir(dir.join("many")).unwrap();for i in 0..900{let name=format!("file-{i:04}-данные😀.bin");fs::write(dir.join("many").join(&name),[]).unwrap();expected.insert(name);}}

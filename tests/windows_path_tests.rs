@@ -122,7 +122,7 @@ fn native_windows_executes_path_images_and_checks_namespace(){
   if image.case=="identity"{fs::write(dir.join("same.bin"),[0,90,255,13,10,71]).unwrap();fs::hard_link(dir.join("same.bin"),dir.join("alias.bin")).unwrap();fs::write(dir.join("other.bin"),[0,90,255,13,10,71]).unwrap();}
   if image.case=="junction" || image.case=="broken_junction"{
    fs::create_dir(dir.join("target")).unwrap();fs::write(dir.join("target/keep.bin"),b"untouched").unwrap();
-   let link=std::process::Command::new("cmd").args(["/D","/C","mklink","/J"]).arg(dir.join("link")).arg(dir.join("target")).output().unwrap();assert!(link.status.success(),"junction fixture: {:?}",link);
+   let link=std::process::Command::new("cmd").args(["/D","/C","mklink","/J"]).arg(dir.join("link").to_string_lossy().replace('/', "\\")).arg(dir.join("target").to_string_lossy().replace('/', "\\")).output().unwrap();assert!(link.status.success(),"junction fixture: {:?}",link);
    if image.case=="broken_junction"{fs::remove_dir_all(dir.join("target")).unwrap();}
   }
   let result=std::process::Command::new(&image.path).current_dir(&dir).output().unwrap();assert_eq!(result.status.code(),Some(0),"{} {:?}",image.name,result.stderr);assert!(result.stderr.is_empty(),"{}",image.name);

@@ -10,7 +10,7 @@ from pathlib import Path
 from optimizer_baremetal_emulation import run_baremetal, run_windows_emulated
 
 compiler=Path(sys.argv[1]).resolve(strict=True)
-sources=[Path(__file__).with_name(name).resolve() for name in ('word_arena.gld','word_pool.gld','ticket_pool.gld','buddy_pool.gld','allocator_pool_dispatch.gld','ticket_arena.gld','allocator_region.gld','freelist.gld','allocator_resize.gld','buddy_resize.gld','allocator_reset.gld')]
+sources=[Path(__file__).with_name(name).resolve() for name in ('word_arena.gld','word_pool.gld','ticket_pool.gld','buddy_pool.gld','allocator_pool_dispatch.gld','ticket_arena.gld','allocator_region.gld','freelist.gld','allocator_resize.gld','buddy_resize.gld','allocator_reset.gld','allocator_zeroed.gld')]
 with tempfile.TemporaryDirectory(prefix='golda-arena-') as temp:
     for source in sources:
         for target,run in [('baremetal',run_baremetal),('windows-x86_64',run_windows_emulated)]:

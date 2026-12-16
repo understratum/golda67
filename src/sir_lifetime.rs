@@ -496,7 +496,7 @@ impl Model<'_,'_> {
                 let mut ticket_result_origin=0;
                 if let SirExpr::Call {func_name,args}=e {
                     let callee=self.funcs[func_name.as_str()];
-                    let is_region_alloc=matches!(func_name.as_str(),"__std_mem_pool_runtime_region_alloc"|"__std_mem_pool_runtime_region_resize");
+                    let is_region_alloc=matches!(func_name.as_str(),"__std_mem_pool_runtime_region_alloc"|"__std_mem_pool_runtime_region_alloc_zeroed"|"__std_mem_pool_runtime_region_resize");
                     let is_region_ticket=matches!(func_name.as_str(),"__std_mem_pool_runtime_region_free"|"__std_mem_pool_runtime_region_size"|"__std_mem_pool_runtime_region_read_or"|"__std_mem_pool_runtime_region_write"|"__std_mem_pool_runtime_region_resize");
                     if is_region_alloc || is_region_ticket {
                         if let Some(index)=callee.params.iter().position(|(_,ty,_)|matches!(ty,Type::Slice {..})) {

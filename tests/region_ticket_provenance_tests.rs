@@ -57,3 +57,12 @@ fn untracked_large_offsets_do_not_produce_false_provenance_errors(){
         compile(source,target,OptTier::O0).unwrap_or_else(|e|panic!("{target:?} {e:?}"));
     }
 }
+
+#[test]
+fn zeroed_allocation_preserves_ticket_diagnostics() {
+    let source=format!("fn main()->int {{\n{SETUP}\nlet z=std.mem.region_alloc_zeroed(a,&mut x,1)\nreturn std.mem.region_write(a,&mut y,z,0,9)\n}}");
+    for target in [TargetOs::LinuxX86_64,TargetOs::WindowsX86_64,TargetOs::BareMetalX86_64] {
+        let e=compile(&source,target,OptTier::O0).err().expect("wrong region accepted");
+        assert!(e.title.contains("region ticket belongs to a different local backing object"),"{target:?} {e:?}");
+    }
+}
