@@ -5481,7 +5481,8 @@ fn test_sched_and_channels_cross_compile_to_windows() {
             let c = std.chan.create()
             std.chan.send(&c, 99)
             let got = std.chan.receive(&c)
-            std.chan.close(c)
+            let closed = std.chan.close(c)
+            std.chan.free(closed)
             if s != 0 { return 1 }
             if v != 11 { return 2 }
             if got != 99 { return 3 }
@@ -5565,7 +5566,8 @@ fn test_sched_and_channels_cross_compile_to_baremetal() {
             let c = std.chan.create()
             std.chan.send(&c, 99)
             let got = std.chan.receive(&c)
-            std.chan.close(c)
+            let closed = std.chan.close(c)
+            std.chan.free(closed)
             if s != 0 { return 1 }
             if v != 11 { return 2 }
             if got != 99 { return 3 }

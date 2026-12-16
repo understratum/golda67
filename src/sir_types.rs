@@ -103,6 +103,17 @@ impl<'a> Checker<'a> {
                     ParReduce {..}=>{compatible(c[3],c[2],self.f)?;c[2]},
                     StdCall {func,args}=>{
                         use crate::intrinsic_contracts::ResultKind as R;
+                        // These handle consumers use erased machine-word ABI
+                        // signatures, but must not accept arbitrary integers
+                        // or a handle from the other runtime table.
+                        let valid_handle=match func {
+                            StdFn::SchedFree=>matches!(c[0],Ty::Decl(Type::Future(..))),
+                            StdFn::SchedCancel=>matches!(c[0],Ty::Decl(Type::Future(_,FuturePhase::Pending|FuturePhase::Scheduled))),
+                            StdFn::ChanFree=>matches!(c[0],Ty::Decl(Type::Chan(..))),
+                            StdFn::ChanClose=>matches!(c[0],Ty::Decl(Type::Chan(_,ChanPhase::Open))),
+                            _=>true,
+                        };
+                        if !valid_handle{return Err(err(self.f,"invalid scheduler or channel handle type/phase"));}
                         match func {
                             StdFn::TryResizeBuf=>{
                                 match normalize(c[2]) {Ty::Slice(Some(Type::Int(_)),true)=>{},_=>return Err(err(self.f,"resize status requires mutable signed int64 slice"))}
