@@ -27,6 +27,51 @@ impl Value {
 #[derive(Clone)]
 struct State {values:Vec<Value>,memory:Vec<Value>,fields:Vec<Value>,pairs:Vec<bool>,local_pairs:Vec<bool>,returned:bool,heap:HashMap<usize,Vec<Value>>,heap_live:u128,live:u128,generations:u128,bytes:crate::sir_byte_masks::Facts}
 fn error(f:&SirFunc,msg:&str)->Diagnostic {Diagnostic::error("E0901",format!("resource lifetime in `{}`: {msg}",f.name),f.span,"invalid linear owner or borrowed-alias lifetime")}
+// Only recognize side-effect-free forwarding wrappers whose body consists of
+// parameter aggregate reconstruction and a single tail call. No statement or
+// expression that can branch, mutate, project a slice or compute a ticket is
+// treated as proof. Depth bounds both recursion and cycles. Unknown wrappers
+// keep the existing conservative best-effort behavior.
+fn forwarded_region_pair(funcs:&HashMap<&str,&SirFunc>,name:&str,depth:usize)->Option<(usize,usize)> {
+    if depth>12 {return None;}
+    let f=*funcs.get(name)?;
+    if crate::sir_descriptors::region_ticket_call(name) {
+        let index=f.params.iter().position(|(_,ty,_)|matches!(ty,Type::Slice {..}))?;
+        return (index+1<f.params.len()).then_some((index,index+1));
+    }
+    let (last,prologue)=f.body.split_last()?;
+    let SirStmt::Return(Some(SirExpr::Call {func_name,args}))=last else{return None};
+    for stmt in prologue {
+        let SirStmt::Let {slot,init:SirExpr::StructLit {slot:struct_slot,fields}}=stmt else{return None};
+        if slot!=struct_slot || f.params.iter().any(|(_,_,p)|p==slot) || !fields.iter().all(|e|matches!(e,SirExpr::Var(s) if f.params.iter().any(|(_,_,p)|p==s))) {return None;}
+    }
+    if !args.iter().all(|arg|matches!(arg,SirExpr::Var(_)|SirExpr::Int(_)|SirExpr::FieldLoad {..})) {return None;}
+    let (region,ticket)=forwarded_region_pair(funcs,func_name,depth+1)?;
+    let (SirExpr::Var(rs),SirExpr::Var(ts))=(args.get(region)?,args.get(ticket)?) else{return None};
+    let region=f.params.iter().position(|(_,_,slot)|slot==rs)?;
+    let ticket=f.params.iter().position(|(_,_,slot)|slot==ts)?;
+    Some((region,ticket))
+}
+// Complementary direct forwarding proof for a wrapper's returned allocation.
+// This cannot establish validity, uniqueness, or what happens in unsupported
+// wrappers; it only carries an exact known backing identity for diagnostics.
+fn forwarded_region_result(funcs:&HashMap<&str,&SirFunc>,name:&str,depth:usize)->Option<usize> {
+    if depth>12 {return None;}
+    let f=*funcs.get(name)?;
+    if matches!(name,"__std_mem_pool_runtime_region_alloc"|"__std_mem_pool_runtime_region_alloc_zeroed"|"__std_mem_pool_runtime_region_resize") {
+        return f.params.iter().position(|(_,ty,_)|matches!(ty,Type::Slice {..}));
+    }
+    let (last,prologue)=f.body.split_last()?;
+    let SirStmt::Return(Some(SirExpr::Call {func_name,args}))=last else{return None};
+    for stmt in prologue {
+        let SirStmt::Let {slot,init:SirExpr::StructLit {slot:struct_slot,fields}}=stmt else{return None};
+        if slot!=struct_slot || f.params.iter().any(|(_,_,p)|p==slot) || !fields.iter().all(|e|matches!(e,SirExpr::Var(s) if f.params.iter().any(|(_,_,p)|p==s))) {return None;}
+    }
+    if !args.iter().all(|arg|matches!(arg,SirExpr::Var(_)|SirExpr::Int(_)|SirExpr::FieldLoad {..})) {return None;}
+    let index=forwarded_region_result(funcs,func_name,depth+1)?;
+    let SirExpr::Var(slot)=args.get(index)? else{return None};
+    f.params.iter().position(|(_,_,p)|p==slot)
+}
 struct Model<'a,'e> {
     allocation_pool:u128,heap_budget:usize,
     effects:&'e crate::sir_effects::Summaries<'a>,
@@ -497,31 +542,33 @@ impl Model<'_,'_> {
                 if let SirExpr::Call {func_name,args}=e {
                     let callee=self.funcs[func_name.as_str()];
                     let is_region_alloc=matches!(func_name.as_str(),"__std_mem_pool_runtime_region_alloc"|"__std_mem_pool_runtime_region_alloc_zeroed"|"__std_mem_pool_runtime_region_resize");
-                    let is_region_ticket=matches!(func_name.as_str(),"__std_mem_pool_runtime_region_free"|"__std_mem_pool_runtime_region_size"|"__std_mem_pool_runtime_region_read_or"|"__std_mem_pool_runtime_region_write"|"__std_mem_pool_runtime_region_resize");
+                    let is_region_ticket=crate::sir_descriptors::region_ticket_call(func_name);
                     if is_region_alloc || is_region_ticket {
                         if let Some(index)=callee.params.iter().position(|(_,ty,_)|matches!(ty,Type::Slice {..})) {
-                            // Compact diagnostic identity: low byte is a known
-                            // singleton object; high byte is its exact word
-                            // offset plus one, if it fits. An unknown offset
-                            // must not be treated as proof of a mismatch.
-                            let region=state.values[self.id(&args[index])].descriptor.map_or(0,|d|{
-                                if d.object!=1 && d.object.count_ones()==1 {
-                                    let object=(d.object.trailing_zeros()+1) as u16;
-                                    let offset=d.offset.and_then(|bytes| {
-                                        if bytes%8==0 && bytes/8<255 {Some((bytes/8+1) as u16)}else{None}
-                                    }).unwrap_or(0);
-                                    object|(offset<<8)
-                                }else{0}
-                            });
+                            let region=crate::sir_descriptors::region_identity(state.values[self.id(&args[index])].descriptor);
                             if check && is_region_ticket && index+1<args.len() {
                                 let ticket=state.values[self.id(&args[index+1])].ticket_origin;
-                                let object=ticket&255;let other=region&255;
-                                let offset=ticket>>8;let other_offset=region>>8;
-                                if object!=0 && other!=0 && (object!=other || (offset!=0 && other_offset!=0 && offset!=other_offset)) {
+                                if crate::sir_descriptors::different_regions(ticket,region) {
                                     return Err(error(self.f,"region ticket belongs to a different local backing object or offset"));
                                 }
                             }
                             if is_region_alloc {ticket_result_origin=region;}
+                        }
+                    }
+                    if !is_region_alloc && callee.params.iter().any(|(_,t,_)|matches!(t,Type::Slice {..})) && matches!(callee.ret_ty,Type::Int(_)) {
+                        if let Some(index)=forwarded_region_result(self.funcs,func_name,0) {
+                            if let Some(arg)=args.get(index) {ticket_result_origin=crate::sir_descriptors::region_identity(state.values[self.id(arg)].descriptor);}
+                        }
+                    }
+                    if check && !is_region_ticket && args.iter().any(|a|state.values[self.id(a)].ticket_origin!=0) {
+                        if let Some((region,ticket))=forwarded_region_pair(self.funcs,func_name,0) {
+                            if let (Some(r),Some(t))=(args.get(region),args.get(ticket)) {
+                                let origin=state.values[self.id(t)].ticket_origin;
+                                let backing=crate::sir_descriptors::region_identity(state.values[self.id(r)].descriptor);
+                                if crate::sir_descriptors::different_regions(origin,backing) {
+                                    return Err(error(self.f,"region ticket belongs to a different local backing object or offset"));
+                                }
+                            }
                         }
                     }
                     if check&&callee.params.iter().any(|(_,t,_)|matches!(t,Type::Sret(_)))&&!self.precise_calls.contains(&std::ptr::from_ref(e)){return Err(error(self.f,"output call requires an explicitly sequenced statement, not sibling evaluation-order speculation"));}

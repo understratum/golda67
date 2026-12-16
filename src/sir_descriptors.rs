@@ -23,6 +23,23 @@ pub(crate) struct Descriptor {
     /// Identity of this descriptor's current length snapshot, not a numeric IR annotation.
     pub token:Option<usize>,
 }
+// Compact, best-effort identity for a known local region start. This is
+// diagnostic only; a zero component means unknown, never a safety proof.
+pub(crate) fn region_identity(d:Option<Descriptor>)->u16 {
+    d.map_or(0,|d|{
+        if d.object==1 || d.object.count_ones()!=1 {return 0;}
+        let object=(d.object.trailing_zeros()+1) as u16;
+        let offset=d.offset.and_then(|bytes|if bytes%8==0 && bytes/8<255 {Some((bytes/8+1) as u16)}else{None}).unwrap_or(0);
+        object|(offset<<8)
+    })
+}
+pub(crate) fn different_regions(ticket:u16,region:u16)->bool {
+    let object=ticket&255;let other=region&255;let offset=ticket>>8;let other_offset=region>>8;
+    object!=0 && other!=0 && (object!=other || (offset!=0 && other_offset!=0 && offset!=other_offset))
+}
+pub(crate) fn region_ticket_call(name:&str)->bool {
+    matches!(name,"__std_mem_pool_runtime_region_free"|"__std_mem_pool_runtime_region_size"|"__std_mem_pool_runtime_region_read_or"|"__std_mem_pool_runtime_region_write"|"__std_mem_pool_runtime_region_resize")
+}
 // Diagnostic only: unknown ranges are not considered disjoint or proven to
 // overlap. These functions do not certify exclusive access or provenance.
 pub(crate) fn is_pool_write(name:&str)->bool {
