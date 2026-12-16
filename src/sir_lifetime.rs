@@ -11,7 +11,7 @@ pub(crate) enum Event<'a> {
     Vector {dst:usize,a:usize,b:Option<usize>,read_dst:bool,len:Option<usize>,count:usize,reduction:bool}, Select(&'a SirExpr,&'a SirExpr,&'a SirExpr), Return(&'a SirExpr), Tail(&'a [SirExpr]), Reenter, Exit,
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
-struct Value { shared:u128,loans:u128, invalid:bool, places:u128, reads:u128, moves:u128, length_clean:bool, length_places:u128, length_loans:u128, length_shared:u128, descriptor:Option<Descriptor>, number:Option<i64>, length_token:Option<usize>, unproved_address:bool, ticket_origin:u8 }
+struct Value { shared:u128,loans:u128, invalid:bool, places:u128, reads:u128, moves:u128, length_clean:bool, length_places:u128, length_loans:u128, length_shared:u128, descriptor:Option<Descriptor>, number:Option<i64>, length_token:Option<usize>, unproved_address:bool, ticket_origin:u16 }
 impl Default for Value {
     fn default()->Self {Self {shared:0,loans:0,invalid:false,places:0,reads:0,moves:0,length_clean:true,length_places:0,length_loans:0,length_shared:0,descriptor:None,number:None,length_token:None,unproved_address:false,ticket_origin:0}}
 }
@@ -500,16 +500,25 @@ impl Model<'_,'_> {
                     let is_region_ticket=matches!(func_name.as_str(),"__std_mem_pool_runtime_region_free"|"__std_mem_pool_runtime_region_size"|"__std_mem_pool_runtime_region_read_or"|"__std_mem_pool_runtime_region_write"|"__std_mem_pool_runtime_region_resize");
                     if is_region_alloc || is_region_ticket {
                         if let Some(index)=callee.params.iter().position(|(_,ty,_)|matches!(ty,Type::Slice {..})) {
-                            // A compact singleton object ID keeps the verifier
-                            // state budget unchanged. Different subregions of
-                            // the same object remain intentionally unknown.
+                            // Compact diagnostic identity: low byte is a known
+                            // singleton object; high byte is its exact word
+                            // offset plus one, if it fits. An unknown offset
+                            // must not be treated as proof of a mismatch.
                             let region=state.values[self.id(&args[index])].descriptor.map_or(0,|d|{
-                                if d.object!=1 && d.object.count_ones()==1 {(d.object.trailing_zeros()+1) as u8}else{0}
+                                if d.object!=1 && d.object.count_ones()==1 {
+                                    let object=(d.object.trailing_zeros()+1) as u16;
+                                    let offset=d.offset.and_then(|bytes| {
+                                        if bytes%8==0 && bytes/8<255 {Some((bytes/8+1) as u16)}else{None}
+                                    }).unwrap_or(0);
+                                    object|(offset<<8)
+                                }else{0}
                             });
                             if check && is_region_ticket && index+1<args.len() {
                                 let ticket=state.values[self.id(&args[index+1])].ticket_origin;
-                                if ticket!=0 && region!=0 && ticket!=region {
-                                    return Err(error(self.f,"region ticket belongs to a different local backing object"));
+                                let object=ticket&255;let other=region&255;
+                                let offset=ticket>>8;let other_offset=region>>8;
+                                if object!=0 && other!=0 && (object!=other || (offset!=0 && other_offset!=0 && offset!=other_offset)) {
+                                    return Err(error(self.f,"region ticket belongs to a different local backing object or offset"));
                                 }
                             }
                             if is_region_alloc {ticket_result_origin=region;}
