@@ -74,7 +74,7 @@ impl<'a> Graph<'a> {
             },
             SirExpr::Select {then_val,..}=>e=then_val,
             SirExpr::StdCall {func:StdFn::BlackBox,args}=>e=&args[0],
-            SirExpr::StdCall {func,..}=>return matches!(func.signature().result,crate::intrinsic_contracts::ResultKind::Owned|crate::intrinsic_contracts::ResultKind::Dma|crate::intrinsic_contracts::ResultKind::Flight|crate::intrinsic_contracts::ResultKind::Device),
+            SirExpr::StdCall {func,..}=>return matches!(func.signature().result,crate::intrinsic_contracts::ResultKind::Owned|crate::intrinsic_contracts::ResultKind::Dma|crate::intrinsic_contracts::ResultKind::Flight|crate::intrinsic_contracts::ResultKind::Device|crate::intrinsic_contracts::ResultKind::Irq|crate::intrinsic_contracts::ResultKind::Future|crate::intrinsic_contracts::ResultKind::Chan),
             _=>return false,
         }}
     }

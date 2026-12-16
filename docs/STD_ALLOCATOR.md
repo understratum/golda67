@@ -41,6 +41,9 @@ fn main() -> int {
 
 ## Проверка
 
+Verifier требует использовать или передавать потребителю временные линейные результаты, включая `OwnedBuf`, IRQ, `Future` и `Chan`; операции scheduler/channel также проверяют тип и допустимую фазу handle. Это защищает существующие линейные значения, но **не** делает целочисленные region tickets линейными владельцами и не добавляет поддержку линейных полей структур.
+
+
 `tests/allocator_policy_tests.rs` проверяет передачу через аргументы/структуры, владельцев и ошибки O0–O3 на Linux, проверку SIR Windows и bare-metal rejection; `tests/allocator_baremetal_emulation.py` исполняет тесты word arena и word pool на bare-metal и Windows x86 instruction emulators, без физического оборудования. Проверки прежних `std.heap` — в `docs/STD_HEAP.md`.
 
 Полный Linux-прогон `cargo test --offline --no-fail-fast -- --test-threads=1`: **1731 passed / 9 failed** — те же девять ранее известных отказов, что перечислены в `docs/OPTIMIZER_VALIDATION.md`. Новые тесты политики и двух планировщиков прошли; дополнительные проверки use-after-move и алиасинга отдельно повторены после общего прогона на том этапе. Инструкционная эмуляция арены и пула прошла для bare metal и Windows на O0–O3 (16 сочетаний); настоящие Windows и bare metal этим не проверялись.

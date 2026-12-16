@@ -125,6 +125,32 @@ fn exhaustive_small_direct_owner_traces_match_independent_state_machine(){
     }
 }
 #[test]
+fn exhaustive_owner_diamonds_match_path_sensitive_reference_model(){
+    // Two instructions per branch, then one after the join. Check all paths
+    // independently: a live owner at any exit, an overwrite, or a read/free
+    // after a move makes the whole program invalid.
+    fn step(op:usize,live:&mut bool,valid:&mut bool)->SirStmt {
+        match op {
+            0=>expr(SirExpr::Int(0)),
+            1=>{*valid &= !*live;*live=true;bind(0,alloc())},
+            2=>{*valid &= *live;expr(call(StdFn::BufLen,vec![var(0)]))},
+            3=>{*valid &= *live;*live=false;free(0)},
+            _=>unreachable!(),
+        }
+    }
+    for encoded in 0..4usize.pow(5){
+        let mut code=encoded;let mut ops=[0;5];for op in &mut ops{*op=code%4;code/=4;}
+        let mut a=false;let mut b=false;let mut va=true;let mut vb=true;
+        let then_body=vec![step(ops[0],&mut a,&mut va),step(ops[1],&mut a,&mut va)];
+        let else_body=vec![step(ops[2],&mut b,&mut vb),step(ops[3],&mut b,&mut vb)];
+        let suffix=step(ops[4],&mut a,&mut va);let _=step(ops[4],&mut b,&mut vb);
+        let valid=va&&vb&&!a&&!b;
+        let p=program(vec![Type::OwnedBuf],vec![SirStmt::If{cond:SirExpr::Bool(true),then_body,else_body},suffix,ret()]);
+        let result=verify_program(&p);
+        assert_eq!(result.is_ok(),valid,"diamond trace {encoded}: {result:?}");
+    }
+}
+#[test]
 fn an_old_alias_stays_invalid_across_a_loop_reborrow_site(){
     let p=program(vec![Type::OwnedBuf,slice(),slice()],vec![bind(0,alloc()),bind(1,view(0)),SirStmt::While{cond:SirExpr::Bool(true),body:vec![free(0),bind(0,alloc()),bind(2,view(0)),sum(1),SirStmt::Assign{slot:1,val:var(2)}]},free(0),ret()]);bad(&p);
 }
@@ -148,6 +174,36 @@ fn unowned_resource_temporaries_are_not_silently_leaked(){
     good(&program(vec![],vec![expr(call(StdFn::FreeBuf,vec![alloc()])),ret()]));
 }
 
+#[test]
+fn every_linear_intrinsic_result_requires_a_consumer(){
+    let future=||call(StdFn::SchedSpawn,vec![SirExpr::Int(1),SirExpr::Int(7)]);
+    let channel=||call(StdFn::ChanCreate,vec![]);
+    let irq=||call(StdFn::IrqClaim,vec![SirExpr::Int(1)]);
+    for value in [future(),call(StdFn::IoFuture,vec![SirExpr::Int(3)]),channel(),irq(),
+        call(StdFn::IrqFuture,vec![irq()]),call(StdFn::BlackBox,vec![future()]),
+        call(StdFn::SchedCancel,vec![future()]),call(StdFn::ChanClose,vec![channel()])] {
+        bad(&program(vec![],vec![expr(value),ret()]));
+    }
+    for value in [
+        call(StdFn::SchedFree,vec![future()]),
+        call(StdFn::SchedFree,vec![call(StdFn::SchedCancel,vec![future()])]),
+        call(StdFn::ChanFree,vec![channel()]),
+        call(StdFn::ChanFree,vec![call(StdFn::ChanClose,vec![channel()])]),
+        call(StdFn::IrqRelease,vec![irq()]),
+    ] {good(&program(vec![],vec![expr(value),ret()]));}
+}
+#[test]
+fn scheduler_and_channel_consumers_reject_wrong_handle_types(){
+    let future=||call(StdFn::SchedSpawn,vec![SirExpr::Int(1),SirExpr::Int(7)]);
+    let channel=||call(StdFn::ChanCreate,vec![]);
+    for value in [call(StdFn::SchedFree,vec![SirExpr::Int(0)]),call(StdFn::ChanFree,vec![SirExpr::Int(0)]),
+        call(StdFn::SchedFree,vec![channel()]),call(StdFn::ChanFree,vec![future()]),
+        call(StdFn::SchedCancel,vec![channel()]),call(StdFn::ChanClose,vec![future()]),
+        call(StdFn::SchedCancel,vec![call(StdFn::SchedCancel,vec![future()])]),
+        call(StdFn::ChanClose,vec![call(StdFn::ChanClose,vec![channel()])])] {
+        assert!(verify_program(&program(vec![],vec![expr(value),ret()])).is_err());
+    }
+}
 #[test]
 fn tail_reentry_transfers_ownership_into_fresh_parameter_state(){
     let mut p=program(vec![Type::OwnedBuf,Type::Bool],vec![SirStmt::If{cond:var(1),then_body:vec![free(0),ret()],else_body:vec![SirStmt::TailCallSelf{args:vec![var(0),SirExpr::Bool(true)]}]}]);
