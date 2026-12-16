@@ -105,6 +105,42 @@ fn metadata_cycles_unknown_types_widths_and_overflow_fail_closed(){
     let mut p=base.clone();p.funcs[0].locals.push(local("short",Type::Str,1));bad(&p,"storage smaller");
     let mut p=base;p.funcs[0].locals.push(local("retired",Type::int(),0));p.funcs[0].body[0]=ret(SirExpr::Var(0));bad(&p,"retired");
 }
+#[test]
+fn future_result_metadata_obeys_layout_limits_and_linear_field_guards(){
+    use golda::sir_verify::{verify_program_with_limits,VerificationLimits};
+    let base=program(function("main",Type::int(),vec![],vec![ret(SirExpr::Int(0))]));
+    let future=|inner|Type::Future(Box::new(inner),FuturePhase::Pending);
+    let mut valid=base.clone();valid.funcs[0].locals.push(local("future",future(Type::int()),1));
+    verify_program(&valid).unwrap();
+    for inner in [Type::BitInt{signed:false,bits:0},Type::Struct("missing".into()),Type::Enum("missing".into())] {
+        let mut p=base.clone();p.funcs[0].locals.push(local("future",future(inner),1));bad(&p,"");
+    }
+    let mut nested=Type::int();for _ in 0..20{nested=future(nested);}
+    let mut p=base.clone();p.funcs[0].locals.push(local("nested",nested,1));
+    let e=verify_program_with_limits(&p,VerificationLimits{max_nodes:1000,max_depth:8}).expect_err("future nesting bypassed metadata depth limit");
+    assert!(e.title.contains("type metadata nesting limit"),"{e:?}");
+    let mut cyclic=base.clone();cyclic.structs.push(StructDef{span:Span::new(0,0),name:"S".into(),fields:vec![("f".into(),future(Type::Struct("S".into())))]});
+    bad(&cyclic,"cyclic");
+    let mut field=base.clone();field.structs.push(StructDef{span:Span::new(0,0),name:"S".into(),fields:vec![("owner".into(),future(Type::int()))]});
+    bad(&field,"linear resource fields");
+    let mut array=base;array.funcs[0].locals.push(local("owners",Type::Array(Box::new(future(Type::int())),2),2));
+    bad(&array,"linear resource elements");
+}
+#[test]
+fn channel_payload_metadata_is_checked_and_bounded(){
+    use golda::sir_verify::{verify_program_with_limits,VerificationLimits};
+    let base=program(function("main",Type::int(),vec![],vec![ret(SirExpr::Int(0))]));
+    let channel=|inner|Type::Chan(Box::new(inner),ChanPhase::Open);
+    let mut valid=base.clone();valid.funcs[0].locals.push(local("channel",channel(Type::int()),1));verify_program(&valid).unwrap();
+    for inner in [Type::BitInt{signed:false,bits:0},Type::Struct("missing".into()),Type::Enum("missing".into())] {
+        let mut p=base.clone();p.funcs[0].locals.push(local("channel",channel(inner),1));bad(&p,"");
+    }
+    let mut nested=Type::int();for _ in 0..20{nested=channel(nested);}
+    let mut p=base.clone();p.funcs[0].locals.push(local("nested",nested,1));
+    let e=verify_program_with_limits(&p,VerificationLimits{max_nodes:1000,max_depth:8}).expect_err("channel nesting bypassed metadata depth limit");
+    assert!(e.title.contains("type metadata nesting limit"),"{e:?}");
+    let mut cyclic=base;cyclic.structs.push(StructDef{span:Span::new(0,0),name:"S".into(),fields:vec![("c".into(),channel(Type::Struct("S".into())))]});bad(&cyclic,"cyclic");
+}
 fn escaping(raw:bool)->CompiledProgram{
     let slice=Type::Slice{elem:Box::new(Type::int()),mutable:false};
     let view=stdcall(StdFn::SliceFromArray,vec![SirExpr::Var(0),SirExpr::Int(2)]);
