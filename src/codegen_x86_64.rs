@@ -7550,7 +7550,7 @@ impl CodegenX86_64 {
                 self.emit(&[0x48, 0x31, 0xC0]); // xor rax, rax  (void result)
             }
             StdFn::SchedCancel => {
-                // `cancel(f)` consumes a linear `Future[int]/pending` handle,
+                // `cancel(f)` consumes a scheduler-backed `Future[int]/scheduled` handle,
                 // marks the BSS task cancelled (state=4), and returns the same
                 // handle typed `Future[int]/cancelled` for deterministic drop.
                 self.emit_expr(&args[0], func, name_to_idx);

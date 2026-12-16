@@ -252,15 +252,15 @@ pub enum StdFn {
     SchedSelect3,   // select3(&a, &b, &c) -> int  (0/1/2 ready index, -1 none)
     SchedRun,       // run() -> int  (number of tasks driven to completion)
     SchedFree,      // free(Future[int]) -> ()  (drop a linear future handle)
-    SchedCancel,    // cancel(Future[int]/pending) -> Future[int]/cancelled  (Phase-3 cancellation)
+    SchedCancel,    // cancel(Future[int]/scheduled) -> Future[int]/cancelled  (Phase-3 cancellation)
 
     // Phase-4 real async I/O (`std.async` / `std.io`)
     // Futures bound to explicit OS resources. `io_future` binds a future to a
     // file descriptor (socket/file), resolved by `poll(2)`; `irq_future` binds
     // a future to an IRQ controller, resolved when its pending register is set.
     // `io_poll` drives all bound futures to readiness via the OS.
-    IoFuture,       // io_future(fd: int) -> Future[int]/pending  (ready_after=-1)
-    IrqFuture,      // irq_future(cap: IrqCap) -> Future[int]/pending  (ready_after=-2)
+    IoFuture,       // io_future(fd: int) -> Future[int]/scheduled  (ready_after=-1)
+    IrqFuture,      // irq_future(cap: IrqCap) -> Future[int]/scheduled  (ready_after=-2)
     SchedIoPoll,    // io_poll(timeout: int) -> int  (tasks driven to readiness)
 
     // Phase-6 deterministic multi-core (`std.sched` parallel primitives).

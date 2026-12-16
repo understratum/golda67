@@ -205,6 +205,57 @@ fn scheduler_and_channel_consumers_reject_wrong_handle_types(){
     }
 }
 #[test]
+fn handle_transitions_preserve_the_logical_payload_type(){
+    let future=|phase|Type::Future(Box::new(Type::int()),phase);
+    let channel=|phase|Type::Chan(Box::new(Type::int()),phase);
+    let mut p=program(vec![future(FuturePhase::Scheduled),future(FuturePhase::Cancelled)],vec![bind(1,call(StdFn::SchedCancel,vec![var(0)])),expr(call(StdFn::SchedFree,vec![var(1)])),ret()]);
+    p.funcs[0].params.push(("f".into(),future(FuturePhase::Scheduled),0));good(&p);
+    p.funcs[0].locals[1].ty=Type::Future(Box::new(Type::Bool),FuturePhase::Cancelled);assert!(verify_program(&p).is_err());
+    let mut q=program(vec![channel(ChanPhase::Open),channel(ChanPhase::Closed)],vec![bind(1,call(StdFn::ChanClose,vec![var(0)])),expr(call(StdFn::ChanFree,vec![var(1)])),ret()]);
+    q.funcs[0].params.push(("c".into(),channel(ChanPhase::Open),0));good(&q);
+    q.funcs[0].locals[1].ty=Type::Chan(Box::new(Type::Bool),ChanPhase::Closed);assert!(verify_program(&q).is_err());
+}
+#[test]
+fn scheduler_borrow_consumers_require_live_scheduled_integer_futures(){
+    let live=Type::Future(Box::new(Type::int()),FuturePhase::Scheduled);
+    let borrow=|slot|call(StdFn::SharedBorrow,vec![var(slot)]);
+    let p=program(vec![live.clone(),live.clone()],vec![bind(0,call(StdFn::SchedSpawn,vec![SirExpr::Int(1),SirExpr::Int(7)])),bind(1,call(StdFn::SchedSpawn,vec![SirExpr::Int(2),SirExpr::Int(9)])),expr(call(StdFn::SchedPoll,vec![borrow(0)])),expr(call(StdFn::SchedValue,vec![borrow(0)])),expr(call(StdFn::SchedSelect2,vec![borrow(0),borrow(1)])),expr(call(StdFn::SchedSelect3,vec![borrow(0),borrow(1),borrow(0)])),expr(call(StdFn::SchedFree,vec![var(0)])),expr(call(StdFn::SchedFree,vec![var(1)])),ret()]);good(&p);
+    for ty in [Type::Future(Box::new(Type::int()),FuturePhase::Pending),Type::Future(Box::new(Type::Bool),FuturePhase::Scheduled)]{
+        let consumers=[
+            (StdFn::SchedPoll,vec![borrow(0)]),
+            (StdFn::SchedValue,vec![borrow(0)]),
+            (StdFn::SchedSelect2,vec![borrow(0),borrow(0)]),
+            (StdFn::SchedSelect3,vec![borrow(0),borrow(0),borrow(0)]),
+        ];
+        for (func,args) in consumers{
+            let mut q=program(vec![ty.clone()],vec![expr(call(func,args)),expr(call(StdFn::SchedFree,vec![var(0)])),ret()]);q.funcs[0].params.push(("f".into(),ty.clone(),0));assert!(verify_program(&q).is_err(),"{func:?} accepted {ty:?}");
+        }
+    }
+}
+#[test]
+fn channel_borrow_consumers_require_open_integer_channels(){
+    let open=Type::Chan(Box::new(Type::int()),ChanPhase::Open);
+    let borrow=|slot|call(StdFn::SharedBorrow,vec![var(slot)]);
+    let p=program(vec![open.clone(),Type::Chan(Box::new(Type::int()),ChanPhase::Closed)],vec![bind(0,call(StdFn::ChanCreate,vec![])),expr(call(StdFn::ChanSend,vec![borrow(0),SirExpr::Int(42)])),expr(call(StdFn::ChanReceive,vec![borrow(0)])),bind(1,call(StdFn::ChanClose,vec![var(0)])),expr(call(StdFn::ChanFree,vec![var(1)])),ret()]);good(&p);
+    let closed=Type::Chan(Box::new(Type::int()),ChanPhase::Closed);
+    let mut q=program(vec![closed.clone()],vec![expr(call(StdFn::ChanReceive,vec![borrow(0)])),expr(call(StdFn::ChanFree,vec![var(0)])),ret()]);q.funcs[0].params.push(("c".into(),closed,0));assert!(verify_program(&q).is_err());
+    let wrong=Type::Chan(Box::new(Type::Bool),ChanPhase::Open);
+    let mut q=program(vec![wrong.clone()],vec![expr(call(StdFn::ChanReceive,vec![borrow(0)])),ret()]);q.funcs[0].params.push(("c".into(),wrong.clone(),0));assert!(verify_program(&q).is_err());
+    let int_chan=Type::Chan(Box::new(Type::int()),ChanPhase::Open);
+    let mut q=program(vec![int_chan.clone()],vec![expr(call(StdFn::ChanSend,vec![borrow(0),SirExpr::Bool(true)])),expr(call(StdFn::ChanFree,vec![var(0)])),ret()]);q.funcs[0].params.push(("c".into(),int_chan,0));assert!(verify_program(&q).is_err());
+}
+#[test]
+fn cancelled_future_cannot_be_awaited_in_raw_sir(){
+    let ty=Type::Future(Box::new(Type::int()),FuturePhase::Cancelled);
+    let mut p=program(vec![ty.clone(),Type::int()],vec![bind(1,SirExpr::Await{future_slot:0}),expr(call(StdFn::PrintInt,vec![var(1)])),ret()]);p.funcs[0].params.push(("f".into(),ty,0));assert!(verify_program(&p).is_err());
+}
+#[test]
+fn ordinary_helper_return_transfers_a_linear_future_handle(){
+    let future=Type::Future(Box::new(Type::int()),FuturePhase::Scheduled);
+    let mut relay=function("relay",vec![future.clone()],vec![SirStmt::Return(Some(var(0)))]);relay.params.push(("f".into(),future.clone(),0));relay.ret_ty=future.clone();
+    let mut p=program(vec![future.clone(),future],vec![bind(0,call(StdFn::SchedSpawn,vec![SirExpr::Int(1),SirExpr::Int(7)])),bind(1,SirExpr::Call{func_name:"relay".into(),args:vec![var(0)]}),expr(call(StdFn::SchedFree,vec![var(1)])),ret()]);p.funcs.push(relay);good(&p);
+}
+#[test]
 fn tail_reentry_transfers_ownership_into_fresh_parameter_state(){
     let mut p=program(vec![Type::OwnedBuf,Type::Bool],vec![SirStmt::If{cond:var(1),then_body:vec![free(0),ret()],else_body:vec![SirStmt::TailCallSelf{args:vec![var(0),SirExpr::Bool(true)]}]}]);
     p.funcs[0].params=vec![("b".into(),Type::OwnedBuf,0),("done".into(),Type::Bool,1)];good(&p);

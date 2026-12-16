@@ -17571,7 +17571,8 @@ impl SinglePassCompiler {
         // fresh linear future; `poll`/`value`/`select` borrow (`&Future[int]`) so
         // a future can be polled repeatedly without being consumed.
         if matches!(func, StdFn::SchedSpawn | StdFn::SchedPoll | StdFn::SchedValue | StdFn::SchedYield | StdFn::SchedSelect2 | StdFn::SchedSelect3 | StdFn::SchedRun | StdFn::SchedFree | StdFn::SchedCancel | StdFn::IoFuture | StdFn::IrqFuture | StdFn::SchedIoPoll) {
-            let is_future_ref = |a: &ExprOut| matches!(&a.ty, Type::Ref(inner) if matches!(**inner, Type::Future(_, crate::ast::FuturePhase::Pending | crate::ast::FuturePhase::Scheduled)));
+            let is_scheduler_int=|ty:&Type|matches!(ty,Type::Int(_)|Type::BitInt {signed:true,bits:64});
+            let is_future_ref = |a: &ExprOut| matches!(&a.ty, Type::Ref(inner) if matches!(inner.as_ref(), Type::Future(payload, crate::ast::FuturePhase::Scheduled) if is_scheduler_int(payload)));
             match func {
                 StdFn::SchedSpawn => {
                     if args.len() != 2 || !args[0].ty.is_int() || !args[1].ty.is_int() {
@@ -17605,7 +17606,7 @@ impl SinglePassCompiler {
                     return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
                 }
                 StdFn::SchedFree => {
-                    if args.len() != 1 || !matches!(&args[0].ty, Type::Future(..)) {
+                    if args.len() != 1 || !matches!(&args[0].ty, Type::Future(inner,_) if is_scheduler_int(inner)) {
                         return Err(Diagnostic::error("E0113",format!("{func:?} expects a `Future[int]` value to drop"),call_span,"invalid scheduler operand type")
                             .with_fix("pass a `Future[int]` value, e.g. `std.sched.free(f)`"));
                     }
@@ -17615,15 +17616,14 @@ impl SinglePassCompiler {
                     return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::Void,None));
                 }
                 StdFn::SchedCancel => {
-                    // Phase-3 cancellation: consumes a live `Future[T]/pending`
-                    // and returns the same handle typed `Future[T]/cancelled`.
-                    // A cancelled future is a terminal token: it may only be
-                    // freed, never awaited/polled/valued again.
+                    // Cancellation is only defined for scheduler-table handles,
+                    // not eager `Future[T]/pending` values produced by async fn.
+                    // The runtime ABI stores an integer task index in this slot.
                     let fut_ty = match &args[0].ty {
-                        Type::Future(inner, crate::ast::FuturePhase::Pending | crate::ast::FuturePhase::Scheduled) => (**inner).clone(),
+                        Type::Future(inner,crate::ast::FuturePhase::Scheduled) if is_scheduler_int(inner) => (**inner).clone(),
                         Type::Future(..) => {
-                            return Err(Diagnostic::error("E0521",format!("{func:?} expects a live `Future[T]/pending` handle"),call_span,"cannot cancel an already-cancelled future")
-                                .with_fix("cancel each future at most once; a cancelled future may only be freed"));
+                            return Err(Diagnostic::error("E0521",format!("{func:?} expects a scheduler-backed `Future[int]/scheduled` handle"),call_span,"only a live scheduler handle can be cancelled")
+                                .with_fix("cancel only handles returned by `std.sched.spawn`, `std.io.io_future`, or `std.io.irq_future`"));
                         }
                         _ => {
                             return Err(Diagnostic::error("E0113",format!("{func:?} expects a `Future[T]` value to cancel"),call_span,"invalid scheduler operand type")
@@ -17676,17 +17676,18 @@ impl SinglePassCompiler {
         }
         // Phase-3 phase-typed channels (`std.chan`): linear `Chan[T]` handles
         // with an Open/Closed phase, backed by a BSS single-slot rendezvous
-        // table. `create` mints an open channel; `send`/`receive` take a shared
-        // `&Chan[T]/open` borrow (the slot is only a pointer, mutation is in
+        // table. `create` mints an open Chan[int]; `send`/`receive` take a shared
+        // `&Chan[int]/open` borrow (the slot is only a pointer, mutation is in
         // BSS); `close` transitions Open -> Closed; `free` drops either phase.
         if matches!(func, StdFn::ChanCreate | StdFn::ChanSend | StdFn::ChanReceive | StdFn::ChanClose | StdFn::ChanFree) {
+            let is_channel_int=|ty:&Type|matches!(ty,Type::Int(_)|Type::BitInt {signed:true,bits:64});
             let chan_ref_open = |a: &ExprOut| -> Option<Type> {
                 match &a.ty {
                     Type::Ref(inner) => match &**inner {
-                        Type::Chan(t, crate::ast::ChanPhase::Open) => Some(t.as_ref().clone()),
-                        _ => None,
+                        Type::Chan(t,crate::ast::ChanPhase::Open) if is_channel_int(t)=>Some(t.as_ref().clone()),
+                        _=>None,
                     },
-                    _ => None,
+                    _=>None,
                 }
             };
             match func {
@@ -17699,14 +17700,14 @@ impl SinglePassCompiler {
                 }
                 StdFn::ChanSend => {
                     if args.len() != 2 || chan_ref_open(&args[0]).is_none() {
-                        return Err(Diagnostic::error("E0113",format!("{func:?} expects `(&Chan[T]/open, T)`"),call_span,"invalid channel operand type")
+                        return Err(Diagnostic::error("E0113",format!("{func:?} expects `(&Chan[int]/open, int)`"),call_span,"invalid channel operand type")
                             .with_fix("pass a shared borrow of an open channel and a value to send"));
                     }
                     return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
                 }
                 StdFn::ChanReceive => {
                     if args.len() != 1 || chan_ref_open(&args[0]).is_none() {
-                        return Err(Diagnostic::error("E0113",format!("{func:?} expects a `&Chan[T]/open` borrow"),call_span,"invalid channel operand type")
+                        return Err(Diagnostic::error("E0113",format!("{func:?} expects a `&Chan[int]/open` borrow"),call_span,"invalid channel operand type")
                             .with_fix("pass a shared borrow of an open channel, e.g. `std.chan.receive(&c)`"));
                     }
                     return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
@@ -17714,14 +17715,18 @@ impl SinglePassCompiler {
                 StdFn::ChanClose => {
                     // Consumes a live `Chan[T]/open` and returns `Chan[T]/closed`.
                     let elem = match &args[0].ty {
-                        Type::Chan(t, crate::ast::ChanPhase::Open) => t.as_ref().clone(),
+                        Type::Chan(t,crate::ast::ChanPhase::Open) if is_channel_int(t)=>t.as_ref().clone(),
+                        Type::Chan(_,crate::ast::ChanPhase::Open)=>{
+                            return Err(Diagnostic::error("E0113",format!("{func:?} supports only `Chan[int]` handles"),call_span,"invalid channel payload type")
+                                .with_fix("create an integer channel with `std.chan.create()`"));
+                        }
                         Type::Chan(..) => {
-                            return Err(Diagnostic::error("E0523",format!("{func:?} expects an open `Chan[T]` handle"),call_span,"cannot close an already-closed channel")
+                            return Err(Diagnostic::error("E0523",format!("{func:?} expects an open `Chan[int]` handle"),call_span,"cannot close an already-closed channel")
                                 .with_fix("close each channel at most once; a closed channel may only be freed"));
                         }
                         _ => {
-                            return Err(Diagnostic::error("E0113",format!("{func:?} expects a `Chan[T]` value to close"),call_span,"invalid channel operand type")
-                                .with_fix("pass a `Chan[T]` value, e.g. `std.chan.close(c)`"));
+                            return Err(Diagnostic::error("E0113",format!("{func:?} expects a `Chan[int]` value to close"),call_span,"invalid channel operand type")
+                                .with_fix("pass a `Chan[int]` value, e.g. `std.chan.close(c)`"));
                         }
                     };
                     if args.len() != 1 {
@@ -17734,9 +17739,9 @@ impl SinglePassCompiler {
                     return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::Chan(Box::new(elem), crate::ast::ChanPhase::Closed),None));
                 }
                 StdFn::ChanFree => {
-                    if args.len() != 1 || !matches!(&args[0].ty, Type::Chan(..)) {
-                        return Err(Diagnostic::error("E0113",format!("{func:?} expects a `Chan[T]` value to drop"),call_span,"invalid channel operand type")
-                            .with_fix("pass a `Chan[T]` value, e.g. `std.chan.free(c)`"));
+                    if args.len() != 1 || !matches!(&args[0].ty, Type::Chan(inner,_) if is_channel_int(inner)) {
+                        return Err(Diagnostic::error("E0113",format!("{func:?} expects a `Chan[int]` value to drop"),call_span,"invalid channel operand type")
+                            .with_fix("pass a `Chan[int]` value, e.g. `std.chan.free(c)`"));
                     }
                     if let SirExpr::Var(s) = args[0].sir {
                         self.consume_linear_slot(s, call_span)?;

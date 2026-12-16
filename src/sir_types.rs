@@ -3,7 +3,8 @@
 use crate::{ast::*,diag::Diagnostic,sir_layout::Layouts,sir_verify::expr_children,stdlib::StdFn};
 use std::collections::HashMap;
 #[derive(Clone,Copy,Debug)]
-enum Ty<'a> { Zero, Lane(Option<&'a Type>,u8), Sret(&'a str), Decl(&'a Type), Int,Float,Bool,Str,Void,Ref(&'a Type),Owned,Dma,Flight,Device,Irq,Slice(Option<&'a Type>,bool),Fat }
+enum Ty<'a> { Zero, Lane(Option<&'a Type>,u8), Sret(&'a str), Decl(&'a Type), Int,Float,Bool,Str,Void,Ref(&'a Type),Owned,Dma,Flight,Device,Irq,Future(&'a Type,FuturePhase),Chan(&'a Type,ChanPhase),Slice(Option<&'a Type>,bool),Fat }
+static HANDLE_INT:Type=Type::int();
 fn err(f:&SirFunc,msg:impl Into<String>)->Diagnostic {Diagnostic::error("E0901",format!("logical types in `{}`: {}",f.name,msg.into()),f.span,"invalid logical/physical SIR type contract")}
 fn normalize(t:Ty<'_>)->Ty<'_> {match t {
     Ty::Decl(Type::AbiWord {view,lane})=>Ty::Lane(Some(view),*lane),
@@ -12,6 +13,8 @@ fn normalize(t:Ty<'_>)->Ty<'_> {match t {
     Ty::Decl(Type::Float(_)|Type::F32)=>Ty::Float,Ty::Decl(Type::Bool)=>Ty::Bool,Ty::Decl(Type::Str)=>Ty::Str,Ty::Decl(Type::Void)=>Ty::Void,
     Ty::Decl(Type::OwnedBuf)=>Ty::Owned,Ty::Decl(Type::DmaBuf)=>Ty::Dma,Ty::Decl(Type::DmaInFlight)=>Ty::Flight,
     Ty::Decl(Type::Ref(elem))=>Ty::Ref(elem),
+    Ty::Decl(Type::Future(elem,phase))=>Ty::Future(elem,*phase),
+    Ty::Decl(Type::Chan(elem,phase))=>Ty::Chan(elem,*phase),
     Ty::Decl(Type::Slice {elem,mutable})=>Ty::Slice(Some(elem),*mutable),_=>t,
 }}
 // Storage boundaries are invariant in encoding, unlike scalar GPR arguments.
@@ -31,6 +34,7 @@ fn storage_compatible(mut a:&Type,mut b:&Type,f:&SirFunc)->Result<(),Diagnostic>
         (Type::OwnedBuf,Type::OwnedBuf)|(Type::DmaBuf,Type::DmaBuf)|
         (Type::DmaInFlight,Type::DmaInFlight)|(Type::I64x4,Type::I64x4)|(Type::F64x4,Type::F64x4)=>return Ok(()),
         (Type::Chan(x,px),Type::Chan(y,py)) if *px==*py=>{a=x;b=y;},
+        (Type::Future(x,px),Type::Future(y,py)) if *px==*py=>{a=x;b=y;},
         (Type::Ref(x),Type::Ref(y))=>{a=x;b=y;},
         (Type::Array(x,n),Type::Array(y,m)) if n==m=>{a=x;b=y;},
         (Type::Slice {elem:x,mutable:am},Type::Slice {elem:y,mutable:bm}) if am==bm=>{a=x;b=y;},
@@ -48,8 +52,8 @@ fn compatible(actual:Ty<'_>,expected:Ty<'_>,f:&SirFunc)->Result<(),Diagnostic> {
         (Ty::Decl(Type::Array(a,n)),Ty::Decl(Type::Array(b,m))) if n==m=>storage_compatible(a,b,f)?,
         (Ty::Decl(Type::Struct(a)),Ty::Decl(Type::Struct(b)))|(Ty::Decl(Type::Enum(a)),Ty::Decl(Type::Enum(b))) if a==b=>{},
         (Ty::Decl(Type::DeviceCap(a)),Ty::Decl(Type::DeviceCap(b))) if a==b=>{},
-        (Ty::Decl(Type::Future(a,pa)),Ty::Decl(Type::Future(b,pb))) if *pa==*pb=>storage_compatible(a,b,f)?,
-        (Ty::Decl(Type::Chan(a,pa)),Ty::Decl(Type::Chan(b,pb))) if *pa==*pb=>storage_compatible(a,b,f)?,
+        (Ty::Future(a,pa),Ty::Future(b,pb)) if pa==pb=>storage_compatible(a,b,f)?,
+        (Ty::Chan(a,pa),Ty::Chan(b,pb)) if pa==pb=>storage_compatible(a,b,f)?,
         (Ty::Decl(Type::I64x4),Ty::Decl(Type::I64x4))|(Ty::Decl(Type::F64x4),Ty::Decl(Type::F64x4))=>{},
         (Ty::Ref(a),Ty::Ref(b))=>storage_compatible(a,b,f)?,
         (Ty::Slice(a,am),Ty::Slice(b,bm)) if am||!bm=>{if let (Some(a),Some(b))=(a,b){storage_compatible(a,b,f)?;}},
@@ -64,6 +68,22 @@ fn compatible(actual:Ty<'_>,expected:Ty<'_>,f:&SirFunc)->Result<(),Diagnostic> {
         _=>return Err(err(f,format!("incompatible nominal type, aggregate shape, slice element or mutability: {actual:?} -> {expected:?}"))),
     }Ok(())
 }
+fn int_storage(ty:&Type,f:&SirFunc)->bool { storage_compatible(ty,&HANDLE_INT,f).is_ok() }
+fn scheduled_int(ty:Ty<'_>,f:&SirFunc)->bool {
+    matches!(normalize(ty),Ty::Future(inner,FuturePhase::Scheduled) if int_storage(inner,f))
+}
+fn scheduled_int_ref(ty:Ty<'_>,f:&SirFunc)->bool {
+    matches!(normalize(ty),Ty::Ref(Type::Future(inner,FuturePhase::Scheduled)) if int_storage(inner,f))
+}
+fn open_int_chan(ty:Ty<'_>,f:&SirFunc)->bool {
+    matches!(normalize(ty),Ty::Chan(inner,ChanPhase::Open) if int_storage(inner,f))
+}
+fn open_int_chan_ref(ty:Ty<'_>,f:&SirFunc)->bool {
+    matches!(normalize(ty),Ty::Ref(Type::Chan(inner,ChanPhase::Open)) if int_storage(inner,f))
+}
+fn return_value_type(f:&SirFunc)->&Type {
+    if f.is_async { if let Type::Future(inner,_)=&f.ret_ty {inner} else {&f.ret_ty} } else {&f.ret_ty}
+}
 struct Checker<'a> { f:&'a SirFunc, funcs:&'a HashMap<&'a str,&'a SirFunc>, layouts:&'a Layouts<'a> }
 impl<'a> Checker<'a> {
     fn expression(&self,e:&'a SirExpr)->Result<Ty<'a>,Diagnostic> {
@@ -77,8 +97,9 @@ impl<'a> Checker<'a> {
                 let ty=match e {
                     Int(0)=>Ty::Zero,Int(_)=>Ty::Int,FloatBits(_)=>Ty::Float,Bool(_)=>Ty::Bool,StrId(_)=>Ty::Str,Var(s)=>Ty::Decl(&self.f.locals[*s].ty),
                     Await { future_slot } => match &self.f.locals[*future_slot].ty {
-                        Type::Future(inner, _) => Ty::Decl(inner),
-                        _ => return Err(err(self.f, "await requires a linear Future value")),
+                        Type::Future(inner,FuturePhase::Pending|FuturePhase::Scheduled)=>Ty::Decl(inner),
+                        Type::Future(..)=>return Err(err(self.f,"cancelled future cannot be awaited")),
+                        _=>return Err(err(self.f,"await requires a linear Future value")),
                     },
                     FieldLoad {base_slot,offset_slots}=>Ty::Decl(self.layouts.field(&self.f.locals[*base_slot].ty,*offset_slots).ok_or_else(||err(self.f,"field load is not a declared struct field"))?),
                     ArrayLit {slot,..}|ArrayRepeat {slot,..}=>{
@@ -107,10 +128,15 @@ impl<'a> Checker<'a> {
                         // signatures, but must not accept arbitrary integers
                         // or a handle from the other runtime table.
                         let valid_handle=match func {
-                            StdFn::SchedFree=>matches!(c[0],Ty::Decl(Type::Future(..))),
-                            StdFn::SchedCancel=>matches!(c[0],Ty::Decl(Type::Future(_,FuturePhase::Pending|FuturePhase::Scheduled))),
-                            StdFn::ChanFree=>matches!(c[0],Ty::Decl(Type::Chan(..))),
-                            StdFn::ChanClose=>matches!(c[0],Ty::Decl(Type::Chan(_,ChanPhase::Open))),
+                            StdFn::SchedFree=>matches!(normalize(c[0]),Ty::Future(inner,_) if int_storage(inner,self.f)),
+                            StdFn::SchedCancel=>scheduled_int(c[0],self.f),
+                            StdFn::SchedPoll|StdFn::SchedValue=>scheduled_int_ref(c[0],self.f),
+                            StdFn::SchedSelect2=>scheduled_int_ref(c[0],self.f)&&scheduled_int_ref(c[1],self.f),
+                            StdFn::SchedSelect3=>scheduled_int_ref(c[0],self.f)&&scheduled_int_ref(c[1],self.f)&&scheduled_int_ref(c[2],self.f),
+                            StdFn::ChanFree=>matches!(normalize(c[0]),Ty::Chan(inner,_) if int_storage(inner,self.f)),
+                            StdFn::ChanClose=>open_int_chan(c[0],self.f),
+                            StdFn::ChanSend=>open_int_chan_ref(c[0],self.f)&&matches!(normalize(c[1]),Ty::Int|Ty::Zero),
+                            StdFn::ChanReceive=>open_int_chan_ref(c[0],self.f),
                             _=>true,
                         };
                         if !valid_handle{return Err(err(self.f,"invalid scheduler or channel handle type/phase"));}
@@ -222,7 +248,17 @@ impl<'a> Checker<'a> {
                                 if *func==StdFn::ArrayContains{Ty::Bool}else{Ty::Int}
                             }
                             _=>match func.signature().result {
-                                R::Sret=>return Err(err(self.f,"missing nominal SRET contract")),R::Ref=>return Err(err(self.f,"missing reference intrinsic contract")),R::Int=>Ty::Int,R::Float=>Ty::Float,R::Bool=>Ty::Bool,R::Str=>Ty::Str,R::Void=>Ty::Void,R::Owned=>Ty::Owned,R::Dma=>Ty::Dma,R::Flight=>Ty::Flight,R::Device=>Ty::Device,R::Irq=>Ty::Irq,R::Fat=>Ty::Fat,R::Slice=>Ty::Slice(None,true),R::Argument(i)=>*c.get(i).ok_or_else(||err(self.f,"dependent intrinsic result missing"))?,R::Future=>{let phase=if *func==crate::stdlib::StdFn::SchedCancel{crate::ast::FuturePhase::Cancelled}else if matches!(*func,crate::stdlib::StdFn::SchedSpawn|crate::stdlib::StdFn::IoFuture|crate::stdlib::StdFn::IrqFuture){crate::ast::FuturePhase::Scheduled}else{crate::ast::FuturePhase::Pending};Ty::Decl(Box::leak(Box::new(Type::Future(Box::new(Type::int()), phase))))},R::Chan=>{let phase=if *func==crate::stdlib::StdFn::ChanClose{crate::ast::ChanPhase::Closed}else{crate::ast::ChanPhase::Open};Ty::Decl(Box::leak(Box::new(Type::Chan(Box::new(Type::int()), phase))))},
+                                R::Sret=>return Err(err(self.f,"missing nominal SRET contract")),R::Ref=>return Err(err(self.f,"missing reference intrinsic contract")),R::Int=>Ty::Int,R::Float=>Ty::Float,R::Bool=>Ty::Bool,R::Str=>Ty::Str,R::Void=>Ty::Void,R::Owned=>Ty::Owned,R::Dma=>Ty::Dma,R::Flight=>Ty::Flight,R::Device=>Ty::Device,R::Irq=>Ty::Irq,R::Fat=>Ty::Fat,R::Slice=>Ty::Slice(None,true),R::Argument(i)=>*c.get(i).ok_or_else(||err(self.f,"dependent intrinsic result missing"))?,R::Future=>{
+                                    if *func==StdFn::SchedCancel {
+                                        let Ty::Future(inner,_)=normalize(c[0]) else{unreachable!()};
+                                        Ty::Future(inner,FuturePhase::Cancelled)
+                                    } else {Ty::Future(&HANDLE_INT,FuturePhase::Scheduled)}
+                                },R::Chan=>{
+                                    if *func==StdFn::ChanClose {
+                                        let Ty::Chan(inner,_)=normalize(c[0]) else{unreachable!()};
+                                        Ty::Chan(inner,ChanPhase::Closed)
+                                    } else {Ty::Chan(&HANDLE_INT,ChanPhase::Open)}
+                                },
                             }
                         }
                     }
@@ -251,7 +287,7 @@ pub(crate) fn verify<'a>(f:&'a SirFunc,funcs:&'a HashMap<&'a str,&'a SirFunc>,la
         }
         SirStmt::FieldAssign {base_slot,offset_slots,val}=>c.expect(val,layouts.field(&f.locals[*base_slot].ty,*offset_slots).ok_or_else(||err(f,"store to undeclared struct field"))?)?,
         SirStmt::Expr(e)=>{c.expression(e)?;}
-        SirStmt::Return(Some(e))=>{let exp:&Type=match &f.ret_ty{Type::Future(inner, _)=>&**inner,t=>t};c.expect(e,exp)?;},SirStmt::Return(None)=>{},
+        SirStmt::Return(Some(e))=>c.expect(e,return_value_type(f))?,SirStmt::Return(None)=>{},
         SirStmt::If {cond,then_body,else_body}=>{c.expression(cond)?;stmts.extend(then_body);stmts.extend(else_body);}
         SirStmt::While {cond,body}=>{c.expression(cond)?;stmts.extend(body);}
         SirStmt::ForRange {start,end,body,..}=>{c.expression(start)?;c.expression(end)?;stmts.extend(body);}
@@ -259,7 +295,7 @@ pub(crate) fn verify<'a>(f:&'a SirFunc,funcs:&'a HashMap<&'a str,&'a SirFunc>,la
         SirStmt::TailCallSelf {args}=>for (e,(_,ty,_)) in args.iter().zip(&f.params){c.expect(e,ty)?;},
         SirStmt::Prefetch {idx,..}=>{c.expression(idx)?;}
         SirStmt::CfgGraph {blocks,..}=>for b in blocks{stmts.extend(&b.stmts);match &b.term {
-            SirCfgTerm::Branch {cond,..}=>{c.expression(cond)?;},SirCfgTerm::Return(Some(e))=>{let exp:&Type=match &f.ret_ty{Type::Future(inner, _)=>&**inner,t=>t};c.expect(e,exp)?;},_=>{}
+            SirCfgTerm::Branch {cond,..}=>{c.expression(cond)?;},SirCfgTerm::Return(Some(e))=>c.expect(e,return_value_type(f))?,_=>{}
         }},
         SirStmt::SimdVecLoop {kind,dst_slot,src_a,src_b,len,..}=>crate::sir_simd::verify(f,*kind,*dst_slot,*src_a,*src_b,*len)?,
         SirStmt::Break|SirStmt::Continue=>{},
