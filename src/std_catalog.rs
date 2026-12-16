@@ -6626,26 +6626,33 @@ fn __std_mem_pool_runtime_region_write(a: Allocator, storage: &mut [int], ticket
     return __std_mem_pool_runtime_pool_write(a, storage.slice(0, metadata), storage.slice(metadata, len(storage)), ticket, index, value)
 }
 
-// Release first, then clear the saved validated data interval. A failing
-// release (including arena non-LIFO) cannot overwrite a live allocation.
-// This clears caller-owned words, not registers, caches or external copies.
-fn __std_mem_pool_runtime_region_free_clear(a: Allocator, storage: &mut [int], ticket: int) -> int {
+// Resolve and validate a contiguous region data interval once. This is a
+// private helper: the offset is not an owning or unforgeable capability.
+fn __std_mem_pool_runtime_region_range_start(a: Allocator, storage: &[int], ticket: int, count: int) -> int {
     let metadata = __std_mem_pool_runtime_region_meta_len(a, storage)
-    if metadata < 0 { return -22 }
-    let count = __std_mem_pool_runtime_region_size(a, storage, ticket)
-    if count <= 0 { return __std_mem_pool_runtime_region_free(a, storage, ticket) }
+    if metadata < 0 or count <= 0 { return -1 }
     let state = storage.slice(1, metadata)
     let mut offset = -1
     if a.kind == 4 { offset = __std_heap_ticket_pool_offset(state, ticket, 0) }
     if a.kind == 5 { offset = __std_heap_buddy_pool_offset(state, ticket, 0) }
     if a.kind == 6 { offset = __std_heap_ticket_arena_offset(state, ticket, 0) }
     if a.kind == 7 { offset = __std_heap_freelist_offset(state, ticket, 0) }
-    if offset < 0 or offset > len(storage) - metadata or count > len(storage) - metadata - offset { return -22 }
+    if offset < 0 or offset > len(storage) - metadata or count > len(storage) - metadata - offset { return -1 }
+    return metadata + offset
+}
+// Release first, then clear the saved validated data interval. A failing
+// release (including arena non-LIFO) cannot overwrite a live allocation.
+// This clears caller-owned words, not registers, caches or external copies.
+fn __std_mem_pool_runtime_region_free_clear(a: Allocator, storage: &mut [int], ticket: int) -> int {
+    let count = __std_mem_pool_runtime_region_size(a, storage, ticket)
+    if count <= 0 { return __std_mem_pool_runtime_region_free(a, storage, ticket) }
+    let start = __std_mem_pool_runtime_region_range_start(a, storage, ticket, count)
+    if start < 0 { return -22 }
     let status = __std_mem_pool_runtime_region_free(a, storage, ticket)
     if status != 0 { return status }
     let mut i = 0
     while i < count {
-        storage[metadata + offset + i] = 0
+        storage[start + i] = 0
         i = i + 1
     }
     return 0
@@ -6659,19 +6666,15 @@ fn __std_mem_pool_runtime_region_alloc_zeroed(a: Allocator, storage: &mut [int],
     let ticket = __std_mem_pool_runtime_region_alloc(a, storage, words)
     if ticket < 0 { return ticket }
     let count = __std_mem_pool_runtime_region_size(a, storage, ticket)
-    if count <= 0 {
+    let start = __std_mem_pool_runtime_region_range_start(a, storage, ticket, count)
+    if start < 0 {
         let rollback = __std_mem_pool_runtime_region_free(a, storage, ticket)
         if rollback != 0 { return -5 }
         return -22
     }
     let mut i = 0
     while i < count {
-        let status = __std_mem_pool_runtime_region_write(a, storage, ticket, i, 0)
-        if status != 0 {
-            let rollback = __std_mem_pool_runtime_region_free(a, storage, ticket)
-            if rollback != 0 { return -5 }
-            return status
-        }
+        storage[start + i] = 0
         i = i + 1
     }
     return ticket

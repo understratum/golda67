@@ -41,5 +41,14 @@ fn main()->int {
     assert(exercise(new Client {a:std.mem.buddy_pool_allocator()},&mut b,8)==0)
     assert(exercise(new Client {a:std.mem.arena_allocator()},&mut a,8)==0)
     assert(exercise(new Client {a:std.mem.freelist_allocator()},&mut g,8)==0)
+    // Corrupted metadata is rejected without clearing the underlying data.
+    let fixed=std.mem.fixed_pool_allocator(2)
+    let mut broken:[int;7]=[0;7]
+    assert(std.mem.region_init(fixed,&mut broken,1)==0)
+    let ticket=std.mem.region_alloc(fixed,&mut broken,2)
+    assert(std.mem.region_write(fixed,&mut broken,ticket,0,55)==0)
+    broken[3]=2
+    assert(std.mem.region_free_clear(fixed,&mut broken,ticket)==-22)
+    assert(broken[3]==2 and broken[5]==55)
     return 0
 }

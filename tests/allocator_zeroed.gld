@@ -41,5 +41,15 @@ fn main() -> int {
     assert(run(new Client {a:std.mem.buddy_pool_allocator()}, &mut b, 8) == 0)
     assert(run(new Client {a:std.mem.arena_allocator()}, &mut a, 8) == 0)
     assert(run(new Client {a:std.mem.freelist_allocator()}, &mut g, 8) == 0)
+    // Allocation failure cannot clear free payload or mutate exhausted metadata.
+    let fixed=std.mem.fixed_pool_allocator(2)
+    let mut exhausted:[int;7]=[0;7]
+    assert(std.mem.region_init(fixed,&mut exhausted,1)==0)
+    exhausted[4]=9223372036854775807
+    exhausted[5]=55
+    exhausted[6]=77
+    assert(std.mem.region_alloc_zeroed(fixed,&mut exhausted,1)==-75)
+    assert(exhausted[3]==0 and exhausted[4]==9223372036854775807)
+    assert(exhausted[5]==55 and exhausted[6]==77)
     return 0
 }
