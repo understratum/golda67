@@ -6,7 +6,7 @@ fn compile(source:&str,target:TargetOs,tier:OptTier)->Result<golda::BuildArtifac
 const SETUP:&str="let a=std.mem.freelist_allocator()\nlet mut x:[int;15]=[0;15]\nlet mut y:[int;15]=[0;15]\nassert(std.mem.region_init(a,&mut x,4)==0)\nassert(std.mem.region_init(a,&mut y,4)==0)\nlet t=std.mem.region_alloc(a,&mut x,1)\n";
 #[test]
 fn locally_known_ticket_cannot_be_used_with_a_distinct_backing(){
-    for call in ["std.mem.region_free(a,&mut y,t)","std.mem.region_size(a,&y,t)","std.mem.region_read_or(a,&y,t,0,-1)","std.mem.region_write(a,&mut y,t,0,9)","std.mem.region_resize(a,&mut y,t,2)"] {
+    for call in ["std.mem.region_free(a,&mut y,t)","std.mem.region_free_clear(a,&mut y,t)","std.mem.region_size(a,&y,t)","std.mem.region_read_or(a,&y,t,0,-1)","std.mem.region_write(a,&mut y,t,0,9)","std.mem.region_resize(a,&mut y,t,2)"] {
         let source=format!("fn main()->int {{\n{SETUP}\nreturn {call}\n}}");
         for target in [TargetOs::LinuxX86_64,TargetOs::WindowsX86_64,TargetOs::BareMetalX86_64] {for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {
             let e=compile(&source,target,tier).err().expect("known cross-region ticket accepted");
