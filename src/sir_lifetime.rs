@@ -27,6 +27,24 @@ impl Value {
 #[derive(Clone)]
 struct State {values:Vec<Value>,memory:Vec<Value>,fields:Vec<Value>,pairs:Vec<bool>,local_pairs:Vec<bool>,returned:bool,heap:HashMap<usize,Vec<Value>>,heap_live:u128,live:u128,generations:u128,bytes:crate::sir_byte_masks::Facts}
 fn error(f:&SirFunc,msg:&str)->Diagnostic {Diagnostic::error("E0901",format!("resource lifetime in `{}`: {msg}",f.name),f.span,"invalid linear owner or borrowed-alias lifetime")}
+// Recover an exact incoming parameter from a variable or from an immutable
+// reconstructed aggregate field. The caller validates every prologue binding
+// before using this helper. Walk backwards in case a slot is rebound.
+fn forwarded_parameter(f:&SirFunc,prologue:&[SirStmt],expr:&SirExpr)->Option<usize> {
+    let slot=match expr {
+        SirExpr::Var(slot)=>*slot,
+        SirExpr::FieldLoad {base_slot,offset_slots}=>{
+            let fields=prologue.iter().rev().find_map(|stmt|match stmt {
+                SirStmt::Let {slot,init:SirExpr::StructLit {slot:struct_slot,fields}} if slot==base_slot && slot==struct_slot=>Some(fields),
+                _=>None,
+            })?;
+            let SirExpr::Var(slot)=fields.get(*offset_slots)? else{return None};
+            *slot
+        }
+        _=>return None,
+    };
+    f.params.iter().position(|(_,_,param)|*param==slot)
+}
 // Only recognize side-effect-free forwarding wrappers whose body consists of
 // parameter aggregate reconstruction and a single tail call. No statement or
 // expression that can branch, mutate, project a slice or compute a ticket is
@@ -47,9 +65,8 @@ fn forwarded_region_pair(funcs:&HashMap<&str,&SirFunc>,name:&str,depth:usize)->O
     }
     if !args.iter().all(|arg|matches!(arg,SirExpr::Var(_)|SirExpr::Int(_)|SirExpr::FieldLoad {..})) {return None;}
     let (region,ticket)=forwarded_region_pair(funcs,func_name,depth+1)?;
-    let (SirExpr::Var(rs),SirExpr::Var(ts))=(args.get(region)?,args.get(ticket)?) else{return None};
-    let region=f.params.iter().position(|(_,_,slot)|slot==rs)?;
-    let ticket=f.params.iter().position(|(_,_,slot)|slot==ts)?;
+    let region=forwarded_parameter(f,prologue,args.get(region)?)?;
+    let ticket=forwarded_parameter(f,prologue,args.get(ticket)?)?;
     Some((region,ticket))
 }
 // Complementary direct forwarding proof for a wrapper's returned allocation.
@@ -69,8 +86,7 @@ fn forwarded_region_result(funcs:&HashMap<&str,&SirFunc>,name:&str,depth:usize)-
     }
     if !args.iter().all(|arg|matches!(arg,SirExpr::Var(_)|SirExpr::Int(_)|SirExpr::FieldLoad {..})) {return None;}
     let index=forwarded_region_result(funcs,func_name,depth+1)?;
-    let SirExpr::Var(slot)=args.get(index)? else{return None};
-    f.params.iter().position(|(_,_,p)|p==slot)
+    forwarded_parameter(f,prologue,args.get(index)?)
 }
 struct Model<'a,'e> {
     allocation_pool:u128,heap_budget:usize,
