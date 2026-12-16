@@ -5078,6 +5078,40 @@ fn test_sched_cancel_prevents_run_completion() {
 }
 
 #[test]
+fn test_sched_cancel_rejects_eager_async_future() {
+    // Eager async futures hold their resolved value, not a scheduler task index.
+    expect_compile_err(
+        r#"
+        async fn ready() -> int { return 7 }
+        fn main() -> int {
+            let f = ready()
+            let g = std.sched.cancel(f)
+            std.sched.free(g)
+            return 0
+        }
+        "#,
+        "E0521",
+    );
+}
+
+#[test]
+fn test_sched_poll_rejects_eager_async_future() {
+    // An async Future[int]/pending stores a value, not a scheduler-table index.
+    expect_compile_err(
+        r#"
+        async fn ready() -> int { return 7 }
+        fn main() -> int {
+            let f = ready()
+            let _ = std.sched.poll(&f)
+            std.sched.free(f)
+            return 0
+        }
+        "#,
+        "E0113",
+    );
+}
+
+#[test]
 fn test_sched_double_cancel_rejected() {
     // E0521: cancelling an already-cancelled future is a phase error.
     expect_compile_err(
@@ -5111,7 +5145,7 @@ fn test_sched_cancel_then_await_rejected() {
 
 #[test]
 fn test_sched_cancel_then_poll_rejected() {
-    // A cancelled future cannot be polled: poll requires a live `&Future[int]/pending`.
+    // A cancelled future cannot be polled: poll requires a live scheduler-backed `&Future[int]/scheduled`.
     expect_compile_err(
         r#"
         fn main() -> int {

@@ -41,7 +41,7 @@ fn main() -> int {
 
 ## Проверка
 
-Verifier требует использовать или передавать потребителю временные линейные результаты, включая `OwnedBuf`, IRQ, `Future` и `Chan`; операции scheduler/channel также проверяют тип и допустимую фазу handle. Это защищает существующие линейные значения, но **не** делает целочисленные region tickets линейными владельцами и не добавляет поддержку линейных полей структур.
+Verifier требует использовать или передавать потребителю временные линейные результаты, включая `OwnedBuf`, IRQ, `Future` и `Chan`; типизированные handoff через обычный function return поддержан. Эти проверки защищают существующие линейные значения, но **не** делают целочисленные region tickets линейными владельцами и не добавляют поддержку линейных полей структур. Правила scheduler/channel handles и фаз описаны в [WINDOWS_SCHEDULER.md](WINDOWS_SCHEDULER.md).
 
 
 `tests/allocator_policy_tests.rs` проверяет передачу через аргументы/структуры, владельцев и ошибки O0–O3 на Linux, проверку SIR Windows и bare-metal rejection; `tests/allocator_baremetal_emulation.py` исполняет тесты word arena и word pool на bare-metal и Windows x86 instruction emulators, без физического оборудования. Проверки прежних `std.heap` — в `docs/STD_HEAP.md`.
