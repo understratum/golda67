@@ -72,6 +72,11 @@ pub(crate) fn validate(p:&CompiledProgram,limits:VerificationLimits)->Result<Lay
                         if !(elem.is_int()||elem.is_float()||matches!(elem.as_ref(),Type::Bool)){return Err(err("unsupported shared reference referent layout"));}
                         tasks.push(Task::Ty(elem,depth+1));
                     },
+                    // Validate handle payload metadata too. Future layout
+                    // computes bytes from its result, and both handle types
+                    // carry nested types through later verifier operations.
+                    // They must not bypass depth/work limits or hide cycles.
+                    Type::Future(inner,_)|Type::Chan(inner,_)=>tasks.push(Task::Ty(inner,depth+1)),
                     Type::AbiWord {view,lane}=>{
                         if *lane>1||!matches!(view.as_ref(),Type::Str|Type::Ref(_)|Type::Slice {mutable:false,..}){return Err(err("invalid typed ABI view lane"));}
                         tasks.push(Task::Ty(view,depth+1));
