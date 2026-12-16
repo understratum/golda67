@@ -301,10 +301,12 @@
     or rax, rdx
     test rax, rax
     js .L\name\()_overflow
-    mov DWORD PTR [rsp+160], 0x314d5747
+    mov DWORD PTR [rsp+160], 0x31505747
     mov DWORD PTR [rsp+164], 72
     mov [rsp+184], rax
-    mov eax, [rsp+256]
+    # TagInfo, not the attributes in the legacy information record, is
+    # authoritative for the no-follow final component.
+    mov eax, [rsp+312]
     mov [rsp+168], eax
     mov eax, [rsp+284]
     mov [rsp+172], eax

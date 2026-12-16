@@ -4,15 +4,15 @@ fn windows_path_live(a:int,b:int,c:int,d:int,e:int,f:int,g:int,x:f64,y:f64)->int
     let dir = "публикация 😀 dir"
     let stage = "публикация 😀 dir/stage.bin"
     let dest = "публикация 😀 dir/готово.bin"
-    if not (windows_create_directory(dir).unwrap_or(-1)==0) { return 10 }
+    assert(windows_create_directory(dir).unwrap_or(-1)==0)
     let fallback = WindowsPathMetadata::{attributes:u32(0),volume_serial:u32(0),file_index:u64(0),size:-1,links:u32(0),created:u64(0),accessed:u64(0),written:u64(0),reparse_tag:u32(0)}
     let directory = windows_path_metadata(dir).unwrap_or(fallback)
-    if not (windows_path_is_directory(directory)) { return 11 }
+    assert(windows_path_is_directory(directory))
     let fd = windows_create_new(stage).unwrap_or(-1)
     let bytes:[u8;6] = [u8(0),u8(90),u8(255),u8(13),u8(10),u8(71)]
-    if not (windows_write_all(fd,&bytes,0,6).unwrap_or(-1)==6) { return 12 }
+    assert(windows_write_all(fd,&bytes,0,6).unwrap_or(-1)==6)
     let before = windows_path_metadata(stage).unwrap_or(fallback)
-    if not (windows_path_is_regular(before) and before.size==6) { return 13 }
+    assert(windows_path_is_regular(before) and before.size==6)
     let result = windows_publication_finish(stage,dest,fd,0)
     assert(result.status==0 and result.cleanup==0)
     let after = windows_path_metadata(dest).unwrap_or(fallback)
@@ -34,8 +34,7 @@ fn windows_path_live(a:int,b:int,c:int,d:int,e:int,f:int,g:int,x:f64,y:f64)->int
     return a+b+c+d+e+f+g
 }
 fn main()->int {
-    let result = windows_path_live(black_box(1),black_box(2),black_box(4),black_box(8),black_box(16),black_box(32),black_box(64),black_box(1.25),black_box(-2.5))
-    if result != 127 { return result }
+    assert(windows_path_live(black_box(1),black_box(2),black_box(4),black_box(8),black_box(16),black_box(32),black_box(64),black_box(1.25),black_box(-2.5))==127)
     println("windows path probe ok")
     return 0
 }
