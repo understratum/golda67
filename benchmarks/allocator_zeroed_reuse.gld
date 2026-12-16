@@ -1,0 +1,26 @@
+// A fragmented first-fit region: 32 live allocations and repeated zeroed
+// allocations. Exit nonzero if zeroing, isolation or cleanup is broken.
+fn main()->int {
+    let a=std.mem.freelist_allocator()
+    let mut storage:[int;515]=[0;515]
+    let mut tickets:[int;32]=[0;32]
+    assert(std.mem.region_init(a,&mut storage,256)==0)
+    for i in 0..32 {
+        let ticket=std.mem.region_alloc(a,&mut storage,1)
+        assert(ticket>=0)
+        tickets[i]=ticket
+        assert(std.mem.region_write(a,&mut storage,ticket,0,i+1)==0)
+    }
+    for i in 0..1000 {
+        let ticket=std.mem.region_alloc_zeroed(a,&mut storage,128)
+        assert(ticket>=0)
+        assert(std.mem.region_read_or(a,&storage,ticket,127,-1)==0)
+        assert(std.mem.region_write(a,&mut storage,ticket,127,99)==0)
+        assert(std.mem.region_free(a,&mut storage,ticket)==0)
+    }
+    for i in 0..32 {
+        assert(std.mem.region_read_or(a,&storage,tickets[i],0,-1)==i+1)
+        assert(std.mem.region_free(a,&mut storage,tickets[i])==0)
+    }
+    return 0
+}
