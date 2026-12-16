@@ -47,12 +47,12 @@ return 0}}"#);
                 for diagnostic in [false,true] {
                     let mut bytes=if diagnostic { golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(&artifact.program,TargetOs::WindowsX86_64,&CpuFeatures::baseline(),false,true).unwrap() } else { artifact.bytes.clone() };
                     let exit=match case {
-                        "allocation_refused"=>{refuse_calls(&mut bytes,"VirtualAlloc",&[0]);0},
-                        "rollback"=>{refuse_calls(&mut bytes,"VirtualFree",&[1]);0},
-                        "rollback_fatal"=>{refuse_calls(&mut bytes,"VirtualFree",&[1,2]);103},
-                        "free_fatal"=>{refuse_calls(&mut bytes,"VirtualFree",&[0]);103},
+                        "allocation_refused"=>{refuse_owned_call(&mut bytes,"allocate");0},
+                        "rollback"=>{refuse_owned_call(&mut bytes,"resize_old");0},
+                        "rollback_fatal"=>{refuse_owned_call(&mut bytes,"resize_old");refuse_owned_call(&mut bytes,"resize_rollback");103},
+                        "free_fatal"=>{refuse_owned_call(&mut bytes,"free");103},
                         "short_status"=>102,
-                        "raw_alloc_fatal"=>{refuse_calls(&mut bytes,"VirtualAlloc",&[0]);103},
+                        "raw_alloc_fatal"=>{refuse_owned_call(&mut bytes,"allocate");103},
                         _=>0,
                     };
                     let name=format!("{case}-O{tier_index}-{}",if diagnostic{"diagnostic"}else{"normal"});
