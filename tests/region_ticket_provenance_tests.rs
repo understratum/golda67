@@ -114,3 +114,58 @@ fn allocation_forwarding_wrappers_retain_backing_identity() {
         }}
     }
 }
+
+#[test]
+fn ticket_field_preserves_local_backing_diagnostic() {
+    let header="struct Handle { ticket:int }\n";
+    for (region,reject) in [("x",false),("y",true)] {
+        let source=format!("{header}fn main()->int {{\n{SETUP}\nlet h=new Handle {{ticket:t}}\nreturn std.mem.region_write(a,&mut {region},h.ticket,0,9)\n}}");
+        for target in [TargetOs::LinuxX86_64,TargetOs::WindowsX86_64,TargetOs::BareMetalX86_64] {for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {
+            let result=compile(&source,target,tier);
+            if reject {let e=result.err().expect("aggregate field lost origin");assert!(e.title.contains("region ticket belongs to a different local backing object"),"{target:?} {tier:?}: {e:?}");}
+            else {result.unwrap_or_else(|e|panic!("{target:?} {tier:?}: {e:?}"));}
+        }}
+    }
+}
+
+#[test]
+fn forwarding_struct_arguments_preserve_ticket_diagnostic() {
+    let header="struct Handle {other:int,ticket:int}\nfn write_handle(a:std.mem.Allocator,s:&mut [int],h:Handle)->int {return std.mem.region_write(a,s,h.ticket,0,9)}\nfn nested_handle(a:std.mem.Allocator,s:&mut [int],h:Handle)->int {return write_handle(a,s,h)}\n";
+    for (region,reject) in [("x",false),("y",true)] {
+        let source=format!("{header}fn main()->int {{\n{SETUP}\nlet h=new Handle {{other:0,ticket:t}}\nreturn nested_handle(a,&mut {region},h)\n}}");
+        for target in [TargetOs::LinuxX86_64,TargetOs::WindowsX86_64,TargetOs::BareMetalX86_64] {for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {
+            let result=compile(&source,target,tier);
+            if reject {let e=result.err().expect("aggregate wrapper lost ticket origin");assert!(e.title.contains("region ticket belongs to a different local backing object"),"{target:?} {tier:?}: {e:?}");}
+            else {result.unwrap_or_else(|e|panic!("{target:?} {tier:?}: {e:?}"));}
+        }}
+    }
+}
+
+#[test]
+fn mutating_wrapper_is_not_mistaken_for_a_forwarding_proof() {
+    let header="struct Handle {ticket:int}\nfn replace(a:std.mem.Allocator,s:&mut [int],h:Handle,replacement:int)->int {let mut copy=h\ncopy.ticket=replacement\nreturn std.mem.region_write(a,s,copy.ticket,0,9)}\n";
+    let source=format!("{header}fn main()->int {{\n{SETUP}\nlet other=std.mem.region_alloc(a,&mut y,1)\nlet h=new Handle {{ticket:t}}\nreturn replace(a,&mut y,h,other)\n}}");
+    for tier in [OptTier::O0,OptTier::O3] {
+        compile(&source,TargetOs::LinuxX86_64,tier).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));
+    }
+}
+
+#[test]
+fn struct_field_forwarding_covers_every_ticket_operation() {
+    for operation in [
+        "std.mem.region_free(a,s,h.ticket)",
+        "std.mem.region_free_clear(a,s,h.ticket)",
+        "std.mem.region_size(a,s,h.ticket)",
+        "std.mem.region_read_or(a,s,h.ticket,0,-1)",
+        "std.mem.region_write(a,s,h.ticket,0,9)",
+        "std.mem.region_resize(a,s,h.ticket,2)",
+    ] {
+        let header=format!("struct Handle {{other:int,ticket:int}}\nfn apply(a:std.mem.Allocator,s:&mut [int],h:Handle)->int {{return {operation}}}\n");
+        for (region,reject) in [("x",false),("y",true)] {
+            let source=format!("{header}fn main()->int {{\n{SETUP}\nlet h=new Handle {{other:0,ticket:t}}\nreturn apply(a,&mut {region},h)\n}}");
+            let result=compile(&source,TargetOs::LinuxX86_64,OptTier::O0);
+            if reject {let e=result.err().expect("cross-region struct argument accepted");assert!(e.title.contains("region ticket belongs to a different local backing object"),"{operation}: {e:?}");}
+            else {result.unwrap_or_else(|e|panic!("{operation}: {e:?}"));}
+        }
+    }
+}
