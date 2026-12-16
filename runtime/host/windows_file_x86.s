@@ -147,6 +147,8 @@
 .else
     cmp rdx, 3
     ja .L\name\()_invalid
+    cmp rdx, 2  # mode 2 is private to host_create_new
+    je .L\name\()_invalid
 .endif
     mov [rsp+160], rdx
     mov r14, rdi
@@ -221,10 +223,10 @@
     mov eax, 3
     cmp QWORD PTR [rsp+160], 0
     je .L\name\()_disposition
-    mov eax, 1
+    mov eax, 2  # CREATE_ALWAYS: open output and truncate
     cmp QWORD PTR [rsp+160], 1
     je .L\name\()_disposition
-    mov eax, 2
+    mov eax, 1  # CREATE_NEW: fail if path already exists
     cmp QWORD PTR [rsp+160], 2
     je .L\name\()_disposition
     mov eax, 4

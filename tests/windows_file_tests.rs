@@ -80,6 +80,16 @@ assert(host_write(2,&data,1,4)==4)"#),true,0),
             if *case=="bounds" {
                 *src=src.replace("\nreturn 0}",&format!("\nassert(host_open(black_box(\"{}\"),0)==-36)\nassert(host_open(black_box(\"{}\"),0)==-36)\nreturn 0}}", "x".repeat(32767), "x".repeat(131069)));
             }
+            if *case=="bounds" {
+                // Keep the full checks while identifying the first failing one
+                // in native and shim executions (no stderr in PE diagnostics).
+                let mut id=30;
+                *src=src.lines().map(|line| {
+                    if let Some(expr)=line.strip_prefix("assert(").and_then(|s|s.strip_suffix(')')) {
+                        let out=format!("if not ({expr}) {{ return {id} }}"); id+=1; out
+                    } else {line.to_string()}
+                }).collect::<Vec<_>>().join("\n");
+            }
             if *case=="partial" {*src=format!("{lib}\n{}",source("let data:[u8;5]=[u8(90);5]\nassert(windows_write_all(1,&data,0,5).unwrap_or(-1)==5)"));}
             if *case=="write_zero" {*src=format!("{lib}\n{}",source("let data:[u8;1]=[u8(90)]\nassert(windows_write_all(1,&data,0,1).is_err())"));}
         }
