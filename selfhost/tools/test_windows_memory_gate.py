@@ -40,7 +40,7 @@ class NativeWindowsGateTests(unittest.TestCase):
 
     def test_failure_annotation_escapes_workflow_commands_and_is_bounded(self):
         text = failure_annotation(101, 'a'*4000 + '\n::warning::spoof', 'error 10%\r\nfailed')
-        self.assertTrue(text.startswith('::error::native memory gate exit 101'))
+        self.assertTrue(text.startswith('::error::native gate exit 101'))
         self.assertIn('%0A::warning::spoof', text)
         self.assertIn('10%25%0D%0Afailed', text)
         self.assertNotIn('\n', text)

@@ -35,7 +35,7 @@ def failure_annotation(exit_code, stdout, stderr):
     The full, unmodified logs remain in the normal job output/artifact. Escape
     workflow-command control characters so test output cannot forge commands.
     """
-    detail = f"native memory gate exit {exit_code}\nstdout tail:\n{stdout[-2500:]}\nstderr tail:\n{stderr[-2500:]}"
+    detail = f"native gate exit {exit_code}\nstdout tail:\n{stdout[-2500:]}\nstderr tail:\n{stderr[-2500:]}"
     return '::error::' + detail.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
 
 
