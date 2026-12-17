@@ -55,7 +55,11 @@ fn propagate(writes:&mut [bool],callers:&[Vec<usize>],mut fuel:usize)->Result<()
 /// Unreachable operations remain in the may-effect summary deliberately.
 pub(crate) fn analyze(p:&CompiledProgram,max_work:usize)->Result<Summaries<'_>,Diagnostic>{
     let directory:HashMap<_,_>=p.funcs.iter().enumerate().map(|(i,f)|(f.name.as_str(),i)).collect();
-    let mut writes=vec![false;p.funcs.len()];let mut allocations=vec![false;p.funcs.len()];let mut callers=vec![Vec::new();p.funcs.len()];let mut fuel=max_work;
+    // `writes` also counts stack-local aggregate materialization. Nested
+    // expression replay needs the stricter caller-visible memory effect: local
+    // struct/array updates are safe, but writes through slices/SRET and all
+    // allocations remain effectful.
+    let mut writes=vec![false;p.funcs.len()];let mut nested_writes=vec![false;p.funcs.len()];let mut allocations=vec![false;p.funcs.len()];let mut callers=vec![Vec::new();p.funcs.len()];let mut fuel=max_work;
     for (fi,f) in p.funcs.iter().enumerate(){
         let mut stmts:Vec<_>=f.body.iter().collect();let mut exprs=Vec::new();
         while let Some(s)=stmts.pop(){
@@ -64,8 +68,8 @@ pub(crate) fn analyze(p:&CompiledProgram,max_work:usize)->Result<Summaries<'_>,D
                 SirStmt::Let {slot,init}|SirStmt::Assign {slot,val:init}=>{
                     writes[fi]|=matches!(f.locals[*slot].ty,Type::Array(..)|Type::Struct(_));exprs.push(init);
                 }
-                SirStmt::IndexAssign {idx,val,..}=>{writes[fi]=true;exprs.extend([idx,val]);}
-                SirStmt::FieldAssign {val,..}=>{writes[fi]=true;exprs.push(val);}
+                SirStmt::IndexAssign {base_slot,idx,val}=>{writes[fi]=true;nested_writes[fi]|=!matches!(f.locals[*base_slot].ty,Type::Array(..));exprs.extend([idx,val]);}
+                SirStmt::FieldAssign {base_slot,val,..}=>{writes[fi]=true;nested_writes[fi]|=matches!(f.locals[*base_slot].ty,Type::Sret(_));exprs.push(val);}
                 SirStmt::Expr(e)|SirStmt::Return(Some(e))=>exprs.push(e),
                 SirStmt::If {cond,then_body,else_body}=>{exprs.push(cond);stmts.extend(then_body);stmts.extend(else_body);}
                 SirStmt::While {cond,body}=>{exprs.push(cond);stmts.extend(body);}
@@ -73,7 +77,7 @@ pub(crate) fn analyze(p:&CompiledProgram,max_work:usize)->Result<Summaries<'_>,D
                 SirStmt::Switch {scrut,cases,default_body}=>{exprs.push(scrut);for (_,body) in cases{stmts.extend(body);}stmts.extend(default_body);}
                 SirStmt::CfgGraph {blocks,..}=>for b in blocks{stmts.extend(&b.stmts);match &b.term{SirCfgTerm::Branch {cond,..}|SirCfgTerm::Return(Some(cond))=>exprs.push(cond),_=>{}}},
                 SirStmt::TailCallSelf {args}=>exprs.extend(args), // A self edge cannot introduce a new write site.
-                SirStmt::SimdVecLoop {len,..}=>writes[fi]|=*len!=0,
+                SirStmt::SimdVecLoop {len,..}=>{writes[fi]|=*len!=0;nested_writes[fi]|=*len!=0;}
                 SirStmt::Prefetch {idx,..}=>exprs.push(idx),
                 SirStmt::Return(None)|SirStmt::Break|SirStmt::Continue=>{},
             }
@@ -84,17 +88,19 @@ pub(crate) fn analyze(p:&CompiledProgram,max_work:usize)->Result<Summaries<'_>,D
                 SirExpr::Call {func_name,..}=>{
                     let callee=*directory.get(func_name.as_str()).ok_or_else(||error("unknown callee"))?;callers[callee].push(fi);
                 }
-                SirExpr::StdCall {func,..}=>{writes[fi]|=intrinsic_may_write(*func);allocations[fi]|=matches!(func,StdFn::EmptyBuf|StdFn::TryResizeBuf|StdFn::AllocBuf|StdFn::DmaAlloc);},
+                SirExpr::StdCall {func,..}=>{let effect=intrinsic_may_write(*func);writes[fi]|=effect;nested_writes[fi]|=effect;allocations[fi]|=matches!(func,StdFn::EmptyBuf|StdFn::TryResizeBuf|StdFn::AllocBuf|StdFn::DmaAlloc);},
                 SirExpr::ArrayLit {..}|SirExpr::ArrayRepeat {..}|SirExpr::StructLit {..}=>writes[fi]=true,
                 _=>{},
             }
             exprs.extend(expr_children(e));
         }
     }
-    propagate(&mut writes,&callers,max_work)?;propagate(&mut allocations,&callers,max_work)?;
+    propagate(&mut writes,&callers,max_work)?;propagate(&mut allocations,&callers,max_work)?;propagate(&mut nested_writes,&callers,max_work)?;
+    let readonly=p.funcs.iter().zip(&nested_writes).zip(&allocations).filter_map(|((f,may_write),may_allocate)|(!*may_write&&!*may_allocate).then_some(f.name.as_str())).collect();
     let mut contracts=crate::sir_param_contracts::analyze(p,max_work,&callers)?;
     let functions=p.funcs.iter().zip(writes).zip(allocations).map(|((f,may_write),may_allocate)|(f.name.as_str(),Summary {may_write,may_allocate,contract:contracts.remove(f.name.as_str())})).collect();
-    Ok(Summaries {functions,memory:crate::sir_memory_contracts::Contracts::analyze(p,max_work)?})
+    let memory=crate::sir_memory_contracts::Contracts::analyze_with_readonly(p,max_work,readonly)?;
+    Ok(Summaries {functions,memory})
 }
 
 #[cfg(test)]

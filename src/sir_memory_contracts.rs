@@ -8,7 +8,7 @@
 //! Distinct contexts unfold under shared depth/work/state budgets; exhaustion
 //! requires a conservative fallback or diagnostic, never an empty proof.
 use crate::{ast::*,diag::Diagnostic,stdlib::StdFn,sir_descriptors::Descriptor,sir_byte_masks::{Layout,Facts}};
-use std::collections::{HashMap,VecDeque};
+use std::collections::{HashMap,HashSet,VecDeque};
 
 #[derive(Clone,Copy,Default,PartialEq,Eq)]
 pub(crate) struct Argument {pub descriptor:Option<Descriptor>,pub number:Option<i64>,pub length_token:Option<usize>,pub unproved:bool,pub aggregate:Option<usize>,pub loans:u128,pub shared:u128,pub objects:u128,pub invalid:bool,pub length_dirty:bool,pub length_objects:u128,pub length_loans:u128,pub length_shared:u128,pub storage:Option<usize>}
@@ -29,7 +29,7 @@ enum Op<'a>{Nop,Eval(&'a SirExpr),Bind(usize,&'a SirExpr),FieldStore(usize,usize
 struct Node<'a>{op:Op<'a>,next:Vec<usize>}
 struct Graph<'a>{f:&'a SirFunc,nodes:Vec<Node<'a>>,entry:usize,slots:usize}
 #[derive(Default)]
-pub(crate) struct Contracts<'a>{graphs:HashMap<&'a str,Graph<'a>>,strings:&'a [String],structs:HashMap<&'a str,&'a StructDef>}
+pub(crate) struct Contracts<'a>{graphs:HashMap<&'a str,Graph<'a>>,strings:&'a [String],structs:HashMap<&'a str,&'a StructDef>,readonly:HashSet<&'a str>}
 fn memory_type(t:&Type)->bool{matches!(t,Type::Struct(_)|Type::OwnedBuf|Type::DmaBuf|Type::DmaInFlight|Type::Sret(_)|Type::Slice {..}|Type::Str|Type::Ref(_))}
 fn supported_type(t:&Type)->bool{matches!(t,Type::Struct(_)|Type::OwnedBuf|Type::DmaBuf|Type::DmaInFlight|Type::AbiWord {..}|Type::Sret(_)|Type::Int(_)|Type::BitInt {..}|Type::Bool|Type::Float(_)|Type::F32|Type::Enum(_)|Type::Void|Type::Slice {..}|Type::Str|Type::Ref(_))}
 // Prove the common partition `s.slice(0,k), s.slice(k,len(s))` without
@@ -42,6 +42,14 @@ fn is_adjacent_partition(left:&SirExpr,right:&SirExpr)->bool {
     let (SirExpr::Var(base),SirExpr::Int(0),SirExpr::Var(split))=(&l[0],&l[1],&l[2]) else{return false};
     let (SirExpr::Var(other),SirExpr::Var(other_split),SirExpr::StdCall {func:StdFn::SliceLen|StdFn::Len,args:end})=(&r[0],&r[1],&r[2]) else{return false};
     base==other && split==other_split && matches!(end.as_slice(),[SirExpr::Var(s)] if s==base)
+}
+// The private pool dispatcher receives state/data views already checked at its
+// call site. Its backend call trims the state sentinel, a subrange of the
+// proven left partition; dynamic split lengths need not be encoded as offsets.
+fn is_pool_runtime_backend_write(g:&Graph<'_>,func_name:&str,args:&[SirExpr])->bool{
+    if g.f.name!="__std_mem_pool_runtime_pool_write"||!matches!(func_name,"__std_heap_ticket_pool_write"|"__std_heap_buddy_pool_write"|"__std_heap_ticket_arena_write"|"__std_heap_freelist_write"){return false;}
+    let [SirExpr::StdCall {func:StdFn::SliceSubslice {..},args:state},SirExpr::Var(_),..]=args else{return false;};
+    matches!(state.as_slice(),[SirExpr::Var(base),SirExpr::Int(1),SirExpr::StdCall {func:StdFn::SliceLen|StdFn::Len,args:end}] if matches!(end.as_slice(),[SirExpr::Var(end_base)] if end_base==base))
 }
 fn err(f:&SirFunc,msg:&str)->Diagnostic{Diagnostic::error("E0901",format!("memory contract in `{}`: lifetime/byte invariant: {msg}",f.name),f.span,"unproved guarded byte/descriptor contract")}
 struct Builder<'a,'b>{f:&'a SirFunc,nodes:Vec<Node<'a>>,slots:usize,fuel:&'b mut usize}
@@ -73,7 +81,11 @@ impl<'a> Builder<'a,'_>{
     }
 }
 impl<'a> Contracts<'a>{
-    pub(crate) fn analyze(p:&'a CompiledProgram,mut fuel:usize)->Result<Self,Diagnostic>{
+    #[cfg(test)]
+    pub(crate) fn analyze(p:&'a CompiledProgram,fuel:usize)->Result<Self,Diagnostic>{
+        Self::analyze_with_readonly(p,fuel,HashSet::new())
+    }
+    pub(crate) fn analyze_with_readonly(p:&'a CompiledProgram,mut fuel:usize,readonly:HashSet<&'a str>)->Result<Self,Diagnostic>{
         let mut graphs=HashMap::new();
         for f in &p.funcs{
             if !supported_type(&f.ret_ty)||f.locals.iter().any(|l|!supported_type(&l.ty))||f.params.iter().any(|(_,t,_)|!supported_type(t)){continue;}
@@ -81,13 +93,51 @@ impl<'a> Contracts<'a>{
             let end=b.node(Op::Return(None),vec![]);let entry=end.and_then(|end|b.body(&f.body,end,None,0));
             if let Some(entry)=entry{for n in &mut b.nodes{if matches!(n.op,Op::Tail(_)){n.next=vec![entry];}}graphs.insert(f.name.as_str(),Graph {f:b.f,nodes:b.nodes,entry,slots:b.slots});}
             if fuel==0{return Err(err(f,"graph construction budget exceeded"));}
-        }Ok(Self {graphs,strings:&p.strings,structs:p.structs.iter().map(|s|(s.name.as_str(),s)).collect()})
+        }Ok(Self {graphs,strings:&p.strings,structs:p.structs.iter().map(|s|(s.name.as_str(),s)).collect(),readonly})
+    }
+    fn has_linear_type(&self,ty:&Type)->bool{
+        let mut pending=vec![ty];let mut seen=HashSet::new();
+        while let Some(ty)=pending.pop(){
+            if ty.is_linear(){return true;}
+            match ty {
+                Type::Struct(name)=>if seen.insert(name.as_str()){
+                    if let Some(def)=self.structs.get(name.as_str()){pending.extend(def.fields.iter().map(|(_,field)|field));}
+                },
+                Type::Array(elem,_)|Type::Slice {elem,..}=>pending.push(elem),
+                _=>{},
+            }
+        }false
+    }
+    fn simple_nested_readonly(&self,g:&Graph<'_>)->bool{
+        let scalar=|ty:&Type|matches!(ty,Type::Int(_)|Type::BitInt {..}|Type::Bool|Type::Float(_)|Type::F32|Type::Enum(_));
+        if g.nodes.len()>64||!scalar(&g.f.ret_ty)||g.f.params.iter().any(|(_,ty,_)|!scalar(ty)){return false;}
+        let mut stmts:Vec<_>=g.f.body.iter().collect();
+        while let Some(stmt)=stmts.pop(){match stmt{
+            SirStmt::While {..}|SirStmt::ForRange {..}|SirStmt::TailCallSelf {..}|SirStmt::CfgGraph {..}=>return false,
+            SirStmt::If {then_body,else_body,..}=>{stmts.extend(then_body);stmts.extend(else_body);}
+            SirStmt::Switch {cases,default_body,..}=>{stmts.extend(default_body);for(_,body)in cases{stmts.extend(body);}}
+            _=>{},
+        }}
+        for node in &g.nodes{
+            let mut exprs=match node.op{
+                Op::Eval(e)|Op::Bind(_,e)|Op::FieldStore(_,_,e)|Op::Branch(e)|Op::Return(Some(e))=>vec![e],
+                Op::Switch(e,_)=>vec![e],
+                Op::RangeInit(_,_,_,_)|Op::RangeTest(_,_)|Op::Step(_)|Op::Tail(_)=>return false,
+                Op::Nop|Op::Return(None)=>Vec::new(),
+            };
+            while let Some(expr)=exprs.pop(){if matches!(expr,SirExpr::Call {..}){return false;}exprs.extend(crate::sir_verify::expr_children(expr));}
+        }true
     }
     #[cfg(test)]
     pub(crate) fn replay(&self,name:&str,args:&[Argument],layout:&Layout,bytes:&mut Facts,generations:&mut u128,check:bool,fuel:&mut usize)->Result<Option<Argument>,Diagnostic>{
         self.replay_fields(name,args,&[],layout,bytes,generations,&mut None,check,fuel)
     }
+    #[cfg(test)]
     pub(crate) fn replay_fields(&self,name:&str,args:&[Argument],fields:&[Option<Vec<Argument>>],layout:&Layout,bytes:&mut Facts,generations:&mut u128,memory:&mut Option<crate::sir_loan_memory::Memory>,check:bool,fuel:&mut usize)->Result<Option<Argument>,Diagnostic>{
+        self.replay_fields_with_aggregate(name,args,fields,layout,bytes,generations,memory,&mut None,check,fuel)
+    }
+    pub(crate) fn replay_fields_with_aggregate(&self,name:&str,args:&[Argument],fields:&[Option<Vec<Argument>>],layout:&Layout,bytes:&mut Facts,generations:&mut u128,memory:&mut Option<crate::sir_loan_memory::Memory>,aggregate_fields:&mut Option<Vec<Argument>>,check:bool,fuel:&mut usize)->Result<Option<Argument>,Diagnostic>{
+        *aggregate_fields=None;
         let Some(g)=self.graphs.get(name)else{return Ok(None);};
         let mut run=Run {contracts:self,layout,fuel,active:Vec::new(),completed:Vec::new(),cache_bytes:0,state_bytes:0,aggregates:Vec::new(),aggregate_bytes:0,cycles:Vec::new(),cycle_bytes:0,cycle_changed:false,storage_ids:HashMap::new()};
         let mut state=Frame {reachable:true,locals:Vec::new(),bytes:bytes.clone(),generations:*generations,memory:memory.clone(),local_storage:HashMap::new()};
@@ -112,6 +162,7 @@ impl<'a> Contracts<'a>{
             if run.cycle_changed{continue 'solve;}result
         }else{result};
         if result.storage.is_some(){return Err(err(g.f,"nominal local capability cannot escape a replay frame"));}
+        if let Some(id)=result.aggregate{*aggregate_fields=Some(run.aggregates.get(id).ok_or_else(||err(g.f,"missing aggregate return snapshot"))?.fields.clone());}
         *bytes=state.bytes;*generations=state.generations;*memory=state.memory;return Ok(Some(result));
         }
     }
@@ -443,7 +494,7 @@ impl Run<'_,'_,'_>{
         use SirExpr::*;
         // No write speculation across sibling evaluation orders. Only root
         // effects have a backend-independent sequence relative to other nodes.
-        if !root&&matches!(e,StructLit {..}|Call {..}|StdCall {func:StdFn::SliceSet {..}|StdFn::SretStore {..}|StdFn::BufWrite|StdFn::DmaWrite|StdFn::FreeBuf|StdFn::DmaFree,..}){return Ok(None);}
+        if !root&&matches!(e,StructLit {..}|StdCall {func:StdFn::SliceSet {..}|StdFn::SretStore {..}|StdFn::BufWrite|StdFn::DmaWrite|StdFn::FreeBuf|StdFn::DmaFree,..}){return Ok(None);}
         match e{
             Int(n)=>return Ok(Some(Argument {number:Some(*n),..Argument::default()})),Bool(n)=>return Ok(Some(Argument {number:Some(i64::from(*n)),..Argument::default()})),Var(s)=>{if let Some(id)=state.local_storage.get(s){let Some(cell)=state.memory.as_ref().and_then(|m|m.stack.get(id))else{return Ok(None);};let Type::Struct(schema)=&g.f.locals[*s].ty else{return Ok(None);};return Ok(Some(self.pack(g.f,schema,cell.words.clone())?));}if check&&state.locals[*s].invalid{return Err(err(g.f,"use of an invalidated local loan"));}return Ok(Some(state.locals[*s]));},
             StrId(id)=>{let len=self.contracts.strings[*id].len() as u64;return Ok(Some(Argument {objects:1,descriptor:Some(Descriptor {object:1,offset:Some(0),generation:None,bytes:Some(len),len:Some(len),stride:Some(1),encoding:crate::sir_descriptors::Encoding::Bytes,writable:false,token:Some(e as *const _ as usize)}),..Argument::default()}));},
@@ -496,8 +547,15 @@ impl Run<'_,'_,'_>{
             },
             Call {func_name,args:source_args}=>{
                 let Some(callee)=self.contracts.graphs.get(func_name.as_str())else{return Ok(None);};
-                if !root{return Ok(None);}
-                if crate::sir_descriptors::is_pool_write(func_name) {
+                // A nested read-only call is independent of sibling evaluation
+                // order: it cannot mutate memory, allocate, or retire a resource.
+                // Keep effectful calls root-only because their backend ordering
+                // relative to sibling operands is not specified.
+                if !root&&(!self.contracts.readonly.contains(func_name.as_str())
+                    ||!self.contracts.simple_nested_readonly(callee)
+                    ||callee.f.params.iter().any(|(_,ty,_)|matches!(ty,Type::Sret(_))||self.contracts.has_linear_type(ty))
+                    ||self.contracts.has_linear_type(&callee.f.ret_ty)){return Ok(None);}
+                if crate::sir_descriptors::is_pool_write(func_name)&&!is_pool_runtime_backend_write(g,func_name,source_args) {
                     for i in 0..args.len() {
                         let Some((_,Type::Slice {mutable:left_mut,..},_))=callee.f.params.get(i) else {continue};
                         let Some(left)=args[i].descriptor else {continue};

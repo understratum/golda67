@@ -121,8 +121,14 @@ fn future_result_metadata_obeys_layout_limits_and_linear_field_guards(){
     assert!(e.title.contains("type metadata nesting limit"),"{e:?}");
     let mut cyclic=base.clone();cyclic.structs.push(StructDef{span:Span::new(0,0),name:"S".into(),fields:vec![("f".into(),future(Type::Struct("S".into())))]});
     bad(&cyclic,"cyclic");
-    let mut field=base.clone();field.structs.push(StructDef{span:Span::new(0,0),name:"S".into(),fields:vec![("owner".into(),future(Type::int()))]});
-    bad(&field,"linear resource fields");
+    let future_ty=Type::Future(Box::new(Type::int()),FuturePhase::Scheduled);
+    let mut field=program(function("main",Type::int(),vec![local("s",Type::Struct("S".into()),1)],vec![
+        SirStmt::Expr(stdcall(StdFn::SchedFree,vec![SirExpr::FieldLoad{base_slot:0,offset_slots:0}])),
+        ret(SirExpr::Int(0)),
+    ]));
+    field.funcs[0].params.push(("s".into(),Type::Struct("S".into()),0));
+    field.structs.push(StructDef{span:Span::new(0,0),name:"S".into(),fields:vec![("owner".into(),future_ty)]});
+    verify_program(&field).unwrap();
     let mut array=base;array.funcs[0].locals.push(local("owners",Type::Array(Box::new(future(Type::int())),2),2));
     bad(&array,"linear resource elements");
 }

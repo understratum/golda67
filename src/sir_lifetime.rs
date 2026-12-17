@@ -7,7 +7,7 @@ use std::collections::{HashMap,HashSet,VecDeque};
 use crate::sir_descriptors::{Descriptor,Encoding};
 #[derive(Clone,Copy)]
 pub(crate) enum Event<'a> {
-    Eval(&'a SirExpr), Bind(usize,&'a SirExpr), Store(usize,&'a SirExpr), Consume(usize,&'a SirExpr),
+    Eval(&'a SirExpr), Bind(usize,&'a SirExpr), Store(usize,&'a SirExpr), Consume(usize,&'a SirExpr), ConsumeField(usize,usize,&'a SirExpr),
     Vector {dst:usize,a:usize,b:Option<usize>,read_dst:bool,len:Option<usize>,count:usize,reduction:bool}, Select(&'a SirExpr,&'a SirExpr,&'a SirExpr), Return(&'a SirExpr), Tail(&'a [SirExpr]), Reenter, Exit,
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
@@ -25,7 +25,7 @@ impl Value {
 
 }
 #[derive(Clone)]
-struct State {values:Vec<Value>,memory:Vec<Value>,fields:Vec<Value>,pairs:Vec<bool>,local_pairs:Vec<bool>,returned:bool,heap:HashMap<usize,Vec<Value>>,heap_live:u128,live:u128,generations:u128,bytes:crate::sir_byte_masks::Facts}
+struct State {values:Vec<Value>,memory:Vec<Value>,fields:Vec<Value>,pairs:Vec<bool>,local_pairs:Vec<bool>,pending_aggregate:Option<(usize,Vec<Value>)>,returned:bool,heap:HashMap<usize,Vec<Value>>,heap_live:u128,live:u128,generations:u128,bytes:crate::sir_byte_masks::Facts}
 fn error(f:&SirFunc,msg:&str)->Diagnostic {Diagnostic::error("E0901",format!("resource lifetime in `{}`: {msg}",f.name),f.span,"invalid linear owner or borrowed-alias lifetime")}
 // Recover an exact incoming parameter from a variable or from an immutable
 // reconstructed aggregate field. The caller validates every prologue binding
@@ -92,7 +92,7 @@ struct Model<'a,'e> {
     allocation_pool:u128,heap_budget:usize,
     effects:&'e crate::sir_effects::Summaries<'a>,
     layouts:&'a crate::sir_layout::Layouts<'a>, strings:&'a [String], funcs:&'a HashMap<&'a str,&'a SirFunc>,
-    f:&'a SirFunc,ids:HashMap<*const SirExpr,usize>,owners:Vec<u128>,places:Vec<u128>,temps:HashMap<*const SirExpr,u128>,cells:usize,size:usize,
+    f:&'a SirFunc,ids:HashMap<*const SirExpr,usize>,owners:Vec<u128>,owner_fields:Vec<Vec<(usize,u128)>>,places:Vec<u128>,temps:HashMap<*const SirExpr,u128>,cells:usize,size:usize,
     byte_layout:crate::sir_byte_masks::Layout,
     address_operands:HashSet<*const SirExpr>,
     precise_calls:HashSet<*const SirExpr>,
@@ -101,6 +101,9 @@ struct Model<'a,'e> {
 }
 impl Model<'_,'_> {
     fn id(&self,e:&SirExpr)->usize {self.ids[&std::ptr::from_ref(e)]}
+    fn owner_mask(&self,slot:usize,base:usize,count:usize)->u128 {
+        self.owner_fields.get(slot).into_iter().flatten().filter(|(offset,_)|*offset>=base&&offset.saturating_sub(base)<count).fold(0,|mask,(_,owner)|mask|*owner)
+    }
     fn local_value(&self,state:&State,slot:usize)->Value{
         let mut value=state.values[slot];
         if let Type::AbiWord {view,lane}=&self.f.locals[slot].ty{if let Some(pair)=slot.checked_sub(usize::from(*lane)){if state.local_pairs.get(pair)==Some(&true){
@@ -243,6 +246,7 @@ impl Model<'_,'_> {
                 }
                 Some(Event::Bind(s,e))=>{def=Some(s);use_ids.push(self.id(e));}
                 Some(Event::Store(s,e)|Event::Consume(s,e))=>{use_ids.push(s);use_ids.push(self.id(e));}
+                Some(Event::ConsumeField(s,_,e))=>{use_ids.push(s);use_ids.push(self.id(e));}
                 Some(Event::Select(out,arm,cond))=>{def=Some(self.id(out));use_ids.extend([self.id(arm),self.id(cond)]);}
                 Some(Event::Return(e))=>use_ids.push(self.id(e)),
                 Some(Event::Tail(args))=>use_ids.extend(args.iter().map(|e|self.id(e))),
@@ -445,7 +449,7 @@ impl Model<'_,'_> {
         let frozen=if check{self.frozen(state,live)}else{0};
         match event {
             Event::Reenter=>{
-                state.values.fill(Value::default());state.memory.fill(Value::default());state.fields.fill(Value::default());state.pairs.fill(false);state.local_pairs.fill(false);state.heap.clear();state.heap_live=0;state.returned=false;state.live=0;
+                state.values.fill(Value::default());state.memory.fill(Value::default());state.fields.fill(Value::default());state.pairs.fill(false);state.local_pairs.fill(false);state.pending_aggregate=None;state.heap.clear();state.heap_live=0;state.returned=false;state.live=0;
                 state.generations=1|self.places.iter().zip(&self.f.locals).filter(|(_,l)|!l.ty.is_linear()).fold(0,|all,(p,_)|all|*p);
                 for (_,_,s) in &self.f.params{state.generations|=self.places[*s];}
                 state.bytes=self.byte_layout.initial();
@@ -482,7 +486,7 @@ impl Model<'_,'_> {
                 if check&&self.places[slot]&frozen!=0{
                     return Err(error(self.f,"cannot consume an object while a shared reference is live"));}
                 let owner=self.owners[slot];
-                if check&&state.live&owner==0{return Err(error(self.f,"owner already consumed"));}
+                if check&&state.live&owner!=owner{return Err(error(self.f,"owner already consumed or aggregate is partially moved"));}
                 self.invalidate(state,owner);state.live&=!owner;
                 // Moving an owner retires the source binding, NOT its payload.
                 // For owner parameters the binding place is also the allocation
@@ -490,6 +494,14 @@ impl Model<'_,'_> {
                 // free/resize/callee retirement invalidates the actual generation.
                 let payload=state.values[self.id(e)].descriptor.map_or(0,|d|d.object);
                 self.byte_layout.retire(&mut state.bytes,self.places[slot]&!payload);
+                state.values[self.id(e)].moves|=owner;
+            }
+            Event::ConsumeField(slot,field,e)=>{
+                let ty=self.layouts.field(&self.f.locals[slot].ty,field).ok_or_else(||error(self.f,"linear field move is not a declared field"))?;
+                let count=self.layouts.storage_slots(ty).map_err(|_|error(self.f,"invalid linear field storage extent"))?;
+                let owner=self.owner_mask(slot,field,count);
+                if check&&(owner==0||state.live&owner!=owner){return Err(error(self.f,"linear field owner already moved or not initialized"));}
+                self.invalidate(state,owner);state.live&=!owner;
                 state.values[self.id(e)].moves|=owner;
             }
             Event::Store(slot,e)=>{
@@ -504,17 +516,30 @@ impl Model<'_,'_> {
                     }else if let Some(field)=field{self.byte_layout.write(&mut state.bytes,self.places[base],Some(field as u64*8),Some(8));}
                 }
                 if check&&value.invalid{return Err(error(self.f,"store of an invalidated borrowed alias"));}
-                if let Some(&(_,_,Some(field)))=self.stores.get(&std::ptr::from_ref(e)){self.write_field(state,self.places[slot],field,value,check)?;}else{self.write(state,self.places[slot],value,check)?;}
+                if let Some(&(_,_,Some(field)))=self.stores.get(&std::ptr::from_ref(e)){
+                    if let Some(ty)=self.layouts.field(&self.f.locals[slot].ty,field){
+                        if self.layouts.is_linear(ty){
+                            let count=self.layouts.storage_slots(ty)?;let owners=self.owner_mask(slot,field,count);
+                            if check&&state.live&owners!=0{return Err(error(self.f,"cannot overwrite a live linear field owner"));}
+                            state.live|=owners;
+                        }
+                    }
+                    self.write_field(state,self.places[slot],field,value,check)?;
+                }else{self.write(state,self.places[slot],value,check)?;}
                 state.values[slot]=Value::default();
             }
             Event::Bind(slot,e)=>{
                 if check&&self.places[slot]&frozen!=0{return Err(error(self.f,"cannot write an object while a shared reference is live"));}
+                let aggregate_fields=match state.pending_aggregate.take(){Some((id,fields))if id==self.id(e)=>Some(fields),_=>None};
                 let mut value=state.values[self.id(e)];
                 if check&&value.invalid{return Err(error(self.f,"binding an invalidated borrowed alias"));}
                 value=self.expect_descriptor(value,&self.f.locals[slot].ty,check)?;
                 if let Some((dst,n))=self.parts.get(self.places[slot].trailing_zeros() as usize).copied().flatten(){
                     let source=match e{SirExpr::Var(s)|SirExpr::StructLit {slot:s,..}=>self.places[*s],_=>0};
-                    let fields:Vec<_>=(0..n).map(|field|if source!=0{self.field(state,source,field)}else{value.stored()}).collect();
+                    let fields:Vec<_>=if let Some(fields)=aggregate_fields{
+                        if fields.len()!=n{return Err(error(self.f,"aggregate return snapshot disagrees with destination layout"));}
+                        fields
+                    }else{(0..n).map(|field|if source!=0{self.field(state,source,field)}else{value.stored()}).collect()};
                     let _=dst;for (index,value)in fields.into_iter().enumerate(){self.write_field(state,self.places[slot],index,value,check)?;}
                 }
                 let owner=self.owners[slot];
@@ -550,6 +575,8 @@ impl Model<'_,'_> {
                 if check&&(value.invalid||value.loans!=0||payload.invalid||payload.loans!=0){return Err(error(self.f,"return of an alias borrowed from a locally owned resource"));}
             }
             Event::Eval(e)=>{
+                state.pending_aggregate=None;
+                let mut aggregate_result_fields=None;
                 let mut memory_result=None;let mut loan_memory=None;
                 // A best-effort diagnostic for simple, exact local regions.
                 // Numeric tickets remain forgeable: unknown provenance is NOT
@@ -557,6 +584,17 @@ impl Model<'_,'_> {
                 let mut ticket_result_origin=0;
                 if let SirExpr::Call {func_name,args}=e {
                     let callee=self.funcs[func_name.as_str()];
+                    for (arg,(_,ty,_)) in args.iter().zip(&callee.params) {
+                        if matches!(ty,Type::Sret(_)) {
+                            if let SirExpr::StdCall {func:StdFn::SretBorrow,args}=arg {
+                                if let Some(SirExpr::Var(slot))=args.first() {
+                                    let owner=self.owners[*slot];
+                                    if check&&state.live&owner!=0{return Err(error(self.f,"SRET call overwrites a live linear owner"));}
+                                    state.live|=owner;
+                                }
+                            }
+                        }
+                    }
                     let is_region_alloc=matches!(func_name.as_str(),"__std_mem_pool_runtime_region_alloc"|"__std_mem_pool_runtime_region_alloc_zeroed"|"__std_mem_pool_runtime_region_resize");
                     let is_region_ticket=crate::sir_descriptors::region_ticket_call(func_name);
                     if is_region_alloc || is_region_ticket {
@@ -631,7 +669,7 @@ impl Model<'_,'_> {
                         }else{None};aggregate_fields.push(fields);
                     }
                     loan_memory=Some(crate::sir_loan_memory::Memory {cells:(0..self.cells).map(|i|crate::sir_loan_memory::Cell {summary:state.memory[i].argument(),words:state.heap.get(&i).map(|words|words.iter().copied().map(Value::argument).collect()).unwrap_or_else(||self.parts[i].map(|(base,n)|state.fields[base..base+n].iter().copied().map(Value::argument).collect()).unwrap_or_default())}).collect(),dirty:vec![false;self.cells],stack:std::collections::BTreeMap::new(),spare:self.allocation_pool,may_live:state.heap_live,renewed:0});
-                    if needs&&(!self.effects.may_write(func_name)||self.precise_calls.contains(&std::ptr::from_ref(e))) {memory_result=self.effects.memory.replay_fields(func_name,&actual,&aggregate_fields,&self.byte_layout,&mut state.bytes,&mut state.generations,&mut loan_memory,check,work)?;}
+                    if needs&&(!self.effects.may_write(func_name)||self.precise_calls.contains(&std::ptr::from_ref(e))) {memory_result=self.effects.memory.replay_fields_with_aggregate(func_name,&actual,&aggregate_fields,&self.byte_layout,&mut state.bytes,&mut state.generations,&mut loan_memory,&mut aggregate_result_fields,check,work)?;}
                     if check&&memory_result.is_none(){for (arg,(_,ty,_)) in args.iter().zip(&callee.params){let a=state.values[self.id(arg)];if matches!(ty,Type::Sret(_)){
                             // A nominal output is write-only. Its total-field
                             // postcondition is checked on every returning path
@@ -777,16 +815,25 @@ impl Model<'_,'_> {
                         payload=payload.stored();self.write_field(state,target.places,*field,payload,check)?;value=Value {reads:trace.0,moves:trace.1,..Value::default()};
                     },
                     SirExpr::StdCall {func:StdFn::SliceFromBuf,args}=>{
-                        let SirExpr::Var(s)=args[0] else{return Err(error(self.f,"borrowing a resource requires a stable owner local"));};
-                        let owner=self.owners[s];
-                        if check&&state.live&owner==0{return Err(error(self.f,"borrow of a consumed resource"));}
+                        let source_expr=&args[0];let source=state.values[self.id(source_expr)];
+                        let (owner,fallback_object)=match source_expr {
+                            SirExpr::Var(slot)=>(self.owners[*slot],self.places[*slot]),
+                            SirExpr::FieldLoad {base_slot,offset_slots}=>{
+                                let ty=self.layouts.field(&self.f.locals[*base_slot].ty,*offset_slots).ok_or_else(||error(self.f,"borrowed owner is not a declared field"))?;
+                                let count=self.layouts.storage_slots(ty).map_err(|_|error(self.f,"invalid borrowed owner field extent"))?;
+                                (self.owner_mask(*base_slot,*offset_slots,count),self.places[*base_slot])
+                            }
+                            _=>return Err(error(self.f,"borrowing a resource requires a stable owner local or field")),
+                        };
+                        if check&&(owner==0||state.live&owner!=owner){return Err(error(self.f,"borrow of a consumed resource"));}
                         let count=state.values[self.id(&args[1])];
-                        let len=state.values[self.id(&args[1])].number.and_then(|n|u64::try_from(n).ok());
+                        let len=count.number.and_then(|n|u64::try_from(n).ok());
+                        let object=source.descriptor.map_or(fallback_object,|d|d.object);
                         // Runtime construction checks count<=capacity in qwords;
                         // every supported element width is at most eight bytes.
                         // No zero-copy packed view may claim more initialized bytes.
-                        value=Value {loans:owner|count.loans,shared:count.shared,length_loans:count.loans,length_shared:count.shared,length_places:count.places,places:state.values[s].descriptor.map_or(self.places[s],|d|d.object),reads:trace.0,moves:trace.1,invalid:false,length_clean:count.loans==0&&count.shared==0,
-                            descriptor:Some(Descriptor {object:state.values[s].descriptor.map_or(self.places[s],|d|d.object),offset:Some(0),generation:state.values[s].descriptor.and_then(|d|d.generation),bytes:len.and_then(|n|n.checked_mul(8)),len,stride:None,encoding:Encoding::Opaque,writable:true,token:Some(self.id(e))}),..Value::default()};
+                        value=Value {loans:owner|count.loans,shared:count.shared,length_loans:count.loans,length_shared:count.shared,length_places:count.places,places:object,reads:trace.0,moves:trace.1,invalid:false,length_clean:count.loans==0&&count.shared==0,
+                            descriptor:Some(Descriptor {object,offset:Some(0),generation:source.descriptor.and_then(|d|d.generation),bytes:len.and_then(|n|n.checked_mul(8)),len,stride:None,encoding:Encoding::Opaque,writable:true,token:Some(self.id(e))}),..Value::default()};
                     }
                     // Only known-clean length metadata may drop a descriptor's
                     // address loan. Loads below retain the memory payload's
@@ -1108,7 +1155,8 @@ impl Model<'_,'_> {
                     _=>{value.number=None;value.length_token=None;},
                 }
                 if check&&value.invalid{return Err(error(self.f,"computed value contains an invalidated loan"));}
-                state.values[self.id(e)]=value;
+                let id=self.id(e);state.values[id]=value;
+                if let Some(fields)=aggregate_result_fields{state.pending_aggregate=Some((id,fields.into_iter().map(Value::from_argument).collect()));}
             }
         }Ok(())
     }
@@ -1122,11 +1170,15 @@ pub(crate) fn constant_binary(op:BinOp,a:i64,b:i64)->Option<i64>{
     })
 }
 pub(crate) fn verify<'a>(f:&'a SirFunc,nodes:&[Node<'_>],effects:&crate::sir_effects::Summaries<'a>,layouts:&'a crate::sir_layout::Layouts<'a>,strings:&'a [String],funcs:&'a HashMap<&'a str,&'a SirFunc>)->Result<(),Diagnostic>{
-    let mut ids=HashMap::new();let mut size=f.locals.len();let mut owners=vec![0;size];let mut count=0;
-    for (i,l) in f.locals.iter().enumerate(){if l.ty.is_linear(){
-        if count>=128{return Err(error(f,"owner-fact budget exceeded (128)"));}
-        owners[i]=1u128<<count;count+=1;
-    }}
+    let mut ids=HashMap::new();let mut size=f.locals.len();let mut owners=vec![0;size];let mut owner_fields=vec![Vec::new();size];let mut count=0;
+    for (i,local) in f.locals.iter().enumerate(){
+        if local.qword_count==0{continue;}
+        for offset in layouts.linear_offsets(&local.ty)?{
+            if offset>=local.qword_count{return Err(error(f,"linear owner field exceeds local storage"));}
+            if count>=128{return Err(error(f,"owner-fact budget exceeded (128)"));}
+            let owner=1u128<<count;count+=1;owners[i]|=owner;owner_fields[i].push((offset,owner));
+        }
+    }
     let mut places=vec![0;f.locals.len()];let mut cells=1;
     let mut new_place=||->Result<u128,Diagnostic>{
         if cells>=128{return Err(error(f,"memory-place budget exceeded (127 local/temp objects)"));}
@@ -1138,7 +1190,7 @@ pub(crate) fn verify<'a>(f:&'a SirFunc,nodes:&[Node<'_>],effects:&crate::sir_eff
     }}
     let mut temps=HashMap::new();
     for node in nodes {if let Some(event)=node.event {
-        let exprs=match event {Event::Eval(e)|Event::Bind(_,e)|Event::Store(_,e)|Event::Consume(_,e)|Event::Return(e)=>[Some(e),None,None],Event::Select(e,a,c)=>[Some(e),Some(a),Some(c)],Event::Exit|Event::Reenter|Event::Tail(_)|Event::Vector {..}=>[None;3]};
+        let exprs=match event {Event::Eval(e)|Event::Bind(_,e)|Event::Store(_,e)|Event::Consume(_,e)|Event::Return(e)=>[Some(e),None,None],Event::ConsumeField(_,_,e)=>[Some(e),None,None],Event::Select(e,a,c)=>[Some(e),Some(a),Some(c)],Event::Exit|Event::Reenter|Event::Tail(_)|Event::Vector {..}=>[None;3]};
         for e in exprs.into_iter().flatten(){
             if let std::collections::hash_map::Entry::Vacant(entry)=ids.entry(std::ptr::from_ref(e)){
                 entry.insert(size);size+=1;
@@ -1166,7 +1218,9 @@ pub(crate) fn verify<'a>(f:&'a SirFunc,nodes:&[Node<'_>],effects:&crate::sir_eff
     let mut field_types=vec![None;field_count];
     for(slot,l)in f.locals.iter().enumerate(){if places[slot]!=0{if let Some((base,n))=parts[places[slot].trailing_zeros() as usize]{let ty=match &l.ty{Type::Sret(name)=>Type::Struct(name.clone()),other=>other.clone()};for index in 0..n{field_types[base+index]=layouts.field(&ty,index);}}}}
 
-    let bytes=size.checked_add(cells).and_then(|n|n.checked_add(field_count)).and_then(|n|n.checked_mul(std::mem::size_of::<Value>())).and_then(|n|n.checked_add(field_count)).and_then(|n|n.checked_add(f.locals.len())).and_then(|n|n.checked_mul(blocks.len().max(1)));
+    let mut aggregate_result_words=0usize;
+    for node in nodes{if let Some(Event::Eval(SirExpr::Call {func_name,..}))=node.event{if let Some(callee)=funcs.get(func_name.as_str()){if let Type::Struct(name)=&callee.ret_ty{aggregate_result_words=aggregate_result_words.max(layouts.sret_bytes(name)?/8);}}}}
+    let bytes=size.checked_add(cells).and_then(|n|n.checked_add(field_count)).and_then(|n|n.checked_mul(std::mem::size_of::<Value>())).and_then(|n|n.checked_add(field_count)).and_then(|n|n.checked_add(f.locals.len())).and_then(|n|n.checked_add(std::mem::size_of::<Option<(usize,Vec<Value>)>>())).and_then(|n|aggregate_result_words.checked_mul(std::mem::size_of::<Value>()).and_then(|extra|n.checked_add(extra))).and_then(|n|n.checked_mul(blocks.len().max(1)));
     if bytes.map_or(true,|n|n>64*1024*1024){return Err(error(f,"borrow-state memory budget exceeded"));}
     let byte_layout=crate::sir_byte_masks::Layout::new(f,&places,cells,layouts)?;
     let byte_initial=byte_layout.initial();
@@ -1195,11 +1249,11 @@ pub(crate) fn verify<'a>(f:&'a SirFunc,nodes:&[Node<'_>],effects:&crate::sir_eff
         SirStmt::Switch {cases,default_body,..}=>{todo.extend(default_body);for (_,body) in cases{todo.extend(body);}},_=>{},
     }}
     let heap_budget=(64*1024*1024-bytes.unwrap())/blocks.len().max(1);
-    let model=Model {allocation_pool,heap_budget,f,ids,owners,places,temps,cells,size,effects,layouts,strings,funcs,byte_layout,address_operands,precise_calls,stores,parts,field_count,field_types};
+    let model=Model {allocation_pool,heap_budget,f,ids,owners,owner_fields,places,temps,cells,size,effects,layouts,strings,funcs,byte_layout,address_operands,precise_calls,stores,parts,field_count,field_types};
     let mut work=20_000_000usize;
     let shared=nodes.iter().any(|n|matches!(n.event,Some(Event::Eval(SirExpr::StdCall {func:StdFn::SharedBorrow|StdFn::BytesAsStr,..}|SirExpr::Call {..}))))||f.locals.iter().any(|l|matches!(l.ty,Type::Ref(_)));
     let live=if shared {model.reference_liveness(nodes,&mut work,bytes.unwrap())?}else{Vec::new()};
-    let mut initial=State {values:vec![Value::default();model.size],memory:vec![Value::default();model.cells],fields:vec![Value::default();model.field_count],pairs:vec![false;model.field_count],local_pairs:vec![false;f.locals.len()],returned:false,heap:HashMap::new(),heap_live:0,live:0,generations:1|model.places.iter().zip(&f.locals).filter(|(_,l)|!l.ty.is_linear()).fold(0,|all,(p,_)|all|*p),bytes:byte_initial};
+    let mut initial=State {values:vec![Value::default();model.size],memory:vec![Value::default();model.cells],fields:vec![Value::default();model.field_count],pairs:vec![false;model.field_count],local_pairs:vec![false;f.locals.len()],pending_aggregate:None,returned:false,heap:HashMap::new(),heap_live:0,live:0,generations:1|model.places.iter().zip(&f.locals).filter(|(_,l)|!l.ty.is_linear()).fold(0,|all,(p,_)|all|*p),bytes:byte_initial};
     // Lowered ABI struct pointer components are Int parameters too. Caller
     // memory is an alias overapproximation, not pointer-validity evidence.
     for (_,ty,s) in &f.params{initial.generations|=model.places[*s];if !matches!(ty,Type::Sret(_)){model.byte_layout.define(&mut initial.bytes,model.places[*s]);}initial.live|=model.owners[*s];if !ty.is_linear(){initial.values[*s].places=match ty{Type::Sret(_)|Type::Array(..)|Type::Struct(_)=>model.places[*s],Type::Str|Type::Slice {..}|Type::Ref(_)|Type::AbiWord {lane:0,..}=>1,_=>0};}initial.values[*s].descriptor=model.parameter_descriptor(ty,*s);if matches!(ty,Type::Ref(_)){initial.values[*s].shared=1;}}
@@ -1243,7 +1297,15 @@ pub(crate) fn verify<'a>(f:&'a SirFunc,nodes:&[Node<'_>],effects:&crate::sir_eff
                         else{old.heap.insert(cell,words.iter().map(|a|a.join(old.memory[cell])).collect());changed=true;}
                     }
                     let heap_live=old.heap_live|out.heap_live;changed|=heap_live!=old.heap_live;old.heap_live=heap_live;
-                    for (a,&b) in old.values.iter_mut().chain(&mut old.memory).chain(&mut old.fields).zip(out.values.iter().chain(&out.memory).chain(&out.fields)){let joined=a.join(b);changed|=joined!=*a;*a=joined;}changed
+                    for (a,&b) in old.values.iter_mut().chain(&mut old.memory).chain(&mut old.fields).zip(out.values.iter().chain(&out.memory).chain(&out.fields)){let joined=a.join(b);changed|=joined!=*a;*a=joined;}
+                    match (&mut old.pending_aggregate,&out.pending_aggregate){
+                        (Some((left_id,left)),Some((right_id,right)))if left_id==right_id&&left.len()==right.len()=>{
+                            for (a,&b) in left.iter_mut().zip(right){let joined=a.join(b);changed|=joined!=*a;*a=joined;}
+                        }
+                        (None,None)=>{},
+                        (Some(_),_)=>{old.pending_aggregate=None;changed=true;}
+                        (None,Some(_))=>{},
+                    }changed
                 }
             };
             if changed&&!queued[next]{queued[next]=true;queue.push_back(next);}

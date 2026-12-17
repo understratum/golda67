@@ -307,6 +307,21 @@ pub struct AdtDef {
 
 /// Flattens any value `Type` (`int`, `bool`, `float`, `BitInt`, `Enum`, `OwnedBuf`, or nested `Type::Struct`)
 /// into 1-qword leaf scalar types for zero-overhead `StructDef` / `AdtDef` SROA scalarization!
+fn contains_linear_type(ty:&Type,structs:&[StructDef])->bool {
+    let mut pending=vec![ty];let mut seen=std::collections::HashSet::new();
+    while let Some(ty)=pending.pop(){
+        if ty.is_linear(){return true;}
+        match ty {
+            Type::Struct(name)=>if seen.insert(name.as_str()){
+                if let Some(def)=structs.iter().find(|s|s.name==*name){pending.extend(def.fields.iter().map(|(_,field)|field));}
+            },
+            Type::Array(elem,_)|Type::Slice {elem,..}=>pending.push(elem),
+            _=>{}
+        }
+    }
+    false
+}
+
 pub fn flatten_value_type_to_scalars(
     ty: &Type,
     structs: &[StructDef],
@@ -346,6 +361,7 @@ pub fn flatten_value_type_to_scalars(
             elem.display()
         ))),
         Type::Array(elem, len) if *len <= 64 => {
+            if contains_linear_type(elem,structs){return Err(Diagnostic::error("E0601",format!("array field containing a linear resource cannot be stored inside `{ctx_name}` yet"),span,"per-element ownership tracking is not implemented"));}
             let sub = flatten_value_type_to_scalars(elem, structs, span, ctx_name)?;
             let mut out = Vec::with_capacity(sub.len() * (*len));
             for _ in 0..*len {
@@ -421,6 +437,7 @@ pub fn build_adt_and_struct(
         let mut payload_field_indices = Vec::with_capacity(payload_tys.len());
 
         for pty in &payload_tys {
+            if contains_linear_type(pty,structs){return Err(Diagnostic::error("E0601",format!("linear resource payloads are not supported inside tagged union `{display_name}::{vname}`"),span,"inactive variants require conditional ownership tracking"));}
             let leaves =
                 flatten_value_type_to_scalars(pty, structs, span, &format!("{display_name}::{vname}"))?;
             let mut indices_for_payload = Vec::with_capacity(leaves.len());
