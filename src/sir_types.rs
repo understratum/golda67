@@ -178,7 +178,7 @@ impl<'a> Checker<'a> {
                                 if !matches!(args[0],Var(_)){return Err(err(self.f,"SRET store requires a stable output-capability local"));}
                                 let Ty::Sret(name)=normalize(c[0]) else{return Err(err(self.f,"SRET store requires nominal output capability"));};
                                 let ty=self.layouts.field(&Type::Struct(name.into()),*field).ok_or_else(||err(self.f,"SRET field outside nominal schema"))?;
-                                if matches!(ty,Type::Array(..)|Type::Struct(_)|Type::Slice {..}|Type::Str|Type::Ref(_)|Type::Sret(_))||ty.is_linear(){return Err(err(self.f,"SRET field must be a flattened non-owning physical word"));}
+                                if matches!(ty,Type::Array(..)|Type::Struct(_)|Type::Slice {..}|Type::Str|Type::Ref(_)|Type::Sret(_)){return Err(err(self.f,"SRET field must be a flattened physical word"));}
                                 compatible(c[1],Ty::Decl(ty),self.f)?;Ty::Void
                             },
                             StdFn::SharedBorrow=>{

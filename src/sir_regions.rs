@@ -3,19 +3,19 @@
 //! A local-frame origin must not reach a return or an indirect-memory sink.
 //! This is an escape check, not a complete ownership/loan or free/use proof.
 use crate::{ast::*,diag::Diagnostic,sir_verify::expr_children,stdlib::StdFn};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 const FRAME:u128=1;
 #[derive(Clone,Copy,Default,PartialEq,Eq)]
 struct Fact { value:u128, memory:u128 }
 impl Fact {fn union(self,b:Self)->Self {Self {value:self.value|b.value,memory:self.memory|b.memory}} fn payload(self)->u128{self.value|self.memory}}
 enum Rule {
     Copy(usize,usize), Join(usize,Vec<usize>),
-    Slice(usize,usize,bool), Load(usize,usize), Store(usize,usize,usize),
+    Slice(usize,usize,bool), Load(usize,usize), Store(usize,usize,usize,bool),
     Call {out:usize,args:Vec<usize>,ret:usize,params:Vec<usize>,caller_sink:usize},
     Return {out:usize,input:usize,owned:bool}, Sink(usize,usize),
 }
 struct Function {locals:Vec<usize>,words:Vec<Vec<usize>>,params:Vec<usize>,ret:usize,sink:usize}
-struct Analysis {facts:Vec<Fact>,rules:Vec<Rule>,functions:Vec<Function>,parts:HashMap<usize,Vec<usize>>,simd_work:usize}
+struct Analysis {facts:Vec<Fact>,rules:Vec<Rule>,functions:Vec<Function>,parts:HashMap<usize,Vec<usize>>,sret_linear_fields:HashSet<(usize,usize,usize)>,simd_work:usize}
 fn error(f:&SirFunc,msg:&str)->Diagnostic {Diagnostic::error("E0901",format!("regions in `{}`: {msg}",f.name),f.span,"unproved lowered-pointer lifetime/escape invariant")}
 impl Analysis {
     fn node(&mut self)->usize{let n=self.facts.len();self.facts.push(Fact::default());n}
@@ -50,21 +50,24 @@ impl Analysis {
                     }
                     Select {..}=>self.rules.push(Rule::Join(out,inputs[1..].to_vec())),
                     ParReduce {..}=>self.rules.push(Rule::Join(out,inputs[2..].to_vec())),
-                    StdCall {func,..}=>match func {
+                    StdCall {func,args}=>match func {
                         StdFn::SretBorrow|StdFn::SharedBorrow|StdFn::SliceFromArray=>self.rules.push(Rule::Slice(out,inputs[0],true)),
                         StdFn::SliceFromBuf=>self.rules.push(Rule::Slice(out,inputs[0],false)),
                         StdFn::BytesAsStr|StdFn::SliceSubslice {..}|StdFn::StrSlice|StdFn::StrTrim|StdFn::BlackBox|StdFn::FatPtrRawPtr=>self.rules.push(Rule::Copy(out,inputs[0])),
                         StdFn::FatPtrMake=>self.rules.push(Rule::Join(out,inputs)),
                         StdFn::SharedRead {..}|StdFn::SliceGet {..}|StdFn::SliceSum {..}|StdFn::BufRead|StdFn::AtomicLoad|StdFn::DmaRead=>self.rules.push(Rule::Load(out,inputs[0])),
-                        StdFn::SretStore {..}=>self.rules.push(Rule::Store(inputs[0],inputs[1],self.functions[fi].sink)),
+                        StdFn::SretStore {field}=>{
+                            let transfers_owner=matches!(args.first(),Some(Var(slot)) if self.sret_linear_fields.contains(&(fi,*slot,*field)));
+                            self.rules.push(Rule::Store(inputs[0],inputs[1],self.functions[fi].sink,transfers_owner));
+                        },
                         StdFn::SliceSet {..}|StdFn::BufWrite|StdFn::AtomicStore|StdFn::AtomicFetchAdd|StdFn::DmaWrite=>{
-                            self.rules.push(Rule::Store(inputs[0],inputs[2],self.functions[fi].sink));
+                            self.rules.push(Rule::Store(inputs[0],inputs[2],self.functions[fi].sink,false));
                         }
-                        StdFn::AtomicCas=>{self.rules.push(Rule::Store(inputs[0],inputs[3],self.functions[fi].sink));self.rules.push(Rule::Load(out,inputs[0]));}
+                        StdFn::AtomicCas=>{self.rules.push(Rule::Store(inputs[0],inputs[3],self.functions[fi].sink,false));self.rules.push(Rule::Load(out,inputs[0]));}
                         StdFn::EmptyBuf|StdFn::AllocBuf|StdFn::DmaAlloc=>self.facts[out].value=FRAME,
                         StdFn::TryResizeBuf|StdFn::DmaSubmit|StdFn::DmaComplete=>self.rules.push(Rule::Copy(out,inputs[0])),
                         StdFn::GetOr=>self.rules.push(Rule::Join(out,vec![inputs[0],inputs[2]])),
-                        StdFn::BufCopy=>{self.rules.push(Rule::Load(out,inputs[2]));self.rules.push(Rule::Store(inputs[0],out,self.functions[fi].sink));}
+                        StdFn::BufCopy=>{self.rules.push(Rule::Load(out,inputs[2]));self.rules.push(Rule::Store(inputs[0],out,self.functions[fi].sink,false));}
                         // Narrow loads/counts cannot carry a machine pointer.
                         // All unclassified arithmetic retains its inputs; a new
                         // intrinsic is conservative until explicitly classified.
@@ -155,7 +158,7 @@ impl Analysis {
         for (i,r) in self.rules.iter().enumerate(){match r {
             Rule::Copy(o,s)|Rule::Slice(o,s,_)=>{users[*s].push(i);users[*o].push(i);}
             Rule::Load(_,s)|Rule::Return {input:s,..}|Rule::Sink(_,s)=>users[*s].push(i),
-            Rule::Store(a,b,_)=>{users[*a].push(i);users[*b].push(i);}
+            Rule::Store(a,b,_,_)=>{users[*a].push(i);users[*b].push(i);}
             Rule::Join(_,inputs)=>for &s in inputs{users[s].push(i);},
             Rule::Call {args,ret,params,..}=>{users[*ret].push(i);for &s in params{users[s].push(i);}for &s in args{users[s].push(i);}}
         }}
@@ -171,9 +174,11 @@ impl Analysis {
                     updates.push((*s,if *local{Fact {value:self.facts[*o].memory,memory:0}}else{Fact {value:0,memory:self.facts[*o].memory}}));
                 }
                 Rule::Load(o,s)=>updates.push((*o,Fact {value:self.facts[*s].memory,memory:self.facts[*s].memory})),
-                Rule::Store(target,value,sink)=>{
-                    let payload=self.facts[*value].payload();updates.push((*target,Fact {value:0,memory:payload}));
-                    if self.facts[*target].value&!FRAME!=0 {updates.push((*sink,Fact {value:payload&FRAME,memory:0}));}
+                Rule::Store(target,value,sink,transfers_owner)=>{
+                    let payload=self.facts[*value].payload();
+                    let stored=if *transfers_owner {payload&!FRAME}else{payload};
+                    updates.push((*target,Fact {value:0,memory:stored}));
+                    if !transfers_owner&&self.facts[*target].value&!FRAME!=0 {updates.push((*sink,Fact {value:payload&FRAME,memory:0}));}
                 }
                 Rule::Return {out,input,owned}=>{let mut v=self.facts[*input];if *owned{v.value&=!FRAME;}updates.push((*out,v));}
                 Rule::Sink(out,input)=>updates.push((*out,Fact {value:self.facts[*input].payload(),memory:0})),
@@ -202,7 +207,7 @@ impl Analysis {
         }Ok(())
     }
 }
-pub(crate) fn verify(p:&CompiledProgram)->Result<(),Diagnostic>{
+pub(crate) fn verify(p:&CompiledProgram,layouts:&crate::sir_layout::Layouts<'_>)->Result<(),Diagnostic>{
     // Bound aggregate fact expansion before any per-word allocation. The
     // structural pass separately bounds expression/statement graph size.
     let total=p.funcs.iter().try_fold(0usize,|n,f|f.locals.iter().try_fold(n,|n,l|n.checked_add(l.qword_count)));
@@ -210,6 +215,18 @@ pub(crate) fn verify(p:&CompiledProgram)->Result<(),Diagnostic>{
         return Err(Diagnostic::error("E0901","origin storage-fact budget exceeded",crate::span::Span::new(0,0),"region analysis resource limit"));
     }
     let directory:HashMap<_,_>=p.funcs.iter().enumerate().map(|(i,f)|(f.name.as_str(),i)).collect();
+    let mut sret_linear_fields=HashSet::new();
+    for (function,f) in p.funcs.iter().enumerate(){
+        for (slot,local) in f.locals.iter().enumerate(){
+            let Type::Sret(name)=&local.ty else{continue;};
+            let schema=Type::Struct(name.clone());
+            for field in 0..layouts.sret_bytes(name)?/8{
+                if layouts.field(&schema,field).is_some_and(|ty|layouts.is_linear(ty)){
+                    sret_linear_fields.insert((function,slot,field));
+                }
+            }
+        }
+    }
     if p.funcs.iter().all(|f|f.locals.iter().all(|l|matches!(l.ty,Type::Int(_)|Type::BitInt {..}|Type::Bool|Type::Float(_)|Type::F32|Type::Void|Type::Enum(_))) && matches!(f.ret_ty,Type::Int(_)|Type::BitInt {..}|Type::Bool|Type::Float(_)|Type::F32|Type::Void|Type::Enum(_))) {
         // Absence of aggregate locals is insufficient on its own: raw fat
         // pointers can occur as expression-only temporaries.
@@ -233,7 +250,7 @@ pub(crate) fn verify(p:&CompiledProgram)->Result<(),Diagnostic>{
         }
         if !memory{return Ok(());}
     }
-    let mut a=Analysis {facts:Vec::new(),rules:Vec::new(),functions:Vec::new(),parts:HashMap::new(),simd_work:0};
+    let mut a=Analysis {facts:Vec::new(),rules:Vec::new(),functions:Vec::new(),parts:HashMap::new(),sret_linear_fields,simd_work:0};
     for f in &p.funcs {
         if f.params.len()>63{return Err(error(f,"origin parameter budget exceeded (63)"));}
         let locals:Vec<_>=f.locals.iter().map(|_|a.node()).collect();let mut words=Vec::new();let mut params=Vec::new();

@@ -12,6 +12,64 @@ impl<'a> Layouts<'a> {
     pub(crate) fn field(&self,ty:&Type,offset:usize)->Option<&'a Type> {
         match ty {Type::Struct(name)=>self.structs.get(name.as_str())?.fields.get(offset).map(|(_,t)|t),_=>None}
     }
+    /// Whether a value owns any linear resource. Struct fields are flattened
+    /// by the frontend, but walk nested types defensively because this verifier
+    /// also accepts externally constructed SIR.
+    pub(crate) fn is_linear(&self,ty:&Type)->bool {
+        let mut pending=vec![ty];let mut seen=HashSet::new();
+        while let Some(ty)=pending.pop(){
+            if ty.is_linear(){return true;}
+            match ty {
+                Type::Struct(name)=>if seen.insert(name.as_str()){
+                    if let Some(def)=self.structs.get(name.as_str()) {pending.extend(def.fields.iter().map(|(_,field)|field));}
+                },
+                Type::Array(elem,_)|Type::Slice {elem,..}=>pending.push(elem),
+                _=>{}
+            }
+        }
+        false
+    }
+    /// Qword offsets occupied by linear owners in a value. Arrays/slices with
+    /// linear elements are rejected by preflight; expanding them here keeps
+    /// ownership checks conservative if malformed SIR reaches this layer.
+    pub(crate) fn linear_offsets(&self,ty:&Type)->Result<Vec<usize>,Diagnostic>{
+        let mut out=Vec::new();let mut pending=vec![(ty,0usize)];let mut visited=HashSet::new();
+        while let Some((ty,base))=pending.pop(){
+            match ty {
+                Type::Struct(name)=>{
+                    if !visited.insert((name.as_str(),base)){continue;}
+                    let def=self.structs.get(name.as_str()).ok_or_else(||err("unknown struct owner layout"))?;
+                    // StructDef fields are the flattened physical qword lanes.
+                    for (index,(_,field)) in def.fields.iter().enumerate().rev(){
+                        let offset=base.checked_add(index).ok_or_else(||err("linear field offset overflow"))?;
+                        pending.push((field,offset));
+                    }
+                }
+                Type::Array(elem,count)=>{
+                    if !self.is_linear(elem){continue;}
+                    let stride=self.storage_slots(elem)?;
+                    for index in (0..*count).rev(){
+                        let offset=base.checked_add(index.checked_mul(stride).ok_or_else(||err("linear array offset overflow"))?).ok_or_else(||err("linear array offset overflow"))?;
+                        pending.push((elem,offset));
+                    }
+                }
+                Type::Slice {elem,..}=>{
+                    if self.is_linear(elem){return Err(err("linear resource elements require unimplemented per-element ownership tracking"));}
+                }
+                _ if ty.is_linear()=>out.push(base),
+                _=>{}
+            }
+        }
+        out.sort_unstable();out.dedup();Ok(out)
+    }
+    pub(crate) fn storage_slots(&self,ty:&Type)->Result<usize,Diagnostic>{
+        match ty {
+            Type::Struct(name)=>Ok(self.structs.get(name.as_str()).ok_or_else(||err("unknown struct storage layout"))?.fields.len().max(1)),
+            Type::Array(elem,count)=>self.storage_slots(elem)?.checked_mul(*count).ok_or_else(||err("array storage slot overflow")),
+            Type::Str|Type::Slice {..}|Type::Ref(_)=>Ok(2),
+            _=>Ok(self.bytes(ty)?.checked_add(7).ok_or_else(||err("storage slot alignment overflow"))?/8).map(|n|n.max(1)),
+        }
+    }
     pub(crate) fn bytes(&self,ty:&Type)->Result<usize,Diagnostic> {
         // Array nesting was bounded in preflight. Use an iterative multiplier.
         let mut ty=ty;let mut mult=1usize;
@@ -64,7 +122,7 @@ pub(crate) fn validate(p:&CompiledProgram,limits:VerificationLimits)->Result<Lay
                     Type::Int(iv) if iv.lo==0&&iv.hi==0&&iv.non_zero=>return Err(err("empty nonzero integer refinement")),
                     Type::Array(elem,_)|Type::Slice {elem,..}=>{
                         if matches!(elem.as_ref(),Type::Sret(_)|Type::AbiWord {..}){return Err(err("internal ABI capabilities cannot be array or slice elements"));}
-                        if elem.is_linear(){return Err(err("linear resource elements require unimplemented per-element ownership tracking"));}
+                        if layouts.is_linear(elem){return Err(err("linear resource elements require unimplemented per-element ownership tracking"));}
                         tasks.push(Task::Ty(elem,depth+1));
                     },
                     Type::Ref(elem)=>{
@@ -98,7 +156,6 @@ pub(crate) fn validate(p:&CompiledProgram,limits:VerificationLimits)->Result<Lay
                 let mut total=0usize;
                 for (_,ty) in &layouts.structs[name].fields {
                     if matches!(ty,Type::Sret(_)){return Err(err("SRET capability cannot be stored in aggregate fields"));}
-                    if ty.is_linear(){return Err(err("linear resource fields require unimplemented field ownership tracking"));}
                     total=total.checked_add(layouts.bytes(ty)?).ok_or_else(||err("struct layout size overflow"))?;
                 }
                 layouts.bytes.insert(name,total);colors.insert(name,2);

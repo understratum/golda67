@@ -32,6 +32,9 @@ enum Ownership {
     Copyable,
     Alive { created_at: Span },
     Moved { moved_at: Span },
+    /// A value aggregate owns each listed qword independently. This supports
+    /// field moves without making sibling scalar fields linear.
+    Fields(Vec<(usize, Ownership)>),
 }
 
 #[derive(Debug, Clone)]
@@ -1006,24 +1009,221 @@ impl SinglePassCompiler {
         Ok(())
     }
 
+    fn is_linear_type(&self,ty:&Type)->bool {
+        let mut pending=vec![ty];let mut seen=HashSet::new();
+        while let Some(ty)=pending.pop(){
+            if ty.is_linear(){return true;}
+            match ty {
+                Type::Struct(name)=>if seen.insert(name.as_str()){
+                    if let Some(def)=self.structs.iter().find(|s|s.name==*name){pending.extend(def.fields.iter().map(|(_,field)|field));}
+                },
+                Type::Array(elem,_)|Type::Slice {elem,..}=>pending.push(elem),
+                _=>{}
+            }
+        }
+        false
+    }
+    fn linear_leaf_offsets(&self,ty:&Type)->Vec<usize>{
+        let mut out=Vec::new();let mut pending=vec![(ty,0usize)];let mut seen=HashSet::new();
+        while let Some((ty,base))=pending.pop(){match ty{
+            Type::Struct(name)=>if seen.insert((name.as_str(),base)){
+                if let Some(def)=self.structs.iter().find(|s|s.name==*name){
+                    for (index,(_,field)) in def.fields.iter().enumerate().rev(){pending.push((field,base.saturating_add(index)));}
+                }
+            },
+            Type::Array(elem,count)=>{
+                if self.is_linear_type(elem){for index in (0..*count).rev(){pending.push((elem,base.saturating_add(index)));}}
+            }
+            _ if ty.is_linear()=>out.push(base),
+            _=>{}
+        }}
+        out.sort_unstable();out.dedup();out
+    }
+    fn ownership_for_type(&self,ty:&Type,created_at:Span)->Ownership {
+        if ty.is_linear(){return Ownership::Alive {created_at};}
+        let offsets=self.linear_leaf_offsets(ty);
+        if offsets.is_empty(){Ownership::Copyable}else{Ownership::Fields(offsets.into_iter().map(|offset|(offset,Ownership::Alive {created_at})).collect())}
+    }
+    fn consume_linear_expr(
+        &mut self,
+        expr: &SirExpr,
+        ty: &Type,
+        use_span: Span,
+    ) -> Result<(), Diagnostic> {
+        if !self.is_linear_type(ty) {
+            return Ok(());
+        }
+        match expr {
+            SirExpr::Var(slot) => self.consume_linear_slot(*slot, use_span),
+            SirExpr::FieldLoad {
+                base_slot,
+                offset_slots,
+            } => {
+                for offset in self.linear_leaf_offsets(ty) {
+                    self.consume_linear_field(
+                        *base_slot,
+                        (*offset_slots).saturating_add(offset),
+                        use_span,
+                    )?;
+                }
+                Ok(())
+            }
+            SirExpr::StructLit { slot, fields } => {
+                let field_types = match self.locals.get(*slot).map(|local| &local.ty) {
+                    Some(Type::Struct(name)) => self
+                        .structs
+                        .iter()
+                        .find(|def| def.name == *name)
+                        .map(|def| def.fields.iter().map(|(_, ty)| ty.clone()).collect::<Vec<_>>())
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                for (field, field_ty) in fields.iter().zip(field_types) {
+                    if self.is_linear_type(&field_ty) {
+                        self.consume_linear_expr(field, &field_ty, use_span)?;
+                    }
+                }
+                Ok(())
+            }
+            SirExpr::Select {
+                then_val,
+                else_val,
+                ..
+            } => {
+                self.consume_linear_expr(then_val, ty, use_span)?;
+                self.consume_linear_expr(else_val, ty, use_span)
+            }
+            SirExpr::StdCall {
+                func: StdFn::BlackBox,
+                args,
+            } => self.consume_linear_expr(&args[0], ty, use_span),
+            _ => Ok(()),
+        }
+    }
+    fn consume_linear_field(&mut self,slot:usize,offset:usize,use_span:Span)->Result<(),Diagnostic>{
+        let Some(binding)=self.scopes.iter_mut().rev().find(|binding|binding.slot==slot) else{return Ok(());};
+        let Ownership::Fields(fields)=&mut binding.ownership else{return Ok(());};
+        let Some((_,ownership))=fields.iter_mut().find(|(field,_)|*field==offset) else{return Ok(());};
+        match ownership {
+            Ownership::Alive {..}=>{*ownership=Ownership::Moved {moved_at:use_span};Ok(())}
+            Ownership::Moved {..}=>Err(Diagnostic::error("E0201",format!("use of already moved linear field in `{}`",binding.name),use_span,"linear field was already consumed")),
+            _=>Ok(()),
+        }
+    }
+    fn check_linear_field_alive(
+        &self,
+        slot: usize,
+        offset: usize,
+        use_span: Span,
+    ) -> Result<(), Diagnostic> {
+        let Some(binding) = self.scopes.iter().rev().find(|binding| binding.slot == slot) else {
+            return Ok(());
+        };
+        let state = match &binding.ownership {
+            Ownership::Moved { .. } => Some(true),
+            Ownership::Fields(fields) => fields
+                .iter()
+                .find(|(field, _)| *field == offset)
+                .map(|(_, ownership)| matches!(ownership, Ownership::Moved { .. })),
+            _ => None,
+        };
+        if state == Some(true) {
+            return Err(Diagnostic::error(
+                "E0201",
+                format!("use of already moved linear field in `{}`", binding.name),
+                use_span,
+                "linear field was already consumed",
+            ));
+        }
+        Ok(())
+    }
+
+    fn reinitialize_linear_field(
+        &mut self,
+        slot: usize,
+        offset: usize,
+        ty: &Type,
+        use_span: Span,
+    ) -> Result<(), Diagnostic> {
+        let offsets = self
+            .linear_leaf_offsets(ty)
+            .into_iter()
+            .map(|leaf| {
+                offset.checked_add(leaf).ok_or_else(|| {
+                    Diagnostic::error(
+                        "E0901",
+                        "linear field offset overflow",
+                        use_span,
+                        "invalid flattened field layout",
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let Some(binding) = self.scopes.iter_mut().rev().find(|binding| binding.slot == slot)
+        else {
+            return Ok(());
+        };
+        let Ownership::Fields(fields) = &mut binding.ownership else {
+            return Ok(());
+        };
+
+        for field in &offsets {
+            if let Some((_, Ownership::Alive { .. })) =
+                fields.iter().find(|(candidate, _)| candidate == field)
+            {
+                return Err(Diagnostic::error(
+                    "E0202",
+                    format!("cannot overwrite live linear field in `{}`", binding.name),
+                    use_span,
+                    "the current owner must be consumed before replacement",
+                ));
+            }
+        }
+        for field in offsets {
+            if let Some((_, ownership)) = fields.iter_mut().find(|(candidate, _)| *candidate == field)
+            {
+                *ownership = Ownership::Alive {
+                    created_at: use_span,
+                };
+            }
+        }
+        Ok(())
+    }
+    fn reinitialize_linear_slot(&mut self,slot:usize,ty:&Type,use_span:Span)->Result<(),Diagnostic>{
+        let Some(index)=self.scopes.iter().rposition(|binding|binding.slot==slot) else{return Ok(());};
+        let name=self.scopes[index].name.clone();
+        let reusable=match &self.scopes[index].ownership{
+            Ownership::Copyable|Ownership::Moved {..}=>true,
+            Ownership::Alive {..}=>false,
+            Ownership::Fields(fields)=>fields.iter().all(|(_,state)|matches!(state,Ownership::Moved {..})),
+        };
+        if !reusable{return Err(Diagnostic::error("E0202",format!("cannot replace `{name}` while it still owns a live resource"),use_span,"consume all current linear fields before reinitializing the aggregate"));}
+        let ownership=self.ownership_for_type(ty,use_span);self.scopes[index].ownership=ownership;Ok(())
+    }
     fn consume_linear_slot(&mut self, slot: usize, use_span: Span) -> Result<(), Diagnostic> {
         for b in self.scopes.iter_mut().rev() {
             if b.slot == slot {
-                match b.ownership {
+                match &mut b.ownership {
                     Ownership::Copyable => return Ok(()),
                     Ownership::Alive { .. } => {
                         b.ownership = Ownership::Moved { moved_at: use_span };
                         return Ok(());
                     }
-                    Ownership::Moved { moved_at } => {
-                        let _ = moved_at;
+                    Ownership::Fields(fields) => {
+                        if fields.iter().any(|(_,state)|matches!(state,Ownership::Moved {..})){
+                            return Err(Diagnostic::error("E0201",format!("cannot move partially-consumed linear aggregate `{}`",b.name),use_span,"one or more linear fields were already moved"));
+                        }
+                        for (_,state) in fields{*state=Ownership::Moved {moved_at:use_span};}
+                        return Ok(());
+                    }
+                    Ownership::Moved { .. } => {
                         return Err(Diagnostic::error(
                             "E0201",
                             format!("use of already moved/freed linear resource `{}`", b.name),
                             use_span,
                             format!("`{}` was already consumed earlier", b.name),
                         )
-                        .with_why("Linear resources (`OwnedBuf`) can only be moved or freed once, eliminating use-after-free and double-free without a GC.")
+                        .with_why("Linear resources can only be moved or freed once, eliminating use-after-free and double-free without a GC.")
                         .with_fix(format!(
                             "perform all reads/writes on `{}` before calling `free_buf({})` or moving it",
                             b.name, b.name
@@ -1055,6 +1255,51 @@ impl SinglePassCompiler {
             }
         }
         Ok(())
+    }
+
+    fn join_ownership(
+        &self,
+        left: &Ownership,
+        right: &Ownership,
+        name: &str,
+        span: Span,
+    ) -> Result<Ownership, Diagnostic> {
+        let mismatch = || {
+            Diagnostic::error(
+                "E0203",
+                format!("linear resource or field in `{name}` is consumed in only one branch of `if`"),
+                span,
+                "inconsistent linear ownership across branches",
+            )
+            .with_fix(format!(
+                "consume or reinitialize the same linear owner in both branches, or after the `if`"
+            ))
+        };
+        match (left, right) {
+            (Ownership::Copyable, Ownership::Copyable) => Ok(Ownership::Copyable),
+            (Ownership::Alive { created_at }, Ownership::Alive { .. }) => {
+                Ok(Ownership::Alive { created_at: *created_at })
+            }
+            (Ownership::Moved { moved_at }, Ownership::Moved { .. }) => {
+                Ok(Ownership::Moved { moved_at: *moved_at })
+            }
+            (Ownership::Fields(left), Ownership::Fields(right)) if left.len() == right.len() => {
+                let mut fields = Vec::with_capacity(left.len());
+                for ((left_offset, left_state), (right_offset, right_state)) in
+                    left.iter().zip(right)
+                {
+                    if left_offset != right_offset {
+                        return Err(mismatch());
+                    }
+                    fields.push((
+                        *left_offset,
+                        self.join_ownership(left_state, right_state, name, span)?,
+                    ));
+                }
+                Ok(Ownership::Fields(fields))
+            }
+            _ => Err(mismatch()),
+        }
     }
 
     fn check_effect_allowed(&self, op_name: &str, span: Span) -> Result<(), Diagnostic> {
@@ -6591,8 +6836,8 @@ impl SinglePassCompiler {
         self.function_declarations.get(name).is_some_and(|d| d.defined)
             && !self.macros.contains_key(name) && !sig.is_irq_safe && !sig.is_futamura_specialized
             && !sig.comptime_params.iter().any(|ct| *ct)
-            && self.is_deferred_signature_type(inner) && !inner.is_linear() && !matches!(inner.as_ref(), Type::Slice { .. } | Type::Ref(_))
-            && sig.params.iter().all(|(_, ty)| self.is_deferred_signature_type(ty) && !ty.is_linear() && !matches!(ty, Type::Slice { .. } | Type::Ref(_)))
+            && self.is_deferred_signature_type(inner) && !self.is_linear_type(inner) && !matches!(inner.as_ref(), Type::Slice { .. } | Type::Ref(_))
+            && sig.params.iter().all(|(_, ty)| self.is_deferred_signature_type(ty) && !self.is_linear_type(ty) && !matches!(ty, Type::Slice { .. } | Type::Ref(_)))
     }
 
     // Immutable constant-array borrows are also valid inside projection
@@ -8299,7 +8544,7 @@ impl SinglePassCompiler {
                 )
                 .with_fix(format!("annotate `{pname}: int`")));
             };
-            if is_ct_param && pty.is_linear() {
+            if is_ct_param && self.is_linear_type(&pty) {
                 return Err(Diagnostic::error(
                     "E0403",
                     format!("`comptime` parameter `{pname}` cannot have linear type `{}`", pty.display()),
@@ -8337,7 +8582,7 @@ impl SinglePassCompiler {
                     declared_ty: pty.clone(),
                     mutable: false,
                     is_loop_induction: false,
-                    ownership: Ownership::Copyable,
+                    ownership: self.ownership_for_type(&pty,pspan),
                     scope_depth: 1,
                     comptime_val: None,
                 });
@@ -8345,11 +8590,7 @@ impl SinglePassCompiler {
                 comptime_params.push(is_ct_param);
             } else {
                 let slot = self.alloc_local(pname.clone(), pty.clone());
-                let ownership = if pty.is_linear() {
-                    Ownership::Alive { created_at: pspan }
-                } else {
-                    Ownership::Copyable
-                };
+                let ownership = self.ownership_for_type(&pty, pspan);
                 self.scopes.push(VarBinding {
                     name: pname.clone(),
                     slot,
@@ -8589,9 +8830,9 @@ impl SinglePassCompiler {
                 // Definitions completing reference-returning prototypes keep
                 // the existing eager escape/lifetime guarantee.
                 && !(had_previous_declaration && matches!(ret_ty, Type::Slice { .. } | Type::Ref(_)))
-                && (!is_async_kw || (!ret_ty.is_linear() && !matches!(ret_ty, Type::Slice { .. } | Type::Ref(_))))
+                && (!is_async_kw || (!self.is_linear_type(&ret_ty) && !matches!(ret_ty, Type::Slice { .. } | Type::Ref(_))))
                 && self.scopes.len() == signature.params.len()
-                && signature.params.iter().all(|(_, ty)| self.is_deferred_signature_type(ty) && (!is_async_kw || (!ty.is_linear() && !matches!(ty, Type::Slice { .. } | Type::Ref(_)))));
+                && signature.params.iter().all(|(_, ty)| self.is_deferred_signature_type(ty) && (!is_async_kw || (!self.is_linear_type(ty) && !matches!(ty, Type::Slice { .. } | Type::Ref(_)))));
             if can_defer {
                 let source_params: Vec<_> = self.scopes.iter().map(|v| (v.name.clone(), v.declared_ty.clone(), v.slot)).collect();
                 if let Some(mut type_bindings) = self.scalar_signature_types(tail.clone(), &source_params) {
@@ -8872,19 +9113,24 @@ impl SinglePassCompiler {
             if b.scope_depth < min_depth {
                 break;
             }
-            if let Ownership::Alive { created_at } = b.ownership {
+            let created_at=match &b.ownership {
+                Ownership::Alive {created_at}=>Some(*created_at),
+                Ownership::Fields(fields)=>fields.iter().find_map(|(_,state)|match state{Ownership::Alive {created_at}=>Some(*created_at),_=>None}),
+                _=>None,
+            };
+            if let Some(created_at)=created_at {
                 return Err(Diagnostic::error(
                     "E0202",
                     format!(
-                        "linear resource `{}` goes out of scope without being freed",
+                        "linear resource or field in `{}` goes out of scope without being consumed",
                         b.name
                     ),
                     created_at.merge(span),
-                    format!("`{}` must be consumed before scope ends", b.name),
+                    format!("all linear fields of `{}` must be consumed before scope ends", b.name),
                 )
-                .with_why("Golda enforces strict linear ownership: every `OwnedBuf` must be freed or moved exactly once (zero memory leaks, zero double-frees).")
+                .with_why("Golda tracks linear owners individually, including owners stored in aggregate fields.")
                 .with_fix(format!(
-                    "call `free_buf({})` before returning or leaving the block",
+                    "consume every linear field of `{}` before returning or leaving the block",
                     b.name
                 )));
             }
@@ -9308,11 +9554,6 @@ impl SinglePassCompiler {
                         "expression returns `void`",
                     ));
                 }
-                if init.ty.is_linear() {
-                    if let SirExpr::Var(src_slot) = init.sir {
-                        self.consume_linear_slot(src_slot, name_span)?;
-                    }
-                }
                 // Allow `let mut s: &mut [u8] = buf_slice(buf, n)` typed heap-slice coercion!
                 if let (
                     Some(Type::Slice { .. }),
@@ -9362,6 +9603,9 @@ impl SinglePassCompiler {
                     final_ty
                 };
 
+                if self.is_linear_type(&declared_ty) {
+                    self.consume_linear_expr(&init.sir, &declared_ty, name_span)?;
+                }
                 let slot = self.alloc_local(name.clone(), declared_ty.clone());
                 let init_tainted = self.type_contains_slice(&declared_ty)
                     && Self::expr_uses_local_frame_slice(&init.sir, &self.local_slice_tainted_slots);
@@ -9414,13 +9658,7 @@ impl SinglePassCompiler {
                     }
                 }
 
-                let ownership = if declared_ty.is_linear() {
-                    Ownership::Alive {
-                        created_at: name_span,
-                    }
-                } else {
-                    Ownership::Copyable
-                };
+                let ownership = self.ownership_for_type(&declared_ty, name_span);
 
                 self.scopes.push(VarBinding {
                     name,
@@ -9534,13 +9772,11 @@ impl SinglePassCompiler {
                     self.expected_ty_hint = prev_hint;
                     let val = val_res?;
                     out.append(&mut self.pending_stmts);
-                    if val.ty.is_linear() {
-                        if let SirExpr::Var(src_slot) = val.sir {
-                            self.consume_linear_slot(src_slot, ret_tok.span)?;
-                        }
-                    }
                     let expected = self.current_ret_ty.clone();
                     self.verify_type_compat(&expected, &val.ty, ret_tok.span, "return value")?;
+                    if self.is_linear_type(&val.ty) {
+                        self.consume_linear_expr(&val.sir, &val.ty, ret_tok.span)?;
+                    }
                     if self.type_contains_slice(&expected)
                         && Self::expr_uses_local_frame_slice(
                             &val.sir,
@@ -10119,28 +10355,14 @@ impl SinglePassCompiler {
                             self.scopes[i].comptime_val = None;
                         }
                     }
-                    if matches!(tb.ownership, Ownership::Moved { .. })
-                        || matches!(eb.ownership, Ownership::Moved { .. })
-                    {
-                        if !matches!(tb.ownership, Ownership::Moved { .. })
-                            || !matches!(eb.ownership, Ownership::Moved { .. })
-                        {
-                            return Err(Diagnostic::error(
-                                "E0203",
-                                format!(
-                                    "linear resource `{}` freed/moved in only one branch of `if`",
-                                    self.scopes[i].name
-                                ),
-                                if_tok.span,
-                                "inconsistent linear ownership across branches",
-                            )
-                            .with_fix(format!(
-                                "consume `{}` in both branches or after the `if` statement",
-                                self.scopes[i].name
-                            )));
-                        }
-                        self.scopes[i].ownership = tb.ownership.clone();
-                    }
+                    let name = self.scopes[i].name.clone();
+                    let joined = self.join_ownership(
+                        &tb.ownership,
+                        &eb.ownership,
+                        &name,
+                        if_tok.span,
+                    )?;
+                    self.scopes[i].ownership = joined;
                 }
             }
         }
@@ -10307,11 +10529,7 @@ impl SinglePassCompiler {
                 slot: b_slot,
                 init: init_expr,
             });
-            let ownership = if pty.is_linear() {
-                Ownership::Alive { created_at: bsp }
-            } else {
-                Ownership::Copyable
-            };
+            let ownership = self.ownership_for_type(pty, bsp);
             self.scopes.push(VarBinding {
                 name: bname,
                 slot: b_slot,
@@ -11135,6 +11353,10 @@ impl SinglePassCompiler {
 
                     self.verify_type_compat(&b.declared_ty, &val_ty, op_tok.span, &b.name)?;
                     let wrapped_sir = Self::wrap_sir_to_type(val_sir, &b.declared_ty);
+                    if self.is_linear_type(&b.declared_ty) {
+                        self.consume_linear_expr(&wrapped_sir, &b.declared_ty, op_tok.span)?;
+                        self.reinitialize_linear_slot(slot, &b.declared_ty, op_tok.span)?;
+                    }
                     if self.type_contains_slice(&b.declared_ty)
                         && Self::expr_uses_local_frame_slice(
                             &wrapped_sir,
@@ -11302,11 +11524,35 @@ impl SinglePassCompiler {
                     }
                     let val=if let Some(op)=compound_op{self.build_binary_expr(op,compound_value.take().unwrap(),rhs,op_tok.span)?}else{rhs};
                     self.verify_type_compat(&lhs.ty,&val.ty,op_tok.span,&b.name)?;
-                    out.push(SirStmt::FieldAssign {
-                        base_slot,
-                        offset_slots,
-                        val: Self::wrap_sir_to_type(val.sir,&lhs.ty),
-                    });
+                    let wrapped=Self::wrap_sir_to_type(val.sir,&lhs.ty);
+                    if self.is_linear_type(&lhs.ty) {
+                        self.consume_linear_expr(&wrapped,&lhs.ty,op_tok.span)?;
+                        self.reinitialize_linear_field(base_slot,offset_slots,&lhs.ty,op_tok.span)?;
+                    }
+                    if matches!(&lhs.ty, Type::Struct(_)) {
+                        let leaves = self.extract_value_leaf_exprs(wrapped, &lhs.ty, out);
+                        for (index, leaf) in leaves.into_iter().enumerate() {
+                            let field_offset = offset_slots.checked_add(index).ok_or_else(|| {
+                                Diagnostic::error(
+                                    "E0901",
+                                    "nested struct field offset overflow",
+                                    op_tok.span,
+                                    "invalid flattened field layout",
+                                )
+                            })?;
+                            out.push(SirStmt::FieldAssign {
+                                base_slot,
+                                offset_slots: field_offset,
+                                val: leaf,
+                            });
+                        }
+                    } else {
+                        out.push(SirStmt::FieldAssign {
+                            base_slot,
+                            offset_slots,
+                            val: wrapped,
+                        });
+                    }
                 }
                 _ => {
                     return Err(Diagnostic::error(
@@ -11332,7 +11578,7 @@ impl SinglePassCompiler {
     }
 
     fn snapshot_pending_operand(&mut self,value:&mut ExprOut){
-        if value.ty.is_linear()||matches!(value.sir,SirExpr::Int(_)|SirExpr::Bool(_)|SirExpr::FloatBits(_)|SirExpr::StrId(_)){return;}
+        if self.is_linear_type(&value.ty)||matches!(value.sir,SirExpr::Int(_)|SirExpr::Bool(_)|SirExpr::FloatBits(_)|SirExpr::StrId(_)){return;}
         let slot=self.alloc_local("__operand_snapshot".into(),value.ty.clone());
         if Self::expr_uses_local_frame_slice(&value.sir,&self.local_slice_tainted_slots){self.local_slice_tainted_slots.insert(slot);}
         let mut init=std::mem::replace(&mut value.sir,SirExpr::Var(slot));
@@ -12490,6 +12736,7 @@ impl SinglePassCompiler {
                                 continue;
                             }
                         }
+                        self.consume_linear_expr(&base.sir, &base.ty, span)?;
                         let future_slot = match base.sir {
                             SirExpr::Var(s) => s,
                             other => {
@@ -12500,7 +12747,6 @@ impl SinglePassCompiler {
                         };
                         // Linear consumption: the future is moved out here and
                         // must never be awaited or used again (E0201 on reuse).
-                        self.consume_linear_slot(future_slot, span)?;
                         let resolved = base.comptime.clone();
                         base = ExprOut::simple(SirExpr::Await { future_slot }, inner, resolved);
                         continue;
@@ -13005,33 +13251,112 @@ impl SinglePassCompiler {
                                         continue;
                                     }
                                 }
-                                let mut pre = Vec::new();
-                                let base_slot =
-                                    self.spill_struct_expr_to_slot(base.sir, &base.ty, &mut pre);
-                                self.pending_stmts.extend(pre);
-                                if matches!(lf.ty, Type::Struct(_)) {
-                                    let sub_slot =
-                                        self.alloc_local("__field_sub".into(), lf.ty.clone());
-                                    if self.local_slice_tainted_slots.contains(&base_slot)
-                                        && self.type_contains_slice(&lf.ty)
-                                    {
-                                        self.local_slice_tainted_slots.insert(sub_slot);
+                                let (base_slot, base_offset) = match base.sir {
+                                    SirExpr::FieldLoad {
+                                        base_slot,
+                                        offset_slots,
+                                    } => (base_slot, offset_slots),
+                                    other => {
+                                        let mut pre = Vec::new();
+                                        let base_slot = self.spill_struct_expr_to_slot(
+                                            other,
+                                            &base.ty,
+                                            &mut pre,
+                                        );
+                                        self.pending_stmts.extend(pre);
+                                        (base_slot, 0)
                                     }
-                                    let fields: Vec<SirExpr> = (0..lf.qword_len)
-                                        .map(|k| SirExpr::FieldLoad {
-                                            base_slot,
-                                            offset_slots: lf.qword_offset + k,
-                                        })
-                                        .collect();
-                                    self.pending_stmts.push(SirStmt::Let {
-                                        slot: sub_slot,
-                                        init: SirExpr::StructLit {
+                                };
+                                let field_offset = base_offset
+                                    .checked_add(lf.qword_offset)
+                                    .ok_or_else(|| {
+                                        Diagnostic::error(
+                                            "E0901",
+                                            "nested struct field offset overflow",
+                                            fspan,
+                                            "invalid flattened field layout",
+                                        )
+                                    })?;
+                                if matches!(lf.ty, Type::Struct(_)) {
+                                    let next_kind = self.lexer.peek()?.kind.clone();
+                                    let is_nested_field_projection = if next_kind == TokenKind::Dot {
+                                        let mut lookahead = self.lexer.clone();
+                                        lookahead.next_token()?;
+                                        match lookahead.next_token()?.kind {
+                                            TokenKind::Ident(ref next_field) => {
+                                                let Type::Struct(nested_name) = &lf.ty else {
+                                                    unreachable!()
+                                                };
+                                                self.logical_structs
+                                                    .get(nested_name)
+                                                    .is_some_and(|nested| {
+                                                        nested
+                                                            .logical_fields
+                                                            .iter()
+                                                            .any(|field| field.name == *next_field)
+                                                    })
+                                            }
+                                            _ => false,
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    let is_assignment_target = matches!(
+                                        next_kind,
+                                        TokenKind::Eq
+                                            | TokenKind::PlusEq
+                                            | TokenKind::MinusEq
+                                            | TokenKind::StarEq
+                                            | TokenKind::CaretEq
+                                            | TokenKind::PipeEq
+                                            | TokenKind::AmpEq
+                                    );
+                                    if is_nested_field_projection || is_assignment_target {
+                                        // Keep nested projections in the original aggregate so
+                                        // reading one scalar field does not move sibling owners,
+                                        // and so a nested aggregate remains an assignable lvalue.
+                                        base = ExprOut::simple(
+                                            SirExpr::FieldLoad {
+                                                base_slot,
+                                                offset_slots: field_offset,
+                                            },
+                                            lf.ty,
+                                            None,
+                                        );
+                                    } else {
+                                        for offset in self.linear_leaf_offsets(&lf.ty) {
+                                            self.consume_linear_field(
+                                                base_slot,
+                                                field_offset.saturating_add(offset),
+                                                fspan,
+                                            )?;
+                                        }
+                                        let sub_slot =
+                                            self.alloc_local("__field_sub".into(), lf.ty.clone());
+                                        if self.local_slice_tainted_slots.contains(&base_slot)
+                                            && self.type_contains_slice(&lf.ty)
+                                        {
+                                            self.local_slice_tainted_slots.insert(sub_slot);
+                                        }
+                                        let fields: Vec<SirExpr> = (0..lf.qword_len)
+                                            .map(|k| SirExpr::FieldLoad {
+                                                base_slot,
+                                                offset_slots: field_offset + k,
+                                            })
+                                            .collect();
+                                        self.pending_stmts.push(SirStmt::Let {
                                             slot: sub_slot,
-                                            fields,
-                                        },
-                                    });
-                                    base =
-                                        ExprOut::simple(SirExpr::Var(sub_slot), lf.ty, None);
+                                            init: SirExpr::StructLit {
+                                                slot: sub_slot,
+                                                fields,
+                                            },
+                                        });
+                                        base = ExprOut::simple(
+                                            SirExpr::Var(sub_slot),
+                                            lf.ty,
+                                            None,
+                                        );
+                                    }
                                 } else if matches!(
                                     lf.ty,
                                     Type::Str | Type::Ref(_) | Type::Slice { mutable: false, .. }
@@ -13042,11 +13367,11 @@ impl SinglePassCompiler {
                                             args: vec![
                                                 SirExpr::FieldLoad {
                                                     base_slot,
-                                                    offset_slots: lf.qword_offset,
+                                                    offset_slots: field_offset,
                                                 },
                                                 SirExpr::FieldLoad {
                                                     base_slot,
-                                                    offset_slots: lf.qword_offset + 1,
+                                                    offset_slots: field_offset + 1,
                                                 },
                                             ],
                                         },
@@ -13059,7 +13384,7 @@ impl SinglePassCompiler {
                                     let elems: Vec<SirExpr> = (0..lf.qword_len)
                                         .map(|k| SirExpr::FieldLoad {
                                             base_slot,
-                                            offset_slots: lf.qword_offset + k,
+                                            offset_slots: field_offset + k,
                                         })
                                         .collect();
                                     self.pending_stmts.push(SirStmt::Let {
@@ -13074,8 +13399,21 @@ impl SinglePassCompiler {
                                 } else {
                                     let raw = SirExpr::FieldLoad {
                                         base_slot,
-                                        offset_slots: lf.qword_offset,
+                                        offset_slots: field_offset,
                                     };
+                                    let assignment_target = matches!(
+                                        self.lexer.peek()?.kind,
+                                        TokenKind::Eq
+                                            | TokenKind::PlusEq
+                                            | TokenKind::MinusEq
+                                            | TokenKind::StarEq
+                                            | TokenKind::CaretEq
+                                            | TokenKind::PipeEq
+                                            | TokenKind::AmpEq
+                                    );
+                                    if self.is_linear_type(&lf.ty) && !assignment_target {
+                                        self.check_linear_field_alive(base_slot, field_offset, fspan)?;
+                                    }
                                     base = ExprOut::simple(
                                         Self::wrap_sir_to_type(raw, &lf.ty),
                                         lf.ty,
@@ -13128,6 +13466,19 @@ impl SinglePassCompiler {
                                 let base_slot =
                                     self.spill_struct_expr_to_slot(base.sir, &base.ty, &mut pre);
                                 self.pending_stmts.extend(pre);
+                                let assignment_target = matches!(
+                                    self.lexer.peek()?.kind,
+                                    TokenKind::Eq
+                                        | TokenKind::PlusEq
+                                        | TokenKind::MinusEq
+                                        | TokenKind::StarEq
+                                        | TokenKind::CaretEq
+                                        | TokenKind::PipeEq
+                                        | TokenKind::AmpEq
+                                );
+                                if self.is_linear_type(&fty) && !assignment_target {
+                                    self.check_linear_field_alive(base_slot, pos, fspan)?;
+                                }
                                 base = ExprOut::simple(
                                     SirExpr::FieldLoad {
                                         base_slot,
@@ -14452,7 +14803,7 @@ impl SinglePassCompiler {
                     "is_slice" => matches!(ty, Type::Slice { .. }),
                     "is_struct" => matches!(ty, Type::Struct(_)),
                     "is_enum" => matches!(ty, Type::Enum(_)),
-                    _ => ty.is_linear(),
+                    _ => self.is_linear_type(&ty),
                 };
                 ExprOut::simple(SirExpr::Bool(b), Type::Bool, Some(ComptimeVal::Bool(b)))
             }
@@ -16943,10 +17294,8 @@ impl SinglePassCompiler {
         for (i, arg) in args.into_iter().enumerate() {
             let expected_pty = &vdef.payload_tys[i];
             self.verify_type_compat(expected_pty, &arg.ty, span, vname)?;
-            if expected_pty.is_linear() {
-                if let SirExpr::Var(s) = arg.sir {
-                    self.consume_linear_slot(s, span)?;
-                }
+            if self.is_linear_type(expected_pty) {
+                self.consume_linear_expr(&arg.sir, expected_pty, span)?;
             }
             let leaves = self.extract_value_leaf_exprs(arg.sir, expected_pty, &mut pre);
             for (&dst_fi, le) in vdef.payload_field_indices[i].iter().zip(leaves.into_iter()) {
@@ -17002,11 +17351,6 @@ impl SinglePassCompiler {
             let fval = fval_res?;
             if self.pending_stmts.len()!=field_start{let pre=self.pending_stmts.split_off(field_start);for name in &parsed_fields{self.snapshot_pending_operand(field_map.get_mut(name).unwrap());}self.pending_stmts.extend(pre);}
             self.verify_type_compat(&expected_ty, &fval.ty, fspan, &fname)?;
-            if expected_ty.is_linear() {
-                if let SirExpr::Var(s) = fval.sir {
-                    self.consume_linear_slot(s, fspan)?;
-                }
-            }
             parsed_fields.push(fname.clone());
             field_map.insert(fname, fval);
             if self.lexer.peek()?.kind == TokenKind::Comma {
@@ -17273,10 +17617,8 @@ impl SinglePassCompiler {
                 let sv = Self::extract_static_val_or_err(&arg, span.merge(end_span), &sig.name)?;
                 static_param_vals.push(sv);
             }
-            if pty.is_linear() {
-                if let SirExpr::Var(s) = arg.sir {
-                    self.consume_linear_slot(s, span)?;
-                }
+            if self.is_linear_type(pty) {
+                self.consume_linear_expr(&arg.sir, pty, span)?;
             }
             let arg_iv = match arg.comptime {
                 Some(ComptimeVal::Int(v)) => Interval::exact(v),
@@ -17610,9 +17952,7 @@ impl SinglePassCompiler {
                         return Err(Diagnostic::error("E0113",format!("{func:?} expects a `Future[int]` value to drop"),call_span,"invalid scheduler operand type")
                             .with_fix("pass a `Future[int]` value, e.g. `std.sched.free(f)`"));
                     }
-                    if let SirExpr::Var(s) = args[0].sir {
-                        self.consume_linear_slot(s, call_span)?;
-                    }
+                    self.consume_linear_expr(&args[0].sir, &args[0].ty, call_span)?;
                     return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::Void,None));
                 }
                 StdFn::SchedCancel => {
@@ -17634,9 +17974,7 @@ impl SinglePassCompiler {
                         return Err(Diagnostic::error("E0113",format!("{func:?} expects exactly one `Future[T]` operand"),call_span,"invalid scheduler operand count")
                             .with_fix("pass exactly one future handle to cancel"));
                     }
-                    if let SirExpr::Var(s) = args[0].sir {
-                        self.consume_linear_slot(s, call_span)?;
-                    }
+                    self.consume_linear_expr(&args[0].sir, &args[0].ty, call_span)?;
                     return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::Future(Box::new(fut_ty), crate::ast::FuturePhase::Cancelled),None));
                 }
                 StdFn::IoFuture => {
@@ -17657,9 +17995,7 @@ impl SinglePassCompiler {
                         return Err(Diagnostic::error("E0113",format!("{func:?} expects a linear `IrqCap` handle"),call_span,"invalid irq_future operand type")
                             .with_fix("pass an IRQ capability handle, e.g. `std.async.irq_future(cap)`"));
                     }
-                    if let SirExpr::Var(s) = args[0].sir {
-                        self.consume_linear_slot(s, call_span)?;
-                    }
+                    self.consume_linear_expr(&args[0].sir, &args[0].ty, call_span)?;
                     return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::Future(Box::new(Type::int()), crate::ast::FuturePhase::Scheduled),None));
                 }
                 StdFn::SchedIoPoll => {
@@ -17733,9 +18069,7 @@ impl SinglePassCompiler {
                         return Err(Diagnostic::error("E0113",format!("{func:?} expects exactly one `Chan[T]` operand"),call_span,"invalid channel operand count")
                             .with_fix("pass exactly one channel handle to close"));
                     }
-                    if let SirExpr::Var(s) = args[0].sir {
-                        self.consume_linear_slot(s, call_span)?;
-                    }
+                    self.consume_linear_expr(&args[0].sir, &args[0].ty, call_span)?;
                     return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::Chan(Box::new(elem), crate::ast::ChanPhase::Closed),None));
                 }
                 StdFn::ChanFree => {
@@ -17743,9 +18077,7 @@ impl SinglePassCompiler {
                         return Err(Diagnostic::error("E0113",format!("{func:?} expects a `Chan[int]` value to drop"),call_span,"invalid channel operand type")
                             .with_fix("pass a `Chan[int]` value, e.g. `std.chan.free(c)`"));
                     }
-                    if let SirExpr::Var(s) = args[0].sir {
-                        self.consume_linear_slot(s, call_span)?;
-                    }
+                    self.consume_linear_expr(&args[0].sir, &args[0].ty, call_span)?;
                     return Ok(ExprOut::simple(SirExpr::StdCall {func,args:args.into_iter().map(|a|a.sir).collect()},Type::Void,None));
                 }
                 _ => {}
@@ -17883,7 +18215,7 @@ impl SinglePassCompiler {
                 if args.len()!=3 || !matches!(args[0].ty,Type::OwnedBuf) || !args[1].ty.is_int() || !valid_status {
                     return Err(Diagnostic::error("E0113","try_resize_buf expects (OwnedBuf, int, &mut [int])",call_span,"invalid transactional resize operands"));
                 }
-                if let SirExpr::Var(slot)=args[0].sir {self.consume_linear_slot(slot,call_span)?;}
+                self.consume_linear_expr(&args[0].sir,&args[0].ty,call_span)?;
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::TryResizeBuf,args:args.into_iter().map(|a|a.sir).collect()},Type::OwnedBuf,None));
             }
             StdFn::AllocBuf => {
@@ -17922,9 +18254,7 @@ impl SinglePassCompiler {
                         "expected `OwnedBuf`",
                     ));
                 }
-                if let SirExpr::Var(s) = args[0].sir {
-                    self.consume_linear_slot(s, call_span)?;
-                }
+                self.consume_linear_expr(&args[0].sir, &args[0].ty, call_span)?;
                 return Ok(ExprOut::simple(
                     SirExpr::StdCall {
                         func: StdFn::FreeBuf,
@@ -18470,9 +18800,7 @@ impl SinglePassCompiler {
                         "expected `device` capability",
                     ));
                 };
-                if let SirExpr::Var(s) = cap.sir {
-                    self.consume_linear_slot(s, call_span)?;
-                }
+                self.consume_linear_expr(&cap.sir, &cap.ty, call_span)?;
                 self.claimed_devices.remove(dev_name);
                 Ok(ExprOut::simple(
                     SirExpr::StdCall {
@@ -18749,9 +19077,7 @@ impl SinglePassCompiler {
                         "expected `DmaBuf`",
                     ));
                 }
-                if let SirExpr::Var(s) = buf.sir {
-                    self.consume_linear_slot(s, call_span)?;
-                }
+                self.consume_linear_expr(&buf.sir, &buf.ty, call_span)?;
                 Ok(ExprOut::simple(
                     SirExpr::StdCall {
                         func: StdFn::DmaSubmit,
@@ -18785,9 +19111,7 @@ impl SinglePassCompiler {
                         "expected `DmaInFlight`",
                     ));
                 }
-                if let SirExpr::Var(s) = inflight.sir {
-                    self.consume_linear_slot(s, call_span)?;
-                }
+                self.consume_linear_expr(&inflight.sir, &inflight.ty, call_span)?;
                 Ok(ExprOut::simple(
                     SirExpr::StdCall {
                         func: StdFn::DmaComplete,
@@ -18824,9 +19148,7 @@ impl SinglePassCompiler {
                         "expected `DmaBuf`",
                     ));
                 }
-                if let SirExpr::Var(s) = buf.sir {
-                    self.consume_linear_slot(s, call_span)?;
-                }
+                self.consume_linear_expr(&buf.sir, &buf.ty, call_span)?;
                 Ok(ExprOut::simple(
                     SirExpr::StdCall {
                         func: StdFn::DmaFree,
@@ -18903,9 +19225,7 @@ impl SinglePassCompiler {
                     )
                     .with_fix("pass the capability returned by `irq_claim(...)`, not a raw value"));
                 };
-                if let SirExpr::Var(s) = cap.sir {
-                    self.consume_linear_slot(s, call_span)?;
-                }
+                self.consume_linear_expr(&cap.sir, &cap.ty, call_span)?;
                 self.claimed_irq_controllers.remove(ctrl_name);
                 Ok(ExprOut::simple(
                     SirExpr::StdCall {

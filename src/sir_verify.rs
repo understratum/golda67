@@ -110,7 +110,7 @@ fn leaf_type(e:&SirExpr,f:&SirFunc,p:&CompiledProgram,layouts:&crate::sir_layout
         SirExpr::FloatBits(_)=>Some(Some(Scalar::Float)),
         SirExpr::Var(s)=>{
             let local=f.locals.get(*s).ok_or_else(||error(f,format!("slot {s} out of range")))?;
-            if local.qword_count==0 {return Err(error(f,"use of retired local storage"));}
+            if local.qword_count==0 {return Err(error(f,format!("use of retired local storage `{}` (slot {s})",local.name)));}
             Some(scalar_type(&local.ty))
         },
         SirExpr::StrId(i)=> {
@@ -477,7 +477,7 @@ pub fn verify_program_with_limits(p:&CompiledProgram,limits:VerificationLimits)-
         crate::sir_effects::Summaries::default()
     }else{crate::sir_effects::analyze(p,limits.max_nodes)?};
     for f in &p.funcs {crate::sir_init::verify(f,&funcs,&effects,&layouts,&p.strings)?;}
-    crate::sir_regions::verify(p)?;
+    crate::sir_regions::verify(p,&layouts)?;
     let ranges=crate::sir_ranges::verify(p,&funcs)?;
     stats.scalar_range_functions=ranges.checked;
     stats.uncovered_range_functions=ranges.uncovered;

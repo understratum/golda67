@@ -365,47 +365,75 @@ fn promote_non_escaping_small_bufs(func: &mut SirFunc, report: &mut SuperoptRepo
 
 fn buf_is_strictly_local(stmts: &[SirStmt], bslot: usize) -> bool {
     fn ok_expr(e: &SirExpr, bslot: usize) -> bool {
+        use SirExpr::*;
         match e {
-            SirExpr::Var(s) => *s != bslot,
-            SirExpr::StdCall {
+            Var(slot) => *slot != bslot,
+            StdCall {
                 func: StdFn::AllocBuf,
-                ..
-            } => true,
-            SirExpr::StdCall {
+                args,
+            } => args.iter().all(|arg| ok_expr(arg, bslot)),
+            StdCall {
                 func: StdFn::BufLen,
                 args,
-            } if args.len() == 1 && matches!(args[0], SirExpr::Var(s) if s == bslot) => true,
-            SirExpr::StdCall {
+            } if args.len() == 1 && matches!(args[0], Var(slot) if slot == bslot) => true,
+            StdCall {
                 func: StdFn::BufRead,
                 args,
-            } if args.len() == 2 && matches!(args[0], SirExpr::Var(s) if s == bslot) => {
+            } if args.len() == 2 && matches!(args[0], Var(slot) if slot == bslot) => {
                 ok_expr(&args[1], bslot)
             }
-            SirExpr::StdCall {
+            StdCall {
                 func: StdFn::BufWrite,
                 args,
-            } if args.len() == 3 && matches!(args[0], SirExpr::Var(s) if s == bslot) => {
+            } if args.len() == 3 && matches!(args[0], Var(slot) if slot == bslot) => {
                 ok_expr(&args[1], bslot) && ok_expr(&args[2], bslot)
             }
-            SirExpr::StdCall {
+            StdCall {
                 func: StdFn::FreeBuf,
                 args,
-            } if args.len() == 1 && matches!(args[0], SirExpr::Var(s) if s == bslot) => true,
-            SirExpr::Binary { lhs, rhs, .. } => ok_expr(lhs, bslot) && ok_expr(rhs, bslot),
-            SirExpr::Unary { expr: a, .. } => ok_expr(a, bslot),
-            SirExpr::Select {
-                cond,
-                then_val,
-                else_val,
-            } => ok_expr(cond, bslot) && ok_expr(then_val, bslot) && ok_expr(else_val, bslot),
-            SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
-                args.iter().all(|a| ok_expr(a, bslot))
+            } if args.len() == 1 && matches!(args[0], Var(slot) if slot == bslot) => true,
+            FieldLoad { base_slot, .. } | Await { future_slot: base_slot } => *base_slot != bslot,
+            Index { base_slot, idx, .. } => *base_slot != bslot && ok_expr(idx, bslot),
+            SafeGetOr {
+                base_slot,
+                idx,
+                fallback,
+                ..
+            } => *base_slot != bslot && ok_expr(idx, bslot) && ok_expr(fallback, bslot),
+            RuntimeDivMagic {
+                dividend,
+                divisor,
+                mul_slot,
+                shift_slot,
+            } => {
+                *mul_slot != bslot
+                    && *shift_slot != bslot
+                    && ok_expr(dividend, bslot)
+                    && ok_expr(divisor, bslot)
             }
-            _ => true,
+            ArrayLit { slot, elems } | StructLit { slot, fields: elems } => {
+                *slot != bslot && elems.iter().all(|elem| ok_expr(elem, bslot))
+            }
+            ArrayRepeat { slot, val, .. } => *slot != bslot && ok_expr(val, bslot),
+            ParReduce {
+                iter_slot,
+                start,
+                end,
+                init,
+                body_expr,
+                ..
+            } => {
+                *iter_slot != bslot
+                    && ok_expr(start, bslot)
+                    && ok_expr(end, bslot)
+                    && ok_expr(init, bslot)
+                    && ok_expr(body_expr, bslot)
+            }
+            other => crate::sir_verify::expr_children(other).all(|child| ok_expr(child, bslot)),
         }
     }
 
-    stmts.iter().all(|s| match s {
+    stmts.iter().all(|stmt| match stmt {
         SirStmt::Let { slot, init } => {
             if *slot == bslot {
                 matches!(
@@ -420,8 +448,15 @@ fn buf_is_strictly_local(stmts: &[SirStmt], bslot: usize) -> bool {
             }
         }
         SirStmt::Assign { slot, val } => *slot != bslot && ok_expr(val, bslot),
-        SirStmt::Expr(e) | SirStmt::Return(Some(e)) => ok_expr(e, bslot),
-        SirStmt::IndexAssign { idx, val, .. } => ok_expr(idx, bslot) && ok_expr(val, bslot),
+        SirStmt::Expr(expr) | SirStmt::Return(Some(expr)) => ok_expr(expr, bslot),
+        SirStmt::IndexAssign {
+            base_slot,
+            idx,
+            val,
+        } => *base_slot != bslot && ok_expr(idx, bslot) && ok_expr(val, bslot),
+        SirStmt::FieldAssign {
+            base_slot, val, ..
+        } => *base_slot != bslot && ok_expr(val, bslot),
         SirStmt::If {
             cond,
             then_body,
@@ -432,10 +467,56 @@ fn buf_is_strictly_local(stmts: &[SirStmt], bslot: usize) -> bool {
                 && buf_is_strictly_local(else_body, bslot)
         }
         SirStmt::ForRange {
-            start, end, body, ..
-        } => ok_expr(start, bslot) && ok_expr(end, bslot) && buf_is_strictly_local(body, bslot),
-        SirStmt::While { cond, body } => ok_expr(cond, bslot) && buf_is_strictly_local(body, bslot),
-        _ => true,
+            iter_slot,
+            start,
+            end,
+            body,
+            ..
+        } => {
+            *iter_slot != bslot
+                && ok_expr(start, bslot)
+                && ok_expr(end, bslot)
+                && buf_is_strictly_local(body, bslot)
+        }
+        SirStmt::While { cond, body } => {
+            ok_expr(cond, bslot) && buf_is_strictly_local(body, bslot)
+        }
+        SirStmt::Switch {
+            scrut,
+            cases,
+            default_body,
+        } => {
+            ok_expr(scrut, bslot)
+                && cases.iter().all(|(_, body)| buf_is_strictly_local(body, bslot))
+                && buf_is_strictly_local(default_body, bslot)
+        }
+        SirStmt::TailCallSelf { args } => args.iter().all(|arg| ok_expr(arg, bslot)),
+        SirStmt::Prefetch { base_slot, idx } => {
+            *base_slot != bslot && ok_expr(idx, bslot)
+        }
+        SirStmt::SimdVecLoop {
+            dst_slot,
+            src_a,
+            src_b,
+            kind,
+            ..
+        } => {
+            *dst_slot != bslot
+                && *src_a != bslot
+                && src_b.is_none_or(|slot| slot != bslot)
+                && kind.dyn_len_slot().is_none_or(|slot| slot != bslot)
+        }
+        SirStmt::CfgGraph { blocks, .. } => blocks.iter().all(|block| {
+            buf_is_strictly_local(&block.stmts, bslot)
+                && match &block.term {
+                    crate::ast::SirCfgTerm::Branch { cond, .. } => ok_expr(cond, bslot),
+                    crate::ast::SirCfgTerm::Return(Some(expr)) => ok_expr(expr, bslot),
+                    crate::ast::SirCfgTerm::Jump(_)
+                    | crate::ast::SirCfgTerm::Return(None)
+                    | crate::ast::SirCfgTerm::ExitCfg => true,
+                }
+        }),
+        SirStmt::Return(None) | SirStmt::Break | SirStmt::Continue => true,
     })
 }
 

@@ -31,8 +31,11 @@ enum Task<'a> {
 }
 struct Graph<'a> {
     f:&'a SirFunc, tasks:Vec<Task<'a>>, nodes:Vec<Node<'a>>, labels:Vec<Option<usize>>,
-    offsets:Vec<usize>, words:usize, funcs:&'a HashMap<&'a str,&'a SirFunc>, lifetime:bool,
+    offsets:Vec<usize>, words:usize, funcs:&'a HashMap<&'a str,&'a SirFunc>,
+    layouts:&'a crate::sir_layout::Layouts<'a>, owner_words:Vec<bool>, lifetime:bool,
 }
+#[derive(Clone)]
+struct Facts { initialized:Vec<u64>, owners:Vec<u64> }
 impl<'a> Graph<'a> {
     fn range(&self,slot:usize)->Result<(usize,usize),Diagnostic> {
         let l=self.f.locals.get(slot).ok_or_else(||error(self.f,"invalid local slot"))?;
@@ -66,10 +69,12 @@ impl<'a> Graph<'a> {
     }
     fn linear_result(&self,mut e:&SirExpr)->bool {
         loop {match e {
-            SirExpr::Var(s)=>return self.f.locals[*s].ty.is_linear(),
-            SirExpr::Call {func_name,..}=>return self.funcs[func_name.as_str()].ret_ty.is_linear(),
+            SirExpr::Var(s)=>return self.layouts.is_linear(&self.f.locals[*s].ty),
+            SirExpr::FieldLoad {base_slot,offset_slots}=>return self.layouts.field(&self.f.locals[*base_slot].ty,*offset_slots).is_some_and(|ty|self.layouts.is_linear(ty)),
+            SirExpr::StructLit {slot,..}|SirExpr::ArrayLit {slot,..}|SirExpr::ArrayRepeat {slot,..}=>return self.layouts.is_linear(&self.f.locals[*slot].ty),
+            SirExpr::Call {func_name,..}=>return self.layouts.is_linear(&self.funcs[func_name.as_str()].ret_ty),
             SirExpr::Await { future_slot } => return match &self.f.locals[*future_slot].ty {
-                Type::Future(inner, _) => inner.is_linear(),
+                Type::Future(inner, _) => self.layouts.is_linear(inner),
                 _ => false,
             },
             SirExpr::Select {then_val,..}=>e=then_val,
@@ -105,6 +110,15 @@ impl<'a> Graph<'a> {
                             self.push(Task::Access(Access::Consume(b,n)))?;
                             self.push(Task::Expr(e))?;
                         }
+                        SirExpr::FieldLoad {base_slot,offset_slots} if self.linear_result(e)=>{
+                            let ty=self.layouts.field(&self.f.locals[*base_slot].ty,*offset_slots).ok_or_else(||error(self.f,"linear field move is not a declared field"))?;
+                            let count=self.layouts.storage_slots(ty)?;
+                            let (base,total)=self.range(*base_slot)?;
+                            if (*offset_slots).checked_add(count).is_none_or(|end|end>total){return Err(error(self.f,"linear field move exceeds aggregate storage"));}
+                            self.push(Task::Life(Event::ConsumeField(*base_slot,*offset_slots,e)))?;
+                            self.push(Task::Access(Access::Consume(base+offset_slots,count)))?;
+                            self.push(Task::Life(Event::Eval(e)))?;
+                        }
                         SirExpr::Select {cond,then_val,else_val}=>{
                             let yes=self.label()?;let no=self.label()?;let end=self.label()?;
                             self.push(Task::Label(end))?;
@@ -117,7 +131,22 @@ impl<'a> Graph<'a> {
                     }
                 }
                 Task::Expr(e)=>{
-                    if !matches!(e,SirExpr::Select {..}){self.push(Task::Life(Event::Eval(e)))?;}
+                    if !matches!(e,SirExpr::Select {..}){
+                        if let SirExpr::Call {func_name,args}=e {
+                            let callee=self.funcs.get(func_name.as_str()).ok_or_else(||error(self.f,"call target missing from initialization metadata"))?;
+                            for (arg,(_,ty,_)) in args.iter().zip(&callee.params) {
+                                if matches!(ty,Type::Sret(_)) {
+                                    if let SirExpr::StdCall {func:StdFn::SretBorrow,args}=arg {
+                                        if let Some(SirExpr::Var(slot))=args.first() {
+                                            let (base,count)=self.range(*slot)?;
+                                            self.push(Task::Access(Access::Define(base,count)))?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        self.push(Task::Life(Event::Eval(e)))?;
+                    }
                     match e {
                         SirExpr::Var(s)=>{let a=self.all(*s,false)?;self.push(Task::Access(a))?;continue;}
                         SirExpr::Await { future_slot } => {
@@ -132,8 +161,16 @@ impl<'a> Graph<'a> {
                             self.push(Task::Access(a))?;
                         }
                         SirExpr::SafeGetOr {base_slot,..}=>{let a=self.all(*base_slot,false)?;self.push(Task::Access(a))?;}
-                        SirExpr::ArrayLit {slot,..}|SirExpr::ArrayRepeat {slot,..}|SirExpr::StructLit {slot,..}=>{
+                        SirExpr::ArrayLit {slot,..}|SirExpr::ArrayRepeat {slot,..}=>{
                             let a=self.all(*slot,true)?;self.push(Task::Access(a))?;
+                        }
+                        SirExpr::StructLit {slot,fields}=>{
+                            let a=self.all(*slot,true)?;self.push(Task::Access(a))?;
+                            for (index,field) in fields.iter().enumerate().rev(){
+                                let linear=self.layouts.field(&self.f.locals[*slot].ty,index).is_some_and(|ty|self.layouts.is_linear(ty));
+                                self.push(if linear{Task::Move(field)}else{Task::Expr(field)})?;
+                            }
+                            continue;
                         }
                         SirExpr::Select {cond,then_val,else_val}=>{
                             let yes=self.label()?;let no=self.label()?;let end=self.label()?;
@@ -159,7 +196,7 @@ impl<'a> Graph<'a> {
                         }
                         SirExpr::Call {func_name,args}=>{
                             let params=&self.funcs[func_name.as_str()].params;
-                            for (arg,(_,ty,_)) in args.iter().zip(params).rev(){self.push(if ty.is_linear(){Task::Move(arg)}else{Task::Expr(arg)})?;}
+                            for (arg,(_,ty,_)) in args.iter().zip(params).rev(){self.push(if self.layouts.is_linear(ty){Task::Move(arg)}else{Task::Expr(arg)})?;}
                             continue;
                         }
                         SirExpr::StdCall {func:StdFn::SretBorrow,args}=>{
@@ -169,8 +206,8 @@ impl<'a> Graph<'a> {
                         SirExpr::StdCall {func,args}=>{
                             for (i,arg) in args.iter().enumerate().rev(){
                                 let linear=self.linear_result(arg);
-                                let consumes=func.consumes_argument(i)||(*func==StdFn::BlackBox&&linear);
-                                if linear&&!consumes&&!matches!(arg,SirExpr::Var(_)) {
+                                let consumes=(func.consumes_argument(i)&&(!matches!(*func,StdFn::SretStore {..})||linear))||(*func==StdFn::BlackBox&&linear);
+                                if linear&&!consumes&&!matches!(arg,SirExpr::Var(_)|SirExpr::FieldLoad {..}) {
                                     return Err(error(self.f,"resource lifetime: a borrowed resource operand requires a stable owner local"));
                                 }
                                 self.push(if consumes{Task::Move(arg)}else{Task::Expr(arg)})?;
@@ -189,7 +226,7 @@ impl<'a> Graph<'a> {
                 }
                 Task::Stmt(s,loops)=>match s {
                     SirStmt::Let {slot,init}|SirStmt::Assign {slot,val:init}=>{
-                        let linear=self.f.locals[*slot].ty.is_linear();
+                        let linear=self.layouts.is_linear(&self.f.locals[*slot].ty);
                         self.push(Task::Life(Event::Bind(*slot,init)))?;
                         let (b,n)=self.range(*slot)?;
                         self.push(Task::Access(if linear{Access::Define(b,n)}else{Access::Write(b,n)}))?;
@@ -208,17 +245,22 @@ impl<'a> Graph<'a> {
                         // treated as a linear move of an Int slot.
                         let ret_linear = if self.f.is_async {
                             match &self.f.ret_ty {
-                                Type::Future(inner, _) => inner.is_linear(),
-                                _ => self.f.ret_ty.is_linear(),
+                                Type::Future(inner, _) => self.layouts.is_linear(inner),
+                                _ => self.layouts.is_linear(&self.f.ret_ty),
                             }
                         } else {
-                            self.f.ret_ty.is_linear()
+                            self.layouts.is_linear(&self.f.ret_ty)
                         };
                         self.push(if ret_linear{Task::Move(e)}else{Task::Expr(e)})?;
                     }}
                     SirStmt::FieldAssign {base_slot,offset_slots,val}=>{
+                        let ty=self.layouts.field(&self.f.locals[*base_slot].ty,*offset_slots).ok_or_else(||error(self.f,"store to undeclared struct field"))?;
+                        let count=self.layouts.storage_slots(ty)?;
+                        let (base,total)=self.range(*base_slot)?;
+                        if (*offset_slots).checked_add(count).is_none_or(|end|end>total){return Err(error(self.f,"field store exceeds aggregate storage"));}
                         self.push(Task::Life(Event::Store(*base_slot,val)))?;
-                        let a=self.word(*base_slot,*offset_slots,true)?;self.push(Task::Access(a))?;self.push(Task::Expr(val))?;
+                        self.push(Task::Access(if self.layouts.is_linear(ty){Access::Define(base+*offset_slots,count)}else{Access::Write(base+*offset_slots,count)}))?;
+                        self.push(if self.layouts.is_linear(ty){Task::Move(val)}else{Task::Expr(val)})?;
                     }
                     SirStmt::IndexAssign {base_slot,idx,val}=>{
                         self.push(Task::Life(Event::Store(*base_slot,val)))?;
@@ -273,7 +315,7 @@ impl<'a> Graph<'a> {
                         self.push(Task::Access(Access::Reset))?;
                         self.push(Task::Access(Access::Exit))?;
                         self.push(Task::Life(Event::Tail(args)))?;
-                        for (e,(_,ty,_)) in args.iter().zip(&self.f.params).rev(){self.push(if ty.is_linear(){Task::Move(e)}else{Task::Expr(e)})?;}
+                        for (e,(_,ty,_)) in args.iter().zip(&self.f.params).rev(){self.push(if self.layouts.is_linear(ty){Task::Move(e)}else{Task::Expr(e)})?;}
                     }
                     SirStmt::Prefetch {idx,..}=>self.push(Task::Expr(idx))?,
                     SirStmt::SimdVecLoop {dst_slot,src_a,src_b,kind,len,..}=>{
@@ -315,7 +357,7 @@ impl<'a> Graph<'a> {
                     }
                     SirCfgTerm::Return(e)=>{self.push(Task::Stop)?;if let Some(e)=e{
                         self.push(Task::Life(Event::Return(e)))?;
-                        self.push(if self.f.ret_ty.is_linear(){Task::Move(e)}else{Task::Expr(e)})?;
+                        self.push(if self.layouts.is_linear(&self.f.ret_ty){Task::Move(e)}else{Task::Expr(e)})?;
                     }}
                     SirCfgTerm::ExitCfg=>self.push(Task::Jump(done))?,
                 },
@@ -342,44 +384,52 @@ impl<'a> Graph<'a> {
         }
         self.word(s,index,write)
     }
-    fn initial(&self)->Result<Vec<u64>,Diagnostic> {
-        let mut bits=vec![0;self.words.div_ceil(64)];
-        for (_,_,s) in &self.f.params {let (b,n)=self.range(*s)?;set(&mut bits,b,n);}
-        Ok(bits)
+    fn initial(&self)->Result<Facts,Diagnostic> {
+        let mut initialized=vec![0;self.words.div_ceil(64)];let mut owners=vec![0;self.words.div_ceil(64)];
+        for (_,ty,slot) in &self.f.params {
+            let (base,count)=self.range(*slot)?;set(&mut initialized,base,count);
+            for offset in self.layouts.linear_offsets(ty)? {
+                if offset>=count{return Err(error(self.f,"linear parameter exceeds local storage"));}
+                set(&mut owners,base+offset,1);
+            }
+        }
+        Ok(Facts {initialized,owners})
     }
     fn solve(&self)->Result<(),Diagnostic> {
         if self.words>1_000_000{return Err(error(self.f,"initialization fact limit"));}
         let initial=self.initial()?;
         // Common branch-free path: no per-node fact snapshots or dataflow queue.
         if self.nodes.iter().enumerate().all(|(i,n)|n.next.as_slice().is_empty()||n.next.as_slice()==[i+1]) {
-            let mut bits=initial.clone();
+            let mut facts=initial.clone();
             for n in &self.nodes {
-                self.transfer(n,&mut bits,&initial,true)?;
+                self.transfer(n,&mut facts,&initial,true)?;
                 if n.next.as_slice().is_empty(){break;}
             }
             return Ok(());
         }
-        let bytes=initial.len().checked_mul(8).and_then(|n|n.checked_mul(self.nodes.len())).ok_or_else(||error(self.f,"initialization state size overflow"))?;
+        let state_words=initial.initialized.len().checked_add(initial.owners.len()).ok_or_else(||error(self.f,"initialization state size overflow"))?;
+        let bytes=state_words.checked_mul(8).and_then(|n|n.checked_mul(self.nodes.len())).ok_or_else(||error(self.f,"initialization state size overflow"))?;
         if bytes>64*1024*1024{return Err(error(self.f,"initialization state memory limit"));}
-        let mut incoming:Vec<Option<Vec<u64>>>=vec![None;self.nodes.len()];
+        let mut incoming:Vec<Option<Facts>>=vec![None;self.nodes.len()];
         incoming[0]=Some(initial.clone());
         let mut queue=VecDeque::from([0]);let mut queued=vec![false;self.nodes.len()];queued[0]=true;
-        let mut work=20_000_000usize;
-        // Reuse the transfer buffer, not analysis results; every node and
-        // edge is still visited and charged against the same work budget.
-        let mut out=Vec::new();
+        let mut work=20_000_000usize;let mut out=initial.clone();
         while let Some(i)=queue.pop_front() {
             queued[i]=false;
             out.clone_from(incoming[i].as_ref().unwrap());
-            work=work.checked_sub(out.len().max(1)).ok_or_else(||error(self.f,"initialization solver work limit"))?;
+            work=work.checked_sub(state_words.max(1)).ok_or_else(||error(self.f,"initialization solver work limit"))?;
             self.transfer(&self.nodes[i],&mut out,&initial,false)?;
             for &next in self.nodes[i].next.as_slice() {
-                work=work.checked_sub(out.len().max(1)).ok_or_else(||error(self.f,"initialization edge-work limit"))?;
+                work=work.checked_sub(state_words.max(1)).ok_or_else(||error(self.f,"initialization edge-work limit"))?;
                 let changed=match &mut incoming[next] {
                     None=>{incoming[next]=Some(out.clone());true}
                     Some(previous)=>{
                         let mut changed=false;
-                        for (a,b) in previous.iter_mut().zip(&out){let v=*a&b;changed|=v!=*a;*a=v;}changed
+                        // Definite initialization is a must fact; live ownership
+                        // is a may fact and therefore joins by union.
+                        for (a,b) in previous.initialized.iter_mut().zip(&out.initialized){let v=*a&b;changed|=v!=*a;*a=v;}
+                        for (a,b) in previous.owners.iter_mut().zip(&out.owners){let v=*a|b;changed|=v!=*a;*a=v;}
+                        changed
                     }
                 };
                 if changed && !queued[next] {queued[next]=true;queue.push_back(next);}
@@ -390,32 +440,40 @@ impl<'a> Graph<'a> {
         }
         Ok(())
     }
-    fn transfer(&self,n:&Node<'_>,state:&mut [u64],initial:&[u64],check:bool)->Result<(),Diagnostic> {
+    fn transfer(&self,n:&Node<'_>,facts:&mut Facts,initial:&Facts,check:bool)->Result<(),Diagnostic> {
         match n.access {
             Some(Access::Define(b,n))=>{
-                if check && first_bit(state,b,n,true).is_some(){return Err(error(self.f,"resource lifetime: overwriting a live linear owner"));}
-                set(state,b,n);
+                if check && (b..b+n).any(|bit|self.owner_words[bit]&&facts.owners[bit/64]&(1u64<<(bit%64))!=0){return Err(error(self.f,"resource lifetime: overwriting a live linear owner"));}
+                set(&mut facts.initialized,b,n);
+                for bit in b..b+n{if self.owner_words[bit]{set(&mut facts.owners,bit,1);}}
             }
-            Some(Access::Write(b,n))=>set(state,b,n),
+            Some(Access::Write(b,n))=>set(&mut facts.initialized,b,n),
             Some(Access::Consume(b,n))=>{
-                if check && first_bit(state,b,n,false).is_some(){return Err(error(self.f,"resource lifetime: double consume or use after move/free"));}
-                apply_bits(state,b,n,false);
+                if check {
+                    if let Some(bit)=first_bit(&facts.initialized,b,n,false){
+                        let slot=self.offsets.partition_point(|&start|start<=bit).saturating_sub(1);
+                        return Err(error(self.f,format!("resource lifetime: double consume or use after move/free of `{}` word {}",self.f.locals[slot].name,bit-self.offsets[slot])));
+                    }
+                }
+                apply_bits(&mut facts.initialized,b,n,false);
+                for bit in b..b+n{if self.owner_words[bit]{apply_bits(&mut facts.owners,bit,1,false);}}
             }
             Some(Access::Exit) if check&&self.lifetime=>{
-                for (s,l) in self.f.locals.iter().enumerate().filter(|(_,l)|l.ty.is_linear()&&l.qword_count!=0) {
-                    let b=self.offsets[s];
-                    if state[b/64]&(1u64<<(b%64))!=0{return Err(error(self.f,format!("resource lifetime: live owner `{}` not consumed at exit",l.name)));}
+                for (slot,local) in self.f.locals.iter().enumerate().filter(|(_,local)|local.qword_count!=0) {
+                    let base=self.offsets[slot];let count=self.offsets[slot+1]-base;
+                    if (base..base+count).any(|bit|self.owner_words[bit]&&facts.owners[bit/64]&(1u64<<(bit%64))!=0){return Err(error(self.f,format!("resource lifetime: live owner in `{}` not consumed at exit",local.name)));}
                 }
             },
-            Some(Access::Reset)=>state.copy_from_slice(initial),
+            Some(Access::Reset)=>{facts.initialized.copy_from_slice(&initial.initialized);facts.owners.copy_from_slice(&initial.owners);}
             Some(Access::Read(b,n)) if check=>for bit in b..b+n {
-                if state[bit/64]&(1u64<<(bit%64))==0 {
+                if facts.initialized[bit/64]&(1u64<<(bit%64))==0 {
                     let slot=self.offsets.partition_point(|&start|start<=bit).saturating_sub(1);
                     // All array payload reads now use the shared direct/indirect
                     // object byte masks in lifetime replay. Scalar ownership and
                     // descriptor carrier initialization stay mandatory here.
-                    if self.lifetime&&matches!(self.f.locals[slot].ty,Type::Array(..)|Type::Struct(_)){continue;}
-                    let message=if self.f.locals[slot].ty.is_linear(){"resource lifetime: use before acquisition or after move/free"}else{"read before definite initialization"};
+                    if self.lifetime&&matches!(self.f.locals[slot].ty,Type::Array(..)){continue;}
+                    if self.lifetime&&matches!(self.f.locals[slot].ty,Type::Struct(_))&&!self.owner_words[bit]{continue;}
+                    let message=if self.owner_words[bit]{"resource lifetime: use before acquisition or after move/free"}else{"read before definite initialization"};
                     return Err(error(self.f,format!("{message} of `{}` ({} {})",self.f.locals[slot].name,if packed_array_bytes(&self.f.locals[slot].ty).is_some(){"byte"}else{"word"},bit-self.offsets[slot])));
                 }
             },
@@ -479,7 +537,16 @@ pub(crate) fn verify<'a>(f:&'a SirFunc,funcs:&'a HashMap<&'a str,&'a SirFunc>,ef
     offsets.push(words);
     if words>1_000_000{return Err(error(f,"initialization fact limit"));}
     let lifetime=crate::sir_lifetime::needed(f);
-    let mut g=Graph {f,tasks:Vec::new(),nodes:Vec::new(),labels:Vec::new(),offsets,words,funcs,lifetime};
+    let mut owner_words=vec![false;words];
+    for (slot,local) in f.locals.iter().enumerate(){
+        if local.qword_count==0{continue;}
+        let base=offsets[slot];let count=offsets[slot+1]-base;
+        for offset in layouts.linear_offsets(&local.ty)?{
+            if offset>=count{return Err(error(f,"linear owner field exceeds local storage"));}
+            owner_words[base+offset]=true;
+        }
+    }
+    let mut g=Graph {f,tasks:Vec::new(),nodes:Vec::new(),labels:Vec::new(),offsets,words,funcs,layouts,owner_words,lifetime};
     g.build()?;g.solve()?;
     if lifetime {crate::sir_lifetime::verify(f,&g.nodes,effects,layouts,strings,funcs)?;}
     Ok(())

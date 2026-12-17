@@ -101,9 +101,21 @@ fn source_alias_use_after_free_rejected_before_emission(){
     let e=golda::compile_to_sir_with_tier(src,OptTier::O0).unwrap_err();assert!(e.contains("E0901")&&e.contains("lifetime"),"{e}");
 }
 #[test]
-fn nested_linear_resource_storage_fails_closed(){
+fn linear_struct_fields_are_tracked_without_relaxing_array_storage(){
     bad(&program(vec![Type::Array(Box::new(Type::OwnedBuf),1)],vec![ret()]));
-    let mut p=program(vec![],vec![ret()]);p.structs.push(StructDef{name:"Bad".into(),fields:vec![("b".into(),Type::OwnedBuf)],span:Span::new(0,0)});bad(&p);
+    let ty=Type::Struct("OwnerField".into());
+    let definition=||StructDef{name:"OwnerField".into(),fields:vec![("owner".into(),Type::OwnedBuf)],span:Span::new(0,0)};
+    let value=||SirExpr::StructLit{slot:0,fields:vec![alloc()]};
+    let mut leaking=program(vec![ty.clone()],vec![bind(0,value()),ret()]);
+    leaking.structs.push(definition());
+    bad(&leaking);
+    let mut consumed=program(vec![ty],vec![
+        bind(0,value()),
+        expr(call(StdFn::FreeBuf,vec![SirExpr::FieldLoad{base_slot:0,offset_slots:0}])),
+        ret(),
+    ]);
+    consumed.structs.push(definition());
+    good(&consumed);
 }
 
 #[test]

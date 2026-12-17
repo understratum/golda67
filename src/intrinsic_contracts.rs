@@ -41,7 +41,8 @@ impl StdFn {
     /// Physical ownership transfer. Other operands are borrowed for the call.
     /// Polymorphic BlackBox is handled from its instantiated operand type.
     pub fn consumes_argument(self,index:usize)->bool {
-            index==0 && matches!(self,Self::TryResizeBuf|Self::FreeBuf|Self::DeviceRelease|Self::DmaSubmit|Self::DmaComplete|Self::DmaFree|Self::IrqRelease|Self::SchedFree|Self::SchedCancel|Self::ChanClose|Self::ChanFree|Self::IrqFuture)
+            (index==0 && matches!(self,Self::TryResizeBuf|Self::FreeBuf|Self::DeviceRelease|Self::DmaSubmit|Self::DmaComplete|Self::DmaFree|Self::IrqRelease|Self::SchedFree|Self::SchedCancel|Self::ChanClose|Self::ChanFree|Self::IrqFuture))
+                || (index==1 && matches!(self,Self::SretStore {..}))
     }
     pub fn source_arity(self)->Arity {
         match self {
