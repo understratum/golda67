@@ -1,0 +1,53 @@
+// End-to-end native runtime workload. Inputs come from argv, so the iteration
+// count is genuinely dynamic and cannot be folded from a source constant.
+fn main() -> int {
+    if host_arg_count() != 3 {
+        return 64
+    }
+    let mode = host_arg_at(1)
+    let n = host_arg_at(2).parse_int()
+    if n <= 0 {
+        return 64
+    }
+
+    if mode == "arith" {
+        let mut state = 1234567
+        let mut sum = 0
+        for _ in 0..n {
+            state = state ^ (state << 13)
+            state = state ^ (state >> 7)
+            state = state ^ (state << 17)
+            let value = state & 0xFFFFF
+            sum = wrapping_add(sum, (value / 10) + (value / 16))
+        }
+        assert(sum != 0)
+    } else if mode == "branch" {
+        let mut state = 1234567
+        let mut sum = 0
+        for _ in 0..n {
+            state = wrapping_add(state, 0x9E3779B97F4A7C15)
+            let value = state & 0xFFFFF
+            if value > 500000 {
+                sum = wrapping_add(sum, value / 10)
+            } else {
+                sum = wrapping_add(sum, value / 16)
+            }
+        }
+        assert(sum != 0)
+    } else if mode == "array" {
+        let mut values = [0; 64]
+        for i in 0..64 {
+            values[i] = i + 1
+        }
+        let mut sum = 0
+        for _ in 0..n {
+            for i in 0..64 {
+                sum = sum + values[i]
+            }
+        }
+        assert_eq(sum, n * 2080)
+    } else {
+        return 64
+    }
+    return 0
+}
