@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use crate::ast::{
     BinOp, CompiledProgram, ComptimeVal, EnumDef, Interval, LocalSlot, OptTier, ReduceOp,
@@ -330,6 +331,7 @@ pub struct SinglePassCompiler {
     test_filter: Option<String>,
     in_test_block: bool,
     parsed_tests: Vec<(String, String)>,
+    profile_items: bool,
 }
 
 impl SinglePassCompiler {
@@ -460,6 +462,7 @@ impl SinglePassCompiler {
             test_filter: None,
             in_test_block: false,
             parsed_tests: Vec::new(),
+            profile_items: std::env::var_os("GOLDA_FRONTEND_ITEM_TIMINGS").is_some(),
         }
     }
 
@@ -646,7 +649,20 @@ impl SinglePassCompiler {
 
     pub fn compile_unoptimized(mut self) -> Result<CompiledProgram, Diagnostic> {
         while self.lexer.peek()?.kind != TokenKind::Eof {
-            self.parse_top_level()?;
+            if self.profile_items {
+                let token = self.lexer.peek()?.clone();
+                let label = self.lexer.source_slice(token.span.start, token.span.end).to_owned();
+                let start = Instant::now();
+                self.parse_top_level()?;
+                eprintln!(
+                    "frontend-item,{},{},{}",
+                    token.span.start,
+                    label,
+                    start.elapsed().as_nanos()
+                );
+            } else {
+                self.parse_top_level()?;
+            }
         }
         if let Some((name, declaration))=self.function_declarations.iter()
             .filter(|(_,d)|!d.defined).min_by_key(|(name,d)|(d.span.start,name.as_str())) {
@@ -9481,7 +9497,26 @@ impl SinglePassCompiler {
                 )
                 .with_fix("add a closing `}`"));
             }
-            self.parse_stmt(&mut stmts)?;
+            if self.profile_items {
+                let item = self.lexer.peek()?.span;
+                let start = Instant::now();
+                self.parse_stmt(&mut stmts)?;
+                let end = self.lexer.peek()?.span.start.max(item.start);
+                let snippet = self.lexer.source_slice(item.start, end);
+                let snippet: String = snippet
+                    .chars()
+                    .take(120)
+                    .flat_map(char::escape_default)
+                    .collect();
+                eprintln!(
+                    "frontend-stmt,{},{},{}",
+                    item.start,
+                    start.elapsed().as_nanos(),
+                    snippet
+                );
+            } else {
+                self.parse_stmt(&mut stmts)?;
+            }
         }
         let end_tok = self.expect(&TokenKind::RBrace, "`}`")?;
         if push_new_scope {
