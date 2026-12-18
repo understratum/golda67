@@ -104,9 +104,20 @@ fn main() {
         },
     ];
 
-    println!("case,bytes,tokens,functions,p50_us,p95_us,min_us,max_us");
+    println!(
+        "case,bytes,tokens,functions,lex_p50_us,frontend_p50_us,frontend_p95_us,frontend_min_us,frontend_max_us"
+    );
     for case in cases {
         let tokens = token_count(&case.source);
+        let mut lex_timings = Vec::with_capacity(samples);
+        for _ in 0..samples {
+            let start = Instant::now();
+            let observed = token_count(black_box(&case.source));
+            lex_timings.push(start.elapsed().as_nanos());
+            assert_eq!(observed, tokens, "lexer output changed during benchmark");
+        }
+        lex_timings.sort_unstable();
+
         let compile = || {
             SinglePassCompiler::new(black_box(&case.source), TargetOs::LinuxX86_64)
                 .compile_unoptimized()
@@ -133,11 +144,12 @@ fn main() {
         }
         timings.sort_unstable();
         println!(
-            "{},{},{},{},{:.3},{:.3},{:.3},{:.3}",
+            "{},{},{},{},{:.3},{:.3},{:.3},{:.3},{:.3}",
             case.name,
             case.source.len(),
             tokens,
             functions,
+            percentile(&lex_timings, 50, 100) as f64 / 1_000.0,
             percentile(&timings, 50, 100) as f64 / 1_000.0,
             percentile(&timings, 95, 100) as f64 / 1_000.0,
             timings[0] as f64 / 1_000.0,
