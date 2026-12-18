@@ -114,3 +114,37 @@ compile inputs изменились примерно на −0.3%…−1.6%, ч�
 fixture — `cccd705bfef7f4903af3088dab9e19f7aae93b778687b32c6bef3d68cf57949d`.
 То есть эта compile-time оптимизация не изменила проверенные программы. Парные
 raw samples: `benchmarks/golda_cli_results/isolated-code-size.csv`.
+
+## Optimizer: skip verification when a pass leaves SIR unchanged
+
+A profile of the full CLI compile for the super-comptime workload showed that
+four whole-program SIR verifications within O3 took about 41 ms total; three
+followed optimizer phases that can leave IR unchanged. After Futamura,
+pre-supercompile, and supercompile, full verification now runs only if the phase
+actually changed the program. Futamura reports change and also compares the
+string pool; pre-supercompile and supercompile compare the exact `SirFunc` before
+and after. The previous verifier remains a required barrier after any change.
+When IR is byte-for-byte unchanged, verification of that same IR is omitted.
+
+Paired A/B against the CLI baseline at
+`ecc1087b254a0b4b47b1fee1a66185e8c0d93247`, 15 alternating samples:
+
+| Source | CLI wall p50 before → after | Median paired change |
+|---|---:|---:|
+| `golda_05_futamura_simd_shader` | 6,879 → 6,372 µs | −8.03% |
+| `golda_06_futamura_cyclic_vm` | 11,041 → 9,024 µs | −17.90% |
+| `golda_07_futamura_cogen_regex` | 8,722 → 6,961 µs | −20.39% |
+| `golda_cli_runtime` | 8,851 → 7,525 µs | −14.67% |
+| `16_v10_super_comptime_and_selfhost_kit` | 42,529 → 33,347 µs | −21.76% |
+
+For the super-comptime case, Golda-reported compile time p50 decreased from
+40,592 to 31,380 µs. Paired sample changes had median −21.76%, p10…p90
+−25.72…−17.50%. The four simplest workloads changed −3.45%…+0.24%; this is not
+a claim of a large general effect on short compile jobs.
+
+Paired runtime changes for arith/branch/array were +0.41%, −0.19%, and −0.77%,
+consistent with noise and not evidence of runtime speedup. The runtime fixture
+and `examples/16` produced byte-identical before/after ELF files; `examples/16`
+output matched as well. `golda_06`'s ELF differs between variants, but both
+binaries ran successfully and its in-program assertion passed in the benchmark.
+Raw paired samples: `benchmarks/golda_cli_results/noop-phase-verification.csv`.
