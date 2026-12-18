@@ -225,13 +225,36 @@ impl CodegenX86_64 {
         cpu: &CpuFeatures,
         fn_name: &str,
     ) -> Option<usize> {
-        let verified=crate::verified::VerifiedProgram::new(prog).ok()?.for_target(TargetOs::LinuxX86_64).ok()?;
-        crate::sir_verify::verify_x86_cpu(&verified,cpu).ok()?;
-        let (_cg, _entry, symbols) =
-            Self::compile_code_and_symbols(prog, TargetOs::LinuxX86_64, cpu);
-        symbols
-            .into_iter()
-            .find_map(|(n, _off, sz)| if n == fn_name { Some(sz) } else { None })
+        let verified = crate::verified::VerifiedProgram::new(prog)
+            .ok()?
+            .for_target(TargetOs::LinuxX86_64)
+            .ok()?;
+        crate::sir_verify::verify_x86_cpu(&verified, cpu).ok()?;
+
+        let (func_idx, func) = prog
+            .funcs
+            .iter()
+            .enumerate()
+            .find(|(_, func)| func.name == fn_name)?;
+        let name_to_idx: HashMap<&str, usize> = prog
+            .funcs
+            .iter()
+            .enumerate()
+            .map(|(idx, func)| (func.name.as_str(), idx))
+            .collect();
+        let mut cg = Self::new_for_program(prog, TargetOs::LinuxX86_64, cpu, false);
+
+        // This query reports one function's pre-mid-end machine size. Emit only
+        // that function: the verified full program still supplies exact call
+        // indices, layouts, strings, and target capabilities, but unrelated
+        // function bodies and all OS entry/runtime stubs cannot affect its size.
+        while cg.code.len() & 15 != 0 {
+            cg.code.push(0x90);
+        }
+        let start = cg.code.len();
+        cg.func_offsets[func_idx] = start;
+        cg.emit_function(func, &name_to_idx);
+        Some(cg.code.len() - start)
     }
 
     fn compile_code_and_symbols(
@@ -242,10 +265,28 @@ impl CodegenX86_64 {
         Self::compile_code_with_mode(prog,target,cpu,false)
     }
 
-    fn compile_code_with_mode(prog:&CompiledProgram,target:TargetOs,cpu:&CpuFeatures,diagnostic:bool)->(Self,usize,Vec<(String,usize,usize)>) {
-        let parameter_abi:HashMap<String,Vec<crate::sir_physical_abi::Class>>=prog.funcs.iter()
-            .map(|f|(f.name.clone(),f.params.iter().map(|(_,ty,_)|crate::sir_physical_abi::parameter(ty,&prog.structs).expect("validated physical parameter ABI")).collect())).collect();
-
+    fn new_for_program(
+        prog: &CompiledProgram,
+        target: TargetOs,
+        cpu: &CpuFeatures,
+        diagnostic: bool,
+    ) -> Self {
+        let parameter_abi: HashMap<String, Vec<crate::sir_physical_abi::Class>> = prog
+            .funcs
+            .iter()
+            .map(|f| {
+                (
+                    f.name.clone(),
+                    f.params
+                        .iter()
+                        .map(|(_, ty, _)| {
+                            crate::sir_physical_abi::parameter(ty, &prog.structs)
+                                .expect("validated physical parameter ABI")
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
         let mut cg = Self {
             diagnostic,
             target,
@@ -272,7 +313,7 @@ impl CodegenX86_64 {
             parameter_abi,
         };
 
-        // Pack all strings into `.rodata` (null-terminated for Win32 file path compatibility + exact len for slices!)
+        // String offsets and bytes are identical whether emitting one function or the whole program.
         for s in &prog.strings {
             while cg.rodata.len() & 7 != 0 {
                 cg.rodata.push(0);
@@ -285,6 +326,11 @@ impl CodegenX86_64 {
         if cg.rodata.is_empty() {
             cg.rodata.extend_from_slice(&[0u8; 8]);
         }
+        cg
+    }
+
+    fn compile_code_with_mode(prog:&CompiledProgram,target:TargetOs,cpu:&CpuFeatures,diagnostic:bool)->(Self,usize,Vec<(String,usize,usize)>) {
+        let mut cg = Self::new_for_program(prog, target, cpu, diagnostic);
 
         let main_idx = prog
             .funcs
@@ -8858,5 +8904,52 @@ impl CodegenX86_64 {
         self.emit(&[0xC5, 0xF9, 0xD4, 0xC1]); // vpaddq xmm0, xmm0, xmm1
         self.emit(&[0xC4, 0xE1, 0xF9, 0x7E, 0xC0]); // vmovq rax, xmm0
         self.emit(&[0xC5, 0xF8, 0x77]); // vzeroupper
+    }
+}
+
+#[cfg(test)]
+mod function_size_tests {
+    use super::CodegenX86_64;
+    use crate::ast::TargetOs;
+    use crate::cpu::CpuFeatures;
+    use crate::frontend::SinglePassCompiler;
+
+    #[test]
+    fn single_function_size_matches_full_program_emission() {
+        let source = r#"
+            fn leaf(x: int) -> int { return x + 1 }
+            fn helper(x: int) -> int {
+                if x > 0 { return leaf(x) }
+                return 0
+            }
+            fn unrelated(x: int) -> int { return x * 9 }
+            fn main() -> int { return helper(4) + unrelated(1) }
+        "#;
+        let program = SinglePassCompiler::new(source, TargetOs::LinuxX86_64)
+            .compile_unoptimized()
+            .unwrap();
+        let cpu = CpuFeatures::baseline();
+        let (_, _, symbols) =
+            CodegenX86_64::compile_code_and_symbols(&program, TargetOs::LinuxX86_64, &cpu);
+
+        for name in ["leaf", "helper", "unrelated", "main"] {
+            let full_size = symbols
+                .iter()
+                .find_map(|(symbol, _, size)| (symbol == name).then_some(*size))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "function {name} missing from full emission: {:?}",
+                        symbols
+                            .iter()
+                            .map(|(symbol, _, _)| symbol)
+                            .collect::<Vec<_>>()
+                    )
+                });
+            assert_eq!(
+                CodegenX86_64::measure_function_code_size(&program, &cpu, name),
+                Some(full_size),
+                "single-function measurement differs for {name}"
+            );
+        }
     }
 }

@@ -67,10 +67,12 @@ fn percentile(sorted: &[u128], numerator: usize, denominator: usize) -> u128 {
 }
 
 fn main() {
-    let samples = std::env::args()
-        .nth(1)
+    let mut args = std::env::args().skip(1);
+    let samples = args
+        .next()
         .map(|s| s.parse::<usize>().expect("samples must be a positive integer"))
         .unwrap_or(15);
+    let case_filter = args.next();
     assert!(samples >= 3, "use at least 3 measured samples");
 
     let cases = [
@@ -107,7 +109,10 @@ fn main() {
     println!(
         "case,bytes,tokens,functions,lex_p50_us,frontend_p50_us,frontend_p95_us,frontend_min_us,frontend_max_us"
     );
-    for case in cases {
+    for case in cases
+        .into_iter()
+        .filter(|case| case_filter.as_deref().map_or(true, |filter| case.name == filter))
+    {
         let tokens = token_count(&case.source);
         let mut lex_timings = Vec::with_capacity(samples);
         for _ in 0..samples {
