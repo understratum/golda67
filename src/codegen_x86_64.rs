@@ -229,8 +229,87 @@ impl CodegenX86_64 {
             .ok()?
             .for_target(TargetOs::LinuxX86_64)
             .ok()?;
-        crate::sir_verify::verify_x86_cpu(&verified, cpu).ok()?;
+        Self::measure_verified_function_code_size(&verified, cpu, fn_name)
+    }
 
+    /// Compiler-only fast path for scalar functions whose emitted code has no
+    /// dependency on any other function or program-level type/string. Verify a
+    /// one-function projection in full, then emit that same isolated function.
+    /// More complex functions retain the public full-program verification path.
+    pub(crate) fn measure_frontend_function_code_size(
+        prog: &CompiledProgram,
+        cpu: &CpuFeatures,
+        fn_name: &str,
+    ) -> Option<usize> {
+        let func = prog.funcs.iter().find(|func| func.name == fn_name)?;
+        if Self::is_isolated_scalar_function(func) {
+            let isolated = CompiledProgram {
+                funcs: vec![func.clone()],
+                strings: Vec::new(),
+                structs: Vec::new(),
+                enums: Vec::new(),
+                report: Default::default(),
+            };
+            if let Ok(verified) = crate::verified::VerifiedProgram::new(&isolated)
+                .and_then(|program| program.for_target(TargetOs::LinuxX86_64))
+            {
+                if let Some(size) = Self::measure_verified_function_code_size(&verified, cpu, fn_name) {
+                    return Some(size);
+                }
+            }
+        }
+        Self::measure_function_code_size(prog, cpu, fn_name)
+    }
+
+    fn is_isolated_scalar_function(func: &SirFunc) -> bool {
+        fn scalar(ty: &Type) -> bool {
+            matches!(ty, Type::Int(_) | Type::Bool | Type::Void)
+        }
+        if !scalar(&func.ret_ty)
+            || func.params.iter().any(|(_, ty, _)| !scalar(ty))
+            || func.locals.iter().any(|local| !scalar(&local.ty))
+        {
+            return false;
+        }
+
+        let mut stmts: Vec<_> = func.body.iter().collect();
+        let mut exprs = Vec::new();
+        while let Some(stmt) = stmts.pop() {
+            match stmt {
+                crate::ast::SirStmt::Let { init, .. }
+                | crate::ast::SirStmt::Assign { val: init, .. }
+                | crate::ast::SirStmt::Expr(init) => exprs.push(init),
+                crate::ast::SirStmt::Return(Some(expr)) => exprs.push(expr),
+                crate::ast::SirStmt::Return(None) => {}
+                crate::ast::SirStmt::If { cond, then_body, else_body } => {
+                    exprs.push(cond);
+                    stmts.extend(then_body);
+                    stmts.extend(else_body);
+                }
+                _ => return false,
+            }
+        }
+        while let Some(expr) = exprs.pop() {
+            match expr {
+                SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::Var(_) => {}
+                SirExpr::Unary { expr, .. } => exprs.push(expr),
+                SirExpr::Binary { lhs, rhs, .. } => {
+                    exprs.push(lhs);
+                    exprs.push(rhs);
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn measure_verified_function_code_size(
+        verified: &crate::verified::TargetVerifiedProgram<'_>,
+        cpu: &CpuFeatures,
+        fn_name: &str,
+    ) -> Option<usize> {
+        crate::sir_verify::verify_x86_cpu(verified, cpu).ok()?;
+        let prog = verified.program();
         let (func_idx, func) = prog
             .funcs
             .iter()
@@ -244,10 +323,8 @@ impl CodegenX86_64 {
             .collect();
         let mut cg = Self::new_for_program(prog, TargetOs::LinuxX86_64, cpu, false);
 
-        // This query reports one function's pre-mid-end machine size. Emit only
-        // that function: the verified full program still supplies exact call
-        // indices, layouts, strings, and target capabilities, but unrelated
-        // function bodies and all OS entry/runtime stubs cannot affect its size.
+        // Emit only the requested function. The program supplied by the
+        // receipt provides its exact layouts and target capabilities.
         while cg.code.len() & 15 != 0 {
             cg.code.push(0x90);
         }
@@ -8923,7 +9000,11 @@ mod function_size_tests {
                 return 0
             }
             fn unrelated(x: int) -> int { return x * 9 }
-            fn main() -> int { return helper(4) + unrelated(1) }
+            fn scalar_branch(x: int) -> int {
+                if x > 0 { return x + 1 }
+                return x - 1
+            }
+            fn main() -> int { return helper(4) + unrelated(1) + scalar_branch(3) }
         "#;
         let program = SinglePassCompiler::new(source, TargetOs::LinuxX86_64)
             .compile_unoptimized()
@@ -8932,7 +9013,7 @@ mod function_size_tests {
         let (_, _, symbols) =
             CodegenX86_64::compile_code_and_symbols(&program, TargetOs::LinuxX86_64, &cpu);
 
-        for name in ["leaf", "helper", "unrelated", "main"] {
+        for name in ["leaf", "helper", "unrelated", "scalar_branch", "main"] {
             let full_size = symbols
                 .iter()
                 .find_map(|(symbol, _, size)| (symbol == name).then_some(*size))
@@ -8949,6 +9030,11 @@ mod function_size_tests {
                 CodegenX86_64::measure_function_code_size(&program, &cpu, name),
                 Some(full_size),
                 "single-function measurement differs for {name}"
+            );
+            assert_eq!(
+                CodegenX86_64::measure_frontend_function_code_size(&program, &cpu, name),
+                Some(full_size),
+                "frontend measurement differs for {name}"
             );
         }
     }

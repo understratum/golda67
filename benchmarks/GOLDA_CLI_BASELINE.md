@@ -82,5 +82,35 @@ Wall — полный `golda build` subprocess; `Golda p50` — длительн
 | `array_2m` | 2 млн × 64-element array sum | 18,745 | 20,528 | 18,142 | 20,528 |
 
 Исходные измерения: `benchmarks/golda_cli_results/baseline.csv`. Эти числа —
-теперь end-to-end reference; прежний `FRONTEND_BASELINE.md` остаётся только
-внутренним frontend microbenchmark и диагностическим инструментом.
+end-to-end reference; прежний `FRONTEND_BASELINE.md` остаётся только внутренним
+frontend microbenchmark и диагностическим инструментом.
+
+## Проверенная оптимизация `@code_size_of`
+
+Для scalar-функций без вызовов, aggregate/string типов и сложных SIR-конструкций
+`@code_size_of` теперь полностью верифицирует изолированную копию только
+запрошенной функции и эмитит её. Публичный API и все остальные случаи сохраняют
+полную верификацию программы; сложные функции в frontend используют прежний
+путь. Критерий допуска консервативный: только scalar params/locals/result,
+`let`/assign/expression/return/if и int/bool/var/unary/binary expressions.
+
+Парный A/B: baseline CLI из коммита
+`4d78d7e993baed2d91179873afcc4619fe8ab433` против кандидата с изменением,
+15 повторов, порядок чередовался. Для `examples/16_v10_super_comptime_and_selfhost_kit.gld`
+Golda CLI wall p50 снизился с **48,092 µs** до **40,768 µs** (медиана парных
+изменений **−15.22%**); p95 — 56,691 → 44,293 µs. Время, напечатанное самим
+Golda, p50: **46,078 → 38,975 µs**. В этом файле `main` содержит
+`@code_size_of(leaf)`; дополнительная item-диагностика показала, что время
+парсинга/lowering этого item упало примерно с **13.0 ms** до **3.0 ms**. Остальные
+compile inputs изменились примерно на −0.3%…−1.6%, что неотличимо от шума и не
+считается универсальным ускорением.
+
+На трёх argv-driven native workloads медианные парные изменения составили
+−0.18%, +0.79% и +0.38% — убедимого изменения runtime нет. Более сильная
+проверка: Golda до и после создал байт-в-байт одинаковые ELF для runtime fixture
+и для `examples/16`; SHA-256 обоих вариантов совпал, а вывод `examples/16` также
+совпал. Хэши before/after: `examples/16` —
+`42228d4c682f56f4e3be77ceb0dea76e26ed3caea37e5cd080e884fa87fbea9d`, runtime
+fixture — `cccd705bfef7f4903af3088dab9e19f7aae93b778687b32c6bef3d68cf57949d`.
+То есть эта compile-time оптимизация не изменила проверенные программы. Парные
+raw samples: `benchmarks/golda_cli_results/isolated-code-size.csv`.
