@@ -85,52 +85,70 @@ pub fn optimize_program_with_tier(
 
     // Phase A.-1 (`O2`/`O3`): Zero-Annotation Automatic Futamura Projection for internal-const
     // `while`-loop VMs/DFAs (`fn exec_vm(a, b)` referencing `CONST_PROG` with zero annotations!).
+    let mut futamura_changed = false;
     if matches!(tier, OptTier::O2 | OptTier::O3) {
+        let strings_before = prog.strings.clone();
         let external_writes:Vec<_>=prog.funcs.iter().map(|f|crate::host_runtime_x86::may_read_memory(&f.body,&prog.funcs)).collect();
         for (f,external_write) in prog.funcs.iter_mut().zip(external_writes) {
             if external_write {continue;}
-            crate::futamura::try_auto_specialize_internal_const_vm(
+            futamura_changed |= crate::futamura::try_auto_specialize_internal_const_vm(
                 f,
                 &mut prog.strings,
                 &mut total_report,
             );
         }
+        futamura_changed |= prog.strings != strings_before;
     }
 
-    crate::sir_verify::verify_program(prog)?;
+    // This pass reports whether it replaced a function body; string-pool
+    // changes are checked independently because a declined projection may
+    // still have populated constants before returning.
+    if futamura_changed {
+        crate::sir_verify::verify_program(prog)?;
+    }
 
     // Phase A.0 (`O2`/`O3`): Pre-Supercompile Straight-Line Array-SROA + Scalar Collapse.
     // Collapses loop-free Futamura-specialized stack/register VMs (`regs[0..K]`, `stack[0..K]`)
     // into pure 1-statement `Return(expr)` bodies BEFORE `supercompile` and `whole_prog` inline
     // them into outer loops — enabling `vectorizer` to emit 256-bit `AVX2` SIMD!
+    let mut pre_supercompile_changed = false;
     if matches!(tier, OptTier::O2 | OptTier::O3) && prog.funcs.len() >= 2 {
         let structs_snap = prog.structs.clone();
         for f in &mut prog.funcs {
             if f.name != "main" && is_loop_free_straightline(&f.body) {
+                let before = f.clone();
                 crate::sroa_escape::run_escape_and_sroa(f, &structs_snap, &mut total_report);
                 crate::ssa_opt::run_ssa_mem_licm_dce(f, &mut total_report);
+                pre_supercompile_changed |= *f != before;
             }
         }
     }
 
-    crate::sir_verify::verify_program(prog)?;
+    if pre_supercompile_changed {
+        crate::sir_verify::verify_program(prog)?;
+    }
 
     // Phase A (`O2`/`O3`): Turchin Supercompilation (Driving, Futamura, Deforestation, KMP, Homeomorphic Whistle)
+    let mut supercompile_changed = false;
     if matches!(tier, OptTier::O2 | OptTier::O3) {
         let mut completed: Vec<SirFunc> = Vec::with_capacity(prog.funcs.len());
         for mut f in std::mem::take(&mut prog.funcs) {
+            let before = f.clone();
             crate::supercompile::supercompile_function(
                 &mut f,
                 &completed,
                 &prog.strings,
                 &mut total_report,
             );
+            supercompile_changed |= f != before;
             completed.push(f);
         }
         prog.funcs = completed;
     }
 
-    crate::sir_verify::verify_program(prog)?;
+    if supercompile_changed {
+        crate::sir_verify::verify_program(prog)?;
+    }
 
     // Phase B (`O2`/`O3`): Whole-Program Call-Graph TCO + ICF + Cost-Guided Inlining + Dead Function Pruning
     if matches!(tier, OptTier::O2 | OptTier::O3) {
