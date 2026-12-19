@@ -6834,6 +6834,41 @@ impl CodegenX86_64 {
             }
         }
 
+        // Portable SSE2 path for fixed-width qword-array reductions. The AVX2
+        // and AVX-512 paths above cover wider host profiles; on the baseline
+        // x86-64 profile, fold two array elements per packed add and fully
+        // unroll bounded arrays to avoid the scalar loop and its branches.
+        if let (SirExpr::Int(0), SirExpr::Int(n), SirExpr::Int(0)) = (start, end, init) {
+            let n_usz = *n as usize;
+            if (16..=128).contains(&n_usz) {
+                let base_disp = -self.slot_rbp_off[base_slot];
+                self.emit(&[0x66, 0x0F, 0xEF, 0xC0]); // pxor xmm0, xmm0
+                let vector_len = n_usz & !1;
+                for k in (0..vector_len).step_by(2) {
+                    let disp = base_disp + (k * 8) as i32;
+                    if (-128..=127).contains(&disp) {
+                        self.emit(&[0x66, 0x0F, 0xD4, 0x45, disp as i8 as u8]);
+                    } else {
+                        self.emit(&[0x66, 0x0F, 0xD4, 0x85]);
+                        self.emit(&disp.to_le_bytes());
+                    }
+                }
+                self.emit(&[0x0F, 0x12, 0xC8]); // movhlps xmm1, xmm0
+                self.emit(&[0x66, 0x0F, 0xD4, 0xC1]); // paddq xmm0, xmm1
+                self.emit(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]); // movq rax, xmm0
+                if vector_len != n_usz {
+                    let disp = base_disp + (vector_len * 8) as i32;
+                    if (-128..=127).contains(&disp) {
+                        self.emit(&[0x48, 0x03, 0x45, disp as i8 as u8]); // add rax, [rbp+disp8]
+                    } else {
+                        self.emit(&[0x48, 0x03, 0x85]);
+                        self.emit(&disp.to_le_bytes());
+                    }
+                }
+                return;
+            }
+        }
+
         self.emit_expr(init, func, name_to_idx);
         self.code.push(0x50); // push init
         self.emit_expr(start, func, name_to_idx);

@@ -148,3 +148,36 @@ and `examples/16` produced byte-identical before/after ELF files; `examples/16`
 output matched as well. `golda_06`'s ELF differs between variants, but both
 binaries ran successfully and its in-program assertion passed in the benchmark.
 Raw paired samples: `benchmarks/golda_cli_results/noop-phase-verification.csv`.
+
+## Portable SSE2 static qword-array reduction
+
+`emit_superscalar_4way_slice_sum` now has a portable x86-64 SSE2 path for
+statically sized 16…128-element qword arrays. It adds two elements per packed
+`paddq`, fully unrolls the reduction, horizontally combines the two lanes, and
+uses a scalar tail for odd array lengths. Existing AVX2/AVX-512 paths still take
+precedence when their CPU profile is enabled. It accelerates `array_sum` and
+matching fixed-array summation loops that the optimizer lowers to the reduction
+path; it is not a general vectorizer for arbitrary indexed loops.
+
+The CLI/runtime fixture covers both 2,000,000 argv-driven repetitions of
+`array_sum(values)` and the original explicit nested indexed loop over the same
+64 values. Values are initialized at runtime; each generated binary asserts the
+expected final total. Paired A/B used the previous compiler at
+`0e2c9027a35adcf6b410f6881e4f59e56ec00d54` vs this change, 31 alternating
+samples, default portable `x86-64` profile:
+
+| Generated native-binary runtime | p50 before → after | Median paired change |
+|---|---:|---:|
+| 2M repeated 64-element `array_sum` | 18,217 → 7,873 µs | −56.41% |
+| 2M repeated explicit 64-element indexed sum | 17,771 → 7,968 µs | −54.43% |
+| 20M arithmetic iterations | 42,598 → 42,740 µs | −0.06% |
+| 20M branch iterations | 14,655 → 14,611 µs | +0.49% |
+
+For the `array_sum` and explicit-loop workloads, paired changes ranged from
+−58.47% to −53.49% and −56.76% to −52.73% (p10…p90), respectively. This is a
+repeatable runtime win for static qword-array reduction on the portable profile;
+no speedup is claimed for arithmetic/branch workloads. Golda CLI compile p50 for
+the runtime fixture was 8,082 → 7,979 µs (+0.13%, no meaningful compile-time
+change). Correctness was tested at both portable baseline and native ISA
+profiles, including an odd-length 17-element reduction to exercise the scalar
+tail. Raw paired samples: `benchmarks/golda_cli_results/portable-sse2-array-sum.csv`.
