@@ -79,6 +79,13 @@ pub enum StdFn {
     BufRead,    // Bounds-safe read from OwnedBuf
     BufLen,     // Length of OwnedBuf
     FreeBuf,    // Consumes linear OwnedBuf
+    MapPages,   // Linux x86-64/AArch64/RISC-V64 anonymous mapping; linear MappedPages, status out
+    ProtectPages, // consumes/returns owner across a checked protection transition
+    UnmapPages, // consumes/returns owner; empty on success, original on failure
+    DropEmptyMappedPages, // consumes only an empty MappedPages lane during inactive ADT variant cleanup
+    MappedLen,
+    MappedRead,
+    MappedWrite,
 
     // Strings (std.str)
     StrLen,
@@ -129,6 +136,21 @@ pub enum StdFn {
     HostWriteByte,
     HostClose,
     HostRun, // (path, packed NUL-terminated argv bytes, stdin/out/err fd) -> raw wait status/-errno
+    HostSignal, // checked Linux kill(pid, signal), no EINTR retry
+    HostPollOne, // checked Linux ppoll for one fd; packs revents, propagates EINTR
+    HostPollMany, // checked bounded Linux ppoll over initialized pollfd bytes
+    HostSocketOpen, // Linux AF_INET socket with CLOEXEC
+    HostSocketConnect, // checked IPv4 sockaddr construction and connect
+    HostSocketBind, // checked IPv4 sockaddr construction and bind
+    HostSocketListen, // bounded stream listen backlog
+    HostSocketAccept, // accept4 with CLOEXEC and no caller address pointer
+    HostSocketPair, // private AF_UNIX SOCK_STREAM|CLOEXEC socketpair
+    HostSocketOption, // closed SOL_SOCKET/TCP option helper
+    HostSocketSend, // bounded sendto(MSG_NOSIGNAL)
+    HostSocketRecv, // bounded recvfrom with no address pointer escape
+    HostEventfdOpen, // Linux eventfd2 with fixed CLOEXEC and closed mode
+    HostPidfdOpen, // checked Linux pidfd_open for a positive PID
+    HostPidfdSendSignal, // checked pidfd_send_signal with null siginfo and no EINTR retry
     HostMkdir,
     HostRemove, // kind 0: unlink file/symlink, 1: remove empty directory
     HostRename,
@@ -144,6 +166,7 @@ pub enum StdFn {
     HostChmod, // (path, permission bits 0..0777) -> 0/-errno
     HostRead,  // (fd, &mut [u8], offset, count) -> bytes/EOF(0)/-errno
     HostWrite, // (fd, &[u8], offset, count) -> bytes/-errno (may be short)
+    LinuxOsFileGuard, // internal no-op marker: public std.os file facade is Linux x86-64 only
     Fence,
 
     // Testing & Assertions (std.test)
@@ -288,7 +311,7 @@ pub enum StdFn {
 
 impl StdFn {
     pub fn requires_linux_host(self)->bool {
-        matches!(self,Self::HostClockRead|Self::HostReadByte|Self::HostWriteByte|Self::HostRun|Self::HostChmod|Self::HostRename)
+        matches!(self,Self::MapPages|Self::ProtectPages|Self::UnmapPages|Self::DropEmptyMappedPages|Self::MappedLen|Self::MappedRead|Self::MappedWrite|Self::LinuxOsFileGuard|Self::HostSignal|Self::HostPollOne|Self::HostPollMany|Self::HostSocketOpen|Self::HostSocketConnect|Self::HostSocketBind|Self::HostSocketListen|Self::HostSocketAccept|Self::HostSocketPair|Self::HostSocketOption|Self::HostSocketSend|Self::HostSocketRecv|Self::HostEventfdOpen|Self::HostPidfdOpen|Self::HostPidfdSendSignal|Self::HostClockRead|Self::HostReadByte|Self::HostWriteByte|Self::HostRun|Self::HostChmod|Self::HostRename)
     }
 
     /// Intrinsics whose only implemented host encoding is Linux. `HostRun` has a
@@ -451,6 +474,22 @@ impl StdFn {
             (None | Some("fs"), "host_read") => Some(StdFn::HostRead),
             (None | Some("fs"), "host_write") => Some(StdFn::HostWrite),
             (None | Some("fs"), "host_close") => Some(StdFn::HostClose),
+            (None, "linux_os_file_api_guard") => Some(StdFn::LinuxOsFileGuard),
+            (None, "linux_host_signal") => Some(StdFn::HostSignal),
+            (None, "linux_host_poll_one") => Some(StdFn::HostPollOne),
+            (None, "linux_host_poll_many") => Some(StdFn::HostPollMany),
+            (None, "linux_host_socket_open") => Some(StdFn::HostSocketOpen),
+            (None, "linux_host_socket_connect") => Some(StdFn::HostSocketConnect),
+            (None, "linux_host_socket_bind") => Some(StdFn::HostSocketBind),
+            (None, "linux_host_socket_listen") => Some(StdFn::HostSocketListen),
+            (None, "linux_host_socket_accept") => Some(StdFn::HostSocketAccept),
+            (None, "linux_host_socket_pair") => Some(StdFn::HostSocketPair),
+            (None, "linux_host_socket_option") => Some(StdFn::HostSocketOption),
+            (None, "linux_host_socket_send") => Some(StdFn::HostSocketSend),
+            (None, "linux_host_socket_recv") => Some(StdFn::HostSocketRecv),
+            (None, "linux_host_eventfd_open") => Some(StdFn::HostEventfdOpen),
+            (None, "linux_host_pidfd_open") => Some(StdFn::HostPidfdOpen),
+            (None, "linux_host_pidfd_send_signal") => Some(StdFn::HostPidfdSendSignal),
             (None | Some("fs"), "write_file") => Some(StdFn::WriteFile),
             (None | Some("fs"), "file_exists") | (Some("fs"), "exists") => Some(StdFn::FileExists),
             (None | Some("fs"), "file_size") | (Some("fs"), "size") => Some(StdFn::FileSize),
@@ -469,6 +508,12 @@ impl StdFn {
             | (Some("atomic"), "cas" | "cmpxchg" | "compare_and_swap") => Some(StdFn::AtomicCas),
             (None | Some("mem") | Some("heap"), "buf_copy") | (Some("mem") | Some("heap"), "copy") => Some(StdFn::BufCopy),
             (None | Some("mem") | Some("heap"), "buf_fill") | (Some("mem") | Some("heap"), "fill") => Some(StdFn::BufFill),
+            (Some("mem") | Some("vm"), "map_pages") => Some(StdFn::MapPages),
+            (Some("mem") | Some("vm"), "protect_pages") => Some(StdFn::ProtectPages),
+            (Some("mem") | Some("vm"), "unmap_pages") => Some(StdFn::UnmapPages),
+            (Some("mem") | Some("vm"), "mapped_len") => Some(StdFn::MappedLen),
+            (Some("mem") | Some("vm"), "mapped_read") => Some(StdFn::MappedRead),
+            (Some("mem") | Some("vm"), "mapped_write") => Some(StdFn::MappedWrite),
 
             // Test / Testing / Debug
             (None | Some("test") | Some("testing") | Some("debug"), "assert") => {
@@ -576,6 +621,7 @@ impl StdFn {
             "popcnt", "clz", "ctz", "bswap", "rotl", "rotr", "is_power_of_two",
             "next_pow2", "len", "get_or", "sum", "dot_product", "alloc_buf",
             "buf_write", "buf_read", "buf_len", "buf_copy", "buf_fill", "free_buf",
+            "map_pages", "protect_pages", "unmap_pages", "mapped_len", "mapped_read", "mapped_write",
             "claim_device", "release_device", "mmio_read", "mmio_write",
             "dma_alloc", "dma_read", "dma_write", "dma_submit", "dma_complete", "dma_free",
             "irq_claim", "irq_release", "irq_enable", "irq_disable", "irq_ack", "irq_pending",
@@ -596,7 +642,7 @@ impl StdFn {
     pub fn is_pure(&self) -> bool {
         !matches!(
             self,
-            StdFn::HostCreateNew | StdFn::HostRenameNew | StdFn::HostClockRead | StdFn::HostEnvCount | StdFn::HostEnvAt | StdFn::HostArgCount | StdFn::HostArgAt | StdFn::HostOpen | StdFn::HostReadByte | StdFn::HostWriteByte | StdFn::HostClose | StdFn::HostRead | StdFn::HostWrite | StdFn::HostRun | StdFn::HostChmod | StdFn::HostMkdir | StdFn::HostRemove | StdFn::HostRename | StdFn::HostOpenDir | StdFn::HostReadDir | StdFn::HostLstat | StdFn::HostSeek | StdFn::HostTruncate | StdFn::HostFstat
+            StdFn::LinuxOsFileGuard | StdFn::HostCreateNew | StdFn::HostRenameNew | StdFn::HostClockRead | StdFn::HostEnvCount | StdFn::HostEnvAt | StdFn::HostArgCount | StdFn::HostArgAt | StdFn::HostOpen | StdFn::HostReadByte | StdFn::HostWriteByte | StdFn::HostClose | StdFn::HostRead | StdFn::HostWrite | StdFn::HostRun | StdFn::HostSignal | StdFn::HostPollOne | StdFn::HostPollMany | StdFn::HostSocketOpen | StdFn::HostSocketConnect | StdFn::HostSocketBind | StdFn::HostSocketListen | StdFn::HostSocketAccept | StdFn::HostSocketPair | StdFn::HostSocketOption | StdFn::HostSocketSend | StdFn::HostSocketRecv | StdFn::HostEventfdOpen | StdFn::HostPidfdOpen | StdFn::HostPidfdSendSignal | StdFn::HostChmod | StdFn::HostMkdir | StdFn::HostRemove | StdFn::HostRename | StdFn::HostOpenDir | StdFn::HostReadDir | StdFn::HostLstat | StdFn::HostSeek | StdFn::HostTruncate | StdFn::HostFstat
                 | StdFn::SretStore {..}
                 | StdFn::Print
                 | StdFn::Println
@@ -621,6 +667,7 @@ impl StdFn {
                 | StdFn::AtomicFetchAdd
                 | StdFn::AtomicCas
                 | StdFn::EmptyBuf | StdFn::TryResizeBuf
+                | StdFn::MapPages | StdFn::ProtectPages | StdFn::UnmapPages | StdFn::DropEmptyMappedPages | StdFn::MappedLen | StdFn::MappedRead | StdFn::MappedWrite
                 | StdFn::AllocBuf
                 | StdFn::BufWrite
                 | StdFn::BufCopy

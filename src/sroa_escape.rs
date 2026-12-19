@@ -12,8 +12,9 @@ use crate::stdlib::StdFn;
 /// 2. **SROA**: any `NoEscape` scalar-field `struct` (`let mut v = new Vec2 { x: 1, y: 2 }`) is
 ///    shattered into independent scalar register slots (`v$0`, `v$1`), turning every `FieldLoad`
 ///    and `FieldAssign` into pure zero-memory register operations!
-/// 3. **Small `OwnedBuf` Stack Promotion**: if `let b = alloc_buf(N)` has constant `N <= 64` and
-///    `NoEscape`, replaces heap `mmap`/arena allocation + `free_buf` with a zero-syscall stack array!
+/// 3. **Small `OwnedBuf` Stack Promotion**: if `alloc_buf(N)` is non-escaping and `N` is either
+///    constant or proven within `1..=64` (with all dynamic accesses safe for the minimum length),
+///    replaces heap allocation + `free_buf` with a bounded stack array while preserving runtime length.
 pub fn run_escape_and_sroa(
     func: &mut SirFunc,
     structs: &[StructDef],
@@ -316,39 +317,80 @@ fn rewrite_sroa_stmts(stmts: Vec<SirStmt>, map: &HashMap<usize, Vec<usize>>) -> 
     out
 }
 
+#[derive(Clone)]
+struct SmallBufPromotion {
+    slot: usize,
+    min_len: usize,
+    capacity: usize,
+    requested_len: SirExpr,
+    dynamic_len: bool,
+}
+
 fn promote_non_escaping_small_bufs(func: &mut SirFunc, report: &mut SuperoptReport) {
-    // Collect fixed-size owners in deterministic slot order. Nested allocations
-    // are safe to reuse as one frame-backed array because each Let reinitializes
-    // its storage and the escape check requires all uses to stay local.
-    let mut candidate_sizes = Vec::new();
-    collect_small_buf_allocations(&func.body, &mut candidate_sizes);
-    candidate_sizes.sort_unstable_by_key(|(slot, _)| *slot);
-    if candidate_sizes.is_empty() {
-        return;
+    let mut candidates = Vec::new();
+    collect_small_buf_allocations(&func.body, &func.locals, &mut candidates);
+    candidates.sort_unstable_by_key(|candidate| candidate.slot);
+    let mut allocation_counts = HashMap::new();
+    for candidate in &candidates {
+        *allocation_counts.entry(candidate.slot).or_insert(0usize) += 1;
     }
 
-    for (bslot, len) in candidate_sizes {
-        if !buf_is_strictly_local(&func.body, bslot) {
+    for candidate in candidates {
+        if allocation_counts.get(&candidate.slot) != Some(&1) {
+            continue;
+        }
+        let dynamic_min_len = candidate.dynamic_len.then_some(candidate.min_len);
+        if !buf_is_strictly_local(
+            &func.body, candidate.slot, dynamic_min_len, candidate.min_len, candidate.capacity, &func.locals,
+        ) {
             continue;
         }
         let arr_slot = func.locals.len();
         func.locals.push(LocalSlot {
-            name: format!("__stack_buf_{bslot}"),
-            ty: Type::Array(Box::new(Type::int()), len),
-            qword_count: len,
+            name: format!("__stack_buf_{}", candidate.slot),
+            ty: Type::Array(Box::new(Type::int()), candidate.capacity),
+            qword_count: candidate.capacity,
         });
-        func.locals[bslot].qword_count = 0;
+        let actual_len_slot = if candidate.dynamic_len {
+            let slot = func.locals.len();
+            func.locals.push(LocalSlot {
+                name: format!("__stack_buf_len_{}", candidate.slot),
+                ty: Type::Int(crate::ast::Interval::range(candidate.min_len as i128, candidate.capacity as i128)),
+                qword_count: 1,
+            });
+            Some(slot)
+        } else {
+            None
+        };
+        func.locals[candidate.slot].qword_count = 0;
         let body = std::mem::take(&mut func.body);
-        func.body = rewrite_promoted_buf(body, bslot, arr_slot, len);
+        func.body = rewrite_promoted_buf(
+            body, candidate.slot, arr_slot, candidate.min_len, candidate.capacity,
+            actual_len_slot, candidate.requested_len,
+        );
         report.escape_stack_promotions += 1;
-        report.estimated_cycles_saved += 350; // Eliminated mmap/arena + bounds metadata!
+        report.estimated_cycles_saved += 350;
         report.notes.push(format!(
-            "Escape Analysis: stack-promoted non-escaping `OwnedBuf` (len={len}) with 0 heap overhead"
+            "Escape Analysis: stack-promoted non-escaping `OwnedBuf` (capacity={}, minimum length={}) with 0 heap overhead",
+            candidate.capacity, candidate.min_len
         ));
     }
 }
 
-fn collect_small_buf_allocations(stmts: &[SirStmt], out: &mut Vec<(usize, usize)>) {
+fn buffer_alloc_interval(expr: &SirExpr, locals: &[LocalSlot]) -> Option<crate::ast::Interval> {
+    match expr {
+        SirExpr::Int(value) => Some(crate::ast::Interval::exact(*value)),
+        SirExpr::Var(slot) => match &locals.get(*slot)?.ty {
+            Type::Int(interval) => Some(*interval),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn collect_small_buf_allocations(
+    stmts: &[SirStmt], locals: &[LocalSlot], out: &mut Vec<SmallBufPromotion>,
+) {
     for stmt in stmts {
         match stmt {
             SirStmt::Let {
@@ -359,9 +401,20 @@ fn collect_small_buf_allocations(stmts: &[SirStmt], out: &mut Vec<(usize, usize)
                         args,
                     },
             } if args.len() == 1 => {
-                if let SirExpr::Int(n) = args[0] {
-                    if (1..=64).contains(&n) {
-                        out.push((*slot, n as usize));
+                let interval = buffer_alloc_interval(&args[0], locals);
+                if let Some(interval) = interval {
+                    if interval.lo >= 1 && interval.hi <= 64 && interval.lo <= interval.hi {
+                        if let (Ok(min_len), Ok(capacity)) =
+                            (usize::try_from(interval.lo), usize::try_from(interval.hi))
+                        {
+                            out.push(SmallBufPromotion {
+                                slot: *slot,
+                                min_len,
+                                capacity,
+                                requested_len: args[0].clone(),
+                                dynamic_len: !matches!(args[0], SirExpr::Int(_)),
+                            });
+                        }
                     }
                 }
             }
@@ -370,11 +423,11 @@ fn collect_small_buf_allocations(stmts: &[SirStmt], out: &mut Vec<(usize, usize)
                 else_body,
                 ..
             } => {
-                collect_small_buf_allocations(then_body, out);
-                collect_small_buf_allocations(else_body, out);
+                collect_small_buf_allocations(then_body, locals, out);
+                collect_small_buf_allocations(else_body, locals, out);
             }
             SirStmt::ForRange { body, .. } | SirStmt::While { body, .. } => {
-                collect_small_buf_allocations(body, out);
+                collect_small_buf_allocations(body, locals, out);
             }
             SirStmt::Switch {
                 cases,
@@ -382,13 +435,13 @@ fn collect_small_buf_allocations(stmts: &[SirStmt], out: &mut Vec<(usize, usize)
                 ..
             } => {
                 for (_, body) in cases {
-                    collect_small_buf_allocations(body, out);
+                    collect_small_buf_allocations(body, locals, out);
                 }
-                collect_small_buf_allocations(default_body, out);
+                collect_small_buf_allocations(default_body, locals, out);
             }
             SirStmt::CfgGraph { blocks, .. } => {
                 for block in blocks {
-                    collect_small_buf_allocations(&block.stmts, out);
+                    collect_small_buf_allocations(&block.stmts, locals, out);
                 }
             }
             _ => {}
@@ -396,20 +449,45 @@ fn collect_small_buf_allocations(stmts: &[SirStmt], out: &mut Vec<(usize, usize)
     }
 }
 
-fn buf_is_strictly_local(stmts: &[SirStmt], bslot: usize) -> bool {
-    fn contains_slot(e: &SirExpr, target: usize) -> bool {
-        matches!(e, SirExpr::Var(slot) if *slot == target)
-            || crate::sir_verify::expr_children(e).any(|child| contains_slot(child, target))
+fn access_index_interval(expr: &SirExpr, locals: &[LocalSlot]) -> Option<crate::ast::Interval> {
+    match expr {
+        SirExpr::Int(value) => Some(crate::ast::Interval::exact(*value)),
+        SirExpr::Var(slot) => match &locals.get(*slot)?.ty {
+            Type::Int(interval) => Some(*interval),
+            _ => None,
+        },
+        SirExpr::Binary { op, lhs_iv, rhs_iv, .. } => match op {
+            crate::ast::BinOp::Add => Some(lhs_iv.add(*rhs_iv)),
+            crate::ast::BinOp::Sub => Some(lhs_iv.sub(*rhs_iv)),
+            crate::ast::BinOp::Mul => Some(lhs_iv.mul(*rhs_iv)),
+            // Division may trap (zero divisor or signed overflow); do not use its
+            // abstract range as a proof that a dynamic buffer access is safe.
+            _ => None,
+        },
+        _ => None,
     }
+}
 
-    fn ok_expr(e: &SirExpr, bslot: usize) -> bool {
+fn access_is_safe(index: &SirExpr, min_len: Option<usize>, locals: &[LocalSlot]) -> bool {
+    min_len.is_none_or(|len| {
+        crate::superopt::is_side_effect_free(index)
+            && access_index_interval(index, locals)
+                .is_some_and(|range| range.lo >= 0 && range.hi < len as i128)
+    })
+}
+
+fn buf_is_strictly_local(
+    stmts: &[SirStmt], bslot: usize, min_len: Option<usize>, expected_min_len: usize,
+    capacity: usize, locals: &[LocalSlot],
+) -> bool {
+    fn ok_expr(e: &SirExpr, bslot: usize, min_len: Option<usize>, locals: &[LocalSlot]) -> bool {
         use SirExpr::*;
         match e {
             Var(slot) => *slot != bslot,
             StdCall {
                 func: StdFn::AllocBuf,
                 args,
-            } => args.iter().all(|arg| ok_expr(arg, bslot)),
+            } => args.iter().all(|arg| ok_expr(arg, bslot, min_len, locals)),
             StdCall {
                 func: StdFn::BufLen,
                 args,
@@ -418,26 +496,37 @@ fn buf_is_strictly_local(stmts: &[SirStmt], bslot: usize) -> bool {
                 func: StdFn::BufRead,
                 args,
             } if args.len() == 3 && matches!(args[0], Var(slot) if slot == bslot) => {
-                ok_expr(&args[1], bslot) && ok_expr(&args[2], bslot)
+                access_is_safe(&args[1], min_len, locals)
+                    && min_len.is_none_or(|_| matches!(
+                        args[2], Int(_) | Bool(_) | FloatBits(_) | StrId(_) | Var(_)
+                    ))
+                    && crate::superopt::is_side_effect_free(&args[1])
+                    && crate::superopt::is_side_effect_free(&args[2])
+                    && ok_expr(&args[1], bslot, min_len, locals)
+                    && ok_expr(&args[2], bslot, min_len, locals)
             }
             StdCall {
                 func: StdFn::BufWrite,
                 args,
             } if args.len() == 3 && matches!(args[0], Var(slot) if slot == bslot) => {
-                ok_expr(&args[1], bslot) && ok_expr(&args[2], bslot)
+                access_is_safe(&args[1], min_len, locals)
+                    && crate::superopt::is_side_effect_free(&args[1])
+                    && crate::superopt::is_side_effect_free(&args[2])
+                    && ok_expr(&args[1], bslot, min_len, locals)
+                    && ok_expr(&args[2], bslot, min_len, locals)
             }
             StdCall {
                 func: StdFn::FreeBuf,
                 args,
             } if args.len() == 1 && matches!(args[0], Var(slot) if slot == bslot) => true,
             FieldLoad { base_slot, .. } | Await { future_slot: base_slot } => *base_slot != bslot,
-            Index { base_slot, idx, .. } => *base_slot != bslot && ok_expr(idx, bslot),
+            Index { base_slot, idx, .. } => *base_slot != bslot && ok_expr(idx, bslot, min_len, locals),
             SafeGetOr {
                 base_slot,
                 idx,
                 fallback,
                 ..
-            } => *base_slot != bslot && ok_expr(idx, bslot) && ok_expr(fallback, bslot),
+            } => *base_slot != bslot && ok_expr(idx, bslot, min_len, locals) && ok_expr(fallback, bslot, min_len, locals),
             RuntimeDivMagic {
                 dividend,
                 divisor,
@@ -446,13 +535,13 @@ fn buf_is_strictly_local(stmts: &[SirStmt], bslot: usize) -> bool {
             } => {
                 *mul_slot != bslot
                     && *shift_slot != bslot
-                    && ok_expr(dividend, bslot)
-                    && ok_expr(divisor, bslot)
+                    && ok_expr(dividend, bslot, min_len, locals)
+                    && ok_expr(divisor, bslot, min_len, locals)
             }
             ArrayLit { slot, elems } | StructLit { slot, fields: elems } => {
-                *slot != bslot && elems.iter().all(|elem| ok_expr(elem, bslot))
+                *slot != bslot && elems.iter().all(|elem| ok_expr(elem, bslot, min_len, locals))
             }
-            ArrayRepeat { slot, val, .. } => *slot != bslot && ok_expr(val, bslot),
+            ArrayRepeat { slot, val, .. } => *slot != bslot && ok_expr(val, bslot, min_len, locals),
             ParReduce {
                 iter_slot,
                 start,
@@ -462,20 +551,13 @@ fn buf_is_strictly_local(stmts: &[SirStmt], bslot: usize) -> bool {
                 ..
             } => {
                 *iter_slot != bslot
-                    && ok_expr(start, bslot)
-                    && ok_expr(end, bslot)
-                    && ok_expr(init, bslot)
-                    && ok_expr(body_expr, bslot)
+                    && ok_expr(start, bslot, min_len, locals)
+                    && ok_expr(end, bslot, min_len, locals)
+                    && ok_expr(init, bslot, min_len, locals)
+                    && ok_expr(body_expr, bslot, min_len, locals)
             }
-            other => {
-                let rewrite_recurses = matches!(
-                    other,
-                    Binary { .. } | Unary { .. } | Call { .. } | StdCall { .. }
-                );
-                (rewrite_recurses || !contains_slot(other, bslot))
-                    && crate::sir_verify::expr_children(other)
-                        .all(|child| ok_expr(child, bslot))
-            }
+            other => crate::sir_verify::expr_children(other)
+                .all(|child| ok_expr(child, bslot, min_len, locals)),
         }
     }
 
@@ -484,33 +566,34 @@ fn buf_is_strictly_local(stmts: &[SirStmt], bslot: usize) -> bool {
             if *slot == bslot {
                 matches!(
                     init,
-                    SirExpr::StdCall {
-                        func: StdFn::AllocBuf,
-                        ..
-                    }
+                    SirExpr::StdCall { func: StdFn::AllocBuf, args }
+                        if args.len() == 1
+                            && buffer_alloc_interval(&args[0], locals).is_some_and(|interval|
+                                interval.lo == expected_min_len as i128
+                                    && interval.hi == capacity as i128)
                 )
             } else {
-                ok_expr(init, bslot)
+                ok_expr(init, bslot, min_len, locals)
             }
         }
-        SirStmt::Assign { slot, val } => *slot != bslot && ok_expr(val, bslot),
-        SirStmt::Expr(expr) | SirStmt::Return(Some(expr)) => ok_expr(expr, bslot),
+        SirStmt::Assign { slot, val } => *slot != bslot && ok_expr(val, bslot, min_len, locals),
+        SirStmt::Expr(expr) | SirStmt::Return(Some(expr)) => ok_expr(expr, bslot, min_len, locals),
         SirStmt::IndexAssign {
             base_slot,
             idx,
             val,
-        } => *base_slot != bslot && ok_expr(idx, bslot) && ok_expr(val, bslot),
+        } => *base_slot != bslot && ok_expr(idx, bslot, min_len, locals) && ok_expr(val, bslot, min_len, locals),
         SirStmt::FieldAssign {
             base_slot, val, ..
-        } => *base_slot != bslot && ok_expr(val, bslot),
+        } => *base_slot != bslot && ok_expr(val, bslot, min_len, locals),
         SirStmt::If {
             cond,
             then_body,
             else_body,
         } => {
-            ok_expr(cond, bslot)
-                && buf_is_strictly_local(then_body, bslot)
-                && buf_is_strictly_local(else_body, bslot)
+            ok_expr(cond, bslot, min_len, locals)
+                && buf_is_strictly_local(then_body, bslot, min_len, expected_min_len, capacity, locals)
+                && buf_is_strictly_local(else_body, bslot, min_len, expected_min_len, capacity, locals)
         }
         SirStmt::ForRange {
             iter_slot,
@@ -520,25 +603,25 @@ fn buf_is_strictly_local(stmts: &[SirStmt], bslot: usize) -> bool {
             ..
         } => {
             *iter_slot != bslot
-                && ok_expr(start, bslot)
-                && ok_expr(end, bslot)
-                && buf_is_strictly_local(body, bslot)
+                && ok_expr(start, bslot, min_len, locals)
+                && ok_expr(end, bslot, min_len, locals)
+                && buf_is_strictly_local(body, bslot, min_len, expected_min_len, capacity, locals)
         }
         SirStmt::While { cond, body } => {
-            ok_expr(cond, bslot) && buf_is_strictly_local(body, bslot)
+            ok_expr(cond, bslot, min_len, locals) && buf_is_strictly_local(body, bslot, min_len, expected_min_len, capacity, locals)
         }
         SirStmt::Switch {
             scrut,
             cases,
             default_body,
         } => {
-            ok_expr(scrut, bslot)
-                && cases.iter().all(|(_, body)| buf_is_strictly_local(body, bslot))
-                && buf_is_strictly_local(default_body, bslot)
+            ok_expr(scrut, bslot, min_len, locals)
+                && cases.iter().all(|(_, body)| buf_is_strictly_local(body, bslot, min_len, expected_min_len, capacity, locals))
+                && buf_is_strictly_local(default_body, bslot, min_len, expected_min_len, capacity, locals)
         }
-        SirStmt::TailCallSelf { args } => args.iter().all(|arg| ok_expr(arg, bslot)),
+        SirStmt::TailCallSelf { args } => args.iter().all(|arg| ok_expr(arg, bslot, min_len, locals)),
         SirStmt::Prefetch { base_slot, idx } => {
-            *base_slot != bslot && ok_expr(idx, bslot)
+            *base_slot != bslot && ok_expr(idx, bslot, min_len, locals)
         }
         SirStmt::SimdVecLoop {
             dst_slot,
@@ -553,10 +636,10 @@ fn buf_is_strictly_local(stmts: &[SirStmt], bslot: usize) -> bool {
                 && kind.dyn_len_slot().is_none_or(|slot| slot != bslot)
         }
         SirStmt::CfgGraph { blocks, .. } => blocks.iter().all(|block| {
-            buf_is_strictly_local(&block.stmts, bslot)
+            buf_is_strictly_local(&block.stmts, bslot, min_len, expected_min_len, capacity, locals)
                 && match &block.term {
-                    crate::ast::SirCfgTerm::Branch { cond, .. } => ok_expr(cond, bslot),
-                    crate::ast::SirCfgTerm::Return(Some(expr)) => ok_expr(expr, bslot),
+                    crate::ast::SirCfgTerm::Branch { cond, .. } => ok_expr(cond, bslot, min_len, locals),
+                    crate::ast::SirCfgTerm::Return(Some(expr)) => ok_expr(expr, bslot, min_len, locals),
                     crate::ast::SirCfgTerm::Jump(_)
                     | crate::ast::SirCfgTerm::Return(None)
                     | crate::ast::SirCfgTerm::ExitCfg => true,
@@ -570,59 +653,63 @@ fn rewrite_promoted_buf(
     stmts: Vec<SirStmt>,
     bslot: usize,
     arr_slot: usize,
-    len: usize,
+    min_len: usize,
+    capacity: usize,
+    actual_len_slot: Option<usize>,
+    requested_len: SirExpr,
 ) -> Vec<SirStmt> {
-    fn rw_e(e: SirExpr, bslot: usize, arr_slot: usize, len: usize) -> SirExpr {
+    fn rw_e(
+        e: SirExpr, bslot: usize, arr_slot: usize, min_len: usize,
+        actual_len_slot: Option<usize>, capacity: usize,
+    ) -> SirExpr {
+        use SirExpr::*;
+        let rw = |e: Box<SirExpr>| Box::new(rw_e(*e, bslot, arr_slot, min_len, actual_len_slot, capacity));
+        let rw_vec = |xs: Vec<SirExpr>| xs.into_iter()
+            .map(|x| rw_e(x, bslot, arr_slot, min_len, actual_len_slot, capacity)).collect();
         match e {
-            SirExpr::StdCall {
-                func: StdFn::BufLen,
-                ref args,
-            } if args.len() == 1 && matches!(args[0], SirExpr::Var(s) if s == bslot) => {
-                SirExpr::Int(len as i64)
+            StdCall { func: StdFn::BufLen, args }
+                if args.len() == 1 && matches!(args[0], Var(s) if s == bslot) =>
+            {
+                actual_len_slot.map_or(Int(min_len as i64), Var)
             }
-            SirExpr::StdCall {
-                func: StdFn::BufRead,
-                mut args,
-            } if args.len() == 3 && matches!(args[0], SirExpr::Var(s) if s == bslot) => {
-                let fallback = rw_e(args.pop().unwrap(), bslot, arr_slot, len);
-                let idx = rw_e(args.pop().unwrap(), bslot, arr_slot, len);
-                SirExpr::SafeGetOr {
-                    base_slot: arr_slot,
-                    len,
-                    idx: Box::new(idx),
-                    fallback: Box::new(fallback),
-                }
+            StdCall { func: StdFn::BufRead, args }
+                if args.len() == 3 && matches!(args[0], Var(s) if s == bslot) =>
+            {
+                let mut args = args.into_iter();
+                let _buffer = args.next();
+                let idx = rw_e(args.next().unwrap(), bslot, arr_slot, min_len, actual_len_slot, capacity);
+                let fallback = rw_e(args.next().unwrap(), bslot, arr_slot, min_len, actual_len_slot, capacity);
+                SafeGetOr { base_slot: arr_slot, len: capacity,
+                    idx: Box::new(idx), fallback: Box::new(fallback) }
             }
-            SirExpr::Binary {
-                op,
-                lhs,
-                rhs,
-                lhs_iv,
-                rhs_iv,
-            } => SirExpr::Binary {
-                op,
-                lhs: Box::new(rw_e(*lhs, bslot, arr_slot, len)),
-                rhs: Box::new(rw_e(*rhs, bslot, arr_slot, len)),
-                lhs_iv,
-                rhs_iv,
+            Binary { op, lhs, rhs, lhs_iv, rhs_iv } => Binary {
+                op, lhs: rw(lhs), rhs: rw(rhs), lhs_iv, rhs_iv,
             },
-            SirExpr::Unary { op, expr: a } => SirExpr::Unary {
-                op,
-                expr: Box::new(rw_e(*a, bslot, arr_slot, len)),
+            FloatBin { op, lhs, rhs, fast_math } => FloatBin { op, lhs: rw(lhs), rhs: rw(rhs), fast_math },
+            Unary { op, expr } => Unary { op, expr: rw(expr) },
+            Popcnt(x) => Popcnt(rw(x)), Tzcnt(x) => Tzcnt(rw(x)), Lzcnt(x) => Lzcnt(rw(x)),
+            Bswap(x) => Bswap(rw(x)), Abs(x) => Abs(rw(x)), Blsr(x) => Blsr(rw(x)), Blsi(x) => Blsi(rw(x)),
+            Rotl(a,b) => Rotl(rw(a),rw(b)), Rotr(a,b) => Rotr(rw(a),rw(b)),
+            Min(a,b) => Min(rw(a),rw(b)), Max(a,b) => Max(rw(a),rw(b)), AndNot(a,b) => AndNot(rw(a),rw(b)),
+            Clamp(a,b,c) => Clamp(rw(a),rw(b),rw(c)),
+            Fma { a,b,c } => Fma { a:rw(a),b:rw(b),c:rw(c) },
+            Select { cond,then_val,else_val } => Select { cond:rw(cond),then_val:rw(then_val),else_val:rw(else_val) },
+            ClosedFormLinearSum { start,end,coeff_a,coeff_b } => ClosedFormLinearSum { start:rw(start),end:rw(end),coeff_a,coeff_b },
+            ClosedFormSquareSum { end } => ClosedFormSquareSum { end:rw(end) },
+            ClosedFormXorZeroToN { end } => ClosedFormXorZeroToN { end:rw(end) },
+            Lea { base,index,scale,disp } => Lea { base:base.map(rw),index:rw(index),scale,disp },
+            ArrayLit { slot,elems } => ArrayLit { slot,elems:rw_vec(elems) },
+            ArrayRepeat { slot,val,len } => ArrayRepeat { slot,val:rw(val),len },
+            Index { base_slot,idx,elem_size } => Index { base_slot,idx:rw(idx),elem_size },
+            SafeGetOr { base_slot,len,idx,fallback } => SafeGetOr { base_slot,len,idx:rw(idx),fallback:rw(fallback) },
+            StructLit { slot,fields } => StructLit { slot,fields:rw_vec(fields) },
+            Call { func_name,args } => Call { func_name,args:rw_vec(args) },
+            StdCall { func,args } => StdCall { func,args:rw_vec(args) },
+            RuntimeDivMagic { dividend,divisor,mul_slot,shift_slot } => RuntimeDivMagic {
+                dividend:rw(dividend),divisor:rw(divisor),mul_slot,shift_slot,
             },
-            SirExpr::Call { func_name, args } => SirExpr::Call {
-                func_name,
-                args: args
-                    .into_iter()
-                    .map(|a| rw_e(a, bslot, arr_slot, len))
-                    .collect(),
-            },
-            SirExpr::StdCall { func, args } => SirExpr::StdCall {
-                func,
-                args: args
-                    .into_iter()
-                    .map(|a| rw_e(a, bslot, arr_slot, len))
-                    .collect(),
+            ParReduce { iter_slot,start,end,init,op,body_expr } => ParReduce {
+                iter_slot,start:rw(start),end:rw(end),init:rw(init),op,body_expr:rw(body_expr),
             },
             other => other,
         }
@@ -632,139 +719,71 @@ fn rewrite_promoted_buf(
     for st in stmts {
         match st {
             SirStmt::Let { slot, .. } if slot == bslot => {
-                out.push(SirStmt::Let {
-                    slot: arr_slot,
-                    init: SirExpr::ArrayRepeat {
-                        slot: arr_slot,
-                        val: Box::new(SirExpr::Int(0)),
-                        len,
-                    },
-                });
+                if let Some(len_slot) = actual_len_slot {
+                    out.push(SirStmt::Let { slot: len_slot, init: rw_e(requested_len.clone(), bslot, arr_slot, min_len, actual_len_slot, capacity) });
+                }
+                out.push(SirStmt::Let { slot: arr_slot, init: SirExpr::ArrayRepeat {
+                    slot: arr_slot, val: Box::new(SirExpr::Int(0)), len: capacity,
+                }});
             }
-            SirStmt::Expr(SirExpr::StdCall {
-                func: StdFn::FreeBuf,
-                ref args,
-            }) if args.len() == 1 && matches!(args[0], SirExpr::Var(s) if s == bslot) => {
-                // Elided! Stack frame automatically reclaims stack-promoted buffer!
-            }
-            SirStmt::Expr(SirExpr::StdCall {
-                func: StdFn::BufWrite,
-                mut args,
-            }) if args.len() == 3 && matches!(args[0], SirExpr::Var(s) if s == bslot) => {
-                let val = rw_e(args.pop().unwrap(), bslot, arr_slot, len);
-                let idx = rw_e(args.pop().unwrap(), bslot, arr_slot, len);
-                // Bounds-safe guarded write (matching `buf_write` semantics: ignore if out-of-bounds)
+            SirStmt::Expr(SirExpr::StdCall { func: StdFn::FreeBuf, args })
+                if args.len() == 1 && matches!(args[0], SirExpr::Var(s) if s == bslot) => {}
+            SirStmt::Expr(SirExpr::StdCall { func: StdFn::BufWrite, args })
+                if args.len() == 3 && matches!(args[0], SirExpr::Var(s) if s == bslot) =>
+            {
+                let mut args = args.into_iter(); let _buffer = args.next();
+                let idx = rw_e(args.next().unwrap(), bslot, arr_slot, min_len, actual_len_slot, capacity);
+                let val = rw_e(args.next().unwrap(), bslot, arr_slot, min_len, actual_len_slot, capacity);
+                let len_expr = actual_len_slot.map_or(SirExpr::Int(min_len as i64), SirExpr::Var);
                 let cond = SirExpr::Binary {
                     op: crate::ast::BinOp::And,
-                    lhs: Box::new(SirExpr::Binary {
-                        op: crate::ast::BinOp::Ge,
-                        lhs: Box::new(idx.clone()),
-                        rhs: Box::new(SirExpr::Int(0)),
-                        lhs_iv: crate::ast::Interval::full_i64(),
-                        rhs_iv: crate::ast::Interval::exact(0),
-                    }),
-                    rhs: Box::new(SirExpr::Binary {
-                        op: crate::ast::BinOp::Lt,
-                        lhs: Box::new(idx.clone()),
-                        rhs: Box::new(SirExpr::Int(len as i64)),
-                        lhs_iv: crate::ast::Interval::full_i64(),
-                        rhs_iv: crate::ast::Interval::exact(len as i64),
-                    }),
-                    lhs_iv: crate::ast::Interval::range(0, 1),
-                    rhs_iv: crate::ast::Interval::range(0, 1),
+                    lhs: Box::new(SirExpr::Binary { op: crate::ast::BinOp::Ge,
+                        lhs: Box::new(idx.clone()), rhs: Box::new(SirExpr::Int(0)),
+                        lhs_iv: crate::ast::Interval::full_i64(), rhs_iv: crate::ast::Interval::exact(0) }),
+                    rhs: Box::new(SirExpr::Binary { op: crate::ast::BinOp::Lt,
+                        lhs: Box::new(idx.clone()), rhs: Box::new(len_expr.clone()),
+                        lhs_iv: crate::ast::Interval::full_i64(), rhs_iv: crate::ast::Interval::range(min_len as i128, capacity as i128) }),
+                    lhs_iv: crate::ast::Interval::range(0,1), rhs_iv: crate::ast::Interval::range(0,1),
                 };
-                out.push(SirStmt::If {
-                    cond,
-                    then_body: vec![SirStmt::IndexAssign {
-                        base_slot: arr_slot,
-                        idx,
-                        val,
-                    }],
-                    else_body: Vec::new(),
-                });
+                out.push(SirStmt::If { cond, then_body: vec![SirStmt::IndexAssign { base_slot:arr_slot,idx,val }], else_body:vec![] });
             }
-            SirStmt::Let { slot, init } => out.push(SirStmt::Let {
-                slot,
-                init: rw_e(init, bslot, arr_slot, len),
+            SirStmt::Let { slot,init } => out.push(SirStmt::Let { slot,init:rw_e(init,bslot,arr_slot,min_len,actual_len_slot, capacity) }),
+            SirStmt::Assign { slot,val } => out.push(SirStmt::Assign { slot,val:rw_e(val,bslot,arr_slot,min_len,actual_len_slot, capacity) }),
+            SirStmt::IndexAssign { base_slot,idx,val } => out.push(SirStmt::IndexAssign { base_slot,idx:rw_e(idx,bslot,arr_slot,min_len,actual_len_slot, capacity),val:rw_e(val,bslot,arr_slot,min_len,actual_len_slot, capacity) }),
+            SirStmt::FieldAssign { base_slot,offset_slots,val } => out.push(SirStmt::FieldAssign { base_slot,offset_slots,val:rw_e(val,bslot,arr_slot,min_len,actual_len_slot, capacity) }),
+            SirStmt::Expr(e) => out.push(SirStmt::Expr(rw_e(e,bslot,arr_slot,min_len,actual_len_slot, capacity))),
+            SirStmt::Return(Some(e)) => out.push(SirStmt::Return(Some(rw_e(e,bslot,arr_slot,min_len,actual_len_slot, capacity)))),
+            SirStmt::If { cond,then_body,else_body } => out.push(SirStmt::If {
+                cond:rw_e(cond,bslot,arr_slot,min_len,actual_len_slot, capacity),
+                then_body:rewrite_promoted_buf(then_body,bslot,arr_slot,min_len,capacity,actual_len_slot,requested_len.clone()),
+                else_body:rewrite_promoted_buf(else_body,bslot,arr_slot,min_len,capacity,actual_len_slot,requested_len.clone()),
             }),
-            SirStmt::Assign { slot, val } => out.push(SirStmt::Assign {
-                slot,
-                val: rw_e(val, bslot, arr_slot, len),
+            SirStmt::ForRange { iter_slot,start,end,body,is_parallel } => out.push(SirStmt::ForRange {
+                iter_slot,start:rw_e(start,bslot,arr_slot,min_len,actual_len_slot, capacity),end:rw_e(end,bslot,arr_slot,min_len,actual_len_slot, capacity),
+                body:rewrite_promoted_buf(body,bslot,arr_slot,min_len,capacity,actual_len_slot,requested_len.clone()),is_parallel,
             }),
-            SirStmt::Expr(e) => out.push(SirStmt::Expr(rw_e(e, bslot, arr_slot, len))),
-            SirStmt::Return(Some(e)) => {
-                out.push(SirStmt::Return(Some(rw_e(e, bslot, arr_slot, len))))
-            }
-            SirStmt::If {
-                cond,
-                then_body,
-                else_body,
-            } => out.push(SirStmt::If {
-                cond: rw_e(cond, bslot, arr_slot, len),
-                then_body: rewrite_promoted_buf(then_body, bslot, arr_slot, len),
-                else_body: rewrite_promoted_buf(else_body, bslot, arr_slot, len),
+            SirStmt::While { cond,body } => out.push(SirStmt::While { cond:rw_e(cond,bslot,arr_slot,min_len,actual_len_slot, capacity),
+                body:rewrite_promoted_buf(body,bslot,arr_slot,min_len,capacity,actual_len_slot,requested_len.clone()) }),
+            SirStmt::Switch { scrut,cases,default_body } => out.push(SirStmt::Switch {
+                scrut:rw_e(scrut,bslot,arr_slot,min_len,actual_len_slot, capacity),
+                cases:cases.into_iter().map(|(vals,body)|(vals,rewrite_promoted_buf(body,bslot,arr_slot,min_len,capacity,actual_len_slot,requested_len.clone()))).collect(),
+                default_body:rewrite_promoted_buf(default_body,bslot,arr_slot,min_len,capacity,actual_len_slot,requested_len.clone()),
             }),
-            SirStmt::ForRange {
-                iter_slot,
-                start,
-                end,
-                body,
-                is_parallel,
-            } => out.push(SirStmt::ForRange {
-                iter_slot,
-                start: rw_e(start, bslot, arr_slot, len),
-                end: rw_e(end, bslot, arr_slot, len),
-                body: rewrite_promoted_buf(body, bslot, arr_slot, len),
-                is_parallel,
-            }),
-            SirStmt::While { cond, body } => out.push(SirStmt::While {
-                cond: rw_e(cond, bslot, arr_slot, len),
-                body: rewrite_promoted_buf(body, bslot, arr_slot, len),
-            }),
-            SirStmt::Switch {
-                scrut,
-                cases,
-                default_body,
-            } => out.push(SirStmt::Switch {
-                scrut: rw_e(scrut, bslot, arr_slot, len),
-                cases: cases
-                    .into_iter()
-                    .map(|(values, body)| {
-                        (values, rewrite_promoted_buf(body, bslot, arr_slot, len))
-                    })
-                    .collect(),
-                default_body: rewrite_promoted_buf(default_body, bslot, arr_slot, len),
-            }),
-            SirStmt::CfgGraph { entry, blocks } => out.push(SirStmt::CfgGraph {
-                entry,
-                blocks: blocks
-                    .into_iter()
-                    .map(|block| SirCfgBlock {
-                        id: block.id,
-                        stmts: rewrite_promoted_buf(block.stmts, bslot, arr_slot, len),
-                        term: match block.term {
-                            SirCfgTerm::Branch {
-                                cond,
-                                then_bb,
-                                else_bb,
-                            } => SirCfgTerm::Branch {
-                                cond: rw_e(cond, bslot, arr_slot, len),
-                                then_bb,
-                                else_bb,
-                            },
-                            SirCfgTerm::Return(Some(expr)) => {
-                                SirCfgTerm::Return(Some(rw_e(expr, bslot, arr_slot, len)))
-                            }
-                            other => other,
-                        },
-                    })
-                    .collect(),
-            }),
+            SirStmt::CfgGraph { entry,blocks } => out.push(SirStmt::CfgGraph { entry,blocks:blocks.into_iter().map(|block|SirCfgBlock {
+                id:block.id,stmts:rewrite_promoted_buf(block.stmts,bslot,arr_slot,min_len,capacity,actual_len_slot,requested_len.clone()),
+                term:match block.term {
+                    SirCfgTerm::Branch { cond,then_bb,else_bb } => SirCfgTerm::Branch { cond:rw_e(cond,bslot,arr_slot,min_len,actual_len_slot, capacity),then_bb,else_bb },
+                    SirCfgTerm::Return(Some(e))=>SirCfgTerm::Return(Some(rw_e(e,bslot,arr_slot,min_len,actual_len_slot, capacity))),other=>other,
+                }
+            }).collect() }),
+            SirStmt::TailCallSelf { args } => out.push(SirStmt::TailCallSelf { args:args.into_iter().map(|e|rw_e(e,bslot,arr_slot,min_len,actual_len_slot, capacity)).collect() }),
+            SirStmt::Prefetch { base_slot,idx } => out.push(SirStmt::Prefetch { base_slot,idx:rw_e(idx,bslot,arr_slot,min_len,actual_len_slot, capacity) }),
             other => out.push(other),
         }
     }
     out
 }
+
 
 // ============================================================================
 // 3. CONSTANT-INDEX SMALL ARRAY SROA (`[T; K]`, `1 <= K <= 8` -> CPU REGISTERS)

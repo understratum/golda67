@@ -50,6 +50,7 @@ struct Aarch64Emitter<'a> {
     func_addrs: HashMap<String, usize>,
     call_fixups: Vec<CallFixupA64>,
     slot_offsets: Vec<i32>, // positive byte offset from `x29` (`fp`) or `sp` within frame
+    slot_is_slice: Vec<bool>,
     frame_size: u32,
 }
 
@@ -74,6 +75,7 @@ impl<'a> Aarch64Emitter<'a> {
             func_addrs: HashMap::new(),
             call_fixups: Vec::new(),
             slot_offsets: Vec::new(),
+            slot_is_slice: Vec::new(),
             frame_size: 16,
         }
     }
@@ -105,7 +107,91 @@ impl<'a> Aarch64Emitter<'a> {
 
     fn emit_push_x0(&mut self) {
         // `STR X0, [SP, #-16]!` (maintains strict AArch64 16-byte SP alignment!)
-        self.emit32(0xF81F_0FE0);
+        self.emit_push_reg(0);
+    }
+
+    fn emit_push_reg(&mut self, rt: u8) {
+        // `STR Xt, [SP, #-16]!`
+        self.emit32(0xF81F_0FE0 | u32::from(rt & 31));
+    }
+
+    fn emit_user_call(&mut self, func_name: &str, args: &[SirExpr]) {
+        let callee = self.prog.funcs.iter().find(|candidate| candidate.name == func_name);
+        let mut abi_words = 0usize;
+        for (index, arg) in args.iter().enumerate() {
+            self.emit_expr(arg);
+            self.emit_push_reg(0);
+            abi_words += 1;
+            if callee.and_then(|f| f.params.get(index)).is_some_and(|(_, ty, _)| matches!(ty, crate::ast::Type::Slice { .. })) {
+                self.emit_push_reg(1);
+                abi_words += 1;
+            }
+        }
+        for reg in (0..abi_words.min(8)).rev() { self.emit_pop_reg(reg as u8); }
+        let call_off = self.code.len();
+        self.emit32(0x9400_0000);
+        self.call_fixups.push(CallFixupA64 { instr_byte_offset: call_off, target: func_name.to_string() });
+    }
+
+    fn emit_slice_get(&mut self, args: &[SirExpr], elem_size: u8) {
+        if elem_size != 8 {
+            self.failure = Some("AArch64 target SliceGet currently supports 64-bit elements only".into());
+            self.emit_mov64_imm(0, u64::MAX - 21);
+            return;
+        }
+        self.emit_expr(&args[0]);
+        self.emit_push_reg(0);
+        self.emit_push_reg(1);
+        self.emit_expr(&args[1]);
+        self.emit_mov_reg(2, 0);
+        self.emit_pop_reg(1);
+        self.emit_pop_reg(0);
+        self.emit32(0xF100_005F); // CMP X2, #0
+        let negative = self.code.len(); self.emit32(0x5400_000B); // B.LT invalid
+        self.emit32(0xEB01_005F); // CMP X2, X1
+        let out_of_bounds = self.code.len(); self.emit32(0x5400_0002); // B.HS invalid
+        self.emit32(0xD340_0000 | (61 << 16) | (60 << 10) | (2 << 5) | 2); // LSL X2, X2, #3
+        self.emit32(0xF862_6800); // LDR X0, [X0, X2]
+        let skip_invalid = self.code.len(); self.emit32(0x1400_0000);
+        let invalid = self.code.len(); self.emit_mov64_imm(0, u64::MAX - 21);
+        let end = self.code.len();
+        for (at, cond) in [(negative, 0xB_u32), (out_of_bounds, 0x2_u32)] {
+            let rel = ((invalid as isize - at as isize) / 4) as i32;
+            self.code[at..at + 4].copy_from_slice(&(0x5400_0000 | (((rel as u32) & 0x7FFFF) << 5) | cond).to_le_bytes());
+        }
+        let rel = ((end as isize - skip_invalid as isize) / 4) as i32;
+        self.code[skip_invalid..skip_invalid + 4].copy_from_slice(&(0x1400_0000 | ((rel as u32) & 0x03FF_FFFF)).to_le_bytes());
+    }
+
+    fn emit_page_runtime_call(&mut self, func: StdFn, args: &[SirExpr]) {
+        use StdFn::*;
+        let (target, slice_index) = match func {
+            MapPages => ("__rt_page_map", Some(1)),
+            ProtectPages => ("__rt_page_protect", Some(2)),
+            UnmapPages => ("__rt_page_unmap", Some(1)),
+            MappedLen => ("__rt_page_len", None),
+            MappedRead => ("__rt_page_read", None),
+            MappedWrite => ("__rt_page_write", None),
+            _ => unreachable!("not a page-mapping intrinsic"),
+        };
+        let mut abi_words = 0usize;
+        for (index, arg) in args.iter().enumerate() {
+            self.emit_expr(arg);
+            self.emit_push_reg(0);
+            abi_words += 1;
+            if slice_index == Some(index) {
+                // SliceFromArray returns (ptr,len) in x0/x1. Stack order is
+                // ptr then len so the reverse pop restores consecutive ABI regs.
+                self.emit_push_reg(1);
+                abi_words += 1;
+            }
+        }
+        for reg in (0..abi_words.min(8)).rev() {
+            self.emit_pop_reg(reg as u8);
+        }
+        let call_off = self.code.len();
+        self.emit32(0x9400_0000);
+        self.call_fixups.push(CallFixupA64 { instr_byte_offset: call_off, target: target.to_string() });
     }
 
     fn emit_pop_reg(&mut self, rt: u8) {
@@ -137,7 +223,11 @@ impl<'a> Aarch64Emitter<'a> {
     }
 
     fn emit_program(&mut self) {
-        // `_start`: enable FP FPCR FZ (flush-to-zero) -> `BL main` -> `MOV X8, #94` (`exit_group`) -> `SVC #0`
+        // Retain the Linux entry SP in reserved callee-saved x19. Page helpers
+        // read AT_PAGESZ from the original auxv, so non-4K Linux kernels are
+        // handled without assuming an ABI default page size.
+        self.emit32(0x9100_03F3); // ADD X19, SP, #0
+        // `_start`: `BL main` -> `MOV X8, #94` (`exit_group`) -> `SVC #0`
         let bl_main_off = self.code.len();
         self.emit32(0x9400_0000); // `BL main` placeholder
         self.call_fixups.push(CallFixupA64 {
@@ -151,8 +241,22 @@ impl<'a> Aarch64Emitter<'a> {
         // Builtin `__golda_print_i64_a64`: formats signed `X0` onto stack and invokes `write(1, buf, len)` (`X8 = 64`)
         self.emit_print_i64_helper();
 
-        for func in &self.prog.funcs {
+        let emitted = crate::whole_prog::backend_emit_functions(&self.prog.funcs);
+        for func in self.prog.funcs.iter().filter(|func| emitted.contains(&func.name)) {
             self.emit_function(func);
+        }
+
+        // Page mapping helpers are standalone Linux syscall code generated from
+        // runtime/linux_page_mapping_aarch64.S. Keep them behind use-based
+        // inclusion so unrelated target ELF files do not grow a runtime blob.
+        let used = crate::host_runtime_x86::used(self.prog);
+        if used.iter().any(|name| name.starts_with("__rt_page_")) {
+            while self.code.len() % 16 != 0 { self.emit32(0xD503_201F); }
+            let base = self.code.len();
+            self.code.extend_from_slice(crate::page_mapping_runtime_blobs::AARCH64_TEXT);
+            for (name, offset) in crate::page_mapping_runtime_blobs::AARCH64_SYMBOLS {
+                self.func_addrs.insert(name.to_string(), base + offset);
+            }
         }
 
         // Resolve `BL` 26-bit word-offset fixups + RODATA VADDR fixups!
@@ -234,9 +338,11 @@ impl<'a> Aarch64Emitter<'a> {
 
         // Compute stack offsets starting at `[X29 + 16]`
         self.slot_offsets.clear();
+        self.slot_is_slice.clear();
         let mut cur: i32 = 16;
         for loc in &func.locals {
             self.slot_offsets.push(cur);
+            self.slot_is_slice.push(matches!(&loc.ty, crate::ast::Type::Slice { .. }));
             cur += (loc.qword_count.max(1) as i32) * 8;
         }
         self.frame_size = ((cur as u32) + 15) & !15;
@@ -247,10 +353,18 @@ impl<'a> Aarch64Emitter<'a> {
         self.emit32(0x9100_03FD); // `ADD X29, SP, #0`
 
         let tail_header_off = self.code.len();
-        // Spill incoming AArch64 ABI register arguments `X0..X7` into parameter slots
-        for (idx, (_, _, pslot)) in func.params.iter().enumerate().take(8) {
+        // Spill source parameters according to the AAPCS64 word ABI. Slices
+        // occupy adjacent (ptr,len) registers/stack slots; scalar owners remain
+        // one word and never expose the mapped address to source code.
+        let mut arg_reg = 0usize;
+        for (_, _, pslot) in &func.params {
+            if arg_reg >= 8 { break; }
             let off = self.slot_offsets[*pslot];
-            self.emit_str_fp_off(idx as u8, off);
+            self.emit_str_fp_off(arg_reg as u8, off);
+            if self.slot_is_slice[*pslot] {
+                if arg_reg + 1 < 8 { self.emit_str_fp_off((arg_reg + 1) as u8, off + 8); }
+                arg_reg += 2;
+            } else { arg_reg += 1; }
         }
 
         for st in &func.body {
@@ -295,8 +409,14 @@ impl<'a> Aarch64Emitter<'a> {
         match st {
             SirStmt::Let { slot, init } | SirStmt::Assign { slot, val: init } => {
                 self.emit_expr(init);
-                let off = self.slot_offsets[*slot];
-                self.emit_str_fp_off(0, off);
+                if !matches!(init, SirExpr::ArrayLit { .. } | SirExpr::ArrayRepeat { .. } | SirExpr::StructLit { .. }) {
+                    let off = self.slot_offsets[*slot];
+                    self.emit_str_fp_off(0, off);
+                }
+            }
+            SirStmt::FieldAssign { base_slot, offset_slots, val } => {
+                self.emit_expr(val);
+                self.emit_str_fp_off(0, self.slot_offsets[*base_slot] + (*offset_slots as i32) * 8);
             }
             SirStmt::IndexAssign {
                 base_slot,
@@ -436,14 +556,17 @@ impl<'a> Aarch64Emitter<'a> {
                 self.emit32(0xF8A0_7840);
             }
             SirStmt::TailCallSelf { args } => {
-                for a in args {
+                let mut abi_words=0usize;
+                for (index,a) in args.iter().enumerate() {
                     self.emit_expr(a);
-                    self.emit_push_x0();
+                    self.emit_push_reg(0);
+                    abi_words+=1;
+                    if params.get(index).is_some_and(|(_,ty,_)|matches!(ty,crate::ast::Type::Slice {..})) {
+                        self.emit_push_reg(1);
+                        abi_words+=1;
+                    }
                 }
-                for i in (0..args.len().min(8)).rev() {
-                    self.emit_pop_reg(i as u8);
-                }
-                let _ = params;
+                for i in (0..abi_words.min(8)).rev() { self.emit_pop_reg(i as u8); }
                 let rel_w = ((tail_header as isize) - (self.code.len() as isize)) / 4;
                 self.emit32(0x1400_0000 | ((rel_w as i32 as u32) & 0x03FF_FFFF)); // `B tail_header`
             }
@@ -617,6 +740,19 @@ impl<'a> Aarch64Emitter<'a> {
             SirExpr::Var(s) => {
                 let off = self.slot_offsets[*s];
                 self.emit_ldr_fp_off(0, off);
+                if self.slot_is_slice.get(*s).copied().unwrap_or(false) {
+                    self.emit_ldr_fp_off(1, off + 8);
+                }
+            }
+            SirExpr::FieldLoad { base_slot, offset_slots } => {
+                self.emit_ldr_fp_off(0, self.slot_offsets[*base_slot] + (*offset_slots as i32) * 8);
+            }
+            SirExpr::StructLit { slot, fields } => {
+                let base = self.slot_offsets[*slot];
+                for (index, field) in fields.iter().enumerate() {
+                    self.emit_expr(field);
+                    self.emit_str_fp_off(0, base + index as i32 * 8);
+                }
             }
             SirExpr::ArrayRepeat { slot, val, len } => {
                 self.emit_expr(val);
@@ -742,22 +878,55 @@ impl<'a> Aarch64Emitter<'a> {
                     self.emit32(0x8B01_0000);
                 }
             }
-            SirExpr::Call { func_name, args } => {
-                for a in args {
-                    self.emit_expr(a);
-                    self.emit_push_x0();
-                }
-                for i in (0..args.len().min(8)).rev() {
-                    self.emit_pop_reg(i as u8);
-                }
-                let bl_off = self.code.len();
-                self.emit32(0x9400_0000);
-                self.call_fixups.push(CallFixupA64 {
-                    instr_byte_offset: bl_off,
-                    target: func_name.clone(),
-                });
-            }
+            SirExpr::Call { func_name, args } => self.emit_user_call(func_name, args),
             SirExpr::StdCall { func, args } => match func {
+                StdFn::SretBorrow => {
+                    if let Some(SirExpr::Var(slot)) = args.first() {
+                        self.emit_mov64_imm(0, self.slot_offsets[*slot] as u64);
+                        self.emit32(0x8B00_03A0); // address of the local sret buffer
+                    } else {
+                        self.failure = Some("AArch64 SretBorrow requires local storage".into());
+                        self.emit_mov64_imm(0, 0);
+                    }
+                }
+                StdFn::SretStore { field } => {
+                    self.emit_expr(&args[0]);
+                    self.emit_push_reg(0);
+                    self.emit_expr(&args[1]);
+                    self.emit_mov_reg(1, 0);
+                    self.emit_pop_reg(0);
+                    let imm = (*field as u32) * 8;
+                    if imm < 32768 {
+                        self.emit32(0xF900_0001 | ((imm / 8) << 10)); // STR X1, [X0, #field*8]
+                    } else {
+                        self.failure = Some("AArch64 sret field offset exceeds immediate range".into());
+                    }
+                    self.emit_mov64_imm(0, 0);
+                }
+                StdFn::SliceFromArray => {
+                    if let Some(SirExpr::Var(slot)) = args.first() {
+                        self.emit_mov64_imm(0, self.slot_offsets[*slot] as u64);
+                        self.emit32(0x8B00_03A0); // ADD X0, X29, X0 (array data address)
+                        self.emit_push_x0();
+                        self.emit_expr(&args[1]);
+                        self.emit_mov_reg(1, 0);
+                        self.emit_pop_reg(0);
+                    } else {
+                        self.failure = Some("AArch64 SliceFromArray requires local array storage".into());
+                        self.emit_mov64_imm(0, 0);
+                        self.emit_mov64_imm(1, 0);
+                    }
+                }
+                StdFn::SliceGet { elem_size, .. } => self.emit_slice_get(args, *elem_size),
+                StdFn::MapPages | StdFn::ProtectPages | StdFn::UnmapPages | StdFn::MappedLen | StdFn::MappedRead | StdFn::MappedWrite => {
+                    self.emit_page_runtime_call(*func, args);
+                }
+                StdFn::DropEmptyMappedPages => {
+                    self.emit_expr(&args[0]);
+                    self.emit32(0xB400_0040); // CBZ X0, skip invariant trap
+                    self.emit32(0xD420_0000); // BRK #0 for nonempty inactive owner
+                    self.emit_mov64_imm(0, 0);
+                }
                 StdFn::Println | StdFn::PrintInt => {
                     if let Some(SirExpr::StrId(sid)) = args.first() {
                         let (_soff, slen) = self.str_offsets[*sid];

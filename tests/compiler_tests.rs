@@ -239,6 +239,49 @@ fn test_refinement_types_and_compile_time_overflow() {
 }
 
 #[test]
+fn test_bounded_dynamic_owned_buf_stack_promotion_preserves_runtime_length() {
+    let src = r#"
+fn exercise(n: int[1..8]) -> int {
+    let buffer = alloc_buf(n)
+    buf_write(buffer, 0, 7)
+    let actual = buf_len(buffer)
+    let value = buf_read(buffer, 0, -1)
+    free_buf(buffer)
+    return actual + value
+}
+fn unsafe_index(n: int[1..8]) -> int {
+    let buffer = alloc_buf(n)
+    let value = buf_read(buffer, 1, -3)
+    free_buf(buffer)
+    return value
+}
+fn main() -> int { return exercise(5) + unsafe_index(1) }
+"#;
+    let mut program = golda::frontend::SinglePassCompiler::new(src, TargetOs::LinuxX86_64)
+        .compile_unoptimized()
+        .unwrap();
+    let before = golda::memory_oracle::execute(&program, &[], Default::default()).unwrap();
+    assert_eq!(before.return_code, 9);
+    assert_eq!(before.allocations, 2);
+
+    let structs = program.structs.clone();
+    let exercise = program.funcs.iter_mut().find(|func| func.name == "exercise").unwrap();
+    let mut report = golda::ast::SuperoptReport::default();
+    golda::sroa_escape::run_escape_and_sroa(exercise, &structs, &mut report);
+    assert_eq!(report.escape_stack_promotions, 1);
+
+    let unsafe_index = program.funcs.iter_mut().find(|func| func.name == "unsafe_index").unwrap();
+    let mut unsafe_report = golda::ast::SuperoptReport::default();
+    golda::sroa_escape::run_escape_and_sroa(unsafe_index, &structs, &mut unsafe_report);
+    assert_eq!(unsafe_report.escape_stack_promotions, 0);
+
+    golda::sir_verify::verify_program(&program).unwrap();
+    let after = golda::memory_oracle::execute(&program, &[], Default::default()).unwrap();
+    assert_eq!(after.return_code, before.return_code);
+    assert_eq!(after.allocations, 1, "unsafe-length access must retain heap allocation");
+}
+
+#[test]
 fn test_small_owned_buf_allocated_in_loop_is_stack_promoted() {
     let src = r#"
 fn repeated(n: int) -> int {
@@ -2201,8 +2244,9 @@ fn test_v05_zero_bloat_lazy_std_and_all_63_types() {
     let mut all_types_src = String::from("import std.*\nfn main() -> int {\n");
     for m in golda::std_catalog::STD_MODULES {
         for &ty_name in m.exported_types {
+            let minimum_size = if ty_name == "Ipv4Endpoint" { 6 } else { 8 };
             all_types_src.push_str(&format!(
-                "    @comptime_assert(@has_type(\"{ty_name}\"))\n    assert(@size_of(std.{ty_name}) >= 8)\n    assert(@size_of({ty_name}) == @size_of(std.{ty_name}))\n"
+                "    @comptime_assert(@has_type(\"{ty_name}\"))\n    assert(@size_of(std.{ty_name}) >= {minimum_size})\n    assert(@size_of({ty_name}) == @size_of(std.{ty_name}))\n"
             ));
         }
     }

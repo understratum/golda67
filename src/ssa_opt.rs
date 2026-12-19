@@ -2371,7 +2371,7 @@ fn collect_expr_mem_mutations(e: &SirExpr, num_locals: usize, mems: &mut HashSet
             }
         }
         SirExpr::StdCall {
-            func: StdFn::TryResizeBuf | StdFn::HostClockRead | StdFn::HostFstat | StdFn::HostLstat | StdFn::HostReadDir | StdFn::HostRead | StdFn::SretStore { .. } | StdFn::SliceSet { .. },
+            func: StdFn::TryResizeBuf | StdFn::MapPages | StdFn::ProtectPages | StdFn::UnmapPages | StdFn::HostClockRead | StdFn::HostFstat | StdFn::HostLstat | StdFn::HostReadDir | StdFn::HostRead | StdFn::SretStore { .. } | StdFn::SliceSet { .. },
             args,
         } => {
             // Mutating through a slice variable may alias any local array/buffer in scope!

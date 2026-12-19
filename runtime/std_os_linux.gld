@@ -1,0 +1,1068 @@
+// Generated Linux syscall-number constants from Linux UAPI headers 6.1.174.
+// Source tables: x86_64 asm/unistd_64.h; 64-bit asm-generic/unistd.h.
+// AArch64 and RISC-V64 use asm-generic syscall numbering. -1 means absent on target.
+// These constants describe numbers only; they do not provide a raw syscall escape hatch.
+const __STD_OS_LINUX_UAPI_VERSION_MAJOR: int = 6
+const __STD_OS_LINUX_UAPI_VERSION_MINOR: int = 1
+const __STD_OS_LINUX_UAPI_VERSION_PATCH: int = 174
+const __STD_OS_LINUX_X86_64_SYSCALL_COUNT: int = 362
+const __STD_OS_LINUX_GENERIC_64_SYSCALL_COUNT: int = 299
+const __STD_OS_LINUX_X86_64_SYSCALL_MAX: int = 450
+const __STD_OS_LINUX_GENERIC_64_SYSCALL_MAX: int = 450
+const __STD_OS_LINUX_PROT_NONE: int = 0
+const __STD_OS_PROT_READ: int = 1
+const __STD_OS_PROT_WRITE: int = 2
+const __STD_OS_PROT_EXEC: int = 4
+const __STD_OS_MAP_SHARED: int = 1
+const __STD_OS_MAP_PRIVATE: int = 2
+const __STD_OS_MAP_FIXED: int = 16
+const __STD_OS_MAP_ANONYMOUS: int = 32
+const __STD_OS_MAP_STACK: int = 131072
+const __STD_OS_MAP_FIXED_NOREPLACE: int = 1048576
+const __STD_OS_O_RDONLY: int = 0
+const __STD_OS_O_WRONLY: int = 1
+const __STD_OS_O_RDWR: int = 2
+const __STD_OS_O_CREAT: int = 64
+const __STD_OS_O_EXCL: int = 128
+const __STD_OS_O_NOCTTY: int = 256
+const __STD_OS_O_TRUNC: int = 512
+const __STD_OS_O_APPEND: int = 1024
+const __STD_OS_O_NONBLOCK: int = 2048
+const __STD_OS_O_DIRECTORY: int = 65536
+const __STD_OS_O_NOFOLLOW: int = 131072
+const __STD_OS_O_CLOEXEC: int = 524288
+const __STD_OS_O_PATH: int = 2097152
+const __STD_OS_O_TMPFILE: int = 4259840
+const __STD_OS_AT_FDCWD: int = -100
+const __STD_OS_AT_SYMLINK_NOFOLLOW: int = 256
+const __STD_OS_AT_REMOVEDIR: int = 512
+const __STD_OS_AT_EACCESS: int = 512
+const __STD_OS_AT_SYMLINK_FOLLOW: int = 1024
+const __STD_OS_AT_NO_AUTOMOUNT: int = 2048
+const __STD_OS_AT_EMPTY_PATH: int = 4096
+const __STD_OS_AT_STATX_SYNC_TYPE: int = 24576
+const __STD_OS_AT_STATX_SYNC_AS_STAT: int = 0
+const __STD_OS_AT_STATX_FORCE_SYNC: int = 8192
+const __STD_OS_AT_STATX_DONT_SYNC: int = 16384
+const __STD_OS_AT_RECURSIVE: int = 32768
+const __STD_OS_SEEK_SET: int = 0
+const __STD_OS_SEEK_CUR: int = 1
+const __STD_OS_SEEK_END: int = 2
+const __STD_OS_SEEK_DATA: int = 3
+const __STD_OS_SEEK_HOLE: int = 4
+const __STD_OS_EPERM: int = 1
+const __STD_OS_ENOENT: int = 2
+const __STD_OS_ESRCH: int = 3
+const __STD_OS_EINTR: int = 4
+const __STD_OS_EIO: int = 5
+const __STD_OS_ENXIO: int = 6
+const __STD_OS_E2BIG: int = 7
+const __STD_OS_ENOEXEC: int = 8
+const __STD_OS_EBADF: int = 9
+const __STD_OS_ECHILD: int = 10
+const __STD_OS_EAGAIN: int = 11
+const __STD_OS_ENOMEM: int = 12
+const __STD_OS_EACCES: int = 13
+const __STD_OS_EFAULT: int = 14
+const __STD_OS_EBUSY: int = 16
+const __STD_OS_EEXIST: int = 17
+const __STD_OS_EXDEV: int = 18
+const __STD_OS_ENODEV: int = 19
+const __STD_OS_ENOTDIR: int = 20
+const __STD_OS_EISDIR: int = 21
+const __STD_OS_EINVAL: int = 22
+const __STD_OS_ENFILE: int = 23
+const __STD_OS_EMFILE: int = 24
+const __STD_OS_ENOTTY: int = 25
+const __STD_OS_ETXTBSY: int = 26
+const __STD_OS_EFBIG: int = 27
+const __STD_OS_ENOSPC: int = 28
+const __STD_OS_ESPIPE: int = 29
+const __STD_OS_EROFS: int = 30
+const __STD_OS_EMLINK: int = 31
+const __STD_OS_EPIPE: int = 32
+const __STD_OS_EDOM: int = 33
+const __STD_OS_ERANGE: int = 34
+const __STD_OS_ENOSYS: int = 38
+const __STD_OS_ENOTEMPTY: int = 39
+const __STD_OS_ELOOP: int = 40
+const __STD_OS_ENOMSG: int = 42
+const __STD_OS_EIDRM: int = 43
+const __STD_OS_EOVERFLOW: int = 75
+const __STD_OS_ENOTSOCK: int = 88
+const __STD_OS_EOPNOTSUPP: int = 95
+const __STD_OS_ETIMEDOUT: int = 110
+const __STD_OS_ECONNREFUSED: int = 111
+const __STD_OS_EINPROGRESS: int = 115
+const __STD_OS_SIGHUP: int = 1
+const __STD_OS_SIGINT: int = 2
+const __STD_OS_SIGQUIT: int = 3
+const __STD_OS_SIGILL: int = 4
+const __STD_OS_SIGTRAP: int = 5
+const __STD_OS_SIGABRT: int = 6
+const __STD_OS_SIGBUS: int = 7
+const __STD_OS_SIGFPE: int = 8
+const __STD_OS_SIGKILL: int = 9
+const __STD_OS_SIGUSR1: int = 10
+const __STD_OS_SIGSEGV: int = 11
+const __STD_OS_SIGUSR2: int = 12
+const __STD_OS_SIGPIPE: int = 13
+const __STD_OS_SIGALRM: int = 14
+const __STD_OS_SIGTERM: int = 15
+const __STD_OS_SIGSTKFLT: int = 16
+const __STD_OS_SIGCHLD: int = 17
+const __STD_OS_SIGCONT: int = 18
+const __STD_OS_SIGSTOP: int = 19
+const __STD_OS_SIGTSTP: int = 20
+const __STD_OS_SIGTTIN: int = 21
+const __STD_OS_SIGTTOU: int = 22
+const __STD_OS_SIGURG: int = 23
+const __STD_OS_SIGXCPU: int = 24
+const __STD_OS_SIGXFSZ: int = 25
+const __STD_OS_SIGVTALRM: int = 26
+const __STD_OS_SIGPROF: int = 27
+const __STD_OS_SIGWINCH: int = 28
+const __STD_OS_SIGIO: int = 29
+const __STD_OS_SIGPWR: int = 30
+const __STD_OS_SIGSYS: int = 31
+const __STD_OS_SIGIOT: int = 6
+const __STD_OS_SIGPOLL: int = 29
+const __STD_OS_SIGUNUSED: int = 31
+const __STD_OS_SIGRTMIN: int = 32
+const __STD_OS_SIGRTMAX: int = 64
+const __STD_OS_CLOCK_MONOTONIC: int = 1
+const __STD_OS_CLOCK_BOOTTIME: int = 7
+const __STD_OS_AF_UNIX: int = 1
+const __STD_OS_AF_INET: int = 2
+const __STD_OS_AF_INET6: int = 10
+const __STD_OS_SOCK_STREAM: int = 1
+const __STD_OS_SOCK_DGRAM: int = 2
+const __STD_OS_SOCK_RAW: int = 3
+const __STD_OS_SOCK_NONBLOCK: int = 2048
+const __STD_OS_SOCK_CLOEXEC: int = 524288
+const __STD_OS_EFD_SEMAPHORE: int = 1
+const __STD_OS_EFD_NONBLOCK: int = 2048
+const __STD_OS_EFD_CLOEXEC: int = 524288
+const __STD_OS_CAP_CHOWN: int = 0
+const __STD_OS_CAP_DAC_OVERRIDE: int = 1
+const __STD_OS_CAP_DAC_READ_SEARCH: int = 2
+const __STD_OS_CAP_FOWNER: int = 3
+const __STD_OS_CAP_FSETID: int = 4
+const __STD_OS_CAP_KILL: int = 5
+const __STD_OS_CAP_SETGID: int = 6
+const __STD_OS_CAP_SETUID: int = 7
+const __STD_OS_CAP_SETPCAP: int = 8
+const __STD_OS_CAP_LINUX_IMMUTABLE: int = 9
+const __STD_OS_CAP_NET_BIND_SERVICE: int = 10
+const __STD_OS_CAP_NET_BROADCAST: int = 11
+const __STD_OS_CAP_NET_ADMIN: int = 12
+const __STD_OS_CAP_NET_RAW: int = 13
+const __STD_OS_CAP_IPC_LOCK: int = 14
+const __STD_OS_CAP_IPC_OWNER: int = 15
+const __STD_OS_CAP_SYS_MODULE: int = 16
+const __STD_OS_CAP_SYS_RAWIO: int = 17
+const __STD_OS_CAP_SYS_CHROOT: int = 18
+const __STD_OS_CAP_SYS_PTRACE: int = 19
+const __STD_OS_CAP_SYS_PACCT: int = 20
+const __STD_OS_CAP_SYS_ADMIN: int = 21
+const __STD_OS_CAP_SYS_BOOT: int = 22
+const __STD_OS_CAP_SYS_NICE: int = 23
+const __STD_OS_CAP_SYS_RESOURCE: int = 24
+const __STD_OS_CAP_SYS_TIME: int = 25
+const __STD_OS_CAP_SYS_TTY_CONFIG: int = 26
+const __STD_OS_CAP_MKNOD: int = 27
+const __STD_OS_CAP_LEASE: int = 28
+const __STD_OS_CAP_AUDIT_WRITE: int = 29
+const __STD_OS_CAP_AUDIT_CONTROL: int = 30
+const __STD_OS_CAP_SETFCAP: int = 31
+const __STD_OS_CAP_MAC_OVERRIDE: int = 32
+const __STD_OS_CAP_MAC_ADMIN: int = 33
+const __STD_OS_CAP_SYSLOG: int = 34
+const __STD_OS_CAP_WAKE_ALARM: int = 35
+const __STD_OS_CAP_BLOCK_SUSPEND: int = 36
+const __STD_OS_CAP_AUDIT_READ: int = 37
+const __STD_OS_CAP_PERFMON: int = 38
+const __STD_OS_CAP_BPF: int = 39
+const __STD_OS_CAP_CHECKPOINT_RESTORE: int = 40
+const __STD_OS_CAP_LAST_CAP: int = 40
+const __STD_OS_IN_ACCESS: int = 1
+const __STD_OS_IN_MODIFY: int = 2
+const __STD_OS_IN_ATTRIB: int = 4
+const __STD_OS_IN_CLOSE_WRITE: int = 8
+const __STD_OS_IN_CLOSE_NOWRITE: int = 16
+const __STD_OS_IN_OPEN: int = 32
+const __STD_OS_IN_MOVED_FROM: int = 64
+const __STD_OS_IN_MOVED_TO: int = 128
+const __STD_OS_IN_CREATE: int = 256
+const __STD_OS_IN_DELETE: int = 512
+const __STD_OS_IN_DELETE_SELF: int = 1024
+const __STD_OS_IN_MOVE_SELF: int = 2048
+const __STD_OS_IN_UNMOUNT: int = 8192
+const __STD_OS_IN_Q_OVERFLOW: int = 16384
+const __STD_OS_IN_IGNORED: int = 32768
+const __STD_OS_IN_ONLYDIR: int = 16777216
+const __STD_OS_IN_DONT_FOLLOW: int = 33554432
+const __STD_OS_IN_EXCL_UNLINK: int = 67108864
+const __STD_OS_IN_MASK_CREATE: int = 268435456
+const __STD_OS_IN_MASK_ADD: int = 536870912
+const __STD_OS_IN_ISDIR: int = 1073741824
+const __STD_OS_IN_ONESHOT: int = 2147483648
+const __STD_OS_IN_CLOEXEC: int = 524288
+const __STD_OS_IN_NONBLOCK: int = 2048
+const __STD_OS_IN_CLOSE: int = 24
+const __STD_OS_IN_MOVE: int = 192
+const __STD_OS_IN_ALL_EVENTS: int = 4095
+const __STD_OS_PIDFD_NONBLOCK: int = 2048
+const __STD_OS_MFD_CLOEXEC: int = 1
+const __STD_OS_MFD_ALLOW_SEALING: int = 2
+const __STD_OS_MFD_HUGETLB: int = 4
+const __STD_OS_MFD_HUGE_SHIFT: int = 26
+const __STD_OS_MFD_HUGE_MASK: int = 63
+const __STD_OS_MFD_HUGE_64KB: int = 1073741824
+const __STD_OS_MFD_HUGE_512KB: int = 1275068416
+const __STD_OS_MFD_HUGE_1MB: int = 1342177280
+const __STD_OS_MFD_HUGE_2MB: int = 1409286144
+const __STD_OS_MFD_HUGE_8MB: int = 1543503872
+const __STD_OS_MFD_HUGE_16MB: int = 1610612736
+const __STD_OS_MFD_HUGE_32MB: int = 1677721600
+const __STD_OS_MFD_HUGE_256MB: int = 1879048192
+const __STD_OS_MFD_HUGE_512MB: int = 1946157056
+const __STD_OS_MFD_HUGE_1GB: int = 2013265920
+const __STD_OS_MFD_HUGE_2GB: int = 2080374784
+const __STD_OS_MFD_HUGE_16GB: int = 2281701376
+const __STD_OS_F_SETLEASE: int = 1024
+const __STD_OS_F_GETLEASE: int = 1025
+const __STD_OS_F_NOTIFY: int = 1026
+const __STD_OS_F_CANCELLK: int = 1029
+const __STD_OS_F_DUPFD_CLOEXEC: int = 1030
+const __STD_OS_F_SETPIPE_SZ: int = 1031
+const __STD_OS_F_GETPIPE_SZ: int = 1032
+const __STD_OS_F_ADD_SEALS: int = 1033
+const __STD_OS_F_GET_SEALS: int = 1034
+const __STD_OS_F_SEAL_SEAL: int = 1
+const __STD_OS_F_SEAL_SHRINK: int = 2
+const __STD_OS_F_SEAL_GROW: int = 4
+const __STD_OS_F_SEAL_WRITE: int = 8
+const __STD_OS_F_SEAL_FUTURE_WRITE: int = 16
+const __STD_OS_F_GET_RW_HINT: int = 1035
+const __STD_OS_F_SET_RW_HINT: int = 1036
+const __STD_OS_F_GET_FILE_RW_HINT: int = 1037
+const __STD_OS_F_SET_FILE_RW_HINT: int = 1038
+const __STD_OS_RWH_WRITE_LIFE_NOT_SET: int = 0
+const __STD_OS_RWH_WRITE_LIFE_NONE: int = 1
+const __STD_OS_RWH_WRITE_LIFE_SHORT: int = 2
+const __STD_OS_RWH_WRITE_LIFE_MEDIUM: int = 3
+const __STD_OS_RWH_WRITE_LIFE_LONG: int = 4
+const __STD_OS_RWH_WRITE_LIFE_EXTREME: int = 5
+const __STD_OS_RWF_WRITE_LIFE_NOT_SET: int = 0
+const __STD_OS_DN_ACCESS: int = 1
+const __STD_OS_DN_MODIFY: int = 2
+const __STD_OS_DN_CREATE: int = 4
+const __STD_OS_DN_DELETE: int = 8
+const __STD_OS_DN_RENAME: int = 16
+const __STD_OS_DN_ATTRIB: int = 32
+const __STD_OS_DN_MULTISHOT: int = 2147483648
+const __STD_OS_SECCOMP_MODE_DISABLED: int = 0
+const __STD_OS_SECCOMP_MODE_STRICT: int = 1
+const __STD_OS_SECCOMP_MODE_FILTER: int = 2
+const __STD_OS_SECCOMP_SET_MODE_STRICT: int = 0
+const __STD_OS_SECCOMP_SET_MODE_FILTER: int = 1
+const __STD_OS_SECCOMP_GET_ACTION_AVAIL: int = 2
+const __STD_OS_SECCOMP_GET_NOTIF_SIZES: int = 3
+const __STD_OS_SECCOMP_FILTER_FLAG_TSYNC: int = 1
+const __STD_OS_SECCOMP_FILTER_FLAG_LOG: int = 2
+const __STD_OS_SECCOMP_FILTER_FLAG_SPEC_ALLOW: int = 4
+const __STD_OS_SECCOMP_FILTER_FLAG_NEW_LISTENER: int = 8
+const __STD_OS_SECCOMP_FILTER_FLAG_TSYNC_ESRCH: int = 16
+const __STD_OS_SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV: int = 32
+const __STD_OS_SECCOMP_RET_KILL_PROCESS: int = 2147483648
+const __STD_OS_SECCOMP_RET_KILL_THREAD: int = 0
+const __STD_OS_SECCOMP_RET_KILL: int = 0
+const __STD_OS_SECCOMP_RET_TRAP: int = 196608
+const __STD_OS_SECCOMP_RET_ERRNO: int = 327680
+const __STD_OS_SECCOMP_RET_USER_NOTIF: int = 2143289344
+const __STD_OS_SECCOMP_RET_TRACE: int = 2146435072
+const __STD_OS_SECCOMP_RET_LOG: int = 2147221504
+const __STD_OS_SECCOMP_RET_ALLOW: int = 2147418112
+const __STD_OS_SECCOMP_RET_ACTION_FULL: int = 4294901760
+const __STD_OS_SECCOMP_RET_ACTION: int = 2147418112
+const __STD_OS_SECCOMP_RET_DATA: int = 65535
+const __STD_OS_SECCOMP_USER_NOTIF_FLAG_CONTINUE: int = 1
+const __STD_OS_SECCOMP_ADDFD_FLAG_SETFD: int = 1
+const __STD_OS_SECCOMP_ADDFD_FLAG_SEND: int = 2
+const __STD_OS_SECCOMP_IOC_MAGIC: int = 33
+const __STD_OS_SOL_SOCKET: int = 1
+const __STD_OS_SO_REUSEADDR: int = 2
+const __STD_OS_SO_KEEPALIVE: int = 9
+const __STD_OS_TCP_NODELAY: int = 1
+const __STD_OS_MSG_NOSIGNAL: int = 16384
+const __STD_OS_IPPROTO_IP: int = 0
+const __STD_OS_IPPROTO_TCP: int = 6
+const __STD_OS_IPPROTO_UDP: int = 17
+const __STD_OS_WNOHANG: int = 1
+const __STD_OS_WUNTRACED: int = 2
+const __STD_OS_WCONTINUED: int = 8
+const __STD_OS_F_DUPFD: int = 0
+const __STD_OS_F_GETFD: int = 1
+const __STD_OS_F_SETFD: int = 2
+const __STD_OS_F_GETFL: int = 3
+const __STD_OS_F_SETFL: int = 4
+const __STD_OS_FD_CLOEXEC: int = 1
+const __STD_OS_POLLIN: int = 1
+const __STD_OS_POLLPRI: int = 2
+const __STD_OS_POLLOUT: int = 4
+const __STD_OS_POLLERR: int = 8
+const __STD_OS_POLLHUP: int = 16
+const __STD_OS_POLLNVAL: int = 32
+const __STD_OS_EPOLLIN: int = 1
+const __STD_OS_EPOLLPRI: int = 2
+const __STD_OS_EPOLLOUT: int = 4
+const __STD_OS_EPOLLERR: int = 8
+const __STD_OS_EPOLLHUP: int = 16
+const __STD_OS_EPOLLET: int = 2147483648
+const __STD_OS_EPOLLONESHOT: int = 1073741824
+const __STD_OS_EPOLLRDHUP: int = 8192
+const __STD_OS_MS_RDONLY: int = 1
+const __STD_OS_MS_NOSUID: int = 2
+const __STD_OS_MS_NODEV: int = 4
+const __STD_OS_MS_NOEXEC: int = 8
+const __STD_OS_MS_SYNCHRONOUS: int = 16
+const __STD_OS_MS_REMOUNT: int = 32
+const __STD_OS_MS_MANDLOCK: int = 64
+const __STD_OS_MS_DIRSYNC: int = 128
+const __STD_OS_MS_NOATIME: int = 1024
+const __STD_OS_MS_NODIRATIME: int = 2048
+const __STD_OS_MS_BIND: int = 4096
+const __STD_OS_MS_MOVE: int = 8192
+const __STD_OS_MS_REC: int = 16384
+const __STD_OS_MS_SILENT: int = 32768
+const __STD_OS_SYS_IO_SETUP: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 206 } else { 0 } } else { -1 }
+const __STD_OS_SYS_READ: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 0 } else { 63 } } else { -1 }
+const __STD_OS_SYS_IO_DESTROY: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 207 } else { 1 } } else { -1 }
+const __STD_OS_SYS_WRITE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 1 } else { 64 } } else { -1 }
+const __STD_OS_SYS_IO_SUBMIT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 209 } else { 2 } } else { -1 }
+const __STD_OS_SYS_OPEN: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 2 } else { -1 } } else { -1 }
+const __STD_OS_SYS_CLOSE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 3 } else { 57 } } else { -1 }
+const __STD_OS_SYS_IO_CANCEL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 210 } else { 3 } } else { -1 }
+const __STD_OS_SYS_IO_GETEVENTS: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 208 } else { 4 } } else { -1 }
+const __STD_OS_SYS_STAT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 4 } else { -1 } } else { -1 }
+const __STD_OS_SYS_FSTAT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 5 } else { -1 } } else { -1 }
+const __STD_OS_SYS_SETXATTR: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 188 } else { 5 } } else { -1 }
+const __STD_OS_SYS_LSETXATTR: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 189 } else { 6 } } else { -1 }
+const __STD_OS_SYS_LSTAT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 6 } else { -1 } } else { -1 }
+const __STD_OS_SYS_FSETXATTR: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 190 } else { 7 } } else { -1 }
+const __STD_OS_SYS_POLL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 7 } else { -1 } } else { -1 }
+const __STD_OS_SYS_GETXATTR: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 191 } else { 8 } } else { -1 }
+const __STD_OS_SYS_LSEEK: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 8 } else { 62 } } else { -1 }
+const __STD_OS_SYS_LGETXATTR: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 192 } else { 9 } } else { -1 }
+const __STD_OS_SYS_MMAP: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 9 } else { 222 } } else { -1 }
+const __STD_OS_SYS_FGETXATTR: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 193 } else { 10 } } else { -1 }
+const __STD_OS_SYS_MPROTECT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 10 } else { 226 } } else { -1 }
+const __STD_OS_SYS_LISTXATTR: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 194 } else { 11 } } else { -1 }
+const __STD_OS_SYS_MUNMAP: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 11 } else { 215 } } else { -1 }
+const __STD_OS_SYS_BRK: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 12 } else { 214 } } else { -1 }
+const __STD_OS_SYS_LLISTXATTR: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 195 } else { 12 } } else { -1 }
+const __STD_OS_SYS_FLISTXATTR: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 196 } else { 13 } } else { -1 }
+const __STD_OS_SYS_RT_SIGACTION: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 13 } else { 134 } } else { -1 }
+const __STD_OS_SYS_REMOVEXATTR: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 197 } else { 14 } } else { -1 }
+const __STD_OS_SYS_RT_SIGPROCMASK: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 14 } else { 135 } } else { -1 }
+const __STD_OS_SYS_LREMOVEXATTR: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 198 } else { 15 } } else { -1 }
+const __STD_OS_SYS_RT_SIGRETURN: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 15 } else { 139 } } else { -1 }
+const __STD_OS_SYS_FREMOVEXATTR: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 199 } else { 16 } } else { -1 }
+const __STD_OS_SYS_IOCTL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 16 } else { 29 } } else { -1 }
+const __STD_OS_SYS_GETCWD: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 79 } else { 17 } } else { -1 }
+const __STD_OS_SYS_PREAD64: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 17 } else { 67 } } else { -1 }
+const __STD_OS_SYS_LOOKUP_DCOOKIE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 212 } else { 18 } } else { -1 }
+const __STD_OS_SYS_PWRITE64: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 18 } else { 68 } } else { -1 }
+const __STD_OS_SYS_EVENTFD2: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 290 } else { 19 } } else { -1 }
+const __STD_OS_SYS_READV: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 19 } else { 65 } } else { -1 }
+const __STD_OS_SYS_EPOLL_CREATE1: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 291 } else { 20 } } else { -1 }
+const __STD_OS_SYS_WRITEV: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 20 } else { 66 } } else { -1 }
+const __STD_OS_SYS_ACCESS: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 21 } else { -1 } } else { -1 }
+const __STD_OS_SYS_EPOLL_CTL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 233 } else { 21 } } else { -1 }
+const __STD_OS_SYS_EPOLL_PWAIT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 281 } else { 22 } } else { -1 }
+const __STD_OS_SYS_PIPE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 22 } else { -1 } } else { -1 }
+const __STD_OS_SYS_DUP: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 32 } else { 23 } } else { -1 }
+const __STD_OS_SYS_SELECT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 23 } else { -1 } } else { -1 }
+const __STD_OS_SYS_DUP3: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 292 } else { 24 } } else { -1 }
+const __STD_OS_SYS_SCHED_YIELD: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 24 } else { 124 } } else { -1 }
+const __STD_OS_SYS_FCNTL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 72 } else { 25 } } else { -1 }
+const __STD_OS_SYS_MREMAP: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 25 } else { 216 } } else { -1 }
+const __STD_OS_SYS_INOTIFY_INIT1: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 294 } else { 26 } } else { -1 }
+const __STD_OS_SYS_MSYNC: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 26 } else { 227 } } else { -1 }
+const __STD_OS_SYS_INOTIFY_ADD_WATCH: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 254 } else { 27 } } else { -1 }
+const __STD_OS_SYS_MINCORE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 27 } else { 232 } } else { -1 }
+const __STD_OS_SYS_INOTIFY_RM_WATCH: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 255 } else { 28 } } else { -1 }
+const __STD_OS_SYS_MADVISE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 28 } else { 233 } } else { -1 }
+const __STD_OS_SYS_SHMGET: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 29 } else { 194 } } else { -1 }
+const __STD_OS_SYS_IOPRIO_SET: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 251 } else { 30 } } else { -1 }
+const __STD_OS_SYS_SHMAT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 30 } else { 196 } } else { -1 }
+const __STD_OS_SYS_IOPRIO_GET: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 252 } else { 31 } } else { -1 }
+const __STD_OS_SYS_SHMCTL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 31 } else { 195 } } else { -1 }
+const __STD_OS_SYS_FLOCK: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 73 } else { 32 } } else { -1 }
+const __STD_OS_SYS_DUP2: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 33 } else { -1 } } else { -1 }
+const __STD_OS_SYS_MKNODAT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 259 } else { 33 } } else { -1 }
+const __STD_OS_SYS_MKDIRAT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 258 } else { 34 } } else { -1 }
+const __STD_OS_SYS_PAUSE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 34 } else { -1 } } else { -1 }
+const __STD_OS_SYS_NANOSLEEP: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 35 } else { 101 } } else { -1 }
+const __STD_OS_SYS_UNLINKAT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 263 } else { 35 } } else { -1 }
+const __STD_OS_SYS_GETITIMER: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 36 } else { 102 } } else { -1 }
+const __STD_OS_SYS_SYMLINKAT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 266 } else { 36 } } else { -1 }
+const __STD_OS_SYS_ALARM: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 37 } else { -1 } } else { -1 }
+const __STD_OS_SYS_LINKAT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 265 } else { 37 } } else { -1 }
+const __STD_OS_SYS_SETITIMER: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 38 } else { 103 } } else { -1 }
+const __STD_OS_SYS_GETPID: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 39 } else { 172 } } else { -1 }
+const __STD_OS_SYS_UMOUNT2: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 166 } else { 39 } } else { -1 }
+const __STD_OS_SYS_MOUNT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 165 } else { 40 } } else { -1 }
+const __STD_OS_SYS_SENDFILE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 40 } else { 71 } } else { -1 }
+const __STD_OS_SYS_PIVOT_ROOT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 155 } else { 41 } } else { -1 }
+const __STD_OS_SYS_SOCKET: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 41 } else { 198 } } else { -1 }
+const __STD_OS_SYS_CONNECT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 42 } else { 203 } } else { -1 }
+const __STD_OS_SYS_NFSSERVCTL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 180 } else { 42 } } else { -1 }
+const __STD_OS_SYS_ACCEPT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 43 } else { 202 } } else { -1 }
+const __STD_OS_SYS_STATFS: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 137 } else { 43 } } else { -1 }
+const __STD_OS_SYS_FSTATFS: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 138 } else { 44 } } else { -1 }
+const __STD_OS_SYS_SENDTO: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 44 } else { 206 } } else { -1 }
+const __STD_OS_SYS_RECVFROM: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 45 } else { 207 } } else { -1 }
+const __STD_OS_SYS_TRUNCATE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 76 } else { 45 } } else { -1 }
+const __STD_OS_SYS_FTRUNCATE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 77 } else { 46 } } else { -1 }
+const __STD_OS_SYS_SENDMSG: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 46 } else { 211 } } else { -1 }
+const __STD_OS_SYS_FALLOCATE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 285 } else { 47 } } else { -1 }
+const __STD_OS_SYS_RECVMSG: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 47 } else { 212 } } else { -1 }
+const __STD_OS_SYS_FACCESSAT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 269 } else { 48 } } else { -1 }
+const __STD_OS_SYS_SHUTDOWN: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 48 } else { 210 } } else { -1 }
+const __STD_OS_SYS_BIND: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 49 } else { 200 } } else { -1 }
+const __STD_OS_SYS_CHDIR: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 80 } else { 49 } } else { -1 }
+const __STD_OS_SYS_FCHDIR: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 81 } else { 50 } } else { -1 }
+const __STD_OS_SYS_LISTEN: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 50 } else { 201 } } else { -1 }
+const __STD_OS_SYS_CHROOT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 161 } else { 51 } } else { -1 }
+const __STD_OS_SYS_GETSOCKNAME: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 51 } else { 204 } } else { -1 }
+const __STD_OS_SYS_FCHMOD: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 91 } else { 52 } } else { -1 }
+const __STD_OS_SYS_GETPEERNAME: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 52 } else { 205 } } else { -1 }
+const __STD_OS_SYS_FCHMODAT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 268 } else { 53 } } else { -1 }
+const __STD_OS_SYS_SOCKETPAIR: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 53 } else { 199 } } else { -1 }
+const __STD_OS_SYS_FCHOWNAT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 260 } else { 54 } } else { -1 }
+const __STD_OS_SYS_SETSOCKOPT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 54 } else { 208 } } else { -1 }
+const __STD_OS_SYS_FCHOWN: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 93 } else { 55 } } else { -1 }
+const __STD_OS_SYS_GETSOCKOPT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 55 } else { 209 } } else { -1 }
+const __STD_OS_SYS_CLONE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 56 } else { 220 } } else { -1 }
+const __STD_OS_SYS_OPENAT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 257 } else { 56 } } else { -1 }
+const __STD_OS_SYS_FORK: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 57 } else { -1 } } else { -1 }
+const __STD_OS_SYS_VFORK: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 58 } else { -1 } } else { -1 }
+const __STD_OS_SYS_VHANGUP: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 153 } else { 58 } } else { -1 }
+const __STD_OS_SYS_EXECVE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 59 } else { 221 } } else { -1 }
+const __STD_OS_SYS_PIPE2: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 293 } else { 59 } } else { -1 }
+const __STD_OS_SYS_EXIT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 60 } else { 93 } } else { -1 }
+const __STD_OS_SYS_QUOTACTL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 179 } else { 60 } } else { -1 }
+const __STD_OS_SYS_GETDENTS64: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 217 } else { 61 } } else { -1 }
+const __STD_OS_SYS_WAIT4: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 61 } else { 260 } } else { -1 }
+const __STD_OS_SYS_KILL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 62 } else { 129 } } else { -1 }
+const __STD_OS_SYS_UNAME: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 63 } else { 160 } } else { -1 }
+const __STD_OS_SYS_SEMGET: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 64 } else { 190 } } else { -1 }
+const __STD_OS_SYS_SEMOP: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 65 } else { 193 } } else { -1 }
+const __STD_OS_SYS_SEMCTL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 66 } else { 191 } } else { -1 }
+const __STD_OS_SYS_SHMDT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 67 } else { 197 } } else { -1 }
+const __STD_OS_SYS_MSGGET: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 68 } else { 186 } } else { -1 }
+const __STD_OS_SYS_MSGSND: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 69 } else { 189 } } else { -1 }
+const __STD_OS_SYS_PREADV: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 295 } else { 69 } } else { -1 }
+const __STD_OS_SYS_MSGRCV: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 70 } else { 188 } } else { -1 }
+const __STD_OS_SYS_PWRITEV: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 296 } else { 70 } } else { -1 }
+const __STD_OS_SYS_MSGCTL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 71 } else { 187 } } else { -1 }
+const __STD_OS_SYS_PSELECT6: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 270 } else { 72 } } else { -1 }
+const __STD_OS_SYS_PPOLL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 271 } else { 73 } } else { -1 }
+const __STD_OS_SYS_FSYNC: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 74 } else { 82 } } else { -1 }
+const __STD_OS_SYS_SIGNALFD4: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 289 } else { 74 } } else { -1 }
+const __STD_OS_SYS_FDATASYNC: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 75 } else { 83 } } else { -1 }
+const __STD_OS_SYS_VMSPLICE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 278 } else { 75 } } else { -1 }
+const __STD_OS_SYS_SPLICE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 275 } else { 76 } } else { -1 }
+const __STD_OS_SYS_TEE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 276 } else { 77 } } else { -1 }
+const __STD_OS_SYS_GETDENTS: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 78 } else { -1 } } else { -1 }
+const __STD_OS_SYS_READLINKAT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 267 } else { 78 } } else { -1 }
+const __STD_OS_SYS_SYNC: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 162 } else { 81 } } else { -1 }
+const __STD_OS_SYS_RENAME: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 82 } else { -1 } } else { -1 }
+const __STD_OS_SYS_MKDIR: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 83 } else { -1 } } else { -1 }
+const __STD_OS_SYS_RMDIR: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 84 } else { -1 } } else { -1 }
+const __STD_OS_SYS_SYNC_FILE_RANGE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 277 } else { 84 } } else { -1 }
+const __STD_OS_SYS_CREAT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 85 } else { -1 } } else { -1 }
+const __STD_OS_SYS_TIMERFD_CREATE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 283 } else { 85 } } else { -1 }
+const __STD_OS_SYS_LINK: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 86 } else { -1 } } else { -1 }
+const __STD_OS_SYS_TIMERFD_SETTIME: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 286 } else { 86 } } else { -1 }
+const __STD_OS_SYS_TIMERFD_GETTIME: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 287 } else { 87 } } else { -1 }
+const __STD_OS_SYS_UNLINK: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 87 } else { -1 } } else { -1 }
+const __STD_OS_SYS_SYMLINK: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 88 } else { -1 } } else { -1 }
+const __STD_OS_SYS_UTIMENSAT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 280 } else { 88 } } else { -1 }
+const __STD_OS_SYS_ACCT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 163 } else { 89 } } else { -1 }
+const __STD_OS_SYS_READLINK: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 89 } else { -1 } } else { -1 }
+const __STD_OS_SYS_CAPGET: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 125 } else { 90 } } else { -1 }
+const __STD_OS_SYS_CHMOD: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 90 } else { -1 } } else { -1 }
+const __STD_OS_SYS_CAPSET: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 126 } else { 91 } } else { -1 }
+const __STD_OS_SYS_CHOWN: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 92 } else { -1 } } else { -1 }
+const __STD_OS_SYS_PERSONALITY: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 135 } else { 92 } } else { -1 }
+const __STD_OS_SYS_EXIT_GROUP: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 231 } else { 94 } } else { -1 }
+const __STD_OS_SYS_LCHOWN: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 94 } else { -1 } } else { -1 }
+const __STD_OS_SYS_UMASK: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 95 } else { 166 } } else { -1 }
+const __STD_OS_SYS_WAITID: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 247 } else { 95 } } else { -1 }
+const __STD_OS_SYS_GETTIMEOFDAY: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 96 } else { 169 } } else { -1 }
+const __STD_OS_SYS_SET_TID_ADDRESS: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 218 } else { 96 } } else { -1 }
+const __STD_OS_SYS_GETRLIMIT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 97 } else { -1 } } else { -1 }
+const __STD_OS_SYS_UNSHARE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 272 } else { 97 } } else { -1 }
+const __STD_OS_SYS_FUTEX: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 202 } else { 98 } } else { -1 }
+const __STD_OS_SYS_GETRUSAGE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 98 } else { 165 } } else { -1 }
+const __STD_OS_SYS_SET_ROBUST_LIST: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 273 } else { 99 } } else { -1 }
+const __STD_OS_SYS_SYSINFO: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 99 } else { 179 } } else { -1 }
+const __STD_OS_SYS_GET_ROBUST_LIST: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 274 } else { 100 } } else { -1 }
+const __STD_OS_SYS_TIMES: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 100 } else { 153 } } else { -1 }
+const __STD_OS_SYS_PTRACE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 101 } else { 117 } } else { -1 }
+const __STD_OS_SYS_GETUID: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 102 } else { 174 } } else { -1 }
+const __STD_OS_SYS_SYSLOG: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 103 } else { 116 } } else { -1 }
+const __STD_OS_SYS_GETGID: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 104 } else { 176 } } else { -1 }
+const __STD_OS_SYS_KEXEC_LOAD: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 246 } else { 104 } } else { -1 }
+const __STD_OS_SYS_INIT_MODULE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 175 } else { 105 } } else { -1 }
+const __STD_OS_SYS_SETUID: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 105 } else { 146 } } else { -1 }
+const __STD_OS_SYS_DELETE_MODULE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 176 } else { 106 } } else { -1 }
+const __STD_OS_SYS_SETGID: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 106 } else { 144 } } else { -1 }
+const __STD_OS_SYS_GETEUID: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 107 } else { 175 } } else { -1 }
+const __STD_OS_SYS_TIMER_CREATE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 222 } else { 107 } } else { -1 }
+const __STD_OS_SYS_GETEGID: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 108 } else { 177 } } else { -1 }
+const __STD_OS_SYS_TIMER_GETTIME: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 224 } else { 108 } } else { -1 }
+const __STD_OS_SYS_SETPGID: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 109 } else { 154 } } else { -1 }
+const __STD_OS_SYS_TIMER_GETOVERRUN: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 225 } else { 109 } } else { -1 }
+const __STD_OS_SYS_GETPPID: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 110 } else { 173 } } else { -1 }
+const __STD_OS_SYS_TIMER_SETTIME: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 223 } else { 110 } } else { -1 }
+const __STD_OS_SYS_GETPGRP: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 111 } else { -1 } } else { -1 }
+const __STD_OS_SYS_TIMER_DELETE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 226 } else { 111 } } else { -1 }
+const __STD_OS_SYS_CLOCK_SETTIME: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 227 } else { 112 } } else { -1 }
+const __STD_OS_SYS_SETSID: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 112 } else { 157 } } else { -1 }
+const __STD_OS_SYS_CLOCK_GETTIME: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 228 } else { 113 } } else { -1 }
+const __STD_OS_SYS_SETREUID: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 113 } else { 145 } } else { -1 }
+const __STD_OS_SYS_CLOCK_GETRES: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 229 } else { 114 } } else { -1 }
+const __STD_OS_SYS_SETREGID: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 114 } else { 143 } } else { -1 }
+const __STD_OS_SYS_CLOCK_NANOSLEEP: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 230 } else { 115 } } else { -1 }
+const __STD_OS_SYS_GETGROUPS: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 115 } else { 158 } } else { -1 }
+const __STD_OS_SYS_SETGROUPS: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 116 } else { 159 } } else { -1 }
+const __STD_OS_SYS_SETRESUID: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 117 } else { 147 } } else { -1 }
+const __STD_OS_SYS_GETRESUID: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 118 } else { 148 } } else { -1 }
+const __STD_OS_SYS_SCHED_SETPARAM: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 142 } else { 118 } } else { -1 }
+const __STD_OS_SYS_SCHED_SETSCHEDULER: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 144 } else { 119 } } else { -1 }
+const __STD_OS_SYS_SETRESGID: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 119 } else { 149 } } else { -1 }
+const __STD_OS_SYS_GETRESGID: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 120 } else { 150 } } else { -1 }
+const __STD_OS_SYS_SCHED_GETSCHEDULER: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 145 } else { 120 } } else { -1 }
+const __STD_OS_SYS_GETPGID: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 121 } else { 155 } } else { -1 }
+const __STD_OS_SYS_SCHED_GETPARAM: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 143 } else { 121 } } else { -1 }
+const __STD_OS_SYS_SCHED_SETAFFINITY: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 203 } else { 122 } } else { -1 }
+const __STD_OS_SYS_SETFSUID: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 122 } else { 151 } } else { -1 }
+const __STD_OS_SYS_SCHED_GETAFFINITY: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 204 } else { 123 } } else { -1 }
+const __STD_OS_SYS_SETFSGID: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 123 } else { 152 } } else { -1 }
+const __STD_OS_SYS_GETSID: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 124 } else { 156 } } else { -1 }
+const __STD_OS_SYS_SCHED_GET_PRIORITY_MAX: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 146 } else { 125 } } else { -1 }
+const __STD_OS_SYS_SCHED_GET_PRIORITY_MIN: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 147 } else { 126 } } else { -1 }
+const __STD_OS_SYS_RT_SIGPENDING: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 127 } else { 136 } } else { -1 }
+const __STD_OS_SYS_SCHED_RR_GET_INTERVAL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 148 } else { 127 } } else { -1 }
+const __STD_OS_SYS_RESTART_SYSCALL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 219 } else { 128 } } else { -1 }
+const __STD_OS_SYS_RT_SIGTIMEDWAIT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 128 } else { 137 } } else { -1 }
+const __STD_OS_SYS_RT_SIGQUEUEINFO: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 129 } else { 138 } } else { -1 }
+const __STD_OS_SYS_RT_SIGSUSPEND: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 130 } else { 133 } } else { -1 }
+const __STD_OS_SYS_TKILL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 200 } else { 130 } } else { -1 }
+const __STD_OS_SYS_SIGALTSTACK: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 131 } else { 132 } } else { -1 }
+const __STD_OS_SYS_TGKILL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 234 } else { 131 } } else { -1 }
+const __STD_OS_SYS_UTIME: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 132 } else { -1 } } else { -1 }
+const __STD_OS_SYS_MKNOD: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 133 } else { -1 } } else { -1 }
+const __STD_OS_SYS_USELIB: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 134 } else { -1 } } else { -1 }
+const __STD_OS_SYS_USTAT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 136 } else { -1 } } else { -1 }
+const __STD_OS_SYS_SYSFS: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 139 } else { -1 } } else { -1 }
+const __STD_OS_SYS_GETPRIORITY: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 140 } else { 141 } } else { -1 }
+const __STD_OS_SYS_SETPRIORITY: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 141 } else { 140 } } else { -1 }
+const __STD_OS_SYS_REBOOT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 169 } else { 142 } } else { -1 }
+const __STD_OS_SYS_MLOCK: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 149 } else { 228 } } else { -1 }
+const __STD_OS_SYS_MUNLOCK: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 150 } else { 229 } } else { -1 }
+const __STD_OS_SYS_MLOCKALL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 151 } else { 230 } } else { -1 }
+const __STD_OS_SYS_MUNLOCKALL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 152 } else { 231 } } else { -1 }
+const __STD_OS_SYS_MODIFY_LDT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 154 } else { -1 } } else { -1 }
+const __STD_OS_SYS__SYSCTL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 156 } else { -1 } } else { -1 }
+const __STD_OS_SYS_PRCTL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 157 } else { 167 } } else { -1 }
+const __STD_OS_SYS_ARCH_PRCTL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 158 } else { -1 } } else { -1 }
+const __STD_OS_SYS_ADJTIMEX: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 159 } else { 171 } } else { -1 }
+const __STD_OS_SYS_SETRLIMIT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 160 } else { -1 } } else { -1 }
+const __STD_OS_SYS_SETHOSTNAME: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 170 } else { 161 } } else { -1 }
+const __STD_OS_SYS_SETDOMAINNAME: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 171 } else { 162 } } else { -1 }
+const __STD_OS_SYS_SETTIMEOFDAY: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 164 } else { 170 } } else { -1 }
+const __STD_OS_SYS_SWAPON: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 167 } else { 224 } } else { -1 }
+const __STD_OS_SYS_GETCPU: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 309 } else { 168 } } else { -1 }
+const __STD_OS_SYS_SWAPOFF: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 168 } else { 225 } } else { -1 }
+const __STD_OS_SYS_IOPL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 172 } else { -1 } } else { -1 }
+const __STD_OS_SYS_IOPERM: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 173 } else { -1 } } else { -1 }
+const __STD_OS_SYS_CREATE_MODULE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 174 } else { -1 } } else { -1 }
+const __STD_OS_SYS_GET_KERNEL_SYMS: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 177 } else { -1 } } else { -1 }
+const __STD_OS_SYS_GETTID: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 186 } else { 178 } } else { -1 }
+const __STD_OS_SYS_QUERY_MODULE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 178 } else { -1 } } else { -1 }
+const __STD_OS_SYS_MQ_OPEN: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 240 } else { 180 } } else { -1 }
+const __STD_OS_SYS_GETPMSG: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 181 } else { -1 } } else { -1 }
+const __STD_OS_SYS_MQ_UNLINK: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 241 } else { 181 } } else { -1 }
+const __STD_OS_SYS_MQ_TIMEDSEND: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 242 } else { 182 } } else { -1 }
+const __STD_OS_SYS_PUTPMSG: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 182 } else { -1 } } else { -1 }
+const __STD_OS_SYS_AFS_SYSCALL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 183 } else { -1 } } else { -1 }
+const __STD_OS_SYS_MQ_TIMEDRECEIVE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 243 } else { 183 } } else { -1 }
+const __STD_OS_SYS_MQ_NOTIFY: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 244 } else { 184 } } else { -1 }
+const __STD_OS_SYS_TUXCALL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 184 } else { -1 } } else { -1 }
+const __STD_OS_SYS_MQ_GETSETATTR: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 245 } else { 185 } } else { -1 }
+const __STD_OS_SYS_SECURITY: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 185 } else { -1 } } else { -1 }
+const __STD_OS_SYS_READAHEAD: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 187 } else { 213 } } else { -1 }
+const __STD_OS_SYS_SEMTIMEDOP: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 220 } else { 192 } } else { -1 }
+const __STD_OS_SYS_TIME: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 201 } else { -1 } } else { -1 }
+const __STD_OS_SYS_SET_THREAD_AREA: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 205 } else { -1 } } else { -1 }
+const __STD_OS_SYS_GET_THREAD_AREA: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 211 } else { -1 } } else { -1 }
+const __STD_OS_SYS_EPOLL_CREATE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 213 } else { -1 } } else { -1 }
+const __STD_OS_SYS_EPOLL_CTL_OLD: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 214 } else { -1 } } else { -1 }
+const __STD_OS_SYS_EPOLL_WAIT_OLD: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 215 } else { -1 } } else { -1 }
+const __STD_OS_SYS_REMAP_FILE_PAGES: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 216 } else { 234 } } else { -1 }
+const __STD_OS_SYS_ADD_KEY: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 248 } else { 217 } } else { -1 }
+const __STD_OS_SYS_REQUEST_KEY: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 249 } else { 218 } } else { -1 }
+const __STD_OS_SYS_KEYCTL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 250 } else { 219 } } else { -1 }
+const __STD_OS_SYS_FADVISE64: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 221 } else { 223 } } else { -1 }
+const __STD_OS_SYS_EPOLL_WAIT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 232 } else { -1 } } else { -1 }
+const __STD_OS_SYS_MBIND: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 237 } else { 235 } } else { -1 }
+const __STD_OS_SYS_UTIMES: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 235 } else { -1 } } else { -1 }
+const __STD_OS_SYS_GET_MEMPOLICY: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 239 } else { 236 } } else { -1 }
+const __STD_OS_SYS_VSERVER: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 236 } else { -1 } } else { -1 }
+const __STD_OS_SYS_SET_MEMPOLICY: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 238 } else { 237 } } else { -1 }
+const __STD_OS_SYS_MIGRATE_PAGES: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 256 } else { 238 } } else { -1 }
+const __STD_OS_SYS_MOVE_PAGES: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 279 } else { 239 } } else { -1 }
+const __STD_OS_SYS_RT_TGSIGQUEUEINFO: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 297 } else { 240 } } else { -1 }
+const __STD_OS_SYS_PERF_EVENT_OPEN: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 298 } else { 241 } } else { -1 }
+const __STD_OS_SYS_ACCEPT4: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 288 } else { 242 } } else { -1 }
+const __STD_OS_SYS_RECVMMSG: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 299 } else { 243 } } else { -1 }
+const __STD_OS_SYS_INOTIFY_INIT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 253 } else { -1 } } else { -1 }
+const __STD_OS_SYS_FUTIMESAT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 261 } else { -1 } } else { -1 }
+const __STD_OS_SYS_PRLIMIT64: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 302 } else { 261 } } else { -1 }
+const __STD_OS_SYS_FANOTIFY_INIT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 300 } else { 262 } } else { -1 }
+const __STD_OS_SYS_NEWFSTATAT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 262 } else { -1 } } else { -1 }
+const __STD_OS_SYS_FANOTIFY_MARK: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 301 } else { 263 } } else { -1 }
+const __STD_OS_SYS_NAME_TO_HANDLE_AT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 303 } else { 264 } } else { -1 }
+const __STD_OS_SYS_RENAMEAT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 264 } else { -1 } } else { -1 }
+const __STD_OS_SYS_OPEN_BY_HANDLE_AT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 304 } else { 265 } } else { -1 }
+const __STD_OS_SYS_CLOCK_ADJTIME: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 305 } else { 266 } } else { -1 }
+const __STD_OS_SYS_SYNCFS: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 306 } else { 267 } } else { -1 }
+const __STD_OS_SYS_SETNS: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 308 } else { 268 } } else { -1 }
+const __STD_OS_SYS_SENDMMSG: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 307 } else { 269 } } else { -1 }
+const __STD_OS_SYS_PROCESS_VM_READV: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 310 } else { 270 } } else { -1 }
+const __STD_OS_SYS_PROCESS_VM_WRITEV: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 311 } else { 271 } } else { -1 }
+const __STD_OS_SYS_KCMP: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 312 } else { 272 } } else { -1 }
+const __STD_OS_SYS_FINIT_MODULE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 313 } else { 273 } } else { -1 }
+const __STD_OS_SYS_SCHED_SETATTR: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 314 } else { 274 } } else { -1 }
+const __STD_OS_SYS_SCHED_GETATTR: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 315 } else { 275 } } else { -1 }
+const __STD_OS_SYS_RENAMEAT2: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 316 } else { 276 } } else { -1 }
+const __STD_OS_SYS_SECCOMP: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 317 } else { 277 } } else { -1 }
+const __STD_OS_SYS_GETRANDOM: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 318 } else { 278 } } else { -1 }
+const __STD_OS_SYS_MEMFD_CREATE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 319 } else { 279 } } else { -1 }
+const __STD_OS_SYS_BPF: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 321 } else { 280 } } else { -1 }
+const __STD_OS_SYS_EXECVEAT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 322 } else { 281 } } else { -1 }
+const __STD_OS_SYS_SIGNALFD: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 282 } else { -1 } } else { -1 }
+const __STD_OS_SYS_USERFAULTFD: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 323 } else { 282 } } else { -1 }
+const __STD_OS_SYS_MEMBARRIER: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 324 } else { 283 } } else { -1 }
+const __STD_OS_SYS_EVENTFD: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 284 } else { -1 } } else { -1 }
+const __STD_OS_SYS_MLOCK2: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 325 } else { 284 } } else { -1 }
+const __STD_OS_SYS_COPY_FILE_RANGE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 326 } else { 285 } } else { -1 }
+const __STD_OS_SYS_PREADV2: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 327 } else { 286 } } else { -1 }
+const __STD_OS_SYS_PWRITEV2: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 328 } else { 287 } } else { -1 }
+const __STD_OS_SYS_PKEY_MPROTECT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 329 } else { 288 } } else { -1 }
+const __STD_OS_SYS_PKEY_ALLOC: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 330 } else { 289 } } else { -1 }
+const __STD_OS_SYS_PKEY_FREE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 331 } else { 290 } } else { -1 }
+const __STD_OS_SYS_STATX: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 332 } else { 291 } } else { -1 }
+const __STD_OS_SYS_IO_PGETEVENTS: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 333 } else { 292 } } else { -1 }
+const __STD_OS_SYS_RSEQ: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 334 } else { 293 } } else { -1 }
+const __STD_OS_SYS_KEXEC_FILE_LOAD: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 320 } else { 294 } } else { -1 }
+const __STD_OS_SYS_PIDFD_SEND_SIGNAL: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 424 } else { 424 } } else { -1 }
+const __STD_OS_SYS_IO_URING_SETUP: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 425 } else { 425 } } else { -1 }
+const __STD_OS_SYS_IO_URING_ENTER: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 426 } else { 426 } } else { -1 }
+const __STD_OS_SYS_IO_URING_REGISTER: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 427 } else { 427 } } else { -1 }
+const __STD_OS_SYS_OPEN_TREE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 428 } else { 428 } } else { -1 }
+const __STD_OS_SYS_MOVE_MOUNT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 429 } else { 429 } } else { -1 }
+const __STD_OS_SYS_FSOPEN: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 430 } else { 430 } } else { -1 }
+const __STD_OS_SYS_FSCONFIG: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 431 } else { 431 } } else { -1 }
+const __STD_OS_SYS_FSMOUNT: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 432 } else { 432 } } else { -1 }
+const __STD_OS_SYS_FSPICK: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 433 } else { 433 } } else { -1 }
+const __STD_OS_SYS_PIDFD_OPEN: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 434 } else { 434 } } else { -1 }
+const __STD_OS_SYS_CLONE3: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 435 } else { -1 } } else { -1 }
+const __STD_OS_SYS_CLOSE_RANGE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 436 } else { 436 } } else { -1 }
+const __STD_OS_SYS_OPENAT2: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 437 } else { 437 } } else { -1 }
+const __STD_OS_SYS_PIDFD_GETFD: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 438 } else { 438 } } else { -1 }
+const __STD_OS_SYS_FACCESSAT2: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 439 } else { 439 } } else { -1 }
+const __STD_OS_SYS_PROCESS_MADVISE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 440 } else { 440 } } else { -1 }
+const __STD_OS_SYS_EPOLL_PWAIT2: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 441 } else { 441 } } else { -1 }
+const __STD_OS_SYS_MOUNT_SETATTR: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 442 } else { 442 } } else { -1 }
+const __STD_OS_SYS_QUOTACTL_FD: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 443 } else { 443 } } else { -1 }
+const __STD_OS_SYS_LANDLOCK_CREATE_RULESET: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 444 } else { 444 } } else { -1 }
+const __STD_OS_SYS_LANDLOCK_ADD_RULE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 445 } else { 445 } } else { -1 }
+const __STD_OS_SYS_LANDLOCK_RESTRICT_SELF: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 446 } else { 446 } } else { -1 }
+const __STD_OS_SYS_MEMFD_SECRET: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 447 } else { -1 } } else { -1 }
+const __STD_OS_SYS_PROCESS_MRELEASE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 448 } else { 448 } } else { -1 }
+const __STD_OS_SYS_FUTEX_WAITV: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 449 } else { 449 } } else { -1 }
+const __STD_OS_SYS_SET_MEMPOLICY_HOME_NODE: int = if @target_os() == "linux" { if @target_arch() == "x86_64" { 450 } else { 450 } } else { -1 }
+pure fn __std_os_linux_sys_write() -> int { return __STD_OS_SYS_WRITE }
+pure fn __std_os_linux_sys_exit_group() -> int { return __STD_OS_SYS_EXIT_GROUP }
+pure fn __std_os_prot_rw() -> int { return __STD_OS_PROT_READ | __STD_OS_PROT_WRITE }
+
+// Stage 4 Linux descriptor/file facade. FDs stay borrowed raw descriptor
+// numbers: this language version has no opaque, exactly-once OwnedFd type.
+// Paths are byte slices (not Unicode strings); bytes_as_str is a zero-copy
+// view and the Linux runtime rejects embedded NUL and overlong paths.
+enum OpenMode { ReadOnly, CreateTruncate, CreateOrOpenAtStart }
+enum SeekOrigin { Start, Current, End }
+enum WriteAllResult { Complete(int), Failed(int, int) }
+fn __std_os_linux_file_guard() { linux_os_file_api_guard() }
+
+fn __std_os_open_bytes(path: &[u8], mode: OpenMode) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let raw_mode = match mode {
+        OpenMode::ReadOnly => 0,
+        OpenMode::CreateTruncate => 1,
+        OpenMode::CreateOrOpenAtStart => 3,
+    }
+    let fd = host_open(bytes_as_str(path), raw_mode)
+    if fd < 0 { return Err(fd) }
+    return Ok(fd)
+}
+fn __std_os_open_dir_bytes(path: &[u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let fd = host_open_dir(bytes_as_str(path))
+    if fd < 0 { return Err(fd) }
+    return Ok(fd)
+}
+fn __std_os_read_some(fd: int, out: &mut [u8], offset: int, count: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    if offset < 0 or count < 0 or offset > len(out) { return Err(-22) }
+    if count > len(out) - offset { return Err(-22) }
+    let n = host_read(fd, out, offset, count)
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+fn __std_os_write_some(fd: int, data: &[u8], offset: int, count: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    if offset < 0 or count < 0 or offset > len(data) { return Err(-22) }
+    if count > len(data) - offset { return Err(-22) }
+    let n = host_write(fd, data, offset, count)
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+fn __std_os_write_all(fd: int, data: &[u8], offset: int, count: int) -> WriteAllResult {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return WriteAllResult::Failed(0, -9) }
+    if offset < 0 or count < 0 or offset > len(data) { return WriteAllResult::Failed(0, -22) }
+    if count > len(data) - offset { return WriteAllResult::Failed(0, -22) }
+    let mut done = 0
+    while done < count {
+        match __std_os_write_some(fd, data, offset + done, count - done) {
+            Err(error) => { return WriteAllResult::Failed(done, error) },
+            Ok(n) => {
+                if n == 0 { return WriteAllResult::Failed(done, -5) }
+                done = done + n
+            },
+        }
+    }
+    return WriteAllResult::Complete(done)
+}
+fn __std_os_close(fd: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    let status = host_close(fd)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+fn __std_os_seek(fd: int, offset: int, origin: SeekOrigin) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    let whence = match origin {
+        SeekOrigin.Start => 0,
+        SeekOrigin.Current => 1,
+        SeekOrigin.End => 2,
+    }
+    let position = host_seek(fd, offset, whence)
+    if position < 0 { return Err(position) }
+    return Ok(position)
+}
+fn __std_os_truncate(fd: int, length: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    if length < 0 { return Err(-22) }
+    let status = host_truncate(fd, length)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+fn __std_os_fstat_raw(fd: int, out: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    if len(out) < 144 { return Err(-22) }
+    let n = host_fstat(fd, out)
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+fn __std_os_read_dir(fd: int, out: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    let n = host_read_dir(fd, out)
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+
+// Typed Linux x86-64 clock access. The kernel timespec ABI is two signed
+// 64-bit words; decode from initialized byte storage rather than exposing a
+// syscall pointer or relying on an unchecked struct overlay.
+enum Clock { Monotonic, Boottime }
+struct Timespec { seconds: int, nanoseconds: int }
+fn __std_os_clock_word(bytes: &[u8], at: int[0..8]) -> int {
+    let mut value = 0
+    for i in 0..8 { value = value | (i64(bytes[at + i]) << (i * 8)) }
+    return value
+}
+fn __std_os_clock_gettime(clock: Clock) -> Result[Timespec, int] {
+    __std_os_linux_file_guard()
+    let id = match clock {
+        Clock::Monotonic => 1,
+        Clock::Boottime => 7,
+    }
+    let mut bytes: [u8; 16] = [u8(0); 16]
+    let used = host_clock_read(id, &mut bytes)
+    if used < 0 { return Err(used) }
+    if used != 16 { return Err(-22) }
+    let seconds = __std_os_clock_word(&bytes, 0)
+    let nanoseconds = __std_os_clock_word(&bytes, 8)
+    if seconds < 0 or nanoseconds < 0 or nanoseconds >= 1000000000 { return Err(-22) }
+    return Ok(new Timespec { seconds: seconds, nanoseconds: nanoseconds })
+}
+
+// The polling APIs do not expose the kernel's packed pollfd layout. poll_one
+// uses a private kernel record; poll_many marshals a bounded, initialized
+// byte buffer and only publishes revents back to the caller after success.
+// Input interest is closed; output revents remains raw to preserve UAPI flags.
+// A timeout of -1 waits indefinitely, zero probes immediately.
+enum PollInterest { Readable, Priority, Writable, ReadWrite }
+struct PollResult { ready: int, events: int }
+fn __std_os_poll_interest(interest: PollInterest) -> int {
+    return match interest {
+        PollInterest::Readable => 1,
+        PollInterest::Priority => 2,
+        PollInterest::Writable => 4,
+        PollInterest::ReadWrite => 5,
+    }
+}
+fn __std_os_poll_one(fd: int, interest: PollInterest, timeout_ms: int) -> Result[PollResult, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 or timeout_ms < -1 or timeout_ms > 2147483647 { return Err(-22) }
+    let mask = __std_os_poll_interest(interest)
+    let raw = linux_host_poll_one(fd, mask, timeout_ms)
+    if raw < 0 { return Err(raw) }
+    let ready_count = raw & 4294967295
+    let events = (raw >> 32) & 65535
+    let ready = if ready_count != 0 { 1 } else { 0 }
+    return Ok(new PollResult { ready: ready, events: events })
+}
+fn __std_os_poll_many(fds: &[int], interests: &[PollInterest], revents: &mut [int], timeout_ms: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(fds) != len(interests) or len(fds) != len(revents) or len(fds) > 64 or timeout_ms < -1 or timeout_ms > 2147483647 { return Err(-22) }
+    let mut bytes: [u8; 512] = [u8(0); 512]
+    for i in 0..len(fds) {
+        let fd = fds[i]
+        if fd < 0 or fd > 2147483647 { return Err(-22) }
+        let at = clamp(i * 8, 0, 504)
+        for byte_index in 0..4 { bytes[at + byte_index] = u8((fd >> (byte_index * 8)) & 255) }
+        let mask = __std_os_poll_interest(interests[i])
+        bytes[at + 4] = u8(mask)
+        bytes[at + 5] = u8(mask >> 8)
+    }
+    let result = linux_host_poll_many(&mut bytes, len(fds), timeout_ms)
+    if result < 0 { return Err(result) }
+    let mut ready = 0
+    for i in 0..len(fds) {
+        let at = clamp(i * 8, 0, 504)
+        let events = i64(bytes[at + 6]) | (i64(bytes[at + 7]) << 8)
+        revents[i] = events
+        if events != 0 { ready = ready + 1 }
+    }
+    return Ok(ready)
+}
+
+// Bounded IPv4 client/server and local Unix-stream IPC subset. IPv4 addresses
+// are big-endian numeric values (127.0.0.1 == 0x7f000001); sockaddr_in is
+// constructed privately at the host boundary. SocketFd is not a linear owner.
+enum SocketKind { Stream, Datagram }
+enum SocketFamily { Ipv4, Unix }
+enum SocketOption { ReuseAddress, NoDelay }
+struct SocketFd { value: int, kind: SocketKind, family: SocketFamily }
+struct SocketPair { first: SocketFd, second: SocketFd }
+struct Ipv4Endpoint { address: u32, port: u16 }
+struct SocketRead { count: int, eof: int }
+enum EventFdMode { Counter, Semaphore }
+struct EventFd { value: int }
+fn __std_os_socket_open(kind: SocketKind) -> Result[SocketFd, int] {
+    __std_os_linux_file_guard()
+    let raw_kind = match kind { SocketKind::Stream => 1, SocketKind::Datagram => 2 }
+    let fd = linux_host_socket_open(raw_kind)
+    if fd < 0 { return Err(fd) }
+    return Ok(new SocketFd { value: fd, kind: kind, family: SocketFamily::Ipv4 })
+}
+fn __std_os_socket_connect_ipv4(socket: SocketFd, endpoint: Ipv4Endpoint) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.family != SocketFamily::Ipv4 or socket.value < 0 or socket.value > 2147483647 or endpoint.port == 0 { return Err(-22) }
+    let status = linux_host_socket_connect(socket.value, i64(endpoint.address), i64(endpoint.port))
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+fn __std_os_socket_bind_ipv4(socket: SocketFd, endpoint: Ipv4Endpoint) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.family != SocketFamily::Ipv4 or socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    let status = linux_host_socket_bind(socket.value, i64(endpoint.address), i64(endpoint.port))
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+fn __std_os_socket_listen(socket: SocketFd, backlog: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.family != SocketFamily::Ipv4 or socket.kind != SocketKind::Stream or socket.value < 0 or socket.value > 2147483647 or backlog < 1 or backlog > 4096 { return Err(-22) }
+    let status = linux_host_socket_listen(socket.value, backlog)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+fn __std_os_socket_accept(listener: SocketFd) -> Result[SocketFd, int] {
+    __std_os_linux_file_guard()
+    if listener.family != SocketFamily::Ipv4 or listener.kind != SocketKind::Stream or listener.value < 0 or listener.value > 2147483647 { return Err(-22) }
+    let accepted = linux_host_socket_accept(listener.value)
+    if accepted < 0 { return Err(accepted) }
+    return Ok(new SocketFd { value: accepted, kind: SocketKind::Stream, family: SocketFamily::Ipv4 })
+}
+fn __std_os_socket_pair() -> Result[SocketPair, int] {
+    __std_os_linux_file_guard()
+    let packed = linux_host_socket_pair()
+    if packed < 0 { return Err(packed) }
+    let first_fd = packed & 4294967295
+    let second_fd = (packed >> 32) & 2147483647
+    let first = new SocketFd { value: first_fd, kind: SocketKind::Stream, family: SocketFamily::Unix }
+    let second = new SocketFd { value: second_fd, kind: SocketKind::Stream, family: SocketFamily::Unix }
+    return Ok(new SocketPair { first: first, second: second })
+}
+fn __std_os_socket_option(socket: SocketFd, option: SocketOption, enabled: bool) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.family != SocketFamily::Ipv4 or socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    if option == SocketOption.NoDelay and socket.kind != SocketKind.Stream { return Err(-22) }
+    let number = match option { SocketOption.ReuseAddress => 1, SocketOption.NoDelay => 2 }
+    let value = if enabled { 1 } else { 0 }
+    let status = linux_host_socket_option(socket.value, number, value)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+fn __std_os_socket_send(socket: SocketFd, data: &[u8], offset: int, count: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    if offset < 0 or count < 0 or offset > len(data) or count > len(data) - offset { return Err(-22) }
+    let sent = linux_host_socket_send(socket.value, data, offset, count)
+    if sent < 0 { return Err(sent) }
+    return Ok(sent)
+}
+fn __std_os_socket_recv(socket: SocketFd, out: &mut [u8], offset: int, count: int) -> Result[SocketRead, int] {
+    __std_os_linux_file_guard()
+    if socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    if offset < 0 or count < 0 or offset > len(out) or count > len(out) - offset { return Err(-22) }
+    let received = linux_host_socket_recv(socket.value, out, offset, count)
+    if received < 0 { return Err(received) }
+    let eof = if received == 0 and socket.kind == SocketKind.Stream { 1 } else { 0 }
+    return Ok(new SocketRead { count: received, eof: eof })
+}
+fn __std_os_socket_close(socket: SocketFd) -> Result[int, int] {
+    return __std_os_close(socket.value)
+}
+
+// Minimal typed eventfd counter/semaphore. Read/write use private initialized
+// eight-byte slices through existing checked host I/O; no u64 kernel pointer.
+fn __std_os_eventfd_open(mode: EventFdMode, initial: u32) -> Result[EventFd, int] {
+    __std_os_linux_file_guard()
+    let raw_mode = match mode { EventFdMode::Counter => 0, EventFdMode::Semaphore => 1 }
+    let fd = linux_host_eventfd_open(i64(initial), raw_mode)
+    if fd < 0 { return Err(fd) }
+    return Ok(new EventFd { value: fd })
+}
+fn __std_os_eventfd_read(event: EventFd) -> Result[u64, int] {
+    __std_os_linux_file_guard()
+    if event.value < 0 or event.value > 2147483647 { return Err(-22) }
+    let mut bytes: [u8; 8] = [u8(0); 8]
+    let count = host_read(event.value, &mut bytes, 0, 8)
+    if count < 0 { return Err(count) }
+    if count != 8 { return Err(-5) }
+    let mut value: u64 = u64(0)
+    for i in 0..8 { value = value | (u64(bytes[i]) << (i * 8)) }
+    return Ok(value)
+}
+fn __std_os_eventfd_write(event: EventFd, value: u64) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if event.value < 0 or event.value > 2147483647 or value == u64(0) { return Err(-22) }
+    let mut bytes: [u8; 8] = [u8(0); 8]
+    for i in 0..8 { bytes[i] = u8(value >> (i * 8)) }
+    let count = host_write(event.value, &bytes, 0, 8)
+    if count < 0 { return Err(count) }
+    if count != 8 { return Err(-5) }
+    return Ok(0)
+}
+fn __std_os_eventfd_close(event: EventFd) -> Result[int, int] {
+    return __std_os_close(event.value)
+}
+
+// Stage 5: typed process identity/outcome and a deliberately small signal
+// whitelist. These are values, not ownership capabilities; process creation is
+// synchronous and child reaping stays inside the checked HostRun boundary.
+struct ProcessId { value: int }
+struct PidFd { value: int, process: ProcessId }
+enum Signal { Hangup, Interrupt, Quit, Kill, User1, User2, Pipe, Alarm, Child, Continue, Stop, Terminate }
+enum ProcessStatus { Exited(u8), Signaled(u7) }
+
+fn __std_os_current_pid() -> ProcessId {
+    __std_os_linux_file_guard()
+    return new ProcessId { value: getpid() }
+}
+fn __std_os_process_id_value(pid: ProcessId) -> int { return pid.value }
+fn __std_os_signal_number(signal: Signal) -> int {
+    return match signal {
+        Signal::Hangup => 1,
+        Signal::Interrupt => 2,
+        Signal::Quit => 3,
+        Signal::Kill => 9,
+        Signal::User1 => 10,
+        Signal::User2 => 12,
+        Signal::Pipe => 13,
+        Signal::Alarm => 14,
+        Signal::Terminate => 15,
+        Signal::Child => 17,
+        Signal::Continue => 18,
+        Signal::Stop => 19,
+    }
+}
+fn __std_os_send_signal(pid: ProcessId, signal: Signal) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let status = linux_host_signal(pid.value, __std_os_signal_number(signal))
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+fn __std_os_pidfd_open(process: ProcessId) -> Result[PidFd, int] {
+    __std_os_linux_file_guard()
+    if process.value <= 0 or process.value > 2147483647 { return Err(-22) }
+    let fd = linux_host_pidfd_open(process.value)
+    if fd < 0 { return Err(fd) }
+    return Ok(new PidFd { value: fd, process: process })
+}
+fn __std_os_pidfd_process_id(pidfd: PidFd) -> ProcessId { return pidfd.process }
+fn __std_os_pidfd_send_signal(pidfd: PidFd, signal: Signal) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if pidfd.value < 0 or pidfd.value > 2147483647 { return Err(-22) }
+    let status = linux_host_pidfd_send_signal(pidfd.value, __std_os_signal_number(signal))
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+fn __std_os_pidfd_close(pidfd: PidFd) -> Result[int, int] {
+    return __std_os_close(pidfd.value)
+}
+fn __std_os_run(path: &[u8], arguments: &[u8], stdin_fd: int, stdout_fd: int, stderr_fd: int) -> Result[ProcessStatus, int] {
+    __std_os_linux_file_guard()
+    let raw = host_run(bytes_as_str(path), arguments, stdin_fd, stdout_fd, stderr_fd)
+    if raw < 0 { return Err(raw) }
+    let signal = raw & 127
+    if signal != 0 { return Ok(ProcessStatus::Signaled(u7(signal))) }
+    return Ok(ProcessStatus::Exited(u8((raw >> 8) & 255)))
+}

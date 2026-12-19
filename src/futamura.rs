@@ -248,7 +248,7 @@ fn propagate_bta_stmts(
         match st {
             SirStmt::Let { slot, init } => {
                 let mut rhs_b = expr_bt(init, slot_bt);
-                if matches!(locals[*slot].ty, Type::OwnedBuf | Type::DmaBuf | Type::DmaInFlight | Type::DeviceCap(_)) {
+                if matches!(locals[*slot].ty, Type::OwnedBuf | Type::MappedPages | Type::DmaBuf | Type::DmaInFlight | Type::DeviceCap(_)) {
                     rhs_b = BindingTime::Dynamic;
                 }
                 if rhs_b == BindingTime::Dynamic && slot_bt[*slot] != BindingTime::Dynamic {

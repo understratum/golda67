@@ -107,6 +107,7 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
             | Type::Bool
             | Type::Enum(_)
             | Type::OwnedBuf
+            | Type::MappedPages
             | Type::DmaBuf
             | Type::DmaInFlight
             | Type::DeviceCap(_) => scalar_intervals.push(iv),

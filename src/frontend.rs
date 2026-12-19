@@ -1060,6 +1060,19 @@ impl SinglePassCompiler {
         let offsets=self.linear_leaf_offsets(ty);
         if offsets.is_empty(){Ownership::Copyable}else{Ownership::Fields(offsets.into_iter().map(|offset|(offset,Ownership::Alive {created_at})).collect())}
     }
+    fn invalidate_comptime_slice(&mut self,expr:&SirExpr) {
+        let slot=match expr {
+            SirExpr::Var(slot)=>Some(*slot),
+            SirExpr::StdCall {func:StdFn::SliceFromArray|StdFn::SliceFromBuf,args}=>match args.first(){Some(SirExpr::Var(slot))=>Some(*slot),_=>None},
+            SirExpr::StdCall {func:StdFn::SliceSubslice {..},args}=>args.first().and_then(|base|match base{SirExpr::Var(slot)=>Some(*slot),_=>None}),
+            _=>None,
+        };
+        if let Some(slot)=slot {
+            if let Some(binding)=self.scopes.iter_mut().rev().find(|binding|binding.slot==slot) {
+                if binding.mutable {binding.comptime_val=None;}
+            }
+        }
+    }
     fn consume_linear_expr(
         &mut self,
         expr: &SirExpr,
@@ -2708,6 +2721,7 @@ impl SinglePassCompiler {
             TokenKind::TyStr => "str".into(),
             TokenKind::TyVoid => "void".into(),
             TokenKind::TyOwnedBuf => "OwnedBuf".into(),
+            TokenKind::TyMappedPages => "MappedPages".into(),
             TokenKind::Plus => "+".into(),
             TokenKind::Minus => "-".into(),
             TokenKind::Star => "*".into(),
@@ -2933,6 +2947,7 @@ impl SinglePassCompiler {
             TokenKind::TyStr => Ok(Type::Str),
             TokenKind::TyVoid => Ok(Type::Void),
             TokenKind::TyOwnedBuf => Ok(Type::OwnedBuf),
+            TokenKind::TyMappedPages => Ok(Type::MappedPages),
             TokenKind::TyDmaBuf => Ok(Type::DmaBuf),
             TokenKind::TyDmaInFlight => Ok(Type::DmaInFlight),
             TokenKind::LBracket => {
@@ -3031,7 +3046,7 @@ impl SinglePassCompiler {
                         Ok(None) => {}
                     }
                     let mut cands: Vec<&str> =
-                        vec!["int", "float", "f32", "f64", "u8", "u16", "u32", "i32", "u64", "bool", "str", "void", "OwnedBuf"];
+                        vec!["int", "float", "f32", "f64", "u8", "u16", "u32", "i32", "u64", "bool", "str", "void", "OwnedBuf", "MappedPages"];
                     for s in &self.structs {
                         cands.push(&s.name);
                     }
@@ -3324,6 +3339,7 @@ impl SinglePassCompiler {
             TokenKind::TyStr => Ok(crate::adt_generics::TypePat::Concrete(Type::Str)),
             TokenKind::TyVoid => Ok(crate::adt_generics::TypePat::Concrete(Type::Void)),
             TokenKind::TyOwnedBuf => Ok(crate::adt_generics::TypePat::Concrete(Type::OwnedBuf)),
+            TokenKind::TyMappedPages => Ok(crate::adt_generics::TypePat::Concrete(Type::MappedPages)),
             TokenKind::TyDmaBuf => Ok(crate::adt_generics::TypePat::Concrete(Type::DmaBuf)),
             TokenKind::TyDmaInFlight => {
                 Ok(crate::adt_generics::TypePat::Concrete(Type::DmaInFlight))
@@ -5768,7 +5784,7 @@ impl SinglePassCompiler {
         if depth >= 16 { return false; }
         let Ok(tok) = scan.next_token() else { return false; };
         match tok.kind {
-            TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr | TokenKind::TyVoid | TokenKind::TyOwnedBuf => true,
+            TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr | TokenKind::TyVoid | TokenKind::TyOwnedBuf | TokenKind::TyMappedPages => true,
             TokenKind::Ident(n) => {
                 if self.capture_local_width_type(&n, types) { return true; }
                 if self.type_param_env.contains_key(&n) || crate::std_catalog::find_module_defining_type(&n).is_some() { return false; }
@@ -6604,7 +6620,7 @@ impl SinglePassCompiler {
         if depth >= 16 { return false; }
         let Ok(tok) = scan.next_token() else { return false; };
         match tok.kind {
-            TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr | TokenKind::TyOwnedBuf => true,
+            TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr | TokenKind::TyOwnedBuf | TokenKind::TyMappedPages => true,
             TokenKind::Ident(name) => {
                 if self.capture_local_width_type(&name, types) { return true; }
                 let ty = Type::Struct(name.clone());
@@ -6632,7 +6648,7 @@ impl SinglePassCompiler {
                 scalar && (!slice || matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::RBracket))
             }
             TokenKind::LBracket if depth == 0 => {
-                !matches!(scan.peek(), Ok(t) if t.kind == TokenKind::TyOwnedBuf)
+                !matches!(scan.peek(), Ok(t) if t.kind == TokenKind::TyOwnedBuf || t.kind == TokenKind::TyMappedPages)
                     && self.skip_deferred_local_type(scan, types, depth + 1)
                     && matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::Semi)
                     && matches!(scan.next_token(), Ok(t) if matches!(t.kind, TokenKind::Int(_)))
@@ -6818,7 +6834,7 @@ impl SinglePassCompiler {
             | StdFn::Assert | StdFn::AssertEq | StdFn::AssertNe | StdFn::BlackBox
             // Local linear buffer operations: ownership and effect checks are
             // performed by the ordinary parser when the body is materialized.
-            | StdFn::EmptyBuf | StdFn::AllocBuf | StdFn::FreeBuf | StdFn::BufLen | StdFn::BufRead | StdFn::BufWrite
+            | StdFn::EmptyBuf | StdFn::AllocBuf | StdFn::FreeBuf | StdFn::MapPages | StdFn::ProtectPages | StdFn::UnmapPages | StdFn::MappedLen | StdFn::MappedRead | StdFn::MappedWrite | StdFn::BufLen | StdFn::BufRead | StdFn::BufWrite
             | StdFn::BufFill | StdFn::BufCopy | StdFn::TryResizeBuf | StdFn::SliceFromBuf | StdFn::SliceLen | StdFn::SliceGet { .. } | StdFn::SliceSet { .. } | StdFn::SliceSum { .. } | StdFn::AtomicLoad | StdFn::AtomicStore | StdFn::AtomicFetchAdd | StdFn::AtomicCas) { return false; }
         use crate::intrinsic_contracts::Arity;
         match f.source_arity() {
@@ -6840,7 +6856,7 @@ impl SinglePassCompiler {
             && self.is_deferred_signature_type(&sig.ret_ty)
             && sig.params.iter().all(|(_, ty)| self.is_deferred_signature_type(ty))
             && !matches!(sig.ret_ty, Type::Array(..))
-            && (matches!(sig.ret_ty, Type::Struct(_) | Type::Enum(_) | Type::OwnedBuf | Type::Slice { .. } | Type::Ref(_)) || sig.params.iter().any(|(_, ty)| matches!(ty, Type::Struct(_) | Type::Enum(_) | Type::Array(..) | Type::OwnedBuf | Type::Slice { .. } | Type::Ref(_))))
+            && (matches!(sig.ret_ty, Type::Struct(_) | Type::Enum(_) | Type::OwnedBuf | Type::MappedPages | Type::Slice { .. } | Type::Ref(_)) || sig.params.iter().any(|(_, ty)| matches!(ty, Type::Struct(_) | Type::Enum(_) | Type::Array(..) | Type::OwnedBuf | Type::MappedPages | Type::Slice { .. } | Type::Ref(_))))
     }
 
     // Async ordinary calls with non-resource inputs and result can be captured
@@ -8865,7 +8881,7 @@ impl SinglePassCompiler {
                     // continue to follow the established lazy policy.
                     let impure_pure_body = is_pure_kw && refs.as_ref().is_some_and(|refs| refs.calls.iter().any(|call| {
                         !self.fn_sigs.contains_key(call) && matches!(StdFn::resolve(None, call),
-                            Some(StdFn::EmptyBuf | StdFn::AllocBuf | StdFn::FreeBuf | StdFn::BufLen | StdFn::BufRead | StdFn::BufWrite
+                            Some(StdFn::EmptyBuf | StdFn::AllocBuf | StdFn::FreeBuf | StdFn::MapPages | StdFn::ProtectPages | StdFn::UnmapPages | StdFn::MappedLen | StdFn::MappedRead | StdFn::MappedWrite | StdFn::BufLen | StdFn::BufRead | StdFn::BufWrite
                                 | StdFn::BufFill | StdFn::BufCopy | StdFn::TryResizeBuf | StdFn::SliceFromBuf
                                 | StdFn::AtomicLoad | StdFn::AtomicStore | StdFn::AtomicFetchAdd | StdFn::AtomicCas))
                     }));
@@ -10419,6 +10435,9 @@ impl SinglePassCompiler {
         let peek = self.lexer.peek()?.clone();
         if matches!(peek.kind, TokenKind::Ident(ref s) if s == "_") {
             self.lexer.next_token()?;
+            if adt.variants.iter().any(|v| v.payload_tys.iter().any(|ty| self.is_linear_type(ty))) {
+                return Err(Diagnostic::error("E0202", format!("wildcard arm cannot safely consume linear payloads of `{}`", adt.display_name), peek.span, "match each variant to transfer or discard its owner safely"));
+            }
             return Ok((None, Vec::new()));
         }
         let (first_id, first_span) = self.expect_ident("ADT variant pattern")?;
@@ -10507,6 +10526,9 @@ impl SinglePassCompiler {
             .zip(variant.payload_tys.iter().zip(variant.payload_field_indices.iter()))
         {
             if bname == "_" {
+                if self.is_linear_type(pty) {
+                    return Err(Diagnostic::error("E0202", format!("linear payload of `{}::{vname}` cannot be ignored", adt.display_name), bsp, "bind and consume the owner in this variant arm"));
+                }
                 continue;
             }
             let b_slot = self.alloc_local(bname.clone(), pty.clone());
@@ -10576,6 +10598,19 @@ impl SinglePassCompiler {
                 scope_depth: arm_scope_depth,
                 comptime_val: None,
             });
+        }
+        // Every inactive tagged-union owner lane is represented by the empty
+        // value. Consume it explicitly so the aggregate's linear storage is
+        // discharged on every match arm, while runtime checks the tag invariant.
+        for inactive in adt.variants.iter().filter(|other| other.tag != variant.tag) {
+            for (payload_ty, field_indices) in inactive.payload_tys.iter().zip(&inactive.payload_field_indices) {
+                if matches!(payload_ty, Type::MappedPages) {
+                    arm_prologue.push(SirStmt::Expr(SirExpr::StdCall {
+                        func: StdFn::DropEmptyMappedPages,
+                        args: vec![SirExpr::FieldLoad { base_slot: scrut_slot, offset_slots: field_indices[0] }],
+                    }));
+                }
+            }
         }
 
         Ok((Some(variant.tag), arm_prologue))
@@ -10684,6 +10719,11 @@ impl SinglePassCompiler {
         m_span: Span,
         out: &mut Vec<SirStmt>,
     ) -> Result<(), Diagnostic> {
+        if self.is_linear_type(&scrut.ty)
+            && matches!(&scrut.sir, SirExpr::Var(_) | SirExpr::FieldLoad { .. } | SirExpr::StructLit { .. })
+        {
+            self.consume_linear_expr(&scrut.sir, &scrut.ty, m_span)?;
+        }
         let scrut_slot = self.spill_struct_expr_to_slot(scrut.sir, &scrut.ty, out);
         self.expect(&TokenKind::LBrace, "`{`")?;
         let mut arms: Vec<(Option<i64>, Vec<SirStmt>)> = Vec::new();
@@ -10732,6 +10772,11 @@ impl SinglePassCompiler {
 
         if let Type::Struct(ref sname) = scrut.ty {
             if let Some(adt) = self.adts.get(sname).cloned() {
+                if self.is_linear_type(&scrut.ty)
+                    && matches!(&scrut.sir, SirExpr::Var(_) | SirExpr::FieldLoad { .. } | SirExpr::StructLit { .. })
+                {
+                    self.consume_linear_expr(&scrut.sir, &scrut.ty, m_span)?;
+                }
                 let scrut_slot =
                     self.spill_struct_expr_to_slot(scrut.sir, &scrut.ty, &mut match_stmts);
                 self.expect(&TokenKind::LBrace, "`{`")?;
@@ -15427,7 +15472,7 @@ impl SinglePassCompiler {
                     || matches!(Type::parse_zig_width_type(&tq), Ok(Some(_)))
                     || matches!(
                         tq.as_str(),
-                        "int" | "float" | "bool" | "str" | "void" | "OwnedBuf" | "i64x4" | "f64x4"
+                        "int" | "float" | "bool" | "str" | "void" | "OwnedBuf" | "MappedPages" | "i64x4" | "f64x4"
                     );
                 ExprOut::simple(SirExpr::Bool(has), Type::Bool, Some(ComptimeVal::Bool(has)))
             }
@@ -16512,6 +16557,7 @@ impl SinglePassCompiler {
             | TokenKind::TyStr
             | TokenKind::TyVoid
             | TokenKind::TyOwnedBuf
+            | TokenKind::TyMappedPages
             | TokenKind::TyDmaBuf
             | TokenKind::TyDmaInFlight => Ok(true),
             TokenKind::Intrinsic(ref s)
@@ -16629,6 +16675,16 @@ impl SinglePassCompiler {
             }
             // `std.<ns>.StructType::{ ... }` qualified struct constructor!
             self.ensure_std_type_loaded(fn_name)?;
+            if let Some(edef) = self.enums.iter().find(|e| e.name == fn_name).cloned() {
+                if matches!(self.lexer.peek()?.kind,TokenKind::Dot|TokenKind::ColonColon) {
+                    self.lexer.next_token()?;
+                    let (variant,vspan)=self.expect_ident("enum variant")?;
+                    if let Some((_,value))=edef.variants.iter().find(|(name,_)|name==&variant) {
+                        return Ok(ExprOut::simple(SirExpr::Int(*value),Type::Enum(edef.name),Some(ComptimeVal::Int(*value))));
+                    }
+                    return Err(Diagnostic::error("E0012",format!("enum `{}` has no variant `{variant}`",edef.name),vspan,"unknown enum variant"));
+                }
+            }
             if let Some(sdef) = self.structs.iter().find(|s| s.name == fn_name).cloned() {
                 if self.lexer.peek()?.kind == TokenKind::ColonColon {
                     self.lexer.next_token()?;
@@ -16688,6 +16744,8 @@ impl SinglePassCompiler {
                 TokenKind::TyStr => ("str".to_string(), mod_tok.span),
                 TokenKind::TyInt => ("int".to_string(), mod_tok.span),
                 TokenKind::TyBool => ("bool".to_string(), mod_tok.span),
+                TokenKind::TyOwnedBuf => ("OwnedBuf".to_string(), mod_tok.span),
+                TokenKind::TyMappedPages => ("MappedPages".to_string(), mod_tok.span),
                 other => {
                     return Err(Diagnostic::error(
                         "E0009",
@@ -16708,6 +16766,16 @@ impl SinglePassCompiler {
                 let (fn_name, fspan) = self.expect_ident("std item")?;
                 return self.resolve_std_member(&mod_or_fn, &fn_name, mspan, fspan);
             } else {
+                // Qualified opaque system types participate in comptime type
+                // queries, but are not runtime values or std functions.
+                if mod_or_fn=="MappedPages" {
+                    self.ensure_std_type_loaded("MappedPages")?;
+                    return Ok(ExprOut::simple(SirExpr::Int(0),Type::MappedPages,None));
+                }
+                if mod_or_fn=="OwnedBuf" {
+                    self.ensure_std_type_loaded("OwnedBuf")?;
+                    return Ok(ExprOut::simple(SirExpr::Int(0),Type::OwnedBuf,None));
+                }
                 // `std.SemanticVersion::{ ... }` or `std.gcd(...)`
                 self.ensure_std_type_loaded(&mod_or_fn)?;
                 if let Some(sdef) = self.structs.iter().find(|s| s.name == mod_or_fn).cloned() {
@@ -17329,9 +17397,6 @@ impl SinglePassCompiler {
         for (i, arg) in args.into_iter().enumerate() {
             let expected_pty = &vdef.payload_tys[i];
             self.verify_type_compat(expected_pty, &arg.ty, span, vname)?;
-            if self.is_linear_type(expected_pty) {
-                self.consume_linear_expr(&arg.sir, expected_pty, span)?;
-            }
             let leaves = self.extract_value_leaf_exprs(arg.sir, expected_pty, &mut pre);
             for (&dst_fi, le) in vdef.payload_field_indices[i].iter().zip(leaves.into_iter()) {
                 fields[dst_fi] = le;
@@ -18252,6 +18317,84 @@ impl SinglePassCompiler {
                 }
                 self.consume_linear_expr(&args[0].sir,&args[0].ty,call_span)?;
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::TryResizeBuf,args:args.into_iter().map(|a|a.sir).collect()},Type::OwnedBuf,None));
+            }
+            StdFn::MapPages => {
+                let valid_status = args.get(1).is_some_and(|a| matches!(&a.ty, Type::Slice {elem, mutable:true} if matches!(elem.as_ref(),Type::Int(_))));
+                if args.len()!=2 || !args[0].ty.is_int() || !valid_status {
+                    return Err(Diagnostic::error("E0113", "map_pages expects (bytes: int, status: &mut [int])", call_span, "invalid page mapping operands"));
+                }
+                self.ensure_std_type_loaded("PageAccess")?;
+                self.invalidate_comptime_slice(&args[1].sir);
+                return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::MapPages,args:args.into_iter().map(|a|a.sir).collect()},Type::MappedPages,None));
+            }
+            StdFn::ProtectPages => {
+                let valid_status = args.get(2).is_some_and(|a| matches!(&a.ty, Type::Slice {elem, mutable:true} if matches!(elem.as_ref(),Type::Int(_))));
+                if args.len()!=3 || !matches!(args[0].ty,Type::MappedPages) || args[1].ty!=Type::Enum("PageAccess".into()) || !valid_status {
+                    return Err(Diagnostic::error("E0113", "protect_pages expects (MappedPages, PageAccess, &mut [int])", call_span, "invalid page protection transition"));
+                }
+                self.consume_linear_expr(&args[0].sir,&args[0].ty,call_span)?;
+                self.invalidate_comptime_slice(&args[2].sir);
+                return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::ProtectPages,args:args.into_iter().map(|a|a.sir).collect()},Type::MappedPages,None));
+            }
+            StdFn::UnmapPages => {
+                let valid_status = args.get(1).is_some_and(|a| matches!(&a.ty, Type::Slice { elem, mutable: true } if matches!(elem.as_ref(), Type::Int(_))));
+                if args.len() != 2 || !matches!(args[0].ty, Type::MappedPages) || !valid_status {
+                    return Err(Diagnostic::error("E0113", "unmap_pages expects (MappedPages, &mut [int])", call_span, "invalid unmap operands"));
+                }
+                self.ensure_std_type_loaded("PageUnmapResult")?;
+                let adt = self.adts.values().find(|adt| adt.display_name == "PageUnmapResult").cloned().ok_or_else(|| Diagnostic::error("E0012", "std.mem.PageUnmapResult type was not loaded", call_span, "missing tagged page-unmap result type"))?;
+                let success = adt.variants.iter().find(|variant| variant.name == "Unmapped").cloned().ok_or_else(|| Diagnostic::error("E0012", "PageUnmapResult::Unmapped variant is missing", call_span, "invalid std page-unmap result declaration"))?;
+                let failed = adt.variants.iter().find(|variant| variant.name == "Failed").cloned().ok_or_else(|| Diagnostic::error("E0012", "PageUnmapResult::Failed variant is missing", call_span, "invalid std page-unmap result declaration"))?;
+                if failed.payload_tys != [Type::MappedPages, Type::int()] {
+                    return Err(Diagnostic::error("E0012", "PageUnmapResult::Failed must contain (MappedPages, int)", call_span, "invalid std page-unmap result payload"));
+                }
+                let result_ty = Type::Struct(adt.name.clone());
+                let sdef = self.structs.iter().find(|def| def.name == adt.name).cloned().ok_or_else(|| Diagnostic::error("E0012", "PageUnmapResult storage layout is missing", call_span, "invalid std page-unmap result layout"))?;
+                self.consume_linear_expr(&args[0].sir, &args[0].ty, call_span)?;
+                self.invalidate_comptime_slice(&args[1].sir);
+
+                let status_slot = self.alloc_local("__page_unmap_status".into(), args[1].ty.clone());
+                self.pending_stmts.push(SirStmt::Let { slot: status_slot, init: args[1].sir.clone() });
+                let owner_slot = self.alloc_local("__page_unmap_owner".into(), Type::MappedPages);
+                self.pending_stmts.push(SirStmt::Let {
+                    slot: owner_slot,
+                    init: SirExpr::StdCall { func: StdFn::UnmapPages, args: vec![args[0].sir.clone(), SirExpr::Var(status_slot)] },
+                });
+                let status_value = SirExpr::StdCall {
+                    func: StdFn::SliceGet { elem_size: 8, signed: true, bits: 64, is_f32: false },
+                    args: vec![SirExpr::Var(status_slot), SirExpr::Int(0)],
+                };
+                let mut fields: Vec<SirExpr> = sdef.fields.iter().map(|(_, ty)| crate::adt_generics::default_zero_sir_for_scalar(ty)).collect();
+                fields[0] = SirExpr::Select {
+                    cond: Box::new(SirExpr::Binary { op: BinOp::Eq, lhs: Box::new(status_value.clone()), rhs: Box::new(SirExpr::Int(0)), lhs_iv: Interval::full_i64(), rhs_iv: Interval::exact(0) }),
+                    then_val: Box::new(SirExpr::Int(success.tag)),
+                    else_val: Box::new(SirExpr::Int(failed.tag)),
+                };
+                fields[failed.payload_field_indices[0][0]] = SirExpr::Var(owner_slot);
+                fields[failed.payload_field_indices[1][0]] = status_value;
+                let result_slot = self.alloc_local("__page_unmap_result".into(), result_ty.clone());
+                return Ok(ExprOut::simple(SirExpr::StructLit { slot: result_slot, fields }, result_ty, None));
+            }
+            StdFn::MappedLen => {
+                if args.len()!=1 || !matches!(args[0].ty,Type::MappedPages) {
+                    return Err(Diagnostic::error("E0113", "mapped_len expects MappedPages", call_span, "invalid mapping owner"));
+                }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::MappedLen,args:vec![args.remove(0).sir]},Type::int(),None));
+            }
+            StdFn::MappedRead => {
+                if args.len()!=2 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() {
+                    return Err(Diagnostic::error("E0113", "mapped_read expects (MappedPages, byte_offset)", call_span, "invalid mapping read"));
+                }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::MappedRead,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
+            }
+            StdFn::MappedWrite => {
+                if args.len()!=3 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() {
+                    return Err(Diagnostic::error("E0113", "mapped_write expects (MappedPages, byte_offset, u8_value)", call_span, "invalid mapping write"));
+                }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::MappedWrite,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
             }
             StdFn::AllocBuf => {
                 if args.len() != 1 || !args[0].ty.is_int() {

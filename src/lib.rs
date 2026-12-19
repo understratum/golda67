@@ -40,6 +40,7 @@ mod sir_physical_abi;
 mod fp_policy;
 mod soft_fma_x86;
 mod host_runtime_x86;
+mod page_mapping_runtime_blobs;
 mod async_scheduler_x86;
 mod async_channels_x86;
 mod par_threads_x86;

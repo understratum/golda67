@@ -30,8 +30,8 @@ struct Node<'a>{op:Op<'a>,next:Vec<usize>}
 struct Graph<'a>{f:&'a SirFunc,nodes:Vec<Node<'a>>,entry:usize,slots:usize}
 #[derive(Default)]
 pub(crate) struct Contracts<'a>{graphs:HashMap<&'a str,Graph<'a>>,strings:&'a [String],structs:HashMap<&'a str,&'a StructDef>,readonly:HashSet<&'a str>}
-fn memory_type(t:&Type)->bool{matches!(t,Type::Struct(_)|Type::OwnedBuf|Type::DmaBuf|Type::DmaInFlight|Type::Sret(_)|Type::Slice {..}|Type::Str|Type::Ref(_))}
-fn supported_type(t:&Type)->bool{matches!(t,Type::Struct(_)|Type::OwnedBuf|Type::DmaBuf|Type::DmaInFlight|Type::AbiWord {..}|Type::Sret(_)|Type::Int(_)|Type::BitInt {..}|Type::Bool|Type::Float(_)|Type::F32|Type::Enum(_)|Type::Void|Type::Slice {..}|Type::Str|Type::Ref(_))}
+fn memory_type(t:&Type)->bool{matches!(t,Type::Struct(_)|Type::OwnedBuf|Type::MappedPages|Type::DmaBuf|Type::DmaInFlight|Type::Sret(_)|Type::Slice {..}|Type::Str|Type::Ref(_))}
+fn supported_type(t:&Type)->bool{matches!(t,Type::Struct(_)|Type::OwnedBuf|Type::MappedPages|Type::DmaBuf|Type::DmaInFlight|Type::AbiWord {..}|Type::Sret(_)|Type::Int(_)|Type::BitInt {..}|Type::Bool|Type::Float(_)|Type::F32|Type::Enum(_)|Type::Void|Type::Slice {..}|Type::Str|Type::Ref(_))}
 // Prove the common partition `s.slice(0,k), s.slice(k,len(s))` without
 // assuming anything about k. Both primitives clamp to the same base length;
 // all repeated operands are side-effect-free locals evaluated without writes.
@@ -682,6 +682,16 @@ impl Run<'_,'_,'_>{
                     for input in &args {self.read(g.f,state,*input,None,None,check)?;}
                     Argument::default()
                 },
+                StdFn::HostPollMany=>{
+                    let target=args[0];let Some(d)=target.descriptor else{return Ok(None);};
+                    if check {
+                        d.access(1,true).map_err(|m|err(g.f,m))?;
+                        if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"host poll requires u8 kernel-layout bytes"));}
+                    }
+                    self.read(g.f,state,target,None,None,check)?;
+                    self.store_payload(state,target,None,None,Argument::default(),false);
+                    Argument::default()
+                },
                 StdFn::HostRun=>{
                     let input=args[1];let Some(d)=input.descriptor else{return Ok(None);};
                     if check {d.access(1,false).map_err(|m|err(g.f,m))?;if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"host run requires u8 argv encoding"));}}
@@ -689,15 +699,15 @@ impl Run<'_,'_,'_>{
                     self.read(g.f,state,input,None,None,check)?;
                     Argument::default()
                 },
-                StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite=>{
+                StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketRecv=>{
                     let target=args[1];let Some(d)=target.descriptor else{return Ok(None);};
                     if check {
-                        d.access(1,matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostClockRead|StdFn::HostFstat)).map_err(|m|err(g.f,m))?;
+                        d.access(1,matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketRecv)).map_err(|m|err(g.f,m))?;
                         if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"host bulk I/O requires u8 encoding"));}
                     }
                     if *func==StdFn::HostLstat {self.read(g.f,state,a,None,None,check)?;}
                     self.read(g.f,state,target,None,None,check)?;
-                    if matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostClockRead|StdFn::HostFstat) {self.store_payload(state,target,None,None,Argument::default(),false);}
+                    if matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketRecv) {self.store_payload(state,target,None,None,Argument::default(),false);}
                     Argument::default()
                 },
                 StdFn::SharedRead {..}=>{self.read(g.f,state,a,Some(0),Some(8),check)?;self.payload(g.f,state,a,Some(0),Some(8),check)?},
