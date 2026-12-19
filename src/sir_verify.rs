@@ -82,12 +82,12 @@ pub(crate) fn shared_address_slots(f:&SirFunc)->HashSet<usize> {
 }
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-enum Scalar { Sret, Ref,Int,Bool,Float,Str,Void,Array,Slice,Struct,Owned,Dma,Flight,Device,Irq,Vector,Fat }
+enum Scalar { Sret, Ref,Int,Bool,Float,Str,Void,Array,Slice,Struct,Owned,Mapped,PageAccess,Dma,Flight,Device,Irq,Vector,Fat }
 fn scalar_type(t:&Type)->Option<Scalar> {
     match t { Type::AbiWord {..}=>Some(Scalar::Int),Type::Sret(_)=>Some(Scalar::Sret),Type::Ref(_)=>Some(Scalar::Ref),Type::Int(_)|Type::BitInt { .. }=>Some(Scalar::Int),Type::Bool=>Some(Scalar::Bool),
         Type::Float(_)|Type::F32=>Some(Scalar::Float),Type::Str=>Some(Scalar::Str),Type::Void=>Some(Scalar::Void),
         Type::Array(..)=>Some(Scalar::Array),Type::Slice {..}=>Some(Scalar::Slice),Type::Struct(_)=>Some(Scalar::Struct),
-        Type::OwnedBuf=>Some(Scalar::Owned),Type::DmaBuf=>Some(Scalar::Dma),Type::DmaInFlight=>Some(Scalar::Flight),
+        Type::OwnedBuf=>Some(Scalar::Owned),Type::MappedPages=>Some(Scalar::Mapped),Type::Enum(name) if name=="PageAccess"=>Some(Scalar::PageAccess),Type::DmaBuf=>Some(Scalar::Dma),Type::DmaInFlight=>Some(Scalar::Flight),
         Type::DeviceCap(_)=>Some(Scalar::Device),Type::IrqCap(_)=>Some(Scalar::Irq),Type::Future(..)=>Some(Scalar::Int),Type::Chan(..)=>Some(Scalar::Int),Type::Enum(_)=>Some(Scalar::Int),Type::I64x4|Type::F64x4=>Some(Scalar::Vector) }
 }
 fn compatible(a:Option<Scalar>,b:Option<Scalar>,f:&SirFunc)->Result<(),Diagnostic> {
@@ -491,15 +491,30 @@ pub fn verify_target(p:&CompiledProgram,target:TargetOs)->Result<(),Diagnostic> 
         crate::sir_physical_abi::validate(p)?;
         return verify_x86_intrinsics(p,target,None);
     }
-    fn scalar(t:&Type)->bool { matches!(t,Type::Int(_)|Type::Bool|Type::Void) }
+    fn page_subset_type(t:&Type)->bool {
+        match t {
+            Type::Int(_) | Type::Bool | Type::Void | Type::MappedPages => true,
+            Type::Enum(name) if name == "PageAccess" => true,
+            Type::Slice { elem, mutable: true } => matches!(elem.as_ref(), Type::Int(_)),
+            Type::Array(elem, len) => *len <= 128 && matches!(elem.as_ref(), Type::Int(_)),
+            Type::Struct(name) | Type::Sret(name) => name == "PageUnmapResult",
+            _ => false,
+        }
+    }
     fn unsupported(f:&SirFunc,t:TargetOs,what:&str)->Diagnostic {
         Diagnostic::error("E0902",format!("{t:?}: unsupported {what} in `{}`",f.name),f.span,"backend capability is not implemented")
             .with_fix("use linux-x86_64/windows-x86_64 or rewrite using the documented scalar cross-target subset")
     }
+    // Emit user-declared functions as before (including externally inspected
+    // helper symbols), but ignore unreachable generated std catalog bodies.
+    // Reachable generated helpers remain subject to the same fail-closed gate.
+    let emitted=crate::whole_prog::backend_emit_functions(&p.funcs);
     // Iterative even for direct callers that have not yet run structural checks.
-    for f in &p.funcs {
-        if target==TargetOs::LinuxRiscv64 && f.locals.len()>240 { return Err(unsupported(f,target,"RV64 frame larger than immediate prologue range")); }
-        if f.params.len()>8 || !scalar(&f.ret_ty) || f.locals.iter().any(|l|!scalar(&l.ty)) { return Err(unsupported(f,target,"ABI type or parameter count")); }
+    for f in p.funcs.iter().filter(|f|emitted.contains(&f.name)) {
+        let frame_words:usize=f.locals.iter().fold(0usize,|sum,local|sum.saturating_add(local.qword_count.max(1)));
+        let abi_words:usize=f.params.iter().fold(0usize,|sum,(_,ty,_)|sum.saturating_add(if matches!(ty,Type::Slice {..}) {2} else {1}));
+        if target==TargetOs::LinuxRiscv64 && (f.locals.len()>240 || frame_words>250) { return Err(unsupported(f,target,"RV64 frame larger than immediate prologue range")); }
+        if abi_words>8 || !matches!(&f.ret_ty,Type::Int(_)|Type::Bool|Type::Void) || f.locals.iter().any(|l|!page_subset_type(&l.ty)) || f.params.iter().any(|(_,ty,_)|!page_subset_type(ty)) { return Err(unsupported(f,target,"page-mapping ABI type or parameter count")); }
         let mut remaining=VerificationLimits::default().max_nodes;
         if f.body.len()>remaining { return Err(unsupported(f,target,"function body width")); }
         let mut tasks=Vec::new();push_stmts(&mut tasks,&f.body,0,0);
@@ -509,11 +524,33 @@ pub fn verify_target(p:&CompiledProgram,target:TargetOs)->Result<(),Diagnostic> 
                 Task::Expr(e,depth)=> {
                     if depth>256 { return Err(unsupported(f,target,"expression depth")); }
                     use SirExpr::*;
+                    let page_sir_supported=match e {
+                        ArrayLit { slot, .. }|ArrayRepeat { slot, .. }=>f.locals.get(*slot).is_some_and(|local|matches!(&local.ty,Type::Array(..))),
+                        StructLit { slot, fields }=>fields.len()==3 && f.locals.get(*slot).is_some_and(|local|matches!(&local.ty,Type::Struct(name) if name=="PageUnmapResult")),
+                        FieldLoad { base_slot, offset_slots }=>*offset_slots<3 && f.locals.get(*base_slot).is_some_and(|local|matches!(&local.ty,Type::Struct(name) if name=="PageUnmapResult")),
+                        StdCall { func,args }=>match func {
+                            StdFn::Exit=>args.len()==1,
+                            StdFn::MulHi64|StdFn::UMulHi64=>args.len()==2,
+                            StdFn::MapPages=>args.len()==2,
+                            StdFn::ProtectPages=>args.len()==3,
+                            StdFn::UnmapPages=>args.len()==2,
+                            StdFn::MappedLen=>args.len()==1,
+                            StdFn::MappedRead=>args.len()==2,
+                            StdFn::MappedWrite=>args.len()==3,
+                            StdFn::DropEmptyMappedPages=>args.len()==1,
+                            StdFn::SliceFromArray=>args.len()==2,
+                            StdFn::SliceGet { elem_size:8,.. }=>args.len()==2,
+                            StdFn::SretBorrow=>args.len()==1 && matches!(args.first(),Some(Var(slot)) if f.locals.get(*slot).is_some_and(|local|matches!(&local.ty,Type::Struct(name) if name=="PageUnmapResult"))),
+                            StdFn::SretStore { field }=>*field<3 && args.len()==2 && matches!(args.first(),Some(Var(slot)) if f.locals.get(*slot).is_some_and(|local|matches!(&local.ty,Type::Sret(name) if name=="PageUnmapResult"))),
+                            _=>false,
+                        },
+                        _=>false,
+                    };
                     let supported=match e {
                         Int(_)|Bool(_)|Var(_)|Unary { .. }|Binary { .. }|Call { .. }=>true,
-                        AndNot(_,_)|Select { .. }=>target==TargetOs::LinuxAarch64,
-                        StdCall { func,args }=>matches!((func,args.len()),(StdFn::Exit,1)|(StdFn::MulHi64,2)|(StdFn::UMulHi64,2)),
-                        _=>false,
+                        AndNot(_,_)=>target==TargetOs::LinuxAarch64,
+                        Select { .. }=>true,
+                        _=>page_sir_supported,
                     };
                     if !supported { return Err(unsupported(f,target,"SIR expression")); }
                     if matches!(e,Binary { op:BinOp::Div|BinOp::Rem|BinOp::SafeDiv|BinOp::And|BinOp::Or,.. }) { return Err(unsupported(f,target,"division/remainder or short-circuit boolean operation")); }
@@ -524,13 +561,28 @@ pub fn verify_target(p:&CompiledProgram,target:TargetOs)->Result<(),Diagnostic> 
                     if depth>256 { return Err(unsupported(f,target,"statement depth")); }
                     match s {
                         SirStmt::Let { init,.. }|SirStmt::Assign { val:init,.. }|SirStmt::Expr(init)=>tasks.push(Task::Expr(init,depth+1)),
+                        SirStmt::FieldAssign { base_slot,offset_slots,val }=>{
+                            if *offset_slots>=3 || !f.locals.get(*base_slot).is_some_and(|local|matches!(&local.ty,Type::Struct(name) if name=="PageUnmapResult")) { return Err(unsupported(f,target,"field write outside PageUnmapResult")); }
+                            tasks.push(Task::Expr(val,depth+1));
+                        },
                         SirStmt::Return(Some(e))=>tasks.push(Task::Expr(e,depth+1)),
                         SirStmt::Return(None)=>{},
                         SirStmt::If { cond,then_body,else_body }=> {
                             if then_body.len().saturating_add(else_body.len())>remaining { return Err(unsupported(f,target,"branch width")); }
                             push_stmts(&mut tasks,then_body,0,depth+1);push_stmts(&mut tasks,else_body,0,depth+1);tasks.push(Task::Expr(cond,depth+1));
                         }
-                        _=>return Err(unsupported(f,target,"SIR statement (only scalar assignments, if and return are currently validated)")),
+                        SirStmt::TailCallSelf { args }=>for arg in args { tasks.push(Task::Expr(arg,depth+1)); },
+                        SirStmt::CfgGraph { blocks,.. }=>{
+                            if blocks.iter().fold(0usize,|sum,block|sum.saturating_add(block.stmts.len()))>remaining { return Err(unsupported(f,target,"CFG body width")); }
+                            for block in blocks {
+                                push_stmts(&mut tasks,&block.stmts,0,depth+1);
+                                match &block.term {
+                                    SirCfgTerm::Branch { cond,.. }|SirCfgTerm::Return(Some(cond))=>tasks.push(Task::Expr(cond,depth+1)),
+                                    SirCfgTerm::Jump(_)|SirCfgTerm::Return(None)|SirCfgTerm::ExitCfg=>{},
+                                }
+                            }
+                        }
+                        _=>return Err(unsupported(f,target,"SIR statement outside the page-mapping scalar/ADT subset")),
                     }
                 }
                 _=>unreachable!("capability traversal never schedules type tasks"),
@@ -551,6 +603,14 @@ fn verify_x86_intrinsics(p:&CompiledProgram,target:TargetOs,_cpu:Option<&crate::
     let mut tasks=Vec::new();
     let mut remaining=VerificationLimits::default().max_nodes;
     for f in &p.funcs {
+        let linux_os_file_api = matches!(f.name.as_str(),
+            "__std_os_open_bytes" | "__std_os_open_dir_bytes" |
+            "__std_os_read_some" | "__std_os_write_some" | "__std_os_write_all" |
+            "__std_os_close" | "__std_os_seek" | "__std_os_truncate" |
+            "__std_os_fstat_raw" | "__std_os_read_dir");
+        if linux_os_file_api && target != TargetOs::LinuxX86_64 {
+            return Err(Diagnostic::error("E0902",format!("{target:?}: std.os file-descriptor API is implemented only for Linux x86-64 (in `{}`)",f.name),f.span,"unsupported backend operation"));
+        }
         if f.body.len()>remaining { return Err(error(f,"target capability work limit")); }
         push_stmts(&mut tasks,&f.body,0,0);
         while let Some(task)=tasks.pop() {
@@ -636,7 +696,7 @@ fn intrinsic_type(func:StdFn,args:&[SirExpr],actual:&[Option<Scalar>],f:&SirFunc
         let Some(actual)=actual else{return false;};
         match expected {
             A::Sret=>actual==S::Sret,A::Ref=>matches!(actual,S::Ref|S::Fat),A::Int=>actual==S::Int,A::Bool=>actual==S::Bool,A::Float=>actual==S::Float,A::Str=>matches!(actual,S::Str|S::Fat),
-            A::Array=>actual==S::Array,A::Owned=>actual==S::Owned,A::Slice|A::ByteSlice {..}=>matches!(actual,S::Slice|S::Fat),
+            A::Array=>actual==S::Array,A::Owned=>actual==S::Owned,A::Mapped=>actual==S::Mapped,A::PageAccess=>actual==S::PageAccess,A::Slice|A::ByteSlice {..}=>matches!(actual,S::Slice|S::Fat),
             A::Device=>actual==S::Device,A::Irq=>actual==S::Irq,A::Dma=>actual==S::Dma,A::Flight=>actual==S::Flight,A::Any=>true,
             A::ArrayOrSlice=>matches!(actual,S::Array|S::Slice|S::Fat),A::Word=>matches!(actual,S::Int|S::Bool|S::Float),
             A::FatPtr=>matches!(actual,S::Str|S::Slice|S::Ref|S::Fat),A::Hashable=>matches!(actual,S::Int|S::Str),
@@ -652,12 +712,17 @@ fn intrinsic_type(func:StdFn,args:&[SirExpr],actual:&[Option<Scalar>],f:&SirFunc
     }
     let signature=func.signature();
     for (i,(&expected,&actual)) in signature.arguments.iter().zip(actual).enumerate() {
-        if !accepts(expected,actual){return Err(error(f,format!("{func:?} argument {}: expected {expected:?}, got {actual:?}",i+1)));}
+        // Simple enum variants lower to integer literals in current SIR. Keep
+        // PageAccess sealed to the three declared discriminants at that boundary;
+        // named enum locals retain the dedicated PageAccess scalar type.
+        let sealed_page_access=expected==A::PageAccess && actual==Some(S::Int)
+            && matches!(args.get(i),Some(SirExpr::Int(0..=2)));
+        if !accepts(expected,actual) && !sealed_page_access{return Err(error(f,format!("{func:?} argument {}: expected {expected:?}, got {actual:?}",i+1)));}
     }
     if matches!(func,StdFn::AssertEq|StdFn::AssertNe){compatible(actual[0],actual[1],f)?;}
     Ok(match signature.result {
         R::Sret=>Some(S::Sret),R::Ref=>Some(S::Ref),R::Int=>Some(S::Int),R::Bool=>Some(S::Bool),R::Float=>Some(S::Float),R::Str=>Some(S::Str),R::Void=>Some(S::Void),
-        R::Owned=>Some(S::Owned),R::Slice=>Some(S::Slice),R::Device=>Some(S::Device),R::Irq=>Some(S::Irq),R::Dma=>Some(S::Dma),R::Flight=>Some(S::Flight),R::Fat=>Some(S::Fat),
+        R::Owned=>Some(S::Owned),R::Mapped=>Some(S::Mapped),R::Slice=>Some(S::Slice),R::Device=>Some(S::Device),R::Irq=>Some(S::Irq),R::Dma=>Some(S::Dma),R::Flight=>Some(S::Flight),R::Fat=>Some(S::Fat),
         R::Argument(i)=>actual.get(i).copied().ok_or_else(||error(f,"intrinsic dependent result argument missing"))?,
         R::Future=>Some(S::Int),
         R::Chan=>Some(S::Int),

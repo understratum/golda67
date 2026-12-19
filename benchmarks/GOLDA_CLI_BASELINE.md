@@ -286,3 +286,31 @@ the missed-SIR-pattern case, so this change is a correctness/completeness fix fo
 Switch/CFG SIR rather than a general speedup claim. The strong measured runtime
 wins remain the loop-local buffer and array cases above. Raw paired samples:
 `benchmarks/golda_cli_results/switch-cfg-stack-promotion.csv`.
+
+## Bounded dynamic-size buffer stack promotion
+
+Stack promotion now also accepts `alloc_buf(n)` when the SIR interval proves
+`1 <= n <= 64`. It reserves a fixed stack array at the proven maximum while
+storing and returning the actual runtime length. Promotion is refused when any
+buffer access cannot be proven valid for every length in the interval; the
+original heap path remains in that case. The benchmark fixture obtains both its
+loop count and requested buffer length from argv, validates/refines the size to
+`1..=8`, and writes/reads only index zero.
+
+Paired A/B compares base commit `adec73d28eca33d7e96e472ebc5f5c29b4b00653`
+against the working tree, with the same Rust 1.100.1 toolchain (installed via
+PyPI `rustc-bin`), release compiler builds, default `x86-64` target profile,
+20,000 runtime iterations and 31 alternating samples. Runtime includes starting
+the generated executable; every run validates its result in-program.
+
+| Generated native runtime | p50 before → after | Paired median change | p10…p90 paired change |
+|---|---:|---:|---:|
+| 20K dynamic-size alloc/write/read/free iterations, size 8 | 144,045 → 375 µs | −99.73% (about 384× faster) | −99.80%…−99.60% |
+
+The gain is specific to the repeated small-buffer allocation workload: this
+change removes 20,000 heap allocations in the measured run. Golda-reported
+compile p50 for this fixture was 3,771 → 5,056 µs; the compile-time delta was
+noisy (paired median +25.55%, p10…p90 −11.30%…+61.13%) and is not claimed as a
+stable general compile-time regression. Both before/after executables also
+passed correctness runs at requested sizes 1, 4, and 8. Raw paired samples:
+`benchmarks/golda_cli_results/dynamic-bounded-buffer-promotion.csv`.

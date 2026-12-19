@@ -403,7 +403,9 @@ cargo test --release
 - `examples/01_hello.gld` .. `examples/15_v09_traits_impls_and_zerocopy_adts.gld` — демонстрационные программы всех поколений языка (`v0.1`–`v0.9`).
 - `benchmarks/` — честные бенчмарки скорости компиляции и прямого сравнения с `rustc`, `gcc`, `g++` и рукописным `x86_64` ассемблером (на Linux `ELF64` и Windows `PE32+`).
 - `tests/compiler_tests.rs` — 49 интеграционных тест-сьютов `v0.1`–`v0.9` (Zero-Vtable `trait`/`impl`, прелюд-трейты, Zero-Copy `str`/`&[T]` в структурах и ADT, `E0701`–`E0704`, безаннотационный Futamura + `79 B` leaf, дженерики, Zero-Stack ADTs + `?`, `defer`/`errdefer`, `golda test`, `E0403`–`E0604`, `LIR`/`.symtab`/`disasm`, `LL(1)`, `-native`, суперкомпиляция, `BitInt`, `std` и `@comptime`).
-- `docs/SPEC.md` — полная спецификация языка и стандартной библиотеки `std`.
+- `docs/LEARN_GOLDA.md` — подробное учебное руководство по актуальному Golda 1.0: синтаксис, типы, чистота, владение, generics/traits/ADT, `comptime`/`@fn`, async/scheduler, std и архитектура компилятора; с явным разделением ограничений и реализованных механизмов.
+- `docs/STD_OS_LINUX.md` — Linux syscall-number catalog `std.os`, ABI/version scope, common UAPI constants, запрет на raw syscall escape hatch и план typed safe wrappers.
+- `docs/SPEC.md` — историческая спецификация поколения v0.2; полезна для исходной модели, но не заменяет актуальное руководство и сверку с реализацией.
 - `docs/GOLDA_R1_DIRECTORY.md` — пятый R1 increment: directories, rename/remove, checked dirent parser на Golda и byte-path policy.
 - `docs/GOLDA_R1_ENVIRONMENT.md` — шестой R1 increment: readonly inherited env bytes и Golda lookup с различением missing/empty.
 - `docs/GOLDA_R1_METADATA.md` — седьмой R1 increment: Linux no-follow metadata, checked output и typed Golda decoder.

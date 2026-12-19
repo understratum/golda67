@@ -78,6 +78,7 @@ pub fn mangle_type(ty: &Type) -> String {
         Type::Ref(t)=>format!("Ref_{}",mangle_type(t)),
         Type::Void => "void".to_string(),
         Type::OwnedBuf => "OwnedBuf".to_string(),
+        Type::MappedPages => "MappedPages".to_string(),
         Type::DmaBuf => "DmaBuf".to_string(),
         Type::DmaInFlight => "DmaInFlight".to_string(),
         Type::DeviceCap(d) => format!("Dev_{d}"),
@@ -336,6 +337,7 @@ pub fn flatten_value_type_to_scalars(
         | Type::Bool
         | Type::Enum(_)
         | Type::OwnedBuf
+        | Type::MappedPages
         | Type::DmaBuf
         | Type::DmaInFlight
         | Type::DeviceCap(_)
@@ -437,7 +439,9 @@ pub fn build_adt_and_struct(
         let mut payload_field_indices = Vec::with_capacity(payload_tys.len());
 
         for pty in &payload_tys {
-            if contains_linear_type(pty,structs){return Err(Diagnostic::error("E0601",format!("linear resource payloads are not supported inside tagged union `{display_name}::{vname}`"),span,"inactive variants require conditional ownership tracking"));}
+            if contains_linear_type(pty, structs) && !matches!(pty, Type::MappedPages) {
+                return Err(Diagnostic::error("E0601", format!("linear resource payloads are not supported inside tagged union `{display_name}::{vname}`"), span, "inactive variants require conditional ownership tracking"));
+            }
             let leaves =
                 flatten_value_type_to_scalars(pty, structs, span, &format!("{display_name}::{vname}"))?;
             let mut indices_for_payload = Vec::with_capacity(leaves.len());

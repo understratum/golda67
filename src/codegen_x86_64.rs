@@ -7480,6 +7480,15 @@ impl CodegenX86_64 {
                 self.emit_expr(&args[0], func, name_to_idx);
                 self.emit_checked_buffer_alloc(false);
             }
+            StdFn::DropEmptyMappedPages => {
+                self.emit_expr(&args[0], func, name_to_idx);
+                self.emit(&[0x48, 0x85, 0xC0]); // empty owner only
+                let empty = self.emit_jz_placeholder();
+                self.emit(&[0x0F, 0x0B]); // a mismatched tag/owner pair is an invariant violation
+                let end = self.code.len();
+                self.patch_rel32(empty, end);
+                self.emit(&[0x31, 0xC0]);
+            }
             StdFn::FreeBuf if matches!(self.target,TargetOs::LinuxX86_64|TargetOs::WindowsX86_64)=>{
                 self.emit_expr(&args[0],func,name_to_idx);
                 self.emit_owned_mapping_call("__rt_owned_free");
@@ -8126,13 +8135,13 @@ impl CodegenX86_64 {
                 let p_done = self.code.len();
                 self.code[p_head + 4] = (p_done - (p_head + 5)) as u8;
             }
-            StdFn::HostCreateNew|StdFn::HostRenameNew|StdFn::HostClockRead|StdFn::HostEnvCount|StdFn::HostEnvAt|StdFn::HostArgCount|StdFn::HostArgAt|StdFn::HostOpen|StdFn::HostReadByte|StdFn::HostWriteByte|StdFn::HostClose|StdFn::HostRead|StdFn::HostWrite|StdFn::HostRun|StdFn::HostChmod|StdFn::HostMkdir|StdFn::HostRemove|StdFn::HostRename|StdFn::HostOpenDir|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostFstat|StdFn::HostSeek|StdFn::HostTruncate=>{
+            StdFn::LinuxOsFileGuard|StdFn::HostSignal|StdFn::HostPollOne|StdFn::HostPollMany|StdFn::HostSocketOpen|StdFn::HostSocketConnect|StdFn::HostSocketBind|StdFn::HostSocketListen|StdFn::HostSocketAccept|StdFn::HostSocketPair|StdFn::HostEventfdOpen|StdFn::HostPidfdOpen|StdFn::HostPidfdSendSignal|StdFn::HostSocketOption|StdFn::HostSocketSend|StdFn::HostSocketRecv|StdFn::HostCreateNew|StdFn::HostRenameNew|StdFn::HostClockRead|StdFn::HostEnvCount|StdFn::HostEnvAt|StdFn::HostArgCount|StdFn::HostArgAt|StdFn::HostOpen|StdFn::HostReadByte|StdFn::HostWriteByte|StdFn::HostClose|StdFn::HostRead|StdFn::HostWrite|StdFn::HostRun|StdFn::HostChmod|StdFn::HostMkdir|StdFn::HostRemove|StdFn::HostRename|StdFn::HostOpenDir|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostFstat|StdFn::HostSeek|StdFn::HostTruncate|StdFn::MapPages|StdFn::ProtectPages|StdFn::UnmapPages|StdFn::MappedLen|StdFn::MappedRead|StdFn::MappedWrite=>{
                 // Preserve Golda callee-live and expression scratch registers.
                 // Evaluate operands left-to-right before populating syscall ABI.
                 self.emit(&[0x57,0x56,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53]);
                 for (index,arg) in args.iter().enumerate() {
                     self.emit_expr(arg,func,name_to_idx);self.code.push(0x50);
-                    if (matches!(sfn,StdFn::HostCreateNew|StdFn::HostRenameNew|StdFn::HostLstat|StdFn::HostOpen|StdFn::HostChmod|StdFn::HostMkdir|StdFn::HostRemove|StdFn::HostOpenDir|StdFn::HostRename|StdFn::HostRun) && index==0)||(matches!(sfn,StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostRenameNew|StdFn::HostRename|StdFn::HostRun)&&index==1) {self.code.push(0x52);}
+                    if (matches!(sfn,StdFn::HostCreateNew|StdFn::HostRenameNew|StdFn::HostLstat|StdFn::HostOpen|StdFn::HostChmod|StdFn::HostMkdir|StdFn::HostRemove|StdFn::HostOpenDir|StdFn::HostRename|StdFn::HostRun) && index==0)||(matches!(sfn,StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketRecv|StdFn::HostRenameNew|StdFn::HostRename|StdFn::HostRun)&&index==1)||(sfn==StdFn::MapPages && index==1)||(sfn==StdFn::HostPollMany && index==0)||(sfn==StdFn::ProtectPages && index==2)||(sfn==StdFn::UnmapPages && index==1) {self.code.push(0x52);}
                 }
                 // The Linux and Win64 host helpers share the same argument ABI
                 // (rdi/rsi = first pair, rdx/rcx = second pair, r8 = count), so
@@ -8140,7 +8149,7 @@ impl CodegenX86_64 {
                 match sfn {
                     StdFn::HostEnvCount|StdFn::HostArgCount=>{if self.target==TargetOs::LinuxX86_64 {self.emit_lea_r10_bss(0x120);self.emit(&[0x49,0x8b,0x3a]);}},
                     StdFn::HostEnvAt|StdFn::HostArgAt=>{self.code.push(0x5f);if self.target==TargetOs::LinuxX86_64 {self.emit_lea_r10_bss(0x120);self.emit(&[0x49,0x8b,0x32]);}},
-                    StdFn::HostRead|StdFn::HostWrite=>self.emit(&[0x41,0x58,0x59,0x5a,0x5e,0x5f]),
+                    StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketRecv=>self.emit(&[0x41,0x58,0x59,0x5a,0x5e,0x5f]),
                     StdFn::HostRun=>self.emit(&[0x41,0x5a,0x41,0x59,0x41,0x58,0x59,0x5a,0x5e,0x5f]),
                     StdFn::HostCreateNew|StdFn::HostOpenDir=>self.emit(&[0x5e,0x5f]),
                     StdFn::HostLstat=>self.emit(&[0x59,0x5a,0x5e,0x5f]),
@@ -8148,16 +8157,25 @@ impl CodegenX86_64 {
                         if self.target != TargetOs::WindowsX86_64 { self.emit(&[0x5a,0x5e,0x5f]); }
                         // Windows: no __rt_host_clock_read helper; no-op below.
                     },
-                    StdFn::HostSeek|StdFn::HostFstat|StdFn::HostReadDir=>self.emit(&[0x5a,0x5e,0x5f]),
+                    StdFn::HostSeek|StdFn::HostFstat|StdFn::HostReadDir|StdFn::HostPollOne|StdFn::HostSocketConnect|StdFn::HostSocketBind|StdFn::HostSocketOption=>self.emit(&[0x5a,0x5e,0x5f]),
+                    StdFn::HostPollMany=>self.emit(&[0x59,0x5a,0x5e,0x5f]),
+                    StdFn::HostSocketListen|StdFn::HostEventfdOpen|StdFn::HostPidfdSendSignal=>self.emit(&[0x5e,0x5f]),
                     StdFn::HostRenameNew|StdFn::HostRename=>self.emit(&[0x59,0x5a,0x5e,0x5f]),
                     StdFn::HostOpen|StdFn::HostChmod|StdFn::HostMkdir|StdFn::HostRemove=>self.emit(&[0x5a,0x5e,0x5f]),
-                    StdFn::HostTruncate|StdFn::HostWriteByte=>self.emit(&[0x5e,0x5f]),
+                    StdFn::HostTruncate|StdFn::HostWriteByte|StdFn::HostSignal=>self.emit(&[0x5e,0x5f]),
+                    StdFn::MapPages|StdFn::UnmapPages=>self.emit(&[0x5a,0x5e,0x5f]),
+                    StdFn::ProtectPages=>self.emit(&[0x59,0x5a,0x5e,0x5f]),
+                    StdFn::MappedRead=>self.emit(&[0x5e,0x5f]),
+                    StdFn::MappedWrite=>self.emit(&[0x5a,0x5e,0x5f]),
+                    StdFn::LinuxOsFileGuard|StdFn::HostSocketPair=>{},
                     _=>self.code.push(0x5f),
                 }
                 // Windows has no POSIX permission bits and no __rt_host_chmod
                 // helper: make chmod a successful no-op instead of failing to
                 // link. POSIX mode is only meaningful on Linux.
-                if self.target == TargetOs::WindowsX86_64 && matches!(sfn, StdFn::HostChmod) {
+                if matches!(sfn, StdFn::LinuxOsFileGuard) {
+                    self.emit(&[0x31, 0xC0]); // target-gate marker, otherwise a no-op
+                } else if self.target == TargetOs::WindowsX86_64 && matches!(sfn, StdFn::HostChmod) {
                     self.emit(&[0x31, 0xC0]); // xor eax, eax (success)
                 } else if self.target == TargetOs::WindowsX86_64 && matches!(sfn, StdFn::HostClockRead) {
                     // No __rt_host_clock_read Win64 helper: return 0 (epoch 0).

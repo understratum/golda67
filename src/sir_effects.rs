@@ -18,7 +18,7 @@ fn error(msg:&str)->Diagnostic {Diagnostic::error("E0901",format!("memory effect
 fn intrinsic_may_write(func:StdFn)->bool {
     use StdFn::*;
     match func {
-        EmptyBuf|TryResizeBuf|HostCreateNew|HostRenameNew|HostClockRead|HostMkdir|HostRemove|HostRename|HostOpenDir|HostSeek|HostTruncate|HostFstat|HostLstat|HostReadDir|HostRun|HostChmod|HostRead|HostWrite|HostOpen|HostReadByte|HostWriteByte|HostClose|SretStore {..}|ArraySort|ArrayReverse|AllocBuf|BufWrite|FreeBuf|SliceSet {..}|
+        EmptyBuf|TryResizeBuf|HostCreateNew|HostRenameNew|HostClockRead|HostMkdir|HostRemove|HostRename|HostOpenDir|HostSeek|HostTruncate|HostFstat|HostLstat|HostReadDir|HostRun|HostPollOne|HostPollMany|HostSocketOpen|HostSocketConnect|HostSocketBind|HostSocketListen|HostSocketAccept|HostSocketPair|HostEventfdOpen|HostPidfdOpen|HostPidfdSendSignal|HostSocketOption|HostSocketSend|HostSocketRecv|HostChmod|HostRead|HostWrite|HostOpen|HostReadByte|HostWriteByte|HostClose|SretStore {..}|ArraySort|ArrayReverse|AllocBuf|BufWrite|FreeBuf|MapPages|ProtectPages|UnmapPages|MappedWrite|SliceSet {..}|
         AtomicStore|AtomicFetchAdd|AtomicCas|BufCopy|BufFill|WriteFile|
         DeviceClaim|DeviceRelease|MmioWrite|DmaAlloc|DmaWrite|DmaSubmit|DmaComplete|DmaFree|
         IrqClaim|IrqRelease|IrqEnable|IrqDisable|IrqAck=>true,
@@ -26,12 +26,12 @@ fn intrinsic_may_write(func:StdFn)->bool {
         ChanCreate|ChanSend|ChanReceive|ChanClose|ChanFree=>true,
         IoFuture|IrqFuture|SchedIoPoll=>true,
         SchedMmap|SchedFork|SchedWait|SchedStore=>true,
-        HostEnvCount|HostEnvAt|HostArgCount|HostArgAt|Print|Println|Eprintln|PrintInt|PrintHex|PrintBool|Abs|Min|Max|Clamp|Pow|
+        LinuxOsFileGuard|HostSignal|HostEnvCount|HostEnvAt|HostArgCount|HostArgAt|Print|Println|Eprintln|PrintInt|PrintHex|PrintBool|Abs|Min|Max|Clamp|Pow|
         Isqrt|Gcd|Lcm|DivOr|ModOr|DivCeil|ModPow|Fib|Factorial|Binom|IsPrime|
         SinFixed|CosFixed|Lerp|WrappingAdd|WrappingMul|SaturatingAdd|SaturatingSub|
         Popcnt|Clz|Ctz|Bswap|Rotl|Rotr|BitGet|BitSet|BitClear|BitToggle|ReverseBits|
         Parity|IsPowerOfTwo|NextPow2|PackU32|UnpackLo|UnpackHi|Len|GetOr|ArraySum|
-        ArrayMin|ArrayMax|DotProduct|ArrayContains|ArrayCount|BinarySearch|BufRead|BufLen|
+        ArrayMin|ArrayMax|DotProduct|ArrayContains|ArrayCount|BinarySearch|BufRead|BufLen|DropEmptyMappedPages|MappedLen|MappedRead|
         StrLen|StrEq|StrStartsWith|StrEndsWith|StrContains|StrFind|StrByteAt|StrParseInt|
         StrCountByte|StrIsAscii|Fnv1a64|Wyhash64|Splitmix64|SiphashRound|Crc32Int|Crc32c|
         ChaChaQuarter|ConstantTimeEq|XorCipher64|RandNext|RandRange|HexNibble|Base64EncodedLen|

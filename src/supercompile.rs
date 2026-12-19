@@ -976,6 +976,18 @@ impl<'a> DriveEnv<'a> {
                             }
                         }
                     }
+                    StdFn::MapPages | StdFn::ProtectPages | StdFn::UnmapPages => {
+                        let status_index=if func==StdFn::MapPages || func==StdFn::UnmapPages {1}else{2};
+                        if let Some(status)=d_args.get(status_index) {
+                            match status {
+                                SirExpr::Var(s)=>self.facts.invalidate_slot(*s),
+                                SirExpr::StdCall {func:StdFn::SliceFromArray|StdFn::SliceFromBuf|StdFn::SliceSubslice {..},args}=>{
+                                    if let Some(SirExpr::Var(s))=args.first(){self.facts.invalidate_slot(*s);}
+                                }
+                                _=>{}
+                            }
+                        }
+                    }
                     StdFn::SretStore { .. } | StdFn::SliceSet { .. }
                     | StdFn::ArraySort
                     | StdFn::ArrayReverse

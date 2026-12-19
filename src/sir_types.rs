@@ -3,7 +3,7 @@
 use crate::{ast::*,diag::Diagnostic,sir_layout::Layouts,sir_verify::expr_children,stdlib::StdFn};
 use std::collections::HashMap;
 #[derive(Clone,Copy,Debug)]
-enum Ty<'a> { Zero, Lane(Option<&'a Type>,u8), Sret(&'a str), Decl(&'a Type), Int,Float,Bool,Str,Void,Ref(&'a Type),Owned,Dma,Flight,Device,Irq,Future(&'a Type,FuturePhase),Chan(&'a Type,ChanPhase),Slice(Option<&'a Type>,bool),Fat }
+enum Ty<'a> { Zero, Lane(Option<&'a Type>,u8), Sret(&'a str), Decl(&'a Type), Int,Float,Bool,Str,Void,Ref(&'a Type),Owned,Mapped,Dma,Flight,Device,Irq,Future(&'a Type,FuturePhase),Chan(&'a Type,ChanPhase),Slice(Option<&'a Type>,bool),Fat }
 static HANDLE_INT:Type=Type::int();
 fn err(f:&SirFunc,msg:impl Into<String>)->Diagnostic {Diagnostic::error("E0901",format!("logical types in `{}`: {}",f.name,msg.into()),f.span,"invalid logical/physical SIR type contract")}
 fn normalize(t:Ty<'_>)->Ty<'_> {match t {
@@ -11,7 +11,7 @@ fn normalize(t:Ty<'_>)->Ty<'_> {match t {
     Ty::Decl(Type::Sret(name))=>Ty::Sret(name),
     Ty::Decl(Type::Int(_)|Type::BitInt {..})=>Ty::Int,
     Ty::Decl(Type::Float(_)|Type::F32)=>Ty::Float,Ty::Decl(Type::Bool)=>Ty::Bool,Ty::Decl(Type::Str)=>Ty::Str,Ty::Decl(Type::Void)=>Ty::Void,
-    Ty::Decl(Type::OwnedBuf)=>Ty::Owned,Ty::Decl(Type::DmaBuf)=>Ty::Dma,Ty::Decl(Type::DmaInFlight)=>Ty::Flight,
+    Ty::Decl(Type::OwnedBuf)=>Ty::Owned,Ty::Decl(Type::MappedPages)=>Ty::Mapped,Ty::Decl(Type::DmaBuf)=>Ty::Dma,Ty::Decl(Type::DmaInFlight)=>Ty::Flight,
     Ty::Decl(Type::Ref(elem))=>Ty::Ref(elem),
     Ty::Decl(Type::Future(elem,phase))=>Ty::Future(elem,*phase),
     Ty::Decl(Type::Chan(elem,phase))=>Ty::Chan(elem,*phase),
@@ -31,7 +31,7 @@ fn storage_compatible(mut a:&Type,mut b:&Type,f:&SirFunc)->Result<(),Diagnostic>
         (Type::BitInt {signed:a,bits:n},Type::BitInt {signed:b,bits:m}) if a==b&&n==m=>return Ok(()),
         (Type::Float(_),Type::Float(_))|(Type::F32,Type::F32)|
         (Type::Bool,Type::Bool)|(Type::Str,Type::Str)|(Type::Void,Type::Void)|
-        (Type::OwnedBuf,Type::OwnedBuf)|(Type::DmaBuf,Type::DmaBuf)|
+        (Type::OwnedBuf,Type::OwnedBuf)|(Type::MappedPages,Type::MappedPages)|(Type::DmaBuf,Type::DmaBuf)|
         (Type::DmaInFlight,Type::DmaInFlight)|(Type::I64x4,Type::I64x4)|(Type::F64x4,Type::F64x4)=>return Ok(()),
         (Type::Chan(x,px),Type::Chan(y,py)) if *px==*py=>{a=x;b=y;},
         (Type::Future(x,px),Type::Future(y,py)) if *px==*py=>{a=x;b=y;},
@@ -48,7 +48,7 @@ fn compatible(actual:Ty<'_>,expected:Ty<'_>,f:&SirFunc)->Result<(),Diagnostic> {
         (Ty::Sret(a),Ty::Sret(b)) if a==b=>{},
         (Ty::Zero,Ty::Lane(..)|Ty::Int|Ty::Zero)|(Ty::Int,Ty::Zero)|(Ty::Lane(..),Ty::Int|Ty::Zero)=>{},
         (Ty::Lane(a,i),Ty::Lane(b,j)) if i==j=>{if let(Some(a),Some(b))=(a,b){storage_compatible(a,b,f)?;}},
-        (Ty::Int,Ty::Int)|(Ty::Float,Ty::Float)|(Ty::Bool,Ty::Bool)|(Ty::Str,Ty::Str)|(Ty::Void,Ty::Void)|(Ty::Owned,Ty::Owned)|(Ty::Dma,Ty::Dma)|(Ty::Flight,Ty::Flight)=>{},
+        (Ty::Int,Ty::Int)|(Ty::Float,Ty::Float)|(Ty::Bool,Ty::Bool)|(Ty::Str,Ty::Str)|(Ty::Void,Ty::Void)|(Ty::Owned,Ty::Owned)|(Ty::Mapped,Ty::Mapped)|(Ty::Dma,Ty::Dma)|(Ty::Flight,Ty::Flight)=>{},
         (Ty::Decl(Type::Array(a,n)),Ty::Decl(Type::Array(b,m))) if n==m=>storage_compatible(a,b,f)?,
         (Ty::Decl(Type::Struct(a)),Ty::Decl(Type::Struct(b)))|(Ty::Decl(Type::Enum(a)),Ty::Decl(Type::Enum(b))) if a==b=>{},
         (Ty::Decl(Type::DeviceCap(a)),Ty::Decl(Type::DeviceCap(b))) if a==b=>{},
@@ -145,9 +145,16 @@ impl<'a> Checker<'a> {
                                 match normalize(c[2]) {Ty::Slice(Some(Type::Int(_)),true)=>{},_=>return Err(err(self.f,"resize status requires mutable signed int64 slice"))}
                                 Ty::Owned
                             }
-                            StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostRun=>{
+                            StdFn::HostPollMany=>{
+                                match normalize(c[0]) {
+                                    Ty::Slice(Some(Type::BitInt {signed:false,bits:8}),true)=>{},
+                                    _=>return Err(err(self.f,"host poll buffer requires a checked mutable u8 slice")),
+                                }
+                                Ty::Int
+                            }
+                            StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketRecv|StdFn::HostRun=>{
                                 match normalize(c[1]) {
-                                    Ty::Slice(Some(Type::BitInt {signed:false,bits:8}),mutable) if !matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostClockRead|StdFn::HostFstat)||mutable=>{},
+                                    Ty::Slice(Some(Type::BitInt {signed:false,bits:8}),mutable) if !matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketRecv)||mutable=>{},
                                     _=>return Err(err(self.f,"host bulk I/O requires a checked u8 slice with matching mutability")),
                                 }
                                 Ty::Int
@@ -248,7 +255,7 @@ impl<'a> Checker<'a> {
                                 if *func==StdFn::ArrayContains{Ty::Bool}else{Ty::Int}
                             }
                             _=>match func.signature().result {
-                                R::Sret=>return Err(err(self.f,"missing nominal SRET contract")),R::Ref=>return Err(err(self.f,"missing reference intrinsic contract")),R::Int=>Ty::Int,R::Float=>Ty::Float,R::Bool=>Ty::Bool,R::Str=>Ty::Str,R::Void=>Ty::Void,R::Owned=>Ty::Owned,R::Dma=>Ty::Dma,R::Flight=>Ty::Flight,R::Device=>Ty::Device,R::Irq=>Ty::Irq,R::Fat=>Ty::Fat,R::Slice=>Ty::Slice(None,true),R::Argument(i)=>*c.get(i).ok_or_else(||err(self.f,"dependent intrinsic result missing"))?,R::Future=>{
+                                R::Sret=>return Err(err(self.f,"missing nominal SRET contract")),R::Ref=>return Err(err(self.f,"missing reference intrinsic contract")),R::Int=>Ty::Int,R::Float=>Ty::Float,R::Bool=>Ty::Bool,R::Str=>Ty::Str,R::Void=>Ty::Void,R::Owned=>Ty::Owned,R::Mapped=>Ty::Mapped,R::Dma=>Ty::Dma,R::Flight=>Ty::Flight,R::Device=>Ty::Device,R::Irq=>Ty::Irq,R::Fat=>Ty::Fat,R::Slice=>Ty::Slice(None,true),R::Argument(i)=>*c.get(i).ok_or_else(||err(self.f,"dependent intrinsic result missing"))?,R::Future=>{
                                     if *func==StdFn::SchedCancel {
                                         let Ty::Future(inner,_)=normalize(c[0]) else{unreachable!()};
                                         Ty::Future(inner,FuturePhase::Cancelled)

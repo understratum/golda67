@@ -179,7 +179,7 @@ impl Model<'_,'_> {
     }
     fn parameter_descriptor(&self,ty:&Type,slot:usize)->Option<Descriptor> {
         match ty {
-            Type::OwnedBuf|Type::DmaBuf|Type::DmaInFlight=>Some(Descriptor {object:self.places.get(slot).copied().unwrap_or(1),offset:Some(0),generation:Some(slot),bytes:None,len:None,stride:Some(8),encoding:Encoding::Opaque,writable:true,token:Some(slot)}),
+            Type::OwnedBuf|Type::MappedPages|Type::DmaBuf|Type::DmaInFlight=>Some(Descriptor {object:self.places.get(slot).copied().unwrap_or(1),offset:Some(0),generation:Some(slot),bytes:None,len:None,stride:Some(8),encoding:Encoding::Opaque,writable:true,token:Some(slot)}),
             Type::AbiWord {view,lane:0}=>self.parameter_descriptor(view,slot),
             Type::Sret(name)=>Some(Descriptor {object:self.places[slot],offset:Some(0),generation:Some(slot),bytes:Some(self.layouts.sret_bytes(name).ok()? as u64),len:Some((self.layouts.sret_bytes(name).ok()?/8) as u64),stride:Some(8),encoding:Encoding::Opaque,writable:true,token:Some(slot)}),
             Type::Slice {elem,mutable}=>Some(Descriptor {object:1,offset:Some(0),generation:None,bytes:None,len:None,stride:u8::try_from(self.layouts.bytes(elem).ok()?).ok(),encoding:Encoding::of(elem),writable:*mutable,token:Some(slot)}),
@@ -297,7 +297,7 @@ impl Model<'_,'_> {
     fn input_origins(&self,state:&State,value:Value,ty:&Type)->u128 {
         if matches!(ty,Type::Sret(_)){return 0;}
         if matches!(ty,Type::Struct(_)) {let data=self.load(state,self.reachable(state,value.places));return data.descriptor.map_or(data.places,|d|d.object);}
-        value.descriptor.map_or_else(||if value.unproved_address||matches!(ty,Type::Str|Type::Slice {..}|Type::Ref(_)|Type::OwnedBuf|Type::DmaBuf|Type::DmaInFlight|Type::AbiWord {lane:0,..}){value.places}else{0},|d|d.object)
+        value.descriptor.map_or_else(||if value.unproved_address||matches!(ty,Type::Str|Type::Slice {..}|Type::Ref(_)|Type::OwnedBuf|Type::MappedPages|Type::DmaBuf|Type::DmaInFlight|Type::AbiWord {lane:0,..}){value.places}else{0},|d|d.object)
     }
     fn memory_places(value:Value)->u128{value.descriptor.map_or(value.places,|d|d.object)}
     fn word_index(value:Value,index:Option<i64>,width:u8)->Option<usize>{
@@ -428,7 +428,7 @@ impl Model<'_,'_> {
                     }
                     // The full initialized byte view is required even for read:
                     // EOF/error/short read must NOT initialize the untouched tail.
-                    StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite=>{if check{self.require_bytes(state,val(state,&args[1]),None,None)?;if *func==StdFn::HostLstat {self.require_bytes(state,val(state,&args[0]),None,None)?;}}},
+                    StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketRecv=>{if check{self.require_bytes(state,val(state,&args[1]),None,None)?;if *func==StdFn::HostLstat {self.require_bytes(state,val(state,&args[0]),None,None)?;}}},
                     // Metadata/address construction does not read payload.
                     StdFn::SretBorrow|StdFn::SharedBorrow|StdFn::SliceFromArray|StdFn::SliceFromBuf|StdFn::SliceSubslice {..}|StdFn::StrSlice|StdFn::SliceLen|StdFn::StrLen|StdFn::Len|StdFn::BufLen|StdFn::FatPtrMake|StdFn::FatPtrRawPtr|StdFn::FatPtrRawLen|StdFn::BlackBox|StdFn::DmaSubmit|StdFn::DmaComplete|StdFn::TryResizeBuf|StdFn::EmptyBuf|StdFn::AllocBuf|StdFn::DmaAlloc|StdFn::SchedFree=>{},
                     _=>if check{for arg in args {let value=val(state,arg);if value.descriptor.is_some(){self.require_bytes(state,value,None,None)?;}}},
@@ -481,7 +481,7 @@ impl Model<'_,'_> {
                 if self.places[dst]!=0 {self.write(state,self.places[dst],payload,check)?;}
                 else{state.values[dst]=state.values[dst].join(payload.stored());}
             }
-            Event::Exit=>if check{if !state.returned&&matches!(self.f.ret_ty,Type::Str|Type::Slice {..}|Type::Ref(_)|Type::OwnedBuf|Type::DmaBuf|Type::DmaInFlight){return Err(error(self.f,"typed pointer/owner return postcondition cannot be inferred from fallthrough"));}if state.live!=0{return Err(error(self.f,"an owner may still be live at function exit"));}self.outputs(state)?;},
+            Event::Exit=>if check{if !state.returned&&matches!(self.f.ret_ty,Type::Str|Type::Slice {..}|Type::Ref(_)|Type::OwnedBuf|Type::MappedPages|Type::DmaBuf|Type::DmaInFlight){return Err(error(self.f,"typed pointer/owner return postcondition cannot be inferred from fallthrough"));}if state.live!=0{return Err(error(self.f,"an owner may still be live at function exit"));}self.outputs(state)?;},
             Event::Consume(slot,e)=>{
                 if check&&self.places[slot]&frozen!=0{
                     return Err(error(self.f,"cannot consume an object while a shared reference is live"));}
@@ -924,6 +924,18 @@ impl Model<'_,'_> {
                         if check&&payload.invalid{return Err(error(self.f,"indirect load of an invalidated loan"));}
                         value=Value {reads:trace.0|payload.loans,moves:trace.1,..payload};
                     }
+                    SirExpr::StdCall {func:StdFn::HostPollMany,args}=>{
+                        let target=state.values[self.id(&args[0])];
+                        if check {
+                            if target.invalid||target.unproved_address{return Err(error(self.f,"host poll lacks a live checked writable byte descriptor"));}
+                            let d=target.descriptor.ok_or_else(||error(self.f,"host poll lacks a byte descriptor"))?;
+                            d.access(1,true).map_err(|m|error(self.f,m))?;
+                            if d.encoding!=Encoding::Integer(false,8){return Err(error(self.f,"host poll requires u8 kernel-layout bytes"));}
+                            if target.places&frozen!=0{return Err(error(self.f,"host poll buffer aliases a frozen shared object"));}
+                        }
+                        self.write(state,Self::memory_places(target),Value::default(),check)?;
+                        value=Value {reads:trace.0,moves:trace.1,..Value::default()};
+                    }
                     SirExpr::StdCall {func:StdFn::HostRun,args}=>{
                         let input=state.values[self.id(&args[1])];
                         if check {
@@ -936,18 +948,18 @@ impl Model<'_,'_> {
                         // pointer escape survives the synchronous exec/wait boundary.
                         value=Value {reads:trace.0,moves:trace.1,..Value::default()};
                     }
-                    SirExpr::StdCall {func:func @ (StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite),args}=>{
+                    SirExpr::StdCall {func:func @ (StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketRecv),args}=>{
                         let target=state.values[self.id(&args[1])];
                         if check {
                             if target.invalid||target.unproved_address{return Err(error(self.f,"host bulk I/O lacks a live checked byte descriptor"));}
                             let d=target.descriptor.ok_or_else(||error(self.f,"host bulk I/O lacks a byte descriptor"))?;
-                            d.access(1,matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostClockRead|StdFn::HostFstat)).map_err(|m|error(self.f,m))?;
+                            d.access(1,matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketRecv)).map_err(|m|error(self.f,m))?;
                             if d.encoding!=Encoding::Integer(false,8){return Err(error(self.f,"host bulk I/O cannot reinterpret non-u8 storage"));}
-                            if matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostClockRead|StdFn::HostFstat)&&d.object&frozen!=0{return Err(error(self.f,"host read targets a frozen shared object"));}
+                            if matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketRecv)&&d.object&frozen!=0{return Err(error(self.f,"host read targets a frozen shared object"));}
                         }
                         // Partial external writes kill numeric/payload precision,
                         // not initialization facts or the original allocation.
-                        if matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostClockRead|StdFn::HostFstat){self.write(state,Self::memory_places(target),Value::default(),check)?;}
+                        if matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketRecv){self.write(state,Self::memory_places(target),Value::default(),check)?;}
                         value=Value {reads:trace.0,moves:trace.1,..Value::default()};
                     }
                     SirExpr::StdCall {func:func @ (StdFn::SliceSet {..}|StdFn::BufWrite|StdFn::DmaWrite|StdFn::AtomicStore|StdFn::AtomicFetchAdd|StdFn::AtomicCas|StdFn::BufCopy|StdFn::BufFill),args}=>{
@@ -1184,7 +1196,7 @@ pub(crate) fn verify<'a>(f:&'a SirFunc,nodes:&[Node<'_>],effects:&crate::sir_eff
         if cells>=128{return Err(error(f,"memory-place budget exceeded (127 local/temp objects)"));}
         let bit=1u128<<cells;cells+=1;Ok(bit)
     };
-    for (i,l) in f.locals.iter().enumerate(){if l.qword_count!=0&&matches!(l.ty,Type::Sret(_)|Type::Array(..)|Type::Struct(_)|Type::OwnedBuf|Type::DmaBuf|Type::DmaInFlight){places[i]=new_place()?;}}
+    for (i,l) in f.locals.iter().enumerate(){if l.qword_count!=0&&matches!(l.ty,Type::Sret(_)|Type::Array(..)|Type::Struct(_)|Type::OwnedBuf|Type::MappedPages|Type::DmaBuf|Type::DmaInFlight){places[i]=new_place()?;}}
     for node in nodes {if let Some(Event::Eval(SirExpr::StdCall {func:StdFn::SharedBorrow,args}))=node.event {
         if let SirExpr::Var(slot)=args[0]{if places[slot]==0{places[slot]=new_place()?;}}
     }}
@@ -1320,7 +1332,7 @@ pub(crate) fn verify<'a>(f:&'a SirFunc,nodes:&[Node<'_>],effects:&crate::sir_eff
 /// Memory-only helpers need checking too: absence of an OwnedBuf local does
 /// not make a forged raw pointer or an external store a valid alias contract.
 pub(crate) fn needed(f:&SirFunc)->bool {
-    if matches!(f.ret_ty,Type::Str|Type::Slice {..}|Type::Ref(_)|Type::OwnedBuf|Type::DmaBuf|Type::DmaInFlight){return true;}
+    if matches!(f.ret_ty,Type::Str|Type::Slice {..}|Type::Ref(_)|Type::OwnedBuf|Type::MappedPages|Type::DmaBuf|Type::DmaInFlight){return true;}
     if f.locals.iter().any(|l|l.qword_count!=0&&!matches!(l.ty,Type::Int(_)|Type::BitInt {..}|Type::Float(_)|Type::F32|Type::Bool|Type::Void|Type::Enum(_)|Type::I64x4|Type::F64x4)){return true;}
     let mut stmts:Vec<_>=f.body.iter().collect();let mut exprs=Vec::new();
     while let Some(s)=stmts.pop(){match s {

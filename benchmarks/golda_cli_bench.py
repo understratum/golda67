@@ -32,6 +32,7 @@ COMPILE_CASES = [
     ROOT / "benchmarks/golda_cli_runtime.gld",
     ROOT / "benchmarks/golda_cli_buffer_runtime.gld",
     ROOT / "benchmarks/golda_cli_switch_buffer_runtime.gld",
+    ROOT / "benchmarks/golda_cli_dynamic_buffer_runtime.gld",
     ROOT / "examples/16_v10_super_comptime_and_selfhost_kit.gld",
 ]
 RUNTIME_CASES = [
@@ -41,6 +42,7 @@ RUNTIME_CASES = [
     ("array_loop_2m", "golda_cli_runtime", "array_loop", "2000000"),
     ("buffer_alloc_20k", "golda_cli_buffer_runtime", "buffer_alloc", "20000"),
     ("switch_buffer_20k", "golda_cli_switch_buffer_runtime", "switch_alloc", "20000"),
+    ("dynamic_buffer_20k", "golda_cli_dynamic_buffer_runtime", "buffer_alloc", "20000", "8"),
 ]
 
 
@@ -136,14 +138,14 @@ def main() -> None:
         # Every generated executable validates its result internally. Its work
         # count is parsed from argv at runtime, not a source constant/black_box.
         for variant, _ in variants:
-            for _, source, mode, count in RUNTIME_CASES:
-                run([str(artifacts[(variant, source)]), mode, count], capture=False)
+            for _, source, *runtime_args in RUNTIME_CASES:
+                run([str(artifacts[(variant, source)]), *runtime_args], capture=False)
         for sample in range(args.samples):
             order = variants if sample % 2 == 0 else list(reversed(variants))
-            for case, source, mode, count in RUNTIME_CASES:
+            for case, source, *runtime_args in RUNTIME_CASES:
                 for variant, _ in order:
                     _, elapsed = run(
-                        [str(artifacts[(variant, source)]), mode, count],
+                        [str(artifacts[(variant, source)]), *runtime_args],
                         capture=False,
                     )
                     wall_us = elapsed / 1_000

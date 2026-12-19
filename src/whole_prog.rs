@@ -923,7 +923,7 @@ fn stmts_call_func(stmts: &[SirStmt], target: &str) -> bool {
     set.contains(target)
 }
 
-fn compute_reachable_funcs(funcs: &[SirFunc], root: &str) -> HashSet<String> {
+pub(crate) fn compute_reachable_funcs(funcs: &[SirFunc], root: &str) -> HashSet<String> {
     let map: HashMap<&str, &SirFunc> = funcs.iter().map(|f| (f.name.as_str(), f)).collect();
     let mut visited = HashSet::new();
     let mut stack = vec![root.to_string()];
@@ -942,6 +942,18 @@ fn compute_reachable_funcs(funcs: &[SirFunc], root: &str) -> HashSet<String> {
         }
     }
     visited
+}
+
+/// Backend emit set for partial targets: preserve all user-visible function
+/// symbols (some are intentionally inspected by codegen tests/tools), plus all
+/// generated std bodies they call. Unreachable generated catalog declarations
+/// are omitted so their unrelated ABI requirements do not widen target gates.
+pub(crate) fn backend_emit_functions(funcs:&[SirFunc])->HashSet<String> {
+    let mut emitted=HashSet::new();
+    for root in funcs.iter().filter(|func|!func.name.starts_with("__std_")).map(|func|func.name.as_str()) {
+        emitted.extend(compute_reachable_funcs(funcs,root));
+    }
+    emitted
 }
 
 fn collect_callees_expr(e: &SirExpr, out: &mut HashSet<String>) {

@@ -56,6 +56,8 @@ struct Riscv64Emitter<'a> {
     func_addrs: HashMap<String, usize>,
     call_fixups: Vec<CallFixupRv>,
     slot_offsets: Vec<i32>, // negative offset from `s0` (`fp = x8`)
+    slot_is_slice: Vec<bool>,
+    param_is_slice: Vec<bool>,
     frame_size: i32,
 }
 
@@ -76,6 +78,8 @@ impl<'a> Riscv64Emitter<'a> {
             func_addrs: HashMap::new(),
             call_fixups: Vec::new(),
             slot_offsets: Vec::new(),
+            slot_is_slice: Vec::new(),
+            param_is_slice: Vec::new(),
             frame_size: 32,
         }
     }
@@ -171,9 +175,94 @@ impl<'a> Riscv64Emitter<'a> {
     }
 
     fn emit_push_a0(&mut self) {
-        // `ADDI sp, sp, -16` ; `SD a0(x10), 0(sp)`
+        self.emit_push_reg(10);
+    }
+
+    fn emit_push_reg(&mut self, rs: u8) {
+        // `ADDI sp, sp, -16` ; `SD rs, 0(sp)` keeps stack alignment.
         self.emit32(Self::enc_i(-16, 2, 0b000, 2, 0b0010011));
-        self.emit32(Self::enc_s(0, 10, 2, 0b011, 0b0100011));
+        self.emit32(Self::enc_s(0, rs, 2, 0b011, 0b0100011));
+    }
+
+    fn emit_user_call(&mut self, func_name: &str, args: &[SirExpr]) {
+        let callee = self.prog.funcs.iter().find(|candidate| candidate.name == func_name);
+        let mut abi_words = 0usize;
+        for (index, arg) in args.iter().enumerate() {
+            self.emit_expr(arg);
+            self.emit_push_reg(10);
+            abi_words += 1;
+            if callee.and_then(|f| f.params.get(index)).is_some_and(|(_, ty, _)| matches!(ty, crate::ast::Type::Slice { .. })) {
+                self.emit_push_reg(11);
+                abi_words += 1;
+            }
+        }
+        for reg in (0..abi_words.min(8)).rev() { self.emit_pop_reg(10 + reg as u8); }
+        let call_off = self.code.len();
+        self.emit32(Self::enc_j(0, 1, 0b1101111));
+        self.call_fixups.push(CallFixupRv { instr_off: call_off, target: func_name.to_string() });
+    }
+
+    fn emit_slice_get(&mut self, args: &[SirExpr], elem_size: u8) {
+        if elem_size != 8 {
+            self.failure = Some("RV64 target SliceGet currently supports 64-bit elements only".into());
+            self.emit_li(10, -22);
+            return;
+        }
+        self.emit_expr(&args[0]);
+        self.emit_push_reg(10);
+        self.emit_push_reg(11);
+        self.emit_expr(&args[1]);
+        self.emit32(Self::enc_i(0, 10, 0, 5, 0b0010011)); // t0 = index
+        self.emit_pop_reg(11); // a1 = len
+        self.emit_pop_reg(10); // a0 = ptr
+        let negative = self.code.len();
+        self.emit32(Self::enc_b(0, 0, 5, 0b100, 0b1100011)); // BLT t0, zero, invalid
+        let out_of_bounds = self.code.len();
+        self.emit32(Self::enc_b(0, 11, 5, 0b111, 0b1100011)); // BGEU t0, a1, invalid
+        self.emit32(Self::enc_i(3, 5, 0b001, 5, 0b0010011)); // SLLI t0, t0, 3
+        self.emit32(Self::enc_r(0, 5, 10, 0, 10, 0b0110011)); // ADD a0, a0, t0
+        self.emit32(Self::enc_i(0, 10, 0b011, 10, 0b0000011)); // LD a0, 0(a0)
+        let skip_invalid = self.code.len(); self.emit32(Self::enc_j(0, 0, 0b1101111));
+        let invalid = self.code.len(); self.emit_li(10, -22);
+        let end = self.code.len();
+        for at in [negative, out_of_bounds] {
+            let rel = (invalid as i32) - (at as i32);
+            let insn = if at == negative { Self::enc_b(rel, 0, 5, 0b100, 0b1100011) } else { Self::enc_b(rel, 11, 5, 0b111, 0b1100011) };
+            self.code[at..at + 4].copy_from_slice(&insn.to_le_bytes());
+        }
+        let rel = (end as i32) - (skip_invalid as i32);
+        self.code[skip_invalid..skip_invalid + 4].copy_from_slice(&Self::enc_j(rel, 0, 0b1101111).to_le_bytes());
+    }
+
+    fn emit_page_runtime_call(&mut self, func: StdFn, args: &[SirExpr]) {
+        use StdFn::*;
+        let (target, slice_index) = match func {
+            MapPages => ("__rt_page_map", Some(1)),
+            ProtectPages => ("__rt_page_protect", Some(2)),
+            UnmapPages => ("__rt_page_unmap", Some(1)),
+            MappedLen => ("__rt_page_len", None),
+            MappedRead => ("__rt_page_read", None),
+            MappedWrite => ("__rt_page_write", None),
+            _ => unreachable!("not a page-mapping intrinsic"),
+        };
+        let mut abi_words = 0usize;
+        for (index, arg) in args.iter().enumerate() {
+            self.emit_expr(arg);
+            self.emit_push_reg(10);
+            abi_words += 1;
+            if slice_index == Some(index) {
+                // SliceFromArray returns (ptr,len) in a0/a1; push both words
+                // so the reverse pops populate consecutive ABI argument regs.
+                self.emit_push_reg(11);
+                abi_words += 1;
+            }
+        }
+        for reg in (0..abi_words.min(8)).rev() {
+            self.emit_pop_reg(10 + reg as u8);
+        }
+        let call_off = self.code.len();
+        self.emit32(Self::enc_j(0, 1, 0b1101111));
+        self.call_fixups.push(CallFixupRv { instr_off: call_off, target: target.to_string() });
     }
 
     fn emit_pop_reg(&mut self, rd: u8) {
@@ -203,6 +292,9 @@ impl<'a> Riscv64Emitter<'a> {
     }
 
     fn emit_program(&mut self) {
+        // Preserve the initial Linux stack pointer in unused callee-saved s1
+        // so helpers can read AT_PAGESZ instead of assuming a 4 KiB page.
+        self.emit32(Self::enc_i(0, 2, 0, 9, 0b0010011)); // mv s1, sp
         // `_start`: `JAL ra, main` -> `LI a7(x17), 94` (`exit_group`) -> `ECALL`
         let jal_off = self.code.len();
         self.emit32(Self::enc_j(0, 1, 0b1101111)); // `JAL ra, main`
@@ -213,8 +305,21 @@ impl<'a> Riscv64Emitter<'a> {
         self.emit_li(17, 94);
         self.emit32(0x0000_0073); // `ECALL`
 
-        for func in &self.prog.funcs {
+        let emitted = crate::whole_prog::backend_emit_functions(&self.prog.funcs);
+        for func in self.prog.funcs.iter().filter(|func| emitted.contains(&func.name)) {
             self.emit_function(func);
+        }
+
+        // Self-contained Linux syscall helpers, assembled from the checked-in
+        // RV64 source and linked into this ELF only when page APIs are used.
+        let used = crate::host_runtime_x86::used(self.prog);
+        if used.iter().any(|name| name.starts_with("__rt_page_")) {
+            while self.code.len() % 4 != 0 { self.emit32(0x0000_0013); }
+            let base = self.code.len();
+            self.code.extend_from_slice(crate::page_mapping_runtime_blobs::RISCV64_TEXT);
+            for (name, offset) in crate::page_mapping_runtime_blobs::RISCV64_SYMBOLS {
+                self.func_addrs.insert(name.to_string(), base + offset);
+            }
         }
 
         for fix in &self.call_fixups {
@@ -233,11 +338,14 @@ impl<'a> Riscv64Emitter<'a> {
     fn emit_function(&mut self, func: &SirFunc) {
         self.func_addrs.insert(func.name.clone(), self.code.len());
         self.slot_offsets.clear();
+        self.slot_is_slice.clear();
+        self.param_is_slice=func.params.iter().map(|(_,ty,_)|matches!(ty,crate::ast::Type::Slice {..})).collect();
         // `ra` at `-8(s0)`, old `s0` at `-16(s0)`, locals below `-24(s0)`
         let mut cur: i32 = -24;
         for loc in &func.locals {
             let bytes = (loc.qword_count.max(1) as i32) * 8;
             self.slot_offsets.push(cur - bytes + 8);
+            self.slot_is_slice.push(matches!(&loc.ty, crate::ast::Type::Slice { .. }));
             cur -= bytes;
         }
         self.frame_size = ((-cur) + 15) & !15;
@@ -249,9 +357,15 @@ impl<'a> Riscv64Emitter<'a> {
         self.emit32(Self::enc_i(self.frame_size, 2, 0, 8, 0b0010011));
 
         let tail_hdr = self.code.len();
-        for (idx, (_, _, pslot)) in func.params.iter().enumerate().take(8) {
+        let mut arg_reg = 0usize;
+        for (_, _, pslot) in &func.params {
+            if arg_reg >= 8 { break; }
             let off = self.slot_offsets[*pslot];
-            self.emit_sd_fp(10 + idx as u8, off);
+            self.emit_sd_fp(10 + arg_reg as u8, off);
+            if self.slot_is_slice[*pslot] {
+                if arg_reg + 1 < 8 { self.emit_sd_fp(10 + arg_reg as u8 + 1, off + 8); }
+                arg_reg += 2;
+            } else { arg_reg += 1; }
         }
 
         for st in &func.body {
@@ -273,8 +387,14 @@ impl<'a> Riscv64Emitter<'a> {
         match st {
             SirStmt::Let { slot, init } | SirStmt::Assign { slot, val: init } => {
                 self.emit_expr(init);
-                let off = self.slot_offsets[*slot];
-                self.emit_sd_fp(10, off);
+                if !matches!(init, SirExpr::ArrayLit { .. } | SirExpr::ArrayRepeat { .. } | SirExpr::StructLit { .. }) {
+                    let off = self.slot_offsets[*slot];
+                    self.emit_sd_fp(10, off);
+                }
+            }
+            SirStmt::FieldAssign { base_slot, offset_slots, val } => {
+                self.emit_expr(val);
+                self.emit_sd_fp(10, self.slot_offsets[*base_slot] + (*offset_slots as i32) * 8);
             }
             SirStmt::SimdVecLoop {
                 kind,
@@ -328,13 +448,17 @@ impl<'a> Riscv64Emitter<'a> {
                 self.emit32(Self::enc_b(rel, 0, 6, 0b001, 0b1100011)); // `BNE t1, x0, lp`
             }
             SirStmt::TailCallSelf { args } => {
-                for a in args {
+                let mut abi_words=0usize;
+                for (index,a) in args.iter().enumerate() {
                     self.emit_expr(a);
-                    self.emit_push_a0();
+                    self.emit_push_reg(10);
+                    abi_words+=1;
+                    if self.param_is_slice.get(index).copied().unwrap_or(false) {
+                        self.emit_push_reg(11);
+                        abi_words+=1;
+                    }
                 }
-                for i in (0..args.len().min(8)).rev() {
-                    self.emit_pop_reg(10 + i as u8);
-                }
+                for i in (0..abi_words.min(8)).rev() { self.emit_pop_reg(10 + i as u8); }
                 let rel = (tail_hdr as i32) - (self.code.len() as i32);
                 self.emit32(Self::enc_j(rel, 0, 0b1101111));
             }
@@ -471,6 +595,35 @@ impl<'a> Riscv64Emitter<'a> {
             SirExpr::Var(s) => {
                 let off = self.slot_offsets[*s];
                 self.emit_ld_fp(10, off);
+                if self.slot_is_slice.get(*s).copied().unwrap_or(false) {
+                    self.emit_ld_fp(11, off + 8);
+                }
+            }
+            SirExpr::FieldLoad { base_slot, offset_slots } => {
+                self.emit_ld_fp(10, self.slot_offsets[*base_slot] + (*offset_slots as i32) * 8);
+            }
+            SirExpr::StructLit { slot, fields } => {
+                let base = self.slot_offsets[*slot];
+                for (index, field) in fields.iter().enumerate() {
+                    self.emit_expr(field);
+                    self.emit_sd_fp(10, base + index as i32 * 8);
+                }
+            }
+            SirExpr::ArrayRepeat { slot, val, len } => {
+                let off = self.slot_offsets[*slot];
+                for i in 0..*len {
+                    self.emit_expr(val);
+                    self.emit_sd_fp(10, off + i as i32 * 8);
+                }
+                self.emit_li(10, 0);
+            }
+            SirExpr::ArrayLit { slot, elems } => {
+                let off = self.slot_offsets[*slot];
+                for (i, elem) in elems.iter().enumerate() {
+                    self.emit_expr(elem);
+                    self.emit_sd_fp(10, off + i as i32 * 8);
+                }
+                self.emit_li(10, 0);
             }
             SirExpr::Unary { op, expr: a } => {
                 self.emit_expr(a);
@@ -531,20 +684,72 @@ impl<'a> Riscv64Emitter<'a> {
                     }
                 }
             }
-            SirExpr::Call { func_name, args } => {
-                for a in args {
-                    self.emit_expr(a);
-                    self.emit_push_a0();
+            SirExpr::Select { cond, then_val, else_val } => {
+                self.emit_expr(cond);
+                let branch_off = self.code.len();
+                self.emit32(Self::enc_b(0, 0, 10, 0b000, 0b1100011)); // BEQ a0, zero, else
+                self.emit_expr(then_val);
+                let jump_off = self.code.len();
+                self.emit32(Self::enc_j(0, 0, 0b1101111));
+                let else_off = self.code.len();
+                self.emit_expr(else_val);
+                let end_off = self.code.len();
+                self.code[branch_off..branch_off + 4].copy_from_slice(&Self::enc_b((else_off as i32) - branch_off as i32, 0, 10, 0b000, 0b1100011).to_le_bytes());
+                self.code[jump_off..jump_off + 4].copy_from_slice(&Self::enc_j((end_off as i32) - jump_off as i32, 0, 0b1101111).to_le_bytes());
+            }
+            SirExpr::Call { func_name, args } => self.emit_user_call(func_name, args),
+            SirExpr::StdCall { func: StdFn::SretBorrow, args } => {
+                if let Some(SirExpr::Var(slot)) = args.first() {
+                    self.emit_li(10, i64::from(self.slot_offsets[*slot]));
+                    self.emit32(Self::enc_r(0, 10, 8, 0, 10, 0b0110011)); // a0 = s0 + sret storage offset
+                } else {
+                    self.failure = Some("RV64 SretBorrow requires local storage".into());
+                    self.emit_li(10, 0);
                 }
-                for i in (0..args.len().min(8)).rev() {
-                    self.emit_pop_reg(10 + i as u8);
+            }
+            SirExpr::StdCall { func: StdFn::SretStore { field }, args } => {
+                self.emit_expr(&args[0]);
+                self.emit_push_reg(10);
+                self.emit_expr(&args[1]);
+                self.emit32(Self::enc_i(0, 10, 0, 11, 0b0010011)); // a1 = field value
+                self.emit_pop_reg(10); // a0 = sret pointer
+                let imm = (*field as i32) * 8;
+                if (-2048..=2047).contains(&imm) {
+                    self.emit32(Self::enc_s(imm, 11, 10, 0b011, 0b0100011));
+                } else {
+                    self.failure = Some("RV64 sret field offset exceeds immediate range".into());
                 }
-                let jal_off = self.code.len();
-                self.emit32(Self::enc_j(0, 1, 0b1101111));
-                self.call_fixups.push(CallFixupRv {
-                    instr_off: jal_off,
-                    target: func_name.clone(),
-                });
+                self.emit_li(10, 0);
+            }
+            SirExpr::StdCall { func: StdFn::SliceGet { elem_size, .. },
+                args,
+            } => self.emit_slice_get(args, *elem_size),
+            SirExpr::StdCall {
+                func: StdFn::SliceFromArray,
+                args,
+            } => {
+                if let Some(SirExpr::Var(slot)) = args.first() {
+                    self.emit_li(10, i64::from(self.slot_offsets[*slot]));
+                    self.emit32(Self::enc_r(0, 10, 8, 0, 10, 0b0110011)); // a0 = s0 + array offset
+                    self.emit_push_reg(10);
+                    self.emit_expr(&args[1]);
+                    self.emit32(Self::enc_i(0, 10, 0, 11, 0b0010011)); // a1 = length
+                    self.emit_pop_reg(10);
+                } else {
+                    self.failure = Some("RV64 SliceFromArray requires local array storage".into());
+                    self.emit_li(10, 0);
+                    self.emit_li(11, 0);
+                }
+            }
+            SirExpr::StdCall {
+                func: func @ (StdFn::MapPages | StdFn::ProtectPages | StdFn::UnmapPages | StdFn::MappedLen | StdFn::MappedRead | StdFn::MappedWrite),
+                args,
+            } => self.emit_page_runtime_call(*func, args),
+            SirExpr::StdCall { func: StdFn::DropEmptyMappedPages, args } => {
+                self.emit_expr(&args[0]);
+                self.emit32(Self::enc_b(8, 0, 10, 0b000, 0b1100011)); // beq a0, x0, after trap
+                self.emit32(0x0010_0073); // ebreak on mismatched inactive owner/tag
+                self.emit32(Self::enc_i(0, 0, 0, 10, 0b0010011)); // mv a0, zero
             }
             SirExpr::StdCall {
                 func: StdFn::Exit,
