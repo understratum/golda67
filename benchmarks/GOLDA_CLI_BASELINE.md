@@ -181,3 +181,27 @@ the runtime fixture was 8,082 → 7,979 µs (+0.13%, no meaningful compile-time
 change). Correctness was tested at both portable baseline and native ISA
 profiles, including an odd-length 17-element reduction to exercise the scalar
 tail. Raw paired samples: `benchmarks/golda_cli_results/portable-sse2-array-sum.csv`.
+
+## LICM: repeated invariant fixed-array sums
+
+The LICM pass recognizes the narrow loop form `acc = acc + array_sum(fixed_array)`
+when the loop is serial and the array is not mutated or rebound in the body. It
+computes the reduction once in the loop preheader and reuses that value on each
+iteration. Other loop forms remain unchanged.
+
+Paired A/B used the compiler at base commit
+`ba4496ba99bc57a9181def510aff9488ab4cf0ab` vs this change, 31 alternating
+samples, default portable `x86-64` profile:
+
+| Generated native-binary runtime | p50 before → after | Median paired change |
+|---|---:|---:|
+| 2M repeated 64-element `array_sum` | 7,771 → 879 µs | −88.68% |
+| 2M explicit indexed-array loop | 7,836 → 7,660 µs | +0.66% |
+| 20M arithmetic iterations | 42,634 → 42,718 µs | +0.15% |
+| 20M branch iterations | 14,700 → 14,615 µs | −0.73% |
+
+The win is specific to the repeated invariant reduction; the other runtime cases
+show no material change. Correctness is covered for positive, zero, and negative
+trip counts on baseline and native CPU profiles; all 143 compiler integration
+tests and 68 library tests passed. Raw paired samples:
+`benchmarks/golda_cli_results/repeated-array-sum-licm.csv`.
