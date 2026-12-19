@@ -231,3 +231,34 @@ workloads were unchanged within noise. The integration test checks positive,
 zero, and negative outer trip counts for the indexed and `array_sum` forms on
 baseline and native CPU profiles. Raw paired samples:
 `benchmarks/golda_cli_results/indexed-array-reduction-licm.csv`.
+
+## SIR escape analysis: promote loop-local small buffers
+
+The existing `sroa_escape` pass stack-promoted small constant-size `OwnedBuf`s,
+but only discovered top-level allocation statements. It now also discovers
+allocations nested in `if`, `for`, and `while` bodies that its rewriter supports,
+while retaining the strict local-use / non-escape proof. Each loop-body allocation
+reinitializes its frame-backed array, and `free_buf` becomes a no-op. The SIR
+rewrite also now recognizes the actual three-operand `buf_read(buffer, index,
+fallback)` form and preserves its fallback value; unsupported expression shapes
+that hide a buffer reference conservatively fail the promotion proof.
+
+Paired A/B used base commit
+`3d397fcf62083a35cd31c0c1111edf0304d55eed` vs this change, 31 alternating
+samples, default portable `x86-64` profile. The allocation benchmark is a
+separate generated program so its enlarged stack frame cannot affect the other
+runtime cases:
+
+| Generated native-binary runtime | p50 before → after | Median paired change |
+|---|---:|---:|
+| 20K iterations of allocate/write/read/free for an 8-int buffer | 136,087 → 355 µs | −99.74% |
+| 20M arithmetic iterations | 54,059 → 53,322 µs | −2.34% |
+| 20M branch iterations | 20,264 → 20,285 µs | +0.42% |
+| 2M repeated 64-element `array_sum` | 945 → 923 µs | −5.08% |
+| 2M explicit indexed-array reduction | 863 → 865 µs | −1.28% |
+
+The large gain is specific to the repeated allocation workload; the other
+runtime cases show no material regression. Correctness coverage asserts a
+positive, zero, and negative loop trip count on baseline/native profiles and
+checks an out-of-bounds `buf_read` fallback survives the rewrite. Raw paired
+samples: `benchmarks/golda_cli_results/loop-buffer-stack-promotion.csv`.
