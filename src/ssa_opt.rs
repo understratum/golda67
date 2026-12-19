@@ -1375,7 +1375,70 @@ fn run_licm_and_runtime_hoist(
                 }
                 inner = remaining;
 
-                // 2. Runtime Loop-Invariant Divider Hoisting (`x / d` where `d` is invariant `Var(d_slot)` with `lo >= 1`)!
+                // 2. A repeated fixed-array sum is invariant when the loop body only
+                // accumulates it and does not mutate that array. Compute it once in
+                // the preheader instead of re-reducing the same array on every trip.
+                if !is_parallel
+                    && matches!(start, SirExpr::Int(0))
+                    && matches!(end, SirExpr::Int(_) | SirExpr::Var(_))
+                    && inner.len() == 1
+                {
+                    let invariant_sum = match &inner[0] {
+                        SirStmt::Assign {
+                            slot,
+                            val:
+                                SirExpr::Binary {
+                                    op: BinOp::Add,
+                                    lhs,
+                                    rhs,
+                                    ..
+                                },
+                        } if matches!(lhs.as_ref(), SirExpr::Var(s) if s == slot) => {
+                            match rhs.as_ref() {
+                                SirExpr::StdCall {
+                                    func: StdFn::ArraySum,
+                                    args,
+                                } if args.len() == 1 => match args[0] {
+                                    SirExpr::Var(base_slot)
+                                        if base_slot != *slot
+                                            && base_slot != iter_slot
+                                            && !mutated_scalars.contains(&base_slot)
+                                            && !mutated_mems.contains(&base_slot)
+                                            && matches!(locals.get(base_slot).map(|l| &l.ty), Some(Type::Array(_, _))) =>
+                                    {
+                                        Some(rhs.clone())
+                                    }
+                                    _ => None,
+                                },
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(sum_expr) = invariant_sum {
+                        let sum_slot = locals.len();
+                        locals.push(LocalSlot {
+                            name: format!("__licm_array_sum_{sum_slot}"),
+                            ty: Type::int(),
+                            qword_count: 1,
+                        });
+                        preheader.push(SirStmt::Let {
+                            slot: sum_slot,
+                            init: *sum_expr,
+                        });
+                        if let SirStmt::Assign {
+                            val: SirExpr::Binary { rhs, .. },
+                            ..
+                        } = &mut inner[0]
+                        {
+                            *rhs = Box::new(SirExpr::Var(sum_slot));
+                        }
+                        report.licm_hoists += 1;
+                        report.estimated_cycles_saved += 32;
+                    }
+                }
+
+                // 3. Runtime Loop-Invariant Divider Hoisting (`x / d` where `d` is invariant `Var(d_slot)` with `lo >= 1`)!
                 let mut div_candidates: Vec<usize> = Vec::new();
                 collect_invariant_runtime_divisors(&inner, &mutated_scalars, locals, &mut div_candidates);
                 for d_slot in div_candidates {
