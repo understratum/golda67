@@ -1,0 +1,25 @@
+// Isolated runtime workload for small, repeated OwnedBuf allocations.
+// The argv-derived loop count stays dynamic; each iteration allocates, writes,
+// reads, and frees the same fixed-size buffer.
+fn main() -> int {
+    if host_arg_count() != 3 {
+        return 64
+    }
+    if host_arg_at(1) != "buffer_alloc" {
+        return 64
+    }
+    let n = host_arg_at(2).parse_int()
+    if n <= 0 {
+        return 64
+    }
+
+    let mut sum = 0
+    for i in 0..n {
+        let buffer = alloc_buf(8)
+        buf_write(buffer, 0, i + 1)
+        sum = sum + buf_read(buffer, 0, -1)
+        free_buf(buffer)
+    }
+    assert_eq(sum, n * (n + 1) / 2)
+    return 0
+}

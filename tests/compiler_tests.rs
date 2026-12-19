@@ -239,6 +239,52 @@ fn test_refinement_types_and_compile_time_overflow() {
 }
 
 #[test]
+fn test_small_owned_buf_allocated_in_loop_is_stack_promoted() {
+    let src = r#"
+fn repeated(n: int) -> int {
+    let mut sum = 0
+    for i in 0..n {
+        let buffer = alloc_buf(8)
+        buf_write(buffer, 0, i + 1)
+        sum = sum + buf_read(buffer, 0, -1)
+        sum = sum + buf_read(buffer, 99, -7)
+        free_buf(buffer)
+    }
+    return sum
+}
+
+fn main() -> int {
+    assert_eq(repeated(0), 0)
+    assert_eq(repeated(-3), 0)
+    assert_eq(repeated(5), -20)
+    return 0
+}
+"#;
+    let mut sir = golda::frontend::SinglePassCompiler::new(src, TargetOs::LinuxX86_64)
+        .compile_unoptimized()
+        .unwrap();
+    let structs = sir.structs.clone();
+    let repeated = sir.funcs.iter_mut().find(|func| func.name == "repeated").unwrap();
+    let mut report = golda::ast::SuperoptReport::default();
+    golda::sroa_escape::run_escape_and_sroa(repeated, &structs, &mut report);
+    assert_eq!(report.escape_stack_promotions, 1);
+    golda::sir_verify::verify_program(&sir).unwrap();
+
+    let (base_code, _) = compile_and_run_linux_with_cpu(
+        src,
+        "loop_alloc_stack_promotion",
+        CpuFeatures::baseline(),
+    );
+    let (native_code, _) = compile_and_run_linux_with_cpu(
+        src,
+        "loop_alloc_stack_promotion_native",
+        CpuFeatures::native(),
+    );
+    assert_eq!(base_code, 0, "portable loop buffer promotion failed");
+    assert_eq!(native_code, 0, "native loop buffer promotion failed");
+}
+
+#[test]
 fn test_linear_owned_buf_leak_double_free_and_branch_safety() {
     // 1. Leak on scope exit rejected
     expect_compile_err(

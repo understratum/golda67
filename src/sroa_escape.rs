@@ -85,7 +85,8 @@ pub fn run_escape_and_sroa(
         ));
     }
 
-    // 2. Stack Promotion of small constant-size non-escaping `OwnedBuf` (`alloc_buf(N)` for `1 <= N <= 64`)
+    // 2. Stack promotion of small constant-size non-escaping `OwnedBuf`s, including
+    // allocations nested in supported control flow (for example, inside a loop).
     promote_non_escaping_small_bufs(func, report);
 
     // 3. Constant-Index Small Array SROA (`let mut regs = [x, 0, 0, 0]` / `[0; K]`, `1 <= K <= 8`):
@@ -316,33 +317,17 @@ fn rewrite_sroa_stmts(stmts: Vec<SirStmt>, map: &HashMap<usize, Vec<usize>>) -> 
 }
 
 fn promote_non_escaping_small_bufs(func: &mut SirFunc, report: &mut SuperoptReport) {
-    // Detect `let b = alloc_buf(N)` (`1 <= N <= 64`) where `b` is only used in `buf_write`, `buf_read`, `buf_len`, `free_buf` at top level!
-    let mut candidate_sizes: HashMap<usize, usize> = HashMap::new();
-    for st in &func.body {
-        if let SirStmt::Let {
-            slot,
-            init:
-                SirExpr::StdCall {
-                    func: StdFn::AllocBuf,
-                    args,
-                },
-        } = st
-        {
-            if args.len() == 1 {
-                if let SirExpr::Int(n) = args[0] {
-                    if (1..=64).contains(&n) {
-                        candidate_sizes.insert(*slot, n as usize);
-                    }
-                }
-            }
-        }
-    }
+    // Collect fixed-size owners in deterministic slot order. Nested allocations
+    // are safe to reuse as one frame-backed array because each Let reinitializes
+    // its storage and the escape check requires all uses to stay local.
+    let mut candidate_sizes = Vec::new();
+    collect_small_buf_allocations(&func.body, &mut candidate_sizes);
+    candidate_sizes.sort_unstable_by_key(|(slot, _)| *slot);
     if candidate_sizes.is_empty() {
         return;
     }
 
-    // Verify `b` never escapes into user calls or returns or reassigned
-    for (&bslot, &len) in &candidate_sizes {
+    for (bslot, len) in candidate_sizes {
         if !buf_is_strictly_local(&func.body, bslot) {
             continue;
         }
@@ -363,7 +348,47 @@ fn promote_non_escaping_small_bufs(func: &mut SirFunc, report: &mut SuperoptRepo
     }
 }
 
+fn collect_small_buf_allocations(stmts: &[SirStmt], out: &mut Vec<(usize, usize)>) {
+    for stmt in stmts {
+        match stmt {
+            SirStmt::Let {
+                slot,
+                init:
+                    SirExpr::StdCall {
+                        func: StdFn::AllocBuf,
+                        args,
+                    },
+            } if args.len() == 1 => {
+                if let SirExpr::Int(n) = args[0] {
+                    if (1..=64).contains(&n) {
+                        out.push((*slot, n as usize));
+                    }
+                }
+            }
+            SirStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_small_buf_allocations(then_body, out);
+                collect_small_buf_allocations(else_body, out);
+            }
+            SirStmt::ForRange { body, .. } | SirStmt::While { body, .. } => {
+                collect_small_buf_allocations(body, out);
+            }
+            // rewrite_promoted_buf deliberately does not rewrite Switch/CFG
+            // blocks yet, so do not discover candidates there.
+            _ => {}
+        }
+    }
+}
+
 fn buf_is_strictly_local(stmts: &[SirStmt], bslot: usize) -> bool {
+    fn contains_slot(e: &SirExpr, target: usize) -> bool {
+        matches!(e, SirExpr::Var(slot) if *slot == target)
+            || crate::sir_verify::expr_children(e).any(|child| contains_slot(child, target))
+    }
+
     fn ok_expr(e: &SirExpr, bslot: usize) -> bool {
         use SirExpr::*;
         match e {
@@ -379,8 +404,8 @@ fn buf_is_strictly_local(stmts: &[SirStmt], bslot: usize) -> bool {
             StdCall {
                 func: StdFn::BufRead,
                 args,
-            } if args.len() == 2 && matches!(args[0], Var(slot) if slot == bslot) => {
-                ok_expr(&args[1], bslot)
+            } if args.len() == 3 && matches!(args[0], Var(slot) if slot == bslot) => {
+                ok_expr(&args[1], bslot) && ok_expr(&args[2], bslot)
             }
             StdCall {
                 func: StdFn::BufWrite,
@@ -429,7 +454,15 @@ fn buf_is_strictly_local(stmts: &[SirStmt], bslot: usize) -> bool {
                     && ok_expr(init, bslot)
                     && ok_expr(body_expr, bslot)
             }
-            other => crate::sir_verify::expr_children(other).all(|child| ok_expr(child, bslot)),
+            other => {
+                let rewrite_recurses = matches!(
+                    other,
+                    Binary { .. } | Unary { .. } | Call { .. } | StdCall { .. }
+                );
+                (rewrite_recurses || !contains_slot(other, bslot))
+                    && crate::sir_verify::expr_children(other)
+                        .all(|child| ok_expr(child, bslot))
+            }
         }
     }
 
@@ -537,13 +570,14 @@ fn rewrite_promoted_buf(
             SirExpr::StdCall {
                 func: StdFn::BufRead,
                 mut args,
-            } if args.len() == 2 && matches!(args[0], SirExpr::Var(s) if s == bslot) => {
+            } if args.len() == 3 && matches!(args[0], SirExpr::Var(s) if s == bslot) => {
+                let fallback = rw_e(args.pop().unwrap(), bslot, arr_slot, len);
                 let idx = rw_e(args.pop().unwrap(), bslot, arr_slot, len);
                 SirExpr::SafeGetOr {
                     base_slot: arr_slot,
                     len,
                     idx: Box::new(idx),
-                    fallback: Box::new(SirExpr::Int(0)),
+                    fallback: Box::new(fallback),
                 }
             }
             SirExpr::Binary {
