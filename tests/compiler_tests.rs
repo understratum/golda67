@@ -1390,6 +1390,43 @@ fn main() -> int {
 }
 
 #[test]
+fn test_licm_hoists_repeated_fixed_array_sum_without_changing_zero_trip_behavior() {
+    let src = r#"
+fn repeat_sum(n: int) -> int {
+    let mut values: [int; 64] = [0; 64]
+    for i in 0..64 {
+        values[i] = i + 1
+    }
+    let mut total = 0
+    for _ in 0..n {
+        total = total + array_sum(values)
+    }
+    return total
+}
+
+fn main() -> int {
+    assert_eq(repeat_sum(0), 0)
+    assert_eq(repeat_sum(-3), 0)
+    assert_eq(repeat_sum(3), 6240)
+    return 0
+}
+"#;
+
+    let (base_code, _) = compile_and_run_linux_with_cpu(
+        src,
+        "licm_repeated_array_sum",
+        CpuFeatures::baseline(),
+    );
+    let (native_code, _) = compile_and_run_linux_with_cpu(
+        src,
+        "licm_repeated_array_sum_native",
+        CpuFeatures::native(),
+    );
+    assert_eq!(base_code, 0, "portable repeated array sum failed");
+    assert_eq!(native_code, 0, "native repeated array sum failed");
+}
+
+#[test]
 fn test_v03_mod4_unroll_bmi2_mulx_and_static_avx2_arraysum() {
     let src = r#"
 fn kernel_mod4(n: int) -> int {
