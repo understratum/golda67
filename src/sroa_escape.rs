@@ -376,8 +376,21 @@ fn collect_small_buf_allocations(stmts: &[SirStmt], out: &mut Vec<(usize, usize)
             SirStmt::ForRange { body, .. } | SirStmt::While { body, .. } => {
                 collect_small_buf_allocations(body, out);
             }
-            // rewrite_promoted_buf deliberately does not rewrite Switch/CFG
-            // blocks yet, so do not discover candidates there.
+            SirStmt::Switch {
+                cases,
+                default_body,
+                ..
+            } => {
+                for (_, body) in cases {
+                    collect_small_buf_allocations(body, out);
+                }
+                collect_small_buf_allocations(default_body, out);
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for block in blocks {
+                    collect_small_buf_allocations(&block.stmts, out);
+                }
+            }
             _ => {}
         }
     }
@@ -707,6 +720,45 @@ fn rewrite_promoted_buf(
             SirStmt::While { cond, body } => out.push(SirStmt::While {
                 cond: rw_e(cond, bslot, arr_slot, len),
                 body: rewrite_promoted_buf(body, bslot, arr_slot, len),
+            }),
+            SirStmt::Switch {
+                scrut,
+                cases,
+                default_body,
+            } => out.push(SirStmt::Switch {
+                scrut: rw_e(scrut, bslot, arr_slot, len),
+                cases: cases
+                    .into_iter()
+                    .map(|(values, body)| {
+                        (values, rewrite_promoted_buf(body, bslot, arr_slot, len))
+                    })
+                    .collect(),
+                default_body: rewrite_promoted_buf(default_body, bslot, arr_slot, len),
+            }),
+            SirStmt::CfgGraph { entry, blocks } => out.push(SirStmt::CfgGraph {
+                entry,
+                blocks: blocks
+                    .into_iter()
+                    .map(|block| SirCfgBlock {
+                        id: block.id,
+                        stmts: rewrite_promoted_buf(block.stmts, bslot, arr_slot, len),
+                        term: match block.term {
+                            SirCfgTerm::Branch {
+                                cond,
+                                then_bb,
+                                else_bb,
+                            } => SirCfgTerm::Branch {
+                                cond: rw_e(cond, bslot, arr_slot, len),
+                                then_bb,
+                                else_bb,
+                            },
+                            SirCfgTerm::Return(Some(expr)) => {
+                                SirCfgTerm::Return(Some(rw_e(expr, bslot, arr_slot, len)))
+                            }
+                            other => other,
+                        },
+                    })
+                    .collect(),
             }),
             other => out.push(other),
         }

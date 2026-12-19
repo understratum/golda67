@@ -253,10 +253,28 @@ fn repeated(n: int) -> int {
     return sum
 }
 
+fn switch_repeated(mode: int, n: int) -> int {
+    let mut sum = 0
+    for i in 0..n {
+        match mode {
+            1 => {
+                let buffer = alloc_buf(8)
+                buf_write(buffer, 0, i + 1)
+                sum = sum + buf_read(buffer, 0, -1)
+                free_buf(buffer)
+            },
+            _ => sum = sum + 10,
+        }
+    }
+    return sum
+}
+
 fn main() -> int {
     assert_eq(repeated(0), 0)
     assert_eq(repeated(-3), 0)
     assert_eq(repeated(5), -20)
+    assert_eq(switch_repeated(1, 5), 15)
+    assert_eq(switch_repeated(2, 5), 50)
     return 0
 }
 "#;
@@ -268,6 +286,15 @@ fn main() -> int {
     let mut report = golda::ast::SuperoptReport::default();
     golda::sroa_escape::run_escape_and_sroa(repeated, &structs, &mut report);
     assert_eq!(report.escape_stack_promotions, 1);
+
+    let switch_fn = sir
+        .funcs
+        .iter_mut()
+        .find(|func| func.name == "switch_repeated")
+        .unwrap();
+    let mut switch_report = golda::ast::SuperoptReport::default();
+    golda::sroa_escape::run_escape_and_sroa(switch_fn, &structs, &mut switch_report);
+    assert_eq!(switch_report.escape_stack_promotions, 1);
     golda::sir_verify::verify_program(&sir).unwrap();
 
     let (base_code, _) = compile_and_run_linux_with_cpu(
@@ -282,6 +309,187 @@ fn main() -> int {
     );
     assert_eq!(base_code, 0, "portable loop buffer promotion failed");
     assert_eq!(native_code, 0, "native loop buffer promotion failed");
+}
+
+#[test]
+fn test_small_owned_buf_promotion_rewrites_switch_and_cfg_bodies() {
+    let switch_src = r#"
+fn main() -> int {
+    let mut result = 0
+    match @black_box(1) {
+        1 => {
+            let buffer = alloc_buf(4)
+            buf_write(buffer, 0, 42)
+            result = buf_read(buffer, 0, -1)
+            free_buf(buffer)
+        },
+        _ => result = -1,
+    }
+    return result
+}
+"#;
+    let (switch_code, _) = compile_and_run_linux_with_cpu(
+        switch_src,
+        "switch_buffer_stack_promotion",
+        CpuFeatures::baseline(),
+    );
+    assert_eq!(switch_code, 42, "buffer promotion inside switch failed");
+
+    let mut switch_program = golda::frontend::SinglePassCompiler::new(
+        "fn main() -> int { let buffer = alloc_buf(4)\nfree_buf(buffer)\nlet mut result = 0\nreturn result }",
+        TargetOs::LinuxX86_64,
+    )
+    .compile_unoptimized()
+    .unwrap();
+    {
+        let main = switch_program.funcs.iter_mut().find(|func| func.name == "main").unwrap();
+        let buffer = main.locals.iter().position(|local| local.name == "buffer").unwrap();
+        let result = main.locals.iter().position(|local| local.name == "result").unwrap();
+        main.body = vec![
+            golda::ast::SirStmt::Switch {
+                scrut: golda::ast::SirExpr::Int(1),
+                cases: vec![(
+                    vec![1],
+                    vec![
+                        golda::ast::SirStmt::Let {
+                            slot: buffer,
+                            init: golda::ast::SirExpr::StdCall {
+                                func: golda::stdlib::StdFn::AllocBuf,
+                                args: vec![golda::ast::SirExpr::Int(4)],
+                            },
+                        },
+                        golda::ast::SirStmt::Expr(golda::ast::SirExpr::StdCall {
+                            func: golda::stdlib::StdFn::BufWrite,
+                            args: vec![
+                                golda::ast::SirExpr::Var(buffer),
+                                golda::ast::SirExpr::Int(0),
+                                golda::ast::SirExpr::Int(42),
+                            ],
+                        }),
+                        golda::ast::SirStmt::Assign {
+                            slot: result,
+                            val: golda::ast::SirExpr::StdCall {
+                                func: golda::stdlib::StdFn::BufRead,
+                                args: vec![
+                                    golda::ast::SirExpr::Var(buffer),
+                                    golda::ast::SirExpr::Int(0),
+                                    golda::ast::SirExpr::Int(-1),
+                                ],
+                            },
+                        },
+                        golda::ast::SirStmt::Expr(golda::ast::SirExpr::StdCall {
+                            func: golda::stdlib::StdFn::FreeBuf,
+                            args: vec![golda::ast::SirExpr::Var(buffer)],
+                        }),
+                    ],
+                )],
+                default_body: vec![golda::ast::SirStmt::Assign {
+                    slot: result,
+                    val: golda::ast::SirExpr::Int(-1),
+                }],
+            },
+            golda::ast::SirStmt::Return(Some(golda::ast::SirExpr::Var(result))),
+        ];
+    }
+    let before_switch =
+        golda::memory_oracle::execute(&switch_program, &[], Default::default()).unwrap();
+    assert_eq!(before_switch.return_code, 42);
+    let switch_structs = switch_program.structs.clone();
+    let main = switch_program
+        .funcs
+        .iter_mut()
+        .find(|func| func.name == "main")
+        .unwrap();
+    let mut switch_report = golda::ast::SuperoptReport::default();
+    golda::sroa_escape::run_escape_and_sroa(main, &switch_structs, &mut switch_report);
+    assert_eq!(switch_report.escape_stack_promotions, 1);
+    golda::sir_verify::verify_program(&switch_program).unwrap();
+    let after_switch =
+        golda::memory_oracle::execute(&switch_program, &[], Default::default()).unwrap();
+    assert_eq!(after_switch.return_code, before_switch.return_code);
+    assert_eq!(after_switch.allocations, 0);
+
+    let cfg_src = "fn main() -> int { let buffer = alloc_buf(4)\nfree_buf(buffer)\nreturn 0 }";
+    let mut program = golda::frontend::SinglePassCompiler::new(cfg_src, TargetOs::LinuxX86_64)
+        .compile_unoptimized()
+        .unwrap();
+    {
+        let main = program.funcs.iter_mut().find(|func| func.name == "main").unwrap();
+        let buffer = main.locals.iter().position(|local| local.name == "buffer").unwrap();
+        main.body = vec![golda::ast::SirStmt::CfgGraph {
+            entry: 0,
+            blocks: vec![
+                golda::ast::SirCfgBlock {
+                    id: 0,
+                    stmts: vec![
+                        golda::ast::SirStmt::Let {
+                            slot: buffer,
+                            init: golda::ast::SirExpr::StdCall {
+                                func: golda::stdlib::StdFn::AllocBuf,
+                                args: vec![golda::ast::SirExpr::Int(4)],
+                            },
+                        },
+                        golda::ast::SirStmt::Expr(golda::ast::SirExpr::StdCall {
+                            func: golda::stdlib::StdFn::BufWrite,
+                            args: vec![
+                                golda::ast::SirExpr::Var(buffer),
+                                golda::ast::SirExpr::Int(0),
+                                golda::ast::SirExpr::Int(42),
+                            ],
+                        }),
+                    ],
+                    term: golda::ast::SirCfgTerm::Branch {
+                        cond: golda::ast::SirExpr::Binary {
+                            op: golda::ast::BinOp::Ne,
+                            lhs: Box::new(golda::ast::SirExpr::StdCall {
+                                func: golda::stdlib::StdFn::BufRead,
+                                args: vec![
+                                    golda::ast::SirExpr::Var(buffer),
+                                    golda::ast::SirExpr::Int(0),
+                                    golda::ast::SirExpr::Int(-1),
+                                ],
+                            }),
+                            rhs: Box::new(golda::ast::SirExpr::Int(0)),
+                            lhs_iv: golda::ast::Interval::full_i64(),
+                            rhs_iv: golda::ast::Interval::exact(0),
+                        },
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                golda::ast::SirCfgBlock {
+                    id: 1,
+                    stmts: vec![golda::ast::SirStmt::Expr(golda::ast::SirExpr::StdCall {
+                        func: golda::stdlib::StdFn::FreeBuf,
+                        args: vec![golda::ast::SirExpr::Var(buffer)],
+                    })],
+                    term: golda::ast::SirCfgTerm::Return(Some(golda::ast::SirExpr::Int(1))),
+                },
+                golda::ast::SirCfgBlock {
+                    id: 2,
+                    stmts: vec![golda::ast::SirStmt::Expr(golda::ast::SirExpr::StdCall {
+                        func: golda::stdlib::StdFn::FreeBuf,
+                        args: vec![golda::ast::SirExpr::Var(buffer)],
+                    })],
+                    term: golda::ast::SirCfgTerm::Return(Some(golda::ast::SirExpr::Int(0))),
+                },
+            ],
+        }];
+    }
+    let before = golda::memory_oracle::execute(&program, &[], Default::default()).unwrap();
+    assert_eq!(before.return_code, 1);
+    assert_eq!(before.allocations, 1);
+
+    let structs = program.structs.clone();
+    let main = program.funcs.iter_mut().find(|func| func.name == "main").unwrap();
+    let mut report = golda::ast::SuperoptReport::default();
+    golda::sroa_escape::run_escape_and_sroa(main, &structs, &mut report);
+    assert_eq!(report.escape_stack_promotions, 1);
+    golda::sir_verify::verify_program(&program).unwrap();
+
+    let after = golda::memory_oracle::execute(&program, &[], Default::default()).unwrap();
+    assert_eq!(after.return_code, before.return_code);
+    assert_eq!(after.allocations, 0, "CFG promotion should remove heap allocation");
 }
 
 #[test]
