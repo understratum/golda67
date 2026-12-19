@@ -1390,7 +1390,7 @@ fn main() -> int {
 }
 
 #[test]
-fn test_licm_hoists_repeated_fixed_array_sum_without_changing_zero_trip_behavior() {
+fn test_licm_hoists_repeated_array_reductions_without_changing_zero_trip_behavior() {
     let src = r#"
 fn repeat_sum(n: int) -> int {
     let mut values: [int; 64] = [0; 64]
@@ -1404,10 +1404,27 @@ fn repeat_sum(n: int) -> int {
     return total
 }
 
+fn repeat_indexed_sum(n: int) -> int {
+    let mut values: [int; 64] = [0; 64]
+    for i in 0..64 {
+        values[i] = i + 1
+    }
+    let mut total = 0
+    for _ in 0..n {
+        for i in 0..64 {
+            total = total + values[i]
+        }
+    }
+    return total
+}
+
 fn main() -> int {
     assert_eq(repeat_sum(0), 0)
     assert_eq(repeat_sum(-3), 0)
     assert_eq(repeat_sum(3), 6240)
+    assert_eq(repeat_indexed_sum(0), 0)
+    assert_eq(repeat_indexed_sum(-3), 0)
+    assert_eq(repeat_indexed_sum(3), 6240)
     return 0
 }
 "#;

@@ -1482,14 +1482,27 @@ fn run_licm_and_runtime_hoist(
                     }
                 }
 
-                out.extend(preheader);
-                out.push(SirStmt::ForRange {
+                let reduced_array_loop = canonicalize_full_array_reduction(
+                    &start,
+                    &end,
                     iter_slot,
-                    start,
-                    end,
-                    body: inner,
+                    &inner,
                     is_parallel,
-                });
+                    locals,
+                );
+
+                out.extend(preheader);
+                if let Some(reduced) = reduced_array_loop {
+                    out.push(reduced);
+                } else {
+                    out.push(SirStmt::ForRange {
+                        iter_slot,
+                        start,
+                        end,
+                        body: inner,
+                        is_parallel,
+                    });
+                }
             }
             SirStmt::If {
                 cond,
@@ -1512,6 +1525,76 @@ fn run_licm_and_runtime_hoist(
         }
     }
     out
+}
+
+/// Convert an exact serial `0..N` integer-array reduction into one `array_sum` call.
+/// Requiring the entire loop body to be the accumulator update rules out writes to
+/// the array and any additional per-iteration effects.
+fn canonicalize_full_array_reduction(
+    start: &SirExpr,
+    end: &SirExpr,
+    iter_slot: usize,
+    body: &[SirStmt],
+    is_parallel: bool,
+    locals: &[LocalSlot],
+) -> Option<SirStmt> {
+    if is_parallel || !matches!(start, SirExpr::Int(0)) {
+        return None;
+    }
+    let range_len = match end {
+        SirExpr::Int(len) if *len >= 0 => usize::try_from(*len).ok()?,
+        _ => return None,
+    };
+    let [SirStmt::Assign {
+        slot,
+        val: SirExpr::Binary {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+            ..
+        },
+    }] = body
+    else {
+        return None;
+    };
+    if !matches!(lhs.as_ref(), SirExpr::Var(lhs_slot) if lhs_slot == slot) {
+        return None;
+    }
+    let (base_slot, index_slot) = match rhs.as_ref() {
+        SirExpr::Index {
+            base_slot,
+            idx,
+            elem_size: 8,
+        } => match idx.as_ref() {
+            SirExpr::Var(index_slot) => (*base_slot, *index_slot),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if base_slot == *slot || base_slot == iter_slot || index_slot != iter_slot {
+        return None;
+    }
+    if !matches!(
+        locals.get(base_slot).map(|local| &local.ty),
+        Some(Type::Array(elem, len))
+            if *len == range_len && matches!(elem.as_ref(), Type::Int(_))
+    ) {
+        return None;
+    }
+
+    Some(SirStmt::Assign {
+        slot: *slot,
+        val: SirExpr::Binary {
+            op: BinOp::Add,
+            lhs: Box::new(SirExpr::Var(*slot)),
+            rhs: Box::new(SirExpr::StdCall {
+                func: StdFn::ArraySum,
+                args: vec![SirExpr::Var(base_slot)],
+            }),
+            lhs_iv: Interval::full_i64(),
+            rhs_iv: Interval::full_i64(),
+        },
+    })
 }
 
 fn collect_invariant_runtime_divisors(
