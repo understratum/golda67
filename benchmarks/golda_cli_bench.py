@@ -31,6 +31,7 @@ COMPILE_CASES = [
     ]),
     ROOT / "benchmarks/golda_cli_runtime.gld",
     ROOT / "benchmarks/golda_cli_buffer_runtime.gld",
+    ROOT / "benchmarks/golda_cli_switch_buffer_runtime.gld",
     ROOT / "examples/16_v10_super_comptime_and_selfhost_kit.gld",
 ]
 RUNTIME_CASES = [
@@ -39,6 +40,7 @@ RUNTIME_CASES = [
     ("array_2m", "golda_cli_runtime", "array", "2000000"),
     ("array_loop_2m", "golda_cli_runtime", "array_loop", "2000000"),
     ("buffer_alloc_20k", "golda_cli_buffer_runtime", "buffer_alloc", "20000"),
+    ("switch_buffer_20k", "golda_cli_switch_buffer_runtime", "switch_alloc", "20000"),
 ]
 
 

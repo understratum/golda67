@@ -262,3 +262,27 @@ runtime cases show no material regression. Correctness coverage asserts a
 positive, zero, and negative loop trip count on baseline/native profiles and
 checks an out-of-bounds `buf_read` fallback survives the rewrite. Raw paired
 samples: `benchmarks/golda_cli_results/loop-buffer-stack-promotion.csv`.
+
+## Complete stack promotion through Switch and direct-CFG SIR
+
+The stack-promotion candidate walk and rewrite now cover `SirStmt::Switch`
+(case bodies, default body, and scrutinee) and `SirStmt::CfgGraph` (each block's
+statements and branch/return terminator expressions). The local-use proof already
+understood these forms; extending collection and rewriting keeps promotion from
+leaving an `OwnedBuf` reference in control-flow nodes that were previously copied
+through unchanged. Direct SIR tests execute both forms with the memory oracle,
+check the return value and verify that heap allocation count drops to zero.
+
+A separate 31-sample source-level match workload (20K iterations, one small
+buffer allocated in a selected arm) was also measured against base commit
+`97880d709606f483ce43b906ed80f79ec4639626`:
+
+| Generated native-binary runtime | p50 before → after | Median paired change |
+|---|---:|---:|
+| 20K match-arm buffer iterations | 167 → 165 µs | −0.14% |
+
+This is no measurable runtime gain; source-level match currently does not show
+the missed-SIR-pattern case, so this change is a correctness/completeness fix for
+Switch/CFG SIR rather than a general speedup claim. The strong measured runtime
+wins remain the loop-local buffer and array cases above. Raw paired samples:
+`benchmarks/golda_cli_results/switch-cfg-stack-promotion.csv`.
