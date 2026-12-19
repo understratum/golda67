@@ -205,3 +205,29 @@ show no material change. Correctness is covered for positive, zero, and negative
 trip counts on baseline and native CPU profiles; all 143 compiler integration
 tests and 68 library tests passed. Raw paired samples:
 `benchmarks/golda_cli_results/repeated-array-sum-licm.csv`.
+
+## Canonicalize full-range fixed-array reductions
+
+LICM now recognizes a serial loop over exactly `0..N` whose only body statement
+adds `array[iter]` to its accumulator, where `N` is the fixed integer-array
+length. It rewrites that reduction to `array_sum(array)`, allowing the existing
+portable SIMD reduction backend to handle explicit indexed loops as well. The
+narrow form and unchanged-array requirement avoid changing loops with additional
+work or writes.
+
+Paired A/B used base commit
+`b6acc8a099048abc188edac52fb1f68de13c5f18` vs this change, 31 alternating
+samples, default portable `x86-64` profile:
+
+| Generated native-binary runtime | p50 before → after | Median paired change |
+|---|---:|---:|
+| 2M repeated 64-element explicit indexed reduction | 10,846 → 858 µs | −91.84% |
+| 2M repeated 64-element `array_sum` | 894 → 886 µs | −1.63% |
+| 20M arithmetic iterations | 52,426 → 52,667 µs | +0.07% |
+| 20M branch iterations | 20,302 → 20,265 µs | +0.05% |
+
+The speedup is specific to the explicit indexed reduction; arithmetic and branch
+workloads were unchanged within noise. The integration test checks positive,
+zero, and negative outer trip counts for the indexed and `array_sum` forms on
+baseline and native CPU profiles. Raw paired samples:
+`benchmarks/golda_cli_results/indexed-array-reduction-licm.csv`.
