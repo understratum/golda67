@@ -41,6 +41,16 @@ fn main() -> int {
         }
         let mut sum = 0
         for _ in 0..n {
+            sum = sum + array_sum(values)
+        }
+        assert_eq(sum, n * 2080)
+    } else if mode == "array_loop" {
+        let mut values = [0; 64]
+        for i in 0..64 {
+            values[i] = i + 1
+        }
+        let mut sum = 0
+        for _ in 0..n {
             for i in 0..64 {
                 sum = sum + values[i]
             }

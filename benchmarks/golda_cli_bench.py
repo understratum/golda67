@@ -36,6 +36,7 @@ RUNTIME_CASES = [
     ("arith_20m", "arith", "20000000"),
     ("branch_20m", "branch", "20000000"),
     ("array_2m", "array", "2000000"),
+    ("array_loop_2m", "array_loop", "2000000"),
 ]
 
 

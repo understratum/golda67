@@ -1352,6 +1352,44 @@ fn test_v03_multitarget_aarch64_and_riscv64_elf64_and_trust_suite() {
 }
 
 #[test]
+fn test_portable_sse2_static_qword_array_sum_matches_native() {
+    let src = r#"
+fn main() -> int {
+    let mut values: [int; 64] = [0; 64]
+    for i in 0..64 {
+        values[i] = (i * 17) - 300
+    }
+    let mut odd: [int; 17] = [0; 17]
+    for i in 0..17 {
+        odd[i] = i + 1
+    }
+    let odd_total = array_sum(odd)
+    assert_eq(odd_total, 153)
+
+    let mut total = 0
+    for _ in 0..1001 {
+        total = total + array_sum(values)
+    }
+    assert_eq(total, 1001 * 15072)
+    return 0
+}
+"#;
+
+    let (base_code, _) = compile_and_run_linux_with_cpu(
+        src,
+        "portable_sse2_array_sum",
+        CpuFeatures::baseline(),
+    );
+    let (native_code, _) = compile_and_run_linux_with_cpu(
+        src,
+        "native_array_sum",
+        CpuFeatures::native(),
+    );
+    assert_eq!(base_code, 0, "portable SSE2 array reduction failed");
+    assert_eq!(native_code, 0, "native array reduction failed");
+}
+
+#[test]
 fn test_v03_mod4_unroll_bmi2_mulx_and_static_avx2_arraysum() {
     let src = r#"
 fn kernel_mod4(n: int) -> int {
