@@ -688,6 +688,7 @@ fn main() -> int {{
             let output = Command::new("python3")
                 .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/linux_links_eintr_fault.py"))
                 .arg(&report).arg(&exe)
+                .current_dir(&root)
                 .output().unwrap();
             assert_eq!(
                 output.status.code(), Some(0),

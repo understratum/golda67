@@ -12,6 +12,16 @@ use crate::ast::{
 /// 4. **Call-Graph Cost-Guided Inlining**: inlines small/hot non-recursive functions directly into call sites,
 ///    exposing cross-function constants, SROA structs, and loop bodies to GVN, E-Graph, and Auto-Vectorization!
 pub fn run_whole_program_opt(prog: &mut CompiledProgram, report: &mut SuperoptReport) {
+    // The candidate structured-run worker is a symbolic, non-ordinary call
+    // edge. Until ICF, inlining and dead-function elimination all understand
+    // that edge, leave the *entire* whole-program pass untouched whenever a
+    // direct reserved scope capability is present. A valid future run site
+    // must carry its owner in a direct nominal local. This guard is not a
+    // verifier, does not cover other optimization phases, and does not enable
+    // scope operations: mandatory SIR preflight still rejects them outright.
+    if prog.funcs.iter().any(crate::sir_scope_confinement::has_direct_capability) {
+        return;
+    }
     // 1. Self Tail-Call Optimization (`TailCallSelf`) on every function before inlining!
     for func in &mut prog.funcs {
         let name = func.name.clone();
@@ -1759,3 +1769,48 @@ fn remap_sret_body(
     out
 }
 
+
+#[cfg(test)]
+mod scoped_worker_guard_tests {
+    use super::*;
+    use crate::{ast::{OptTier,TargetOs},cpu::CpuFeatures,stdlib::StdFn};
+
+    fn program()->CompiledProgram {
+        crate::compile_source_with_options("fn main()->int {return 0}",TargetOs::LinuxX86_64,
+            CpuFeatures::baseline(),OptTier::O0,None).unwrap().program
+    }
+    fn with_unreachable(mut p:CompiledProgram)->CompiledProgram {
+        let mut unused=p.funcs[0].clone();unused.name="unreachable_a".into();
+        let mut twin=unused.clone();twin.name="unreachable_b".into();
+        p.funcs.push(unused);p.funcs.push(twin);p
+    }
+    #[test]
+    fn reserved_scope_metadata_blocks_whole_program_pruning_and_icf() {
+        for participant in [false,true] {
+            let mut p=with_unreachable(program());
+            let symbol=p.strings.len();p.strings.push("unreachable_a".into());
+            let slot=p.funcs[0].locals.len();
+            p.funcs[0].locals.push(LocalSlot {name:"owner".into(),ty:Type::ScopedFutexWord,qword_count:1});
+            p.funcs[0].body.insert(0,SirStmt::Expr(SirExpr::StdCall {
+                func:StdFn::ScopedRun {worker:symbol},args:vec![SirExpr::Var(slot),SirExpr::Int(1)]}));
+            if participant {p.funcs[1].params.push(("participant".into(),Type::ScopedFutexParticipant,0));}
+            let before=p.funcs.clone();let strings=p.strings.clone();
+            let mut report=SuperoptReport::default();run_whole_program_opt(&mut p,&mut report);
+            assert_eq!(p.funcs,before);assert_eq!(p.strings,strings);
+            assert_eq!(report.dead_funcs_pruned,0);assert_eq!(report.icf_merged_funcs,0);
+            // This is not a permission to use the synthetic capability.
+            assert_eq!(crate::sir_verify::verify_program(&p).unwrap_err().code,"E0901");
+        }
+        // The guard applies to the participant even if no owner is present.
+        let mut p=with_unreachable(program());
+        p.funcs[1].ret_ty=Type::ScopedFutexParticipant;
+        let before=p.funcs.clone();run_whole_program_opt(&mut p,&mut SuperoptReport::default());
+        assert_eq!(p.funcs,before);
+    }
+    #[test]
+    fn programs_without_reserved_scope_metadata_still_run_whole_program_optimization() {
+        let mut p=with_unreachable(program());let mut report=SuperoptReport::default();
+        run_whole_program_opt(&mut p,&mut report);
+        assert_eq!(p.funcs.len(),1);assert_eq!(report.dead_funcs_pruned,2);
+    }
+}

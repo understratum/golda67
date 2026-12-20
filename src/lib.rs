@@ -30,6 +30,7 @@ pub mod scev;
 pub mod span;
 pub mod sir_verify;
 mod sir_layout;
+mod sir_scope_confinement;
 mod sir_init;
 mod sir_lifetime;
 mod sir_descriptors;

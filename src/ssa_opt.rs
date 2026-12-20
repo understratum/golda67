@@ -3138,6 +3138,14 @@ mod value_key_tests {
         rewrite_expr_gvn_mem(&mut expr, &state, &mut report);
         assert_eq!(expr, original);
         state.bump_mem(0);
+        for func in [StdFn::ScopedExecute {worker:0},StdFn::ScopedRun {worker:0},StdFn::ScopedWordCreate,StdFn::ScopedWordDrop,StdFn::ScopedWordLoad,StdFn::ScopedWordStore,StdFn::ScopedWordCas,StdFn::ScopedWordWait,StdFn::ScopedWordWake] {
+            let effect=SirExpr::StdCall {func,args:vec![SirExpr::Var(0);func.signature().arguments.len()]};
+            let mut expr=binary(BinOp::Mul,effect,SirExpr::Int(0));
+            let original=expr.clone();
+            assert!(state.value_key(&expr).is_none(),"{func:?}");
+            rewrite_expr_gvn_mem(&mut expr,&state,&mut report);
+            assert_eq!(expr,original,"{func:?}");
+        }
     }
 
     #[test]

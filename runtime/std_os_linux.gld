@@ -325,6 +325,14 @@ const __STD_OS_EPOLLHUP: int = 16
 const __STD_OS_EPOLLET: int = 2147483648
 const __STD_OS_EPOLLONESHOT: int = 1073741824
 const __STD_OS_EPOLLRDHUP: int = 8192
+const __STD_OS_EPOLL_CTL_ADD: int = 1
+const __STD_OS_EPOLL_CTL_DEL: int = 2
+const __STD_OS_EPOLL_CTL_MOD: int = 3
+const __STD_OS_EPOLL_CLOEXEC: int = 524288
+const __STD_OS_TFD_CLOEXEC: int = 524288
+const __STD_OS_TFD_NONBLOCK: int = 2048
+const __STD_OS_TFD_TIMER_ABSTIME: int = 1
+const __STD_OS_TFD_TIMER_CANCEL_ON_SET: int = 2
 const __STD_OS_MS_RDONLY: int = 1
 const __STD_OS_MS_NOSUID: int = 2
 const __STD_OS_MS_NODEV: int = 4
@@ -807,6 +815,78 @@ fn __std_os_write_all(fd: int, data: &[u8], offset: int, count: int) -> WriteAll
         }
     }
     return WriteAllResult::Complete(done)
+}
+// Exactly two slices per call. Each result is one Linux readv/writev operation.
+fn __std_os_readv2(fd: int, first: &mut [u8], second: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    let n = linux_host_readv2(fd, first, second)
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+fn __std_os_writev2(fd: int, first: &[u8], second: &[u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    let n = linux_host_writev2(fd, first, second)
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+fn __std_os_pread(fd: int, out: &mut [u8], offset: int, count: int, file_offset: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    if offset < 0 or count < 0 or offset > len(out) or file_offset < 0 { return Err(-22) }
+    if count > len(out) - offset { return Err(-22) }
+    let n = linux_host_pread(fd, out, offset, count, file_offset)
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+fn __std_os_pwrite(fd: int, data: &[u8], offset: int, count: int, file_offset: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    if offset < 0 or count < 0 or offset > len(data) or file_offset < 0 { return Err(-22) }
+    if count > len(data) - offset { return Err(-22) }
+    let n = linux_host_pwrite(fd, data, offset, count, file_offset)
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+// Copyable descriptors: each end must be closed once by the caller.
+struct PipeEnds { read_end: int, write_end: int }
+fn __std_os_pipe(nonblocking: bool) -> Result[PipeEnds, int] {
+    __std_os_linux_file_guard()
+    let packed = linux_host_fd_pipe(if nonblocking { 1 } else { 0 })
+    if packed < 0 { return Err(packed) }
+    return Ok(new PipeEnds { read_end: packed & 4294967295, write_end: (packed >> 32) & 2147483647 })
+}
+// Borrowed FD in; returned duplicate must be closed once by the caller.
+// Atomically replaces destination on success. Existing destination aliases become stale.
+fn __std_os_dup3_cloexec(source: int, destination: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if source < 0 or source > 2147483647 or destination < 0 or destination > 2147483647 { return Err(-9) }
+    if source == destination { return Err(-22) }
+    let result = linux_host_fd_dup3(source, destination)
+    if result < 0 { return Err(result) }
+    return Ok(result)
+}
+fn __std_os_dup_cloexec(fd: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    let result = linux_host_fd_dup(fd)
+    if result < 0 { return Err(result) }
+    return Ok(result)
+}
+fn __std_os_fsync(fd: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    let result = linux_host_fd_sync(fd)
+    if result < 0 { return Err(result) }
+    return Ok(result)
+}
+fn __std_os_fdatasync(fd: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    let result = linux_host_fd_data_sync(fd)
+    if result < 0 { return Err(result) }
+    return Ok(result)
 }
 fn __std_os_close(fd: int) -> Result[int, int] {
     __std_os_linux_file_guard()
@@ -2589,4 +2669,201 @@ fn __std_os_run(path: &[u8], arguments: &[u8], stdin_fd: int, stdout_fd: int, st
     let signal = raw & 127
     if signal != 0 { return Ok(ProcessStatus::Signaled(u7(signal))) }
     return Ok(ProcessStatus::Exited(u8((raw >> 8) & 255)))
+}
+
+// Typed epoll readiness subset for Linux x86-64. The epoll descriptor is a
+// copyable value: registrations are removed only by epoll_remove or by
+// closing the epoll descriptor; closing the epoll descriptor never closes
+// watched descriptors. The kernel epoll_event record (12 bytes on x86-64)
+// stays private: wait returns raw event records in a caller byte buffer, and
+// epoll_event_at decodes exactly one validated record. This layer stores the
+// watched descriptor number as the kernel data word, so a decoded event
+// echoes the fd that was registered and never an unchecked raw word.
+// epoll_add/modify require at least one readiness interest bit; edge,
+// oneshot and rdhup are modifiers. EINTR is propagated without restart for
+// open/add/modify/remove/wait/pwait (a finite timeout must not silently
+// restart), matching poll_one. epoll_wait requires at least one 12-byte
+// record of capacity; epoll_pwait installs exactly the closed Signal set
+// passed by the caller (an empty slice blocks no signal during the wait,
+// unlike epoll_wait which preserves the current mask).
+struct Epoll { value: int }
+struct EpollInterest { read: bool, write: bool, priority: bool, rdhup: bool, edge: bool, oneshot: bool }
+struct EpollEvent { fd: int, mask: int }
+enum EpollEventKind { Read, Priority, Write, Error, Hangup, ReadHangup }
+fn __std_os_epoll_interest_mask(interest: EpollInterest) -> int {
+    let mut mask = 0
+    if interest.read { mask = mask | 1 }
+    if interest.priority { mask = mask | 2 }
+    if interest.write { mask = mask | 4 }
+    if interest.rdhup { mask = mask | 8192 }
+    if interest.edge { mask = mask | 2147483648 }
+    if interest.oneshot { mask = mask | 1073741824 }
+    return mask
+}
+fn __std_os_epoll_open() -> Result[Epoll, int] {
+    __std_os_linux_file_guard()
+    let fd = linux_host_epoll_open(0)
+    if fd < 0 { return Err(fd) }
+    return Ok(new Epoll {value:fd})
+}
+fn __std_os_epoll_add(handle: Epoll, fd: int, interest: EpollInterest) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if handle.value < 0 or handle.value > 2147483647 or fd < 0 or fd > 2147483647 { return Err(-22) }
+    let mask = __std_os_epoll_interest_mask(interest)
+    if (mask & 8199) == 0 { return Err(-22) }
+    let status = linux_host_epoll_ctl(handle.value, 1, fd, mask)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+fn __std_os_epoll_modify(handle: Epoll, fd: int, interest: EpollInterest) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if handle.value < 0 or handle.value > 2147483647 or fd < 0 or fd > 2147483647 { return Err(-22) }
+    let mask = __std_os_epoll_interest_mask(interest)
+    if (mask & 8199) == 0 { return Err(-22) }
+    let status = linux_host_epoll_ctl(handle.value, 3, fd, mask)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+fn __std_os_epoll_remove(handle: Epoll, fd: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if handle.value < 0 or handle.value > 2147483647 or fd < 0 or fd > 2147483647 { return Err(-22) }
+    let status = linux_host_epoll_ctl(handle.value, 2, fd, 0)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+fn __std_os_epoll_wait(handle: Epoll, output: &mut [u8], timeout_ms: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if handle.value < 0 or handle.value > 2147483647 { return Err(-22) }
+    if len(output) < 12 { return Err(-22) }
+    if timeout_ms < -1 or timeout_ms > 2147483647 { return Err(-22) }
+    let count = linux_host_epoll_wait(handle.value, output, timeout_ms)
+    if count < 0 { return Err(count) }
+    return Ok(count)
+}
+fn __std_os_epoll_pwait(handle: Epoll, output: &mut [u8], timeout_ms: int, blocked: &[Signal]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if handle.value < 0 or handle.value > 2147483647 { return Err(-22) }
+    if len(output) < 12 { return Err(-22) }
+    if timeout_ms < -1 or timeout_ms > 2147483647 { return Err(-22) }
+    if len(blocked) > 64 { return Err(-22) }
+    let mut mask: [u8; 8] = [u8(0); 8]
+    for i in 0..len(blocked) {
+        let signal = __std_os_signal_number(blocked[i])
+        if signal < 1 or signal > 64 { return Err(-22) }
+        let bit = signal - 1
+        let byte_index = clamp(bit / 8, 0, 7)
+        mask[byte_index] = u8(i64(mask[byte_index]) | (1 << (bit - byte_index * 8)))
+    }
+    let count = linux_host_epoll_pwait(handle.value, output, timeout_ms, &mask)
+    if count < 0 { return Err(count) }
+    return Ok(count)
+}
+fn __std_os_epoll_event_le32(data: &[u8], at: int) -> int {
+    return i64(data[at]) | (i64(data[at + 1]) << 8) | (i64(data[at + 2]) << 16) | (i64(data[at + 3]) << 24)
+}
+fn __std_os_epoll_event_at(data: &[u8], count: int, index: int) -> Result[EpollEvent, int] {
+    __std_os_linux_file_guard()
+    if count < 0 or index < 0 or index >= count { return Err(-22) }
+    if count > len(data) / 12 { return Err(-22) }
+    let at = index * 12
+    let mask = __std_os_epoll_event_le32(data, at)
+    let mut fd = 0
+    for i in 0..8 { fd = fd | (i64(data[at + 4 + i]) << (i * 8)) }
+    if fd < 0 or fd > 2147483647 { return Err(-5) }
+    return Ok(new EpollEvent {fd:fd, mask:mask})
+}
+fn __std_os_epoll_event_is(event: EpollEvent, kind: EpollEventKind) -> bool {
+    __std_os_linux_file_guard()
+    let bit = match kind {
+        EpollEventKind::Read => 1,
+        EpollEventKind::Priority => 2,
+        EpollEventKind::Write => 4,
+        EpollEventKind::Error => 8,
+        EpollEventKind::Hangup => 16,
+        EpollEventKind::ReadHangup => 8192,
+    }
+    return (event.mask & bit) != 0
+}
+fn __std_os_epoll_close(handle: Epoll) -> Result[int, int] {
+    return __std_os_close(handle.value)
+}
+
+// Typed timerfd subset: closed clocks, nanosecond values split into a
+// private itimerspec built by the helper, explicit close. The descriptor is
+// a copyable value, not a linear owner. Relative timers count from the
+// call; absolute timers use the same clock (realtime may jump).
+// interval_ns == 0 arms a one-shot timer; a zero initial value disarms.
+// Expiration consumption goes through std.os.read_some (8-byte little-endian
+// counter, reads count expirations, only >1 for periodic timers) or epoll
+// readiness on the fd; this layer adds no read wrapper. settime/open are not
+// retried after EINTR (non-idempotent); gettime is an idempotent read and
+// retries EINTR. timerfd_gettime splits the private record into
+// remaining_ns/interval_ns and rejects nsec outside 0..999999999 and values
+// that cannot fit a Golda int (-EOVERFLOW).
+enum TimerClock { Monotonic, Realtime, Boottime }
+enum TimerWhen { Relative, Absolute }
+struct TimerValue { remaining_ns: int, interval_ns: int }
+struct TimerFd { value: int }
+fn __std_os_timerfd_open(clock: TimerClock) -> Result[TimerFd, int] {
+    __std_os_linux_file_guard()
+    let id = match clock {
+        TimerClock::Monotonic => 1,
+        TimerClock::Realtime => 0,
+        TimerClock::Boottime => 7,
+    }
+    let fd = linux_host_timerfd_create(id, 0)
+    if fd < 0 { return Err(fd) }
+    return Ok(new TimerFd {value:fd})
+}
+fn __std_os_timerfd_open_nonblocking(clock: TimerClock) -> Result[TimerFd, int] {
+    __std_os_linux_file_guard()
+    let id = match clock {
+        TimerClock::Monotonic => 1,
+        TimerClock::Realtime => 0,
+        TimerClock::Boottime => 7,
+    }
+    let fd = linux_host_timerfd_create(id, 1)
+    if fd < 0 { return Err(fd) }
+    return Ok(new TimerFd {value:fd})
+}
+fn __std_os_timerfd_settime(handle: TimerFd, when: TimerWhen, initial_ns: int, interval_ns: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if handle.value < 0 or handle.value > 2147483647 { return Err(-22) }
+    if initial_ns < 0 or interval_ns < 0 { return Err(-22) }
+    let flag = match when {
+        TimerWhen::Relative => 0,
+        TimerWhen::Absolute => 1,
+    }
+    let status = linux_host_timerfd_settime(handle.value, flag, initial_ns, interval_ns)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+fn __std_os_timerfd_word(bytes: &[u8], at: int) -> int {
+    let mut value = 0
+    for i in 0..8 { value = value | (i64(bytes[at + i]) << (i * 8)) }
+    return value
+}
+fn __std_os_timerfd_gettime(handle: TimerFd) -> Result[TimerValue, int] {
+    __std_os_linux_file_guard()
+    if handle.value < 0 or handle.value > 2147483647 { return Err(-22) }
+    let mut bytes: [u8; 32] = [u8(0); 32]
+    let used = linux_host_timerfd_gettime(handle.value, &mut bytes)
+    if used < 0 { return Err(used) }
+    if used != 32 { return Err(-5) }
+    // Linux/glibc struct itimerspec layout: it_interval first (0/8),
+    // it_value second (16/24).
+    let interval_seconds = __std_os_timerfd_word(&bytes, 0)
+    let interval_nanoseconds = __std_os_timerfd_word(&bytes, 8)
+    let value_seconds = __std_os_timerfd_word(&bytes, 16)
+    let value_nanoseconds = __std_os_timerfd_word(&bytes, 24)
+    if value_seconds < 0 or interval_seconds < 0 { return Err(-5) }
+    if value_nanoseconds < 0 or value_nanoseconds >= 1000000000 { return Err(-5) }
+    if interval_nanoseconds < 0 or interval_nanoseconds >= 1000000000 { return Err(-5) }
+    if value_seconds > 9223372035 or interval_seconds > 9223372035 { return Err(-75) }
+    let remaining = value_seconds * 1000000000 + value_nanoseconds
+    let interval = interval_seconds * 1000000000 + interval_nanoseconds
+    return Ok(new TimerValue {remaining_ns:remaining, interval_ns:interval})
+}
+fn __std_os_timerfd_close(handle: TimerFd) -> Result[int, int] {
+    return __std_os_close(handle.value)
 }
