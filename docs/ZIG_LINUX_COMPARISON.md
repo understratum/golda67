@@ -10,11 +10,11 @@
 | Zig | Статус | Аналог или ограничение | Код / основание |
 |---|---|---|---|
 | `CPU_COUNT` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
-| `accept` | частично | `socket_accept`; только IPv4/IPv6 stream, CLOEXEC, адрес peer не возвращается | [socket_accept](../runtime/std_os_linux.gld#L1240); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
-| `accept4` | частично | `socket_accept`; только IPv4/IPv6 stream, фиксированный CLOEXEC; flags не принимаются | [socket_accept](../runtime/std_os_linux.gld#L1240); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `accept` | частично | `socket_accept`; только IPv4/IPv6 stream, CLOEXEC, адрес peer не возвращается | [socket_accept](../runtime/std_os_linux.gld#L1312); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `accept4` | частично | `socket_accept`; только IPv4/IPv6 stream, фиксированный CLOEXEC; flags не принимаются | [socket_accept](../runtime/std_os_linux.gld#L1312); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `access` | нет | ACCESS: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `acct` | сознательно не предоставляется | ACCT: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `bind` | частично | `socket_bind_ipv4/socket_bind_ipv6`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_bind_ipv4](../runtime/std_os_linux.gld#L1175), [socket_bind_ipv6](../runtime/std_os_linux.gld#L1161); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `bind` | частично | `socket_bind_ipv4/socket_bind_ipv6`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_bind_ipv4](../runtime/std_os_linux.gld#L1247), [socket_bind_ipv6](../runtime/std_os_linux.gld#L1233); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `bpf` | сознательно не предоставляется | BPF: Нет общего API: verifier, privileges и typed memory policy; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `brk` | сознательно не предоставляется | BRK: Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `cachestat` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
@@ -25,28 +25,28 @@
 | `chown` | сознательно не предоставляется | CHOWN: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `chroot` | сознательно не предоставляется | CHROOT: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `clock_getres` | нет | CLOCK_GETRES: Нет clock_getres; clock_gettime поддерживает realtime/monotonic/boottime; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `clock_gettime` | частично | `clock_gettime`; только realtime/monotonic/boottime; Timespec Golda | [clock_gettime](../runtime/std_os_linux.gld#L864); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
-| `clock_nanosleep` | частично | `sleep_ms`; только относительный sleep_ms, без clockid/absolute/remain | [sleep_ms](../runtime/std_os_linux.gld#L935); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `clock_gettime` | частично | `clock_gettime`; только realtime/monotonic/boottime; Timespec Golda | [clock_gettime](../runtime/std_os_linux.gld#L936); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `clock_nanosleep` | частично | `sleep_ms`; только относительный sleep_ms, без clockid/absolute/remain | [sleep_ms](../runtime/std_os_linux.gld#L1007); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `clock_settime` | сознательно не предоставляется | CLOCK_SETTIME: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `clone` | сознательно не предоставляется | CLONE: Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `clone2` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
 | `clone5` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
-| `close` | частично | `std.os.close`; нужна отдельная проверка совпадения семантики | [close](../runtime/std_os_linux.gld#L811); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `close` | частично | `std.os.close`; нужна отдельная проверка совпадения семантики | [close](../runtime/std_os_linux.gld#L883); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `close_range` | только внутреннее использование | CLOSE_RANGE: process runner sets CLOEXEC; классификация инвентаря I, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `connect` | частично | `socket_connect_ipv4/socket_connect_ipv6`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_connect_ipv4](../runtime/std_os_linux.gld#L1168), [socket_connect_ipv6](../runtime/std_os_linux.gld#L1154); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `connect` | частично | `socket_connect_ipv4/socket_connect_ipv6`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_connect_ipv4](../runtime/std_os_linux.gld#L1240), [socket_connect_ipv6](../runtime/std_os_linux.gld#L1226); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `copy_file_range` | нет | COPY_FILE_RANGE: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `create` | частично | `create_new_bytes`; O_EXCL/O_NOFOLLOW, mode 0600; не общий creat | [create_new_bytes](../runtime/std_os_linux.gld#L736); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
-| `dup` | нет | DUP: FD lifecycle: dup/pipe with linear owners, CLOEXEC and rollback; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `dup` | частично | `dup_cloexec`; fcntl F_DUPFD_CLOEXEC, не raw dup; общая open-file description | [dup_cloexec](../runtime/std_os_linux.gld#L862); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `dup2` | только внутреннее использование | DUP2: process runner stdio setup; классификация инвентаря I, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `dup3` | нет | DUP3: FD lifecycle: dup/pipe with linear owners, CLOEXEC and rollback; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `dup3` | частично | `dup3_cloexec`; только O_CLOEXEC; успех заменяет destination и делает его старые копии недействительными | [dup3_cloexec](../runtime/std_os_linux.gld#L854); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `epoll_create` | сознательно не предоставляется | EPOLL_CREATE: Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement); No wrapper; prefer future CLOEXEC epoll_create1 design; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `epoll_create1` | нет | EPOLL_CREATE1: Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `epoll_ctl` | нет | EPOLL_CTL: Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `epoll_pwait` | нет | EPOLL_PWAIT: Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `epoll_wait` | нет | EPOLL_WAIT: Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `errno` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
-| `eventfd` | частично | `eventfd_open/eventfd_open_nonblocking`; закрытые режимы counter/semaphore; фиксированный CLOEXEC | [eventfd_open](../runtime/std_os_linux.gld#L2384), [eventfd_open_nonblocking](../runtime/std_os_linux.gld#L2392); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
-| `execve` | частично | `run`; синхронный run; нет произвольного envp | [run](../runtime/std_os_linux.gld#L2515); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `eventfd` | частично | `eventfd_open/eventfd_open_nonblocking`; закрытые режимы counter/semaphore; фиксированный CLOEXEC | [eventfd_open](../runtime/std_os_linux.gld#L2456), [eventfd_open_nonblocking](../runtime/std_os_linux.gld#L2464); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `execve` | частично | `run`; синхронный run; нет произвольного envp | [run](../runtime/std_os_linux.gld#L2587); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `execveat` | нет | EXECVEAT: Child lifecycle: owned child, exec failure, reap and cancellation contract; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `exit` | сознательно не предоставляется | EXIT: Thread exit or thread-directed legacy signal lacks a safe thread lifecycle contract; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `exit_group` | частично | `exit intrinsic`; встроенный exit; отдельный syscall wrapper не предоставляется | [исходник](../src/std_catalog.rs); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
@@ -61,20 +61,20 @@
 | `fchmodat2` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
 | `fchown` | нет | FCHOWN: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `fchownat` | нет | FCHOWNAT: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `fcntl` | частично | FCNTL: std.os.memfd_seals/memfd_add_seal; std.os.socket_nonblocking/eventfd_nonblocking; process runner validates/duplicates descriptors; классификация инвентаря W, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `fdatasync` | нет | FDATASYNC: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `fgetxattr` | частично | `xattr_get`; только имена user.* и буферы до 65536 байт | [xattr_get](../runtime/std_os_linux.gld#L2225); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
-| `flistxattr` | частично | `xattr_list`; буфер до 65536 байт; возвращает видимые namespaces | [xattr_list](../runtime/std_os_linux.gld#L2248); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `fcntl` | частично | FCNTL: std.os.dup_cloexec, memfd_seals/memfd_add_seal, socket_nonblocking/eventfd_nonblocking; process runner validates/duplicates descriptors; классификация инвентаря W, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `fdatasync` | частично | `fdatasync`; ошибки включая EINTR возвращаются без retry | [fdatasync](../runtime/std_os_linux.gld#L876); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `fgetxattr` | частично | `xattr_get`; только имена user.* и буферы до 65536 байт | [xattr_get](../runtime/std_os_linux.gld#L2297); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `flistxattr` | частично | `xattr_list`; буфер до 65536 байт; возвращает видимые namespaces | [xattr_list](../runtime/std_os_linux.gld#L2320); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `flock` | нет | FLOCK: FD notifications/locking: linear owner, event record parser and cleanup; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `fork` | частично | `run`; синхронный run; собственный код в дочернем процессе не возвращается | [run](../runtime/std_os_linux.gld#L2515); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
-| `fremovexattr` | частично | `xattr_remove`; только имена user.* | [xattr_remove](../runtime/std_os_linux.gld#L2242); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `fork` | частично | `run`; синхронный run; собственный код в дочернем процессе не возвращается | [run](../runtime/std_os_linux.gld#L2587); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `fremovexattr` | частично | `xattr_remove`; только имена user.* | [xattr_remove](../runtime/std_os_linux.gld#L2314); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `fsconfig` | сознательно не предоставляется | FSCONFIG: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `fsetxattr` | частично | `xattr_set`; только имена user.* и закрытый XattrSetMode | [xattr_set](../runtime/std_os_linux.gld#L2235); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `fsetxattr` | частично | `xattr_set`; только имена user.* и закрытый XattrSetMode | [xattr_set](../runtime/std_os_linux.gld#L2307); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `fsmount` | сознательно не предоставляется | FSMOUNT: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `fsopen` | сознательно не предоставляется | FSOPEN: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `fspick` | сознательно не предоставляется | FSPICK: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `fsync` | нет | FSYNC: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `ftruncate` | частично | `truncate`; проверяемый неотрицательный размер и FD | [truncate](../runtime/std_os_linux.gld#L830); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `fsync` | частично | `fsync`; ошибки включая EINTR возвращаются без retry | [fsync](../runtime/std_os_linux.gld#L869); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `ftruncate` | частично | `truncate`; проверяемый неотрицательный размер и FD | [truncate](../runtime/std_os_linux.gld#L902); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `futex` | нет | FUTEX: Memory/IPC: linear owner, layout, sharing and synchronization contract; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `futex2_requeue` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
 | `futex2_wait` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
@@ -85,16 +85,16 @@
 | `futimens` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
 | `getcpu` | нет | GETCPU: System information: bounded initialized output and typed records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `getcwd` | нет | GETCWD: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `getdents` | частично | `read_dir`; getdents64, сырые байты, не старый ABI getdents | [read_dir](../runtime/std_os_linux.gld#L846); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
-| `getdents64` | частично | `read_dir`; getdents64, сырые байты; разбор записей отдельно | [read_dir](../runtime/std_os_linux.gld#L846); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `getdents` | частично | `read_dir`; getdents64, сырые байты, не старый ABI getdents | [read_dir](../runtime/std_os_linux.gld#L918); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `getdents64` | частично | `read_dir`; getdents64, сырые байты; разбор записей отдельно | [read_dir](../runtime/std_os_linux.gld#L918); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `getegid` | нет | GETEGID: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `geteuid` | нет | GETEUID: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `getgid` | нет | GETGID: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `getgroups` | нет | GETGROUPS: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `getitimer` | сознательно не предоставляется | GETITIMER: Process-wide signal/clock state or callback ABI not safely modeled; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `getpeername` | частично | `socket_peer_ipv4/socket_peer_ipv6`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_peer_ipv4](../runtime/std_os_linux.gld#L1206), [socket_peer_ipv6](../runtime/std_os_linux.gld#L1224); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `getpeername` | частично | `socket_peer_ipv4/socket_peer_ipv6`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_peer_ipv4](../runtime/std_os_linux.gld#L1278), [socket_peer_ipv6](../runtime/std_os_linux.gld#L1296); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `getpgid` | нет | GETPGID: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `getpid` | частично | `current_pid`; номинальный ProcessId | [current_pid](../runtime/std_os_linux.gld#L2441); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `getpid` | частично | `current_pid`; номинальный ProcessId | [current_pid](../runtime/std_os_linux.gld#L2513); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `getppid` | нет | GETPPID: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `getrandom` | нет | GETRANDOM: System information: bounded initialized output and typed records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `getresgid` | нет | GETRESGID: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
@@ -102,34 +102,34 @@
 | `getrlimit` | нет | GETRLIMIT: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `getrusage` | нет | GETRUSAGE: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `getsid` | нет | GETSID: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `getsockname` | частично | `socket_local_ipv4/socket_local_ipv6`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_local_ipv4](../runtime/std_os_linux.gld#L1197), [socket_local_ipv6](../runtime/std_os_linux.gld#L1215); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
-| `getsockopt` | частично | `socket_error`; доступен только SO_ERROR, чтение сбрасывает ошибку | [socket_error](../runtime/std_os_linux.gld#L1419); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `getsockname` | частично | `socket_local_ipv4/socket_local_ipv6`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_local_ipv4](../runtime/std_os_linux.gld#L1269), [socket_local_ipv6](../runtime/std_os_linux.gld#L1287); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `getsockopt` | частично | `socket_error`; доступен только SO_ERROR, чтение сбрасывает ошибку | [socket_error](../runtime/std_os_linux.gld#L1491); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `gettid` | нет | GETTID: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `gettimeofday` | сознательно не предоставляется | GETTIMEOFDAY: Legacy time interface: prefer typed clock and wait operations; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `getuid` | нет | GETUID: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `getxattr` | нет | GETXATTR: Filesystem attributes: bounded byte buffers, capability and flags policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `inotify_add_watch` | частично | `inotify_add`; закрытый набор масок и байтовый путь | [inotify_add](../runtime/std_os_linux.gld#L2275); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
-| `inotify_init1` | частично | `inotify_open`; фиксированный CLOEXEC и NONBLOCK | [inotify_open](../runtime/std_os_linux.gld#L2269); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
-| `inotify_rm_watch` | частично | `inotify_remove`; проверка source FD; копии watch могут устареть | [inotify_remove](../runtime/std_os_linux.gld#L2293); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `inotify_add_watch` | частично | `inotify_add`; закрытый набор масок и байтовый путь | [inotify_add](../runtime/std_os_linux.gld#L2347); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `inotify_init1` | частично | `inotify_open`; фиксированный CLOEXEC и NONBLOCK | [inotify_open](../runtime/std_os_linux.gld#L2341); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `inotify_rm_watch` | частично | `inotify_remove`; проверка source FD; копии watch могут устареть | [inotify_remove](../runtime/std_os_linux.gld#L2365); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `io_uring_enter` | сознательно не предоставляется | IO_URING_ENTER: Нет общего API: shared rings и ownership; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `io_uring_register` | сознательно не предоставляется | IO_URING_REGISTER: Нет общего API: registered resources и ownership; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `io_uring_setup` | сознательно не предоставляется | IO_URING_SETUP: Нет общего API: shared rings и ownership; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `ioctl` | сознательно не предоставляется | IOCTL: Нет общего API: device-specific layout и request encoding; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `kill` | частично | `send_signal`; только положительный ProcessId и закрытый Signal | [send_signal](../runtime/std_os_linux.gld#L2467); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `kill` | частично | `send_signal`; только положительный ProcessId и закрытый Signal | [send_signal](../runtime/std_os_linux.gld#L2539); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `lchown` | нет | LCHOWN: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `lgetxattr` | нет | LGETXATTR: Filesystem attributes: bounded byte buffers, capability and flags policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `link` | нет | LINK: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `linkat` | нет | LINKAT: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `listen` | частично | `socket_listen`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_listen](../runtime/std_os_linux.gld#L1233); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `listen` | частично | `socket_listen`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_listen](../runtime/std_os_linux.gld#L1305); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `listxattr` | нет | LISTXATTR: Filesystem attributes: bounded byte buffers, capability and flags policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `llistxattr` | нет | LLISTXATTR: Filesystem attributes: bounded byte buffers, capability and flags policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `llseek` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
 | `lremovexattr` | нет | LREMOVEXATTR: Filesystem attributes: bounded byte buffers, capability and flags policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `lseek` | частично | `seek`; только три SeekOrigin и проверяемый FD | [seek](../runtime/std_os_linux.gld#L818); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `lseek` | частично | `seek`; только три SeekOrigin и проверяемый FD | [seek](../runtime/std_os_linux.gld#L890); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `lsetxattr` | нет | LSETXATTR: Filesystem attributes: bounded byte buffers, capability and flags policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `madvise` | частично | `std.mem.advise_pages`; только Normal/Random/Sequential и весь owner | [std.mem](../src/std_catalog.rs); [mapping](LINUX_PAGE_MAPPING_DESIGN.md) |
 | `map_shadow_stack` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
-| `memfd_create` | частично | `memfd_open`; фиксированные CLOEXEC и ALLOW_SEALING; имя ограничено | [memfd_open](../runtime/std_os_linux.gld#L2346); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `memfd_create` | частично | `memfd_open`; фиксированные CLOEXEC и ALLOW_SEALING; имя ограничено | [memfd_open](../runtime/std_os_linux.gld#L2418); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `mincore` | нет | MINCORE: Memory/IPC: linear owner, layout, sharing and synchronization contract; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `mkdir` | частично | `mkdir_bytes`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [mkdir_bytes](../runtime/std_os_linux.gld#L748); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `mkdirat` | нет | MKDIRAT: Paths and metadata: byte paths, dirfd ownership and typed flags/records; std.fs.mkdir exists for path/mode; no arbitrary dirfd; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
@@ -150,36 +150,36 @@
 | `munlockall` | сознательно не предоставляется | MUNLOCKALL: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `munmap` | частично | `std.mem.unmap_pages`; потребляет линейный owner; ошибка возвращает его обратно | [std.mem](../src/std_catalog.rs); [mapping](LINUX_PAGE_MAPPING_DESIGN.md) |
 | `name_to_handle_at` | сознательно не предоставляется | NAME_TO_HANDLE_AT: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `nanosleep` | частично | `sleep_ms`; только sleep_ms, без точности наносекунд и remain | [sleep_ms](../runtime/std_os_linux.gld#L935); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `nanosleep` | частично | `sleep_ms`; только sleep_ms, без точности наносекунд и remain | [sleep_ms](../runtime/std_os_linux.gld#L1007); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `open` | частично | `open_bytes`; только три OpenMode, байтовый путь до 4095 без NUL | [open_bytes](../runtime/std_os_linux.gld#L717); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `openat` | частично | `open_bytes`; только AT_FDCWD и закрытый набор OpenMode; нет произвольного dirfd | [open_bytes](../runtime/std_os_linux.gld#L717); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `pause` | сознательно не предоставляется | PAUSE: Process-wide signal/clock state or callback ABI not safely modeled; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `perf_event_open` | сознательно не предоставляется | PERF_EVENT_OPEN: Нет общего API: perf-specific ABI и permissions; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `pidfd_getfd` | нет | PIDFD_GETFD: Child lifecycle: owned child, exec failure, reap and cancellation contract; std.os.pidfd_open/send_signal exist; descriptor transfer needs ownership and permission design; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `pidfd_open` | частично | `pidfd_open`; flags фиксированы; явное закрытие | [pidfd_open](../runtime/std_os_linux.gld#L2473); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
-| `pidfd_send_signal` | частично | `pidfd_send_signal`; закрытый Signal; нет произвольного siginfo | [pidfd_send_signal](../runtime/std_os_linux.gld#L2481); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
-| `pipe` | нет | PIPE: FD lifecycle: dup/pipe with linear owners, CLOEXEC and rollback; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `pipe2` | только внутреннее использование | PIPE2: process runner exec-error pipe; классификация инвентаря I, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `pidfd_open` | частично | `pidfd_open`; flags фиксированы; явное закрытие | [pidfd_open](../runtime/std_os_linux.gld#L2545); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `pidfd_send_signal` | частично | `pidfd_send_signal`; закрытый Signal; нет произвольного siginfo | [pidfd_send_signal](../runtime/std_os_linux.gld#L2553); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `pipe` | частично | `pipe`; pipe2 с CLOEXEC; descriptor ends явно закрываются | [pipe](../runtime/std_os_linux.gld#L846); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `pipe2` | частично | `pipe`; pipe2 с CLOEXEC, только необязательный NONBLOCK | [pipe](../runtime/std_os_linux.gld#L846); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `pivot_root` | сознательно не предоставляется | PIVOT_ROOT: Нет общего API: privileges и process-wide state; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `poll` | частично | `poll_one/poll_many`; не более 64 FD, закрытые типы интересов | [poll_one](../runtime/std_os_linux.gld#L897), [poll_many](../runtime/std_os_linux.gld#L908); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
-| `ppoll` | частично | `poll_one/poll_many`; не более 64 FD, нет sigmask; timeout в миллисекундах | [poll_one](../runtime/std_os_linux.gld#L897), [poll_many](../runtime/std_os_linux.gld#L908); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `poll` | частично | `poll_one/poll_many`; не более 64 FD, закрытые типы интересов | [poll_one](../runtime/std_os_linux.gld#L969), [poll_many](../runtime/std_os_linux.gld#L980); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `ppoll` | частично | `poll_one/poll_many`; не более 64 FD, нет sigmask; timeout в миллисекундах | [poll_one](../runtime/std_os_linux.gld#L969), [poll_many](../runtime/std_os_linux.gld#L980); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `prctl` | сознательно не предоставляется | PRCTL: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `pread` | нет | PREAD64: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `pread` | частично | `pread`; один проверенный slice, file offset не изменяет позицию FD | [pread](../runtime/std_os_linux.gld#L826); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `preadv` | нет | PREADV: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `preadv2` | нет | PREADV2: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `prlimit` | нет | PRLIMIT64: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `process_vm_readv` | сознательно не предоставляется | PROCESS_VM_READV: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `process_vm_writev` | сознательно не предоставляется | PROCESS_VM_WRITEV: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `ptrace` | сознательно не предоставляется | PTRACE: Нет общего API: управление и память другого процесса; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `pwrite` | нет | PWRITE64: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `pwrite` | частично | `pwrite`; один проверенный slice; O_APPEND может игнорировать offset | [pwrite](../runtime/std_os_linux.gld#L835); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `pwritev` | нет | PWRITEV: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `pwritev2` | нет | PWRITEV2: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `read` | частично | `read_some`; короткое чтение возвращается вызывающему; slice/offset/count проверяются | [read_some](../runtime/std_os_linux.gld#L776); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `readlink` | нет | READLINK: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `readlinkat` | нет | READLINKAT: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `readv` | нет | READV: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `readv` | частично | `readv2`; только два checked slice, один readv syscall | [readv2](../runtime/std_os_linux.gld#L812); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `reboot` | сознательно не предоставляется | REBOOT: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `recvfrom` | частично | `socket_recv_from_ipv4/socket_recv_from_ipv6`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_recv_from_ipv4](../runtime/std_os_linux.gld#L1320), [socket_recv_from_ipv6](../runtime/std_os_linux.gld#L1331); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `recvfrom` | частично | `socket_recv_from_ipv4/socket_recv_from_ipv6`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_recv_from_ipv4](../runtime/std_os_linux.gld#L1392), [socket_recv_from_ipv6](../runtime/std_os_linux.gld#L1403); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `recvmmsg` | нет | RECVMMSG: Connected/addressed sockets: typed family/address, short I/O and close state; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `recvmsg` | нет | RECVMSG: Connected/addressed sockets: typed family/address, short I/O and close state; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `removexattr` | нет | REMOVEXATTR: Filesystem attributes: bounded byte buffers, capability and flags policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
@@ -203,7 +203,7 @@
 | `sendfile` | нет | SENDFILE: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `sendmmsg` | нет | SENDMMSG: Connected/addressed sockets: typed family/address, short I/O and close state; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `sendmsg` | нет | SENDMSG: Connected/addressed sockets: typed family/address, short I/O and close state; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `sendto` | частично | `socket_send_to_ipv4/socket_send_to_ipv6`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_send_to_ipv4](../runtime/std_os_linux.gld#L1288), [socket_send_to_ipv6](../runtime/std_os_linux.gld#L1303); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `sendto` | частично | `socket_send_to_ipv4/socket_send_to_ipv6`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_send_to_ipv4](../runtime/std_os_linux.gld#L1360), [socket_send_to_ipv6](../runtime/std_os_linux.gld#L1375); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `set_tid_address` | сознательно не предоставляется | SET_TID_ADDRESS: Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `setegid` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
 | `seteuid` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
@@ -218,11 +218,11 @@
 | `setreuid` | сознательно не предоставляется | SETREUID: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `setrlimit` | нет | SETRLIMIT: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `setsid` | нет | SETSID: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `setsockopt` | частично | `socket_option/socket_extra_option/socket_timeout`; только закрытые наборы опций и таймауты | [socket_option](../runtime/std_os_linux.gld#L1257), [socket_extra_option](../runtime/std_os_linux.gld#L1267), [socket_timeout](../runtime/std_os_linux.gld#L1427); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `setsockopt` | частично | `socket_option/socket_extra_option/socket_timeout`; только закрытые наборы опций и таймауты | [socket_option](../runtime/std_os_linux.gld#L1329), [socket_extra_option](../runtime/std_os_linux.gld#L1339), [socket_timeout](../runtime/std_os_linux.gld#L1499); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `settimeofday` | сознательно не предоставляется | SETTIMEOFDAY: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `setuid` | сознательно не предоставляется | SETUID: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `setxattr` | нет | SETXATTR: Filesystem attributes: bounded byte buffers, capability and flags policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `shutdown` | частично | `socket_shutdown`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_shutdown](../runtime/std_os_linux.gld#L1353); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `shutdown` | частично | `socket_shutdown`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_shutdown](../runtime/std_os_linux.gld#L1425); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `sigaction` | сознательно не предоставляется | RT_SIGACTION: Process-wide signal/clock state or callback ABI not safely modeled; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `sigaddset` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
 | `sigaltstack` | сознательно не предоставляется | SIGALTSTACK: Process-wide signal/clock state or callback ABI not safely modeled; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
@@ -234,8 +234,8 @@
 | `sigprocmask` | нет | RT_SIGPROCMASK: Signal operations: typed masks/process identity and async-signal safety; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `sigrtmax` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
 | `sigrtmin` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
-| `socket` | частично | `socket_open/socket_open_ipv6`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_open](../runtime/std_os_linux.gld#L1140), [socket_open_ipv6](../runtime/std_os_linux.gld#L1147); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
-| `socketpair` | частично | `socket_pair`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_pair](../runtime/std_os_linux.gld#L1247); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `socket` | частично | `socket_open/socket_open_ipv6`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_open](../runtime/std_os_linux.gld#L1212), [socket_open_ipv6](../runtime/std_os_linux.gld#L1219); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `socketpair` | частично | `socket_pair`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_pair](../runtime/std_os_linux.gld#L1319); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `statx` | нет | STATX: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `symlink` | нет | SYMLINK: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `symlinkat` | нет | SYMLINKAT: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
@@ -261,11 +261,11 @@
 | `unlinkat` | частично | UNLINKAT: std.os.unlink_bytes/remove_dir_bytes; std.fs.host_remove; классификация инвентаря W, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `unshare` | сознательно не предоставляется | UNSHARE: Нет общего API: namespaces и process-wide state; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `utimensat` | нет | UTIMENSAT: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `wait4` | частично | `run`; синхронный run ожидает только запущенного им ребёнка | [run](../runtime/std_os_linux.gld#L2515); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `wait4` | частично | `run`; синхронный run ожидает только запущенного им ребёнка | [run](../runtime/std_os_linux.gld#L2587); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `waitid` | нет | WAITID: Child lifecycle: owned child, exec failure, reap and cancellation contract; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `waitpid` | частично | `run`; синхронный run ожидает только запущенного им ребёнка | [run](../runtime/std_os_linux.gld#L2515); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `waitpid` | частично | `run`; синхронный run ожидает только запущенного им ребёнка | [run](../runtime/std_os_linux.gld#L2587); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `write` | частично | `write_some/write_all`; slice/offset/count проверяются; короткая запись допустима; возможен SIGPIPE | [write_some](../runtime/std_os_linux.gld#L785), [write_all](../runtime/std_os_linux.gld#L794); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
-| `writev` | нет | WRITEV: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `writev` | частично | `writev2`; только два checked slice, один writev syscall; SIGPIPE | [writev2](../runtime/std_os_linux.gld#L819); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 
 ## Типы
 | Zig | Статус | Аналог или ограничение | Код / основание |

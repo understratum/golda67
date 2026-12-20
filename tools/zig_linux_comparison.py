@@ -26,6 +26,7 @@ for line in (ROOT/'docs/LINUX_SYSCALL_INVENTORY.md').read_text().splitlines():
 
 # These are narrower, task-oriented facades, never ABI/signature-equivalence claims.
 ALIASES = {
+'dup':'dup_cloexec','dup3':'dup3_cloexec','pipe':'pipe','pipe2':'pipe','pread':'pread','pwrite':'pwrite','readv':'readv2','writev':'writev2','fsync':'fsync','fdatasync':'fdatasync',
 'accept':'socket_accept','accept4':'socket_accept','bind':'socket_bind_ipv4/socket_bind_ipv6','connect':'socket_connect_ipv4/socket_connect_ipv6','listen':'socket_listen','socket':'socket_open/socket_open_ipv6','socketpair':'socket_pair','getsockname':'socket_local_ipv4/socket_local_ipv6','getpeername':'socket_peer_ipv4/socket_peer_ipv6','setsockopt':'socket_option/socket_extra_option/socket_timeout','getsockopt':'socket_error','shutdown':'socket_shutdown','sendto':'socket_send_to_ipv4/socket_send_to_ipv6','recvfrom':'socket_recv_from_ipv4/socket_recv_from_ipv6',
 'open':'open_bytes','openat':'open_bytes','create':'create_new_bytes','read':'read_some','write':'write_some/write_all','lseek':'seek','ftruncate':'truncate','mkdir':'mkdir_bytes','unlink':'unlink_bytes','rmdir':'remove_dir_bytes','rename':'rename_new_bytes','renameat':'rename_new_bytes','renameat2':'rename_new_bytes','getdents':'read_dir','getdents64':'read_dir',
 'eventfd':'eventfd_open/eventfd_open_nonblocking','memfd_create':'memfd_open','inotify_init1':'inotify_open','inotify_add_watch':'inotify_add','inotify_rm_watch':'inotify_remove','fgetxattr':'xattr_get','fsetxattr':'xattr_set','flistxattr':'xattr_list','fremovexattr':'xattr_remove','kill':'send_signal','getpid':'current_pid','pidfd_open':'pidfd_open','pidfd_send_signal':'pidfd_send_signal','poll':'poll_one/poll_many','ppoll':'poll_one/poll_many','clock_gettime':'clock_gettime','nanosleep':'sleep_ms','clock_nanosleep':'sleep_ms',
@@ -44,6 +45,10 @@ LIMITS = {
 'rename':'только renameat2 RENAME_NOREPLACE, без перезаписи', 'renameat':'только renameat2 RENAME_NOREPLACE, без dirfd', 'renameat2':'только RENAME_NOREPLACE, без произвольных flags/dirfd',
 'fork':'синхронный run; собственный код в дочернем процессе не возвращается', 'execve':'синхронный run; нет произвольного envp', 'wait4':'синхронный run ожидает только запущенного им ребёнка', 'waitpid':'синхронный run ожидает только запущенного им ребёнка',
 'exit_group':'встроенный exit; отдельный syscall wrapper не предоставляется',
+'dup':'fcntl F_DUPFD_CLOEXEC, не raw dup; общая open-file description', 'dup3':'только O_CLOEXEC; успех заменяет destination и делает его старые копии недействительными',
+'pipe':'pipe2 с CLOEXEC; descriptor ends явно закрываются', 'pipe2':'pipe2 с CLOEXEC, только необязательный NONBLOCK',
+'pread':'один проверенный slice, file offset не изменяет позицию FD', 'pwrite':'один проверенный slice; O_APPEND может игнорировать offset', 'readv':'только два checked slice, один readv syscall', 'writev':'только два checked slice, один writev syscall; SIGPIPE',
+'fsync':'ошибки включая EINTR возвращаются без retry', 'fdatasync':'ошибки включая EINTR возвращаются без retry',
 'eventfd':'закрытые режимы counter/semaphore; фиксированный CLOEXEC', 'memfd_create':'фиксированные CLOEXEC и ALLOW_SEALING; имя ограничено',
 'inotify_init1':'фиксированный CLOEXEC и NONBLOCK', 'inotify_add_watch':'закрытый набор масок и байтовый путь', 'inotify_rm_watch':'проверка source FD; копии watch могут устареть',
 'fgetxattr':'только имена user.* и буферы до 65536 байт', 'fsetxattr':'только имена user.* и закрытый XattrSetMode', 'fremovexattr':'только имена user.*', 'flistxattr':'буфер до 65536 байт; возвращает видимые namespaces',

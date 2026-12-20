@@ -82,12 +82,12 @@ pub(crate) fn shared_address_slots(f:&SirFunc)->HashSet<usize> {
 }
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-enum Scalar { Sret, Ref,Int,Bool,Float,Str,Void,Array,Slice,Struct,Owned,Mapped,PageAccess,PageAdvice,Dma,Flight,Device,Irq,Vector,Fat }
+enum Scalar { Sret, Ref,Int,Bool,Float,Str,Void,Array,Slice,Struct,Owned,Mapped,ScopedFutex,ScopedParticipant,PageAccess,PageAdvice,Dma,Flight,Device,Irq,Vector,Fat }
 fn scalar_type(t:&Type)->Option<Scalar> {
     match t { Type::AbiWord {..}=>Some(Scalar::Int),Type::Sret(_)=>Some(Scalar::Sret),Type::Ref(_)=>Some(Scalar::Ref),Type::Int(_)|Type::BitInt { .. }=>Some(Scalar::Int),Type::Bool=>Some(Scalar::Bool),
         Type::Float(_)|Type::F32=>Some(Scalar::Float),Type::Str=>Some(Scalar::Str),Type::Void=>Some(Scalar::Void),
         Type::Array(..)=>Some(Scalar::Array),Type::Slice {..}=>Some(Scalar::Slice),Type::Struct(_)=>Some(Scalar::Struct),
-        Type::OwnedBuf=>Some(Scalar::Owned),Type::MappedPages=>Some(Scalar::Mapped),Type::Enum(name) if name=="PageAccess"=>Some(Scalar::PageAccess),Type::Enum(name) if name=="PageAdvice"=>Some(Scalar::PageAdvice),Type::DmaBuf=>Some(Scalar::Dma),Type::DmaInFlight=>Some(Scalar::Flight),
+        Type::OwnedBuf=>Some(Scalar::Owned),Type::MappedPages=>Some(Scalar::Mapped),Type::ScopedFutexWord=>Some(Scalar::ScopedFutex),Type::ScopedFutexParticipant=>Some(Scalar::ScopedParticipant),Type::Enum(name) if name=="PageAccess"=>Some(Scalar::PageAccess),Type::Enum(name) if name=="PageAdvice"=>Some(Scalar::PageAdvice),Type::DmaBuf=>Some(Scalar::Dma),Type::DmaInFlight=>Some(Scalar::Flight),
         Type::DeviceCap(_)=>Some(Scalar::Device),Type::IrqCap(_)=>Some(Scalar::Irq),Type::Future(..)=>Some(Scalar::Int),Type::Chan(..)=>Some(Scalar::Int),Type::Enum(_)=>Some(Scalar::Int),Type::I64x4|Type::F64x4=>Some(Scalar::Vector) }
 }
 fn compatible(a:Option<Scalar>,b:Option<Scalar>,f:&SirFunc)->Result<(),Diagnostic> {
@@ -288,6 +288,12 @@ pub fn verify_program_with_limits(p:&CompiledProgram,limits:VerificationLimits)-
                         }
                         SirExpr::StdCall { func,args }=> {
                             if !func.sir_arity().accepts(args.len()) { return Err(error(f,format!("{func:?}: invalid lowered intrinsic arity {}",args.len()))); }
+                            // Reserved internal word intrinsics are not a capability proof.
+                            // Reject them even without ScopedFutexWord metadata: a discarded
+                            // constructor can otherwise evade the type-layout preflight.
+                            if matches!(func,StdFn::ScopedExecute {..}|StdFn::ScopedRun {..}|StdFn::ScopedWordCreate|StdFn::ScopedWordDrop|StdFn::ScopedWordLoad|StdFn::ScopedWordStore|StdFn::ScopedWordCas|StdFn::ScopedWordWait|StdFn::ScopedWordWake) {
+                                return Err(error(f,"internal scoped futex operation is not implemented for verified SIR"));
+                            }
                             if matches!(func,StdFn::Print|StdFn::Println|StdFn::Eprintln) {
                                 for pair in args.chunks_exact(2) {
                                     if !matches!(pair[0],SirExpr::Int(0..=3)) { return Err(error(f,"invalid print type tag")); }
@@ -696,7 +702,7 @@ fn intrinsic_type(func:StdFn,args:&[SirExpr],actual:&[Option<Scalar>],f:&SirFunc
         let Some(actual)=actual else{return false;};
         match expected {
             A::Sret=>actual==S::Sret,A::Ref=>matches!(actual,S::Ref|S::Fat),A::Int=>actual==S::Int,A::Bool=>actual==S::Bool,A::Float=>actual==S::Float,A::Str=>matches!(actual,S::Str|S::Fat),
-            A::Array=>actual==S::Array,A::Owned=>actual==S::Owned,A::Mapped=>actual==S::Mapped,A::PageAccess=>actual==S::PageAccess,A::PageAdvice=>actual==S::PageAdvice,A::Slice|A::ByteSlice {..}=>matches!(actual,S::Slice|S::Fat),
+            A::Array=>actual==S::Array,A::Owned=>actual==S::Owned,A::Mapped=>actual==S::Mapped,A::ScopedWord=>actual==S::ScopedFutex,A::ScopedWordAccess=>matches!(actual,S::ScopedFutex|S::ScopedParticipant),A::PageAccess=>actual==S::PageAccess,A::PageAdvice=>actual==S::PageAdvice,A::Slice|A::ByteSlice {..}=>matches!(actual,S::Slice|S::Fat),
             A::Device=>actual==S::Device,A::Irq=>actual==S::Irq,A::Dma=>actual==S::Dma,A::Flight=>actual==S::Flight,A::Any=>true,
             A::ArrayOrSlice=>matches!(actual,S::Array|S::Slice|S::Fat),A::Word=>matches!(actual,S::Int|S::Bool|S::Float),
             A::FatPtr=>matches!(actual,S::Str|S::Slice|S::Ref|S::Fat),A::Hashable=>matches!(actual,S::Int|S::Str),
@@ -722,7 +728,7 @@ fn intrinsic_type(func:StdFn,args:&[SirExpr],actual:&[Option<Scalar>],f:&SirFunc
     if matches!(func,StdFn::AssertEq|StdFn::AssertNe){compatible(actual[0],actual[1],f)?;}
     Ok(match signature.result {
         R::Sret=>Some(S::Sret),R::Ref=>Some(S::Ref),R::Int=>Some(S::Int),R::Bool=>Some(S::Bool),R::Float=>Some(S::Float),R::Str=>Some(S::Str),R::Void=>Some(S::Void),
-        R::Owned=>Some(S::Owned),R::Mapped=>Some(S::Mapped),R::Slice=>Some(S::Slice),R::Device=>Some(S::Device),R::Irq=>Some(S::Irq),R::Dma=>Some(S::Dma),R::Flight=>Some(S::Flight),R::Fat=>Some(S::Fat),
+        R::Owned=>Some(S::Owned),R::Mapped=>Some(S::Mapped),R::ScopedWord=>Some(S::ScopedFutex),R::Slice=>Some(S::Slice),R::Device=>Some(S::Device),R::Irq=>Some(S::Irq),R::Dma=>Some(S::Dma),R::Flight=>Some(S::Flight),R::Fat=>Some(S::Fat),
         R::Argument(i)=>actual.get(i).copied().ok_or_else(||error(f,"intrinsic dependent result argument missing"))?,
         R::Future=>Some(S::Int),
         R::Chan=>Some(S::Int),
