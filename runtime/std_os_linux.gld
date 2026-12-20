@@ -816,6 +816,78 @@ fn __std_os_write_all(fd: int, data: &[u8], offset: int, count: int) -> WriteAll
     }
     return WriteAllResult::Complete(done)
 }
+// Exactly two slices per call. Each result is one Linux readv/writev operation.
+fn __std_os_readv2(fd: int, first: &mut [u8], second: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    let n = linux_host_readv2(fd, first, second)
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+fn __std_os_writev2(fd: int, first: &[u8], second: &[u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    let n = linux_host_writev2(fd, first, second)
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+fn __std_os_pread(fd: int, out: &mut [u8], offset: int, count: int, file_offset: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    if offset < 0 or count < 0 or offset > len(out) or file_offset < 0 { return Err(-22) }
+    if count > len(out) - offset { return Err(-22) }
+    let n = linux_host_pread(fd, out, offset, count, file_offset)
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+fn __std_os_pwrite(fd: int, data: &[u8], offset: int, count: int, file_offset: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    if offset < 0 or count < 0 or offset > len(data) or file_offset < 0 { return Err(-22) }
+    if count > len(data) - offset { return Err(-22) }
+    let n = linux_host_pwrite(fd, data, offset, count, file_offset)
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+// Copyable descriptors: each end must be closed once by the caller.
+struct PipeEnds { read_end: int, write_end: int }
+fn __std_os_pipe(nonblocking: bool) -> Result[PipeEnds, int] {
+    __std_os_linux_file_guard()
+    let packed = linux_host_fd_pipe(if nonblocking { 1 } else { 0 })
+    if packed < 0 { return Err(packed) }
+    return Ok(new PipeEnds { read_end: packed & 4294967295, write_end: (packed >> 32) & 2147483647 })
+}
+// Borrowed FD in; returned duplicate must be closed once by the caller.
+// Atomically replaces destination on success. Existing destination aliases become stale.
+fn __std_os_dup3_cloexec(source: int, destination: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if source < 0 or source > 2147483647 or destination < 0 or destination > 2147483647 { return Err(-9) }
+    if source == destination { return Err(-22) }
+    let result = linux_host_fd_dup3(source, destination)
+    if result < 0 { return Err(result) }
+    return Ok(result)
+}
+fn __std_os_dup_cloexec(fd: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    let result = linux_host_fd_dup(fd)
+    if result < 0 { return Err(result) }
+    return Ok(result)
+}
+fn __std_os_fsync(fd: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    let result = linux_host_fd_sync(fd)
+    if result < 0 { return Err(result) }
+    return Ok(result)
+}
+fn __std_os_fdatasync(fd: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    let result = linux_host_fd_data_sync(fd)
+    if result < 0 { return Err(result) }
+    return Ok(result)
+}
 fn __std_os_close(fd: int) -> Result[int, int] {
     __std_os_linux_file_guard()
     if fd < 0 or fd > 2147483647 { return Err(-9) }

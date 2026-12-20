@@ -110,6 +110,21 @@ Source of truth: `runtime/std_os_linux.gld`, `src/std_catalog.rs`,
 | `argv_append` | Builds bounded NUL-separated argv in initialized writable bytes, validates used, the final prefix terminator, capacity, entry/byte limits and argument NUL before mutation. Supports overlapping slices by snapshotting the argument in a bounded 65536-byte stack buffer. Empty/non-UTF-8 arguments are allowed. Does not launch or validate an executable. Errors leave output unchanged. | `tests/linux_process_stage5_tests.rs` |
 | `run` | Синхронный validated byte path и NUL-separated argv, три borrowed stdio FD; fork/execve с **пустым env**, exact-PID wait with EINTR retry; successful wait reaps, a non-EINTR wait failure does not guarantee reaping; prior error-pipe failure has precedence; `Err(-errno)` отделён от `Exited`/`Signaled`. Internal duplicated FDs и pipe скрыты; cleanup contract и приоритет ошибок см. `docs/GOLDA_R1_PROCESS.md`, нельзя обобщать до гарантии сообщения всех ошибок cleanup. | `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs` |
 
+## Descriptor duplication, pipes and bounded file I/O
+
+All below are Linux x86-64 only; the borrowed FD domain is `0..=INT_MAX`, invalid local FDs yield `-EBADF`. New descriptors are copyable integers, **not** linear owners: close each exactly once and never use stale copies. Blocking and partial transfers depend on the underlying descriptor; pipes may raise SIGPIPE on write.
+
+| API | Contract | Evidence |
+|---|---|---|
+| `dup_cloexec` | `fcntl(F_DUPFD_CLOEXEC, 0)` returns a new explicitly closed FD sharing the open-file description, including file offset and file status flags. Atomic CLOEXEC. EINTR returned, no retry. | `tests/linux_fd_io_tests.rs` |
+| `dup3_cloexec` | `dup3(source,destination,O_CLOEXEC)`, distinct validated descriptors required; success atomically closes/replaces destination. Caller must not use stale destination aliases, and must coordinate all users; no linear lifecycle guarantee. EINTR returned without retry. | `tests/linux_fd_io_tests.rs` |
+| `pipe` | `pipe2(O_CLOEXEC` plus `O_NONBLOCK` if requested`)`; both returned `PipeEnds` descriptors must be closed independently. On kernel failure no result descriptor is published. EINTR returned without retry. EOF after all writers close; `EAGAIN` on empty nonblocking pipe; possible SIGPIPE. | `tests/linux_fd_io_tests.rs` |
+| `pread`, `pwrite` | One checked slice, offset/count within slice, and nonnegative signed 64-bit file offset. Retry EINTR; short I/O is successful and return count. File position is not changed. Linux `pwrite` on `O_APPEND` descriptors may append regardless of offset. On error do not assume output unchanged; zero count still reaches kernel. | `tests/linux_fd_io_tests.rs` |
+| `readv2`, `writev2` | Exactly two initialized checked byte slices, kernel-private iovec[2], one syscall (except retry after EINTR). Return total byte count, including partial progress spanning views; read does not initialize untouched tail, and output on error is not promised unchanged. Buffers must remain live, writable for read, and obey borrow rules. `writev2` can raise SIGPIPE. | `tests/linux_fd_io_tests.rs` |
+| `fsync`, `fdatasync` | Borrowed validated FD, returns kernel result or negative errno; EINTR is propagated without automatic retry. Success reflects filesystem/kernel semantics, not a universal crash-durability guarantee. | `tests/linux_fd_io_tests.rs` |
+
+The O0–O3 tests exercise roundtrip, O_NONBLOCK, shared offset, bounds, target restrictions, stale views, forged SIR, injected EINTR and traced syscall flags. Ptrace injection skips the kernel call and is not real-signal delivery; filesystem and kernel conditions can affect actual semantics.
+
 ## `std.mem` page mapping
 
 `map_pages` создаёт anonymous private mapping с opaque линейным `MappedPages`;
