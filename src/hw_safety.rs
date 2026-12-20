@@ -1094,6 +1094,8 @@ pub fn std_fn_irq_violation(sfn: StdFn) -> Option<&'static str> {
         StdFn::HostPollOne | StdFn::HostPollMany => Some("blocking Linux readiness syscall (`ppoll`)"),
         StdFn::HostXattrGet | StdFn::HostXattrSet | StdFn::HostXattrList | StdFn::HostXattrRemove => Some("Linux descriptor xattr syscall"),
         StdFn::HostInotifyOpen | StdFn::HostInotifyAdd | StdFn::HostInotifyRemove => Some("Linux inotify syscall"),
+        StdFn::HostTimerfdCreate | StdFn::HostTimerfdSettime | StdFn::HostTimerfdGettime => Some("Linux timerfd descriptor and timer state syscall"),
+        StdFn::HostEpollOpen | StdFn::HostEpollCtl | StdFn::HostEpollWait | StdFn::HostEpollPwait => Some("Linux epoll readiness descriptor and blocking readiness wait"),
         StdFn::HostMemfdCreate | StdFn::HostMemfdGetSeals | StdFn::HostMemfdAddSeal => Some("Linux memfd IPC syscall"),
         StdFn::HostEventfdOpen => Some("Linux eventfd IPC syscall"),
         StdFn::HostPidfdOpen | StdFn::HostPidfdSendSignal => Some("Linux pidfd process syscall"),

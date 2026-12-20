@@ -171,6 +171,13 @@ pub enum StdFn {
     HostInotifyOpen, // nonblocking CLOEXEC notification descriptor
     HostInotifyAdd, // bounded path and restricted event mask
     HostInotifyRemove, // validated watch descriptor
+    HostTimerfdCreate, // timerfd_create with fixed CLOEXEC and closed clock
+    HostTimerfdSettime, // checked relative/absolute nanosecond itimerspec
+    HostTimerfdGettime, // split itimerspec into typed nanosecond fields
+    HostEpollOpen, // epoll_create1 with fixed CLOEXEC
+    HostEpollCtl, // typed ADD/DEL/MOD with private epoll_event record
+    HostEpollWait, // bounded epoll_wait into a checked byte slice
+    HostEpollPwait, // epoll_pwait with a private signal-set copy
     HostMemfdCreate, // bounded name, fixed CLOEXEC and ALLOW_SEALING
     HostMemfdGetSeals, // validated FD, fixed F_GET_SEALS
     HostMemfdAddSeal, // validated FD and one closed seal bit
@@ -337,7 +344,7 @@ pub enum StdFn {
 
 impl StdFn {
     pub fn requires_linux_host(self)->bool {
-        matches!(self,Self::MapPages|Self::ProtectPages|Self::UnmapPages|Self::DropEmptyMappedPages|Self::MappedLen|Self::MappedRead|Self::MappedWrite|Self::AdvisePages|Self::LinuxOsFileGuard|Self::HostSignal|Self::HostPollOne|Self::HostPollMany|Self::HostSocketOpen|Self::HostSocketOpen6|Self::HostSocketError|Self::HostSocketDisconnect|Self::HostSocketConnect|Self::HostSocketBind|Self::HostSocketConnect6|Self::HostSocketMulticast|Self::HostSocketBind6|Self::HostSocketListen|Self::HostSocketShutdown|Self::HostSocketNonblocking|Self::HostSocketLocal|Self::HostSocketPeer|Self::HostSocketAccept|Self::HostSocketPair|Self::HostSocketOption|Self::HostSocketTimeout|Self::HostSocketMulticastInterface|Self::HostSocketIpOption|Self::HostSocketSend|Self::HostSocketSendTo|Self::HostSocketRecvFrom|Self::HostSocketRecv|Self::HostXattrGet|Self::HostXattrSet|Self::HostXattrList|Self::HostXattrRemove|Self::HostInotifyOpen|Self::HostInotifyAdd|Self::HostInotifyRemove|Self::HostMemfdCreate|Self::HostMemfdGetSeals|Self::HostMemfdAddSeal|Self::HostEventfdOpen|Self::HostPidfdOpen|Self::HostPidfdSendSignal|Self::HostClockRead|Self::HostReadByte|Self::HostWriteByte|Self::HostRun|Self::HostChmod|Self::HostRename)
+        matches!(self,Self::MapPages|Self::ProtectPages|Self::UnmapPages|Self::DropEmptyMappedPages|Self::MappedLen|Self::MappedRead|Self::MappedWrite|Self::AdvisePages|Self::LinuxOsFileGuard|Self::HostSignal|Self::HostPollOne|Self::HostPollMany|Self::HostSocketOpen|Self::HostSocketOpen6|Self::HostSocketError|Self::HostSocketDisconnect|Self::HostSocketConnect|Self::HostSocketBind|Self::HostSocketConnect6|Self::HostSocketMulticast|Self::HostSocketBind6|Self::HostSocketListen|Self::HostSocketShutdown|Self::HostSocketNonblocking|Self::HostSocketLocal|Self::HostSocketPeer|Self::HostSocketAccept|Self::HostSocketPair|Self::HostSocketOption|Self::HostSocketTimeout|Self::HostSocketMulticastInterface|Self::HostSocketIpOption|Self::HostSocketSend|Self::HostSocketSendTo|Self::HostSocketRecvFrom|Self::HostSocketRecv|Self::HostXattrGet|Self::HostXattrSet|Self::HostXattrList|Self::HostXattrRemove|Self::HostInotifyOpen|Self::HostInotifyAdd|Self::HostInotifyRemove|Self::HostTimerfdCreate|Self::HostTimerfdSettime|Self::HostTimerfdGettime|Self::HostEpollOpen|Self::HostEpollCtl|Self::HostEpollWait|Self::HostEpollPwait|Self::HostMemfdCreate|Self::HostMemfdGetSeals|Self::HostMemfdAddSeal|Self::HostEventfdOpen|Self::HostPidfdOpen|Self::HostPidfdSendSignal|Self::HostClockRead|Self::HostReadByte|Self::HostWriteByte|Self::HostRun|Self::HostChmod|Self::HostRename)
     }
 
     /// Intrinsics whose only implemented host encoding is Linux. `HostRun` has a
@@ -535,6 +542,13 @@ impl StdFn {
             (None, "linux_host_inotify_open") => Some(StdFn::HostInotifyOpen),
             (None, "linux_host_inotify_add") => Some(StdFn::HostInotifyAdd),
             (None, "linux_host_inotify_remove") => Some(StdFn::HostInotifyRemove),
+            (None, "linux_host_timerfd_create") => Some(StdFn::HostTimerfdCreate),
+            (None, "linux_host_timerfd_settime") => Some(StdFn::HostTimerfdSettime),
+            (None, "linux_host_timerfd_gettime") => Some(StdFn::HostTimerfdGettime),
+            (None, "linux_host_epoll_open") => Some(StdFn::HostEpollOpen),
+            (None, "linux_host_epoll_ctl") => Some(StdFn::HostEpollCtl),
+            (None, "linux_host_epoll_wait") => Some(StdFn::HostEpollWait),
+            (None, "linux_host_epoll_pwait") => Some(StdFn::HostEpollPwait),
             (None, "linux_host_memfd_create") => Some(StdFn::HostMemfdCreate),
             (None, "linux_host_memfd_get_seals") => Some(StdFn::HostMemfdGetSeals),
             (None, "linux_host_memfd_add_seal") => Some(StdFn::HostMemfdAddSeal),
@@ -694,7 +708,7 @@ impl StdFn {
     pub fn is_pure(&self) -> bool {
         !matches!(
             self,
-            StdFn::LinuxOsFileGuard | StdFn::HostCreateNew | StdFn::HostRenameNew | StdFn::HostClockRead | StdFn::HostEnvCount | StdFn::HostEnvAt | StdFn::HostArgCount | StdFn::HostArgAt | StdFn::HostOpen | StdFn::HostReadByte | StdFn::HostWriteByte | StdFn::HostClose | StdFn::HostRead | StdFn::HostWrite | StdFn::HostRun | StdFn::HostSignal | StdFn::HostPollOne | StdFn::HostPollMany | StdFn::HostSocketOpen | StdFn::HostSocketOpen6 | StdFn::HostSocketError | StdFn::HostSocketDisconnect | StdFn::HostSocketConnect | StdFn::HostSocketBind | StdFn::HostSocketConnect6 | StdFn::HostSocketMulticast | StdFn::HostSocketBind6 | StdFn::HostSocketListen | StdFn::HostSocketShutdown | StdFn::HostSocketNonblocking | StdFn::HostSocketAccept | StdFn::HostSocketPair | StdFn::HostSocketOption | StdFn::HostSocketTimeout | StdFn::HostSocketMulticastInterface | StdFn::HostSocketIpOption | StdFn::HostSocketSend | StdFn::HostSocketSendTo | StdFn::HostSocketRecvFrom | StdFn::HostSocketRecv | StdFn::HostXattrGet | StdFn::HostXattrSet | StdFn::HostXattrList | StdFn::HostXattrRemove | StdFn::HostInotifyOpen | StdFn::HostInotifyAdd | StdFn::HostInotifyRemove | StdFn::HostMemfdCreate | StdFn::HostMemfdGetSeals | StdFn::HostMemfdAddSeal | StdFn::HostEventfdOpen | StdFn::HostPidfdOpen | StdFn::HostPidfdSendSignal | StdFn::HostChmod | StdFn::HostMkdir | StdFn::HostRemove | StdFn::HostRename | StdFn::HostOpenDir | StdFn::HostReadDir | StdFn::HostLstat | StdFn::HostSeek | StdFn::HostTruncate | StdFn::HostFstat
+            StdFn::LinuxOsFileGuard | StdFn::HostCreateNew | StdFn::HostRenameNew | StdFn::HostClockRead | StdFn::HostEnvCount | StdFn::HostEnvAt | StdFn::HostArgCount | StdFn::HostArgAt | StdFn::HostOpen | StdFn::HostReadByte | StdFn::HostWriteByte | StdFn::HostClose | StdFn::HostRead | StdFn::HostWrite | StdFn::HostRun | StdFn::HostSignal | StdFn::HostPollOne | StdFn::HostPollMany | StdFn::HostSocketOpen | StdFn::HostSocketOpen6 | StdFn::HostSocketError | StdFn::HostSocketDisconnect | StdFn::HostSocketConnect | StdFn::HostSocketBind | StdFn::HostSocketConnect6 | StdFn::HostSocketMulticast | StdFn::HostSocketBind6 | StdFn::HostSocketListen | StdFn::HostSocketShutdown | StdFn::HostSocketNonblocking | StdFn::HostSocketAccept | StdFn::HostSocketPair | StdFn::HostSocketOption | StdFn::HostSocketTimeout | StdFn::HostSocketMulticastInterface | StdFn::HostSocketIpOption | StdFn::HostSocketSend | StdFn::HostSocketSendTo | StdFn::HostSocketRecvFrom | StdFn::HostSocketRecv | StdFn::HostXattrGet | StdFn::HostXattrSet | StdFn::HostXattrList | StdFn::HostXattrRemove | StdFn::HostInotifyOpen | StdFn::HostInotifyAdd | StdFn::HostInotifyRemove | StdFn::HostTimerfdCreate | StdFn::HostTimerfdSettime | StdFn::HostTimerfdGettime | StdFn::HostEpollOpen | StdFn::HostEpollCtl | StdFn::HostEpollWait | StdFn::HostEpollPwait | StdFn::HostMemfdCreate | StdFn::HostMemfdGetSeals | StdFn::HostMemfdAddSeal | StdFn::HostEventfdOpen | StdFn::HostPidfdOpen | StdFn::HostPidfdSendSignal | StdFn::HostChmod | StdFn::HostMkdir | StdFn::HostRemove | StdFn::HostRename | StdFn::HostOpenDir | StdFn::HostReadDir | StdFn::HostLstat | StdFn::HostSeek | StdFn::HostTruncate | StdFn::HostFstat
                 | StdFn::SretStore {..}
                 | StdFn::Print
                 | StdFn::Println

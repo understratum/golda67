@@ -952,7 +952,7 @@ impl Model<'_,'_> {
                         // pointer escape survives the synchronous exec/wait boundary.
                         value=Value {reads:trace.0,moves:trace.1,..Value::default()};
                     }
-                    SirExpr::StdCall {func:func @ (StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv),args}=>{
+                    SirExpr::StdCall {func:func @ (StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostTimerfdGettime),args}=>{
                         if matches!(func,StdFn::HostXattrGet|StdFn::HostXattrSet) && check {
                             let input=state.values[self.id(&args[0])];
                             let d=input.descriptor.ok_or_else(||error(self.f,"xattr name lacks descriptor"))?;
@@ -964,9 +964,9 @@ impl Model<'_,'_> {
                         if check {
                             if target.invalid||target.unproved_address{return Err(error(self.f,"host bulk I/O lacks a live checked byte descriptor"));}
                             let d=target.descriptor.ok_or_else(||error(self.f,"host bulk I/O lacks a byte descriptor"))?;
-                            d.access(1,matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv)).map_err(|m|error(self.f,m))?;
+                            d.access(1,matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostTimerfdGettime)).map_err(|m|error(self.f,m))?;
                             if d.encoding!=Encoding::Integer(false,8){return Err(error(self.f,"host bulk I/O cannot reinterpret non-u8 storage"));}
-                            if matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv)&&d.object&frozen!=0{return Err(error(self.f,"host read targets a frozen shared object"));}
+                            if matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostTimerfdGettime)&&d.object&frozen!=0{return Err(error(self.f,"host read targets a frozen shared object"));}
                         }
                         if matches!(func,StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom) && check {
                             let address=state.values[self.id(&args[4])];
@@ -976,10 +976,17 @@ impl Model<'_,'_> {
                             if *func==StdFn::HostSocketRecvFrom && d.object&frozen!=0{return Err(error(self.f,"socket address targets a frozen shared object"));}
                             if d.encoding!=Encoding::Integer(false,8){return Err(error(self.f,"socket address requires u8 encoding"));}
                         }
+                        if matches!(func,StdFn::HostEpollPwait) && check {
+                            let sigset=state.values[self.id(&args[3])];
+                            if sigset.invalid||sigset.unproved_address{return Err(error(self.f,"epoll signal set lacks live checked bytes"));}
+                            let d=sigset.descriptor.ok_or_else(||error(self.f,"epoll signal set lacks a byte descriptor"))?;
+                            d.access(1,false).map_err(|m|error(self.f,m))?;
+                            if d.encoding!=Encoding::Integer(false,8){return Err(error(self.f,"epoll signal set requires u8 encoding"));}
+                        }
                         if *func==StdFn::HostSocketRecvFrom {let address=state.values[self.id(&args[4])];self.write(state,Self::memory_places(address),Value::default(),check)?;}
                         // Partial external writes kill numeric/payload precision,
                         // not initialization facts or the original allocation.
-                        if matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv){self.write(state,Self::memory_places(target),Value::default(),check)?;}
+                        if matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostTimerfdGettime){self.write(state,Self::memory_places(target),Value::default(),check)?;}
                         value=Value {reads:trace.0,moves:trace.1,..Value::default()};
                     }
                     SirExpr::StdCall {func:func @ (StdFn::SliceSet {..}|StdFn::BufWrite|StdFn::DmaWrite|StdFn::AtomicStore|StdFn::AtomicFetchAdd|StdFn::AtomicCas|StdFn::BufCopy|StdFn::BufFill),args}=>{

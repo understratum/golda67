@@ -700,10 +700,10 @@ impl Run<'_,'_,'_>{
                     self.read(g.f,state,input,None,None,check)?;
                     Argument::default()
                 },
-                StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv=>{
+                StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostTimerfdGettime=>{
                     let target=args[1];let Some(d)=target.descriptor else{return Ok(None);};
                     if check {
-                        d.access(1,matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv)).map_err(|m|err(g.f,m))?;
+                        d.access(1,matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostTimerfdGettime)).map_err(|m|err(g.f,m))?;
                         if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"host bulk I/O requires u8 encoding"));}
                     }
                     if matches!(func,StdFn::HostLstat|StdFn::HostXattrGet|StdFn::HostXattrSet) {self.read(g.f,state,a,None,None,check)?;}
@@ -713,8 +713,13 @@ impl Run<'_,'_,'_>{
                         self.read(g.f,state,addr,None,None,check)?;
                         if *func==StdFn::HostSocketRecvFrom {self.store_payload(state,addr,None,None,Argument::default(),false);}
                     }
+                    if matches!(func,StdFn::HostEpollPwait) {
+                        let sigset=args[3];let Some(d)=sigset.descriptor else{return Ok(None);};
+                        if check {d.access(1,false).map_err(|m|err(g.f,m))?;if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"epoll signal set requires u8 encoding"));}}
+                        self.read(g.f,state,sigset,None,None,check)?;
+                    }
                     self.read(g.f,state,target,None,None,check)?;
-                    if matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv) {self.store_payload(state,target,None,None,Argument::default(),false);}
+                    if matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostTimerfdGettime) {self.store_payload(state,target,None,None,Argument::default(),false);}
                     Argument::default()
                 },
                 StdFn::SharedRead {..}=>{self.read(g.f,state,a,Some(0),Some(8),check)?;self.payload(g.f,state,a,Some(0),Some(8),check)?},
