@@ -76,8 +76,7 @@ runtime-тестов до реализации; их contracts и evidence пр�
 `tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
 `tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;
 **P** `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs`;
-**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`; **T** `tests/clock_runtime_tests.rs`,
-`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
+**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
 **A** `tests/allocator_runtime_tests.rs`; **S** `src/par_threads_x86.rs`,
 `src/async_scheduler_x86.rs`, `tests/scheduler_runtime_regression_tests.rs`;
 **X** `src/codegen_x86_64.rs`, `tests/host_runtime_tests.rs`; **B**
@@ -171,13 +170,13 @@ ABI или ветка была протестирована. Детальные 
 | `DUP` | 32 | 23 | 23 | H | std.os.dup_cloexec uses fcntl F_DUPFD_CLOEXEC, not dup | x86 | FD |
 | `DUP2` | 33 | — | — | I | process runner stdio setup | x86 | P |
 | `DUP3` | 292 | 24 | 24 | W | std.os.dup3_cloexec (fixed O_CLOEXEC) | x86 | FD |
-| `EPOLL_CREATE` | 213 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement); No wrapper; prefer future CLOEXEC epoll_create1 design | — | design |
-| `EPOLL_CREATE1` | 291 | 20 | 20 | P | Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR | — | design |
-| `EPOLL_CTL` | 233 | 21 | 21 | P | Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR | — | design |
+| `EPOLL_CREATE` | 213 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement); Legacy epoll_create(2); std.os.epoll_open uses epoll_create1 with CLOEXEC instead | — | design |
+| `EPOLL_CREATE1` | 291 | 20 | 20 | W | std.os.epoll_open (epoll handle, CLOEXEC) | x86 | I8 |
+| `EPOLL_CTL` | 233 | 21 | 21 | W | std.os.epoll_add/epoll_modify/epoll_remove (typed interest) | x86 | I8 |
 | `EPOLL_CTL_OLD` | 214 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
-| `EPOLL_PWAIT` | 281 | 22 | 22 | P | Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR | — | design |
+| `EPOLL_PWAIT` | 281 | 22 | 22 | W | std.os.epoll_pwait (typed signal mask) | x86 | I8 |
 | `EPOLL_PWAIT2` | 441 | 441 | 441 | P | Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR | — | design |
-| `EPOLL_WAIT` | 232 | — | — | P | Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR | — | design |
+| `EPOLL_WAIT` | 232 | — | — | W | std.os.epoll_wait (private packed event buffer) | x86 | I8 |
 | `EPOLL_WAIT_OLD` | 215 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `EVENTFD` | 284 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.eventfd_open uses eventfd2 with CLOEXEC; blocking and nonblocking modes | — | design |
 | `EVENTFD2` | 290 | 19 | 19 | W | std.os.eventfd_open/open_nonblocking (counter/semaphore) | x86 | N |
@@ -466,9 +465,9 @@ ABI или ветка была протестирована. Детальные 
 | `TEE` | 276 | 77 | 77 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
 | `TGKILL` | 234 | 131 | 131 | P | Signal operations: typed masks/process identity and async-signal safety | — | design |
 | `TIME` | 201 | — | — | D | Legacy time interface: prefer typed clock and wait operations | — | design |
-| `TIMERFD_CREATE` | 283 | 85 | 85 | P | Clocks and waiting: typed clock/time range and interruption semantics | — | design |
-| `TIMERFD_GETTIME` | 287 | 87 | 87 | P | Clocks and waiting: typed clock/time range and interruption semantics | — | design |
-| `TIMERFD_SETTIME` | 286 | 86 | 86 | P | Clocks and waiting: typed clock/time range and interruption semantics | — | design |
+| `TIMERFD_CREATE` | 283 | 85 | 85 | W | std.os.timerfd_open/timerfd_open_nonblocking (closed clock set) | x86 | I8 |
+| `TIMERFD_GETTIME` | 287 | 87 | 87 | W | std.os.timerfd_gettime (checked TimerValue) | x86 | I8 |
+| `TIMERFD_SETTIME` | 286 | 86 | 86 | W | std.os.timerfd_settime (relative/absolute, non-negative ns) | x86 | I8 |
 | `TIMER_CREATE` | 222 | 107 | 107 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
 | `TIMER_DELETE` | 226 | 111 | 111 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
 | `TIMER_GETOVERRUN` | 225 | 109 | 109 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |

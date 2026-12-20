@@ -21,13 +21,13 @@ GETXATTR LGETXATTR LISTXATTR LLISTXATTR LREMOVEXATTR LSETXATTR REMOVEXATTR SETXA
 FLOCK
 '''),
     ('P', 'Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR', '''
-EPOLL_CREATE1 EPOLL_CTL EPOLL_PWAIT EPOLL_PWAIT2 EPOLL_WAIT
+EPOLL_PWAIT2
 '''),
     ('P', 'Connected/addressed sockets: typed family/address, short I/O and close state', '''
 RECVMMSG RECVMSG SENDMMSG SENDMSG
 '''),
     ('P', 'Clocks and waiting: typed clock/time range and interruption semantics', '''
-CLOCK_GETRES CLOCK_NANOSLEEP NANOSLEEP TIMERFD_CREATE TIMERFD_GETTIME TIMERFD_SETTIME
+CLOCK_GETRES CLOCK_NANOSLEEP NANOSLEEP
 '''),
     ('P', 'Process identity/resources: typed PID/UID/GID and checked kernel errors', '''
 GETEGID GETEUID GETGID GETGROUPS GETPGID GETPGRP GETPPID GETPRIORITY GETRESGID GETRESUID GETRLIMIT GETRUSAGE GETSID GETTID GETUID PRLIMIT64 SETPGID SETPRIORITY SETRLIMIT SETSID
@@ -128,7 +128,7 @@ DETAILS = {
     'FUTIMESAT': 'Propose typed timestamps/dirfd; consider utimensat semantics',
     'TRUNCATE': 'std.os.truncate handles borrowed FD, not path-based truncate',
     'FCHMOD': 'std.fs.chmod handles path, not owned FD semantics',
-    'EPOLL_CREATE': 'No wrapper; prefer future CLOEXEC epoll_create1 design',
+    'EPOLL_CREATE': 'Legacy epoll_create(2); std.os.epoll_open uses epoll_create1 with CLOEXEC instead',
     'INOTIFY_INIT': 'std.os.inotify_open uses inotify_init1 with CLOEXEC and NONBLOCK',
     'SIGNALFD': 'No wrapper; prefer future CLOEXEC signalfd4 design',
     'IO_SETUP': 'No wrapper: legacy kernel AIO requires separate buffer lifetime and cancellation design',
