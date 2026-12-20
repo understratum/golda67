@@ -1044,6 +1044,12 @@ impl<'a> DriveEnv<'a> {
                                     self.facts.invalidate_slot(*s);
                                 }
                             }
+                            SirExpr::StdCall {func:StdFn::SliceSubslice {..}|StdFn::FatPtrMake, ..}
+                            | SirExpr::Select {..} | SirExpr::Call {..} => {
+                                // A derived or dynamically selected view can alias
+                                // any known local array. Do not retain stale bytes.
+                                self.facts.known_arrays.clear();
+                            }
                             _ => {}
                         }
                     }

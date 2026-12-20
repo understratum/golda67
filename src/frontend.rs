@@ -6834,7 +6834,7 @@ impl SinglePassCompiler {
             | StdFn::Assert | StdFn::AssertEq | StdFn::AssertNe | StdFn::BlackBox
             // Local linear buffer operations: ownership and effect checks are
             // performed by the ordinary parser when the body is materialized.
-            | StdFn::EmptyBuf | StdFn::AllocBuf | StdFn::FreeBuf | StdFn::MapPages | StdFn::ProtectPages | StdFn::UnmapPages | StdFn::MappedLen | StdFn::MappedRead | StdFn::MappedWrite | StdFn::BufLen | StdFn::BufRead | StdFn::BufWrite
+            | StdFn::EmptyBuf | StdFn::AllocBuf | StdFn::FreeBuf | StdFn::MapPages | StdFn::ProtectPages | StdFn::UnmapPages | StdFn::MappedLen | StdFn::MappedRead | StdFn::MappedWrite | StdFn::AdvisePages | StdFn::BufLen | StdFn::BufRead | StdFn::BufWrite
             | StdFn::BufFill | StdFn::BufCopy | StdFn::TryResizeBuf | StdFn::SliceFromBuf | StdFn::SliceLen | StdFn::SliceGet { .. } | StdFn::SliceSet { .. } | StdFn::SliceSum { .. } | StdFn::AtomicLoad | StdFn::AtomicStore | StdFn::AtomicFetchAdd | StdFn::AtomicCas) { return false; }
         use crate::intrinsic_contracts::Arity;
         match f.source_arity() {
@@ -8881,7 +8881,7 @@ impl SinglePassCompiler {
                     // continue to follow the established lazy policy.
                     let impure_pure_body = is_pure_kw && refs.as_ref().is_some_and(|refs| refs.calls.iter().any(|call| {
                         !self.fn_sigs.contains_key(call) && matches!(StdFn::resolve(None, call),
-                            Some(StdFn::EmptyBuf | StdFn::AllocBuf | StdFn::FreeBuf | StdFn::MapPages | StdFn::ProtectPages | StdFn::UnmapPages | StdFn::MappedLen | StdFn::MappedRead | StdFn::MappedWrite | StdFn::BufLen | StdFn::BufRead | StdFn::BufWrite
+                            Some(StdFn::EmptyBuf | StdFn::AllocBuf | StdFn::FreeBuf | StdFn::MapPages | StdFn::ProtectPages | StdFn::UnmapPages | StdFn::MappedLen | StdFn::MappedRead | StdFn::MappedWrite | StdFn::AdvisePages | StdFn::BufLen | StdFn::BufRead | StdFn::BufWrite
                                 | StdFn::BufFill | StdFn::BufCopy | StdFn::TryResizeBuf | StdFn::SliceFromBuf
                                 | StdFn::AtomicLoad | StdFn::AtomicStore | StdFn::AtomicFetchAdd | StdFn::AtomicCas))
                     }));
@@ -18388,6 +18388,13 @@ impl SinglePassCompiler {
                 }
                 if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::MappedRead,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
+            }
+            StdFn::AdvisePages => {
+                if args.len()!=2 || !matches!(args[0].ty,Type::MappedPages) || args[1].ty!=Type::Enum("PageAdvice".into()) {
+                    return Err(Diagnostic::error("E0113", "advise_pages expects (MappedPages, PageAdvice)", call_span, "invalid page advice operands"));
+                }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::AdvisePages,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
             }
             StdFn::MappedWrite => {
                 if args.len()!=3 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() {

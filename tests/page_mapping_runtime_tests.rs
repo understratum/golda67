@@ -20,7 +20,7 @@ fn compile(src:&str,tier:OptTier,target:TargetOs)->Result<golda::BuildArtifact,g
 
 #[test]
 fn page_mapping_intrinsics_are_checked_and_linux_only(){
-    for f in [StdFn::MapPages,StdFn::ProtectPages,StdFn::UnmapPages,StdFn::DropEmptyMappedPages,StdFn::MappedLen,StdFn::MappedRead,StdFn::MappedWrite] {
+    for f in [StdFn::MapPages,StdFn::ProtectPages,StdFn::UnmapPages,StdFn::DropEmptyMappedPages,StdFn::MappedLen,StdFn::MappedRead,StdFn::MappedWrite,StdFn::AdvisePages] {
         assert!(f.requires_linux_host());
         assert!(!f.is_pure());
         assert!(f.x86_runtime_supported());
@@ -126,6 +126,10 @@ fn main()->int {
     assert(std.mem.mapped_read(mapping,0)==0)
     assert(std.mem.mapped_write(mapping,0,165)==0)
     assert(std.mem.mapped_read(mapping,0)==165)
+    assert(std.mem.advise_pages(mapping,std.mem.PageAdvice.Normal)==0)
+    assert(std.mem.advise_pages(mapping,std.mem.PageAdvice.Random)==0)
+    assert(std.mem.advise_pages(mapping,std.mem.PageAdvice.Sequential)==0)
+    assert(std.mem.mapped_read(mapping,0)==165)
     assert(std.mem.mapped_read(mapping,-1)==-22)
     assert(std.mem.mapped_read(mapping,1)==-22)
     assert(std.mem.mapped_write(mapping,-1,3)==-22)
@@ -147,6 +151,7 @@ fn main()->int {
     assert(status[0]==0)
     let empty=std.mem.map_pages(0,&mut status)
     assert(status[0]==-22)
+    assert(std.mem.advise_pages(empty,std.mem.PageAdvice.Normal)==-22)
     assert(cleanup_pages(empty,&mut status)==0)
     assert(status[0]==0)
     let invalid=std.mem.map_pages(-1,&mut status)
@@ -203,6 +208,8 @@ fn main()->int {
 #[test]
 fn mapping_signatures_reject_wrong_status_and_access_types(){
     for expression in [
+        "std.mem.advise_pages(std.mem.map_pages(1,&mut status),7)",
+        "std.mem.advise_pages(std.mem.map_pages(1,&mut status),std.mem.PageAccess.Read)",
         "std.mem.map_pages(1,0)",
         "std.mem.map_pages(1,&[0])",
         "std.mem.protect_pages(std.mem.map_pages(1,&mut status),7,&mut status)",
@@ -222,3 +229,89 @@ fn memory_oracles_reject_os_mapping_intrinsics(){
     assert!(matches!(golda::memory_oracle::execute(&p,&[],Default::default()),Err(golda::memory_oracle::OracleError::Unsupported(_))));
 }
 
+
+#[cfg(all(target_os="linux",target_arch="x86_64"))]
+#[test]
+fn mapping_syscall_failures_preserve_owner_and_errno(){
+    use std::{os::unix::fs::PermissionsExt,process::Command};
+    let src=r#"
+fn main()->int {
+    let mut status:[int;1]=[0]
+    let failed=std.mem.map_pages(1,&mut status)
+    assert(status[0]==-12)
+    assert(cleanup_pages(failed,&mut status)==0)
+    let m=std.mem.map_pages(4097,&mut status)
+    assert(status[0]==0)
+    assert(std.mem.mapped_write(m,4096,123)==0)
+    let m=std.mem.protect_pages(m,std.mem.PageAccess.None,&mut status)
+    assert(status[0]==-5)
+    assert(std.mem.mapped_read(m,4096)==123)
+    assert(std.mem.mapped_write(m,4096,124)==0)
+    assert(std.mem.advise_pages(m,std.mem.PageAdvice.Random)==-5)
+    assert(std.mem.mapped_read(m,4096)==124)
+    match std.mem.unmap_pages(m,&mut status) {
+        PageUnmapResult::Unmapped => return 91,
+        PageUnmapResult::Failed(owner,errno) => {
+            assert(errno==-5)
+            assert(status[0]==-5)
+            assert(std.mem.mapped_read(owner,4096)==124)
+            assert(cleanup_pages(owner,&mut status)==0)
+        },
+    }
+    return 0
+}
+"#;
+    for tier in TIERS {
+        let art=compile(src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));
+        let base=std::env::temp_dir().join(format!("golda_page_fault_{}_{tier:?}",std::process::id()));
+        let report=base.with_extension("json");
+        std::fs::write(&base,&art.bytes).unwrap();
+        std::fs::set_permissions(&base,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let output=Command::new("python3").arg(concat!(env!("CARGO_MANIFEST_DIR"),"/tests/support/linux_page_fault.py")).arg(&report).arg(&base).output().unwrap();
+        let data=std::fs::read_to_string(&report).unwrap_or_default();
+        let _=std::fs::remove_file(&base); let _=std::fs::remove_file(&report);
+        assert!(output.status.success(),"{tier:?}: {data} stderr={}",String::from_utf8_lossy(&output.stderr));
+        for item in ["\"mmap\": 1", "\"mprotect\": 1", "\"munmap\": 1", "\"madvise\": 1"] { assert!(data.contains(item),"{tier:?}: {data}"); }
+    }
+}
+
+#[test]
+fn page_advice_is_x86_linux_only(){
+    let src=r#"fn main()->int {
+        let mut status:[int;1]=[0]
+        let m=std.mem.map_pages(1,&mut status)
+        let n=std.mem.advise_pages(m,std.mem.PageAdvice.Normal)
+        assert(cleanup_pages(m,&mut status)==0)
+        assert(n==0)
+        return 0
+    }"#;
+    for target in [TargetOs::LinuxAarch64,TargetOs::LinuxRiscv64,TargetOs::WindowsX86_64,TargetOs::BareMetalX86_64] {
+        let err=compile(src,OptTier::O0,target).err().expect("advice must not silently compile on unsupported targets");
+        assert_eq!(err.code,"E0902","{target:?}: {err:?}");
+    }
+}
+
+#[test]
+fn page_advice_status_is_scalar_and_moved_owner_is_rejected(){
+    let good=r#"
+fn main()->int {
+    let mut status:[int;1]=[0]
+    let mapping=std.mem.map_pages(1,&mut status)
+    let result=std.mem.advise_pages(mapping,std.mem.PageAdvice.Normal)
+    assert(cleanup_pages(mapping,&mut status)==0)
+    return result
+}
+"#;
+    for tier in TIERS { compile(good,tier,TargetOs::LinuxX86_64).unwrap(); }
+    let reused=r#"
+fn main()->int {
+    let mut status:[int;1]=[0]
+    let m=std.mem.map_pages(1,&mut status)
+    let next=std.mem.protect_pages(m,std.mem.PageAccess.Read,&mut status)
+    let r=std.mem.advise_pages(m,std.mem.PageAdvice.Normal)
+    assert(cleanup_pages(next,&mut status)==0)
+    return r
+}
+"#;
+    assert_eq!(compile(reused,OptTier::O0,TargetOs::LinuxX86_64).err().unwrap().code,"E0201");
+}

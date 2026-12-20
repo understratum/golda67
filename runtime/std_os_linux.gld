@@ -1,6 +1,8 @@
 // Generated Linux syscall-number constants from Linux UAPI headers 6.1.174.
 // Source tables: x86_64 asm/unistd_64.h; 64-bit asm-generic/unistd.h.
-// AArch64 and RISC-V64 use asm-generic syscall numbering. -1 means absent on target.
+// AArch64 and RISC-V64 use this shared asm-generic-based table. -1 means
+// absent from Golda's table, not necessarily absent from that Linux ABI; see
+// docs/LINUX_SYSCALL_INVENTORY.md for architecture-header discrepancies.
 // These constants describe numbers only; they do not provide a raw syscall escape hatch.
 const __STD_OS_LINUX_UAPI_VERSION_MAJOR: int = 6
 const __STD_OS_LINUX_UAPI_VERSION_MINOR: int = 1
@@ -130,6 +132,7 @@ const __STD_OS_SIGPOLL: int = 29
 const __STD_OS_SIGUNUSED: int = 31
 const __STD_OS_SIGRTMIN: int = 32
 const __STD_OS_SIGRTMAX: int = 64
+const __STD_OS_CLOCK_REALTIME: int = 0
 const __STD_OS_CLOCK_MONOTONIC: int = 1
 const __STD_OS_CLOCK_BOOTTIME: int = 7
 const __STD_OS_AF_UNIX: int = 1
@@ -728,6 +731,48 @@ fn __std_os_open_dir_bytes(path: &[u8]) -> Result[int, int] {
     if fd < 0 { return Err(fd) }
     return Ok(fd)
 }
+// Paths are byte sequences, validated and copied into private NUL-terminated
+// storage by each host helper. No caller-provided syscall flags or pointers.
+fn __std_os_create_new_bytes(path: &[u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let fd = host_create_new(bytes_as_str(path))
+    if fd < 0 { return Err(fd) }
+    return Ok(fd)
+}
+fn __std_os_rename_new_bytes(source: &[u8], destination: &[u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let status = host_rename_new(bytes_as_str(source), bytes_as_str(destination))
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+fn __std_os_mkdir_bytes(path: &[u8], permissions: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if permissions < 0 or permissions > 511 { return Err(-22) }
+    let status = host_mkdir(bytes_as_str(path), permissions)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+fn __std_os_unlink_bytes(path: &[u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let status = host_remove(bytes_as_str(path), 0)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+fn __std_os_remove_dir_bytes(path: &[u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let status = host_remove(bytes_as_str(path), 1)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+fn __std_os_lstat_raw(path: &[u8], out: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(out) < 144 { return Err(-22) }
+    let mut record: [u8; 144] = [u8(0); 144]
+    let n = host_lstat(bytes_as_str(path), &mut record)
+    if n < 0 { return Err(n) }
+    for i in 0..144 { out[i] = record[i] }
+    return Ok(n)
+}
 fn __std_os_read_some(fd: int, out: &mut [u8], offset: int, count: int) -> Result[int, int] {
     __std_os_linux_file_guard()
     if fd < 0 or fd > 2147483647 { return Err(-9) }
@@ -809,7 +854,7 @@ fn __std_os_read_dir(fd: int, out: &mut [u8]) -> Result[int, int] {
 // Typed Linux x86-64 clock access. The kernel timespec ABI is two signed
 // 64-bit words; decode from initialized byte storage rather than exposing a
 // syscall pointer or relying on an unchecked struct overlay.
-enum Clock { Monotonic, Boottime }
+enum Clock { Monotonic, Boottime, Realtime }
 struct Timespec { seconds: int, nanoseconds: int }
 fn __std_os_clock_word(bytes: &[u8], at: int[0..8]) -> int {
     let mut value = 0
@@ -821,6 +866,7 @@ fn __std_os_clock_gettime(clock: Clock) -> Result[Timespec, int] {
     let id = match clock {
         Clock::Monotonic => 1,
         Clock::Boottime => 7,
+        Clock::Realtime => 0,
     }
     let mut bytes: [u8; 16] = [u8(0); 16]
     let used = host_clock_read(id, &mut bytes)
@@ -828,7 +874,8 @@ fn __std_os_clock_gettime(clock: Clock) -> Result[Timespec, int] {
     if used != 16 { return Err(-22) }
     let seconds = __std_os_clock_word(&bytes, 0)
     let nanoseconds = __std_os_clock_word(&bytes, 8)
-    if seconds < 0 or nanoseconds < 0 or nanoseconds >= 1000000000 { return Err(-22) }
+    if nanoseconds < 0 or nanoseconds >= 1000000000 { return Err(-22) }
+    if clock != Clock::Realtime and seconds < 0 { return Err(-22) }
     return Ok(new Timespec { seconds: seconds, nanoseconds: nanoseconds })
 }
 
@@ -883,24 +930,240 @@ fn __std_os_poll_many(fds: &[int], interests: &[PollInterest], revents: &mut [in
     return Ok(ready)
 }
 
+// Relative sleep implemented as ppoll with zero descriptors. The kernel may
+// oversleep; EINTR is returned without restart and no remaining time is reported.
+fn __std_os_sleep_ms(milliseconds: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if milliseconds < 0 or milliseconds > 2147483647 { return Err(-22) }
+    let mut unused: [u8; 1] = [u8(0)]
+    let result = linux_host_poll_many(&mut unused, 0, milliseconds)
+    if result < 0 { return Err(result) }
+    if result != 0 { return Err(-5) }
+    return Ok(0)
+}
+
 // Bounded IPv4 client/server and local Unix-stream IPC subset. IPv4 addresses
 // are big-endian numeric values (127.0.0.1 == 0x7f000001); sockaddr_in is
 // constructed privately at the host boundary. SocketFd is not a linear owner.
 enum SocketKind { Stream, Datagram }
-enum SocketFamily { Ipv4, Unix }
+enum SocketFamily { Ipv4, Unix, Ipv6 }
 enum SocketOption { ReuseAddress, NoDelay }
+enum SocketExtraOption { Ipv6Only, ReusePort, Broadcast, KeepAlive }
+enum SocketShutdown { Read, Write, Both }
+enum SocketTimeout { Receive, Send }
+enum MulticastAction { Join, Leave }
+enum SocketIpOption { UnicastHops, MulticastHops, MulticastLoop }
 struct SocketFd { value: int, kind: SocketKind, family: SocketFamily }
 struct SocketPair { first: SocketFd, second: SocketFd }
 struct Ipv4Endpoint { address: u32, port: u16 }
+struct Ipv6Address { high: int, low: int }
+// Signed int fields carry raw network-order 64-bit address words.
+struct Ipv6Endpoint { high: int, low: int, port: u16, scope_id: u32 }
 struct SocketRead { count: int, eof: int }
+struct DatagramRead4 { count: int, datagram_length: int, truncated: int, source: Ipv4Endpoint }
+struct DatagramRead6 { count: int, datagram_length: int, truncated: int, source: Ipv6Endpoint }
 enum EventFdMode { Counter, Semaphore }
 struct EventFd { value: int }
+// Strict ASCII numeric address parsers; no DNS, brackets, zone suffix or CIDR.
+fn __std_os_ipv4_parse(text: &[u8]) -> Result[u32, int] {
+    let n = len(text)
+    if n < 7 or n > 15 { return Err(-22) }
+    let mut offset = 0
+    let mut address = 0
+    for part in 0..4 {
+        let start = offset
+        let mut value = 0
+        while offset < n and text[offset] >= u8(48) and text[offset] <= u8(57) {
+            value = value * 10 + i64(text[offset]) - 48
+            offset = offset + 1
+            if offset - start > 3 or value > 255 { return Err(-22) }
+        }
+        if offset == start or (offset - start > 1 and text[start] == u8(48)) { return Err(-22) }
+        address = (address << 8) | value
+        if part != 3 {
+            if offset >= n or text[offset] != u8(46) { return Err(-22) }
+            offset = offset + 1
+        }
+    }
+    if offset != n { return Err(-22) }
+    return Ok(u32(address))
+}
+fn __std_os_hex_digit(c: u8) -> int {
+    if c >= u8(48) and c <= u8(57) { return i64(c) - 48 }
+    if c >= u8(65) and c <= u8(70) { return i64(c) - 55 }
+    if c >= u8(97) and c <= u8(102) { return i64(c) - 87 }
+    return -1
+}
+fn __std_os_ipv6_parse(text: &[u8]) -> Result[Ipv6Address, int] {
+    let n = len(text)
+    if n < 2 or n > 45 { return Err(-22) }
+    let mut words: [int; 8] = [0; 8]
+    let mut count = 0
+    let mut offset = 0
+    let mut gap = -1
+    if text[0] == u8(58) {
+        if text[1] != u8(58) { return Err(-22) }
+        gap = 0
+        offset = 2
+    }
+    while offset < n {
+        if count >= 8 { return Err(-22) }
+        let start = offset
+        let mut value = 0
+        while offset < n and text[offset] != u8(58) and text[offset] != u8(46) {
+            let digit = __std_os_hex_digit(text[offset])
+            if digit < 0 or offset - start >= 4 { return Err(-22) }
+            value = (value << 4) | digit
+            offset = offset + 1
+        }
+        if offset < n and text[offset] == u8(46) {
+            if count > 6 { return Err(-22) }
+            match __std_os_ipv4_parse(text.slice(start,n)) {
+                Err(e) => return Err(e),
+                Ok(address) => {
+                    let bits = i64(address)
+                    words[clamp(count,0,7)] = (bits >> 16) & 65535
+                    words[clamp(count+1,0,7)] = bits & 65535
+                    count = count + 2
+                    offset = n
+                },
+            }
+        } else {
+            if offset == start { return Err(-22) }
+            words[clamp(count,0,7)] = value
+            count = count + 1
+            if offset < n {
+                offset = offset + 1
+                if offset == n { return Err(-22) }
+                if text[offset] == u8(58) {
+                    if gap >= 0 { return Err(-22) }
+                    gap = count
+                    offset = offset + 1
+                }
+            }
+        }
+    }
+    if gap < 0 {
+        if count != 8 { return Err(-22) }
+    } else {
+        if count >= 8 { return Err(-22) }
+        let missing = 8 - count
+        let mut j = count
+        while j > gap {
+            j = j - 1
+            words[clamp(j + missing,0,7)] = words[clamp(j,0,7)]
+        }
+        let mut k = gap
+        while k < gap + missing { words[clamp(k,0,7)] = 0
+ k = k + 1 }
+    }
+    let mut high = 0
+    let mut low = 0
+    for i in 0..4 { high = high | (words[i] << ((3-i)*16)) }
+    for i in 0..4 { low = low | (words[4+i] << ((3-i)*16)) }
+    return Ok(new Ipv6Address { high: high, low: low })
+}
+
+// Formats into the caller's buffer only after the required size is known.
+fn __std_os_ipv4_format(address: u32, output: &mut [u8]) -> Result[int, int] {
+    let bits = i64(address)
+    let mut needed = 3
+    let mut part = 0
+    while part < 4 {
+        let value = (bits >> ((3-part)*8)) & 255
+        needed = needed + 1
+        if value >= 10 { needed = needed + 1 }
+        if value >= 100 { needed = needed + 1 }
+        part = part + 1
+    }
+    if len(output) < needed { return Err(-28) }
+    let mut pos = 0
+    part = 0
+    while part < 4 {
+        let value = (bits >> ((3-part)*8)) & 255
+        if value >= 100 {
+            output[pos] = u8(value / 100) + u8(48)
+            pos = pos + 1
+        }
+        if value >= 10 {
+            output[pos] = u8((value / 10) % 10) + u8(48)
+            pos = pos + 1
+        }
+        output[pos] = u8(value % 10) + u8(48)
+        pos = pos + 1
+        if part != 3 {
+            output[pos] = u8(46)
+            pos = pos + 1
+        }
+        part = part + 1
+    }
+    return Ok(pos)
+}
+// Eight lowercase hexadecimal groups, deliberately not RFC 5952 compressed.
+fn __std_os_ipv6_format(address: Ipv6Address, output: &mut [u8]) -> Result[int, int] {
+    let mut needed = 7
+    let mut part = 0
+    while part < 8 {
+        let word = if part < 4 { (address.high >> ((3-part)*16)) & 65535 } else { (address.low >> ((7-part)*16)) & 65535 }
+        needed = needed + 1
+        if word >= 16 { needed = needed + 1 }
+        if word >= 256 { needed = needed + 1 }
+        if word >= 4096 { needed = needed + 1 }
+        part = part + 1
+    }
+    if len(output) < needed { return Err(-28) }
+    let mut pos = 0
+    part = 0
+    while part < 8 {
+        let word = if part < 4 { (address.high >> ((3-part)*16)) & 65535 } else { (address.low >> ((7-part)*16)) & 65535 }
+        let mut written = false
+        let mut digit = 0
+        while digit < 4 {
+            let nibble = (word >> ((3-digit)*4)) & 15
+            if nibble != 0 or written or digit == 3 {
+                let c = if nibble < 10 { 48 + nibble } else { 87 + nibble }
+                output[pos] = u8(c)
+                pos = pos + 1
+                written = true
+            }
+            digit = digit + 1
+        }
+        if part != 7 {
+            output[pos] = u8(58)
+            pos = pos + 1
+        }
+        part = part + 1
+    }
+    return Ok(pos)
+}
+
 fn __std_os_socket_open(kind: SocketKind) -> Result[SocketFd, int] {
     __std_os_linux_file_guard()
     let raw_kind = match kind { SocketKind::Stream => 1, SocketKind::Datagram => 2 }
     let fd = linux_host_socket_open(raw_kind)
     if fd < 0 { return Err(fd) }
     return Ok(new SocketFd { value: fd, kind: kind, family: SocketFamily::Ipv4 })
+}
+fn __std_os_socket_open_ipv6(kind: SocketKind) -> Result[SocketFd, int] {
+    __std_os_linux_file_guard()
+    let raw_kind = match kind { SocketKind::Stream => 1, SocketKind::Datagram => 2 }
+    let fd = linux_host_socket_open6(raw_kind)
+    if fd < 0 { return Err(fd) }
+    return Ok(new SocketFd { value: fd, kind: kind, family: SocketFamily::Ipv6 })
+}
+fn __std_os_socket_connect_ipv6(socket: SocketFd, endpoint: Ipv6Endpoint) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.family != SocketFamily::Ipv6 or socket.value < 0 or socket.value > 2147483647 or endpoint.port == 0 { return Err(-22) }
+    let status = linux_host_socket_connect6(socket.value, endpoint.high, endpoint.low, i64(endpoint.port), i64(endpoint.scope_id))
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+fn __std_os_socket_bind_ipv6(socket: SocketFd, endpoint: Ipv6Endpoint) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.family != SocketFamily::Ipv6 or socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    let status = linux_host_socket_bind6(socket.value, endpoint.high, endpoint.low, i64(endpoint.port), i64(endpoint.scope_id))
+    if status < 0 { return Err(status) }
+    return Ok(0)
 }
 fn __std_os_socket_connect_ipv4(socket: SocketFd, endpoint: Ipv4Endpoint) -> Result[int, int] {
     __std_os_linux_file_guard()
@@ -916,19 +1179,70 @@ fn __std_os_socket_bind_ipv4(socket: SocketFd, endpoint: Ipv4Endpoint) -> Result
     if status < 0 { return Err(status) }
     return Ok(0)
 }
+// Decoding checked private x86-64 Linux sockaddr records.
+fn __std_os_ipv4_decode(bytes: &[u8]) -> Ipv4Endpoint {
+    let addr = (i64(bytes[4]) << 24) | (i64(bytes[5]) << 16) | (i64(bytes[6]) << 8) | i64(bytes[7])
+    let port = (i64(bytes[2]) << 8) | i64(bytes[3])
+    return new Ipv4Endpoint { address: u32(addr), port: u16(port) }
+}
+fn __std_os_ipv6_decode(bytes: &[u8]) -> Ipv6Endpoint {
+    let mut high = 0
+    let mut low = 0
+    for i in 0..8 { high = high | (i64(bytes[8+i]) << ((7-i)*8)) }
+    for i in 0..8 { low = low | (i64(bytes[16+i]) << ((7-i)*8)) }
+    let port = (i64(bytes[2]) << 8) | i64(bytes[3])
+    let scope = i64(bytes[24]) | (i64(bytes[25]) << 8) | (i64(bytes[26]) << 16) | (i64(bytes[27]) << 24)
+    return new Ipv6Endpoint { high: high, low: low, port: u16(port), scope_id: u32(scope) }
+}
+fn __std_os_socket_local_ipv4(socket: SocketFd) -> Result[Ipv4Endpoint, int] {
+    __std_os_linux_file_guard()
+    if socket.family != SocketFamily::Ipv4 or socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    let mut record: [u8; 28] = [u8(0); 28]
+    let status = linux_host_socket_local(socket.value, &mut record)
+    if status < 0 { return Err(status) }
+    if status != 28 or record[0] != 2 or record[1] != 0 { return Err(-5) }
+    return Ok(__std_os_ipv4_decode(&record))
+}
+fn __std_os_socket_peer_ipv4(socket: SocketFd) -> Result[Ipv4Endpoint, int] {
+    __std_os_linux_file_guard()
+    if socket.family != SocketFamily::Ipv4 or socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    let mut record: [u8; 28] = [u8(0); 28]
+    let status = linux_host_socket_peer(socket.value, &mut record)
+    if status < 0 { return Err(status) }
+    if status != 28 or record[0] != 2 or record[1] != 0 { return Err(-5) }
+    return Ok(__std_os_ipv4_decode(&record))
+}
+fn __std_os_socket_local_ipv6(socket: SocketFd) -> Result[Ipv6Endpoint, int] {
+    __std_os_linux_file_guard()
+    if socket.family != SocketFamily::Ipv6 or socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    let mut record: [u8; 28] = [u8(0); 28]
+    let status = linux_host_socket_local(socket.value, &mut record)
+    if status < 0 { return Err(status) }
+    if status != 28 or record[0] != 10 or record[1] != 0 { return Err(-5) }
+    return Ok(__std_os_ipv6_decode(&record))
+}
+fn __std_os_socket_peer_ipv6(socket: SocketFd) -> Result[Ipv6Endpoint, int] {
+    __std_os_linux_file_guard()
+    if socket.family != SocketFamily::Ipv6 or socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    let mut record: [u8; 28] = [u8(0); 28]
+    let status = linux_host_socket_peer(socket.value, &mut record)
+    if status < 0 { return Err(status) }
+    if status != 28 or record[0] != 10 or record[1] != 0 { return Err(-5) }
+    return Ok(__std_os_ipv6_decode(&record))
+}
 fn __std_os_socket_listen(socket: SocketFd, backlog: int) -> Result[int, int] {
     __std_os_linux_file_guard()
-    if socket.family != SocketFamily::Ipv4 or socket.kind != SocketKind::Stream or socket.value < 0 or socket.value > 2147483647 or backlog < 1 or backlog > 4096 { return Err(-22) }
+    if (socket.family != SocketFamily::Ipv4 and socket.family != SocketFamily::Ipv6) or socket.kind != SocketKind::Stream or socket.value < 0 or socket.value > 2147483647 or backlog < 1 or backlog > 4096 { return Err(-22) }
     let status = linux_host_socket_listen(socket.value, backlog)
     if status < 0 { return Err(status) }
     return Ok(0)
 }
 fn __std_os_socket_accept(listener: SocketFd) -> Result[SocketFd, int] {
     __std_os_linux_file_guard()
-    if listener.family != SocketFamily::Ipv4 or listener.kind != SocketKind::Stream or listener.value < 0 or listener.value > 2147483647 { return Err(-22) }
+    if (listener.family != SocketFamily::Ipv4 and listener.family != SocketFamily::Ipv6) or listener.kind != SocketKind::Stream or listener.value < 0 or listener.value > 2147483647 { return Err(-22) }
     let accepted = linux_host_socket_accept(listener.value)
     if accepted < 0 { return Err(accepted) }
-    return Ok(new SocketFd { value: accepted, kind: SocketKind::Stream, family: SocketFamily::Ipv4 })
+    return Ok(new SocketFd { value: accepted, kind: SocketKind::Stream, family: listener.family })
 }
 fn __std_os_socket_pair() -> Result[SocketPair, int] {
     __std_os_linux_file_guard()
@@ -942,9 +1256,21 @@ fn __std_os_socket_pair() -> Result[SocketPair, int] {
 }
 fn __std_os_socket_option(socket: SocketFd, option: SocketOption, enabled: bool) -> Result[int, int] {
     __std_os_linux_file_guard()
-    if socket.family != SocketFamily::Ipv4 or socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    if (socket.family != SocketFamily::Ipv4 and socket.family != SocketFamily::Ipv6) or socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
     if option == SocketOption.NoDelay and socket.kind != SocketKind.Stream { return Err(-22) }
     let number = match option { SocketOption.ReuseAddress => 1, SocketOption.NoDelay => 2 }
+    let value = if enabled { 1 } else { 0 }
+    let status = linux_host_socket_option(socket.value, number, value)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+fn __std_os_socket_extra_option(socket: SocketFd, option: SocketExtraOption, enabled: bool) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if (socket.family != SocketFamily::Ipv4 and socket.family != SocketFamily::Ipv6) or socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    if option == SocketExtraOption.Ipv6Only and socket.family != SocketFamily::Ipv6 { return Err(-22) }
+    if option == SocketExtraOption.Broadcast and (socket.family != SocketFamily::Ipv4 or socket.kind != SocketKind::Datagram) { return Err(-22) }
+    if option == SocketExtraOption.KeepAlive and socket.kind != SocketKind::Stream { return Err(-22) }
+    let number = match option { SocketExtraOption.Ipv6Only => 3, SocketExtraOption.ReusePort => 4, SocketExtraOption.Broadcast => 5, SocketExtraOption.KeepAlive => 6 }
     let value = if enabled { 1 } else { 0 }
     let status = linux_host_socket_option(socket.value, number, value)
     if status < 0 { return Err(status) }
@@ -958,18 +1284,1100 @@ fn __std_os_socket_send(socket: SocketFd, data: &[u8], offset: int, count: int) 
     if sent < 0 { return Err(sent) }
     return Ok(sent)
 }
+// Addressed UDP sends one datagram per call; never split a message.
+fn __std_os_socket_send_to_ipv4(socket: SocketFd, data: &[u8], offset: int, count: int, endpoint: Ipv4Endpoint) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.family != SocketFamily::Ipv4 or socket.kind != SocketKind::Datagram or socket.value < 0 or socket.value > 2147483647 or endpoint.port == 0 { return Err(-22) }
+    if offset < 0 or count < 0 or offset > len(data) or count > len(data) - offset { return Err(-22) }
+    let mut record: [u8; 28] = [u8(0); 28]
+    record[0] = u8(2)
+    let port = i64(endpoint.port)
+    record[2] = u8((port >> 8) & 255)
+    record[3] = u8(port & 255)
+    let address = i64(endpoint.address)
+    for i in 0..4 { record[4+i] = u8((address >> ((3-i)*8)) & 255) }
+    let sent = linux_host_socket_send_to(socket.value, data, offset, count, &record)
+    if sent < 0 { return Err(sent) }
+    return Ok(sent)
+}
+fn __std_os_socket_send_to_ipv6(socket: SocketFd, data: &[u8], offset: int, count: int, endpoint: Ipv6Endpoint) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.family != SocketFamily::Ipv6 or socket.kind != SocketKind::Datagram or socket.value < 0 or socket.value > 2147483647 or endpoint.port == 0 { return Err(-22) }
+    if offset < 0 or count < 0 or offset > len(data) or count > len(data) - offset { return Err(-22) }
+    let mut record: [u8; 28] = [u8(0); 28]
+    record[0] = u8(10)
+    let port = i64(endpoint.port)
+    record[2] = u8((port >> 8) & 255)
+    record[3] = u8(port & 255)
+    for i in 0..8 { record[8+i] = u8((endpoint.high >> ((7-i)*8)) & 255) }
+    for i in 0..8 { record[16+i] = u8((endpoint.low >> ((7-i)*8)) & 255) }
+    let scope = i64(endpoint.scope_id)
+    for i in 0..4 { record[24+i] = u8((scope >> (i*8)) & 255) }
+    let sent = linux_host_socket_send_to(socket.value, data, offset, count, &record)
+    if sent < 0 { return Err(sent) }
+    return Ok(sent)
+}
+fn __std_os_socket_recv_from_ipv4(socket: SocketFd, out: &mut [u8], offset: int, count: int) -> Result[DatagramRead4, int] {
+    __std_os_linux_file_guard()
+    if socket.family != SocketFamily::Ipv4 or socket.kind != SocketKind::Datagram or socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    if offset < 0 or count < 0 or offset > len(out) or count > len(out) - offset { return Err(-22) }
+    let mut record: [u8; 28] = [u8(0); 28]
+    let received = linux_host_socket_recv_from(socket.value, out, offset, count, &mut record)
+    if received < 0 { return Err(received) }
+    if record[0] != 2 or record[1] != 0 { return Err(-5) }
+    let copied = if received > count { count } else { received }
+    return Ok(new DatagramRead4 { count: copied, datagram_length: received, truncated: if received > count { 1 } else { 0 }, source: __std_os_ipv4_decode(&record) })
+}
+fn __std_os_socket_recv_from_ipv6(socket: SocketFd, out: &mut [u8], offset: int, count: int) -> Result[DatagramRead6, int] {
+    __std_os_linux_file_guard()
+    if socket.family != SocketFamily::Ipv6 or socket.kind != SocketKind::Datagram or socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    if offset < 0 or count < 0 or offset > len(out) or count > len(out) - offset { return Err(-22) }
+    let mut record: [u8; 28] = [u8(0); 28]
+    let received = linux_host_socket_recv_from(socket.value, out, offset, count, &mut record)
+    if received < 0 { return Err(received) }
+    if record[0] != 10 or record[1] != 0 { return Err(-5) }
+    let copied = if received > count { count } else { received }
+    return Ok(new DatagramRead6 { count: copied, datagram_length: received, truncated: if received > count { 1 } else { 0 }, source: __std_os_ipv6_decode(&record) })
+}
 fn __std_os_socket_recv(socket: SocketFd, out: &mut [u8], offset: int, count: int) -> Result[SocketRead, int] {
     __std_os_linux_file_guard()
     if socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
     if offset < 0 or count < 0 or offset > len(out) or count > len(out) - offset { return Err(-22) }
     let received = linux_host_socket_recv(socket.value, out, offset, count)
     if received < 0 { return Err(received) }
-    let eof = if received == 0 and socket.kind == SocketKind.Stream { 1 } else { 0 }
+    // A zero-length receive cannot establish EOF, regardless of socket state.
+    let eof = if count > 0 and received == 0 and socket.kind == SocketKind.Stream { 1 } else { 0 }
     return Ok(new SocketRead { count: received, eof: eof })
 }
+// Direction is closed; shutdown changes the socket state but does not close FD.
+fn __std_os_socket_shutdown(socket: SocketFd, direction: SocketShutdown) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    let how = match direction { SocketShutdown::Read => 0, SocketShutdown::Write => 1, SocketShutdown::Both => 2 }
+    let status = linux_host_socket_shutdown(socket.value, how)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+
+// O_NONBLOCK belongs to the shared open file description. Aliases observe it.
+// Returns 0 or a positive pending socket errno; querying SO_ERROR clears it.
+// Scalar IP option; value 0..255, MulticastLoop only 0 or 1.
+fn __std_os_socket_ip_option(socket: SocketFd, option: SocketIpOption, value: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if (socket.family != SocketFamily::Ipv4 and socket.family != SocketFamily::Ipv6) or socket.value < 0 or socket.value > 2147483647 or value < 0 or value > 255 { return Err(-22) }
+    if option == SocketIpOption.MulticastLoop and value > 1 { return Err(-22) }
+    if option != SocketIpOption.UnicastHops and socket.kind != SocketKind::Datagram { return Err(-22) }
+    let family = if socket.family == SocketFamily::Ipv4 { 4 } else { 6 }
+    let number = match option { SocketIpOption::UnicastHops => 0, SocketIpOption::MulticastHops => 1, SocketIpOption::MulticastLoop => 2 }
+    let status = linux_host_socket_ip_option(socket.value, family, number, value)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+
+fn __std_os_socket_multicast_interface_ipv4(socket: SocketFd, interface: u32) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.family != SocketFamily::Ipv4 or socket.kind != SocketKind::Datagram or socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    let status = linux_host_socket_multicast_interface(socket.value, 4, i64(interface))
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+fn __std_os_socket_multicast_interface_ipv6(socket: SocketFd, interface: u32) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.family != SocketFamily::Ipv6 or socket.kind != SocketKind::Datagram or socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    let status = linux_host_socket_multicast_interface(socket.value, 6, i64(interface))
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+// Disconnect a connected UDP socket without closing the descriptor.
+fn __std_os_socket_disconnect(socket: SocketFd) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if (socket.family != SocketFamily::Ipv4 and socket.family != SocketFamily::Ipv6) or socket.kind != SocketKind::Datagram or socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    let status = linux_host_socket_disconnect(socket.value)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+
+// IPv4 interface is a numeric IPv4 address (zero means kernel-selected).
+fn __std_os_socket_multicast_ipv4(socket: SocketFd, group: u32, interface: u32, action: MulticastAction) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.family != SocketFamily::Ipv4 or socket.kind != SocketKind::Datagram or socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    let operation = match action { MulticastAction::Join => 0, MulticastAction::Leave => 1 }
+    let status = linux_host_socket_multicast(socket.value, 0, i64(group), i64(interface), operation)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+// IPv6 group uses its scope_id as interface index and must have port zero.
+fn __std_os_socket_multicast_ipv6(socket: SocketFd, group: Ipv6Endpoint, action: MulticastAction) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.family != SocketFamily::Ipv6 or socket.kind != SocketKind::Datagram or socket.value < 0 or socket.value > 2147483647 or group.port != 0 { return Err(-22) }
+    let operation = match action { MulticastAction::Join => 2, MulticastAction::Leave => 3 }
+    let status = linux_host_socket_multicast(socket.value, group.high, group.low, i64(group.scope_id), operation)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+
+fn __std_os_socket_error(socket: SocketFd) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    let status = linux_host_socket_error(socket.value)
+    if status < 0 { return Err(status) }
+    return Ok(status)
+}
+
+fn __std_os_socket_timeout(socket: SocketFd, direction: SocketTimeout, milliseconds: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.value < 0 or socket.value > 2147483647 or milliseconds < 0 or milliseconds > 2147483647 { return Err(-22) }
+    let option = match direction { SocketTimeout::Receive => 0, SocketTimeout::Send => 1 }
+    let status = linux_host_socket_timeout(socket.value, option, milliseconds)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+
+fn __std_os_socket_nonblocking(socket: SocketFd, enabled: bool) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    let value = if enabled { 1 } else { 0 }
+    let status = linux_host_socket_nonblocking(socket.value, value)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+
+// Stream-only progress-aware sender; unlike datagrams it may issue multiple sends.
+fn __std_os_socket_send_all(socket: SocketFd, data: &[u8], offset: int, count: int) -> WriteAllResult {
+    __std_os_linux_file_guard()
+    if socket.kind != SocketKind::Stream or socket.value < 0 or socket.value > 2147483647 { return WriteAllResult::Failed(0, -22) }
+    if offset < 0 or count < 0 or offset > len(data) or count > len(data) - offset { return WriteAllResult::Failed(0, -22) }
+    let mut done = 0
+    while done < count {
+        match __std_os_socket_send(socket, data, offset + done, count - done) {
+            Err(error) => { return WriteAllResult::Failed(done, error) },
+            Ok(n) => {
+                if n == 0 or n > count - done { return WriteAllResult::Failed(done, -5) }
+                done = done + n
+            },
+        }
+    }
+    return WriteAllResult::Complete(done)
+}
+
 fn __std_os_socket_close(socket: SocketFd) -> Result[int, int] {
     return __std_os_close(socket.value)
 }
+
+// DNS message parsing uses private bounded buffers; DnsReply is internal.
+struct DnsReply { address: Ipv6Address, alias_length: int }
+// DNS subset: explicit recursive server, UDP, one A or AAAA answer.
+fn __std_os_dns_encode(name: &[u8], packet: &mut [u8], qtype: int) -> Result[int, int] {
+    if len(name) < 1 or len(name) > 253 { return Err(-22) }
+    let mut encoded = 12
+    let mut label_start = 0
+    let mut at = 0
+    while at <= len(name) {
+        if at == len(name) or name[at] == u8(46) {
+            let size = at - label_start
+            if size == 0 or size > 63 { return Err(-22) }
+            packet[clamp(encoded,0,511)] = u8(size)
+            encoded = encoded + 1
+            let mut j = label_start
+            while j < at {
+                let c = name[j]
+                if not ((c >= u8(97) and c <= u8(122)) or (c >= u8(65) and c <= u8(90)) or (c >= u8(48) and c <= u8(57)) or c == u8(45) or c == u8(95)) { return Err(-22) }
+                packet[clamp(encoded,0,511)] = c
+                encoded = encoded + 1
+                j = j + 1
+            }
+            label_start = at + 1
+        }
+        at = at + 1
+    }
+    packet[clamp(encoded,0,511)] = u8(0)
+    encoded = encoded + 1
+    let question_end = encoded + 4
+    packet[clamp(encoded,0,511)] = u8(0)
+    packet[clamp(encoded+1,0,511)] = u8(qtype)
+    packet[clamp(encoded+2,0,511)] = u8(0)
+    packet[clamp(encoded+3,0,511)] = u8(1)
+    packet[2] = u8(1)
+    packet[5] = u8(1)
+    return Ok(question_end)
+}
+// Decode one compressed CNAME target; pointers must go strictly backwards.
+fn __std_os_dns_alias(reply: &[u8], n: int, start: int, size: int, out: &mut [u8]) -> Result[int, int] {
+    let mut cursor = start
+    let mut after = -1
+    let mut steps = 0
+    let mut written = 0
+    let mut finished = false
+    while not finished {
+        if cursor < 0 or cursor >= n or steps >= 255 { return Err(-71) }
+        steps = steps + 1
+        let length = i64(reply[clamp(cursor,0,4095)])
+        if length >= 192 {
+            if cursor + 1 >= n { return Err(-71) }
+            let next = (length - 192) * 256 + i64(reply[clamp(cursor+1,0,4095)])
+            if next >= cursor { return Err(-71) }
+            if after < 0 { after = cursor + 2 }
+            cursor = next
+        } else {
+            if length > 63 or cursor + 1 + length > n { return Err(-71) }
+            cursor = cursor + 1
+            if length == 0 { finished = true } else {
+                if written != 0 {
+                    if written >= 253 { return Err(-71) }
+                    out[written] = u8(46)
+                    written = written + 1
+                }
+                if written + length > 253 { return Err(-71) }
+                let mut i = 0
+                while i < length {
+                    let c = reply[clamp(cursor+i,0,4095)]
+                    if not ((c >= u8(97) and c <= u8(122)) or (c >= u8(65) and c <= u8(90)) or (c >= u8(48) and c <= u8(57)) or c == u8(45) or c == u8(95)) { return Err(-71) }
+                    out[written] = c
+                    written = written + 1
+                    i = i + 1
+                }
+                cursor = cursor + length
+            }
+        }
+    }
+    if written == 0 { return Err(-71) }
+    let consumed = if after < 0 { cursor } else { after }
+    if consumed != start + size { return Err(-71) }
+    return Ok(written)
+}
+// Validate identity and the complete question before trusting TC or RCODE.
+fn __std_os_dns_check_header(reply: &[u8], n: int, packet: &[u8], question_end: int) -> Result[int, int] {
+    if n > 4096 {return Err(-90)}
+    if n > len(reply) or question_end > len(packet) {return Err(-71)}
+    if question_end < 16 or n < question_end or reply[0] != packet[0] or reply[1] != packet[1] { return Err(-71) }
+    // QR, opcode, TC and RCODE; accept either authoritative or recursive reply.
+    if (i64(reply[2]) & 248) != 128 or reply[4] != 0 or reply[5] != 1 { return Err(-71) }
+    let mut p = 12
+    while p < question_end {
+        let c = i64(reply[clamp(p,0,4095)])
+        let d = i64(packet[clamp(p,0,511)])
+        let lc = if c >= 65 and c <= 90 { c + 32 } else { c }
+        let ld = if d >= 65 and d <= 90 { d + 32 } else { d }
+        if lc != ld { return Err(-71) }
+        p = p + 1
+    }
+    return Ok(0)
+}
+fn __std_os_dns_parse(reply: &[u8], n: int, packet: &[u8], question_end: int, qtype: int, alias: &mut [u8]) -> Result[DnsReply, int] {
+    match __std_os_dns_check_header(reply,n,packet,question_end) {Err(e)=>return Err(e),Ok(_)=>{}}
+    let mut p = question_end
+    if (i64(reply[2]) & 2) != 0 { return Err(-90) }
+    let rcode = i64(reply[3]) & 15
+    if rcode == 3 { return Err(-2) }
+    if rcode == 2 { return Err(-11) }
+    if rcode == 5 { return Err(-13) }
+    if rcode != 0 { return Err(-71) }
+    let encoded = question_end - 4
+    let answers = i64(reply[6]) * 256 + i64(reply[7])
+    let mut a = 0
+    p = question_end
+    while a < answers {
+        // Decode owner name with backward-only compression pointers; compare
+        // canonical ASCII case-insensitively against the question name.
+        let mut q = 12
+        let mut cursor = p
+        let mut after = -1
+        let mut steps = 0
+        let mut equal = true
+        let mut done = false
+        while not done {
+            if cursor < 0 or cursor >= n or steps > 255 { return Err(-71) }
+            steps = steps + 1
+            let byte = i64(reply[clamp(cursor,0,4095)])
+            if byte >= 192 {
+                if cursor + 1 >= n { return Err(-71) }
+                let target = (byte - 192) * 256 + i64(reply[clamp(cursor+1,0,4095)])
+                if target >= cursor { return Err(-71) }
+                if after < 0 { after = cursor + 2 }
+                cursor = target
+            } else {
+                if byte > 63 or cursor + 1 + byte > n { return Err(-71) }
+                if q >= encoded or i64(packet[clamp(q,0,511)]) != byte { equal = false }
+                q = q + 1
+                cursor = cursor + 1
+                if byte == 0 { done = true } else {
+                    let mut k = 0
+                    while k < byte {
+                        let c = i64(reply[clamp(cursor+k,0,4095)])
+                        let d = if q < encoded { i64(packet[clamp(q,0,511)]) } else { -1 }
+                        let lc = if c >= 65 and c <= 90 { c + 32 } else { c }
+                        let ld = if d >= 65 and d <= 90 { d + 32 } else { d }
+                        if lc != ld { equal = false }
+                        q = q + 1
+                        k = k + 1
+                    }
+                    cursor = cursor + byte
+                }
+            }
+        }
+        if q != encoded { equal = false }
+        p = if after < 0 { cursor } else { after }
+        if p + 10 > n { return Err(-71) }
+        let typ = i64(reply[clamp(p,0,4095)])*256+i64(reply[clamp(p+1,0,4095)])
+        let cls = i64(reply[clamp(p+2,0,4095)])*256+i64(reply[clamp(p+3,0,4095)])
+        let size = i64(reply[clamp(p+8,0,4095)])*256+i64(reply[clamp(p+9,0,4095)])
+        p = p + 10
+        if size > n - p { return Err(-71) }
+        if equal and typ == qtype and cls == 1 {
+            if (qtype == 1 and size != 4) or (qtype == 28 and size != 16) {return Err(-71)}
+            let mut high = 0
+            let mut low = 0
+            let mut j = 0
+            while j < size {
+                if size == 16 and j < 8 { high = (high << 8) | i64(reply[clamp(p+j,0,4095)]) } else { low = (low << 8) | i64(reply[clamp(p+j,0,4095)]) }
+                j = j + 1
+            }
+            return Ok(new DnsReply {address:new Ipv6Address {high:high,low:low},alias_length:0})
+        }
+        if equal and typ == 5 and cls == 1 {
+            match __std_os_dns_alias(reply,n,p,size,alias) {
+                Err(e)=>return Err(e),
+                Ok(length)=>return Ok(new DnsReply {address:new Ipv6Address {high:0,low:0},alias_length:length}),
+            }
+        }
+        p = p + size
+        a = a + 1
+    }
+    return Err(-2)
+}
+// Read the exact framed DNS-over-TCP response without assuming a full recv.
+fn __std_os_dns_read_exact(socket: SocketFd, out: &mut [u8], count: int) -> Result[int, int] {
+    let mut used = 0
+    while used < count {
+        match __std_os_socket_recv(socket,out,used,count-used) {
+            Err(e)=>return Err(e),
+            Ok(r)=>{
+                if r.count <= 0 {return Err(-71)}
+                used = used + r.count
+            },
+        }
+    }
+    return Ok(used)
+}
+fn __std_os_dns_tcp_io(socket: SocketFd, packet: &[u8], end: int, qtype: int, alias: &mut [u8]) -> Result[DnsReply, int] {
+    let mut frame:[u8;514]=[u8(0);514]
+    frame[0]=u8(end >> 8)
+    frame[1]=u8(end & 255)
+    let mut i = 0
+    while i < end {
+        frame[clamp(i+2,0,513)] = packet[i]
+        i = i + 1
+    }
+    match __std_os_socket_send_all(socket,&frame,0,end+2) {
+        WriteAllResult::Failed(_,e)=>return Err(e),
+        WriteAllResult::Complete(n)=>{if n != end+2 {return Err(-5)}},
+    }
+    let mut prefix:[u8;2]=[u8(0);2]
+    match __std_os_dns_read_exact(socket,&mut prefix,2) {Err(e)=>return Err(e),Ok(_)=>{}}
+    let length = i64(prefix[0])*256+i64(prefix[1])
+    if length > 4096 {return Err(-90)}
+    if length < 12 {return Err(-71)}
+    let mut reply:[u8;4096]=[u8(0);4096]
+    match __std_os_dns_read_exact(socket,&mut reply,length) {Err(e)=>return Err(e),Ok(_)=>{}}
+    return __std_os_dns_parse(&reply,length,packet,end,qtype,alias)
+}
+fn __std_os_dns_tcp_open4(socket: SocketFd, timeout_ms: int) -> Result[SocketFd, int] {
+    let mut ep = new Ipv4Endpoint {address:u32(0),port:u16(0)}
+    match __std_os_socket_peer_ipv4(socket) {Err(e)=>return Err(e),Ok(x)=>{ep=x}}
+    let mut stream = new SocketFd {value:-1,kind:SocketKind::Stream,family:SocketFamily::Ipv4}
+    match __std_os_socket_open(SocketKind::Stream) {Err(e)=>return Err(e),Ok(x)=>{stream=x}}
+    match __std_os_socket_timeout(stream,SocketTimeout::Send,timeout_ms) {Err(e)=>{match __std_os_socket_close(stream) {Err(c)=>return Err(c),Ok(_)=>{}}
+ return Err(e)},Ok(_)=>{}}
+    match __std_os_socket_connect_ipv4(stream,ep) {Err(e)=>{match __std_os_socket_close(stream) {Err(c)=>return Err(c),Ok(_)=>{}}
+ return Err(e)},Ok(_)=>{}}
+    return Ok(stream)
+}
+fn __std_os_dns_tcp_open6(socket: SocketFd, timeout_ms: int) -> Result[SocketFd, int] {
+    let mut ep = new Ipv6Endpoint {high:0,low:0,port:u16(0),scope_id:u32(0)}
+    match __std_os_socket_peer_ipv6(socket) {Err(e)=>return Err(e),Ok(x)=>{ep=x}}
+    let mut stream = new SocketFd {value:-1,kind:SocketKind::Stream,family:SocketFamily::Ipv6}
+    match __std_os_socket_open_ipv6(SocketKind::Stream) {Err(e)=>return Err(e),Ok(x)=>{stream=x}}
+    match __std_os_socket_timeout(stream,SocketTimeout::Send,timeout_ms) {Err(e)=>{match __std_os_socket_close(stream) {Err(c)=>return Err(c),Ok(_)=>{}}
+ return Err(e)},Ok(_)=>{}}
+    match __std_os_socket_connect_ipv6(stream,ep) {Err(e)=>{match __std_os_socket_close(stream) {Err(c)=>return Err(c),Ok(_)=>{}}
+ return Err(e)},Ok(_)=>{}}
+    return Ok(stream)
+}
+fn __std_os_dns_tcp(socket: SocketFd, packet: &[u8], end: int, qtype: int, timeout_ms: int, alias: &mut [u8]) -> Result[DnsReply, int] {
+    let mut stream = new SocketFd {value:-1,kind:SocketKind::Stream,family:socket.family}
+    if socket.family == SocketFamily::Ipv4 {
+        match __std_os_dns_tcp_open4(socket,timeout_ms) {Err(e)=>return Err(e),Ok(x)=>{stream=x}}
+    } else {
+        match __std_os_dns_tcp_open6(socket,timeout_ms) {Err(e)=>return Err(e),Ok(x)=>{stream=x}}
+    }
+    match __std_os_socket_timeout(stream,SocketTimeout::Receive,timeout_ms) {Err(e)=>{match __std_os_socket_close(stream) {Err(c)=>return Err(c),Ok(_)=>{}}
+ return Err(e)},Ok(_)=>{}}
+    let result = __std_os_dns_tcp_io(stream,packet,end,qtype,alias)
+    match __std_os_socket_close(stream) {Err(e)=>return Err(e),Ok(_)=>{}}
+    return result
+}
+fn __std_os_dns_query(socket: SocketFd, name: &[u8], qtype: int, timeout_ms: int, alias: &mut [u8]) -> Result[DnsReply, int] {
+    if timeout_ms <= 0 or timeout_ms > 2147483647 {return Err(-22)}
+    let mut packet:[u8;512]=[u8(0);512]
+    let mut end = 0
+    match __std_os_dns_encode(name,&mut packet,qtype) {Err(e)=>return Err(e),Ok(n)=>{end=n}}
+    let path:[u8;12]=[u8(47),u8(100),u8(101),u8(118),u8(47),u8(117),u8(114),u8(97),u8(110),u8(100),u8(111),u8(109)]
+    let mut fd = -1
+    match __std_os_open_bytes(&path,OpenMode::ReadOnly) {Err(e)=>return Err(e),Ok(x)=>{fd=x}}
+    let mut random:[u8;2]=[u8(0);2]
+    let read_result=__std_os_read_some(fd,&mut random,0,2)
+    match __std_os_close(fd) {Err(e)=>return Err(e),Ok(_)=>{}}
+    match read_result {Err(e)=>return Err(e),Ok(n)=>{if n != 2 {return Err(-5)}}}
+    packet[0]=random[0]
+    packet[1]=random[1]
+    match __std_os_socket_timeout(socket,SocketTimeout::Receive,timeout_ms) {Err(e)=>return Err(e),Ok(_)=>{}}
+    match __std_os_socket_timeout(socket,SocketTimeout::Send,timeout_ms) {Err(e)=>return Err(e),Ok(_)=>{}}
+    match __std_os_socket_send(socket,&packet,0,end) {Err(e)=>return Err(e),Ok(n)=>{if n != end {return Err(-5)}}}
+    let mut reply:[u8;512]=[u8(0);512]
+    let mut n = 0
+    match __std_os_socket_recv(socket,&mut reply,0,512) {Err(e)=>return Err(e),Ok(r)=>{n=r.count}}
+    if n >= 512 {
+        match __std_os_dns_check_header(&reply,n,&packet,end) {Err(e)=>return Err(e),Ok(_)=>{}}
+        return __std_os_dns_tcp(socket,&packet,end,qtype,timeout_ms,alias)
+    }
+    match __std_os_dns_parse(&reply,n,&packet,end,qtype,alias) {
+        Err(e)=>{if e == -90 {return __std_os_dns_tcp(socket,&packet,end,qtype,timeout_ms,alias)}
+ return Err(e)},
+        Ok(answer)=>return Ok(answer),
+    }
+    return Err(-5)
+}
+// Follow at most eight aliases, querying the same connected resolver for each.
+fn __std_os_dns_follow(socket: SocketFd, name: &[u8], qtype: int, timeout_ms: int) -> Result[Ipv6Address, int] {
+    let mut alias:[u8;253]=[u8(0);253]
+    let mut current:[u8;253]=[u8(0);253]
+    let mut length = len(name)
+    if length > 0 and name[length-1] == u8(46) { length = length - 1 }
+    if length < 1 or length > 253 { return Err(-22) }
+    let mut i = 0
+    while i < length {
+        current[clamp(i,0,252)] = name[i]
+        i = i + 1
+    }
+    let mut depth = 0
+    while depth <= 8 {
+        let view:&[u8] = &current
+        match __std_os_dns_query(socket,view.slice(0,length),qtype,timeout_ms,&mut alias) {
+            Err(e)=>return Err(e),
+            Ok(answer)=>{
+                if answer.alias_length == 0 { return Ok(answer.address) }
+                length = answer.alias_length
+            },
+        }
+        i = 0
+        while i < length {
+            current[clamp(i,0,252)] = alias[clamp(i,0,252)]
+            i = i + 1
+        }
+        depth = depth + 1
+    }
+    return Err(-40)
+}
+fn __std_os_dns_lookup_ipv4(server: Ipv4Endpoint, name: &[u8], timeout_ms: int) -> Result[u32, int] {
+    let mut socket = new SocketFd {value:-1,kind:SocketKind::Datagram,family:SocketFamily::Ipv4}
+    match __std_os_socket_open(SocketKind::Datagram) { Err(e)=>return Err(e), Ok(s)=>{socket = s} }
+    match __std_os_socket_connect_ipv4(socket,server) {
+        Err(e)=>{ match __std_os_socket_close(socket) {Err(c)=>return Err(c),Ok(_)=>{}}
+ return Err(e) },
+        Ok(_)=>{},
+    }
+    match __std_os_dns_follow(socket,name,1,timeout_ms) {
+        Err(e)=>{ match __std_os_socket_close(socket) {Err(c)=>return Err(c),Ok(_)=>{}}
+ return Err(e) },
+        Ok(a)=>{ match __std_os_socket_close(socket) {Err(c)=>return Err(c),Ok(_)=>{}}
+ return Ok(u32(a.low)) },
+    }
+    return Err(-5)
+}
+fn __std_os_dns_lookup_ipv6(server: Ipv6Endpoint, name: &[u8], timeout_ms: int) -> Result[Ipv6Address, int] {
+    let mut socket = new SocketFd {value:-1,kind:SocketKind::Datagram,family:SocketFamily::Ipv6}
+    match __std_os_socket_open_ipv6(SocketKind::Datagram) { Err(e)=>return Err(e), Ok(s)=>{socket = s} }
+    match __std_os_socket_connect_ipv6(socket,server) {
+        Err(e)=>{ match __std_os_socket_close(socket) {Err(c)=>return Err(c),Ok(_)=>{}}
+ return Err(e) },
+        Ok(_)=>{},
+    }
+    let result = __std_os_dns_follow(socket,name,28,timeout_ms)
+    match __std_os_socket_close(socket) {Err(c)=>return Err(c),Ok(_)=>{}}
+    return result
+}
+
+fn __std_os_dns_lookup_ipv4_via_ipv6(server: Ipv6Endpoint, name: &[u8], timeout_ms: int) -> Result[u32, int] {
+    let mut socket = new SocketFd {value:-1,kind:SocketKind::Datagram,family:SocketFamily::Ipv6}
+    match __std_os_socket_open_ipv6(SocketKind::Datagram) { Err(e)=>return Err(e), Ok(s)=>{socket = s} }
+    match __std_os_socket_connect_ipv6(socket,server) {
+        Err(e)=>{ match __std_os_socket_close(socket) {Err(c)=>return Err(c),Ok(_)=>{}}
+ return Err(e) },
+        Ok(_)=>{},
+    }
+    match __std_os_dns_follow(socket,name,1,timeout_ms) {
+        Err(e)=>{ match __std_os_socket_close(socket) {Err(c)=>return Err(c),Ok(_)=>{}}
+ return Err(e) },
+        Ok(a)=>{ match __std_os_socket_close(socket) {Err(c)=>return Err(c),Ok(_)=>{}}
+ return Ok(u32(a.low)) },
+    }
+    return Err(-5)
+}
+
+fn __std_os_dns_lookup_ipv6_via_ipv4(server: Ipv4Endpoint, name: &[u8], timeout_ms: int) -> Result[Ipv6Address, int] {
+    let mut socket = new SocketFd {value:-1,kind:SocketKind::Datagram,family:SocketFamily::Ipv4}
+    match __std_os_socket_open(SocketKind::Datagram) { Err(e)=>return Err(e), Ok(s)=>{socket = s} }
+    match __std_os_socket_connect_ipv4(socket,server) {
+        Err(e)=>{ match __std_os_socket_close(socket) {Err(c)=>return Err(c),Ok(_)=>{}}
+ return Err(e) },
+        Ok(_)=>{},
+    }
+    let result = __std_os_dns_follow(socket,name,28,timeout_ms)
+    match __std_os_socket_close(socket) {Err(c)=>return Err(c),Ok(_)=>{}}
+    return result
+}
+
+
+// Numeric nameserver, as read from resolv.conf; no ownership is attached.
+struct DnsServer { family: SocketFamily, ipv4: u32, high: int, low: int, scope_id: u32, port: u16 }
+fn __std_os_dns_parse_resolver_nth(config: &[u8], wanted: int) -> Result[DnsServer, int] {
+    if wanted < 0 or wanted >= 3 { return Err(-22) }
+    let mut seen = 0
+    let mut line = 0
+    let n = len(config)
+    while line < n {
+        let mut end = line
+        while end < n and config[end] != u8(10) { end = end + 1 }
+        let mut p = line
+        while p < end and (config[p] == u8(32) or config[p] == u8(9)) { p = p + 1 }
+        let word:[u8;10]=[u8(110),u8(97),u8(109),u8(101),u8(115),u8(101),u8(114),u8(118),u8(101),u8(114)]
+        let mut match_word = p + 10 < end
+        let mut j = 0
+        while j < 10 and match_word {
+            if config[p+j] != word[clamp(j,0,9)] { match_word = false }
+            j = j + 1
+        }
+        if match_word {
+            p = p + 10
+            if config[p] == u8(32) or config[p] == u8(9) {
+                while p < end and (config[p] == u8(32) or config[p] == u8(9)) { p = p + 1 }
+                let start = p
+                while p < end and config[p] != u8(32) and config[p] != u8(9) and config[p] != u8(13) and config[p] != u8(35) and config[p] != u8(59) { p = p + 1 }
+                if p > start {
+                    let text = config.slice(start,p)
+                    match __std_os_ipv4_parse(text) {
+                        Ok(ip)=>{
+                            if seen == wanted {return Ok(new DnsServer {family:SocketFamily::Ipv4,ipv4:ip,high:0,low:0,scope_id:u32(0),port:u16(53)})}
+                            seen = seen + 1
+                        },
+                        Err(_)=>{},
+                    }
+                    match __std_os_ipv6_parse(text) {
+                        Ok(ip)=>{
+                            if seen == wanted {return Ok(new DnsServer {family:SocketFamily::Ipv6,ipv4:u32(0),high:ip.high,low:ip.low,scope_id:u32(0),port:u16(53)})}
+                            seen = seen + 1
+                        },
+                        Err(_)=>{},
+                    }
+                }
+            }
+        }
+        line = end + 1
+    }
+    return Err(-2)
+}
+fn __std_os_dns_parse_resolver_config(config: &[u8]) -> Result[DnsServer, int] {
+    return __std_os_dns_parse_resolver_nth(config,0)
+}
+// Read bounded config; never silently treat a truncated file as complete.
+fn __std_os_dns_system_resolver() -> Result[DnsServer, int] {
+    let path:[u8;16]=[u8(47),u8(101),u8(116),u8(99),u8(47),u8(114),u8(101),u8(115),u8(111),u8(108),u8(118),u8(46),u8(99),u8(111),u8(110),u8(102)]
+    let mut fd = -1
+    match __std_os_open_bytes(&path,OpenMode::ReadOnly) {Err(e)=>return Err(e),Ok(x)=>{fd=x}}
+    let mut buf:[u8;4097]=[u8(0);4097]
+    let mut used = 0
+    let mut error = 0
+    let mut done = false
+    while not done and used < 4097 {
+        match __std_os_read_some(fd,&mut buf,used,4097-used) {
+            Err(e)=>{error=e
+                done=true},
+            Ok(n)=>{if n == 0 {done=true} else {used=used+n}},
+        }
+    }
+    match __std_os_close(fd) {Err(e)=>return Err(e),Ok(_)=>{}}
+    if error < 0 {return Err(error)}
+    if used > 4096 {return Err(-7)}
+    let view:&[u8] = &buf
+    return __std_os_dns_parse_resolver_config(view.slice(0,used))
+}
+// Query one configured numeric endpoint, keeping address and transport families independent.
+fn __std_os_dns_server_query(server: DnsServer, name: &[u8], qtype: int, timeout_ms: int, port: u16) -> Result[Ipv6Address, int] {
+    if server.family == SocketFamily::Ipv4 {
+        let endpoint = new Ipv4Endpoint {address:server.ipv4,port:port}
+        if qtype == 1 {
+            match __std_os_dns_lookup_ipv4(endpoint,name,timeout_ms) {
+                Err(e)=>return Err(e),
+                Ok(a)=>return Ok(new Ipv6Address {high:0,low:i64(a)}),
+            }
+        }
+        return __std_os_dns_lookup_ipv6_via_ipv4(endpoint,name,timeout_ms)
+    }
+    let endpoint = new Ipv6Endpoint {high:server.high,low:server.low,scope_id:server.scope_id,port:port}
+    if qtype == 1 {
+        match __std_os_dns_lookup_ipv4_via_ipv6(endpoint,name,timeout_ms) {
+            Err(e)=>return Err(e),
+            Ok(a)=>return Ok(new Ipv6Address {high:0,low:i64(a)}),
+        }
+    }
+    return __std_os_dns_lookup_ipv6(endpoint,name,timeout_ms)
+}
+// Up to three usable nameservers in file order; NXDOMAIN is terminal.
+fn __std_os_dns_config_exact(config: &[u8], name: &[u8], qtype: int, timeout_ms: int, port: u16) -> Result[Ipv6Address, int] {
+    if timeout_ms <= 0 or timeout_ms > 2147483647 or port == u16(0) {return Err(-22)}
+    let mut index = 0
+    let mut last_error = -2
+    while index < 3 {
+        let mut server = new DnsServer {family:SocketFamily::Ipv4,ipv4:u32(0),high:0,low:0,scope_id:u32(0),port:u16(53)}
+        match __std_os_dns_parse_resolver_nth(config,index) {
+            Err(e)=>{if e == -2 {return Err(last_error)}
+ return Err(e)},
+            Ok(s)=>{server=s},
+        }
+        match __std_os_dns_server_query(server,name,qtype,timeout_ms,port) {
+            Ok(a)=>return Ok(a),
+            Err(e)=>{
+                // Transient resolver/network failures may be tried at the next server.
+                if e != -11 and e != -111 and e != -113 and e != -101 and e != -110 and e != -13 and e != -71 {return Err(e)}
+                last_error=e
+            },
+        }
+        index=index+1
+    }
+    return Err(last_error)
+}
+struct DnsSearchPolicy { start: int, end: int, limit: int, ndots: int }
+fn __std_os_dns_space(c: u8) -> bool { return c == u8(32) or c == u8(9) or c == u8(13) }
+// Last search/domain directive wins; default ndots is one, bounded to 15.
+fn __std_os_dns_config_policy(config: &[u8]) -> DnsSearchPolicy {
+    let mut start = 0
+    let mut stop = 0
+    let mut limit = 0
+    let mut ndots = 1
+    let mut line = 0
+    let n = len(config)
+    while line < n {
+        let mut end = line
+        while end < n and config[end] != u8(10) and config[end] != u8(35) and config[end] != u8(59) { end = end + 1 }
+        let mut p = line
+        while p < end and __std_os_dns_space(config[p]) { p = p + 1 }
+        let first = p
+        while p < end and not __std_os_dns_space(config[p]) { p = p + 1 }
+        let size = p - first
+        let mut search = false
+        let mut domain = false
+        let mut options = false
+        if size == 6 {
+            search = config[first] == u8(115) and config[first+1] == u8(101) and config[first+2] == u8(97) and config[first+3] == u8(114) and config[first+4] == u8(99) and config[first+5] == u8(104)
+            domain = config[first] == u8(100) and config[first+1] == u8(111) and config[first+2] == u8(109) and config[first+3] == u8(97) and config[first+4] == u8(105) and config[first+5] == u8(110)
+        }
+        if size == 7 {
+            options = config[first] == u8(111) and config[first+1] == u8(112) and config[first+2] == u8(116) and config[first+3] == u8(105) and config[first+4] == u8(111) and config[first+5] == u8(110) and config[first+6] == u8(115)
+        }
+        while p < end and __std_os_dns_space(config[p]) { p = p + 1 }
+        if search or domain {
+            start = p
+            stop = end
+            limit = if search { 6 } else { 1 }
+        }
+        if options {
+            while p < end {
+                while p < end and __std_os_dns_space(config[p]) { p = p + 1 }
+                let token = p
+                while p < end and not __std_os_dns_space(config[p]) { p = p + 1 }
+                if p - token > 6 and config[token] == u8(110) and config[token+1] == u8(100) and config[token+2] == u8(111) and config[token+3] == u8(116) and config[token+4] == u8(115) and config[token+5] == u8(58) {
+                    let mut i = token + 6
+                    let mut value = 0
+                    let mut valid = true
+                    while i < p {
+                        let c = i64(config[i])
+                        if c < 48 or c > 57 {valid = false} else {if value < 15 {value = value * 10 + c - 48}}
+                        if value > 15 {value = 15}
+                        i = i + 1
+                    }
+                    if valid {ndots = value}
+                }
+            }
+        }
+        while end < n and config[end] != u8(10) { end = end + 1 }
+        line = end + 1
+    }
+    return new DnsSearchPolicy {start:start,end:stop,limit:limit,ndots:ndots}
+}
+// Search candidates only after NXDOMAIN/NODATA; transport failures propagate.
+fn __std_os_dns_config_search(config: &[u8], name: &[u8], qtype: int, timeout_ms: int, port: u16) -> Result[Ipv6Address, int] {
+    if timeout_ms <= 0 or timeout_ms > 2147483647 or port == u16(0) {return Err(-22)}
+    let mut length = len(name)
+    if length == 0 {return Err(-22)}
+    let absolute = name[length-1] == u8(46)
+    if absolute {length = length - 1}
+    if length < 1 or length > 253 {return Err(-22)}
+    let mut packet:[u8;512]=[u8(0);512]
+    match __std_os_dns_encode(name.slice(0,length),&mut packet,qtype) {Err(e)=>return Err(e),Ok(_)=>{}}
+    if absolute {return __std_os_dns_config_exact(config,name.slice(0,length),qtype,timeout_ms,port)}
+    let policy = __std_os_dns_config_policy(config)
+    let mut dots = 0
+    let mut i = 0
+    while i < length {if name[i] == u8(46) {dots=dots+1}
+ i=i+1}
+    let tried_absolute = dots >= policy.ndots
+    if tried_absolute {
+        match __std_os_dns_config_exact(config,name,qtype,timeout_ms,port) {
+            Ok(a)=>return Ok(a),
+            Err(e)=>{if e != -2 {return Err(e)}},
+        }
+    }
+    let mut candidate:[u8;253]=[u8(0);253]
+    i = 0
+    while i < length {candidate[clamp(i,0,252)]=name[i]
+ i=i+1}
+    let mut p = policy.start
+    let mut used = 0
+    while p < policy.end and used < policy.limit {
+        while p < policy.end and __std_os_dns_space(config[p]) {p=p+1}
+        let token = p
+        while p < policy.end and not __std_os_dns_space(config[p]) {p=p+1}
+        if p > token {
+            let mut suffix = p - token
+            if config[p-1] == u8(46) {suffix=suffix-1}
+            if suffix > 0 and length + 1 + suffix <= 253 {
+                candidate[clamp(length,0,252)]=u8(46)
+                i = 0
+                while i < suffix {candidate[clamp(length+1+i,0,252)]=config[token+i]
+ i=i+1}
+                let bytes:&[u8] = &candidate
+                let domain = bytes.slice(0,length+1+suffix)
+                let mut valid = true
+                match __std_os_dns_encode(domain,&mut packet,qtype) {Err(_)=>{valid=false},Ok(_)=>{}}
+                if valid {
+                    match __std_os_dns_config_exact(config,domain,qtype,timeout_ms,port) {
+                        Ok(a)=>return Ok(a),
+                        Err(e)=>{if e != -2 {return Err(e)}},
+                    }
+                }
+            }
+            used=used+1
+        }
+    }
+    if not tried_absolute {return __std_os_dns_config_exact(config,name,qtype,timeout_ms,port)}
+    return Err(-2)
+}
+
+fn __std_os_dns_config_lookup_ipv4(config: &[u8], name: &[u8], timeout_ms: int, port: u16) -> Result[u32, int] {
+    match __std_os_dns_config_search(config,name,1,timeout_ms,port) {
+        Err(e)=>return Err(e),
+        Ok(a)=>return Ok(u32(a.low)),
+    }
+    return Err(-5)
+}
+fn __std_os_dns_config_lookup_ipv6(config: &[u8], name: &[u8], timeout_ms: int, port: u16) -> Result[Ipv6Address, int] {
+    return __std_os_dns_config_search(config,name,28,timeout_ms,port)
+}
+// A fresh bounded config read for each system lookup; no hidden persistent cache.
+fn __std_os_dns_system_query(name: &[u8], qtype: int, timeout_ms: int) -> Result[Ipv6Address, int] {
+    let path:[u8;16]=[u8(47),u8(101),u8(116),u8(99),u8(47),u8(114),u8(101),u8(115),u8(111),u8(108),u8(118),u8(46),u8(99),u8(111),u8(110),u8(102)]
+    let mut fd = -1
+    match __std_os_open_bytes(&path,OpenMode::ReadOnly) {Err(e)=>return Err(e),Ok(x)=>{fd=x}}
+    let mut buf:[u8;4097]=[u8(0);4097]
+    let mut used = 0
+    let mut error = 0
+    let mut done = false
+    while not done and used < 4097 {
+        match __std_os_read_some(fd,&mut buf,used,4097-used) {
+            Err(e)=>{error=e
+ done=true},
+            Ok(n)=>{if n == 0 {done=true} else {used=used+n}},
+        }
+    }
+    match __std_os_close(fd) {Err(e)=>return Err(e),Ok(_)=>{}}
+    if error < 0 {return Err(error)}
+    if used > 4096 {return Err(-7)}
+    let view:&[u8] = &buf
+    return __std_os_dns_config_search(view.slice(0,used),name,qtype,timeout_ms,u16(53))
+}
+
+fn __std_os_dns_system_lookup_ipv4(name: &[u8], timeout_ms: int) -> Result[u32, int] {
+    match __std_os_dns_system_query(name,1,timeout_ms) {Err(e)=>return Err(e),Ok(a)=>return Ok(u32(a.low))}
+    return Err(-5)
+}
+fn __std_os_dns_system_lookup_ipv6(name: &[u8], timeout_ms: int) -> Result[Ipv6Address, int] {
+    return __std_os_dns_system_query(name,28,timeout_ms)
+}
+
+// Bounded /etc/hosts-style lookups. Name matching is ASCII case-insensitive.
+fn __std_os_hosts_name_equal(a: &[u8], b: &[u8]) -> bool {
+    let mut na = len(a)
+    let mut nb = len(b)
+    if na > 0 and a[na-1] == u8(46) { na = na - 1 }
+    if nb > 0 and b[nb-1] == u8(46) { nb = nb - 1 }
+    if na == 0 or na != nb { return false }
+    let mut i = 0
+    while i < na {
+        let x = i64(a[i])
+        let y = i64(b[i])
+        let lx = if x >= 65 and x <= 90 { x + 32 } else { x }
+        let ly = if y >= 65 and y <= 90 { y + 32 } else { y }
+        if lx != ly { return false }
+        i = i + 1
+    }
+    return true
+}
+fn __std_os_hosts_lookup(config: &[u8], name: &[u8], family: int) -> Result[Ipv6Address, int] {
+    if len(name) < 1 or len(name) > 254 { return Err(-22) }
+    let mut line = 0
+    let n = len(config)
+    while line < n {
+        let mut end = line
+        while end < n and config[end] != u8(10) and config[end] != u8(35) { end = end + 1 }
+        let mut p = line
+        while p < end and (config[p] == u8(32) or config[p] == u8(9) or config[p] == u8(13)) { p = p + 1 }
+        let start = p
+        while p < end and config[p] != u8(32) and config[p] != u8(9) and config[p] != u8(13) { p = p + 1 }
+        let address_end = p
+        let mut found = false
+        while p < end {
+            while p < end and (config[p] == u8(32) or config[p] == u8(9) or config[p] == u8(13)) { p = p + 1 }
+            let token = p
+            while p < end and config[p] != u8(32) and config[p] != u8(9) and config[p] != u8(13) { p = p + 1 }
+            if p > token and __std_os_hosts_name_equal(config.slice(token,p),name) { found = true }
+        }
+        if found and address_end > start {
+            let address = config.slice(start,address_end)
+            if family == 4 {
+                match __std_os_ipv4_parse(address) {
+                    Ok(value)=>return Ok(new Ipv6Address {high:0,low:i64(value)}),
+                    Err(_)=>{},
+                }
+            } else {
+                match __std_os_ipv6_parse(address) {
+                    Ok(value)=>return Ok(value),
+                    Err(_)=>{},
+                }
+            }
+        }
+        // If '#' terminated the content, skip the rest of that physical line.
+        while end < n and config[end] != u8(10) { end = end + 1 }
+        line = end + 1
+    }
+    return Err(-2)
+}
+fn __std_os_hosts_lookup_ipv4(config: &[u8], name: &[u8]) -> Result[u32, int] {
+    match __std_os_hosts_lookup(config,name,4) {Err(e)=>return Err(e),Ok(a)=>return Ok(u32(a.low))}
+    return Err(-5)
+}
+fn __std_os_hosts_lookup_ipv6(config: &[u8], name: &[u8]) -> Result[Ipv6Address, int] {
+    return __std_os_hosts_lookup(config,name,6)
+}
+fn __std_os_hosts_system_lookup(name: &[u8], family: int) -> Result[Ipv6Address, int] {
+    let path:[u8;10]=[u8(47),u8(101),u8(116),u8(99),u8(47),u8(104),u8(111),u8(115),u8(116),u8(115)]
+    let mut fd = -1
+    match __std_os_open_bytes(&path,OpenMode::ReadOnly) {Err(e)=>return Err(e),Ok(x)=>{fd=x}}
+    let mut buf:[u8;16385]=[u8(0);16385]
+    let mut used = 0
+    let mut error = 0
+    let mut done = false
+    while not done and used < 16385 {
+        match __std_os_read_some(fd,&mut buf,used,16385-used) {
+            Err(e)=>{error=e
+                done=true},
+            Ok(n)=>{if n == 0 {done=true} else {used=used+n}},
+        }
+    }
+    match __std_os_close(fd) {Err(e)=>return Err(e),Ok(_)=>{}}
+    if error < 0 {return Err(error)}
+    if used > 16384 {return Err(-7)}
+    let view:&[u8] = &buf
+    return __std_os_hosts_lookup(view.slice(0,used),name,family)
+}
+// These are explicit file-then-DNS APIs, not an implementation of NSS.
+fn __std_os_resolve_system_ipv4(name: &[u8], timeout_ms: int) -> Result[u32, int] {
+    if timeout_ms <= 0 or timeout_ms > 2147483647 {return Err(-22)}
+    match __std_os_ipv4_parse(name) {Ok(a)=>return Ok(a),Err(_)=>{}}
+    match __std_os_hosts_system_lookup(name,4) {
+        Ok(a)=>return Ok(u32(a.low)),
+        Err(e)=>{if e != -2 {return Err(e)}},
+    }
+    return __std_os_dns_system_lookup_ipv4(name,timeout_ms)
+}
+fn __std_os_resolve_system_ipv6(name: &[u8], timeout_ms: int) -> Result[Ipv6Address, int] {
+    if timeout_ms <= 0 or timeout_ms > 2147483647 {return Err(-22)}
+    match __std_os_ipv6_parse(name) {Ok(a)=>return Ok(a),Err(_)=>{}}
+    match __std_os_hosts_system_lookup(name,6) {
+        Ok(a)=>return Ok(a),
+        Err(e)=>{if e != -2 {return Err(e)}},
+    }
+    return __std_os_dns_system_lookup_ipv6(name,timeout_ms)
+}
+
+// Descriptor-only user-namespace extended attributes. FDs are borrowed.
+enum XattrSetMode { Upsert, Create, Replace }
+struct XattrName { offset: int, length: int, next_offset: int }
+fn __std_os_xattr_get(fd: int, name: &[u8], output: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(name) < 6 or len(name) > 255 {return Err(-22)}
+    let mut copy: [u8;255] = [u8(0);255]
+    for i in 0..len(name) {copy[clamp(i,0,254)] = name[i]}
+    let view: &[u8] = &copy
+    let status = linux_host_xattr_get(bytes_as_str(view.slice(0,len(name))), output, fd)
+    if status < 0 {return Err(status)}
+    return Ok(status)
+}
+fn __std_os_xattr_set(fd: int, name: &[u8], value: &[u8], mode: XattrSetMode) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let flags = match mode { XattrSetMode::Upsert => 0, XattrSetMode::Create => 1, XattrSetMode::Replace => 2 }
+    let status = linux_host_xattr_set(bytes_as_str(name), value, fd, flags)
+    if status < 0 {return Err(status)}
+    return Ok(0)
+}
+fn __std_os_xattr_remove(fd: int, name: &[u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let status = linux_host_xattr_remove(bytes_as_str(name), fd)
+    if status < 0 {return Err(status)}
+    return Ok(0)
+}
+fn __std_os_xattr_list(fd: int, output: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let status = linux_host_xattr_list(fd,output)
+    if status < 0 {return Err(status)}
+    return Ok(status)
+}
+fn __std_os_xattr_list_next(data: &[u8], used: int, offset: int) -> Result[XattrName, int] {
+    __std_os_linux_file_guard()
+    if used < 0 or used > len(data) or offset < 0 or offset >= used {return Err(-22)}
+    let mut end = offset
+    while end < used and data[end] != 0 {end = end + 1}
+    if end == offset or end == used {return Err(-22)}
+    return Ok(new XattrName {offset:offset,length:end-offset,next_offset:end+1})
+}
+
+// Inotify descriptors and watch numbers are copyable values, not linear owners.
+struct Inotify { value: int }
+struct InotifyWatch { value: int, source: int }
+enum InotifyInterest { All, Changes, CreateDelete, Move, Access, Modify, Attributes, Close }
+enum InotifyEventKind { Access, Modify, Attributes, CloseWrite, CloseNoWrite, Open, MovedFrom, MovedTo, Create, Delete, DeleteSelf, MoveSelf, Unmount, QueueOverflow, Ignored, IsDirectory }
+struct InotifyEvent { watch: int, mask: int, cookie: int, name_offset: int, name_length: int, next_offset: int }
+fn __std_os_inotify_open() -> Result[Inotify, int] {
+    __std_os_linux_file_guard()
+    let fd = linux_host_inotify_open(0)
+    if fd < 0 { return Err(fd) }
+    return Ok(new Inotify {value:fd})
+}
+fn __std_os_inotify_add(handle: Inotify, path: &[u8], interest: InotifyInterest) -> Result[InotifyWatch, int] {
+    __std_os_linux_file_guard()
+    if handle.value < 0 or handle.value > 2147483647 { return Err(-22) }
+    if len(path) == 0 or len(path) > 4095 { return Err(-22) }
+    let mask = match interest {
+        InotifyInterest::All => 4095,
+        InotifyInterest::Changes => 4046,
+        InotifyInterest::CreateDelete => 768,
+        InotifyInterest::Move => 192,
+        InotifyInterest::Access => 1,
+        InotifyInterest::Modify => 2,
+        InotifyInterest::Attributes => 4,
+        InotifyInterest::Close => 24,
+    }
+    let wd = linux_host_inotify_add(bytes_as_str(path), handle.value, mask)
+    if wd < 0 { return Err(wd) }
+    return Ok(new InotifyWatch {value:wd, source:handle.value})
+}
+fn __std_os_inotify_remove(handle: Inotify, watch: InotifyWatch) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if handle.value < 0 or handle.value > 2147483647 or watch.source != handle.value { return Err(-22) }
+    let status = linux_host_inotify_remove(handle.value, watch.value)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+fn __std_os_inotify_read(handle: Inotify, output: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(output) < 272 { return Err(-22) }
+    return __std_os_read_some(handle.value,output,0,len(output))
+}
+fn __std_os_inotify_le32(data: &[u8], at: int) -> int {
+    return i64(data[at]) | (i64(data[at+1]) << 8) | (i64(data[at+2]) << 16) | (i64(data[at+3]) << 24)
+}
+fn __std_os_inotify_next(data: &[u8], used: int, offset: int) -> Result[InotifyEvent, int] {
+    __std_os_linux_file_guard()
+    if used < 0 or used > len(data) or offset < 0 or offset > used { return Err(-22) }
+    if used - offset < 16 { return Err(-22) }
+    let wd = __std_os_inotify_le32(data,offset)
+    let mask = __std_os_inotify_le32(data,offset+4)
+    let cookie = __std_os_inotify_le32(data,offset+8)
+    let name_bytes = __std_os_inotify_le32(data,offset+12)
+    if name_bytes > used - offset - 16 or name_bytes % 4 != 0 { return Err(-22) }
+    let mut name_len = 0
+    if name_bytes > 0 {
+        while name_len < name_bytes and data[offset+16+name_len] != 0 { name_len = name_len + 1 }
+        if name_len == name_bytes { return Err(-22) }
+    }
+    let mut signed_wd = wd
+    if wd >= 2147483648 { signed_wd = wd - 4294967296 }
+    return Ok(new InotifyEvent {watch:signed_wd, mask:mask, cookie:cookie, name_offset:offset+16, name_length:name_len, next_offset:offset+16+name_bytes})
+}
+fn __std_os_inotify_event_is(event: InotifyEvent, kind: InotifyEventKind) -> bool {
+    __std_os_linux_file_guard()
+    let bit = match kind {
+        InotifyEventKind::Access => 1, InotifyEventKind::Modify => 2,
+        InotifyEventKind::Attributes => 4, InotifyEventKind::CloseWrite => 8,
+        InotifyEventKind::CloseNoWrite => 16, InotifyEventKind::Open => 32,
+        InotifyEventKind::MovedFrom => 64, InotifyEventKind::MovedTo => 128,
+        InotifyEventKind::Create => 256, InotifyEventKind::Delete => 512,
+        InotifyEventKind::DeleteSelf => 1024, InotifyEventKind::MoveSelf => 2048,
+        InotifyEventKind::Unmount => 8192, InotifyEventKind::QueueOverflow => 16384,
+        InotifyEventKind::Ignored => 32768, InotifyEventKind::IsDirectory => 1073741824,
+    }
+    return (event.mask & bit) != 0
+}
+fn __std_os_inotify_close(handle: Inotify) -> Result[int, int] { return __std_os_close(handle.value) }
+
+// Sealed-by-default memfd: the name is a bounded diagnostic label, not a path.
+// MemFile is a copied descriptor value, not an exactly-once linear owner.
+struct MemFile { value: int }
+enum MemSeal { PreventFurtherSeals, PreventShrink, PreventGrow, PreventWrite, PreventFutureWrite }
+fn __std_os_memfd_open(name: &[u8]) -> Result[MemFile, int] {
+    __std_os_linux_file_guard()
+    if len(name) > 249 { return Err(-22) }
+    let fd = linux_host_memfd_create(bytes_as_str(name))
+    if fd < 0 { return Err(fd) }
+    return Ok(new MemFile {value:fd})
+}
+fn __std_os_memfd_read(file: MemFile, out: &mut [u8], offset: int, count: int) -> Result[int, int] {
+    return __std_os_read_some(file.value,out,offset,count)
+}
+fn __std_os_memfd_write(file: MemFile, data: &[u8], offset: int, count: int) -> Result[int, int] {
+    return __std_os_write_some(file.value,data,offset,count)
+}
+fn __std_os_memfd_seek(file: MemFile, offset: int, origin: SeekOrigin) -> Result[int, int] {
+    return __std_os_seek(file.value,offset,origin)
+}
+fn __std_os_memfd_set_len(file: MemFile, size: int) -> Result[int, int] {
+    return __std_os_truncate(file.value,size)
+}
+fn __std_os_memfd_seals(file: MemFile) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if file.value < 0 or file.value > 2147483647 {return Err(-22)}
+    let status = linux_host_memfd_get_seals(file.value)
+    if status < 0 {return Err(status)}
+    return Ok(status)
+}
+fn __std_os_memfd_add_seal(file: MemFile, seal: MemSeal) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if file.value < 0 or file.value > 2147483647 {return Err(-22)}
+    let bit = match seal { MemSeal::PreventFurtherSeals => 1, MemSeal::PreventShrink => 2, MemSeal::PreventGrow => 4, MemSeal::PreventWrite => 8, MemSeal::PreventFutureWrite => 16 }
+    let status = linux_host_memfd_add_seal(file.value,bit)
+    if status < 0 {return Err(status)}
+    return Ok(0)
+}
+fn __std_os_memfd_close(file: MemFile) -> Result[int, int] { return __std_os_close(file.value) }
 
 // Minimal typed eventfd counter/semaphore. Read/write use private initialized
 // eight-byte slices through existing checked host I/O; no u64 kernel pointer.
@@ -979,6 +2387,23 @@ fn __std_os_eventfd_open(mode: EventFdMode, initial: u32) -> Result[EventFd, int
     let fd = linux_host_eventfd_open(i64(initial), raw_mode)
     if fd < 0 { return Err(fd) }
     return Ok(new EventFd { value: fd })
+}
+// Atomic EFD_NONBLOCK at creation; no exposed raw flags.
+fn __std_os_eventfd_open_nonblocking(mode: EventFdMode, initial: u32) -> Result[EventFd, int] {
+    __std_os_linux_file_guard()
+    let raw_mode = match mode { EventFdMode::Counter => 2, EventFdMode::Semaphore => 3 }
+    let fd = linux_host_eventfd_open(i64(initial), raw_mode)
+    if fd < 0 { return Err(fd) }
+    return Ok(new EventFd { value: fd })
+}
+// O_NONBLOCK is shared by duplicated descriptors/open-file-description aliases.
+fn __std_os_eventfd_nonblocking(event: EventFd, enabled: bool) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if event.value < 0 or event.value > 2147483647 { return Err(-22) }
+    let enabled_value = if enabled { 1 } else { 0 }
+    let status = linux_host_socket_nonblocking(event.value, enabled_value)
+    if status < 0 { return Err(status) }
+    return Ok(0)
 }
 fn __std_os_eventfd_read(event: EventFd) -> Result[u64, int] {
     __std_os_linux_file_guard()
@@ -1018,6 +2443,11 @@ fn __std_os_current_pid() -> ProcessId {
     return new ProcessId { value: getpid() }
 }
 fn __std_os_process_id_value(pid: ProcessId) -> int { return pid.value }
+// Numeric validation only: neither an existence check nor a process capability.
+fn __std_os_process_id_from_int(value: int) -> Result[ProcessId, int] {
+    if value <= 0 or value > 2147483647 { return Err(-22) }
+    return Ok(new ProcessId { value: value })
+}
 fn __std_os_signal_number(signal: Signal) -> int {
     return match signal {
         Signal::Hangup => 1,
@@ -1057,6 +2487,30 @@ fn __std_os_pidfd_send_signal(pidfd: PidFd, signal: Signal) -> Result[int, int] 
 }
 fn __std_os_pidfd_close(pidfd: PidFd) -> Result[int, int] {
     return __std_os_close(pidfd.value)
+}
+// Append one non-NUL byte argument to a packed argv prefix. Validate all
+// lengths, the existing terminator and the entry limit before any mutation.
+fn __std_os_argv_append(data: &mut [u8], used: int, argument: &[u8]) -> Result[int, int] {
+    if used < 0 or used > len(data) { return Err(-22) }
+    if used > 65536 { return Err(-7) }
+    if used > 0 and data[used - 1] != 0 { return Err(-22) }
+    if len(argument) >= len(data) - used { return Err(-7) }
+    if len(argument) >= 65536 - used { return Err(-7) }
+    let mut entries = 0
+    for i in 0..used { if data[i] == 0 { entries = entries + 1 } }
+    if entries >= 4096 { return Err(-7) }
+    // Snapshot the input before publishing any writes: callers may pass
+    // overlapping slices, including one starting before the output view.
+    let mut snapshot: [u8; 65536] = [u8(0); 65536]
+    for i in 0..len(argument) {
+        let byte = argument[i]
+        if byte == 0 { return Err(-22) }
+        snapshot[i & 65535] = byte
+    }
+    for i in 0..len(argument) { data[used + i] = snapshot[i & 65535] }
+    let end = used + len(argument)
+    data[end] = u8(0)
+    return Ok(end + 1)
 }
 fn __std_os_run(path: &[u8], arguments: &[u8], stdin_fd: int, stdout_fd: int, stderr_fd: int) -> Result[ProcessStatus, int] {
     __std_os_linux_file_guard()

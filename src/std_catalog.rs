@@ -347,6 +347,7 @@ pub const STD_OS_CONSTS: &[&str] = &[
     "SIGUNUSED",
     "SIGRTMIN",
     "SIGRTMAX",
+    "CLOCK_REALTIME",
     "CLOCK_MONOTONIC",
     "CLOCK_BOOTTIME",
     "AF_UNIX",
@@ -3293,8 +3294,8 @@ pure fn __std_fmt_max_int_digits(radix: int, digits: int) -> int {
         name: "mem",
         category: "Systems & OS",
         summary: "Passable allocator policy for fallible owned buffers",
-        exported_types: &["Allocator", "MappedPages", "PageAccess", "PageUnmapResult"],
-        exported_fns: &["map_pages", "protect_pages", "unmap_pages", "mapped_len", "mapped_read", "mapped_write", "system_allocator", "failing_allocator", "limited_allocator",
+        exported_types: &["Allocator", "MappedPages", "PageAccess", "PageAdvice", "PageUnmapResult"],
+        exported_fns: &["map_pages", "protect_pages", "unmap_pages", "mapped_len", "mapped_read", "mapped_write", "advise_pages", "system_allocator", "failing_allocator", "limited_allocator",
                         "allocator_kind", "allocator_limit", "allocator_valid", "allocate", "resize",
                         "fixed_pool_allocator", "buddy_pool_allocator", "arena_allocator", "freelist_allocator", "pool_init", "pool_alloc", "pool_free", "pool_read_or", "pool_write", "arena_init", "arena_alloc", "arena_pop", "arena_reset", "arena_read_or", "arena_write", "region_init", "region_alloc", "region_alloc_zeroed", "region_free", "region_free_clear", "region_size", "region_capacity", "region_free_words", "region_reset", "region_resize", "region_read_or", "region_write"],
         exported_consts: &[],
@@ -3303,6 +3304,7 @@ pure fn __std_fmt_max_int_digits(radix: int, digits: int) -> int {
 // This value has no mutable state and may be copied, passed, or stored.
 struct Allocator { kind: int, max_words: int }
 enum PageAccess { None, Read, ReadWrite }
+enum PageAdvice { Normal, Random, Sequential }
 enum PageUnmapResult { Unmapped, Failed(MappedPages, int) }
 pure fn __std_mem_system_allocator() -> Allocator { return new Allocator {kind: 1, max_words: 0} }
 pure fn __std_mem_failing_allocator() -> Allocator { return new Allocator {kind: 2, max_words: 0} }
@@ -4759,9 +4761,9 @@ pure fn __std_posix_wifexited(status: int) -> bool { return (status & 127) == 0 
     StdModuleSpec {
         name: "os",
         category: "Systems & OS",
-        summary: "Versioned Linux UAPI constants plus checked Linux x86-64 file, time, bounded polling, IPv4/Unix-stream sockets, eventfd IPC, pidfd process references and synchronous process/signal wrappers; no raw syscall executor",
-        exported_types: &["OpenMode", "SeekOrigin", "WriteAllResult", "Clock", "Timespec", "PollInterest", "PollResult", "SocketKind", "SocketFamily", "SocketOption", "SocketFd", "SocketPair", "Ipv4Endpoint", "SocketRead", "EventFdMode", "EventFd", "ProcessId", "PidFd", "Signal", "ProcessStatus"],
-        exported_fns: &["linux_sys_write", "linux_sys_exit_group", "prot_rw", "open_bytes", "open_dir_bytes", "read_some", "write_some", "write_all", "close", "seek", "truncate", "fstat_raw", "read_dir", "clock_gettime", "poll_one", "poll_many", "socket_open", "socket_connect_ipv4", "socket_bind_ipv4", "socket_listen", "socket_accept", "socket_pair", "socket_option", "socket_send", "socket_recv", "socket_close", "eventfd_open", "eventfd_read", "eventfd_write", "eventfd_close", "current_pid", "process_id_value", "send_signal", "pidfd_open", "pidfd_process_id", "pidfd_send_signal", "pidfd_close", "run"],
+        summary: "Versioned Linux UAPI constants plus checked Linux x86-64 file, time, bounded polling, IPv4/IPv6/Unix-stream sockets, eventfd/memfd/inotify IPC, descriptor xattrs, pidfd process references and synchronous process/signal wrappers; no raw syscall executor",
+        exported_types: &["OpenMode", "SeekOrigin", "WriteAllResult", "Clock", "Timespec", "PollInterest", "PollResult", "SocketKind", "SocketFamily", "SocketOption", "SocketExtraOption", "SocketShutdown", "SocketTimeout", "MulticastAction", "SocketIpOption", "SocketFd", "SocketPair", "Ipv4Endpoint", "Ipv6Address", "Ipv6Endpoint", "DnsServer", "SocketRead", "DatagramRead4", "DatagramRead6", "XattrSetMode", "XattrName", "Inotify", "InotifyWatch", "InotifyInterest", "InotifyEventKind", "InotifyEvent", "MemFile", "MemSeal", "EventFdMode", "EventFd", "ProcessId", "PidFd", "Signal", "ProcessStatus"],
+        exported_fns: &["linux_sys_write", "linux_sys_exit_group", "prot_rw", "open_bytes", "open_dir_bytes", "create_new_bytes", "rename_new_bytes", "mkdir_bytes", "unlink_bytes", "remove_dir_bytes", "lstat_raw", "read_some", "write_some", "write_all", "close", "seek", "truncate", "fstat_raw", "read_dir", "clock_gettime", "sleep_ms", "poll_one", "poll_many", "ipv4_parse", "ipv6_parse", "ipv4_format", "ipv6_format", "dns_lookup_ipv4", "dns_lookup_ipv6", "dns_lookup_ipv4_via_ipv6", "dns_lookup_ipv6_via_ipv4", "dns_parse_resolver_config", "dns_config_lookup_ipv4", "dns_config_lookup_ipv6", "dns_system_resolver", "dns_system_lookup_ipv4", "dns_system_lookup_ipv6", "hosts_lookup_ipv4", "hosts_lookup_ipv6", "resolve_system_ipv4", "resolve_system_ipv6", "socket_open", "socket_open_ipv6", "socket_connect_ipv4", "socket_bind_ipv4", "socket_connect_ipv6", "socket_bind_ipv6", "socket_local_ipv4", "socket_peer_ipv4", "socket_local_ipv6", "socket_peer_ipv6", "socket_listen", "socket_accept", "socket_pair", "socket_option", "socket_extra_option", "socket_send", "socket_send_to_ipv4", "socket_send_to_ipv6", "socket_recv_from_ipv4", "socket_recv_from_ipv6", "socket_recv", "socket_send_all", "socket_shutdown", "socket_nonblocking", "socket_timeout", "socket_error", "socket_disconnect", "socket_multicast_ipv4", "socket_multicast_ipv6", "socket_multicast_interface_ipv4", "socket_multicast_interface_ipv6", "socket_ip_option", "socket_close", "xattr_get", "xattr_set", "xattr_remove", "xattr_list", "xattr_list_next", "inotify_open", "inotify_add", "inotify_remove", "inotify_read", "inotify_next", "inotify_event_is", "inotify_close", "memfd_open", "memfd_read", "memfd_write", "memfd_seek", "memfd_set_len", "memfd_seals", "memfd_add_seal", "memfd_close", "eventfd_open", "eventfd_open_nonblocking", "eventfd_nonblocking", "eventfd_read", "eventfd_write", "eventfd_close", "current_pid", "process_id_value", "process_id_from_int", "send_signal", "pidfd_open", "pidfd_process_id", "pidfd_send_signal", "pidfd_close", "argv_append", "run"],
         exported_consts: STD_OS_CONSTS,
         golda_source: include_str!("../runtime/std_os_linux.gld"),
     },

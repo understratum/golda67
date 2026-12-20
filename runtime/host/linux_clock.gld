@@ -12,7 +12,7 @@ fn host_clock_now(clock: HostClock) -> Result[int, int] {
 
 test "R1 checked clock rejects unknown clocks and short storage before writing" {
     let mut bytes: [u8; 16] = [u8(90); 16]
-    assert(host_clock_read(0, &mut bytes) == -22)
+    assert(host_clock_read(-1, &mut bytes) == -22)
     assert(host_clock_read(4294967297, &mut bytes) == -22)
     assert(host_clock_read(1, (&mut bytes).slice(0, 15)) == -22)
     for i in 0..16 { assert(bytes[i] == 90) }

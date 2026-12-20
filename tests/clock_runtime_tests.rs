@@ -71,7 +71,7 @@ assert(host_clock_decode(bytes.slice(7,39),16).unwrap_or(-1)>=0)
 }}
 for i in 0..7{{assert(bytes[i]==90)}}
 for i in 23..64{{assert(bytes[i]==90)}}
-for bad in -2..7{{if bad!=1{{assert(host_clock_read(bad,bytes)==-22)}}}}
+for bad in -2..7{{if bad!=0 and bad!=1{{assert(host_clock_read(bad,bytes)==-22)}}}}
 assert(host_clock_read(4294967297,bytes)==-22)
 assert(host_clock_read(4294967303,bytes)==-22)
 assert(host_clock_read(1,bytes.slice(0,0))==-22)

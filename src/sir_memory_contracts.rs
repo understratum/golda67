@@ -676,7 +676,8 @@ impl Run<'_,'_,'_>{
                         let count=if sum{if d.len.is_none(){None}else{d.bytes}}else{Some(u64::from(*elem_size))};
                         if write{if b.number.zip(d.len).is_some_and(|(n,len)|n>=0&&(n as u64)<len){self.write(state,a,offset,count);}self.store_payload(state,a,offset,count,args[2],false);Argument::default()}else{self.read(g.f,state,a,offset,count,check)?;self.payload(g.f,state,a,offset,count,check)?}}
                 },
-                StdFn::HostCreateNew|StdFn::HostRenameNew=>{
+                StdFn::HostXattrRemove|StdFn::HostInotifyAdd=>{self.read(g.f,state,args[0],None,None,check)?;Argument::default()},
+                StdFn::HostMemfdCreate|StdFn::HostCreateNew|StdFn::HostRenameNew=>{
                     // Synchronous path lookup writes filesystem state, not
                     // caller memory; fd/status is not a borrow of path bytes.
                     for input in &args {self.read(g.f,state,*input,None,None,check)?;}
@@ -699,15 +700,21 @@ impl Run<'_,'_,'_>{
                     self.read(g.f,state,input,None,None,check)?;
                     Argument::default()
                 },
-                StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketRecv=>{
+                StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv=>{
                     let target=args[1];let Some(d)=target.descriptor else{return Ok(None);};
                     if check {
-                        d.access(1,matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketRecv)).map_err(|m|err(g.f,m))?;
+                        d.access(1,matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv)).map_err(|m|err(g.f,m))?;
                         if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"host bulk I/O requires u8 encoding"));}
                     }
-                    if *func==StdFn::HostLstat {self.read(g.f,state,a,None,None,check)?;}
+                    if matches!(func,StdFn::HostLstat|StdFn::HostXattrGet|StdFn::HostXattrSet) {self.read(g.f,state,a,None,None,check)?;}
+                    if matches!(func,StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom) {
+                        let addr=args[4];let Some(d)=addr.descriptor else{return Ok(None);};
+                        if check {d.access(1,*func==StdFn::HostSocketRecvFrom).map_err(|m|err(g.f,m))?;if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"socket address requires u8 encoding"));}}
+                        self.read(g.f,state,addr,None,None,check)?;
+                        if *func==StdFn::HostSocketRecvFrom {self.store_payload(state,addr,None,None,Argument::default(),false);}
+                    }
                     self.read(g.f,state,target,None,None,check)?;
-                    if matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketRecv) {self.store_payload(state,target,None,None,Argument::default(),false);}
+                    if matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv) {self.store_payload(state,target,None,None,Argument::default(),false);}
                     Argument::default()
                 },
                 StdFn::SharedRead {..}=>{self.read(g.f,state,a,Some(0),Some(8),check)?;self.payload(g.f,state,a,Some(0),Some(8),check)?},

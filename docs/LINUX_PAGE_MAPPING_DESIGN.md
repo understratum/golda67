@@ -6,7 +6,7 @@
 
 ## 1. Граница этапа
 
-Первый вариант — anonymous private memory mapping для Linux host programs на x86-64, AArch64 и RISC-V64 с отдельным syscall lowering для каждой ABI. Не включать file-backed mappings, fixed-address placement, arbitrary flags, executable memory, huge pages, shared mappings, user-provided integer addresses, `madvise` или syscall passthrough. `madvise` сознательно не предоставляется в этом increment; возвращаться к нему следует только с отдельным advice-specific contract, после согласования discard/visibility semantics и тестов. Отдельные existing APIs не переиспользуются как притворная замена:
+Первый вариант — anonymous private memory mapping для Linux host programs на x86-64, AArch64 и RISC-V64 с отдельным syscall lowering для каждой ABI. Не включать file-backed mappings, fixed-address placement, arbitrary flags, executable memory, huge pages, shared mappings, user-provided integer addresses или syscall passthrough. Типизированный `advise_pages` предоставляется только для Linux x86-64 и только для трёх недеструктивных подсказок. Отдельные existing APIs не переиспользуются как притворная замена:
 
 - `OwnedBuf` — линейный word-oriented владелец, используемый allocator API; его ABI/header и `buf_*` contract не равны произвольному page mapping.
 - `SchedMmap` — внутренний Linux x86-64 scheduler primitive; он выдаёт integer address для runtime, не безопасный пользовательский owner.
@@ -18,6 +18,8 @@
 
 ```golda
 enum PageAccess { None, Read, ReadWrite }
+enum PageAdvice { Normal, Random, Sequential }
+fn advise_pages(mapping: MappedPages, advice: PageAdvice) -> int
 
 fn map_pages(bytes: int, status: &mut [int]) -> MappedPages
 fn protect_pages(mapping: MappedPages, access: PageAccess,
@@ -38,17 +40,18 @@ fn mapped_write(mapping: MappedPages, offset: int, value: int) -> int
 
 **Реализованный контракт:** `unmap_pages` возвращает tagged result: `Unmapped` при успехе (без owner) либо `Failed(MappedPages, errno)` при ошибке (с восстановленным owner). Линейный `MappedPages` допускается как payload только в этом системном tagged union; матчинг перемещает owner из активного варианта, а скрытый payload другого варианта проверяется как empty и потребляется внутренним `DropEmptyMappedPages`. Ветки с игнорированием owner (`_`) и повторным использованием moved result отклоняются.
 
-Native tests проверяют `Unmapped` на реальном успешном `munmap`, а `Failed` — через синтетический tagged value с реальным owner: это exercise-ит передачу owner/errno и последующий cleanup. Валидный opaque owner не позволяет надёжно вызвать ошибку Linux `munmap` извне, поэтому фактический kernel-error branch проверяется компиляцией/lowering и отдельно симуляцией error variant, а не искусственным повреждением mapping.
+Native tests проверяют успех `munmap` и ветвь ошибки через test-only ptrace injection: syscall пропускается, возвращается `-EIO`, owner восстанавливается и повторно освобождается. Это детерминированная имитация syscall error, не реальный kernel отказ.
 
 `MappedPages` должен быть новый непрозрачный линейный тип языка, не `int`, не `OwnedBuf` и не обычный struct с копируемым адресом. Его physical representation и descriptor provenance контролируются compiler/runtime. На первой версии не выдавать raw pointer или slice из mapping; byte read/write helpers дают bounded access с учётом текущей защиты. Bulk views можно добавить отдельно после borrow/access-mode design.
 
-`PageAccess` — закрытая typed policy. Набор значений: `None`, `Read`, `ReadWrite`. `Write` без `Read` не экспортируется; `Execute` и W+X не экспортируются. Typed `madvise` wrapper отсутствует намеренно: `std.os.SYS_MADVISE` остаётся только compile-time UAPI number; syscall executor не экспортируется.
+`PageAccess` — закрытая typed policy. Набор значений: `None`, `Read`, `ReadWrite`. `Write` без `Read` не экспортируется; `Execute` и W+X не экспортируются. `PageAdvice` содержит только `Normal`, `Random`, `Sequential`; другие значения и числовые policy не принимаются. `std.os.SYS_MADVISE` остаётся только номером; syscall executor не экспортируется.
 
 ## 3. Ownership и ошибки
 
 - `map_pages` принимает **логический byte length** `bytes > 0`. `status[0]` — `0` при успехе или отрицательный Linux errno. Остальные элементы status не трогаются. `status` должен быть инициализированным writable `&mut [int]` длиной не менее 1; неверный status — проверяемая ошибка программы.
 - Успешный map возвращает ровно одного живого `MappedPages`. При неуспехе возвращается нулевой/empty owner, который безопасно можно передать `unmap_pages`; он не владеет mapping. Для ошибки округления размера возвращается `-EOVERFLOW`; неверный `bytes` — `-EINVAL`; реальная ошибка ОС сохраняется как `-errno`.
 - `protect_pages` **потребляет** старый owner и возвращает новый owner даже при ошибке. При успешном syscall metadata permission state меняется, `status[0] = 0`; при ошибке permission state и mapping остаются прежними, в status — исходный `-errno`. Всегда использовать только возвращённый owner. Старые views (когда они появятся) инвалидируются переходом.
+- `advise_pages` заимствует owner без передачи владения; возвращает 0 или исходный отрицательный errno, empty owner даёт `-EINVAL`. Подсказка применяется ко всему округлённому payload, не к metadata; она не меняет права или содержимое. Kernel вправе игнорировать hint. Syscall не повторяется автоматически. `DONTNEED`, `FREE` и прочие виды advice не доступны.
 - `unmap_pages` потребляет owner. При успехе возвращает `PageUnmapResult::Unmapped` без owner; при ошибке — `PageUnmapResult::Failed(owner, -errno)`. Cleanup error не должен маскироваться, а восстановленный owner можно повторно передать допустимому cleanup пути.
 - Нельзя runtime сделать «double free» безопасным просто проверкой байтов в уже unmapped memory. Защиту даёт линейная проверка: повторное использование перемещённого owner отклоняется verifier-ом; empty owner — единственное освобождаемое отсутствие mapping. Negative compiler test обязателен.
 - Результат `mapped_read` имеет раздельные byte/error варианты: EOF к mapping access не относится; все значения `0..255` остаются данными. Offset вне logical length → `Err(-EINVAL)`, read без `Read` capability → `Err(-EACCES)`.
@@ -109,4 +112,4 @@ Implementation должна отделить runtime metadata (логическ�
 
 ## 7. Оставшаяся работа
 
-Остаются отдельные quality gates: получить native или эмулируемое execution evidence для AArch64/RISC-V64 и усилить deterministic kernel-error-path testing для protect/unmap. Пока такого evidence нет, архитектуры честно описываются как cross-target compiled, не native-tested. `madvise` и произвольный syscall интерфейс остаются вне публичного API.
+AArch64/RISC-V64 остаются экспериментальными: cross-compiled, не native-tested; `advise_pages` на них не поддерживается (E0902). File-backed/shared/fixed/executable mappings и произвольный syscall интерфейс остаются вне публичного API.

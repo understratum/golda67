@@ -428,7 +428,7 @@ impl Model<'_,'_> {
                     }
                     // The full initialized byte view is required even for read:
                     // EOF/error/short read must NOT initialize the untouched tail.
-                    StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketRecv=>{if check{self.require_bytes(state,val(state,&args[1]),None,None)?;if *func==StdFn::HostLstat {self.require_bytes(state,val(state,&args[0]),None,None)?;}}},
+                    StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv=>{if check{self.require_bytes(state,val(state,&args[1]),None,None)?;if matches!(func,StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom) {self.require_bytes(state,val(state,&args[4]),None,None)?;}if matches!(func,StdFn::HostLstat|StdFn::HostXattrGet|StdFn::HostXattrSet) {self.require_bytes(state,val(state,&args[0]),None,None)?;}}},
                     // Metadata/address construction does not read payload.
                     StdFn::SretBorrow|StdFn::SharedBorrow|StdFn::SliceFromArray|StdFn::SliceFromBuf|StdFn::SliceSubslice {..}|StdFn::StrSlice|StdFn::SliceLen|StdFn::StrLen|StdFn::Len|StdFn::BufLen|StdFn::FatPtrMake|StdFn::FatPtrRawPtr|StdFn::FatPtrRawLen|StdFn::BlackBox|StdFn::DmaSubmit|StdFn::DmaComplete|StdFn::TryResizeBuf|StdFn::EmptyBuf|StdFn::AllocBuf|StdFn::DmaAlloc|StdFn::SchedFree=>{},
                     _=>if check{for arg in args {let value=val(state,arg);if value.descriptor.is_some(){self.require_bytes(state,value,None,None)?;}}},
@@ -899,7 +899,11 @@ impl Model<'_,'_> {
                             value.descriptor=Some(d.subslice(state.values[self.id(&args[1])].number,state.values[self.id(&args[2])].number,self.id(e)));
                         }
                     }
-                    SirExpr::StdCall {func:func @ (StdFn::HostCreateNew|StdFn::HostRenameNew|StdFn::HostOpen|StdFn::HostOpenDir|StdFn::HostMkdir|StdFn::HostRemove|StdFn::HostRename|StdFn::HostChmod|StdFn::StrByteAt|StdFn::StrEq|StdFn::StrStartsWith|StdFn::StrEndsWith|StdFn::StrContains|StdFn::StrFind|StdFn::StrCountByte|StdFn::StrIsAscii|StdFn::StrHash64|StdFn::StrParseInt|StdFn::StrParseFloat),args}=>{
+                    SirExpr::StdCall {func:StdFn::AdvisePages,..}=>{
+                        // A syscall status is an integer, not mapping authority.
+                        value=Value {reads:trace.0,moves:trace.1,..Value::default()};
+                    }
+                    SirExpr::StdCall {func:func @ (StdFn::HostXattrRemove|StdFn::HostInotifyAdd|StdFn::HostMemfdCreate|StdFn::HostCreateNew|StdFn::HostRenameNew|StdFn::HostOpen|StdFn::HostOpenDir|StdFn::HostMkdir|StdFn::HostRemove|StdFn::HostRename|StdFn::HostChmod|StdFn::StrByteAt|StdFn::StrEq|StdFn::StrStartsWith|StdFn::StrEndsWith|StdFn::StrContains|StdFn::StrFind|StdFn::StrCountByte|StdFn::StrIsAscii|StdFn::StrHash64|StdFn::StrParseInt|StdFn::StrParseFloat),args}=>{
                         for (kind,arg) in func.signature().arguments.iter().zip(args) {if *kind==crate::intrinsic_contracts::ArgKind::Str {
                             let input=state.values[self.id(arg)];
                             if check {let d=input.descriptor.ok_or_else(||error(self.f,"string observer lacks byte descriptor"))?;d.access(1,false).map_err(|m|error(self.f,m))?;if d.encoding!=Encoding::Bytes{return Err(error(self.f,"string observer encoding mismatch"));}}
@@ -948,18 +952,34 @@ impl Model<'_,'_> {
                         // pointer escape survives the synchronous exec/wait boundary.
                         value=Value {reads:trace.0,moves:trace.1,..Value::default()};
                     }
-                    SirExpr::StdCall {func:func @ (StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketRecv),args}=>{
+                    SirExpr::StdCall {func:func @ (StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv),args}=>{
+                        if matches!(func,StdFn::HostXattrGet|StdFn::HostXattrSet) && check {
+                            let input=state.values[self.id(&args[0])];
+                            let d=input.descriptor.ok_or_else(||error(self.f,"xattr name lacks descriptor"))?;
+                            if input.invalid||input.unproved_address {return Err(error(self.f,"xattr name lacks live checked bytes"));}
+                            d.access(1,false).map_err(|m|error(self.f,m))?;
+                            if d.encoding!=Encoding::Bytes{return Err(error(self.f,"xattr name encoding mismatch"));}
+                        }
                         let target=state.values[self.id(&args[1])];
                         if check {
                             if target.invalid||target.unproved_address{return Err(error(self.f,"host bulk I/O lacks a live checked byte descriptor"));}
                             let d=target.descriptor.ok_or_else(||error(self.f,"host bulk I/O lacks a byte descriptor"))?;
-                            d.access(1,matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketRecv)).map_err(|m|error(self.f,m))?;
+                            d.access(1,matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv)).map_err(|m|error(self.f,m))?;
                             if d.encoding!=Encoding::Integer(false,8){return Err(error(self.f,"host bulk I/O cannot reinterpret non-u8 storage"));}
-                            if matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketRecv)&&d.object&frozen!=0{return Err(error(self.f,"host read targets a frozen shared object"));}
+                            if matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv)&&d.object&frozen!=0{return Err(error(self.f,"host read targets a frozen shared object"));}
                         }
+                        if matches!(func,StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom) && check {
+                            let address=state.values[self.id(&args[4])];
+                            if address.invalid||address.unproved_address{return Err(error(self.f,"socket address lacks live checked bytes"));}
+                            let d=address.descriptor.ok_or_else(||error(self.f,"socket address lacks descriptor"))?;
+                            d.access(1,*func==StdFn::HostSocketRecvFrom).map_err(|m|error(self.f,m))?;
+                            if *func==StdFn::HostSocketRecvFrom && d.object&frozen!=0{return Err(error(self.f,"socket address targets a frozen shared object"));}
+                            if d.encoding!=Encoding::Integer(false,8){return Err(error(self.f,"socket address requires u8 encoding"));}
+                        }
+                        if *func==StdFn::HostSocketRecvFrom {let address=state.values[self.id(&args[4])];self.write(state,Self::memory_places(address),Value::default(),check)?;}
                         // Partial external writes kill numeric/payload precision,
                         // not initialization facts or the original allocation.
-                        if matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketRecv){self.write(state,Self::memory_places(target),Value::default(),check)?;}
+                        if matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv){self.write(state,Self::memory_places(target),Value::default(),check)?;}
                         value=Value {reads:trace.0,moves:trace.1,..Value::default()};
                     }
                     SirExpr::StdCall {func:func @ (StdFn::SliceSet {..}|StdFn::BufWrite|StdFn::DmaWrite|StdFn::AtomicStore|StdFn::AtomicFetchAdd|StdFn::AtomicCas|StdFn::BufCopy|StdFn::BufFill),args}=>{
