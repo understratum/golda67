@@ -1,0 +1,842 @@
+# Сопоставление Zig `std.os.linux` и Golda — Linux x86-64
+
+Источник перечня — фрагмент, присланный пользователем в обсуждении; версия Zig и заголовков в нём не указана. Имена вручную перенесены в генератор [`tools/zig_linux_comparison.py`](../tools/zig_linux_comparison.py); это снимок именно перечня, а не полный каталог Zig или подтверждение версии. Подсчёт совместимости по строкам некорректен.
+
+Статусы: **частично** — ограниченный аналог/семейство, не идентичный ABI; **нет** — в проверенном публичном каталоге `std.os` нет указанной поверхности (другие модули могли не проверяться); **только внутреннее использование** — инвентаризация нашла runtime-путь, не публичный аналог; **сознательно не предоставляется** — зафиксированное текущее решение, а не утверждение о вечном запрете. Имена одинаковых констант помечены **частично**, поскольку их значения с версией Zig из фрагмента независимо не сверены. Статус «есть аналог» требует проверки семантики, ABI и ошибок и здесь не выставляется автоматически.
+
+Проверены регистрация и константы [`src/std_catalog.rs`](../src/std_catalog.rs), фасад [`runtime/std_os_linux.gld`](../runtime/std_os_linux.gld), [контракты](LINUX_WRAPPER_CONTRACTS.md) и [инвентаризация syscall](LINUX_SYSCALL_INVENTORY.md). Последняя отражает только Linux UAPI 6.1.174; более новые имена не считаются невозможными на Linux. В перечне Zig встречаются структуры, функции и глобальные значения; совпадение имени не доказывает одинаковое поведение. `std.mem` указан явно, когда аналог расположен вне `std.os`.
+
+## Функции
+| Zig | Статус | Аналог или ограничение | Код / основание |
+|---|---|---|---|
+| `CPU_COUNT` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `accept` | частично | `socket_accept`; только IPv4/IPv6 stream, CLOEXEC, адрес peer не возвращается | [socket_accept](../runtime/std_os_linux.gld#L1240); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `accept4` | частично | `socket_accept`; только IPv4/IPv6 stream, фиксированный CLOEXEC; flags не принимаются | [socket_accept](../runtime/std_os_linux.gld#L1240); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `access` | нет | ACCESS: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `acct` | сознательно не предоставляется | ACCT: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `bind` | частично | `socket_bind_ipv4/socket_bind_ipv6`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_bind_ipv4](../runtime/std_os_linux.gld#L1175), [socket_bind_ipv6](../runtime/std_os_linux.gld#L1161); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `bpf` | сознательно не предоставляется | BPF: Нет общего API: verifier, privileges и typed memory policy; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `brk` | сознательно не предоставляется | BRK: Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `cachestat` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `capget` | нет | CAPGET: Capability query: typed kernel-versioned records and explicit permission contract; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `capset` | сознательно не предоставляется | CAPSET: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `chdir` | сознательно не предоставляется | CHDIR: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `chmod` | частично | CHMOD: std.fs.host_chmod; классификация инвентаря H, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `chown` | сознательно не предоставляется | CHOWN: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `chroot` | сознательно не предоставляется | CHROOT: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `clock_getres` | нет | CLOCK_GETRES: Нет clock_getres; clock_gettime поддерживает realtime/monotonic/boottime; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `clock_gettime` | частично | `clock_gettime`; только realtime/monotonic/boottime; Timespec Golda | [clock_gettime](../runtime/std_os_linux.gld#L864); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `clock_nanosleep` | частично | `sleep_ms`; только относительный sleep_ms, без clockid/absolute/remain | [sleep_ms](../runtime/std_os_linux.gld#L935); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `clock_settime` | сознательно не предоставляется | CLOCK_SETTIME: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `clone` | сознательно не предоставляется | CLONE: Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `clone2` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `clone5` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `close` | частично | `std.os.close`; нужна отдельная проверка совпадения семантики | [close](../runtime/std_os_linux.gld#L811); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `close_range` | только внутреннее использование | CLOSE_RANGE: process runner sets CLOEXEC; классификация инвентаря I, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `connect` | частично | `socket_connect_ipv4/socket_connect_ipv6`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_connect_ipv4](../runtime/std_os_linux.gld#L1168), [socket_connect_ipv6](../runtime/std_os_linux.gld#L1154); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `copy_file_range` | нет | COPY_FILE_RANGE: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `create` | частично | `create_new_bytes`; O_EXCL/O_NOFOLLOW, mode 0600; не общий creat | [create_new_bytes](../runtime/std_os_linux.gld#L736); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `dup` | нет | DUP: FD lifecycle: dup/pipe with linear owners, CLOEXEC and rollback; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `dup2` | только внутреннее использование | DUP2: process runner stdio setup; классификация инвентаря I, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `dup3` | нет | DUP3: FD lifecycle: dup/pipe with linear owners, CLOEXEC and rollback; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `epoll_create` | сознательно не предоставляется | EPOLL_CREATE: Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement); No wrapper; prefer future CLOEXEC epoll_create1 design; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `epoll_create1` | нет | EPOLL_CREATE1: Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `epoll_ctl` | нет | EPOLL_CTL: Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `epoll_pwait` | нет | EPOLL_PWAIT: Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `epoll_wait` | нет | EPOLL_WAIT: Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `errno` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `eventfd` | частично | `eventfd_open/eventfd_open_nonblocking`; закрытые режимы counter/semaphore; фиксированный CLOEXEC | [eventfd_open](../runtime/std_os_linux.gld#L2384), [eventfd_open_nonblocking](../runtime/std_os_linux.gld#L2392); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `execve` | частично | `run`; синхронный run; нет произвольного envp | [run](../runtime/std_os_linux.gld#L2515); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `execveat` | нет | EXECVEAT: Child lifecycle: owned child, exec failure, reap and cancellation contract; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `exit` | сознательно не предоставляется | EXIT: Thread exit or thread-directed legacy signal lacks a safe thread lifecycle contract; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `exit_group` | частично | `exit intrinsic`; встроенный exit; отдельный syscall wrapper не предоставляется | [исходник](../src/std_catalog.rs); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `faccessat` | нет | FACCESSAT: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `fadvise` | нет | FADVISE64: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `fallocate` | нет | FALLOCATE: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `fanotify_init` | сознательно не предоставляется | FANOTIFY_INIT: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `fanotify_mark` | сознательно не предоставляется | FANOTIFY_MARK: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `fchdir` | сознательно не предоставляется | FCHDIR: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `fchmod` | нет | FCHMOD: Paths and metadata: byte paths, dirfd ownership and typed flags/records; std.fs.chmod handles path, not owned FD semantics; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `fchmodat` | нет | FCHMODAT: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `fchmodat2` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `fchown` | нет | FCHOWN: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `fchownat` | нет | FCHOWNAT: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `fcntl` | частично | FCNTL: std.os.memfd_seals/memfd_add_seal; std.os.socket_nonblocking/eventfd_nonblocking; process runner validates/duplicates descriptors; классификация инвентаря W, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `fdatasync` | нет | FDATASYNC: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `fgetxattr` | частично | `xattr_get`; только имена user.* и буферы до 65536 байт | [xattr_get](../runtime/std_os_linux.gld#L2225); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `flistxattr` | частично | `xattr_list`; буфер до 65536 байт; возвращает видимые namespaces | [xattr_list](../runtime/std_os_linux.gld#L2248); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `flock` | нет | FLOCK: FD notifications/locking: linear owner, event record parser and cleanup; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `fork` | частично | `run`; синхронный run; собственный код в дочернем процессе не возвращается | [run](../runtime/std_os_linux.gld#L2515); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `fremovexattr` | частично | `xattr_remove`; только имена user.* | [xattr_remove](../runtime/std_os_linux.gld#L2242); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `fsconfig` | сознательно не предоставляется | FSCONFIG: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `fsetxattr` | частично | `xattr_set`; только имена user.* и закрытый XattrSetMode | [xattr_set](../runtime/std_os_linux.gld#L2235); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `fsmount` | сознательно не предоставляется | FSMOUNT: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `fsopen` | сознательно не предоставляется | FSOPEN: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `fspick` | сознательно не предоставляется | FSPICK: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `fsync` | нет | FSYNC: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `ftruncate` | частично | `truncate`; проверяемый неотрицательный размер и FD | [truncate](../runtime/std_os_linux.gld#L830); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `futex` | нет | FUTEX: Memory/IPC: linear owner, layout, sharing and synchronization contract; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `futex2_requeue` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `futex2_wait` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `futex2_waitv` | нет | FUTEX_WAITV: Memory/IPC: linear owner, layout, sharing and synchronization contract; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `futex2_wake` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `futex_3arg` | нет | FUTEX: Memory/IPC: linear owner, layout, sharing and synchronization contract; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `futex_4arg` | нет | FUTEX: Memory/IPC: linear owner, layout, sharing and synchronization contract; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `futimens` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `getcpu` | нет | GETCPU: System information: bounded initialized output and typed records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `getcwd` | нет | GETCWD: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `getdents` | частично | `read_dir`; getdents64, сырые байты, не старый ABI getdents | [read_dir](../runtime/std_os_linux.gld#L846); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `getdents64` | частично | `read_dir`; getdents64, сырые байты; разбор записей отдельно | [read_dir](../runtime/std_os_linux.gld#L846); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `getegid` | нет | GETEGID: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `geteuid` | нет | GETEUID: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `getgid` | нет | GETGID: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `getgroups` | нет | GETGROUPS: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `getitimer` | сознательно не предоставляется | GETITIMER: Process-wide signal/clock state or callback ABI not safely modeled; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `getpeername` | частично | `socket_peer_ipv4/socket_peer_ipv6`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_peer_ipv4](../runtime/std_os_linux.gld#L1206), [socket_peer_ipv6](../runtime/std_os_linux.gld#L1224); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `getpgid` | нет | GETPGID: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `getpid` | частично | `current_pid`; номинальный ProcessId | [current_pid](../runtime/std_os_linux.gld#L2441); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `getppid` | нет | GETPPID: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `getrandom` | нет | GETRANDOM: System information: bounded initialized output and typed records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `getresgid` | нет | GETRESGID: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `getresuid` | нет | GETRESUID: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `getrlimit` | нет | GETRLIMIT: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `getrusage` | нет | GETRUSAGE: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `getsid` | нет | GETSID: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `getsockname` | частично | `socket_local_ipv4/socket_local_ipv6`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_local_ipv4](../runtime/std_os_linux.gld#L1197), [socket_local_ipv6](../runtime/std_os_linux.gld#L1215); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `getsockopt` | частично | `socket_error`; доступен только SO_ERROR, чтение сбрасывает ошибку | [socket_error](../runtime/std_os_linux.gld#L1419); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `gettid` | нет | GETTID: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `gettimeofday` | сознательно не предоставляется | GETTIMEOFDAY: Legacy time interface: prefer typed clock and wait operations; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `getuid` | нет | GETUID: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `getxattr` | нет | GETXATTR: Filesystem attributes: bounded byte buffers, capability and flags policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `inotify_add_watch` | частично | `inotify_add`; закрытый набор масок и байтовый путь | [inotify_add](../runtime/std_os_linux.gld#L2275); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `inotify_init1` | частично | `inotify_open`; фиксированный CLOEXEC и NONBLOCK | [inotify_open](../runtime/std_os_linux.gld#L2269); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `inotify_rm_watch` | частично | `inotify_remove`; проверка source FD; копии watch могут устареть | [inotify_remove](../runtime/std_os_linux.gld#L2293); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `io_uring_enter` | сознательно не предоставляется | IO_URING_ENTER: Нет общего API: shared rings и ownership; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `io_uring_register` | сознательно не предоставляется | IO_URING_REGISTER: Нет общего API: registered resources и ownership; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `io_uring_setup` | сознательно не предоставляется | IO_URING_SETUP: Нет общего API: shared rings и ownership; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `ioctl` | сознательно не предоставляется | IOCTL: Нет общего API: device-specific layout и request encoding; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `kill` | частично | `send_signal`; только положительный ProcessId и закрытый Signal | [send_signal](../runtime/std_os_linux.gld#L2467); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `lchown` | нет | LCHOWN: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `lgetxattr` | нет | LGETXATTR: Filesystem attributes: bounded byte buffers, capability and flags policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `link` | нет | LINK: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `linkat` | нет | LINKAT: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `listen` | частично | `socket_listen`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_listen](../runtime/std_os_linux.gld#L1233); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `listxattr` | нет | LISTXATTR: Filesystem attributes: bounded byte buffers, capability and flags policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `llistxattr` | нет | LLISTXATTR: Filesystem attributes: bounded byte buffers, capability and flags policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `llseek` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `lremovexattr` | нет | LREMOVEXATTR: Filesystem attributes: bounded byte buffers, capability and flags policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `lseek` | частично | `seek`; только три SeekOrigin и проверяемый FD | [seek](../runtime/std_os_linux.gld#L818); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `lsetxattr` | нет | LSETXATTR: Filesystem attributes: bounded byte buffers, capability and flags policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `madvise` | частично | `std.mem.advise_pages`; только Normal/Random/Sequential и весь owner | [std.mem](../src/std_catalog.rs); [mapping](LINUX_PAGE_MAPPING_DESIGN.md) |
+| `map_shadow_stack` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `memfd_create` | частично | `memfd_open`; фиксированные CLOEXEC и ALLOW_SEALING; имя ограничено | [memfd_open](../runtime/std_os_linux.gld#L2346); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `mincore` | нет | MINCORE: Memory/IPC: linear owner, layout, sharing and synchronization contract; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `mkdir` | частично | `mkdir_bytes`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [mkdir_bytes](../runtime/std_os_linux.gld#L748); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `mkdirat` | нет | MKDIRAT: Paths and metadata: byte paths, dirfd ownership and typed flags/records; std.fs.mkdir exists for path/mode; no arbitrary dirfd; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `mknod` | сознательно не предоставляется | MKNOD: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `mknodat` | сознательно не предоставляется | MKNODAT: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `mlock` | нет | MLOCK: Memory mapping extension: typed owner, ranges and kernel error transitions; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `mlock2` | нет | MLOCK2: Memory mapping extension: typed owner, ranges and kernel error transitions; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `mlockall` | сознательно не предоставляется | MLOCKALL: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `mmap` | частично | `std.mem.map_pages`; только анонимные private pages, линейный owner; нет адреса или fd | [std.mem](../src/std_catalog.rs); [mapping](LINUX_PAGE_MAPPING_DESIGN.md) |
+| `mount` | сознательно не предоставляется | MOUNT: Нет общего API: privileges, namespaces и platform policy; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `mount_setattr` | сознательно не предоставляется | MOUNT_SETATTR: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `move_mount` | сознательно не предоставляется | MOVE_MOUNT: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `mprotect` | частично | `std.mem.protect_pages`; закрытые PageAccess и операция на всём owner | [std.mem](../src/std_catalog.rs); [mapping](LINUX_PAGE_MAPPING_DESIGN.md) |
+| `mremap` | сознательно не предоставляется | MREMAP: Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `mseal` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `msync` | нет | MSYNC: Memory/IPC: linear owner, layout, sharing and synchronization contract; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `munlock` | нет | MUNLOCK: Memory mapping extension: typed owner, ranges and kernel error transitions; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `munlockall` | сознательно не предоставляется | MUNLOCKALL: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `munmap` | частично | `std.mem.unmap_pages`; потребляет линейный owner; ошибка возвращает его обратно | [std.mem](../src/std_catalog.rs); [mapping](LINUX_PAGE_MAPPING_DESIGN.md) |
+| `name_to_handle_at` | сознательно не предоставляется | NAME_TO_HANDLE_AT: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `nanosleep` | частично | `sleep_ms`; только sleep_ms, без точности наносекунд и remain | [sleep_ms](../runtime/std_os_linux.gld#L935); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `open` | частично | `open_bytes`; только три OpenMode, байтовый путь до 4095 без NUL | [open_bytes](../runtime/std_os_linux.gld#L717); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `openat` | частично | `open_bytes`; только AT_FDCWD и закрытый набор OpenMode; нет произвольного dirfd | [open_bytes](../runtime/std_os_linux.gld#L717); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `pause` | сознательно не предоставляется | PAUSE: Process-wide signal/clock state or callback ABI not safely modeled; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `perf_event_open` | сознательно не предоставляется | PERF_EVENT_OPEN: Нет общего API: perf-specific ABI и permissions; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `pidfd_getfd` | нет | PIDFD_GETFD: Child lifecycle: owned child, exec failure, reap and cancellation contract; std.os.pidfd_open/send_signal exist; descriptor transfer needs ownership and permission design; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `pidfd_open` | частично | `pidfd_open`; flags фиксированы; явное закрытие | [pidfd_open](../runtime/std_os_linux.gld#L2473); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `pidfd_send_signal` | частично | `pidfd_send_signal`; закрытый Signal; нет произвольного siginfo | [pidfd_send_signal](../runtime/std_os_linux.gld#L2481); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `pipe` | нет | PIPE: FD lifecycle: dup/pipe with linear owners, CLOEXEC and rollback; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `pipe2` | только внутреннее использование | PIPE2: process runner exec-error pipe; классификация инвентаря I, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `pivot_root` | сознательно не предоставляется | PIVOT_ROOT: Нет общего API: privileges и process-wide state; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `poll` | частично | `poll_one/poll_many`; не более 64 FD, закрытые типы интересов | [poll_one](../runtime/std_os_linux.gld#L897), [poll_many](../runtime/std_os_linux.gld#L908); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `ppoll` | частично | `poll_one/poll_many`; не более 64 FD, нет sigmask; timeout в миллисекундах | [poll_one](../runtime/std_os_linux.gld#L897), [poll_many](../runtime/std_os_linux.gld#L908); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `prctl` | сознательно не предоставляется | PRCTL: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `pread` | нет | PREAD64: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `preadv` | нет | PREADV: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `preadv2` | нет | PREADV2: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `prlimit` | нет | PRLIMIT64: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `process_vm_readv` | сознательно не предоставляется | PROCESS_VM_READV: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `process_vm_writev` | сознательно не предоставляется | PROCESS_VM_WRITEV: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `ptrace` | сознательно не предоставляется | PTRACE: Нет общего API: управление и память другого процесса; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `pwrite` | нет | PWRITE64: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `pwritev` | нет | PWRITEV: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `pwritev2` | нет | PWRITEV2: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `read` | частично | `read_some`; короткое чтение возвращается вызывающему; slice/offset/count проверяются | [read_some](../runtime/std_os_linux.gld#L776); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `readlink` | нет | READLINK: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `readlinkat` | нет | READLINKAT: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `readv` | нет | READV: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `reboot` | сознательно не предоставляется | REBOOT: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `recvfrom` | частично | `socket_recv_from_ipv4/socket_recv_from_ipv6`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_recv_from_ipv4](../runtime/std_os_linux.gld#L1320), [socket_recv_from_ipv6](../runtime/std_os_linux.gld#L1331); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `recvmmsg` | нет | RECVMMSG: Connected/addressed sockets: typed family/address, short I/O and close state; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `recvmsg` | нет | RECVMSG: Connected/addressed sockets: typed family/address, short I/O and close state; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `removexattr` | нет | REMOVEXATTR: Filesystem attributes: bounded byte buffers, capability and flags policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `rename` | частично | `rename_new_bytes`; только renameat2 RENAME_NOREPLACE, без перезаписи | [rename_new_bytes](../runtime/std_os_linux.gld#L742); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `renameat` | частично | `rename_new_bytes`; только renameat2 RENAME_NOREPLACE, без dirfd | [rename_new_bytes](../runtime/std_os_linux.gld#L742); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `renameat2` | частично | `rename_new_bytes`; только RENAME_NOREPLACE, без произвольных flags/dirfd | [rename_new_bytes](../runtime/std_os_linux.gld#L742); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `rmdir` | частично | `remove_dir_bytes`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [remove_dir_bytes](../runtime/std_os_linux.gld#L761); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `sched_get_priority_max` | нет | SCHED_GET_PRIORITY_MAX: Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `sched_get_priority_min` | нет | SCHED_GET_PRIORITY_MIN: Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `sched_getaffinity` | только внутреннее использование | SCHED_GETAFFINITY: scheduler worker count; классификация инвентаря I, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `sched_getattr` | нет | SCHED_GETATTR: Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `sched_getparam` | нет | SCHED_GETPARAM: Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `sched_getscheduler` | нет | SCHED_GETSCHEDULER: Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `sched_rr_get_interval` | нет | SCHED_RR_GET_INTERVAL: Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `sched_setaffinity` | нет | SCHED_SETAFFINITY: Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `sched_setattr` | нет | SCHED_SETATTR: Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `sched_setparam` | нет | SCHED_SETPARAM: Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `sched_setscheduler` | нет | SCHED_SETSCHEDULER: Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `sched_yield` | нет | SCHED_YIELD: Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `seccomp` | сознательно не предоставляется | SECCOMP: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `sendfile` | нет | SENDFILE: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `sendmmsg` | нет | SENDMMSG: Connected/addressed sockets: typed family/address, short I/O and close state; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `sendmsg` | нет | SENDMSG: Connected/addressed sockets: typed family/address, short I/O and close state; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `sendto` | частично | `socket_send_to_ipv4/socket_send_to_ipv6`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_send_to_ipv4](../runtime/std_os_linux.gld#L1288), [socket_send_to_ipv6](../runtime/std_os_linux.gld#L1303); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `set_tid_address` | сознательно не предоставляется | SET_TID_ADDRESS: Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `setegid` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `seteuid` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `setgid` | сознательно не предоставляется | SETGID: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `setgroups` | сознательно не предоставляется | SETGROUPS: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `setitimer` | сознательно не предоставляется | SETITIMER: Process-wide signal/clock state or callback ABI not safely modeled; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `setns` | сознательно не предоставляется | SETNS: Нет общего API: namespaces и process-wide state; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `setpgid` | нет | SETPGID: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `setregid` | сознательно не предоставляется | SETREGID: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `setresgid` | сознательно не предоставляется | SETRESGID: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `setresuid` | сознательно не предоставляется | SETRESUID: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `setreuid` | сознательно не предоставляется | SETREUID: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `setrlimit` | нет | SETRLIMIT: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `setsid` | нет | SETSID: Process identity/resources: typed PID/UID/GID and checked kernel errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `setsockopt` | частично | `socket_option/socket_extra_option/socket_timeout`; только закрытые наборы опций и таймауты | [socket_option](../runtime/std_os_linux.gld#L1257), [socket_extra_option](../runtime/std_os_linux.gld#L1267), [socket_timeout](../runtime/std_os_linux.gld#L1427); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `settimeofday` | сознательно не предоставляется | SETTIMEOFDAY: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `setuid` | сознательно не предоставляется | SETUID: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `setxattr` | нет | SETXATTR: Filesystem attributes: bounded byte buffers, capability and flags policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `shutdown` | частично | `socket_shutdown`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_shutdown](../runtime/std_os_linux.gld#L1353); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `sigaction` | сознательно не предоставляется | RT_SIGACTION: Process-wide signal/clock state or callback ABI not safely modeled; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `sigaddset` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `sigaltstack` | сознательно не предоставляется | SIGALTSTACK: Process-wide signal/clock state or callback ABI not safely modeled; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `sigdelset` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `sigemptyset` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `sigfillset` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `sigismember` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `signalfd` | нет | SIGNALFD4: Signal operations: typed masks/process identity and async-signal safety; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `sigprocmask` | нет | RT_SIGPROCMASK: Signal operations: typed masks/process identity and async-signal safety; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `sigrtmax` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `sigrtmin` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `socket` | частично | `socket_open/socket_open_ipv6`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_open](../runtime/std_os_linux.gld#L1140), [socket_open_ipv6](../runtime/std_os_linux.gld#L1147); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `socketpair` | частично | `socket_pair`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [socket_pair](../runtime/std_os_linux.gld#L1247); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `statx` | нет | STATX: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `symlink` | нет | SYMLINK: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `symlinkat` | нет | SYMLINKAT: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `sync` | сознательно не предоставляется | SYNC: System-wide filesystem operation: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `syncfs` | нет | SYNCFS: Descriptor limits and persistence: explicit ownership, blocking and OS errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `sys_riscv_hwprobe` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `sysinfo` | нет | SYSINFO: System information: bounded initialized output and typed records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `tcdrain` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `tcgetattr` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `tcgetpgrp` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `tcsetattr` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `tcsetpgrp` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `tee` | нет | TEE: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `tgkill` | нет | TGKILL: Signal operations: typed masks/process identity and async-signal safety; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `timerfd_create` | нет | TIMERFD_CREATE: Clocks and waiting: typed clock/time range and interruption semantics; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `timerfd_gettime` | нет | TIMERFD_GETTIME: Clocks and waiting: typed clock/time range and interruption semantics; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `timerfd_settime` | нет | TIMERFD_SETTIME: Clocks and waiting: typed clock/time range and interruption semantics; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `tkill` | сознательно не предоставляется | TKILL: Thread exit or thread-directed legacy signal lacks a safe thread lifecycle contract; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `umount` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
+| `umount2` | сознательно не предоставляется | UMOUNT2: Нет общего API: privileges, namespaces и platform policy; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `uname` | нет | UNAME: System information: bounded initialized output and typed records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `unlink` | частично | `unlink_bytes`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [unlink_bytes](../runtime/std_os_linux.gld#L755); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `unlinkat` | частично | UNLINKAT: std.os.unlink_bytes/remove_dir_bytes; std.fs.host_remove; классификация инвентаря W, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `unshare` | сознательно не предоставляется | UNSHARE: Нет общего API: namespaces и process-wide state; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `utimensat` | нет | UTIMENSAT: Paths and metadata: byte paths, dirfd ownership and typed flags/records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `wait4` | частично | `run`; синхронный run ожидает только запущенного им ребёнка | [run](../runtime/std_os_linux.gld#L2515); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `waitid` | нет | WAITID: Child lifecycle: owned child, exec failure, reap and cancellation contract; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `waitpid` | частично | `run`; синхронный run ожидает только запущенного им ребёнка | [run](../runtime/std_os_linux.gld#L2515); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `write` | частично | `write_some/write_all`; slice/offset/count проверяются; короткая запись допустима; возможен SIGPIPE | [write_some](../runtime/std_os_linux.gld#L785), [write_all](../runtime/std_os_linux.gld#L794); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `writev` | нет | WRITEV: File I/O: bounded slices, offsets, partial progress and EINTR policy; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+
+## Типы
+| Zig | Статус | Аналог или ограничение | Код / основание |
+|---|---|---|---|
+| `AI` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `BSDLY` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `CLD` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `CLOCK` | частично | `Clock` решает часть задачи; не заявляется совместимость представления ABI | [экспорт](../src/std_catalog.rs); [контракты](LINUX_WRAPPER_CONTRACTS.md) |
+| `CLOSE_RANGE` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `CRDLY` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `CSIZE` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `E` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `EXECVEAT` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `Elf_Symndx` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `FFDLY` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `FSCONFIG_CMD` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `FSMOUNT` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `FSOPEN` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `FSPICK` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `FUTEX2_FLAGS` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `FUTEX2_FLAGS_REQUEUE` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `FUTEX2_FLAGS_WAITV` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `FUTEX2_SIZE` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `FUTEX_COMMAND` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `FUTEX_OP` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `FUTEX_WAKE_OP` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `FUTEX_WAKE_OP_CMD` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `FUTEX_WAKE_OP_CMP` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `F_OWNER` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `Flock` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `HWCAP` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `IFA` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `IFF` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `IFLA` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `IORING_MSG_RING_COMMAND` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `IORING_OP` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `IORING_REGISTER` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `IORING_RESTRICTION` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `IOSQE_BIT` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `IOWQ_CATEGORIES` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `IO_URING_SOCKET_OP` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `ITIMER` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `IoUring` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `MAP` | частично | `MAP_* и std.mem.map_pages` решает часть задачи; не заявляется совместимость представления ABI | [экспорт](../src/std_catalog.rs); [контракты](LINUX_WRAPPER_CONTRACTS.md) |
+| `MAP_TYPE` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `MCL` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `MLOCK` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `MOUNT_ATTR` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `MOVE_MOUNT` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `MREMAP` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `NLDLY` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `NetlinkMessageType` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `O` | частично | `OpenMode` решает часть задачи; не заявляется совместимость представления ABI | [экспорт](../src/std_catalog.rs); [контракты](LINUX_WRAPPER_CONTRACTS.md) |
+| `P` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `POSIX_FADV` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `PR` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `PROT` | частично | `std.mem.PageAccess` решает часть задачи; не заявляется совместимость представления ABI | [экспорт](../src/std_catalog.rs); [контракты](LINUX_WRAPPER_CONTRACTS.md) |
+| `RENAME` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `SA` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `SCHED` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `SIG` | частично | `Signal` решает часть задачи; не заявляется совместимость представления ABI | [экспорт](../src/std_catalog.rs); [контракты](LINUX_WRAPPER_CONTRACTS.md) |
+| `SO` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `STATX` | частично | `lstat_raw/fstat_raw` решает часть задачи; не заявляется совместимость представления ABI | [экспорт](../src/std_catalog.rs); [контракты](LINUX_WRAPPER_CONTRACTS.md) |
+| `STATX_ATTR` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `SYS` | частично | `SYS_*` решает часть задачи; не заявляется совместимость представления ABI | [экспорт](../src/std_catalog.rs); [контракты](LINUX_WRAPPER_CONTRACTS.md) |
+| `Sigaction` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `Statx` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `Sysinfo` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `T` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `TABDLY` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `TCSA` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `TFD` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `TIMER` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `TIMERFD_CLOCK` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `TP_STATUS` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `TcpRepairOption` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `V` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `VTDLY` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `addrinfo` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `blkcnt_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `blksize_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `cache_stat` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `cache_stat_range` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `cap_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `cap_user_data_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `cap_user_header_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `cc_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `clock_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `clockid_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `cmsghdr` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `cpu_set_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `dev_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `dirent64` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `dl_phdr_info` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `epoll_data` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `epoll_event` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `f_owner_ex` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `fd_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `file_handle` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `fsid_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `futex2_waitone` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `futex_param4` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `gid_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `ifinfomsg` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `ifmap` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `ifreq` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `in6_pktinfo` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `in_pktinfo` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `in_port_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `ino_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `inotify_event` | частично | `InotifyEvent` решает часть задачи; не заявляется совместимость представления ABI | [экспорт](../src/std_catalog.rs); [контракты](LINUX_WRAPPER_CONTRACTS.md) |
+| `io_cqring_offsets` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `io_sqring_offsets` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `io_uring_buf` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `io_uring_buf_reg` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `io_uring_buf_ring` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `io_uring_cqe` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `io_uring_file_index_range` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `io_uring_files_update` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `io_uring_getevents_arg` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `io_uring_napi` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `io_uring_notification_register` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `io_uring_notification_slot` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `io_uring_params` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `io_uring_probe` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `io_uring_probe_op` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `io_uring_recvmsg_out` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `io_uring_restriction` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `io_uring_rsrc_register` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `io_uring_rsrc_update` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `io_uring_rsrc_update2` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `io_uring_sqe` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `io_uring_sync_cancel_reg` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `itimerspec` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `k_sigaction` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `kernel_fsid_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `kernel_rwf` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `kernel_timespec` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `linger` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `ltchars` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `mmsghdr` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `mode_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `msghdr` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `msghdr_const` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `nfds_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `nlink_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `nlmsghdr` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `off_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `perf_event_attr` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `perf_event_header` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `perf_event_mmap_page` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `pid_t` | частично | `ProcessId` решает часть задачи; не заявляется совместимость представления ABI | [экспорт](../src/std_catalog.rs); [контракты](LINUX_WRAPPER_CONTRACTS.md) |
+| `pollfd` | частично | `PollInterest/PollResult` решает часть задачи; не заявляется совместимость представления ABI | [экспорт](../src/std_catalog.rs); [контракты](LINUX_WRAPPER_CONTRACTS.md) |
+| `prctl_mm_map` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `riscv_hwprobe` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `rlim_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `rlimit` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `rlimit_resource` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `rtattr` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `rtnl_link_ifmap` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `rtnl_link_stats` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `rtnl_link_stats64` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `rusage` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `sa_family_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `sched_attr` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `sched_param` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `serial_iso7816` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `serial_rs485` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `sgttyb` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `siginfo_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `signalfd_siginfo` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `sigset_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `sigval` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `sockaddr` | частично | `Ipv4Endpoint/Ipv6Endpoint` решает часть задачи; не заявляется совместимость представления ABI | [экспорт](../src/std_catalog.rs); [контракты](LINUX_WRAPPER_CONTRACTS.md) |
+| `socket_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `socklen_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `speed_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `stack_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `statx_timestamp` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `tc_cflag_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `tc_iflag_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `tc_lflag_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `tc_oflag_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `tcflag_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `tchars` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `tcp_fastopen_client_fail` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `tcp_repair_opt` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `tcp_repair_window` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `termio` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `termios` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `termios2` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `timerfd_clockid_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `timespec` | частично | `Timespec` решает часть задачи; не заявляется совместимость представления ABI | [экспорт](../src/std_catalog.rs); [контракты](LINUX_WRAPPER_CONTRACTS.md) |
+| `timeval` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `timezone` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `tpacket3_hdr` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `tpacket_bd_header_u` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `tpacket_bd_ts` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `tpacket_block_desc` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `tpacket_hdr_v1` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `tpacket_hdr_variant1` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `tpacket_req3` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `tpacket_stats_v3` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `tpacket_versions` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `uid_t` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `utsname` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `vfs_cap_data` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `xdp_desc` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `xdp_mmap_offsets` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `xdp_options` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `xdp_ring_offset` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `xdp_statistics` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+| `xdp_umem_reg` | нет | Публичный тип с таким именем не экспортируется из std.os; эквивалент вне каталога не установлен | [экспорт](../src/std_catalog.rs) |
+
+## Namespaces
+| Zig | Статус | Аналог или ограничение | Код / основание |
+|---|---|---|---|
+| `AF` | частично | 3 экспортируемых имён с префиксом `AF_`; плоские константы, не namespace Zig; состав/значения полностью не сверены | [список](../src/std_catalog.rs); [значения](../runtime/std_os_linux.gld) |
+| `AT` | частично | 12 экспортируемых имён с префиксом `AT_`; плоские константы, не namespace Zig; состав/значения полностью не сверены | [список](../src/std_catalog.rs); [значения](../runtime/std_os_linux.gld) |
+| `AUDIT` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `BPF` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `CAP` | частично | 42 экспортируемых имён с префиксом `CAP_`; плоские константы, не namespace Zig; состав/значения полностью не сверены | [список](../src/std_catalog.rs); [значения](../runtime/std_os_linux.gld) |
+| `CLONE` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `DT` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `EFD` | частично | 3 экспортируемых имён с префиксом `EFD_`; плоские константы, не namespace Zig; состав/значения полностью не сверены | [список](../src/std_catalog.rs); [значения](../runtime/std_os_linux.gld) |
+| `EPOLL` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `ETH` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `F` | частично | 23 экспортируемых имён с префиксом `F_`; плоские константы, не namespace Zig; состав/значения полностью не сверены | [список](../src/std_catalog.rs); [значения](../runtime/std_os_linux.gld) |
+| `FALLOC` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `IN` | частично | 27 экспортируемых имён с префиксом `IN_`; плоские константы, не namespace Zig; состав/значения полностью не сверены | [список](../src/std_catalog.rs); [значения](../runtime/std_os_linux.gld) |
+| `IOCTL` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `IP` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `IPPROTO` | частично | 3 экспортируемых имён с префиксом `IPPROTO_`; плоские константы, не namespace Zig; состав/значения полностью не сверены | [список](../src/std_catalog.rs); [значения](../runtime/std_os_linux.gld) |
+| `IPTOS` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `IPV6` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `LINUX_REBOOT` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `MADV` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `MFD` | частично | 17 экспортируемых имён с префиксом `MFD_`; плоские константы, не namespace Zig; состав/значения полностью не сверены | [список](../src/std_catalog.rs); [значения](../runtime/std_os_linux.gld) |
+| `MNT` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `MS` | частично | 14 экспортируемых имён с префиксом `MS_`; плоские константы, не namespace Zig; состав/значения полностью не сверены | [список](../src/std_catalog.rs); [значения](../runtime/std_os_linux.gld) |
+| `MSF` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `MSG` | частично | 1 экспортируемых имён с префиксом `MSG_`; плоские константы, не namespace Zig; состав/значения полностью не сверены | [список](../src/std_catalog.rs); [значения](../runtime/std_os_linux.gld) |
+| `NETLINK` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `PACKET` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `PERF` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `PF` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `POLL` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `PTRACE` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `RISCV_HWPROBE` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `RLIM` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `RWF` | частично | 1 экспортируемых имён с префиксом `RWF_`; плоские константы, не namespace Zig; состав/значения полностью не сверены | [список](../src/std_catalog.rs); [значения](../runtime/std_os_linux.gld) |
+| `S` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `SCM` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `SECCOMP` | частично | 29 экспортируемых имён с префиксом `SECCOMP_`; плоские константы, не namespace Zig; состав/значения полностью не сверены | [список](../src/std_catalog.rs); [значения](../runtime/std_os_linux.gld) |
+| `SEEK` | частично | 5 экспортируемых имён с префиксом `SEEK_`; плоские константы, не namespace Zig; состав/значения полностью не сверены | [список](../src/std_catalog.rs); [значения](../runtime/std_os_linux.gld) |
+| `SER` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `SFD` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `SHADOW_STACK` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `SHUT` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `SOCK` | частично | 5 экспортируемых имён с префиксом `SOCK_`; плоские константы, не namespace Zig; состав/значения полностью не сверены | [список](../src/std_catalog.rs); [значения](../runtime/std_os_linux.gld) |
+| `SOL` | частично | 1 экспортируемых имён с префиксом `SOL_`; плоские константы, не namespace Zig; состав/значения полностью не сверены | [список](../src/std_catalog.rs); [значения](../runtime/std_os_linux.gld) |
+| `SS` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `TCP` | частично | 1 экспортируемых имён с префиксом `TCP_`; плоские константы, не namespace Zig; состав/значения полностью не сверены | [список](../src/std_catalog.rs); [значения](../runtime/std_os_linux.gld) |
+| `UDP` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `UDP_ENCAP` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `UTIME` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `W` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `XDP` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `fanotify` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+| `syscalls` | частично | 362 экспортируемых имён с префиксом `SYS_`; плоские константы, не namespace Zig; состав/значения полностью не сверены | [список](../src/std_catalog.rs); [значения](../runtime/std_os_linux.gld) |
+| `tls` | нет | Такой namespace не экспортируется std.os; отдельные похожие возможности не исключены | [экспорт](../src/std_catalog.rs) |
+
+## Глобальные переменные
+| Zig | Статус | Аналог или ограничение | Код / основание |
+|---|---|---|---|
+| `elf_aux_maybe` | нет | Публичный эквивалент глобального указателя auxv не обнаружен | [экспорт](../src/std_catalog.rs) |
+
+## Значения, функции-указатели и прочие имена из раздела Values
+| Zig | Статус | Аналог или ограничение | Код / основание |
+|---|---|---|---|
+| `ARCH` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `CPU_SETSIZE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `CSIGNAL` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `FD_CLOEXEC` | частично | `std.os.FD_CLOEXEC` экспортируется; численное равенство конкретной версии Zig не сверено | [экспорт](../src/std_catalog.rs); [значение](../runtime/std_os_linux.gld) |
+| `FUTEX2_WAITONE_MAX` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `F_OK` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `HOST_NAME_MAX` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `HUGETLB_FLAG_ENCODE_16GB` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `HUGETLB_FLAG_ENCODE_16MB` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `HUGETLB_FLAG_ENCODE_1GB` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `HUGETLB_FLAG_ENCODE_1MB` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `HUGETLB_FLAG_ENCODE_256MB` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `HUGETLB_FLAG_ENCODE_2GB` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `HUGETLB_FLAG_ENCODE_2MB` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `HUGETLB_FLAG_ENCODE_32MB` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `HUGETLB_FLAG_ENCODE_512KB` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `HUGETLB_FLAG_ENCODE_512MB` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `HUGETLB_FLAG_ENCODE_64KB` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `HUGETLB_FLAG_ENCODE_8MB` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `HUGETLB_FLAG_ENCODE_MASK` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `HUGETLB_FLAG_ENCODE_SHIFT` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IFNAMESIZE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_ACCEPT_MULTISHOT` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_ASYNC_CANCEL_ALL` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_ASYNC_CANCEL_ANY` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_ASYNC_CANCEL_FD` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_ASYNC_CANCEL_FD_FIXED` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_CQE_BUFFER_SHIFT` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_CQE_F_32` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_CQE_F_BUFFER` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_CQE_F_BUF_MORE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_CQE_F_MORE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_CQE_F_NOTIF` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_CQE_F_SKIP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_CQE_F_SOCK_NONEMPTY` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_CQ_EVENTFD_DISABLED` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_ENTER_EXT_ARG` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_ENTER_GETEVENTS` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_ENTER_REGISTERED_RING` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_ENTER_SQ_WAIT` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_ENTER_SQ_WAKEUP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_FEAT_CQE_SKIP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_FEAT_CUR_PERSONALITY` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_FEAT_EXT_ARG` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_FEAT_FAST_POLL` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_FEAT_LINKED_FILE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_FEAT_NATIVE_WORKERS` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_FEAT_NODROP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_FEAT_POLL_32BITS` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_FEAT_RSRC_TAGS` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_FEAT_RW_CUR_POS` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_FEAT_SINGLE_MMAP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_FEAT_SQPOLL_NONFIXED` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_FEAT_SUBMIT_STABLE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_FILE_INDEX_ALLOC` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_FSYNC_DATASYNC` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_LINK_TIMEOUT_UPDATE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_MSG_RING_CQE_SKIP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_MSG_RING_FLAGS_PASS` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_NOTIF_USAGE_ZC_COPIED` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_OFF_CQ_RING` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_OFF_SQES` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_OFF_SQ_RING` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_POLL_ADD_LEVEL` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_POLL_ADD_MULTI` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_POLL_UPDATE_EVENTS` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_POLL_UPDATE_USER_DATA` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_RECVSEND_BUNDLE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_RECVSEND_FIXED_BUF` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_RECVSEND_POLL_FIRST` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_RECV_MULTISHOT` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_REGISTER_FILES_SKIP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_RSRC_REGISTER_SPARSE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_SEND_ZC_REPORT_USAGE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_SETUP_ATTACH_WQ` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_SETUP_CLAMP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_SETUP_COOP_TASKRUN` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_SETUP_CQE32` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_SETUP_CQSIZE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_SETUP_DEFER_TASKRUN` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_SETUP_IOPOLL` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_SETUP_NO_MMAP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_SETUP_NO_SQARRAY` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_SETUP_REGISTERED_FD_ONLY` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_SETUP_R_DISABLED` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_SETUP_SINGLE_ISSUER` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_SETUP_SQE128` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_SETUP_SQPOLL` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_SETUP_SQ_AFF` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_SETUP_SUBMIT_ALL` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_SETUP_TASKRUN_FLAG` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_SPLICE_F_FD_IN_FIXED` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_SQ_CQ_OVERFLOW` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_SQ_NEED_WAKEUP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_SQ_TASKRUN` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_TIMEOUT_ABS` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_TIMEOUT_BOOTTIME` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_TIMEOUT_CLOCK_MASK` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_TIMEOUT_ETIME_SUCCESS` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_TIMEOUT_REALTIME` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_TIMEOUT_UPDATE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_TIMEOUT_UPDATE_MASK` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IORING_URING_CMD_FIXED` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IOSQE_ASYNC` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IOSQE_BUFFER_SELECT` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IOSQE_CQE_SKIP_SUCCESS` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IOSQE_FIXED_FILE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IOSQE_IO_DRAIN` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IOSQE_IO_HARDLINK` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IOSQE_IO_LINK` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IOV_MAX` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IO_URING_OP_SUPPORTED` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `IPPORT_RESERVED` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `MAX_ADDR_LEN` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `MINSIGSTKSZ` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `NAME_MAX` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `NCC` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `NCCS` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `NLM_F_ACK` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `NLM_F_ACK_TLVS` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `NLM_F_APPEND` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `NLM_F_ATOMIC` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `NLM_F_CAPPED` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `NLM_F_CREATE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `NLM_F_DUMP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `NLM_F_DUMP_FILTERED` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `NLM_F_DUMP_INTR` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `NLM_F_ECHO` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `NLM_F_EXCL` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `NLM_F_MATCH` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `NLM_F_MULTI` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `NLM_F_NONREC` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `NLM_F_REPLACE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `NLM_F_REQUEST` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `NLM_F_ROOT` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `NSIG` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `PATH_MAX` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `R_OK` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SC` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SECBIT_KEEP_CAPS` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SECBIT_KEEP_CAPS_LOCKED` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SECBIT_NOROOT` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SECBIT_NOROOT_LOCKED` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SECBIT_NO_CAP_AMBIENT_RAISE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SECBIT_NO_SETUID_FIXUP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SECBIT_NO_SETUID_FIXUP_LOCKED` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SECUREBITS_DEFAULT` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SECURE_ALL_BITS` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SECURE_ALL_LOCKS` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SECURE_KEEP_CAPS` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SECURE_KEEP_CAPS_LOCKED` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SECURE_NOROOT` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SECURE_NOROOT_LOCKED` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SECURE_NO_CAP_AMBIENT_RAISE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SECURE_NO_CAP_AMBIENT_RAISE_LOCKED` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SECURE_NO_SETUID_FIXUP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SECURE_NO_SETUID_FIXUP_LOCKED` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIGSTKSZ` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCADDDLCI` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCADDMULTI` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCADDRT` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCBONDCHANGEACTIVE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCBONDENSLAVE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCBONDINFOQUERY` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCBONDRELEASE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCBONDSETHWADDR` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCBONDSLAVEINFOQUERY` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCBRADDBR` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCBRADDIF` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCBRDELBR` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCBRDELIF` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCDARP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCDELDLCI` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCDELMULTI` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCDELRT` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCDEVPRIVATE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCDIFADDR` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCDRARP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCETHTOOL` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGARP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGHWTSTAMP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGIFADDR` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGIFBR` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGIFBRDADDR` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGIFCONF` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGIFCOUNT` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGIFDSTADDR` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGIFENCAP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGIFFLAGS` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGIFHWADDR` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGIFINDEX` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGIFMAP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGIFMEM` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGIFMETRIC` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGIFMTU` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGIFNAME` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGIFNETMASK` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGIFPFLAGS` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGIFSLAVE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGIFTXQLEN` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGIFVLAN` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGMIIPHY` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGMIIREG` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGRARP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGSKNS` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGSTAMP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGSTAMPNS` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGSTAMPNS_NEW` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGSTAMPNS_OLD` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGSTAMP_NEW` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCGSTAMP_OLD` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCINQ` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCOUTQ` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCOUTQNSD` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCPROTOPRIVATE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCRTMSG` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCSARP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCSHWTSTAMP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCSIFADDR` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCSIFBR` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCSIFBRDADDR` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCSIFDSTADDR` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCSIFENCAP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCSIFFLAGS` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCSIFHWADDR` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCSIFHWBROADCAST` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCSIFLINK` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCSIFMAP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCSIFMEM` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCSIFMETRIC` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCSIFMTU` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCSIFNAME` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCSIFNETMASK` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCSIFPFLAGS` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCSIFSLAVE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCSIFTXQLEN` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCSIFVLAN` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCSMIIREG` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCSRARP` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SIOCWANDEV` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SOCK_IOC_TYPE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `SOMAXCONN` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `STDERR_FILENO` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `STDIN_FILENO` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `STDOUT_FILENO` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `TCPI_OPT_ECN` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `TCPI_OPT_ECN_SEEN` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `TCPI_OPT_SACK` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `TCPI_OPT_SYN_DATA` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `TCPI_OPT_TIMESTAMPS` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `TCPI_OPT_WSCALE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `UMOUNT_NOFOLLOW` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `VDSO` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `VFS_CAP_FLAGS_EFFECTIVE` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `VFS_CAP_FLAGS_MASK` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `VFS_CAP_REVISION` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `VFS_CAP_REVISION_1` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `VFS_CAP_REVISION_2` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `VFS_CAP_REVISION_MASK` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `VFS_CAP_REVISION_SHIFT` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `VFS_CAP_U32` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `VFS_CAP_U32_1` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `VFS_CAP_U32_2` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `W_OK` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `XATTR_CAPS_SZ` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `XATTR_CAPS_SZ_1` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `XATTR_CAPS_SZ_2` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `XSK_UNALIGNED_BUF_ADDR_MASK` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `XSK_UNALIGNED_BUF_OFFSET_SHIFT` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `X_OK` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `cmsg_align` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `cpu_count_t` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `getauxval` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `restore` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `restore_rt` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `socketcall` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `syscall0` | сознательно не предоставляется | Общий raw syscall executor обходит контракты памяти и владения | [правила](LINUX_SAFE_WRAPPER_RULES.md); [каталог](../src/std_catalog.rs) |
+| `syscall1` | сознательно не предоставляется | Общий raw syscall executor обходит контракты памяти и владения | [правила](LINUX_SAFE_WRAPPER_RULES.md); [каталог](../src/std_catalog.rs) |
+| `syscall2` | сознательно не предоставляется | Общий raw syscall executor обходит контракты памяти и владения | [правила](LINUX_SAFE_WRAPPER_RULES.md); [каталог](../src/std_catalog.rs) |
+| `syscall3` | сознательно не предоставляется | Общий raw syscall executor обходит контракты памяти и владения | [правила](LINUX_SAFE_WRAPPER_RULES.md); [каталог](../src/std_catalog.rs) |
+| `syscall4` | сознательно не предоставляется | Общий raw syscall executor обходит контракты памяти и владения | [правила](LINUX_SAFE_WRAPPER_RULES.md); [каталог](../src/std_catalog.rs) |
+| `syscall5` | сознательно не предоставляется | Общий raw syscall executor обходит контракты памяти и владения | [правила](LINUX_SAFE_WRAPPER_RULES.md); [каталог](../src/std_catalog.rs) |
+| `syscall6` | сознательно не предоставляется | Общий raw syscall executor обходит контракты памяти и владения | [правила](LINUX_SAFE_WRAPPER_RULES.md); [каталог](../src/std_catalog.rs) |
+| `syscall7` | сознательно не предоставляется | Общий raw syscall executor обходит контракты памяти и владения | [правила](LINUX_SAFE_WRAPPER_RULES.md); [каталог](../src/std_catalog.rs) |
+| `syscall_arg_t` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `syscall_fork` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `syscall_lseek` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `syscall_pipe` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `time_t` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+| `user_desc` | нет | Имя не найдено в экспортируемых константах std.os; другой тип/аналог не проверен | [экспорт](../src/std_catalog.rs) |
+
+## Повторение и границы проверки
+Запуск: `python3 tools/zig_linux_comparison.py`; проверка неизменности: `python3 tools/zig_linux_comparison.py --check`. Генератор проверяет дубликаты транскрипции и имена задействованных фасадов. Он не читает документацию Zig и не доказывает полноту ручной транскрипции, значения констант или runtime-поведение. Для завершения строгой сверки нужен версионированный машинно извлекаемый снимок Zig и отдельные проверки ABI/семантики для каждой пары.
