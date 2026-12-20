@@ -169,23 +169,32 @@ On x86-64, AArch64 and RISC-V64 the numeric ABI is selected at compile time, but
 `readlinkat_bytes`, `symlink_bytes`, `symlinkat_bytes`, `link_bytes` and
 `linkat_bytes`, implemented over `readlinkat`, `symlinkat` and `linkat`.
 `DirFd::Cwd` maps to `AT_FDCWD`; `DirFd::Fd(int)` borrows an existing
-directory descriptor (validated to `0..INT_MAX`, otherwise local `-EBADF`).
+directory descriptor, validated to `0..INT_MAX` in the `Fd` branch before the
+conversion — so `Fd(-100)` can never alias `AT_FDCWD` from source — otherwise
+local `-EBADF`. A closed in-range descriptor cannot be detected locally and
+is reported by the kernel as `EBADF` from the syscall itself.
 `LinkFollow::Follow` adds `AT_SYMLINK_FOLLOW` for `linkat` only — `link_bytes`
 is exactly `linkat(..., NoFollow)` with both dirfds at `AT_FDCWD`, matching
 POSIX `link` semantics where the final component symlink itself is linked.
 There is no raw syscall executor, no caller-supplied flag word, no
-`AT_EMPTY_PATH` and no non-`*at` syscall variants.
+`AT_EMPTY_PATH` and no non-`*at` syscall variants; the raw `host_linkat`
+helper reachable from source (`std.fs.host_linkat`) keeps the same closed
+flag set — only `0` and `AT_SYMLINK_FOLLOW` are accepted and anything else
+returns local `-EINVAL` before the syscall.
 
 Paths are arbitrary byte slices: non-UTF-8 names work end to end. Interior
 NUL → local `-EINVAL`, length above 4095 bytes → local `-ENAMETOOLONG`,
-invalid dirfd → local `-EBADF`, all before the kernel. `readlink` returns
+out-of-range dirfd → local `-EBADF`, all before the kernel. `readlink` returns
 `Ok(n)` with exactly `n` bytes placed and **no appended NUL**; a short output
 buffer truncates silently, and `n == len(out)` cannot distinguish truncation
 from an exact fit — that limitation is part of the contract. Kernel failures:
 EINVAL for a non-symlink, ENOENT for a missing path, ENAMETOOLONG for long
-paths. Empty paths are not special-cased and surface the kernel ENOENT
-because `AT_EMPTY_PATH` is never exposed; zero-length output buffers cannot
-be expressed in source (Golda rejects `[T; 0]`).
+paths. Empty paths are rejected by the API before the syscall with local
+`-ENOENT`: the kernel's `O_PATH` empty-path `readlinkat` special case is not
+reachable through descriptors these wrappers create, so the result is
+deterministic for every descriptor a program can name here. `AT_EMPTY_PATH`
+is never passed to the kernel; zero-length output buffers cannot be expressed
+in source (Golda rejects `[T; 0]`).
 
 `symlink` targets may be relative, dangling or non-UTF-8; an existing link
 name returns EEXIST. `link`/`linkat(NoFollow)` never follow the final

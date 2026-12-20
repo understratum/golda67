@@ -646,6 +646,213 @@ fn main() -> int {{
         }
     }
 
+    /// The typed Fd branch validates 0..INT_MAX before conversion, so
+    /// Fd(-100) can never alias AT_FDCWD from source; the Cwd branch keeps
+    /// AT_FDCWD working, and rejected calls have no filesystem effect.
+    #[test]
+    fn dirfd_fd_branch_rejects_minus_100_all_tiers() {
+        for tier in TIERS {
+            let root = temp_root(&format!("m100-{tier:?}"));
+            std::fs::write(root.join("file"), b"payload").unwrap();
+            std::os::unix::fs::symlink("file", root.join("link")).unwrap();
+            std::fs::create_dir(root.join("dir")).unwrap();
+            // Program A: Fd(-100) must never alias AT_FDCWD.
+            let source = format!(r#"
+fn main() -> int {{
+    let file: [u8;4] = [{file}]
+    let link: [u8;4] = [{link}]
+    let name: [u8;3] = [{name}]
+    let hard: [u8;4] = [{hard}]
+    let mut out: [u8;64] = [u8(0);64]
+    // Fd(-100): if it leaked into the raw helper as AT_FDCWD these calls
+    // would succeed (readlink of an existing name, symlink/hardlink creation)
+    match std.os.readlinkat_bytes(DirFd::Fd(-100), &link, &mut out) {{ Err(e) => {{ if e != -9 {{ return 10 }} }}, Ok(_) => return 11 }}
+    match std.os.symlinkat_bytes(&file, DirFd::Fd(-100), &name) {{ Err(e) => {{ if e != -9 {{ return 12 }} }}, Ok(_) => return 13 }}
+    match std.os.linkat_bytes(DirFd::Fd(-100), &file, DirFd::Cwd, &hard, LinkFollow::NoFollow) {{ Err(e) => {{ if e != -9 {{ return 14 }} }}, Ok(_) => return 15 }}
+    match std.os.linkat_bytes(DirFd::Cwd, &file, DirFd::Fd(-100), &hard, LinkFollow::NoFollow) {{ Err(e) => {{ if e != -9 {{ return 16 }} }}, Ok(_) => return 17 }}
+    // the Cwd branch still maps to AT_FDCWD and reads the real symlink
+    match std.os.readlinkat_bytes(DirFd::Cwd, &link, &mut out) {{ Err(e) => return 40 + (-e), Ok(n) => {{ if n != 4 {{ return 41 }} }} }}
+    for i in 0..4 {{ if out[i] != file[i] {{ return 42 }} }}
+    // no rejected call created a name
+    match std.os.unlink_bytes(&name) {{ Err(e) => {{ if e != -2 {{ return 50 }} }}, Ok(_) => return 51 }}
+    match std.os.unlink_bytes(&hard) {{ Err(e) => {{ if e != -2 {{ return 52 }} }}, Ok(_) => return 53 }}
+    // cleanup
+    match std.os.unlink_bytes(&link) {{ Err(e) => return 70 + (-e), Ok(_) => {{}} }}
+    match std.os.unlink_bytes(&file) {{ Err(e) => return 71 + (-e), Ok(_) => {{}} }}
+    return 0
+}}
+"#,
+                file = literal(b"file"),
+                link = literal(b"link"),
+                name = literal(b"lnk"),
+                hard = literal(b"hard"),
+            );
+            run(&source, tier, &root);
+            // Program B: other negatives, > INT_MAX and the empty-path policy.
+            let source = format!(r#"
+fn main() -> int {{
+    let file: [u8;4] = [{file}]
+    let link: [u8;4] = [{link}]
+    let name: [u8;3] = [{name}]
+    let hard: [u8;4] = [{hard}]
+    let dirp: [u8;3] = [{dirp}]
+    let mut out: [u8;64] = [u8(0);64]
+    // other negatives and > INT_MAX in every Fd branch
+    match std.os.readlinkat_bytes(DirFd::Fd(-1), &link, &mut out) {{ Err(e) => {{ if e != -9 {{ return 20 }} }}, Ok(_) => return 21 }}
+    match std.os.readlinkat_bytes(DirFd::Fd(2147483648), &link, &mut out) {{ Err(e) => {{ if e != -9 {{ return 22 }} }}, Ok(_) => return 23 }}
+    match std.os.symlinkat_bytes(&file, DirFd::Fd(-1), &name) {{ Err(e) => {{ if e != -9 {{ return 24 }} }}, Ok(_) => return 25 }}
+    match std.os.symlinkat_bytes(&file, DirFd::Fd(2147483648), &name) {{ Err(e) => {{ if e != -9 {{ return 26 }} }}, Ok(_) => return 27 }}
+    match std.os.linkat_bytes(DirFd::Fd(-1), &file, DirFd::Cwd, &hard, LinkFollow::NoFollow) {{ Err(e) => {{ if e != -9 {{ return 28 }} }}, Ok(_) => return 29 }}
+    match std.os.linkat_bytes(DirFd::Cwd, &file, DirFd::Fd(-1), &hard, LinkFollow::NoFollow) {{ Err(e) => {{ if e != -9 {{ return 30 }} }}, Ok(_) => return 31 }}
+    match std.os.linkat_bytes(DirFd::Fd(2147483648), &file, DirFd::Cwd, &hard, LinkFollow::NoFollow) {{ Err(e) => {{ if e != -9 {{ return 32 }} }}, Ok(_) => return 33 }}
+    match std.os.linkat_bytes(DirFd::Cwd, &file, DirFd::Fd(2147483648), &hard, LinkFollow::NoFollow) {{ Err(e) => {{ if e != -9 {{ return 34 }} }}, Ok(_) => return 35 }}
+    // empty path through a real directory fd: rejected by the API with
+    // -ENOENT before the syscall (the O_PATH empty-path case is not exposed)
+    let dfd = std.os.open_dir_bytes(&dirp).unwrap_or(-1)
+    if dfd < 0 {{ return 60 }}
+    let base: [u8;4] = [u8(65), u8(65), u8(65), u8(65)]
+    let view: &[u8] = &base
+    let empt: &[u8] = view.slice(0, 0)
+    match std.os.readlinkat_bytes(DirFd::Fd(dfd), empt, &mut out) {{ Err(e) => {{ if e != -2 {{ return 61 }} }}, Ok(_) => return 62 }}
+    if std.os.close(dfd).unwrap_or(-1) != 0 {{ return 63 }}
+    // cleanup
+    match std.os.unlink_bytes(&name) {{ Err(e) => {{ if e != -2 {{ return 70 }} }}, Ok(_) => return 71 }}
+    match std.os.unlink_bytes(&hard) {{ Err(e) => {{ if e != -2 {{ return 72 }} }}, Ok(_) => return 73 }}
+    return 0
+}}
+"#,
+                file = literal(b"file"),
+                link = literal(b"link"),
+                name = literal(b"lnk"),
+                hard = literal(b"hard"),
+                dirp = literal(b"dir"),
+            );
+            run(&source, tier, &root);
+            run(&source, tier, &root);
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// The raw host_linkat helper keeps its flag set closed: 0 and
+    /// AT_SYMLINK_FOLLOW (1024) reach the kernel; AT_EMPTY_PATH, their
+    /// combination, -1 and an unknown bit return local -EINVAL without
+    /// creating anything.
+    #[test]
+    fn host_linkat_raw_flags_closed_set_all_tiers() {
+        for tier in TIERS {
+            let root = temp_root(&format!("flags-{tier:?}"));
+            std::fs::write(root.join("file"), b"payload").unwrap();
+            std::os::unix::fs::symlink("file", root.join("link")).unwrap();
+            let source = format!(r#"
+fn main() -> int {{
+    let file: [u8;4] = [{file}]
+    let link: [u8;4] = [{link}]
+    let hard0: [u8;5] = [{hard0}]
+    let hard1: [u8;5] = [{hard1}]
+    let d1: [u8;4] = [{d1}]
+    let d2: [u8;4] = [{d2}]
+    let d3: [u8;4] = [{d3}]
+    let d4: [u8;4] = [{d4}]
+    let mut r1: [u8;144] = [u8(0);144]
+    let mut r2: [u8;144] = [u8(0);144]
+    // flags 0: a real linkat runs and hard-links the regular file
+    let r0 = std.fs.host_linkat("file", "hard0", -100, -100, 0)
+    if r0 != 0 {{ return 10 + (-r0) }}
+    if std.os.lstat_raw(&hard0, &mut r1).unwrap_or(-1) != 144 {{ return 12 }}
+    if std.fs.stat_is_symlink(&r1) {{ return 13 }}
+    // flags 1024 (AT_SYMLINK_FOLLOW): follows the final symlink
+    let r1res = std.fs.host_linkat("link", "hard1", -100, -100, 1024)
+    if r1res != 0 {{ return 20 + (-r1res) }}
+    if std.os.lstat_raw(&hard1, &mut r2).unwrap_or(-1) != 144 {{ return 22 }}
+    if std.fs.stat_is_symlink(&r2) {{ return 23 }}
+    for i in 8..16 {{ if r1[i] != r2[i] {{ return 24 }} }}
+    // forbidden flags: local -EINVAL before the syscall
+    let e1 = std.fs.host_linkat("file", "dst1", -100, -100, 4096)
+    if e1 != -22 {{ return 30 }}
+    let e2 = std.fs.host_linkat("file", "dst2", -100, -100, 5120)
+    if e2 != -22 {{ return 31 }}
+    let e3 = std.fs.host_linkat("file", "dst3", -100, -100, -1)
+    if e3 != -22 {{ return 32 }}
+    let e4 = std.fs.host_linkat("file", "dst4", -100, -100, 8)
+    if e4 != -22 {{ return 33 }}
+    // none of the rejected calls created a name
+    match std.os.lstat_raw(&d1, &mut r2) {{ Err(e) => {{ if e != -2 {{ return 40 }} }}, Ok(_) => return 41 }}
+    match std.os.lstat_raw(&d2, &mut r2) {{ Err(e) => {{ if e != -2 {{ return 42 }} }}, Ok(_) => return 43 }}
+    match std.os.lstat_raw(&d3, &mut r2) {{ Err(e) => {{ if e != -2 {{ return 44 }} }}, Ok(_) => return 45 }}
+    match std.os.lstat_raw(&d4, &mut r2) {{ Err(e) => {{ if e != -2 {{ return 46 }} }}, Ok(_) => return 47 }}
+    // cleanup
+    match std.os.unlink_bytes(&hard0) {{ Err(e) => return 50 + (-e), Ok(_) => {{}} }}
+    match std.os.unlink_bytes(&hard1) {{ Err(e) => return 51 + (-e), Ok(_) => {{}} }}
+    match std.os.unlink_bytes(&link) {{ Err(e) => return 52 + (-e), Ok(_) => {{}} }}
+    match std.os.unlink_bytes(&file) {{ Err(e) => return 53 + (-e), Ok(_) => {{}} }}
+    return 0
+}}
+"#,
+                file = literal(b"file"),
+                link = literal(b"link"),
+                hard0 = literal(b"hard0"),
+                hard1 = literal(b"hard1"),
+                d1 = literal(b"dst1"),
+                d2 = literal(b"dst2"),
+                d3 = literal(b"dst3"),
+                d4 = literal(b"dst4"),
+            );
+            run(&source, tier, &root);
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// Ptrace count-only mode: exactly one linkat (flags 0) reaches the
+    /// kernel; every forbidden flag set is rejected locally and issues no
+    /// syscall at all.
+    #[test]
+    fn forbidden_linkat_flags_issue_no_syscall_all_tiers() {
+        for tier in TIERS {
+            let root = temp_root(&format!("nosys-{tier:?}"));
+            std::fs::write(root.join("file"), b"payload").unwrap();
+            let source = format!(r#"
+fn main() -> int {{
+    // one valid call must reach the kernel...
+    let ok = std.fs.host_linkat("file", "hard0", -100, -100, 0)
+    if ok != 0 {{ return 10 + (-ok) }}
+    // ...while every forbidden flag set is rejected locally
+    let e1 = std.fs.host_linkat("file", "dst1", -100, -100, 4096)
+    if e1 != -22 {{ return 20 }}
+    let e2 = std.fs.host_linkat("file", "dst2", -100, -100, 5120)
+    if e2 != -22 {{ return 21 }}
+    let e3 = std.fs.host_linkat("file", "dst3", -100, -100, -1)
+    if e3 != -22 {{ return 22 }}
+    let e4 = std.fs.host_linkat("file", "dst4", -100, -100, 8)
+    if e4 != -22 {{ return 23 }}
+    return 0
+}}
+"#);
+            let artifact = compile(&source, tier, TargetOs::LinuxX86_64)
+                .unwrap_or_else(|e| panic!("{tier:?}: {e:?}"));
+            let exe = root.join(format!("exe-{tier:?}"));
+            let report = root.join(format!("report-{tier:?}.json"));
+            std::fs::write(&exe, artifact.bytes).unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let output = Command::new("python3")
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/linux_links_eintr_fault.py"))
+                .arg(&report).arg(&exe).arg("--count-only")
+                .current_dir(&root)
+                .output().unwrap();
+            assert_eq!(
+                output.status.code(), Some(0),
+                "{tier:?}: stdout={:?} stderr={}",
+                output.stdout, String::from_utf8_lossy(&output.stderr));
+            let stats = std::fs::read_to_string(&report).unwrap();
+            assert!(
+                stats.contains("\"linkat\": 1"),
+                "{tier:?}: exactly the flags-0 call must reach the kernel: {stats}");
+            assert!(
+                !stats.contains("\"linkat\": 4") && !stats.contains("\"linkat\": 5"),
+                "{tier:?}: forbidden flags leaked into a syscall: {stats}");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
     /// Injected EINTR: readlinkat is a read-only query and retries until the
     /// kernel answers; symlinkat and linkat mutate directory entries and
     /// surface -EINTR after exactly one attempt.

@@ -2,8 +2,11 @@
 
 Test-only: the failed calls are skipped and return -EINTR; this checks the
 declared retry policy (readlinkat retries, symlinkat/linkat do not), not
-kernel side effects or signal delivery. The caller supplies report and
-program paths; stdin/stdout/stderr are inherited. No production dependency.
+kernel side effects or signal delivery. With `--count-only` nothing is
+injected: the report only counts the link syscalls that actually reached
+the kernel, which proves that locally rejected arguments never issue one.
+The caller supplies report and program paths; stdin/stdout/stderr are
+inherited. No production dependency.
 """
 import ctypes
 import errno
@@ -30,7 +33,10 @@ def ptrace(request, pid, data=0):
     return result
 
 
-report, executable = sys.argv[1:]
+args = sys.argv[1:]
+count_only = '--count-only' in args
+args = [a for a in args if a != '--count-only']
+report, executable = args
 pid = os.fork()
 if pid == 0:
     ptrace(0, 0)  # TRACEME
@@ -65,7 +71,7 @@ try:
                 if name is not None:
                     observed[name].append([regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8])
                     counts[name] += 1
-                    if injected[name] == 0:
+                    if not count_only and injected[name] == 0:
                         inject = True
                         injected[name] += 1
                         regs.orig_rax = 0xffffffffffffffff
@@ -89,7 +95,9 @@ try:
     assert all(r[3] > 0 for r in observed['readlinkat'])  # bufsiz in r10
     assert all(r[1] == at_fdcwd for r in observed['symlinkat'])
     assert all(r[0] == at_fdcwd and r[2] == at_fdcwd for r in observed['linkat'])
-    assert all(r[4] == 0 for r in observed['linkat'])  # flags NoFollow in r8
+    # flags arrive in r8 at the kernel: only 0 (NoFollow) and 1024 (Follow)
+    # are part of the closed set; anything else never reaches this point.
+    assert all(r[4] in (0, 1024) for r in observed['linkat'])
     with open(report, 'w', encoding='utf-8') as output:
         json.dump({'calls': counts, 'injected': injected, 'exit': code}, output)
     sys.exit(code if code >= 0 else 128 - code)

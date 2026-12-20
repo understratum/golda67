@@ -1342,11 +1342,18 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
         }
         "__rt_host_linkat"=>{
             // rdi=old ptr, rsi=old len, rdx=new ptr, rcx=new len, r8=olddirfd,
-            // r9=newdirfd, r10=AT_SYMLINK_FOLLOW or 0. Both dirfds are validated;
+            // r9=newdirfd, r10=flags. The raw helper keeps the flag set closed:
+            // only 0 and AT_SYMLINK_FOLLOW (1024) reach the kernel; anything
+            // else (AT_EMPTY_PATH, combinations, -1, unknown bits) returns
+            // local -EINVAL before any syscall. Both dirfds are validated;
             // private copies of both paths. Syscall arg4 (newpath) lives in r10
             // and flags move to r8. linkat mutates the directory entry, so EINTR
             // is never retried.
             c.b(&[0x48,0x81,0xec,0x18,0x20,0,0]); // 8216 bytes
+            c.b(&[0x49,0x83,0xfa,0x00]);c.branch(&[0x0f,0x84],"fl_ok"); // flags == 0
+            c.b(&[0x49,0x81,0xfa,0x00,0x04,0,0]);c.branch(&[0x0f,0x84],"fl_ok"); // == 1024
+            c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff]);c.branch(&[0xe9],"return"); // -EINVAL
+            c.label("fl_ok");
             c.b(&[0x49,0x83,0xf8,0x9c]);c.branch(&[0x0f,0x84],"od_ok");
             c.b(&[0x4d,0x85,0xc0]);c.branch(&[0x0f,0x88],"badfd");
             c.b(&[0x49,0x81,0xf8,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
