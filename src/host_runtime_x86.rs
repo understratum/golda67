@@ -723,6 +723,105 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.label("long");c.b(&[0x48,0xc7,0xc0,0xdc,0xff,0xff,0xff]);
             c.label("return");c.b(&[0x48,0x81,0xc4,0x98,0x10,0,0,0xc3]);
         }
+        "__rt_host_readlink"=>{
+            // rdi=path ptr, rsi=path len, rdx=out ptr, rcx=out len, r8=dirfd.
+            // Private path[4096] plus saved output length; the kernel writes the
+            // caller's buffer directly and never appends a NUL. readlinkat is a
+            // read-only query, so EINTR retries cannot duplicate an effect.
+            c.b(&[0x48,0x81,0xec,0x08,0x10,0,0]); // 4104 bytes
+            c.b(&[0x49,0x83,0xf8,0x9c]);c.branch(&[0x0f,0x84],"dir_ok"); // -100 AT_FDCWD
+            c.b(&[0x4d,0x85,0xc0]);c.branch(&[0x0f,0x88],"badfd");
+            c.b(&[0x49,0x81,0xf8,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.label("dir_ok");
+            c.b(&[0x48,0x81,0xfe,0xff,0x0f,0,0]);c.branch(&[0x0f,0x87],"long"); // path <= 4095
+            c.b(&[0x48,0x89,0x8c,0x24,0,0x10,0,0]); // save out len
+            c.b(&[0x31,0xc9]);
+            c.label("copy");
+            c.b(&[0x48,0x39,0xf1]);c.branch(&[0x0f,0x84],"copied");
+            c.b(&[0x0f,0xb6,0x04,0x0f,0x84,0xc0]);c.branch(&[0x0f,0x84],"invalid"); // interior NUL
+            c.b(&[0x88,0x04,0x0c,0x48,0xff,0xc1]);c.branch(&[0xe9],"copy");
+            c.label("copied");
+            c.b(&[0xc6,0x04,0x0c,0,0x4c,0x89,0xc7,0x48,0x89,0xe6,0x4c,0x8b,0x94,0x24,0,0x10,0,0]); // NUL; rdi=dirfd, rsi=path, r10=bufsiz
+            c.label("retry");
+            c.b(&[0xb8,0x0b,1,0,0,0x0f,0x05,0x48,0x83,0xf8,0xfc]);c.branch(&[0x0f,0x84],"retry"); // readlinkat; EINTR retry
+            c.b(&[0x48,0x81,0xc4,0x08,0x10,0,0,0xc3]);
+            c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff]);c.branch(&[0xe9],"return");
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff]);c.branch(&[0xe9],"return");
+            c.label("long");c.b(&[0x48,0xc7,0xc0,0xdc,0xff,0xff,0xff]);
+            c.label("return");c.b(&[0x48,0x81,0xc4,0x08,0x10,0,0,0xc3]);
+        }
+        "__rt_host_symlink"=>{
+            // rdi=target ptr, rsi=target len, rdx=linkpath ptr, rcx=linkpath len,
+            // r8=newdirfd. Private target[4096] and linkpath[4096] copies with
+            // interior-NUL rejection. symlinkat mutates the directory entry, so
+            // EINTR is never retried.
+            c.b(&[0x48,0x81,0xec,0x08,0x20,0,0]); // 8208 bytes
+            c.b(&[0x49,0x83,0xf8,0x9c]);c.branch(&[0x0f,0x84],"dir_ok");
+            c.b(&[0x4d,0x85,0xc0]);c.branch(&[0x0f,0x88],"badfd");
+            c.b(&[0x49,0x81,0xf8,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.label("dir_ok");
+            c.b(&[0x48,0x81,0xfe,0xff,0x0f,0,0]);c.branch(&[0x0f,0x87],"long");
+            c.b(&[0x48,0x81,0xf9,0xff,0x0f,0,0]);c.branch(&[0x0f,0x87],"long");
+            c.b(&[0x45,0x31,0xc9]); // r9 = target counter
+            c.label("tcopy");
+            c.b(&[0x49,0x39,0xf1]);c.branch(&[0x0f,0x84],"tcopied");
+            c.b(&[0x42,0x0f,0xb6,0x04,0x0f,0x84,0xc0]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x42,0x88,0x04,0x0c,0x49,0xff,0xc1]);c.branch(&[0xe9],"tcopy");
+            c.label("tcopied");
+            c.b(&[0x42,0xc6,0x04,0x0c,0,0x45,0x31,0xd2]); // NUL; r10 = linkpath counter
+            c.label("lcopy");
+            c.b(&[0x49,0x39,0xca]);c.branch(&[0x0f,0x84],"lcopied");
+            c.b(&[0x42,0x0f,0xb6,0x04,0x12,0x84,0xc0]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x42,0x88,0x84,0x14,0,0x10,0,0,0x49,0xff,0xc2]);c.branch(&[0xe9],"lcopy");
+            c.label("lcopied");
+            c.b(&[0x42,0xc6,0x84,0x14,0,0x10,0,0,0,0x4c,0x89,0xc6,0x48,0x89,0xe7,0x48,0x8d,0x94,0x24,0,0x10,0,0]); // NUL; rsi=dirfd, rdi=target, rdx=linkpath
+            c.b(&[0xb8,0x0a,1,0,0,0x0f,0x05]); // symlinkat; no EINTR retry
+            c.b(&[0x48,0x81,0xc4,0x08,0x20,0,0,0xc3]);
+            c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff]);c.branch(&[0xe9],"return");
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff]);c.branch(&[0xe9],"return");
+            c.label("long");c.b(&[0x48,0xc7,0xc0,0xdc,0xff,0xff,0xff]);
+            c.label("return");c.b(&[0x48,0x81,0xc4,0x08,0x20,0,0,0xc3]);
+        }
+        "__rt_host_linkat"=>{
+            // rdi=old ptr, rsi=old len, rdx=new ptr, rcx=new len, r8=olddirfd,
+            // r9=newdirfd, r10=AT_SYMLINK_FOLLOW or 0. Both dirfds are validated;
+            // private copies of both paths. Syscall arg4 (newpath) lives in r10
+            // and flags move to r8. linkat mutates the directory entry, so EINTR
+            // is never retried.
+            c.b(&[0x48,0x81,0xec,0x18,0x20,0,0]); // 8216 bytes
+            c.b(&[0x49,0x83,0xf8,0x9c]);c.branch(&[0x0f,0x84],"od_ok");
+            c.b(&[0x4d,0x85,0xc0]);c.branch(&[0x0f,0x88],"badfd");
+            c.b(&[0x49,0x81,0xf8,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.label("od_ok");
+            c.b(&[0x49,0x83,0xf9,0x9c]);c.branch(&[0x0f,0x84],"nd_ok");
+            c.b(&[0x4d,0x85,0xc9]);c.branch(&[0x0f,0x88],"badfd");
+            c.b(&[0x49,0x81,0xf9,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.label("nd_ok");
+            c.b(&[0x48,0x81,0xfe,0xff,0x0f,0,0]);c.branch(&[0x0f,0x87],"long");
+            c.b(&[0x48,0x81,0xf9,0xff,0x0f,0,0]);c.branch(&[0x0f,0x87],"long");
+            c.b(&[0x48,0x89,0x8c,0x24,0,0x20,0,0,0x48,0x89,0x94,0x24,8,0x20,0,0]); // save new len/ptr
+            c.b(&[0x31,0xc9]); // rcx = old counter
+            c.label("ocopy");
+            c.b(&[0x48,0x39,0xf1]);c.branch(&[0x0f,0x84],"ocopied");
+            c.b(&[0x0f,0xb6,0x04,0x0f,0x84,0xc0]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x88,0x04,0x0c,0x48,0xff,0xc1]);c.branch(&[0xe9],"ocopy");
+            c.label("ocopied");
+            c.b(&[0xc6,0x04,0x0c,0,0x48,0x8b,0x8c,0x24,0,0x20,0,0,0x48,0x8b,0x94,0x24,8,0x20,0,0]); // NUL; reload new len/ptr
+            c.b(&[0x45,0x31,0xdb]); // r11 = new counter
+            c.label("ncopy");
+            c.b(&[0x49,0x39,0xcb]);c.branch(&[0x0f,0x84],"ncopied");
+            c.b(&[0x42,0x0f,0xb6,0x04,0x1a,0x84,0xc0]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x42,0x88,0x84,0x1c,0,0x10,0,0,0x49,0xff,0xc3]);c.branch(&[0xe9],"ncopy");
+            c.label("ncopied");
+            c.b(&[0x42,0xc6,0x84,0x1c,0,0x10,0,0,0]); // NUL
+            c.b(&[0x4c,0x89,0xc7,0x48,0x89,0xe6,0x4c,0x89,0xca,0x4d,0x89,0xd0,0x4c,0x8d,0x94,0x24,0,0x10,0,0]); // rdi=olddirfd, rsi=old, rdx=newdirfd, r8=flags, r10=newpath
+            c.b(&[0xb8,0x09,1,0,0,0x0f,0x05]); // linkat; no EINTR retry
+            c.b(&[0x48,0x81,0xc4,0x18,0x20,0,0,0xc3]);
+            c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff]);c.branch(&[0xe9],"return");
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff]);c.branch(&[0xe9],"return");
+            c.label("long");c.b(&[0x48,0xc7,0xc0,0xdc,0xff,0xff,0xff]);
+            c.label("return");c.b(&[0x48,0x81,0xc4,0x18,0x20,0,0,0xc3]);
+        }
         "__rt_host_read_dir"=>{
             // fd, initialized byte view. Bound count before Linux u32 truncation.
             c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
@@ -781,7 +880,7 @@ pub(crate) fn name(func:crate::stdlib::StdFn)->Option<&'static str> {
     use crate::stdlib::StdFn::*;
     Some(match func {
         TryResizeBuf=>"__rt_owned_try_resize",HostCreateNew=>"__rt_host_create_new",HostRenameNew=>"__rt_host_rename_new",HostClockRead=>"__rt_host_clock_read",HostSeek=>"__rt_host_seek",HostTruncate=>"__rt_host_truncate",HostFstat=>"__rt_host_fstat",HostLstat=>"__rt_host_lstat",HostEnvCount=>"__rt_host_env_count",HostEnvAt=>"__rt_host_env_at",
-        HostMkdir=>"__rt_host_mkdir",HostRemove=>"__rt_host_remove",HostRename=>"__rt_host_rename",HostOpenDir=>"__rt_host_open_dir",HostReadDir=>"__rt_host_read_dir",
+        HostMkdir=>"__rt_host_mkdir",HostRemove=>"__rt_host_remove",HostRename=>"__rt_host_rename",HostOpenDir=>"__rt_host_open_dir",HostReadDir=>"__rt_host_read_dir",HostReadlink=>"__rt_host_readlink",HostSymlink=>"__rt_host_symlink",HostLinkat=>"__rt_host_linkat",
         HostRun=>"__rt_host_run",HostSignal=>"__rt_host_signal",HostPollOne=>"__rt_host_poll_one",HostPollMany=>"__rt_host_poll_many",HostSocketOpen=>"__rt_host_socket_open",HostSocketOpen6=>"__rt_host_socket_open6",HostSocketError=>"__rt_host_socket_error",HostSocketDisconnect=>"__rt_host_socket_disconnect",HostSocketConnect=>"__rt_host_socket_connect",HostSocketBind=>"__rt_host_socket_bind",HostSocketConnect6=>"__rt_host_socket_connect6",HostSocketMulticast=>"__rt_host_socket_multicast",HostSocketBind6=>"__rt_host_socket_bind6",HostSocketListen=>"__rt_host_socket_listen",HostSocketShutdown=>"__rt_host_socket_shutdown",HostSocketNonblocking=>"__rt_host_socket_nonblocking",HostSocketLocal=>"__rt_host_socket_local",HostSocketPeer=>"__rt_host_socket_peer",HostSocketAccept=>"__rt_host_socket_accept",HostSocketPair=>"__rt_host_socket_pair",HostXattrGet=>"__rt_host_xattr_get",HostXattrSet=>"__rt_host_xattr_set",HostXattrList=>"__rt_host_xattr_list",HostXattrRemove=>"__rt_host_xattr_remove",HostInotifyOpen=>"__rt_host_inotify_open",HostInotifyAdd=>"__rt_host_inotify_add",HostInotifyRemove=>"__rt_host_inotify_remove",HostMemfdCreate=>"__rt_host_memfd_create",HostMemfdGetSeals=>"__rt_host_memfd_get_seals",HostMemfdAddSeal=>"__rt_host_memfd_add_seal",HostEventfdOpen=>"__rt_host_eventfd_open",HostPidfdOpen=>"__rt_host_pidfd_open",HostPidfdSendSignal=>"__rt_host_pidfd_send_signal",HostSocketOption=>"__rt_host_socket_option",HostSocketTimeout=>"__rt_host_socket_timeout",HostSocketMulticastInterface=>"__rt_host_socket_multicast_interface",HostSocketIpOption=>"__rt_host_socket_ip_option",HostSocketSend=>"__rt_host_socket_send",HostSocketSendTo=>"__rt_host_socket_send_to",HostSocketRecvFrom=>"__rt_host_socket_recv_from",HostSocketRecv=>"__rt_host_socket_recv",HostChmod=>"__rt_host_chmod",
         AllocBuf=>"__rt_owned_alloc",FreeBuf=>"__rt_owned_free",
         MapPages=>"__rt_page_map",ProtectPages=>"__rt_page_protect",UnmapPages=>"__rt_page_unmap",MappedLen=>"__rt_page_len",MappedRead=>"__rt_page_read",MappedWrite=>"__rt_page_write",AdvisePages=>"__rt_page_advise",
@@ -801,7 +900,7 @@ pub(crate) fn used(p:&crate::ast::CompiledProgram)->std::collections::BTreeSet<&
 /// Includes transactional allocation status outputs, through transitive calls.
 /// Unknown callees conservatively may write without a complete directory.
 pub(crate) fn may_read_memory(body:&[crate::ast::SirStmt],funcs:&[crate::ast::SirFunc])->bool {
-    scan(body.iter().collect(),funcs,true).iter().any(|n|matches!(*n,"__rt_owned_try_resize"|"__rt_host_read"|"__rt_host_read_dir"|"__rt_host_xattr_get"|"__rt_host_xattr_list"))
+    scan(body.iter().collect(),funcs,true).iter().any(|n|matches!(*n,"__rt_owned_try_resize"|"__rt_host_read"|"__rt_host_read_dir"|"__rt_host_readlink"|"__rt_host_xattr_get"|"__rt_host_xattr_list"))
 }
 fn scan<'a>(mut stmts:Vec<&'a crate::ast::SirStmt>,funcs:&'a [crate::ast::SirFunc],follow:bool)->std::collections::BTreeSet<&'static str> {
     use crate::ast::{SirStmt as S,SirExpr as E,SirCfgTerm as T};
