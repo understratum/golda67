@@ -128,7 +128,21 @@ fn main()->int {
 "#,"stale_guards")}
 #[cfg(all(target_os="linux",target_arch="x86_64"))]
 #[test]
-fn timerfd_relative_arm_disarm_and_readiness(){run(r#"
+fn timerfd_settime_arm_disarm_and_gettime(){run(r#"
+fn main()->int {
+ match std.os.timerfd_open(TimerClock::Monotonic) {Err(e)=>return e,Ok(tf)=>{
+  match std.os.timerfd_settime(tf,TimerWhen::Relative,1000000,0) {Err(e)=>return e,Ok(_)=>{}}
+  match std.os.timerfd_gettime(tf) {Err(e)=>return e,Ok(v)=>assert(v.remaining_ns>0 and v.remaining_ns<=1000000 and v.interval_ns==0)}
+  match std.os.timerfd_settime(tf,TimerWhen::Relative,0,0) {Err(e)=>return e,Ok(_)=>{}}
+  match std.os.timerfd_gettime(tf) {Err(e)=>return e,Ok(v)=>assert(v.remaining_ns==0 and v.interval_ns==0)}
+  assert(std.os.timerfd_close(tf).unwrap_or(-1)==0)
+ }}
+ return 0
+}
+"#,"armset")}
+#[cfg(all(target_os="linux",target_arch="x86_64"))]
+#[test]
+fn timerfd_expiration_readiness_via_epoll_and_read(){run(r#"
 fn expirations(c: &[u8])->int {
  let mut cnt=0
  for i in 0..8 {cnt=cnt | (i64(c[i]) << (i*8))}
@@ -136,10 +150,6 @@ fn expirations(c: &[u8])->int {
 }
 fn main()->int {
  match std.os.timerfd_open(TimerClock::Monotonic) {Err(e)=>return e,Ok(tf)=>{
-  match std.os.timerfd_settime(tf,TimerWhen::Relative,1000000,0) {Err(e)=>return e,Ok(_)=>{}}
-  match std.os.timerfd_gettime(tf) {Err(e)=>return e,Ok(v)=>assert(v.remaining_ns>0 and v.remaining_ns<=1000000 and v.interval_ns==0)}
-  match std.os.timerfd_settime(tf,TimerWhen::Relative,0,0) {Err(e)=>return e,Ok(_)=>{}}
-  match std.os.timerfd_gettime(tf) {Err(e)=>return e,Ok(v)=>assert(v.remaining_ns==0 and v.interval_ns==0)}
   match std.os.timerfd_settime(tf,TimerWhen::Relative,1000000,0) {Err(e)=>return e,Ok(_)=>{}}
   match std.os.epoll_open() {Err(e)=>return e,Ok(ep)=>{
    let interest=new EpollInterest {read:true,write:false,priority:false,rdhup:false,edge:false,oneshot:false}
@@ -157,7 +167,7 @@ fn main()->int {
  }}
  return 0
 }
-"#,"arm")}
+"#,"armread")}
 #[cfg(all(target_os="linux",target_arch="x86_64"))]
 #[test]
 fn timerfd_periodic_absolute_and_near_max_decode(){run(r#"
@@ -336,3 +346,116 @@ fn main()->int {
   let _=std::fs::remove_file(exe);let _=std::fs::remove_file(report);
  }
 }
+
+#[cfg(all(target_os="linux",target_arch="x86_64"))]
+#[test]
+fn epoll_timerfd_cloexec_is_kernel_state_and_cleared_on_exec(){
+ use std::{io::{BufRead,BufReader,Write},os::unix::fs::PermissionsExt,process::{Command,Stdio}};
+ let src=r#"
+fn append(dst:&mut [u8], used:int, src:&[u8])->int {
+ let mut k=used
+ for i in 0..len(src) {
+  if k>=len(dst) { return -1 }
+  dst[k]=src[i]; k=k+1
+ }
+ return k
+}
+fn append_fd(dst:&mut [u8], used:int, fd:int)->int {
+ if fd<0 or fd>99 { return -1 }
+ if fd>=10 {
+  if used+2>len(dst) { return -1 }
+  dst[used]=u8(48+fd/10); dst[used+1]=u8(48+fd%10); return used+2
+ }
+ if used+1>len(dst) { return -1 }
+ dst[used]=u8(48+fd); return used+1
+}
+fn main()->int {
+ match std.os.epoll_open() {Err(e)=>return e,Ok(ep)=>{
+  match std.os.timerfd_open(TimerClock::Monotonic) {Err(e)=>return e,Ok(tf)=>{
+   print_int(ep.value); print(" "); print_int(tf.value); print("\n")
+   let mut sync:[u8;1]=[u8(0)]
+   assert(host_read(0,&mut sync,0,1)==1)
+   let seg1:[u8;SEG1LEN]=[SEG1]
+   let seg2:[u8;SEG2LEN]=[SEG2]
+   let seg3:[u8;SEG3LEN]=[SEG3]
+   let mut cmd:[u8;160]=[u8(0);160]
+   let mut k=0
+   k=append(&mut cmd,k,&seg1)
+   k=append_fd(&mut cmd,k,ep.value)
+   k=append(&mut cmd,k,&seg2)
+   k=append_fd(&mut cmd,k,tf.value)
+   k=append(&mut cmd,k,&seg3)
+   if k<0 { return -1 }
+   let path:[u8;7]=[u8(47),u8(98),u8(105),u8(110),u8(47),u8(115),u8(104)]
+   let a0:[u8;2]=[u8(115),u8(104)]
+   let flag:[u8;2]=[u8(45),u8(99)]
+   let mut argv:[u8;128]=[u8(0);128]
+   let p1=std.os.argv_append(&mut argv,0,&a0).unwrap_or(-1)
+   let p2=std.os.argv_append(&mut argv,p1,&flag).unwrap_or(-1)
+   let cmdview:&[u8]=&cmd
+   let p3=std.os.argv_append(&mut argv,p2,cmdview.slice(0,k)).unwrap_or(-1)
+   let view:&[u8]=&argv
+   match std.os.run(&path,view.slice(0,p3),0,1,2) {
+    Ok(status)=>match status {
+     ProcessStatus::Exited(code)=>assert(code==0),
+     ProcessStatus::Signaled(_)=>return 1,
+    },
+    Err(error)=>return error,
+   }
+  }}
+ }}
+ return 0
+}
+"#.replace("SEG1LEN","24").replace("SEG1","u8(116),u8(101),u8(115),u8(116),u8(32),u8(33),u8(32),u8(45),u8(101),u8(32),u8(47),u8(112),u8(114),u8(111),u8(99),u8(47),u8(115),u8(101),u8(108),u8(102),u8(47),u8(102),u8(100),u8(47)").replace("SEG2LEN","28").replace("SEG2","u8(32),u8(38),u8(38),u8(32),u8(116),u8(101),u8(115),u8(116),u8(32),u8(33),u8(32),u8(45),u8(101),u8(32),u8(47),u8(112),u8(114),u8(111),u8(99),u8(47),u8(115),u8(101),u8(108),u8(102),u8(47),u8(102),u8(100),u8(47)").replace("SEG3LEN","24").replace("SEG3","u8(32),u8(38),u8(38),u8(32),u8(101),u8(99),u8(104),u8(111),u8(32),u8(67),u8(76),u8(79),u8(69),u8(88),u8(69),u8(67),u8(95),u8(69),u8(88),u8(69),u8(67),u8(95),u8(79),u8(75)");
+ for tier in TIERS {
+  let art=compile(&src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));
+  let exe=std::env::temp_dir().join(format!("golda-epoll-cloexec-{}-{tier:?}",std::process::id()));
+  std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();
+  let mut child=Command::new(&exe).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+  let mut stdout=BufReader::new(child.stdout.take().unwrap());
+  let mut line=String::new();stdout.read_line(&mut line).unwrap();
+  let fds:Vec<u32>=line.split_whitespace().map(|v|v.parse().unwrap()).collect();
+  assert_eq!(fds.len(),2,"{tier:?}: {line}");
+  for fd in &fds {
+   let info=std::fs::read_to_string(format!("/proc/{}/fdinfo/{fd}",child.id())).unwrap();
+   let flags=u32::from_str_radix(info.lines().find_map(|l|l.strip_prefix("flags:\t")).unwrap(),8).unwrap();
+   assert_ne!(flags & 0o2000000,0,"{tier:?}: fd {fd} lacks kernel FD_CLOEXEC: {info}");
+  }
+  child.stdin.take().unwrap().write_all(b"x").unwrap();
+  let mut rest=String::new();stdout.read_line(&mut rest).unwrap();
+  assert_eq!(rest.trim(),"CLOEXEC_EXEC_OK","{tier:?}: fds survived exec without CLOEXEC");
+  let out=child.wait_with_output().unwrap();
+  assert!(out.status.success(),"{tier:?}: {}",String::from_utf8_lossy(&out.stderr));
+  let _=std::fs::remove_file(&exe);
+ }
+}
+#[cfg(all(target_os="linux",target_arch="x86_64"))]
+#[test]
+fn external_write_buffers_survive_all_optimization_tiers(){run(r#"
+fn main()->int {
+ match std.os.eventfd_open(EventFdMode::Counter,u32(0)) {Err(e)=>return e,Ok(ef)=>{
+  match std.os.epoll_open() {Err(e)=>return e,Ok(ep)=>{
+   let interest=new EpollInterest {read:true,write:false,priority:false,rdhup:false,edge:false,oneshot:false}
+   match std.os.epoll_add(ep,ef.value,interest) {Err(e)=>return e,Ok(_)=>{}}
+   match std.os.eventfd_write(ef,u64(1)) {Err(e)=>return e,Ok(_)=>{}}
+   let mut out:[u8;64]=[u8(170);64]
+   match std.os.epoll_wait(ep,&mut out,1000) {Err(e)=>return e,Ok(n)=>{
+    assert(n==1)
+    assert(out[0]==1 and out[1]==0 and out[2]==0 and out[3]==0)
+    assert(out[4]==u8(ef.value) and out[5]==0 and out[6]==0 and out[7]==0)
+    assert(out[8]==0 and out[9]==0 and out[10]==0 and out[11]==0)
+    assert(out[12]==170 and out[63]==170)
+   }}
+   assert(std.os.epoll_close(ep).unwrap_or(-1)==0)
+   assert(std.os.eventfd_close(ef).unwrap_or(-1)==0)
+  }}
+  match std.os.timerfd_open(TimerClock::Monotonic) {Err(e)=>return e,Ok(tf)=>{
+   let mut g:[u8;32]=[u8(170);32]
+   assert(linux_host_timerfd_gettime(tf.value,&mut g)==32)
+   assert(g[0]==0 and g[7]==0 and g[16]==0 and g[23]==0 and g[31]==0)
+   assert(std.os.timerfd_close(tf).unwrap_or(-1)==0)
+  }}
+ }}
+ return 0
+}
+"#,"external_write")}

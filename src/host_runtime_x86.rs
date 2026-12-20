@@ -660,11 +660,10 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
         // silently extended).
         "__rt_host_epoll_open"=>{
             // rdi=mode: only the fixed CLOEXEC request (mode 0) is accepted.
-            c.b(&[0x48,0x85,0xff]); // test rdi,rdi
-            c.b(&[0x75,0x08]); // jnz invalid (+8)
-            c.b(&[0xb8,0x23,0x01,0x00,0x00]); // mov eax,291 (epoll_create1)
-            c.b(&[0x0f,0x05,0xc3]); // syscall; ret
-            c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // mov rax,-22; ret
+            c.b(&[
+            0x48,0x85,0xff,0x75,0x0d,0xbf,0x00,0x00,0x08,0x00,0xb8,0x23,
+            0x01,0x00,0x00,0x0f,0x05,0xc3,0x48,0xc7,0xc0,0xea,0xff,0xff,
+            0xff,0xc3]); // mov rax,-22; ret
         },
         "__rt_host_epoll_ctl"=>{
             // rdi=epfd, rsi=op, rdx=fd, rcx=events (u32 range).
@@ -1380,7 +1379,7 @@ pub(crate) fn used(p:&crate::ast::CompiledProgram)->std::collections::BTreeSet<&
 /// Includes transactional allocation status outputs, through transitive calls.
 /// Unknown callees conservatively may write without a complete directory.
 pub(crate) fn may_read_memory(body:&[crate::ast::SirStmt],funcs:&[crate::ast::SirFunc])->bool {
-    scan(body.iter().collect(),funcs,true).iter().any(|n|matches!(*n,"__rt_scope_execute_private"|"__rt_scope_run_joined"|"__rt_scope_word_create_checked"|"__rt_scope_word_drop_checked"|"__rt_scope_word_load"|"__rt_scope_word_store"|"__rt_scope_word_cas"|"__rt_scope_word_wait"|"__rt_scope_word_wake"|"__rt_owned_try_resize"|"__rt_host_readv2"|"__rt_host_pread"|"__rt_host_read"|"__rt_host_read_dir"|"__rt_host_xattr_get"|"__rt_host_xattr_list"))
+    scan(body.iter().collect(),funcs,true).iter().any(|n|matches!(*n,"__rt_scope_execute_private"|"__rt_scope_run_joined"|"__rt_scope_word_create_checked"|"__rt_scope_word_drop_checked"|"__rt_scope_word_load"|"__rt_scope_word_store"|"__rt_scope_word_cas"|"__rt_scope_word_wait"|"__rt_scope_word_wake"|"__rt_owned_try_resize"|"__rt_host_readv2"|"__rt_host_pread"|"__rt_host_read"|"__rt_host_read_dir"|"__rt_host_xattr_get"|"__rt_host_xattr_list"|"__rt_host_epoll_wait"|"__rt_host_epoll_pwait"|"__rt_host_timerfd_gettime"))
 }
 fn scan<'a>(mut stmts:Vec<&'a crate::ast::SirStmt>,funcs:&'a [crate::ast::SirFunc],follow:bool)->std::collections::BTreeSet<&'static str> {
     use crate::ast::{SirStmt as S,SirExpr as E,SirCfgTerm as T};

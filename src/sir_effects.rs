@@ -143,6 +143,19 @@ mod tests {
         }
     }
     #[test]
+    fn host_external_buffer_writers_block_speculative_execution() {
+        // Helpers that write caller buffers through the kernel must be treated
+        // as external-write barriers by every optimizer tier (may_read_memory
+        // feeds Futamura/supercompile and the tier external-write analysis).
+        for f in [StdFn::HostEpollWait, StdFn::HostEpollPwait, StdFn::HostTimerfdGettime] {
+            let operation=SirStmt::Expr(SirExpr::StdCall {func:f,args:vec![]});
+            assert!(crate::host_runtime_x86::may_read_memory(&[operation.clone()],&[]),"{f:?} must block speculative external writes");
+            let callee=SirFunc {name:"external_writer".into(),params:vec![],ret_ty:Type::Void,is_pure:false,is_async:false,locals:vec![],body:vec![operation],span:crate::span::Span::new(0,0)};
+            let caller=SirStmt::If {cond:SirExpr::Bool(false),then_body:vec![SirStmt::Expr(SirExpr::Call {func_name:"external_writer".into(),args:vec![]})],else_body:vec![]};
+            assert!(crate::host_runtime_x86::may_read_memory(&[caller],&[callee]),"transitive {f:?}");
+        }
+    }
+    #[test]
     fn scoped_allocation_effects_propagate_through_callers() {
         for func in [StdFn::ScopedWordCreate,StdFn::ScopedRun {worker:0},StdFn::ScopedExecute {worker:0}] {
             assert!(intrinsic_may_allocate(func),"{func:?}");
