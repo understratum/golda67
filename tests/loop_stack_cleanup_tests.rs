@@ -21,6 +21,21 @@ fn make_executable(path: &std::path::Path) {
     let _ = path;
 }
 
+// Concurrent tests can briefly inherit an open executable during fork/exec.
+// Retry only Linux ETXTBSY, as the other native runtime test harnesses do.
+fn run_executable(path: &std::path::Path) -> std::process::Output {
+    for attempt in 0..20 {
+        match std::process::Command::new(path).output() {
+            Ok(output) => return output,
+            Err(error) if cfg!(unix) && error.raw_os_error() == Some(26) && attempt < 19 => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(error) => panic!("failed to run {}: {error}", path.display()),
+        }
+    }
+    unreachable!()
+}
+
 fn run(source: &str, label: &str, expected: i32) {
     for tier in [OptTier::O0, OptTier::O1, OptTier::O2, OptTier::O3] {
         let artifact = golda::compile_source_with_options(source, native_target(), Default::default(), tier, None)
@@ -28,7 +43,7 @@ fn run(source: &str, label: &str, expected: i32) {
         let path = executable_path(label);
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(expected), "{label} {tier:?} {:?}", output.status);
     }
@@ -68,7 +83,7 @@ fn sir_tail_call_from_dynamic_range_unwinds_saved_bound() {
     let path = executable_path("sir_tail");
     std::fs::write(&path, bytes).unwrap();
     make_executable(&path);
-    let output = std::process::Command::new(&path).output().unwrap();
+    let output = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(output.status.code(), Some(7), "{:?}", output.status);
 }
@@ -85,7 +100,7 @@ fn cfg_return_inside_dynamic_range_unwinds_saved_bound() {
     let path = executable_path("cfg_return");
     std::fs::write(&path, bytes).unwrap();
     make_executable(&path);
-    let output = std::process::Command::new(&path).output().unwrap();
+    let output = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(output.status.code(), Some(7), "{:?}", output.status);
 }
@@ -98,7 +113,7 @@ fn typed_range_bounds_with_effects_return_at_all_tiers() {
         let path = executable_path("typed_effects");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(4), "{tier:?} {:?}", output.status);
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "3\n5\n", "{tier:?}");
@@ -126,7 +141,7 @@ fn typed_statement_after_let_preserves_effect_order() {
         let path = executable_path("typed_statement_effects");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(3), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "3\n4\n", "{tier:?}");
@@ -141,7 +156,7 @@ fn typed_consecutive_statements_and_return_preserve_effect_order() {
         let path = executable_path("typed_statements_return_effects");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(9), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "3\n4\n5\n6\n", "{tier:?}");
@@ -163,7 +178,7 @@ fn typed_control_after_statements_preserves_effect_order() {
             let path = executable_path(label);
             std::fs::write(&path, artifact.bytes).unwrap();
             make_executable(&path);
-            let output = std::process::Command::new(&path).output().unwrap();
+            let output = run_executable(&path);
             std::fs::remove_file(path).unwrap();
             assert_eq!(output.status.code(), Some(expected), "{label} {tier:?}");
             assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), stdout, "{label} {tier:?}");
@@ -179,7 +194,7 @@ fn typed_interleaved_lets_preserve_native_effect_order() {
         let path = executable_path("typed_interleaved_effects");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(7), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "3\n4\n7\n8\n11\n", "{tier:?}");
@@ -200,7 +215,7 @@ fn statement_template_typed_wrapper_preserves_runtime_effects() {
         let path = executable_path("template_typed_wrapper_effects");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(4), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "3\n4\n4\n", "{tier:?}");
@@ -215,7 +230,7 @@ fn typed_template_expression_arguments_keep_precedence_and_unused_effects() {
         let path = executable_path("template_typed_expr_precedence");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(7), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "6\n3\n3\n6\n", "{tier:?}");
@@ -230,7 +245,7 @@ fn nested_typed_wrappers_keep_textual_precedence_and_effect_order() {
         let path = executable_path("nested_typed_wrapper_effects");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(7), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "3\n7\n", "{tier:?}");
@@ -245,7 +260,7 @@ fn statement_template_typed_sequence_executes_in_order() {
         let path = executable_path("template_typed_sequence_effects");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(3), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "3\n4\n5\n6\n7\n", "{tier:?}");
@@ -260,7 +275,7 @@ fn typed_template_nested_blocks_and_direct_calls_run_in_order() {
         let path = executable_path("template_typed_blocks_calls");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(3), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "3\n4\n5\n6\n", "{tier:?}");
@@ -275,7 +290,7 @@ fn typed_template_builtins_see_earlier_generated_helper() {
         let path = executable_path("template_typed_builtin_context");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(3), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "7\n", "{tier:?}");
@@ -306,7 +321,7 @@ fn typed_calls_nested_in_v10_helpers_keep_runtime_effects() {
             let path = executable_path(&format!("typed_inside_v10_{suffix}"));
             std::fs::write(&path, bytes).unwrap();
             make_executable(&path);
-            let output = std::process::Command::new(&path).output().unwrap();
+            let output = run_executable(&path);
             std::fs::remove_file(path).unwrap();
             output
         };
@@ -326,7 +341,7 @@ fn nested_specialized_typed_calls_preserve_runtime_effects() {
         let path = executable_path("nested_typed_specializations_effects");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(10), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "3\n4\n7\n3\n4\n7\n", "{tier:?}");
@@ -341,7 +356,7 @@ fn composed_nested_typed_arguments_keep_effects_and_short_circuit() {
         let path = executable_path("composed_nested_typed_effects");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(12), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "3\n4\n18\n3\n4\n9\n", "{tier:?}");
@@ -356,7 +371,7 @@ fn nested_typed_arguments_inside_scalar_containers_keep_effects() {
         let path = executable_path("nested_typed_container_effects");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(9), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "2\n5\n6\n2\n5\n6\n", "{tier:?}");
@@ -371,7 +386,7 @@ fn nested_typed_runtime_proof_preserves_effects_in_wrappers() {
         let path = executable_path("nested_typed_proof_effects");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(7), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "3\n4\n5\n6\n3\n4\n5\n6\n", "{tier:?}");
@@ -386,7 +401,7 @@ fn unary_scalar_call_propagates_nested_typed_runtime_and_effects() {
         let path = executable_path("nested_typed_unary_effects");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(6), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "3\n4\n5\n3\n4\n5\n", "{tier:?}");
@@ -401,7 +416,7 @@ fn nested_typed_runtime_through_unary_intrinsics_keeps_effects() {
         let path = executable_path("nested_typed_unary_intrinsic_effects");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(5), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "3\n4\n9\n3\n4\n", "{tier:?}");
@@ -416,7 +431,7 @@ fn multiarg_scalar_call_propagates_nested_typed_runtime_effects() {
         let path = executable_path("nested_typed_multiarg_effects");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(6), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "3\n1\n4\n5\n3\n1\n4\n5\n", "{tier:?}");
@@ -431,7 +446,7 @@ fn nested_typed_runtime_through_numeric_intrinsics_keeps_effects() {
         let path = executable_path("nested_typed_numeric_intrinsic_effects");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(5), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "3\n4\n9\n4\n3\n4\n", "{tier:?}");
@@ -446,7 +461,7 @@ fn generated_helper_propagates_nested_typed_runtime_effects() {
         let path = executable_path("nested_typed_generated_proof_effects");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(5), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "3\n4\n3\n4\n", "{tier:?}");
@@ -470,7 +485,7 @@ fn multiple_nested_typed_results_match_eager_native_effects() {
             let path = executable_path(&format!("multiple_nested_typed_{suffix}"));
             std::fs::write(&path, bytes).unwrap();
             make_executable(&path);
-            let output = std::process::Command::new(&path).output().unwrap();
+            let output = run_executable(&path);
             std::fs::remove_file(path).unwrap();
             output
         };
@@ -490,7 +505,7 @@ fn typed_runtime_proof_selected_branches_preserve_effects() {
         let path = executable_path("nested_typed_select_branches_effects");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(5), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "3\n4\n3\n4\n", "{tier:?}");
@@ -505,7 +520,7 @@ fn nested_typed_runtime_through_operators_preserves_effects_and_short_circuit() 
         let path = executable_path("nested_typed_operator_effects");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(6), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "3\n10\n3\n5\n", "{tier:?}");
@@ -520,7 +535,7 @@ fn parameter_runtime_proof_through_intrinsics_preserves_effects() {
         let path = executable_path("parameter_intrinsic_runtime_effects");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(5), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "3\n3\n4\n3\n3\n4\n", "{tier:?}");
@@ -535,7 +550,7 @@ fn parameter_runtime_cast_proof_preserves_native_effects() {
         let path = executable_path("parameter_cast_runtime_effects");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(7), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "3\n3\n", "{tier:?}");
@@ -550,7 +565,7 @@ fn nested_typed_runtime_casts_preserve_effects() {
         let path = executable_path("nested_typed_cast_effects");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(7), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "3\n3\n", "{tier:?}");
@@ -565,7 +580,7 @@ fn nested_typed_integer_cast_proof_preserves_native_effects() {
         let path = executable_path("nested_typed_integer_cast_effects");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(5), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "3\n4\n3\n4\n", "{tier:?}");
@@ -580,7 +595,7 @@ fn integer_cast_nonliteral_intrinsic_keeps_runtime_effects() {
         let path = executable_path("integer_cast_intrinsic_effects");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(5), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "3\n3\n", "{tier:?}");
@@ -603,7 +618,7 @@ fn grouped_scalar_calls_inside_integer_cast_match_eager_effects() {
             let path = executable_path(&format!("integer_grouped_call_{suffix}"));
             std::fs::write(&path, bytes).unwrap();
             make_executable(&path);
-            let output = std::process::Command::new(&path).output().unwrap();
+            let output = run_executable(&path);
             std::fs::remove_file(path).unwrap();
             output
         };
@@ -623,7 +638,7 @@ fn first_typed_specialization_keeps_source_order_natively() {
         let path = executable_path("first_typed_specialization_order");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(5), "{tier:?}");
     }
@@ -645,7 +660,7 @@ fn mixed_typed_cached_projection_matches_eager_native_effects() {
             let path = executable_path(&format!("mixed_typed_projection_{suffix}"));
             std::fs::write(&path, bytes).unwrap();
             make_executable(&path);
-            let output = std::process::Command::new(&path).output().unwrap();
+            let output = run_executable(&path);
             std::fs::remove_file(path).unwrap();
             output
         };
@@ -673,7 +688,7 @@ fn nested_typed_cast_operators_and_type_queries_match_eager_effects() {
             let path = executable_path(&format!("nested_typed_operators_query_{suffix}"));
             std::fs::write(&path, bytes).unwrap();
             make_executable(&path);
-            let output = std::process::Command::new(&path).output().unwrap();
+            let output = run_executable(&path);
             std::fs::remove_file(path).unwrap();
             output
         };
@@ -700,7 +715,7 @@ fn integer_cast_generated_and_numeric_helpers_match_eager_effects() {
             let path = executable_path(&format!("cast_generated_numeric_effects_{suffix}"));
             std::fs::write(&path, bytes).unwrap();
             make_executable(&path);
-            let output = std::process::Command::new(&path).output().unwrap();
+            let output = run_executable(&path);
             std::fs::remove_file(path).unwrap();
             output
         };
@@ -720,7 +735,7 @@ fn deferred_field_get_preserves_runtime_effects_at_every_tier() {
         let path = executable_path("lazy_field_get_effects");
         std::fs::write(&path, artifact.bytes).unwrap();
         make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(9), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "42\n", "{tier:?}");
@@ -742,7 +757,7 @@ fn field_get_effects_match_eager_on_native_targets_and_tiers() {
         let run = |bytes: &[u8], label: &str| {
             let path = executable_path(label);
             std::fs::write(&path, bytes).unwrap(); make_executable(&path);
-            let output = std::process::Command::new(&path).output().unwrap();
+            let output = run_executable(&path);
             std::fs::remove_file(path).unwrap(); output
         };
         let lazy = run(&lazy_bytes, "field_get_lazy");
@@ -786,7 +801,7 @@ fn deferred_struct_initializers_preserve_effect_order() {
         let artifact = golda::compile_source_with_options(src, native_target(), Default::default(), tier, None).unwrap();
         let path = executable_path("deferred_struct_init_effects");
         std::fs::write(&path, artifact.bytes).unwrap(); make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap(); std::fs::remove_file(path).unwrap();
+        let output = run_executable(&path); std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(7), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "3\n4\n", "{tier:?}");
     }
@@ -811,7 +826,7 @@ fn deferred_array_literals_preserve_order_and_values() {
         let artifact = golda::compile_source_with_options(src, native_target(), Default::default(), tier, None).unwrap();
         let path = executable_path("deferred_array_literal_effects");
         std::fs::write(&path, artifact.bytes).unwrap(); make_executable(&path);
-        let output = std::process::Command::new(&path).output().unwrap(); std::fs::remove_file(path).unwrap();
+        let output = run_executable(&path); std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(7), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n"), "3\n4\n", "{tier:?}");
     }
@@ -824,7 +839,7 @@ fn deferred_prelude_calls_execute_with_expected_effects() {
         let artifact = golda::compile_source_with_options(src, native_target(), Default::default(), tier, None).unwrap();
         let path = executable_path("deferred_prelude_effects");
         std::fs::write(&path, artifact.bytes).unwrap(); make_executable(&path);
-        let out = std::process::Command::new(&path).output().unwrap(); std::fs::remove_file(path).unwrap();
+        let out = run_executable(&path); std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(3), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "9\n", "{tier:?}");
     }
@@ -837,7 +852,7 @@ fn deferred_contract_function_executes_at_all_tiers() {
         let artifact = golda::compile_source_with_options(src, native_target(), Default::default(), tier, None).unwrap();
         let path = executable_path("deferred_contract_function");
         std::fs::write(&path, artifact.bytes).unwrap(); make_executable(&path);
-        let out = std::process::Command::new(&path).output().unwrap(); std::fs::remove_file(path).unwrap();
+        let out = run_executable(&path); std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(10), "{tier:?}");
     }
 }
@@ -849,7 +864,7 @@ fn computed_deferred_index_preserves_call_effects() {
         let artifact = golda::compile_source_with_options(src, native_target(), Default::default(), tier, None).unwrap();
         let path = executable_path("deferred_computed_index");
         std::fs::write(&path, artifact.bytes).unwrap(); make_executable(&path);
-        let out = std::process::Command::new(&path).output().unwrap(); std::fs::remove_file(path).unwrap();
+        let out = run_executable(&path); std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(9), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "1\n", "{tier:?}");
     }
@@ -862,7 +877,7 @@ fn annotated_local_plain_aggregates_execute_at_all_tiers() {
         let artifact = golda::compile_source_with_options(src, native_target(), Default::default(), tier, None).unwrap();
         let path = executable_path("deferred_annotated_aggregates");
         std::fs::write(&path, artifact.bytes).unwrap(); make_executable(&path);
-        let out = std::process::Command::new(&path).output().unwrap(); std::fs::remove_file(path).unwrap();
+        let out = run_executable(&path); std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(9), "{tier:?}");
     }
 }
@@ -877,7 +892,7 @@ fn deferred_async_body_executes_at_all_tiers() {
         let artifact = golda::compile_source_with_options(src, native_target(), Default::default(), tier, None).unwrap();
         let path = executable_path("deferred_async");
         std::fs::write(&path, artifact.bytes).unwrap(); make_executable(&path);
-        let out = std::process::Command::new(&path).output().unwrap(); std::fs::remove_file(path).unwrap();
+        let out = run_executable(&path); std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(5), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "4\n", "{tier:?}");
     }
@@ -890,7 +905,7 @@ fn deferred_enum_parameter_return_abi_executes_at_all_tiers() {
         let artifact = golda::compile_source_with_options(src, native_target(), Default::default(), tier, None).unwrap();
         let path = executable_path("deferred_enum_abi");
         std::fs::write(&path, artifact.bytes).unwrap(); make_executable(&path);
-        let out = std::process::Command::new(&path).output().unwrap(); std::fs::remove_file(path).unwrap();
+        let out = run_executable(&path); std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(0), "{tier:?}");
     }
 }
@@ -902,7 +917,7 @@ fn deferred_buffer_lifetime_and_contents_execute_at_all_tiers() {
         let artifact = golda::compile_source_with_options(src, native_target(), Default::default(), tier, None).unwrap();
         let path = executable_path("deferred_buffer_lifetime");
         std::fs::write(&path, artifact.bytes).unwrap(); make_executable(&path);
-        let out = std::process::Command::new(&path).output().unwrap(); std::fs::remove_file(path).unwrap();
+        let out = run_executable(&path); std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(9), "{tier:?}");
     }
 }
@@ -915,7 +930,7 @@ fn deferred_composed_async_executes_with_effects_at_all_tiers() {
         let artifact = golda::compile_source_with_options(src, native_target(), Default::default(), tier, None).unwrap();
         let path = executable_path("deferred_composed_async");
         std::fs::write(&path, artifact.bytes).unwrap(); make_executable(&path);
-        let out = std::process::Command::new(&path).output().unwrap(); std::fs::remove_file(path).unwrap();
+        let out = run_executable(&path); std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(6), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "4\n", "{tier:?}");
     }
@@ -928,7 +943,7 @@ fn deferred_owned_buffer_function_abi_executes_at_all_tiers() {
         let artifact = golda::compile_source_with_options(src, native_target(), Default::default(), tier, None).unwrap();
         let path = executable_path("deferred_owned_abi");
         std::fs::write(&path, artifact.bytes).unwrap(); make_executable(&path);
-        let out = std::process::Command::new(&path).output().unwrap(); std::fs::remove_file(path).unwrap();
+        let out = run_executable(&path); std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(11), "{tier:?}");
     }
 }
@@ -940,7 +955,7 @@ fn deferred_array_borrows_and_resize_run_at_all_tiers() {
         let artifact = golda::compile_source_with_options(src, native_target(), Default::default(), tier, None).unwrap();
         let path = executable_path("deferred_borrow_resize");
         std::fs::write(&path, artifact.bytes).unwrap(); make_executable(&path);
-        let out = std::process::Command::new(&path).output().unwrap(); std::fs::remove_file(path).unwrap();
+        let out = run_executable(&path); std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(7), "{tier:?}");
     }
 }
@@ -952,7 +967,7 @@ fn deferred_borrowed_parameter_abi_executes_at_all_tiers() {
         let artifact = golda::compile_source_with_options(src, native_target(), Default::default(), tier, None).unwrap();
         let path = executable_path("deferred_slice_abi");
         std::fs::write(&path, artifact.bytes).unwrap(); make_executable(&path);
-        let out = std::process::Command::new(&path).output().unwrap(); std::fs::remove_file(path).unwrap();
+        let out = run_executable(&path); std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(7), "{tier:?}");
     }
 }
@@ -964,7 +979,7 @@ fn deferred_borrowed_return_abi_executes_at_all_tiers() {
         let artifact = golda::compile_source_with_options(src, native_target(), Default::default(), tier, None).unwrap();
         let path = executable_path("deferred_reference_return");
         std::fs::write(&path, artifact.bytes).unwrap(); make_executable(&path);
-        let out = std::process::Command::new(&path).output().unwrap(); std::fs::remove_file(path).unwrap();
+        let out = run_executable(&path); std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(7), "{tier:?}");
     }
 }
@@ -976,7 +991,7 @@ fn deferred_mutable_slice_and_slice_return_abi_execute_at_all_tiers() {
         let artifact = golda::compile_source_with_options(src, native_target(), Default::default(), tier, None).unwrap();
         let path = executable_path("deferred_mutable_slice_abi");
         std::fs::write(&path, artifact.bytes).unwrap(); make_executable(&path);
-        let out = std::process::Command::new(&path).output().unwrap(); std::fs::remove_file(path).unwrap();
+        let out = run_executable(&path); std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(7), "{tier:?}");
     }
 }
@@ -988,7 +1003,7 @@ fn deferred_function_defer_blocks_run_in_lifo_order_at_all_tiers() {
         let artifact = golda::compile_source_with_options(src, native_target(), Default::default(), tier, None).unwrap();
         let path = executable_path("deferred_defer_lifo");
         std::fs::write(&path, artifact.bytes).unwrap(); make_executable(&path);
-        let out = std::process::Command::new(&path).output().unwrap(); std::fs::remove_file(path).unwrap();
+        let out = run_executable(&path); std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(4), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "4\n5\n", "{tier:?}");
     }
@@ -1001,7 +1016,7 @@ fn deferred_unbraced_cleanup_runs_in_order_at_all_tiers() {
         let artifact = golda::compile_source_with_options(src, native_target(), Default::default(), tier, None).unwrap();
         let path = executable_path("deferred_unbraced_lifo");
         std::fs::write(&path, artifact.bytes).unwrap(); make_executable(&path);
-        let out = std::process::Command::new(&path).output().unwrap(); std::fs::remove_file(path).unwrap();
+        let out = run_executable(&path); std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(4), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "4\n5\n", "{tier:?}");
     }
@@ -1014,7 +1029,7 @@ fn expanded_deferred_prelude_numeric_calls_run_at_all_tiers() {
         let artifact = golda::compile_source_with_options(src, native_target(), Default::default(), tier, None).unwrap();
         let path = executable_path("deferred_extended_std");
         std::fs::write(&path, artifact.bytes).unwrap(); make_executable(&path);
-        let out = std::process::Command::new(&path).output().unwrap(); std::fs::remove_file(path).unwrap();
+        let out = run_executable(&path); std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(3), "{tier:?}");
     }
 }
@@ -1080,7 +1095,7 @@ fn egraph_preserves_effect_at_all_tiers() {
         let artifact = golda::compile_source_with_options(effect, native_target(), Default::default(), tier, None).unwrap();
         let path = executable_path("egraph_preserve_effect");
         std::fs::write(&path, artifact.bytes).unwrap(); make_executable(&path);
-        let out = std::process::Command::new(&path).output().unwrap(); std::fs::remove_file(path).unwrap();
+        let out = run_executable(&path); std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(0), "{tier:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "17\n", "{tier:?}");
 

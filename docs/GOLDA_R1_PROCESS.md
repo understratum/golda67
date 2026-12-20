@@ -58,8 +58,11 @@ fd 2, если standard slots были закрыты. Поэтому dup2 не 
 stdio source или error channel. EINTR при fcntl/read/write/dup2/wait повторяется;
 close не повторяется после EINTR. Temporary fds закрываются и в error paths.
 
-Child exec failure передаётся через отдельный CLOEXEC error pipe. Parent ждёт
-**конкретный forked pid**, включая failed-exec child, прежде чем вернуть результат.
+Child exec failure передаётся через отдельный CLOEXEC error pipe. Parent вызывает wait для
+**конкретного forked pid**, включая failed-exec child, и повторяет EINTR. При
+успешном wait child reaped; неожиданная ошибка wait не доказывает reaping.
+Ошибка чтения error pipe имеет приоритет над ошибкой wait, а ошибки внутренних
+close не гарантированно публикуются.
 Нет выдачи exec failure за обычный child exit 127 или оставленного zombie в
 проверенных error cases. Raw wait/exec errors сохраняются, не маскируются нулём.
 

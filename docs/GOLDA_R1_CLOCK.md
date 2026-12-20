@@ -38,8 +38,8 @@ tmp_bench/project_bundle_timed selfhost/r1/declarations/probe.gld > tmp_bench/pr
 **Linux x86-64**. Сигнатура, arity, impure classification, byte mutability,
 initialization/descriptor contracts, target seal и IRQ exclusion добавлены в B0.
 
-- Допустимы только **1 / CLOCK_MONOTONIC** и **7 / CLOCK_BOOTTIME**.
-  Realtime, process/thread CPU clocks, negative, unknown и wide/truncating ids
+- Допустимы **0 / CLOCK_REALTIME**, **1 / CLOCK_MONOTONIC** и **7 / CLOCK_BOOTTIME**.
+  Process/thread CPU clocks, negative, unknown и wide/truncating ids
   возвращают **-22 до syscall**. Это намеренная ограниченная policy.
 - Storage должен быть **полностью initialized mutable u8 slice**, длина ≥16.
   Short slice → **-22**, без записи. `&[u8]`, `&mut [int]` и другие lane types
@@ -100,7 +100,7 @@ Usage error →64. Diagnostic output сам по себе остаётся best 
 
 Clock sample не означает неизменность source files, atomic filesystem snapshot,
 защиту от time namespace changes или гарантию отсутствия ошибок следующего syscall.
-Нет sleep/timer scheduling, cancellation или child execution timeout.
+`std.os.sleep_ms` теперь реализует отдельное относительное ожидание (см. `STD_OS_LINUX.md`); timer scheduling, cancellation и child execution timeout отсутствуют.
 
 ## Проверки
 

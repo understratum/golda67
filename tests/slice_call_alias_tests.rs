@@ -74,3 +74,30 @@ fn replay_proves_adjacent_dynamic_partition_but_not_distinct_boundaries(){
         }
     }
 }
+
+#[cfg(all(target_os="linux", target_arch="x86_64"))]
+#[test]
+fn call_mutating_subslice_invalidates_backing_array_facts_all_tiers(){
+    use std::{os::unix::fs::PermissionsExt,process::Command,sync::atomic::{AtomicU64,Ordering}};
+    static NEXT:AtomicU64=AtomicU64::new(0);
+    let source=r#"
+fn write_first(dst: &mut [u8]) -> int {
+    dst[0]=u8(42)
+    return 0
+}
+fn main()->int {
+    let mut bytes:[u8;4]=[u8(1),u8(2),u8(3),u8(4)]
+    assert(write_first((&mut bytes).slice(1,3))==0)
+    if bytes[1]!=42 {return 1}
+    if bytes[0]!=1 or bytes[2]!=3 or bytes[3]!=4 {return 2}
+    return 0
+}
+"#;
+    for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {
+        let art=compile(source,TargetOs::LinuxX86_64,tier).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));
+        let exe=std::env::temp_dir().join(format!("golda-subslice-call-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
+        std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let status=Command::new(&exe).status().unwrap();let _=std::fs::remove_file(&exe);
+        assert_eq!(status.code(),Some(0),"{tier:?}");
+    }
+}

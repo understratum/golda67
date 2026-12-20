@@ -1,0 +1,501 @@
+# Linux syscall inventory — этап 1
+
+Этот файл генерируется `python3 tools/linux_syscall_inventory.py`. Проверка:
+`python3 tools/linux_syscall_inventory.py --check`. Ручные сопоставления — в
+`PATHS` генератора и `tools/linux_syscall_decisions.py`; их нужно пересматривать
+при изменениях API/backend. Все 362 x86-64 имени классифицированы явно;
+автоматическое назначение статуса по умолчанию запрещено.
+
+## Область и ограничения
+
+Текущий scope развития Linux API — **Linux x86-64**. Существующие AArch64 и
+RISC-V64 backend и результаты cross-compilation сохраняются как экспериментальные;
+поддержка этих ABI в self-hosted компиляторе — отдельная будущая работа, а не
+заявленная parity. Колонки других ABI оставлены для исторической инвентаризации,
+обнаруженных расхождений и последующего возвращения к ним.
+
+База — **Linux UAPI 6.1.174**, извлечённая из закреплённых upstream-файлов
+в [машиночитаемый snapshot](LINUX_UAPI_6_1_174_SYSCALLS.json). Таблица
+сопоставлена с `runtime/std_os_linux.gld`: 362 имени в x86-64 таблице,
+по 306 имён в заголовках AArch64 и RISC-V64. Проверка исходных файлов по
+SHA-256 и правила извлечения — в `tools/extract_linux_uapi_inventory.py`.
+При наличии дерева исходников Linux v6.1.174 проверка воспроизводимости:
+`python3 tools/extract_linux_uapi_inventory.py --check /путь/к/linux`.
+Требуется C preprocessor; сеть при этой проверке не используется.
+
+Этап 1 завершён в пределах этой фиксированной x86-64 базы: каждому имени задан
+найденный путь, направление typed API или решение не предоставлять общий API.
+Это инвентаризационное решение, не реализация этапов 3–9 и не доказательство
+полноты исполнения, необходимое для этапа 10. Для предложений не существует
+runtime-тестов до реализации; их contracts и evidence проверяются отдельно.
+
+Номера в таблице — из UAPI, **не значения констант Golda**. Символ † помечает
+строку, где константа Golda для данного ABI отсутствует или расходится с UAPI.
+На текущей базе таких расхождений 13 (7 AArch64, 6 RISC-V64), плюс полностью
+отсутствующая константа RISC-V `RISCV_FLUSH_ICACHE`. Golda неправильно выдаёт
+`-1` для некоторых реально определённых архитектурных номеров; это обнаружено,
+но на этапе инвентаризации поведение каталога не меняется. Символ `—` означает
+отсутствие имени в используемом UAPI соответствующего ABI, не отсутствие
+эквивалентного вызова под другим именем. Номер заголовка не гарантирует,
+что syscall включён в конкретное ядро, разрешён политикой или реализован Golda.
+
+Вне baseline: x32, compat ABI, неименованные/зарезервированные слоты и новые
+версии UAPI. x86 `_sysctl` оставлен в таблице UAPI, но привязан к
+`sys_ni_syscall`; остальные номера не являются доказательством выполнения.
+Этап 10 должен отдельно подтвердить реальные пути, target-specific semantics,
+условия ядра и подходящие runtime evidence; этот документ их не подменяет.
+
+Источники baseline: [x86-64](https://github.com/gregkh/linux/blob/v6.1.174/arch/x86/entry/syscalls/syscall_64.tbl),
+[asm-generic](https://github.com/gregkh/linux/blob/v6.1.174/include/uapi/asm-generic/unistd.h),
+[RISC-V](https://github.com/gregkh/linux/blob/v6.1.174/arch/riscv/include/uapi/asm/unistd.h),
+[AArch64](https://github.com/gregkh/linux/blob/v6.1.174/arch/arm64/include/uapi/asm/unistd.h).
+
+## Как читать
+
+* **W** — найден ограниченный callable facade/intrinsic; не полный syscall.
+* **H** — найден только более высокий или специализированный путь; не обещает
+  свободный вызов этого syscall и не является общим syscall wrapper.
+* **I** — только внутренняя реализация/codegen, не отдельный публичный API.
+* **P** — в изученных публичных facade прямого API не найдено; выбрано
+  направление отдельного typed API с указанными предусловиями. Предложение не
+  является реализованным API, и не обещает свободный syscall с его raw ABI.
+* **D** — общий интерфейс сознательно не предоставляется в текущем scope;
+  указана причина или ограниченная альтернатива. Это не вечный запрет: решение
+  может быть пересмотрено после отдельного безопасного дизайна.
+* **X** — только экспериментальный RISC-V ABI, вне текущего scope x86-64.
+  Статус для него не является решением о поддержке self-hosted backend.
+* `x86` — описанный callable/внутренний путь Linux x86-64; `pages` — typed page
+  mapping на всех трёх ABI; `backend print`/`all backend` — отдельный встроенный
+  путь, не перенос `std.os` facade. Для AArch64/RISC-V64 runtime page tests не
+  выполнены: ELF cross-compilation не является native/emulated execution.
+* Число — номер UAPI, не возможность вызвать syscall; † указывает на
+  расхождение `std.os.SYS_*`. На других targets или при `—` не заявляется
+  callable wrapper по этому имени.
+
+Доказательства: **F** `tests/std_os_linux_tests.rs`, `tests/host_bulk_tests.rs`,
+`tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
+`tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;
+**P** `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs`;
+**N** `tests/std_os_linux_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`; **T** `tests/clock_runtime_tests.rs`,
+`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
+**A** `tests/allocator_runtime_tests.rs`; **S** `src/par_threads_x86.rs`,
+`src/async_scheduler_x86.rs`, `tests/scheduler_runtime_regression_tests.rs`;
+**X** `src/codegen_x86_64.rs`, `tests/host_runtime_tests.rs`; **B**
+`src/codegen_x86_64.rs`, `src/codegen_aarch64.rs`, `src/codegen_riscv64.rs`.
+`policy` — [правила безопасных обёрток](LINUX_SAFE_WRAPPER_RULES.md);
+`design` — решение этапа 1 о возможном будущем API, а не свидетельство реализации;
+`UAPI` — исходный архитектурный заголовок. Это ссылки на существующие тесты/код,
+не утверждение, что каждый вариант errno,
+ABI или ветка была протестирована. Детальные контракты и gates см. в
+[инвентаризации host API](LINUX_HOST_API_INVENTORY.md),
+[правилах](LINUX_SAFE_WRAPPER_RULES.md), [std.os](STD_OS_LINUX.md) и
+[page mapping](LINUX_PAGE_MAPPING_DESIGN.md).
+
+### Проверенные поверхности
+
+Ручное сопоставление охватывает `runtime/std_os_linux.gld` и регистрацию в
+`src/std_catalog.rs`, `StdFn`/resolver в `src/stdlib.rs`,
+`src/intrinsic_contracts.rs`, target gates в `src/sir_verify.rs`, исходники
+`runtime/host/linux_*.gld`, x86 inline lowering в `src/codegen_x86_64.rs`,
+`src/host_runtime_x86.rs` (включая `process_run` и page helpers),
+`src/par_threads_x86.rs`, `src/async_scheduler_x86.rs` и channel helpers.
+Последние не являются общей заменой Linux IPC. Аргументы и окружение
+читаются с entry stack и сами по себе не являются отдельными syscalls.
+Результат вручную привязан к семейным тестам выше. Статический поиск не
+является формальным доказательством отсутствия любого скрытого пути; при
+изменении backend/runtime нужно переаудировать соответствующие решения.
+
+### Контрактные границы при выборе повторного использования
+
+* File/path I/O: borrowed `int` FD, byte paths допускают не-UTF-8, но NUL и
+  длинные пути отвергаются; read/write возвращают short count, read 0 — EOF;
+  `write_all` сохраняет прогресс, close не повторяется после EINTR. Ошибки
+  `std.os` — отрицательный errno в Result, но старые host API имеют собственные
+  sentinel/интегральные контракты. `fstat_raw` и `getdents64` — ABI bytes.
+* Process: run — синхронный fork/execve/wait4 с пустым env; успешный
+  wait reaps child, при иной ошибке wait это не гарантируется;
+  errno запуска отличается от статуса child. Отдельные fork/exec/wait не
+  экспортируются. PID не является владельцем процесса; fd runner-а внутренние.
+* Poll: EINTR возвращается, timeout не продлевается повтором; readiness не
+  равнозначна успешному I/O. Clock facade поддерживает realtime/monotonic/boottime; sleep_ms использует zero-FD ppoll без повтора EINTR.
+* Socket/eventfd/pidfd: буферы проверяются, ошибки ядра сохраняются; частичные
+  передачи допустимы. FD закрывается явно, линейного ownership нет. Доступность
+  pidfd и других вызовов зависит также от ядра/политик, не только от компилятора.
+* Page mapping: opaque linear owner, ограниченный anonymous private mapping,
+  смена защиты с передачей владельца и восстановление owner при ошибке unmap.
+  Недеструктивные подсказки advise_pages доступны только на x86-64;
+  file-backed/shared/fixed/executable mappings не предоставляются.
+
+Ниже планы **P** — не обещание реализации или допуска произвольных аргументов:
+контракты ownership, буферов, errors и test evidence ещё предстоит разработать.
+Рассматривать семантические альтернативы (`open` → `openat`, `accept` →
+`accept4`, `stat`/`lstat` → `fstat`/`newfstatat`) отдельно, не как полную
+эквивалентность произвольных параметров syscall.
+
+## Каталог и существующие пути
+
+| SYS_* | x86-64 | AArch64 | RISC-V64 | Статус | Найденный путь / решение | Gate | Evidence |
+|---|---:|---:|---:|---|---|---|---|
+| `ACCEPT` | 43 | 202 | 202 | D | Limited higher-level alternative exists; no general raw variant; std.os.socket_accept uses accept4 with CLOEXEC; no peer sockaddr output | — | design |
+| `ACCEPT4` | 288 | 242 | 242 | W | std.os.socket_accept (CLOEXEC) | x86 | N |
+| `ACCESS` | 21 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `ACCT` | 163 | 89 | 89 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `ADD_KEY` | 248 | 217 | 217 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `ADJTIMEX` | 159 | 171 | 171 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `AFS_SYSCALL` | 183 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
+| `ALARM` | 37 | — | — | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
+| `ARCH_PRCTL` | 158 | — | — | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `BIND` | 49 | 200 | 200 | W | std.os.socket_bind_ipv4/socket_bind_ipv6 | x86 | N |
+| `BPF` | 321 | 280 | 280 | D | Нет общего API: verifier, privileges и typed memory policy | — | policy |
+| `BRK` | 12 | 214 | 214 | D | Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts | — | design |
+| `CAPGET` | 125 | 90 | 90 | P | Capability query: typed kernel-versioned records and explicit permission contract | — | design |
+| `CAPSET` | 126 | 91 | 91 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `CHDIR` | 80 | 49 | 49 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `CHMOD` | 90 | — | — | H | std.fs.host_chmod | x86 | P |
+| `CHOWN` | 92 | — | — | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `CHROOT` | 161 | 51 | 51 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `CLOCK_ADJTIME` | 305 | 266 | 266 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `CLOCK_GETRES` | 229 | 114 | 114 | P | Clocks and waiting: typed clock/time range and interruption semantics; Propose typed clock resolution; current std.os.clock_gettime exposes only monotonic/boottime | — | design |
+| `CLOCK_GETTIME` | 228 | 113 | 113 | W | std.os.clock_gettime (realtime/monotonic/boottime); std.time.host_clock_read; clock_ns | x86 facade; other backend paths separate | T,B |
+| `CLOCK_NANOSLEEP` | 230 | 115 | 115 | P | Clocks and waiting: typed clock/time range and interruption semantics | — | design |
+| `CLOCK_SETTIME` | 227 | 112 | 112 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `CLONE` | 56 | 220 | 220 | D | Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts | — | design |
+| `CLONE3` | 435 | 435† | 435† | D | Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts | — | design |
+| `CLOSE` | 3 | 57 | 57 | W | std.os.close/socket_close/eventfd_close/pidfd_close/memfd_close/inotify_close; host_close; process cleanup | x86 | F,P,N,I8 |
+| `CLOSE_RANGE` | 436 | 436 | 436 | I | process runner sets CLOEXEC | x86 | P |
+| `CONNECT` | 42 | 203 | 203 | W | std.os.socket_connect_ipv4/socket_connect_ipv6/socket_disconnect | x86 | N |
+| `COPY_FILE_RANGE` | 326 | 285 | 285 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `CREAT` | 85 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.open_bytes(CreateTruncate) uses openat; modes are restricted | — | design |
+| `CREATE_MODULE` | 174 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
+| `DELETE_MODULE` | 176 | 106 | 106 | D | Нет общего API: управление модулями ядра | — | policy |
+| `DUP` | 32 | 23 | 23 | P | FD lifecycle: dup/pipe with linear owners, CLOEXEC and rollback | — | design |
+| `DUP2` | 33 | — | — | I | process runner stdio setup | x86 | P |
+| `DUP3` | 292 | 24 | 24 | P | FD lifecycle: dup/pipe with linear owners, CLOEXEC and rollback | — | design |
+| `EPOLL_CREATE` | 213 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement); No wrapper; prefer future CLOEXEC epoll_create1 design | — | design |
+| `EPOLL_CREATE1` | 291 | 20 | 20 | P | Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR | — | design |
+| `EPOLL_CTL` | 233 | 21 | 21 | P | Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR | — | design |
+| `EPOLL_CTL_OLD` | 214 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
+| `EPOLL_PWAIT` | 281 | 22 | 22 | P | Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR | — | design |
+| `EPOLL_PWAIT2` | 441 | 441 | 441 | P | Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR | — | design |
+| `EPOLL_WAIT` | 232 | — | — | P | Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR | — | design |
+| `EPOLL_WAIT_OLD` | 215 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
+| `EVENTFD` | 284 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.eventfd_open uses eventfd2 with CLOEXEC; blocking and nonblocking modes | — | design |
+| `EVENTFD2` | 290 | 19 | 19 | W | std.os.eventfd_open/open_nonblocking (counter/semaphore) | x86 | N |
+| `EXECVE` | 59 | 221 | 221 | H | std.os.run (empty environment) | x86 | P |
+| `EXECVEAT` | 322 | 281 | 281 | P | Child lifecycle: owned child, exec failure, reap and cancellation contract | — | design |
+| `EXIT` | 60 | 93 | 93 | D | Thread exit or thread-directed legacy signal lacks a safe thread lifecycle contract | — | design |
+| `EXIT_GROUP` | 231 | 94 | 94 | H | exit intrinsic and backend termination; process runner failure | all backend | P,B |
+| `FACCESSAT` | 269 | 48 | 48 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `FACCESSAT2` | 439 | 439 | 439 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `FADVISE64` | 221 | 223 | 223 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `FALLOCATE` | 285 | 47 | 47 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `FANOTIFY_INIT` | 300 | 262 | 262 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `FANOTIFY_MARK` | 301 | 263 | 263 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `FCHDIR` | 81 | 50 | 50 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `FCHMOD` | 91 | 52 | 52 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records; std.fs.chmod handles path, not owned FD semantics | — | design |
+| `FCHMODAT` | 268 | 53 | 53 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `FCHOWN` | 93 | 55 | 55 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `FCHOWNAT` | 260 | 54 | 54 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `FCNTL` | 72 | 25 | 25 | W | std.os.memfd_seals/memfd_add_seal; std.os.socket_nonblocking/eventfd_nonblocking; process runner validates/duplicates descriptors | x86 | P,N,I8 |
+| `FDATASYNC` | 75 | 83 | 83 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `FGETXATTR` | 193 | 10 | 10 | W | std.os.xattr_get (user namespace, bounded buffer) | x86 | I8 |
+| `FINIT_MODULE` | 313 | 273 | 273 | D | Нет общего API: управление модулями ядра | — | policy |
+| `FLISTXATTR` | 196 | 13 | 13 | W | std.os.xattr_list (bounded buffer) | x86 | I8 |
+| `FLOCK` | 73 | 32 | 32 | P | FD notifications/locking: linear owner, event record parser and cleanup | — | design |
+| `FORK` | 57 | — | — | H | std.os.run; scheduler fork | x86 | P,S |
+| `FREMOVEXATTR` | 199 | 16 | 16 | W | std.os.xattr_remove (user namespace) | x86 | I8 |
+| `FSCONFIG` | 431 | 431 | 431 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `FSETXATTR` | 190 | 7 | 7 | W | std.os.xattr_set (user namespace, closed flags) | x86 | I8 |
+| `FSMOUNT` | 432 | 432 | 432 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `FSOPEN` | 430 | 430 | 430 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `FSPICK` | 433 | 433 | 433 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `FSTAT` | 5 | 80† | 80† | W | std.os.fstat_raw; std.fs.host_fstat | x86 | F,M |
+| `FSTATFS` | 138 | 44 | 44 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `FSYNC` | 74 | 82 | 82 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `FTRUNCATE` | 77 | 46 | 46 | W | std.os.truncate/memfd_set_len; std.fs.host_truncate | x86 | F |
+| `FUTEX` | 202 | 98 | 98 | P | Memory/IPC: linear owner, layout, sharing and synchronization contract | — | design |
+| `FUTEX_WAITV` | 449 | 449 | 449 | P | Memory/IPC: linear owner, layout, sharing and synchronization contract | — | design |
+| `FUTIMESAT` | 261 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records; Propose typed timestamps/dirfd; consider utimensat semantics | — | design |
+| `GETCPU` | 309 | 168 | 168 | P | System information: bounded initialized output and typed records | — | design |
+| `GETCWD` | 79 | 17 | 17 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `GETDENTS` | 78 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.read_dir uses getdents64 and returns x86-64 ABI bytes | — | design |
+| `GETDENTS64` | 217 | 61 | 61 | W | std.os.read_dir; std.fs.host_read_dir | x86 | F,D |
+| `GETEGID` | 108 | 177 | 177 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `GETEUID` | 107 | 175 | 175 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `GETGID` | 104 | 176 | 176 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `GETGROUPS` | 115 | 158 | 158 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `GETITIMER` | 36 | 102 | 102 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
+| `GETPEERNAME` | 52 | 205 | 205 | W | std.os.socket_peer_ipv4/socket_peer_ipv6 | x86 | N |
+| `GETPGID` | 121 | 155 | 155 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `GETPGRP` | 111 | — | — | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `GETPID` | 39 | 172 | 172 | W | std.os.current_pid; getpid intrinsic | x86 | P,X |
+| `GETPMSG` | 181 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
+| `GETPPID` | 110 | 173 | 173 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `GETPRIORITY` | 140 | 141 | 141 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `GETRANDOM` | 318 | 278 | 278 | P | System information: bounded initialized output and typed records | — | design |
+| `GETRESGID` | 120 | 150 | 150 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `GETRESUID` | 118 | 148 | 148 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `GETRLIMIT` | 97 | 163† | 163† | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `GETRUSAGE` | 98 | 165 | 165 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `GETSID` | 124 | 156 | 156 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `GETSOCKNAME` | 51 | 204 | 204 | W | std.os.socket_local_ipv4/socket_local_ipv6 | x86 | N |
+| `GETSOCKOPT` | 55 | 209 | 209 | W | std.os.socket_error (SO_ERROR) | x86 | N |
+| `GETTID` | 186 | 178 | 178 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `GETTIMEOFDAY` | 96 | 169 | 169 | D | Legacy time interface: prefer typed clock and wait operations | — | design |
+| `GETUID` | 102 | 174 | 174 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `GETXATTR` | 191 | 8 | 8 | P | Filesystem attributes: bounded byte buffers, capability and flags policy | — | design |
+| `GET_KERNEL_SYMS` | 177 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
+| `GET_MEMPOLICY` | 239 | 236 | 236 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `GET_ROBUST_LIST` | 274 | 100 | 100 | D | Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts | — | design |
+| `GET_THREAD_AREA` | 211 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
+| `INIT_MODULE` | 175 | 105 | 105 | D | Нет общего API: управление модулями ядра | — | policy |
+| `INOTIFY_ADD_WATCH` | 254 | 27 | 27 | W | std.os.inotify_add (bounded path and event masks) | x86 | I8 |
+| `INOTIFY_INIT` | 253 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement); std.os.inotify_open uses inotify_init1 with CLOEXEC and NONBLOCK | — | design |
+| `INOTIFY_INIT1` | 294 | 26 | 26 | W | std.os.inotify_open (nonblocking and CLOEXEC) | x86 | I8 |
+| `INOTIFY_RM_WATCH` | 255 | 28 | 28 | W | std.os.inotify_remove | x86 | I8 |
+| `IOCTL` | 16 | 29 | 29 | D | Нет общего API: device-specific layout и request encoding | — | policy |
+| `IOPERM` | 173 | — | — | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `IOPL` | 172 | — | — | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `IOPRIO_GET` | 252 | 31 | 31 | P | Priority query: typed target and permission/error contract | — | design |
+| `IOPRIO_SET` | 251 | 30 | 30 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `IO_CANCEL` | 210 | 3 | 3 | D | Legacy kernel AIO needs a separate asynchronous lifetime and cancellation design | — | design |
+| `IO_DESTROY` | 207 | 1 | 1 | D | Legacy kernel AIO needs a separate asynchronous lifetime and cancellation design | — | design |
+| `IO_GETEVENTS` | 208 | 4 | 4 | D | Legacy kernel AIO needs a separate asynchronous lifetime and cancellation design | — | design |
+| `IO_PGETEVENTS` | 333 | 292 | 292 | D | Legacy kernel AIO needs a separate asynchronous lifetime and cancellation design | — | design |
+| `IO_SETUP` | 206 | 0 | 0 | D | Legacy kernel AIO needs a separate asynchronous lifetime and cancellation design; No wrapper: legacy kernel AIO requires separate buffer lifetime and cancellation design | — | design |
+| `IO_SUBMIT` | 209 | 2 | 2 | D | Legacy kernel AIO needs a separate asynchronous lifetime and cancellation design | — | design |
+| `IO_URING_ENTER` | 426 | 426 | 426 | D | Нет общего API: shared rings и ownership | — | policy |
+| `IO_URING_REGISTER` | 427 | 427 | 427 | D | Нет общего API: registered resources и ownership | — | policy |
+| `IO_URING_SETUP` | 425 | 425 | 425 | D | Нет общего API: shared rings и ownership | — | policy |
+| `KCMP` | 312 | 272 | 272 | D | Process identity comparison requires permissions and cross-process ownership design | — | design |
+| `KEXEC_FILE_LOAD` | 320 | 294 | 294 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `KEXEC_LOAD` | 246 | 104 | 104 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `KEYCTL` | 250 | 219 | 219 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `KILL` | 62 | 129 | 129 | W | std.os.send_signal (closed signal set) | x86 | P |
+| `LANDLOCK_ADD_RULE` | 445 | 445 | 445 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `LANDLOCK_CREATE_RULESET` | 444 | 444 | 444 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `LANDLOCK_RESTRICT_SELF` | 446 | 446 | 446 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `LCHOWN` | 94 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `LGETXATTR` | 192 | 9 | 9 | P | Filesystem attributes: bounded byte buffers, capability and flags policy | — | design |
+| `LINK` | 86 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `LINKAT` | 265 | 37 | 37 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `LISTEN` | 50 | 201 | 201 | W | std.os.socket_listen | x86 | N |
+| `LISTXATTR` | 194 | 11 | 11 | P | Filesystem attributes: bounded byte buffers, capability and flags policy | — | design |
+| `LLISTXATTR` | 195 | 12 | 12 | P | Filesystem attributes: bounded byte buffers, capability and flags policy | — | design |
+| `LOOKUP_DCOOKIE` | 212 | 18 | 18 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `LREMOVEXATTR` | 198 | 15 | 15 | P | Filesystem attributes: bounded byte buffers, capability and flags policy | — | design |
+| `LSEEK` | 8 | 62 | 62 | W | std.os.seek/memfd_seek; std.fs.host_seek; file_size | x86 | F,X |
+| `LSETXATTR` | 189 | 6 | 6 | P | Filesystem attributes: bounded byte buffers, capability and flags policy | — | design |
+| `LSTAT` | 6 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records; std.fs.lstat exists via newfstatat; no direct lstat syscall wrapper | — | design |
+| `MADVISE` | 28 | 233 | 233 | W | std.mem.advise_pages (Normal/Random/Sequential only) | x86 | G |
+| `MBIND` | 237 | 235 | 235 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `MEMBARRIER` | 324 | 283 | 283 | P | Memory/IPC: linear owner, layout, sharing and synchronization contract | — | design |
+| `MEMFD_CREATE` | 319 | 279 | 279 | W | std.os.memfd_open (fixed CLOEXEC and ALLOW_SEALING) | x86 | I8 |
+| `MEMFD_SECRET` | 447 | 447† | 447† | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `MIGRATE_PAGES` | 256 | 238 | 238 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `MINCORE` | 27 | 232 | 232 | P | Memory/IPC: linear owner, layout, sharing and synchronization contract | — | design |
+| `MKDIR` | 83 | — | — | W | std.os.mkdir_bytes; std.fs.host_mkdir | x86 | D,F |
+| `MKDIRAT` | 258 | 34 | 34 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records; std.fs.mkdir exists for path/mode; no arbitrary dirfd | — | design |
+| `MKNOD` | 133 | — | — | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `MKNODAT` | 259 | 33 | 33 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `MLOCK` | 149 | 228 | 228 | P | Memory mapping extension: typed owner, ranges and kernel error transitions | — | design |
+| `MLOCK2` | 325 | 284 | 284 | P | Memory mapping extension: typed owner, ranges and kernel error transitions | — | design |
+| `MLOCKALL` | 151 | 230 | 230 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `MMAP` | 9 | 222 | 222 | W | std.mem.map_pages; owned buffers; scheduler shared mapping | pages + x86 others | G,A,S |
+| `MODIFY_LDT` | 154 | — | — | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `MOUNT` | 165 | 40 | 40 | D | Нет общего API: privileges, namespaces и platform policy | — | policy |
+| `MOUNT_SETATTR` | 442 | 442 | 442 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `MOVE_MOUNT` | 429 | 429 | 429 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `MOVE_PAGES` | 279 | 239 | 239 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `MPROTECT` | 10 | 226 | 226 | W | std.mem.protect_pages | pages | G |
+| `MQ_GETSETATTR` | 245 | 185 | 185 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
+| `MQ_NOTIFY` | 244 | 184 | 184 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
+| `MQ_OPEN` | 240 | 180 | 180 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
+| `MQ_TIMEDRECEIVE` | 243 | 183 | 183 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
+| `MQ_TIMEDSEND` | 242 | 182 | 182 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
+| `MQ_UNLINK` | 241 | 181 | 181 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
+| `MREMAP` | 25 | 216 | 216 | D | Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts | — | design |
+| `MSGCTL` | 71 | 187 | 187 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
+| `MSGGET` | 68 | 186 | 186 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
+| `MSGRCV` | 70 | 188 | 188 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
+| `MSGSND` | 69 | 189 | 189 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
+| `MSYNC` | 26 | 227 | 227 | P | Memory/IPC: linear owner, layout, sharing and synchronization contract | — | design |
+| `MUNLOCK` | 150 | 229 | 229 | P | Memory mapping extension: typed owner, ranges and kernel error transitions | — | design |
+| `MUNLOCKALL` | 152 | 231 | 231 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `MUNMAP` | 11 | 215 | 215 | W | std.mem.unmap_pages; owned buffer cleanup | pages + x86 buffers | G,A |
+| `NAME_TO_HANDLE_AT` | 303 | 264 | 264 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `NANOSLEEP` | 35 | 101 | 101 | P | Clocks and waiting: typed clock/time range and interruption semantics | — | design |
+| `NEWFSTATAT` | 262 | 79† | 79† | H | std.os.lstat_raw; std.fs.host_lstat (no-follow only) | x86 | M |
+| `NFSSERVCTL` | 180 | 42 | 42 | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
+| `OPEN` | 2 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.open_bytes uses openat with a closed OpenMode set | — | design |
+| `OPENAT` | 257 | 56 | 56 | W | std.os.open_bytes/open_dir_bytes/create_new_bytes; std.fs.host_open/open_dir/create_new; file probes | x86 | F,D,X |
+| `OPENAT2` | 437 | 437 | 437 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `OPEN_BY_HANDLE_AT` | 304 | 265 | 265 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `OPEN_TREE` | 428 | 428 | 428 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `PAUSE` | 34 | — | — | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
+| `PERF_EVENT_OPEN` | 298 | 241 | 241 | D | Нет общего API: perf-specific ABI и permissions | — | policy |
+| `PERSONALITY` | 135 | 92 | 92 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `PIDFD_GETFD` | 438 | 438 | 438 | P | Child lifecycle: owned child, exec failure, reap and cancellation contract; std.os.pidfd_open/send_signal exist; descriptor transfer needs ownership and permission design | — | design |
+| `PIDFD_OPEN` | 434 | 434 | 434 | W | std.os.pidfd_open (kernel-dependent) | x86 | N |
+| `PIDFD_SEND_SIGNAL` | 424 | 424 | 424 | W | std.os.pidfd_send_signal | x86 | N |
+| `PIPE` | 22 | — | — | P | FD lifecycle: dup/pipe with linear owners, CLOEXEC and rollback | — | design |
+| `PIPE2` | 293 | 59 | 59 | I | process runner exec-error pipe | x86 | P |
+| `PIVOT_ROOT` | 155 | 41 | 41 | D | Нет общего API: privileges и process-wide state | — | policy |
+| `PKEY_ALLOC` | 330 | 289 | 289 | D | Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts | — | design |
+| `PKEY_FREE` | 331 | 290 | 290 | D | Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts | — | design |
+| `PKEY_MPROTECT` | 329 | 288 | 288 | D | Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts | — | design |
+| `POLL` | 7 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.poll_one/poll_many use ppoll; at most 64 descriptors | — | design |
+| `PPOLL` | 271 | 73 | 73 | W | std.os.sleep_ms/poll_one/poll_many; scheduler io_poll | x86 | T,S |
+| `PRCTL` | 157 | 167 | 167 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `PREAD64` | 17 | 67 | 67 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `PREADV` | 295 | 69 | 69 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `PREADV2` | 327 | 286 | 286 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `PRLIMIT64` | 302 | 261 | 261 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `PROCESS_MADVISE` | 440 | 440 | 440 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `PROCESS_MRELEASE` | 448 | 448 | 448 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `PROCESS_VM_READV` | 310 | 270 | 270 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `PROCESS_VM_WRITEV` | 311 | 271 | 271 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `PSELECT6` | 270 | 72 | 72 | P | Readiness: bounded descriptor sets, signal-mask and timeout ownership | — | design |
+| `PTRACE` | 101 | 117 | 117 | D | Нет общего API: управление и память другого процесса | — | policy |
+| `PUTPMSG` | 182 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
+| `PWRITE64` | 18 | 68 | 68 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `PWRITEV` | 296 | 70 | 70 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `PWRITEV2` | 328 | 287 | 287 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `QUERY_MODULE` | 178 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
+| `QUOTACTL` | 179 | 60 | 60 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `QUOTACTL_FD` | 443 | 443 | 443 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `READ` | 0 | 63 | 63 | W | std.os.read_some/memfd_read/inotify_read; std.fs.host_read; eventfd_read; process pipe | x86 | F,P,N,I8 |
+| `READAHEAD` | 187 | 213 | 213 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `READLINK` | 89 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `READLINKAT` | 267 | 78 | 78 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `READV` | 19 | 65 | 65 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `REBOOT` | 169 | 142 | 142 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `RECVFROM` | 45 | 207 | 207 | W | std.os.socket_recv/socket_recv_from_ipv4/socket_recv_from_ipv6 | x86 | N |
+| `RECVMMSG` | 299 | 243 | 243 | P | Connected/addressed sockets: typed family/address, short I/O and close state | — | design |
+| `RECVMSG` | 47 | 212 | 212 | P | Connected/addressed sockets: typed family/address, short I/O and close state | — | design |
+| `REMAP_FILE_PAGES` | 216 | 234 | 234 | D | Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts | — | design |
+| `REMOVEXATTR` | 197 | 14 | 14 | P | Filesystem attributes: bounded byte buffers, capability and flags policy | — | design |
+| `RENAME` | 82 | — | — | H | std.fs.host_rename | x86 | D |
+| `RENAMEAT` | 264 | 38† | — | D | Limited higher-level alternative exists; no general raw variant; std.fs.rename provides a path-based subset, not arbitrary dirfds | — | design |
+| `RENAMEAT2` | 316 | 276 | 276 | W | std.os.rename_new_bytes; std.fs.host_rename_new (RENAME_NOREPLACE) | x86 | D,F |
+| `REQUEST_KEY` | 249 | 218 | 218 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `RESTART_SYSCALL` | 219 | 128 | 128 | D | Kernel-internal restart protocol, not a general application API | — | design |
+| `RISCV_FLUSH_ICACHE` | — | — | 259† | X | Экспериментальный ABI: отдельное решение при поддержке RISC-V64 | — | UAPI |
+| `RMDIR` | 84 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.fs.remove supports directory removal via unlinkat | — | design |
+| `RSEQ` | 334 | 293 | 293 | D | Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts | — | design |
+| `RT_SIGACTION` | 13 | 134 | 134 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
+| `RT_SIGPENDING` | 127 | 136 | 136 | P | Signal operations: typed masks/process identity and async-signal safety | — | design |
+| `RT_SIGPROCMASK` | 14 | 135 | 135 | P | Signal operations: typed masks/process identity and async-signal safety | — | design |
+| `RT_SIGQUEUEINFO` | 129 | 138 | 138 | P | Signal operations: typed masks/process identity and async-signal safety | — | design |
+| `RT_SIGRETURN` | 15 | 139 | 139 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
+| `RT_SIGSUSPEND` | 130 | 133 | 133 | P | Signal operations: typed masks/process identity and async-signal safety | — | design |
+| `RT_SIGTIMEDWAIT` | 128 | 137 | 137 | P | Signal operations: typed masks/process identity and async-signal safety | — | design |
+| `RT_TGSIGQUEUEINFO` | 297 | 240 | 240 | P | Signal operations: typed masks/process identity and async-signal safety | — | design |
+| `SCHED_GETAFFINITY` | 204 | 123 | 123 | I | scheduler worker count | x86 | S |
+| `SCHED_GETATTR` | 315 | 275 | 275 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
+| `SCHED_GETPARAM` | 143 | 121 | 121 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
+| `SCHED_GETSCHEDULER` | 145 | 120 | 120 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
+| `SCHED_GET_PRIORITY_MAX` | 146 | 125 | 125 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
+| `SCHED_GET_PRIORITY_MIN` | 147 | 126 | 126 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
+| `SCHED_RR_GET_INTERVAL` | 148 | 127 | 127 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
+| `SCHED_SETAFFINITY` | 203 | 122 | 122 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
+| `SCHED_SETATTR` | 314 | 274 | 274 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
+| `SCHED_SETPARAM` | 142 | 118 | 118 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
+| `SCHED_SETSCHEDULER` | 144 | 119 | 119 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
+| `SCHED_YIELD` | 24 | 124 | 124 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
+| `SECCOMP` | 317 | 277 | 277 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `SECURITY` | 185 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
+| `SELECT` | 23 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.poll_many is a bounded readiness alternative, not select semantics | — | design |
+| `SEMCTL` | 66 | 191 | 191 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
+| `SEMGET` | 64 | 190 | 190 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
+| `SEMOP` | 65 | 193 | 193 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
+| `SEMTIMEDOP` | 220 | 192 | 192 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
+| `SENDFILE` | 40 | 71 | 71 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `SENDMMSG` | 307 | 269 | 269 | P | Connected/addressed sockets: typed family/address, short I/O and close state | — | design |
+| `SENDMSG` | 46 | 211 | 211 | P | Connected/addressed sockets: typed family/address, short I/O and close state | — | design |
+| `SENDTO` | 44 | 206 | 206 | W | std.os.socket_send/socket_send_all/socket_send_to_ipv4/socket_send_to_ipv6 (MSG_NOSIGNAL) | x86 | N |
+| `SETDOMAINNAME` | 171 | 162 | 162 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `SETFSGID` | 123 | 152 | 152 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `SETFSUID` | 122 | 151 | 151 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `SETGID` | 106 | 144 | 144 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `SETGROUPS` | 116 | 159 | 159 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `SETHOSTNAME` | 170 | 161 | 161 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `SETITIMER` | 38 | 103 | 103 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
+| `SETNS` | 308 | 268 | 268 | D | Нет общего API: namespaces и process-wide state | — | policy |
+| `SETPGID` | 109 | 154 | 154 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `SETPRIORITY` | 141 | 140 | 140 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `SETREGID` | 114 | 143 | 143 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `SETRESGID` | 119 | 149 | 149 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `SETRESUID` | 117 | 147 | 147 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `SETREUID` | 113 | 145 | 145 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `SETRLIMIT` | 160 | 164† | 164† | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `SETSID` | 112 | 157 | 157 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `SETSOCKOPT` | 54 | 208 | 208 | W | std.os.socket_option/socket_extra_option/socket_timeout/socket_ip_option/socket_multicast_ipv4/socket_multicast_ipv6/socket_multicast_interface_ipv4/socket_multicast_interface_ipv6 | x86 | N |
+| `SETTIMEOFDAY` | 164 | 170 | 170 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `SETUID` | 105 | 146 | 146 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `SETXATTR` | 188 | 5 | 5 | P | Filesystem attributes: bounded byte buffers, capability and flags policy | — | design |
+| `SET_MEMPOLICY` | 238 | 237 | 237 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `SET_MEMPOLICY_HOME_NODE` | 450 | 450 | 450 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `SET_ROBUST_LIST` | 273 | 99 | 99 | D | Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts | — | design |
+| `SET_THREAD_AREA` | 205 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
+| `SET_TID_ADDRESS` | 218 | 96 | 96 | D | Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts | — | design |
+| `SHMAT` | 30 | 196 | 196 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
+| `SHMCTL` | 31 | 195 | 195 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
+| `SHMDT` | 67 | 197 | 197 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
+| `SHMGET` | 29 | 194 | 194 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
+| `SHUTDOWN` | 48 | 210 | 210 | W | std.os.socket_shutdown (closed direction) | x86 | N |
+| `SIGALTSTACK` | 131 | 132 | 132 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
+| `SIGNALFD` | 282 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement); No wrapper; prefer future CLOEXEC signalfd4 design | — | design |
+| `SIGNALFD4` | 289 | 74 | 74 | P | Signal operations: typed masks/process identity and async-signal safety | — | design |
+| `SOCKET` | 41 | 198 | 198 | W | std.os.socket_open/socket_open_ipv6 (IPv4/IPv6 stream/datagram) | x86 | N |
+| `SOCKETPAIR` | 53 | 199 | 199 | W | std.os.socket_pair (Unix stream) | x86 | N |
+| `SPLICE` | 275 | 76 | 76 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `STAT` | 4 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records; Propose typed following-path metadata; std.fs.lstat and fstat cover other cases only | — | design |
+| `STATFS` | 137 | 43 | 43 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `STATX` | 332 | 291 | 291 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `SWAPOFF` | 168 | 225 | 225 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `SWAPON` | 167 | 224 | 224 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `SYMLINK` | 88 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `SYMLINKAT` | 266 | 36 | 36 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `SYNC` | 162 | 81 | 81 | D | System-wide filesystem operation: no general wrapper in current scope | — | design |
+| `SYNCFS` | 306 | 267 | 267 | P | Descriptor limits and persistence: explicit ownership, blocking and OS errors | — | design |
+| `SYNC_FILE_RANGE` | 277 | 84 | 84 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `SYSFS` | 139 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
+| `SYSINFO` | 99 | 179 | 179 | P | System information: bounded initialized output and typed records | — | design |
+| `SYSLOG` | 103 | 116 | 116 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `TEE` | 276 | 77 | 77 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `TGKILL` | 234 | 131 | 131 | P | Signal operations: typed masks/process identity and async-signal safety | — | design |
+| `TIME` | 201 | — | — | D | Legacy time interface: prefer typed clock and wait operations | — | design |
+| `TIMERFD_CREATE` | 283 | 85 | 85 | P | Clocks and waiting: typed clock/time range and interruption semantics | — | design |
+| `TIMERFD_GETTIME` | 287 | 87 | 87 | P | Clocks and waiting: typed clock/time range and interruption semantics | — | design |
+| `TIMERFD_SETTIME` | 286 | 86 | 86 | P | Clocks and waiting: typed clock/time range and interruption semantics | — | design |
+| `TIMER_CREATE` | 222 | 107 | 107 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
+| `TIMER_DELETE` | 226 | 111 | 111 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
+| `TIMER_GETOVERRUN` | 225 | 109 | 109 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
+| `TIMER_GETTIME` | 224 | 108 | 108 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
+| `TIMER_SETTIME` | 223 | 110 | 110 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
+| `TIMES` | 100 | 153 | 153 | P | System information: bounded initialized output and typed records | — | design |
+| `TKILL` | 200 | 130 | 130 | D | Thread exit or thread-directed legacy signal lacks a safe thread lifecycle contract | — | design |
+| `TRUNCATE` | 76 | 45 | 45 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records; std.os.truncate handles borrowed FD, not path-based truncate | — | design |
+| `TUXCALL` | 184 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
+| `UMASK` | 95 | 166 | 166 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `UMOUNT2` | 166 | 39 | 39 | D | Нет общего API: privileges, namespaces и platform policy | — | policy |
+| `UNAME` | 63 | 160 | 160 | P | System information: bounded initialized output and typed records | — | design |
+| `UNLINK` | 87 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.fs.remove uses unlinkat for the checked path subset | — | design |
+| `UNLINKAT` | 263 | 35 | 35 | W | std.os.unlink_bytes/remove_dir_bytes; std.fs.host_remove | x86 | D,F |
+| `UNSHARE` | 272 | 97 | 97 | D | Нет общего API: namespaces и process-wide state | — | policy |
+| `USELIB` | 134 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
+| `USERFAULTFD` | 323 | 282 | 282 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `USTAT` | 136 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
+| `UTIME` | 132 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `UTIMENSAT` | 280 | 88 | 88 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `UTIMES` | 235 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `VFORK` | 58 | — | — | D | Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts | — | design |
+| `VHANGUP` | 153 | 58 | 58 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
+| `VMSPLICE` | 278 | 75 | 75 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `VSERVER` | 236 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
+| `WAIT4` | 61 | 260 | 260 | H | std.os.run; scheduler wait | x86 | P,S |
+| `WAITID` | 247 | 95 | 95 | P | Child lifecycle: owned child, exec failure, reap and cancellation contract | — | design |
+| `WRITE` | 1 | 64 | 64 | W | std.os.write_some/write_all/memfd_write; std.fs.host_write; eventfd_write; print; process pipe | x86 + backend print | F,P,N,B,I8 |
+| `WRITEV` | 20 | 66 | 66 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `_SYSCTL` | 156 | — | — | D | x86 таблица помечает sys_ni_syscall; typed API нет; x86 UAPI table: sys_ni_syscall | — | policy |

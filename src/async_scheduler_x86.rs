@@ -24,9 +24,9 @@
 //!                     them to readiness via the OS.
 //!   +0x18  poll_count  : i64  polls performed so far
 //!
-//! All helpers receive the state base in `r10` and use only caller-saved
-//! registers (`rax,rcx,rdx,rsi,rdi,r8,r9,r10,r11`), so no callee-saved
-//! registers need to be preserved.
+//! All helpers receive the state base in `r10`. The Linux I/O poll driver
+//! uses r12–r15 and saves/restores them in its wrapper; the small scalar
+//! helpers use caller-saved registers.
 //!
 //! Every byte sequence below was generated with a verified x86-64 encoder and
 //! cross-checked with `objdump -D -b binary -m i386:x86-64` so the register
@@ -44,9 +44,20 @@ pub(crate) fn helper(name: &str) -> Vec<u8> {
         "__rt_sched_select3" => SELECT3.to_vec(),
         "__rt_sched_run" => RUN.to_vec(),
         "__rt_sched_cancel" => CANCEL.to_vec(),
-        "__rt_sched_io_poll" => IO_POLL.to_vec(),
+        "__rt_sched_io_poll" => preserve_poll_registers(IO_POLL),
         other => panic!("unknown scheduler helper {other}"),
     }
+}
+
+// Both drivers use r12-r15 as scratch. Golda can keep live values in
+// these callee-saved registers. Branches target the final result instruction,
+// never the ret itself, so the appended epilogue is reached on every path.
+fn preserve_poll_registers(body: &[u8]) -> Vec<u8> {
+    assert_eq!(body.last(), Some(&0xc3));
+    let mut code = vec![0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57];
+    code.extend_from_slice(&body[..body.len()-1]);
+    code.extend_from_slice(&[0x41,0x5f,0x41,0x5e,0x41,0x5d,0x41,0x5c,0xc3]);
+    code
 }
 
 /// Bare-metal x86-64 `__rt_sched_io_poll` driver. Same ABI as the OS drivers
@@ -66,7 +77,7 @@ pub(crate) fn helper(name: &str) -> Vec<u8> {
 ///     deterministic and cannot hang. The caller can loop to busy-wait.
 /// No `syscall` instruction is emitted.
 pub(crate) fn baremetal_io_poll() -> Vec<u8> {
-    IO_POLL_BAREMETAL.to_vec()
+    preserve_poll_registers(IO_POLL_BAREMETAL)
 }
 
 const IO_POLL_BAREMETAL: &[u8] = &[

@@ -1,0 +1,156 @@
+# Linux x86-64: действующие контракты обёрток (этап 2)
+
+Этот документ описывает **существующие** callable API, а не обещание полного
+Linux API. Нормативные правила для новых операций и требования к проверке — в
+[LINUX_SAFE_WRAPPER_RULES.md](LINUX_SAFE_WRAPPER_RULES.md); инвентаризация
+номеров и решений — в [LINUX_SYSCALL_INVENTORY.md](LINUX_SYSCALL_INVENTORY.md).
+Source of truth: `runtime/std_os_linux.gld`, `src/std_catalog.rs`,
+`src/stdlib.rs`, `src/intrinsic_contracts.rs`, verifier и x86 runtime.
+
+## Общие условия
+
+* Scope новой работы — Linux x86-64. В таблице `x86` означает, что syscall
+  facade доступен только для Linux x86-64; unsupported targets отклоняются
+  E0902. Значение или чистый accessor само по себе не выполняет syscall:
+  их target gate не следует отождествлять с gate операции.
+* Recoverable ошибки `std.os` обычно `Err(отрицательный errno)`; `-EINVAL` и
+  `-EBADF` также могут формироваться **локально**. Код ошибки и приоритет
+  проверок зависят от операции. Высокоуровневые wrappers/старые `host_*`
+  могут иметь иные форматы; использовать их конкретную документацию. Нельзя
+  считать любой отрицательный машинный результат errno, если success domain
+  операции допускает отрицательные значения вне `[-4095,-1]`.
+* `&[u8]`/`&mut [u8]` имеют проверяемые provenance, bounds и initialized bytes.
+  Для offset/count сначала проверяется `0 <= offset <= len`, `count >= 0`,
+  затем `count <= len - offset`; не вычислять непроверенную сумму. В syscall
+  передаётся только разрешённый участок. Для kernel structures используются
+  private initialized buffers; где caller output публикуется только при
+  успехе, это оговорено отдельно. Не делать общего утверждения, что **всякий**
+  output буфер не изменяется при ошибке: это зависит от конкретного syscall и
+  wrapper-а. Compiler effects должны отражать возможную запись в память.
+* Raw `int` FD и текущие `SocketFd`, `EventFd`, `PidFd`, `MemFile`, `Inotify`, `InotifyWatch` — копируемые значения,
+  не линейные owner-ы. Создатель получает обязательство явно закрыть каждый
+  новый FD, но компилятор его не обеспечивает. Аргументы I/O заимствуются;
+  close закрывает OS descriptor, но не инвалидирует другие копии числа. Не
+  повторять close после ошибки: число могло уже быть переиспользовано. Nominal
+  socket metadata может быть подделана или устареть, и не подтверждает реальный
+  тип ядра. Применение устаревшего FD может воздействовать на чужой ресурс.
+* Номер `SYS_*` — только константа, не executor. Linux syscall ABI x86-64:
+  номер в `rax`, аргументы в `rdi,rsi,rdx,r10,r8,r9`, результат в `rax`;
+  `syscall` портит `rcx,r11`. Caller не предоставляет integer addresses.
+* `Result` сам по себе не означает гарантию времени ожидания, отсутствие
+  побочных эффектов при ошибке, атомарность или cancellation safety. `EINTR`
+  и повтор определяются по строкам ниже; блокирующий syscall может ждать
+  неограниченно. `CLOEXEC` указан только там, где он действительно выставлен.
+
+## Пооперационные контракты `std.os`
+
+Все операции ниже — x86, кроме явно названных pure accessor/constants. Пути
+без UTF-8 преобразования — байтовые; embedded NUL и длина больше 4095
+отвергаются. Error и ownership scope ниже не заменяет kernel permission/config
+условия. Параметры и типы определены в `runtime/std_os_linux.gld`.
+
+| API | Граница, ошибки, ownership, повтор и данные | Доказательства |
+|---|---|---|
+| `linux_sys_write`, `linux_sys_exit_group`, `prot_rw` | Pure compile-time числа/битовая комбинация; не вызывают syscall и не создают ресурс. SYS-числа на не-Linux возвращают -1. | `tests/std_os_linux_tests.rs` |
+| `open_bytes` | `&[u8]`, закрытый `OpenMode`: ReadOnly/CreateTruncate/CreateOrOpenAtStart; новые FD — вызывающий закрывает явно; host `openat` повторяет EINTR. У произвольных `open_bytes` не заявляется O_CLOEXEC. Локальные ошибки пути/режима и kernel errno возвращаются как Err. | `tests/std_os_linux_tests.rs`, `tests/host_runtime_tests.rs` |
+| `create_new_bytes` | Exclusive create, O_WRONLY + O_CREAT + O_EXCL + O_NOFOLLOW + O_CLOEXEC, mode 0600 masked by umask. Caller must close FD; open retries EINTR; no symlink-follow guarantee for earlier components. | `tests/linux_file_stage4_tests.rs` |
+| `rename_new_bytes` | `renameat2(RENAME_NOREPLACE)`, two validated byte paths; no overwrite or copy fallback, no EINTR retry; filesystem/kernel may return ENOSYS/EINVAL/EOPNOTSUPP. | `tests/linux_file_stage4_tests.rs` |
+| `mkdir_bytes` | Permission bits 0..0777, subject to umask; normal path traversal, no retry after EINTR; returns errno. | `tests/linux_file_stage4_tests.rs` |
+| `unlink_bytes`, `remove_dir_bytes` | `unlinkat` with respectively flags 0 and AT_REMOVEDIR, validated paths, no retry after EINTR. No recursive removal. | `tests/linux_file_stage4_tests.rs` |
+| `lstat_raw` | No-follow final component (except trailing-slash traversal), x86-64 stat record, >=144 writable bytes; private record copied only on success; EINTR retry. Not a portable layout or sandbox. | `tests/linux_file_stage4_tests.rs` |
+| `open_dir_bytes` | Как выше для каталога, O_DIRECTORY и O_CLOEXEC; FD принадлежит вызывающему по runtime-договорённости, без линейной защиты. | `tests/directory_runtime_tests.rs`, `tests/std_os_linux_tests.rs` |
+| `read_some`, `write_some` | Borrowed FD и проверенный диапазон; `Ok(n)` допускает short transfer; EOF для обычного read — `n=0` при ненулевом запросе. Нулевой count отправляется ядру. FD вне 0..INT_MAX — локально `-EBADF`, неверный slice — `-EINVAL`, прочие ошибки ядра сохраняются. Runtime повторяет EINTR; результат не является гарантированно одним syscall. Запись в закрытый pipe/socket может завершить процесс SIGPIPE до возврата EPIPE; handler не меняется. | `tests/host_bulk_tests.rs`, `tests/std_os_linux_tests.rs`, `tests/linux_safe_wrapper_tests.rs` |
+| `write_all` | Возвращает `Complete(done)` или `Failed(done, errno)` с прогрессом; `0` при ненулевом остатке → `-EIO`, retry EINTR у нижнего host write. Нулевой count после локальных проверок сразу `Complete(0)`, не проверяет, открыт ли численно допустимый FD. | `tests/std_os_linux_tests.rs`, `tests/host_bulk_tests.rs`, `tests/linux_file_stage4_tests.rs` |
+| `close` | Явно закрывает OS FD; локальный неверный диапазон → `-EBADF`, kernel errno сохраняется. Не повторять EINTR; владение и другие копии FD компилятор не отслеживает. | `tests/std_os_linux_tests.rs`, `tests/linux_safe_wrapper_tests.rs` |
+| `seek`, `truncate` | Borrowed FD; закрытый `SeekOrigin`, truncate length неотрицателен. Возвращают позицию/status либо errno; host повторяет EINTR. Не полагаться на атомарность по отношению к другим пользователям shared FD. | `tests/random_io_runtime_tests.rs`, `tests/std_os_linux_tests.rs` |
+| `fstat_raw` | FD + инициализированный mutable buffer >=144; x86-64 kernel `stat` bytes, не переносимый struct. Private record публикуется только при успехе; EOF не применим; EINTR retry. | `tests/metadata_runtime_tests.rs`, `tests/std_os_linux_tests.rs` |
+| `read_dir` | Borrowed directory FD + bounded writable initialized bytes; `Ok(n)` — raw getdents64 bytes, 0 — EOF. Caller разбирает records; kernel error сохраняется; host повторяет EINTR. | `tests/directory_runtime_tests.rs`, `tests/std_os_linux_tests.rs` |
+| `sleep_ms` | Relative `ppoll` with no descriptors, 0..INT_MAX milliseconds; zero still calls kernel, EINTR returned without retry or remaining time; scheduler delay may exceed request. Linux x86-64 only. | `tests/linux_time_stage6_tests.rs` |
+| `clock_gettime` | Monotonic/Boottime/Realtime; private 16-byte kernel record, проверенные `Timespec` seconds/nanoseconds; monotonic/boottime имеют неопределённую эпоху; realtime — изменяемое Unix wall time с signed seconds; kernel/validation errno сохраняется; clock read повторяет EINTR. | `tests/clock_runtime_tests.rs`, `tests/std_os_linux_tests.rs`, `tests/linux_time_stage6_tests.rs` |
+| `poll_one`, `poll_many` | Закрытый interest; int FD, timeout -1/0/положительный ms <= INT_MAX; batch <=64 и равные длины срезов. Private pollfd; output revents публикуется после успеха; kernel POLLNVAL — readiness bits, а не `Err`. EINTR возвращается без restart: readiness не обещает успешный последующий I/O. | `tests/std_os_linux_tests.rs`, `tests/linux_safe_wrapper_tests.rs`, `tests/scheduler_runtime_regression_tests.rs` |
+| `socket_open` | IPv4 stream/datagram, SOCK_CLOEXEC; новый копируемый FD требует явного close; kernel errno возвращается. | `tests/std_os_linux_tests.rs` |
+| `socket_open_ipv6` | IPv6 stream/datagram, SOCK_CLOEXEC; новый копируемый FD требует явного close; kernel errno возвращается. | `tests/linux_ipv6_tests.rs` |
+| `socket_connect_ipv6`, `socket_bind_ipv6` | IPv6 endpoint: два знаковых 64-bit raw network-order words, port u16 и scope_id u32; private initialized sockaddr_in6, flowinfo 0. Connect отклоняет port 0, bind допускает. Ошибки включая EINTR не повторяются. | `tests/linux_ipv6_tests.rs` |
+| `socket_connect_ipv4`, `socket_bind_ipv4` | IPv4 endpoint u32/u16 в private sockaddr; connect отклоняет port 0, bind его допускает. Borrowed non-linear FD, synchronous kernel call, ошибки не повторяются. | `tests/std_os_linux_tests.rs` |
+| `socket_listen`, `socket_accept` | Listen: IPv4/IPv6 stream, backlog 1..4096; accept: только IPv4/IPv6 stream, `accept4` с CLOEXEC, peer address не возвращается. Accept повторяет EINTR; новый FD закрывает вызывающий. | `tests/std_os_linux_tests.rs` |
+| `socket_pair` | AF_UNIX stream pair с CLOEXEC; private kernel storage; оба полученных FD требуют отдельного close. Группа не является linear owner. | `tests/std_os_linux_tests.rs` |
+| `socket_option`, `socket_extra_option` | Только закрытые SO_REUSEADDR, SO_REUSEPORT, SO_BROADCAST (IPv4 Datagram), SO_KEEPALIVE/TCP_NODELAY (stream), IPV6_V6ONLY (IPv6). Kernel errno сохраняется; произвольный option/сырой pointer не предоставляются. | `tests/std_os_linux_tests.rs` |
+| `socket_send`, `socket_recv` | Bounded slices, borrowed FD; short transfer возможен, send использует MSG_NOSIGNAL. Runtime повторяет EINTR. У live wrapper-created stream `recv` возвращает EOF только если count>0 и kernel вернул 0; count=0 не доказывает EOF. Пустая datagram не EOF; zero-size recv всё равно обращается к ядру и может потребить datagram. Metadata копируема/подделываема: на forged/stale FD это не доказательство типа сокета. | `tests/std_os_linux_tests.rs` |
+| `socket_send_all` | Только `SocketKind::Stream`; validated FD/slice/range; `Complete(done)` или `Failed(done, -errno)` сохраняет фактический прогресс; при нулевом progress — `-EIO`; EINTR повторяет нижний send, MSG_NOSIGNAL; zero count не обращается к ядру после проверок. Метка kind копируема/подделываема. | `tests/linux_network_stage7_tests.rs` |
+| `socket_shutdown` | Закрытый `SocketShutdown::{Read,Write,Both}`, проверка диапазона FD, Linux shutdown без retry EINTR; меняет состояние сокета, не закрывает FD, kernel errno возвращается. Копии `SocketFd` не инвалидируются. | `tests/linux_network_stage7_tests.rs` |
+| `socket_local_ipv4`, `socket_local_ipv6`, `socket_peer_ipv4`, `socket_peer_ipv6` | Borrowed FD и проверенный family tag, private initialized record и length; IPv4/IPv6 family/length проверяется до публикации typed endpoint; kernel errno, включая EINTR, не повторяется. Ошибка неподключённого peer — обычно ENOTCONN. | `tests/linux_socket_address_tests.rs` |
+| `socket_nonblocking` | F_GETFL затем F_SETFL с изменением только O_NONBLOCK; errno/EINTR не повторяются; флаг относится к shared open-file description, параллельный F_SETFL может потерять обновление. FD остаётся явно закрываемым. | `tests/linux_socket_nonblocking_tests.rs` |
+| `socket_timeout` | Закрытый Receive/Send, milliseconds 0..INT_MAX; private x86 timeval; 0 отключает timeout. EINTR возвращается; kernel rounding/scheduling и retry нижнего I/O не дают строгий deadline. | `tests/linux_socket_nonblocking_tests.rs` |
+| `socket_error` | `getsockopt(SO_ERROR)`: `Ok(0)` или `Ok(positive_errno)`; отрицательный errno syscall в `Err`. Чтение потребляет pending error; readiness само по себе не означает успех connect. | `tests/linux_socket_nonblocking_tests.rs` |
+| `socket_send_to_ipv4`, `socket_send_to_ipv6` | Только Datagram, закрытый endpoint, checked ranges, ненулевой destination port, private sockaddr. Одна отправка = одна датаграмма (включая нулевую), MSG_NOSIGNAL; EINTR повторяется. | `tests/linux_udp_addressed_tests.rs` |
+| `socket_recv_from_ipv4`, `socket_recv_from_ipv6` | Datagram, checked mutable output; одна датаграмма и typed source. Zero count может потребить датаграмму; больше count усекут; MSG_TRUNC сообщает datagram_length и truncated. Kernel success с некорректным sockaddr возвращает -EIO: payload уже мог измениться и datagram уже потреблена. Kernel failure до transfer не публикует address. EINTR повторяется. | `tests/linux_udp_addressed_tests.rs` |
+| `socket_multicast_ipv4`, `socket_multicast_ipv6` | Closed Join/Leave, Datagram и проверенный multicast group; IPv4 interface — address, IPv6 scope_id — interface index. Ошибки и EINTR не повторяются; существующие memberships и close зависят от ядра. | `tests/linux_multicast_tests.rs` |
+| `socket_multicast_interface_ipv4`, `socket_multicast_interface_ipv6` | Устанавливают outgoing multicast interface для Datagram: IPv4 address либо IPv6 interface index; 0 — kernel default; kernel errno/EINTR сохраняются. | `tests/linux_multicast_tests.rs` |
+| `socket_ip_option` | Closed unicast/multicast hops и multicast loop; значение 0..255 (loop 0..1), kernel может ограничивать дальше; multicast options только Datagram. | `tests/linux_multicast_tests.rs` |
+| `socket_disconnect` | IPv4/IPv6 Datagram: private AF_UNSPEC connect, EINTR и kernel errno возвращаются; peer очищается, FD остаётся открытым, локальная привязка определяется ядром. | `tests/linux_socket_address_tests.rs` |
+| `socket_close` | Делегирует `close`, включая -EBADF и отсутствие retry; не инвалидирует скопированный SocketFd. | `tests/std_os_linux_tests.rs`, `tests/linux_safe_wrapper_tests.rs` |
+| `eventfd_open` | Counter/semaphore, `u32` initial и CLOEXEC; blocking descriptor, явно закрываемый caller; нет linear ownership. | `tests/std_os_linux_tests.rs` |
+| `eventfd_read`, `eventfd_write` | Private initialized 8-byte buffer, u64, точный размер; `write(0)` отклоняется локально, all-ones отклоняет kernel. Неожиданный короткий count → -EIO; нижний host I/O повторяет EINTR. Может блокироваться. | `tests/std_os_linux_tests.rs` |
+| `eventfd_close` | Делегирует `close`, включая отсутствие retry и ограничение копируемого descriptor value. | `tests/std_os_linux_tests.rs` |
+| `eventfd_open_nonblocking`, `eventfd_nonblocking` | Atomic NONBLOCK+CLOEXEC creation or later F_GETFL/F_SETFL; EAGAIN propagates; toggling may race with other flag updates. | `tests/linux_specialized_stage8_tests.rs` |
+| `memfd_open`, `memfd_read`, `memfd_write`, `memfd_seek`, `memfd_set_len`, `memfd_close`, `memfd_seals`, `memfd_add_seal` | NUL-free <=249-byte name, fixed CLOEXEC+ALLOW_SEALING, closed seal enum; explicit close, copyable FD; creation/seal do not retry EINTR, byte I/O retries. | `tests/linux_specialized_stage8_tests.rs` |
+| `inotify_open`, `inotify_add`, `inotify_remove`, `inotify_close` | Nonblocking CLOEXEC; bounded NUL-free path and closed interest; watch IDs and FD copyable, explicit close; no EINTR retry. | `tests/linux_inotify_stage8_tests.rs` |
+| `inotify_read`, `inotify_next`, `inotify_event_is` | At least 272 bytes, read retries EINTR; validated little-endian header, record length and NUL name; returns offsets into caller buffer; IN_Q_OVERFLOW must trigger caller rescan. | `tests/linux_inotify_stage8_tests.rs` |
+| `xattr_get`, `xattr_set`, `xattr_remove`, `xattr_list`, `xattr_list_next` | Borrowed FD, user-namespace NUL-free names, <=64 KiB buffers; query with zero-length output; list parser returns validated offsets; get/list retry EINTR, mutations do not. | `tests/linux_xattr_stage8_tests.rs` |
+| `current_pid`, `process_id_value` | Первый обращается к x86 getpid и даёт номинальный PID; второй — pure accessor значения, не проверяет жизнь процесса и не выполняет syscall. Ни один не создаёт owner процесса. | `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs` |
+| `process_id_from_int` | Validates 1..INT_MAX and returns a nominal PID or -EINVAL, without kernel call, ownership, existence or identity guarantee. PID reuse remains possible; direct `ProcessId` construction is still possible. | `tests/linux_process_stage5_tests.rs` |
+| `send_signal` | Positive PID и закрытый enum signal; kernel errno или local invalid → Err; delivery может быть побочным эффектом, EINTR не повторяется. PID не стабильный owned handle. | `tests/std_os_linux_tests.rs` |
+| `pidfd_open` | Positive PID <= INT_MAX, kernel flags 0; новый kernel pidfd требует явного close, поддержка зависит от ядра и прав. Ошибки, в т.ч. ENOSYS, сохраняются. | `tests/std_os_linux_tests.rs` |
+| `pidfd_process_id` | Pure accessor сохранённого номинального PID, не проверяет live fd и не является проверкой идентичности или вызовом ядра. | `tests/std_os_linux_tests.rs` |
+| `pidfd_send_signal`, `pidfd_close` | Closed Signal, null siginfo/flags; send не повторяет EINTR. Close делегирует обычному close; копии PidFd не инвалидируются. | `tests/std_os_linux_tests.rs` |
+| `argv_append` | Builds bounded NUL-separated argv in initialized writable bytes, validates used, the final prefix terminator, capacity, entry/byte limits and argument NUL before mutation. Supports overlapping slices by snapshotting the argument in a bounded 65536-byte stack buffer. Empty/non-UTF-8 arguments are allowed. Does not launch or validate an executable. Errors leave output unchanged. | `tests/linux_process_stage5_tests.rs` |
+| `run` | Синхронный validated byte path и NUL-separated argv, три borrowed stdio FD; fork/execve с **пустым env**, exact-PID wait with EINTR retry; successful wait reaps, a non-EINTR wait failure does not guarantee reaping; prior error-pipe failure has precedence; `Err(-errno)` отделён от `Exited`/`Signaled`. Internal duplicated FDs и pipe скрыты; cleanup contract и приоритет ошибок см. `docs/GOLDA_R1_PROCESS.md`, нельзя обобщать до гарантии сообщения всех ошибок cleanup. | `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs` |
+
+## `std.mem` page mapping
+
+`map_pages` создаёт anonymous private mapping с opaque линейным `MappedPages`;
+логическая длина отличается от page-rounded внутреннего extent. Пустой owner
+при ошибке требует корректного cleanup. `protect_pages` потребляет owner и
+возвращает новый в обоих случаях, status сообщает errno; `unmap_pages` потребляет
+owner и возвращает `PageUnmapResult::Unmapped` либо `Failed(owner, errno)`.
+`mapped_len`, `mapped_read`, `mapped_write` используют живой owner; access и
+логические границы проверяются. `PageAccess` — None/Read/ReadWrite, не Execute.
+`advise_pages` заимствует owner и принимает только `PageAdvice` Normal/Random/Sequential;
+весь округлённый payload, без metadata; 0 или -errno, empty owner — -EINVAL,
+ошибка не потребляет owner. Это hint без гарантии эффекта, без retry; Linux x86-64 only.
+Подробные status/bounds/failure contracts — `docs/LINUX_PAGE_MAPPING_DESIGN.md`;
+проверки ownership и native x86 — `tests/page_mapping_runtime_tests.rs`.
+Экспериментальные AArch64/RISC-V64 имеют только cross-compile evidence.
+
+## Переходы и минимальная матрица тестов для новой операции
+
+Любой новый контракт должен до реализации назвать: entry validation и порядок
+ошибок; размеры/выравнивание и проверку переполнения; borrowed/consumed/result
+owners; изменения памяти на success и failure; partial progress/EOF/zero length;
+EINTR и побочные эффекты; блокирование/deadline/cancellation; CLOSE/exec/fork
+наследование FD; ABI/layout и gates; kernel-version/permission errors; recovery
+и cleanup, включая первичную и вторичную ошибку. Если нельзя выразить данные или
+lifetime типизированно, операция остаётся закрытой до отдельного дизайна.
+
+Для нового API требуются позитивный native x86 execution, boundary/overflow и
+плохие типы/slices, kernel failure, ownership и cleanup на каждом переходе,
+неподдерживаемые target gates, проверки O0–O3, а также отдельная проверка
+optimizer/effect/alias model. Retry следует подтверждать детерминированной
+инъекцией, когда она возможна, и честно помечать неподтверждённые ветви.
+Текущий `tests/linux_safe_wrapper_tests.rs` запускает test-only ptrace injector:
+он подставляет `-EINTR` без вызова ядра, подтверждая число syscall/retry, но не
+моделируя реальную доставку сигнала или его побочные эффекты. Тест требует
+разрешённый `ptrace` дочернего процесса; в средах с запрещённым ptrace он
+завершится ошибкой, а не будет объявлен успешно пройденным.
+
+Numeric address parsing: `ipv4_parse` and `ipv6_parse` accept strict ASCII byte slices and return typed network-significance values or `Err(-EINVAL)` without I/O. IPv6 compression and an embedded strict IPv4 tail are accepted; DNS, brackets, ports, scope suffixes and CIDR are not. `tests/ip_address_parse_tests.rs` compares valid vectors with Rust and rejects malformed cases at O0–O3.
+
+Numeric address formatting: `ipv4_format` and `ipv6_format` write ASCII into a caller-provided byte slice, without a terminator, returning the number of bytes written. Insufficient space returns `Err(-ENOSPC)` without modifying the buffer. IPv6 emits eight lowercase groups without compression or a scope suffix. `tests/ip_address_parse_tests.rs` validates round trips and short-buffer behavior at O0–O3.
+
+## DNS
+
+`dns_lookup_ipv4`, `dns_lookup_ipv6`, `dns_lookup_ipv4_via_ipv6`, and `dns_lookup_ipv6_via_ipv4` use explicitly supplied numeric endpoints and positive per-I/O socket timeouts to query one A or AAAA address. DNS labels are bounded ASCII; an optional final dot is accepted. A connected UDP socket filters the source; `/dev/urandom` provides the transaction ID; reply ID, question, opcode, class, owner and bounds are checked. Truncated UDP falls back to TCP with checked length framing and exact reads, limited to 4096 bytes. CNAME follow-up queries are bounded to eight aliases. NXDOMAIN/no matching record: -ENOENT; SERVFAIL or socket timeout: -EAGAIN; refused: -EACCES; malformed: -EPROTO; size limit: -EMSGSIZE; CNAME limit: -ELOOP. System errors propagate and an internal close failure takes precedence. Timeouts are per operation, not a total deadline. Temporary resources close on all paths; the pre-existing file-open helper does not guarantee CLOEXEC during concurrent exec. There is no DNSSEC authentication, encrypted DNS, IDNA, NSS or caching.
+
+`dns_parse_resolver_config` scans a supplied slice for the first usable numeric nameserver; `dns_system_resolver` accepts `/etc/resolv.conf` up to 4096 bytes (reading a 4097th byte to detect overflow) and returns that server on port 53, or -E2BIG for a larger file. Scope suffixes are unsupported. `dns_config_lookup_ipv4` and `dns_config_lookup_ipv6` apply a supplied config and port; `dns_system_lookup_ipv4` and `dns_system_lookup_ipv6` read the system file and use port 53. These functions try up to three numeric nameservers in order on transient errors, but do not retry another server on NXDOMAIN/no answer. The last `search` or `domain` directive is used; search is limited to six suffixes, and `options ndots` is limited to 0–15 (default 1). Absolute names ending in a dot bypass search. Other resolver options are ignored. Per-operation timeouts can accumulate across nameservers, search candidates, aliases and TCP reads. Native mock UDP/TCP, failover/search, malformed response, CNAME, timeout, config, target-gating and descriptor tests: `tests/dns_tests.rs`.
+
+`hosts_lookup_ipv4` and `hosts_lookup_ipv6` scan a caller-supplied hosts-format slice for the first address of the requested family with a matching ASCII-case-insensitive alias; comments and optional final dots are handled, malformed records skipped. `resolve_system_ipv4` and `resolve_system_ipv6` require a positive timeout and try a numeric literal, then `/etc/hosts` (maximum 16384 bytes), then the DNS system lookup. A missing hosts file or absent matching name falls through; other I/O errors and oversize files propagate. This fixed file-first order is not NSS and does not apply DNS search suffixes to hosts-file names. `tests/hosts_resolution_tests.rs` covers parser and native system behavior on O0–O3; test-only ptrace substitutes oversize reads, read errors and close errors and does not reproduce actual kernel side effects.

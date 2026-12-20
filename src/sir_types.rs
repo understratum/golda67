@@ -152,10 +152,13 @@ impl<'a> Checker<'a> {
                                 }
                                 Ty::Int
                             }
-                            StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketRecv|StdFn::HostRun=>{
+                            StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostRun=>{
                                 match normalize(c[1]) {
-                                    Ty::Slice(Some(Type::BitInt {signed:false,bits:8}),mutable) if !matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketRecv)||mutable=>{},
+                                    Ty::Slice(Some(Type::BitInt {signed:false,bits:8}),mutable) if !matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv)||mutable=>{},
                                     _=>return Err(err(self.f,"host bulk I/O requires a checked u8 slice with matching mutability")),
+                                }
+                                if matches!(func,StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom) {
+                                    match normalize(c[4]) {Ty::Slice(Some(Type::BitInt {signed:false,bits:8}),mutable) if *func==StdFn::HostSocketSendTo || mutable=>{},_=>return Err(err(self.f,"socket address requires a checked u8 slice"))}
                                 }
                                 Ty::Int
                             }

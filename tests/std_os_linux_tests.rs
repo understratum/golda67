@@ -427,6 +427,12 @@ fn exercise_read(path: &[u8]) -> int {{
     assert(std.os.fstat_raw(fd, &mut buffer).is_err())
     assert(std.os.seek(fd, 0, std.os.SeekOrigin.Start).unwrap_or(-1) == 0)
     assert(std.os.close(fd).unwrap_or(-1) == 0)
+    // write_all with no bytes performs no kernel I/O and cannot detect EBADF.
+    let empty: [u8; 1] = [u8(0)]
+    match std.os.write_all(fd, &empty, 0, 0) {{
+        WriteAllResult::Complete(n) => assert(n == 0),
+        WriteAllResult::Failed(_, _) => return 18,
+    }}
     match std.os.read_some(fd, &mut buffer, 0, 0) {{
         Err(error) => assert(error == -9),
         Ok(_) => return 19,
@@ -940,21 +946,6 @@ fn native_ipv4_bind_listen_accept_server_roundtrip_all_tiers() {
         let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = probe.local_addr().unwrap().port();
         drop(probe);
-        let client = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(4);
-            let mut stream = loop {
-                match TcpStream::connect(("127.0.0.1", port)) {
-                    Ok(stream) => break stream,
-                    Err(error) if Instant::now() < deadline => { let _ = error; thread::sleep(Duration::from_millis(10)); }
-                    Err(error) => panic!("client connect retry timeout: {error}"),
-                }
-            };
-            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-            stream.write_all(b"ping").unwrap();
-            let mut response = [0u8; 4];
-            stream.read_exact(&mut response).unwrap();
-            assert_eq!(&response, b"pong");
-        });
         let source = format!(r#"
 fn main() -> int {{
     match std.os.socket_open(SocketKind::Stream) {{
@@ -963,6 +954,7 @@ fn main() -> int {{
             match std.os.socket_option(server, SocketOption::ReuseAddress, true) {{ Err(_) => return 32, Ok(_) => {{}} }}
             let endpoint = new Ipv4Endpoint {{ address: u32(0x7f000001), port: u16({port}) }}
             match std.os.socket_bind_ipv4(server, endpoint) {{ Err(_) => return 33, Ok(_) => {{}} }}
+            match std.os.socket_timeout(server, SocketTimeout::Receive, 15000) {{ Err(_) => return 30, Ok(_) => {{}} }}
             match std.os.socket_listen(server, 8) {{ Err(_) => return 34, Ok(_) => {{}} }}
             match std.os.socket_accept(server) {{
                 Err(_) => return 35,
@@ -990,6 +982,21 @@ fn main() -> int {{
         let exe = std::env::temp_dir().join(format!("golda_std_os_accept_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         std::fs::write(&exe, artifact.bytes).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let client = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            let mut stream = loop {
+                match TcpStream::connect(("127.0.0.1", port)) {
+                    Ok(stream) => break stream,
+                    Err(error) if Instant::now() < deadline => { let _ = error; thread::sleep(Duration::from_millis(10)); }
+                    Err(error) => panic!("client connect retry timeout: {error}"),
+                }
+            };
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            stream.write_all(b"ping").unwrap();
+            let mut response = [0u8; 4];
+            stream.read_exact(&mut response).unwrap();
+            assert_eq!(&response, b"pong");
+        });
         let output = Command::new(&exe).output().unwrap();
         let _ = std::fs::remove_file(&exe);
         client.join().unwrap();
@@ -1014,12 +1021,26 @@ fn main() -> int {
                 Ok(count) => assert(count == 4),
             }
             let mut bytes: [u8; 8] = [u8(0); 8]
+            // A zero-length request is not evidence of EOF, even on a stream.
+            match std.os.socket_recv(pair.second, &mut bytes, 0, 0) {
+                Err(_) => return 46,
+                Ok(read) => assert(read.count == 0 and read.eof == 0),
+            }
             match std.os.socket_recv(pair.second, &mut bytes, 0, 8) {
                 Err(_) => return 43,
                 Ok(read) => assert(read.count == 4 and read.eof == 0),
             }
-            assert(bytes[0] == u8(112) and bytes[3] == u8(103))
             match std.os.socket_close(pair.first) { Err(_) => return 44, Ok(_) => {} }
+            // Even after peer close, a zero-length read cannot establish EOF.
+            match std.os.socket_recv(pair.second, &mut bytes, 0, 0) {
+                Err(_) => return 47,
+                Ok(read) => assert(read.count == 0 and read.eof == 0),
+            }
+            match std.os.socket_recv(pair.second, &mut bytes, 0, 8) {
+                Err(_) => return 48,
+                Ok(read) => assert(read.count == 0 and read.eof == 1),
+            }
+            assert(bytes[0] == u8(112) and bytes[3] == u8(103))
             match std.os.socket_close(pair.second) { Err(_) => return 45, Ok(_) => {} }
         },
     }
@@ -1048,15 +1069,6 @@ fn native_connected_udp_preserves_empty_datagrams_as_non_eof_all_tiers() {
         let server = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
         server.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
         let port = server.local_addr().unwrap().port();
-        let peer = thread::spawn(move || {
-            let mut buffer = [0u8; 32];
-            let (n, client) = server.recv_from(&mut buffer).unwrap();
-            assert_eq!(&buffer[..n], b"ping");
-            server.send_to(b"pong", client).unwrap();
-            let (n, client) = server.recv_from(&mut buffer).unwrap();
-            assert_eq!(n, 0);
-            server.send_to(b"", client).unwrap();
-        });
         let source = format!(r#"
 fn main() -> int {{
     match std.os.socket_open(SocketKind::Datagram) {{
@@ -1089,6 +1101,15 @@ fn main() -> int {{
         let exe = std::env::temp_dir().join(format!("golda_std_os_udp_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         std::fs::write(&exe, artifact.bytes).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let peer = thread::spawn(move || {
+            let mut buffer = [0u8; 32];
+            let (n, client) = server.recv_from(&mut buffer).unwrap();
+            assert_eq!(&buffer[..n], b"ping");
+            server.send_to(b"pong", client).unwrap();
+            let (n, client) = server.recv_from(&mut buffer).unwrap();
+            assert_eq!(n, 0);
+            server.send_to(b"", client).unwrap();
+        });
         let output = Command::new(&exe).output().unwrap();
         let _ = std::fs::remove_file(&exe);
         peer.join().unwrap();

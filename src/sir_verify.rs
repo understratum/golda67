@@ -82,12 +82,12 @@ pub(crate) fn shared_address_slots(f:&SirFunc)->HashSet<usize> {
 }
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-enum Scalar { Sret, Ref,Int,Bool,Float,Str,Void,Array,Slice,Struct,Owned,Mapped,PageAccess,Dma,Flight,Device,Irq,Vector,Fat }
+enum Scalar { Sret, Ref,Int,Bool,Float,Str,Void,Array,Slice,Struct,Owned,Mapped,PageAccess,PageAdvice,Dma,Flight,Device,Irq,Vector,Fat }
 fn scalar_type(t:&Type)->Option<Scalar> {
     match t { Type::AbiWord {..}=>Some(Scalar::Int),Type::Sret(_)=>Some(Scalar::Sret),Type::Ref(_)=>Some(Scalar::Ref),Type::Int(_)|Type::BitInt { .. }=>Some(Scalar::Int),Type::Bool=>Some(Scalar::Bool),
         Type::Float(_)|Type::F32=>Some(Scalar::Float),Type::Str=>Some(Scalar::Str),Type::Void=>Some(Scalar::Void),
         Type::Array(..)=>Some(Scalar::Array),Type::Slice {..}=>Some(Scalar::Slice),Type::Struct(_)=>Some(Scalar::Struct),
-        Type::OwnedBuf=>Some(Scalar::Owned),Type::MappedPages=>Some(Scalar::Mapped),Type::Enum(name) if name=="PageAccess"=>Some(Scalar::PageAccess),Type::DmaBuf=>Some(Scalar::Dma),Type::DmaInFlight=>Some(Scalar::Flight),
+        Type::OwnedBuf=>Some(Scalar::Owned),Type::MappedPages=>Some(Scalar::Mapped),Type::Enum(name) if name=="PageAccess"=>Some(Scalar::PageAccess),Type::Enum(name) if name=="PageAdvice"=>Some(Scalar::PageAdvice),Type::DmaBuf=>Some(Scalar::Dma),Type::DmaInFlight=>Some(Scalar::Flight),
         Type::DeviceCap(_)=>Some(Scalar::Device),Type::IrqCap(_)=>Some(Scalar::Irq),Type::Future(..)=>Some(Scalar::Int),Type::Chan(..)=>Some(Scalar::Int),Type::Enum(_)=>Some(Scalar::Int),Type::I64x4|Type::F64x4=>Some(Scalar::Vector) }
 }
 fn compatible(a:Option<Scalar>,b:Option<Scalar>,f:&SirFunc)->Result<(),Diagnostic> {
@@ -696,7 +696,7 @@ fn intrinsic_type(func:StdFn,args:&[SirExpr],actual:&[Option<Scalar>],f:&SirFunc
         let Some(actual)=actual else{return false;};
         match expected {
             A::Sret=>actual==S::Sret,A::Ref=>matches!(actual,S::Ref|S::Fat),A::Int=>actual==S::Int,A::Bool=>actual==S::Bool,A::Float=>actual==S::Float,A::Str=>matches!(actual,S::Str|S::Fat),
-            A::Array=>actual==S::Array,A::Owned=>actual==S::Owned,A::Mapped=>actual==S::Mapped,A::PageAccess=>actual==S::PageAccess,A::Slice|A::ByteSlice {..}=>matches!(actual,S::Slice|S::Fat),
+            A::Array=>actual==S::Array,A::Owned=>actual==S::Owned,A::Mapped=>actual==S::Mapped,A::PageAccess=>actual==S::PageAccess,A::PageAdvice=>actual==S::PageAdvice,A::Slice|A::ByteSlice {..}=>matches!(actual,S::Slice|S::Fat),
             A::Device=>actual==S::Device,A::Irq=>actual==S::Irq,A::Dma=>actual==S::Dma,A::Flight=>actual==S::Flight,A::Any=>true,
             A::ArrayOrSlice=>matches!(actual,S::Array|S::Slice|S::Fat),A::Word=>matches!(actual,S::Int|S::Bool|S::Float),
             A::FatPtr=>matches!(actual,S::Str|S::Slice|S::Ref|S::Fat),A::Hashable=>matches!(actual,S::Int|S::Str),
@@ -715,7 +715,7 @@ fn intrinsic_type(func:StdFn,args:&[SirExpr],actual:&[Option<Scalar>],f:&SirFunc
         // Simple enum variants lower to integer literals in current SIR. Keep
         // PageAccess sealed to the three declared discriminants at that boundary;
         // named enum locals retain the dedicated PageAccess scalar type.
-        let sealed_page_access=expected==A::PageAccess && actual==Some(S::Int)
+        let sealed_page_access=matches!(expected,A::PageAccess|A::PageAdvice) && actual==Some(S::Int)
             && matches!(args.get(i),Some(SirExpr::Int(0..=2)));
         if !accepts(expected,actual) && !sealed_page_access{return Err(error(f,format!("{func:?} argument {}: expected {expected:?}, got {actual:?}",i+1)));}
     }

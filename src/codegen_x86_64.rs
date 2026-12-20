@@ -8135,13 +8135,13 @@ impl CodegenX86_64 {
                 let p_done = self.code.len();
                 self.code[p_head + 4] = (p_done - (p_head + 5)) as u8;
             }
-            StdFn::LinuxOsFileGuard|StdFn::HostSignal|StdFn::HostPollOne|StdFn::HostPollMany|StdFn::HostSocketOpen|StdFn::HostSocketConnect|StdFn::HostSocketBind|StdFn::HostSocketListen|StdFn::HostSocketAccept|StdFn::HostSocketPair|StdFn::HostEventfdOpen|StdFn::HostPidfdOpen|StdFn::HostPidfdSendSignal|StdFn::HostSocketOption|StdFn::HostSocketSend|StdFn::HostSocketRecv|StdFn::HostCreateNew|StdFn::HostRenameNew|StdFn::HostClockRead|StdFn::HostEnvCount|StdFn::HostEnvAt|StdFn::HostArgCount|StdFn::HostArgAt|StdFn::HostOpen|StdFn::HostReadByte|StdFn::HostWriteByte|StdFn::HostClose|StdFn::HostRead|StdFn::HostWrite|StdFn::HostRun|StdFn::HostChmod|StdFn::HostMkdir|StdFn::HostRemove|StdFn::HostRename|StdFn::HostOpenDir|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostFstat|StdFn::HostSeek|StdFn::HostTruncate|StdFn::MapPages|StdFn::ProtectPages|StdFn::UnmapPages|StdFn::MappedLen|StdFn::MappedRead|StdFn::MappedWrite=>{
+            StdFn::LinuxOsFileGuard|StdFn::HostSignal|StdFn::HostPollOne|StdFn::HostPollMany|StdFn::HostSocketOpen|StdFn::HostSocketOpen6|StdFn::HostSocketError|StdFn::HostSocketDisconnect|StdFn::HostSocketConnect|StdFn::HostSocketBind|StdFn::HostSocketConnect6|StdFn::HostSocketMulticast|StdFn::HostSocketBind6|StdFn::HostSocketListen|StdFn::HostSocketShutdown|StdFn::HostSocketNonblocking|StdFn::HostSocketAccept|StdFn::HostSocketPair|StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrList|StdFn::HostXattrRemove|StdFn::HostInotifyOpen|StdFn::HostInotifyAdd|StdFn::HostInotifyRemove|StdFn::HostMemfdCreate|StdFn::HostMemfdGetSeals|StdFn::HostMemfdAddSeal|StdFn::HostEventfdOpen|StdFn::HostPidfdOpen|StdFn::HostPidfdSendSignal|StdFn::HostSocketOption|StdFn::HostSocketTimeout|StdFn::HostSocketMulticastInterface|StdFn::HostSocketIpOption|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostCreateNew|StdFn::HostRenameNew|StdFn::HostClockRead|StdFn::HostEnvCount|StdFn::HostEnvAt|StdFn::HostArgCount|StdFn::HostArgAt|StdFn::HostOpen|StdFn::HostReadByte|StdFn::HostWriteByte|StdFn::HostClose|StdFn::HostRead|StdFn::HostWrite|StdFn::HostRun|StdFn::HostChmod|StdFn::HostMkdir|StdFn::HostRemove|StdFn::HostRename|StdFn::HostOpenDir|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSeek|StdFn::HostTruncate|StdFn::MapPages|StdFn::ProtectPages|StdFn::UnmapPages|StdFn::MappedLen|StdFn::MappedRead|StdFn::MappedWrite|StdFn::AdvisePages=>{
                 // Preserve Golda callee-live and expression scratch registers.
                 // Evaluate operands left-to-right before populating syscall ABI.
                 self.emit(&[0x57,0x56,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53]);
                 for (index,arg) in args.iter().enumerate() {
                     self.emit_expr(arg,func,name_to_idx);self.code.push(0x50);
-                    if (matches!(sfn,StdFn::HostCreateNew|StdFn::HostRenameNew|StdFn::HostLstat|StdFn::HostOpen|StdFn::HostChmod|StdFn::HostMkdir|StdFn::HostRemove|StdFn::HostOpenDir|StdFn::HostRename|StdFn::HostRun) && index==0)||(matches!(sfn,StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketRecv|StdFn::HostRenameNew|StdFn::HostRename|StdFn::HostRun)&&index==1)||(sfn==StdFn::MapPages && index==1)||(sfn==StdFn::HostPollMany && index==0)||(sfn==StdFn::ProtectPages && index==2)||(sfn==StdFn::UnmapPages && index==1) {self.code.push(0x52);}
+                    if (matches!(sfn,StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrRemove|StdFn::HostInotifyAdd|StdFn::HostMemfdCreate|StdFn::HostCreateNew|StdFn::HostRenameNew|StdFn::HostLstat|StdFn::HostOpen|StdFn::HostChmod|StdFn::HostMkdir|StdFn::HostRemove|StdFn::HostOpenDir|StdFn::HostRename|StdFn::HostRun) && index==0)||(matches!(sfn,StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostRenameNew|StdFn::HostRename|StdFn::HostRun)&&index==1)||(matches!(sfn,StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom) && index==4)||(sfn==StdFn::MapPages && index==1)||(sfn==StdFn::HostPollMany && index==0)||(sfn==StdFn::ProtectPages && index==2)||(sfn==StdFn::UnmapPages && index==1) {self.code.push(0x52);}
                 }
                 // The Linux and Win64 host helpers share the same argument ABI
                 // (rdi/rsi = first pair, rdx/rcx = second pair, r8 = count), so
@@ -8150,22 +8150,29 @@ impl CodegenX86_64 {
                     StdFn::HostEnvCount|StdFn::HostArgCount=>{if self.target==TargetOs::LinuxX86_64 {self.emit_lea_r10_bss(0x120);self.emit(&[0x49,0x8b,0x3a]);}},
                     StdFn::HostEnvAt|StdFn::HostArgAt=>{self.code.push(0x5f);if self.target==TargetOs::LinuxX86_64 {self.emit_lea_r10_bss(0x120);self.emit(&[0x49,0x8b,0x32]);}},
                     StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketRecv=>self.emit(&[0x41,0x58,0x59,0x5a,0x5e,0x5f]),
+                    StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom=>self.emit(&[0x41,0x5a,0x41,0x59,0x41,0x58,0x59,0x5a,0x5e,0x5f]),
                     StdFn::HostRun=>self.emit(&[0x41,0x5a,0x41,0x59,0x41,0x58,0x59,0x5a,0x5e,0x5f]),
-                    StdFn::HostCreateNew|StdFn::HostOpenDir=>self.emit(&[0x5e,0x5f]),
+                    StdFn::HostMemfdCreate|StdFn::HostCreateNew|StdFn::HostOpenDir=>self.emit(&[0x5e,0x5f]),
                     StdFn::HostLstat=>self.emit(&[0x59,0x5a,0x5e,0x5f]),
                     StdFn::HostClockRead=>{
                         if self.target != TargetOs::WindowsX86_64 { self.emit(&[0x5a,0x5e,0x5f]); }
                         // Windows: no __rt_host_clock_read helper; no-op below.
                     },
-                    StdFn::HostSeek|StdFn::HostFstat|StdFn::HostReadDir|StdFn::HostPollOne|StdFn::HostSocketConnect|StdFn::HostSocketBind|StdFn::HostSocketOption=>self.emit(&[0x5a,0x5e,0x5f]),
+                    StdFn::HostSeek|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostReadDir|StdFn::HostPollOne|StdFn::HostSocketConnect|StdFn::HostSocketBind|StdFn::HostSocketOption|StdFn::HostSocketTimeout|StdFn::HostSocketMulticastInterface=>self.emit(&[0x5a,0x5e,0x5f]),
+                    StdFn::HostSocketConnect6|StdFn::HostSocketMulticast|StdFn::HostSocketBind6=>self.emit(&[0x41,0x58,0x59,0x5a,0x5e,0x5f]),
+                    StdFn::HostSocketIpOption=>self.emit(&[0x59,0x5a,0x5e,0x5f]),
                     StdFn::HostPollMany=>self.emit(&[0x59,0x5a,0x5e,0x5f]),
-                    StdFn::HostSocketListen|StdFn::HostEventfdOpen|StdFn::HostPidfdSendSignal=>self.emit(&[0x5e,0x5f]),
+                    StdFn::HostXattrGet=>self.emit(&[0x41,0x58,0x59,0x5a,0x5e,0x5f]),
+                    StdFn::HostXattrSet=>self.emit(&[0x41,0x59,0x41,0x58,0x59,0x5a,0x5e,0x5f]),
+                    StdFn::HostXattrList|StdFn::HostXattrRemove=>self.emit(&[0x5a,0x5e,0x5f]),
+                    StdFn::HostInotifyAdd=>self.emit(&[0x59,0x5a,0x5e,0x5f]),
+                    StdFn::HostInotifyRemove|StdFn::HostMemfdAddSeal|StdFn::HostSocketListen|StdFn::HostSocketShutdown|StdFn::HostSocketNonblocking|StdFn::HostEventfdOpen|StdFn::HostPidfdSendSignal=>self.emit(&[0x5e,0x5f]),
                     StdFn::HostRenameNew|StdFn::HostRename=>self.emit(&[0x59,0x5a,0x5e,0x5f]),
                     StdFn::HostOpen|StdFn::HostChmod|StdFn::HostMkdir|StdFn::HostRemove=>self.emit(&[0x5a,0x5e,0x5f]),
                     StdFn::HostTruncate|StdFn::HostWriteByte|StdFn::HostSignal=>self.emit(&[0x5e,0x5f]),
                     StdFn::MapPages|StdFn::UnmapPages=>self.emit(&[0x5a,0x5e,0x5f]),
                     StdFn::ProtectPages=>self.emit(&[0x59,0x5a,0x5e,0x5f]),
-                    StdFn::MappedRead=>self.emit(&[0x5e,0x5f]),
+                    StdFn::MappedRead|StdFn::AdvisePages=>self.emit(&[0x5e,0x5f]),
                     StdFn::MappedWrite=>self.emit(&[0x5a,0x5e,0x5f]),
                     StdFn::LinuxOsFileGuard|StdFn::HostSocketPair=>{},
                     _=>self.code.push(0x5f),

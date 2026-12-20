@@ -6023,7 +6023,7 @@ fn test_io_poll_cross_compiles_to_baremetal_syscall_free() {
     let artifact = compile_source_with_cpu(src, TargetOs::BareMetalX86_64, CpuFeatures::native())
         .expect("async I/O must cross-compile to bare metal");
     assert_eq!(&artifact.bytes[0..4], b"\x7fELF", "async I/O must produce an ELF64 image");
-    // Bare-metal io_poll driver starts with `mov r12, r10` (4d 89 d4) and
+    // Bare-metal io_poll driver saves r12–r15, then uses `mov r12, r10` (4d 89 d4) and
     // contains no `syscall` instruction anywhere.
     assert!(
         artifact.bytes.windows(3).any(|w| w == b"\x4d\x89\xd4"),
