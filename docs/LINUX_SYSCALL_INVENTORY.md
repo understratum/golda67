@@ -72,7 +72,8 @@ runtime-тестов до реализации; их contracts и evidence пр�
   расхождение `std.os.SYS_*`. На других targets или при `—` не заявляется
   callable wrapper по этому имени.
 
-Доказательства: **F** `tests/std_os_linux_tests.rs`, `tests/host_bulk_tests.rs`,
+Доказательства: **L** `tests/linux_links_tests.rs`;
+**F** `tests/std_os_linux_tests.rs`, `tests/host_bulk_tests.rs`,
 `tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
 `tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;
 **P** `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs`;
@@ -276,8 +277,8 @@ ABI или ветка была протестирована. Детальные 
 | `LANDLOCK_RESTRICT_SELF` | 446 | 446 | 446 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `LCHOWN` | 94 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
 | `LGETXATTR` | 192 | 9 | 9 | P | Filesystem attributes: bounded byte buffers, capability and flags policy | — | design |
-| `LINK` | 86 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
-| `LINKAT` | 265 | 37 | 37 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `LINK` | 86 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.link_bytes/linkat_bytes provide the checked path subset via linkat with AT_FDCWD; no direct link syscall | — | design |
+| `LINKAT` | 265 | 37 | 37 | W | std.os.link_bytes/linkat_bytes; typed DirFd and LinkFollow, raw flags closed to {0, AT_SYMLINK_FOLLOW} | x86 | L |
 | `LISTEN` | 50 | 201 | 201 | W | std.os.socket_listen | x86 | N |
 | `LISTXATTR` | 194 | 11 | 11 | P | Filesystem attributes: bounded byte buffers, capability and flags policy | — | design |
 | `LLISTXATTR` | 195 | 12 | 12 | P | Filesystem attributes: bounded byte buffers, capability and flags policy | — | design |
@@ -365,8 +366,8 @@ ABI или ветка была протестирована. Детальные 
 | `QUOTACTL_FD` | 443 | 443 | 443 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `READ` | 0 | 63 | 63 | W | std.os.read_some/memfd_read/inotify_read; std.fs.host_read; eventfd_read; process pipe | x86 | F,P,N,I8 |
 | `READAHEAD` | 187 | 213 | 213 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
-| `READLINK` | 89 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
-| `READLINKAT` | 267 | 78 | 78 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `READLINK` | 89 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.readlink_bytes/readlinkat_bytes provide the checked path subset via readlinkat with AT_FDCWD; no direct readlink syscall | — | design |
+| `READLINKAT` | 267 | 78 | 78 | W | std.os.readlink_bytes/readlinkat_bytes; bounded output, no NUL, Fd-branch dirfd check, empty path -ENOENT | x86 | L |
 | `READV` | 19 | 65 | 65 | W | std.os.readv2, exactly two checked byte slices | x86 | FD |
 | `REBOOT` | 169 | 142 | 142 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `RECVFROM` | 45 | 207 | 207 | W | std.os.socket_recv/socket_recv_from_ipv4/socket_recv_from_ipv6 | x86 | N |
@@ -454,8 +455,8 @@ ABI или ветка была протестирована. Детальные 
 | `STATX` | 332 | 291 | 291 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
 | `SWAPOFF` | 168 | 225 | 225 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `SWAPON` | 167 | 224 | 224 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
-| `SYMLINK` | 88 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
-| `SYMLINKAT` | 266 | 36 | 36 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `SYMLINK` | 88 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.symlink_bytes/symlinkat_bytes provide the checked path subset via symlinkat with AT_FDCWD; no direct symlink syscall | — | design |
+| `SYMLINKAT` | 266 | 36 | 36 | W | std.os.symlink_bytes/symlinkat_bytes; typed DirFd, byte paths | x86 | L |
 | `SYNC` | 162 | 81 | 81 | D | System-wide filesystem operation: no general wrapper in current scope | — | design |
 | `SYNCFS` | 306 | 267 | 267 | P | Descriptor limits and persistence: explicit ownership, blocking and OS errors | — | design |
 | `SYNC_FILE_RANGE` | 277 | 84 | 84 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
