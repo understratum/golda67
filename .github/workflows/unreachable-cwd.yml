@@ -24,13 +24,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Report user-namespace capability
         run: |
-          python3 - <<'PY'
-          import ctypes, errno, os
-          libc = ctypes.CDLL("libc.so.6", use_errno=True)
-          rc = libc.unshare(0x10000000)  # CLONE_NEWUSER
-          err = ctypes.get_errno()
-          print(f"unshare(CLONE_NEWUSER) rc={rc} errno={err} ({os.strerror(err) if err else 'ok'}))
-          PY
+          python3 -c "import ctypes, os; libc = ctypes.CDLL('libc.so.6', use_errno=True); rc = libc.unshare(0x10000000); err = ctypes.get_errno(); print('unshare(CLONE_NEWUSER) rc=%s errno=%s %s' % (rc, err, os.strerror(err) if err else 'ok'))"
       - name: Run getcwd/uname tests with mandatory unreachable execution
         run: |
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=gcc
