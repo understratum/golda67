@@ -17,15 +17,20 @@ given exe. The exe therefore runs with a cwd outside its process root.
 The namespace+chroot dance depends on kernel/container/seccomp policy,
 so the harness reports availability explicitly instead of crashing:
 
-* exit 0 - the dance ran; report has ``"available": true`` plus
-  ``marker``/``marker_ok`` (raw getcwd probe) and ``exit`` (exe code);
+* exit 0 - the dance ran, the probe child exited cleanly **and**
+  produced the disconnected marker; report has ``"available": true``
+  plus ``marker``/``marker_ok`` and ``exit`` (exe code);
 * exit 2 - the environment forbids it; report has ``"available": false``
   with ``reason``/``child_exit``. Only recognized capability/policy
-  errnos (EPERM/ENOSYS/EAGAIN from unshare) reach this path - callers
-  treat it as a skip, never as a test failure;
+  cases reach this path - unshare errnos EPERM/ENOSYS/EAGAIN, or the
+  child's chdir/chroot being refused with EPERM/EACCES/ENOSYS (child
+  exit 112) - callers treat it as a skip, never as a test failure;
 * exit 1 - failure: unexpected unshare errno, map-write fault, EOF before
-  readiness, or any internal error; report carries ``"error"`` with the
-  diagnostics. These are NEVER reported as availability skips.
+  readiness, chdir/chroot failing unexpectedly (child exit 114), the
+  action raising OSError (child exit 113), an unexpected child exit
+  code, a missing marker after a clean probe, or any internal error;
+  report carries ``"error"`` with the diagnostics. These are NEVER
+  reported as availability skips.
 
 ``--self-test`` exercises the classification itself (skip vs failure)
 and exits0/1; the rust suite runs it automatically.
@@ -136,13 +141,42 @@ def copy_deps(exe: str, root: str) -> list[str]:
     return copied
 
 
+def classify_child_exit(child_exit: int) -> Exception | None:
+    """Map post-readiness child exit codes to gate decisions.
+
+    The child reserves distinctive codes for failures after the
+    readiness handshake (see ``enter_unreachable``): 112 = chdir/chroot
+    refused by capability/policy (recognized -> loud skip), 113 = the
+    action itself raised OSError, 114 = chdir/chroot failed
+    unexpectedly, and any other non-zero code (including signal deaths)
+    is an unexpected failure. Only exit 0 passes; nothing here is ever
+    silently swallowed.
+    """
+    if child_exit == 0:
+        return None
+    if child_exit == 112:
+        return UnshareUnavailable(
+            "chdir/chroot refused by environment policy "
+            "(EPERM/EACCES/ENOSYS; child exit 112)"
+        )
+    if child_exit in (113, 114):
+        return HarnessError(
+            f"post-readiness child failure (child exit {child_exit})"
+        )
+    return HarnessError(f"unexpected child exit code {child_exit}")
+
+
 def enter_unreachable(root: str, action) -> int:
     """Fork a child that unshares user+mount ns, chroots to *root* (cwd
     stays at the real root, hence disconnected) and runs *action* (a
     zero-arg callable in the child). Returns the child's exit code.
 
     Raises UnshareUnavailable when the environment forbids the dance; in
-    that case no id map file is written for an unready child."""
+    that case no id map file is written for an unready child. After the
+    readiness handshake the child reports chdir/chroot problems through
+    distinctive exit codes (112 capability-class, 114 unexpected, 113
+    action OSError) which ``classify_child_exit`` converts into the
+    corresponding skip/failure exceptions."""
     ready_r, ready_w = os.pipe()
     go_r, go_w = os.pipe()
     pid = os.fork()
@@ -164,8 +198,23 @@ def enter_unreachable(root: str, action) -> int:
         os.close(ready_w)
         os.read(go_r, 1)  # wait until the parent wrote the id maps
         os.close(go_r)
-        os.chdir("/")
-        os.chroot(root)
+        try:
+            os.chdir("/")
+            os.chroot(root)
+        except OSError as exc:
+            # chdir/chroot sat outside any guard, so an OSError here
+            # used to kill the child with a bare interpreter exit 1 and
+            # lose the errno (observed on a CI runner as a silent
+            # marker_ok=false report). Print the exact error for the
+            # harness consumers and exit with a distinctive code the
+            # parent classifies: 112 = recognized capability/policy
+            # gap (loud skip), 114 = unexpected (diagnosable failure).
+            traceback.print_exc()
+            os._exit(
+                112
+                if exc.errno in (errno.EPERM, errno.EACCES, errno.ENOSYS)
+                else 114
+            )
         try:
             action()
         except OSError:
@@ -204,6 +253,8 @@ def enter_unreachable(root: str, action) -> int:
         os.close(go_w)
         _, st = os.waitpid(pid, 0)
     child_exit = os.waitstatus_to_exitcode(st)
+    if failure is None:
+        failure = classify_child_exit(child_exit)
     if failure is not None:
         if isinstance(failure, UnshareUnavailable):
             failure.child_exit = child_exit
@@ -241,6 +292,16 @@ def run_self_test() -> int:
     assert isinstance(ready_exception(b""), HarnessError), "EOF must fail"
     assert isinstance(ready_exception(b"Ebad"), HarnessError), "malformed must fail"
     assert isinstance(ready_exception(b"x"), HarnessError), "garbage must fail"
+    # post-readiness child exit classification (chdir/chroot and action
+    # failures must never be mistaken for availability)
+    assert classify_child_exit(0) is None, "exit 0 must pass"
+    assert isinstance(
+        classify_child_exit(112), UnshareUnavailable
+    ), "capability-class chroot refusal must be the loud skip"
+    assert isinstance(classify_child_exit(113), HarnessError), "action OSError must fail"
+    assert isinstance(classify_child_exit(114), HarnessError), "unexpected chroot failure must fail"
+    assert isinstance(classify_child_exit(20), HarnessError), "unexpected program exit must fail"
+    assert isinstance(classify_child_exit(-11), HarnessError), "signal death must fail"
     print("harness self-test OK")
     return 0
 
@@ -295,6 +356,14 @@ def main() -> int:
                     report["marker"] = json.load(fh)
             marker = report.get("marker", {}).get("data", "")
             report["marker_ok"] = marker.startswith(MARKER)
+            if not report["marker_ok"]:
+                # A child that exited cleanly but did not produce the
+                # disconnected marker is an unexpected environment
+                # failure: never a silent success, never a skip
+                # (review: only recognized capability errnos skip).
+                raise HarnessError(
+                    f"disconnected marker not produced: {report.get('marker')!r}"
+                )
 
             # Probe2: run the exe under the disconnected cwd.
             report["exit"] = enter_unreachable(
