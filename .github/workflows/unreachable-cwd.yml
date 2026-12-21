@@ -6,8 +6,27 @@ name: Linux unreachable cwd gate
 # turns any unavailability (missing user namespaces, seccomp policy) into
 # a hard failure instead of a loud skip, so the gate cannot silently pass
 # by not running.
+#
+# Failure propagation is deliberately double-fixed (review remark about a
+# possibly false-green pipeline):
+#   1. every `run:` step declares `shell: bash`, which GitHub expands to
+#      `bash --noprofile --norc -eo pipefail {0}` — explicit and
+#      unambiguous, unlike the default `bash -e {0}` without pipefail;
+#   2. the gate command itself lives in
+#      .github/scripts/unreachable-cwd-gate.sh under its own
+#      `set -euo pipefail`, invoked as a single command (no pipes in the
+#      workflow around it).
+# Every normal run additionally executes the script's `--negative` mode:
+# it re-runs the gate with simulated unavailability under force and
+# succeeds only if cargo test fails — so a regression back to a
+# false-green wiring turns this job red immediately.
 on:
   workflow_dispatch:
+    inputs:
+      negative:
+        description: 'Controlled negative run: simulate unavailability under force — the job is EXPECTED to fail'
+        type: boolean
+        default: false
   pull_request:
   push:
     branches:
@@ -23,7 +42,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Environment probes (surfaced as annotations)
+        shell: bash
         run: |
+          set -o pipefail
           rustc --version | sed 's/^/::notice::rustc: /'
           python3 -c "import ctypes, os; libc = ctypes.CDLL('libc.so.6', use_errno=True); rc = libc.unshare(0x10000000); err = ctypes.get_errno(); print('unshare(CLONE_NEWUSER) rc=%s errno=%s %s' % (rc, err, os.strerror(err) if err else 'ok'))" | sed 's/^/::notice::unshare: /'
           python3 -c "
@@ -49,14 +70,15 @@ jobs:
           else:
               print('ptrace TRACEME: unexpected status', st)
           " | sed 's/^/::notice::ptrace: /'
-      - name: Run getcwd/uname tests with mandatory unreachable execution
-        run: |
-          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=gcc
-          status=0
-          cargo test --test linux_cwd_uname_tests 2>&1 | tee /tmp/cwd-tests.log || status=$?
-          if [ "$status" -ne 0 ]; then
-            grep -E "^failures:|^ +\S+ \.\.\. FAILED|panicked at|test result:|^error" /tmp/cwd-tests.log | head -60 | sed 's/^/::error::/'
-            exit "$status"
-          fi
-      - name: Harness classification self-test
-        run: python3 tests/support/linux_cwd_unreachable.py --self-test
+      - name: Run getcwd/uname tests (mandatory real-kernel gate)
+        if: ${{ !inputs.negative }}
+        shell: bash
+        run: bash .github/scripts/unreachable-cwd-gate.sh
+      - name: Negative wiring check (gate must fail under simulated unavailability)
+        if: ${{ !inputs.negative }}
+        shell: bash
+        run: bash .github/scripts/unreachable-cwd-gate.sh --negative
+      - name: Controlled negative (simulate unavailability; job MUST fail)
+        if: ${{ inputs.negative }}
+        shell: bash
+        run: GOLDA_UNREACHABLE_SIMULATE_UNAVAILABLE=1 bash .github/scripts/unreachable-cwd-gate.sh

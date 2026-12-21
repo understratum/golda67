@@ -197,7 +197,7 @@ mod raw_sir {
         fn alloc() -> SirExpr { c(StdFn::AllocBuf, vec![i(8)]) }
         fn free(slot: usize) -> SirStmt { e(c(StdFn::FreeBuf, vec![v(slot)])) }
         for func in [StdFn::HostGetcwd, StdFn::HostUname] {
-            let mut program = p(vec![Type::OwnedBuf, slice()], vec![
+            let program = p(vec![Type::OwnedBuf, slice()], vec![
                 bind(0, alloc()),
                 bind(1, view(0)),
                 free(0),
@@ -216,7 +216,6 @@ mod native {
     use super::{compile, literal, TIERS};
     use golda::ast::{OptTier, TargetOs};
     use std::{
-        ffi::OsStr,
         os::unix::{ffi::OsStrExt, fs::PermissionsExt},
         process::Command,
         sync::atomic::{AtomicU64, Ordering},
@@ -780,8 +779,18 @@ fn main() -> int {
         let harness =
             concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/linux_cwd_unreachable.py");
 
-        //1. classification self-test inside the harness itself
-        let out = Command::new("python3").arg(harness).arg("--self-test").output().unwrap();
+        //1. classification self-test inside the harness itself. The
+        // sub-checks below are driven by this test and must not depend
+        // on ambient gate environment (e.g. a CI-side
+        // GOLDA_UNREACHABLE_SIMULATE_UNAVAILABLE used by the negative
+        // wiring check), so the knob is explicitly removed unless a
+        // case sets it itself.
+        let out = Command::new("python3")
+            .arg(harness)
+            .arg("--self-test")
+            .env_remove("GOLDA_UNREACHABLE_SIMULATE_UNAVAILABLE")
+            .output()
+            .unwrap();
         assert_eq!(
             out.status.code(), Some(0),
             "harness self-test failed: stdout={:?} stderr={:?}",
@@ -817,6 +826,7 @@ fn main() -> int {
             .arg(harness)
             .arg("--exe").arg("/nonexistent/golda-broken-exe")
             .arg("--report").arg(&report)
+            .env_remove("GOLDA_UNREACHABLE_SIMULATE_UNAVAILABLE")
             .current_dir(&root)
             .output()
             .unwrap();
