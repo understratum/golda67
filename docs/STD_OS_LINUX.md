@@ -220,51 +220,6 @@ dirfd scoping, non-UTF-8 names, buffer boundaries, error codes, cleanup),
 source-level type/arity negatives, raw-SIR intrinsic arity/type/target/
 lifetime negatives and injected EINTR retry policy.
 
-## Process context: getcwd and uname
-
-`std.os` exposes two bounded Linux x86-64 process-context queries with no
-raw syscall escape: `getcwd_bytes` for the working directory and
-`uname_bytes` with typed `UtsField` observers for the system identity
-record.
-
-`getcwd_bytes(out)` publishes the NUL-terminated absolute path into `out`
-and returns `Ok(n)` where `n` is the kernel's total byte count — the path
-plus its trailing NUL, so `out[n - 1] == 0`. The kernel never truncates:
-a buffer too small for the current path is `ERANGE`, not a partial path.
-The capacity policy is local and checked before the syscall: at least2
-bytes (any path plus NUL) or `-ERANGE`, at most PATH_MAX (4096) bytes or
-`-ENAMETOOLONG`, and a successful call must report `2 <= n <= len(out)`.
-`[T; 0]` output is unreachable from source (Golda rejects it).
-
-`uname_bytes(out)` publishes exactly the390-byte Linux x86-64
-`struct utsname` — six fixed65-byte NUL-terminated slots
-(sysname, nodename, release, version, machine, domainname) — and returns
-`Ok(390)`. Because the kernel writes the fixed record blindly, buffers
-below390 bytes are rejected locally with `-EINVAL` before the syscall;
-larger buffers keep everything past byte390 untouched, and the buffer is
-untouched on error. The typed observers read the record without exposing
-the raw layout arithmetic: `uname_field_len(out, field)` returns the
-length of one `UtsField` slot (`-1` when the slot does not fit the buffer
-or holds no NUL within65 bytes) and `uname_field_equals(out, field,
-expected)` compares a slot against an exact byte slice (`1` or `0`,
-never reading past the slot). Observers are meaningful only after a
-successful `uname_bytes`.
-
-EINTR policy: both `getcwd` and `uname` are read-only queries with no
-side effects, so the host helpers retry on `-EINTR` — the same policy as
-`readlinkat`. It is verified by test-only ptrace injection at O0–O3
-(`tests/support/linux_cwd_uname_fault.py`), which substitutes the syscall
-result without executing the kernel call; a count-only run additionally
-proves that locally rejected buffers issue no syscall at all.
-
-Only Linux x86-64 is supported; AArch64, RISC-V64, Windows and bare-metal
-targets are rejected with E0902 at compile time, including the pure field
-observers (the `utsname` layout is Linux-specific). Tests:
-`tests/linux_cwd_uname_tests.rs` — native O0–O3 exact-path roundtrip,
-buffer bounds with untouched sentinels, the fixed390-byte record and
-field layout, source-level type/arity negatives, raw-SIR intrinsic
-arity/type/target/lifetime negatives and injected EINTR retry policy.
-
 ## Safe wrapper roadmap
 
 Общие правила error/ownership/buffer contracts и Linux x86-64/AArch64/RISC-V64 syscall ABI зафиксированы в [Linux safe-wrapper rules](LINUX_SAFE_WRAPPER_RULES.md). Typed anonymous page-mapping API реализован на всех трёх Linux ABI: x86-64 native runtime tests, AArch64/RISC-V64 cross-target ELF tests O0–O3. Для последних native/emulated runtime execution пока не подтверждалась. `SYS_MADVISE` в каталоге — только номер UAPI; отдельный типизированный `std.mem.advise_pages` поддерживает недеструктивные hints на Linux x86-64.

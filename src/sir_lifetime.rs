@@ -939,18 +939,6 @@ impl Model<'_,'_> {
                         self.write(state,Self::memory_places(target),Value::default(),check)?;
                         value=Value {reads:trace.0,moves:trace.1,..Value::default()};
                     }
-                    SirExpr::StdCall {func:StdFn::HostGetcwd|StdFn::HostUname,args}=>{
-                        let target=state.values[self.id(&args[0])];
-                        if check {
-                            if target.invalid||target.unproved_address{return Err(error(self.f,"host output lacks a live checked writable byte descriptor"));}
-                            let d=target.descriptor.ok_or_else(||error(self.f,"host output lacks a byte descriptor"))?;
-                            d.access(1,true).map_err(|m|error(self.f,m))?;
-                            if d.encoding!=Encoding::Integer(false,8){return Err(error(self.f,"host output requires u8 kernel-layout bytes"));}
-                            if target.places&frozen!=0{return Err(error(self.f,"host output buffer aliases a frozen shared object"));}
-                        }
-                        self.write(state,Self::memory_places(target),Value::default(),check)?;
-                        value=Value {reads:trace.0,moves:trace.1,..Value::default()};
-                    }
                     SirExpr::StdCall {func:StdFn::HostRun,args}=>{
                         let input=state.values[self.id(&args[1])];
                         if check {
