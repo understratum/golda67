@@ -931,6 +931,95 @@ fn __std_os_read_dir(fd: int, out: &mut [u8]) -> Result[int, int] {
     return Ok(n)
 }
 
+// Filesystem link references: symlink targets, hard links and readlink.
+// Byte paths keep the stage-4 rules: no UTF-8 conversion, embedded NUL and
+// paths longer than 4095 bytes are rejected by the checked host helpers.
+// DirFd borrows a directory descriptor or selects AT_FDCWD; LinkFollow is the
+// only exposed linkat flag (AT_SYMLINK_FOLLOW vs flags 0). AT_EMPTY_PATH is
+// deliberately not exposed: the facade cannot obtain an O_PATH handle, so an
+// empty path can never name an existing object here and the kernel keeps
+// returning ENOENT for it. readlink never appends a NUL: Ok(n) is the number
+// of bytes placed into `out`, and a short buffer truncates silently with
+// n == len(out), which cannot be distinguished from an exact fit. readlinkat
+// retries EINTR (read-only query); symlinkat/linkat never retry because the
+// directory entry may already have changed.
+enum DirFd { Cwd, Fd(int) }
+enum LinkFollow { Follow, NoFollow }
+// Typed DirFd -> raw dirfd. Cwd maps to AT_FDCWD; the Fd branch is validated
+// to 0..INT_MAX BEFORE conversion so Fd(-100) can never alias AT_FDCWD from
+// source. -2147483648 is never a valid descriptor and is rejected by every
+// facade with local -EBADF; the raw helper still accepts AT_FDCWD when the
+// Cwd branch passes it.
+fn __std_os_dirfd_raw(dir: DirFd) -> int {
+    let base = match dir { DirFd::Cwd => __STD_OS_AT_FDCWD, DirFd::Fd(fd) => fd }
+    let valid = match dir { DirFd::Cwd => 1, DirFd::Fd(fd) => if fd < 0 or fd > 2147483647 { 0 } else { 1 } }
+    if valid == 0 { return -2147483648 }
+    return base
+}
+fn __std_os_readlink_bytes(path: &[u8], out: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    // Empty paths are rejected by the API with -ENOENT before the syscall:
+    // the kernel's O_PATH empty-path readlink special case is not reachable
+    // through descriptors these wrappers create.
+    if len(path) == 0 { return Err(-2) }
+    if len(path) > 4095 { return Err(-36) }
+    // The path is copied into private storage before bytes_as_str: a Str view
+    // of a shared parameter would otherwise alias the caller's buffer object.
+    let mut copy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) { copy[clamp(i,0,4095)] = path[i] }
+    let view: &[u8] = &copy
+    let n = host_readlink(bytes_as_str(view.slice(0,len(path))), out, __STD_OS_AT_FDCWD)
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+fn __std_os_readlinkat_bytes(dir: DirFd, path: &[u8], out: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let base = __std_os_dirfd_raw(dir)
+    if base == -2147483648 { return Err(-9) }
+    if len(path) == 0 { return Err(-2) }
+    if len(path) > 4095 { return Err(-36) }
+    let mut copy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) { copy[clamp(i,0,4095)] = path[i] }
+    let view: &[u8] = &copy
+    let n = host_readlink(bytes_as_str(view.slice(0,len(path))), out, base)
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+fn __std_os_symlink_bytes(target: &[u8], linkpath: &[u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let status = host_symlink(bytes_as_str(target), bytes_as_str(linkpath), __STD_OS_AT_FDCWD)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+fn __std_os_symlinkat_bytes(target: &[u8], dir: DirFd, linkpath: &[u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let base = __std_os_dirfd_raw(dir)
+    if base == -2147483648 { return Err(-9) }
+    let status = host_symlink(bytes_as_str(target), bytes_as_str(linkpath), base)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+// Linux link() never follows the final symlink, so link_bytes is linkat with
+// flags 0; both paths must already exist on the same filesystem for a hard
+// link, directories are rejected by the kernel with EPERM.
+fn __std_os_link_bytes(oldpath: &[u8], newpath: &[u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let status = host_linkat(bytes_as_str(oldpath), bytes_as_str(newpath), __STD_OS_AT_FDCWD, __STD_OS_AT_FDCWD, 0)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+fn __std_os_linkat_bytes(olddir: DirFd, oldpath: &[u8], newdir: DirFd, newpath: &[u8], follow: LinkFollow) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let oldbase = __std_os_dirfd_raw(olddir)
+    if oldbase == -2147483648 { return Err(-9) }
+    let newbase = __std_os_dirfd_raw(newdir)
+    if newbase == -2147483648 { return Err(-9) }
+    let flags = match follow { LinkFollow::Follow => __STD_OS_AT_SYMLINK_FOLLOW, LinkFollow::NoFollow => 0 }
+    let status = host_linkat(bytes_as_str(oldpath), bytes_as_str(newpath), oldbase, newbase, flags)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+
 // Typed Linux x86-64 clock access. The kernel timespec ABI is two signed
 // 64-bit words; decode from initialized byte storage rather than exposing a
 // syscall pointer or relying on an unchecked struct overlay.

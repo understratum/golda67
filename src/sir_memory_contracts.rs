@@ -683,6 +683,13 @@ impl Run<'_,'_,'_>{
                     for input in &args {self.read(g.f,state,*input,None,None,check)?;}
                     Argument::default()
                 },
+                StdFn::HostSymlink|StdFn::HostLinkat=>{
+                    // Only the byte-path strings are memory inputs; dirfd and
+                    // flag integers carry no descriptor.
+                    self.read(g.f,state,args[0],None,None,check)?;
+                    self.read(g.f,state,args[1],None,None,check)?;
+                    Argument::default()
+                },
                 StdFn::HostPollMany=>{
                     let target=args[0];let Some(d)=target.descriptor else{return Ok(None);};
                     if check {
@@ -700,12 +707,12 @@ impl Run<'_,'_,'_>{
                     self.read(g.f,state,input,None,None,check)?;
                     Argument::default()
                 },
-                StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostReadv2|StdFn::HostPread|StdFn::HostRead|StdFn::HostWritev2|StdFn::HostPwrite|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostTimerfdGettime=>{
+                StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostLstat|StdFn::HostReadlink|StdFn::HostReadDir|StdFn::HostReadv2|StdFn::HostPread|StdFn::HostRead|StdFn::HostWritev2|StdFn::HostPwrite|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostTimerfdGettime=>{
                     let target=args[1];let Some(d)=target.descriptor else{return Ok(None);};
                     if check {
-                        d.access(1,matches!(func,StdFn::HostReadv2|StdFn::HostPread|StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostTimerfdGettime)).map_err(|m|err(g.f,m))?;                        if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"host bulk I/O requires u8 encoding"));}
+                        d.access(1,matches!(func,StdFn::HostReadv2|StdFn::HostPread|StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostReadlink|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostTimerfdGettime)).map_err(|m|err(g.f,m))?;                        if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"host bulk I/O requires u8 encoding"));}
                     }
-                    if matches!(func,StdFn::HostLstat|StdFn::HostXattrGet|StdFn::HostXattrSet) {self.read(g.f,state,a,None,None,check)?;}
+                    if matches!(func,StdFn::HostLstat|StdFn::HostReadlink|StdFn::HostXattrGet|StdFn::HostXattrSet) {self.read(g.f,state,a,None,None,check)?;}
                     if matches!(func,StdFn::HostReadv2|StdFn::HostWritev2) {
                         let second=args[2];let Some(d)=second.descriptor else{return Ok(None);};
                         if check {d.access(1,*func==StdFn::HostReadv2).map_err(|m|err(g.f,m))?;if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"vectored I/O requires u8 encoding"));}}
@@ -724,7 +731,8 @@ impl Run<'_,'_,'_>{
                         self.read(g.f,state,sigset,None,None,check)?;
                     }
                     self.read(g.f,state,target,None,None,check)?;
-                    if matches!(func,StdFn::HostReadv2|StdFn::HostPread|StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostTimerfdGettime) {self.store_payload(state,target,None,None,Argument::default(),false);}                    Argument::default()
+                    if matches!(func,StdFn::HostReadv2|StdFn::HostPread|StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostReadlink|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostTimerfdGettime) {self.store_payload(state,target,None,None,Argument::default(),false);}
+                    Argument::default()
                 },
                 StdFn::SharedRead {..}=>{self.read(g.f,state,a,Some(0),Some(8),check)?;self.payload(g.f,state,a,Some(0),Some(8),check)?},
                 // Numeric operations must not turn operand provenance into a

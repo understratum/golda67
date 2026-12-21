@@ -163,6 +163,63 @@ Linux UAPI is much larger than syscall numbers. It includes versioned constants 
 
 On x86-64, AArch64 and RISC-V64 the numeric ABI is selected at compile time, but target compilation is not a native execution test. Linux-specific operation wrappers must use checked target gates and actual target/runtime tests where available. Windows support will be a separate namespace and API design; Linux syscall numbers must never be treated as Windows system-call identifiers.
 
+## Filesystem links: readlink, symlink and hardlink
+
+`std.os` exposes six typed link operations on Linux x86-64: `readlink_bytes`,
+`readlinkat_bytes`, `symlink_bytes`, `symlinkat_bytes`, `link_bytes` and
+`linkat_bytes`, implemented over `readlinkat`, `symlinkat` and `linkat`.
+`DirFd::Cwd` maps to `AT_FDCWD`; `DirFd::Fd(int)` borrows an existing
+directory descriptor, validated to `0..INT_MAX` in the `Fd` branch before the
+conversion — so `Fd(-100)` can never alias `AT_FDCWD` from source — otherwise
+local `-EBADF`. A closed in-range descriptor cannot be detected locally and
+is reported by the kernel as `EBADF` from the syscall itself.
+`LinkFollow::Follow` adds `AT_SYMLINK_FOLLOW` for `linkat` only — `link_bytes`
+is exactly `linkat(..., NoFollow)` with both dirfds at `AT_FDCWD`, matching
+POSIX `link` semantics where the final component symlink itself is linked.
+There is no raw syscall executor, no caller-supplied flag word, no
+`AT_EMPTY_PATH` and no non-`*at` syscall variants; the raw `host_linkat`
+helper reachable from source (`std.fs.host_linkat`) keeps the same closed
+flag set — only `0` and `AT_SYMLINK_FOLLOW` are accepted and anything else
+returns local `-EINVAL` before the syscall.
+
+Paths are arbitrary byte slices: non-UTF-8 names work end to end. Interior
+NUL → local `-EINVAL`, length above 4095 bytes → local `-ENAMETOOLONG`,
+out-of-range dirfd → local `-EBADF`, all before the kernel. `readlink` returns
+`Ok(n)` with exactly `n` bytes placed and **no appended NUL**; a short output
+buffer truncates silently, and `n == len(out)` cannot distinguish truncation
+from an exact fit — that limitation is part of the contract. Kernel failures:
+EINVAL for a non-symlink, ENOENT for a missing path, ENAMETOOLONG for long
+paths. Empty paths are rejected by the API before the syscall with local
+`-ENOENT`: the kernel's `O_PATH` empty-path `readlinkat` special case is not
+reachable through descriptors these wrappers create, so the result is
+deterministic for every descriptor a program can name here. `AT_EMPTY_PATH`
+is never passed to the kernel; zero-length output buffers cannot be expressed
+in source (Golda rejects `[T; 0]`).
+
+`symlink` targets may be relative, dangling or non-UTF-8; an existing link
+name returns EEXIST. `link`/`linkat(NoFollow)` never follow the final
+component; `Follow` resolves it (dangling → ENOENT) and hard-links the
+resolved inode, raising the target's link count. Linking a directory returns
+EPERM, a missing source ENOENT, an existing destination EEXIST. Successful
+calls create exactly one directory entry; failed calls leave the filesystem
+unchanged. Symlinks and hardlink names are removed with `unlink_bytes` like
+regular files; content persists while any hardlink name remains.
+
+EINTR policy: `readlinkat` retries (read-only query, no side effects);
+`symlinkat` and `linkat` never retry because their directory-entry effect may
+already have occurred, so `-EINTR` surfaces as `Err(-4)`. The policy is
+verified by test-only ptrace injection at O0–O3
+(`tests/support/linux_links_eintr_fault.py`), which substitutes the syscall
+result without executing the kernel call.
+
+Only Linux x86-64 is supported; AArch64, RISC-V64, Windows and bare-metal
+targets are rejected with E0902 at compile time. Tests:
+`tests/linux_links_tests.rs` — native O0–O3 roundtrips on real files
+(symlink/hardlink creation, both `LinkFollow` modes, relative targets and
+dirfd scoping, non-UTF-8 names, buffer boundaries, error codes, cleanup),
+source-level type/arity negatives, raw-SIR intrinsic arity/type/target/
+lifetime negatives and injected EINTR retry policy.
+
 ## Safe wrapper roadmap
 
 Общие правила error/ownership/buffer contracts и Linux x86-64/AArch64/RISC-V64 syscall ABI зафиксированы в [Linux safe-wrapper rules](LINUX_SAFE_WRAPPER_RULES.md). Typed anonymous page-mapping API реализован на всех трёх Linux ABI: x86-64 native runtime tests, AArch64/RISC-V64 cross-target ELF tests O0–O3. Для последних native/emulated runtime execution пока не подтверждалась. `SYS_MADVISE` в каталоге — только номер UAPI; отдельный типизированный `std.mem.advise_pages` поддерживает недеструктивные hints на Linux x86-64.
@@ -172,7 +229,7 @@ Wrappers should provide typed, checked operations rather than forwarding arbitra
 1. **Inventory:** completed in [the inventory](LINUX_HOST_API_INVENTORY.md); source wrappers and per-target aliases are recorded.
 2. **Safe-wrapper rules:** documented in [Linux safe-wrapper rules](LINUX_SAFE_WRAPPER_RULES.md), including errno, ownership, memory, target gates and the three Linux ABIs.
 3. **Memory/mappings:** implemented as typed `std.mem` anonymous page mappings with a linear owner and checked protection transitions; `advise_pages` exposes only non-destructive hints on Linux x86-64.
-4. **Files/descriptors:** checked byte-path/FD facade, exclusive create/no-replace rename, mkdir/unlink/rmdir and no-follow raw metadata implemented in `std.os` on Linux x86-64; descriptors are explicit borrowed integers, not linear owners.
+4. **Files/descriptors:** checked byte-path/FD facade, exclusive create/no-replace rename, mkdir/unlink/rmdir, no-follow raw metadata and typed readlink/symlink/hardlink operations (`DirFd`, `LinkFollow`) implemented in `std.os` on Linux x86-64; descriptors are explicit borrowed integers, not linear owners.
 5. **Processes/signals:** synchronous checked launch/exact-child wait, validated PID and packed argv helpers, closed signal-send enum and documented limits implemented on Linux x86-64.
 6. **Time/readiness:** Realtime/Monotonic/Boottime clocks, `sleep_ms`, `poll_one` and bounded (64-FD) `poll_many` implemented on Linux x86-64; native O0–O3 coverage includes scheduler interaction. The legacy scheduler is a separate interface, not an errno-preserving checked poll replacement.
 7. **Network/IPC:** bounded IPv4/IPv6 stream/datagram and AF_UNIX stream socketpair, stream send-all with progress, typed shutdown and explicit-close lifecycle are implemented and tested on Linux x86-64. DNSSEC, pathname sockets, ancillary data and linear socket ownership remain outside this bounded subset.
