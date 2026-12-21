@@ -240,19 +240,22 @@ raw syscall 318.
 
 Field warnings: `insecure` (`GRND_INSECURE`, Linux 5.6+) may return output
 produced before the CSPRNG is initialized — such output is unfit for
-cryptographic secrets, and kernels older than 5.6 fail the flag with
-`EINVAL`. `nonblock` (`GRND_NONBLOCK`) surfaces `-EAGAIN` when the
-requested source is not ready — the CRNG not yet initialized for the
-default source, the input entropy pool empty for `GRND_RANDOM` — and is
+cryptographic secrets, and kernels without the flag (Linux older than
+5.6, unless backported) may fail it with `EINVAL`. `nonblock`
+(`GRND_NONBLOCK`) surfaces `-EAGAIN` when the requested source is not
+ready — the CRNG not yet initialized for the default source; on kernels
+before 5.6 an empty input entropy pool under `GRND_RANDOM` (since Linux
+5.6 `GRND_RANDOM` is ignored and the urandom source is used) — and is
 not a generic "exhausted pool" signal.
 
 The kernel writes directly into the caller's buffer. `Ok(n)` reports the
 number of bytes written: `n == len(out)` for a normal full read,
 `0 < n < len(out)` whenever the kernel stops early without an error — a
 signal interrupting a large `flags=0` request (reproduced on this kernel
-with a 16 MiB buffer: 335872–405504 bytes returned) or a drained
-`GRND_RANDOM` pool — and `n == 0` only for the empty slice, which performs
-no syscall. Partial success is published as-is and never converted into an
+with a 16 MiB buffer: 335872–405504 bytes returned), or, on kernels
+before Linux 5.6 where `GRND_RANDOM` still selects the input pool, a
+drained `GRND_RANDOM` pool (since 5.6 the flag is ignored) — and
+`n == 0` only for the empty slice, which performs no syscall. Partial success is published as-is and never converted into an
 error; a short read is distinguished from an error only by `Ok(n)` with
 `n < len(out)`. This handling is covered by a deterministic ptrace test
 that writes a known prefix into the child's buffer and returns a reduced
@@ -285,9 +288,13 @@ type/arity negatives, raw-SIR intrinsic arity/type/target/lifetime
 negatives, catalog exports, injected EINTR without restart, deterministic
 partial-result publication (`--poke-bytes`/`--return-n` prefix write with
 a reduced count), anomalous `n > len` conversion to `Err(-5)`, valid flag
-combinations 3/5 proven to reach the kernel, a kernel probe confirming
-`EINVAL` for unknown/conflicting `GRND` bits, and `--count-only` runs
-proving locally rejected flags and the empty slice issue no syscall
+combinations 3/5 proven to reach the kernel (capability-aware outcomes,
+including the documented `EINVAL` for `GRND_INSECURE` on kernels without
+the flag), a capability-aware kernel probe pinning `EINVAL` for
+unknown/conflicting `GRND` bits without forcing blocking waits, a
+deterministic injected-`EINVAL` propagation test for kernels without
+`GRND_INSECURE`, and `--count-only` runs proving locally rejected flags
+and the empty slice issue no syscall
 (`tests/support/linux_getrandom_eintr_fault.py`, one injection per run,
 `calls`/`injected` counts asserted). The oversized-count guard above
 `INT_MAX` cannot be forced natively (zero-length arrays are E0107 and a

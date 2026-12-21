@@ -372,11 +372,16 @@ fn main() -> int {
         }
     }
 
-    /// The valid combinations3 (NONBLOCK|RANDOM) and 5 (NONBLOCK|INSECURE)
-    /// pass local validation and reach the kernel: under `--count-only`
-    /// both calls are counted. The programs accept Ok(n) with a sane range
-    /// or -EAGAIN, because the input entropy pool and CRNG readiness are
-    /// environment state, not part of the local-validation contract.
+    /// Local pass-through and kernel capability are separated here. The
+    /// `--count-only` assertion (`calls = 2`) proves only that the valid
+    /// combinations 3 (NONBLOCK|RANDOM) and 5 (NONBLOCK|INSECURE) pass the
+    /// facade's local validation and reach the kernel. The accepted
+    /// outcomes are capability-aware: Ok(n) with a sane range, -EAGAIN
+    /// when the source is not ready (environment state), and — for
+    /// combination 5 only — the documented -EINVAL from kernels without
+    /// GRND_INSECURE (Linux older than 5.6, unless backported).
+    /// Combination 3 uses only ancient flags, so EINVAL there stays a
+    /// failure.
     #[test]
     fn valid_flag_combinations_reach_the_kernel() {
         let source = r#"
@@ -389,7 +394,7 @@ fn main() -> int {
     let mut b: [u8;32] = [u8(170);32]
     match std.os.getrandom(&mut b, new GetrandomFlags {nonblock:true, random:false, insecure:true}) {
         Result::Ok(n) => { if n < 0 or n > 32 { return 82; } },
-        Result::Err(e) => { if e != -11 { return 1000 - e; } },
+        Result::Err(e) => { if e != -11 and e != -22 { return 1000 - e; } },
     }
     return 0
 }
@@ -402,13 +407,55 @@ fn main() -> int {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Kernel-side flag validation (documented, not assumed): raw syscall
-    /// 318 with a valid16-byte buffer returns EINVAL for unknown GRND
-    /// bits (8, 256) and for the conflicting RANDOM|INSECURE pair (6, 7),
-    /// while the urandom-based members of the closed set (0, 1, 4, 5)
-    /// succeed. GRND_RANDOM members are excluded here because their
-    /// success depends on input-pool state; combinations 3 and 5 are
-    /// covered by `valid_flag_combinations_reach_the_kernel` instead.
+    /// Deterministic simulation of a kernel without GRND_INSECURE: the
+    /// injector makes the first call (flags = 4) return -EINVAL without
+    /// executing it, and the facade must publish Err(-22) with the buffer
+    /// untouched — EINVAL completes before any copy under the documented
+    /// kernel assumptions. The second call (flags = 5) runs against the
+    /// real kernel and accepts success, -EAGAIN or the documented -EINVAL,
+    /// so the test does not depend on the running kernel's version.
+    #[test]
+    fn unsupported_insecure_einval_is_propagated() {
+        let source = r#"
+fn main() -> int {
+    let mut a: [u8;32] = [u8(170);32]
+    match std.os.getrandom(&mut a, new GetrandomFlags {nonblock:false, random:false, insecure:true}) {
+        Result::Ok(_) => return 91,
+        Result::Err(e) => {
+            if e != -22 { return 1000 - e; }
+            for i in 0..32 { if a[i] != u8(170) { return 92; } }
+        }
+    }
+    let mut b: [u8;32] = [u8(170);32]
+    match std.os.getrandom(&mut b, new GetrandomFlags {nonblock:true, random:false, insecure:true}) {
+        Result::Ok(n) => { if n < 0 or n > 32 { return 93; } },
+        Result::Err(e) => { if e != -11 and e != -22 { return 1000 - e; } },
+    }
+    return 0
+}
+"#;
+        for tier in TIERS {
+            let root = temp_root(&format!("old-kernel-{tier:?}"));
+            let stats = run_injector(source, tier, &root, &["--return-n=-22"]);
+            assert!(stats.contains("\"calls\": {\"getrandom\": 2}"), "{tier:?}: {stats}");
+            assert!(stats.contains("\"injected\": {\"getrandom\": 1}"), "{tier:?}: {stats}");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// Kernel-side flag validation is pinned without assuming kernel
+    /// capabilities. Unknown or conflicting bits (8, 256, 6, 7) must fail
+    /// with EINVAL on every kernel. The valid set is probed
+    /// capability-aware: success, EAGAIN for the NONBLOCK members when the
+    /// source is not ready, and EINVAL for the GRND_INSECURE members (4, 5)
+    /// on kernels without the flag (Linux older than 5.6, unless
+    /// backported) are all accepted outcomes; anything else fails, so
+    /// unexpected errors are not masked. `flags = 0` is deliberately not
+    /// probed: without an initialized CRNG it would block the test
+    /// indefinitely — blocking waits are the facade's documented behavior,
+    /// not a probe assertion. The structure also stays green under a
+    /// test-only seccomp filter that simulates an unsupported
+    /// GRND_INSECURE (EINVAL for bit 4).
     #[test]
     fn kernel_rejects_unknown_and_conflicting_grnd_bits() {
         let probe = r#"
@@ -416,18 +463,28 @@ import ctypes, ctypes.util, sys
 libc = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
 libc.syscall.restype = ctypes.c_long
 buf = ctypes.create_string_buffer(16)
+# Universal rejections: unknown GRND bits and the conflicting pair.
 for flags in (8, 256, 6, 7):
     ctypes.set_errno(0)
     r = libc.syscall(318, buf, 16, flags)
     if r != -1 or ctypes.get_errno() != 22:
-        sys.stderr.write('flags %d -> %s errno %s\n' % (flags, r, ctypes.get_errno()))
+        sys.stderr.write('invalid flags %d -> %s errno %s\n' % (flags, r, ctypes.get_errno()))
         sys.exit(1)
-for flags in (0, 1, 4, 5):
+# Capability-aware valid set: no flags=0 here (it can block forever
+# without an initialized CRNG); GRND_NONBLOCK members never block, and
+# GRND_INSECURE never waits for the CRNG on kernels that have it.
+for flags in (1, 4, 5):
     ctypes.set_errno(0)
     r = libc.syscall(318, buf, 16, flags)
-    if r != 16:
-        sys.stderr.write('flags %d -> %s errno %s\n' % (flags, r, ctypes.get_errno()))
-        sys.exit(2)
+    err = ctypes.get_errno()
+    if r == 16:
+        continue
+    if r == -1 and err == 11 and flags in (1, 5):
+        continue  # NONBLOCK: source not ready in this environment
+    if r == -1 and err == 22 and flags in (4, 5):
+        continue  # GRND_INSECURE unsupported on this kernel (documented)
+    sys.stderr.write('unexpected flags %d -> %s errno %s\n' % (flags, r, err))
+    sys.exit(2)
 sys.exit(0)
 "#;
         let output = Command::new("python3").arg("-c").arg(probe).output().unwrap();

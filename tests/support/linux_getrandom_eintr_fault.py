@@ -64,8 +64,8 @@ for arg in args:
     else:
         rest.append(arg)
 args = rest
-if (poke_bytes is None) != (return_n is None):
-    raise SystemExit('--poke-bytes and --return-n must be given together')
+if poke_bytes is not None and return_n is None:
+    raise SystemExit('--poke-bytes requires --return-n')
 if count_only and poke_bytes is not None:
     raise SystemExit('--count-only cannot be combined with an injection mode')
 report, executable = args
@@ -111,12 +111,16 @@ try:
                         if poke_bytes is not None:
                             # Write the known pattern b[i] = i + 1 into the
                             # first poke_bytes of the caller's buffer, one
-                            # aligned qword at a time, then fake the count.
+                            # aligned qword at a time.
                             for offset in range(0, poke_bytes, 8):
                                 word = int.from_bytes(
                                     bytes(offset + k + 1 for k in range(min(8, poke_bytes - offset))),
                                     'little')
                                 poke(pid, regs.rdi + offset, word)
+                        if return_n is not None:
+                            # Fake the syscall result: a reduced/anomalous
+                            # count, or a negative errno such as -22 to
+                            # simulate a kernel without a flag.
                             fake_return = return_n
                         regs.orig_rax = 0xffffffffffffffff
                         ptrace(13, pid, ctypes.byref(regs))  # SETREGS

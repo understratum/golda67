@@ -1030,16 +1030,20 @@ fn __std_os_linkat_bytes(olddir: DirFd, oldpath: &[u8], newdir: DirFd, newpath: 
 // handed over, not a substitute for kernel validation.
 // Field warning - insecure: GRND_INSECURE (Linux 5.6+) may return output
 // produced before the CSPRNG is initialized; that output is unfit for
-// cryptographic secrets, and kernels older than 5.6 fail the flag with
-// EINVAL. Field warning - nonblock: GRND_NONBLOCK surfaces -EAGAIN when
-// the requested source is not ready (crng not yet initialized for the
-// default source, input entropy pool empty for GRND_RANDOM); it is not a
+// cryptographic secrets, and kernels without the flag (Linux older than
+// 5.6, unless backported) may fail it with EINVAL. Field warning -
+// nonblock: GRND_NONBLOCK surfaces -EAGAIN when the requested source is
+// not ready (crng not yet initialized for the default source; on kernels
+// before 5.6 an empty input entropy pool under GRND_RANDOM - since 5.6
+// GRND_RANDOM is ignored and the urandom source is used); it is not a
 // generic "exhausted pool" signal.
 // Ok(n) publishes 0 <= n <= len(out). A short result (0 < n < len) is a
 // normal outcome whenever the kernel stops early without an error: a
 // signal interrupting a large flags=0 request (reproduced on this kernel
-// with a 16 MiB buffer:335872..405504 bytes returned), or a drained
-// GRND_RANDOM pool. Partial success is published as-is and never
+// with a 16 MiB buffer:335872..405504 bytes returned), or - on kernels
+// before Linux 5.6, where GRND_RANDOM still selects the input pool - a
+// drained GRND_RANDOM pool (since 5.6 the flag is ignored). Partial
+// success is published as-is and never
 // converted into an error. Error paths: local rejections raised before
 // the syscall (invalid flags, empty request, oversized count) leave the
 // caller's buffer untouched by construction; once the buffer is handed
