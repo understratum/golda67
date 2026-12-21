@@ -38,6 +38,8 @@ PATHS = {
  'MKDIR': ('W', 'std.os.mkdir_bytes; std.fs.host_mkdir', 'x86', 'D,F'),
  'UNLINKAT': ('W', 'std.os.unlink_bytes/remove_dir_bytes; std.fs.host_remove', 'x86', 'D,F'),
  'READLINKAT': ('W', 'std.os.readlink_bytes/readlinkat_bytes; bounded output, no NUL, Fd-branch dirfd check, empty path -ENOENT', 'x86', 'L'),
+ 'GETCWD': ('W', 'std.os.getcwd_bytes (capacity2..4096, NUL-terminated path, EINTR retry)', 'x86', 'C'),
+ 'UNAME': ('W', 'std.os.uname_bytes + typed UtsField helpers (fixed390-byte record, EINTR retry)', 'x86', 'C'),
  'SYMLINKAT': ('W', 'std.os.symlink_bytes/symlinkat_bytes; typed DirFd, byte paths', 'x86', 'L'),
  'LINKAT': ('W', 'std.os.link_bytes/linkat_bytes; typed DirFd and LinkFollow, raw flags closed to {0, AT_SYMLINK_FOLLOW}', 'x86', 'L'),
  'RENAME': ('H', 'std.fs.host_rename', 'x86', 'D'),
@@ -198,7 +200,7 @@ runtime-тестов до реализации; их contracts и evidence пр�
   расхождение `std.os.SYS_*`. На других targets или при `—` не заявляется
   callable wrapper по этому имени.
 
-Доказательства: **L** `tests/linux_links_tests.rs`;
+Доказательства: **L** `tests/linux_links_tests.rs`; **C** `tests/linux_cwd_uname_tests.rs`;
 **F** `tests/std_os_linux_tests.rs`, `tests/host_bulk_tests.rs`,
 `tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
 `tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;

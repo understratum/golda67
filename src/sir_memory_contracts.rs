@@ -700,6 +700,16 @@ impl Run<'_,'_,'_>{
                     self.store_payload(state,target,None,None,Argument::default(),false);
                     Argument::default()
                 },
+                StdFn::HostGetcwd|StdFn::HostUname=>{
+                    let target=args[0];let Some(d)=target.descriptor else{return Ok(None);};
+                    if check {
+                        d.access(1,true).map_err(|m|err(g.f,m))?;
+                        if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"host output requires u8 kernel-layout bytes"));}
+                    }
+                    self.read(g.f,state,target,None,None,check)?;
+                    self.store_payload(state,target,None,None,Argument::default(),false);
+                    Argument::default()
+                },
                 StdFn::HostRun=>{
                     let input=args[1];let Some(d)=input.descriptor else{return Ok(None);};
                     if check {d.access(1,false).map_err(|m|err(g.f,m))?;if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"host run requires u8 argv encoding"));}}
