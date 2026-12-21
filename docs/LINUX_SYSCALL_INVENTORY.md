@@ -77,7 +77,7 @@ runtime-тестов до реализации; их contracts и evidence пр�
 `tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
 `tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;
 **P** `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs`;
-**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
+**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
 **A** `tests/allocator_runtime_tests.rs`; **S** `src/par_threads_x86.rs`,
 `src/async_scheduler_x86.rs`, `tests/scheduler_runtime_regression_tests.rs`;
 **X** `src/codegen_x86_64.rs`, `tests/host_runtime_tests.rs`; **B**
@@ -232,7 +232,7 @@ ABI или ветка была протестирована. Детальные 
 | `GETPMSG` | 181 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `GETPPID` | 110 | 173 | 173 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
 | `GETPRIORITY` | 140 | 141 | 141 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
-| `GETRANDOM` | 318 | 278 | 278 | P | System information: bounded initialized output and typed records | — | design |
+| `GETRANDOM` | 318 | 278 | 278 | W | std.os.getrandom (typed GetrandomFlags, partial-result contract) | x86 | I9 |
 | `GETRESGID` | 120 | 150 | 150 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
 | `GETRESUID` | 118 | 148 | 148 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
 | `GETRLIMIT` | 97 | 163† | 163† | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |

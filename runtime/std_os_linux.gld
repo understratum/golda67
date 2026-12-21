@@ -1020,6 +1020,37 @@ fn __std_os_linkat_bytes(olddir: DirFd, oldpath: &[u8], newdir: DirFd, newpath: 
     return Ok(0)
 }
 
+// getrandom(2): bounded entropy output into a checked caller buffer. The
+// flag word is closed: GetrandomFlags maps to GRND_NONBLOCK (1),
+// GRND_RANDOM (2) and GRND_INSECURE (4); GRND_RANDOM|GRND_INSECURE is
+// rejected locally with -EINVAL exactly like the kernel, and no other bit
+// pattern is expressible from the typed struct. Ok(n) publishes
+// 0 <= n <= len(out): a short result is only possible when GRND_RANDOM
+// drains a pool smaller than the request, and on every error path the
+// caller's buffer stays untouched. EINTR surfaces without restart - a
+// blocking entropy wait is never silently re-entered - and an empty
+// request succeeds locally without entering the kernel. GRND_NONBLOCK
+// surfaces -EAGAIN instead of waiting for entropy.
+struct GetrandomFlags { nonblock: bool, random: bool, insecure: bool }
+fn __std_os_getrandom_flag_bits(flags: GetrandomFlags) -> int {
+    let mut bits = 0
+    if flags.nonblock { bits = bits | 1 }
+    if flags.random { bits = bits | 2 }
+    if flags.insecure { bits = bits | 4 }
+    return bits
+}
+fn __std_os_getrandom(out: &mut [u8], flags: GetrandomFlags) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if flags.random and flags.insecure { return Err(-22) }
+    if len(out) > 2147483647 { return Err(-22) }
+    if len(out) == 0 { return Ok(0) }
+    let bits = __std_os_getrandom_flag_bits(flags)
+    let n = linux_host_getrandom(bits, out)
+    if n < 0 { return Err(n) }
+    if n > len(out) { return Err(-5) }
+    return Ok(n)
+}
+
 // Typed Linux x86-64 clock access. The kernel timespec ABI is two signed
 // 64-bit words; decode from initialized byte storage rather than exposing a
 // syscall pointer or relying on an unchecked struct overlay.
