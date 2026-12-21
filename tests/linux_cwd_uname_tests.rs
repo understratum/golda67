@@ -622,15 +622,16 @@ fn main() -> int {
             let force = std::env::var_os("GOLDA_FORCE_UNREACHABLE_TEST").is_some();
             match unreachable_gate(force, code) {
                 UnreachableGate::Fail => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
                     let msg = if force && code == Some(2) {
                         format!(
                             "unreachable-cwd execution is mandatory here but the \
-                             environment is unavailable: {text}")
+                             environment is unavailable: {text} stderr={stderr}")
                     } else {
                         format!(
                             "{tier:?}: unreachable harness failure (code={code:?}) \
-                             stdout={:?} stderr={} report={text}",
-                            output.stdout, String::from_utf8_lossy(&output.stderr))
+                             stdout={:?} stderr={stderr} report={text}",
+                            output.stdout)
                     };
                     std::fs::remove_dir_all(&root).unwrap();
                     panic!("{msg}");
