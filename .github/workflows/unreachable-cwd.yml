@@ -22,12 +22,41 @@ jobs:
       GOLDA_FORCE_UNREACHABLE_TEST: '1'
     steps:
       - uses: actions/checkout@v4
-      - name: Report user-namespace capability
+      - name: Environment probes (surfaced as annotations)
         run: |
-          python3 -c "import ctypes, os; libc = ctypes.CDLL('libc.so.6', use_errno=True); rc = libc.unshare(0x10000000); err = ctypes.get_errno(); print('unshare(CLONE_NEWUSER) rc=%s errno=%s %s' % (rc, err, os.strerror(err) if err else 'ok'))"
+          rustc --version | sed 's/^/::notice::rustc: /'
+          python3 -c "import ctypes, os; libc = ctypes.CDLL('libc.so.6', use_errno=True); rc = libc.unshare(0x10000000); err = ctypes.get_errno(); print('unshare(CLONE_NEWUSER) rc=%s errno=%s %s' % (rc, err, os.strerror(err) if err else 'ok'))" | sed 's/^/::notice::unshare: /'
+          python3 -c "
+          import ctypes, os, signal
+          pid = os.fork()
+          if pid == 0:
+              libc = ctypes.CDLL(None, use_errno=True)
+              libc.ptrace.argtypes = [ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p]
+              if libc.ptrace(0, 0, None, None) != 0:
+                  os._exit(8)
+              os.kill(os.getpid(), signal.SIGSTOP)
+              os._exit(9)
+          _, st = os.waitpid(pid, 0)
+          if os.WIFEXITED(st) and os.WEXITSTATUS(st) == 8:
+              print('ptrace TRACEME: DENIED')
+          elif os.WIFSTOPPED(st):
+              print('ptrace TRACEME: OK (child stopped under trace)')
+              try:
+                  os.kill(pid, signal.SIGKILL)
+                  os.waitpid(pid, 0)
+              except ProcessLookupError:
+                  pass
+          else:
+              print('ptrace TRACEME: unexpected status', st)
+          " | sed 's/^/::notice::ptrace: /'
       - name: Run getcwd/uname tests with mandatory unreachable execution
         run: |
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=gcc
-          cargo test --test linux_cwd_uname_tests
+          status=0
+          cargo test --test linux_cwd_uname_tests 2>&1 | tee /tmp/cwd-tests.log || status=$?
+          if [ "$status" -ne 0 ]; then
+            grep -E "^failures:|^ +[a-zA-Z_:]+ \.\.\. FAILED|panicked at|test result:|^error" /tmp/cwd-tests.log | head -60 | sed 's/^/::error::/'
+            exit "$status"
+          fi
       - name: Harness classification self-test
         run: python3 tests/support/linux_cwd_unreachable.py --self-test
