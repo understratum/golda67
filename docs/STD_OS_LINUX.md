@@ -220,6 +220,87 @@ dirfd scoping, non-UTF-8 names, buffer boundaries, error codes, cleanup),
 source-level type/arity negatives, raw-SIR intrinsic arity/type/target/
 lifetime negatives and injected EINTR retry policy.
 
+## Entropy: getrandom
+
+`std.os` exposes one typed entropy query on Linux x86-64:
+`std.os.getrandom(out: &mut [u8], flags: GetrandomFlags) -> Result[int, int]`,
+implemented over the raw `getrandom(2)` syscall (x86-64 number 318) inside a
+closed typed surface — there is no general raw-syscall executor behind it.
+
+`GetrandomFlags { nonblock, random, insecure }` is a closed struct whose
+fields map to `GRND_NONBLOCK` (1), `GRND_RANDOM` (2) and `GRND_INSECURE` (4);
+the wrapper OR-combines them before the call. `random` together with
+`insecure` is rejected locally with `Err(-22)` and never reaches the kernel
+(verified with a `--count-only` ptrace run), as do negative flag words and
+counts above `INT_MAX` arriving through forged raw-SIR calls. The local
+check is fail-fast defense, not a replacement for kernel validation: Linux
+itself rejects unknown `GRND` bits (8, 256, ...) and the conflicting
+`RANDOM|INSECURE` combination with `EINVAL`, confirmed by a test probe of
+raw syscall 318.
+
+Field warnings: `insecure` (`GRND_INSECURE`, Linux 5.6+) may return output
+produced before the CSPRNG is initialized — such output is unfit for
+cryptographic secrets, and kernels without the flag (Linux older than
+5.6, unless backported) may fail it with `EINVAL`. `nonblock`
+(`GRND_NONBLOCK`) surfaces `-EAGAIN` when the requested source is not
+ready — the CRNG not yet initialized for the default source; on kernels
+before 5.6 an empty input entropy pool under `GRND_RANDOM` (since Linux
+5.6 `GRND_RANDOM` is ignored and the urandom source is used) — and is
+not a generic "exhausted pool" signal.
+
+The kernel writes directly into the caller's buffer. `Ok(n)` reports the
+number of bytes written: `n == len(out)` for a normal full read,
+`0 < n < len(out)` whenever the kernel stops early without an error — a
+signal interrupting a large `flags=0` request (reproduced on this kernel
+with a 16 MiB buffer: 335872–405504 bytes returned), or, on kernels
+before Linux 5.6 where `GRND_RANDOM` still selects the input pool, a
+drained `GRND_RANDOM` pool (since 5.6 the flag is ignored) — and
+`n == 0` only for the empty slice, which performs no syscall. Partial success is published as-is and never converted into an
+error; a short read is distinguished from an error only by `Ok(n)` with
+`n < len(out)`. This handling is covered by a deterministic ptrace test
+that writes a known prefix into the child's buffer and returns a reduced
+count (`--poke-bytes`/`--return-n`); that injection exercises the facade's
+publication of `Ok(n < len)`, not real kernel signal delivery, which is
+documented rather than forced.
+
+Error guarantees are split by where they are raised. Local rejections
+before the syscall — invalid flag combinations, the oversized-count guard,
+the empty request — leave the caller's buffer untouched by construction
+and are tested (`--count-only` runs assert that no syscall is issued).
+Once the buffer has been handed to the kernel, error returns assume a
+conforming kernel and memory with no trace/seccomp layer subverting the
+result: `-EINTR` (-4) surfaces without a restart
+(the kernel copies nothing before returning it, so re-entering a blocking
+entropy wait would silently extend the caller's request), `-EAGAIN` (-11)
+reports a not-ready source under `NONBLOCK`, `-ENOSYS` (-38) marks a
+kernel without getrandom, and `EFAULT` is unreachable because the slice
+always carries a valid pointer. No claim is made about buffer state under
+a subverted syscall result or a non-conforming kernel; an anomalous
+successful count above `len(out)` (possible only with a subverted result)
+is converted to `Err(-5)` and tested by injection, without asserting that
+the buffer stayed untouched in that case.
+
+Only Linux x86-64 is supported; AArch64, RISC-V64, Windows and bare-metal
+targets are rejected with E0902 at compile time. Tests:
+`tests/linux_getrandom_tests.rs` — native O0–O3 buffer contracts (prefill,
+fill, locally rejected combination, raw intrinsic path), source-level
+type/arity negatives, raw-SIR intrinsic arity/type/target/lifetime
+negatives, catalog exports, injected EINTR without restart, deterministic
+partial-result publication (`--poke-bytes`/`--return-n` prefix write with
+a reduced count), anomalous `n > len` conversion to `Err(-5)`, valid flag
+combinations 3/5 proven to reach the kernel (capability-aware outcomes,
+including the documented `EINVAL` for `GRND_INSECURE` on kernels without
+the flag), a capability-aware kernel probe pinning `EINVAL` for
+unknown/conflicting `GRND` bits without forcing blocking waits, a
+deterministic injected-`EINVAL` propagation test for kernels without
+`GRND_INSECURE`, and `--count-only` runs proving locally rejected flags
+and the empty slice issue no syscall
+(`tests/support/linux_getrandom_eintr_fault.py`, one injection per run,
+`calls`/`injected` counts asserted). The oversized-count guard above
+`INT_MAX` cannot be forced natively (zero-length arrays are E0107 and a
+larger-than-2 GiB slice is not constructible), so it is covered by the
+wrapper code and raw-SIR verification only.
+
 ## Safe wrapper roadmap
 
 Общие правила error/ownership/buffer contracts и Linux x86-64/AArch64/RISC-V64 syscall ABI зафиксированы в [Linux safe-wrapper rules](LINUX_SAFE_WRAPPER_RULES.md). Typed anonymous page-mapping API реализован на всех трёх Linux ABI: x86-64 native runtime tests, AArch64/RISC-V64 cross-target ELF tests O0–O3. Для последних native/emulated runtime execution пока не подтверждалась. `SYS_MADVISE` в каталоге — только номер UAPI; отдельный типизированный `std.mem.advise_pages` поддерживает недеструктивные hints на Linux x86-64.
@@ -233,7 +314,7 @@ Wrappers should provide typed, checked operations rather than forwarding arbitra
 5. **Processes/signals:** synchronous checked launch/exact-child wait, validated PID and packed argv helpers, closed signal-send enum and documented limits implemented on Linux x86-64.
 6. **Time/readiness:** Realtime/Monotonic/Boottime clocks, `sleep_ms`, `poll_one` and bounded (64-FD) `poll_many` implemented on Linux x86-64; native O0–O3 coverage includes scheduler interaction. The legacy scheduler is a separate interface, not an errno-preserving checked poll replacement.
 7. **Network/IPC:** bounded IPv4/IPv6 stream/datagram and AF_UNIX stream socketpair, stream send-all with progress, typed shutdown and explicit-close lifecycle are implemented and tested on Linux x86-64. DNSSEC, pathname sockets, ancillary data and linear socket ownership remain outside this bounded subset.
-8. **Synchronization/specialized interfaces:** complete for the bounded Linux x86-64 eventfd, pidfd, memfd, inotify, FD-xattr, epoll and timerfd subsets described above. Futex is explicitly deferred and not exposed; BPF, io_uring, mount/namespaces, perf, ptrace and device ioctl are outside this scope and require dedicated types, policy and kernel/configuration-specific tests.
+8. **Synchronization/specialized interfaces:** complete for the bounded Linux x86-64 eventfd, pidfd, memfd, inotify, FD-xattr, epoll, timerfd and getrandom entropy-query subsets described above. Futex is explicitly deferred and not exposed; BPF, io_uring, mount/namespaces, perf, ptrace and device ioctl are outside this scope and require dedicated types, policy and kernel/configuration-specific tests.
 9. **Thematic UAPI constants:** complete for the bounded fixed-value CAP/IN/MFD/Linux-fcntl/AT/RWH/RWF/DN/seccomp families listed above, with exhaustive name checks and compile-time value assertions on Linux x86-64, AArch64 and RISC-V64. Broader Linux UAPI macro coverage remains incomplete by design.
 10. **Completeness matrix:** pending. Each x86-64 UAPI syscall needs an explicit wrapper/higher-level/conditional/unsupported status plus evidence appropriate to the claim. AArch64 and RISC-V64 remain experimental, outside the current completion scope; cross-compilation alone is not runtime coverage.
 
