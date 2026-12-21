@@ -9,7 +9,6 @@ import mmap
 import os
 import signal
 import sys
-import time
 
 signal.signal(signal.SIGCHLD, signal.SIG_DFL)
 buffers = []
@@ -28,12 +27,16 @@ status_ptr = ctypes.addressof(status)
 slots = (ctypes.c_longlong * 1)()
 owner = new(42)
 assert owner > 0
+read_gate, write_gate = os.pipe()
 pid = fork(ctypes.addressof(slots))
 if pid == 0:
+    os.close(write_gate)
     signal.signal(signal.SIGALRM, signal.SIG_DFL)
     signal.alarm(8)
-    time.sleep(0.2)
-    os._exit(0 if load(owner) == 42 else 2)
+    permitted = os.read(read_gate, 1)
+    os.close(read_gate)
+    os._exit(0 if permitted == b'R' and load(owner) == 42 else 2)
+os.close(read_gate)
 assert pid > 0 and slots[0] == pid
 try:
     # Invalid status must neither join nor consume the word.
@@ -44,10 +47,17 @@ try:
     assert join_drop(owner, ctypes.addressof(slots), 1, status_ptr + 1, 1) == owner
     assert slots[0] == pid and status.value == 99
     assert join_drop(owner, ctypes.addressof(slots), 1, 0, 1) == owner
+    # Invalid status paths above ran while the actual child was blocked and
+    # still held its inherited mapping, not merely during an assumed delay.
+    assert os.write(write_gate, b'R') == 1
+    os.close(write_gate)
+    write_gate = -1
     result = join_drop(owner, ctypes.addressof(slots), 1, status_ptr, 1)
     assert result == 0 and status.value == 0 and slots[0] == 0
     owner = 0
 finally:
+    if write_gate >= 0:
+        os.close(write_gate)
     if slots[0] > 0:
         try:
             os.kill(slots[0], signal.SIGKILL)

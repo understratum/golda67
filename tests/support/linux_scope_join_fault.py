@@ -1,7 +1,7 @@
-"""Inject a failed exact wait4 before a real retry in join-and-drop.
+"""Inject a failed or nonterminal exact wait4 before a real join retry.
 
-The injected error is not a kernel-side failure; the worker, join retry and
-unmap are real. Private exclusive PID ownership is supplied by this fixture.
+Injected results are synthetic, not actual kernel wait events; the worker,
+retry and unmap are real. The fixture supplies exclusive PID ownership.
 """
 import ctypes
 import errno
@@ -9,7 +9,6 @@ import mmap
 import os
 import signal
 import sys
-import time
 
 signal.signal(signal.SIGCHLD, signal.SIG_DFL)
 class Registers(ctypes.Structure):
@@ -34,27 +33,39 @@ def helper(text, argc):
     return ctypes.CFUNCTYPE(ctypes.c_longlong, *([ctypes.c_longlong] * argc))(
         ctypes.addressof(ctypes.c_char.from_buffer(buf)))
 
+mode = sys.argv[1]
+assert mode in ('echild', 'zero_pid', 'wrong_pid', 'stopped', 'continued')
+expected_error = -errno.ECHILD if mode == 'echild' else -errno.EIO
 new, load, fork, join_drop = [helper(code, argc) for code, argc in
-    zip(sys.argv[1:], [1, 1, 1, 5])]
+    zip(sys.argv[2:], [1, 1, 1, 5])]
 pid = os.fork()
 if pid == 0:
     try:
         owner = new(314)
         slot = ctypes.c_longlong(0)
         status = ctypes.c_longlong(0)
+        read_gate, write_gate = os.pipe()
         worker = fork(ctypes.addressof(slot))
         if worker == 0:
+            os.close(write_gate)
             signal.signal(signal.SIGALRM, signal.SIG_DFL)
             signal.alarm(5)
-            time.sleep(0.2)
-            os._exit(0 if load(owner) == 314 else 9)
+            permitted = os.read(read_gate, 1)
+            os.close(read_gate)
+            os._exit(0 if permitted == b'R' and load(owner) == 314 else 9)
+        os.close(read_gate)
         if owner <= 0 or worker <= 0 or slot.value != worker:
             os._exit(2)
         ptrace(0, 0)
         os.kill(os.getpid(), signal.SIGSTOP)
         result = join_drop(owner, ctypes.addressof(slot), 1, ctypes.addressof(status), 1)
-        if result != owner or status.value != -errno.ECHILD or slot.value != worker or load(owner) != 314:
+        if result != owner or status.value != expected_error or slot.value != worker or load(owner) != 314:
             os._exit(3)
+        # The worker remains blocked until the failed join has preserved both
+        # PID and owner; release it only for the subsequent genuine wait.
+        if os.write(write_gate, b'R') != 1:
+            os._exit(6)
+        os.close(write_gate)
         result = join_drop(owner, ctypes.addressof(slot), 1, ctypes.addressof(status), 1)
         os._exit(0 if result == 0 and status.value == 0 and slot.value == 0 else 4)
     except BaseException:
@@ -81,10 +92,23 @@ try:
                     observed.append(regs.rdi)
                     if len(observed) == 1:
                         inject = True
+                        wait_status = regs.rsi
                         regs.orig_rax = (1 << 64) - 1
                         ptrace(13, pid, ctypes.byref(regs))
             elif inject:
-                regs.rax = (1 << 64) - errno.ECHILD
+                if mode == 'echild':
+                    regs.rax = (1 << 64) - errno.ECHILD
+                elif mode == 'zero_pid':
+                    regs.rax = 0  # impossible for a blocking exact wait
+                elif mode == 'wrong_pid':
+                    regs.rax = observed[0] + 1
+                else:
+                    # Fake a nonterminal status without consuming the real
+                    # child; the second call must still reap that same PID.
+                    synthetic_status = 0x137f if mode == 'stopped' else 0xffff
+                    if libc.ptrace(5, pid, ctypes.c_void_p(wait_status), ctypes.c_void_p(synthetic_status)) == -1:
+                        raise OSError(ctypes.get_errno(), 'PTRACE_POKEDATA')
+                    regs.rax = observed[0]
                 ptrace(13, pid, ctypes.byref(regs))
                 inject = False
             entering = not entering

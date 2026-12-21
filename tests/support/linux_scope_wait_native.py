@@ -23,13 +23,15 @@ wait_exact = ctypes.CFUNCTYPE(ctypes.c_longlong, ctypes.c_longlong)(addr)
 for invalid in (0, -1, -2, 2147483648, 4294967296, -(1 << 63)):
     assert wait_exact(invalid) == -errno.EINVAL, invalid
 
-# Reap only the requested child, even if a different child exits first.
+# Observe the unrelated child exited, but leave it waitable. The ordering is
+# deterministic: a sleep in the target would not prove which exit came first.
 unrelated = os.fork()
 if unrelated == 0:
     os._exit(4)
+observed = os.waitid(os.P_PID, unrelated, os.WEXITED | os.WNOWAIT)
+assert observed.si_pid == unrelated and observed.si_status == 4
 target = os.fork()
 if target == 0:
-    time.sleep(0.1)
     os._exit(7)
 status = wait_exact(target)
 assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 7, status

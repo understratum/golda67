@@ -57,6 +57,10 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.b(&[0x48,0x83,0xec,32,0xbf,17,0,0,0,0x31,0xf6,0x48,0x89,0xe2]);
             c.b(&[0x41,0xba,8,0,0,0,0xb8,13,0,0,0,0x0f,0x05]); // rt_sigaction(SIGCHLD,NULL,&old,8)
             c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x88],"done");
+            // rt_sigaction succeeds only with zero. Never inspect the
+            // uninitialized output area or start children on an unexpected
+            // positive return (e.g. a faulty syscall interceptor).
+            c.branch(&[0x0f,0x85],"invalid");
             c.b(&[0x48,0x83,0x3c,0x24,0]);c.branch(&[0x0f,0x85],"invalid");
             c.b(&[0xf7,0x44,0x24,8,2,0,0,0]);c.branch(&[0x0f,0x85],"invalid");
             c.b(&[0x31,0xc0]);c.branch(&[0xe9],"done");
@@ -331,13 +335,21 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.b(&[0x8b,0x14,0x24,0x89,0x10,0x48,0x8b,0x4c,0x24,8]);
             c.b(&[0x48,0xc7,0x01,0,0,0,0]);c.branch(&[0xe9],"done");
             c.label("zero_mapping");
+            // Address zero cannot be represented by the owner sentinel. If
+            // the kernel returned it, do not lose an unrepresentable live
+            // mapping: publish failure only after successful cleanup.
             c.b(&[0x31,0xff,0xbe,0,0x10,0,0,0xb8,11,0,0,0,0x0f,0x05]);
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"zero_cleanup_failed");
             c.b(&[0x48,0xc7,0xc0,0xf4,0xff,0xff,0xff]); // -ENOMEM
             c.label("map_error");
             c.b(&[0x48,0x8b,0x4c,0x24,8,0x48,0x89,0x01,0x31,0xc0]);
             c.label("done");c.b(&[0x48,0x83,0xc4,16,0xc3]);
             c.label("bad_initial");c.b(&[0x48,0xc7,0x06,0xea,0xff,0xff,0xff]);
             c.label("bad_status");c.b(&[0x31,0xc0,0xc3]);
+            // Private fail-stop, not a public API contract. A failed or
+            // unexpected munmap result leaves the zero-address ownership
+            // uncertain and cannot be returned through the owner sentinel.
+            c.label("zero_cleanup_failed");c.b(&[0xbf,104,0,0,0,0xb8,231,0,0,0,0x0f,0x05,0x0f,0x0b]);
         }
         "__rt_scope_word_drop_checked"=>{
             // rdi=exclusive owner, rsi=status pointer, rdx=status length.
@@ -376,9 +388,12 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.branch(&[0xe9],"done");
             c.label("zero_mapping"); // address zero cannot be a capability
             c.b(&[0x31,0xff,0xbe,0,0x10,0,0,0xb8,11,0,0,0,0x0f,0x05]);
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"zero_cleanup_failed");
             c.b(&[0x48,0xc7,0xc0,0xf4,0xff,0xff,0xff]); // -ENOMEM
             c.label("done");c.b(&[0x48,0x83,0xc4,8,0xc3]);
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            // A failed cleanup cannot be represented as a recoverable owner.
+            c.label("zero_cleanup_failed");c.b(&[0xbf,104,0,0,0,0xb8,231,0,0,0,0x0f,0x05,0x0f,0x0b]);
         }
         "__rt_scope_word_free"=>{
             // Internal precondition: exact live mapping, no participants.
@@ -1937,7 +1952,8 @@ mod scoped_wait_tests {
         assert!(output.status.success(),"complete scope mutex: stdout={} stderr={}",
             String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
         for (mode,index) in [("map",None),("start",Some(0)),("start",Some(1)),("start",Some(2)),
-            ("start",Some(3)),("join",None),("double",None),("unmap",None)] {
+            ("start",Some(3)),("join",None),("double",None),("unmap",None),("eintr",None),
+            ("sigpositive",None),("sigerror",None)] {
             let mut cmd=std::process::Command::new("python3");
             cmd.arg(root.join("linux_scope_execute_fault.py")).arg(&hex).arg(mode);
             if let Some(index)=index {cmd.arg(index.to_string());}
@@ -1945,6 +1961,21 @@ mod scoped_wait_tests {
             assert!(output.status.success(),"complete scope {mode} {index:?}: stdout={} stderr={}",
                 String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
         }
+    }
+    #[test]
+    fn scoped_zero_address_mapping_requires_cleanup_or_fail_stop() {
+        use std::fmt::Write;
+        let mut cmd=std::process::Command::new("python3");
+        cmd.arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/support/linux_scope_zero_map_fault.py"));
+        for name in ["__rt_scope_word_new","__rt_scope_word_create_checked","__rt_scope_execute_private"] {
+            let mut hex=String::new();
+            for byte in super::helper(name) {write!(&mut hex,"{byte:02x}").unwrap();}
+            cmd.arg(hex);
+        }
+        let output=run(cmd);
+        assert!(output.status.success(),"stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
     }
     #[test]
     fn shared_word_futex_helpers_work_across_processes() {
@@ -2056,18 +2087,20 @@ mod scoped_wait_tests {
     #[test]
     fn injected_join_failure_retains_pid_and_owner_for_retry() {
         use std::fmt::Write;
-        let mut cmd=std::process::Command::new("python3");
-        cmd.arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/support/linux_scope_join_fault.py"));
-        for name in ["__rt_scope_word_new","__rt_scope_word_load","__rt_scope_fork_registered",
-                     "__rt_scope_join_and_drop"] {
-            let mut hex=String::new();
-            for b in super::helper(name) {write!(&mut hex,"{b:02x}").unwrap();}
-            cmd.arg(hex);
+        for mode in ["echild","zero_pid","wrong_pid","stopped","continued"] {
+            let mut cmd=std::process::Command::new("python3");
+            cmd.arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/support/linux_scope_join_fault.py")).arg(mode);
+            for name in ["__rt_scope_word_new","__rt_scope_word_load","__rt_scope_fork_registered",
+                         "__rt_scope_join_and_drop"] {
+                let mut hex=String::new();
+                for b in super::helper(name) {write!(&mut hex,"{b:02x}").unwrap();}
+                cmd.arg(hex);
+            }
+            let output=run(cmd);
+            assert!(output.status.success(),"{mode}: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
         }
-        let output=run(cmd);
-        assert!(output.status.success(),"stdout={} stderr={}",
-            String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
     }
     #[test]
     fn registered_participants_share_wake_join_then_release() {
