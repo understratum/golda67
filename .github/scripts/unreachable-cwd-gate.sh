@@ -37,8 +37,12 @@ LOG="${GOLDA_GATE_LOG:-/tmp/unreachable-cwd-gate.log}"
 
 annotate_failure() {
   if [ -s "$LOG" ]; then
-    grep -E "^failures:|^ +\S+ \.\.\. FAILED|panicked at|test result:|^error" "$LOG" \
-      | head -60 | sed 's/^/::error::/' || true
+    {
+      grep -E "^failures:|^ +\S+ \.\.\. FAILED|panicked at|test result:|^error" "$LOG" || true
+      # panic message body (the line after "panicked at") carries the
+      # report text needed to diagnose environment-specific failures
+      grep -A1 "panicked at" "$LOG" || true
+    } | awk '!seen[$0]++' | head -80 | sed 's/^/::error::/'
   else
     echo "::error::gate failed before producing a log (cargo missing or crashed early); see the step output"
   fi
