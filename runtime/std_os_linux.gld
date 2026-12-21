@@ -1022,15 +1022,34 @@ fn __std_os_linkat_bytes(olddir: DirFd, oldpath: &[u8], newdir: DirFd, newpath: 
 
 // getrandom(2): bounded entropy output into a checked caller buffer. The
 // flag word is closed: GetrandomFlags maps to GRND_NONBLOCK (1),
-// GRND_RANDOM (2) and GRND_INSECURE (4); GRND_RANDOM|GRND_INSECURE is
-// rejected locally with -EINVAL exactly like the kernel, and no other bit
-// pattern is expressible from the typed struct. Ok(n) publishes
-// 0 <= n <= len(out): a short result is only possible when GRND_RANDOM
-// drains a pool smaller than the request, and on every error path the
-// caller's buffer stays untouched. EINTR surfaces without restart - a
-// blocking entropy wait is never silently re-entered - and an empty
-// request succeeds locally without entering the kernel. GRND_NONBLOCK
-// surfaces -EAGAIN instead of waiting for entropy.
+// GRND_RANDOM (2) and GRND_INSECURE (4); GRND_RANDOM|GRND_INSECURE (6/7)
+// is rejected locally with -EINVAL exactly like the kernel, and no other
+// bit pattern is expressible from the typed struct. The kernel itself
+// rejects unknown GRND bits (8, 256, ...) with EINVAL, so the local
+// closed-set check is fail-fast defense before any register state is
+// handed over, not a substitute for kernel validation.
+// Field warning - insecure: GRND_INSECURE (Linux 5.6+) may return output
+// produced before the CSPRNG is initialized; that output is unfit for
+// cryptographic secrets, and kernels older than 5.6 fail the flag with
+// EINVAL. Field warning - nonblock: GRND_NONBLOCK surfaces -EAGAIN when
+// the requested source is not ready (crng not yet initialized for the
+// default source, input entropy pool empty for GRND_RANDOM); it is not a
+// generic "exhausted pool" signal.
+// Ok(n) publishes 0 <= n <= len(out). A short result (0 < n < len) is a
+// normal outcome whenever the kernel stops early without an error: a
+// signal interrupting a large flags=0 request (reproduced on this kernel
+// with a 16 MiB buffer:335872..405504 bytes returned), or a drained
+// GRND_RANDOM pool. Partial success is published as-is and never
+// converted into an error. Error paths: local rejections raised before
+// the syscall (invalid flags, empty request, oversized count) leave the
+// caller's buffer untouched by construction; once the buffer is handed
+// to the kernel, error returns assume a conforming kernel and memory
+// with no trace/seccomp layer subverting the result - EINTR/ENOSYS/EINVAL
+// complete before any copy - while EFAULT is unreachable because the
+// slice always carries a valid pointer. EINTR
+// surfaces without restart: a blocking entropy wait is never silently
+// re-entered, and an empty request succeeds locally without entering
+// the kernel.
 struct GetrandomFlags { nonblock: bool, random: bool, insecure: bool }
 fn __std_os_getrandom_flag_bits(flags: GetrandomFlags) -> int {
     let mut bits = 0

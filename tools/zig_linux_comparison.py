@@ -59,7 +59,7 @@ LIMITS = {
 'timerfd_create':'закрытые clock Monotonic/Realtime/Boottime; только CLOEXEC (+NONBLOCK)',
 'timerfd_settime':'ns >= 0, relative/absolute, interval; без old_value, без EINTR-ретрая',
 'timerfd_gettime':'проверенный TimerValue; EOVERFLOW-гард; EINTR повторяется',
-'getrandom':'закрытый GetrandomFlags (GRND_NONBLOCK/GRND_RANDOM/GRND_INSECURE), буфер вызывающего заполняется на месте, Ok(n) контракт частичного результата, EINTR без рестарта, buffer не трогается при Err',
+'getrandom':'закрытый GetrandomFlags (GRND_NONBLOCK/GRND_RANDOM/GRND_INSECURE; INSECURE — Linux 5.6+, до инициализации CSPRNG, не для секретов), буфер вызывающего заполняется на месте, Ok(n) контракт частичного результата (в т.ч. короткие чтения), EINTR без рестарта, локальные отказы до syscall не трогают буфер',
 'fgetxattr':'только имена user.* и буферы до 65536 байт', 'fsetxattr':'только имена user.* и закрытый XattrSetMode', 'fremovexattr':'только имена user.*', 'flistxattr':'буфер до 65536 байт; возвращает видимые namespaces',
 'getsockopt':'доступен только SO_ERROR, чтение сбрасывает ошибку', 'setsockopt':'только закрытые наборы опций и таймауты',
 'poll':'не более 64 FD, закрытые типы интересов', 'ppoll':'не более 64 FD, нет sigmask; timeout в миллисекундах',

@@ -802,20 +802,26 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             // (1=GRND_NONBLOCK, 2=GRND_RANDOM, 4=GRND_INSECURE), rsi=caller
             // buffer, rdx=capacity; the kernel syscall ABI is the opposite
             // order: rdi=buf, rsi=count, rdx=flags. Shuffle first, then
-            // validate the flag word before the single raw syscall: the flag
-            // argument has no kernel-side range check of its own, and the
-            // count bound keeps the count argument inside the kernel's
-            // signed-count contract without any restart path.
+            // validate the flag word before the single raw syscall: the
+            // kernel rejects unknown GRND bits and the RANDOM|INSECURE
+            // conflict with EINVAL on its own, so this closed-set check is
+            // fail-fast defense that keeps invalid words out of the syscall
+            // entirely; the count bound keeps the count argument inside the
+            // kernel's signed-count contract without any restart path.
             c.b(&[0x48,0x89,0xd0,0x48,0x89,0xfa,0x48,0x89,0xf7,0x48,0x89,0xc6]); // rax=cap; rdx=flags; rdi=buf; rsi=cap
             c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x88],"invalid"); // test rdx,rdx; js
             c.b(&[0x48,0x81,0xfa,7,0,0,0]);c.branch(&[0x0f,0x87],"invalid"); // flags<=7
             c.b(&[0x48,0x89,0xd0,0x83,0xe0,6,0x83,0xf8,6]);c.branch(&[0x0f,0x84],"invalid"); // RANDOM|INSECURE rejected
             c.b(&[0x48,0x81,0xfe,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"invalid"); // count<=INT_MAX (unsigned)
             c.b(&[0xb8,0x3e,0x01,0,0,0x0f,0x05,0xc3]); // mov eax,318; syscall; ret
-            // The kernel copies nothing before returning an error, so the
-            // caller's buffer is untouched on every Err path; EINTR is
-            // surfaced, never restarted, rather than silently extending a
-            // blocking entropy wait.
+            // Local rejection above returns -EINVAL before the syscall, so
+            // the caller's buffer cannot have been touched. After the buffer
+            // is handed to the kernel, error returns assume a conforming
+            // kernel and memory with no trace/seccomp layer subverting the
+            // result: EINTR/ENOSYS/EINVAL complete before any copy, and
+            // EFAULT is unreachable through validated slices.
+            // EINTR is surfaced, never restarted, rather than silently
+            // extending a blocking entropy wait.
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -EINVAL
         },
         "__rt_host_eventfd_open"=>{

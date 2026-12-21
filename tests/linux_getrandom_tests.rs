@@ -288,10 +288,162 @@ fn main() -> int {
         }
     }
 
-    /// Locally rejected flags never reach the kernel: under `--count-only`
-    /// the tracer counts zero getrandom syscalls while the program still
-    /// observes the local -EINVAL, which distinguishes the wrapper's own
-    /// validation from a kernel rejection.
+    /// Compile `source`, run it under the ptrace injector with `extra`
+    /// arguments, and return the JSON report text.
+    fn run_injector(source: &str, tier: OptTier, root: &std::path::Path, extra: &[&str]) -> String {
+        let artifact = compile(source, tier, TargetOs::LinuxX86_64)
+            .unwrap_or_else(|e| panic!("{tier:?}: {e:?}"));
+        let exe = root.join(format!("exe-{tier:?}"));
+        let report = root.join(format!("report-{tier:?}.json"));
+        std::fs::write(&exe, artifact.bytes).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = Command::new("python3");
+        command
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/linux_getrandom_eintr_fault.py"));
+        for arg in extra {
+            command.arg(arg);
+        }
+        let output = command.arg(&report).arg(&exe).current_dir(root).output().unwrap();
+        assert_eq!(
+            output.status.code(), Some(0),
+            "{tier:?}: stdout={:?} stderr={}",
+            output.stdout, String::from_utf8_lossy(&output.stderr));
+        std::fs::read_to_string(&report).unwrap()
+    }
+
+    /// Deterministic partial result: the injector writes a known prefix
+    /// (b[i] = i + 1) into the child's buffer and returns n = 16 for a
+    /// 32-byte request, so `Ok(16)` must be published with the first16
+    /// bytes replaced and the tail untouched. This covers the facade's
+    /// handling of `Ok(n < len)`; it does not reproduce real kernel signal
+    /// delivery or a kernel short read, which are documented instead
+    /// (a signal during a large flags=0 request and a drained
+    /// GRND_RANDOM pool can both produce short reads).
+    #[test]
+    fn injected_partial_result_is_published_all_tiers() {
+        let source = r#"
+fn main() -> int {
+    let mut out: [u8;32] = [u8(170);32]
+    match std.os.getrandom(&mut out, new GetrandomFlags {nonblock:false, random:false, insecure:false}) {
+        Result::Err(e) => return 1000 - e,
+        Result::Ok(n) => {
+            if n != 16 { return 71; }
+            for i in 0..16 { if out[i] != u8(i + 1) { return 72; } }
+            for i in 16..32 { if out[i] != u8(170) { return 73; } }
+            return 0;
+        }
+    }
+}
+"#;
+        for tier in TIERS {
+            let root = temp_root(&format!("partial-{tier:?}"));
+            let stats = run_injector(source, tier, &root, &["--poke-bytes=16", "--return-n=16"]);
+            assert!(stats.contains("\"calls\": {\"getrandom\": 1}"), "{tier:?}: {stats}");
+            assert!(stats.contains("\"injected\": {\"getrandom\": 1}"), "{tier:?}: {stats}");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// Anomalous successful count after a write: the injector writes the
+    /// whole32-byte buffer and returns n = 64, so the facade must convert
+    /// it to Err(-5). The buffer is deliberately not asserted untouched:
+    /// this case exists only under a subverted syscall result, where the
+    /// untouched-buffer guarantee is not claimed.
+    #[test]
+    fn anomalous_success_count_is_rejected() {
+        let source = r#"
+fn main() -> int {
+    let mut out: [u8;32] = [u8(170);32]
+    match std.os.getrandom(&mut out, new GetrandomFlags {nonblock:false, random:false, insecure:false}) {
+        Result::Ok(_) => return 61,
+        Result::Err(e) => {
+            if e != -5 { return 1000 - e; }
+            return 0;
+        }
+    }
+}
+"#;
+        for tier in TIERS {
+            let root = temp_root(&format!("anomaly-{tier:?}"));
+            let stats = run_injector(source, tier, &root, &["--poke-bytes=32", "--return-n=64"]);
+            assert!(stats.contains("\"calls\": {\"getrandom\": 1}"), "{tier:?}: {stats}");
+            assert!(stats.contains("\"injected\": {\"getrandom\": 1}"), "{tier:?}: {stats}");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// The valid combinations3 (NONBLOCK|RANDOM) and 5 (NONBLOCK|INSECURE)
+    /// pass local validation and reach the kernel: under `--count-only`
+    /// both calls are counted. The programs accept Ok(n) with a sane range
+    /// or -EAGAIN, because the input entropy pool and CRNG readiness are
+    /// environment state, not part of the local-validation contract.
+    #[test]
+    fn valid_flag_combinations_reach_the_kernel() {
+        let source = r#"
+fn main() -> int {
+    let mut a: [u8;32] = [u8(170);32]
+    match std.os.getrandom(&mut a, new GetrandomFlags {nonblock:true, random:true, insecure:false}) {
+        Result::Ok(n) => { if n < 0 or n > 32 { return 81; } },
+        Result::Err(e) => { if e != -11 { return 1000 - e; } },
+    }
+    let mut b: [u8;32] = [u8(170);32]
+    match std.os.getrandom(&mut b, new GetrandomFlags {nonblock:true, random:false, insecure:true}) {
+        Result::Ok(n) => { if n < 0 or n > 32 { return 82; } },
+        Result::Err(e) => { if e != -11 { return 1000 - e; } },
+    }
+    return 0
+}
+"#;
+        let tier = OptTier::O0;
+        let root = temp_root("valid-flags");
+        let stats = run_injector(source, tier, &root, &["--count-only"]);
+        assert!(stats.contains("\"calls\": {\"getrandom\": 2}"), "{stats}");
+        assert!(stats.contains("\"injected\": {\"getrandom\": 0}"), "{stats}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Kernel-side flag validation (documented, not assumed): raw syscall
+    /// 318 with a valid16-byte buffer returns EINVAL for unknown GRND
+    /// bits (8, 256) and for the conflicting RANDOM|INSECURE pair (6, 7),
+    /// while the urandom-based members of the closed set (0, 1, 4, 5)
+    /// succeed. GRND_RANDOM members are excluded here because their
+    /// success depends on input-pool state; combinations 3 and 5 are
+    /// covered by `valid_flag_combinations_reach_the_kernel` instead.
+    #[test]
+    fn kernel_rejects_unknown_and_conflicting_grnd_bits() {
+        let probe = r#"
+import ctypes, ctypes.util, sys
+libc = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
+libc.syscall.restype = ctypes.c_long
+buf = ctypes.create_string_buffer(16)
+for flags in (8, 256, 6, 7):
+    ctypes.set_errno(0)
+    r = libc.syscall(318, buf, 16, flags)
+    if r != -1 or ctypes.get_errno() != 22:
+        sys.stderr.write('flags %d -> %s errno %s\n' % (flags, r, ctypes.get_errno()))
+        sys.exit(1)
+for flags in (0, 1, 4, 5):
+    ctypes.set_errno(0)
+    r = libc.syscall(318, buf, 16, flags)
+    if r != 16:
+        sys.stderr.write('flags %d -> %s errno %s\n' % (flags, r, ctypes.get_errno()))
+        sys.exit(2)
+sys.exit(0)
+"#;
+        let output = Command::new("python3").arg("-c").arg(probe).output().unwrap();
+        assert_eq!(
+            output.status.code(), Some(0),
+            "stdout={:?} stderr={}", output.stdout, String::from_utf8_lossy(&output.stderr));
+    }
+
+    /// Locally rejected flags never reach the kernel, and the empty slice
+    /// returns Ok(0) without a syscall: under `--count-only` the tracer
+    /// counts zero getrandom syscalls while the program still observes the
+    /// local -EINVAL for both conflicting combinations (6 and 7), which
+    /// distinguishes the wrapper's own validation from a kernel rejection.
+    /// The oversized-count guard above INT_MAX cannot be forced natively
+    /// (zero-length arrays are E0107; a >2 GiB slice is not constructible),
+    /// so it is covered by the wrapper code and raw-SIR verification only.
     #[test]
     fn locally_rejected_flags_issue_no_syscall() {
         let source = r#"
@@ -302,9 +454,24 @@ fn main() -> int {
         Result::Err(e) => {
             if e != -22 { return 1000 - e; }
             for i in 0..32 { if b[i] != u8(170) { return 62; } }
-            return 0;
         }
     }
+    let mut c: [u8;32] = [u8(170);32]
+    match std.os.getrandom(&mut c, new GetrandomFlags {nonblock:true, random:true, insecure:true}) {
+        Result::Ok(_) => return 65,
+        Result::Err(e) => {
+            if e != -22 { return 1000 - e; }
+            for i in 0..32 { if c[i] != u8(170) { return 66; } }
+        }
+    }
+    let mut z: [u8;4] = [u8(170);4]
+    let mut v: &mut [u8] = &mut z
+    let mut empty = v.slice(0,0)
+    match std.os.getrandom(&mut empty, new GetrandomFlags {nonblock:false, random:false, insecure:false}) {
+        Result::Ok(n) => { if n != 0 { return 63; } },
+        Result::Err(_) => return 64,
+    }
+    return 0
 }
 "#;
         let tier = OptTier::O0;

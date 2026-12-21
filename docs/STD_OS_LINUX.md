@@ -232,34 +232,67 @@ fields map to `GRND_NONBLOCK` (1), `GRND_RANDOM` (2) and `GRND_INSECURE` (4);
 the wrapper OR-combines them before the call. `random` together with
 `insecure` is rejected locally with `Err(-22)` and never reaches the kernel
 (verified with a `--count-only` ptrace run), as do negative flag words and
-counts above `INT_MAX` arriving through forged raw-SIR calls — the kernel
-performs no range check of its own on the flag argument.
+counts above `INT_MAX` arriving through forged raw-SIR calls. The local
+check is fail-fast defense, not a replacement for kernel validation: Linux
+itself rejects unknown `GRND` bits (8, 256, ...) and the conflicting
+`RANDOM|INSECURE` combination with `EINVAL`, confirmed by a test probe of
+raw syscall 318.
+
+Field warnings: `insecure` (`GRND_INSECURE`, Linux 5.6+) may return output
+produced before the CSPRNG is initialized — such output is unfit for
+cryptographic secrets, and kernels older than 5.6 fail the flag with
+`EINVAL`. `nonblock` (`GRND_NONBLOCK`) surfaces `-EAGAIN` when the
+requested source is not ready — the CRNG not yet initialized for the
+default source, the input entropy pool empty for `GRND_RANDOM` — and is
+not a generic "exhausted pool" signal.
 
 The kernel writes directly into the caller's buffer. `Ok(n)` reports the
-number of bytes written: `n == len(out)` for a normal request against a
-sufficient entropy pool, `0 < n < len(out)` only when the kernel reports a
-short read without an error (possible with `GRND_RANDOM` on an exhausted
-pool), and `n == 0` only for the empty slice, which performs no syscall.
-Any `Err` leaves the buffer untouched: `-EINTR` (-4) surfaces without a
-restart — re-entering a blocking entropy wait would silently extend the
-caller's request, and the kernel copies nothing before returning the error;
-`-EAGAIN` (-11) reports an exhausted pool under `NONBLOCK`; `-ENOSYS` (-38)
-marks a kernel without getrandom; `EFAULT` is unreachable because the slice
-always carries a valid pointer. A short read is therefore distinguished
-from an error only by `Ok(n)` with `n < len(out)`; the partial-result
-contract is covered by code and documentation, not by a forced-runtime
-test, because a forced short read is not reproducible on the tested
-kernels.
+number of bytes written: `n == len(out)` for a normal full read,
+`0 < n < len(out)` whenever the kernel stops early without an error — a
+signal interrupting a large `flags=0` request (reproduced on this kernel
+with a 16 MiB buffer: 335872–405504 bytes returned) or a drained
+`GRND_RANDOM` pool — and `n == 0` only for the empty slice, which performs
+no syscall. Partial success is published as-is and never converted into an
+error; a short read is distinguished from an error only by `Ok(n)` with
+`n < len(out)`. This handling is covered by a deterministic ptrace test
+that writes a known prefix into the child's buffer and returns a reduced
+count (`--poke-bytes`/`--return-n`); that injection exercises the facade's
+publication of `Ok(n < len)`, not real kernel signal delivery, which is
+documented rather than forced.
+
+Error guarantees are split by where they are raised. Local rejections
+before the syscall — invalid flag combinations, the oversized-count guard,
+the empty request — leave the caller's buffer untouched by construction
+and are tested (`--count-only` runs assert that no syscall is issued).
+Once the buffer has been handed to the kernel, error returns assume a
+conforming kernel and memory with no trace/seccomp layer subverting the
+result: `-EINTR` (-4) surfaces without a restart
+(the kernel copies nothing before returning it, so re-entering a blocking
+entropy wait would silently extend the caller's request), `-EAGAIN` (-11)
+reports a not-ready source under `NONBLOCK`, `-ENOSYS` (-38) marks a
+kernel without getrandom, and `EFAULT` is unreachable because the slice
+always carries a valid pointer. No claim is made about buffer state under
+a subverted syscall result or a non-conforming kernel; an anomalous
+successful count above `len(out)` (possible only with a subverted result)
+is converted to `Err(-5)` and tested by injection, without asserting that
+the buffer stayed untouched in that case.
 
 Only Linux x86-64 is supported; AArch64, RISC-V64, Windows and bare-metal
 targets are rejected with E0902 at compile time. Tests:
 `tests/linux_getrandom_tests.rs` — native O0–O3 buffer contracts (prefill,
 fill, locally rejected combination, raw intrinsic path), source-level
 type/arity negatives, raw-SIR intrinsic arity/type/target/lifetime
-negatives, catalog exports, and injected EINTR without restart
+negatives, catalog exports, injected EINTR without restart, deterministic
+partial-result publication (`--poke-bytes`/`--return-n` prefix write with
+a reduced count), anomalous `n > len` conversion to `Err(-5)`, valid flag
+combinations 3/5 proven to reach the kernel, a kernel probe confirming
+`EINVAL` for unknown/conflicting `GRND` bits, and `--count-only` runs
+proving locally rejected flags and the empty slice issue no syscall
 (`tests/support/linux_getrandom_eintr_fault.py`, one injection per run,
-`calls`/`injected` counts asserted), plus the `--count-only` run proving
-locally rejected flags issue no syscall.
+`calls`/`injected` counts asserted). The oversized-count guard above
+`INT_MAX` cannot be forced natively (zero-length arrays are E0107 and a
+larger-than-2 GiB slice is not constructible), so it is covered by the
+wrapper code and raw-SIR verification only.
 
 ## Safe wrapper roadmap
 
