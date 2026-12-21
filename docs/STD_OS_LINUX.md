@@ -239,15 +239,30 @@ bytes (any path plus NUL) or `-ERANGE`, at most PATH_MAX (4096) bytes or
 The publish is transactional: kernel bytes land in a private staging
 buffer and are copied into `out` only after every check passes, so `out`
 is unchanged on every `Err` — even a hypothetical kernel partial write
-toward a faulting destination never reaches the caller. Because the
-published bytes must be an absolute path, a disconnected working
-directory — the kernel's `"(unreachable)/..."` marker (`fs/d_path.c`)
-when the cwd lies outside the process root after `chroot` — is rejected
-with `-ENOENT` instead of being published, so the absolute-path
-guarantee holds unconditionally. The regression test reproduces the real
-user+mount-namespace + chroot case through a test-only harness
-(`tests/support/linux_cwd_unreachable.py`) that also records a raw
-getcwd probe proving the environment yields the marker.
+toward a faulting destination never reaches the caller. Before
+publishing, the staged result must satisfy the whole promised format:
+count in `[2, len(out)]`, the kernel's `"(unreachable)/..."` marker
+(`fs/d_path.c`, disconnected cwd after `chroot`) rejected with
+`-ENOENT`, a leading `/`, and the byte at `n - 1` equal to the NUL the
+count includes (`-EINVAL` otherwise).
+
+Trust boundary: under real Linux syscall semantics the kernel provides
+this format, and the wrapper validates it anyway, so a published path is
+absolute in both cases — but the guarantee is explicitly *not* claimed
+for results the wrapper cannot check (a substituted syscall result that
+somehow passed every validation above is published as validated). Test
+evidence keeps the same distinction: ptrace/seccomp fault injection
+proves how the wrapper behaves **given** a substituted result (staging,
+validation and untouched-buffer guarantees on error paths, at O0–O3);
+it does not prove that the kernel produces such results. Real kernel
+semantics are covered by the O0–O3 roundtrip tests and by the
+capability-gated namespace+chroot reproduction
+(`tests/support/linux_cwd_unreachable.py`), which needs user namespaces
+and therefore **skips with a loud structured report** when the policy of
+the kernel/container/seccomp forbids them — never as a failure in a
+supported environment, and never silently: setting
+`GOLDA_FORCE_UNREACHABLE_TEST` turns unavailability into a failure for
+the CI/job where this execution is mandatory.
 
 `uname_bytes(out)` publishes exactly the390-byte Linux x86-64
 `struct utsname` — six fixed65-byte NUL-terminated slots
@@ -274,15 +289,31 @@ side effects, so the host helpers retry on `-EINTR` — the same policy as
 result without executing the kernel call; a count-only run additionally
 proves that locally rejected buffers issue no syscall at all.
 
+The same injector carries the mandatory error-path regressions that need
+no special kernel policy: it writes nonzero bytes into the staging
+buffer and returns a substituted result — partial write + non-restartable
+`-EFAULT` for both queries, the `(unreachable)/` marker with a success
+count, an anomalous getcwd count above capacity, and malformed formats
+(path not starting with `/`, missing trailing NUL) — and every case must
+surface the documented `Err` with the caller buffer byte-for-byte
+untouched. Proof boundary, stated explicitly: these runs demonstrate the
+wrapper's behavior *given* a substituted syscall result; they do not
+demonstrate that Linux produces such results (that is the roundtrip and
+capability-gated chroot coverage above), and they do not depend on
+seccomp/userns policy because the syscall itself never executes.
+
 Only Linux x86-64 is supported; AArch64, RISC-V64, Windows and bare-metal
 targets are rejected with E0902 at compile time, including the pure field
 observers (the `utsname` layout is Linux-specific). Tests:
 `tests/linux_cwd_uname_tests.rs` — native O0–O3 exact-path roundtrip,
 buffer bounds with untouched sentinels, the fixed390-byte record and
 field layout, source-level type/arity negatives, raw-SIR intrinsic
-arity/type/target/lifetime negatives, injected EINTR retry policy and
-the disconnected-cwd `(unreachable)` rejection with an untouched buffer
-at O0–O3 (real namespace+chroot harness).
+arity/type/target/lifetime negatives, injected EINTR retry policy,
+mandatory ptrace-injected error paths (partial `EFAULT`, marker,
+count > capacity, malformed formats — untouched buffer each) and the
+capability-gated real namespace+chroot `(unreachable)` rejection
+(skips with a structured report where user namespaces are forbidden;
+mandatory under `GOLDA_FORCE_UNREACHABLE_TEST`).
 
 ## Safe wrapper roadmap
 

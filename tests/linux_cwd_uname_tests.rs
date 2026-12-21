@@ -9,6 +9,14 @@
 //! untouched sentinels, the fixed 390-byte utsname record and field layout,
 //! and injected EINTR policy (both queries retry) plus a ptrace count-only
 //! run proving locally rejected buffers issue no syscall at all.
+//!
+//! Two ptrace-injected error-path regressions run unconditionally (no
+//! userns needed): partial write + EFAULT, the "(unreachable)/" marker,
+//! an anomalous getcwd count > capacity and malformed path formats all
+//! surface the documented Err with the caller buffer untouched. The real
+//! namespace+chroot reproduction is capability-gated: it skips with a
+//! loud report when unshare/chroot is forbidden by policy, and is
+//! mandatory under GOLDA_FORCE_UNREACHABLE_TEST (CI job).
 
 use golda::ast::{OptTier, TargetOs};
 
@@ -502,14 +510,27 @@ fn main() -> int {
         }
     }
 
-    /// Disconnected working directory (PR #139 review): after chroot the
-    /// kernel getcwd reports the fs/d_path.c marker "(unreachable)/...",
-    /// which is not an absolute path. The wrapper keeps its absolute-path
-    /// guarantee by rejecting the marker with -ENOENT, and the caller's
-    /// buffer must stay untouched (transactional staging: kernel bytes
-    /// reach `out` only after every check passes). The harness also
-    /// records a raw getcwd probe proving this environment really
-    /// produces the marker, so a kernel change is visible in the report.
+    /// Real user+mount namespace + chroot (PR #139 review scenario):
+    /// after chroot the kernel getcwd reports the fs/d_path.c marker
+    /// "(unreachable)/...", which is not an absolute path. The wrapper
+    /// keeps its absolute-path guarantee by rejecting the marker with
+    /// -ENOENT, and the caller's buffer must stay untouched (bytes are
+    /// staged and published only after every check passes).
+    ///
+    /// Capability-dependent: the namespace+chroot dance needs kernel,
+    /// container and seccomp policy that ordinary restricted Linux
+    /// environments may forbid (the review reproduced exactly that with
+    /// a seccomp filter returning EPERM for unshare). The harness then
+    /// reports availability explicitly (exit 2 + structured reason, no
+    /// map files written for an unready child) and this test SKIPS with
+    /// a loud message instead of failing - unless
+    /// GOLDA_FORCE_UNREACHABLE_TEST is set, which is how the CI/job
+    /// where this execution is mandatory enables it. When the
+    /// environment IS capable, failures are never masked. The
+    /// deterministic marker/untouched regressions that must run in
+    /// every supported environment live in
+    /// injected_error_paths_leave_buffer_untouched_all_tiers (ptrace
+    /// substitution, no userns required).
     #[test]
     fn unreachable_cwd_rejected_with_untouched_buffer_all_tiers() {
         for tier in TIERS {
@@ -543,17 +564,150 @@ fn main() -> int {
                 .current_dir(&root)
                 .output()
                 .unwrap();
+            let code = output.status.code();
+            let text = std::fs::read_to_string(&report).unwrap_or_else(|_| {
+                format!("stdout={:?} stderr={}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr))
+            });
+            if code == Some(2) {
+                // Environment forbids unshare/chroot: structured skip.
+                if std::env::var_os("GOLDA_FORCE_UNREACHABLE_TEST").is_some() {
+                    std::fs::remove_dir_all(&root).unwrap();
+                    panic!(
+                        "unreachable-cwd execution is mandatory here but the \
+                         environment is unavailable: {text}");
+                }
+                println!("SKIPPED {tier:?} (capability-dependent userns/chroot): {text}");
+                std::fs::remove_dir_all(&root).unwrap();
+                return;
+            }
             assert_eq!(
-                output.status.code(), Some(0),
-                "{tier:?}: harness stdout={:?} stderr={}",
+                code, Some(0),
+                "{tier:?}: harness internal error stdout={:?} stderr={} report={text}",
                 output.stdout, String::from_utf8_lossy(&output.stderr));
-            let text = std::fs::read_to_string(&report).unwrap();
             assert!(
                 text.contains("\"marker_ok\": true"),
                 "{tier:?}: environment must yield the disconnected marker: {text}");
             assert!(
                 text.contains("\"exit\": 0"),
                 "{tier:?}: wrapper must reject with -ENOENT and an untouched buffer: {text}");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// Substituted syscall results (ptrace; mandatory, no userns): the
+    /// injector writes bytes into the wrapper's private staging buffer
+    /// and returns a chosen count/errno without executing the kernel
+    /// call. Scenarios at O0-O3: partial write + non-restartable EFAULT
+    /// for both queries, the "(unreachable)/" marker with a success
+    /// count, an anomalous getcwd count > capacity, and malformed
+    /// formats (path not starting with '/', missing trailing NUL). Every
+    /// case must surface the documented Err and leave the caller buffer
+    /// byte-for-byte untouched (a touched buffer exits 60).
+    ///
+    /// Proof boundary: ptrace proves how the wrapper behaves GIVEN a
+    /// substituted result - staging, validation and untouched-buffer
+    /// guarantees on error paths, including under optimization. It does
+    /// NOT prove that the Linux kernel ever produces such results; real
+    /// kernel semantics are covered by the roundtrip tests and by the
+    /// capability-gated namespace/chroot test above.
+    #[test]
+    fn injected_error_paths_leave_buffer_untouched_all_tiers() {
+        // Program exit = -Err errno (14/2/34/22);40 = unexpected Ok;
+        // 60 = caller buffer was modified;61/62 = fixture defects.
+        let getcwd_source = r#"
+fn main() -> int {
+    let mut gbuf: [u8;4096] = [u8(170);4096]
+    match std.os.getcwd_bytes(&mut gbuf) {
+        Ok(_) => return 40,
+        Err(e) => {
+            let mut i = 0
+            while i < 4096 {
+                if i < 0 { return 61 }
+                if gbuf[i] != u8(170) { return 60 }
+                i = i + 1
+            }
+            if e > 0 { return 62 }
+            return 0 - e
+        }
+    }
+}
+"#;
+        let uname_source = r#"
+fn main() -> int {
+    let mut ubuf: [u8;390] = [u8(170);390]
+    match std.os.uname_bytes(&mut ubuf) {
+        Ok(_) => return 40,
+        Err(e) => {
+            let mut i = 0
+            while i < 390 {
+                if i < 0 { return 61 }
+                if ubuf[i] != u8(170) { return 60 }
+                i = i + 1
+            }
+            if e > 0 { return 62 }
+            return 0 - e
+        }
+    }
+}
+"#;
+        // (case name, --inject poke:<hex>:<rax>, expected exit = -errno).
+        // The hex bytes are written at rdi (the staging buffer the host
+        // helper passes to the syscall) and rax becomes the result.
+        let getcwd_cases: [(&str, &str, i32); 5] = [
+            // partial write + non-restartable EFAULT (-14)
+            ("partial-e fault", "poke:7061727469616c:-14", 14),
+            // marker + success count 15 -> -ENOENT (-2)
+            ("marker-unreachable", "poke:28756e726561636861626c65292f00:15", 2),
+            // anomalous count 4097 > capacity 4096 -> -ERANGE (-34)
+            ("count-over-cap", "poke:5a5a5a5a5a5a5a5a:4097", 34),
+            // "relative/x\0" does not start with '/' -> -EINVAL (-22)
+            ("not-absolute", "poke:72656c61746976652f7800:11", 22),
+            // "/no-nul-here" without trailing NUL -> -EINVAL (-22)
+            ("missing-nul", "poke:2f6e6f2d6e756c2d68657265:12", 22),
+        ];
+        let uname_cases: [(&str, &str, i32); 1] = [
+            // partial write + non-restartable EFAULT (-14)
+            ("partial-e fault", "poke:55555555555555555555555555555555:-14", 14),
+        ];
+        for tier in TIERS {
+            let root = temp_root(&format!("inj-{tier:?}"));
+            for (label, source, cases) in [
+                ("getcwd", getcwd_source, &getcwd_cases[..]),
+                ("uname", uname_source, &uname_cases[..]),
+            ] {
+                let artifact = compile(source, tier, TargetOs::LinuxX86_64)
+                    .unwrap_or_else(|e| panic!("{tier:?} {label}: {e:?}"));
+                let exe = root.join(format!("exe-{tier:?}-{label}"));
+                std::fs::write(&exe, artifact.bytes).unwrap();
+                std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+                for (name, spec, want) in cases {
+                    let report =
+                        root.join(format!("report-{tier:?}-{label}-{name}.json"));
+                    let output = Command::new("python3")
+                        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/linux_cwd_uname_fault.py"))
+                        .arg("--inject").arg(spec)
+                        .arg(&report).arg(&exe)
+                        .current_dir(&root)
+                        .output()
+                        .unwrap();
+                    let text = std::fs::read_to_string(&report).unwrap_or_default();
+                    assert_eq!(
+                        output.status.code(), Some(*want),
+                        "{tier:?} {label}/{name}: stdout={:?} stderr={} report={text}",
+                        output.stdout, String::from_utf8_lossy(&output.stderr));
+                    assert!(
+                        text.contains(&format!("\"exit\": {want}")),
+                        "{tier:?} {label}/{name}: report={text}");
+                    assert!(
+                        text.contains("\"mode\": \"poke\""),
+                        "{tier:?} {label}/{name}: injection must be recorded: {text}");
+                    assert!(
+                        text.contains(&format!("\"{label}\": 1")),
+                        "{tier:?} {label}/{name}: exactly one call must be substituted: {text}");
+                }
+            }
             std::fs::remove_dir_all(&root).unwrap();
         }
     }

@@ -1044,10 +1044,14 @@ fn __std_os_path_is_unreachable(buf: &[u8], n: int) -> int {
 // Transactional publish: kernel bytes land in a private staging buffer and
 // reach `out` only after every check passes, so `out` is unchanged on every
 // Err - even a hypothetical kernel partial write on a faulting destination
-// never reaches the caller. The absolute-path guarantee holds
-// unconditionally: a disconnected working directory (kernel marker
-// "(unreachable)/..." after chroot) is rejected with -ENOENT instead of
-// being published.
+// never reaches the caller. Before publishing, the staged result is
+// validated as the promised format: count in range, disconnected marker
+// "(unreachable)/..." rejected with -ENOENT, leading '/' present, and the
+// byte at n-1 is the NUL counted by n (otherwise -EINVAL). Trust
+// boundary: real Linux syscall semantics provide this format, and the
+// validation also covers substituted results (ptrace/seccomp fault
+// injection in tests), so a published path is absolute in both cases -
+// the guarantee is not claimed for results the wrapper cannot check.
 fn __std_os_getcwd_bytes(out: &mut [u8]) -> Result[int, int] {
     __std_os_linux_file_guard()
     let cap = len(out)
@@ -1059,6 +1063,9 @@ fn __std_os_getcwd_bytes(out: &mut [u8]) -> Result[int, int] {
     if n < 2 { return Err(-22) }
     if n > cap { return Err(-34) }
     if __std_os_path_is_unreachable(&stage, n) != 0 { return Err(-2) }
+    if stage[0] != u8(47) { return Err(-22) }
+    if n > 4096 { return Err(-22) }
+    if stage[n - 1] != u8(0) { return Err(-22) }
     let mut i = 0
     while i < n {
         if i < 0 { return Err(-22) }
