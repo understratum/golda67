@@ -518,6 +518,23 @@ impl CodegenX86_64 {
         });
     }
 
+    /// Address a compiler-selected function via RIP-relative relocation; this
+    /// is internal metadata, never a source-level integer function pointer.
+    fn emit_lea_rdx_func(&mut self, idx: usize) {
+        self.emit(&[0x48,0x8d,0x15]);
+        let p=self.code.len();self.emit(&[0,0,0,0]);
+        self.relocs.push(Reloc {patch_pos:p,next_rip:self.code.len(),kind:RelocKind::CallFunc(idx)});
+    }
+
+    /// Resolve an internal worker symbol against this exact emitted function
+    /// vector. The mandatory verifier still rejects all scoped operations;
+    /// this private lowering is not a validation of symbol uniqueness.
+    fn scoped_worker_target(&self, symbol:usize, names:&HashMap<&str,usize>)->usize {
+        let &(off,len)=self.str_offsets.get(symbol).expect("invalid private scoped worker symbol");
+        let name=std::str::from_utf8(&self.rodata[off..off+len]).expect("invalid worker symbol encoding");
+        *names.get(name).expect("missing private scoped worker")
+    }
+
     fn emit_call_win_iat(&mut self, imp: WinImport) {
         // `call qword ptr [rip + disp32]` -> FF 15 <disp32>
         self.emit(&[0xFF, 0x15]);
@@ -8135,13 +8152,66 @@ impl CodegenX86_64 {
                 let p_done = self.code.len();
                 self.code[p_head + 4] = (p_done - (p_head + 5)) as u8;
             }
-            StdFn::LinuxOsFileGuard|StdFn::HostSignal|StdFn::HostPollOne|StdFn::HostPollMany|StdFn::HostSocketOpen|StdFn::HostSocketOpen6|StdFn::HostSocketError|StdFn::HostSocketDisconnect|StdFn::HostSocketConnect|StdFn::HostSocketBind|StdFn::HostSocketConnect6|StdFn::HostSocketMulticast|StdFn::HostSocketBind6|StdFn::HostSocketListen|StdFn::HostSocketShutdown|StdFn::HostSocketNonblocking|StdFn::HostSocketAccept|StdFn::HostSocketPair|StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrList|StdFn::HostXattrRemove|StdFn::HostInotifyOpen|StdFn::HostInotifyAdd|StdFn::HostInotifyRemove|StdFn::HostMemfdCreate|StdFn::HostMemfdGetSeals|StdFn::HostMemfdAddSeal|StdFn::HostEventfdOpen|StdFn::HostPidfdOpen|StdFn::HostPidfdSendSignal|StdFn::HostSocketOption|StdFn::HostSocketTimeout|StdFn::HostSocketMulticastInterface|StdFn::HostSocketIpOption|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostCreateNew|StdFn::HostRenameNew|StdFn::HostClockRead|StdFn::HostEnvCount|StdFn::HostEnvAt|StdFn::HostArgCount|StdFn::HostArgAt|StdFn::HostOpen|StdFn::HostReadByte|StdFn::HostWriteByte|StdFn::HostClose|StdFn::HostRead|StdFn::HostWrite|StdFn::HostRun|StdFn::HostChmod|StdFn::HostMkdir|StdFn::HostRemove|StdFn::HostRename|StdFn::HostOpenDir|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSeek|StdFn::HostTruncate|StdFn::MapPages|StdFn::ProtectPages|StdFn::UnmapPages|StdFn::MappedLen|StdFn::MappedRead|StdFn::MappedWrite|StdFn::AdvisePages=>{
+            StdFn::ScopedExecute {worker}=>{
+                // Private complete-scope form. There is no source-resolvable
+                // function pointer or output pointer: the latter is a qword
+                // in this frame, and the return is u32 on success or -errno.
+                // Mandatory SIR preflight still rejects this operation.
+                self.emit(&[0x57,0x56,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53]);
+                for arg in args {self.emit_expr(arg,func,name_to_idx);self.emit(&[0x50]);}
+                self.emit(&[0x49,0x89,0xe3,0x48,0x83,0xe4,0xf0,0x48,0x83,0xec,16]);
+                self.emit(&[0x4c,0x89,0x5c,0x24,8]); // [rsp+8] = old operand stack
+                self.emit(&[0x49,0x8b,0x73,0,0x49,0x8b,0x7b,8]); // count, initial
+                let target=self.scoped_worker_target(worker,name_to_idx);
+                self.emit_lea_rdx_func(target);self.emit(&[0x48,0x89,0xe1]); // rcx=&output
+                self.emit_call_rt("__rt_scope_execute_private");
+                self.emit(&[0x48,0x85,0xc0,0x0f,0x85]);
+                let error=self.code.len();self.emit(&[0,0,0,0]);
+                self.emit(&[0x48,0x8b,0x04,0x24]); // successful zero-extended result
+                let restore=self.code.len();self.patch_rel32(error,restore);
+                self.emit(&[0x48,0x8b,0x64,0x24,8,0x48,0x83,0xc4,16]);
+                self.emit(&[0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,0x5e,0x5f]);
+            }
+            StdFn::ScopedRun {worker}=>{
+                // Still unreachable through verified SIR. A future verifier
+                // must bind the string-table worker symbol to a confined
+                // participant signature and prove owner provenance and
+                // whole-program process confinement.
+                // Evaluate operands first, then keep a private 64-PID table on
+                // an explicitly aligned stack even in nested expressions.
+                self.emit(&[0x57,0x56,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53]);
+                for arg in args {self.emit_expr(arg,func,name_to_idx);self.emit(&[0x50]);}
+                self.emit(&[0x49,0x89,0xe3,0x48,0x83,0xe4,0xf0,0x48,0x81,0xec,0x10,0x02,0,0]);
+                self.emit(&[0x4c,0x89,0x9c,0x24,0,2,0,0]); // saved operand stack at [rsp+512]
+                self.emit(&[0x48,0x89,0xe7,0x31,0xc0,0xb9,64,0,0,0,0xfc,0xf3,0x48,0xab]);
+                self.emit(&[0x4c,0x8b,0x94,0x24,0,2,0,0,0x49,0x8b,0x32,0x49,0x8b,0x4a,8]);
+                // Resolve against the final function vector, not the vector
+                // order at the time the symbolic call was constructed. This
+                // is private code: the gate still rejects all such calls.
+                let target=self.scoped_worker_target(worker,name_to_idx);
+                self.emit_lea_rdx_func(target);self.emit(&[0x48,0x89,0xe7]);
+                self.emit_call_rt("__rt_scope_run_joined");
+                self.emit(&[0x48,0x89,0xc2,0x31,0xc9]); // save status, scan every PID
+                let scan=self.code.len();self.emit(&[0x48,0x83,0x3c,0xcc,0,0x0f,0x85]);
+                let unresolved=self.code.len();self.emit(&[0,0,0,0]);
+                self.emit(&[0x48,0xff,0xc1,0x48,0x83,0xf9,64,0x0f,0x82]);
+                let again=self.code.len();self.emit(&[0,0,0,0]);self.patch_rel32(again,scan);
+                self.emit(&[0x48,0x89,0xd0,0x48,0x8b,0xa4,0x24,0,2,0,0,0x48,0x83,0xc4,16]);
+                self.emit(&[0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,0x5e,0x5f]);
+                let normal=self.emit_jmp_placeholder();let fail=self.code.len();self.patch_rel32(unresolved,fail);
+                // A failed exact join leaves a possibly live participant. Do
+                // not return to code that could destroy or reuse its owner.
+                // Terminate this process without unmapping the child mappings.
+                self.emit(&[0xbf,103,0,0,0,0xb8,231,0,0,0,0x0f,0x05,0x0f,0x0b]);
+                let done=self.code.len();self.patch_rel32(normal,done);
+            }
+            StdFn::ScopedWordCreate|StdFn::ScopedWordDrop|StdFn::ScopedWordLoad|StdFn::ScopedWordStore|StdFn::ScopedWordCas|StdFn::ScopedWordWait|StdFn::ScopedWordWake|StdFn::LinuxOsFileGuard|StdFn::HostSignal|StdFn::HostPollOne|StdFn::HostPollMany|StdFn::HostSocketOpen|StdFn::HostSocketOpen6|StdFn::HostSocketError|StdFn::HostSocketDisconnect|StdFn::HostSocketConnect|StdFn::HostSocketBind|StdFn::HostSocketConnect6|StdFn::HostSocketMulticast|StdFn::HostSocketBind6|StdFn::HostSocketListen|StdFn::HostSocketShutdown|StdFn::HostSocketNonblocking|StdFn::HostSocketAccept|StdFn::HostSocketPair|StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrList|StdFn::HostXattrRemove|StdFn::HostInotifyOpen|StdFn::HostInotifyAdd|StdFn::HostInotifyRemove|StdFn::HostTimerfdCreate|StdFn::HostTimerfdSettime|StdFn::HostTimerfdGettime|StdFn::HostEpollOpen|StdFn::HostEpollCtl|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostMemfdCreate|StdFn::HostReadv2|StdFn::HostWritev2|StdFn::HostPread|StdFn::HostPwrite|StdFn::HostFdDup3|StdFn::HostFdPipe|StdFn::HostFdDup|StdFn::HostFdSync|StdFn::HostFdDataSync|StdFn::HostMemfdGetSeals|StdFn::HostMemfdAddSeal|StdFn::HostEventfdOpen|StdFn::HostPidfdOpen|StdFn::HostPidfdSendSignal|StdFn::HostSocketOption|StdFn::HostSocketTimeout|StdFn::HostSocketMulticastInterface|StdFn::HostSocketIpOption|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostCreateNew|StdFn::HostRenameNew|StdFn::HostClockRead|StdFn::HostEnvCount|StdFn::HostEnvAt|StdFn::HostArgCount|StdFn::HostArgAt|StdFn::HostOpen|StdFn::HostReadByte|StdFn::HostWriteByte|StdFn::HostClose|StdFn::HostRead|StdFn::HostWrite|StdFn::HostRun|StdFn::HostChmod|StdFn::HostMkdir|StdFn::HostRemove|StdFn::HostRename|StdFn::HostOpenDir|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSeek|StdFn::HostTruncate|StdFn::MapPages|StdFn::ProtectPages|StdFn::UnmapPages|StdFn::MappedLen|StdFn::MappedRead|StdFn::MappedWrite|StdFn::AdvisePages=>{
                 // Preserve Golda callee-live and expression scratch registers.
                 // Evaluate operands left-to-right before populating syscall ABI.
                 self.emit(&[0x57,0x56,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53]);
                 for (index,arg) in args.iter().enumerate() {
                     self.emit_expr(arg,func,name_to_idx);self.code.push(0x50);
-                    if (matches!(sfn,StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrRemove|StdFn::HostInotifyAdd|StdFn::HostMemfdCreate|StdFn::HostCreateNew|StdFn::HostRenameNew|StdFn::HostLstat|StdFn::HostOpen|StdFn::HostChmod|StdFn::HostMkdir|StdFn::HostRemove|StdFn::HostOpenDir|StdFn::HostRename|StdFn::HostRun) && index==0)||(matches!(sfn,StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostRenameNew|StdFn::HostRename|StdFn::HostRun)&&index==1)||(matches!(sfn,StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom) && index==4)||(sfn==StdFn::MapPages && index==1)||(sfn==StdFn::HostPollMany && index==0)||(sfn==StdFn::ProtectPages && index==2)||(sfn==StdFn::UnmapPages && index==1) {self.code.push(0x52);}
+                    if (matches!(sfn,StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrRemove|StdFn::HostInotifyAdd|StdFn::HostMemfdCreate|StdFn::HostCreateNew|StdFn::HostRenameNew|StdFn::HostLstat|StdFn::HostOpen|StdFn::HostChmod|StdFn::HostMkdir|StdFn::HostRemove|StdFn::HostOpenDir|StdFn::HostRename|StdFn::HostRun) && index==0)||(matches!(sfn,StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostPread|StdFn::HostPwrite|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostRenameNew|StdFn::HostRename|StdFn::HostRun|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostTimerfdGettime)&&index==1)||(matches!(sfn,StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom) && index==4)||(matches!(sfn,StdFn::HostReadv2|StdFn::HostWritev2) && (index==1 || index==2))||(matches!(sfn,StdFn::ScopedWordCreate|StdFn::ScopedWordDrop) && index==1)||(matches!(sfn,StdFn::HostEpollPwait) && index==3)||(sfn==StdFn::MapPages && index==1)||(sfn==StdFn::HostPollMany && index==0)||(sfn==StdFn::ProtectPages && index==2)||(sfn==StdFn::UnmapPages && index==1) {self.code.push(0x52);}
                 }
                 // The Linux and Win64 host helpers share the same argument ABI
                 // (rdi/rsi = first pair, rdx/rcx = second pair, r8 = count), so
@@ -8149,6 +8219,8 @@ impl CodegenX86_64 {
                 match sfn {
                     StdFn::HostEnvCount|StdFn::HostArgCount=>{if self.target==TargetOs::LinuxX86_64 {self.emit_lea_r10_bss(0x120);self.emit(&[0x49,0x8b,0x3a]);}},
                     StdFn::HostEnvAt|StdFn::HostArgAt=>{self.code.push(0x5f);if self.target==TargetOs::LinuxX86_64 {self.emit_lea_r10_bss(0x120);self.emit(&[0x49,0x8b,0x32]);}},
+                    StdFn::HostReadv2|StdFn::HostWritev2=>self.emit(&[0x41,0x58,0x59,0x5a,0x5e,0x5f]),
+                    StdFn::HostPread|StdFn::HostPwrite=>self.emit(&[0x41,0x59,0x41,0x58,0x59,0x5a,0x5e,0x5f]),
                     StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketRecv=>self.emit(&[0x41,0x58,0x59,0x5a,0x5e,0x5f]),
                     StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom=>self.emit(&[0x41,0x5a,0x41,0x59,0x41,0x58,0x59,0x5a,0x5e,0x5f]),
                     StdFn::HostRun=>self.emit(&[0x41,0x5a,0x41,0x59,0x41,0x58,0x59,0x5a,0x5e,0x5f]),
@@ -8158,19 +8230,22 @@ impl CodegenX86_64 {
                         if self.target != TargetOs::WindowsX86_64 { self.emit(&[0x5a,0x5e,0x5f]); }
                         // Windows: no __rt_host_clock_read helper; no-op below.
                     },
-                    StdFn::HostSeek|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostReadDir|StdFn::HostPollOne|StdFn::HostSocketConnect|StdFn::HostSocketBind|StdFn::HostSocketOption|StdFn::HostSocketTimeout|StdFn::HostSocketMulticastInterface=>self.emit(&[0x5a,0x5e,0x5f]),
+                    StdFn::HostSeek|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostReadDir|StdFn::HostPollOne|StdFn::HostSocketConnect|StdFn::HostSocketBind|StdFn::HostSocketOption|StdFn::HostSocketTimeout|StdFn::HostSocketMulticastInterface|StdFn::HostTimerfdGettime=>self.emit(&[0x5a,0x5e,0x5f]),
                     StdFn::HostSocketConnect6|StdFn::HostSocketMulticast|StdFn::HostSocketBind6=>self.emit(&[0x41,0x58,0x59,0x5a,0x5e,0x5f]),
                     StdFn::HostSocketIpOption=>self.emit(&[0x59,0x5a,0x5e,0x5f]),
-                    StdFn::HostPollMany=>self.emit(&[0x59,0x5a,0x5e,0x5f]),
+                    StdFn::HostPollMany|StdFn::HostEpollWait|StdFn::HostEpollCtl|StdFn::HostTimerfdSettime=>self.emit(&[0x59,0x5a,0x5e,0x5f]),
+                    StdFn::HostEpollPwait=>self.emit(&[0x41,0x59,0x41,0x58,0x59,0x5a,0x5e,0x5f]),
                     StdFn::HostXattrGet=>self.emit(&[0x41,0x58,0x59,0x5a,0x5e,0x5f]),
                     StdFn::HostXattrSet=>self.emit(&[0x41,0x59,0x41,0x58,0x59,0x5a,0x5e,0x5f]),
                     StdFn::HostXattrList|StdFn::HostXattrRemove=>self.emit(&[0x5a,0x5e,0x5f]),
                     StdFn::HostInotifyAdd=>self.emit(&[0x59,0x5a,0x5e,0x5f]),
-                    StdFn::HostInotifyRemove|StdFn::HostMemfdAddSeal|StdFn::HostSocketListen|StdFn::HostSocketShutdown|StdFn::HostSocketNonblocking|StdFn::HostEventfdOpen|StdFn::HostPidfdSendSignal=>self.emit(&[0x5e,0x5f]),
+                    StdFn::ScopedWordStore|StdFn::ScopedWordWait|StdFn::ScopedWordWake=>self.emit(&[0x5e,0x5f]),
+                    StdFn::ScopedWordCas=>self.emit(&[0x5a,0x5e,0x5f]),
+                    StdFn::HostFdDup3|StdFn::HostInotifyRemove|StdFn::HostMemfdAddSeal|StdFn::HostSocketListen|StdFn::HostSocketShutdown|StdFn::HostSocketNonblocking|StdFn::HostEventfdOpen|StdFn::HostPidfdSendSignal|StdFn::HostTimerfdCreate=>self.emit(&[0x5e,0x5f]),
                     StdFn::HostRenameNew|StdFn::HostRename=>self.emit(&[0x59,0x5a,0x5e,0x5f]),
                     StdFn::HostOpen|StdFn::HostChmod|StdFn::HostMkdir|StdFn::HostRemove=>self.emit(&[0x5a,0x5e,0x5f]),
                     StdFn::HostTruncate|StdFn::HostWriteByte|StdFn::HostSignal=>self.emit(&[0x5e,0x5f]),
-                    StdFn::MapPages|StdFn::UnmapPages=>self.emit(&[0x5a,0x5e,0x5f]),
+                    StdFn::ScopedWordCreate|StdFn::ScopedWordDrop|StdFn::MapPages|StdFn::UnmapPages=>self.emit(&[0x5a,0x5e,0x5f]),
                     StdFn::ProtectPages=>self.emit(&[0x59,0x5a,0x5e,0x5f]),
                     StdFn::MappedRead|StdFn::AdvisePages=>self.emit(&[0x5e,0x5f]),
                     StdFn::MappedWrite=>self.emit(&[0x5a,0x5e,0x5f]),
@@ -9096,6 +9171,244 @@ mod function_size_tests {
                 Some(full_size),
                 "frontend measurement differs for {name}"
             );
+        }
+    }
+}
+
+// Isolated backend ABI test only. Production compilation still requires the
+// mandatory fail-closed SIR receipt; this test deliberately calls the private
+// emitter on a synthetic program with an integer mapping address so it can
+// exercise register marshalling before scoped provenance exists.
+#[cfg(all(test,target_os="linux",target_arch="x86_64"))]
+mod scoped_word_lowering_tests {
+    use super::*;
+    use crate::ast::{Interval,LocalSlot,OptTier};
+    use std::{os::unix::fs::PermissionsExt,process::Command,sync::atomic::{AtomicU64,Ordering},time::{Duration,Instant}};
+    static NEXT:AtomicU64=AtomicU64::new(0);
+    fn replace_executable(path:&std::path::Path,bytes:&[u8]) {
+        // Fault-injection tests deliberately let unresolved forked children
+        // outlive their parent. Unlink the old image before writing a new
+        // inode, rather than truncating an executable they may still map.
+        if let Err(e)=std::fs::remove_file(path) {
+            assert_eq!(e.kind(),std::io::ErrorKind::NotFound,"remove fixture: {e}");
+        }
+        std::fs::write(path,bytes).unwrap();
+        std::fs::set_permissions(path,std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fn spawn_fixture(path:&std::path::Path)->std::process::Child {
+        // A concurrent test's fork can briefly inherit a writable descriptor
+        // before CLOEXEC closes it. Retry only Linux ETXTBSY, with a bound.
+        let start=Instant::now();
+        loop {match Command::new(path).spawn() {
+            Ok(child)=>return child,
+            Err(e) if e.raw_os_error()==Some(26) && start.elapsed()<Duration::from_secs(3)=>
+                std::thread::sleep(Duration::from_millis(5)),
+            Err(e)=>panic!("cannot spawn scoped fixture: {e}"),
+        }}
+    }
+    fn call(func:StdFn,args:Vec<SirExpr>)->SirExpr{SirExpr::StdCall {func,args}}
+    fn check(lhs:SirExpr,rhs:i64)->SirStmt {
+        let cond=SirExpr::Binary {op:BinOp::Eq,lhs:Box::new(lhs),rhs:Box::new(SirExpr::Int(rhs)),lhs_iv:Interval::full_i64(),rhs_iv:Interval::full_i64()};
+        SirStmt::Expr(call(StdFn::Assert,vec![cond]))
+    }
+    #[test]
+    fn scoped_fixture_retries_transient_text_busy_and_replaces_live_image() {
+        let program=crate::compile_to_sir_with_tier("fn main()->int{return 0}",OptTier::O0).unwrap();
+        let binary=CodegenX86_64::emit_binary(&program,TargetOs::LinuxX86_64).unwrap();
+        let path=std::env::temp_dir().join(format!("golda-scope-busy-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
+        replace_executable(&path,&binary);
+        let writer=std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let releaser=std::thread::spawn(move||{std::thread::sleep(Duration::from_millis(50));drop(writer);});
+        let mut child=spawn_fixture(&path);releaser.join().unwrap();
+        assert!(child.wait().unwrap().success());
+        // A second executable can be published at the same pathname while an
+        // existing process still has the first inode open for writing.
+        let writer=std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        replace_executable(&path,&binary);
+        let mut child=spawn_fixture(&path);assert!(child.wait().unwrap().success());drop(writer);
+        let _=std::fs::remove_file(path);
+    }
+    #[test]
+    fn private_structured_run_relocates_worker_and_joins_before_return() {
+        let src="fn worker(p:int, i:int)->int { return p + i } fn main()->int { let base=std.sched.mmap(4096); let status=std.sched.mmap(4096); return worker(std.sched.load(base), std.sched.load(status)) }";
+        let mut program=crate::compile_to_sir_with_tier(src,OptTier::O0).unwrap();
+        let worker=program.funcs.iter().position(|f|f.name=="worker").unwrap();
+        let participant=program.funcs[worker].params[0].2;
+        let index=program.funcs[worker].params[1].2;
+        let old=program.funcs[worker].locals.len();
+        program.funcs[worker].locals.push(LocalSlot {name:"old".into(),ty:Type::int(),qword_count:1});
+        let bin=|op,lhs,rhs|SirExpr::Binary {op,lhs:Box::new(lhs),rhs:Box::new(rhs),
+            lhs_iv:Interval::full_i64(),rhs_iv:Interval::full_i64()};
+        let bounds=|op,n|SirStmt::If {cond:bin(op,SirExpr::Var(index),SirExpr::Int(n)),
+            then_body:vec![SirStmt::Return(Some(SirExpr::Int(1)))],else_body:vec![]};
+        // Concurrent CAS loop sets exactly one bit for each callback index.
+        // The final mask validates both the worker's SysV index argument and
+        // atomic participation, not merely that at least one callback ran.
+        let mask=bin(BinOp::Shl,SirExpr::Int(1),SirExpr::Var(index));
+        let updated=bin(BinOp::BitOr,SirExpr::Var(old),mask);
+        let cas=call(StdFn::ScopedWordCas,vec![SirExpr::Var(participant),SirExpr::Var(old),updated]);
+        program.funcs[worker].body=vec![bounds(BinOp::Lt,0),bounds(BinOp::Ge,4),
+            SirStmt::Let {slot:old,init:SirExpr::Int(0)},
+            SirStmt::While {cond:SirExpr::Bool(true),body:vec![
+                SirStmt::Assign {slot:old,val:call(StdFn::ScopedWordLoad,vec![SirExpr::Var(participant)])},
+                SirStmt::If {cond:bin(BinOp::Eq,cas,SirExpr::Var(old)),then_body:vec![SirStmt::Break],else_body:vec![]},
+            ]},SirStmt::Return(Some(SirExpr::Int(0))),
+        ];
+        let symbol=program.strings.len();program.strings.push("worker".into());
+        // Place an invalid decoy at the old worker index. The symbolic
+        // reference must still bind to worker after the vector is reordered.
+        let mut decoy=program.funcs[worker].clone();decoy.name="decoy".into();
+        decoy.body=vec![SirStmt::Return(Some(SirExpr::Int(1)))];
+        let last=program.funcs.len();program.funcs.push(decoy);program.funcs.swap(worker,last);
+        let main=program.funcs.iter_mut().find(|f|f.name=="main").unwrap();
+        let slot=main.locals.iter().position(|l|l.name=="base").unwrap();
+        let status_slot=main.locals.iter().position(|l|l.name=="status").unwrap();
+        main.body.pop();
+        let ptr=||SirExpr::Var(slot);
+        let status=||SirExpr::Var(status_slot);
+        let status_slice=||call(StdFn::FatPtrMake,vec![status(),SirExpr::Int(1)]);
+        let run=|n|call(StdFn::ScopedRun {worker:symbol},vec![ptr(),SirExpr::Int(n)]);
+        let checks_offset=main.body.len();
+        main.body.extend([
+            SirStmt::Assign {slot,val:call(StdFn::ScopedWordCreate,vec![SirExpr::Int(0),status_slice()])},
+            check(call(StdFn::SchedLoad,vec![status()]),0),
+            // Evaluate a structured call under an already-pushed expression
+            // operand, exercising the dynamic stack alignment and restore.
+            check(SirExpr::Binary {op:BinOp::Add,lhs:Box::new(SirExpr::Int(7)),rhs:Box::new(run(0)),
+                lhs_iv:Interval::full_i64(),rhs_iv:Interval::full_i64()},7),
+            check(run(65),-22),
+            check(run(4),0),
+            check(call(StdFn::ScopedWordLoad,vec![ptr()]),15),
+            SirStmt::Assign {slot,val:call(StdFn::ScopedWordDrop,vec![ptr(),status_slice()])},
+            check(ptr(),0),check(call(StdFn::SchedLoad,vec![status()]),0),
+            SirStmt::Return(Some(SirExpr::Int(0))),
+        ]);
+        assert_eq!(crate::sir_verify::verify_program(&program).unwrap_err().code,"E0901");
+        assert_eq!(CodegenX86_64::emit_binary(&program,TargetOs::LinuxX86_64).unwrap_err().code,"E0901");
+        for diagnostic in [false,true] {
+            let (mut cg,entry,_)=CodegenX86_64::compile_code_with_mode(&program,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),diagnostic);
+            let layout=compute_elf_layout(cg.code.len());cg.apply_relocs_elf(&layout);
+            let binary=emit_elf64(&cg.code,entry,&cg.rodata,BSS_TOTAL_SIZE);
+            let path=std::env::temp_dir().join(format!("golda-scope-run-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
+            replace_executable(&path,&binary);
+            let mut child=spawn_fixture(&path);let start=Instant::now();
+            let status=loop {
+                if let Some(status)=child.try_wait().unwrap(){break status;}
+                if start.elapsed()>Duration::from_secs(10){let _=child.kill();let _=child.wait();let _=std::fs::remove_file(&path);panic!("structured run ABI fixture timed out");}
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(status.code(),Some(0),"structured run ABI fixture: diagnostic={diagnostic}");
+            let fault=Command::new("python3").arg(concat!(env!("CARGO_MANIFEST_DIR"),"/tests/support/linux_scope_codegen_join_fault.py")).arg(&path).output().unwrap();
+            assert!(fault.status.success(),"structured join fault fixture: {}",String::from_utf8_lossy(&fault.stderr));
+            // Compile an equivalent failure-expecting fixture: all prior
+            // children must be joined, no callback may run, and the owner
+            // can be dropped after the partial start returns EAGAIN.
+            let mut partial=program.clone();
+            let parent=partial.funcs.iter_mut().find(|f|f.name=="main").unwrap();
+            parent.body[checks_offset+4]=check(run(4),-11);
+            parent.body[checks_offset+5]=check(call(StdFn::ScopedWordLoad,vec![ptr()]),0);
+            let (mut cg,entry,_)=CodegenX86_64::compile_code_with_mode(&partial,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),diagnostic);
+            let layout=compute_elf_layout(cg.code.len());cg.apply_relocs_elf(&layout);
+            replace_executable(&path,&emit_elf64(&cg.code,entry,&cg.rodata,BSS_TOTAL_SIZE));
+            for index in 0..4 {
+                let fault=Command::new("python3").arg(concat!(env!("CARGO_MANIFEST_DIR"),"/tests/support/linux_scope_codegen_join_fault.py"))
+                    .arg(&path).arg("start").arg(index.to_string()).output().unwrap();
+                assert!(fault.status.success(),"structured start fault {index}: {}",String::from_utf8_lossy(&fault.stderr));
+                if index>0 {
+                    let fault=Command::new("python3").arg(concat!(env!("CARGO_MANIFEST_DIR"),"/tests/support/linux_scope_codegen_join_fault.py"))
+                        .arg(&path).arg("double").arg(index.to_string()).output().unwrap();
+                    assert!(fault.status.success(),"structured double fault {index}: {}",String::from_utf8_lossy(&fault.stderr));
+                }
+            }
+            // Exercise the complete private form through actual x86 codegen.
+            // No owner or output address occurs in the SIR caller.
+            let execute=|initial,count|call(StdFn::ScopedExecute {worker:symbol},vec![SirExpr::Int(initial),SirExpr::Int(count)]);
+            let mut complete=program.clone();
+            complete.funcs.iter_mut().find(|f|f.name=="main").unwrap().body=vec![
+                check(SirExpr::Binary {op:BinOp::Add,lhs:Box::new(SirExpr::Int(7)),rhs:Box::new(execute(0,0)),
+                    lhs_iv:Interval::full_i64(),rhs_iv:Interval::full_i64()},7),
+                check(execute(0xffff_ffff,0),0xffff_ffff),
+                check(execute(0x1_0000_0000,0),-22),check(execute(0,65),-22),
+                check(execute(0,4),15),SirStmt::Return(Some(SirExpr::Int(0))),
+            ];
+            assert_eq!(crate::sir_verify::verify_program(&complete).unwrap_err().code,"E0901");
+            assert_eq!(CodegenX86_64::emit_binary(&complete,TargetOs::LinuxX86_64).unwrap_err().code,"E0901");
+            let (mut cg,entry,_)=CodegenX86_64::compile_code_with_mode(&complete,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),diagnostic);
+            let layout=compute_elf_layout(cg.code.len());cg.apply_relocs_elf(&layout);
+            replace_executable(&path,&emit_elf64(&cg.code,entry,&cg.rodata,BSS_TOTAL_SIZE));
+            let mut child=spawn_fixture(&path);let start=Instant::now();
+            let status=loop {
+                if let Some(status)=child.try_wait().unwrap(){break status;}
+                if start.elapsed()>Duration::from_secs(10){let _=child.kill();let _=child.wait();let _=std::fs::remove_file(&path);panic!("complete scope ABI fixture timed out");}
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(status.code(),Some(0),"complete scope ABI fixture: diagnostic={diagnostic}");
+            // Verify the value/error ABI, exact join fail-stop and unmap
+            // fail-stop in the generated binary, not only in helper tests.
+            for (mode,index,expected) in [("map",None,-12),("start",Some(0),-11),("start",Some(1),-11),
+                ("start",Some(2),-11),("start",Some(3),-11),("join",None,15),
+                ("double",Some(1),-11),("double",Some(2),-11),("double",Some(3),-11),("unmap",None,15)] {
+                let parent=complete.funcs.iter_mut().find(|f|f.name=="main").unwrap();
+                parent.body=vec![check(execute(0,4),expected),SirStmt::Return(Some(SirExpr::Int(0)))];
+                let (mut cg,entry,_)=CodegenX86_64::compile_code_with_mode(&complete,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),diagnostic);
+                let layout=compute_elf_layout(cg.code.len());cg.apply_relocs_elf(&layout);
+                replace_executable(&path,&emit_elf64(&cg.code,entry,&cg.rodata,BSS_TOTAL_SIZE));
+                let mut cmd=Command::new("python3");
+                cmd.arg(concat!(env!("CARGO_MANIFEST_DIR"),"/tests/support/linux_scope_codegen_join_fault.py"))
+                    .arg(&path).arg(mode);
+                if let Some(index)=index {cmd.arg(index.to_string());}
+                let fault=cmd.output().unwrap();
+                assert!(fault.status.success(),"complete scope {mode} {index:?}: {}",String::from_utf8_lossy(&fault.stderr));
+            }
+            let _=std::fs::remove_file(path);
+        }
+    }
+    #[test]
+    fn internal_word_calls_marshal_and_execute_but_public_emission_rejects_forgery() {
+        let src="fn main()->int { let base=std.sched.mmap(4096); let status=std.sched.mmap(4096); return std.sched.load(base) + std.sched.load(status) }";
+        let mut program=crate::compile_to_sir_with_tier(src,OptTier::O0).unwrap();
+        let main=program.funcs.iter_mut().find(|f|f.name=="main").unwrap();
+        let slot=main.locals.iter().position(|l|l.name=="base").unwrap();
+        let status_slot=main.locals.iter().position(|l|l.name=="status").unwrap();
+        assert!(matches!(main.body.last(),Some(SirStmt::Return(_))));
+        main.body.pop();
+        let ptr=||SirExpr::Var(slot);
+        let status=||SirExpr::Var(status_slot);
+        let status_slice=||call(StdFn::FatPtrMake,vec![status(),SirExpr::Int(1)]);
+        main.body.extend([
+            check(call(StdFn::ScopedWordStore,vec![ptr(),SirExpr::Int(123)]),0),
+            check(call(StdFn::ScopedWordLoad,vec![ptr()]),123),
+            check(call(StdFn::ScopedWordCas,vec![ptr(),SirExpr::Int(123),SirExpr::Int(456)]),123),
+            check(call(StdFn::ScopedWordLoad,vec![ptr()]),456),
+            check(call(StdFn::ScopedWordWait,vec![ptr(),SirExpr::Int(7)]),-11),
+            check(call(StdFn::ScopedWordWake,vec![ptr(),SirExpr::Int(0)]),0),
+            check(call(StdFn::ScopedWordStore,vec![ptr(),SirExpr::Int(0xffff_ffff)]),0),
+            check(call(StdFn::ScopedWordCas,vec![ptr(),SirExpr::Int(0xffff_ffff),SirExpr::Int(0xfedc_ba98)]),0xffff_ffff),
+            check(call(StdFn::ScopedWordLoad,vec![ptr()]),0xfedc_ba98),
+            SirStmt::Assign {slot,val:call(StdFn::ScopedWordCreate,vec![SirExpr::Int(0x8765_4321),status_slice()])},
+            check(call(StdFn::SchedLoad,vec![status()]),0),
+            check(call(StdFn::ScopedWordLoad,vec![ptr()]),0x8765_4321),
+            SirStmt::Assign {slot,val:call(StdFn::ScopedWordDrop,vec![ptr(),status_slice()])},
+            check(ptr(),0),
+            check(call(StdFn::SchedLoad,vec![status()]),0),
+            SirStmt::Return(Some(SirExpr::Int(0))),
+        ]);
+        assert_eq!(crate::sir_verify::verify_program(&program).unwrap_err().code,"E0901");
+        assert_eq!(CodegenX86_64::emit_binary(&program,TargetOs::LinuxX86_64).unwrap_err().code,"E0901");
+        for diagnostic in [false,true] {
+            let (mut cg,entry,_)=CodegenX86_64::compile_code_with_mode(&program,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),diagnostic);
+            let layout=compute_elf_layout(cg.code.len());cg.apply_relocs_elf(&layout);
+            let binary=emit_elf64(&cg.code,entry,&cg.rodata,BSS_TOTAL_SIZE);
+            let path=std::env::temp_dir().join(format!("golda-scope-abi-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
+            replace_executable(&path,&binary);
+            let mut child=spawn_fixture(&path);let start=Instant::now();
+            let status=loop {
+                if let Some(status)=child.try_wait().unwrap(){break status;}
+                if start.elapsed()>Duration::from_secs(10){let _=child.kill();let _=child.wait();let _=std::fs::remove_file(&path);panic!("scoped word ABI fixture timed out");}
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let _=std::fs::remove_file(path);
+            assert_eq!(status.code(),Some(0),"internal scoped word marshalling failed: diagnostic={diagnostic}");
         }
     }
 }

@@ -12,11 +12,14 @@ impl StdFn {
     pub fn sir_arity(self)->Arity {
         use StdFn::*;
         match self {
-            SretBorrow | SharedBorrow | SharedRead {..} | DropEmptyMappedPages => Arity::Exact(1),
+            SretBorrow | SharedBorrow | SharedRead {..} | DropEmptyMappedPages | ScopedWordLoad => Arity::Exact(1),
+            ScopedExecute {..} | ScopedRun {..} | ScopedWordCreate | ScopedWordDrop | ScopedWordStore | ScopedWordWait | ScopedWordWake => Arity::Exact(2),
+            ScopedWordCas => Arity::Exact(3),
             HostSocketConnect6 | HostSocketMulticast | HostSocketBind6 | HostSocketSendTo | HostSocketRecvFrom => Arity::Exact(5),
-            HostInotifyAdd | HostXattrGet => Arity::Exact(3),
-            HostXattrSet => Arity::Exact(4),
-            SretStore {..} | HostXattrList | HostXattrRemove | HostInotifyRemove | HostMemfdAddSeal | HostSocketListen | HostSocketShutdown | HostSocketNonblocking | HostEventfdOpen | HostPidfdSendSignal => Arity::Exact(2),
+            HostPread | HostPwrite => Arity::Exact(5),
+            HostReadv2 | HostWritev2 | HostInotifyAdd | HostXattrGet | HostEpollWait => Arity::Exact(3),
+            HostXattrSet | HostEpollCtl | HostEpollPwait | HostTimerfdSettime => Arity::Exact(4),
+            HostFdDup3 | SretStore {..} | HostXattrList | HostXattrRemove | HostInotifyRemove | HostTimerfdCreate | HostTimerfdGettime | HostMemfdAddSeal | HostSocketListen | HostSocketShutdown | HostSocketNonblocking | HostEventfdOpen | HostPidfdSendSignal => Arity::Exact(2),
             EmptyBuf | HostSocketPair | HostEnvCount | HostArgCount | ClockNs | Rdtsc | Fence | SpinLoopHint | GetPid | LinuxOsFileGuard => Arity::Exact(0),
             MapPages | UnmapPages | HostSignal | HostRenameNew | HostClockRead | HostFstat | HostSocketLocal | HostSocketPeer | HostTruncate | HostLstat | HostMkdir | HostRemove | HostRename | HostReadDir | HostChmod | HostOpen | HostWriteByte | Min | Max | Pow | Gcd | Lcm | DivCeil | Binom | WrappingAdd | WrappingMul | SaturatingAdd | SaturatingSub | Rotl | Rotr | BitGet | BitSet | BitClear | BitToggle | PackU32 | DotProduct | ArrayContains | ArrayCount | BinarySearch | StrEq | StrStartsWith | StrEndsWith | StrContains | StrFind | StrByteAt | StrCountByte | SiphashRound | ConstantTimeEq | XorCipher64 | PrintJsonKvInt | PrintJsonKvStr | WriteFile | AssertEq | AssertNe | SwissMatchMask | EytzingerSearch | SliceFromBuf | SliceGet { .. } | Fmin | Fmax | Copysign | AtomicLoad | StrEqIgnoreCase | FatPtrMake | MulHi64 | UMulHi64 | IrqEnable | IrqDisable => Arity::Exact(2),
             TryResizeBuf | HostSeek | HostPollOne | HostPollMany | HostSocketConnect | HostSocketBind | HostSocketOption | HostSocketTimeout | HostSocketMulticastInterface | Clamp | DivOr | ModOr | ModPow | Lerp | GetOr | ChaChaQuarter | RandRange | Fma | SliceSet { .. } | AtomicStore | AtomicFetchAdd | StrSlice | SliceSubslice { .. } | DmaRead | DmaWrite => Arity::Exact(3),
@@ -27,7 +30,7 @@ impl StdFn {
             Wyhash64 => Arity::OneOf(1,2),
             HostRun | BufCopy => Arity::Exact(5),
             Print | Println | Eprintln => Arity::TaggedPairs,
-            HostInotifyOpen | HostMemfdCreate | HostMemfdGetSeals | HostCreateNew | HostSocketOpen | HostSocketOpen6 | HostSocketError | HostSocketDisconnect | HostSocketAccept | HostPidfdOpen | BytesAsStr | HostEnvAt | HostOpenDir | HostArgAt | HostReadByte | HostClose | PrintInt | PrintHex | PrintBool | Abs | Isqrt | Fib | Factorial | IsPrime | SinFixed | CosFixed | Popcnt | Clz | Ctz | Bswap | ReverseBits | Parity | IsPowerOfTwo | NextPow2 | UnpackLo | UnpackHi | Len | ArraySum | ArrayMin | ArrayMax | ArraySort | ArrayReverse | AllocBuf | BufLen | FreeBuf | MappedLen | StrLen | StrIsAscii | Fnv1a64 | Splitmix64 | Crc32Int | Crc32c | RandNext | HexNibble | Base64EncodedLen | BlackBox | Exit | Assert | Fsqrt | RsqrtFast | FloatToBits | BitsToFloat | IntToFloat | FloatToInt | Utf8IsValid | StrParseFloat | SliceLen | SliceSum { .. } | Fabs | Ffloor | Fceil | Ftrunc | Fround | FileExists | FileSize | StrTrim | StrHash64 | FatPtrRawPtr | FatPtrRawLen | DeviceClaim | DeviceRelease | DmaAlloc | DmaSubmit | DmaComplete | DmaFree | IrqClaim | IrqRelease | IrqAck | IrqPending => Arity::Exact(1),
+            HostInotifyOpen | HostEpollOpen | HostMemfdCreate | HostFdPipe | HostFdDup | HostFdSync | HostFdDataSync | HostMemfdGetSeals | HostCreateNew | HostSocketOpen | HostSocketOpen6 | HostSocketError | HostSocketDisconnect | HostSocketAccept | HostPidfdOpen | BytesAsStr | HostEnvAt | HostOpenDir | HostArgAt | HostReadByte | HostClose | PrintInt | PrintHex | PrintBool | Abs | Isqrt | Fib | Factorial | IsPrime | SinFixed | CosFixed | Popcnt | Clz | Ctz | Bswap | ReverseBits | Parity | IsPowerOfTwo | NextPow2 | UnpackLo | UnpackHi | Len | ArraySum | ArrayMin | ArrayMax | ArraySort | ArrayReverse | AllocBuf | BufLen | FreeBuf | MappedLen | StrLen | StrIsAscii | Fnv1a64 | Splitmix64 | Crc32Int | Crc32c | RandNext | HexNibble | Base64EncodedLen | BlackBox | Exit | Assert | Fsqrt | RsqrtFast | FloatToBits | BitsToFloat | IntToFloat | FloatToInt | Utf8IsValid | StrParseFloat | SliceLen | SliceSum { .. } | Fabs | Ffloor | Fceil | Ftrunc | Fround | FileExists | FileSize | StrTrim | StrHash64 | FatPtrRawPtr | FatPtrRawLen | DeviceClaim | DeviceRelease | DmaAlloc | DmaSubmit | DmaComplete | DmaFree | IrqClaim | IrqRelease | IrqAck | IrqPending => Arity::Exact(1),
             // Phase-2 deterministic cooperative scheduler (`std.sched`)
             SchedSpawn => Arity::Exact(2),
             SchedPoll | SchedValue | SchedFree | SchedCancel => Arity::Exact(1),
@@ -44,7 +47,7 @@ impl StdFn {
     /// Physical ownership transfer. Other operands are borrowed for the call.
     /// Polymorphic BlackBox is handled from its instantiated operand type.
     pub fn consumes_argument(self,index:usize)->bool {
-            (index==0 && matches!(self,Self::TryResizeBuf|Self::ProtectPages|Self::UnmapPages|Self::DropEmptyMappedPages|Self::FreeBuf|Self::DeviceRelease|Self::DmaSubmit|Self::DmaComplete|Self::DmaFree|Self::IrqRelease|Self::SchedFree|Self::SchedCancel|Self::ChanClose|Self::ChanFree|Self::IrqFuture))
+            (index==0 && matches!(self,Self::TryResizeBuf|Self::ProtectPages|Self::UnmapPages|Self::ScopedWordDrop|Self::DropEmptyMappedPages|Self::FreeBuf|Self::DeviceRelease|Self::DmaSubmit|Self::DmaComplete|Self::DmaFree|Self::IrqRelease|Self::SchedFree|Self::SchedCancel|Self::ChanClose|Self::ChanFree|Self::IrqFuture))
                 || (index==1 && matches!(self,Self::SretStore {..}))
     }
     pub fn source_arity(self)->Arity {
@@ -62,7 +65,8 @@ impl StdFn {
     pub fn x86_runtime_supported(self)->bool {
         use StdFn::*;
         match self {
-            EmptyBuf | TryResizeBuf | LinuxOsFileGuard | HostCreateNew | HostRenameNew | HostSignal | HostPollOne | HostPollMany | HostSocketOpen | HostSocketOpen6 | HostSocketError | HostSocketDisconnect | HostSocketConnect | HostSocketBind | HostSocketConnect6 | HostSocketMulticast | HostSocketBind6 | HostSocketListen | HostSocketShutdown | HostSocketNonblocking | HostSocketAccept | HostSocketPair | HostXattrGet | HostXattrSet | HostXattrList | HostXattrRemove | HostInotifyOpen | HostInotifyAdd | HostInotifyRemove | HostMemfdCreate | HostMemfdGetSeals | HostMemfdAddSeal | HostEventfdOpen | HostPidfdOpen | HostPidfdSendSignal | HostSocketOption | HostSocketTimeout | HostSocketMulticastInterface | HostSocketIpOption | HostSocketSend | HostSocketSendTo | HostSocketRecvFrom | HostSocketRecv | HostClockRead | HostSeek | HostTruncate | HostFstat | HostSocketLocal | HostSocketPeer | HostLstat | HostEnvCount | HostEnvAt | HostArgCount | HostArgAt | HostOpen | HostReadByte | HostWriteByte | HostClose | HostRead | HostWrite | HostRun | HostChmod | HostMkdir | HostRemove | HostRename | HostOpenDir | HostReadDir | SretBorrow | SretStore {..} | SharedBorrow | SharedRead {..} | Isqrt | Print | Println | Eprintln | PrintInt | PrintHex | PrintBool | StrParseInt | BufWrite | BufRead | SliceFromArray | Wyhash64 | Pow | Gcd | DivOr | ModOr | WrappingAdd | WrappingMul | SaturatingAdd | SaturatingSub | BitGet | BitSet | BitClear | BitToggle | Parity | IsPowerOfTwo | PackU32 | UnpackLo | UnpackHi | ArraySum | DotProduct | AllocBuf | BufLen | FreeBuf | MapPages | ProtectPages | UnmapPages | DropEmptyMappedPages | MappedLen | MappedRead | MappedWrite | AdvisePages | StrLen | StrEq | StrStartsWith | StrEndsWith | StrContains | StrFind | StrByteAt | Splitmix64 | Crc32c | ConstantTimeEq | XorCipher64 | RandNext | PrintJsonKvInt | ClockNs | Rdtsc | BlackBox | Exit | WriteFile | Fence | Assert | AssertEq | AssertNe | Fsqrt | RsqrtFast | FloatToBits | BitsToFloat | IntToFloat | FloatToInt | SwissMatchMask | EytzingerSearch | SliceFromBuf | SliceLen | SliceGet { .. } | SliceSet { .. } | SliceSum { .. } | Fabs | Ffloor | Fceil | Ftrunc | Fround | Fmin | Fmax | Copysign | SpinLoopHint | AtomicLoad | AtomicStore | AtomicFetchAdd | AtomicCas | GetPid | FileExists | FileSize | BufCopy | BufFill | BytesAsStr | StrSlice | StrTrim | StrEqIgnoreCase | StrHash64 | FatPtrRawPtr | FatPtrRawLen | FatPtrMake | SliceSubslice { .. } | MulHi64 | UMulHi64 | DeviceClaim | DeviceRelease | MmioRead | MmioWrite | DmaAlloc | DmaRead | DmaWrite | DmaSubmit | DmaComplete | DmaFree | IrqClaim | IrqRelease | IrqEnable | IrqDisable | IrqAck | IrqPending => true,
+            EmptyBuf | TryResizeBuf | LinuxOsFileGuard | HostCreateNew | HostRenameNew | HostSignal | HostPollOne | HostPollMany | HostSocketOpen | HostSocketOpen6 | HostSocketError | HostSocketDisconnect | HostSocketConnect | HostSocketBind | HostSocketConnect6 | HostSocketMulticast | HostSocketBind6 | HostSocketListen | HostSocketShutdown | HostSocketNonblocking | HostSocketAccept | HostSocketPair | HostXattrGet | HostXattrSet | HostXattrList | HostXattrRemove | HostInotifyOpen | HostInotifyAdd | HostInotifyRemove | HostTimerfdCreate | HostTimerfdSettime | HostTimerfdGettime | HostEpollOpen | HostEpollCtl | HostEpollWait | HostEpollPwait | HostMemfdCreate | HostReadv2 | HostWritev2 | HostPread | HostPwrite | HostFdDup3 | HostFdPipe | HostFdDup | HostFdSync | HostFdDataSync | HostMemfdGetSeals | HostMemfdAddSeal | HostEventfdOpen | HostPidfdOpen | HostPidfdSendSignal | HostSocketOption | HostSocketTimeout | HostSocketMulticastInterface | HostSocketIpOption | HostSocketSend | HostSocketSendTo | HostSocketRecvFrom | HostSocketRecv | HostClockRead | HostSeek | HostTruncate | HostFstat | HostSocketLocal | HostSocketPeer | HostLstat | HostEnvCount | HostEnvAt | HostArgCount | HostArgAt | HostOpen | HostReadByte | HostWriteByte | HostClose | HostRead | HostWrite | HostRun | HostChmod | HostMkdir | HostRemove | HostRename | HostOpenDir | HostReadDir | SretBorrow | SretStore {..} | SharedBorrow | SharedRead {..} | Isqrt | Print | Println | Eprintln | PrintInt | PrintHex | PrintBool | StrParseInt | BufWrite | BufRead | SliceFromArray | Wyhash64 | Pow | Gcd | DivOr | ModOr | WrappingAdd | WrappingMul | SaturatingAdd | SaturatingSub | BitGet | BitSet | BitClear | BitToggle | Parity | IsPowerOfTwo | PackU32 | UnpackLo | UnpackHi | ArraySum | DotProduct | AllocBuf | BufLen | FreeBuf | MapPages | ProtectPages | UnmapPages | DropEmptyMappedPages | MappedLen | MappedRead | MappedWrite | AdvisePages | StrLen | StrEq | StrStartsWith | StrEndsWith | StrContains | StrFind | StrByteAt | Splitmix64 | Crc32c | ConstantTimeEq | XorCipher64 | RandNext | PrintJsonKvInt | ClockNs | Rdtsc | BlackBox | Exit | WriteFile | Fence | Assert | AssertEq | AssertNe | Fsqrt | RsqrtFast | FloatToBits | BitsToFloat | IntToFloat | FloatToInt | SwissMatchMask | EytzingerSearch | SliceFromBuf | SliceLen | SliceGet { .. } | SliceSet { .. } | SliceSum { .. } | Fabs | Ffloor | Fceil | Ftrunc | Fround | Fmin | Fmax | Copysign | SpinLoopHint | AtomicLoad | AtomicStore | AtomicFetchAdd | AtomicCas | GetPid | FileExists | FileSize | BufCopy | BufFill | BytesAsStr | StrSlice | StrTrim | StrEqIgnoreCase | StrHash64 | FatPtrRawPtr | FatPtrRawLen | FatPtrMake | SliceSubslice { .. } | MulHi64 | UMulHi64 | DeviceClaim | DeviceRelease | MmioRead | MmioWrite | DmaAlloc | DmaRead | DmaWrite | DmaSubmit | DmaComplete | DmaFree | IrqClaim | IrqRelease | IrqEnable | IrqDisable | IrqAck | IrqPending => true,
+            ScopedExecute {..} | ScopedRun {..} | ScopedWordCreate | ScopedWordDrop | ScopedWordLoad | ScopedWordStore | ScopedWordCas | ScopedWordWait | ScopedWordWake => true,
             SchedSpawn | SchedPoll | SchedValue | SchedYield | SchedSelect2 | SchedSelect3 | SchedRun | SchedFree | SchedCancel => true,
             ChanCreate | ChanSend | ChanReceive | ChanClose | ChanFree => true,
             IoFuture | IrqFuture | SchedIoPoll => true,
@@ -113,7 +117,23 @@ pub(crate) const ALL: &[StdFn] = &[
     StdFn::HostInotifyOpen,
     StdFn::HostInotifyAdd,
     StdFn::HostInotifyRemove,
+    StdFn::HostTimerfdCreate,
+    StdFn::HostTimerfdSettime,
+    StdFn::HostTimerfdGettime,
+    StdFn::HostEpollOpen,
+    StdFn::HostEpollCtl,
+    StdFn::HostEpollWait,
+    StdFn::HostEpollPwait,
     StdFn::HostMemfdCreate,
+    StdFn::HostReadv2,
+    StdFn::HostWritev2,
+    StdFn::HostPread,
+    StdFn::HostPwrite,
+    StdFn::HostFdDup3,
+    StdFn::HostFdPipe,
+    StdFn::HostFdDup,
+    StdFn::HostFdSync,
+    StdFn::HostFdDataSync,
     StdFn::HostMemfdGetSeals,
     StdFn::HostMemfdAddSeal,
     StdFn::HostEventfdOpen,
@@ -217,6 +237,7 @@ pub(crate) const ALL: &[StdFn] = &[
     StdFn::MappedRead,
     StdFn::MappedWrite,
     StdFn::AdvisePages,
+    StdFn::ScopedExecute {worker:0}, StdFn::ScopedRun {worker:0}, StdFn::ScopedWordCreate, StdFn::ScopedWordDrop, StdFn::ScopedWordLoad, StdFn::ScopedWordStore, StdFn::ScopedWordCas, StdFn::ScopedWordWait, StdFn::ScopedWordWake,
     StdFn::StrLen,
     StdFn::StrEq,
     StdFn::StrStartsWith,
@@ -373,12 +394,79 @@ mod tests {
     }
     #[test]
     fn every_intrinsic_has_a_complete_operand_and_result_schema() {
-        assert_eq!(ALL.len(),256);
+        assert_eq!(ALL.len(),281);
         for &func in ALL {
             if matches!(func,StdFn::Print|StdFn::Println|StdFn::Eprintln){continue;}
             let signature=func.signature();
             assert!(func.sir_arity().accepts(signature.arguments.len()),"{func:?}");
             if let ResultKind::Argument(i)=signature.result {assert!(i<signature.arguments.len(),"{func:?}");}
+        }
+    }
+    #[test]
+    fn scoped_futex_intrinsics_are_internal_typed_effectful_and_fail_closed() {
+        use crate::ast::*;
+        let base=crate::compile_to_sir_with_tier("fn main()->int{return 0}",OptTier::O0).unwrap();
+        for func in [StdFn::ScopedWordLoad,StdFn::ScopedWordStore,StdFn::ScopedWordCas,StdFn::ScopedWordWait,StdFn::ScopedWordWake] {
+            let sig=func.signature();
+            assert_eq!(sig.arguments[0],ArgKind::ScopedWordAccess);
+            assert!(ArgKind::ScopedWordAccess.accepts_type(&Type::ScopedFutexWord));
+            assert!(ArgKind::ScopedWordAccess.accepts_type(&Type::ScopedFutexParticipant));
+            assert!(!ArgKind::ScopedWord.accepts_type(&Type::ScopedFutexParticipant));
+            assert!(ArgKind::ScopedWord.accepts_type(&Type::ScopedFutexWord));
+            assert!(!ArgKind::ScopedWord.accepts_type(&Type::int()));
+            assert!(!func.is_pure());
+            assert!(func.x86_runtime_supported() && func.linux_only_host());
+            let mut p=base.clone();
+            p.funcs[0].body.insert(0,SirStmt::Expr(SirExpr::StdCall {func,args:vec![SirExpr::Int(0);sig.arguments.len()]}));
+            assert_eq!(crate::sir_verify::verify_program(&p).unwrap_err().code,"E0901","forged {func:?}");
+            for target in [TargetOs::WindowsX86_64,TargetOs::BareMetalX86_64,TargetOs::LinuxAarch64,TargetOs::LinuxRiscv64] {
+                assert_eq!(crate::sir_verify::verify_target(&p,target).unwrap_err().code,"E0902","{func:?} {target:?}");
+            }
+            let mut p=base.clone();
+            p.funcs[0].locals.push(LocalSlot {name:"owner".into(),ty:Type::ScopedFutexWord,qword_count:1});
+            assert_eq!(crate::sir_verify::verify_program(&p).unwrap_err().code,"E0901","reserved {func:?}");
+        }
+        for func in [StdFn::ScopedExecute {worker:0},StdFn::ScopedExecute {worker:usize::MAX}] {
+            assert_eq!(func.signature().arguments,&[ArgKind::Int,ArgKind::Int]);
+            assert_eq!(func.signature().result,ResultKind::Int);
+            assert!(!func.is_pure() && func.x86_runtime_supported() && func.linux_only_host());
+            let mut p=base.clone();
+            p.funcs[0].body.insert(0,SirStmt::Expr(SirExpr::StdCall {func,args:vec![SirExpr::Int(0);2]}));
+            assert_eq!(crate::sir_verify::verify_program(&p).unwrap_err().code,"E0901");
+            for target in [TargetOs::WindowsX86_64,TargetOs::BareMetalX86_64,TargetOs::LinuxAarch64,TargetOs::LinuxRiscv64] {
+                assert_eq!(crate::sir_verify::verify_target(&p,target).unwrap_err().code,"E0902","{func:?} {target:?}");
+            }
+        }
+        for func in [StdFn::ScopedRun {worker:0},StdFn::ScopedRun {worker:usize::MAX}] {
+            assert_eq!(func.signature().arguments,&[ArgKind::ScopedWord,ArgKind::Int]);
+            assert_eq!(func.signature().result,ResultKind::Int);
+            assert!(!func.is_pure() && func.x86_runtime_supported() && func.linux_only_host());
+            let mut p=base.clone();
+            p.funcs[0].body.insert(0,SirStmt::Expr(SirExpr::StdCall {func,args:vec![SirExpr::Int(0);2]}));
+            assert_eq!(crate::sir_verify::verify_program(&p).unwrap_err().code,"E0901");
+            for target in [TargetOs::WindowsX86_64,TargetOs::BareMetalX86_64,TargetOs::LinuxAarch64,TargetOs::LinuxRiscv64] {
+                assert_eq!(crate::sir_verify::verify_target(&p,target).unwrap_err().code,"E0902","{func:?} {target:?}");
+            }
+        }
+        for func in [StdFn::ScopedWordCreate,StdFn::ScopedWordDrop] {
+            assert_eq!(func.signature().result,ResultKind::ScopedWord);
+            assert_eq!(func.signature().arguments[1],ArgKind::Slice);
+            assert!(!func.is_pure() && func.linux_only_host());
+            assert_eq!(func.consumes_argument(0),func==StdFn::ScopedWordDrop);
+            let mut p=base.clone();
+            p.funcs[0].body.insert(0,SirStmt::Expr(SirExpr::StdCall {func,args:vec![SirExpr::Int(0);2]}));
+            assert_eq!(crate::sir_verify::verify_program(&p).unwrap_err().code,"E0901");
+            for target in [TargetOs::WindowsX86_64,TargetOs::BareMetalX86_64,TargetOs::LinuxAarch64,TargetOs::LinuxRiscv64] {
+                assert_eq!(crate::sir_verify::verify_target(&p,target).unwrap_err().code,"E0902","{func:?} {target:?}");
+            }
+        }
+        for ty in ["ScopedFutexWord","ScopedFutexParticipant"] {
+            let src=format!("fn f(x:{ty})->int {{return 0}}\nfn main()->int {{return 0}}");
+            assert!(crate::compile_to_sir_with_tier(&src,OptTier::O0).is_err(),"{ty} must not be source-resolvable");
+        }
+        for name in ["scoped_execute","scoped_run","scoped_word_create","scoped_word_drop","scoped_word_load","scoped_word_store","scoped_word_cas","scoped_word_wait","scoped_word_wake"] {
+            assert!(StdFn::resolve(None,name).is_none());
+            assert!(StdFn::resolve(Some("os"),name).is_none());
         }
     }
     #[test]
@@ -394,9 +482,9 @@ mod tests {
 
 /// Lowered physical operand/result contracts, not a complete borrow/effects model.
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum ArgKind { Sret, Ref, Int,Bool,Float,Str,Array,Owned,Mapped,PageAccess,PageAdvice,Slice,ByteSlice {mutable:bool},Device,Irq,Dma,Flight,Any,ArrayOrSlice,Word,FatPtr,Hashable,Sized }
+pub enum ArgKind { Sret, Ref, Int,Bool,Float,Str,Array,Owned,Mapped,ScopedWord,ScopedWordAccess,PageAccess,PageAdvice,Slice,ByteSlice {mutable:bool},Device,Irq,Dma,Flight,Any,ArrayOrSlice,Word,FatPtr,Hashable,Sized }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum ResultKind { Sret, Ref, Int,Bool,Float,Str,Void,Owned,Mapped,Slice,Device,Irq,Dma,Flight,Fat,Argument(usize),Future,Chan }
+pub enum ResultKind { Sret, Ref, Int,Bool,Float,Str,Void,Owned,Mapped,ScopedWord,Slice,Device,Irq,Dma,Flight,Fat,Argument(usize),Future,Chan }
 pub struct Signature { pub arguments:&'static [ArgKind], pub result:ResultKind }
 impl StdFn {
     pub fn signature(self)->Signature {
@@ -407,7 +495,7 @@ impl StdFn {
             HostLstat=>Signature {arguments:&[ArgKind::Str,ArgKind::ByteSlice {mutable:true}],result:ResultKind::Int},
             HostSeek=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             HostTruncate=>Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
-            HostClockRead|HostFstat|HostSocketLocal|HostSocketPeer|HostReadDir=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:true}],result:ResultKind::Int},
+            HostClockRead|HostFstat|HostSocketLocal|HostSocketPeer|HostReadDir|HostTimerfdGettime=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:true}],result:ResultKind::Int},
             HostXattrGet=>Signature {arguments:&[ArgKind::Str,ArgKind::ByteSlice {mutable:true},ArgKind::Int],result:ResultKind::Int},
             HostXattrSet=>Signature {arguments:&[ArgKind::Str,ArgKind::ByteSlice {mutable:false},ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             HostXattrList=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:true}],result:ResultKind::Int},
@@ -416,6 +504,8 @@ impl StdFn {
             HostMemfdCreate|HostCreateNew|HostOpenDir=>Signature {arguments:&[ArgKind::Str],result:ResultKind::Int},
             HostRenameNew|HostRename=>Signature {arguments:&[ArgKind::Str,ArgKind::Str],result:ResultKind::Int},
             HostRun=>Signature {arguments:&[ArgKind::Str,ArgKind::ByteSlice {mutable:false},ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostReadv2|HostWritev2=>Signature {arguments:if self==HostReadv2 {&[ArgKind::Int,ArgKind::ByteSlice {mutable:true},ArgKind::ByteSlice {mutable:true}]}else{&[ArgKind::Int,ArgKind::ByteSlice {mutable:false},ArgKind::ByteSlice {mutable:false}]},result:ResultKind::Int},
+            HostPread|HostPwrite=>Signature {arguments:if self==HostPread {&[ArgKind::Int,ArgKind::ByteSlice {mutable:true},ArgKind::Int,ArgKind::Int,ArgKind::Int]}else{&[ArgKind::Int,ArgKind::ByteSlice {mutable:false},ArgKind::Int,ArgKind::Int,ArgKind::Int]},result:ResultKind::Int},
             HostRead|HostWrite=>Signature {arguments:if self==HostRead {&[ArgKind::Int,ArgKind::ByteSlice {mutable:true},ArgKind::Int,ArgKind::Int]}else{&[ArgKind::Int,ArgKind::ByteSlice {mutable:false},ArgKind::Int,ArgKind::Int]},result:ResultKind::Int},
             HostEnvCount|HostArgCount=>Signature {arguments:&[],result:ResultKind::Int},
             HostEnvAt|HostArgAt=>Signature {arguments:&[ArgKind::Int],result:ResultKind::Str},
@@ -423,17 +513,19 @@ impl StdFn {
             HostReadByte|HostClose=>Signature {arguments:&[ArgKind::Int],result:ResultKind::Int},
             LinuxOsFileGuard=>Signature {arguments:&[],result:ResultKind::Void},
             HostWriteByte|HostSignal=>Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
-            HostInotifyOpen|HostMemfdGetSeals|HostSocketOpen|HostSocketOpen6|HostSocketError|HostSocketDisconnect|HostSocketAccept|HostPidfdOpen=>Signature {arguments:&[ArgKind::Int],result:ResultKind::Int},
+            HostInotifyOpen|HostEpollOpen|HostFdPipe|HostFdDup|HostFdSync|HostFdDataSync|HostMemfdGetSeals|HostSocketOpen|HostSocketOpen6|HostSocketError|HostSocketDisconnect|HostSocketAccept|HostPidfdOpen=>Signature {arguments:&[ArgKind::Int],result:ResultKind::Int},
             HostSocketPair=>Signature {arguments:&[],result:ResultKind::Int},
-            HostInotifyRemove|HostMemfdAddSeal|HostSocketListen|HostSocketShutdown|HostSocketNonblocking|HostEventfdOpen|HostPidfdSendSignal=>Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostFdDup3|HostInotifyRemove|HostMemfdAddSeal|HostSocketListen|HostSocketShutdown|HostSocketNonblocking|HostEventfdOpen|HostPidfdSendSignal|HostTimerfdCreate=>Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             HostSocketConnect|HostSocketBind|HostSocketOption|HostSocketTimeout|HostSocketMulticastInterface=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             HostSocketConnect6|HostSocketMulticast|HostSocketBind6=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
-            HostSocketIpOption=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostSocketIpOption|HostEpollCtl|HostTimerfdSettime=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             HostSocketRecvFrom=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:true},ArgKind::Int,ArgKind::Int,ArgKind::ByteSlice {mutable:true}],result:ResultKind::Int},
             HostSocketSendTo=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:false},ArgKind::Int,ArgKind::Int,ArgKind::ByteSlice {mutable:false}],result:ResultKind::Int},
             HostSocketSend|HostSocketRecv=>Signature {arguments:if self==HostSocketRecv {&[ArgKind::Int,ArgKind::ByteSlice {mutable:true},ArgKind::Int,ArgKind::Int]}else{&[ArgKind::Int,ArgKind::ByteSlice {mutable:false},ArgKind::Int,ArgKind::Int]},result:ResultKind::Int},
             HostPollOne=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             HostPollMany=>Signature {arguments:&[ArgKind::ByteSlice {mutable:true},ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostEpollWait=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:true},ArgKind::Int],result:ResultKind::Int},
+            HostEpollPwait=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:true},ArgKind::Int,ArgKind::ByteSlice {mutable:false}],result:ResultKind::Int},
             SretBorrow=>Signature {arguments:&[ArgKind::Any],result:ResultKind::Sret},
             SretStore {..}=>Signature {arguments:&[ArgKind::Sret,ArgKind::Any],result:ResultKind::Void},
             SharedBorrow=>Signature {arguments:&[ArgKind::Any],result:ResultKind::Ref},
@@ -462,6 +554,13 @@ impl StdFn {
             MappedRead => Signature {arguments:&[ArgKind::Mapped,ArgKind::Int],result:ResultKind::Int},
             MappedWrite => Signature {arguments:&[ArgKind::Mapped,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             AdvisePages => Signature {arguments:&[ArgKind::Mapped,ArgKind::PageAdvice],result:ResultKind::Int},
+            ScopedExecute {..} => Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            ScopedRun {..} => Signature {arguments:&[ArgKind::ScopedWord,ArgKind::Int],result:ResultKind::Int},
+            ScopedWordCreate => Signature {arguments:&[ArgKind::Int,ArgKind::Slice],result:ResultKind::ScopedWord},
+            ScopedWordDrop => Signature {arguments:&[ArgKind::ScopedWord,ArgKind::Slice],result:ResultKind::ScopedWord},
+            ScopedWordLoad => Signature {arguments:&[ArgKind::ScopedWordAccess],result:ResultKind::Int},
+            ScopedWordStore|ScopedWordWait|ScopedWordWake => Signature {arguments:&[ArgKind::ScopedWordAccess,ArgKind::Int],result:ResultKind::Int},
+            ScopedWordCas => Signature {arguments:&[ArgKind::ScopedWordAccess,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             BufWrite | AtomicStore => Signature {arguments:&[ArgKind::Owned,ArgKind::Int,ArgKind::Int],result:ResultKind::Void},
             BufRead | AtomicFetchAdd => Signature {arguments:&[ArgKind::Owned,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             BufLen => Signature {arguments:&[ArgKind::Owned],result:ResultKind::Int},
@@ -548,7 +647,7 @@ impl ArgKind {
             Self::Int=>t.is_int()||matches!(t,Type::Enum(_)),Self::Bool=>matches!(t,Type::Bool),Self::Float=>t.is_float(),
             Self::Str=>matches!(t,Type::Str),Self::Array=>matches!(t,Type::Array(..)),
             Self::ByteSlice {mutable:write}=>matches!(t,Type::Slice {elem,mutable} if matches!(elem.as_ref(),Type::BitInt {signed:false,bits:8}) && (!write||*mutable)),
-            Self::Owned=>matches!(t,Type::OwnedBuf),Self::Mapped=>matches!(t,Type::MappedPages),Self::PageAccess=>matches!(t,Type::Enum(name) if name=="PageAccess"),Self::PageAdvice=>matches!(t,Type::Enum(name) if name=="PageAdvice"),Self::Slice=>matches!(t,Type::Slice {..}),
+            Self::Owned=>matches!(t,Type::OwnedBuf),Self::Mapped=>matches!(t,Type::MappedPages),Self::ScopedWord=>matches!(t,Type::ScopedFutexWord),Self::ScopedWordAccess=>matches!(t,Type::ScopedFutexWord|Type::ScopedFutexParticipant),Self::PageAccess=>matches!(t,Type::Enum(name) if name=="PageAccess"),Self::PageAdvice=>matches!(t,Type::Enum(name) if name=="PageAdvice"),Self::Slice=>matches!(t,Type::Slice {..}),
             Self::Device=>matches!(t,Type::DeviceCap(_)),Self::Irq=>matches!(t,Type::IrqCap(_)),Self::Dma=>matches!(t,Type::DmaBuf),Self::Flight=>matches!(t,Type::DmaInFlight),
             Self::Any=>true,Self::ArrayOrSlice=>matches!(t,Type::Array(..)|Type::Slice {..}),
             Self::Word=>t.is_int()||t.is_float()||matches!(t,Type::Bool|Type::Enum(_)),

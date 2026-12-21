@@ -256,6 +256,12 @@ pub enum Type {
     Void,
     OwnedBuf,                // Linear resource: must be freed exactly once, cannot be used after move
     MappedPages,              // Linear owner of an anonymous OS page mapping
+    /// Reserved compiler-internal nominal owner; mandatory SIR validation
+    /// rejects it until scoped sharing and lifecycle verification exist.
+    ScopedFutexWord,
+    /// Reserved worker-side scoped token; not an owning word or a source type.
+    /// Verification rejects it until participant lifetime is proved.
+    ScopedFutexParticipant,
     DmaBuf,                  // Phase-typed linear DMA buffer (`CpuOwned`: CPU may read/write or submit)
     DmaInFlight,             // Phase-typed linear DMA token (`DeviceOwned`: CPU access forbidden until `dma_complete`!)
     DeviceCap(String),       // Linear exclusive hardware MMIO peripheral capability (`claim_device`..`release_device`)
@@ -377,7 +383,7 @@ impl Type {
     pub fn is_linear(&self) -> bool {
         matches!(
             self,
-            Type::OwnedBuf | Type::MappedPages | Type::DmaBuf | Type::DmaInFlight | Type::DeviceCap(_) | Type::IrqCap(_) | Type::Chan(..) | Type::Future(..)
+            Type::OwnedBuf | Type::MappedPages | Type::ScopedFutexWord | Type::ScopedFutexParticipant | Type::DmaBuf | Type::DmaInFlight | Type::DeviceCap(_) | Type::IrqCap(_) | Type::Chan(..) | Type::Future(..)
         )
     }
 
@@ -390,6 +396,8 @@ impl Type {
             | Type::Float(_)
             | Type::OwnedBuf
             | Type::MappedPages
+            | Type::ScopedFutexWord
+            | Type::ScopedFutexParticipant
             | Type::DmaBuf
             | Type::DmaInFlight
             | Type::DeviceCap(_)
@@ -420,6 +428,8 @@ impl Type {
             | Type::Bool
             | Type::OwnedBuf
             | Type::MappedPages
+            | Type::ScopedFutexWord
+            | Type::ScopedFutexParticipant
             | Type::DmaBuf
             | Type::DmaInFlight
             | Type::DeviceCap(_)
@@ -466,6 +476,8 @@ impl Type {
             Type::Void => "void".to_string(),
             Type::OwnedBuf => "OwnedBuf".to_string(),
             Type::MappedPages => "MappedPages".to_string(),
+            Type::ScopedFutexWord => "<internal scoped futex word>".to_string(),
+            Type::ScopedFutexParticipant => "<internal scoped futex participant>".to_string(),
             Type::DmaBuf => "DmaBuf".to_string(),
             Type::DmaInFlight => "DmaInFlight".to_string(),
             Type::Chan(inner, ph) => format!("Chan[{}]/{}", inner.display(), match ph {
@@ -523,6 +535,8 @@ impl Type {
             (Type::Void, Type::Void) => true,
             (Type::OwnedBuf, Type::OwnedBuf) => true,
             (Type::MappedPages, Type::MappedPages) => true,
+            (Type::ScopedFutexWord, Type::ScopedFutexWord) => true,
+            (Type::ScopedFutexParticipant, Type::ScopedFutexParticipant) => true,
             (Type::DmaBuf, Type::DmaBuf) => true,
             (Type::DmaInFlight, Type::DmaInFlight) => true,
             (Type::Chan(a, pa), Type::Chan(b, pb)) => *pa == *pb && a.same_base(b),
