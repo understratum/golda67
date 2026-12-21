@@ -20,9 +20,15 @@ so the harness reports availability explicitly instead of crashing:
 * exit 0 - the dance ran; report has ``"available": true`` plus
   ``marker``/``marker_ok`` (raw getcwd probe) and ``exit`` (exe code);
 * exit 2 - the environment forbids it; report has ``"available": false``
-  with ``reason``/``child_exit`` (e.g. EPERM from unshare) - callers
-  treat this as a skip, never as a test failure;
-* exit 1 - internal error; report carries ``"error"`` with the traceback.
+  with ``reason``/``child_exit``. Only recognized capability/policy
+  errnos (EPERM/ENOSYS/EAGAIN from unshare) reach this path - callers
+  treat it as a skip, never as a test failure;
+* exit 1 - failure: unexpected unshare errno, map-write fault, EOF before
+  readiness, or any internal error; report carries ``"error"`` with the
+  diagnostics. These are NEVER reported as availability skips.
+
+``--self-test`` exercises the classification itself (skip vs failure)
+and exits0/1; the rust suite runs it automatically.
 
 This is a test-only harness: a capability-gated complement to the
 deterministic ptrace-injection tests, not a property of the Golda API.
@@ -32,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import errno
 import json
 import os
 import re
@@ -47,12 +54,58 @@ MARKER = "(unreachable)/"
 
 
 class UnshareUnavailable(Exception):
-    """The environment does not allow the namespace+chroot dance."""
+    """The environment does not allow the namespace+chroot dance.
+
+    Raised ONLY for recognized capability/policy gaps (see
+    CAPABILITY_ERRNOS); anything else must surface as HarnessError so a
+    capable environment never masks a real failure as a skip."""
 
     def __init__(self, reason: str, child_exit: int | None = None):
         super().__init__(reason)
         self.reason = reason
         self.child_exit = child_exit
+
+
+class HarnessError(Exception):
+    """Unexpected harness/child failure: must be a diagnosable failure
+    (exit1), never classified as an availability skip."""
+
+
+# Errnos of unshare() that mean "this environment forbids the dance":
+# EPERM - seccomp/container policy; ENOSYS - kernel without user
+# namespaces; EAGAIN - userns limit exhausted. Any other errno is a bug
+# or an unexpected fault and must NOT be skipped.
+CAPABILITY_ERRNOS = {errno.EPERM, errno.ENOSYS, errno.EAGAIN}
+
+
+def classify_unshare_errno(errn: int) -> Exception:
+    """Map an unshare() errno to the exception that describes it."""
+    text = os.strerror(errn)
+    if errn in CAPABILITY_ERRNOS:
+        return UnshareUnavailable(
+            "unshare(CLONE_NEWUSER|CLONE_NEWNS) failed: "
+            f"{text} (kernel/container/seccomp policy, errno {errn})"
+        )
+    return HarnessError(f"unshare failed with unexpected errno {errn}: {text}")
+
+
+def ready_exception(data: bytes):
+    """Classify a readiness read from the child.
+
+    Returns None when the child confirmed unshare() with b"u"; otherwise
+    returns the exception to raise: UnshareUnavailable for recognized
+    capability errnos, HarnessError for EOF or anything unexpected."""
+    if data == b"u":
+        return None
+    if data.startswith(b"E"):
+        try:
+            errn = int(data[1:] or b"1")
+        except ValueError:
+            return HarnessError(f"malformed readiness signal: {data!r}")
+        return classify_unshare_errno(errn)
+    return HarnessError(
+        f"child exited before signalling readiness (EOF, read={data!r})"
+    )
 
 
 def copy_deps(exe: str, root: str) -> list[str]:
@@ -121,10 +174,11 @@ def enter_unreachable(root: str, action) -> int:
     # parent --------------------------------------------------------
     os.close(ready_w)
     os.close(go_r)
-    reason = None
+    failure: Exception | None = None
     try:
         data = os.read(ready_r, 64)
-        if data == b"u":
+        failure = ready_exception(data)
+        if failure is None:
             uid = os.getuid()
             gid = os.getgid()
             try:
@@ -136,15 +190,9 @@ def enter_unreachable(root: str, action) -> int:
                     with open(path, "w", encoding="ascii") as fh:
                         fh.write(content)
             except OSError as exc:
-                reason = f"writing id maps failed: {exc}"
-        elif data.startswith(b"E"):
-            errn = int(data[1:] or b"1")
-            reason = (
-                "unshare(CLONE_NEWUSER|CLONE_NEWNS) failed: "
-                f"{os.strerror(errn)} (kernel/container/seccomp policy)"
-            )
-        else:
-            reason = "child exited before signalling readiness (EOF)"
+                # A map-write failure after a successful unshare is an
+                # unexpected fault, not an availability gap.
+                failure = HarnessError(f"writing id maps failed: {exc}")
     finally:
         os.close(ready_r)
         # Always release and reap the child so it cannot hang or write
@@ -156,12 +204,50 @@ def enter_unreachable(root: str, action) -> int:
         os.close(go_w)
         _, st = os.waitpid(pid, 0)
     child_exit = os.waitstatus_to_exitcode(st)
-    if reason is not None:
-        raise UnshareUnavailable(reason, child_exit)
+    if failure is not None:
+        if isinstance(failure, UnshareUnavailable):
+            failure.child_exit = child_exit
+        raise failure
     return child_exit
 
 
+def run_self_test() -> int:
+    """Automatic checks for the skip/failure classification.
+
+    Covers exactly what review asked to be tested without manual
+    steps: recognized capability errnos classify as UnshareUnavailable
+    (skip), unexpected errnos, EOF and malformed signals classify as
+    HarnessError (failure). Invoked as `--self-test`, itself run by the
+    rust test suite."""
+    # recognized capability/policy errnos -> availability skip
+    for errn in (errno.EPERM, errno.ENOSYS, errno.EAGAIN):
+        exc = classify_unshare_errno(errn)
+        assert isinstance(exc, UnshareUnavailable), (
+            f"errno {errn} must be UnshareUnavailable, got {type(exc).__name__}"
+        )
+        assert exc.reason and os.strerror(errn) in exc.reason, exc.reason
+    # unexpected errnos -> diagnosable failure, never a skip
+    for errn in (errno.ENOENT, errno.EINVAL, errno.EFAULT, errno.ERANGE, 999):
+        exc = classify_unshare_errno(errn)
+        assert isinstance(exc, HarnessError), (
+            f"errno {errn} must be HarnessError, got {type(exc).__name__}"
+        )
+    # readiness classification
+    assert ready_exception(b"u") is None, "ready signal must pass"
+    assert isinstance(ready_exception(b"E1"), UnshareUnavailable), "EPERM skip"
+    assert isinstance(ready_exception(b"E38"), UnshareUnavailable), "ENOSYS skip"
+    assert isinstance(ready_exception(b"E11"), UnshareUnavailable), "EAGAIN skip"
+    assert isinstance(ready_exception(b"E2"), HarnessError), "ENOENT must fail"
+    assert isinstance(ready_exception(b""), HarnessError), "EOF must fail"
+    assert isinstance(ready_exception(b"Ebad"), HarnessError), "malformed must fail"
+    assert isinstance(ready_exception(b"x"), HarnessError), "garbage must fail"
+    print("harness self-test OK")
+    return 0
+
+
 def main() -> int:
+    if "--self-test" in sys.argv:
+        return run_self_test()
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", required=True)
     ap.add_argument("--report", required=True)

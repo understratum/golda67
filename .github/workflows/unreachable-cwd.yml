@@ -1,0 +1,39 @@
+name: Linux unreachable cwd gate
+# Mandatory real-kernel gate for the disconnected-cwd (chroot) regression
+# of getcwd_bytes: the deterministic ptrace injections prove wrapper
+# behavior given substituted results, but only this job proves the real
+# namespace+chroot case on an actual Linux kernel. GOLDA_FORCE_UNREACHABLE_TEST
+# turns any unavailability (missing user namespaces, seccomp policy) into
+# a hard failure instead of a loud skip, so the gate cannot silently pass
+# by not running.
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches:
+      - main
+permissions:
+  contents: read
+jobs:
+  unreachable-cwd-mandatory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GOLDA_FORCE_UNREACHABLE_TEST: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Report user-namespace capability
+        run: |
+          python3 - <<'PY'
+          import ctypes, errno, os
+          libc = ctypes.CDLL("libc.so.6", use_errno=True)
+          rc = libc.unshare(0x10000000)  # CLONE_NEWUSER
+          err = ctypes.get_errno()
+          print(f"unshare(CLONE_NEWUSER) rc={rc} errno={err} ({os.strerror(err) if err else 'ok'}))
+          PY
+      - name: Run getcwd/uname tests with mandatory unreachable execution
+        run: |
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=gcc
+          cargo test --test linux_cwd_uname_tests
+      - name: Harness classification self-test
+        run: python3 tests/support/linux_cwd_unreachable.py --self-test

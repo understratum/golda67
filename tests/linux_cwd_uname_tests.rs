@@ -15,8 +15,12 @@
 //! an anomalous getcwd count > capacity and malformed path formats all
 //! surface the documented Err with the caller buffer untouched. The real
 //! namespace+chroot reproduction is capability-gated: it skips with a
-//! loud report when unshare/chroot is forbidden by policy, and is
-//! mandatory under GOLDA_FORCE_UNREACHABLE_TEST (CI job).
+//! loud report when unshare/chroot is forbidden by policy (recognized
+//! capability errnos only - unexpected errors are always failures) and
+//! is mandatory under GOLDA_FORCE_UNREACHABLE_TEST, which the CI job
+//! `.github/workflows/unreachable-cwd.yml` sets on every push/PR. The
+//! gate matrix, the harness classifier self-test and the structured
+//! skip/error reports are all checked automatically by tests here.
 
 use golda::ast::{OptTier, TargetOs};
 
@@ -510,6 +514,49 @@ fn main() -> int {
         }
     }
 
+    /// What one run of the capability-gated harness should do.
+    #[derive(Debug, PartialEq, Eq)]
+    enum UnreachableGate {
+        Run,
+        Skip,
+        Fail,
+    }
+
+    /// Pure gate decision for the namespace/chroot test (review remark:
+    /// skip only recognized unavailability, never mask real failures).
+    /// Exit 0 -> Run; exit 2 (structured unavailability) -> Skip unless
+    /// GOLDA_FORCE_UNREACHABLE_TEST is set, which makes it Fail - that
+    /// env var is what the mandatory CI job
+    /// `.github/workflows/unreachable-cwd.yml` sets; any other exit
+    /// (harness internal error, unexpected errno -> exit 1) is always
+    /// Fail. Kept as a pure function so the whole matrix is unit-tested.
+    fn unreachable_gate(force: bool, code: Option<i32>) -> UnreachableGate {
+        match code {
+            Some(0) => UnreachableGate::Run,
+            Some(2) if !force => UnreachableGate::Skip,
+            _ => UnreachableGate::Fail,
+        }
+    }
+
+    /// Automatic check of the skip/force/unexpected matrix (review
+    /// remark: no manual-only verification).
+    #[test]
+    fn unreachable_gate_classifies_skip_force_and_unexpected() {
+        // structured unavailability without force -> loud skip
+        assert_eq!(unreachable_gate(false, Some(2)), UnreachableGate::Skip);
+        // structured unavailability under the mandatory env var -> fail
+        assert_eq!(unreachable_gate(true, Some(2)), UnreachableGate::Fail);
+        // capable environment -> run (force changes nothing here)
+        assert_eq!(unreachable_gate(false, Some(0)), UnreachableGate::Run);
+        assert_eq!(unreachable_gate(true, Some(0)), UnreachableGate::Run);
+        // unexpected exits always fail, force or not: internal error,
+        // missing report, child crash - never a skip
+        for code in [None, Some(1), Some(3), Some(113)] {
+            assert_eq!(unreachable_gate(false, code), UnreachableGate::Fail, "{code:?}");
+            assert_eq!(unreachable_gate(true, code), UnreachableGate::Fail, "{code:?}");
+        }
+    }
+
     /// Real user+mount namespace + chroot (PR #139 review scenario):
     /// after chroot the kernel getcwd reports the fs/d_path.c marker
     /// "(unreachable)/...", which is not an absolute path. The wrapper
@@ -522,11 +569,14 @@ fn main() -> int {
     /// environments may forbid (the review reproduced exactly that with
     /// a seccomp filter returning EPERM for unshare). The harness then
     /// reports availability explicitly (exit 2 + structured reason, no
-    /// map files written for an unready child) and this test SKIPS with
-    /// a loud message instead of failing - unless
-    /// GOLDA_FORCE_UNREACHABLE_TEST is set, which is how the CI/job
-    /// where this execution is mandatory enables it. When the
-    /// environment IS capable, failures are never masked. The
+    /// map files written for an unready child; only recognized
+    /// capability errnos - EPERM/ENOSYS/EAGAIN - reach the skip, while
+    /// unexpected errnos, EOF and internal errors exit 1 as failures)
+    /// and this test SKIPS with a loud message instead of failing -
+    /// unless GOLDA_FORCE_UNREACHABLE_TEST is set, which the mandatory
+    /// CI job `.github/workflows/unreachable-cwd.yml` does on every
+    /// push/PR. When the environment IS capable, failures are never
+    /// masked. The
     /// deterministic marker/untouched regressions that must run in
     /// every supported environment live in
     /// injected_error_paths_leave_buffer_untouched_all_tiers (ptrace
@@ -570,22 +620,30 @@ fn main() -> int {
                     String::from_utf8_lossy(&output.stdout),
                     String::from_utf8_lossy(&output.stderr))
             });
-            if code == Some(2) {
-                // Environment forbids unshare/chroot: structured skip.
-                if std::env::var_os("GOLDA_FORCE_UNREACHABLE_TEST").is_some() {
+            let force = std::env::var_os("GOLDA_FORCE_UNREACHABLE_TEST").is_some();
+            match unreachable_gate(force, code) {
+                UnreachableGate::Fail => {
+                    let msg = if force && code == Some(2) {
+                        format!(
+                            "unreachable-cwd execution is mandatory here but the \
+                             environment is unavailable: {text}")
+                    } else {
+                        format!(
+                            "{tier:?}: unreachable harness failure (code={code:?}) \
+                             stdout={:?} stderr={} report={text}",
+                            output.stdout, String::from_utf8_lossy(&output.stderr))
+                    };
                     std::fs::remove_dir_all(&root).unwrap();
-                    panic!(
-                        "unreachable-cwd execution is mandatory here but the \
-                         environment is unavailable: {text}");
+                    panic!("{msg}");
                 }
-                println!("SKIPPED {tier:?} (capability-dependent userns/chroot): {text}");
-                std::fs::remove_dir_all(&root).unwrap();
-                return;
+                UnreachableGate::Skip => {
+                    println!(
+                        "SKIPPED {tier:?} (capability-dependent userns/chroot): {text}");
+                    std::fs::remove_dir_all(&root).unwrap();
+                    return;
+                }
+                UnreachableGate::Run => {}
             }
-            assert_eq!(
-                code, Some(0),
-                "{tier:?}: harness internal error stdout={:?} stderr={} report={text}",
-                output.stdout, String::from_utf8_lossy(&output.stderr));
             assert!(
                 text.contains("\"marker_ok\": true"),
                 "{tier:?}: environment must yield the disconnected marker: {text}");
@@ -710,5 +768,68 @@ fn main() -> int {
             }
             std::fs::remove_dir_all(&root).unwrap();
         }
+    }
+
+    /// Automatic harness gate checks (review remark): the classifier
+    /// self-test (recognized capability errnos -> skip, unexpected
+    /// errnos/EOF -> failure), the structured unavailability report that
+    /// feeds the skip path, and the unexpected-internal-error path that
+    /// must exit 1 and never masquerade as a skip.
+    #[test]
+    fn unreachable_harness_gate_paths_are_checked_automatically() {
+        let harness =
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/linux_cwd_unreachable.py");
+
+        //1. classification self-test inside the harness itself
+        let out = Command::new("python3").arg(harness).arg("--self-test").output().unwrap();
+        assert_eq!(
+            out.status.code(), Some(0),
+            "harness self-test failed: stdout={:?} stderr={:?}",
+            out.stdout, out.stderr);
+
+        //2. simulated unavailability -> structured exit 2 (skip input)
+        let root = temp_root("harness-sim");
+        let report = root.join("sim.json");
+        let out = Command::new("python3")
+            .arg(harness)
+            .arg("--exe").arg("/bin/true")
+            .arg("--report").arg(&report)
+            .env("GOLDA_UNREACHABLE_SIMULATE_UNAVAILABLE", "1")
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(), Some(2),
+            "simulate must be a structured skip: stdout={:?} stderr={:?}",
+            out.stdout, String::from_utf8_lossy(&out.stderr));
+        let text = std::fs::read_to_string(&report).unwrap();
+        assert!(
+            text.contains("\"available\": false") && text.contains("simulated"),
+            "simulate report must carry availability + reason: {text}");
+        assert_eq!(unreachable_gate(false, out.status.code()), UnreachableGate::Skip);
+        assert_eq!(unreachable_gate(true, out.status.code()), UnreachableGate::Fail);
+        std::fs::remove_dir_all(&root).unwrap();
+
+        //3. unexpected internal error -> exit 1 with diagnostics, never a skip
+        let root = temp_root("harness-broken");
+        let report = root.join("broken.json");
+        let out = Command::new("python3")
+            .arg(harness)
+            .arg("--exe").arg("/nonexistent/golda-broken-exe")
+            .arg("--report").arg(&report)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(), Some(1),
+            "internal error must be exit 1: stdout={:?} stderr={:?}",
+            out.stdout, String::from_utf8_lossy(&out.stderr));
+        let text = std::fs::read_to_string(&report).unwrap();
+        assert!(
+            text.contains("\"error\""),
+            "internal error must carry diagnostics: {text}");
+        assert_eq!(unreachable_gate(false, out.status.code()), UnreachableGate::Fail);
+        assert_eq!(unreachable_gate(true, out.status.code()), UnreachableGate::Fail);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -259,10 +259,16 @@ semantics are covered by the O0–O3 roundtrip tests and by the
 capability-gated namespace+chroot reproduction
 (`tests/support/linux_cwd_unreachable.py`), which needs user namespaces
 and therefore **skips with a loud structured report** when the policy of
-the kernel/container/seccomp forbids them — never as a failure in a
-supported environment, and never silently: setting
-`GOLDA_FORCE_UNREACHABLE_TEST` turns unavailability into a failure for
-the CI/job where this execution is mandatory.
+the kernel/container/seccomp forbids them — only for recognized
+capability errnos (EPERM/ENOSYS/EAGAIN); unexpected errnos, EOF and
+internal errors are always diagnosable failures, never skips. The
+mandatory execution is a real CI job,
+`.github/workflows/unreachable-cwd.yml`, which sets
+`GOLDA_FORCE_UNREACHABLE_TEST=1` on every push/PR so unavailability
+there becomes a hard failure; the gate matrix and the harness
+classification itself are covered by automatic tests
+(`unreachable_gate_classifies_skip_force_and_unexpected`,
+`unreachable_harness_gate_paths_are_checked_automatically`).
 
 `uname_bytes(out)` publishes exactly the390-byte Linux x86-64
 `struct utsname` — six fixed65-byte NUL-terminated slots
