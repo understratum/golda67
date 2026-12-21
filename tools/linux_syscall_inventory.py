@@ -69,6 +69,7 @@ PATHS = {
  'TIMERFD_CREATE': ('W', 'std.os.timerfd_open/timerfd_open_nonblocking (closed clock set)', 'x86', 'I8'),
  'TIMERFD_SETTIME': ('W', 'std.os.timerfd_settime (relative/absolute, non-negative ns)', 'x86', 'I8'),
  'TIMERFD_GETTIME': ('W', 'std.os.timerfd_gettime (checked TimerValue)', 'x86', 'I8'),
+ 'GETRANDOM': ('W', 'std.os.getrandom (typed GetrandomFlags, partial-result contract)', 'x86', 'I9'),
 
  'FCNTL': ('W', 'std.os.dup_cloexec, memfd_seals/memfd_add_seal, socket_nonblocking/eventfd_nonblocking; process runner validates/duplicates descriptors', 'x86', 'P,N,I8,FD'),
  'DUP': ('H', 'std.os.dup_cloexec uses fcntl F_DUPFD_CLOEXEC, not dup', 'x86', 'FD'),
@@ -205,7 +206,7 @@ runtime-тестов до реализации; их contracts и evidence пр�
 `tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
 `tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;
 **P** `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs`;
-**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
+**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
 **A** `tests/allocator_runtime_tests.rs`; **S** `src/par_threads_x86.rs`,
 `src/async_scheduler_x86.rs`, `tests/scheduler_runtime_regression_tests.rs`;
 **X** `src/codegen_x86_64.rs`, `tests/host_runtime_tests.rs`; **B**
