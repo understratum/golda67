@@ -46,6 +46,8 @@ jobs:
         run: |
           set -o pipefail
           rustc --version | sed 's/^/::notice::rustc: /'
+          grep -E "^(NoNewPrivs|Seccomp|Seccomp_filters|CapEff|CapBnd):" /proc/self/status | sed 's/^/::notice::proc-status: /'
+          cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null | sed 's/^/::notice::apparmor_restrict_unprivileged_userns: /' || true
           python3 -c "import ctypes, os; libc = ctypes.CDLL('libc.so.6', use_errno=True); rc = libc.unshare(0x10000000); err = ctypes.get_errno(); print('unshare(CLONE_NEWUSER) rc=%s errno=%s %s' % (rc, err, os.strerror(err) if err else 'ok'))" | sed 's/^/::notice::unshare: /'
           python3 -c "
           import ctypes, os, signal

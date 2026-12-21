@@ -39,9 +39,10 @@ annotate_failure() {
   if [ -s "$LOG" ]; then
     {
       grep -E "^failures:|^ +\S+ \.\.\. FAILED|panicked at|test result:|^error" "$LOG" || true
-      # panic message body (the line after "panicked at") carries the
-      # report text needed to diagnose environment-specific failures
-      grep -A1 "panicked at" "$LOG" || true
+      # panic message body (the lines after "panicked at") carries the
+      # report text and the child's traceback (exact errno) needed to
+      # diagnose environment-specific failures
+      grep -A15 "panicked at" "$LOG" || true
     } | awk '!seen[$0]++' | head -80 | sed 's/^/::error::/'
   else
     echo "::error::gate failed before producing a log (cargo missing or crashed early); see the step output"
