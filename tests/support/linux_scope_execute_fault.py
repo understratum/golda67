@@ -43,7 +43,7 @@ execute = ctypes.CFUNCTYPE(ctypes.c_longlong, *([ctypes.c_longlong] * 4))(addres
 worker = address('f0ff0731c0c3')
 mode = sys.argv[2]
 fail_index = int(sys.argv[3]) if mode == 'start' else 1
-assert mode in ('map', 'start', 'join', 'double', 'unmap') and 0 <= fail_index < 4
+assert mode in ('map', 'start', 'join', 'double', 'unmap', 'eintr', 'sigpositive', 'sigerror') and 0 <= fail_index < 4
 pid = os.fork()
 if pid == 0:
     result = ctypes.c_longlong(-999)
@@ -55,6 +55,11 @@ if pid == 0:
             valid = status == -errno.ENOMEM and result.value == -999
         elif mode == 'start':
             valid = status == -errno.EAGAIN and result.value == -999
+        elif mode == 'eintr':
+            valid = status == 0 and result.value == 11
+        elif mode in ('sigpositive', 'sigerror'):
+            expected = -errno.EINVAL if mode == 'sigpositive' else -errno.EINTR
+            valid = status == expected and result.value == -999
         else:
             valid = False  # A failed join or unmap must never return.
         os._exit(0 if valid else 2)
@@ -67,7 +72,7 @@ try:
     ptrace(0x4200, pid, 0x1 | 0x100000)
     ptrace(24, pid)
     entering, injected, map_entry, owner = True, None, False, None
-    maps = forks = waits = unmaps = 0
+    maps = forks = waits = unmaps = sigchecks = 0
     before_unmap = None
     while True:
         _, status = os.waitpid(pid, 0)
@@ -84,6 +89,13 @@ try:
                     maps += 1
                     if mode == 'map':
                         injected = errno.ENOMEM
+                elif regs.orig_rax == 13 and regs.rdi == signal.SIGCHLD and regs.rsi == 0:
+                    assert regs.rdx != 0 and regs.r10 == 8
+                    sigchecks += 1
+                    if mode == 'sigpositive':
+                        injected = -1  # synthetic +1; output is not initialized
+                    elif mode == 'sigerror':
+                        injected = errno.EINTR
                 elif regs.orig_rax == 57:
                     forks += 1
                     if mode in ('start', 'double') and forks == fail_index + 1:
@@ -93,18 +105,27 @@ try:
                     waits += 1
                     if mode in ('join', 'double') and waits == 1:
                         injected = errno.ECHILD
+                    elif mode == 'eintr' and waits <= 3:
+                        injected = errno.EINTR
                 elif regs.orig_rax == 11 and owner is not None and regs.rdi == owner:
                     assert regs.rsi == 4096
                     unmaps += 1
                     before_unmap = peek(pid, owner) & 0xffffffff
+                    # The private execute helper holds its caller output in
+                    # callee-saved r14. The result must not be published even
+                    # immediately before a real or injected cleanup syscall.
+                    assert peek(pid, regs.r14) == ((1 << 64) - 999)
                     if mode == 'unmap':
                         injected = errno.EINTR
+                elif regs.orig_rax == 231 and regs.rdi in (103, 104):
+                    # Fail-stop must not have published a normal result either.
+                    assert peek(pid, regs.r14) == ((1 << 64) - 999)
                 if injected is not None:
                     regs.orig_rax = (1 << 64) - 1
                     ptrace(13, pid, ctypes.byref(regs))
             else:
                 if injected is not None:
-                    regs.rax = (1 << 64) - injected
+                    regs.rax = (-injected) & ((1 << 64) - 1)
                     ptrace(13, pid, ctypes.byref(regs))
                     injected = None
                 elif map_entry:
@@ -124,6 +145,12 @@ try:
     elif mode == 'unmap':
         assert os.WEXITSTATUS(status) == 104 and forks == 4 and waits >= 4
         assert unmaps == 1 and before_unmap == 11
+    elif mode == 'eintr':
+        assert os.WEXITSTATUS(status) == 0 and forks == 4 and waits >= 7
+        assert unmaps == 1 and before_unmap == 11
+    elif mode in ('sigpositive', 'sigerror'):
+        assert os.WEXITSTATUS(status) == 0 and sigchecks == 1
+        assert forks == waits == 0 and unmaps == 1 and before_unmap == 7
     else:
         assert os.WEXITSTATUS(status) == 103 and waits >= 1 and unmaps == 0
         assert forks == (2 if mode == 'double' else 4)

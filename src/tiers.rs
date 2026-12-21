@@ -64,8 +64,9 @@ fn fnv1a_hash_func(func:&SirFunc, structs:&[StructDef], tier:OptTier, cpu:&CpuFe
 }
 
 // This is a second, independently bounded operation scan after mandatory SIR
-// verification. It rejects forged calls even without nominal metadata and does
-// not authorize any candidate or prove optimizer preservation.
+// verification. It rejects nested reserved metadata and forged calls even
+// without direct nominal metadata; it does not authorize any candidate or
+// prove optimizer preservation.
 fn reject_scoped_optimization(prog:&CompiledProgram)->Result<(),crate::diag::Diagnostic> {
     crate::sir_scope_confinement::reject_optimizer_operations(prog,
         crate::sir_verify::VerificationLimits::default().max_nodes)
@@ -430,6 +431,18 @@ mod cache_regressions {
         }
         p.funcs[0].locals.pop();
         assert!(reject_scoped_optimization(&p).is_ok());
+        // Even forged nested metadata with no direct capability is stopped by
+        // the separate fence, independently of mandatory layout rejection.
+        p.funcs[0].locals.push(crate::ast::LocalSlot {name:"nested".into(),
+            ty:crate::ast::Type::Array(Box::new(crate::ast::Type::ScopedFutexParticipant),1),qword_count:1});
+        assert_eq!(reject_scoped_optimization(&p).unwrap_err().code,"E0901");
+        let before=p.funcs.clone();
+        for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {
+            let mut candidate=p.clone();
+            assert_eq!(optimize_program_with_tier(&mut candidate,tier,&CpuFeatures::baseline(),None).unwrap_err().code,"E0901");
+            assert_eq!(candidate.funcs,before);
+        }
+        p.funcs[0].locals.pop();
         // The independent fence also catches malformed operation-only SIR,
         // rather than relying on a worker or owner type to be present.
         p.funcs[0].body=vec![crate::ast::SirStmt::Return(Some(crate::ast::SirExpr::StdCall {

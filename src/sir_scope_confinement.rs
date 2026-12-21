@@ -20,20 +20,28 @@ pub(crate) fn has_direct_capability(f:&SirFunc)->bool {
         f.locals.iter().any(|local|reserved(&local.ty))
 }
 
-/// Independent optimizer defense: detect reserved operations even in forged
-/// SIR with no direct capability metadata. Exhaustion is an error, not a
+/// Independent optimizer defense: detect reserved operations and nested
+/// capability metadata even in forged SIR. Exhaustion is an error, not a
 /// clean result. This does not validate types, worker binding or confinement.
 pub(crate) fn reject_optimizer_operations(p:&CompiledProgram,mut left:usize)->Result<(),Diagnostic> {
     use crate::stdlib::StdFn;
     enum Task<'a>{Stmt(&'a SirStmt),Expr(&'a SirExpr)}
     let mut todo=Vec::new();
+    let limits=VerificationLimits::default();
     macro_rules! spend {()=>{left=left.checked_sub(1).ok_or_else(||error("scoped optimizer scan work limit exceeded"))?};}
     macro_rules! add {($item:expr)=>{{spend!();todo.push($item);}};}
+    // Every struct definition is inspected, including unused ones. Named
+    // references therefore need no recursive struct-graph traversal here;
+    // missing names and layout validity are the mandatory verifier's job.
+    for structure in &p.structs {
+        spend!();
+        for (_,ty) in &structure.fields {reject_nested_capability(ty,false,limits,&mut left)?;}
+    }
     for f in &p.funcs {
         spend!();
-        left=left.checked_sub(f.params.len()).and_then(|n|n.checked_sub(f.locals.len()))
-            .ok_or_else(||error("scoped optimizer scan work limit exceeded"))?;
-        if has_direct_capability(f) {return Err(error("scoped optimizer fence is closed"));}
+        reject_nested_capability(&f.ret_ty,false,limits,&mut left)?;
+        for (_,ty,_) in &f.params {reject_nested_capability(ty,false,limits,&mut left)?;}
+        for local in &f.locals {reject_nested_capability(&local.ty,false,limits,&mut left)?;}
         for s in &f.body {add!(Task::Stmt(s));}
     }
     while let Some(t)=todo.pop() {
@@ -134,7 +142,15 @@ fn verify_worker(f:&SirFunc,limits:VerificationLimits,left:&mut usize)->Result<(
                         }
                         for child in args.iter().skip(1){add!(Task::Expr(child,depth+1));}
                     }
-                    SirExpr::Binary {..}|SirExpr::Unary {..}|SirExpr::Select {..}=>
+                    // Do not trust SIR interval annotations to rule out
+                    // divide-by-zero or signed division overflow. SafeDiv and
+                    // shifts also stay outside this subset until their exact
+                    // cross-tier semantics have independent validation.
+                    SirExpr::Binary {op:BinOp::Div|BinOp::SafeDiv|BinOp::Rem|BinOp::Shl|BinOp::Shr,..}=>
+                        return Err(error("unverified arithmetic operation in scoped worker")),
+                    SirExpr::Binary {op:BinOp::Add|BinOp::Sub|BinOp::Mul|BinOp::BitAnd|BinOp::BitOr|
+                        BinOp::BitXor|BinOp::Eq|BinOp::Ne|BinOp::Lt|BinOp::Le|BinOp::Gt|BinOp::Ge|
+                        BinOp::And|BinOp::Or,..}|SirExpr::Unary {..}|SirExpr::Select {..}=>
                         for child in expr_children(e){add!(Task::Expr(child,depth+1));},
                     _=>return Err(error("unconfined expression in scoped worker")),
                 }
@@ -184,15 +200,39 @@ fn verify_run_site(p:&CompiledProgram,caller:usize,worker:usize,args:&[SirExpr],
     }
     match &args[1] {
         SirExpr::Int(n) if (0..=64).contains(n)=>{},
-        SirExpr::Var(slot) if f.locals.get(*slot).is_some_and(|l|l.ty==Type::int() && l.qword_count==1)=>{},
-        _=>return Err(error("scoped run count must be a bounded literal or integer local")),
+        SirExpr::Var(slot) if initialized_scope_operand(f,*slot,left)?=>{},
+        _=>return Err(error("scoped run count must be a bounded literal or initialized integer local")),
     }
     verify_worker_target(p,caller,worker,limits,left)
 }
 
-/// Necessary subset for the private complete-scope form. Both operands are
-/// plain scalar values; the runtime checks their ranges. This is not a proof
-/// of worker provenance, confinement across the process, or safe cleanup.
+// An intentionally narrow entry-fact check for integer scope operands. ABI
+// parameters and literal-only top-level entry lets are initialized before any
+// scope expression can occur. This is not the general SIR initialization
+// analysis: assignments, branches, loops and CFG facts do not establish an
+// entry fact, and later expressions still require independent validation.
+fn initialized_scope_operand(f:&SirFunc,slot:usize,left:&mut usize)->Result<bool,Diagnostic> {
+    if !f.locals.get(slot).is_some_and(|l|l.ty==Type::int() && l.qword_count==1) {return Ok(false);}
+    for (_,ty,param_slot) in &f.params {
+        *left=left.checked_sub(1).ok_or_else(||error("scoped operand work limit exceeded"))?;
+        if *param_slot==slot && *ty==Type::int() {return Ok(true);}
+    }
+    for stmt in &f.body {
+        *left=left.checked_sub(1).ok_or_else(||error("scoped operand work limit exceeded"))?;
+        match stmt {
+            SirStmt::Let {slot:init_slot,init:SirExpr::Int(_)|SirExpr::Bool(_)}=>{
+                if *init_slot==slot && matches!(stmt,SirStmt::Let {init:SirExpr::Int(_),..}) {return Ok(true);}
+            }
+            _=>break,
+        }
+    }
+    Ok(false)
+}
+
+/// Necessary subset for the private complete-scope form. Operands are literals
+/// or direct integer locals with a narrow entry initialization fact; runtime
+/// checks numeric ranges. This is not a proof of the rest of the program's
+/// initialization, worker provenance, process confinement, or safe cleanup.
 fn verify_execute_site(p:&CompiledProgram,caller:usize,worker:usize,args:&[SirExpr],
                        limits:VerificationLimits,left:&mut usize)->Result<(),Diagnostic> {
     let f=p.funcs.get(caller).ok_or_else(||error("invalid scoped execute caller"))?;
@@ -200,8 +240,8 @@ fn verify_execute_site(p:&CompiledProgram,caller:usize,worker:usize,args:&[SirEx
     for arg in args {
         match arg {
             SirExpr::Int(_)=>{},
-            SirExpr::Var(slot) if f.locals.get(*slot).is_some_and(|l|l.ty==Type::int() && l.qword_count==1)=>{},
-            _=>return Err(error("scoped execute operands must be direct integer values")),
+            SirExpr::Var(slot) if initialized_scope_operand(f,*slot,left)?=>{},
+            _=>return Err(error("scoped execute operands must be initialized direct integer values")),
         }
     }
     verify_worker_target(p,caller,worker,limits,left)
@@ -268,10 +308,24 @@ fn verify_with_mode(p:&CompiledProgram,limits:VerificationLimits,candidate:bool)
     let mut todo=Vec::new();let mut left=limits.max_nodes;
     let mut worker_names=std::collections::HashSet::new();
     let mut worker_indices=std::collections::HashSet::new();
+    // Candidate-only, body-derived reverse call graph. This rejects a pure
+    // annotation on an effectful scope/worker or its transitive caller, even
+    // if a call occurs in unreachable code. It is not an optimizer proof.
+    let mut directory=std::collections::HashMap::new();
+    let mut callers=vec![Vec::<usize>::new();p.funcs.len().min(limits.max_nodes)];
+    let mut scoped_effect=vec![false;p.funcs.len().min(limits.max_nodes)];
     let mut current;
     macro_rules! add {($t:expr)=>{{if todo.len()>=limits.max_nodes{return Err(error("scoped-futex preflight work limit exceeded"));}todo.push(($t,current));}};}
     if p.funcs.len()>limits.max_nodes {return Err(error("scoped-futex preflight work limit exceeded"));}
     if candidate {
+        // Bind every ordinary call against this exact snapshot, not a stale
+        // purity annotation or an ambiguous name. Name hashing and edges are
+        // charged to the same global budget as the traversal.
+        for (idx,f) in p.funcs.iter().enumerate() {
+            let work=f.name.len().checked_add(1).ok_or_else(||error("scoped call directory work limit exceeded"))?;
+            left=left.checked_sub(work).ok_or_else(||error("scoped call directory work limit exceeded"))?;
+            if directory.insert(f.name.as_str(),idx).is_some() {return Err(error("ambiguous scoped program function name"));}
+        }
         // Inspect all declared field types, even of unused structs. Named
         // references need no graph walk because every declaration is checked.
         left=left.checked_sub(p.structs.len()).ok_or_else(||error("scoped metadata work limit exceeded"))?;
@@ -281,12 +335,19 @@ fn verify_with_mode(p:&CompiledProgram,limits:VerificationLimits,candidate:bool)
     }
     for (idx,f) in p.funcs.iter().enumerate() {
         current=idx;
-        if f.params.len()>limits.max_nodes {return Err(error("scoped-futex preflight work limit exceeded"));}
+        // Charge every function and parameter before scanning for participant
+        // metadata. A per-function length cap alone allows max_nodes functions
+        // each with max_nodes parameters to consume quadratic work, even when
+        // no body task is ever queued. This budget covers both strict and
+        // candidate modes; downstream checks may conservatively charge again.
+        left=left.checked_sub(1).and_then(|n|n.checked_sub(f.params.len()))
+            .ok_or_else(||error("scoped-futex preflight work limit exceeded"))?;
         if f.is_async {return Err(error("async functions are not confined with scoped futex capabilities"));}
         let is_worker=f.params.iter().any(|(_,ty,_)|*ty==Type::ScopedFutexParticipant);
         if is_worker {
             verify_worker(f,limits,&mut left)?;
             left=left.checked_sub(f.name.len()).ok_or_else(||error("scoped worker name work limit exceeded"))?;
+            if candidate {scoped_effect[idx]=true;}
             worker_names.insert(f.name.as_str());worker_indices.insert(idx);
         }
         if candidate {
@@ -309,14 +370,21 @@ fn verify_with_mode(p:&CompiledProgram,limits:VerificationLimits,candidate:bool)
                 match e {
                     SirExpr::StdCall {func:crate::stdlib::StdFn::ScopedRun {worker},args}=>
                         verify_run_site(p,current,*worker,args,limits,&mut left)?,
-                    SirExpr::StdCall {func:crate::stdlib::StdFn::ScopedExecute {worker},args}=>
-                        verify_execute_site(p,current,*worker,args,limits,&mut left)?,
+                    SirExpr::StdCall {func:crate::stdlib::StdFn::ScopedExecute {worker},args}=>{
+                        verify_execute_site(p,current,*worker,args,limits,&mut left)?;
+                        if candidate {scoped_effect[current]=true;}
+                    },
                     _=>{},
                 }
                 if let SirExpr::Call {func_name,..}=e {
                     left=left.checked_sub(func_name.len()).ok_or_else(||error("scoped call name work limit exceeded"))?;
                     if worker_names.contains(func_name.as_str()) {
                         return Err(error("a scoped worker cannot be called by ordinary SIR"));
+                    }
+                    if candidate {
+                        left=left.checked_sub(1).ok_or_else(||error("scoped call graph work limit exceeded"))?;
+                        let callee=*directory.get(func_name.as_str()).ok_or_else(||error("unknown scoped program callee"))?;
+                        callers[callee].push(current);
                     }
                 }
                 let allowed_candidate_intrinsic=candidate && match e {
@@ -359,6 +427,18 @@ fn verify_with_mode(p:&CompiledProgram,limits:VerificationLimits,candidate:bool)
             Task::Term(t)=>match t {
                 SirCfgTerm::Branch {cond,..}|SirCfgTerm::Return(Some(cond))=>add!(Task::Expr(cond)),
                 SirCfgTerm::Jump(_)|SirCfgTerm::Return(None)|SirCfgTerm::ExitCfg=>{}
+            }
+        }
+    }
+    if candidate {
+        let mut queue=std::collections::VecDeque::new();
+        for (idx,effect) in scoped_effect.iter().enumerate() {if *effect {queue.push_back(idx);}}
+        while let Some(idx)=queue.pop_front() {
+            left=left.checked_sub(1).ok_or_else(||error("scoped call graph work limit exceeded"))?;
+            if p.funcs[idx].is_pure {return Err(error("scoped effect cannot have pure function metadata"));}
+            for &caller in &callers[idx] {
+                left=left.checked_sub(1).ok_or_else(||error("scoped call graph work limit exceeded"))?;
+                if !scoped_effect[caller] {scoped_effect[caller]=true;queue.push_back(caller);}
             }
         }
     }
@@ -420,6 +500,32 @@ mod tests {
         assert!(reject_optimizer_operations(&p,1000).is_ok());
     }
     #[test]
+    fn optimizer_scan_rejects_nested_reserved_metadata_without_a_valid_program() {
+        let p=program();
+        let hidden=[
+            Type::Array(Box::new(Type::ScopedFutexWord),1),
+            Type::Slice {elem:Box::new(Type::ScopedFutexParticipant),mutable:false},
+            Type::Ref(Box::new(Type::ScopedFutexWord)),
+            Type::Array(Box::new(Type::Ref(Box::new(Type::ScopedFutexParticipant))),2),
+        ];
+        for ty in hidden {
+            let mut local=p.clone();local.funcs[0].locals.push(LocalSlot {name:"hidden".into(),ty:ty.clone(),qword_count:1});
+            assert!(!has_direct_capability(&local.funcs[0]));
+            assert!(reject_optimizer_operations(&local,1000).is_err(),"local {ty:?}");
+            let mut param=p.clone();param.funcs[0].params.push(("hidden".into(),ty.clone(),0));
+            assert!(reject_optimizer_operations(&param,1000).is_err(),"param {ty:?}");
+            let mut ret=p.clone();ret.funcs[0].ret_ty=ty.clone();
+            assert!(reject_optimizer_operations(&ret,1000).is_err(),"return {ty:?}");
+            let mut structure=p.clone();structure.structs.push(StructDef {name:"Hidden".into(),
+                fields:vec![("x".into(),ty.clone())],span:crate::span::Span::new(0,0)});
+            assert!(reject_optimizer_operations(&structure,1000).is_err(),"unused struct {ty:?}");
+        }
+        let mut deep=Type::int();
+        for _ in 0..=VerificationLimits::default().max_depth {deep=Type::Array(Box::new(deep),1);}
+        let mut p=p;p.funcs[0].ret_ty=deep;
+        assert!(reject_optimizer_operations(&p,1000).is_err()); // depth exhaustion is not a clean scan
+    }
+    #[test]
     fn worker_subset_borrows_participant_only_for_atomic_operations() {
         for func in [StdFn::ScopedWordLoad,StdFn::ScopedWordStore,StdFn::ScopedWordCas,StdFn::ScopedWordWait,StdFn::ScopedWordWake] {
             let mut f=worker();let mut args=vec![SirExpr::Int(0);func.signature().arguments.len()];args[0]=SirExpr::Var(0);
@@ -432,6 +538,36 @@ mod tests {
         f.body.insert(0,SirStmt::While {cond:SirExpr::Bool(false),body:vec![
             SirStmt::Assign {slot:2,val:SirExpr::StdCall {func:StdFn::ScopedWordLoad,args:vec![SirExpr::Var(0)]}}]});
         assert!(check_worker(&f).is_ok());
+    }
+    #[test]
+    fn worker_rejects_division_remainder_and_shifts_without_trusting_intervals() {
+        let binary=|op,lhs,rhs|SirExpr::Binary {op,lhs:Box::new(lhs),rhs:Box::new(rhs),
+            // Deliberately false metadata: the syntax gate must not trust it.
+            lhs_iv:Interval::exact(4),rhs_iv:Interval::exact(2)};
+        for op in [BinOp::Div,BinOp::SafeDiv,BinOp::Rem,BinOp::Shl,BinOp::Shr] {
+            for (lhs,rhs) in [(i64::MIN,-1),(1,0),(1,64)] {
+                let dangerous=binary(op,SirExpr::Int(lhs),SirExpr::Int(rhs));
+                let mut f=worker();f.body=vec![SirStmt::Return(Some(dangerous.clone()))];
+                assert!(check_worker(&f).is_err(),"{op:?} {lhs} {rhs}");
+                // Also reject a nested operand under a false branch and a
+                // word operation; neither reachability nor metadata proves it safe.
+                f.body=vec![SirStmt::If {cond:SirExpr::Bool(false),then_body:vec![
+                    SirStmt::Expr(SirExpr::StdCall {func:StdFn::ScopedWordStore,
+                        args:vec![SirExpr::Var(0),binary(BinOp::Add,SirExpr::Int(1),dangerous)]})],else_body:vec![]}];
+                assert!(check_worker(&f).is_err(),"nested {op:?}");
+            }
+        }
+        for op in [BinOp::Add,BinOp::Sub,BinOp::Mul,BinOp::BitAnd,BinOp::BitOr,BinOp::BitXor,
+                   BinOp::Eq,BinOp::Ne,BinOp::Lt,BinOp::Le,BinOp::Gt,BinOp::Ge,BinOp::And,BinOp::Or] {
+            let mut f=worker();f.body=vec![SirStmt::Return(Some(binary(op,SirExpr::Var(1),SirExpr::Int(1))))];
+            assert!(check_worker(&f).is_ok(),"{op:?}"); // subset, not a type or overflow proof
+        }
+        let mut p=program();let symbol=p.strings.len();p.strings.push("scope_worker".into());
+        let mut f=worker();f.body=vec![SirStmt::Return(Some(binary(BinOp::Div,SirExpr::Int(1),SirExpr::Int(0))))];
+        p.funcs.push(f);p.funcs[0].body=vec![SirStmt::Return(Some(SirExpr::StdCall {
+            func:StdFn::ScopedExecute {worker:symbol},args:vec![SirExpr::Int(0),SirExpr::Int(1)]}))];
+        assert!(candidate_preflight(&p,VerificationLimits::default()).is_err());
+        assert_eq!(crate::sir_verify::verify_program(&p).unwrap_err().code,"E0901");
     }
     #[test]
     fn worker_scalar_reads_require_entry_initialization_not_may_writes() {
@@ -497,7 +633,15 @@ mod tests {
             let limits=VerificationLimits::default();let mut left=limits.max_nodes;
             verify_run_site(p,caller,worker,args,limits,&mut left)
         };
+        assert!(check(&p,0,symbol,&args).is_err()); // nominal type is not an initialization fact
+        p.funcs[0].body.insert(0,SirStmt::Let {slot:1,init:SirExpr::Int(2)});
         assert!(check(&p,0,symbol,&args).is_ok());
+        let mut conditional=p.clone();conditional.funcs[0].body[0]=SirStmt::If {
+            cond:SirExpr::Bool(true),then_body:vec![SirStmt::Let {slot:1,init:SirExpr::Int(2)}],else_body:vec![]};
+        assert!(check(&conditional,0,symbol,&args).is_err());
+        let mut param=p.clone();param.funcs[0].body.remove(0);
+        param.funcs[0].params.push(("count".into(),Type::int(),1));
+        assert!(check(&param,0,symbol,&args).is_ok());
         for n in [0,1,64] {assert!(check(&p,0,symbol,&[SirExpr::Var(0),SirExpr::Int(n)]).is_ok());}
         for n in [-1,65,i64::MAX] {assert!(check(&p,0,symbol,&[SirExpr::Var(0),SirExpr::Int(n)]).is_err());}
         assert!(check(&p,0,usize::MAX,&args).is_err());
@@ -539,7 +683,28 @@ mod tests {
             let mut left=limits.max_nodes;verify_execute_site(p,0,worker,args,limits,&mut left)
         };
         let args=vec![SirExpr::Int(0),SirExpr::Var(slot)];
+        assert!(check(&p,symbol,&args).is_err()); // local metadata is not initialization
+        p.funcs[0].body.insert(0,SirStmt::Let {slot,init:SirExpr::Int(2)});
         assert!(check(&p,symbol,&args).is_ok());
+        // ABI integer parameters are entry facts too.
+        let mut param=p.clone();param.funcs[0].body.remove(0);
+        param.funcs[0].params.push(("count".into(),Type::int(),slot));
+        assert!(check(&param,symbol,&args).is_ok());
+        // Conditional, loop-only and late writes cannot establish an entry
+        // fact; unreachable reads are still checked rather than trusted.
+        for init in [
+            SirStmt::If {cond:SirExpr::Bool(true),then_body:vec![SirStmt::Let {slot,init:SirExpr::Int(2)}],else_body:vec![]},
+            SirStmt::While {cond:SirExpr::Bool(false),body:vec![SirStmt::Let {slot,init:SirExpr::Int(2)}]},
+            SirStmt::Assign {slot,val:SirExpr::Int(2)},
+            SirStmt::Let {slot,init:SirExpr::Bool(true)},
+        ] {
+            let mut bad=p.clone();bad.funcs[0].body[0]=init;
+            assert!(check(&bad,symbol,&args).is_err());
+        }
+        let mut bad=p.clone();bad.funcs[0].body.insert(0,SirStmt::Expr(SirExpr::Int(0)));
+        assert!(check(&bad,symbol,&args).is_err());
+        let mut left=0;
+        assert!(verify_execute_site(&p,0,symbol,&args,limits,&mut left).is_err());
         // Range errors are reported by the runtime, not accepted as proof of
         // a bounded dynamic value by this syntax-only preflight.
         assert!(check(&p,symbol,&[SirExpr::Int(-1),SirExpr::Int(65)]).is_ok());
@@ -565,6 +730,37 @@ mod tests {
             func:StdFn::ScopedExecute {worker:symbol},args:vec![SirExpr::Int(0),SirExpr::Int(2)]}))];
         let limits=VerificationLimits::default();
         assert!(candidate_preflight(&p,limits).is_ok());
+        for idx in [0,1] {
+            let mut bad=p.clone();bad.funcs[idx].is_pure=true;
+            assert!(candidate_preflight(&bad,limits).is_err()); // executor and worker are effectful
+        }
+        let mut transitive=p.clone();
+        let mut wrapper=transitive.funcs[0].clone();wrapper.name="wrapper".into();wrapper.is_pure=false;
+        wrapper.body=vec![SirStmt::If {cond:SirExpr::Bool(false),then_body:vec![SirStmt::Expr(SirExpr::Call {
+            func_name:"main".into(),args:vec![]})],else_body:vec![]}];
+        transitive.funcs.push(wrapper);
+        let mut root=transitive.funcs[2].clone();root.name="root".into();
+        root.body=vec![SirStmt::Return(Some(SirExpr::Call {func_name:"wrapper".into(),args:vec![]}))];
+        transitive.funcs.push(root);
+        assert!(candidate_preflight(&transitive,limits).is_ok());
+        transitive.funcs[3].is_pure=true;
+        assert!(candidate_preflight(&transitive,limits).is_err()); // transitive, even through dead branch
+        transitive.funcs[3].is_pure=false;
+        transitive.funcs[2].body.push(SirStmt::Expr(SirExpr::Call {func_name:"root".into(),args:vec![]}));
+        assert!(candidate_preflight(&transitive,limits).is_ok()); // recursive graph terminates
+        transitive.funcs[2].is_pure=true;
+        assert!(candidate_preflight(&transitive,limits).is_err());
+        let mut unknown=p.clone();unknown.funcs[0].body.insert(0,SirStmt::Expr(SirExpr::Call {func_name:"missing".into(),args:vec![]}));
+        assert!(candidate_preflight(&unknown,limits).is_err());
+        let mut with_local=p.clone();
+        let local=with_local.funcs[0].locals.len();
+        with_local.funcs[0].locals.push(LocalSlot {name:"initial".into(),ty:Type::int(),qword_count:1});
+        with_local.funcs[0].body=vec![SirStmt::Let {slot:local,init:SirExpr::Int(7)},
+            SirStmt::If {cond:SirExpr::Bool(false),then_body:vec![SirStmt::Return(Some(SirExpr::StdCall {
+                func:StdFn::ScopedExecute {worker:symbol},args:vec![SirExpr::Var(local),SirExpr::Int(2)]}))],else_body:vec![]}];
+        assert!(candidate_preflight(&with_local,limits).is_ok());
+        with_local.funcs[0].body.remove(0);
+        assert!(candidate_preflight(&with_local,limits).is_err()); // unreachable != initialized
         // A syntactic candidate remains unusable at every optimizer tier and
         // in mandatory verification; it does not assert a lifetime proof.
         assert_eq!(verify(&p,limits).unwrap_err().code,"E0901");
@@ -640,6 +836,19 @@ mod tests {
             p.funcs.push(unrelated);
             assert_eq!(verify(&p,VerificationLimits::default()).unwrap_err().code,"E0901","{func:?}");
         }
+    }
+    #[test]
+    fn whole_program_preflight_charges_functions_and_all_parameters_globally() {
+        let mut p=program();p.funcs[0].body.clear();
+        p.funcs[0].params=vec![("v".into(),Type::int(),0);4];
+        let mut second=p.funcs[0].clone();second.name="other".into();p.funcs.push(second);
+        let low=VerificationLimits {max_nodes:9,max_depth:256};
+        // Each function fits the old individual cap, and neither queues a
+        // body task, but together their function/parameter scans exceed fuel.
+        assert!(verify(&p,low).is_err());
+        assert!(candidate_preflight(&p,low).is_err());
+        assert!(verify(&p,VerificationLimits {max_nodes:10,max_depth:256}).is_ok());
+        assert!(candidate_preflight(&p,VerificationLimits {max_nodes:100,max_depth:256}).is_ok());
     }
     #[test]
     fn rejects_parallel_and_async_nodes_and_work_exhaustion() {
