@@ -10,7 +10,6 @@ import mmap
 import os
 import signal
 import sys
-import time
 
 signal.signal(signal.SIGCHLD, signal.SIG_DFL)
 class Registers(ctypes.Structure):
@@ -83,18 +82,20 @@ try:
             ptrace(24, pid)
         else:
             ptrace(24, pid, 0 if sig in (signal.SIGSTOP, signal.SIGTRAP) else sig)
-    deadline = time.monotonic() + 5
-    while True:
-        try:
-            reaped, status = os.waitpid(worker_pid, os.WNOHANG)
-        except ChildProcessError:
-            reaped = 0  # wait for reparenting to this subreaper
-        if reaped:
-            worker_reaped = True
-            assert reaped == worker_pid and os.WIFEXITED(status) and os.WEXITSTATUS(status) == 1
-            break
-        assert time.monotonic() < deadline, 'worker kept spinning after parent death'
-        time.sleep(0.005)
+    # waitpid(parent) returned only after Linux reparented its children to this
+    # subreaper. Block on the exact worker instead of sleep-polling; SIGALRM
+    # bounds a broken gate and raises into the cleanup path.
+    def timed_out(signum, frame):
+        raise TimeoutError('worker did not exit after parent death')
+    previous_alarm = signal.signal(signal.SIGALRM, timed_out)
+    signal.alarm(5)
+    try:
+        reaped, status = os.waitpid(worker_pid, 0)
+        worker_reaped = True
+        assert reaped == worker_pid and os.WIFEXITED(status) and os.WEXITSTATUS(status) == 1
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous_alarm)
     assert load(owner) == 0  # callback never started
 finally:
     if not parent_reaped:

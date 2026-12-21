@@ -76,6 +76,26 @@ assert join(None, 0) == 0
 assert join(None, 1) == -errno.EINVAL
 assert join(None, -1) == -errno.EINVAL
 assert join(None, 65) == -errno.EINVAL
+# The full 64-slot table must stay within its exact bounds. Sentinel qwords
+# on both sides catch incorrect scale, off-by-one writes, or scanning slot 64.
+# Only three real children are needed: the boundary case is table length, not
+# a requirement that the host can concurrently fork 64 processes.
+guarded = entries(0x12345678, *([0] * 64), 0x23456789)
+base = ctypes.addressof(guarded) + ctypes.sizeof(ctypes.c_longlong)
+assert join(base, 64) == 0
+assert guarded[0] == 0x12345678 and guarded[65] == 0x23456789
+first, middle, last = spawn(), spawn(7), spawn()
+guarded[1], guarded[32], guarded[64] = first, middle, last
+guarded[2] = -9  # first error wins, but later children still must be reaped
+assert join(base, 64) == -errno.EINVAL
+assert guarded[0] == 0x12345678 and guarded[65] == 0x23456789
+assert guarded[1] == 0 and guarded[2] == -9 and guarded[32] == 0 and guarded[64] == 0
+for child in (first, middle, last):
+    try:
+        os.waitpid(child, os.WNOHANG)
+        raise AssertionError('exact child was not reaped')
+    except ChildProcessError:
+        pass
 x = entries(0)
 assert join(ctypes.addressof(x) + 1, 1) == -errno.EINVAL
 assert registered_fork(None) == -errno.EINVAL

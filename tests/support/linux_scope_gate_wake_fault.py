@@ -1,7 +1,9 @@
-"""Skip the starter's gate FUTEX_WAKE and verify timeout-based progress.
+"""Skip the starter's gate FUTEX_WAKE and check completion.
 
 The starter forks real children and joins them. Only the parent's wake is
-injected; the child FUTEX_WAIT operations are real.
+injected; child FUTEX_WAIT calls are real when reached. The scheduling delay
+below does not prove a child was actually sleeping when wake was skipped, so
+this fixture alone cannot prove timeout-based recovery from a lost wake.
 """
 import ctypes
 import errno
@@ -73,8 +75,8 @@ try:
                 if regs.orig_rax == 57:
                     forks += 1
                     if forks == 2:
-                        # Keep the gate pending long enough for the first
-                        # real worker to enter at least one timed wait.
+                        # Give the first worker an opportunity to wait, but
+                        # do not assume scheduling makes this deterministic.
                         time.sleep(0.05)
                 elif regs.orig_rax == 202 and regs.rsi == 1:
                     assert (regs.rdi, regs.rdx, regs.r10) == (owner + 4, 0x7fffffff, 0)

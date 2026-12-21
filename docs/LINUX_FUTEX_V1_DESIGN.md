@@ -63,6 +63,25 @@ wait is pending. A private mapping inherited by fork is also not a shared word.
    Specify whether timeouts are supported and whether any operation retries.
    Wake count and integer ranges must be checked before entering the kernel.
 
+## Evidence required to open the gates
+
+The following are independent obligations. Passing the current syntactic
+candidate check, native fixtures, or even a full regression suite discharges
+none of them by itself:
+
+| Obligation | What a future implementation must establish |
+| --- | --- |
+| Word provenance and representation | Every participant derives from the same live, aligned, initialized shared 32-bit allocation; arbitrary integers, forged SIR, stale owners and writable byte aliases cannot become participants. |
+| Participant confinement | The whole transitive program prevents escape through return values, aggregates, calls, async/parallel work, untracked forks, raw addresses and unreachable or optimizer-created paths. A function-name check alone is insufficient. |
+| Exact lifetime and cleanup | Every created participant and outstanding operation ends before unmap or reuse on all normal and failure paths. The process model rules out competing reapers, changed SIGCHLD policy and stale/reused PID identity throughout the scope, not just at startup. |
+| Callback safety and progress policy | Worker arithmetic, stack, control flow and callback ABI are verified under the actual target; abnormal exit while another worker waits must not be described as recoverable or guaranteed to terminate. |
+| Compiler and target preservation | The verifier checks the actual transformed snapshot; effects, worker symbol binding, atomic ordering and cleanup survive every enabled O0–O3 transformation and cache path on each supported target. Backend/native tests supplement, not replace, that argument. |
+
+Changes that weaken a fail-closed gate must name the obligation they discharge,
+cover forged and unreachable SIR as well as source code, and explain why other
+obligations remain closed. In particular, a real child join or successful
+`munmap` does not establish that no untracked participant retained the word.
+
 ## Candidate implementation boundary: structured process scope
 
 A minimal useful extension could introduce a **new** effectful structured
@@ -150,26 +169,59 @@ call. It never returns the mapping or PID table; it publishes the final value to
 an exclusive output slot only after successful cleanup. Completed failures
 return a negative status without modifying the output. An unresolved PID
 terminates the process with status 103; unmap failure terminates it with 104.
+The private allocators also treat a successful mmap at address zero specially:
+zero is reserved as an owner sentinel, so they unmap it before returning
+`-ENOMEM`. If that cleanup reports any nonzero result they fail-stop with 104
+instead of silently losing an unrepresentable live mapping. A synthetic ptrace
+fixture exercises these branches by skipping both syscalls; it does not prove
+that a real zero-address mapping or cleanup occurred.
 This fail-stop behavior is private experimentation, not an agreed public API
 or crash recovery. The helper still assumes a proven confined callback, valid
 disjoint output, and no untracked processes, reapers, or SIGCHLD changes. It
-does not provide those proofs. An experimental internal `ScopedExecute` SIR
+does not provide those proofs. For review, its intended private state changes
+are:
+
+| Stage | Success | Failure or unresolved state |
+| --- | --- | --- |
+| Allocate | A live shared owner exists, but is not exposed. | Negative error returns with output unchanged. A zero-address mapping must first be unmapped; uncertain cleanup fail-stops. |
+| Start | Every successful fork has a recorded exact PID before the next fork; only a completed group opens the callback gate. | A partial start opens the abort gate; recorded children still require exact joins. A pre-start failure creates no participant. |
+| Join | Each exact, terminal child is reaped and its PID slot cleared. | EINTR retries; a failed, mismatched or nonterminal result retains the slot. The helper fails closed if any slot remains unresolved, even when another error is already known. |
+| Release and publish | After all slots are clear, unmap succeeds; only then may a successful result be written. | Unmap failure fail-stops; a completed worker/start error returns only after successful unmap and never publishes output. |
+
+These transitions depend on the external confinement and exclusivity
+assumptions above. In particular, a cleared PID table does not prove that an
+untracked child lacks the mapping, and neither the timeout nor fail-stop is a
+cancellation protocol.
+
+An experimental internal `ScopedExecute` SIR
 variant calls this helper with initial value and participant count and returns a
 u32 value or negative errno, without passing an owner or output pointer in SIR.
 Its worker is named by a string-table symbol; only test-only emission can reach
 it. Mandatory SIR verification rejects it even without reserved type metadata,
 including unreachable code and O0–O3, and it is absent from source resolution.
-A separate bounded optimizer fence rejects direct reserved scope metadata and
-reserved scope operations, including operation-only malformed SIR and unreachable
-nested expressions, before any optimizer tier runs. Exhausting its scan budget
-also rejects; it is not a verifier or proof of optimization preservation. Effect analysis treats
+A separate bounded optimizer fence rejects reserved scope metadata, including
+nested types and unused struct fields, and reserved scope operations, including
+operation-only malformed SIR and unreachable nested expressions, before any
+optimizer tier runs. Exhausting its scan or type-depth budget also rejects; it
+is not a verifier or proof of optimization preservation. Effect analysis treats
 create, run, and complete-scope operations as possibly allocating, and
 propagates this conservatively to callers; the shared-word operations are also
 memory-effect barriers. Native fixtures
 exercise a one-word CAS/futex mutex across four processes (800 total
 increments), invalid inputs and unrelated children. Injected mmap, each fork,
-wait4, combined fork/wait4 and munmap failures test cleanup and fail-stop paths;
-they do not substitute for compiler proof or actual syscall side effects.
+repeated wait4 EINTR, combined fork/wait4 and munmap failures test cleanup and
+fail-stop paths. A synthetic `rt_sigaction` error or impossible positive result
+is rejected before any fork, followed by real unmap without publishing output;
+the positive-result test skips the syscall and leaves its output unwritten.
+Additional synthetic exact-wait returns cover zero, an unexpected
+PID and stopped/continued statuses: none may clear the PID or release the owner,
+and a subsequent real wait must reap the same child. A pipe holds that child
+alive until the first join has returned and both retained values are checked;
+no sleep-based timing assumption is needed. The native invalid-status test
+likewise holds a real participant until its checks finish. The trace also observes
+that the private result slot has not
+been published immediately before cleanup or at fail-stop; it does not substitute
+for compiler proof or actual syscall side effects.
 Neither raw callback addresses nor the PID table are exposed through source or SIR.
 They are deliberately absent from the source intrinsic catalog. An internal
 `ScopedRun { worker }` variant records an index into the program string table
@@ -228,21 +280,36 @@ direct first operand of the five word-access operations; it rejects user calls,
 other intrinsics, aggregate locals, async and parallel constructs. Its scalar
 read subset permits ABI parameters and locals initialized by an unconditional
 literal-only entry prefix; writes later in a branch or loop do not establish a
-readable fact. This deliberately narrow rule is not general control-flow or
-participant-provenance validation. Ordinary SIR calls to a candidate worker
+readable fact. Worker expressions also reject division, safe division,
+remainder and shifts syntactically, even with apparently safe or forged
+intervals and in unreachable branches. This avoids relying on unproven
+cross-tier division/shift behavior; it does not prove overflow, typing, loop
+termination, or the arithmetic semantics of the remaining operators. These
+rules are not general control-flow or participant-provenance validation.
+Ordinary SIR calls to a candidate worker
 are also rejected, including in unreachable code.
 A separate bounded run-site preflight checks the string-table symbol, unique worker
-name, candidate signature/body, a direct nominal owner local, and a literal or
-integer-local worker count. It does not prove that the owner local is initialized,
-exclusive, live, or genuinely created by the allocator; its dynamic count is
-still checked by the runtime. A corresponding `ScopedExecute` site preflight
-requires direct integer operands and the same uniquely named confined worker;
-the runtime checks numeric ranges. A separate bounded whole-program candidate
-preflight recognizes this narrow shape, rejects ordinary calls to workers,
-rejects other intrinsics and parallel/async constructs even in unreachable
-functions, and checks nested type metadata for hidden owner/participant types.
-The mandatory participant preflight runs this extra check, but its result is
-deliberately not a proof receipt and cannot open either gate: the original
+name, candidate signature/body, a direct nominal owner local, and a bounded
+literal or entry-initialized integer-local worker count. It does not prove that
+the owner local is initialized, exclusive, live, or genuinely created by the
+allocator; its dynamic count is still checked by the runtime. A corresponding `ScopedExecute` site preflight requires literal operands or
+direct integer locals initialized as ABI parameters or in a literal-only
+entry prefix, plus the same uniquely named confined worker. It checks even
+unreachable sites; conditional, loop-only and later assignments do not grant
+entry facts. The runtime checks numeric ranges. This operand subset does not
+validate all other scalar reads or control flow in the caller. A separate bounded
+whole-program candidate preflight builds a body-derived reverse call graph and
+rejects `pure` metadata on workers, scope executors and transitive callers,
+including through unreachable calls and cycles; unknown or ambiguous callees
+reject. This is not a general effect proof or optimizer-preservation proof. The
+preflight also rejects ordinary calls to workers, other intrinsics and
+parallel/async constructs even in unreachable functions, and checks nested
+type metadata for hidden owner/participant types.
+The whole-program preflight charges each function and parameter against one
+global traversal budget, including empty functions, before scanning their
+metadata; exhausting that budget rejects the candidate. The mandatory
+participant preflight runs this extra check, but its result is deliberately
+not a proof receipt and cannot open either gate: the original
 strict whole-program gate and unconditional type rejection still follow it.
 This is only a necessary syntactic condition: it does not establish participant
 provenance, a valid structured entry, scope lifetime, initialization, arithmetic safety,
@@ -253,14 +320,22 @@ The native tests in `tests/support/linux_scope_*_native.py` run the emitted
 x86-64 machine code in separate test processes. They exercise a shared mapping
 across fork, a real blocked wait/wake, a real interrupted wait, atomic values,
 exact-child wait, an unrelated child, interrupted wait4, and real SIGCHLD
-settings. Injected failures check fork registration, checked allocation and
+settings. The unrelated child is observed as exited via `waitid(..., WNOWAIT)`
+before the exact join, so the test does not depend on a sleep or accidentally
+consume its status. Injected failures check fork registration, checked allocation and
 unmap failure ownership, and the futex opcode, arguments and EINTR policy;
 they are not real syscall side effects. The owner-failure fixture also retries
 a real unmap after the injected failure. Separate native fixtures combine
 registered workers, shared atomic operations and exact joins, including a
 four-process mutex whose test-only machine-code callback calls the futex word
-helpers. Other fixtures check startup fork failures, a lost wake, reparenting,
-and retention on invalid PID and abnormal child exit. A private,
+helpers. The separate lifecycle fixture coordinates worker readiness with a
+bounded blocking pipe read after real shared CAS operations, not sleep-polling.
+Other fixtures check startup fork failures, completion with the startup wake
+skipped, reparenting, and retention on invalid PID and abnormal child exit. The
+skipped-wake fixture does not establish that a child was already sleeping when
+the wake was skipped; it is not proof of timed-wait recovery. The parent-death fixture
+uses an exact blocking wait with an alarm-bound failure path rather than
+sleep-polling; it tests only the startup gate, not general crash recovery. A private,
 test-only x86-64 emitter fixture bypasses the verifier to exercise word-call
 register marshalling and confirms public emission rejects the forged program.
 A second private emitter fixture reorders the function vector, runs the
