@@ -55,7 +55,7 @@ jobs:
           status=0
           cargo test --test linux_cwd_uname_tests 2>&1 | tee /tmp/cwd-tests.log || status=$?
           if [ "$status" -ne 0 ]; then
-            grep -E "^failures:|^ +[a-zA-Z_:]+ \.\.\. FAILED|panicked at|test result:|^error" /tmp/cwd-tests.log | head -60 | sed 's/^/::error::/'
+            grep -E "^failures:|^ +\S+ \.\.\. FAILED|panicked at|test result:|^error" /tmp/cwd-tests.log | head -60 | sed 's/^/::error::/'
             exit "$status"
           fi
       - name: Harness classification self-test
