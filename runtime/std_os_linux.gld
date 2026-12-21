@@ -1020,6 +1020,73 @@ fn __std_os_linkat_bytes(olddir: DirFd, oldpath: &[u8], newdir: DirFd, newpath: 
     return Ok(0)
 }
 
+// Working directory and system identification: bounded, checked output
+// records with no raw syscall escape. getcwd publishes the NUL-terminated
+// absolute path and returns the kernel's total byte count (path plus the
+// trailing NUL); the kernel never truncates, so an undersized buffer is an
+// ERANGE error instead of a partial path. Buffer policy is local: at least
+// 2 bytes (any path plus NUL) and at most PATH_MAX (4096), otherwise
+// -ERANGE/-ENAMETOOLONG before the syscall. Both queries retry EINTR.
+fn __std_os_getcwd_bytes(out: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let cap = len(out)
+    if cap < 2 { return Err(-34) }
+    if cap > 4096 { return Err(-36) }
+    let n = host_getcwd(out)
+    if n < 0 { return Err(n) }
+    if n < 2 or n > cap { return Err(-22) }
+    return Ok(n)
+}
+
+// Linux x86-64 struct utsname: six fixed65-byte NUL-terminated slots
+// (sysname, nodename, release, version, machine, domainname) = 390 bytes.
+// uname_bytes refuses smaller buffers locally (-EINVAL) because the kernel
+// writes the full record blindly; larger buffers keep their untouched tail.
+// The typed UtsField observers are pure layout readers meaningful only
+// after a successful uname_bytes; a slot outside the buffer is -1/0.
+enum UtsField { Sysname, Nodename, Release, Version, Machine, Domainname }
+fn __std_os_uname_bytes(out: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let cap = len(out)
+    if cap < 390 { return Err(-22) }
+    let status = host_uname(out)
+    if status < 0 { return Err(status) }
+    return Ok(390)
+}
+fn __std_os_uname_slot(field: UtsField) -> int {
+    let slot = match field {
+        UtsField::Sysname => 0,
+        UtsField::Nodename => 1,
+        UtsField::Release => 2,
+        UtsField::Version => 3,
+        UtsField::Machine => 4,
+        UtsField::Domainname => 5,
+    }
+    return slot
+}
+fn __std_os_uname_field_len(out: &[u8], field: UtsField) -> int {
+    __std_os_linux_file_guard()
+    let start = __std_os_uname_slot(field) * 65
+    if start + 65 > len(out) { return -1 }
+    let mut n = 0
+    while n < 65 {
+        if out[start + n] == u8(0) { return n }
+        n = n + 1
+    }
+    return -1
+}
+fn __std_os_uname_field_equals(out: &[u8], field: UtsField, expected: &[u8]) -> int {
+    __std_os_linux_file_guard()
+    let n = __std_os_uname_field_len(out, field)
+    if n < 0 { return 0 }
+    if n != len(expected) { return 0 }
+    let start = __std_os_uname_slot(field) * 65
+    for i in 0..n {
+        if out[start + i] != expected[i] { return 0 }
+    }
+    return 1
+}
+
 // Typed Linux x86-64 clock access. The kernel timespec ABI is two signed
 // 64-bit words; decode from initialized byte storage rather than exposing a
 // syscall pointer or relying on an unchecked struct overlay.

@@ -1095,6 +1095,8 @@ pub fn std_fn_irq_violation(sfn: StdFn) -> Option<&'static str> {
         StdFn::HostReadlink => Some("Linux readlinkat path query syscall"),
         StdFn::HostSymlink => Some("Linux symlinkat filesystem publication syscall"),
         StdFn::HostLinkat => Some("Linux linkat hardlink publication syscall"),
+        StdFn::HostGetcwd => Some("Linux getcwd working-directory query syscall"),
+        StdFn::HostUname => Some("Linux uname system information query syscall"),
         StdFn::HostPollOne | StdFn::HostPollMany => Some("blocking Linux readiness syscall (`ppoll`)"),
         StdFn::HostXattrGet | StdFn::HostXattrSet | StdFn::HostXattrList | StdFn::HostXattrRemove => Some("Linux descriptor xattr syscall"),
         StdFn::HostInotifyOpen | StdFn::HostInotifyAdd | StdFn::HostInotifyRemove => Some("Linux inotify syscall"),
