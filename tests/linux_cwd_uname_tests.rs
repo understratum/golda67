@@ -501,4 +501,60 @@ fn main() -> int {
             std::fs::remove_dir_all(&root).unwrap();
         }
     }
+
+    /// Disconnected working directory (PR #139 review): after chroot the
+    /// kernel getcwd reports the fs/d_path.c marker "(unreachable)/...",
+    /// which is not an absolute path. The wrapper keeps its absolute-path
+    /// guarantee by rejecting the marker with -ENOENT, and the caller's
+    /// buffer must stay untouched (transactional staging: kernel bytes
+    /// reach `out` only after every check passes). The harness also
+    /// records a raw getcwd probe proving this environment really
+    /// produces the marker, so a kernel change is visible in the report.
+    #[test]
+    fn unreachable_cwd_rejected_with_untouched_buffer_all_tiers() {
+        for tier in TIERS {
+            let root = temp_root(&format!("unreach-{tier:?}"));
+            let source = r#"
+fn main() -> int {
+    let mut gbuf: [u8;4096] = [u8(170);4096]
+    match std.os.getcwd_bytes(&mut gbuf) {
+        Ok(_) => return 20,
+        Err(e) => { if e != -2 { return 21 } },
+    }
+    let mut i = 0
+    while i < 4096 {
+        if i < 0 { return 23 }
+        if gbuf[i] != u8(170) { return 22 }
+        i = i + 1
+    }
+    return 0
+}
+"#;
+            let artifact = compile(source, tier, TargetOs::LinuxX86_64)
+                .unwrap_or_else(|e| panic!("{tier:?}: {e:?}"));
+            let exe = root.join(format!("exe-{tier:?}"));
+            let report = root.join(format!("report-{tier:?}.json"));
+            std::fs::write(&exe, artifact.bytes).unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let output = Command::new("python3")
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/linux_cwd_unreachable.py"))
+                .arg("--exe").arg(&exe)
+                .arg("--report").arg(&report)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(), Some(0),
+                "{tier:?}: harness stdout={:?} stderr={}",
+                output.stdout, String::from_utf8_lossy(&output.stderr));
+            let text = std::fs::read_to_string(&report).unwrap();
+            assert!(
+                text.contains("\"marker_ok\": true"),
+                "{tier:?}: environment must yield the disconnected marker: {text}");
+            assert!(
+                text.contains("\"exit\": 0"),
+                "{tier:?}: wrapper must reject with -ENOENT and an untouched buffer: {text}");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
 }

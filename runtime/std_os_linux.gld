@@ -1020,6 +1020,20 @@ fn __std_os_linkat_bytes(olddir: DirFd, oldpath: &[u8], newdir: DirFd, newpath: 
     return Ok(0)
 }
 
+// fs/d_path.c disconnected-cwd marker: "(unreachable)/" (14 bytes).
+fn __std_os_path_is_unreachable(buf: &[u8], n: int) -> int {
+    if n < 14 { return 0 }
+    let marker: [u8; 14] = [u8(40), u8(117), u8(110), u8(114), u8(101), u8(97), u8(99), u8(104), u8(97), u8(98), u8(108), u8(101), u8(41), u8(47)]
+    let mut i = 0
+    while i < 14 {
+        if i < 0 { return 0 }
+        if i >= len(buf) { return 0 }
+        if buf[i] != marker[i] { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
 // Working directory and system identification: bounded, checked output
 // records with no raw syscall escape. getcwd publishes the NUL-terminated
 // absolute path and returns the kernel's total byte count (path plus the
@@ -1027,21 +1041,42 @@ fn __std_os_linkat_bytes(olddir: DirFd, oldpath: &[u8], newdir: DirFd, newpath: 
 // ERANGE error instead of a partial path. Buffer policy is local: at least
 // 2 bytes (any path plus NUL) and at most PATH_MAX (4096), otherwise
 // -ERANGE/-ENAMETOOLONG before the syscall. Both queries retry EINTR.
+// Transactional publish: kernel bytes land in a private staging buffer and
+// reach `out` only after every check passes, so `out` is unchanged on every
+// Err - even a hypothetical kernel partial write on a faulting destination
+// never reaches the caller. The absolute-path guarantee holds
+// unconditionally: a disconnected working directory (kernel marker
+// "(unreachable)/..." after chroot) is rejected with -ENOENT instead of
+// being published.
 fn __std_os_getcwd_bytes(out: &mut [u8]) -> Result[int, int] {
     __std_os_linux_file_guard()
     let cap = len(out)
     if cap < 2 { return Err(-34) }
     if cap > 4096 { return Err(-36) }
-    let n = host_getcwd(out)
+    let mut stage: [u8; 4096] = [u8(0); 4096]
+    let n = host_getcwd(&mut stage)
     if n < 0 { return Err(n) }
-    if n < 2 or n > cap { return Err(-22) }
+    if n < 2 { return Err(-22) }
+    if n > cap { return Err(-34) }
+    if __std_os_path_is_unreachable(&stage, n) != 0 { return Err(-2) }
+    let mut i = 0
+    while i < n {
+        if i < 0 { return Err(-22) }
+        if i >= len(out) { return Err(-22) }
+        if i >= 4096 { return Err(-22) }
+        out[i] = stage[i]
+        i = i + 1
+    }
     return Ok(n)
 }
 
 // Linux x86-64 struct utsname: six fixed65-byte NUL-terminated slots
 // (sysname, nodename, release, version, machine, domainname) = 390 bytes.
-// uname_bytes refuses smaller buffers locally (-EINVAL) because the kernel
-// writes the full record blindly; larger buffers keep their untouched tail.
+// uname_bytes refuses smaller buffers locally (-EINVAL) before the syscall,
+// then stages the record in a private buffer: `out` is written only after
+// the kernel reports success, so it is unchanged on every Err - even a
+// hypothetical kernel partial write on a faulting destination never
+// reaches the caller. Larger buffers keep their untouched tail.
 // The typed UtsField observers are pure layout readers meaningful only
 // after a successful uname_bytes; a slot outside the buffer is -1/0.
 enum UtsField { Sysname, Nodename, Release, Version, Machine, Domainname }
@@ -1049,8 +1084,16 @@ fn __std_os_uname_bytes(out: &mut [u8]) -> Result[int, int] {
     __std_os_linux_file_guard()
     let cap = len(out)
     if cap < 390 { return Err(-22) }
-    let status = host_uname(out)
+    let mut stage: [u8; 390] = [u8(0); 390]
+    let status = host_uname(&mut stage)
     if status < 0 { return Err(status) }
+    let mut i = 0
+    while i < 390 {
+        if i < 0 { return Err(-22) }
+        if i >= len(out) { return Err(-22) }
+        out[i] = stage[i]
+        i = i + 1
+    }
     return Ok(390)
 }
 fn __std_os_uname_slot(field: UtsField) -> int {

@@ -236,13 +236,30 @@ bytes (any path plus NUL) or `-ERANGE`, at most PATH_MAX (4096) bytes or
 `-ENAMETOOLONG`, and a successful call must report `2 <= n <= len(out)`.
 `[T; 0]` output is unreachable from source (Golda rejects it).
 
+The publish is transactional: kernel bytes land in a private staging
+buffer and are copied into `out` only after every check passes, so `out`
+is unchanged on every `Err` — even a hypothetical kernel partial write
+toward a faulting destination never reaches the caller. Because the
+published bytes must be an absolute path, a disconnected working
+directory — the kernel's `"(unreachable)/..."` marker (`fs/d_path.c`)
+when the cwd lies outside the process root after `chroot` — is rejected
+with `-ENOENT` instead of being published, so the absolute-path
+guarantee holds unconditionally. The regression test reproduces the real
+user+mount-namespace + chroot case through a test-only harness
+(`tests/support/linux_cwd_unreachable.py`) that also records a raw
+getcwd probe proving the environment yields the marker.
+
 `uname_bytes(out)` publishes exactly the390-byte Linux x86-64
 `struct utsname` — six fixed65-byte NUL-terminated slots
 (sysname, nodename, release, version, machine, domainname) — and returns
 `Ok(390)`. Because the kernel writes the fixed record blindly, buffers
 below390 bytes are rejected locally with `-EINVAL` before the syscall;
-larger buffers keep everything past byte390 untouched, and the buffer is
-untouched on error. The typed observers read the record without exposing
+larger buffers keep everything past byte390 untouched. The publish is
+transactional here as well: the kernel writes the record into a private
+staging buffer and `out` is copied only after the kernel reports
+success, so `out` is unchanged on every `Err` without relying on any
+assumption about kernel partial-fault writes. The typed observers read
+the record without exposing
 the raw layout arithmetic: `uname_field_len(out, field)` returns the
 length of one `UtsField` slot (`-1` when the slot does not fit the buffer
 or holds no NUL within65 bytes) and `uname_field_equals(out, field,
@@ -263,7 +280,9 @@ observers (the `utsname` layout is Linux-specific). Tests:
 `tests/linux_cwd_uname_tests.rs` — native O0–O3 exact-path roundtrip,
 buffer bounds with untouched sentinels, the fixed390-byte record and
 field layout, source-level type/arity negatives, raw-SIR intrinsic
-arity/type/target/lifetime negatives and injected EINTR retry policy.
+arity/type/target/lifetime negatives, injected EINTR retry policy and
+the disconnected-cwd `(unreachable)` rejection with an untouched buffer
+at O0–O3 (real namespace+chroot harness).
 
 ## Safe wrapper roadmap
 
