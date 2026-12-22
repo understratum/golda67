@@ -130,6 +130,45 @@ presented as a predicate check by itself. These choices remain a proposal until
 source and SIR contracts, lowering, failure handling and real concurrent tests
 are implemented together.
 
+## Experimental clone-time pidfd alternative
+
+The PID-reuse and competing-reaper obligations motivate a separate, **not yet
+integrated** Linux x86-64 experiment. `__rt_scope_clone_pidfd_registered`
+uses the legacy x86-64 `clone(CLONE_PIDFD | SIGCHLD, NULL, &pidfd, NULL,
+NULL)` ABI to obtain a pidfd atomically with child creation, rather than
+calling `pidfd_open` after fork. A later `pidfd_open(pid)` alone is not an
+identity proof: another reaper can consume the original child before that
+lookup and the integer PID can be recycled. The clone helper records the PID
+before publishing the fd. An injected positive clone result with an unwritten
+fd or impossible PID is unresolved, not a successful start; the PID slot and
+any nonnegative fd are retained rather than silently losing known resources.
+
+`__rt_scope_wait_pidfd_exact` uses `waitid(P_PIDFD, fd, ..., WEXITED, NULL)`
+with a private `siginfo` record. It retries EINTR, initializes all inspected
+fields to non-success sentinels on every attempt, and accepts only an exact
+PID, SIGCHLD, CLD_EXITED and exit code zero. A competing reaper yields an
+error such as ECHILD, never a successful join. Neither helper closes the fd or
+implements the surrounding table, startup gate, callback, cleanup or public
+API. In particular, an abnormal exit or mismatch may already have been
+consumed by `waitid`; returning an error is deliberately ambiguous and must
+not be interpreted as a retryable live child or as permission to free an
+owner. These experimental helpers are not connected to `ScopedExecute`.
+
+Clone-time pidfd support and `waitid(P_PIDFD)` require suitable Linux kernel
+versions and may be denied by seccomp or other policy. There is currently no
+fallback or negotiated public feature gate. Safe use still requires proving
+exclusive, live pidfd ownership (including that no unrelated code closes and
+reuses the descriptor), exact registration, stable SIGCHLD semantics,
+participant confinement, callback ABI, full cleanup, and progress policy.
+A tracer can fabricate an entire valid record or descriptor; the sentinel
+checks do not make a hostile syscall interceptor trustworthy. Native fixtures
+exercise real clone-time pidfd creation, close-on-exec, exact wait, abnormal
+exit and an already-reaped child; bounded ptrace fixtures test unwritten and
+partially written synthetic results, EINTR reset, and incorrect fields. These
+are evidence for these private helpers only, not a proof of a complete scope.
+Recognized missing kernel or sandbox support is reported as a test skip, not a
+passing runtime result.
+
 ## Internal building blocks, not a public contract
 
 `src/host_runtime_x86.rs` can emit a SIGCHLD-disposition preflight,
