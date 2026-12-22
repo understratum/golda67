@@ -104,6 +104,18 @@ PATHS = {
  'PIDFD_OPEN': ('W', 'std.os.pidfd_open (kernel-dependent)', 'x86', 'N'),
  'PIDFD_SEND_SIGNAL': ('W', 'std.os.pidfd_send_signal', 'x86', 'N'),
  'SCHED_GETAFFINITY': ('I', 'scheduler worker count', 'x86', 'S'),
+ 'GETCPU': ('W', 'std.os.getcpu (CpuLocation, tcache=NULL, EINTR retry)', 'x86', 'Q'),
+ 'SYSINFO': ('W', 'std.os.sysinfo (fixed 112-byte record, private staging, EINTR retry)', 'x86', 'Q'),
+ 'TIMES': ('W', 'std.os.times (ProcessTimes ticks, errno-range decode, EINTR retry)', 'x86', 'Q'),
+ 'GETPRIORITY': ('W', 'std.os.getpriority (PriorityWhich closed set, nice = 20 - raw, EINTR retry)', 'x86', 'Q'),
+ 'IOPRIO_GET': ('W', 'std.os.ioprio_get (IoPrioWhich/IoPrioClass closed sets, packed decode, EINTR retry)', 'x86', 'Q'),
+ 'SCHED_GETSCHEDULER': ('W', 'std.os.sched_getscheduler (SchedPolicy closed set, reset_on_fork int 0/1, EINTR retry)', 'x86', 'Q'),
+ 'SCHED_GETPARAM': ('W', 'std.os.sched_getparam (4-byte priority record, private staging, EINTR retry)', 'x86', 'Q'),
+ 'SCHED_GET_PRIORITY_MAX': ('W', 'std.os.sched_get_priority_max (SchedPolicy closed set, EINTR retry)', 'x86', 'Q'),
+ 'SCHED_GET_PRIORITY_MIN': ('W', 'std.os.sched_get_priority_min (SchedPolicy closed set, EINTR retry)', 'x86', 'Q'),
+ 'SCHED_RR_GET_INTERVAL': ('W', 'std.os.sched_rr_get_interval (validated Timespec, EINTR retry)', 'x86', 'Q'),
+ 'SCHED_GETATTR': ('W', 'std.os.sched_getattr (56-byte sched_attr, flags=0, EINTR retry)', 'x86', 'Q'),
+ 'CAPGET': ('W', 'std.os.capget (version 3, 64 capabilities, EINTR retry)', 'x86', 'Q'),
 }
 
 # Restricted families are explicitly out of the current facade. These are
@@ -206,7 +218,7 @@ runtime-тестов до реализации; их contracts и evidence пр�
 `tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
 `tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;
 **P** `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs`;
-**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
+**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **Q** `tests/linux_sysinfo_sched_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
 **A** `tests/allocator_runtime_tests.rs`; **S** `src/par_threads_x86.rs`,
 `src/async_scheduler_x86.rs`, `tests/scheduler_runtime_regression_tests.rs`;
 **X** `src/codegen_x86_64.rs`, `tests/host_runtime_tests.rs`; **B**

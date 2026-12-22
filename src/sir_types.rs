@@ -161,16 +161,16 @@ impl<'a> Checker<'a> {
                                 }
                                 Ty::Int
                             }
-                            StdFn::HostGetcwd|StdFn::HostUname=>{
+                            StdFn::HostGetcwd|StdFn::HostUname|StdFn::HostGetcpu|StdFn::HostSysinfo|StdFn::HostTimes=>{
                                 match normalize(c[0]) {
                                     Ty::Slice(Some(Type::BitInt {signed:false,bits:8}),true)=>{},
                                     _=>return Err(err(self.f,"host output buffer requires a checked mutable u8 slice")),
                                 }
                                 Ty::Int
                             }
-                            StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostLstat|StdFn::HostReadlink|StdFn::HostGetrandom|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostRun|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostTimerfdGettime=>{
+                            StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostLstat|StdFn::HostReadlink|StdFn::HostGetrandom|StdFn::HostSchedGetparam|StdFn::HostSchedRrGetInterval|StdFn::HostSchedGetattr|StdFn::HostCapget|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostRun|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostTimerfdGettime=>{
                                 match normalize(c[1]) {
-                                    Ty::Slice(Some(Type::BitInt {signed:false,bits:8}),mutable) if !matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostReadlink|StdFn::HostGetrandom|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostTimerfdGettime)||mutable=>{},
+                                    Ty::Slice(Some(Type::BitInt {signed:false,bits:8}),mutable) if !matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostReadlink|StdFn::HostGetrandom|StdFn::HostSchedGetparam|StdFn::HostSchedRrGetInterval|StdFn::HostSchedGetattr|StdFn::HostCapget|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostTimerfdGettime)||mutable=>{},
                                     _=>return Err(err(self.f,"host bulk I/O requires a checked u8 slice with matching mutability")),
                                 }
                                 if matches!(func,StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom) {

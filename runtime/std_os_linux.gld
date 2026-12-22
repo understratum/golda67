@@ -1196,7 +1196,7 @@ fn __std_os_getrandom(out: &mut [u8], flags: GetrandomFlags) -> Result[int, int]
 // syscall pointer or relying on an unchecked struct overlay.
 enum Clock { Monotonic, Boottime, Realtime }
 struct Timespec { seconds: int, nanoseconds: int }
-fn __std_os_clock_word(bytes: &[u8], at: int[0..8]) -> int {
+fn __std_os_clock_word(bytes: &[u8], at: int[0..112]) -> int {
     let mut value = 0
     for i in 0..8 { value = value | (i64(bytes[at + i]) << (i * 8)) }
     return value
@@ -3056,4 +3056,362 @@ fn __std_os_timerfd_gettime(handle: TimerFd) -> Result[TimerValue, int] {
 }
 fn __std_os_timerfd_close(handle: TimerFd) -> Result[int, int] {
     return __std_os_close(handle.value)
+}
+
+// ---------------------------------------------------------------------------
+// Read-only system information and process/scheduler queries (stage 11).
+// Every operation below is a pure query: it never changes scheduling,
+// priority, capabilities or any other kernel state. All PID/ID arguments are
+// validated on the full 64-bit Golda int before any narrowing to the kernel
+// int: 0 means "current process" (or the caller's group/user for the
+// aggregate queries) and the accepted domain is 0..=2147483647 (INT_MAX);
+// anything outside is -EINVAL (-22) and never reaches the kernel, so no
+// silent truncation can alias another process. Errors are the negative
+// errno of the syscall (Result[T, int]); EINTR is retried inside the host
+// helpers because restarting an idempotent read-only query cannot
+// duplicate an effect. Fixed-size kernel records are staged privately by
+// the host helper and decoded here from initialized local byte storage;
+// inconsistent records (impossible code points, out-of-range fields,
+// impossible bit patterns) are reported as -EIO (-5), never clamped.
+// ---------------------------------------------------------------------------
+
+// getcpu: current CPU and NUMA node of the calling thread. The kernel
+// writes two u32 values (8 bytes); tcache is NULL (no user-space caching),
+// so the result is always a fresh kernel observation. Values are
+// non-negative u32 and fit the Golda int range directly.
+struct CpuLocation { cpu: int, node: int }
+fn __std_os_getcpu() -> Result[CpuLocation, int] {
+    __std_os_linux_file_guard()
+    let mut bytes: [u8; 8] = [u8(0); 8]
+    let status = linux_host_getcpu(&mut bytes)
+    if status < 0 { return Err(status) }
+    if status != 0 { return Err(-5) }
+    let cpu = __std_os_clock_word(&bytes, 0) & 4294967295
+    let node = (__std_os_clock_word(&bytes, 0) >> 32) & 4294967295
+    return Ok(new CpuLocation { cpu: cpu, node: node })
+}
+
+// sysinfo: the 112-byte struct sysinfo. Loads are unsigned fixed point with
+// 16 fractional bits (65536 == 1.00); memory fields are in units of
+// mem_unit bytes; uptime is seconds since boot. The helper stages the whole
+// record privately and publishes bytes only on success, so error paths
+// leave the caller's storage untouched.
+struct SysInfo {
+    uptime_seconds: int,
+    load1: int,
+    load5: int,
+    load15: int,
+    total_ram: int,
+    free_ram: int,
+    shared_ram: int,
+    buffer_ram: int,
+    total_swap: int,
+    free_swap: int,
+    processes: int,
+    total_high_memory: int,
+    free_high_memory: int,
+    memory_unit: int,
+    reserved: int,
+}
+fn __std_os_sysinfo() -> Result[SysInfo, int] {
+    __std_os_linux_file_guard()
+    let mut bytes: [u8; 112] = [u8(0); 112]
+    let status = linux_host_sysinfo(&mut bytes)
+    if status < 0 { return Err(status) }
+    if status != 0 { return Err(-5) }
+    let uptime_seconds = __std_os_clock_word(&bytes, 0) & 4294967295
+    let load1 = __std_os_clock_word(&bytes, 8) & 4294967295
+    let load5 = __std_os_clock_word(&bytes, 16) & 4294967295
+    let load15 = __std_os_clock_word(&bytes, 24) & 4294967295
+    let total_ram = __std_os_clock_word(&bytes, 32)
+    let free_ram = __std_os_clock_word(&bytes, 40)
+    let shared_ram = __std_os_clock_word(&bytes, 48)
+    let buffer_ram = __std_os_clock_word(&bytes, 56)
+    let total_swap = __std_os_clock_word(&bytes, 64)
+    let free_swap = __std_os_clock_word(&bytes, 72)
+    let processes = __std_os_clock_word(&bytes, 80) & 65535
+    let total_high_memory = __std_os_clock_word(&bytes, 88)
+    let free_high_memory = __std_os_clock_word(&bytes, 96)
+    let memory_unit = __std_os_clock_word(&bytes, 104) & 4294967295
+    let reserved = (__std_os_clock_word(&bytes, 104) >> 32) & 4294967295
+    return Ok(new SysInfo {
+        uptime_seconds: uptime_seconds, load1: load1, load5: load5, load15: load15,
+        total_ram: total_ram, free_ram: free_ram, shared_ram: shared_ram, buffer_ram: buffer_ram,
+        total_swap: total_swap, free_swap: free_swap, processes: processes,
+        total_high_memory: total_high_memory, free_high_memory: free_high_memory,
+        memory_unit: memory_unit, reserved: reserved,
+    })
+}
+
+// times: process CPU-time accounting in clock ticks (sysconf(_SC_CLK_TCK),
+// conventionally 100 Hz, but the unit is whatever the kernel reports; this
+// wrapper does not expose a ticks-per-second conversion). elapsed_ticks is
+// the raw kernel return value: because a legitimate elapsed value can be
+// exactly -1 after the tick counter wraps, the host helper returns the
+// errno encoding directly when the kernel reports failure; here a raw
+// return in [-4095,-1] is an errno, anything else is the elapsed count.
+// Field counters are unsigned clock_t values accumulated modulo 2^64; the
+// int result preserves their bit pattern exactly.
+struct ProcessTimes {
+    elapsed_ticks: int,
+    user_ticks: int,
+    system_ticks: int,
+    children_user_ticks: int,
+    children_system_ticks: int,
+}
+fn __std_os_times() -> Result[ProcessTimes, int] {
+    __std_os_linux_file_guard()
+    let mut bytes: [u8; 32] = [u8(0); 32]
+    let raw = linux_host_times(&mut bytes)
+    if raw >= -4095 and raw <= -1 { return Err(raw) }
+    let user_ticks = __std_os_clock_word(&bytes, 0)
+    let system_ticks = __std_os_clock_word(&bytes, 8)
+    let children_user_ticks = __std_os_clock_word(&bytes, 16)
+    let children_system_ticks = __std_os_clock_word(&bytes, 24)
+    return Ok(new ProcessTimes {
+        elapsed_ticks: raw, user_ticks: user_ticks, system_ticks: system_ticks,
+        children_user_ticks: children_user_ticks, children_system_ticks: children_system_ticks,
+    })
+}
+
+// getpriority: the raw kernel syscall returns 20 - nice in [1, 40] (so a
+// legitimate result can be 1..40 and -1 unambiguously means failure, ESRCH
+// for a nonexistent target). The facade converts to the conventional nice
+// range [-20, 19]. which selects the aggregate: Process (one thread),
+// ProcessGroup (lowest nice in the caller's group when who=0), or User
+// (lowest nice among the caller's real-uid processes when who=0). who=0 is
+// the caller itself for every selector. The kernel cannot return values
+// outside [1,40]; the host helper enforces that and the facade re-checks
+// before converting, mapping any violation to -EIO.
+enum PriorityWhich { Process, ProcessGroup, User }
+fn __std_os_priority_which(which: PriorityWhich) -> int {
+    return match which {
+        PriorityWhich::Process => 0,
+        PriorityWhich::ProcessGroup => 1,
+        PriorityWhich::User => 2,
+    }
+}
+fn __std_os_getpriority(which: PriorityWhich, who: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if who < 0 or who > 2147483647 { return Err(-22) }
+    let raw = linux_host_getpriority(__std_os_priority_which(which), who)
+    if raw >= -4095 and raw <= -1 { return Err(raw) }
+    if raw < 1 or raw > 40 { return Err(-5) }
+    return Ok(20 - raw)
+}
+
+// ioprio_get: packed I/O priority of the target aggregate. The kernel
+// encodes class in bits 13..15, an optional hint in bits 3..12 (only
+// meaningful for the idle class) and level in bits 0..2 (0 is the highest
+// level, 7 the lowest); classes are none=0, real-time=1, best-effort=2,
+// idle=3. The host helper rejects impossible successes (class none, or a
+// nonzero hint for a non-idle class) with -EIO before this wrapper decodes
+// the fields; the wrapper re-checks the class range before converting.
+enum IoPrioWhich { Process, ProcessGroup, User }
+enum IoPrioClass { None, RealTime, BestEffort, Idle }
+struct IoPrioInfo { class: IoPrioClass, level: int, hint: int }
+fn __std_os_ioprio_which(which: IoPrioWhich) -> int {
+    return match which {
+        IoPrioWhich::Process => 1,
+        IoPrioWhich::ProcessGroup => 2,
+        IoPrioWhich::User => 3,
+    }
+}
+fn __std_os_ioprio_class_valid(code: int) -> bool {
+    return code == 0 or code == 1 or code == 2 or code == 3
+}
+fn __std_os_ioprio_get(which: IoPrioWhich, who: int) -> Result[IoPrioInfo, int] {
+    __std_os_linux_file_guard()
+    if who < 0 or who > 2147483647 { return Err(-22) }
+    let raw = linux_host_ioprio_get(__std_os_ioprio_which(which), who)
+    if raw >= -4095 and raw <= -1 { return Err(raw) }
+    if raw < 0 or raw > 65535 { return Err(-5) }
+    let class_code = (raw >> 13) & 7
+    if not __std_os_ioprio_class_valid(class_code) { return Err(-5) }
+    let mut class = IoPrioClass::None
+    if class_code == 1 { class = IoPrioClass::RealTime }
+    if class_code == 2 { class = IoPrioClass::BestEffort }
+    if class_code == 3 { class = IoPrioClass::Idle }
+    let hint = (raw >> 3) & 1023
+    let level = raw & 7
+    if class != IoPrioClass::Idle and hint != 0 { return Err(-5) }
+    return Ok(new IoPrioInfo { class: class, level: level, hint: hint })
+}
+
+// sched_getscheduler: the scheduling policy of a thread. The kernel returns
+// the policy code ORed with SCHED_RESET_ON_FORK (0x40000000) when the
+// thread was created to reset its policy on fork; the facade splits the
+// flag out (reset_on_fork is 1 when set, 0 when clear; Golda cannot yet
+// mix enum and bool fields in one returned struct) and validates the
+// remaining code against the closed policy set.
+enum SchedPolicy { Other, Fifo, RoundRobin, Batch, Idle, Deadline }
+struct SchedPolicyInfo { policy: SchedPolicy, reset_on_fork: int }
+fn __std_os_sched_policy_valid(code: int) -> bool {
+    return code == 0 or code == 1 or code == 2 or code == 3 or code == 5 or code == 6
+}
+fn __std_os_sched_policy_of(code: int) -> SchedPolicy {
+    if code == 1 { return SchedPolicy::Fifo }
+    if code == 2 { return SchedPolicy::RoundRobin }
+    if code == 3 { return SchedPolicy::Batch }
+    if code == 5 { return SchedPolicy::Idle }
+    if code == 6 { return SchedPolicy::Deadline }
+    return SchedPolicy::Other
+}
+fn __std_os_sched_getscheduler(pid: int) -> Result[SchedPolicyInfo, int] {
+    __std_os_linux_file_guard()
+    if pid < 0 or pid > 2147483647 { return Err(-22) }
+    let raw = linux_host_sched_getscheduler(pid)
+    if raw >= -4095 and raw <= -1 { return Err(raw) }
+    if raw < 0 or raw > 1073742463 { return Err(-5) }
+    let reset_on_fork = if ((raw & 1073741824) != 0) { 1 } else { 0 }
+    let code = raw & 65535
+    if not __std_os_sched_policy_valid(code) { return Err(-5) }
+    let policy = __std_os_sched_policy_of(code)
+    return Ok(new SchedPolicyInfo { policy: policy, reset_on_fork: reset_on_fork })
+}
+
+// sched_getparam: only the first field (sched_priority) of struct
+// sched_param is meaningful, and the kernel writes just those 4 bytes;
+// sched_getparam never initializes any further field. Priorities are
+// policy-dependent: 0 for SCHED_OTHER/BATCH/IDLE, 1..99 for FIFO/RR and
+// 0..2^31-1 for DEADLINE. The wrapper returns the priority as-is and lets
+// sched_getscheduler/sched_get_priority_min/max interpret it per policy.
+fn __std_os_sched_getparam(pid: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if pid < 0 or pid > 2147483647 { return Err(-22) }
+    let mut bytes: [u8; 8] = [u8(0); 8]
+    let status = linux_host_sched_getparam(pid, &mut bytes)
+    if status < 0 { return Err(status) }
+    if status != 0 { return Err(-5) }
+    return Ok(__std_os_clock_word(&bytes, 0))
+}
+
+// sched_get_priority_min / sched_get_priority_max: the static priority
+// bounds of each policy (1..99 for FIFO/RR, 0..0 for OTHER/BATCH/IDLE,
+// 0..2^31-1 for DEADLINE). The argument is the closed policy enum, so no
+// unknown kernel code can reach the syscall.
+fn __std_os_sched_policy_code(policy: SchedPolicy) -> int {
+    return match policy {
+        SchedPolicy::Other => 0,
+        SchedPolicy::Fifo => 1,
+        SchedPolicy::RoundRobin => 2,
+        SchedPolicy::Batch => 3,
+        SchedPolicy::Idle => 5,
+        SchedPolicy::Deadline => 6,
+    }
+}
+fn __std_os_sched_get_priority_min(policy: SchedPolicy) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let raw = linux_host_sched_get_priority_min(__std_os_sched_policy_code(policy))
+    if raw >= -4095 and raw <= -1 { return Err(raw) }
+    if raw < 0 or raw > 2147483647 { return Err(-5) }
+    return Ok(raw)
+}
+fn __std_os_sched_get_priority_max(policy: SchedPolicy) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let raw = linux_host_sched_get_priority_max(__std_os_sched_policy_code(policy))
+    if raw >= -4095 and raw <= -1 { return Err(raw) }
+    if raw < 0 or raw > 2147483647 { return Err(-5) }
+    return Ok(raw)
+}
+
+// sched_rr_get_interval: the round-robin time quantum of a thread as a
+// validated Timespec (0 seconds, nanoseconds in [0, 1e9)). Only meaningful
+// for SCHED_RR threads; the kernel still reports a value for other
+// policies, which this wrapper passes through unchanged.
+fn __std_os_sched_rr_get_interval(pid: int) -> Result[Timespec, int] {
+    __std_os_linux_file_guard()
+    if pid < 0 or pid > 2147483647 { return Err(-22) }
+    let mut bytes: [u8; 16] = [u8(0); 16]
+    let status = linux_host_sched_rr_get_interval(pid, &mut bytes)
+    if status < 0 { return Err(status) }
+    if status != 0 { return Err(-5) }
+    let seconds = __std_os_clock_word(&bytes, 0)
+    let nanoseconds = __std_os_clock_word(&bytes, 8)
+    if seconds < 0 or nanoseconds < 0 or nanoseconds >= 1000000000 { return Err(-5) }
+    return Ok(new Timespec { seconds: seconds, nanoseconds: nanoseconds })
+}
+
+// sched_getattr: the versioned struct sched_attr. The facade always
+// requests the current 56-byte form with flags=0 and decodes only fields
+// that form guarantees: size, policy, flags, nice, priority, util_min,
+// util_max and the deadline/runtime/period trio. deadline/runtime/period
+// are nanoseconds (u64), util_min/util_max are parts per million
+// (0..=1024 maps to 0..=100% CPU). The kernel caps its size report at 56,
+// so util fields beyond a 48-byte request are never read here. Reserved
+// bytes (already_zero check) must be zero, as must the request flags.
+struct SchedAttr {
+    size: int,
+    policy: SchedPolicy,
+    flags: int,
+    nice: int,
+    priority: int,
+    runtime_ns: int,
+    deadline_ns: int,
+    period_ns: int,
+    util_min: int,
+    util_max: int,
+}
+fn __std_os_sched_getattr(pid: int) -> Result[SchedAttr, int] {
+    __std_os_linux_file_guard()
+    if pid < 0 or pid > 2147483647 { return Err(-22) }
+    let mut bytes: [u8; 56] = [u8(0); 56]
+    let status = linux_host_sched_getattr(pid, &mut bytes)
+    if status < 0 { return Err(status) }
+    if status != 0 { return Err(-5) }
+    let size = __std_os_clock_word(&bytes, 0) & 4294967295
+    if size != 56 { return Err(-5) }
+    let policy_code = __std_os_clock_word(&bytes, 4) & 4294967295
+    if not __std_os_sched_policy_valid(policy_code) { return Err(-5) }
+    let policy = __std_os_sched_policy_of(policy_code)
+    let flags = __std_os_clock_word(&bytes, 8)
+    if flags != 0 { return Err(-5) }
+    let nice = __std_os_clock_word(&bytes, 16)
+    let priority = __std_os_clock_word(&bytes, 20) & 4294967295
+    let runtime_ns = __std_os_clock_word(&bytes, 24)
+    let deadline_ns = __std_os_clock_word(&bytes, 32)
+    let period_ns = __std_os_clock_word(&bytes, 40)
+    let util_pair = __std_os_clock_word(&bytes, 48)
+    let util_min = util_pair & 4294967295
+    let util_max = (util_pair >> 32) & 4294967295
+    if util_min > 1024 or util_max > 1024 { return Err(-5) }
+    return Ok(new SchedAttr {
+        size: size, policy: policy, flags: flags, nice: nice, priority: priority,
+        runtime_ns: runtime_ns, deadline_ns: deadline_ns, period_ns: period_ns,
+        util_min: util_min, util_max: util_max,
+    })
+}
+
+// capget: capability sets of a thread. The facade always queries with
+// _LINUX_CAPABILITY_VERSION_3 (0x20080522) and data for both 32-bit words,
+// so the result covers capabilities 0..63. pid=0 is the caller. The six
+// returned words are the effective/permitted/inheritable sets; the
+// bounding set is intentionally not exposed by this read-only query (it
+// requires the v2-style size handshake and is not part of the contract).
+struct Capabilities {
+    effective0: int,
+    permitted0: int,
+    inheritable0: int,
+    effective1: int,
+    permitted1: int,
+    inheritable1: int,
+}
+fn __std_os_capget(pid: int) -> Result[Capabilities, int] {
+    __std_os_linux_file_guard()
+    if pid < 0 or pid > 2147483647 { return Err(-22) }
+    let mut bytes: [u8; 32] = [u8(0); 32]
+    let status = linux_host_capget(pid, &mut bytes)
+    if status < 0 { return Err(status) }
+    if status != 0 { return Err(-5) }
+    let pair0 = __std_os_clock_word(&bytes, 8)
+    let pair1 = __std_os_clock_word(&bytes, 16)
+    let pair2 = __std_os_clock_word(&bytes, 24)
+    return Ok(new Capabilities {
+        effective0: pair0 & 4294967295,
+        permitted0: (pair0 >> 32) & 4294967295,
+        inheritable0: pair1 & 4294967295,
+        effective1: (pair1 >> 32) & 4294967295,
+        permitted1: pair2 & 4294967295,
+        inheritable1: (pair2 >> 32) & 4294967295,
+    })
 }

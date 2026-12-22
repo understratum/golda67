@@ -401,6 +401,101 @@ and the empty slice issue no syscall
 larger-than-2 GiB slice is not constructible), so it is covered by the
 wrapper code and raw-SIR verification only.
 
+## System information, priorities, scheduler attributes and capabilities: stage 11
+
+Twelve read-only, idempotent queries on Linux x86-64. Each is a closed typed
+facade over one pinned x86-64 syscall number (no general raw-syscall executor,
+no setter variant): every kernel record lands in a private staging buffer and
+is copied out only after the kernel reports success and the facade has
+validated the shape, so the caller's state is unchanged on every error. All
+twelve helpers retry `-EINTR` inside `host_runtime_x86` (a read-only query has
+nothing to restart ambiguously), reject out-of-domain arguments on the full
+i64 domain before any syscall (so a 64-bit value can never truncate into a
+valid pid), and are rejected with E0902 on AArch64, RISC-V64, Windows and
+bare-metal targets.
+
+### `getcpu`, `sysinfo`, `times`
+
+`std.os.getcpu() -> Result[CpuLocation, int]` — `CpuLocation { cpu, node }`
+from the kernel's two u32 words. The third syscall argument (`tcache`) is
+always NULL: user-side caching is out of scope. `sysinfo` publishes exactly
+the 112-byte x86-64 `struct sysinfo` record from a private zeroed staging
+buffer (the kernel record beyond 112 bytes is `_f` padding space that the
+facade never exposes); loads are returned raw — their fixed-point scale is
+65536 — and memory fields are in `mem_unit` units. `times` decodes the
+errno range `[-4095, -1]` itself (the raw syscall returns elapsed ticks in
+the same register), publishes `elapsed_ticks` verbatim and the four
+process-time fields as the unsigned `clock_t` bit patterns of the 32-byte
+record. A raw return outside every plausible tick count is `-EIO`, never a
+fabricated counter. Kernel `-ENOSYS` (a kernel configured without the call)
+surfaces as-is.
+
+### `getpriority`, `ioprio_get`
+
+`std.os.getpriority(which: PriorityWhich, who: int) -> Result[int, int]` —
+`PriorityWhich` is the closed enum `{Process, ProcessGroup, User}`. The pid
+is validated `0..=INT_MAX` on the full i64 in the facade (`Err(-22)` locally,
+verified by `--count-only` ptrace runs); a dead pid surfaces the kernel's
+`-ESRCH`. `nice = 20 - raw`, with the raw value required in `[1, 40]`
+(anything else — including a substituted result — is `-EIO`).
+`std.os.ioprio_get(which: IoPrioWhich, who: int) -> Result[IoPrioInfo, int]`
+decodes the packed kernel word exactly: class bits 13-15 onto the closed
+`IoPrioClass` `{None, RealTime, BestEffort, Idle}`, level bits 0-2, hint bits
+3-12. A NONE class, or a nonzero hint with any class other than Idle, is
+`-EIO` — the facade never invents a class for you.
+
+### Scheduler queries
+
+`SchedPolicy` is the closed enum `{Other, Fifo, RoundRobin, Batch, Idle,
+Deadline}`; an unknown kernel code is `-EIO`, not a best-effort decode.
+`sched_getscheduler(pid) -> Result[SchedPolicyInfo, int]` returns the policy
+and `reset_on_fork` as an `int` 0/1 (`SCHED_RESET_ON_FORK` bit) — Golda
+cannot mix enum and bool fields inside a struct returned in a `Result`, so
+the flag is an int by type, not by preference. `sched_getparam(pid) ->
+Result[int, int]` publishes only the 4-byte `sched_priority` word: the kernel
+initializes nothing else of `struct sched_param`, so no other field exists to
+expose. `sched_get_priority_min/max(policy)` return the kernel's static
+bounds, additionally validated to `0..=INT_MAX` in the facade (`-EIO`
+outside). `sched_rr_get_interval(pid) -> Result[Timespec, int]` reuses the
+existing validated `Timespec` (seconds >= 0, nanoseconds in `[0, 1e9)`,
+otherwise `-EIO`). `sched_getattr(pid) -> Result[SchedAttr, int]` requests
+the fixed 56-byte form of `struct sched_attr` with `flags = 0` (the facade
+never sets `SCHED_FLAG_RESET_ON_FORK`), caps the reported size at 56, and
+requires `util_min`/`util_max` within `[0, 1024]` ppm.
+
+### `capget`
+
+`std.os.capget(pid) -> Result[Capabilities, int]` uses only capability ABI
+version 3 (`0x20080522`) and exposes both 32-bit words of effective,
+permitted and inheritable sets (capabilities 0..63). The bounding set is
+deliberately not exposed: it needs its own contract. Versions 1 and 2 are
+never offered. `capset` (privileged mutation) stays out of scope.
+
+### Trust boundary and tests
+
+As with the earlier query facades, the validation is a trust boundary against
+substituted results as well: kernel-shaped garbage (unknown policy codes,
+out-of-range priorities, malformed hint bits, records poked by the
+fault-injection harness) is rejected with `-EIO`/`-EINVAL` instead of being
+published. This is not a claim under an actively hostile kernel — it is the
+same conforming-kernel assumption as the rest of `std.os`, plus fail-closed
+decoding of anything the kernel should never return.
+
+Tests: `tests/linux_sysinfo_sched_tests.rs` — catalog exports, stage-11
+target gate (E0902 x 12 on every non-Linux-x86-64 target), source-level
+type/arity negatives, irq-safe and pure-function rejection for all twelve
+facades, raw-SIR intrinsic arity/types/target/lifetime and forged-descriptor
+negatives, a frozen shared-buffer lifetime negative, native O0-O3 value and
+cross-consistency checks (getpriority nice vs `sched_getattr` nice, policy
+agreement between scalar and record queries, per-policy priority-bound table
+including the kernel-reported DEADLINE `(0, 0)` form), facade and raw-helper
+error paths with count-only no-syscall proof for local rejections, injected
+`-EINTR` retry for eight of the syscalls (the rest are covered by the same
+helper pattern), anomalous scalar results converted to `-EIO`, and poked
+records decoded exactly (capget pattern) or rejected (sched_attr size).
+The injector is `tests/support/linux_sysinfo_sched_fault.py` with per-syscall
+ABI assertions on the register state it intercepts.
+
 ## Safe wrapper roadmap
 
 Общие правила error/ownership/buffer contracts и Linux x86-64/AArch64/RISC-V64 syscall ABI зафиксированы в [Linux safe-wrapper rules](LINUX_SAFE_WRAPPER_RULES.md). Typed anonymous page-mapping API реализован на всех трёх Linux ABI: x86-64 native runtime tests, AArch64/RISC-V64 cross-target ELF tests O0–O3. Для последних native/emulated runtime execution пока не подтверждалась. `SYS_MADVISE` в каталоге — только номер UAPI; отдельный типизированный `std.mem.advise_pages` поддерживает недеструктивные hints на Linux x86-64.

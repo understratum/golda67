@@ -77,7 +77,7 @@ runtime-тестов до реализации; их contracts и evidence пр�
 `tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
 `tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;
 **P** `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs`;
-**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
+**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **Q** `tests/linux_sysinfo_sched_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
 **A** `tests/allocator_runtime_tests.rs`; **S** `src/par_threads_x86.rs`,
 `src/async_scheduler_x86.rs`, `tests/scheduler_runtime_regression_tests.rs`;
 **X** `src/codegen_x86_64.rs`, `tests/host_runtime_tests.rs`; **B**
@@ -148,7 +148,7 @@ ABI или ветка была протестирована. Детальные 
 | `BIND` | 49 | 200 | 200 | W | std.os.socket_bind_ipv4/socket_bind_ipv6 | x86 | N |
 | `BPF` | 321 | 280 | 280 | D | Нет общего API: verifier, privileges и typed memory policy | — | policy |
 | `BRK` | 12 | 214 | 214 | D | Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts | — | design |
-| `CAPGET` | 125 | 90 | 90 | P | Capability query: typed kernel-versioned records and explicit permission contract | — | design |
+| `CAPGET` | 125 | 90 | 90 | W | std.os.capget (version 3, 64 capabilities, EINTR retry) | x86 | Q |
 | `CAPSET` | 126 | 91 | 91 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `CHDIR` | 80 | 49 | 49 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `CHMOD` | 90 | — | — | H | std.fs.host_chmod | x86 | P |
@@ -216,7 +216,7 @@ ABI или ветка была протестирована. Детальные 
 | `FUTEX` | 202 | 98 | 98 | P | Memory/IPC: linear owner, layout, sharing and synchronization contract | — | design |
 | `FUTEX_WAITV` | 449 | 449 | 449 | P | Memory/IPC: linear owner, layout, sharing and synchronization contract | — | design |
 | `FUTIMESAT` | 261 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records; Propose typed timestamps/dirfd; consider utimensat semantics | — | design |
-| `GETCPU` | 309 | 168 | 168 | P | System information: bounded initialized output and typed records | — | design |
+| `GETCPU` | 309 | 168 | 168 | W | std.os.getcpu (CpuLocation, tcache=NULL, EINTR retry) | x86 | Q |
 | `GETCWD` | 79 | 17 | 17 | W | std.os.getcwd_bytes (capacity2..4096, NUL-terminated path, EINTR retry) | x86 | C |
 | `GETDENTS` | 78 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.read_dir uses getdents64 and returns x86-64 ABI bytes | — | design |
 | `GETDENTS64` | 217 | 61 | 61 | W | std.os.read_dir; std.fs.host_read_dir | x86 | F,D |
@@ -231,7 +231,7 @@ ABI или ветка была протестирована. Детальные 
 | `GETPID` | 39 | 172 | 172 | W | std.os.current_pid; getpid intrinsic | x86 | P,X |
 | `GETPMSG` | 181 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `GETPPID` | 110 | 173 | 173 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
-| `GETPRIORITY` | 140 | 141 | 141 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `GETPRIORITY` | 140 | 141 | 141 | W | std.os.getpriority (PriorityWhich closed set, nice = 20 - raw, EINTR retry) | x86 | Q |
 | `GETRANDOM` | 318 | 278 | 278 | W | std.os.getrandom (typed GetrandomFlags, partial-result contract) | x86 | I9 |
 | `GETRESGID` | 120 | 150 | 150 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
 | `GETRESUID` | 118 | 148 | 148 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
@@ -256,7 +256,7 @@ ABI или ветка была протестирована. Детальные 
 | `IOCTL` | 16 | 29 | 29 | D | Нет общего API: device-specific layout и request encoding | — | policy |
 | `IOPERM` | 173 | — | — | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `IOPL` | 172 | — | — | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
-| `IOPRIO_GET` | 252 | 31 | 31 | P | Priority query: typed target and permission/error contract | — | design |
+| `IOPRIO_GET` | 252 | 31 | 31 | W | std.os.ioprio_get (IoPrioWhich/IoPrioClass closed sets, packed decode, EINTR retry) | x86 | Q |
 | `IOPRIO_SET` | 251 | 30 | 30 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `IO_CANCEL` | 210 | 3 | 3 | D | Legacy kernel AIO needs a separate asynchronous lifetime and cancellation design | — | design |
 | `IO_DESTROY` | 207 | 1 | 1 | D | Legacy kernel AIO needs a separate asynchronous lifetime and cancellation design | — | design |
@@ -392,17 +392,17 @@ ABI или ветка была протестирована. Детальные 
 | `RT_SIGTIMEDWAIT` | 128 | 137 | 137 | P | Signal operations: typed masks/process identity and async-signal safety | — | design |
 | `RT_TGSIGQUEUEINFO` | 297 | 240 | 240 | P | Signal operations: typed masks/process identity and async-signal safety | — | design |
 | `SCHED_GETAFFINITY` | 204 | 123 | 123 | I | scheduler worker count | x86 | S |
-| `SCHED_GETATTR` | 315 | 275 | 275 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
-| `SCHED_GETPARAM` | 143 | 121 | 121 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
-| `SCHED_GETSCHEDULER` | 145 | 120 | 120 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
-| `SCHED_GET_PRIORITY_MAX` | 146 | 125 | 125 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
-| `SCHED_GET_PRIORITY_MIN` | 147 | 126 | 126 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
-| `SCHED_RR_GET_INTERVAL` | 148 | 127 | 127 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
-| `SCHED_SETAFFINITY` | 203 | 122 | 122 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
-| `SCHED_SETATTR` | 314 | 274 | 274 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
-| `SCHED_SETPARAM` | 142 | 118 | 118 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
-| `SCHED_SETSCHEDULER` | 144 | 119 | 119 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
-| `SCHED_YIELD` | 24 | 124 | 124 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
+| `SCHED_GETATTR` | 315 | 275 | 275 | W | std.os.sched_getattr (56-byte sched_attr, flags=0, EINTR retry) | x86 | Q |
+| `SCHED_GETPARAM` | 143 | 121 | 121 | W | std.os.sched_getparam (4-byte priority record, private staging, EINTR retry) | x86 | Q |
+| `SCHED_GETSCHEDULER` | 145 | 120 | 120 | W | std.os.sched_getscheduler (SchedPolicy closed set, reset_on_fork int 0/1, EINTR retry) | x86 | Q |
+| `SCHED_GET_PRIORITY_MAX` | 146 | 125 | 125 | W | std.os.sched_get_priority_max (SchedPolicy closed set, EINTR retry) | x86 | Q |
+| `SCHED_GET_PRIORITY_MIN` | 147 | 126 | 126 | W | std.os.sched_get_priority_min (SchedPolicy closed set, EINTR retry) | x86 | Q |
+| `SCHED_RR_GET_INTERVAL` | 148 | 127 | 127 | W | std.os.sched_rr_get_interval (validated Timespec, EINTR retry) | x86 | Q |
+| `SCHED_SETAFFINITY` | 203 | 122 | 122 | P | Scheduler setters/affinity: typed policies, bounded CPU sets and permission errors (stage-11 read-only getters are implemented) | — | design |
+| `SCHED_SETATTR` | 314 | 274 | 274 | P | Scheduler setters/affinity: typed policies, bounded CPU sets and permission errors (stage-11 read-only getters are implemented) | — | design |
+| `SCHED_SETPARAM` | 142 | 118 | 118 | P | Scheduler setters/affinity: typed policies, bounded CPU sets and permission errors (stage-11 read-only getters are implemented) | — | design |
+| `SCHED_SETSCHEDULER` | 144 | 119 | 119 | P | Scheduler setters/affinity: typed policies, bounded CPU sets and permission errors (stage-11 read-only getters are implemented) | — | design |
+| `SCHED_YIELD` | 24 | 124 | 124 | P | Scheduler setters/affinity: typed policies, bounded CPU sets and permission errors (stage-11 read-only getters are implemented) | — | design |
 | `SECCOMP` | 317 | 277 | 277 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `SECURITY` | 185 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `SELECT` | 23 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.poll_many is a bounded readiness alternative, not select semantics | — | design |
@@ -461,7 +461,7 @@ ABI или ветка была протестирована. Детальные 
 | `SYNCFS` | 306 | 267 | 267 | P | Descriptor limits and persistence: explicit ownership, blocking and OS errors | — | design |
 | `SYNC_FILE_RANGE` | 277 | 84 | 84 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
 | `SYSFS` | 139 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
-| `SYSINFO` | 99 | 179 | 179 | P | System information: bounded initialized output and typed records | — | design |
+| `SYSINFO` | 99 | 179 | 179 | W | std.os.sysinfo (fixed 112-byte record, private staging, EINTR retry) | x86 | Q |
 | `SYSLOG` | 103 | 116 | 116 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `TEE` | 276 | 77 | 77 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
 | `TGKILL` | 234 | 131 | 131 | P | Signal operations: typed masks/process identity and async-signal safety | — | design |
@@ -474,7 +474,7 @@ ABI или ветка была протестирована. Детальные 
 | `TIMER_GETOVERRUN` | 225 | 109 | 109 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
 | `TIMER_GETTIME` | 224 | 108 | 108 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
 | `TIMER_SETTIME` | 223 | 110 | 110 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
-| `TIMES` | 100 | 153 | 153 | P | System information: bounded initialized output and typed records | — | design |
+| `TIMES` | 100 | 153 | 153 | W | std.os.times (ProcessTimes ticks, errno-range decode, EINTR retry) | x86 | Q |
 | `TKILL` | 200 | 130 | 130 | D | Thread exit or thread-directed legacy signal lacks a safe thread lifecycle contract | — | design |
 | `TRUNCATE` | 76 | 45 | 45 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records; std.os.truncate handles borrowed FD, not path-based truncate | — | design |
 | `TUXCALL` | 184 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
