@@ -75,6 +75,7 @@ impl<'a> Layouts<'a> {
         let mut ty=ty;let mut mult=1usize;
         while let Type::Array(elem,n)=ty {mult=mult.checked_mul(*n).ok_or_else(||err("array layout size overflow"))?;ty=elem;}
         let base=match ty {
+            Type::ScopedFutexWord|Type::ScopedFutexParticipant=>return Err(err("scoped futex capability is not implemented")),
             Type::Struct(name)=>*self.bytes.get(name.as_str()).ok_or_else(||err("unknown struct layout"))?,
             Type::BitInt {bits,..}=>usize::from(*bits).div_ceil(8).next_power_of_two(),
             Type::F32=>4,Type::I64x4|Type::F64x4=>32,Type::Str|Type::Slice {..}|Type::Ref(_)=>16,Type::Void=>0,
@@ -116,6 +117,17 @@ pub(crate) fn validate(p:&CompiledProgram,limits:VerificationLimits)->Result<Lay
             Task::Ty(ty,depth)=>{
                 if depth>limits.max_depth{return Err(err("type metadata nesting limit exceeded"));}
                 match ty {
+                    Type::ScopedFutexWord|Type::ScopedFutexParticipant=>{
+                        // Participant candidates undergo the additional
+                        // syntactic subset check, but its success is never a
+                        // receipt: the original strict gate and unconditional
+                        // capability rejection remain in force.
+                        if matches!(ty,Type::ScopedFutexParticipant) {
+                            crate::sir_scope_confinement::candidate_preflight(p,limits)?;
+                        }
+                        crate::sir_scope_confinement::verify(p,limits)?;
+                        return Err(err("scoped futex capability is not implemented"));
+                    },
                     Type::BitInt {bits,..} if !(1..=64).contains(bits)=>return Err(err("integer type width outside 1..64")),
                     Type::Int(iv) if iv.lo>iv.hi=>return Err(err("empty/inverted integer refinement")),
                     Type::Int(iv) if iv.lo<Interval::MIN_I64||iv.hi>Interval::MAX_I64=>return Err(err("integer refinement outside machine representation")),
@@ -188,4 +200,41 @@ pub(crate) fn validate(p:&CompiledProgram,limits:VerificationLimits)->Result<Lay
         }
     }
     Ok(layouts)
+}
+
+#[cfg(test)]
+mod scoped_futex_preflight_tests {
+    use super::*;
+    #[test]
+    fn reserved_scope_owner_and_participant_are_fail_closed_in_all_metadata() {
+        let built=crate::compile_source_with_options("fn main()->int {return 0}",
+            TargetOs::LinuxX86_64,crate::cpu::CpuFeatures::baseline(),OptTier::O0,None).unwrap();
+        for owner in [Type::ScopedFutexWord,Type::ScopedFutexParticipant] {
+        let types=[owner.clone(),Type::Array(Box::new(owner.clone()),1),
+            Type::Slice {elem:Box::new(owner.clone()),mutable:false},
+            Type::Ref(Box::new(owner.clone())),
+            Type::Future(Box::new(owner.clone()),FuturePhase::Scheduled),
+            Type::Chan(Box::new(owner.clone()),ChanPhase::Open)];
+        for ty in types {
+            let mut program=built.program.clone();
+            program.funcs[0].locals.push(LocalSlot {name:"forged".into(),ty:ty.clone(),qword_count:2});
+            let err=crate::sir_verify::verify_program(&program).expect_err("reserved capability must be rejected");
+            assert_eq!(err.code,"E0901","{ty:?}");
+        }
+        let mut program=built.program.clone();
+        program.funcs[0].locals.push(LocalSlot {name:"fake".into(),ty:owner.clone(),qword_count:1});
+        let slot=program.funcs[0].locals.len()-1;
+        program.funcs[0].params.push(("fake".into(),owner.clone(),slot));
+        assert_eq!(crate::sir_verify::verify_program(&program).unwrap_err().code,"E0901");
+        assert_eq!(crate::codegen_x86_64::CodegenX86_64::emit_binary(&program,TargetOs::LinuxX86_64).unwrap_err().code,"E0901");
+        assert_eq!(crate::codegen_aarch64::emit_linux_aarch64_elf(&program).unwrap_err().code,"E0901");
+        assert_eq!(crate::codegen_riscv64::emit_linux_riscv64_elf(&program).unwrap_err().code,"E0901");
+        let mut program=built.program.clone();
+        program.funcs[0].ret_ty=owner.clone();
+        assert_eq!(crate::sir_verify::verify_program(&program).unwrap_err().code,"E0901");
+        let mut program=built.program.clone();
+        program.structs.push(StructDef {name:"ForgedScope".into(),fields:vec![("f".into(),owner)],span:crate::span::Span::new(0,0)});
+        assert_eq!(crate::sir_verify::verify_program(&program).unwrap_err().code,"E0901");
+        }
+    }
 }

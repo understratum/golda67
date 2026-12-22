@@ -72,12 +72,12 @@ runtime-тестов до реализации; их contracts и evidence пр�
   расхождение `std.os.SYS_*`. На других targets или при `—` не заявляется
   callable wrapper по этому имени.
 
-Доказательства: **F** `tests/std_os_linux_tests.rs`, `tests/host_bulk_tests.rs`,
+Доказательства: **L** `tests/linux_links_tests.rs`;
+**F** `tests/std_os_linux_tests.rs`, `tests/host_bulk_tests.rs`,
 `tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
 `tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;
 **P** `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs`;
-**N** `tests/std_os_linux_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`; **T** `tests/clock_runtime_tests.rs`,
-`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
+**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
 **A** `tests/allocator_runtime_tests.rs`; **S** `src/par_threads_x86.rs`,
 `src/async_scheduler_x86.rs`, `tests/scheduler_runtime_regression_tests.rs`;
 **X** `src/codegen_x86_64.rs`, `tests/host_runtime_tests.rs`; **B**
@@ -168,16 +168,16 @@ ABI или ветка была протестирована. Детальные 
 | `CREAT` | 85 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.open_bytes(CreateTruncate) uses openat; modes are restricted | — | design |
 | `CREATE_MODULE` | 174 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `DELETE_MODULE` | 176 | 106 | 106 | D | Нет общего API: управление модулями ядра | — | policy |
-| `DUP` | 32 | 23 | 23 | P | FD lifecycle: dup/pipe with linear owners, CLOEXEC and rollback | — | design |
+| `DUP` | 32 | 23 | 23 | H | std.os.dup_cloexec uses fcntl F_DUPFD_CLOEXEC, not dup | x86 | FD |
 | `DUP2` | 33 | — | — | I | process runner stdio setup | x86 | P |
-| `DUP3` | 292 | 24 | 24 | P | FD lifecycle: dup/pipe with linear owners, CLOEXEC and rollback | — | design |
-| `EPOLL_CREATE` | 213 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement); No wrapper; prefer future CLOEXEC epoll_create1 design | — | design |
-| `EPOLL_CREATE1` | 291 | 20 | 20 | P | Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR | — | design |
-| `EPOLL_CTL` | 233 | 21 | 21 | P | Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR | — | design |
+| `DUP3` | 292 | 24 | 24 | W | std.os.dup3_cloexec (fixed O_CLOEXEC) | x86 | FD |
+| `EPOLL_CREATE` | 213 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement); Legacy epoll_create(2); std.os.epoll_open uses epoll_create1 with CLOEXEC instead | — | design |
+| `EPOLL_CREATE1` | 291 | 20 | 20 | W | std.os.epoll_open (epoll handle, CLOEXEC) | x86 | I8 |
+| `EPOLL_CTL` | 233 | 21 | 21 | W | std.os.epoll_add/epoll_modify/epoll_remove (typed interest) | x86 | I8 |
 | `EPOLL_CTL_OLD` | 214 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
-| `EPOLL_PWAIT` | 281 | 22 | 22 | P | Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR | — | design |
+| `EPOLL_PWAIT` | 281 | 22 | 22 | W | std.os.epoll_pwait (typed signal mask) | x86 | I8 |
 | `EPOLL_PWAIT2` | 441 | 441 | 441 | P | Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR | — | design |
-| `EPOLL_WAIT` | 232 | — | — | P | Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR | — | design |
+| `EPOLL_WAIT` | 232 | — | — | W | std.os.epoll_wait (private packed event buffer) | x86 | I8 |
 | `EPOLL_WAIT_OLD` | 215 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `EVENTFD` | 284 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.eventfd_open uses eventfd2 with CLOEXEC; blocking and nonblocking modes | — | design |
 | `EVENTFD2` | 290 | 19 | 19 | W | std.os.eventfd_open/open_nonblocking (counter/semaphore) | x86 | N |
@@ -196,8 +196,8 @@ ABI или ветка была протестирована. Детальные 
 | `FCHMODAT` | 268 | 53 | 53 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
 | `FCHOWN` | 93 | 55 | 55 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
 | `FCHOWNAT` | 260 | 54 | 54 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
-| `FCNTL` | 72 | 25 | 25 | W | std.os.memfd_seals/memfd_add_seal; std.os.socket_nonblocking/eventfd_nonblocking; process runner validates/duplicates descriptors | x86 | P,N,I8 |
-| `FDATASYNC` | 75 | 83 | 83 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `FCNTL` | 72 | 25 | 25 | W | std.os.dup_cloexec, memfd_seals/memfd_add_seal, socket_nonblocking/eventfd_nonblocking; process runner validates/duplicates descriptors | x86 | P,N,I8,FD |
+| `FDATASYNC` | 75 | 83 | 83 | W | std.os.fdatasync | x86 | FD |
 | `FGETXATTR` | 193 | 10 | 10 | W | std.os.xattr_get (user namespace, bounded buffer) | x86 | I8 |
 | `FINIT_MODULE` | 313 | 273 | 273 | D | Нет общего API: управление модулями ядра | — | policy |
 | `FLISTXATTR` | 196 | 13 | 13 | W | std.os.xattr_list (bounded buffer) | x86 | I8 |
@@ -211,7 +211,7 @@ ABI или ветка была протестирована. Детальные 
 | `FSPICK` | 433 | 433 | 433 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `FSTAT` | 5 | 80† | 80† | W | std.os.fstat_raw; std.fs.host_fstat | x86 | F,M |
 | `FSTATFS` | 138 | 44 | 44 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
-| `FSYNC` | 74 | 82 | 82 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `FSYNC` | 74 | 82 | 82 | W | std.os.fsync | x86 | FD |
 | `FTRUNCATE` | 77 | 46 | 46 | W | std.os.truncate/memfd_set_len; std.fs.host_truncate | x86 | F |
 | `FUTEX` | 202 | 98 | 98 | P | Memory/IPC: linear owner, layout, sharing and synchronization contract | — | design |
 | `FUTEX_WAITV` | 449 | 449 | 449 | P | Memory/IPC: linear owner, layout, sharing and synchronization contract | — | design |
@@ -232,7 +232,7 @@ ABI или ветка была протестирована. Детальные 
 | `GETPMSG` | 181 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `GETPPID` | 110 | 173 | 173 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
 | `GETPRIORITY` | 140 | 141 | 141 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
-| `GETRANDOM` | 318 | 278 | 278 | P | System information: bounded initialized output and typed records | — | design |
+| `GETRANDOM` | 318 | 278 | 278 | W | std.os.getrandom (typed GetrandomFlags, partial-result contract) | x86 | I9 |
 | `GETRESGID` | 120 | 150 | 150 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
 | `GETRESUID` | 118 | 148 | 148 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
 | `GETRLIMIT` | 97 | 163† | 163† | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
@@ -277,8 +277,8 @@ ABI или ветка была протестирована. Детальные 
 | `LANDLOCK_RESTRICT_SELF` | 446 | 446 | 446 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `LCHOWN` | 94 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
 | `LGETXATTR` | 192 | 9 | 9 | P | Filesystem attributes: bounded byte buffers, capability and flags policy | — | design |
-| `LINK` | 86 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
-| `LINKAT` | 265 | 37 | 37 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `LINK` | 86 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.link_bytes/linkat_bytes provide the checked path subset via linkat with AT_FDCWD; no direct link syscall | — | design |
+| `LINKAT` | 265 | 37 | 37 | W | std.os.link_bytes/linkat_bytes; typed DirFd and LinkFollow, raw flags closed to {0, AT_SYMLINK_FOLLOW} | x86 | L |
 | `LISTEN` | 50 | 201 | 201 | W | std.os.socket_listen | x86 | N |
 | `LISTXATTR` | 194 | 11 | 11 | P | Filesystem attributes: bounded byte buffers, capability and flags policy | — | design |
 | `LLISTXATTR` | 195 | 12 | 12 | P | Filesystem attributes: bounded byte buffers, capability and flags policy | — | design |
@@ -338,8 +338,8 @@ ABI или ветка была протестирована. Детальные 
 | `PIDFD_GETFD` | 438 | 438 | 438 | P | Child lifecycle: owned child, exec failure, reap and cancellation contract; std.os.pidfd_open/send_signal exist; descriptor transfer needs ownership and permission design | — | design |
 | `PIDFD_OPEN` | 434 | 434 | 434 | W | std.os.pidfd_open (kernel-dependent) | x86 | N |
 | `PIDFD_SEND_SIGNAL` | 424 | 424 | 424 | W | std.os.pidfd_send_signal | x86 | N |
-| `PIPE` | 22 | — | — | P | FD lifecycle: dup/pipe with linear owners, CLOEXEC and rollback | — | design |
-| `PIPE2` | 293 | 59 | 59 | I | process runner exec-error pipe | x86 | P |
+| `PIPE` | 22 | — | — | H | std.os.pipe uses pipe2 (fixed CLOEXEC) | x86 | FD |
+| `PIPE2` | 293 | 59 | 59 | W | std.os.pipe (CLOEXEC, optional NONBLOCK); process runner | x86 | FD,P |
 | `PIVOT_ROOT` | 155 | 41 | 41 | D | Нет общего API: privileges и process-wide state | — | policy |
 | `PKEY_ALLOC` | 330 | 289 | 289 | D | Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts | — | design |
 | `PKEY_FREE` | 331 | 290 | 290 | D | Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts | — | design |
@@ -347,7 +347,7 @@ ABI или ветка была протестирована. Детальные 
 | `POLL` | 7 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.poll_one/poll_many use ppoll; at most 64 descriptors | — | design |
 | `PPOLL` | 271 | 73 | 73 | W | std.os.sleep_ms/poll_one/poll_many; scheduler io_poll | x86 | T,S |
 | `PRCTL` | 157 | 167 | 167 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
-| `PREAD64` | 17 | 67 | 67 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `PREAD64` | 17 | 67 | 67 | W | std.os.pread, checked byte slice | x86 | FD |
 | `PREADV` | 295 | 69 | 69 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
 | `PREADV2` | 327 | 286 | 286 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
 | `PRLIMIT64` | 302 | 261 | 261 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
@@ -358,7 +358,7 @@ ABI или ветка была протестирована. Детальные 
 | `PSELECT6` | 270 | 72 | 72 | P | Readiness: bounded descriptor sets, signal-mask and timeout ownership | — | design |
 | `PTRACE` | 101 | 117 | 117 | D | Нет общего API: управление и память другого процесса | — | policy |
 | `PUTPMSG` | 182 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
-| `PWRITE64` | 18 | 68 | 68 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `PWRITE64` | 18 | 68 | 68 | W | std.os.pwrite, checked byte slice | x86 | FD |
 | `PWRITEV` | 296 | 70 | 70 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
 | `PWRITEV2` | 328 | 287 | 287 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
 | `QUERY_MODULE` | 178 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
@@ -366,9 +366,9 @@ ABI или ветка была протестирована. Детальные 
 | `QUOTACTL_FD` | 443 | 443 | 443 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `READ` | 0 | 63 | 63 | W | std.os.read_some/memfd_read/inotify_read; std.fs.host_read; eventfd_read; process pipe | x86 | F,P,N,I8 |
 | `READAHEAD` | 187 | 213 | 213 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
-| `READLINK` | 89 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
-| `READLINKAT` | 267 | 78 | 78 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
-| `READV` | 19 | 65 | 65 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `READLINK` | 89 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.readlink_bytes/readlinkat_bytes provide the checked path subset via readlinkat with AT_FDCWD; no direct readlink syscall | — | design |
+| `READLINKAT` | 267 | 78 | 78 | W | std.os.readlink_bytes/readlinkat_bytes; bounded output, no NUL, Fd-branch dirfd check, empty path -ENOENT | x86 | L |
+| `READV` | 19 | 65 | 65 | W | std.os.readv2, exactly two checked byte slices | x86 | FD |
 | `REBOOT` | 169 | 142 | 142 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `RECVFROM` | 45 | 207 | 207 | W | std.os.socket_recv/socket_recv_from_ipv4/socket_recv_from_ipv6 | x86 | N |
 | `RECVMMSG` | 299 | 243 | 243 | P | Connected/addressed sockets: typed family/address, short I/O and close state | — | design |
@@ -455,8 +455,8 @@ ABI или ветка была протестирована. Детальные 
 | `STATX` | 332 | 291 | 291 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
 | `SWAPOFF` | 168 | 225 | 225 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `SWAPON` | 167 | 224 | 224 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
-| `SYMLINK` | 88 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
-| `SYMLINKAT` | 266 | 36 | 36 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `SYMLINK` | 88 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.symlink_bytes/symlinkat_bytes provide the checked path subset via symlinkat with AT_FDCWD; no direct symlink syscall | — | design |
+| `SYMLINKAT` | 266 | 36 | 36 | W | std.os.symlink_bytes/symlinkat_bytes; typed DirFd, byte paths | x86 | L |
 | `SYNC` | 162 | 81 | 81 | D | System-wide filesystem operation: no general wrapper in current scope | — | design |
 | `SYNCFS` | 306 | 267 | 267 | P | Descriptor limits and persistence: explicit ownership, blocking and OS errors | — | design |
 | `SYNC_FILE_RANGE` | 277 | 84 | 84 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
@@ -466,9 +466,9 @@ ABI или ветка была протестирована. Детальные 
 | `TEE` | 276 | 77 | 77 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
 | `TGKILL` | 234 | 131 | 131 | P | Signal operations: typed masks/process identity and async-signal safety | — | design |
 | `TIME` | 201 | — | — | D | Legacy time interface: prefer typed clock and wait operations | — | design |
-| `TIMERFD_CREATE` | 283 | 85 | 85 | P | Clocks and waiting: typed clock/time range and interruption semantics | — | design |
-| `TIMERFD_GETTIME` | 287 | 87 | 87 | P | Clocks and waiting: typed clock/time range and interruption semantics | — | design |
-| `TIMERFD_SETTIME` | 286 | 86 | 86 | P | Clocks and waiting: typed clock/time range and interruption semantics | — | design |
+| `TIMERFD_CREATE` | 283 | 85 | 85 | W | std.os.timerfd_open/timerfd_open_nonblocking (closed clock set) | x86 | I8 |
+| `TIMERFD_GETTIME` | 287 | 87 | 87 | W | std.os.timerfd_gettime (checked TimerValue) | x86 | I8 |
+| `TIMERFD_SETTIME` | 286 | 86 | 86 | W | std.os.timerfd_settime (relative/absolute, non-negative ns) | x86 | I8 |
 | `TIMER_CREATE` | 222 | 107 | 107 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
 | `TIMER_DELETE` | 226 | 111 | 111 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
 | `TIMER_GETOVERRUN` | 225 | 109 | 109 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
@@ -497,5 +497,5 @@ ABI или ветка была протестирована. Детальные 
 | `WAIT4` | 61 | 260 | 260 | H | std.os.run; scheduler wait | x86 | P,S |
 | `WAITID` | 247 | 95 | 95 | P | Child lifecycle: owned child, exec failure, reap and cancellation contract | — | design |
 | `WRITE` | 1 | 64 | 64 | W | std.os.write_some/write_all/memfd_write; std.fs.host_write; eventfd_write; print; process pipe | x86 + backend print | F,P,N,B,I8 |
-| `WRITEV` | 20 | 66 | 66 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `WRITEV` | 20 | 66 | 66 | W | std.os.writev2, exactly two checked byte slices | x86 | FD |
 | `_SYSCTL` | 156 | — | — | D | x86 таблица помечает sys_ni_syscall; typed API нет; x86 UAPI table: sys_ni_syscall | — | policy |

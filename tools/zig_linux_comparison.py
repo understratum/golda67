@@ -26,14 +26,16 @@ for line in (ROOT/'docs/LINUX_SYSCALL_INVENTORY.md').read_text().splitlines():
 
 # These are narrower, task-oriented facades, never ABI/signature-equivalence claims.
 ALIASES = {
+'dup':'dup_cloexec','dup3':'dup3_cloexec','pipe':'pipe','pipe2':'pipe','pread':'pread','pwrite':'pwrite','readv':'readv2','writev':'writev2','fsync':'fsync','fdatasync':'fdatasync',
 'accept':'socket_accept','accept4':'socket_accept','bind':'socket_bind_ipv4/socket_bind_ipv6','connect':'socket_connect_ipv4/socket_connect_ipv6','listen':'socket_listen','socket':'socket_open/socket_open_ipv6','socketpair':'socket_pair','getsockname':'socket_local_ipv4/socket_local_ipv6','getpeername':'socket_peer_ipv4/socket_peer_ipv6','setsockopt':'socket_option/socket_extra_option/socket_timeout','getsockopt':'socket_error','shutdown':'socket_shutdown','sendto':'socket_send_to_ipv4/socket_send_to_ipv6','recvfrom':'socket_recv_from_ipv4/socket_recv_from_ipv6',
 'open':'open_bytes','openat':'open_bytes','create':'create_new_bytes','read':'read_some','write':'write_some/write_all','lseek':'seek','ftruncate':'truncate','mkdir':'mkdir_bytes','unlink':'unlink_bytes','rmdir':'remove_dir_bytes','rename':'rename_new_bytes','renameat':'rename_new_bytes','renameat2':'rename_new_bytes','getdents':'read_dir','getdents64':'read_dir',
 'eventfd':'eventfd_open/eventfd_open_nonblocking','memfd_create':'memfd_open','inotify_init1':'inotify_open','inotify_add_watch':'inotify_add','inotify_rm_watch':'inotify_remove','fgetxattr':'xattr_get','fsetxattr':'xattr_set','flistxattr':'xattr_list','fremovexattr':'xattr_remove','kill':'send_signal','getpid':'current_pid','pidfd_open':'pidfd_open','pidfd_send_signal':'pidfd_send_signal','poll':'poll_one/poll_many','ppoll':'poll_one/poll_many','clock_gettime':'clock_gettime','nanosleep':'sleep_ms','clock_nanosleep':'sleep_ms',
+'epoll_create1':'epoll_open','epoll_ctl':'epoll_add/epoll_modify/epoll_remove','epoll_wait':'epoll_wait','epoll_pwait':'epoll_pwait','timerfd_create':'timerfd_open/timerfd_open_nonblocking','timerfd_settime':'timerfd_settime','timerfd_gettime':'timerfd_gettime','getrandom':'getrandom',
 'mmap':'std.mem.map_pages','mprotect':'std.mem.protect_pages','munmap':'std.mem.unmap_pages','madvise':'std.mem.advise_pages','execve':'run','wait4':'run','waitpid':'run','fork':'run','exit_group':'exit intrinsic',
 }
 # syscall UAPI names often differ from Zig wrappers, do not infer equivalence from spelling.
 SYSCALL_ALIAS = {'create':'CREAT','fadvise':'FADVISE64','pread':'PREAD64','pwrite':'PWRITE64','prlimit':'PRLIMIT64','signalfd':'SIGNALFD4','sigaction':'RT_SIGACTION','sigprocmask':'RT_SIGPROCMASK','getdents':'GETDENTS','inotify_init1':'INOTIFY_INIT1','futex_3arg':'FUTEX','futex_4arg':'FUTEX','futex2_waitv':'FUTEX_WAITV','exit_group':'EXIT_GROUP'}
-TYPED = {'MAP':'MAP_* и std.mem.map_pages', 'SYS':'SYS_*', 'O':'OpenMode','CLOCK':'Clock','SIG':'Signal','pid_t':'ProcessId','timespec':'Timespec','pollfd':'PollInterest/PollResult','sockaddr':'Ipv4Endpoint/Ipv6Endpoint','inotify_event':'InotifyEvent','STATX':'lstat_raw/fstat_raw','PROT':'std.mem.PageAccess'}
+TYPED = {'MAP':'MAP_* и std.mem.map_pages', 'SYS':'SYS_*', 'O':'OpenMode','CLOCK':'Clock','SIG':'Signal','pid_t':'ProcessId','timespec':'Timespec','pollfd':'PollInterest/PollResult','sockaddr':'Ipv4Endpoint/Ipv6Endpoint','inotify_event':'InotifyEvent','epoll_event':'EpollEvent','itimerspec':'TimerValue','STATX':'lstat_raw/fstat_raw','PROT':'std.mem.PageAccess'}
 
 # Operation-specific boundaries; links lead to each actual facade definition.
 LIMITS = {
@@ -44,8 +46,20 @@ LIMITS = {
 'rename':'только renameat2 RENAME_NOREPLACE, без перезаписи', 'renameat':'только renameat2 RENAME_NOREPLACE, без dirfd', 'renameat2':'только RENAME_NOREPLACE, без произвольных flags/dirfd',
 'fork':'синхронный run; собственный код в дочернем процессе не возвращается', 'execve':'синхронный run; нет произвольного envp', 'wait4':'синхронный run ожидает только запущенного им ребёнка', 'waitpid':'синхронный run ожидает только запущенного им ребёнка',
 'exit_group':'встроенный exit; отдельный syscall wrapper не предоставляется',
+'dup':'fcntl F_DUPFD_CLOEXEC, не raw dup; общая open-file description', 'dup3':'только O_CLOEXEC; успех заменяет destination и делает его старые копии недействительными',
+'pipe':'pipe2 с CLOEXEC; descriptor ends явно закрываются', 'pipe2':'pipe2 с CLOEXEC, только необязательный NONBLOCK',
+'pread':'один проверенный slice, file offset не изменяет позицию FD', 'pwrite':'один проверенный slice; O_APPEND может игнорировать offset', 'readv':'только два checked slice, один readv syscall', 'writev':'только два checked slice, один writev syscall; SIGPIPE',
+'fsync':'ошибки включая EINTR возвращаются без retry', 'fdatasync':'ошибки включая EINTR возвращаются без retry',
 'eventfd':'закрытые режимы counter/semaphore; фиксированный CLOEXEC', 'memfd_create':'фиксированные CLOEXEC и ALLOW_SEALING; имя ограничено',
 'inotify_init1':'фиксированный CLOEXEC и NONBLOCK', 'inotify_add_watch':'закрытый набор масок и байтовый путь', 'inotify_rm_watch':'проверка source FD; копии watch могут устареть',
+'epoll_create1':'закрытый CLOEXEC-флаг; копируемый handle, явный close',
+'epoll_ctl':'закрытые операции ADD/DEL/MOD и типизированный EpollInterest; пустая маска -EINVAL',
+'epoll_wait':'приватный packed-буфер 12 байт на событие; finite timeout не перезапускается на EINTR',
+'epoll_pwait':'как epoll_wait плюс закрытый набор Signal до 64 элементов',
+'timerfd_create':'закрытые clock Monotonic/Realtime/Boottime; только CLOEXEC (+NONBLOCK)',
+'timerfd_settime':'ns >= 0, relative/absolute, interval; без old_value, без EINTR-ретрая',
+'timerfd_gettime':'проверенный TimerValue; EOVERFLOW-гард; EINTR повторяется',
+'getrandom':'закрытый GetrandomFlags (GRND_NONBLOCK/GRND_RANDOM/GRND_INSECURE; INSECURE — Linux 5.6+, до инициализации CSPRNG, не для секретов, на ядрах без флага — возможен EINVAL; GRND_RANDOM не действует с Linux 5.6), буфер вызывающего заполняется на месте, Ok(n) контракт частичного результата (в т.ч. короткие чтения), EINTR без рестарта, локальные отказы до syscall не трогают буфер',
 'fgetxattr':'только имена user.* и буферы до 65536 байт', 'fsetxattr':'только имена user.* и закрытый XattrSetMode', 'fremovexattr':'только имена user.*', 'flistxattr':'буфер до 65536 байт; возвращает видимые namespaces',
 'getsockopt':'доступен только SO_ERROR, чтение сбрасывает ошибку', 'setsockopt':'только закрытые наборы опций и таймауты',
 'poll':'не более 64 FD, закрытые типы интересов', 'ppoll':'не более 64 FD, нет sigmask; timeout в миллисекундах',

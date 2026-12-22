@@ -64,7 +64,11 @@ class LinuxInventoryTests(unittest.TestCase):
         self.assertIn('ppoll', inventory.DETAILS['POLL'])
         self.assertEqual(inventory.PATHS['OPENAT'][0], 'W')
         self.assertEqual(inventory.PATHS['FORK'][0], 'H')
-        self.assertEqual(inventory.PATHS['PIPE2'][0], 'I')
+        self.assertEqual(inventory.PATHS['PIPE2'][0], 'W')
+        for name in ('DUP3', 'PREAD64', 'PWRITE64', 'READV', 'WRITEV', 'FSYNC', 'FDATASYNC'):
+            self.assertEqual(inventory.PATHS[name][0], 'W', name)
+        self.assertEqual(inventory.PATHS['DUP'][0], 'H')
+        self.assertEqual(inventory.PATHS['PIPE'][0], 'H')
         self.assertIn('| `RISCV_FLUSH_ICACHE` | — | — | 259† | X |', inventory.render())
         self.assertFalse(any(line.split('|')[5].strip() == '?'
                              for line in inventory.render().splitlines() if line.startswith('| `')))

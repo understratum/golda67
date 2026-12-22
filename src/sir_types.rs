@@ -3,7 +3,7 @@
 use crate::{ast::*,diag::Diagnostic,sir_layout::Layouts,sir_verify::expr_children,stdlib::StdFn};
 use std::collections::HashMap;
 #[derive(Clone,Copy,Debug)]
-enum Ty<'a> { Zero, Lane(Option<&'a Type>,u8), Sret(&'a str), Decl(&'a Type), Int,Float,Bool,Str,Void,Ref(&'a Type),Owned,Mapped,Dma,Flight,Device,Irq,Future(&'a Type,FuturePhase),Chan(&'a Type,ChanPhase),Slice(Option<&'a Type>,bool),Fat }
+enum Ty<'a> { Zero, Lane(Option<&'a Type>,u8), Sret(&'a str), Decl(&'a Type), Int,Float,Bool,Str,Void,Ref(&'a Type),Owned,Mapped,ScopedWord,ScopedParticipant,Dma,Flight,Device,Irq,Future(&'a Type,FuturePhase),Chan(&'a Type,ChanPhase),Slice(Option<&'a Type>,bool),Fat }
 static HANDLE_INT:Type=Type::int();
 fn err(f:&SirFunc,msg:impl Into<String>)->Diagnostic {Diagnostic::error("E0901",format!("logical types in `{}`: {}",f.name,msg.into()),f.span,"invalid logical/physical SIR type contract")}
 fn normalize(t:Ty<'_>)->Ty<'_> {match t {
@@ -11,7 +11,7 @@ fn normalize(t:Ty<'_>)->Ty<'_> {match t {
     Ty::Decl(Type::Sret(name))=>Ty::Sret(name),
     Ty::Decl(Type::Int(_)|Type::BitInt {..})=>Ty::Int,
     Ty::Decl(Type::Float(_)|Type::F32)=>Ty::Float,Ty::Decl(Type::Bool)=>Ty::Bool,Ty::Decl(Type::Str)=>Ty::Str,Ty::Decl(Type::Void)=>Ty::Void,
-    Ty::Decl(Type::OwnedBuf)=>Ty::Owned,Ty::Decl(Type::MappedPages)=>Ty::Mapped,Ty::Decl(Type::DmaBuf)=>Ty::Dma,Ty::Decl(Type::DmaInFlight)=>Ty::Flight,
+    Ty::Decl(Type::OwnedBuf)=>Ty::Owned,Ty::Decl(Type::MappedPages)=>Ty::Mapped,Ty::Decl(Type::ScopedFutexWord)=>Ty::ScopedWord,Ty::Decl(Type::ScopedFutexParticipant)=>Ty::ScopedParticipant,Ty::Decl(Type::DmaBuf)=>Ty::Dma,Ty::Decl(Type::DmaInFlight)=>Ty::Flight,
     Ty::Decl(Type::Ref(elem))=>Ty::Ref(elem),
     Ty::Decl(Type::Future(elem,phase))=>Ty::Future(elem,*phase),
     Ty::Decl(Type::Chan(elem,phase))=>Ty::Chan(elem,*phase),
@@ -31,7 +31,7 @@ fn storage_compatible(mut a:&Type,mut b:&Type,f:&SirFunc)->Result<(),Diagnostic>
         (Type::BitInt {signed:a,bits:n},Type::BitInt {signed:b,bits:m}) if a==b&&n==m=>return Ok(()),
         (Type::Float(_),Type::Float(_))|(Type::F32,Type::F32)|
         (Type::Bool,Type::Bool)|(Type::Str,Type::Str)|(Type::Void,Type::Void)|
-        (Type::OwnedBuf,Type::OwnedBuf)|(Type::MappedPages,Type::MappedPages)|(Type::DmaBuf,Type::DmaBuf)|
+        (Type::OwnedBuf,Type::OwnedBuf)|(Type::MappedPages,Type::MappedPages)|(Type::ScopedFutexWord,Type::ScopedFutexWord)|(Type::ScopedFutexParticipant,Type::ScopedFutexParticipant)|(Type::DmaBuf,Type::DmaBuf)|
         (Type::DmaInFlight,Type::DmaInFlight)|(Type::I64x4,Type::I64x4)|(Type::F64x4,Type::F64x4)=>return Ok(()),
         (Type::Chan(x,px),Type::Chan(y,py)) if *px==*py=>{a=x;b=y;},
         (Type::Future(x,px),Type::Future(y,py)) if *px==*py=>{a=x;b=y;},
@@ -48,7 +48,7 @@ fn compatible(actual:Ty<'_>,expected:Ty<'_>,f:&SirFunc)->Result<(),Diagnostic> {
         (Ty::Sret(a),Ty::Sret(b)) if a==b=>{},
         (Ty::Zero,Ty::Lane(..)|Ty::Int|Ty::Zero)|(Ty::Int,Ty::Zero)|(Ty::Lane(..),Ty::Int|Ty::Zero)=>{},
         (Ty::Lane(a,i),Ty::Lane(b,j)) if i==j=>{if let(Some(a),Some(b))=(a,b){storage_compatible(a,b,f)?;}},
-        (Ty::Int,Ty::Int)|(Ty::Float,Ty::Float)|(Ty::Bool,Ty::Bool)|(Ty::Str,Ty::Str)|(Ty::Void,Ty::Void)|(Ty::Owned,Ty::Owned)|(Ty::Mapped,Ty::Mapped)|(Ty::Dma,Ty::Dma)|(Ty::Flight,Ty::Flight)=>{},
+        (Ty::Int,Ty::Int)|(Ty::Float,Ty::Float)|(Ty::Bool,Ty::Bool)|(Ty::Str,Ty::Str)|(Ty::Void,Ty::Void)|(Ty::Owned,Ty::Owned)|(Ty::Mapped,Ty::Mapped)|(Ty::ScopedWord,Ty::ScopedWord)|(Ty::ScopedParticipant,Ty::ScopedParticipant)|(Ty::Dma,Ty::Dma)|(Ty::Flight,Ty::Flight)=>{},
         (Ty::Decl(Type::Array(a,n)),Ty::Decl(Type::Array(b,m))) if n==m=>storage_compatible(a,b,f)?,
         (Ty::Decl(Type::Struct(a)),Ty::Decl(Type::Struct(b)))|(Ty::Decl(Type::Enum(a)),Ty::Decl(Type::Enum(b))) if a==b=>{},
         (Ty::Decl(Type::DeviceCap(a)),Ty::Decl(Type::DeviceCap(b))) if a==b=>{},
@@ -69,6 +69,11 @@ fn compatible(actual:Ty<'_>,expected:Ty<'_>,f:&SirFunc)->Result<(),Diagnostic> {
     }Ok(())
 }
 fn int_storage(ty:&Type,f:&SirFunc)->bool { storage_compatible(ty,&HANDLE_INT,f).is_ok() }
+// Kernel errors may span negative errno values; the written status cannot
+// inhabit an arbitrary refined integer interval even though it is eight bytes.
+fn scoped_status_slice(ty:Ty<'_>)->bool {
+    matches!(normalize(ty),Ty::Slice(Some(Type::Int(iv)),true) if *iv==Interval::full_i64())
+}
 fn scheduled_int(ty:Ty<'_>,f:&SirFunc)->bool {
     matches!(normalize(ty),Ty::Future(inner,FuturePhase::Scheduled) if int_storage(inner,f))
 }
@@ -141,6 +146,10 @@ impl<'a> Checker<'a> {
                         };
                         if !valid_handle{return Err(err(self.f,"invalid scheduler or channel handle type/phase"));}
                         match func {
+                            StdFn::ScopedWordCreate|StdFn::ScopedWordDrop=>{
+                                if !scoped_status_slice(c[1]) {return Err(err(self.f,"scoped word status requires mutable unrefined int64 slice"));}
+                                Ty::ScopedWord
+                            }
                             StdFn::TryResizeBuf=>{
                                 match normalize(c[2]) {Ty::Slice(Some(Type::Int(_)),true)=>{},_=>return Err(err(self.f,"resize status requires mutable signed int64 slice"))}
                                 Ty::Owned
@@ -152,13 +161,16 @@ impl<'a> Checker<'a> {
                                 }
                                 Ty::Int
                             }
-                            StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostRun=>{
+                            StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostLstat|StdFn::HostReadlink|StdFn::HostGetrandom|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostRun|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostTimerfdGettime=>{
                                 match normalize(c[1]) {
-                                    Ty::Slice(Some(Type::BitInt {signed:false,bits:8}),mutable) if !matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv)||mutable=>{},
+                                    Ty::Slice(Some(Type::BitInt {signed:false,bits:8}),mutable) if !matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostReadlink|StdFn::HostGetrandom|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostTimerfdGettime)||mutable=>{},
                                     _=>return Err(err(self.f,"host bulk I/O requires a checked u8 slice with matching mutability")),
                                 }
                                 if matches!(func,StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom) {
                                     match normalize(c[4]) {Ty::Slice(Some(Type::BitInt {signed:false,bits:8}),mutable) if *func==StdFn::HostSocketSendTo || mutable=>{},_=>return Err(err(self.f,"socket address requires a checked u8 slice"))}
+                                }
+                                if matches!(func,StdFn::HostEpollPwait) {
+                                    match normalize(c[3]) {Ty::Slice(Some(Type::BitInt {signed:false,bits:8}),_)=>{},_=>return Err(err(self.f,"epoll_pwait signal set requires a checked u8 slice"))}
                                 }
                                 Ty::Int
                             }
@@ -258,7 +270,7 @@ impl<'a> Checker<'a> {
                                 if *func==StdFn::ArrayContains{Ty::Bool}else{Ty::Int}
                             }
                             _=>match func.signature().result {
-                                R::Sret=>return Err(err(self.f,"missing nominal SRET contract")),R::Ref=>return Err(err(self.f,"missing reference intrinsic contract")),R::Int=>Ty::Int,R::Float=>Ty::Float,R::Bool=>Ty::Bool,R::Str=>Ty::Str,R::Void=>Ty::Void,R::Owned=>Ty::Owned,R::Mapped=>Ty::Mapped,R::Dma=>Ty::Dma,R::Flight=>Ty::Flight,R::Device=>Ty::Device,R::Irq=>Ty::Irq,R::Fat=>Ty::Fat,R::Slice=>Ty::Slice(None,true),R::Argument(i)=>*c.get(i).ok_or_else(||err(self.f,"dependent intrinsic result missing"))?,R::Future=>{
+                                R::Sret=>return Err(err(self.f,"missing nominal SRET contract")),R::Ref=>return Err(err(self.f,"missing reference intrinsic contract")),R::Int=>Ty::Int,R::Float=>Ty::Float,R::Bool=>Ty::Bool,R::Str=>Ty::Str,R::Void=>Ty::Void,R::Owned=>Ty::Owned,R::Mapped=>Ty::Mapped,R::ScopedWord=>Ty::ScopedWord,R::Dma=>Ty::Dma,R::Flight=>Ty::Flight,R::Device=>Ty::Device,R::Irq=>Ty::Irq,R::Fat=>Ty::Fat,R::Slice=>Ty::Slice(None,true),R::Argument(i)=>*c.get(i).ok_or_else(||err(self.f,"dependent intrinsic result missing"))?,R::Future=>{
                                     if *func==StdFn::SchedCancel {
                                         let Ty::Future(inner,_)=normalize(c[0]) else{unreachable!()};
                                         Ty::Future(inner,FuturePhase::Cancelled)
@@ -310,4 +322,37 @@ pub(crate) fn verify<'a>(f:&'a SirFunc,funcs:&'a HashMap<&'a str,&'a SirFunc>,la
         SirStmt::SimdVecLoop {kind,dst_slot,src_a,src_b,len,..}=>crate::sir_simd::verify(f,*kind,*dst_slot,*src_a,*src_b,*len)?,
         SirStmt::Break|SirStmt::Continue=>{},
     }}Ok(())
+}
+
+#[cfg(test)]
+mod scoped_status_tests {
+    use super::*;
+    #[test]
+    fn participant_is_nominally_distinct_from_owner_and_integers() {
+        let p=crate::compile_to_sir_with_tier("fn main()->int{return 0}",OptTier::O0).unwrap();
+        let f=&p.funcs[0];
+        let owner=Type::ScopedFutexWord;
+        let participant=Type::ScopedFutexParticipant;
+        assert!(owner.is_linear() && participant.is_linear());
+        assert!(!owner.same_base(&participant));
+        assert!(compatible(Ty::Decl(&participant),Ty::Decl(&participant),f).is_ok());
+        assert!(compatible(Ty::Decl(&participant),Ty::Decl(&owner),f).is_err());
+        assert!(compatible(Ty::Decl(&owner),Ty::Decl(&participant),f).is_err());
+        assert!(compatible(Ty::Int,Ty::Decl(&participant),f).is_err());
+        assert!(storage_compatible(&owner,&participant,f).is_err());
+    }
+    #[test]
+    fn status_requires_mutable_unrefined_int_storage() {
+        let full=Type::int();
+        let positive=Type::Int(Interval::range(0,255));
+        let nonzero=Type::Int(Interval {non_zero:true,..Interval::full_i64()});
+        let byte=Type::BitInt {signed:false,bits:8};
+        assert!(scoped_status_slice(Ty::Slice(Some(&full),true)));
+        assert!(!scoped_status_slice(Ty::Slice(Some(&full),false)));
+        for elem in [&positive,&nonzero,&byte] {
+            assert!(!scoped_status_slice(Ty::Slice(Some(elem),true)));
+        }
+        assert!(!scoped_status_slice(Ty::Slice(None,true)));
+        assert!(!scoped_status_slice(Ty::Fat));
+    }
 }

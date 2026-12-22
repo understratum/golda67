@@ -2,7 +2,7 @@
 
 ## Status of this increment
 
-`std.os` contains a versioned **Linux syscall-number catalog** for the Linux 64-bit targets supported by Golda, plus checked file, clock, bounded polling, synchronous process/signal, bounded IPv4/IPv6/Unix-stream socket, eventfd, pidfd, memfd, inotify and descriptor-xattr facades currently implemented for Linux x86-64:
+`std.os` contains a versioned **Linux syscall-number catalog** for the Linux 64-bit targets supported by Golda, plus checked file, clock, bounded polling, synchronous process/signal, bounded IPv4/IPv6/Unix-stream socket, eventfd, pidfd, memfd, inotify, descriptor-xattr, epoll readiness and timerfd timer facades currently implemented for Linux x86-64:
 
 - `SYS_*` values select the x86-64 Linux ABI when `@target_arch() == "x86_64"`;
 - AArch64 and RISC-V64 use the 64-bit asm-generic Linux numbering;
@@ -43,6 +43,9 @@ Implemented API surface (Linux x86-64 only):
 - `mkdir_bytes(path, permissions)` accepts only 0..0777, subject to umask; `unlink_bytes` and `remove_dir_bytes` have separate non-recursive semantics. `lstat_raw` reports a 144-byte Linux x86-64 stat record without following the final symlink (except trailing-slash traversal), and publishes output only on success.
 - `read_some(fd, out, offset, count)` and `write_some(fd, data, offset, count)` return `Result[count, -errno]`. Short transfer is successful; zero read for a positive request means EOF on ordinary files/pipes. Bounds and the signed 32-bit Linux FD domain are checked before lowering. Zero-count operations still reach the kernel; the result is not a universal test of FD validity.
 - `write_all` returns `WriteAllResult::Complete(bytes)` or `WriteAllResult::Failed(bytes_done, -errno)`, preserving partial progress. With count zero it performs local range checks and returns `Complete(0)` without a syscall, even for a closed but numerically valid FD.
+- `dup_cloexec` duplicates a borrowed FD with atomic CLOEXEC; `dup3_cloexec` atomically replaces an explicitly supplied destination and always sets CLOEXEC. FDs are copyable; destination aliases become stale after replacement. `pipe(nonblocking)` returns two explicitly closed descriptors with atomic CLOEXEC and optional nonblocking.
+- `pread`/`pwrite` operate on checked slices at a nonnegative file offset without moving the shared file position. Linux O_APPEND can cause `pwrite` to append. `readv2`/`writev2` perform a single vectored syscall over exactly two checked slices and return the total short or full byte count. These I/O calls retry EINTR; writes may raise SIGPIPE.
+- `fsync` and `fdatasync` propagate negative errno including EINTR without retry; success follows filesystem durability semantics.
 - `close`, `seek` (`SeekOrigin::{Start, Current, End}`), and `truncate` preserve negative errno. `close` is never retried after `EINTR` because Linux may already have released the descriptor.
 - `fstat_raw` requires at least 144 initialized writable bytes and returns the Linux x86-64 `struct stat` byte count. This is an ABI record, not a portable metadata type; existing typed `std.fs` decoders remain the higher-level route. `read_dir` returns a `getdents64` byte count, `0` at EOF, or negative errno; record parsing remains in the existing `std.fs` layer.
 
@@ -136,6 +139,18 @@ The default descriptor is blocking: read waits when the counter is zero, and a w
 | xattrs | Descriptor-only `user.*` get/set/remove and list subset | Borrowed FD; no path/symlink variants or mutation outside the user namespace. |
 | BPF, `io_uring`, mount/namespaces, perf, ptrace, device `ioctl` | No generic wrappers; each requires dedicated design | Privilege/configuration conditions and subsystem-specific pointer/record contracts preclude a general safe syscall surface. |
 
+## Stage 8b: epoll readiness and timerfd timers — bounded scope complete
+
+**Stage 8b is complete within the agreed Linux x86-64 scope:** the typed epoll and timerfd subsets below are implemented and tested natively at O0–O3. AArch64/RISC-V64 execution is not claimed; those targets reject the wrappers with E0902.
+
+`epoll_open()` creates an `Epoll` via `epoll_create1(EPOLL_CLOEXEC)`; the descriptor is a copyable nominal value and must be closed exactly once with `epoll_close`. `epoll_add`/`epoll_modify` take an `fd` plus a typed `EpollInterest` (Read/Write/Priority/Rdhup/Edge/Oneshot); an empty mask is rejected locally with `-EINVAL` before the kernel sees it. `epoll_remove` deletes the registration and reports the kernel's `ENOENT` for a descriptor that exists but was never added. The handle checks are local (`-EINVAL`); closed or foreign descriptors surface the kernel's `-EBADF`/`-EINVAL`.
+
+`epoll_wait(handle, output, timeout_ms)` writes packed `struct epoll_event` records (12 bytes little-endian: `events` then `fd`) into a private initialized caller slice and returns the event count; `count = len/12`, so a slice shorter than 12 bytes, a negative timeout other than -1, or a timeout above INT_MAX fails locally with `-EINVAL` and the buffer stays unchanged on error. Timeout `-1` blocks indefinitely, `0` probes. `epoll_pwait` additionally takes a `&[Signal]` of at most 64 elements and converts it to an 8-byte mask. Neither wait variant restarts on EINTR: a finite timeout is never silently extended. `epoll_event_at(data, count, index)` and `epoll_event_is(event, kind)` are pure decoders over the returned bytes: count/index/stride guards return `-EINVAL`, and an fd outside `0..=INT_MAX` (the stored `epoll_data` does not fit the signed 32-bit fd domain) returns `-EIO` (`-5`). `Epoll` handles are forgeable and not linear; closing while another copy is used is a caller error.
+
+`timerfd_open(clock)`/`timerfd_open_nonblocking(clock)` create a `TimerFd` via `timerfd_create` with a closed `TimerClock` (Monotonic/Realtime/Boottime) and CLOEXEC (+NONBLOCK); creation does not retry EINTR. `timerfd_settime(handle, when, initial_ns, interval_ns)` accepts non-negative nanoseconds in a `u64`-magnitude domain, `TimerWhen::Relative` or `::Absolute`, and writes `it_interval` at offset 0 then `it_value` at offset 16 of the kernel `itimerspec`; `0, 0` disarms. It never restarts on EINTR because the state change may already have happened. `timerfd_gettime` retries EINTR and returns a checked `TimerValue { remaining_ns, interval_ns }`. Each decoded nanosecond field must stay in `0..1_000_000_000` (any out-of-domain remainder fails locally with `-EIO`), and each decoded second count must stay at or below `9223372035` or the result is `-EOVERFLOW`. That second boundary is deliberately conservative: `seconds * 1_000_000_000` must remain inside the signed 64-bit nanosecond domain for *every* admissible nanosecond remainder, so a few totals that are still representable in `i64` (for example `seconds = 9223372036` with `nsec <= 854_775_807`) are rejected as well. In practice the kernel clamps armable relative timers further below this boundary (remaining time is `KTIME_MAX` minus monotonic uptime), so the guard is a defensive decode check, not a claim about reachable kernel values. Neither check touches caller state on failure. Expirations are consumed as an 8-byte little-endian count with the existing checked `read_some`, so periodic timers accumulate counts. All timerfd and epoll descriptors are copyable `int` values: close explicitly, never twice.
+
+Native coverage: `tests/linux_epoll_timerfd_tests.rs` (lifecycle, readiness echo, arg validation, kernel errors, relative/periodic/absolute timers, overflow guard, nonblocking EAGAIN, decode guards, target/type/irq-safe gates, catalog constants and deterministic EINTR injection). Contract rows: `docs/LINUX_WRAPPER_CONTRACTS.md`.
+
 ## Stage 9: thematic UAPI constants — complete bounded scalar-constant set
 
 **Stage 9 is complete for the explicitly bounded families below.** The catalog exports and tests the fixed-value scalar constants from Linux UAPI 6.1.174 for: capability IDs (`CAP_*`, including `CAP_LAST_CAP`); inotify event/mask/init flags (`IN_*`); memfd creation and huge-page encodings (`MFD_*`); the Linux-specific fcntl command numbers, all `AT_*` flags, seal bits, write-life hints and directory-notification bits (`F_*`, `AT_*`, `RWH_*`, `RWF_*`, `DN_*`); and seccomp modes, operations, filter flags, return actions/masks, notification/addfd flags and ioctl magic (`SECCOMP_*`). `EFD_*` and `PIDFD_NONBLOCK` are included in the surrounding catalog as earlier-stage constants.
@@ -148,6 +163,144 @@ Linux UAPI is much larger than syscall numbers. It includes versioned constants 
 
 On x86-64, AArch64 and RISC-V64 the numeric ABI is selected at compile time, but target compilation is not a native execution test. Linux-specific operation wrappers must use checked target gates and actual target/runtime tests where available. Windows support will be a separate namespace and API design; Linux syscall numbers must never be treated as Windows system-call identifiers.
 
+## Filesystem links: readlink, symlink and hardlink
+
+`std.os` exposes six typed link operations on Linux x86-64: `readlink_bytes`,
+`readlinkat_bytes`, `symlink_bytes`, `symlinkat_bytes`, `link_bytes` and
+`linkat_bytes`, implemented over `readlinkat`, `symlinkat` and `linkat`.
+`DirFd::Cwd` maps to `AT_FDCWD`; `DirFd::Fd(int)` borrows an existing
+directory descriptor, validated to `0..INT_MAX` in the `Fd` branch before the
+conversion — so `Fd(-100)` can never alias `AT_FDCWD` from source — otherwise
+local `-EBADF`. A closed in-range descriptor cannot be detected locally and
+is reported by the kernel as `EBADF` from the syscall itself.
+`LinkFollow::Follow` adds `AT_SYMLINK_FOLLOW` for `linkat` only — `link_bytes`
+is exactly `linkat(..., NoFollow)` with both dirfds at `AT_FDCWD`, matching
+POSIX `link` semantics where the final component symlink itself is linked.
+There is no raw syscall executor, no caller-supplied flag word, no
+`AT_EMPTY_PATH` and no non-`*at` syscall variants; the raw `host_linkat`
+helper reachable from source (`std.fs.host_linkat`) keeps the same closed
+flag set — only `0` and `AT_SYMLINK_FOLLOW` are accepted and anything else
+returns local `-EINVAL` before the syscall.
+
+Paths are arbitrary byte slices: non-UTF-8 names work end to end. Interior
+NUL → local `-EINVAL`, length above 4095 bytes → local `-ENAMETOOLONG`,
+out-of-range dirfd → local `-EBADF`, all before the kernel. `readlink` returns
+`Ok(n)` with exactly `n` bytes placed and **no appended NUL**; a short output
+buffer truncates silently, and `n == len(out)` cannot distinguish truncation
+from an exact fit — that limitation is part of the contract. Kernel failures:
+EINVAL for a non-symlink, ENOENT for a missing path, ENAMETOOLONG for long
+paths. Empty paths are rejected by the API before the syscall with local
+`-ENOENT`: the kernel's `O_PATH` empty-path `readlinkat` special case is not
+reachable through descriptors these wrappers create, so the result is
+deterministic for every descriptor a program can name here. `AT_EMPTY_PATH`
+is never passed to the kernel; zero-length output buffers cannot be expressed
+in source (Golda rejects `[T; 0]`).
+
+`symlink` targets may be relative, dangling or non-UTF-8; an existing link
+name returns EEXIST. `link`/`linkat(NoFollow)` never follow the final
+component; `Follow` resolves it (dangling → ENOENT) and hard-links the
+resolved inode, raising the target's link count. Linking a directory returns
+EPERM, a missing source ENOENT, an existing destination EEXIST. Successful
+calls create exactly one directory entry; failed calls leave the filesystem
+unchanged. Symlinks and hardlink names are removed with `unlink_bytes` like
+regular files; content persists while any hardlink name remains.
+
+EINTR policy: `readlinkat` retries (read-only query, no side effects);
+`symlinkat` and `linkat` never retry because their directory-entry effect may
+already have occurred, so `-EINTR` surfaces as `Err(-4)`. The policy is
+verified by test-only ptrace injection at O0–O3
+(`tests/support/linux_links_eintr_fault.py`), which substitutes the syscall
+result without executing the kernel call.
+
+Only Linux x86-64 is supported; AArch64, RISC-V64, Windows and bare-metal
+targets are rejected with E0902 at compile time. Tests:
+`tests/linux_links_tests.rs` — native O0–O3 roundtrips on real files
+(symlink/hardlink creation, both `LinkFollow` modes, relative targets and
+dirfd scoping, non-UTF-8 names, buffer boundaries, error codes, cleanup),
+source-level type/arity negatives, raw-SIR intrinsic arity/type/target/
+lifetime negatives and injected EINTR retry policy.
+
+## Entropy: getrandom
+
+`std.os` exposes one typed entropy query on Linux x86-64:
+`std.os.getrandom(out: &mut [u8], flags: GetrandomFlags) -> Result[int, int]`,
+implemented over the raw `getrandom(2)` syscall (x86-64 number 318) inside a
+closed typed surface — there is no general raw-syscall executor behind it.
+
+`GetrandomFlags { nonblock, random, insecure }` is a closed struct whose
+fields map to `GRND_NONBLOCK` (1), `GRND_RANDOM` (2) and `GRND_INSECURE` (4);
+the wrapper OR-combines them before the call. `random` together with
+`insecure` is rejected locally with `Err(-22)` and never reaches the kernel
+(verified with a `--count-only` ptrace run), as do negative flag words and
+counts above `INT_MAX` arriving through forged raw-SIR calls. The local
+check is fail-fast defense, not a replacement for kernel validation: Linux
+itself rejects unknown `GRND` bits (8, 256, ...) and the conflicting
+`RANDOM|INSECURE` combination with `EINVAL`, confirmed by a test probe of
+raw syscall 318.
+
+Field warnings: `insecure` (`GRND_INSECURE`, Linux 5.6+) may return output
+produced before the CSPRNG is initialized — such output is unfit for
+cryptographic secrets, and kernels without the flag (Linux older than
+5.6, unless backported) may fail it with `EINVAL`. `nonblock`
+(`GRND_NONBLOCK`) surfaces `-EAGAIN` when the requested source is not
+ready — the CRNG not yet initialized for the default source; on kernels
+before 5.6 an empty input entropy pool under `GRND_RANDOM` (since Linux
+5.6 `GRND_RANDOM` is ignored and the urandom source is used) — and is
+not a generic "exhausted pool" signal.
+
+The kernel writes directly into the caller's buffer. `Ok(n)` reports the
+number of bytes written: `n == len(out)` for a normal full read,
+`0 < n < len(out)` whenever the kernel stops early without an error — a
+signal interrupting a large `flags=0` request (reproduced on this kernel
+with a 16 MiB buffer: 335872–405504 bytes returned), or, on kernels
+before Linux 5.6 where `GRND_RANDOM` still selects the input pool, a
+drained `GRND_RANDOM` pool (since 5.6 the flag is ignored) — and
+`n == 0` only for the empty slice, which performs no syscall. Partial success is published as-is and never converted into an
+error; a short read is distinguished from an error only by `Ok(n)` with
+`n < len(out)`. This handling is covered by a deterministic ptrace test
+that writes a known prefix into the child's buffer and returns a reduced
+count (`--poke-bytes`/`--return-n`); that injection exercises the facade's
+publication of `Ok(n < len)`, not real kernel signal delivery, which is
+documented rather than forced.
+
+Error guarantees are split by where they are raised. Local rejections
+before the syscall — invalid flag combinations, the oversized-count guard,
+the empty request — leave the caller's buffer untouched by construction
+and are tested (`--count-only` runs assert that no syscall is issued).
+Once the buffer has been handed to the kernel, error returns assume a
+conforming kernel and memory with no trace/seccomp layer subverting the
+result: `-EINTR` (-4) surfaces without a restart
+(the kernel copies nothing before returning it, so re-entering a blocking
+entropy wait would silently extend the caller's request), `-EAGAIN` (-11)
+reports a not-ready source under `NONBLOCK`, `-ENOSYS` (-38) marks a
+kernel without getrandom, and `EFAULT` is unreachable because the slice
+always carries a valid pointer. No claim is made about buffer state under
+a subverted syscall result or a non-conforming kernel; an anomalous
+successful count above `len(out)` (possible only with a subverted result)
+is converted to `Err(-5)` and tested by injection, without asserting that
+the buffer stayed untouched in that case.
+
+Only Linux x86-64 is supported; AArch64, RISC-V64, Windows and bare-metal
+targets are rejected with E0902 at compile time. Tests:
+`tests/linux_getrandom_tests.rs` — native O0–O3 buffer contracts (prefill,
+fill, locally rejected combination, raw intrinsic path), source-level
+type/arity negatives, raw-SIR intrinsic arity/type/target/lifetime
+negatives, catalog exports, injected EINTR without restart, deterministic
+partial-result publication (`--poke-bytes`/`--return-n` prefix write with
+a reduced count), anomalous `n > len` conversion to `Err(-5)`, valid flag
+combinations 3/5 proven to reach the kernel (capability-aware outcomes,
+including the documented `EINVAL` for `GRND_INSECURE` on kernels without
+the flag), a capability-aware kernel probe pinning `EINVAL` for
+unknown/conflicting `GRND` bits without forcing blocking waits, a
+deterministic injected-`EINVAL` propagation test for kernels without
+`GRND_INSECURE`, and `--count-only` runs proving locally rejected flags
+and the empty slice issue no syscall
+(`tests/support/linux_getrandom_eintr_fault.py`, one injection per run,
+`calls`/`injected` counts asserted). The oversized-count guard above
+`INT_MAX` cannot be forced natively (zero-length arrays are E0107 and a
+larger-than-2 GiB slice is not constructible), so it is covered by the
+wrapper code and raw-SIR verification only.
+
 ## Safe wrapper roadmap
 
 Общие правила error/ownership/buffer contracts и Linux x86-64/AArch64/RISC-V64 syscall ABI зафиксированы в [Linux safe-wrapper rules](LINUX_SAFE_WRAPPER_RULES.md). Typed anonymous page-mapping API реализован на всех трёх Linux ABI: x86-64 native runtime tests, AArch64/RISC-V64 cross-target ELF tests O0–O3. Для последних native/emulated runtime execution пока не подтверждалась. `SYS_MADVISE` в каталоге — только номер UAPI; отдельный типизированный `std.mem.advise_pages` поддерживает недеструктивные hints на Linux x86-64.
@@ -157,11 +310,11 @@ Wrappers should provide typed, checked operations rather than forwarding arbitra
 1. **Inventory:** completed in [the inventory](LINUX_HOST_API_INVENTORY.md); source wrappers and per-target aliases are recorded.
 2. **Safe-wrapper rules:** documented in [Linux safe-wrapper rules](LINUX_SAFE_WRAPPER_RULES.md), including errno, ownership, memory, target gates and the three Linux ABIs.
 3. **Memory/mappings:** implemented as typed `std.mem` anonymous page mappings with a linear owner and checked protection transitions; `advise_pages` exposes only non-destructive hints on Linux x86-64.
-4. **Files/descriptors:** checked byte-path/FD facade, exclusive create/no-replace rename, mkdir/unlink/rmdir and no-follow raw metadata implemented in `std.os` on Linux x86-64; descriptors are explicit borrowed integers, not linear owners.
+4. **Files/descriptors:** checked byte-path/FD facade, exclusive create/no-replace rename, mkdir/unlink/rmdir, no-follow raw metadata and typed readlink/symlink/hardlink operations (`DirFd`, `LinkFollow`) implemented in `std.os` on Linux x86-64; descriptors are explicit borrowed integers, not linear owners.
 5. **Processes/signals:** synchronous checked launch/exact-child wait, validated PID and packed argv helpers, closed signal-send enum and documented limits implemented on Linux x86-64.
 6. **Time/readiness:** Realtime/Monotonic/Boottime clocks, `sleep_ms`, `poll_one` and bounded (64-FD) `poll_many` implemented on Linux x86-64; native O0–O3 coverage includes scheduler interaction. The legacy scheduler is a separate interface, not an errno-preserving checked poll replacement.
 7. **Network/IPC:** bounded IPv4/IPv6 stream/datagram and AF_UNIX stream socketpair, stream send-all with progress, typed shutdown and explicit-close lifecycle are implemented and tested on Linux x86-64. DNSSEC, pathname sockets, ancillary data and linear socket ownership remain outside this bounded subset.
-8. **Synchronization/specialized interfaces:** complete for the bounded Linux x86-64 eventfd, pidfd, memfd, inotify and FD-xattr subsets described above. Futex is explicitly deferred and not exposed; BPF, io_uring, mount/namespaces, perf, ptrace and device ioctl are outside this scope and require dedicated types, policy and kernel/configuration-specific tests.
+8. **Synchronization/specialized interfaces:** complete for the bounded Linux x86-64 eventfd, pidfd, memfd, inotify, FD-xattr, epoll, timerfd and getrandom entropy-query subsets described above. Futex is explicitly deferred and not exposed; BPF, io_uring, mount/namespaces, perf, ptrace and device ioctl are outside this scope and require dedicated types, policy and kernel/configuration-specific tests.
 9. **Thematic UAPI constants:** complete for the bounded fixed-value CAP/IN/MFD/Linux-fcntl/AT/RWH/RWF/DN/seccomp families listed above, with exhaustive name checks and compile-time value assertions on Linux x86-64, AArch64 and RISC-V64. Broader Linux UAPI macro coverage remains incomplete by design.
 10. **Completeness matrix:** pending. Each x86-64 UAPI syscall needs an explicit wrapper/higher-level/conditional/unsupported status plus evidence appropriate to the claim. AArch64 and RISC-V64 remain experimental, outside the current completion scope; cross-compilation alone is not runtime coverage.
 

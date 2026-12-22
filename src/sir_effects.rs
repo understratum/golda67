@@ -18,14 +18,14 @@ fn error(msg:&str)->Diagnostic {Diagnostic::error("E0901",format!("memory effect
 fn intrinsic_may_write(func:StdFn)->bool {
     use StdFn::*;
     match func {
-        EmptyBuf|TryResizeBuf|HostCreateNew|HostRenameNew|HostClockRead|HostMkdir|HostRemove|HostRename|HostOpenDir|HostSeek|HostTruncate|HostFstat|HostSocketLocal|HostSocketPeer|HostLstat|HostReadDir|HostRun|HostPollOne|HostPollMany|HostSocketOpen|HostSocketOpen6|HostSocketError|HostSocketDisconnect|HostSocketConnect|HostSocketBind|HostSocketConnect6|HostSocketMulticast|HostSocketBind6|HostSocketListen|HostSocketShutdown|HostSocketNonblocking|HostSocketAccept|HostSocketPair|HostXattrGet|HostXattrSet|HostXattrList|HostXattrRemove|HostInotifyOpen|HostInotifyAdd|HostInotifyRemove|HostMemfdCreate|HostMemfdGetSeals|HostMemfdAddSeal|HostEventfdOpen|HostPidfdOpen|HostPidfdSendSignal|HostSocketOption|HostSocketTimeout|HostSocketMulticastInterface|HostSocketIpOption|HostSocketSend|HostSocketSendTo|HostSocketRecvFrom|HostSocketRecv|HostChmod|HostRead|HostWrite|HostOpen|HostReadByte|HostWriteByte|HostClose|SretStore {..}|ArraySort|ArrayReverse|AllocBuf|BufWrite|FreeBuf|MapPages|ProtectPages|UnmapPages|MappedWrite|AdvisePages|SliceSet {..}|
-        AtomicStore|AtomicFetchAdd|AtomicCas|BufCopy|BufFill|WriteFile|
+        EmptyBuf|TryResizeBuf|HostCreateNew|HostRenameNew|HostClockRead|HostMkdir|HostRemove|HostRename|HostOpenDir|HostSeek|HostTruncate|HostFstat|HostSocketLocal|HostSocketPeer|HostLstat|HostReadDir|HostRun|HostPollOne|HostPollMany|HostSocketOpen|HostSocketOpen6|HostSocketError|HostSocketDisconnect|HostSocketConnect|HostSocketBind|HostSocketConnect6|HostSocketMulticast|HostSocketBind6|HostSocketListen|HostSocketShutdown|HostSocketNonblocking|HostSocketAccept|HostSocketPair|HostXattrGet|HostXattrSet|HostXattrList|HostXattrRemove|HostInotifyOpen|HostInotifyAdd|HostInotifyRemove|HostTimerfdCreate|HostTimerfdSettime|HostTimerfdGettime|HostEpollOpen|HostEpollCtl|HostEpollWait|HostEpollPwait|HostMemfdCreate|HostReadv2|HostWritev2|HostPread|HostPwrite|HostFdDup3|HostFdPipe|HostFdDup|HostFdSync|HostFdDataSync|HostMemfdGetSeals|HostMemfdAddSeal|HostEventfdOpen|HostPidfdOpen|HostPidfdSendSignal|HostSocketOption|HostSocketTimeout|HostSocketMulticastInterface|HostSocketIpOption|HostSocketSend|HostSocketSendTo|HostSocketRecvFrom|HostSocketRecv|HostChmod|HostReadlink|HostSymlink|HostLinkat|HostGetrandom|HostRead|HostWrite|HostOpen|HostReadByte|HostWriteByte|HostClose|SretStore {..}|ArraySort|ArrayReverse|AllocBuf|BufWrite|FreeBuf|MapPages|ProtectPages|UnmapPages|MappedWrite|AdvisePages|SliceSet {..}|        AtomicStore|AtomicFetchAdd|AtomicCas|BufCopy|BufFill|WriteFile|
         DeviceClaim|DeviceRelease|MmioWrite|DmaAlloc|DmaWrite|DmaSubmit|DmaComplete|DmaFree|
         IrqClaim|IrqRelease|IrqEnable|IrqDisable|IrqAck=>true,
         SchedSpawn|SchedPoll|SchedValue|SchedYield|SchedSelect2|SchedSelect3|SchedRun|SchedFree|SchedCancel=>true,
         ChanCreate|ChanSend|ChanReceive|ChanClose|ChanFree=>true,
         IoFuture|IrqFuture|SchedIoPoll=>true,
         SchedMmap|SchedFork|SchedWait|SchedStore=>true,
+        ScopedExecute {..}|ScopedRun {..}|ScopedWordCreate|ScopedWordDrop|ScopedWordLoad|ScopedWordStore|ScopedWordCas|ScopedWordWait|ScopedWordWake=>true,
         LinuxOsFileGuard|HostSignal|HostEnvCount|HostEnvAt|HostArgCount|HostArgAt|Print|Println|Eprintln|PrintInt|PrintHex|PrintBool|Abs|Min|Max|Clamp|Pow|
         Isqrt|Gcd|Lcm|DivOr|ModOr|DivCeil|ModPow|Fib|Factorial|Binom|IsPrime|
         SinFixed|CosFixed|Lerp|WrappingAdd|WrappingMul|SaturatingAdd|SaturatingSub|
@@ -43,6 +43,13 @@ fn intrinsic_may_write(func:StdFn)->bool {
         StrHash64|FatPtrRawPtr|FatPtrRawLen|FatPtrMake|SliceSubslice {..}|MulHi64|UMulHi64|
         MmioRead|DmaRead|IrqPending|SchedLoad|SchedWorkers=>false,
     }
+}
+// A scoped call can allocate a temporary shared mapping or invoke a worker.
+// Until worker effects and lifecycle are proved, do not infer that these
+// operations preserve allocation-generation facts across a call.
+fn intrinsic_may_allocate(func:StdFn)->bool {
+    matches!(func,StdFn::EmptyBuf|StdFn::TryResizeBuf|StdFn::AllocBuf|StdFn::DmaAlloc|
+        StdFn::ScopedWordCreate|StdFn::ScopedRun {..}|StdFn::ScopedExecute {..})
 }
 fn propagate(writes:&mut [bool],callers:&[Vec<usize>],mut fuel:usize)->Result<(),Diagnostic>{
     let mut queue:VecDeque<_>=writes.iter().enumerate().filter_map(|(i,&w)|w.then_some(i)).collect();
@@ -88,7 +95,7 @@ pub(crate) fn analyze(p:&CompiledProgram,max_work:usize)->Result<Summaries<'_>,D
                 SirExpr::Call {func_name,..}=>{
                     let callee=*directory.get(func_name.as_str()).ok_or_else(||error("unknown callee"))?;callers[callee].push(fi);
                 }
-                SirExpr::StdCall {func,..}=>{let effect=intrinsic_may_write(*func);writes[fi]|=effect;nested_writes[fi]|=effect;allocations[fi]|=matches!(func,StdFn::EmptyBuf|StdFn::TryResizeBuf|StdFn::AllocBuf|StdFn::DmaAlloc);},
+                SirExpr::StdCall {func,..}=>{let effect=intrinsic_may_write(*func);writes[fi]|=effect;nested_writes[fi]|=effect;allocations[fi]|=intrinsic_may_allocate(*func);},
                 SirExpr::ArrayLit {..}|SirExpr::ArrayRepeat {..}|SirExpr::StructLit {..}=>writes[fi]=true,
                 _=>{},
             }
@@ -125,6 +132,46 @@ mod tests {
         assert!(StdFn::ArraySort.is_pure());assert!(intrinsic_may_write(StdFn::ArraySort));
         assert!(intrinsic_may_write(StdFn::ArrayReverse));assert!(!intrinsic_may_write(StdFn::AtomicLoad));
         assert!(intrinsic_may_write(StdFn::AtomicStore));
+        for f in [StdFn::ScopedExecute {worker:0},StdFn::ScopedRun {worker:0},StdFn::ScopedWordCreate,StdFn::ScopedWordDrop,StdFn::ScopedWordLoad,StdFn::ScopedWordStore,StdFn::ScopedWordCas,StdFn::ScopedWordWait,StdFn::ScopedWordWake] {
+            assert!(intrinsic_may_write(f),"{f:?} must block speculative memory reuse");
+            assert!(!f.is_pure(),"{f:?} must not be folded or reordered as pure");
+            let operation=SirStmt::Expr(SirExpr::StdCall {func:f,args:vec![]});
+            assert!(crate::host_runtime_x86::may_read_memory(&[operation.clone()],&[]),"{f:?} must block speculative array execution");
+            let callee=SirFunc {name:"worker".into(),params:vec![],ret_ty:Type::Void,is_pure:false,is_async:false,locals:vec![],body:vec![operation],span:crate::span::Span::new(0,0)};
+            let caller=SirStmt::If {cond:SirExpr::Bool(false),then_body:vec![SirStmt::Expr(SirExpr::Call {func_name:"worker".into(),args:vec![]})],else_body:vec![]};
+            assert!(crate::host_runtime_x86::may_read_memory(&[caller],&[callee]),"transitive {f:?}");
+        }
+    }
+    #[test]
+    fn host_external_buffer_writers_block_speculative_execution() {
+        // Helpers that write caller buffers through the kernel must be treated
+        // as external-write barriers by every optimizer tier (may_read_memory
+        // feeds Futamura/supercompile and the tier external-write analysis).
+        for f in [StdFn::HostEpollWait, StdFn::HostEpollPwait, StdFn::HostTimerfdGettime] {
+            let operation=SirStmt::Expr(SirExpr::StdCall {func:f,args:vec![]});
+            assert!(crate::host_runtime_x86::may_read_memory(&[operation.clone()],&[]),"{f:?} must block speculative external writes");
+            let callee=SirFunc {name:"external_writer".into(),params:vec![],ret_ty:Type::Void,is_pure:false,is_async:false,locals:vec![],body:vec![operation],span:crate::span::Span::new(0,0)};
+            let caller=SirStmt::If {cond:SirExpr::Bool(false),then_body:vec![SirStmt::Expr(SirExpr::Call {func_name:"external_writer".into(),args:vec![]})],else_body:vec![]};
+            assert!(crate::host_runtime_x86::may_read_memory(&[caller],&[callee]),"transitive {f:?}");
+        }
+    }
+    #[test]
+    fn scoped_allocation_effects_propagate_through_callers() {
+        for func in [StdFn::ScopedWordCreate,StdFn::ScopedRun {worker:0},StdFn::ScopedExecute {worker:0}] {
+            assert!(intrinsic_may_allocate(func),"{func:?}");
+        }
+        let mut p=crate::compile_to_sir_with_tier("fn main()->int{return 0}",OptTier::O0).unwrap();
+        let mut callee=p.funcs[0].clone();callee.name="scope_effect".into();
+        callee.body=vec![SirStmt::Expr(SirExpr::StdCall {func:StdFn::ScopedExecute {worker:0},
+            args:vec![SirExpr::Int(0),SirExpr::Int(0)]}),SirStmt::Return(Some(SirExpr::Int(0)))];
+        p.funcs[0].body=vec![SirStmt::Expr(SirExpr::Call {func_name:"scope_effect".into(),args:vec![]}),
+            SirStmt::Return(Some(SirExpr::Int(0)))];p.funcs.push(callee);
+        // Deliberately invoke analysis in isolation; mandatory SIR validation
+        // still rejects the synthetic internal operation before production use.
+        let effects=analyze(&p,100_000).unwrap();
+        assert!(effects.may_allocate("scope_effect") && effects.may_allocate("main"));
+        assert!(effects.may_write("scope_effect") && effects.may_write("main"));
+        assert_eq!(crate::sir_verify::verify_program(&p).unwrap_err().code,"E0901");
     }
     #[test]
     fn missing_summary_and_exhausted_traversal_fail_closed(){

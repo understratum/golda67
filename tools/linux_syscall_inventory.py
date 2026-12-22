@@ -37,6 +37,9 @@ PATHS = {
  'GETDENTS64': ('W', 'std.os.read_dir; std.fs.host_read_dir', 'x86', 'F,D'),
  'MKDIR': ('W', 'std.os.mkdir_bytes; std.fs.host_mkdir', 'x86', 'D,F'),
  'UNLINKAT': ('W', 'std.os.unlink_bytes/remove_dir_bytes; std.fs.host_remove', 'x86', 'D,F'),
+ 'READLINKAT': ('W', 'std.os.readlink_bytes/readlinkat_bytes; bounded output, no NUL, Fd-branch dirfd check, empty path -ENOENT', 'x86', 'L'),
+ 'SYMLINKAT': ('W', 'std.os.symlink_bytes/symlinkat_bytes; typed DirFd, byte paths', 'x86', 'L'),
+ 'LINKAT': ('W', 'std.os.link_bytes/linkat_bytes; typed DirFd and LinkFollow, raw flags closed to {0, AT_SYMLINK_FOLLOW}', 'x86', 'L'),
  'RENAME': ('H', 'std.fs.host_rename', 'x86', 'D'),
  'RENAMEAT2': ('W', 'std.os.rename_new_bytes; std.fs.host_rename_new (RENAME_NOREPLACE)', 'x86', 'D,F'),
  'CHMOD': ('H', 'std.fs.host_chmod', 'x86', 'P'),
@@ -57,8 +60,26 @@ PATHS = {
  'INOTIFY_INIT1': ('W', 'std.os.inotify_open (nonblocking and CLOEXEC)', 'x86', 'I8'),
  'INOTIFY_ADD_WATCH': ('W', 'std.os.inotify_add (bounded path and event masks)', 'x86', 'I8'),
  'INOTIFY_RM_WATCH': ('W', 'std.os.inotify_remove', 'x86', 'I8'),
- 'FCNTL': ('W', 'std.os.memfd_seals/memfd_add_seal; std.os.socket_nonblocking/eventfd_nonblocking; process runner validates/duplicates descriptors', 'x86', 'P,N,I8'),
- 'PIPE2': ('I', 'process runner exec-error pipe', 'x86', 'P'),
+ 'EPOLL_CREATE1': ('W', 'std.os.epoll_open (epoll handle, CLOEXEC)', 'x86', 'I8'),
+ 'EPOLL_CTL': ('W', 'std.os.epoll_add/epoll_modify/epoll_remove (typed interest)', 'x86', 'I8'),
+ 'EPOLL_WAIT': ('W', 'std.os.epoll_wait (private packed event buffer)', 'x86', 'I8'),
+ 'EPOLL_PWAIT': ('W', 'std.os.epoll_pwait (typed signal mask)', 'x86', 'I8'),
+ 'TIMERFD_CREATE': ('W', 'std.os.timerfd_open/timerfd_open_nonblocking (closed clock set)', 'x86', 'I8'),
+ 'TIMERFD_SETTIME': ('W', 'std.os.timerfd_settime (relative/absolute, non-negative ns)', 'x86', 'I8'),
+ 'TIMERFD_GETTIME': ('W', 'std.os.timerfd_gettime (checked TimerValue)', 'x86', 'I8'),
+ 'GETRANDOM': ('W', 'std.os.getrandom (typed GetrandomFlags, partial-result contract)', 'x86', 'I9'),
+
+ 'FCNTL': ('W', 'std.os.dup_cloexec, memfd_seals/memfd_add_seal, socket_nonblocking/eventfd_nonblocking; process runner validates/duplicates descriptors', 'x86', 'P,N,I8,FD'),
+ 'DUP': ('H', 'std.os.dup_cloexec uses fcntl F_DUPFD_CLOEXEC, not dup', 'x86', 'FD'),
+ 'DUP3': ('W', 'std.os.dup3_cloexec (fixed O_CLOEXEC)', 'x86', 'FD'),
+ 'PIPE': ('H', 'std.os.pipe uses pipe2 (fixed CLOEXEC)', 'x86', 'FD'),
+ 'PIPE2': ('W', 'std.os.pipe (CLOEXEC, optional NONBLOCK); process runner', 'x86', 'FD,P'),
+ 'PREAD64': ('W', 'std.os.pread, checked byte slice', 'x86', 'FD'),
+ 'PWRITE64': ('W', 'std.os.pwrite, checked byte slice', 'x86', 'FD'),
+ 'READV': ('W', 'std.os.readv2, exactly two checked byte slices', 'x86', 'FD'),
+ 'WRITEV': ('W', 'std.os.writev2, exactly two checked byte slices', 'x86', 'FD'),
+ 'FSYNC': ('W', 'std.os.fsync', 'x86', 'FD'),
+ 'FDATASYNC': ('W', 'std.os.fdatasync', 'x86', 'FD'),
  'DUP2': ('I', 'process runner stdio setup', 'x86', 'P'),
  'CLOSE_RANGE': ('I', 'process runner sets CLOEXEC', 'x86', 'P'),
  'EXIT_GROUP': ('H', 'exit intrinsic and backend termination; process runner failure', 'all backend', 'P,B'),
@@ -178,12 +199,12 @@ runtime-тестов до реализации; их contracts и evidence пр�
   расхождение `std.os.SYS_*`. На других targets или при `—` не заявляется
   callable wrapper по этому имени.
 
-Доказательства: **F** `tests/std_os_linux_tests.rs`, `tests/host_bulk_tests.rs`,
+Доказательства: **L** `tests/linux_links_tests.rs`;
+**F** `tests/std_os_linux_tests.rs`, `tests/host_bulk_tests.rs`,
 `tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
 `tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;
 **P** `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs`;
-**N** `tests/std_os_linux_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`; **T** `tests/clock_runtime_tests.rs`,
-`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
+**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
 **A** `tests/allocator_runtime_tests.rs`; **S** `src/par_threads_x86.rs`,
 `src/async_scheduler_x86.rs`, `tests/scheduler_runtime_regression_tests.rs`;
 **X** `src/codegen_x86_64.rs`, `tests/host_runtime_tests.rs`; **B**

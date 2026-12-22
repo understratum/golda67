@@ -7,13 +7,12 @@ are explicit to prevent newly added syscall names from inheriting a decision.
 
 GROUPS = [
     ('P', 'FD lifecycle: dup/pipe with linear owners, CLOEXEC and rollback', '''
-DUP DUP3 PIPE
 '''),
     ('P', 'File I/O: bounded slices, offsets, partial progress and EINTR policy', '''
-COPY_FILE_RANGE FADVISE64 FALLOCATE FDATASYNC FSYNC PREAD64 PREADV PREADV2 PWRITE64 PWRITEV PWRITEV2 READAHEAD READV WRITEV SENDFILE SPLICE TEE VMSPLICE SYNC_FILE_RANGE
+COPY_FILE_RANGE FADVISE64 FALLOCATE PREADV PREADV2 PWRITEV PWRITEV2 READAHEAD SENDFILE SPLICE TEE VMSPLICE SYNC_FILE_RANGE
 '''),
     ('P', 'Paths and metadata: byte paths, dirfd ownership and typed flags/records', '''
-ACCESS FACCESSAT FACCESSAT2 FCHMOD FCHMODAT FCHOWN FCHOWNAT FSTATFS FUTIMESAT GETCWD LCHOWN LINK LINKAT LSTAT MKDIRAT OPENAT2 READLINK READLINKAT STAT STATFS STATX SYMLINK SYMLINKAT TRUNCATE UTIME UTIMENSAT UTIMES
+ACCESS FACCESSAT FACCESSAT2 FCHMOD FCHMODAT FCHOWN FCHOWNAT FSTATFS FUTIMESAT GETCWD LCHOWN LSTAT MKDIRAT OPENAT2 STAT STATFS STATX TRUNCATE UTIME UTIMENSAT UTIMES
 '''),
     ('P', 'Filesystem attributes: bounded byte buffers, capability and flags policy', '''
 GETXATTR LGETXATTR LISTXATTR LLISTXATTR LREMOVEXATTR LSETXATTR REMOVEXATTR SETXATTR
@@ -22,19 +21,19 @@ GETXATTR LGETXATTR LISTXATTR LLISTXATTR LREMOVEXATTR LSETXATTR REMOVEXATTR SETXA
 FLOCK
 '''),
     ('P', 'Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR', '''
-EPOLL_CREATE1 EPOLL_CTL EPOLL_PWAIT EPOLL_PWAIT2 EPOLL_WAIT
+EPOLL_PWAIT2
 '''),
     ('P', 'Connected/addressed sockets: typed family/address, short I/O and close state', '''
 RECVMMSG RECVMSG SENDMMSG SENDMSG
 '''),
     ('P', 'Clocks and waiting: typed clock/time range and interruption semantics', '''
-CLOCK_GETRES CLOCK_NANOSLEEP NANOSLEEP TIMERFD_CREATE TIMERFD_GETTIME TIMERFD_SETTIME
+CLOCK_GETRES CLOCK_NANOSLEEP NANOSLEEP
 '''),
     ('P', 'Process identity/resources: typed PID/UID/GID and checked kernel errors', '''
 GETEGID GETEUID GETGID GETGROUPS GETPGID GETPGRP GETPPID GETPRIORITY GETRESGID GETRESUID GETRLIMIT GETRUSAGE GETSID GETTID GETUID PRLIMIT64 SETPGID SETPRIORITY SETRLIMIT SETSID
 '''),
     ('P', 'System information: bounded initialized output and typed records', '''
-GETCPU GETRANDOM SYSINFO TIMES UNAME
+GETCPU SYSINFO TIMES UNAME
 '''),
     ('P', 'Memory/IPC: linear owner, layout, sharing and synchronization contract', '''
 FUTEX FUTEX_WAITV MEMBARRIER MINCORE MSYNC
@@ -55,7 +54,7 @@ RT_SIGPENDING RT_SIGPROCMASK RT_SIGQUEUEINFO RT_SIGSUSPEND RT_SIGTIMEDWAIT RT_TG
 SCHED_GETATTR SCHED_GETPARAM SCHED_GETSCHEDULER SCHED_GET_PRIORITY_MAX SCHED_GET_PRIORITY_MIN SCHED_RR_GET_INTERVAL SCHED_SETAFFINITY SCHED_SETATTR SCHED_SETPARAM SCHED_SETSCHEDULER SCHED_YIELD
 '''),
     ('D', 'Limited higher-level alternative exists; no general raw variant', '''
-ACCEPT CREAT EVENTFD GETDENTS OPEN POLL RENAMEAT RMDIR SELECT UNLINK
+ACCEPT CREAT EVENTFD GETDENTS LINK OPEN POLL READLINK RENAMEAT RMDIR SELECT SYMLINK UNLINK
 '''),
     ('D', 'Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement)', '''
 AFS_SYSCALL CREATE_MODULE EPOLL_CTL_OLD EPOLL_WAIT_OLD GETPMSG GET_KERNEL_SYMS GET_THREAD_AREA NFSSERVCTL EPOLL_CREATE INOTIFY_INIT SIGNALFD PUTPMSG QUERY_MODULE SECURITY SET_THREAD_AREA SYSFS TUXCALL USELIB USTAT VSERVER
@@ -123,13 +122,16 @@ DETAILS = {
     'RMDIR': 'std.fs.remove supports directory removal via unlinkat',
     'SELECT': 'std.os.poll_many is a bounded readiness alternative, not select semantics',
     'UNLINK': 'std.fs.remove uses unlinkat for the checked path subset',
+    'LINK': 'std.os.link_bytes/linkat_bytes provide the checked path subset via linkat with AT_FDCWD; no direct link syscall',
+    'SYMLINK': 'std.os.symlink_bytes/symlinkat_bytes provide the checked path subset via symlinkat with AT_FDCWD; no direct symlink syscall',
+    'READLINK': 'std.os.readlink_bytes/readlinkat_bytes provide the checked path subset via readlinkat with AT_FDCWD; no direct readlink syscall',
     'STAT': 'Propose typed following-path metadata; std.fs.lstat and fstat cover other cases only',
     'LSTAT': 'std.fs.lstat exists via newfstatat; no direct lstat syscall wrapper',
     'MKDIRAT': 'std.fs.mkdir exists for path/mode; no arbitrary dirfd',
     'FUTIMESAT': 'Propose typed timestamps/dirfd; consider utimensat semantics',
     'TRUNCATE': 'std.os.truncate handles borrowed FD, not path-based truncate',
     'FCHMOD': 'std.fs.chmod handles path, not owned FD semantics',
-    'EPOLL_CREATE': 'No wrapper; prefer future CLOEXEC epoll_create1 design',
+    'EPOLL_CREATE': 'Legacy epoll_create(2); std.os.epoll_open uses epoll_create1 with CLOEXEC instead',
     'INOTIFY_INIT': 'std.os.inotify_open uses inotify_init1 with CLOEXEC and NONBLOCK',
     'SIGNALFD': 'No wrapper; prefer future CLOEXEC signalfd4 design',
     'IO_SETUP': 'No wrapper: legacy kernel AIO requires separate buffer lifetime and cancellation design',
