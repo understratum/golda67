@@ -3091,7 +3091,7 @@ enum PriorityWhich { Process, ProcessGroup, User }
 enum IoPrioWhich { Process, ProcessGroup, User }
 struct IoPriority { class_id: int, level: int }
 enum SchedPolicy { Normal, Fifo, Rr, Batch, Idle, Deadline }
-struct SchedPolicyInfo { policy: int, reset_on_fork: bool }
+struct SchedPolicyInfo { policy: int, reset_on_fork: int }
 struct SchedAttr {
     size: int,
     policy: int,
@@ -3224,7 +3224,8 @@ fn __std_os_sched_getscheduler(pid: int) -> Result[SchedPolicyInfo, int] {
     if pid < 0 or pid > 2147483647 { return Err(-22) }
     let raw = linux_host_sched_getscheduler(pid)
     if raw < 0 { return Err(raw) }
-    let reset = (raw & 1073741824) != 0
+    let mut reset = 0
+    if (raw & 1073741824) != 0 { reset = 1 }
     return Ok(new SchedPolicyInfo {
         policy: raw & 1073741823,
         reset_on_fork: reset,
