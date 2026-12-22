@@ -1359,6 +1359,100 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.label("small");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff]); // -EINVAL
             c.b(&[0xc3]);
         }
+        "__rt_host_getcpu"=>{
+            // rdi=caller buffer, rsi=capacity. Writes cpu:u32 at 0, node:u32 at 4.
+            c.b(&[0x48,0x83,0xfe,0x08]);c.branch(&[0x0f,0x82],"small"); // < 8
+            c.b(&[0x48,0x8d,0x77,0x04,0x31,0xd2,0xb8,0x35,0x01,0,0,0x0f,0x05,0xc3]);
+            c.label("small");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_host_sysinfo"=>{
+            // rdi=caller buffer, rsi=capacity. Fixed 112-byte struct sysinfo.
+            c.b(&[0x48,0x83,0xfe,0x70]);c.branch(&[0x0f,0x82],"small"); // < 112
+            c.b(&[0xb8,99,0,0,0,0x0f,0x05,0xc3]);
+            c.label("small");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_host_times"=>{
+            // rdi=caller buffer, rsi=capacity. Fixed 32-byte struct tms.
+            c.b(&[0x48,0x83,0xfe,0x20]);c.branch(&[0x0f,0x82],"small"); // < 32
+            c.b(&[0xb8,100,0,0,0,0x0f,0x05,0xc3]);
+            c.label("small");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_host_getpriority"=>{
+            // rdi=which (0..=2), rsi=who (0..=INT_MAX).
+            c.b(&[0x48,0x83,0xff,0x02]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x48,0x81,0xfe,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0xb8,140,0,0,0,0x0f,0x05,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_host_ioprio_get"=>{
+            // rdi=which (1..=3), rsi=who (0..=INT_MAX).
+            c.b(&[0x48,0x83,0xff,0x01]);c.branch(&[0x0f,0x82],"invalid");
+            c.b(&[0x48,0x83,0xff,0x03]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x48,0x81,0xfe,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0xb8,252,0,0,0,0x0f,0x05,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_host_sched_getscheduler"=>{
+            // rdi=pid (0..=INT_MAX).
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0xb8,145,0,0,0,0x0f,0x05,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_host_sched_getparam"=>{
+            // rdi=pid (0..=INT_MAX), rsi=buf, rdx=cap (>=4).
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x48,0x83,0xfa,0x04]);c.branch(&[0x0f,0x82],"invalid");
+            c.b(&[0xb8,143,0,0,0,0x0f,0x05,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_host_sched_get_priority_min"=>{
+            // rdi=policy in {0,1,2,3,5,6}.
+            c.b(&[0x48,0x83,0xff,0x06]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x48,0x83,0xff,0x04]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0xb8,147,0,0,0,0x0f,0x05,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_host_sched_get_priority_max"=>{
+            // rdi=policy in {0,1,2,3,5,6}.
+            c.b(&[0x48,0x83,0xff,0x06]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x48,0x83,0xff,0x04]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0xb8,146,0,0,0,0x0f,0x05,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_host_sched_rr_get_interval"=>{
+            // rdi=pid (0..=INT_MAX), rsi=buf, rdx=cap (>=16).
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x48,0x83,0xfa,0x10]);c.branch(&[0x0f,0x82],"invalid");
+            c.b(&[0xb8,148,0,0,0,0x0f,0x05,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_host_sched_getattr"=>{
+            // rdi=pid (0..=INT_MAX), rsi=buf, rdx=cap (>=56). flags=0 in r10.
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x48,0x83,0xfa,0x38]);c.branch(&[0x0f,0x82],"invalid");
+            c.b(&[0x48,0xc7,0xc2,0x38,0,0,0,0x45,0x31,0xd2,0xb8,0x3b,0x01,0,0,0x0f,0x05,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_host_capget"=>{
+            // rdi=pid (0..=INT_MAX), rsi=buf, rdx=cap (>=32).
+            // Stack: [rsp+0..8]=hdr, [rsp+8..32]=data[2], [rsp+32..40]=saved caller buf ptr.
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x48,0x83,0xfa,0x20]);c.branch(&[0x0f,0x82],"invalid");
+            c.b(&[0x48,0x83,0xec,0x28]);
+            c.b(&[0xc7,0x04,0x24,0x22,0x05,0x08,0x20]); // _LINUX_CAPABILITY_VERSION_3
+            c.b(&[0x89,0x7c,0x24,0x04]); // hdr.pid = edi
+            c.b(&[0x31,0xc0,0x48,0x89,0x44,0x24,0x08,0x48,0x89,0x44,0x24,0x10,0x48,0x89,0x44,0x24,0x18]); // zero data[2]
+            c.b(&[0x48,0x89,0x74,0x24,0x20]); // save caller buf ptr
+            c.b(&[0x48,0x89,0xe7,0x48,0x8d,0x74,0x24,0x08,0xb8,125,0,0,0,0x0f,0x05]); // capget(rsp, rsp+8)
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x88],"done");
+            c.b(&[0x48,0x8b,0x7c,0x24,0x20]); // rdi = saved caller buf
+            c.b(&[0x48,0x8b,0x0c,0x24,0x48,0x89,0x0f]);
+            c.b(&[0x48,0x8b,0x4c,0x24,0x08,0x48,0x89,0x4f,0x08]);
+            c.b(&[0x48,0x8b,0x4c,0x24,0x10,0x48,0x89,0x4f,0x10]);
+            c.b(&[0x48,0x8b,0x4c,0x24,0x18,0x48,0x89,0x4f,0x18]);
+            c.label("done");c.b(&[0x48,0x83,0xc4,0x28,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
         "__rt_host_readlink"=>{
             // rdi=path ptr, rsi=path len, rdx=out ptr, rcx=out len, r8=dirfd.
             // Private path[4096] plus saved output length; the kernel writes the
@@ -1544,7 +1638,7 @@ pub(crate) fn name(func:crate::stdlib::StdFn)->Option<&'static str> {
     Some(match func {
         ScopedExecute {..}=>"__rt_scope_execute_private",ScopedRun {..}=>"__rt_scope_run_joined",ScopedWordCreate=>"__rt_scope_word_create_checked",ScopedWordDrop=>"__rt_scope_word_drop_checked",ScopedWordLoad=>"__rt_scope_word_load",ScopedWordStore=>"__rt_scope_word_store",ScopedWordCas=>"__rt_scope_word_cas",ScopedWordWait=>"__rt_scope_word_wait",ScopedWordWake=>"__rt_scope_word_wake",
         TryResizeBuf=>"__rt_owned_try_resize",HostCreateNew=>"__rt_host_create_new",HostRenameNew=>"__rt_host_rename_new",HostClockRead=>"__rt_host_clock_read",HostSeek=>"__rt_host_seek",HostTruncate=>"__rt_host_truncate",HostFstat=>"__rt_host_fstat",HostLstat=>"__rt_host_lstat",HostEnvCount=>"__rt_host_env_count",HostEnvAt=>"__rt_host_env_at",
-        HostMkdir=>"__rt_host_mkdir",HostRemove=>"__rt_host_remove",HostRename=>"__rt_host_rename",HostOpenDir=>"__rt_host_open_dir",HostReadDir=>"__rt_host_read_dir",HostReadlink=>"__rt_host_readlink",HostSymlink=>"__rt_host_symlink",HostLinkat=>"__rt_host_linkat",HostGetcwd=>"__rt_host_getcwd",HostUname=>"__rt_host_uname",HostGetrandom=>"__rt_host_getrandom",
+        HostMkdir=>"__rt_host_mkdir",HostRemove=>"__rt_host_remove",HostRename=>"__rt_host_rename",HostOpenDir=>"__rt_host_open_dir",HostReadDir=>"__rt_host_read_dir",HostReadlink=>"__rt_host_readlink",HostSymlink=>"__rt_host_symlink",HostLinkat=>"__rt_host_linkat",HostGetcwd=>"__rt_host_getcwd",HostUname=>"__rt_host_uname",HostGetrandom=>"__rt_host_getrandom",HostGetcpu=>"__rt_host_getcpu",HostSysinfo=>"__rt_host_sysinfo",HostTimes=>"__rt_host_times",HostGetpriority=>"__rt_host_getpriority",HostIoprioGet=>"__rt_host_ioprio_get",HostSchedGetscheduler=>"__rt_host_sched_getscheduler",HostSchedGetparam=>"__rt_host_sched_getparam",HostSchedGetPriorityMin=>"__rt_host_sched_get_priority_min",HostSchedGetPriorityMax=>"__rt_host_sched_get_priority_max",HostSchedRrGetInterval=>"__rt_host_sched_rr_get_interval",HostSchedGetattr=>"__rt_host_sched_getattr",HostCapget=>"__rt_host_capget",
         HostRun=>"__rt_host_run",HostSignal=>"__rt_host_signal",HostPollOne=>"__rt_host_poll_one",HostPollMany=>"__rt_host_poll_many",HostSocketOpen=>"__rt_host_socket_open",HostSocketOpen6=>"__rt_host_socket_open6",HostSocketError=>"__rt_host_socket_error",HostSocketDisconnect=>"__rt_host_socket_disconnect",HostSocketConnect=>"__rt_host_socket_connect",HostSocketBind=>"__rt_host_socket_bind",HostSocketConnect6=>"__rt_host_socket_connect6",HostSocketMulticast=>"__rt_host_socket_multicast",HostSocketBind6=>"__rt_host_socket_bind6",HostSocketListen=>"__rt_host_socket_listen",HostSocketShutdown=>"__rt_host_socket_shutdown",HostSocketNonblocking=>"__rt_host_socket_nonblocking",HostSocketLocal=>"__rt_host_socket_local",HostSocketPeer=>"__rt_host_socket_peer",HostSocketAccept=>"__rt_host_socket_accept",HostSocketPair=>"__rt_host_socket_pair",HostXattrGet=>"__rt_host_xattr_get",HostXattrSet=>"__rt_host_xattr_set",HostXattrList=>"__rt_host_xattr_list",HostXattrRemove=>"__rt_host_xattr_remove",HostInotifyOpen=>"__rt_host_inotify_open",HostInotifyAdd=>"__rt_host_inotify_add",HostInotifyRemove=>"__rt_host_inotify_remove",HostEpollOpen=>"__rt_host_epoll_open",HostEpollCtl=>"__rt_host_epoll_ctl",HostEpollWait=>"__rt_host_epoll_wait",HostEpollPwait=>"__rt_host_epoll_pwait",HostTimerfdCreate=>"__rt_host_timerfd_create",HostTimerfdSettime=>"__rt_host_timerfd_settime",HostTimerfdGettime=>"__rt_host_timerfd_gettime",HostMemfdCreate=>"__rt_host_memfd_create",HostReadv2=>"__rt_host_readv2",HostWritev2=>"__rt_host_writev2",HostPread=>"__rt_host_pread",HostPwrite=>"__rt_host_pwrite",HostFdDup3=>"__rt_host_fd_dup3",HostFdPipe=>"__rt_host_fd_pipe",HostFdDup=>"__rt_host_fd_dup",HostFdSync=>"__rt_host_fd_sync",HostFdDataSync=>"__rt_host_fd_data_sync",HostMemfdGetSeals=>"__rt_host_memfd_get_seals",HostMemfdAddSeal=>"__rt_host_memfd_add_seal",HostEventfdOpen=>"__rt_host_eventfd_open",HostPidfdOpen=>"__rt_host_pidfd_open",HostPidfdSendSignal=>"__rt_host_pidfd_send_signal",HostSocketOption=>"__rt_host_socket_option",HostSocketTimeout=>"__rt_host_socket_timeout",HostSocketMulticastInterface=>"__rt_host_socket_multicast_interface",HostSocketIpOption=>"__rt_host_socket_ip_option",HostSocketSend=>"__rt_host_socket_send",HostSocketSendTo=>"__rt_host_socket_send_to",HostSocketRecvFrom=>"__rt_host_socket_recv_from",HostSocketRecv=>"__rt_host_socket_recv",HostChmod=>"__rt_host_chmod",        AllocBuf=>"__rt_owned_alloc",FreeBuf=>"__rt_owned_free",
         MapPages=>"__rt_page_map",ProtectPages=>"__rt_page_protect",UnmapPages=>"__rt_page_unmap",MappedLen=>"__rt_page_len",MappedRead=>"__rt_page_read",MappedWrite=>"__rt_page_write",AdvisePages=>"__rt_page_advise",
         HostArgCount=>"__rt_host_arg_count",HostArgAt=>"__rt_host_arg_at",HostOpen=>"__rt_host_open",
@@ -1563,7 +1657,7 @@ pub(crate) fn used(p:&crate::ast::CompiledProgram)->std::collections::BTreeSet<&
 /// Includes transactional allocation status outputs, through transitive calls.
 /// Unknown callees conservatively may write without a complete directory.
 pub(crate) fn may_read_memory(body:&[crate::ast::SirStmt],funcs:&[crate::ast::SirFunc])->bool {
-    scan(body.iter().collect(),funcs,true).iter().any(|n|matches!(*n,"__rt_scope_execute_private"|"__rt_scope_run_joined"|"__rt_scope_word_create_checked"|"__rt_scope_word_drop_checked"|"__rt_scope_word_load"|"__rt_scope_word_store"|"__rt_scope_word_cas"|"__rt_scope_word_wait"|"__rt_scope_word_wake"|"__rt_owned_try_resize"|"__rt_host_readv2"|"__rt_host_pread"|"__rt_host_read"|"__rt_host_read_dir"|"__rt_host_readlink"|"__rt_host_getcwd"|"__rt_host_uname"|"__rt_host_xattr_get"|"__rt_host_xattr_list"|"__rt_host_epoll_wait"|"__rt_host_epoll_pwait"|"__rt_host_timerfd_gettime"|"__rt_host_getrandom"))
+    scan(body.iter().collect(),funcs,true).iter().any(|n|matches!(*n,"__rt_scope_execute_private"|"__rt_scope_run_joined"|"__rt_scope_word_create_checked"|"__rt_scope_word_drop_checked"|"__rt_scope_word_load"|"__rt_scope_word_store"|"__rt_scope_word_cas"|"__rt_scope_word_wait"|"__rt_scope_word_wake"|"__rt_owned_try_resize"|"__rt_host_readv2"|"__rt_host_pread"|"__rt_host_read"|"__rt_host_read_dir"|"__rt_host_readlink"|"__rt_host_getcwd"|"__rt_host_uname"|"__rt_host_getcpu"|"__rt_host_sysinfo"|"__rt_host_times"|"__rt_host_sched_getparam"|"__rt_host_sched_rr_get_interval"|"__rt_host_sched_getattr"|"__rt_host_capget"|"__rt_host_xattr_get"|"__rt_host_xattr_list"|"__rt_host_epoll_wait"|"__rt_host_epoll_pwait"|"__rt_host_timerfd_gettime"|"__rt_host_getrandom"))
 }
 fn scan<'a>(mut stmts:Vec<&'a crate::ast::SirStmt>,funcs:&'a [crate::ast::SirFunc],follow:bool)->std::collections::BTreeSet<&'static str> {
     use crate::ast::{SirStmt as S,SirExpr as E,SirCfgTerm as T};

@@ -3057,3 +3057,257 @@ fn __std_os_timerfd_gettime(handle: TimerFd) -> Result[TimerValue, int] {
 fn __std_os_timerfd_close(handle: TimerFd) -> Result[int, int] {
     return __std_os_close(handle.value)
 }
+
+// =====================================================================
+// System information, priority, scheduling & capability queries (read-only)
+// Linux x86-64 only. No setters, no raw syscall escape hatch.
+// =====================================================================
+
+struct CpuLocation { cpu: int, node: int }
+struct SysInfo {
+    uptime: int,
+    load1: int,
+    load5: int,
+    load15: int,
+    totalram: int,
+    freeram: int,
+    sharedram: int,
+    bufferram: int,
+    totalswap: int,
+    freeswap: int,
+    procs: int,
+    totalhigh: int,
+    freehigh: int,
+    mem_unit: int,
+}
+struct ProcessTimes {
+    ticks: int,
+    utime: int,
+    stime: int,
+    cutime: int,
+    cstime: int,
+}
+enum PriorityWhich { Process, ProcessGroup, User }
+enum IoPrioWhich { Process, ProcessGroup, User }
+struct IoPriority { class_id: int, level: int }
+enum SchedPolicy { Normal, Fifo, Rr, Batch, Idle, Deadline }
+struct SchedPolicyInfo { policy: int, reset_on_fork: bool }
+struct SchedAttr {
+    size: int,
+    policy: int,
+    flags: int,
+    nice: int,
+    priority: int,
+    runtime: int,
+    deadline: int,
+    period: int,
+    util_min: int,
+    util_max: int,
+}
+struct Capabilities {
+    effective: int,
+    permitted: int,
+    inheritable: int,
+}
+
+fn __std_os_read_u16_le(bytes: &[u8], at: int) -> int {
+    return i64(bytes[at]) | (i64(bytes[at + 1]) << 8)
+}
+fn __std_os_read_u32_le(bytes: &[u8], at: int) -> int {
+    let mut value = 0
+    for i in 0..4 { value = value | (i64(bytes[at + i]) << (i * 8)) }
+    return value
+}
+fn __std_os_read_i32_le(bytes: &[u8], at: int) -> int {
+    let raw = __std_os_read_u32_le(bytes, at)
+    if (raw & 2147483648) != 0 { return raw - 4294967296 }
+    return raw
+}
+fn __std_os_read_i64_le(bytes: &[u8], at: int) -> int {
+    let mut value = 0
+    for i in 0..8 { value = value | (i64(bytes[at + i]) << (i * 8)) }
+    return value
+}
+
+fn __std_os_getcpu() -> Result[CpuLocation, int] {
+    __std_os_linux_file_guard()
+    let mut buf: [u8; 8] = [u8(0); 8]
+    let status = linux_host_getcpu(&mut buf)
+    if status < 0 { return Err(status) }
+    return Ok(new CpuLocation {
+        cpu: __std_os_read_u32_le(&buf, 0),
+        node: __std_os_read_u32_le(&buf, 4),
+    })
+}
+
+fn __std_os_sysinfo() -> Result[SysInfo, int] {
+    __std_os_linux_file_guard()
+    let mut buf: [u8; 112] = [u8(0); 112]
+    let status = linux_host_sysinfo(&mut buf)
+    if status < 0 { return Err(status) }
+    return Ok(new SysInfo {
+        uptime: __std_os_read_i64_le(&buf, 0),
+        load1: __std_os_read_i64_le(&buf, 8),
+        load5: __std_os_read_i64_le(&buf, 16),
+        load15: __std_os_read_i64_le(&buf, 24),
+        totalram: __std_os_read_i64_le(&buf, 32),
+        freeram: __std_os_read_i64_le(&buf, 40),
+        sharedram: __std_os_read_i64_le(&buf, 48),
+        bufferram: __std_os_read_i64_le(&buf, 56),
+        totalswap: __std_os_read_i64_le(&buf, 64),
+        freeswap: __std_os_read_i64_le(&buf, 72),
+        procs: __std_os_read_u16_le(&buf, 80),
+        totalhigh: __std_os_read_i64_le(&buf, 88),
+        freehigh: __std_os_read_i64_le(&buf, 96),
+        mem_unit: __std_os_read_u32_le(&buf, 104),
+    })
+}
+
+fn __std_os_times() -> Result[ProcessTimes, int] {
+    __std_os_linux_file_guard()
+    let mut buf: [u8; 32] = [u8(0); 32]
+    let ticks = linux_host_times(&mut buf)
+    if ticks >= -4095 and ticks <= -1 { return Err(ticks) }
+    return Ok(new ProcessTimes {
+        ticks: ticks,
+        utime: __std_os_read_i64_le(&buf, 0),
+        stime: __std_os_read_i64_le(&buf, 8),
+        cutime: __std_os_read_i64_le(&buf, 16),
+        cstime: __std_os_read_i64_le(&buf, 24),
+    })
+}
+
+fn __std_os_getpriority(which: PriorityWhich, who: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if who < 0 or who > 2147483647 { return Err(-22) }
+    let w = match which {
+        PriorityWhich::Process => 0,
+        PriorityWhich::ProcessGroup => 1,
+        PriorityWhich::User => 2,
+    }
+    let raw = linux_host_getpriority(w, who)
+    if raw < 0 { return Err(raw) }
+    // Linux raw getpriority returns (20 - nice) in [1, 40].
+    if raw < 1 or raw > 40 { return Err(-22) }
+    return Ok(20 - raw)
+}
+
+fn __std_os_ioprio_get(which: IoPrioWhich, who: int) -> Result[IoPriority, int] {
+    __std_os_linux_file_guard()
+    if who < 0 or who > 2147483647 { return Err(-22) }
+    let w = match which {
+        IoPrioWhich::Process => 1,
+        IoPrioWhich::ProcessGroup => 2,
+        IoPrioWhich::User => 3,
+    }
+    let raw = linux_host_ioprio_get(w, who)
+    if raw < 0 { return Err(raw) }
+    return Ok(new IoPriority {
+        class_id: raw >> 13,
+        level: raw & 8191,
+    })
+}
+
+fn __std_os_sched_policy_id(policy: SchedPolicy) -> int {
+    return match policy {
+        SchedPolicy::Normal => 0,
+        SchedPolicy::Fifo => 1,
+        SchedPolicy::Rr => 2,
+        SchedPolicy::Batch => 3,
+        SchedPolicy::Idle => 5,
+        SchedPolicy::Deadline => 6,
+    }
+}
+
+fn __std_os_sched_getscheduler(pid: int) -> Result[SchedPolicyInfo, int] {
+    __std_os_linux_file_guard()
+    if pid < 0 or pid > 2147483647 { return Err(-22) }
+    let raw = linux_host_sched_getscheduler(pid)
+    if raw < 0 { return Err(raw) }
+    let reset = (raw & 1073741824) != 0
+    return Ok(new SchedPolicyInfo {
+        policy: raw & 1073741823,
+        reset_on_fork: reset,
+    })
+}
+
+fn __std_os_sched_getparam(pid: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if pid < 0 or pid > 2147483647 { return Err(-22) }
+    let mut buf: [u8; 4] = [u8(0); 4]
+    let status = linux_host_sched_getparam(pid, &mut buf)
+    if status < 0 { return Err(status) }
+    return Ok(__std_os_read_i32_le(&buf, 0))
+}
+
+fn __std_os_sched_get_priority_min(policy: SchedPolicy) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let status = linux_host_sched_get_priority_min(__std_os_sched_policy_id(policy))
+    if status < 0 { return Err(status) }
+    return Ok(status)
+}
+
+fn __std_os_sched_get_priority_max(policy: SchedPolicy) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let status = linux_host_sched_get_priority_max(__std_os_sched_policy_id(policy))
+    if status < 0 { return Err(status) }
+    return Ok(status)
+}
+
+fn __std_os_sched_rr_get_interval(pid: int) -> Result[Timespec, int] {
+    __std_os_linux_file_guard()
+    if pid < 0 or pid > 2147483647 { return Err(-22) }
+    let mut buf: [u8; 16] = [u8(0); 16]
+    let status = linux_host_sched_rr_get_interval(pid, &mut buf)
+    if status < 0 { return Err(status) }
+    let sec = __std_os_read_i64_le(&buf, 0)
+    let nsec = __std_os_read_i64_le(&buf, 8)
+    if sec < 0 or nsec < 0 or nsec >= 1000000000 { return Err(-22) }
+    return Ok(new Timespec { seconds: sec, nanoseconds: nsec })
+}
+
+fn __std_os_sched_getattr(pid: int) -> Result[SchedAttr, int] {
+    __std_os_linux_file_guard()
+    if pid < 0 or pid > 2147483647 { return Err(-22) }
+    let mut buf: [u8; 56] = [u8(0); 56]
+    let status = linux_host_sched_getattr(pid, &mut buf)
+    if status < 0 { return Err(status) }
+    let out_size = __std_os_read_u32_le(&buf, 0)
+    if out_size < 48 { return Err(-22) }
+    let mut umin = 0
+    let mut umax = 0
+    if out_size >= 56 {
+        umin = __std_os_read_u32_le(&buf, 48)
+        umax = __std_os_read_u32_le(&buf, 52)
+    }
+    return Ok(new SchedAttr {
+        size: out_size,
+        policy: __std_os_read_u32_le(&buf, 4),
+        flags: __std_os_read_i64_le(&buf, 8),
+        nice: __std_os_read_i32_le(&buf, 16),
+        priority: __std_os_read_u32_le(&buf, 20),
+        runtime: __std_os_read_i64_le(&buf, 24),
+        deadline: __std_os_read_i64_le(&buf, 32),
+        period: __std_os_read_i64_le(&buf, 40),
+        util_min: umin,
+        util_max: umax,
+    })
+}
+
+fn __std_os_capget(pid: int) -> Result[Capabilities, int] {
+    __std_os_linux_file_guard()
+    if pid < 0 or pid > 2147483647 { return Err(-22) }
+    let mut buf: [u8; 32] = [u8(0); 32]
+    let status = linux_host_capget(pid, &mut buf)
+    if status < 0 { return Err(status) }
+    let version = __std_os_read_u32_le(&buf, 0)
+    if version != 537396514 { return Err(-22) } // 0x20080522
+    let eff = __std_os_read_u32_le(&buf, 8) | (__std_os_read_u32_le(&buf, 20) << 32)
+    let perm = __std_os_read_u32_le(&buf, 12) | (__std_os_read_u32_le(&buf, 24) << 32)
+    let inh = __std_os_read_u32_le(&buf, 16) | (__std_os_read_u32_le(&buf, 28) << 32)
+    return Ok(new Capabilities {
+        effective: eff,
+        permitted: perm,
+        inheritable: inh,
+    })
+}
