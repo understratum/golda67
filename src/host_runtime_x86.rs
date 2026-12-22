@@ -873,9 +873,12 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             // rdi=fd_out, rsi=fd_in, rdx=offset, rcx=count; the kernel
             // takes rdx as a pointer to an offset word, so the caller's
             // integer offset is copied into private stack storage and the
-            // kernel's write-back is discarded: neither file position is
-            // advanced, and progress is reported only through the return
-            // count. No EINTR retry; short counts stay Ok(n).
+            // kernel's offset write-back is discarded. The input position
+            // is never advanced (the transfer reads through the private
+            // offset only), while a seekable output position advances by
+            // the number of bytes written; progress on the input side is
+            // reported only through the return count. No EINTR retry;
+            // short counts stay Ok(n).
             c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"badfd"); // fd_out>=0
             c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
             c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"badfd"); // fd_in>=0

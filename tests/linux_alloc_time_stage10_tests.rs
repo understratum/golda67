@@ -192,6 +192,7 @@ mod raw_sir {
     fn c(func: StdFn, args: Vec<SirExpr>) -> SirExpr { SirExpr::StdCall { func, args } }
     fn e(expr: SirExpr) -> SirStmt { SirStmt::Expr(expr) }
     fn ret() -> SirStmt { SirStmt::Return(Some(i(0))) }
+    fn bind(slot: usize, init: SirExpr) -> SirStmt { SirStmt::Let { slot, init } }
 
     fn p(types: Vec<Type>, body: Vec<SirStmt>) -> CompiledProgram {
         let locals = types
@@ -290,6 +291,87 @@ mod raw_sir {
             assert_eq!(error.code, "E0902", "{target:?}: {error:?}");
         }
     }
+// Raw-SIR lifetime/alias/frozen wiring for the Stage-10 host calls whose
+// buffers receive kernel output: a buffer whose object is frozen by a live
+// shared view is rejected, and the fresh-slice controls must still verify.
+fn array_u8_local(name: &str) -> LocalSlot {
+    LocalSlot {
+        name: name.into(),
+        ty: Type::Array(Box::new(Type::BitInt { signed: false, bits: 8 }), 16),
+        qword_count: 2,
+    }
+}
+
+fn frozen_clock_res_program(keep_alive: bool) -> CompiledProgram {
+    let mut body = vec![
+        bind(0, SirExpr::ArrayRepeat { slot: 0, val: Box::new(i(0)), len: 16 }),
+        bind(1, c(StdFn::SliceFromArray, vec![v(0), i(16)])),
+    ];
+    if keep_alive {
+        body.push(bind(2, c(StdFn::BytesAsStr, vec![v(1)])));
+    }
+    body.push(e(c(StdFn::HostClockRes, vec![i(1), v(1)])));
+    if keep_alive {
+        // The str view stays live across the call, freezing the object.
+        body.push(e(c(StdFn::BlackBox, vec![v(2)])));
+    }
+    body.push(ret());
+    let mut program = p(vec![], body);
+    program.funcs[0].locals = vec![
+        array_u8_local("backing"),
+        LocalSlot { name: "view".into(), ty: u8_slice(true), qword_count: 2 },
+    ];
+    if keep_alive {
+        program.funcs[0].locals.push(LocalSlot { name: "frozen_view".into(), ty: Type::Str, qword_count: 2 });
+    }
+    program
+}
+
+fn frozen_pwait2_program(keep_alive: bool) -> CompiledProgram {
+    let mut body = vec![
+        bind(0, SirExpr::ArrayRepeat { slot: 0, val: Box::new(i(0)), len: 16 }),
+        bind(1, c(StdFn::SliceFromArray, vec![v(0), i(16)])),
+    ];
+    if keep_alive {
+        body.push(bind(2, c(StdFn::BytesAsStr, vec![v(1)])));
+    }
+    // The signal mask is an input the kernel only reads; it may share the
+    // frozen object. The output buffer at args[1] may not.
+    body.push(e(c(StdFn::HostEpollPwait2, vec![i(0), v(1), i(0), v(1)])));
+    if keep_alive {
+        body.push(e(c(StdFn::BlackBox, vec![v(2)])));
+    }
+    body.push(ret());
+    let mut program = p(vec![], body);
+    program.funcs[0].locals = vec![
+        array_u8_local("backing"),
+        LocalSlot { name: "view".into(), ty: u8_slice(true), qword_count: 2 },
+    ];
+    if keep_alive {
+        program.funcs[0].locals.push(LocalSlot { name: "frozen_view".into(), ty: Type::Str, qword_count: 2 });
+    }
+    program
+}
+
+#[test]
+fn host_clock_res_rejects_a_buffer_frozen_by_a_live_shared_view() {
+    let good = frozen_clock_res_program(false);
+    verify_program(&good).expect("fresh buffer must verify");
+    let bad = frozen_clock_res_program(true);
+    let error = verify_program(&bad).expect_err("frozen buffer accepted");
+    assert_eq!(error.code, "E0901", "{error:?}");
+    assert!(format!("{error:?}").contains("frozen"), "{error:?}");
+}
+
+#[test]
+fn host_epoll_pwait2_rejects_a_buffer_frozen_by_a_live_shared_view() {
+    let good = frozen_pwait2_program(false);
+    verify_program(&good).expect("fresh pwait2 buffer must verify");
+    let bad = frozen_pwait2_program(true);
+    let error = verify_program(&bad).expect_err("frozen pwait2 buffer accepted");
+    assert_eq!(error.code, "E0901", "{error:?}");
+    assert!(format!("{error:?}").contains("frozen"), "{error:?}");
+}
 }
 
 // ---------------------------------------------------------------------------
@@ -500,6 +582,147 @@ fn main() -> int {
     for tier in TIERS {
         let root = temp_root(&format!("clock-{tier:?}"));
         run_expect(source, tier, &root, 0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+/// sendfile position semantics (O0-O3): with a non-null private input
+/// offset the input position never moves, while the seekable output
+/// position advances by the number of bytes written (kernel behavior,
+/// not wrapper bookkeeping). Content is checked against the private
+/// offset, not the file position.
+#[test]
+fn sendfile_position_semantics_all_tiers() {
+    let source = r#"
+fn main() -> int {
+    let ip:[u8;8]=[u8(112),u8(111),u8(115),u8(105),u8(46),u8(100),u8(97),u8(116)]
+    let inf = std.os.create_new_bytes(&ip).unwrap_or(-1)
+    if inf < 0 { return 10 }
+    let mut pat:[u8;16]=[u8(0);16]
+    let mut i = 0
+    while i < 16 { pat[i & 15] = u8(65 + i); i = i + 1 }
+    match std.os.write_some(inf, &pat, 0, 16) { Err(e)=>return 11, Ok(n)=>{ if n != 16 { return 12 } } }
+    match std.os.close(inf) { Err(e)=>return 13, Ok(_)=>{} }
+    // create_new_bytes opens write-only; transfers need a read handle.
+    let inr = std.os.open_bytes(&ip, OpenMode::ReadOnly).unwrap_or(-1)
+    if inr < 0 { return 14 }
+    let op:[u8;8]=[u8(112),u8(111),u8(115),u8(111),u8(46),u8(100),u8(97),u8(116)]
+    let outf = std.os.create_new_bytes(&op).unwrap_or(-1)
+    if outf < 0 { return 15 }
+    // sendfile from private offset 4, count 8: writes at outf's position.
+    match std.os.sendfile(outf, inr, 4, 8) { Err(e)=>return 16, Ok(n)=>{ if n != 8 { return 17 } } }
+    // Input position untouched; output position advanced by n.
+    match std.os.seek(inr, 0, SeekOrigin::Current) { Err(e)=>return 18, Ok(p)=>{ if p != 0 { return 19 } } }
+    match std.os.seek(outf, 0, SeekOrigin::Current) { Err(e)=>return 20, Ok(p)=>{ if p != 8 { return 21 } } }
+    match std.os.close(outf) { Err(e)=>return 22, Ok(_)=>{} }
+    let opr = std.os.open_bytes(&op, OpenMode::ReadOnly).unwrap_or(-1)
+    if opr < 0 { return 23 }
+    let mut got:[u8;16]=[u8(0);16]
+    match std.os.read_some(opr, &mut got, 0, 16) { Err(e)=>return 24, Ok(n)=>{ if n != 8 { return 25 } } }
+    let mut j = 0
+    while j < 8 { if got[j & 15] != pat[(j + 4) & 15] { return 26 } j = j + 1 }
+    match std.os.close(opr) { Err(e)=>return 27, Ok(_)=>{} }
+    match std.os.close(inr) { Err(e)=>return 28, Ok(_)=>{} }
+    return 0
+}
+"#;
+    for tier in TIERS {
+        let root = temp_root(&format!("sndpos-{tier:?}"));
+        run_expect(source, tier, &root, 0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+/// copy_file_range position semantics (O0-O3): both offsets are private
+/// non-null values, so neither file position moves — even when the
+/// positions were deliberately advanced before the call. Content follows
+/// the private offsets, not the positions.
+#[test]
+fn copy_file_range_position_semantics_all_tiers() {
+    let source = r#"
+fn main() -> int {
+    let ip:[u8;8]=[u8(105),u8(110),u8(112),u8(50),u8(46),u8(100),u8(97),u8(116)]
+    let inf = std.os.create_new_bytes(&ip).unwrap_or(-1)
+    if inf < 0 { return 10 }
+    let pat:[u8;8]=[u8(70),u8(71),u8(72),u8(73),u8(74),u8(75),u8(76),u8(77)]
+    match std.os.write_some(inf, &pat, 0, 8) { Err(e)=>return 11, Ok(n)=>{ if n != 8 { return 12 } } }
+    match std.os.close(inf) { Err(e)=>return 13, Ok(_)=>{} }
+    let inr = std.os.open_bytes(&ip, OpenMode::ReadOnly).unwrap_or(-1)
+    if inr < 0 { return 14 }
+    match std.os.seek(inr, 4, SeekOrigin::Start) { Err(e)=>return 15, Ok(p)=>{ if p != 4 { return 16 } } }
+    let cp:[u8;8]=[u8(99),u8(112),u8(121),u8(50),u8(46),u8(100),u8(97),u8(116)]
+    let cpf = std.os.create_new_bytes(&cp).unwrap_or(-1)
+    if cpf < 0 { return 17 }
+    match std.os.seek(cpf, 3, SeekOrigin::Start) { Err(e)=>return 18, Ok(p)=>{ if p != 3 { return 19 } } }
+    match std.os.copy_file_range(inr, 0, cpf, 0, 8) { Err(e)=>return 20, Ok(n)=>{ if n != 8 { return 21 } } }
+    // Private offsets were consumed; both file positions stay put.
+    match std.os.seek(inr, 0, SeekOrigin::Current) { Err(e)=>return 22, Ok(p)=>{ if p != 4 { return 23 } } }
+    match std.os.seek(cpf, 0, SeekOrigin::Current) { Err(e)=>return 24, Ok(p)=>{ if p != 3 { return 25 } } }
+    match std.os.close(cpf) { Err(e)=>return 26, Ok(_)=>{} }
+    let cpr = std.os.open_bytes(&cp, OpenMode::ReadOnly).unwrap_or(-1)
+    if cpr < 0 { return 27 }
+    let mut got:[u8;8]=[u8(0);8]
+    match std.os.read_some(cpr, &mut got, 0, 8) { Err(e)=>return 28, Ok(n)=>{ if n != 8 { return 29 } } }
+    let mut k = 0
+    while k < 8 { if got[k & 7] != pat[k & 7] { return 30 } k = k + 1 }
+    match std.os.close(cpr) { Err(e)=>return 31, Ok(_)=>{} }
+    match std.os.close(inr) { Err(e)=>return 32, Ok(_)=>{} }
+    return 0
+}
+"#;
+    for tier in TIERS {
+        let root = temp_root(&format!("cpypos-{tier:?}"));
+        run_expect(source, tier, &root, 0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+/// External-write freshness (O0-O3): host calls publish kernel output into
+/// buffers the optimizer must not treat as unchanged. clock_getres results
+/// must be fresh kernel values (a stale zeroed buffer fails the >=1ns
+/// bound), and epoll_pwait2 must expose the kernel's event write in the
+/// caller's own buffer (a cached pre-call load would miss the new fd).
+#[test]
+fn host_external_writes_are_observed_fresh_all_tiers() {
+    let source = r#"
+fn main() -> int {
+    match std.os.clock_getres(Clock::Monotonic) { Err(e)=>return 10, Ok(r)=>{ if r.seconds != 0 or r.nanoseconds < 1 { return 11 } } }
+    match std.os.clock_getres(Clock::Realtime) { Err(e)=>return 12, Ok(r)=>{ if r.seconds != 0 or r.nanoseconds < 1 { return 13 } } }
+    match std.os.clock_getres(Clock::Monotonic) { Err(e)=>return 14, Ok(r)=>{ if r.seconds != 0 or r.nanoseconds < 1 { return 15 } } }
+    let ep = std.os.epoll_open().unwrap_or(new Epoll {value:-1})
+    if ep.value < 0 { return 16 }
+    let mut out:[u8;12]=[u8(0);12]
+    let blocked:[Signal;1]=[Signal::Interrupt]
+    match std.os.epoll_pwait2(ep, &mut out, 0, &blocked) {
+        Err(e)=>{ if e == -38 { return 77 } return 0 - e },
+        Ok(n)=>{ if n != 0 { return 17 } }
+    }
+    // Pre-call load of the event data field: still the zeroed buffer.
+    let pre = std.os.epoll_event_at(&out, 1, 0).unwrap_or(new EpollEvent {fd:-1,mask:0})
+    if pre.fd != 0 { return 18 }
+    let ef = std.os.eventfd_open(EventFdMode::Counter, u32(0)).unwrap_or(new EventFd {value:-1})
+    if ef.value < 0 { return 19 }
+    let interest=new EpollInterest {read:true,write:false,priority:false,rdhup:false,edge:false,oneshot:false}
+    match std.os.epoll_add(ep, ef.value, interest) { Err(e)=>return 0 - e, Ok(_)=>{} }
+    match std.os.eventfd_write(ef, u64(1)) { Err(e)=>return 0 - e, Ok(_)=>{} }
+    match std.os.epoll_pwait2(ep, &mut out, -1, &blocked) {
+        Err(e)=>{ if e == -38 { return 77 } return 0 - e },
+        Ok(n)=>{ if n != 1 { return 20 } }
+    }
+    // The post-call read must observe the kernel's write: fd == ef.value.
+    // A stale pre-call value (0) fails here.
+    let post = std.os.epoll_event_at(&out, 1, 0).unwrap_or(new EpollEvent {fd:-1,mask:0})
+    if post.fd != ef.value { return 21 }
+    match std.os.eventfd_read(ef) { Err(e)=>return 0 - e, Ok(n)=>{ if n != u64(1) { return 22 } } }
+    match std.os.eventfd_close(ef) { Err(e)=>return 0 - e, Ok(_)=>{} }
+    match std.os.epoll_close(ep) { Err(e)=>return 0 - e, Ok(_)=>{} }
+    return 0
+}
+"#;
+    for tier in TIERS {
+        let root = temp_root(&format!("extwr-{tier:?}"));
+        let code = run_code(source, tier, &root);
+        assert!(code == 0 || code == 77, "{tier:?}: exit={code} (0=full pass, 77=ENOSYS absence)");
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -410,7 +410,7 @@ ABI или ветка была протестирована. Детальные 
 | `SEMGET` | 64 | 190 | 190 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
 | `SEMOP` | 65 | 193 | 193 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
 | `SEMTIMEDOP` | 220 | 192 | 192 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
-| `SENDFILE` | 40 | 71 | 71 | W | std.os.sendfile (private file offset, positions untouched, short count = Ok(n)) | x86 | T10 |
+| `SENDFILE` | 40 | 71 | 71 | W | std.os.sendfile (private input offset; input position untouched, seekable output position advances, short count = Ok(n)) | x86 | T10 |
 | `SENDMMSG` | 307 | 269 | 269 | P | Connected/addressed sockets: typed family/address, short I/O and close state | — | design |
 | `SENDMSG` | 46 | 211 | 211 | P | Connected/addressed sockets: typed family/address, short I/O and close state | — | design |
 | `SENDTO` | 44 | 206 | 206 | W | std.os.socket_send/socket_send_all/socket_send_to_ipv4/socket_send_to_ipv6 (MSG_NOSIGNAL) | x86 | N |

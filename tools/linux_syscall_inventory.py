@@ -57,7 +57,7 @@ PATHS = {
  'FALLOCATE': ('W', 'std.os.fallocate (FallocateFlags keep_size/punch_hole/collapse_range/zero_range/insert_range closed to kernel bits; punch requires keep_size; kinds>1 -> -EINVAL)', 'x86', 'T10'),
  'FADVISE64': ('W', 'std.os.fadvise64 (Fadvise Normal/Random/Sequential/WillNeed/DontNeed/NoReuse closed to 0..5; length 0 = to EOF)', 'x86', 'T10'),
  'SYNC_FILE_RANGE': ('W', 'std.os.sync_file_range (SyncFileRangeFlags wait_before/write/wait_after closed to 1/2/4; empty mask -> -EINVAL)', 'x86', 'T10'),
- 'SENDFILE': ('W', 'std.os.sendfile (private file offset, positions untouched, short count = Ok(n))', 'x86', 'T10'),
+ 'SENDFILE': ('W', 'std.os.sendfile (private input offset; input position untouched, seekable output position advances, short count = Ok(n))', 'x86', 'T10'),
  'COPY_FILE_RANGE': ('W', 'std.os.copy_file_range (both offsets private, flags=0, short count = Ok(n))', 'x86', 'T10'),
  'SYNCFS': ('W', 'std.os.syncfs (borrowed FD, full-fs barrier status)', 'x86', 'T10'),
  'FLOCK': ('W', 'std.os.flock (FlockMode shared/exclusive/unlock exactly one + nonblocking; LOCK_NB=4)', 'x86', 'T10'),
