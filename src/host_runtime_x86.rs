@@ -59,12 +59,19 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             // This query alone does not prevent a subsequent disposition
             // change or competing reaper; the scope must exclude both.
             // Linux x86-64 kernel sigaction: handler, flags, restorer, mask.
-            c.b(&[0x48,0x83,0xec,32,0xbf,17,0,0,0,0x31,0xf6,0x48,0x89,0xe2]);
+            c.b(&[0x48,0x83,0xec,32]);
+            // Fail closed if an interceptor reports success without writing
+            // either inspected field. Real rt_sigaction writes the full record.
+            // This does not detect a tracer forging both a safe handler and
+            // safe flags, nor rule out later disposition changes.
+            c.b(&[0x48,0xc7,0x04,0x24,0xff,0xff,0xff,0xff]); // handler = invalid sentinel
+            c.b(&[0x48,0xc7,0x44,0x24,8,2,0,0,0]); // flags = SA_NOCLDWAIT
+            c.b(&[0xbf,17,0,0,0,0x31,0xf6,0x48,0x89,0xe2]);
             c.b(&[0x41,0xba,8,0,0,0,0xb8,13,0,0,0,0x0f,0x05]); // rt_sigaction(SIGCHLD,NULL,&old,8)
             c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x88],"done");
-            // rt_sigaction succeeds only with zero. Never inspect the
-            // uninitialized output area or start children on an unexpected
-            // positive return (e.g. a faulty syscall interceptor).
+            // rt_sigaction succeeds only with zero. Do not inspect output
+            // or start children on an unexpected positive return (e.g. a
+            // faulty syscall interceptor).
             c.branch(&[0x0f,0x85],"invalid");
             c.b(&[0x48,0x83,0x3c,0x24,0]);c.branch(&[0x0f,0x85],"invalid");
             c.b(&[0xf7,0x44,0x24,8,2,0,0,0]);c.branch(&[0x0f,0x85],"invalid");
@@ -2016,7 +2023,7 @@ mod scoped_wait_tests {
             String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
         for (mode,index) in [("map",None),("start",Some(0)),("start",Some(1)),("start",Some(2)),
             ("start",Some(3)),("join",None),("double",None),("unmap",None),("eintr",None),
-            ("sigpositive",None),("sigerror",None)] {
+            ("sigpositive",None),("sigerror",None),("sigzero",None),("sighandler",None),("sigflags",None)] {
             let mut cmd=std::process::Command::new("python3");
             cmd.arg(root.join("linux_scope_execute_fault.py")).arg(&hex).arg(mode);
             if let Some(index)=index {cmd.arg(index.to_string());}

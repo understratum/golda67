@@ -213,6 +213,10 @@ repeated wait4 EINTR, combined fork/wait4 and munmap failures test cleanup and
 fail-stop paths. A synthetic `rt_sigaction` error or impossible positive result
 is rejected before any fork, followed by real unmap without publishing output;
 the positive-result test skips the syscall and leaves its output unwritten.
+The SIGCHLD query initializes both inspected fields to unsafe sentinels before
+calling the kernel. Synthetic successful returns that leave both fields, only
+handler, or only flags unwritten are rejected before any fork; this does not
+detect a fully forged safe record or prove that disposition stays unchanged.
 Additional synthetic exact-wait returns cover zero, an unexpected
 PID and stopped/continued statuses: none may clear the PID or release the owner,
 and a subsequent real wait must reap the same child. The wait helpers reset a
