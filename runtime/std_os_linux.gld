@@ -1020,6 +1020,123 @@ fn __std_os_linkat_bytes(olddir: DirFd, oldpath: &[u8], newdir: DirFd, newpath: 
     return Ok(0)
 }
 
+// fs/d_path.c disconnected-cwd marker: "(unreachable)/" (14 bytes).
+fn __std_os_path_is_unreachable(buf: &[u8], n: int) -> int {
+    if n < 14 { return 0 }
+    let marker: [u8; 14] = [u8(40), u8(117), u8(110), u8(114), u8(101), u8(97), u8(99), u8(104), u8(97), u8(98), u8(108), u8(101), u8(41), u8(47)]
+    let mut i = 0
+    while i < 14 {
+        if i < 0 { return 0 }
+        if i >= len(buf) { return 0 }
+        if buf[i] != marker[i] { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+// Working directory and system identification: bounded, checked output
+// records with no raw syscall escape. getcwd publishes the NUL-terminated
+// absolute path and returns the kernel's total byte count (path plus the
+// trailing NUL); the kernel never truncates, so an undersized buffer is an
+// ERANGE error instead of a partial path. Buffer policy is local: at least
+// 2 bytes (any path plus NUL) and at most PATH_MAX (4096), otherwise
+// -ERANGE/-ENAMETOOLONG before the syscall. Both queries retry EINTR.
+// Transactional publish: kernel bytes land in a private staging buffer and
+// reach `out` only after every check passes, so `out` is unchanged on every
+// Err - even a hypothetical kernel partial write on a faulting destination
+// never reaches the caller. Before publishing, the staged result is
+// validated as the promised format: count in range, disconnected marker
+// "(unreachable)/..." rejected with -ENOENT, leading '/' present, and the
+// byte at n-1 is the NUL counted by n (otherwise -EINVAL). Trust
+// boundary: real Linux syscall semantics provide this format, and the
+// validation also covers substituted results (ptrace/seccomp fault
+// injection in tests), so a published path is absolute in both cases -
+// the guarantee is not claimed for results the wrapper cannot check.
+fn __std_os_getcwd_bytes(out: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let cap = len(out)
+    if cap < 2 { return Err(-34) }
+    if cap > 4096 { return Err(-36) }
+    let mut stage: [u8; 4096] = [u8(0); 4096]
+    let n = host_getcwd(&mut stage)
+    if n < 0 { return Err(n) }
+    if n < 2 { return Err(-22) }
+    if n > cap { return Err(-34) }
+    if __std_os_path_is_unreachable(&stage, n) != 0 { return Err(-2) }
+    if stage[0] != u8(47) { return Err(-22) }
+    if n > 4096 { return Err(-22) }
+    if stage[n - 1] != u8(0) { return Err(-22) }
+    let mut i = 0
+    while i < n {
+        if i < 0 { return Err(-22) }
+        if i >= len(out) { return Err(-22) }
+        if i >= 4096 { return Err(-22) }
+        out[i] = stage[i]
+        i = i + 1
+    }
+    return Ok(n)
+}
+
+// Linux x86-64 struct utsname: six fixed65-byte NUL-terminated slots
+// (sysname, nodename, release, version, machine, domainname) = 390 bytes.
+// uname_bytes refuses smaller buffers locally (-EINVAL) before the syscall,
+// then stages the record in a private buffer: `out` is written only after
+// the kernel reports success, so it is unchanged on every Err - even a
+// hypothetical kernel partial write on a faulting destination never
+// reaches the caller. Larger buffers keep their untouched tail.
+// The typed UtsField observers are pure layout readers meaningful only
+// after a successful uname_bytes; a slot outside the buffer is -1/0.
+enum UtsField { Sysname, Nodename, Release, Version, Machine, Domainname }
+fn __std_os_uname_bytes(out: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let cap = len(out)
+    if cap < 390 { return Err(-22) }
+    let mut stage: [u8; 390] = [u8(0); 390]
+    let status = host_uname(&mut stage)
+    if status < 0 { return Err(status) }
+    let mut i = 0
+    while i < 390 {
+        if i < 0 { return Err(-22) }
+        if i >= len(out) { return Err(-22) }
+        out[i] = stage[i]
+        i = i + 1
+    }
+    return Ok(390)
+}
+fn __std_os_uname_slot(field: UtsField) -> int {
+    let slot = match field {
+        UtsField::Sysname => 0,
+        UtsField::Nodename => 1,
+        UtsField::Release => 2,
+        UtsField::Version => 3,
+        UtsField::Machine => 4,
+        UtsField::Domainname => 5,
+    }
+    return slot
+}
+fn __std_os_uname_field_len(out: &[u8], field: UtsField) -> int {
+    __std_os_linux_file_guard()
+    let start = __std_os_uname_slot(field) * 65
+    if start + 65 > len(out) { return -1 }
+    let mut n = 0
+    while n < 65 {
+        if out[start + n] == u8(0) { return n }
+        n = n + 1
+    }
+    return -1
+}
+fn __std_os_uname_field_equals(out: &[u8], field: UtsField, expected: &[u8]) -> int {
+    __std_os_linux_file_guard()
+    let n = __std_os_uname_field_len(out, field)
+    if n < 0 { return 0 }
+    if n != len(expected) { return 0 }
+    let start = __std_os_uname_slot(field) * 65
+    for i in 0..n {
+        if out[start + i] != expected[i] { return 0 }
+    }
+    return 1
+}
+
 // getrandom(2): bounded entropy output into a checked caller buffer. The
 // flag word is closed: GetrandomFlags maps to GRND_NONBLOCK (1),
 // GRND_RANDOM (2) and GRND_INSECURE (4); GRND_RANDOM|GRND_INSECURE (6/7)

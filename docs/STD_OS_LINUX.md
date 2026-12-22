@@ -220,6 +220,106 @@ dirfd scoping, non-UTF-8 names, buffer boundaries, error codes, cleanup),
 source-level type/arity negatives, raw-SIR intrinsic arity/type/target/
 lifetime negatives and injected EINTR retry policy.
 
+## Process context: getcwd and uname
+
+`std.os` exposes two bounded Linux x86-64 process-context queries with no
+raw syscall escape: `getcwd_bytes` for the working directory and
+`uname_bytes` with typed `UtsField` observers for the system identity
+record.
+
+`getcwd_bytes(out)` publishes the NUL-terminated absolute path into `out`
+and returns `Ok(n)` where `n` is the kernel's total byte count — the path
+plus its trailing NUL, so `out[n - 1] == 0`. The kernel never truncates:
+a buffer too small for the current path is `ERANGE`, not a partial path.
+The capacity policy is local and checked before the syscall: at least2
+bytes (any path plus NUL) or `-ERANGE`, at most PATH_MAX (4096) bytes or
+`-ENAMETOOLONG`, and a successful call must report `2 <= n <= len(out)`.
+`[T; 0]` output is unreachable from source (Golda rejects it).
+
+The publish is transactional: kernel bytes land in a private staging
+buffer and are copied into `out` only after every check passes, so `out`
+is unchanged on every `Err` — even a hypothetical kernel partial write
+toward a faulting destination never reaches the caller. Before
+publishing, the staged result must satisfy the whole promised format:
+count in `[2, len(out)]`, the kernel's `"(unreachable)/..."` marker
+(`fs/d_path.c`, disconnected cwd after `chroot`) rejected with
+`-ENOENT`, a leading `/`, and the byte at `n - 1` equal to the NUL the
+count includes (`-EINVAL` otherwise).
+
+Trust boundary: under real Linux syscall semantics the kernel provides
+this format, and the wrapper validates it anyway, so a published path is
+absolute in both cases — but the guarantee is explicitly *not* claimed
+for results the wrapper cannot check (a substituted syscall result that
+somehow passed every validation above is published as validated). Test
+evidence keeps the same distinction: ptrace/seccomp fault injection
+proves how the wrapper behaves **given** a substituted result (staging,
+validation and untouched-buffer guarantees on error paths, at O0–O3);
+it does not prove that the kernel produces such results. Real kernel
+semantics are covered by the O0–O3 roundtrip tests and by the
+capability-gated namespace+chroot reproduction
+(`tests/support/linux_cwd_unreachable.py`), which needs user namespaces
+and therefore **skips with a loud structured report** when the policy of
+the kernel/container/seccomp forbids them — only for recognized
+capability errnos (EPERM/ENOSYS/EAGAIN); unexpected errnos, EOF and
+internal errors are always diagnosable failures, never skips. The
+mandatory execution is a real CI job,
+`.github/workflows/unreachable-cwd.yml`, which sets
+`GOLDA_FORCE_UNREACHABLE_TEST=1` on every push/PR so unavailability
+there becomes a hard failure; the gate matrix and the harness
+classification itself are covered by automatic tests
+(`unreachable_gate_classifies_skip_force_and_unexpected`,
+`unreachable_harness_gate_paths_are_checked_automatically`).
+
+`uname_bytes(out)` publishes exactly the390-byte Linux x86-64
+`struct utsname` — six fixed65-byte NUL-terminated slots
+(sysname, nodename, release, version, machine, domainname) — and returns
+`Ok(390)`. Because the kernel writes the fixed record blindly, buffers
+below390 bytes are rejected locally with `-EINVAL` before the syscall;
+larger buffers keep everything past byte390 untouched. The publish is
+transactional here as well: the kernel writes the record into a private
+staging buffer and `out` is copied only after the kernel reports
+success, so `out` is unchanged on every `Err` without relying on any
+assumption about kernel partial-fault writes. The typed observers read
+the record without exposing
+the raw layout arithmetic: `uname_field_len(out, field)` returns the
+length of one `UtsField` slot (`-1` when the slot does not fit the buffer
+or holds no NUL within65 bytes) and `uname_field_equals(out, field,
+expected)` compares a slot against an exact byte slice (`1` or `0`,
+never reading past the slot). Observers are meaningful only after a
+successful `uname_bytes`.
+
+EINTR policy: both `getcwd` and `uname` are read-only queries with no
+side effects, so the host helpers retry on `-EINTR` — the same policy as
+`readlinkat`. It is verified by test-only ptrace injection at O0–O3
+(`tests/support/linux_cwd_uname_fault.py`), which substitutes the syscall
+result without executing the kernel call; a count-only run additionally
+proves that locally rejected buffers issue no syscall at all.
+
+The same injector carries the mandatory error-path regressions that need
+no special kernel policy: it writes nonzero bytes into the staging
+buffer and returns a substituted result — partial write + non-restartable
+`-EFAULT` for both queries, the `(unreachable)/` marker with a success
+count, an anomalous getcwd count above capacity, and malformed formats
+(path not starting with `/`, missing trailing NUL) — and every case must
+surface the documented `Err` with the caller buffer byte-for-byte
+untouched. Proof boundary, stated explicitly: these runs demonstrate the
+wrapper's behavior *given* a substituted syscall result; they do not
+demonstrate that Linux produces such results (that is the roundtrip and
+capability-gated chroot coverage above), and they do not depend on
+seccomp/userns policy because the syscall itself never executes.
+
+Only Linux x86-64 is supported; AArch64, RISC-V64, Windows and bare-metal
+targets are rejected with E0902 at compile time, including the pure field
+observers (the `utsname` layout is Linux-specific). Tests:
+`tests/linux_cwd_uname_tests.rs` — native O0–O3 exact-path roundtrip,
+buffer bounds with untouched sentinels, the fixed390-byte record and
+field layout, source-level type/arity negatives, raw-SIR intrinsic
+arity/type/target/lifetime negatives, injected EINTR retry policy,
+mandatory ptrace-injected error paths (partial `EFAULT`, marker,
+count > capacity, malformed formats — untouched buffer each) and the
+capability-gated real namespace+chroot `(unreachable)` rejection
+(skips with a structured report where user namespaces are forbidden;
+mandatory under `GOLDA_FORCE_UNREACHABLE_TEST`).
 ## Entropy: getrandom
 
 `std.os` exposes one typed entropy query on Linux x86-64:
