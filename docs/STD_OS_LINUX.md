@@ -415,14 +415,20 @@ own approval.
   queries returned as plain non-negative ints (`getppid` returns `0` only
   for a process reparented to init; `gettid` equals the pid only for the
   main thread).
-- `std.os.getpgid(pid)`, `getsid(pid) -> Result[int, int]`: `pid < 0`
-  **or `pid > INT_MAX`** is rejected locally with `Err(-22)` and issues
-  no syscall (the `pid > INT_MAX` guard matters because `pid_t` is
-  signed 32-bit: the kernel would silently truncate such an argument and
-  could resolve a different process, e.g. `2^32` truncates to `0` =
-  self), `pid = 0` addresses the caller, and kernel `ESRCH` surfaces
-  unchanged — observed only while the identifier stays unallocated,
-  since a reaped pid may be recycled before this query runs.
+- `std.os.getpgid(pid)`, `getsid(pid) -> Result[int, int]`: every `pid`
+  outside `0..=INT_MAX` (negative **or** above `INT_MAX`) is rejected
+  locally with `Err(-22)` and issues no syscall. This is a deliberate
+  local bound, not a mirror of kernel behavior: `pid_t` is signed
+  32-bit, so the kernel silently truncates out-of-window pids on both
+  signs (`2^32` and `-2^32` both truncate to `0` = self, and
+  `-2^32 + live_pid` resolves that live pid), while an in-range
+  negative like `-1` reaches the kernel and comes back `ESRCH`, not
+  `EINVAL`. `pid = 0` addresses the caller; kernel `ESRCH` for
+  in-window pids surfaces unchanged — observed only while the
+  identifier stays unallocated, since a reaped pid may be recycled
+  before this query runs. The source-callable raw helper
+  `linux_host_session_query` enforces the same `0..=INT_MAX` window
+  itself, so direct raw calls cannot bypass the bound either.
 - `std.os.getresuid()`, `getresgid() -> Result[ResIds, int]` decode the
   real/effective/saved triplet from a private buffer that must be exactly
   12 bytes, so a forged slice can neither narrow nor widen the three
@@ -476,7 +482,11 @@ python `resource` values, rusage non-negative and monotone, real/effective
 uids cross-checked against the scalar getters while the saved uid is not
 assumed equal to real, `pid_t` boundaries — `getpgid(INT_MAX)` ->
 `ESRCH` since `pid_max <= 2^22`, `INT_MAX+1`/`2^32`/`2^32+pid` ->
-local `-EINVAL`, `ESRCH` on a spawned-and-reaped child baked from the
+local `-EINVAL`), the negative window in both the facades and the raw
+helper (`-1`, `INT_MIN-1`, `-2^32`, `-2^32 + live pid` × both kinds
+-> local `-EINVAL`, no syscall — the kernel would truncate wide
+negatives to `0` = self and answer `ESRCH` for `-1`),
+`ESRCH` on a spawned-and-reaped child baked from the
 harness while the pid stays unallocated, a recycled pid tolerated),
 source-level type/arity negatives, raw-SIR
 kind/buffer-length/resource/who negatives,

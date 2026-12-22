@@ -853,19 +853,22 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -EINVAL
         },
         "__rt_host_session_query" => {
-            // rdi = kind (0 getpgid,1 getsid), rsi = pid; the kernel
-            // wants rdi = pid and answers EINVAL for negative ids and
-            // ESRCH for unknown ones - both surfaced unchanged. The kind
-            // word is validated locally (121 +3*kind selects the syscall:
-            // 121 getpgid,124 getsid), and so is the pid upper bound:
-            // pid_t is a signed 32-bit value, so anything above INT_MAX
-            // would be silently truncated by the kernel and could resolve
-            // a *different* process (e.g.2^32 truncates to0 = self).
-            // Such values are rejected locally with -EINVAL and no
-            // syscall; negative Golda ints still reach the kernel, which
-            // answers EINVAL for them itself.
+            // rdi = kind (0 getpgid,1 getsid), rsi = pid; both words
+            // are validated locally before any syscall: kind must be0
+            // or1 (121 +3*kind selects121 getpgid /124 getsid) and pid
+            // must lie in the full range0..=INT_MAX. pid_t is a signed
+            // 32-bit value, so the kernel silently truncates anything
+            // outside that window on BOTH signs: a wide positive (2^32)
+            // truncates to0 = self, a wide negative (-2^32) also
+            // truncates to0 = self and -2^32+live_pid resolves that
+            // live pid, and an in-range negative such as -1 resolves
+            // nothing (kernel ESRCH, not EINVAL). Every out-of-window
+            // value is therefore rejected here with -EINVAL and no
+            // syscall: this source-callable helper has no negative-pid
+            // contract at all.
             c.b(&[0x48,0x83,0xff,1]);c.branch(&[0x0f,0x87],"invalid"); // kind<=1
-            c.b(&[0x48,0x81,0xfe,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x8f],"invalid"); // pid<=INT_MAX (signed32)
+            c.b(&[0x48,0x83,0xfe,0]);c.branch(&[0x0f,0x8c],"invalid"); // pid>=0 (signed)
+            c.b(&[0x48,0x81,0xfe,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x8f],"invalid"); // pid<=INT_MAX
             c.b(&[0x69,0xc7,3,0,0,0]); // imul eax,edi,3
             c.b(&[0x83,0xc0,121]); // eax =121 +3*kind
             c.b(&[0x48,0x89,0xf7]); // rdi = pid

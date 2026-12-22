@@ -78,6 +78,66 @@ fn check_ids() -> int {
     return 0
 }
 
+// Negative window, split out of check_session to keep each function
+// within the borrow-state budget: the source-callable raw helper must
+// reject every out-of-window pid locally with -EINVAL and issue no
+// syscall. The kernel would silently truncate wide negatives (both
+// -2^32 and -2^32+live_pid resolve through truncation) and answers
+// ESRCH, not EINVAL, for in-range negatives like -1 - so none of
+// these values may ever reach a syscall.
+fn check_session_neg(reaped: int) -> int {
+    let mut n = linux_host_session_query(0, -1)
+    if n != -22 { return 211 }
+    n = linux_host_session_query(1, -1)
+    if n != -22 { return 212 }
+    n = linux_host_session_query(0, -2147483649)
+    if n != -22 { return 213 }
+    n = linux_host_session_query(1, -2147483649)
+    if n != -22 { return 214 }
+    n = linux_host_session_query(0, -4294967296)
+    if n != -22 { return 215 }
+    n = linux_host_session_query(1, -4294967296)
+    if n != -22 { return 216 }
+    n = linux_host_session_query(0, -4294967296 + reaped)
+    if n != -22 { return 217 }
+    n = linux_host_session_query(1, -4294967296 + reaped)
+    if n != -22 { return 218 }
+    // The public facades reject the same window locally as well.
+    match std.os.getpgid(-1) {
+        Result::Ok(_) => return 219,
+        Result::Err(e) => { if e != -22 { return 220 } }
+    }
+    match std.os.getsid(-1) {
+        Result::Ok(_) => return 221,
+        Result::Err(e) => { if e != -22 { return 222 } }
+    }
+    match std.os.getpgid(-2147483649) {
+        Result::Ok(_) => return 223,
+        Result::Err(e) => { if e != -22 { return 224 } }
+    }
+    match std.os.getsid(-2147483649) {
+        Result::Ok(_) => return 225,
+        Result::Err(e) => { if e != -22 { return 226 } }
+    }
+    match std.os.getpgid(-4294967296) {
+        Result::Ok(_) => return 227,
+        Result::Err(e) => { if e != -22 { return 228 } }
+    }
+    match std.os.getsid(-4294967296) {
+        Result::Ok(_) => return 229,
+        Result::Err(e) => { if e != -22 { return 230 } }
+    }
+    match std.os.getpgid(-4294967296 + reaped) {
+        Result::Ok(_) => return 231,
+        Result::Err(e) => { if e != -22 { return 232 } }
+    }
+    match std.os.getsid(-4294967296 + reaped) {
+        Result::Ok(_) => return 233,
+        Result::Err(e) => { if e != -22 { return 234 } }
+    }
+    return 0
+}
+
 fn check_session(reaped: int) -> int {
     let pgrp = std.os.getpgrp()
     match std.os.getpgid(0) {
@@ -140,6 +200,8 @@ fn check_session(reaped: int) -> int {
     if raw_above != -22 { return 209 }
     let raw_wrapped = linux_host_session_query(1, 4294967296)
     if raw_wrapped != -22 { return 210 }
+    let neg = check_session_neg(reaped)
+    if neg != 0 { return neg }
     return 0
 }
 
@@ -515,8 +577,10 @@ mod count_only {
     /// getresgid fill (raw, three consecutive4-byte pointers) and one
     /// getgroups count query (slots == 0, valid for any ambient set).
     /// Everything else in the program is rejected locally, including the
-    /// pid_t boundary cases (INT_MAX+1, 2^32, 2^32+live pid) in both
-    /// facades and the raw helper.
+    /// pid_t boundary cases in both facades and the raw helper:
+    /// positive (INT_MAX+1, 2^32, 2^32+live pid) and negative
+    /// (-1, INT_MIN-1, -2^32, -2^32+live pid), every one rejected
+    /// locally with -EINVAL before any register reaches a syscall.
     const COUNT_SOURCE: &str = r#"
 fn main() -> int {
     let uid = std.os.getuid()
@@ -568,6 +632,57 @@ fn main() -> int {
     if raw_above != -22 { return 79 }
     let raw_wrapped = linux_host_session_query(1, 4294967296)
     if raw_wrapped != -22 { return 80 }
+    // Negative window, raw helper, both kinds: all local -EINVAL, no
+    // syscall may be observed for any of them.
+    let neg_raw = linux_host_session_query(0, -1)
+    if neg_raw != -22 { return 81 }
+    let neg_raw_s = linux_host_session_query(1, -1)
+    if neg_raw_s != -22 { return 82 }
+    let nmin_raw = linux_host_session_query(0, -2147483649)
+    if nmin_raw != -22 { return 83 }
+    let nmin_raw_s = linux_host_session_query(1, -2147483649)
+    if nmin_raw_s != -22 { return 84 }
+    let n32_raw = linux_host_session_query(0, -4294967296)
+    if n32_raw != -22 { return 85 }
+    let n32_raw_s = linux_host_session_query(1, -4294967296)
+    if n32_raw_s != -22 { return 86 }
+    let n32p_raw = linux_host_session_query(0, -4294967296 + __SELF__)
+    if n32p_raw != -22 { return 87 }
+    let n32p_raw_s = linux_host_session_query(1, -4294967296 + __SELF__)
+    if n32p_raw_s != -22 { return 88 }
+    // Same window through the public facades: still no syscall.
+    match std.os.getpgid(-1) {
+        Result::Ok(_) => return 89,
+        Result::Err(e) => { if e != -22 { return 90 } }
+    }
+    match std.os.getsid(-1) {
+        Result::Ok(_) => return 91,
+        Result::Err(e) => { if e != -22 { return 92 } }
+    }
+    match std.os.getpgid(-2147483649) {
+        Result::Ok(_) => return 93,
+        Result::Err(e) => { if e != -22 { return 94 } }
+    }
+    match std.os.getsid(-2147483649) {
+        Result::Ok(_) => return 95,
+        Result::Err(e) => { if e != -22 { return 96 } }
+    }
+    match std.os.getpgid(-4294967296) {
+        Result::Ok(_) => return 97,
+        Result::Err(e) => { if e != -22 { return 98 } }
+    }
+    match std.os.getsid(-4294967296) {
+        Result::Ok(_) => return 99,
+        Result::Err(e) => { if e != -22 { return 100 } }
+    }
+    match std.os.getpgid(-4294967296 + __SELF__) {
+        Result::Ok(_) => return 101,
+        Result::Err(e) => { if e != -22 { return 102 } }
+    }
+    match std.os.getsid(-4294967296 + __SELF__) {
+        Result::Ok(_) => return 103,
+        Result::Err(e) => { if e != -22 { return 104 } }
+    }
     return 0
 }
 "#;

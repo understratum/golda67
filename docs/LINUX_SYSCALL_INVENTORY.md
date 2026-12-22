@@ -226,7 +226,7 @@ ABI или ветка была протестирована. Детальные 
 | `GETGROUPS` | 115 | 158 | 158 | W | std.os.getgroups fill plus getgroups_count query (slot-vs-capacity checked) | x86 | I10 |
 | `GETITIMER` | 36 | 102 | 102 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
 | `GETPEERNAME` | 52 | 205 | 205 | W | std.os.socket_peer_ipv4/socket_peer_ipv6 | x86 | N |
-| `GETPGID` | 121 | 155 | 155 | W | std.os.getpgid (Result; pid<0 or pid>INT_MAX rejected locally, kernel ESRCH surfaced) | x86 | I10 |
+| `GETPGID` | 121 | 155 | 155 | W | std.os.getpgid (Result; pid outside 0..=INT_MAX rejected locally, no syscall; raw helper enforces the same window; kernel ESRCH surfaced) | x86 | I10 |
 | `GETPGRP` | 111 | — | — | W | std.os.getpgrp (caller process group as plain int) | x86 | I10 |
 | `GETPID` | 39 | 172 | 172 | W | std.os.current_pid; getpid intrinsic | x86 | P,X |
 | `GETPMSG` | 181 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
@@ -237,7 +237,7 @@ ABI или ветка была протестирована. Детальные 
 | `GETRESUID` | 118 | 148 | 148 | W | std.os.getresuid (Result of ResIds triplet from a private 12-byte buffer) | x86 | I10 |
 | `GETRLIMIT` | 97 | 163† | 163† | W | std.os.getrlimit (Result of Rlimit via prlimit64 read; no setter path) | x86 | I10 |
 | `GETRUSAGE` | 98 | 165 | 165 | W | std.os.getrusage (Result of Rusage; RUSAGE_SELF only, 144-byte kernel record) | x86 | I10 |
-| `GETSID` | 124 | 156 | 156 | W | std.os.getsid (Result; pid<0 or pid>INT_MAX rejected locally, kernel ESRCH surfaced) | x86 | I10 |
+| `GETSID` | 124 | 156 | 156 | W | std.os.getsid (Result; pid outside 0..=INT_MAX rejected locally, no syscall; raw helper enforces the same window; kernel ESRCH surfaced) | x86 | I10 |
 | `GETSOCKNAME` | 51 | 204 | 204 | W | std.os.socket_local_ipv4/socket_local_ipv6 | x86 | N |
 | `GETSOCKOPT` | 55 | 209 | 209 | W | std.os.socket_error (SO_ERROR) | x86 | N |
 | `GETTID` | 186 | 178 | 178 | W | std.os.gettid (calling thread id; numeric id proves no ownership or liveness) | x86 | I10 |
