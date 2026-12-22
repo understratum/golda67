@@ -1032,6 +1032,12 @@ fn __std_os_flock(fd: int, mode: FlockMode) -> Result[int, int] {
     if r < 0 { return Err(r) }
     return Ok(r)
 }
+// SIGPIPE: sendfile has no MSG_NOSIGNAL-style per-call switch (that flag
+// belongs to send(2)). A write into a pipe or stream socket with no
+// reader/peer raises SIGPIPE under the process's default disposition and
+// the process is terminated by signal 13 before any error is returned;
+// only an ignored/blocked SIGPIPE lets the kernel's -EPIPE surface as
+// Err(-32) here. This facade never changes process signal disposition.
 fn __std_os_sendfile(fd_out: int, fd_in: int, offset: int, count: int) -> Result[int, int] {
     __std_os_linux_file_guard()
     if fd_out < 0 or fd_out > 2147483647 { return Err(-9) }

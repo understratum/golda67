@@ -677,6 +677,82 @@ fn main() -> int {
     }
 }
 
+/// sendfile SIGPIPE contract (O0-O3): sendfile has no MSG_NOSIGNAL-style
+/// per-call option, so a write into a closed pipe follows the *child's*
+/// SIGPIPE disposition. The disposition is arranged in the spawned image
+/// (POSIX sh `trap`) so the test runner's own process-global signals are
+/// never touched:
+/// - default disposition: the child is terminated by SIGPIPE (13) before
+///   any error can be returned;
+/// - SIGPIPE ignored: the wrapper surfaces -EPIPE (exit 0 here).
+#[test]
+fn sendfile_sigpipe_disposition_all_tiers() {
+    let source = r#"
+fn main() -> int {
+    let sp:[u8;8]=[u8(115),u8(103),u8(112),u8(105),u8(46),u8(100),u8(97),u8(116)]
+    let fd = std.os.create_new_bytes(&sp).unwrap_or(-1)
+    if fd < 0 { return 10 }
+    let mut pat:[u8;8]=[u8(65);8]
+    match std.os.write_some(fd, &pat, 0, 8) { Err(e)=>return 11, Ok(n)=>{ if n != 8 { return 12 } } }
+    match std.os.close(fd) { Err(e)=>return 13, Ok(_)=>{} }
+    let src = std.os.open_bytes(&sp, OpenMode::ReadOnly).unwrap_or(-1)
+    if src < 0 { return 14 }
+    let p = std.os.pipe(false).unwrap_or(new PipeEnds {read_end:-1,write_end:-1})
+    if p.read_end < 0 or p.write_end < 0 { return 15 }
+    // Closing the read end leaves a broken pipe as the sendfile output.
+    match std.os.close(p.read_end) { Err(e)=>return 16, Ok(_)=>{} }
+    match std.os.sendfile(p.write_end, src, 0, 8) {
+        Err(e)=>{ if e == -32 { return 0 } return 20 },
+        Ok(n)=>return 21,
+    }
+}
+"#;
+    fn run_status(source: &str, tier: OptTier, root: &std::path::Path, ignore_sigpipe: bool) -> std::process::ExitStatus {
+        let artifact = compile(source, tier, TargetOs::LinuxX86_64)
+            .unwrap_or_else(|e| panic!("{tier:?}: {e:?}"));
+        let exe = root.join(format!("exe-{tier:?}"));
+        std::fs::write(&exe, artifact.bytes).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // The Rust test runner inherits an ignored SIGPIPE, so both child
+        // dispositions are set explicitly in the image that execs the exe:
+        // `trap - PIPE` restores the default, `trap "" PIPE` ignores it.
+        // Ignored signals survive exec; the runner's own disposition is
+        // never modified.
+        let script = if ignore_sigpipe {
+            r#"trap "" PIPE; exec "$1""#
+        } else {
+            r#"trap - PIPE; exec "$1""#
+        };
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .arg("sh")
+            .arg(&exe)
+            .current_dir(root)
+            .output()
+            .unwrap()
+            .status
+    }
+    use std::os::unix::process::ExitStatusExt;
+    for tier in TIERS {
+        let root = temp_root(&format!("sigpipe-dfl-{tier:?}"));
+        let status = run_status(source, tier, &root, false);
+        assert_eq!(
+            status.signal(),
+            Some(13),
+            "{tier:?}: default disposition must die of SIGPIPE (13), status={status:?}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        let root = temp_root(&format!("sigpipe-ign-{tier:?}"));
+        let status = run_status(source, tier, &root, true);
+        assert!(
+            status.success(),
+            "{tier:?}: ignored SIGPIPE must surface -EPIPE as exit 0, status={status:?}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
 /// External-write freshness (O0-O3): host calls publish kernel output into
 /// buffers the optimizer must not treat as unchanged. clock_getres results
 /// must be fresh kernel values (a stale zeroed buffer fails the >=1ns

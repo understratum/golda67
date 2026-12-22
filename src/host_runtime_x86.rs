@@ -878,7 +878,12 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             // offset only), while a seekable output position advances by
             // the number of bytes written; progress on the input side is
             // reported only through the return count. No EINTR retry;
-            // short counts stay Ok(n).
+            // short counts stay Ok(n). There is no MSG_NOSIGNAL-style
+            // switch for this syscall: a broken pipe/stream destination
+            // raises SIGPIPE under the default disposition (signal 13
+            // terminates the process before any return), and -EPIPE
+            // surfaces only when SIGPIPE is ignored or blocked; this
+            // runtime never alters process signal disposition.
             c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"badfd"); // fd_out>=0
             c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
             c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"badfd"); // fd_in>=0
