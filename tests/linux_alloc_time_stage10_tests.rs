@@ -1,0 +1,774 @@
+#![forbid(unsafe_code)]
+//! Stage 10: bounded Linux x86-64 file allocation, cache advice,
+//! writeback control, advisory locking, descriptor-to-descriptor
+//! transfer, clock resolution/relative sleep and nanosecond epoll wait
+//! (`std.os.fallocate`, `fadvise64`, `sync_file_range`, `syncfs`,
+//! `flock`, `sendfile`, `copy_file_range`, `clock_getres`,
+//! `clock_nanosleep`, `epoll_pwait2`).
+//!
+//! Coverage: target gate (Linux x86-64 only), source-level type/arity
+//! rejection, raw-SIR intrinsic contracts (arity, slice types/mutability,
+//! target), native O0-O3 roundtrips for every operation including
+//! short-count progress, local-reject precedence, and deterministic
+//! ptrace injections of EINTR, short counts and ENOSYS. The
+//! `epoll_pwait2` roundtrip accepts both outcomes of a version-dependent
+//! syscall without requiring a specific kernel: a full pass (exit 0) or
+//! the documented ENOSYS absence (exit 77); the injected run proves the
+//! Err(-38) surfacing path on any kernel. No sleep polling is used:
+//! `clock_nanosleep` is measured once against `clock_gettime`.
+
+use golda::ast::{OptTier, TargetOs};
+use std::os::unix::fs::PermissionsExt;
+
+const TIERS: [OptTier; 4] = [OptTier::O0, OptTier::O1, OptTier::O2, OptTier::O3];
+
+fn compile(source: &str, tier: OptTier, target: TargetOs) -> Result<golda::BuildArtifact, golda::diag::Diagnostic> {
+    golda::compile_source_with_options(source, target, golda::cpu::CpuFeatures::baseline(), tier, None)
+}
+
+fn temp_root(tag: &str) -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    use std::sync::atomic::Ordering;
+    let root = std::env::temp_dir().join(format!(
+        "golda-stage10-{tag}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    root
+}
+
+/// Compile and run `source`, returning the process exit code.
+fn run_code(source: &str, tier: OptTier, root: &std::path::Path) -> i32 {
+    let artifact = compile(source, tier, TargetOs::LinuxX86_64)
+        .unwrap_or_else(|e| panic!("{tier:?}: {e:?}"));
+    let exe = root.join(format!("exe-{tier:?}"));
+    std::fs::write(&exe, artifact.bytes).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let output = std::process::Command::new(&exe).current_dir(root).output().unwrap();
+    output.status.code().unwrap_or_else(|| {
+        panic!("{tier:?}: killed by signal stdout={:?} stderr={:?}", output.stdout, output.stderr)
+    })
+}
+
+fn run_expect(source: &str, tier: OptTier, root: &std::path::Path, expect: i32) {
+    let code = run_code(source, tier, root);
+    assert_eq!(code, expect, "{tier:?}: unexpected exit (stdout/stderr in program asserts)");
+}
+
+// ---------------------------------------------------------------------------
+// Compile-time gates: target, types, arity.
+// ---------------------------------------------------------------------------
+
+/// Common declarations for the gate/arity/type sources.
+fn preamble() -> String {
+    r#"
+let fd:int = 0
+let flags = new FallocateFlags {keep_size:false,punch_hole:false,collapse_range:false,zero_range:false,insert_range:false}
+let sfr = new SyncFileRangeFlags {wait_before:false,write:true,wait_after:false}
+let fm = new FlockMode {shared:true,exclusive:false,unlock:false,nonblocking:false}
+let h = new Epoll {value:0}
+let mut out:[u8;12]=[u8(0);12]
+let blocked:[Signal;1]=[Signal::Interrupt]
+"#
+    .to_string()
+}
+
+/// Every stage-10 wrapper carries both the facade guard and the Linux
+/// host intrinsic gate, so every non-Linux-x86-64 target fails E0902.
+#[test]
+fn stage10_is_linux_x86_64_only() {
+    let expressions = [
+        "std.os.fallocate(fd, flags, 0, 4096)",
+        "std.os.fadvise64(fd, 0, 4096, Fadvise::Normal)",
+        "std.os.sync_file_range(fd, 0, 4096, sfr)",
+        "std.os.syncfs(fd)",
+        "std.os.flock(fd, fm)",
+        "std.os.sendfile(fd, fd, 0, 4096)",
+        "std.os.copy_file_range(fd, 0, fd, 0, 4096)",
+        "std.os.clock_getres(Clock::Monotonic)",
+        "std.os.clock_nanosleep(Clock::Monotonic, 1000)",
+        "std.os.epoll_pwait2(h, &mut out, 0, &blocked)",
+    ];
+    for expression in expressions {
+        let source = format!(
+            "fn main()->int {{ {}\nlet result={expression}\nreturn 0 }}",
+            preamble()
+        );
+        compile(&source, OptTier::O0, TargetOs::LinuxX86_64)
+            .unwrap_or_else(|e| panic!("{expression}: {e:?}"));
+        for target in [
+            TargetOs::WindowsX86_64,
+            TargetOs::BareMetalX86_64,
+            TargetOs::LinuxAarch64,
+            TargetOs::LinuxRiscv64,
+        ] {
+            let error = compile(&source, OptTier::O0, target)
+                .err()
+                .unwrap_or_else(|| panic!("{target:?} accepted {expression}"));
+            assert_eq!(error.code, "E0902", "{target:?} {expression}: {error:?}");
+        }
+    }
+}
+
+/// Wrong argument types surface as E0100, wrong arity as E0113 and a bare
+/// enum variant as E0012 — all before any code is emitted.
+#[test]
+fn stage10_rejects_wrong_types_and_arity() {
+    let cases = [
+        ("std.os.fallocate(fd, 0, 0, 4096)", "E0100"),
+        ("std.os.fallocate(fd, flags, 0)", "E0113"),
+        ("std.os.fallocate(fd, flags, 0, 4096, 1)", "E0113"),
+        ("std.os.fadvise64(fd, 0, 4096, Normal)", "E0012"),
+        ("std.os.fadvise64(fd, 0, 4096)", "E0113"),
+        ("std.os.sync_file_range(fd, 0, 4096)", "E0113"),
+        ("std.os.sync_file_range(fd, 0, 4096, 3)", "E0100"),
+        ("std.os.syncfs()", "E0113"),
+        ("std.os.syncfs(fd, fd)", "E0113"),
+        ("std.os.flock(fd)", "E0113"),
+        ("std.os.flock(fd, 1)", "E0100"),
+        ("std.os.sendfile(fd, fd, 0)", "E0113"),
+        ("std.os.sendfile(fd, fd, 0, 4096, 1)", "E0113"),
+        ("std.os.copy_file_range(fd, 0, fd, 0)", "E0113"),
+        ("std.os.copy_file_range(fd, 0, fd, 0, 4096, 1)", "E0113"),
+        ("std.os.clock_getres()", "E0113"),
+        ("std.os.clock_getres(0)", "E0100"),
+        ("std.os.clock_nanosleep(Clock::Monotonic)", "E0113"),
+        ("std.os.clock_nanosleep(0, 1000)", "E0100"),
+        ("std.os.epoll_pwait2(h, &mut out, 0)", "E0113"),
+        ("std.os.epoll_pwait2(h, out, 0, &blocked)", "E0100"),
+    ];
+    for (expression, needle) in cases {
+        let source = format!(
+            "fn main()->int {{ {}\nlet result={expression}\nreturn 0 }}",
+            preamble()
+        );
+        let error = compile(&source, OptTier::O0, TargetOs::LinuxX86_64)
+            .err()
+            .unwrap_or_else(|| panic!("accepted {expression}"));
+        assert_eq!(error.code, needle, "{expression}: {error:?}");
+    }
+}
+
+#[test]
+fn catalog_exports_stage10_and_types() {
+    let os = golda::std_catalog::find_module("os").expect("std.os exists");
+    for name in [
+        "fallocate",
+        "fadvise64",
+        "sync_file_range",
+        "syncfs",
+        "flock",
+        "sendfile",
+        "copy_file_range",
+        "clock_getres",
+        "clock_nanosleep",
+        "epoll_pwait2",
+    ] {
+        assert!(os.exported_fns.contains(&name), "missing std.os.{name}");
+        assert!(
+            golda::std_catalog::catalog_mangled_fn("os", name).is_some(),
+            "missing resolver for std.os.{name}");
+    }
+    for ty in ["FallocateFlags", "Fadvise", "SyncFileRangeFlags", "FlockMode"] {
+        assert!(os.exported_types.contains(&ty), "missing std.os.{ty}");
+    }
+    // Existing foundation stays exported.
+    for name in ["getcwd_bytes", "uname_bytes", "getrandom", "clock_gettime"] {
+        assert!(os.exported_fns.contains(&name), "lost std.os.{name}");
+    }
+}
+
+/// Raw-SIR negative tests: arity and slice contracts are enforced by
+/// verify_program (E0901), the target gate by verify_target (E0902).
+mod raw_sir {
+    use golda::{
+        ast::*, sir_verify::{verify_program, verify_target}, span::Span, stdlib::StdFn,
+    };
+
+    fn i(n: i64) -> SirExpr { SirExpr::Int(n) }
+    fn v(s: usize) -> SirExpr { SirExpr::Var(s) }
+    fn c(func: StdFn, args: Vec<SirExpr>) -> SirExpr { SirExpr::StdCall { func, args } }
+    fn e(expr: SirExpr) -> SirStmt { SirStmt::Expr(expr) }
+    fn ret() -> SirStmt { SirStmt::Return(Some(i(0))) }
+
+    fn p(types: Vec<Type>, body: Vec<SirStmt>) -> CompiledProgram {
+        let locals = types
+            .into_iter()
+            .enumerate()
+            .map(|(slot, ty)| {
+                let size = ty.byte_size(&[]);
+                LocalSlot {
+                    name: format!("v{slot}"),
+                    ty,
+                    qword_count: size.div_ceil(8).max(1),
+                }
+            })
+            .collect();
+        CompiledProgram {
+            funcs: vec![SirFunc {
+                name: "main".into(),
+                params: vec![],
+                ret_ty: Type::int(),
+                is_pure: false,
+                is_async: false,
+                locals,
+                body,
+                span: Span::new(0, 0),
+            }],
+            strings: vec!["s".into()],
+            structs: vec![],
+            enums: vec![],
+            report: SuperoptReport::default(),
+        }
+    }
+
+    fn u8_slice(mutable: bool) -> Type {
+        Type::Slice { elem: Box::new(Type::BitInt { signed: false, bits: 8 }), mutable }
+    }
+
+    #[test]
+    fn arity_is_checked_before_anything_else() {
+        for (func, args) in [
+            (StdFn::HostFallocate, vec![i(0), i(0), i(0)]),
+            (StdFn::HostFallocate, vec![i(0), i(0), i(0), i(0), i(0)]),
+            (StdFn::HostCopyFileRange, vec![i(0), i(0), i(0), i(0)]),
+            (StdFn::HostEpollPwait2, vec![i(0), i(0), i(0)]),
+            (StdFn::HostClockSleep, vec![i(0)]),
+            (StdFn::HostSyncfs, vec![]),
+            (StdFn::HostSyncfs, vec![i(0), i(0)]),
+        ] {
+            let program = p(vec![], vec![e(c(func, args)), ret()]);
+            let error = verify_program(&program).expect_err("bad arity accepted");
+            assert_eq!(error.code, "E0901", "{func:?}: {error:?}");
+            assert!(error.title.contains("arity"), "{func:?}: {error:?}");
+        }
+    }
+
+    #[test]
+    fn slice_arguments_require_checked_mutable_u8_buffers() {
+        // clock_getres and epoll_pwait2 publish kernel output into their
+        // buffer: an int, a str or an immutable slice is rejected.
+        for func in [StdFn::HostClockRes, StdFn::HostEpollPwait2] {
+            let tail: Vec<SirExpr> = match func {
+                StdFn::HostClockRes => vec![],
+                _ => vec![i(0), i(0)],
+            };
+            for bad in [i(0), SirExpr::StrId(0)] {
+                let mut args = vec![i(0), bad.clone()];
+                args.extend(tail.clone());
+                let program = p(vec![], vec![e(c(func, args)), ret()]);
+                let error = verify_program(&program).expect_err("bad buffer accepted");
+                assert_eq!(error.code, "E0901", "{func:?}: {error:?}");
+            }
+            let mut program = p(vec![u8_slice(false)], vec![e(c(func, vec![i(0), v(0)])), ret()]);
+            program.funcs[0].params.push(("s".into(), u8_slice(false), 0));
+            let error = verify_program(&program).expect_err("immutable slice accepted");
+            assert_eq!(error.code, "E0901", "{func:?}: {error:?}");
+        }
+    }
+
+    #[test]
+    fn target_gate_rejects_every_non_linux_x86_target() {
+        let mut program = p(vec![], vec![e(c(StdFn::HostFlock, vec![i(0), i(0)])), ret()]);
+        verify_program(&program).expect("linux program must verify");
+        verify_target(&program, TargetOs::LinuxX86_64).expect("linux target must pass");
+        for target in [
+            TargetOs::WindowsX86_64,
+            TargetOs::BareMetalX86_64,
+            TargetOs::LinuxAarch64,
+            TargetOs::LinuxRiscv64,
+        ] {
+            let error = verify_target(&program, target).expect_err("non-linux host accepted");
+            assert_eq!(error.code, "E0902", "{target:?}: {error:?}");
+        }
+        program = p(vec![], vec![e(c(StdFn::HostClockSleep, vec![i(0), i(0)])), ret()]);
+        verify_program(&program).expect("linux program must verify");
+        for target in [TargetOs::WindowsX86_64, TargetOs::LinuxAarch64] {
+            let error = verify_target(&program, target).expect_err("experimental abi accepted");
+            assert_eq!(error.code, "E0902", "{target:?}: {error:?}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native roundtrips (O0-O3).
+// ---------------------------------------------------------------------------
+
+/// memfd allocation suite: default growth, KEEP_SIZE, punch-hole reads
+/// back zeros (local rejection cases live in the count-only test).
+#[test]
+fn fallocate_suite_all_tiers() {
+    let source = r#"
+fn main() -> int {
+    let name:[u8;3]=[u8(97),u8(108),u8(108)]
+    let m = std.os.memfd_open(&name).unwrap_or(new MemFile {value:-1})
+    if m.value < 0 { return 10 }
+    let mut data:[u8;4096]=[u8(170);4096]
+    match std.os.memfd_write(m, &data, 0, 4096) { Err(e)=>return 11, Ok(n)=>{ if n != 4096 { return 12 } } }
+    let plain = new FallocateFlags {keep_size:false,punch_hole:false,collapse_range:false,zero_range:false,insert_range:false}
+    match std.os.fallocate(m.value, plain, 8192, 4096) { Err(e)=>return 13, Ok(n)=>{ if n != 0 { return 14 } } }
+    let size = std.os.seek(m.value, 0, SeekOrigin::End).unwrap_or(-1)
+    if size != 12288 { return 15 }
+    let punch = new FallocateFlags {keep_size:true,punch_hole:true,collapse_range:false,zero_range:false,insert_range:false}
+    match std.os.fallocate(m.value, punch, 0, 4096) { Err(e)=>return 16, Ok(_)=>{} }
+    std.os.seek(m.value, 0, SeekOrigin::Start).unwrap_or(-1)
+    let mut got:[u8;4]=[u8(9);4]
+    match std.os.memfd_read(m, &mut got, 0, 4) { Err(e)=>return 17, Ok(n)=>{ if n != 4 { return 18 } } }
+    if got[0] != 0 or got[1] != 0 or got[2] != 0 or got[3] != 0 { return 19 }
+    let keep = new FallocateFlags {keep_size:true,punch_hole:false,collapse_range:false,zero_range:false,insert_range:false}
+    match std.os.fallocate(m.value, keep, 16384, 1024) { Err(e)=>return 20, Ok(_)=>{} }
+    let size2 = std.os.seek(m.value, 0, SeekOrigin::End).unwrap_or(-1)
+    if size2 != 12288 { return 21 }
+    return 0
+}
+"#;
+    for tier in TIERS {
+        let root = temp_root(&format!("falloc-{tier:?}"));
+        run_expect(source, tier, &root, 0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+/// Regular-file suite: fadvise (all six closed advices), sync_file_range,
+/// syncfs, flock conflict/nonblocking/local-mode rules, sendfile and
+/// copy_file_range full/short progress with content verification.
+#[test]
+fn locking_transfer_and_sync_all_tiers() {
+    let sources = [r#"
+fn main() -> int {
+    let sp:[u8;7]=[u8(115),u8(114),u8(99),u8(46),u8(100),u8(97),u8(116)]
+    let sfd = std.os.create_new_bytes(&sp).unwrap_or(-1)
+    if sfd < 0 { return 10 }
+    // fadvise: all six closed advices succeed on a regular file.
+    match std.os.fadvise64(sfd, 0, 256, Fadvise::Normal) { Err(e)=>return 13, Ok(n)=>{ if n != 0 { return 14 } } }
+    match std.os.fadvise64(sfd, 0, 256, Fadvise::Random) { Err(e)=>return 15, Ok(_)=>{} }
+    match std.os.fadvise64(sfd, 0, 256, Fadvise::Sequential) { Err(e)=>return 16, Ok(_)=>{} }
+    match std.os.fadvise64(sfd, 0, 256, Fadvise::WillNeed) { Err(e)=>return 17, Ok(_)=>{} }
+    match std.os.fadvise64(sfd, 0, 256, Fadvise::DontNeed) { Err(e)=>return 18, Ok(_)=>{} }
+    match std.os.fadvise64(sfd, 0, 256, Fadvise::NoReuse) { Err(e)=>return 19, Ok(_)=>{} }
+    match std.os.fadvise64(sfd, -1, 256, Fadvise::Normal) { Err(e)=>{ if e != -22 { return 20 } }, Ok(_)=>return 21 }
+    // sync_file_range and syncfs need a writable descriptor.
+    let sw = new SyncFileRangeFlags {wait_before:true,write:true,wait_after:true}
+    match std.os.sync_file_range(sfd, 0, 256, sw) { Err(e)=>return 22, Ok(n)=>{ if n != 0 { return 23 } } }
+    let none = new SyncFileRangeFlags {wait_before:false,write:false,wait_after:false}
+    match std.os.sync_file_range(sfd, 0, 256, none) { Err(e)=>{ if e != -22 { return 24 } }, Ok(_)=>return 25 }
+    match std.os.sync_file_range(sfd, -1, 256, sw) { Err(e)=>{ if e != -22 { return 26 } }, Ok(_)=>return 27 }
+    match std.os.syncfs(sfd) { Err(e)=>return 28, Ok(n)=>{ if n != 0 { return 29 } } }
+    match std.os.syncfs(-1) { Err(e)=>{ if e != -9 { return 30 } }, Ok(_)=>return 31 }
+    return 0
+}
+"#, r#"fn main() -> int {
+    let sp:[u8;7]=[u8(115),u8(114),u8(99),u8(46),u8(100),u8(97),u8(116)]
+    let sfd = std.os.create_new_bytes(&sp).unwrap_or(-1)
+    if sfd < 0 { return 10 }
+    let o1 = std.os.open_bytes(&sp, OpenMode::ReadOnly).unwrap_or(-1)
+    let o2 = std.os.open_bytes(&sp, OpenMode::ReadOnly).unwrap_or(-1)
+    if o1 < 0 or o2 < 0 { return 32 }
+    let exnb = new FlockMode {shared:false,exclusive:true,unlock:false,nonblocking:true}
+    let un = new FlockMode {shared:false,exclusive:false,unlock:true,nonblocking:true}
+    match std.os.flock(o1, exnb) { Err(e)=>return 33, Ok(_)=>{} }
+    match std.os.flock(o2, exnb) { Err(e)=>{ if e != -11 { return 34 } }, Ok(_)=>return 35 }
+    match std.os.flock(o1, un) { Err(e)=>return 36, Ok(_)=>{} }
+    match std.os.flock(o2, exnb) { Err(e)=>return 37, Ok(_)=>{} }
+    match std.os.flock(o1, exnb) { Err(e)=>{ if e != -11 { return 38 } }, Ok(_)=>return 39 }
+    match std.os.flock(o2, un) { Err(e)=>return 40, Ok(_)=>{} }
+    let empty = new FlockMode {shared:false,exclusive:false,unlock:false,nonblocking:false}
+    match std.os.flock(o1, empty) { Err(e)=>{ if e != -22 { return 41 } }, Ok(_)=>return 42 }
+    let both = new FlockMode {shared:true,exclusive:true,unlock:false,nonblocking:false}
+    match std.os.flock(o1, both) { Err(e)=>{ if e != -22 { return 43 } }, Ok(_)=>return 44 }
+    match std.os.flock(-1, exnb) { Err(e)=>{ if e != -9 { return 45 } }, Ok(_)=>return 46 }
+    return 0
+}
+"#, r#"
+fn check256(got: &[u8], want: &[u8]) -> int {
+    let mut i = 0
+    while i < 256 {
+        if got[i & 255] != want[i & 255] { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+fn main() -> int {
+    let sp:[u8;7]=[u8(115),u8(114),u8(99),u8(46),u8(100),u8(97),u8(116)]
+    let sfd = std.os.create_new_bytes(&sp).unwrap_or(-1)
+    if sfd < 0 { return 10 }
+    let mut pat:[u8;256]=[u8(0);256]
+    let mut i = 0
+    while i < 256 { pat[i & 255] = u8(i); i = i + 1 }
+    match std.os.write_some(sfd, &pat, 0, 256) { Err(e)=>return 11, Ok(n)=>{ if n != 256 { return 12 } } }
+    // Read side for transfers.
+    let rfd = std.os.open_bytes(&sp, OpenMode::ReadOnly).unwrap_or(-1)
+    if rfd < 0 { return 47 }
+    // sendfile: full copy, then a short copy from an offset past EOF.
+    let sndp:[u8;7]=[u8(115),u8(110),u8(100),u8(46),u8(100),u8(97),u8(116)]
+    let snd = std.os.create_new_bytes(&sndp).unwrap_or(-1)
+    if snd < 0 { return 48 }
+    match std.os.sendfile(snd, rfd, 0, 256) { Err(e)=>return 49, Ok(n)=>{ if n != 256 { return 50 } } }
+    match std.os.close(snd) { Err(e)=>return 51, Ok(_)=>{} }
+    let sndr = std.os.open_bytes(&sndp, OpenMode::ReadOnly).unwrap_or(-1)
+    if sndr < 0 { return 52 }
+    let mut got:[u8;256]=[u8(0);256]
+    match std.os.read_some(sndr, &mut got, 0, 256) { Err(e)=>return 53, Ok(n)=>{ if n != 256 { return 54 } } }
+    if check256(&got, &pat) != 0 { return 55 }
+    match std.os.close(sndr) { Err(e)=>return 56, Ok(_)=>{} }
+    let snd2p:[u8;8]=[u8(115),u8(110),u8(100),u8(50),u8(46),u8(100),u8(97),u8(116)]
+    let sn2 = std.os.create_new_bytes(&snd2p).unwrap_or(-1)
+    if sn2 < 0 { return 57 }
+    match std.os.sendfile(sn2, rfd, 1000, 50) { Err(e)=>return 58, Ok(n)=>{ if n != 0 { return 59 } } }
+    match std.os.sendfile(sn2, rfd, -1, 50) { Err(e)=>{ if e != -22 { return 60 } }, Ok(_)=>return 61 }
+    match std.os.sendfile(-1, rfd, 0, 50) { Err(e)=>{ if e != -9 { return 62 } }, Ok(_)=>return 63 }
+    match std.os.close(sn2) { Err(e)=>return 64, Ok(_)=>{} }
+    return 0
+}
+"#, r#"fn check256(got: &[u8], want: &[u8]) -> int {
+    let mut i = 0
+    while i < 256 {
+        if got[i & 255] != want[i & 255] { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+fn main() -> int {
+    let sp:[u8;7]=[u8(115),u8(114),u8(99),u8(46),u8(100),u8(97),u8(116)]
+    let sfd = std.os.create_new_bytes(&sp).unwrap_or(-1)
+    if sfd < 0 { return 10 }
+    let mut pat:[u8;256]=[u8(0);256]
+    let mut i = 0
+    while i < 256 { pat[i & 255] = u8(i); i = i + 1 }
+    match std.os.write_some(sfd, &pat, 0, 256) { Err(e)=>return 11, Ok(n)=>{ if n != 256 { return 12 } } }
+    let rfd = std.os.open_bytes(&sp, OpenMode::ReadOnly).unwrap_or(-1)
+    if rfd < 0 { return 47 }
+    // copy_file_range: full copy, short copy when count exceeds the rest
+    // of the source, local rejects.
+    let cpyp:[u8;7]=[u8(99),u8(112),u8(121),u8(46),u8(100),u8(97),u8(116)]
+    let cpy = std.os.create_new_bytes(&cpyp).unwrap_or(-1)
+    if cpy < 0 { return 65 }
+    match std.os.copy_file_range(rfd, 0, cpy, 0, 256) { Err(e)=>return 66, Ok(n)=>{ if n != 256 { return 67 } } }
+    match std.os.copy_file_range(rfd, 0, cpy, 0, 1000) { Err(e)=>return 68, Ok(n)=>{ if n != 256 { return 69 } } }
+    match std.os.copy_file_range(rfd, -1, cpy, 0, 10) { Err(e)=>{ if e != -22 { return 70 } }, Ok(_)=>return 71 }
+    match std.os.copy_file_range(-1, 0, cpy, 0, 10) { Err(e)=>{ if e != -9 { return 72 } }, Ok(_)=>return 73 }
+    match std.os.close(cpy) { Err(e)=>return 74, Ok(_)=>{} }
+    let cypr = std.os.open_bytes(&cpyp, OpenMode::ReadOnly).unwrap_or(-1)
+    if cypr < 0 { return 75 }
+    let mut got2:[u8;256]=[u8(0);256]
+    match std.os.read_some(cypr, &mut got2, 0, 256) { Err(e)=>return 76, Ok(n)=>{ if n != 256 { return 77 } } }
+    if check256(&got2, &pat) != 0 { return 78 }
+    return 0
+}
+"#];
+    for tier in TIERS {
+        for (idx, source) in sources.iter().enumerate() {
+            let root = temp_root(&format!("lock-{tier:?}-{idx}"));
+            run_expect(source, tier, &root, 0);
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+}
+
+/// clock_getres reports a sub-second positive resolution for the closed
+/// clock set; clock_nanosleep sleeps a relative interval once (measured
+/// against clock_gettime, no polling) and rejects negative durations.
+#[test]
+fn clock_queries_and_sleep_all_tiers() {
+    let source = r#"
+fn main() -> int {
+    match std.os.clock_getres(Clock::Monotonic) { Err(e)=>return 10, Ok(r)=>{
+        if r.seconds != 0 { return 11 }
+        if r.nanoseconds < 1 or r.nanoseconds >= 1000000000 { return 12 }
+    } }
+    match std.os.clock_getres(Clock::Realtime) { Err(e)=>return 13, Ok(r)=>{
+        if r.seconds != 0 { return 14 }
+        if r.nanoseconds < 1 or r.nanoseconds >= 1000000000 { return 15 }
+    } }
+    match std.os.clock_getres(Clock::Boottime) { Err(e)=>return 16, Ok(r)=>{
+        if r.seconds != 0 { return 17 }
+        if r.nanoseconds < 1 or r.nanoseconds >= 1000000000 { return 18 }
+    } }
+    let before = std.os.clock_gettime(Clock::Monotonic).unwrap_or(new Timespec {seconds:-1,nanoseconds:-1})
+    match std.os.clock_nanosleep(Clock::Monotonic, 2000000) { Err(e)=>return 19, Ok(n)=>{ if n != 0 { return 20 } } }
+    let after = std.os.clock_gettime(Clock::Monotonic).unwrap_or(new Timespec {seconds:-1,nanoseconds:-1})
+    let elapsed = (after.seconds - before.seconds) * 1000000000 + (after.nanoseconds - before.nanoseconds)
+    if elapsed < 1500000 { return 21 }
+    match std.os.clock_nanosleep(Clock::Monotonic, -1) { Err(e)=>{ if e != -22 { return 22 } }, Ok(_)=>return 23 }
+    match std.os.clock_nanosleep(Clock::Monotonic, 0) { Err(e)=>return 24, Ok(n)=>{ if n != 0 { return 25 } } }
+    return 0
+}
+"#;
+    for tier in TIERS {
+        let root = temp_root(&format!("clock-{tier:?}"));
+        run_expect(source, tier, &root, 0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+/// epoll_pwait2 natural-kernel run: exit 0 means the kernel supports the
+/// syscall and every assertion passed; exit 77 means the kernel returned
+/// ENOSYS on the first call (documented version absence — accepted
+/// without requiring any specific kernel version). Any other error is a
+/// failure.
+#[test]
+fn epoll_pwait2_version_and_readiness_all_tiers() {
+    let source = r#"
+fn main() -> int {
+    let ep = std.os.epoll_open().unwrap_or(new Epoll {value:-1})
+    if ep.value < 0 { return 10 }
+    let mut out:[u8;12]=[u8(0);12]
+    let blocked:[Signal;1]=[Signal::Interrupt]
+    match std.os.epoll_pwait2(ep, &mut out, 1000000, &blocked) {
+        Err(e)=>{ if e == -38 { return 77 } return 0 - e },
+        Ok(n)=>{ if n != 0 { return 20 } }
+    }
+    match std.os.epoll_pwait2(ep, &mut out, 0, &blocked) { Err(e)=>return 0 - e, Ok(n)=>{ if n != 0 { return 21 } } }
+    let ef = std.os.eventfd_open(EventFdMode::Counter, u32(0)).unwrap_or(new EventFd {value:-1})
+    if ef.value < 0 { return 22 }
+    match std.os.eventfd_write(ef, u64(1)) { Err(e)=>return 0 - e, Ok(_)=>{} }
+    let interest=new EpollInterest {read:true,write:false,priority:false,rdhup:false,edge:false,oneshot:false}
+    match std.os.epoll_add(ep, ef.value, interest) { Err(e)=>return 0 - e, Ok(_)=>{} }
+    match std.os.epoll_pwait2(ep, &mut out, -1, &blocked) { Err(e)=>return 0 - e, Ok(n)=>{ if n != 1 { return 23 } } }
+    match std.os.epoll_pwait2(ep, &mut out, -2, &blocked) { Err(e)=>{ if e != -22 { return 24 } }, Ok(_)=>return 25 }
+    let mut tiny:[u8;4]=[u8(0);4]
+    match std.os.epoll_pwait2(ep, &mut tiny, 0, &blocked) { Err(e)=>{ if e != -22 { return 26 } }, Ok(_)=>return 27 }
+    return 0
+}
+"#;
+    for tier in TIERS {
+        let root = temp_root(&format!("epoll2-{tier:?}"));
+        let code = run_code(source, tier, &root);
+        assert!(
+            code == 0 || code == 77,
+            "{tier:?}: exit={code} (0=full pass, 77=ENOSYS absence, anything else fails)");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic ptrace injections: EINTR, short counts, ENOSYS.
+// ---------------------------------------------------------------------------
+
+/// One substituted result per watched syscall. `calls == 1` alongside a
+/// non-zero `injected` count proves the wrapper surfaced the value
+/// without an automatic retry (a retry would show calls == 2).
+#[test]
+fn injected_eintr_short_and_enosys_all_tiers() {
+    // (tag, source, --watch, --inject, expected exit, report needles)
+    let cases: Vec<(&str, String, &str, &str, i32, Vec<&str>)> = vec![
+        (
+            "flock-eintr",
+            r#"
+fn main() -> int {
+    let p:[u8;5]=[u8(102),u8(108),u8(111),u8(99),u8(107)]
+    let fd = std.os.create_new_bytes(&p).unwrap_or(-1)
+    if fd < 0 { return 10 }
+    let m = new FlockMode {shared:false,exclusive:true,unlock:false,nonblocking:false}
+    match std.os.flock(fd, m) { Err(e)=>return 0 - e, Ok(_)=>return 40 }
+}
+"#
+            .to_string(),
+            "73",
+            "eintr",
+            4,
+            vec!["\"73\": 1", "\"injected\": {\"73\": 1}"],
+        ),
+        (
+            "nanosleep-eintr",
+            r#"
+fn main() -> int {
+    match std.os.clock_nanosleep(Clock::Monotonic, 50000000) { Err(e)=>return 0 - e, Ok(_)=>return 40 }
+}
+"#
+            .to_string(),
+            "230",
+            "eintr",
+            4,
+            vec!["\"230\": 1", "\"injected\": {\"230\": 1}"],
+        ),
+        (
+            "copy-short",
+            r#"
+fn main() -> int {
+    let sp:[u8;3]=[u8(112),u8(99),u8(115)]
+    let dp:[u8;3]=[u8(112),u8(100),u8(115)]
+    let s = std.os.create_new_bytes(&sp).unwrap_or(-1)
+    if s < 0 { return 10 }
+    let mut pat:[u8;100]=[u8(77);100]
+    match std.os.write_some(s, &pat, 0, 100) { Err(e)=>return 11, Ok(n)=>{ if n != 100 { return 12 } } }
+    match std.os.close(s) { Err(e)=>return 13, Ok(_)=>{} }
+    let r = std.os.open_bytes(&sp, OpenMode::ReadOnly).unwrap_or(-1)
+    if r < 0 { return 14 }
+    let d = std.os.create_new_bytes(&dp).unwrap_or(-1)
+    if d < 0 { return 15 }
+    match std.os.copy_file_range(r, 0, d, 0, 100) { Err(e)=>return 0 - e, Ok(n)=>{ if n != 5 { return 41 } return 0 } }
+}
+"#
+            .to_string(),
+            "326",
+            "rax:5",
+            0,
+            vec!["\"326\": 1", "\"injected\": {\"326\": 1}"],
+        ),
+        (
+            "copy-eintr",
+            r#"
+fn main() -> int {
+    let sp:[u8;3]=[u8(112),u8(99),u8(50)]
+    let dp:[u8;3]=[u8(112),u8(100),u8(50)]
+    let s = std.os.create_new_bytes(&sp).unwrap_or(-1)
+    if s < 0 { return 10 }
+    let mut pat:[u8;100]=[u8(77);100]
+    match std.os.write_some(s, &pat, 0, 100) { Err(e)=>return 11, Ok(n)=>{ if n != 100 { return 12 } } }
+    match std.os.close(s) { Err(e)=>return 13, Ok(_)=>{} }
+    let r = std.os.open_bytes(&sp, OpenMode::ReadOnly).unwrap_or(-1)
+    if r < 0 { return 14 }
+    let d = std.os.create_new_bytes(&dp).unwrap_or(-1)
+    if d < 0 { return 15 }
+    match std.os.copy_file_range(r, 0, d, 0, 100) { Err(e)=>return 0 - e, Ok(_)=>return 40 }
+}
+"#
+            .to_string(),
+            "326",
+            "eintr",
+            4,
+            vec!["\"326\": 1", "\"injected\": {\"326\": 1}"],
+        ),
+        (
+            "sendfile-eintr",
+            r#"
+fn main() -> int {
+    let sp:[u8;3]=[u8(115),u8(102),u8(105)]
+    let dp:[u8;3]=[u8(115),u8(102),u8(111)]
+    let s = std.os.create_new_bytes(&sp).unwrap_or(-1)
+    if s < 0 { return 10 }
+    let mut pat:[u8;100]=[u8(77);100]
+    match std.os.write_some(s, &pat, 0, 100) { Err(e)=>return 11, Ok(n)=>{ if n != 100 { return 12 } } }
+    match std.os.close(s) { Err(e)=>return 13, Ok(_)=>{} }
+    let r = std.os.open_bytes(&sp, OpenMode::ReadOnly).unwrap_or(-1)
+    if r < 0 { return 14 }
+    let d = std.os.create_new_bytes(&dp).unwrap_or(-1)
+    if d < 0 { return 15 }
+    match std.os.sendfile(d, r, 0, 100) { Err(e)=>return 0 - e, Ok(_)=>return 40 }
+}
+"#
+            .to_string(),
+            "40",
+            "eintr",
+            4,
+            vec!["\"40\": 1", "\"injected\": {\"40\": 1}"],
+        ),
+        (
+            "epoll2-enosys",
+            r#"
+fn main() -> int {
+    let ep = std.os.epoll_open().unwrap_or(new Epoll {value:-1})
+    if ep.value < 0 { return 10 }
+    let mut out:[u8;12]=[u8(0);12]
+    let blocked:[Signal;1]=[Signal::Interrupt]
+    match std.os.epoll_pwait2(ep, &mut out, 0, &blocked) { Err(e)=>return 0 - e, Ok(_)=>return 40 }
+}
+"#
+            .to_string(),
+            "441",
+            "rax:-38",
+            38,
+            vec!["\"441\": 1", "\"injected\": {\"441\": 1}"],
+        ),
+    ];
+    for tier in TIERS {
+        for (tag, source, watch, inject, expect, needles) in &cases {
+            let root = temp_root(&format!("{tag}-{tier:?}"));
+            let artifact = compile(source, tier, TargetOs::LinuxX86_64)
+                .unwrap_or_else(|e| panic!("{tag} {tier:?}: {e:?}"));
+            let exe = root.join(format!("exe-{tier:?}"));
+            let report = root.join(format!("report-{tier:?}.json"));
+            std::fs::write(&exe, artifact.bytes).unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let output = std::process::Command::new("python3")
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/linux_alloc_time_fault.py"))
+                .arg("--watch")
+                .arg(watch)
+                .arg("--inject")
+                .arg(inject)
+                .arg(&report)
+                .arg(&exe)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{tag} {tier:?}: harness stdout={:?} stderr={}",
+                output.stdout,
+                String::from_utf8_lossy(&output.stderr));
+            let stats = std::fs::read_to_string(&report).unwrap();
+            let exit: i32 = stats
+                .split("\"exit\": ")
+                .nth(1)
+                .and_then(|s| s.split([',', '}']).next())
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or_else(|| panic!("{tag} {tier:?}: no exit in {stats}"));
+            assert_eq!(exit, *expect, "{tag} {tier:?}: {stats}");
+            for needle in needles {
+                assert!(stats.contains(needle), "{tag} {tier:?}: {needle} missing in {stats}");
+            }
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+}
+
+/// Count-only ptrace run: every argument below is rejected locally, so
+/// none of the watched syscalls may even be entered.
+#[test]
+fn local_rejects_issue_no_syscall_all_tiers() {
+    let source = r#"
+fn main() -> int {
+    let plain = new FallocateFlags {keep_size:false,punch_hole:false,collapse_range:false,zero_range:false,insert_range:false}
+    match std.os.fallocate(-1, plain, 0, 4096) { Err(e)=>{ if e != -9 { return 50 } }, Ok(_)=>return 51 }
+    let m = new FlockMode {shared:false,exclusive:false,unlock:false,nonblocking:false}
+    match std.os.flock(-1, m) { Err(e)=>{ if e != -9 { return 52 } }, Ok(_)=>return 53 }
+    match std.os.clock_nanosleep(Clock::Monotonic, -1) { Err(e)=>{ if e != -22 { return 54 } }, Ok(_)=>return 55 }
+    match std.os.sendfile(-1, -1, 0, 10) { Err(e)=>{ if e != -9 { return 56 } }, Ok(_)=>return 57 }
+    match std.os.fadvise64(-1, -1, 0, Fadvise::Normal) { Err(e)=>{ if e != -9 { return 58 } }, Ok(_)=>return 59 }
+    return 0
+}
+"#;
+    for tier in TIERS {
+        let root = temp_root(&format!("count-{tier:?}"));
+        let artifact = compile(source, tier, TargetOs::LinuxX86_64)
+            .unwrap_or_else(|e| panic!("{tier:?}: {e:?}"));
+        let exe = root.join(format!("exe-{tier:?}"));
+        let report = root.join(format!("report-{tier:?}.json"));
+        std::fs::write(&exe, artifact.bytes).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let output = std::process::Command::new("python3")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/linux_alloc_time_fault.py"))
+            .arg("--watch")
+            .arg("285,73,230,40,221")
+            .arg("--count-only")
+            .arg(&report)
+            .arg(&exe)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{tier:?}: harness stdout={:?} stderr={}",
+            output.stdout,
+            String::from_utf8_lossy(&output.stderr));
+        let stats = std::fs::read_to_string(&report).unwrap();
+        for needle in [
+            "\"285\": 0",
+            "\"73\": 0",
+            "\"230\": 0",
+            "\"40\": 0",
+            "\"221\": 0",
+        ] {
+            assert!(stats.contains(needle), "{tier:?}: {needle} missing in {stats}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+

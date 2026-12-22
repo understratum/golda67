@@ -931,6 +931,128 @@ fn __std_os_read_dir(fd: int, out: &mut [u8]) -> Result[int, int] {
     return Ok(n)
 }
 
+// Stage 10: bounded file allocation, cache advice, writeback control,
+// advisory locking and checked descriptor-to-descriptor transfer. All
+// offsets and lengths are non-negative byte counts validated locally
+// before the kernel; descriptors stay borrowed raw ints (out-of-range
+// values are rejected locally with -EBADF, closed in-range descriptors
+// surface the kernel's -EBADF). No wrapper closes or consumes a
+// descriptor, and no wrapper restarts a kernel call after EINTR except
+// where a row says so. Partial progress is published as Ok(n) with
+// 0 <= n < requested and never converted into an error.
+struct FallocateFlags { keep_size: bool, punch_hole: bool, collapse_range: bool, zero_range: bool, insert_range: bool }
+fn __std_os_fallocate_bits(flags: FallocateFlags) -> int {
+    let mut bits = 0
+    if flags.keep_size { bits = bits | 1 }
+    if flags.punch_hole { bits = bits | 2 }
+    if flags.collapse_range { bits = bits | 8 }
+    if flags.zero_range { bits = bits | 16 }
+    if flags.insert_range { bits = bits | 32 }
+    return bits
+}
+fn __std_os_fallocate(fd: int, flags: FallocateFlags, offset: int, length: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    if offset < 0 or length <= 0 { return Err(-22) }
+    let mut kinds = 0
+    if flags.punch_hole { kinds = kinds + 1 }
+    if flags.collapse_range { kinds = kinds + 1 }
+    if flags.zero_range { kinds = kinds + 1 }
+    if flags.insert_range { kinds = kinds + 1 }
+    if kinds > 1 { return Err(-22) }
+    if flags.punch_hole and not flags.keep_size { return Err(-22) }
+    let bits = __std_os_fallocate_bits(flags)
+    let r = linux_host_fallocate(fd, bits, offset, length)
+    if r < 0 { return Err(r) }
+    return Ok(r)
+}
+enum Fadvise { Normal, Random, Sequential, WillNeed, DontNeed, NoReuse }
+fn __std_os_fadvise_advice(advice: Fadvise) -> int {
+    return match advice {
+        Fadvise::Normal => 0,
+        Fadvise::Random => 1,
+        Fadvise::Sequential => 2,
+        Fadvise::WillNeed => 3,
+        Fadvise::DontNeed => 4,
+        Fadvise::NoReuse => 5,
+    }
+}
+fn __std_os_fadvise64(fd: int, offset: int, length: int, advice: Fadvise) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    if offset < 0 or length < 0 { return Err(-22) }
+    let r = linux_host_fadvise64(fd, offset, length, __std_os_fadvise_advice(advice))
+    if r < 0 { return Err(r) }
+    return Ok(r)
+}
+struct SyncFileRangeFlags { wait_before: bool, write: bool, wait_after: bool }
+fn __std_os_sync_file_range_bits(flags: SyncFileRangeFlags) -> int {
+    let mut bits = 0
+    if flags.wait_before { bits = bits | 1 }
+    if flags.write { bits = bits | 2 }
+    if flags.wait_after { bits = bits | 4 }
+    return bits
+}
+fn __std_os_sync_file_range(fd: int, offset: int, nbytes: int, flags: SyncFileRangeFlags) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    if offset < 0 or nbytes < 0 { return Err(-22) }
+    let bits = __std_os_sync_file_range_bits(flags)
+    if bits == 0 { return Err(-22) }
+    let r = linux_host_sync_file_range(fd, offset, nbytes, bits)
+    if r < 0 { return Err(r) }
+    return Ok(r)
+}
+fn __std_os_syncfs(fd: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    let r = linux_host_syncfs(fd)
+    if r < 0 { return Err(r) }
+    return Ok(r)
+}
+struct FlockMode { shared: bool, exclusive: bool, unlock: bool, nonblocking: bool }
+fn __std_os_flock_bits(mode: FlockMode) -> int {
+    let mut bits = 0
+    if mode.shared { bits = bits | 1 }
+    if mode.exclusive { bits = bits | 2 }
+    if mode.unlock { bits = bits | 8 }
+    if mode.nonblocking { bits = bits | 4 }
+    return bits
+}
+fn __std_os_flock(fd: int, mode: FlockMode) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    let mut ops = 0
+    if mode.shared { ops = ops + 1 }
+    if mode.exclusive { ops = ops + 1 }
+    if mode.unlock { ops = ops + 1 }
+    if ops != 1 { return Err(-22) }
+    let bits = __std_os_flock_bits(mode)
+    let r = linux_host_flock(fd, bits)
+    if r < 0 { return Err(r) }
+    return Ok(r)
+}
+fn __std_os_sendfile(fd_out: int, fd_in: int, offset: int, count: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd_out < 0 or fd_out > 2147483647 { return Err(-9) }
+    if fd_in < 0 or fd_in > 2147483647 { return Err(-9) }
+    if offset < 0 or count < 0 { return Err(-22) }
+    let r = linux_host_sendfile(fd_out, fd_in, offset, count)
+    if r < 0 { return Err(r) }
+    if r > count { return Err(-5) }
+    return Ok(r)
+}
+fn __std_os_copy_file_range(fd_in: int, offset_in: int, fd_out: int, offset_out: int, count: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd_in < 0 or fd_in > 2147483647 { return Err(-9) }
+    if fd_out < 0 or fd_out > 2147483647 { return Err(-9) }
+    if offset_in < 0 or offset_out < 0 or count < 0 { return Err(-22) }
+    let r = linux_host_copy_file_range(fd_in, offset_in, fd_out, offset_out, count)
+    if r < 0 { return Err(r) }
+    if r > count { return Err(-5) }
+    return Ok(r)
+}
+
 // Filesystem link references: symlink targets, hard links and readlink.
 // Byte paths keep the stage-4 rules: no UTF-8 conversion, embedded NUL and
 // paths longer than 4095 bytes are rejected by the checked host helpers.
@@ -1280,6 +1402,44 @@ fn __std_os_sleep_ms(milliseconds: int) -> Result[int, int] {
     if result < 0 { return Err(result) }
     if result != 0 { return Err(-5) }
     return Ok(0)
+}
+
+// Stage 10 clock queries and bounded waiting: resolution reporting and a
+// relative-only nanosecond sleep on the closed Clock set. clock_getres
+// retries EINTR like clock_gettime (a side-effect-free query over a
+// private staging record; the caller's result is published only on
+// success). clock_nanosleep never restarts after EINTR and reports no
+// remaining time: Err(-4) is final, and the caller observes elapsed
+// time with clock_gettime instead of an automatic retry.
+fn __std_os_clock_getres(clock: Clock) -> Result[Timespec, int] {
+    __std_os_linux_file_guard()
+    let id = match clock {
+        Clock::Monotonic => 1,
+        Clock::Boottime => 7,
+        Clock::Realtime => 0,
+    }
+    let mut bytes: [u8; 16] = [u8(0); 16]
+    let used = linux_host_clock_getres(id, &mut bytes)
+    if used < 0 { return Err(used) }
+    if used != 16 { return Err(-22) }
+    let seconds = __std_os_clock_word(&bytes, 0)
+    let nanoseconds = __std_os_clock_word(&bytes, 8)
+    if nanoseconds < 0 or nanoseconds >= 1000000000 { return Err(-22) }
+    if clock != Clock::Realtime and seconds < 0 { return Err(-22) }
+    return Ok(new Timespec { seconds: seconds, nanoseconds: nanoseconds })
+}
+fn __std_os_clock_nanosleep(clock: Clock, nanoseconds: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if nanoseconds < 0 { return Err(-22) }
+    if nanoseconds == 0 { return Ok(0) }
+    let id = match clock {
+        Clock::Monotonic => 1,
+        Clock::Boottime => 7,
+        Clock::Realtime => 0,
+    }
+    let r = linux_host_clock_nanosleep(id, nanoseconds)
+    if r < 0 { return Err(r) }
+    return Ok(r)
 }
 
 // Bounded IPv4 client/server and local Unix-stream IPC subset. IPv4 addresses
@@ -2945,6 +3105,31 @@ fn __std_os_epoll_pwait(handle: Epoll, output: &mut [u8], timeout_ms: int, block
         mask[byte_index] = u8(i64(mask[byte_index]) | (1 << (bit - byte_index * 8)))
     }
     let count = linux_host_epoll_pwait(handle.value, output, timeout_ms, &mask)
+    if count < 0 { return Err(count) }
+    return Ok(count)
+}
+// Nanosecond-resolution epoll wait: identical typed surface to
+// epoll_pwait with the timeout in nanoseconds (-1 = infinite, 0 = probe).
+// epoll_pwait2 needs Linux 5.11+; on older kernels the host call
+// surfaces Err(-38) (ENOSYS) without any retry or fallback to the
+// millisecond variant, and the caller decides whether to degrade.
+// EINTR is returned, never restarted, so a finite wait is never
+// silently extended. The packed-event buffer rules match epoll_wait.
+fn __std_os_epoll_pwait2(handle: Epoll, output: &mut [u8], timeout_ns: int, blocked: &[Signal]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if handle.value < 0 or handle.value > 2147483647 { return Err(-22) }
+    if len(output) < 12 { return Err(-22) }
+    if timeout_ns < -1 { return Err(-22) }
+    if len(blocked) > 64 { return Err(-22) }
+    let mut mask: [u8; 8] = [u8(0); 8]
+    for i in 0..len(blocked) {
+        let signal = __std_os_signal_number(blocked[i])
+        if signal < 1 or signal > 64 { return Err(-22) }
+        let bit = signal - 1
+        let byte_index = clamp(bit / 8, 0, 7)
+        mask[byte_index] = u8(i64(mask[byte_index]) | (1 << (bit - byte_index * 8)))
+    }
+    let count = linux_host_epoll_pwait2(handle.value, output, timeout_ns, &mask)
     if count < 0 { return Err(count) }
     return Ok(count)
 }

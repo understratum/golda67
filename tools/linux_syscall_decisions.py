@@ -9,7 +9,7 @@ GROUPS = [
     ('P', 'FD lifecycle: dup/pipe with linear owners, CLOEXEC and rollback', '''
 '''),
     ('P', 'File I/O: bounded slices, offsets, partial progress and EINTR policy', '''
-COPY_FILE_RANGE FADVISE64 FALLOCATE PREADV PREADV2 PWRITEV PWRITEV2 READAHEAD SENDFILE SPLICE TEE VMSPLICE SYNC_FILE_RANGE
+PREADV PREADV2 PWRITEV PWRITEV2 READAHEAD SPLICE TEE VMSPLICE
 '''),
     ('P', 'Paths and metadata: byte paths, dirfd ownership and typed flags/records', '''
 ACCESS FACCESSAT FACCESSAT2 FCHMOD FCHMODAT FCHOWN FCHOWNAT FSTATFS FUTIMESAT LCHOWN LSTAT MKDIRAT OPENAT2 STAT STATFS STATX TRUNCATE UTIME UTIMENSAT UTIMES
@@ -17,17 +17,11 @@ ACCESS FACCESSAT FACCESSAT2 FCHMOD FCHMODAT FCHOWN FCHOWNAT FSTATFS FUTIMESAT LC
     ('P', 'Filesystem attributes: bounded byte buffers, capability and flags policy', '''
 GETXATTR LGETXATTR LISTXATTR LLISTXATTR LREMOVEXATTR LSETXATTR REMOVEXATTR SETXATTR
 '''),
-    ('P', 'FD notifications/locking: linear owner, event record parser and cleanup', '''
-FLOCK
-'''),
-    ('P', 'Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR', '''
-EPOLL_PWAIT2
-'''),
     ('P', 'Connected/addressed sockets: typed family/address, short I/O and close state', '''
 RECVMMSG RECVMSG SENDMMSG SENDMSG
 '''),
     ('P', 'Clocks and waiting: typed clock/time range and interruption semantics', '''
-CLOCK_GETRES CLOCK_NANOSLEEP NANOSLEEP
+NANOSLEEP
 '''),
     ('P', 'Process identity/resources: typed PID/UID/GID and checked kernel errors', '''
 GETEGID GETEUID GETGID GETGROUPS GETPGID GETPGRP GETPPID GETPRIORITY GETRESGID GETRESUID GETRLIMIT GETRUSAGE GETSID GETTID GETUID PRLIMIT64 SETPGID SETPRIORITY SETRLIMIT SETSID
@@ -43,9 +37,6 @@ EXECVEAT WAITID PIDFD_GETFD
 '''),
     ('P', 'Memory mapping extension: typed owner, ranges and kernel error transitions', '''
 MLOCK MLOCK2 MUNLOCK
-'''),
-    ('P', 'Descriptor limits and persistence: explicit ownership, blocking and OS errors', '''
-SYNCFS
 '''),
     ('P', 'Signal operations: typed masks/process identity and async-signal safety', '''
 RT_SIGPENDING RT_SIGPROCMASK RT_SIGQUEUEINFO RT_SIGSUSPEND RT_SIGTIMEDWAIT RT_TGSIGQUEUEINFO TGKILL SIGNALFD4
@@ -135,6 +126,5 @@ DETAILS = {
     'INOTIFY_INIT': 'std.os.inotify_open uses inotify_init1 with CLOEXEC and NONBLOCK',
     'SIGNALFD': 'No wrapper; prefer future CLOEXEC signalfd4 design',
     'IO_SETUP': 'No wrapper: legacy kernel AIO requires separate buffer lifetime and cancellation design',
-    'CLOCK_GETRES': 'Propose typed clock resolution; current std.os.clock_gettime exposes only monotonic/boottime',
     'PIDFD_GETFD': 'std.os.pidfd_open/send_signal exist; descriptor transfer needs ownership and permission design',
 }
