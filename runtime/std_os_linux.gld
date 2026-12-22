@@ -2896,11 +2896,17 @@ fn __std_os_getpgrp() -> int {
 // caller, or will still exist when the kernel resolves it (identifiers
 // are recycled). pid = 0 addresses the caller itself; negative ids are
 // rejected locally with -EINVAL exactly like the kernel and issue no
-// syscall, and the kernel's ESRCH for anything it cannot find is
-// surfaced unchanged.
+// syscall. Values above INT_MAX are also rejected locally with -EINVAL
+// and no syscall: pid_t is a signed 32-bit value, so the kernel would
+// silently truncate such a pid and could resolve a different process
+// (2^32 truncates to0 = self). The kernel's ESRCH for anything it
+// cannot find is surfaced unchanged; note that a reaped pid may be
+// recycled by the kernel before this query runs, so ESRCH is observed
+// only while the identifier stays unallocated.
 fn __std_os_getpgid(pid: int) -> Result[int, int] {
     __std_os_linux_file_guard()
     if pid < 0 { return Err(-22) }
+    if pid > 2147483647 { return Err(-22) }
     let n = linux_host_session_query(0, pid)
     if n < 0 { return Err(n) }
     return Ok(n)
@@ -2908,6 +2914,7 @@ fn __std_os_getpgid(pid: int) -> Result[int, int] {
 fn __std_os_getsid(pid: int) -> Result[int, int] {
     __std_os_linux_file_guard()
     if pid < 0 { return Err(-22) }
+    if pid > 2147483647 { return Err(-22) }
     let n = linux_host_session_query(1, pid)
     if n < 0 { return Err(n) }
     return Ok(n)

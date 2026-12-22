@@ -96,15 +96,16 @@ try:
             ptrace(24, pid, 0 if stopped == signal.SIGTRAP else stopped)
     code = os.waitstatus_to_exitcode(status)
     # ABI register checks for every observed call. The count-only program
-    # only issues: getuid (no arguments), a valid getresuid fill (exactly
-    # three 4-byte writes, rdx == 12) and a valid getgroups fill (slots in
-    # 0..=10, non-null buffer). Locally rejected arguments never appear
+    # only issues: getuid (no arguments), a valid getresuid fill (three
+    # consecutive 4-byte pointers) and a getgroups count query (slots == 0,
+    # non-null buffer — valid for any ambient supplementary set). Locally
+    # rejected arguments, including every pid above INT_MAX, never appear
     # here — that is exactly what the counts prove.
     # getresuid: the helper reuses rdi/rsi/rdx as the three consecutive
     # 4-byte destination pointers (real, effective, saved) at entry.
     assert all(r[1] == r[0] + 4 and r[2] == r[0] + 8 for r in observed['getresuid']), observed
     assert all(r[1] > 0 for r in observed['getgroups']), observed
-    assert all(0 <= r[0] <= 10 for r in observed['getgroups']), observed
+    assert all(r[0] == 0 for r in observed['getgroups']), observed
     with open(report, 'w', encoding='utf-8') as output:
         json.dump({'calls': counts, 'exit': code}, output, sort_keys=True)
     sys.exit(code if code >= 0 else 128 - code)

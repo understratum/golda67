@@ -48,9 +48,14 @@ fn check_ids() -> int {
     match std.os.getresuid() {
         Result::Err(_) => return 77,
         Result::Ok(ids) => {
+            // real == getuid and effective == geteuid are the same
+            // kernel values by definition. saved is NOT assumed equal to
+            // real: after a privilege transition the saved uid may
+            // legitimately differ, so only the decode sanity (u32 never
+            // negative) is checked.
             if ids.real != uid { return 78 }
             if ids.effective != euid { return 79 }
-            if ids.saved != uid { return 80 }
+            if ids.saved < 0 { return 80 }
         }
     }
     match std.os.getresgid() {
@@ -97,26 +102,56 @@ fn check_session(reaped: int) -> int {
         Result::Ok(_) => return 98,
         Result::Err(e) => { if e != -22 { return 99 } }
     }
+    // A reaped pid may be recycled by the kernel before these queries
+    // run, so ESRCH is asserted only while the identifier stays
+    // unallocated; Ok(pid) here means the pid was reused, which is legal.
     match std.os.getpgid(reaped) {
-        Result::Ok(_) => return 100,
+        Result::Ok(_) => { if reaped <= 0 { return 100 } },
         Result::Err(e) => { if e != -3 { return 101 } }
     }
     match std.os.getsid(reaped) {
-        Result::Ok(_) => return 102,
+        Result::Ok(_) => { if reaped <= 0 { return 102 } },
         Result::Err(e) => { if e != -3 { return 103 } }
     }
     let bad_kind = linux_host_session_query(7, 0)
     if bad_kind != -22 { return 104 }
+    // pid_t is signed 32-bit: above INT_MAX the kernel would silently
+    // truncate and could resolve a different process (2^32 ->0 = self),
+    // so every form must reject locally with -EINVAL and no syscall.
+    // INT_MAX itself passes the guard; pid_max <= 2^22, so the kernel
+    // answers ESRCH for it.
+    match std.os.getpgid(2147483647) {
+        Result::Ok(_) => return 201,
+        Result::Err(e) => { if e != -3 { return 202 } }
+    }
+    match std.os.getpgid(2147483648) {
+        Result::Ok(_) => return 203,
+        Result::Err(e) => { if e != -22 { return 204 } }
+    }
+    match std.os.getsid(4294967296) {
+        Result::Ok(_) => return 205,
+        Result::Err(e) => { if e != -22 { return 206 } }
+    }
+    match std.os.getpgid(4294967296 + reaped) {
+        Result::Ok(_) => return 207,
+        Result::Err(e) => { if e != -22 { return 208 } }
+    }
+    let raw_above = linux_host_session_query(0, 2147483648)
+    if raw_above != -22 { return 209 }
+    let raw_wrapped = linux_host_session_query(1, 4294967296)
+    if raw_wrapped != -22 { return 210 }
     return 0
 }
 
 fn check_groups(exp_count: int) -> int {
-    let mut out: [u8;40] = [u8(0);40]
+    // NGROUPS_MAX (65536) slots: the fill must succeed for any ambient
+    // supplementary set, so no fixed small-count assumption is made.
+    let mut out: [u8;262144] = [u8(0);262144]
     match std.os.getgroups_count() {
         Result::Err(_) => return 110,
         Result::Ok(cnt) => {
             if cnt != exp_count { return 111 }
-            if cnt < 0 or cnt > 10 { return 112 }
+            if cnt < 0 or cnt > 65536 { return 112 }
         }
     }
     match std.os.getgroups(&mut out) {
@@ -131,7 +166,7 @@ fn check_groups(exp_count: int) -> int {
             }
         }
     }
-    let over = linux_host_groups(11, &mut out)
+    let over = linux_host_groups(65537, &mut out)
     if over != -22 { return 116 }
     let negative = linux_host_groups(-1, &mut out)
     if negative != -22 { return 117 }
@@ -477,8 +512,11 @@ mod count_only {
     };
 
     /// Exactly three syscalls reach the kernel: one getuid, one valid
-    /// getresgid fill (raw, rdx == 12) and one valid getgroups fill
-    /// (slots == 10). Everything else in the program is rejected locally.
+    /// getresgid fill (raw, three consecutive4-byte pointers) and one
+    /// getgroups count query (slots == 0, valid for any ambient set).
+    /// Everything else in the program is rejected locally, including the
+    /// pid_t boundary cases (INT_MAX+1, 2^32, 2^32+live pid) in both
+    /// facades and the raw helper.
     const COUNT_SOURCE: &str = r#"
 fn main() -> int {
     let uid = std.os.getuid()
@@ -512,8 +550,24 @@ fn main() -> int {
     let short_rusage = linux_host_rusage(0, &mut b16b)
     if short_rusage != -22 { return 71 }
     let mut b40b: [u8;40] = [u8(0);40]
-    let ok_groups = linux_host_groups(10, &mut b40b)
+    let ok_groups = linux_host_groups(0, &mut b40b)
     if ok_groups < 0 { return 72 }
+    match std.os.getpgid(2147483648) {
+        Result::Ok(_) => return 73,
+        Result::Err(e) => { if e != -22 { return 74 } }
+    }
+    match std.os.getsid(4294967296) {
+        Result::Ok(_) => return 75,
+        Result::Err(e) => { if e != -22 { return 76 } }
+    }
+    match std.os.getpgid(4294967296 + __SELF__) {
+        Result::Ok(_) => return 77,
+        Result::Err(e) => { if e != -22 { return 78 } }
+    }
+    let raw_above = linux_host_session_query(0, 2147483648)
+    if raw_above != -22 { return 79 }
+    let raw_wrapped = linux_host_session_query(1, 4294967296)
+    if raw_wrapped != -22 { return 80 }
     return 0
 }
 "#;
@@ -526,13 +580,17 @@ fn main() -> int {
 
     #[test]
     fn local_rejections_issue_no_syscall_all_tiers() {
+        // __SELF__ is this live test process:4294967296 + pid is still
+        // above INT_MAX after truncation-free arithmetic, and must be
+        // rejected locally like every other out-of-range pid.
+        let source = COUNT_SOURCE.replace("__SELF__", &std::process::id().to_string());
         for tier in TIERS {
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let root = std::env::temp_dir().join(format!(
                 "golda-identity-count-{tier:?}-{}-{}",
                 std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
             std::fs::create_dir(&root).unwrap();
-            let artifact = compile(COUNT_SOURCE, tier, TargetOs::LinuxX86_64)
+            let artifact = compile(&source, tier, TargetOs::LinuxX86_64)
                 .unwrap_or_else(|e| panic!("{tier:?}: {e:?}"));
             let exe = root.join(format!("exe-{tier:?}"));
             let report = root.join(format!("report-{tier:?}.json"));

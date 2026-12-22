@@ -415,10 +415,14 @@ own approval.
   queries returned as plain non-negative ints (`getppid` returns `0` only
   for a process reparented to init; `gettid` equals the pid only for the
   main thread).
-- `std.os.getpgid(pid)`, `getsid(pid) -> Result[int, int]`: `pid < 0` is
-  rejected locally with `Err(-22)` and issues no syscall (matching the
-  kernel's own `EINVAL`), `pid = 0` addresses the caller, and kernel
-  `ESRCH` surfaces unchanged.
+- `std.os.getpgid(pid)`, `getsid(pid) -> Result[int, int]`: `pid < 0`
+  **or `pid > INT_MAX`** is rejected locally with `Err(-22)` and issues
+  no syscall (the `pid > INT_MAX` guard matters because `pid_t` is
+  signed 32-bit: the kernel would silently truncate such an argument and
+  could resolve a different process, e.g. `2^32` truncates to `0` =
+  self), `pid = 0` addresses the caller, and kernel `ESRCH` surfaces
+  unchanged — observed only while the identifier stays unallocated,
+  since a reaped pid may be recycled before this query runs.
 - `std.os.getresuid()`, `getresgid() -> Result[ResIds, int]` decode the
   real/effective/saved triplet from a private buffer that must be exactly
   12 bytes, so a forged slice can neither narrow nor widen the three
@@ -451,7 +455,9 @@ it names — identifiers are recycled by the kernel, and the contracts say
 this explicitly instead of implying handle semantics.
 
 Error policy is split by where a rejection happens. Local guards
-(negative pid, out-of-closed-range kind/resource/who, wrong buffer
+(negative pid, pid above `INT_MAX` in the session queries, where the
+kernel would truncate `pid_t` and resolve another process,
+out-of-closed-range kind/resource/who, wrong buffer
 length, slot overflow) return `Err(-22)` before any syscall; kernel
 errors (`ESRCH`, `EPERM`, and the kernel's own `EINVAL`) surface
 unchanged as `Err(-errno)`. Under a subverted negative result the
@@ -463,14 +469,21 @@ ints rather than `Result`.
 Only Linux x86-64 is supported; AArch64, RISC-V64, Windows and
 bare-metal targets are rejected with E0902 at compile time. Tests:
 `tests/linux_identity_tests.rs` — native O0–O3 value contracts
-(`getpgid(pid) == getpgrp`, `getsid` consistency, groups compared against
-a baked `os.getgroups()` snapshot, `getrlimit` compared against baked
-python `resource` values, rusage non-negative and monotone, `ESRCH` on a
-spawned-and-reaped child baked from the harness), source-level
-type/arity negatives, raw-SIR kind/buffer-length/resource/who negatives,
+(`getpgid(pid) == getpgrp`, `getsid` consistency, groups filled into a
+`NGROUPS_MAX`-sized buffer against a baked `os.getgroups()` snapshot (no
+fixed ambient-group-count assumption), `getrlimit` compared against baked
+python `resource` values, rusage non-negative and monotone, real/effective
+uids cross-checked against the scalar getters while the saved uid is not
+assumed equal to real, `pid_t` boundaries — `getpgid(INT_MAX)` ->
+`ESRCH` since `pid_max <= 2^22`, `INT_MAX+1`/`2^32`/`2^32+pid` ->
+local `-EINVAL`, `ESRCH` on a spawned-and-reaped child baked from the
+harness while the pid stays unallocated, a recycled pid tolerated),
+source-level type/arity negatives, raw-SIR
+kind/buffer-length/resource/who negatives,
 catalog exports, and a count-only ptrace injector proving the local
-guards issue no syscall. Injection evidence (forged returns, syscall
-counts) is kept strictly separate from real-kernel runs.
+guards — including every `pid > INT_MAX` form in both facades and the
+raw helper — issue no syscall. Injection evidence (forged returns,
+syscall counts) is kept strictly separate from real-kernel runs.
 
 ## Safe wrapper roadmap
 
