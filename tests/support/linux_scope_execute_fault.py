@@ -43,7 +43,7 @@ execute = ctypes.CFUNCTYPE(ctypes.c_longlong, *([ctypes.c_longlong] * 4))(addres
 worker = address('f0ff0731c0c3')
 mode = sys.argv[2]
 fail_index = int(sys.argv[3]) if mode == 'start' else 1
-assert mode in ('map', 'start', 'join', 'double', 'unmap', 'eintr', 'sigpositive', 'sigerror') and 0 <= fail_index < 4
+assert mode in ('map', 'start', 'join', 'double', 'unmap', 'eintr', 'sigpositive', 'sigerror', 'sigzero', 'sighandler', 'sigflags') and 0 <= fail_index < 4
 pid = os.fork()
 if pid == 0:
     result = ctypes.c_longlong(-999)
@@ -57,8 +57,8 @@ if pid == 0:
             valid = status == -errno.EAGAIN and result.value == -999
         elif mode == 'eintr':
             valid = status == 0 and result.value == 11
-        elif mode in ('sigpositive', 'sigerror'):
-            expected = -errno.EINVAL if mode == 'sigpositive' else -errno.EINTR
+        elif mode in ('sigpositive', 'sigerror', 'sigzero', 'sighandler', 'sigflags'):
+            expected = -errno.EINTR if mode == 'sigerror' else -errno.EINVAL
             valid = status == expected and result.value == -999
         else:
             valid = False  # A failed join or unmap must never return.
@@ -72,6 +72,7 @@ try:
     ptrace(0x4200, pid, 0x1 | 0x100000)
     ptrace(24, pid)
     entering, injected, map_entry, owner = True, None, False, None
+    sig_output = None
     maps = forks = waits = unmaps = sigchecks = 0
     before_unmap = None
     while True:
@@ -92,7 +93,10 @@ try:
                 elif regs.orig_rax == 13 and regs.rdi == signal.SIGCHLD and regs.rsi == 0:
                     assert regs.rdx != 0 and regs.r10 == 8
                     sigchecks += 1
-                    if mode == 'sigpositive':
+                    sig_output = regs.rdx
+                    if mode in ('sigzero', 'sighandler', 'sigflags'):
+                        injected = 0  # synthetic success; optional partial output is written below
+                    elif mode == 'sigpositive':
                         injected = -1  # synthetic +1; output is not initialized
                     elif mode == 'sigerror':
                         injected = errno.EINTR
@@ -125,6 +129,12 @@ try:
                     ptrace(13, pid, ctypes.byref(regs))
             else:
                 if injected is not None:
+                    if regs.orig_rax == (1 << 64) - 1 and mode in ('sighandler', 'sigflags'):
+                        # POKEDATA only one inspected qword; the other must
+                        # retain its unsafe sentinel. No kernel query ran.
+                        result = libc.ptrace(5, pid, ctypes.c_void_p(sig_output + (8 if mode == 'sigflags' else 0)), ctypes.c_void_p(0))
+                        if result == -1:
+                            raise OSError(ctypes.get_errno(), 'ptrace poke')
                     regs.rax = (-injected) & ((1 << 64) - 1)
                     ptrace(13, pid, ctypes.byref(regs))
                     injected = None
@@ -148,7 +158,7 @@ try:
     elif mode == 'eintr':
         assert os.WEXITSTATUS(status) == 0 and forks == 4 and waits >= 7
         assert unmaps == 1 and before_unmap == 11
-    elif mode in ('sigpositive', 'sigerror'):
+    elif mode in ('sigpositive', 'sigerror', 'sigzero', 'sighandler', 'sigflags'):
         assert os.WEXITSTATUS(status) == 0 and sigchecks == 1
         assert forks == waits == 0 and unmaps == 1 and before_unmap == 7
     else:
