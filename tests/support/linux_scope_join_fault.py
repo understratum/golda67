@@ -34,7 +34,7 @@ def helper(text, argc):
         ctypes.addressof(ctypes.c_char.from_buffer(buf)))
 
 mode = sys.argv[1]
-assert mode in ('echild', 'zero_pid', 'wrong_pid', 'stopped', 'continued')
+assert mode in ('echild', 'zero_pid', 'wrong_pid', 'stopped', 'continued', 'exact_unwritten', 'eintr_then_unwritten')
 expected_error = -errno.ECHILD if mode == 'echild' else -errno.EIO
 new, load, fork, join_drop = [helper(code, argc) for code, argc in
     zip(sys.argv[2:], [1, 1, 1, 5])]
@@ -90,7 +90,7 @@ try:
                     assert 0 < regs.rdi <= 0x7fffffff and regs.rsi != 0
                     assert regs.rdx == 0 and regs.r10 == 0
                     observed.append(regs.rdi)
-                    if len(observed) == 1:
+                    if len(observed) == 1 or (mode == 'eintr_then_unwritten' and len(observed) == 2):
                         inject = True
                         wait_status = regs.rsi
                         regs.orig_rax = (1 << 64) - 1
@@ -102,6 +102,17 @@ try:
                     regs.rax = 0  # impossible for a blocking exact wait
                 elif mode == 'wrong_pid':
                     regs.rax = observed[0] + 1
+                elif mode == 'eintr_then_unwritten' and len(observed) == 1:
+                    # A faulty EINTR return writes a plausible success status.
+                    # The retry must reset its private output sentinel.
+                    if libc.ptrace(5, pid, ctypes.c_void_p(wait_status), ctypes.c_void_p(0)) == -1:
+                        raise OSError(ctypes.get_errno(), 'PTRACE_POKEDATA')
+                    regs.rax = (1 << 64) - errno.EINTR
+                elif mode in ('exact_unwritten', 'eintr_then_unwritten'):
+                    # Deliberately skip the syscall and leave its output
+                    # untouched while spoofing the expected PID. The helper
+                    # must retain the slot, not publish a successful join.
+                    regs.rax = observed[0]
                 else:
                     # Fake a nonterminal status without consuming the real
                     # child; the second call must still reap that same PID.
@@ -115,7 +126,8 @@ try:
             ptrace(24, pid)
         else:
             ptrace(24, pid, 0 if sig in (signal.SIGSTOP, signal.SIGTRAP) else sig)
-    assert len(observed) == 2 and observed[0] == observed[1], observed
+    expected_calls = 3 if mode == 'eintr_then_unwritten' else 2
+    assert len(observed) == expected_calls and all(p == observed[0] for p in observed), observed
     assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
 finally:
     try:

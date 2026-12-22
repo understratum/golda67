@@ -123,10 +123,10 @@ fn verify_worker(f:&SirFunc,limits:VerificationLimits,left:&mut usize)->Result<(
             _=>break,
         }
     }
-    enum Task<'a>{Stmt(&'a SirStmt,usize),Expr(&'a SirExpr,usize)}
+    enum Task<'a>{Stmt(&'a SirStmt,usize,usize),Expr(&'a SirExpr,usize)}
     let mut todo=Vec::new();
     macro_rules! add {($task:expr)=>{{if todo.len()>=*left{return Err(error("scoped worker work limit exceeded"));}todo.push($task);}};}
-    for stmt in &f.body {add!(Task::Stmt(stmt,0));}
+    for stmt in &f.body {add!(Task::Stmt(stmt,0,0));}
     while let Some(task)=todo.pop() {
         *left=left.checked_sub(1).ok_or_else(||error("scoped worker work limit exceeded"))?;
         match task {
@@ -155,7 +155,7 @@ fn verify_worker(f:&SirFunc,limits:VerificationLimits,left:&mut usize)->Result<(
                     _=>return Err(error("unconfined expression in scoped worker")),
                 }
             }
-            Task::Stmt(s,depth)=>{
+            Task::Stmt(s,depth,loop_depth)=>{
                 if depth>limits.max_depth{return Err(error("scoped worker depth limit exceeded"));}
                 match s {
                     SirStmt::Let {slot,init}|SirStmt::Assign {slot,val:init}=>{
@@ -165,19 +165,28 @@ fn verify_worker(f:&SirFunc,limits:VerificationLimits,left:&mut usize)->Result<(
                     SirStmt::Expr(e)|SirStmt::Return(Some(e))=>add!(Task::Expr(e,depth+1)),
                     SirStmt::If {cond,then_body,else_body}=>{
                         add!(Task::Expr(cond,depth+1));
-                        for stmt in then_body.iter().chain(else_body){add!(Task::Stmt(stmt,depth+1));}
+                        for stmt in then_body.iter().chain(else_body){add!(Task::Stmt(stmt,depth+1,loop_depth));}
                     }
-                    SirStmt::While {cond,body}=>{add!(Task::Expr(cond,depth+1));for stmt in body{add!(Task::Stmt(stmt,depth+1));}},
+                    SirStmt::While {cond,body}=>{add!(Task::Expr(cond,depth+1));for stmt in body{add!(Task::Stmt(stmt,depth+1,loop_depth+1));}},
                     SirStmt::ForRange {iter_slot,start,end,body,is_parallel:false}=>{
                         if *iter_slot>=f.locals.len() || *iter_slot==participant{return Err(error("invalid scoped worker iterator"));}
                         add!(Task::Expr(start,depth+1));add!(Task::Expr(end,depth+1));
-                        for stmt in body{add!(Task::Stmt(stmt,depth+1));}
+                        for stmt in body{add!(Task::Stmt(stmt,depth+1,loop_depth+1));}
                     }
-                    SirStmt::Break|SirStmt::Continue=>{},
+                    SirStmt::Break|SirStmt::Continue if loop_depth>0=>{},
+                    SirStmt::Break|SirStmt::Continue=>return Err(error("scoped worker loop control outside a loop")),
                     _=>return Err(error("unconfined statement in scoped worker")),
                 }
             }
         }
+    }
+    // Require an explicit terminal return in the outer statement sequence.
+    // This deliberately rejects even some functions whose branches all return;
+    // no reachability, termination, or optimizer-equivalence proof is implied.
+    // The lexical loop-control check above rules out escaping past this return
+    // via malformed break/continue. A worker can still block indefinitely.
+    if !matches!(f.body.last(),Some(SirStmt::Return(Some(_)))) {
+        return Err(error("scoped worker requires an explicit final return"));
     }
     Ok(())
 }
@@ -538,6 +547,46 @@ mod tests {
         f.body.insert(0,SirStmt::While {cond:SirExpr::Bool(false),body:vec![
             SirStmt::Assign {slot:2,val:SirExpr::StdCall {func:StdFn::ScopedWordLoad,args:vec![SirExpr::Var(0)]}}]});
         assert!(check_worker(&f).is_ok());
+    }
+    #[test]
+    fn worker_loop_control_is_lexically_scoped_even_in_unreachable_code() {
+        for control in [SirStmt::Break, SirStmt::Continue] {
+            let mut f=worker();
+            f.body=vec![control.clone(),SirStmt::Return(Some(SirExpr::Int(0)))];
+            assert!(check_worker(&f).is_err(),"top-level {control:?}");
+            f.body=vec![SirStmt::If {cond:SirExpr::Bool(false),then_body:vec![control.clone()],else_body:vec![]},
+                SirStmt::Return(Some(SirExpr::Int(0)))];
+            assert!(check_worker(&f).is_err(),"unreachable branch {control:?}");
+            f.body=vec![SirStmt::While {cond:SirExpr::Bool(false),body:vec![
+                SirStmt::If {cond:SirExpr::Bool(false),then_body:vec![control.clone()],else_body:vec![]}]},
+                SirStmt::Return(Some(SirExpr::Int(0)))];
+            assert!(check_worker(&f).is_ok(),"nested while {control:?}");
+            f.body=vec![SirStmt::ForRange {iter_slot:1,start:SirExpr::Int(0),end:SirExpr::Int(0),
+                body:vec![control.clone()],is_parallel:false},SirStmt::Return(Some(SirExpr::Int(0)))];
+            assert!(check_worker(&f).is_ok(),"for body {control:?}");
+            f.body=vec![SirStmt::While {cond:SirExpr::Bool(false),body:vec![]},control.clone(),
+                SirStmt::Return(Some(SirExpr::Int(0)))];
+            assert!(check_worker(&f).is_err(),"after loop {control:?}");
+        }
+        let mut p=program();let symbol=p.strings.len();p.strings.push("scope_worker".into());
+        let mut f=worker();f.body=vec![SirStmt::Break];p.funcs.push(f);
+        p.funcs[0].body=vec![SirStmt::Return(Some(SirExpr::StdCall {
+            func:StdFn::ScopedExecute {worker:symbol},args:vec![SirExpr::Int(0),SirExpr::Int(1)]}))];
+        assert!(candidate_preflight(&p,VerificationLimits::default()).is_err());
+        assert_eq!(crate::sir_verify::verify_program(&p).unwrap_err().code,"E0901");
+    }
+    #[test]
+    fn worker_requires_an_explicit_final_return_without_proving_progress() {
+        let mut f=worker();f.body.clear();assert!(check_worker(&f).is_err());
+        f.body=vec![SirStmt::Expr(SirExpr::Int(0))];assert!(check_worker(&f).is_err());
+        f.body=vec![SirStmt::While {cond:SirExpr::Bool(true),body:vec![]}];
+        assert!(check_worker(&f).is_err()); // do not infer divergence
+        f.body=vec![SirStmt::If {cond:SirExpr::Bool(true),then_body:vec![SirStmt::Return(Some(SirExpr::Int(0)))],
+            else_body:vec![SirStmt::Return(Some(SirExpr::Int(1)))]}];
+        assert!(check_worker(&f).is_err()); // conservative even if both arms return
+        f.body.push(SirStmt::Return(Some(SirExpr::Int(2))));assert!(check_worker(&f).is_ok());
+        f.body=vec![SirStmt::While {cond:SirExpr::Bool(true),body:vec![]},SirStmt::Return(Some(SirExpr::Int(0)))];
+        assert!(check_worker(&f).is_ok()); // syntactic check does not prove termination
     }
     #[test]
     fn worker_rejects_division_remainder_and_shifts_without_trusting_intervals() {
