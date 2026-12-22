@@ -192,7 +192,11 @@ checks do not make a hostile syscall interceptor trustworthy. Native fixtures
 exercise real clone-time pidfd creation, close-on-exec, the absence of the
 new pidfd from the child's unshared descriptor table, exact wait, abnormal
 exit and an already-reaped child. The table observation is for this clone flag
-combination and does not confine any descriptors inherited before cloning;
+combination and does not confine any descriptors inherited before cloning.
+In particular, a later worker inherits earlier workers' pidfds from the parent
+(the fixture verifies this on a real kernel), even though it does not inherit
+its own newly created pidfd. `FD_CLOEXEC` does not prevent use before exec.
+Any future confinement argument must account for these inherited references;
 bounded ptrace fixtures test unwritten and
 partially written synthetic results, EINTR reset, and incorrect fields. These
 are evidence for these private helpers only, not a proof of a complete scope.

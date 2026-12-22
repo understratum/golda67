@@ -278,3 +278,45 @@ finally:
                 os.waitpid(pid, 0)
         except (ChildProcessError, ProcessLookupError):
             pass
+
+# A later clone inherits pidfds that already existed in the parent's table.
+# They are separate descriptor-table entries, but still refer to the same
+# kernel objects. CLOEXEC is not confinement prior to exec.
+reader, writer = os.pipe()
+first_pair = (ctypes.c_longlong * 2)(0, -1)
+first = clone(ctypes.addressof(first_pair), ctypes.addressof(first_pair) + 8)
+if first == 0:
+    os.close(writer)
+    os.read(reader, 1)
+    os._exit(0)
+assert first > 0 and first_pair[0] == first and first_pair[1] >= 0
+second_pair = (ctypes.c_longlong * 2)(0, -1)
+second = clone(ctypes.addressof(second_pair), ctypes.addressof(second_pair) + 8)
+if second == 0:
+    try:
+        os.close(reader)
+        os.close(writer)
+        flags = fcntl.fcntl(first_pair[1], fcntl.F_GETFD)
+        os._exit(0 if flags & fcntl.FD_CLOEXEC else 2)
+    except BaseException:
+        os._exit(3)
+assert second > 0 and second_pair[0] == second and second_pair[1] >= 0
+os.close(reader)
+try:
+    assert join(second_pair[1], second) == 0
+    assert os.write(writer, b'x') == 1
+    os.close(writer)
+    writer = -1
+    assert join(first_pair[1], first) == 0
+finally:
+    if writer >= 0:
+        os.close(writer)
+    for pid, fd in ((first, first_pair[1]), (second, second_pair[1])):
+        os.close(fd)
+        try:
+            reaped, _ = os.waitpid(pid, os.WNOHANG)
+            if reaped == 0:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+        except (ChildProcessError, ProcessLookupError):
+            pass
