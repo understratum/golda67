@@ -213,10 +213,20 @@ repeated wait4 EINTR, combined fork/wait4 and munmap failures test cleanup and
 fail-stop paths. A synthetic `rt_sigaction` error or impossible positive result
 is rejected before any fork, followed by real unmap without publishing output;
 the positive-result test skips the syscall and leaves its output unwritten.
+The SIGCHLD query initializes both inspected fields to unsafe sentinels before
+calling the kernel. Synthetic successful returns that leave both fields, only
+handler, or only flags unwritten are rejected before any fork; this does not
+detect a fully forged safe record or prove that disposition stays unchanged.
 Additional synthetic exact-wait returns cover zero, an unexpected
 PID and stopped/continued statuses: none may clear the PID or release the owner,
-and a subsequent real wait must reap the same child. A pipe holds that child
-alive until the first join has returned and both retained values are checked;
+and a subsequent real wait must reap the same child. The wait helpers reset a
+nonterminal sentinel in their private status slot before every wait4 attempt:
+a substituted exact PID without a status write is rejected rather than clearing
+the slot. A synthetic EINTR that first writes a fake success status also checks
+that the next retry resets the sentinel. These tests skip the affected kernel
+calls; a tracer or interceptor that forges *both* PID and terminal status can
+still deceive this protocol, and this does not prove exclusive child ownership.
+A pipe holds that child alive until the first join has returned and both retained values are checked;
 no sleep-based timing assumption is needed. The native invalid-status test
 likewise holds a real participant until its checks finish. The trace also observes
 that the private result slot has not
@@ -315,6 +325,14 @@ This is only a necessary syntactic condition: it does not establish participant
 provenance, a valid structured entry, scope lifetime, initialization, arithmetic safety,
 cleanup, or target correctness. The existing whole-program gate still rejects
 all intrinsics and the reserved types remain unconditionally rejected.
+
+The worker syntax preflight also rejects `break` or `continue` outside a
+lexically enclosing loop, even in unreachable branches, and requires an
+explicit value-return as the last top-level statement. The latter is a
+conservative shape check: it can reject branches that both return and does not
+prove termination, numeric safety, ABI correctness or cleanup. It does not
+open the mandatory verifier or optimizer gates. The skipped-wake fixture no
+longer uses a scheduling sleep; its narrower evidence remains as stated below.
 
 The native tests in `tests/support/linux_scope_*_native.py` run the emitted
 x86-64 machine code in separate test processes. They exercise a shared mapping
