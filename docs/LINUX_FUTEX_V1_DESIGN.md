@@ -162,8 +162,11 @@ reuses the descriptor), exact registration, stable SIGCHLD semantics,
 participant confinement, callback ABI, full cleanup, and progress policy.
 A tracer can fabricate an entire valid record or descriptor; the sentinel
 checks do not make a hostile syscall interceptor trustworthy. Native fixtures
-exercise real clone-time pidfd creation, close-on-exec, exact wait, abnormal
-exit and an already-reaped child; bounded ptrace fixtures test unwritten and
+exercise real clone-time pidfd creation, close-on-exec, the absence of the
+new pidfd from the child's unshared descriptor table, exact wait, abnormal
+exit and an already-reaped child. The table observation is for this clone flag
+combination and does not confine any descriptors inherited before cloning;
+bounded ptrace fixtures test unwritten and
 partially written synthetic results, EINTR reset, and incorrect fields. These
 are evidence for these private helpers only, not a proof of a complete scope.
 Recognized missing kernel or sandbox support is reported as a test skip, not a

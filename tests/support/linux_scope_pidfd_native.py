@@ -137,3 +137,42 @@ if probe == 0:
         os._exit(4)
 _, status = os.waitpid(probe, 0)
 assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+
+# Without CLONE_FILES the clone-time descriptor is installed in the parent's
+# table, not retroactively in the child's table. Communicate its number through
+# a pre-existing pipe and let the real child check it, without time-based waits.
+reader, writer = os.pipe()
+values = (ctypes.c_longlong * 2)(0, -1)
+child = clone(ctypes.addressof(values), ctypes.addressof(values) + 8)
+if child == 0:
+    try:
+        os.close(writer)
+        data = os.read(reader, 32)
+        os.close(reader)
+        number = int(data.decode('ascii'))
+        try:
+            fcntl.fcntl(number, fcntl.F_GETFD)
+        except OSError as exc:
+            os._exit(0 if exc.errno == errno.EBADF else 3)
+        os._exit(4)
+    except BaseException:
+        os._exit(5)
+assert child > 0 and values[0] == child and values[1] >= 0
+os.close(reader)
+try:
+    data = str(values[1]).encode('ascii')
+    assert os.write(writer, data) == len(data)
+    os.close(writer)
+    writer = -1
+    assert join(values[1], child) == 0
+finally:
+    if writer >= 0:
+        os.close(writer)
+    os.close(values[1])
+    try:
+        reaped, _ = os.waitpid(child, os.WNOHANG)
+        if reaped == 0:
+            os.kill(child, signal.SIGKILL)
+            os.waitpid(child, 0)
+    except (ChildProcessError, ProcessLookupError):
+        pass
