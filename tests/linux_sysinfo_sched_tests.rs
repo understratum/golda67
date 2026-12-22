@@ -2,15 +2,22 @@
 //! Typed read-only system information, priority, scheduling, and capability
 //! queries for `std.os` on Linux x86-64.
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::fs;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::path::PathBuf;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::process::Command;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use golda::ast::{OptTier, TargetOs};
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const TIERS: [OptTier; 4] = [OptTier::O0, OptTier::O1, OptTier::O2, OptTier::O3];
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
 fn compile(
@@ -27,6 +34,7 @@ fn compile(
     )
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn compile_and_run(label: &str, source: &str, tier: OptTier) -> (i32, String, String) {
     let artifact = compile(source, tier, TargetOs::LinuxX86_64)
         .unwrap_or_else(|e| panic!("compile failed at {tier:?} for {label}: {e:?}"));
@@ -127,6 +135,7 @@ fn non_linux_x86_64_targets_reject_sysinfo_and_sched_queries_with_e0902() {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn native_sysinfo_and_sched_queries_o0_to_o3() {
     let source = r#"
@@ -239,6 +248,7 @@ fn main() -> int {
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn native_bounds_reject_negative_and_overwide_ids_o0_to_o3() {
     let source = r#"

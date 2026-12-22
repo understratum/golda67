@@ -427,3 +427,9 @@ A subsystem is complete only when its public signatures, target matrix, error po
 Stage 7 O0–O3 tests also exercise real Unix half-close, reverse-direction traffic and `MSG_NOSIGNAL`; test-only ptrace injection checks partial send, EINTR retry policy, propagated errors and untouched receive buffers. Injected results do not prove real signal delivery or all kernel failure side effects.
 
 IPv4/IPv6 expansion remains **in progress**, not full Linux IP networking: DNSSEC, advanced multicast controls, ancillary data, batched I/O and many other socket options remain absent. The IPv6 tests cover x86-64 native loopback TCP client/server and connected UDP, plus test-only sockaddr byte/EINTR injection. IPv6 availability still depends on host and kernel policy.
+
+### System information, priority, scheduling & capability queries
+
+Twelve read-only Linux x86-64 wrappers are available in `std.os`: `getcpu`, `sysinfo`, `times`, `getpriority`, `ioprio_get`, `sched_getscheduler`, `sched_getparam`, `sched_get_priority_min`, `sched_get_priority_max`, `sched_rr_get_interval`, `sched_getattr`, and `capget` (with exported types `CpuLocation`, `SysInfo`, `ProcessTimes`, `PriorityWhich`, `IoPrioWhich`, `IoPriority`, `SchedPolicy`, `SchedPolicyInfo`, `SchedAttr`, and `Capabilities`). No setters or raw syscall escape hatches are exposed, and `futex` remains closed.
+
+Exact x86-64 struct layouts, units, raw-vs-normalized conversions (notably `getpriority` returning `20 - raw` nice values and `sched_getattr` versioned `size >= 48` / `>= 56`), `capget` v3 (`0x20080522`), PID bounds (`0..=INT_MAX`), and `EINTR`/errno semantics are documented in [LINUX_WRAPPER_CONTRACTS.md](LINUX_WRAPPER_CONTRACTS.md). Non-Linux x86-64 targets fail closed with `E0902`. Note that numeric PID/CPU/capability values are point-in-time observations and do not convey ownership or liveness guarantees.

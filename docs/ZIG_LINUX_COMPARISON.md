@@ -18,7 +18,7 @@
 | `bpf` | сознательно не предоставляется | BPF: Нет общего API: verifier, privileges и typed memory policy; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `brk` | сознательно не предоставляется | BRK: Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `cachestat` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
-| `capget` | нет | CAPGET: Capability query: typed kernel-versioned records and explicit permission contract; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `capget` | частично | `std.os.capget`; нужна отдельная проверка совпадения семантики | [capget](../runtime/std_os_linux.gld#L3298); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `capset` | сознательно не предоставляется | CAPSET: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `chdir` | сознательно не предоставляется | CHDIR: Privileged, global or security-sensitive state: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `chmod` | частично | CHMOD: std.fs.host_chmod; классификация инвентаря H, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
@@ -83,7 +83,7 @@
 | `futex_3arg` | нет | FUTEX: Memory/IPC: linear owner, layout, sharing and synchronization contract; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `futex_4arg` | нет | FUTEX: Memory/IPC: linear owner, layout, sharing and synchronization contract; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `futimens` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
-| `getcpu` | нет | GETCPU: System information: bounded initialized output and typed records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `getcpu` | частично | `std.os.getcpu`; нужна отдельная проверка совпадения семантики | [getcpu](../runtime/std_os_linux.gld#L3132); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `getcwd` | частично | GETCWD: std.os.getcwd_bytes (capacity2..4096, NUL-terminated path, EINTR retry); классификация инвентаря W, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `getdents` | частично | `read_dir`; getdents64, сырые байты, не старый ABI getdents | [read_dir](../runtime/std_os_linux.gld#L926); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `getdents64` | частично | `read_dir`; getdents64, сырые байты; разбор записей отдельно | [read_dir](../runtime/std_os_linux.gld#L926); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
@@ -187,13 +187,13 @@
 | `renameat` | частично | `rename_new_bytes`; только renameat2 RENAME_NOREPLACE, без dirfd | [rename_new_bytes](../runtime/std_os_linux.gld#L750); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `renameat2` | частично | `rename_new_bytes`; только RENAME_NOREPLACE, без произвольных flags/dirfd | [rename_new_bytes](../runtime/std_os_linux.gld#L750); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `rmdir` | частично | `remove_dir_bytes`; закрытые типы и проверяемые аргументы; не raw ABI Zig | [remove_dir_bytes](../runtime/std_os_linux.gld#L769); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
-| `sched_get_priority_max` | нет | SCHED_GET_PRIORITY_MAX: Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `sched_get_priority_min` | нет | SCHED_GET_PRIORITY_MIN: Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `sched_get_priority_max` | частично | `std.os.sched_get_priority_max`; нужна отдельная проверка совпадения семантики | [sched_get_priority_max](../runtime/std_os_linux.gld#L3251); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `sched_get_priority_min` | частично | `std.os.sched_get_priority_min`; нужна отдельная проверка совпадения семантики | [sched_get_priority_min](../runtime/std_os_linux.gld#L3244); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `sched_getaffinity` | только внутреннее использование | SCHED_GETAFFINITY: scheduler worker count; классификация инвентаря I, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `sched_getattr` | нет | SCHED_GETATTR: Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `sched_getparam` | нет | SCHED_GETPARAM: Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `sched_getscheduler` | нет | SCHED_GETSCHEDULER: Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
-| `sched_rr_get_interval` | нет | SCHED_RR_GET_INTERVAL: Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `sched_getattr` | частично | `std.os.sched_getattr`; нужна отдельная проверка совпадения семантики | [sched_getattr](../runtime/std_os_linux.gld#L3270); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `sched_getparam` | частично | `std.os.sched_getparam`; нужна отдельная проверка совпадения семантики | [sched_getparam](../runtime/std_os_linux.gld#L3235); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `sched_getscheduler` | частично | `std.os.sched_getscheduler`; нужна отдельная проверка совпадения семантики | [sched_getscheduler](../runtime/std_os_linux.gld#L3222); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
+| `sched_rr_get_interval` | частично | `std.os.sched_rr_get_interval`; нужна отдельная проверка совпадения семантики | [sched_rr_get_interval](../runtime/std_os_linux.gld#L3258); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `sched_setaffinity` | нет | SCHED_SETAFFINITY: Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `sched_setattr` | нет | SCHED_SETATTR: Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `sched_setparam` | нет | SCHED_SETPARAM: Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
@@ -242,7 +242,7 @@
 | `sync` | сознательно не предоставляется | SYNC: System-wide filesystem operation: no general wrapper in current scope; классификация инвентаря D, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `syncfs` | нет | SYNCFS: Descriptor limits and persistence: explicit ownership, blocking and OS errors; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
 | `sys_riscv_hwprobe` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
-| `sysinfo` | нет | SYSINFO: System information: bounded initialized output and typed records; классификация инвентаря P, не Zig-совместимость | [инвентарь и основание](LINUX_SYSCALL_INVENTORY.md) |
+| `sysinfo` | частично | `std.os.sysinfo`; нужна отдельная проверка совпадения семантики | [sysinfo](../runtime/std_os_linux.gld#L3143); [контракт](LINUX_WRAPPER_CONTRACTS.md) |
 | `tcdrain` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
 | `tcgetattr` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
 | `tcgetpgrp` | нет | Публичный аналог под этим именем не найден в каталоге std.os; семантические аналоги вне каталога не исключены | [экспорт](../src/std_catalog.rs); [инвентарь](LINUX_SYSCALL_INVENTORY.md) |
