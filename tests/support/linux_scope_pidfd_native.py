@@ -176,3 +176,105 @@ finally:
             os.waitpid(child, 0)
     except (ChildProcessError, ProcessLookupError):
         pass
+
+# A private table join never treats an error as evidence of termination. It
+# continues to later children, preserves every descriptor for caller cleanup,
+# and clears only a verified zero-status PID. Guard both table boundaries.
+join_all = helper(sys.argv[3], 2)
+assert join_all(0, 0) == 0
+assert join_all(0, 1) == -errno.EINVAL
+assert join_all(0, -1) == -errno.EINVAL
+assert join_all(0, 65) == -errno.EINVAL
+guarded = (ctypes.c_longlong * 130)(*([0x12345678] + [0, -1] * 64 + [0x23456789]))
+base = ctypes.addressof(guarded) + 8
+assert join_all(base + 1, 1) == -errno.EINVAL
+assert join_all(base, 64) == 0
+children = []
+def table_child(index, exit_code):
+    pair = (ctypes.c_longlong * 2)(0, -1)
+    pid = clone(ctypes.addressof(pair), ctypes.addressof(pair) + 8)
+    if pid == 0:
+        os._exit(exit_code)
+    assert pid > 0 and pair[0] == pid and pair[1] >= 0
+    guarded[1 + 2 * index], guarded[2 + 2 * index] = pid, pair[1]
+    children.append((pid, pair[1]))
+    return pid
+try:
+    lost = table_child(0, 0)
+    assert os.waitpid(lost, 0)[0] == lost
+    table_child(31, 7)
+    table_child(63, 0)
+    assert join_all(base, 64) == -errno.ECHILD
+    assert guarded[1] == lost and guarded[63] == children[1][0]
+    assert guarded[127] == 0
+    assert guarded[0] == 0x12345678 and guarded[129] == 0x23456789
+    for index, (pid, fd) in zip((0, 31, 63), children):
+        assert guarded[2 + 2 * index] == fd
+        assert fcntl.fcntl(fd, fcntl.F_GETFD) & fcntl.FD_CLOEXEC
+        try:
+            os.waitpid(pid, os.WNOHANG)
+            raise AssertionError('table child was not reaped')
+        except ChildProcessError:
+            pass
+    # Retained errors are not safe to retry as if still live: abnormal exit
+    # was already consumed. Clear manually only in this isolated fixture.
+    guarded[1] = guarded[63] = 0
+    guarded[1 + 2 * 4] = -9
+    guarded[2 + 2 * 4] = -1
+    assert join_all(base, 64) == -errno.EINVAL
+    assert guarded[1 + 2 * 4] == -9 and guarded[2 + 2 * 4] == -1
+finally:
+    for pid, fd in children:
+        os.close(fd)
+        try:
+            reaped, _ = os.waitpid(pid, os.WNOHANG)
+            if reaped == 0:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+        except (ChildProcessError, ProcessLookupError):
+            pass
+
+# fd 0 is a live pidfd for the table as well as for the exact wait helper.
+probe = os.fork()
+if probe == 0:
+    try:
+        try:
+            os.close(0)
+        except OSError as exc:
+            if exc.errno != errno.EBADF:
+                raise
+        pair = (ctypes.c_longlong * 2)(0, -1)
+        pid = clone(ctypes.addressof(pair), ctypes.addressof(pair) + 8)
+        if pid == 0:
+            os._exit(0)
+        if pid <= 0 or list(pair) != [pid, 0]:
+            os._exit(2)
+        result = join_all(ctypes.addressof(pair), 1)
+        good = result == 0 and list(pair) == [0, 0] and fcntl.fcntl(0, fcntl.F_GETFD) >= 0
+        os.close(0)
+        os._exit(0 if good else 3)
+    except BaseException:
+        os._exit(4)
+_, status = os.waitpid(probe, 0)
+assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+
+# EIO from an abnormal exit must survive an otherwise successful later join.
+guarded[1 + 2 * 4] = 0
+children = []
+try:
+    abnormal = table_child(2, 7)
+    normal = table_child(3, 0)
+    assert join_all(base, 64) == -errno.EIO
+    assert guarded[5] == abnormal and guarded[7] == 0
+    for _, fd in children:
+        assert fcntl.fcntl(fd, fcntl.F_GETFD) >= 0
+finally:
+    for pid, fd in children:
+        os.close(fd)
+        try:
+            reaped, _ = os.waitpid(pid, os.WNOHANG)
+            if reaped == 0:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+        except (ChildProcessError, ProcessLookupError):
+            pass

@@ -152,7 +152,34 @@ implements the surrounding table, startup gate, callback, cleanup or public
 API. In particular, an abnormal exit or mismatch may already have been
 consumed by `waitid`; returning an error is deliberately ambiguous and must
 not be interpreted as a retryable live child or as permission to free an
-owner. These experimental helpers are not connected to `ScopedExecute`.
+owner. An experimental `__rt_scope_wait_pidfd_all` scans at most 64 exclusive
+(PID, fd) pairs, continues after errors, records the first error, and clears
+only a PID for an exact normal successful join; every fd remains the caller's
+responsibility. A retained pair after error is an unknown lifecycle, not proof
+that retry, close/reuse, or owner destruction is safe. The table helper relies
+on unique matching pairs and exclusive fd ownership; it cannot establish these
+properties or handle arbitrary malicious aliases. No descriptor cleanup or
+scope integration is implemented. These experimental helpers are not
+connected to `ScopedExecute`.
+
+The table representation is an experiment, not a complete state machine:
+
+| Observation | PID slot | fd slot | What it establishes |
+| --- | --- | --- | --- |
+| Never started | zero | initially -1 | No registered child, assuming exclusive initialization. |
+| Clone succeeds | exact positive PID | nonnegative fd | A handle was returned with the child; the caller must protect and track it. |
+| Exact normal join succeeds | zero | unchanged | This child was reaped with exit status zero; the fd remains open and owned. |
+| Wait fails, reports an abnormal status, or reports mismatched fields | unchanged | unchanged | Unknown lifecycle; a wait event may already have been consumed. |
+| Clone reports positive PID with invalid/unwritten fd | positive PID retained | -1 | Unresolved child identity; do not pretend no child exists or release shared state. |
+
+In particular, `PID == 0` does not mean the fd is closed; it can be fd 0.
+The pair array cannot represent every failure distinctly, prove that its
+contents have not been forged, or tell a live child from a consumed abnormal
+exit. A future integrated owner needs an explicit state for unresolved
+records, a descriptor-closing policy that cannot close a reused descriptor,
+partial-start cleanup, and fail-stop behavior where termination cannot be
+established. `wait_pidfd_all` can itself block forever on a later participant
+even after an earlier error; it is not a cancellation or progress mechanism.
 
 Clone-time pidfd support and `waitid(P_PIDFD)` require suitable Linux kernel
 versions and may be denied by seccomp or other policy. There is currently no

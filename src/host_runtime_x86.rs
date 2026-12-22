@@ -126,6 +126,41 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.label("done");c.b(&[0x48,0x81,0xc4,0x88,0,0,0,0x41,0x5c,0x5b,0xc3]);
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
         }
+        "__rt_scope_wait_pidfd_all"=>{
+            // Experimental only, not connected to a scope or a source API.
+            // rdi is an exclusive private array of <=64 pairs (PID, pidfd),
+            // rsi is the number of pairs. PID zero denotes no pending wait;
+            // its descriptor, including fd 0, is still owned by the caller.
+            // Every nonzero pair must be the uniquely owned clone-time handle
+            // for that exact child. Pairs must not alias, duplicate a child or
+            // descriptor, or be concurrently changed. This routine neither
+            // proves those preconditions nor closes any descriptors.
+            // Clear only exact zero-status joins; retain *both* fields on any
+            // failure because waitid may have consumed an abnormal/mismatched
+            // event. Continue through later pairs and report the first error.
+            // An error/retained pair is unknown, not a retry or cleanup permit.
+            c.b(&[0x48,0x83,0xfe,64]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x84],"empty");
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x40,0xf6,0xc7,7]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x53,0x41,0x54,0x41,0x55,0x41,0x56,0x48,0x83,0xec,8]);
+            c.b(&[0x49,0x89,0xfc,0x49,0x89,0xf5,0x31,0xdb,0x45,0x31,0xf6]);
+            c.label("next");
+            c.b(&[0x4c,0x39,0xeb]);c.branch(&[0x0f,0x83],"done");
+            c.b(&[0x49,0x8b,0x34,0x24,0x48,0x85,0xf6]);c.branch(&[0x0f,0x84],"advance");
+            c.b(&[0x49,0x8b,0x7c,0x24,8]); // pidfd, PID
+            c.branch(&[0xe8],"wait_one");
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"error");
+            c.b(&[0x49,0xc7,0x04,0x24,0,0,0,0]); // joined, fd still owned
+            c.branch(&[0xe9],"advance");
+            c.label("error");c.b(&[0x4d,0x85,0xf6]);c.branch(&[0x0f,0x85],"advance");
+            c.b(&[0x49,0x89,0xc6]);
+            c.label("advance");c.b(&[0x49,0x83,0xc4,16,0x48,0xff,0xc3]);c.branch(&[0xe9],"next");
+            c.label("done");c.b(&[0x4c,0x89,0xf0,0x48,0x83,0xc4,8,0x41,0x5e,0x41,0x5d,0x41,0x5c,0x5b,0xc3]);
+            c.label("empty");c.b(&[0x31,0xc0,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("wait_one");c.b(&helper("__rt_scope_wait_pidfd_exact"));
+        }
         "__rt_scope_sigchld_safe"=>{
             // Internal preflight: permit only SIG_DFL without SA_NOCLDWAIT.
             // This query alone does not prevent a subsequent disposition
@@ -2063,7 +2098,7 @@ mod scoped_wait_tests {
                      "__rt_scope_word_store","__rt_scope_word_cas","__rt_scope_word_wait",
                      "__rt_scope_word_wake","__rt_scope_wait_exact","__rt_scope_wait_all",
                      "__rt_scope_fork_registered","__rt_scope_sigchld_safe",
-                     "__rt_scope_clone_pidfd_registered","__rt_scope_wait_pidfd_exact",
+                     "__rt_scope_clone_pidfd_registered","__rt_scope_wait_pidfd_exact","__rt_scope_wait_pidfd_all",
                      "__rt_scope_word_create_checked","__rt_scope_word_drop_checked","__rt_scope_join_and_drop",
                      "__rt_scope_start_workers","__rt_scope_run_joined","__rt_scope_execute_private"] {
             let src=format!("fn main()->int {{return {name}(0)}}");
@@ -2078,7 +2113,7 @@ mod scoped_wait_tests {
         let mut cmd=std::process::Command::new("python3");
         cmd.arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/support/linux_scope_pidfd_native.py"));
-        for name in ["__rt_scope_clone_pidfd_registered","__rt_scope_wait_pidfd_exact"] {
+        for name in ["__rt_scope_clone_pidfd_registered","__rt_scope_wait_pidfd_exact","__rt_scope_wait_pidfd_all"] {
             let mut hex=String::new();
             for b in super::helper(name) {write!(&mut hex,"{b:02x}").unwrap();}
             cmd.arg(hex);
@@ -2101,10 +2136,12 @@ mod scoped_wait_tests {
             for b in super::helper(name) {write!(&mut hex,"{b:02x}").unwrap();}
             bytes.push(hex);
         }
-        for mode in ["clone_unwritten","clone_wide","clone_wide_fd","clone_error","wait_unwritten","wait_partial","wait_eintr_stale","wait_positive","wait_error","wait_wrong_pid","wait_bad_signo","wait_bad_code","wait_bad_status"] {
+        let mut table_hex=String::new();
+        for b in super::helper("__rt_scope_wait_pidfd_all") {write!(&mut table_hex,"{b:02x}").unwrap();}
+        for mode in ["clone_unwritten","clone_wide","clone_wide_fd","clone_error","wait_unwritten","wait_partial","wait_eintr_stale","wait_positive","wait_error","wait_wrong_pid","wait_bad_signo","wait_bad_code","wait_bad_status","wait_table_unwritten"] {
             let output=std::process::Command::new("python3")
                 .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/linux_scope_pidfd_fault.py"))
-                .args(&bytes).arg(mode).output().unwrap();
+                .args(&bytes).arg(mode).arg(&table_hex).output().unwrap();
             if output.status.code()==Some(77) {
                 eprintln!("pidfd {mode} fault evidence skipped: {}",String::from_utf8_lossy(&output.stdout));
             } else {

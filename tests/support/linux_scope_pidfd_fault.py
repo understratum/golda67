@@ -5,6 +5,7 @@ an interceptor from forging a complete valid status or a matching pidfd.
 """
 import ctypes
 import errno
+import fcntl
 import mmap
 import os
 import signal
@@ -48,7 +49,7 @@ def helper(text, argc):
 
 clone, join = helper(sys.argv[1], 2), helper(sys.argv[2], 2)
 mode = sys.argv[3]
-assert mode in ('clone_unwritten', 'clone_wide', 'clone_wide_fd', 'clone_error', 'wait_unwritten', 'wait_partial', 'wait_eintr_stale', 'wait_positive', 'wait_error', 'wait_wrong_pid', 'wait_bad_signo', 'wait_bad_code', 'wait_bad_status')
+assert mode in ('clone_unwritten', 'clone_wide', 'clone_wide_fd', 'clone_error', 'wait_unwritten', 'wait_partial', 'wait_eintr_stale', 'wait_positive', 'wait_error', 'wait_wrong_pid', 'wait_bad_signo', 'wait_bad_code', 'wait_bad_status', 'wait_table_unwritten')
 if mode.startswith('wait'):
     # Independently probe P_PIDFD availability; no helper fault may be treated
     # as a skip once this real kernel path is known to work.
@@ -104,13 +105,29 @@ if traced == 0:
                 os._exit(77 if exc.errno in (errno.ENOSYS, errno.EINVAL, errno.EPERM) else 2)
             ptrace(0, 0)
             os.kill(os.getpid(), signal.SIGSTOP)
-            result = join(fd, child)
+            if mode == 'wait_table_unwritten':
+                # The first wait is forged as success without siginfo; a real
+                # second child must nevertheless be joined and both fds kept.
+                later = os.fork()
+                if later == 0:
+                    os._exit(0)
+                later_fd = os.pidfd_open(later, 0)
+                table = (ctypes.c_longlong * 4)(child, fd, later, later_fd)
+                join_all = helper(sys.argv[4], 2)
+                result = join_all(ctypes.addressof(table), 2)
+                valid = (result == -errno.EIO and list(table) == [child, fd, 0, later_fd]
+                         and fcntl.fcntl(fd, fcntl.F_GETFD) >= 0
+                         and fcntl.fcntl(later_fd, fcntl.F_GETFD) >= 0)
+                os.close(later_fd)
+            else:
+                result = join(fd, child)
+                valid = result == (-errno.ECHILD if mode == 'wait_error' else -errno.EIO)
             # A skipped/partial wait must not be accepted. The child is still
             # alive, and a later genuine wait on the same handle must reap it.
             os.write(writer, b'x'); os.close(writer)
             second = join(fd, child)
             os.close(fd)
-            valid = result == (-errno.ECHILD if mode == 'wait_error' else -errno.EIO) and second == 0
+            valid = valid and second == 0
             child = None
         os._exit(0 if valid else 3)
     except BaseException:
