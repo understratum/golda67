@@ -2,7 +2,7 @@
 
 ## Status of this increment
 
-`std.os` contains a versioned **Linux syscall-number catalog** for the Linux 64-bit targets supported by Golda, plus checked file, clock, bounded polling, synchronous process/signal, bounded IPv4/IPv6/Unix-stream socket, eventfd, pidfd, memfd, inotify, descriptor-xattr, epoll readiness and timerfd timer facades currently implemented for Linux x86-64:
+`std.os` contains a versioned **Linux syscall-number catalog** for the Linux 64-bit targets supported by Golda, plus checked file, clock, bounded polling, synchronous process/signal, bounded IPv4/IPv6/Unix-stream socket, eventfd, pidfd, memfd, inotify, descriptor-xattr, epoll readiness, timerfd timer and process identity/resource query facades currently implemented for Linux x86-64:
 
 - `SYS_*` values select the x86-64 Linux ABI when `@target_arch() == "x86_64"`;
 - AArch64 and RISC-V64 use the 64-bit asm-generic Linux numbering;
@@ -400,6 +400,77 @@ and the empty slice issue no syscall
 `INT_MAX` cannot be forced natively (zero-length arrays are E0107 and a
 larger-than-2 GiB slice is not constructible), so it is covered by the
 wrapper code and raw-SIR verification only.
+
+## Process identity and resources
+
+`std.os` exposes fifteen read-only process identity and resource queries on
+Linux x86-64, each a closed typed facade over its raw syscall — there is no
+raw-syscall executor behind them, and this surface contains **no setter and
+no process-wide mutation**: `setuid`/`setgid`/`setgroups`/`setrlimit`/
+`setpriority`/`setpgid`/`setsid` remain separate design work requiring its
+own approval.
+
+- Scalars `std.os.getuid()`, `geteuid()`, `getgid()`, `getegid()`,
+  `getppid()`, `gettid()`, `getpgrp() -> int` are infallible kernel
+  queries returned as plain non-negative ints (`getppid` returns `0` only
+  for a process reparented to init; `gettid` equals the pid only for the
+  main thread).
+- `std.os.getpgid(pid)`, `getsid(pid) -> Result[int, int]`: `pid < 0` is
+  rejected locally with `Err(-22)` and issues no syscall (matching the
+  kernel's own `EINVAL`), `pid = 0` addresses the caller, and kernel
+  `ESRCH` surfaces unchanged.
+- `std.os.getresuid()`, `getresgid() -> Result[ResIds, int]` decode the
+  real/effective/saved triplet from a private buffer that must be exactly
+  12 bytes, so a forged slice can neither narrow nor widen the three
+  kernel writes.
+- `std.os.getgroups(&mut out) -> Result[int, int]` fills 4-byte group ids
+  with `slots = len(out) / 4` checked against the real capacity without
+  multiplication (a forged slot count cannot wrap past the comparison;
+  a set that does not fit surfaces the kernel's `Err(-22)` with the
+  documented untouched-buffer behavior), and
+  `std.os.getgroups_count() -> Result[int, int]` is the `getgroups(0, NULL)`
+  size query. The two calls are not atomic — only a privileged
+  `setgroups(2)` can change the set in between.
+- `std.os.getrlimit(kind: RlimitKind) -> Result[Rlimit, int]` is the read
+  half of `prlimit64` only: pid `0`, the new-limit pointer hard-wired to
+  `NULL` in the raw helper, so this path can never mutate limits;
+  `RlimitKind` is a closed 16-variant enum. `-1` decodes as
+  `RLIM_INFINITY` (no limit).
+- `std.os.getrusage() -> Result[Rusage, int]` is `RUSAGE_SELF` only —
+  `RUSAGE_CHILDREN` depends on reaping order and is deliberately not
+  expressible. The kernel copy-out is a fixed 144-byte record on x86-64
+  (BSD Reno layout with the always-zero `ixrss`/`idrss`/`isrss` slots), so
+  the raw helper demands a slice of exactly 144 bytes — a smaller buffer
+  would be overrun by the kernel — and the facade decodes from a private
+  buffer (times in microseconds, `maxrss_kb` in KiB; usage is monotone
+  within a process).
+
+Numeric identifiers are not capabilities: a pid/tid/uid/gid value read
+here proves nothing about ownership, authority or liveness of the process
+it names — identifiers are recycled by the kernel, and the contracts say
+this explicitly instead of implying handle semantics.
+
+Error policy is split by where a rejection happens. Local guards
+(negative pid, out-of-closed-range kind/resource/who, wrong buffer
+length, slot overflow) return `Err(-22)` before any syscall; kernel
+errors (`ESRCH`, `EPERM`, and the kernel's own `EINVAL`) surface
+unchanged as `Err(-errno)`. Under a subverted negative result the
+`Result` facades return `Err` instead of decoding zeros; buffer state
+after a subverted successful result is not claimed. The scalar identity
+queries are infallible on the kernel path and therefore return plain
+ints rather than `Result`.
+
+Only Linux x86-64 is supported; AArch64, RISC-V64, Windows and
+bare-metal targets are rejected with E0902 at compile time. Tests:
+`tests/linux_identity_tests.rs` — native O0–O3 value contracts
+(`getpgid(pid) == getpgrp`, `getsid` consistency, groups compared against
+a baked `os.getgroups()` snapshot, `getrlimit` compared against baked
+python `resource` values, rusage non-negative and monotone, `ESRCH` on a
+spawned-and-reaped child baked from the harness), source-level
+type/arity negatives, raw-SIR kind/buffer-length/resource/who negatives,
+catalog exports, and a count-only ptrace injector proving the local
+guards issue no syscall. Injection evidence (forged returns, syscall
+counts) is kept strictly separate from real-kernel runs.
 
 ## Safe wrapper roadmap
 

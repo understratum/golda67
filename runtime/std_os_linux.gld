@@ -2828,6 +2828,193 @@ fn __std_os_pidfd_send_signal(pidfd: PidFd, signal: Signal) -> Result[int, int] 
 fn __std_os_pidfd_close(pidfd: PidFd) -> Result[int, int] {
     return __std_os_close(pidfd.value)
 }
+
+// Process identity and resource queries (Linux x86-64). Every function
+// here is a read-only query: no setter, no process-wide mutation and no
+// raw syscall executor is exposed. A numeric uid/gid/pid/tid is only the
+// kernel's value at the instant of the query - it does not prove
+// ownership, liveness or the continued existence of any process,
+// identifiers can be recycled, and the kernel re-checks credentials at
+// each privileged operation. Scalar identity queries cannot fail on the
+// kernel path and return plain ints; queries with real kernel error paths
+// return Result. Multi-field records are decoded from fixed-size private
+// buffers sized exactly for the kernel write, so a forged raw call with a
+// different length is rejected before the syscall.
+struct ResIds { real: int, effective: int, saved: int }
+struct Rlimit { cur: int, max: int }
+enum RlimitKind { Cpu, Fsize, Data, Stack, Core, Rss, Nproc, Nofile, Memlock, As, Locks, Sigpending, Msgqueue, Nice, Rtprio, Rttime }
+struct Rusage { user_us: int, sys_us: int, maxrss_kb: int, minor_faults: int, major_faults: int, swaps: int, block_inputs: int, block_outputs: int, msgs_sent: int, msgs_received: int, vol_context_switches: int, invol_context_switches: int }
+fn __std_os_le_word(bytes: &[u8], at: int) -> int {
+    let mut value = 0
+    for i in 0..8 { value = value | (i64(bytes[at + i]) << (i * 8)) }
+    return value
+}
+fn __std_os_le_dword(bytes: &[u8], at: int) -> int {
+    let mut value = 0
+    for i in 0..4 { value = value | (i64(bytes[at + i]) << (i * 8)) }
+    return value
+}
+
+// Scalar identity queries: infallible on the kernel path (these calls
+// always answer), so they return plain non-negative ints. The raw
+// intrinsic range-checks its closed kind word locally and reports
+// -EINVAL for anything else before the syscall. getppid is 0 for a
+// process reparented to init; gettid is the calling thread and equals
+// the pid only for the main thread; getpgrp is the caller's process
+// group.
+fn __std_os_getuid() -> int {
+    __std_os_linux_file_guard()
+    return linux_host_identity(0)
+}
+fn __std_os_geteuid() -> int {
+    __std_os_linux_file_guard()
+    return linux_host_identity(1)
+}
+fn __std_os_getgid() -> int {
+    __std_os_linux_file_guard()
+    return linux_host_identity(2)
+}
+fn __std_os_getegid() -> int {
+    __std_os_linux_file_guard()
+    return linux_host_identity(3)
+}
+fn __std_os_getppid() -> int {
+    __std_os_linux_file_guard()
+    return linux_host_identity(4)
+}
+fn __std_os_gettid() -> int {
+    __std_os_linux_file_guard()
+    return linux_host_identity(5)
+}
+fn __std_os_getpgrp() -> int {
+    __std_os_linux_file_guard()
+    return linux_host_identity(6)
+}
+
+// getpgid(2)/getsid(2): the pid argument is a numeric identifier only -
+// passing one here does not prove the process exists, belongs to the
+// caller, or will still exist when the kernel resolves it (identifiers
+// are recycled). pid = 0 addresses the caller itself; negative ids are
+// rejected locally with -EINVAL exactly like the kernel and issue no
+// syscall, and the kernel's ESRCH for anything it cannot find is
+// surfaced unchanged.
+fn __std_os_getpgid(pid: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if pid < 0 { return Err(-22) }
+    let n = linux_host_session_query(0, pid)
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+fn __std_os_getsid(pid: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if pid < 0 { return Err(-22) }
+    let n = linux_host_session_query(1, pid)
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+
+// getresuid(2)/getresgid(2) decode the real/effective/saved triplet from
+// a private12-byte buffer that exactly matches the kernel's three4-byte
+// writes; a forged raw call with any other length is rejected before the
+// syscall. The kernel path has no failure mode with valid destinations;
+// Result exists so -ENOSYS or a subverted negative result surfaces
+// instead of decoding garbage.
+fn __std_os_getresuid() -> Result[ResIds, int] {
+    __std_os_linux_file_guard()
+    let mut bytes: [u8; 12] = [u8(0); 12]
+    let used = linux_host_res_ids(0, &mut bytes)
+    if used < 0 { return Err(used) }
+    if used != 0 { return Err(-22) }
+    return Ok(new ResIds { real: __std_os_le_dword(&bytes, 0), effective: __std_os_le_dword(&bytes, 4), saved: __std_os_le_dword(&bytes, 8) })
+}
+fn __std_os_getresgid() -> Result[ResIds, int] {
+    __std_os_linux_file_guard()
+    let mut bytes: [u8; 12] = [u8(0); 12]
+    let used = linux_host_res_ids(1, &mut bytes)
+    if used < 0 { return Err(used) }
+    if used != 0 { return Err(-22) }
+    return Ok(new ResIds { real: __std_os_le_dword(&bytes, 0), effective: __std_os_le_dword(&bytes, 4), saved: __std_os_le_dword(&bytes, 8) })
+}
+
+// getgroups(2) fills the caller's buffer with supplementary group ids as
+//4-byte little-endian words: slots = len(out) / 4, and a trailing
+// partial word is never written. The kernel refuses a set that does not
+// fit with EINVAL - surfaced as Err(-22), with out untouched under the
+// documented kernel behavior (the size check precedes any copy) - so a
+// caller that needs the size first uses getgroups_count(). An empty or
+// sub-word buffer is the count query: the kernel returns the size and
+// writes nothing. Between a count query and a fill the set can change
+// (only a privileged setgroups(2) can change it), so the two calls are
+// not atomic. The raw slot count is validated against the real capacity
+// before the syscall, so a forged count can never write past the buffer,
+// and a set larger than INT_MAX slots is rejected locally. A successful
+// fill with slots > 0 never returns n > slots (converted to Err(-5) if a
+// subverted result says otherwise).
+fn __std_os_getgroups(out: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(out) > 8589934588 { return Err(-22) }
+    let slots = len(out) / 4
+    let n = linux_host_groups(slots, out)
+    if n < 0 { return Err(n) }
+    if slots > 0 and n > slots { return Err(-5) }
+    return Ok(n)
+}
+fn __std_os_getgroups_count() -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let n = linux_host_groups_count()
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+
+// getrlimit(2) reads one closed RlimitKind through prlimit64 with a
+// hard-wired NULL new-limit pointer: this path can never mutate limits
+// and no setter is provided. Both fields are signed64-bit views of the
+// kernel rlim_t; -1 means no limit (RLIM_INFINITY). Result surfaces
+// -ENOSYS on a kernel without prlimit64 or a subverted negative result
+// instead of decoding zeros.
+fn __std_os_getrlimit(kind: RlimitKind) -> Result[Rlimit, int] {
+    __std_os_linux_file_guard()
+    let resource = match kind {
+        RlimitKind::Cpu => 0,
+        RlimitKind::Fsize => 1,
+        RlimitKind::Data => 2,
+        RlimitKind::Stack => 3,
+        RlimitKind::Core => 4,
+        RlimitKind::Rss => 5,
+        RlimitKind::Nproc => 6,
+        RlimitKind::Nofile => 7,
+        RlimitKind::Memlock => 8,
+        RlimitKind::As => 9,
+        RlimitKind::Locks => 10,
+        RlimitKind::Sigpending => 11,
+        RlimitKind::Msgqueue => 12,
+        RlimitKind::Nice => 13,
+        RlimitKind::Rtprio => 14,
+        RlimitKind::Rttime => 15,
+    }
+    let mut bytes: [u8; 16] = [u8(0); 16]
+    let used = linux_host_rlimit(resource, &mut bytes)
+    if used < 0 { return Err(used) }
+    if used != 0 { return Err(-22) }
+    return Ok(new Rlimit { cur: __std_os_le_word(&bytes, 0), max: __std_os_le_word(&bytes, 8) })
+}
+
+// getrusage(2) reads this process's own usage: RUSAGE_SELF is hard-wired
+// in the raw helper and RUSAGE_CHILDREN is deliberately not exposed
+// because it depends on reaping order. The144-byte kernel record is
+// decoded field by field from a private buffer; times are microseconds,
+// maxrss_kb is KiB on Linux. Usage is monotone within a process, so two
+// successive calls never decrease. Result surfaces -ENOSYS or a
+// subverted negative instead of decoding zeros.
+fn __std_os_getrusage() -> Result[Rusage, int] {
+    __std_os_linux_file_guard()
+    let mut bytes: [u8; 144] = [u8(0); 144]
+    let used = linux_host_rusage(0, &mut bytes)
+    if used < 0 { return Err(used) }
+    if used != 0 { return Err(-22) }
+    return Ok(new Rusage { user_us: __std_os_le_word(&bytes, 0) * 1000000 + __std_os_le_word(&bytes, 8), sys_us: __std_os_le_word(&bytes, 16) * 1000000 + __std_os_le_word(&bytes, 24), maxrss_kb: __std_os_le_word(&bytes, 32), minor_faults: __std_os_le_word(&bytes, 64), major_faults: __std_os_le_word(&bytes, 72), swaps: __std_os_le_word(&bytes, 80), block_inputs: __std_os_le_word(&bytes, 88), block_outputs: __std_os_le_word(&bytes, 96), msgs_sent: __std_os_le_word(&bytes, 104), msgs_received: __std_os_le_word(&bytes, 112), vol_context_switches: __std_os_le_word(&bytes, 128), invol_context_switches: __std_os_le_word(&bytes, 136) })
+}
+
 // Append one non-NUL byte argument to a packed argv prefix. Validate all
 // lengths, the existing terminator and the entry limit before any mutation.
 fn __std_os_argv_append(data: &mut [u8], used: int, argument: &[u8]) -> Result[int, int] {
