@@ -72,7 +72,7 @@ runtime-тестов до реализации; их contracts и evidence пр�
   расхождение `std.os.SYS_*`. На других targets или при `—` не заявляется
   callable wrapper по этому имени.
 
-Доказательства: **L** `tests/linux_links_tests.rs`;
+Доказательства: **L** `tests/linux_links_tests.rs`; **C** `tests/linux_cwd_uname_tests.rs`;
 **F** `tests/std_os_linux_tests.rs`, `tests/host_bulk_tests.rs`,
 `tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
 `tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;
@@ -217,7 +217,7 @@ ABI или ветка была протестирована. Детальные 
 | `FUTEX_WAITV` | 449 | 449 | 449 | P | Memory/IPC: linear owner, layout, sharing and synchronization contract | — | design |
 | `FUTIMESAT` | 261 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records; Propose typed timestamps/dirfd; consider utimensat semantics | — | design |
 | `GETCPU` | 309 | 168 | 168 | P | System information: bounded initialized output and typed records | — | design |
-| `GETCWD` | 79 | 17 | 17 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `GETCWD` | 79 | 17 | 17 | W | std.os.getcwd_bytes (capacity2..4096, NUL-terminated path, EINTR retry) | x86 | C |
 | `GETDENTS` | 78 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.read_dir uses getdents64 and returns x86-64 ABI bytes | — | design |
 | `GETDENTS64` | 217 | 61 | 61 | W | std.os.read_dir; std.fs.host_read_dir | x86 | F,D |
 | `GETEGID` | 108 | 177 | 177 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
@@ -480,7 +480,7 @@ ABI или ветка была протестирована. Детальные 
 | `TUXCALL` | 184 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `UMASK` | 95 | 166 | 166 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `UMOUNT2` | 166 | 39 | 39 | D | Нет общего API: privileges, namespaces и platform policy | — | policy |
-| `UNAME` | 63 | 160 | 160 | P | System information: bounded initialized output and typed records | — | design |
+| `UNAME` | 63 | 160 | 160 | W | std.os.uname_bytes + typed UtsField helpers (fixed390-byte record, EINTR retry) | x86 | C |
 | `UNLINK` | 87 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.fs.remove uses unlinkat for the checked path subset | — | design |
 | `UNLINKAT` | 263 | 35 | 35 | W | std.os.unlink_bytes/remove_dir_bytes; std.fs.host_remove | x86 | D,F |
 | `UNSHARE` | 272 | 97 | 97 | D | Нет общего API: namespaces и process-wide state | — | policy |
