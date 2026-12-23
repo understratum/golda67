@@ -727,8 +727,8 @@ fn main() -> int {
     /// Poked records: the facade decodes exactly the bytes the kernel
     /// (here the tracer) wrote into the helper's private staging — the
     /// capability words decode to the known pattern — and an inconsistent
-    /// sched_attr size (not the requested 56) is rejected with -EIO
-    /// instead of being trusted.
+    /// sched_attr size (outside [48, 56]) is rejected with -EIO instead
+    /// of being trusted.
     #[test]
     fn poked_records_decode_or_are_rejected() {
         let caps = "fn main() -> int { match std.os.capget(0) { Result::Err(e) => return 1000 - e, Result::Ok(c) => { if c.effective0 != 67305985 { return 10 } if c.permitted0 != 134678021 { return 11 } if c.inheritable0 != 202050057 { return 12 } } } return 0 }";
@@ -741,5 +741,334 @@ fn main() -> int {
             let (code, report) = traced("poke-attr", tier, attr, &["--syscall=315", "--poke-bytes=4", "--return-n=0"]);
             assert_eq!(code, 0, "getattr poke {tier:?}: exit={code} report={report}");
         }
+    }
+    // ---- review regressions: errno interval, field widths, flags, NONE,
+    // ---- masking, uninitialized staging (facade + raw + seccomp) ----
+
+    fn le_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn attr_record(size: u32, policy: u32, flags: u64, nice: i32, priority: u32,
+                   runtime: u64, deadline: u64, period: u64,
+                   util_min: u32, util_max: u32) -> Vec<u8> {
+        let mut v = vec![0u8; 56];
+        v[0..4].copy_from_slice(&size.to_le_bytes());
+        v[4..8].copy_from_slice(&policy.to_le_bytes());
+        v[8..16].copy_from_slice(&flags.to_le_bytes());
+        v[16..20].copy_from_slice(&nice.to_le_bytes());
+        v[20..24].copy_from_slice(&priority.to_le_bytes());
+        v[24..32].copy_from_slice(&runtime.to_le_bytes());
+        v[32..40].copy_from_slice(&deadline.to_le_bytes());
+        v[40..48].copy_from_slice(&period.to_le_bytes());
+        v[48..52].copy_from_slice(&util_min.to_le_bytes());
+        v[52..56].copy_from_slice(&util_max.to_le_bytes());
+        v
+    }
+
+    /// The errno classification interval is the full Linux [-4095, -1]:
+    /// -16/-17/-38/-4095 pass through verbatim (facade and raw helper),
+    /// -4096 is outside every plausible success domain and becomes -EIO.
+    /// The raw-times sentinel run additionally proves the caller's buffer
+    /// is untouched on those errors (no staging copy on the error path).
+    #[test]
+    fn errno_interval_is_the_full_linux_range() {
+        let gp = |expect: i64| format!(r#"fn main() -> int {{ match std.os.getpriority(std.os.PriorityWhich::Process, 0) {{ Result::Ok(_) => return 10, Result::Err(e) => {{ if e != {expect} {{ return 11 }} }} }} return 0 }}"#);
+        for fake in [-16i64, -17, -38, -4095] {
+            for tier in [OptTier::O0, OptTier::O3] {
+                let (code, report) = traced("errno-gp", tier, &gp(fake), &["--syscall=140", &format!("--fake-return={fake}")]);
+                assert_eq!(code, 0, "getpriority fake={fake} {tier:?}: exit={code} report={report}");
+                assert_eq!(count_in(&report, "calls", "getpriority"), 1, "report={report}");
+            }
+        }
+        for tier in [OptTier::O0, OptTier::O3] {
+            let (code, report) = traced("errno-gp4k", tier, &gp(-5), &["--syscall=140", "--fake-return=-4096"]);
+            assert_eq!(code, 0, "getpriority fake=-4096 {tier:?}: exit={code} report={report}");
+        }
+        let io = |expect: i64| format!(r#"fn main() -> int {{ match std.os.ioprio_get(std.os.IoPrioWhich::Process, 0) {{ Result::Ok(_) => return 10, Result::Err(e) => {{ if e != {expect} {{ return 11 }} }} }} return 0 }}"#);
+        for (fake, expect) in [(-38i64, -38i64), (-4096, -5)] {
+            for tier in [OptTier::O0, OptTier::O3] {
+                let (code, report) = traced("errno-io", tier, &io(expect), &["--syscall=252", &format!("--fake-return={fake}")]);
+                assert_eq!(code, 0, "ioprio fake={fake} {tier:?}: exit={code} report={report}");
+            }
+        }
+        let tm = |expect: i64| format!(r#"fn main() -> int {{ match std.os.times() {{ Result::Ok(_) => return 10, Result::Err(e) => {{ if e != {expect} {{ return 11 }} }} }} return 0 }}"#);
+        for (fake, expect) in [(-38i64, -38i64), (-4096, -5)] {
+            for tier in [OptTier::O0, OptTier::O3] {
+                let (code, report) = traced("errno-times", tier, &tm(expect), &["--syscall=100", &format!("--fake-return={fake}")]);
+                assert_eq!(code, 0, "times fake={fake} {tier:?}: exit={code} report={report}");
+            }
+        }
+        // Raw helper + sentinel buffer: an errno-range return must come
+        // back verbatim and must NOT copy the staging record.
+        let raw_times = |fake: i64| format!(r#"
+fn main() -> int {{
+    let mut b: [u8; 32] = [u8(171); 32]
+    let r = linux_host_times(&mut b)
+    if r != {fake} {{ return 20 }}
+    for i in 0..32 {{ if b[i] != u8(171) {{ return 21 }} }}
+    return 0
+}}
+"#);
+        for fake in [-16i64, -17, -38, -4095] {
+            for tier in [OptTier::O0, OptTier::O3] {
+                let (code, report) = traced("errno-rawtimes", tier, &raw_times(fake), &["--syscall=100", &format!("--fake-return={fake}")]);
+                assert_eq!(code, 0, "raw times fake={fake} {tier:?}: exit={code} report={report}");
+            }
+        }
+        let gs38 = "fn main() -> int { match std.os.sched_getscheduler(0) { Result::Ok(_) => return 10, Result::Err(e) => { if e != -38 { return 11 } } } return 0 }";
+        let (code, report) = traced("errno-gs", OptTier::O0, gs38, &["--syscall=145", "--fake-return=-38"]);
+        assert_eq!(code, 0, "getscheduler fake=-38: exit={code} report={report}");
+        let pmin38 = "fn main() -> int { match std.os.sched_get_priority_min(std.os.SchedPolicy::Fifo) { Result::Ok(_) => return 10, Result::Err(e) => { if e != -38 { return 11 } } } return 0 }";
+        let (code, report) = traced("errno-pmin", OptTier::O0, pmin38, &["--syscall=147", "--fake-return=-38"]);
+        assert_eq!(code, 0, "priority_min fake=-38: exit={code} report={report}");
+    }
+
+    /// sched_getattr record policy: nice is the sign-extended i32 at
+    /// offset 16 (priority is the separate u32 at 20, never folded into
+    /// nice); legitimate UAPI flags (all of SCHED_FLAG_ALL = 0x7F) pass,
+    /// unknown bits fail closed; reported sizes 48..=56 pass (48 = the
+    /// pre-util kernel form), anything else fails closed.
+    #[test]
+    fn sched_getattr_decodes_nice_priority_flags_and_size() {
+        let check = r#"
+fn main() -> int {
+    match std.os.sched_getattr(0) {
+        Result::Err(e) => return 1000 - e,
+        Result::Ok(a) => {
+            if a.size != 56 { return 10 }
+            if a.flags != 1 { return 11 }
+            if a.nice != -20 { return 12 }
+            if a.priority != 99 { return 13 }
+            if a.policy != std.os.SchedPolicy::Fifo { return 14 }
+            if a.runtime_ns != 111 { return 15 }
+            if a.deadline_ns != 222 { return 16 }
+            if a.period_ns != 333 { return 17 }
+            if a.util_min != 17 { return 18 }
+            if a.util_max != 1024 { return 19 }
+        }
+    }
+    return 0
+}
+"#;
+        let rec = attr_record(56, 1, 1, -20, 99, 111, 222, 333, 17, 1024);
+        let hex = format!("--poke-hex={}", le_hex(&rec));
+        for tier in [OptTier::O0, OptTier::O3] {
+            let (code, report) = traced("attr-fields", tier, check, &["--syscall=315", &hex, "--fake-return=0"]);
+            assert_eq!(code, 0, "attr record A {tier:?}: exit={code} report={report}");
+        }
+        let check48 = r#"
+fn main() -> int {
+    match std.os.sched_getattr(0) {
+        Result::Err(e) => return 1000 - e,
+        Result::Ok(a) => {
+            if a.size != 48 { return 10 }
+            if a.flags != 127 { return 11 }
+            if a.nice != -1 { return 12 }
+            if a.priority != 0 { return 13 }
+        }
+    }
+    return 0
+}
+"#;
+        let rec48 = attr_record(48, 0, 0x7F, -1, 0, 0, 0, 0, 0, 0);
+        let hex48 = format!("--poke-hex={}", le_hex(&rec48));
+        let (code, report) = traced("attr-48", OptTier::O0, check48, &["--syscall=315", &hex48, "--fake-return=0"]);
+        assert_eq!(code, 0, "attr 48-byte record: exit={code} report={report}");
+        // nice == i32::MIN edge: sign extension must not fold priority in.
+        let rec_min = attr_record(56, 1, 0, i32::MIN, 7, 0, 0, 0, 0, 0);
+        let hexmin = format!("--poke-hex={}", le_hex(&rec_min));
+        let checkmin = "fn main() -> int { match std.os.sched_getattr(0) { Result::Err(e) => return 1000 - e, Result::Ok(a) => { if a.nice != -2147483648 { return 12 } if a.priority != 7 { return 13 } } } return 0 }";
+        let (code, report) = traced("attr-nicemin", OptTier::O0, checkmin, &["--syscall=315", &hexmin, "--fake-return=0"]);
+        assert_eq!(code, 0, "attr nice=INT32_MIN: exit={code} report={report}");
+        // Rejected shapes: unknown flag bit, saturated flags, size 47, size 0.
+        let err5 = "fn main() -> int { match std.os.sched_getattr(0) { Result::Ok(_) => return 10, Result::Err(e) => { if e != -5 { return 11 } } } return 0 }";
+        for (tag, rec) in [
+            ("attr-flag80", attr_record(56, 1, 0x80, 0, 99, 0, 0, 0, 0, 0)),
+            ("attr-flagall", attr_record(56, 1, u64::MAX, 0, 99, 0, 0, 0, 0, 0)),
+            ("attr-size47", attr_record(47, 1, 0, 0, 99, 0, 0, 0, 0, 0)),
+            ("attr-size0", attr_record(0, 1, 0, 0, 99, 0, 0, 0, 0, 0)),
+        ] {
+            let hex = format!("--poke-hex={}", le_hex(&rec));
+            let (code, report) = traced(tag, OptTier::O0, err5, &["--syscall=315", &hex, "--fake-return=0"]);
+            assert_eq!(code, 0, "{tag}: exit={code} report={report}");
+        }
+        // Real-kernel cross-check (the review reproducer): sched_getattr
+        // nice of pid 3 must equal getpriority(Process, 3); skipped only
+        // when pid 3 does not exist in this namespace (-ESRCH).
+        let cross = r#"
+fn main() -> int {
+    let mut nice3 = 777
+    match std.os.getpriority(std.os.PriorityWhich::Process, 3) {
+        Result::Err(e) => { if e != -3 { return 10 } }
+        Result::Ok(n) => { nice3 = n }
+    }
+    match std.os.sched_getattr(3) {
+        Result::Err(e) => { if e != -3 { return 11 } }
+        Result::Ok(a) => {
+            if nice3 != 777 and a.nice != nice3 { return 12 }
+            if a.nice < -20 or a.nice > 19 { return 13 }
+        }
+    }
+    return 0
+}
+"#;
+        run_all_tiers("attr-cross3", cross);
+    }
+
+    /// sysinfo 64-bit fields keep their full width: uptime (__kernel_long_t)
+    /// and the loads (__kernel_ulong_t) are not masked to 32 bits. The
+    /// alignment padding after mem_unit is never published (reserved == 0).
+    #[test]
+    fn sysinfo_fields_keep_full_width() {
+        let mut rec = vec![0u8; 112];
+        let put = |rec: &mut Vec<u8>, off: usize, v: u64| rec[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        put(&mut rec, 0, 4294967301);          // uptime = 0x1_0000_0005
+        put(&mut rec, 8, 8589934599);          // load1  = 0x2_0000_0007
+        put(&mut rec, 16, 66);                 // load5
+        put(&mut rec, 24, 0x1_0000_0009);      // load15 = 8589934601? (0x100000009)
+        put(&mut rec, 32, 4294967296);         // totalram = 0x1_0000_0000
+        put(&mut rec, 40, 1);
+        put(&mut rec, 48, 2);
+        put(&mut rec, 56, 3);
+        put(&mut rec, 64, 4);
+        put(&mut rec, 72, 4);
+        rec[80..82].copy_from_slice(&4660u16.to_le_bytes()); // procs 0x1234
+        put(&mut rec, 88, 9);
+        put(&mut rec, 96, 9);
+        rec[104..108].copy_from_slice(&1u32.to_le_bytes()); // mem_unit
+        rec[108..112].copy_from_slice(&0xDEADBEEFu32.to_le_bytes()); // padding junk
+        let hex = format!("--poke-hex={}", le_hex(&rec));
+        let prog = r#"
+fn main() -> int {
+    match std.os.sysinfo() {
+        Result::Err(e) => return 1000 - e,
+        Result::Ok(s) => {
+            if s.uptime_seconds != 4294967301 { return 10 }
+            if s.load1 != 8589934599 { return 11 }
+            if s.load5 != 66 { return 12 }
+            if s.load15 != 4294967305 { return 13 }
+            if s.total_ram != 4294967296 { return 14 }
+            if s.processes != 4660 { return 15 }
+            if s.memory_unit != 1 { return 16 }
+            if s.reserved != 0 { return 17 }
+        }
+    }
+    return 0
+}
+"#;
+        for tier in [OptTier::O0, OptTier::O3] {
+            let (code, report) = traced("sysinfo-wide", tier, prog, &["--syscall=99", &hex, "--fake-return=0"]);
+            assert_eq!(code, 0, "sysinfo wide fields {tier:?}: exit={code} report={report}");
+        }
+    }
+
+    /// ioprio shapes: raw 0 is the legitimate IOPRIO_CLASS_NONE success
+    /// (unset PROCESS target); NONE with nonzero data, classes 4..7, a
+    /// nonzero hint for non-Idle classes and bits above 15 are -EIO;
+    /// Idle may carry a hint.
+    #[test]
+    fn ioprio_none_and_shape_rules() {
+        let ok = |class: &str, level: i64, hint: i64| format!(r#"fn main() -> int {{ match std.os.ioprio_get(std.os.IoPrioWhich::Process, 0) {{ Result::Err(e) => return 1000 - e, Result::Ok(v) => {{ if v.class != std.os.IoPrioClass::{class} {{ return 10 }} if v.level != {level} {{ return 11 }} if v.hint != {hint} {{ return 12 }} }} }} return 0 }}"#);
+        let err5 = "fn main() -> int { match std.os.ioprio_get(std.os.IoPrioWhich::Process, 0) { Result::Ok(_) => return 10, Result::Err(e) => { if e != -5 { return 11 } } } return 0 }";
+        for (fake, prog) in [
+            (0i64, ok("None", 0, 0)),
+            (8199, ok("RealTime", 7, 0)),
+            (24652, ok("Idle", 4, 9)),
+            (5, err5.to_string()),
+            (32772, err5.to_string()),
+            (16460, err5.to_string()),
+            (70000, err5.to_string()),
+        ] {
+            for tier in [OptTier::O0, OptTier::O3] {
+                let (code, report) = traced("ioprio-shape", tier, &prog, &["--syscall=252", &format!("--fake-return={fake}")]);
+                assert_eq!(code, 0, "ioprio fake={fake} {tier:?}: exit={code} report={report}");
+            }
+        }
+    }
+
+    /// sched_getscheduler validates the FULL returned word: only bit 30
+    /// (SCHED_RESET_ON_FORK) may accompany the policy code. Raw 65536
+    /// must not mask down to policy 0.
+    #[test]
+    fn sched_getscheduler_validates_the_full_mask() {
+        let err5 = "fn main() -> int { match std.os.sched_getscheduler(0) { Result::Ok(_) => return 10, Result::Err(e) => { if e != -5 { return 11 } } } return 0 }";
+        for fake in [65536i64, 1073741831, 2147483648, 1099511627777] {
+            let (code, report) = traced("gs-mask", OptTier::O0, err5, &["--syscall=145", &format!("--fake-return={fake}")]);
+            assert_eq!(code, 0, "getscheduler fake={fake}: exit={code} report={report}");
+        }
+        let ok_prog = "fn main() -> int { match std.os.sched_getscheduler(0) { Result::Err(e) => return 1000 - e, Result::Ok(info) => { if info.policy != std.os.SchedPolicy::Fifo { return 10 } if info.reset_on_fork != 1 { return 11 } } } return 0 }";
+        let (code, report) = traced("gs-mask-ok", OptTier::O0, ok_prog, &["--syscall=145", "--fake-return=1073741825"]);
+        assert_eq!(code, 0, "getscheduler FIFO|RESET_ON_FORK: exit={code} report={report}");
+    }
+
+    /// Fabricated no-write success (real seccomp filter returning
+    /// ERRNO|0, so the syscall reports success but executes nothing and
+    /// writes nothing): facades whose records carry a kernel-written
+    /// invariant fail closed with -EIO (sysinfo: mem_unit/total_ram are
+    /// never zero; sched_getattr: reported size 0; getcpu: sentinel
+    /// words; rr: zero quantum). Raw helpers publish only DEFINED bytes
+    /// (zeroed staging) — never uninitialized stack — pinned here with
+    /// sentinel-prefilled caller buffers. Initialized zeros do not prove
+    /// the kernel wrote; that residual trust boundary is documented in
+    /// STD_OS_LINUX.md (times/getparam/capget have no stronger invariant).
+    #[test]
+    fn fabricated_success_never_discloses_uninitialized_staging() {
+        let facade_err5 = |body: &str| format!("fn main() -> int {{ match {body} {{ Result::Ok(_) => return 10, Result::Err(e) => {{ if e != -5 {{ return 11 }} }} }} return 0 }}");
+        for (tag, num, body) in [
+            ("seccomp-sysinfo", "99", "std.os.sysinfo()"),
+            ("seccomp-getattr", "315", "std.os.sched_getattr(0)"),
+            ("seccomp-getcpu", "309", "std.os.getcpu()"),
+            ("seccomp-rr", "148", "std.os.sched_rr_get_interval(0)"),
+        ] {
+            let arg = format!("--seccomp-syscall={num}");
+            for tier in [OptTier::O0, OptTier::O3] {
+                let (code, report) = traced(tag, tier, &facade_err5(body), &[&arg]);
+                assert_eq!(code, 0, "{tag} {tier:?}: exit={code} report={report}");
+                assert_eq!(count_in(&report, "injected", body.split('(').next().unwrap().rsplit('.').next().unwrap_or(body)), 1, "report={report}");
+            }
+        }
+        // Raw times: fabricated success returns elapsed 0 and publishes
+        // the zeroed staging record (all 32 bytes defined zero).
+        let raw_times = r#"
+fn main() -> int {
+    let mut b: [u8; 32] = [u8(171); 32]
+    let r = linux_host_times(&mut b)
+    if r != 0 { return 20 }
+    for i in 0..32 { if b[i] != u8(0) { return 21 } }
+    return 0
+}
+"#;
+        let (code, report) = traced("seccomp-rawtimes", OptTier::O0, raw_times, &["--seccomp-syscall=100"]);
+        assert_eq!(code, 0, "raw times seccomp: exit={code} report={report}");
+        // Raw sysinfo: all 112 published bytes are defined zeros.
+        let raw_sysinfo = r#"
+fn main() -> int {
+    let mut b: [u8; 112] = [u8(171); 112]
+    let r = linux_host_sysinfo(&mut b)
+    if r != 0 { return 20 }
+    for i in 0..112 { if b[i] != u8(0) { return 21 } }
+    return 0
+}
+"#;
+        let (code, report) = traced("seccomp-rawsysinfo", OptTier::O0, raw_sysinfo, &["--seccomp-syscall=99"]);
+        assert_eq!(code, 0, "raw sysinfo seccomp: exit={code} report={report}");
+        // Raw capget: header version is the helper's preset, data words
+        // are defined zeros (no sentinel survives, nothing stale leaks).
+        let raw_capget = r#"
+fn main() -> int {
+    let mut b: [u8; 32] = [u8(171); 32]
+    let r = linux_host_capget(0, &mut b)
+    if r != 0 { return 20 }
+    if b[0] != u8(34) { return 21 }
+    if b[1] != u8(5) { return 22 }
+    if b[2] != u8(8) { return 23 }
+    if b[3] != u8(32) { return 24 }
+    for i in 4..32 { if b[i] != u8(0) { return 25 } }
+    return 0
+}
+"#;
+        let (code, report) = traced("seccomp-rawcapget", OptTier::O0, raw_capget, &["--seccomp-syscall=125"]);
+        assert_eq!(code, 0, "raw capget seccomp: exit={code} report={report}");
     }
 }

@@ -840,77 +840,381 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -EINVAL
         },
         "__rt_host_getcpu"=>{
-            // rdi=caller buffer, rsi=capacity (>=8). getcpu(&cpu,&node,tcache)
-            // writes two u32s (8 bytes); tcache=NULL means no caching. Trivial
-            // vDSO-style observation: EINTR retries (repeating the read is
-            // safe) and the caller sees bytes only after success via a
-            // private staging copy.
-            c.b(&[0x48, 0x83, 0xfe, 0x08, 0x72, 0x36, 0x49, 0x89, 0xf8, 0x48, 0x83, 0xec, 0x08, 0x48, 0x89, 0xe7, 0x48, 0x8d, 0x74, 0x24, 0x04, 0x31, 0xd2, 0xb8, 0x35, 0x01, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xfc, 0x74, 0xe9, 0x48, 0x85, 0xc0, 0x78, 0x0e, 0x48, 0x8b, 0x04, 0x24, 0x49, 0x89, 0x00, 0x31, 0xc0, 0x48, 0x83, 0xc4, 0x08, 0xc3, 0x48, 0x83, 0xc4, 0x08, 0xc3, 0x48, 0xc7, 0xc0, 0xea, 0xff, 0xff, 0xff, 0xc3]);
+            // rdi=caller buffer, rsi=capacity (>=8). getcpu(&cpu,&node,NULL):
+            // tcache is always NULL (no user caching). Private staging is
+            // preset to an all-ones sentinel on every attempt (incl. EINTR
+            // retries); success requires rax==0 AND neither staging word
+            // still sentinel, so a fabricated no-write success cannot copy
+            // stale bytes. Errors are the full [-4095,-1] interval, anything
+            // else nonzero is -EIO; the caller buffer is untouched on error.
+            c.b(&[72,131,254,8]);
+            c.branch(&[15,130],"bad");
+            c.b(&[73,137,248,72,131,236,8]);
+            c.label("retry");
+            c.b(&[72,199,4,36,255,255,255,255,72,137,231,72,141,116,36,4,49,210,184,53,1,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,133,192]);
+            c.branch(&[15,132],"got");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,199,192,251,255,255,255]);
+            c.branch(&[233],"done");
+            c.label("got");
+            c.b(&[139,4,36,131,248,255]);
+            c.branch(&[15,132],"eio");
+            c.b(&[139,68,36,4,131,248,255]);
+            c.branch(&[15,132],"eio");
+            c.b(&[72,139,4,36,73,137,0,49,192]);
+            c.branch(&[233],"done");
+            c.label("eio");
+            c.b(&[72,199,192,251,255,255,255]);
+            c.label("done");
+            c.b(&[72,131,196,8,195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
         },
         "__rt_host_sysinfo"=>{
             // rdi=caller buffer, rsi=capacity (>=112). sysinfo fills a private
-            // 112-byte struct; copied to the caller only on full success
-            // (returns 0, never partial bytes). EINTR retries.
-            c.b(&[0x48, 0x83, 0xfe, 0x70, 0x0f, 0x82, 0xa8, 0x00, 0x00, 0x00, 0x49, 0x89, 0xfa, 0x48, 0x83, 0xec, 0x70, 0x48, 0x89, 0xe7, 0xb8, 0x63, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xfc, 0x74, 0xf0, 0x48, 0x85, 0xc0, 0x0f, 0x88, 0x83, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x04, 0x24, 0x49, 0x89, 0x02, 0x48, 0x8b, 0x44, 0x24, 0x08, 0x49, 0x89, 0x42, 0x08, 0x48, 0x8b, 0x44, 0x24, 0x10, 0x49, 0x89, 0x42, 0x10, 0x48, 0x8b, 0x44, 0x24, 0x18, 0x49, 0x89, 0x42, 0x18, 0x48, 0x8b, 0x44, 0x24, 0x20, 0x49, 0x89, 0x42, 0x20, 0x48, 0x8b, 0x44, 0x24, 0x28, 0x49, 0x89, 0x42, 0x28, 0x48, 0x8b, 0x44, 0x24, 0x30, 0x49, 0x89, 0x42, 0x30, 0x48, 0x8b, 0x44, 0x24, 0x38, 0x49, 0x89, 0x42, 0x38, 0x48, 0x8b, 0x44, 0x24, 0x40, 0x49, 0x89, 0x42, 0x40, 0x48, 0x8b, 0x44, 0x24, 0x48, 0x49, 0x89, 0x42, 0x48, 0x48, 0x8b, 0x44, 0x24, 0x50, 0x49, 0x89, 0x42, 0x50, 0x48, 0x8b, 0x44, 0x24, 0x58, 0x49, 0x89, 0x42, 0x58, 0x48, 0x8b, 0x44, 0x24, 0x60, 0x49, 0x89, 0x42, 0x60, 0x48, 0x8b, 0x44, 0x24, 0x68, 0x49, 0x89, 0x42, 0x68, 0x31, 0xc0, 0x48, 0x83, 0xc4, 0x70, 0xc3, 0x48, 0x83, 0xc4, 0x70, 0xc3, 0x48, 0xc7, 0xc0, 0xea, 0xff, 0xff, 0xff, 0xc3]);
+            // 112-byte staging that is ZEROED on every attempt (incl. EINTR
+            // retries), so a fabricated no-write success publishes defined
+            // zeros (which the facade then rejects: mem_unit/total_ram are
+            // never zero on a real kernel), never stale stack. Success iff
+            // rax==0; errno interval [-4095,-1] passes through; else -EIO.
+            // Copied to the caller only on success.
+            c.b(&[72,131,254,112]);
+            c.branch(&[15,130],"bad");
+            c.b(&[73,137,248,72,131,236,112]);
+            c.label("retry");
+            c.b(&[49,201]);
+            c.label("zloop");
+            c.b(&[72,199,4,12,0,0,0,0,72,131,193,8,72,131,249,112]);
+            c.branch(&[15,130],"zloop");
+            c.b(&[72,137,231,184,99,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,133,192]);
+            c.branch(&[15,132],"got");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,199,192,251,255,255,255]);
+            c.branch(&[233],"done");
+            c.label("got");
+            c.b(&[49,201]);
+            c.label("cloop");
+            c.b(&[72,139,4,12,73,137,4,8,72,131,193,8,72,131,249,112]);
+            c.branch(&[15,130],"cloop");
+            c.b(&[49,192]);
+            c.label("done");
+            c.b(&[72,131,196,112,195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
         },
         "__rt_host_times"=>{
             // rdi=caller buffer, rsi=capacity (>=32). times(&tms) writes four
-            // clock_t (32 bytes); the return is elapsed ticks (may be -1
-            // only on genuine error, errno-encoded). Copy only on success.
-            // EINTR retries.
-            c.b(&[0x48, 0x83, 0xfe, 0x20, 0x72, 0x4f, 0x49, 0x89, 0xfa, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xe7, 0xb8, 0x64, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xfc, 0x74, 0xf0, 0x48, 0x83, 0xf8, 0xf0, 0x73, 0x2d, 0x49, 0x89, 0xc1, 0x48, 0x8b, 0x04, 0x24, 0x49, 0x89, 0x02, 0x48, 0x8b, 0x44, 0x24, 0x08, 0x49, 0x89, 0x42, 0x08, 0x48, 0x8b, 0x44, 0x24, 0x10, 0x49, 0x89, 0x42, 0x10, 0x48, 0x8b, 0x44, 0x24, 0x18, 0x49, 0x89, 0x42, 0x18, 0x4c, 0x89, 0xc8, 0x48, 0x83, 0xc4, 0x20, 0xc3, 0x48, 0x83, 0xc4, 0x20, 0xc3, 0x48, 0xc7, 0xc0, 0xea, 0xff, 0xff, 0xff, 0xc3]);
+            // clock_t (32 bytes); the return is elapsed ticks. Private staging
+            // is zeroed on every attempt. Errors are exactly rax in
+            // [-4095,-1] (returned WITHOUT copying); a negative return
+            // outside that interval is -EIO; otherwise rax is the elapsed
+            // count and the record is copied. EINTR retries.
+            c.b(&[72,131,254,32]);
+            c.branch(&[15,130],"bad");
+            c.b(&[73,137,248,72,131,236,32]);
+            c.label("retry");
+            c.b(&[72,199,4,36,0,0,0,0,72,199,68,36,8,0,0,0,0,72,199,68,36,16,0,0,0,0,72,199,68,36,24,0,0,0,0,72,137,231,184,100,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,133,192]);
+            c.branch(&[15,136],"eio");
+            c.b(&[73,137,193,72,139,20,36,73,137,16,72,139,84,36,8,73,137,80,8,72,139,84,36,16,73,137,80,16,72,139,84,36,24,73,137,80,24,76,137,200]);
+            c.branch(&[233],"done");
+            c.label("eio");
+            c.b(&[72,199,192,251,255,255,255]);
+            c.label("done");
+            c.b(&[72,131,196,32,195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
         },
         "__rt_host_getpriority"=>{
-            // rdi=which (0=PROCESS,1=PGRP,2=USER), rsi=who (0..INT_MAX).
-            // Raw result is 20-nice in [1,40]; -1 alone is ESRCH. Every
-            // success is validated to lie in [1,40] before returning (-EIO
-            // otherwise). EINTR retries.
-            c.b(&[0x48, 0x85, 0xff, 0x78, 0x3c, 0x48, 0x83, 0xff, 0x02, 0x77, 0x36, 0x48, 0x85, 0xf6, 0x78, 0x31, 0x48, 0x81, 0xfe, 0xff, 0xff, 0xff, 0x7f, 0x77, 0x28, 0xb8, 0x8c, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xfc, 0x74, 0xf3, 0x48, 0x83, 0xf8, 0xf0, 0x73, 0x0c, 0x48, 0x83, 0xf8, 0x01, 0x72, 0x07, 0x48, 0x83, 0xf8, 0x28, 0x77, 0x01, 0xc3, 0x48, 0xc7, 0xc0, 0xfb, 0xff, 0xff, 0xff, 0xc3, 0x48, 0xc7, 0xc0, 0xea, 0xff, 0xff, 0xff, 0xc3]);
+            // rdi=which (0=PROCESS,1=PGRP,2=USER), rsi=who (0..INT_MAX, full
+            // i64 validated before the syscall: no 64->32 truncation). Raw
+            // success is 20-nice in [1,40]; errno interval [-4095,-1] passes
+            // through verbatim; any other value (0, >40, negative non-errno)
+            // is -EIO. EINTR retries.
+            c.b(&[72,133,255]);
+            c.branch(&[15,136],"bad");
+            c.b(&[72,131,255,2]);
+            c.branch(&[15,135],"bad");
+            c.b(&[72,133,246]);
+            c.branch(&[15,136],"bad");
+            c.b(&[72,129,254,255,255,255,127]);
+            c.branch(&[15,135],"bad");
+            c.label("retry");
+            c.b(&[184,140,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,131,248,1]);
+            c.branch(&[15,130],"eio");
+            c.b(&[72,131,248,40]);
+            c.branch(&[15,135],"eio");
+            c.b(&[195]);
+            c.label("eio");
+            c.b(&[72,199,192,251,255,255,255,195]);
+            c.label("done");
+            c.b(&[195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
         },
         "__rt_host_ioprio_get"=>{
-            // rdi=which (1=PROCESS,2=PGRP,3=USER), rsi=who (0..INT_MAX).
-            // Kernel returns the packed ioprio (class bits 13..15, hint
-            // bits 3..12, level bits 0..2); the Golda wrapper decodes it.
-            // Success must be a nonzero class with the hint field zero for
-            // classes NONE/RT/BE; any other shape is -EIO. EINTR retries.
-            c.b(&[0x48, 0x83, 0xff, 0x01, 0x72, 0x56, 0x48, 0x83, 0xff, 0x03, 0x77, 0x50, 0x48, 0x85, 0xf6, 0x78, 0x4b, 0x48, 0x81, 0xfe, 0xff, 0xff, 0xff, 0x7f, 0x77, 0x42, 0xb8, 0xfc, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xfc, 0x74, 0xf3, 0x48, 0x83, 0xf8, 0xf0, 0x73, 0x26, 0x48, 0x83, 0xf8, 0x01, 0x72, 0x21, 0x49, 0x89, 0xc2, 0x49, 0xc1, 0xea, 0x0d, 0x49, 0x83, 0xfa, 0x03, 0x74, 0x13, 0x49, 0x89, 0xc2, 0x49, 0xc1, 0xea, 0x03, 0x49, 0x81, 0xe2, 0xff, 0x03, 0x00, 0x00, 0x4d, 0x85, 0xd2, 0x75, 0x01, 0xc3, 0x48, 0xc7, 0xc0, 0xfb, 0xff, 0xff, 0xff, 0xc3, 0x48, 0xc7, 0xc0, 0xea, 0xff, 0xff, 0xff, 0xc3]);
+            // rdi=which (1=PROCESS,2=PGRP,3=USER), rsi=who (0..INT_MAX
+            // validated on the full i64). Kernel returns the packed ioprio
+            // (class bits 13..15, hint bits 3..12, level bits 0..2). Valid
+            // successes: raw==0 (IOPRIO_CLASS_NONE, unset PROCESS target or
+            // aggregate with nothing set), or class 1..3 with the hint zero
+            // unless class==Idle(3). Bits above 15, classes 4..7, NONE with
+            // nonzero data, and nonzero hint for non-Idle classes are -EIO.
+            // Errno interval [-4095,-1] passes through. EINTR retries.
+            c.b(&[72,131,255,1]);
+            c.branch(&[15,130],"bad");
+            c.b(&[72,131,255,3]);
+            c.branch(&[15,135],"bad");
+            c.b(&[72,133,246]);
+            c.branch(&[15,136],"bad");
+            c.b(&[72,129,254,255,255,255,127]);
+            c.branch(&[15,135],"bad");
+            c.label("retry");
+            c.b(&[184,252,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,133,192]);
+            c.branch(&[15,136],"eio");
+            c.b(&[72,61,255,255,0,0]);
+            c.branch(&[15,135],"eio");
+            c.b(&[72,137,194,72,193,234,13,72,131,226,7,72,131,250,3]);
+            c.branch(&[15,135],"eio");
+            c.b(&[72,133,210]);
+            c.branch(&[15,133],"hintcheck");
+            c.b(&[72,133,192]);
+            c.branch(&[15,133],"eio");
+            c.b(&[195]);
+            c.label("hintcheck");
+            c.b(&[72,137,193,72,193,233,3,72,129,225,255,3,0,0,72,133,201]);
+            c.branch(&[15,132],"done");
+            c.b(&[72,131,250,3]);
+            c.branch(&[15,133],"eio");
+            c.b(&[195]);
+            c.label("eio");
+            c.b(&[72,199,192,251,255,255,255,195]);
+            c.label("done");
+            c.b(&[195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
         },
         "__rt_host_sched_getscheduler"=>{
-            // rdi=pid (0..INT_MAX). Kernel returns policy plus the
-            // SCHED_RESET_ON_FORK flag bit (0x40000000); -1 is ESRCH.
-            // EINTR retries.
-            c.b(&[0x48, 0x85, 0xff, 0x78, 0x17, 0x48, 0x81, 0xff, 0xff, 0xff, 0xff, 0x7f, 0x77, 0x0e, 0xb8, 0x91, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xfc, 0x74, 0xf3, 0xc3, 0x48, 0xc7, 0xc0, 0xea, 0xff, 0xff, 0xff, 0xc3]);
-        },
-        "__rt_host_sched_getparam"=>{
-            // rdi=pid, rsi=caller buffer, rdx=capacity (>=4). Private 4-byte
-            // staging; copied only on success (returns 0). EINTR retries.
-            // The pid is parked on the stack because every register is
-            // overwritten by the syscall setup.
-            c.b(&[0x48, 0x85, 0xff, 0x78, 0x45, 0x48, 0x81, 0xff, 0xff, 0xff, 0xff, 0x7f, 0x77, 0x3c, 0x48, 0x83, 0xfa, 0x04, 0x72, 0x36, 0x41, 0x56, 0x49, 0x89, 0xf6, 0x48, 0x83, 0xec, 0x08, 0x89, 0x3c, 0x24, 0x8b, 0x3c, 0x24, 0x48, 0x8d, 0x74, 0x24, 0x04, 0xb8, 0x8f, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xfc, 0x74, 0xeb, 0x48, 0x85, 0xc0, 0x78, 0x09, 0x8b, 0x44, 0x24, 0x04, 0x41, 0x89, 0x06, 0x31, 0xc0, 0x48, 0x83, 0xc4, 0x08, 0x41, 0x5e, 0xc3, 0x48, 0xc7, 0xc0, 0xea, 0xff, 0xff, 0xff, 0xc3]);
+            // rdi=pid (0..INT_MAX, full i64). Kernel returns policy (bits
+            // 0..2) ORed with SCHED_RESET_ON_FORK (0x40000000). The full
+            // word is validated: any bit outside 0x40000007, or a policy
+            // code outside {0,1,2,3,5,6}, is -EIO (masking alone is not
+            // validation: raw 65536 must not decode as policy 0). Errno
+            // interval [-4095,-1] passes through. EINTR retries.
+            c.b(&[72,133,255]);
+            c.branch(&[15,136],"bad");
+            c.b(&[72,129,255,255,255,255,127]);
+            c.branch(&[15,135],"bad");
+            c.label("retry");
+            c.b(&[184,145,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,137,193,72,129,225,248,255,255,191,72,133,201]);
+            c.branch(&[15,133],"eio");
+            c.b(&[72,137,193,72,131,225,7,72,131,249,6]);
+            c.branch(&[15,135],"eio");
+            c.b(&[72,131,249,4]);
+            c.branch(&[15,132],"eio");
+            c.b(&[195]);
+            c.label("eio");
+            c.b(&[72,199,192,251,255,255,255,195]);
+            c.label("done");
+            c.b(&[195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
         },
         "__rt_host_sched_get_priority_min"=>{
-            // rdi=policy in {0,1,2,3,5,6}. Static kernel priorities; EINTR retries.
-            c.b(&[0x48, 0x85, 0xff, 0x74, 0x1e, 0x48, 0x83, 0xff, 0x01, 0x74, 0x18, 0x48, 0x83, 0xff, 0x02, 0x74, 0x12, 0x48, 0x83, 0xff, 0x03, 0x74, 0x0c, 0x48, 0x83, 0xff, 0x05, 0x74, 0x06, 0x48, 0x83, 0xff, 0x06, 0x75, 0x0e, 0xb8, 0x93, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xfc, 0x74, 0xf3, 0xc3, 0x48, 0xc7, 0xc0, 0xea, 0xff, 0xff, 0xff, 0xc3]);
+            // rdi=policy in {0,1,2,3,5,6} (else -EINVAL before syscall).
+            // Static kernel bound; errno interval [-4095,-1] passes through,
+            // negative non-errno is -EIO. EINTR retries.
+            c.b(&[72,131,255,6]);
+            c.branch(&[15,135],"bad");
+            c.b(&[72,131,255,4]);
+            c.branch(&[15,132],"bad");
+            c.label("retry");
+            c.b(&[184,147,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,133,192]);
+            c.branch(&[15,136],"eio");
+            c.b(&[195]);
+            c.label("eio");
+            c.b(&[72,199,192,251,255,255,255,195]);
+            c.label("done");
+            c.b(&[195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
         },
         "__rt_host_sched_get_priority_max"=>{
-            // rdi=policy in {0,1,2,3,5,6}. Static kernel priorities; EINTR retries.
-            c.b(&[0x48, 0x85, 0xff, 0x74, 0x1e, 0x48, 0x83, 0xff, 0x01, 0x74, 0x18, 0x48, 0x83, 0xff, 0x02, 0x74, 0x12, 0x48, 0x83, 0xff, 0x03, 0x74, 0x0c, 0x48, 0x83, 0xff, 0x05, 0x74, 0x06, 0x48, 0x83, 0xff, 0x06, 0x75, 0x0e, 0xb8, 0x92, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xfc, 0x74, 0xf3, 0xc3, 0x48, 0xc7, 0xc0, 0xea, 0xff, 0xff, 0xff, 0xc3]);
+            // rdi=policy in {0,1,2,3,5,6} (else -EINVAL before syscall).
+            // Static kernel bound; errno interval [-4095,-1] passes through,
+            // negative non-errno is -EIO. EINTR retries.
+            c.b(&[72,131,255,6]);
+            c.branch(&[15,135],"bad");
+            c.b(&[72,131,255,4]);
+            c.branch(&[15,132],"bad");
+            c.label("retry");
+            c.b(&[184,146,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,133,192]);
+            c.branch(&[15,136],"eio");
+            c.b(&[195]);
+            c.label("eio");
+            c.b(&[72,199,192,251,255,255,255,195]);
+            c.label("done");
+            c.b(&[195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
+        },
+        "__rt_host_sched_getparam"=>{
+            // rdi=pid, rsi=caller buffer, rdx=capacity (>=8: the helper
+            // stages and copies a full qword; the kernel writes only the
+            // 4-byte priority). Private staging is zeroed on every attempt;
+            // copied only on rax==0 success. Errno interval passes through,
+            // other nonzero is -EIO. EINTR retries. pid parked on stack,
+            // destination in r14 (push/pop).
+            c.b(&[72,133,255]);
+            c.branch(&[15,136],"bad");
+            c.b(&[72,129,255,255,255,255,127]);
+            c.branch(&[15,135],"bad");
+            c.b(&[72,131,250,8]);
+            c.branch(&[15,130],"bad");
+            c.b(&[65,86,73,137,246,72,131,236,16,72,137,60,36]);
+            c.label("retry");
+            c.b(&[72,199,68,36,8,0,0,0,0,72,139,60,36,72,141,116,36,8,184,143,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,133,192]);
+            c.branch(&[15,132],"got");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,199,192,251,255,255,255]);
+            c.branch(&[233],"done");
+            c.label("got");
+            c.b(&[72,139,68,36,8,73,137,6,49,192]);
+            c.label("done");
+            c.b(&[72,131,196,16,65,94,195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
         },
         "__rt_host_sched_rr_get_interval"=>{
-            // rdi=pid, rsi=caller buffer, rdx=capacity (>=16). Private 16-byte
-            // timespec staging; copied only on success. EINTR retries.
-            c.b(&[0x48, 0x85, 0xff, 0x78, 0x50, 0x48, 0x81, 0xff, 0xff, 0xff, 0xff, 0x7f, 0x77, 0x47, 0x48, 0x83, 0xfa, 0x10, 0x72, 0x41, 0x41, 0x56, 0x49, 0x89, 0xf6, 0x48, 0x83, 0xec, 0x18, 0x48, 0x89, 0x7c, 0x24, 0x10, 0x48, 0x8b, 0x7c, 0x24, 0x10, 0x48, 0x89, 0xe6, 0xb8, 0x94, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xfc, 0x74, 0xeb, 0x48, 0x85, 0xc0, 0x78, 0x12, 0x48, 0x8b, 0x04, 0x24, 0x49, 0x89, 0x06, 0x48, 0x8b, 0x44, 0x24, 0x08, 0x49, 0x89, 0x46, 0x08, 0x31, 0xc0, 0x48, 0x83, 0xc4, 0x18, 0x41, 0x5e, 0xc3, 0x48, 0xc7, 0xc0, 0xea, 0xff, 0xff, 0xff, 0xc3]);
+            // rdi=pid, rsi=caller buffer, rdx=capacity (>=16). Private
+            // 16-byte timespec staging zeroed on every attempt; copied only
+            // on rax==0 success. Errno interval passes through, other
+            // nonzero is -EIO. EINTR retries. pid parked, dest in r14.
+            c.b(&[72,133,255]);
+            c.branch(&[15,136],"bad");
+            c.b(&[72,129,255,255,255,255,127]);
+            c.branch(&[15,135],"bad");
+            c.b(&[72,131,250,16]);
+            c.branch(&[15,130],"bad");
+            c.b(&[65,86,73,137,246,72,131,236,24,72,137,60,36]);
+            c.label("retry");
+            c.b(&[72,199,68,36,8,0,0,0,0,72,199,68,36,16,0,0,0,0,72,139,60,36,72,141,116,36,8,184,148,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,133,192]);
+            c.branch(&[15,132],"got");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,199,192,251,255,255,255]);
+            c.branch(&[233],"done");
+            c.label("got");
+            c.b(&[72,139,68,36,8,73,137,6,72,139,68,36,16,73,137,70,8,49,192]);
+            c.branch(&[233],"done");
+            c.label("done");
+            c.b(&[72,131,196,24,65,94,195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
         },
         "__rt_host_sched_getattr"=>{
-            // rdi=pid, rsi=caller buffer, rdx=capacity (>=56). Private 56-byte
-            // sched_attr staging with size=56 and flags=0 (r10). EINTR retries.
-            c.b(&[0x48, 0x85, 0xff, 0x0f, 0x88, 0x9e, 0x00, 0x00, 0x00, 0x48, 0x81, 0xff, 0xff, 0xff, 0xff, 0x7f, 0x0f, 0x87, 0x91, 0x00, 0x00, 0x00, 0x48, 0x83, 0xfa, 0x38, 0x0f, 0x82, 0x87, 0x00, 0x00, 0x00, 0x41, 0x56, 0x49, 0x89, 0xf6, 0x48, 0x83, 0xec, 0x40, 0x48, 0x89, 0x7c, 0x24, 0x38, 0xc7, 0x04, 0x24, 0x38, 0x00, 0x00, 0x00, 0xc7, 0x44, 0x24, 0x04, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x7c, 0x24, 0x38, 0x48, 0x89, 0xe6, 0x48, 0xc7, 0xc2, 0x38, 0x00, 0x00, 0x00, 0x45, 0x31, 0xd2, 0xb8, 0x3b, 0x01, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xfc, 0x74, 0xe1, 0x48, 0x85, 0xc0, 0x78, 0x3f, 0x48, 0x8b, 0x04, 0x24, 0x49, 0x89, 0x06, 0x48, 0x8b, 0x44, 0x24, 0x08, 0x49, 0x89, 0x46, 0x08, 0x48, 0x8b, 0x44, 0x24, 0x10, 0x49, 0x89, 0x46, 0x10, 0x48, 0x8b, 0x44, 0x24, 0x18, 0x49, 0x89, 0x46, 0x18, 0x48, 0x8b, 0x44, 0x24, 0x20, 0x49, 0x89, 0x46, 0x20, 0x48, 0x8b, 0x44, 0x24, 0x28, 0x49, 0x89, 0x46, 0x28, 0x48, 0x8b, 0x44, 0x24, 0x30, 0x49, 0x89, 0x46, 0x30, 0x31, 0xc0, 0x48, 0x83, 0xc4, 0x40, 0x41, 0x5e, 0xc3, 0x48, 0xc7, 0xc0, 0xea, 0xff, 0xff, 0xff, 0xc3]);
+            // rdi=pid, rsi=caller buffer, rdx=capacity (>=56). Private
+            // 56-byte sched_attr staging ZEROED on every attempt (incl.
+            // EINTR retries) — deliberately no size=56 preset in the
+            // buffer: the syscall size argument (rdx=56) is separate, and
+            // the kernel writes the reported size into bytes 0..4 on
+            // success, so a fabricated no-write success leaves size==0 for
+            // the facade to reject. Copied only on rax==0 success; errno
+            // interval passes through, other nonzero is -EIO. pid parked
+            // on stack, destination in r14 (push/pop).
+            c.b(&[72,133,255]);
+            c.branch(&[15,136],"bad");
+            c.b(&[72,129,255,255,255,255,127]);
+            c.branch(&[15,135],"bad");
+            c.b(&[72,131,250,56]);
+            c.branch(&[15,130],"bad");
+            c.b(&[65,86,73,137,246,72,131,236,64,72,137,124,36,56]);
+            c.label("retry");
+            c.b(&[49,201]);
+            c.label("zloop");
+            c.b(&[72,199,4,12,0,0,0,0,72,131,193,8,72,131,249,56]);
+            c.branch(&[15,130],"zloop");
+            c.b(&[72,139,124,36,56,72,137,230,186,56,0,0,0,69,49,210,184,59,1,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,133,192]);
+            c.branch(&[15,132],"got");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,199,192,251,255,255,255]);
+            c.branch(&[233],"done");
+            c.label("got");
+            c.b(&[49,201]);
+            c.label("cloop");
+            c.b(&[72,139,4,12,73,137,4,14,72,131,193,8,72,131,249,56]);
+            c.branch(&[15,130],"cloop");
+            c.b(&[49,192]);
+            c.label("done");
+            c.b(&[72,131,196,64,65,94,195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
         },
         "__rt_host_capget"=>{
-            // rdi=pid, rsi=caller buffer, rdx=capacity (>=32). Private 32-byte
-            // staging: header {version=0x20080522 (V3), pid} + data[2];
-            // copied only on success. EINTR retries.
-            c.b(&[0x48, 0x85, 0xff, 0x78, 0x70, 0x48, 0x81, 0xff, 0xff, 0xff, 0xff, 0x7f, 0x77, 0x67, 0x48, 0x83, 0xfa, 0x20, 0x72, 0x61, 0x41, 0x56, 0x49, 0x89, 0xf6, 0x48, 0x83, 0xec, 0x28, 0x89, 0x7c, 0x24, 0x20, 0xc7, 0x04, 0x24, 0x22, 0x05, 0x08, 0x20, 0x8b, 0x7c, 0x24, 0x20, 0x89, 0x7c, 0x24, 0x04, 0x48, 0x89, 0xe7, 0x48, 0x8d, 0x74, 0x24, 0x08, 0xb8, 0x7d, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x48, 0x83, 0xf8, 0xfc, 0x74, 0xe3, 0x48, 0x85, 0xc0, 0x78, 0x24, 0x48, 0x8b, 0x04, 0x24, 0x49, 0x89, 0x06, 0x48, 0x8b, 0x44, 0x24, 0x08, 0x49, 0x89, 0x46, 0x08, 0x48, 0x8b, 0x44, 0x24, 0x10, 0x49, 0x89, 0x46, 0x10, 0x48, 0x8b, 0x44, 0x24, 0x18, 0x49, 0x89, 0x46, 0x18, 0x31, 0xc0, 0x48, 0x83, 0xc4, 0x28, 0x41, 0x5e, 0xc3, 0x48, 0xc7, 0xc0, 0xea, 0xff, 0xff, 0xff, 0xc3]);
+            // rdi=pid, rsi=caller buffer, rdx=capacity (>=32). Private
+            // 32-byte staging: header {version=0x20080522 (V3), pid} + two
+            // data words ZEROED on every attempt. Copied only on rax==0
+            // success; errno interval passes through, other nonzero -EIO.
+            // EINTR retries. pid parked (dword), dest in r14.
+            c.b(&[72,133,255]);
+            c.branch(&[15,136],"bad");
+            c.b(&[72,129,255,255,255,255,127]);
+            c.branch(&[15,135],"bad");
+            c.b(&[72,131,250,32]);
+            c.branch(&[15,130],"bad");
+            c.b(&[65,86,73,137,246,72,131,236,40,137,124,36,32]);
+            c.label("retry");
+            c.b(&[199,4,36,34,5,8,32,139,124,36,32,137,124,36,4,72,199,68,36,8,0,0,0,0,72,199,68,36,16,0,0,0,0,72,199,68,36,24,0,0,0,0,72,137,231,72,141,116,36,8,184,125,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,133,192]);
+            c.branch(&[15,132],"got");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,199,192,251,255,255,255]);
+            c.branch(&[233],"done");
+            c.label("got");
+            c.b(&[72,139,4,36,73,137,6,72,139,68,36,8,73,137,70,8,72,139,68,36,16,73,137,70,16,72,139,68,36,24,73,137,70,24,49,192]);
+            c.label("done");
+            c.b(&[72,131,196,40,65,94,195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
         },
         "__rt_host_eventfd_open"=>{
             // Closed mode 0..3: semaphore bit 0, nonblocking bit 1.

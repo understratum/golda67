@@ -3091,6 +3091,10 @@ fn __std_os_getcpu() -> Result[CpuLocation, int] {
     return Ok(new CpuLocation { cpu: cpu, node: node })
 }
 
+// getcpu: the helper presets its staging to an all-ones sentinel and
+// verifies the kernel overwrote both words, so a fabricated no-write
+// success is -EIO instead of copied stale bytes.
+
 // sysinfo: the 112-byte struct sysinfo. Loads are unsigned fixed point with
 // 16 fractional bits (65536 == 1.00); memory fields are in units of
 // mem_unit bytes; uptime is seconds since boot. The helper stages the whole
@@ -3119,10 +3123,15 @@ fn __std_os_sysinfo() -> Result[SysInfo, int] {
     let status = linux_host_sysinfo(&mut bytes)
     if status < 0 { return Err(status) }
     if status != 0 { return Err(-5) }
-    let uptime_seconds = __std_os_clock_word(&bytes, 0) & 4294967295
-    let load1 = __std_os_clock_word(&bytes, 8) & 4294967295
-    let load5 = __std_os_clock_word(&bytes, 16) & 4294967295
-    let load15 = __std_os_clock_word(&bytes, 24) & 4294967295
+    // uptime is __kernel_long_t and the loads/memory fields are
+    // __kernel_ulong_t: full 64-bit kernel words, exposed as the int bit
+    // pattern without any 32-bit masking (real values are far below 2^63,
+    // so the signed interpretation coincides; masking would silently
+    // truncate legitimate upper halves).
+    let uptime_seconds = __std_os_clock_word(&bytes, 0)
+    let load1 = __std_os_clock_word(&bytes, 8)
+    let load5 = __std_os_clock_word(&bytes, 16)
+    let load15 = __std_os_clock_word(&bytes, 24)
     let total_ram = __std_os_clock_word(&bytes, 32)
     let free_ram = __std_os_clock_word(&bytes, 40)
     let shared_ram = __std_os_clock_word(&bytes, 48)
@@ -3133,7 +3142,12 @@ fn __std_os_sysinfo() -> Result[SysInfo, int] {
     let total_high_memory = __std_os_clock_word(&bytes, 88)
     let free_high_memory = __std_os_clock_word(&bytes, 96)
     let memory_unit = __std_os_clock_word(&bytes, 104) & 4294967295
-    let reserved = (__std_os_clock_word(&bytes, 104) >> 32) & 4294967295
+    // Fail closed on an all-zero record: the helper zeroes its staging, so
+    // a fabricated no-write success arrives here as zeros; a real kernel
+    // never reports total_ram == 0 or mem_unit == 0. Bytes 108..112 are
+    // alignment padding after mem_unit and are never published.
+    if total_ram == 0 or memory_unit == 0 { return Err(-5) }
+    let reserved = 0
     return Ok(new SysInfo {
         uptime_seconds: uptime_seconds, load1: load1, load5: load5, load15: load15,
         total_ram: total_ram, free_ram: free_ram, shared_ram: shared_ram, buffer_ram: buffer_ram,
@@ -3164,6 +3178,7 @@ fn __std_os_times() -> Result[ProcessTimes, int] {
     let mut bytes: [u8; 32] = [u8(0); 32]
     let raw = linux_host_times(&mut bytes)
     if raw >= -4095 and raw <= -1 { return Err(raw) }
+    if raw < 0 { return Err(-5) }
     let user_ticks = __std_os_clock_word(&bytes, 0)
     let system_ticks = __std_os_clock_word(&bytes, 8)
     let children_user_ticks = __std_os_clock_word(&bytes, 16)
@@ -3204,9 +3219,14 @@ fn __std_os_getpriority(which: PriorityWhich, who: int) -> Result[int, int] {
 // encodes class in bits 13..15, an optional hint in bits 3..12 (only
 // meaningful for the idle class) and level in bits 0..2 (0 is the highest
 // level, 7 the lowest); classes are none=0, real-time=1, best-effort=2,
-// idle=3. The host helper rejects impossible successes (class none, or a
-// nonzero hint for a non-idle class) with -EIO before this wrapper decodes
+// idle=3. Raw 0 (class NONE, everything zero) is a legitimate success for
+// an unset target. The host helper rejects impossible successes (NONE
+// with nonzero data, classes 4..7, a nonzero hint for a non-idle class,
+// bits above 15) with -EIO before this wrapper decodes
 // the fields; the wrapper re-checks the class range before converting.
+// Class NONE (0) is legitimate ONLY as raw == 0: an unset PROCESS target
+// (and an aggregate with nothing set) reports exactly 0, while NONE with
+// nonzero data bits is not a kernel outcome and is rejected here too.
 enum IoPrioWhich { Process, ProcessGroup, User }
 enum IoPrioClass { None, RealTime, BestEffort, Idle }
 struct IoPrioInfo { class: IoPrioClass, level: int, hint: int }
@@ -3234,6 +3254,7 @@ fn __std_os_ioprio_get(which: IoPrioWhich, who: int) -> Result[IoPrioInfo, int] 
     if class_code == 3 { class = IoPrioClass::Idle }
     let hint = (raw >> 3) & 1023
     let level = raw & 7
+    if class_code == 0 and raw != 0 { return Err(-5) }
     if class != IoPrioClass::Idle and hint != 0 { return Err(-5) }
     return Ok(new IoPrioInfo { class: class, level: level, hint: hint })
 }
@@ -3262,9 +3283,12 @@ fn __std_os_sched_getscheduler(pid: int) -> Result[SchedPolicyInfo, int] {
     if pid < 0 or pid > 2147483647 { return Err(-22) }
     let raw = linux_host_sched_getscheduler(pid)
     if raw >= -4095 and raw <= -1 { return Err(raw) }
-    if raw < 0 or raw > 1073742463 { return Err(-5) }
+    // Full-mask validation: only SCHED_RESET_ON_FORK (bit 30) may accompany
+    // the policy code. Masking alone would accept raw 65536 as policy 0 or
+    // any stray high bit; the complement of 0x40000007 is -1073741832.
+    if (raw & -1073741832) != 0 { return Err(-5) }
     let reset_on_fork = if ((raw & 1073741824) != 0) { 1 } else { 0 }
-    let code = raw & 65535
+    let code = raw & 7
     if not __std_os_sched_policy_valid(code) { return Err(-5) }
     let policy = __std_os_sched_policy_of(code)
     return Ok(new SchedPolicyInfo { policy: policy, reset_on_fork: reset_on_fork })
@@ -3283,7 +3307,13 @@ fn __std_os_sched_getparam(pid: int) -> Result[int, int] {
     let status = linux_host_sched_getparam(pid, &mut bytes)
     if status < 0 { return Err(status) }
     if status != 0 { return Err(-5) }
-    return Ok(__std_os_clock_word(&bytes, 0))
+    // sched_priority is a signed int: decode exactly its 32 bits with sign
+    // extension (the helper's staged upper qword bytes are not part of the
+    // field). A negative priority is not a kernel outcome.
+    let mut priority = __std_os_clock_word(&bytes, 0) & 4294967295
+    if priority >= 2147483648 { priority = priority - 4294967296 }
+    if priority < 0 { return Err(-5) }
+    return Ok(priority)
 }
 
 // sched_get_priority_min / sched_get_priority_max: the static priority
@@ -3329,17 +3359,28 @@ fn __std_os_sched_rr_get_interval(pid: int) -> Result[Timespec, int] {
     let seconds = __std_os_clock_word(&bytes, 0)
     let nanoseconds = __std_os_clock_word(&bytes, 8)
     if seconds < 0 or nanoseconds < 0 or nanoseconds >= 1000000000 { return Err(-5) }
+    // A zero quantum is never a kernel outcome (RR/FIFO quanta are
+    // positive; other policies report the default slice), so an all-zero
+    // record means the staging was never written: fail closed.
+    if seconds == 0 and nanoseconds == 0 { return Err(-5) }
     return Ok(new Timespec { seconds: seconds, nanoseconds: nanoseconds })
 }
 
 // sched_getattr: the versioned struct sched_attr. The facade always
-// requests the current 56-byte form with flags=0 and decodes only fields
-// that form guarantees: size, policy, flags, nice, priority, util_min,
-// util_max and the deadline/runtime/period trio. deadline/runtime/period
-// are nanoseconds (u64), util_min/util_max are parts per million
-// (0..=1024 maps to 0..=100% CPU). The kernel caps its size report at 56,
-// so util fields beyond a 48-byte request are never read here. Reserved
-// bytes (already_zero check) must be zero, as must the request flags.
+// requests the current 56-byte form with flags=0 in the REQUEST and decodes
+// only fields that form guarantees: size, policy, flags, nice, priority,
+// util_min, util_max and the deadline/runtime/period trio.
+// deadline/runtime/period are nanoseconds (u64), util_min/util_max are
+// parts per million (0..=1024 maps to 0..=100% CPU). Size policy: kernels
+// report min(requested, their struct size) — 48 for pre-util kernels
+// (SCHED_ATTR_SIZE_VER0: util bytes then stay zero from the helper's
+// zeroed staging and are reported as 0, i.e. "not provided") or 56 —
+// anything outside [48, 56] (including 0 from a fabricated no-write
+// success) is -EIO. Flags policy: the RETURNED flags may legitimately be
+// nonzero (SCHED_RESET_ON_FORK and friends are UAPI bits); any bit outside
+// SCHED_FLAG_ALL (0x7F) is an unknown future flag and fails closed with
+// -EIO rather than being silently dropped. nice is a signed i32 at offset
+// 16 (sign-extended; the u32 priority at offset 20 is a separate field).
 struct SchedAttr {
     size: int,
     policy: SchedPolicy,
@@ -3360,13 +3401,15 @@ fn __std_os_sched_getattr(pid: int) -> Result[SchedAttr, int] {
     if status < 0 { return Err(status) }
     if status != 0 { return Err(-5) }
     let size = __std_os_clock_word(&bytes, 0) & 4294967295
-    if size != 56 { return Err(-5) }
+    if size < 48 or size > 56 { return Err(-5) }
     let policy_code = __std_os_clock_word(&bytes, 4) & 4294967295
     if not __std_os_sched_policy_valid(policy_code) { return Err(-5) }
     let policy = __std_os_sched_policy_of(policy_code)
     let flags = __std_os_clock_word(&bytes, 8)
-    if flags != 0 { return Err(-5) }
-    let nice = __std_os_clock_word(&bytes, 16)
+    if (flags & -128) != 0 { return Err(-5) }
+    let nice_word = __std_os_clock_word(&bytes, 16) & 4294967295
+    let mut nice = nice_word
+    if nice >= 2147483648 { nice = nice - 4294967296 }
     let priority = __std_os_clock_word(&bytes, 20) & 4294967295
     let runtime_ns = __std_os_clock_word(&bytes, 24)
     let deadline_ns = __std_os_clock_word(&bytes, 32)

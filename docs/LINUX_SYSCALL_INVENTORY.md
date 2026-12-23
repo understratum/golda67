@@ -392,7 +392,7 @@ ABI или ветка была протестирована. Детальные 
 | `RT_SIGTIMEDWAIT` | 128 | 137 | 137 | P | Signal operations: typed masks/process identity and async-signal safety | — | design |
 | `RT_TGSIGQUEUEINFO` | 297 | 240 | 240 | P | Signal operations: typed masks/process identity and async-signal safety | — | design |
 | `SCHED_GETAFFINITY` | 204 | 123 | 123 | I | scheduler worker count | x86 | S |
-| `SCHED_GETATTR` | 315 | 275 | 275 | W | std.os.sched_getattr (56-byte sched_attr, flags=0, EINTR retry) | x86 | Q |
+| `SCHED_GETATTR` | 315 | 275 | 275 | W | std.os.sched_getattr (56-byte request flags=0; sign-extended i32 nice; returned SCHED_FLAG_ALL flags accepted, unknown bits -EIO; reported size 48..56; EINTR retry) | x86 | Q |
 | `SCHED_GETPARAM` | 143 | 121 | 121 | W | std.os.sched_getparam (4-byte priority record, private staging, EINTR retry) | x86 | Q |
 | `SCHED_GETSCHEDULER` | 145 | 120 | 120 | W | std.os.sched_getscheduler (SchedPolicy closed set, reset_on_fork int 0/1, EINTR retry) | x86 | Q |
 | `SCHED_GET_PRIORITY_MAX` | 146 | 125 | 125 | W | std.os.sched_get_priority_max (SchedPolicy closed set, EINTR retry) | x86 | Q |

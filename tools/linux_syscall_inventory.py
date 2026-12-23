@@ -114,7 +114,7 @@ PATHS = {
  'SCHED_GET_PRIORITY_MAX': ('W', 'std.os.sched_get_priority_max (SchedPolicy closed set, EINTR retry)', 'x86', 'Q'),
  'SCHED_GET_PRIORITY_MIN': ('W', 'std.os.sched_get_priority_min (SchedPolicy closed set, EINTR retry)', 'x86', 'Q'),
  'SCHED_RR_GET_INTERVAL': ('W', 'std.os.sched_rr_get_interval (validated Timespec, EINTR retry)', 'x86', 'Q'),
- 'SCHED_GETATTR': ('W', 'std.os.sched_getattr (56-byte sched_attr, flags=0, EINTR retry)', 'x86', 'Q'),
+ 'SCHED_GETATTR': ('W', 'std.os.sched_getattr (56-byte request flags=0; sign-extended i32 nice; returned SCHED_FLAG_ALL flags accepted, unknown bits -EIO; reported size 48..56; EINTR retry)', 'x86', 'Q'),
  'CAPGET': ('W', 'std.os.capget (version 3, 64 capabilities, EINTR retry)', 'x86', 'Q'),
 }
 

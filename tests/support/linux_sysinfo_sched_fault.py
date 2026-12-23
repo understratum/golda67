@@ -9,7 +9,8 @@ is selected with `--syscall N`. Modes:
   second (real) call. This checks the declared retry policy only — it does
   not reproduce kernel signal delivery: a skipped syscall has no kernel
   side effects, unlike a signal arriving mid-syscall.
-* `--poke-bytes=N --return-n=M` — the first matching call is skipped; the
+* `--poke-bytes=N --return-n=M` (or `--poke-hex=HEX`, same return
+  handling) — the first matching call is skipped; the
   first N bytes of the helper's private staging record are overwritten with
   the known pattern b[i] = i + 1 via POKEDATA (buffer register below), and
   the call "returns" M. This gives a deterministic record for the facade
@@ -20,6 +21,16 @@ is selected with `--syscall N`. Modes:
 * `--count-only` — nothing is injected: the report only counts syscalls
   that actually reached the kernel, which proves that locally rejected
   arguments never issue one.
+* `--fake-return=N` — the first matching call is skipped and returns N
+  (e.g. -38 ENOSYS, -16, -17, -4095, -4096, or a fabricated success such
+  as ioprio raw 0). The poke modes above are the record-carrying variant;
+  `--poke-hex=HEX` pokes explicit record bytes instead of the i+1 pattern.
+* `--seccomp-syscall=N` — no ptrace: fork a child that installs a seccomp
+  filter returning ERRNO|0 for syscall N (a fabricated success that never
+  writes anything) and execs the program. This exercises the helpers'
+  no-write behaviour (zeroed/sentinel staging) against a real filter
+  rather than a tracer. The report counts it as one injected, zero
+  executed calls.
 
 Buffer register holding the kernel record pointer per syscall (the host
 helpers stage privately, so this is the helper's stack record, never the
@@ -55,6 +66,14 @@ def ptrace(request, pid, data=0):
     return result
 
 
+def peek(pid, addr):
+    # PEEKDATA returns the word in rax; ctypes c_long holds it, but the
+    # ptrace return type c_long makes -1 ambiguous — error paths here are
+    # fatal anyway (we only peek live child memory we just stopped).
+    result = libc.ptrace(2, pid, ctypes.c_void_p(addr), None)
+    return result & 0xFFFFFFFFFFFFFFFF
+
+
 def poke(pid, addr, word):
     result = libc.ptrace(5, pid, ctypes.c_void_p(addr), ctypes.c_ulonglong(word))
     if result == -1:
@@ -78,27 +97,87 @@ count_only = '--count-only' in args
 args = [a for a in args if a != '--count-only']
 target = None
 poke_bytes = None
+poke_hex = None
 return_n = None
+fake_return_arg = None
+seccomp_syscall = None
 rest = []
 for arg in args:
     if arg.startswith('--syscall='):
         target = int(arg.split('=', 1)[1])
     elif arg.startswith('--poke-bytes='):
         poke_bytes = int(arg.split('=', 1)[1])
+    elif arg.startswith('--poke-hex='):
+        poke_hex = bytes.fromhex(arg.split('=', 1)[1])
     elif arg.startswith('--return-n='):
         return_n = int(arg.split('=', 1)[1])
+    elif arg.startswith('--fake-return='):
+        fake_return_arg = int(arg.split('=', 1)[1])
+    elif arg.startswith('--seccomp-syscall='):
+        seccomp_syscall = int(arg.split('=', 1)[1])
     else:
         rest.append(arg)
 args = rest
+report, executable = args
+if seccomp_syscall is not None:
+    if seccomp_syscall not in NAMES:
+        raise SystemExit(f'--seccomp-syscall must be one of {sorted(NAMES)}')
+    if count_only or poke_bytes is not None or poke_hex is not None or \
+            return_n is not None or fake_return_arg is not None or target is not None:
+        raise SystemExit('--seccomp-syscall cannot be combined with other modes')
+    # Fork a child that installs SECCOMP_RET_ERRNO|0 for the target number
+    # (a fabricated success that executes nothing and writes nothing),
+    # then execs. The parent only reports the exit code.
+    class SockFilter(ctypes.Structure):
+        _fields_ = [('code', ctypes.c_ushort), ('jt', ctypes.c_ubyte),
+                    ('jf', ctypes.c_ubyte), ('k', ctypes.c_uint)]
+
+    class SockFprog(ctypes.Structure):
+        _fields_ = [('len', ctypes.c_ushort), ('filter', ctypes.POINTER(SockFilter))]
+
+    BPF_LD, BPF_W, BPF_ABS = 0x00, 0x00, 0x20
+    BPF_JMP, BPF_JEQ, BPF_K = 0x05, 0x10, 0x00
+    BPF_RET = 0x06
+    RET_ERRNO0 = 0x00050000
+    RET_ALLOW = 0x7FFF0000
+    AUDIT_ARCH_X86_64 = 0xC000003E
+    prog_filter = (SockFilter * 6)(
+        SockFilter(BPF_LD | BPF_W | BPF_ABS, 0, 0, 4),                    # arch
+        SockFilter(BPF_JMP | BPF_JEQ | BPF_K, 0, 3, AUDIT_ARCH_X86_64),   # != -> ALLOW
+        SockFilter(BPF_LD | BPF_W | BPF_ABS, 0, 0, 0),                    # nr
+        SockFilter(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, seccomp_syscall),     # == -> ERRNO0
+        SockFilter(BPF_RET | BPF_K, 0, 0, RET_ERRNO0),
+        SockFilter(BPF_RET | BPF_K, 0, 0, RET_ALLOW),
+    )
+    prog = SockFprog(6, prog_filter)
+    pid = os.fork()
+    if pid == 0:
+        if libc.prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
+            os._exit(125)
+        if libc.syscall(317, 1, 0, ctypes.byref(prog)) != 0:  # seccomp SET_MODE_FILTER
+            os._exit(126)
+        os.execv(executable, [executable])
+        os._exit(127)
+    _, status = os.waitpid(pid, 0)
+    code = os.waitstatus_to_exitcode(status)
+    sname = NAMES[seccomp_syscall]
+    with open(report, 'w', encoding='utf-8') as output:
+        json.dump({'calls': {sname: 0}, 'injected': {sname: 1}, 'exit': code}, output)
+    sys.exit(code if code >= 0 else 128 - code)
 if target not in NAMES:
     raise SystemExit(f'--syscall must be one of {sorted(NAMES)}')
+if poke_hex is not None:
+    if target not in BUFFER_REG:
+        raise SystemExit(f'syscall {target} has no buffer to poke')
+    poke_bytes = len(poke_hex)
 if poke_bytes is not None and target not in BUFFER_REG:
     raise SystemExit(f'syscall {target} has no buffer to poke')
-if poke_bytes is not None and return_n is None:
-    raise SystemExit('--poke-bytes requires --return-n')
-if count_only and (poke_bytes is not None or return_n is not None):
+if poke_bytes is not None and return_n is None and fake_return_arg is None:
+    raise SystemExit('--poke-bytes/--poke-hex requires --return-n or --fake-return')
+if return_n is not None and fake_return_arg is not None:
+    raise SystemExit('--return-n and --fake-return are mutually exclusive')
+if count_only and (poke_bytes is not None or return_n is not None or fake_return_arg is not None):
     raise SystemExit('--count-only cannot be combined with an injection mode')
-report, executable = args
 pid = os.fork()
 if pid == 0:
     ptrace(0, 0)  # TRACEME
@@ -140,12 +219,22 @@ try:
                         if poke_bytes is not None:
                             buf = getattr(regs, BUFFER_REG[target])
                             for offset in range(0, poke_bytes, 8):
-                                word = int.from_bytes(
-                                    bytes(offset + k + 1 for k in range(min(8, poke_bytes - offset))),
-                                    'little')
+                                tail = min(8, poke_bytes - offset)
+                                if poke_hex is not None:
+                                    chunk = poke_hex[offset:offset + tail]
+                                    if tail < 8:  # keep bytes past the poke
+                                        orig = peek(pid, buf + offset).to_bytes(8, 'little')
+                                        chunk = chunk + orig[tail:]
+                                    word = int.from_bytes(chunk, 'little')
+                                else:
+                                    word = int.from_bytes(
+                                        bytes(offset + k + 1 for k in range(tail)),
+                                        'little')
                                 poke(pid, buf + offset, word)
                         if return_n is not None:
                             fake_return = return_n
+                        elif fake_return_arg is not None:
+                            fake_return = fake_return_arg
                         regs.orig_rax = 0xffffffffffffffff
                         ptrace(13, pid, ctypes.byref(regs))  # SETREGS
             else:
