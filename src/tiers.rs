@@ -79,8 +79,17 @@ pub fn optimize_program_with_tier(
     pgo_weights: Option<&HashMap<String, u64>>,
 ) -> Result<SuperoptReport, crate::diag::Diagnostic> {
     crate::sir_verify::verify_program(prog)?;
-    reject_scoped_optimization(prog)?;
     let mut total_report = std::mem::take(&mut prog.report);
+    // A program that passes mandatory verification but still trips the
+    // independent scoped fence contains reserved metadata or operations.
+    // Preserve it by identity at every tier: no transformation, cache
+    // insert, inlining or string/symbol rewrite may touch the snapshot, so
+    // worker binding and effect ordering survive by construction. Forged
+    // SIR never reaches this branch — verification already rejected it.
+    if reject_scoped_optimization(prog).is_err() {
+        prog.report = total_report.clone();
+        return Ok(total_report);
+    }
     if tier == OptTier::O0 {
         prog.report = total_report.clone();
         return Ok(total_report);

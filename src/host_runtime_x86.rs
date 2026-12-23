@@ -54,6 +54,356 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.label("invalid");
             c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -EINVAL
         }
+        "__rt_scope_clone_pidfd_registered"=>{
+            // Experimental internal primitive, NOT a source intrinsic and NOT
+            // used by the existing scope. rdi points to an exclusive private
+            // empty qword PID slot, rsi to a disjoint private qword initialized
+            // to -1 for a pidfd. clone(CLONE_PIDFD|SIGCHLD, NULL, &fd, NULL,
+            // NULL) obtains identity atomically with child creation; unlike a
+            // later pidfd_open(pid), there is no reaping/reuse window between
+            // creating the child and acquiring its handle. This assumes the
+            // caller owns both slots and prevents unrelated closes/reuse.
+            // On success parent records PID first and also preserves any
+            // nonnegative fd before validating the PID; child returns zero
+            // without writing its private copy of the slots. An impossible
+            // PID or unwritten/invalid fd returns -EIO but keeps every known
+            // resource recorded: it is unresolved and MUST NOT be forgotten.
+            // Errors leave the slots untouched. No retry/fallback after error.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x40,0xf6,0xc7,7]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x40,0xf6,0xc6,7]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x48,0x39,0xf7]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x48,0x83,0x3f,0]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x48,0x83,0x3e,0xff]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x48,0x83,0xec,24]);
+            c.b(&[0x48,0x89,0x3c,0x24,0x48,0x89,0x74,0x24,8]); // save slots
+            c.b(&[0xc7,0x44,0x24,16,0xff,0xff,0xff,0xff]); // fd sentinel
+            c.b(&[0xbf,0x11,0x10,0,0,0x31,0xf6,0x48,0x8d,0x54,0x24,16]);
+            c.b(&[0x45,0x31,0xd2,0x45,0x31,0xc0,0xb8,56,0,0,0,0x0f,0x05]);
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x8e],"done");
+            c.b(&[0x48,0x8b,0x14,0x24,0x48,0x89,0x02]); // record PID first
+            c.b(&[0x8b,0x54,0x24,16,0x85,0xd2]);c.branch(&[0x0f,0x88],"unresolved");
+            c.b(&[0x48,0x8b,0x4c,0x24,8,0x48,0x89,0x11]); // preserve any nonnegative fd
+            c.b(&[0x48,0x3d,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"unresolved"); // impossible wide PID
+            c.branch(&[0xe9],"done");
+            c.label("unresolved");c.b(&[0x48,0xc7,0xc0,0xfb,0xff,0xff,0xff]);
+            c.label("done");c.b(&[0x48,0x83,0xc4,24,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_scope_wait_pidfd_exact"=>{
+            // Internal experiment: rdi=owned live pidfd, rsi=registered PID.
+            // waitid(P_PIDFD,fd,&private_siginfo,WEXITED,NULL) binds waiting to
+            // a kernel object rather than a recyclable integer. The caller
+            // must prove this fd is the clone-time fd for this child, remains
+            // open and exclusive throughout the call, and prevents SIGCHLD
+            // auto-reaping. waitid ECHILD from a competing reaper is failure,
+            // never a successful join. We do not close or consume the fd here.
+            // Zero means exact normal exit status 0; -EIO means an abnormal,
+            // incomplete or malformed result and MUST be treated as unknown
+            // lifecycle by callers. Other errors are returned unchanged.
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x48,0x83,0xfe,1]);c.branch(&[0x0f,0x8c],"invalid");
+            c.b(&[0x48,0x81,0xfe,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x8f],"invalid");
+            c.b(&[0x53,0x41,0x54,0x48,0x81,0xec,0x88,0,0,0]);
+            c.b(&[0x48,0x89,0xfb,0x49,0x89,0xf4]); // fd, expected pid
+            c.label("retry");
+            // All inspected fields begin invalid on every attempt, including
+            // EINTR: untouched or partial synthetic success cannot join.
+            c.b(&[0xc7,0x04,0x24,0,0,0,0,0xc7,0x44,0x24,8,0,0,0,0]);
+            c.b(&[0xc7,0x44,0x24,16,0,0,0,0,0xc7,0x44,0x24,24,0xff,0xff,0xff,0xff]);
+            c.b(&[0xbf,3,0,0,0,0x48,0x89,0xde,0x48,0x89,0xe2]);
+            c.b(&[0x41,0xba,4,0,0,0,0x45,0x31,0xc0,0xb8,247,0,0,0,0x0f,0x05]);
+            c.b(&[0x48,0x83,0xf8,0xfc]);c.branch(&[0x0f,0x84],"retry");
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x88],"done");
+            c.branch(&[0x0f,0x85],"bad"); // waitid success is exactly zero
+            c.b(&[0x83,0x3c,0x24,17]);c.branch(&[0x0f,0x85],"bad"); // si_signo
+            c.b(&[0x83,0x7c,0x24,8,1]);c.branch(&[0x0f,0x85],"bad"); // CLD_EXITED
+            c.b(&[0x44,0x39,0x64,0x24,16]);c.branch(&[0x0f,0x85],"bad"); // exact si_pid
+            c.b(&[0x83,0x7c,0x24,24,0]);c.branch(&[0x0f,0x85],"bad"); // status 0
+            c.b(&[0x31,0xc0]);c.branch(&[0xe9],"done");
+            c.label("bad");c.b(&[0x48,0xc7,0xc0,0xfb,0xff,0xff,0xff]);
+            c.label("done");c.b(&[0x48,0x81,0xc4,0x88,0,0,0,0x41,0x5c,0x5b,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_scope_wait_pidfd_all"=>{
+            // Experimental only, not connected to a scope or a source API.
+            // rdi is an exclusive private array of <=64 pairs (PID, pidfd),
+            // rsi is the number of pairs. PID zero denotes no pending wait;
+            // its descriptor, including fd 0, is still owned by the caller.
+            // Every nonzero pair must be the uniquely owned clone-time handle
+            // for that exact child. Pairs must not alias, duplicate a child or
+            // descriptor, or be concurrently changed. This routine neither
+            // proves those preconditions nor closes any descriptors.
+            // Clear only exact zero-status joins; retain *both* fields on any
+            // failure because waitid may have consumed an abnormal/mismatched
+            // event. Continue through later pairs and report the first error.
+            // An error/retained pair is unknown, not a retry or cleanup permit.
+            c.b(&[0x48,0x83,0xfe,64]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x84],"empty");
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x40,0xf6,0xc7,7]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x53,0x41,0x54,0x41,0x55,0x41,0x56,0x48,0x83,0xec,8]);
+            c.b(&[0x49,0x89,0xfc,0x49,0x89,0xf5,0x31,0xdb,0x45,0x31,0xf6]);
+            c.label("next");
+            c.b(&[0x4c,0x39,0xeb]);c.branch(&[0x0f,0x83],"done");
+            c.b(&[0x49,0x8b,0x34,0x24,0x48,0x85,0xf6]);c.branch(&[0x0f,0x84],"advance");
+            c.b(&[0x49,0x8b,0x7c,0x24,8]); // pidfd, PID
+            c.branch(&[0xe8],"wait_one");
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"error");
+            c.b(&[0x49,0xc7,0x04,0x24,0,0,0,0]); // joined, fd still owned
+            c.branch(&[0xe9],"advance");
+            c.label("error");c.b(&[0x4d,0x85,0xf6]);c.branch(&[0x0f,0x85],"advance");
+            c.b(&[0x49,0x89,0xc6]);
+            c.label("advance");c.b(&[0x49,0x83,0xc4,16,0x48,0xff,0xc3]);c.branch(&[0xe9],"next");
+            c.label("done");c.b(&[0x4c,0x89,0xf0,0x48,0x83,0xc4,8,0x41,0x5e,0x41,0x5d,0x41,0x5c,0x5b,0xc3]);
+            c.label("empty");c.b(&[0x31,0xc0,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("wait_one");c.b(&helper("__rt_scope_wait_pidfd_exact"));
+        }
+        "__rt_scope_close_pidfds"=>{
+            // Internal descriptor cleanup for the pidfd composition: rdi is an
+            // exclusive private array of <=64 (PID, fd) pairs, rsi the count.
+            // Contract: only reached after every join succeeded, so every PID
+            // slot is zero; fd slots are -1 (closed/never open) or owned
+            // clone-time descriptors in 0..INT_MAX. The whole table is
+            // validated before anything is closed, so a forged record never
+            // causes a partial cleanup or closes an out-of-range number.
+            // Each open descriptor is closed exactly once and its slot reset
+            // to -1 only when close reports exactly zero; on any close error
+            // the slot is retained (Linux may already have released the
+            // descriptor, so retrying could close an unrelated reused number)
+            // and the first error is returned. This helper cannot prove the
+            // descriptors were never closed or replaced by unrelated code.
+            c.b(&[0x48,0x83,0xfe,64]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x84],"empty");
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x40,0xf6,0xc7,7]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x53,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57]);
+            c.b(&[0x49,0x89,0xfc,0x49,0x89,0xf5,0x31,0xdb,0x45,0x31,0xf6]);
+            c.label("validate");
+            c.b(&[0x4c,0x39,0xeb]);c.branch(&[0x0f,0x83],"close_pass");
+            c.b(&[0x49,0x8d,0x04,0xdc,0x48,0x8d,0x04,0xd8]); // rax = pair base
+            c.b(&[0x48,0x83,0x38,0]);c.branch(&[0x0f,0x85],"invalid_saved"); // PID must be zero
+            c.b(&[0x48,0x8b,0x50,8]); // rdx = fd slot
+            c.b(&[0x48,0x83,0xfa,0xff]);c.branch(&[0x0f,0x84],"validated");
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x88],"invalid_saved");
+            c.b(&[0x48,0x81,0xfa,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"invalid_saved");
+            c.label("validated");
+            c.b(&[0x48,0xff,0xc3]);c.branch(&[0xe9],"validate");
+            c.label("close_pass");
+            c.b(&[0x31,0xdb]);
+            c.label("close_loop");
+            c.b(&[0x4c,0x39,0xeb]);c.branch(&[0x0f,0x83],"done");
+            c.b(&[0x49,0x8d,0x04,0xdc,0x48,0x8d,0x04,0xd8]);
+            c.b(&[0x48,0x8b,0x78,8]); // rdi = fd
+            c.b(&[0x48,0x83,0xff,0xff]);c.branch(&[0x0f,0x84],"close_next");
+            c.b(&[0xb8,3,0,0,0,0x0f,0x05]); // close
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"close_error");
+            c.b(&[0x49,0x8d,0x04,0xdc,0x48,0x8d,0x04,0xd8]);
+            c.b(&[0x48,0xc7,0x40,8,0xff,0xff,0xff,0xff]); // slot reset only on exact zero
+            c.label("close_next");
+            c.b(&[0x48,0xff,0xc3]);c.branch(&[0xe9],"close_loop");
+            c.label("close_error");
+            c.b(&[0x4d,0x85,0xf6]);c.branch(&[0x0f,0x85],"close_next"); // first error wins
+            c.b(&[0x49,0x89,0xc6]);c.branch(&[0xe9],"close_next");
+            c.label("done");
+            c.b(&[0x4c,0x89,0xf0]);
+            c.label("epilogue");
+            c.b(&[0x41,0x5f,0x41,0x5e,0x41,0x5d,0x41,0x5c,0x5b,0xc3]);
+            c.label("empty");c.b(&[0x31,0xc0,0xc3]);
+            c.label("invalid_saved");
+            c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff]);c.branch(&[0xe9],"epilogue");
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_scope_start_workers_pidfd"=>{
+            // Internal scheduler building block, clone-time pidfd sibling of
+            // __rt_scope_start_workers: rdi=exclusive private pair table
+            // (PID, fd) stride 16, rsi=count <= 64, rdx=verified worker
+            // entry, rcx=live shared owner. Every pair must initially be
+            // PID zero and fd -1. Current SIGCHLD disposition is checked
+            // before cloning, but the caller must rule out later changes and
+            // competing reapers. A successful parent clone records both the
+            // PID and the clone-time descriptor before starting the next
+            // worker; the child never inherits its own new descriptor and
+            // returns zero without touching its private copy of the table
+            // (later workers do inherit earlier workers' descriptors - the
+            // caller's confinement argument must account for that). On clone
+            // error return -errno and retain all successful pairs; the caller
+            // MUST join and close those pairs before releasing the owner.
+            // The startup gate, parent-liveness polling and callback ABI are
+            // identical to the fork variant; none of the proofs are provided
+            // here.
+            c.b(&[0x48,0x83,0xfe,64]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x40,0xf6,0xc7,7]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x48,0x85,0xc9]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x48,0xf7,0xc1,0xff,0x0f,0,0]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x53,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0x48,0x83,0xec,32]);
+            c.b(&[0x49,0x89,0xfc,0x49,0x89,0xf5,0x49,0x89,0xd6,0x49,0x89,0xcf,0x31,0xdb]);
+            c.label("validate_slots");
+            c.b(&[0x4c,0x39,0xeb]);c.branch(&[0x0f,0x83],"start");
+            c.b(&[0x49,0x8d,0x3c,0xdc]); // rdi = base + i*8
+            c.b(&[0x48,0x83,0x7c,0xdf,0,0]);c.branch(&[0x0f,0x85],"invalid_saved"); // PID == 0
+            c.b(&[0x48,0x83,0x7c,0xdf,8,0xff]);c.branch(&[0x0f,0x85],"invalid_saved"); // fd == -1
+            c.b(&[0x48,0xff,0xc3]);c.branch(&[0xe9],"validate_slots");
+            c.label("start");
+            c.branch(&[0xe8],"sigchld_safe");c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"done");
+            c.b(&[0xb8,39,0,0,0,0x0f,0x05,0x48,0x85,0xc0]); // exact starting parent PID
+            c.branch(&[0x0f,0x88],"done");c.branch(&[0x0f,0x84],"invalid_saved");
+            c.b(&[0x48,0x89,0x04,0x24]); // parent PID at [rsp]
+            c.b(&[0x48,0xc7,0x44,0x24,8,0,0,0,0,0x48,0xc7,0x44,0x24,16,0x80,0x96,0x98,0]); // 10ms timespec
+            c.b(&[0x41,0xc7,0x47,4,0,0,0,0,0x31,0xdb]); // private gate = PENDING
+            c.label("next");
+            c.b(&[0x4c,0x39,0xeb]);c.branch(&[0x0f,0x83],"success");
+            c.b(&[0x49,0x8d,0x3c,0xdc,0x48,0x8d,0x3c,0xdf,0x48,0x8d,0x77,0x08]); // pair PID slot (i*16), fd slot (+8)
+            c.branch(&[0xe8],"registered_clone");
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x88],"abort_start");
+            c.branch(&[0x0f,0x84],"worker");
+            c.b(&[0x48,0xff,0xc3]);c.branch(&[0xe9],"next");
+            c.label("worker"); // acquire observes parent publication on x86 TSO
+            c.b(&[0x41,0x8b,0x47,4,0x85,0xc0]);c.branch(&[0x0f,0x85],"gate_open");
+            // FUTEX_WAIT on the private protocol word, but shared between
+            // processes (no PRIVATE flag); relative 10ms timeout bounds how
+            // long a lost/failed wake delays a parent-liveness check.
+            c.b(&[0x49,0x8d,0x7f,4,0x31,0xf6,0x31,0xd2,0x4c,0x8d,0x54,0x24,8,0xb8,202,0,0,0,0x0f,0x05]);
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x84],"check_parent");
+            for errno in [4u8,11u8,110u8] { // EINTR, EAGAIN, ETIMEDOUT
+                c.b(&[0x48,0x83,0xf8,0u8.wrapping_sub(errno)]);c.branch(&[0x0f,0x84],"check_parent");
+            }
+            c.branch(&[0xe9],"worker_failed");
+            c.label("check_parent");
+            c.b(&[0xb8,110,0,0,0,0x0f,0x05,0x48,0x3b,0x04,0x24]); // getppid; compare original parent
+            c.branch(&[0x0f,0x85],"worker_failed");c.branch(&[0xe9],"worker");
+            c.label("gate_open");c.b(&[0x83,0xf8,1]);c.branch(&[0x0f,0x84],"invoke_worker");
+            c.b(&[0x83,0xf8,2]);c.branch(&[0x0f,0x84],"worker_abort");
+            c.branch(&[0xe9],"worker_failed");
+            c.label("invoke_worker");c.b(&[0x4c,0x89,0xff,0x48,0x89,0xde,0x41,0xff,0xd6]); // callback(owner,index)
+            c.b(&[0x48,0x85,0xc0,0x40,0x0f,0x95,0xc7,0x40,0x0f,0xb6,0xff]);
+            c.branch(&[0xe9],"worker_exit");
+            c.label("worker_failed");c.b(&[0xbf,1,0,0,0]);c.branch(&[0xe9],"worker_exit");
+            c.label("worker_abort");c.b(&[0x31,0xff]); // ABORT is not a worker error
+            c.label("worker_exit");
+            c.b(&[0xb8,231,0,0,0,0x0f,0x05,0x0f,0x0b]); // child never returns to parent flow
+            c.label("abort_start");
+            c.b(&[0x49,0x89,0xc5,0x41,0xc7,0x47,4,2,0,0,0]); // save clone error; publish ABORT
+            c.branch(&[0xe8],"wake_gate");c.b(&[0x4c,0x89,0xe8]);c.branch(&[0xe9],"done");
+            c.label("success");c.b(&[0x41,0xc7,0x47,4,1,0,0,0]); // publish RUN
+            c.branch(&[0xe8],"wake_gate");c.b(&[0x31,0xc0]);c.branch(&[0xe9],"done");
+            c.label("invalid_saved");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff]);
+            c.label("done");c.b(&[0x48,0x83,0xc4,32,0x41,0x5f,0x41,0x5e,0x41,0x5d,0x41,0x5c,0x5b,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("registered_clone");c.b(&helper("__rt_scope_clone_pidfd_registered"));
+            c.label("sigchld_safe");c.b(&helper("__rt_scope_sigchld_safe"));
+            c.label("wake_gate");
+            // Shared FUTEX_WAKE; even an injected error cannot lose the gate
+            // publication because worker waits have bounded timeouts.
+            c.b(&[0x49,0x8d,0x7f,4,0xbe,1,0,0,0,0xba,0xff,0xff,0xff,0x7f,0x45,0x31,0xd2,0xb8,202,0,0,0,0x0f,0x05,0xc3]);
+        }
+        "__rt_scope_run_joined_pidfd"=>{
+            // Internal structured pidfd composition: rdi=exclusive private
+            // pair table (PID zero, fd -1), rsi=count <= 64, rdx=verified
+            // callback, rcx=live owner. After any partial start, join every
+            // registered child through its clone-time descriptor and only
+            // then close all descriptors of the exactly joined pairs. Return
+            // the start error if join+close succeed, otherwise the first join
+            // or close error. On a join error nothing is closed and every
+            // pair is retained (an consumed abnormal/mismatched event is an
+            // unknown lifecycle, never a retry or cleanup permit). The owner
+            // is never unmapped by this helper. The lexical ownership,
+            // callback and process-confinement proof is NOT implemented here.
+            c.b(&[0x48,0x83,0xfe,64]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x40,0xf6,0xc7,7]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x48,0x85,0xc9]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x48,0xf7,0xc1,0xff,0x0f,0,0]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x53,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57]);
+            c.b(&[0x49,0x89,0xfc,0x49,0x89,0xf5,0x49,0x89,0xd6,0x49,0x89,0xcf,0x31,0xdb]);
+            c.label("validate_slots");
+            c.b(&[0x4c,0x39,0xeb]);c.branch(&[0x0f,0x83],"start");
+            c.b(&[0x49,0x8d,0x3c,0xdc]);
+            c.b(&[0x48,0x83,0x7c,0xdf,0,0]);c.branch(&[0x0f,0x85],"invalid_saved");
+            c.b(&[0x48,0x83,0x7c,0xdf,8,0xff]);c.branch(&[0x0f,0x85],"invalid_saved");
+            c.b(&[0x48,0xff,0xc3]);c.branch(&[0xe9],"validate_slots");
+            c.label("start");
+            c.b(&[0x4c,0x89,0xe7,0x4c,0x89,0xee,0x4c,0x89,0xf2,0x4c,0x89,0xf9]);
+            c.branch(&[0xe8],"start_workers");c.b(&[0x49,0x89,0xc6]); // preserve start result
+            c.b(&[0x4c,0x89,0xe7,0x4c,0x89,0xee]);c.branch(&[0xe8],"wait_all");
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"done");
+            c.b(&[0x4c,0x89,0xe7,0x4c,0x89,0xee]);c.branch(&[0xe8],"close");
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"done");
+            c.b(&[0x4c,0x89,0xf0]);c.branch(&[0xe9],"done");
+            c.label("invalid_saved");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff]);
+            c.label("done");c.b(&[0x41,0x5f,0x41,0x5e,0x41,0x5d,0x41,0x5c,0x5b,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("start_workers");c.b(&helper("__rt_scope_start_workers_pidfd"));
+            c.label("wait_all");c.b(&helper("__rt_scope_wait_pidfd_all"));
+            c.label("close");c.b(&helper("__rt_scope_close_pidfds"));
+        }
+        "__rt_scope_execute_private_pidfd"=>{
+            // Experimental pidfd composition; internal SIR lowering remains
+            // reachable only from test fixtures and mandatory verification
+            // rejects it. No source API is exposed.
+            // rdi=initial u32, rsi=count 0..64, rdx=confined SysV worker,
+            // rcx=exclusive, aligned qword output, disjoint from all other
+            // storage. The private table holds 64 (PID, pidfd) pairs
+            // initialized to zero/-1. On success every child is joined via
+            // waitid(P_PIDFD), every descriptor is closed, and the final u32
+            // is written; on a completed failure output is untouched and
+            // -errno is returned. An unresolved record (nonzero PID, or any
+            // fd other than -1 after the run - including a failed close)
+            // terminates the process (103), as does failed unmap (104),
+            // rather than continuing with uncertain lifecycle or a descriptor
+            // that might already have been reused. An abnormal or mismatched
+            // child exit is retained by wait_pidfd_all and therefore fail-
+            // stops here; unlike the waitpid composition it never returns
+            // that ambiguity as a plain error. Caller MUST prove callback
+            // confinement, output provenance, exclusive descriptor ownership,
+            // no untracked forks/reapers/SIGCHLD changes and valid callback
+            // ABI. This implementation does not provide those proofs.
+            c.b(&[0x48,0x83,0xfe,64]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0xb8,0xff,0xff,0xff,0xff,0x48,0x39,0xc7]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x48,0x85,0xc9]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0xf6,0xc1,7]);c.branch(&[0x0f,0x85],"invalid");
+            // Five saved registers align RSP for the calls below; the extra
+            // 1040 bytes are 64 private (PID, pidfd) pairs plus a qword
+            // result scratch.
+            c.b(&[0x53,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57]);
+            c.b(&[0x48,0x81,0xec,0x10,0x04,0,0]);
+            c.b(&[0x49,0x89,0xf4,0x49,0x89,0xd5,0x49,0x89,0xce]);
+            c.branch(&[0xe8],"new");
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x88],"done");
+            c.b(&[0x49,0x89,0xc7]); // r15 = private live owner
+            // Zero the pair table, then initialize every fd slot to -1.
+            c.b(&[0x48,0x89,0xe7,0x31,0xc0,0xb9,128,0,0,0,0xfc,0xf3,0x48,0xab]);
+            c.b(&[0x48,0x89,0xe7,0xb9,64,0,0,0,0x48,0xc7,0xc0,0xff,0xff,0xff,0xff]);
+            c.label("fdinit");
+            c.b(&[0x48,0x89,0x47,8,0x48,0x83,0xc7,16,0xff,0xc9]);
+            c.branch(&[0x0f,0x85],"fdinit");
+            c.b(&[0x48,0x89,0xe7,0x4c,0x89,0xe6,0x4c,0x89,0xea,0x4c,0x89,0xf9]);
+            c.branch(&[0xe8],"run");c.b(&[0x48,0x89,0xc3,0x31,0xc9]); // rbx=status
+            c.label("scan");
+            c.b(&[0x48,0x8d,0x04,0xcc,0x48,0x8d,0x04,0xc8]); // pair base
+            c.b(&[0x48,0x83,0x38,0]);c.branch(&[0x0f,0x85],"unresolved");
+            c.b(&[0x48,0x83,0x78,8,0xff]);c.branch(&[0x0f,0x85],"unresolved");
+            c.b(&[0x48,0xff,0xc1,0x48,0x83,0xf9,64]);c.branch(&[0x0f,0x82],"scan");
+            c.b(&[0x41,0x8b,0x07,0x48,0x89,0x84,0x24,0,4,0,0]); // read before free
+            c.b(&[0x4c,0x89,0xff]);c.branch(&[0xe8],"free");
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"unmap_failed");
+            c.b(&[0x48,0x89,0xd8,0x48,0x85,0xdb]);c.branch(&[0x0f,0x85],"done");
+            c.b(&[0x48,0x8b,0x84,0x24,0,4,0,0,0x49,0x89,0x06,0x31,0xc0]);
+            c.label("done");c.b(&[0x48,0x81,0xc4,0x10,0x04,0,0,0x41,0x5f,0x41,0x5e,0x41,0x5d,0x41,0x5c,0x5b,0xc3]);
+            c.label("unresolved");c.b(&[0xbf,103,0,0,0]);c.branch(&[0xe9],"stop");
+            c.label("unmap_failed");c.b(&[0xbf,104,0,0,0]);
+            c.label("stop");c.b(&[0xb8,231,0,0,0,0x0f,0x05,0x0f,0x0b]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("new");c.b(&helper("__rt_scope_word_new"));
+            c.label("run");c.b(&helper("__rt_scope_run_joined_pidfd"));
+            c.label("free");c.b(&helper("__rt_scope_word_free"));
+        }
         "__rt_scope_sigchld_safe"=>{
             // Internal preflight: permit only SIG_DFL without SA_NOCLDWAIT.
             // This query alone does not prevent a subsequent disposition
@@ -2111,12 +2461,58 @@ mod scoped_wait_tests {
                      "__rt_scope_word_store","__rt_scope_word_cas","__rt_scope_word_wait",
                      "__rt_scope_word_wake","__rt_scope_wait_exact","__rt_scope_wait_all",
                      "__rt_scope_fork_registered","__rt_scope_sigchld_safe",
+                     "__rt_scope_clone_pidfd_registered","__rt_scope_wait_pidfd_exact","__rt_scope_wait_pidfd_all",
                      "__rt_scope_word_create_checked","__rt_scope_word_drop_checked","__rt_scope_join_and_drop",
-                     "__rt_scope_start_workers","__rt_scope_run_joined","__rt_scope_execute_private"] {
+                     "__rt_scope_start_workers","__rt_scope_run_joined","__rt_scope_execute_private",
+                     "__rt_scope_close_pidfds","__rt_scope_start_workers_pidfd",
+                     "__rt_scope_run_joined_pidfd","__rt_scope_execute_private_pidfd"] {
             let src=format!("fn main()->int {{return {name}(0)}}");
             let result=crate::compile_source_with_options(&src,crate::ast::TargetOs::LinuxX86_64,
                 crate::cpu::CpuFeatures::baseline(),crate::ast::OptTier::O0,None);
             assert!(result.is_err(),"{name} must not be a source-level call");
+        }
+    }
+    #[test]
+    fn clone_time_pidfd_preserves_child_identity_and_never_accepts_echild() {
+        use std::fmt::Write;
+        let mut cmd=std::process::Command::new("python3");
+        cmd.arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/support/linux_scope_pidfd_native.py"));
+        for name in ["__rt_scope_clone_pidfd_registered","__rt_scope_wait_pidfd_exact","__rt_scope_wait_pidfd_all"] {
+            let mut hex=String::new();
+            for b in super::helper(name) {write!(&mut hex,"{b:02x}").unwrap();}
+            cmd.arg(hex);
+        }
+        // The Python fixture itself uses a bounded alarm, not sleep polling.
+        let output=cmd.output().unwrap();
+        if output.status.code()==Some(77) {
+            eprintln!("pidfd native evidence skipped: {}",String::from_utf8_lossy(&output.stdout));
+        } else {
+            assert!(output.status.success(),"pidfd native: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+        }
+    }
+    #[test]
+    fn pidfd_faults_do_not_turn_unwritten_or_stale_status_into_join() {
+        use std::fmt::Write;
+        let mut bytes=Vec::new();
+        for name in ["__rt_scope_clone_pidfd_registered","__rt_scope_wait_pidfd_exact"] {
+            let mut hex=String::new();
+            for b in super::helper(name) {write!(&mut hex,"{b:02x}").unwrap();}
+            bytes.push(hex);
+        }
+        let mut table_hex=String::new();
+        for b in super::helper("__rt_scope_wait_pidfd_all") {write!(&mut table_hex,"{b:02x}").unwrap();}
+        for mode in ["clone_unwritten","clone_wide","clone_wide_fd","clone_error","wait_unwritten","wait_partial","wait_eintr_stale","wait_positive","wait_error","wait_wrong_pid","wait_bad_signo","wait_bad_code","wait_bad_status","wait_table_unwritten"] {
+            let output=std::process::Command::new("python3")
+                .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/linux_scope_pidfd_fault.py"))
+                .args(&bytes).arg(mode).arg(&table_hex).output().unwrap();
+            if output.status.code()==Some(77) {
+                eprintln!("pidfd {mode} fault evidence skipped: {}",String::from_utf8_lossy(&output.stdout));
+            } else {
+                assert!(output.status.success(),"pidfd {mode} fault: stdout={} stderr={}",
+                    String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+            }
         }
     }
     #[test]
@@ -2149,6 +2545,69 @@ mod scoped_wait_tests {
             if let Some(index)=index {cmd.arg(index.to_string());}
             let output=run(cmd);
             assert!(output.status.success(),"complete scope {mode} {index:?}: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+        }
+    }
+    #[test]
+    fn pidfd_complete_scope_joins_closes_and_fail_stops_on_unknown_lifecycle() {
+        use std::fmt::Write;
+        let root=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support");
+        let mut execute_hex=String::new();
+        for b in super::helper("__rt_scope_execute_private_pidfd") {write!(&mut execute_hex,"{b:02x}").unwrap();}
+        // Native lifecycle: value contracts, descriptor accounting after
+        // every successful run, abnormal-exit fail-stop (103, deliberately
+        // stricter than the waitpid composition's -EIO return), unrelated
+        // child isolation, fd-0 reuse and SIGCHLD policy. A kernel without
+        // clone(CLONE_PIDFD)/waitid(P_PIDFD) skips (77); it never passes.
+        let mut cmd=std::process::Command::new("python3");
+        cmd.arg(root.join("linux_scope_execute_pidfd_native.py")).arg(&execute_hex);
+        let output=run(cmd);
+        if output.status.code()==Some(77) {
+            eprintln!("pidfd composition native evidence skipped: {}",String::from_utf8_lossy(&output.stdout));
+            return;
+        }
+        assert!(output.status.success(),"pidfd native scope: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+        // Injected clone/waitid/close/unmap/sigaction results through the
+        // whole composition: partial start cleans up, unresolved records
+        // and failed closes fail-stop (103), unmap failure fail-stops (104).
+        for (mode,index) in [("map",None),("start",Some(0)),("start",Some(1)),("start",Some(2)),
+            ("start",Some(3)),("join",None),("double",None),("eintr",None),("unresolved",None),
+            ("closefault",None),("unmap",None),("sigpositive",None),("sigerror",None),
+            ("sigzero",None),("sighandler",None),("sigflags",None)] {
+            let mut cmd=std::process::Command::new("python3");
+            cmd.arg(root.join("linux_scope_execute_pidfd_fault.py")).arg(&execute_hex).arg(mode);
+            if let Some(index)=index {cmd.arg(index.to_string());}
+            let output=run(cmd);
+            assert!(output.status.success(),"pidfd scope {mode} {index:?}: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+        }
+        // Zero-address allocation cleanup path of the pidfd composition.
+        let mut new_hex=String::new();
+        for b in super::helper("__rt_scope_word_new") {write!(&mut new_hex,"{b:02x}").unwrap();}
+        let mut create_hex=String::new();
+        for b in super::helper("__rt_scope_word_create_checked") {write!(&mut create_hex,"{b:02x}").unwrap();}
+        let mut cmd=std::process::Command::new("python3");
+        cmd.arg(root.join("linux_scope_zero_map_fault.py")).arg(&new_hex).arg(&create_hex).arg(&execute_hex);
+        let output=run(cmd);
+        assert!(output.status.success(),"pidfd zero-map: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+        // Descriptor-cleanup helper contract: whole-table validation before
+        // any close, close-once with slot reset, EBADF retention, forged
+        // PID/fd rejection, and an unknown-lifecycle pair never closed.
+        let mut close_hex=String::new();
+        for b in super::helper("__rt_scope_close_pidfds") {write!(&mut close_hex,"{b:02x}").unwrap();}
+        let mut clone_hex=String::new();
+        for b in super::helper("__rt_scope_clone_pidfd_registered") {write!(&mut clone_hex,"{b:02x}").unwrap();}
+        let mut join_hex=String::new();
+        for b in super::helper("__rt_scope_wait_pidfd_all") {write!(&mut join_hex,"{b:02x}").unwrap();}
+        let mut cmd=std::process::Command::new("python3");
+        cmd.arg(root.join("linux_scope_close_pidfds_native.py")).arg(&close_hex).arg(&clone_hex).arg(&join_hex);
+        let output=run(cmd);
+        if output.status.code()==Some(77) {
+            eprintln!("pidfd close evidence skipped: {}",String::from_utf8_lossy(&output.stdout));
+        } else {
+            assert!(output.status.success(),"pidfd close: stdout={} stderr={}",
                 String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
         }
     }
@@ -2365,3 +2824,5 @@ mod scoped_wait_tests {
             String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
     }
 }
+
+
