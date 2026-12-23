@@ -52,10 +52,13 @@ wait is pending. A private mapping inherited by fork is also not a shared word.
    memory/effect summaries and optimizer barriers, and target restrictions.
    The raw `std.sched` process/address operations also require an explicit
    confinement rule covering transitively called code and forged SIR. The
-   fail-closed preflight now rejects all intrinsics, parallel operations and
-   async constructs anywhere in a candidate program containing the reserved
-   type. This intentionally overbroad gate is not a participant/lifetime proof;
-   any future allowlist needs its own argument. Host code must use the correct
+   fail-closed preflight now rejects every intrinsic outside the argued
+   allowlist (the execute entry, participant borrows inside an
+   execute-bound worker, boolean `Assert`), all parallel and async
+   constructs, and any owner type in metadata, anywhere in a candidate
+   program containing the reserved type; see "Verified execute form" below
+   for the allowlist argument. This gate is not a participant/lifetime
+   proof. Host code must use the correct
    cross-process futex operation rather than
    `FUTEX_PRIVATE_FLAG` when the word is shared between processes.
 5. Define wait results including changed value/EAGAIN, EINTR, spurious wakeups,
@@ -81,6 +84,72 @@ Changes that weaken a fail-closed gate must name the obligation they discharge,
 cover forged and unreachable SIR as well as source code, and explain why other
 obligations remain closed. In particular, a real child join or successful
 `munmap` does not establish that no untracked participant retained the word.
+
+## Verified execute form (opened gate)
+
+The mandatory verifier now admits exactly one scoped shape: the
+complete-scope execute form. A program qualifies only when all of the
+following hold on the exact snapshot being verified:
+
+* Every `ScopedExecute { worker }` site passes the site checks (arity,
+  literal or entry-initialized integer operands) and binds by name, in this
+  snapshot, to exactly one function with the signature
+  `(participant: ScopedFutexParticipant, index: int) -> int` that satisfies
+  the worker subset: scalar locals only, no rebinding of the participant,
+  direct participant borrow as the first argument of every atomic
+  operation, whitelisted arithmetic (no divide, remainder or shifts),
+  lexically scoped loop control and an explicit final return.
+* Atomic `ScopedWordLoad/Store/Cas/Wait/Wake` appear only inside a worker
+  that some execute site binds — a participant parameter alone never
+  authorizes atomic access, and a bound worker's operations are rejected
+  while any function carries an ordinary call edge into it.
+* `Assert` on boolean operands is the sole other admitted intrinsic.
+  `ScopedRun`, `ScopedWordCreate/Drop`, every scheduling, memory, printing
+  and host intrinsic, parallel and async constructs remain rejected with
+  E0901 everywhere, including unreachable code and functions. Reserved
+  owner types are rejected outright by the candidate nested-capability
+  checks; participant metadata is confined to direct worker parameters.
+* The whole-program confinement receipt runs twice independently: from
+  layout preflight whenever reserved metadata exists, and from the
+  structural walk at the first scoped operation (operation-only SIR has no
+  reserved type in metadata and must not bypass it). Final verification
+  after any transformation repeats both.
+* The participant is excluded from exit-time linear accounting because it
+  has no consuming operation by design (`ScopedWordDrop` admits only the
+  owner). Confinement — direct borrow, no rebinding, no escape, binding to
+  a live scope entry — replaces that discipline for this form.
+
+Obligations discharged by this gate, per the table above:
+
+* **Compiler and target preservation** — verification runs on the actual
+  snapshot after every `optimize_program_with_tier` call; a program that
+  passes verification but trips the independent scoped fence is preserved
+  by identity at every tier (no transformation, cache insert, inlining or
+  string/symbol rewrite touches it), and final verification repeats the
+  name, signature and confinement checks on that snapshot. Cross-target
+  emit remains E0902 on every other backend.
+* **Participant confinement** (syntactic half) — the whole-program
+  traversal covers unreachable branches and uninvoked functions; escape
+  through return values, aggregates, ordinary calls, async/parallel
+  constructs, rebinding or unbound participants is rejected.
+
+Deliberately not discharged, still closed:
+
+* The owner form (`ScopedRun`, `ScopedWordCreate/Drop`) and any bare owner
+  value: no provenance, lifetime or quiescence proof exists, so the
+  structural fence rejects them unconditionally. Word provenance for that
+  form, exact lifetime/cleanup, reaper assumptions (PID reuse, competing
+  reapers, changed SIGCHLD policy) and the callback progress policy remain
+  runtime-side evidence only.
+* The source-level API: `StdFn::resolve` does not spell these intrinsics,
+  the reserved types are not source-resolvable, and no source syntax
+  exists. Opening the gate does not create a public API.
+
+Evidence: `tests/futex_v1_verify.rs` (structural verification, target
+restriction, tier identity preservation, native concurrent run of the
+emitted binary at O0–O3, and the negative cases above) and the
+`scoped_word_lowering_tests` module in `src/codegen_x86_64.rs` (private
+lowering, join fault injection and owner-form runtime behavior).
 
 ## Candidate implementation boundary: structured process scope
 
@@ -129,6 +198,118 @@ sequentially consistent load/store/exchange/CAS and wait/wake with validated
 presented as a predicate check by itself. These choices remain a proposal until
 source and SIR contracts, lowering, failure handling and real concurrent tests
 are implemented together.
+
+## Experimental clone-time pidfd alternative
+
+The PID-reuse and competing-reaper obligations motivate a separate Linux
+x86-64 experiment whose primitives are now composed into an internal (still
+non-public) execution path, described below. `__rt_scope_clone_pidfd_registered`
+uses the legacy x86-64 `clone(CLONE_PIDFD | SIGCHLD, NULL, &pidfd, NULL,
+NULL)` ABI to obtain a pidfd atomically with child creation, rather than
+calling `pidfd_open` after fork. A later `pidfd_open(pid)` alone is not an
+identity proof: another reaper can consume the original child before that
+lookup and the integer PID can be recycled. The clone helper records the PID
+before publishing the fd. An injected positive clone result with an unwritten
+fd or impossible PID is unresolved, not a successful start; the PID slot and
+any nonnegative fd are retained rather than silently losing known resources.
+
+`__rt_scope_wait_pidfd_exact` uses `waitid(P_PIDFD, fd, ..., WEXITED, NULL)`
+with a private `siginfo` record. It retries EINTR, initializes all inspected
+fields to non-success sentinels on every attempt, and accepts only an exact
+PID, SIGCHLD, CLD_EXITED and exit code zero. A competing reaper yields an
+error such as ECHILD, never a successful join. In particular, an abnormal
+exit or mismatch may already have been consumed by `waitid`; returning an
+error is deliberately ambiguous and must not be interpreted as a retryable
+live child or as permission to free an owner. An experimental
+`__rt_scope_wait_pidfd_all` scans at most 64 exclusive (PID, fd) pairs,
+continues after errors, records the first error, and clears only a PID for an
+exact normal successful join; every fd remains the caller's responsibility.
+A retained pair after error is an unknown lifecycle, not proof that retry,
+close/reuse, or owner destruction is safe. The table helper relies on unique
+matching pairs and exclusive fd ownership; it cannot establish these
+properties or handle arbitrary malicious aliases. The three primitives above
+neither close descriptors nor implement the table, startup gate, callback,
+cleanup or public API on their own.
+
+### Experimental pidfd composition (internal, not a public contract)
+
+Four further emitted helpers compose the primitives into a complete private
+execution path that mirrors the registered-fork composition:
+`__rt_scope_start_workers_pidfd` (validate every pair is pristine, install
+the SIGCHLD-safe disposition, arm the private gate, clone each worker with
+`CLONE_PIDFD | SIGCHLD`, publish the RUN gate), `__rt_scope_wait_pidfd_all`,
+`__rt_scope_close_pidfds`, and `__rt_scope_execute_private_pidfd`
+(`word_new`, table initialization, run, residue scan, result read,
+`word_free`). This composition is reachable only from the internal emitted
+`ScopedExecute` lowering; the source-level execute intrinsic still requires
+its external proof, and nothing here opens a public API.
+
+Descriptor cleanup is strict and two-pass: `close_pidfds` validates the
+whole table (every PID zero, every fd either -1 or a nonnegative in-range
+descriptor) before the first `close` syscall, so a forged or out-of-range
+record prevents any partial cleanup. Each descriptor is closed exactly once;
+a slot becomes -1 only when `close` returns exactly zero. On any close error
+the first error is returned, the slot is retained, and later pairs are not
+processed — the retained pair is unknown state, never a retry or reuse
+permission. Count zero is a no-op success; a null or misaligned table is
+-EINVAL.
+
+`start_workers_pidfd` validates all pairs pristine before the first clone
+and returns -errno on clone failure while retaining every successfully
+recorded pair. `run_joined_pidfd` therefore still joins and closes those
+recorded pairs after a start error before returning the start error, so a
+partial start never leaks children or descriptors; a wait error returns
+without closing (the affected pairs are unknown), and a close error is
+returned as-is. After `run_joined_pidfd` returns, the execute composition
+scans the whole table: any residue (a nonzero PID or a live fd) means an
+unknown lifecycle or failed cleanup and the process fail-stops with
+`exit_group(103)`; a failure to release the shared word fail-stops with
+`exit_group(104)`. This is deliberately stricter than the registered-fork
+composition, which returns -EIO: a pidfd pair that survived the run cannot
+be proven joined or closed, so the composition never publishes a result and
+never returns to the caller. Only an all-pristine scan publishes the word
+value and returns success.
+
+| Observation | PID slot | fd slot | What it establishes |
+| --- | --- | --- | --- |
+| Never started | zero | initially -1 | No registered child, assuming exclusive initialization. |
+| Clone succeeds | exact positive PID | nonnegative fd | A handle was returned with the child; the caller must protect and track it. |
+| Exact normal join succeeds | zero | unchanged | This child was reaped with exit status zero; the fd remains open and owned. |
+| Wait fails, reports an abnormal status, or reports mismatched fields | unchanged | unchanged | Unknown lifecycle; a wait event may already have been consumed. |
+| Clone reports positive PID with invalid/unwritten fd | positive PID retained | -1 | Unresolved child identity; do not pretend no child exists or release shared state. |
+| Close returns exactly zero | unchanged | -1 | This descriptor was closed once by this helper; no other claim remains. |
+| Close fails or validation rejects a record | unchanged | unchanged | No descriptor was closed in that pass; retained state is unknown, not a cleanup permit. |
+| Run returns with any nonzero pair | unchanged | unchanged | Execute fail-stops with exit code 103 before publishing any result. |
+
+In particular, `PID == 0` does not mean the fd is closed; it can be fd 0.
+The pair array cannot represent every failure distinctly, prove that its
+contents have not been forged, or tell a live child from a consumed abnormal
+exit. `wait_pidfd_all` can itself block forever on a later participant
+even after an earlier error; it is not a cancellation or progress mechanism.
+The composition inherits that property.
+
+
+Clone-time pidfd support and `waitid(P_PIDFD)` require suitable Linux kernel
+versions and may be denied by seccomp or other policy. There is currently no
+fallback or negotiated public feature gate. Safe use still requires proving
+exclusive, live pidfd ownership (including that no unrelated code closes and
+reuses the descriptor), exact registration, stable SIGCHLD semantics,
+participant confinement, callback ABI, full cleanup, and progress policy.
+A tracer can fabricate an entire valid record or descriptor; the sentinel
+checks do not make a hostile syscall interceptor trustworthy. Native fixtures
+exercise real clone-time pidfd creation, close-on-exec, the absence of the
+new pidfd from the child's unshared descriptor table, exact wait, abnormal
+exit and an already-reaped child. The table observation is for this clone flag
+combination and does not confine any descriptors inherited before cloning.
+In particular, a later worker inherits earlier workers' pidfds from the parent
+(the fixture verifies this on a real kernel), even though it does not inherit
+its own newly created pidfd. `FD_CLOEXEC` does not prevent use before exec.
+Any future confinement argument must account for these inherited references;
+bounded ptrace fixtures test unwritten and
+partially written synthetic results, EINTR reset, and incorrect fields. These
+are evidence for these private helpers only, not a proof of a complete scope.
+Recognized missing kernel or sandbox support is reported as a test skip, not a
+passing runtime result.
 
 ## Internal building blocks, not a public contract
 
@@ -213,10 +394,20 @@ repeated wait4 EINTR, combined fork/wait4 and munmap failures test cleanup and
 fail-stop paths. A synthetic `rt_sigaction` error or impossible positive result
 is rejected before any fork, followed by real unmap without publishing output;
 the positive-result test skips the syscall and leaves its output unwritten.
+The SIGCHLD query initializes both inspected fields to unsafe sentinels before
+calling the kernel. Synthetic successful returns that leave both fields, only
+handler, or only flags unwritten are rejected before any fork; this does not
+detect a fully forged safe record or prove that disposition stays unchanged.
 Additional synthetic exact-wait returns cover zero, an unexpected
 PID and stopped/continued statuses: none may clear the PID or release the owner,
-and a subsequent real wait must reap the same child. A pipe holds that child
-alive until the first join has returned and both retained values are checked;
+and a subsequent real wait must reap the same child. The wait helpers reset a
+nonterminal sentinel in their private status slot before every wait4 attempt:
+a substituted exact PID without a status write is rejected rather than clearing
+the slot. A synthetic EINTR that first writes a fake success status also checks
+that the next retry resets the sentinel. These tests skip the affected kernel
+calls; a tracer or interceptor that forges *both* PID and terminal status can
+still deceive this protocol, and this does not prove exclusive child ownership.
+A pipe holds that child alive until the first join has returned and both retained values are checked;
 no sleep-based timing assumption is needed. The native invalid-status test
 likewise holds a real participant until its checks finish. The trace also observes
 that the private result slot has not
@@ -242,19 +433,26 @@ verifier, does not detect every malformed raw-SIR representation, and does not
 cover other optimization phases or prove stable string-table contents. The per-function optimizer and its cache also bypass any function with direct
 reserved owner or participant metadata; such functions are neither transformed
 nor read from or inserted into that cache. This does not guard earlier or later
-program-wide phases, malformed metadata, or unrelated functions. A scope-aware
-cache and complete optimizer policy must be established before enabling. All
-optimizers must preserve/remap the symbol and target, and final verification
-must repeat name, signature and confinement checks. No enabling verifier
-establishes those properties today; the mandatory gate must remain closed.
+program-wide phases, malformed metadata, or unrelated functions. For the
+verified execute form these preservation properties now hold by identity: a
+program that passes mandatory verification but trips the independent scoped
+fence is bypassed by every optimizer tier — no transformation, cache insert
+or string/symbol rewrite touches the snapshot — and final verification
+repeats the name, signature and confinement checks on that preserved
+snapshot (see "Verified execute form"). The owner form remains outside the
+gate.
 Internal `ScopedWordCreate/Drop/Load/Store/Cas/Wait/Wake` SIR variants have nominal
 operand and x86-64 emitter contracts, but the mandatory verifier rejects the reserved
-owner type, the current confinement gate rejects all intrinsics in programs
-containing it, and structural verification independently rejects every
-scoped-word intrinsic even when no owner type occurs in metadata. Thus no
-verified Golda program can emit these operations. Their internal pointer
-arguments require an already proved live allocation and correct lifecycle;
-alignment/null checks alone do not provide provenance. Their existence must
+owner type, and the confinement gate rejects all intrinsics in programs
+containing it. Outside such programs `ScopedRun`, `ScopedWordCreate` and
+`ScopedWordDrop` are still rejected unconditionally by structural
+verification, while `Load/Store/Cas/Wait/Wake` are admitted only as direct
+participant borrows inside an execute-bound worker (see "Verified execute
+form"). Thus no verified Golda program can emit the owner form, and no
+verified program can hold a bare owner pointer in SIR. The word operations
+take an internal pointer argument that requires an already proved live
+allocation and correct lifecycle; alignment/null checks alone do not provide
+provenance for it. Their existence must
 not be mistaken for a safe API. The internal checked create/drop helpers use
 an exclusive, disjoint mutable status slot: create publishes a pointer only
 on successful mapping, and drop returns the original owner if unmapping fails.
@@ -315,6 +513,14 @@ This is only a necessary syntactic condition: it does not establish participant
 provenance, a valid structured entry, scope lifetime, initialization, arithmetic safety,
 cleanup, or target correctness. The existing whole-program gate still rejects
 all intrinsics and the reserved types remain unconditionally rejected.
+
+The worker syntax preflight also rejects `break` or `continue` outside a
+lexically enclosing loop, even in unreachable branches, and requires an
+explicit value-return as the last top-level statement. The latter is a
+conservative shape check: it can reject branches that both return and does not
+prove termination, numeric safety, ABI correctness or cleanup. It does not
+open the mandatory verifier or optimizer gates. The skipped-wake fixture no
+longer uses a scheduling sleep; its narrower evidence remains as stated below.
 
 The native tests in `tests/support/linux_scope_*_native.py` run the emitted
 x86-64 machine code in separate test processes. They exercise a shared mapping

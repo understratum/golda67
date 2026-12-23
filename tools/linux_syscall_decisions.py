@@ -23,8 +23,8 @@ RECVMMSG RECVMSG SENDMMSG SENDMSG
     ('P', 'Clocks and waiting: typed clock/time range and interruption semantics', '''
 NANOSLEEP
 '''),
-    ('P', 'Process identity/resources: typed PID/UID/GID and checked kernel errors', '''
-GETEGID GETEUID GETGID GETGROUPS GETPGID GETPGRP GETPPID GETPRIORITY GETRESGID GETRESUID GETRLIMIT GETRUSAGE GETSID GETTID GETUID PRLIMIT64 SETPGID SETPRIORITY SETRLIMIT SETSID
+    ('P', 'Priority, session and limit mutation: separate permission and process-wide mutation contract', '''
+GETPRIORITY SETPGID SETPRIORITY SETRLIMIT SETSID
 '''),
     ('P', 'System information: bounded initialized output and typed records', '''
 GETCPU SYSINFO TIMES

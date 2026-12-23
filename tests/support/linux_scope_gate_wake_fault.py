@@ -1,9 +1,10 @@
 """Skip the starter's gate FUTEX_WAKE and check completion.
 
 The starter forks real children and joins them. Only the parent's wake is
-injected; child FUTEX_WAIT calls are real when reached. The scheduling delay
-below does not prove a child was actually sleeping when wake was skipped, so
-this fixture alone cannot prove timeout-based recovery from a lost wake.
+injected; child FUTEX_WAIT calls are real when reached. The fixture does
+not synchronize or prove that a child is sleeping when wake is skipped.
+It tests completion when the wake is skipped, not timeout-based recovery
+from a proven blocked wait.
 """
 import ctypes
 import errno
@@ -11,7 +12,6 @@ import mmap
 import os
 import signal
 import sys
-import time
 
 signal.signal(signal.SIGCHLD, signal.SIG_DFL)
 class Registers(ctypes.Structure):
@@ -74,10 +74,6 @@ try:
             if entering:
                 if regs.orig_rax == 57:
                     forks += 1
-                    if forks == 2:
-                        # Give the first worker an opportunity to wait, but
-                        # do not assume scheduling makes this deterministic.
-                        time.sleep(0.05)
                 elif regs.orig_rax == 202 and regs.rsi == 1:
                     assert (regs.rdi, regs.rdx, regs.r10) == (owner + 4, 0x7fffffff, 0)
                     wakes += 1
