@@ -33,7 +33,7 @@ PATHS = {
  'LSEEK': ('W', 'std.os.seek/memfd_seek; std.fs.host_seek; file_size', 'x86', 'F,X'),
  'FTRUNCATE': ('W', 'std.os.truncate/memfd_set_len; std.fs.host_truncate', 'x86', 'F'),
  'FSTAT': ('W', 'std.os.fstat_raw; std.fs.host_fstat', 'x86', 'F,M'),
- 'NEWFSTATAT': ('H', 'std.os.lstat_raw; std.fs.host_lstat (no-follow only)', 'x86', 'M'),
+ 'NEWFSTATAT': ('W', 'std.os.stat_bytes/lstat_bytes (typed Statx from struct stat); std.os.lstat_raw and std.fs.host_lstat keep their own rows', 'x86', 'M,I12'),
  'GETDENTS64': ('W', 'std.os.read_dir; std.fs.host_read_dir', 'x86', 'F,D'),
  'MKDIR': ('W', 'std.os.mkdir_bytes; std.fs.host_mkdir', 'x86', 'D,F'),
  'UNLINKAT': ('W', 'std.os.unlink_bytes/remove_dir_bytes; std.fs.host_remove', 'x86', 'D,F'),
@@ -85,6 +85,18 @@ PATHS = {
  'GETRLIMIT': ('W', 'std.os.getrlimit (Result of Rlimit via prlimit64 read; no setter path)', 'x86', 'I10'),
  'PRLIMIT64': ('W', 'std.os.getrlimit read half: pid0, new_limit hard-wired NULL, 16-byte record', 'x86', 'I10'),
  'GETRUSAGE': ('W', 'std.os.getrusage (Result of Rusage; RUSAGE_SELF only, 144-byte kernel record)', 'x86', 'I10'),
+ 'STATX': ('W', 'std.os.statx (typed StatxFlags/StatxMask closed sets, wholly zeroed staging, copy-out only on success)', 'x86', 'I12'),
+ 'ACCESS': ('W', 'std.os.access_bytes (raw mode closed to F_OK/R_OK/W_OK/X_OK, real-uid kernel semantics)', 'x86', 'I12'),
+ 'FACCESSAT': ('W', 'std.os.faccessat_bytes (typed DirFd, mode closed, flags closed to AT_EACCESS/AT_SYMLINK_NOFOLLOW/AT_EMPTY_PATH)', 'x86', 'I12'),
+ 'UTIMENSAT': ('W', 'std.os.utimensat_bytes and std.os.futimens (typed Timespec, UTIME_NOW/UTIME_OMIT field values, closed AT_* flags)', 'x86', 'I12'),
+ 'STATFS': ('W', 'std.os.statfs_bytes (typed Statfs, zeroed staging, frsize>0 published-field validation)', 'x86', 'I12'),
+ 'FSTATFS': ('W', 'std.os.fstatfs (typed Statfs from a borrowed descriptor, fd range-checked)', 'x86', 'I12'),
+ 'FCHMOD': ('W', 'std.os.fchmod (raw mode closed to 0..=0o7777, borrowed descriptor)', 'x86', 'I12'),
+ 'FCHOWN': ('W', 'std.os.fchown (-1 keeps uid/gid, otherwise 0..0xFFFFFFFF; EPERM/ESRCH surface)', 'x86', 'I12'),
+ 'READAHEAD': ('W', 'std.os.readahead (offset>=0 and count>0 locally, advisory prefetch, Ok(0))', 'x86', 'I12'),
+ 'SETPRIORITY': ('W', 'std.os.setpriority (typed PriorityWhich, nice in [-20,19]; no getpriority wrapper in this stage)', 'x86', 'I12'),
+ 'SCHED_YIELD': ('W', 'std.os.sched_yield (plain Ok(0) voluntary reschedule)', 'x86', 'I12'),
+ 'SCHED_SETAFFINITY': ('W', 'std.os.sched_setaffinity (CPU-set byte mask, positive multiple of sizeof(long), pid 0)', 'x86', 'I12'),
 
  'FCNTL': ('W', 'std.os.dup_cloexec, memfd_seals/memfd_add_seal, socket_nonblocking/eventfd_nonblocking; process runner validates/duplicates descriptors', 'x86', 'P,N,I8,FD'),
  'DUP': ('H', 'std.os.dup_cloexec uses fcntl F_DUPFD_CLOEXEC, not dup', 'x86', 'FD'),
@@ -221,7 +233,7 @@ runtime-тестов до реализации; их contracts и evidence пр�
 `tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
 `tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;
 **P** `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs`;
-**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
+**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **I12** `tests/linux_stage12_tests.rs`, ptrace fault fixtures in `tests/support/linux_statx_fault.py`, `tests/support/linux_statfs_fault.py`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
 **A** `tests/allocator_runtime_tests.rs`; **S** `src/par_threads_x86.rs`,
 `src/async_scheduler_x86.rs`, `tests/scheduler_runtime_regression_tests.rs`;
 **X** `src/codegen_x86_64.rs`, `tests/host_runtime_tests.rs`; **B**

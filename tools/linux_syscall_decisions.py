@@ -9,10 +9,10 @@ GROUPS = [
     ('P', 'FD lifecycle: dup/pipe with linear owners, CLOEXEC and rollback', '''
 '''),
     ('P', 'File I/O: bounded slices, offsets, partial progress and EINTR policy', '''
-COPY_FILE_RANGE FADVISE64 FALLOCATE PREADV PREADV2 PWRITEV PWRITEV2 READAHEAD SENDFILE SPLICE TEE VMSPLICE SYNC_FILE_RANGE
+COPY_FILE_RANGE FADVISE64 FALLOCATE PREADV PREADV2 PWRITEV PWRITEV2 SENDFILE SPLICE TEE VMSPLICE SYNC_FILE_RANGE
 '''),
     ('P', 'Paths and metadata: byte paths, dirfd ownership and typed flags/records', '''
-ACCESS FACCESSAT FACCESSAT2 FCHMOD FCHMODAT FCHOWN FCHOWNAT FSTATFS FUTIMESAT LCHOWN LSTAT MKDIRAT OPENAT2 STAT STATFS STATX TRUNCATE UTIME UTIMENSAT UTIMES
+FACCESSAT2 FCHMODAT FCHOWNAT FUTIMESAT LCHOWN LSTAT MKDIRAT OPENAT2 STAT TRUNCATE UTIME UTIMES
 '''),
     ('P', 'Filesystem attributes: bounded byte buffers, capability and flags policy', '''
 GETXATTR LGETXATTR LISTXATTR LLISTXATTR LREMOVEXATTR LSETXATTR REMOVEXATTR SETXATTR
@@ -30,7 +30,7 @@ RECVMMSG RECVMSG SENDMMSG SENDMSG
 CLOCK_GETRES CLOCK_NANOSLEEP NANOSLEEP
 '''),
     ('P', 'Priority, session and limit mutation: separate permission and process-wide mutation contract', '''
-GETPRIORITY SETPGID SETPRIORITY SETRLIMIT SETSID
+GETPRIORITY SETPGID SETRLIMIT SETSID
 '''),
     ('P', 'System information: bounded initialized output and typed records', '''
 GETCPU SYSINFO TIMES
@@ -51,7 +51,7 @@ SYNCFS
 RT_SIGPENDING RT_SIGPROCMASK RT_SIGQUEUEINFO RT_SIGSUSPEND RT_SIGTIMEDWAIT RT_TGSIGQUEUEINFO TGKILL SIGNALFD4
 '''),
     ('P', 'Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors', '''
-SCHED_GETATTR SCHED_GETPARAM SCHED_GETSCHEDULER SCHED_GET_PRIORITY_MAX SCHED_GET_PRIORITY_MIN SCHED_RR_GET_INTERVAL SCHED_SETAFFINITY SCHED_SETATTR SCHED_SETPARAM SCHED_SETSCHEDULER SCHED_YIELD
+SCHED_GETATTR SCHED_GETPARAM SCHED_GETSCHEDULER SCHED_GET_PRIORITY_MAX SCHED_GET_PRIORITY_MIN SCHED_RR_GET_INTERVAL SCHED_SETATTR SCHED_SETPARAM SCHED_SETSCHEDULER
 '''),
     ('D', 'Limited higher-level alternative exists; no general raw variant', '''
 ACCEPT CREAT EVENTFD GETDENTS LINK OPEN POLL READLINK RENAMEAT RMDIR SELECT SYMLINK UNLINK
@@ -130,7 +130,6 @@ DETAILS = {
     'MKDIRAT': 'std.fs.mkdir exists for path/mode; no arbitrary dirfd',
     'FUTIMESAT': 'Propose typed timestamps/dirfd; consider utimensat semantics',
     'TRUNCATE': 'std.os.truncate handles borrowed FD, not path-based truncate',
-    'FCHMOD': 'std.fs.chmod handles path, not owned FD semantics',
     'EPOLL_CREATE': 'Legacy epoll_create(2); std.os.epoll_open uses epoll_create1 with CLOEXEC instead',
     'INOTIFY_INIT': 'std.os.inotify_open uses inotify_init1 with CLOEXEC and NONBLOCK',
     'SIGNALFD': 'No wrapper; prefer future CLOEXEC signalfd4 design',

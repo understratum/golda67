@@ -77,7 +77,7 @@ runtime-тестов до реализации; их contracts и evidence пр�
 `tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
 `tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;
 **P** `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs`;
-**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
+**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **I12** `tests/linux_stage12_tests.rs`, ptrace fault fixtures in `tests/support/linux_statx_fault.py`, `tests/support/linux_statfs_fault.py`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
 **A** `tests/allocator_runtime_tests.rs`; **S** `src/par_threads_x86.rs`,
 `src/async_scheduler_x86.rs`, `tests/scheduler_runtime_regression_tests.rs`;
 **X** `src/codegen_x86_64.rs`, `tests/host_runtime_tests.rs`; **B**
@@ -138,7 +138,7 @@ ABI или ветка была протестирована. Детальные 
 |---|---:|---:|---:|---|---|---|---|
 | `ACCEPT` | 43 | 202 | 202 | D | Limited higher-level alternative exists; no general raw variant; std.os.socket_accept uses accept4 with CLOEXEC; no peer sockaddr output | — | design |
 | `ACCEPT4` | 288 | 242 | 242 | W | std.os.socket_accept (CLOEXEC) | x86 | N |
-| `ACCESS` | 21 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `ACCESS` | 21 | — | — | W | std.os.access_bytes (raw mode closed to F_OK/R_OK/W_OK/X_OK, real-uid kernel semantics) | x86 | I12 |
 | `ACCT` | 163 | 89 | 89 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `ADD_KEY` | 248 | 217 | 217 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `ADJTIMEX` | 159 | 171 | 171 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
@@ -185,16 +185,16 @@ ABI или ветка была протестирована. Детальные 
 | `EXECVEAT` | 322 | 281 | 281 | P | Child lifecycle: owned child, exec failure, reap and cancellation contract | — | design |
 | `EXIT` | 60 | 93 | 93 | D | Thread exit or thread-directed legacy signal lacks a safe thread lifecycle contract | — | design |
 | `EXIT_GROUP` | 231 | 94 | 94 | H | exit intrinsic and backend termination; process runner failure | all backend | P,B |
-| `FACCESSAT` | 269 | 48 | 48 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `FACCESSAT` | 269 | 48 | 48 | W | std.os.faccessat_bytes (typed DirFd, mode closed, flags closed to AT_EACCESS/AT_SYMLINK_NOFOLLOW/AT_EMPTY_PATH) | x86 | I12 |
 | `FACCESSAT2` | 439 | 439 | 439 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
 | `FADVISE64` | 221 | 223 | 223 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
 | `FALLOCATE` | 285 | 47 | 47 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
 | `FANOTIFY_INIT` | 300 | 262 | 262 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `FANOTIFY_MARK` | 301 | 263 | 263 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `FCHDIR` | 81 | 50 | 50 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
-| `FCHMOD` | 91 | 52 | 52 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records; std.fs.chmod handles path, not owned FD semantics | — | design |
+| `FCHMOD` | 91 | 52 | 52 | W | std.os.fchmod (raw mode closed to 0..=0o7777, borrowed descriptor) | x86 | I12 |
 | `FCHMODAT` | 268 | 53 | 53 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
-| `FCHOWN` | 93 | 55 | 55 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `FCHOWN` | 93 | 55 | 55 | W | std.os.fchown (-1 keeps uid/gid, otherwise 0..0xFFFFFFFF; EPERM/ESRCH surface) | x86 | I12 |
 | `FCHOWNAT` | 260 | 54 | 54 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
 | `FCNTL` | 72 | 25 | 25 | W | std.os.dup_cloexec, memfd_seals/memfd_add_seal, socket_nonblocking/eventfd_nonblocking; process runner validates/duplicates descriptors | x86 | P,N,I8,FD |
 | `FDATASYNC` | 75 | 83 | 83 | W | std.os.fdatasync | x86 | FD |
@@ -210,7 +210,7 @@ ABI или ветка была протестирована. Детальные 
 | `FSOPEN` | 430 | 430 | 430 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `FSPICK` | 433 | 433 | 433 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `FSTAT` | 5 | 80† | 80† | W | std.os.fstat_raw; std.fs.host_fstat | x86 | F,M |
-| `FSTATFS` | 138 | 44 | 44 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `FSTATFS` | 138 | 44 | 44 | W | std.os.fstatfs (typed Statfs from a borrowed descriptor, fd range-checked) | x86 | I12 |
 | `FSYNC` | 74 | 82 | 82 | W | std.os.fsync | x86 | FD |
 | `FTRUNCATE` | 77 | 46 | 46 | W | std.os.truncate/memfd_set_len; std.fs.host_truncate | x86 | F |
 | `FUTEX` | 202 | 98 | 98 | P | Memory/IPC: linear owner, layout, sharing and synchronization contract | — | design |
@@ -325,7 +325,7 @@ ABI или ветка была протестирована. Детальные 
 | `MUNMAP` | 11 | 215 | 215 | W | std.mem.unmap_pages; owned buffer cleanup | pages + x86 buffers | G,A |
 | `NAME_TO_HANDLE_AT` | 303 | 264 | 264 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `NANOSLEEP` | 35 | 101 | 101 | P | Clocks and waiting: typed clock/time range and interruption semantics | — | design |
-| `NEWFSTATAT` | 262 | 79† | 79† | H | std.os.lstat_raw; std.fs.host_lstat (no-follow only) | x86 | M |
+| `NEWFSTATAT` | 262 | 79† | 79† | W | std.os.stat_bytes/lstat_bytes (typed Statx from struct stat); std.os.lstat_raw and std.fs.host_lstat keep their own rows | x86 | M,I12 |
 | `NFSSERVCTL` | 180 | 42 | 42 | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `OPEN` | 2 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.open_bytes uses openat with a closed OpenMode set | — | design |
 | `OPENAT` | 257 | 56 | 56 | W | std.os.open_bytes/open_dir_bytes/create_new_bytes; std.fs.host_open/open_dir/create_new; file probes | x86 | F,D,X |
@@ -365,7 +365,7 @@ ABI или ветка была протестирована. Детальные 
 | `QUOTACTL` | 179 | 60 | 60 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `QUOTACTL_FD` | 443 | 443 | 443 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `READ` | 0 | 63 | 63 | W | std.os.read_some/memfd_read/inotify_read; std.fs.host_read; eventfd_read; process pipe | x86 | F,P,N,I8 |
-| `READAHEAD` | 187 | 213 | 213 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `READAHEAD` | 187 | 213 | 213 | W | std.os.readahead (offset>=0 and count>0 locally, advisory prefetch, Ok(0)) | x86 | I12 |
 | `READLINK` | 89 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.readlink_bytes/readlinkat_bytes provide the checked path subset via readlinkat with AT_FDCWD; no direct readlink syscall | — | design |
 | `READLINKAT` | 267 | 78 | 78 | W | std.os.readlink_bytes/readlinkat_bytes; bounded output, no NUL, Fd-branch dirfd check, empty path -ENOENT | x86 | L |
 | `READV` | 19 | 65 | 65 | W | std.os.readv2, exactly two checked byte slices | x86 | FD |
@@ -398,11 +398,11 @@ ABI или ветка была протестирована. Детальные 
 | `SCHED_GET_PRIORITY_MAX` | 146 | 125 | 125 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
 | `SCHED_GET_PRIORITY_MIN` | 147 | 126 | 126 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
 | `SCHED_RR_GET_INTERVAL` | 148 | 127 | 127 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
-| `SCHED_SETAFFINITY` | 203 | 122 | 122 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
+| `SCHED_SETAFFINITY` | 203 | 122 | 122 | W | std.os.sched_setaffinity (CPU-set byte mask, positive multiple of sizeof(long), pid 0) | x86 | I12 |
 | `SCHED_SETATTR` | 314 | 274 | 274 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
 | `SCHED_SETPARAM` | 142 | 118 | 118 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
 | `SCHED_SETSCHEDULER` | 144 | 119 | 119 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
-| `SCHED_YIELD` | 24 | 124 | 124 | P | Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors | — | design |
+| `SCHED_YIELD` | 24 | 124 | 124 | W | std.os.sched_yield (plain Ok(0) voluntary reschedule) | x86 | I12 |
 | `SECCOMP` | 317 | 277 | 277 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `SECURITY` | 185 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `SELECT` | 23 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.poll_many is a bounded readiness alternative, not select semantics | — | design |
@@ -423,7 +423,7 @@ ABI или ветка была протестирована. Детальные 
 | `SETITIMER` | 38 | 103 | 103 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
 | `SETNS` | 308 | 268 | 268 | D | Нет общего API: namespaces и process-wide state | — | policy |
 | `SETPGID` | 109 | 154 | 154 | P | Priority, session and limit mutation: separate permission and process-wide mutation contract | — | design |
-| `SETPRIORITY` | 141 | 140 | 140 | P | Priority, session and limit mutation: separate permission and process-wide mutation contract | — | design |
+| `SETPRIORITY` | 141 | 140 | 140 | W | std.os.setpriority (typed PriorityWhich, nice in [-20,19]; no getpriority wrapper in this stage) | x86 | I12 |
 | `SETREGID` | 114 | 143 | 143 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `SETRESGID` | 119 | 149 | 149 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `SETRESUID` | 117 | 147 | 147 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
@@ -451,8 +451,8 @@ ABI или ветка была протестирована. Детальные 
 | `SOCKETPAIR` | 53 | 199 | 199 | W | std.os.socket_pair (Unix stream) | x86 | N |
 | `SPLICE` | 275 | 76 | 76 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
 | `STAT` | 4 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records; Propose typed following-path metadata; std.fs.lstat and fstat cover other cases only | — | design |
-| `STATFS` | 137 | 43 | 43 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
-| `STATX` | 332 | 291 | 291 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `STATFS` | 137 | 43 | 43 | W | std.os.statfs_bytes (typed Statfs, zeroed staging, frsize>0 published-field validation) | x86 | I12 |
+| `STATX` | 332 | 291 | 291 | W | std.os.statx (typed StatxFlags/StatxMask closed sets, wholly zeroed staging, copy-out only on success) | x86 | I12 |
 | `SWAPOFF` | 168 | 225 | 225 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `SWAPON` | 167 | 224 | 224 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `SYMLINK` | 88 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.symlink_bytes/symlinkat_bytes provide the checked path subset via symlinkat with AT_FDCWD; no direct symlink syscall | — | design |
@@ -488,7 +488,7 @@ ABI или ветка была протестирована. Детальные 
 | `USERFAULTFD` | 323 | 282 | 282 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `USTAT` | 136 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `UTIME` | 132 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
-| `UTIMENSAT` | 280 | 88 | 88 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `UTIMENSAT` | 280 | 88 | 88 | W | std.os.utimensat_bytes and std.os.futimens (typed Timespec, UTIME_NOW/UTIME_OMIT field values, closed AT_* flags) | x86 | I12 |
 | `UTIMES` | 235 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
 | `VFORK` | 58 | — | — | D | Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts | — | design |
 | `VHANGUP` | 153 | 58 | 58 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |

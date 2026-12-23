@@ -2,7 +2,7 @@
 
 ## Status of this increment
 
-`std.os` contains a versioned **Linux syscall-number catalog** for the Linux 64-bit targets supported by Golda, plus checked file, clock, bounded polling, synchronous process/signal, bounded IPv4/IPv6/Unix-stream socket, eventfd, pidfd, memfd, inotify, descriptor-xattr, epoll readiness, timerfd timer and process identity/resource query facades currently implemented for Linux x86-64:
+`std.os` contains a versioned **Linux syscall-number catalog** for the Linux 64-bit targets supported by Golda, plus checked file, clock, bounded polling, synchronous process/signal, bounded IPv4/IPv6/Unix-stream socket, eventfd, pidfd, memfd, inotify, descriptor-xattr, epoll readiness, timerfd timer, process identity/resource query, typed path-metadata/statistics, filesystem-state and priority facades currently implemented for Linux x86-64:
 
 - `SYS_*` values select the x86-64 Linux ABI when `@target_arch() == "x86_64"`;
 - AArch64 and RISC-V64 use the 64-bit asm-generic Linux numbering;
@@ -407,8 +407,8 @@ wrapper code and raw-SIR verification only.
 Linux x86-64, each a closed typed facade over its raw syscall — there is no
 raw-syscall executor behind them, and this surface contains **no setter and
 no process-wide mutation**: `setuid`/`setgid`/`setgroups`/`setrlimit`/
-`setpriority`/`setpgid`/`setsid` remain separate design work requiring its
-own approval.
+`setpgid`/`setsid` remain separate design work requiring its own approval
+(`setpriority` is now exposed as a closed typed facade — see Stage 12).
 
 - Scalars `std.os.getuid()`, `geteuid()`, `getgid()`, `getegid()`,
   `getppid()`, `gettid()`, `getpgrp() -> int` are infallible kernel
@@ -497,6 +497,82 @@ catalog exports, and a count-only ptrace injector proving the local
 guards — including every `pid > INT_MAX` form in both facades and the
 raw helper — issue no syscall. Injection evidence (forged returns,
 syscall counts) is kept strictly separate from real-kernel runs.
+
+## Stage 12: typed path metadata, filesystem state and priority
+
+Fifteen closed typed facades (thirteen required plus `sched_yield` and
+`sched_setaffinity`) over their raw syscalls. Every wrapper zeroes a
+private staging buffer before the call, copies the record out **only on
+kernel success**, and validates published fields before decoding; local
+boundary rejections return `Err(-22)`/`Err(-36)` **before** any syscall,
+kernel errors (`EPERM`, `ESRCH`, `EBADF`, `ENOSYS`, the kernel's own
+`EINVAL`) surface unchanged, and decode refusals on a subverted success
+return `Err(-5)` instead of a partially published record.
+
+- `std.os.statx(path, flags: StatxFlags, mask: StatxMask) -> Result[Statx, int]`
+  is `statx(2)` with a closed flag set (`AT_SYMLINK_NOFOLLOW=0x100`,
+  `AT_EMPTY_PATH`, `AT_NO_AUTOMOUNT`) and a closed `StatxMask` record of
+  `STATX_*` bits (type, mode, nlink, uid, gid, atime/mtime/ctime + nsec,
+  ino, size, blocks, btime); an all-zero mask and unknown/zero-degenerate
+  published masks are rejected locally (`-22`) or at decode (`-5`), paths
+  longer than 4095 bytes give `-36` and an empty path without
+  `AT_EMPTY_PATH` gives `-2`. The kernel may add unrequested known mask
+  bits (`MNT_ID`, `DIOALIGN`); the decode accepts the full known range.
+- `std.os.stat_bytes(path)`, `std.os.lstat_bytes(path)` — the same typed
+  `Statx` record over `newfstatat(2)` with `flags=0` (follow) and
+  `AT_SYMLINK_NOFOLLOW` (no follow). The pre-existing
+  `std.os.lstat`/`lstat_raw` surface is unchanged; both new wrappers are
+  built and tested uniformly over the same decode.
+- `std.os.access_bytes(path, mode) -> Result[int, int]` — mode is a closed
+  subset of `{read=4, write=2, execute=1}` (0 = `F_OK`, anything else
+  local `-22`); real-uid semantics (not effective) are the kernel's
+  `access(2)` behavior and are not re-implemented.
+- `std.os.faccessat_bytes(dirfd, path, mode, flags)` — mode as above,
+  flags a closed subset of `{AT_EACCESS, AT_SYMLINK_NOFOLLOW,
+  AT_EMPTY_PATH}`.
+- `std.os.utimensat_bytes(dirfd, path, atime, mtime, flags)` — flags a
+  closed subset of `{AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH}`; each `tv_nsec`
+  is in `[0, 1e9)` or exactly `UTIME_NOW`/`UTIME_OMIT`, and a negative
+  `tv_sec` with a real nanosecond field is rejected locally (`-22`).
+- `std.os.futimens(fd, atime, mtime)` — `utimensat(fd, "", ...,
+  AT_EMPTY_PATH)`; kernels older than 5.11 surface `ENOSYS` and the
+  availability test exits 77 (epoll_pwait2 pattern).
+- `std.os.statfs_bytes(path)`, `std.os.fstatfs(fd) -> Result[Statfs, int]`
+  — zeroed 120-byte staging, copy-out only on success, published-field
+  validation (`frsize > 0`, otherwise decode refusal `-5`).
+- `std.os.fchmod(fd, mode)` — mode must be within `0o7777`, else local
+  `-22`; `std.os.fchown(fd, uid, gid)` — `uid`/`gid == -1` means "do not
+  change" (documented), anything outside `[-1, 2^32-1]` is local `-22`,
+  and kernel `EPERM`/`ESRCH` surface unchanged.
+- `std.os.readahead(fd, offset, count)` — `offset >= 0`, `count > 0`
+  (`count == 0` is local `-22`); returns `Ok(0)`. The descriptor must be
+  open for reading — an `O_WRONLY` descriptor surfaces the kernel's
+  `EBADF`.
+- `std.os.setpriority(which: PriorityWhich, who, nice)` — `PriorityWhich`
+  is this stage's own closed enum `{Process, ProcessGroup, User}` (no
+  `getpriority` exists in the catalog, so no second enum is invented for
+  it), `nice` must be in `[-20, 19]` else local `-22`, `who == 0` for
+  `User` addresses the current user, and kernel `EPERM`/`ESRCH` surface
+  unchanged.
+- `std.os.sched_yield()`, `std.os.sched_setaffinity(cpuset: &[u8])` — the
+  CPU-set length must be a non-zero multiple of `sizeof(long)` and at most
+  4096 bytes, else local `-22`.
+
+EINTR policy follows the shared rule: queries (`statx`, `stat_bytes`,
+`lstat_bytes`, `access_bytes`, `faccessat_bytes`, `statfs_bytes`,
+`fstatfs`) retry on `EINTR`; mutations and blocking calls (`utimensat`,
+`futimens`, `fchmod`, `fchown`, `readahead`, `setpriority`,
+`sched_setaffinity`) do not; no wrapper ever closes-and-retries a
+descriptor.
+
+Tests: `tests/linux_stage12_tests.rs` — native O0–O3 value contracts
+(statx fields cross-checked against `stat_bytes`/`lstat_bytes` on `/tmp`,
+statfs/frsize sanity, positive calls for every wrapper), local `-EINVAL`
+negatives for every closed boundary (mask/flag/mode/nice/length windows,
+path length, empty path), and ptrace fixtures
+`tests/support/linux_statx_fault.py` / `tests/support/linux_statfs_fault.py`
+proving a partially published staging buffer (and a synthetic success over
+the zeroed buffer) is refused with `Err(-5)` instead of decoded.
 
 ## Safe wrapper roadmap
 
