@@ -54,6 +54,16 @@ PATHS = {
  'FORK': ('H', 'std.os.run; scheduler fork', 'x86', 'P,S'),
  'EXECVE': ('H', 'std.os.run (empty environment)', 'x86', 'P'),
  'WAIT4': ('H', 'std.os.run; scheduler wait', 'x86', 'P,S'),
+ 'FALLOCATE': ('W', 'std.os.fallocate (FallocateFlags keep_size/punch_hole/collapse_range/zero_range/insert_range closed to kernel bits; punch requires keep_size; kinds>1 -> -EINVAL)', 'x86', 'T10'),
+ 'FADVISE64': ('W', 'std.os.fadvise64 (Fadvise Normal/Random/Sequential/WillNeed/DontNeed/NoReuse closed to 0..5; length 0 = to EOF)', 'x86', 'T10'),
+ 'SYNC_FILE_RANGE': ('W', 'std.os.sync_file_range (SyncFileRangeFlags wait_before/write/wait_after closed to 1/2/4; empty mask -> -EINVAL)', 'x86', 'T10'),
+ 'SENDFILE': ('W', 'std.os.sendfile (private input offset; input position untouched, seekable output position advances, short count = Ok(n))', 'x86', 'T10'),
+ 'COPY_FILE_RANGE': ('W', 'std.os.copy_file_range (both offsets private, flags=0, short count = Ok(n))', 'x86', 'T10'),
+ 'SYNCFS': ('W', 'std.os.syncfs (borrowed FD, full-fs barrier status)', 'x86', 'T10'),
+ 'FLOCK': ('W', 'std.os.flock (FlockMode shared/exclusive/unlock exactly one + nonblocking; LOCK_NB=4)', 'x86', 'T10'),
+ 'CLOCK_GETRES': ('W', 'std.os.clock_getres (closed Clock set Realtime/Monotonic/Boottime; EINTR retried)', 'x86', 'T10'),
+ 'CLOCK_NANOSLEEP': ('W', 'std.os.clock_nanosleep (relative only, ns>=0; EINTR surfaced without retry)', 'x86', 'T10'),
+ 'EPOLL_PWAIT2': ('W', 'std.os.epoll_pwait2 (Epoll handle, typed packed mask, timeout_ns -1=inf, blocked signals; ENOSYS surfaced, no fallback)', 'x86', 'T10'),
  'MEMFD_CREATE': ('W', 'std.os.memfd_open (fixed CLOEXEC and ALLOW_SEALING)', 'x86', 'I8'),
  'FSETXATTR': ('W', 'std.os.xattr_set (user namespace, closed flags)', 'x86', 'I8'),
  'FGETXATTR': ('W', 'std.os.xattr_get (user namespace, bounded buffer)', 'x86', 'I8'),
@@ -233,7 +243,7 @@ runtime-тестов до реализации; их contracts и evidence пр�
 `tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
 `tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;
 **P** `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs`;
-**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **Q** `tests/linux_sysinfo_sched_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
+**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **T10** `tests/linux_alloc_time_stage10_tests.rs`; **Q** `tests/linux_sysinfo_sched_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
 **A** `tests/allocator_runtime_tests.rs`; **S** `src/par_threads_x86.rs`,
 `src/async_scheduler_x86.rs`, `tests/scheduler_runtime_regression_tests.rs`;
 **X** `src/codegen_x86_64.rs`, `tests/host_runtime_tests.rs`; **B**

@@ -1,17 +1,18 @@
 #![forbid(unsafe_code)]
 //! Verified execute-form evidence for the scoped futex v1 gate.
 //!
-//! The mandatory verifier now admits exactly one form: `ScopedExecute` bound
-//! by name to a worker whose first parameter is the participant token, with
+//! The mandatory verifier now admits two forms: `ScopedExecute` bound by
+//! name to a worker whose first parameter is the participant token, with
 //! atomic word operations borrowed directly by that participant inside the
-//! worker and boolean assertions in the parent. Owner-form operations
-//! (`ScopedRun`, `ScopedWordCreate/Drop`), unbound workers, ordinary calls
-//! into workers and every other intrinsic stay rejected. These tests exercise
-//! the public verification, optimizer-preservation and emit paths on the
-//! actual snapshot, then run the emitted binary natively with real
-//! concurrent workers — the obligations named in
-//! `docs/LINUX_FUTEX_V1_DESIGN.md`. Source syntax for these intrinsics
-//! remains closed.
+//! worker and boolean assertions in the parent (this file), and the bounded
+//! owner form `futex_v2_verify.rs`. Malformed owner-form operations —
+//! `ScopedRun`, `ScopedWordCreate/Drop` outside the bounded statement
+//! shape — unbound workers, ordinary calls into workers and every other
+//! intrinsic stay rejected. These tests exercise the public verification,
+//! optimizer-preservation and emit paths on the actual snapshot, then run
+//! the emitted binary natively with real concurrent workers — the
+//! obligations named in `docs/LINUX_FUTEX_V1_DESIGN.md`. Source syntax for
+//! these intrinsics remains closed.
 use golda::{
     ast::*,
     codegen_x86_64::CodegenX86_64,
@@ -205,7 +206,7 @@ fn verified_execute_form_passes_structural_verification_and_targets() {
 }
 
 #[test]
-fn owner_form_stays_closed_at_verification_and_emit() {
+fn malformed_owner_operations_stay_rejected_at_verification_and_emit() {
     for owner in [
         StdFn::ScopedRun { worker: 0 },
         StdFn::ScopedWordCreate,
@@ -218,12 +219,13 @@ fn owner_form_stays_closed_at_verification_and_emit() {
             .insert(0, SirStmt::Expr(call(owner, args)));
         let err = match verify_program(&p) {
             Err(e) => e,
-            Ok(()) => panic!("{owner:?}: owner form must stay rejected"),
+            Ok(()) => panic!("{owner:?}: malformed owner form must stay rejected"),
         };
         assert_eq!(err.code, "E0901", "{owner:?}");
-        // With participant metadata present the confinement site check may
-        // fire first (no nominal owner local); operation-only SIR dies at
-        // the structural fence. Either way the owner form is closed.
+        // These malformed shapes float the operation in expression
+        // position with integer operands: the site check fires first (no
+        // nominal owner local), and operation-only SIR dies at the same
+        // check. Either way the shape outside the bounded form is closed.
         let message = format!("{err:?}");
         assert!(
             [

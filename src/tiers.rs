@@ -432,10 +432,15 @@ mod cache_regressions {
         p.funcs[0].locals.push(crate::ast::LocalSlot {name:"owner".into(),
             ty:crate::ast::Type::ScopedFutexWord,qword_count:1});
         let before=p.funcs.clone();
+        // The independent optimizer fence still rejects the reserved type;
+        // mandatory verification now admits the inert owner local (bounded
+        // owner form), so optimization succeeds only as the identity
+        // preservation path — never by mutating the snapshot.
         assert_eq!(reject_scoped_optimization(&p).unwrap_err().code,"E0901");
         for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {
             let mut candidate=p.clone();
-            assert_eq!(optimize_program_with_tier(&mut candidate,tier,&CpuFeatures::baseline(),None).unwrap_err().code,"E0901");
+            optimize_program_with_tier(&mut candidate,tier,&CpuFeatures::baseline(),None)
+                .unwrap_or_else(|e|panic!("{tier:?}: reserved metadata must take the identity path: {e:?}"));
             assert_eq!(candidate.funcs,before);
         }
         p.funcs[0].locals.pop();

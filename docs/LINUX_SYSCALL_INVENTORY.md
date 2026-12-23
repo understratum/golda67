@@ -77,7 +77,7 @@ runtime-тестов до реализации; их contracts и evidence пр�
 `tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
 `tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;
 **P** `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs`;
-**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **Q** `tests/linux_sysinfo_sched_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
+**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **T10** `tests/linux_alloc_time_stage10_tests.rs`; **Q** `tests/linux_sysinfo_sched_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
 **A** `tests/allocator_runtime_tests.rs`; **S** `src/par_threads_x86.rs`,
 `src/async_scheduler_x86.rs`, `tests/scheduler_runtime_regression_tests.rs`;
 **X** `src/codegen_x86_64.rs`, `tests/host_runtime_tests.rs`; **B**
@@ -155,16 +155,16 @@ ABI или ветка была протестирована. Детальные 
 | `CHOWN` | 92 | — | — | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `CHROOT` | 161 | 51 | 51 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `CLOCK_ADJTIME` | 305 | 266 | 266 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
-| `CLOCK_GETRES` | 229 | 114 | 114 | P | Clocks and waiting: typed clock/time range and interruption semantics; Propose typed clock resolution; current std.os.clock_gettime exposes only monotonic/boottime | — | design |
+| `CLOCK_GETRES` | 229 | 114 | 114 | W | std.os.clock_getres (closed Clock set Realtime/Monotonic/Boottime; EINTR retried) | x86 | T10 |
 | `CLOCK_GETTIME` | 228 | 113 | 113 | W | std.os.clock_gettime (realtime/monotonic/boottime); std.time.host_clock_read; clock_ns | x86 facade; other backend paths separate | T,B |
-| `CLOCK_NANOSLEEP` | 230 | 115 | 115 | P | Clocks and waiting: typed clock/time range and interruption semantics | — | design |
+| `CLOCK_NANOSLEEP` | 230 | 115 | 115 | W | std.os.clock_nanosleep (relative only, ns>=0; EINTR surfaced without retry) | x86 | T10 |
 | `CLOCK_SETTIME` | 227 | 112 | 112 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `CLONE` | 56 | 220 | 220 | D | Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts | — | design |
 | `CLONE3` | 435 | 435† | 435† | D | Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts | — | design |
 | `CLOSE` | 3 | 57 | 57 | W | std.os.close/socket_close/eventfd_close/pidfd_close/memfd_close/inotify_close; host_close; process cleanup | x86 | F,P,N,I8 |
 | `CLOSE_RANGE` | 436 | 436 | 436 | I | process runner sets CLOEXEC | x86 | P |
 | `CONNECT` | 42 | 203 | 203 | W | std.os.socket_connect_ipv4/socket_connect_ipv6/socket_disconnect | x86 | N |
-| `COPY_FILE_RANGE` | 326 | 285 | 285 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `COPY_FILE_RANGE` | 326 | 285 | 285 | W | std.os.copy_file_range (both offsets private, flags=0, short count = Ok(n)) | x86 | T10 |
 | `CREAT` | 85 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.open_bytes(CreateTruncate) uses openat; modes are restricted | — | design |
 | `CREATE_MODULE` | 174 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `DELETE_MODULE` | 176 | 106 | 106 | D | Нет общего API: управление модулями ядра | — | policy |
@@ -176,7 +176,7 @@ ABI или ветка была протестирована. Детальные 
 | `EPOLL_CTL` | 233 | 21 | 21 | W | std.os.epoll_add/epoll_modify/epoll_remove (typed interest) | x86 | I8 |
 | `EPOLL_CTL_OLD` | 214 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `EPOLL_PWAIT` | 281 | 22 | 22 | W | std.os.epoll_pwait (typed signal mask) | x86 | I8 |
-| `EPOLL_PWAIT2` | 441 | 441 | 441 | P | Event/epoll readiness: owned descriptor, typed interest, timeout and EINTR | — | design |
+| `EPOLL_PWAIT2` | 441 | 441 | 441 | W | std.os.epoll_pwait2 (Epoll handle, typed packed mask, timeout_ns -1=inf, blocked signals; ENOSYS surfaced, no fallback) | x86 | T10 |
 | `EPOLL_WAIT` | 232 | — | — | W | std.os.epoll_wait (private packed event buffer) | x86 | I8 |
 | `EPOLL_WAIT_OLD` | 215 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `EVENTFD` | 284 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.eventfd_open uses eventfd2 with CLOEXEC; blocking and nonblocking modes | — | design |
@@ -187,8 +187,8 @@ ABI или ветка была протестирована. Детальные 
 | `EXIT_GROUP` | 231 | 94 | 94 | H | exit intrinsic and backend termination; process runner failure | all backend | P,B |
 | `FACCESSAT` | 269 | 48 | 48 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
 | `FACCESSAT2` | 439 | 439 | 439 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
-| `FADVISE64` | 221 | 223 | 223 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
-| `FALLOCATE` | 285 | 47 | 47 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `FADVISE64` | 221 | 223 | 223 | W | std.os.fadvise64 (Fadvise Normal/Random/Sequential/WillNeed/DontNeed/NoReuse closed to 0..5; length 0 = to EOF) | x86 | T10 |
+| `FALLOCATE` | 285 | 47 | 47 | W | std.os.fallocate (FallocateFlags keep_size/punch_hole/collapse_range/zero_range/insert_range closed to kernel bits; punch requires keep_size; kinds>1 -> -EINVAL) | x86 | T10 |
 | `FANOTIFY_INIT` | 300 | 262 | 262 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `FANOTIFY_MARK` | 301 | 263 | 263 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `FCHDIR` | 81 | 50 | 50 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
@@ -201,7 +201,7 @@ ABI или ветка была протестирована. Детальные 
 | `FGETXATTR` | 193 | 10 | 10 | W | std.os.xattr_get (user namespace, bounded buffer) | x86 | I8 |
 | `FINIT_MODULE` | 313 | 273 | 273 | D | Нет общего API: управление модулями ядра | — | policy |
 | `FLISTXATTR` | 196 | 13 | 13 | W | std.os.xattr_list (bounded buffer) | x86 | I8 |
-| `FLOCK` | 73 | 32 | 32 | P | FD notifications/locking: linear owner, event record parser and cleanup | — | design |
+| `FLOCK` | 73 | 32 | 32 | W | std.os.flock (FlockMode shared/exclusive/unlock exactly one + nonblocking; LOCK_NB=4) | x86 | T10 |
 | `FORK` | 57 | — | — | H | std.os.run; scheduler fork | x86 | P,S |
 | `FREMOVEXATTR` | 199 | 16 | 16 | W | std.os.xattr_remove (user namespace) | x86 | I8 |
 | `FSCONFIG` | 431 | 431 | 431 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
@@ -410,7 +410,7 @@ ABI или ветка была протестирована. Детальные 
 | `SEMGET` | 64 | 190 | 190 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
 | `SEMOP` | 65 | 193 | 193 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
 | `SEMTIMEDOP` | 220 | 192 | 192 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
-| `SENDFILE` | 40 | 71 | 71 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `SENDFILE` | 40 | 71 | 71 | W | std.os.sendfile (private input offset; input position untouched, seekable output position advances, short count = Ok(n)) | x86 | T10 |
 | `SENDMMSG` | 307 | 269 | 269 | P | Connected/addressed sockets: typed family/address, short I/O and close state | — | design |
 | `SENDMSG` | 46 | 211 | 211 | P | Connected/addressed sockets: typed family/address, short I/O and close state | — | design |
 | `SENDTO` | 44 | 206 | 206 | W | std.os.socket_send/socket_send_all/socket_send_to_ipv4/socket_send_to_ipv6 (MSG_NOSIGNAL) | x86 | N |
@@ -458,8 +458,8 @@ ABI или ветка была протестирована. Детальные 
 | `SYMLINK` | 88 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.symlink_bytes/symlinkat_bytes provide the checked path subset via symlinkat with AT_FDCWD; no direct symlink syscall | — | design |
 | `SYMLINKAT` | 266 | 36 | 36 | W | std.os.symlink_bytes/symlinkat_bytes; typed DirFd, byte paths | x86 | L |
 | `SYNC` | 162 | 81 | 81 | D | System-wide filesystem operation: no general wrapper in current scope | — | design |
-| `SYNCFS` | 306 | 267 | 267 | P | Descriptor limits and persistence: explicit ownership, blocking and OS errors | — | design |
-| `SYNC_FILE_RANGE` | 277 | 84 | 84 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `SYNCFS` | 306 | 267 | 267 | W | std.os.syncfs (borrowed FD, full-fs barrier status) | x86 | T10 |
+| `SYNC_FILE_RANGE` | 277 | 84 | 84 | W | std.os.sync_file_range (SyncFileRangeFlags wait_before/write/wait_after closed to 1/2/4; empty mask -> -EINVAL) | x86 | T10 |
 | `SYSFS` | 139 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `SYSINFO` | 99 | 179 | 179 | W | std.os.sysinfo (fixed 112-byte record, private staging, EINTR retry) | x86 | Q |
 | `SYSLOG` | 103 | 116 | 116 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
