@@ -446,9 +446,10 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
         }
         "__rt_scope_execute_private"=>{
-            // Experimental composition; internal SIR lowering is reachable
-            // only from test fixtures and mandatory verification rejects it.
-            // No source API is exposed.
+            // Structured complete-scope composition: mandatory
+            // verification admits it (v1) and source spells it as
+            // `std.os.futex_execute` (futex v3); malformed shapes are
+            // still rejected by the verifier.
             // rdi=initial u32, rsi=count 0..64, rdx=confined SysV worker,
             // rcx=exclusive, aligned qword output, disjoint from all other
             // storage. No address or PID table is returned. On success write

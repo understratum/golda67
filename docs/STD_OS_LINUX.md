@@ -133,7 +133,7 @@ The default descriptor is blocking: read waits when the counter is zero, and a w
 |---|---|---|
 | `eventfd` | Typed counter/semaphore wrapper implemented above | Blocking and nonblocking; no cancellation or deadline. |
 | `pidfd` | Typed open/signal/close subset implemented above | No wait/status decoding or close-once ownership; existing synchronous runner remains separate. |
-| `futex` | Deferred outside the completed stage-8 scope; not exposed | A futex wrapper needs a typed atomic-word capability and wait/wake lifecycle; a raw address/operation pair would violate the pointer boundary. |
+| `futex` | Exposed as the typed scoped owner API `std.os.futex_create` / `futex_drop` / `futex_run` / `futex_execute` / `futex_load` / `futex_store` / `futex_cas` / `futex_wait` / `futex_wake` (futex v3 source layer over the verified SIR intrinsics) | A raw address/operation pair would violate the pointer boundary; the exposed form is the linear `FutexWord` owner plus the worker-only `FutexParticipant` token, gated by the mandatory SIR verifier. See `docs/LINUX_FUTEX_V1_DESIGN.md` (source-level API, progress policy) and `tests/futex_v3_source_api.rs`. |
 | `inotify` | Nonblocking watch/read/remove with validated bounded parser | Explicit close; copied/stale watch IDs, overflow and recursive watches remain caller responsibilities. |
 | `memfd` | Bounded named anonymous file and seal subset | Explicit close with copyable descriptor; no shared mapping or linear ownership. |
 | xattrs | Descriptor-only `user.*` get/set/remove and list subset | Borrowed FD; no path/symlink variants or mutation outside the user namespace. |

@@ -135,11 +135,13 @@ Obligations discharged by this gate, per the table above:
   through return values, aggregates, ordinary calls, async/parallel
   constructs, rebinding or unbound participants is rejected.
 
-Deliberately not discharged, still closed:
+Deliberately not discharged at v1 (both since opened by futex v3, see
+"Source-level API" below):
 
-* The source-level API: `StdFn::resolve` does not spell these intrinsics,
-  the reserved types are not source-resolvable, and no source syntax
-  exists. Opening a gate does not create a public API.
+* The source-level API: at v1 `StdFn::resolve` did not spell these
+  intrinsics, the reserved types were not source-resolvable, and no
+  source syntax existed. Opening a gate does not create a public API —
+  the API arrived later, with its own evidence.
 
 Evidence: `tests/futex_v1_verify.rs` (structural verification, target
 restriction, tier identity preservation, native concurrent run of the
@@ -226,15 +228,92 @@ drop, live owner at exit), the `scoped_word_lowering_tests` module in
 injection), and the mandatory `sir_init`/`sir_lifetime` passes that carry
 the linear facts asserted above.
 
+## Source-level API (opened gate)
+
+The source spelling reserved at v1 exists as of futex v3. Two type
+names are ordinary source types: `FutexWord` (the linear owner, created
+and consumed exactly once) and `FutexParticipant` (the borrow token a
+worker receives as its first parameter; source never creates, moves or
+destroys it). `StdFn::resolve` spells nine operations under `std.os`:
+
+* `futex_create(initial, &mut status) -> FutexWord` — binds the bounded
+  owner; `initial` is a u32-range integer and `status` a direct mutable
+  slice of a frame `[int; N]` array (the parser materialises a
+  non-local slice operand into the direct slice local the site check
+  requires, defined by `SliceFromArray(frame_array, literal_extent)`).
+* `futex_drop(word, &mut status)` — consumes the owner exactly once;
+  the source linear checker rejects reuse and scope exit without a
+  drop.
+* `futex_run(worker, word, count)` / `futex_execute(worker, initial,
+  count)` — the leading worker argument is a function NAME (the
+  language has no function values): the parser binds it to the
+  variant's symbol field, and the mandatory verifier re-checks the
+  bound worker's name, signature and confinement on the final
+  snapshot. Generic or unknown workers are rejected at the call site
+  (E0113/E0012).
+* `futex_load(participant)`, `futex_store(participant, value)`,
+  `futex_cas(participant, expected, desired)`,
+  `futex_wait(participant, expected)` and
+  `futex_wake(participant, count)` — valid only inside the bound worker
+  on its `FutexParticipant` parameter; a participant operand in the
+  parent fails with E0901, and non-participant operands fail with
+  E0113.
+
+The source layer adds syntax shaping and precise diagnostics only; every
+safety property remains the mandatory SIR verifier's fail-closed
+judgement on the final snapshot, and every positive path runs the same
+verify → emit → native pipeline as the SIR fixtures. Non-Linux targets
+reject the source form with E0902. The futex word itself lives in the
+runtime's `MAP_SHARED` page and is worker-visible only — the `status`
+slice carries bounded errno receipts (0 after a successful create and a
+successful drop) — while the complete-scope execute form returns the
+final word value on a clean join.
+
+Evidence: `tests/futex_v3_source_api.rs` (owner, execute and cas-loop
+programs at O0–O3 native, six rejected source programs with pinned
+diagnostics, non-Linux target rejection).
+
+## Callback progress policy (observed)
+
+The public evidence must state what a bound worker's abnormal behaviour
+does to its caller. The following is the observed behaviour of the
+emitted runtime, each case pinned by a native test:
+
+* A worker that exits with a nonzero status fails the join: `run`
+  returns a nonzero failure status of its own — not the worker's exit
+  code — and never a clean result. The caller must treat the scope as
+  failed and still consume the owner with `futex_drop`; no parent-side
+  read of the word exists by construction, so there is no word state to
+  reuse.
+* A worker killed by a fatal signal (SIGKILL, SIGSEGV) is reaped with a
+  signal status: the join fails visibly the same way. Because the
+  worker is dead, no participant can remain live, so the process does
+  not fail-stop.
+* A stopped (SIGSTOP) worker never reaches a terminal state: `wait4`
+  does not report merely-stopped children, so the join blocks
+  indefinitely — no internal timeout and no premature return. This is
+  the no-cancellation boundary of the current design: a hung worker
+  hangs the scope, and an external kill of a hung worker unblocks the
+  join with the visible failure above.
+* When a join returns while a recorded PID is still unresolved (wait
+  failure paths), the emitted scan fail-stops the process with exit 103
+  rather than return to code that could destroy or reuse a possibly
+  live owner.
+
+Evidence: `tests/futex_v3_progress_policy.rs` (nonzero return, hang +
+external SIGKILL, external SIGSEGV, SIGSTOP blocking — native O0
+binaries reaped through bounded `try_wait` deadlines).
+
 ## Candidate implementation boundary: structured process scope
 
 A minimal useful extension could introduce a **new** effectful structured
 process scope, separate from `par_for`: create a fixed number of words before
 starting workers, make scoped capabilities available to the parent and those
 workers, then join all successfully created workers before allowing the scope
-to return or its mappings to be unmapped. The exact syntax and whether workers
-are expressed as blocks or functions still require implementation; neither
-is provided by this document. Workers must not be permitted to retain a
+to return or its mappings to be unmapped. The syntax has since
+materialised as function workers named at the call site
+(`std.os.futex_run(worker, word, count)`, see "Source-level API" above);
+this document still does not provide block-worker syntax. Workers must not be permitted to retain a
 capability outside the scope, send it through an untracked channel or create
 additional untracked children with it. A successful join alone does not make
 an unsound escaping capability safe.
