@@ -2858,10 +2858,12 @@ fn __std_os_le_dword(bytes: &[u8], at: int) -> int {
 // Scalar identity queries: infallible on the kernel path (these calls
 // always answer), so they return plain non-negative ints. The raw
 // intrinsic range-checks its closed kind word locally and reports
-// -EINVAL for anything else before the syscall. getppid is 0 for a
-// process reparented to init; gettid is the calling thread and equals
-// the pid only for the main thread; getpgrp is the caller's process
-// group.
+// -EINVAL for anything else before the syscall. getppid reports the
+// parent as seen in the caller's PID namespace and is0 only when that
+// parent lies outside the visible namespace; a same-namespace orphan
+// reparented to init reports init's pid (normally1), not0. gettid is
+// the calling thread and equals the pid only for the main thread;
+// getpgrp is the caller's process group.
 fn __std_os_getuid() -> int {
     __std_os_linux_file_guard()
     return linux_host_identity(0)

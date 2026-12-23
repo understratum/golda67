@@ -412,8 +412,11 @@ own approval.
 
 - Scalars `std.os.getuid()`, `geteuid()`, `getgid()`, `getegid()`,
   `getppid()`, `gettid()`, `getpgrp() -> int` are infallible kernel
-  queries returned as plain non-negative ints (`getppid` returns `0` only
-  for a process reparented to init; `gettid` equals the pid only for the
+  queries returned as plain non-negative ints (`getppid` reports the
+  parent as seen in the caller's PID namespace and is `0` only when that
+  parent lies outside the visible namespace — a same-namespace orphan
+  reparented to init reports init's pid, normally `1`, not `0`;
+  `gettid` equals the pid only for the
   main thread).
 - `std.os.getpgid(pid)`, `getsid(pid) -> Result[int, int]`: every `pid`
   outside `0..=INT_MAX` (negative **or** above `INT_MAX`) is rejected

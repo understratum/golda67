@@ -280,7 +280,64 @@ fn check_rusage() -> int {
     return 0
 }
 
+// Orphan-reparent dance roles, selected by the baked __ROLE__ literal:
+//0 runs the ordinary value contracts,1 is the middle process (spawns the
+// child through the synchronous run and blocks in its exact-PID wait
+// until the harness kills it),2 is the orphan child (captures getppid
+// while the middle is alive, signals readiness, waits for the parent's
+// death, then reports the reaper pid). The harness-side protocol needs
+// no sleeps: readiness and the report travel over the inherited stdout
+// pipe, and the wait is a bounded spin on the observed parent changing.
+fn orphan_middle() -> int {
+    let child: [u8;__CHILD_LEN__] = [__CHILD_BYTES__]
+    // host_run rejects an empty argument buffer (local -EINVAL) and
+    // requires a NUL-terminated one, so argv[0] carries the child path.
+    let mut abuf: [u8;512] = [u8(0);512]
+    let end = std.os.argv_append(&mut abuf,0,&child).unwrap_or(-1)
+    if end < 1 { return 44 }
+    let argv: &[u8] = &abuf
+    match std.os.run(&child, argv.slice(0,end),0,1,2) {
+        Ok(status) => match status {
+            ProcessStatus::Exited(code) => { if code != 0 { return 41 } },
+            ProcessStatus::Signaled(_) => return 42,
+        },
+        Err(e) => { return 43 },
+    }
+    return 0
+}
+fn orphan_child() -> int {
+    let before = std.os.getppid()
+    if before < 1 { return 50 }
+    let mut mark: [u8;1] = [u8(170)]
+    match std.os.write_some(1,&mark,0,1) {
+        Ok(n) => { if n != 1 { return 51 } },
+        Err(e) => { return 52 },
+    }
+    let mut after = std.os.getppid()
+    let mut spins = 0
+    while after == before {
+        after = std.os.getppid()
+        spins = spins + 1
+        if spins > 200000000 { return 54 }
+    }
+    let mut out: [u8;8] = [u8(0);8]
+    out[0] = u8(after & 255)
+    out[1] = u8((after >> 8) & 255)
+    out[2] = u8((after >> 16) & 255)
+    out[3] = u8((after >> 24) & 255)
+    out[4] = u8((after >> 32) & 255)
+    out[5] = u8((after >> 40) & 255)
+    out[6] = u8((after >> 48) & 255)
+    out[7] = u8((after >> 56) & 255)
+    match std.os.write_some(1,&out,0,8) {
+        Ok(n) => { if n != 8 { return 55 } },
+        Err(e) => { return 56 },
+    }
+    return 0
+}
 fn main() -> int {
+    if __ROLE__ == 1 { return orphan_middle() }
+    if __ROLE__ == 2 { return orphan_child() }
     let a = check_ids()
     if a != 0 { return a }
     let b = check_session(__REAPED_PID__)
@@ -296,7 +353,7 @@ fn main() -> int {
 "#;
 
 /// Replace the bake tokens with concrete literal text.
-fn bake(source: &str, reaped: i64, groups: &[i64], rlimit_cur: i64, rlimit_max: i64) -> String {
+fn bake(source: &str, reaped: i64, groups: &[i64], rlimit_cur: i64, rlimit_max: i64, role: u8, child: &[u8]) -> String {
     let mut padded: Vec<i64> = groups.to_vec();
     let len = padded.len().max(1);
     padded.resize(len, 0);
@@ -312,12 +369,18 @@ fn bake(source: &str, reaped: i64, groups: &[i64], rlimit_cur: i64, rlimit_max: 
         .replace("__GROUPS_COUNT__", &groups.len().to_string())
         .replace("__RLIMIT_CUR__", &rlimit_cur.to_string())
         .replace("__RLIMIT_MAX__", &rlimit_max.to_string())
+        .replace("__ROLE__", &role.to_string())
+        .replace("__CHILD_LEN__", &child.len().to_string())
+        .replace(
+            "__CHILD_BYTES__",
+            &child.iter().map(|b| format!("u8({b})")).collect::<Vec<_>>().join(","),
+        )
 }
 
 /// The same program with harmless compile-only expectations: used for the
 /// target-gate test, where nothing is executed.
 fn bake_for_compile(source: &str) -> String {
-    bake(source, 999_999, &[3, 999], 1024, 524_288)
+    bake(source,999_999, &[3,999],1024,524_288,0,b"/nonexistent-orphan-child")
 }
 
 /// The facade guard and the Linux host intrinsic gate reject every
@@ -501,6 +564,7 @@ mod native {
     use super::{bake, compile, NATIVE_TEMPLATE, TIERS};
     use golda::ast::{OptTier, TargetOs};
     use std::{
+        io::Read,
         os::unix::fs::PermissionsExt,
         process::Command,
         sync::atomic::{AtomicU64, Ordering},
@@ -547,11 +611,68 @@ mod native {
         let mut child = Command::new("/bin/true").spawn().expect("spawn reaped child");
         let reaped = i64::from(child.id());
         child.wait().expect("reap child");
-        let source = bake(NATIVE_TEMPLATE, reaped, &groups, nofile[0], nofile[1]);
+        let source = bake(NATIVE_TEMPLATE, reaped, &groups, nofile[0], nofile[1],0,b"/nonexistent-orphan-child");
         for tier in TIERS {
             let root = temp_root(&format!("values-{tier:?}"));
             let code = build_and_run(&source, tier, &root);
             assert_eq!(code, 0, "{tier:?}: exit={code}");
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    /// Deterministic orphan/reparent contract, no sleeps anywhere: the
+    /// middle process spawns the orphan child through the synchronous
+    /// `run` and blocks in its exact-PID wait; the child captures
+    /// `getppid` while that parent is provably alive (it cannot exit
+    /// before the child does), writes a readiness byte, and spins —
+    /// bounded, never sleeping — until the observed parent changes.
+    /// The harness kills the middle after the readiness byte, which
+    /// orphans the child into init inside the same PID namespace, and
+    /// reads the child's 8-byte little-endian reaper report. Contract
+    /// under test: a same-namespace orphan reports init's pid (1), not
+    /// 0; 0 is reserved for a parent outside the visible namespace.
+    #[test]
+    fn orphan_reparent_reports_init_pid_all_tiers() {
+        let dummy_child = b"/nonexistent-orphan-child";
+        for tier in TIERS {
+            let root = temp_root(&format!("orphan-{tier:?}"));
+            let child_src = bake(NATIVE_TEMPLATE,999_999,&[3,999],1024,524_288,2,dummy_child);
+            let child_art = compile(&child_src, tier, TargetOs::LinuxX86_64)
+                .unwrap_or_else(|e| panic!("orphan child {tier:?}: {e:?}"));
+            let child_exe = root.join("exe-orphan-child");
+            std::fs::write(&child_exe, child_art.bytes).unwrap();
+            std::fs::set_permissions(&child_exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let child_path = child_exe.to_str().expect("utf8 child path").as_bytes();
+            let mid_src = bake(NATIVE_TEMPLATE,999_999,&[3,999],1024,524_288,1,child_path);
+            let mid_art = compile(&mid_src, tier, TargetOs::LinuxX86_64)
+                .unwrap_or_else(|e| panic!("orphan middle {tier:?}: {e:?}"));
+            let mid_exe = root.join("exe-orphan-middle");
+            std::fs::write(&mid_exe, mid_art.bytes).unwrap();
+            std::fs::set_permissions(&mid_exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            let (mut rep_r, rep_w) = std::io::pipe().expect("report pipe");
+            let mut middle = Command::new(&mid_exe)
+                .current_dir(&root)
+                .stdin(std::process::Stdio::null())
+                .stdout(rep_w)
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn orphan middle");
+            let mut ready = [0u8;1];
+            if rep_r.read_exact(&mut ready).is_err() {
+                let status = middle.wait().expect("wait middle after eof");
+                panic!("{tier:?}: no ready byte; middle status={status:?}");
+            }
+            assert_eq!(ready[0],170, "{tier:?}: bad ready marker");
+            let middle_pid = i64::from(middle.id());
+            middle.kill().expect("kill middle");
+            let mut report = [0u8;8];
+            rep_r.read_exact(&mut report).expect("ppid report");
+            let reported = i64::from_le_bytes(report);
+            let status = middle.wait().expect("wait middle");
+            assert!(!status.success(), "{tier:?}: middle should die from the kill");
+            assert_eq!(reported,1, "{tier:?}: orphan ppid (middle pid {middle_pid})");
+            assert_ne!(reported, middle_pid, "{tier:?}: still parented to the middle");
             std::fs::remove_dir_all(&root).unwrap();
         }
     }

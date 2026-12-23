@@ -230,7 +230,7 @@ ABI или ветка была протестирована. Детальные 
 | `GETPGRP` | 111 | — | — | W | std.os.getpgrp (caller process group as plain int) | x86 | I10 |
 | `GETPID` | 39 | 172 | 172 | W | std.os.current_pid; getpid intrinsic | x86 | P,X |
 | `GETPMSG` | 181 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
-| `GETPPID` | 110 | 173 | 173 | W | std.os.getppid (plain int; 0 only for a process reparented to init) | x86 | I10 |
+| `GETPPID` | 110 | 173 | 173 | W | std.os.getppid (plain int; parent pid in caller PID namespace, 0 only if parent outside the namespace; same-namespace orphan gets reaper pid, normally 1) | x86 | I10 |
 | `GETPRIORITY` | 140 | 141 | 141 | P | Priority, session and limit mutation: separate permission and process-wide mutation contract | — | design |
 | `GETRANDOM` | 318 | 278 | 278 | W | std.os.getrandom (typed GetrandomFlags, partial-result contract) | x86 | I9 |
 | `GETRESGID` | 120 | 150 | 150 | W | std.os.getresgid (Result of ResIds triplet from a private 12-byte buffer) | x86 | I10 |

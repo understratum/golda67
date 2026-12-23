@@ -74,7 +74,7 @@ PATHS = {
  'GETEUID': ('W', 'std.os.geteuid (closed effective-identity query, plain non-negative int)', 'x86', 'I10'),
  'GETGID': ('W', 'std.os.getgid (closed group query, plain non-negative int)', 'x86', 'I10'),
  'GETEGID': ('W', 'std.os.getegid (closed effective-group query, plain non-negative int)', 'x86', 'I10'),
- 'GETPPID': ('W', 'std.os.getppid (plain int; 0 only for a process reparented to init)', 'x86', 'I10'),
+ 'GETPPID': ('W', 'std.os.getppid (plain int; parent pid in caller PID namespace, 0 only if parent outside the namespace; same-namespace orphan gets reaper pid, normally 1)', 'x86', 'I10'),
  'GETTID': ('W', 'std.os.gettid (calling thread id; numeric id proves no ownership or liveness)', 'x86', 'I10'),
  'GETPGRP': ('W', 'std.os.getpgrp (caller process group as plain int)', 'x86', 'I10'),
  'GETPGID': ('W', 'std.os.getpgid (Result; pid outside 0..=INT_MAX rejected locally, no syscall; raw helper enforces the same window; kernel ESRCH surfaced)', 'x86', 'I10'),
