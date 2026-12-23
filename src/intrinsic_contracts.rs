@@ -437,7 +437,15 @@ mod tests {
             }
             let mut p=base.clone();
             p.funcs[0].locals.push(LocalSlot {name:"owner".into(),ty:Type::ScopedFutexWord,qword_count:1});
-            assert_eq!(crate::sir_verify::verify_program(&p).unwrap_err().code,"E0901","reserved {func:?}");
+            // The bounded owner form admits a direct, inert owner local
+            // (no operation bound to it): it can never hold a word because
+            // no create site exists, and the independent optimizer fence
+            // still forces identity for any program carrying the reserved
+            // type. Every forged operation above stays E0901.
+            crate::sir_verify::verify_program(&p).unwrap_or_else(|e|panic!("inert owner local must stay admissible for {func:?}: {e:?}"));
+            assert!(crate::sir_scope_confinement::reject_optimizer_operations(
+                &p,crate::sir_verify::VerificationLimits::default().max_nodes).is_err(),
+                "optimizer fence must stay closed for {func:?}");
         }
         for func in [StdFn::ScopedExecute {worker:0},StdFn::ScopedExecute {worker:usize::MAX}] {
             assert_eq!(func.signature().arguments,&[ArgKind::Int,ArgKind::Int]);
