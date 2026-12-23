@@ -8156,7 +8156,8 @@ impl CodegenX86_64 {
                 // Private complete-scope form. There is no source-resolvable
                 // function pointer or output pointer: the latter is a qword
                 // in this frame, and the return is u32 on success or -errno.
-                // Mandatory SIR preflight still rejects this operation.
+                // The v1 gate admits this operation through the mandatory
+                // name-bound confinement receipt; malformed sites stay E0901.
                 self.emit(&[0x57,0x56,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53]);
                 for arg in args {self.emit_expr(arg,func,name_to_idx);self.emit(&[0x50]);}
                 self.emit(&[0x49,0x89,0xe3,0x48,0x83,0xe4,0xf0,0x48,0x83,0xec,16]);
@@ -8173,10 +8174,11 @@ impl CodegenX86_64 {
                 self.emit(&[0x41,0x5b,0x41,0x5a,0x41,0x59,0x41,0x58,0x5e,0x5f]);
             }
             StdFn::ScopedRun {worker}=>{
-                // Still unreachable through verified SIR. A future verifier
-                // must bind the string-table worker symbol to a confined
-                // participant signature and prove owner provenance and
-                // whole-program process confinement.
+                // Admitted by the v2 bounded owner-form gate: the mandatory
+                // site check binds this string-table worker symbol to a
+                // confined (participant, int) -> int signature, and the
+                // owner operand comes from a create-bound local whose
+                // provenance and exact lifetime the dataflow establishes.
                 // Evaluate operands first, then keep a private 64-PID table on
                 // an explicitly aligned stack even in nested expressions.
                 self.emit(&[0x57,0x56,0x41,0x50,0x41,0x51,0x41,0x52,0x41,0x53]);
@@ -8186,8 +8188,9 @@ impl CodegenX86_64 {
                 self.emit(&[0x48,0x89,0xe7,0x31,0xc0,0xb9,64,0,0,0,0xfc,0xf3,0x48,0xab]);
                 self.emit(&[0x4c,0x8b,0x94,0x24,0,2,0,0,0x49,0x8b,0x32,0x49,0x8b,0x4a,8]);
                 // Resolve against the final function vector, not the vector
-                // order at the time the symbolic call was constructed. This
-                // is private code: the gate still rejects all such calls.
+                // order at the time the symbolic call was constructed. The
+                // symbol binding is re-verified on this exact snapshot after
+                // every transformation.
                 let target=self.scoped_worker_target(worker,name_to_idx);
                 self.emit_lea_rdx_func(target);self.emit(&[0x48,0x89,0xe7]);
                 self.emit_call_rt("__rt_scope_run_joined");

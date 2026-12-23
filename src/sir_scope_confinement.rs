@@ -1,17 +1,24 @@
-//! Whole-program confinement gate for the verified execute form of the scoped
-//! futex, plus fail-closed rejection of everything outside it.
+//! Whole-program confinement gate for the verified execute form and the
+//! bounded owner form of the scoped futex, plus fail-closed rejection of
+//! everything outside them.
 //!
-//! The gate admits exactly three operation classes: the complete-scope
+//! The gate admits exactly five operation classes: the complete-scope
 //! `ScopedExecute` entry (site-checked against a bound worker signature),
-//! atomic word operations borrowed directly by a participant parameter of a
-//! worker that some execute site binds by name, and the boolean `Assert`.
-//! Owner-form operations (`ScopedRun`, `ScopedWordCreate/Drop`), every other
+//! the owner form (`ScopedWordCreate` bound to a fresh nominal owner local
+//! with a frame-derived status slice, `ScopedRun` site-checked against a
+//! direct owner local and a bounded count, `ScopedWordDrop` only as a
+//! discarded statement consuming that local), atomic word operations
+//! borrowed directly by a participant parameter of a worker that some
+//! execute or run site binds by name, and the boolean `Assert`. Every other
 //! intrinsic, parallel and async constructs are rejected everywhere rather
 //! than trusted from a partial list of unsafe operations. Reserved owner
-//! metadata is still rejected outright by the candidate nested-capability
-//! checks; participant metadata is confined to direct worker parameters.
-//! This is syntactic confinement, not provenance, lifetime or cleanup proof:
-//! the runtime side of those obligations is tested separately, and the
+//! metadata is confined by the candidate nested-capability checks to direct
+//! locals of the owning function (never parameters, returns, struct fields
+//! or aggregate elements); participant metadata is confined to direct worker
+//! parameters. This is syntactic confinement: provenance, linear lifetime
+//! and no-leak discipline for the owner are enforced independently by the
+//! type checkers and the definite-initialization/resource-lifetime dataflow
+//! over these same sites, the runtime helpers fail closed on join, and the
 //! remaining evidence lives in `docs/LINUX_FUTEX_V1_DESIGN.md`.
 use crate::{ast::*,diag::Diagnostic,sir_verify::{expr_children,VerificationLimits}};
 
@@ -43,13 +50,13 @@ pub(crate) fn reject_optimizer_operations(p:&CompiledProgram,mut left:usize)->Re
     // missing names and layout validity are the mandatory verifier's job.
     for structure in &p.structs {
         spend!();
-        for (_,ty) in &structure.fields {reject_nested_capability(ty,false,limits,&mut left)?;}
+        for (_,ty) in &structure.fields {reject_nested_capability(ty,false,false,limits,&mut left)?;}
     }
     for f in &p.funcs {
         spend!();
-        reject_nested_capability(&f.ret_ty,false,limits,&mut left)?;
-        for (_,ty,_) in &f.params {reject_nested_capability(ty,false,limits,&mut left)?;}
-        for local in &f.locals {reject_nested_capability(&local.ty,false,limits,&mut left)?;}
+        reject_nested_capability(&f.ret_ty,false,false,limits,&mut left)?;
+        for (_,ty,_) in &f.params {reject_nested_capability(ty,false,false,limits,&mut left)?;}
+        for local in &f.locals {reject_nested_capability(&local.ty,false,false,limits,&mut left)?;}
         for s in &f.body {add!(Task::Stmt(s));}
     }
     while let Some(t)=todo.pop() {
@@ -200,8 +207,11 @@ fn verify_worker(f:&SirFunc,limits:VerificationLimits,left:&mut usize)->Result<(
 }
 /// Necessary syntactic checks on a candidate run site and its symbolic target.
 /// A successful result is NOT a receipt: it proves no owner initialization,
-/// exclusivity, provenance, quiescence, cleanup, or absence of other reapers.
-/// The mandatory verifier still rejects every `ScopedRun` unconditionally.
+/// exclusivity, runtime join success, quiescence, cleanup, or absence of
+/// other reapers. Owner liveness at this site (created before, not yet
+/// dropped) comes from the mandatory initialization and resource-lifetime
+/// dataflow over this exact snapshot; join and reaper behavior stay
+/// runtime-side evidence.
 fn verify_run_site(p:&CompiledProgram,caller:usize,worker:usize,args:&[SirExpr],
                    limits:VerificationLimits,left:&mut usize)->Result<(),Diagnostic> {
     let f=p.funcs.get(caller).ok_or_else(||error("invalid scoped run caller"))?;
@@ -264,6 +274,107 @@ fn verify_execute_site(p:&CompiledProgram,caller:usize,worker:usize,args:&[SirEx
     verify_worker_target(p,caller,worker,limits,left)
 }
 
+// --- Bounded owner form (v2) site checks -----------------------------------
+
+/// Provenance shape of the status operand of `ScopedWordCreate/Drop`: a
+/// direct slice local of full-width mutable ints whose admitted producer in
+/// a scoped program is `SliceFromArray` over a frame array with a literal
+/// extent that matches that storage. Position and definite initialization
+/// are NOT proven here: the mandatory definite-initialization and
+/// resource-lifetime dataflow over this exact snapshot establishes that
+/// the defining let executed before the site and that the storage is live.
+/// This check only excludes raw addresses, caller-provided parameter
+/// slices and foreign buffers from the status role.
+fn verify_status_slice(f:&SirFunc,arg:&SirExpr,left:&mut usize)->Result<(),Diagnostic> {
+    let SirExpr::Var(slot)=arg else {
+        return Err(error("internal scoped futex operation status requires a direct nominal slice local"));
+    };
+    let local=f.locals.get(*slot).ok_or_else(||error("internal scoped futex operation status requires a direct nominal slice local"))?;
+    if !matches!(&local.ty,Type::Slice {elem,mutable:true} if **elem==Type::int()) || local.qword_count==0 {
+        return Err(error("internal scoped futex operation status requires a direct nominal slice local"));
+    }
+    // Bounded shape scan over every statement, including unreachable and
+    // nested ones: the slice must be defined somewhere by a let or assign
+    // of `SliceFromArray(frame_array, literal_extent)` with matching
+    // full-width int storage. Exhaustion is an error, never a clean result.
+    let mut stmts:Vec<&SirStmt>=f.body.iter().collect();
+    while let Some(s)=stmts.pop() {
+        let Some(n)=left.checked_sub(1) else{return Err(error("scoped status slice work limit exceeded"));};
+        *left=n;
+        match s {
+            SirStmt::Let {slot:def_slot,init:SirExpr::StdCall {func:crate::stdlib::StdFn::SliceFromArray,args}}|
+            SirStmt::Assign {slot:def_slot,val:SirExpr::StdCall {func:crate::stdlib::StdFn::SliceFromArray,args}}=>{
+                if *def_slot==*slot && args.len()==2 {
+                    if let (SirExpr::Var(array_slot),SirExpr::Int(len))=(&args[0],&args[1]) {
+                        if let Some(array)=f.locals.get(*array_slot) {
+                            if let Type::Array(elem,count)=&array.ty {
+                                if **elem==Type::int() && *len>0 && usize::try_from(*len).ok()==Some(*count) {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            SirStmt::If {then_body,else_body,..}=>{stmts.extend(then_body.iter());stmts.extend(else_body.iter());},
+            SirStmt::While {body,..}|SirStmt::ForRange {body,..}=>{stmts.extend(body.iter());},
+            SirStmt::Switch {cases,default_body,..}=>{
+                for (_,body) in cases {stmts.extend(body.iter());}
+                stmts.extend(default_body.iter());
+            },
+            SirStmt::CfgGraph {blocks,..}=>for b in blocks {stmts.extend(b.stmts.iter());},
+            _=>{},
+        }
+    }
+    Err(error("internal scoped futex operation status requires a frame-derived slice from SliceFromArray"))
+}
+
+/// Necessary syntactic checks for a bounded owner-form create site: the
+/// result binds one direct nominal owner local from a let or assign, the
+/// initial word is a bounded literal or initialized integer local, and the
+/// status operand passes the frame-derived slice check. A successful
+/// result is NOT a receipt: it proves no runtime success, no join, no
+/// absence of other reapers and no cleanup. The mandatory initialization
+/// and resource-lifetime passes independently establish the linear
+/// discipline (fresh define over a dead slot, single consume, no use after
+/// drop, no live owner at exit) on this exact snapshot, and the runtime
+/// helper fails closed on invalid input.
+fn verify_create_site(p:&CompiledProgram,caller:usize,slot:usize,args:&[SirExpr],
+                      left:&mut usize)->Result<(),Diagnostic> {
+    let f=p.funcs.get(caller).ok_or_else(||error("invalid scoped create caller"))?;
+    let shape=||error("internal scoped futex operation requires a direct nominal owner local binding at its own statement");
+    if f.is_async || args.len()!=2 {return Err(shape());}
+    if !f.locals.get(slot).is_some_and(|l|l.ty==Type::ScopedFutexWord && l.qword_count==1) {
+        return Err(shape());
+    }
+    match &args[0] {
+        SirExpr::Int(n) if (0..=0xFFFF_FFFF).contains(n)=>{},
+        SirExpr::Var(s) if initialized_scope_operand(f,*s,left)?=>{},
+        _=>return Err(error("scoped create initial word must be a u32-bounded literal or initialized integer local")),
+    }
+    verify_status_slice(f,&args[1],left)
+}
+
+/// Necessary syntactic checks for a bounded owner-form drop site: only a
+/// direct statement expression may consume the owner, operand zero must be
+/// the direct nominal owner local, and the status operand passes the
+/// frame-derived slice check. The discarded result carries no capability
+/// (on failure the runtime returns the unchanged owner, which is dropped
+/// here and can never be used again — a failed unmap may leak a page but
+/// cannot produce a use-after-free). Linear consume, double-drop and
+/// exit-leak discipline come from the mandatory resource-lifetime dataflow.
+fn verify_drop_site(p:&CompiledProgram,caller:usize,args:&[SirExpr],
+                    left:&mut usize)->Result<(),Diagnostic> {
+    let f=p.funcs.get(caller).ok_or_else(||error("invalid scoped drop caller"))?;
+    let shape=||error("internal scoped futex operation requires a direct nominal owner local");
+    if f.is_async || args.len()!=2 {return Err(shape());}
+    match args.first() {
+        Some(SirExpr::Var(slot)) if f.locals.get(*slot).is_some_and(|l|l.ty==Type::ScopedFutexWord && l.qword_count==1)=>{},
+        _=>return Err(shape()),
+    }
+    verify_status_slice(f,&args[1],left)
+}
+
 fn verify_worker_target(p:&CompiledProgram,caller:usize,worker:usize,
                         limits:VerificationLimits,left:&mut usize)->Result<(),Diagnostic> {
     let symbol=p.strings.get(worker).ok_or_else(||error("invalid scoped worker symbol"))?;
@@ -287,13 +398,18 @@ fn verify_worker_target(p:&CompiledProgram,caller:usize,worker:usize,
 // Inspect nested metadata without trusting that a nominal capability is a
 // valid aggregate element. Struct definitions are visited separately by the
 // caller; unknown or malformed layouts remain the main verifier's concern.
-fn reject_nested_capability(ty:&Type,allow_participant:bool,limits:VerificationLimits,left:&mut usize)->Result<(),Diagnostic> {
+// An owner type is admitted only as a direct local (depth zero) of a
+// function the caller marks with `allow_owner`: never as a parameter (the
+// caller would supply unproven provenance), never as a return value, and
+// never nested inside an array, slice, reference or struct field.
+fn reject_nested_capability(ty:&Type,allow_participant:bool,allow_owner:bool,limits:VerificationLimits,left:&mut usize)->Result<(),Diagnostic> {
     let mut todo=vec![(ty,0usize)];
     while let Some((ty,depth))=todo.pop() {
         *left=left.checked_sub(1).ok_or_else(||error("scoped metadata work limit exceeded"))?;
         if depth>limits.max_depth {return Err(error("scoped metadata depth limit exceeded"));}
         match ty {
-            Type::ScopedFutexWord=>return Err(error("complete scope cannot expose an owner type")),
+            Type::ScopedFutexWord if depth!=0 || !allow_owner=>
+                return Err(error("complete scope cannot expose an owner type outside a direct local")),
             Type::ScopedFutexParticipant if depth!=0 || !allow_participant=>
                 return Err(error("participant may only be direct worker metadata")),
             Type::Array(inner,_)|Type::Slice {elem:inner,..}|Type::Ref(inner)|Type::Future(inner,_)|
@@ -323,12 +439,12 @@ pub(crate) fn verify(p:&CompiledProgram,limits:VerificationLimits)->Result<(),Di
 }
 
 /// Name-level liveness scope for worker participants: the set of functions
-/// bound as the target of at least one `ScopedExecute` site anywhere in this
-/// exact snapshot. Word operations are only admitted inside a worker from
-/// this set, so a participant parameter alone never authorizes atomic access.
-/// This does not prove the site is reachable, that a scope runs successfully,
-/// or that no optimizer later rewrites the symbol; final verification repeats
-/// this binding after every transformation.
+/// bound as the target of at least one `ScopedExecute` or `ScopedRun` site
+/// anywhere in this exact snapshot. Word operations are only admitted inside
+/// a worker from this set, so a participant parameter alone never authorizes
+/// atomic access. This does not prove the site is reachable, that a scope
+/// runs successfully, or that no optimizer later rewrites the symbol; final
+/// verification repeats this binding after every transformation.
 fn collect_bound_workers(p:&CompiledProgram,mut left:usize)->std::collections::HashSet<usize> {
     let mut bound=std::collections::HashSet::new();
     let mut stmts:Vec<&SirStmt>=Vec::new();
@@ -358,9 +474,9 @@ fn collect_bound_workers(p:&CompiledProgram,mut left:usize)->std::collections::H
     while let Some(e)=exprs.pop() {
         let Some(n)=left.checked_sub(1) else{return bound;};
         left=n;
-        if let SirExpr::StdCall {func:crate::stdlib::StdFn::ScopedExecute {worker},..}=e {
-            // An unresolvable symbol binds nothing here; the execute site
-            // check reports it with the authoritative diagnostic.
+        if let SirExpr::StdCall {func:crate::stdlib::StdFn::ScopedExecute {worker}|crate::stdlib::StdFn::ScopedRun {worker},..}=e {
+            // An unresolvable symbol binds nothing here; the site check
+            // reports it with the authoritative diagnostic.
             if let Some(symbol)=p.strings.get(*worker) {
                 for (idx,other) in p.funcs.iter().enumerate() {
                     if other.name==*symbol {bound.insert(idx);}
@@ -399,7 +515,7 @@ fn verify_with_mode(p:&CompiledProgram,limits:VerificationLimits,candidate:bool)
         // references need no graph walk because every declaration is checked.
         left=left.checked_sub(p.structs.len()).ok_or_else(||error("scoped metadata work limit exceeded"))?;
         for structure in &p.structs {for (_,ty) in &structure.fields {
-            reject_nested_capability(ty,false,limits,&mut left)?;
+            reject_nested_capability(ty,false,false,limits,&mut left)?;
         }}
     }
     for (idx,f) in p.funcs.iter().enumerate() {
@@ -420,13 +536,18 @@ fn verify_with_mode(p:&CompiledProgram,limits:VerificationLimits,candidate:bool)
             worker_names.insert(f.name.as_str());worker_indices.insert(idx);
         }
         if candidate {
-            reject_nested_capability(&f.ret_ty,false,limits,&mut left)?;
+            reject_nested_capability(&f.ret_ty,false,false,limits,&mut left)?;
             for (i,(_,ty,_)) in f.params.iter().enumerate() {
-                reject_nested_capability(ty,is_worker && i==0,limits,&mut left)?;
+                // An owner is never a parameter: the caller would hand over
+                // unproven provenance. Only a worker's direct participant
+                // parameter is admissible here.
+                reject_nested_capability(ty,is_worker && i==0,false,limits,&mut left)?;
             }
             let participant=if is_worker {Some(f.params[0].2)}else{None};
             for (slot,local) in f.locals.iter().enumerate() {
-                reject_nested_capability(&local.ty,participant==Some(slot),limits,&mut left)?;
+                // Direct owner locals are the one admissible owner shape;
+                // nesting inside aggregates is still rejected above.
+                reject_nested_capability(&local.ty,participant==Some(slot),true,limits,&mut left)?;
             }
         }
         for s in &f.body {add!(Task::Stmt(s));}
@@ -438,8 +559,10 @@ fn verify_with_mode(p:&CompiledProgram,limits:VerificationLimits,candidate:bool)
         match task {
             Task::Expr(e)=>{
                 match e {
-                    SirExpr::StdCall {func:crate::stdlib::StdFn::ScopedRun {worker},args}=>
-                        verify_run_site(p,current,*worker,args,limits,&mut left)?,
+                    SirExpr::StdCall {func:crate::stdlib::StdFn::ScopedRun {worker},args}=>{
+                        verify_run_site(p,current,*worker,args,limits,&mut left)?;
+                        if candidate {scoped_effect[current]=true;}
+                    },
                     SirExpr::StdCall {func:crate::stdlib::StdFn::ScopedExecute {worker},args}=>{
                         verify_execute_site(p,current,*worker,args,limits,&mut left)?;
                         if candidate {scoped_effect[current]=true;}
@@ -457,20 +580,32 @@ fn verify_with_mode(p:&CompiledProgram,limits:VerificationLimits,candidate:bool)
                         callers[callee].push(current);
                     }
                 }
+                // Owner create/drop are authorized only by their direct
+                // statement context, checked when that statement is visited
+                // below. Any other expression position is a forged owner
+                // operation and fails closed with the structural diagnostic.
+                if matches!(e,SirExpr::StdCall {func:crate::stdlib::StdFn::ScopedWordCreate|crate::stdlib::StdFn::ScopedWordDrop,..}) {
+                    return Err(error("internal scoped futex operation must consume or bind a direct nominal owner local at its own statement"));
+                }
                 // Fail-closed operation allowlist for the verified execute
-                // form. Every entry names its own justification: the
-                // complete-scope entry is site-checked above, atomic words
+                // form and the bounded owner form. Every entry names its own
+                // justification: the complete-scope entry and the owner-form
+                // run site are site-checked above (owner create/drop never
+                // reach this list — they are statement-checked), atomic words
                 // are only reachable through a participant parameter of a
-                // worker that some execute site binds, and Assert observes
-                // only booleans. Owner-form operations, scheduling, memory,
-                // printing and every other intrinsic stay outside the gate,
-                // as do parallel and async constructs.
+                // worker that some execute or run site binds, `SliceFromArray`
+                // only re-expresses existing frame storage as the status
+                // slice those sites require, and Assert observes only
+                // booleans. Scheduling, memory, printing and every other
+                // intrinsic stay outside the gate, as do parallel and async
+                // constructs.
                 let allowed_scoped_intrinsic=match e {
-                    SirExpr::StdCall {func:crate::stdlib::StdFn::ScopedExecute {..},..}=>true,
+                    SirExpr::StdCall {func:crate::stdlib::StdFn::ScopedExecute {..}|crate::stdlib::StdFn::ScopedRun {..},..}=>true,
                     SirExpr::StdCall {func:crate::stdlib::StdFn::ScopedWordLoad|crate::stdlib::StdFn::ScopedWordStore|
                         crate::stdlib::StdFn::ScopedWordCas|crate::stdlib::StdFn::ScopedWordWait|
                         crate::stdlib::StdFn::ScopedWordWake,..}=>
                         worker_indices.contains(&current)&&bound_workers.contains(&current),
+                    SirExpr::StdCall {func:crate::stdlib::StdFn::SliceFromArray,..}=>true,
                     SirExpr::StdCall {func:crate::stdlib::StdFn::Assert,..}=>true,
                     _=>false,
                 };
@@ -480,6 +615,22 @@ fn verify_with_mode(p:&CompiledProgram,limits:VerificationLimits,candidate:bool)
                 for child in expr_children(e) {add!(Task::Expr(child));}
             }
             Task::Stmt(s)=>match s {
+                // The owner form's two statement sites. Both authorize the
+                // operation, charge the effect and then walk only the
+                // operands: the create/drop node itself never re-enters the
+                // generic expression walk, where it would be rejected as a
+                // forged position.
+                SirStmt::Let {slot,init:SirExpr::StdCall {func:crate::stdlib::StdFn::ScopedWordCreate,args}}|
+                SirStmt::Assign {slot,val:SirExpr::StdCall {func:crate::stdlib::StdFn::ScopedWordCreate,args}}=>{
+                    verify_create_site(p,current,*slot,args,&mut left)?;
+                    if candidate {scoped_effect[current]=true;}
+                    for arg in args {add!(Task::Expr(arg));}
+                },
+                SirStmt::Expr(SirExpr::StdCall {func:crate::stdlib::StdFn::ScopedWordDrop,args})=>{
+                    verify_drop_site(p,current,args,&mut left)?;
+                    if candidate {scoped_effect[current]=true;}
+                    for arg in args {add!(Task::Expr(arg));}
+                },
                 SirStmt::Let {init,..}|SirStmt::Assign {val:init,..}|SirStmt::Expr(init)|SirStmt::Return(Some(init))=>add!(Task::Expr(init)),
                 SirStmt::IndexAssign {idx,val,..}=>{add!(Task::Expr(idx));add!(Task::Expr(val));},
                 SirStmt::FieldAssign {val,..}=>add!(Task::Expr(val)),
@@ -612,7 +763,10 @@ mod tests {
             f.body.insert(0,SirStmt::Expr(SirExpr::StdCall {func,args}));
             assert!(check_worker(&f).is_ok(),"{func:?}");
             let mut p=program();p.funcs.push(f);
-            assert_eq!(verify(&p,VerificationLimits::default()).unwrap_err().code,"E0901"); // global gate stays closed
+            // A participant parameter alone never binds the worker: with no
+            // execute/run site naming it, the word operation stays
+            // unconfined and the whole program is rejected.
+            assert_eq!(verify(&p,VerificationLimits::default()).unwrap_err().code,"E0901");
         }
         let mut f=worker();
         f.body.insert(0,SirStmt::While {cond:SirExpr::Bool(false),body:vec![
@@ -931,8 +1085,13 @@ mod tests {
             id:0,stmts:vec![],term:SirCfgTerm::Return(Some(SirExpr::StdCall {
                 func:StdFn::ScopedRun {worker:symbol},args:vec![SirExpr::Var(0),SirExpr::Int(2)]}))}]}];
         p.funcs.push(caller);p.funcs.push(worker());
-        let err=verify(&p,VerificationLimits::default()).unwrap_err();
-        assert!(format!("{err:?}").contains("intrinsic, parallel or async"),"{err:?}");
+        // The bounded owner form admits a well-formed run site even in an
+        // unreachable CFG region: reachability is not this receipt's job,
+        // and the enclosing function's metadata (owner local, count, target)
+        // is what the site check reads. Initialization of that owner is the
+        // mandatory dataflow's job in the full pipeline, not this walk's.
+        verify(&p,VerificationLimits::default())
+            .unwrap_or_else(|e|panic!("valid run site in unreachable CFG must verify: {e:?}"));
         p.funcs[1].locals[0].ty=Type::int();
         let err=verify(&p,VerificationLimits::default()).unwrap_err();
         assert!(format!("{err:?}").contains("direct nominal owner"),"{err:?}");
@@ -1013,12 +1172,12 @@ mod tests {
             p.funcs.push(unrelated);
             let err=crate::sir_verify::verify_program(&p).unwrap_err();
             assert_eq!(err.code,"E0901");
-            // Owner-form operations report the structural fence; execute and
-            // participant operations now die in the confinement receipt
-            // (invalid binding or the fail-closed operation policy) instead
-            // of the former unconditional blanket. All three are E0901.
+            // Owner-form operations die at their statement/site checks with
+            // the structural owner diagnostic; execute and participant
+            // operations die in the confinement receipt (invalid binding or
+            // the fail-closed operation policy). All are E0901.
             let message=format!("{err:?}");
-            assert!(["internal scoped futex operation","intrinsic, parallel or async","scoped worker"]
+            assert!(["internal scoped futex operation","intrinsic, parallel or async","scoped worker","direct nominal owner"]
                 .iter().any(|marker|message.contains(marker)),"{func:?}: {err:?}");
             assert_eq!(crate::codegen_x86_64::CodegenX86_64::emit_binary(&p,TargetOs::LinuxX86_64).unwrap_err().code,"E0901");
             for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {
@@ -1026,7 +1185,7 @@ mod tests {
                 let err=crate::tiers::optimize_program_with_tier(&mut candidate,tier,&crate::cpu::CpuFeatures::baseline(),None).unwrap_err();
                 assert_eq!(err.code,"E0901","{func:?} {tier:?}");
                 let message=format!("{err:?}");
-                assert!(["internal scoped futex operation","intrinsic, parallel or async","scoped worker"]
+                assert!(["internal scoped futex operation","intrinsic, parallel or async","scoped worker","direct nominal owner"]
                     .iter().any(|marker|message.contains(marker)),"{func:?} {tier:?}: {err:?}");
             }
         }
