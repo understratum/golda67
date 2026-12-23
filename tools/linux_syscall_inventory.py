@@ -70,6 +70,21 @@ PATHS = {
  'TIMERFD_SETTIME': ('W', 'std.os.timerfd_settime (relative/absolute, non-negative ns)', 'x86', 'I8'),
  'TIMERFD_GETTIME': ('W', 'std.os.timerfd_gettime (checked TimerValue)', 'x86', 'I8'),
  'GETRANDOM': ('W', 'std.os.getrandom (typed GetrandomFlags, partial-result contract)', 'x86', 'I9'),
+ 'GETUID': ('W', 'std.os.getuid (closed identity query, plain non-negative int)', 'x86', 'I10'),
+ 'GETEUID': ('W', 'std.os.geteuid (closed effective-identity query, plain non-negative int)', 'x86', 'I10'),
+ 'GETGID': ('W', 'std.os.getgid (closed group query, plain non-negative int)', 'x86', 'I10'),
+ 'GETEGID': ('W', 'std.os.getegid (closed effective-group query, plain non-negative int)', 'x86', 'I10'),
+ 'GETPPID': ('W', 'std.os.getppid (plain int; parent pid in caller PID namespace, 0 only if parent outside the namespace; same-namespace orphan gets reaper pid, normally 1)', 'x86', 'I10'),
+ 'GETTID': ('W', 'std.os.gettid (calling thread id; numeric id proves no ownership or liveness)', 'x86', 'I10'),
+ 'GETPGRP': ('W', 'std.os.getpgrp (caller process group as plain int)', 'x86', 'I10'),
+ 'GETPGID': ('W', 'std.os.getpgid (Result; pid outside 0..=INT_MAX rejected locally, no syscall; raw helper enforces the same window; kernel ESRCH surfaced)', 'x86', 'I10'),
+ 'GETSID': ('W', 'std.os.getsid (Result; pid outside 0..=INT_MAX rejected locally, no syscall; raw helper enforces the same window; kernel ESRCH surfaced)', 'x86', 'I10'),
+ 'GETRESUID': ('W', 'std.os.getresuid (Result of ResIds triplet from a private 12-byte buffer)', 'x86', 'I10'),
+ 'GETRESGID': ('W', 'std.os.getresgid (Result of ResIds triplet from a private 12-byte buffer)', 'x86', 'I10'),
+ 'GETGROUPS': ('W', 'std.os.getgroups fill plus getgroups_count query (slot-vs-capacity checked)', 'x86', 'I10'),
+ 'GETRLIMIT': ('W', 'std.os.getrlimit (Result of Rlimit via prlimit64 read; no setter path)', 'x86', 'I10'),
+ 'PRLIMIT64': ('W', 'std.os.getrlimit read half: pid0, new_limit hard-wired NULL, 16-byte record', 'x86', 'I10'),
+ 'GETRUSAGE': ('W', 'std.os.getrusage (Result of Rusage; RUSAGE_SELF only, 144-byte kernel record)', 'x86', 'I10'),
 
  'FCNTL': ('W', 'std.os.dup_cloexec, memfd_seals/memfd_add_seal, socket_nonblocking/eventfd_nonblocking; process runner validates/duplicates descriptors', 'x86', 'P,N,I8,FD'),
  'DUP': ('H', 'std.os.dup_cloexec uses fcntl F_DUPFD_CLOEXEC, not dup', 'x86', 'FD'),
@@ -218,7 +233,7 @@ runtime-тестов до реализации; их contracts и evidence пр�
 `tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
 `tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;
 **P** `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs`;
-**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **Q** `tests/linux_sysinfo_sched_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
+**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **Q** `tests/linux_sysinfo_sched_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
 **A** `tests/allocator_runtime_tests.rs`; **S** `src/par_threads_x86.rs`,
 `src/async_scheduler_x86.rs`, `tests/scheduler_runtime_regression_tests.rs`;
 **X** `src/codegen_x86_64.rs`, `tests/host_runtime_tests.rs`; **B**

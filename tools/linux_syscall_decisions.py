@@ -29,8 +29,8 @@ RECVMMSG RECVMSG SENDMMSG SENDMSG
     ('P', 'Clocks and waiting: typed clock/time range and interruption semantics', '''
 CLOCK_GETRES CLOCK_NANOSLEEP NANOSLEEP
 '''),
-    ('P', 'Process identity/resources: typed PID/UID/GID and checked kernel errors', '''
-GETEGID GETEUID GETGID GETGROUPS GETPGID GETPGRP GETPPID GETRESGID GETRESUID GETRLIMIT GETRUSAGE GETSID GETTID GETUID PRLIMIT64 SETPGID SETPRIORITY SETRLIMIT SETSID
+    ('P', 'Priority, session and limit mutation: separate permission and process-wide mutation contract', '''
+SETPGID SETPRIORITY SETRLIMIT SETSID
 '''),
     ('P', 'Memory/IPC: linear owner, layout, sharing and synchronization contract', '''
 FUTEX FUTEX_WAITV MEMBARRIER MINCORE MSYNC

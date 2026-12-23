@@ -1,10 +1,18 @@
-//! Conservative whole-program incompatibility gate for a future scoped futex.
+//! Whole-program confinement gate for the verified execute form of the scoped
+//! futex, plus fail-closed rejection of everything outside it.
 //!
-//! This gate is deliberately insufficient to enable the capability. It rejects
-//! every intrinsic, parallel construct and async construct anywhere in a
-//! candidate program, rather than trusting a partial list of unsafe operations.
-//! `sir_layout` independently rejects the reserved type until provenance,
-//! scoped borrows, effects and lifecycle are implemented.
+//! The gate admits exactly three operation classes: the complete-scope
+//! `ScopedExecute` entry (site-checked against a bound worker signature),
+//! atomic word operations borrowed directly by a participant parameter of a
+//! worker that some execute site binds by name, and the boolean `Assert`.
+//! Owner-form operations (`ScopedRun`, `ScopedWordCreate/Drop`), every other
+//! intrinsic, parallel and async constructs are rejected everywhere rather
+//! than trusted from a partial list of unsafe operations. Reserved owner
+//! metadata is still rejected outright by the candidate nested-capability
+//! checks; participant metadata is confined to direct worker parameters.
+//! This is syntactic confinement, not provenance, lifetime or cleanup proof:
+//! the runtime side of those obligations is tested separately, and the
+//! remaining evidence lives in `docs/LINUX_FUTEX_V1_DESIGN.md`.
 use crate::{ast::*,diag::Diagnostic,sir_verify::{expr_children,VerificationLimits}};
 
 fn error(message:&str)->Diagnostic {
@@ -307,9 +315,61 @@ pub(crate) fn candidate_preflight(p:&CompiledProgram,limits:VerificationLimits)-
 
 /// Reject incompatible constructs anywhere in a candidate scoped program,
 /// including uncalled functions and unreachable branches. This is not a
-/// lifetime verifier and is invoked only by fail-closed capability preflight.
+/// lifetime verifier. It is invoked from the mandatory layout preflight when
+/// reserved metadata exists and from the structural verifier at the first
+/// scoped operation, so operation-only SIR receives the same receipt.
 pub(crate) fn verify(p:&CompiledProgram,limits:VerificationLimits)->Result<(),Diagnostic>{
     verify_with_mode(p,limits,false)
+}
+
+/// Name-level liveness scope for worker participants: the set of functions
+/// bound as the target of at least one `ScopedExecute` site anywhere in this
+/// exact snapshot. Word operations are only admitted inside a worker from
+/// this set, so a participant parameter alone never authorizes atomic access.
+/// This does not prove the site is reachable, that a scope runs successfully,
+/// or that no optimizer later rewrites the symbol; final verification repeats
+/// this binding after every transformation.
+fn collect_bound_workers(p:&CompiledProgram,mut left:usize)->std::collections::HashSet<usize> {
+    let mut bound=std::collections::HashSet::new();
+    let mut stmts:Vec<&SirStmt>=Vec::new();
+    let mut exprs:Vec<&SirExpr>=Vec::new();
+    for f in &p.funcs {for s in &f.body {stmts.push(s);}}
+    while let Some(s)=stmts.pop() {
+        let Some(n)=left.checked_sub(1) else{return bound;};
+        left=n;
+        match s {
+            SirStmt::Let {init,..}|SirStmt::Assign {val:init,..}|SirStmt::Expr(init)|SirStmt::Return(Some(init))=>exprs.push(init),
+            SirStmt::IndexAssign {idx,val,..}=>{exprs.push(idx);exprs.push(val);},
+            SirStmt::FieldAssign {val,..}=>exprs.push(val),
+            SirStmt::If {cond,then_body,else_body}=>{exprs.push(cond);for x in then_body.iter().chain(else_body){stmts.push(x);}},
+            SirStmt::While {cond,body}=>{exprs.push(cond);for x in body{stmts.push(x);}},
+            SirStmt::ForRange {start,end,body,..}=>{exprs.push(start);exprs.push(end);for x in body{stmts.push(x);}},
+            SirStmt::Switch {scrut,cases,default_body}=>{exprs.push(scrut);
+                for (_,body) in cases {for x in body{stmts.push(x);}}for x in default_body{stmts.push(x);}},
+            SirStmt::CfgGraph {blocks,..}=>for b in blocks {
+                for x in &b.stmts{stmts.push(x);}
+                match &b.term {SirCfgTerm::Branch {cond,..}|SirCfgTerm::Return(Some(cond))=>exprs.push(cond),_=>{}}
+            },
+            SirStmt::TailCallSelf {args}=>exprs.extend(args.iter()),
+            SirStmt::Prefetch {idx,..}=>exprs.push(idx),
+            SirStmt::SimdVecLoop {..}|SirStmt::Return(None)|SirStmt::Break|SirStmt::Continue=>{},
+        }
+    }
+    while let Some(e)=exprs.pop() {
+        let Some(n)=left.checked_sub(1) else{return bound;};
+        left=n;
+        if let SirExpr::StdCall {func:crate::stdlib::StdFn::ScopedExecute {worker},..}=e {
+            // An unresolvable symbol binds nothing here; the execute site
+            // check reports it with the authoritative diagnostic.
+            if let Some(symbol)=p.strings.get(*worker) {
+                for (idx,other) in p.funcs.iter().enumerate() {
+                    if other.name==*symbol {bound.insert(idx);}
+                }
+            }
+        }
+        for child in expr_children(e) {exprs.push(child);}
+    }
+    bound
 }
 
 fn verify_with_mode(p:&CompiledProgram,limits:VerificationLimits,candidate:bool)->Result<(),Diagnostic>{
@@ -371,6 +431,7 @@ fn verify_with_mode(p:&CompiledProgram,limits:VerificationLimits,candidate:bool)
         }
         for s in &f.body {add!(Task::Stmt(s));}
     }
+    let bound_workers=collect_bound_workers(p,left);
     while let Some((task,idx))=todo.pop(){
         current=idx;
         left=left.checked_sub(1).ok_or_else(||error("scoped-futex preflight work limit exceeded"))?;
@@ -396,14 +457,24 @@ fn verify_with_mode(p:&CompiledProgram,limits:VerificationLimits,candidate:bool)
                         callers[callee].push(current);
                     }
                 }
-                let allowed_candidate_intrinsic=candidate && match e {
+                // Fail-closed operation allowlist for the verified execute
+                // form. Every entry names its own justification: the
+                // complete-scope entry is site-checked above, atomic words
+                // are only reachable through a participant parameter of a
+                // worker that some execute site binds, and Assert observes
+                // only booleans. Owner-form operations, scheduling, memory,
+                // printing and every other intrinsic stay outside the gate,
+                // as do parallel and async constructs.
+                let allowed_scoped_intrinsic=match e {
                     SirExpr::StdCall {func:crate::stdlib::StdFn::ScopedExecute {..},..}=>true,
                     SirExpr::StdCall {func:crate::stdlib::StdFn::ScopedWordLoad|crate::stdlib::StdFn::ScopedWordStore|
                         crate::stdlib::StdFn::ScopedWordCas|crate::stdlib::StdFn::ScopedWordWait|
-                        crate::stdlib::StdFn::ScopedWordWake,..}=>worker_indices.contains(&current),
+                        crate::stdlib::StdFn::ScopedWordWake,..}=>
+                        worker_indices.contains(&current)&&bound_workers.contains(&current),
+                    SirExpr::StdCall {func:crate::stdlib::StdFn::Assert,..}=>true,
                     _=>false,
                 };
-                if matches!(e,SirExpr::StdCall {..}|SirExpr::ParReduce {..}|SirExpr::Await {..}) && !allowed_candidate_intrinsic {
+                if matches!(e,SirExpr::StdCall {..}|SirExpr::ParReduce {..}|SirExpr::Await {..}) && !allowed_scoped_intrinsic {
                     return Err(error("intrinsic, parallel or async operation with scoped futex capability is not confined"));
                 }
                 for child in expr_children(e) {add!(Task::Expr(child));}
@@ -810,13 +881,19 @@ mod tests {
         assert!(candidate_preflight(&with_local,limits).is_ok());
         with_local.funcs[0].body.remove(0);
         assert!(candidate_preflight(&with_local,limits).is_err()); // unreachable != initialized
-        // A syntactic candidate remains unusable at every optimizer tier and
-        // in mandatory verification; it does not assert a lifetime proof.
-        assert_eq!(verify(&p,limits).unwrap_err().code,"E0901");
-        assert_eq!(crate::sir_verify::verify_program(&p).unwrap_err().code,"E0901");
+        // The well-formed candidate is the verified execute form: mandatory
+        // verification accepts it, and every optimizer tier preserves the
+        // snapshot by identity (scoped fence bypass). This still asserts no
+        // lifetime, cleanup or provenance proof beyond the confinement
+        // receipt — those obligations remain with the runtime tests and the
+        // evidence table in the design document.
+        assert!(verify(&p,limits).is_ok());
+        if let Err(e)=crate::sir_verify::verify_program(&p) {panic!("verify_program: {e:?}");}
         for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {
             let mut clone=p.clone();
-            assert_eq!(crate::tiers::optimize_program_with_tier(&mut clone,tier,&crate::cpu::CpuFeatures::baseline(),None).unwrap_err().code,"E0901");
+            crate::tiers::optimize_program_with_tier(&mut clone,tier,&crate::cpu::CpuFeatures::baseline(),None)
+                .unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));
+            assert_eq!(clone.funcs,p.funcs,"{tier:?} must preserve the scoped snapshot");
         }
         for intrinsic in [StdFn::SchedFork,StdFn::SchedWait,StdFn::SchedLoad,StdFn::HostSignal,StdFn::Min] {
             let mut bad=p.clone();bad.funcs[0].body.insert(0,SirStmt::If {cond:SirExpr::Bool(false),then_body:vec![
@@ -863,7 +940,9 @@ mod tests {
     #[test]
     fn ordinary_calls_cannot_enter_a_scoped_worker() {
         let mut p=program();p.funcs.push(worker());
-        assert!(verify(&p,VerificationLimits::default()).is_ok()); // still rejected by layout preflight
+        // Op-less participant metadata is confined but not itself a
+        // violation; the ordinary-call edge below is.
+        assert!(verify(&p,VerificationLimits::default()).is_ok());
         p.funcs[0].body.insert(0,SirStmt::If {cond:SirExpr::Bool(false),then_body:vec![
             SirStmt::Expr(SirExpr::Call {func_name:"scope_worker".into(),args:vec![]})],else_body:vec![]});
         let err=verify(&p,VerificationLimits::default()).unwrap_err();
@@ -934,13 +1013,21 @@ mod tests {
             p.funcs.push(unrelated);
             let err=crate::sir_verify::verify_program(&p).unwrap_err();
             assert_eq!(err.code,"E0901");
-            assert!(format!("{err:?}").contains("internal scoped futex operation"),"{func:?}: {err:?}");
+            // Owner-form operations report the structural fence; execute and
+            // participant operations now die in the confinement receipt
+            // (invalid binding or the fail-closed operation policy) instead
+            // of the former unconditional blanket. All three are E0901.
+            let message=format!("{err:?}");
+            assert!(["internal scoped futex operation","intrinsic, parallel or async","scoped worker"]
+                .iter().any(|marker|message.contains(marker)),"{func:?}: {err:?}");
             assert_eq!(crate::codegen_x86_64::CodegenX86_64::emit_binary(&p,TargetOs::LinuxX86_64).unwrap_err().code,"E0901");
             for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {
                 let mut candidate=p.clone();
                 let err=crate::tiers::optimize_program_with_tier(&mut candidate,tier,&crate::cpu::CpuFeatures::baseline(),None).unwrap_err();
                 assert_eq!(err.code,"E0901","{func:?} {tier:?}");
-                assert!(format!("{err:?}").contains("internal scoped futex operation"));
+                let message=format!("{err:?}");
+                assert!(["internal scoped futex operation","intrinsic, parallel or async","scoped worker"]
+                    .iter().any(|marker|message.contains(marker)),"{func:?} {tier:?}: {err:?}");
             }
         }
     }
@@ -950,6 +1037,21 @@ mod tests {
         p.funcs[0].locals.push(LocalSlot {name:"futex".into(),ty:Type::ScopedFutexWord,qword_count:1});
         p.funcs[0].body.push(SirStmt::Expr(SirExpr::StdCall {func:StdFn::SchedFork,args:vec![]}));
         let err=crate::sir_verify::verify_program(&p).unwrap_err();
+        assert_eq!(err.code,"E0901");
+        // The owner local trips the nested-capability rejection inside the
+        // confinement receipt itself; both this and the operation policy are
+        // confinement-layer diagnostics, not an unrelated structural error.
+        let message=format!("{err:?}");
+        assert!(message.contains("complete scope cannot expose an owner type")||
+            message.contains("intrinsic, parallel or async"),"{err:?}");
+        // With participant metadata but no owner local the same program is
+        // rejected by the fail-closed operation policy alone. (A program
+        // with no scoped marker at all is an ordinary program: SchedFork is
+        // a normal intrinsic there and no confinement receipt applies.)
+        let mut scoped=program();
+        scoped.funcs.push(worker());
+        scoped.funcs[0].body.push(SirStmt::Expr(SirExpr::StdCall {func:StdFn::SchedFork,args:vec![]}));
+        let err=crate::sir_verify::verify_program(&scoped).unwrap_err();
         assert_eq!(err.code,"E0901");
         assert!(format!("{err:?}").contains("intrinsic, parallel or async"),"{err:?}");
     }

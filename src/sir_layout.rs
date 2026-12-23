@@ -56,6 +56,13 @@ impl<'a> Layouts<'a> {
                 Type::Slice {elem,..}=>{
                     if self.is_linear(elem){return Err(err("linear resource elements require unimplemented per-element ownership tracking"));}
                 }
+                // The participant is a borrowed runtime-scoped token: it has
+                // no consuming operation by design (drop admits only the
+                // owner), so exit-time linear accounting cannot apply to it.
+                // Confinement — direct participant borrow, no rebinding, no
+                // escape, execute-site binding — replaces that discipline.
+                // The owner type stays linear for the owner form.
+                Type::ScopedFutexParticipant=>{},
                 _ if ty.is_linear()=>out.push(base),
                 _=>{}
             }
@@ -75,7 +82,11 @@ impl<'a> Layouts<'a> {
         let mut ty=ty;let mut mult=1usize;
         while let Type::Array(elem,n)=ty {mult=mult.checked_mul(*n).ok_or_else(||err("array layout size overflow"))?;ty=elem;}
         let base=match ty {
-            Type::ScopedFutexWord|Type::ScopedFutexParticipant=>return Err(err("scoped futex capability is not implemented")),
+            // One machine word for the opaque handle. Mandatory validate()
+            // runs the whole-program confinement receipt before any reserved
+            // type may reach this sizing primitive; direct callers (private
+            // emitter paths) size storage only and authorize nothing.
+            Type::ScopedFutexWord|Type::ScopedFutexParticipant=>8,
             Type::Struct(name)=>*self.bytes.get(name.as_str()).ok_or_else(||err("unknown struct layout"))?,
             Type::BitInt {bits,..}=>usize::from(*bits).div_ceil(8).next_power_of_two(),
             Type::F32=>4,Type::I64x4|Type::F64x4=>32,Type::Str|Type::Slice {..}|Type::Ref(_)=>16,Type::Void=>0,
@@ -118,15 +129,17 @@ pub(crate) fn validate(p:&CompiledProgram,limits:VerificationLimits)->Result<Lay
                 if depth>limits.max_depth{return Err(err("type metadata nesting limit exceeded"));}
                 match ty {
                     Type::ScopedFutexWord|Type::ScopedFutexParticipant=>{
-                        // Participant candidates undergo the additional
-                        // syntactic subset check, but its success is never a
-                        // receipt: the original strict gate and unconditional
-                        // capability rejection remain in force.
-                        if matches!(ty,Type::ScopedFutexParticipant) {
-                            crate::sir_scope_confinement::candidate_preflight(p,limits)?;
-                        }
+                        // Reserved metadata is admissible only behind the
+                        // whole-program confinement receipt, rechecked on
+                        // this exact snapshot. The candidate pass rejects
+                        // owner types anywhere outside worker-internal
+                        // metadata and participant metadata outside direct
+                        // worker parameters, so capability escape and the
+                        // owner form stay closed; the strict pass repeats
+                        // site, worker and operation-policy checks. Sizing
+                        // happens later through bytes() only if both pass.
+                        crate::sir_scope_confinement::candidate_preflight(p,limits)?;
                         crate::sir_scope_confinement::verify(p,limits)?;
-                        return Err(err("scoped futex capability is not implemented"));
                     },
                     Type::BitInt {bits,..} if !(1..=64).contains(bits)=>return Err(err("integer type width outside 1..64")),
                     Type::Int(iv) if iv.lo>iv.hi=>return Err(err("empty/inverted integer refinement")),
