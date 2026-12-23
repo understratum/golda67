@@ -132,8 +132,9 @@ are implemented together.
 
 ## Experimental clone-time pidfd alternative
 
-The PID-reuse and competing-reaper obligations motivate a separate, **not yet
-integrated** Linux x86-64 experiment. `__rt_scope_clone_pidfd_registered`
+The PID-reuse and competing-reaper obligations motivate a separate Linux
+x86-64 experiment whose primitives are now composed into an internal (still
+non-public) execution path, described below. `__rt_scope_clone_pidfd_registered`
 uses the legacy x86-64 `clone(CLONE_PIDFD | SIGCHLD, NULL, &pidfd, NULL,
 NULL)` ABI to obtain a pidfd atomically with child creation, rather than
 calling `pidfd_open` after fork. A later `pidfd_open(pid)` alone is not an
@@ -147,22 +148,58 @@ any nonnegative fd are retained rather than silently losing known resources.
 with a private `siginfo` record. It retries EINTR, initializes all inspected
 fields to non-success sentinels on every attempt, and accepts only an exact
 PID, SIGCHLD, CLD_EXITED and exit code zero. A competing reaper yields an
-error such as ECHILD, never a successful join. Neither helper closes the fd or
-implements the surrounding table, startup gate, callback, cleanup or public
-API. In particular, an abnormal exit or mismatch may already have been
-consumed by `waitid`; returning an error is deliberately ambiguous and must
-not be interpreted as a retryable live child or as permission to free an
-owner. An experimental `__rt_scope_wait_pidfd_all` scans at most 64 exclusive
-(PID, fd) pairs, continues after errors, records the first error, and clears
-only a PID for an exact normal successful join; every fd remains the caller's
-responsibility. A retained pair after error is an unknown lifecycle, not proof
-that retry, close/reuse, or owner destruction is safe. The table helper relies
-on unique matching pairs and exclusive fd ownership; it cannot establish these
-properties or handle arbitrary malicious aliases. No descriptor cleanup or
-scope integration is implemented. These experimental helpers are not
-connected to `ScopedExecute`.
+error such as ECHILD, never a successful join. In particular, an abnormal
+exit or mismatch may already have been consumed by `waitid`; returning an
+error is deliberately ambiguous and must not be interpreted as a retryable
+live child or as permission to free an owner. An experimental
+`__rt_scope_wait_pidfd_all` scans at most 64 exclusive (PID, fd) pairs,
+continues after errors, records the first error, and clears only a PID for an
+exact normal successful join; every fd remains the caller's responsibility.
+A retained pair after error is an unknown lifecycle, not proof that retry,
+close/reuse, or owner destruction is safe. The table helper relies on unique
+matching pairs and exclusive fd ownership; it cannot establish these
+properties or handle arbitrary malicious aliases. The three primitives above
+neither close descriptors nor implement the table, startup gate, callback,
+cleanup or public API on their own.
 
-The table representation is an experiment, not a complete state machine:
+### Experimental pidfd composition (internal, not a public contract)
+
+Four further emitted helpers compose the primitives into a complete private
+execution path that mirrors the registered-fork composition:
+`__rt_scope_start_workers_pidfd` (validate every pair is pristine, install
+the SIGCHLD-safe disposition, arm the private gate, clone each worker with
+`CLONE_PIDFD | SIGCHLD`, publish the RUN gate), `__rt_scope_wait_pidfd_all`,
+`__rt_scope_close_pidfds`, and `__rt_scope_execute_private_pidfd`
+(`word_new`, table initialization, run, residue scan, result read,
+`word_free`). This composition is reachable only from the internal emitted
+`ScopedExecute` lowering; the source-level execute intrinsic still requires
+its external proof, and nothing here opens a public API.
+
+Descriptor cleanup is strict and two-pass: `close_pidfds` validates the
+whole table (every PID zero, every fd either -1 or a nonnegative in-range
+descriptor) before the first `close` syscall, so a forged or out-of-range
+record prevents any partial cleanup. Each descriptor is closed exactly once;
+a slot becomes -1 only when `close` returns exactly zero. On any close error
+the first error is returned, the slot is retained, and later pairs are not
+processed — the retained pair is unknown state, never a retry or reuse
+permission. Count zero is a no-op success; a null or misaligned table is
+-EINVAL.
+
+`start_workers_pidfd` validates all pairs pristine before the first clone
+and returns -errno on clone failure while retaining every successfully
+recorded pair. `run_joined_pidfd` therefore still joins and closes those
+recorded pairs after a start error before returning the start error, so a
+partial start never leaks children or descriptors; a wait error returns
+without closing (the affected pairs are unknown), and a close error is
+returned as-is. After `run_joined_pidfd` returns, the execute composition
+scans the whole table: any residue (a nonzero PID or a live fd) means an
+unknown lifecycle or failed cleanup and the process fail-stops with
+`exit_group(103)`; a failure to release the shared word fail-stops with
+`exit_group(104)`. This is deliberately stricter than the registered-fork
+composition, which returns -EIO: a pidfd pair that survived the run cannot
+be proven joined or closed, so the composition never publishes a result and
+never returns to the caller. Only an all-pristine scan publishes the word
+value and returns success.
 
 | Observation | PID slot | fd slot | What it establishes |
 | --- | --- | --- | --- |
@@ -171,15 +208,17 @@ The table representation is an experiment, not a complete state machine:
 | Exact normal join succeeds | zero | unchanged | This child was reaped with exit status zero; the fd remains open and owned. |
 | Wait fails, reports an abnormal status, or reports mismatched fields | unchanged | unchanged | Unknown lifecycle; a wait event may already have been consumed. |
 | Clone reports positive PID with invalid/unwritten fd | positive PID retained | -1 | Unresolved child identity; do not pretend no child exists or release shared state. |
+| Close returns exactly zero | unchanged | -1 | This descriptor was closed once by this helper; no other claim remains. |
+| Close fails or validation rejects a record | unchanged | unchanged | No descriptor was closed in that pass; retained state is unknown, not a cleanup permit. |
+| Run returns with any nonzero pair | unchanged | unchanged | Execute fail-stops with exit code 103 before publishing any result. |
 
 In particular, `PID == 0` does not mean the fd is closed; it can be fd 0.
 The pair array cannot represent every failure distinctly, prove that its
 contents have not been forged, or tell a live child from a consumed abnormal
-exit. A future integrated owner needs an explicit state for unresolved
-records, a descriptor-closing policy that cannot close a reused descriptor,
-partial-start cleanup, and fail-stop behavior where termination cannot be
-established. `wait_pidfd_all` can itself block forever on a later participant
+exit. `wait_pidfd_all` can itself block forever on a later participant
 even after an earlier error; it is not a cancellation or progress mechanism.
+The composition inherits that property.
+
 
 Clone-time pidfd support and `waitid(P_PIDFD)` require suitable Linux kernel
 versions and may be denied by seccomp or other policy. There is currently no
