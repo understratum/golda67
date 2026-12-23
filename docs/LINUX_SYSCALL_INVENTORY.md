@@ -77,7 +77,7 @@ runtime-тестов до реализации; их contracts и evidence пр�
 `tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
 `tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;
 **P** `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs`;
-**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
+**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
 **A** `tests/allocator_runtime_tests.rs`; **S** `src/par_threads_x86.rs`,
 `src/async_scheduler_x86.rs`, `tests/scheduler_runtime_regression_tests.rs`;
 **X** `src/codegen_x86_64.rs`, `tests/host_runtime_tests.rs`; **B**
@@ -220,29 +220,29 @@ ABI или ветка была протестирована. Детальные 
 | `GETCWD` | 79 | 17 | 17 | W | std.os.getcwd_bytes (capacity2..4096, NUL-terminated path, EINTR retry) | x86 | C |
 | `GETDENTS` | 78 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.read_dir uses getdents64 and returns x86-64 ABI bytes | — | design |
 | `GETDENTS64` | 217 | 61 | 61 | W | std.os.read_dir; std.fs.host_read_dir | x86 | F,D |
-| `GETEGID` | 108 | 177 | 177 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
-| `GETEUID` | 107 | 175 | 175 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
-| `GETGID` | 104 | 176 | 176 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
-| `GETGROUPS` | 115 | 158 | 158 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `GETEGID` | 108 | 177 | 177 | W | std.os.getegid (closed effective-group query, plain non-negative int) | x86 | I10 |
+| `GETEUID` | 107 | 175 | 175 | W | std.os.geteuid (closed effective-identity query, plain non-negative int) | x86 | I10 |
+| `GETGID` | 104 | 176 | 176 | W | std.os.getgid (closed group query, plain non-negative int) | x86 | I10 |
+| `GETGROUPS` | 115 | 158 | 158 | W | std.os.getgroups fill plus getgroups_count query (slot-vs-capacity checked) | x86 | I10 |
 | `GETITIMER` | 36 | 102 | 102 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
 | `GETPEERNAME` | 52 | 205 | 205 | W | std.os.socket_peer_ipv4/socket_peer_ipv6 | x86 | N |
-| `GETPGID` | 121 | 155 | 155 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
-| `GETPGRP` | 111 | — | — | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `GETPGID` | 121 | 155 | 155 | W | std.os.getpgid (Result; pid outside 0..=INT_MAX rejected locally, no syscall; raw helper enforces the same window; kernel ESRCH surfaced) | x86 | I10 |
+| `GETPGRP` | 111 | — | — | W | std.os.getpgrp (caller process group as plain int) | x86 | I10 |
 | `GETPID` | 39 | 172 | 172 | W | std.os.current_pid; getpid intrinsic | x86 | P,X |
 | `GETPMSG` | 181 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
-| `GETPPID` | 110 | 173 | 173 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
-| `GETPRIORITY` | 140 | 141 | 141 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `GETPPID` | 110 | 173 | 173 | W | std.os.getppid (plain int; parent pid in caller PID namespace, 0 only if parent outside the namespace; same-namespace orphan gets reaper pid, normally 1) | x86 | I10 |
+| `GETPRIORITY` | 140 | 141 | 141 | P | Priority, session and limit mutation: separate permission and process-wide mutation contract | — | design |
 | `GETRANDOM` | 318 | 278 | 278 | W | std.os.getrandom (typed GetrandomFlags, partial-result contract) | x86 | I9 |
-| `GETRESGID` | 120 | 150 | 150 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
-| `GETRESUID` | 118 | 148 | 148 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
-| `GETRLIMIT` | 97 | 163† | 163† | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
-| `GETRUSAGE` | 98 | 165 | 165 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
-| `GETSID` | 124 | 156 | 156 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `GETRESGID` | 120 | 150 | 150 | W | std.os.getresgid (Result of ResIds triplet from a private 12-byte buffer) | x86 | I10 |
+| `GETRESUID` | 118 | 148 | 148 | W | std.os.getresuid (Result of ResIds triplet from a private 12-byte buffer) | x86 | I10 |
+| `GETRLIMIT` | 97 | 163† | 163† | W | std.os.getrlimit (Result of Rlimit via prlimit64 read; no setter path) | x86 | I10 |
+| `GETRUSAGE` | 98 | 165 | 165 | W | std.os.getrusage (Result of Rusage; RUSAGE_SELF only, 144-byte kernel record) | x86 | I10 |
+| `GETSID` | 124 | 156 | 156 | W | std.os.getsid (Result; pid outside 0..=INT_MAX rejected locally, no syscall; raw helper enforces the same window; kernel ESRCH surfaced) | x86 | I10 |
 | `GETSOCKNAME` | 51 | 204 | 204 | W | std.os.socket_local_ipv4/socket_local_ipv6 | x86 | N |
 | `GETSOCKOPT` | 55 | 209 | 209 | W | std.os.socket_error (SO_ERROR) | x86 | N |
-| `GETTID` | 186 | 178 | 178 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `GETTID` | 186 | 178 | 178 | W | std.os.gettid (calling thread id; numeric id proves no ownership or liveness) | x86 | I10 |
 | `GETTIMEOFDAY` | 96 | 169 | 169 | D | Legacy time interface: prefer typed clock and wait operations | — | design |
-| `GETUID` | 102 | 174 | 174 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `GETUID` | 102 | 174 | 174 | W | std.os.getuid (closed identity query, plain non-negative int) | x86 | I10 |
 | `GETXATTR` | 191 | 8 | 8 | P | Filesystem attributes: bounded byte buffers, capability and flags policy | — | design |
 | `GET_KERNEL_SYMS` | 177 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `GET_MEMPOLICY` | 239 | 236 | 236 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
@@ -350,7 +350,7 @@ ABI или ветка была протестирована. Детальные 
 | `PREAD64` | 17 | 67 | 67 | W | std.os.pread, checked byte slice | x86 | FD |
 | `PREADV` | 295 | 69 | 69 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
 | `PREADV2` | 327 | 286 | 286 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
-| `PRLIMIT64` | 302 | 261 | 261 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `PRLIMIT64` | 302 | 261 | 261 | W | std.os.getrlimit read half: pid0, new_limit hard-wired NULL, 16-byte record | x86 | I10 |
 | `PROCESS_MADVISE` | 440 | 440 | 440 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `PROCESS_MRELEASE` | 448 | 448 | 448 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `PROCESS_VM_READV` | 310 | 270 | 270 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
@@ -422,14 +422,14 @@ ABI или ветка была протестирована. Детальные 
 | `SETHOSTNAME` | 170 | 161 | 161 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `SETITIMER` | 38 | 103 | 103 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
 | `SETNS` | 308 | 268 | 268 | D | Нет общего API: namespaces и process-wide state | — | policy |
-| `SETPGID` | 109 | 154 | 154 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
-| `SETPRIORITY` | 141 | 140 | 140 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `SETPGID` | 109 | 154 | 154 | P | Priority, session and limit mutation: separate permission and process-wide mutation contract | — | design |
+| `SETPRIORITY` | 141 | 140 | 140 | P | Priority, session and limit mutation: separate permission and process-wide mutation contract | — | design |
 | `SETREGID` | 114 | 143 | 143 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `SETRESGID` | 119 | 149 | 149 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `SETRESUID` | 117 | 147 | 147 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `SETREUID` | 113 | 145 | 145 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
-| `SETRLIMIT` | 160 | 164† | 164† | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
-| `SETSID` | 112 | 157 | 157 | P | Process identity/resources: typed PID/UID/GID and checked kernel errors | — | design |
+| `SETRLIMIT` | 160 | 164† | 164† | P | Priority, session and limit mutation: separate permission and process-wide mutation contract | — | design |
+| `SETSID` | 112 | 157 | 157 | P | Priority, session and limit mutation: separate permission and process-wide mutation contract | — | design |
 | `SETSOCKOPT` | 54 | 208 | 208 | W | std.os.socket_option/socket_extra_option/socket_timeout/socket_ip_option/socket_multicast_ipv4/socket_multicast_ipv6/socket_multicast_interface_ipv4/socket_multicast_interface_ipv6 | x86 | N |
 | `SETTIMEOFDAY` | 164 | 170 | 170 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `SETUID` | 105 | 146 | 146 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |

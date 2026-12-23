@@ -839,6 +839,126 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             // extending a blocking entropy wait.
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -EINVAL
         },
+        "__rt_host_identity" => {
+            // rdi = closed kind word:0 uid,1 euid,2 gid,3 egid,4 ppid,
+            //5 tid,6 pgrp. Every member is a no-argument identity query
+            // the kernel always answers; the kind word has no kernel
+            // counterpart, so it is range-checked locally and an unknown
+            // kind returns -EINVAL before any syscall.
+            c.b(&[0x48,0x83,0xff,0]);c.branch(&[0x0f,0x85],"k1"); // cmp rdi,0; jne
+            c.b(&[0xb8,102,0,0,0,0x0f,0x05,0xc3]); // getuid
+            c.label("k1");
+            c.b(&[0x48,0x83,0xff,1]);c.branch(&[0x0f,0x85],"k2");
+            c.b(&[0xb8,107,0,0,0,0x0f,0x05,0xc3]); // geteuid
+            c.label("k2");
+            c.b(&[0x48,0x83,0xff,2]);c.branch(&[0x0f,0x85],"k3");
+            c.b(&[0xb8,104,0,0,0,0x0f,0x05,0xc3]); // getgid
+            c.label("k3");
+            c.b(&[0x48,0x83,0xff,3]);c.branch(&[0x0f,0x85],"k4");
+            c.b(&[0xb8,108,0,0,0,0x0f,0x05,0xc3]); // getegid
+            c.label("k4");
+            c.b(&[0x48,0x83,0xff,4]);c.branch(&[0x0f,0x85],"k5");
+            c.b(&[0xb8,110,0,0,0,0x0f,0x05,0xc3]); // getppid
+            c.label("k5");
+            c.b(&[0x48,0x83,0xff,5]);c.branch(&[0x0f,0x85],"k6");
+            c.b(&[0xb8,186,0,0,0,0x0f,0x05,0xc3]); // gettid
+            c.label("k6");
+            c.b(&[0x48,0x83,0xff,6]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0xb8,111,0,0,0,0x0f,0x05,0xc3]); // getpgrp
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -EINVAL
+        },
+        "__rt_host_session_query" => {
+            // rdi = kind (0 getpgid,1 getsid), rsi = pid; both words
+            // are validated locally before any syscall: kind must be0
+            // or1 (121 +3*kind selects121 getpgid /124 getsid) and pid
+            // must lie in the full range0..=INT_MAX. pid_t is a signed
+            // 32-bit value, so the kernel silently truncates anything
+            // outside that window on BOTH signs: a wide positive (2^32)
+            // truncates to0 = self, a wide negative (-2^32) also
+            // truncates to0 = self and -2^32+live_pid resolves that
+            // live pid, and an in-range negative such as -1 resolves
+            // nothing (kernel ESRCH, not EINVAL). Every out-of-window
+            // value is therefore rejected here with -EINVAL and no
+            // syscall: this source-callable helper has no negative-pid
+            // contract at all.
+            c.b(&[0x48,0x83,0xff,1]);c.branch(&[0x0f,0x87],"invalid"); // kind<=1
+            c.b(&[0x48,0x83,0xfe,0]);c.branch(&[0x0f,0x8c],"invalid"); // pid>=0 (signed)
+            c.b(&[0x48,0x81,0xfe,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x8f],"invalid"); // pid<=INT_MAX
+            c.b(&[0x69,0xc7,3,0,0,0]); // imul eax,edi,3
+            c.b(&[0x83,0xc0,121]); // eax =121 +3*kind
+            c.b(&[0x48,0x89,0xf7]); // rdi = pid
+            c.b(&[0x0f,0x05,0xc3]); // syscall; ret
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -EINVAL
+        },
+        "__rt_host_res_ids" => {
+            // rdi = kind (0 getresuid,1 getresgid), rsi = buffer, rdx =
+            // capacity. The kernel writes three32-bit ids through three
+            // pointers; all three are derived from the one checked buffer
+            // (buf, buf+4, buf+8), which must be exactly12 bytes so a
+            // forged slice cannot narrow or widen the writes. Success is0.
+            c.b(&[0x48,0x83,0xff,1]);c.branch(&[0x0f,0x87],"invalid"); // kind<=1
+            c.b(&[0x48,0x81,0xfa,12,0,0,0]);c.branch(&[0x0f,0x85],"invalid"); // len==12
+            c.b(&[0x8d,0x44,0x3f,118]); // lea eax,[rdi+rdi+118] (118/120); mod01 carries the disp8
+            c.b(&[0x48,0x89,0xf7]); // rdi = buf
+            c.b(&[0x48,0x8d,0x76,4]); // lea rsi,[rsi+4]
+            c.b(&[0x48,0x8d,0x57,8]); // lea rdx,[rdi+8]
+            c.b(&[0x0f,0x05,0xc3]); // syscall; ret
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -EINVAL
+        },
+        "__rt_host_groups_count" => {
+            // getgroups(0, NULL): the kernel returns the supplementary
+            // set size and writes nothing; with a null list no EFAULT
+            // path exists. A negative result is impossible for this
+            // shape and is still propagated by the facade.
+            c.b(&[0x31,0xff,0x31,0xf6]); // xor edi,edi; xor esi,esi
+            c.b(&[0xb8,115,0,0,0,0x0f,0x05,0xc3]); // getgroups; ret
+        },
+        "__rt_host_groups" => {
+            // rdi = gid slots, rsi = buffer, rdx = capacity(bytes). The
+            // kernel copies ngroups*4 bytes when ngroups<=slots and
+            // returns EINVAL otherwise, so the real protection against a
+            // forged slot count is slots <= capacity/4: checked without
+            // multiplication, so a huge slot count cannot wrap past the
+            // comparison. Negative slots are EINVAL locally, matching
+            // the kernel.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"invalid"); // slots<0
+            c.b(&[0x48,0x89,0xd0,0x48,0xc1,0xe8,2]); // rax = capacity/4
+            c.b(&[0x48,0x39,0xc7]);c.branch(&[0x0f,0x87],"invalid"); // slots<=cap/4
+            c.b(&[0xb8,115,0,0,0,0x0f,0x05,0xc3]); // getgroups; ret
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -EINVAL
+        },
+        "__rt_host_rlimit" => {
+            // rdi = resource, rsi = buffer, rdx = capacity(16). Issues
+            // prlimit64(pid0, resource, new_limit = NULL, old = buffer):
+            // the new-limit pointer is hard-wired to NULL, so this path
+            // can only read limits - no setter exists behind it. The
+            // resource word is closed to0..15 with the kernel's own
+            // EINVAL, and the buffer must be exactly16 bytes.
+            c.b(&[0x48,0x81,0xff,15,0,0,0]);c.branch(&[0x0f,0x87],"invalid"); // resource<=15
+            c.b(&[0x48,0x81,0xfa,16,0,0,0]);c.branch(&[0x0f,0x85],"invalid"); // len==16
+            c.b(&[0x48,0x89,0xf1]); // rcx = old ptr
+            c.b(&[0x49,0x89,0xca]); // r10 = old ptr (4th syscall arg lives in r10, not rcx)
+            c.b(&[0x31,0xd2]); // rdx = NULL new limit
+            c.b(&[0x48,0x89,0xfe]); // rsi = resource
+            c.b(&[0x31,0xff]); // rdi = pid0 (self)
+            c.b(&[0xb8,46,1,0,0]); // mov eax,302 (prlimit64)
+            c.b(&[0x0f,0x05,0xc3]); // syscall; ret
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -EINVAL
+        },
+        "__rt_host_rusage" => {
+            // rdi = who (only0 RUSAGE_SELF is accepted), rsi = buffer,
+            // rdx = capacity(144). The kernel copy-out of struct rusage
+            // on x86-64 is a fixed144 bytes (BSD Reno layout with the
+            // always-zero ixrss/idrss/isrss slots), so a smaller buffer
+            // would be overrun by the kernel; a forged wider slice is
+            // rejected instead of being handed to the kernel.
+            // RUSAGE_CHILDREN is deliberately not expressible: it
+            // depends on reaping order. Success is0.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x85],"invalid"); // who==0
+            c.b(&[0x48,0x81,0xfa,144,0,0,0]);c.branch(&[0x0f,0x85],"invalid"); // len==144
+            c.b(&[0xb8,98,0,0,0,0x0f,0x05,0xc3]); // getrusage (98); ret
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -EINVAL
+        },
         "__rt_host_eventfd_open"=>{
             // Closed mode 0..3: semaphore bit 0, nonblocking bit 1.
             // Translate bit 1 to EFD_NONBLOCK; always set EFD_CLOEXEC.
@@ -1551,7 +1671,7 @@ pub(crate) fn name(func:crate::stdlib::StdFn)->Option<&'static str> {
     Some(match func {
         ScopedExecute {..}=>"__rt_scope_execute_private",ScopedRun {..}=>"__rt_scope_run_joined",ScopedWordCreate=>"__rt_scope_word_create_checked",ScopedWordDrop=>"__rt_scope_word_drop_checked",ScopedWordLoad=>"__rt_scope_word_load",ScopedWordStore=>"__rt_scope_word_store",ScopedWordCas=>"__rt_scope_word_cas",ScopedWordWait=>"__rt_scope_word_wait",ScopedWordWake=>"__rt_scope_word_wake",
         TryResizeBuf=>"__rt_owned_try_resize",HostCreateNew=>"__rt_host_create_new",HostRenameNew=>"__rt_host_rename_new",HostClockRead=>"__rt_host_clock_read",HostSeek=>"__rt_host_seek",HostTruncate=>"__rt_host_truncate",HostFstat=>"__rt_host_fstat",HostLstat=>"__rt_host_lstat",HostEnvCount=>"__rt_host_env_count",HostEnvAt=>"__rt_host_env_at",
-        HostMkdir=>"__rt_host_mkdir",HostRemove=>"__rt_host_remove",HostRename=>"__rt_host_rename",HostOpenDir=>"__rt_host_open_dir",HostReadDir=>"__rt_host_read_dir",HostReadlink=>"__rt_host_readlink",HostSymlink=>"__rt_host_symlink",HostLinkat=>"__rt_host_linkat",HostGetcwd=>"__rt_host_getcwd",HostUname=>"__rt_host_uname",HostGetrandom=>"__rt_host_getrandom",
+        HostMkdir=>"__rt_host_mkdir",HostRemove=>"__rt_host_remove",HostRename=>"__rt_host_rename",HostOpenDir=>"__rt_host_open_dir",HostReadDir=>"__rt_host_read_dir",HostReadlink=>"__rt_host_readlink",HostSymlink=>"__rt_host_symlink",HostLinkat=>"__rt_host_linkat",HostGetcwd=>"__rt_host_getcwd",HostUname=>"__rt_host_uname",HostGetrandom=>"__rt_host_getrandom",HostIdentity=>"__rt_host_identity",HostSessionQuery=>"__rt_host_session_query",HostResIds=>"__rt_host_res_ids",HostGroups=>"__rt_host_groups",HostGroupsCount=>"__rt_host_groups_count",HostRlimit=>"__rt_host_rlimit",HostRusage=>"__rt_host_rusage",
         HostRun=>"__rt_host_run",HostSignal=>"__rt_host_signal",HostPollOne=>"__rt_host_poll_one",HostPollMany=>"__rt_host_poll_many",HostSocketOpen=>"__rt_host_socket_open",HostSocketOpen6=>"__rt_host_socket_open6",HostSocketError=>"__rt_host_socket_error",HostSocketDisconnect=>"__rt_host_socket_disconnect",HostSocketConnect=>"__rt_host_socket_connect",HostSocketBind=>"__rt_host_socket_bind",HostSocketConnect6=>"__rt_host_socket_connect6",HostSocketMulticast=>"__rt_host_socket_multicast",HostSocketBind6=>"__rt_host_socket_bind6",HostSocketListen=>"__rt_host_socket_listen",HostSocketShutdown=>"__rt_host_socket_shutdown",HostSocketNonblocking=>"__rt_host_socket_nonblocking",HostSocketLocal=>"__rt_host_socket_local",HostSocketPeer=>"__rt_host_socket_peer",HostSocketAccept=>"__rt_host_socket_accept",HostSocketPair=>"__rt_host_socket_pair",HostXattrGet=>"__rt_host_xattr_get",HostXattrSet=>"__rt_host_xattr_set",HostXattrList=>"__rt_host_xattr_list",HostXattrRemove=>"__rt_host_xattr_remove",HostInotifyOpen=>"__rt_host_inotify_open",HostInotifyAdd=>"__rt_host_inotify_add",HostInotifyRemove=>"__rt_host_inotify_remove",HostEpollOpen=>"__rt_host_epoll_open",HostEpollCtl=>"__rt_host_epoll_ctl",HostEpollWait=>"__rt_host_epoll_wait",HostEpollPwait=>"__rt_host_epoll_pwait",HostTimerfdCreate=>"__rt_host_timerfd_create",HostTimerfdSettime=>"__rt_host_timerfd_settime",HostTimerfdGettime=>"__rt_host_timerfd_gettime",HostMemfdCreate=>"__rt_host_memfd_create",HostReadv2=>"__rt_host_readv2",HostWritev2=>"__rt_host_writev2",HostPread=>"__rt_host_pread",HostPwrite=>"__rt_host_pwrite",HostFdDup3=>"__rt_host_fd_dup3",HostFdPipe=>"__rt_host_fd_pipe",HostFdDup=>"__rt_host_fd_dup",HostFdSync=>"__rt_host_fd_sync",HostFdDataSync=>"__rt_host_fd_data_sync",HostMemfdGetSeals=>"__rt_host_memfd_get_seals",HostMemfdAddSeal=>"__rt_host_memfd_add_seal",HostEventfdOpen=>"__rt_host_eventfd_open",HostPidfdOpen=>"__rt_host_pidfd_open",HostPidfdSendSignal=>"__rt_host_pidfd_send_signal",HostSocketOption=>"__rt_host_socket_option",HostSocketTimeout=>"__rt_host_socket_timeout",HostSocketMulticastInterface=>"__rt_host_socket_multicast_interface",HostSocketIpOption=>"__rt_host_socket_ip_option",HostSocketSend=>"__rt_host_socket_send",HostSocketSendTo=>"__rt_host_socket_send_to",HostSocketRecvFrom=>"__rt_host_socket_recv_from",HostSocketRecv=>"__rt_host_socket_recv",HostChmod=>"__rt_host_chmod",        AllocBuf=>"__rt_owned_alloc",FreeBuf=>"__rt_owned_free",
         MapPages=>"__rt_page_map",ProtectPages=>"__rt_page_protect",UnmapPages=>"__rt_page_unmap",MappedLen=>"__rt_page_len",MappedRead=>"__rt_page_read",MappedWrite=>"__rt_page_write",AdvisePages=>"__rt_page_advise",
         HostArgCount=>"__rt_host_arg_count",HostArgAt=>"__rt_host_arg_at",HostOpen=>"__rt_host_open",
@@ -1570,7 +1690,7 @@ pub(crate) fn used(p:&crate::ast::CompiledProgram)->std::collections::BTreeSet<&
 /// Includes transactional allocation status outputs, through transitive calls.
 /// Unknown callees conservatively may write without a complete directory.
 pub(crate) fn may_read_memory(body:&[crate::ast::SirStmt],funcs:&[crate::ast::SirFunc])->bool {
-    scan(body.iter().collect(),funcs,true).iter().any(|n|matches!(*n,"__rt_scope_execute_private"|"__rt_scope_run_joined"|"__rt_scope_word_create_checked"|"__rt_scope_word_drop_checked"|"__rt_scope_word_load"|"__rt_scope_word_store"|"__rt_scope_word_cas"|"__rt_scope_word_wait"|"__rt_scope_word_wake"|"__rt_owned_try_resize"|"__rt_host_readv2"|"__rt_host_pread"|"__rt_host_read"|"__rt_host_read_dir"|"__rt_host_readlink"|"__rt_host_getcwd"|"__rt_host_uname"|"__rt_host_xattr_get"|"__rt_host_xattr_list"|"__rt_host_epoll_wait"|"__rt_host_epoll_pwait"|"__rt_host_timerfd_gettime"|"__rt_host_getrandom"))
+    scan(body.iter().collect(),funcs,true).iter().any(|n|matches!(*n,"__rt_scope_execute_private"|"__rt_scope_run_joined"|"__rt_scope_word_create_checked"|"__rt_scope_word_drop_checked"|"__rt_scope_word_load"|"__rt_scope_word_store"|"__rt_scope_word_cas"|"__rt_scope_word_wait"|"__rt_scope_word_wake"|"__rt_owned_try_resize"|"__rt_host_readv2"|"__rt_host_pread"|"__rt_host_read"|"__rt_host_read_dir"|"__rt_host_readlink"|"__rt_host_getcwd"|"__rt_host_uname"|"__rt_host_xattr_get"|"__rt_host_xattr_list"|"__rt_host_epoll_wait"|"__rt_host_epoll_pwait"|"__rt_host_timerfd_gettime"|"__rt_host_getrandom"|"__rt_host_res_ids"|"__rt_host_groups"|"__rt_host_rlimit"|"__rt_host_rusage"))
 }
 fn scan<'a>(mut stmts:Vec<&'a crate::ast::SirStmt>,funcs:&'a [crate::ast::SirFunc],follow:bool)->std::collections::BTreeSet<&'static str> {
     use crate::ast::{SirStmt as S,SirExpr as E,SirCfgTerm as T};
