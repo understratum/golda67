@@ -1162,6 +1162,222 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.b(&[0x48,0x83,0xc4,0x20,0xc3]); // add rsp,32; ret
             c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // mov rax,-22; ret
         },
+        "__rt_host_fallocate" => {
+            // rdi=fd, rsi=closed mode bits, rdx=offset, rcx=length; the
+            // kernel wants rdi/rsi/rdx and r10=length. Fail fast on any
+            // bit outside {KEEP_SIZE,PUNCH_HOLE,COLLAPSE_RANGE,ZERO_RANGE,
+            // INSERT_RANGE} (mask59) and on negative bounds before the
+            // single raw syscall; the wrapper already rejected invalid
+            // flag combinations and zero length locally. No EINTR retry:
+            // allocation may change file size, so a partial state change
+            // must be surfaced, never silently restarted.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"badfd"); // test rdi,rdi; js
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd"); // cmp rdi,INT_MAX; ja
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"bad"); // test rsi,rsi; js (mode>=0)
+            c.b(&[0x48,0xb8,0xc4,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x48,0x21,0xf0]);c.branch(&[0x0f,0x85],"bad"); // rax=~59; and rax,rsi; jnz
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x88],"bad"); // test rdx,rdx; js (offset>=0)
+            c.b(&[0x48,0x85,0xc9]);c.branch(&[0x0f,0x88],"bad"); // test rcx,rcx; js
+            c.b(&[0x49,0x89,0xca]); // mov r10,rcx (length)
+            c.b(&[0xb8,0x1d,0x01,0,0,0x0f,0x05,0xc3]); // mov eax,285; syscall; ret
+            c.label("bad");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -EINVAL
+            c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff,0xc3]); // -EBADF
+        },
+        "__rt_host_fadvise64" => {
+            // rdi=fd, rsi=offset, rdx=length, rcx=closed advice 0..5.
+            // The unsigned advice bound also rejects negative words. No
+            // buffer access and no retry: advice is a best-effort hint
+            // whose kernel errors (EINVAL/EOPNOTSUPP/EBADF) surface as-is.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"badfd");
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"bad"); // offset>=0
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x88],"bad"); // length>=0 (0 = to EOF)
+            c.b(&[0x48,0x83,0xf9,0x05]);c.branch(&[0x0f,0x87],"bad"); // advice<=5 unsigned
+            c.b(&[0x49,0x89,0xca]); // mov r10,rcx (advice)
+            c.b(&[0xb8,0xdd,0,0,0,0x0f,0x05,0xc3]); // mov eax,221; syscall; ret
+            c.label("bad");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff,0xc3]);
+        },
+        "__rt_host_sync_file_range" => {
+            // rdi=fd, rsi=offset, rdx=nbytes, rcx=closed bits {1,2,4}.
+            // A zero flag word and any bit outside the mask are rejected
+            // before the syscall; no EINTR retry, because the kernel may
+            // already have started writeback for a prefix of the range.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"badfd");
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"bad"); // offset>=0
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x88],"bad"); // nbytes>=0
+            c.b(&[0x48,0x85,0xc9]);c.branch(&[0x0f,0x84],"bad"); // flags!=0
+            c.b(&[0x48,0xb8,0xf8,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x48,0x21,0xc8]);c.branch(&[0x0f,0x85],"bad"); // rax=~7; and rax,rcx; jnz
+            c.b(&[0x49,0x89,0xca]); // mov r10,rcx (flags)
+            c.b(&[0xb8,0x15,0x01,0,0,0x0f,0x05,0xc3]); // mov eax,277; syscall; ret
+            c.label("bad");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff,0xc3]);
+        },
+        "__rt_host_syncfs" => {
+            // rdi=fd only. syncfs(2) blocks until the filesystem of the
+            // borrowed descriptor is flushed; no retry on EINTR.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"badfd");
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0xb8,0x32,0x01,0,0,0x0f,0x05,0xc3]); // mov eax,306; syscall; ret
+            c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff,0xc3]);
+        },
+        "__rt_host_flock" => {
+            // rdi=fd, rsi=LOCK_SH(1)/LOCK_EX(2)/LOCK_UN(8) plus optional
+            // LOCK_NB(4); mask15. Blocking lock acquisition sleeps
+            // and may return EINTR, which is surfaced without restart so
+            // a cancelled wait never silently reacquires the lock.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"badfd");
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x84],"bad"); // op!=0
+            c.b(&[0x48,0xb8,0xf0,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x48,0x21,0xf0]);c.branch(&[0x0f,0x85],"bad"); // rax=~15; and rax,rsi; jnz
+            c.b(&[0xb8,0x49,0,0,0,0x0f,0x05,0xc3]); // mov eax,73; syscall; ret
+            c.label("bad");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff,0xc3]);
+        },
+        "__rt_host_sendfile" => {
+            // rdi=fd_out, rsi=fd_in, rdx=offset, rcx=count; the kernel
+            // takes rdx as a pointer to an offset word, so the caller's
+            // integer offset is copied into private stack storage and the
+            // kernel's offset write-back is discarded. The input position
+            // is never advanced (the transfer reads through the private
+            // offset only), while a seekable output position advances by
+            // the number of bytes written; progress on the input side is
+            // reported only through the return count. No EINTR retry;
+            // short counts stay Ok(n). There is no MSG_NOSIGNAL-style
+            // switch for this syscall: a broken pipe/stream destination
+            // raises SIGPIPE, whose default disposition terminates the
+            // process with signal 13 before any return. -EPIPE surfaces
+            // whenever that terminate action does not run — SIGPIPE
+            // ignored, caught by a handler that returns, or blocked on
+            // the calling thread (masking is per-thread). A blocked
+            // SIGPIPE is only deferred: it stays pending and is delivered
+            // when the mask is relaxed, killing the process under SIG_DFL
+            // even though this call already returned -EPIPE. This runtime
+            // never alters process signal disposition.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"badfd"); // fd_out>=0
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"badfd"); // fd_in>=0
+            c.b(&[0x48,0x81,0xfe,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x88],"bad"); // offset>=0
+            c.b(&[0x48,0x85,0xc9]);c.branch(&[0x0f,0x88],"bad"); // count>=0
+            c.b(&[0x48,0x83,0xec,0x10]); // sub rsp,16
+            c.b(&[0x48,0x89,0x14,0x24]); // mov [rsp],rdx (private offset)
+            c.b(&[0x48,0x89,0xe2]); // mov rdx,rsp
+            c.b(&[0x49,0x89,0xca]); // mov r10,rcx (count)
+            c.b(&[0xb8,0x28,0,0,0,0x0f,0x05]); // mov eax,40; syscall
+            c.b(&[0x48,0x83,0xc4,0x10,0xc3]); // add rsp,16; ret
+            c.label("bad");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff,0xc3]);
+        },
+        "__rt_host_copy_file_range" => {
+            // rdi=fd_in, rsi=offset_in, rdx=fd_out, rcx=offset_out,
+            // r8=count; kernel ABI is rdi, rsi=&offset_in, rdx=fd_out,
+            // r10=&offset_out, r8=count, r9=flags(0). Both offset words
+            // live in private stack storage — the caller never supplies
+            // an address — and the kernel's write-back is discarded:
+            // progress is the returned count only, and neither file
+            // position advances. No EINTR retry; short counts stay Ok(n).
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"badfd"); // fd_in>=0
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"bad"); // offset_in>=0
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x88],"badfd"); // fd_out>=0
+            c.b(&[0x48,0x81,0xfa,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x48,0x85,0xc9]);c.branch(&[0x0f,0x88],"bad"); // offset_out>=0
+            c.b(&[0x4d,0x85,0xc0]);c.branch(&[0x0f,0x88],"bad"); // test r8,r8; js (count>=0)
+            c.b(&[0x48,0x83,0xec,0x10]); // sub rsp,16
+            c.b(&[0x48,0x89,0x34,0x24]); // mov [rsp],rsi (offset_in)
+            c.b(&[0x48,0x89,0x4c,0x24,8]); // mov [rsp+8],rcx (offset_out)
+            c.b(&[0x48,0x89,0xe6]); // mov rsi,rsp
+            c.b(&[0x4c,0x8d,0x54,0x24,8]); // lea r10,[rsp+8]
+            c.b(&[0x4d,0x31,0xc9]); // xor r9,r9 (flags=0)
+            c.b(&[0xb8,0x46,0x01,0,0,0x0f,0x05]); // mov eax,326; syscall
+            c.b(&[0x48,0x83,0xc4,0x10,0xc3]); // add rsp,16; ret
+            c.label("bad");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff,0xc3]);
+        },
+        "__rt_host_clock_getres" => {
+            // rdi=clock id (closed set0/1/7), rsi=caller bytes,
+            // rdx=capacity (>=16). Same private-staging discipline as
+            // __rt_host_clock_read: EINTR retries (a side-effect-free
+            // query), exactly16 bytes reach the caller only on success,
+            // and error returns never publish stack bytes.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x84],"valid_id");
+            c.b(&[0x48,0x83,0xff,1]);c.branch(&[0x0f,0x84],"valid_id");
+            c.b(&[0x48,0x83,0xff,7]);c.branch(&[0x0f,0x85],"invalid");
+            c.label("valid_id");c.b(&[0x48,0x83,0xfa,16]);c.branch(&[0x0f,0x82],"invalid");
+            c.b(&[0x56,0x48,0x83,0xec,16,0x48,0x89,0xe6]); // push rsi; sub rsp,16; rsi=rsp
+            c.label("clock");c.b(&[0xb8,229,0,0,0,0x0f,0x05]); // mov eax,229; syscall
+            c.b(&[0x48,0x83,0xf8,0xfc]);c.branch(&[0x0f,0x84],"clock"); // EINTR retry
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"done"); // error: rax=-errno
+            c.b(&[0x48,0x8b,0x54,0x24,16,0x48,0x8b,0x04,0x24,0x48,0x89,0x02]); // copy qword0 to caller
+            c.b(&[0x48,0x8b,0x44,0x24,8,0x48,0x89,0x42,8,0xb8,16,0,0,0]); // copy qword8; eax=16
+            c.label("done");c.b(&[0x48,0x83,0xc4,24,0xc3]); // add rsp,24; ret
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -22
+        },
+        "__rt_host_clock_nanosleep" => {
+            // rdi=clock id (closed set0/1/7), rsi=relative nanoseconds
+            // >=0. A private timespec is built on the stack (sec=ns/1e9,
+            // nsec=ns%1e9), flags=0 (relative only), rmtp=NULL: no
+            // absolute TIMER_ABSTIME mode and no remaining-time output
+            // are exposed. EINTR is returned without restart, so a
+            // finite sleep is never silently re-entered.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x84],"valid_id");
+            c.b(&[0x48,0x83,0xff,1]);c.branch(&[0x0f,0x84],"valid_id");
+            c.b(&[0x48,0x83,0xff,7]);c.branch(&[0x0f,0x85],"invalid");
+            c.label("valid_id");c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"invalid"); // ns>=0
+            c.b(&[0x48,0x83,0xec,16]); // sub rsp,16
+            c.b(&[0x48,0x89,0xf0,0x31,0xd2]); // mov rax,rsi; xor edx,edx
+            c.b(&[0x41,0xb8,0x00,0xca,0x9a,0x3b]); // mov r8d,1000000000
+            c.b(&[0x49,0xf7,0xf0]); // div r8 → rax=sec, rdx=nsec
+            c.b(&[0x48,0x89,0x04,0x24,0x48,0x89,0x54,0x24,8]); // [rsp]=sec; [rsp+8]=nsec
+            c.b(&[0x48,0x89,0xe2]); // mov rdx,rsp (rqtp*)
+            c.b(&[0x31,0xf6]); // xor esi,esi (flags=0, relative)
+            c.b(&[0x4d,0x31,0xd2]); // xor r10,r10 (rmtp=NULL)
+            c.b(&[0xb8,0xe6,0,0,0,0x0f,0x05]); // mov eax,230; syscall
+            c.b(&[0x48,0x83,0xc4,16,0xc3]); // add rsp,16; ret
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -22
+        },
+        "__rt_host_epoll_pwait2" => {
+            // rdi=epfd, rsi=caller buffer, rdx=capacity (>=12),
+            // rcx=timeout_ns (-1 = infinite or >=0; no INT_MAX cap —
+            // nanosecond timeouts use the full non-negative range),
+            // r8=8-byte sigset pointer, r9=sigset bytes (exactly8).
+            // Finite timeouts materialize a private timespec; -1 passes
+            // NULL. maxevents=floor(capacity/12). ENOSYS (-38) from a
+            // kernel older than 5.11 surfaces untouched — no fallback.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"bad"); // test rdi,rdi; js
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"bad"); // cmp rdi,INT_MAX; ja
+            c.b(&[0x48,0x83,0xfa,0x0c]);c.branch(&[0x0f,0x82],"bad"); // cmp rdx,12; jb
+            c.b(&[0x49,0x83,0xf9,0x08]);c.branch(&[0x0f,0x85],"bad"); // cmp r9,8; jne
+            c.b(&[0x48,0x83,0xf9,0xff]);c.branch(&[0x0f,0x84],"infinite"); // cmp rcx,-1; je
+            c.b(&[0x48,0x85,0xc9]);c.branch(&[0x0f,0x88],"bad"); // test rcx,rcx; js (rcx<-1)
+            // Finite timeout: private [sigset][timespec] on the stack.
+            c.b(&[0x48,0x83,0xec,0x18]); // sub rsp,24
+            c.b(&[0x49,0x8b,0x00,0x48,0x89,0x04,0x24]); // mov rax,[r8]; mov [rsp],rax (sigset copy)
+            c.b(&[0x48,0x89,0xd0,0x31,0xd2]); // mov rax,rdx; xor edx,edx (consume capacity)
+            c.b(&[0x41,0xbb,0x0c,0,0,0]); // mov r11d,12
+            c.b(&[0x49,0xf7,0xf3]); // div r11 → rax=maxevents
+            c.b(&[0x49,0x89,0xc3]); // mov r11,rax (save maxevents)
+            c.b(&[0x48,0x89,0xc8,0x31,0xd2]); // mov rax,rcx; xor edx,edx
+            c.b(&[0x41,0xb9,0x00,0xca,0x9a,0x3b]); // mov r9d,1000000000
+            c.b(&[0x49,0xf7,0xf1]); // div r9 → rax=sec, rdx=nsec
+            c.b(&[0x48,0x89,0x44,0x24,8,0x48,0x89,0x54,0x24,16]); // [rsp+8]=sec; [rsp+16]=nsec
+            c.b(&[0x4c,0x8d,0x54,0x24,8]); // lea r10,[rsp+8] (timeout*)
+            c.b(&[0x4c,0x89,0xda]); // mov rdx,r11 (maxevents)
+            c.b(&[0x49,0x89,0xe0]); // mov r8,rsp (sigmask)
+            c.b(&[0x41,0xb9,0x08,0,0,0]); // mov r9d,8 (sigsetsize)
+            c.b(&[0xb8,0xb9,0x01,0,0,0x0f,0x05]); // mov eax,441; syscall
+            c.b(&[0x48,0x83,0xc4,0x18,0xc3]); // add rsp,24; ret
+            c.label("infinite");
+            c.b(&[0x48,0x89,0xd0,0x31,0xd2]); // mov rax,rdx; xor edx,edx
+            c.b(&[0x41,0xbb,0x0c,0,0,0]); // mov r11d,12
+            c.b(&[0x49,0xf7,0xf3]); // div r11
+            c.b(&[0x48,0x89,0xc2]); // mov rdx,rax (maxevents)
+            c.b(&[0x4d,0x31,0xd2]); // xor r10,r10 (NULL timeout)
+            c.b(&[0x41,0xb9,0x08,0,0,0]); // mov r9d,8 (sigsetsize)
+            c.b(&[0xb8,0xb9,0x01,0,0,0x0f,0x05,0xc3]); // mov eax,441; syscall; ret
+            c.label("bad");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -22
+        },
         "__rt_host_getrandom" => {
             // The host call convention delivers rdi=closed flag bits
             // (1=GRND_NONBLOCK, 2=GRND_RANDOM, 4=GRND_INSECURE), rsi=caller
@@ -2021,7 +2237,7 @@ pub(crate) fn name(func:crate::stdlib::StdFn)->Option<&'static str> {
     Some(match func {
         ScopedExecute {..}=>"__rt_scope_execute_private",ScopedRun {..}=>"__rt_scope_run_joined",ScopedWordCreate=>"__rt_scope_word_create_checked",ScopedWordDrop=>"__rt_scope_word_drop_checked",ScopedWordLoad=>"__rt_scope_word_load",ScopedWordStore=>"__rt_scope_word_store",ScopedWordCas=>"__rt_scope_word_cas",ScopedWordWait=>"__rt_scope_word_wait",ScopedWordWake=>"__rt_scope_word_wake",
         TryResizeBuf=>"__rt_owned_try_resize",HostCreateNew=>"__rt_host_create_new",HostRenameNew=>"__rt_host_rename_new",HostClockRead=>"__rt_host_clock_read",HostSeek=>"__rt_host_seek",HostTruncate=>"__rt_host_truncate",HostFstat=>"__rt_host_fstat",HostLstat=>"__rt_host_lstat",HostEnvCount=>"__rt_host_env_count",HostEnvAt=>"__rt_host_env_at",
-        HostMkdir=>"__rt_host_mkdir",HostRemove=>"__rt_host_remove",HostRename=>"__rt_host_rename",HostOpenDir=>"__rt_host_open_dir",HostReadDir=>"__rt_host_read_dir",HostReadlink=>"__rt_host_readlink",HostSymlink=>"__rt_host_symlink",HostLinkat=>"__rt_host_linkat",HostGetcwd=>"__rt_host_getcwd",HostUname=>"__rt_host_uname",HostGetrandom=>"__rt_host_getrandom",HostIdentity=>"__rt_host_identity",HostSessionQuery=>"__rt_host_session_query",HostResIds=>"__rt_host_res_ids",HostGroups=>"__rt_host_groups",HostGroupsCount=>"__rt_host_groups_count",HostRlimit=>"__rt_host_rlimit",HostRusage=>"__rt_host_rusage",
+        HostMkdir=>"__rt_host_mkdir",HostRemove=>"__rt_host_remove",HostRename=>"__rt_host_rename",HostOpenDir=>"__rt_host_open_dir",HostReadDir=>"__rt_host_read_dir",HostReadlink=>"__rt_host_readlink",HostSymlink=>"__rt_host_symlink",HostLinkat=>"__rt_host_linkat",HostGetcwd=>"__rt_host_getcwd",HostUname=>"__rt_host_uname",HostGetrandom=>"__rt_host_getrandom",HostFallocate=>"__rt_host_fallocate",HostFadvise64=>"__rt_host_fadvise64",HostSyncFileRange=>"__rt_host_sync_file_range",HostSyncfs=>"__rt_host_syncfs",HostFlock=>"__rt_host_flock",HostSendfile=>"__rt_host_sendfile",HostCopyFileRange=>"__rt_host_copy_file_range",HostClockRes=>"__rt_host_clock_getres",HostClockSleep=>"__rt_host_clock_nanosleep",HostEpollPwait2=>"__rt_host_epoll_pwait2",HostIdentity=>"__rt_host_identity",HostSessionQuery=>"__rt_host_session_query",HostResIds=>"__rt_host_res_ids",HostGroups=>"__rt_host_groups",HostGroupsCount=>"__rt_host_groups_count",HostRlimit=>"__rt_host_rlimit",HostRusage=>"__rt_host_rusage",
         HostRun=>"__rt_host_run",HostSignal=>"__rt_host_signal",HostPollOne=>"__rt_host_poll_one",HostPollMany=>"__rt_host_poll_many",HostSocketOpen=>"__rt_host_socket_open",HostSocketOpen6=>"__rt_host_socket_open6",HostSocketError=>"__rt_host_socket_error",HostSocketDisconnect=>"__rt_host_socket_disconnect",HostSocketConnect=>"__rt_host_socket_connect",HostSocketBind=>"__rt_host_socket_bind",HostSocketConnect6=>"__rt_host_socket_connect6",HostSocketMulticast=>"__rt_host_socket_multicast",HostSocketBind6=>"__rt_host_socket_bind6",HostSocketListen=>"__rt_host_socket_listen",HostSocketShutdown=>"__rt_host_socket_shutdown",HostSocketNonblocking=>"__rt_host_socket_nonblocking",HostSocketLocal=>"__rt_host_socket_local",HostSocketPeer=>"__rt_host_socket_peer",HostSocketAccept=>"__rt_host_socket_accept",HostSocketPair=>"__rt_host_socket_pair",HostXattrGet=>"__rt_host_xattr_get",HostXattrSet=>"__rt_host_xattr_set",HostXattrList=>"__rt_host_xattr_list",HostXattrRemove=>"__rt_host_xattr_remove",HostInotifyOpen=>"__rt_host_inotify_open",HostInotifyAdd=>"__rt_host_inotify_add",HostInotifyRemove=>"__rt_host_inotify_remove",HostEpollOpen=>"__rt_host_epoll_open",HostEpollCtl=>"__rt_host_epoll_ctl",HostEpollWait=>"__rt_host_epoll_wait",HostEpollPwait=>"__rt_host_epoll_pwait",HostTimerfdCreate=>"__rt_host_timerfd_create",HostTimerfdSettime=>"__rt_host_timerfd_settime",HostTimerfdGettime=>"__rt_host_timerfd_gettime",HostMemfdCreate=>"__rt_host_memfd_create",HostReadv2=>"__rt_host_readv2",HostWritev2=>"__rt_host_writev2",HostPread=>"__rt_host_pread",HostPwrite=>"__rt_host_pwrite",HostFdDup3=>"__rt_host_fd_dup3",HostFdPipe=>"__rt_host_fd_pipe",HostFdDup=>"__rt_host_fd_dup",HostFdSync=>"__rt_host_fd_sync",HostFdDataSync=>"__rt_host_fd_data_sync",HostMemfdGetSeals=>"__rt_host_memfd_get_seals",HostMemfdAddSeal=>"__rt_host_memfd_add_seal",HostEventfdOpen=>"__rt_host_eventfd_open",HostPidfdOpen=>"__rt_host_pidfd_open",HostPidfdSendSignal=>"__rt_host_pidfd_send_signal",HostSocketOption=>"__rt_host_socket_option",HostSocketTimeout=>"__rt_host_socket_timeout",HostSocketMulticastInterface=>"__rt_host_socket_multicast_interface",HostSocketIpOption=>"__rt_host_socket_ip_option",HostSocketSend=>"__rt_host_socket_send",HostSocketSendTo=>"__rt_host_socket_send_to",HostSocketRecvFrom=>"__rt_host_socket_recv_from",HostSocketRecv=>"__rt_host_socket_recv",HostChmod=>"__rt_host_chmod",        AllocBuf=>"__rt_owned_alloc",FreeBuf=>"__rt_owned_free",
         MapPages=>"__rt_page_map",ProtectPages=>"__rt_page_protect",UnmapPages=>"__rt_page_unmap",MappedLen=>"__rt_page_len",MappedRead=>"__rt_page_read",MappedWrite=>"__rt_page_write",AdvisePages=>"__rt_page_advise",
         HostArgCount=>"__rt_host_arg_count",HostArgAt=>"__rt_host_arg_at",HostOpen=>"__rt_host_open",
@@ -2040,7 +2256,7 @@ pub(crate) fn used(p:&crate::ast::CompiledProgram)->std::collections::BTreeSet<&
 /// Includes transactional allocation status outputs, through transitive calls.
 /// Unknown callees conservatively may write without a complete directory.
 pub(crate) fn may_read_memory(body:&[crate::ast::SirStmt],funcs:&[crate::ast::SirFunc])->bool {
-    scan(body.iter().collect(),funcs,true).iter().any(|n|matches!(*n,"__rt_scope_execute_private"|"__rt_scope_run_joined"|"__rt_scope_word_create_checked"|"__rt_scope_word_drop_checked"|"__rt_scope_word_load"|"__rt_scope_word_store"|"__rt_scope_word_cas"|"__rt_scope_word_wait"|"__rt_scope_word_wake"|"__rt_owned_try_resize"|"__rt_host_readv2"|"__rt_host_pread"|"__rt_host_read"|"__rt_host_read_dir"|"__rt_host_readlink"|"__rt_host_getcwd"|"__rt_host_uname"|"__rt_host_xattr_get"|"__rt_host_xattr_list"|"__rt_host_epoll_wait"|"__rt_host_epoll_pwait"|"__rt_host_timerfd_gettime"|"__rt_host_getrandom"|"__rt_host_res_ids"|"__rt_host_groups"|"__rt_host_rlimit"|"__rt_host_rusage"))
+    scan(body.iter().collect(),funcs,true).iter().any(|n|matches!(*n,"__rt_scope_execute_private"|"__rt_scope_run_joined"|"__rt_scope_word_create_checked"|"__rt_scope_word_drop_checked"|"__rt_scope_word_load"|"__rt_scope_word_store"|"__rt_scope_word_cas"|"__rt_scope_word_wait"|"__rt_scope_word_wake"|"__rt_owned_try_resize"|"__rt_host_readv2"|"__rt_host_pread"|"__rt_host_read"|"__rt_host_read_dir"|"__rt_host_readlink"|"__rt_host_getcwd"|"__rt_host_uname"|"__rt_host_xattr_get"|"__rt_host_xattr_list"|"__rt_host_epoll_wait"|"__rt_host_epoll_pwait"|"__rt_host_timerfd_gettime"|"__rt_host_getrandom"|"__rt_host_clock_getres"|"__rt_host_epoll_pwait2"|"__rt_host_res_ids"|"__rt_host_groups"|"__rt_host_rlimit"|"__rt_host_rusage"))
 }
 fn scan<'a>(mut stmts:Vec<&'a crate::ast::SirStmt>,funcs:&'a [crate::ast::SirFunc],follow:bool)->std::collections::BTreeSet<&'static str> {
     use crate::ast::{SirStmt as S,SirExpr as E,SirCfgTerm as T};
