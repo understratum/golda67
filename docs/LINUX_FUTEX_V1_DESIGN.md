@@ -1,10 +1,12 @@
 # Linux futex v1: prerequisites and open design
 
 Status: **no typed futex API is implemented or exposed**. Internal x86-64
-runtime building blocks and native tests are present. Internal SIR variants and
-x86 lowering exist, but mandatory verification rejects them and they do not
-establish a safe public capability. This note
-records the remaining compiler, ownership and lifecycle work.
+runtime building blocks and native tests are present. Two internal forms are
+admitted by mandatory verification — the complete-scope execute form and the
+bounded owner form (create/run/drop) documented below — and both establish
+compiler-side guarantees only; neither creates a source-level or public
+capability. This note records the remaining compiler, ownership and
+lifecycle work.
 
 ## Current boundary
 
@@ -135,21 +137,94 @@ Obligations discharged by this gate, per the table above:
 
 Deliberately not discharged, still closed:
 
-* The owner form (`ScopedRun`, `ScopedWordCreate/Drop`) and any bare owner
-  value: no provenance, lifetime or quiescence proof exists, so the
-  structural fence rejects them unconditionally. Word provenance for that
-  form, exact lifetime/cleanup, reaper assumptions (PID reuse, competing
-  reapers, changed SIGCHLD policy) and the callback progress policy remain
-  runtime-side evidence only.
 * The source-level API: `StdFn::resolve` does not spell these intrinsics,
   the reserved types are not source-resolvable, and no source syntax
-  exists. Opening the gate does not create a public API.
+  exists. Opening a gate does not create a public API.
 
 Evidence: `tests/futex_v1_verify.rs` (structural verification, target
 restriction, tier identity preservation, native concurrent run of the
 emitted binary at O0–O3, and the negative cases above) and the
 `scoped_word_lowering_tests` module in `src/codegen_x86_64.rs` (private
 lowering, join fault injection and owner-form runtime behavior).
+
+## Bounded owner form (opened gate)
+
+The second gate admits the owner lifecycle — create a shared word, run any
+number of participant waves against it, consume it — as a statement-level
+form. A program qualifies only when all of the following hold on the exact
+snapshot being verified:
+
+* `ScopedWordCreate` appears only as the init of a `let`/`assign` whose
+  target is a direct `ScopedFutexWord` local (one qword, never a parameter,
+  return, struct field or aggregate element — the candidate
+  nested-capability checks enforce the shape). Its initial word is a
+  u32-bounded literal or an entry-initialized integer local, and its status
+  operand is a direct mutable full-width-int slice local defined somewhere
+  in the function by `SliceFromArray(frame_array, literal_extent)` over a
+  frame array of full-width ints whose extent matches that storage. No raw
+  address, caller-provided parameter slice or foreign buffer can appear in
+  the status role.
+* `ScopedWordDrop` appears only as a discarded statement expression
+  consuming that direct owner local with the same status rule. Its result
+  carries no capability: on a failed unmap the unchanged owner value is
+  discarded and can never be used again — a failed unmap may leak a page
+  but cannot produce a use-after-free.
+* `ScopedRun { worker }` is site-checked against a direct owner local, a
+  count of 0..=64 as a literal or initialized integer local, and a worker
+  bound by name to the `(participant, int) -> int` signature in this
+  snapshot. Execute sites bind workers the same way; word operations are
+  admitted only inside a worker that some execute **or run** site binds.
+* The whole-program confinement receipt runs for all five operation
+  classes, the dedicated SIR type pass re-checks the status slice, and the
+  mandatory definite-initialization/resource-lifetime dataflow over the
+  same snapshot establishes the linear discipline independently: the owner
+  is defined exactly once over a dead slot (no overwrite of a live owner),
+  consumed exactly once by the drop (no double consume), never read before
+  acquisition or after the move/free, and never live at an exit. Position
+  and definite initialization of the status slice are that dataflow's
+  result, not this receipt's claim.
+* The independent optimizer fence still rejects any program carrying the
+  reserved type, so every admitted owner-form program is preserved by
+  identity at O0–O3 — no transformation, cache insert, inlining or
+  string/symbol rewrite may touch the snapshot. Cross-target emit remains
+  E0902.
+
+Obligations discharged by this gate, per the table above:
+
+* **Word provenance and representation** (syntactic half) — the only value
+  that reaches an owner local comes from `ScopedWordCreate` (type checking
+  rejects any other initializer), the word itself comes from the runtime
+  helper's `MAP_SHARED` anonymous page with the initial word written
+  before publication, and no writable byte alias or forged integer can
+  become an owner or a status buffer in admitted SIR. The runtime helper
+  validates initial range, status pointer alignment and length and fails
+  closed with a published errno.
+* **Exact lifetime and cleanup** (syntactic half) — create-once,
+  consume-once, no-use-after-drop and no-live-owner-at-exit hold as dataflow
+  facts on every path including branches and loops; at runtime the run site
+  performs an exact join of every spawned participant and **terminates the
+  process (exit 103)** rather than return with an unresolved participant,
+  and the drop site munmaps only a validated page-aligned owner. Failure
+  paths publish errno and never publish a partially initialized word.
+
+Deliberately not discharged, still closed:
+
+* **Reaper assumptions** (PID reuse, competing reapers, changed SIGCHLD
+  policy across the scope) and the exact **callback progress policy**
+  (abnormal exit while another worker waits) remain runtime-side evidence
+  only: the join table is private and exact, but this gate proves no
+  kernel-level property about other reapers or signal dispositions.
+* **Quiescence for the pidfd alternative** and the source-level API remain
+  closed as above.
+
+Evidence: `tests/futex_v2_verify.rs` (admission, target restriction, tier
+identity preservation, native run at O0–O3, and the negative cases: forged
+initializers, non-statement create/drop, foreign status buffers, parameter,
+return and nested owner metadata, use before create, double drop, use after
+drop, live owner at exit), the `scoped_word_lowering_tests` module in
+`src/codegen_x86_64.rs` (private owner-form runtime behavior, join fault
+injection), and the mandatory `sir_init`/`sir_lifetime` passes that carry
+the linear facts asserted above.
 
 ## Candidate implementation boundary: structured process scope
 

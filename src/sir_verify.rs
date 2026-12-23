@@ -292,20 +292,21 @@ pub fn verify_program_with_limits(p:&CompiledProgram,limits:VerificationLimits)-
                         }
                         SirExpr::StdCall { func,args }=> {
                             if !func.sir_arity().accepts(args.len()) { return Err(error(f,format!("{func:?}: invalid lowered intrinsic arity {}",args.len()))); }
-                            // The owner form stays outside verified SIR: a
-                            // bare owner value has no provenance, lifetime or
-                            // quiescence proof, and a discarded constructor
-                            // must not evade the type-layout preflight.
-                            if matches!(func,StdFn::ScopedRun {..}|StdFn::ScopedWordCreate|StdFn::ScopedWordDrop) {
-                                return Err(error(f,"internal scoped futex operation is not implemented for verified SIR"));
-                            }
-                            // The execute form and participant word operations
-                            // are admissible only behind the whole-program
-                            // confinement receipt: worker binding, site arity
-                            // and operand rules are rechecked on this exact
-                            // snapshot. Argument types and result shapes are
-                            // checked independently below by intrinsic_type.
-                            if matches!(func,StdFn::ScopedExecute {..}|StdFn::ScopedWordLoad|StdFn::ScopedWordStore|StdFn::ScopedWordCas|StdFn::ScopedWordWait|StdFn::ScopedWordWake) {
+                            // The execute form, the bounded owner form and
+                            // participant word operations are admissible
+                            // only behind the whole-program confinement
+                            // receipt: worker binding, owner site arity,
+                            // operand and statement-context rules are
+                            // rechecked on this exact snapshot. Argument
+                            // types and result shapes (including the
+                            // owner's status slice) are checked
+                            // independently below by intrinsic_type and
+                            // again by the dedicated SIR type pass; the
+                            // linear owner discipline is established by the
+                            // definite-initialization and resource-lifetime
+                            // dataflow that follows on the same program.
+                            if matches!(func,StdFn::ScopedExecute {..}|StdFn::ScopedRun {..}|StdFn::ScopedWordCreate|StdFn::ScopedWordDrop|
+                                StdFn::ScopedWordLoad|StdFn::ScopedWordStore|StdFn::ScopedWordCas|StdFn::ScopedWordWait|StdFn::ScopedWordWake) {
                                 if !scoped_confinement_checked {
                                     scoped_confinement_checked=true;
                                     crate::sir_scope_confinement::verify(p,limits)?;

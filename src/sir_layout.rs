@@ -223,7 +223,21 @@ mod scoped_futex_preflight_tests {
         let built=crate::compile_source_with_options("fn main()->int {return 0}",
             TargetOs::LinuxX86_64,crate::cpu::CpuFeatures::baseline(),OptTier::O0,None).unwrap();
         for owner in [Type::ScopedFutexWord,Type::ScopedFutexParticipant] {
-        let types=[owner.clone(),Type::Array(Box::new(owner.clone()),1),
+        // A direct, inert capability local: the owner form admits an
+        // unused owner local (no create site can ever bind it, and the
+        // optimizer fence still forces identity), while a bare participant
+        // outside a worker parameter stays rejected.
+        {
+            let mut program=built.program.clone();
+            program.funcs[0].locals.push(LocalSlot {name:"forged".into(),ty:owner.clone(),qword_count:1});
+            let result=crate::sir_verify::verify_program(&program);
+            if owner==Type::ScopedFutexWord {
+                result.unwrap_or_else(|e|panic!("inert owner local must stay admissible: {e:?}"));
+            } else {
+                assert_eq!(result.unwrap_err().code,"E0901","{owner:?}");
+            }
+        }
+        let types=[Type::Array(Box::new(owner.clone()),1),
             Type::Slice {elem:Box::new(owner.clone()),mutable:false},
             Type::Ref(Box::new(owner.clone())),
             Type::Future(Box::new(owner.clone()),FuturePhase::Scheduled),
