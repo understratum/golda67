@@ -52,10 +52,13 @@ wait is pending. A private mapping inherited by fork is also not a shared word.
    memory/effect summaries and optimizer barriers, and target restrictions.
    The raw `std.sched` process/address operations also require an explicit
    confinement rule covering transitively called code and forged SIR. The
-   fail-closed preflight now rejects all intrinsics, parallel operations and
-   async constructs anywhere in a candidate program containing the reserved
-   type. This intentionally overbroad gate is not a participant/lifetime proof;
-   any future allowlist needs its own argument. Host code must use the correct
+   fail-closed preflight now rejects every intrinsic outside the argued
+   allowlist (the execute entry, participant borrows inside an
+   execute-bound worker, boolean `Assert`), all parallel and async
+   constructs, and any owner type in metadata, anywhere in a candidate
+   program containing the reserved type; see "Verified execute form" below
+   for the allowlist argument. This gate is not a participant/lifetime
+   proof. Host code must use the correct
    cross-process futex operation rather than
    `FUTEX_PRIVATE_FLAG` when the word is shared between processes.
 5. Define wait results including changed value/EAGAIN, EINTR, spurious wakeups,
@@ -81,6 +84,72 @@ Changes that weaken a fail-closed gate must name the obligation they discharge,
 cover forged and unreachable SIR as well as source code, and explain why other
 obligations remain closed. In particular, a real child join or successful
 `munmap` does not establish that no untracked participant retained the word.
+
+## Verified execute form (opened gate)
+
+The mandatory verifier now admits exactly one scoped shape: the
+complete-scope execute form. A program qualifies only when all of the
+following hold on the exact snapshot being verified:
+
+* Every `ScopedExecute { worker }` site passes the site checks (arity,
+  literal or entry-initialized integer operands) and binds by name, in this
+  snapshot, to exactly one function with the signature
+  `(participant: ScopedFutexParticipant, index: int) -> int` that satisfies
+  the worker subset: scalar locals only, no rebinding of the participant,
+  direct participant borrow as the first argument of every atomic
+  operation, whitelisted arithmetic (no divide, remainder or shifts),
+  lexically scoped loop control and an explicit final return.
+* Atomic `ScopedWordLoad/Store/Cas/Wait/Wake` appear only inside a worker
+  that some execute site binds — a participant parameter alone never
+  authorizes atomic access, and a bound worker's operations are rejected
+  while any function carries an ordinary call edge into it.
+* `Assert` on boolean operands is the sole other admitted intrinsic.
+  `ScopedRun`, `ScopedWordCreate/Drop`, every scheduling, memory, printing
+  and host intrinsic, parallel and async constructs remain rejected with
+  E0901 everywhere, including unreachable code and functions. Reserved
+  owner types are rejected outright by the candidate nested-capability
+  checks; participant metadata is confined to direct worker parameters.
+* The whole-program confinement receipt runs twice independently: from
+  layout preflight whenever reserved metadata exists, and from the
+  structural walk at the first scoped operation (operation-only SIR has no
+  reserved type in metadata and must not bypass it). Final verification
+  after any transformation repeats both.
+* The participant is excluded from exit-time linear accounting because it
+  has no consuming operation by design (`ScopedWordDrop` admits only the
+  owner). Confinement — direct borrow, no rebinding, no escape, binding to
+  a live scope entry — replaces that discipline for this form.
+
+Obligations discharged by this gate, per the table above:
+
+* **Compiler and target preservation** — verification runs on the actual
+  snapshot after every `optimize_program_with_tier` call; a program that
+  passes verification but trips the independent scoped fence is preserved
+  by identity at every tier (no transformation, cache insert, inlining or
+  string/symbol rewrite touches it), and final verification repeats the
+  name, signature and confinement checks on that snapshot. Cross-target
+  emit remains E0902 on every other backend.
+* **Participant confinement** (syntactic half) — the whole-program
+  traversal covers unreachable branches and uninvoked functions; escape
+  through return values, aggregates, ordinary calls, async/parallel
+  constructs, rebinding or unbound participants is rejected.
+
+Deliberately not discharged, still closed:
+
+* The owner form (`ScopedRun`, `ScopedWordCreate/Drop`) and any bare owner
+  value: no provenance, lifetime or quiescence proof exists, so the
+  structural fence rejects them unconditionally. Word provenance for that
+  form, exact lifetime/cleanup, reaper assumptions (PID reuse, competing
+  reapers, changed SIGCHLD policy) and the callback progress policy remain
+  runtime-side evidence only.
+* The source-level API: `StdFn::resolve` does not spell these intrinsics,
+  the reserved types are not source-resolvable, and no source syntax
+  exists. Opening the gate does not create a public API.
+
+Evidence: `tests/futex_v1_verify.rs` (structural verification, target
+restriction, tier identity preservation, native concurrent run of the
+emitted binary at O0–O3, and the negative cases above) and the
+`scoped_word_lowering_tests` module in `src/codegen_x86_64.rs` (private
+lowering, join fault injection and owner-form runtime behavior).
 
 ## Candidate implementation boundary: structured process scope
 
@@ -364,19 +433,26 @@ verifier, does not detect every malformed raw-SIR representation, and does not
 cover other optimization phases or prove stable string-table contents. The per-function optimizer and its cache also bypass any function with direct
 reserved owner or participant metadata; such functions are neither transformed
 nor read from or inserted into that cache. This does not guard earlier or later
-program-wide phases, malformed metadata, or unrelated functions. A scope-aware
-cache and complete optimizer policy must be established before enabling. All
-optimizers must preserve/remap the symbol and target, and final verification
-must repeat name, signature and confinement checks. No enabling verifier
-establishes those properties today; the mandatory gate must remain closed.
+program-wide phases, malformed metadata, or unrelated functions. For the
+verified execute form these preservation properties now hold by identity: a
+program that passes mandatory verification but trips the independent scoped
+fence is bypassed by every optimizer tier — no transformation, cache insert
+or string/symbol rewrite touches the snapshot — and final verification
+repeats the name, signature and confinement checks on that preserved
+snapshot (see "Verified execute form"). The owner form remains outside the
+gate.
 Internal `ScopedWordCreate/Drop/Load/Store/Cas/Wait/Wake` SIR variants have nominal
 operand and x86-64 emitter contracts, but the mandatory verifier rejects the reserved
-owner type, the current confinement gate rejects all intrinsics in programs
-containing it, and structural verification independently rejects every
-scoped-word intrinsic even when no owner type occurs in metadata. Thus no
-verified Golda program can emit these operations. Their internal pointer
-arguments require an already proved live allocation and correct lifecycle;
-alignment/null checks alone do not provide provenance. Their existence must
+owner type, and the confinement gate rejects all intrinsics in programs
+containing it. Outside such programs `ScopedRun`, `ScopedWordCreate` and
+`ScopedWordDrop` are still rejected unconditionally by structural
+verification, while `Load/Store/Cas/Wait/Wake` are admitted only as direct
+participant borrows inside an execute-bound worker (see "Verified execute
+form"). Thus no verified Golda program can emit the owner form, and no
+verified program can hold a bare owner pointer in SIR. The word operations
+take an internal pointer argument that requires an already proved live
+allocation and correct lifecycle; alignment/null checks alone do not provide
+provenance for it. Their existence must
 not be mistaken for a safe API. The internal checked create/drop helpers use
 an exclusive, disjoint mutable status slot: create publishes a pointer only
 on successful mapping, and drop returns the original owner if unmapping fails.
