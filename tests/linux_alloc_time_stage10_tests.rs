@@ -685,9 +685,8 @@ fn main() -> int {
 /// - default disposition: the child is terminated by SIGPIPE (13) before
 ///   any error can be returned;
 /// - SIGPIPE ignored: the wrapper surfaces -EPIPE (exit 0 here).
-#[test]
-fn sendfile_sigpipe_disposition_all_tiers() {
-    let source = r#"
+fn sigpipe_transfer_source() -> &'static str {
+    r#"
 fn main() -> int {
     let sp:[u8;8]=[u8(115),u8(103),u8(112),u8(105),u8(46),u8(100),u8(97),u8(116)]
     let fd = std.os.create_new_bytes(&sp).unwrap_or(-1)
@@ -706,7 +705,11 @@ fn main() -> int {
         Ok(n)=>return 21,
     }
 }
-"#;
+"#}
+
+#[test]
+fn sendfile_sigpipe_disposition_all_tiers() {
+    let source = sigpipe_transfer_source();
     fn run_status(source: &str, tier: OptTier, root: &std::path::Path, ignore_sigpipe: bool) -> std::process::ExitStatus {
         let artifact = compile(source, tier, TargetOs::LinuxX86_64)
             .unwrap_or_else(|e| panic!("{tier:?}: {e:?}"));
@@ -751,6 +754,123 @@ fn main() -> int {
         );
         std::fs::remove_dir_all(&root).unwrap();
     }
+}
+
+/// Blocked-then-unblocked SIGPIPE (O0-O3, wrapper level): SIGPIPE is
+/// blocked in the tracee before exec (mask survives exec), sendfile runs
+/// for real and returns -EPIPE while SIGPIPE stays *pending*; the moment
+/// the mask is cleared the pending signal is delivered under SIG_DFL and
+/// the process dies with signal 13. Blocking is per-thread and not final.
+/// The runner's own disposition/mask is never touched — everything
+/// happens inside the traced child via PTRACE_SETSIGMASK.
+#[test]
+fn sendfile_sigpipe_blocked_then_unblocked_all_tiers() {
+    for tier in TIERS {
+        let root = temp_root(&format!("sigpipe-blk-{tier:?}"));
+        let artifact = compile(sigpipe_transfer_source(), tier, TargetOs::LinuxX86_64)
+            .unwrap_or_else(|e| panic!("{tier:?}: {e:?}"));
+        let exe = root.join(format!("exe-{tier:?}"));
+        std::fs::write(&exe, artifact.bytes).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let report = root.join(format!("report-{tier:?}.json"));
+        let output = std::process::Command::new("python3")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/linux_alloc_time_fault.py"))
+            .arg("--sigpipe-block-unblock-after")
+            .arg("40")
+            .arg(&report)
+            .arg(&exe)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{tier:?}: harness stdout={:?} stderr={}",
+            output.stdout,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stats = std::fs::read_to_string(&report).unwrap();
+        // sendfile really ran and really returned -EPIPE ...
+        assert!(stats.contains("\"saw_epipe\": true"), "{tier:?}: {stats}");
+        assert!(stats.contains("\"unblocked\": true"), "{tier:?}: {stats}");
+        // ... and the still-pending SIGPIPE killed the tracee once the
+        // mask was cleared (waitstatus_to_exitcode encodes signal N as -N).
+        assert!(stats.contains("\"exit\": -13"), "{tier:?}: {stats}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+/// Caught-style SIGPIPE delivery (O0-O3, wrapper level): at the
+/// signal-delivery stop the harness suppresses SIGPIPE exactly as a
+/// caught handler that returns would (the tracee's disposition is never
+/// modified), so sendfile's -EPIPE reaches the wrapper and the process
+/// survives with exit 0. The real-handler kernel semantics are pinned
+/// separately by `sendfile_sigpipe_caught_handler_returns`.
+#[test]
+fn sendfile_sigpipe_caught_delivery_all_tiers() {
+    for tier in TIERS {
+        let root = temp_root(&format!("sigpipe-catch-{tier:?}"));
+        let artifact = compile(sigpipe_transfer_source(), tier, TargetOs::LinuxX86_64)
+            .unwrap_or_else(|e| panic!("{tier:?}: {e:?}"));
+        let exe = root.join(format!("exe-{tier:?}"));
+        std::fs::write(&exe, artifact.bytes).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let report = root.join(format!("report-{tier:?}.json"));
+        let output = std::process::Command::new("python3")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/linux_alloc_time_fault.py"))
+            .arg("--watch")
+            .arg("40")
+            .arg("--count-only")
+            .arg("--suppress-signal")
+            .arg("13")
+            .arg(&report)
+            .arg(&exe)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{tier:?}: harness stdout={:?} stderr={}",
+            output.stdout,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stats = std::fs::read_to_string(&report).unwrap();
+        assert!(stats.contains("\"suppressed\": 1"), "{tier:?}: {stats}");
+        assert!(stats.contains("\"exit\": 0"), "{tier:?}: {stats}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+/// Caught SIGPIPE whose handler returns — real kernel semantics in an
+/// isolated forked child (own disposition; the runner's is untouched):
+/// the handler for signal 13 runs and sendfile then surfaces errno 32.
+/// Tier-independent on purpose: the caught case cannot involve a Golda
+/// binary (static ET_EXEC without a loader, and the closed facade has no
+/// disposition API), so the wrapper-level caught contract is covered by
+/// `sendfile_sigpipe_caught_delivery_all_tiers` above.
+#[test]
+fn sendfile_sigpipe_caught_handler_returns() {
+    let root = temp_root("sigpipe-caught-sem");
+    let src = root.join("src.dat");
+    std::fs::write(&src, b"abcdefgh").unwrap();
+    let marker = root.join("caught.marker");
+    let output = std::process::Command::new("python3")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/linux_sendfile_sigpipe_caught.py"))
+        .arg(&marker)
+        .arg(&src)
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout={:?} stderr={}",
+        output.stdout,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "caught-13");
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 /// External-write freshness (O0-O3): host calls publish kernel output into
