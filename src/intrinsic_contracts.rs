@@ -53,6 +53,10 @@ impl StdFn {
     }
     pub fn source_arity(self)->Arity {
         match self {
+            // From source the worker function name is an explicit leading
+            // argument (`futex_run(worker, word, count)`), even though the
+            // SIR variant carries it as a symbol field rather than an operand.
+            Self::ScopedRun{..}|Self::ScopedExecute{..}=>Arity::Exact(3),
             Self::Print|Self::Println|Self::Eprintln=>Arity::Variadic,
             Self::BufFill=>Arity::OneOf(2,4),
             Self::BufCopy=>Arity::OneOf(2,5),

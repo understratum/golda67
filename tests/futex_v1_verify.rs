@@ -11,8 +11,10 @@
 //! intrinsic stay rejected. These tests exercise the public verification,
 //! optimizer-preservation and emit paths on the actual snapshot, then run
 //! the emitted binary natively with real concurrent workers — the
-//! obligations named in `docs/LINUX_FUTEX_V1_DESIGN.md`. Source syntax for
-//! these intrinsics remains closed.
+//! obligations named in `docs/LINUX_FUTEX_V1_DESIGN.md`. Source syntax
+//! for these intrinsics was closed here and opened later by futex v3
+//! (`tests/futex_v3_source_api.rs`); this file keeps the SIR-level
+//! evidence.
 use golda::{
     ast::*,
     codegen_x86_64::CodegenX86_64,

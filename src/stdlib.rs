@@ -87,10 +87,14 @@ pub enum StdFn {
     MappedRead,
     MappedWrite,
     AdvisePages, // typed non-destructive Linux x86-64 madvise on live page owner
-    // Internal SIR-only operations; ScopedFutexWord is fail-closed in preflight.
+    // Scoped futex operations (source-spelled under `std.os` since futex
+    // v3: futex_create/drop/load/store/cas/wait/wake); still fail-closed
+    // in preflight — the mandatory SIR verifier is the safety gate.
     ScopedWordCreate, ScopedWordDrop, ScopedWordLoad, ScopedWordStore, ScopedWordCas, ScopedWordWait, ScopedWordWake,
-    // Private lowered structured call; worker indexes the program string table
-    // and names a function, never a source-level address.
+    // Structured call; worker indexes the program string table and names
+    // a function, never a source-level address (source-spelled as
+    // `std.os.futex_run`/`futex_execute` since futex v3, with the worker
+    // name bound at the call site).
     ScopedRun { worker: usize },
     // Experimental complete-scope composition; returns u32 or negative errno.
     ScopedExecute { worker: usize },
@@ -742,6 +746,22 @@ impl StdFn {
             (Some("chan"), "receive") => Some(StdFn::ChanReceive),
             (Some("chan"), "close") => Some(StdFn::ChanClose),
             (Some("chan"), "free") => Some(StdFn::ChanFree),
+
+            // Scoped futex source API (futex v3): the bounded owner form and
+            // the complete-scope execute form spelled for `std.os`. The
+            // worker-ident argument of run/execute is consumed by the parser
+            // (it becomes the variant's symbol field, not an SIR operand);
+            // every spelling below is still gated by the mandatory SIR
+            // verifier, which remains the fail-closed safety boundary.
+            (Some("os"), "futex_create") => Some(StdFn::ScopedWordCreate),
+            (Some("os"), "futex_drop") => Some(StdFn::ScopedWordDrop),
+            (Some("os"), "futex_run") => Some(StdFn::ScopedRun { worker: 0 }),
+            (Some("os"), "futex_execute") => Some(StdFn::ScopedExecute { worker: 0 }),
+            (Some("os"), "futex_load") => Some(StdFn::ScopedWordLoad),
+            (Some("os"), "futex_store") => Some(StdFn::ScopedWordStore),
+            (Some("os"), "futex_cas") => Some(StdFn::ScopedWordCas),
+            (Some("os"), "futex_wait") => Some(StdFn::ScopedWordWait),
+            (Some("os"), "futex_wake") => Some(StdFn::ScopedWordWake),
 
             _ => None,
         }

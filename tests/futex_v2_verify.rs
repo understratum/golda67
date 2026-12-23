@@ -14,7 +14,8 @@
 //! optimizer-preservation and emit paths on the actual snapshot, then run
 //! the emitted binary natively with real concurrent workers — the
 //! obligations named in `docs/LINUX_FUTEX_V1_DESIGN.md` ("Bounded owner
-//! form"). Source syntax for these intrinsics remains closed.
+//! form"). Source syntax for these intrinsics was closed here and
+//! opened later by futex v3 (`tests/futex_v3_source_api.rs`).
 use golda::{
     ast::*,
     codegen_x86_64::CodegenX86_64,
