@@ -700,7 +700,7 @@ impl Run<'_,'_,'_>{
                     self.store_payload(state,target,None,None,Argument::default(),false);
                     Argument::default()
                 },
-                StdFn::HostGetcwd|StdFn::HostUname=>{
+                StdFn::HostGetcwd|StdFn::HostUname|StdFn::HostGetcpu|StdFn::HostSysinfo|StdFn::HostTimes=>{
                     let target=args[0];let Some(d)=target.descriptor else{return Ok(None);};
                     if check {
                         d.access(1,true).map_err(|m|err(g.f,m))?;
@@ -717,10 +717,10 @@ impl Run<'_,'_,'_>{
                     self.read(g.f,state,input,None,None,check)?;
                     Argument::default()
                 },
-                StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostLstat|StdFn::HostReadlink|StdFn::HostGetrandom|StdFn::HostResIds|StdFn::HostGroups|StdFn::HostRlimit|StdFn::HostRusage|StdFn::HostReadDir|StdFn::HostReadv2|StdFn::HostPread|StdFn::HostRead|StdFn::HostWritev2|StdFn::HostPwrite|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostEpollPwait2|StdFn::HostTimerfdGettime|StdFn::HostClockRes=>{
+                StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostLstat|StdFn::HostReadlink|StdFn::HostGetrandom|StdFn::HostSchedGetparam|StdFn::HostSchedRrGetInterval|StdFn::HostSchedGetattr|StdFn::HostCapget|StdFn::HostResIds|StdFn::HostGroups|StdFn::HostRlimit|StdFn::HostRusage|StdFn::HostReadDir|StdFn::HostReadv2|StdFn::HostPread|StdFn::HostRead|StdFn::HostWritev2|StdFn::HostPwrite|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostEpollPwait2|StdFn::HostTimerfdGettime|StdFn::HostClockRes=>{
                     let target=args[1];let Some(d)=target.descriptor else{return Ok(None);};
                     if check {
-                        d.access(1,matches!(func,StdFn::HostReadv2|StdFn::HostPread|StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostReadlink|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostEpollPwait2|StdFn::HostTimerfdGettime|StdFn::HostGetrandom|StdFn::HostClockRes|StdFn::HostResIds|StdFn::HostGroups|StdFn::HostRlimit|StdFn::HostRusage)).map_err(|m|err(g.f,m))?;                        if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"host bulk I/O requires u8 encoding"));}
+                        d.access(1,matches!(func,StdFn::HostReadv2|StdFn::HostPread|StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostReadlink|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostEpollPwait2|StdFn::HostTimerfdGettime|StdFn::HostGetrandom|StdFn::HostSchedGetparam|StdFn::HostSchedRrGetInterval|StdFn::HostSchedGetattr|StdFn::HostCapget|StdFn::HostClockRes|StdFn::HostResIds|StdFn::HostGroups|StdFn::HostRlimit|StdFn::HostRusage)).map_err(|m|err(g.f,m))?;                        if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"host bulk I/O requires u8 encoding"));}
                     }
                     if matches!(func,StdFn::HostLstat|StdFn::HostReadlink|StdFn::HostXattrGet|StdFn::HostXattrSet) {self.read(g.f,state,a,None,None,check)?;}
                     if matches!(func,StdFn::HostReadv2|StdFn::HostWritev2) {
@@ -741,7 +741,7 @@ impl Run<'_,'_,'_>{
                         self.read(g.f,state,sigset,None,None,check)?;
                     }
                     self.read(g.f,state,target,None,None,check)?;
-                    if matches!(func,StdFn::HostReadv2|StdFn::HostPread|StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostReadlink|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostEpollPwait2|StdFn::HostTimerfdGettime|StdFn::HostGetrandom|StdFn::HostClockRes|StdFn::HostResIds|StdFn::HostGroups|StdFn::HostRlimit|StdFn::HostRusage) {self.store_payload(state,target,None,None,Argument::default(),false);}
+                    if matches!(func,StdFn::HostReadv2|StdFn::HostPread|StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostReadlink|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostEpollPwait2|StdFn::HostTimerfdGettime|StdFn::HostGetrandom|StdFn::HostSchedGetparam|StdFn::HostSchedRrGetInterval|StdFn::HostSchedGetattr|StdFn::HostCapget|StdFn::HostClockRes|StdFn::HostResIds|StdFn::HostGroups|StdFn::HostRlimit|StdFn::HostRusage) {self.store_payload(state,target,None,None,Argument::default(),false);}
                     Argument::default()
                 },
                 StdFn::SharedRead {..}=>{self.read(g.f,state,a,Some(0),Some(8),check)?;self.payload(g.f,state,a,Some(0),Some(8),check)?},
