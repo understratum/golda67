@@ -1406,6 +1406,383 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             // extending a blocking entropy wait.
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -EINVAL
         },
+        "__rt_host_getcpu"=>{
+            // rdi=caller buffer, rsi=capacity (>=8). getcpu(&cpu,&node,NULL):
+            // tcache is always NULL (no user caching). Private staging is
+            // preset to an all-ones sentinel on every attempt (incl. EINTR
+            // retries); success requires rax==0 AND neither staging word
+            // still sentinel, so a fabricated no-write success cannot copy
+            // stale bytes. Errors are the full [-4095,-1] interval, anything
+            // else nonzero is -EIO; the caller buffer is untouched on error.
+            c.b(&[72,131,254,8]);
+            c.branch(&[15,130],"bad");
+            c.b(&[73,137,248,72,131,236,8]);
+            c.label("retry");
+            c.b(&[72,199,4,36,255,255,255,255,72,137,231,72,141,116,36,4,49,210,184,53,1,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,133,192]);
+            c.branch(&[15,132],"got");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,199,192,251,255,255,255]);
+            c.branch(&[233],"done");
+            c.label("got");
+            c.b(&[139,4,36,131,248,255]);
+            c.branch(&[15,132],"eio");
+            c.b(&[139,68,36,4,131,248,255]);
+            c.branch(&[15,132],"eio");
+            c.b(&[72,139,4,36,73,137,0,49,192]);
+            c.branch(&[233],"done");
+            c.label("eio");
+            c.b(&[72,199,192,251,255,255,255]);
+            c.label("done");
+            c.b(&[72,131,196,8,195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
+        },
+        "__rt_host_sysinfo"=>{
+            // rdi=caller buffer, rsi=capacity (>=112). sysinfo fills a private
+            // 112-byte staging that is ZEROED on every attempt (incl. EINTR
+            // retries), so a fabricated no-write success publishes defined
+            // zeros (which the facade then rejects: mem_unit/total_ram are
+            // never zero on a real kernel), never stale stack. Success iff
+            // rax==0; errno interval [-4095,-1] passes through; else -EIO.
+            // Copied to the caller only on success.
+            c.b(&[72,131,254,112]);
+            c.branch(&[15,130],"bad");
+            c.b(&[73,137,248,72,131,236,112]);
+            c.label("retry");
+            c.b(&[49,201]);
+            c.label("zloop");
+            c.b(&[72,199,4,12,0,0,0,0,72,131,193,8,72,131,249,112]);
+            c.branch(&[15,130],"zloop");
+            c.b(&[72,137,231,184,99,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,133,192]);
+            c.branch(&[15,132],"got");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,199,192,251,255,255,255]);
+            c.branch(&[233],"done");
+            c.label("got");
+            c.b(&[49,201]);
+            c.label("cloop");
+            c.b(&[72,139,4,12,73,137,4,8,72,131,193,8,72,131,249,112]);
+            c.branch(&[15,130],"cloop");
+            c.b(&[49,192]);
+            c.label("done");
+            c.b(&[72,131,196,112,195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
+        },
+        "__rt_host_times"=>{
+            // rdi=caller buffer, rsi=capacity (>=32). times(&tms) writes four
+            // clock_t (32 bytes); the return is elapsed ticks. Private staging
+            // is zeroed on every attempt. Errors are exactly rax in
+            // [-4095,-1] (returned WITHOUT copying); a negative return
+            // outside that interval is -EIO; otherwise rax is the elapsed
+            // count and the record is copied. EINTR retries.
+            c.b(&[72,131,254,32]);
+            c.branch(&[15,130],"bad");
+            c.b(&[73,137,248,72,131,236,32]);
+            c.label("retry");
+            c.b(&[72,199,4,36,0,0,0,0,72,199,68,36,8,0,0,0,0,72,199,68,36,16,0,0,0,0,72,199,68,36,24,0,0,0,0,72,137,231,184,100,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,133,192]);
+            c.branch(&[15,136],"eio");
+            c.b(&[73,137,193,72,139,20,36,73,137,16,72,139,84,36,8,73,137,80,8,72,139,84,36,16,73,137,80,16,72,139,84,36,24,73,137,80,24,76,137,200]);
+            c.branch(&[233],"done");
+            c.label("eio");
+            c.b(&[72,199,192,251,255,255,255]);
+            c.label("done");
+            c.b(&[72,131,196,32,195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
+        },
+        "__rt_host_getpriority"=>{
+            // rdi=which (0=PROCESS,1=PGRP,2=USER), rsi=who (0..INT_MAX, full
+            // i64 validated before the syscall: no 64->32 truncation). Raw
+            // success is 20-nice in [1,40]; errno interval [-4095,-1] passes
+            // through verbatim; any other value (0, >40, negative non-errno)
+            // is -EIO. EINTR retries.
+            c.b(&[72,133,255]);
+            c.branch(&[15,136],"bad");
+            c.b(&[72,131,255,2]);
+            c.branch(&[15,135],"bad");
+            c.b(&[72,133,246]);
+            c.branch(&[15,136],"bad");
+            c.b(&[72,129,254,255,255,255,127]);
+            c.branch(&[15,135],"bad");
+            c.label("retry");
+            c.b(&[184,140,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,131,248,1]);
+            c.branch(&[15,130],"eio");
+            c.b(&[72,131,248,40]);
+            c.branch(&[15,135],"eio");
+            c.b(&[195]);
+            c.label("eio");
+            c.b(&[72,199,192,251,255,255,255,195]);
+            c.label("done");
+            c.b(&[195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
+        },
+        "__rt_host_ioprio_get"=>{
+            // rdi=which (1=PROCESS,2=PGRP,3=USER), rsi=who (0..INT_MAX
+            // validated on the full i64). Kernel returns the packed ioprio
+            // (class bits 13..15, hint bits 3..12, level bits 0..2). Valid
+            // successes: raw==0 (IOPRIO_CLASS_NONE, unset PROCESS target or
+            // aggregate with nothing set), or class 1..3 with the hint zero
+            // unless class==Idle(3). Bits above 15, classes 4..7, NONE with
+            // nonzero data, and nonzero hint for non-Idle classes are -EIO.
+            // Errno interval [-4095,-1] passes through. EINTR retries.
+            c.b(&[72,131,255,1]);
+            c.branch(&[15,130],"bad");
+            c.b(&[72,131,255,3]);
+            c.branch(&[15,135],"bad");
+            c.b(&[72,133,246]);
+            c.branch(&[15,136],"bad");
+            c.b(&[72,129,254,255,255,255,127]);
+            c.branch(&[15,135],"bad");
+            c.label("retry");
+            c.b(&[184,252,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,133,192]);
+            c.branch(&[15,136],"eio");
+            c.b(&[72,61,255,255,0,0]);
+            c.branch(&[15,135],"eio");
+            c.b(&[72,137,194,72,193,234,13,72,131,226,7,72,131,250,3]);
+            c.branch(&[15,135],"eio");
+            c.b(&[72,133,210]);
+            c.branch(&[15,133],"hintcheck");
+            c.b(&[72,133,192]);
+            c.branch(&[15,133],"eio");
+            c.b(&[195]);
+            c.label("hintcheck");
+            c.b(&[72,137,193,72,193,233,3,72,129,225,255,3,0,0,72,133,201]);
+            c.branch(&[15,132],"done");
+            c.b(&[72,131,250,3]);
+            c.branch(&[15,133],"eio");
+            c.b(&[195]);
+            c.label("eio");
+            c.b(&[72,199,192,251,255,255,255,195]);
+            c.label("done");
+            c.b(&[195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
+        },
+        "__rt_host_sched_getscheduler"=>{
+            // rdi=pid (0..INT_MAX, full i64). Kernel returns policy (bits
+            // 0..2) ORed with SCHED_RESET_ON_FORK (0x40000000). The full
+            // word is validated: any bit outside 0x40000007, or a policy
+            // code outside {0,1,2,3,5,6}, is -EIO (masking alone is not
+            // validation: raw 65536 must not decode as policy 0). Errno
+            // interval [-4095,-1] passes through. EINTR retries.
+            c.b(&[72,133,255]);
+            c.branch(&[15,136],"bad");
+            c.b(&[72,129,255,255,255,255,127]);
+            c.branch(&[15,135],"bad");
+            c.label("retry");
+            c.b(&[184,145,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,137,193,72,129,225,248,255,255,191,72,133,201]);
+            c.branch(&[15,133],"eio");
+            c.b(&[72,137,193,72,131,225,7,72,131,249,6]);
+            c.branch(&[15,135],"eio");
+            c.b(&[72,131,249,4]);
+            c.branch(&[15,132],"eio");
+            c.b(&[195]);
+            c.label("eio");
+            c.b(&[72,199,192,251,255,255,255,195]);
+            c.label("done");
+            c.b(&[195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
+        },
+        "__rt_host_sched_get_priority_min"=>{
+            // rdi=policy in {0,1,2,3,5,6} (else -EINVAL before syscall).
+            // Static kernel bound; errno interval [-4095,-1] passes through,
+            // negative non-errno is -EIO. EINTR retries.
+            c.b(&[72,131,255,6]);
+            c.branch(&[15,135],"bad");
+            c.b(&[72,131,255,4]);
+            c.branch(&[15,132],"bad");
+            c.label("retry");
+            c.b(&[184,147,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,133,192]);
+            c.branch(&[15,136],"eio");
+            c.b(&[195]);
+            c.label("eio");
+            c.b(&[72,199,192,251,255,255,255,195]);
+            c.label("done");
+            c.b(&[195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
+        },
+        "__rt_host_sched_get_priority_max"=>{
+            // rdi=policy in {0,1,2,3,5,6} (else -EINVAL before syscall).
+            // Static kernel bound; errno interval [-4095,-1] passes through,
+            // negative non-errno is -EIO. EINTR retries.
+            c.b(&[72,131,255,6]);
+            c.branch(&[15,135],"bad");
+            c.b(&[72,131,255,4]);
+            c.branch(&[15,132],"bad");
+            c.label("retry");
+            c.b(&[184,146,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,133,192]);
+            c.branch(&[15,136],"eio");
+            c.b(&[195]);
+            c.label("eio");
+            c.b(&[72,199,192,251,255,255,255,195]);
+            c.label("done");
+            c.b(&[195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
+        },
+        "__rt_host_sched_getparam"=>{
+            // rdi=pid, rsi=caller buffer, rdx=capacity (>=8: the helper
+            // stages and copies a full qword; the kernel writes only the
+            // 4-byte priority). Private staging is zeroed on every attempt;
+            // copied only on rax==0 success. Errno interval passes through,
+            // other nonzero is -EIO. EINTR retries. pid parked on stack,
+            // destination in r14 (push/pop).
+            c.b(&[72,133,255]);
+            c.branch(&[15,136],"bad");
+            c.b(&[72,129,255,255,255,255,127]);
+            c.branch(&[15,135],"bad");
+            c.b(&[72,131,250,8]);
+            c.branch(&[15,130],"bad");
+            c.b(&[65,86,73,137,246,72,131,236,16,72,137,60,36]);
+            c.label("retry");
+            c.b(&[72,199,68,36,8,0,0,0,0,72,139,60,36,72,141,116,36,8,184,143,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,133,192]);
+            c.branch(&[15,132],"got");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,199,192,251,255,255,255]);
+            c.branch(&[233],"done");
+            c.label("got");
+            c.b(&[72,139,68,36,8,73,137,6,49,192]);
+            c.label("done");
+            c.b(&[72,131,196,16,65,94,195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
+        },
+        "__rt_host_sched_rr_get_interval"=>{
+            // rdi=pid, rsi=caller buffer, rdx=capacity (>=16). Private
+            // 16-byte timespec staging zeroed on every attempt; copied only
+            // on rax==0 success. Errno interval passes through, other
+            // nonzero is -EIO. EINTR retries. pid parked, dest in r14.
+            c.b(&[72,133,255]);
+            c.branch(&[15,136],"bad");
+            c.b(&[72,129,255,255,255,255,127]);
+            c.branch(&[15,135],"bad");
+            c.b(&[72,131,250,16]);
+            c.branch(&[15,130],"bad");
+            c.b(&[65,86,73,137,246,72,131,236,24,72,137,60,36]);
+            c.label("retry");
+            c.b(&[72,199,68,36,8,0,0,0,0,72,199,68,36,16,0,0,0,0,72,139,60,36,72,141,116,36,8,184,148,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,133,192]);
+            c.branch(&[15,132],"got");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,199,192,251,255,255,255]);
+            c.branch(&[233],"done");
+            c.label("got");
+            c.b(&[72,139,68,36,8,73,137,6,72,139,68,36,16,73,137,70,8,49,192]);
+            c.branch(&[233],"done");
+            c.label("done");
+            c.b(&[72,131,196,24,65,94,195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
+        },
+        "__rt_host_sched_getattr"=>{
+            // rdi=pid, rsi=caller buffer, rdx=capacity (>=56). Private
+            // 56-byte sched_attr staging ZEROED on every attempt (incl.
+            // EINTR retries) — deliberately no size=56 preset in the
+            // buffer: the syscall size argument (rdx=56) is separate, and
+            // the kernel writes the reported size into bytes 0..4 on
+            // success, so a fabricated no-write success leaves size==0 for
+            // the facade to reject. Copied only on rax==0 success; errno
+            // interval passes through, other nonzero is -EIO. pid parked
+            // on stack, destination in r14 (push/pop).
+            c.b(&[72,133,255]);
+            c.branch(&[15,136],"bad");
+            c.b(&[72,129,255,255,255,255,127]);
+            c.branch(&[15,135],"bad");
+            c.b(&[72,131,250,56]);
+            c.branch(&[15,130],"bad");
+            c.b(&[65,86,73,137,246,72,131,236,64,72,137,124,36,56]);
+            c.label("retry");
+            c.b(&[49,201]);
+            c.label("zloop");
+            c.b(&[72,199,4,12,0,0,0,0,72,131,193,8,72,131,249,56]);
+            c.branch(&[15,130],"zloop");
+            c.b(&[72,139,124,36,56,72,137,230,186,56,0,0,0,69,49,210,184,59,1,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,133,192]);
+            c.branch(&[15,132],"got");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,199,192,251,255,255,255]);
+            c.branch(&[233],"done");
+            c.label("got");
+            c.b(&[49,201]);
+            c.label("cloop");
+            c.b(&[72,139,4,12,73,137,4,14,72,131,193,8,72,131,249,56]);
+            c.branch(&[15,130],"cloop");
+            c.b(&[49,192]);
+            c.label("done");
+            c.b(&[72,131,196,64,65,94,195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
+        },
+        "__rt_host_capget"=>{
+            // rdi=pid, rsi=caller buffer, rdx=capacity (>=32). Private
+            // 32-byte staging: header {version=0x20080522 (V3), pid} + two
+            // data words ZEROED on every attempt. Copied only on rax==0
+            // success; errno interval passes through, other nonzero -EIO.
+            // EINTR retries. pid parked (dword), dest in r14.
+            c.b(&[72,133,255]);
+            c.branch(&[15,136],"bad");
+            c.b(&[72,129,255,255,255,255,127]);
+            c.branch(&[15,135],"bad");
+            c.b(&[72,131,250,32]);
+            c.branch(&[15,130],"bad");
+            c.b(&[65,86,73,137,246,72,131,236,40,137,124,36,32]);
+            c.label("retry");
+            c.b(&[199,4,36,34,5,8,32,139,124,36,32,137,124,36,4,72,199,68,36,8,0,0,0,0,72,199,68,36,16,0,0,0,0,72,199,68,36,24,0,0,0,0,72,137,231,72,141,116,36,8,184,125,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,133,192]);
+            c.branch(&[15,132],"got");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,199,192,251,255,255,255]);
+            c.branch(&[233],"done");
+            c.label("got");
+            c.b(&[72,139,4,36,73,137,6,72,139,68,36,8,73,137,70,8,72,139,68,36,16,73,137,70,16,72,139,68,36,24,73,137,70,24,49,192]);
+            c.label("done");
+            c.b(&[72,131,196,40,65,94,195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
+        },
         "__rt_host_identity" => {
             // rdi = closed kind word:0 uid,1 euid,2 gid,3 egid,4 ppid,
             //5 tid,6 pgrp. Every member is a no-argument identity query
@@ -2336,9 +2713,9 @@ pub(crate) fn name(func:crate::stdlib::StdFn)->Option<&'static str> {
     Some(match func {
         ScopedExecute {..}=>"__rt_scope_execute_private",ScopedRun {..}=>"__rt_scope_run_joined",ScopedWordCreate=>"__rt_scope_word_create_checked",ScopedWordDrop=>"__rt_scope_word_drop_checked",ScopedWordLoad=>"__rt_scope_word_load",ScopedWordStore=>"__rt_scope_word_store",ScopedWordCas=>"__rt_scope_word_cas",ScopedWordWait=>"__rt_scope_word_wait",ScopedWordWake=>"__rt_scope_word_wake",
         TryResizeBuf=>"__rt_owned_try_resize",HostCreateNew=>"__rt_host_create_new",HostRenameNew=>"__rt_host_rename_new",HostClockRead=>"__rt_host_clock_read",HostSeek=>"__rt_host_seek",HostTruncate=>"__rt_host_truncate",HostFstat=>"__rt_host_fstat",HostLstat=>"__rt_host_lstat",HostEnvCount=>"__rt_host_env_count",HostEnvAt=>"__rt_host_env_at",
-        HostMkdir=>"__rt_host_mkdir",HostRemove=>"__rt_host_remove",HostRename=>"__rt_host_rename",HostOpenDir=>"__rt_host_open_dir",HostReadDir=>"__rt_host_read_dir",HostReadlink=>"__rt_host_readlink",HostSymlink=>"__rt_host_symlink",HostLinkat=>"__rt_host_linkat",HostGetcwd=>"__rt_host_getcwd",HostUname=>"__rt_host_uname",HostGetrandom=>"__rt_host_getrandom",HostFallocate=>"__rt_host_fallocate",HostFadvise64=>"__rt_host_fadvise64",HostSyncFileRange=>"__rt_host_sync_file_range",HostSyncfs=>"__rt_host_syncfs",HostFlock=>"__rt_host_flock",HostSendfile=>"__rt_host_sendfile",HostCopyFileRange=>"__rt_host_copy_file_range",HostClockRes=>"__rt_host_clock_getres",HostClockSleep=>"__rt_host_clock_nanosleep",HostEpollPwait2=>"__rt_host_epoll_pwait2",HostIdentity=>"__rt_host_identity",HostSessionQuery=>"__rt_host_session_query",HostResIds=>"__rt_host_res_ids",HostGroups=>"__rt_host_groups",HostGroupsCount=>"__rt_host_groups_count",HostRlimit=>"__rt_host_rlimit",HostRusage=>"__rt_host_rusage",
-        HostRun=>"__rt_host_run",HostSignal=>"__rt_host_signal",HostPollOne=>"__rt_host_poll_one",HostPollMany=>"__rt_host_poll_many",HostSocketOpen=>"__rt_host_socket_open",HostSocketOpen6=>"__rt_host_socket_open6",HostSocketError=>"__rt_host_socket_error",HostSocketDisconnect=>"__rt_host_socket_disconnect",HostSocketConnect=>"__rt_host_socket_connect",HostSocketBind=>"__rt_host_socket_bind",HostSocketConnect6=>"__rt_host_socket_connect6",HostSocketMulticast=>"__rt_host_socket_multicast",HostSocketBind6=>"__rt_host_socket_bind6",HostSocketListen=>"__rt_host_socket_listen",HostSocketShutdown=>"__rt_host_socket_shutdown",HostSocketNonblocking=>"__rt_host_socket_nonblocking",HostSocketLocal=>"__rt_host_socket_local",HostSocketPeer=>"__rt_host_socket_peer",HostSocketAccept=>"__rt_host_socket_accept",HostSocketPair=>"__rt_host_socket_pair",HostXattrGet=>"__rt_host_xattr_get",HostXattrSet=>"__rt_host_xattr_set",HostXattrList=>"__rt_host_xattr_list",HostXattrRemove=>"__rt_host_xattr_remove",HostInotifyOpen=>"__rt_host_inotify_open",HostInotifyAdd=>"__rt_host_inotify_add",HostInotifyRemove=>"__rt_host_inotify_remove",HostEpollOpen=>"__rt_host_epoll_open",HostEpollCtl=>"__rt_host_epoll_ctl",HostEpollWait=>"__rt_host_epoll_wait",HostEpollPwait=>"__rt_host_epoll_pwait",HostTimerfdCreate=>"__rt_host_timerfd_create",HostTimerfdSettime=>"__rt_host_timerfd_settime",HostTimerfdGettime=>"__rt_host_timerfd_gettime",HostMemfdCreate=>"__rt_host_memfd_create",HostReadv2=>"__rt_host_readv2",HostWritev2=>"__rt_host_writev2",HostPread=>"__rt_host_pread",HostPwrite=>"__rt_host_pwrite",HostPreadv=>"__rt_host_preadv",HostPwritev=>"__rt_host_pwritev",HostPreadv2=>"__rt_host_preadv2",HostPwritev2=>"__rt_host_pwritev2",HostSplice=>"__rt_host_splice",HostVmsplice=>"__rt_host_vmsplice",HostTee=>"__rt_host_tee",HostFdDup3=>"__rt_host_fd_dup3",HostFdPipe=>"__rt_host_fd_pipe",HostFdDup=>"__rt_host_fd_dup",HostFdSync=>"__rt_host_fd_sync",HostFdDataSync=>"__rt_host_fd_data_sync",HostMemfdGetSeals=>"__rt_host_memfd_get_seals",HostMemfdAddSeal=>"__rt_host_memfd_add_seal",HostEventfdOpen=>"__rt_host_eventfd_open",HostPidfdOpen=>"__rt_host_pidfd_open",HostPidfdSendSignal=>"__rt_host_pidfd_send_signal",HostSocketOption=>"__rt_host_socket_option",HostSocketTimeout=>"__rt_host_socket_timeout",HostSocketMulticastInterface=>"__rt_host_socket_multicast_interface",HostSocketIpOption=>"__rt_host_socket_ip_option",HostSocketSend=>"__rt_host_socket_send",HostSocketSendTo=>"__rt_host_socket_send_to",HostSocketRecvFrom=>"__rt_host_socket_recv_from",HostSocketRecv=>"__rt_host_socket_recv",HostChmod=>"__rt_host_chmod",        AllocBuf=>"__rt_owned_alloc",FreeBuf=>"__rt_owned_free",
-        MapPages=>"__rt_page_map",ProtectPages=>"__rt_page_protect",UnmapPages=>"__rt_page_unmap",MappedLen=>"__rt_page_len",MappedRead=>"__rt_page_read",MappedWrite=>"__rt_page_write",AdvisePages=>"__rt_page_advise",Msync=>"__rt_page_msync",Mincore=>"__rt_page_mincore",Mlock=>"__rt_page_mlock",Munlock=>"__rt_page_munlock",
+        HostMkdir=>"__rt_host_mkdir",HostRemove=>"__rt_host_remove",HostRename=>"__rt_host_rename",HostOpenDir=>"__rt_host_open_dir",HostReadDir=>"__rt_host_read_dir",HostReadlink=>"__rt_host_readlink",HostSymlink=>"__rt_host_symlink",HostLinkat=>"__rt_host_linkat",HostGetcwd=>"__rt_host_getcwd",HostUname=>"__rt_host_uname",HostGetrandom=>"__rt_host_getrandom",HostFallocate=>"__rt_host_fallocate",HostFadvise64=>"__rt_host_fadvise64",HostSyncFileRange=>"__rt_host_sync_file_range",HostSyncfs=>"__rt_host_syncfs",HostFlock=>"__rt_host_flock",HostSendfile=>"__rt_host_sendfile",HostCopyFileRange=>"__rt_host_copy_file_range",HostClockRes=>"__rt_host_clock_getres",HostClockSleep=>"__rt_host_clock_nanosleep",HostEpollPwait2=>"__rt_host_epoll_pwait2",HostIdentity=>"__rt_host_identity",HostSessionQuery=>"__rt_host_session_query",HostResIds=>"__rt_host_res_ids",HostGroups=>"__rt_host_groups",HostGroupsCount=>"__rt_host_groups_count",HostRlimit=>"__rt_host_rlimit",HostRusage=>"__rt_host_rusage",|        HostMkdir=>"__rt_host_mkdir",HostRemove=>"__rt_host_remove",HostRename=>"__rt_host_rename",HostOpenDir=>"__rt_host_open_dir",HostReadDir=>"__rt_host_read_dir",HostReadlink=>"__rt_host_readlink",HostSymlink=>"__rt_host_symlink",HostLinkat=>"__rt_host_linkat",HostGetcwd=>"__rt_host_getcwd",HostUname=>"__rt_host_uname",HostGetrandom=>"__rt_host_getrandom",HostGetcpu=>"__rt_host_getcpu",HostSysinfo=>"__rt_host_sysinfo",HostTimes=>"__rt_host_times",HostGetpriority=>"__rt_host_getpriority",HostIoprioGet=>"__rt_host_ioprio_get",HostSchedGetscheduler=>"__rt_host_sched_getscheduler",HostSchedGetparam=>"__rt_host_sched_getparam",HostSchedGetPriorityMin=>"__rt_host_sched_get_priority_min",HostSchedGetPriorityMax=>"__rt_host_sched_get_priority_max",HostSchedRrGetInterval=>"__rt_host_sched_rr_get_interval",HostSchedGetattr=>"__rt_host_sched_getattr",HostCapget=>"__rt_host_capget",HostFallocate=>"__rt_host_fallocate",HostFadvise64=>"__rt_host_fadvise64",HostSyncFileRange=>"__rt_host_sync_file_range",HostSyncfs=>"__rt_host_syncfs",HostFlock=>"__rt_host_flock",HostSendfile=>"__rt_host_sendfile",HostCopyFileRange=>"__rt_host_copy_file_range",HostClockRes=>"__rt_host_clock_getres",HostClockSleep=>"__rt_host_clock_nanosleep",HostEpollPwait2=>"__rt_host_epoll_pwait2",HostIdentity=>"__rt_host_identity",HostSessionQuery=>"__rt_host_session_query",HostResIds=>"__rt_host_res_ids",HostGroups=>"__rt_host_groups",HostGroupsCount=>"__rt_host_groups_count",HostRlimit=>"__rt_host_rlimit",HostRusage=>"__rt_host_rusage",
+        HostRun=>"__rt_host_run",HostSignal=>"__rt_host_signal",HostPollOne=>"__rt_host_poll_one",HostPollMany=>"__rt_host_poll_many",HostSocketOpen=>"__rt_host_socket_open",HostSocketOpen6=>"__rt_host_socket_open6",HostSocketError=>"__rt_host_socket_error",HostSocketDisconnect=>"__rt_host_socket_disconnect",HostSocketConnect=>"__rt_host_socket_connect",HostSocketBind=>"__rt_host_socket_bind",HostSocketConnect6=>"__rt_host_socket_connect6",HostSocketMulticast=>"__rt_host_socket_multicast",HostSocketBind6=>"__rt_host_socket_bind6",HostSocketListen=>"__rt_host_socket_listen",HostSocketShutdown=>"__rt_host_socket_shutdown",HostSocketNonblocking=>"__rt_host_socket_nonblocking",HostSocketLocal=>"__rt_host_socket_local",HostSocketPeer=>"__rt_host_socket_peer",HostSocketAccept=>"__rt_host_socket_accept",HostSocketPair=>"__rt_host_socket_pair",HostXattrGet=>"__rt_host_xattr_get",HostXattrSet=>"__rt_host_xattr_set",HostXattrList=>"__rt_host_xattr_list",HostXattrRemove=>"__rt_host_xattr_remove",HostInotifyOpen=>"__rt_host_inotify_open",HostInotifyAdd=>"__rt_host_inotify_add",HostInotifyRemove=>"__rt_host_inotify_remove",HostEpollOpen=>"__rt_host_epoll_open",HostEpollCtl=>"__rt_host_epoll_ctl",HostEpollWait=>"__rt_host_epoll_wait",HostEpollPwait=>"__rt_host_epoll_pwait",HostTimerfdCreate=>"__rt_host_timerfd_create",HostTimerfdSettime=>"__rt_host_timerfd_settime",HostTimerfdGettime=>"__rt_host_timerfd_gettime",HostMemfdCreate=>"__rt_host_memfd_create",HostReadv2=>"__rt_host_readv2",HostWritev2=>"__rt_host_writev2",HostPread=>"__rt_host_pread",HostPwrite=>"__rt_host_pwrite",HostPreadv=>"__rt_host_preadv",HostPwritev=>"__rt_host_pwritev",HostPreadv2=>"__rt_host_preadv2",HostPwritev2=>"__rt_host_pwritev2",HostSplice=>"__rt_host_splice",HostVmsplice=>"__rt_host_vmsplice",HostTee=>"__rt_host_tee",HostFdDup3=>"__rt_host_fd_dup3",HostFdPipe=>"__rt_host_fd_pipe",HostFdDup=>"__rt_host_fd_dup",HostFdSync=>"__rt_host_fd_sync",HostFdDataSync=>"__rt_host_fd_data_sync",HostMemfdGetSeals=>"__rt_host_memfd_get_seals",HostMemfdAddSeal=>"__rt_host_memfd_add_seal",HostEventfdOpen=>"__rt_host_eventfd_open",HostPidfdOpen=>"__rt_host_pidfd_open",HostPidfdSendSignal=>"__rt_host_pidfd_send_signal",HostSocketOption=>"__rt_host_socket_option",HostSocketTimeout=>"__rt_host_socket_timeout",HostSocketMulticastInterface=>"__rt_host_socket_multicast_interface",HostSocketIpOption=>"__rt_host_socket_ip_option",HostSocketSend=>"__rt_host_socket_send",HostSocketSendTo=>"__rt_host_socket_send_to",HostSocketRecvFrom=>"__rt_host_socket_recv_from",HostSocketRecv=>"__rt_host_socket_recv",HostChmod=>"__rt_host_chmod",        AllocBuf=>"__rt_owned_alloc",FreeBuf=>"__rt_owned_free",|        HostRun=>"__rt_host_run",HostSignal=>"__rt_host_signal",HostPollOne=>"__rt_host_poll_one",HostPollMany=>"__rt_host_poll_many",HostSocketOpen=>"__rt_host_socket_open",HostSocketOpen6=>"__rt_host_socket_open6",HostSocketError=>"__rt_host_socket_error",HostSocketDisconnect=>"__rt_host_socket_disconnect",HostSocketConnect=>"__rt_host_socket_connect",HostSocketBind=>"__rt_host_socket_bind",HostSocketConnect6=>"__rt_host_socket_connect6",HostSocketMulticast=>"__rt_host_socket_multicast",HostSocketBind6=>"__rt_host_socket_bind6",HostSocketListen=>"__rt_host_socket_listen",HostSocketShutdown=>"__rt_host_socket_shutdown",HostSocketNonblocking=>"__rt_host_socket_nonblocking",HostSocketLocal=>"__rt_host_socket_local",HostSocketPeer=>"__rt_host_socket_peer",HostSocketAccept=>"__rt_host_socket_accept",HostSocketPair=>"__rt_host_socket_pair",HostXattrGet=>"__rt_host_xattr_get",HostXattrSet=>"__rt_host_xattr_set",HostXattrList=>"__rt_host_xattr_list",HostXattrRemove=>"__rt_host_xattr_remove",HostInotifyOpen=>"__rt_host_inotify_open",HostInotifyAdd=>"__rt_host_inotify_add",HostInotifyRemove=>"__rt_host_inotify_remove",HostEpollOpen=>"__rt_host_epoll_open",HostEpollCtl=>"__rt_host_epoll_ctl",HostEpollWait=>"__rt_host_epoll_wait",HostEpollPwait=>"__rt_host_epoll_pwait",HostTimerfdCreate=>"__rt_host_timerfd_create",HostTimerfdSettime=>"__rt_host_timerfd_settime",HostTimerfdGettime=>"__rt_host_timerfd_gettime",HostMemfdCreate=>"__rt_host_memfd_create",HostReadv2=>"__rt_host_readv2",HostWritev2=>"__rt_host_writev2",HostPread=>"__rt_host_pread",HostPwrite=>"__rt_host_pwrite",HostFdDup3=>"__rt_host_fd_dup3",HostFdPipe=>"__rt_host_fd_pipe",HostFdDup=>"__rt_host_fd_dup",HostFdSync=>"__rt_host_fd_sync",HostFdDataSync=>"__rt_host_fd_data_sync",HostMemfdGetSeals=>"__rt_host_memfd_get_seals",HostMemfdAddSeal=>"__rt_host_memfd_add_seal",HostEventfdOpen=>"__rt_host_eventfd_open",HostPidfdOpen=>"__rt_host_pidfd_open",HostPidfdSendSignal=>"__rt_host_pidfd_send_signal",HostSocketOption=>"__rt_host_socket_option",HostSocketTimeout=>"__rt_host_socket_timeout",HostSocketMulticastInterface=>"__rt_host_socket_multicast_interface",HostSocketIpOption=>"__rt_host_socket_ip_option",HostSocketSend=>"__rt_host_socket_send",HostSocketSendTo=>"__rt_host_socket_send_to",HostSocketRecvFrom=>"__rt_host_socket_recv_from",HostSocketRecv=>"__rt_host_socket_recv",HostChmod=>"__rt_host_chmod",        AllocBuf=>"__rt_owned_alloc",FreeBuf=>"__rt_owned_free",
+        MapPages=>"__rt_page_map",ProtectPages=>"__rt_page_protect",UnmapPages=>"__rt_page_unmap",MappedLen=>"__rt_page_len",MappedRead=>"__rt_page_read",MappedWrite=>"__rt_page_write",AdvisePages=>"__rt_page_advise",Msync=>"__rt_page_msync",Mincore=>"__rt_page_mincore",Mlock=>"__rt_page_mlock",Munlock=>"__rt_page_munlock",|        MapPages=>"__rt_page_map",ProtectPages=>"__rt_page_protect",UnmapPages=>"__rt_page_unmap",MappedLen=>"__rt_page_len",MappedRead=>"__rt_page_read",MappedWrite=>"__rt_page_write",AdvisePages=>"__rt_page_advise",
         HostArgCount=>"__rt_host_arg_count",HostArgAt=>"__rt_host_arg_at",HostOpen=>"__rt_host_open",
         HostReadByte=>"__rt_host_read_byte",HostWriteByte=>"__rt_host_write_byte",HostClose=>"__rt_host_close",HostRead=>"__rt_host_read",HostWrite=>"__rt_host_write",
         SchedSpawn|IoFuture|IrqFuture=>"__rt_sched_spawn",SchedPoll=>"__rt_sched_poll",SchedValue=>"__rt_sched_value",SchedYield=>"__rt_sched_yield",SchedSelect2=>"__rt_sched_select2",SchedSelect3=>"__rt_sched_select3",SchedRun=>"__rt_sched_run",SchedCancel=>"__rt_sched_cancel",SchedIoPoll=>"__rt_sched_io_poll",
@@ -2355,7 +2732,7 @@ pub(crate) fn used(p:&crate::ast::CompiledProgram)->std::collections::BTreeSet<&
 /// Includes transactional allocation status outputs, through transitive calls.
 /// Unknown callees conservatively may write without a complete directory.
 pub(crate) fn may_read_memory(body:&[crate::ast::SirStmt],funcs:&[crate::ast::SirFunc])->bool {
-    scan(body.iter().collect(),funcs,true).iter().any(|n|matches!(*n,"__rt_scope_execute_private"|"__rt_scope_run_joined"|"__rt_scope_word_create_checked"|"__rt_scope_word_drop_checked"|"__rt_scope_word_load"|"__rt_scope_word_store"|"__rt_scope_word_cas"|"__rt_scope_word_wait"|"__rt_scope_word_wake"|"__rt_owned_try_resize"|"__rt_host_readv2"|"__rt_host_pread"|"__rt_host_preadv"|"__rt_host_preadv2"|"__rt_page_mincore"|"__rt_host_read"|"__rt_host_read_dir"|"__rt_host_readlink"|"__rt_host_getcwd"|"__rt_host_uname"|"__rt_host_xattr_get"|"__rt_host_xattr_list"|"__rt_host_epoll_wait"|"__rt_host_epoll_pwait"|"__rt_host_timerfd_gettime"|"__rt_host_getrandom"|"__rt_host_clock_getres"|"__rt_host_epoll_pwait2"|"__rt_host_res_ids"|"__rt_host_groups"|"__rt_host_rlimit"|"__rt_host_rusage"))
+    scan(body.iter().collect(),funcs,true).iter().any(|n|matches!(*n,"__rt_scope_execute_private"|"__rt_scope_run_joined"|"__rt_scope_word_create_checked"|"__rt_scope_word_drop_checked"|"__rt_scope_word_load"|"__rt_scope_word_store"|"__rt_scope_word_cas"|"__rt_scope_word_wait"|"__rt_scope_word_wake"|"__rt_owned_try_resize"|"__rt_host_readv2"|"__rt_host_pread"|"__rt_host_preadv"|"__rt_host_preadv2"|"__rt_page_mincore"|"__rt_host_read"|"__rt_host_read_dir"|"__rt_host_readlink"|"__rt_host_getcwd"|"__rt_host_uname"|"__rt_host_xattr_get"|"__rt_host_xattr_list"|"__rt_host_epoll_wait"|"__rt_host_epoll_pwait"|"__rt_host_timerfd_gettime"|"__rt_host_getrandom"|"__rt_host_getcpu"|"__rt_host_sysinfo"|"__rt_host_times"|"__rt_host_getpriority"|"__rt_host_ioprio_get"|"__rt_host_sched_getscheduler"|"__rt_host_sched_getparam"|"__rt_host_sched_get_priority_min"|"__rt_host_sched_get_priority_max"|"__rt_host_sched_rr_get_interval"|"__rt_host_sched_getattr"|"__rt_host_capget"|"__rt_host_clock_getres"|"__rt_host_epoll_pwait2"|"__rt_host_res_ids"|"__rt_host_groups"|"__rt_host_rlimit"|"__rt_host_rusage"))
 }
 fn scan<'a>(mut stmts:Vec<&'a crate::ast::SirStmt>,funcs:&'a [crate::ast::SirFunc],follow:bool)->std::collections::BTreeSet<&'static str> {
     use crate::ast::{SirStmt as S,SirExpr as E,SirCfgTerm as T};

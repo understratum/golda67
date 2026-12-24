@@ -1102,6 +1102,7 @@ pub fn std_fn_irq_violation(sfn: StdFn) -> Option<&'static str> {
         StdFn::HostSymlink => Some("Linux symlinkat filesystem publication syscall"),
         StdFn::HostLinkat => Some("Linux linkat hardlink publication syscall"),
         StdFn::HostGetcwd => Some("Linux getcwd working-directory query syscall"),
+        StdFn::HostGetcpu | StdFn::HostSysinfo | StdFn::HostTimes | StdFn::HostGetpriority | StdFn::HostIoprioGet | StdFn::HostSchedGetscheduler | StdFn::HostSchedGetparam | StdFn::HostSchedGetPriorityMin | StdFn::HostSchedGetPriorityMax | StdFn::HostSchedRrGetInterval | StdFn::HostSchedGetattr | StdFn::HostCapget => Some("Linux read-only process/scheduler query syscall"),
         StdFn::HostUname => Some("Linux uname system information query syscall"),
         StdFn::HostPollOne | StdFn::HostPollMany => Some("blocking Linux readiness syscall (`ppoll`)"),
         StdFn::HostXattrGet | StdFn::HostXattrSet | StdFn::HostXattrList | StdFn::HostXattrRemove => Some("Linux descriptor xattr syscall"),

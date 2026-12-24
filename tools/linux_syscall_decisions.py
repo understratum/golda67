@@ -24,10 +24,7 @@ RECVMMSG RECVMSG SENDMMSG SENDMSG
 NANOSLEEP
 '''),
     ('P', 'Priority, session and limit mutation: separate permission and process-wide mutation contract', '''
-GETPRIORITY SETPGID SETPRIORITY SETRLIMIT SETSID
-'''),
-    ('P', 'System information: bounded initialized output and typed records', '''
-GETCPU SYSINFO TIMES
+SETPGID SETPRIORITY SETRLIMIT SETSID
 '''),
     ('P', 'Memory/IPC: linear owner, layout, sharing and synchronization contract', '''
 FUTEX FUTEX_WAITV MEMBARRIER
@@ -41,8 +38,8 @@ MLOCK2
     ('P', 'Signal operations: typed masks/process identity and async-signal safety', '''
 RT_SIGPENDING RT_SIGPROCMASK RT_SIGQUEUEINFO RT_SIGSUSPEND RT_SIGTIMEDWAIT RT_TGSIGQUEUEINFO TGKILL SIGNALFD4
 '''),
-    ('P', 'Scheduler priority/affinity: typed policies, bounded CPU sets and permission errors', '''
-SCHED_GETATTR SCHED_GETPARAM SCHED_GETSCHEDULER SCHED_GET_PRIORITY_MAX SCHED_GET_PRIORITY_MIN SCHED_RR_GET_INTERVAL SCHED_SETAFFINITY SCHED_SETATTR SCHED_SETPARAM SCHED_SETSCHEDULER SCHED_YIELD
+    ('P', 'Scheduler setters/affinity: typed policies, bounded CPU sets and permission errors (stage-11 read-only getters are implemented)', '''
+SCHED_SETAFFINITY SCHED_SETATTR SCHED_SETPARAM SCHED_SETSCHEDULER SCHED_YIELD
 '''),
     ('D', 'Limited higher-level alternative exists; no general raw variant', '''
 ACCEPT CREAT EVENTFD GETDENTS LINK OPEN POLL READLINK RENAMEAT RMDIR SELECT SYMLINK UNLINK
@@ -77,14 +74,8 @@ SYNC
     ('D', 'Thread exit or thread-directed legacy signal lacks a safe thread lifecycle contract', '''
 EXIT TKILL
 '''),
-    ('P', 'Capability query: typed kernel-versioned records and explicit permission contract', '''
-CAPGET
-'''),
     ('D', 'Process identity comparison requires permissions and cross-process ownership design', '''
 KCMP
-'''),
-    ('P', 'Priority query: typed target and permission/error contract', '''
-IOPRIO_GET
 '''),
     ('P', 'Readiness: bounded descriptor sets, signal-mask and timeout ownership', '''
 PSELECT6
