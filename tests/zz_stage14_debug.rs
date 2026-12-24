@@ -196,10 +196,15 @@ fn main() -> int {
 #[test]
 fn o2_utime_exact_probe() {
     use golda::cpu::CpuFeatures;
-    let src = include_str!("/tmp/utime_exact.src");
+    // Probe input lives outside the repo; skip cleanly when absent so a
+    // fresh clone still compiles and passes the suite.
+    let src = match std::fs::read_to_string("/tmp/utime_exact.src") {
+        Ok(s) => s,
+        Err(_) => return,
+    };
     for tier in [OptTier::O0, OptTier::O1, OptTier::O2, OptTier::O3] {
         let res = golda::compile_source_with_options(
-            src, TargetOs::LinuxX86_64, CpuFeatures::baseline(), tier, None);
+            &src, TargetOs::LinuxX86_64, CpuFeatures::baseline(), tier, None);
         match res {
             Ok(_) => println!("EXACT {tier:?}: OK"),
             Err(e) => println!("EXACT {tier:?}: ERR {} {} span={:?} title={}", e.code, tier as u8, e.span, e.title),
@@ -210,7 +215,10 @@ fn o2_utime_exact_probe() {
 #[test]
 fn o2_bisect_probe() {
     use golda::cpu::CpuFeatures;
-    let mut files: Vec<_> = std::fs::read_dir("/tmp/probes").unwrap().map(|e| e.unwrap().path()).collect();
+    let mut files: Vec<_> = match std::fs::read_dir("/tmp/probes") {
+        Ok(rd) => rd.map(|e| e.unwrap().path()).collect(),
+        Err(_) => return,
+    };
     files.sort();
     for path in files {
         let src = std::fs::read_to_string(&path).unwrap();
@@ -228,7 +236,10 @@ fn o2_bisect_probe() {
 fn o2_suite_bodies_probe() {
     use golda::cpu::CpuFeatures;
     let dir = std::env::var("PROBE_DIR").unwrap_or("/tmp/probe_bodies".into());
-    let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+    let mut files: Vec<_> = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd.map(|e| e.unwrap().path()).collect(),
+        Err(_) => return,
+    };
     files.sort();
     for path in files {
         let src = std::fs::read_to_string(&path).unwrap();

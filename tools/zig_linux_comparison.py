@@ -31,6 +31,7 @@ ALIASES = {
 'open':'open_bytes','openat':'open_bytes','create':'create_new_bytes','read':'read_some','write':'write_some/write_all','lseek':'seek','ftruncate':'truncate','mkdir':'mkdir_bytes','unlink':'unlink_bytes','rmdir':'remove_dir_bytes','rename':'rename_new_bytes','renameat':'rename_new_bytes','renameat2':'rename_new_bytes','getdents':'read_dir','getdents64':'read_dir',
 'eventfd':'eventfd_open/eventfd_open_nonblocking','memfd_create':'memfd_open','inotify_init1':'inotify_open','inotify_add_watch':'inotify_add','inotify_rm_watch':'inotify_remove','fgetxattr':'xattr_get','fsetxattr':'xattr_set','flistxattr':'xattr_list','fremovexattr':'xattr_remove','kill':'send_signal','getpid':'current_pid','pidfd_open':'pidfd_open','pidfd_send_signal':'pidfd_send_signal','poll':'poll_one/poll_many','ppoll':'poll_one/poll_many','clock_gettime':'clock_gettime','nanosleep':'sleep_ms',
 'epoll_create1':'epoll_open','epoll_ctl':'epoll_add/epoll_modify/epoll_remove','epoll_wait':'epoll_wait','epoll_pwait':'epoll_pwait','timerfd_create':'timerfd_open/timerfd_open_nonblocking','timerfd_settime':'timerfd_settime','timerfd_gettime':'timerfd_gettime','getrandom':'getrandom','getcpu':'getcpu','sysinfo':'sysinfo','capget':'capget','sched_getscheduler':'sched_getscheduler','sched_getparam':'sched_getparam','sched_get_priority_min':'sched_get_priority_min','sched_get_priority_max':'sched_get_priority_max','sched_rr_get_interval':'sched_rr_get_interval','sched_getattr':'sched_getattr',
+'sigprocmask':'sigprocmask','tgkill':'tgkill','signalfd':'signalfd','waitid':'waitid','sched_yield':'sched_yield','sched_setaffinity':'sched_setaffinity','sched_setscheduler':'sched_setscheduler','sched_setparam':'sched_setparam','sched_setattr':'sched_setattr',
 'getuid':'getuid','geteuid':'geteuid','getgid':'getgid','getegid':'getegid','getppid':'getppid','gettid':'gettid','getpgid':'getpgid','getsid':'getsid','getresuid':'getresuid','getresgid':'getresgid','getgroups':'getgroups/getgroups_count','getrlimit':'getrlimit','getrusage':'getrusage',
 'mmap':'std.mem.map_pages','mprotect':'std.mem.protect_pages','munmap':'std.mem.unmap_pages','madvise':'std.mem.advise_pages','msync':'std.mem.msync','mincore':'std.mem.mincore','mlock':'std.mem.mlock','munlock':'std.mem.munlock','execve':'run','wait4':'run','waitpid':'run','fork':'run','exit_group':'exit intrinsic',
 'setpgid':'setpgid','setsid':'setsid','setrlimit':'setrlimit','pidfd_getfd':'pidfd_getfd','execveat':'run_at','utimensat':'utimensat','futimens':'utimensat','futex2_waitv':'std.mem.futex_waitv',
@@ -102,6 +103,15 @@ LIMITS = {
 'utimensat':'std.os.utimensat: флаги закрыты в {0, AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH, оба}; nsec-слова проходят как есть (в т.ч. UTIME_NOW/UTIME_OMIT); packed timespec[2] запись',
 'futimens':'std.os.utimensat через dirfd + путь (AT_EMPTY_PATH для дескриптора); отдельного fd-фасада нет',
 'futex2_waitv':'std.mem.futex_waitv: одна запись, private FUTEX_32; val упаковывается в u32, offset кратен 4 и off+4 <= capacity; count вне [0, INT_MAX] -> -22; несовпадение значения -11; таймаут -110',
+'sigprocmask':'закрытый SigHow (BLOCK/UNBLOCK/SETMASK); предыдущая маска из приватного staging; без EINTR-перезапуска',
+'tgkill':'tgid/tid 1..INT_MAX без усечения; EPERM/ESRCH ядра проходят без retry',
+'signalfd':'только SFD_CLOEXEC и опциональный SFD_NONBLOCK; маска приватная; дескриптор отдаёт siginfo-записи',
+'waitid':'закрытые WaitTarget/WaitFlags; infop — приватный 128-байтовый staging; без owned-child',
+'sched_yield':'без EINTR-пути; ядро возвращает 0',
+'sched_setaffinity':'список CPU ограничен 64 элементами; EINVAL/ESRCH ядра без retry',
+'sched_setscheduler':'закрытый SchedPolicy; EPERM непривилегированного Fifo/RR проходит как есть',
+'sched_setparam':'priority 0..99 локально; per-policy правило ядра (ненулевой priority вне FIFO/RR) проходит как есть',
+'sched_setattr':'версионированный SchedAttr (size 48/56); приватный staging; флаги вне SCHED_FLAG_ALL — -EIO',
 }
 runtime = (ROOT/'runtime/std_os_linux.gld').read_text().splitlines()
 function_lines = {m.group(1): i for i,line in enumerate(runtime,1) if (m := re.search(r'fn __std_os_([a-z0-9_]+)\(',line))}
