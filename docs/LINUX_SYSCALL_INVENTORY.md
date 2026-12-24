@@ -77,7 +77,7 @@ runtime-тестов до реализации; их contracts и evidence пр�
 `tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
 `tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;
 **P** `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs`;
-**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **T10** `tests/linux_alloc_time_stage10_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
+**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **T10** `tests/linux_alloc_time_stage10_tests.rs`; **T13** `tests/linux_vector_io_stage13_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
 **A** `tests/allocator_runtime_tests.rs`; **S** `src/par_threads_x86.rs`,
 `src/async_scheduler_x86.rs`, `tests/scheduler_runtime_regression_tests.rs`;
 **X** `src/codegen_x86_64.rs`, `tests/host_runtime_tests.rs`; **B**
@@ -293,12 +293,12 @@ ABI или ветка была протестирована. Детальные 
 | `MEMFD_CREATE` | 319 | 279 | 279 | W | std.os.memfd_open (fixed CLOEXEC and ALLOW_SEALING) | x86 | I8 |
 | `MEMFD_SECRET` | 447 | 447† | 447† | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `MIGRATE_PAGES` | 256 | 238 | 238 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
-| `MINCORE` | 27 | 232 | 232 | P | Memory/IPC: linear owner, layout, sharing and synchronization contract | — | design |
+| `MINCORE` | 27 | 232 | 232 | W | std.mem.mincore (bounded residency vector, copy-out only on success, EINTR retried) | x86 | T13 |
 | `MKDIR` | 83 | — | — | W | std.os.mkdir_bytes; std.fs.host_mkdir | x86 | D,F |
 | `MKDIRAT` | 258 | 34 | 34 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records; std.fs.mkdir exists for path/mode; no arbitrary dirfd | — | design |
 | `MKNOD` | 133 | — | — | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `MKNODAT` | 259 | 33 | 33 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
-| `MLOCK` | 149 | 228 | 228 | P | Memory mapping extension: typed owner, ranges and kernel error transitions | — | design |
+| `MLOCK` | 149 | 228 | 228 | W | std.mem.mlock (page-aligned range inside mapping; EPERM/ENOMEM surface as-is, no retry) | x86 | T13 |
 | `MLOCK2` | 325 | 284 | 284 | P | Memory mapping extension: typed owner, ranges and kernel error transitions | — | design |
 | `MLOCKALL` | 151 | 230 | 230 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `MMAP` | 9 | 222 | 222 | W | std.mem.map_pages; owned buffers; scheduler shared mapping | pages + x86 others | G,A,S |
@@ -319,8 +319,8 @@ ABI или ветка была протестирована. Детальные 
 | `MSGGET` | 68 | 186 | 186 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
 | `MSGRCV` | 70 | 188 | 188 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
 | `MSGSND` | 69 | 189 | 189 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
-| `MSYNC` | 26 | 227 | 227 | P | Memory/IPC: linear owner, layout, sharing and synchronization contract | — | design |
-| `MUNLOCK` | 150 | 229 | 229 | P | Memory mapping extension: typed owner, ranges and kernel error transitions | — | design |
+| `MSYNC` | 26 | 227 | 227 | W | std.mem.msync (MsSync Sync/Async/Invalidate closed to 4/1/2; page-aligned range inside the logical mapping, else local -EINVAL) | x86 | T13 |
+| `MUNLOCK` | 150 | 229 | 229 | W | std.mem.munlock (page-aligned range inside mapping; EPERM/ENOMEM surface as-is, no retry) | x86 | T13 |
 | `MUNLOCKALL` | 152 | 231 | 231 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `MUNMAP` | 11 | 215 | 215 | W | std.mem.unmap_pages; owned buffer cleanup | pages + x86 buffers | G,A |
 | `NAME_TO_HANDLE_AT` | 303 | 264 | 264 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
@@ -348,8 +348,8 @@ ABI или ветка была протестирована. Детальные 
 | `PPOLL` | 271 | 73 | 73 | W | std.os.sleep_ms/poll_one/poll_many; scheduler io_poll | x86 | T,S |
 | `PRCTL` | 157 | 167 | 167 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `PREAD64` | 17 | 67 | 67 | W | std.os.pread, checked byte slice | x86 | FD |
-| `PREADV` | 295 | 69 | 69 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
-| `PREADV2` | 327 | 286 | 286 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `PREADV` | 295 | 69 | 69 | W | std.os.preadv (two bounded slices, file offset by value so fd position is unchanged; EINTR retried) | x86 | T13 |
+| `PREADV2` | 327 | 286 | 286 | W | std.os.preadv2 (preadv + RwFlags dsync/sync/nowait closed to 2/4/8; EINTR retried) | x86 | T13 |
 | `PRLIMIT64` | 302 | 261 | 261 | W | std.os.getrlimit read half: pid0, new_limit hard-wired NULL, 16-byte record | x86 | I10 |
 | `PROCESS_MADVISE` | 440 | 440 | 440 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `PROCESS_MRELEASE` | 448 | 448 | 448 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
@@ -359,8 +359,8 @@ ABI или ветка была протестирована. Детальные 
 | `PTRACE` | 101 | 117 | 117 | D | Нет общего API: управление и память другого процесса | — | policy |
 | `PUTPMSG` | 182 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `PWRITE64` | 18 | 68 | 68 | W | std.os.pwrite, checked byte slice | x86 | FD |
-| `PWRITEV` | 296 | 70 | 70 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
-| `PWRITEV2` | 328 | 287 | 287 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `PWRITEV` | 296 | 70 | 70 | W | std.os.pwritev (two bounded slices, file offset by value so fd position is unchanged; short write = Ok(n)) | x86 | T13 |
+| `PWRITEV2` | 328 | 287 | 287 | W | std.os.pwritev2 (pwritev + RwFlags closed subset dsync/sync/nowait) | x86 | T13 |
 | `QUERY_MODULE` | 178 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `QUOTACTL` | 179 | 60 | 60 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `QUOTACTL_FD` | 443 | 443 | 443 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
@@ -449,7 +449,7 @@ ABI или ветка была протестирована. Детальные 
 | `SIGNALFD4` | 289 | 74 | 74 | P | Signal operations: typed masks/process identity and async-signal safety | — | design |
 | `SOCKET` | 41 | 198 | 198 | W | std.os.socket_open/socket_open_ipv6 (IPv4/IPv6 stream/datagram) | x86 | N |
 | `SOCKETPAIR` | 53 | 199 | 199 | W | std.os.socket_pair (Unix stream) | x86 | N |
-| `SPLICE` | 275 | 76 | 76 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `SPLICE` | 275 | 76 | 76 | W | std.os.splice (SpliceOff Advance/At explicit input offset; output advances, input never does with At; SpliceFlags 1/2/4; no EINTR restart) | x86 | T13 |
 | `STAT` | 4 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records; Propose typed following-path metadata; std.fs.lstat and fstat cover other cases only | — | design |
 | `STATFS` | 137 | 43 | 43 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
 | `STATX` | 332 | 291 | 291 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
@@ -463,7 +463,7 @@ ABI или ветка была протестирована. Детальные 
 | `SYSFS` | 139 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `SYSINFO` | 99 | 179 | 179 | P | System information: bounded initialized output and typed records | — | design |
 | `SYSLOG` | 103 | 116 | 116 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
-| `TEE` | 276 | 77 | 77 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `TEE` | 276 | 77 | 77 | W | std.os.tee (pipe-to-pipe copy without consuming the source; TeeFlags 2/4; no EINTR restart) | x86 | T13 |
 | `TGKILL` | 234 | 131 | 131 | P | Signal operations: typed masks/process identity and async-signal safety | — | design |
 | `TIME` | 201 | — | — | D | Legacy time interface: prefer typed clock and wait operations | — | design |
 | `TIMERFD_CREATE` | 283 | 85 | 85 | W | std.os.timerfd_open/timerfd_open_nonblocking (closed clock set) | x86 | I8 |
@@ -492,7 +492,7 @@ ABI или ветка была протестирована. Детальные 
 | `UTIMES` | 235 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
 | `VFORK` | 58 | — | — | D | Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts | — | design |
 | `VHANGUP` | 153 | 58 | 58 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
-| `VMSPLICE` | 278 | 75 | 75 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `VMSPLICE` | 278 | 75 | 75 | W | std.os.vmsplice (single bounded readable slice into a pipe; VmspliceFlags 2/8; no EINTR restart) | x86 | T13 |
 | `VSERVER` | 236 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `WAIT4` | 61 | 260 | 260 | H | std.os.run; scheduler wait | x86 | P,S |
 | `WAITID` | 247 | 95 | 95 | P | Child lifecycle: owned child, exec failure, reap and cancellation contract | — | design |

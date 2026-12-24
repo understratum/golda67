@@ -19,6 +19,10 @@ impl StdFn {
             ScopedWordCas => Arity::Exact(3),
             HostSocketConnect6 | HostSocketMulticast | HostSocketBind6 | HostSocketSendTo | HostSocketRecvFrom => Arity::Exact(5),
             HostPread | HostPwrite => Arity::Exact(5),
+            HostPreadv2 | HostPwritev2 | HostSplice => Arity::Exact(5),
+            HostPreadv | HostPwritev => Arity::Exact(4),
+            HostTee | Msync | Mincore => Arity::Exact(4),
+            HostVmsplice | Mlock | Munlock => Arity::Exact(3),
             HostReadv2 | HostWritev2 | HostInotifyAdd | HostXattrGet | HostEpollWait | HostReadlink | HostSymlink => Arity::Exact(3),
             HostXattrSet | HostEpollCtl | HostEpollPwait | HostTimerfdSettime => Arity::Exact(4),
             HostFdDup3 | SretStore {..} | HostXattrList | HostGetrandom | HostFlock | HostClockRes | HostClockSleep | HostResIds | HostGroups | HostRlimit | HostRusage | HostSessionQuery | HostXattrRemove | HostInotifyRemove | HostTimerfdCreate | HostTimerfdGettime | HostMemfdAddSeal | HostSocketListen | HostSocketShutdown | HostSocketNonblocking | HostEventfdOpen | HostPidfdSendSignal => Arity::Exact(2),            EmptyBuf | HostSocketPair | HostEnvCount | HostArgCount | ClockNs | Rdtsc | Fence | SpinLoopHint | GetPid | LinuxOsFileGuard | HostGroupsCount => Arity::Exact(0),
@@ -70,7 +74,7 @@ impl StdFn {
     pub fn x86_runtime_supported(self)->bool {
         use StdFn::*;
         match self {
-            EmptyBuf | TryResizeBuf | LinuxOsFileGuard | HostCreateNew | HostRenameNew | HostSignal | HostPollOne | HostPollMany | HostSocketOpen | HostSocketOpen6 | HostSocketError | HostSocketDisconnect | HostSocketConnect | HostSocketBind | HostSocketConnect6 | HostSocketMulticast | HostSocketBind6 | HostSocketListen | HostSocketShutdown | HostSocketNonblocking | HostSocketAccept | HostSocketPair | HostXattrGet | HostXattrSet | HostXattrList | HostXattrRemove | HostInotifyOpen | HostInotifyAdd | HostInotifyRemove | HostTimerfdCreate | HostTimerfdSettime | HostTimerfdGettime | HostEpollOpen | HostEpollCtl | HostEpollWait | HostEpollPwait | HostMemfdCreate | HostReadv2 | HostWritev2 | HostPread | HostPwrite | HostFdDup3 | HostFdPipe | HostFdDup | HostFdSync | HostFdDataSync | HostMemfdGetSeals | HostMemfdAddSeal | HostEventfdOpen | HostPidfdOpen | HostPidfdSendSignal | HostSocketOption | HostSocketTimeout | HostSocketMulticastInterface | HostSocketIpOption | HostSocketSend | HostSocketSendTo | HostSocketRecvFrom | HostSocketRecv | HostClockRead | HostSeek | HostTruncate | HostFstat | HostSocketLocal | HostSocketPeer | HostLstat | HostEnvCount | HostEnvAt | HostArgCount | HostArgAt | HostOpen | HostReadByte | HostWriteByte | HostClose | HostRead | HostWrite | HostRun | HostChmod | HostMkdir | HostRemove | HostRename | HostOpenDir | HostReadDir | HostReadlink | HostSymlink | HostLinkat | HostGetcwd | HostUname | HostGetrandom | HostFallocate | HostFadvise64 | HostSyncFileRange | HostSyncfs | HostFlock | HostSendfile | HostCopyFileRange | HostClockRes | HostClockSleep | HostEpollPwait2 | HostIdentity | HostSessionQuery | HostResIds | HostGroups | HostGroupsCount | HostRlimit | HostRusage | SretBorrow | SretStore {..} | SharedBorrow | SharedRead {..} | Isqrt | Print | Println | Eprintln | PrintInt | PrintHex | PrintBool | StrParseInt | BufWrite | BufRead | SliceFromArray | Wyhash64 | Pow | Gcd | DivOr | ModOr | WrappingAdd | WrappingMul | SaturatingAdd | SaturatingSub | BitGet | BitSet | BitClear | BitToggle | Parity | IsPowerOfTwo | PackU32 | UnpackLo | UnpackHi | ArraySum | DotProduct | AllocBuf | BufLen | FreeBuf | MapPages | ProtectPages | UnmapPages | DropEmptyMappedPages | MappedLen | MappedRead | MappedWrite | AdvisePages | StrLen | StrEq | StrStartsWith | StrEndsWith | StrContains | StrFind | StrByteAt | Splitmix64 | Crc32c | ConstantTimeEq | XorCipher64 | RandNext | PrintJsonKvInt | ClockNs | Rdtsc | BlackBox | Exit | WriteFile | Fence | Assert | AssertEq | AssertNe | Fsqrt | RsqrtFast | FloatToBits | BitsToFloat | IntToFloat | FloatToInt | SwissMatchMask | EytzingerSearch | SliceFromBuf | SliceLen | SliceGet { .. } | SliceSet { .. } | SliceSum { .. } | Fabs | Ffloor | Fceil | Ftrunc | Fround | Fmin | Fmax | Copysign | SpinLoopHint | AtomicLoad | AtomicStore | AtomicFetchAdd | AtomicCas | GetPid | FileExists | FileSize | BufCopy | BufFill | BytesAsStr | StrSlice | StrTrim | StrEqIgnoreCase | StrHash64 | FatPtrRawPtr | FatPtrRawLen | FatPtrMake | SliceSubslice { .. } | MulHi64 | UMulHi64 | DeviceClaim | DeviceRelease | MmioRead | MmioWrite | DmaAlloc | DmaRead | DmaWrite | DmaSubmit | DmaComplete | DmaFree | IrqClaim | IrqRelease | IrqEnable | IrqDisable | IrqAck | IrqPending => true,
+            EmptyBuf | TryResizeBuf | LinuxOsFileGuard | HostCreateNew | HostRenameNew | HostSignal | HostPollOne | HostPollMany | HostSocketOpen | HostSocketOpen6 | HostSocketError | HostSocketDisconnect | HostSocketConnect | HostSocketBind | HostSocketConnect6 | HostSocketMulticast | HostSocketBind6 | HostSocketListen | HostSocketShutdown | HostSocketNonblocking | HostSocketAccept | HostSocketPair | HostXattrGet | HostXattrSet | HostXattrList | HostXattrRemove | HostInotifyOpen | HostInotifyAdd | HostInotifyRemove | HostTimerfdCreate | HostTimerfdSettime | HostTimerfdGettime | HostEpollOpen | HostEpollCtl | HostEpollWait | HostEpollPwait | HostMemfdCreate | HostReadv2 | HostWritev2 | HostPread | HostPwrite | HostFdDup3 | HostFdPipe | HostFdDup | HostFdSync | HostFdDataSync | HostMemfdGetSeals | HostMemfdAddSeal | HostEventfdOpen | HostPidfdOpen | HostPidfdSendSignal | HostSocketOption | HostSocketTimeout | HostSocketMulticastInterface | HostSocketIpOption | HostSocketSend | HostSocketSendTo | HostSocketRecvFrom | HostSocketRecv | HostClockRead | HostSeek | HostTruncate | HostFstat | HostSocketLocal | HostSocketPeer | HostLstat | HostEnvCount | HostEnvAt | HostArgCount | HostArgAt | HostOpen | HostReadByte | HostWriteByte | HostClose | HostRead | HostWrite | HostRun | HostChmod | HostMkdir | HostRemove | HostRename | HostOpenDir | HostReadDir | HostReadlink | HostSymlink | HostLinkat | HostGetcwd | HostUname | HostGetrandom | HostFallocate | HostFadvise64 | HostSyncFileRange | HostSyncfs | HostFlock | HostSendfile | HostCopyFileRange | HostPreadv | HostPwritev | HostPreadv2 | HostPwritev2 | HostSplice | HostVmsplice | HostTee | HostClockRes | HostClockSleep | HostEpollPwait2 | HostIdentity | HostSessionQuery | HostResIds | HostGroups | HostGroupsCount | HostRlimit | HostRusage | SretBorrow | SretStore {..} | SharedBorrow | SharedRead {..} | Isqrt | Print | Println | Eprintln | PrintInt | PrintHex | PrintBool | StrParseInt | BufWrite | BufRead | SliceFromArray | Wyhash64 | Pow | Gcd | DivOr | ModOr | WrappingAdd | WrappingMul | SaturatingAdd | SaturatingSub | BitGet | BitSet | BitClear | BitToggle | Parity | IsPowerOfTwo | PackU32 | UnpackLo | UnpackHi | ArraySum | DotProduct | AllocBuf | BufLen | FreeBuf | MapPages | ProtectPages | UnmapPages | DropEmptyMappedPages | MappedLen | MappedRead | MappedWrite | AdvisePages | Msync | Mincore | Mlock | Munlock | StrLen | StrEq | StrStartsWith | StrEndsWith | StrContains | StrFind | StrByteAt | Splitmix64 | Crc32c | ConstantTimeEq | XorCipher64 | RandNext | PrintJsonKvInt | ClockNs | Rdtsc | BlackBox | Exit | WriteFile | Fence | Assert | AssertEq | AssertNe | Fsqrt | RsqrtFast | FloatToBits | BitsToFloat | IntToFloat | FloatToInt | SwissMatchMask | EytzingerSearch | SliceFromBuf | SliceLen | SliceGet { .. } | SliceSet { .. } | SliceSum { .. } | Fabs | Ffloor | Fceil | Ftrunc | Fround | Fmin | Fmax | Copysign | SpinLoopHint | AtomicLoad | AtomicStore | AtomicFetchAdd | AtomicCas | GetPid | FileExists | FileSize | BufCopy | BufFill | BytesAsStr | StrSlice | StrTrim | StrEqIgnoreCase | StrHash64 | FatPtrRawPtr | FatPtrRawLen | FatPtrMake | SliceSubslice { .. } | MulHi64 | UMulHi64 | DeviceClaim | DeviceRelease | MmioRead | MmioWrite | DmaAlloc | DmaRead | DmaWrite | DmaSubmit | DmaComplete | DmaFree | IrqClaim | IrqRelease | IrqEnable | IrqDisable | IrqAck | IrqPending => true,
             ScopedExecute {..} | ScopedRun {..} | ScopedWordCreate | ScopedWordDrop | ScopedWordLoad | ScopedWordStore | ScopedWordCas | ScopedWordWait | ScopedWordWake => true,            SchedSpawn | SchedPoll | SchedValue | SchedYield | SchedSelect2 | SchedSelect3 | SchedRun | SchedFree | SchedCancel => true,
             ChanCreate | ChanSend | ChanReceive | ChanClose | ChanFree => true,
             IoFuture | IrqFuture | SchedIoPoll => true,
@@ -171,6 +175,13 @@ pub(crate) const ALL: &[StdFn] = &[
     StdFn::HostFlock,
     StdFn::HostSendfile,
     StdFn::HostCopyFileRange,
+    StdFn::HostPreadv,
+    StdFn::HostPwritev,
+    StdFn::HostPreadv2,
+    StdFn::HostPwritev2,
+    StdFn::HostSplice,
+    StdFn::HostVmsplice,
+    StdFn::HostTee,
     StdFn::HostClockRes,
     StdFn::HostClockSleep,
     StdFn::HostEpollPwait2,
@@ -264,6 +275,10 @@ pub(crate) const ALL: &[StdFn] = &[
     StdFn::MappedRead,
     StdFn::MappedWrite,
     StdFn::AdvisePages,
+    StdFn::Msync,
+    StdFn::Mincore,
+    StdFn::Mlock,
+    StdFn::Munlock,
     StdFn::ScopedExecute {worker:0}, StdFn::ScopedRun {worker:0}, StdFn::ScopedWordCreate, StdFn::ScopedWordDrop, StdFn::ScopedWordLoad, StdFn::ScopedWordStore, StdFn::ScopedWordCas, StdFn::ScopedWordWait, StdFn::ScopedWordWake,
     StdFn::StrLen,
     StdFn::StrEq,
@@ -421,7 +436,7 @@ mod tests {
     }
     #[test]
     fn every_intrinsic_has_a_complete_operand_and_result_schema() {
-        assert_eq!(ALL.len(),304);
+        assert_eq!(ALL.len(),315);
         for &func in ALL {
             if matches!(func,StdFn::Print|StdFn::Println|StdFn::Eprintln){continue;}
             let signature=func.signature();
@@ -532,6 +547,13 @@ impl StdFn {
             HostTruncate|HostSessionQuery=>Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             HostClockRead|HostFstat|HostSocketLocal|HostSocketPeer|HostReadDir|HostTimerfdGettime|HostGetrandom|HostClockRes|HostResIds|HostGroups|HostRlimit|HostRusage=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:true}],result:ResultKind::Int},
             HostFallocate|HostFadvise64|HostSyncFileRange|HostSendfile=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostPreadv=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:true},ArgKind::ByteSlice {mutable:true},ArgKind::Int],result:ResultKind::Int},
+            HostPwritev=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:false},ArgKind::ByteSlice {mutable:false},ArgKind::Int],result:ResultKind::Int},
+            HostPreadv2=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:true},ArgKind::ByteSlice {mutable:true},ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostPwritev2=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:false},ArgKind::ByteSlice {mutable:false},ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostSplice=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostTee=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostVmsplice=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:false},ArgKind::Int],result:ResultKind::Int},
             HostFlock|HostClockSleep=>Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             HostSyncfs=>Signature {arguments:&[ArgKind::Int],result:ResultKind::Int},
             HostCopyFileRange=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
@@ -598,6 +620,9 @@ impl StdFn {
             MappedRead => Signature {arguments:&[ArgKind::Mapped,ArgKind::Int],result:ResultKind::Int},
             MappedWrite => Signature {arguments:&[ArgKind::Mapped,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             AdvisePages => Signature {arguments:&[ArgKind::Mapped,ArgKind::PageAdvice],result:ResultKind::Int},
+            Msync => Signature {arguments:&[ArgKind::Mapped,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            Mincore => Signature {arguments:&[ArgKind::Mapped,ArgKind::Int,ArgKind::Int,ArgKind::ByteSlice {mutable:true}],result:ResultKind::Int},
+            Mlock|Munlock => Signature {arguments:&[ArgKind::Mapped,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             ScopedExecute {..} => Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             ScopedRun {..} => Signature {arguments:&[ArgKind::ScopedWord,ArgKind::Int],result:ResultKind::Int},
             ScopedWordCreate => Signature {arguments:&[ArgKind::Int,ArgKind::Slice],result:ResultKind::ScopedWord},

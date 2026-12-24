@@ -64,6 +64,17 @@ PATHS = {
  'CLOCK_GETRES': ('W', 'std.os.clock_getres (closed Clock set Realtime/Monotonic/Boottime; EINTR retried)', 'x86', 'T10'),
  'CLOCK_NANOSLEEP': ('W', 'std.os.clock_nanosleep (relative only, ns>=0; EINTR surfaced without retry)', 'x86', 'T10'),
  'EPOLL_PWAIT2': ('W', 'std.os.epoll_pwait2 (Epoll handle, typed packed mask, timeout_ns -1=inf, blocked signals; ENOSYS surfaced, no fallback)', 'x86', 'T10'),
+ 'PREADV': ('W', 'std.os.preadv (two bounded slices, file offset by value so fd position is unchanged; EINTR retried)', 'x86', 'T13'),
+ 'PREADV2': ('W', 'std.os.preadv2 (preadv + RwFlags dsync/sync/nowait closed to 2/4/8; EINTR retried)', 'x86', 'T13'),
+ 'PWRITEV': ('W', 'std.os.pwritev (two bounded slices, file offset by value so fd position is unchanged; short write = Ok(n))', 'x86', 'T13'),
+ 'PWRITEV2': ('W', 'std.os.pwritev2 (pwritev + RwFlags closed subset dsync/sync/nowait)', 'x86', 'T13'),
+ 'SPLICE': ('W', 'std.os.splice (SpliceOff Advance/At explicit input offset; output advances, input never does with At; SpliceFlags 1/2/4; no EINTR restart)', 'x86', 'T13'),
+ 'TEE': ('W', 'std.os.tee (pipe-to-pipe copy without consuming the source; TeeFlags 2/4; no EINTR restart)', 'x86', 'T13'),
+ 'VMSPLICE': ('W', 'std.os.vmsplice (single bounded readable slice into a pipe; VmspliceFlags 2/8; no EINTR restart)', 'x86', 'T13'),
+ 'MSYNC': ('W', 'std.mem.msync (MsSync Sync/Async/Invalidate closed to 4/1/2; page-aligned range inside the logical mapping, else local -EINVAL)', 'x86', 'T13'),
+ 'MINCORE': ('W', 'std.mem.mincore (bounded residency vector, copy-out only on success, EINTR retried)', 'x86', 'T13'),
+ 'MLOCK': ('W', 'std.mem.mlock (page-aligned range inside mapping; EPERM/ENOMEM surface as-is, no retry)', 'x86', 'T13'),
+ 'MUNLOCK': ('W', 'std.mem.munlock (page-aligned range inside mapping; EPERM/ENOMEM surface as-is, no retry)', 'x86', 'T13'),
  'MEMFD_CREATE': ('W', 'std.os.memfd_open (fixed CLOEXEC and ALLOW_SEALING)', 'x86', 'I8'),
  'FSETXATTR': ('W', 'std.os.xattr_set (user namespace, closed flags)', 'x86', 'I8'),
  'FGETXATTR': ('W', 'std.os.xattr_get (user namespace, bounded buffer)', 'x86', 'I8'),
@@ -231,7 +242,7 @@ runtime-тестов до реализации; их contracts и evidence пр�
 `tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
 `tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;
 **P** `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs`;
-**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **T10** `tests/linux_alloc_time_stage10_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
+**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **T10** `tests/linux_alloc_time_stage10_tests.rs`; **T13** `tests/linux_vector_io_stage13_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
 **A** `tests/allocator_runtime_tests.rs`; **S** `src/par_threads_x86.rs`,
 `src/async_scheduler_x86.rs`, `tests/scheduler_runtime_regression_tests.rs`;
 **X** `src/codegen_x86_64.rs`, `tests/host_runtime_tests.rs`; **B**

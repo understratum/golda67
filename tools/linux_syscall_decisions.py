@@ -9,7 +9,7 @@ GROUPS = [
     ('P', 'FD lifecycle: dup/pipe with linear owners, CLOEXEC and rollback', '''
 '''),
     ('P', 'File I/O: bounded slices, offsets, partial progress and EINTR policy', '''
-PREADV PREADV2 PWRITEV PWRITEV2 READAHEAD SPLICE TEE VMSPLICE
+READAHEAD
 '''),
     ('P', 'Paths and metadata: byte paths, dirfd ownership and typed flags/records', '''
 ACCESS FACCESSAT FACCESSAT2 FCHMOD FCHMODAT FCHOWN FCHOWNAT FSTATFS FUTIMESAT LCHOWN LSTAT MKDIRAT OPENAT2 STAT STATFS STATX TRUNCATE UTIME UTIMENSAT UTIMES
@@ -30,13 +30,13 @@ GETPRIORITY SETPGID SETPRIORITY SETRLIMIT SETSID
 GETCPU SYSINFO TIMES
 '''),
     ('P', 'Memory/IPC: linear owner, layout, sharing and synchronization contract', '''
-FUTEX FUTEX_WAITV MEMBARRIER MINCORE MSYNC
+FUTEX FUTEX_WAITV MEMBARRIER
 '''),
     ('P', 'Child lifecycle: owned child, exec failure, reap and cancellation contract', '''
 EXECVEAT WAITID PIDFD_GETFD
 '''),
     ('P', 'Memory mapping extension: typed owner, ranges and kernel error transitions', '''
-MLOCK MLOCK2 MUNLOCK
+MLOCK2
 '''),
     ('P', 'Signal operations: typed masks/process identity and async-signal safety', '''
 RT_SIGPENDING RT_SIGPROCMASK RT_SIGQUEUEINFO RT_SIGSUSPEND RT_SIGTIMEDWAIT RT_TGSIGQUEUEINFO TGKILL SIGNALFD4
