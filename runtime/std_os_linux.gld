@@ -931,6 +931,139 @@ fn __std_os_read_dir(fd: int, out: &mut [u8]) -> Result[int, int] {
     return Ok(n)
 }
 
+// Stage 10: bounded file allocation, cache advice, writeback control,
+// advisory locking and checked descriptor-to-descriptor transfer. All
+// offsets and lengths are non-negative byte counts validated locally
+// before the kernel; descriptors stay borrowed raw ints (out-of-range
+// values are rejected locally with -EBADF, closed in-range descriptors
+// surface the kernel's -EBADF). No wrapper closes or consumes a
+// descriptor, and no wrapper restarts a kernel call after EINTR except
+// where a row says so. Partial progress is published as Ok(n) with
+// 0 <= n < requested and never converted into an error.
+struct FallocateFlags { keep_size: bool, punch_hole: bool, collapse_range: bool, zero_range: bool, insert_range: bool }
+fn __std_os_fallocate_bits(flags: FallocateFlags) -> int {
+    let mut bits = 0
+    if flags.keep_size { bits = bits | 1 }
+    if flags.punch_hole { bits = bits | 2 }
+    if flags.collapse_range { bits = bits | 8 }
+    if flags.zero_range { bits = bits | 16 }
+    if flags.insert_range { bits = bits | 32 }
+    return bits
+}
+fn __std_os_fallocate(fd: int, flags: FallocateFlags, offset: int, length: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    if offset < 0 or length <= 0 { return Err(-22) }
+    let mut kinds = 0
+    if flags.punch_hole { kinds = kinds + 1 }
+    if flags.collapse_range { kinds = kinds + 1 }
+    if flags.zero_range { kinds = kinds + 1 }
+    if flags.insert_range { kinds = kinds + 1 }
+    if kinds > 1 { return Err(-22) }
+    if flags.punch_hole and not flags.keep_size { return Err(-22) }
+    let bits = __std_os_fallocate_bits(flags)
+    let r = linux_host_fallocate(fd, bits, offset, length)
+    if r < 0 { return Err(r) }
+    return Ok(r)
+}
+enum Fadvise { Normal, Random, Sequential, WillNeed, DontNeed, NoReuse }
+fn __std_os_fadvise_advice(advice: Fadvise) -> int {
+    return match advice {
+        Fadvise::Normal => 0,
+        Fadvise::Random => 1,
+        Fadvise::Sequential => 2,
+        Fadvise::WillNeed => 3,
+        Fadvise::DontNeed => 4,
+        Fadvise::NoReuse => 5,
+    }
+}
+fn __std_os_fadvise64(fd: int, offset: int, length: int, advice: Fadvise) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    if offset < 0 or length < 0 { return Err(-22) }
+    let r = linux_host_fadvise64(fd, offset, length, __std_os_fadvise_advice(advice))
+    if r < 0 { return Err(r) }
+    return Ok(r)
+}
+struct SyncFileRangeFlags { wait_before: bool, write: bool, wait_after: bool }
+fn __std_os_sync_file_range_bits(flags: SyncFileRangeFlags) -> int {
+    let mut bits = 0
+    if flags.wait_before { bits = bits | 1 }
+    if flags.write { bits = bits | 2 }
+    if flags.wait_after { bits = bits | 4 }
+    return bits
+}
+fn __std_os_sync_file_range(fd: int, offset: int, nbytes: int, flags: SyncFileRangeFlags) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    if offset < 0 or nbytes < 0 { return Err(-22) }
+    let bits = __std_os_sync_file_range_bits(flags)
+    if bits == 0 { return Err(-22) }
+    let r = linux_host_sync_file_range(fd, offset, nbytes, bits)
+    if r < 0 { return Err(r) }
+    return Ok(r)
+}
+fn __std_os_syncfs(fd: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    let r = linux_host_syncfs(fd)
+    if r < 0 { return Err(r) }
+    return Ok(r)
+}
+struct FlockMode { shared: bool, exclusive: bool, unlock: bool, nonblocking: bool }
+fn __std_os_flock_bits(mode: FlockMode) -> int {
+    let mut bits = 0
+    if mode.shared { bits = bits | 1 }
+    if mode.exclusive { bits = bits | 2 }
+    if mode.unlock { bits = bits | 8 }
+    if mode.nonblocking { bits = bits | 4 }
+    return bits
+}
+fn __std_os_flock(fd: int, mode: FlockMode) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    let mut ops = 0
+    if mode.shared { ops = ops + 1 }
+    if mode.exclusive { ops = ops + 1 }
+    if mode.unlock { ops = ops + 1 }
+    if ops != 1 { return Err(-22) }
+    let bits = __std_os_flock_bits(mode)
+    let r = linux_host_flock(fd, bits)
+    if r < 0 { return Err(r) }
+    return Ok(r)
+}
+// SIGPIPE: sendfile has no MSG_NOSIGNAL-style per-call switch (that flag
+// belongs to send(2)). A write into a pipe or stream socket with no
+// reader/peer raises SIGPIPE; under the default disposition the process
+// is terminated by signal 13 before any error is returned. The kernel's
+// -EPIPE surfaces as Err(-32) whenever that terminate action does not
+// run: SIGPIPE ignored, caught by a handler that returns, or blocked on
+// the calling thread (masking is per-thread, not a process-wide state).
+// Blocking is not final: the signal stays pending and is delivered when
+// the mask is later relaxed — under SIG_DFL the process then dies with
+// signal 13 even though this call already returned -EPIPE. This facade
+// never changes process signal disposition.
+fn __std_os_sendfile(fd_out: int, fd_in: int, offset: int, count: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd_out < 0 or fd_out > 2147483647 { return Err(-9) }
+    if fd_in < 0 or fd_in > 2147483647 { return Err(-9) }
+    if offset < 0 or count < 0 { return Err(-22) }
+    let r = linux_host_sendfile(fd_out, fd_in, offset, count)
+    if r < 0 { return Err(r) }
+    if r > count { return Err(-5) }
+    return Ok(r)
+}
+fn __std_os_copy_file_range(fd_in: int, offset_in: int, fd_out: int, offset_out: int, count: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd_in < 0 or fd_in > 2147483647 { return Err(-9) }
+    if fd_out < 0 or fd_out > 2147483647 { return Err(-9) }
+    if offset_in < 0 or offset_out < 0 or count < 0 { return Err(-22) }
+    let r = linux_host_copy_file_range(fd_in, offset_in, fd_out, offset_out, count)
+    if r < 0 { return Err(r) }
+    if r > count { return Err(-5) }
+    return Ok(r)
+}
+
 // Filesystem link references: symlink targets, hard links and readlink.
 // Byte paths keep the stage-4 rules: no UTF-8 conversion, embedded NUL and
 // paths longer than 4095 bytes are rejected by the checked host helpers.
@@ -1196,7 +1329,7 @@ fn __std_os_getrandom(out: &mut [u8], flags: GetrandomFlags) -> Result[int, int]
 // syscall pointer or relying on an unchecked struct overlay.
 enum Clock { Monotonic, Boottime, Realtime }
 struct Timespec { seconds: int, nanoseconds: int }
-fn __std_os_clock_word(bytes: &[u8], at: int[0..8]) -> int {
+fn __std_os_clock_word(bytes: &[u8], at: int[0..112]) -> int {
     let mut value = 0
     for i in 0..8 { value = value | (i64(bytes[at + i]) << (i * 8)) }
     return value
@@ -1282,6 +1415,85 @@ fn __std_os_sleep_ms(milliseconds: int) -> Result[int, int] {
     return Ok(0)
 }
 
+// Stage 10 clock queries and bounded waiting: resolution reporting and a
+// relative-only nanosecond sleep on the closed Clock set. clock_getres
+// retries EINTR like clock_gettime (a side-effect-free query over a
+// private staging record; the caller's result is published only on
+// success). clock_nanosleep never restarts after EINTR and reports no
+// remaining time: Err(-4) is final, and the caller observes elapsed
+// time with clock_gettime instead of an automatic retry.
+fn __std_os_clock_getres(clock: Clock) -> Result[Timespec, int] {
+    __std_os_linux_file_guard()
+    let id = match clock {
+        Clock::Monotonic => 1,
+        Clock::Boottime => 7,
+        Clock::Realtime => 0,
+    }
+    let mut bytes: [u8; 16] = [u8(0); 16]
+    let used = linux_host_clock_getres(id, &mut bytes)
+    if used < 0 { return Err(used) }
+    if used != 16 { return Err(-22) }
+    let seconds = __std_os_clock_word(&bytes, 0)
+    let nanoseconds = __std_os_clock_word(&bytes, 8)
+    if nanoseconds < 0 or nanoseconds >= 1000000000 { return Err(-22) }
+    if clock != Clock::Realtime and seconds < 0 { return Err(-22) }
+    return Ok(new Timespec { seconds: seconds, nanoseconds: nanoseconds })
+}
+fn __std_os_clock_nanosleep(clock: Clock, nanoseconds: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if nanoseconds < 0 { return Err(-22) }
+    if nanoseconds == 0 { return Ok(0) }
+    let id = match clock {
+        Clock::Monotonic => 1,
+        Clock::Boottime => 7,
+        Clock::Realtime => 0,
+    }
+    let r = linux_host_clock_nanosleep(id, nanoseconds)
+    if r < 0 { return Err(r) }
+    return Ok(r)
+}
+
+// Relative sleep via nanosleep(2): only a non-negative relative
+// duration; CLOCK_MONOTONIC-relative semantics are the kernel's.
+// EINTR is surfaced as Err(-4) without restart and without a
+// remaining-time output (the same contract as clock_nanosleep:
+// re-read the clock to measure elapsed time instead of retrying).
+fn __std_os_nanosleep(nanoseconds: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if nanoseconds < 0 { return Err(-22) }
+    if nanoseconds == 0 { return Ok(0) }
+    let r = linux_host_nanosleep(nanoseconds)
+    if r < 0 { return Err(r) }
+    return Ok(r)
+}
+// Closed membarrier command set with flags pinned to 0: the
+// CPU-targeted commands (MEMBARRIER_CMD_FLAG_CPU) are not exposed.
+// Query returns the kernel supported-command mask verbatim (unknown
+// future bits are preserved, not rejected); every other command
+// returns 0 on success, and a fabricated nonzero success is a shape
+// failure (-EIO) because the private staging holds no buffers.
+enum MembarrierCmd { Query, Global, GlobalExpedited, RegisterGlobalExpedited, Private, PrivateExpedited, RegisterPrivateExpedited, PrivateExpeditedSyncCore, RegisterPrivateExpeditedSyncCore, PrivateExpeditedRseq, RegisterPrivateExpeditedRseq }
+fn __std_os_membarrier(command: MembarrierCmd) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let cmd = match command {
+        MembarrierCmd::Query => 0,
+        MembarrierCmd::Global => 1,
+        MembarrierCmd::GlobalExpedited => 2,
+        MembarrierCmd::RegisterGlobalExpedited => 3,
+        MembarrierCmd::Private => 4,
+        MembarrierCmd::PrivateExpedited => 5,
+        MembarrierCmd::RegisterPrivateExpedited => 6,
+        MembarrierCmd::PrivateExpeditedSyncCore => 7,
+        MembarrierCmd::RegisterPrivateExpeditedSyncCore => 8,
+        MembarrierCmd::PrivateExpeditedRseq => 9,
+        MembarrierCmd::RegisterPrivateExpeditedRseq => 10,
+    }
+    let r = linux_host_membarrier(cmd)
+    if r < 0 { return Err(r) }
+    if cmd != 0 and r != 0 { return Err(-5) }
+    return Ok(r)
+}
+
 // Bounded IPv4 client/server and local Unix-stream IPC subset. IPv4 addresses
 // are big-endian numeric values (127.0.0.1 == 0x7f000001); sockaddr_in is
 // constructed privately at the host boundary. SocketFd is not a linear owner.
@@ -1302,6 +1514,13 @@ struct Ipv6Endpoint { high: int, low: int, port: u16, scope_id: u32 }
 struct SocketRead { count: int, eof: int }
 struct DatagramRead4 { count: int, datagram_length: int, truncated: int, source: Ipv4Endpoint }
 struct DatagramRead6 { count: int, datagram_length: int, truncated: int, source: Ipv6Endpoint }
+// Closed MSG flag subsets (SpliceFlags-style bool structs). MSG_OOB,
+// MSG_PEEK-on-send, MSG_TRUNC-on-send, MSG_CMSG_CLOEXEC and every
+// ancillary-data path stay outside the subset: sendmsg/recvmsg here
+// never carry cmsg and never name an address.
+struct SendMsgFlags { dontwait: bool, nosignal: bool, confirm: bool, more: bool }
+struct RecvMsgFlags { dontwait: bool, peek: bool, waitall: bool, trunc: bool }
+struct MmsgRead { messages: int, first_length: int, second_length: int }
 enum EventFdMode { Counter, Semaphore }
 struct EventFd { value: int }
 // Strict ASCII numeric address parsers; no DNS, brackets, zone suffix or CIDR.
@@ -1688,6 +1907,78 @@ fn __std_os_socket_recv(socket: SocketFd, out: &mut [u8], offset: int, count: in
     // A zero-length receive cannot establish EOF, regardless of socket state.
     let eof = if count > 0 and received == 0 and socket.kind == SocketKind.Stream { 1 } else { 0 }
     return Ok(new SocketRead { count: received, eof: eof })
+}
+// Message-oriented transfers without ancillary data: msg_name is
+// NULL and msg_control/controllen are zero in a private msghdr built
+// at the host boundary, so only connected sockets are usable (an
+// unconnected datagram socket surfaces the kernel -EDESTADDRREQ).
+// Exactly two iovecs per message; short transfers are Ok(n) with the
+// transferred count, never silently completed. EINTR is retried in
+// the helper (-EINTR from the kernel means zero progress: for the
+// single-message forms nothing was transferred, and for the batch
+// forms the kernel reports a positive count instead whenever at
+// least one message moved). Ok(0) from recvmsg is ambiguous exactly
+// like recvmsg itself: stream EOF, a zero-length datagram, or zero
+// total buffer capacity.
+fn __std_os_socket_sendmsg(socket: SocketFd, first: &[u8], second: &[u8], flags: SendMsgFlags) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    let bits = (if flags.dontwait {64} else {0}) | (if flags.nosignal {16384} else {0}) | (if flags.confirm {2048} else {0}) | (if flags.more {32768} else {0})
+    let sent = linux_host_socket_sendmsg(socket.value, first, second, bits)
+    if sent < 0 { return Err(sent) }
+    if sent > len(first) + len(second) { return Err(-5) }
+    return Ok(sent)
+}
+fn __std_os_socket_recvmsg(socket: SocketFd, first: &mut [u8], second: &mut [u8], flags: RecvMsgFlags) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    let bits = (if flags.dontwait {64} else {0}) | (if flags.peek {2} else {0}) | (if flags.waitall {256} else {0}) | (if flags.trunc {32} else {0})
+    let received = linux_host_socket_recvmsg(socket.value, first, second, bits)
+    if received < 0 { return Err(received) }
+    if received > len(first) + len(second) { return Err(-5) }
+    return Ok(received)
+}
+// Batch forms move exactly two messages with one iovec each (the
+// host-call ABI carries at most seven register slots, so the batch
+// forms take one slice per message; use the single-message forms
+// for two-iovec transfers). sendmmsg returns the number of
+// messages sent (a short batch is Ok(n) with n < 2). recvmmsg
+// additionally publishes each message length: the flags word and
+// the two length words travel in one private 16-byte record whose
+// first word the facade pre-writes with the closed flag subset and
+// whose length words the helper zeroes before every attempt. The
+// published lengths are shape-checked against the destination
+// capacities; a count below 2 requires the unpublished lengths to
+// be zero.
+fn __std_os_socket_sendmmsg(socket: SocketFd, first: &[u8], second: &[u8], flags: SendMsgFlags) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    let bits = (if flags.dontwait {64} else {0}) | (if flags.nosignal {16384} else {0}) | (if flags.confirm {2048} else {0}) | (if flags.more {32768} else {0})
+    let sent = linux_host_socket_sendmmsg(socket.value, first, second, bits)
+    if sent < 0 { return Err(sent) }
+    if sent > 2 { return Err(-5) }
+    return Ok(sent)
+}
+fn __std_os_socket_recvmmsg(socket: SocketFd, first: &mut [u8], second: &mut [u8], flags: RecvMsgFlags) -> Result[MmsgRead, int] {
+    __std_os_linux_file_guard()
+    if socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    let bits = (if flags.dontwait {64} else {0}) | (if flags.peek {2} else {0}) | (if flags.waitall {256} else {0}) | (if flags.trunc {32} else {0})
+    let mut record: [u8;16] = [u8(0);16]
+    record[0] = u8(bits & 255)
+    record[1] = u8((bits >> 8) & 255)
+    record[2] = u8((bits >> 16) & 255)
+    record[3] = u8((bits >> 24) & 255)
+    let received = linux_host_socket_recvmmsg(socket.value, first, second, &mut record)
+    if received < 0 { return Err(received) }
+    if received > 2 { return Err(-5) }
+    let first_length = i64(record[4]) | (i64(record[5]) << 8) | (i64(record[6]) << 16) | (i64(record[7]) << 24)
+    let second_length = i64(record[8]) | (i64(record[9]) << 8) | (i64(record[10]) << 16) | (i64(record[11]) << 24)
+    if first_length < 0 or second_length < 0 { return Err(-5) }
+    if first_length > len(first) { return Err(-5) }
+    if second_length > len(second) { return Err(-5) }
+    if received < 1 and first_length != 0 { return Err(-5) }
+    if received < 2 and second_length != 0 { return Err(-5) }
+    return Ok(new MmsgRead {messages:received, first_length:first_length, second_length:second_length})
 }
 // Direction is closed; shutdown changes the socket state but does not close FD.
 fn __std_os_socket_shutdown(socket: SocketFd, direction: SocketShutdown) -> Result[int, int] {
@@ -2600,6 +2891,121 @@ fn __std_os_xattr_list_next(data: &[u8], used: int, offset: int) -> Result[Xattr
     return Ok(new XattrName {offset:offset,length:end-offset,next_offset:end+1})
 }
 
+// Pathname-based user-namespace extended attributes, mirroring the
+// descriptor forms above: paths are bounded (1..4095 bytes), names
+// keep the validated 6..255 user.* domain (enforced again at the
+// host boundary), value/list buffers stay bounded by the caller's
+// slice (kernel -ERANGE on a short buffer; a zero-length output is
+// the kernel size query and publishes nothing). get/list queries
+// retry EINTR in the helper; set/remove mutations never retry.
+// The l* forms operate on the link itself and never follow it.
+fn __std_os_xattr_path_get(path: &[u8], name: &[u8], output: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(path) < 1 or len(path) > 4095 {return Err(-22)}
+    // The path is copied into private storage before bytes_as_str: a Str view
+    // of a shared parameter would otherwise alias the output buffer object.
+    let mut pcopy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) {pcopy[clamp(i,0,4095)] = path[i]}
+    let pview: &[u8] = &pcopy
+    if len(name) < 6 or len(name) > 255 {return Err(-22)}
+    let mut copy: [u8;255] = [u8(0);255]
+    for i in 0..len(name) {copy[clamp(i,0,254)] = name[i]}
+    let view: &[u8] = &copy
+    let status = linux_host_xattr_path_get(bytes_as_str(pview.slice(0,len(path))), bytes_as_str(view.slice(0,len(name))), output)
+    if status < 0 {return Err(status)}
+    return Ok(status)
+}
+fn __std_os_xattr_lpath_get(path: &[u8], name: &[u8], output: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(path) < 1 or len(path) > 4095 {return Err(-22)}
+    // The path is copied into private storage before bytes_as_str: a Str view
+    // of a shared parameter would otherwise alias the output buffer object.
+    let mut pcopy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) {pcopy[clamp(i,0,4095)] = path[i]}
+    let pview: &[u8] = &pcopy
+    if len(name) < 6 or len(name) > 255 {return Err(-22)}
+    let mut copy: [u8;255] = [u8(0);255]
+    for i in 0..len(name) {copy[clamp(i,0,254)] = name[i]}
+    let view: &[u8] = &copy
+    let status = linux_host_xattr_lpath_get(bytes_as_str(pview.slice(0,len(path))), bytes_as_str(view.slice(0,len(name))), output)
+    if status < 0 {return Err(status)}
+    return Ok(status)
+}
+fn __std_os_xattr_path_set(path: &[u8], name: &[u8], value: &[u8], mode: XattrSetMode) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(path) < 1 or len(path) > 4095 {return Err(-22)}
+    // The path is copied into private storage before bytes_as_str: a Str view
+    // of a shared parameter would otherwise alias the output buffer object.
+    let mut pcopy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) {pcopy[clamp(i,0,4095)] = path[i]}
+    let pview: &[u8] = &pcopy
+    let flags = match mode { XattrSetMode::Upsert => 0, XattrSetMode::Create => 1, XattrSetMode::Replace => 2 }
+    let status = linux_host_xattr_path_set(bytes_as_str(pview.slice(0,len(path))), bytes_as_str(name), value, flags)
+    if status < 0 {return Err(status)}
+    return Ok(0)
+}
+fn __std_os_xattr_lpath_set(path: &[u8], name: &[u8], value: &[u8], mode: XattrSetMode) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(path) < 1 or len(path) > 4095 {return Err(-22)}
+    // The path is copied into private storage before bytes_as_str: a Str view
+    // of a shared parameter would otherwise alias the output buffer object.
+    let mut pcopy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) {pcopy[clamp(i,0,4095)] = path[i]}
+    let pview: &[u8] = &pcopy
+    let flags = match mode { XattrSetMode::Upsert => 0, XattrSetMode::Create => 1, XattrSetMode::Replace => 2 }
+    let status = linux_host_xattr_lpath_set(bytes_as_str(pview.slice(0,len(path))), bytes_as_str(name), value, flags)
+    if status < 0 {return Err(status)}
+    return Ok(0)
+}
+fn __std_os_xattr_path_list(path: &[u8], output: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(path) < 1 or len(path) > 4095 {return Err(-22)}
+    // The path is copied into private storage before bytes_as_str: a Str view
+    // of a shared parameter would otherwise alias the output buffer object.
+    let mut pcopy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) {pcopy[clamp(i,0,4095)] = path[i]}
+    let pview: &[u8] = &pcopy
+    let status = linux_host_xattr_path_list(bytes_as_str(pview.slice(0,len(path))), output)
+    if status < 0 {return Err(status)}
+    return Ok(status)
+}
+fn __std_os_xattr_lpath_list(path: &[u8], output: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(path) < 1 or len(path) > 4095 {return Err(-22)}
+    // The path is copied into private storage before bytes_as_str: a Str view
+    // of a shared parameter would otherwise alias the output buffer object.
+    let mut pcopy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) {pcopy[clamp(i,0,4095)] = path[i]}
+    let pview: &[u8] = &pcopy
+    let status = linux_host_xattr_lpath_list(bytes_as_str(pview.slice(0,len(path))), output)
+    if status < 0 {return Err(status)}
+    return Ok(status)
+}
+fn __std_os_xattr_path_remove(path: &[u8], name: &[u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(path) < 1 or len(path) > 4095 {return Err(-22)}
+    // The path is copied into private storage before bytes_as_str: a Str view
+    // of a shared parameter would otherwise alias the output buffer object.
+    let mut pcopy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) {pcopy[clamp(i,0,4095)] = path[i]}
+    let pview: &[u8] = &pcopy
+    let status = linux_host_xattr_path_remove(bytes_as_str(pview.slice(0,len(path))), bytes_as_str(name))
+    if status < 0 {return Err(status)}
+    return Ok(0)
+}
+fn __std_os_xattr_lpath_remove(path: &[u8], name: &[u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(path) < 1 or len(path) > 4095 {return Err(-22)}
+    // The path is copied into private storage before bytes_as_str: a Str view
+    // of a shared parameter would otherwise alias the output buffer object.
+    let mut pcopy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) {pcopy[clamp(i,0,4095)] = path[i]}
+    let pview: &[u8] = &pcopy
+    let status = linux_host_xattr_lpath_remove(bytes_as_str(pview.slice(0,len(path))), bytes_as_str(name))
+    if status < 0 {return Err(status)}
+    return Ok(0)
+}
+
 // Inotify descriptors and watch numbers are copyable values, not linear owners.
 struct Inotify { value: int }
 struct InotifyWatch { value: int, source: int }
@@ -2828,6 +3234,205 @@ fn __std_os_pidfd_send_signal(pidfd: PidFd, signal: Signal) -> Result[int, int] 
 fn __std_os_pidfd_close(pidfd: PidFd) -> Result[int, int] {
     return __std_os_close(pidfd.value)
 }
+
+// Process identity and resource queries (Linux x86-64). Every function
+// here is a read-only query: no setter, no process-wide mutation and no
+// raw syscall executor is exposed. A numeric uid/gid/pid/tid is only the
+// kernel's value at the instant of the query - it does not prove
+// ownership, liveness or the continued existence of any process,
+// identifiers can be recycled, and the kernel re-checks credentials at
+// each privileged operation. Scalar identity queries cannot fail on the
+// kernel path and return plain ints; queries with real kernel error paths
+// return Result. Multi-field records are decoded from fixed-size private
+// buffers sized exactly for the kernel write, so a forged raw call with a
+// different length is rejected before the syscall.
+struct ResIds { real: int, effective: int, saved: int }
+struct Rlimit { cur: int, max: int }
+enum RlimitKind { Cpu, Fsize, Data, Stack, Core, Rss, Nproc, Nofile, Memlock, As, Locks, Sigpending, Msgqueue, Nice, Rtprio, Rttime }
+struct Rusage { user_us: int, sys_us: int, maxrss_kb: int, minor_faults: int, major_faults: int, swaps: int, block_inputs: int, block_outputs: int, msgs_sent: int, msgs_received: int, vol_context_switches: int, invol_context_switches: int }
+fn __std_os_le_word(bytes: &[u8], at: int) -> int {
+    let mut value = 0
+    for i in 0..8 { value = value | (i64(bytes[at + i]) << (i * 8)) }
+    return value
+}
+fn __std_os_le_dword(bytes: &[u8], at: int) -> int {
+    let mut value = 0
+    for i in 0..4 { value = value | (i64(bytes[at + i]) << (i * 8)) }
+    return value
+}
+
+// Scalar identity queries: infallible on the kernel path (these calls
+// always answer), so they return plain non-negative ints. The raw
+// intrinsic range-checks its closed kind word locally and reports
+// -EINVAL for anything else before the syscall. getppid reports the
+// parent as seen in the caller's PID namespace and is0 only when that
+// parent lies outside the visible namespace; a same-namespace orphan
+// reparented to init reports init's pid (normally1), not0. gettid is
+// the calling thread and equals the pid only for the main thread;
+// getpgrp is the caller's process group.
+fn __std_os_getuid() -> int {
+    __std_os_linux_file_guard()
+    return linux_host_identity(0)
+}
+fn __std_os_geteuid() -> int {
+    __std_os_linux_file_guard()
+    return linux_host_identity(1)
+}
+fn __std_os_getgid() -> int {
+    __std_os_linux_file_guard()
+    return linux_host_identity(2)
+}
+fn __std_os_getegid() -> int {
+    __std_os_linux_file_guard()
+    return linux_host_identity(3)
+}
+fn __std_os_getppid() -> int {
+    __std_os_linux_file_guard()
+    return linux_host_identity(4)
+}
+fn __std_os_gettid() -> int {
+    __std_os_linux_file_guard()
+    return linux_host_identity(5)
+}
+fn __std_os_getpgrp() -> int {
+    __std_os_linux_file_guard()
+    return linux_host_identity(6)
+}
+
+// getpgid(2)/getsid(2): the pid argument is a numeric identifier only -
+// passing one here does not prove the process exists, belongs to the
+// caller, or will still exist when the kernel resolves it (identifiers
+// are recycled). pid = 0 addresses the caller itself; every pid
+// outside0..=INT_MAX - negative or above INT_MAX - is rejected
+// locally with -EINVAL and issues no syscall. This is a deliberate
+// local bound, not a mirror of kernel behavior: pid_t is a signed
+// 32-bit value, so the kernel silently truncates out-of-window pids
+// on both signs (2^32 and -2^32 both truncate to0 = self, and
+// -2^32+live_pid resolves that live pid), while an in-range negative
+// like -1 reaches the kernel and comes back ESRCH, not EINVAL. The
+// kernel's ESRCH for anything it cannot find is surfaced unchanged;
+// note that a reaped pid may be recycled by the kernel before this
+// query runs, so ESRCH is observed only while the identifier stays
+// unallocated.
+fn __std_os_getpgid(pid: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if pid < 0 { return Err(-22) }
+    if pid > 2147483647 { return Err(-22) }
+    let n = linux_host_session_query(0, pid)
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+fn __std_os_getsid(pid: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if pid < 0 { return Err(-22) }
+    if pid > 2147483647 { return Err(-22) }
+    let n = linux_host_session_query(1, pid)
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+
+// getresuid(2)/getresgid(2) decode the real/effective/saved triplet from
+// a private12-byte buffer that exactly matches the kernel's three4-byte
+// writes; a forged raw call with any other length is rejected before the
+// syscall. The kernel path has no failure mode with valid destinations;
+// Result exists so -ENOSYS or a subverted negative result surfaces
+// instead of decoding garbage.
+fn __std_os_getresuid() -> Result[ResIds, int] {
+    __std_os_linux_file_guard()
+    let mut bytes: [u8; 12] = [u8(0); 12]
+    let used = linux_host_res_ids(0, &mut bytes)
+    if used < 0 { return Err(used) }
+    if used != 0 { return Err(-22) }
+    return Ok(new ResIds { real: __std_os_le_dword(&bytes, 0), effective: __std_os_le_dword(&bytes, 4), saved: __std_os_le_dword(&bytes, 8) })
+}
+fn __std_os_getresgid() -> Result[ResIds, int] {
+    __std_os_linux_file_guard()
+    let mut bytes: [u8; 12] = [u8(0); 12]
+    let used = linux_host_res_ids(1, &mut bytes)
+    if used < 0 { return Err(used) }
+    if used != 0 { return Err(-22) }
+    return Ok(new ResIds { real: __std_os_le_dword(&bytes, 0), effective: __std_os_le_dword(&bytes, 4), saved: __std_os_le_dword(&bytes, 8) })
+}
+
+// getgroups(2) fills the caller's buffer with supplementary group ids as
+//4-byte little-endian words: slots = len(out) / 4, and a trailing
+// partial word is never written. The kernel refuses a set that does not
+// fit with EINVAL - surfaced as Err(-22), with out untouched under the
+// documented kernel behavior (the size check precedes any copy) - so a
+// caller that needs the size first uses getgroups_count(). An empty or
+// sub-word buffer is the count query: the kernel returns the size and
+// writes nothing. Between a count query and a fill the set can change
+// (only a privileged setgroups(2) can change it), so the two calls are
+// not atomic. The raw slot count is validated against the real capacity
+// before the syscall, so a forged count can never write past the buffer,
+// and a set larger than INT_MAX slots is rejected locally. A successful
+// fill with slots > 0 never returns n > slots (converted to Err(-5) if a
+// subverted result says otherwise).
+fn __std_os_getgroups(out: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(out) > 8589934588 { return Err(-22) }
+    let slots = len(out) / 4
+    let n = linux_host_groups(slots, out)
+    if n < 0 { return Err(n) }
+    if slots > 0 and n > slots { return Err(-5) }
+    return Ok(n)
+}
+fn __std_os_getgroups_count() -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let n = linux_host_groups_count()
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+
+// getrlimit(2) reads one closed RlimitKind through prlimit64 with a
+// hard-wired NULL new-limit pointer: this path can never mutate limits
+// and no setter is provided. Both fields are signed64-bit views of the
+// kernel rlim_t; -1 means no limit (RLIM_INFINITY). Result surfaces
+// -ENOSYS on a kernel without prlimit64 or a subverted negative result
+// instead of decoding zeros.
+fn __std_os_getrlimit(kind: RlimitKind) -> Result[Rlimit, int] {
+    __std_os_linux_file_guard()
+    let resource = match kind {
+        RlimitKind::Cpu => 0,
+        RlimitKind::Fsize => 1,
+        RlimitKind::Data => 2,
+        RlimitKind::Stack => 3,
+        RlimitKind::Core => 4,
+        RlimitKind::Rss => 5,
+        RlimitKind::Nproc => 6,
+        RlimitKind::Nofile => 7,
+        RlimitKind::Memlock => 8,
+        RlimitKind::As => 9,
+        RlimitKind::Locks => 10,
+        RlimitKind::Sigpending => 11,
+        RlimitKind::Msgqueue => 12,
+        RlimitKind::Nice => 13,
+        RlimitKind::Rtprio => 14,
+        RlimitKind::Rttime => 15,
+    }
+    let mut bytes: [u8; 16] = [u8(0); 16]
+    let used = linux_host_rlimit(resource, &mut bytes)
+    if used < 0 { return Err(used) }
+    if used != 0 { return Err(-22) }
+    return Ok(new Rlimit { cur: __std_os_le_word(&bytes, 0), max: __std_os_le_word(&bytes, 8) })
+}
+
+// getrusage(2) reads this process's own usage: RUSAGE_SELF is hard-wired
+// in the raw helper and RUSAGE_CHILDREN is deliberately not exposed
+// because it depends on reaping order. The144-byte kernel record is
+// decoded field by field from a private buffer; times are microseconds,
+// maxrss_kb is KiB on Linux. Usage is monotone within a process, so two
+// successive calls never decrease. Result surfaces -ENOSYS or a
+// subverted negative instead of decoding zeros.
+fn __std_os_getrusage() -> Result[Rusage, int] {
+    __std_os_linux_file_guard()
+    let mut bytes: [u8; 144] = [u8(0); 144]
+    let used = linux_host_rusage(0, &mut bytes)
+    if used < 0 { return Err(used) }
+    if used != 0 { return Err(-22) }
+    return Ok(new Rusage { user_us: __std_os_le_word(&bytes, 0) * 1000000 + __std_os_le_word(&bytes, 8), sys_us: __std_os_le_word(&bytes, 16) * 1000000 + __std_os_le_word(&bytes, 24), maxrss_kb: __std_os_le_word(&bytes, 32), minor_faults: __std_os_le_word(&bytes, 64), major_faults: __std_os_le_word(&bytes, 72), swaps: __std_os_le_word(&bytes, 80), block_inputs: __std_os_le_word(&bytes, 88), block_outputs: __std_os_le_word(&bytes, 96), msgs_sent: __std_os_le_word(&bytes, 104), msgs_received: __std_os_le_word(&bytes, 112), vol_context_switches: __std_os_le_word(&bytes, 128), invol_context_switches: __std_os_le_word(&bytes, 136) })
+}
+
 // Append one non-NUL byte argument to a packed argv prefix. Validate all
 // lengths, the existing terminator and the entry limit before any mutation.
 fn __std_os_argv_append(data: &mut [u8], used: int, argument: &[u8]) -> Result[int, int] {
@@ -2948,6 +3553,31 @@ fn __std_os_epoll_pwait(handle: Epoll, output: &mut [u8], timeout_ms: int, block
     if count < 0 { return Err(count) }
     return Ok(count)
 }
+// Nanosecond-resolution epoll wait: identical typed surface to
+// epoll_pwait with the timeout in nanoseconds (-1 = infinite, 0 = probe).
+// epoll_pwait2 needs Linux 5.11+; on older kernels the host call
+// surfaces Err(-38) (ENOSYS) without any retry or fallback to the
+// millisecond variant, and the caller decides whether to degrade.
+// EINTR is returned, never restarted, so a finite wait is never
+// silently extended. The packed-event buffer rules match epoll_wait.
+fn __std_os_epoll_pwait2(handle: Epoll, output: &mut [u8], timeout_ns: int, blocked: &[Signal]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if handle.value < 0 or handle.value > 2147483647 { return Err(-22) }
+    if len(output) < 12 { return Err(-22) }
+    if timeout_ns < -1 { return Err(-22) }
+    if len(blocked) > 64 { return Err(-22) }
+    let mut mask: [u8; 8] = [u8(0); 8]
+    for i in 0..len(blocked) {
+        let signal = __std_os_signal_number(blocked[i])
+        if signal < 1 or signal > 64 { return Err(-22) }
+        let bit = signal - 1
+        let byte_index = clamp(bit / 8, 0, 7)
+        mask[byte_index] = u8(i64(mask[byte_index]) | (1 << (bit - byte_index * 8)))
+    }
+    let count = linux_host_epoll_pwait2(handle.value, output, timeout_ns, &mask)
+    if count < 0 { return Err(count) }
+    return Ok(count)
+}
 fn __std_os_epoll_event_le32(data: &[u8], at: int) -> int {
     return i64(data[at]) | (i64(data[at + 1]) << 8) | (i64(data[at + 2]) << 16) | (i64(data[at + 3]) << 24)
 }
@@ -3056,4 +3686,527 @@ fn __std_os_timerfd_gettime(handle: TimerFd) -> Result[TimerValue, int] {
 }
 fn __std_os_timerfd_close(handle: TimerFd) -> Result[int, int] {
     return __std_os_close(handle.value)
+}
+
+// Stage 13: vectored positioned I/O and pipe transfer with closed flag sets.
+// preadv/pwritev take the file offset BY VALUE, so the descriptor position
+// never changes (the sendfile private-offset discipline); preadv2/pwritev2
+// add only the conservative RWF subset {dsync=2, sync=4, nowait=8} — every
+// other RWF bit is unrepresentable in the closed struct and the host helper
+// re-checks the mask locally with -EINVAL. -EINTR restarts the offset-based
+// vectored calls (readv2/pread contract: nothing can be duplicated), short
+// transfers are Ok(n), and 0 past EOF is a valid Ok(0).
+struct RwFlags { dsync: bool, sync: bool, nowait: bool }
+fn __std_os_rwflags_bits(flags: RwFlags) -> int {
+    let mut bits = 0
+    if flags.dsync { bits = bits | 2 }
+    if flags.sync { bits = bits | 4 }
+    if flags.nowait { bits = bits | 8 }
+    return bits
+}
+fn __std_os_preadv(fd: int, first: &mut [u8], second: &mut [u8], file_offset: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    if file_offset < 0 { return Err(-22) }
+    let n = linux_host_preadv(fd, first, second, file_offset)
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+fn __std_os_pwritev(fd: int, first: &[u8], second: &[u8], file_offset: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    if file_offset < 0 { return Err(-22) }
+    let n = linux_host_pwritev(fd, first, second, file_offset)
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+fn __std_os_preadv2(fd: int, first: &mut [u8], second: &mut [u8], file_offset: int, flags: RwFlags) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    if file_offset < 0 { return Err(-22) }
+    let n = linux_host_preadv2(fd, first, second, file_offset, __std_os_rwflags_bits(flags))
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+fn __std_os_pwritev2(fd: int, first: &[u8], second: &[u8], file_offset: int, flags: RwFlags) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    if file_offset < 0 { return Err(-22) }
+    let n = linux_host_pwritev2(fd, first, second, file_offset, __std_os_rwflags_bits(flags))
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+// splice: fd/pipe transfer with an explicit input offset. Advance keeps the
+// sendfile semantics — the input position is NOT advanced when an explicit
+// offset is given, and IS advanced by n when Advance is selected (NULL
+// offset); the output position always advances by n. off_out is never
+// exposed. Sizes are locally bounded (count >= 0) and short transfers are
+// Ok(n). No EINTR restart (blocking pipe wait, flock contract). A broken
+// destination raises SIGPIPE exactly like sendfile: the facade never
+// changes process signal disposition.
+enum SpliceOff { Advance, At(int) }
+struct SpliceFlags { move: bool, nonblocking: bool, more: bool }
+fn __std_os_splice_bits(flags: SpliceFlags) -> int {
+    let mut bits = 0
+    if flags.move { bits = bits | 1 }
+    if flags.nonblocking { bits = bits | 2 }
+    if flags.more { bits = bits | 4 }
+    return bits
+}
+fn __std_os_splice(fd_in: int, offset: SpliceOff, fd_out: int, count: int, flags: SpliceFlags) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd_in < 0 or fd_in > 2147483647 { return Err(-9) }
+    if fd_out < 0 or fd_out > 2147483647 { return Err(-9) }
+    if count < 0 { return Err(-22) }
+    let negative = match offset {
+        SpliceOff::Advance => false,
+        SpliceOff::At(at) => at < 0,
+    }
+    if negative { return Err(-22) }
+    let raw = match offset {
+        SpliceOff::Advance => -1,
+        SpliceOff::At(at) => at,
+    }
+    let r = linux_host_splice(fd_in, raw, fd_out, count, __std_os_splice_bits(flags))
+    if r < 0 { return Err(r) }
+    if r > count { return Err(-5) }
+    return Ok(r)
+}
+// vmsplice: caller bytes into a pipe over one bounded readable slice; only
+// {nonblocking=2, gift=8} are meaningful SPLICE_F bits here, everything else
+// is unrepresentable (the host helper re-checks locally with -EINVAL). The
+// kernel reads the caller buffer; no EINTR restart.
+struct VmspliceFlags { nonblocking: bool, gift: bool }
+fn __std_os_vmsplice_bits(flags: VmspliceFlags) -> int {
+    let mut bits = 0
+    if flags.nonblocking { bits = bits | 2 }
+    if flags.gift { bits = bits | 8 }
+    return bits
+}
+fn __std_os_vmsplice(fd: int, buf: &[u8], flags: VmspliceFlags) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    let r = linux_host_vmsplice(fd, buf, __std_os_vmsplice_bits(flags))
+    if r < 0 { return Err(r) }
+    if r > len(buf) { return Err(-5) }
+    return Ok(r)
+}
+// tee: pipe-to-pipe copy that never consumes the source; closed
+// {nonblocking=2, more=4} subset, no EINTR restart.
+struct TeeFlags { nonblocking: bool, more: bool }
+fn __std_os_tee_bits(flags: TeeFlags) -> int {
+    let mut bits = 0
+    if flags.nonblocking { bits = bits | 2 }
+    if flags.more { bits = bits | 4 }
+    return bits
+}
+fn __std_os_tee(fd_in: int, fd_out: int, count: int, flags: TeeFlags) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd_in < 0 or fd_in > 2147483647 { return Err(-9) }
+    if fd_out < 0 or fd_out > 2147483647 { return Err(-9) }
+    if count < 0 { return Err(-22) }
+    let r = linux_host_tee(fd_in, fd_out, count, __std_os_tee_bits(flags))
+    if r < 0 { return Err(r) }
+    if r > count { return Err(-5) }
+    return Ok(r)
+}
+// ---------------------------------------------------------------------------
+// Read-only system information and process/scheduler queries (stage 11).
+// Every operation below is a pure query: it never changes scheduling,
+// priority, capabilities or any other kernel state. All PID/ID arguments are
+// validated on the full 64-bit Golda int before any narrowing to the kernel
+// int: 0 means "current process" (or the caller's group/user for the
+// aggregate queries) and the accepted domain is 0..=2147483647 (INT_MAX);
+// anything outside is -EINVAL (-22) and never reaches the kernel, so no
+// silent truncation can alias another process. Errors are the negative
+// errno of the syscall (Result[T, int]); EINTR is retried inside the host
+// helpers because restarting an idempotent read-only query cannot
+// duplicate an effect. Fixed-size kernel records are staged privately by
+// the host helper and decoded here from initialized local byte storage;
+// inconsistent records (impossible code points, out-of-range fields,
+// impossible bit patterns) are reported as -EIO (-5), never clamped.
+// ---------------------------------------------------------------------------
+
+// getcpu: current CPU and NUMA node of the calling thread. The kernel
+// writes two u32 values (8 bytes); tcache is NULL (no user-space caching),
+// so the result is always a fresh kernel observation. Values are
+// non-negative u32 and fit the Golda int range directly.
+struct CpuLocation { cpu: int, node: int }
+fn __std_os_getcpu() -> Result[CpuLocation, int] {
+    __std_os_linux_file_guard()
+    let mut bytes: [u8; 8] = [u8(0); 8]
+    let status = linux_host_getcpu(&mut bytes)
+    if status < 0 { return Err(status) }
+    if status != 0 { return Err(-5) }
+    let cpu = __std_os_clock_word(&bytes, 0) & 4294967295
+    let node = (__std_os_clock_word(&bytes, 0) >> 32) & 4294967295
+    return Ok(new CpuLocation { cpu: cpu, node: node })
+}
+
+// getcpu: the helper presets its staging to an all-ones sentinel and
+// verifies the kernel overwrote both words, so a fabricated no-write
+// success is -EIO instead of copied stale bytes.
+
+// sysinfo: the 112-byte struct sysinfo. Loads are unsigned fixed point with
+// 16 fractional bits (65536 == 1.00); memory fields are in units of
+// mem_unit bytes; uptime is seconds since boot. The helper stages the whole
+// record privately and publishes bytes only on success, so error paths
+// leave the caller's storage untouched.
+struct SysInfo {
+    uptime_seconds: int,
+    load1: int,
+    load5: int,
+    load15: int,
+    total_ram: int,
+    free_ram: int,
+    shared_ram: int,
+    buffer_ram: int,
+    total_swap: int,
+    free_swap: int,
+    processes: int,
+    total_high_memory: int,
+    free_high_memory: int,
+    memory_unit: int,
+    reserved: int,
+}
+fn __std_os_sysinfo() -> Result[SysInfo, int] {
+    __std_os_linux_file_guard()
+    let mut bytes: [u8; 112] = [u8(0); 112]
+    let status = linux_host_sysinfo(&mut bytes)
+    if status < 0 { return Err(status) }
+    if status != 0 { return Err(-5) }
+    // uptime is __kernel_long_t and the loads/memory fields are
+    // __kernel_ulong_t: full 64-bit kernel words, exposed as the int bit
+    // pattern without any 32-bit masking (real values are far below 2^63,
+    // so the signed interpretation coincides; masking would silently
+    // truncate legitimate upper halves).
+    let uptime_seconds = __std_os_clock_word(&bytes, 0)
+    let load1 = __std_os_clock_word(&bytes, 8)
+    let load5 = __std_os_clock_word(&bytes, 16)
+    let load15 = __std_os_clock_word(&bytes, 24)
+    let total_ram = __std_os_clock_word(&bytes, 32)
+    let free_ram = __std_os_clock_word(&bytes, 40)
+    let shared_ram = __std_os_clock_word(&bytes, 48)
+    let buffer_ram = __std_os_clock_word(&bytes, 56)
+    let total_swap = __std_os_clock_word(&bytes, 64)
+    let free_swap = __std_os_clock_word(&bytes, 72)
+    let processes = __std_os_clock_word(&bytes, 80) & 65535
+    let total_high_memory = __std_os_clock_word(&bytes, 88)
+    let free_high_memory = __std_os_clock_word(&bytes, 96)
+    let memory_unit = __std_os_clock_word(&bytes, 104) & 4294967295
+    // Fail closed on an all-zero record: the helper zeroes its staging, so
+    // a fabricated no-write success arrives here as zeros; a real kernel
+    // never reports total_ram == 0 or mem_unit == 0. Bytes 108..112 are
+    // alignment padding after mem_unit and are never published.
+    if total_ram == 0 or memory_unit == 0 { return Err(-5) }
+    let reserved = 0
+    return Ok(new SysInfo {
+        uptime_seconds: uptime_seconds, load1: load1, load5: load5, load15: load15,
+        total_ram: total_ram, free_ram: free_ram, shared_ram: shared_ram, buffer_ram: buffer_ram,
+        total_swap: total_swap, free_swap: free_swap, processes: processes,
+        total_high_memory: total_high_memory, free_high_memory: free_high_memory,
+        memory_unit: memory_unit, reserved: reserved,
+    })
+}
+
+// times: process CPU-time accounting in clock ticks (sysconf(_SC_CLK_TCK),
+// conventionally 100 Hz, but the unit is whatever the kernel reports; this
+// wrapper does not expose a ticks-per-second conversion). elapsed_ticks is
+// the raw kernel return value: because a legitimate elapsed value can be
+// exactly -1 after the tick counter wraps, the host helper returns the
+// errno encoding directly when the kernel reports failure; here a raw
+// return in [-4095,-1] is an errno, anything else is the elapsed count.
+// Field counters are unsigned clock_t values accumulated modulo 2^64; the
+// int result preserves their bit pattern exactly.
+struct ProcessTimes {
+    elapsed_ticks: int,
+    user_ticks: int,
+    system_ticks: int,
+    children_user_ticks: int,
+    children_system_ticks: int,
+}
+fn __std_os_times() -> Result[ProcessTimes, int] {
+    __std_os_linux_file_guard()
+    let mut bytes: [u8; 32] = [u8(0); 32]
+    let raw = linux_host_times(&mut bytes)
+    if raw >= -4095 and raw <= -1 { return Err(raw) }
+    if raw < 0 { return Err(-5) }
+    let user_ticks = __std_os_clock_word(&bytes, 0)
+    let system_ticks = __std_os_clock_word(&bytes, 8)
+    let children_user_ticks = __std_os_clock_word(&bytes, 16)
+    let children_system_ticks = __std_os_clock_word(&bytes, 24)
+    return Ok(new ProcessTimes {
+        elapsed_ticks: raw, user_ticks: user_ticks, system_ticks: system_ticks,
+        children_user_ticks: children_user_ticks, children_system_ticks: children_system_ticks,
+    })
+}
+
+// getpriority: the raw kernel syscall returns 20 - nice in [1, 40] (so a
+// legitimate result can be 1..40 and -1 unambiguously means failure, ESRCH
+// for a nonexistent target). The facade converts to the conventional nice
+// range [-20, 19]. which selects the aggregate: Process (one thread),
+// ProcessGroup (lowest nice in the caller's group when who=0), or User
+// (lowest nice among the caller's real-uid processes when who=0). who=0 is
+// the caller itself for every selector. The kernel cannot return values
+// outside [1,40]; the host helper enforces that and the facade re-checks
+// before converting, mapping any violation to -EIO.
+enum PriorityWhich { Process, ProcessGroup, User }
+fn __std_os_priority_which(which: PriorityWhich) -> int {
+    return match which {
+        PriorityWhich::Process => 0,
+        PriorityWhich::ProcessGroup => 1,
+        PriorityWhich::User => 2,
+    }
+}
+fn __std_os_getpriority(which: PriorityWhich, who: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if who < 0 or who > 2147483647 { return Err(-22) }
+    let raw = linux_host_getpriority(__std_os_priority_which(which), who)
+    if raw >= -4095 and raw <= -1 { return Err(raw) }
+    if raw < 1 or raw > 40 { return Err(-5) }
+    return Ok(20 - raw)
+}
+
+// ioprio_get: packed I/O priority of the target aggregate. The kernel
+// encodes class in bits 13..15, an optional hint in bits 3..12 (only
+// meaningful for the idle class) and level in bits 0..2 (0 is the highest
+// level, 7 the lowest); classes are none=0, real-time=1, best-effort=2,
+// idle=3. Raw 0 (class NONE, everything zero) is a legitimate success for
+// an unset target. The host helper rejects impossible successes (NONE
+// with nonzero data, classes 4..7, a nonzero hint for a non-idle class,
+// bits above 15) with -EIO before this wrapper decodes
+// the fields; the wrapper re-checks the class range before converting.
+// Class NONE (0) is legitimate ONLY as raw == 0: an unset PROCESS target
+// (and an aggregate with nothing set) reports exactly 0, while NONE with
+// nonzero data bits is not a kernel outcome and is rejected here too.
+enum IoPrioWhich { Process, ProcessGroup, User }
+enum IoPrioClass { None, RealTime, BestEffort, Idle }
+struct IoPrioInfo { class: IoPrioClass, level: int, hint: int }
+fn __std_os_ioprio_which(which: IoPrioWhich) -> int {
+    return match which {
+        IoPrioWhich::Process => 1,
+        IoPrioWhich::ProcessGroup => 2,
+        IoPrioWhich::User => 3,
+    }
+}
+fn __std_os_ioprio_class_valid(code: int) -> bool {
+    return code == 0 or code == 1 or code == 2 or code == 3
+}
+fn __std_os_ioprio_get(which: IoPrioWhich, who: int) -> Result[IoPrioInfo, int] {
+    __std_os_linux_file_guard()
+    if who < 0 or who > 2147483647 { return Err(-22) }
+    let raw = linux_host_ioprio_get(__std_os_ioprio_which(which), who)
+    if raw >= -4095 and raw <= -1 { return Err(raw) }
+    if raw < 0 or raw > 65535 { return Err(-5) }
+    let class_code = (raw >> 13) & 7
+    if not __std_os_ioprio_class_valid(class_code) { return Err(-5) }
+    let mut class = IoPrioClass::None
+    if class_code == 1 { class = IoPrioClass::RealTime }
+    if class_code == 2 { class = IoPrioClass::BestEffort }
+    if class_code == 3 { class = IoPrioClass::Idle }
+    let hint = (raw >> 3) & 1023
+    let level = raw & 7
+    if class_code == 0 and raw != 0 { return Err(-5) }
+    if class != IoPrioClass::Idle and hint != 0 { return Err(-5) }
+    return Ok(new IoPrioInfo { class: class, level: level, hint: hint })
+}
+
+// sched_getscheduler: the scheduling policy of a thread. The kernel returns
+// the policy code ORed with SCHED_RESET_ON_FORK (0x40000000) when the
+// thread was created to reset its policy on fork; the facade splits the
+// flag out (reset_on_fork is 1 when set, 0 when clear; Golda cannot yet
+// mix enum and bool fields in one returned struct) and validates the
+// remaining code against the closed policy set.
+enum SchedPolicy { Other, Fifo, RoundRobin, Batch, Idle, Deadline }
+struct SchedPolicyInfo { policy: SchedPolicy, reset_on_fork: int }
+fn __std_os_sched_policy_valid(code: int) -> bool {
+    return code == 0 or code == 1 or code == 2 or code == 3 or code == 5 or code == 6
+}
+fn __std_os_sched_policy_of(code: int) -> SchedPolicy {
+    if code == 1 { return SchedPolicy::Fifo }
+    if code == 2 { return SchedPolicy::RoundRobin }
+    if code == 3 { return SchedPolicy::Batch }
+    if code == 5 { return SchedPolicy::Idle }
+    if code == 6 { return SchedPolicy::Deadline }
+    return SchedPolicy::Other
+}
+fn __std_os_sched_getscheduler(pid: int) -> Result[SchedPolicyInfo, int] {
+    __std_os_linux_file_guard()
+    if pid < 0 or pid > 2147483647 { return Err(-22) }
+    let raw = linux_host_sched_getscheduler(pid)
+    if raw >= -4095 and raw <= -1 { return Err(raw) }
+    // Full-mask validation: only SCHED_RESET_ON_FORK (bit 30) may accompany
+    // the policy code. Masking alone would accept raw 65536 as policy 0 or
+    // any stray high bit; the complement of 0x40000007 is -1073741832.
+    if (raw & -1073741832) != 0 { return Err(-5) }
+    let reset_on_fork = if ((raw & 1073741824) != 0) { 1 } else { 0 }
+    let code = raw & 7
+    if not __std_os_sched_policy_valid(code) { return Err(-5) }
+    let policy = __std_os_sched_policy_of(code)
+    return Ok(new SchedPolicyInfo { policy: policy, reset_on_fork: reset_on_fork })
+}
+
+// sched_getparam: only the first field (sched_priority) of struct
+// sched_param is meaningful, and the kernel writes just those 4 bytes;
+// sched_getparam never initializes any further field. Priorities are
+// policy-dependent: 0 for SCHED_OTHER/BATCH/IDLE, 1..99 for FIFO/RR and
+// 0..2^31-1 for DEADLINE. The wrapper returns the priority as-is and lets
+// sched_getscheduler/sched_get_priority_min/max interpret it per policy.
+fn __std_os_sched_getparam(pid: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if pid < 0 or pid > 2147483647 { return Err(-22) }
+    let mut bytes: [u8; 8] = [u8(0); 8]
+    let status = linux_host_sched_getparam(pid, &mut bytes)
+    if status < 0 { return Err(status) }
+    if status != 0 { return Err(-5) }
+    // sched_priority is a signed int: decode exactly its 32 bits with sign
+    // extension (the helper's staged upper qword bytes are not part of the
+    // field). A negative priority is not a kernel outcome.
+    let mut priority = __std_os_clock_word(&bytes, 0) & 4294967295
+    if priority >= 2147483648 { priority = priority - 4294967296 }
+    if priority < 0 { return Err(-5) }
+    return Ok(priority)
+}
+
+// sched_get_priority_min / sched_get_priority_max: the static priority
+// bounds of each policy (1..99 for FIFO/RR, 0..0 for OTHER/BATCH/IDLE,
+// 0..2^31-1 for DEADLINE). The argument is the closed policy enum, so no
+// unknown kernel code can reach the syscall.
+fn __std_os_sched_policy_code(policy: SchedPolicy) -> int {
+    return match policy {
+        SchedPolicy::Other => 0,
+        SchedPolicy::Fifo => 1,
+        SchedPolicy::RoundRobin => 2,
+        SchedPolicy::Batch => 3,
+        SchedPolicy::Idle => 5,
+        SchedPolicy::Deadline => 6,
+    }
+}
+fn __std_os_sched_get_priority_min(policy: SchedPolicy) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let raw = linux_host_sched_get_priority_min(__std_os_sched_policy_code(policy))
+    if raw >= -4095 and raw <= -1 { return Err(raw) }
+    if raw < 0 or raw > 2147483647 { return Err(-5) }
+    return Ok(raw)
+}
+fn __std_os_sched_get_priority_max(policy: SchedPolicy) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let raw = linux_host_sched_get_priority_max(__std_os_sched_policy_code(policy))
+    if raw >= -4095 and raw <= -1 { return Err(raw) }
+    if raw < 0 or raw > 2147483647 { return Err(-5) }
+    return Ok(raw)
+}
+
+// sched_rr_get_interval: the round-robin time quantum of a thread as a
+// validated Timespec (0 seconds, nanoseconds in [0, 1e9)). Only meaningful
+// for SCHED_RR threads; the kernel still reports a value for other
+// policies, which this wrapper passes through unchanged.
+fn __std_os_sched_rr_get_interval(pid: int) -> Result[Timespec, int] {
+    __std_os_linux_file_guard()
+    if pid < 0 or pid > 2147483647 { return Err(-22) }
+    let mut bytes: [u8; 16] = [u8(0); 16]
+    let status = linux_host_sched_rr_get_interval(pid, &mut bytes)
+    if status < 0 { return Err(status) }
+    if status != 0 { return Err(-5) }
+    let seconds = __std_os_clock_word(&bytes, 0)
+    let nanoseconds = __std_os_clock_word(&bytes, 8)
+    if seconds < 0 or nanoseconds < 0 or nanoseconds >= 1000000000 { return Err(-5) }
+    // A zero quantum is never a kernel outcome (RR/FIFO quanta are
+    // positive; other policies report the default slice), so an all-zero
+    // record means the staging was never written: fail closed.
+    if seconds == 0 and nanoseconds == 0 { return Err(-5) }
+    return Ok(new Timespec { seconds: seconds, nanoseconds: nanoseconds })
+}
+
+// sched_getattr: the versioned struct sched_attr. The facade always
+// requests the current 56-byte form with flags=0 in the REQUEST and decodes
+// only fields that form guarantees: size, policy, flags, nice, priority,
+// util_min, util_max and the deadline/runtime/period trio.
+// deadline/runtime/period are nanoseconds (u64), util_min/util_max are
+// parts per million (0..=1024 maps to 0..=100% CPU). Size policy: kernels
+// report min(requested, their struct size) — 48 for pre-util kernels
+// (SCHED_ATTR_SIZE_VER0: util bytes then stay zero from the helper's
+// zeroed staging and are reported as 0, i.e. "not provided") or 56 —
+// anything outside [48, 56] (including 0 from a fabricated no-write
+// success) is -EIO. Flags policy: the RETURNED flags may legitimately be
+// nonzero (SCHED_RESET_ON_FORK and friends are UAPI bits); any bit outside
+// SCHED_FLAG_ALL (0x7F) is an unknown future flag and fails closed with
+// -EIO rather than being silently dropped. nice is a signed i32 at offset
+// 16 (sign-extended; the u32 priority at offset 20 is a separate field).
+struct SchedAttr {
+    size: int,
+    policy: SchedPolicy,
+    flags: int,
+    nice: int,
+    priority: int,
+    runtime_ns: int,
+    deadline_ns: int,
+    period_ns: int,
+    util_min: int,
+    util_max: int,
+}
+fn __std_os_sched_getattr(pid: int) -> Result[SchedAttr, int] {
+    __std_os_linux_file_guard()
+    if pid < 0 or pid > 2147483647 { return Err(-22) }
+    let mut bytes: [u8; 56] = [u8(0); 56]
+    let status = linux_host_sched_getattr(pid, &mut bytes)
+    if status < 0 { return Err(status) }
+    if status != 0 { return Err(-5) }
+    let size = __std_os_clock_word(&bytes, 0) & 4294967295
+    if size < 48 or size > 56 { return Err(-5) }
+    let policy_code = __std_os_clock_word(&bytes, 4) & 4294967295
+    if not __std_os_sched_policy_valid(policy_code) { return Err(-5) }
+    let policy = __std_os_sched_policy_of(policy_code)
+    let flags = __std_os_clock_word(&bytes, 8)
+    if (flags & -128) != 0 { return Err(-5) }
+    let nice_word = __std_os_clock_word(&bytes, 16) & 4294967295
+    let mut nice = nice_word
+    if nice >= 2147483648 { nice = nice - 4294967296 }
+    let priority = __std_os_clock_word(&bytes, 20) & 4294967295
+    let runtime_ns = __std_os_clock_word(&bytes, 24)
+    let deadline_ns = __std_os_clock_word(&bytes, 32)
+    let period_ns = __std_os_clock_word(&bytes, 40)
+    let util_pair = __std_os_clock_word(&bytes, 48)
+    let util_min = util_pair & 4294967295
+    let util_max = (util_pair >> 32) & 4294967295
+    if util_min > 1024 or util_max > 1024 { return Err(-5) }
+    return Ok(new SchedAttr {
+        size: size, policy: policy, flags: flags, nice: nice, priority: priority,
+        runtime_ns: runtime_ns, deadline_ns: deadline_ns, period_ns: period_ns,
+        util_min: util_min, util_max: util_max,
+    })
+}
+
+// capget: capability sets of a thread. The facade always queries with
+// _LINUX_CAPABILITY_VERSION_3 (0x20080522) and data for both 32-bit words,
+// so the result covers capabilities 0..63. pid=0 is the caller. The six
+// returned words are the effective/permitted/inheritable sets; the
+// bounding set is intentionally not exposed by this read-only query (it
+// requires the v2-style size handshake and is not part of the contract).
+struct Capabilities {
+    effective0: int,
+    permitted0: int,
+    inheritable0: int,
+    effective1: int,
+    permitted1: int,
+    inheritable1: int,
+}
+fn __std_os_capget(pid: int) -> Result[Capabilities, int] {
+    __std_os_linux_file_guard()
+    if pid < 0 or pid > 2147483647 { return Err(-22) }
+    let mut bytes: [u8; 32] = [u8(0); 32]
+    let status = linux_host_capget(pid, &mut bytes)
+    if status < 0 { return Err(status) }
+    if status != 0 { return Err(-5) }
+    let pair0 = __std_os_clock_word(&bytes, 8)
+    let pair1 = __std_os_clock_word(&bytes, 16)
+    let pair2 = __std_os_clock_word(&bytes, 24)
+    return Ok(new Capabilities {
+        effective0: pair0 & 4294967295,
+        permitted0: (pair0 >> 32) & 4294967295,
+        inheritable0: pair1 & 4294967295,
+        effective1: (pair1 >> 32) & 4294967295,
+        permitted1: pair2 & 4294967295,
+        inheritable1: (pair2 >> 32) & 4294967295,
+    })
 }

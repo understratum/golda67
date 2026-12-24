@@ -87,10 +87,19 @@ pub enum StdFn {
     MappedRead,
     MappedWrite,
     AdvisePages, // typed non-destructive Linux x86-64 madvise on live page owner
-    // Internal SIR-only operations; ScopedFutexWord is fail-closed in preflight.
+    Msync, // flush a mapped range: MS_SYNC/MS_ASYNC/MS_INVALIDATE closed subset, page-aligned range
+    Mincore, // residency query of a mapped range into a bounded output byte vector
+    Mlock, // lock a mapped range into RAM; EPERM/ENOMEM surface as-is
+    Munlock, // unlock a mapped range; EPERM/ENOMEM surface as-is
+    Mlock2, // mlock2 a mapped range (owner, offset, len, onfault bool); range validation precedes the syscall
+    // Scoped futex operations (source-spelled under `std.os` since futex
+    // v3: futex_create/drop/load/store/cas/wait/wake); still fail-closed
+    // in preflight — the mandatory SIR verifier is the safety gate.
     ScopedWordCreate, ScopedWordDrop, ScopedWordLoad, ScopedWordStore, ScopedWordCas, ScopedWordWait, ScopedWordWake,
-    // Private lowered structured call; worker indexes the program string table
-    // and names a function, never a source-level address.
+    // Structured call; worker indexes the program string table and names
+    // a function, never a source-level address (source-spelled as
+    // `std.os.futex_run`/`futex_execute` since futex v3, with the worker
+    // name bound at the call site).
     ScopedRun { worker: usize },
     // Experimental complete-scope composition; returns u32 or negative errno.
     ScopedExecute { worker: usize },
@@ -171,10 +180,22 @@ pub enum StdFn {
     HostSocketSendTo, // addressed datagram with checked private sockaddr
     HostSocketRecvFrom, // addressed datagram with private source sockaddr
     HostSocketRecv, // bounded recvfrom with no address pointer escape
+    HostSocketSendMsg, // (fd, first, second, closed MSG bits) -> bytes sent / -errno; private msghdr, no cmsg, no address; EINTR retried (zero progress)
+    HostSocketRecvMsg, // (fd, &mut first, &mut second, closed MSG bits) -> bytes received / -errno; private msghdr, no cmsg; EINTR retried (zero progress)
+    HostSocketSendMmsg, // (fd, first, second, closed MSG bits) -> messages sent (0..=2) / -errno; two messages with one iovec each, private mmsghdr pair
+    HostSocketRecvMmsg, // (fd, &mut first, &mut second, &mut [u8;>=12] record[flags|len0|len1]) -> messages received (0..=2) / -errno
     HostXattrGet,
     HostXattrSet,
     HostXattrList,
     HostXattrRemove,
+    HostXattrPathGet, // (path str, name str, &mut [u8]) -> bytes copied / -errno via getxattr; queries retry EINTR
+    HostXattrPathSet, // (path str, name str, &[u8], closed flags 0..=2) -> 0 / -errno via setxattr; mutations never retry
+    HostXattrPathList, // (path str, &mut [u8]) -> bytes copied / -errno via listxattr; queries retry EINTR
+    HostXattrPathRemove, // (path str, name str) -> 0 / -errno via removexattr; mutations never retry
+    HostXattrLpathGet, // lgetxattr twin of HostXattrPathGet (link itself, never follows)
+    HostXattrLpathSet, // lsetxattr twin of HostXattrPathSet
+    HostXattrLpathList, // llistxattr twin of HostXattrPathList
+    HostXattrLpathRemove, // lremovexattr twin of HostXattrPathRemove
     HostInotifyOpen, // nonblocking CLOEXEC notification descriptor
     HostInotifyAdd, // bounded path and restricted event mask
     HostInotifyRemove, // validated watch descriptor
@@ -191,6 +212,13 @@ pub enum StdFn {
     HostWritev2, // exactly two bounded readable slices
     HostPread, // bounded positioned read
     HostPwrite, // bounded positioned write
+    HostPreadv, // vectored positioned read over two bounded writable slices, fd position unchanged
+    HostPwritev, // vectored positioned write over two bounded readable slices, fd position unchanged
+    HostPreadv2, // vectored positioned read + conservative RWF subset (closed bits), fd position unchanged
+    HostPwritev2, // vectored positioned write + conservative RWF subset (closed bits), fd position unchanged
+    HostSplice, // fd/pipe transfer with explicit input offset; output position advances, input never does
+    HostVmsplice, // user buffer into a pipe over a single bounded readable slice; closed SPLICE_F subset
+    HostTee, // pipe-to-pipe copy without consuming the source; closed SPLICE_F subset
     HostFdDup3, // explicit destination, CLOEXEC
     HostFdPipe, // pipe2 CLOEXEC, optional nonblocking
     HostFdDup, // F_DUPFD_CLOEXEC with minimum 0
@@ -219,6 +247,37 @@ pub enum StdFn {
     HostGetcwd, // (&mut [u8]) -> bytes incl NUL / -errno via getcwd; retries EINTR
     HostUname, // (&mut [u8]) -> 0/-errno into a 390-byte utsname; retries EINTR
     HostGetrandom, // (flag bits, &mut [u8]) -> bytes placed / -errno via getrandom; EINTR surfaced, never restarted
+    HostGetcpu, // (&mut [u8]) -> 0 / -errno via getcpu into 8 bytes; EINTR retried (pure query)
+    HostSysinfo, // (&mut [u8]) -> 0 / -errno via sysinfo into 112 bytes; EINTR retried (pure query)
+    HostTimes, // (&mut [u8]) -> clock_t ticks / -errno via times into 32 bytes; EINTR retried (pure query)
+    HostGetpriority, // (which 0..=2, who 0..=INT_MAX) -> raw 20-nice in [1,40] / -errno; EINTR retried
+    HostIoprioGet, // (which 1..=3, who 0..=INT_MAX) -> packed ioprio / -errno; EINTR retried
+    HostSchedGetscheduler, // (pid 0..=INT_MAX) -> policy | SCHED_RESET_ON_FORK / -errno; EINTR retried
+    HostSchedGetparam, // (pid, &mut [u8]) -> 0 / -errno via sched_getparam (4-byte record); EINTR retried
+    HostSchedGetPriorityMin, // (policy in {0,1,2,3,5,6}) -> static priority min / -errno; EINTR retried
+    HostSchedGetPriorityMax, // (policy in {0,1,2,3,5,6}) -> static priority max / -errno; EINTR retried
+    HostSchedRrGetInterval, // (pid, &mut [u8]) -> 0 / -errno via sched_rr_get_interval (16-byte record); EINTR retried
+    HostSchedGetattr, // (pid, &mut [u8]) -> 0 / -errno via sched_getattr (56-byte record, flags=0); EINTR retried
+    HostCapget, // (pid, &mut [u8]) -> 0 / -errno via capget v3 (32-byte staged record); EINTR retried
+    HostFallocate, // (fd, closed mode bits, offset, length) ->0 / -errno; local bounds and closed-mode checks before the syscall
+    HostFadvise64, // (fd, offset, length, closed advice) ->0 / -errno; no buffer access, kernel may EINVAL unsupported advice/filesystem
+    HostSyncFileRange, // (fd, offset, nbytes, closed flag bits) ->0 / -errno; writeback control, EINTR surfaced, never restarted
+    HostSyncfs, // (fd) ->0 / -errno; flushes the whole filesystem of a borrowed descriptor, may block, EINTR surfaced
+    HostFlock, // (fd, closed lock bits incl. LOCK_NB) ->0 / -errno; blocking lock waits return EINTR without restart
+    HostSendfile, // (fd_out, fd_in, offset, count) -> bytes copied / -errno; explicit offset on private storage, short counts are Ok(n)
+    HostCopyFileRange, // (fd_in, offset_in, fd_out, offset_out, count) -> bytes copied / -errno; private offset words, short counts are Ok(n)
+    HostClockRes, // (clock id, &mut [u8]) ->16 / -errno; private timespec staging, EINTR retried, output published only on success
+    HostClockSleep, // (clock id, relative nanoseconds) ->0 / -errno; EINTR returned without retry and without remaining-time output
+    HostNanosleep, // (relative nanoseconds) ->0 / -errno via nanosleep; EINTR surfaced without retry, no remaining-time output
+    HostMembarrier, // (closed cmd 0..=10) ->0 or QUERY mask / -errno via membarrier with flags=0; out-of-interval results normalized to -EIO
+    HostEpollPwait2, // (epfd, &mut [u8], timeout_ns, &[u8] mask) -> ready count / -errno; ENOSYS (-38) surfaces on kernels before 5.11
+    HostIdentity, // (closed kind0..6) -> uid/euid/gid/egid/ppid/tid/pgrp, infallible query
+    HostSessionQuery, // (kind0 getpgid /1 getsid, pid) -> pgid/sid or -errno; kernel EINVAL/ESRCH
+    HostResIds, // (kind0 getresuid /1 getresgid, &mut [u8;12]) -> real/effective/saved or -errno
+    HostGroups, // (gid slots, &mut [u8]) -> group count placed / -errno; slot count vs capacity checked
+    HostGroupsCount, // () -> supplementary group count / -errno; getgroups(0, NULL)
+    HostRlimit, // (resource0..15, &mut [u8;16]) -> prlimit64 read; new-limit pointer hard-wired NULL
+    HostRusage, // (who0, &mut [u8;112]) -> getrusage SELF record / -errno; RUSAGE_SELF only
     HostRead,  // (fd, &mut [u8], offset, count) -> bytes/EOF(0)/-errno
     HostWrite, // (fd, &[u8], offset, count) -> bytes/-errno (may be short)
     LinuxOsFileGuard, // internal no-op marker: public std.os file facade is Linux x86-64 only
@@ -366,7 +425,7 @@ pub enum StdFn {
 
 impl StdFn {
     pub fn requires_linux_host(self)->bool {
-        matches!(self,Self::ScopedExecute {..}|Self::ScopedRun {..}|Self::ScopedWordCreate|Self::ScopedWordDrop|Self::ScopedWordLoad|Self::ScopedWordStore|Self::ScopedWordCas|Self::ScopedWordWait|Self::ScopedWordWake|Self::MapPages|Self::ProtectPages|Self::UnmapPages|Self::DropEmptyMappedPages|Self::MappedLen|Self::MappedRead|Self::MappedWrite|Self::AdvisePages|Self::LinuxOsFileGuard|Self::HostReadlink|Self::HostSymlink|Self::HostLinkat|Self::HostGetcwd|Self::HostUname|Self::HostGetrandom|Self::HostSignal|Self::HostPollOne|Self::HostPollMany|Self::HostSocketOpen|Self::HostSocketOpen6|Self::HostSocketError|Self::HostSocketDisconnect|Self::HostSocketConnect|Self::HostSocketBind|Self::HostSocketConnect6|Self::HostSocketMulticast|Self::HostSocketBind6|Self::HostSocketListen|Self::HostSocketShutdown|Self::HostSocketNonblocking|Self::HostSocketLocal|Self::HostSocketPeer|Self::HostSocketAccept|Self::HostSocketPair|Self::HostSocketOption|Self::HostSocketTimeout|Self::HostSocketMulticastInterface|Self::HostSocketIpOption|Self::HostSocketSend|Self::HostSocketSendTo|Self::HostSocketRecvFrom|Self::HostSocketRecv|Self::HostXattrGet|Self::HostXattrSet|Self::HostXattrList|Self::HostXattrRemove|Self::HostInotifyOpen|Self::HostInotifyAdd|Self::HostInotifyRemove|Self::HostMemfdCreate|Self::HostTimerfdCreate|Self::HostTimerfdSettime|Self::HostTimerfdGettime|Self::HostEpollOpen|Self::HostEpollCtl|Self::HostEpollWait|Self::HostEpollPwait|Self::HostReadv2|Self::HostWritev2|Self::HostPread|Self::HostPwrite|Self::HostFdDup3|Self::HostFdPipe|Self::HostFdDup|Self::HostFdSync|Self::HostFdDataSync|Self::HostMemfdGetSeals|Self::HostMemfdAddSeal|Self::HostEventfdOpen|Self::HostPidfdOpen|Self::HostPidfdSendSignal|Self::HostClockRead|Self::HostReadByte|Self::HostWriteByte|Self::HostRun|Self::HostChmod|Self::HostRename)    }
+        matches!(self,Self::ScopedExecute {..}|Self::ScopedRun {..}|Self::ScopedWordCreate|Self::ScopedWordDrop|Self::ScopedWordLoad|Self::ScopedWordStore|Self::ScopedWordCas|Self::ScopedWordWait|Self::ScopedWordWake|Self::MapPages|Self::ProtectPages|Self::UnmapPages|Self::DropEmptyMappedPages|Self::MappedLen|Self::MappedRead|Self::MappedWrite|Self::AdvisePages|Self::Msync|Self::Mincore|Self::Mlock|Self::Munlock|Self::Mlock2|Self::LinuxOsFileGuard|Self::HostReadlink|Self::HostSymlink|Self::HostLinkat|Self::HostGetcwd|Self::HostUname|Self::HostGetrandom|Self::HostGetcpu|Self::HostSysinfo|Self::HostTimes|Self::HostGetpriority|Self::HostIoprioGet|Self::HostSchedGetscheduler|Self::HostSchedGetparam|Self::HostSchedGetPriorityMin|Self::HostSchedGetPriorityMax|Self::HostSchedRrGetInterval|Self::HostSchedGetattr|Self::HostCapget|Self::HostFallocate|Self::HostFadvise64|Self::HostSyncFileRange|Self::HostSyncfs|Self::HostFlock|Self::HostSendfile|Self::HostCopyFileRange|Self::HostClockRes|Self::HostClockSleep|Self::HostNanosleep|Self::HostMembarrier|Self::HostEpollPwait2|Self::HostIdentity|Self::HostSessionQuery|Self::HostResIds|Self::HostGroups|Self::HostGroupsCount|Self::HostRlimit|Self::HostRusage|Self::HostSignal|Self::HostPollOne|Self::HostPollMany|Self::HostSocketOpen|Self::HostSocketOpen6|Self::HostSocketError|Self::HostSocketDisconnect|Self::HostSocketConnect|Self::HostSocketBind|Self::HostSocketConnect6|Self::HostSocketMulticast|Self::HostSocketBind6|Self::HostSocketListen|Self::HostSocketShutdown|Self::HostSocketNonblocking|Self::HostSocketLocal|Self::HostSocketPeer|Self::HostSocketAccept|Self::HostSocketPair|Self::HostSocketOption|Self::HostSocketTimeout|Self::HostSocketMulticastInterface|Self::HostSocketIpOption|Self::HostSocketSend|Self::HostSocketSendTo|Self::HostSocketRecvFrom|Self::HostSocketRecv|Self::HostSocketSendMsg|Self::HostSocketRecvMsg|Self::HostSocketSendMmsg|Self::HostSocketRecvMmsg|Self::HostXattrGet|Self::HostXattrSet|Self::HostXattrList|Self::HostXattrRemove|Self::HostXattrPathGet|Self::HostXattrPathSet|Self::HostXattrPathList|Self::HostXattrPathRemove|Self::HostXattrLpathGet|Self::HostXattrLpathSet|Self::HostXattrLpathList|Self::HostXattrLpathRemove|Self::HostInotifyOpen|Self::HostInotifyAdd|Self::HostInotifyRemove|Self::HostMemfdCreate|Self::HostTimerfdCreate|Self::HostTimerfdSettime|Self::HostTimerfdGettime|Self::HostEpollOpen|Self::HostEpollCtl|Self::HostEpollWait|Self::HostEpollPwait|Self::HostReadv2|Self::HostWritev2|Self::HostPread|Self::HostPwrite|Self::HostPreadv|Self::HostPwritev|Self::HostPreadv2|Self::HostPwritev2|Self::HostSplice|Self::HostVmsplice|Self::HostTee|Self::HostFdDup3|Self::HostFdPipe|Self::HostFdDup|Self::HostFdSync|Self::HostFdDataSync|Self::HostMemfdGetSeals|Self::HostMemfdAddSeal|Self::HostEventfdOpen|Self::HostPidfdOpen|Self::HostPidfdSendSignal|Self::HostClockRead|Self::HostReadByte|Self::HostWriteByte|Self::HostRun|Self::HostChmod|Self::HostRename)    }
 
     /// Intrinsics whose only implemented host encoding is Linux. `HostRun` has a
     /// separate Win64 B0 encoding, so it is excluded from this stricter gate.
@@ -530,6 +589,44 @@ impl StdFn {
             (None | Some("fs"), "host_getcwd") => Some(StdFn::HostGetcwd),
             (None | Some("fs"), "host_uname") => Some(StdFn::HostUname),
             (None, "linux_host_getrandom") => Some(StdFn::HostGetrandom),
+            (None, "linux_host_getcpu") => Some(StdFn::HostGetcpu),
+            (None, "linux_host_sysinfo") => Some(StdFn::HostSysinfo),
+            (None, "linux_host_times") => Some(StdFn::HostTimes),
+            (None, "linux_host_getpriority") => Some(StdFn::HostGetpriority),
+            (None, "linux_host_ioprio_get") => Some(StdFn::HostIoprioGet),
+            (None, "linux_host_sched_getscheduler") => Some(StdFn::HostSchedGetscheduler),
+            (None, "linux_host_sched_getparam") => Some(StdFn::HostSchedGetparam),
+            (None, "linux_host_sched_get_priority_min") => Some(StdFn::HostSchedGetPriorityMin),
+            (None, "linux_host_sched_get_priority_max") => Some(StdFn::HostSchedGetPriorityMax),
+            (None, "linux_host_sched_rr_get_interval") => Some(StdFn::HostSchedRrGetInterval),
+            (None, "linux_host_sched_getattr") => Some(StdFn::HostSchedGetattr),
+            (None, "linux_host_capget") => Some(StdFn::HostCapget),
+            (None, "linux_host_fallocate") => Some(StdFn::HostFallocate),
+            (None, "linux_host_fadvise64") => Some(StdFn::HostFadvise64),
+            (None, "linux_host_sync_file_range") => Some(StdFn::HostSyncFileRange),
+            (None, "linux_host_syncfs") => Some(StdFn::HostSyncfs),
+            (None, "linux_host_flock") => Some(StdFn::HostFlock),
+            (None, "linux_host_sendfile") => Some(StdFn::HostSendfile),
+            (None, "linux_host_copy_file_range") => Some(StdFn::HostCopyFileRange),
+            (None, "linux_host_preadv") => Some(StdFn::HostPreadv),
+            (None, "linux_host_pwritev") => Some(StdFn::HostPwritev),
+            (None, "linux_host_preadv2") => Some(StdFn::HostPreadv2),
+            (None, "linux_host_pwritev2") => Some(StdFn::HostPwritev2),
+            (None, "linux_host_splice") => Some(StdFn::HostSplice),
+            (None, "linux_host_vmsplice") => Some(StdFn::HostVmsplice),
+            (None, "linux_host_tee") => Some(StdFn::HostTee),
+            (None, "linux_host_clock_getres") => Some(StdFn::HostClockRes),
+            (None, "linux_host_clock_nanosleep") => Some(StdFn::HostClockSleep),
+            (None, "linux_host_nanosleep") => Some(StdFn::HostNanosleep),
+            (None, "linux_host_membarrier") => Some(StdFn::HostMembarrier),
+            (None, "linux_host_epoll_pwait2") => Some(StdFn::HostEpollPwait2),
+            (None, "linux_host_identity") => Some(StdFn::HostIdentity),
+            (None, "linux_host_session_query") => Some(StdFn::HostSessionQuery),
+            (None, "linux_host_res_ids") => Some(StdFn::HostResIds),
+            (None, "linux_host_groups") => Some(StdFn::HostGroups),
+            (None, "linux_host_groups_count") => Some(StdFn::HostGroupsCount),
+            (None, "linux_host_rlimit") => Some(StdFn::HostRlimit),
+            (None, "linux_host_rusage") => Some(StdFn::HostRusage),
             (None | Some("fs"), "host_chmod") => Some(StdFn::HostChmod),
             (None | Some("fs"), "host_read") => Some(StdFn::HostRead),
             (None | Some("fs"), "host_write") => Some(StdFn::HostWrite),
@@ -562,10 +659,22 @@ impl StdFn {
             (None, "linux_host_socket_send_to") => Some(StdFn::HostSocketSendTo),
             (None, "linux_host_socket_recv_from") => Some(StdFn::HostSocketRecvFrom),
             (None, "linux_host_socket_recv") => Some(StdFn::HostSocketRecv),
+            (None, "linux_host_socket_sendmsg") => Some(StdFn::HostSocketSendMsg),
+            (None, "linux_host_socket_recvmsg") => Some(StdFn::HostSocketRecvMsg),
+            (None, "linux_host_socket_sendmmsg") => Some(StdFn::HostSocketSendMmsg),
+            (None, "linux_host_socket_recvmmsg") => Some(StdFn::HostSocketRecvMmsg),
             (None, "linux_host_xattr_get") => Some(StdFn::HostXattrGet),
             (None, "linux_host_xattr_set") => Some(StdFn::HostXattrSet),
             (None, "linux_host_xattr_list") => Some(StdFn::HostXattrList),
             (None, "linux_host_xattr_remove") => Some(StdFn::HostXattrRemove),
+            (None, "linux_host_xattr_path_get") => Some(StdFn::HostXattrPathGet),
+            (None, "linux_host_xattr_path_set") => Some(StdFn::HostXattrPathSet),
+            (None, "linux_host_xattr_path_list") => Some(StdFn::HostXattrPathList),
+            (None, "linux_host_xattr_path_remove") => Some(StdFn::HostXattrPathRemove),
+            (None, "linux_host_xattr_lpath_get") => Some(StdFn::HostXattrLpathGet),
+            (None, "linux_host_xattr_lpath_set") => Some(StdFn::HostXattrLpathSet),
+            (None, "linux_host_xattr_lpath_list") => Some(StdFn::HostXattrLpathList),
+            (None, "linux_host_xattr_lpath_remove") => Some(StdFn::HostXattrLpathRemove),
             (None, "linux_host_inotify_open") => Some(StdFn::HostInotifyOpen),
             (None, "linux_host_inotify_add") => Some(StdFn::HostInotifyAdd),
             (None, "linux_host_inotify_remove") => Some(StdFn::HostInotifyRemove),
@@ -616,6 +725,11 @@ impl StdFn {
             (Some("mem") | Some("vm"), "mapped_read") => Some(StdFn::MappedRead),
             (Some("mem") | Some("vm"), "mapped_write") => Some(StdFn::MappedWrite),
             (Some("mem") | Some("vm"), "advise_pages") => Some(StdFn::AdvisePages),
+            (Some("mem") | Some("vm"), "msync") => Some(StdFn::Msync),
+            (Some("mem") | Some("vm"), "mincore") => Some(StdFn::Mincore),
+            (Some("mem") | Some("vm"), "mlock") => Some(StdFn::Mlock),
+            (Some("mem") | Some("vm"), "mlock2") => Some(StdFn::Mlock2),
+            (Some("mem") | Some("vm"), "munlock") => Some(StdFn::Munlock),
 
             // Test / Testing / Debug
             (None | Some("test") | Some("testing") | Some("debug"), "assert") => {
@@ -709,6 +823,22 @@ impl StdFn {
             (Some("chan"), "close") => Some(StdFn::ChanClose),
             (Some("chan"), "free") => Some(StdFn::ChanFree),
 
+            // Scoped futex source API (futex v3): the bounded owner form and
+            // the complete-scope execute form spelled for `std.os`. The
+            // worker-ident argument of run/execute is consumed by the parser
+            // (it becomes the variant's symbol field, not an SIR operand);
+            // every spelling below is still gated by the mandatory SIR
+            // verifier, which remains the fail-closed safety boundary.
+            (Some("os"), "futex_create") => Some(StdFn::ScopedWordCreate),
+            (Some("os"), "futex_drop") => Some(StdFn::ScopedWordDrop),
+            (Some("os"), "futex_run") => Some(StdFn::ScopedRun { worker: 0 }),
+            (Some("os"), "futex_execute") => Some(StdFn::ScopedExecute { worker: 0 }),
+            (Some("os"), "futex_load") => Some(StdFn::ScopedWordLoad),
+            (Some("os"), "futex_store") => Some(StdFn::ScopedWordStore),
+            (Some("os"), "futex_cas") => Some(StdFn::ScopedWordCas),
+            (Some("os"), "futex_wait") => Some(StdFn::ScopedWordWait),
+            (Some("os"), "futex_wake") => Some(StdFn::ScopedWordWake),
+
             _ => None,
         }
     }
@@ -723,7 +853,7 @@ impl StdFn {
             "popcnt", "clz", "ctz", "bswap", "rotl", "rotr", "is_power_of_two",
             "next_pow2", "len", "get_or", "sum", "dot_product", "alloc_buf",
             "buf_write", "buf_read", "buf_len", "buf_copy", "buf_fill", "free_buf",
-            "map_pages", "protect_pages", "unmap_pages", "mapped_len", "mapped_read", "mapped_write", "advise_pages",
+            "map_pages", "protect_pages", "unmap_pages", "mapped_len", "mapped_read", "mapped_write", "advise_pages", "msync", "mincore", "mlock", "munlock", "mlock2",
             "claim_device", "release_device", "mmio_read", "mmio_write",
             "dma_alloc", "dma_read", "dma_write", "dma_submit", "dma_complete", "dma_free",
             "irq_claim", "irq_release", "irq_enable", "irq_disable", "irq_ack", "irq_pending",
@@ -744,7 +874,7 @@ impl StdFn {
     pub fn is_pure(&self) -> bool {
         !matches!(
             self,
-            StdFn::LinuxOsFileGuard | StdFn::HostCreateNew | StdFn::HostRenameNew | StdFn::HostClockRead | StdFn::HostEnvCount | StdFn::HostEnvAt | StdFn::HostArgCount | StdFn::HostArgAt | StdFn::HostOpen | StdFn::HostReadByte | StdFn::HostWriteByte | StdFn::HostClose | StdFn::HostRead | StdFn::HostWrite | StdFn::HostRun | StdFn::HostSignal | StdFn::HostPollOne | StdFn::HostPollMany | StdFn::HostSocketOpen | StdFn::HostSocketOpen6 | StdFn::HostSocketError | StdFn::HostSocketDisconnect | StdFn::HostSocketConnect | StdFn::HostSocketBind | StdFn::HostSocketConnect6 | StdFn::HostSocketMulticast | StdFn::HostSocketBind6 | StdFn::HostSocketListen | StdFn::HostSocketShutdown | StdFn::HostSocketNonblocking | StdFn::HostSocketAccept | StdFn::HostSocketPair | StdFn::HostSocketOption | StdFn::HostSocketTimeout | StdFn::HostSocketMulticastInterface | StdFn::HostSocketIpOption | StdFn::HostSocketSend | StdFn::HostSocketSendTo | StdFn::HostSocketRecvFrom | StdFn::HostSocketRecv | StdFn::HostXattrGet | StdFn::HostXattrSet | StdFn::HostXattrList | StdFn::HostXattrRemove | StdFn::HostInotifyOpen | StdFn::HostInotifyAdd | StdFn::HostInotifyRemove | StdFn::HostMemfdCreate | StdFn::HostTimerfdCreate | StdFn::HostTimerfdSettime | StdFn::HostTimerfdGettime | StdFn::HostEpollOpen | StdFn::HostEpollCtl | StdFn::HostEpollWait | StdFn::HostEpollPwait | StdFn::HostReadv2 | StdFn::HostWritev2 | StdFn::HostPread | StdFn::HostPwrite | StdFn::HostFdDup3 | StdFn::HostFdPipe | StdFn::HostFdDup | StdFn::HostFdSync | StdFn::HostFdDataSync | StdFn::HostMemfdGetSeals | StdFn::HostMemfdAddSeal | StdFn::HostEventfdOpen | StdFn::HostPidfdOpen | StdFn::HostPidfdSendSignal | StdFn::HostChmod | StdFn::HostMkdir | StdFn::HostRemove | StdFn::HostRename | StdFn::HostOpenDir | StdFn::HostReadDir | StdFn::HostLstat | StdFn::HostReadlink | StdFn::HostSymlink | StdFn::HostLinkat | StdFn::HostGetcwd | StdFn::HostUname | StdFn::HostGetrandom | StdFn::HostSeek | StdFn::HostTruncate | StdFn::HostFstat                | StdFn::SretStore {..}
+            StdFn::LinuxOsFileGuard | StdFn::HostCreateNew | StdFn::HostRenameNew | StdFn::HostClockRead | StdFn::HostEnvCount | StdFn::HostEnvAt | StdFn::HostArgCount | StdFn::HostArgAt | StdFn::HostOpen | StdFn::HostReadByte | StdFn::HostWriteByte | StdFn::HostClose | StdFn::HostRead | StdFn::HostWrite | StdFn::HostRun | StdFn::HostSignal | StdFn::HostPollOne | StdFn::HostPollMany | StdFn::HostSocketOpen | StdFn::HostSocketOpen6 | StdFn::HostSocketError | StdFn::HostSocketDisconnect | StdFn::HostSocketConnect | StdFn::HostSocketBind | StdFn::HostSocketConnect6 | StdFn::HostSocketMulticast | StdFn::HostSocketBind6 | StdFn::HostSocketListen | StdFn::HostSocketShutdown | StdFn::HostSocketNonblocking | StdFn::HostSocketAccept | StdFn::HostSocketPair | StdFn::HostSocketOption | StdFn::HostSocketTimeout | StdFn::HostSocketMulticastInterface | StdFn::HostSocketIpOption | StdFn::HostSocketSend | StdFn::HostSocketSendTo | StdFn::HostSocketRecvFrom | StdFn::HostSocketRecv | StdFn::HostSocketSendMsg | StdFn::HostSocketRecvMsg | StdFn::HostSocketSendMmsg | StdFn::HostSocketRecvMmsg | StdFn::HostXattrGet | StdFn::HostXattrSet | StdFn::HostXattrList | StdFn::HostXattrRemove | StdFn::HostXattrPathGet | StdFn::HostXattrPathSet | StdFn::HostXattrPathList | StdFn::HostXattrPathRemove | StdFn::HostXattrLpathGet | StdFn::HostXattrLpathSet | StdFn::HostXattrLpathList | StdFn::HostXattrLpathRemove | StdFn::HostInotifyOpen | StdFn::HostInotifyAdd | StdFn::HostInotifyRemove | StdFn::HostMemfdCreate | StdFn::HostTimerfdCreate | StdFn::HostTimerfdSettime | StdFn::HostTimerfdGettime | StdFn::HostEpollOpen | StdFn::HostEpollCtl | StdFn::HostEpollWait | StdFn::HostEpollPwait | StdFn::HostReadv2 | StdFn::HostWritev2 | StdFn::HostPread | StdFn::HostPwrite | StdFn::HostPreadv | StdFn::HostPwritev | StdFn::HostPreadv2 | StdFn::HostPwritev2 | StdFn::HostSplice | StdFn::HostVmsplice | StdFn::HostTee | StdFn::HostFdDup3 | StdFn::HostFdPipe | StdFn::HostFdDup | StdFn::HostFdSync | StdFn::HostFdDataSync | StdFn::HostMemfdGetSeals | StdFn::HostMemfdAddSeal | StdFn::HostEventfdOpen | StdFn::HostPidfdOpen | StdFn::HostPidfdSendSignal | StdFn::HostChmod | StdFn::HostMkdir | StdFn::HostRemove | StdFn::HostRename | StdFn::HostOpenDir | StdFn::HostReadDir | StdFn::HostLstat | StdFn::HostReadlink | StdFn::HostSymlink | StdFn::HostLinkat | StdFn::HostGetcwd | StdFn::HostUname | StdFn::HostGetrandom | StdFn::HostGetcpu | StdFn::HostSysinfo | StdFn::HostTimes | StdFn::HostGetpriority | StdFn::HostIoprioGet | StdFn::HostSchedGetscheduler | StdFn::HostSchedGetparam | StdFn::HostSchedGetPriorityMin | StdFn::HostSchedGetPriorityMax | StdFn::HostSchedRrGetInterval | StdFn::HostSchedGetattr | StdFn::HostCapget | StdFn::HostFallocate | StdFn::HostFadvise64 | StdFn::HostSyncFileRange | StdFn::HostSyncfs | StdFn::HostFlock | StdFn::HostSendfile | StdFn::HostCopyFileRange | StdFn::HostClockRes | StdFn::HostClockSleep | StdFn::HostNanosleep | StdFn::HostMembarrier | StdFn::HostEpollPwait2 | StdFn::HostIdentity | StdFn::HostSessionQuery | StdFn::HostResIds | StdFn::HostGroups | StdFn::HostGroupsCount | StdFn::HostRlimit | StdFn::HostRusage | StdFn::HostSeek | StdFn::HostTruncate | StdFn::HostFstat                | StdFn::SretStore {..}
                 | StdFn::Print
                 | StdFn::Println
                 | StdFn::Eprintln
@@ -769,7 +899,7 @@ impl StdFn {
                 | StdFn::AtomicCas
                 | StdFn::ScopedExecute {..} | StdFn::ScopedRun {..} | StdFn::ScopedWordCreate | StdFn::ScopedWordDrop | StdFn::ScopedWordLoad | StdFn::ScopedWordStore | StdFn::ScopedWordCas | StdFn::ScopedWordWait | StdFn::ScopedWordWake
                 | StdFn::EmptyBuf | StdFn::TryResizeBuf
-                | StdFn::MapPages | StdFn::ProtectPages | StdFn::UnmapPages | StdFn::DropEmptyMappedPages | StdFn::MappedLen | StdFn::MappedRead | StdFn::MappedWrite | StdFn::AdvisePages
+                | StdFn::MapPages | StdFn::ProtectPages | StdFn::UnmapPages | StdFn::DropEmptyMappedPages | StdFn::MappedLen | StdFn::MappedRead | StdFn::MappedWrite | StdFn::AdvisePages | StdFn::Msync | StdFn::Mincore | StdFn::Mlock | StdFn::Munlock
                 | StdFn::AllocBuf
                 | StdFn::BufWrite
                 | StdFn::BufCopy

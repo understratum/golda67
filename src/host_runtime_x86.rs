@@ -54,6 +54,356 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.label("invalid");
             c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -EINVAL
         }
+        "__rt_scope_clone_pidfd_registered"=>{
+            // Experimental internal primitive, NOT a source intrinsic and NOT
+            // used by the existing scope. rdi points to an exclusive private
+            // empty qword PID slot, rsi to a disjoint private qword initialized
+            // to -1 for a pidfd. clone(CLONE_PIDFD|SIGCHLD, NULL, &fd, NULL,
+            // NULL) obtains identity atomically with child creation; unlike a
+            // later pidfd_open(pid), there is no reaping/reuse window between
+            // creating the child and acquiring its handle. This assumes the
+            // caller owns both slots and prevents unrelated closes/reuse.
+            // On success parent records PID first and also preserves any
+            // nonnegative fd before validating the PID; child returns zero
+            // without writing its private copy of the slots. An impossible
+            // PID or unwritten/invalid fd returns -EIO but keeps every known
+            // resource recorded: it is unresolved and MUST NOT be forgotten.
+            // Errors leave the slots untouched. No retry/fallback after error.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x40,0xf6,0xc7,7]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x40,0xf6,0xc6,7]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x48,0x39,0xf7]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x48,0x83,0x3f,0]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x48,0x83,0x3e,0xff]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x48,0x83,0xec,24]);
+            c.b(&[0x48,0x89,0x3c,0x24,0x48,0x89,0x74,0x24,8]); // save slots
+            c.b(&[0xc7,0x44,0x24,16,0xff,0xff,0xff,0xff]); // fd sentinel
+            c.b(&[0xbf,0x11,0x10,0,0,0x31,0xf6,0x48,0x8d,0x54,0x24,16]);
+            c.b(&[0x45,0x31,0xd2,0x45,0x31,0xc0,0xb8,56,0,0,0,0x0f,0x05]);
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x8e],"done");
+            c.b(&[0x48,0x8b,0x14,0x24,0x48,0x89,0x02]); // record PID first
+            c.b(&[0x8b,0x54,0x24,16,0x85,0xd2]);c.branch(&[0x0f,0x88],"unresolved");
+            c.b(&[0x48,0x8b,0x4c,0x24,8,0x48,0x89,0x11]); // preserve any nonnegative fd
+            c.b(&[0x48,0x3d,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"unresolved"); // impossible wide PID
+            c.branch(&[0xe9],"done");
+            c.label("unresolved");c.b(&[0x48,0xc7,0xc0,0xfb,0xff,0xff,0xff]);
+            c.label("done");c.b(&[0x48,0x83,0xc4,24,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_scope_wait_pidfd_exact"=>{
+            // Internal experiment: rdi=owned live pidfd, rsi=registered PID.
+            // waitid(P_PIDFD,fd,&private_siginfo,WEXITED,NULL) binds waiting to
+            // a kernel object rather than a recyclable integer. The caller
+            // must prove this fd is the clone-time fd for this child, remains
+            // open and exclusive throughout the call, and prevents SIGCHLD
+            // auto-reaping. waitid ECHILD from a competing reaper is failure,
+            // never a successful join. We do not close or consume the fd here.
+            // Zero means exact normal exit status 0; -EIO means an abnormal,
+            // incomplete or malformed result and MUST be treated as unknown
+            // lifecycle by callers. Other errors are returned unchanged.
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x48,0x83,0xfe,1]);c.branch(&[0x0f,0x8c],"invalid");
+            c.b(&[0x48,0x81,0xfe,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x8f],"invalid");
+            c.b(&[0x53,0x41,0x54,0x48,0x81,0xec,0x88,0,0,0]);
+            c.b(&[0x48,0x89,0xfb,0x49,0x89,0xf4]); // fd, expected pid
+            c.label("retry");
+            // All inspected fields begin invalid on every attempt, including
+            // EINTR: untouched or partial synthetic success cannot join.
+            c.b(&[0xc7,0x04,0x24,0,0,0,0,0xc7,0x44,0x24,8,0,0,0,0]);
+            c.b(&[0xc7,0x44,0x24,16,0,0,0,0,0xc7,0x44,0x24,24,0xff,0xff,0xff,0xff]);
+            c.b(&[0xbf,3,0,0,0,0x48,0x89,0xde,0x48,0x89,0xe2]);
+            c.b(&[0x41,0xba,4,0,0,0,0x45,0x31,0xc0,0xb8,247,0,0,0,0x0f,0x05]);
+            c.b(&[0x48,0x83,0xf8,0xfc]);c.branch(&[0x0f,0x84],"retry");
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x88],"done");
+            c.branch(&[0x0f,0x85],"bad"); // waitid success is exactly zero
+            c.b(&[0x83,0x3c,0x24,17]);c.branch(&[0x0f,0x85],"bad"); // si_signo
+            c.b(&[0x83,0x7c,0x24,8,1]);c.branch(&[0x0f,0x85],"bad"); // CLD_EXITED
+            c.b(&[0x44,0x39,0x64,0x24,16]);c.branch(&[0x0f,0x85],"bad"); // exact si_pid
+            c.b(&[0x83,0x7c,0x24,24,0]);c.branch(&[0x0f,0x85],"bad"); // status 0
+            c.b(&[0x31,0xc0]);c.branch(&[0xe9],"done");
+            c.label("bad");c.b(&[0x48,0xc7,0xc0,0xfb,0xff,0xff,0xff]);
+            c.label("done");c.b(&[0x48,0x81,0xc4,0x88,0,0,0,0x41,0x5c,0x5b,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_scope_wait_pidfd_all"=>{
+            // Experimental only, not connected to a scope or a source API.
+            // rdi is an exclusive private array of <=64 pairs (PID, pidfd),
+            // rsi is the number of pairs. PID zero denotes no pending wait;
+            // its descriptor, including fd 0, is still owned by the caller.
+            // Every nonzero pair must be the uniquely owned clone-time handle
+            // for that exact child. Pairs must not alias, duplicate a child or
+            // descriptor, or be concurrently changed. This routine neither
+            // proves those preconditions nor closes any descriptors.
+            // Clear only exact zero-status joins; retain *both* fields on any
+            // failure because waitid may have consumed an abnormal/mismatched
+            // event. Continue through later pairs and report the first error.
+            // An error/retained pair is unknown, not a retry or cleanup permit.
+            c.b(&[0x48,0x83,0xfe,64]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x84],"empty");
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x40,0xf6,0xc7,7]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x53,0x41,0x54,0x41,0x55,0x41,0x56,0x48,0x83,0xec,8]);
+            c.b(&[0x49,0x89,0xfc,0x49,0x89,0xf5,0x31,0xdb,0x45,0x31,0xf6]);
+            c.label("next");
+            c.b(&[0x4c,0x39,0xeb]);c.branch(&[0x0f,0x83],"done");
+            c.b(&[0x49,0x8b,0x34,0x24,0x48,0x85,0xf6]);c.branch(&[0x0f,0x84],"advance");
+            c.b(&[0x49,0x8b,0x7c,0x24,8]); // pidfd, PID
+            c.branch(&[0xe8],"wait_one");
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"error");
+            c.b(&[0x49,0xc7,0x04,0x24,0,0,0,0]); // joined, fd still owned
+            c.branch(&[0xe9],"advance");
+            c.label("error");c.b(&[0x4d,0x85,0xf6]);c.branch(&[0x0f,0x85],"advance");
+            c.b(&[0x49,0x89,0xc6]);
+            c.label("advance");c.b(&[0x49,0x83,0xc4,16,0x48,0xff,0xc3]);c.branch(&[0xe9],"next");
+            c.label("done");c.b(&[0x4c,0x89,0xf0,0x48,0x83,0xc4,8,0x41,0x5e,0x41,0x5d,0x41,0x5c,0x5b,0xc3]);
+            c.label("empty");c.b(&[0x31,0xc0,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("wait_one");c.b(&helper("__rt_scope_wait_pidfd_exact"));
+        }
+        "__rt_scope_close_pidfds"=>{
+            // Internal descriptor cleanup for the pidfd composition: rdi is an
+            // exclusive private array of <=64 (PID, fd) pairs, rsi the count.
+            // Contract: only reached after every join succeeded, so every PID
+            // slot is zero; fd slots are -1 (closed/never open) or owned
+            // clone-time descriptors in 0..INT_MAX. The whole table is
+            // validated before anything is closed, so a forged record never
+            // causes a partial cleanup or closes an out-of-range number.
+            // Each open descriptor is closed exactly once and its slot reset
+            // to -1 only when close reports exactly zero; on any close error
+            // the slot is retained (Linux may already have released the
+            // descriptor, so retrying could close an unrelated reused number)
+            // and the first error is returned. This helper cannot prove the
+            // descriptors were never closed or replaced by unrelated code.
+            c.b(&[0x48,0x83,0xfe,64]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x84],"empty");
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x40,0xf6,0xc7,7]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x53,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57]);
+            c.b(&[0x49,0x89,0xfc,0x49,0x89,0xf5,0x31,0xdb,0x45,0x31,0xf6]);
+            c.label("validate");
+            c.b(&[0x4c,0x39,0xeb]);c.branch(&[0x0f,0x83],"close_pass");
+            c.b(&[0x49,0x8d,0x04,0xdc,0x48,0x8d,0x04,0xd8]); // rax = pair base
+            c.b(&[0x48,0x83,0x38,0]);c.branch(&[0x0f,0x85],"invalid_saved"); // PID must be zero
+            c.b(&[0x48,0x8b,0x50,8]); // rdx = fd slot
+            c.b(&[0x48,0x83,0xfa,0xff]);c.branch(&[0x0f,0x84],"validated");
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x88],"invalid_saved");
+            c.b(&[0x48,0x81,0xfa,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"invalid_saved");
+            c.label("validated");
+            c.b(&[0x48,0xff,0xc3]);c.branch(&[0xe9],"validate");
+            c.label("close_pass");
+            c.b(&[0x31,0xdb]);
+            c.label("close_loop");
+            c.b(&[0x4c,0x39,0xeb]);c.branch(&[0x0f,0x83],"done");
+            c.b(&[0x49,0x8d,0x04,0xdc,0x48,0x8d,0x04,0xd8]);
+            c.b(&[0x48,0x8b,0x78,8]); // rdi = fd
+            c.b(&[0x48,0x83,0xff,0xff]);c.branch(&[0x0f,0x84],"close_next");
+            c.b(&[0xb8,3,0,0,0,0x0f,0x05]); // close
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"close_error");
+            c.b(&[0x49,0x8d,0x04,0xdc,0x48,0x8d,0x04,0xd8]);
+            c.b(&[0x48,0xc7,0x40,8,0xff,0xff,0xff,0xff]); // slot reset only on exact zero
+            c.label("close_next");
+            c.b(&[0x48,0xff,0xc3]);c.branch(&[0xe9],"close_loop");
+            c.label("close_error");
+            c.b(&[0x4d,0x85,0xf6]);c.branch(&[0x0f,0x85],"close_next"); // first error wins
+            c.b(&[0x49,0x89,0xc6]);c.branch(&[0xe9],"close_next");
+            c.label("done");
+            c.b(&[0x4c,0x89,0xf0]);
+            c.label("epilogue");
+            c.b(&[0x41,0x5f,0x41,0x5e,0x41,0x5d,0x41,0x5c,0x5b,0xc3]);
+            c.label("empty");c.b(&[0x31,0xc0,0xc3]);
+            c.label("invalid_saved");
+            c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff]);c.branch(&[0xe9],"epilogue");
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_scope_start_workers_pidfd"=>{
+            // Internal scheduler building block, clone-time pidfd sibling of
+            // __rt_scope_start_workers: rdi=exclusive private pair table
+            // (PID, fd) stride 16, rsi=count <= 64, rdx=verified worker
+            // entry, rcx=live shared owner. Every pair must initially be
+            // PID zero and fd -1. Current SIGCHLD disposition is checked
+            // before cloning, but the caller must rule out later changes and
+            // competing reapers. A successful parent clone records both the
+            // PID and the clone-time descriptor before starting the next
+            // worker; the child never inherits its own new descriptor and
+            // returns zero without touching its private copy of the table
+            // (later workers do inherit earlier workers' descriptors - the
+            // caller's confinement argument must account for that). On clone
+            // error return -errno and retain all successful pairs; the caller
+            // MUST join and close those pairs before releasing the owner.
+            // The startup gate, parent-liveness polling and callback ABI are
+            // identical to the fork variant; none of the proofs are provided
+            // here.
+            c.b(&[0x48,0x83,0xfe,64]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x40,0xf6,0xc7,7]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x48,0x85,0xc9]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x48,0xf7,0xc1,0xff,0x0f,0,0]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x53,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0x48,0x83,0xec,32]);
+            c.b(&[0x49,0x89,0xfc,0x49,0x89,0xf5,0x49,0x89,0xd6,0x49,0x89,0xcf,0x31,0xdb]);
+            c.label("validate_slots");
+            c.b(&[0x4c,0x39,0xeb]);c.branch(&[0x0f,0x83],"start");
+            c.b(&[0x49,0x8d,0x3c,0xdc]); // rdi = base + i*8
+            c.b(&[0x48,0x83,0x7c,0xdf,0,0]);c.branch(&[0x0f,0x85],"invalid_saved"); // PID == 0
+            c.b(&[0x48,0x83,0x7c,0xdf,8,0xff]);c.branch(&[0x0f,0x85],"invalid_saved"); // fd == -1
+            c.b(&[0x48,0xff,0xc3]);c.branch(&[0xe9],"validate_slots");
+            c.label("start");
+            c.branch(&[0xe8],"sigchld_safe");c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"done");
+            c.b(&[0xb8,39,0,0,0,0x0f,0x05,0x48,0x85,0xc0]); // exact starting parent PID
+            c.branch(&[0x0f,0x88],"done");c.branch(&[0x0f,0x84],"invalid_saved");
+            c.b(&[0x48,0x89,0x04,0x24]); // parent PID at [rsp]
+            c.b(&[0x48,0xc7,0x44,0x24,8,0,0,0,0,0x48,0xc7,0x44,0x24,16,0x80,0x96,0x98,0]); // 10ms timespec
+            c.b(&[0x41,0xc7,0x47,4,0,0,0,0,0x31,0xdb]); // private gate = PENDING
+            c.label("next");
+            c.b(&[0x4c,0x39,0xeb]);c.branch(&[0x0f,0x83],"success");
+            c.b(&[0x49,0x8d,0x3c,0xdc,0x48,0x8d,0x3c,0xdf,0x48,0x8d,0x77,0x08]); // pair PID slot (i*16), fd slot (+8)
+            c.branch(&[0xe8],"registered_clone");
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x88],"abort_start");
+            c.branch(&[0x0f,0x84],"worker");
+            c.b(&[0x48,0xff,0xc3]);c.branch(&[0xe9],"next");
+            c.label("worker"); // acquire observes parent publication on x86 TSO
+            c.b(&[0x41,0x8b,0x47,4,0x85,0xc0]);c.branch(&[0x0f,0x85],"gate_open");
+            // FUTEX_WAIT on the private protocol word, but shared between
+            // processes (no PRIVATE flag); relative 10ms timeout bounds how
+            // long a lost/failed wake delays a parent-liveness check.
+            c.b(&[0x49,0x8d,0x7f,4,0x31,0xf6,0x31,0xd2,0x4c,0x8d,0x54,0x24,8,0xb8,202,0,0,0,0x0f,0x05]);
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x84],"check_parent");
+            for errno in [4u8,11u8,110u8] { // EINTR, EAGAIN, ETIMEDOUT
+                c.b(&[0x48,0x83,0xf8,0u8.wrapping_sub(errno)]);c.branch(&[0x0f,0x84],"check_parent");
+            }
+            c.branch(&[0xe9],"worker_failed");
+            c.label("check_parent");
+            c.b(&[0xb8,110,0,0,0,0x0f,0x05,0x48,0x3b,0x04,0x24]); // getppid; compare original parent
+            c.branch(&[0x0f,0x85],"worker_failed");c.branch(&[0xe9],"worker");
+            c.label("gate_open");c.b(&[0x83,0xf8,1]);c.branch(&[0x0f,0x84],"invoke_worker");
+            c.b(&[0x83,0xf8,2]);c.branch(&[0x0f,0x84],"worker_abort");
+            c.branch(&[0xe9],"worker_failed");
+            c.label("invoke_worker");c.b(&[0x4c,0x89,0xff,0x48,0x89,0xde,0x41,0xff,0xd6]); // callback(owner,index)
+            c.b(&[0x48,0x85,0xc0,0x40,0x0f,0x95,0xc7,0x40,0x0f,0xb6,0xff]);
+            c.branch(&[0xe9],"worker_exit");
+            c.label("worker_failed");c.b(&[0xbf,1,0,0,0]);c.branch(&[0xe9],"worker_exit");
+            c.label("worker_abort");c.b(&[0x31,0xff]); // ABORT is not a worker error
+            c.label("worker_exit");
+            c.b(&[0xb8,231,0,0,0,0x0f,0x05,0x0f,0x0b]); // child never returns to parent flow
+            c.label("abort_start");
+            c.b(&[0x49,0x89,0xc5,0x41,0xc7,0x47,4,2,0,0,0]); // save clone error; publish ABORT
+            c.branch(&[0xe8],"wake_gate");c.b(&[0x4c,0x89,0xe8]);c.branch(&[0xe9],"done");
+            c.label("success");c.b(&[0x41,0xc7,0x47,4,1,0,0,0]); // publish RUN
+            c.branch(&[0xe8],"wake_gate");c.b(&[0x31,0xc0]);c.branch(&[0xe9],"done");
+            c.label("invalid_saved");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff]);
+            c.label("done");c.b(&[0x48,0x83,0xc4,32,0x41,0x5f,0x41,0x5e,0x41,0x5d,0x41,0x5c,0x5b,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("registered_clone");c.b(&helper("__rt_scope_clone_pidfd_registered"));
+            c.label("sigchld_safe");c.b(&helper("__rt_scope_sigchld_safe"));
+            c.label("wake_gate");
+            // Shared FUTEX_WAKE; even an injected error cannot lose the gate
+            // publication because worker waits have bounded timeouts.
+            c.b(&[0x49,0x8d,0x7f,4,0xbe,1,0,0,0,0xba,0xff,0xff,0xff,0x7f,0x45,0x31,0xd2,0xb8,202,0,0,0,0x0f,0x05,0xc3]);
+        }
+        "__rt_scope_run_joined_pidfd"=>{
+            // Internal structured pidfd composition: rdi=exclusive private
+            // pair table (PID zero, fd -1), rsi=count <= 64, rdx=verified
+            // callback, rcx=live owner. After any partial start, join every
+            // registered child through its clone-time descriptor and only
+            // then close all descriptors of the exactly joined pairs. Return
+            // the start error if join+close succeed, otherwise the first join
+            // or close error. On a join error nothing is closed and every
+            // pair is retained (an consumed abnormal/mismatched event is an
+            // unknown lifecycle, never a retry or cleanup permit). The owner
+            // is never unmapped by this helper. The lexical ownership,
+            // callback and process-confinement proof is NOT implemented here.
+            c.b(&[0x48,0x83,0xfe,64]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x40,0xf6,0xc7,7]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x48,0x85,0xc9]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x48,0xf7,0xc1,0xff,0x0f,0,0]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x53,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57]);
+            c.b(&[0x49,0x89,0xfc,0x49,0x89,0xf5,0x49,0x89,0xd6,0x49,0x89,0xcf,0x31,0xdb]);
+            c.label("validate_slots");
+            c.b(&[0x4c,0x39,0xeb]);c.branch(&[0x0f,0x83],"start");
+            c.b(&[0x49,0x8d,0x3c,0xdc]);
+            c.b(&[0x48,0x83,0x7c,0xdf,0,0]);c.branch(&[0x0f,0x85],"invalid_saved");
+            c.b(&[0x48,0x83,0x7c,0xdf,8,0xff]);c.branch(&[0x0f,0x85],"invalid_saved");
+            c.b(&[0x48,0xff,0xc3]);c.branch(&[0xe9],"validate_slots");
+            c.label("start");
+            c.b(&[0x4c,0x89,0xe7,0x4c,0x89,0xee,0x4c,0x89,0xf2,0x4c,0x89,0xf9]);
+            c.branch(&[0xe8],"start_workers");c.b(&[0x49,0x89,0xc6]); // preserve start result
+            c.b(&[0x4c,0x89,0xe7,0x4c,0x89,0xee]);c.branch(&[0xe8],"wait_all");
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"done");
+            c.b(&[0x4c,0x89,0xe7,0x4c,0x89,0xee]);c.branch(&[0xe8],"close");
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"done");
+            c.b(&[0x4c,0x89,0xf0]);c.branch(&[0xe9],"done");
+            c.label("invalid_saved");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff]);
+            c.label("done");c.b(&[0x41,0x5f,0x41,0x5e,0x41,0x5d,0x41,0x5c,0x5b,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("start_workers");c.b(&helper("__rt_scope_start_workers_pidfd"));
+            c.label("wait_all");c.b(&helper("__rt_scope_wait_pidfd_all"));
+            c.label("close");c.b(&helper("__rt_scope_close_pidfds"));
+        }
+        "__rt_scope_execute_private_pidfd"=>{
+            // Experimental pidfd composition; internal SIR lowering remains
+            // reachable only from test fixtures and mandatory verification
+            // rejects it. No source API is exposed.
+            // rdi=initial u32, rsi=count 0..64, rdx=confined SysV worker,
+            // rcx=exclusive, aligned qword output, disjoint from all other
+            // storage. The private table holds 64 (PID, pidfd) pairs
+            // initialized to zero/-1. On success every child is joined via
+            // waitid(P_PIDFD), every descriptor is closed, and the final u32
+            // is written; on a completed failure output is untouched and
+            // -errno is returned. An unresolved record (nonzero PID, or any
+            // fd other than -1 after the run - including a failed close)
+            // terminates the process (103), as does failed unmap (104),
+            // rather than continuing with uncertain lifecycle or a descriptor
+            // that might already have been reused. An abnormal or mismatched
+            // child exit is retained by wait_pidfd_all and therefore fail-
+            // stops here; unlike the waitpid composition it never returns
+            // that ambiguity as a plain error. Caller MUST prove callback
+            // confinement, output provenance, exclusive descriptor ownership,
+            // no untracked forks/reapers/SIGCHLD changes and valid callback
+            // ABI. This implementation does not provide those proofs.
+            c.b(&[0x48,0x83,0xfe,64]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0xb8,0xff,0xff,0xff,0xff,0x48,0x39,0xc7]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x48,0x85,0xc9]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0xf6,0xc1,7]);c.branch(&[0x0f,0x85],"invalid");
+            // Five saved registers align RSP for the calls below; the extra
+            // 1040 bytes are 64 private (PID, pidfd) pairs plus a qword
+            // result scratch.
+            c.b(&[0x53,0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57]);
+            c.b(&[0x48,0x81,0xec,0x10,0x04,0,0]);
+            c.b(&[0x49,0x89,0xf4,0x49,0x89,0xd5,0x49,0x89,0xce]);
+            c.branch(&[0xe8],"new");
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x88],"done");
+            c.b(&[0x49,0x89,0xc7]); // r15 = private live owner
+            // Zero the pair table, then initialize every fd slot to -1.
+            c.b(&[0x48,0x89,0xe7,0x31,0xc0,0xb9,128,0,0,0,0xfc,0xf3,0x48,0xab]);
+            c.b(&[0x48,0x89,0xe7,0xb9,64,0,0,0,0x48,0xc7,0xc0,0xff,0xff,0xff,0xff]);
+            c.label("fdinit");
+            c.b(&[0x48,0x89,0x47,8,0x48,0x83,0xc7,16,0xff,0xc9]);
+            c.branch(&[0x0f,0x85],"fdinit");
+            c.b(&[0x48,0x89,0xe7,0x4c,0x89,0xe6,0x4c,0x89,0xea,0x4c,0x89,0xf9]);
+            c.branch(&[0xe8],"run");c.b(&[0x48,0x89,0xc3,0x31,0xc9]); // rbx=status
+            c.label("scan");
+            c.b(&[0x48,0x8d,0x04,0xcc,0x48,0x8d,0x04,0xc8]); // pair base
+            c.b(&[0x48,0x83,0x38,0]);c.branch(&[0x0f,0x85],"unresolved");
+            c.b(&[0x48,0x83,0x78,8,0xff]);c.branch(&[0x0f,0x85],"unresolved");
+            c.b(&[0x48,0xff,0xc1,0x48,0x83,0xf9,64]);c.branch(&[0x0f,0x82],"scan");
+            c.b(&[0x41,0x8b,0x07,0x48,0x89,0x84,0x24,0,4,0,0]); // read before free
+            c.b(&[0x4c,0x89,0xff]);c.branch(&[0xe8],"free");
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"unmap_failed");
+            c.b(&[0x48,0x89,0xd8,0x48,0x85,0xdb]);c.branch(&[0x0f,0x85],"done");
+            c.b(&[0x48,0x8b,0x84,0x24,0,4,0,0,0x49,0x89,0x06,0x31,0xc0]);
+            c.label("done");c.b(&[0x48,0x81,0xc4,0x10,0x04,0,0,0x41,0x5f,0x41,0x5e,0x41,0x5d,0x41,0x5c,0x5b,0xc3]);
+            c.label("unresolved");c.b(&[0xbf,103,0,0,0]);c.branch(&[0xe9],"stop");
+            c.label("unmap_failed");c.b(&[0xbf,104,0,0,0]);
+            c.label("stop");c.b(&[0xb8,231,0,0,0,0x0f,0x05,0x0f,0x0b]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("new");c.b(&helper("__rt_scope_word_new"));
+            c.label("run");c.b(&helper("__rt_scope_run_joined_pidfd"));
+            c.label("free");c.b(&helper("__rt_scope_word_free"));
+        }
         "__rt_scope_sigchld_safe"=>{
             // Internal preflight: permit only SIG_DFL without SA_NOCLDWAIT.
             // This query alone does not prevent a subsequent disposition
@@ -96,9 +446,10 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
         }
         "__rt_scope_execute_private"=>{
-            // Experimental composition; internal SIR lowering is reachable
-            // only from test fixtures and mandatory verification rejects it.
-            // No source API is exposed.
+            // Structured complete-scope composition: mandatory
+            // verification admits it (v1) and source spells it as
+            // `std.os.futex_execute` (futex v3); malformed shapes are
+            // still rejected by the verifier.
             // rdi=initial u32, rsi=count 0..64, rdx=confined SysV worker,
             // rcx=exclusive, aligned qword output, disjoint from all other
             // storage. No address or PID table is returned. On success write
@@ -592,6 +943,367 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.label("invoke");c.b(&[0xb8,196,0,0,0,0x0f,0x05,0x48,0x83,0xf8,0xfc]);c.branch(&[0x0f,0x84],"invoke");c.b(&[0xc3]);
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
         }
+        "__rt_host_xattr_path_get" => {
+            // rdi=path ptr/len, rdx=name ptr/len, r8=out ptr/len (getxattr).
+            // Private NUL-terminated stack copies of path (4096B) and name
+            // (256B); validated path 1..4095, name 6..255 user.*, output
+            // <=65536 before any copy. All syscall arguments are reloaded
+            // from saved slots at invoke (size in r10, the 4th syscall
+            // argument register), so the EINTR retry is self-contained.
+            c.b(&[72,133,246]); // test   rsi,rsi
+            c.branch(&[0x0f,0x84],"invalid"); // je     f0 <invalid>
+            c.b(&[72,129,254,255,15,0,0]); // cmp    rsi,0xfff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     f0 <invalid>
+            c.b(&[72,131,249,6]); // cmp    rcx,0x6
+            c.branch(&[0x0f,0x82],"invalid"); // jb     f0 <invalid>
+            c.b(&[72,129,249,255,0,0,0]); // cmp    rcx,0xff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     f0 <invalid>
+            c.b(&[129,58,117,115,101,114]); // cmp    DWORD PTR [rdx],0x72657375
+            c.branch(&[0x0f,0x85],"invalid"); // jne    f0 <invalid>
+            c.b(&[128,122,4,46]); // cmp    BYTE PTR [rdx+0x4],0x2e
+            c.branch(&[0x0f,0x85],"invalid"); // jne    f0 <invalid>
+            c.b(&[73,129,249,0,0,1,0]); // cmp    r9,0x10000
+            c.branch(&[0x0f,0x87],"invalid"); // ja     f0 <invalid>
+            c.b(&[72,129,236,64,17,0,0]); // sub    rsp,0x1140
+            c.b(&[72,137,188,36,0,17,0,0]); // mov    QWORD PTR [rsp+0x1100],rdi
+            c.b(&[72,137,180,36,8,17,0,0]); // mov    QWORD PTR [rsp+0x1108],rsi
+            c.b(&[72,137,148,36,16,17,0,0]); // mov    QWORD PTR [rsp+0x1110],rdx
+            c.b(&[72,137,140,36,24,17,0,0]); // mov    QWORD PTR [rsp+0x1118],rcx
+            c.b(&[76,137,132,36,32,17,0,0]); // mov    QWORD PTR [rsp+0x1120],r8
+            c.b(&[76,137,140,36,40,17,0,0]); // mov    QWORD PTR [rsp+0x1128],r9
+            c.b(&[72,139,180,36,0,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1100]
+            c.b(&[72,139,140,36,8,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1108]
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.b(&[72,139,180,36,16,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1110]
+            c.b(&[72,139,140,36,24,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1118]
+            c.b(&[72,141,60,36]); // lea    rdi,[rsp]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.label("invoke");
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[72,141,52,36]); // lea    rsi,[rsp]
+            c.b(&[72,139,148,36,32,17,0,0]); // mov    rdx,QWORD PTR [rsp+0x1120]
+            c.b(&[76,139,148,36,40,17,0,0]); // mov    r10,QWORD PTR [rsp+0x1128]
+            c.b(&[184,191,0,0,0]); // mov    eax,0xbf
+            c.b(&[15,5]); // syscall
+            c.b(&[72,131,248,252]); // cmp    rax,0xfffffffffffffffc
+            c.branch(&[0x0f,0x84],"invoke"); // je     bf <invoke>
+            c.b(&[72,129,196,64,17,0,0]); // add    rsp,0x1140
+            c.b(&[195]); // ret
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
+        "__rt_host_xattr_lpath_get" => {
+            // lgetxattr twin of __rt_host_xattr_path_get (link itself).
+            c.b(&[72,133,246]); // test   rsi,rsi
+            c.branch(&[0x0f,0x84],"invalid"); // je     f0 <invalid>
+            c.b(&[72,129,254,255,15,0,0]); // cmp    rsi,0xfff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     f0 <invalid>
+            c.b(&[72,131,249,6]); // cmp    rcx,0x6
+            c.branch(&[0x0f,0x82],"invalid"); // jb     f0 <invalid>
+            c.b(&[72,129,249,255,0,0,0]); // cmp    rcx,0xff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     f0 <invalid>
+            c.b(&[129,58,117,115,101,114]); // cmp    DWORD PTR [rdx],0x72657375
+            c.branch(&[0x0f,0x85],"invalid"); // jne    f0 <invalid>
+            c.b(&[128,122,4,46]); // cmp    BYTE PTR [rdx+0x4],0x2e
+            c.branch(&[0x0f,0x85],"invalid"); // jne    f0 <invalid>
+            c.b(&[73,129,249,0,0,1,0]); // cmp    r9,0x10000
+            c.branch(&[0x0f,0x87],"invalid"); // ja     f0 <invalid>
+            c.b(&[72,129,236,64,17,0,0]); // sub    rsp,0x1140
+            c.b(&[72,137,188,36,0,17,0,0]); // mov    QWORD PTR [rsp+0x1100],rdi
+            c.b(&[72,137,180,36,8,17,0,0]); // mov    QWORD PTR [rsp+0x1108],rsi
+            c.b(&[72,137,148,36,16,17,0,0]); // mov    QWORD PTR [rsp+0x1110],rdx
+            c.b(&[72,137,140,36,24,17,0,0]); // mov    QWORD PTR [rsp+0x1118],rcx
+            c.b(&[76,137,132,36,32,17,0,0]); // mov    QWORD PTR [rsp+0x1120],r8
+            c.b(&[76,137,140,36,40,17,0,0]); // mov    QWORD PTR [rsp+0x1128],r9
+            c.b(&[72,139,180,36,0,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1100]
+            c.b(&[72,139,140,36,8,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1108]
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.b(&[72,139,180,36,16,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1110]
+            c.b(&[72,139,140,36,24,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1118]
+            c.b(&[72,141,60,36]); // lea    rdi,[rsp]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.label("invoke");
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[72,141,52,36]); // lea    rsi,[rsp]
+            c.b(&[72,139,148,36,32,17,0,0]); // mov    rdx,QWORD PTR [rsp+0x1120]
+            c.b(&[76,139,148,36,40,17,0,0]); // mov    r10,QWORD PTR [rsp+0x1128]
+            c.b(&[184,192,0,0,0]); // mov    eax,0xc0
+            c.b(&[15,5]); // syscall
+            c.b(&[72,131,248,252]); // cmp    rax,0xfffffffffffffffc
+            c.branch(&[0x0f,0x84],"invoke"); // je     bf <invoke>
+            c.b(&[72,129,196,64,17,0,0]); // add    rsp,0x1140
+            c.b(&[195]); // ret
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
+        "__rt_host_xattr_path_set" => {
+            // rdi=path ptr/len, rdx=name ptr/len, r8=value ptr/len,
+            // r10=closed mode flags 0..=2 (setxattr). Mutation: never
+            // retried, so an interrupted request stays observable.
+            c.b(&[72,133,246]); // test   rsi,rsi
+            c.branch(&[0x0f,0x84],"invalid"); // je     107 <invalid>
+            c.b(&[72,129,254,255,15,0,0]); // cmp    rsi,0xfff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     107 <invalid>
+            c.b(&[72,131,249,6]); // cmp    rcx,0x6
+            c.branch(&[0x0f,0x82],"invalid"); // jb     107 <invalid>
+            c.b(&[72,129,249,255,0,0,0]); // cmp    rcx,0xff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     107 <invalid>
+            c.b(&[129,58,117,115,101,114]); // cmp    DWORD PTR [rdx],0x72657375
+            c.branch(&[0x0f,0x85],"invalid"); // jne    107 <invalid>
+            c.b(&[128,122,4,46]); // cmp    BYTE PTR [rdx+0x4],0x2e
+            c.branch(&[0x0f,0x85],"invalid"); // jne    107 <invalid>
+            c.b(&[73,129,249,0,0,1,0]); // cmp    r9,0x10000
+            c.branch(&[0x0f,0x87],"invalid"); // ja     107 <invalid>
+            c.b(&[76,137,208]); // mov    rax,r10
+            c.b(&[72,131,248,2]); // cmp    rax,0x2
+            c.branch(&[0x0f,0x87],"invalid"); // ja     107 <invalid>
+            c.b(&[72,129,236,64,17,0,0]); // sub    rsp,0x1140
+            c.b(&[72,137,188,36,0,17,0,0]); // mov    QWORD PTR [rsp+0x1100],rdi
+            c.b(&[72,137,180,36,8,17,0,0]); // mov    QWORD PTR [rsp+0x1108],rsi
+            c.b(&[72,137,148,36,16,17,0,0]); // mov    QWORD PTR [rsp+0x1110],rdx
+            c.b(&[72,137,140,36,24,17,0,0]); // mov    QWORD PTR [rsp+0x1118],rcx
+            c.b(&[76,137,132,36,32,17,0,0]); // mov    QWORD PTR [rsp+0x1120],r8
+            c.b(&[76,137,140,36,40,17,0,0]); // mov    QWORD PTR [rsp+0x1128],r9
+            c.b(&[72,137,132,36,48,17,0,0]); // mov    QWORD PTR [rsp+0x1130],rax
+            c.b(&[72,139,180,36,0,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1100]
+            c.b(&[72,139,140,36,8,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1108]
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.b(&[72,139,180,36,16,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1110]
+            c.b(&[72,139,140,36,24,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1118]
+            c.b(&[72,141,60,36]); // lea    rdi,[rsp]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[72,141,52,36]); // lea    rsi,[rsp]
+            c.b(&[72,139,148,36,32,17,0,0]); // mov    rdx,QWORD PTR [rsp+0x1120]
+            c.b(&[76,139,148,36,40,17,0,0]); // mov    r10,QWORD PTR [rsp+0x1128]
+            c.b(&[76,139,132,36,48,17,0,0]); // mov    r8,QWORD PTR [rsp+0x1130]
+            c.b(&[184,188,0,0,0]); // mov    eax,0xbc
+            c.b(&[15,5]); // syscall
+            c.b(&[72,129,196,64,17,0,0]); // add    rsp,0x1140
+            c.b(&[195]); // ret
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
+        "__rt_host_xattr_lpath_set" => {
+            // lsetxattr twin of __rt_host_xattr_path_set.
+            c.b(&[72,133,246]); // test   rsi,rsi
+            c.branch(&[0x0f,0x84],"invalid"); // je     107 <invalid>
+            c.b(&[72,129,254,255,15,0,0]); // cmp    rsi,0xfff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     107 <invalid>
+            c.b(&[72,131,249,6]); // cmp    rcx,0x6
+            c.branch(&[0x0f,0x82],"invalid"); // jb     107 <invalid>
+            c.b(&[72,129,249,255,0,0,0]); // cmp    rcx,0xff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     107 <invalid>
+            c.b(&[129,58,117,115,101,114]); // cmp    DWORD PTR [rdx],0x72657375
+            c.branch(&[0x0f,0x85],"invalid"); // jne    107 <invalid>
+            c.b(&[128,122,4,46]); // cmp    BYTE PTR [rdx+0x4],0x2e
+            c.branch(&[0x0f,0x85],"invalid"); // jne    107 <invalid>
+            c.b(&[73,129,249,0,0,1,0]); // cmp    r9,0x10000
+            c.branch(&[0x0f,0x87],"invalid"); // ja     107 <invalid>
+            c.b(&[76,137,208]); // mov    rax,r10
+            c.b(&[72,131,248,2]); // cmp    rax,0x2
+            c.branch(&[0x0f,0x87],"invalid"); // ja     107 <invalid>
+            c.b(&[72,129,236,64,17,0,0]); // sub    rsp,0x1140
+            c.b(&[72,137,188,36,0,17,0,0]); // mov    QWORD PTR [rsp+0x1100],rdi
+            c.b(&[72,137,180,36,8,17,0,0]); // mov    QWORD PTR [rsp+0x1108],rsi
+            c.b(&[72,137,148,36,16,17,0,0]); // mov    QWORD PTR [rsp+0x1110],rdx
+            c.b(&[72,137,140,36,24,17,0,0]); // mov    QWORD PTR [rsp+0x1118],rcx
+            c.b(&[76,137,132,36,32,17,0,0]); // mov    QWORD PTR [rsp+0x1120],r8
+            c.b(&[76,137,140,36,40,17,0,0]); // mov    QWORD PTR [rsp+0x1128],r9
+            c.b(&[72,137,132,36,48,17,0,0]); // mov    QWORD PTR [rsp+0x1130],rax
+            c.b(&[72,139,180,36,0,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1100]
+            c.b(&[72,139,140,36,8,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1108]
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.b(&[72,139,180,36,16,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1110]
+            c.b(&[72,139,140,36,24,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1118]
+            c.b(&[72,141,60,36]); // lea    rdi,[rsp]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[72,141,52,36]); // lea    rsi,[rsp]
+            c.b(&[72,139,148,36,32,17,0,0]); // mov    rdx,QWORD PTR [rsp+0x1120]
+            c.b(&[76,139,148,36,40,17,0,0]); // mov    r10,QWORD PTR [rsp+0x1128]
+            c.b(&[76,139,132,36,48,17,0,0]); // mov    r8,QWORD PTR [rsp+0x1130]
+            c.b(&[184,189,0,0,0]); // mov    eax,0xbd
+            c.b(&[15,5]); // syscall
+            c.b(&[72,129,196,64,17,0,0]); // add    rsp,0x1140
+            c.b(&[195]); // ret
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
+        "__rt_host_xattr_path_list" => {
+            // rdi=path ptr/len, rdx=out ptr/len (listxattr). Zero output
+            // length is the kernel size query. EINTR retried like get.
+            c.b(&[72,133,246]); // test   rsi,rsi
+            c.branch(&[0x0f,0x84],"invalid"); // je     8d <invalid>
+            c.b(&[72,129,254,255,15,0,0]); // cmp    rsi,0xfff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     8d <invalid>
+            c.b(&[72,129,249,0,0,1,0]); // cmp    rcx,0x10000
+            c.branch(&[0x0f,0x87],"invalid"); // ja     8d <invalid>
+            c.b(&[72,129,236,64,17,0,0]); // sub    rsp,0x1140
+            c.b(&[72,137,188,36,0,17,0,0]); // mov    QWORD PTR [rsp+0x1100],rdi
+            c.b(&[72,137,180,36,8,17,0,0]); // mov    QWORD PTR [rsp+0x1108],rsi
+            c.b(&[72,137,148,36,32,17,0,0]); // mov    QWORD PTR [rsp+0x1120],rdx
+            c.b(&[72,137,140,36,40,17,0,0]); // mov    QWORD PTR [rsp+0x1128],rcx
+            c.b(&[72,139,180,36,0,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1100]
+            c.b(&[72,139,140,36,8,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1108]
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.label("invoke");
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[72,139,180,36,32,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1120]
+            c.b(&[72,139,148,36,40,17,0,0]); // mov    rdx,QWORD PTR [rsp+0x1128]
+            c.b(&[184,194,0,0,0]); // mov    eax,0xc2
+            c.b(&[15,5]); // syscall
+            c.b(&[72,131,248,252]); // cmp    rax,0xfffffffffffffffc
+            c.branch(&[0x0f,0x84],"invoke"); // je     60 <invoke>
+            c.b(&[72,129,196,64,17,0,0]); // add    rsp,0x1140
+            c.b(&[195]); // ret
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
+        "__rt_host_xattr_lpath_list" => {
+            // llistxattr twin of __rt_host_xattr_path_list.
+            c.b(&[72,133,246]); // test   rsi,rsi
+            c.branch(&[0x0f,0x84],"invalid"); // je     8d <invalid>
+            c.b(&[72,129,254,255,15,0,0]); // cmp    rsi,0xfff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     8d <invalid>
+            c.b(&[72,129,249,0,0,1,0]); // cmp    rcx,0x10000
+            c.branch(&[0x0f,0x87],"invalid"); // ja     8d <invalid>
+            c.b(&[72,129,236,64,17,0,0]); // sub    rsp,0x1140
+            c.b(&[72,137,188,36,0,17,0,0]); // mov    QWORD PTR [rsp+0x1100],rdi
+            c.b(&[72,137,180,36,8,17,0,0]); // mov    QWORD PTR [rsp+0x1108],rsi
+            c.b(&[72,137,148,36,32,17,0,0]); // mov    QWORD PTR [rsp+0x1120],rdx
+            c.b(&[72,137,140,36,40,17,0,0]); // mov    QWORD PTR [rsp+0x1128],rcx
+            c.b(&[72,139,180,36,0,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1100]
+            c.b(&[72,139,140,36,8,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1108]
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.label("invoke");
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[72,139,180,36,32,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1120]
+            c.b(&[72,139,148,36,40,17,0,0]); // mov    rdx,QWORD PTR [rsp+0x1128]
+            c.b(&[184,195,0,0,0]); // mov    eax,0xc3
+            c.b(&[15,5]); // syscall
+            c.b(&[72,131,248,252]); // cmp    rax,0xfffffffffffffffc
+            c.branch(&[0x0f,0x84],"invoke"); // je     60 <invoke>
+            c.b(&[72,129,196,64,17,0,0]); // add    rsp,0x1140
+            c.b(&[195]); // ret
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
+        "__rt_host_xattr_path_remove" => {
+            // rdi=path ptr/len, rdx=name ptr/len (removexattr). Mutation:
+            // never retried.
+            c.b(&[72,133,246]); // test   rsi,rsi
+            c.branch(&[0x0f,0x84],"invalid"); // je     b9 <invalid>
+            c.b(&[72,129,254,255,15,0,0]); // cmp    rsi,0xfff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     b9 <invalid>
+            c.b(&[72,131,249,6]); // cmp    rcx,0x6
+            c.branch(&[0x0f,0x82],"invalid"); // jb     b9 <invalid>
+            c.b(&[72,129,249,255,0,0,0]); // cmp    rcx,0xff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     b9 <invalid>
+            c.b(&[129,58,117,115,101,114]); // cmp    DWORD PTR [rdx],0x72657375
+            c.branch(&[0x0f,0x85],"invalid"); // jne    b9 <invalid>
+            c.b(&[128,122,4,46]); // cmp    BYTE PTR [rdx+0x4],0x2e
+            c.branch(&[0x0f,0x85],"invalid"); // jne    b9 <invalid>
+            c.b(&[72,129,236,64,17,0,0]); // sub    rsp,0x1140
+            c.b(&[72,137,188,36,0,17,0,0]); // mov    QWORD PTR [rsp+0x1100],rdi
+            c.b(&[72,137,180,36,8,17,0,0]); // mov    QWORD PTR [rsp+0x1108],rsi
+            c.b(&[72,137,148,36,16,17,0,0]); // mov    QWORD PTR [rsp+0x1110],rdx
+            c.b(&[72,137,140,36,24,17,0,0]); // mov    QWORD PTR [rsp+0x1118],rcx
+            c.b(&[72,139,180,36,0,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1100]
+            c.b(&[72,139,140,36,8,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1108]
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.b(&[72,139,180,36,16,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1110]
+            c.b(&[72,139,140,36,24,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1118]
+            c.b(&[72,141,60,36]); // lea    rdi,[rsp]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[72,141,52,36]); // lea    rsi,[rsp]
+            c.b(&[184,197,0,0,0]); // mov    eax,0xc5
+            c.b(&[15,5]); // syscall
+            c.b(&[72,129,196,64,17,0,0]); // add    rsp,0x1140
+            c.b(&[195]); // ret
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
+        "__rt_host_xattr_lpath_remove" => {
+            // lremovexattr twin of __rt_host_xattr_path_remove.
+            c.b(&[72,133,246]); // test   rsi,rsi
+            c.branch(&[0x0f,0x84],"invalid"); // je     b9 <invalid>
+            c.b(&[72,129,254,255,15,0,0]); // cmp    rsi,0xfff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     b9 <invalid>
+            c.b(&[72,131,249,6]); // cmp    rcx,0x6
+            c.branch(&[0x0f,0x82],"invalid"); // jb     b9 <invalid>
+            c.b(&[72,129,249,255,0,0,0]); // cmp    rcx,0xff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     b9 <invalid>
+            c.b(&[129,58,117,115,101,114]); // cmp    DWORD PTR [rdx],0x72657375
+            c.branch(&[0x0f,0x85],"invalid"); // jne    b9 <invalid>
+            c.b(&[128,122,4,46]); // cmp    BYTE PTR [rdx+0x4],0x2e
+            c.branch(&[0x0f,0x85],"invalid"); // jne    b9 <invalid>
+            c.b(&[72,129,236,64,17,0,0]); // sub    rsp,0x1140
+            c.b(&[72,137,188,36,0,17,0,0]); // mov    QWORD PTR [rsp+0x1100],rdi
+            c.b(&[72,137,180,36,8,17,0,0]); // mov    QWORD PTR [rsp+0x1108],rsi
+            c.b(&[72,137,148,36,16,17,0,0]); // mov    QWORD PTR [rsp+0x1110],rdx
+            c.b(&[72,137,140,36,24,17,0,0]); // mov    QWORD PTR [rsp+0x1118],rcx
+            c.b(&[72,139,180,36,0,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1100]
+            c.b(&[72,139,140,36,8,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1108]
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.b(&[72,139,180,36,16,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1110]
+            c.b(&[72,139,140,36,24,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1118]
+            c.b(&[72,141,60,36]); // lea    rdi,[rsp]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[72,141,52,36]); // lea    rsi,[rsp]
+            c.b(&[184,198,0,0,0]); // mov    eax,0xc6
+            c.b(&[15,5]); // syscall
+            c.b(&[72,129,196,64,17,0,0]); // add    rsp,0x1140
+            c.b(&[195]); // ret
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
         "__rt_host_inotify_open"=>{
             // One closed mode: nonblocking and close-on-exec at creation.
             c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x85],"invalid");
@@ -812,6 +1524,271 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.b(&[0x48,0x83,0xc4,0x20,0xc3]); // add rsp,32; ret
             c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // mov rax,-22; ret
         },
+        "__rt_host_fallocate" => {
+            // rdi=fd, rsi=closed mode bits, rdx=offset, rcx=length; the
+            // kernel wants rdi/rsi/rdx and r10=length. Fail fast on any
+            // bit outside {KEEP_SIZE,PUNCH_HOLE,COLLAPSE_RANGE,ZERO_RANGE,
+            // INSERT_RANGE} (mask59) and on negative bounds before the
+            // single raw syscall; the wrapper already rejected invalid
+            // flag combinations and zero length locally. No EINTR retry:
+            // allocation may change file size, so a partial state change
+            // must be surfaced, never silently restarted.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"badfd"); // test rdi,rdi; js
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd"); // cmp rdi,INT_MAX; ja
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"bad"); // test rsi,rsi; js (mode>=0)
+            c.b(&[0x48,0xb8,0xc4,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x48,0x21,0xf0]);c.branch(&[0x0f,0x85],"bad"); // rax=~59; and rax,rsi; jnz
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x88],"bad"); // test rdx,rdx; js (offset>=0)
+            c.b(&[0x48,0x85,0xc9]);c.branch(&[0x0f,0x88],"bad"); // test rcx,rcx; js
+            c.b(&[0x49,0x89,0xca]); // mov r10,rcx (length)
+            c.b(&[0xb8,0x1d,0x01,0,0,0x0f,0x05,0xc3]); // mov eax,285; syscall; ret
+            c.label("bad");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -EINVAL
+            c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff,0xc3]); // -EBADF
+        },
+        "__rt_host_fadvise64" => {
+            // rdi=fd, rsi=offset, rdx=length, rcx=closed advice 0..5.
+            // The unsigned advice bound also rejects negative words. No
+            // buffer access and no retry: advice is a best-effort hint
+            // whose kernel errors (EINVAL/EOPNOTSUPP/EBADF) surface as-is.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"badfd");
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"bad"); // offset>=0
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x88],"bad"); // length>=0 (0 = to EOF)
+            c.b(&[0x48,0x83,0xf9,0x05]);c.branch(&[0x0f,0x87],"bad"); // advice<=5 unsigned
+            c.b(&[0x49,0x89,0xca]); // mov r10,rcx (advice)
+            c.b(&[0xb8,0xdd,0,0,0,0x0f,0x05,0xc3]); // mov eax,221; syscall; ret
+            c.label("bad");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff,0xc3]);
+        },
+        "__rt_host_sync_file_range" => {
+            // rdi=fd, rsi=offset, rdx=nbytes, rcx=closed bits {1,2,4}.
+            // A zero flag word and any bit outside the mask are rejected
+            // before the syscall; no EINTR retry, because the kernel may
+            // already have started writeback for a prefix of the range.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"badfd");
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"bad"); // offset>=0
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x88],"bad"); // nbytes>=0
+            c.b(&[0x48,0x85,0xc9]);c.branch(&[0x0f,0x84],"bad"); // flags!=0
+            c.b(&[0x48,0xb8,0xf8,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x48,0x21,0xc8]);c.branch(&[0x0f,0x85],"bad"); // rax=~7; and rax,rcx; jnz
+            c.b(&[0x49,0x89,0xca]); // mov r10,rcx (flags)
+            c.b(&[0xb8,0x15,0x01,0,0,0x0f,0x05,0xc3]); // mov eax,277; syscall; ret
+            c.label("bad");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff,0xc3]);
+        },
+        "__rt_host_syncfs" => {
+            // rdi=fd only. syncfs(2) blocks until the filesystem of the
+            // borrowed descriptor is flushed; no retry on EINTR.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"badfd");
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0xb8,0x32,0x01,0,0,0x0f,0x05,0xc3]); // mov eax,306; syscall; ret
+            c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff,0xc3]);
+        },
+        "__rt_host_flock" => {
+            // rdi=fd, rsi=LOCK_SH(1)/LOCK_EX(2)/LOCK_UN(8) plus optional
+            // LOCK_NB(4); mask15. Blocking lock acquisition sleeps
+            // and may return EINTR, which is surfaced without restart so
+            // a cancelled wait never silently reacquires the lock.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"badfd");
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x84],"bad"); // op!=0
+            c.b(&[0x48,0xb8,0xf0,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x48,0x21,0xf0]);c.branch(&[0x0f,0x85],"bad"); // rax=~15; and rax,rsi; jnz
+            c.b(&[0xb8,0x49,0,0,0,0x0f,0x05,0xc3]); // mov eax,73; syscall; ret
+            c.label("bad");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff,0xc3]);
+        },
+        "__rt_host_sendfile" => {
+            // rdi=fd_out, rsi=fd_in, rdx=offset, rcx=count; the kernel
+            // takes rdx as a pointer to an offset word, so the caller's
+            // integer offset is copied into private stack storage and the
+            // kernel's offset write-back is discarded. The input position
+            // is never advanced (the transfer reads through the private
+            // offset only), while a seekable output position advances by
+            // the number of bytes written; progress on the input side is
+            // reported only through the return count. No EINTR retry;
+            // short counts stay Ok(n). There is no MSG_NOSIGNAL-style
+            // switch for this syscall: a broken pipe/stream destination
+            // raises SIGPIPE, whose default disposition terminates the
+            // process with signal 13 before any return. -EPIPE surfaces
+            // whenever that terminate action does not run — SIGPIPE
+            // ignored, caught by a handler that returns, or blocked on
+            // the calling thread (masking is per-thread). A blocked
+            // SIGPIPE is only deferred: it stays pending and is delivered
+            // when the mask is relaxed, killing the process under SIG_DFL
+            // even though this call already returned -EPIPE. This runtime
+            // never alters process signal disposition.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"badfd"); // fd_out>=0
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"badfd"); // fd_in>=0
+            c.b(&[0x48,0x81,0xfe,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x88],"bad"); // offset>=0
+            c.b(&[0x48,0x85,0xc9]);c.branch(&[0x0f,0x88],"bad"); // count>=0
+            c.b(&[0x48,0x83,0xec,0x10]); // sub rsp,16
+            c.b(&[0x48,0x89,0x14,0x24]); // mov [rsp],rdx (private offset)
+            c.b(&[0x48,0x89,0xe2]); // mov rdx,rsp
+            c.b(&[0x49,0x89,0xca]); // mov r10,rcx (count)
+            c.b(&[0xb8,0x28,0,0,0,0x0f,0x05]); // mov eax,40; syscall
+            c.b(&[0x48,0x83,0xc4,0x10,0xc3]); // add rsp,16; ret
+            c.label("bad");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff,0xc3]);
+        },
+        "__rt_host_copy_file_range" => {
+            // rdi=fd_in, rsi=offset_in, rdx=fd_out, rcx=offset_out,
+            // r8=count; kernel ABI is rdi, rsi=&offset_in, rdx=fd_out,
+            // r10=&offset_out, r8=count, r9=flags(0). Both offset words
+            // live in private stack storage — the caller never supplies
+            // an address — and the kernel's write-back is discarded:
+            // progress is the returned count only, and neither file
+            // position advances. No EINTR retry; short counts stay Ok(n).
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"badfd"); // fd_in>=0
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"bad"); // offset_in>=0
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x88],"badfd"); // fd_out>=0
+            c.b(&[0x48,0x81,0xfa,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x48,0x85,0xc9]);c.branch(&[0x0f,0x88],"bad"); // offset_out>=0
+            c.b(&[0x4d,0x85,0xc0]);c.branch(&[0x0f,0x88],"bad"); // test r8,r8; js (count>=0)
+            c.b(&[0x48,0x83,0xec,0x10]); // sub rsp,16
+            c.b(&[0x48,0x89,0x34,0x24]); // mov [rsp],rsi (offset_in)
+            c.b(&[0x48,0x89,0x4c,0x24,8]); // mov [rsp+8],rcx (offset_out)
+            c.b(&[0x48,0x89,0xe6]); // mov rsi,rsp
+            c.b(&[0x4c,0x8d,0x54,0x24,8]); // lea r10,[rsp+8]
+            c.b(&[0x4d,0x31,0xc9]); // xor r9,r9 (flags=0)
+            c.b(&[0xb8,0x46,0x01,0,0,0x0f,0x05]); // mov eax,326; syscall
+            c.b(&[0x48,0x83,0xc4,0x10,0xc3]); // add rsp,16; ret
+            c.label("bad");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff,0xc3]);
+        },
+        "__rt_host_clock_getres" => {
+            // rdi=clock id (closed set0/1/7), rsi=caller bytes,
+            // rdx=capacity (>=16). Same private-staging discipline as
+            // __rt_host_clock_read: EINTR retries (a side-effect-free
+            // query), exactly16 bytes reach the caller only on success,
+            // and error returns never publish stack bytes.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x84],"valid_id");
+            c.b(&[0x48,0x83,0xff,1]);c.branch(&[0x0f,0x84],"valid_id");
+            c.b(&[0x48,0x83,0xff,7]);c.branch(&[0x0f,0x85],"invalid");
+            c.label("valid_id");c.b(&[0x48,0x83,0xfa,16]);c.branch(&[0x0f,0x82],"invalid");
+            c.b(&[0x56,0x48,0x83,0xec,16,0x48,0x89,0xe6]); // push rsi; sub rsp,16; rsi=rsp
+            c.label("clock");c.b(&[0xb8,229,0,0,0,0x0f,0x05]); // mov eax,229; syscall
+            c.b(&[0x48,0x83,0xf8,0xfc]);c.branch(&[0x0f,0x84],"clock"); // EINTR retry
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"done"); // error: rax=-errno
+            c.b(&[0x48,0x8b,0x54,0x24,16,0x48,0x8b,0x04,0x24,0x48,0x89,0x02]); // copy qword0 to caller
+            c.b(&[0x48,0x8b,0x44,0x24,8,0x48,0x89,0x42,8,0xb8,16,0,0,0]); // copy qword8; eax=16
+            c.label("done");c.b(&[0x48,0x83,0xc4,24,0xc3]); // add rsp,24; ret
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -22
+        },
+        "__rt_host_clock_nanosleep" => {
+            // rdi=clock id (closed set0/1/7), rsi=relative nanoseconds
+            // >=0. A private timespec is built on the stack (sec=ns/1e9,
+            // nsec=ns%1e9), flags=0 (relative only), rmtp=NULL: no
+            // absolute TIMER_ABSTIME mode and no remaining-time output
+            // are exposed. EINTR is returned without restart, so a
+            // finite sleep is never silently re-entered.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x84],"valid_id");
+            c.b(&[0x48,0x83,0xff,1]);c.branch(&[0x0f,0x84],"valid_id");
+            c.b(&[0x48,0x83,0xff,7]);c.branch(&[0x0f,0x85],"invalid");
+            c.label("valid_id");c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"invalid"); // ns>=0
+            c.b(&[0x48,0x83,0xec,16]); // sub rsp,16
+            c.b(&[0x48,0x89,0xf0,0x31,0xd2]); // mov rax,rsi; xor edx,edx
+            c.b(&[0x41,0xb8,0x00,0xca,0x9a,0x3b]); // mov r8d,1000000000
+            c.b(&[0x49,0xf7,0xf0]); // div r8 → rax=sec, rdx=nsec
+            c.b(&[0x48,0x89,0x04,0x24,0x48,0x89,0x54,0x24,8]); // [rsp]=sec; [rsp+8]=nsec
+            c.b(&[0x48,0x89,0xe2]); // mov rdx,rsp (rqtp*)
+            c.b(&[0x31,0xf6]); // xor esi,esi (flags=0, relative)
+            c.b(&[0x4d,0x31,0xd2]); // xor r10,r10 (rmtp=NULL)
+            c.b(&[0xb8,0xe6,0,0,0,0x0f,0x05]); // mov eax,230; syscall
+            c.b(&[0x48,0x83,0xc4,16,0xc3]); // add rsp,16; ret
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -22
+        },
+        "__rt_host_nanosleep" => {
+            // rdi=relative nanoseconds >=0. Private timespec built on the
+            // stack (sec=ns/1e9, nsec=ns%1e9), rem=NULL. EINTR surfaces
+            // without restart (same contract as clock_nanosleep);
+            c.b(&[72,133,255]); // test   rdi,rdi
+            c.branch(&[0x0f,0x88],"invalid"); // js     46 <invalid>
+            c.b(&[72,131,236,16]); // sub    rsp,0x10
+            c.b(&[72,137,248]); // mov    rax,rdi
+            c.b(&[49,210]); // xor    edx,edx
+            c.b(&[65,184,0,202,154,59]); // mov    r8d,0x3b9aca00
+            c.b(&[73,247,240]); // div    r8
+            c.b(&[72,137,4,36]); // mov    QWORD PTR [rsp],rax
+            c.b(&[72,137,84,36,8]); // mov    QWORD PTR [rsp+0x8],rdx
+            c.b(&[72,141,60,36]); // lea    rdi,[rsp]
+            c.b(&[49,246]); // xor    esi,esi
+            c.b(&[184,35,0,0,0]); // mov    eax,0x23
+            c.b(&[15,5]); // syscall
+            c.b(&[72,131,196,16]); // add    rsp,0x10
+            c.b(&[72,133,192]); // test   rax,rax
+            c.branch(&[0x0f,0x89],"done"); // jns    45 <done>
+            c.b(&[72,61,1,240,255,255]); // cmp    rax,0xfffffffffffff001
+            c.branch(&[0x0f,0x8d],"done"); // jge    45 <done>
+            c.b(&[72,199,192,251,255,255,255]); // mov    rax,0xfffffffffffffffb
+            c.label("done");
+            c.b(&[195]); // ret
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
+        "__rt_host_membarrier" => {
+            // rdi=closed command 0..=10 (facade enum). flags pinned to 0.
+            // QUERY masks pass verbatim; negative results in the errno
+            // interval pass through, anything else normalizes to -EIO.
+            c.b(&[72,131,255,10]); // cmp    rdi,0xa
+            c.branch(&[0x0f,0x87],"invalid"); // ja     24 <invalid>
+            c.b(&[49,246]); // xor    esi,esi
+            c.b(&[184,68,1,0,0]); // mov    eax,0x144
+            c.b(&[15,5]); // syscall
+            c.b(&[72,133,192]); // test   rax,rax
+            c.branch(&[0x0f,0x89],"done"); // jns    23 <done>
+            c.b(&[72,61,1,240,255,255]); // cmp    rax,0xfffffffffffff001
+            c.branch(&[0x0f,0x8d],"done"); // jge    23 <done>
+            c.b(&[72,199,192,251,255,255,255]); // mov    rax,0xfffffffffffffffb
+            c.label("done");
+            c.b(&[195]); // ret
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
+        "__rt_host_epoll_pwait2" => {
+            // rdi=epfd, rsi=caller buffer, rdx=capacity (>=12),
+            // rcx=timeout_ns (-1 = infinite or >=0; no INT_MAX cap —
+            // nanosecond timeouts use the full non-negative range),
+            // r8=8-byte sigset pointer, r9=sigset bytes (exactly8).
+            // Finite timeouts materialize a private timespec; -1 passes
+            // NULL. maxevents=floor(capacity/12). ENOSYS (-38) from a
+            // kernel older than 5.11 surfaces untouched — no fallback.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"bad"); // test rdi,rdi; js
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"bad"); // cmp rdi,INT_MAX; ja
+            c.b(&[0x48,0x83,0xfa,0x0c]);c.branch(&[0x0f,0x82],"bad"); // cmp rdx,12; jb
+            c.b(&[0x49,0x83,0xf9,0x08]);c.branch(&[0x0f,0x85],"bad"); // cmp r9,8; jne
+            c.b(&[0x48,0x83,0xf9,0xff]);c.branch(&[0x0f,0x84],"infinite"); // cmp rcx,-1; je
+            c.b(&[0x48,0x85,0xc9]);c.branch(&[0x0f,0x88],"bad"); // test rcx,rcx; js (rcx<-1)
+            // Finite timeout: private [sigset][timespec] on the stack.
+            c.b(&[0x48,0x83,0xec,0x18]); // sub rsp,24
+            c.b(&[0x49,0x8b,0x00,0x48,0x89,0x04,0x24]); // mov rax,[r8]; mov [rsp],rax (sigset copy)
+            c.b(&[0x48,0x89,0xd0,0x31,0xd2]); // mov rax,rdx; xor edx,edx (consume capacity)
+            c.b(&[0x41,0xbb,0x0c,0,0,0]); // mov r11d,12
+            c.b(&[0x49,0xf7,0xf3]); // div r11 → rax=maxevents
+            c.b(&[0x49,0x89,0xc3]); // mov r11,rax (save maxevents)
+            c.b(&[0x48,0x89,0xc8,0x31,0xd2]); // mov rax,rcx; xor edx,edx
+            c.b(&[0x41,0xb9,0x00,0xca,0x9a,0x3b]); // mov r9d,1000000000
+            c.b(&[0x49,0xf7,0xf1]); // div r9 → rax=sec, rdx=nsec
+            c.b(&[0x48,0x89,0x44,0x24,8,0x48,0x89,0x54,0x24,16]); // [rsp+8]=sec; [rsp+16]=nsec
+            c.b(&[0x4c,0x8d,0x54,0x24,8]); // lea r10,[rsp+8] (timeout*)
+            c.b(&[0x4c,0x89,0xda]); // mov rdx,r11 (maxevents)
+            c.b(&[0x49,0x89,0xe0]); // mov r8,rsp (sigmask)
+            c.b(&[0x41,0xb9,0x08,0,0,0]); // mov r9d,8 (sigsetsize)
+            c.b(&[0xb8,0xb9,0x01,0,0,0x0f,0x05]); // mov eax,441; syscall
+            c.b(&[0x48,0x83,0xc4,0x18,0xc3]); // add rsp,24; ret
+            c.label("infinite");
+            c.b(&[0x48,0x89,0xd0,0x31,0xd2]); // mov rax,rdx; xor edx,edx
+            c.b(&[0x41,0xbb,0x0c,0,0,0]); // mov r11d,12
+            c.b(&[0x49,0xf7,0xf3]); // div r11
+            c.b(&[0x48,0x89,0xc2]); // mov rdx,rax (maxevents)
+            c.b(&[0x4d,0x31,0xd2]); // xor r10,r10 (NULL timeout)
+            c.b(&[0x41,0xb9,0x08,0,0,0]); // mov r9d,8 (sigsetsize)
+            c.b(&[0xb8,0xb9,0x01,0,0,0x0f,0x05,0xc3]); // mov eax,441; syscall; ret
+            c.label("bad");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -22
+        },
         "__rt_host_getrandom" => {
             // The host call convention delivers rdi=closed flag bits
             // (1=GRND_NONBLOCK, 2=GRND_RANDOM, 4=GRND_INSECURE), rsi=caller
@@ -837,6 +1814,503 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             // EFAULT is unreachable through validated slices.
             // EINTR is surfaced, never restarted, rather than silently
             // extending a blocking entropy wait.
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -EINVAL
+        },
+        "__rt_host_getcpu"=>{
+            // rdi=caller buffer, rsi=capacity (>=8). getcpu(&cpu,&node,NULL):
+            // tcache is always NULL (no user caching). Private staging is
+            // preset to an all-ones sentinel on every attempt (incl. EINTR
+            // retries); success requires rax==0 AND neither staging word
+            // still sentinel, so a fabricated no-write success cannot copy
+            // stale bytes. Errors are the full [-4095,-1] interval, anything
+            // else nonzero is -EIO; the caller buffer is untouched on error.
+            c.b(&[72,131,254,8]);
+            c.branch(&[15,130],"bad");
+            c.b(&[73,137,248,72,131,236,8]);
+            c.label("retry");
+            c.b(&[72,199,4,36,255,255,255,255,72,137,231,72,141,116,36,4,49,210,184,53,1,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,133,192]);
+            c.branch(&[15,132],"got");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,199,192,251,255,255,255]);
+            c.branch(&[233],"done");
+            c.label("got");
+            c.b(&[139,4,36,131,248,255]);
+            c.branch(&[15,132],"eio");
+            c.b(&[139,68,36,4,131,248,255]);
+            c.branch(&[15,132],"eio");
+            c.b(&[72,139,4,36,73,137,0,49,192]);
+            c.branch(&[233],"done");
+            c.label("eio");
+            c.b(&[72,199,192,251,255,255,255]);
+            c.label("done");
+            c.b(&[72,131,196,8,195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
+        },
+        "__rt_host_sysinfo"=>{
+            // rdi=caller buffer, rsi=capacity (>=112). sysinfo fills a private
+            // 112-byte staging that is ZEROED on every attempt (incl. EINTR
+            // retries), so a fabricated no-write success publishes defined
+            // zeros (which the facade then rejects: mem_unit/total_ram are
+            // never zero on a real kernel), never stale stack. Success iff
+            // rax==0; errno interval [-4095,-1] passes through; else -EIO.
+            // Copied to the caller only on success.
+            c.b(&[72,131,254,112]);
+            c.branch(&[15,130],"bad");
+            c.b(&[73,137,248,72,131,236,112]);
+            c.label("retry");
+            c.b(&[49,201]);
+            c.label("zloop");
+            c.b(&[72,199,4,12,0,0,0,0,72,131,193,8,72,131,249,112]);
+            c.branch(&[15,130],"zloop");
+            c.b(&[72,137,231,184,99,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,133,192]);
+            c.branch(&[15,132],"got");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,199,192,251,255,255,255]);
+            c.branch(&[233],"done");
+            c.label("got");
+            c.b(&[49,201]);
+            c.label("cloop");
+            c.b(&[72,139,4,12,73,137,4,8,72,131,193,8,72,131,249,112]);
+            c.branch(&[15,130],"cloop");
+            c.b(&[49,192]);
+            c.label("done");
+            c.b(&[72,131,196,112,195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
+        },
+        "__rt_host_times"=>{
+            // rdi=caller buffer, rsi=capacity (>=32). times(&tms) writes four
+            // clock_t (32 bytes); the return is elapsed ticks. Private staging
+            // is zeroed on every attempt. Errors are exactly rax in
+            // [-4095,-1] (returned WITHOUT copying); a negative return
+            // outside that interval is -EIO; otherwise rax is the elapsed
+            // count and the record is copied. EINTR retries.
+            c.b(&[72,131,254,32]);
+            c.branch(&[15,130],"bad");
+            c.b(&[73,137,248,72,131,236,32]);
+            c.label("retry");
+            c.b(&[72,199,4,36,0,0,0,0,72,199,68,36,8,0,0,0,0,72,199,68,36,16,0,0,0,0,72,199,68,36,24,0,0,0,0,72,137,231,184,100,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,133,192]);
+            c.branch(&[15,136],"eio");
+            c.b(&[73,137,193,72,139,20,36,73,137,16,72,139,84,36,8,73,137,80,8,72,139,84,36,16,73,137,80,16,72,139,84,36,24,73,137,80,24,76,137,200]);
+            c.branch(&[233],"done");
+            c.label("eio");
+            c.b(&[72,199,192,251,255,255,255]);
+            c.label("done");
+            c.b(&[72,131,196,32,195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
+        },
+        "__rt_host_getpriority"=>{
+            // rdi=which (0=PROCESS,1=PGRP,2=USER), rsi=who (0..INT_MAX, full
+            // i64 validated before the syscall: no 64->32 truncation). Raw
+            // success is 20-nice in [1,40]; errno interval [-4095,-1] passes
+            // through verbatim; any other value (0, >40, negative non-errno)
+            // is -EIO. EINTR retries.
+            c.b(&[72,133,255]);
+            c.branch(&[15,136],"bad");
+            c.b(&[72,131,255,2]);
+            c.branch(&[15,135],"bad");
+            c.b(&[72,133,246]);
+            c.branch(&[15,136],"bad");
+            c.b(&[72,129,254,255,255,255,127]);
+            c.branch(&[15,135],"bad");
+            c.label("retry");
+            c.b(&[184,140,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,131,248,1]);
+            c.branch(&[15,130],"eio");
+            c.b(&[72,131,248,40]);
+            c.branch(&[15,135],"eio");
+            c.b(&[195]);
+            c.label("eio");
+            c.b(&[72,199,192,251,255,255,255,195]);
+            c.label("done");
+            c.b(&[195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
+        },
+        "__rt_host_ioprio_get"=>{
+            // rdi=which (1=PROCESS,2=PGRP,3=USER), rsi=who (0..INT_MAX
+            // validated on the full i64). Kernel returns the packed ioprio
+            // (class bits 13..15, hint bits 3..12, level bits 0..2). Valid
+            // successes: raw==0 (IOPRIO_CLASS_NONE, unset PROCESS target or
+            // aggregate with nothing set), or class 1..3 with the hint zero
+            // unless class==Idle(3). Bits above 15, classes 4..7, NONE with
+            // nonzero data, and nonzero hint for non-Idle classes are -EIO.
+            // Errno interval [-4095,-1] passes through. EINTR retries.
+            c.b(&[72,131,255,1]);
+            c.branch(&[15,130],"bad");
+            c.b(&[72,131,255,3]);
+            c.branch(&[15,135],"bad");
+            c.b(&[72,133,246]);
+            c.branch(&[15,136],"bad");
+            c.b(&[72,129,254,255,255,255,127]);
+            c.branch(&[15,135],"bad");
+            c.label("retry");
+            c.b(&[184,252,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,133,192]);
+            c.branch(&[15,136],"eio");
+            c.b(&[72,61,255,255,0,0]);
+            c.branch(&[15,135],"eio");
+            c.b(&[72,137,194,72,193,234,13,72,131,226,7,72,131,250,3]);
+            c.branch(&[15,135],"eio");
+            c.b(&[72,133,210]);
+            c.branch(&[15,133],"hintcheck");
+            c.b(&[72,133,192]);
+            c.branch(&[15,133],"eio");
+            c.b(&[195]);
+            c.label("hintcheck");
+            c.b(&[72,137,193,72,193,233,3,72,129,225,255,3,0,0,72,133,201]);
+            c.branch(&[15,132],"done");
+            c.b(&[72,131,250,3]);
+            c.branch(&[15,133],"eio");
+            c.b(&[195]);
+            c.label("eio");
+            c.b(&[72,199,192,251,255,255,255,195]);
+            c.label("done");
+            c.b(&[195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
+        },
+        "__rt_host_sched_getscheduler"=>{
+            // rdi=pid (0..INT_MAX, full i64). Kernel returns policy (bits
+            // 0..2) ORed with SCHED_RESET_ON_FORK (0x40000000). The full
+            // word is validated: any bit outside 0x40000007, or a policy
+            // code outside {0,1,2,3,5,6}, is -EIO (masking alone is not
+            // validation: raw 65536 must not decode as policy 0). Errno
+            // interval [-4095,-1] passes through. EINTR retries.
+            c.b(&[72,133,255]);
+            c.branch(&[15,136],"bad");
+            c.b(&[72,129,255,255,255,255,127]);
+            c.branch(&[15,135],"bad");
+            c.label("retry");
+            c.b(&[184,145,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,137,193,72,129,225,248,255,255,191,72,133,201]);
+            c.branch(&[15,133],"eio");
+            c.b(&[72,137,193,72,131,225,7,72,131,249,6]);
+            c.branch(&[15,135],"eio");
+            c.b(&[72,131,249,4]);
+            c.branch(&[15,132],"eio");
+            c.b(&[195]);
+            c.label("eio");
+            c.b(&[72,199,192,251,255,255,255,195]);
+            c.label("done");
+            c.b(&[195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
+        },
+        "__rt_host_sched_get_priority_min"=>{
+            // rdi=policy in {0,1,2,3,5,6} (else -EINVAL before syscall).
+            // Static kernel bound; errno interval [-4095,-1] passes through,
+            // negative non-errno is -EIO. EINTR retries.
+            c.b(&[72,131,255,6]);
+            c.branch(&[15,135],"bad");
+            c.b(&[72,131,255,4]);
+            c.branch(&[15,132],"bad");
+            c.label("retry");
+            c.b(&[184,147,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,133,192]);
+            c.branch(&[15,136],"eio");
+            c.b(&[195]);
+            c.label("eio");
+            c.b(&[72,199,192,251,255,255,255,195]);
+            c.label("done");
+            c.b(&[195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
+        },
+        "__rt_host_sched_get_priority_max"=>{
+            // rdi=policy in {0,1,2,3,5,6} (else -EINVAL before syscall).
+            // Static kernel bound; errno interval [-4095,-1] passes through,
+            // negative non-errno is -EIO. EINTR retries.
+            c.b(&[72,131,255,6]);
+            c.branch(&[15,135],"bad");
+            c.b(&[72,131,255,4]);
+            c.branch(&[15,132],"bad");
+            c.label("retry");
+            c.b(&[184,146,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,133,192]);
+            c.branch(&[15,136],"eio");
+            c.b(&[195]);
+            c.label("eio");
+            c.b(&[72,199,192,251,255,255,255,195]);
+            c.label("done");
+            c.b(&[195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
+        },
+        "__rt_host_sched_getparam"=>{
+            // rdi=pid, rsi=caller buffer, rdx=capacity (>=8: the helper
+            // stages and copies a full qword; the kernel writes only the
+            // 4-byte priority). Private staging is zeroed on every attempt;
+            // copied only on rax==0 success. Errno interval passes through,
+            // other nonzero is -EIO. EINTR retries. pid parked on stack,
+            // destination in r14 (push/pop).
+            c.b(&[72,133,255]);
+            c.branch(&[15,136],"bad");
+            c.b(&[72,129,255,255,255,255,127]);
+            c.branch(&[15,135],"bad");
+            c.b(&[72,131,250,8]);
+            c.branch(&[15,130],"bad");
+            c.b(&[65,86,73,137,246,72,131,236,16,72,137,60,36]);
+            c.label("retry");
+            c.b(&[72,199,68,36,8,0,0,0,0,72,139,60,36,72,141,116,36,8,184,143,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,133,192]);
+            c.branch(&[15,132],"got");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,199,192,251,255,255,255]);
+            c.branch(&[233],"done");
+            c.label("got");
+            c.b(&[72,139,68,36,8,73,137,6,49,192]);
+            c.label("done");
+            c.b(&[72,131,196,16,65,94,195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
+        },
+        "__rt_host_sched_rr_get_interval"=>{
+            // rdi=pid, rsi=caller buffer, rdx=capacity (>=16). Private
+            // 16-byte timespec staging zeroed on every attempt; copied only
+            // on rax==0 success. Errno interval passes through, other
+            // nonzero is -EIO. EINTR retries. pid parked, dest in r14.
+            c.b(&[72,133,255]);
+            c.branch(&[15,136],"bad");
+            c.b(&[72,129,255,255,255,255,127]);
+            c.branch(&[15,135],"bad");
+            c.b(&[72,131,250,16]);
+            c.branch(&[15,130],"bad");
+            c.b(&[65,86,73,137,246,72,131,236,24,72,137,60,36]);
+            c.label("retry");
+            c.b(&[72,199,68,36,8,0,0,0,0,72,199,68,36,16,0,0,0,0,72,139,60,36,72,141,116,36,8,184,148,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,133,192]);
+            c.branch(&[15,132],"got");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,199,192,251,255,255,255]);
+            c.branch(&[233],"done");
+            c.label("got");
+            c.b(&[72,139,68,36,8,73,137,6,72,139,68,36,16,73,137,70,8,49,192]);
+            c.branch(&[233],"done");
+            c.label("done");
+            c.b(&[72,131,196,24,65,94,195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
+        },
+        "__rt_host_sched_getattr"=>{
+            // rdi=pid, rsi=caller buffer, rdx=capacity (>=56). Private
+            // 56-byte sched_attr staging ZEROED on every attempt (incl.
+            // EINTR retries) — deliberately no size=56 preset in the
+            // buffer: the syscall size argument (rdx=56) is separate, and
+            // the kernel writes the reported size into bytes 0..4 on
+            // success, so a fabricated no-write success leaves size==0 for
+            // the facade to reject. Copied only on rax==0 success; errno
+            // interval passes through, other nonzero is -EIO. pid parked
+            // on stack, destination in r14 (push/pop).
+            c.b(&[72,133,255]);
+            c.branch(&[15,136],"bad");
+            c.b(&[72,129,255,255,255,255,127]);
+            c.branch(&[15,135],"bad");
+            c.b(&[72,131,250,56]);
+            c.branch(&[15,130],"bad");
+            c.b(&[65,86,73,137,246,72,131,236,64,72,137,124,36,56]);
+            c.label("retry");
+            c.b(&[49,201]);
+            c.label("zloop");
+            c.b(&[72,199,4,12,0,0,0,0,72,131,193,8,72,131,249,56]);
+            c.branch(&[15,130],"zloop");
+            c.b(&[72,139,124,36,56,72,137,230,186,56,0,0,0,69,49,210,184,59,1,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,133,192]);
+            c.branch(&[15,132],"got");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,199,192,251,255,255,255]);
+            c.branch(&[233],"done");
+            c.label("got");
+            c.b(&[49,201]);
+            c.label("cloop");
+            c.b(&[72,139,4,12,73,137,4,14,72,131,193,8,72,131,249,56]);
+            c.branch(&[15,130],"cloop");
+            c.b(&[49,192]);
+            c.label("done");
+            c.b(&[72,131,196,64,65,94,195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
+        },
+        "__rt_host_capget"=>{
+            // rdi=pid, rsi=caller buffer, rdx=capacity (>=32). Private
+            // 32-byte staging: header {version=0x20080522 (V3), pid} + two
+            // data words ZEROED on every attempt. Copied only on rax==0
+            // success; errno interval passes through, other nonzero -EIO.
+            // EINTR retries. pid parked (dword), dest in r14.
+            c.b(&[72,133,255]);
+            c.branch(&[15,136],"bad");
+            c.b(&[72,129,255,255,255,255,127]);
+            c.branch(&[15,135],"bad");
+            c.b(&[72,131,250,32]);
+            c.branch(&[15,130],"bad");
+            c.b(&[65,86,73,137,246,72,131,236,40,137,124,36,32]);
+            c.label("retry");
+            c.b(&[199,4,36,34,5,8,32,139,124,36,32,137,124,36,4,72,199,68,36,8,0,0,0,0,72,199,68,36,16,0,0,0,0,72,199,68,36,24,0,0,0,0,72,137,231,72,141,116,36,8,184,125,0,0,0,15,5,72,131,248,252]);
+            c.branch(&[15,132],"retry");
+            c.b(&[72,133,192]);
+            c.branch(&[15,132],"got");
+            c.b(&[72,137,193,72,129,193,255,15,0,0,72,129,249,254,15,0,0]);
+            c.branch(&[15,134],"done");
+            c.b(&[72,199,192,251,255,255,255]);
+            c.branch(&[233],"done");
+            c.label("got");
+            c.b(&[72,139,4,36,73,137,6,72,139,68,36,8,73,137,70,8,72,139,68,36,16,73,137,70,16,72,139,68,36,24,73,137,70,24,49,192]);
+            c.label("done");
+            c.b(&[72,131,196,40,65,94,195]);
+            c.label("bad");
+            c.b(&[72,199,192,234,255,255,255,195]);
+        },
+        "__rt_host_identity" => {
+            // rdi = closed kind word:0 uid,1 euid,2 gid,3 egid,4 ppid,
+            //5 tid,6 pgrp. Every member is a no-argument identity query
+            // the kernel always answers; the kind word has no kernel
+            // counterpart, so it is range-checked locally and an unknown
+            // kind returns -EINVAL before any syscall.
+            c.b(&[0x48,0x83,0xff,0]);c.branch(&[0x0f,0x85],"k1"); // cmp rdi,0; jne
+            c.b(&[0xb8,102,0,0,0,0x0f,0x05,0xc3]); // getuid
+            c.label("k1");
+            c.b(&[0x48,0x83,0xff,1]);c.branch(&[0x0f,0x85],"k2");
+            c.b(&[0xb8,107,0,0,0,0x0f,0x05,0xc3]); // geteuid
+            c.label("k2");
+            c.b(&[0x48,0x83,0xff,2]);c.branch(&[0x0f,0x85],"k3");
+            c.b(&[0xb8,104,0,0,0,0x0f,0x05,0xc3]); // getgid
+            c.label("k3");
+            c.b(&[0x48,0x83,0xff,3]);c.branch(&[0x0f,0x85],"k4");
+            c.b(&[0xb8,108,0,0,0,0x0f,0x05,0xc3]); // getegid
+            c.label("k4");
+            c.b(&[0x48,0x83,0xff,4]);c.branch(&[0x0f,0x85],"k5");
+            c.b(&[0xb8,110,0,0,0,0x0f,0x05,0xc3]); // getppid
+            c.label("k5");
+            c.b(&[0x48,0x83,0xff,5]);c.branch(&[0x0f,0x85],"k6");
+            c.b(&[0xb8,186,0,0,0,0x0f,0x05,0xc3]); // gettid
+            c.label("k6");
+            c.b(&[0x48,0x83,0xff,6]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0xb8,111,0,0,0,0x0f,0x05,0xc3]); // getpgrp
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -EINVAL
+        },
+        "__rt_host_session_query" => {
+            // rdi = kind (0 getpgid,1 getsid), rsi = pid; both words
+            // are validated locally before any syscall: kind must be0
+            // or1 (121 +3*kind selects121 getpgid /124 getsid) and pid
+            // must lie in the full range0..=INT_MAX. pid_t is a signed
+            // 32-bit value, so the kernel silently truncates anything
+            // outside that window on BOTH signs: a wide positive (2^32)
+            // truncates to0 = self, a wide negative (-2^32) also
+            // truncates to0 = self and -2^32+live_pid resolves that
+            // live pid, and an in-range negative such as -1 resolves
+            // nothing (kernel ESRCH, not EINVAL). Every out-of-window
+            // value is therefore rejected here with -EINVAL and no
+            // syscall: this source-callable helper has no negative-pid
+            // contract at all.
+            c.b(&[0x48,0x83,0xff,1]);c.branch(&[0x0f,0x87],"invalid"); // kind<=1
+            c.b(&[0x48,0x83,0xfe,0]);c.branch(&[0x0f,0x8c],"invalid"); // pid>=0 (signed)
+            c.b(&[0x48,0x81,0xfe,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x8f],"invalid"); // pid<=INT_MAX
+            c.b(&[0x69,0xc7,3,0,0,0]); // imul eax,edi,3
+            c.b(&[0x83,0xc0,121]); // eax =121 +3*kind
+            c.b(&[0x48,0x89,0xf7]); // rdi = pid
+            c.b(&[0x0f,0x05,0xc3]); // syscall; ret
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -EINVAL
+        },
+        "__rt_host_res_ids" => {
+            // rdi = kind (0 getresuid,1 getresgid), rsi = buffer, rdx =
+            // capacity. The kernel writes three32-bit ids through three
+            // pointers; all three are derived from the one checked buffer
+            // (buf, buf+4, buf+8), which must be exactly12 bytes so a
+            // forged slice cannot narrow or widen the writes. Success is0.
+            c.b(&[0x48,0x83,0xff,1]);c.branch(&[0x0f,0x87],"invalid"); // kind<=1
+            c.b(&[0x48,0x81,0xfa,12,0,0,0]);c.branch(&[0x0f,0x85],"invalid"); // len==12
+            c.b(&[0x8d,0x44,0x3f,118]); // lea eax,[rdi+rdi+118] (118/120); mod01 carries the disp8
+            c.b(&[0x48,0x89,0xf7]); // rdi = buf
+            c.b(&[0x48,0x8d,0x76,4]); // lea rsi,[rsi+4]
+            c.b(&[0x48,0x8d,0x57,8]); // lea rdx,[rdi+8]
+            c.b(&[0x0f,0x05,0xc3]); // syscall; ret
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -EINVAL
+        },
+        "__rt_host_groups_count" => {
+            // getgroups(0, NULL): the kernel returns the supplementary
+            // set size and writes nothing; with a null list no EFAULT
+            // path exists. A negative result is impossible for this
+            // shape and is still propagated by the facade.
+            c.b(&[0x31,0xff,0x31,0xf6]); // xor edi,edi; xor esi,esi
+            c.b(&[0xb8,115,0,0,0,0x0f,0x05,0xc3]); // getgroups; ret
+        },
+        "__rt_host_groups" => {
+            // rdi = gid slots, rsi = buffer, rdx = capacity(bytes). The
+            // kernel copies ngroups*4 bytes when ngroups<=slots and
+            // returns EINVAL otherwise, so the real protection against a
+            // forged slot count is slots <= capacity/4: checked without
+            // multiplication, so a huge slot count cannot wrap past the
+            // comparison. Negative slots are EINVAL locally, matching
+            // the kernel.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"invalid"); // slots<0
+            c.b(&[0x48,0x89,0xd0,0x48,0xc1,0xe8,2]); // rax = capacity/4
+            c.b(&[0x48,0x39,0xc7]);c.branch(&[0x0f,0x87],"invalid"); // slots<=cap/4
+            c.b(&[0xb8,115,0,0,0,0x0f,0x05,0xc3]); // getgroups; ret
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -EINVAL
+        },
+        "__rt_host_rlimit" => {
+            // rdi = resource, rsi = buffer, rdx = capacity(16). Issues
+            // prlimit64(pid0, resource, new_limit = NULL, old = buffer):
+            // the new-limit pointer is hard-wired to NULL, so this path
+            // can only read limits - no setter exists behind it. The
+            // resource word is closed to0..15 with the kernel's own
+            // EINVAL, and the buffer must be exactly16 bytes.
+            c.b(&[0x48,0x81,0xff,15,0,0,0]);c.branch(&[0x0f,0x87],"invalid"); // resource<=15
+            c.b(&[0x48,0x81,0xfa,16,0,0,0]);c.branch(&[0x0f,0x85],"invalid"); // len==16
+            c.b(&[0x48,0x89,0xf1]); // rcx = old ptr
+            c.b(&[0x49,0x89,0xca]); // r10 = old ptr (4th syscall arg lives in r10, not rcx)
+            c.b(&[0x31,0xd2]); // rdx = NULL new limit
+            c.b(&[0x48,0x89,0xfe]); // rsi = resource
+            c.b(&[0x31,0xff]); // rdi = pid0 (self)
+            c.b(&[0xb8,46,1,0,0]); // mov eax,302 (prlimit64)
+            c.b(&[0x0f,0x05,0xc3]); // syscall; ret
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -EINVAL
+        },
+        "__rt_host_rusage" => {
+            // rdi = who (only0 RUSAGE_SELF is accepted), rsi = buffer,
+            // rdx = capacity(144). The kernel copy-out of struct rusage
+            // on x86-64 is a fixed144 bytes (BSD Reno layout with the
+            // always-zero ixrss/idrss/isrss slots), so a smaller buffer
+            // would be overrun by the kernel; a forged wider slice is
+            // rejected instead of being handed to the kernel.
+            // RUSAGE_CHILDREN is deliberately not expressible: it
+            // depends on reaping order. Success is0.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x85],"invalid"); // who==0
+            c.b(&[0x48,0x81,0xfa,144,0,0,0]);c.branch(&[0x0f,0x85],"invalid"); // len==144
+            c.b(&[0xb8,98,0,0,0,0x0f,0x05,0xc3]); // getrusage (98); ret
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -EINVAL
         },
         "__rt_host_eventfd_open"=>{
@@ -1123,6 +2597,260 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.b(&[0x48,0x83,0xc4,32,0xc3]);
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
         }
+        "__rt_host_socket_sendmsg" => {
+            // rdi=fd, rsi/rdx=first ptr/len, rcx/r8=second ptr/len, r9=flags
+            // (sendmsg). Private zeroed iovec[2] + msghdr (56B) on stack:
+            // msg_name=NULL, namelen=0, msg_iov=iovec, iovlen=2, control=
+            // NULL, controllen=0, msg_flags=0. Flags closed to the send
+            // subset 0xC840 (DONTWAIT|CONFIRM|NOSIGNAL|MORE) before any
+            // stack use. EINTR retried with fully reloaded arguments
+            // (-EINTR means zero bytes moved). Out-of-interval negative
+            // results normalize to -EIO; the facade shape-checks the count.
+            c.b(&[72,129,255,255,255,255,127]); // cmp    rdi,0x7fffffff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     ce <invalid>
+            c.b(&[77,133,201]); // test   r9,r9
+            c.branch(&[0x0f,0x88],"invalid"); // js     ce <invalid>
+            c.b(&[68,137,200]); // mov    eax,r9d
+            c.b(&[37,191,55,255,255]); // and    eax,0xffff37bf
+            c.branch(&[0x0f,0x85],"invalid"); // jne    ce <invalid>
+            c.b(&[72,129,236,136,0,0,0]); // sub    rsp,0x88
+            c.b(&[72,137,116,36,88]); // mov    QWORD PTR [rsp+0x58],rsi
+            c.b(&[72,137,84,36,96]); // mov    QWORD PTR [rsp+0x60],rdx
+            c.b(&[72,137,76,36,104]); // mov    QWORD PTR [rsp+0x68],rcx
+            c.b(&[76,137,68,36,112]); // mov    QWORD PTR [rsp+0x70],r8
+            c.b(&[76,137,76,36,120]); // mov    QWORD PTR [rsp+0x78],r9
+            c.b(&[72,137,188,36,128,0,0,0]); // mov    QWORD PTR [rsp+0x80],rdi
+            c.b(&[49,192]); // xor    eax,eax
+            c.b(&[72,141,60,36]); // lea    rdi,[rsp]
+            c.b(&[185,88,0,0,0]); // mov    ecx,0x58
+            c.b(&[252]); // cld
+            c.b(&[243,170]); // rep stos BYTE PTR es:[rdi],al
+            c.b(&[72,139,68,36,88]); // mov    rax,QWORD PTR [rsp+0x58]
+            c.b(&[72,137,4,36]); // mov    QWORD PTR [rsp],rax
+            c.b(&[72,139,68,36,96]); // mov    rax,QWORD PTR [rsp+0x60]
+            c.b(&[72,137,68,36,8]); // mov    QWORD PTR [rsp+0x8],rax
+            c.b(&[72,139,68,36,104]); // mov    rax,QWORD PTR [rsp+0x68]
+            c.b(&[72,137,68,36,16]); // mov    QWORD PTR [rsp+0x10],rax
+            c.b(&[72,139,68,36,112]); // mov    rax,QWORD PTR [rsp+0x70]
+            c.b(&[72,137,68,36,24]); // mov    QWORD PTR [rsp+0x18],rax
+            c.b(&[72,141,4,36]); // lea    rax,[rsp]
+            c.b(&[72,137,68,36,48]); // mov    QWORD PTR [rsp+0x30],rax
+            c.b(&[72,199,68,36,56,2,0,0,0]); // mov    QWORD PTR [rsp+0x38],0x2
+            c.label("invoke");
+            c.b(&[72,139,188,36,128,0,0,0]); // mov    rdi,QWORD PTR [rsp+0x80]
+            c.b(&[72,141,116,36,32]); // lea    rsi,[rsp+0x20]
+            c.b(&[72,139,84,36,120]); // mov    rdx,QWORD PTR [rsp+0x78]
+            c.b(&[184,46,0,0,0]); // mov    eax,0x2e
+            c.b(&[15,5]); // syscall
+            c.b(&[72,131,248,252]); // cmp    rax,0xfffffffffffffffc
+            c.branch(&[0x0f,0x84],"invoke"); // je     93 <invoke>
+            c.b(&[72,133,192]); // test   rax,rax
+            c.branch(&[0x0f,0x89],"done"); // jns    c6 <done>
+            c.b(&[72,61,1,240,255,255]); // cmp    rax,0xfffffffffffff001
+            c.branch(&[0x0f,0x8d],"done"); // jge    c6 <done>
+            c.b(&[72,199,192,251,255,255,255]); // mov    rax,0xfffffffffffffffb
+            c.label("done");
+            c.b(&[72,129,196,136,0,0,0]); // add    rsp,0x88
+            c.b(&[195]); // ret
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
+        "__rt_host_socket_recvmsg" => {
+            // recvmsg twin of __rt_host_socket_sendmsg with the receive
+            // flag subset 0x162 (DONTWAIT|PEEK|TRUNC|WAITALL). msg_flags
+            // written by the kernel into the private msghdr is discarded.
+            c.b(&[72,129,255,255,255,255,127]); // cmp    rdi,0x7fffffff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     ce <invalid>
+            c.b(&[77,133,201]); // test   r9,r9
+            c.branch(&[0x0f,0x88],"invalid"); // js     ce <invalid>
+            c.b(&[68,137,200]); // mov    eax,r9d
+            c.b(&[37,157,254,255,255]); // and    eax,0xfffffe9d
+            c.branch(&[0x0f,0x85],"invalid"); // jne    ce <invalid>
+            c.b(&[72,129,236,136,0,0,0]); // sub    rsp,0x88
+            c.b(&[72,137,116,36,88]); // mov    QWORD PTR [rsp+0x58],rsi
+            c.b(&[72,137,84,36,96]); // mov    QWORD PTR [rsp+0x60],rdx
+            c.b(&[72,137,76,36,104]); // mov    QWORD PTR [rsp+0x68],rcx
+            c.b(&[76,137,68,36,112]); // mov    QWORD PTR [rsp+0x70],r8
+            c.b(&[76,137,76,36,120]); // mov    QWORD PTR [rsp+0x78],r9
+            c.b(&[72,137,188,36,128,0,0,0]); // mov    QWORD PTR [rsp+0x80],rdi
+            c.b(&[49,192]); // xor    eax,eax
+            c.b(&[72,141,60,36]); // lea    rdi,[rsp]
+            c.b(&[185,88,0,0,0]); // mov    ecx,0x58
+            c.b(&[252]); // cld
+            c.b(&[243,170]); // rep stos BYTE PTR es:[rdi],al
+            c.b(&[72,139,68,36,88]); // mov    rax,QWORD PTR [rsp+0x58]
+            c.b(&[72,137,4,36]); // mov    QWORD PTR [rsp],rax
+            c.b(&[72,139,68,36,96]); // mov    rax,QWORD PTR [rsp+0x60]
+            c.b(&[72,137,68,36,8]); // mov    QWORD PTR [rsp+0x8],rax
+            c.b(&[72,139,68,36,104]); // mov    rax,QWORD PTR [rsp+0x68]
+            c.b(&[72,137,68,36,16]); // mov    QWORD PTR [rsp+0x10],rax
+            c.b(&[72,139,68,36,112]); // mov    rax,QWORD PTR [rsp+0x70]
+            c.b(&[72,137,68,36,24]); // mov    QWORD PTR [rsp+0x18],rax
+            c.b(&[72,141,4,36]); // lea    rax,[rsp]
+            c.b(&[72,137,68,36,48]); // mov    QWORD PTR [rsp+0x30],rax
+            c.b(&[72,199,68,36,56,2,0,0,0]); // mov    QWORD PTR [rsp+0x38],0x2
+            c.label("invoke");
+            c.b(&[72,139,188,36,128,0,0,0]); // mov    rdi,QWORD PTR [rsp+0x80]
+            c.b(&[72,141,116,36,32]); // lea    rsi,[rsp+0x20]
+            c.b(&[72,139,84,36,120]); // mov    rdx,QWORD PTR [rsp+0x78]
+            c.b(&[184,47,0,0,0]); // mov    eax,0x2f
+            c.b(&[15,5]); // syscall
+            c.b(&[72,131,248,252]); // cmp    rax,0xfffffffffffffffc
+            c.branch(&[0x0f,0x84],"invoke"); // je     93 <invoke>
+            c.b(&[72,133,192]); // test   rax,rax
+            c.branch(&[0x0f,0x89],"done"); // jns    c6 <done>
+            c.b(&[72,61,1,240,255,255]); // cmp    rax,0xfffffffffffff001
+            c.branch(&[0x0f,0x8d],"done"); // jge    c6 <done>
+            c.b(&[72,199,192,251,255,255,255]); // mov    rax,0xfffffffffffffffb
+            c.label("done");
+            c.b(&[72,129,196,136,0,0,0]); // add    rsp,0x88
+            c.b(&[195]); // ret
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
+        "__rt_host_socket_sendmmsg" => {
+            // rdi=fd, rsi/rdx=first slice ptr/len, rcx/r8=second slice
+            // ptr/len, r9=closed send flag bits (sendmmsg: two messages,
+            // one iovec each). Private zeroed iovec[2] + mmsghdr[2] (56B
+            // msghdr + msg_len each). EINTR retried; the kernel reports a
+            // positive count instead whenever >=1 message moved, so -EINTR
+            // means zero progress. Counts outside 0..=2 -> -EIO.
+            c.b(&[72,129,255,255,255,255,127]); // cmp    rdi,0x7fffffff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     107 <invalid>
+            c.b(&[77,133,201]); // test   r9,r9
+            c.branch(&[0x0f,0x88],"invalid"); // js     107 <invalid>
+            c.b(&[68,137,200]); // mov    eax,r9d
+            c.b(&[37,191,55,255,255]); // and    eax,0xffff37bf
+            c.branch(&[0x0f,0x85],"invalid"); // jne    107 <invalid>
+            c.b(&[72,129,236,208,0,0,0]); // sub    rsp,0xd0
+            c.b(&[72,137,180,36,160,0,0,0]); // mov    QWORD PTR [rsp+0xa0],rsi
+            c.b(&[72,137,148,36,168,0,0,0]); // mov    QWORD PTR [rsp+0xa8],rdx
+            c.b(&[72,137,140,36,176,0,0,0]); // mov    QWORD PTR [rsp+0xb0],rcx
+            c.b(&[76,137,132,36,184,0,0,0]); // mov    QWORD PTR [rsp+0xb8],r8
+            c.b(&[76,137,140,36,192,0,0,0]); // mov    QWORD PTR [rsp+0xc0],r9
+            c.b(&[72,137,188,36,200,0,0,0]); // mov    QWORD PTR [rsp+0xc8],rdi
+            c.b(&[49,192]); // xor    eax,eax
+            c.b(&[72,141,60,36]); // lea    rdi,[rsp]
+            c.b(&[185,160,0,0,0]); // mov    ecx,0xa0
+            c.b(&[252]); // cld
+            c.b(&[243,170]); // rep stos BYTE PTR es:[rdi],al
+            c.b(&[72,139,132,36,160,0,0,0]); // mov    rax,QWORD PTR [rsp+0xa0]
+            c.b(&[72,137,4,36]); // mov    QWORD PTR [rsp],rax
+            c.b(&[72,139,132,36,168,0,0,0]); // mov    rax,QWORD PTR [rsp+0xa8]
+            c.b(&[72,137,68,36,8]); // mov    QWORD PTR [rsp+0x8],rax
+            c.b(&[72,139,132,36,176,0,0,0]); // mov    rax,QWORD PTR [rsp+0xb0]
+            c.b(&[72,137,68,36,16]); // mov    QWORD PTR [rsp+0x10],rax
+            c.b(&[72,139,132,36,184,0,0,0]); // mov    rax,QWORD PTR [rsp+0xb8]
+            c.b(&[72,137,68,36,24]); // mov    QWORD PTR [rsp+0x18],rax
+            c.b(&[72,141,4,36]); // lea    rax,[rsp]
+            c.b(&[72,137,68,36,48]); // mov    QWORD PTR [rsp+0x30],rax
+            c.b(&[72,199,68,36,56,1,0,0,0]); // mov    QWORD PTR [rsp+0x38],0x1
+            c.b(&[72,141,68,36,16]); // lea    rax,[rsp+0x10]
+            c.b(&[72,137,68,36,112]); // mov    QWORD PTR [rsp+0x70],rax
+            c.b(&[72,199,68,36,120,1,0,0,0]); // mov    QWORD PTR [rsp+0x78],0x1
+            c.label("invoke");
+            c.b(&[72,139,188,36,200,0,0,0]); // mov    rdi,QWORD PTR [rsp+0xc8]
+            c.b(&[72,141,116,36,32]); // lea    rsi,[rsp+0x20]
+            c.b(&[186,2,0,0,0]); // mov    edx,0x2
+            c.b(&[76,139,148,36,192,0,0,0]); // mov    r10,QWORD PTR [rsp+0xc0]
+            c.b(&[184,51,1,0,0]); // mov    eax,0x133
+            c.b(&[15,5]); // syscall
+            c.b(&[72,131,248,252]); // cmp    rax,0xfffffffffffffffc
+            c.branch(&[0x0f,0x84],"invoke"); // je     c1 <invoke>
+            c.b(&[72,61,1,240,255,255]); // cmp    rax,0xfffffffffffff001
+            c.branch(&[0x0f,0x8c],"bad"); // jl     fe <bad>
+            c.b(&[72,131,248,2]); // cmp    rax,0x2
+            c.branch(&[0x0f,0x8f],"bad"); // jg     fe <bad>
+            c.label("done");
+            c.b(&[72,129,196,208,0,0,0]); // add    rsp,0xd0
+            c.b(&[195]); // ret
+            c.label("bad");
+            c.b(&[72,199,192,251,255,255,255]); // mov    rax,0xfffffffffffffffb
+            c.branch(&[0xe9],"done"); // jmp    f6 <done>
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
+        "__rt_host_socket_recvmmsg" => {
+            // rdi=fd, rsi/rdx + rcx/r8 = the two message slices, r9/r10 =
+            // record ptr/len (>=12B): [flags u32 caller-written][len0 u32]
+            // [len1 u32] (recvmmsg, timeout=NULL). Flags are validated
+            // against the receive subset from the record itself. The lens
+            // words are zeroed before every attempt and filled from the
+            // private mmsghdr msg_len words only on a validated 0..=2
+            // count; error returns publish nothing.
+            c.b(&[72,129,255,255,255,255,127]); // cmp    rdi,0x7fffffff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     149 <invalid>
+            c.b(&[73,131,250,12]); // cmp    r10,0xc
+            c.branch(&[0x0f,0x82],"invalid"); // jb     149 <invalid>
+            c.b(&[65,139,1]); // mov    eax,DWORD PTR [r9]
+            c.b(&[133,192]); // test   eax,eax
+            c.branch(&[0x0f,0x88],"invalid"); // js     149 <invalid>
+            c.b(&[37,157,254,255,255]); // and    eax,0xfffffe9d
+            c.branch(&[0x0f,0x85],"invalid"); // jne    149 <invalid>
+            c.b(&[72,129,236,216,0,0,0]); // sub    rsp,0xd8
+            c.b(&[72,137,180,36,160,0,0,0]); // mov    QWORD PTR [rsp+0xa0],rsi
+            c.b(&[72,137,148,36,168,0,0,0]); // mov    QWORD PTR [rsp+0xa8],rdx
+            c.b(&[72,137,140,36,176,0,0,0]); // mov    QWORD PTR [rsp+0xb0],rcx
+            c.b(&[76,137,132,36,184,0,0,0]); // mov    QWORD PTR [rsp+0xb8],r8
+            c.b(&[76,137,140,36,192,0,0,0]); // mov    QWORD PTR [rsp+0xc0],r9
+            c.b(&[65,139,1]); // mov    eax,DWORD PTR [r9] (reload unmasked flags: validation AND destroyed eax)
+            c.b(&[72,137,132,36,200,0,0,0]); // mov    QWORD PTR [rsp+0xc8],rax
+            c.b(&[72,137,188,36,208,0,0,0]); // mov    QWORD PTR [rsp+0xd0],rdi
+            c.b(&[49,192]); // xor    eax,eax
+            c.b(&[72,141,60,36]); // lea    rdi,[rsp]
+            c.b(&[185,160,0,0,0]); // mov    ecx,0xa0
+            c.b(&[252]); // cld
+            c.b(&[243,170]); // rep stos BYTE PTR es:[rdi],al
+            c.b(&[72,139,132,36,160,0,0,0]); // mov    rax,QWORD PTR [rsp+0xa0]
+            c.b(&[72,137,4,36]); // mov    QWORD PTR [rsp],rax
+            c.b(&[72,139,132,36,168,0,0,0]); // mov    rax,QWORD PTR [rsp+0xa8]
+            c.b(&[72,137,68,36,8]); // mov    QWORD PTR [rsp+0x8],rax
+            c.b(&[72,139,132,36,176,0,0,0]); // mov    rax,QWORD PTR [rsp+0xb0]
+            c.b(&[72,137,68,36,16]); // mov    QWORD PTR [rsp+0x10],rax
+            c.b(&[72,139,132,36,184,0,0,0]); // mov    rax,QWORD PTR [rsp+0xb8]
+            c.b(&[72,137,68,36,24]); // mov    QWORD PTR [rsp+0x18],rax
+            c.b(&[72,141,4,36]); // lea    rax,[rsp]
+            c.b(&[72,137,68,36,48]); // mov    QWORD PTR [rsp+0x30],rax
+            c.b(&[72,199,68,36,56,1,0,0,0]); // mov    QWORD PTR [rsp+0x38],0x1
+            c.b(&[72,141,68,36,16]); // lea    rax,[rsp+0x10]
+            c.b(&[72,137,68,36,112]); // mov    QWORD PTR [rsp+0x70],rax
+            c.b(&[72,199,68,36,120,1,0,0,0]); // mov    QWORD PTR [rsp+0x78],0x1
+            c.label("invoke");
+            c.b(&[72,139,188,36,192,0,0,0]); // mov    rdi,QWORD PTR [rsp+0xc0]
+            c.b(&[72,199,71,4,0,0,0,0]); // mov    QWORD PTR [rdi+0x4],0x0
+            c.b(&[72,139,188,36,208,0,0,0]); // mov    rdi,QWORD PTR [rsp+0xd0]
+            c.b(&[72,141,116,36,32]); // lea    rsi,[rsp+0x20]
+            c.b(&[186,2,0,0,0]); // mov    edx,0x2
+            c.b(&[76,139,148,36,200,0,0,0]); // mov    r10,QWORD PTR [rsp+0xc8]
+            c.b(&[77,49,192]); // xor    r8,r8
+            c.b(&[184,43,1,0,0]); // mov    eax,0x12b
+            c.b(&[15,5]); // syscall
+            c.b(&[72,131,248,252]); // cmp    rax,0xfffffffffffffffc
+            c.branch(&[0x0f,0x84],"invoke"); // je     d2 <invoke>
+            c.b(&[72,61,1,240,255,255]); // cmp    rax,0xfffffffffffff001
+            c.branch(&[0x0f,0x8c],"bad"); // jl     140 <bad>
+            c.b(&[72,131,248,2]); // cmp    rax,0x2
+            c.branch(&[0x0f,0x8f],"bad"); // jg     140 <bad>
+            c.b(&[72,133,192]); // test   rax,rax
+            c.branch(&[0x0f,0x88],"done"); // js     138 <done>
+            c.b(&[72,139,188,36,192,0,0,0]); // mov    rdi,QWORD PTR [rsp+0xc0]
+            c.b(&[139,76,36,88]); // mov    ecx,DWORD PTR [rsp+0x58]
+            c.b(&[137,79,4]); // mov    DWORD PTR [rdi+0x4],ecx
+            c.b(&[139,140,36,152,0,0,0]); // mov    ecx,DWORD PTR [rsp+0x98]
+            c.b(&[137,79,8]); // mov    DWORD PTR [rdi+0x8],ecx
+            c.label("done");
+            c.b(&[72,129,196,216,0,0,0]); // add    rsp,0xd8
+            c.b(&[195]); // ret
+            c.label("bad");
+            c.b(&[72,199,192,251,255,255,255]); // mov    rax,0xfffffffffffffffb
+            c.branch(&[0xe9],"done"); // jmp    138 <done>
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
         "__rt_host_socket_send"|"__rt_host_socket_recv"=>{
             // fd=rdi, bytes=rsi, capacity=rdx, offset=rcx, count=r8.
             c.b(&[0x48,0x83,0xff,0]);c.branch(&[0x0f,0x8c],"invalid");
@@ -1139,7 +2867,7 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             }
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
         }
-        "__rt_page_advise"|"__rt_page_map"|"__rt_page_protect"|"__rt_page_unmap"|"__rt_page_len"|"__rt_page_read"|"__rt_page_write"=>return page_map(name),
+        "__rt_page_advise"|"__rt_page_map"|"__rt_page_protect"|"__rt_page_unmap"|"__rt_page_len"|"__rt_page_read"|"__rt_page_write"|"__rt_page_msync"|"__rt_page_mincore"|"__rt_page_mlock"|"__rt_page_mlock2"|"__rt_page_munlock"=>return page_map(name),
         // OwnedBuf ABI remains [word_count, zeroed payload...]. Each live
         // allocation has its own anonymous mapping; no bounded BSS pool.
         "__rt_owned_try_resize"=>{
@@ -1503,6 +3231,104 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff,0xc3]);
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
         }
+        "__rt_host_preadv"|"__rt_host_pwritev"|"__rt_host_preadv2"|"__rt_host_pwritev2"=>{
+            // rdi=fd, rsi/rdx = first ptr/len, rcx/r8 = second ptr/len,
+            // r9 = file offset, r10 = RWF bits on the *2 pair. The kernel
+            // takes the offset BY VALUE in r10, so the fd position never
+            // changes (sendfile private-offset discipline). A private
+            // iovec[2] lives on the stack; -EINTR restarts the whole
+            // call (offset-based, nothing can be duplicated — same
+            // contract as readv2/pread); short counts stay Ok(n) and 0
+            // past EOF is a valid Ok(0).
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"badfd");
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x4d,0x85,0xc9]);c.branch(&[0x0f,0x88],"bad"); // file offset >= 0
+            if name.ends_with("2") {
+                // Conservative RWF subset: only bits 0..3 may appear; the
+                // closed facade struct can never express anything else.
+                c.b(&[0x4c,0x89,0xd0]); // rax = r10 (flags)
+                c.b(&[0x48,0x81,0xe0,0xf0,0xff,0xff,0xff]); // and rax, ~15
+                c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"bad");
+            }
+            c.b(&[0x48,0x83,0xec,0x20]); // sub rsp,32
+            c.b(&[0x48,0x89,0x34,0x24]); // [rsp]=first ptr
+            c.b(&[0x48,0x89,0x54,0x24,8]); // [rsp+8]=first len
+            c.b(&[0x48,0x89,0x4c,0x24,16]); // [rsp+16]=second ptr
+            c.b(&[0x4c,0x89,0x44,0x24,24]); // [rsp+24]=second len
+            c.b(&[0x48,0x89,0xe6]); // rsi = iov
+            c.b(&[0xba,2,0,0,0]); // rdx = iovcnt 2
+            if name.ends_with("2") { c.b(&[0x4d,0x89,0xd0]); } // r8 = flags (from r10)
+            c.b(&[0x4d,0x89,0xca]); // r10 = file offset (from r9)
+            let nr=match name {"__rt_host_preadv"=>295,"__rt_host_pwritev"=>296,"__rt_host_preadv2"=>327,_=>328};
+            c.label("io");c.b(&[0xb8,nr as u8,(nr>>8) as u8,0,0,0x0f,0x05,0x48,0x83,0xf8,0xfc]);c.branch(&[0x0f,0x84],"io");
+            c.b(&[0x48,0x83,0xc4,0x20,0xc3]); // add rsp,32; ret
+            c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff,0xc3]);
+            c.label("bad");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_host_splice"=>{
+            // rdi=fd_in, rsi=input offset (-1 = advance the input
+            // position, >=0 = private offset word), rdx=fd_out,
+            // rcx=count, r8=flags. off_out is always NULL, so the
+            // output position advances by n while the input position
+            // follows only the explicit offset — the sendfile document.
+            // No EINTR restart; short transfers stay Ok(n). A broken
+            // destination raises SIGPIPE exactly like sendfile (no
+            // facade disposition change).
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"badfd");
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x88],"badfd");
+            c.b(&[0x48,0x81,0xfa,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x48,0x85,0xc9]);c.branch(&[0x0f,0x88],"bad"); // count >= 0
+            c.b(&[0x4c,0x89,0xc0]);c.b(&[0x48,0x81,0xe0,0xf8,0xff,0xff,0xff]);c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"bad"); // flags subset {0..7}
+            c.b(&[0x48,0x81,0xfe,0xff,0xff,0xff,0xff]);c.branch(&[0x0f,0x8c],"bad"); // offset >= -1
+            c.b(&[0x4d,0x89,0xc1]); // r9 = flags
+            c.b(&[0x49,0x89,0xc8]); // r8 = count
+            c.b(&[0x45,0x31,0xd2]); // r10 = 0 (off_out NULL)
+            c.b(&[0x48,0x83,0xfe,0xff]);c.branch(&[0x0f,0x84],"advance"); // sentinel -1
+            c.b(&[0x48,0x83,0xec,0x10]); // sub rsp,16
+            c.b(&[0x48,0x89,0x34,0x24]); // private offset word
+            c.b(&[0x48,0x89,0xe6]); // rsi = &offset
+            c.b(&[0xb8,0x13,0x01,0,0,0x0f,0x05]); // splice(275)
+            c.b(&[0x48,0x83,0xc4,0x10,0xc3]);
+            c.label("advance");c.b(&[0x31,0xf6]); // rsi = NULL
+            c.b(&[0xb8,0x13,0x01,0,0,0x0f,0x05,0xc3]);
+            c.label("bad");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_host_vmsplice"=>{
+            // rdi=fd, rsi=caller bytes, rdx=len, rcx=flags (NONBLOCK=2,
+            // GIFT=8 only). Private iovec[1]; the kernel READS the
+            // caller buffer. No EINTR restart — a pipe write wait is a
+            // blocking transfer under the flock contract.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"badfd");
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x48,0x89,0xc8]);c.b(&[0x48,0x81,0xe0,0xf5,0xff,0xff,0xff]);c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"bad"); // flags subset {2,8}
+            c.b(&[0x48,0x83,0xec,0x10]); // sub rsp,16
+            c.b(&[0x48,0x89,0x34,0x24]); // [rsp]=ptr
+            c.b(&[0x48,0x89,0x54,0x24,8]); // [rsp+8]=len
+            c.b(&[0x48,0x89,0xe6]); // rsi = iov
+            c.b(&[0xba,1,0,0,0]); // rdx = 1
+            c.b(&[0x49,0x89,0xca]); // r10 = flags
+            c.b(&[0xb8,0x16,0x01,0,0,0x0f,0x05]); // vmsplice(278)
+            c.b(&[0x48,0x83,0xc4,0x10,0xc3]);
+            c.label("bad");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_host_tee"=>{
+            // rdi=fd_in, rsi=fd_out, rdx=count, rcx=flags (NONBLOCK=2,
+            // MORE=4). Pipe-to-pipe copy that never consumes the source.
+            // No EINTR restart.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"badfd");
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"badfd");
+            c.b(&[0x48,0x81,0xfe,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x88],"bad"); // count >= 0
+            c.b(&[0x48,0x89,0xc8]);c.b(&[0x48,0x81,0xe0,0xf9,0xff,0xff,0xff]);c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"bad"); // flags subset {2,4}
+            c.b(&[0x49,0x89,0xca]); // r10 = flags
+            c.b(&[0xb8,0x14,0x01,0,0,0x0f,0x05,0xc3]); // tee(276)
+            c.label("bad");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff,0xc3]);
+        }
         "__rt_host_read"|"__rt_host_write"=>{
             c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
             c.b(&[0x48,0x39,0xd1]);c.branch(&[0x0f,0x87],"invalid"); // offset <= len
@@ -1551,9 +3377,9 @@ pub(crate) fn name(func:crate::stdlib::StdFn)->Option<&'static str> {
     Some(match func {
         ScopedExecute {..}=>"__rt_scope_execute_private",ScopedRun {..}=>"__rt_scope_run_joined",ScopedWordCreate=>"__rt_scope_word_create_checked",ScopedWordDrop=>"__rt_scope_word_drop_checked",ScopedWordLoad=>"__rt_scope_word_load",ScopedWordStore=>"__rt_scope_word_store",ScopedWordCas=>"__rt_scope_word_cas",ScopedWordWait=>"__rt_scope_word_wait",ScopedWordWake=>"__rt_scope_word_wake",
         TryResizeBuf=>"__rt_owned_try_resize",HostCreateNew=>"__rt_host_create_new",HostRenameNew=>"__rt_host_rename_new",HostClockRead=>"__rt_host_clock_read",HostSeek=>"__rt_host_seek",HostTruncate=>"__rt_host_truncate",HostFstat=>"__rt_host_fstat",HostLstat=>"__rt_host_lstat",HostEnvCount=>"__rt_host_env_count",HostEnvAt=>"__rt_host_env_at",
-        HostMkdir=>"__rt_host_mkdir",HostRemove=>"__rt_host_remove",HostRename=>"__rt_host_rename",HostOpenDir=>"__rt_host_open_dir",HostReadDir=>"__rt_host_read_dir",HostReadlink=>"__rt_host_readlink",HostSymlink=>"__rt_host_symlink",HostLinkat=>"__rt_host_linkat",HostGetcwd=>"__rt_host_getcwd",HostUname=>"__rt_host_uname",HostGetrandom=>"__rt_host_getrandom",
-        HostRun=>"__rt_host_run",HostSignal=>"__rt_host_signal",HostPollOne=>"__rt_host_poll_one",HostPollMany=>"__rt_host_poll_many",HostSocketOpen=>"__rt_host_socket_open",HostSocketOpen6=>"__rt_host_socket_open6",HostSocketError=>"__rt_host_socket_error",HostSocketDisconnect=>"__rt_host_socket_disconnect",HostSocketConnect=>"__rt_host_socket_connect",HostSocketBind=>"__rt_host_socket_bind",HostSocketConnect6=>"__rt_host_socket_connect6",HostSocketMulticast=>"__rt_host_socket_multicast",HostSocketBind6=>"__rt_host_socket_bind6",HostSocketListen=>"__rt_host_socket_listen",HostSocketShutdown=>"__rt_host_socket_shutdown",HostSocketNonblocking=>"__rt_host_socket_nonblocking",HostSocketLocal=>"__rt_host_socket_local",HostSocketPeer=>"__rt_host_socket_peer",HostSocketAccept=>"__rt_host_socket_accept",HostSocketPair=>"__rt_host_socket_pair",HostXattrGet=>"__rt_host_xattr_get",HostXattrSet=>"__rt_host_xattr_set",HostXattrList=>"__rt_host_xattr_list",HostXattrRemove=>"__rt_host_xattr_remove",HostInotifyOpen=>"__rt_host_inotify_open",HostInotifyAdd=>"__rt_host_inotify_add",HostInotifyRemove=>"__rt_host_inotify_remove",HostEpollOpen=>"__rt_host_epoll_open",HostEpollCtl=>"__rt_host_epoll_ctl",HostEpollWait=>"__rt_host_epoll_wait",HostEpollPwait=>"__rt_host_epoll_pwait",HostTimerfdCreate=>"__rt_host_timerfd_create",HostTimerfdSettime=>"__rt_host_timerfd_settime",HostTimerfdGettime=>"__rt_host_timerfd_gettime",HostMemfdCreate=>"__rt_host_memfd_create",HostReadv2=>"__rt_host_readv2",HostWritev2=>"__rt_host_writev2",HostPread=>"__rt_host_pread",HostPwrite=>"__rt_host_pwrite",HostFdDup3=>"__rt_host_fd_dup3",HostFdPipe=>"__rt_host_fd_pipe",HostFdDup=>"__rt_host_fd_dup",HostFdSync=>"__rt_host_fd_sync",HostFdDataSync=>"__rt_host_fd_data_sync",HostMemfdGetSeals=>"__rt_host_memfd_get_seals",HostMemfdAddSeal=>"__rt_host_memfd_add_seal",HostEventfdOpen=>"__rt_host_eventfd_open",HostPidfdOpen=>"__rt_host_pidfd_open",HostPidfdSendSignal=>"__rt_host_pidfd_send_signal",HostSocketOption=>"__rt_host_socket_option",HostSocketTimeout=>"__rt_host_socket_timeout",HostSocketMulticastInterface=>"__rt_host_socket_multicast_interface",HostSocketIpOption=>"__rt_host_socket_ip_option",HostSocketSend=>"__rt_host_socket_send",HostSocketSendTo=>"__rt_host_socket_send_to",HostSocketRecvFrom=>"__rt_host_socket_recv_from",HostSocketRecv=>"__rt_host_socket_recv",HostChmod=>"__rt_host_chmod",        AllocBuf=>"__rt_owned_alloc",FreeBuf=>"__rt_owned_free",
-        MapPages=>"__rt_page_map",ProtectPages=>"__rt_page_protect",UnmapPages=>"__rt_page_unmap",MappedLen=>"__rt_page_len",MappedRead=>"__rt_page_read",MappedWrite=>"__rt_page_write",AdvisePages=>"__rt_page_advise",
+        HostMkdir=>"__rt_host_mkdir",HostRemove=>"__rt_host_remove",HostRename=>"__rt_host_rename",HostOpenDir=>"__rt_host_open_dir",HostReadDir=>"__rt_host_read_dir",HostReadlink=>"__rt_host_readlink",HostSymlink=>"__rt_host_symlink",HostLinkat=>"__rt_host_linkat",HostGetcwd=>"__rt_host_getcwd",HostUname=>"__rt_host_uname",HostGetrandom=>"__rt_host_getrandom",HostFallocate=>"__rt_host_fallocate",HostFadvise64=>"__rt_host_fadvise64",HostSyncFileRange=>"__rt_host_sync_file_range",HostSyncfs=>"__rt_host_syncfs",HostFlock=>"__rt_host_flock",HostSendfile=>"__rt_host_sendfile",HostCopyFileRange=>"__rt_host_copy_file_range",HostClockRes=>"__rt_host_clock_getres",HostClockSleep=>"__rt_host_clock_nanosleep",HostNanosleep=>"__rt_host_nanosleep",HostMembarrier=>"__rt_host_membarrier",HostEpollPwait2=>"__rt_host_epoll_pwait2",HostIdentity=>"__rt_host_identity",HostSessionQuery=>"__rt_host_session_query",HostResIds=>"__rt_host_res_ids",HostGroups=>"__rt_host_groups",HostGroupsCount=>"__rt_host_groups_count",HostRlimit=>"__rt_host_rlimit",HostRusage=>"__rt_host_rusage",|        HostMkdir=>"__rt_host_mkdir",HostRemove=>"__rt_host_remove",HostRename=>"__rt_host_rename",HostOpenDir=>"__rt_host_open_dir",HostReadDir=>"__rt_host_read_dir",HostReadlink=>"__rt_host_readlink",HostSymlink=>"__rt_host_symlink",HostLinkat=>"__rt_host_linkat",HostGetcwd=>"__rt_host_getcwd",HostUname=>"__rt_host_uname",HostGetrandom=>"__rt_host_getrandom",HostGetcpu=>"__rt_host_getcpu",HostSysinfo=>"__rt_host_sysinfo",HostTimes=>"__rt_host_times",HostGetpriority=>"__rt_host_getpriority",HostIoprioGet=>"__rt_host_ioprio_get",HostSchedGetscheduler=>"__rt_host_sched_getscheduler",HostSchedGetparam=>"__rt_host_sched_getparam",HostSchedGetPriorityMin=>"__rt_host_sched_get_priority_min",HostSchedGetPriorityMax=>"__rt_host_sched_get_priority_max",HostSchedRrGetInterval=>"__rt_host_sched_rr_get_interval",HostSchedGetattr=>"__rt_host_sched_getattr",HostCapget=>"__rt_host_capget",HostFallocate=>"__rt_host_fallocate",HostFadvise64=>"__rt_host_fadvise64",HostSyncFileRange=>"__rt_host_sync_file_range",HostSyncfs=>"__rt_host_syncfs",HostFlock=>"__rt_host_flock",HostSendfile=>"__rt_host_sendfile",HostCopyFileRange=>"__rt_host_copy_file_range",HostClockRes=>"__rt_host_clock_getres",HostClockSleep=>"__rt_host_clock_nanosleep",HostNanosleep=>"__rt_host_nanosleep",HostMembarrier=>"__rt_host_membarrier",HostEpollPwait2=>"__rt_host_epoll_pwait2",HostIdentity=>"__rt_host_identity",HostSessionQuery=>"__rt_host_session_query",HostResIds=>"__rt_host_res_ids",HostGroups=>"__rt_host_groups",HostGroupsCount=>"__rt_host_groups_count",HostRlimit=>"__rt_host_rlimit",HostRusage=>"__rt_host_rusage",
+        HostRun=>"__rt_host_run",HostSignal=>"__rt_host_signal",HostPollOne=>"__rt_host_poll_one",HostPollMany=>"__rt_host_poll_many",HostSocketOpen=>"__rt_host_socket_open",HostSocketOpen6=>"__rt_host_socket_open6",HostSocketError=>"__rt_host_socket_error",HostSocketDisconnect=>"__rt_host_socket_disconnect",HostSocketConnect=>"__rt_host_socket_connect",HostSocketBind=>"__rt_host_socket_bind",HostSocketConnect6=>"__rt_host_socket_connect6",HostSocketMulticast=>"__rt_host_socket_multicast",HostSocketBind6=>"__rt_host_socket_bind6",HostSocketListen=>"__rt_host_socket_listen",HostSocketShutdown=>"__rt_host_socket_shutdown",HostSocketNonblocking=>"__rt_host_socket_nonblocking",HostSocketLocal=>"__rt_host_socket_local",HostSocketPeer=>"__rt_host_socket_peer",HostSocketAccept=>"__rt_host_socket_accept",HostSocketPair=>"__rt_host_socket_pair",HostXattrGet=>"__rt_host_xattr_get",HostXattrSet=>"__rt_host_xattr_set",HostXattrList=>"__rt_host_xattr_list",HostXattrRemove=>"__rt_host_xattr_remove",HostXattrPathGet=>"__rt_host_xattr_path_get",HostXattrPathSet=>"__rt_host_xattr_path_set",HostXattrPathList=>"__rt_host_xattr_path_list",HostXattrPathRemove=>"__rt_host_xattr_path_remove",HostXattrLpathGet=>"__rt_host_xattr_lpath_get",HostXattrLpathSet=>"__rt_host_xattr_lpath_set",HostXattrLpathList=>"__rt_host_xattr_lpath_list",HostXattrLpathRemove=>"__rt_host_xattr_lpath_remove",HostInotifyOpen=>"__rt_host_inotify_open",HostInotifyAdd=>"__rt_host_inotify_add",HostInotifyRemove=>"__rt_host_inotify_remove",HostEpollOpen=>"__rt_host_epoll_open",HostEpollCtl=>"__rt_host_epoll_ctl",HostEpollWait=>"__rt_host_epoll_wait",HostEpollPwait=>"__rt_host_epoll_pwait",HostTimerfdCreate=>"__rt_host_timerfd_create",HostTimerfdSettime=>"__rt_host_timerfd_settime",HostTimerfdGettime=>"__rt_host_timerfd_gettime",HostMemfdCreate=>"__rt_host_memfd_create",HostReadv2=>"__rt_host_readv2",HostWritev2=>"__rt_host_writev2",HostPread=>"__rt_host_pread",HostPwrite=>"__rt_host_pwrite",HostPreadv=>"__rt_host_preadv",HostPwritev=>"__rt_host_pwritev",HostPreadv2=>"__rt_host_preadv2",HostPwritev2=>"__rt_host_pwritev2",HostSplice=>"__rt_host_splice",HostVmsplice=>"__rt_host_vmsplice",HostTee=>"__rt_host_tee",HostFdDup3=>"__rt_host_fd_dup3",HostFdPipe=>"__rt_host_fd_pipe",HostFdDup=>"__rt_host_fd_dup",HostFdSync=>"__rt_host_fd_sync",HostFdDataSync=>"__rt_host_fd_data_sync",HostMemfdGetSeals=>"__rt_host_memfd_get_seals",HostMemfdAddSeal=>"__rt_host_memfd_add_seal",HostEventfdOpen=>"__rt_host_eventfd_open",HostPidfdOpen=>"__rt_host_pidfd_open",HostPidfdSendSignal=>"__rt_host_pidfd_send_signal",HostSocketOption=>"__rt_host_socket_option",HostSocketTimeout=>"__rt_host_socket_timeout",HostSocketMulticastInterface=>"__rt_host_socket_multicast_interface",HostSocketIpOption=>"__rt_host_socket_ip_option",HostSocketSend=>"__rt_host_socket_send",HostSocketSendTo=>"__rt_host_socket_send_to",HostSocketRecvFrom=>"__rt_host_socket_recv_from",HostSocketRecv=>"__rt_host_socket_recv",HostSocketSendMsg=>"__rt_host_socket_sendmsg",HostSocketRecvMsg=>"__rt_host_socket_recvmsg",HostSocketSendMmsg=>"__rt_host_socket_sendmmsg",HostSocketRecvMmsg=>"__rt_host_socket_recvmmsg",HostChmod=>"__rt_host_chmod",AllocBuf=>"__rt_owned_alloc",FreeBuf=>"__rt_owned_free",
+        MapPages=>"__rt_page_map",ProtectPages=>"__rt_page_protect",UnmapPages=>"__rt_page_unmap",MappedLen=>"__rt_page_len",MappedRead=>"__rt_page_read",MappedWrite=>"__rt_page_write",AdvisePages=>"__rt_page_advise",Msync=>"__rt_page_msync",Mincore=>"__rt_page_mincore",Mlock=>"__rt_page_mlock",Mlock2=>"__rt_page_mlock2",Munlock=>"__rt_page_munlock",
         HostArgCount=>"__rt_host_arg_count",HostArgAt=>"__rt_host_arg_at",HostOpen=>"__rt_host_open",
         HostReadByte=>"__rt_host_read_byte",HostWriteByte=>"__rt_host_write_byte",HostClose=>"__rt_host_close",HostRead=>"__rt_host_read",HostWrite=>"__rt_host_write",
         SchedSpawn|IoFuture|IrqFuture=>"__rt_sched_spawn",SchedPoll=>"__rt_sched_poll",SchedValue=>"__rt_sched_value",SchedYield=>"__rt_sched_yield",SchedSelect2=>"__rt_sched_select2",SchedSelect3=>"__rt_sched_select3",SchedRun=>"__rt_sched_run",SchedCancel=>"__rt_sched_cancel",SchedIoPoll=>"__rt_sched_io_poll",
@@ -1570,7 +3396,7 @@ pub(crate) fn used(p:&crate::ast::CompiledProgram)->std::collections::BTreeSet<&
 /// Includes transactional allocation status outputs, through transitive calls.
 /// Unknown callees conservatively may write without a complete directory.
 pub(crate) fn may_read_memory(body:&[crate::ast::SirStmt],funcs:&[crate::ast::SirFunc])->bool {
-    scan(body.iter().collect(),funcs,true).iter().any(|n|matches!(*n,"__rt_scope_execute_private"|"__rt_scope_run_joined"|"__rt_scope_word_create_checked"|"__rt_scope_word_drop_checked"|"__rt_scope_word_load"|"__rt_scope_word_store"|"__rt_scope_word_cas"|"__rt_scope_word_wait"|"__rt_scope_word_wake"|"__rt_owned_try_resize"|"__rt_host_readv2"|"__rt_host_pread"|"__rt_host_read"|"__rt_host_read_dir"|"__rt_host_readlink"|"__rt_host_getcwd"|"__rt_host_uname"|"__rt_host_xattr_get"|"__rt_host_xattr_list"|"__rt_host_epoll_wait"|"__rt_host_epoll_pwait"|"__rt_host_timerfd_gettime"|"__rt_host_getrandom"))
+    scan(body.iter().collect(),funcs,true).iter().any(|n|matches!(*n,"__rt_scope_execute_private"|"__rt_scope_run_joined"|"__rt_scope_word_create_checked"|"__rt_scope_word_drop_checked"|"__rt_scope_word_load"|"__rt_scope_word_store"|"__rt_scope_word_cas"|"__rt_scope_word_wait"|"__rt_scope_word_wake"|"__rt_owned_try_resize"|"__rt_host_readv2"|"__rt_host_pread"|"__rt_host_preadv"|"__rt_host_preadv2"|"__rt_page_mincore"|"__rt_host_read"|"__rt_host_read_dir"|"__rt_host_readlink"|"__rt_host_getcwd"|"__rt_host_uname"|"__rt_host_xattr_get"|"__rt_host_xattr_list"|"__rt_host_xattr_path_get"|"__rt_host_xattr_lpath_get"|"__rt_host_xattr_path_list"|"__rt_host_xattr_lpath_list"|"__rt_host_socket_recvmsg"|"__rt_host_socket_recvmmsg"|"__rt_host_epoll_wait"|"__rt_host_epoll_pwait"|"__rt_host_timerfd_gettime"|"__rt_host_getrandom"|"__rt_host_getcpu"|"__rt_host_sysinfo"|"__rt_host_times"|"__rt_host_getpriority"|"__rt_host_ioprio_get"|"__rt_host_sched_getscheduler"|"__rt_host_sched_getparam"|"__rt_host_sched_get_priority_min"|"__rt_host_sched_get_priority_max"|"__rt_host_sched_rr_get_interval"|"__rt_host_sched_getattr"|"__rt_host_capget"|"__rt_host_clock_getres"|"__rt_host_epoll_pwait2"|"__rt_host_res_ids"|"__rt_host_groups"|"__rt_host_rlimit"|"__rt_host_rusage"))
 }
 fn scan<'a>(mut stmts:Vec<&'a crate::ast::SirStmt>,funcs:&'a [crate::ast::SirFunc],follow:bool)->std::collections::BTreeSet<&'static str> {
     use crate::ast::{SirStmt as S,SirExpr as E,SirCfgTerm as T};
@@ -1671,6 +3497,97 @@ fn page_map(name:&str)->Vec<u8> {
             c.b(&[0x48,0x89,0xf2]); // rdx = advice
             c.b(&[0x48,0x8b,0x77,8,0x48,0x81,0xee,0,0x10,0,0,0x48,0x81,0xc7,0,0x10,0,0]);
             c.b(&[0xb8,28,0,0,0,0x0f,0x05,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_page_msync"=>{
+            // rdi=live owner, rsi=byte offset (page-aligned), rdx=len
+            // (page-aligned, >0) inside the logical mapping, rcx=MsSync
+            // tag 0=Sync/1=Async/2=Invalidate -> kernel bits 4/1/2.
+            // Range validation precedes the syscall; a local reject
+            // issues nothing. No EINTR restart: an interrupted flush is
+            // re-requested explicitly by the caller. Returns 0 or the
+            // kernel error unchanged.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x48,0x81,0x7f,24,0x50,0x41,0x4d,0x50]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"invalid"); // offset >= 0
+            c.b(&[0x48,0xf7,0xc6,0xff,0x0f,0,0]);c.branch(&[0x0f,0x85],"invalid"); // offset page-aligned
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x8e],"invalid"); // len > 0
+            c.b(&[0x48,0xf7,0xc2,0xff,0x0f,0,0]);c.branch(&[0x0f,0x85],"invalid"); // len page-aligned
+            c.b(&[0x48,0x89,0xf0,0x48,0x01,0xd0]);c.branch(&[0x0f,0x82],"invalid"); // offset+len no carry
+            c.b(&[0x48,0x3b,0x07]);c.branch(&[0x0f,0x87],"invalid"); // within logical bytes
+            c.b(&[0x48,0x83,0xf9,0]);c.branch(&[0x0f,0x84],"tag_sync");
+            c.b(&[0x48,0x83,0xf9,1]);c.branch(&[0x0f,0x84],"tag_async");
+            c.b(&[0x41,0xbb,2,0,0,0]);c.branch(&[0xe9],"tag_done"); // Invalidate
+            c.label("tag_sync");c.b(&[0x41,0xbb,4,0,0,0]);c.branch(&[0xe9],"tag_done"); // MS_SYNC
+            c.label("tag_async");c.b(&[0x41,0xbb,1,0,0,0]); // MS_ASYNC
+            c.label("tag_done");
+            c.b(&[0x48,0x81,0xc7,0,0x10,0,0]); // rdi += 4096 payload
+            c.b(&[0x48,0x01,0xf7]); // rdi += offset
+            c.b(&[0x48,0x89,0xd6]); // rsi = len
+            c.b(&[0x4c,0x89,0xda]); // rdx = MS_* bits
+            c.b(&[0xb8,26,0,0,0,0x0f,0x05,0xc3]); // msync(26)
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_page_mincore"=>{
+            // rdi=live owner, rsi=page-aligned offset, rdx=page-aligned
+            // len>0 inside the logical mapping, rcx/r8 = caller out
+            // vector whose length must equal len/4096 (<=4096 slots =
+            // 16 MiB documented cap). The kernel writes a private zeroed
+            // stack staging buffer; the caller's bytes are published ONLY
+            // after a successful syscall, and -EINTR restarts the query
+            // before any copy-out (read-only query: retry is safe, same
+            // contract as getcwd/lstat).
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x48,0x81,0x7f,24,0x50,0x41,0x4d,0x50]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"invalid");
+            c.b(&[0x48,0xf7,0xc6,0xff,0x0f,0,0]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x8e],"invalid");
+            c.b(&[0x48,0xf7,0xc2,0xff,0x0f,0,0]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x48,0x89,0xf0,0x48,0x01,0xd0]);c.branch(&[0x0f,0x82],"invalid");
+            c.b(&[0x48,0x3b,0x07]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x49,0x89,0xd1]); // r9 = len
+            c.b(&[0x49,0xc1,0xe9,12]); // r9 >>= 12 slot count
+            c.b(&[0x49,0x81,0xf9,0,0x10,0,0]);c.branch(&[0x0f,0x87],"invalid"); // <= 4096 slots
+            c.b(&[0x4d,0x39,0xc8]);c.branch(&[0x0f,0x85],"invalid"); // out len == slots
+            c.b(&[0x49,0x89,0xca]); // r10 = out ptr
+            c.b(&[0x49,0x89,0xfb]); // r11 = owner
+            c.b(&[0x48,0x81,0xec,0,0x10,0,0]); // sub rsp,4096 staging
+            c.b(&[0x48,0x89,0xe7,0x4c,0x89,0xc9,0x31,0xc0,0xf3,0xaa]); // zero staging
+            c.b(&[0x4c,0x89,0xdf,0x48,0x81,0xc7,0,0x10,0,0,0x48,0x01,0xf7]); // addr = owner+4096+offset
+            c.b(&[0x48,0x89,0xd6,0x48,0x89,0xe2]); // rsi=len, rdx=staging
+            c.label("io");c.b(&[0xb8,27,0,0,0,0x0f,0x05,0x48,0x83,0xf8,0xfc]);c.branch(&[0x0f,0x84],"io"); // mincore(27), retry EINTR
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"fail");
+            c.b(&[0x4c,0x89,0xd7,0x48,0x89,0xe6,0x4c,0x89,0xc9,0xf3,0xa4]); // copy-out: rdi=out(r10), rsi=staging, rcx=slots
+            c.b(&[0x31,0xc0,0x48,0x81,0xc4,0,0x10,0,0,0xc3]);
+            c.label("fail");c.b(&[0x48,0x81,0xc4,0,0x10,0,0,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_page_mlock"|"__rt_page_mlock2"|"__rt_page_munlock"=>{
+            // rdi=live owner, rsi=page-aligned offset, rdx=page-aligned
+            // len>0 inside the logical mapping. Range validation precedes
+            // the syscall; EPERM/ENOMEM and every other kernel error
+            // surface unchanged (the borrowed owner is never invalidated
+            // and no retry runs: a cancelled lock request must stay
+            // observable). mlock2 additionally takes rcx=onfault bool
+            // (closed 0/1) forwarded as the MLOCK_ONFAULT flag bit.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x48,0x81,0x7f,24,0x50,0x41,0x4d,0x50]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"invalid");
+            c.b(&[0x48,0xf7,0xc6,0xff,0x0f,0,0]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x8e],"invalid");
+            c.b(&[0x48,0xf7,0xc2,0xff,0x0f,0,0]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x48,0x89,0xf0,0x48,0x01,0xd0]);c.branch(&[0x0f,0x82],"invalid");
+            c.b(&[0x48,0x3b,0x07]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x48,0x81,0xc7,0,0x10,0,0,0x48,0x01,0xf7]); // addr = base + offset
+            if name=="__rt_page_mlock2" {
+                c.b(&[0x48,0x83,0xf9,1]);c.branch(&[0x0f,0x87],"invalid"); // cmp rcx,1; ja
+                c.b(&[0x48,0x89,0xd6]); // mov rsi,rdx (len; preserve before flags overwrite)
+                c.b(&[0x48,0x89,0xca]); // mov rdx,rcx (flags)
+            } else {
+                c.b(&[0x48,0x89,0xd6]); // mov rsi,rdx (len)
+            }
+            let nr=if name=="__rt_page_mlock" {149} else if name=="__rt_page_mlock2" {325} else {150};
+            c.b(&[0xb8,nr as u8,(nr>>8) as u8,0,0,0x0f,0x05,0xc3]);
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
         }
         "__rt_page_len"=>{
@@ -1991,12 +3908,58 @@ mod scoped_wait_tests {
                      "__rt_scope_word_store","__rt_scope_word_cas","__rt_scope_word_wait",
                      "__rt_scope_word_wake","__rt_scope_wait_exact","__rt_scope_wait_all",
                      "__rt_scope_fork_registered","__rt_scope_sigchld_safe",
+                     "__rt_scope_clone_pidfd_registered","__rt_scope_wait_pidfd_exact","__rt_scope_wait_pidfd_all",
                      "__rt_scope_word_create_checked","__rt_scope_word_drop_checked","__rt_scope_join_and_drop",
-                     "__rt_scope_start_workers","__rt_scope_run_joined","__rt_scope_execute_private"] {
+                     "__rt_scope_start_workers","__rt_scope_run_joined","__rt_scope_execute_private",
+                     "__rt_scope_close_pidfds","__rt_scope_start_workers_pidfd",
+                     "__rt_scope_run_joined_pidfd","__rt_scope_execute_private_pidfd"] {
             let src=format!("fn main()->int {{return {name}(0)}}");
             let result=crate::compile_source_with_options(&src,crate::ast::TargetOs::LinuxX86_64,
                 crate::cpu::CpuFeatures::baseline(),crate::ast::OptTier::O0,None);
             assert!(result.is_err(),"{name} must not be a source-level call");
+        }
+    }
+    #[test]
+    fn clone_time_pidfd_preserves_child_identity_and_never_accepts_echild() {
+        use std::fmt::Write;
+        let mut cmd=std::process::Command::new("python3");
+        cmd.arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/support/linux_scope_pidfd_native.py"));
+        for name in ["__rt_scope_clone_pidfd_registered","__rt_scope_wait_pidfd_exact","__rt_scope_wait_pidfd_all"] {
+            let mut hex=String::new();
+            for b in super::helper(name) {write!(&mut hex,"{b:02x}").unwrap();}
+            cmd.arg(hex);
+        }
+        // The Python fixture itself uses a bounded alarm, not sleep polling.
+        let output=cmd.output().unwrap();
+        if output.status.code()==Some(77) {
+            eprintln!("pidfd native evidence skipped: {}",String::from_utf8_lossy(&output.stdout));
+        } else {
+            assert!(output.status.success(),"pidfd native: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+        }
+    }
+    #[test]
+    fn pidfd_faults_do_not_turn_unwritten_or_stale_status_into_join() {
+        use std::fmt::Write;
+        let mut bytes=Vec::new();
+        for name in ["__rt_scope_clone_pidfd_registered","__rt_scope_wait_pidfd_exact"] {
+            let mut hex=String::new();
+            for b in super::helper(name) {write!(&mut hex,"{b:02x}").unwrap();}
+            bytes.push(hex);
+        }
+        let mut table_hex=String::new();
+        for b in super::helper("__rt_scope_wait_pidfd_all") {write!(&mut table_hex,"{b:02x}").unwrap();}
+        for mode in ["clone_unwritten","clone_wide","clone_wide_fd","clone_error","wait_unwritten","wait_partial","wait_eintr_stale","wait_positive","wait_error","wait_wrong_pid","wait_bad_signo","wait_bad_code","wait_bad_status","wait_table_unwritten"] {
+            let output=std::process::Command::new("python3")
+                .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/linux_scope_pidfd_fault.py"))
+                .args(&bytes).arg(mode).arg(&table_hex).output().unwrap();
+            if output.status.code()==Some(77) {
+                eprintln!("pidfd {mode} fault evidence skipped: {}",String::from_utf8_lossy(&output.stdout));
+            } else {
+                assert!(output.status.success(),"pidfd {mode} fault: stdout={} stderr={}",
+                    String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+            }
         }
     }
     #[test]
@@ -2029,6 +3992,69 @@ mod scoped_wait_tests {
             if let Some(index)=index {cmd.arg(index.to_string());}
             let output=run(cmd);
             assert!(output.status.success(),"complete scope {mode} {index:?}: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+        }
+    }
+    #[test]
+    fn pidfd_complete_scope_joins_closes_and_fail_stops_on_unknown_lifecycle() {
+        use std::fmt::Write;
+        let root=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support");
+        let mut execute_hex=String::new();
+        for b in super::helper("__rt_scope_execute_private_pidfd") {write!(&mut execute_hex,"{b:02x}").unwrap();}
+        // Native lifecycle: value contracts, descriptor accounting after
+        // every successful run, abnormal-exit fail-stop (103, deliberately
+        // stricter than the waitpid composition's -EIO return), unrelated
+        // child isolation, fd-0 reuse and SIGCHLD policy. A kernel without
+        // clone(CLONE_PIDFD)/waitid(P_PIDFD) skips (77); it never passes.
+        let mut cmd=std::process::Command::new("python3");
+        cmd.arg(root.join("linux_scope_execute_pidfd_native.py")).arg(&execute_hex);
+        let output=run(cmd);
+        if output.status.code()==Some(77) {
+            eprintln!("pidfd composition native evidence skipped: {}",String::from_utf8_lossy(&output.stdout));
+            return;
+        }
+        assert!(output.status.success(),"pidfd native scope: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+        // Injected clone/waitid/close/unmap/sigaction results through the
+        // whole composition: partial start cleans up, unresolved records
+        // and failed closes fail-stop (103), unmap failure fail-stops (104).
+        for (mode,index) in [("map",None),("start",Some(0)),("start",Some(1)),("start",Some(2)),
+            ("start",Some(3)),("join",None),("double",None),("eintr",None),("unresolved",None),
+            ("closefault",None),("unmap",None),("sigpositive",None),("sigerror",None),
+            ("sigzero",None),("sighandler",None),("sigflags",None)] {
+            let mut cmd=std::process::Command::new("python3");
+            cmd.arg(root.join("linux_scope_execute_pidfd_fault.py")).arg(&execute_hex).arg(mode);
+            if let Some(index)=index {cmd.arg(index.to_string());}
+            let output=run(cmd);
+            assert!(output.status.success(),"pidfd scope {mode} {index:?}: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+        }
+        // Zero-address allocation cleanup path of the pidfd composition.
+        let mut new_hex=String::new();
+        for b in super::helper("__rt_scope_word_new") {write!(&mut new_hex,"{b:02x}").unwrap();}
+        let mut create_hex=String::new();
+        for b in super::helper("__rt_scope_word_create_checked") {write!(&mut create_hex,"{b:02x}").unwrap();}
+        let mut cmd=std::process::Command::new("python3");
+        cmd.arg(root.join("linux_scope_zero_map_fault.py")).arg(&new_hex).arg(&create_hex).arg(&execute_hex);
+        let output=run(cmd);
+        assert!(output.status.success(),"pidfd zero-map: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+        // Descriptor-cleanup helper contract: whole-table validation before
+        // any close, close-once with slot reset, EBADF retention, forged
+        // PID/fd rejection, and an unknown-lifecycle pair never closed.
+        let mut close_hex=String::new();
+        for b in super::helper("__rt_scope_close_pidfds") {write!(&mut close_hex,"{b:02x}").unwrap();}
+        let mut clone_hex=String::new();
+        for b in super::helper("__rt_scope_clone_pidfd_registered") {write!(&mut clone_hex,"{b:02x}").unwrap();}
+        let mut join_hex=String::new();
+        for b in super::helper("__rt_scope_wait_pidfd_all") {write!(&mut join_hex,"{b:02x}").unwrap();}
+        let mut cmd=std::process::Command::new("python3");
+        cmd.arg(root.join("linux_scope_close_pidfds_native.py")).arg(&close_hex).arg(&clone_hex).arg(&join_hex);
+        let output=run(cmd);
+        if output.status.code()==Some(77) {
+            eprintln!("pidfd close evidence skipped: {}",String::from_utf8_lossy(&output.stdout));
+        } else {
+            assert!(output.status.success(),"pidfd close: stdout={} stderr={}",
                 String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
         }
     }
@@ -2245,3 +4271,5 @@ mod scoped_wait_tests {
             String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
     }
 }
+
+

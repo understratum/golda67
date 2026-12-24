@@ -852,6 +852,8 @@ impl SinglePassCompiler {
             TokenKind::Question => "?".into(),
             TokenKind::TyDmaBuf => "DmaBuf".into(),
             TokenKind::TyDmaInFlight => "DmaInFlight".into(),
+            TokenKind::TyFutexWord => "FutexWord".into(),
+            TokenKind::TyFutexParticipant => "FutexParticipant".into(),
             TokenKind::At => "@".into(),
             TokenKind::Unsafe => "unsafe".into(),
             TokenKind::LParen => "(".into(),
@@ -1056,6 +1058,13 @@ impl SinglePassCompiler {
         out.sort_unstable();out.dedup();out
     }
     fn ownership_for_type(&self,ty:&Type,created_at:Span)->Ownership {
+        // The scoped futex participant is a borrow token: source never
+        // creates, moves or destroys it (the mandatory SIR verifier gates
+        // every use), so it carries no source-level consume obligation —
+        // otherwise every worker parameter would fail the scope-exit check
+        // with no legal way to satisfy it. The owner word stays linear:
+        // create binds it to a `let`, drop consumes it exactly once.
+        if matches!(ty,Type::ScopedFutexParticipant){return Ownership::Copyable;}
         if ty.is_linear(){return Ownership::Alive {created_at};}
         let offsets=self.linear_leaf_offsets(ty);
         if offsets.is_empty(){Ownership::Copyable}else{Ownership::Fields(offsets.into_iter().map(|offset|(offset,Ownership::Alive {created_at})).collect())}
@@ -2722,6 +2731,8 @@ impl SinglePassCompiler {
             TokenKind::TyVoid => "void".into(),
             TokenKind::TyOwnedBuf => "OwnedBuf".into(),
             TokenKind::TyMappedPages => "MappedPages".into(),
+            TokenKind::TyFutexWord => "FutexWord".into(),
+            TokenKind::TyFutexParticipant => "FutexParticipant".into(),
             TokenKind::Plus => "+".into(),
             TokenKind::Minus => "-".into(),
             TokenKind::Star => "*".into(),
@@ -2950,6 +2961,8 @@ impl SinglePassCompiler {
             TokenKind::TyMappedPages => Ok(Type::MappedPages),
             TokenKind::TyDmaBuf => Ok(Type::DmaBuf),
             TokenKind::TyDmaInFlight => Ok(Type::DmaInFlight),
+            TokenKind::TyFutexWord => Ok(Type::ScopedFutexWord),
+            TokenKind::TyFutexParticipant => Ok(Type::ScopedFutexParticipant),
             TokenKind::LBracket => {
                 let elem_ty = self.parse_type()?;
                 self.expect(&TokenKind::Semi, "`;` in array type `[T; N]`")?;
@@ -3046,7 +3059,7 @@ impl SinglePassCompiler {
                         Ok(None) => {}
                     }
                     let mut cands: Vec<&str> =
-                        vec!["int", "float", "f32", "f64", "u8", "u16", "u32", "i32", "u64", "bool", "str", "void", "OwnedBuf", "MappedPages"];
+                        vec!["int", "float", "f32", "f64", "u8", "u16", "u32", "i32", "u64", "bool", "str", "void", "OwnedBuf", "MappedPages", "FutexWord", "FutexParticipant"];
                     for s in &self.structs {
                         cands.push(&s.name);
                     }
@@ -3340,6 +3353,8 @@ impl SinglePassCompiler {
             TokenKind::TyVoid => Ok(crate::adt_generics::TypePat::Concrete(Type::Void)),
             TokenKind::TyOwnedBuf => Ok(crate::adt_generics::TypePat::Concrete(Type::OwnedBuf)),
             TokenKind::TyMappedPages => Ok(crate::adt_generics::TypePat::Concrete(Type::MappedPages)),
+            TokenKind::TyFutexWord => Ok(crate::adt_generics::TypePat::Concrete(Type::ScopedFutexWord)),
+            TokenKind::TyFutexParticipant => Ok(crate::adt_generics::TypePat::Concrete(Type::ScopedFutexParticipant)),
             TokenKind::TyDmaBuf => Ok(crate::adt_generics::TypePat::Concrete(Type::DmaBuf)),
             TokenKind::TyDmaInFlight => {
                 Ok(crate::adt_generics::TypePat::Concrete(Type::DmaInFlight))
@@ -5784,7 +5799,7 @@ impl SinglePassCompiler {
         if depth >= 16 { return false; }
         let Ok(tok) = scan.next_token() else { return false; };
         match tok.kind {
-            TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr | TokenKind::TyVoid | TokenKind::TyOwnedBuf | TokenKind::TyMappedPages => true,
+            TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr | TokenKind::TyVoid | TokenKind::TyOwnedBuf | TokenKind::TyMappedPages | TokenKind::TyFutexWord | TokenKind::TyFutexParticipant => true,
             TokenKind::Ident(n) => {
                 if self.capture_local_width_type(&n, types) { return true; }
                 if self.type_param_env.contains_key(&n) || crate::std_catalog::find_module_defining_type(&n).is_some() { return false; }
@@ -6620,7 +6635,7 @@ impl SinglePassCompiler {
         if depth >= 16 { return false; }
         let Ok(tok) = scan.next_token() else { return false; };
         match tok.kind {
-            TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr | TokenKind::TyOwnedBuf | TokenKind::TyMappedPages => true,
+            TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr | TokenKind::TyOwnedBuf | TokenKind::TyMappedPages | TokenKind::TyFutexWord | TokenKind::TyFutexParticipant => true,
             TokenKind::Ident(name) => {
                 if self.capture_local_width_type(&name, types) { return true; }
                 let ty = Type::Struct(name.clone());
@@ -15472,7 +15487,7 @@ impl SinglePassCompiler {
                     || matches!(Type::parse_zig_width_type(&tq), Ok(Some(_)))
                     || matches!(
                         tq.as_str(),
-                        "int" | "float" | "bool" | "str" | "void" | "OwnedBuf" | "MappedPages" | "i64x4" | "f64x4"
+                        "int" | "float" | "bool" | "str" | "void" | "OwnedBuf" | "MappedPages" | "FutexWord" | "FutexParticipant" | "i64x4" | "f64x4"
                     );
                 ExprOut::simple(SirExpr::Bool(has), Type::Bool, Some(ComptimeVal::Bool(has)))
             }
@@ -16559,7 +16574,9 @@ impl SinglePassCompiler {
             | TokenKind::TyOwnedBuf
             | TokenKind::TyMappedPages
             | TokenKind::TyDmaBuf
-            | TokenKind::TyDmaInFlight => Ok(true),
+            | TokenKind::TyDmaInFlight
+            | TokenKind::TyFutexWord
+            | TokenKind::TyFutexParticipant => Ok(true),
             TokenKind::Intrinsic(ref s)
                 if matches!(
                     s.as_str(),
@@ -17928,6 +17945,260 @@ impl SinglePassCompiler {
         ExprOut::simple(SirExpr::Var(slot),ty,None)
     }
 
+    /// Source spelling of the scoped futex intrinsics (futex v3). These arms
+    /// only shape source syntax into the SIR forms the mandatory verifier
+    /// admits — binding statements for create/drop, direct local operands, a
+    /// compile-time worker name — and produce precise source diagnostics.
+    /// Every safety property remains the verifier's fail-closed judgement on
+    /// the final snapshot: source that slips past these checks is still
+    /// rejected there as E0901.
+    fn parse_futex_std_call(&mut self, func: StdFn, span: Span) -> Result<ExprOut, Diagnostic> {
+        self.expect(&TokenKind::LParen, "`(`")?;
+        // The leading worker name of run/execute is a compile-time symbol,
+        // not a value: the language has no function pointers, and the SIR
+        // variant carries the bound name as its symbol field. The mandatory
+        // verifier re-checks the bound signature on the final snapshot.
+        let worker = if matches!(func, StdFn::ScopedRun { .. } | StdFn::ScopedExecute { .. }) {
+            let (name, nspan) = self.expect_ident("futex worker function")?;
+            if self.generic_fns.contains_key(&name) {
+                return Err(Diagnostic::error(
+                    "E0113",
+                    format!("futex worker `{name}` must be a non-generic function"),
+                    nspan,
+                    "generic worker rejected",
+                )
+                .with_fix("give the worker a concrete signature without type parameters"));
+            }
+            if !self.fn_sigs.contains_key(&name)
+                && !self.function_declarations.contains_key(&name)
+                && !self.funcs.iter().any(|f| f.name == name)
+            {
+                return Err(Diagnostic::error(
+                    "E0012",
+                    format!("futex worker `{name}` is not declared in this program"),
+                    nspan,
+                    "unknown worker function",
+                )
+                .with_fix(&format!(
+                    "declare `fn {name}(p: FutexParticipant, index: int) -> int` before this call"
+                )));
+            }
+            if self.lexer.peek()?.kind != TokenKind::Comma {
+                return Err(Diagnostic::error(
+                    "E0113",
+                    format!("`{func:?}` expects the worker function name followed by its operands"),
+                    nspan,
+                    "missing worker operands",
+                )
+                .with_fix("call it as `std.os.futex_run(worker, word, count)`"));
+            }
+            self.lexer.next_token()?;
+            Some(self.intern_string(name))
+        } else {
+            None
+        };
+        let mut args: Vec<ExprOut> = Vec::new();
+        while self.lexer.peek()?.kind != TokenKind::RParen {
+            args.push(self.parse_expr()?);
+            if self.lexer.peek()?.kind == TokenKind::Comma {
+                self.lexer.next_token()?;
+            }
+        }
+        let end = self.expect(&TokenKind::RParen, "`)`")?;
+        let call_span = span.merge(end.span);
+        let expect = match func {
+            StdFn::ScopedWordLoad => 1,
+            StdFn::ScopedWordStore | StdFn::ScopedWordWait | StdFn::ScopedWordWake => 2,
+            StdFn::ScopedWordCas => 3,
+            _ => 2,
+        };
+        if args.len() != expect {
+            return Err(Diagnostic::error(
+                "E0113",
+                format!("`{func:?}` expects {expect} operand(s), got {}", args.len()),
+                call_span,
+                "invalid futex operand count",
+            )
+            .with_fix("pass the documented number of operands for this futex operation"));
+        }
+        let err = |msg: String, fix: String| {
+            Diagnostic::error("E0113", msg, call_span, "invalid futex operand type").with_fix(&fix)
+        };
+        match func {
+            StdFn::ScopedRun { .. } | StdFn::ScopedExecute { .. } => {
+                let worker = worker.expect("worker name parsed for run/execute");
+                let (word, count) = (&args[0], &args[1]);
+                match func {
+                    StdFn::ScopedRun { .. } => {
+                        if !matches!(word.ty, Type::ScopedFutexWord) || !matches!(word.sir, SirExpr::Var(_)) {
+                            return Err(err(
+                                "futex_run expects the futex word as a direct local variable".into(),
+                                "bind the word with `let w = std.os.futex_create(...)` and pass `w`".into(),
+                            ));
+                        }
+                        if !count.ty.is_int() {
+                            return Err(err(
+                                "futex_run expects an integer worker count".into(),
+                                "pass an integer count in 0..=64, e.g. `std.os.futex_run(worker, w, 4)`".into(),
+                            ));
+                        }
+                        return Ok(ExprOut::simple(
+                            SirExpr::StdCall {
+                                func: StdFn::ScopedRun { worker },
+                                args: vec![word.sir.clone(), count.sir.clone()],
+                            },
+                            Type::int(),
+                            None,
+                        ));
+                    }
+                    StdFn::ScopedExecute { .. } => {
+                        if !word.ty.is_int() || !count.ty.is_int() {
+                            return Err(err(
+                                "futex_execute expects integer (initial, count) operands".into(),
+                                "pass `std.os.futex_execute(worker, initial, count)` with integers".into(),
+                            ));
+                        }
+                        return Ok(ExprOut::simple(
+                            SirExpr::StdCall {
+                                func: StdFn::ScopedExecute { worker },
+                                args: vec![word.sir.clone(), count.sir.clone()],
+                            },
+                            Type::int(),
+                            None,
+                        ));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            StdFn::ScopedWordCreate => {
+                if !args[0].ty.is_int() {
+                    return Err(err(
+                        "futex_create expects an integer initial word".into(),
+                        "pass a u32-range integer, e.g. `std.os.futex_create(0, status)`".into(),
+                    ));
+                }
+                let valid_status = matches!(
+                    &args[1].ty,
+                    Type::Slice { elem, mutable: true } if matches!(elem.as_ref(), Type::Int(_))
+                );
+                if !valid_status {
+                    return Err(err(
+                        "futex_create expects a mutable int slice status buffer".into(),
+                        "pass `&mut status` over a local `[int; N]` array, e.g. `std.os.futex_create(0, &mut status)`".into(),
+                    ));
+                }
+                self.invalidate_comptime_slice(&args[1].sir);
+                // Materialize a non-local slice operand (e.g. `&mut arr`)
+                // into its own slice local: the mandatory status-site check
+                // requires a direct slice local whose defining let is
+                // `SliceFromArray(frame_array, literal_extent)`.
+                if !matches!(args[1].sir, SirExpr::Var(_)) {
+                    self.snapshot_pending_operand(&mut args[1]);
+                }
+                return Ok(ExprOut::simple(
+                    SirExpr::StdCall {
+                        func: StdFn::ScopedWordCreate,
+                        args: vec![args[0].sir.clone(), args[1].sir.clone()],
+                    },
+                    Type::ScopedFutexWord,
+                    None,
+                ));
+            }
+            StdFn::ScopedWordDrop => {
+                if !matches!(args[0].ty, Type::ScopedFutexWord) || !matches!(args[0].sir, SirExpr::Var(_)) {
+                    return Err(err(
+                        "futex_drop expects the futex word as a direct local variable".into(),
+                        "pass the word variable created by `futex_create`".into(),
+                    ));
+                }
+                let valid_status = matches!(
+                    &args[1].ty,
+                    Type::Slice { elem, mutable: true } if matches!(elem.as_ref(), Type::Int(_))
+                );
+                if !valid_status {
+                    return Err(err(
+                        "futex_drop expects a mutable int slice status buffer".into(),
+                        "pass the same `&mut status` slice used at creation".into(),
+                    ));
+                }
+                self.consume_linear_expr(&args[0].sir, &args[0].ty, call_span)?;
+                self.invalidate_comptime_slice(&args[1].sir);
+                if !matches!(args[1].sir, SirExpr::Var(_)) {
+                    self.snapshot_pending_operand(&mut args[1]);
+                }
+                return Ok(ExprOut::simple(
+                    SirExpr::StdCall {
+                        func: StdFn::ScopedWordDrop,
+                        args: vec![args[0].sir.clone(), args[1].sir.clone()],
+                    },
+                    Type::ScopedFutexWord,
+                    None,
+                ));
+            }
+            StdFn::ScopedWordLoad => {
+                if !matches!(args[0].ty, Type::ScopedFutexParticipant) || !matches!(args[0].sir, SirExpr::Var(_)) {
+                    return Err(err(
+                        "futex_load expects the worker's participant parameter".into(),
+                        "word operations are only valid inside the bound worker, on its `FutexParticipant` parameter".into(),
+                    ));
+                }
+                return Ok(ExprOut::simple(
+                    SirExpr::StdCall {
+                        func: StdFn::ScopedWordLoad,
+                        args: vec![args[0].sir.clone()],
+                    },
+                    Type::int(),
+                    None,
+                ));
+            }
+            StdFn::ScopedWordStore | StdFn::ScopedWordWait | StdFn::ScopedWordWake => {
+                if !matches!(args[0].ty, Type::ScopedFutexParticipant) || !matches!(args[0].sir, SirExpr::Var(_)) {
+                    return Err(err(
+                        "futex word operations expect the worker's participant parameter".into(),
+                        "word operations are only valid inside the bound worker, on its `FutexParticipant` parameter".into(),
+                    ));
+                }
+                if !args[1].ty.is_int() {
+                    return Err(err(
+                        format!("`{func:?}` expects an integer operand"),
+                        "pass an integer value/expected/count operand".into(),
+                    ));
+                }
+                return Ok(ExprOut::simple(
+                    SirExpr::StdCall {
+                        func,
+                        args: vec![args[0].sir.clone(), args[1].sir.clone()],
+                    },
+                    Type::int(),
+                    None,
+                ));
+            }
+            StdFn::ScopedWordCas => {
+                if !matches!(args[0].ty, Type::ScopedFutexParticipant) || !matches!(args[0].sir, SirExpr::Var(_)) {
+                    return Err(err(
+                        "futex_cas expects the worker's participant parameter".into(),
+                        "word operations are only valid inside the bound worker, on its `FutexParticipant` parameter".into(),
+                    ));
+                }
+                if !args[1].ty.is_int() || !args[2].ty.is_int() {
+                    return Err(err(
+                        "futex_cas expects integer (expected, new) operands".into(),
+                        "pass integer operands, e.g. `std.os.futex_cas(p, old, old + 1)`".into(),
+                    ));
+                }
+                return Ok(ExprOut::simple(
+                    SirExpr::StdCall {
+                        func: StdFn::ScopedWordCas,
+                        args: vec![args[0].sir.clone(), args[1].sir.clone(), args[2].sir.clone()],
+                    },
+                    Type::int(),
+                    None,
+                ));
+            }
+            _ => unreachable!(),
+        }
+    }
+
     fn parse_std_call(&mut self, func: StdFn, span: Span) -> Result<ExprOut, Diagnostic> {
         if !func.is_pure() {
             self.check_effect_allowed(&format!("{func:?}"), span)?;
@@ -17952,6 +18223,23 @@ impl SinglePassCompiler {
                 | StdFn::IrqPending
         ) {
             return self.parse_hw_dma_std_call(func, span);
+        }
+        // Scoped futex source API (futex v3): the bounded owner form and the
+        // complete-scope execute form, spelled for source with the worker
+        // function named at the call site.
+        if matches!(
+            func,
+            StdFn::ScopedRun { .. }
+                | StdFn::ScopedExecute { .. }
+                | StdFn::ScopedWordCreate
+                | StdFn::ScopedWordDrop
+                | StdFn::ScopedWordLoad
+                | StdFn::ScopedWordStore
+                | StdFn::ScopedWordCas
+                | StdFn::ScopedWordWait
+                | StdFn::ScopedWordWake
+        ) {
+            return self.parse_futex_std_call(func, span);
         }
         self.expect(&TokenKind::LParen, "`(`")?;
         let mut args:Vec<ExprOut> = Vec::new();
@@ -18395,6 +18683,34 @@ impl SinglePassCompiler {
                 }
                 if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::AdvisePages,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
+            }
+            StdFn::Msync => {
+                if args.len()!=4 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() || args[3].ty!=Type::Enum("MsSync".into()) {
+                    return Err(Diagnostic::error("E0113", "msync expects (MappedPages, byte_offset, byte_len, MsSync)", call_span, "invalid msync operands"));
+                }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::Msync,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
+            }
+            StdFn::Mincore => {
+                if args.len()!=4 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() || !matches!(args[3].ty,Type::Slice {..}) {
+                    return Err(Diagnostic::error("E0113", "mincore expects (MappedPages, byte_offset, byte_len, &mut [u8])", call_span, "invalid mincore operands"));
+                }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::Mincore,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
+            }
+            StdFn::Mlock => {
+                if args.len()!=3 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() {
+                    return Err(Diagnostic::error("E0113", "mlock expects (MappedPages, byte_offset, byte_len)", call_span, "invalid mlock operands"));
+                }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::Mlock,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
+            }
+            StdFn::Munlock => {
+                if args.len()!=3 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() {
+                    return Err(Diagnostic::error("E0113", "munlock expects (MappedPages, byte_offset, byte_len)", call_span, "invalid munlock operands"));
+                }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::Munlock,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
             }
             StdFn::MappedWrite => {
                 if args.len()!=3 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() {

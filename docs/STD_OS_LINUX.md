@@ -2,7 +2,7 @@
 
 ## Status of this increment
 
-`std.os` contains a versioned **Linux syscall-number catalog** for the Linux 64-bit targets supported by Golda, plus checked file, clock, bounded polling, synchronous process/signal, bounded IPv4/IPv6/Unix-stream socket, eventfd, pidfd, memfd, inotify, descriptor-xattr, epoll readiness and timerfd timer facades currently implemented for Linux x86-64:
+`std.os` contains a versioned **Linux syscall-number catalog** for the Linux 64-bit targets supported by Golda, plus checked file, clock, bounded polling, synchronous process/signal, bounded IPv4/IPv6/Unix-stream socket, eventfd, pidfd, memfd, inotify, descriptor-xattr, epoll readiness, timerfd timer and process identity/resource query facades currently implemented for Linux x86-64:
 
 - `SYS_*` values select the x86-64 Linux ABI when `@target_arch() == "x86_64"`;
 - AArch64 and RISC-V64 use the 64-bit asm-generic Linux numbering;
@@ -73,7 +73,7 @@ Native O0–O3 tests cover checked PID ranges, packed argv boundaries and aliasi
 
 `std.os.clock_gettime(Clock)` supports `Clock::Monotonic`, `Clock::Boottime` and `Clock::Realtime`, returning `Result[Timespec, int]` with signed seconds and nanoseconds. It uses the existing checked Linux x86-64 clock helper, which writes into a zero-initialized private 16-byte buffer and publishes data only after a successful kernel call; the facade checks the exact extent and nanosecond domain before constructing `Timespec`. The kernel ABI layout is decoded as two little-endian signed 64-bit words, without pointer reinterpretation or an unchecked struct overlay. The runtime retries `EINTR` for this idempotent read-only clock query.
 
-`Monotonic` and `Boottime` have unspecified epochs and are for elapsed time, not wall-clock timestamps; `Monotonic` excludes suspend and `Boottime` includes it. `Realtime` is Linux wall time (Unix epoch), may jump due to clock adjustments and permits negative seconds. Process/thread CPU clocks, arbitrary clock IDs, setting the clock, and a raw `nanosleep` wrapper remain unsupported. The API is Linux x86-64 only; other targets fail E0902.
+`Monotonic` and `Boottime` have unspecified epochs and are for elapsed time, not wall-clock timestamps; `Monotonic` excludes suspend and `Boottime` includes it. `Realtime` is Linux wall time (Unix epoch), may jump due to clock adjustments and permits negative seconds. Process/thread CPU clocks, arbitrary clock IDs, setting the clock, and a raw syscall executor remain unsupported (the typed relative `std.os.nanosleep` arrives in Stage 16 below). The API is Linux x86-64 only; other targets fail E0902.
 
 `std.os.sleep_ms(milliseconds) -> Result[int, int]` uses relative zero-FD `ppoll` for 0..INT_MAX milliseconds; even zero makes a kernel call. Completion returns `Ok(0)`, invalid input `Err(-EINVAL)`, syscall failures `Err(-errno)` and an unexpected nonzero result `Err(-EIO)`. EINTR is not retried and remaining time is not returned. Scheduler delays may extend the wait; there is no cancellation or absolute deadline.
 
@@ -133,7 +133,7 @@ The default descriptor is blocking: read waits when the counter is zero, and a w
 |---|---|---|
 | `eventfd` | Typed counter/semaphore wrapper implemented above | Blocking and nonblocking; no cancellation or deadline. |
 | `pidfd` | Typed open/signal/close subset implemented above | No wait/status decoding or close-once ownership; existing synchronous runner remains separate. |
-| `futex` | Deferred outside the completed stage-8 scope; not exposed | A futex wrapper needs a typed atomic-word capability and wait/wake lifecycle; a raw address/operation pair would violate the pointer boundary. |
+| `futex` | Exposed as the typed scoped owner API `std.os.futex_create` / `futex_drop` / `futex_run` / `futex_execute` / `futex_load` / `futex_store` / `futex_cas` / `futex_wait` / `futex_wake` (futex v3 source layer over the verified SIR intrinsics) | A raw address/operation pair would violate the pointer boundary; the exposed form is the linear `FutexWord` owner plus the worker-only `FutexParticipant` token, gated by the mandatory SIR verifier. See `docs/LINUX_FUTEX_V1_DESIGN.md` (source-level API, progress policy) and `tests/futex_v3_source_api.rs`. |
 | `inotify` | Nonblocking watch/read/remove with validated bounded parser | Explicit close; copied/stale watch IDs, overflow and recursive watches remain caller responsibilities. |
 | `memfd` | Bounded named anonymous file and seal subset | Explicit close with copyable descriptor; no shared mapping or linear ownership. |
 | xattrs | Descriptor-only `user.*` get/set/remove and list subset | Borrowed FD; no path/symlink variants or mutation outside the user namespace. |
@@ -156,6 +156,62 @@ Native coverage: `tests/linux_epoll_timerfd_tests.rs` (lifecycle, readiness echo
 **Stage 9 is complete for the explicitly bounded families below.** The catalog exports and tests the fixed-value scalar constants from Linux UAPI 6.1.174 for: capability IDs (`CAP_*`, including `CAP_LAST_CAP`); inotify event/mask/init flags (`IN_*`); memfd creation and huge-page encodings (`MFD_*`); the Linux-specific fcntl command numbers, all `AT_*` flags, seal bits, write-life hints and directory-notification bits (`F_*`, `AT_*`, `RWH_*`, `RWF_*`, `DN_*`); and seccomp modes, operations, filter flags, return actions/masks, notification/addfd flags and ioctl magic (`SECCOMP_*`). `EFD_*` and `PIDFD_NONBLOCK` are included in the surrounding catalog as earlier-stage constants.
 
 The values are checked against the installed Linux UAPI 6.1.174 headers (`linux/capability.h`, `linux/inotify.h`, `linux/memfd.h`, `linux/fcntl.h`, `linux/seccomp.h`, plus `asm-generic/fcntl.h` and `asm-generic/hugetlb_encode.h`) and compile-time asserted across Linux x86-64, AArch64 and RISC-V64. The boundary intentionally excludes function-like macros such as `CAP_TO_INDEX`/`CAP_TO_MASK`, ioctl request encodings whose values depend on `_IOC` rules and kernel record layouts (including `INOTIFY_IOC_SETNEXTWD` and `SECCOMP_IOCTL_NOTIF_*`), and kernel structs/operations. These constants alone do not provide seccomp-filter or seccomp-notification APIs; separate inotify and memfd subsets are described above. Stage 9 completion does not mean that every macro in Linux headers is exported; other UAPI families remain outside this bounded stage and the global Linux UAPI catalog is not exhaustive.
+
+## Stage 10: bounded file allocation/locking/transfer and fine-grained clock waits — bounded scope complete
+
+**Stage 10 is complete within the agreed Linux x86-64 scope:** the typed file and readiness/time wrappers below are implemented and tested natively at O0–O3, with deterministic ptrace injections for partial progress, `-EINTR` and `-ENOSYS`. AArch64/RISC-V64/Windows targets reject the wrappers with E0902; no cross-platform execution is claimed.
+
+`fallocate(fd, flags, offset, length)` takes a typed `FallocateFlags{keep_size,punch_hole,collapse_range,zero_range,insert_range}` closed to kernel bits 1/2/8/16/32. Local policy precedes any syscall: fd outside `0..INT_MAX` → `-EBADF`; `offset < 0` or `length <= 0` → `-EINVAL`; more than one kind set → `-EINVAL`; `punch_hole` without `keep_size` → `-EINVAL`. Plain growth may extend the file and `punch_hole` discards data irreversibly — both are documented side effects on other users of the shared open-file description. `collapse_range`/`insert_range` keep further kernel/filesystem preconditions and may surface kernel `-EINVAL`/`-ENOSYS`; no availability is claimed beyond what the kernel returns.
+
+`fadvise64(fd, offset, length, advice)` takes the typed `Fadvise` enum (Normal/Random/Sequential/WillNeed/DontNeed/NoReuse → kernel 0..5); `length == 0` means "to EOF", `offset < 0` is a local `-EINVAL`. The call is advisory: `DontNeed` may evict cached pages (performance side effect only) and kernel rejections surface as-is.
+
+`sync_file_range(fd, offset, nbytes, flags)` takes `SyncFileRangeFlags{wait_before,write,wait_after}` closed to bits 1/2/4; an empty mask is rejected locally with `-EINVAL` so a zero-work syscall is never issued. The flush is a filesystem-visible side effect; kernel progress status is returned unchanged. `syncfs(fd)` flushes the containing filesystem (a global side effect), returns `Ok(0)`, rejects foreign fds locally with `-EBADF` and surfaces kernel errors such as `-EINVAL` unchanged.
+
+`flock(fd, mode)` takes `FlockMode{shared,exclusive,unlock,nonblocking}` with exactly one of shared/exclusive/unlock required (otherwise local `-EINVAL`); `nonblocking` maps to `LOCK_NB` (4), so the closed bit set is `{1,2,4,8}`. Locks are advisory per open-file description. A blocking acquisition sleeps in the kernel and `-EINTR` surfaces **without** restart — a cancelled wait never silently reacquires the lock; nonblocking contention is `-EAGAIN`. The wrapper never closes the descriptor.
+
+`sendfile(fd_out, fd_in, offset, count)` and `copy_file_range(fd_in, offset_in, fd_out, offset_out, count)` keep every offset on a private stack slot: `copy_file_range` moves neither file position (both offsets are always non-null, so the kernel never consults the positions), while `sendfile` leaves the input position untouched and advances the seekable output position by the number of bytes written (`fd_out`'s `f_pos` grows by `n`). Short transfers are `Ok(n)` with `n <= count` (including `0` past EOF for sendfile). Negative offsets/counts are local `-EINVAL`, foreign fds are `-EBADF`, and kernel errors (`-EINVAL` for unsupported fd pairs or cross-filesystem copies without support, `-EXDEV`, `-ESPIPE`) surface without an EINTR restart. Regular-file to regular-file transfer is the tested path; other fd pairs depend on kernel support. `sendfile` also accepts pipe and stream-socket outputs, but has no `MSG_NOSIGNAL`-style per-call option: under the default `SIGPIPE` disposition a broken destination terminates the process with signal 13 before an error can be returned. `-EPIPE` surfaces whenever that terminate action does not run — `SIGPIPE` ignored, caught by a handler that returns, or blocked on the calling thread (masking is per-thread, not a process-wide state) — and a blocked `SIGPIPE` is only deferred: it stays *pending* and is delivered when the mask is relaxed, killing the process under the default disposition even though the call already returned `-EPIPE`. The facade never changes process signal disposition (`socket_send` remains the send path that passes `MSG_NOSIGNAL`). `copy_file_range` into a pipe is rejected by the kernel with an ordinary error instead.
+
+`clock_getres(clock)` accepts only the closed `Clock` set (Realtime/Monotonic/Boottime → ids 0/1/7), stages the 16-byte kernel record privately, validates `0 <= nanoseconds < 1e9` before publishing `Ok`, and retries `-EINTR` like the clock-read contract. `clock_nanosleep(clock, ns)` is **relative only**: `ns == 0` returns `Ok(0)` locally without a syscall, negative `ns` is `-EINVAL`, absolute deadlines and `remain` are deliberately absent, and `-EINTR` surfaces without restart — the caller re-arms explicitly.
+
+`epoll_pwait2(handle, output, timeout_ns, blocked)` extends the Stage 8b epoll contract with a nanosecond timeout (`-1` blocks, `< -1` is a local `-EINVAL`) and a closed `&[Signal]` set copied into a private 8-byte mask with `sigsetsize` fixed at 8. Kernel `-ENOSYS` (pre-5.11 kernels or filtering) surfaces as `-38` with **no fallback** to `epoll_pwait`; the readiness test accepts either a full pass or `-ENOSYS` and never requires a specific kernel version. Finite timeouts and errors are not restarted.
+
+Ownership model unchanged: all descriptors are borrowed `int` values in `0..INT_MAX`, close stays explicit and is never retried after `-EINTR`, and no raw-syscall facade exists. Deterministic ptrace injections prove: one substitution per watched syscall with no automatic retry (`calls == 1`), short-count publication as `Ok(n)`, local rejects issuing no syscall at all, and `-ENOSYS` propagation. Injected results do not prove real signal delivery or every kernel failure mode.
+
+Native coverage: `tests/linux_alloc_time_stage10_tests.rs` (target/type/arity gates, catalog exports, raw-SIR buffer checks, fallocate/locking/transfer/sync suites, clock queries and measured sleep, epoll_pwait2 readiness/absence, injection matrix and count-only watch). Contract rows: `docs/LINUX_WRAPPER_CONTRACTS.md`.
+
+## Stage 13: vector I/O, pipe transfer and mapped-pages residency — bounded scope complete
+
+**Stage 13 is complete within the agreed Linux x86-64 scope:** the typed vector, splice and page-residency wrappers below are implemented and tested natively at O0–O3, with deterministic ptrace injections for `-EINTR`, `-ENOSYS`, `-EAGAIN` and short transfers. AArch64/RISC-V64/Windows targets reject the wrappers with E0902; no cross-platform execution is claimed.
+
+`preadv(fd, first, second, offset)` and `pwritev(fd, first, second, offset)` take exactly two checked byte slices as a private two-entry `iovec` and never consult or move the descriptor position: `preadv` reads from `offset`, `pwritev` writes at `offset`. Local policy precedes any syscall: fd outside `0..INT_MAX` → `-EBADF`, `offset < 0` → `-EINVAL`. Short transfers publish `Ok(n)` with `n <= total`, a past-EOF read is a valid `Ok(0)`, and `-EINTR` restarts the whole call before any byte is published (offset-based, nothing can be duplicated), so a cancelled attempt never leaks a partial buffer to the caller.
+
+`preadv2(fd, first, second, offset, flags)` and `pwritev2(...)` add the typed `RwFlags{dsync,sync,nowait}` closed struct mapped to `RWF_DSYNC`/`RWF_SYNC`/`RWF_NOWAIT` (kernel bits 2/4/8); the accepted mask is `~15`, so any other bit — including `RWF_HIPRI` and `RWF_APPEND` — is a local `-EINVAL` before the syscall (the count-only watch proves no syscall is issued). `RWF_NOWAIT` may surface a kernel `-EAGAIN` unchanged. Position, short-count and EINTR contracts are identical to the base pair. The facade only opens `O_RDONLY` or `O_WRONLY` descriptors (no `O_RDWR`), so a write-only descriptor legitimately receives `-EBADF` from the read-side calls.
+
+`splice(fd_in, offset, fd_out, count, flags)` moves bytes between descriptors without a userspace bounce buffer. The typed `SpliceOff{Advance,At(at)}` maps to the kernel's nullable offset: `At(at)` passes a private offset word so the input position is **not** advanced (the sendfile document), while `Advance` passes `NULL` so the kernel uses and advances `fd_in`'s position; `at < 0` and negative `count` are local `-EINVAL`, as are fds outside `0..INT_MAX`. `SpliceFlags{move,nonblocking,more}` maps to `SPLICE_F_*` bits 1/2/4. The output position always advances by `n`. Short transfers are `Ok(n)`; there is **no** `-EINTR` restart (a blocking pipe wait follows the `flock` contract). A broken destination raises `SIGPIPE` exactly like `sendfile` — the facade never changes process signal disposition — and `nonblocking` on a regular-file input surfaces the kernel's `-ESPIPE`.
+
+`vmsplice(fd, buf, flags)` publishes caller bytes into a pipe through a private single-entry `iovec`; the kernel reads the caller buffer. `VmspliceFlags{nonblocking,gift}` maps to `SPLICE_F_NONBLOCK`/`SPLICE_F_GIFT` (bits 2/8) — only those two bits are meaningful here, any other combination is a local `-EINVAL` before the syscall (unreachable through the closed struct). `tee(fd_in, fd_out, count, flags)` copies pipe data without ever consuming the source; `TeeFlags{nonblocking,more}` maps to bits 2/4 under the same policy. Both return `Ok(n)` on short transfers and never restart on `-EINTR`.
+
+`msync(mapping, offset, length, sync)` accepts the closed `MsSync{Sync,Async,Invalidate}` enum mapped to kernel bits 4/1/2. Local policy precedes the syscall: negative `offset`, non-positive `length`, either value not page-aligned, or the span outside the mapping's logical bytes → `-EINVAL` with no syscall issued. There is no `-EINTR` restart — an interrupted flush is re-requested explicitly by the caller.
+
+`mincore(mapping, offset, length, out)` queries residency into a bounded output vector whose length must equal `length/4096` (at most 4096 slots = 16 MiB documented cap), otherwise local `-EINVAL`. The kernel writes a private zeroed stack staging buffer; the caller's bytes are published **only** after a successful syscall, so the vector is untouched on every error, and `-EINTR` restarts the query **before** any copy-out (read-only query: the retry is safe and no partial residency state can escape).
+
+`mlock(mapping, offset, length)` and `munlock(mapping, offset, length)` share one link: the same page-aligned range validation (`-EINVAL` locally before any syscall) and no retry — a cancelled lock request must stay observable. Kernel `EPERM`/`ENOMEM` (and every other error) surface unchanged; the borrowed linear owner is never invalidated by the call.
+
+Ownership model unchanged: page wrappers borrow the linear `MappedPages` owner (released only by the explicit unmap/cleanup path), descriptors are borrowed `int` values in `0..INT_MAX`, close stays explicit, and no raw-syscall facade exists. Deterministic ptrace injections prove: one substitution per watched syscall with the documented restart policy (`calls == 1`, or `calls == 2` after an `-EINTR` retry for the preadv family and `mincore`), short-count publication as `Ok(n)`, local rejects issuing no syscall at all (`--count-only`), and `-ENOSYS`/`-EAGAIN` propagation. Injected results do not prove real signal delivery or every kernel failure mode.
+
+Native coverage: `tests/linux_vector_io_stage13_tests.rs` (target/type/arity gates, catalog exports, raw-SIR checks, positioned vector I/O, splice/vmsplice/tee transfer, page residency/flush/lock suites, injection matrix and count-only watch). Contract rows: `docs/LINUX_WRAPPER_CONTRACTS.md`.
+
+## Stage 16: path xattrs, socket messages and memory/wait — bounded scope complete
+
+**Stage 16 is complete within the agreed Linux x86-64 scope:** fifteen typed wrappers over path-based xattrs, socket message transfers, `membarrier`, `mlock2` and `nanosleep`, tested natively at O0–O3 (`tests/linux_xattr_msg_tests.rs`). Other targets reject the wrappers with E0902; no raw-syscall facade is exposed.
+
+Path xattrs: `xattr_path_get`/`xattr_lpath_get`, `xattr_path_set`/`xattr_lpath_set`, `xattr_path_list`/`xattr_lpath_list` and `xattr_path_remove`/`xattr_lpath_remove` mirror the stage-8 FD forms over byte paths. Path length is 1..4095 and `user.*` names are re-validated in the host helper (6..255 bytes); output buffers are bounded to 65536 and checked before any copy or syscall. Path and name are copied into private NUL-terminated stack storage, so the kernel never sees caller-owned strings. A zero-length output is the kernel size query and leaves the buffer untouched; a too-small buffer surfaces `-ERANGE` unmodified. Set modes are the closed `XattrSetMode{Upsert,Create,Replace}` (0/1/2). Get/list retry `-EINTR` with fully reloaded arguments; set/remove never retry, so an interrupted mutation stays observable. The `l*` forms act on the link itself.
+
+Messages: `socket_sendmsg`/`socket_recvmsg` move two iovecs through a private zeroed `msghdr` (`msg_name=NULL`, control NULL — ancillary data remains out of scope as decided in stage 7). Flags are closed structs: `SendMsgFlags{dontwait,nosignal,confirm,more}` (mask 0xC840) and `RecvMsgFlags{dontwait,peek,waitall,trunc}` (mask 0x162). Short transfers are `Ok(n)`, never an error, and `-EINTR` retries because zero bytes moved. `socket_sendmmsg` sends exactly two messages with one iovec each; `socket_recvmmsg` receives up to two and publishes `MmsgRead{messages,first_length,second_length}` only after shape-checking the lengths against the destination capacities (unpublished lengths must be 0). There is deliberately no timeout parameter: without `dontwait`, `recvmmsg` waits for both messages (kernel semantics with a NULL timeout). The message forms take no address, so an unconnected datagram socket surfaces the kernel `-ENOTCONN` as-is.
+
+Memory/wait: `membarrier(cmd)` takes the closed `MembarrierCmd` enum (0..10) with flags pinned to 0; `Query` returns the supported mask verbatim and other commands surface kernel errnos unchanged. `std.mem.mlock2(mapping, offset, length, onfault)` forwards the bool as `MLOCK_ONFAULT` under the same page-aligned range validation as stage-13 `mlock`, returns the raw kernel status `int`, and never retries. `nanosleep(ns)` is a relative timeout only: negative values are a local `-EINVAL`, `ns == 0` returns `Ok(0)` without a syscall, and `-EINTR` surfaces without restart and without remaining time — it differs from `clock_nanosleep` only by the absent closed `Clock` parameter.
+
+Ownership model unchanged: descriptors are borrowed `int` values in `0..INT_MAX`, byte paths are caller slices copied privately at the boundary, and no linear owner is created or invalidated by these calls.
 
 ## Constant coverage boundary
 
@@ -401,11 +457,273 @@ and the empty slice issue no syscall
 larger-than-2 GiB slice is not constructible), so it is covered by the
 wrapper code and raw-SIR verification only.
 
+## System information, priorities, scheduler attributes and capabilities: stage 11
+
+Twelve read-only, idempotent queries on Linux x86-64. Each is a closed typed
+facade over one pinned x86-64 syscall number (no general raw-syscall executor,
+no setter variant): every kernel record lands in a private staging buffer and
+is copied out only after the kernel reports success and the facade has
+validated the shape, so the caller's state is unchanged on every error. All
+twelve helpers retry `-EINTR` inside `host_runtime_x86` (a read-only query has
+nothing to restart ambiguously), reject out-of-domain arguments on the full
+i64 domain before any syscall (so a 64-bit value can never truncate into a
+valid pid), and are rejected with E0902 on AArch64, RISC-V64, Windows and
+bare-metal targets.
+
+### `getcpu`, `sysinfo`, `times`
+
+`std.os.getcpu() -> Result[CpuLocation, int]` — `CpuLocation { cpu, node }`
+from the kernel's two u32 words. The third syscall argument (`tcache`) is
+always NULL: user-side caching is out of scope. The helper presets its
+private staging to an all-ones sentinel on every attempt and verifies the
+kernel overwrote both words before copying, so a fabricated no-write
+success (e.g. a seccomp filter returning errno 0) is `-EIO`, never copied
+stale bytes. `sysinfo` publishes exactly the 112-byte x86-64
+`struct sysinfo` record from a private staging buffer that is re-zeroed on
+every attempt (including EINTR retries), so a no-write success publishes
+defined zeros rather than stale stack — and because `total_ram` and
+`mem_unit` are never zero on a real kernel, the facade then fails closed
+with `-EIO`. Field widths are exact kernel widths: `uptime` is
+`__kernel_long_t`, the loads and memory fields are `__kernel_ulong_t`
+(exposed as the full 64-bit `int` bit pattern, never masked to 32 bits;
+real values are far below 2^63), `procs` is `__u16`, `mem_unit` is
+`__u32`; loads are returned raw — their fixed-point scale is 65536 — and
+memory fields are in `mem_unit` units. The four alignment-padding bytes
+after `mem_unit` are never published (`reserved` is always 0). `times`
+classifies the raw return as errno exactly on the Linux interval
+`[-4095, -1]` inside the helper (the raw syscall returns elapsed ticks in
+the same register): an errno-range return is passed through WITHOUT
+copying the staging record, a negative return outside the interval is
+`-EIO`, and any non-negative return is the elapsed count published
+verbatim with the four process-time fields as the unsigned `clock_t` bit
+patterns of the 32-byte record. Kernel `-ENOSYS` (a kernel configured
+without the call) surfaces as-is for all three.
+
+### `getpriority`, `ioprio_get`
+
+`std.os.getpriority(which: PriorityWhich, who: int) -> Result[int, int]` —
+`PriorityWhich` is the closed enum `{Process, ProcessGroup, User}`. The pid
+is validated `0..=INT_MAX` on the full i64 in the facade (`Err(-22)` locally,
+verified by `--count-only` ptrace runs); a dead pid surfaces the kernel's
+`-ESRCH`. `nice = 20 - raw`, with the raw value required in `[1, 40]`
+(anything else — including a substituted result — is `-EIO`).
+`std.os.ioprio_get(which: IoPrioWhich, who: int) -> Result[IoPrioInfo, int]`
+decodes the packed kernel word exactly: class bits 13-15 onto the closed
+`IoPrioClass` `{None, RealTime, BestEffort, Idle}`, level bits 0-2, hint bits
+3-12. Raw 0 — class NONE with all data zero — is a legitimate success: it
+is what an unset PROCESS target (and an aggregate with nothing set)
+reports, and the helper preserves it instead of rejecting everything
+below 1. By contrast, NONE with any nonzero data bit, classes 4-7, bits
+above 15, or a nonzero hint with any class other than Idle are not kernel
+outcomes and are `-EIO` — the facade never invents a class for you.
+PROCESS reads the single thread's own priority; ProcessGroup/User read
+the kernel's aggregate (highest-priority member), which this facade
+passes through without reinterpretation.
+
+### Scheduler queries
+
+`SchedPolicy` is the closed enum `{Other, Fifo, RoundRobin, Batch, Idle,
+Deadline}`; an unknown kernel code is `-EIO`, not a best-effort decode.
+`sched_getscheduler(pid) -> Result[SchedPolicyInfo, int]` returns the policy
+and `reset_on_fork` as an `int` 0/1 (`SCHED_RESET_ON_FORK` bit) — Golda
+cannot mix enum and bool fields inside a struct returned in a `Result`, so
+the flag is an int by type, not by preference. The returned word is
+validated against the FULL mask: only bit 30 may accompany the policy
+code, so raw 65536 (or any stray bit) is `-EIO`, not a masked-down policy
+0. `sched_getparam(pid) ->
+Result[int, int]` publishes only the 4-byte `sched_priority` word: the kernel
+initializes nothing else of `struct sched_param`, so no other field exists to
+expose. `sched_get_priority_min/max(policy)` return the kernel's static
+bounds, additionally validated to `0..=INT_MAX` in the facade (`-EIO`
+outside). `sched_rr_get_interval(pid) -> Result[Timespec, int]` reuses the
+existing validated `Timespec` (seconds >= 0, nanoseconds in `[0, 1e9)`,
+otherwise `-EIO`); an all-zero interval is also `-EIO`, since a zero
+quantum is never a kernel outcome (other policies report the default
+slice) — which makes a fabricated no-write success fail closed here too.
+`sched_getattr(pid) -> Result[SchedAttr, int]` requests the fixed 56-byte
+form of `struct sched_attr` with a zero flags word in the REQUEST (the
+facade never sets `SCHED_FLAG_RESET_ON_FORK` itself) and decodes by exact
+kernel widths: `nice` is the sign-extended `__s32` at offset 16 and
+`priority` the separate `__u32` at offset 20 (reading one 64-bit word
+across both would fold a nonzero priority into `nice`). Two explicit
+policies cover the returned record: (1) flags — any combination of the
+UAPI `SCHED_FLAG_*` bits (`SCHED_FLAG_ALL`, 0x7F: RESET_ON_FORK, RECLAIM,
+DL_OVERRUN, KEEP_POLICY, KEEP_PARAMS, UTIL_CLAMP_MIN/MAX) is legitimate
+returned state and passes through; any bit outside that mask is an
+unknown future flag and fails closed with `-EIO` rather than being
+silently dropped. (2) size — kernels report `min(requested, their struct
+size)`: 56 currently, 48 (`SCHED_ATTR_SIZE_VER0`) on pre-util kernels, in
+which case the util fields were never written and read back as 0 from the
+zeroed staging ("not provided by this kernel"); any reported size outside
+`[48, 56]` — including 0, which the helper deliberately leaves when it
+does NOT preset the size field, so a fabricated no-write success reads 0 —
+is `-EIO`. `util_min`/`util_max` must additionally lie within
+`[0, 1024]` ppm.
+
+### `capget`
+
+`std.os.capget(pid) -> Result[Capabilities, int]` uses only capability ABI
+version 3 (`0x20080522`) and exposes both 32-bit words of effective,
+permitted and inheritable sets (capabilities 0..63). The bounding set is
+deliberately not exposed: it needs its own contract. Versions 1 and 2 are
+never offered. `capset` (privileged mutation) stays out of scope.
+
+### Trust boundary and tests
+
+As with the earlier query facades, the validation is a trust boundary against
+substituted results as well: kernel-shaped garbage (unknown policy codes,
+out-of-range priorities, malformed hint bits, records poked by the
+fault-injection harness) is rejected with `-EIO`/`-EINVAL` instead of being
+published. This is not a claim under an actively hostile kernel — it is the
+same conforming-kernel assumption as the rest of `std.os`, plus fail-closed
+decoding of anything the kernel should never return.
+
+Staging hygiene is part of that boundary. Every record helper zeroes its
+private staging on EVERY attempt (fresh EINTR retries included; `getcpu`
+presets an all-ones sentinel instead), so a substituted or fabricated
+no-write "success" — verified against a real seccomp filter returning
+`SECCOMP_RET_ERRNO | 0`, which reports success without executing or
+writing anything — can only ever publish defined bytes, never
+uninitialized stack. Where the kernel contract carries an invariant, the
+facade fails closed on it: sysinfo's never-zero `total_ram`/`mem_unit`,
+sched_getattr's reported-size range (the buffer's size field is
+deliberately not preset), getcpu's sentinel words, and rr's nonzero
+quantum. For `times`, `sched_getparam` and `capget` no such invariant
+exists — an all-zero record is indistinguishable from a legitimate
+outcome (a just-booted elapsed count of 0, an SCHED_OTHER priority of 0,
+an empty capability set) — so a fabricated success there yields the
+defined zero record under the conforming-kernel assumption; the guarantee
+is "no uninitialized disclosure", not proof the kernel wrote. Synthetic
+fault injection (ptrace pokes/fake returns, the seccomp filter) tests
+exactly this robustness/publication boundary; it is not an assertion of
+ordinary kernel behavior.
+
+Tests: `tests/linux_sysinfo_sched_tests.rs` — catalog exports, stage-11
+target gate (E0902 x 12 on every non-Linux-x86-64 target), source-level
+type/arity negatives, irq-safe and pure-function rejection for all twelve
+facades, raw-SIR intrinsic arity/types/target/lifetime and forged-descriptor
+negatives, a frozen shared-buffer lifetime negative, native O0-O3 value and
+cross-consistency checks (getpriority nice vs `sched_getattr` nice, policy
+agreement between scalar and record queries, per-policy priority-bound table
+including the kernel-reported DEADLINE `(0, 0)` form), facade and raw-helper
+error paths with count-only no-syscall proof for local rejections, injected
+`-EINTR` retry for eight of the syscalls (the rest are covered by the same
+helper pattern), anomalous scalar results converted to `-EIO`, and poked
+records decoded exactly (capget pattern) or rejected (sched_attr size).
+The injector is `tests/support/linux_sysinfo_sched_fault.py` with per-syscall
+ABI assertions on the register state it intercepts. The review-regression
+tests additionally pin: the exact `[-4095, -1]` errno interval (fake
+returns -16/-17/-38/-4095/-4096 through facade and raw helper, with a
+sentinel-filled caller buffer proving no copy on error), `sched_getattr`
+nice/priority/flags/size decoding against poked records plus the real
+`getpriority(pid 3)` cross-check, full-width sysinfo fields against a
+poked record with high halves set, ioprio NONE and bad-shape handling,
+full-mask sched_getscheduler validation, and fabricated no-write success
+under a real seccomp filter (facade `-EIO` where an invariant exists,
+defined zeroed bytes — never sentinel or stale stack — at the raw
+helpers).
+## Process identity and resources
+
+`std.os` exposes fifteen read-only process identity and resource queries on
+Linux x86-64, each a closed typed facade over its raw syscall — there is no
+raw-syscall executor behind them, and this surface contains **no setter and
+no process-wide mutation**: `setuid`/`setgid`/`setgroups`/`setrlimit`/
+`setpriority`/`setpgid`/`setsid` remain separate design work requiring its
+own approval.
+
+- Scalars `std.os.getuid()`, `geteuid()`, `getgid()`, `getegid()`,
+  `getppid()`, `gettid()`, `getpgrp() -> int` are infallible kernel
+  queries returned as plain non-negative ints (`getppid` reports the
+  parent as seen in the caller's PID namespace and is `0` only when that
+  parent lies outside the visible namespace — a same-namespace orphan
+  reparented to init reports init's pid, normally `1`, not `0`;
+  `gettid` equals the pid only for the
+  main thread).
+- `std.os.getpgid(pid)`, `getsid(pid) -> Result[int, int]`: every `pid`
+  outside `0..=INT_MAX` (negative **or** above `INT_MAX`) is rejected
+  locally with `Err(-22)` and issues no syscall. This is a deliberate
+  local bound, not a mirror of kernel behavior: `pid_t` is signed
+  32-bit, so the kernel silently truncates out-of-window pids on both
+  signs (`2^32` and `-2^32` both truncate to `0` = self, and
+  `-2^32 + live_pid` resolves that live pid), while an in-range
+  negative like `-1` reaches the kernel and comes back `ESRCH`, not
+  `EINVAL`. `pid = 0` addresses the caller; kernel `ESRCH` for
+  in-window pids surfaces unchanged — observed only while the
+  identifier stays unallocated, since a reaped pid may be recycled
+  before this query runs. The source-callable raw helper
+  `linux_host_session_query` enforces the same `0..=INT_MAX` window
+  itself, so direct raw calls cannot bypass the bound either.
+- `std.os.getresuid()`, `getresgid() -> Result[ResIds, int]` decode the
+  real/effective/saved triplet from a private buffer that must be exactly
+  12 bytes, so a forged slice can neither narrow nor widen the three
+  kernel writes.
+- `std.os.getgroups(&mut out) -> Result[int, int]` fills 4-byte group ids
+  with `slots = len(out) / 4` checked against the real capacity without
+  multiplication (a forged slot count cannot wrap past the comparison;
+  a set that does not fit surfaces the kernel's `Err(-22)` with the
+  documented untouched-buffer behavior), and
+  `std.os.getgroups_count() -> Result[int, int]` is the `getgroups(0, NULL)`
+  size query. The two calls are not atomic — only a privileged
+  `setgroups(2)` can change the set in between.
+- `std.os.getrlimit(kind: RlimitKind) -> Result[Rlimit, int]` is the read
+  half of `prlimit64` only: pid `0`, the new-limit pointer hard-wired to
+  `NULL` in the raw helper, so this path can never mutate limits;
+  `RlimitKind` is a closed 16-variant enum. `-1` decodes as
+  `RLIM_INFINITY` (no limit).
+- `std.os.getrusage() -> Result[Rusage, int]` is `RUSAGE_SELF` only —
+  `RUSAGE_CHILDREN` depends on reaping order and is deliberately not
+  expressible. The kernel copy-out is a fixed 144-byte record on x86-64
+  (BSD Reno layout with the always-zero `ixrss`/`idrss`/`isrss` slots), so
+  the raw helper demands a slice of exactly 144 bytes — a smaller buffer
+  would be overrun by the kernel — and the facade decodes from a private
+  buffer (times in microseconds, `maxrss_kb` in KiB; usage is monotone
+  within a process).
+
+Numeric identifiers are not capabilities: a pid/tid/uid/gid value read
+here proves nothing about ownership, authority or liveness of the process
+it names — identifiers are recycled by the kernel, and the contracts say
+this explicitly instead of implying handle semantics.
+
+Error policy is split by where a rejection happens. Local guards
+(negative pid, pid above `INT_MAX` in the session queries, where the
+kernel would truncate `pid_t` and resolve another process,
+out-of-closed-range kind/resource/who, wrong buffer
+length, slot overflow) return `Err(-22)` before any syscall; kernel
+errors (`ESRCH`, `EPERM`, and the kernel's own `EINVAL`) surface
+unchanged as `Err(-errno)`. Under a subverted negative result the
+`Result` facades return `Err` instead of decoding zeros; buffer state
+after a subverted successful result is not claimed. The scalar identity
+queries are infallible on the kernel path and therefore return plain
+ints rather than `Result`.
+
+Only Linux x86-64 is supported; AArch64, RISC-V64, Windows and
+bare-metal targets are rejected with E0902 at compile time. Tests:
+`tests/linux_identity_tests.rs` — native O0–O3 value contracts
+(`getpgid(pid) == getpgrp`, `getsid` consistency, groups filled into a
+`NGROUPS_MAX`-sized buffer against a baked `os.getgroups()` snapshot (no
+fixed ambient-group-count assumption), `getrlimit` compared against baked
+python `resource` values, rusage non-negative and monotone, real/effective
+uids cross-checked against the scalar getters while the saved uid is not
+assumed equal to real, `pid_t` boundaries — `getpgid(INT_MAX)` ->
+`ESRCH` since `pid_max <= 2^22`, `INT_MAX+1`/`2^32`/`2^32+pid` ->
+local `-EINVAL`), the negative window in both the facades and the raw
+helper (`-1`, `INT_MIN-1`, `-2^32`, `-2^32 + live pid` × both kinds
+-> local `-EINVAL`, no syscall — the kernel would truncate wide
+negatives to `0` = self and answer `ESRCH` for `-1`),
+`ESRCH` on a spawned-and-reaped child baked from the
+harness while the pid stays unallocated, a recycled pid tolerated),
+source-level type/arity negatives, raw-SIR
+kind/buffer-length/resource/who negatives,
+catalog exports, and a count-only ptrace injector proving the local
+guards — including every `pid > INT_MAX` form in both facades and the
+raw helper — issue no syscall. Injection evidence (forged returns,
+syscall counts) is kept strictly separate from real-kernel runs.
+
 ## Safe wrapper roadmap
 
 Общие правила error/ownership/buffer contracts и Linux x86-64/AArch64/RISC-V64 syscall ABI зафиксированы в [Linux safe-wrapper rules](LINUX_SAFE_WRAPPER_RULES.md). Typed anonymous page-mapping API реализован на всех трёх Linux ABI: x86-64 native runtime tests, AArch64/RISC-V64 cross-target ELF tests O0–O3. Для последних native/emulated runtime execution пока не подтверждалась. `SYS_MADVISE` в каталоге — только номер UAPI; отдельный типизированный `std.mem.advise_pages` поддерживает недеструктивные hints на Linux x86-64.
 
-Wrappers should provide typed, checked operations rather than forwarding arbitrary register values. Current ten-stage progress:
+Wrappers should provide typed, checked operations rather than forwarding arbitrary register values. Current eleven-stage progress:
 
 1. **Inventory:** completed in [the inventory](LINUX_HOST_API_INVENTORY.md); source wrappers and per-target aliases are recorded.
 2. **Safe-wrapper rules:** documented in [Linux safe-wrapper rules](LINUX_SAFE_WRAPPER_RULES.md), including errno, ownership, memory, target gates and the three Linux ABIs.
@@ -416,7 +734,8 @@ Wrappers should provide typed, checked operations rather than forwarding arbitra
 7. **Network/IPC:** bounded IPv4/IPv6 stream/datagram and AF_UNIX stream socketpair, stream send-all with progress, typed shutdown and explicit-close lifecycle are implemented and tested on Linux x86-64. DNSSEC, pathname sockets, ancillary data and linear socket ownership remain outside this bounded subset.
 8. **Synchronization/specialized interfaces:** complete for the bounded Linux x86-64 eventfd, pidfd, memfd, inotify, FD-xattr, epoll, timerfd and getrandom entropy-query subsets described above. Futex is explicitly deferred and not exposed; BPF, io_uring, mount/namespaces, perf, ptrace and device ioctl are outside this scope and require dedicated types, policy and kernel/configuration-specific tests.
 9. **Thematic UAPI constants:** complete for the bounded fixed-value CAP/IN/MFD/Linux-fcntl/AT/RWH/RWF/DN/seccomp families listed above, with exhaustive name checks and compile-time value assertions on Linux x86-64, AArch64 and RISC-V64. Broader Linux UAPI macro coverage remains incomplete by design.
-10. **Completeness matrix:** pending. Each x86-64 UAPI syscall needs an explicit wrapper/higher-level/conditional/unsupported status plus evidence appropriate to the claim. AArch64 and RISC-V64 remain experimental, outside the current completion scope; cross-compilation alone is not runtime coverage.
+10. **File allocation/locking/transfer and fine-grained waits:** complete for the bounded Linux x86-64 `fallocate`/`fadvise64`/`sync_file_range`/`syncfs`/`flock`/`sendfile`/`copy_file_range`, `clock_getres`/relative `clock_nanosleep` and `epoll_pwait2` subsets described above, with native O0–O3 tests, deterministic EINTR/short/ENOSYS injections and count-only local-rejection proofs. Range/extent preconditions beyond the local checks remain kernel/filesystem-dependent and are surfaced, not hidden.
+11. **Completeness matrix:** pending. Each x86-64 UAPI syscall needs an explicit wrapper/higher-level/conditional/unsupported status plus evidence appropriate to the claim. AArch64 and RISC-V64 remain experimental, outside the current completion scope; cross-compilation alone is not runtime coverage.
 
 A subsystem is complete only when its public signatures, target matrix, error policy, memory/ownership contract, tests and documentation are in place. The syscall number table is a foundation, not completion of all callable Linux syscalls.
 

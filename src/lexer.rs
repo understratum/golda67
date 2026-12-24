@@ -64,6 +64,8 @@ pub enum TokenKind {
     TyMappedPages,
     TyDmaBuf,
     TyDmaInFlight,
+    TyFutexWord,
+    TyFutexParticipant,
     TyI64x4,
     TyF64x4,
 
@@ -343,6 +345,8 @@ impl Lexer {
                 "MappedPages" => TokenKind::TyMappedPages,
                 "DmaBuf" => TokenKind::TyDmaBuf,
                 "DmaInFlight" => TokenKind::TyDmaInFlight,
+                "FutexWord" => TokenKind::TyFutexWord,
+                "FutexParticipant" => TokenKind::TyFutexParticipant,
                 "i64x4" => TokenKind::TyI64x4,
                 "f64x4" => TokenKind::TyF64x4,
                 _ => TokenKind::Ident(ident.to_string()),
