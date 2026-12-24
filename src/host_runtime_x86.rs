@@ -823,7 +823,7 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.label("done");c.b(&[0x48,0x83,0xc4,24,0xc3]);
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
         }
-        "__rt_host_run"=>return process_run(),
+        "__rt_host_run"|"__rt_host_run_at"=>return process_run(name=="__rt_host_run_at"),
         "__rt_host_signal"=>{
             // rdi=positive pid, rsi=signal 1..64. Never retry kill on EINTR:
             // delivery may already have happened and repeating is observable.
@@ -1834,6 +1834,261 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.b(&[0x0f,0x05,0xc3]); // syscall; ret
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -EINVAL
         },
+        "__rt_host_setpgid" => {
+            // rdi = pid (0 = calling process), rsi = pgid. Both words are
+            // closed to [0, INT_MAX] before setpgid(109): pid_t truncation
+            // is rejected locally, exactly like session_query. EPERM/ESRCH
+            // and every other kernel error surface unchanged; no EINTR
+            // restart (the call is not interruptible once entered).
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"invalid"); // pid >=0
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"invalid"); // pid<=INT_MAX
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"invalid"); // pgid>=0
+            c.b(&[0x48,0x81,0xfe,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"invalid"); // pgid<=INT_MAX
+            c.b(&[0xb8,109,0,0,0,0x0f,0x05,0xc3]); // setpgid; ret
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        },
+        "__rt_host_setsid" => {
+            // setsid(112): no arguments, no local rejects. Returns the new
+            // session id (>=0) or -errno; EPERM when the caller already is
+            // a process-group leader surfaces as-is. Not interruptible.
+            c.b(&[0xb8,112,0,0,0,0x0f,0x05,0xc3]); // setsid; ret
+        },
+        "__rt_host_setpriority" => {
+            // rdi = which (0 process /1 pgrp /2 user), rsi = who, rdx =
+            // nice in [-20,19]. The closed domains precede the syscall so
+            // the kernel never sees a truncated who or a wild nice.
+            c.b(&[0x48,0x83,0xff,2]);c.branch(&[0x0f,0x87],"invalid"); // which<=2
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"invalid"); // who>=0
+            c.b(&[0x48,0x81,0xfe,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"invalid"); // who<=INT_MAX
+            c.b(&[0x48,0x83,0xfa,0xec]);c.branch(&[0x0f,0x8c],"invalid"); // prio>=-20
+            c.b(&[0x48,0x83,0xfa,19]);c.branch(&[0x0f,0x8f],"invalid"); // prio<=19
+            c.b(&[0xb8,141,0,0,0,0x0f,0x05,0xc3]); // setpriority; ret
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        },
+        "__rt_host_setrlimit" => {
+            // rdi = resource (0..15), rsi = cur, rdx = max. The two limit
+            // words pass through as raw rlim_t bit patterns (a -1 is
+            // RLIM_INFINITY), so no sign rewriting happens here; the
+            // kernel enforces cur<=max and the resource domain is closed
+            // before setrlimit(160) reads the private stack record.
+            c.b(&[0x48,0x81,0xff,15,0,0,0]);c.branch(&[0x0f,0x87],"invalid"); // resource<=15
+            c.b(&[0x48,0x83,0xec,16]); // sub rsp,16 (struct rlimit)
+            c.b(&[0x48,0x89,0x34,0x24]); // [rsp] = cur
+            c.b(&[0x48,0x89,0x54,0x24,8]); // [rsp+8] = max
+            c.b(&[0x48,0x89,0xe6]); // rsi = &rlim (the syscall wants the record pointer, not the raw soft word)
+            c.b(&[0xb8,160,0,0,0,0x0f,0x05]); // setrlimit(resource, &rlim)
+            c.b(&[0x48,0x83,0xc4,16,0xc3]); // add rsp,16; ret
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        },
+        "__rt_host_readahead" => {
+            // rdi = fd, rsi = offset (>=0), rdx = count (>=0). The file
+            // position is never consulted or moved by readahead(187); a
+            // negative word would wrap into a huge size_t, so both ranges
+            // are rejected locally. The call schedules read-ahead and
+            // returns without transferring bytes; EINTR surfaces as-is.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"invalid"); // fd>=0
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"invalid"); // fd<=INT_MAX
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"invalid"); // offset>=0
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x88],"invalid"); // count>=0
+            c.b(&[0xb8,187,0,0,0,0x0f,0x05,0xc3]); // readahead; ret
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        },
+        "__rt_host_pidfd_getfd" => {
+            // rdi = pidfd, rsi = target_fd, flags hard-wired to 0.
+            // pidfd_getfd(438) needs PTRACE_MODE_READ_REALCREDS against
+            // the target: EPERM surfaces unchanged and no descriptor is
+            // created. Both words are closed to [0, INT_MAX] first.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"invalid");
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"invalid");
+            c.b(&[0x48,0x81,0xfe,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x31,0xd2]); // rdx = flags0
+            c.b(&[0xb8,0xb6,1,0,0,0x0f,0x05,0xc3]); // pidfd_getfd(438); ret
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        },
+        "__rt_host_utime" => {
+            // rdi = path ptr, rsi = path len, rdx = atime sec, rcx = mtime
+            // sec. A private16-byte utimbuf (two i64 seconds) lives on the
+            // stack next to the NUL-terminated path copy; utime(132) only
+            // reads both. EINTR restarts like chmod/open (the retry is
+            // unobservable for a whole-second timestamp set).
+            c.b(&[0x49,0x89,0xc8]); // mov r8, rcx (mtime sec survives the copy)
+            c.b(&[0x48,0x81,0xec,0x18,0x10,0,0]); // sub rsp,4120 (path4104 + utimbuf16)
+            c.b(&[0x48,0x81,0xfe,0xff,0x0f,0,0]);c.branch(&[0x0f,0x87],"long"); // len<=4095
+            c.b(&[0x31,0xc9]);c.label("copy");c.b(&[0x48,0x39,0xf1]);c.branch(&[0x0f,0x84],"copied");
+            c.b(&[0x0f,0xb6,0x04,0x0f,0x84,0xc0]);c.branch(&[0x0f,0x84],"invalid"); // interior NUL
+            c.b(&[0x88,0x04,0x0c,0x48,0xff,0xc1]);c.branch(&[0xe9],"copy");
+            c.label("copied");c.b(&[0xc6,0x04,0x0c,0x00]); // NUL terminate
+            c.b(&[0x48,0x89,0x94,0x24,0x08,0x10,0,0]); // [rsp+0x1008] = atime (rdx)
+            c.b(&[0x4c,0x89,0x84,0x24,0x10,0x10,0,0]); // [rsp+0x1010] = mtime (r8)
+            c.b(&[0x48,0x89,0xe7]); // rdi = path
+            c.b(&[0x48,0x8d,0xb4,0x24,0x08,0x10,0,0]); // rsi = &utimbuf
+            c.label("retry");c.b(&[0xb8,132,0,0,0,0x0f,0x05]);
+            c.b(&[0x48,0x83,0xf8,0xfc]);c.branch(&[0x0f,0x84],"retry"); // EINTR restart
+            c.b(&[0x48,0x81,0xc4,0x18,0x10,0,0,0xc3]); // add rsp,4120; ret
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff]);
+            c.branch(&[0xe9],"return");
+            c.label("long");c.b(&[0x48,0xc7,0xc0,0xdc,0xff,0xff,0xff]);
+            c.label("return");c.b(&[0x48,0x81,0xc4,0x18,0x10,0,0,0xc3]);
+        },
+        "__rt_host_utimes" => {
+            // rdi = path ptr, rsi = path len, rdx/rcx = atime sec/usec,
+            // r8/r9 = mtime sec/usec. A private32-byte timeval[2] record
+            // (four i64 words) is built next to the path copy; utimes(235)
+            // only reads it. EINTR restarts like open/chmod.
+            c.b(&[0x49,0x89,0xca]); // mov r10, rcx (a_usec survives the copy)
+            c.b(&[0x48,0x81,0xec,0x28,0x10,0,0]); // sub rsp,4136 (path4104 + timeval32)
+            c.b(&[0x48,0x81,0xfe,0xff,0x0f,0,0]);c.branch(&[0x0f,0x87],"long");
+            c.b(&[0x31,0xc9]);c.label("copy");c.b(&[0x48,0x39,0xf1]);c.branch(&[0x0f,0x84],"copied");
+            c.b(&[0x0f,0xb6,0x04,0x0f,0x84,0xc0]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x88,0x04,0x0c,0x48,0xff,0xc1]);c.branch(&[0xe9],"copy");
+            c.label("copied");c.b(&[0xc6,0x04,0x0c,0x00]);
+            c.b(&[0x48,0x89,0x94,0x24,0x08,0x10,0,0]); // [0x1008] a_sec (rdx)
+            c.b(&[0x4c,0x89,0x94,0x24,0x10,0x10,0,0]); // [0x1010] a_usec (r10)
+            c.b(&[0x4c,0x89,0x84,0x24,0x18,0x10,0,0]); // [0x1018] m_sec (r8)
+            c.b(&[0x4c,0x89,0x8c,0x24,0x20,0x10,0,0]); // [0x1020] m_usec (r9)
+            c.b(&[0x48,0x89,0xe7]); // rdi = path
+            c.b(&[0x48,0x8d,0xb4,0x24,0x08,0x10,0,0]); // rsi = &timeval[0]
+            c.label("retry");c.b(&[0xb8,235,0,0,0,0x0f,0x05]);
+            c.b(&[0x48,0x83,0xf8,0xfc]);c.branch(&[0x0f,0x84],"retry");
+            c.b(&[0x48,0x81,0xc4,0x28,0x10,0,0,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff]);
+            c.branch(&[0xe9],"return");
+            c.label("long");c.b(&[0x48,0xc7,0xc0,0xdc,0xff,0xff,0xff]);
+            c.label("return");c.b(&[0x48,0x81,0xc4,0x28,0x10,0,0,0xc3]);
+        },
+        "__rt_host_futimesat" => {
+            // rdi = dirfd (-100 AT_FDCWD or [0,INT_MAX]), rsi/rdx = path
+            // view, rcx/r8 = atime sec/usec, r9/r10 = mtime sec/usec.
+            // dirfd and atime sec are parked on the stack because the path
+            // copy reuses rdi/rsi/rcx. futimesat(261) reads the private
+            //32-byte timeval[2]; EINTR restarts like open.
+            c.b(&[0x48,0x83,0xff,0x9c]);c.branch(&[0x0f,0x84],"dirfd_ok"); // -100
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"pre_invalid");
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"pre_invalid");
+            c.label("dirfd_ok");
+            c.b(&[0x48,0x81,0xec,0x30,0x10,0,0]); // sub rsp,4144 (path4104 + timeval32 + saved dirfd8)
+            c.b(&[0x48,0x89,0xbc,0x24,0x28,0x10,0,0]); // save dirfd at [0x1028]
+            c.b(&[0x49,0x89,0xcb]); // r11 = a_sec (rcx)
+            c.b(&[0x48,0x81,0xfa,0xff,0x0f,0,0]);c.branch(&[0x0f,0x87],"long"); // path len(rdx)
+            c.b(&[0x48,0x89,0xf7]); // rdi = path ptr (was rsi)
+            c.b(&[0x48,0x89,0xd6]); // rsi = path len (was rdx)
+            c.b(&[0x31,0xc9]);c.label("copy");c.b(&[0x48,0x39,0xf1]);c.branch(&[0x0f,0x84],"copied");
+            c.b(&[0x0f,0xb6,0x04,0x0f,0x84,0xc0]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x88,0x04,0x0c,0x48,0xff,0xc1]);c.branch(&[0xe9],"copy");
+            c.label("copied");c.b(&[0xc6,0x04,0x0c,0x00]);
+            c.b(&[0x4c,0x89,0x9c,0x24,0x08,0x10,0,0]); // [0x1008] a_sec (r11)
+            c.b(&[0x4c,0x89,0x84,0x24,0x10,0x10,0,0]); // [0x1010] a_usec (r8)
+            c.b(&[0x4c,0x89,0x8c,0x24,0x18,0x10,0,0]); // [0x1018] m_sec (r9)
+            c.b(&[0x4c,0x89,0x94,0x24,0x20,0x10,0,0]); // [0x1020] m_usec (r10)
+            c.b(&[0x48,0x8b,0xbc,0x24,0x28,0x10,0,0]); // rdi = dirfd
+            c.b(&[0x48,0x89,0xe6]); // rsi = path
+            c.b(&[0x48,0x8d,0x94,0x24,0x08,0x10,0,0]); // rdx = &timeval[0]
+            c.label("retry");c.b(&[0xb8,0x05,0x01,0,0,0x0f,0x05]); // mov eax,261
+            c.b(&[0x48,0x83,0xf8,0xfc]);c.branch(&[0x0f,0x84],"retry");
+            c.b(&[0x48,0x81,0xc4,0x30,0x10,0,0,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff]);
+            c.branch(&[0xe9],"return");
+            c.label("long");c.b(&[0x48,0xc7,0xc0,0xdc,0xff,0xff,0xff]);
+            c.label("return");c.b(&[0x48,0x81,0xc4,0x30,0x10,0,0,0xc3]);
+            c.label("pre_invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        },
+        "__rt_host_utimensat" => {
+            // rdi = dirfd (-100 or [0,INT_MAX]), rsi/rdx = path view,
+            // rcx = times pointer (the32-byte LE record: a_sec, a_nsec, m_sec,
+            // m_nsec as i64 words), r8 = byte length (=32), r9 =
+            // AT flags (closed to {0,256,4096,4352}). The helper copies
+            // the path, loads the four words into a private timespec[2]
+            // record, and issues utimensat(280); EINTR restarts like open.
+            c.b(&[0x48,0x81,0xec,0x48,0x10,0,0]); // sub rsp,4168 (path + record + dirfd + flags)
+            c.b(&[0x49,0x89,0xca]); // r10 = times ptr (rcx) — survives validation
+            c.b(&[0x49,0x83,0xf8,0x20]);c.branch(&[0x0f,0x85],"invalid"); // times byte len ==32
+            c.b(&[0x49,0x81,0xf9,0xff,0xff,0,0]);c.branch(&[0x0f,0x87],"invalid"); // flags<=0xffff
+            c.b(&[0x44,0x89,0xc8]); // eax = r9d (flags)
+            c.b(&[0x25,0xff,0xee,0xff,0xff]); // and eax,~(256|4096)
+            c.branch(&[0x0f,0x85],"invalid"); // any other AT bit -> EINVAL
+            c.b(&[0x48,0x83,0xff,0x9c]);c.branch(&[0x0f,0x84],"dirfd_ok"); // -100
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"invalid");
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"invalid");
+            c.label("dirfd_ok");
+            c.b(&[0x89,0xf8]); // eax = dirfd
+            c.b(&[0x89,0x84,0x24,0x28,0x10,0,0]); // dirfd dword at [0x1028]
+            c.b(&[0x4c,0x89,0x8c,0x24,0x30,0x10,0,0]); // flags at [0x1030] (r9)
+            c.b(&[0x48,0x81,0xfa,0xff,0x0f,0,0]);c.branch(&[0x0f,0x87],"long"); // path len(rdx)<=4095
+            c.b(&[0x48,0x89,0xf7]); // rdi = path ptr (rsi)
+            c.b(&[0x48,0x89,0xd6]); // rsi = path len (rdx)
+            c.b(&[0x31,0xc9]);c.label("copy");c.b(&[0x48,0x39,0xf1]);c.branch(&[0x0f,0x84],"copied");
+            c.b(&[0x0f,0xb6,0x04,0x0f,0x84,0xc0]);c.branch(&[0x0f,0x84],"invalid"); // interior NUL
+            c.b(&[0x88,0x04,0x0c,0x48,0xff,0xc1]);c.branch(&[0xe9],"copy");
+            c.label("copied");c.b(&[0xc6,0x04,0x0c,0x00]);
+            // Load the four i64 words from the caller's times record.
+            c.b(&[0x49,0x8b,0x12]); // rdx = [r10] a_sec
+            c.b(&[0x48,0x89,0x94,0x24,0x08,0x10,0,0]); // [0x1008]
+            c.b(&[0x49,0x8b,0x52,0x08]); // a_nsec
+            c.b(&[0x48,0x89,0x94,0x24,0x10,0x10,0,0]); // [0x1010]
+            c.b(&[0x49,0x8b,0x52,0x10]); // m_sec
+            c.b(&[0x48,0x89,0x94,0x24,0x18,0x10,0,0]); // [0x1018]
+            c.b(&[0x49,0x8b,0x52,0x18]); // m_nsec
+            c.b(&[0x48,0x89,0x94,0x24,0x20,0x10,0,0]); // [0x1020]
+            c.b(&[0x48,0x63,0xbc,0x24,0x28,0x10,0,0]); // movsxd rdi, dirfd dword
+            c.b(&[0x48,0x89,0xe6]); // rsi = path
+            c.b(&[0x48,0x8d,0x94,0x24,0x08,0x10,0,0]); // rdx = &timespec[0]
+            c.b(&[0x4c,0x8b,0x94,0x24,0x30,0x10,0,0]); // r10 = flags
+            c.label("retry");c.b(&[0xb8,0x18,0x01,0,0]); // mov eax,280
+            c.b(&[0x0f,0x05]);
+            c.b(&[0x48,0x83,0xf8,0xfc]);c.branch(&[0x0f,0x84],"retry");
+            c.b(&[0x48,0x81,0xc4,0x48,0x10,0,0,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff]);
+            c.branch(&[0xe9],"return");
+            c.label("long");c.b(&[0x48,0xc7,0xc0,0xdc,0xff,0xff,0xff]);
+            c.label("return");c.b(&[0x48,0x81,0xc4,0x48,0x10,0,0,0xc3]);
+        },
+        "__rt_host_openat2" => {
+            // rdi = dirfd (-100 or [0,INT_MAX]), rsi/rdx = path view,
+            // rcx = open flags (closed to the exact mode mapping0/0x41/
+            //0x241), r8 = perm (<=0777), r9 = resolve bits (closed to
+            // BENEATH|NO_MAGICLINKS|NO_SYMLINKS|NO_XDEV|IN_ROOT =0x2F).
+            // A private24-byte open_how record {flags,mode,resolve} is
+            // built next to the path copy; openat2(437) reads it. EINTR
+            // restarts like open(257).
+            c.b(&[0x48,0x83,0xff,0x9c]);c.branch(&[0x0f,0x84],"dirfd_ok");
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"pre_invalid");
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"pre_invalid");
+            c.label("dirfd_ok");
+            c.b(&[0x48,0x83,0xf9,0]);c.branch(&[0x0f,0x84],"flags_ok"); //0 O_RDONLY
+            c.b(&[0x48,0x81,0xf9,0x41,0,0,0]);c.branch(&[0x0f,0x84],"flags_ok"); //0x41
+            c.b(&[0x48,0x81,0xf9,0x41,0x02,0,0]);c.branch(&[0x0f,0x85],"pre_invalid"); //0x241 else invalid
+            c.label("flags_ok");
+            c.b(&[0x49,0x81,0xf8,0xff,0x01,0,0]);c.branch(&[0x0f,0x87],"pre_invalid"); // perm<=0777
+            c.b(&[0x4c,0x89,0xc8]); // rax = resolve (r9)
+            c.b(&[0x25,0xd0,0xff,0xff,0xff]); // and eax,~0x2F (resolve closed set)
+            c.branch(&[0x0f,0x85],"pre_invalid"); // resolve bits outside BENEATH..IN_ROOT
+            c.b(&[0x49,0x89,0xcb]); // r11 = flags (rcx) — survives the path copy
+            c.b(&[0x48,0x81,0xec,0x28,0x10,0,0]); // sub rsp,4136 (path4104 + how24 + dirfd8)
+            c.b(&[0x48,0x89,0xbc,0x24,0x20,0x10,0,0]); // save dirfd [0x1020]
+            c.b(&[0x48,0x81,0xfa,0xff,0x0f,0,0]);c.branch(&[0x0f,0x87],"long"); // path len(rdx)
+            c.b(&[0x48,0x89,0xf7]); // rdi = path ptr
+            c.b(&[0x48,0x89,0xd6]); // rsi = path len
+            c.b(&[0x31,0xc9]);c.label("copy");c.b(&[0x48,0x39,0xf1]);c.branch(&[0x0f,0x84],"copied");
+            c.b(&[0x0f,0xb6,0x04,0x0f,0x84,0xc0]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x88,0x04,0x0c,0x48,0xff,0xc1]);c.branch(&[0xe9],"copy");
+            c.label("copied");c.b(&[0xc6,0x04,0x0c,0x00]);
+            c.b(&[0x4c,0x89,0x9c,0x24,0x08,0x10,0,0]); // [0x1008] how.flags (r11)
+            c.b(&[0x4c,0x89,0x84,0x24,0x10,0x10,0,0]); // [0x1010] how.mode (r8)
+            c.b(&[0x4c,0x89,0x8c,0x24,0x18,0x10,0,0]); // [0x1018] how.resolve (r9)
+            c.b(&[0x48,0x8b,0xbc,0x24,0x20,0x10,0,0]); // rdi = dirfd
+            c.b(&[0x48,0x89,0xe6]); // rsi = path
+            c.b(&[0x48,0x8d,0x94,0x24,0x08,0x10,0,0]); // rdx = &open_how
+            c.b(&[0x41,0xba,24,0,0,0]); // r10 = sizeof(open_how)
+            c.label("retry");c.b(&[0xb8,0xb5,1,0,0,0x0f,0x05]); // openat2 =437 =0x1B5
+            c.b(&[0x48,0x83,0xf8,0xfc]);c.branch(&[0x0f,0x84],"retry");
+            c.b(&[0x48,0x81,0xc4,0x28,0x10,0,0,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff]);
+            c.branch(&[0xe9],"return");
+            c.label("long");c.b(&[0x48,0xc7,0xc0,0xdc,0xff,0xff,0xff]);
+            c.label("return");c.b(&[0x48,0x81,0xc4,0x28,0x10,0,0,0xc3]);
+            c.label("pre_invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        },
         "__rt_host_res_ids" => {
             // rdi = kind (0 getresuid,1 getresgid), rsi = buffer, rdx =
             // capacity. The kernel writes three32-bit ids through three
@@ -2203,7 +2458,7 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             }
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
         }
-        "__rt_page_advise"|"__rt_page_map"|"__rt_page_protect"|"__rt_page_unmap"|"__rt_page_len"|"__rt_page_read"|"__rt_page_write"|"__rt_page_msync"|"__rt_page_mincore"|"__rt_page_mlock"|"__rt_page_munlock"=>return page_map(name),
+        "__rt_page_advise"|"__rt_page_map"|"__rt_page_protect"|"__rt_page_unmap"|"__rt_page_len"|"__rt_page_read"|"__rt_page_write"|"__rt_page_msync"|"__rt_page_mincore"|"__rt_page_mlock"|"__rt_page_munlock"|"__rt_page_futex_waitv"|"__rt_page_futex_wake"=>return page_map(name),
         // OwnedBuf ABI remains [word_count, zeroed payload...]. Each live
         // allocation has its own anonymous mapping; no bounded BSS pool.
         "__rt_owned_try_resize"=>{
@@ -2985,7 +3240,7 @@ pub(crate) fn name(func:crate::stdlib::StdFn)->Option<&'static str> {
         ScopedExecute {..}=>"__rt_scope_execute_private",ScopedRun {..}=>"__rt_scope_run_joined",ScopedWordCreate=>"__rt_scope_word_create_checked",ScopedWordDrop=>"__rt_scope_word_drop_checked",ScopedWordLoad=>"__rt_scope_word_load",ScopedWordStore=>"__rt_scope_word_store",ScopedWordCas=>"__rt_scope_word_cas",ScopedWordWait=>"__rt_scope_word_wait",ScopedWordWake=>"__rt_scope_word_wake",
         TryResizeBuf=>"__rt_owned_try_resize",HostCreateNew=>"__rt_host_create_new",HostRenameNew=>"__rt_host_rename_new",HostClockRead=>"__rt_host_clock_read",HostSeek=>"__rt_host_seek",HostTruncate=>"__rt_host_truncate",HostFstat=>"__rt_host_fstat",HostLstat=>"__rt_host_lstat",HostEnvCount=>"__rt_host_env_count",HostEnvAt=>"__rt_host_env_at",
         HostMkdir=>"__rt_host_mkdir",HostRemove=>"__rt_host_remove",HostRename=>"__rt_host_rename",HostOpenDir=>"__rt_host_open_dir",HostReadDir=>"__rt_host_read_dir",HostReadlink=>"__rt_host_readlink",HostSymlink=>"__rt_host_symlink",HostLinkat=>"__rt_host_linkat",HostGetcwd=>"__rt_host_getcwd",HostUname=>"__rt_host_uname",HostGetrandom=>"__rt_host_getrandom",HostFallocate=>"__rt_host_fallocate",HostFadvise64=>"__rt_host_fadvise64",HostSyncFileRange=>"__rt_host_sync_file_range",HostSyncfs=>"__rt_host_syncfs",HostFlock=>"__rt_host_flock",HostSendfile=>"__rt_host_sendfile",HostCopyFileRange=>"__rt_host_copy_file_range",HostClockRes=>"__rt_host_clock_getres",HostClockSleep=>"__rt_host_clock_nanosleep",HostEpollPwait2=>"__rt_host_epoll_pwait2",HostIdentity=>"__rt_host_identity",HostSessionQuery=>"__rt_host_session_query",HostResIds=>"__rt_host_res_ids",HostGroups=>"__rt_host_groups",HostGroupsCount=>"__rt_host_groups_count",HostRlimit=>"__rt_host_rlimit",HostRusage=>"__rt_host_rusage",|        HostMkdir=>"__rt_host_mkdir",HostRemove=>"__rt_host_remove",HostRename=>"__rt_host_rename",HostOpenDir=>"__rt_host_open_dir",HostReadDir=>"__rt_host_read_dir",HostReadlink=>"__rt_host_readlink",HostSymlink=>"__rt_host_symlink",HostLinkat=>"__rt_host_linkat",HostGetcwd=>"__rt_host_getcwd",HostUname=>"__rt_host_uname",HostGetrandom=>"__rt_host_getrandom",HostGetcpu=>"__rt_host_getcpu",HostSysinfo=>"__rt_host_sysinfo",HostTimes=>"__rt_host_times",HostGetpriority=>"__rt_host_getpriority",HostIoprioGet=>"__rt_host_ioprio_get",HostSchedGetscheduler=>"__rt_host_sched_getscheduler",HostSchedGetparam=>"__rt_host_sched_getparam",HostSchedGetPriorityMin=>"__rt_host_sched_get_priority_min",HostSchedGetPriorityMax=>"__rt_host_sched_get_priority_max",HostSchedRrGetInterval=>"__rt_host_sched_rr_get_interval",HostSchedGetattr=>"__rt_host_sched_getattr",HostCapget=>"__rt_host_capget",HostFallocate=>"__rt_host_fallocate",HostFadvise64=>"__rt_host_fadvise64",HostSyncFileRange=>"__rt_host_sync_file_range",HostSyncfs=>"__rt_host_syncfs",HostFlock=>"__rt_host_flock",HostSendfile=>"__rt_host_sendfile",HostCopyFileRange=>"__rt_host_copy_file_range",HostClockRes=>"__rt_host_clock_getres",HostClockSleep=>"__rt_host_clock_nanosleep",HostEpollPwait2=>"__rt_host_epoll_pwait2",HostIdentity=>"__rt_host_identity",HostSessionQuery=>"__rt_host_session_query",HostResIds=>"__rt_host_res_ids",HostGroups=>"__rt_host_groups",HostGroupsCount=>"__rt_host_groups_count",HostRlimit=>"__rt_host_rlimit",HostRusage=>"__rt_host_rusage",HostStatx=>"__rt_host_statx",HostFstatat=>"__rt_host_fstatat",HostAccess=>"__rt_host_access",HostFaccessat=>"__rt_host_faccessat",HostFaccessat2=>"__rt_host_faccessat2",HostStatfs=>"__rt_host_statfs",HostFstatfs=>"__rt_host_fstatfs",HostFchmod=>"__rt_host_fchmod",HostFchmodat=>"__rt_host_fchmodat",HostFchown=>"__rt_host_fchown",HostFchownat=>"__rt_host_fchownat",HostLchown=>"__rt_host_lchown",HostMkdirat=>"__rt_host_mkdirat",HostTruncatePath=>"__rt_host_truncate_path",
-        HostRun=>"__rt_host_run",HostSignal=>"__rt_host_signal",HostPollOne=>"__rt_host_poll_one",HostPollMany=>"__rt_host_poll_many",HostSocketOpen=>"__rt_host_socket_open",HostSocketOpen6=>"__rt_host_socket_open6",HostSocketError=>"__rt_host_socket_error",HostSocketDisconnect=>"__rt_host_socket_disconnect",HostSocketConnect=>"__rt_host_socket_connect",HostSocketBind=>"__rt_host_socket_bind",HostSocketConnect6=>"__rt_host_socket_connect6",HostSocketMulticast=>"__rt_host_socket_multicast",HostSocketBind6=>"__rt_host_socket_bind6",HostSocketListen=>"__rt_host_socket_listen",HostSocketShutdown=>"__rt_host_socket_shutdown",HostSocketNonblocking=>"__rt_host_socket_nonblocking",HostSocketLocal=>"__rt_host_socket_local",HostSocketPeer=>"__rt_host_socket_peer",HostSocketAccept=>"__rt_host_socket_accept",HostSocketPair=>"__rt_host_socket_pair",HostXattrGet=>"__rt_host_xattr_get",HostXattrSet=>"__rt_host_xattr_set",HostXattrList=>"__rt_host_xattr_list",HostXattrRemove=>"__rt_host_xattr_remove",HostInotifyOpen=>"__rt_host_inotify_open",HostInotifyAdd=>"__rt_host_inotify_add",HostInotifyRemove=>"__rt_host_inotify_remove",HostEpollOpen=>"__rt_host_epoll_open",HostEpollCtl=>"__rt_host_epoll_ctl",HostEpollWait=>"__rt_host_epoll_wait",HostEpollPwait=>"__rt_host_epoll_pwait",HostTimerfdCreate=>"__rt_host_timerfd_create",HostTimerfdSettime=>"__rt_host_timerfd_settime",HostTimerfdGettime=>"__rt_host_timerfd_gettime",HostMemfdCreate=>"__rt_host_memfd_create",HostReadv2=>"__rt_host_readv2",HostWritev2=>"__rt_host_writev2",HostPread=>"__rt_host_pread",HostPwrite=>"__rt_host_pwrite",HostPreadv=>"__rt_host_preadv",HostPwritev=>"__rt_host_pwritev",HostPreadv2=>"__rt_host_preadv2",HostPwritev2=>"__rt_host_pwritev2",HostSplice=>"__rt_host_splice",HostVmsplice=>"__rt_host_vmsplice",HostTee=>"__rt_host_tee",HostFdDup3=>"__rt_host_fd_dup3",HostFdPipe=>"__rt_host_fd_pipe",HostFdDup=>"__rt_host_fd_dup",HostFdSync=>"__rt_host_fd_sync",HostFdDataSync=>"__rt_host_fd_data_sync",HostMemfdGetSeals=>"__rt_host_memfd_get_seals",HostMemfdAddSeal=>"__rt_host_memfd_add_seal",HostEventfdOpen=>"__rt_host_eventfd_open",HostPidfdOpen=>"__rt_host_pidfd_open",HostPidfdSendSignal=>"__rt_host_pidfd_send_signal",HostSocketOption=>"__rt_host_socket_option",HostSocketTimeout=>"__rt_host_socket_timeout",HostSocketMulticastInterface=>"__rt_host_socket_multicast_interface",HostSocketIpOption=>"__rt_host_socket_ip_option",HostSocketSend=>"__rt_host_socket_send",HostSocketSendTo=>"__rt_host_socket_send_to",HostSocketRecvFrom=>"__rt_host_socket_recv_from",HostSocketRecv=>"__rt_host_socket_recv",HostChmod=>"__rt_host_chmod",        AllocBuf=>"__rt_owned_alloc",FreeBuf=>"__rt_owned_free",|        HostRun=>"__rt_host_run",HostSignal=>"__rt_host_signal",HostPollOne=>"__rt_host_poll_one",HostPollMany=>"__rt_host_poll_many",HostSocketOpen=>"__rt_host_socket_open",HostSocketOpen6=>"__rt_host_socket_open6",HostSocketError=>"__rt_host_socket_error",HostSocketDisconnect=>"__rt_host_socket_disconnect",HostSocketConnect=>"__rt_host_socket_connect",HostSocketBind=>"__rt_host_socket_bind",HostSocketConnect6=>"__rt_host_socket_connect6",HostSocketMulticast=>"__rt_host_socket_multicast",HostSocketBind6=>"__rt_host_socket_bind6",HostSocketListen=>"__rt_host_socket_listen",HostSocketShutdown=>"__rt_host_socket_shutdown",HostSocketNonblocking=>"__rt_host_socket_nonblocking",HostSocketLocal=>"__rt_host_socket_local",HostSocketPeer=>"__rt_host_socket_peer",HostSocketAccept=>"__rt_host_socket_accept",HostSocketPair=>"__rt_host_socket_pair",HostXattrGet=>"__rt_host_xattr_get",HostXattrSet=>"__rt_host_xattr_set",HostXattrList=>"__rt_host_xattr_list",HostXattrRemove=>"__rt_host_xattr_remove",HostInotifyOpen=>"__rt_host_inotify_open",HostInotifyAdd=>"__rt_host_inotify_add",HostInotifyRemove=>"__rt_host_inotify_remove",HostEpollOpen=>"__rt_host_epoll_open",HostEpollCtl=>"__rt_host_epoll_ctl",HostEpollWait=>"__rt_host_epoll_wait",HostEpollPwait=>"__rt_host_epoll_pwait",HostTimerfdCreate=>"__rt_host_timerfd_create",HostTimerfdSettime=>"__rt_host_timerfd_settime",HostTimerfdGettime=>"__rt_host_timerfd_gettime",HostMemfdCreate=>"__rt_host_memfd_create",HostReadv2=>"__rt_host_readv2",HostWritev2=>"__rt_host_writev2",HostPread=>"__rt_host_pread",HostPwrite=>"__rt_host_pwrite",HostFdDup3=>"__rt_host_fd_dup3",HostFdPipe=>"__rt_host_fd_pipe",HostFdDup=>"__rt_host_fd_dup",HostFdSync=>"__rt_host_fd_sync",HostFdDataSync=>"__rt_host_fd_data_sync",HostMemfdGetSeals=>"__rt_host_memfd_get_seals",HostMemfdAddSeal=>"__rt_host_memfd_add_seal",HostEventfdOpen=>"__rt_host_eventfd_open",HostPidfdOpen=>"__rt_host_pidfd_open",HostPidfdSendSignal=>"__rt_host_pidfd_send_signal",HostSocketOption=>"__rt_host_socket_option",HostSocketTimeout=>"__rt_host_socket_timeout",HostSocketMulticastInterface=>"__rt_host_socket_multicast_interface",HostSocketIpOption=>"__rt_host_socket_ip_option",HostSocketSend=>"__rt_host_socket_send",HostSocketSendTo=>"__rt_host_socket_send_to",HostSocketRecvFrom=>"__rt_host_socket_recv_from",HostSocketRecv=>"__rt_host_socket_recv",HostChmod=>"__rt_host_chmod",        AllocBuf=>"__rt_owned_alloc",FreeBuf=>"__rt_owned_free",
+        HostRun=>"__rt_host_run",HostSignal=>"__rt_host_signal",HostPollOne=>"__rt_host_poll_one",HostPollMany=>"__rt_host_poll_many",HostSocketOpen=>"__rt_host_socket_open",HostSocketOpen6=>"__rt_host_socket_open6",HostSocketError=>"__rt_host_socket_error",HostSocketDisconnect=>"__rt_host_socket_disconnect",HostSocketConnect=>"__rt_host_socket_connect",HostSocketBind=>"__rt_host_socket_bind",HostSocketConnect6=>"__rt_host_socket_connect6",HostSocketMulticast=>"__rt_host_socket_multicast",HostSocketBind6=>"__rt_host_socket_bind6",HostSocketListen=>"__rt_host_socket_listen",HostSocketShutdown=>"__rt_host_socket_shutdown",HostSocketNonblocking=>"__rt_host_socket_nonblocking",HostSocketLocal=>"__rt_host_socket_local",HostSocketPeer=>"__rt_host_socket_peer",HostSocketAccept=>"__rt_host_socket_accept",HostSocketPair=>"__rt_host_socket_pair",HostXattrGet=>"__rt_host_xattr_get",HostXattrSet=>"__rt_host_xattr_set",HostXattrList=>"__rt_host_xattr_list",HostXattrRemove=>"__rt_host_xattr_remove",HostInotifyOpen=>"__rt_host_inotify_open",HostInotifyAdd=>"__rt_host_inotify_add",HostInotifyRemove=>"__rt_host_inotify_remove",HostEpollOpen=>"__rt_host_epoll_open",HostEpollCtl=>"__rt_host_epoll_ctl",HostEpollWait=>"__rt_host_epoll_wait",HostEpollPwait=>"__rt_host_epoll_pwait",HostTimerfdCreate=>"__rt_host_timerfd_create",HostTimerfdSettime=>"__rt_host_timerfd_settime",HostTimerfdGettime=>"__rt_host_timerfd_gettime",HostMemfdCreate=>"__rt_host_memfd_create",HostReadv2=>"__rt_host_readv2",HostWritev2=>"__rt_host_writev2",HostPread=>"__rt_host_pread",HostPwrite=>"__rt_host_pwrite",HostPreadv=>"__rt_host_preadv",HostPwritev=>"__rt_host_pwritev",HostPreadv2=>"__rt_host_preadv2",HostPwritev2=>"__rt_host_pwritev2",HostSplice=>"__rt_host_splice",HostVmsplice=>"__rt_host_vmsplice",HostTee=>"__rt_host_tee",HostSetpgid=>"__rt_host_setpgid",HostSetsid=>"__rt_host_setsid",HostSetpriority=>"__rt_host_setpriority",HostSetrlimit=>"__rt_host_setrlimit",HostReadahead=>"__rt_host_readahead",HostOpenat2=>"__rt_host_openat2",HostPidfdGetfd=>"__rt_host_pidfd_getfd",HostUtime=>"__rt_host_utime",HostUtimes=>"__rt_host_utimes",HostFutimesat=>"__rt_host_futimesat",HostUtimensat=>"__rt_host_utimensat",HostRunAt=>"__rt_host_run_at",FutexWaitv=>"__rt_page_futex_waitv",FutexWake=>"__rt_page_futex_wake",HostFdDup3=>"__rt_host_fd_dup3",HostFdPipe=>"__rt_host_fd_pipe",HostFdDup=>"__rt_host_fd_dup",HostFdSync=>"__rt_host_fd_sync",HostFdDataSync=>"__rt_host_fd_data_sync",HostMemfdGetSeals=>"__rt_host_memfd_get_seals",HostMemfdAddSeal=>"__rt_host_memfd_add_seal",HostEventfdOpen=>"__rt_host_eventfd_open",HostPidfdOpen=>"__rt_host_pidfd_open",HostPidfdSendSignal=>"__rt_host_pidfd_send_signal",HostSocketOption=>"__rt_host_socket_option",HostSocketTimeout=>"__rt_host_socket_timeout",HostSocketMulticastInterface=>"__rt_host_socket_multicast_interface",HostSocketIpOption=>"__rt_host_socket_ip_option",HostSocketSend=>"__rt_host_socket_send",HostSocketSendTo=>"__rt_host_socket_send_to",HostSocketRecvFrom=>"__rt_host_socket_recv_from",HostSocketRecv=>"__rt_host_socket_recv",HostChmod=>"__rt_host_chmod",        AllocBuf=>"__rt_owned_alloc",FreeBuf=>"__rt_owned_free",|        HostRun=>"__rt_host_run",HostSignal=>"__rt_host_signal",HostPollOne=>"__rt_host_poll_one",HostPollMany=>"__rt_host_poll_many",HostSocketOpen=>"__rt_host_socket_open",HostSocketOpen6=>"__rt_host_socket_open6",HostSocketError=>"__rt_host_socket_error",HostSocketDisconnect=>"__rt_host_socket_disconnect",HostSocketConnect=>"__rt_host_socket_connect",HostSocketBind=>"__rt_host_socket_bind",HostSocketConnect6=>"__rt_host_socket_connect6",HostSocketMulticast=>"__rt_host_socket_multicast",HostSocketBind6=>"__rt_host_socket_bind6",HostSocketListen=>"__rt_host_socket_listen",HostSocketShutdown=>"__rt_host_socket_shutdown",HostSocketNonblocking=>"__rt_host_socket_nonblocking",HostSocketLocal=>"__rt_host_socket_local",HostSocketPeer=>"__rt_host_socket_peer",HostSocketAccept=>"__rt_host_socket_accept",HostSocketPair=>"__rt_host_socket_pair",HostXattrGet=>"__rt_host_xattr_get",HostXattrSet=>"__rt_host_xattr_set",HostXattrList=>"__rt_host_xattr_list",HostXattrRemove=>"__rt_host_xattr_remove",HostInotifyOpen=>"__rt_host_inotify_open",HostInotifyAdd=>"__rt_host_inotify_add",HostInotifyRemove=>"__rt_host_inotify_remove",HostEpollOpen=>"__rt_host_epoll_open",HostEpollCtl=>"__rt_host_epoll_ctl",HostEpollWait=>"__rt_host_epoll_wait",HostEpollPwait=>"__rt_host_epoll_pwait",HostTimerfdCreate=>"__rt_host_timerfd_create",HostTimerfdSettime=>"__rt_host_timerfd_settime",HostTimerfdGettime=>"__rt_host_timerfd_gettime",HostMemfdCreate=>"__rt_host_memfd_create",HostReadv2=>"__rt_host_readv2",HostWritev2=>"__rt_host_writev2",HostPread=>"__rt_host_pread",HostPwrite=>"__rt_host_pwrite",HostFdDup3=>"__rt_host_fd_dup3",HostFdPipe=>"__rt_host_fd_pipe",HostFdDup=>"__rt_host_fd_dup",HostFdSync=>"__rt_host_fd_sync",HostFdDataSync=>"__rt_host_fd_data_sync",HostMemfdGetSeals=>"__rt_host_memfd_get_seals",HostMemfdAddSeal=>"__rt_host_memfd_add_seal",HostEventfdOpen=>"__rt_host_eventfd_open",HostPidfdOpen=>"__rt_host_pidfd_open",HostPidfdSendSignal=>"__rt_host_pidfd_send_signal",HostSocketOption=>"__rt_host_socket_option",HostSocketTimeout=>"__rt_host_socket_timeout",HostSocketMulticastInterface=>"__rt_host_socket_multicast_interface",HostSocketIpOption=>"__rt_host_socket_ip_option",HostSocketSend=>"__rt_host_socket_send",HostSocketSendTo=>"__rt_host_socket_send_to",HostSocketRecvFrom=>"__rt_host_socket_recv_from",HostSocketRecv=>"__rt_host_socket_recv",HostChmod=>"__rt_host_chmod",        AllocBuf=>"__rt_owned_alloc",FreeBuf=>"__rt_owned_free",
         MapPages=>"__rt_page_map",ProtectPages=>"__rt_page_protect",UnmapPages=>"__rt_page_unmap",MappedLen=>"__rt_page_len",MappedRead=>"__rt_page_read",MappedWrite=>"__rt_page_write",AdvisePages=>"__rt_page_advise",Msync=>"__rt_page_msync",Mincore=>"__rt_page_mincore",Mlock=>"__rt_page_mlock",Munlock=>"__rt_page_munlock",|        MapPages=>"__rt_page_map",ProtectPages=>"__rt_page_protect",UnmapPages=>"__rt_page_unmap",MappedLen=>"__rt_page_len",MappedRead=>"__rt_page_read",MappedWrite=>"__rt_page_write",AdvisePages=>"__rt_page_advise",
         HostArgCount=>"__rt_host_arg_count",HostArgAt=>"__rt_host_arg_at",HostOpen=>"__rt_host_open",
         HostReadByte=>"__rt_host_read_byte",HostWriteByte=>"__rt_host_write_byte",HostClose=>"__rt_host_close",HostRead=>"__rt_host_read",HostWrite=>"__rt_host_write",
@@ -3189,6 +3444,83 @@ fn page_map(name:&str)->Vec<u8> {
             c.b(&[0xb8,nr as u8,(nr>>8) as u8,0,0,0x0f,0x05,0xc3]);
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
         }
+        "__rt_page_futex_waitv"=>{
+            // rdi=live owner, rsi=page-local byte offset (4-aligned, off+4
+            // inside capacity), rdx=expected value (u32 domain), rcx=timeout
+            // ms (<0 = forever). Owner tag + range run through the page-write
+            // validation; a private64-byte frame holds the one futex_waitv
+            // {val@0, uaddr=owner+4096+off@8, flags=130@16, reserved=0@20}
+            // plus an optional absolute timespec@32 (clock_gettime228 +
+            // rel). syscall449: rdi=&waitv, rsi=1, rdx=0, r8=clockid1,
+            // r10=&ts or NULL. Result as-is (>=0 woken, -ETIMEDOUT/-EINTR
+            // surface); NO restart — the wait carries a deadline.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x84],"pre_invalid");
+            c.b(&[0x48,0x81,0x7f,24,0x50,0x41,0x4d,0x50]);c.branch(&[0x0f,0x85],"pre_invalid");
+            c.b(&[0x48,0x83,0xec,0x40]); // sub rsp,64
+            c.b(&[0x48,0x89,0x14,0x24]); // waitv.val = rdx
+            c.b(&[0x4c,0x8b,0x07]); // r8 = capacity (logical bytes)
+            c.b(&[0x49,0x89,0xf1]); // r9 = offset (rsi arg — header+0x10 is prot, not offset)
+            c.b(&[0x4d,0x39,0xc1]);c.branch(&[0x0f,0x87],"invalid"); // offset >= capacity (jae)
+            c.b(&[0x41,0xf7,0xc1,3,0,0,0]);c.branch(&[0x0f,0x85],"invalid"); // offset%4
+            c.b(&[0x4d,0x8d,0x51,0x04]); // lea r10,[r9+4]
+            c.b(&[0x4d,0x39,0xc2]);c.branch(&[0x0f,0x87],"invalid"); // off+4 > capacity
+            c.b(&[0x48,0x8d,0x87,0x00,0x10,0,0]); // lea rax,[rdi+0x1000]
+            c.b(&[0x4c,0x01,0xc8]); // add rax,r9
+            c.b(&[0x48,0x89,0x44,0x24,8]); // waitv.uaddr
+            c.b(&[0xc7,0x44,0x24,0x10,0x82,0,0,0]); // flags =130 (FUTEX_32|PRIVATE)
+            c.b(&[0xc7,0x44,0x24,0x14,0,0,0,0]); // reserved =0
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x88],"invalid"); // val <0 cannot pack into u32
+            c.b(&[0xb8,0xff,0xff,0xff,0xff]); // mov eax,0xffffffff (zero-extended — cmp r64,imm32 would sign-extend!)
+            c.b(&[0x48,0x39,0xc2]);c.branch(&[0x0f,0x87],"invalid"); // val > u32
+            c.b(&[0x48,0x83,0xf9,0]);c.branch(&[0x0f,0x88],"timeout_zero"); // rel<0 -> forever
+            c.b(&[0x48,0x89,0x4c,0x24,0x30]); // park rel
+            c.b(&[0xbf,1,0,0,0]); // CLOCK_MONOTONIC (matches waitv clockid)
+            c.b(&[0x48,0x8d,0x74,0x24,0x20]); // lea rsi,[rsp+0x20]
+            c.b(&[0xb8,0xe4,0,0,0,0x0f,0x05]); // clock_gettime(228)
+            c.b(&[0x48,0x8b,0x44,0x24,0x20]); // now.sec
+            c.b(&[0x48,0x03,0x44,0x24,0x30]); // + rel
+            c.b(&[0x48,0xb9,0x00,0xca,0x9a,0x3b,0,0,0,0]); // rcx =1e9
+            c.b(&[0x31,0xd2]);c.b(&[0x48,0xf7,0xf1]); // div rcx
+            c.b(&[0x48,0x89,0x44,0x24,0x20]); // ts.sec
+            c.b(&[0x48,0x89,0x54,0x24,0x28]); // ts.nsec
+            c.b(&[0x4c,0x8d,0x54,0x24,0x20]); // lea r10,[rsp+0x20]
+            c.b(&[0xeb,0x03]); // jmp syscall_part (skip the forever path)
+            c.label("timeout_zero");c.b(&[0x4d,0x31,0xd2]); // r10 =0
+            c.label("syscall_part");
+            c.b(&[0x48,0x89,0xe7]); // rdi = &waitv
+            c.b(&[0xbe,1,0,0,0]); // esi = nr_futexes =1
+            c.b(&[0x31,0xd2]); // edx = waitv flags =0
+            c.b(&[0x41,0xb8,1,0,0,0]); // r8d = clockid =1 (CLOCK_MONOTONIC)
+            c.b(&[0xb8,0xc1,1,0,0]); // eax =449
+            c.b(&[0x0f,0x05]);
+            c.b(&[0x48,0x83,0xc4,0x40,0xc3]); // add rsp,64; ret (result as-is)
+            c.label("invalid");c.b(&[0x48,0x83,0xc4,0x40,0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("pre_invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_page_futex_wake"=>{
+            // rdi=live owner, rsi=page-local byte offset (4-aligned, off+4
+            // inside capacity), rdx=number of waiters ([0,INT_MAX]). Same
+            // offset domain as waitv; then a pure register syscall:
+            // futex(202, uaddr=owner+4096+off, FUTEX_WAKE_PRIVATE=129,
+            // count, NULL, NULL, 0). Result as-is (>=0 woken, 0 when
+            // nothing waited); no stack, no timeout, no restart.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x48,0x81,0x7f,24,0x50,0x41,0x4d,0x50]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x4c,0x8b,0x07]); // r8 = capacity (logical bytes)
+            c.b(&[0x49,0x89,0xf1]); // r9 = offset (rsi arg)
+            c.b(&[0x4d,0x39,0xc1]);c.branch(&[0x0f,0x87],"invalid"); // off >= capacity (jae)
+            c.b(&[0x41,0xf7,0xc1,3,0,0,0]);c.branch(&[0x0f,0x85],"invalid"); // off%4
+            c.b(&[0x4d,0x8d,0x51,0x04]); // lea r10,[r9+4]
+            c.b(&[0x4d,0x39,0xc2]);c.branch(&[0x0f,0x87],"invalid"); // off+4 > capacity
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x88],"invalid"); // count >=0
+            c.b(&[0x48,0x81,0xfa,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x8f],"invalid"); // <=INT_MAX
+            c.b(&[0x48,0x8d,0xbf,0x00,0x10,0,0]); // lea rdi,[rdi+0x1000]
+            c.b(&[0x4c,0x01,0xcf]); // add rdi,r9 (uaddr += off)
+            c.b(&[0xbe,0x81,0,0,0]); // esi = FUTEX_WAKE_PRIVATE =129
+            c.b(&[0xb8,202,0,0,0]); // eax = futex
+            c.b(&[0x0f,0x05,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
         "__rt_page_len"=>{
             c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x84],"invalid");
             c.b(&[0x48,0x81,0x7f,24,0x50,0x41,0x4d,0x50]);c.branch(&[0x0f,0x85],"invalid");
@@ -3232,7 +3564,7 @@ fn page_map(name:&str)->Vec<u8> {
 // reports -errno through the CLOEXEC pipe and exits 127 without parent cleanup.
 // Encodings carry readable instruction comments; no assembler/build helper is
 // needed by the compiler or emitted executable. Port with this module to G.
-fn process_run()->Vec<u8> {
+fn process_run(at:bool)->Vec<u8> {
     let mut c=Code::default();
     c.b(&[0x53]); // push   rbx
     c.b(&[0x55]); // push   rbp
@@ -3241,17 +3573,60 @@ fn process_run()->Vec<u8> {
     c.b(&[0x41,0x56]); // push   r14
     c.b(&[0x41,0x57]); // push   r15
     c.b(&[0x48,0x81,0xec,0x88,0x90,0x00,0x00]); // sub    rsp,0x9088
-    c.b(&[0x49,0x89,0xfe]); // mov    r14,rdi
-    c.b(&[0x49,0x89,0xf7]); // mov    r15,rsi
-    c.b(&[0x49,0x89,0xd4]); // mov    r12,rdx
-    c.b(&[0x49,0x89,0xcd]); // mov    r13,rcx
-    c.b(&[0x4c,0x89,0x84,0x24,0x20,0x90,0x00,0x00]); // mov    QWORD PTR [rsp+0x9020],r8
-    c.b(&[0x4c,0x89,0x8c,0x24,0x28,0x90,0x00,0x00]); // mov    QWORD PTR [rsp+0x9028],r9
-    c.b(&[0x4c,0x89,0x94,0x24,0x30,0x90,0x00,0x00]); // mov    QWORD PTR [rsp+0x9030],r10
-    c.b(&[0x48,0xc7,0x84,0x24,0x08,0x90,0x00,0x00,0xff,0xff,0xff,0xff]); // mov    QWORD PTR [rsp+0x9008],0xffffffffffffffff
-    c.b(&[0x48,0xc7,0x84,0x24,0x10,0x90,0x00,0x00,0xff,0xff,0xff,0xff]); // mov    QWORD PTR [rsp+0x9010],0xffffffffffffffff
-    c.b(&[0xc7,0x84,0x24,0x18,0x90,0x00,0x00,0xff,0xff,0xff,0xff]); // mov    DWORD PTR [rsp+0x9018],0xffffffff
-    c.b(&[0x48,0xc7,0x84,0x24,0x58,0x90,0x00,0x00,0x00,0x00,0x00,0x00]); // mov    QWORD PTR [rsp+0x9058],0x0
+    if at {
+        // run_at entry (HostRunAt): rdi = dirfd (-100 AT_FDCWD or
+        // [0,INT_MAX]), rsi/rdx = file path view (may be empty — then the
+        // child execs the dirfd itself via AT_EMPTY_PATH), rcx/r8 = argv
+        // blob view, r9 = packed std fds (in<<42)|(out<<21)|err, each
+        // [0,0x1fffff] closed by the gld wrapper. Park the file view and
+        // dirfd, remap the shared registers onto the run() layout, unpack
+        // the three fds over the slots the standard entry fills from
+        // r8/r9/r10, mirror the four state inits, then re-check dirfd
+        // before joining the byte-identical run() body at regs_done.
+        c.b(&[0x48,0x89,0xbc,0x24,0x70,0x90,0x00,0x00]); // [rsp+0x9070] = dirfd
+        c.b(&[0x48,0x89,0xb4,0x24,0x60,0x90,0x00,0x00]); // [rsp+0x9060] = file ptr
+        c.b(&[0x48,0x89,0x94,0x24,0x68,0x90,0x00,0x00]); // [rsp+0x9068] = file len
+        c.b(&[0x49,0x89,0xf6]); // r14 = file ptr (rsi) — shared path validation
+        c.b(&[0x49,0x89,0xd7]); // r15 = file len (rdx)
+        c.b(&[0x49,0x89,0xcc]); // r12 = argv ptr (rcx) — modrm cc: reg=001(rcx), rm=100+B(r12)
+        c.b(&[0x4d,0x89,0xc5]); // r13 = argv len (r8)
+        c.b(&[0x4c,0x89,0xc8]); // rax = r9 (packed fds)
+        c.b(&[0x48,0xc1,0xe8,42]); // >>42 (in)
+        c.b(&[0x25,0xff,0xff,0x1f,0x00]); // &0x1fffff
+        c.b(&[0x48,0x89,0x84,0x24,0x20,0x90,0x00,0x00]); // [rsp+0x9020] = in
+        c.b(&[0x4c,0x89,0xc8]); // rax = r9
+        c.b(&[0x48,0xc1,0xe8,21]); // >>21 (out)
+        c.b(&[0x25,0xff,0xff,0x1f,0x00]);
+        c.b(&[0x48,0x89,0x84,0x24,0x28,0x90,0x00,0x00]); // [rsp+0x9028] = out
+        c.b(&[0x4c,0x89,0xc8]); // rax = r9
+        c.b(&[0x25,0xff,0xff,0x1f,0x00]); // &0x1fffff (err, low21)
+        c.b(&[0x48,0x89,0x84,0x24,0x30,0x90,0x00,0x00]); // [rsp+0x9030] = err
+        c.b(&[0x48,0xc7,0x84,0x24,0x08,0x90,0x00,0x00,0xff,0xff,0xff,0xff]);
+        c.b(&[0x48,0xc7,0x84,0x24,0x10,0x90,0x00,0x00,0xff,0xff,0xff,0xff]);
+        c.b(&[0xc7,0x84,0x24,0x18,0x90,0x00,0x00,0xff,0xff,0xff,0xff]);
+        c.b(&[0x48,0xc7,0x84,0x24,0x58,0x90,0x00,0x00,0x00,0x00,0x00,0x00]);
+        // dirfd closed domain: -100 (AT_FDCWD) or [0, INT_MAX].
+        c.b(&[0x48,0x83,0xff,0x9c]); // cmp rdi,-100
+        c.b(&[0x74,0x16]); // je dirfd_ok: skip test(3)+js(6)+cmp(7)+ja(6)
+        c.b(&[0x48,0x85,0xff]); // test rdi,rdi
+        c.branch(&[0x0f,0x88],"invalid");
+        c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]); // cmp rdi,INT_MAX
+        c.branch(&[0x0f,0x87],"invalid");
+        c.branch(&[0xe9],"regs_done");
+    } else {
+        c.b(&[0x49,0x89,0xfe]); // mov    r14,rdi
+        c.b(&[0x49,0x89,0xf7]); // mov    r15,rsi
+        c.b(&[0x49,0x89,0xd4]); // mov    r12,rdx
+        c.b(&[0x49,0x89,0xcd]); // mov    r13,rcx
+        c.b(&[0x4c,0x89,0x84,0x24,0x20,0x90,0x00,0x00]); // mov    QWORD PTR [rsp+0x9020],r8
+        c.b(&[0x4c,0x89,0x8c,0x24,0x28,0x90,0x00,0x00]); // mov    QWORD PTR [rsp+0x9028],r9
+        c.b(&[0x4c,0x89,0x94,0x24,0x30,0x90,0x00,0x00]); // mov    QWORD PTR [rsp+0x9030],r10
+        c.b(&[0x48,0xc7,0x84,0x24,0x08,0x90,0x00,0x00,0xff,0xff,0xff,0xff]); // mov    QWORD PTR [rsp+0x9008],0xffffffffffffffff
+        c.b(&[0x48,0xc7,0x84,0x24,0x10,0x90,0x00,0x00,0xff,0xff,0xff,0xff]); // mov    QWORD PTR [rsp+0x9010],0xffffffffffffffff
+        c.b(&[0xc7,0x84,0x24,0x18,0x90,0x00,0x00,0xff,0xff,0xff,0xff]); // mov    DWORD PTR [rsp+0x9018],0xffffffff
+        c.b(&[0x48,0xc7,0x84,0x24,0x58,0x90,0x00,0x00,0x00,0x00,0x00,0x00]); // mov    QWORD PTR [rsp+0x9058],0x0
+    }
+    c.label("regs_done");
     c.b(&[0x49,0x81,0xff,0xff,0x0f,0x00,0x00]); // cmp    r15,0xfff
     c.branch(&[0x0f,0x87],"too_long"); // ja     350 <too_long>
     c.b(&[0x4d,0x85,0xed]); // test   r13,r13
@@ -3430,11 +3805,31 @@ fn process_run()->Vec<u8> {
     c.b(&[0xff,0xc3]); // inc    ebx
     c.b(&[0x83,0xfb,0x03]); // cmp    ebx,0x3
     c.branch(&[0x0f,0x82],"child_dup"); // jb     2d5 <child_dup>
-    c.b(&[0x48,0x89,0xe7]); // mov    rdi,rsp
-    c.b(&[0x48,0x8d,0xb4,0x24,0x00,0x10,0x00,0x00]); // lea    rsi,[rsp+0x1000]
-    c.b(&[0x48,0x8d,0x94,0x24,0x58,0x90,0x00,0x00]); // lea    rdx,[rsp+0x9058]
-    c.b(&[0xb8,0x3b,0x00,0x00,0x00]); // mov    eax,0x3b
-    c.b(&[0x0f,0x05]); // syscall
+    if at {
+        // run_at exec: execveat(322) with the caller's dirfd (parked at
+        // [rsp+0x9070]), pathname = the file view at [rsp+0x9060] (an
+        // empty path selects AT_EMPTY_PATH so the kernel execs the dirfd
+        // itself — the memfd/fd use case), argv at [rsp+0x1000] (built by
+        // the shared blob scan), envp = the NULL slot at [rsp+0x9058].
+        // The result falls through to the shared child_error report.
+        c.b(&[0x48,0x8b,0xbc,0x24,0x70,0x90,0x00,0x00]); // mov rdi,[rsp+0x9070] dirfd
+        c.b(&[0x48,0x89,0xe6]); // rsi = [rsp] NUL-terminated path copy
+        c.b(&[0x48,0x8d,0x94,0x24,0x00,0x10,0x00,0x00]); // lea rdx,[rsp+0x1000] argv
+        c.b(&[0x4c,0x8d,0x94,0x24,0x58,0x90,0x00,0x00]); // lea r10,[rsp+0x9058] envp
+        c.b(&[0x45,0x31,0xc0]); // xor r8d,r8d flags =0
+        c.b(&[0x8a,0x06]); // mov al,[rsi]
+        c.b(&[0x84,0xc0]); // test al,al
+        c.b(&[0x75,0x06]); // jne skip (mov r8d,0x1000 is6 bytes)
+        c.b(&[0x41,0xb8,0x00,0x10,0x00,0x00]); // mov r8d,0x1000 (AT_EMPTY_PATH)
+        c.b(&[0xb8,0x42,0x01,0x00,0x00]); // mov eax,322 (execveat)
+        c.b(&[0x0f,0x05]);
+    } else {
+        c.b(&[0x48,0x89,0xe7]); // mov    rdi,rsp
+        c.b(&[0x48,0x8d,0xb4,0x24,0x00,0x10,0x00,0x00]); // lea    rsi,[rsp+0x1000]
+        c.b(&[0x48,0x8d,0x94,0x24,0x58,0x90,0x00,0x00]); // lea    rdx,[rsp+0x9058]
+        c.b(&[0xb8,0x3b,0x00,0x00,0x00]); // mov    eax,0x3b
+        c.b(&[0x0f,0x05]); // syscall
+    }
     c.label("child_error");
     c.b(&[0x89,0x84,0x24,0x50,0x90,0x00,0x00]); // mov    DWORD PTR [rsp+0x9050],eax
     c.label("child_report");

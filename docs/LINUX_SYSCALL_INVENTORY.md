@@ -77,7 +77,7 @@ runtime-тестов до реализации; их contracts и evidence пр�
 `tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
 `tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;
 **P** `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs`;
-**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **T10** `tests/linux_alloc_time_stage10_tests.rs`; **T13** `tests/linux_vector_io_stage13_tests.rs`; **T14** `tests/linux_paths_meta_tests.rs`; **Q** `tests/linux_sysinfo_sched_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
+**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **T10** `tests/linux_alloc_time_stage10_tests.rs`; **T13** `tests/linux_vector_io_stage13_tests.rs`; **T14** `tests/linux_paths_meta_tests.rs`, `tests/linux_process_time_stage14_tests.rs`; **Q** `tests/linux_sysinfo_sched_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
 **A** `tests/allocator_runtime_tests.rs`; **S** `src/par_threads_x86.rs`,
 `src/async_scheduler_x86.rs`, `tests/scheduler_runtime_regression_tests.rs`;
 **X** `src/codegen_x86_64.rs`, `tests/host_runtime_tests.rs`; **B**
@@ -182,7 +182,7 @@ ABI или ветка была протестирована. Детальные 
 | `EVENTFD` | 284 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.eventfd_open uses eventfd2 with CLOEXEC; blocking and nonblocking modes | — | design |
 | `EVENTFD2` | 290 | 19 | 19 | W | std.os.eventfd_open/open_nonblocking (counter/semaphore) | x86 | N |
 | `EXECVE` | 59 | 221 | 221 | H | std.os.run (empty environment) | x86 | P |
-| `EXECVEAT` | 322 | 281 | 281 | P | Child lifecycle: owned child, exec failure, reap and cancellation contract | — | design |
+| `EXECVEAT` | 322 | 281 | 281 | H | std.os.run_at (dirfd-relative synchronous runner over execveat with AT_EMPTY_PATH fallback; closed stdin/stdout/stderr words, empty environment, same status decoding as run) | x86 | T14 |
 | `EXIT` | 60 | 93 | 93 | D | Thread exit or thread-directed legacy signal lacks a safe thread lifecycle contract | — | design |
 | `EXIT_GROUP` | 231 | 94 | 94 | H | exit intrinsic and backend termination; process runner failure | all backend | P,B |
 | `FACCESSAT` | 269 | 48 | 48 | W | std.os.faccessat_bytes (typed DirFd, mode closed, flags closed to AT_EACCESS/AT_SYMLINK_NOFOLLOW/AT_EMPTY_PATH) | x86 | T14 |
@@ -213,9 +213,9 @@ ABI или ветка была протестирована. Детальные 
 | `FSTATFS` | 138 | 44 | 44 | W | std.os.fstatfs (typed Statfs from a borrowed descriptor, fd range-checked) | x86 | T14 |
 | `FSYNC` | 74 | 82 | 82 | W | std.os.fsync | x86 | FD |
 | `FTRUNCATE` | 77 | 46 | 46 | W | std.os.truncate/memfd_set_len; std.fs.host_truncate | x86 | F |
-| `FUTEX` | 202 | 98 | 98 | P | Memory/IPC: linear owner, layout, sharing and synchronization contract | — | design |
-| `FUTEX_WAITV` | 449 | 449 | 449 | P | Memory/IPC: linear owner, layout, sharing and synchronization contract | — | design |
-| `FUTIMESAT` | 261 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records; Propose typed timestamps/dirfd; consider utimensat semantics | — | design |
+| `FUTEX` | 202 | 98 | 98 | W | std.mem.futex_wake (mapped-slot u32 owner pins the address; count <0 or >INT_MAX -> -EINVAL; wake 0 = 0) | x86 | T14 |
+| `FUTEX_WAITV` | 449 | 449 | 449 | W | std.mem.futex_waitv (single entry, private FUTEX_32 waiter; val must pack u32, offset %4 and off+4<=capacity else -EINVAL; count <0 or >INT_MAX -> -EINVAL; val mismatch -> -EAGAIN; timeout -> -ETIMEDOUT) | x86 | T14 |
+| `FUTIMESAT` | 261 | — | — | W | std.os.futimesat (dirfd closed to -100 or [0,INT_MAX], private timeval[2], EINTR restart) | x86 | T14 |
 | `GETCPU` | 309 | 168 | 168 | W | std.os.getcpu (CpuLocation, tcache=NULL, EINTR retry) | x86 | Q |
 | `GETCWD` | 79 | 17 | 17 | W | std.os.getcwd_bytes (capacity2..4096, NUL-terminated path, EINTR retry) | x86 | C |
 | `GETDENTS` | 78 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.read_dir uses getdents64 and returns x86-64 ABI bytes | — | design |
@@ -235,7 +235,7 @@ ABI или ветка была протестирована. Детальные 
 | `GETRANDOM` | 318 | 278 | 278 | W | std.os.getrandom (typed GetrandomFlags, partial-result contract) | x86 | I9 |
 | `GETRESGID` | 120 | 150 | 150 | W | std.os.getresgid (Result of ResIds triplet from a private 12-byte buffer) | x86 | I10 |
 | `GETRESUID` | 118 | 148 | 148 | W | std.os.getresuid (Result of ResIds triplet from a private 12-byte buffer) | x86 | I10 |
-| `GETRLIMIT` | 97 | 163† | 163† | W | std.os.getrlimit (Result of Rlimit via prlimit64 read; no setter path) | x86 | I10 |
+| `GETRLIMIT` | 97 | 163† | 163† | W | std.os.getrlimit (Result of Rlimit via prlimit64 read; the setter lives in the separate SETRLIMIT row) | x86 | I10 |
 | `GETRUSAGE` | 98 | 165 | 165 | W | std.os.getrusage (Result of Rusage; RUSAGE_SELF only, 144-byte kernel record) | x86 | I10 |
 | `GETSID` | 124 | 156 | 156 | W | std.os.getsid (Result; pid outside 0..=INT_MAX rejected locally, no syscall; raw helper enforces the same window; kernel ESRCH surfaced) | x86 | I10 |
 | `GETSOCKNAME` | 51 | 204 | 204 | W | std.os.socket_local_ipv4/socket_local_ipv6 | x86 | N |
@@ -329,13 +329,13 @@ ABI или ветка была протестирована. Детальные 
 | `NFSSERVCTL` | 180 | 42 | 42 | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `OPEN` | 2 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.open_bytes uses openat with a closed OpenMode set | — | design |
 | `OPENAT` | 257 | 56 | 56 | W | std.os.open_bytes/open_dir_bytes/create_new_bytes; std.fs.host_open/open_dir/create_new; file probes | x86 | F,D,X |
-| `OPENAT2` | 437 | 437 | 437 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `OPENAT2` | 437 | 437 | 437 | W | std.os.openat2 (flags closed to 0/0x41/0x241, perm <=0777, resolve closed to BENEATH|NO_MAGICLINKS|NO_SYMLINKS|NO_XDEV|IN_ROOT=0x2F; private open_how record) | x86 | T14 |
 | `OPEN_BY_HANDLE_AT` | 304 | 265 | 265 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `OPEN_TREE` | 428 | 428 | 428 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `PAUSE` | 34 | — | — | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
 | `PERF_EVENT_OPEN` | 298 | 241 | 241 | D | Нет общего API: perf-specific ABI и permissions | — | policy |
 | `PERSONALITY` | 135 | 92 | 92 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
-| `PIDFD_GETFD` | 438 | 438 | 438 | P | Child lifecycle: owned child, exec failure, reap and cancellation contract; std.os.pidfd_open/send_signal exist; descriptor transfer needs ownership and permission design | — | design |
+| `PIDFD_GETFD` | 438 | 438 | 438 | W | std.os.pidfd_getfd (pidfd and target closed to [0,INT_MAX], flags hard-wired 0; EPERM surfaces without creating a descriptor) | x86 | T14 |
 | `PIDFD_OPEN` | 434 | 434 | 434 | W | std.os.pidfd_open (kernel-dependent) | x86 | N |
 | `PIDFD_SEND_SIGNAL` | 424 | 424 | 424 | W | std.os.pidfd_send_signal | x86 | N |
 | `PIPE` | 22 | — | — | H | std.os.pipe uses pipe2 (fixed CLOEXEC) | x86 | FD |
@@ -365,7 +365,7 @@ ABI или ветка была протестирована. Детальные 
 | `QUOTACTL` | 179 | 60 | 60 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `QUOTACTL_FD` | 443 | 443 | 443 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `READ` | 0 | 63 | 63 | W | std.os.read_some/memfd_read/inotify_read; std.fs.host_read; eventfd_read; process pipe | x86 | F,P,N,I8 |
-| `READAHEAD` | 187 | 213 | 213 | P | File I/O: bounded slices, offsets, partial progress and EINTR policy | — | design |
+| `READAHEAD` | 187 | 213 | 213 | W | std.os.readahead (fd/offset/count closed to non-negative words; no position move and no byte transfer; EINTR surfaces as-is) | x86 | T14 |
 | `READLINK` | 89 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.readlink_bytes/readlinkat_bytes provide the checked path subset via readlinkat with AT_FDCWD; no direct readlink syscall | — | design |
 | `READLINKAT` | 267 | 78 | 78 | W | std.os.readlink_bytes/readlinkat_bytes; bounded output, no NUL, Fd-branch dirfd check, empty path -ENOENT | x86 | L |
 | `READV` | 19 | 65 | 65 | W | std.os.readv2, exactly two checked byte slices | x86 | FD |
@@ -422,14 +422,14 @@ ABI или ветка была протестирована. Детальные 
 | `SETHOSTNAME` | 170 | 161 | 161 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `SETITIMER` | 38 | 103 | 103 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
 | `SETNS` | 308 | 268 | 268 | D | Нет общего API: namespaces и process-wide state | — | policy |
-| `SETPGID` | 109 | 154 | 154 | P | Priority, session and limit mutation: separate permission and process-wide mutation contract | — | design |
-| `SETPRIORITY` | 141 | 140 | 140 | P | Priority, session and limit mutation: separate permission and process-wide mutation contract | — | design |
+| `SETPGID` | 109 | 154 | 154 | W | std.os.setpgid (both words closed to [0,INT_MAX] before the syscall; EPERM/ESRCH surface unchanged) | x86 | T14 |
+| `SETPRIORITY` | 141 | 140 | 140 | W | std.os.setpriority (same closed PriorityWhich set as getpriority; who window checked; kernel range enforcement) | x86 | T14 |
 | `SETREGID` | 114 | 143 | 143 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `SETRESGID` | 119 | 149 | 149 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `SETRESUID` | 117 | 147 | 147 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `SETREUID` | 113 | 145 | 145 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
-| `SETRLIMIT` | 160 | 164† | 164† | P | Priority, session and limit mutation: separate permission and process-wide mutation contract | — | design |
-| `SETSID` | 112 | 157 | 157 | P | Priority, session and limit mutation: separate permission and process-wide mutation contract | — | design |
+| `SETRLIMIT` | 160 | 164† | 164† | W | std.os.setrlimit (same closed RlimitKind mapping as getrlimit; kernel enforces soft<=hard; EPERM surfaces as-is) | x86 | T14 |
+| `SETSID` | 112 | 157 | 157 | W | std.os.setsid (returns the new session id; EPERM when the caller already leads a process group) | x86 | T14 |
 | `SETSOCKOPT` | 54 | 208 | 208 | W | std.os.socket_option/socket_extra_option/socket_timeout/socket_ip_option/socket_multicast_ipv4/socket_multicast_ipv6/socket_multicast_interface_ipv4/socket_multicast_interface_ipv6 | x86 | N |
 | `SETTIMEOFDAY` | 164 | 170 | 170 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `SETUID` | 105 | 146 | 146 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
@@ -487,9 +487,9 @@ ABI или ветка была протестирована. Детальные 
 | `USELIB` | 134 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `USERFAULTFD` | 323 | 282 | 282 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `USTAT` | 136 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
-| `UTIME` | 132 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
-| `UTIMENSAT` | 280 | 88 | 88 | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
-| `UTIMES` | 235 | — | — | P | Paths and metadata: byte paths, dirfd ownership and typed flags/records | — | design |
+| `UTIME` | 132 | — | — | W | std.os.utime (whole-second private utimbuf, path <=4095 without interior NUL, EINTR restart) | x86 | T14 |
+| `UTIMENSAT` | 280 | 88 | 88 | W | std.os.utimensat (flags closed to {0, AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH, both}; nsec words pass through unvalidated, including UTIME_NOW/UTIME_OMIT sentinels; packed timespec[2] record) | x86 | T14 |
+| `UTIMES` | 235 | — | — | W | std.os.utimes (private timeval[2]; usec outside [0,999999] rejected by the kernel, EINTR restart) | x86 | T14 |
 | `VFORK` | 58 | — | — | D | Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts | — | design |
 | `VHANGUP` | 153 | 58 | 58 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `VMSPLICE` | 278 | 75 | 75 | W | std.os.vmsplice (single bounded readable slice into a pipe; VmspliceFlags 2/8; no EINTR restart) | x86 | T13 |

@@ -3231,6 +3231,153 @@ fn __std_os_run(path: &[u8], arguments: &[u8], stdin_fd: int, stdout_fd: int, st
     return Ok(ProcessStatus::Exited(u8((raw >> 8) & 255)))
 }
 
+// spawn a child through execveat(2) at a caller dirfd: -100 selects the
+// process working directory, an open directory descriptor makes the path
+// relative to it, and an empty path with that descriptor execs the
+// descriptor itself (memfd executables). The three stdio words are closed
+// to [0, 0x1fffff] and packed into one slot before the raw call; the
+// process-status decoding is byte-identical to run.
+fn __std_os_run_at(dirfd: int, path: &[u8], arguments: &[u8], stdin_fd: int, stdout_fd: int, stderr_fd: int) -> Result[ProcessStatus, int] {
+    __std_os_linux_file_guard()
+    if stdin_fd < 0 or stdin_fd > 2097151 { return Err(-9) }
+    if stdout_fd < 0 or stdout_fd > 2097151 { return Err(-9) }
+    if stderr_fd < 0 or stderr_fd > 2097151 { return Err(-9) }
+    let packed = (stdin_fd << 42) | (stdout_fd << 21) | stderr_fd
+    let raw = linux_host_run_at(dirfd, bytes_as_str(path), arguments, packed)
+    if raw < 0 { return Err(raw) }
+    let signal = raw & 127
+    if signal != 0 { return Ok(ProcessStatus::Signaled(u7(signal))) }
+    return Ok(ProcessStatus::Exited(u8((raw >> 8) & 255)))
+}
+
+// setpgid(2): move pid into pgid; both words are closed to [0, INT_MAX]
+// before the syscall and EPERM/ESRCH surface unchanged.
+fn __std_os_setpgid(pid: int, pgid: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let raw = linux_host_setpgid(pid, pgid)
+    if raw < 0 { return Err(raw) }
+    return Ok(raw)
+}
+
+// setsid(2): create a new session and process group for the caller and
+// return the new session id; EPERM when the caller already leads a
+// process group surfaces unchanged.
+fn __std_os_setsid() -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let raw = linux_host_setsid()
+    if raw < 0 { return Err(raw) }
+    return Ok(raw)
+}
+
+// setrlimit(2) for this process: the same closed resource mapping as
+// getrlimit; the kernel enforces soft<=hard and EPERM surfaces as-is.
+fn __std_os_setrlimit(kind: RlimitKind, soft: int, hard: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let resource = match kind {
+        RlimitKind::Cpu => 0,
+        RlimitKind::Fsize => 1,
+        RlimitKind::Data => 2,
+        RlimitKind::Stack => 3,
+        RlimitKind::Core => 4,
+        RlimitKind::Rss => 5,
+        RlimitKind::Nproc => 6,
+        RlimitKind::Nofile => 7,
+        RlimitKind::Memlock => 8,
+        RlimitKind::As => 9,
+        RlimitKind::Locks => 10,
+        RlimitKind::Sigpending => 11,
+        RlimitKind::Msgqueue => 12,
+        RlimitKind::Nice => 13,
+        RlimitKind::Rtprio => 14,
+        RlimitKind::Rttime => 15,
+    }
+    let raw = linux_host_setrlimit(resource, soft, hard)
+    if raw < 0 { return Err(raw) }
+    return Ok(0)
+}
+
+// readahead(2): schedule read-ahead for [offset, offset+count) without
+// moving the file position and without transferring bytes here; fd,
+// offset and count are closed to non-negative words before the call.
+fn __std_os_readahead(fd: int, offset: int, count: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let raw = linux_host_readahead(fd, offset, count)
+    if raw < 0 { return Err(raw) }
+    return Ok(0)
+}
+
+// openat2(2) with the closed how-subset: flags in {0, O_WRONLY|O_CREAT,
+// O_WRONLY|O_CREAT|O_TRUNC}, perm in [0,0777], resolve bits restricted
+// to BENEATH|NO_MAGICLINKS|NO_SYMLINKS|NO_XDEV|IN_ROOT (0x2f). Any
+// other word rejects locally with EINVAL before the syscall.
+fn __std_os_openat2(dirfd: int, path: &[u8], flags: int, perm: int, resolve: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if flags != 0 and flags != 65 and flags != 577 { return Err(-22) }
+    if resolve & -48 != 0 { return Err(-22) }
+    if perm < 0 or perm > 511 { return Err(-22) }
+    let fd = linux_host_openat2(dirfd, bytes_as_str(path), flags, perm, resolve)
+    if fd < 0 { return Err(fd) }
+    return Ok(fd)
+}
+
+// pidfd_getfd(2): duplicate target_fd out of the process owning pidfd;
+// both words close to [0, INT_MAX] and EPERM (ptrace access) surfaces
+// unchanged without creating a descriptor.
+fn __std_os_pidfd_getfd(pidfd: int, target_fd: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let fd = linux_host_pidfd_getfd(pidfd, target_fd)
+    if fd < 0 { return Err(fd) }
+    return Ok(fd)
+}
+
+// utime(2): set both access and modification times to whole seconds
+// through a private utimbuf; the path runs through the standard copy
+// and EINTR restarts inside the helper.
+fn __std_os_utime(path: &[u8], atime_sec: int, mtime_sec: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let raw = linux_host_utime(bytes_as_str(path), atime_sec, mtime_sec)
+    if raw < 0 { return Err(raw) }
+    return Ok(0)
+}
+
+// utimes(2): microsecond timestamps through a private timeval[2]; the
+// kernel rejects a usec outside [0,999999] and the path copy plus
+// EINTR restart live in the helper.
+fn __std_os_utimes(path: &[u8], a_sec: int, a_usec: int, m_sec: int, m_usec: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let raw = linux_host_utimes(bytes_as_str(path), a_sec, a_usec, m_sec, m_usec)
+    if raw < 0 { return Err(raw) }
+    return Ok(0)
+}
+
+// futimesat(2): dirfd-relative microsecond set (-100 = working
+// directory); dirfd closes to [-100, INT_MAX] inside the helper and
+// EINTR restarts like open.
+fn __std_os_futimesat(dirfd: int, path: &[u8], a_sec: int, a_usec: int, m_sec: int, m_usec: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let raw = linux_host_futimesat(dirfd, bytes_as_str(path), a_sec, a_usec, m_sec, m_usec)
+    if raw < 0 { return Err(raw) }
+    return Ok(0)
+}
+
+// utimensat(2): nanosecond set with the closed AT subset in flags
+// ({0, AT_SYMLINK_NOFOLLOW256, AT_EMPTY_PATH4096, both}). The four
+// time words are encoded little-endian into a private32-byte
+// timespec[2] record the helper loads after its path copy; the kernel
+// rejects a nsec outside [0,999999999] (UTIME_NOW/UTIME_OMIT pass
+// through as the raw -1/-2 words) and EINTR restarts like open.
+fn __std_os_utimensat(dirfd: int, path: &[u8], a_sec: int, a_nsec: int, m_sec: int, m_nsec: int, flags: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let mut bytes: [u8; 32] = [u8(0); 32]
+    for byte_index in 0..8 { bytes[byte_index] = u8((a_sec >> (byte_index * 8)) & 255) }
+    for byte_index in 0..8 { bytes[8 + byte_index] = u8((a_nsec >> (byte_index * 8)) & 255) }
+    for byte_index in 0..8 { bytes[16 + byte_index] = u8((m_sec >> (byte_index * 8)) & 255) }
+    for byte_index in 0..8 { bytes[24 + byte_index] = u8((m_nsec >> (byte_index * 8)) & 255) }
+    let raw = linux_host_utimensat(dirfd, bytes_as_str(path), &bytes, flags)
+    if raw < 0 { return Err(raw) }
+    return Ok(0)
+}
+
 // Typed epoll readiness subset for Linux x86-64. The epoll descriptor is a
 // copyable value: registrations are removed only by epoll_remove or by
 // closing the epoll descriptor; closing the epoll descriptor never closes
@@ -3730,6 +3877,18 @@ fn __std_os_getpriority(which: PriorityWhich, who: int) -> Result[int, int] {
     if raw >= -4095 and raw <= -1 { return Err(raw) }
     if raw < 1 or raw > 40 { return Err(-5) }
     return Ok(20 - raw)
+}
+
+// setpriority(2): raise/lower the nice of which (same PriorityWhich
+// mapping as getpriority); who and nice close to [0, INT_MAX] and
+// [-20,19] before the syscall, and EACCES/ESRCH surface unchanged.
+fn __std_os_setpriority(which: PriorityWhich, who: int, priority: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if who < 0 or who > 2147483647 { return Err(-22) }
+    if priority < -20 or priority > 19 { return Err(-22) }
+    let raw = linux_host_setpriority(__std_os_priority_which(which), who, priority)
+    if raw < 0 { return Err(raw) }
+    return Ok(0)
 }
 
 // ioprio_get: packed I/O priority of the target aggregate. The kernel

@@ -8,11 +8,7 @@ are explicit to prevent newly added syscall names from inheriting a decision.
 GROUPS = [
     ('P', 'FD lifecycle: dup/pipe with linear owners, CLOEXEC and rollback', '''
 '''),
-    ('P', 'File I/O: bounded slices, offsets, partial progress and EINTR policy', '''
-READAHEAD
-'''),
     ('P', 'Paths and metadata: byte paths, dirfd ownership and typed flags/records', '''
-FUTIMESAT OPENAT2 UTIME UTIMENSAT UTIMES
 '''),
     ('P', 'Filesystem attributes: bounded byte buffers, capability and flags policy', '''
 GETXATTR LGETXATTR LISTXATTR LLISTXATTR LREMOVEXATTR LSETXATTR REMOVEXATTR SETXATTR
@@ -23,14 +19,11 @@ RECVMMSG RECVMSG SENDMMSG SENDMSG
     ('P', 'Clocks and waiting: typed clock/time range and interruption semantics', '''
 NANOSLEEP
 '''),
-    ('P', 'Priority, session and limit mutation: separate permission and process-wide mutation contract', '''
-SETPGID SETPRIORITY SETRLIMIT SETSID
-'''),
     ('P', 'Memory/IPC: linear owner, layout, sharing and synchronization contract', '''
-FUTEX FUTEX_WAITV MEMBARRIER
+MEMBARRIER
 '''),
     ('P', 'Child lifecycle: owned child, exec failure, reap and cancellation contract', '''
-EXECVEAT WAITID PIDFD_GETFD
+WAITID
 '''),
     ('P', 'Memory mapping extension: typed owner, ranges and kernel error transitions', '''
 MLOCK2
@@ -107,12 +100,10 @@ DETAILS = {
     'LINK': 'std.os.link_bytes/linkat_bytes provide the checked path subset via linkat with AT_FDCWD; no direct link syscall',
     'SYMLINK': 'std.os.symlink_bytes/symlinkat_bytes provide the checked path subset via symlinkat with AT_FDCWD; no direct symlink syscall',
     'READLINK': 'std.os.readlink_bytes/readlinkat_bytes provide the checked path subset via readlinkat with AT_FDCWD; no direct readlink syscall',
-    'FUTIMESAT': 'Propose typed timestamps/dirfd; consider utimensat semantics',
     'EPOLL_CREATE': 'Legacy epoll_create(2); std.os.epoll_open uses epoll_create1 with CLOEXEC instead',
     'INOTIFY_INIT': 'std.os.inotify_open uses inotify_init1 with CLOEXEC and NONBLOCK',
     'SIGNALFD': 'No wrapper; prefer future CLOEXEC signalfd4 design',
     'IO_SETUP': 'No wrapper: legacy kernel AIO requires separate buffer lifetime and cancellation design',
-    'PIDFD_GETFD': 'std.os.pidfd_open/send_signal exist; descriptor transfer needs ownership and permission design',
 }
 
 def check() -> list:
