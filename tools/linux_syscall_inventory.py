@@ -33,7 +33,22 @@ PATHS = {
  'LSEEK': ('W', 'std.os.seek/memfd_seek; std.fs.host_seek; file_size', 'x86', 'F,X'),
  'FTRUNCATE': ('W', 'std.os.truncate/memfd_set_len; std.fs.host_truncate', 'x86', 'F'),
  'FSTAT': ('W', 'std.os.fstat_raw; std.fs.host_fstat', 'x86', 'F,M'),
- 'NEWFSTATAT': ('H', 'std.os.lstat_raw; std.fs.host_lstat (no-follow only)', 'x86', 'M'),
+ 'NEWFSTATAT': ('W', 'std.os.stat_bytes/lstat_bytes (typed Statx from struct stat); std.os.lstat_raw and std.fs.host_lstat keep their own rows', 'x86', 'M,T14'),
+ 'STAT': ('W', 'std.os.stat_bytes (typed Statx from newfstatat(AT_FDCWD); follows the final symlink)', 'x86', 'T14'),
+ 'LSTAT': ('W', 'std.os.lstat_bytes (typed Statx via AT_SYMLINK_NOFOLLOW; raw lstat_raw unchanged)', 'x86', 'T14'),
+ 'STATX': ('W', 'std.os.statx (typed StatxFlags/StatxMask closed sets, wholly zeroed staging, copy-out only on success)', 'x86', 'T14'),
+ 'ACCESS': ('W', 'std.os.access_bytes (raw mode closed to F_OK/R_OK/W_OK/X_OK, real-uid kernel semantics)', 'x86', 'T14'),
+ 'FACCESSAT': ('W', 'std.os.faccessat_bytes (typed DirFd, mode closed, flags closed to AT_EACCESS/AT_SYMLINK_NOFOLLOW/AT_EMPTY_PATH)', 'x86', 'T14'),
+ 'FACCESSAT2': ('W', 'std.os.faccessat2_bytes (same closed mode/flags as faccessat; kernel evaluates the flag word)', 'x86', 'T14'),
+ 'STATFS': ('W', 'std.os.statfs_bytes (typed Statfs, zeroed staging, frsize>0 published-field validation)', 'x86', 'T14'),
+ 'FSTATFS': ('W', 'std.os.fstatfs (typed Statfs from a borrowed descriptor, fd range-checked)', 'x86', 'T14'),
+ 'FCHMOD': ('W', 'std.os.fchmod (raw mode closed to 0..=0o7777, borrowed descriptor)', 'x86', 'T14'),
+ 'FCHMODAT': ('W', 'std.os.fchmodat_bytes (path-based mode change over typed DirFd; flags closed to AT_SYMLINK_NOFOLLOW)', 'x86', 'T14'),
+ 'FCHOWN': ('W', 'std.os.fchown (-1 keeps uid/gid, otherwise 0..0xFFFFFFFF; EPERM/ESRCH surface)', 'x86', 'T14'),
+ 'FCHOWNAT': ('W', 'std.os.fchownat_bytes (path ownership over typed DirFd; flags closed to AT_SYMLINK_NOFOLLOW/AT_EMPTY_PATH)', 'x86', 'T14'),
+ 'LCHOWN': ('W', 'std.os.lchown_bytes (ownership change without following the final symlink)', 'x86', 'T14'),
+ 'MKDIRAT': ('W', 'std.os.mkdirat_bytes (dirfd variant of mkdir_bytes; mode closed to 0..=0o7777)', 'x86', 'T14'),
+ 'TRUNCATE': ('W', 'std.os.truncate_bytes (path-based length change; length>=0 locally; FD truncate unchanged)', 'x86', 'T14'),
  'GETDENTS64': ('W', 'std.os.read_dir; std.fs.host_read_dir', 'x86', 'F,D'),
  'MKDIR': ('W', 'std.os.mkdir_bytes; std.fs.host_mkdir', 'x86', 'D,F'),
  'UNLINKAT': ('W', 'std.os.unlink_bytes/remove_dir_bytes; std.fs.host_remove', 'x86', 'D,F'),
@@ -254,7 +269,7 @@ runtime-тестов до реализации; их contracts и evidence пр�
 `tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
 `tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;
 **P** `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs`;
-**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **T10** `tests/linux_alloc_time_stage10_tests.rs`; **T13** `tests/linux_vector_io_stage13_tests.rs`; **Q** `tests/linux_sysinfo_sched_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
+**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **T10** `tests/linux_alloc_time_stage10_tests.rs`; **T13** `tests/linux_vector_io_stage13_tests.rs`; **T14** `tests/linux_paths_meta_tests.rs`; **Q** `tests/linux_sysinfo_sched_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
 **A** `tests/allocator_runtime_tests.rs`; **S** `src/par_threads_x86.rs`,
 `src/async_scheduler_x86.rs`, `tests/scheduler_runtime_regression_tests.rs`;
 **X** `src/codegen_x86_64.rs`, `tests/host_runtime_tests.rs`; **B**

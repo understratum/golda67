@@ -12,7 +12,7 @@ GROUPS = [
 READAHEAD
 '''),
     ('P', 'Paths and metadata: byte paths, dirfd ownership and typed flags/records', '''
-ACCESS FACCESSAT FACCESSAT2 FCHMOD FCHMODAT FCHOWN FCHOWNAT FSTATFS FUTIMESAT LCHOWN LSTAT MKDIRAT OPENAT2 STAT STATFS STATX TRUNCATE UTIME UTIMENSAT UTIMES
+FUTIMESAT OPENAT2 UTIME UTIMENSAT UTIMES
 '''),
     ('P', 'Filesystem attributes: bounded byte buffers, capability and flags policy', '''
 GETXATTR LGETXATTR LISTXATTR LLISTXATTR LREMOVEXATTR LSETXATTR REMOVEXATTR SETXATTR
@@ -107,12 +107,7 @@ DETAILS = {
     'LINK': 'std.os.link_bytes/linkat_bytes provide the checked path subset via linkat with AT_FDCWD; no direct link syscall',
     'SYMLINK': 'std.os.symlink_bytes/symlinkat_bytes provide the checked path subset via symlinkat with AT_FDCWD; no direct symlink syscall',
     'READLINK': 'std.os.readlink_bytes/readlinkat_bytes provide the checked path subset via readlinkat with AT_FDCWD; no direct readlink syscall',
-    'STAT': 'Propose typed following-path metadata; std.fs.lstat and fstat cover other cases only',
-    'LSTAT': 'std.fs.lstat exists via newfstatat; no direct lstat syscall wrapper',
-    'MKDIRAT': 'std.fs.mkdir exists for path/mode; no arbitrary dirfd',
     'FUTIMESAT': 'Propose typed timestamps/dirfd; consider utimensat semantics',
-    'TRUNCATE': 'std.os.truncate handles borrowed FD, not path-based truncate',
-    'FCHMOD': 'std.fs.chmod handles path, not owned FD semantics',
     'EPOLL_CREATE': 'Legacy epoll_create(2); std.os.epoll_open uses epoll_create1 with CLOEXEC instead',
     'INOTIFY_INIT': 'std.os.inotify_open uses inotify_init1 with CLOEXEC and NONBLOCK',
     'SIGNALFD': 'No wrapper; prefer future CLOEXEC signalfd4 design',

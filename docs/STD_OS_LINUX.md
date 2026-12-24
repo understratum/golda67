@@ -2,7 +2,7 @@
 
 ## Status of this increment
 
-`std.os` contains a versioned **Linux syscall-number catalog** for the Linux 64-bit targets supported by Golda, plus checked file, clock, bounded polling, synchronous process/signal, bounded IPv4/IPv6/Unix-stream socket, eventfd, pidfd, memfd, inotify, descriptor-xattr, epoll readiness, timerfd timer and process identity/resource query facades currently implemented for Linux x86-64:
+`std.os` contains a versioned **Linux syscall-number catalog** for the Linux 64-bit targets supported by Golda, plus checked file, clock, bounded polling, synchronous process/signal, bounded IPv4/IPv6/Unix-stream socket, eventfd, pidfd, memfd, inotify, descriptor-xattr, epoll readiness, timerfd timer, process identity/resource query, typed path-metadata/statistics and filesystem-state facades currently implemented for Linux x86-64:
 
 - `SYS_*` values select the x86-64 Linux ABI when `@target_arch() == "x86_64"`;
 - AArch64 and RISC-V64 use the 64-bit asm-generic Linux numbering;
@@ -706,6 +706,82 @@ catalog exports, and a count-only ptrace injector proving the local
 guards — including every `pid > INT_MAX` form in both facades and the
 raw helper — issue no syscall. Injection evidence (forged returns,
 syscall counts) is kept strictly separate from real-kernel runs.
+
+## Stage 14: typed path metadata and filesystem state
+
+Fifteen closed typed facades over their raw syscalls. Every wrapper that
+returns a record zeroes a private staging buffer before the call, copies
+the record out **only on kernel success**, and validates published fields
+before decoding; local boundary rejections return `Err(-22)`/`Err(-36)`/
+`Err(-2)` **before** any syscall, kernel errors (`EPERM`, `ESRCH`,
+`EBADF`, `ENOSYS`, the kernel's own `EINVAL`) surface unchanged, and
+decode refusals on a subverted success return `Err(-5)` instead of a
+partially published record. Path arguments are byte slices: interior NUL,
+length >4095 and empty-path boundaries are decided locally, and the host
+helper copies the path into private stack storage with a forced trailing
+NUL so a forged slice can never expose caller memory to the kernel.
+
+- `std.os.statx(path, flags: StatxFlags, mask: StatxMask) -> Result[Statx, int]`
+  is `statx(2)` with a closed flag set (`AT_SYMLINK_NOFOLLOW=0x100`,
+  `AT_EMPTY_PATH`, `AT_NO_AUTOMOUNT`) and a closed `StatxMask` record of
+  `STATX_*` bits (type, mode, nlink, uid, gid, atime/mtime/ctime + nsec,
+  ino, size, blocks, btime); an all-zero mask and unknown/zero-degenerate
+  published masks are rejected locally (`-22`) or at decode (`-5`), paths
+  longer than 4095 bytes give `-36` and an empty path without
+  `AT_EMPTY_PATH` gives `-2`. The kernel may add unrequested known mask
+  bits (`MNT_ID`, `DIOALIGN`); the decode accepts the full known range.
+- `std.os.stat_bytes(path)`, `std.os.lstat_bytes(path)` — the same typed
+  `Statx` record over `newfstatat(2)` with `flags=0` (follow) and
+  `AT_SYMLINK_NOFOLLOW` (no follow). The pre-existing
+  `std.os.lstat`/`lstat_raw` surface is unchanged; both new wrappers are
+  built and tested uniformly over the same decode.
+- `std.os.access_bytes(path, mode) -> Result[int, int]` — mode is a closed
+  subset of `{read=4, write=2, execute=1}` (0 = `F_OK`, anything else
+  local `-22`); real-uid semantics (not effective) are the kernel's
+  `access(2)` behavior and are not re-implemented.
+- `std.os.faccessat_bytes(dirfd, path, mode, flags)`,
+  `std.os.faccessat2_bytes(dirfd, path, mode, flags)` — mode as above,
+  flags a closed subset of `{AT_EACCESS, AT_SYMLINK_NOFOLLOW,
+  AT_EMPTY_PATH}`; `faccessat2` hands the flag word to the kernel
+  unchanged (no faccessat(2) unknown-bit quirk on older kernels).
+- `std.os.statfs_bytes(path)`, `std.os.fstatfs(fd) -> Result[Statfs, int]`
+  — zeroed 120-byte staging, copy-out only on success, published-field
+  validation (`frsize > 0`, otherwise decode refusal `-5`).
+- `std.os.fchmod(fd, mode)` — mode must be within `0o7777`, else local
+  `-22`; `std.os.fchmodat_bytes(dirfd, path, mode, flags)` is the path
+  variant over a typed `DirFd` with flags closed to
+  `{AT_SYMLINK_NOFOLLOW}`.
+- `std.os.fchown(fd, uid, gid)` — `uid`/`gid == -1` means "do not
+  change" (documented), anything outside `[-1, 2^32-1]` is local `-22`,
+  and kernel `EPERM`/`ESRCH` surface unchanged.
+  `std.os.fchownat_bytes(dirfd, path, uid, gid, flags)` is the path
+  variant with flags closed to `{AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH}`;
+  `std.os.lchown_bytes(path, uid, gid)` changes ownership without
+  following the final symlink.
+- `std.os.mkdirat_bytes(dirfd, path, mode)` — the dirfd variant of
+  `mkdir_bytes`; mode closed to `0o7777`, the kernel applies the process
+  umask, and `EEXIST`/`EACCES` surface unchanged.
+- `std.os.truncate_bytes(path, length)` — the path sibling of the
+  existing FD-based `std.os.truncate`; `length < 0` is local `-22`, and
+  shortening/extension keep plain kernel semantics (the tail is dropped
+  immediately, extension reads as zero bytes).
+
+EINTR policy follows the shared rule: queries (`statx`, `stat_bytes`,
+`lstat_bytes`, `access_bytes`, `faccessat_bytes`, `faccessat2_bytes`,
+`statfs_bytes`, `fstatfs`) retry on `EINTR` inside the host helper;
+mutations (`fchmod`, `fchmodat_bytes`, `fchown`, `fchownat_bytes`,
+`lchown_bytes`, `mkdirat_bytes`, `truncate_bytes`) surface `EINTR`
+without a restart; no wrapper ever closes-and-retries a descriptor.
+
+Tests: `tests/linux_paths_meta_tests.rs` — native O0–O3 value contracts
+(statx fields cross-checked against `stat_bytes`/`lstat_bytes` on `/tmp`,
+statfs/frsize sanity, positive calls for every wrapper), local `-EINVAL`
+negatives for every closed boundary (mask/flag/mode/length windows,
+path length, empty path), target-gate negatives (E0902), and ptrace
+fixtures `tests/support/linux_statx_fault.py` /
+`tests/support/linux_statfs_fault.py` proving a partially published
+staging buffer (and a synthetic success over the zeroed buffer) is
+refused with `Err(-5)` instead of decoded.
 
 ## Safe wrapper roadmap
 
