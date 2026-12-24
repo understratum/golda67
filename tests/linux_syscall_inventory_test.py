@@ -57,7 +57,15 @@ class LinuxInventoryTests(unittest.TestCase):
                 self.assertFalse(group & other)
         self.assertTrue(all(status in ('P', 'D') and reason.strip()
                             for status, reason in plans.values()))
-        self.assertEqual(plans['FUTEX'][0], 'P')
+        # Stage 14 moved the timestamp/openat2/setter/futex surfaces from
+        # proposals to found paths; they must now be explicit W/H rows.
+        for name in ('FUTEX', 'FUTEX_WAITV', 'UTIME', 'UTIMES', 'FUTIMESAT',
+                     'UTIMENSAT', 'OPENAT2', 'SETPGID', 'SETSID', 'SETPRIORITY',
+                     'SETRLIMIT', 'READAHEAD', 'PIDFD_GETFD'):
+            self.assertEqual(inventory.PATHS[name][0], 'W', name)
+            self.assertNotIn(name, plans)
+        self.assertEqual(inventory.PATHS['EXECVEAT'][0], 'H')
+        self.assertNotIn('EXECVEAT', plans)
         self.assertEqual(plans['CLONE3'][0], 'D')
         self.assertEqual(plans['ACCEPT'][0], 'D')
         self.assertIn('accept4', inventory.DETAILS['ACCEPT'])

@@ -33,6 +33,7 @@ ALIASES = {
 'epoll_create1':'epoll_open','epoll_ctl':'epoll_add/epoll_modify/epoll_remove','epoll_wait':'epoll_wait','epoll_pwait':'epoll_pwait','timerfd_create':'timerfd_open/timerfd_open_nonblocking','timerfd_settime':'timerfd_settime','timerfd_gettime':'timerfd_gettime','getrandom':'getrandom','getcpu':'getcpu','sysinfo':'sysinfo','capget':'capget','sched_getscheduler':'sched_getscheduler','sched_getparam':'sched_getparam','sched_get_priority_min':'sched_get_priority_min','sched_get_priority_max':'sched_get_priority_max','sched_rr_get_interval':'sched_rr_get_interval','sched_getattr':'sched_getattr',
 'getuid':'getuid','geteuid':'geteuid','getgid':'getgid','getegid':'getegid','getppid':'getppid','gettid':'gettid','getpgid':'getpgid','getsid':'getsid','getresuid':'getresuid','getresgid':'getresgid','getgroups':'getgroups/getgroups_count','getrlimit':'getrlimit','getrusage':'getrusage',
 'mmap':'std.mem.map_pages','mprotect':'std.mem.protect_pages','munmap':'std.mem.unmap_pages','madvise':'std.mem.advise_pages','msync':'std.mem.msync','mincore':'std.mem.mincore','mlock':'std.mem.mlock','munlock':'std.mem.munlock','execve':'run','wait4':'run','waitpid':'run','fork':'run','exit_group':'exit intrinsic',
+'setpgid':'setpgid','setsid':'setsid','setrlimit':'setrlimit','pidfd_getfd':'pidfd_getfd','execveat':'run_at','utimensat':'utimensat','futimens':'utimensat','futex2_waitv':'std.mem.futex_waitv',
 }
 # syscall UAPI names often differ from Zig wrappers, do not infer equivalence from spelling.
 SYSCALL_ALIAS = {'create':'CREAT','fadvise':'FADVISE64','pread':'PREAD64','pwrite':'PWRITE64','prlimit':'PRLIMIT64','signalfd':'SIGNALFD4','sigaction':'RT_SIGACTION','sigprocmask':'RT_SIGPROCMASK','getdents':'GETDENTS','inotify_init1':'INOTIFY_INIT1','futex_3arg':'FUTEX','futex_4arg':'FUTEX','futex2_waitv':'FUTEX_WAITV','exit_group':'EXIT_GROUP'}
@@ -93,6 +94,14 @@ LIMITS = {
 'mlock':'std.mem.mlock: только линейный owner и страницно-выровненный диапазон внутри логических байтов; EPERM/ENOMEM выводятся как есть, без повтора',
 'munlock':'std.mem.munlock: только линейный owner и страницно-выровненный диапазон внутри логических байтов; EPERM/ENOMEM выводятся как есть, без повтора',
 'kill':'только положительный ProcessId и закрытый Signal', 'getpid':'номинальный ProcessId', 'pidfd_open':'flags фиксированы; явное закрытие', 'pidfd_send_signal':'закрытый Signal; нет произвольного siginfo',
+'setpgid':'оба слова закрыты в [0, INT_MAX] до syscall; EPERM/ESRCH выводятся как есть; атомарности с setsid нет',
+'setsid':'возвращает новый session id; EPERM когда вызывающий уже возглавляет группу; атомарности с setpgid нет',
+'setrlimit':'закрытый RlimitKind (16 вариантов) — тот же маппинг, что у getrlimit; ядро проверяет soft<=hard; EPERM выводится как есть; только текущий процесс',
+'pidfd_getfd':'pidfd и target закрыты в [0, INT_MAX], flags зафиксированы 0; EPERM (ptrace access) выводится без создания дескриптора',
+'execveat':'std.os.run_at: синхронный dirfd-раннер с AT_EMPTY_PATH-фолбэком, пустое окружение, закрытые stdin/stdout/stderr (слово >=2^21 -> -9); отсутствующий путь -> -2; произвольный envp не экспонируется',
+'utimensat':'std.os.utimensat: флаги закрыты в {0, AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH, оба}; nsec-слова проходят как есть (в т.ч. UTIME_NOW/UTIME_OMIT); packed timespec[2] запись',
+'futimens':'std.os.utimensat через dirfd + путь (AT_EMPTY_PATH для дескриптора); отдельного fd-фасада нет',
+'futex2_waitv':'std.mem.futex_waitv: одна запись, private FUTEX_32; val упаковывается в u32, offset кратен 4 и off+4 <= capacity; count вне [0, INT_MAX] -> -22; несовпадение значения -11; таймаут -110',
 }
 runtime = (ROOT/'runtime/std_os_linux.gld').read_text().splitlines()
 function_lines = {m.group(1): i for i,line in enumerate(runtime,1) if (m := re.search(r'fn __std_os_([a-z0-9_]+)\(',line))}

@@ -8,11 +8,8 @@ are explicit to prevent newly added syscall names from inheriting a decision.
 GROUPS = [
     ('P', 'FD lifecycle: dup/pipe with linear owners, CLOEXEC and rollback', '''
 '''),
-    ('P', 'File I/O: bounded slices, offsets, partial progress and EINTR policy', '''
-READAHEAD
-'''),
     ('P', 'Paths and metadata: byte paths, dirfd ownership and typed flags/records', '''
-ACCESS FACCESSAT FACCESSAT2 FCHMOD FCHMODAT FCHOWN FCHOWNAT FSTATFS FUTIMESAT LCHOWN LSTAT MKDIRAT OPENAT2 STAT STATFS STATX TRUNCATE UTIME UTIMENSAT UTIMES
+ACCESS FACCESSAT FACCESSAT2 FCHMOD FCHMODAT FCHOWN FCHOWNAT FSTATFS LCHOWN LSTAT MKDIRAT STAT STATFS STATX TRUNCATE
 '''),
     ('P', 'Filesystem attributes: bounded byte buffers, capability and flags policy', '''
 GETXATTR LGETXATTR LISTXATTR LLISTXATTR LREMOVEXATTR LSETXATTR REMOVEXATTR SETXATTR
@@ -23,14 +20,11 @@ RECVMMSG RECVMSG SENDMMSG SENDMSG
     ('P', 'Clocks and waiting: typed clock/time range and interruption semantics', '''
 NANOSLEEP
 '''),
-    ('P', 'Priority, session and limit mutation: separate permission and process-wide mutation contract', '''
-SETPGID SETPRIORITY SETRLIMIT SETSID
-'''),
     ('P', 'Memory/IPC: linear owner, layout, sharing and synchronization contract', '''
-FUTEX FUTEX_WAITV MEMBARRIER
+MEMBARRIER
 '''),
     ('P', 'Child lifecycle: owned child, exec failure, reap and cancellation contract', '''
-EXECVEAT WAITID PIDFD_GETFD
+WAITID
 '''),
     ('P', 'Memory mapping extension: typed owner, ranges and kernel error transitions', '''
 MLOCK2
@@ -110,12 +104,10 @@ DETAILS = {
     'STAT': 'Propose typed following-path metadata; std.fs.lstat and fstat cover other cases only',
     'LSTAT': 'std.fs.lstat exists via newfstatat; no direct lstat syscall wrapper',
     'MKDIRAT': 'std.fs.mkdir exists for path/mode; no arbitrary dirfd',
-    'FUTIMESAT': 'Propose typed timestamps/dirfd; consider utimensat semantics',
     'TRUNCATE': 'std.os.truncate handles borrowed FD, not path-based truncate',
     'FCHMOD': 'std.fs.chmod handles path, not owned FD semantics',
     'EPOLL_CREATE': 'Legacy epoll_create(2); std.os.epoll_open uses epoll_create1 with CLOEXEC instead',
     'INOTIFY_INIT': 'std.os.inotify_open uses inotify_init1 with CLOEXEC and NONBLOCK',
     'SIGNALFD': 'No wrapper; prefer future CLOEXEC signalfd4 design',
     'IO_SETUP': 'No wrapper: legacy kernel AIO requires separate buffer lifetime and cancellation design',
-    'PIDFD_GETFD': 'std.os.pidfd_open/send_signal exist; descriptor transfer needs ownership and permission design',
 }
