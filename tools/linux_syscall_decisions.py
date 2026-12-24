@@ -114,3 +114,38 @@ DETAILS = {
     'IO_SETUP': 'No wrapper: legacy kernel AIO requires separate buffer lifetime and cancellation design',
     'PIDFD_GETFD': 'std.os.pidfd_open/send_signal exist; descriptor transfer needs ownership and permission design',
 }
+
+def check() -> list:
+    """Self-consistency gate for the decision tables.
+
+    Returns a list of human-readable problems; an empty list means the
+    module is internally consistent (no duplicate decisions, every
+    DETAILS entry has a GROUPS decision, statuses and syscall names are
+    well formed).  Run as `python3 tools/linux_syscall_decisions.py --check`.
+    """
+    problems = []
+    try:
+        plans = decisions()
+    except ValueError as exc:
+        return [str(exc)]
+    for status, _description, names in GROUPS:
+        if status not in ('P', 'D'):
+            problems.append(f'unknown decision status {status!r}')
+        for name in names.split():
+            if not all(ch.isupper() or ch.isdigit() or ch == '_' for ch in name):
+                problems.append(f'malformed syscall name {name!r} in group {status!r}')
+    orphan = sorted(set(DETAILS) - set(plans))
+    if orphan:
+        problems.append('DETAILS without a GROUPS decision: ' + ', '.join(orphan))
+    return problems
+
+
+if __name__ == '__main__':
+    import sys
+    if len(sys.argv) > 1 and sys.argv[1] != '--check':
+        sys.stderr.write(f'usage: {sys.argv[0]} [--check]\n')
+        raise SystemExit(2)
+    issues = check()
+    for issue in issues:
+        sys.stderr.write(issue + '\n')
+    raise SystemExit(1 if issues else 0)

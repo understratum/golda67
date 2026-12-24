@@ -707,7 +707,7 @@ guards — including every `pid > INT_MAX` form in both facades and the
 raw helper — issue no syscall. Injection evidence (forged returns,
 syscall counts) is kept strictly separate from real-kernel runs.
 
-## Stage 14: typed path metadata and filesystem state
+## Stage 14b: typed path metadata and filesystem state
 
 Fifteen closed typed facades over their raw syscalls. Every wrapper that
 returns a record zeroes a private staging buffer before the call, copies
