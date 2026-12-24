@@ -9,7 +9,6 @@ GROUPS = [
     ('P', 'FD lifecycle: dup/pipe with linear owners, CLOEXEC and rollback', '''
 '''),
     ('P', 'Paths and metadata: byte paths, dirfd ownership and typed flags/records', '''
-ACCESS FACCESSAT FACCESSAT2 FCHMOD FCHMODAT FCHOWN FCHOWNAT FSTATFS LCHOWN LSTAT MKDIRAT STAT STATFS STATX TRUNCATE
 '''),
     ('P', 'Filesystem attributes: bounded byte buffers, capability and flags policy', '''
 GETXATTR LGETXATTR LISTXATTR LLISTXATTR LREMOVEXATTR LSETXATTR REMOVEXATTR SETXATTR
@@ -101,13 +100,43 @@ DETAILS = {
     'LINK': 'std.os.link_bytes/linkat_bytes provide the checked path subset via linkat with AT_FDCWD; no direct link syscall',
     'SYMLINK': 'std.os.symlink_bytes/symlinkat_bytes provide the checked path subset via symlinkat with AT_FDCWD; no direct symlink syscall',
     'READLINK': 'std.os.readlink_bytes/readlinkat_bytes provide the checked path subset via readlinkat with AT_FDCWD; no direct readlink syscall',
-    'STAT': 'Propose typed following-path metadata; std.fs.lstat and fstat cover other cases only',
-    'LSTAT': 'std.fs.lstat exists via newfstatat; no direct lstat syscall wrapper',
-    'MKDIRAT': 'std.fs.mkdir exists for path/mode; no arbitrary dirfd',
-    'TRUNCATE': 'std.os.truncate handles borrowed FD, not path-based truncate',
-    'FCHMOD': 'std.fs.chmod handles path, not owned FD semantics',
     'EPOLL_CREATE': 'Legacy epoll_create(2); std.os.epoll_open uses epoll_create1 with CLOEXEC instead',
     'INOTIFY_INIT': 'std.os.inotify_open uses inotify_init1 with CLOEXEC and NONBLOCK',
     'SIGNALFD': 'No wrapper; prefer future CLOEXEC signalfd4 design',
     'IO_SETUP': 'No wrapper: legacy kernel AIO requires separate buffer lifetime and cancellation design',
 }
+
+def check() -> list:
+    """Self-consistency gate for the decision tables.
+
+    Returns a list of human-readable problems; an empty list means the
+    module is internally consistent (no duplicate decisions, every
+    DETAILS entry has a GROUPS decision, statuses and syscall names are
+    well formed).  Run as `python3 tools/linux_syscall_decisions.py --check`.
+    """
+    problems = []
+    try:
+        plans = decisions()
+    except ValueError as exc:
+        return [str(exc)]
+    for status, _description, names in GROUPS:
+        if status not in ('P', 'D'):
+            problems.append(f'unknown decision status {status!r}')
+        for name in names.split():
+            if not all(ch.isupper() or ch.isdigit() or ch == '_' for ch in name):
+                problems.append(f'malformed syscall name {name!r} in group {status!r}')
+    orphan = sorted(set(DETAILS) - set(plans))
+    if orphan:
+        problems.append('DETAILS without a GROUPS decision: ' + ', '.join(orphan))
+    return problems
+
+
+if __name__ == '__main__':
+    import sys
+    if len(sys.argv) > 1 and sys.argv[1] != '--check':
+        sys.stderr.write(f'usage: {sys.argv[0]} [--check]\n')
+        raise SystemExit(2)
+    issues = check()
+    for issue in issues:
+        sys.stderr.write(issue + '\n')
+    raise SystemExit(1 if issues else 0)

@@ -4134,3 +4134,341 @@ fn __std_os_capget(pid: int) -> Result[Capabilities, int] {
         inheritable1: (pair2 >> 32) & 4294967295,
     })
 }
+
+// ===== Paths & metadata: typed path metadata and filesystem state =====
+//
+// statx/fstatat/statfs publish a closed Statx/Statfs record decoded from a
+// private, wholly zeroed staging buffer; the host helper copies staging to
+// the caller only after a successful syscall, and every published field is
+// validated before it reaches the caller (mask nonzero and known, file type
+// nonzero when present, frsize > 0). All flag words are closed sets: the
+// typed StatxFlags/StatxMask structs cannot express unknown bits, raw flag
+// and mode words are range-checked locally to -EINVAL before any syscall.
+// EINTR: query wrappers (statx/stat/lstat/access/faccessat/faccessat2/
+// statfs/fstatfs) retry inside the host helper; mutations (fchmod/fchmodat/
+// fchown/fchownat/lchown/mkdirat/truncate) surface EINTR without a
+// restart. No ENOSYS fallback anywhere.
+struct StatxFlags { nofollow: bool, empty_path: bool, no_automount: bool }
+struct StatxMask { dtype: bool, mode: bool, nlink: bool, uid: bool, gid: bool, atime: bool, mtime: bool, ctime: bool, ino: bool, size: bool, blocks: bool, btime: bool }
+struct Statx { mask: int, dev: int, ino: int, mode: int, nlink: int, uid: int, gid: int, rdev: int, size: int, blksize: int, blocks: int, atime_sec: int, atime_nsec: int, mtime_sec: int, mtime_nsec: int, ctime_sec: int, ctime_nsec: int }
+struct Statfs { blksize: int, blocks: int, bfree: int, bavail: int, files: int, ffree: int, namelen: int, frsize: int, flags: int, fsid_lo: int, fsid_hi: int }
+
+fn __std_os_statx_flag_bits(flags: StatxFlags) -> int {
+    let mut bits = 0
+    if flags.nofollow { bits = bits | 256 }
+    if flags.empty_path { bits = bits | 4096 }
+    if flags.no_automount { bits = bits | 2048 }
+    return bits
+}
+fn __std_os_statx_mask_bits(mask: StatxMask) -> int {
+    let mut bits = 0
+    if mask.dtype { bits = bits | 1 }
+    if mask.mode { bits = bits | 2 }
+    if mask.nlink { bits = bits | 4 }
+    if mask.uid { bits = bits | 8 }
+    if mask.gid { bits = bits | 16 }
+    if mask.atime { bits = bits | 32 }
+    if mask.mtime { bits = bits | 64 }
+    if mask.ctime { bits = bits | 128 }
+    if mask.ino { bits = bits | 256 }
+    if mask.size { bits = bits | 512 }
+    if mask.blocks { bits = bits | 1024 }
+    if mask.btime { bits = bits | 2048 }
+    return bits
+}
+// Decode a private 256-byte statx staging record. `seen` is the kernel
+// result mask: zero means the staging buffer was never written (subverted
+// or partial synthetic success) and is refused with -EIO; bits outside the
+// STATX_* set known to this UAPI (TYPE..DIOALIGN, 0x3FFF; the kernel also
+// publishes MNT_ID/DIOALIGN without a request) are refused the same way. When the TYPE
+// bit is present the file type must be nonzero: a real dentry always has
+// one, so an all-zero mode is a partial or forged record.
+fn __std_os_statx_decode(bytes: &[u8]) -> Result[Statx, int] {
+    let seen = __std_os_le_dword(bytes, 0)
+    if seen == 0 or seen < 0 or (seen & 16383) != seen { return Err(-5) }
+    let mode = i64(bytes[28]) | (i64(bytes[29]) << 8)
+    if (seen & 1) != 0 and (mode & 61440) == 0 { return Err(-5) }
+    let rdev_major = __std_os_le_dword(bytes, 128)
+    let rdev_minor = __std_os_le_dword(bytes, 132)
+    let dev_major = __std_os_le_dword(bytes, 136)
+    let dev_minor = __std_os_le_dword(bytes, 140)
+    if dev_major > 2147483647 or rdev_major > 2147483647 { return Err(-5) }
+    return Ok(new Statx { mask: seen, dev: (dev_major << 32) | dev_minor, ino: __std_os_le_word(bytes, 32), mode: mode, nlink: __std_os_le_dword(bytes, 16), uid: __std_os_le_dword(bytes, 20), gid: __std_os_le_dword(bytes, 24), rdev: (rdev_major << 32) | rdev_minor, size: __std_os_le_word(bytes, 40), blksize: __std_os_le_dword(bytes, 4), blocks: __std_os_le_word(bytes, 48), atime_sec: __std_os_le_word(bytes, 64), atime_nsec: __std_os_le_dword(bytes, 72), mtime_sec: __std_os_le_word(bytes, 112), mtime_nsec: __std_os_le_dword(bytes, 120), ctime_sec: __std_os_le_word(bytes, 96), ctime_nsec: __std_os_le_dword(bytes, 104) })
+}
+// stat_bytes/lstat_bytes publish the same Statx record from a classic
+// struct stat (newfstatat): mask is fixed to STATX_BASIC_STATS because that
+// is exactly what the kernel fills, and st_mode always carries a file type.
+fn __std_os_statx_from_stat(bytes: &[u8]) -> Result[Statx, int] {
+    let mode = __std_os_le_dword(bytes, 24)
+    if (mode & 61440) == 0 { return Err(-5) }
+    return Ok(new Statx { mask: 2047, dev: __std_os_le_word(bytes, 0), ino: __std_os_le_word(bytes, 8), mode: mode, nlink: __std_os_le_word(bytes, 16), uid: __std_os_le_dword(bytes, 28), gid: __std_os_le_dword(bytes, 32), rdev: __std_os_le_word(bytes, 40), size: __std_os_le_word(bytes, 48), blksize: __std_os_le_word(bytes, 56), blocks: __std_os_le_word(bytes, 64), atime_sec: __std_os_le_word(bytes, 72), atime_nsec: __std_os_le_word(bytes, 80), mtime_sec: __std_os_le_word(bytes, 88), mtime_nsec: __std_os_le_word(bytes, 96), ctime_sec: __std_os_le_word(bytes, 104), ctime_nsec: __std_os_le_word(bytes, 112) })
+}
+fn __std_os_statfs_decode(bytes: &[u8]) -> Result[Statfs, int] {
+    let frsize = __std_os_le_word(bytes, 72)
+    if frsize <= 0 { return Err(-5) }
+    return Ok(new Statfs { blksize: __std_os_le_word(bytes, 8), blocks: __std_os_le_word(bytes, 16), bfree: __std_os_le_word(bytes, 24), bavail: __std_os_le_word(bytes, 32), files: __std_os_le_word(bytes, 40), ffree: __std_os_le_word(bytes, 48), namelen: __std_os_le_word(bytes, 64), frsize: frsize, flags: __std_os_le_word(bytes, 80), fsid_lo: __std_os_le_dword(bytes, 56), fsid_hi: __std_os_le_dword(bytes, 60) })
+}
+
+// statx(2): closed AT_* flag set and STATX_* mask via typed structs; a zero
+// mask is refused locally with -EINVAL before the syscall. The staging
+// buffer is zeroed wholly first and only copied out on rax == 0 with the
+// exact kernel record size; the result mask must be nonzero and inside the
+// known STATX_* set. Empty paths need AT_EMPTY_PATH, otherwise -ENOENT
+// locally; paths above PATH_MAX-1 are -ENAMETOOLONG locally. Queries retry
+// EINTR in the helper.
+fn __std_os_statx(path: &[u8], flags: StatxFlags, mask: StatxMask) -> Result[Statx, int] {
+    __std_os_linux_file_guard()
+    let raw_flags = __std_os_statx_flag_bits(flags)
+    let raw_mask = __std_os_statx_mask_bits(mask)
+    if raw_mask == 0 { return Err(-22) }
+    if len(path) > 4095 { return Err(-36) }
+    if len(path) == 0 and (raw_flags & 4096) == 0 { return Err(-2) }
+    let mut bytes: [u8; 256] = [u8(0); 256]
+    let mut used = -22
+    if len(path) == 0 {
+        used = host_statx("", &mut bytes, raw_flags, raw_mask)
+    } else {
+        used = host_statx(bytes_as_str(path), &mut bytes, raw_flags, raw_mask)
+    }
+    if used < 0 { return Err(used) }
+    if used != 256 { return Err(-5) }
+    return __std_os_statx_decode(&bytes)
+}
+// stat(2) semantics through newfstatat(AT_FDCWD, path, 0): follows the final
+// symlink; same typed Statx record and staging contract as statx with mask
+// fixed to STATX_BASIC_STATS. Existing std.os.lstat_raw (raw 144-byte ABI
+// record) and std.fs.lstat keep their own contracts; this wrapper never
+// touches them.
+fn __std_os_stat_bytes(path: &[u8]) -> Result[Statx, int] {
+    __std_os_linux_file_guard()
+    if len(path) == 0 { return Err(-2) }
+    if len(path) > 4095 { return Err(-36) }
+    let mut bytes: [u8; 144] = [u8(0); 144]
+    let used = host_fstatat(bytes_as_str(path), &mut bytes, 0)
+    if used < 0 { return Err(used) }
+    if used != 144 { return Err(-5) }
+    return __std_os_statx_from_stat(&bytes)
+}
+// lstat(2) semantics through newfstatat(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW):
+// the final component is not dereferenced. Same record, staging and EINTR
+// contract as stat_bytes; the raw std.os.lstat_raw sibling stays unchanged.
+fn __std_os_lstat_bytes(path: &[u8]) -> Result[Statx, int] {
+    __std_os_linux_file_guard()
+    if len(path) == 0 { return Err(-2) }
+    if len(path) > 4095 { return Err(-36) }
+    let mut bytes: [u8; 144] = [u8(0); 144]
+    let used = host_fstatat(bytes_as_str(path), &mut bytes, 256)
+    if used < 0 { return Err(used) }
+    if used != 144 { return Err(-5) }
+    return __std_os_statx_from_stat(&bytes)
+}
+// access(2) with the real-uid/effective-uid rule of the kernel: the check
+// uses the real UID and GID when the process is not privileged (matches the
+// manual; setuid binaries therefore check with the caller's real ids).
+// mode is a raw word closed to F_OK(0) or the subset {R_OK=4, W_OK=2,
+// X_OK=1}; anything else, including unknown bits, is -EINVAL locally with no
+// syscall. Queries retry EINTR in the helper.
+fn __std_os_access_bytes(path: &[u8], mode: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if mode < 0 or mode > 7 { return Err(-22) }
+    if len(path) == 0 { return Err(-2) }
+    if len(path) > 4095 { return Err(-36) }
+    let status = host_access(bytes_as_str(path), mode)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+// faccessat(2): mode closed exactly like access_bytes; flags closed to the
+// subset {AT_EACCESS=512, AT_SYMLINK_NOFOLLOW=256, AT_EMPTY_PATH=4096} with
+// unknown bits refused locally as -EINVAL. AT_EACCESS evaluates with the
+// effective IDs, the default with the real IDs. Empty paths are accepted
+// only with AT_EMPTY_PATH. Queries retry EINTR in the helper.
+fn __std_os_faccessat_bytes(dir: DirFd, path: &[u8], mode: int, flags: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if mode < 0 or mode > 7 { return Err(-22) }
+    if flags < 0 or (flags & 4864) != flags { return Err(-22) }
+    let base = __std_os_dirfd_raw(dir)
+    if base == -2147483648 { return Err(-9) }
+    if len(path) > 4095 { return Err(-36) }
+    if len(path) == 0 and (flags & 4096) == 0 { return Err(-2) }
+    let mut status = -22
+    if len(path) == 0 {
+        status = host_faccessat("", base, mode, flags)
+    } else {
+        status = host_faccessat(bytes_as_str(path), base, mode, flags)
+    }
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+// statfs(2): typed Statfs from a wholly zeroed private staging buffer,
+// copied out only on success; frsize must be positive or the record is
+// refused with -EIO (a partial or untouched staging write cannot produce a
+// valid fragment size). Queries retry EINTR in the helper.
+fn __std_os_statfs_bytes(path: &[u8]) -> Result[Statfs, int] {
+    __std_os_linux_file_guard()
+    if len(path) == 0 { return Err(-2) }
+    if len(path) > 4095 { return Err(-36) }
+    let mut bytes: [u8; 120] = [u8(0); 120]
+    let used = host_statfs(bytes_as_str(path), &mut bytes)
+    if used < 0 { return Err(used) }
+    if used != 120 { return Err(-5) }
+    return __std_os_statfs_decode(&bytes)
+}
+// fstatfs(2): same typed record and staging contract as statfs_bytes for a
+// borrowed descriptor; fd range-checked locally to -EBADF. Queries retry
+// EINTR in the helper.
+fn __std_os_fstatfs(fd: int) -> Result[Statfs, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    let mut bytes: [u8; 120] = [u8(0); 120]
+    let used = host_fstatfs(fd, &mut bytes)
+    if used < 0 { return Err(used) }
+    if used != 120 { return Err(-5) }
+    return __std_os_statfs_decode(&bytes)
+}
+// fchmod(2): mode is a raw word closed to the permission/set-id/sticky
+// subset 0..=0o7777 (4095); any other bit pattern is -EINVAL locally with
+// no syscall. Descriptor range-checked to -EBADF. The descriptor is
+// borrowed, never consumed. Mutations surface EINTR without a restart.
+fn __std_os_fchmod(fd: int, mode: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    if mode < 0 or mode > 4095 { return Err(-22) }
+    let status = host_fchmod(fd, mode)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+// fchown(2): uid or gid == -1 means "do not change" (kernel sentinel,
+// documented); any other value must fit 0..=0xFFFFFFFF or it is -EINVAL
+// locally before the syscall. EPERM (capability) and ESRCH (descriptor) from
+// the kernel surface unchanged; the descriptor is borrowed.
+fn __std_os_fchown(fd: int, uid: int, gid: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    if uid < -1 or uid > 4294967295 { return Err(-22) }
+    if gid < -1 or gid > 4294967295 { return Err(-22) }
+    let status = host_fchown(fd, uid, gid)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+// faccessat2(2): same closed mode/flags contract as faccessat_bytes, but the
+// flag word is evaluated by the kernel itself (faccessat(2) silently drops
+// unknown bits on older kernels; faccessat2(2) is the honest successor).
+// mode closed to F_OK(0) or {R_OK=4,W_OK=2,X_OK=1}; flags closed to the
+// subset {AT_EACCESS=512, AT_SYMLINK_NOFOLLOW=256, AT_EMPTY_PATH=4096}.
+// Empty paths need AT_EMPTY_PATH, otherwise -ENOENT locally. Queries retry
+// EINTR in the helper.
+fn __std_os_faccessat2_bytes(dir: DirFd, path: &[u8], mode: int, flags: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if mode != 0 and mode != 1 and mode != 2 and mode != 4 and mode != 3 and mode != 5 and mode != 6 and mode != 7 { return Err(-22) }
+    if flags < 0 or flags > 4864 { return Err(-22) }
+    if (flags & 512) != 0 and (flags & 512) != 512 { return Err(-22) }
+    if (flags & 256) != 0 and (flags & 256) != 256 { return Err(-22) }
+    if (flags & 4096) != 0 and (flags & 4096) != 4096 { return Err(-22) }
+    let base = __std_os_dirfd_raw(dir)
+    if base == -2147483648 { return Err(-9) }
+    if len(path) > 4095 { return Err(-36) }
+    if len(path) == 0 and (flags & 4096) == 0 { return Err(-2) }
+    let mut status = -22
+    if len(path) == 0 {
+        status = host_faccessat2("", base, mode, flags)
+    } else {
+        status = host_faccessat2(bytes_as_str(path), base, mode, flags)
+    }
+    if status < 0 { return Err(status) }
+    return Ok(status)
+}
+
+// fchmodat(2): path-based fchmod over a typed DirFd (AT_FDCWD or an open
+// directory handle). mode closed exactly like fchmod to 0..=0o7777 (4095);
+// flags closed to {AT_SYMLINK_NOFOLLOW=256} — kernels without no-follow
+// chmod support surface the kernel's EINVAL unchanged. Empty paths are
+// -ENOENT locally, paths above PATH_MAX-1 -ENAMETOOLONG, an invalid dirfd
+// -EBADF; the mode word is not filtered by the facade. Mutation: EINTR
+// surfaces without a restart.
+fn __std_os_fchmodat_bytes(dir: DirFd, path: &[u8], mode: int, flags: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if mode < 0 or mode > 4095 { return Err(-22) }
+    if flags < 0 or (flags & 256) != flags { return Err(-22) }
+    let base = __std_os_dirfd_raw(dir)
+    if base == -2147483648 { return Err(-9) }
+    if len(path) > 4095 { return Err(-36) }
+    if len(path) == 0 { return Err(-2) }
+    let status = host_fchmodat(bytes_as_str(path), base, mode, flags)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+
+// fchownat(2): ownership change at path relative to a typed DirFd. uid/gid
+// closed exactly like fchown: -1 keeps the id, anything else must fit
+// 0..=0xFFFFFFFF. flags closed to {AT_SYMLINK_NOFOLLOW=256,
+// AT_EMPTY_PATH=4096}; empty paths need AT_EMPTY_PATH, otherwise -ENOENT
+// locally. EPERM (capability) and ESRCH (unknown id) surface unchanged;
+// EINTR surfaces without a restart.
+fn __std_os_fchownat_bytes(dir: DirFd, path: &[u8], uid: int, gid: int, flags: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if uid < -1 or uid > 4294967295 { return Err(-22) }
+    if gid < -1 or gid > 4294967295 { return Err(-22) }
+    if flags < 0 or (flags & 4352) != flags { return Err(-22) }
+    let base = __std_os_dirfd_raw(dir)
+    if base == -2147483648 { return Err(-9) }
+    if len(path) > 4095 { return Err(-36) }
+    if len(path) == 0 and (flags & 4096) == 0 { return Err(-2) }
+    let mut status = -22
+    if len(path) == 0 {
+        status = host_fchownat("", base, uid, gid, flags)
+    } else {
+        status = host_fchownat(bytes_as_str(path), base, uid, gid, flags)
+    }
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+
+// lchown(2): ownership change without following the final symlink —
+// fchownat(AT_FDCWD, path, uid, gid, AT_SYMLINK_NOFOLLOW) semantics with
+// the uid/gid closure of fchown. Empty paths are -ENOENT locally, paths
+// above PATH_MAX-1 -ENAMETOOLONG. EPERM/ESRCH surface unchanged; EINTR
+// surfaces without a restart.
+fn __std_os_lchown_bytes(path: &[u8], uid: int, gid: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if uid < -1 or uid > 4294967295 { return Err(-22) }
+    if gid < -1 or gid > 4294967295 { return Err(-22) }
+    if len(path) == 0 { return Err(-2) }
+    if len(path) > 4095 { return Err(-36) }
+    let status = host_lchown(bytes_as_str(path), uid, gid)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+
+// mkdirat(2): the dirfd variant of mkdir_bytes — creates a directory at
+// path relative to dir (AT_FDCWD for the process working directory).
+// mode closed to 0..=0o7777 like fchmod; the kernel applies the process
+// umask on top. Empty paths are -ENOENT locally, paths above PATH_MAX-1
+// -ENAMETOOLONG, an invalid dirfd -EBADF; EEXIST/EACCES surface
+// unchanged. EINTR surfaces without a restart.
+fn __std_os_mkdirat_bytes(dir: DirFd, path: &[u8], mode: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if mode < 0 or mode > 4095 { return Err(-22) }
+    let base = __std_os_dirfd_raw(dir)
+    if base == -2147483648 { return Err(-9) }
+    if len(path) > 4095 { return Err(-36) }
+    if len(path) == 0 { return Err(-2) }
+    let status = host_mkdirat(bytes_as_str(path), base, mode)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+
+// truncate(2): path-based length change — the path sibling of the existing
+// FD-based std.os.truncate (ftruncate). length must be nonnegative
+// (-EINVAL locally before the syscall); empty paths are -ENOENT locally,
+// paths above PATH_MAX-1 -ENAMETOOLONG. Shortening drops the tail
+// immediately and extending reads as zero bytes are kernel semantics, not
+// re-validated by the facade. EINTR surfaces without a restart.
+fn __std_os_truncate_bytes(path: &[u8], length: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if length < 0 { return Err(-22) }
+    if len(path) == 0 { return Err(-2) }
+    if len(path) > 4095 { return Err(-36) }
+    let status = host_truncate_path(bytes_as_str(path), length)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
