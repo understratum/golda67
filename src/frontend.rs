@@ -18712,6 +18712,20 @@ impl SinglePassCompiler {
                 if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::Munlock,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
             }
+            StdFn::FutexWaitv => {
+                if args.len()!=4 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() || !args[3].ty.is_int() {
+                    return Err(Diagnostic::error("E0113", "futex_waitv expects (MappedPages, byte_offset, expected_value, timeout_ms)", call_span, "invalid futex_waitv operands"));
+                }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::FutexWaitv,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
+            }
+            StdFn::FutexWake => {
+                if args.len()!=3 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() {
+                    return Err(Diagnostic::error("E0113", "futex_wake expects (MappedPages, byte_offset, count)", call_span, "invalid futex_wake operands"));
+                }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::FutexWake,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
+            }
             StdFn::MappedWrite => {
                 if args.len()!=3 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() {
                     return Err(Diagnostic::error("E0113", "mapped_write expects (MappedPages, byte_offset, u8_value)", call_span, "invalid mapping write"));

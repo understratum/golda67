@@ -103,9 +103,24 @@ PATHS = {
  'GETRESUID': ('W', 'std.os.getresuid (Result of ResIds triplet from a private 12-byte buffer)', 'x86', 'I10'),
  'GETRESGID': ('W', 'std.os.getresgid (Result of ResIds triplet from a private 12-byte buffer)', 'x86', 'I10'),
  'GETGROUPS': ('W', 'std.os.getgroups fill plus getgroups_count query (slot-vs-capacity checked)', 'x86', 'I10'),
- 'GETRLIMIT': ('W', 'std.os.getrlimit (Result of Rlimit via prlimit64 read; no setter path)', 'x86', 'I10'),
+ 'GETRLIMIT': ('W', 'std.os.getrlimit (Result of Rlimit via prlimit64 read; the setter lives in the separate SETRLIMIT row)', 'x86', 'I10'),
  'PRLIMIT64': ('W', 'std.os.getrlimit read half: pid0, new_limit hard-wired NULL, 16-byte record', 'x86', 'I10'),
  'GETRUSAGE': ('W', 'std.os.getrusage (Result of Rusage; RUSAGE_SELF only, 144-byte kernel record)', 'x86', 'I10'),
+
+ 'UTIME': ('W', 'std.os.utime (whole-second private utimbuf, path <=4095 without interior NUL, EINTR restart)', 'x86', 'T14'),
+ 'UTIMES': ('W', 'std.os.utimes (private timeval[2]; usec outside [0,999999] rejected by the kernel, EINTR restart)', 'x86', 'T14'),
+ 'FUTIMESAT': ('W', 'std.os.futimesat (dirfd closed to -100 or [0,INT_MAX], private timeval[2], EINTR restart)', 'x86', 'T14'),
+ 'UTIMENSAT': ('W', 'std.os.utimensat (flags closed to {0, AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH, both}; nsec words pass through unvalidated, including UTIME_NOW/UTIME_OMIT sentinels; packed timespec[2] record)', 'x86', 'T14'),
+ 'OPENAT2': ('W', 'std.os.openat2 (flags closed to 0/0x41/0x241, perm <=0777, resolve closed to BENEATH|NO_MAGICLINKS|NO_SYMLINKS|NO_XDEV|IN_ROOT=0x2F; private open_how record)', 'x86', 'T14'),
+ 'SETPGID': ('W', 'std.os.setpgid (both words closed to [0,INT_MAX] before the syscall; EPERM/ESRCH surface unchanged)', 'x86', 'T14'),
+ 'SETSID': ('W', 'std.os.setsid (returns the new session id; EPERM when the caller already leads a process group)', 'x86', 'T14'),
+ 'SETPRIORITY': ('W', 'std.os.setpriority (same closed PriorityWhich set as getpriority; who window checked; kernel range enforcement)', 'x86', 'T14'),
+ 'SETRLIMIT': ('W', 'std.os.setrlimit (same closed RlimitKind mapping as getrlimit; kernel enforces soft<=hard; EPERM surfaces as-is)', 'x86', 'T14'),
+ 'READAHEAD': ('W', 'std.os.readahead (fd/offset/count closed to non-negative words; no position move and no byte transfer; EINTR surfaces as-is)', 'x86', 'T14'),
+ 'PIDFD_GETFD': ('W', 'std.os.pidfd_getfd (pidfd and target closed to [0,INT_MAX], flags hard-wired 0; EPERM surfaces without creating a descriptor)', 'x86', 'T14'),
+ 'FUTEX': ('W', 'std.mem.futex_wake (mapped-slot u32 owner pins the address; count <0 or >INT_MAX -> -EINVAL; wake 0 = 0)', 'x86', 'T14'),
+ 'FUTEX_WAITV': ('W', 'std.mem.futex_waitv (single entry, private FUTEX_32 waiter; val must pack u32, offset %4 and off+4<=capacity else -EINVAL; count <0 or >INT_MAX -> -EINVAL; val mismatch -> -EAGAIN; timeout -> -ETIMEDOUT)', 'x86', 'T14'),
+ 'EXECVEAT': ('H', 'std.os.run_at (dirfd-relative synchronous runner over execveat with AT_EMPTY_PATH fallback; closed stdin/stdout/stderr words, empty environment, same status decoding as run)', 'x86', 'T14'),
 
  'FCNTL': ('W', 'std.os.dup_cloexec, memfd_seals/memfd_add_seal, socket_nonblocking/eventfd_nonblocking; process runner validates/duplicates descriptors', 'x86', 'P,N,I8,FD'),
  'DUP': ('H', 'std.os.dup_cloexec uses fcntl F_DUPFD_CLOEXEC, not dup', 'x86', 'FD'),
@@ -254,7 +269,7 @@ runtime-тестов до реализации; их contracts и evidence пр�
 `tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
 `tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;
 **P** `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs`;
-**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **T10** `tests/linux_alloc_time_stage10_tests.rs`; **T13** `tests/linux_vector_io_stage13_tests.rs`; **Q** `tests/linux_sysinfo_sched_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
+**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **T10** `tests/linux_alloc_time_stage10_tests.rs`; **T13** `tests/linux_vector_io_stage13_tests.rs`; **T14** `tests/linux_process_time_stage14_tests.rs`; **Q** `tests/linux_sysinfo_sched_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
 **A** `tests/allocator_runtime_tests.rs`; **S** `src/par_threads_x86.rs`,
 `src/async_scheduler_x86.rs`, `tests/scheduler_runtime_regression_tests.rs`;
 **X** `src/codegen_x86_64.rs`, `tests/host_runtime_tests.rs`; **B**

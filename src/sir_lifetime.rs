@@ -918,7 +918,7 @@ impl Model<'_,'_> {
                         self.write(state,Self::memory_places(target),Value::default(),check)?;
                         value=Value {reads:trace.0,moves:trace.1,..Value::default()};
                     }
-                    SirExpr::StdCall {func:func @ (StdFn::HostXattrRemove|StdFn::HostInotifyAdd|StdFn::HostMemfdCreate|StdFn::HostCreateNew|StdFn::HostRenameNew|StdFn::HostOpen|StdFn::HostOpenDir|StdFn::HostMkdir|StdFn::HostRemove|StdFn::HostRename|StdFn::HostChmod|StdFn::HostSymlink|StdFn::HostLinkat|StdFn::StrByteAt|StdFn::StrEq|StdFn::StrStartsWith|StdFn::StrEndsWith|StdFn::StrContains|StdFn::StrFind|StdFn::StrCountByte|StdFn::StrIsAscii|StdFn::StrHash64|StdFn::StrParseInt|StdFn::StrParseFloat),args}=>{
+                    SirExpr::StdCall {func:func @ (StdFn::HostXattrRemove|StdFn::HostInotifyAdd|StdFn::HostMemfdCreate|StdFn::HostCreateNew|StdFn::HostRenameNew|StdFn::HostOpen|StdFn::HostOpenDir|StdFn::HostMkdir|StdFn::HostRemove|StdFn::HostRename|StdFn::HostChmod|StdFn::HostSymlink|StdFn::HostLinkat|StdFn::HostUtime|StdFn::HostUtimes|StdFn::HostFutimesat|StdFn::HostOpenat2|StdFn::StrByteAt|StdFn::StrEq|StdFn::StrStartsWith|StdFn::StrEndsWith|StdFn::StrContains|StdFn::StrFind|StdFn::StrCountByte|StdFn::StrIsAscii|StdFn::StrHash64|StdFn::StrParseInt|StdFn::StrParseFloat),args}=>{
                         for (kind,arg) in func.signature().arguments.iter().zip(args) {if *kind==crate::intrinsic_contracts::ArgKind::Str {
                             let input=state.values[self.id(arg)];
                             if check {let d=input.descriptor.ok_or_else(||error(self.f,"string observer lacks byte descriptor"))?;d.access(1,false).map_err(|m|error(self.f,m))?;if d.encoding!=Encoding::Bytes{return Err(error(self.f,"string observer encoding mismatch"));}}
@@ -967,8 +967,12 @@ impl Model<'_,'_> {
                         self.write(state,Self::memory_places(target),Value::default(),check)?;
                         value=Value {reads:trace.0,moves:trace.1,..Value::default()};
                     }
-                    SirExpr::StdCall {func:StdFn::HostRun,args}=>{
-                        let input=state.values[self.id(&args[1])];
+                    SirExpr::StdCall {func:func @ (StdFn::HostRun|StdFn::HostRunAt),args}=>{
+                        // run: argv at args[1]; run_at: file Str at args[1] and
+                        // argv at args[2] (dirfd at args[0], packed fds at the
+                        // tail). Both mirror the fork-snapshot rule below.
+                        let argv_index=if *func==StdFn::HostRunAt {2} else {1};
+                        let input=state.values[self.id(&args[argv_index])];
                         if check {
                             if input.invalid||input.unproved_address{return Err(error(self.f,"host run lacks live checked argv bytes"));}
                             let d=input.descriptor.ok_or_else(||error(self.f,"host run lacks argv descriptor"))?;
@@ -977,6 +981,26 @@ impl Model<'_,'_> {
                         }
                         // The child has a fork snapshot; no parent-memory write or
                         // pointer escape survives the synchronous exec/wait boundary.
+                        value=Value {reads:trace.0,moves:trace.1,..Value::default()};
+                    }
+                    SirExpr::StdCall {func:StdFn::HostUtimensat,args}=>{
+                        // Path bytes at args[1] reach the kernel through the
+                        // helper copy; the times record at args[2] is a raw
+                        // byte slice the wrapper unpacks into registers.
+                        let path=state.values[self.id(&args[1])];
+                        if check {
+                            if path.invalid||path.unproved_address{return Err(error(self.f,"utimensat path lacks live checked bytes"));}
+                            let d=path.descriptor.ok_or_else(||error(self.f,"utimensat path lacks byte descriptor"))?;
+                            d.access(1,false).map_err(|m|error(self.f,m))?;
+                            if d.encoding!=Encoding::Bytes{return Err(error(self.f,"utimensat path encoding mismatch"));}
+                        }
+                        let times=state.values[self.id(&args[2])];
+                        if check {
+                            if times.invalid||times.unproved_address{return Err(error(self.f,"utimensat times lack live checked bytes"));}
+                            let d=times.descriptor.ok_or_else(||error(self.f,"utimensat times lack byte descriptor"))?;
+                            d.access(1,false).map_err(|m|error(self.f,m))?;
+                            if d.encoding!=Encoding::Integer(false,8){return Err(error(self.f,"utimensat times require u8 kernel-layout bytes"));}
+                        }
                         value=Value {reads:trace.0,moves:trace.1,..Value::default()};
                     }
                     SirExpr::StdCall {func:func @ (StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostReadlink|StdFn::HostReadv2|StdFn::HostPread|StdFn::HostRead|StdFn::HostWritev2|StdFn::HostPwrite|StdFn::HostPwritev|StdFn::HostPreadv|StdFn::HostPwritev2|StdFn::HostPreadv2|StdFn::HostVmsplice|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostEpollPwait2|StdFn::HostTimerfdGettime|StdFn::HostGetrandom|StdFn::HostSchedGetparam|StdFn::HostSchedRrGetInterval|StdFn::HostSchedGetattr|StdFn::HostCapget|StdFn::HostClockRes|StdFn::HostResIds|StdFn::HostGroups|StdFn::HostRlimit|StdFn::HostRusage),args}=>{
