@@ -3453,6 +3453,128 @@ fn __std_os_timerfd_close(handle: TimerFd) -> Result[int, int] {
     return __std_os_close(handle.value)
 }
 
+// Stage 13: vectored positioned I/O and pipe transfer with closed flag sets.
+// preadv/pwritev take the file offset BY VALUE, so the descriptor position
+// never changes (the sendfile private-offset discipline); preadv2/pwritev2
+// add only the conservative RWF subset {dsync=2, sync=4, nowait=8} — every
+// other RWF bit is unrepresentable in the closed struct and the host helper
+// re-checks the mask locally with -EINVAL. -EINTR restarts the offset-based
+// vectored calls (readv2/pread contract: nothing can be duplicated), short
+// transfers are Ok(n), and 0 past EOF is a valid Ok(0).
+struct RwFlags { dsync: bool, sync: bool, nowait: bool }
+fn __std_os_rwflags_bits(flags: RwFlags) -> int {
+    let mut bits = 0
+    if flags.dsync { bits = bits | 2 }
+    if flags.sync { bits = bits | 4 }
+    if flags.nowait { bits = bits | 8 }
+    return bits
+}
+fn __std_os_preadv(fd: int, first: &mut [u8], second: &mut [u8], file_offset: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    if file_offset < 0 { return Err(-22) }
+    let n = linux_host_preadv(fd, first, second, file_offset)
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+fn __std_os_pwritev(fd: int, first: &[u8], second: &[u8], file_offset: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    if file_offset < 0 { return Err(-22) }
+    let n = linux_host_pwritev(fd, first, second, file_offset)
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+fn __std_os_preadv2(fd: int, first: &mut [u8], second: &mut [u8], file_offset: int, flags: RwFlags) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    if file_offset < 0 { return Err(-22) }
+    let n = linux_host_preadv2(fd, first, second, file_offset, __std_os_rwflags_bits(flags))
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+fn __std_os_pwritev2(fd: int, first: &[u8], second: &[u8], file_offset: int, flags: RwFlags) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    if file_offset < 0 { return Err(-22) }
+    let n = linux_host_pwritev2(fd, first, second, file_offset, __std_os_rwflags_bits(flags))
+    if n < 0 { return Err(n) }
+    return Ok(n)
+}
+// splice: fd/pipe transfer with an explicit input offset. Advance keeps the
+// sendfile semantics — the input position is NOT advanced when an explicit
+// offset is given, and IS advanced by n when Advance is selected (NULL
+// offset); the output position always advances by n. off_out is never
+// exposed. Sizes are locally bounded (count >= 0) and short transfers are
+// Ok(n). No EINTR restart (blocking pipe wait, flock contract). A broken
+// destination raises SIGPIPE exactly like sendfile: the facade never
+// changes process signal disposition.
+enum SpliceOff { Advance, At(int) }
+struct SpliceFlags { move: bool, nonblocking: bool, more: bool }
+fn __std_os_splice_bits(flags: SpliceFlags) -> int {
+    let mut bits = 0
+    if flags.move { bits = bits | 1 }
+    if flags.nonblocking { bits = bits | 2 }
+    if flags.more { bits = bits | 4 }
+    return bits
+}
+fn __std_os_splice(fd_in: int, offset: SpliceOff, fd_out: int, count: int, flags: SpliceFlags) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd_in < 0 or fd_in > 2147483647 { return Err(-9) }
+    if fd_out < 0 or fd_out > 2147483647 { return Err(-9) }
+    if count < 0 { return Err(-22) }
+    let negative = match offset {
+        SpliceOff::Advance => false,
+        SpliceOff::At(at) => at < 0,
+    }
+    if negative { return Err(-22) }
+    let raw = match offset {
+        SpliceOff::Advance => -1,
+        SpliceOff::At(at) => at,
+    }
+    let r = linux_host_splice(fd_in, raw, fd_out, count, __std_os_splice_bits(flags))
+    if r < 0 { return Err(r) }
+    if r > count { return Err(-5) }
+    return Ok(r)
+}
+// vmsplice: caller bytes into a pipe over one bounded readable slice; only
+// {nonblocking=2, gift=8} are meaningful SPLICE_F bits here, everything else
+// is unrepresentable (the host helper re-checks locally with -EINVAL). The
+// kernel reads the caller buffer; no EINTR restart.
+struct VmspliceFlags { nonblocking: bool, gift: bool }
+fn __std_os_vmsplice_bits(flags: VmspliceFlags) -> int {
+    let mut bits = 0
+    if flags.nonblocking { bits = bits | 2 }
+    if flags.gift { bits = bits | 8 }
+    return bits
+}
+fn __std_os_vmsplice(fd: int, buf: &[u8], flags: VmspliceFlags) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd < 0 or fd > 2147483647 { return Err(-9) }
+    let r = linux_host_vmsplice(fd, buf, __std_os_vmsplice_bits(flags))
+    if r < 0 { return Err(r) }
+    if r > len(buf) { return Err(-5) }
+    return Ok(r)
+}
+// tee: pipe-to-pipe copy that never consumes the source; closed
+// {nonblocking=2, more=4} subset, no EINTR restart.
+struct TeeFlags { nonblocking: bool, more: bool }
+fn __std_os_tee_bits(flags: TeeFlags) -> int {
+    let mut bits = 0
+    if flags.nonblocking { bits = bits | 2 }
+    if flags.more { bits = bits | 4 }
+    return bits
+}
+fn __std_os_tee(fd_in: int, fd_out: int, count: int, flags: TeeFlags) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if fd_in < 0 or fd_in > 2147483647 { return Err(-9) }
+    if fd_out < 0 or fd_out > 2147483647 { return Err(-9) }
+    if count < 0 { return Err(-22) }
+    let r = linux_host_tee(fd_in, fd_out, count, __std_os_tee_bits(flags))
+    if r < 0 { return Err(r) }
+    if r > count { return Err(-5) }
+    return Ok(r)
+}
 // ---------------------------------------------------------------------------
 // Read-only system information and process/scheduler queries (stage 11).
 // Every operation below is a pure query: it never changes scheduling,

@@ -18684,6 +18684,34 @@ impl SinglePassCompiler {
                 if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::AdvisePages,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
             }
+            StdFn::Msync => {
+                if args.len()!=4 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() || args[3].ty!=Type::Enum("MsSync".into()) {
+                    return Err(Diagnostic::error("E0113", "msync expects (MappedPages, byte_offset, byte_len, MsSync)", call_span, "invalid msync operands"));
+                }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::Msync,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
+            }
+            StdFn::Mincore => {
+                if args.len()!=4 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() || !matches!(args[3].ty,Type::Slice {..}) {
+                    return Err(Diagnostic::error("E0113", "mincore expects (MappedPages, byte_offset, byte_len, &mut [u8])", call_span, "invalid mincore operands"));
+                }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::Mincore,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
+            }
+            StdFn::Mlock => {
+                if args.len()!=3 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() {
+                    return Err(Diagnostic::error("E0113", "mlock expects (MappedPages, byte_offset, byte_len)", call_span, "invalid mlock operands"));
+                }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::Mlock,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
+            }
+            StdFn::Munlock => {
+                if args.len()!=3 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() {
+                    return Err(Diagnostic::error("E0113", "munlock expects (MappedPages, byte_offset, byte_len)", call_span, "invalid munlock operands"));
+                }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::Munlock,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
+            }
             StdFn::MappedWrite => {
                 if args.len()!=3 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() {
                     return Err(Diagnostic::error("E0113", "mapped_write expects (MappedPages, byte_offset, u8_value)", call_span, "invalid mapping write"));

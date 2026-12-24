@@ -2203,7 +2203,7 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             }
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
         }
-        "__rt_page_advise"|"__rt_page_map"|"__rt_page_protect"|"__rt_page_unmap"|"__rt_page_len"|"__rt_page_read"|"__rt_page_write"=>return page_map(name),
+        "__rt_page_advise"|"__rt_page_map"|"__rt_page_protect"|"__rt_page_unmap"|"__rt_page_len"|"__rt_page_read"|"__rt_page_write"|"__rt_page_msync"|"__rt_page_mincore"|"__rt_page_mlock"|"__rt_page_munlock"=>return page_map(name),
         // OwnedBuf ABI remains [word_count, zeroed payload...]. Each live
         // allocation has its own anonymous mapping; no bounded BSS pool.
         "__rt_owned_try_resize"=>{
@@ -2567,6 +2567,104 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff,0xc3]);
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
         }
+        "__rt_host_preadv"|"__rt_host_pwritev"|"__rt_host_preadv2"|"__rt_host_pwritev2"=>{
+            // rdi=fd, rsi/rdx = first ptr/len, rcx/r8 = second ptr/len,
+            // r9 = file offset, r10 = RWF bits on the *2 pair. The kernel
+            // takes the offset BY VALUE in r10, so the fd position never
+            // changes (sendfile private-offset discipline). A private
+            // iovec[2] lives on the stack; -EINTR restarts the whole
+            // call (offset-based, nothing can be duplicated — same
+            // contract as readv2/pread); short counts stay Ok(n) and 0
+            // past EOF is a valid Ok(0).
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"badfd");
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x4d,0x85,0xc9]);c.branch(&[0x0f,0x88],"bad"); // file offset >= 0
+            if name.ends_with("2") {
+                // Conservative RWF subset: only bits 0..3 may appear; the
+                // closed facade struct can never express anything else.
+                c.b(&[0x4c,0x89,0xd0]); // rax = r10 (flags)
+                c.b(&[0x48,0x81,0xe0,0xf0,0xff,0xff,0xff]); // and rax, ~15
+                c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"bad");
+            }
+            c.b(&[0x48,0x83,0xec,0x20]); // sub rsp,32
+            c.b(&[0x48,0x89,0x34,0x24]); // [rsp]=first ptr
+            c.b(&[0x48,0x89,0x54,0x24,8]); // [rsp+8]=first len
+            c.b(&[0x48,0x89,0x4c,0x24,16]); // [rsp+16]=second ptr
+            c.b(&[0x4c,0x89,0x44,0x24,24]); // [rsp+24]=second len
+            c.b(&[0x48,0x89,0xe6]); // rsi = iov
+            c.b(&[0xba,2,0,0,0]); // rdx = iovcnt 2
+            if name.ends_with("2") { c.b(&[0x4d,0x89,0xd0]); } // r8 = flags (from r10)
+            c.b(&[0x4d,0x89,0xca]); // r10 = file offset (from r9)
+            let nr=match name {"__rt_host_preadv"=>295,"__rt_host_pwritev"=>296,"__rt_host_preadv2"=>327,_=>328};
+            c.label("io");c.b(&[0xb8,nr as u8,(nr>>8) as u8,0,0,0x0f,0x05,0x48,0x83,0xf8,0xfc]);c.branch(&[0x0f,0x84],"io");
+            c.b(&[0x48,0x83,0xc4,0x20,0xc3]); // add rsp,32; ret
+            c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff,0xc3]);
+            c.label("bad");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_host_splice"=>{
+            // rdi=fd_in, rsi=input offset (-1 = advance the input
+            // position, >=0 = private offset word), rdx=fd_out,
+            // rcx=count, r8=flags. off_out is always NULL, so the
+            // output position advances by n while the input position
+            // follows only the explicit offset — the sendfile document.
+            // No EINTR restart; short transfers stay Ok(n). A broken
+            // destination raises SIGPIPE exactly like sendfile (no
+            // facade disposition change).
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"badfd");
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x88],"badfd");
+            c.b(&[0x48,0x81,0xfa,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x48,0x85,0xc9]);c.branch(&[0x0f,0x88],"bad"); // count >= 0
+            c.b(&[0x4c,0x89,0xc0]);c.b(&[0x48,0x81,0xe0,0xf8,0xff,0xff,0xff]);c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"bad"); // flags subset {0..7}
+            c.b(&[0x48,0x81,0xfe,0xff,0xff,0xff,0xff]);c.branch(&[0x0f,0x8c],"bad"); // offset >= -1
+            c.b(&[0x4d,0x89,0xc1]); // r9 = flags
+            c.b(&[0x49,0x89,0xc8]); // r8 = count
+            c.b(&[0x45,0x31,0xd2]); // r10 = 0 (off_out NULL)
+            c.b(&[0x48,0x83,0xfe,0xff]);c.branch(&[0x0f,0x84],"advance"); // sentinel -1
+            c.b(&[0x48,0x83,0xec,0x10]); // sub rsp,16
+            c.b(&[0x48,0x89,0x34,0x24]); // private offset word
+            c.b(&[0x48,0x89,0xe6]); // rsi = &offset
+            c.b(&[0xb8,0x13,0x01,0,0,0x0f,0x05]); // splice(275)
+            c.b(&[0x48,0x83,0xc4,0x10,0xc3]);
+            c.label("advance");c.b(&[0x31,0xf6]); // rsi = NULL
+            c.b(&[0xb8,0x13,0x01,0,0,0x0f,0x05,0xc3]);
+            c.label("bad");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_host_vmsplice"=>{
+            // rdi=fd, rsi=caller bytes, rdx=len, rcx=flags (NONBLOCK=2,
+            // GIFT=8 only). Private iovec[1]; the kernel READS the
+            // caller buffer. No EINTR restart — a pipe write wait is a
+            // blocking transfer under the flock contract.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"badfd");
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x48,0x89,0xc8]);c.b(&[0x48,0x81,0xe0,0xf5,0xff,0xff,0xff]);c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"bad"); // flags subset {2,8}
+            c.b(&[0x48,0x83,0xec,0x10]); // sub rsp,16
+            c.b(&[0x48,0x89,0x34,0x24]); // [rsp]=ptr
+            c.b(&[0x48,0x89,0x54,0x24,8]); // [rsp+8]=len
+            c.b(&[0x48,0x89,0xe6]); // rsi = iov
+            c.b(&[0xba,1,0,0,0]); // rdx = 1
+            c.b(&[0x49,0x89,0xca]); // r10 = flags
+            c.b(&[0xb8,0x16,0x01,0,0,0x0f,0x05]); // vmsplice(278)
+            c.b(&[0x48,0x83,0xc4,0x10,0xc3]);
+            c.label("bad");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_host_tee"=>{
+            // rdi=fd_in, rsi=fd_out, rdx=count, rcx=flags (NONBLOCK=2,
+            // MORE=4). Pipe-to-pipe copy that never consumes the source.
+            // No EINTR restart.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x88],"badfd");
+            c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"badfd");
+            c.b(&[0x48,0x81,0xfe,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x88],"bad"); // count >= 0
+            c.b(&[0x48,0x89,0xc8]);c.b(&[0x48,0x81,0xe0,0xf9,0xff,0xff,0xff]);c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"bad"); // flags subset {2,4}
+            c.b(&[0x49,0x89,0xca]); // r10 = flags
+            c.b(&[0xb8,0x14,0x01,0,0,0x0f,0x05,0xc3]); // tee(276)
+            c.label("bad");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+            c.label("badfd");c.b(&[0x48,0xc7,0xc0,0xf7,0xff,0xff,0xff,0xc3]);
+        }
         "__rt_host_read"|"__rt_host_write"=>{
             c.b(&[0x48,0x81,0xff,0xff,0xff,0xff,0x7f]);c.branch(&[0x0f,0x87],"badfd");
             c.b(&[0x48,0x39,0xd1]);c.branch(&[0x0f,0x87],"invalid"); // offset <= len
@@ -2615,9 +2713,9 @@ pub(crate) fn name(func:crate::stdlib::StdFn)->Option<&'static str> {
     Some(match func {
         ScopedExecute {..}=>"__rt_scope_execute_private",ScopedRun {..}=>"__rt_scope_run_joined",ScopedWordCreate=>"__rt_scope_word_create_checked",ScopedWordDrop=>"__rt_scope_word_drop_checked",ScopedWordLoad=>"__rt_scope_word_load",ScopedWordStore=>"__rt_scope_word_store",ScopedWordCas=>"__rt_scope_word_cas",ScopedWordWait=>"__rt_scope_word_wait",ScopedWordWake=>"__rt_scope_word_wake",
         TryResizeBuf=>"__rt_owned_try_resize",HostCreateNew=>"__rt_host_create_new",HostRenameNew=>"__rt_host_rename_new",HostClockRead=>"__rt_host_clock_read",HostSeek=>"__rt_host_seek",HostTruncate=>"__rt_host_truncate",HostFstat=>"__rt_host_fstat",HostLstat=>"__rt_host_lstat",HostEnvCount=>"__rt_host_env_count",HostEnvAt=>"__rt_host_env_at",
-        HostMkdir=>"__rt_host_mkdir",HostRemove=>"__rt_host_remove",HostRename=>"__rt_host_rename",HostOpenDir=>"__rt_host_open_dir",HostReadDir=>"__rt_host_read_dir",HostReadlink=>"__rt_host_readlink",HostSymlink=>"__rt_host_symlink",HostLinkat=>"__rt_host_linkat",HostGetcwd=>"__rt_host_getcwd",HostUname=>"__rt_host_uname",HostGetrandom=>"__rt_host_getrandom",HostGetcpu=>"__rt_host_getcpu",HostSysinfo=>"__rt_host_sysinfo",HostTimes=>"__rt_host_times",HostGetpriority=>"__rt_host_getpriority",HostIoprioGet=>"__rt_host_ioprio_get",HostSchedGetscheduler=>"__rt_host_sched_getscheduler",HostSchedGetparam=>"__rt_host_sched_getparam",HostSchedGetPriorityMin=>"__rt_host_sched_get_priority_min",HostSchedGetPriorityMax=>"__rt_host_sched_get_priority_max",HostSchedRrGetInterval=>"__rt_host_sched_rr_get_interval",HostSchedGetattr=>"__rt_host_sched_getattr",HostCapget=>"__rt_host_capget",HostFallocate=>"__rt_host_fallocate",HostFadvise64=>"__rt_host_fadvise64",HostSyncFileRange=>"__rt_host_sync_file_range",HostSyncfs=>"__rt_host_syncfs",HostFlock=>"__rt_host_flock",HostSendfile=>"__rt_host_sendfile",HostCopyFileRange=>"__rt_host_copy_file_range",HostClockRes=>"__rt_host_clock_getres",HostClockSleep=>"__rt_host_clock_nanosleep",HostEpollPwait2=>"__rt_host_epoll_pwait2",HostIdentity=>"__rt_host_identity",HostSessionQuery=>"__rt_host_session_query",HostResIds=>"__rt_host_res_ids",HostGroups=>"__rt_host_groups",HostGroupsCount=>"__rt_host_groups_count",HostRlimit=>"__rt_host_rlimit",HostRusage=>"__rt_host_rusage",
-        HostRun=>"__rt_host_run",HostSignal=>"__rt_host_signal",HostPollOne=>"__rt_host_poll_one",HostPollMany=>"__rt_host_poll_many",HostSocketOpen=>"__rt_host_socket_open",HostSocketOpen6=>"__rt_host_socket_open6",HostSocketError=>"__rt_host_socket_error",HostSocketDisconnect=>"__rt_host_socket_disconnect",HostSocketConnect=>"__rt_host_socket_connect",HostSocketBind=>"__rt_host_socket_bind",HostSocketConnect6=>"__rt_host_socket_connect6",HostSocketMulticast=>"__rt_host_socket_multicast",HostSocketBind6=>"__rt_host_socket_bind6",HostSocketListen=>"__rt_host_socket_listen",HostSocketShutdown=>"__rt_host_socket_shutdown",HostSocketNonblocking=>"__rt_host_socket_nonblocking",HostSocketLocal=>"__rt_host_socket_local",HostSocketPeer=>"__rt_host_socket_peer",HostSocketAccept=>"__rt_host_socket_accept",HostSocketPair=>"__rt_host_socket_pair",HostXattrGet=>"__rt_host_xattr_get",HostXattrSet=>"__rt_host_xattr_set",HostXattrList=>"__rt_host_xattr_list",HostXattrRemove=>"__rt_host_xattr_remove",HostInotifyOpen=>"__rt_host_inotify_open",HostInotifyAdd=>"__rt_host_inotify_add",HostInotifyRemove=>"__rt_host_inotify_remove",HostEpollOpen=>"__rt_host_epoll_open",HostEpollCtl=>"__rt_host_epoll_ctl",HostEpollWait=>"__rt_host_epoll_wait",HostEpollPwait=>"__rt_host_epoll_pwait",HostTimerfdCreate=>"__rt_host_timerfd_create",HostTimerfdSettime=>"__rt_host_timerfd_settime",HostTimerfdGettime=>"__rt_host_timerfd_gettime",HostMemfdCreate=>"__rt_host_memfd_create",HostReadv2=>"__rt_host_readv2",HostWritev2=>"__rt_host_writev2",HostPread=>"__rt_host_pread",HostPwrite=>"__rt_host_pwrite",HostFdDup3=>"__rt_host_fd_dup3",HostFdPipe=>"__rt_host_fd_pipe",HostFdDup=>"__rt_host_fd_dup",HostFdSync=>"__rt_host_fd_sync",HostFdDataSync=>"__rt_host_fd_data_sync",HostMemfdGetSeals=>"__rt_host_memfd_get_seals",HostMemfdAddSeal=>"__rt_host_memfd_add_seal",HostEventfdOpen=>"__rt_host_eventfd_open",HostPidfdOpen=>"__rt_host_pidfd_open",HostPidfdSendSignal=>"__rt_host_pidfd_send_signal",HostSocketOption=>"__rt_host_socket_option",HostSocketTimeout=>"__rt_host_socket_timeout",HostSocketMulticastInterface=>"__rt_host_socket_multicast_interface",HostSocketIpOption=>"__rt_host_socket_ip_option",HostSocketSend=>"__rt_host_socket_send",HostSocketSendTo=>"__rt_host_socket_send_to",HostSocketRecvFrom=>"__rt_host_socket_recv_from",HostSocketRecv=>"__rt_host_socket_recv",HostChmod=>"__rt_host_chmod",        AllocBuf=>"__rt_owned_alloc",FreeBuf=>"__rt_owned_free",
-        MapPages=>"__rt_page_map",ProtectPages=>"__rt_page_protect",UnmapPages=>"__rt_page_unmap",MappedLen=>"__rt_page_len",MappedRead=>"__rt_page_read",MappedWrite=>"__rt_page_write",AdvisePages=>"__rt_page_advise",
+        HostMkdir=>"__rt_host_mkdir",HostRemove=>"__rt_host_remove",HostRename=>"__rt_host_rename",HostOpenDir=>"__rt_host_open_dir",HostReadDir=>"__rt_host_read_dir",HostReadlink=>"__rt_host_readlink",HostSymlink=>"__rt_host_symlink",HostLinkat=>"__rt_host_linkat",HostGetcwd=>"__rt_host_getcwd",HostUname=>"__rt_host_uname",HostGetrandom=>"__rt_host_getrandom",HostFallocate=>"__rt_host_fallocate",HostFadvise64=>"__rt_host_fadvise64",HostSyncFileRange=>"__rt_host_sync_file_range",HostSyncfs=>"__rt_host_syncfs",HostFlock=>"__rt_host_flock",HostSendfile=>"__rt_host_sendfile",HostCopyFileRange=>"__rt_host_copy_file_range",HostClockRes=>"__rt_host_clock_getres",HostClockSleep=>"__rt_host_clock_nanosleep",HostEpollPwait2=>"__rt_host_epoll_pwait2",HostIdentity=>"__rt_host_identity",HostSessionQuery=>"__rt_host_session_query",HostResIds=>"__rt_host_res_ids",HostGroups=>"__rt_host_groups",HostGroupsCount=>"__rt_host_groups_count",HostRlimit=>"__rt_host_rlimit",HostRusage=>"__rt_host_rusage",|        HostMkdir=>"__rt_host_mkdir",HostRemove=>"__rt_host_remove",HostRename=>"__rt_host_rename",HostOpenDir=>"__rt_host_open_dir",HostReadDir=>"__rt_host_read_dir",HostReadlink=>"__rt_host_readlink",HostSymlink=>"__rt_host_symlink",HostLinkat=>"__rt_host_linkat",HostGetcwd=>"__rt_host_getcwd",HostUname=>"__rt_host_uname",HostGetrandom=>"__rt_host_getrandom",HostGetcpu=>"__rt_host_getcpu",HostSysinfo=>"__rt_host_sysinfo",HostTimes=>"__rt_host_times",HostGetpriority=>"__rt_host_getpriority",HostIoprioGet=>"__rt_host_ioprio_get",HostSchedGetscheduler=>"__rt_host_sched_getscheduler",HostSchedGetparam=>"__rt_host_sched_getparam",HostSchedGetPriorityMin=>"__rt_host_sched_get_priority_min",HostSchedGetPriorityMax=>"__rt_host_sched_get_priority_max",HostSchedRrGetInterval=>"__rt_host_sched_rr_get_interval",HostSchedGetattr=>"__rt_host_sched_getattr",HostCapget=>"__rt_host_capget",HostFallocate=>"__rt_host_fallocate",HostFadvise64=>"__rt_host_fadvise64",HostSyncFileRange=>"__rt_host_sync_file_range",HostSyncfs=>"__rt_host_syncfs",HostFlock=>"__rt_host_flock",HostSendfile=>"__rt_host_sendfile",HostCopyFileRange=>"__rt_host_copy_file_range",HostClockRes=>"__rt_host_clock_getres",HostClockSleep=>"__rt_host_clock_nanosleep",HostEpollPwait2=>"__rt_host_epoll_pwait2",HostIdentity=>"__rt_host_identity",HostSessionQuery=>"__rt_host_session_query",HostResIds=>"__rt_host_res_ids",HostGroups=>"__rt_host_groups",HostGroupsCount=>"__rt_host_groups_count",HostRlimit=>"__rt_host_rlimit",HostRusage=>"__rt_host_rusage",
+        HostRun=>"__rt_host_run",HostSignal=>"__rt_host_signal",HostPollOne=>"__rt_host_poll_one",HostPollMany=>"__rt_host_poll_many",HostSocketOpen=>"__rt_host_socket_open",HostSocketOpen6=>"__rt_host_socket_open6",HostSocketError=>"__rt_host_socket_error",HostSocketDisconnect=>"__rt_host_socket_disconnect",HostSocketConnect=>"__rt_host_socket_connect",HostSocketBind=>"__rt_host_socket_bind",HostSocketConnect6=>"__rt_host_socket_connect6",HostSocketMulticast=>"__rt_host_socket_multicast",HostSocketBind6=>"__rt_host_socket_bind6",HostSocketListen=>"__rt_host_socket_listen",HostSocketShutdown=>"__rt_host_socket_shutdown",HostSocketNonblocking=>"__rt_host_socket_nonblocking",HostSocketLocal=>"__rt_host_socket_local",HostSocketPeer=>"__rt_host_socket_peer",HostSocketAccept=>"__rt_host_socket_accept",HostSocketPair=>"__rt_host_socket_pair",HostXattrGet=>"__rt_host_xattr_get",HostXattrSet=>"__rt_host_xattr_set",HostXattrList=>"__rt_host_xattr_list",HostXattrRemove=>"__rt_host_xattr_remove",HostInotifyOpen=>"__rt_host_inotify_open",HostInotifyAdd=>"__rt_host_inotify_add",HostInotifyRemove=>"__rt_host_inotify_remove",HostEpollOpen=>"__rt_host_epoll_open",HostEpollCtl=>"__rt_host_epoll_ctl",HostEpollWait=>"__rt_host_epoll_wait",HostEpollPwait=>"__rt_host_epoll_pwait",HostTimerfdCreate=>"__rt_host_timerfd_create",HostTimerfdSettime=>"__rt_host_timerfd_settime",HostTimerfdGettime=>"__rt_host_timerfd_gettime",HostMemfdCreate=>"__rt_host_memfd_create",HostReadv2=>"__rt_host_readv2",HostWritev2=>"__rt_host_writev2",HostPread=>"__rt_host_pread",HostPwrite=>"__rt_host_pwrite",HostPreadv=>"__rt_host_preadv",HostPwritev=>"__rt_host_pwritev",HostPreadv2=>"__rt_host_preadv2",HostPwritev2=>"__rt_host_pwritev2",HostSplice=>"__rt_host_splice",HostVmsplice=>"__rt_host_vmsplice",HostTee=>"__rt_host_tee",HostFdDup3=>"__rt_host_fd_dup3",HostFdPipe=>"__rt_host_fd_pipe",HostFdDup=>"__rt_host_fd_dup",HostFdSync=>"__rt_host_fd_sync",HostFdDataSync=>"__rt_host_fd_data_sync",HostMemfdGetSeals=>"__rt_host_memfd_get_seals",HostMemfdAddSeal=>"__rt_host_memfd_add_seal",HostEventfdOpen=>"__rt_host_eventfd_open",HostPidfdOpen=>"__rt_host_pidfd_open",HostPidfdSendSignal=>"__rt_host_pidfd_send_signal",HostSocketOption=>"__rt_host_socket_option",HostSocketTimeout=>"__rt_host_socket_timeout",HostSocketMulticastInterface=>"__rt_host_socket_multicast_interface",HostSocketIpOption=>"__rt_host_socket_ip_option",HostSocketSend=>"__rt_host_socket_send",HostSocketSendTo=>"__rt_host_socket_send_to",HostSocketRecvFrom=>"__rt_host_socket_recv_from",HostSocketRecv=>"__rt_host_socket_recv",HostChmod=>"__rt_host_chmod",        AllocBuf=>"__rt_owned_alloc",FreeBuf=>"__rt_owned_free",|        HostRun=>"__rt_host_run",HostSignal=>"__rt_host_signal",HostPollOne=>"__rt_host_poll_one",HostPollMany=>"__rt_host_poll_many",HostSocketOpen=>"__rt_host_socket_open",HostSocketOpen6=>"__rt_host_socket_open6",HostSocketError=>"__rt_host_socket_error",HostSocketDisconnect=>"__rt_host_socket_disconnect",HostSocketConnect=>"__rt_host_socket_connect",HostSocketBind=>"__rt_host_socket_bind",HostSocketConnect6=>"__rt_host_socket_connect6",HostSocketMulticast=>"__rt_host_socket_multicast",HostSocketBind6=>"__rt_host_socket_bind6",HostSocketListen=>"__rt_host_socket_listen",HostSocketShutdown=>"__rt_host_socket_shutdown",HostSocketNonblocking=>"__rt_host_socket_nonblocking",HostSocketLocal=>"__rt_host_socket_local",HostSocketPeer=>"__rt_host_socket_peer",HostSocketAccept=>"__rt_host_socket_accept",HostSocketPair=>"__rt_host_socket_pair",HostXattrGet=>"__rt_host_xattr_get",HostXattrSet=>"__rt_host_xattr_set",HostXattrList=>"__rt_host_xattr_list",HostXattrRemove=>"__rt_host_xattr_remove",HostInotifyOpen=>"__rt_host_inotify_open",HostInotifyAdd=>"__rt_host_inotify_add",HostInotifyRemove=>"__rt_host_inotify_remove",HostEpollOpen=>"__rt_host_epoll_open",HostEpollCtl=>"__rt_host_epoll_ctl",HostEpollWait=>"__rt_host_epoll_wait",HostEpollPwait=>"__rt_host_epoll_pwait",HostTimerfdCreate=>"__rt_host_timerfd_create",HostTimerfdSettime=>"__rt_host_timerfd_settime",HostTimerfdGettime=>"__rt_host_timerfd_gettime",HostMemfdCreate=>"__rt_host_memfd_create",HostReadv2=>"__rt_host_readv2",HostWritev2=>"__rt_host_writev2",HostPread=>"__rt_host_pread",HostPwrite=>"__rt_host_pwrite",HostFdDup3=>"__rt_host_fd_dup3",HostFdPipe=>"__rt_host_fd_pipe",HostFdDup=>"__rt_host_fd_dup",HostFdSync=>"__rt_host_fd_sync",HostFdDataSync=>"__rt_host_fd_data_sync",HostMemfdGetSeals=>"__rt_host_memfd_get_seals",HostMemfdAddSeal=>"__rt_host_memfd_add_seal",HostEventfdOpen=>"__rt_host_eventfd_open",HostPidfdOpen=>"__rt_host_pidfd_open",HostPidfdSendSignal=>"__rt_host_pidfd_send_signal",HostSocketOption=>"__rt_host_socket_option",HostSocketTimeout=>"__rt_host_socket_timeout",HostSocketMulticastInterface=>"__rt_host_socket_multicast_interface",HostSocketIpOption=>"__rt_host_socket_ip_option",HostSocketSend=>"__rt_host_socket_send",HostSocketSendTo=>"__rt_host_socket_send_to",HostSocketRecvFrom=>"__rt_host_socket_recv_from",HostSocketRecv=>"__rt_host_socket_recv",HostChmod=>"__rt_host_chmod",        AllocBuf=>"__rt_owned_alloc",FreeBuf=>"__rt_owned_free",
+        MapPages=>"__rt_page_map",ProtectPages=>"__rt_page_protect",UnmapPages=>"__rt_page_unmap",MappedLen=>"__rt_page_len",MappedRead=>"__rt_page_read",MappedWrite=>"__rt_page_write",AdvisePages=>"__rt_page_advise",Msync=>"__rt_page_msync",Mincore=>"__rt_page_mincore",Mlock=>"__rt_page_mlock",Munlock=>"__rt_page_munlock",|        MapPages=>"__rt_page_map",ProtectPages=>"__rt_page_protect",UnmapPages=>"__rt_page_unmap",MappedLen=>"__rt_page_len",MappedRead=>"__rt_page_read",MappedWrite=>"__rt_page_write",AdvisePages=>"__rt_page_advise",
         HostArgCount=>"__rt_host_arg_count",HostArgAt=>"__rt_host_arg_at",HostOpen=>"__rt_host_open",
         HostReadByte=>"__rt_host_read_byte",HostWriteByte=>"__rt_host_write_byte",HostClose=>"__rt_host_close",HostRead=>"__rt_host_read",HostWrite=>"__rt_host_write",
         SchedSpawn|IoFuture|IrqFuture=>"__rt_sched_spawn",SchedPoll=>"__rt_sched_poll",SchedValue=>"__rt_sched_value",SchedYield=>"__rt_sched_yield",SchedSelect2=>"__rt_sched_select2",SchedSelect3=>"__rt_sched_select3",SchedRun=>"__rt_sched_run",SchedCancel=>"__rt_sched_cancel",SchedIoPoll=>"__rt_sched_io_poll",
@@ -2634,7 +2732,7 @@ pub(crate) fn used(p:&crate::ast::CompiledProgram)->std::collections::BTreeSet<&
 /// Includes transactional allocation status outputs, through transitive calls.
 /// Unknown callees conservatively may write without a complete directory.
 pub(crate) fn may_read_memory(body:&[crate::ast::SirStmt],funcs:&[crate::ast::SirFunc])->bool {
-    scan(body.iter().collect(),funcs,true).iter().any(|n|matches!(*n,"__rt_scope_execute_private"|"__rt_scope_run_joined"|"__rt_scope_word_create_checked"|"__rt_scope_word_drop_checked"|"__rt_scope_word_load"|"__rt_scope_word_store"|"__rt_scope_word_cas"|"__rt_scope_word_wait"|"__rt_scope_word_wake"|"__rt_owned_try_resize"|"__rt_host_readv2"|"__rt_host_pread"|"__rt_host_read"|"__rt_host_read_dir"|"__rt_host_readlink"|"__rt_host_getcwd"|"__rt_host_uname"|"__rt_host_xattr_get"|"__rt_host_xattr_list"|"__rt_host_epoll_wait"|"__rt_host_epoll_pwait"|"__rt_host_timerfd_gettime"|"__rt_host_getrandom"|"__rt_host_getcpu"|"__rt_host_sysinfo"|"__rt_host_times"|"__rt_host_getpriority"|"__rt_host_ioprio_get"|"__rt_host_sched_getscheduler"|"__rt_host_sched_getparam"|"__rt_host_sched_get_priority_min"|"__rt_host_sched_get_priority_max"|"__rt_host_sched_rr_get_interval"|"__rt_host_sched_getattr"|"__rt_host_capget"|"__rt_host_clock_getres"|"__rt_host_epoll_pwait2"|"__rt_host_res_ids"|"__rt_host_groups"|"__rt_host_rlimit"|"__rt_host_rusage"))
+    scan(body.iter().collect(),funcs,true).iter().any(|n|matches!(*n,"__rt_scope_execute_private"|"__rt_scope_run_joined"|"__rt_scope_word_create_checked"|"__rt_scope_word_drop_checked"|"__rt_scope_word_load"|"__rt_scope_word_store"|"__rt_scope_word_cas"|"__rt_scope_word_wait"|"__rt_scope_word_wake"|"__rt_owned_try_resize"|"__rt_host_readv2"|"__rt_host_pread"|"__rt_host_preadv"|"__rt_host_preadv2"|"__rt_page_mincore"|"__rt_host_read"|"__rt_host_read_dir"|"__rt_host_readlink"|"__rt_host_getcwd"|"__rt_host_uname"|"__rt_host_xattr_get"|"__rt_host_xattr_list"|"__rt_host_epoll_wait"|"__rt_host_epoll_pwait"|"__rt_host_timerfd_gettime"|"__rt_host_getrandom"|"__rt_host_getcpu"|"__rt_host_sysinfo"|"__rt_host_times"|"__rt_host_getpriority"|"__rt_host_ioprio_get"|"__rt_host_sched_getscheduler"|"__rt_host_sched_getparam"|"__rt_host_sched_get_priority_min"|"__rt_host_sched_get_priority_max"|"__rt_host_sched_rr_get_interval"|"__rt_host_sched_getattr"|"__rt_host_capget"|"__rt_host_clock_getres"|"__rt_host_epoll_pwait2"|"__rt_host_res_ids"|"__rt_host_groups"|"__rt_host_rlimit"|"__rt_host_rusage"))
 }
 fn scan<'a>(mut stmts:Vec<&'a crate::ast::SirStmt>,funcs:&'a [crate::ast::SirFunc],follow:bool)->std::collections::BTreeSet<&'static str> {
     use crate::ast::{SirStmt as S,SirExpr as E,SirCfgTerm as T};
@@ -2735,6 +2833,89 @@ fn page_map(name:&str)->Vec<u8> {
             c.b(&[0x48,0x89,0xf2]); // rdx = advice
             c.b(&[0x48,0x8b,0x77,8,0x48,0x81,0xee,0,0x10,0,0,0x48,0x81,0xc7,0,0x10,0,0]);
             c.b(&[0xb8,28,0,0,0,0x0f,0x05,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_page_msync"=>{
+            // rdi=live owner, rsi=byte offset (page-aligned), rdx=len
+            // (page-aligned, >0) inside the logical mapping, rcx=MsSync
+            // tag 0=Sync/1=Async/2=Invalidate -> kernel bits 4/1/2.
+            // Range validation precedes the syscall; a local reject
+            // issues nothing. No EINTR restart: an interrupted flush is
+            // re-requested explicitly by the caller. Returns 0 or the
+            // kernel error unchanged.
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x48,0x81,0x7f,24,0x50,0x41,0x4d,0x50]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"invalid"); // offset >= 0
+            c.b(&[0x48,0xf7,0xc6,0xff,0x0f,0,0]);c.branch(&[0x0f,0x85],"invalid"); // offset page-aligned
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x8e],"invalid"); // len > 0
+            c.b(&[0x48,0xf7,0xc2,0xff,0x0f,0,0]);c.branch(&[0x0f,0x85],"invalid"); // len page-aligned
+            c.b(&[0x48,0x89,0xf0,0x48,0x01,0xd0]);c.branch(&[0x0f,0x82],"invalid"); // offset+len no carry
+            c.b(&[0x48,0x3b,0x07]);c.branch(&[0x0f,0x87],"invalid"); // within logical bytes
+            c.b(&[0x48,0x83,0xf9,0]);c.branch(&[0x0f,0x84],"tag_sync");
+            c.b(&[0x48,0x83,0xf9,1]);c.branch(&[0x0f,0x84],"tag_async");
+            c.b(&[0x41,0xbb,2,0,0,0]);c.branch(&[0xe9],"tag_done"); // Invalidate
+            c.label("tag_sync");c.b(&[0x41,0xbb,4,0,0,0]);c.branch(&[0xe9],"tag_done"); // MS_SYNC
+            c.label("tag_async");c.b(&[0x41,0xbb,1,0,0,0]); // MS_ASYNC
+            c.label("tag_done");
+            c.b(&[0x48,0x81,0xc7,0,0x10,0,0]); // rdi += 4096 payload
+            c.b(&[0x48,0x01,0xf7]); // rdi += offset
+            c.b(&[0x48,0x89,0xd6]); // rsi = len
+            c.b(&[0x4c,0x89,0xda]); // rdx = MS_* bits
+            c.b(&[0xb8,26,0,0,0,0x0f,0x05,0xc3]); // msync(26)
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_page_mincore"=>{
+            // rdi=live owner, rsi=page-aligned offset, rdx=page-aligned
+            // len>0 inside the logical mapping, rcx/r8 = caller out
+            // vector whose length must equal len/4096 (<=4096 slots =
+            // 16 MiB documented cap). The kernel writes a private zeroed
+            // stack staging buffer; the caller's bytes are published ONLY
+            // after a successful syscall, and -EINTR restarts the query
+            // before any copy-out (read-only query: retry is safe, same
+            // contract as getcwd/lstat).
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x48,0x81,0x7f,24,0x50,0x41,0x4d,0x50]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"invalid");
+            c.b(&[0x48,0xf7,0xc6,0xff,0x0f,0,0]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x8e],"invalid");
+            c.b(&[0x48,0xf7,0xc2,0xff,0x0f,0,0]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x48,0x89,0xf0,0x48,0x01,0xd0]);c.branch(&[0x0f,0x82],"invalid");
+            c.b(&[0x48,0x3b,0x07]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x49,0x89,0xd1]); // r9 = len
+            c.b(&[0x49,0xc1,0xe9,12]); // r9 >>= 12 slot count
+            c.b(&[0x49,0x81,0xf9,0,0x10,0,0]);c.branch(&[0x0f,0x87],"invalid"); // <= 4096 slots
+            c.b(&[0x4d,0x39,0xc8]);c.branch(&[0x0f,0x85],"invalid"); // out len == slots
+            c.b(&[0x49,0x89,0xca]); // r10 = out ptr
+            c.b(&[0x49,0x89,0xfb]); // r11 = owner
+            c.b(&[0x48,0x81,0xec,0,0x10,0,0]); // sub rsp,4096 staging
+            c.b(&[0x48,0x89,0xe7,0x4c,0x89,0xc9,0x31,0xc0,0xf3,0xaa]); // zero staging
+            c.b(&[0x4c,0x89,0xdf,0x48,0x81,0xc7,0,0x10,0,0,0x48,0x01,0xf7]); // addr = owner+4096+offset
+            c.b(&[0x48,0x89,0xd6,0x48,0x89,0xe2]); // rsi=len, rdx=staging
+            c.label("io");c.b(&[0xb8,27,0,0,0,0x0f,0x05,0x48,0x83,0xf8,0xfc]);c.branch(&[0x0f,0x84],"io"); // mincore(27), retry EINTR
+            c.b(&[0x48,0x85,0xc0]);c.branch(&[0x0f,0x85],"fail");
+            c.b(&[0x4c,0x89,0xd7,0x48,0x89,0xe6,0x4c,0x89,0xc9,0xf3,0xa4]); // copy-out: rdi=out(r10), rsi=staging, rcx=slots
+            c.b(&[0x31,0xc0,0x48,0x81,0xc4,0,0x10,0,0,0xc3]);
+            c.label("fail");c.b(&[0x48,0x81,0xc4,0,0x10,0,0,0xc3]);
+            c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
+        }
+        "__rt_page_mlock"|"__rt_page_munlock"=>{
+            // rdi=live owner, rsi=page-aligned offset, rdx=page-aligned
+            // len>0 inside the logical mapping. Range validation precedes
+            // the syscall; EPERM/ENOMEM and every other kernel error
+            // surface unchanged (the borrowed owner is never invalidated
+            // and no retry runs: a cancelled lock request must stay
+            // observable).
+            c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x84],"invalid");
+            c.b(&[0x48,0x81,0x7f,24,0x50,0x41,0x4d,0x50]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"invalid");
+            c.b(&[0x48,0xf7,0xc6,0xff,0x0f,0,0]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x48,0x85,0xd2]);c.branch(&[0x0f,0x8e],"invalid");
+            c.b(&[0x48,0xf7,0xc2,0xff,0x0f,0,0]);c.branch(&[0x0f,0x85],"invalid");
+            c.b(&[0x48,0x89,0xf0,0x48,0x01,0xd0]);c.branch(&[0x0f,0x82],"invalid");
+            c.b(&[0x48,0x3b,0x07]);c.branch(&[0x0f,0x87],"invalid");
+            c.b(&[0x48,0x81,0xc7,0,0x10,0,0,0x48,0x01,0xf7,0x48,0x89,0xd6]); // addr, len
+            let nr=if name=="__rt_page_mlock" {149} else {150};
+            c.b(&[0xb8,nr as u8,(nr>>8) as u8,0,0,0x0f,0x05,0xc3]);
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
         }
         "__rt_page_len"=>{
