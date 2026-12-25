@@ -734,7 +734,10 @@ fn intrinsic_type(func:StdFn,args:&[SirExpr],actual:&[Option<Scalar>],f:&SirFunc
         }
         return Ok(Some(S::Void));
     }
-    let signature=func.signature();
+    // Scalar-group members use their explicit schema table (fail-closed: no
+    // schema means the generic signature, which is exhaustive over StdFn).
+    let signature=func.scalar_schema().map(|s|crate::intrinsic_contracts::Signature{arguments:s.operands,result:s.result})
+        .unwrap_or_else(||func.signature());
     for (i,(&expected,&actual)) in signature.arguments.iter().zip(actual).enumerate() {
         // Simple enum variants lower to integer literals in current SIR. Keep
         // PageAccess sealed to the three declared discriminants at that boundary;

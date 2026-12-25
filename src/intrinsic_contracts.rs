@@ -825,3 +825,114 @@ impl ArgKind {
         }
     }
 }
+
+/// Width/ABI contract for a scalar group member. Every operand and the result
+/// is one 64-bit two's-complement `int` word. Narrow `BitInt` values are not
+/// width-checked by the verifier today; see `benchmarks/p1_schemas_scalar.md`.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum WordAbi { Int64 }
+
+/// Complete explicit schema for the scalar arithmetic/bit group (P1, first slice).
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct ScalarSchema {
+    pub operands: &'static [ArgKind],
+    pub result: ResultKind,
+    pub pure: bool,
+    pub width: WordAbi,
+}
+
+/// Members of the first P1 slice. Anything not listed has no scalar schema.
+pub(crate) const SCALAR_GROUP: &[StdFn] = &[
+    StdFn::Min, StdFn::Max, StdFn::Pow, StdFn::Gcd, StdFn::Lcm, StdFn::DivCeil,
+    StdFn::WrappingAdd, StdFn::WrappingMul, StdFn::SaturatingAdd, StdFn::SaturatingSub,
+    StdFn::Rotl, StdFn::Rotr, StdFn::BitGet, StdFn::BitSet, StdFn::BitClear, StdFn::BitToggle,
+];
+
+impl StdFn {
+    /// Fail-closed: `None` means the variant has no explicit scalar schema.
+    pub fn scalar_schema(self) -> Option<ScalarSchema> {
+        if !SCALAR_GROUP.contains(&self) { return None; }
+        Some(ScalarSchema {
+            operands: &[ArgKind::Int, ArgKind::Int],
+            result: ResultKind::Int,
+            pure: self.is_pure(),
+            width: WordAbi::Int64,
+        })
+    }
+}
+
+#[cfg(test)]
+mod scalar_schema_tests {
+    use super::*;
+    use crate::ast::*;
+
+    fn base() -> CompiledProgram {
+        crate::compile_to_sir_with_tier("fn main() -> int { return 0 }", OptTier::O0).unwrap()
+    }
+    fn call(p: &CompiledProgram, func: StdFn, args: Vec<SirExpr>) -> Result<(), crate::diag::Diagnostic> {
+        let mut p = p.clone();
+        p.funcs[0].body.insert(0, SirStmt::Expr(SirExpr::StdCall { func, args }));
+        crate::sir_verify::verify_program(&p).map(|_| ())
+    }
+
+    #[test]
+    fn scalar_group_schema_is_total_pure_and_matches_arity_and_signature() {
+        assert_eq!(SCALAR_GROUP.len(), 16);
+        for &func in SCALAR_GROUP {
+            let s = func.scalar_schema().unwrap_or_else(|| panic!("{func:?} lacks schema"));
+            assert_eq!(s.operands.len(), 2, "{func:?}");
+            assert!(func.sir_arity().accepts(2), "{func:?}");
+            assert_eq!(s.operands, func.signature().arguments, "{func:?}");
+            assert_eq!(s.result, func.signature().result, "{func:?}");
+            assert!(s.pure, "{func:?} must be pure");
+            assert_eq!(s.width, WordAbi::Int64);
+        }
+    }
+
+    #[test]
+    fn scalar_group_fail_closed_for_non_members() {
+        assert!(StdFn::Abs.scalar_schema().is_none());
+        assert!(StdFn::Clamp.scalar_schema().is_none());
+        assert!(StdFn::Popcnt.scalar_schema().is_none());
+    }
+
+    #[test]
+    fn scalar_group_positive_int_calls_verify() {
+        let p = base();
+        for &func in SCALAR_GROUP {
+            call(&p, func, vec![SirExpr::Int(7), SirExpr::Int(3)])
+                .unwrap_or_else(|e| panic!("{func:?} int operands rejected: {e:?}"));
+        }
+    }
+
+    #[test]
+    fn scalar_group_rejects_bool_operand() {
+        let p = base();
+        for &func in SCALAR_GROUP {
+            for pos in 0..2 {
+                let mut a = vec![SirExpr::Int(7), SirExpr::Int(3)];
+                a[pos] = SirExpr::Bool(true);
+                assert_eq!(call(&p, func, a).unwrap_err().code, "E0901", "{func:?} arg {pos}");
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_group_rejects_str_and_float_operands() {
+        let p = base();
+        for &func in SCALAR_GROUP {
+            assert_eq!(call(&p, func, vec![SirExpr::StrId(0), SirExpr::Int(3)]).unwrap_err().code, "E0901", "{func:?} str");
+            assert_eq!(call(&p, func, vec![SirExpr::FloatBits(0), SirExpr::Int(3)]).unwrap_err().code, "E0901", "{func:?} float");
+        }
+    }
+
+    #[test]
+    fn scalar_group_rejects_wrong_arity() {
+        let p = base();
+        for &func in SCALAR_GROUP {
+            for n in [0usize, 1, 3] {
+                assert_eq!(call(&p, func, vec![SirExpr::Int(1); n]).unwrap_err().code, "E0901", "{func:?}/{n}");
+            }
+        }
+    }
+}
