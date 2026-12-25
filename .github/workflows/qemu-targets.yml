@@ -49,6 +49,23 @@ jobs:
           cat tmp_bench/p9_qemu/logs/riscv64-qemu.log
           echo "qemu-riscv64 exit=$code"
           test "$code" -eq 45
+      - name: Run page mapping tier 2 under QEMU
+        shell: bash
+        run: |
+          ./target/release/golda build benchmarks/p9_qemu/page_mapping.gld --target linux-aarch64 -o tmp_bench/p9_qemu/page_mapping_aarch64
+          ./target/release/golda build benchmarks/p9_qemu/page_mapping.gld --target linux-riscv64 -o tmp_bench/p9_qemu/page_mapping_riscv64
+          set +e
+          qemu-aarch64 tmp_bench/p9_qemu/page_mapping_aarch64 > tmp_bench/p9_qemu/logs/page_mapping-aarch64-qemu.log 2>&1
+          aarch64_code=$?
+          qemu-riscv64 tmp_bench/p9_qemu/page_mapping_riscv64 > tmp_bench/p9_qemu/logs/page_mapping-riscv64-qemu.log 2>&1
+          riscv64_code=$?
+          set -e
+          cat tmp_bench/p9_qemu/logs/page_mapping-aarch64-qemu.log
+          cat tmp_bench/p9_qemu/logs/page_mapping-riscv64-qemu.log
+          echo "page_mapping qemu-aarch64 exit=$aarch64_code"
+          echo "page_mapping qemu-riscv64 exit=$riscv64_code"
+          test "$aarch64_code" -eq 0
+          test "$riscv64_code" -eq 0
       - name: Preserve evidence, including failures
         if: always()
         uses: actions/upload-artifact@v4
