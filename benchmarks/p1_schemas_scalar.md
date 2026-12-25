@@ -31,26 +31,33 @@ Before this slice, operand and result kinds were in the generic `signature()` ma
 | 15 | `BitClear` (`std.bits.bit_clear`) | Int, Int | Int | pure | Int64 | index domain not stated |
 | 16 | `BitToggle` (`std.bits.bit_toggle`) | Int, Int | Int | pure | Int64 | index domain not stated |
 
-## Finding A — narrow `BitInt` operands are not width-checked (open, needs decision)
+## Decision: variant 1 (fail-closed), applied (rule tightened)
 
-The verifier maps `Type::BitInt{..}` to `Scalar::Int` (`scalar_type` in `src/sir_verify.rs`). A `u8` or `i32` operand therefore passes the `Int` operand check. The group then computes on the full 64-bit word.
+The owner chose variant 1 by default. The whole scalar group is int64-only, `int` (`Type::Int`) only:
+- Any `BitInt` operand (every width and sign, including `u64` and `i64`) is rejected in a width-sensitive scalar-group call.
+- SIR: `E0901`, title `… BitInt operand is unsupported in the scalar group (int64-only ABI); convert with @int_cast(int, x)`. Enforced in `src/sir_verify.rs` (`reads_bitint()`) for the `StdCall` path of every member with `scalar_schema()`, and for the dedicated nodes `SirExpr::Rotl/Rotr/Min/Max`.
+- Frontend: the same `E0901` is raised at the call site (`reject_bitint_scalar_operand` in `src/frontend.rs`), before any comptime fold. Constant operands lower to plain literals, so SIR cannot see their width.
+- Legal path: `@int_cast(int, x)`. The frontend lowers a `BitInt` read to an int-typed normalization shape: `x & m` for unsigned narrow (`m = 2^bits-1`), `(x << s) >> s` for signed narrow (`s = 64-bits`), and `x & -1` for unsigned 64. The gate accepts exactly these shapes over a direct `BitInt` local (`is_bitint_normalizer()`). Locals of narrow type always hold in-range values, so the 64-bit result equals the mathematical value of `x`.
 
-Observed with the current compiler (`golda run`, `let a: u8 = 200`, `let b: u8 = 100`):
+Verified: `u8` and `i32` through `@int_cast(int, x)` verify at O0–O3 (`int_cast_programs_verify_at_every_tier_for_narrow_widths`). Narrow and 64-bit `BitInt` operands without `int_cast` are negative tests (`narrow_bitint_operands_are_rejected_for_every_group_member`, `full_width_bitint_operands_are_rejected_without_int_cast`). Constant-folded probe `let a: u8 = 200; @wrap_add(a, 100)` is rejected at compile time (`constant_narrow_operand_is_rejected_before_fold`).
 
-| call | result observed | result under 8-bit semantics |
-|---|---|---|
-| `std.math.wrapping_add(a, b)` | 300 | 44 |
-| `std.math.wrapping_mul(a, b)` | 20000 | 32 |
-| `std.math.saturating_add(a, b)` | 300 | 255 |
-| `std.math.saturating_sub(b, a)` | -100 | 0 |
-| `std.bits.rotl(a, 3)` | 1600 | 70 |
-| `std.bits.rotr(a, 3)` | 25 | 25 |
-| `std.math.pow(a, 2)` | 40000 | — |
-| `std.bits.bit_toggle(a, 7)` | 72 | 72 |
+Audited probes, now negative tests (parameter path): `wrapping_add(a,b)`, `saturating_sub(b,a)`, `rotl(a,3)`, `wrapping_mul(a,b)` with `u8` parameters → `E0901`.
 
-The spec (`docs/SPEC.md` §3.3) defines these operations on `int`. It does not define them for narrow `BitInt`. The schema therefore states the 64-bit contract explicitly and does **not** change the verifier's acceptance of `BitInt` operands. Choosing between these options changes language behaviour, so it needs a decision:
-1. Keep 64-bit semantics for every operand and reject narrow `BitInt` at the group's boundary (fail-closed). This breaks any program that calls these functions with `u8`/`i32` operands.
-2. Make the group width-aware: `wrapping_*` and `saturating_*` wrap or clamp at the operand width, and `rotl`/`rotr` rotate within that width. This needs the verifier to see operand types, not only the `Scalar` class.
+### R1 — constant-literal narrow operands: closed
+
+The frontend fold of `StdFn` and of the intrinsic `wrap_*`/`sat_*`/`rotl`/`min`/`max` path no longer folds a call with a `BitInt` operand; it raises `E0901` instead. Probe `let a: u8 = 200; @wrap_add(a, 100)` → rejected at O0 and O2 (no `300` value is produced).
+
+### R2 — `u64` signedness: closed by the rule
+
+`BitInt{bits:64, signed:false}` is no longer an accepted operand, so the group's int64 semantics are never applied to unsigned values. The legal conversion is `@int_cast(int, x)`.
+
+### Residual R3 — `@int_cast(int, u64/i64)` is blocked at -O2 and above (open)
+
+The normalization of a 64-bit `BitInt` is the identity `x & -1` (unsigned) or `(x << 0) >> 0` (signed). The e-graph folds these identities (`src/egraph.rs`, `x & -1 -> x`), so the optimized SIR contains the raw `BitInt` read and the gate rejects it with `E0901`. Result: fail-closed, never wrong code. At -O0 and -O1 the path verifies. Fixing this needs either a dedicated SIR conversion node (`SirExpr::Widen`, touches ast, optimizer, all codegens, interpreter, verifier), or a non-foldable marker in the e-graph (outside this track). Owner decision pending. Until then 64-bit `BitInt` values cannot enter the scalar group at -O2+.
+
+### R4 — non-normalized narrow expressions
+
+The frontend masks a narrow value on store, not on every arithmetic node. A narrow `Var` is always in range, so `int_cast` over a `Var` is exact. `int_cast` over a compound narrow expression (e.g. `(a + b) / 2`) is not normalized per node. Because the gate rejects every `BitInt` read that is not a direct normalization shape, such expressions are rejected too (fail-closed). They are not silently accepted.
 
 ## Negative tests (in `src/intrinsic_contracts.rs`, module `scalar_schema_tests`)
 

@@ -327,6 +327,11 @@ pub fn verify_program_with_limits(p:&CompiledProgram,limits:VerificationLimits)-
                                 _=>{}
                             }
                         }
+                        // Rotl/Rotr/Min/Max are lowered to dedicated nodes, not StdCall; the same int64-only gate applies.
+                        SirExpr::Rotl(a,b)|SirExpr::Rotr(a,b)|SirExpr::Min(a,b)|SirExpr::Max(a,b)
+                            if reads_bitint(a,f)||reads_bitint(b,f) => {
+                            return Err(error(f,"scalar node: BitInt operand is unsupported in the scalar group (int64-only ABI); convert with @int_cast(int, x)"));
+                        }
                         SirExpr::Fma {..}=>stats.exact_fma_operations+=1,
                         SirExpr::ParReduce { iter_slot,.. }=>{
                             slot(*iter_slot)?;
@@ -713,6 +718,38 @@ fn verify_x86_intrinsics(p:&CompiledProgram,target:TargetOs,_cpu:Option<&crate::
     Ok(())
 }
 
+/// True when a narrow (`bits < 64`) `BitInt` local/param is read anywhere in `e`.
+/// The int64 ABI of the scalar group cannot honour narrow width (P1 variant 1).
+/// Variant 1 (fail-closed, int64-only ABI): any `BitInt` value (every width and
+/// sign, including `u64`/`i64`) read by a width-sensitive scalar-group operation is
+/// rejected. The legal path is `@int_cast(int, x)`, which the frontend lowers to a
+/// normalization shape over the `BitInt` read (see `is_bitint_normalizer`).
+fn reads_bitint(e:&SirExpr,f:&SirFunc)->bool {
+    if is_bitint_normalizer(e,f) { return false; }
+    if let SirExpr::Var(s)=e {
+        if matches!(f.locals.get(*s).map(|l|&l.ty),Some(Type::BitInt{..})) { return true; }
+    }
+    expr_children(e).any(|c|reads_bitint(c,f))
+}
+/// True for the exact int-typed normalization of a direct `BitInt` local read:
+/// `x & m` with `m >= -1`, or `(x << s) >> s` (arithmetic). Locals of narrow type
+/// always hold in-range values (stores are masked), so the 64-bit result equals the
+/// mathematical value of `x`. Any other shape over a `BitInt` is not normalized.
+fn is_bitint_normalizer(e:&SirExpr,f:&SirFunc)->bool {
+    let is_bitint_var=|x:&SirExpr|matches!(x,SirExpr::Var(s) if matches!(f.locals.get(*s).map(|l|&l.ty),Some(Type::BitInt{..})));
+    match e {
+        SirExpr::Binary{op:BinOp::BitAnd,lhs,rhs,..} => {
+            matches!(rhs.as_ref(),SirExpr::Int(m) if *m>=-1) && is_bitint_var(lhs)
+        }
+        SirExpr::Binary{op:BinOp::Shr,lhs,rhs,..} => match (lhs.as_ref(),rhs.as_ref()) {
+            (SirExpr::Binary{op:BinOp::Shl,lhs:inner,rhs:s1,..},SirExpr::Int(s2)) => {
+                matches!(s1.as_ref(),SirExpr::Int(s1v) if s1v==s2 && (0..64).contains(s2)) && is_bitint_var(inner)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
 fn intrinsic_type(func:StdFn,args:&[SirExpr],actual:&[Option<Scalar>],f:&SirFunc)->Result<Option<Scalar>,Diagnostic> {
     use crate::intrinsic_contracts::{ArgKind as A,ResultKind as R};
     use Scalar as S;
@@ -738,6 +775,11 @@ fn intrinsic_type(func:StdFn,args:&[SirExpr],actual:&[Option<Scalar>],f:&SirFunc
     // schema means the generic signature, which is exhaustive over StdFn).
     let signature=func.scalar_schema().map(|s|crate::intrinsic_contracts::Signature{arguments:s.operands,result:s.result})
         .unwrap_or_else(||func.signature());
+    // Variant 1 (fail-closed): the scalar group is int64-only. A narrow BitInt operand
+    // would be computed on 64 bits and produce wrong results, so it is rejected here.
+    if func.scalar_schema().is_some() && args.iter().any(|a|reads_bitint(a,f)) {
+        return Err(error(f,format!("{func:?}: BitInt operand is unsupported in the scalar group (int64-only ABI); convert with @int_cast(int, x)")));
+    }
     for (i,(&expected,&actual)) in signature.arguments.iter().zip(actual).enumerate() {
         // Simple enum variants lower to integer literals in current SIR. Keep
         // PageAccess sealed to the three declared discriminants at that boundary;
