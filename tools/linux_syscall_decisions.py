@@ -10,29 +10,13 @@ GROUPS = [
 '''),
     ('P', 'Paths and metadata: byte paths, dirfd ownership and typed flags/records', '''
 '''),
-    ('P', 'Filesystem attributes: bounded byte buffers, capability and flags policy', '''
-GETXATTR LGETXATTR LISTXATTR LLISTXATTR LREMOVEXATTR LSETXATTR REMOVEXATTR SETXATTR
-'''),
-    ('P', 'Connected/addressed sockets: typed family/address, short I/O and close state', '''
-RECVMMSG RECVMSG SENDMMSG SENDMSG
-'''),
-    ('P', 'Clocks and waiting: typed clock/time range and interruption semantics', '''
-NANOSLEEP
-'''),
     ('P', 'Memory/IPC: linear owner, layout, sharing and synchronization contract', '''
-MEMBARRIER
 '''),
     ('P', 'Child lifecycle: owned child, exec failure, reap and cancellation contract', '''
-WAITID
-'''),
-    ('P', 'Memory mapping extension: typed owner, ranges and kernel error transitions', '''
-MLOCK2
 '''),
     ('P', 'Signal operations: typed masks/process identity and async-signal safety', '''
-RT_SIGPENDING RT_SIGPROCMASK RT_SIGQUEUEINFO RT_SIGSUSPEND RT_SIGTIMEDWAIT RT_TGSIGQUEUEINFO TGKILL SIGNALFD4
 '''),
     ('P', 'Scheduler setters/affinity: typed policies, bounded CPU sets and permission errors (stage-11 read-only getters are implemented)', '''
-SCHED_SETAFFINITY SCHED_SETATTR SCHED_SETPARAM SCHED_SETSCHEDULER SCHED_YIELD
 '''),
     ('D', 'Limited higher-level alternative exists; no general raw variant', '''
 ACCEPT CREAT EVENTFD GETDENTS LINK OPEN POLL READLINK RENAMEAT RMDIR SELECT SYMLINK UNLINK
@@ -71,7 +55,6 @@ EXIT TKILL
 KCMP
 '''),
     ('P', 'Readiness: bounded descriptor sets, signal-mask and timeout ownership', '''
-PSELECT6
 '''),
 ]
 

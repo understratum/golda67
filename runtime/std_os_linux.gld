@@ -1453,6 +1453,47 @@ fn __std_os_clock_nanosleep(clock: Clock, nanoseconds: int) -> Result[int, int] 
     return Ok(r)
 }
 
+// Relative sleep via nanosleep(2): only a non-negative relative
+// duration; CLOCK_MONOTONIC-relative semantics are the kernel's.
+// EINTR is surfaced as Err(-4) without restart and without a
+// remaining-time output (the same contract as clock_nanosleep:
+// re-read the clock to measure elapsed time instead of retrying).
+fn __std_os_nanosleep(nanoseconds: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if nanoseconds < 0 { return Err(-22) }
+    if nanoseconds == 0 { return Ok(0) }
+    let r = linux_host_nanosleep(nanoseconds)
+    if r < 0 { return Err(r) }
+    return Ok(r)
+}
+// Closed membarrier command set with flags pinned to 0: the
+// CPU-targeted commands (MEMBARRIER_CMD_FLAG_CPU) are not exposed.
+// Query returns the kernel supported-command mask verbatim (unknown
+// future bits are preserved, not rejected); every other command
+// returns 0 on success, and a fabricated nonzero success is a shape
+// failure (-EIO) because the private staging holds no buffers.
+enum MembarrierCmd { Query, Global, GlobalExpedited, RegisterGlobalExpedited, Private, PrivateExpedited, RegisterPrivateExpedited, PrivateExpeditedSyncCore, RegisterPrivateExpeditedSyncCore, PrivateExpeditedRseq, RegisterPrivateExpeditedRseq }
+fn __std_os_membarrier(command: MembarrierCmd) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let cmd = match command {
+        MembarrierCmd::Query => 0,
+        MembarrierCmd::Global => 1,
+        MembarrierCmd::GlobalExpedited => 2,
+        MembarrierCmd::RegisterGlobalExpedited => 3,
+        MembarrierCmd::Private => 4,
+        MembarrierCmd::PrivateExpedited => 5,
+        MembarrierCmd::RegisterPrivateExpedited => 6,
+        MembarrierCmd::PrivateExpeditedSyncCore => 7,
+        MembarrierCmd::RegisterPrivateExpeditedSyncCore => 8,
+        MembarrierCmd::PrivateExpeditedRseq => 9,
+        MembarrierCmd::RegisterPrivateExpeditedRseq => 10,
+    }
+    let r = linux_host_membarrier(cmd)
+    if r < 0 { return Err(r) }
+    if cmd != 0 and r != 0 { return Err(-5) }
+    return Ok(r)
+}
+
 // Bounded IPv4 client/server and local Unix-stream IPC subset. IPv4 addresses
 // are big-endian numeric values (127.0.0.1 == 0x7f000001); sockaddr_in is
 // constructed privately at the host boundary. SocketFd is not a linear owner.
@@ -1473,6 +1514,13 @@ struct Ipv6Endpoint { high: int, low: int, port: u16, scope_id: u32 }
 struct SocketRead { count: int, eof: int }
 struct DatagramRead4 { count: int, datagram_length: int, truncated: int, source: Ipv4Endpoint }
 struct DatagramRead6 { count: int, datagram_length: int, truncated: int, source: Ipv6Endpoint }
+// Closed MSG flag subsets (SpliceFlags-style bool structs). MSG_OOB,
+// MSG_PEEK-on-send, MSG_TRUNC-on-send, MSG_CMSG_CLOEXEC and every
+// ancillary-data path stay outside the subset: sendmsg/recvmsg here
+// never carry cmsg and never name an address.
+struct SendMsgFlags { dontwait: bool, nosignal: bool, confirm: bool, more: bool }
+struct RecvMsgFlags { dontwait: bool, peek: bool, waitall: bool, trunc: bool }
+struct MmsgRead { messages: int, first_length: int, second_length: int }
 enum EventFdMode { Counter, Semaphore }
 struct EventFd { value: int }
 // Strict ASCII numeric address parsers; no DNS, brackets, zone suffix or CIDR.
@@ -1859,6 +1907,78 @@ fn __std_os_socket_recv(socket: SocketFd, out: &mut [u8], offset: int, count: in
     // A zero-length receive cannot establish EOF, regardless of socket state.
     let eof = if count > 0 and received == 0 and socket.kind == SocketKind.Stream { 1 } else { 0 }
     return Ok(new SocketRead { count: received, eof: eof })
+}
+// Message-oriented transfers without ancillary data: msg_name is
+// NULL and msg_control/controllen are zero in a private msghdr built
+// at the host boundary, so only connected sockets are usable (an
+// unconnected datagram socket surfaces the kernel -EDESTADDRREQ).
+// Exactly two iovecs per message; short transfers are Ok(n) with the
+// transferred count, never silently completed. EINTR is retried in
+// the helper (-EINTR from the kernel means zero progress: for the
+// single-message forms nothing was transferred, and for the batch
+// forms the kernel reports a positive count instead whenever at
+// least one message moved). Ok(0) from recvmsg is ambiguous exactly
+// like recvmsg itself: stream EOF, a zero-length datagram, or zero
+// total buffer capacity.
+fn __std_os_socket_sendmsg(socket: SocketFd, first: &[u8], second: &[u8], flags: SendMsgFlags) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    let bits = (if flags.dontwait {64} else {0}) | (if flags.nosignal {16384} else {0}) | (if flags.confirm {2048} else {0}) | (if flags.more {32768} else {0})
+    let sent = linux_host_socket_sendmsg(socket.value, first, second, bits)
+    if sent < 0 { return Err(sent) }
+    if sent > len(first) + len(second) { return Err(-5) }
+    return Ok(sent)
+}
+fn __std_os_socket_recvmsg(socket: SocketFd, first: &mut [u8], second: &mut [u8], flags: RecvMsgFlags) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    let bits = (if flags.dontwait {64} else {0}) | (if flags.peek {2} else {0}) | (if flags.waitall {256} else {0}) | (if flags.trunc {32} else {0})
+    let received = linux_host_socket_recvmsg(socket.value, first, second, bits)
+    if received < 0 { return Err(received) }
+    if received > len(first) + len(second) { return Err(-5) }
+    return Ok(received)
+}
+// Batch forms move exactly two messages with one iovec each (the
+// host-call ABI carries at most seven register slots, so the batch
+// forms take one slice per message; use the single-message forms
+// for two-iovec transfers). sendmmsg returns the number of
+// messages sent (a short batch is Ok(n) with n < 2). recvmmsg
+// additionally publishes each message length: the flags word and
+// the two length words travel in one private 16-byte record whose
+// first word the facade pre-writes with the closed flag subset and
+// whose length words the helper zeroes before every attempt. The
+// published lengths are shape-checked against the destination
+// capacities; a count below 2 requires the unpublished lengths to
+// be zero.
+fn __std_os_socket_sendmmsg(socket: SocketFd, first: &[u8], second: &[u8], flags: SendMsgFlags) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    let bits = (if flags.dontwait {64} else {0}) | (if flags.nosignal {16384} else {0}) | (if flags.confirm {2048} else {0}) | (if flags.more {32768} else {0})
+    let sent = linux_host_socket_sendmmsg(socket.value, first, second, bits)
+    if sent < 0 { return Err(sent) }
+    if sent > 2 { return Err(-5) }
+    return Ok(sent)
+}
+fn __std_os_socket_recvmmsg(socket: SocketFd, first: &mut [u8], second: &mut [u8], flags: RecvMsgFlags) -> Result[MmsgRead, int] {
+    __std_os_linux_file_guard()
+    if socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    let bits = (if flags.dontwait {64} else {0}) | (if flags.peek {2} else {0}) | (if flags.waitall {256} else {0}) | (if flags.trunc {32} else {0})
+    let mut record: [u8;16] = [u8(0);16]
+    record[0] = u8(bits & 255)
+    record[1] = u8((bits >> 8) & 255)
+    record[2] = u8((bits >> 16) & 255)
+    record[3] = u8((bits >> 24) & 255)
+    let received = linux_host_socket_recvmmsg(socket.value, first, second, &mut record)
+    if received < 0 { return Err(received) }
+    if received > 2 { return Err(-5) }
+    let first_length = i64(record[4]) | (i64(record[5]) << 8) | (i64(record[6]) << 16) | (i64(record[7]) << 24)
+    let second_length = i64(record[8]) | (i64(record[9]) << 8) | (i64(record[10]) << 16) | (i64(record[11]) << 24)
+    if first_length < 0 or second_length < 0 { return Err(-5) }
+    if first_length > len(first) { return Err(-5) }
+    if second_length > len(second) { return Err(-5) }
+    if received < 1 and first_length != 0 { return Err(-5) }
+    if received < 2 and second_length != 0 { return Err(-5) }
+    return Ok(new MmsgRead {messages:received, first_length:first_length, second_length:second_length})
 }
 // Direction is closed; shutdown changes the socket state but does not close FD.
 fn __std_os_socket_shutdown(socket: SocketFd, direction: SocketShutdown) -> Result[int, int] {
@@ -2769,6 +2889,121 @@ fn __std_os_xattr_list_next(data: &[u8], used: int, offset: int) -> Result[Xattr
     while end < used and data[end] != 0 {end = end + 1}
     if end == offset or end == used {return Err(-22)}
     return Ok(new XattrName {offset:offset,length:end-offset,next_offset:end+1})
+}
+
+// Pathname-based user-namespace extended attributes, mirroring the
+// descriptor forms above: paths are bounded (1..4095 bytes), names
+// keep the validated 6..255 user.* domain (enforced again at the
+// host boundary), value/list buffers stay bounded by the caller's
+// slice (kernel -ERANGE on a short buffer; a zero-length output is
+// the kernel size query and publishes nothing). get/list queries
+// retry EINTR in the helper; set/remove mutations never retry.
+// The l* forms operate on the link itself and never follow it.
+fn __std_os_xattr_path_get(path: &[u8], name: &[u8], output: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(path) < 1 or len(path) > 4095 {return Err(-22)}
+    // The path is copied into private storage before bytes_as_str: a Str view
+    // of a shared parameter would otherwise alias the output buffer object.
+    let mut pcopy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) {pcopy[clamp(i,0,4095)] = path[i]}
+    let pview: &[u8] = &pcopy
+    if len(name) < 6 or len(name) > 255 {return Err(-22)}
+    let mut copy: [u8;255] = [u8(0);255]
+    for i in 0..len(name) {copy[clamp(i,0,254)] = name[i]}
+    let view: &[u8] = &copy
+    let status = linux_host_xattr_path_get(bytes_as_str(pview.slice(0,len(path))), bytes_as_str(view.slice(0,len(name))), output)
+    if status < 0 {return Err(status)}
+    return Ok(status)
+}
+fn __std_os_xattr_lpath_get(path: &[u8], name: &[u8], output: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(path) < 1 or len(path) > 4095 {return Err(-22)}
+    // The path is copied into private storage before bytes_as_str: a Str view
+    // of a shared parameter would otherwise alias the output buffer object.
+    let mut pcopy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) {pcopy[clamp(i,0,4095)] = path[i]}
+    let pview: &[u8] = &pcopy
+    if len(name) < 6 or len(name) > 255 {return Err(-22)}
+    let mut copy: [u8;255] = [u8(0);255]
+    for i in 0..len(name) {copy[clamp(i,0,254)] = name[i]}
+    let view: &[u8] = &copy
+    let status = linux_host_xattr_lpath_get(bytes_as_str(pview.slice(0,len(path))), bytes_as_str(view.slice(0,len(name))), output)
+    if status < 0 {return Err(status)}
+    return Ok(status)
+}
+fn __std_os_xattr_path_set(path: &[u8], name: &[u8], value: &[u8], mode: XattrSetMode) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(path) < 1 or len(path) > 4095 {return Err(-22)}
+    // The path is copied into private storage before bytes_as_str: a Str view
+    // of a shared parameter would otherwise alias the output buffer object.
+    let mut pcopy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) {pcopy[clamp(i,0,4095)] = path[i]}
+    let pview: &[u8] = &pcopy
+    let flags = match mode { XattrSetMode::Upsert => 0, XattrSetMode::Create => 1, XattrSetMode::Replace => 2 }
+    let status = linux_host_xattr_path_set(bytes_as_str(pview.slice(0,len(path))), bytes_as_str(name), value, flags)
+    if status < 0 {return Err(status)}
+    return Ok(0)
+}
+fn __std_os_xattr_lpath_set(path: &[u8], name: &[u8], value: &[u8], mode: XattrSetMode) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(path) < 1 or len(path) > 4095 {return Err(-22)}
+    // The path is copied into private storage before bytes_as_str: a Str view
+    // of a shared parameter would otherwise alias the output buffer object.
+    let mut pcopy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) {pcopy[clamp(i,0,4095)] = path[i]}
+    let pview: &[u8] = &pcopy
+    let flags = match mode { XattrSetMode::Upsert => 0, XattrSetMode::Create => 1, XattrSetMode::Replace => 2 }
+    let status = linux_host_xattr_lpath_set(bytes_as_str(pview.slice(0,len(path))), bytes_as_str(name), value, flags)
+    if status < 0 {return Err(status)}
+    return Ok(0)
+}
+fn __std_os_xattr_path_list(path: &[u8], output: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(path) < 1 or len(path) > 4095 {return Err(-22)}
+    // The path is copied into private storage before bytes_as_str: a Str view
+    // of a shared parameter would otherwise alias the output buffer object.
+    let mut pcopy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) {pcopy[clamp(i,0,4095)] = path[i]}
+    let pview: &[u8] = &pcopy
+    let status = linux_host_xattr_path_list(bytes_as_str(pview.slice(0,len(path))), output)
+    if status < 0 {return Err(status)}
+    return Ok(status)
+}
+fn __std_os_xattr_lpath_list(path: &[u8], output: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(path) < 1 or len(path) > 4095 {return Err(-22)}
+    // The path is copied into private storage before bytes_as_str: a Str view
+    // of a shared parameter would otherwise alias the output buffer object.
+    let mut pcopy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) {pcopy[clamp(i,0,4095)] = path[i]}
+    let pview: &[u8] = &pcopy
+    let status = linux_host_xattr_lpath_list(bytes_as_str(pview.slice(0,len(path))), output)
+    if status < 0 {return Err(status)}
+    return Ok(status)
+}
+fn __std_os_xattr_path_remove(path: &[u8], name: &[u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(path) < 1 or len(path) > 4095 {return Err(-22)}
+    // The path is copied into private storage before bytes_as_str: a Str view
+    // of a shared parameter would otherwise alias the output buffer object.
+    let mut pcopy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) {pcopy[clamp(i,0,4095)] = path[i]}
+    let pview: &[u8] = &pcopy
+    let status = linux_host_xattr_path_remove(bytes_as_str(pview.slice(0,len(path))), bytes_as_str(name))
+    if status < 0 {return Err(status)}
+    return Ok(0)
+}
+fn __std_os_xattr_lpath_remove(path: &[u8], name: &[u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(path) < 1 or len(path) > 4095 {return Err(-22)}
+    // The path is copied into private storage before bytes_as_str: a Str view
+    // of a shared parameter would otherwise alias the output buffer object.
+    let mut pcopy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) {pcopy[clamp(i,0,4095)] = path[i]}
+    let pview: &[u8] = &pcopy
+    let status = linux_host_xattr_lpath_remove(bytes_as_str(pview.slice(0,len(path))), bytes_as_str(name))
+    if status < 0 {return Err(status)}
+    return Ok(0)
 }
 
 // Inotify descriptors and watch numbers are copyable values, not linear owners.
@@ -4470,5 +4705,394 @@ fn __std_os_truncate_bytes(path: &[u8], length: int) -> Result[int, int] {
     if len(path) > 4095 { return Err(-36) }
     let status = host_truncate_path(bytes_as_str(path), length)
     if status < 0 { return Err(status) }
+    return Ok(0)
+}
+
+// ==================== Stage 14: signal masks/queues, readiness with an
+// atomic mask change, child waiting and scheduler setters (Linux x86-64).
+//
+// Every function here is a checked wrapper over exactly one syscall class;
+// no raw syscall escape hatch is exposed. Local validation is fail-fast
+// defense that mirrors the kernel contract (closed sets, narrowing-safe
+// integer domains) and never replaces kernel permission checks: EPERM,
+// ESRCH, EINVAL from per-policy rules and ECHILD always surface from the
+// kernel as the same Err code the wrapper would return locally. Helpers
+// validate the raw intrinsic layer too, so a forged SIR call cannot pass
+// an out-of-domain argument to the kernel. No function restarts after
+// EINTR unless a row says so.
+
+// Typed signal mask: bit k of `bits` is signal number k+1 (signals 1..64).
+// Every 64-bit pattern is a legal mask — there is no local "valid signal"
+// filter; the kernel ignores bits above its supported signal count.
+struct SigSet { bits: int }
+
+// Closed how-set for sigprocmask: kernel SIG_BLOCK (0), SIG_UNBLOCK (1)
+// and SIG_SETMASK (2). No other value is expressible from source.
+enum SigHow { Block, Unblock, SetMask }
+fn __std_os_sighow_code(how: SigHow) -> int {
+    return match how {
+        SigHow::Block => 0,
+        SigHow::Unblock => 1,
+        SigHow::SetMask => 2,
+    }
+}
+
+// sigprocmask: atomically replace the calling thread's signal mask and
+// return the PREVIOUS mask from the helper's private 8-byte staging
+// (never from the syscall return value, which is 0/-errno). The `set` is
+// an arbitrary 64-bit pattern; `how` is the closed SigHow enum. There is
+// no EINTR path for this call, so no restart exists.
+fn __std_os_sigprocmask(how: SigHow, set: SigSet) -> Result[SigSet, int] {
+    __std_os_linux_file_guard()
+    let mut old: [u8; 8] = [u8(0); 8]
+    let status = linux_host_sigprocmask(__std_os_sighow_code(how), set.bits, &mut old)
+    if status < 0 { return Err(status) }
+    if status != 0 { return Err(-5) }
+    return Ok(new SigSet { bits: __std_os_clock_word(&old, 0) })
+}
+
+// sigpending: the set of currently pending (blocked, undelivered)
+// signals of the calling thread, decoded from private staging. Never
+// fails with EINTR; 0/-errno is the complete kernel contract.
+fn __std_os_sigpending() -> Result[SigSet, int] {
+    __std_os_linux_file_guard()
+    let mut pending: [u8; 8] = [u8(0); 8]
+    let status = linux_host_sigpending(&mut pending)
+    if status < 0 { return Err(status) }
+    if status != 0 { return Err(-5) }
+    return Ok(new SigSet { bits: __std_os_clock_word(&pending, 0) })
+}
+
+// sigsuspend: temporarily replace the mask with `set` and suspend until a
+// deliverable signal arrives. Kernel semantics: the call never returns
+// normally — every return is a signal delivery, reported as -EINTR. The
+// facade publishes that as Ok(0) (the documented completion); any other
+// negative surfaces as Err. Never restarted: a restart would silently
+// extend the suspension.
+fn __std_os_sigsuspend(set: SigSet) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let status = linux_host_sigsuspend(set.bits)
+    if status == -4 { return Ok(0) }
+    if status < 0 { return Err(status) }
+    return Err(-5)
+}
+
+// sigtimedwait: wait for one signal from `set` without changing the mask
+// and without running a handler. Ok(0) = the timeout expired with nothing
+// pending (kernel -EAGAIN, including an all-zero timeout poll); Ok(n>=1)
+// = signal number n was consumed; Err(-4) = an unrelated signal
+// interrupted the wait (not restarted — the interruption itself is
+// observable). The timeout is a local Timespec: seconds in [0, INT_MAX],
+// nanoseconds in [0, 1e9). The returned siginfo is not exposed: only the
+// signal number crosses the wrapper.
+fn __std_os_sigtimedwait(set: SigSet, timeout: Timespec) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if timeout.seconds < 0 or timeout.seconds > 2147483647 { return Err(-22) }
+    if timeout.nanoseconds < 0 or timeout.nanoseconds >= 1000000000 { return Err(-22) }
+    let status = linux_host_sigtimedwait(set.bits, timeout.seconds, timeout.nanoseconds)
+    if status == -11 { return Ok(0) }
+    if status > 0 { return Ok(status) }
+    if status < 0 { return Err(status) }
+    return Err(-5)
+}
+
+// sigqueue: queue `value` with `signal` to the process `target`. The
+// helper stages a private siginfo with si_code = SI_QUEUE, the caller's
+// pid/uid and the value; si_pid/si_uid are required by the kernel's
+// permission accounting. Target domain is 1..INT_MAX (0 has no
+// process-group meaning on this path, unlike kill(2)) and is validated
+// before narrowing. Never retried after EINTR: the delivery may already
+// have happened. The queued value is observable only through a future
+// siginfo-returning API; this wrapper exposes delivery, not the payload.
+fn __std_os_sigqueue(target: ProcessId, signal: Signal, value: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if target.value <= 0 or target.value > 2147483647 { return Err(-22) }
+    let status = linux_host_sigqueue(target.value, __std_os_signal_number(signal), value)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+
+// tgsigqueue: sigqueue aimed at the single thread `thread` of process
+// `tgid`. Both identifiers are validated to 1..INT_MAX before narrowing;
+// an unknown thread surfaces the kernel's -ESRCH. Never retried.
+fn __std_os_tgsigqueue(tgid: ProcessId, thread: int, signal: Signal, value: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if tgid.value <= 0 or tgid.value > 2147483647 { return Err(-22) }
+    if thread <= 0 or thread > 2147483647 { return Err(-22) }
+    let status = linux_host_tgsigqueue(tgid.value, thread, __std_os_signal_number(signal), value)
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+
+// tgkill: send `signal` to the single thread `thread` of process `tgid`.
+// Both identifiers are validated to 1..INT_MAX before narrowing (0 has
+// no thread-group meaning here, unlike kill(2)); an unknown thread
+// surfaces -ESRCH from the kernel. Delivery to another process's thread
+// is subject to the kernel's credential check (-EPERM). Never retried.
+fn __std_os_tgkill(tgid: ProcessId, thread: int, signal: Signal) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if tgid.value <= 0 or tgid.value > 2147483647 { return Err(-22) }
+    if thread <= 0 or thread > 2147483647 { return Err(-22) }
+    let status = linux_host_tgkill(tgid.value, thread, __std_os_signal_number(signal))
+    if status < 0 { return Err(status) }
+    return Ok(0)
+}
+
+// signalfd: create a descriptor that reports the signals in `set` as
+// read events (each successful read yields one 128-byte kernel
+// siginfo record; typed parsing of those records is not exposed yet).
+// Returns a borrowed raw fd — close it exactly once with std.os.close.
+// SFD_CLOEXEC (0x80000) is always set; SFD_NONBLOCK (0x800) only when
+// `nonblocking`. Signals must be blocked for the fd to receive them;
+// the descriptor itself neither blocks nor consumes signals until read.
+fn __std_os_signalfd(set: SigSet, nonblocking: bool) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let flags = if nonblocking { 2048 } else { 0 }
+    let fd = linux_host_signalfd(set.bits, flags | 524288)
+    if fd < 0 { return Err(fd) }
+    return Ok(fd)
+}
+
+// pselect: readiness over up to 64 descriptors with a closed interest
+// per fd, an optional signal-mask change and an optional timeout in one
+// atomic transaction (the mask swap is what select cannot do). Layout of
+// the416-byte staging record (built by the facade, read by the helper,
+// written back by the kernel's fd_set copy-out):
+//   [0..8)   timeout seconds (-1 = infinite), [8..16) nanoseconds,
+//   [16..24) mask bits, [24] change_mask flag, [25..32) pad,
+//   [32..160) read fd_set, [160..288) write fd_set, [288..416) except
+//   fd_set — each a 1024-bit kernel fd_set.
+// Each fd's interest is a closed PollInterest (read=1, priority=2,
+// write=4, readwrite=5); revents are published only after success and
+// only for bits the caller's interest requested; the ready count is the
+// number of fds with nonzero revents. fd domain 0..1023 (fd_set bound).
+// Infinite wait: seconds=-1 with nanoseconds=0 (the helper then passes a
+// NULL timeout). EINTR surfaces as Err(-4) without restart — the
+// interrupted wait is itself the observable event. Trust boundary: a
+// fabricated no-write success (fault injection only) cannot be
+// distinguished, because input and output share the fd_set buffer.
+fn __std_os_pselect(fds: &[int], interests: &[PollInterest], revents: &mut [int], timeout_seconds: int, timeout_nanoseconds: int, change_mask: bool, mask: SigSet) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(fds) != len(interests) or len(fds) != len(revents) or len(fds) > 64 { return Err(-22) }
+    if timeout_seconds < -1 or timeout_seconds > 2147483647 { return Err(-22) }
+    if timeout_nanoseconds < 0 or timeout_nanoseconds >= 1000000000 { return Err(-22) }
+    if timeout_seconds == -1 and timeout_nanoseconds != 0 { return Err(-22) }
+    let mut record: [u8; 416] = [u8(0); 416]
+    for byte_index in 0..8 { record[byte_index] = u8((timeout_seconds >> (byte_index * 8)) & 255) }
+    for byte_index in 0..8 { record[8 + byte_index] = u8((timeout_nanoseconds >> (byte_index * 8)) & 255) }
+    for byte_index in 0..8 { record[16 + byte_index] = u8((mask.bits >> (byte_index * 8)) & 255) }
+    if change_mask { record[24] = u8(1) }
+    let mut highest = -1
+    for i in 0..len(fds) {
+        let fd = fds[i]
+        if fd < 0 or fd > 1023 { return Err(-22) }
+        let interest = __std_os_poll_interest(interests[i])
+        let bit = 1 << (fd % 8)
+        let read_at = clamp(32 + (fd / 8), 32, 159)
+        let write_at = clamp(160 + (fd / 8), 160, 287)
+        let except_at = clamp(288 + (fd / 8), 288, 415)
+        if interest & 1 != 0 { record[read_at] = record[read_at] | u8(bit) }
+        if interest & 4 != 0 { record[write_at] = record[write_at] | u8(bit) }
+        if interest & 2 != 0 { record[except_at] = record[except_at] | u8(bit) }
+        if fd > highest { highest = fd }
+    }
+    let status = linux_host_pselect(&mut record, highest + 1)
+    if status < 0 { return Err(status) }
+    let mut ready = 0
+    for i in 0..len(fds) {
+        let fd = fds[i]
+        let interest = __std_os_poll_interest(interests[i])
+        let bit = 1 << (fd % 8)
+        let read_at = clamp(32 + (fd / 8), 32, 159)
+        let write_at = clamp(160 + (fd / 8), 160, 287)
+        let except_at = clamp(288 + (fd / 8), 288, 415)
+        let mut events = 0
+        if interest & 1 != 0 and (i64(record[read_at]) & bit) != 0 { events = events | 1 }
+        if interest & 4 != 0 and (i64(record[write_at]) & bit) != 0 { events = events | 4 }
+        if interest & 2 != 0 and (i64(record[except_at]) & bit) != 0 { events = events | 2 }
+        revents[i] = events
+        if events != 0 { ready = ready + 1 }
+    }
+    return Ok(ready)
+}
+
+// waitid: wait for one child event without extracting a full status
+// word. There is no owned-child API in this process model (std.os.run
+// launches and reaps synchronously), so for a caller without children
+// the only reachable result is the kernel's -ECHILD; the Ok path
+// requires an owned child and is covered here through the decoded-record
+// injection contract only. `target` is a closed WaitTarget (P_ALL,
+// P_PID with id >= 0, P_PGID with id >= 0; P_PIDFD is deliberately not
+// exposed and negative ids are rejected before narrowing). `flags` is a
+// closed WaitFlags struct; at least one of exited/stopped/continued is
+// required (local -EINVAL, exactly the kernel's rule), nohang/nowait
+// pass through as the UAPI bits WNOHANG/wnowait. EINTR is never
+// restarted. ChildEvent decodes the siginfo(SIGCHLD) record: code is
+// the raw CLD_* value, pid the reported thread id, status the exit code
+// (CLD_EXITED) or signal number (CLD_STOPPED/CLD_CONTINUED) — semantics
+// depend on code and stay reserved until an owned-child API exists; a
+// zero record means the kernel did not fill one (not reachable without
+// WNOHANG, which this facade passes through but never combines with an
+// owned-child guarantee).
+enum WaitTarget { Any, Pid(int), Pgid(int) }
+struct WaitFlags { exited: bool, stopped: bool, continued: bool, nohang: bool, nowait: bool }
+struct ChildEvent { code: int, pid: int, status: int }
+fn __std_os_waitid(target: WaitTarget, flags: WaitFlags) -> Result[ChildEvent, int] {
+    __std_os_linux_file_guard()
+    let mut idtype = 0
+    let mut id = 0
+    match target {
+        WaitTarget::Any => { idtype = 0 }
+        WaitTarget::Pid(p) => {
+            idtype = 1
+            id = p
+        }
+        WaitTarget::Pgid(p) => {
+            idtype = 2
+            id = p
+        }
+    }
+    if id < 0 or id > 2147483647 { return Err(-22) }
+    let mut options = 0
+    if flags.exited { options = options | 4 }
+    if flags.stopped { options = options | 2 }
+    if flags.continued { options = options | 8 }
+    if flags.nohang { options = options | 1 }
+    if flags.nowait { options = options | 16777216 }
+    if options & 14 == 0 { return Err(-22) }
+    let mut info: [u8; 128] = [u8(0); 128]
+    let status = linux_host_waitid(idtype, id, options, &mut info)
+    if status < 0 { return Err(status) }
+    if status != 0 { return Err(-5) }
+    let code = __std_os_clock_word(&info, 8) & 4294967295
+    let reported_pid = __std_os_clock_word(&info, 16) & 4294967295
+    let event_status = __std_os_clock_word(&info, 24) & 4294967295
+    return Ok(new ChildEvent { code: code, pid: reported_pid, status: event_status })
+}
+
+// sched_yield: voluntary reschedule of the calling thread. The kernel
+// returns 0; anything else is not a kernel outcome.
+fn __std_os_sched_yield() -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let status = linux_host_sched_yield()
+    if status < 0 { return Err(status) }
+    if status != 0 { return Err(-5) }
+    return Ok(0)
+}
+
+// sched_setparam: set only the static priority of `pid` (0 = caller),
+// the same pid domain as the sched_* getters. The global range is
+// 0..99; the kernel then applies the per-policy rule (only FIFO/RR may
+// be nonzero), so setting 5 on an SCHED_OTHER thread surfaces the
+// kernel's -EINVAL unchanged. Never retried: a successful set is
+// observable process state.
+fn __std_os_sched_setparam(pid: int, priority: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if pid < 0 or pid > 2147483647 { return Err(-22) }
+    if priority < 0 or priority > 99 { return Err(-22) }
+    let status = linux_host_sched_setparam(pid, priority)
+    if status < 0 { return Err(status) }
+    if status != 0 { return Err(-5) }
+    return Ok(0)
+}
+
+// sched_setscheduler: set policy + priority of `pid` (0 = caller). The
+// policy enum is closed; the priority range is enforced per policy
+// locally (OTHER/BATCH/IDLE require 0, FIFO/RR require 1..99, DEADLINE
+// is rejected locally because its parameters belong to sched_setattr).
+// An unprivileged change to a real-time policy surfaces the kernel's
+// -EPERM; kernel-side per-policy rejections surface unchanged. Never
+// retried.
+fn __std_os_sched_setscheduler(pid: int, policy: SchedPolicy, priority: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if pid < 0 or pid > 2147483647 { return Err(-22) }
+    let code = __std_os_sched_policy_code(policy)
+    if code == 6 { return Err(-22) }
+    if code == 0 or code == 3 or code == 5 {
+        if priority != 0 { return Err(-22) }
+    } else {
+        if priority < 1 or priority > 99 { return Err(-22) }
+    }
+    let status = linux_host_sched_setscheduler(pid, code, priority)
+    if status < 0 { return Err(status) }
+    if status != 0 { return Err(-5) }
+    return Ok(0)
+}
+
+// sched_setaffinity: set the CPU affinity mask of `pid` (0 = caller)
+// from a list of CPU ids. The kernel mask is one 64-bit word, so every
+// id must be in 0..63; the list must be non-empty and at most 64 entries
+// (an empty mask is the kernel's -EINVAL, raised locally with the same
+// code so no syscall is issued); more than 64 entries would need a wider
+// mask and is locally -EINVAL. pid1 (or any process not owned by the
+// caller) surfaces the kernel's -EPERM without CAP_SYS_NICE; an unknown
+// pid surfaces -ESRCH. Never retried.
+fn __std_os_sched_setaffinity(pid: int, cpus: &[int]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if pid < 0 or pid > 2147483647 { return Err(-22) }
+    if len(cpus) == 0 or len(cpus) > 64 { return Err(-22) }
+    let mut mask = 0
+    for i in 0..len(cpus) {
+        let cpu = cpus[i]
+        if cpu < 0 or cpu > 63 { return Err(-22) }
+        mask = mask | (1 << cpu)
+    }
+    let status = linux_host_sched_setaffinity(pid, mask)
+    if status < 0 { return Err(status) }
+    if status != 0 { return Err(-5) }
+    return Ok(0)
+}
+
+// sched_setattr: apply the versioned struct sched_attr of `pid` (0 =
+// caller). The request is always the current 56-byte form with
+// `attr.flags` as the request flags (getter round-trip: flags the
+// getter may report — SCHED_RESET_ON_FORK and friends inside
+// SCHED_FLAG_ALL 0x7F — are passed back unchanged; bits outside 0x7F are
+// locally -EINVAL before the syscall). attr.size must be the getter's
+// 48 or 56 (anything else is locally -EINVAL); a 48-size record is
+// upgraded to a 56-byte request whose util fields are the attr's (0 from
+// a pre-util getter), which is semantically identical. nice must be in
+// -20..19; for DEADLINE priority must be 0 and runtime/deadline/period
+// must be non-negative; for every other policy the deadline trio must be
+// 0 and priority follows the per-policy rule (0 for OTHER/BATCH/IDLE,
+// 1..99 for FIFO/RR). util_min/util_max are 0..1024 with min <= max.
+// Kernel permission checks (-EPERM without CAP_SYS_NICE for another
+// process or a real-time policy) and per-policy EINVAL surface
+// unchanged. Never retried.
+fn __std_os_sched_setattr(pid: int, attr: SchedAttr) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if pid < 0 or pid > 2147483647 { return Err(-22) }
+    if attr.size != 48 and attr.size != 56 { return Err(-22) }
+    if attr.flags & -128 != 0 { return Err(-22) }
+    if attr.nice < -20 or attr.nice > 19 { return Err(-22) }
+    if attr.util_min < 0 or attr.util_min > 1024 { return Err(-22) }
+    if attr.util_max < 0 or attr.util_max > 1024 { return Err(-22) }
+    if attr.util_min > attr.util_max { return Err(-22) }
+    let code = __std_os_sched_policy_code(attr.policy)
+    if code == 6 {
+        if attr.priority != 0 { return Err(-22) }
+        if attr.runtime_ns < 0 or attr.deadline_ns < 0 or attr.period_ns < 0 { return Err(-22) }
+    } else {
+        if attr.runtime_ns != 0 or attr.deadline_ns != 0 or attr.period_ns != 0 { return Err(-22) }
+        if code == 0 or code == 3 or code == 5 {
+            if attr.priority != 0 { return Err(-22) }
+        } else {
+            if attr.priority < 1 or attr.priority > 99 { return Err(-22) }
+        }
+    }
+    let mut record: [u8; 56] = [u8(0); 56]
+    record[0] = u8(56)
+    record[4] = u8(code & 255)
+    for byte_index in 0..8 { record[8 + byte_index] = u8((attr.flags >> (byte_index * 8)) & 255) }
+    for byte_index in 0..4 { record[12 + byte_index] = u8((attr.nice >> (byte_index * 8)) & 255) }
+    for byte_index in 0..4 { record[16 + byte_index] = u8((attr.priority >> (byte_index * 8)) & 255) }
+    for byte_index in 0..8 { record[24 + byte_index] = u8((attr.runtime_ns >> (byte_index * 8)) & 255) }
+    for byte_index in 0..8 { record[32 + byte_index] = u8((attr.deadline_ns >> (byte_index * 8)) & 255) }
+    for byte_index in 0..8 { record[40 + byte_index] = u8((attr.period_ns >> (byte_index * 8)) & 255) }
+    for byte_index in 0..4 { record[48 + byte_index] = u8((attr.util_min >> (byte_index * 8)) & 255) }
+    for byte_index in 0..4 { record[52 + byte_index] = u8((attr.util_max >> (byte_index * 8)) & 255) }
+    let status = linux_host_sched_setattr(pid, &mut record)
+    if status < 0 { return Err(status) }
+    if status != 0 { return Err(-5) }
     return Ok(0)
 }

@@ -91,6 +91,7 @@ pub enum StdFn {
     Mincore, // residency query of a mapped range into a bounded output byte vector
     Mlock, // lock a mapped range into RAM; EPERM/ENOMEM surface as-is
     Munlock, // unlock a mapped range; EPERM/ENOMEM surface as-is
+    Mlock2, // mlock2 a mapped range (owner, offset, len, onfault bool); range validation precedes the syscall
     // Scoped futex operations (source-spelled under `std.os` since futex
     // v3: futex_create/drop/load/store/cas/wait/wake); still fail-closed
     // in preflight — the mandatory SIR verifier is the safety gate.
@@ -179,10 +180,22 @@ pub enum StdFn {
     HostSocketSendTo, // addressed datagram with checked private sockaddr
     HostSocketRecvFrom, // addressed datagram with private source sockaddr
     HostSocketRecv, // bounded recvfrom with no address pointer escape
+    HostSocketSendMsg, // (fd, first, second, closed MSG bits) -> bytes sent / -errno; private msghdr, no cmsg, no address; EINTR retried (zero progress)
+    HostSocketRecvMsg, // (fd, &mut first, &mut second, closed MSG bits) -> bytes received / -errno; private msghdr, no cmsg; EINTR retried (zero progress)
+    HostSocketSendMmsg, // (fd, first, second, closed MSG bits) -> messages sent (0..=2) / -errno; two messages with one iovec each, private mmsghdr pair
+    HostSocketRecvMmsg, // (fd, &mut first, &mut second, &mut [u8;>=12] record[flags|len0|len1]) -> messages received (0..=2) / -errno
     HostXattrGet,
     HostXattrSet,
     HostXattrList,
     HostXattrRemove,
+    HostXattrPathGet, // (path str, name str, &mut [u8]) -> bytes copied / -errno via getxattr; queries retry EINTR
+    HostXattrPathSet, // (path str, name str, &[u8], closed flags 0..=2) -> 0 / -errno via setxattr; mutations never retry
+    HostXattrPathList, // (path str, &mut [u8]) -> bytes copied / -errno via listxattr; queries retry EINTR
+    HostXattrPathRemove, // (path str, name str) -> 0 / -errno via removexattr; mutations never retry
+    HostXattrLpathGet, // lgetxattr twin of HostXattrPathGet (link itself, never follows)
+    HostXattrLpathSet, // lsetxattr twin of HostXattrPathSet
+    HostXattrLpathList, // llistxattr twin of HostXattrPathList
+    HostXattrLpathRemove, // lremovexattr twin of HostXattrPathRemove
     HostInotifyOpen, // nonblocking CLOEXEC notification descriptor
     HostInotifyAdd, // bounded path and restricted event mask
     HostInotifyRemove, // validated watch descriptor
@@ -272,6 +285,8 @@ pub enum StdFn {
     HostCopyFileRange, // (fd_in, offset_in, fd_out, offset_out, count) -> bytes copied / -errno; private offset words, short counts are Ok(n)
     HostClockRes, // (clock id, &mut [u8]) ->16 / -errno; private timespec staging, EINTR retried, output published only on success
     HostClockSleep, // (clock id, relative nanoseconds) ->0 / -errno; EINTR returned without retry and without remaining-time output
+    HostNanosleep, // (relative nanoseconds) ->0 / -errno via nanosleep; EINTR surfaced without retry, no remaining-time output
+    HostMembarrier, // (closed cmd 0..=10) ->0 or QUERY mask / -errno via membarrier with flags=0; out-of-interval results normalized to -EIO
     HostEpollPwait2, // (epfd, &mut [u8], timeout_ns, &[u8] mask) -> ready count / -errno; ENOSYS (-38) surfaces on kernels before 5.11
     HostIdentity, // (closed kind0..6) -> uid/euid/gid/egid/ppid/tid/pgrp, infallible query
     HostSessionQuery, // (kind0 getpgid /1 getsid, pid) -> pgid/sid or -errno; kernel EINVAL/ESRCH
@@ -294,6 +309,21 @@ pub enum StdFn {
     HostLchown, // stage-14 path/metadata helper
     HostMkdirat, // stage-14 path/metadata helper
     HostTruncatePath, // stage-14 path/metadata helper
+    HostSigProcmask, // (how0..2, mask bits, &mut [u8;8]) ->0 / -errno; old mask from private staging, no EINTR path
+    HostSigpending, // (&mut [u8;8]) ->0 / -errno; pending set from private staging, no EINTR path
+    HostSigsuspend, // (mask bits) ->0 / -errno; kernel EINTR is the completion (Ok(0)), never restarted
+    HostSigtimedwait, // (mask bits, sec, nsec) -> signal number / -EAGAIN(timeout) / -errno; EINTR not restarted
+    HostSigqueue, // (pid, signal, value) ->0 / -errno; private SI_QUEUE siginfo staged by the helper, never retried
+    HostTgSigqueue, // (tgid, tid, signal, value) ->0 / -errno; private SI_QUEUE siginfo staged by the helper, never retried
+    HostSignalfd, // (mask bits, closed flags0x800|0x8000) -> fd / -errno; SFD_CLOEXEC always, SFD_NONBLOCK optional
+    HostTgkill, // (tgid, tid, signal) ->0 / -errno; 1..INT_MAX domains, kernel ESRCH/EPERM, never retried
+    HostPselect, // (&mut [u8;416], nfds<=1024) -> ready count / -errno; fd_sets+timeout+mask staged, EINTR not restarted
+    HostWaitid, // (idtype0..2, id, options, &mut [u8;128]) ->0 / -errno; siginfo staged, EINTR not restarted
+    HostSchedYield, // () ->0 / -errno; voluntary reschedule, infallible kernel contract
+    HostSchedSetparam, // (pid, priority0..99) ->0 / -errno; kernel per-policy EINVAL/EPERM, never retried
+    HostSchedSetscheduler, // (pid, closed policy0..6, priority) ->0 / -errno; kernel EPERM/EINVAL, never retried
+    HostSchedSetaffinity, // (pid,64-bit mask) ->0 / -errno; cpusetsize hard-wired8, kernel EPERM/ESRCH/EINVAL, never retried
+    HostSchedSetattr, // (pid, &mut [u8;56]) ->0 / -errno; versioned sched_attr request staged, kernel EPERM/EINVAL, never retried
     HostRead,  // (fd, &mut [u8], offset, count) -> bytes/EOF(0)/-errno
     HostWrite, // (fd, &[u8], offset, count) -> bytes/-errno (may be short)
     LinuxOsFileGuard, // internal no-op marker: public std.os file facade is Linux x86-64 only
@@ -441,7 +471,7 @@ pub enum StdFn {
 
 impl StdFn {
     pub fn requires_linux_host(self)->bool {
-        matches!(self,Self::ScopedExecute {..}|Self::ScopedRun {..}|Self::ScopedWordCreate|Self::ScopedWordDrop|Self::ScopedWordLoad|Self::ScopedWordStore|Self::ScopedWordCas|Self::ScopedWordWait|Self::ScopedWordWake|Self::MapPages|Self::ProtectPages|Self::UnmapPages|Self::DropEmptyMappedPages|Self::MappedLen|Self::MappedRead|Self::MappedWrite|Self::AdvisePages|Self::Msync|Self::Mincore|Self::Mlock|Self::Munlock|Self::LinuxOsFileGuard|Self::HostReadlink|Self::HostSymlink|Self::HostLinkat|Self::HostGetcwd|Self::HostUname|Self::HostGetrandom|Self::HostGetcpu|Self::HostSysinfo|Self::HostTimes|Self::HostGetpriority|Self::HostIoprioGet|Self::HostSchedGetscheduler|Self::HostSchedGetparam|Self::HostSchedGetPriorityMin|Self::HostSchedGetPriorityMax|Self::HostSchedRrGetInterval|Self::HostSchedGetattr|Self::HostCapget|Self::HostFallocate|Self::HostFadvise64|Self::HostSyncFileRange|Self::HostSyncfs|Self::HostFlock|Self::HostSendfile|Self::HostCopyFileRange|Self::HostClockRes|Self::HostClockSleep|Self::HostEpollPwait2|Self::HostIdentity|Self::HostSessionQuery|Self::HostResIds|Self::HostGroups|Self::HostGroupsCount|Self::HostRlimit|Self::HostRusage|Self::HostSignal|Self::HostPollOne|Self::HostPollMany|Self::HostSocketOpen|Self::HostSocketOpen6|Self::HostSocketError|Self::HostSocketDisconnect|Self::HostSocketConnect|Self::HostSocketBind|Self::HostSocketConnect6|Self::HostSocketMulticast|Self::HostSocketBind6|Self::HostSocketListen|Self::HostSocketShutdown|Self::HostSocketNonblocking|Self::HostSocketLocal|Self::HostSocketPeer|Self::HostSocketAccept|Self::HostSocketPair|Self::HostSocketOption|Self::HostSocketTimeout|Self::HostSocketMulticastInterface|Self::HostSocketIpOption|Self::HostSocketSend|Self::HostSocketSendTo|Self::HostSocketRecvFrom|Self::HostSocketRecv|Self::HostXattrGet|Self::HostXattrSet|Self::HostXattrList|Self::HostXattrRemove|Self::HostInotifyOpen|Self::HostInotifyAdd|Self::HostInotifyRemove|Self::HostMemfdCreate|Self::HostTimerfdCreate|Self::HostTimerfdSettime|Self::HostTimerfdGettime|Self::HostEpollOpen|Self::HostEpollCtl|Self::HostEpollWait|Self::HostEpollPwait|Self::HostReadv2|Self::HostWritev2|Self::HostPread|Self::HostPwrite|Self::HostPreadv|Self::HostPwritev|Self::HostPreadv2|Self::HostPwritev2|Self::HostSplice|Self::HostVmsplice|Self::HostTee|Self::HostFdDup3|Self::HostFdPipe|Self::HostFdDup|Self::HostFdSync|Self::HostFdDataSync|Self::HostMemfdGetSeals|Self::HostMemfdAddSeal|Self::HostEventfdOpen|Self::HostPidfdOpen|Self::HostPidfdSendSignal|Self::HostClockRead|Self::HostReadByte|Self::HostWriteByte|Self::HostRun|Self::HostChmod|Self::HostRename|Self::HostStatx|Self::HostFstatat|Self::HostAccess|Self::HostFaccessat|Self::HostFaccessat2|Self::HostStatfs|Self::HostFstatfs|Self::HostFchmod|Self::HostFchmodat|Self::HostFchown|Self::HostFchownat|Self::HostLchown|Self::HostMkdirat|Self::HostTruncatePath|Self::HostSetpgid|Self::HostSetsid|Self::HostSetpriority|Self::HostSetrlimit|Self::HostReadahead|Self::HostOpenat2|Self::HostPidfdGetfd|Self::HostUtime|Self::HostUtimes|Self::HostFutimesat|Self::HostUtimensat|Self::HostRunAt|Self::FutexWaitv|Self::FutexWake)    }
+        matches!(self,Self::ScopedExecute {..}|Self::ScopedRun {..}|Self::ScopedWordCreate|Self::ScopedWordDrop|Self::ScopedWordLoad|Self::ScopedWordStore|Self::ScopedWordCas|Self::ScopedWordWait|Self::ScopedWordWake|Self::MapPages|Self::ProtectPages|Self::UnmapPages|Self::DropEmptyMappedPages|Self::MappedLen|Self::MappedRead|Self::MappedWrite|Self::AdvisePages|Self::Msync|Self::Mincore|Self::Mlock|Self::Munlock|Self::LinuxOsFileGuard|Self::HostReadlink|Self::HostSymlink|Self::HostLinkat|Self::HostGetcwd|Self::HostUname|Self::HostGetrandom|Self::HostGetcpu|Self::HostSysinfo|Self::HostTimes|Self::HostGetpriority|Self::HostIoprioGet|Self::HostSchedGetscheduler|Self::HostSchedGetparam|Self::HostSchedGetPriorityMin|Self::HostSchedGetPriorityMax|Self::HostSchedRrGetInterval|Self::HostSchedGetattr|Self::HostCapget|Self::HostFallocate|Self::HostFadvise64|Self::HostSyncFileRange|Self::HostSyncfs|Self::HostFlock|Self::HostSendfile|Self::HostCopyFileRange|Self::HostClockRes|Self::HostClockSleep|Self::HostEpollPwait2|Self::HostIdentity|Self::HostSessionQuery|Self::HostResIds|Self::HostGroups|Self::HostGroupsCount|Self::HostRlimit|Self::HostRusage|Self::HostSignal|Self::HostPollOne|Self::HostPollMany|Self::HostSocketOpen|Self::HostSocketOpen6|Self::HostSocketError|Self::HostSocketDisconnect|Self::HostSocketConnect|Self::HostSocketBind|Self::HostSocketConnect6|Self::HostSocketMulticast|Self::HostSocketBind6|Self::HostSocketListen|Self::HostSocketShutdown|Self::HostSocketNonblocking|Self::HostSocketLocal|Self::HostSocketPeer|Self::HostSocketAccept|Self::HostSocketPair|Self::HostSocketOption|Self::HostSocketTimeout|Self::HostSocketMulticastInterface|Self::HostSocketIpOption|Self::HostSocketSend|Self::HostSocketSendTo|Self::HostSocketRecvFrom|Self::HostSocketRecv|Self::HostXattrGet|Self::HostXattrSet|Self::HostXattrList|Self::HostXattrRemove|Self::HostInotifyOpen|Self::HostInotifyAdd|Self::HostInotifyRemove|Self::HostMemfdCreate|Self::HostTimerfdCreate|Self::HostTimerfdSettime|Self::HostTimerfdGettime|Self::HostEpollOpen|Self::HostEpollCtl|Self::HostEpollWait|Self::HostEpollPwait|Self::HostReadv2|Self::HostWritev2|Self::HostPread|Self::HostPwrite|Self::HostPreadv|Self::HostPwritev|Self::HostPreadv2|Self::HostPwritev2|Self::HostSplice|Self::HostVmsplice|Self::HostTee|Self::HostFdDup3|Self::HostFdPipe|Self::HostFdDup|Self::HostFdSync|Self::HostFdDataSync|Self::HostMemfdGetSeals|Self::HostMemfdAddSeal|Self::HostEventfdOpen|Self::HostPidfdOpen|Self::HostPidfdSendSignal|Self::HostClockRead|Self::HostReadByte|Self::HostWriteByte|Self::HostRun|Self::HostChmod|Self::HostRename|Self::Mlock2|Self::HostNanosleep|Self::HostMembarrier|Self::HostSocketSendMsg|Self::HostSocketRecvMsg|Self::HostSocketSendMmsg|Self::HostSocketRecvMmsg|Self::HostXattrPathGet|Self::HostXattrPathSet|Self::HostXattrPathList|Self::HostXattrPathRemove|Self::HostXattrLpathGet|Self::HostXattrLpathSet|Self::HostXattrLpathList|Self::HostXattrLpathRemove|Self::HostStatx|Self::HostFstatat|Self::HostAccess|Self::HostFaccessat|Self::HostFaccessat2|Self::HostStatfs|Self::HostFstatfs|Self::HostFchmod|Self::HostFchmodat|Self::HostFchown|Self::HostFchownat|Self::HostLchown|Self::HostMkdirat|Self::HostTruncatePath|Self::HostSetpgid|Self::HostSetsid|Self::HostSetpriority|Self::HostSetrlimit|Self::HostReadahead|Self::HostOpenat2|Self::HostPidfdGetfd|Self::HostUtime|Self::HostUtimes|Self::HostFutimesat|Self::HostUtimensat|Self::HostRunAt|Self::FutexWaitv|Self::FutexWake|Self::HostSigProcmask|Self::HostSigpending|Self::HostSigsuspend|Self::HostSigtimedwait|Self::HostSigqueue|Self::HostTgSigqueue|Self::HostSignalfd|Self::HostTgkill|Self::HostPselect|Self::HostWaitid|Self::HostSchedYield|Self::HostSchedSetparam|Self::HostSchedSetscheduler|Self::HostSchedSetaffinity|Self::HostSchedSetattr)    }
 
 
     /// Intrinsics whose only implemented host encoding is Linux. `HostRun` has a
@@ -646,6 +676,8 @@ impl StdFn {
             (None, "linux_host_run_at") => Some(StdFn::HostRunAt),
             (None, "linux_host_clock_getres") => Some(StdFn::HostClockRes),
             (None, "linux_host_clock_nanosleep") => Some(StdFn::HostClockSleep),
+            (None, "linux_host_nanosleep") => Some(StdFn::HostNanosleep),
+            (None, "linux_host_membarrier") => Some(StdFn::HostMembarrier),
             (None, "linux_host_epoll_pwait2") => Some(StdFn::HostEpollPwait2),
             (None, "linux_host_identity") => Some(StdFn::HostIdentity),
             (None, "linux_host_session_query") => Some(StdFn::HostSessionQuery),
@@ -700,10 +732,22 @@ impl StdFn {
             (None, "linux_host_socket_send_to") => Some(StdFn::HostSocketSendTo),
             (None, "linux_host_socket_recv_from") => Some(StdFn::HostSocketRecvFrom),
             (None, "linux_host_socket_recv") => Some(StdFn::HostSocketRecv),
+            (None, "linux_host_socket_sendmsg") => Some(StdFn::HostSocketSendMsg),
+            (None, "linux_host_socket_recvmsg") => Some(StdFn::HostSocketRecvMsg),
+            (None, "linux_host_socket_sendmmsg") => Some(StdFn::HostSocketSendMmsg),
+            (None, "linux_host_socket_recvmmsg") => Some(StdFn::HostSocketRecvMmsg),
             (None, "linux_host_xattr_get") => Some(StdFn::HostXattrGet),
             (None, "linux_host_xattr_set") => Some(StdFn::HostXattrSet),
             (None, "linux_host_xattr_list") => Some(StdFn::HostXattrList),
             (None, "linux_host_xattr_remove") => Some(StdFn::HostXattrRemove),
+            (None, "linux_host_xattr_path_get") => Some(StdFn::HostXattrPathGet),
+            (None, "linux_host_xattr_path_set") => Some(StdFn::HostXattrPathSet),
+            (None, "linux_host_xattr_path_list") => Some(StdFn::HostXattrPathList),
+            (None, "linux_host_xattr_path_remove") => Some(StdFn::HostXattrPathRemove),
+            (None, "linux_host_xattr_lpath_get") => Some(StdFn::HostXattrLpathGet),
+            (None, "linux_host_xattr_lpath_set") => Some(StdFn::HostXattrLpathSet),
+            (None, "linux_host_xattr_lpath_list") => Some(StdFn::HostXattrLpathList),
+            (None, "linux_host_xattr_lpath_remove") => Some(StdFn::HostXattrLpathRemove),
             (None, "linux_host_inotify_open") => Some(StdFn::HostInotifyOpen),
             (None, "linux_host_inotify_add") => Some(StdFn::HostInotifyAdd),
             (None, "linux_host_inotify_remove") => Some(StdFn::HostInotifyRemove),
@@ -729,6 +773,21 @@ impl StdFn {
             (None, "linux_host_eventfd_open") => Some(StdFn::HostEventfdOpen),
             (None, "linux_host_pidfd_open") => Some(StdFn::HostPidfdOpen),
             (None, "linux_host_pidfd_send_signal") => Some(StdFn::HostPidfdSendSignal),
+            (None, "linux_host_sigprocmask") => Some(StdFn::HostSigProcmask),
+            (None, "linux_host_sigpending") => Some(StdFn::HostSigpending),
+            (None, "linux_host_sigsuspend") => Some(StdFn::HostSigsuspend),
+            (None, "linux_host_sigtimedwait") => Some(StdFn::HostSigtimedwait),
+            (None, "linux_host_sigqueue") => Some(StdFn::HostSigqueue),
+            (None, "linux_host_tgsigqueue") => Some(StdFn::HostTgSigqueue),
+            (None, "linux_host_signalfd") => Some(StdFn::HostSignalfd),
+            (None, "linux_host_tgkill") => Some(StdFn::HostTgkill),
+            (None, "linux_host_pselect") => Some(StdFn::HostPselect),
+            (None, "linux_host_waitid") => Some(StdFn::HostWaitid),
+            (None, "linux_host_sched_yield") => Some(StdFn::HostSchedYield),
+            (None, "linux_host_sched_setparam") => Some(StdFn::HostSchedSetparam),
+            (None, "linux_host_sched_setscheduler") => Some(StdFn::HostSchedSetscheduler),
+            (None, "linux_host_sched_setaffinity") => Some(StdFn::HostSchedSetaffinity),
+            (None, "linux_host_sched_setattr") => Some(StdFn::HostSchedSetattr),
             (None | Some("fs"), "write_file") => Some(StdFn::WriteFile),
             (None | Some("fs"), "file_exists") | (Some("fs"), "exists") => Some(StdFn::FileExists),
             (None | Some("fs"), "file_size") | (Some("fs"), "size") => Some(StdFn::FileSize),
@@ -757,6 +816,7 @@ impl StdFn {
             (Some("mem") | Some("vm"), "msync") => Some(StdFn::Msync),
             (Some("mem") | Some("vm"), "mincore") => Some(StdFn::Mincore),
             (Some("mem") | Some("vm"), "mlock") => Some(StdFn::Mlock),
+            (Some("mem") | Some("vm"), "mlock2") => Some(StdFn::Mlock2),
             (Some("mem") | Some("vm"), "munlock") => Some(StdFn::Munlock),
 
             // Test / Testing / Debug
@@ -885,7 +945,7 @@ impl StdFn {
             "popcnt", "clz", "ctz", "bswap", "rotl", "rotr", "is_power_of_two",
             "next_pow2", "len", "get_or", "sum", "dot_product", "alloc_buf",
             "buf_write", "buf_read", "buf_len", "buf_copy", "buf_fill", "free_buf",
-            "map_pages", "protect_pages", "unmap_pages", "mapped_len", "mapped_read", "mapped_write", "advise_pages", "msync", "mincore", "mlock", "munlock", "futex_waitv", "futex_wake",
+            "map_pages", "protect_pages", "unmap_pages", "mapped_len", "mapped_read", "mapped_write", "advise_pages", "msync", "mincore", "mlock", "munlock", "mlock2", "futex_waitv", "futex_wake",
             "claim_device", "release_device", "mmio_read", "mmio_write",
             "dma_alloc", "dma_read", "dma_write", "dma_submit", "dma_complete", "dma_free",
             "irq_claim", "irq_release", "irq_enable", "irq_disable", "irq_ack", "irq_pending",
@@ -906,7 +966,7 @@ impl StdFn {
     pub fn is_pure(&self) -> bool {
         !matches!(
             self,
-            StdFn::LinuxOsFileGuard | StdFn::HostCreateNew | StdFn::HostRenameNew | StdFn::HostClockRead | StdFn::HostEnvCount | StdFn::HostEnvAt | StdFn::HostArgCount | StdFn::HostArgAt | StdFn::HostOpen | StdFn::HostReadByte | StdFn::HostWriteByte | StdFn::HostClose | StdFn::HostRead | StdFn::HostWrite | StdFn::HostRun | StdFn::HostSignal | StdFn::HostPollOne | StdFn::HostPollMany | StdFn::HostSocketOpen | StdFn::HostSocketOpen6 | StdFn::HostSocketError | StdFn::HostSocketDisconnect | StdFn::HostSocketConnect | StdFn::HostSocketBind | StdFn::HostSocketConnect6 | StdFn::HostSocketMulticast | StdFn::HostSocketBind6 | StdFn::HostSocketListen | StdFn::HostSocketShutdown | StdFn::HostSocketNonblocking | StdFn::HostSocketAccept | StdFn::HostSocketPair | StdFn::HostSocketOption | StdFn::HostSocketTimeout | StdFn::HostSocketMulticastInterface | StdFn::HostSocketIpOption | StdFn::HostSocketSend | StdFn::HostSocketSendTo | StdFn::HostSocketRecvFrom | StdFn::HostSocketRecv | StdFn::HostXattrGet | StdFn::HostXattrSet | StdFn::HostXattrList | StdFn::HostXattrRemove | StdFn::HostInotifyOpen | StdFn::HostInotifyAdd | StdFn::HostInotifyRemove | StdFn::HostMemfdCreate | StdFn::HostTimerfdCreate | StdFn::HostTimerfdSettime | StdFn::HostTimerfdGettime | StdFn::HostEpollOpen | StdFn::HostEpollCtl | StdFn::HostEpollWait | StdFn::HostEpollPwait | StdFn::HostReadv2 | StdFn::HostWritev2 | StdFn::HostPread | StdFn::HostPwrite | StdFn::HostPreadv | StdFn::HostPwritev | StdFn::HostPreadv2 | StdFn::HostPwritev2 | StdFn::HostSplice | StdFn::HostVmsplice | StdFn::HostTee | StdFn::HostFdDup3 | StdFn::HostFdPipe | StdFn::HostFdDup | StdFn::HostFdSync | StdFn::HostFdDataSync | StdFn::HostMemfdGetSeals | StdFn::HostMemfdAddSeal | StdFn::HostEventfdOpen | StdFn::HostPidfdOpen | StdFn::HostPidfdSendSignal | StdFn::HostChmod | StdFn::HostMkdir | StdFn::HostRemove | StdFn::HostRename | StdFn::HostOpenDir | StdFn::HostReadDir | StdFn::HostLstat | StdFn::HostReadlink | StdFn::HostSymlink | StdFn::HostLinkat | StdFn::HostGetcwd | StdFn::HostUname | StdFn::HostGetrandom | StdFn::HostGetcpu | StdFn::HostSysinfo | StdFn::HostTimes | StdFn::HostGetpriority | StdFn::HostIoprioGet | StdFn::HostSchedGetscheduler | StdFn::HostSchedGetparam | StdFn::HostSchedGetPriorityMin | StdFn::HostSchedGetPriorityMax | StdFn::HostSchedRrGetInterval | StdFn::HostSchedGetattr | StdFn::HostCapget | StdFn::HostFallocate | StdFn::HostFadvise64 | StdFn::HostSyncFileRange | StdFn::HostSyncfs | StdFn::HostFlock | StdFn::HostSendfile | StdFn::HostCopyFileRange | StdFn::HostClockRes | StdFn::HostClockSleep | StdFn::HostEpollPwait2 | StdFn::HostIdentity | StdFn::HostSessionQuery | StdFn::HostResIds | StdFn::HostGroups | StdFn::HostGroupsCount | StdFn::HostRlimit | StdFn::HostRusage | StdFn::HostStatx | StdFn::HostFstatat | StdFn::HostAccess | StdFn::HostFaccessat | StdFn::HostFaccessat2 | StdFn::HostStatfs | StdFn::HostFstatfs | StdFn::HostFchmod | StdFn::HostFchmodat | StdFn::HostFchown | StdFn::HostFchownat | StdFn::HostLchown | StdFn::HostMkdirat | StdFn::HostTruncatePath | StdFn::HostSeek | StdFn::HostTruncate | StdFn::HostFstat                | StdFn::SretStore {..}
+            StdFn::LinuxOsFileGuard | StdFn::HostCreateNew | StdFn::HostRenameNew | StdFn::HostClockRead | StdFn::HostEnvCount | StdFn::HostEnvAt | StdFn::HostArgCount | StdFn::HostArgAt | StdFn::HostOpen | StdFn::HostReadByte | StdFn::HostWriteByte | StdFn::HostClose | StdFn::HostRead | StdFn::HostWrite | StdFn::HostRun | StdFn::HostSignal | StdFn::HostPollOne | StdFn::HostPollMany | StdFn::HostSocketOpen | StdFn::HostSocketOpen6 | StdFn::HostSocketError | StdFn::HostSocketDisconnect | StdFn::HostSocketConnect | StdFn::HostSocketBind | StdFn::HostSocketConnect6 | StdFn::HostSocketMulticast | StdFn::HostSocketBind6 | StdFn::HostSocketListen | StdFn::HostSocketShutdown | StdFn::HostSocketNonblocking | StdFn::HostSocketAccept | StdFn::HostSocketPair | StdFn::HostSocketOption | StdFn::HostSocketTimeout | StdFn::HostSocketMulticastInterface | StdFn::HostSocketIpOption | StdFn::HostSocketSend | StdFn::HostSocketSendTo | StdFn::HostSocketRecvFrom | StdFn::HostSocketRecv | StdFn::HostXattrGet | StdFn::HostXattrSet | StdFn::HostXattrList | StdFn::HostXattrRemove | StdFn::HostInotifyOpen | StdFn::HostInotifyAdd | StdFn::HostInotifyRemove | StdFn::HostMemfdCreate | StdFn::HostTimerfdCreate | StdFn::HostTimerfdSettime | StdFn::HostTimerfdGettime | StdFn::HostEpollOpen | StdFn::HostEpollCtl | StdFn::HostEpollWait | StdFn::HostEpollPwait | StdFn::HostReadv2 | StdFn::HostWritev2 | StdFn::HostPread | StdFn::HostPwrite | StdFn::HostPreadv | StdFn::HostPwritev | StdFn::HostPreadv2 | StdFn::HostPwritev2 | StdFn::HostSplice | StdFn::HostVmsplice | StdFn::HostTee | StdFn::HostFdDup3 | StdFn::HostFdPipe | StdFn::HostFdDup | StdFn::HostFdSync | StdFn::HostFdDataSync | StdFn::HostMemfdGetSeals | StdFn::HostMemfdAddSeal | StdFn::HostEventfdOpen | StdFn::HostPidfdOpen | StdFn::HostPidfdSendSignal | StdFn::HostChmod | StdFn::HostMkdir | StdFn::HostRemove | StdFn::HostRename | StdFn::HostOpenDir | StdFn::HostReadDir | StdFn::HostLstat | StdFn::HostReadlink | StdFn::HostSymlink | StdFn::HostLinkat | StdFn::HostGetcwd | StdFn::HostUname | StdFn::HostGetrandom | StdFn::HostGetcpu | StdFn::HostSysinfo | StdFn::HostTimes | StdFn::HostGetpriority | StdFn::HostIoprioGet | StdFn::HostSchedGetscheduler | StdFn::HostSchedGetparam | StdFn::HostSchedGetPriorityMin | StdFn::HostSchedGetPriorityMax | StdFn::HostSchedRrGetInterval | StdFn::HostSchedGetattr | StdFn::HostCapget | StdFn::HostFallocate | StdFn::HostFadvise64 | StdFn::HostSyncFileRange | StdFn::HostSyncfs | StdFn::HostFlock | StdFn::HostSendfile | StdFn::HostCopyFileRange | StdFn::HostClockRes | StdFn::HostClockSleep | StdFn::HostEpollPwait2 | StdFn::HostIdentity | StdFn::HostSessionQuery | StdFn::HostResIds | StdFn::HostGroups | StdFn::HostGroupsCount | StdFn::HostRlimit | StdFn::HostRusage | StdFn::HostSeek | StdFn::HostTruncate | StdFn::HostFstat                | StdFn::SretStore {..}| StdFn::HostSocketSendMsg | StdFn::HostSocketRecvMsg | StdFn::HostSocketSendMmsg | StdFn::HostSocketRecvMmsg | StdFn::HostXattrPathGet | StdFn::HostXattrPathSet | StdFn::HostXattrPathList | StdFn::HostXattrPathRemove | StdFn::HostXattrLpathGet | StdFn::HostXattrLpathSet | StdFn::HostXattrLpathList | StdFn::HostXattrLpathRemove | StdFn::HostNanosleep | StdFn::HostMembarrier | StdFn::HostStatx | StdFn::HostFstatat | StdFn::HostAccess | StdFn::HostFaccessat | StdFn::HostFaccessat2 | StdFn::HostStatfs | StdFn::HostFstatfs | StdFn::HostFchmod | StdFn::HostFchmodat | StdFn::HostFchown | StdFn::HostFchownat | StdFn::HostLchown | StdFn::HostMkdirat | StdFn::HostTruncatePath | StdFn::HostSigProcmask | StdFn::HostSigpending | StdFn::HostSigsuspend | StdFn::HostSigtimedwait | StdFn::HostSigqueue | StdFn::HostTgSigqueue | StdFn::HostSignalfd | StdFn::HostTgkill | StdFn::HostPselect | StdFn::HostWaitid | StdFn::HostSchedYield | StdFn::HostSchedSetparam | StdFn::HostSchedSetscheduler | StdFn::HostSchedSetaffinity | StdFn::HostSchedSetattr 
                 | StdFn::Print
                 | StdFn::Println
                 | StdFn::Eprintln

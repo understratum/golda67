@@ -97,9 +97,10 @@ pub struct BuildArtifact {
     pub program: CompiledProgram,
     pub cpu: CpuFeatures,
     pub tier: OptTier,
-    /// Stats of the final sealed revision's verification (no extra pass).
-    pub verification_stats: sir_verify::VerificationStats,
     pub compile_duration: Duration,
+    /// VerificationStats of the final program, taken from the verified
+    /// revision that gated emission (no repeat verification is performed).
+    pub verification_stats: sir_verify::VerificationStats,
 }
 
 /// Compiles Golda source text into a standalone portable `x86-64` Linux ELF64, Windows PE32+,
@@ -160,8 +161,8 @@ pub fn compile_source_with_symbols(
         program,
         cpu,
         tier,
-        verification_stats,
         compile_duration,
+        verification_stats,
     })
 }
 
@@ -405,8 +406,8 @@ pub fn compile_tests_source(
         program,
         cpu,
         tier,
-        verification_stats,
         compile_duration,
+        verification_stats,
     })
 }
 
