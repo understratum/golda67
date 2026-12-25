@@ -76,13 +76,25 @@ CFG return ABI и структура:
   затенён pre-check'ами `f.body.len() > remaining` и branch-count:
   оба срабатывают до того, как очередь успеет превысить потолок.
 
-## Оставшиеся пробелы после батча 1
+## Остаток P1 (батч 2, tests/verifier_mutation_p1_tests.rs)
 
-- `verify_target` собственные лимиты (`sir_verify.rs`: default-budget циклы
-  target-верификации) не имеют мутационных тестов.
-- Подсчёт `exact_fma_operations` и scalar-range coverage counters не
-  ассертится мутациями (только валидными прогонами бенчей).
+- `p1_target_rv64_frame_limit_rejects_wide_frame` — RV64 frame limit в
+  `verify_target` (locals > 240, E0902).
+- `p1_target_rv64_abi_words_limit_rejects_many_params` — abi_words > 8 (E0902).
+- `p1_target_rv64_page_subset_rejects_struct_param` — page-subset тип параметра (E0902).
+- `p1_stats_exact_fma_operations_are_counted` — `exact_fma_operations`
+  считается на мутированной Fma-программе и не считается на обычной;
+  отрицательный близнец (FMA над Int) отклоняется.
+- `p1_stats_scalar_range_coverage_partitions_functions` —
+  scalar_range + uncovered == functions на валидной программе.
+- `p1_stats_cfg_terms_count_cfg_graph_blocks` — `cfg_terms` равен числу
+  блоков валидного CfgGraph после мутации.
+
+## Оставшиеся пробелы после батча 2
+
 - CFG-термы с `cfg_terms > 0` в safety-бенче: все три fixture прямолинейны
-  (stats_cfg_terms = 0) — нужен CFG-fixture в бенче, не в checker corpus.
+  (stats_cfg_terms = 0) — нужен CFG-fixture в бенче (вне зон трека P6/P7).
 - Нет единого параметризованного корпуса «одна программа — таблица мутаций»:
-  существующий стиль — отдельные тесты с клонами, батч 1 ему следует.
+  существующий стиль — отдельные тесты с клонами, батчи 1–2 ему следуют.
+- `verify_target` default-budget циклы (target pending-work при default
+  лимитах) не имеют мутационных тестов: недостижимы малыми мутациями.

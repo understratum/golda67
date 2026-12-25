@@ -14,8 +14,9 @@
 //! and the remaining CFG structural invariants (dense block ids, entry
 //! presence, Branch edge targets, Branch condition class).
 use golda::ast::{BinOp, CompiledProgram, Interval, LocalSlot, OptTier, SirCfgBlock, SirCfgTerm,
-                  SirExpr, SirFunc, SirStmt, Type};
-use golda::sir_verify::{verify_program, verify_program_with_limits, VerificationLimits};
+                  SirExpr, SirFunc, SirStmt, TargetOs, Type};
+use golda::sir_verify::{verify_program, verify_program_with_limits, verify_program_with_stats,
+                          verify_target, VerificationLimits};
 
 fn valid() -> CompiledProgram {
     let p = golda::compile_to_sir_with_tier(
@@ -196,4 +197,85 @@ fn p1_cfg_branch_condition_int_rejects_bool_expectation() {
         block(0, SirCfgTerm::Branch { cond: SirExpr::Int(1), then_bb: 0, else_bb: 0 }),
     ]);
     expect_reject(&p, "class mismatch");
+}
+
+// --- Step A remainder: verify_target resource/ABI limits (RISC-V branch) ---
+
+fn expect_target_reject(p: &CompiledProgram, part: &str) {
+    let e = verify_target(p, TargetOs::LinuxRiscv64).expect_err("mutated program must be rejected");
+    assert_eq!(e.code, "E0902", "unexpected diagnostic for {part}: {}", e.title);
+    assert!(e.title.contains(part), "expected {part:?} in {:?}, got {:?}", part, e.title);
+}
+
+#[test]
+fn p1_target_rv64_frame_limit_rejects_wide_frame() {
+    let mut p = valid();
+    verify_target(&p, TargetOs::LinuxRiscv64).expect("unmutated program must pass target gate");
+    for i in 0..245 {
+        p.funcs[1].locals.push(LocalSlot { name: format!("tf{i}"), ty: Type::int(), qword_count: 1 });
+    }
+    expect_target_reject(&p, "frame");
+}
+
+#[test]
+fn p1_target_rv64_abi_words_limit_rejects_many_params() {
+    let mut p = valid();
+    while p.funcs[0].locals.len() < 9 {
+        let n = p.funcs[0].locals.len();
+        p.funcs[0].locals.push(LocalSlot { name: format!("ap{n}"), ty: Type::int(), qword_count: 1 });
+    }
+    p.funcs[0].params = (0..9).map(|i| (format!("a{i}"), Type::int(), i)).collect();
+    expect_target_reject(&p, "parameter count");
+}
+
+#[test]
+fn p1_target_rv64_page_subset_rejects_struct_param() {
+    let mut p = valid();
+    p.funcs[0].params[0].1 = Type::Struct("Nope".to_string());
+    expect_target_reject(&p, "ABI type");
+}
+
+// --- Step A remainder: VerificationStats counters on mutated/valid programs ---
+
+#[test]
+fn p1_stats_exact_fma_operations_are_counted() {
+    let mut p = golda::compile_to_sir_with_tier(
+        "fn f(a: float) -> float { return a }\nfn main() -> float { return f(1.5) }",
+        OptTier::O0,
+    ).unwrap();
+    let before = verify_program_with_stats(&p).unwrap();
+    assert_eq!(before.exact_fma_operations, 0);
+    p.funcs[0].body = vec![SirStmt::Return(Some(SirExpr::Fma {
+        a: Box::new(SirExpr::Var(0)),
+        b: Box::new(SirExpr::FloatBits(2.0f64.to_bits())),
+        c: Box::new(SirExpr::FloatBits(0.5f64.to_bits())),
+    }))];
+    let after = verify_program_with_stats(&p).unwrap();
+    assert_eq!(after.exact_fma_operations, 1);
+    // Negative twin: FMA over integer operands is a scalar-class mismatch.
+    p.funcs[0].body = vec![SirStmt::Return(Some(SirExpr::Fma {
+        a: Box::new(SirExpr::Int(1)),
+        b: Box::new(SirExpr::Int(2)),
+        c: Box::new(SirExpr::Int(3)),
+    }))];
+    assert!(verify_program(&p).is_err());
+}
+
+#[test]
+fn p1_stats_scalar_range_coverage_partitions_functions() {
+    let p = valid();
+    let stats = verify_program_with_stats(&p).unwrap();
+    assert_eq!(stats.scalar_range_functions + stats.uncovered_range_functions, stats.functions);
+    assert_eq!(stats.functions, 2);
+}
+
+#[test]
+fn p1_stats_cfg_terms_count_cfg_graph_blocks() {
+    let mut p = valid();
+    p.funcs[0].body = cfg_graph(vec![
+        block(0, SirCfgTerm::Jump(1)),
+        block(1, SirCfgTerm::Return(Some(SirExpr::Var(0)))),
+    ]);
+    let stats = verify_program_with_stats(&p).unwrap();
+    assert_eq!(stats.cfg_terms, 2);
 }
