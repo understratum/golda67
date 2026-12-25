@@ -2,7 +2,7 @@
 
 ## Status of this increment
 
-`std.os` contains a versioned **Linux syscall-number catalog** for the Linux 64-bit targets supported by Golda, plus checked file, clock, bounded polling, synchronous process/signal, bounded IPv4/IPv6/Unix-stream socket, eventfd, pidfd, memfd, inotify, descriptor-xattr, epoll readiness, timerfd timer and process identity/resource query facades currently implemented for Linux x86-64:
+`std.os` contains a versioned **Linux syscall-number catalog** for the Linux 64-bit targets supported by Golda, plus checked file, clock, bounded polling, synchronous process/signal, bounded IPv4/IPv6/Unix-stream socket, eventfd, pidfd, memfd, inotify, descriptor-xattr, epoll readiness, timerfd timer, process identity/resource query, typed path-metadata/statistics and filesystem-state facades, timestamp-setter, `openat2`, process-group/priority/limit setter, `readahead`, `pidfd_getfd` and dirfd-relative runner facades currently implemented for Linux x86-64 (plus the mapped-slot `std.mem` futex surface):
 
 - `SYS_*` values select the x86-64 Linux ABI when `@target_arch() == "x86_64"`;
 - AArch64 and RISC-V64 use the 64-bit asm-generic Linux numbering;
@@ -113,13 +113,13 @@ Local malformed values return `Err(-EINVAL)`; syscall failures return `Err(-errn
 
 ## Stage 8: synchronization and specialized IPC — bounded scope complete
 
-**Stage 8 is complete within the agreed Linux x86-64 scope:** the typed eventfd, pidfd, memfd, inotify and FD-xattr subsets described below are implemented and tested. Futex is explicitly deferred, not implemented or covered by this completion claim. Other exclusions and ownership limitations below also remain in force.
+**Stage 8 is complete within the agreed Linux x86-64 scope:** the typed eventfd, pidfd, memfd, inotify and FD-xattr subsets described below are implemented and tested. Futex was explicitly deferred in this increment; the scoped `std.os.futex_*` v3 API and the Stage 14 mapped-slot `std.mem` futex surface below now exist and are documented separately. Other exclusions and ownership limitations below also remain in force.
 
 `eventfd_open(EventFdMode::{Counter, Semaphore}, initial: u32) -> Result[EventFd, int]` creates Linux `eventfd2` descriptors with `EFD_CLOEXEC`; callers cannot choose raw flags. `eventfd_read` returns a typed `u64` and preserves counter versus semaphore semantics. `eventfd_write` accepts a `u64`, rejects zero locally, and propagates kernel errors (including the reserved all-ones value). Read/write marshal exactly eight initialized bytes through the existing checked byte-I/O boundary; no user pointer or kernel record layout is exposed. `eventfd_close` is explicit, and `EventFd` is not a linear owner.
 
 The default descriptor is blocking: read waits when the counter is zero, and a write can wait on overflow. `eventfd_open_nonblocking` creates atomically with EFD_NONBLOCK; `eventfd_nonblocking` toggles it later and propagates EAGAIN. There is no deadline or cancellation API. The facade is Linux x86-64 only (other targets E0902); O0–O3 native tests cover counter accumulation, semaphore reads, zero-write validation and close.
 
-`pidfd_open(ProcessId) -> Result[PidFd, int]` and `pidfd_send_signal(PidFd, Signal)` provide a small process-handle subset over Linux `pidfd_open`/`pidfd_send_signal`; the kernel descriptor refers to the process identity, and the signal remains from the existing closed enum. `pidfd_process_id` returns the nominal PID captured at open, and `pidfd_close` closes explicitly. This does not add wait/status decoding, `pidfd_getfd`, or a linear FD owner. Older kernels may return `ENOSYS`; the API is Linux x86-64 only, with native self-`SIGCONT` and invalid-argument tests at O0–O3.
+`pidfd_open(ProcessId) -> Result[PidFd, int]` and `pidfd_send_signal(PidFd, Signal)` provide a small process-handle subset over Linux `pidfd_open`/`pidfd_send_signal`; the kernel descriptor refers to the process identity, and the signal remains from the existing closed enum. `pidfd_process_id` returns the nominal PID captured at open, and `pidfd_close` closes explicitly. This does not add wait/status decoding or a linear FD owner; descriptor copying out of another process was added separately as `pidfd_getfd` in Stage 14. Older kernels may return `ENOSYS`; the API is Linux x86-64 only, with native self-`SIGCONT` and invalid-argument tests at O0–O3.
 
 `memfd_open(name: &[u8])` copies a name of at most 249 bytes, rejects embedded NUL, and creates a descriptor with `MFD_CLOEXEC | MFD_ALLOW_SEALING`. `memfd_read`, `memfd_write`, `memfd_seek`, `memfd_set_len` and `memfd_close` use the existing checked byte-I/O, seek, truncate and close boundaries. `memfd_seals` returns kernel seal bits; `memfd_add_seal` adds one closed `MemSeal` variant at a time, including `PreventFutureWrite` where the kernel supports it. Seals are irreversible; the kernel reports conflicts and unsupported operations. Creation and seal operations are not retried on EINTR; checked read/write do retry, and close is never retried. `MemFile` is a copyable descriptor, not a linear owner: close exactly once and do not use stale copies (FD reuse can affect another resource). There is no file-backed mapping or descriptor passing facade. Linux x86-64 only; kernel and sandbox restrictions propagate as negative errno.
 
@@ -201,6 +201,25 @@ Ownership model unchanged: page wrappers borrow the linear `MappedPages` owner (
 
 Native coverage: `tests/linux_vector_io_stage13_tests.rs` (target/type/arity gates, catalog exports, raw-SIR checks, positioned vector I/O, splice/vmsplice/tee transfer, page residency/flush/lock suites, injection matrix and count-only watch). Contract rows: `docs/LINUX_WRAPPER_CONTRACTS.md`.
 
+## Stage 14: timestamp setters, openat2, process mutation setters, descriptor copy and mapped-slot futex — bounded scope complete
+
+**Stage 14 is complete within the agreed Linux x86-64 scope:** the timestamp, `openat2`, process-group/priority/limit setter, `readahead`, `pidfd_getfd`, dirfd-relative runner and mapped-slot futex surfaces below are implemented and tested natively at O0–O3, with deterministic ptrace injections (EINTR restart policy, no-restart policy, forged errno verdicts) and count-only local-rejection proofs. AArch64/RISC-V64/Windows targets reject the wrappers with E0902; no cross-platform execution is claimed.
+
+`utime(path, atime_sec, mtime_sec)` sets both timestamps to whole seconds through a private `utimbuf`; `utimes(path, a_sec, a_usec, m_sec, m_usec)` and `futimesat(dirfd, path, a_sec, a_usec, m_sec, m_usec)` use a private little-endian `timeval[2]` record, with the kernel rejecting a usec outside `[0, 999999]`. `utimensat(dirfd, path, a_sec, a_nsec, m_sec, m_nsec, flags)` packs the four time words into a private `timespec[2]` record: the nsec words **pass through unvalidated**, so the `UTIME_NOW`/`UTIME_OMIT` sentinels (`-1`/`-2`) reach the kernel exactly as written — the wrapper contract is pass-through, not sentinel support (the environment kernel in this sandbox rejects even both-`OMIT` with `-EINVAL`; that is a kernel-environment property, not a wrapper decision). `flags` is closed to `{0, AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH, both}`; any other word is a local `-EINVAL` before the syscall. All four helpers close the path to at most 4095 bytes with no interior NUL, `futimesat`/`openat2` close `dirfd` to `-100` or `0..INT_MAX`, and `-EINTR` restarts the syscall inside the host emitter before any timestamp change is observable (proven: `calls == 2`, `injected == 1` for each of `132`/`235`/`261`/`280`/`437`).
+
+`openat2(dirfd, path, flags, perm, resolve)` builds a private 24-byte `open_how` record. `flags` is closed to the exact mode mapping `0`/`0x41`/`0x241`, `perm` to `<= 0777`, and `resolve` to `BENEATH|NO_MAGICLINKS|NO_SYMLINKS|NO_XDEV|IN_ROOT` (`0x2F`); any other word is a local `-EINVAL` before the syscall (count-only watch proves no syscall is issued). Kernel verdicts — including `-ENOENT` for a missing path — surface unchanged.
+
+Process mutation setters are the first process-wide mutators in `std.os`: `setpgid(pid, pgid)` closes both words to `[0, INT_MAX]` before the syscall and surfaces kernel `EPERM`/`ESRCH` unchanged (the tests accept exactly `Ok(0)` or `EPERM` as the kernel's own verdict); `setsid()` returns the new session id, with `EPERM` when the caller already leads a process group; `setpriority(which, who, priority)` reuses the closed `PriorityWhich` set and full-range `who` window of `getpriority`; `setrlimit(kind, soft, hard)` reuses the closed 16-variant `RlimitKind` mapping of `getrlimit`, and the kernel enforces `soft <= hard` (roundtrip plus `soft > hard -> -EINVAL` are tested). `setuid`/`setgid`/`setgroups` remain outside this increment.
+
+`readahead(fd, offset, count)` schedules read-ahead for `[offset, offset+count)` without moving the file position and without transferring bytes; fd/offset/count are closed to non-negative words (`fd < 0`, negative offset or count → local `-EINVAL`, no syscall), and `-EINTR` surfaces as-is (no restart — the call has no observable partial effect to protect). `pidfd_getfd(pidfd, target_fd)` copies a descriptor out of another process: both words close to `0..INT_MAX`, flags are hard-wired `0`, and kernel `EPERM` (ptrace access mode) surfaces without creating a descriptor; out-of-window words are a local `-EINVAL` with no syscall.
+
+`run_at(dirfd, path, arguments, stdin_fd, stdout_fd, stderr_fd)` is the dirfd-relative member of the synchronous runner family: same packed argv, empty environment and status decoding as `run`, lowered to `execveat(322)` with an `AT_EMPTY_PATH` path and an `execve(59)` fallback for the working-directory form. A missing path surfaces `-ENOENT` (`-2`) and a stdio word outside `0..2^21-1` is rejected locally with `-EBADF` (`-9`).
+
+`std.mem.futex_wake(mapping, offset, count)` and `std.mem.futex_waitv(mapping, offset, val, timeout_ns)` operate on a u32 slot inside the caller's linear `MappedPages` owner; the owner pins the address for the duration of the call and `FUTEX_PRIVATE_FLAG` is always set, so the slot is process-private by construction. Local policy precedes every syscall: `offset % 4 != 0`, `offset + 4 > capacity`, `count < 0` or `count > INT_MAX` → `-EINVAL` with no syscall; `futex_waitv` additionally requires `val` to pack into `u32` (negative or `> 0xFFFFFFFF` → `-EINVAL`) and accepts exactly one wait entry (`FUTEX_32`, relative monotonic timeout, `-1` = infinite). Kernel verdicts surface unchanged: value mismatch → `-EAGAIN` (`-11`), timeout → `-ETIMEDOUT` (`-110`), wake with `count == 0` returns `0`. `futex_waitv` carries a deadline and must **not** restart on `-EINTR` (proven: `calls == 1`, substituted `-4` surfaces to the caller); the scoped `std.os.futex_*` v3 owner API remains the cross-task surface.
+
+**Deferred evidence (documented, not claimed):** fork-based cross-process futex proofs and `MAP_PRIVATE` file-backed mapping proofs are **not** part of Stage 14. The mapped-slot wrappers are exercised only through same-process mapped owners; multi-process waiter/waker scenarios, `SCHED_COFORK`-style sharing and private file-backed page semantics remain future evidence work, not completion claims.
+
+Native coverage: `tests/linux_process_time_stage14_tests.rs` (17 tests: target/type/arity gates, catalog exports, `le_word`/`lstat_raw` readbacks, `utime`/`utimensat`/`utimes`/`futimesat` roundtrips with dual-accept kernel verdicts, `openat2` flags/perm/resolve gates, `setpgid`/`setsid` kernel verdicts, `setpriority` nice roundtrip, `setrlimit` roundtrip plus `soft > hard`, `readahead`, `pidfd_getfd`, `run_at`, futex waitv/wake gates, injected-EINTR restart/no-restart matrix and local-rejection count-only watch). Contract rows: `docs/LINUX_WRAPPER_CONTRACTS.md`.
 ## Stage 16: path xattrs, socket messages and memory/wait — bounded scope complete
 
 **Stage 16 is complete within the agreed Linux x86-64 scope:** fifteen typed wrappers over path-based xattrs, socket message transfers, `membarrier`, `mlock2` and `nanosleep`, tested natively at O0–O3 (`tests/linux_xattr_msg_tests.rs`). Other targets reject the wrappers with E0902; no raw-syscall facade is exposed.
@@ -212,7 +231,6 @@ Messages: `socket_sendmsg`/`socket_recvmsg` move two iovecs through a private ze
 Memory/wait: `membarrier(cmd)` takes the closed `MembarrierCmd` enum (0..10) with flags pinned to 0; `Query` returns the supported mask verbatim and other commands surface kernel errnos unchanged. `std.mem.mlock2(mapping, offset, length, onfault)` forwards the bool as `MLOCK_ONFAULT` under the same page-aligned range validation as stage-13 `mlock`, returns the raw kernel status `int`, and never retries. `nanosleep(ns)` is a relative timeout only: negative values are a local `-EINVAL`, `ns == 0` returns `Ok(0)` without a syscall, and `-EINTR` surfaces without restart and without remaining time — it differs from `clock_nanosleep` only by the absent closed `Clock` parameter.
 
 Ownership model unchanged: descriptors are borrowed `int` values in `0..INT_MAX`, byte paths are caller slices copied privately at the boundary, and no linear owner is created or invalidated by these calls.
-
 ## Constant coverage boundary
 
 Linux UAPI is much larger than syscall numbers. It includes versioned constants for filesystems, networking, devices, ioctls, BPF, perf, namespaces, architecture-specific registers and many kernel subsystems. Stage 9's completion is limited to the fixed-value families enumerated above; it does **not** claim to export every macro from every `/usr/include/linux/*.h` or every kernel header. The complete syscall-number name sets and existing core constant groups remain as documented, while wider UAPI coverage is still incomplete. Additional constant families should be added by subsystem with provenance, architecture checks and tests rather than copied into one unreviewable global namespace.
@@ -626,9 +644,11 @@ helpers).
 
 `std.os` exposes fifteen read-only process identity and resource queries on
 Linux x86-64, each a closed typed facade over its raw syscall — there is no
-raw-syscall executor behind them, and this surface contains **no setter and
-no process-wide mutation**: `setuid`/`setgid`/`setgroups`/`setrlimit`/
-`setpriority`/`setpgid`/`setsid` remain separate design work requiring its
+raw-syscall executor behind them. Since Stage 14 the catalog also contains
+four process mutation setters — `setpgid`, `setsid`, `setpriority` and
+`setrlimit` (documented in the Stage 14 section below) — so "read-only"
+describes the query families in this section, not the whole module.
+`setuid`/`setgid`/`setgroups` remain separate design work requiring its
 own approval.
 
 - Scalars `std.os.getuid()`, `geteuid()`, `getgid()`, `getegid()`,
@@ -719,6 +739,82 @@ guards — including every `pid > INT_MAX` form in both facades and the
 raw helper — issue no syscall. Injection evidence (forged returns,
 syscall counts) is kept strictly separate from real-kernel runs.
 
+## Stage 14b: typed path metadata and filesystem state
+
+Fifteen closed typed facades over their raw syscalls. Every wrapper that
+returns a record zeroes a private staging buffer before the call, copies
+the record out **only on kernel success**, and validates published fields
+before decoding; local boundary rejections return `Err(-22)`/`Err(-36)`/
+`Err(-2)` **before** any syscall, kernel errors (`EPERM`, `ESRCH`,
+`EBADF`, `ENOSYS`, the kernel's own `EINVAL`) surface unchanged, and
+decode refusals on a subverted success return `Err(-5)` instead of a
+partially published record. Path arguments are byte slices: interior NUL,
+length >4095 and empty-path boundaries are decided locally, and the host
+helper copies the path into private stack storage with a forced trailing
+NUL so a forged slice can never expose caller memory to the kernel.
+
+- `std.os.statx(path, flags: StatxFlags, mask: StatxMask) -> Result[Statx, int]`
+  is `statx(2)` with a closed flag set (`AT_SYMLINK_NOFOLLOW=0x100`,
+  `AT_EMPTY_PATH`, `AT_NO_AUTOMOUNT`) and a closed `StatxMask` record of
+  `STATX_*` bits (type, mode, nlink, uid, gid, atime/mtime/ctime + nsec,
+  ino, size, blocks, btime); an all-zero mask and unknown/zero-degenerate
+  published masks are rejected locally (`-22`) or at decode (`-5`), paths
+  longer than 4095 bytes give `-36` and an empty path without
+  `AT_EMPTY_PATH` gives `-2`. The kernel may add unrequested known mask
+  bits (`MNT_ID`, `DIOALIGN`); the decode accepts the full known range.
+- `std.os.stat_bytes(path)`, `std.os.lstat_bytes(path)` — the same typed
+  `Statx` record over `newfstatat(2)` with `flags=0` (follow) and
+  `AT_SYMLINK_NOFOLLOW` (no follow). The pre-existing
+  `std.os.lstat`/`lstat_raw` surface is unchanged; both new wrappers are
+  built and tested uniformly over the same decode.
+- `std.os.access_bytes(path, mode) -> Result[int, int]` — mode is a closed
+  subset of `{read=4, write=2, execute=1}` (0 = `F_OK`, anything else
+  local `-22`); real-uid semantics (not effective) are the kernel's
+  `access(2)` behavior and are not re-implemented.
+- `std.os.faccessat_bytes(dirfd, path, mode, flags)`,
+  `std.os.faccessat2_bytes(dirfd, path, mode, flags)` — mode as above,
+  flags a closed subset of `{AT_EACCESS, AT_SYMLINK_NOFOLLOW,
+  AT_EMPTY_PATH}`; `faccessat2` hands the flag word to the kernel
+  unchanged (no faccessat(2) unknown-bit quirk on older kernels).
+- `std.os.statfs_bytes(path)`, `std.os.fstatfs(fd) -> Result[Statfs, int]`
+  — zeroed 120-byte staging, copy-out only on success, published-field
+  validation (`frsize > 0`, otherwise decode refusal `-5`).
+- `std.os.fchmod(fd, mode)` — mode must be within `0o7777`, else local
+  `-22`; `std.os.fchmodat_bytes(dirfd, path, mode, flags)` is the path
+  variant over a typed `DirFd` with flags closed to
+  `{AT_SYMLINK_NOFOLLOW}`.
+- `std.os.fchown(fd, uid, gid)` — `uid`/`gid == -1` means "do not
+  change" (documented), anything outside `[-1, 2^32-1]` is local `-22`,
+  and kernel `EPERM`/`ESRCH` surface unchanged.
+  `std.os.fchownat_bytes(dirfd, path, uid, gid, flags)` is the path
+  variant with flags closed to `{AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH}`;
+  `std.os.lchown_bytes(path, uid, gid)` changes ownership without
+  following the final symlink.
+- `std.os.mkdirat_bytes(dirfd, path, mode)` — the dirfd variant of
+  `mkdir_bytes`; mode closed to `0o7777`, the kernel applies the process
+  umask, and `EEXIST`/`EACCES` surface unchanged.
+- `std.os.truncate_bytes(path, length)` — the path sibling of the
+  existing FD-based `std.os.truncate`; `length < 0` is local `-22`, and
+  shortening/extension keep plain kernel semantics (the tail is dropped
+  immediately, extension reads as zero bytes).
+
+EINTR policy follows the shared rule: queries (`statx`, `stat_bytes`,
+`lstat_bytes`, `access_bytes`, `faccessat_bytes`, `faccessat2_bytes`,
+`statfs_bytes`, `fstatfs`) retry on `EINTR` inside the host helper;
+mutations (`fchmod`, `fchmodat_bytes`, `fchown`, `fchownat_bytes`,
+`lchown_bytes`, `mkdirat_bytes`, `truncate_bytes`) surface `EINTR`
+without a restart; no wrapper ever closes-and-retries a descriptor.
+
+Tests: `tests/linux_paths_meta_tests.rs` — native O0–O3 value contracts
+(statx fields cross-checked against `stat_bytes`/`lstat_bytes` on `/tmp`,
+statfs/frsize sanity, positive calls for every wrapper), local `-EINVAL`
+negatives for every closed boundary (mask/flag/mode/length windows,
+path length, empty path), target-gate negatives (E0902), and ptrace
+fixtures `tests/support/linux_statx_fault.py` /
+`tests/support/linux_statfs_fault.py` proving a partially published
+staging buffer (and a synthetic success over the zeroed buffer) is
+refused with `Err(-5)` instead of decoded.
+
 ## Safe wrapper roadmap
 
 Общие правила error/ownership/buffer contracts и Linux x86-64/AArch64/RISC-V64 syscall ABI зафиксированы в [Linux safe-wrapper rules](LINUX_SAFE_WRAPPER_RULES.md). Typed anonymous page-mapping API реализован на всех трёх Linux ABI: x86-64 native runtime tests, AArch64/RISC-V64 cross-target ELF tests O0–O3. Для последних native/emulated runtime execution пока не подтверждалась. `SYS_MADVISE` в каталоге — только номер UAPI; отдельный типизированный `std.mem.advise_pages` поддерживает недеструктивные hints на Linux x86-64.
@@ -732,10 +828,11 @@ Wrappers should provide typed, checked operations rather than forwarding arbitra
 5. **Processes/signals:** synchronous checked launch/exact-child wait, validated PID and packed argv helpers, closed signal-send enum and documented limits implemented on Linux x86-64.
 6. **Time/readiness:** Realtime/Monotonic/Boottime clocks, `sleep_ms`, `poll_one` and bounded (64-FD) `poll_many` implemented on Linux x86-64; native O0–O3 coverage includes scheduler interaction. The legacy scheduler is a separate interface, not an errno-preserving checked poll replacement.
 7. **Network/IPC:** bounded IPv4/IPv6 stream/datagram and AF_UNIX stream socketpair, stream send-all with progress, typed shutdown and explicit-close lifecycle are implemented and tested on Linux x86-64. DNSSEC, pathname sockets, ancillary data and linear socket ownership remain outside this bounded subset.
-8. **Synchronization/specialized interfaces:** complete for the bounded Linux x86-64 eventfd, pidfd, memfd, inotify, FD-xattr, epoll, timerfd and getrandom entropy-query subsets described above. Futex is explicitly deferred and not exposed; BPF, io_uring, mount/namespaces, perf, ptrace and device ioctl are outside this scope and require dedicated types, policy and kernel/configuration-specific tests.
+8. **Synchronization/specialized interfaces:** complete for the bounded Linux x86-64 eventfd, pidfd, memfd, inotify, FD-xattr, epoll, timerfd and getrandom entropy-query subsets described above. Futex is exposed as the scoped `std.os.futex_*` v3 owner API plus the Stage 14 mapped-slot `std.mem.futex_wake`/`futex_waitv` surface (cross-process fork/MAP_PRIVATE proofs deferred and documented); BPF, io_uring, mount/namespaces, perf, ptrace and device ioctl are outside this scope and require dedicated types, policy and kernel/configuration-specific tests.
 9. **Thematic UAPI constants:** complete for the bounded fixed-value CAP/IN/MFD/Linux-fcntl/AT/RWH/RWF/DN/seccomp families listed above, with exhaustive name checks and compile-time value assertions on Linux x86-64, AArch64 and RISC-V64. Broader Linux UAPI macro coverage remains incomplete by design.
 10. **File allocation/locking/transfer and fine-grained waits:** complete for the bounded Linux x86-64 `fallocate`/`fadvise64`/`sync_file_range`/`syncfs`/`flock`/`sendfile`/`copy_file_range`, `clock_getres`/relative `clock_nanosleep` and `epoll_pwait2` subsets described above, with native O0–O3 tests, deterministic EINTR/short/ENOSYS injections and count-only local-rejection proofs. Range/extent preconditions beyond the local checks remain kernel/filesystem-dependent and are surfaced, not hidden.
 11. **Completeness matrix:** pending. Each x86-64 UAPI syscall needs an explicit wrapper/higher-level/conditional/unsupported status plus evidence appropriate to the claim. AArch64 and RISC-V64 remain experimental, outside the current completion scope; cross-compilation alone is not runtime coverage.
+12. **Timestamps, openat2, process mutation setters and mapped-slot futex:** complete for the bounded Linux x86-64 `utime`/`utimes`/`futimesat`/`utimensat`, `openat2`, `setpgid`/`setsid`/`setpriority`/`setrlimit`, `readahead`, `pidfd_getfd`, `run_at` (execveat) and `std.mem.futex_wake`/`futex_waitv` subsets described in the Stage 14 section, with native O0–O3 tests, injected-EINTR restart/no-restart proofs and count-only local-rejection watches. Cross-process futex and `MAP_PRIVATE` file-backed proofs remain deferred and documented as such.
 
 A subsystem is complete only when its public signatures, target matrix, error policy, memory/ownership contract, tests and documentation are in place. The syscall number table is a foundation, not completion of all callable Linux syscalls.
 

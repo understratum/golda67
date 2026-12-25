@@ -8,20 +8,12 @@ are explicit to prevent newly added syscall names from inheriting a decision.
 GROUPS = [
     ('P', 'FD lifecycle: dup/pipe with linear owners, CLOEXEC and rollback', '''
 '''),
-    ('P', 'File I/O: bounded slices, offsets, partial progress and EINTR policy', '''
-READAHEAD
-'''),
     ('P', 'Paths and metadata: byte paths, dirfd ownership and typed flags/records', '''
-ACCESS FACCESSAT FACCESSAT2 FCHMOD FCHMODAT FCHOWN FCHOWNAT FSTATFS FUTIMESAT LCHOWN LSTAT MKDIRAT OPENAT2 STAT STATFS STATX TRUNCATE UTIME UTIMENSAT UTIMES
-'''),
-    ('P', 'Priority, session and limit mutation: separate permission and process-wide mutation contract', '''
-SETPGID SETPRIORITY SETRLIMIT SETSID
 '''),
     ('P', 'Memory/IPC: linear owner, layout, sharing and synchronization contract', '''
-FUTEX FUTEX_WAITV
 '''),
     ('P', 'Child lifecycle: owned child, exec failure, reap and cancellation contract', '''
-EXECVEAT WAITID PIDFD_GETFD
+WAITID
 '''),
     ('P', 'Signal operations: typed masks/process identity and async-signal safety', '''
 RT_SIGPENDING RT_SIGPROCMASK RT_SIGQUEUEINFO RT_SIGSUSPEND RT_SIGTIMEDWAIT RT_TGSIGQUEUEINFO TGKILL SIGNALFD4
@@ -95,15 +87,43 @@ DETAILS = {
     'LINK': 'std.os.link_bytes/linkat_bytes provide the checked path subset via linkat with AT_FDCWD; no direct link syscall',
     'SYMLINK': 'std.os.symlink_bytes/symlinkat_bytes provide the checked path subset via symlinkat with AT_FDCWD; no direct symlink syscall',
     'READLINK': 'std.os.readlink_bytes/readlinkat_bytes provide the checked path subset via readlinkat with AT_FDCWD; no direct readlink syscall',
-    'STAT': 'Propose typed following-path metadata; std.fs.lstat and fstat cover other cases only',
-    'LSTAT': 'std.fs.lstat exists via newfstatat; no direct lstat syscall wrapper',
-    'MKDIRAT': 'std.fs.mkdir exists for path/mode; no arbitrary dirfd',
-    'FUTIMESAT': 'Propose typed timestamps/dirfd; consider utimensat semantics',
-    'TRUNCATE': 'std.os.truncate handles borrowed FD, not path-based truncate',
-    'FCHMOD': 'std.fs.chmod handles path, not owned FD semantics',
     'EPOLL_CREATE': 'Legacy epoll_create(2); std.os.epoll_open uses epoll_create1 with CLOEXEC instead',
     'INOTIFY_INIT': 'std.os.inotify_open uses inotify_init1 with CLOEXEC and NONBLOCK',
     'SIGNALFD': 'No wrapper; prefer future CLOEXEC signalfd4 design',
     'IO_SETUP': 'No wrapper: legacy kernel AIO requires separate buffer lifetime and cancellation design',
-    'PIDFD_GETFD': 'std.os.pidfd_open/send_signal exist; descriptor transfer needs ownership and permission design',
 }
+
+def check() -> list:
+    """Self-consistency gate for the decision tables.
+
+    Returns a list of human-readable problems; an empty list means the
+    module is internally consistent (no duplicate decisions, every
+    DETAILS entry has a GROUPS decision, statuses and syscall names are
+    well formed).  Run as `python3 tools/linux_syscall_decisions.py --check`.
+    """
+    problems = []
+    try:
+        plans = decisions()
+    except ValueError as exc:
+        return [str(exc)]
+    for status, _description, names in GROUPS:
+        if status not in ('P', 'D'):
+            problems.append(f'unknown decision status {status!r}')
+        for name in names.split():
+            if not all(ch.isupper() or ch.isdigit() or ch == '_' for ch in name):
+                problems.append(f'malformed syscall name {name!r} in group {status!r}')
+    orphan = sorted(set(DETAILS) - set(plans))
+    if orphan:
+        problems.append('DETAILS without a GROUPS decision: ' + ', '.join(orphan))
+    return problems
+
+
+if __name__ == '__main__':
+    import sys
+    if len(sys.argv) > 1 and sys.argv[1] != '--check':
+        sys.stderr.write(f'usage: {sys.argv[0]} [--check]\n')
+        raise SystemExit(2)
+    issues = check()
+    for issue in issues:
+        sys.stderr.write(issue + '\n')
+    raise SystemExit(1 if issues else 0)
