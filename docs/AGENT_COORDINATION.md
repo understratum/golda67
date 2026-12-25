@@ -436,3 +436,13 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   native фикс им НЕ сделан — перевыдан приоритетом следующим промптом;
   далее срез 3: VM-нога region capsules (TODO(P7)). PR #167/#168 ждут
   unreachable-cwd CI.
+- 2026-12-25: агент 1 реализовал вариант 1 локально (E0901 narrow BitInt в
+  sir_verify для StdCall и узлов Rotl/Rotr/Min/Max) и нашёл регресс:
+  @derive(Binary) генератор эмитит @wrap_mul(@int_cast(int, narrow_field)),
+  но int_cast стирается фронтендом, а тип локала выводится из инициализатора
+  (остаётся узким) — гейт ложно отклоняет 2 compiler_tests. Константный путь
+  (R1) обходит гейт фолдингом в Int(300) до SIR. Координатор РАЗРЕШИЛ агенту 1
+  точечные правки вне зоны: типизация int_cast во frontend.rs (минимальный
+  дифф, comptime_mega не трогать без доказательства) и no-fold узких вызовов
+  в stdlib.rs; гейт ужесточён до ЛЮБОГО BitInt (включая u64). PR #163 —
+  мерж после пуша варианта 1 и зелёных compiler_tests.
