@@ -43,3 +43,24 @@ RUSTFLAGS="-C linker=cc -C link-self-contained=no -C link-arg=-fuse-ld=bfd" carg
 - `linux-riscv64` сборка: exit `1`, `E0902: LinuxRiscv64: unsupported SIR expression in add_mul`.
 - ELF machine для кросс-бинарей: `NOT_RUN_LOCAL` — `/tmp/prog_aarch64` и `/tmp/prog_riscv64` не созданы.
 - `qemu-aarch64` и `qemu-riscv64`: `NOT_RUN_LOCAL` — команды локально не найдены.
+
+## Локальный результат фазы 5
+
+Fixture `page_mapping.gld` извлечён буквально из `CLEANUP_HELPER` (`tests/page_mapping_runtime_tests.rs:4-15`) и `src` теста `aarch64_and_riscv64_emit_typed_page_mapping_elfs` (`tests/page_mapping_runtime_tests.rs:55-68`), с конкатенацией как в `compile` (`tests/page_mapping_runtime_tests.rs:16-18`).
+
+Команды сборки:
+
+```sh
+./target/release/golda build benchmarks/p9_qemu/page_mapping.gld --target linux-aarch64 -o /tmp/page_mapping_aarch64
+./target/release/golda build benchmarks/p9_qemu/page_mapping.gld --target linux-riscv64 -o /tmp/page_mapping_riscv64
+```
+
+Фактические локальные результаты:
+
+- `linux-aarch64` сборка: exit `0`; ELF machine в байтах 18–19 (little-endian): `183`.
+- `linux-riscv64` сборка: exit `0`; ELF machine в байтах 18–19 (little-endian): `243`.
+- `qemu-aarch64 /tmp/page_mapping_aarch64`: `NOT_RUN_LOCAL` — команда не найдена; exit code программы не наблюдался.
+- `qemu-riscv64 /tmp/page_mapping_riscv64`: `NOT_RUN_LOCAL` — команда не найдена; exit code программы не наблюдался.
+- Ожидаемый exit code workflow для каждого page-mapping запуска: `0`; это не локальный результат выполнения.
+
+CI run `51843312492` (`qemu-targets`): `gh run watch 51843312492 --exit-status --interval 10` завершился exit `1`; job `qemu-targets` имеет conclusion `failure`, а шаг `Build AArch64 binary` — `failure`. Шаги QEMU были `skipped`. Попытка получить лог шага через `gh run view 51843312492 --job 160278871689 --log-failed` завершилась exit `1` с ошибкой `EOF`; точный exit code и диагностический текст CI сборки: «неизвестно». Локальные ошибки `cross_add_mul` остаются зафиксированными выше.

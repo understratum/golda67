@@ -24,6 +24,10 @@
 | Real Windows scheduler/kernel/driver/bare-metal execution | `docs/WINDOWS_SCHEDULER.md:11` | пропущено |
 | Windows/bare-metal Linux process `fork/mmap/wait` operations | `docs/WINDOWS_SCHEDULER.md:9` | пропущено |
 | ARM/RV native execution | `docs/SAFETY.md:123-125`; `docs/SAFETY_IMPLEMENTATION_STATUS.md:571` | пропущено |
+| ARM/RV emit only — `page_mapping.gld` | `benchmarks/p9_qemu/page_mapping.gld`; `tests/page_mapping_runtime_tests.rs:55-79`; `benchmarks/p9_qemu/README.md:47-66` | emit only: локальные сборки exit `0`; ELF machine `183`/`243`; native execution не утверждается |
+| ARM/RV QEMU user execution (workflow qemu-targets) — `page_mapping.gld` | `.github/workflows/qemu-targets.yml:52-68`; CI run `51843312492` | `NOT_RUN` локально (QEMU commands absent); в CI run QEMU step skipped после failures `Build AArch64 binary` |
+| ARM/RV emit only — `cross_add_mul.gld` | `benchmarks/p9_qemu/cross_add_mul.gld`; `benchmarks/p9_qemu/README.md:38-45` | `NOT_RUN`: локальные AArch64/RISC-V builds exit `1` (`E0902`), cross ELF не созданы |
+| ARM/RV QEMU user execution (workflow qemu-targets) — `cross_add_mul.gld` | `.github/workflows/qemu-targets.yml:24-51`; CI run `51843312492` | `NOT_RUN`: локальные QEMU commands absent; в CI run QEMU steps skipped после failures `Build AArch64 binary` |
 | P9 Memory/FP/machine execution coverage gate | `docs/SAFETY_IMPLEMENTATION_STATUS.md:475-479`, `:571` | неизвестно |
 
 ## Workflow: `head -5` и назначение
