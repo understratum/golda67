@@ -907,7 +907,6 @@ impl PreparedProgram {
             for _ in 0..n_params {
                 let t = c.ty(0)?;
                 let slot = c.usize()?;
-                if slot >= locals.max(1) && locals > 0 { return Err(EvalError::Bounds); }
                 if slot >= locals { return Err(EvalError::Bounds); }
                 params.push((t, slot));
             }
@@ -927,7 +926,7 @@ impl PreparedProgram {
         for f in &functions {
             for ins in &f.code {
                 match &ins.op {
-                    Op::Jump(t) | Op::BranchFalse(t) | Op::ShortCircuit { target: t, .. } | Op::IndexLoadOr { target: t, .. } => {
+                    Op::Jump(t) | Op::BranchFalse(t) | Op::ShortCircuit { target: t, .. } => {
                         if *t >= f.code.len() { return Err(EvalError::Bounds); }
                     }
                     Op::Call { function, .. } => {
@@ -936,8 +935,8 @@ impl PreparedProgram {
                     Op::Load(s) | Op::Store(s) | Op::IndexLoad(s) | Op::IndexStore(s) => {
                         if *s >= f.locals { return Err(EvalError::Bounds); }
                     }
-                    Op::IndexLoadOr { slot, .. } => {
-                        if *slot >= f.locals { return Err(EvalError::Bounds); }
+                    Op::IndexLoadOr { slot, target, .. } => {
+                        if *slot >= f.locals || *target >= f.code.len() { return Err(EvalError::Bounds); }
                     }
                     Op::MakeArrayRepeat(n) => {
                         if *n > 1_000_000 { return Err(EvalError::ResourceLimit); }
