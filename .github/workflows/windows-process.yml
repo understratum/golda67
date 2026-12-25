@@ -4,6 +4,7 @@ on:
   pull_request:
 permissions:
   contents: read
+  pull-requests: write
 jobs:
   process-native:
     runs-on: windows-2022
@@ -27,6 +28,27 @@ jobs:
           cargo test --test windows_process_tests native_windows_executes_process_images_and_compares_exit_codes -- --exact --nocapture 2>&1 | Tee-Object -FilePath tmp_bench/windows_process/test-stdout.txt
 
           exit $LASTEXITCODE
+      - name: Comment failure tail on PR
+        if: failure()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tailFile = 'tmp_bench/windows_process/test-stdout.txt'
+          $commentFile = 'tmp_bench/windows_process/failure-comment.md'
+          if (Test-Path $tailFile) {
+            $header = "process-native failure tail (run $env:GITHUB_RUN_NUMBER)"
+            $tail = Get-Content -Tail 80 $tailFile
+            @($header, '') + $tail | Set-Content -Path $commentFile -Encoding utf8
+            if (Get-Command gh -ErrorAction SilentlyContinue) {
+              gh pr comment ${{ github.event.pull_request.number }} --body-file $commentFile
+            } else {
+              Write-Host $header
+              Write-Host $tail
+            }
+          } else {
+            Write-Host "process-native failure tail unavailable: $tailFile"
+          }
       - name: Preserve evidence, including failures
         if: always()
         uses: actions/upload-artifact@v4
