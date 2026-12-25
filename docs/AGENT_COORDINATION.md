@@ -392,3 +392,9 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   поле observations с общим типом Observation (аддитивно), зона memory_
   oracle временно назначена агенту 4 этим срезом. Реализация — следующим
   промптом; VM-нога region capsules — срез 3 после среза 2.
+- 2026-12-25: агент 6 создал windows-process.yml (PR #165, коммит 1f50f0c);
+  первый прогон гейта — RED: toolchain ok, тест-шаг failure, evidence-артефакт
+  681KB загружен. Receipt NOT_RUN стал FAIL с доказательствами — гейт работает.
+  Логи агенты скачать не могут (blob storage вне allowlistнасочницы, EOF),
+  текст падения нужен от владельца из веб-интерфейса Actions. PR #165 удержан
+  до диагноза; агенту 6 выдан патч захвата stdout теста в evidence.
