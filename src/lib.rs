@@ -97,6 +97,8 @@ pub struct BuildArtifact {
     pub program: CompiledProgram,
     pub cpu: CpuFeatures,
     pub tier: OptTier,
+    /// Stats of the final sealed revision's verification (no extra pass).
+    pub verification_stats: sir_verify::VerificationStats,
     pub compile_duration: Duration,
 }
 
@@ -142,6 +144,7 @@ pub fn compile_source_with_symbols(
     let _ = tiers::optimize_program_with_tier(&mut program, tier, &cpu, pgo_weights)?;
     let revision=verified::VerifiedRevision::new(program)?;
     let verified=revision.borrowed().for_target(target)?;
+    let verification_stats=verified.stats();
 
     let bytes = match target {
         TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64 | TargetOs::BareMetalX86_64 => {
@@ -157,6 +160,7 @@ pub fn compile_source_with_symbols(
         program,
         cpu,
         tier,
+        verification_stats,
         compile_duration,
     })
 }
@@ -387,6 +391,7 @@ pub fn compile_tests_source(
         .compile_unoptimized()?;
     let _ = tiers::optimize_program_with_tier(&mut program, tier, &cpu, None)?;
     let verified=verified::VerifiedProgram::new(&program)?.for_target(target)?;
+    let verification_stats=verified.stats();
     let bytes = match target {
         TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64 | TargetOs::BareMetalX86_64 => {
             CodegenX86_64::emit_verified(&verified, &cpu, false, tier == OptTier::O0)?
@@ -400,6 +405,7 @@ pub fn compile_tests_source(
         program,
         cpu,
         tier,
+        verification_stats,
         compile_duration,
     })
 }
