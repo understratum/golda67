@@ -1892,17 +1892,14 @@ pub fn check_region_capsule(w: &RegionCapsuleWitness) -> CapsuleVerdict {
     if !region_closed(b_slice) || !region_closed(c_slice) {
         return CapsuleVerdict::Deny(CD::RegionNotClosed);
     }
-    // VM leg: compile both regions as wrapper functions. A prepare failure
-    // (builder resource limits) makes every case inconclusive; reported at
-    // case 0 since no case has been agreed yet.
-    let vm_program = |prog: &CompiledProgram, r: (usize, usize)| {
-        crate::oracle_vm::PreparedProgram::with_region(prog, &w.function, r, &w.live_in_slots)
-    };
-    let (Ok(bvm), Ok(cvm)) = (vm_program(&w.baseline, w.baseline_range), vm_program(&w.candidate, w.candidate_range)) else {
-        return CapsuleVerdict::Deny(CD::CaseInconclusive { case: 0 });
-    };
     let mut bscratch = crate::oracle_vm::Scratch::default();
     let mut cscratch = crate::oracle_vm::Scratch::default();
+    // VM programs are prepared lazily inside the loop (then cached): a
+    // prepare failure is reported at the CURRENT case index — the first
+    // case that actually reaches the VM leg (prepare itself is
+    // case-independent) — never a hardcoded case 0, and tree-side
+    // mismatches on earlier cases keep precedence.
+    let mut vm_cache: Option<(crate::oracle_vm::PreparedProgram, crate::oracle_vm::PreparedProgram)> = None;
     let mut agreed = 0usize;
     for (i, case) in w.cases.iter().enumerate() {
         if case.inputs.len() != w.live_in_slots.len() {
@@ -1912,13 +1909,25 @@ pub fn check_region_capsule(w: &RegionCapsuleWitness) -> CapsuleVerdict {
             w.live_in_slots.iter().copied().zip(case.inputs.iter().cloned()).collect();
         let b = crate::reference_eval::evaluate_region(&w.baseline, bf, w.baseline_range, &live_in, &w.live_out_slots, &mut { case.fuel });
         let c = crate::reference_eval::evaluate_region(&w.candidate, cf, w.candidate_range, &live_in, &w.live_out_slots, &mut { case.fuel });
+        let (Ok(bv), Ok(cv)) = (&b.outcome, &c.outcome) else {
+            return CapsuleVerdict::Deny(CD::CaseInconclusive { case: i });
+        };
+        if vm_cache.is_none() {
+            let bp = crate::oracle_vm::PreparedProgram::with_region(&w.baseline, &w.function, w.baseline_range, &w.live_in_slots);
+            let cp = crate::oracle_vm::PreparedProgram::with_region(&w.candidate, &w.function, w.candidate_range, &w.live_in_slots);
+            match (bp, cp) {
+                (Ok(bp), Ok(cp)) => vm_cache = Some((bp, cp)),
+                _ => return CapsuleVerdict::Deny(CD::CaseInconclusive { case: i }),
+            }
+        }
+        let (bvm, cvm) = vm_cache.as_ref().unwrap();
         let (bmv, bmobs) = bvm.execute_region(&w.function, &case.inputs, &w.live_out_slots, &mut { case.fuel }, &mut bscratch);
         let (cmv, cmobs) = cvm.execute_region(&w.function, &case.inputs, &w.live_out_slots, &mut { case.fuel }, &mut cscratch);
-        match (&b.outcome, &c.outcome, &bmv, &cmv) {
-            (Ok(bv), Ok(cv), Ok(bmv), Ok(cmv))
+        match (&bmv, &cmv) {
+            (Ok(bmv), Ok(cmv))
                 if bv == cv && bv == bmv && bv == cmv
                     && b.observations == c.observations && b.observations == bmobs && b.observations == cmobs => agreed += 1,
-            (Ok(_), Ok(_), Ok(_), Ok(_)) => return CapsuleVerdict::Deny(CD::CaseMismatch { case: i }),
+            (Ok(_), Ok(_)) => return CapsuleVerdict::Deny(CD::CaseMismatch { case: i }),
             _ => return CapsuleVerdict::Deny(CD::CaseInconclusive { case: i }),
         }
     }

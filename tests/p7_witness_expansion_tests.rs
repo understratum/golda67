@@ -3,7 +3,7 @@
 //! negatives across the deny classes (unknown/pattern/type/effect/trap),
 //! with the established classification order (call -> DroppedEffect first).
 #![forbid(unsafe_code)]
-use golda::ast::{BinOp, Interval, LocalSlot, SirExpr, SirFunc, SirStmt, Type};
+use golda::ast::{BinOp, CompiledProgram, Interval, LocalSlot, SirExpr, SirFunc, SirStmt, SuperoptReport, Type};
 use golda::reference_eval::Value;
 use golda::span::Span;
 use golda::stdlib::StdFn;
@@ -425,4 +425,101 @@ fn p7_phase1_dead_store_observable_effects_in_dropped_code() {
         vec![let_stmt(x, stdcall(StdFn::AllocBuf, vec![SirExpr::Int(1)])), assign(x, SirExpr::Int(0))],
         vec![assign(x, SirExpr::Int(0))]);
     assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedEffect), "dropped AllocBuf init");
+}
+
+// --- Phase 2: adversarial region capsules ---
+
+#[test]
+fn p7_phase2_shifted_region_new_predecessor_denies() {
+    let base = "fn f(a: int, b: int) -> int { let mut t = a + b\nlet mut c = t * 2\nreturn c }\nfn main() -> int { return f(0, 0) }";
+    // Candidate inserts a predecessor statement before the region.
+    let cand = "fn f(a: int, b: int) -> int { let mut t = a + b\nt = t + 1\nlet mut c = t * 2\nreturn c }\nfn main() -> int { return f(0, 0) }";
+    let case = || vec![RegionCase { inputs: vec![Value::Int(3), Value::Int(4), Value::Int(7)], fuel: 10_000 }];
+    // Witness ranges not shifted: candidate region [t=a+b, t=t+1] never
+    // defines c (live-out) -> inconclusive, never Accept.
+    let w = region_witness(base, cand, (0, 2), (0, 2), vec![0, 1, 2], vec![3], case());
+    assert_eq!(check_region_capsule(&w), CapsuleVerdict::Deny(CapsuleDeny::CaseInconclusive { case: 0 }));
+    // Ranges correctly shifted: semantics still differ (t seeded 7 -> 8 -> c=16 vs 14).
+    let w = region_witness(base, cand, (0, 2), (1, 3), vec![0, 1, 2], vec![3], case());
+    assert_eq!(check_region_capsule(&w), CapsuleVerdict::Deny(CapsuleDeny::CaseMismatch { case: 0 }));
+}
+
+#[test]
+fn p7_phase2_callee_revision_change_inside_region_denies() {
+    let base = "fn g(x: int) -> int { return x }\nfn f(a: int) -> int { let mut t = g(a)\nlet mut c = t * 2\nreturn c }\nfn main() -> int { return f(0) }";
+    let cand = "fn g(x: int) -> int { return x + 1 }\nfn f(a: int) -> int { let mut t = g(a)\nlet mut c = t * 2\nreturn c }\nfn main() -> int { return f(0) }";
+    let w = region_witness(base, cand, (0, 2), (0, 2), vec![0], vec![2],
+        vec![RegionCase { inputs: vec![Value::Int(21)], fuel: 10_000 }]);
+    assert_eq!(check_region_capsule(&w), CapsuleVerdict::Deny(CapsuleDeny::CaseMismatch { case: 0 }));
+}
+
+#[test]
+fn p7_phase2_alias_graph_difference_denies() {
+    // arr is created by the predecessor statement and arrives as live-in;
+    // the region writes through it at a different index in the candidate —
+    // a different alias/write graph with a different live-out array.
+    let mk = |idx: usize| format!("fn f(a: int) -> int {{ let mut arr: [int; 2] = [0; 2]\narr[{idx}] = a\nreturn arr[0] + arr[1] }}\nfn main() -> int {{ return f(0) }}");
+    let probe = golda::compile_to_sir_with_tier(&mk(0), golda::ast::OptTier::O0).unwrap();
+    let f = probe.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert_eq!(f.body.len(), 3, "expected [let arr, store, return], got {:?}", f.body);
+    let (a_slot, arr_slot) = (slot(f, "a"), slot(f, "arr"));
+    let w = RegionCapsuleWitness {
+        baseline: golda::compile_to_sir_with_tier(&mk(0), golda::ast::OptTier::O0).unwrap(),
+        candidate: golda::compile_to_sir_with_tier(&mk(1), golda::ast::OptTier::O0).unwrap(),
+        function: "f".to_string(), baseline_range: (1, 2), candidate_range: (1, 2),
+        live_in_slots: vec![a_slot, arr_slot], live_out_slots: vec![arr_slot],
+        cases: vec![RegionCase { inputs: vec![Value::Int(41), Value::Array(vec![Value::Int(0), Value::Int(0)])], fuel: 10_000 }],
+    };
+    assert_eq!(check_region_capsule(&w), CapsuleVerdict::Deny(CapsuleDeny::CaseMismatch { case: 0 }));
+}
+
+#[test]
+fn p7_phase2_fuel_exhaustion_mid_cases_reports_actual_case() {
+    let src = "fn f(a: int, b: int) -> int { let mut t = a + b\nlet mut c = t * 2\nreturn c }\nfn main() -> int { return f(0, 0) }";
+    let w = region_witness(src, src, (0, 2), (0, 2), vec![0, 1], vec![3], vec![
+        RegionCase { inputs: vec![Value::Int(3), Value::Int(4)], fuel: 10_000 },
+        RegionCase { inputs: vec![Value::Int(5), Value::Int(6)], fuel: 10_000 },
+        RegionCase { inputs: vec![Value::Int(7), Value::Int(8)], fuel: 1 },
+    ]);
+    assert_eq!(check_region_capsule(&w), CapsuleVerdict::Deny(CapsuleDeny::CaseInconclusive { case: 2 }));
+}
+
+#[test]
+fn p7_phase2_trap_in_region_is_inconclusive_not_agree() {
+    // Statically proven non-zero divisor (frontend accepts a / b); the
+    // adversarial case input b=0 violates the declared interval, which
+    // capsule cases (raw values) do not enforce — both engines trap.
+    let src = "fn f(a: int, b: int[1..100]) -> int { let mut t = a / b\nlet mut c = t\nreturn c }\nfn main() -> int { return f(0, 1) }";
+    let w = region_witness(src, src, (0, 2), (0, 2), vec![0, 1], vec![2],
+        vec![RegionCase { inputs: vec![Value::Int(10), Value::Int(0)], fuel: 10_000 }]);
+    assert_eq!(check_region_capsule(&w), CapsuleVerdict::Deny(CapsuleDeny::CaseInconclusive { case: 0 }));
+}
+
+#[test]
+fn p7_phase2_vm_leg_failure_reports_actual_case_index() {
+    // Case 0 agrees on both engines; case 1 carries a Bool where the live-in
+    // slot is Int — the VM frame-entry type check (and the tree evaluator)
+    // refuse it there. The deny must name case 1, not a hardcoded case 0.
+    let src = "fn f(a: int, b: int) -> int { let mut t = a + b\nlet mut c = t * 2\nreturn c }\nfn main() -> int { return f(0, 0) }";
+    let w = region_witness(src, src, (0, 2), (0, 2), vec![0, 1], vec![3], vec![
+        RegionCase { inputs: vec![Value::Int(3), Value::Int(4)], fuel: 10_000 },
+        RegionCase { inputs: vec![Value::Int(1), Value::Bool(true)], fuel: 10_000 },
+    ]);
+    assert_eq!(check_region_capsule(&w), CapsuleVerdict::Deny(CapsuleDeny::CaseInconclusive { case: 1 }));
+}
+
+#[test]
+fn p7_phase2_with_region_prepare_failure_is_err_not_panic() {
+    // 4097 locals exceeds the VM locals_per_frame preparation limit: the
+    // prepare failure class the capsule checker maps to
+    // CaseInconclusive{current case} exists and is a plain Err.
+    let locals: Vec<LocalSlot> = (0..4097).map(|n| LocalSlot {
+        name: format!("l{n}"), qword_count: 1, ty: Type::int(),
+    }).collect();
+    let f = SirFunc {
+        name: "f".to_string(), params: vec![], ret_ty: Type::int(), is_pure: false, is_async: false,
+        locals, body: vec![SirStmt::Let { slot: 0, init: SirExpr::Int(1) }], span: Span::new(0, 0),
+    };
+    let p = CompiledProgram { funcs: vec![f], strings: vec![], structs: vec![], enums: vec![], report: SuperoptReport::default() };
+    assert!(golda::oracle_vm::PreparedProgram::with_region(&p, "f", (0, 1), &[]).is_err());
 }
