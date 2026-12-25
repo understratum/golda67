@@ -197,6 +197,21 @@ PATHS = {
  'SCHED_RR_GET_INTERVAL': ('W', 'std.os.sched_rr_get_interval (validated Timespec, EINTR retry)', 'x86', 'Q'),
  'SCHED_GETATTR': ('W', 'std.os.sched_getattr (56-byte request flags=0; sign-extended i32 nice; returned SCHED_FLAG_ALL flags accepted, unknown bits -EIO; reported size 48..56; EINTR retry)', 'x86', 'Q'),
  'CAPGET': ('W', 'std.os.capget (version 3, 64 capabilities, EINTR retry)', 'x86', 'Q'),
+ 'RT_SIGPROCMASK': ('W', 'std.os.sigprocmask (SigHow closed set, private 8-byte oset staging, no EINTR restart)', 'x86', 'T15'),
+ 'RT_SIGPENDING': ('W', 'std.os.sigpending (private 8-byte pending decode, no EINTR path)', 'x86', 'T15'),
+ 'RT_SIGSUSPEND': ('W', 'std.os.sigsuspend (temporary mask swap, -EINTR published as Ok(0), never restarted)', 'x86', 'T15'),
+ 'RT_SIGTIMEDWAIT': ('W', 'std.os.sigtimedwait (consume Ok(n)/expiry Ok(0)/interrupt Err(-4), local Timespec domain)', 'x86', 'T15'),
+ 'RT_SIGQUEUEINFO': ('W', 'std.os.sigqueue (SI_QUEUE private siginfo with caller pid/uid identity, no restart)', 'x86', 'T15'),
+ 'RT_TGSIGQUEUEINFO': ('W', 'std.os.tgsigqueue (thread-directed SI_QUEUE, tgid/tid 1..INT_MAX, no restart)', 'x86', 'T15'),
+ 'TGKILL': ('W', 'std.os.tgkill (thread-directed send, tgid/tid 1..INT_MAX, EPERM surfaces, no restart)', 'x86', 'T15'),
+ 'SIGNALFD4': ('W', 'std.os.signalfd (SFD_CLOEXEC always, closed SFD_NONBLOCK choice, private mask staging)', 'x86', 'T15'),
+ 'PSELECT6': ('W', 'std.os.pselect (64 descriptors, closed interest, atomic mask swap, local 416-byte staging)', 'x86', 'T15'),
+ 'WAITID': ('W', 'std.os.waitid (closed WaitTarget/WaitFlags, private 128-byte infop decode, ECHILD surfaces)', 'x86', 'T15'),
+ 'SCHED_YIELD': ('W', 'std.os.sched_yield (kernel returns 0; no EINTR path)', 'x86', 'T15'),
+ 'SCHED_SETPARAM': ('W', 'std.os.sched_setparam (priority 0..99 local domain, per-policy kernel rule surfaces)', 'x86', 'T15'),
+ 'SCHED_SETSCHEDULER': ('W', 'std.os.sched_setscheduler (SchedPolicy closed set, EPERM surfaces, no restart)', 'x86', 'T15'),
+ 'SCHED_SETAFFINITY': ('W', 'std.os.sched_setaffinity (bounded CPU list, EINVAL/ESRCH surface, no restart)', 'x86', 'T15'),
+ 'SCHED_SETATTR': ('W', 'std.os.sched_setattr (versioned SchedAttr, size/flags validated, private staging)', 'x86', 'T15'),
 }
 
 # Restricted families are explicitly out of the current facade. These are
@@ -299,7 +314,7 @@ runtime-тестов до реализации; их contracts и evidence пр�
 `tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
 `tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;
 **P** `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs`;
-**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **T10** `tests/linux_alloc_time_stage10_tests.rs`; **T13** `tests/linux_vector_io_stage13_tests.rs`; **T16** `tests/linux_xattr_msg_tests.rs`; **T14** `tests/linux_paths_meta_tests.rs`, `tests/linux_process_time_stage14_tests.rs`; **Q** `tests/linux_sysinfo_sched_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
+**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **T10** `tests/linux_alloc_time_stage10_tests.rs`; **T13** `tests/linux_vector_io_stage13_tests.rs`; **T16** `tests/linux_xattr_msg_tests.rs`; **T14** `tests/linux_paths_meta_tests.rs`, `tests/linux_process_time_stage14_tests.rs`; **T15** `tests/linux_signal_wait_sched_tests.rs`; **Q** `tests/linux_sysinfo_sched_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
 **A** `tests/allocator_runtime_tests.rs`; **S** `src/par_threads_x86.rs`,
 `src/async_scheduler_x86.rs`, `tests/scheduler_runtime_regression_tests.rs`;
 **X** `src/codegen_x86_64.rs`, `tests/host_runtime_tests.rs`; **B**

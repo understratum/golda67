@@ -85,11 +85,22 @@ NAMES = {
     145: 'sched_getscheduler', 146: 'sched_get_priority_max',
     147: 'sched_get_priority_min', 148: 'sched_rr_get_interval',
     252: 'ioprio_get', 309: 'getcpu', 315: 'sched_getattr', 125: 'capget',
+    # Stage-14 std.os signal/wait/sched-control ops.
+    14: 'sigprocmask', 24: 'sched_yield', 127: 'sigpending',
+    128: 'sigtimedwait', 129: 'sigqueue', 130: 'sigsuspend',
+    142: 'sched_setparam', 144: 'sched_setscheduler',
+    203: 'sched_setaffinity', 234: 'tgkill', 247: 'waitid',
+    270: 'pselect', 289: 'signalfd', 297: 'tgsigqueue',
+    314: 'sched_setattr',
 }
 # Register holding the (helper-staged) kernel record for poke mode.
 BUFFER_REG = {
     309: 'rdi', 99: 'rdi', 100: 'rdi',
     143: 'rsi', 148: 'rsi', 315: 'rsi', 125: 'rsi',
+    # Stage-14 helpers that stage a private record the kernel writes:
+    # sigprocmask oset (arg3), pselect readfds (arg2), waitid infop (arg3),
+    # sched_setaffinity mask (arg3), sched_setattr attr (arg2).
+    14: 'rdx', 270: 'rsi', 247: 'rdx', 203: 'rdx', 314: 'rsi',
 }
 
 args = sys.argv[1:]
@@ -275,6 +286,37 @@ try:
         assert all(r[0] in (0, 1, 2, 3, 5, 6) for r in observed)
     elif target == 125:  # capget(header=rdi, data=rsi)
         assert all(r[0] > 0 and r[1] > 0 for r in observed)
+    elif target == 14:  # rt_sigprocmask(how=rdi, nset=rsi, oset=rdx, size=r10)
+        assert all(r[0] in (0, 1, 2) and r[1] > 0 and r[2] > 0 for r in observed)
+        assert all(r[3] == 8 for r in observed)
+    elif target in (127, 130):  # rt_sigpending/set: uset/unewset=rdi, size=rsi=8
+        assert all(r[0] > 0 and r[1] == 8 for r in observed)
+    elif target == 128:  # rt_sigtimedwait(uthese=rdi, uinfo=rsi, uts=rdx, size=r10)
+        assert all(r[0] > 0 and r[3] == 8 for r in observed)
+    elif target == 129:  # rt_sigqueueinfo(pid=rdi, sig=rsi, uinfo=rdx)
+        assert all(0 < r[0] <= INT_MAX and r[1] in range(1, 65) and r[2] > 0 for r in observed)
+    elif target == 297:  # rt_tgsigqueueinfo(tgid=rdi, pid=rsi, sig=rdx, uinfo=r10)
+        assert all(0 < r[0] <= INT_MAX and 0 < r[1] <= INT_MAX for r in observed)
+        assert all(r[2] in range(1, 65) and r[3] > 0 for r in observed)
+    elif target == 234:  # tgkill(tgid=rdi, pid=rsi, sig=rdx)
+        assert all(0 < r[0] <= INT_MAX and 0 < r[1] <= INT_MAX for r in observed)
+        assert all(r[2] in range(1, 65) for r in observed)
+    elif target == 247:  # waitid(idtype=rdi, idp=rsi, infop=rdx, options=r8)
+        assert all(r[0] == 0 and r[1] > 0 and r[2] > 0 and r[4] == 0 for r in observed)
+    elif target == 270:  # pselect(nfds=rdi, in=rsi, out=rdx, exc=r10, ts=r8, mask=r9)
+        assert all(r[0] >= 0 for r in observed)
+        assert all(r[4] > 0 and r[5] > 0 for r in observed)
+    elif target == 289:  # signalfd(fd=rdi=-1, mask=rsi, size=rdx=8, flags=r10)
+        assert all(r[0] == 0xFFFFFFFFFFFFFFFF for r in observed)
+        assert all(r[1] > 0 and r[2] == 8 for r in observed)
+        assert all(r[3] in (0x80000, 0x80800) for r in observed)
+    elif target in (142, 144):  # sched_setparam/setscheduler(pid=rdi, ...)
+        assert all(r[0] <= INT_MAX and r[1] > 0 for r in observed)
+    elif target == 314:  # sched_setattr(pid=rdi, attr=rsi, size=rdx=56, flags=r10=0)
+        assert all(r[0] <= INT_MAX and r[1] > 0 for r in observed)
+        assert all(r[2] == 56 and r[3] == 0 for r in observed)
+    elif target == 203:  # sched_setaffinity(pid=rdi, size=rsi, mask=rdx)
+        assert all(r[0] <= INT_MAX and r[2] > 0 for r in observed)
     with open(report, 'w', encoding='utf-8') as output:
         json.dump({'calls': counts, 'injected': injected, 'exit': code}, output)
     sys.exit(code if code >= 0 else 128 - code)

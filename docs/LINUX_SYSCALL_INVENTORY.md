@@ -77,7 +77,7 @@ runtime-тестов до реализации; их contracts и evidence пр�
 `tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
 `tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;
 **P** `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs`;
-**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **T10** `tests/linux_alloc_time_stage10_tests.rs`; **T13** `tests/linux_vector_io_stage13_tests.rs`; **T16** `tests/linux_xattr_msg_tests.rs`; **T14** `tests/linux_paths_meta_tests.rs`, `tests/linux_process_time_stage14_tests.rs`; **Q** `tests/linux_sysinfo_sched_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
+**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **T10** `tests/linux_alloc_time_stage10_tests.rs`; **T13** `tests/linux_vector_io_stage13_tests.rs`; **T16** `tests/linux_xattr_msg_tests.rs`; **T14** `tests/linux_paths_meta_tests.rs`, `tests/linux_process_time_stage14_tests.rs`; **T15** `tests/linux_signal_wait_sched_tests.rs`; **Q** `tests/linux_sysinfo_sched_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
 **A** `tests/allocator_runtime_tests.rs`; **S** `src/par_threads_x86.rs`,
 `src/async_scheduler_x86.rs`, `tests/scheduler_runtime_regression_tests.rs`;
 **X** `src/codegen_x86_64.rs`, `tests/host_runtime_tests.rs`; **B**
@@ -355,7 +355,7 @@ ABI или ветка была протестирована. Детальные 
 | `PROCESS_MRELEASE` | 448 | 448 | 448 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `PROCESS_VM_READV` | 310 | 270 | 270 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `PROCESS_VM_WRITEV` | 311 | 271 | 271 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
-| `PSELECT6` | 270 | 72 | 72 | P | Readiness: bounded descriptor sets, signal-mask and timeout ownership | — | design |
+| `PSELECT6` | 270 | 72 | 72 | W | std.os.pselect (64 descriptors, closed interest, atomic mask swap, local 416-byte staging) | x86 | T15 |
 | `PTRACE` | 101 | 117 | 117 | D | Нет общего API: управление и память другого процесса | — | policy |
 | `PUTPMSG` | 182 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `PWRITE64` | 18 | 68 | 68 | W | std.os.pwrite, checked byte slice | x86 | FD |
@@ -384,13 +384,13 @@ ABI или ветка была протестирована. Детальные 
 | `RMDIR` | 84 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.fs.remove supports directory removal via unlinkat | — | design |
 | `RSEQ` | 334 | 293 | 293 | D | Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts | — | design |
 | `RT_SIGACTION` | 13 | 134 | 134 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
-| `RT_SIGPENDING` | 127 | 136 | 136 | P | Signal operations: typed masks/process identity and async-signal safety | — | design |
-| `RT_SIGPROCMASK` | 14 | 135 | 135 | P | Signal operations: typed masks/process identity and async-signal safety | — | design |
-| `RT_SIGQUEUEINFO` | 129 | 138 | 138 | P | Signal operations: typed masks/process identity and async-signal safety | — | design |
+| `RT_SIGPENDING` | 127 | 136 | 136 | W | std.os.sigpending (private 8-byte pending decode, no EINTR path) | x86 | T15 |
+| `RT_SIGPROCMASK` | 14 | 135 | 135 | W | std.os.sigprocmask (SigHow closed set, private 8-byte oset staging, no EINTR restart) | x86 | T15 |
+| `RT_SIGQUEUEINFO` | 129 | 138 | 138 | W | std.os.sigqueue (SI_QUEUE private siginfo with caller pid/uid identity, no restart) | x86 | T15 |
 | `RT_SIGRETURN` | 15 | 139 | 139 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
-| `RT_SIGSUSPEND` | 130 | 133 | 133 | P | Signal operations: typed masks/process identity and async-signal safety | — | design |
-| `RT_SIGTIMEDWAIT` | 128 | 137 | 137 | P | Signal operations: typed masks/process identity and async-signal safety | — | design |
-| `RT_TGSIGQUEUEINFO` | 297 | 240 | 240 | P | Signal operations: typed masks/process identity and async-signal safety | — | design |
+| `RT_SIGSUSPEND` | 130 | 133 | 133 | W | std.os.sigsuspend (temporary mask swap, -EINTR published as Ok(0), never restarted) | x86 | T15 |
+| `RT_SIGTIMEDWAIT` | 128 | 137 | 137 | W | std.os.sigtimedwait (consume Ok(n)/expiry Ok(0)/interrupt Err(-4), local Timespec domain) | x86 | T15 |
+| `RT_TGSIGQUEUEINFO` | 297 | 240 | 240 | W | std.os.tgsigqueue (thread-directed SI_QUEUE, tgid/tid 1..INT_MAX, no restart) | x86 | T15 |
 | `SCHED_GETAFFINITY` | 204 | 123 | 123 | I | scheduler worker count | x86 | S |
 | `SCHED_GETATTR` | 315 | 275 | 275 | W | std.os.sched_getattr (56-byte request flags=0; sign-extended i32 nice; returned SCHED_FLAG_ALL flags accepted, unknown bits -EIO; reported size 48..56; EINTR retry) | x86 | Q |
 | `SCHED_GETPARAM` | 143 | 121 | 121 | W | std.os.sched_getparam (4-byte priority record, private staging, EINTR retry) | x86 | Q |
@@ -398,11 +398,11 @@ ABI или ветка была протестирована. Детальные 
 | `SCHED_GET_PRIORITY_MAX` | 146 | 125 | 125 | W | std.os.sched_get_priority_max (SchedPolicy closed set, EINTR retry) | x86 | Q |
 | `SCHED_GET_PRIORITY_MIN` | 147 | 126 | 126 | W | std.os.sched_get_priority_min (SchedPolicy closed set, EINTR retry) | x86 | Q |
 | `SCHED_RR_GET_INTERVAL` | 148 | 127 | 127 | W | std.os.sched_rr_get_interval (validated Timespec, EINTR retry) | x86 | Q |
-| `SCHED_SETAFFINITY` | 203 | 122 | 122 | P | Scheduler setters/affinity: typed policies, bounded CPU sets and permission errors (stage-11 read-only getters are implemented) | — | design |
-| `SCHED_SETATTR` | 314 | 274 | 274 | P | Scheduler setters/affinity: typed policies, bounded CPU sets and permission errors (stage-11 read-only getters are implemented) | — | design |
-| `SCHED_SETPARAM` | 142 | 118 | 118 | P | Scheduler setters/affinity: typed policies, bounded CPU sets and permission errors (stage-11 read-only getters are implemented) | — | design |
-| `SCHED_SETSCHEDULER` | 144 | 119 | 119 | P | Scheduler setters/affinity: typed policies, bounded CPU sets and permission errors (stage-11 read-only getters are implemented) | — | design |
-| `SCHED_YIELD` | 24 | 124 | 124 | P | Scheduler setters/affinity: typed policies, bounded CPU sets and permission errors (stage-11 read-only getters are implemented) | — | design |
+| `SCHED_SETAFFINITY` | 203 | 122 | 122 | W | std.os.sched_setaffinity (bounded CPU list, EINVAL/ESRCH surface, no restart) | x86 | T15 |
+| `SCHED_SETATTR` | 314 | 274 | 274 | W | std.os.sched_setattr (versioned SchedAttr, size/flags validated, private staging) | x86 | T15 |
+| `SCHED_SETPARAM` | 142 | 118 | 118 | W | std.os.sched_setparam (priority 0..99 local domain, per-policy kernel rule surfaces) | x86 | T15 |
+| `SCHED_SETSCHEDULER` | 144 | 119 | 119 | W | std.os.sched_setscheduler (SchedPolicy closed set, EPERM surfaces, no restart) | x86 | T15 |
+| `SCHED_YIELD` | 24 | 124 | 124 | W | std.os.sched_yield (kernel returns 0; no EINTR path) | x86 | T15 |
 | `SECCOMP` | 317 | 277 | 277 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `SECURITY` | 185 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `SELECT` | 23 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.poll_many is a bounded readiness alternative, not select semantics | — | design |
@@ -446,7 +446,7 @@ ABI или ветка была протестирована. Детальные 
 | `SHUTDOWN` | 48 | 210 | 210 | W | std.os.socket_shutdown (closed direction) | x86 | N |
 | `SIGALTSTACK` | 131 | 132 | 132 | D | Process-wide signal/clock state or callback ABI not safely modeled | — | design |
 | `SIGNALFD` | 282 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement); No wrapper; prefer future CLOEXEC signalfd4 design | — | design |
-| `SIGNALFD4` | 289 | 74 | 74 | P | Signal operations: typed masks/process identity and async-signal safety | — | design |
+| `SIGNALFD4` | 289 | 74 | 74 | W | std.os.signalfd (SFD_CLOEXEC always, closed SFD_NONBLOCK choice, private mask staging) | x86 | T15 |
 | `SOCKET` | 41 | 198 | 198 | W | std.os.socket_open/socket_open_ipv6 (IPv4/IPv6 stream/datagram) | x86 | N |
 | `SOCKETPAIR` | 53 | 199 | 199 | W | std.os.socket_pair (Unix stream) | x86 | N |
 | `SPLICE` | 275 | 76 | 76 | W | std.os.splice (SpliceOff Advance/At explicit input offset; output advances, input never does with At; SpliceFlags 1/2/4; no EINTR restart) | x86 | T13 |
@@ -464,7 +464,7 @@ ABI или ветка была протестирована. Детальные 
 | `SYSINFO` | 99 | 179 | 179 | W | std.os.sysinfo (fixed 112-byte record, private staging, EINTR retry) | x86 | Q |
 | `SYSLOG` | 103 | 116 | 116 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `TEE` | 276 | 77 | 77 | W | std.os.tee (pipe-to-pipe copy without consuming the source; TeeFlags 2/4; no EINTR restart) | x86 | T13 |
-| `TGKILL` | 234 | 131 | 131 | P | Signal operations: typed masks/process identity and async-signal safety | — | design |
+| `TGKILL` | 234 | 131 | 131 | W | std.os.tgkill (thread-directed send, tgid/tid 1..INT_MAX, EPERM surfaces, no restart) | x86 | T15 |
 | `TIME` | 201 | — | — | D | Legacy time interface: prefer typed clock and wait operations | — | design |
 | `TIMERFD_CREATE` | 283 | 85 | 85 | W | std.os.timerfd_open/timerfd_open_nonblocking (closed clock set) | x86 | I8 |
 | `TIMERFD_GETTIME` | 287 | 87 | 87 | W | std.os.timerfd_gettime (checked TimerValue) | x86 | I8 |
@@ -495,7 +495,7 @@ ABI или ветка была протестирована. Детальные 
 | `VMSPLICE` | 278 | 75 | 75 | W | std.os.vmsplice (single bounded readable slice into a pipe; VmspliceFlags 2/8; no EINTR restart) | x86 | T13 |
 | `VSERVER` | 236 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `WAIT4` | 61 | 260 | 260 | H | std.os.run; scheduler wait | x86 | P,S |
-| `WAITID` | 247 | 95 | 95 | P | Child lifecycle: owned child, exec failure, reap and cancellation contract | — | design |
+| `WAITID` | 247 | 95 | 95 | W | std.os.waitid (closed WaitTarget/WaitFlags, private 128-byte infop decode, ECHILD surfaces) | x86 | T15 |
 | `WRITE` | 1 | 64 | 64 | W | std.os.write_some/write_all/memfd_write; std.fs.host_write; eventfd_write; print; process pipe | x86 + backend print | F,P,N,B,I8 |
 | `WRITEV` | 20 | 66 | 66 | W | std.os.writev2, exactly two checked byte slices | x86 | FD |
 | `_SYSCTL` | 156 | — | — | D | x86 таблица помечает sys_ni_syscall; typed API нет; x86 UAPI table: sys_ni_syscall | — | policy |
