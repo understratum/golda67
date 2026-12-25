@@ -1453,6 +1453,47 @@ fn __std_os_clock_nanosleep(clock: Clock, nanoseconds: int) -> Result[int, int] 
     return Ok(r)
 }
 
+// Relative sleep via nanosleep(2): only a non-negative relative
+// duration; CLOCK_MONOTONIC-relative semantics are the kernel's.
+// EINTR is surfaced as Err(-4) without restart and without a
+// remaining-time output (the same contract as clock_nanosleep:
+// re-read the clock to measure elapsed time instead of retrying).
+fn __std_os_nanosleep(nanoseconds: int) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if nanoseconds < 0 { return Err(-22) }
+    if nanoseconds == 0 { return Ok(0) }
+    let r = linux_host_nanosleep(nanoseconds)
+    if r < 0 { return Err(r) }
+    return Ok(r)
+}
+// Closed membarrier command set with flags pinned to 0: the
+// CPU-targeted commands (MEMBARRIER_CMD_FLAG_CPU) are not exposed.
+// Query returns the kernel supported-command mask verbatim (unknown
+// future bits are preserved, not rejected); every other command
+// returns 0 on success, and a fabricated nonzero success is a shape
+// failure (-EIO) because the private staging holds no buffers.
+enum MembarrierCmd { Query, Global, GlobalExpedited, RegisterGlobalExpedited, Private, PrivateExpedited, RegisterPrivateExpedited, PrivateExpeditedSyncCore, RegisterPrivateExpeditedSyncCore, PrivateExpeditedRseq, RegisterPrivateExpeditedRseq }
+fn __std_os_membarrier(command: MembarrierCmd) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    let cmd = match command {
+        MembarrierCmd::Query => 0,
+        MembarrierCmd::Global => 1,
+        MembarrierCmd::GlobalExpedited => 2,
+        MembarrierCmd::RegisterGlobalExpedited => 3,
+        MembarrierCmd::Private => 4,
+        MembarrierCmd::PrivateExpedited => 5,
+        MembarrierCmd::RegisterPrivateExpedited => 6,
+        MembarrierCmd::PrivateExpeditedSyncCore => 7,
+        MembarrierCmd::RegisterPrivateExpeditedSyncCore => 8,
+        MembarrierCmd::PrivateExpeditedRseq => 9,
+        MembarrierCmd::RegisterPrivateExpeditedRseq => 10,
+    }
+    let r = linux_host_membarrier(cmd)
+    if r < 0 { return Err(r) }
+    if cmd != 0 and r != 0 { return Err(-5) }
+    return Ok(r)
+}
+
 // Bounded IPv4 client/server and local Unix-stream IPC subset. IPv4 addresses
 // are big-endian numeric values (127.0.0.1 == 0x7f000001); sockaddr_in is
 // constructed privately at the host boundary. SocketFd is not a linear owner.
@@ -1473,6 +1514,13 @@ struct Ipv6Endpoint { high: int, low: int, port: u16, scope_id: u32 }
 struct SocketRead { count: int, eof: int }
 struct DatagramRead4 { count: int, datagram_length: int, truncated: int, source: Ipv4Endpoint }
 struct DatagramRead6 { count: int, datagram_length: int, truncated: int, source: Ipv6Endpoint }
+// Closed MSG flag subsets (SpliceFlags-style bool structs). MSG_OOB,
+// MSG_PEEK-on-send, MSG_TRUNC-on-send, MSG_CMSG_CLOEXEC and every
+// ancillary-data path stay outside the subset: sendmsg/recvmsg here
+// never carry cmsg and never name an address.
+struct SendMsgFlags { dontwait: bool, nosignal: bool, confirm: bool, more: bool }
+struct RecvMsgFlags { dontwait: bool, peek: bool, waitall: bool, trunc: bool }
+struct MmsgRead { messages: int, first_length: int, second_length: int }
 enum EventFdMode { Counter, Semaphore }
 struct EventFd { value: int }
 // Strict ASCII numeric address parsers; no DNS, brackets, zone suffix or CIDR.
@@ -1859,6 +1907,78 @@ fn __std_os_socket_recv(socket: SocketFd, out: &mut [u8], offset: int, count: in
     // A zero-length receive cannot establish EOF, regardless of socket state.
     let eof = if count > 0 and received == 0 and socket.kind == SocketKind.Stream { 1 } else { 0 }
     return Ok(new SocketRead { count: received, eof: eof })
+}
+// Message-oriented transfers without ancillary data: msg_name is
+// NULL and msg_control/controllen are zero in a private msghdr built
+// at the host boundary, so only connected sockets are usable (an
+// unconnected datagram socket surfaces the kernel -EDESTADDRREQ).
+// Exactly two iovecs per message; short transfers are Ok(n) with the
+// transferred count, never silently completed. EINTR is retried in
+// the helper (-EINTR from the kernel means zero progress: for the
+// single-message forms nothing was transferred, and for the batch
+// forms the kernel reports a positive count instead whenever at
+// least one message moved). Ok(0) from recvmsg is ambiguous exactly
+// like recvmsg itself: stream EOF, a zero-length datagram, or zero
+// total buffer capacity.
+fn __std_os_socket_sendmsg(socket: SocketFd, first: &[u8], second: &[u8], flags: SendMsgFlags) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    let bits = (if flags.dontwait {64} else {0}) | (if flags.nosignal {16384} else {0}) | (if flags.confirm {2048} else {0}) | (if flags.more {32768} else {0})
+    let sent = linux_host_socket_sendmsg(socket.value, first, second, bits)
+    if sent < 0 { return Err(sent) }
+    if sent > len(first) + len(second) { return Err(-5) }
+    return Ok(sent)
+}
+fn __std_os_socket_recvmsg(socket: SocketFd, first: &mut [u8], second: &mut [u8], flags: RecvMsgFlags) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    let bits = (if flags.dontwait {64} else {0}) | (if flags.peek {2} else {0}) | (if flags.waitall {256} else {0}) | (if flags.trunc {32} else {0})
+    let received = linux_host_socket_recvmsg(socket.value, first, second, bits)
+    if received < 0 { return Err(received) }
+    if received > len(first) + len(second) { return Err(-5) }
+    return Ok(received)
+}
+// Batch forms move exactly two messages with one iovec each (the
+// host-call ABI carries at most seven register slots, so the batch
+// forms take one slice per message; use the single-message forms
+// for two-iovec transfers). sendmmsg returns the number of
+// messages sent (a short batch is Ok(n) with n < 2). recvmmsg
+// additionally publishes each message length: the flags word and
+// the two length words travel in one private 16-byte record whose
+// first word the facade pre-writes with the closed flag subset and
+// whose length words the helper zeroes before every attempt. The
+// published lengths are shape-checked against the destination
+// capacities; a count below 2 requires the unpublished lengths to
+// be zero.
+fn __std_os_socket_sendmmsg(socket: SocketFd, first: &[u8], second: &[u8], flags: SendMsgFlags) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    let bits = (if flags.dontwait {64} else {0}) | (if flags.nosignal {16384} else {0}) | (if flags.confirm {2048} else {0}) | (if flags.more {32768} else {0})
+    let sent = linux_host_socket_sendmmsg(socket.value, first, second, bits)
+    if sent < 0 { return Err(sent) }
+    if sent > 2 { return Err(-5) }
+    return Ok(sent)
+}
+fn __std_os_socket_recvmmsg(socket: SocketFd, first: &mut [u8], second: &mut [u8], flags: RecvMsgFlags) -> Result[MmsgRead, int] {
+    __std_os_linux_file_guard()
+    if socket.value < 0 or socket.value > 2147483647 { return Err(-22) }
+    let bits = (if flags.dontwait {64} else {0}) | (if flags.peek {2} else {0}) | (if flags.waitall {256} else {0}) | (if flags.trunc {32} else {0})
+    let mut record: [u8;16] = [u8(0);16]
+    record[0] = u8(bits & 255)
+    record[1] = u8((bits >> 8) & 255)
+    record[2] = u8((bits >> 16) & 255)
+    record[3] = u8((bits >> 24) & 255)
+    let received = linux_host_socket_recvmmsg(socket.value, first, second, &mut record)
+    if received < 0 { return Err(received) }
+    if received > 2 { return Err(-5) }
+    let first_length = i64(record[4]) | (i64(record[5]) << 8) | (i64(record[6]) << 16) | (i64(record[7]) << 24)
+    let second_length = i64(record[8]) | (i64(record[9]) << 8) | (i64(record[10]) << 16) | (i64(record[11]) << 24)
+    if first_length < 0 or second_length < 0 { return Err(-5) }
+    if first_length > len(first) { return Err(-5) }
+    if second_length > len(second) { return Err(-5) }
+    if received < 1 and first_length != 0 { return Err(-5) }
+    if received < 2 and second_length != 0 { return Err(-5) }
+    return Ok(new MmsgRead {messages:received, first_length:first_length, second_length:second_length})
 }
 // Direction is closed; shutdown changes the socket state but does not close FD.
 fn __std_os_socket_shutdown(socket: SocketFd, direction: SocketShutdown) -> Result[int, int] {
@@ -2769,6 +2889,121 @@ fn __std_os_xattr_list_next(data: &[u8], used: int, offset: int) -> Result[Xattr
     while end < used and data[end] != 0 {end = end + 1}
     if end == offset or end == used {return Err(-22)}
     return Ok(new XattrName {offset:offset,length:end-offset,next_offset:end+1})
+}
+
+// Pathname-based user-namespace extended attributes, mirroring the
+// descriptor forms above: paths are bounded (1..4095 bytes), names
+// keep the validated 6..255 user.* domain (enforced again at the
+// host boundary), value/list buffers stay bounded by the caller's
+// slice (kernel -ERANGE on a short buffer; a zero-length output is
+// the kernel size query and publishes nothing). get/list queries
+// retry EINTR in the helper; set/remove mutations never retry.
+// The l* forms operate on the link itself and never follow it.
+fn __std_os_xattr_path_get(path: &[u8], name: &[u8], output: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(path) < 1 or len(path) > 4095 {return Err(-22)}
+    // The path is copied into private storage before bytes_as_str: a Str view
+    // of a shared parameter would otherwise alias the output buffer object.
+    let mut pcopy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) {pcopy[clamp(i,0,4095)] = path[i]}
+    let pview: &[u8] = &pcopy
+    if len(name) < 6 or len(name) > 255 {return Err(-22)}
+    let mut copy: [u8;255] = [u8(0);255]
+    for i in 0..len(name) {copy[clamp(i,0,254)] = name[i]}
+    let view: &[u8] = &copy
+    let status = linux_host_xattr_path_get(bytes_as_str(pview.slice(0,len(path))), bytes_as_str(view.slice(0,len(name))), output)
+    if status < 0 {return Err(status)}
+    return Ok(status)
+}
+fn __std_os_xattr_lpath_get(path: &[u8], name: &[u8], output: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(path) < 1 or len(path) > 4095 {return Err(-22)}
+    // The path is copied into private storage before bytes_as_str: a Str view
+    // of a shared parameter would otherwise alias the output buffer object.
+    let mut pcopy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) {pcopy[clamp(i,0,4095)] = path[i]}
+    let pview: &[u8] = &pcopy
+    if len(name) < 6 or len(name) > 255 {return Err(-22)}
+    let mut copy: [u8;255] = [u8(0);255]
+    for i in 0..len(name) {copy[clamp(i,0,254)] = name[i]}
+    let view: &[u8] = &copy
+    let status = linux_host_xattr_lpath_get(bytes_as_str(pview.slice(0,len(path))), bytes_as_str(view.slice(0,len(name))), output)
+    if status < 0 {return Err(status)}
+    return Ok(status)
+}
+fn __std_os_xattr_path_set(path: &[u8], name: &[u8], value: &[u8], mode: XattrSetMode) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(path) < 1 or len(path) > 4095 {return Err(-22)}
+    // The path is copied into private storage before bytes_as_str: a Str view
+    // of a shared parameter would otherwise alias the output buffer object.
+    let mut pcopy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) {pcopy[clamp(i,0,4095)] = path[i]}
+    let pview: &[u8] = &pcopy
+    let flags = match mode { XattrSetMode::Upsert => 0, XattrSetMode::Create => 1, XattrSetMode::Replace => 2 }
+    let status = linux_host_xattr_path_set(bytes_as_str(pview.slice(0,len(path))), bytes_as_str(name), value, flags)
+    if status < 0 {return Err(status)}
+    return Ok(0)
+}
+fn __std_os_xattr_lpath_set(path: &[u8], name: &[u8], value: &[u8], mode: XattrSetMode) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(path) < 1 or len(path) > 4095 {return Err(-22)}
+    // The path is copied into private storage before bytes_as_str: a Str view
+    // of a shared parameter would otherwise alias the output buffer object.
+    let mut pcopy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) {pcopy[clamp(i,0,4095)] = path[i]}
+    let pview: &[u8] = &pcopy
+    let flags = match mode { XattrSetMode::Upsert => 0, XattrSetMode::Create => 1, XattrSetMode::Replace => 2 }
+    let status = linux_host_xattr_lpath_set(bytes_as_str(pview.slice(0,len(path))), bytes_as_str(name), value, flags)
+    if status < 0 {return Err(status)}
+    return Ok(0)
+}
+fn __std_os_xattr_path_list(path: &[u8], output: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(path) < 1 or len(path) > 4095 {return Err(-22)}
+    // The path is copied into private storage before bytes_as_str: a Str view
+    // of a shared parameter would otherwise alias the output buffer object.
+    let mut pcopy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) {pcopy[clamp(i,0,4095)] = path[i]}
+    let pview: &[u8] = &pcopy
+    let status = linux_host_xattr_path_list(bytes_as_str(pview.slice(0,len(path))), output)
+    if status < 0 {return Err(status)}
+    return Ok(status)
+}
+fn __std_os_xattr_lpath_list(path: &[u8], output: &mut [u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(path) < 1 or len(path) > 4095 {return Err(-22)}
+    // The path is copied into private storage before bytes_as_str: a Str view
+    // of a shared parameter would otherwise alias the output buffer object.
+    let mut pcopy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) {pcopy[clamp(i,0,4095)] = path[i]}
+    let pview: &[u8] = &pcopy
+    let status = linux_host_xattr_lpath_list(bytes_as_str(pview.slice(0,len(path))), output)
+    if status < 0 {return Err(status)}
+    return Ok(status)
+}
+fn __std_os_xattr_path_remove(path: &[u8], name: &[u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(path) < 1 or len(path) > 4095 {return Err(-22)}
+    // The path is copied into private storage before bytes_as_str: a Str view
+    // of a shared parameter would otherwise alias the output buffer object.
+    let mut pcopy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) {pcopy[clamp(i,0,4095)] = path[i]}
+    let pview: &[u8] = &pcopy
+    let status = linux_host_xattr_path_remove(bytes_as_str(pview.slice(0,len(path))), bytes_as_str(name))
+    if status < 0 {return Err(status)}
+    return Ok(0)
+}
+fn __std_os_xattr_lpath_remove(path: &[u8], name: &[u8]) -> Result[int, int] {
+    __std_os_linux_file_guard()
+    if len(path) < 1 or len(path) > 4095 {return Err(-22)}
+    // The path is copied into private storage before bytes_as_str: a Str view
+    // of a shared parameter would otherwise alias the output buffer object.
+    let mut pcopy: [u8;4096] = [u8(0);4096]
+    for i in 0..len(path) {pcopy[clamp(i,0,4095)] = path[i]}
+    let pview: &[u8] = &pcopy
+    let status = linux_host_xattr_lpath_remove(bytes_as_str(pview.slice(0,len(path))), bytes_as_str(name))
+    if status < 0 {return Err(status)}
+    return Ok(0)
 }
 
 // Inotify descriptors and watch numbers are copyable values, not linear owners.

@@ -943,6 +943,367 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.label("invoke");c.b(&[0xb8,196,0,0,0,0x0f,0x05,0x48,0x83,0xf8,0xfc]);c.branch(&[0x0f,0x84],"invoke");c.b(&[0xc3]);
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
         }
+        "__rt_host_xattr_path_get" => {
+            // rdi=path ptr/len, rdx=name ptr/len, r8=out ptr/len (getxattr).
+            // Private NUL-terminated stack copies of path (4096B) and name
+            // (256B); validated path 1..4095, name 6..255 user.*, output
+            // <=65536 before any copy. All syscall arguments are reloaded
+            // from saved slots at invoke (size in r10, the 4th syscall
+            // argument register), so the EINTR retry is self-contained.
+            c.b(&[72,133,246]); // test   rsi,rsi
+            c.branch(&[0x0f,0x84],"invalid"); // je     f0 <invalid>
+            c.b(&[72,129,254,255,15,0,0]); // cmp    rsi,0xfff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     f0 <invalid>
+            c.b(&[72,131,249,6]); // cmp    rcx,0x6
+            c.branch(&[0x0f,0x82],"invalid"); // jb     f0 <invalid>
+            c.b(&[72,129,249,255,0,0,0]); // cmp    rcx,0xff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     f0 <invalid>
+            c.b(&[129,58,117,115,101,114]); // cmp    DWORD PTR [rdx],0x72657375
+            c.branch(&[0x0f,0x85],"invalid"); // jne    f0 <invalid>
+            c.b(&[128,122,4,46]); // cmp    BYTE PTR [rdx+0x4],0x2e
+            c.branch(&[0x0f,0x85],"invalid"); // jne    f0 <invalid>
+            c.b(&[73,129,249,0,0,1,0]); // cmp    r9,0x10000
+            c.branch(&[0x0f,0x87],"invalid"); // ja     f0 <invalid>
+            c.b(&[72,129,236,64,17,0,0]); // sub    rsp,0x1140
+            c.b(&[72,137,188,36,0,17,0,0]); // mov    QWORD PTR [rsp+0x1100],rdi
+            c.b(&[72,137,180,36,8,17,0,0]); // mov    QWORD PTR [rsp+0x1108],rsi
+            c.b(&[72,137,148,36,16,17,0,0]); // mov    QWORD PTR [rsp+0x1110],rdx
+            c.b(&[72,137,140,36,24,17,0,0]); // mov    QWORD PTR [rsp+0x1118],rcx
+            c.b(&[76,137,132,36,32,17,0,0]); // mov    QWORD PTR [rsp+0x1120],r8
+            c.b(&[76,137,140,36,40,17,0,0]); // mov    QWORD PTR [rsp+0x1128],r9
+            c.b(&[72,139,180,36,0,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1100]
+            c.b(&[72,139,140,36,8,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1108]
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.b(&[72,139,180,36,16,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1110]
+            c.b(&[72,139,140,36,24,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1118]
+            c.b(&[72,141,60,36]); // lea    rdi,[rsp]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.label("invoke");
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[72,141,52,36]); // lea    rsi,[rsp]
+            c.b(&[72,139,148,36,32,17,0,0]); // mov    rdx,QWORD PTR [rsp+0x1120]
+            c.b(&[76,139,148,36,40,17,0,0]); // mov    r10,QWORD PTR [rsp+0x1128]
+            c.b(&[184,191,0,0,0]); // mov    eax,0xbf
+            c.b(&[15,5]); // syscall
+            c.b(&[72,131,248,252]); // cmp    rax,0xfffffffffffffffc
+            c.branch(&[0x0f,0x84],"invoke"); // je     bf <invoke>
+            c.b(&[72,129,196,64,17,0,0]); // add    rsp,0x1140
+            c.b(&[195]); // ret
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
+        "__rt_host_xattr_lpath_get" => {
+            // lgetxattr twin of __rt_host_xattr_path_get (link itself).
+            c.b(&[72,133,246]); // test   rsi,rsi
+            c.branch(&[0x0f,0x84],"invalid"); // je     f0 <invalid>
+            c.b(&[72,129,254,255,15,0,0]); // cmp    rsi,0xfff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     f0 <invalid>
+            c.b(&[72,131,249,6]); // cmp    rcx,0x6
+            c.branch(&[0x0f,0x82],"invalid"); // jb     f0 <invalid>
+            c.b(&[72,129,249,255,0,0,0]); // cmp    rcx,0xff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     f0 <invalid>
+            c.b(&[129,58,117,115,101,114]); // cmp    DWORD PTR [rdx],0x72657375
+            c.branch(&[0x0f,0x85],"invalid"); // jne    f0 <invalid>
+            c.b(&[128,122,4,46]); // cmp    BYTE PTR [rdx+0x4],0x2e
+            c.branch(&[0x0f,0x85],"invalid"); // jne    f0 <invalid>
+            c.b(&[73,129,249,0,0,1,0]); // cmp    r9,0x10000
+            c.branch(&[0x0f,0x87],"invalid"); // ja     f0 <invalid>
+            c.b(&[72,129,236,64,17,0,0]); // sub    rsp,0x1140
+            c.b(&[72,137,188,36,0,17,0,0]); // mov    QWORD PTR [rsp+0x1100],rdi
+            c.b(&[72,137,180,36,8,17,0,0]); // mov    QWORD PTR [rsp+0x1108],rsi
+            c.b(&[72,137,148,36,16,17,0,0]); // mov    QWORD PTR [rsp+0x1110],rdx
+            c.b(&[72,137,140,36,24,17,0,0]); // mov    QWORD PTR [rsp+0x1118],rcx
+            c.b(&[76,137,132,36,32,17,0,0]); // mov    QWORD PTR [rsp+0x1120],r8
+            c.b(&[76,137,140,36,40,17,0,0]); // mov    QWORD PTR [rsp+0x1128],r9
+            c.b(&[72,139,180,36,0,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1100]
+            c.b(&[72,139,140,36,8,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1108]
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.b(&[72,139,180,36,16,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1110]
+            c.b(&[72,139,140,36,24,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1118]
+            c.b(&[72,141,60,36]); // lea    rdi,[rsp]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.label("invoke");
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[72,141,52,36]); // lea    rsi,[rsp]
+            c.b(&[72,139,148,36,32,17,0,0]); // mov    rdx,QWORD PTR [rsp+0x1120]
+            c.b(&[76,139,148,36,40,17,0,0]); // mov    r10,QWORD PTR [rsp+0x1128]
+            c.b(&[184,192,0,0,0]); // mov    eax,0xc0
+            c.b(&[15,5]); // syscall
+            c.b(&[72,131,248,252]); // cmp    rax,0xfffffffffffffffc
+            c.branch(&[0x0f,0x84],"invoke"); // je     bf <invoke>
+            c.b(&[72,129,196,64,17,0,0]); // add    rsp,0x1140
+            c.b(&[195]); // ret
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
+        "__rt_host_xattr_path_set" => {
+            // rdi=path ptr/len, rdx=name ptr/len, r8=value ptr/len,
+            // r10=closed mode flags 0..=2 (setxattr). Mutation: never
+            // retried, so an interrupted request stays observable.
+            c.b(&[72,133,246]); // test   rsi,rsi
+            c.branch(&[0x0f,0x84],"invalid"); // je     107 <invalid>
+            c.b(&[72,129,254,255,15,0,0]); // cmp    rsi,0xfff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     107 <invalid>
+            c.b(&[72,131,249,6]); // cmp    rcx,0x6
+            c.branch(&[0x0f,0x82],"invalid"); // jb     107 <invalid>
+            c.b(&[72,129,249,255,0,0,0]); // cmp    rcx,0xff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     107 <invalid>
+            c.b(&[129,58,117,115,101,114]); // cmp    DWORD PTR [rdx],0x72657375
+            c.branch(&[0x0f,0x85],"invalid"); // jne    107 <invalid>
+            c.b(&[128,122,4,46]); // cmp    BYTE PTR [rdx+0x4],0x2e
+            c.branch(&[0x0f,0x85],"invalid"); // jne    107 <invalid>
+            c.b(&[73,129,249,0,0,1,0]); // cmp    r9,0x10000
+            c.branch(&[0x0f,0x87],"invalid"); // ja     107 <invalid>
+            c.b(&[76,137,208]); // mov    rax,r10
+            c.b(&[72,131,248,2]); // cmp    rax,0x2
+            c.branch(&[0x0f,0x87],"invalid"); // ja     107 <invalid>
+            c.b(&[72,129,236,64,17,0,0]); // sub    rsp,0x1140
+            c.b(&[72,137,188,36,0,17,0,0]); // mov    QWORD PTR [rsp+0x1100],rdi
+            c.b(&[72,137,180,36,8,17,0,0]); // mov    QWORD PTR [rsp+0x1108],rsi
+            c.b(&[72,137,148,36,16,17,0,0]); // mov    QWORD PTR [rsp+0x1110],rdx
+            c.b(&[72,137,140,36,24,17,0,0]); // mov    QWORD PTR [rsp+0x1118],rcx
+            c.b(&[76,137,132,36,32,17,0,0]); // mov    QWORD PTR [rsp+0x1120],r8
+            c.b(&[76,137,140,36,40,17,0,0]); // mov    QWORD PTR [rsp+0x1128],r9
+            c.b(&[72,137,132,36,48,17,0,0]); // mov    QWORD PTR [rsp+0x1130],rax
+            c.b(&[72,139,180,36,0,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1100]
+            c.b(&[72,139,140,36,8,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1108]
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.b(&[72,139,180,36,16,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1110]
+            c.b(&[72,139,140,36,24,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1118]
+            c.b(&[72,141,60,36]); // lea    rdi,[rsp]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[72,141,52,36]); // lea    rsi,[rsp]
+            c.b(&[72,139,148,36,32,17,0,0]); // mov    rdx,QWORD PTR [rsp+0x1120]
+            c.b(&[76,139,148,36,40,17,0,0]); // mov    r10,QWORD PTR [rsp+0x1128]
+            c.b(&[76,139,132,36,48,17,0,0]); // mov    r8,QWORD PTR [rsp+0x1130]
+            c.b(&[184,188,0,0,0]); // mov    eax,0xbc
+            c.b(&[15,5]); // syscall
+            c.b(&[72,129,196,64,17,0,0]); // add    rsp,0x1140
+            c.b(&[195]); // ret
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
+        "__rt_host_xattr_lpath_set" => {
+            // lsetxattr twin of __rt_host_xattr_path_set.
+            c.b(&[72,133,246]); // test   rsi,rsi
+            c.branch(&[0x0f,0x84],"invalid"); // je     107 <invalid>
+            c.b(&[72,129,254,255,15,0,0]); // cmp    rsi,0xfff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     107 <invalid>
+            c.b(&[72,131,249,6]); // cmp    rcx,0x6
+            c.branch(&[0x0f,0x82],"invalid"); // jb     107 <invalid>
+            c.b(&[72,129,249,255,0,0,0]); // cmp    rcx,0xff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     107 <invalid>
+            c.b(&[129,58,117,115,101,114]); // cmp    DWORD PTR [rdx],0x72657375
+            c.branch(&[0x0f,0x85],"invalid"); // jne    107 <invalid>
+            c.b(&[128,122,4,46]); // cmp    BYTE PTR [rdx+0x4],0x2e
+            c.branch(&[0x0f,0x85],"invalid"); // jne    107 <invalid>
+            c.b(&[73,129,249,0,0,1,0]); // cmp    r9,0x10000
+            c.branch(&[0x0f,0x87],"invalid"); // ja     107 <invalid>
+            c.b(&[76,137,208]); // mov    rax,r10
+            c.b(&[72,131,248,2]); // cmp    rax,0x2
+            c.branch(&[0x0f,0x87],"invalid"); // ja     107 <invalid>
+            c.b(&[72,129,236,64,17,0,0]); // sub    rsp,0x1140
+            c.b(&[72,137,188,36,0,17,0,0]); // mov    QWORD PTR [rsp+0x1100],rdi
+            c.b(&[72,137,180,36,8,17,0,0]); // mov    QWORD PTR [rsp+0x1108],rsi
+            c.b(&[72,137,148,36,16,17,0,0]); // mov    QWORD PTR [rsp+0x1110],rdx
+            c.b(&[72,137,140,36,24,17,0,0]); // mov    QWORD PTR [rsp+0x1118],rcx
+            c.b(&[76,137,132,36,32,17,0,0]); // mov    QWORD PTR [rsp+0x1120],r8
+            c.b(&[76,137,140,36,40,17,0,0]); // mov    QWORD PTR [rsp+0x1128],r9
+            c.b(&[72,137,132,36,48,17,0,0]); // mov    QWORD PTR [rsp+0x1130],rax
+            c.b(&[72,139,180,36,0,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1100]
+            c.b(&[72,139,140,36,8,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1108]
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.b(&[72,139,180,36,16,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1110]
+            c.b(&[72,139,140,36,24,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1118]
+            c.b(&[72,141,60,36]); // lea    rdi,[rsp]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[72,141,52,36]); // lea    rsi,[rsp]
+            c.b(&[72,139,148,36,32,17,0,0]); // mov    rdx,QWORD PTR [rsp+0x1120]
+            c.b(&[76,139,148,36,40,17,0,0]); // mov    r10,QWORD PTR [rsp+0x1128]
+            c.b(&[76,139,132,36,48,17,0,0]); // mov    r8,QWORD PTR [rsp+0x1130]
+            c.b(&[184,189,0,0,0]); // mov    eax,0xbd
+            c.b(&[15,5]); // syscall
+            c.b(&[72,129,196,64,17,0,0]); // add    rsp,0x1140
+            c.b(&[195]); // ret
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
+        "__rt_host_xattr_path_list" => {
+            // rdi=path ptr/len, rdx=out ptr/len (listxattr). Zero output
+            // length is the kernel size query. EINTR retried like get.
+            c.b(&[72,133,246]); // test   rsi,rsi
+            c.branch(&[0x0f,0x84],"invalid"); // je     8d <invalid>
+            c.b(&[72,129,254,255,15,0,0]); // cmp    rsi,0xfff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     8d <invalid>
+            c.b(&[72,129,249,0,0,1,0]); // cmp    rcx,0x10000
+            c.branch(&[0x0f,0x87],"invalid"); // ja     8d <invalid>
+            c.b(&[72,129,236,64,17,0,0]); // sub    rsp,0x1140
+            c.b(&[72,137,188,36,0,17,0,0]); // mov    QWORD PTR [rsp+0x1100],rdi
+            c.b(&[72,137,180,36,8,17,0,0]); // mov    QWORD PTR [rsp+0x1108],rsi
+            c.b(&[72,137,148,36,32,17,0,0]); // mov    QWORD PTR [rsp+0x1120],rdx
+            c.b(&[72,137,140,36,40,17,0,0]); // mov    QWORD PTR [rsp+0x1128],rcx
+            c.b(&[72,139,180,36,0,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1100]
+            c.b(&[72,139,140,36,8,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1108]
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.label("invoke");
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[72,139,180,36,32,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1120]
+            c.b(&[72,139,148,36,40,17,0,0]); // mov    rdx,QWORD PTR [rsp+0x1128]
+            c.b(&[184,194,0,0,0]); // mov    eax,0xc2
+            c.b(&[15,5]); // syscall
+            c.b(&[72,131,248,252]); // cmp    rax,0xfffffffffffffffc
+            c.branch(&[0x0f,0x84],"invoke"); // je     60 <invoke>
+            c.b(&[72,129,196,64,17,0,0]); // add    rsp,0x1140
+            c.b(&[195]); // ret
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
+        "__rt_host_xattr_lpath_list" => {
+            // llistxattr twin of __rt_host_xattr_path_list.
+            c.b(&[72,133,246]); // test   rsi,rsi
+            c.branch(&[0x0f,0x84],"invalid"); // je     8d <invalid>
+            c.b(&[72,129,254,255,15,0,0]); // cmp    rsi,0xfff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     8d <invalid>
+            c.b(&[72,129,249,0,0,1,0]); // cmp    rcx,0x10000
+            c.branch(&[0x0f,0x87],"invalid"); // ja     8d <invalid>
+            c.b(&[72,129,236,64,17,0,0]); // sub    rsp,0x1140
+            c.b(&[72,137,188,36,0,17,0,0]); // mov    QWORD PTR [rsp+0x1100],rdi
+            c.b(&[72,137,180,36,8,17,0,0]); // mov    QWORD PTR [rsp+0x1108],rsi
+            c.b(&[72,137,148,36,32,17,0,0]); // mov    QWORD PTR [rsp+0x1120],rdx
+            c.b(&[72,137,140,36,40,17,0,0]); // mov    QWORD PTR [rsp+0x1128],rcx
+            c.b(&[72,139,180,36,0,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1100]
+            c.b(&[72,139,140,36,8,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1108]
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.label("invoke");
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[72,139,180,36,32,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1120]
+            c.b(&[72,139,148,36,40,17,0,0]); // mov    rdx,QWORD PTR [rsp+0x1128]
+            c.b(&[184,195,0,0,0]); // mov    eax,0xc3
+            c.b(&[15,5]); // syscall
+            c.b(&[72,131,248,252]); // cmp    rax,0xfffffffffffffffc
+            c.branch(&[0x0f,0x84],"invoke"); // je     60 <invoke>
+            c.b(&[72,129,196,64,17,0,0]); // add    rsp,0x1140
+            c.b(&[195]); // ret
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
+        "__rt_host_xattr_path_remove" => {
+            // rdi=path ptr/len, rdx=name ptr/len (removexattr). Mutation:
+            // never retried.
+            c.b(&[72,133,246]); // test   rsi,rsi
+            c.branch(&[0x0f,0x84],"invalid"); // je     b9 <invalid>
+            c.b(&[72,129,254,255,15,0,0]); // cmp    rsi,0xfff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     b9 <invalid>
+            c.b(&[72,131,249,6]); // cmp    rcx,0x6
+            c.branch(&[0x0f,0x82],"invalid"); // jb     b9 <invalid>
+            c.b(&[72,129,249,255,0,0,0]); // cmp    rcx,0xff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     b9 <invalid>
+            c.b(&[129,58,117,115,101,114]); // cmp    DWORD PTR [rdx],0x72657375
+            c.branch(&[0x0f,0x85],"invalid"); // jne    b9 <invalid>
+            c.b(&[128,122,4,46]); // cmp    BYTE PTR [rdx+0x4],0x2e
+            c.branch(&[0x0f,0x85],"invalid"); // jne    b9 <invalid>
+            c.b(&[72,129,236,64,17,0,0]); // sub    rsp,0x1140
+            c.b(&[72,137,188,36,0,17,0,0]); // mov    QWORD PTR [rsp+0x1100],rdi
+            c.b(&[72,137,180,36,8,17,0,0]); // mov    QWORD PTR [rsp+0x1108],rsi
+            c.b(&[72,137,148,36,16,17,0,0]); // mov    QWORD PTR [rsp+0x1110],rdx
+            c.b(&[72,137,140,36,24,17,0,0]); // mov    QWORD PTR [rsp+0x1118],rcx
+            c.b(&[72,139,180,36,0,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1100]
+            c.b(&[72,139,140,36,8,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1108]
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.b(&[72,139,180,36,16,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1110]
+            c.b(&[72,139,140,36,24,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1118]
+            c.b(&[72,141,60,36]); // lea    rdi,[rsp]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[72,141,52,36]); // lea    rsi,[rsp]
+            c.b(&[184,197,0,0,0]); // mov    eax,0xc5
+            c.b(&[15,5]); // syscall
+            c.b(&[72,129,196,64,17,0,0]); // add    rsp,0x1140
+            c.b(&[195]); // ret
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
+        "__rt_host_xattr_lpath_remove" => {
+            // lremovexattr twin of __rt_host_xattr_path_remove.
+            c.b(&[72,133,246]); // test   rsi,rsi
+            c.branch(&[0x0f,0x84],"invalid"); // je     b9 <invalid>
+            c.b(&[72,129,254,255,15,0,0]); // cmp    rsi,0xfff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     b9 <invalid>
+            c.b(&[72,131,249,6]); // cmp    rcx,0x6
+            c.branch(&[0x0f,0x82],"invalid"); // jb     b9 <invalid>
+            c.b(&[72,129,249,255,0,0,0]); // cmp    rcx,0xff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     b9 <invalid>
+            c.b(&[129,58,117,115,101,114]); // cmp    DWORD PTR [rdx],0x72657375
+            c.branch(&[0x0f,0x85],"invalid"); // jne    b9 <invalid>
+            c.b(&[128,122,4,46]); // cmp    BYTE PTR [rdx+0x4],0x2e
+            c.branch(&[0x0f,0x85],"invalid"); // jne    b9 <invalid>
+            c.b(&[72,129,236,64,17,0,0]); // sub    rsp,0x1140
+            c.b(&[72,137,188,36,0,17,0,0]); // mov    QWORD PTR [rsp+0x1100],rdi
+            c.b(&[72,137,180,36,8,17,0,0]); // mov    QWORD PTR [rsp+0x1108],rsi
+            c.b(&[72,137,148,36,16,17,0,0]); // mov    QWORD PTR [rsp+0x1110],rdx
+            c.b(&[72,137,140,36,24,17,0,0]); // mov    QWORD PTR [rsp+0x1118],rcx
+            c.b(&[72,139,180,36,0,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1100]
+            c.b(&[72,139,140,36,8,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1108]
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.b(&[72,139,180,36,16,17,0,0]); // mov    rsi,QWORD PTR [rsp+0x1110]
+            c.b(&[72,139,140,36,24,17,0,0]); // mov    rcx,QWORD PTR [rsp+0x1118]
+            c.b(&[72,141,60,36]); // lea    rdi,[rsp]
+            c.b(&[252]); // cld
+            c.b(&[243,164]); // rep movs BYTE PTR es:[rdi],BYTE PTR ds:[rsi]
+            c.b(&[198,7,0]); // mov    BYTE PTR [rdi],0x0
+            c.b(&[72,141,188,36,0,1,0,0]); // lea    rdi,[rsp+0x100]
+            c.b(&[72,141,52,36]); // lea    rsi,[rsp]
+            c.b(&[184,198,0,0,0]); // mov    eax,0xc6
+            c.b(&[15,5]); // syscall
+            c.b(&[72,129,196,64,17,0,0]); // add    rsp,0x1140
+            c.b(&[195]); // ret
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
         "__rt_host_inotify_open"=>{
             // One closed mode: nonblocking and close-on-exec at creation.
             c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x85],"invalid");
@@ -1337,6 +1698,55 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.b(&[0xb8,0xe6,0,0,0,0x0f,0x05]); // mov eax,230; syscall
             c.b(&[0x48,0x83,0xc4,16,0xc3]); // add rsp,16; ret
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]); // -22
+        },
+        "__rt_host_nanosleep" => {
+            // rdi=relative nanoseconds >=0. Private timespec built on the
+            // stack (sec=ns/1e9, nsec=ns%1e9), rem=NULL. EINTR surfaces
+            // without restart (same contract as clock_nanosleep);
+            c.b(&[72,133,255]); // test   rdi,rdi
+            c.branch(&[0x0f,0x88],"invalid"); // js     46 <invalid>
+            c.b(&[72,131,236,16]); // sub    rsp,0x10
+            c.b(&[72,137,248]); // mov    rax,rdi
+            c.b(&[49,210]); // xor    edx,edx
+            c.b(&[65,184,0,202,154,59]); // mov    r8d,0x3b9aca00
+            c.b(&[73,247,240]); // div    r8
+            c.b(&[72,137,4,36]); // mov    QWORD PTR [rsp],rax
+            c.b(&[72,137,84,36,8]); // mov    QWORD PTR [rsp+0x8],rdx
+            c.b(&[72,141,60,36]); // lea    rdi,[rsp]
+            c.b(&[49,246]); // xor    esi,esi
+            c.b(&[184,35,0,0,0]); // mov    eax,0x23
+            c.b(&[15,5]); // syscall
+            c.b(&[72,131,196,16]); // add    rsp,0x10
+            c.b(&[72,133,192]); // test   rax,rax
+            c.branch(&[0x0f,0x89],"done"); // jns    45 <done>
+            c.b(&[72,61,1,240,255,255]); // cmp    rax,0xfffffffffffff001
+            c.branch(&[0x0f,0x8d],"done"); // jge    45 <done>
+            c.b(&[72,199,192,251,255,255,255]); // mov    rax,0xfffffffffffffffb
+            c.label("done");
+            c.b(&[195]); // ret
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
+        "__rt_host_membarrier" => {
+            // rdi=closed command 0..=10 (facade enum). flags pinned to 0.
+            // QUERY masks pass verbatim; negative results in the errno
+            // interval pass through, anything else normalizes to -EIO.
+            c.b(&[72,131,255,10]); // cmp    rdi,0xa
+            c.branch(&[0x0f,0x87],"invalid"); // ja     24 <invalid>
+            c.b(&[49,246]); // xor    esi,esi
+            c.b(&[184,68,1,0,0]); // mov    eax,0x144
+            c.b(&[15,5]); // syscall
+            c.b(&[72,133,192]); // test   rax,rax
+            c.branch(&[0x0f,0x89],"done"); // jns    23 <done>
+            c.b(&[72,61,1,240,255,255]); // cmp    rax,0xfffffffffffff001
+            c.branch(&[0x0f,0x8d],"done"); // jge    23 <done>
+            c.b(&[72,199,192,251,255,255,255]); // mov    rax,0xfffffffffffffffb
+            c.label("done");
+            c.b(&[195]); // ret
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
         },
         "__rt_host_epoll_pwait2" => {
             // rdi=epfd, rsi=caller buffer, rdx=capacity (>=12),
@@ -2442,6 +2852,260 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             c.b(&[0x48,0x83,0xc4,32,0xc3]);
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
         }
+        "__rt_host_socket_sendmsg" => {
+            // rdi=fd, rsi/rdx=first ptr/len, rcx/r8=second ptr/len, r9=flags
+            // (sendmsg). Private zeroed iovec[2] + msghdr (56B) on stack:
+            // msg_name=NULL, namelen=0, msg_iov=iovec, iovlen=2, control=
+            // NULL, controllen=0, msg_flags=0. Flags closed to the send
+            // subset 0xC840 (DONTWAIT|CONFIRM|NOSIGNAL|MORE) before any
+            // stack use. EINTR retried with fully reloaded arguments
+            // (-EINTR means zero bytes moved). Out-of-interval negative
+            // results normalize to -EIO; the facade shape-checks the count.
+            c.b(&[72,129,255,255,255,255,127]); // cmp    rdi,0x7fffffff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     ce <invalid>
+            c.b(&[77,133,201]); // test   r9,r9
+            c.branch(&[0x0f,0x88],"invalid"); // js     ce <invalid>
+            c.b(&[68,137,200]); // mov    eax,r9d
+            c.b(&[37,191,55,255,255]); // and    eax,0xffff37bf
+            c.branch(&[0x0f,0x85],"invalid"); // jne    ce <invalid>
+            c.b(&[72,129,236,136,0,0,0]); // sub    rsp,0x88
+            c.b(&[72,137,116,36,88]); // mov    QWORD PTR [rsp+0x58],rsi
+            c.b(&[72,137,84,36,96]); // mov    QWORD PTR [rsp+0x60],rdx
+            c.b(&[72,137,76,36,104]); // mov    QWORD PTR [rsp+0x68],rcx
+            c.b(&[76,137,68,36,112]); // mov    QWORD PTR [rsp+0x70],r8
+            c.b(&[76,137,76,36,120]); // mov    QWORD PTR [rsp+0x78],r9
+            c.b(&[72,137,188,36,128,0,0,0]); // mov    QWORD PTR [rsp+0x80],rdi
+            c.b(&[49,192]); // xor    eax,eax
+            c.b(&[72,141,60,36]); // lea    rdi,[rsp]
+            c.b(&[185,88,0,0,0]); // mov    ecx,0x58
+            c.b(&[252]); // cld
+            c.b(&[243,170]); // rep stos BYTE PTR es:[rdi],al
+            c.b(&[72,139,68,36,88]); // mov    rax,QWORD PTR [rsp+0x58]
+            c.b(&[72,137,4,36]); // mov    QWORD PTR [rsp],rax
+            c.b(&[72,139,68,36,96]); // mov    rax,QWORD PTR [rsp+0x60]
+            c.b(&[72,137,68,36,8]); // mov    QWORD PTR [rsp+0x8],rax
+            c.b(&[72,139,68,36,104]); // mov    rax,QWORD PTR [rsp+0x68]
+            c.b(&[72,137,68,36,16]); // mov    QWORD PTR [rsp+0x10],rax
+            c.b(&[72,139,68,36,112]); // mov    rax,QWORD PTR [rsp+0x70]
+            c.b(&[72,137,68,36,24]); // mov    QWORD PTR [rsp+0x18],rax
+            c.b(&[72,141,4,36]); // lea    rax,[rsp]
+            c.b(&[72,137,68,36,48]); // mov    QWORD PTR [rsp+0x30],rax
+            c.b(&[72,199,68,36,56,2,0,0,0]); // mov    QWORD PTR [rsp+0x38],0x2
+            c.label("invoke");
+            c.b(&[72,139,188,36,128,0,0,0]); // mov    rdi,QWORD PTR [rsp+0x80]
+            c.b(&[72,141,116,36,32]); // lea    rsi,[rsp+0x20]
+            c.b(&[72,139,84,36,120]); // mov    rdx,QWORD PTR [rsp+0x78]
+            c.b(&[184,46,0,0,0]); // mov    eax,0x2e
+            c.b(&[15,5]); // syscall
+            c.b(&[72,131,248,252]); // cmp    rax,0xfffffffffffffffc
+            c.branch(&[0x0f,0x84],"invoke"); // je     93 <invoke>
+            c.b(&[72,133,192]); // test   rax,rax
+            c.branch(&[0x0f,0x89],"done"); // jns    c6 <done>
+            c.b(&[72,61,1,240,255,255]); // cmp    rax,0xfffffffffffff001
+            c.branch(&[0x0f,0x8d],"done"); // jge    c6 <done>
+            c.b(&[72,199,192,251,255,255,255]); // mov    rax,0xfffffffffffffffb
+            c.label("done");
+            c.b(&[72,129,196,136,0,0,0]); // add    rsp,0x88
+            c.b(&[195]); // ret
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
+        "__rt_host_socket_recvmsg" => {
+            // recvmsg twin of __rt_host_socket_sendmsg with the receive
+            // flag subset 0x162 (DONTWAIT|PEEK|TRUNC|WAITALL). msg_flags
+            // written by the kernel into the private msghdr is discarded.
+            c.b(&[72,129,255,255,255,255,127]); // cmp    rdi,0x7fffffff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     ce <invalid>
+            c.b(&[77,133,201]); // test   r9,r9
+            c.branch(&[0x0f,0x88],"invalid"); // js     ce <invalid>
+            c.b(&[68,137,200]); // mov    eax,r9d
+            c.b(&[37,157,254,255,255]); // and    eax,0xfffffe9d
+            c.branch(&[0x0f,0x85],"invalid"); // jne    ce <invalid>
+            c.b(&[72,129,236,136,0,0,0]); // sub    rsp,0x88
+            c.b(&[72,137,116,36,88]); // mov    QWORD PTR [rsp+0x58],rsi
+            c.b(&[72,137,84,36,96]); // mov    QWORD PTR [rsp+0x60],rdx
+            c.b(&[72,137,76,36,104]); // mov    QWORD PTR [rsp+0x68],rcx
+            c.b(&[76,137,68,36,112]); // mov    QWORD PTR [rsp+0x70],r8
+            c.b(&[76,137,76,36,120]); // mov    QWORD PTR [rsp+0x78],r9
+            c.b(&[72,137,188,36,128,0,0,0]); // mov    QWORD PTR [rsp+0x80],rdi
+            c.b(&[49,192]); // xor    eax,eax
+            c.b(&[72,141,60,36]); // lea    rdi,[rsp]
+            c.b(&[185,88,0,0,0]); // mov    ecx,0x58
+            c.b(&[252]); // cld
+            c.b(&[243,170]); // rep stos BYTE PTR es:[rdi],al
+            c.b(&[72,139,68,36,88]); // mov    rax,QWORD PTR [rsp+0x58]
+            c.b(&[72,137,4,36]); // mov    QWORD PTR [rsp],rax
+            c.b(&[72,139,68,36,96]); // mov    rax,QWORD PTR [rsp+0x60]
+            c.b(&[72,137,68,36,8]); // mov    QWORD PTR [rsp+0x8],rax
+            c.b(&[72,139,68,36,104]); // mov    rax,QWORD PTR [rsp+0x68]
+            c.b(&[72,137,68,36,16]); // mov    QWORD PTR [rsp+0x10],rax
+            c.b(&[72,139,68,36,112]); // mov    rax,QWORD PTR [rsp+0x70]
+            c.b(&[72,137,68,36,24]); // mov    QWORD PTR [rsp+0x18],rax
+            c.b(&[72,141,4,36]); // lea    rax,[rsp]
+            c.b(&[72,137,68,36,48]); // mov    QWORD PTR [rsp+0x30],rax
+            c.b(&[72,199,68,36,56,2,0,0,0]); // mov    QWORD PTR [rsp+0x38],0x2
+            c.label("invoke");
+            c.b(&[72,139,188,36,128,0,0,0]); // mov    rdi,QWORD PTR [rsp+0x80]
+            c.b(&[72,141,116,36,32]); // lea    rsi,[rsp+0x20]
+            c.b(&[72,139,84,36,120]); // mov    rdx,QWORD PTR [rsp+0x78]
+            c.b(&[184,47,0,0,0]); // mov    eax,0x2f
+            c.b(&[15,5]); // syscall
+            c.b(&[72,131,248,252]); // cmp    rax,0xfffffffffffffffc
+            c.branch(&[0x0f,0x84],"invoke"); // je     93 <invoke>
+            c.b(&[72,133,192]); // test   rax,rax
+            c.branch(&[0x0f,0x89],"done"); // jns    c6 <done>
+            c.b(&[72,61,1,240,255,255]); // cmp    rax,0xfffffffffffff001
+            c.branch(&[0x0f,0x8d],"done"); // jge    c6 <done>
+            c.b(&[72,199,192,251,255,255,255]); // mov    rax,0xfffffffffffffffb
+            c.label("done");
+            c.b(&[72,129,196,136,0,0,0]); // add    rsp,0x88
+            c.b(&[195]); // ret
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
+        "__rt_host_socket_sendmmsg" => {
+            // rdi=fd, rsi/rdx=first slice ptr/len, rcx/r8=second slice
+            // ptr/len, r9=closed send flag bits (sendmmsg: two messages,
+            // one iovec each). Private zeroed iovec[2] + mmsghdr[2] (56B
+            // msghdr + msg_len each). EINTR retried; the kernel reports a
+            // positive count instead whenever >=1 message moved, so -EINTR
+            // means zero progress. Counts outside 0..=2 -> -EIO.
+            c.b(&[72,129,255,255,255,255,127]); // cmp    rdi,0x7fffffff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     107 <invalid>
+            c.b(&[77,133,201]); // test   r9,r9
+            c.branch(&[0x0f,0x88],"invalid"); // js     107 <invalid>
+            c.b(&[68,137,200]); // mov    eax,r9d
+            c.b(&[37,191,55,255,255]); // and    eax,0xffff37bf
+            c.branch(&[0x0f,0x85],"invalid"); // jne    107 <invalid>
+            c.b(&[72,129,236,208,0,0,0]); // sub    rsp,0xd0
+            c.b(&[72,137,180,36,160,0,0,0]); // mov    QWORD PTR [rsp+0xa0],rsi
+            c.b(&[72,137,148,36,168,0,0,0]); // mov    QWORD PTR [rsp+0xa8],rdx
+            c.b(&[72,137,140,36,176,0,0,0]); // mov    QWORD PTR [rsp+0xb0],rcx
+            c.b(&[76,137,132,36,184,0,0,0]); // mov    QWORD PTR [rsp+0xb8],r8
+            c.b(&[76,137,140,36,192,0,0,0]); // mov    QWORD PTR [rsp+0xc0],r9
+            c.b(&[72,137,188,36,200,0,0,0]); // mov    QWORD PTR [rsp+0xc8],rdi
+            c.b(&[49,192]); // xor    eax,eax
+            c.b(&[72,141,60,36]); // lea    rdi,[rsp]
+            c.b(&[185,160,0,0,0]); // mov    ecx,0xa0
+            c.b(&[252]); // cld
+            c.b(&[243,170]); // rep stos BYTE PTR es:[rdi],al
+            c.b(&[72,139,132,36,160,0,0,0]); // mov    rax,QWORD PTR [rsp+0xa0]
+            c.b(&[72,137,4,36]); // mov    QWORD PTR [rsp],rax
+            c.b(&[72,139,132,36,168,0,0,0]); // mov    rax,QWORD PTR [rsp+0xa8]
+            c.b(&[72,137,68,36,8]); // mov    QWORD PTR [rsp+0x8],rax
+            c.b(&[72,139,132,36,176,0,0,0]); // mov    rax,QWORD PTR [rsp+0xb0]
+            c.b(&[72,137,68,36,16]); // mov    QWORD PTR [rsp+0x10],rax
+            c.b(&[72,139,132,36,184,0,0,0]); // mov    rax,QWORD PTR [rsp+0xb8]
+            c.b(&[72,137,68,36,24]); // mov    QWORD PTR [rsp+0x18],rax
+            c.b(&[72,141,4,36]); // lea    rax,[rsp]
+            c.b(&[72,137,68,36,48]); // mov    QWORD PTR [rsp+0x30],rax
+            c.b(&[72,199,68,36,56,1,0,0,0]); // mov    QWORD PTR [rsp+0x38],0x1
+            c.b(&[72,141,68,36,16]); // lea    rax,[rsp+0x10]
+            c.b(&[72,137,68,36,112]); // mov    QWORD PTR [rsp+0x70],rax
+            c.b(&[72,199,68,36,120,1,0,0,0]); // mov    QWORD PTR [rsp+0x78],0x1
+            c.label("invoke");
+            c.b(&[72,139,188,36,200,0,0,0]); // mov    rdi,QWORD PTR [rsp+0xc8]
+            c.b(&[72,141,116,36,32]); // lea    rsi,[rsp+0x20]
+            c.b(&[186,2,0,0,0]); // mov    edx,0x2
+            c.b(&[76,139,148,36,192,0,0,0]); // mov    r10,QWORD PTR [rsp+0xc0]
+            c.b(&[184,51,1,0,0]); // mov    eax,0x133
+            c.b(&[15,5]); // syscall
+            c.b(&[72,131,248,252]); // cmp    rax,0xfffffffffffffffc
+            c.branch(&[0x0f,0x84],"invoke"); // je     c1 <invoke>
+            c.b(&[72,61,1,240,255,255]); // cmp    rax,0xfffffffffffff001
+            c.branch(&[0x0f,0x8c],"bad"); // jl     fe <bad>
+            c.b(&[72,131,248,2]); // cmp    rax,0x2
+            c.branch(&[0x0f,0x8f],"bad"); // jg     fe <bad>
+            c.label("done");
+            c.b(&[72,129,196,208,0,0,0]); // add    rsp,0xd0
+            c.b(&[195]); // ret
+            c.label("bad");
+            c.b(&[72,199,192,251,255,255,255]); // mov    rax,0xfffffffffffffffb
+            c.branch(&[0xe9],"done"); // jmp    f6 <done>
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
+        "__rt_host_socket_recvmmsg" => {
+            // rdi=fd, rsi/rdx + rcx/r8 = the two message slices, r9/r10 =
+            // record ptr/len (>=12B): [flags u32 caller-written][len0 u32]
+            // [len1 u32] (recvmmsg, timeout=NULL). Flags are validated
+            // against the receive subset from the record itself. The lens
+            // words are zeroed before every attempt and filled from the
+            // private mmsghdr msg_len words only on a validated 0..=2
+            // count; error returns publish nothing.
+            c.b(&[72,129,255,255,255,255,127]); // cmp    rdi,0x7fffffff
+            c.branch(&[0x0f,0x87],"invalid"); // ja     149 <invalid>
+            c.b(&[73,131,250,12]); // cmp    r10,0xc
+            c.branch(&[0x0f,0x82],"invalid"); // jb     149 <invalid>
+            c.b(&[65,139,1]); // mov    eax,DWORD PTR [r9]
+            c.b(&[133,192]); // test   eax,eax
+            c.branch(&[0x0f,0x88],"invalid"); // js     149 <invalid>
+            c.b(&[37,157,254,255,255]); // and    eax,0xfffffe9d
+            c.branch(&[0x0f,0x85],"invalid"); // jne    149 <invalid>
+            c.b(&[72,129,236,216,0,0,0]); // sub    rsp,0xd8
+            c.b(&[72,137,180,36,160,0,0,0]); // mov    QWORD PTR [rsp+0xa0],rsi
+            c.b(&[72,137,148,36,168,0,0,0]); // mov    QWORD PTR [rsp+0xa8],rdx
+            c.b(&[72,137,140,36,176,0,0,0]); // mov    QWORD PTR [rsp+0xb0],rcx
+            c.b(&[76,137,132,36,184,0,0,0]); // mov    QWORD PTR [rsp+0xb8],r8
+            c.b(&[76,137,140,36,192,0,0,0]); // mov    QWORD PTR [rsp+0xc0],r9
+            c.b(&[65,139,1]); // mov    eax,DWORD PTR [r9] (reload unmasked flags: validation AND destroyed eax)
+            c.b(&[72,137,132,36,200,0,0,0]); // mov    QWORD PTR [rsp+0xc8],rax
+            c.b(&[72,137,188,36,208,0,0,0]); // mov    QWORD PTR [rsp+0xd0],rdi
+            c.b(&[49,192]); // xor    eax,eax
+            c.b(&[72,141,60,36]); // lea    rdi,[rsp]
+            c.b(&[185,160,0,0,0]); // mov    ecx,0xa0
+            c.b(&[252]); // cld
+            c.b(&[243,170]); // rep stos BYTE PTR es:[rdi],al
+            c.b(&[72,139,132,36,160,0,0,0]); // mov    rax,QWORD PTR [rsp+0xa0]
+            c.b(&[72,137,4,36]); // mov    QWORD PTR [rsp],rax
+            c.b(&[72,139,132,36,168,0,0,0]); // mov    rax,QWORD PTR [rsp+0xa8]
+            c.b(&[72,137,68,36,8]); // mov    QWORD PTR [rsp+0x8],rax
+            c.b(&[72,139,132,36,176,0,0,0]); // mov    rax,QWORD PTR [rsp+0xb0]
+            c.b(&[72,137,68,36,16]); // mov    QWORD PTR [rsp+0x10],rax
+            c.b(&[72,139,132,36,184,0,0,0]); // mov    rax,QWORD PTR [rsp+0xb8]
+            c.b(&[72,137,68,36,24]); // mov    QWORD PTR [rsp+0x18],rax
+            c.b(&[72,141,4,36]); // lea    rax,[rsp]
+            c.b(&[72,137,68,36,48]); // mov    QWORD PTR [rsp+0x30],rax
+            c.b(&[72,199,68,36,56,1,0,0,0]); // mov    QWORD PTR [rsp+0x38],0x1
+            c.b(&[72,141,68,36,16]); // lea    rax,[rsp+0x10]
+            c.b(&[72,137,68,36,112]); // mov    QWORD PTR [rsp+0x70],rax
+            c.b(&[72,199,68,36,120,1,0,0,0]); // mov    QWORD PTR [rsp+0x78],0x1
+            c.label("invoke");
+            c.b(&[72,139,188,36,192,0,0,0]); // mov    rdi,QWORD PTR [rsp+0xc0]
+            c.b(&[72,199,71,4,0,0,0,0]); // mov    QWORD PTR [rdi+0x4],0x0
+            c.b(&[72,139,188,36,208,0,0,0]); // mov    rdi,QWORD PTR [rsp+0xd0]
+            c.b(&[72,141,116,36,32]); // lea    rsi,[rsp+0x20]
+            c.b(&[186,2,0,0,0]); // mov    edx,0x2
+            c.b(&[76,139,148,36,200,0,0,0]); // mov    r10,QWORD PTR [rsp+0xc8]
+            c.b(&[77,49,192]); // xor    r8,r8
+            c.b(&[184,43,1,0,0]); // mov    eax,0x12b
+            c.b(&[15,5]); // syscall
+            c.b(&[72,131,248,252]); // cmp    rax,0xfffffffffffffffc
+            c.branch(&[0x0f,0x84],"invoke"); // je     d2 <invoke>
+            c.b(&[72,61,1,240,255,255]); // cmp    rax,0xfffffffffffff001
+            c.branch(&[0x0f,0x8c],"bad"); // jl     140 <bad>
+            c.b(&[72,131,248,2]); // cmp    rax,0x2
+            c.branch(&[0x0f,0x8f],"bad"); // jg     140 <bad>
+            c.b(&[72,133,192]); // test   rax,rax
+            c.branch(&[0x0f,0x88],"done"); // js     138 <done>
+            c.b(&[72,139,188,36,192,0,0,0]); // mov    rdi,QWORD PTR [rsp+0xc0]
+            c.b(&[139,76,36,88]); // mov    ecx,DWORD PTR [rsp+0x58]
+            c.b(&[137,79,4]); // mov    DWORD PTR [rdi+0x4],ecx
+            c.b(&[139,140,36,152,0,0,0]); // mov    ecx,DWORD PTR [rsp+0x98]
+            c.b(&[137,79,8]); // mov    DWORD PTR [rdi+0x8],ecx
+            c.label("done");
+            c.b(&[72,129,196,216,0,0,0]); // add    rsp,0xd8
+            c.b(&[195]); // ret
+            c.label("bad");
+            c.b(&[72,199,192,251,255,255,255]); // mov    rax,0xfffffffffffffffb
+            c.branch(&[0xe9],"done"); // jmp    138 <done>
+            c.label("invalid");
+            c.b(&[72,199,192,234,255,255,255]); // mov    rax,0xffffffffffffffea
+            c.b(&[195]); // ret
+        },
         "__rt_host_socket_send"|"__rt_host_socket_recv"=>{
             // fd=rdi, bytes=rsi, capacity=rdx, offset=rcx, count=r8.
             c.b(&[0x48,0x83,0xff,0]);c.branch(&[0x0f,0x8c],"invalid");
@@ -2458,7 +3122,7 @@ pub(crate) fn helper(name:&str)->Vec<u8> {
             }
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
         }
-        "__rt_page_advise"|"__rt_page_map"|"__rt_page_protect"|"__rt_page_unmap"|"__rt_page_len"|"__rt_page_read"|"__rt_page_write"|"__rt_page_msync"|"__rt_page_mincore"|"__rt_page_mlock"|"__rt_page_munlock"|"__rt_page_futex_waitv"|"__rt_page_futex_wake"=>return page_map(name),
+        "__rt_page_advise"|"__rt_page_map"|"__rt_page_protect"|"__rt_page_unmap"|"__rt_page_len"|"__rt_page_read"|"__rt_page_write"|"__rt_page_msync"|"__rt_page_mincore"|"__rt_page_mlock"|"__rt_page_munlock"|"__rt_page_mlock2"|"__rt_page_futex_waitv"|"__rt_page_futex_wake"=>return page_map(name),
         // OwnedBuf ABI remains [word_count, zeroed payload...]. Each live
         // allocation has its own anonymous mapping; no bounded BSS pool.
         "__rt_owned_try_resize"=>{
@@ -3239,9 +3903,9 @@ pub(crate) fn name(func:crate::stdlib::StdFn)->Option<&'static str> {
     Some(match func {
         ScopedExecute {..}=>"__rt_scope_execute_private",ScopedRun {..}=>"__rt_scope_run_joined",ScopedWordCreate=>"__rt_scope_word_create_checked",ScopedWordDrop=>"__rt_scope_word_drop_checked",ScopedWordLoad=>"__rt_scope_word_load",ScopedWordStore=>"__rt_scope_word_store",ScopedWordCas=>"__rt_scope_word_cas",ScopedWordWait=>"__rt_scope_word_wait",ScopedWordWake=>"__rt_scope_word_wake",
         TryResizeBuf=>"__rt_owned_try_resize",HostCreateNew=>"__rt_host_create_new",HostRenameNew=>"__rt_host_rename_new",HostClockRead=>"__rt_host_clock_read",HostSeek=>"__rt_host_seek",HostTruncate=>"__rt_host_truncate",HostFstat=>"__rt_host_fstat",HostLstat=>"__rt_host_lstat",HostEnvCount=>"__rt_host_env_count",HostEnvAt=>"__rt_host_env_at",
-        HostMkdir=>"__rt_host_mkdir",HostRemove=>"__rt_host_remove",HostRename=>"__rt_host_rename",HostOpenDir=>"__rt_host_open_dir",HostReadDir=>"__rt_host_read_dir",HostReadlink=>"__rt_host_readlink",HostSymlink=>"__rt_host_symlink",HostLinkat=>"__rt_host_linkat",HostGetcwd=>"__rt_host_getcwd",HostUname=>"__rt_host_uname",HostGetrandom=>"__rt_host_getrandom",HostFallocate=>"__rt_host_fallocate",HostFadvise64=>"__rt_host_fadvise64",HostSyncFileRange=>"__rt_host_sync_file_range",HostSyncfs=>"__rt_host_syncfs",HostFlock=>"__rt_host_flock",HostSendfile=>"__rt_host_sendfile",HostCopyFileRange=>"__rt_host_copy_file_range",HostClockRes=>"__rt_host_clock_getres",HostClockSleep=>"__rt_host_clock_nanosleep",HostEpollPwait2=>"__rt_host_epoll_pwait2",HostIdentity=>"__rt_host_identity",HostSessionQuery=>"__rt_host_session_query",HostResIds=>"__rt_host_res_ids",HostGroups=>"__rt_host_groups",HostGroupsCount=>"__rt_host_groups_count",HostRlimit=>"__rt_host_rlimit",HostRusage=>"__rt_host_rusage",|        HostMkdir=>"__rt_host_mkdir",HostRemove=>"__rt_host_remove",HostRename=>"__rt_host_rename",HostOpenDir=>"__rt_host_open_dir",HostReadDir=>"__rt_host_read_dir",HostReadlink=>"__rt_host_readlink",HostSymlink=>"__rt_host_symlink",HostLinkat=>"__rt_host_linkat",HostGetcwd=>"__rt_host_getcwd",HostUname=>"__rt_host_uname",HostGetrandom=>"__rt_host_getrandom",HostGetcpu=>"__rt_host_getcpu",HostSysinfo=>"__rt_host_sysinfo",HostTimes=>"__rt_host_times",HostGetpriority=>"__rt_host_getpriority",HostIoprioGet=>"__rt_host_ioprio_get",HostSchedGetscheduler=>"__rt_host_sched_getscheduler",HostSchedGetparam=>"__rt_host_sched_getparam",HostSchedGetPriorityMin=>"__rt_host_sched_get_priority_min",HostSchedGetPriorityMax=>"__rt_host_sched_get_priority_max",HostSchedRrGetInterval=>"__rt_host_sched_rr_get_interval",HostSchedGetattr=>"__rt_host_sched_getattr",HostCapget=>"__rt_host_capget",HostFallocate=>"__rt_host_fallocate",HostFadvise64=>"__rt_host_fadvise64",HostSyncFileRange=>"__rt_host_sync_file_range",HostSyncfs=>"__rt_host_syncfs",HostFlock=>"__rt_host_flock",HostSendfile=>"__rt_host_sendfile",HostCopyFileRange=>"__rt_host_copy_file_range",HostClockRes=>"__rt_host_clock_getres",HostClockSleep=>"__rt_host_clock_nanosleep",HostEpollPwait2=>"__rt_host_epoll_pwait2",HostIdentity=>"__rt_host_identity",HostSessionQuery=>"__rt_host_session_query",HostResIds=>"__rt_host_res_ids",HostGroups=>"__rt_host_groups",HostGroupsCount=>"__rt_host_groups_count",HostRlimit=>"__rt_host_rlimit",HostRusage=>"__rt_host_rusage",HostStatx=>"__rt_host_statx",HostFstatat=>"__rt_host_fstatat",HostAccess=>"__rt_host_access",HostFaccessat=>"__rt_host_faccessat",HostFaccessat2=>"__rt_host_faccessat2",HostStatfs=>"__rt_host_statfs",HostFstatfs=>"__rt_host_fstatfs",HostFchmod=>"__rt_host_fchmod",HostFchmodat=>"__rt_host_fchmodat",HostFchown=>"__rt_host_fchown",HostFchownat=>"__rt_host_fchownat",HostLchown=>"__rt_host_lchown",HostMkdirat=>"__rt_host_mkdirat",HostTruncatePath=>"__rt_host_truncate_path",
-        HostRun=>"__rt_host_run",HostSignal=>"__rt_host_signal",HostPollOne=>"__rt_host_poll_one",HostPollMany=>"__rt_host_poll_many",HostSocketOpen=>"__rt_host_socket_open",HostSocketOpen6=>"__rt_host_socket_open6",HostSocketError=>"__rt_host_socket_error",HostSocketDisconnect=>"__rt_host_socket_disconnect",HostSocketConnect=>"__rt_host_socket_connect",HostSocketBind=>"__rt_host_socket_bind",HostSocketConnect6=>"__rt_host_socket_connect6",HostSocketMulticast=>"__rt_host_socket_multicast",HostSocketBind6=>"__rt_host_socket_bind6",HostSocketListen=>"__rt_host_socket_listen",HostSocketShutdown=>"__rt_host_socket_shutdown",HostSocketNonblocking=>"__rt_host_socket_nonblocking",HostSocketLocal=>"__rt_host_socket_local",HostSocketPeer=>"__rt_host_socket_peer",HostSocketAccept=>"__rt_host_socket_accept",HostSocketPair=>"__rt_host_socket_pair",HostXattrGet=>"__rt_host_xattr_get",HostXattrSet=>"__rt_host_xattr_set",HostXattrList=>"__rt_host_xattr_list",HostXattrRemove=>"__rt_host_xattr_remove",HostInotifyOpen=>"__rt_host_inotify_open",HostInotifyAdd=>"__rt_host_inotify_add",HostInotifyRemove=>"__rt_host_inotify_remove",HostEpollOpen=>"__rt_host_epoll_open",HostEpollCtl=>"__rt_host_epoll_ctl",HostEpollWait=>"__rt_host_epoll_wait",HostEpollPwait=>"__rt_host_epoll_pwait",HostTimerfdCreate=>"__rt_host_timerfd_create",HostTimerfdSettime=>"__rt_host_timerfd_settime",HostTimerfdGettime=>"__rt_host_timerfd_gettime",HostMemfdCreate=>"__rt_host_memfd_create",HostReadv2=>"__rt_host_readv2",HostWritev2=>"__rt_host_writev2",HostPread=>"__rt_host_pread",HostPwrite=>"__rt_host_pwrite",HostPreadv=>"__rt_host_preadv",HostPwritev=>"__rt_host_pwritev",HostPreadv2=>"__rt_host_preadv2",HostPwritev2=>"__rt_host_pwritev2",HostSplice=>"__rt_host_splice",HostVmsplice=>"__rt_host_vmsplice",HostTee=>"__rt_host_tee",HostSetpgid=>"__rt_host_setpgid",HostSetsid=>"__rt_host_setsid",HostSetpriority=>"__rt_host_setpriority",HostSetrlimit=>"__rt_host_setrlimit",HostReadahead=>"__rt_host_readahead",HostOpenat2=>"__rt_host_openat2",HostPidfdGetfd=>"__rt_host_pidfd_getfd",HostUtime=>"__rt_host_utime",HostUtimes=>"__rt_host_utimes",HostFutimesat=>"__rt_host_futimesat",HostUtimensat=>"__rt_host_utimensat",HostRunAt=>"__rt_host_run_at",FutexWaitv=>"__rt_page_futex_waitv",FutexWake=>"__rt_page_futex_wake",HostFdDup3=>"__rt_host_fd_dup3",HostFdPipe=>"__rt_host_fd_pipe",HostFdDup=>"__rt_host_fd_dup",HostFdSync=>"__rt_host_fd_sync",HostFdDataSync=>"__rt_host_fd_data_sync",HostMemfdGetSeals=>"__rt_host_memfd_get_seals",HostMemfdAddSeal=>"__rt_host_memfd_add_seal",HostEventfdOpen=>"__rt_host_eventfd_open",HostPidfdOpen=>"__rt_host_pidfd_open",HostPidfdSendSignal=>"__rt_host_pidfd_send_signal",HostSocketOption=>"__rt_host_socket_option",HostSocketTimeout=>"__rt_host_socket_timeout",HostSocketMulticastInterface=>"__rt_host_socket_multicast_interface",HostSocketIpOption=>"__rt_host_socket_ip_option",HostSocketSend=>"__rt_host_socket_send",HostSocketSendTo=>"__rt_host_socket_send_to",HostSocketRecvFrom=>"__rt_host_socket_recv_from",HostSocketRecv=>"__rt_host_socket_recv",HostChmod=>"__rt_host_chmod",        AllocBuf=>"__rt_owned_alloc",FreeBuf=>"__rt_owned_free",|        HostRun=>"__rt_host_run",HostSignal=>"__rt_host_signal",HostPollOne=>"__rt_host_poll_one",HostPollMany=>"__rt_host_poll_many",HostSocketOpen=>"__rt_host_socket_open",HostSocketOpen6=>"__rt_host_socket_open6",HostSocketError=>"__rt_host_socket_error",HostSocketDisconnect=>"__rt_host_socket_disconnect",HostSocketConnect=>"__rt_host_socket_connect",HostSocketBind=>"__rt_host_socket_bind",HostSocketConnect6=>"__rt_host_socket_connect6",HostSocketMulticast=>"__rt_host_socket_multicast",HostSocketBind6=>"__rt_host_socket_bind6",HostSocketListen=>"__rt_host_socket_listen",HostSocketShutdown=>"__rt_host_socket_shutdown",HostSocketNonblocking=>"__rt_host_socket_nonblocking",HostSocketLocal=>"__rt_host_socket_local",HostSocketPeer=>"__rt_host_socket_peer",HostSocketAccept=>"__rt_host_socket_accept",HostSocketPair=>"__rt_host_socket_pair",HostXattrGet=>"__rt_host_xattr_get",HostXattrSet=>"__rt_host_xattr_set",HostXattrList=>"__rt_host_xattr_list",HostXattrRemove=>"__rt_host_xattr_remove",HostInotifyOpen=>"__rt_host_inotify_open",HostInotifyAdd=>"__rt_host_inotify_add",HostInotifyRemove=>"__rt_host_inotify_remove",HostEpollOpen=>"__rt_host_epoll_open",HostEpollCtl=>"__rt_host_epoll_ctl",HostEpollWait=>"__rt_host_epoll_wait",HostEpollPwait=>"__rt_host_epoll_pwait",HostTimerfdCreate=>"__rt_host_timerfd_create",HostTimerfdSettime=>"__rt_host_timerfd_settime",HostTimerfdGettime=>"__rt_host_timerfd_gettime",HostMemfdCreate=>"__rt_host_memfd_create",HostReadv2=>"__rt_host_readv2",HostWritev2=>"__rt_host_writev2",HostPread=>"__rt_host_pread",HostPwrite=>"__rt_host_pwrite",HostFdDup3=>"__rt_host_fd_dup3",HostFdPipe=>"__rt_host_fd_pipe",HostFdDup=>"__rt_host_fd_dup",HostFdSync=>"__rt_host_fd_sync",HostFdDataSync=>"__rt_host_fd_data_sync",HostMemfdGetSeals=>"__rt_host_memfd_get_seals",HostMemfdAddSeal=>"__rt_host_memfd_add_seal",HostEventfdOpen=>"__rt_host_eventfd_open",HostPidfdOpen=>"__rt_host_pidfd_open",HostPidfdSendSignal=>"__rt_host_pidfd_send_signal",HostSocketOption=>"__rt_host_socket_option",HostSocketTimeout=>"__rt_host_socket_timeout",HostSocketMulticastInterface=>"__rt_host_socket_multicast_interface",HostSocketIpOption=>"__rt_host_socket_ip_option",HostSocketSend=>"__rt_host_socket_send",HostSocketSendTo=>"__rt_host_socket_send_to",HostSocketRecvFrom=>"__rt_host_socket_recv_from",HostSocketRecv=>"__rt_host_socket_recv",HostChmod=>"__rt_host_chmod",        AllocBuf=>"__rt_owned_alloc",FreeBuf=>"__rt_owned_free",
-        MapPages=>"__rt_page_map",ProtectPages=>"__rt_page_protect",UnmapPages=>"__rt_page_unmap",MappedLen=>"__rt_page_len",MappedRead=>"__rt_page_read",MappedWrite=>"__rt_page_write",AdvisePages=>"__rt_page_advise",Msync=>"__rt_page_msync",Mincore=>"__rt_page_mincore",Mlock=>"__rt_page_mlock",Munlock=>"__rt_page_munlock",|        MapPages=>"__rt_page_map",ProtectPages=>"__rt_page_protect",UnmapPages=>"__rt_page_unmap",MappedLen=>"__rt_page_len",MappedRead=>"__rt_page_read",MappedWrite=>"__rt_page_write",AdvisePages=>"__rt_page_advise",
+                HostMkdir=>"__rt_host_mkdir",HostRemove=>"__rt_host_remove",HostRename=>"__rt_host_rename",HostOpenDir=>"__rt_host_open_dir",HostReadDir=>"__rt_host_read_dir",HostReadlink=>"__rt_host_readlink",HostSymlink=>"__rt_host_symlink",HostLinkat=>"__rt_host_linkat",HostGetcwd=>"__rt_host_getcwd",HostUname=>"__rt_host_uname",HostGetrandom=>"__rt_host_getrandom",HostFallocate=>"__rt_host_fallocate",HostFadvise64=>"__rt_host_fadvise64",HostSyncFileRange=>"__rt_host_sync_file_range",HostSyncfs=>"__rt_host_syncfs",HostFlock=>"__rt_host_flock",HostSendfile=>"__rt_host_sendfile",HostCopyFileRange=>"__rt_host_copy_file_range",HostClockRes=>"__rt_host_clock_getres",HostClockSleep=>"__rt_host_clock_nanosleep",HostEpollPwait2=>"__rt_host_epoll_pwait2",HostIdentity=>"__rt_host_identity",HostSessionQuery=>"__rt_host_session_query",HostResIds=>"__rt_host_res_ids",HostGroups=>"__rt_host_groups",HostGroupsCount=>"__rt_host_groups_count",HostRlimit=>"__rt_host_rlimit",HostRusage=>"__rt_host_rusage",HostGetcpu=>"__rt_host_getcpu",HostSysinfo=>"__rt_host_sysinfo",HostTimes=>"__rt_host_times",HostGetpriority=>"__rt_host_getpriority",HostIoprioGet=>"__rt_host_ioprio_get",HostSchedGetscheduler=>"__rt_host_sched_getscheduler",HostSchedGetparam=>"__rt_host_sched_getparam",HostSchedGetPriorityMin=>"__rt_host_sched_get_priority_min",HostSchedGetPriorityMax=>"__rt_host_sched_get_priority_max",HostSchedRrGetInterval=>"__rt_host_sched_rr_get_interval",HostSchedGetattr=>"__rt_host_sched_getattr",HostCapget=>"__rt_host_capget",HostNanosleep=>"__rt_host_nanosleep",HostMembarrier=>"__rt_host_membarrier",HostStatx=>"__rt_host_statx",HostFstatat=>"__rt_host_fstatat",HostAccess=>"__rt_host_access",HostFaccessat=>"__rt_host_faccessat",HostFaccessat2=>"__rt_host_faccessat2",HostStatfs=>"__rt_host_statfs",HostFstatfs=>"__rt_host_fstatfs",HostFchmod=>"__rt_host_fchmod",HostFchmodat=>"__rt_host_fchmodat",HostFchown=>"__rt_host_fchown",HostFchownat=>"__rt_host_fchownat",HostLchown=>"__rt_host_lchown",HostMkdirat=>"__rt_host_mkdirat",HostTruncatePath=>"__rt_host_truncate_path",
+                HostRun=>"__rt_host_run",HostSignal=>"__rt_host_signal",HostPollOne=>"__rt_host_poll_one",HostPollMany=>"__rt_host_poll_many",HostSocketOpen=>"__rt_host_socket_open",HostSocketOpen6=>"__rt_host_socket_open6",HostSocketError=>"__rt_host_socket_error",HostSocketDisconnect=>"__rt_host_socket_disconnect",HostSocketConnect=>"__rt_host_socket_connect",HostSocketBind=>"__rt_host_socket_bind",HostSocketConnect6=>"__rt_host_socket_connect6",HostSocketMulticast=>"__rt_host_socket_multicast",HostSocketBind6=>"__rt_host_socket_bind6",HostSocketListen=>"__rt_host_socket_listen",HostSocketShutdown=>"__rt_host_socket_shutdown",HostSocketNonblocking=>"__rt_host_socket_nonblocking",HostSocketLocal=>"__rt_host_socket_local",HostSocketPeer=>"__rt_host_socket_peer",HostSocketAccept=>"__rt_host_socket_accept",HostSocketPair=>"__rt_host_socket_pair",HostXattrGet=>"__rt_host_xattr_get",HostXattrSet=>"__rt_host_xattr_set",HostXattrList=>"__rt_host_xattr_list",HostXattrRemove=>"__rt_host_xattr_remove",HostInotifyOpen=>"__rt_host_inotify_open",HostInotifyAdd=>"__rt_host_inotify_add",HostInotifyRemove=>"__rt_host_inotify_remove",HostEpollOpen=>"__rt_host_epoll_open",HostEpollCtl=>"__rt_host_epoll_ctl",HostEpollWait=>"__rt_host_epoll_wait",HostEpollPwait=>"__rt_host_epoll_pwait",HostTimerfdCreate=>"__rt_host_timerfd_create",HostTimerfdSettime=>"__rt_host_timerfd_settime",HostTimerfdGettime=>"__rt_host_timerfd_gettime",HostMemfdCreate=>"__rt_host_memfd_create",HostReadv2=>"__rt_host_readv2",HostWritev2=>"__rt_host_writev2",HostPread=>"__rt_host_pread",HostPwrite=>"__rt_host_pwrite",HostPreadv=>"__rt_host_preadv",HostPwritev=>"__rt_host_pwritev",HostPreadv2=>"__rt_host_preadv2",HostPwritev2=>"__rt_host_pwritev2",HostSplice=>"__rt_host_splice",HostVmsplice=>"__rt_host_vmsplice",HostTee=>"__rt_host_tee",HostFdDup3=>"__rt_host_fd_dup3",HostFdPipe=>"__rt_host_fd_pipe",HostFdDup=>"__rt_host_fd_dup",HostFdSync=>"__rt_host_fd_sync",HostFdDataSync=>"__rt_host_fd_data_sync",HostMemfdGetSeals=>"__rt_host_memfd_get_seals",HostMemfdAddSeal=>"__rt_host_memfd_add_seal",HostEventfdOpen=>"__rt_host_eventfd_open",HostPidfdOpen=>"__rt_host_pidfd_open",HostPidfdSendSignal=>"__rt_host_pidfd_send_signal",HostSocketOption=>"__rt_host_socket_option",HostSocketTimeout=>"__rt_host_socket_timeout",HostSocketMulticastInterface=>"__rt_host_socket_multicast_interface",HostSocketIpOption=>"__rt_host_socket_ip_option",HostSocketSend=>"__rt_host_socket_send",HostSocketSendTo=>"__rt_host_socket_send_to",HostSocketRecvFrom=>"__rt_host_socket_recv_from",HostSocketRecv=>"__rt_host_socket_recv",HostChmod=>"__rt_host_chmod",        AllocBuf=>"__rt_owned_alloc",FreeBuf=>"__rt_owned_free",HostXattrPathGet=>"__rt_host_xattr_path_get",HostXattrPathSet=>"__rt_host_xattr_path_set",HostXattrPathList=>"__rt_host_xattr_path_list",HostXattrPathRemove=>"__rt_host_xattr_path_remove",HostXattrLpathGet=>"__rt_host_xattr_lpath_get",HostXattrLpathSet=>"__rt_host_xattr_lpath_set",HostXattrLpathList=>"__rt_host_xattr_lpath_list",HostXattrLpathRemove=>"__rt_host_xattr_lpath_remove",HostSocketSendMsg=>"__rt_host_socket_sendmsg",HostSocketRecvMsg=>"__rt_host_socket_recvmsg",HostSocketSendMmsg=>"__rt_host_socket_sendmmsg",HostSocketRecvMmsg=>"__rt_host_socket_recvmmsg",HostSetpgid=>"__rt_host_setpgid",HostSetsid=>"__rt_host_setsid",HostSetpriority=>"__rt_host_setpriority",HostSetrlimit=>"__rt_host_setrlimit",HostReadahead=>"__rt_host_readahead",HostOpenat2=>"__rt_host_openat2",HostPidfdGetfd=>"__rt_host_pidfd_getfd",HostUtime=>"__rt_host_utime",HostUtimes=>"__rt_host_utimes",HostFutimesat=>"__rt_host_futimesat",HostUtimensat=>"__rt_host_utimensat",HostRunAt=>"__rt_host_run_at",FutexWaitv=>"__rt_page_futex_waitv",FutexWake=>"__rt_page_futex_wake",
+                MapPages=>"__rt_page_map",ProtectPages=>"__rt_page_protect",UnmapPages=>"__rt_page_unmap",MappedLen=>"__rt_page_len",MappedRead=>"__rt_page_read",MappedWrite=>"__rt_page_write",AdvisePages=>"__rt_page_advise",Msync=>"__rt_page_msync",Mincore=>"__rt_page_mincore",Mlock=>"__rt_page_mlock",Munlock=>"__rt_page_munlock",Mlock2=>"__rt_page_mlock2",
         HostArgCount=>"__rt_host_arg_count",HostArgAt=>"__rt_host_arg_at",HostOpen=>"__rt_host_open",
         HostReadByte=>"__rt_host_read_byte",HostWriteByte=>"__rt_host_write_byte",HostClose=>"__rt_host_close",HostRead=>"__rt_host_read",HostWrite=>"__rt_host_write",
         SchedSpawn|IoFuture|IrqFuture=>"__rt_sched_spawn",SchedPoll=>"__rt_sched_poll",SchedValue=>"__rt_sched_value",SchedYield=>"__rt_sched_yield",SchedSelect2=>"__rt_sched_select2",SchedSelect3=>"__rt_sched_select3",SchedRun=>"__rt_sched_run",SchedCancel=>"__rt_sched_cancel",SchedIoPoll=>"__rt_sched_io_poll",
@@ -3258,7 +3922,7 @@ pub(crate) fn used(p:&crate::ast::CompiledProgram)->std::collections::BTreeSet<&
 /// Includes transactional allocation status outputs, through transitive calls.
 /// Unknown callees conservatively may write without a complete directory.
 pub(crate) fn may_read_memory(body:&[crate::ast::SirStmt],funcs:&[crate::ast::SirFunc])->bool {
-    scan(body.iter().collect(),funcs,true).iter().any(|n|matches!(*n,"__rt_scope_execute_private"|"__rt_scope_run_joined"|"__rt_scope_word_create_checked"|"__rt_scope_word_drop_checked"|"__rt_scope_word_load"|"__rt_scope_word_store"|"__rt_scope_word_cas"|"__rt_scope_word_wait"|"__rt_scope_word_wake"|"__rt_owned_try_resize"|"__rt_host_readv2"|"__rt_host_pread"|"__rt_host_preadv"|"__rt_host_preadv2"|"__rt_page_mincore"|"__rt_host_read"|"__rt_host_read_dir"|"__rt_host_readlink"|"__rt_host_getcwd"|"__rt_host_uname"|"__rt_host_xattr_get"|"__rt_host_xattr_list"|"__rt_host_epoll_wait"|"__rt_host_epoll_pwait"|"__rt_host_timerfd_gettime"|"__rt_host_getrandom"|"__rt_host_getcpu"|"__rt_host_sysinfo"|"__rt_host_times"|"__rt_host_getpriority"|"__rt_host_ioprio_get"|"__rt_host_sched_getscheduler"|"__rt_host_sched_getparam"|"__rt_host_sched_get_priority_min"|"__rt_host_sched_get_priority_max"|"__rt_host_sched_rr_get_interval"|"__rt_host_sched_getattr"|"__rt_host_capget"|"__rt_host_clock_getres"|"__rt_host_epoll_pwait2"|"__rt_host_res_ids"|"__rt_host_groups"|"__rt_host_rlimit"|"__rt_host_rusage"|"__rt_host_statx"|"__rt_host_fstatat"|"__rt_host_statfs"|"__rt_host_fstatfs"))
+    scan(body.iter().collect(),funcs,true).iter().any(|n|matches!(*n,"__rt_scope_execute_private"|"__rt_scope_run_joined"|"__rt_scope_word_create_checked"|"__rt_scope_word_drop_checked"|"__rt_scope_word_load"|"__rt_scope_word_store"|"__rt_scope_word_cas"|"__rt_scope_word_wait"|"__rt_scope_word_wake"|"__rt_owned_try_resize"|"__rt_host_readv2"|"__rt_host_pread"|"__rt_host_preadv"|"__rt_host_preadv2"|"__rt_page_mincore"|"__rt_host_read"|"__rt_host_read_dir"|"__rt_host_readlink"|"__rt_host_getcwd"|"__rt_host_uname"|"__rt_host_xattr_get"|"__rt_host_xattr_list"|"__rt_host_epoll_wait"|"__rt_host_epoll_pwait"|"__rt_host_timerfd_gettime"|"__rt_host_getrandom"|"__rt_host_getcpu"|"__rt_host_sysinfo"|"__rt_host_times"|"__rt_host_getpriority"|"__rt_host_ioprio_get"|"__rt_host_sched_getscheduler"|"__rt_host_sched_getparam"|"__rt_host_sched_get_priority_min"|"__rt_host_sched_get_priority_max"|"__rt_host_sched_rr_get_interval"|"__rt_host_sched_getattr"|"__rt_host_capget"|"__rt_host_clock_getres"|"__rt_host_epoll_pwait2"|"__rt_host_res_ids"|"__rt_host_groups"|"__rt_host_rlimit"|"__rt_host_rusage"|"__rt_host_xattr_path_get"|"__rt_host_xattr_lpath_get"|"__rt_host_xattr_path_list"|"__rt_host_xattr_lpath_list"|"__rt_host_socket_recvmsg"|"__rt_host_socket_recvmmsg"|"__rt_host_statx"|"__rt_host_fstatat"|"__rt_host_statfs"|"__rt_host_fstatfs"))
 }
 fn scan<'a>(mut stmts:Vec<&'a crate::ast::SirStmt>,funcs:&'a [crate::ast::SirFunc],follow:bool)->std::collections::BTreeSet<&'static str> {
     use crate::ast::{SirStmt as S,SirExpr as E,SirCfgTerm as T};
@@ -3424,13 +4088,14 @@ fn page_map(name:&str)->Vec<u8> {
             c.label("fail");c.b(&[0x48,0x81,0xc4,0,0x10,0,0,0xc3]);
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
         }
-        "__rt_page_mlock"|"__rt_page_munlock"=>{
+        "__rt_page_mlock"|"__rt_page_mlock2"|"__rt_page_munlock"=>{
             // rdi=live owner, rsi=page-aligned offset, rdx=page-aligned
             // len>0 inside the logical mapping. Range validation precedes
             // the syscall; EPERM/ENOMEM and every other kernel error
             // surface unchanged (the borrowed owner is never invalidated
             // and no retry runs: a cancelled lock request must stay
-            // observable).
+            // observable). mlock2 additionally takes rcx=onfault bool
+            // (closed 0/1) forwarded as the MLOCK_ONFAULT flag bit.
             c.b(&[0x48,0x85,0xff]);c.branch(&[0x0f,0x84],"invalid");
             c.b(&[0x48,0x81,0x7f,24,0x50,0x41,0x4d,0x50]);c.branch(&[0x0f,0x85],"invalid");
             c.b(&[0x48,0x85,0xf6]);c.branch(&[0x0f,0x88],"invalid");
@@ -3439,8 +4104,15 @@ fn page_map(name:&str)->Vec<u8> {
             c.b(&[0x48,0xf7,0xc2,0xff,0x0f,0,0]);c.branch(&[0x0f,0x85],"invalid");
             c.b(&[0x48,0x89,0xf0,0x48,0x01,0xd0]);c.branch(&[0x0f,0x82],"invalid");
             c.b(&[0x48,0x3b,0x07]);c.branch(&[0x0f,0x87],"invalid");
-            c.b(&[0x48,0x81,0xc7,0,0x10,0,0,0x48,0x01,0xf7,0x48,0x89,0xd6]); // addr, len
-            let nr=if name=="__rt_page_mlock" {149} else {150};
+            c.b(&[0x48,0x81,0xc7,0,0x10,0,0,0x48,0x01,0xf7]); // addr = base + offset
+            if name=="__rt_page_mlock2" {
+                c.b(&[0x48,0x83,0xf9,1]);c.branch(&[0x0f,0x87],"invalid"); // cmp rcx,1; ja
+                c.b(&[0x48,0x89,0xd6]); // mov rsi,rdx (len; preserve before flags overwrite)
+                c.b(&[0x48,0x89,0xca]); // mov rdx,rcx (flags)
+            } else {
+                c.b(&[0x48,0x89,0xd6]); // mov rsi,rdx (len)
+            }
+            let nr=if name=="__rt_page_mlock" {149} else if name=="__rt_page_mlock2" {325} else {150};
             c.b(&[0xb8,nr as u8,(nr>>8) as u8,0,0,0x0f,0x05,0xc3]);
             c.label("invalid");c.b(&[0x48,0xc7,0xc0,0xea,0xff,0xff,0xff,0xc3]);
         }

@@ -77,7 +77,7 @@ runtime-тестов до реализации; их contracts и evidence пр�
 `tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
 `tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;
 **P** `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs`;
-**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **T10** `tests/linux_alloc_time_stage10_tests.rs`; **T13** `tests/linux_vector_io_stage13_tests.rs`; **T14** `tests/linux_paths_meta_tests.rs`, `tests/linux_process_time_stage14_tests.rs`; **Q** `tests/linux_sysinfo_sched_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
+**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **T10** `tests/linux_alloc_time_stage10_tests.rs`; **T13** `tests/linux_vector_io_stage13_tests.rs`; **T16** `tests/linux_xattr_msg_tests.rs`; **T14** `tests/linux_paths_meta_tests.rs`, `tests/linux_process_time_stage14_tests.rs`; **Q** `tests/linux_sysinfo_sched_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
 **A** `tests/allocator_runtime_tests.rs`; **S** `src/par_threads_x86.rs`,
 `src/async_scheduler_x86.rs`, `tests/scheduler_runtime_regression_tests.rs`;
 **X** `src/codegen_x86_64.rs`, `tests/host_runtime_tests.rs`; **B**
@@ -243,7 +243,7 @@ ABI или ветка была протестирована. Детальные 
 | `GETTID` | 186 | 178 | 178 | W | std.os.gettid (calling thread id; numeric id proves no ownership or liveness) | x86 | I10 |
 | `GETTIMEOFDAY` | 96 | 169 | 169 | D | Legacy time interface: prefer typed clock and wait operations | — | design |
 | `GETUID` | 102 | 174 | 174 | W | std.os.getuid (closed identity query, plain non-negative int) | x86 | I10 |
-| `GETXATTR` | 191 | 8 | 8 | P | Filesystem attributes: bounded byte buffers, capability and flags policy | — | design |
+| `GETXATTR` | 191 | 8 | 8 | W | std.os.xattr_path_get (user.* name revalidated, private NUL-terminated path copy, bounded output <=65536, size-0 query, EINTR retried) | x86 | T16 |
 | `GET_KERNEL_SYMS` | 177 | — | — | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `GET_MEMPOLICY` | 239 | 236 | 236 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `GET_ROBUST_LIST` | 274 | 100 | 100 | D | Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts | — | design |
@@ -276,20 +276,20 @@ ABI или ветка была протестирована. Детальные 
 | `LANDLOCK_CREATE_RULESET` | 444 | 444 | 444 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `LANDLOCK_RESTRICT_SELF` | 446 | 446 | 446 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `LCHOWN` | 94 | — | — | W | std.os.lchown_bytes (ownership change without following the final symlink) | x86 | T14 |
-| `LGETXATTR` | 192 | 9 | 9 | P | Filesystem attributes: bounded byte buffers, capability and flags policy | — | design |
+| `LGETXATTR` | 192 | 9 | 9 | W | std.os.xattr_lpath_get (link itself; same bounds and EINTR policy as xattr_path_get) | x86 | T16 |
 | `LINK` | 86 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.link_bytes/linkat_bytes provide the checked path subset via linkat with AT_FDCWD; no direct link syscall | — | design |
 | `LINKAT` | 265 | 37 | 37 | W | std.os.link_bytes/linkat_bytes; typed DirFd and LinkFollow, raw flags closed to {0, AT_SYMLINK_FOLLOW} | x86 | L |
 | `LISTEN` | 50 | 201 | 201 | W | std.os.socket_listen | x86 | N |
-| `LISTXATTR` | 194 | 11 | 11 | P | Filesystem attributes: bounded byte buffers, capability and flags policy | — | design |
-| `LLISTXATTR` | 195 | 12 | 12 | P | Filesystem attributes: bounded byte buffers, capability and flags policy | — | design |
+| `LISTXATTR` | 194 | 11 | 11 | W | std.os.xattr_path_list (bounded output <=65536, size-0 query, EINTR retried) | x86 | T16 |
+| `LLISTXATTR` | 195 | 12 | 12 | W | std.os.xattr_lpath_list (link itself; bounded output, size-0 query, EINTR retried) | x86 | T16 |
 | `LOOKUP_DCOOKIE` | 212 | 18 | 18 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
-| `LREMOVEXATTR` | 198 | 15 | 15 | P | Filesystem attributes: bounded byte buffers, capability and flags policy | — | design |
+| `LREMOVEXATTR` | 198 | 15 | 15 | W | std.os.xattr_lpath_remove (link itself; never retried) | x86 | T16 |
 | `LSEEK` | 8 | 62 | 62 | W | std.os.seek/memfd_seek; std.fs.host_seek; file_size | x86 | F,X |
-| `LSETXATTR` | 189 | 6 | 6 | P | Filesystem attributes: bounded byte buffers, capability and flags policy | — | design |
+| `LSETXATTR` | 189 | 6 | 6 | W | std.os.xattr_lpath_set (link itself; closed mode flags; never retried) | x86 | T16 |
 | `LSTAT` | 6 | — | — | W | std.os.lstat_bytes (typed Statx via AT_SYMLINK_NOFOLLOW; raw lstat_raw unchanged) | x86 | T14 |
 | `MADVISE` | 28 | 233 | 233 | W | std.mem.advise_pages (Normal/Random/Sequential only) | x86 | G |
 | `MBIND` | 237 | 235 | 235 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
-| `MEMBARRIER` | 324 | 283 | 283 | P | Memory/IPC: linear owner, layout, sharing and synchronization contract | — | design |
+| `MEMBARRIER` | 324 | 283 | 283 | W | std.os.membarrier (MembarrierCmd closed enum 0..10, flags pinned to 0, Query returns the mask verbatim) | x86 | T16 |
 | `MEMFD_CREATE` | 319 | 279 | 279 | W | std.os.memfd_open (fixed CLOEXEC and ALLOW_SEALING) | x86 | I8 |
 | `MEMFD_SECRET` | 447 | 447† | 447† | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `MIGRATE_PAGES` | 256 | 238 | 238 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
@@ -299,7 +299,7 @@ ABI или ветка была протестирована. Детальные 
 | `MKNOD` | 133 | — | — | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `MKNODAT` | 259 | 33 | 33 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `MLOCK` | 149 | 228 | 228 | W | std.mem.mlock (page-aligned range inside mapping; EPERM/ENOMEM surface as-is, no retry) | x86 | T13 |
-| `MLOCK2` | 325 | 284 | 284 | P | Memory mapping extension: typed owner, ranges and kernel error transitions | — | design |
+| `MLOCK2` | 325 | 284 | 284 | W | std.mem.mlock2 (onfault bool forwards MLOCK_ONFAULT; page-aligned range inside the logical mapping; kernel errors surface as-is) | x86 | T16 |
 | `MLOCKALL` | 151 | 230 | 230 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `MMAP` | 9 | 222 | 222 | W | std.mem.map_pages; owned buffers; scheduler shared mapping | pages + x86 others | G,A,S |
 | `MODIFY_LDT` | 154 | — | — | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
@@ -324,7 +324,7 @@ ABI или ветка была протестирована. Детальные 
 | `MUNLOCKALL` | 152 | 231 | 231 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `MUNMAP` | 11 | 215 | 215 | W | std.mem.unmap_pages; owned buffer cleanup | pages + x86 buffers | G,A |
 | `NAME_TO_HANDLE_AT` | 303 | 264 | 264 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
-| `NANOSLEEP` | 35 | 101 | 101 | P | Clocks and waiting: typed clock/time range and interruption semantics | — | design |
+| `NANOSLEEP` | 35 | 101 | 101 | W | std.os.nanosleep (relative timeout ns>=0; ns==0 returns Ok(0) without a syscall; EINTR surfaced without retry, distinct from clock_nanosleep) | x86 | T16 |
 | `NEWFSTATAT` | 262 | 79† | 79† | W | std.os.stat_bytes/lstat_bytes (typed Statx from struct stat); std.os.lstat_raw and std.fs.host_lstat keep their own rows | x86 | M,T14 |
 | `NFSSERVCTL` | 180 | 42 | 42 | D | Legacy or obsolete ABI; no new general wrapper (prefer maintained replacement) | — | design |
 | `OPEN` | 2 | — | — | D | Limited higher-level alternative exists; no general raw variant; std.os.open_bytes uses openat with a closed OpenMode set | — | design |
@@ -371,10 +371,10 @@ ABI или ветка была протестирована. Детальные 
 | `READV` | 19 | 65 | 65 | W | std.os.readv2, exactly two checked byte slices | x86 | FD |
 | `REBOOT` | 169 | 142 | 142 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `RECVFROM` | 45 | 207 | 207 | W | std.os.socket_recv/socket_recv_from_ipv4/socket_recv_from_ipv6 | x86 | N |
-| `RECVMMSG` | 299 | 243 | 243 | P | Connected/addressed sockets: typed family/address, short I/O and close state | — | design |
-| `RECVMSG` | 47 | 212 | 212 | P | Connected/addressed sockets: typed family/address, short I/O and close state | — | design |
+| `RECVMMSG` | 299 | 243 | 243 | W | std.os.socket_recvmmsg (two messages, one iovec each, MmsgRead lengths shape-checked, no ancillary data and no timeout; without DONTWAIT it waits for both messages) | x86 | T16 |
+| `RECVMSG` | 47 | 212 | 212 | W | std.os.socket_recvmsg (two iovecs on private msghdr, RecvMsgFlags closed subset, no ancillary data, short count = Ok(n), EINTR retried) | x86 | T16 |
 | `REMAP_FILE_PAGES` | 216 | 234 | 234 | D | Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts | — | design |
-| `REMOVEXATTR` | 197 | 14 | 14 | P | Filesystem attributes: bounded byte buffers, capability and flags policy | — | design |
+| `REMOVEXATTR` | 197 | 14 | 14 | W | std.os.xattr_path_remove (user.* name; mutation never retried) | x86 | T16 |
 | `RENAME` | 82 | — | — | H | std.fs.host_rename | x86 | D |
 | `RENAMEAT` | 264 | 38† | — | D | Limited higher-level alternative exists; no general raw variant; std.fs.rename provides a path-based subset, not arbitrary dirfds | — | design |
 | `RENAMEAT2` | 316 | 276 | 276 | W | std.os.rename_new_bytes; std.fs.host_rename_new (RENAME_NOREPLACE) | x86 | D,F |
@@ -411,8 +411,8 @@ ABI или ветка была протестирована. Детальные 
 | `SEMOP` | 65 | 193 | 193 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
 | `SEMTIMEDOP` | 220 | 192 | 192 | D | POSIX or SysV IPC requires separate lifecycle, limits and shared-memory design | — | design |
 | `SENDFILE` | 40 | 71 | 71 | W | std.os.sendfile (private input offset; input position untouched, seekable output position advances, short count = Ok(n)) | x86 | T10 |
-| `SENDMMSG` | 307 | 269 | 269 | P | Connected/addressed sockets: typed family/address, short I/O and close state | — | design |
-| `SENDMSG` | 46 | 211 | 211 | P | Connected/addressed sockets: typed family/address, short I/O and close state | — | design |
+| `SENDMMSG` | 307 | 269 | 269 | W | std.os.socket_sendmmsg (two messages with one iovec each on private mmsghdrs, closed flags, short batch = Ok(n)) | x86 | T16 |
+| `SENDMSG` | 46 | 211 | 211 | W | std.os.socket_sendmsg (two iovecs on private msghdr, msg_name=NULL, SendMsgFlags closed subset with NOSIGNAL bit, short count = Ok(n), EINTR retried) | x86 | T16 |
 | `SENDTO` | 44 | 206 | 206 | W | std.os.socket_send/socket_send_all/socket_send_to_ipv4/socket_send_to_ipv6 (MSG_NOSIGNAL) | x86 | N |
 | `SETDOMAINNAME` | 171 | 162 | 162 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `SETFSGID` | 123 | 152 | 152 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
@@ -433,7 +433,7 @@ ABI или ветка была протестирована. Детальные 
 | `SETSOCKOPT` | 54 | 208 | 208 | W | std.os.socket_option/socket_extra_option/socket_timeout/socket_ip_option/socket_multicast_ipv4/socket_multicast_ipv6/socket_multicast_interface_ipv4/socket_multicast_interface_ipv6 | x86 | N |
 | `SETTIMEOFDAY` | 164 | 170 | 170 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `SETUID` | 105 | 146 | 146 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
-| `SETXATTR` | 188 | 5 | 5 | P | Filesystem attributes: bounded byte buffers, capability and flags policy | — | design |
+| `SETXATTR` | 188 | 5 | 5 | W | std.os.xattr_path_set (XattrSetMode Upsert/Create/Replace closed to 0/1/2; mutation never retried) | x86 | T16 |
 | `SET_MEMPOLICY` | 238 | 237 | 237 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `SET_MEMPOLICY_HOME_NODE` | 450 | 450 | 450 | D | Privileged, global or security-sensitive state: no general wrapper in current scope | — | design |
 | `SET_ROBUST_LIST` | 273 | 99 | 99 | D | Raw fork/clone/VM/thread state cannot satisfy current ownership and memory contracts | — | design |

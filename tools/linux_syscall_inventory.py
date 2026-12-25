@@ -90,6 +90,21 @@ PATHS = {
  'MINCORE': ('W', 'std.mem.mincore (bounded residency vector, copy-out only on success, EINTR retried)', 'x86', 'T13'),
  'MLOCK': ('W', 'std.mem.mlock (page-aligned range inside mapping; EPERM/ENOMEM surface as-is, no retry)', 'x86', 'T13'),
  'MUNLOCK': ('W', 'std.mem.munlock (page-aligned range inside mapping; EPERM/ENOMEM surface as-is, no retry)', 'x86', 'T13'),
+ 'GETXATTR': ('W', 'std.os.xattr_path_get (user.* name revalidated, private NUL-terminated path copy, bounded output <=65536, size-0 query, EINTR retried)', 'x86', 'T16'),
+ 'LGETXATTR': ('W', 'std.os.xattr_lpath_get (link itself; same bounds and EINTR policy as xattr_path_get)', 'x86', 'T16'),
+ 'SETXATTR': ('W', 'std.os.xattr_path_set (XattrSetMode Upsert/Create/Replace closed to 0/1/2; mutation never retried)', 'x86', 'T16'),
+ 'LSETXATTR': ('W', 'std.os.xattr_lpath_set (link itself; closed mode flags; never retried)', 'x86', 'T16'),
+ 'LISTXATTR': ('W', 'std.os.xattr_path_list (bounded output <=65536, size-0 query, EINTR retried)', 'x86', 'T16'),
+ 'LLISTXATTR': ('W', 'std.os.xattr_lpath_list (link itself; bounded output, size-0 query, EINTR retried)', 'x86', 'T16'),
+ 'REMOVEXATTR': ('W', 'std.os.xattr_path_remove (user.* name; mutation never retried)', 'x86', 'T16'),
+ 'LREMOVEXATTR': ('W', 'std.os.xattr_lpath_remove (link itself; never retried)', 'x86', 'T16'),
+ 'SENDMSG': ('W', 'std.os.socket_sendmsg (two iovecs on private msghdr, msg_name=NULL, SendMsgFlags closed subset with NOSIGNAL bit, short count = Ok(n), EINTR retried)', 'x86', 'T16'),
+ 'RECVMSG': ('W', 'std.os.socket_recvmsg (two iovecs on private msghdr, RecvMsgFlags closed subset, no ancillary data, short count = Ok(n), EINTR retried)', 'x86', 'T16'),
+ 'SENDMMSG': ('W', 'std.os.socket_sendmmsg (two messages with one iovec each on private mmsghdrs, closed flags, short batch = Ok(n))', 'x86', 'T16'),
+ 'RECVMMSG': ('W', 'std.os.socket_recvmmsg (two messages, one iovec each, MmsgRead lengths shape-checked, no ancillary data and no timeout; without DONTWAIT it waits for both messages)', 'x86', 'T16'),
+ 'MEMBARRIER': ('W', 'std.os.membarrier (MembarrierCmd closed enum 0..10, flags pinned to 0, Query returns the mask verbatim)', 'x86', 'T16'),
+ 'MLOCK2': ('W', 'std.mem.mlock2 (onfault bool forwards MLOCK_ONFAULT; page-aligned range inside the logical mapping; kernel errors surface as-is)', 'x86', 'T16'),
+ 'NANOSLEEP': ('W', 'std.os.nanosleep (relative timeout ns>=0; ns==0 returns Ok(0) without a syscall; EINTR surfaced without retry, distinct from clock_nanosleep)', 'x86', 'T16'),
  'MEMFD_CREATE': ('W', 'std.os.memfd_open (fixed CLOEXEC and ALLOW_SEALING)', 'x86', 'I8'),
  'FSETXATTR': ('W', 'std.os.xattr_set (user namespace, closed flags)', 'x86', 'I8'),
  'FGETXATTR': ('W', 'std.os.xattr_get (user namespace, bounded buffer)', 'x86', 'I8'),
@@ -284,7 +299,7 @@ runtime-тестов до реализации; их contracts и evidence пр�
 `tests/random_io_runtime_tests.rs`; **D** `tests/directory_runtime_tests.rs`,
 `tests/publication_runtime_tests.rs`; **M** `tests/metadata_runtime_tests.rs`;
 **P** `tests/process_runtime_tests.rs`, `tests/std_os_linux_tests.rs`;
-**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **T10** `tests/linux_alloc_time_stage10_tests.rs`; **T13** `tests/linux_vector_io_stage13_tests.rs`; **T14** `tests/linux_paths_meta_tests.rs`, `tests/linux_process_time_stage14_tests.rs`; **Q** `tests/linux_sysinfo_sched_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
+**N** `tests/std_os_linux_tests.rs`; **FD** `tests/linux_fd_io_tests.rs`; **I8** `tests/linux_specialized_stage8_tests.rs`, `tests/linux_inotify_stage8_tests.rs`, `tests/linux_xattr_stage8_tests.rs`, `tests/linux_epoll_timerfd_tests.rs`; **I9** `tests/linux_getrandom_tests.rs`; **I10** `tests/linux_identity_tests.rs`; **T10** `tests/linux_alloc_time_stage10_tests.rs`; **T13** `tests/linux_vector_io_stage13_tests.rs`; **T16** `tests/linux_xattr_msg_tests.rs`; **T14** `tests/linux_paths_meta_tests.rs`, `tests/linux_process_time_stage14_tests.rs`; **Q** `tests/linux_sysinfo_sched_tests.rs`; **T** `tests/clock_runtime_tests.rs`,`tests/std_os_linux_tests.rs`; **G** `tests/page_mapping_runtime_tests.rs`;
 **A** `tests/allocator_runtime_tests.rs`; **S** `src/par_threads_x86.rs`,
 `src/async_scheduler_x86.rs`, `tests/scheduler_runtime_regression_tests.rs`;
 **X** `src/codegen_x86_64.rs`, `tests/host_runtime_tests.rs`; **B**

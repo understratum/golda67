@@ -428,7 +428,7 @@ impl Model<'_,'_> {
                     }
                     // The full initialized byte view is required even for read:
                     // EOF/error/short read must NOT initialize the untouched tail.
-                    StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostReadlink|StdFn::HostReadv2|StdFn::HostPread|StdFn::HostRead|StdFn::HostWritev2|StdFn::HostPwrite|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostGetrandom|StdFn::HostResIds|StdFn::HostGroups|StdFn::HostRlimit|StdFn::HostRusage|StdFn::HostStatx|StdFn::HostFstatat|StdFn::HostStatfs|StdFn::HostFstatfs=>{if check{self.require_bytes(state,val(state,&args[1]),None,None)?;if matches!(func,StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom) {self.require_bytes(state,val(state,&args[4]),None,None)?;}if matches!(func,StdFn::HostReadv2|StdFn::HostWritev2) {self.require_bytes(state,val(state,&args[2]),None,None)?;}if matches!(func,StdFn::HostLstat|StdFn::HostReadlink|StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostStatx|StdFn::HostFstatat|StdFn::HostStatfs) {self.require_bytes(state,val(state,&args[0]),None,None)?;}}},                    // Metadata/address construction does not read payload.
+                    StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrList|StdFn::HostXattrPathGet|StdFn::HostXattrLpathGet|StdFn::HostXattrPathSet|StdFn::HostXattrLpathSet|StdFn::HostXattrPathList|StdFn::HostXattrLpathList|StdFn::HostXattrPathRemove|StdFn::HostXattrLpathRemove|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostReadlink|StdFn::HostReadv2|StdFn::HostPread|StdFn::HostRead|StdFn::HostWritev2|StdFn::HostPwrite|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostSocketSendMsg|StdFn::HostSocketRecvMsg|StdFn::HostSocketSendMmsg|StdFn::HostSocketRecvMmsg|StdFn::HostGetrandom|StdFn::HostResIds|StdFn::HostGroups|StdFn::HostRlimit|StdFn::HostRusage|StdFn::HostStatx|StdFn::HostFstatat|StdFn::HostStatfs|StdFn::HostFstatfs=>{if check{self.require_bytes(state,val(state,&args[1]),None,None)?;if matches!(func,StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom) {self.require_bytes(state,val(state,&args[4]),None,None)?;}if matches!(func,StdFn::HostReadv2|StdFn::HostWritev2|StdFn::HostSocketSendMsg|StdFn::HostSocketRecvMsg|StdFn::HostSocketSendMmsg|StdFn::HostSocketRecvMmsg|StdFn::HostXattrPathGet|StdFn::HostXattrLpathGet|StdFn::HostXattrPathSet|StdFn::HostXattrLpathSet) {self.require_bytes(state,val(state,&args[2]),None,None)?;}if matches!(func,StdFn::HostSocketRecvMmsg) {self.require_bytes(state,val(state,&args[3]),None,None)?;}if matches!(func,StdFn::HostLstat|StdFn::HostReadlink|StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrPathGet|StdFn::HostXattrLpathGet|StdFn::HostXattrPathSet|StdFn::HostXattrLpathSet|StdFn::HostXattrPathList|StdFn::HostXattrLpathList|StdFn::HostXattrPathRemove|StdFn::HostXattrLpathRemove|StdFn::HostStatx|StdFn::HostFstatat|StdFn::HostStatfs) {self.require_bytes(state,val(state,&args[0]),None,None)?;}}},                    // Metadata/address construction does not read payload.
                     StdFn::SretBorrow|StdFn::SharedBorrow|StdFn::SliceFromArray|StdFn::SliceFromBuf|StdFn::SliceSubslice {..}|StdFn::StrSlice|StdFn::SliceLen|StdFn::StrLen|StdFn::Len|StdFn::BufLen|StdFn::FatPtrMake|StdFn::FatPtrRawPtr|StdFn::FatPtrRawLen|StdFn::BlackBox|StdFn::DmaSubmit|StdFn::DmaComplete|StdFn::TryResizeBuf|StdFn::EmptyBuf|StdFn::AllocBuf|StdFn::DmaAlloc|StdFn::SchedFree=>{},
                     _=>if check{for arg in args {let value=val(state,arg);if value.descriptor.is_some(){self.require_bytes(state,value,None,None)?;}}},
                 }
@@ -1003,6 +1003,65 @@ impl Model<'_,'_> {
                         }
                         value=Value {reads:trace.0,moves:trace.1,..Value::default()};
                     }
+                    SirExpr::StdCall {func:func @ (StdFn::HostXattrPathGet|StdFn::HostXattrLpathGet|StdFn::HostXattrPathSet|StdFn::HostXattrLpathSet|StdFn::HostXattrPathList|StdFn::HostXattrLpathList|StdFn::HostXattrPathRemove|StdFn::HostXattrLpathRemove),args}=>{
+                        // args[0]=path Str loan; name-bearing forms (get/set/remove)
+                        // also loan args[1] as a Str. Buffer: args[2] for get/set,
+                        // args[1] for list; get/list publish into it.
+                        if check {
+                            for k in [0usize,1] {
+                                if k==1 && matches!(func,StdFn::HostXattrPathList|StdFn::HostXattrLpathList) {continue;}
+                                let input=state.values[self.id(&args[k])];
+                                let d=input.descriptor.ok_or_else(||error(self.f,"path xattr string lacks descriptor"))?;
+                                if input.invalid||input.unproved_address {return Err(error(self.f,"path xattr string lacks live checked bytes"));}
+                                d.access(1,false).map_err(|m|error(self.f,m))?;
+                                if d.encoding!=Encoding::Bytes{return Err(error(self.f,"path xattr string encoding mismatch"))}
+                            }
+                        }
+                        if !matches!(func,StdFn::HostXattrPathRemove|StdFn::HostXattrLpathRemove) {
+                            let writable=matches!(func,StdFn::HostXattrPathGet|StdFn::HostXattrLpathGet|StdFn::HostXattrPathList|StdFn::HostXattrLpathList);
+                            let bi=if matches!(func,StdFn::HostXattrPathList|StdFn::HostXattrLpathList) {1} else {2};
+                            let target=state.values[self.id(&args[bi])];
+                            if check {
+                                if target.invalid||target.unproved_address{return Err(error(self.f,"path xattr buffer lacks a live checked byte descriptor"));}
+                                let d=target.descriptor.ok_or_else(||error(self.f,"path xattr buffer lacks a byte descriptor"))?;
+                                d.access(1,writable).map_err(|m|error(self.f,m))?;
+                                if d.encoding!=Encoding::Integer(false,8){return Err(error(self.f,"path xattr buffer requires u8 encoding"));}
+                                if writable&&d.object&frozen!=0{return Err(error(self.f,"path xattr read targets a frozen shared object"));}
+                            }
+                            if writable {self.write(state,Self::memory_places(target),Value::default(),check)?;}
+                        }
+                        value=Value {reads:trace.0,moves:trace.1,..Value::default()};
+                    }
+                    SirExpr::StdCall {func:func @ (StdFn::HostSocketSendMsg|StdFn::HostSocketRecvMsg|StdFn::HostSocketSendMmsg|StdFn::HostSocketRecvMmsg),args}=>{
+                        // args[1]/args[2] are the message buffers (two messages of one
+                        // iovec each for the batch forms); recvmmsg also publishes
+                        // into the flags+lens record at args[3]. Send forms read only.
+                        let writable=matches!(func,StdFn::HostSocketRecvMsg|StdFn::HostSocketRecvMmsg);
+                        for k in [1usize,2] {
+                            let target=state.values[self.id(&args[k])];
+                            if check {
+                                if target.invalid||target.unproved_address{return Err(error(self.f,"socket message buffer lacks a live checked byte descriptor"));}
+                                let d=target.descriptor.ok_or_else(||error(self.f,"socket message buffer lacks a byte descriptor"))?;
+                                d.access(1,writable).map_err(|m|error(self.f,m))?;
+                                if d.encoding!=Encoding::Integer(false,8){return Err(error(self.f,"socket message buffer requires u8 encoding"));}
+                                if writable&&d.object&frozen!=0{return Err(error(self.f,"socket message read targets a frozen shared object"));}
+                            }
+                            if writable {self.write(state,Self::memory_places(target),Value::default(),check)?;}
+                        }
+                        if matches!(func,StdFn::HostSocketRecvMmsg) {
+                            let record=state.values[self.id(&args[3])];
+                            if check {
+                                if record.invalid||record.unproved_address{return Err(error(self.f,"recvmmsg record lacks a live checked byte descriptor"));}
+                                let d=record.descriptor.ok_or_else(||error(self.f,"recvmmsg record lacks a byte descriptor"))?;
+                                d.access(1,true).map_err(|m|error(self.f,m))?;
+                                if d.encoding!=Encoding::Integer(false,8){return Err(error(self.f,"recvmmsg record requires u8 encoding"));}
+                                if d.object&frozen!=0{return Err(error(self.f,"recvmmsg record read targets a frozen shared object"));}
+                            }
+                            self.write(state,Self::memory_places(record),Value::default(),check)?;
+                        }
+                        value=Value {reads:trace.0,moves:trace.1,..Value::default()};
+                    }
+
                     SirExpr::StdCall {func:func @ (StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostReadlink|StdFn::HostReadv2|StdFn::HostPread|StdFn::HostRead|StdFn::HostWritev2|StdFn::HostPwrite|StdFn::HostPwritev|StdFn::HostPreadv|StdFn::HostPwritev2|StdFn::HostPreadv2|StdFn::HostVmsplice|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostEpollPwait2|StdFn::HostTimerfdGettime|StdFn::HostGetrandom|StdFn::HostSchedGetparam|StdFn::HostSchedRrGetInterval|StdFn::HostSchedGetattr|StdFn::HostCapget|StdFn::HostClockRes|StdFn::HostResIds|StdFn::HostGroups|StdFn::HostRlimit|StdFn::HostRusage|StdFn::HostStatx|StdFn::HostFstatat|StdFn::HostStatfs|StdFn::HostFstatfs),args}=>{
                         if matches!(func,StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostReadlink) && check {
                             let input=state.values[self.id(&args[0])];

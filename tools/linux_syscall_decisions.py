@@ -10,23 +10,10 @@ GROUPS = [
 '''),
     ('P', 'Paths and metadata: byte paths, dirfd ownership and typed flags/records', '''
 '''),
-    ('P', 'Filesystem attributes: bounded byte buffers, capability and flags policy', '''
-GETXATTR LGETXATTR LISTXATTR LLISTXATTR LREMOVEXATTR LSETXATTR REMOVEXATTR SETXATTR
-'''),
-    ('P', 'Connected/addressed sockets: typed family/address, short I/O and close state', '''
-RECVMMSG RECVMSG SENDMMSG SENDMSG
-'''),
-    ('P', 'Clocks and waiting: typed clock/time range and interruption semantics', '''
-NANOSLEEP
-'''),
     ('P', 'Memory/IPC: linear owner, layout, sharing and synchronization contract', '''
-MEMBARRIER
 '''),
     ('P', 'Child lifecycle: owned child, exec failure, reap and cancellation contract', '''
 WAITID
-'''),
-    ('P', 'Memory mapping extension: typed owner, ranges and kernel error transitions', '''
-MLOCK2
 '''),
     ('P', 'Signal operations: typed masks/process identity and async-signal safety', '''
 RT_SIGPENDING RT_SIGPROCMASK RT_SIGQUEUEINFO RT_SIGSUSPEND RT_SIGTIMEDWAIT RT_TGSIGQUEUEINFO TGKILL SIGNALFD4
