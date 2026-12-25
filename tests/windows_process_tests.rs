@@ -17,10 +17,10 @@ fn images()->&'static Vec<Image>{
    ("success",source_append(r#"let mut argv:[u8;64]=[u8(0);64]
 let mut u=append(&mut argv,0,"child.exe")
 u=append(&mut argv,u,"arg with spaces")
-assert(host_run("C:\\child.exe",(&argv).slice(0,u),0,1,2)==0)"#),true,0,0),
+assert(host_run("child.exe",(&argv).slice(0,u),0,1,2)==0)"#),true,0,0),
    ("exit_code",source_append(r#"let mut argv:[u8;64]=[u8(0);64]
 let u=append(&mut argv,0,"child.exe")
-assert(host_run("C:\\child.exe",(&argv).slice(0,u),0,1,2)==42)"#),true,0,42),
+assert(host_run("child.exe",(&argv).slice(0,u),0,1,2)==42)"#),true,0,42),
    ("path_invalid",source(r#"let mut argv:[u8;8]=[u8(0);8]
 assert(host_run("",(&argv).slice(0,8),0,1,2)==-22)"#),false,0,0),
    ("path_long",source(r#"let mut argv:[u8;8]=[u8(0);8]
@@ -106,8 +106,15 @@ fn windows_process_images_keep_pe_import_count(){
 fn native_windows_executes_process_images_and_compares_exit_codes(){
  for image in images().iter().filter(|i|i.native){
   let dir=image.path.parent().unwrap().join(&image.name);if dir.exists(){fs::remove_dir_all(&dir).unwrap();}fs::create_dir_all(&dir).unwrap();
-  // A real child: cmd.exe exits with a code derived from its first argument.
-  let child=dir.join("child.exe");
+  // Install a real Golda child (return 0 / return 42) as child.exe in the
+  // per-image dir. The image runs with cwd=dir and calls
+  // host_run("child.exe", ...); the runtime passes that relative path to
+  // CreateProcessW unchanged, whose search includes the caller's current
+  // directory, so the child is found there. (Path choice (i): relative +
+  // per-image dir — no absolute-path install/backup/restore.)
+  let child_src=format!("fn main()->int{{return {}}}",image.child_exit);
+  let child_art=golda::compile_source_with_options(&child_src,TargetOs::WindowsX86_64,CpuFeatures::baseline(),OptTier::O0,None).unwrap();
+  let child=dir.join("child.exe");fs::write(&child,&child_art.bytes).unwrap();
   let result=std::process::Command::new(&image.path).current_dir(&dir).output().unwrap();
   assert_eq!(result.status.code(),Some(image.exit),"{} {:?}",image.name,result.stderr);
   assert!(result.stderr.is_empty(),"{}",image.name);
