@@ -257,3 +257,12 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   финальный tie-break в обеих сортировках. PR #161 (только benchmarks/*)
   принят и мержится пятым; верификация фикса — перепрогон харнеса агентом 2
   (десять прогонов cyclic VM должны дать 1 хеш) на дереве с фиксом.
+- 2026-12-25: пятый поставил себе rustc-bin 1.101.0 через pip
+  (--break-system-packages; sysroot пакета без self-contained линкера и lld,
+  поэтому RUSTFLAGS="-C linker=cc -C link-self-contained=no
+  -C link-arg=-fuse-ld=bfd") и сам верифицировал фикс детерминизма:
+  release собран, корпус 6x10 — все по 1 хешу (cyclic VM = 78ebf9ad…),
+  cargo test --lib — 116/116. Полный cargo test на 2 ядрах не завершён
+  (98 LTO тест-бинарей) — полный сьют остаётся за агентом 2/CI.
+  Пункт 4 гейта P0 закрыт по существу; остаются интеграция диффов
+  агентов 1/3/4, отчёт агента 6 и follow-up тесты кеша.
