@@ -34,3 +34,12 @@ cargo build --release
 ```sh
 RUSTFLAGS="-C linker=cc -C link-self-contained=no -C link-arg=-fuse-ld=bfd" cargo build --release
 ```
+
+## Локальный результат фазы 2
+
+- `cargo build --release`: исходный запуск — exit `101` (self-contained linker); fallback с указанным `RUSTFLAGS` — exit `0`.
+- x86_64 сборка: exit `0`; `/tmp/prog_x86` — exit `45`.
+- `linux-aarch64` сборка: exit `1`, `E0902: LinuxAarch64: unsupported SIR expression in add_mul`.
+- `linux-riscv64` сборка: exit `1`, `E0902: LinuxRiscv64: unsupported SIR expression in add_mul`.
+- ELF machine для кросс-бинарей: `NOT_RUN_LOCAL` — `/tmp/prog_aarch64` и `/tmp/prog_riscv64` не созданы.
+- `qemu-aarch64` и `qemu-riscv64`: `NOT_RUN_LOCAL` — команды локально не найдены.
