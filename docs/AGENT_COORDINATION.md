@@ -350,3 +350,13 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   корректно остановился. Исправленная проверка: diff stash только по файлам,
   которые stash сам трогал, должен быть пуст; затем drop. Инвентарь ветки
   смотреть как origin/main..HEAD.
+- 2026-12-25: агент 4 закрыл трек в заявленном объёме (PR #164, ветка
+  arena/b63f25e4-golda67, 11 файлов): A — mutation-корпус 19/19; B — P6
+  observations/memory/FP-матрица/portable replay 11/11 + регрессия 270;
+  C — P7 witness checker (10 правил) + capsules 9/9; полный cargo test у
+  него 2224 passed. CI PR #164 на момент проверки pending — мерж после
+  зелёных чеков; его lib.rs-патч (verification_stats дословно) совпадёт с
+  коммитом пятого — при интеграции оставить один вариант. Находка вне зоны:
+  native 4503599627370496 % 997 = 76 вместо 332 (magic division, superopt) —
+  баг заведён, фикс назначен агенту 2 приоритетно перед P3. Ограничения
+  оракула (NaN=Unsupported, без speed gate) приняты как явные.
