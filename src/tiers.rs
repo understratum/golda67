@@ -37,6 +37,9 @@ impl FunctionCache {
             e.tier==tier && e.cpu==*cpu && e.structs==structs && e.input==*input)
             .map(|e|(e.output.clone(),e.report.clone()))
     }
+    /// Bounded at 2048 entries with no eviction. Past the bound, inserts are
+    /// dropped silently: this costs only a future miss. The caller always
+    /// returns the freshly computed function, so a refusal never changes output.
     fn insert(&mut self, hash:u64, entry:CacheEntry) {
         if self.entries>=2048 { return; }
         self.buckets.entry(hash).or_default().push(entry);
@@ -528,6 +531,44 @@ mod cache_regressions {
         check_bits!(is_native,sse4_2,popcnt,lzcnt,bmi1,bmi2,avx2,fma,avx512f,
             avx512vl,avx512dq,avx512bw,avx512_vpopcntdq,movbe,adx,erms);
         assert!(cache.lookup(1,&f,&[layout],OptTier::O2,&cpu).is_some());
+    }
+    #[test]
+    fn string_cpu_fields_are_exact_dependencies() {
+        let f=input(); let cpu=CpuFeatures::baseline(); let mut cache=FunctionCache::default();
+        cache.insert(1,entry(&f,&[],&cpu));
+        assert!(cache.lookup(1,&f,&[],OptTier::O2,&cpu).is_some());
+        // Each string field flipped alone: exact lookup and key hash must both see it.
+        let mut p=cpu.clone(); p.profile_name.push('!');
+        let mut m=cpu.clone(); m.model_name.push('!');
+        let mut v=cpu.clone(); v.vendor.push('!');
+        // Boundary shift: one byte moved from profile_name into model_name must still differ.
+        let mut s=cpu.clone(); let c=s.profile_name.pop().unwrap(); s.model_name.insert(0,c);
+        for (label,other) in [("profile_name",p),("model_name",m),("vendor",v),("boundary_shift",s)] {
+            assert!(cache.lookup(1,&f,&[],OptTier::O2,&other).is_none(),"{label}");
+            assert_ne!(fnv1a_hash_func(&f,&[],OptTier::O2,&cpu),fnv1a_hash_func(&f,&[],OptTier::O2,&other),"{label}");
+        }
+    }
+    #[test]
+    fn span_is_a_conservative_key_component() {
+        // Span is part of SirFunc's derived Hash and PartialEq. A span-only change is a
+        // false miss (recomputed), never a wrong hit.
+        let f=input(); let cpu=CpuFeatures::baseline(); let mut cache=FunctionCache::default();
+        cache.insert(1,entry(&f,&[],&cpu));
+        let mut moved=f.clone(); moved.span=crate::span::Span::new(5,9);
+        assert_ne!(f.span,moved.span);
+        assert!(cache.lookup(1,&moved,&[],OptTier::O2,&cpu).is_none());
+        assert_ne!(fnv1a_hash_func(&f,&[],OptTier::O2,&cpu),fnv1a_hash_func(&moved,&[],OptTier::O2,&cpu));
+    }
+    #[test]
+    fn insert_is_bounded_and_refusal_is_only_a_miss() {
+        let f=input(); let cpu=CpuFeatures::baseline(); let mut cache=FunctionCache::default();
+        for i in 0..2048u64 { cache.insert(i,entry(&f,&[],&cpu)); }
+        assert_eq!(cache.entries,2048);
+        let mut extra=f.clone(); extra.name="overflow".into();
+        cache.insert(9999,entry(&extra,&[],&cpu));
+        assert_eq!(cache.entries,2048);
+        assert!(cache.lookup(9999,&extra,&[],OptTier::O2,&cpu).is_none());
+        assert!(cache.lookup(0,&f,&[],OptTier::O2,&cpu).is_some());
     }
 }
 
