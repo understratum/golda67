@@ -1823,13 +1823,13 @@ fn check_dead_local(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
 // A region capsule binds a straight-line slice of a function body (no
 // escaping Return/Break/Continue, no nested CfgGraph/tail-call) between
 // declared live-in and live-out local slots. Baseline and candidate regions
-// are executed by the independent tree oracle from identical live-in values;
-// acceptance requires identical live-out values and observations per case.
-// (The bytecode-VM engine leg exists only for whole-function capsules.)
-// TODO(P7): a VM region engine (bytecode slice execution with the same
-// live-in seeding) would give region capsules the same two-engine
-// independence as function capsules; until then the tree oracle is the
-// sole region engine and this is documented, not hidden.
+// are executed from identical live-in values by TWO independent engines —
+// the tree oracle (reference_eval::evaluate_region) and the bytecode VM
+// (PreparedProgram::with_region + execute_region) — and acceptance requires
+// live-out values AND observation streams to agree across engines and
+// across baseline/candidate, per case. Fuel is an engine-internal unit and
+// is not compared. (memory_oracle has no region leg; it remains
+// whole-function only.)
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegionCase {
@@ -1889,6 +1889,17 @@ pub fn check_region_capsule(w: &RegionCapsuleWitness) -> CapsuleVerdict {
     if !region_closed(b_slice) || !region_closed(c_slice) {
         return CapsuleVerdict::Deny(CD::RegionNotClosed);
     }
+    // VM leg: compile both regions as wrapper functions. A prepare failure
+    // (builder resource limits) makes every case inconclusive; reported at
+    // case 0 since no case has been agreed yet.
+    let vm_program = |prog: &CompiledProgram, r: (usize, usize)| {
+        crate::oracle_vm::PreparedProgram::with_region(prog, &w.function, r, &w.live_in_slots)
+    };
+    let (Ok(bvm), Ok(cvm)) = (vm_program(&w.baseline, w.baseline_range), vm_program(&w.candidate, w.candidate_range)) else {
+        return CapsuleVerdict::Deny(CD::CaseInconclusive { case: 0 });
+    };
+    let mut bscratch = crate::oracle_vm::Scratch::default();
+    let mut cscratch = crate::oracle_vm::Scratch::default();
     let mut agreed = 0usize;
     for (i, case) in w.cases.iter().enumerate() {
         if case.inputs.len() != w.live_in_slots.len() {
@@ -1898,9 +1909,13 @@ pub fn check_region_capsule(w: &RegionCapsuleWitness) -> CapsuleVerdict {
             w.live_in_slots.iter().copied().zip(case.inputs.iter().cloned()).collect();
         let b = crate::reference_eval::evaluate_region(&w.baseline, bf, w.baseline_range, &live_in, &w.live_out_slots, &mut { case.fuel });
         let c = crate::reference_eval::evaluate_region(&w.candidate, cf, w.candidate_range, &live_in, &w.live_out_slots, &mut { case.fuel });
-        match (&b.outcome, &c.outcome) {
-            (Ok(bv), Ok(cv)) if bv == cv && b.observations == c.observations => agreed += 1,
-            (Ok(_), Ok(_)) => return CapsuleVerdict::Deny(CD::CaseMismatch { case: i }),
+        let (bmv, bmobs) = bvm.execute_region(&w.function, &case.inputs, &w.live_out_slots, &mut { case.fuel }, &mut bscratch);
+        let (cmv, cmobs) = cvm.execute_region(&w.function, &case.inputs, &w.live_out_slots, &mut { case.fuel }, &mut cscratch);
+        match (&b.outcome, &c.outcome, &bmv, &cmv) {
+            (Ok(bv), Ok(cv), Ok(bmv), Ok(cmv))
+                if bv == cv && bv == bmv && bv == cmv
+                    && b.observations == c.observations && b.observations == bmobs && b.observations == cmobs => agreed += 1,
+            (Ok(_), Ok(_), Ok(_), Ok(_)) => return CapsuleVerdict::Deny(CD::CaseMismatch { case: i }),
             _ => return CapsuleVerdict::Deny(CD::CaseInconclusive { case: i }),
         }
     }

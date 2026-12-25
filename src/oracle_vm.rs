@@ -429,9 +429,39 @@ impl<'a> Builder<'a> {
         Ok(self.code)
     }
 }
+/// A region slice is closed when no Return/Break/Continue escapes it and
+/// it contains no CfgGraph/TailCallSelf (mirrors the capsule checker's
+/// predicate in trust.rs).
+fn region_slice_closed(stmts: &[SirStmt]) -> bool {
+    stmts.iter().all(|s| match s {
+        SirStmt::Return(_) | SirStmt::Break | SirStmt::Continue | SirStmt::CfgGraph { .. } | SirStmt::TailCallSelf { .. } => false,
+        SirStmt::If { then_body, else_body, .. } => region_slice_closed(then_body) && region_slice_closed(else_body),
+        SirStmt::While { body, .. } | SirStmt::ForRange { body, .. } => region_slice_closed(body),
+        SirStmt::Switch { cases, default_body, .. } =>
+            cases.iter().all(|(_, b)| region_slice_closed(b)) && region_slice_closed(default_body),
+        _ => true,
+    })
+}
+
 impl PreparedProgram {
     pub fn new(p: &CompiledProgram) -> Result<Self, EvalError> { Self::with_limits(p, Limits::default()) }
     pub fn with_limits(p: &CompiledProgram, limits: Limits) -> Result<Self, EvalError> {
+        Self::build_program(p, limits, None)
+    }
+    /// Prepare `p` with one function's body replaced by a straight-line
+    /// region slice (the region-capsule VM leg): the target function keeps
+    /// its locals and name, its parameters become the declared live-in
+    /// slots (same slot numbers), its body is the slice followed by a
+    /// synthetic `Void` return, and its return type is `Void`. Other
+    /// functions compile normally so calls inside the region resolve.
+    /// The slice must be closed (no escaping Return/Break/Continue, no
+    /// CfgGraph/TailCallSelf — enforced here and by the capsule checker);
+    /// `execute_region` then binds live-in values and captures live-out
+    /// slots, mirroring `reference_eval::evaluate_region`.
+    pub fn with_region(p: &CompiledProgram, target: &str, range: (usize, usize), live_in_slots: &[usize]) -> Result<Self, EvalError> {
+        Self::build_program(p, Limits::default(), Some((target, range, live_in_slots)))
+    }
+    fn build_program(p: &CompiledProgram, limits: Limits, region: Option<(&str, (usize, usize), &[usize])>) -> Result<Self, EvalError> {
         if p.funcs.len() > limits.functions { return Err(EvalError::ResourceLimit); }
         let mut names = HashMap::new();
         let mut bytes = limits.symbol_bytes;
@@ -441,13 +471,33 @@ impl PreparedProgram {
         }
         let mut remaining = limits.instructions;
         let mut functions = Vec::new();
+        let mut region_used = false;
         for f in &p.funcs {
             if f.locals.len() > limits.locals_per_frame || f.params.len() > limits.locals_per_frame {
                 return Err(EvalError::ResourceLimit);
             }
-            let code = Builder { tasks: Vec::new(), code: Vec::new(), pending_fuel: 0, labels: Vec::new(), names: &names, limits, remaining: &mut remaining }.build(&f.body)?;
-            functions.push(Function { code, params: f.params.iter().map(|(_, t, s)| (Ty::from_sir(t), *s)).collect(), ret: Ty::from_sir(&f.ret_ty), locals: f.locals.len() });
+            if let Some((_, range, live_in_slots)) = region.filter(|(name, _, _)| *name == f.name) {
+                region_used = true;
+                let slice = f.body.get(range.0..range.1).ok_or(EvalError::Bounds)?;
+                if !region_slice_closed(slice) { return Err(EvalError::Unsupported); }
+                let mut code = Builder { tasks: Vec::new(), code: Vec::new(), pending_fuel: 0, labels: Vec::new(), names: &names, limits, remaining: &mut remaining }.build(slice)?;
+                // build() appends a fall-off-the-end Fail; drop exactly that
+                // terminal instruction and end the slice with our own return.
+                if matches!(code.last().map(|i| &i.op), Some(Op::Fail(EvalError::Unsupported))) { code.pop(); }
+                code.push(Instruction { fuel: 0, op: Op::Const(Value::Void) });
+                code.push(Instruction { fuel: 0, op: Op::Return });
+                let mut params = Vec::new();
+                for slot in live_in_slots {
+                    let local = f.locals.get(*slot).ok_or(EvalError::Bounds)?;
+                    params.push((Ty::from_sir(&local.ty), *slot));
+                }
+                functions.push(Function { code, params, ret: Ty::Void, locals: f.locals.len() });
+            } else {
+                let code = Builder { tasks: Vec::new(), code: Vec::new(), pending_fuel: 0, labels: Vec::new(), names: &names, limits, remaining: &mut remaining }.build(&f.body)?;
+                functions.push(Function { code, params: f.params.iter().map(|(_, t, s)| (Ty::from_sir(t), *s)).collect(), ret: Ty::from_sir(&f.ret_ty), locals: f.locals.len() });
+            }
         }
+        if region.is_some() && !region_used { return Err(EvalError::MissingFunction); }
         Ok(Self { functions, names, limits, string_count: p.strings.len() })
     }
     pub fn execute(&self, name: &str, args: &[Value], fuel: &mut usize, scratch: &mut Scratch) -> Result<Value, EvalError> {
@@ -470,6 +520,27 @@ impl PreparedProgram {
         let (outcome, observations) = self.execute_observed(name, args, &mut remaining, scratch);
         ExecutionRecord { outcome, observations, fuel_used: fuel.saturating_sub(remaining) }
     }
+    /// Execute a region function prepared by `with_region`: `live_in`
+    /// values bind to the wrapper parameters (the declared live-in slots),
+    /// and `live_out` slot values are captured at the outermost return
+    /// before the frame's locals are truncated — the VM counterpart of
+    /// `reference_eval::evaluate_region`. Scratch (including the heap
+    /// ordinal table) is reset exactly as in `execute_observed`, so heap
+    /// ordinals inside the region align with the tree oracle.
+    pub fn execute_region(&self, name: &str, live_in: &[Value], live_out: &[usize], fuel: &mut usize, scratch: &mut Scratch) -> (Result<Vec<Value>, EvalError>, Vec<Observation>) {
+        scratch.values.clear(); scratch.locals.clear(); scratch.frames.clear(); scratch.observations.clear();
+        scratch.heap = HeapState::new(self.string_count);
+        let mut captured: Option<Vec<Value>> = None;
+        let result = self.run_inner(name, live_in, fuel, scratch, Some(live_out), &mut captured);
+        let observations = std::mem::take(&mut scratch.observations);
+        scratch.values.clear(); scratch.locals.clear(); scratch.frames.clear();
+        let outcome = match (result, captured) {
+            (Ok(_), Some(vals)) => Ok(vals),
+            (Err(e), _) => Err(e),
+            (Ok(_), None) => Err(EvalError::Type),
+        };
+        (outcome, observations)
+    }
     fn enter(&self, function: usize, count: usize, fuel: &mut usize, s: &mut Scratch) -> Result<(), EvalError> {
         tick(fuel)?;
         let f = self.functions.get(function).ok_or(EvalError::MissingFunction)?;
@@ -491,6 +562,9 @@ impl PreparedProgram {
         Ok(())
     }
     fn run(&self, name: &str, args: &[Value], fuel: &mut usize, s: &mut Scratch) -> Result<Value, EvalError> {
+        self.run_inner(name, args, fuel, s, None, &mut None)
+    }
+    fn run_inner(&self, name: &str, args: &[Value], fuel: &mut usize, s: &mut Scratch, capture: Option<&[usize]>, captured: &mut Option<Vec<Value>>) -> Result<Value, EvalError> {
         let function = match self.names.get(name) {
             Some(&function) => function,
             None => { tick(fuel)?; return Err(EvalError::MissingFunction); }
@@ -596,6 +670,18 @@ impl PreparedProgram {
                     let value = pop(&mut s.values, frame.values_base)?;
                     f.ret.check(&value)?;
                     let base = frame.locals_base; let values_base = frame.values_base;
+                    if s.frames.len() == 1 {
+                        if let Some(slots) = capture {
+                            let mut out = Vec::with_capacity(slots.len());
+                            for slot in slots {
+                                match s.locals.get(base + slot).and_then(|o| o.clone()) {
+                                    Some(v) => out.push(v),
+                                    None => return Err(EvalError::Type),
+                                }
+                            }
+                            *captured = Some(out);
+                        }
+                    }
                     s.locals.truncate(base); s.values.truncate(values_base); s.frames.pop();
                     if s.frames.is_empty() { return Ok(value); }
                     push(&mut s.values, value, self.limits.values)?;

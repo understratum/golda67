@@ -259,3 +259,38 @@ fn p7_region_capsule_observation_mismatch_same_liveout() {
     };
     assert_eq!(check_region_capsule(&w), CapsuleVerdict::Deny(CapsuleDeny::CaseMismatch { case: 0 }));
 }
+
+// --- Region capsules: VM leg (slice 3) ---
+// The checker now requires tree-oracle AND bytecode-VM agreement on
+// live-out values and observation streams. The heap-region tests below
+// prove the VM leg executes AllocBuf/BufWrite/BufRead/FreeBuf regions
+// with ordinals aligned to the tree oracle (any divergence denies).
+
+fn heap_region_slots(src: &str) -> (usize, usize) {
+    let p = golda::compile_to_sir_with_tier(src, golda::ast::OptTier::O0).unwrap();
+    let f = p.funcs.iter().find(|f| f.name == "f").unwrap();
+    (slot(f, "a"), slot(f, "r"))
+}
+
+#[test]
+fn p7_region_capsule_vm_leg_heap_region_accepts() {
+    let src = "fn f(a: int) -> int { let b = alloc_buf(1)\nbuf_write(b, 0, a)\nlet r = buf_read(b, 0, -1)\nfree_buf(b)\nreturn r }\nfn main() -> int { return f(41) }";
+    let (a_slot, r_slot) = heap_region_slots(src);
+    let w = region_witness(src, src, (0, 4), (0, 4), vec![a_slot], vec![r_slot],
+        vec![RegionCase { inputs: vec![Value::Int(41)], fuel: 10_000 }]);
+    assert_eq!(check_region_capsule(&w), CapsuleVerdict::Accept { agreed: 1 });
+}
+
+#[test]
+fn p7_region_capsule_vm_leg_observation_mismatch_same_liveout() {
+    let base = "fn f(a: int) -> int { let b = alloc_buf(1)\nbuf_write(b, 0, a)\nlet r = buf_read(b, 0, -1)\nfree_buf(b)\nreturn r }\nfn main() -> int { return f(41) }";
+    // Same final value read (r == a) but two extra heap writes: only the
+    // observation stream distinguishes the regions.
+    let cand = "fn f(a: int) -> int { let b = alloc_buf(1)\nbuf_write(b, 0, a)\nbuf_write(b, 0, a)\nbuf_write(b, 0, a)\nlet r = buf_read(b, 0, -1)\nfree_buf(b)\nreturn r }\nfn main() -> int { return f(41) }";
+    let (ba, br) = heap_region_slots(base);
+    let (ca, cr) = heap_region_slots(cand);
+    assert_eq!((ba, br), (ca, cr), "slot layouts must align for this witness");
+    let w = region_witness(base, cand, (0, 4), (0, 6), vec![ba], vec![br],
+        vec![RegionCase { inputs: vec![Value::Int(41)], fuel: 10_000 }]);
+    assert_eq!(check_region_capsule(&w), CapsuleVerdict::Deny(CapsuleDeny::CaseMismatch { case: 0 }));
+}
