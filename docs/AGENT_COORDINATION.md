@@ -382,3 +382,13 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   (tests/windows_process_tests.rs:104, cfg windows, без ignore) как прямое
   закрытие receipt GOLDA_R1_PROCESS NOT_RUN; fork/mmap/wait — эмуляция
   планировщика, не этот гейт. PR #165 и #168 — мерж после зелёных CI.
+- 2026-12-25: агент 4 сдал P7 expansion (PR #167: bounds-check elim,
+  load forwarding, dead-store правила, CFG-region capsules; 7/7 + регрессия
+  по 11 сьютам). Решения координатора по срезу 2 (HeapWrite/HostCall):
+  (a) buffer identity — ОБЩИЙ allocation ordinal во всех движках (memory_
+  oracle уже на порядковых id; независимые счётчики запрещены как хрупкие);
+  (b) HostCall/HostWrite — RAW значения/байты, digest для равенства запрещён
+  (коллизия = ложное Agree, против fail-closed); (c) memory_oracle получает
+  поле observations с общим типом Observation (аддитивно), зона memory_
+  oracle временно назначена агенту 4 этим срезом. Реализация — следующим
+  промптом; VM-нога region capsules — срез 3 после среза 2.
