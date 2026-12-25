@@ -1736,6 +1736,28 @@ fn contains_call_stmt(s: &SirStmt) -> bool {
     }
 }
 
+/// Interference scan for load_forwarding: any call anywhere inside the
+/// statement (contains_call_stmt recurses), any store into the forwarded
+/// array, and any (re)bind of the base or value slot — at ANY nesting
+/// depth (If/While/ForRange/Switch/CfgGraph bodies included). A purely
+/// top-level scan would miss conditional writes in the window.
+fn stmt_interferes(s: &SirStmt, base: usize, vs: usize) -> bool {
+    if contains_call_stmt(s) { return true; }
+    match s {
+        SirStmt::IndexAssign { base_slot, .. } => *base_slot == base,
+        SirStmt::Let { slot, .. } | SirStmt::Assign { slot, .. } => *slot == vs || *slot == base,
+        SirStmt::If { then_body, else_body, .. } =>
+            then_body.iter().chain(else_body.iter()).any(|x| stmt_interferes(x, base, vs)),
+        SirStmt::While { body, .. } | SirStmt::ForRange { body, .. } =>
+            body.iter().any(|x| stmt_interferes(x, base, vs)),
+        SirStmt::Switch { cases, default_body, .. } =>
+            cases.iter().flat_map(|(_, b)| b.iter()).chain(default_body.iter()).any(|x| stmt_interferes(x, base, vs)),
+        SirStmt::CfgGraph { blocks, .. } =>
+            blocks.iter().flat_map(|b| b.stmts.iter()).any(|x| stmt_interferes(x, base, vs)),
+        _ => false,
+    }
+}
+
 pub fn check_stmt_witness(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
     let Some(rule) = StmtRule::from_name(&w.rule) else { return deny(WD::UnknownRule) };
     match rule {
@@ -1772,10 +1794,7 @@ fn check_load_forwarding(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
     };
     if !after_ok { return deny(WD::PatternMismatch); }
     for s in &w.before[1..n - 1] {
-        let interferes = contains_call_stmt(s)
-            || matches!(s, SirStmt::IndexAssign { base_slot: b, .. } if b == base_slot)
-            || matches!(s, SirStmt::Let { slot, .. } | SirStmt::Assign { slot, .. } if *slot == *vs || *slot == *base_slot);
-        if interferes { return deny(WD::DroppedEffect); }
+        if stmt_interferes(s, *base_slot, *vs) { return deny(WD::DroppedEffect); }
     }
     let array_ok = matches!(func.locals.get(*base_slot), Some(l) if matches!(l.ty, Type::Array(..)));
     if !array_ok || func.locals.get(*vs).is_none() || !int_typed(idx, func) { return deny(WD::OperandType); }

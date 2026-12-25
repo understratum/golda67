@@ -4,8 +4,9 @@
 //! (unknown policy = deny). Capsule tests cover accept, mismatch, invalid
 //! SIR, signature drift, missing function, empty cases and inconclusive cases.
 #![forbid(unsafe_code)]
-use golda::ast::{BinOp, Interval, SirExpr, SirFunc, SirStmt, Type};
+use golda::ast::{BinOp, Interval, LocalSlot, SirExpr, SirFunc, SirStmt, Type};
 use golda::reference_eval::Value;
+use golda::span::Span;
 use golda::trust::{check_function_capsule, check_rewrite_witness, CapsuleCase, CapsuleDeny,
                    CapsuleVerdict, FunctionCapsuleWitness, RewriteRule, RewriteWitness, WitnessDeny,
                    WitnessVerdict};
@@ -17,6 +18,10 @@ fn func() -> SirFunc {
         golda::ast::OptTier::O0,
     ).unwrap().funcs.into_iter().find(|f| f.name == "f").unwrap()
 }
+fn slot(f: &SirFunc, name: &str) -> usize {
+    f.locals.iter().position(|l| l.name == name).expect("local exists")
+}
+
 fn int_local() -> SirExpr { SirExpr::Var(0) }
 fn bool_local() -> SirExpr { SirExpr::Var(1) }
 fn float_local() -> SirExpr { SirExpr::Var(2) }
@@ -185,4 +190,44 @@ fn p7_capsule_denies_signature_drift_invalid_sir_and_unknown_function() {
     );
     assert_eq!(check_function_capsule(&w), CapsuleVerdict::Deny(CapsuleDeny::CaseInconclusive { case: 0 }));
     let _ = Type::int();
+}
+
+// --- Phase 3 audit pins (scalar rules + plan §6.1 non-enabled rows) ---
+
+#[test]
+fn p7_phase3_audit_scalar_negative_pins() {
+    // BitXorSelf with a call on both sides: the dropped operand carries an
+    // effect (evaluated twice before, zero times after).
+    let call = SirExpr::Call { func_name: "f".to_string(), args: vec![SirExpr::Int(1)] };
+    deny("bitxor_self_zero", bin(BinOp::BitXor, call.clone(), call), SirExpr::Int(0), WitnessDeny::DroppedEffect);
+    // MulZero with an index load dropped: potentially trapping operand.
+    // int_typed(Index) is false, so the operand-type class fires before
+    // the droppable trap check — still a hard Deny, never Accept.
+    // (hand-built frame: slot 0 = [int; 4] array, slot 1 = int)
+    let f = SirFunc {
+        name: "h".to_string(), params: vec![], ret_ty: Type::int(), is_pure: false, is_async: false,
+        locals: vec![
+            LocalSlot { name: "arr".to_string(), qword_count: 4, ty: Type::Array(Box::new(Type::int()), 4) },
+            LocalSlot { name: "x".to_string(), qword_count: 1, ty: Type::int() },
+        ],
+        body: vec![], span: Span::new(0, 0),
+    };
+    let idx = SirExpr::Index { base_slot: 0, idx: Box::new(SirExpr::Int(0)), elem_size: 8 };
+    let w = wit(RewriteRule::MulZeroRight, bin(BinOp::Mul, idx, SirExpr::Int(0)), SirExpr::Int(0));
+    assert_eq!(check_rewrite_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::OperandType));
+    // AddZeroLeft / MulOneRight kept-operand type-class pins.
+    deny("add_zero_left", bin(BinOp::Add, SirExpr::Int(0), float_local()), float_local(), WitnessDeny::OperandType);
+    deny("mul_one_right", bin(BinOp::Mul, float_local(), SirExpr::Int(1)), float_local(), WitnessDeny::OperandType);
+    // OrFalseRight with a non-bool kept operand mirrors the AndTrue pin.
+    deny("or_false_right", bin(BinOp::Or, int_local(), SirExpr::Bool(false)), int_local(), WitnessDeny::OperandType);
+}
+
+#[test]
+fn p7_phase3_plan_non_enabled_rows_are_unknown_rules() {
+    // Plan §6.1 lists tail-call lowering, vectorization and closed-form
+    // loops as witness examples, but no checker exists for them in this
+    // slice: they must stay un-enabled (UnknownRule), never verified.
+    for name in ["tail_call_lowering", "vectorization", "closed_form_loop"] {
+        deny(name, bin(BinOp::Add, int_local(), SirExpr::Int(0)), int_local(), WitnessDeny::UnknownRule);
+    }
 }

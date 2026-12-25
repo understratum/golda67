@@ -523,3 +523,45 @@ fn p7_phase2_with_region_prepare_failure_is_err_not_panic() {
     let p = CompiledProgram { funcs: vec![f], strings: vec![], structs: vec![], enums: vec![], report: SuperoptReport::default() };
     assert!(golda::oracle_vm::PreparedProgram::with_region(&p, "f", (0, 1), &[]).is_err());
 }
+
+// --- Phase 3: audit-driven pins ---
+// Nested interference: a conditional write to the forwarded element inside
+// the window must deny even though the top-level statement is an `If`.
+
+#[test]
+fn p7_phase3_load_forwarding_nested_interference_denies() {
+    let f = func();
+    let (arr, a) = (slot(&f, "arr"), slot(&f, "a"));
+    let dst = slot(&f, "flag");
+    let store = idx_assign(arr, SirExpr::Int(2), SirExpr::Var(a));
+    let load = load_stmt(dst, arr, SirExpr::Int(2));
+    let forwarded = assign(dst, SirExpr::Var(a));
+    let cond_if = |body: Vec<SirStmt>| SirStmt::If {
+        cond: SirExpr::Var(dst), then_body: body, else_body: vec![],
+    };
+    // Conditional aliasing write inside the window.
+    let w = stmt_wit("load_forwarding",
+        vec![store.clone(), cond_if(vec![idx_assign(arr, SirExpr::Int(2), SirExpr::Int(9))]), load.clone()],
+        vec![store.clone(), cond_if(vec![idx_assign(arr, SirExpr::Int(2), SirExpr::Int(9))]), forwarded.clone()]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedEffect), "nested conditional write");
+    // Conditional rebind of the stored value's slot inside the window.
+    let w = stmt_wit("load_forwarding",
+        vec![store.clone(), cond_if(vec![assign(a, SirExpr::Int(0))]), load.clone()],
+        vec![store.clone(), cond_if(vec![assign(a, SirExpr::Int(0))]), forwarded.clone()]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedEffect), "nested value rebind");
+    // Nested write through a loop body.
+    let w = stmt_wit("load_forwarding",
+        vec![store.clone(),
+             SirStmt::While { cond: SirExpr::Var(dst), body: vec![idx_assign(arr, SirExpr::Int(2), SirExpr::Int(9))] },
+             load.clone()],
+        vec![store.clone(),
+             SirStmt::While { cond: SirExpr::Var(dst), body: vec![idx_assign(arr, SirExpr::Int(2), SirExpr::Int(9))] },
+             forwarded.clone()]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedEffect), "loop-body write");
+    // Positive control: nested pure statement does not over-deny.
+    let x = slot(&f, "x");
+    let w = stmt_wit("load_forwarding",
+        vec![store.clone(), cond_if(vec![assign(x, SirExpr::Int(5))]), load.clone()],
+        vec![store.clone(), cond_if(vec![assign(x, SirExpr::Int(5))]), forwarded]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept, "nested pure control");
+}
