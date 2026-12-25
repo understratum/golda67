@@ -374,3 +374,11 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   Ветка пятого синхронизирована с main мержем; дубль lib.rs (verification_
   stats из PR #164 и коммита пятого) разрешён взятием main-версии; PR
   пятого в main — только regalloc-фикс детерминизма и документы.
+- 2026-12-25: агент 6 сдал фазы 1-2 трека P9 (PR #165: baseline-снапшот,
+  cargo test --lib 116 passed с linker-фолбэком, + инвентарь исполнения на
+  17 строк; цитаты NOT_RUN выборочно подтверждены пятым). Фаза 3: агент 6
+  корректно остановился без однозначного теста; решение координатора —
+  гейт на native_windows_executes_process_images_and_compares_exit_codes
+  (tests/windows_process_tests.rs:104, cfg windows, без ignore) как прямое
+  закрытие receipt GOLDA_R1_PROCESS NOT_RUN; fork/mmap/wait — эмуляция
+  планировщика, не этот гейт. PR #165 и #168 — мерж после зелёных CI.
