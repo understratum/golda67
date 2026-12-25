@@ -3,8 +3,10 @@
 //! negatives across the deny classes (unknown/pattern/type/effect/trap),
 //! with the established classification order (call -> DroppedEffect first).
 #![forbid(unsafe_code)]
-use golda::ast::{BinOp, Interval, SirExpr, SirFunc, SirStmt, Type};
+use golda::ast::{BinOp, Interval, LocalSlot, SirExpr, SirFunc, SirStmt, Type};
 use golda::reference_eval::Value;
+use golda::span::Span;
+use golda::stdlib::StdFn;
 use golda::trust::{check_region_capsule, check_rewrite_witness,
                    check_stmt_witness, CapsuleDeny, CapsuleVerdict, RegionCapsuleWitness, RegionCase,
                    RewriteWitness, StmtWitness, WitnessDeny, WitnessVerdict};
@@ -293,4 +295,134 @@ fn p7_region_capsule_vm_leg_observation_mismatch_same_liveout() {
     let w = region_witness(base, cand, (0, 4), (0, 6), vec![ba], vec![br],
         vec![RegionCase { inputs: vec![Value::Int(41)], fuel: 10_000 }]);
     assert_eq!(check_region_capsule(&w), CapsuleVerdict::Deny(CapsuleDeny::CaseMismatch { case: 0 }));
+}
+
+// --- Phase 1: negative mutation series on the new rules ---
+// Each case mutates a positive witness along one soundness-critical axis
+// (range proof, declared length, element size, aliasing interference,
+// observable effects in dropped code) and must deny.
+
+fn hand_func(locals: Vec<(Type, Interval)>) -> SirFunc {
+    let slots: Vec<_> = locals.into_iter().enumerate().map(|(n, (ty, _))| LocalSlot {
+        name: format!("h{n}"), qword_count: 4, ty,
+    }).collect();
+    SirFunc {
+        name: "h".to_string(), params: vec![], ret_ty: Type::int(), is_pure: false, is_async: false,
+        locals: slots, body: vec![], span: Span::new(0, 0),
+    }
+}
+
+#[test]
+fn p7_phase1_bounds_false_range_and_length_mutations() {
+    let f = func();
+    let arr = slot(&f, "arr");
+    let deny = |before: SirExpr, after: SirExpr, what: &str| {
+        assert_eq!(check_rewrite_witness(&expr_wit("bounds_check_elimination", before, after), &f),
+                   WitnessVerdict::Deny(WitnessDeny::OperandType), "{what}");
+    };
+    // Declared len (8) exceeds the actual array length (4): index 5 is
+    // "in range" only against the witness's inflated length.
+    deny(sgo(arr, 8, SirExpr::Int(5), SirExpr::Int(-1)), idx_expr(arr, SirExpr::Int(5), 8), "inflated len");
+    // Negative literal index.
+    deny(sgo(arr, 4, SirExpr::Int(-1), SirExpr::Int(0)), idx_expr(arr, SirExpr::Int(-1), 8), "negative literal");
+    // Mask arithmetic on a non-int operand proves nothing.
+    let x = slot(&f, "x");
+    let masked_float = bin(BinOp::BitAnd, SirExpr::Var(x), SirExpr::Int(3));
+    deny(sgo(arr, 4, masked_float.clone(), SirExpr::Int(-1)), idx_expr(arr, masked_float, 8), "float mask operand");
+    // Smaller declared len than actual length stays sound (idx < len <= actual).
+    let w = expr_wit("bounds_check_elimination",
+        sgo(arr, 2, SirExpr::Int(1), SirExpr::Int(-1)), idx_expr(arr, SirExpr::Int(1), 8));
+    assert_eq!(check_rewrite_witness(&w, &f), WitnessVerdict::Accept, "len < actual is sound");
+    // Frame interval that dips below zero does not prove range.
+    let hf = hand_func(vec![
+        (Type::Array(Box::new(Type::int()), 4), Interval::full_i64()),
+        (Type::Int(Interval { lo: -5, hi: 3, non_zero: false }), Interval::full_i64()),
+    ]);
+    let w = expr_wit("bounds_check_elimination",
+        sgo(0, 4, SirExpr::Var(1), SirExpr::Int(-1)), idx_expr(0, SirExpr::Var(1), 8));
+    assert_eq!(check_rewrite_witness(&w, &hf), WitnessVerdict::Deny(WitnessDeny::OperandType), "negative lo interval");
+}
+
+#[test]
+fn p7_phase1_bounds_elem_size_mutations() {
+    // Bool array: expected elem_size 1.
+    let bf = hand_func(vec![(Type::Array(Box::new(Type::Bool), 4), Interval::full_i64())]);
+    let w = expr_wit("bounds_check_elimination",
+        sgo(0, 4, SirExpr::Int(1), SirExpr::Bool(false)), idx_expr(0, SirExpr::Int(1), 8));
+    assert_eq!(check_rewrite_witness(&w, &bf), WitnessVerdict::Deny(WitnessDeny::OperandType), "bool elem_size 8");
+    let w = expr_wit("bounds_check_elimination",
+        sgo(0, 4, SirExpr::Int(1), SirExpr::Bool(false)), idx_expr(0, SirExpr::Int(1), 1));
+    assert_eq!(check_rewrite_witness(&w, &bf), WitnessVerdict::Accept, "bool elem_size 1 control");
+    // F32 array: expected elem_size 4.
+    let ff = hand_func(vec![(Type::Array(Box::new(Type::F32), 4), Interval::full_i64())]);
+    let fb = SirExpr::FloatBits(1.5f64.to_bits());
+    let w = expr_wit("bounds_check_elimination",
+        sgo(0, 4, SirExpr::Int(1), fb.clone()), idx_expr(0, SirExpr::Int(1), 8));
+    assert_eq!(check_rewrite_witness(&w, &ff), WitnessVerdict::Deny(WitnessDeny::OperandType), "f32 elem_size 8");
+    let w = expr_wit("bounds_check_elimination",
+        sgo(0, 4, SirExpr::Int(1), fb), idx_expr(0, SirExpr::Int(1), 4));
+    assert_eq!(check_rewrite_witness(&w, &ff), WitnessVerdict::Accept, "f32 elem_size 4 control");
+}
+
+fn stdcall(func: StdFn, args: Vec<SirExpr>) -> SirExpr { SirExpr::StdCall { func, args } }
+
+#[test]
+fn p7_phase1_load_forwarding_alias_interference() {
+    let f = func();
+    let (arr, a) = (slot(&f, "arr"), slot(&f, "a"));
+    let dst = slot(&f, "flag");
+    let view = slot(&f, "idx");
+    let store = idx_assign(arr, SirExpr::Int(2), SirExpr::Var(a));
+    let load = load_stmt(dst, arr, SirExpr::Int(2));
+    let forwarded = assign(dst, SirExpr::Var(a));
+    // Intervening slice store through a view could alias arr[2].
+    let slice_set = e_std(StdFn::SliceSet { elem_size: 8, is_f32: false },
+        vec![SirExpr::Var(view), SirExpr::Int(0), SirExpr::Int(9)]);
+    let w = stmt_wit("load_forwarding",
+        vec![store.clone(), slice_set.clone(), load.clone()],
+        vec![store.clone(), slice_set, forwarded.clone()]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedEffect), "intervening SliceSet alias");
+    // Intervening heap-buffer write is likewise an observable interference.
+    let buf_write = e_std(StdFn::BufWrite, vec![SirExpr::Var(a), SirExpr::Int(0), SirExpr::Int(9)]);
+    let w = stmt_wit("load_forwarding",
+        vec![store.clone(), buf_write.clone(), load.clone()],
+        vec![store.clone(), buf_write, forwarded.clone()]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedEffect), "intervening BufWrite");
+    // Creating the aliasing view inside the window also denies.
+    let mk_view = let_stmt(view, stdcall(StdFn::SliceFromArray, vec![SirExpr::Var(arr), SirExpr::Int(4)]));
+    let w = stmt_wit("load_forwarding",
+        vec![store.clone(), mk_view.clone(), load.clone()],
+        vec![store.clone(), mk_view, forwarded]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedEffect), "intervening view creation");
+}
+
+fn e_std(func: StdFn, args: Vec<SirExpr>) -> SirStmt { SirStmt::Expr(stdcall(func, args)) }
+
+#[test]
+fn p7_phase1_dead_store_observable_effects_in_dropped_code() {
+    let f = func();
+    let (arr, a) = (slot(&f, "arr"), slot(&f, "a"));
+    let s2 = idx_assign(arr, SirExpr::Int(1), SirExpr::Int(7));
+    // Dropped value performs a heap write (BufWrite) — observable, not dead.
+    let heap_write = stdcall(StdFn::BufWrite, vec![SirExpr::Var(a), SirExpr::Int(0), SirExpr::Int(1)]);
+    let w = stmt_wit("dead_store_overwrite",
+        vec![idx_assign(arr, SirExpr::Int(1), heap_write), s2.clone()], vec![s2.clone()]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedEffect), "dropped BufWrite");
+    // Dropped value performs a host call (Print) — observable host effect.
+    let host = stdcall(StdFn::Print, vec![SirExpr::Int(1)]);
+    let w = stmt_wit("dead_store_overwrite",
+        vec![idx_assign(arr, SirExpr::Int(1), host), s2.clone()], vec![s2.clone()]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedEffect), "dropped Print");
+    // Dropped INDEX expression performs a call-class operation.
+    let idx_eff = stdcall(StdFn::BufRead, vec![SirExpr::Var(a), SirExpr::Int(0), SirExpr::Int(0)]);
+    let s2_eff = idx_assign(arr, idx_eff.clone(), SirExpr::Int(7));
+    let w = stmt_wit("dead_store_overwrite",
+        vec![idx_assign(arr, idx_eff, SirExpr::Int(3)), s2_eff.clone()], vec![s2_eff]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedEffect), "dropped-effect index");
+    // Dead local whose initializer allocates (observable HeapWrite source).
+    let x = slot(&f, "x");
+    let w = stmt_wit("dead_local_store",
+        vec![let_stmt(x, stdcall(StdFn::AllocBuf, vec![SirExpr::Int(1)])), assign(x, SirExpr::Int(0))],
+        vec![assign(x, SirExpr::Int(0))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedEffect), "dropped AllocBuf init");
 }

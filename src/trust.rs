@@ -1471,7 +1471,7 @@ fn bool_typed(e: &SirExpr, func: &SirFunc) -> bool {
 /// (float ops, aggregates, SafeGetOr fallback) is conservatively denied.
 fn droppable(e: &SirExpr) -> Result<(), WitnessDeny> {
     match e {
-        SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::Var(_) => Ok(()),
+        SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::FloatBits(_) | SirExpr::Var(_) => Ok(()),
         SirExpr::Unary { expr, .. } => droppable(expr),
         SirExpr::Binary { op, lhs, rhs, .. } => {
             if matches!(op, BinOp::Div | BinOp::Rem | BinOp::SafeDiv) { return Err(WD::DroppedTrap); }
@@ -1665,19 +1665,22 @@ fn check_bounds_elimination(w: &RewriteWitness, func: &SirFunc) -> WitnessVerdic
     if contains_call(fallback) { return deny(WD::DroppedEffect); }
     if let Err(d) = droppable(fallback) { return deny(d); }
     if !prove_in_range(idx, *len, func) { return deny(WD::OperandType); }
-    let expected = match func.locals.get(*base_slot) {
+    let (array_len, expected) = match func.locals.get(*base_slot) {
         Some(l) => match &l.ty {
-            Type::Array(elem, _) => match &**elem {
+            Type::Array(elem, n) => (Some(*n), match &**elem {
                 Type::Bool => Some(1usize),
                 Type::Int(_) | Type::Float(_) => Some(8),
                 Type::F32 => Some(4),
                 _ => None,
-            },
-            _ => None,
+            }),
+            _ => (None, None),
         },
-        None => None,
+        None => (None, None),
     };
-    if expected != Some(*elem_size) { return deny(WD::OperandType); }
+    // The proven bound is only sound against the array's ACTUAL length:
+    // a witness-declared len larger than the array would let indices in
+    // [actual, len) pass prove_in_range and trap at the unchecked load.
+    if expected != Some(*elem_size) || !array_len.is_some_and(|n| *len <= n) { return deny(WD::OperandType); }
     WV::Accept
 }
 
