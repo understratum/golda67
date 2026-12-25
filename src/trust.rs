@@ -1471,7 +1471,7 @@ fn bool_typed(e: &SirExpr, func: &SirFunc) -> bool {
 /// (float ops, aggregates, SafeGetOr fallback) is conservatively denied.
 fn droppable(e: &SirExpr) -> Result<(), WitnessDeny> {
     match e {
-        SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::Var(_) => Ok(()),
+        SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::FloatBits(_) | SirExpr::Var(_) => Ok(()),
         SirExpr::Unary { expr, .. } => droppable(expr),
         SirExpr::Binary { op, lhs, rhs, .. } => {
             if matches!(op, BinOp::Div | BinOp::Rem | BinOp::SafeDiv) { return Err(WD::DroppedTrap); }
@@ -1665,19 +1665,22 @@ fn check_bounds_elimination(w: &RewriteWitness, func: &SirFunc) -> WitnessVerdic
     if contains_call(fallback) { return deny(WD::DroppedEffect); }
     if let Err(d) = droppable(fallback) { return deny(d); }
     if !prove_in_range(idx, *len, func) { return deny(WD::OperandType); }
-    let expected = match func.locals.get(*base_slot) {
+    let (array_len, expected) = match func.locals.get(*base_slot) {
         Some(l) => match &l.ty {
-            Type::Array(elem, _) => match &**elem {
+            Type::Array(elem, n) => (Some(*n), match &**elem {
                 Type::Bool => Some(1usize),
                 Type::Int(_) | Type::Float(_) => Some(8),
                 Type::F32 => Some(4),
                 _ => None,
-            },
-            _ => None,
+            }),
+            _ => (None, None),
         },
-        None => None,
+        None => (None, None),
     };
-    if expected != Some(*elem_size) { return deny(WD::OperandType); }
+    // The proven bound is only sound against the array's ACTUAL length:
+    // a witness-declared len larger than the array would let indices in
+    // [actual, len) pass prove_in_range and trap at the unchecked load.
+    if expected != Some(*elem_size) || !array_len.is_some_and(|n| *len <= n) { return deny(WD::OperandType); }
     WV::Accept
 }
 
@@ -1733,6 +1736,28 @@ fn contains_call_stmt(s: &SirStmt) -> bool {
     }
 }
 
+/// Interference scan for load_forwarding: any call anywhere inside the
+/// statement (contains_call_stmt recurses), any store into the forwarded
+/// array, and any (re)bind of the base or value slot — at ANY nesting
+/// depth (If/While/ForRange/Switch/CfgGraph bodies included). A purely
+/// top-level scan would miss conditional writes in the window.
+fn stmt_interferes(s: &SirStmt, base: usize, vs: usize) -> bool {
+    if contains_call_stmt(s) { return true; }
+    match s {
+        SirStmt::IndexAssign { base_slot, .. } => *base_slot == base,
+        SirStmt::Let { slot, .. } | SirStmt::Assign { slot, .. } => *slot == vs || *slot == base,
+        SirStmt::If { then_body, else_body, .. } =>
+            then_body.iter().chain(else_body.iter()).any(|x| stmt_interferes(x, base, vs)),
+        SirStmt::While { body, .. } | SirStmt::ForRange { body, .. } =>
+            body.iter().any(|x| stmt_interferes(x, base, vs)),
+        SirStmt::Switch { cases, default_body, .. } =>
+            cases.iter().flat_map(|(_, b)| b.iter()).chain(default_body.iter()).any(|x| stmt_interferes(x, base, vs)),
+        SirStmt::CfgGraph { blocks, .. } =>
+            blocks.iter().flat_map(|b| b.stmts.iter()).any(|x| stmt_interferes(x, base, vs)),
+        _ => false,
+    }
+}
+
 pub fn check_stmt_witness(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
     let Some(rule) = StmtRule::from_name(&w.rule) else { return deny(WD::UnknownRule) };
     match rule {
@@ -1769,10 +1794,7 @@ fn check_load_forwarding(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
     };
     if !after_ok { return deny(WD::PatternMismatch); }
     for s in &w.before[1..n - 1] {
-        let interferes = contains_call_stmt(s)
-            || matches!(s, SirStmt::IndexAssign { base_slot: b, .. } if b == base_slot)
-            || matches!(s, SirStmt::Let { slot, .. } | SirStmt::Assign { slot, .. } if *slot == *vs || *slot == *base_slot);
-        if interferes { return deny(WD::DroppedEffect); }
+        if stmt_interferes(s, *base_slot, *vs) { return deny(WD::DroppedEffect); }
     }
     let array_ok = matches!(func.locals.get(*base_slot), Some(l) if matches!(l.ty, Type::Array(..)));
     if !array_ok || func.locals.get(*vs).is_none() || !int_typed(idx, func) { return deny(WD::OperandType); }
@@ -1889,17 +1911,14 @@ pub fn check_region_capsule(w: &RegionCapsuleWitness) -> CapsuleVerdict {
     if !region_closed(b_slice) || !region_closed(c_slice) {
         return CapsuleVerdict::Deny(CD::RegionNotClosed);
     }
-    // VM leg: compile both regions as wrapper functions. A prepare failure
-    // (builder resource limits) makes every case inconclusive; reported at
-    // case 0 since no case has been agreed yet.
-    let vm_program = |prog: &CompiledProgram, r: (usize, usize)| {
-        crate::oracle_vm::PreparedProgram::with_region(prog, &w.function, r, &w.live_in_slots)
-    };
-    let (Ok(bvm), Ok(cvm)) = (vm_program(&w.baseline, w.baseline_range), vm_program(&w.candidate, w.candidate_range)) else {
-        return CapsuleVerdict::Deny(CD::CaseInconclusive { case: 0 });
-    };
     let mut bscratch = crate::oracle_vm::Scratch::default();
     let mut cscratch = crate::oracle_vm::Scratch::default();
+    // VM programs are prepared lazily inside the loop (then cached): a
+    // prepare failure is reported at the CURRENT case index — the first
+    // case that actually reaches the VM leg (prepare itself is
+    // case-independent) — never a hardcoded case 0, and tree-side
+    // mismatches on earlier cases keep precedence.
+    let mut vm_cache: Option<(crate::oracle_vm::PreparedProgram, crate::oracle_vm::PreparedProgram)> = None;
     let mut agreed = 0usize;
     for (i, case) in w.cases.iter().enumerate() {
         if case.inputs.len() != w.live_in_slots.len() {
@@ -1909,13 +1928,25 @@ pub fn check_region_capsule(w: &RegionCapsuleWitness) -> CapsuleVerdict {
             w.live_in_slots.iter().copied().zip(case.inputs.iter().cloned()).collect();
         let b = crate::reference_eval::evaluate_region(&w.baseline, bf, w.baseline_range, &live_in, &w.live_out_slots, &mut { case.fuel });
         let c = crate::reference_eval::evaluate_region(&w.candidate, cf, w.candidate_range, &live_in, &w.live_out_slots, &mut { case.fuel });
+        let (Ok(bv), Ok(cv)) = (&b.outcome, &c.outcome) else {
+            return CapsuleVerdict::Deny(CD::CaseInconclusive { case: i });
+        };
+        if vm_cache.is_none() {
+            let bp = crate::oracle_vm::PreparedProgram::with_region(&w.baseline, &w.function, w.baseline_range, &w.live_in_slots);
+            let cp = crate::oracle_vm::PreparedProgram::with_region(&w.candidate, &w.function, w.candidate_range, &w.live_in_slots);
+            match (bp, cp) {
+                (Ok(bp), Ok(cp)) => vm_cache = Some((bp, cp)),
+                _ => return CapsuleVerdict::Deny(CD::CaseInconclusive { case: i }),
+            }
+        }
+        let (bvm, cvm) = vm_cache.as_ref().unwrap();
         let (bmv, bmobs) = bvm.execute_region(&w.function, &case.inputs, &w.live_out_slots, &mut { case.fuel }, &mut bscratch);
         let (cmv, cmobs) = cvm.execute_region(&w.function, &case.inputs, &w.live_out_slots, &mut { case.fuel }, &mut cscratch);
-        match (&b.outcome, &c.outcome, &bmv, &cmv) {
-            (Ok(bv), Ok(cv), Ok(bmv), Ok(cmv))
+        match (&bmv, &cmv) {
+            (Ok(bmv), Ok(cmv))
                 if bv == cv && bv == bmv && bv == cmv
                     && b.observations == c.observations && b.observations == bmobs && b.observations == cmobs => agreed += 1,
-            (Ok(_), Ok(_), Ok(_), Ok(_)) => return CapsuleVerdict::Deny(CD::CaseMismatch { case: i }),
+            (Ok(_), Ok(_)) => return CapsuleVerdict::Deny(CD::CaseMismatch { case: i }),
             _ => return CapsuleVerdict::Deny(CD::CaseInconclusive { case: i }),
         }
     }
