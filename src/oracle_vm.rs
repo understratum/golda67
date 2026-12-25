@@ -9,7 +9,7 @@
 //! Scratch and reported by execute_observed/replay_record.
 //! A prepared program is an owned snapshot; later source SIR edits cannot alter it.
 use crate::ast::{BinOp, CompiledProgram, SirExpr, SirStmt, Type, UnaryOp};
-use crate::reference_eval::{Comparison, EvalError, ExecutionRecord, Observation, ObservedComparison, Value};
+use crate::reference_eval::{scalar_word, slice_get_value, Comparison, EvalError, ExecutionRecord, HeapKind, HeapState, Observation, ObservedComparison, Value};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy)]
@@ -34,15 +34,18 @@ impl Default for Limits {
     }
 }
 #[derive(Debug, Clone)]
-enum Ty { Int, Bool, Float, Void, Unsupported, Array(Box<Ty>, usize) }
+enum Ty { Int, Bool, Float, Void, Unsupported, Array(Box<Ty>, usize), Heap, Slice }
 impl Ty {
     fn from_sir(t: &Type) -> Self {
         match t { Type::Int(_) => Self::Int, Type::Bool => Self::Bool,Type::Float(_) => Self::Float, Type::Void => Self::Void,
-            Type::Array(elem, len) => Self::Array(Box::new(Self::from_sir(elem)), *len), _ => Self::Unsupported }
+            Type::Array(elem, len) => Self::Array(Box::new(Self::from_sir(elem)), *len),
+            Type::OwnedBuf|Type::DmaBuf|Type::DmaInFlight => Self::Heap,
+            Type::Slice { .. } => Self::Slice, _ => Self::Unsupported }
     }
     fn check(&self, v: &Value) -> Result<(), EvalError> {
         match (self, v) {
             (Self::Int, Value::Int(_)) | (Self::Bool, Value::Bool(_)) | (Self::Float,Value::FloatBits(_)) | (Self::Void, Value::Void) => Ok(()),
+            (Self::Heap, Value::Heap(_)) | (Self::Slice, Value::Slice { .. }) => Ok(()),
             (Self::Unsupported, _) => Err(EvalError::Unsupported),
             (Self::Array(elem, len), Value::Array(elems)) => {
                 if elems.len() != *len { return Err(EvalError::Type); }
@@ -60,6 +63,9 @@ enum Op {
     Unary(UnaryOp), Binary(BinOp), FloatBinary(BinOp), Fma, FpIntrinsic(crate::stdlib::StdFn,usize), CheckBool,
     Jump(usize), BranchFalse(usize), ShortCircuit { is_or: bool, target: usize },
     Call { function: usize, arguments: usize }, Return, Fail(EvalError),
+    BufAlloc { kind:u8 }, BufFree { kind:u8 }, BufWrite, BufReadOr { target:usize }, SliceFromBuf,
+    SliceGet { elem_size:u8, signed:bool, bits:u8, is_f32:bool }, SliceSet { elem_size:u8, is_f32:bool },
+    SliceSubslice { elem_size:u8 }, BufLen,
 }
 #[derive(Debug)]
 struct Instruction { fuel: usize, op: Op }
@@ -70,10 +76,14 @@ struct Function {
 #[derive(Debug)]
 pub struct PreparedProgram {
     functions: Vec<Function>, names: HashMap<String, usize>, limits: Limits,
+    /// Number of program strings; seeds the shared allocation-ordinal
+    /// scheme (memory_oracle pre-allocates one object per string).
+    string_count: usize,
 }
 #[derive(Default)]
 pub struct Scratch {
     values: Vec<Value>, locals: Vec<Option<Value>>, frames: Vec<Frame>, observations: Vec<Observation>,
+    heap: HeapState,
 }
 struct Frame { function: usize, pc: usize, locals_base: usize, values_base: usize }
 
@@ -156,10 +166,67 @@ impl<'a> Builder<'a> {
                         },
                         SirExpr::Fma {a,b,c}=>{self.task(Task::Emit(Op::Fma))?;self.task(Task::Expr(c,next))?;self.task(Task::Expr(b,next))?;self.task(Task::Expr(a,next))?;},
                         SirExpr::StdCall {func,args}=>{
-                            if let Some(arity)=fp_arity(*func){
-                                if args.len()!=arity{self.emit(Op::Fail(EvalError::Arity))?;continue;}
-                                self.task(Task::Emit(Op::FpIntrinsic(*func,arity)))?;for arg in args.iter().rev(){self.task(Task::Expr(arg,next))?;}
-                            }else{self.emit(Op::Fail(EvalError::Unsupported))?;}
+                            use crate::stdlib::StdFn::*;
+                            match func {
+                                AllocBuf|DmaAlloc=>{
+                                    if args.len()!=1{self.emit(Op::Fail(EvalError::Arity))?;continue;}
+                                    self.task(Task::Emit(Op::BufAlloc{kind:if matches!(func,AllocBuf){0}else{1}}))?;
+                                    self.task(Task::Expr(&args[0],next))?;
+                                },
+                                BufWrite=>{
+                                    if args.len()!=3{self.emit(Op::Fail(EvalError::Arity))?;continue;}
+                                    self.task(Task::Emit(Op::BufWrite))?;
+                                    for arg in args.iter().rev(){self.task(Task::Expr(arg,next))?;}
+                                },
+                                BufRead=>{
+                                    if args.len()!=3{self.emit(Op::Fail(EvalError::Arity))?;continue;}
+                                    let fallback=self.label()?; let end=self.label()?;
+                                    self.task(Task::Label(end))?;
+                                    self.task(Task::Expr(&args[2],next))?;
+                                    self.task(Task::Label(fallback))?;
+                                    self.task(Task::Emit(Op::Jump(end)))?;
+                                    self.task(Task::Emit(Op::BufReadOr{target:fallback}))?;
+                                    self.task(Task::Expr(&args[1],next))?;
+                                    self.task(Task::Expr(&args[0],next))?;
+                                },
+                                FreeBuf|DmaFree=>{
+                                    if args.len()!=1{self.emit(Op::Fail(EvalError::Arity))?;continue;}
+                                    self.task(Task::Emit(Op::BufFree{kind:if matches!(func,FreeBuf){0}else{1}}))?;
+                                    self.task(Task::Expr(&args[0],next))?;
+                                },
+                                SliceFromBuf=>{
+                                    if args.len()!=2{self.emit(Op::Fail(EvalError::Arity))?;continue;}
+                                    self.task(Task::Emit(Op::SliceFromBuf))?;
+                                    for arg in args.iter().rev(){self.task(Task::Expr(arg,next))?;}
+                                },
+                                SliceGet{elem_size,signed,bits,is_f32}=>{
+                                    if args.len()!=2{self.emit(Op::Fail(EvalError::Arity))?;continue;}
+                                    self.task(Task::Emit(Op::SliceGet{elem_size:*elem_size,signed:*signed,bits:*bits,is_f32:*is_f32}))?;
+                                    for arg in args.iter().rev(){self.task(Task::Expr(arg,next))?;}
+                                },
+                                SliceSet{elem_size,is_f32}=>{
+                                    if args.len()!=3{self.emit(Op::Fail(EvalError::Arity))?;continue;}
+                                    self.task(Task::Emit(Op::SliceSet{elem_size:*elem_size,is_f32:*is_f32}))?;
+                                    for arg in args.iter().rev(){self.task(Task::Expr(arg,next))?;}
+                                },
+                                SliceSubslice{elem_size}=>{
+                                    if args.len()!=3{self.emit(Op::Fail(EvalError::Arity))?;continue;}
+                                    self.task(Task::Emit(Op::SliceSubslice{elem_size:*elem_size}))?;
+                                    for arg in args.iter().rev(){self.task(Task::Expr(arg,next))?;}
+                                },
+                                BufLen|SliceLen|Len=>{
+                                    if args.len()!=1{self.emit(Op::Fail(EvalError::Arity))?;continue;}
+                                    self.task(Task::Emit(Op::BufLen))?;
+                                    self.task(Task::Expr(&args[0],next))?;
+                                },
+                                _=>{
+                                    if let Some(arity)=fp_arity(*func){
+                                        if args.len()!=arity{self.emit(Op::Fail(EvalError::Arity))?;continue;}
+                                        self.task(Task::Emit(Op::FpIntrinsic(*func,arity)))?;
+                                        for arg in args.iter().rev(){self.task(Task::Expr(arg,next))?;}
+                                    }else{self.emit(Op::Fail(EvalError::Unsupported))?;}
+                                }
+                            }
                         },
                         SirExpr::Select { cond, then_val, else_val } => {
                             let other = self.label()?; let end = self.label()?;
@@ -354,7 +421,7 @@ impl<'a> Builder<'a> {
         self.emit(Op::Fail(EvalError::Unsupported))?; // falling off a function
         for instruction in &mut self.code {
             let target = match &mut instruction.op {
-                Op::Jump(t) | Op::BranchFalse(t) | Op::ShortCircuit { target: t, .. } | Op::IndexLoadOr { target: t, .. } => t,
+                Op::Jump(t) | Op::BranchFalse(t) | Op::ShortCircuit { target: t, .. } | Op::IndexLoadOr { target: t, .. } | Op::BufReadOr { target: t } => t,
                 _ => continue,
             };
             *target = self.labels.get(*target).and_then(|x| *x).ok_or(EvalError::Unsupported)?;
@@ -381,7 +448,7 @@ impl PreparedProgram {
             let code = Builder { tasks: Vec::new(), code: Vec::new(), pending_fuel: 0, labels: Vec::new(), names: &names, limits, remaining: &mut remaining }.build(&f.body)?;
             functions.push(Function { code, params: f.params.iter().map(|(_, t, s)| (Ty::from_sir(t), *s)).collect(), ret: Ty::from_sir(&f.ret_ty), locals: f.locals.len() });
         }
-        Ok(Self { functions, names, limits })
+        Ok(Self { functions, names, limits, string_count: p.strings.len() })
     }
     pub fn execute(&self, name: &str, args: &[Value], fuel: &mut usize, scratch: &mut Scratch) -> Result<Value, EvalError> {
         self.execute_observed(name, args, fuel, scratch).0
@@ -390,6 +457,7 @@ impl PreparedProgram {
     /// order. Scratch is fully cleared before and after, as in execute().
     pub fn execute_observed(&self, name: &str, args: &[Value], fuel: &mut usize, scratch: &mut Scratch) -> (Result<Value, EvalError>, Vec<Observation>) {
         scratch.values.clear(); scratch.locals.clear(); scratch.frames.clear(); scratch.observations.clear();
+        scratch.heap = HeapState::new(self.string_count);
         let result = self.run(name, args, fuel, scratch);
         let observations = std::mem::take(&mut scratch.observations);
         scratch.values.clear(); scratch.locals.clear(); scratch.frames.clear();
@@ -412,6 +480,7 @@ impl PreparedProgram {
         let base = s.locals.len();
         let values_base = s.values.len().checked_sub(count).ok_or(EvalError::Bounds)?;
         s.locals.resize(base + f.locals, None);
+        s.heap.reserve(f.locals);
         for ((ty, slot), value) in f.params.iter().zip(&s.values[values_base..]) {
             ty.check(value)?;
             if *slot >= f.locals { return Err(EvalError::Bounds); }
@@ -530,6 +599,89 @@ impl PreparedProgram {
                     s.locals.truncate(base); s.values.truncate(values_base); s.frames.pop();
                     if s.frames.is_empty() { return Ok(value); }
                     push(&mut s.values, value, self.limits.values)?;
+                }
+                Op::BufAlloc { kind } => {
+                    let n = int_value(pop(&mut s.values, frame.values_base)?)?;
+                    if n < 0 { return Err(EvalError::Type); }
+                    let ordinal = s.heap.alloc(n as usize, if *kind == 0 { HeapKind::Buffer } else { HeapKind::Dma })?;
+                    push(&mut s.values, Value::Heap(ordinal), self.limits.values)?;
+                }
+                Op::BufWrite => {
+                    let val = pop(&mut s.values, frame.values_base)?;
+                    let idx = int_value(pop(&mut s.values, frame.values_base)?)?;
+                    let buf = pop(&mut s.values, frame.values_base)?;
+                    let Value::Heap(b) = buf else { return Err(EvalError::Type) };
+                    let word = scalar_word(&val)?;
+                    if let Some(canon) = s.heap.write_word(b, idx, word)? {
+                        s.observations.push(Observation::HeapWrite { buffer: b, offset: (idx as usize) * 8, value: canon });
+                    }
+                    push(&mut s.values, Value::Void, self.limits.values)?;
+                }
+                Op::BufReadOr { target } => {
+                    let idx = int_value(pop(&mut s.values, frame.values_base)?)?;
+                    let buf = pop(&mut s.values, frame.values_base)?;
+                    let Value::Heap(b) = buf else { return Err(EvalError::Type) };
+                    match s.heap.read_word(b, idx)? {
+                        Some(v) => push(&mut s.values, v, self.limits.values)?,
+                        None => frame.pc = *target,
+                    }
+                }
+                Op::BufFree { kind } => {
+                    let buf = pop(&mut s.values, frame.values_base)?;
+                    let Value::Heap(b) = buf else { return Err(EvalError::Type) };
+                    s.heap.free(b, if *kind == 0 { HeapKind::Buffer } else { HeapKind::Dma })?;
+                    push(&mut s.values, Value::Void, self.limits.values)?;
+                }
+                Op::SliceFromBuf => {
+                    let count = int_value(pop(&mut s.values, frame.values_base)?)?;
+                    let buf = pop(&mut s.values, frame.values_base)?;
+                    let Value::Heap(b) = buf else { return Err(EvalError::Type) };
+                    if count < 0 { return Err(EvalError::Type); }
+                    let view = s.heap.make_view(b, count as usize)?;
+                    push(&mut s.values, view, self.limits.values)?;
+                }
+                Op::SliceGet { elem_size, signed, bits, is_f32 } => {
+                    let idx = int_value(pop(&mut s.values, frame.values_base)?)?;
+                    let view = pop(&mut s.values, frame.values_base)?;
+                    let Value::Slice { buffer, offset, len } = view else { return Err(EvalError::Type) };
+                    let v = if idx < 0 || (idx as usize) >= len {
+                        if *is_f32 { Value::FloatBits(0) } else { Value::Int(0) }
+                    } else {
+                        let raw = s.heap.read_bytes(buffer, offset + (idx as usize) * (*elem_size as usize), *elem_size as usize)?;
+                        slice_get_value(raw, *signed, *bits, *is_f32)
+                    };
+                    push(&mut s.values, v, self.limits.values)?;
+                }
+                Op::SliceSet { elem_size, is_f32 } => {
+                    let val = pop(&mut s.values, frame.values_base)?;
+                    let idx = int_value(pop(&mut s.values, frame.values_base)?)?;
+                    let view = pop(&mut s.values, frame.values_base)?;
+                    let Value::Slice { buffer, offset, len } = view else { return Err(EvalError::Type) };
+                    if idx >= 0 && (idx as usize) < len {
+                        let mut word = scalar_word(&val)?;
+                        if *is_f32 { word = (f64::from_bits(word as u64) as f32).to_bits() as i64; }
+                        let byte_offset = offset + (idx as usize) * (*elem_size as usize);
+                        let canon = s.heap.write_bytes(buffer, byte_offset, *elem_size as usize, word)?;
+                        s.observations.push(Observation::HeapWrite { buffer, offset: byte_offset, value: canon });
+                    }
+                    push(&mut s.values, Value::Void, self.limits.values)?;
+                }
+                Op::SliceSubslice { elem_size } => {
+                    let end = int_value(pop(&mut s.values, frame.values_base)?)?;
+                    let start = int_value(pop(&mut s.values, frame.values_base)?)?;
+                    let view = pop(&mut s.values, frame.values_base)?;
+                    let Value::Slice { buffer, offset, len } = view else { return Err(EvalError::Type) };
+                    if start < 0 || end < start || (end as usize) > len { return Err(EvalError::Type); }
+                    push(&mut s.values, Value::Slice { buffer, offset: offset + (start as usize) * (*elem_size as usize), len: (end - start) as usize }, self.limits.values)?;
+                }
+                Op::BufLen => {
+                    let v = pop(&mut s.values, frame.values_base)?;
+                    let n = match v {
+                        Value::Heap(b) => s.heap.word_len(b)?,
+                        Value::Slice { len, .. } => len,
+                        _ => return Err(EvalError::Type),
+                    };
+                    push(&mut s.values, Value::Int(n as i64), self.limits.values)?;
                 }
                 Op::Fail(e) => return Err(e.clone()),
             }
@@ -696,6 +848,8 @@ fn w_value(out: &mut Vec<u8>, v: &Value) {
         Value::FloatBits(b) => { w_u8(out, 2); w_u64(out, *b); }
         Value::Void => w_u8(out, 3),
         Value::Array(elems) => { w_u8(out, 4); w_usize(out, elems.len()); for e in elems { w_value(out, e); } }
+        Value::Heap(b) => { w_u8(out, 5); w_u64(out, *b); }
+        Value::Slice { buffer, offset, len } => { w_u8(out, 6); w_u64(out, *buffer); w_usize(out, *offset); w_usize(out, *len); }
     }
 }
 fn w_ty(out: &mut Vec<u8>, t: &Ty) {
@@ -703,6 +857,7 @@ fn w_ty(out: &mut Vec<u8>, t: &Ty) {
         Ty::Int => w_u8(out, 0), Ty::Bool => w_u8(out, 1), Ty::Float => w_u8(out, 2),
         Ty::Void => w_u8(out, 3), Ty::Unsupported => w_u8(out, 4),
         Ty::Array(elem, len) => { w_u8(out, 5); w_ty(out, elem); w_usize(out, *len); }
+        Ty::Heap => w_u8(out, 6), Ty::Slice => w_u8(out, 7),
     }
 }
 fn binop_tag(op: BinOp) -> u8 {
@@ -767,6 +922,15 @@ fn w_op(out: &mut Vec<u8>, op: &Op) {
         Op::Call { function, arguments } => { w_u8(out, 21); w_usize(out, *function); w_usize(out, *arguments); }
         Op::Return => w_u8(out, 22),
         Op::Fail(e) => { w_u8(out, 23); w_u8(out, err_tag(e)); }
+        Op::BufAlloc { kind } => { w_u8(out, 24); w_u8(out, *kind); }
+        Op::BufFree { kind } => { w_u8(out, 25); w_u8(out, *kind); }
+        Op::BufWrite => w_u8(out, 26),
+        Op::BufReadOr { target } => { w_u8(out, 27); w_usize(out, *target); }
+        Op::SliceFromBuf => w_u8(out, 28),
+        Op::SliceGet { elem_size, signed, bits, is_f32 } => { w_u8(out, 29); w_u8(out, *elem_size); w_u8(out, *signed as u8); w_u8(out, *bits); w_u8(out, *is_f32 as u8); }
+        Op::SliceSet { elem_size, is_f32 } => { w_u8(out, 30); w_u8(out, *elem_size); w_u8(out, *is_f32 as u8); }
+        Op::SliceSubslice { elem_size } => { w_u8(out, 31); w_u8(out, *elem_size); }
+        Op::BufLen => w_u8(out, 32),
     }
 }
 
@@ -800,6 +964,8 @@ impl<'a> Cursor<'a> {
                 for _ in 0..n { elems.push(self.value(depth + 1)?); }
                 Value::Array(elems)
             }
+            5 => Value::Heap(self.u64()?),
+            6 => { let buffer = self.u64()?; let offset = self.usize()?; let len = self.usize()?; Value::Slice { buffer, offset, len } }
             _ => return Err(EvalError::Unsupported),
         })
     }
@@ -808,6 +974,7 @@ impl<'a> Cursor<'a> {
         Ok(match self.u8()? {
             0 => Ty::Int, 1 => Ty::Bool, 2 => Ty::Float, 3 => Ty::Void, 4 => Ty::Unsupported,
             5 => { let elem = Box::new(self.ty(depth + 1)?); let len = self.usize()?; Ty::Array(elem, len) }
+            6 => Ty::Heap, 7 => Ty::Slice,
             _ => return Err(EvalError::Unsupported),
         })
     }
@@ -834,6 +1001,19 @@ impl<'a> Cursor<'a> {
             20 => { let b = self.u8()?; if b > 1 { return Err(EvalError::Unsupported); } let target = self.usize()?; Op::ShortCircuit { is_or: b == 1, target } }
             21 => { let function = self.usize()?; let arguments = self.usize()?; Op::Call { function, arguments } }
             22 => Op::Return,
+            24 => { let kind = self.u8()?; if kind > 1 { return Err(EvalError::Unsupported); } Op::BufAlloc { kind } }
+            25 => { let kind = self.u8()?; if kind > 1 { return Err(EvalError::Unsupported); } Op::BufFree { kind } }
+            26 => Op::BufWrite,
+            27 => Op::BufReadOr { target: self.usize()? },
+            28 => Op::SliceFromBuf,
+            29 => { let elem_size = self.u8()?; let signed = self.u8()?; let bits = self.u8()?; let is_f32 = self.u8()?;
+                  if !matches!(elem_size, 1|2|4|8) || bits == 0 || bits > 64 || signed > 1 || is_f32 > 1 { return Err(EvalError::Unsupported); }
+                  Op::SliceGet { elem_size, signed: signed == 1, bits, is_f32: is_f32 == 1 } }
+            30 => { let elem_size = self.u8()?; let is_f32 = self.u8()?;
+                  if !matches!(elem_size, 1|2|4|8) || is_f32 > 1 { return Err(EvalError::Unsupported); }
+                  Op::SliceSet { elem_size, is_f32: is_f32 == 1 } }
+            31 => { let elem_size = self.u8()?; if !matches!(elem_size, 1|2|4|8) { return Err(EvalError::Unsupported); } Op::SliceSubslice { elem_size } }
+            32 => Op::BufLen,
             23 => Op::Fail(err_from_tag(self.u8()?)?),
             _ => return Err(EvalError::Unsupported),
         })
@@ -852,6 +1032,7 @@ impl PreparedProgram {
                   self.limits.live_locals, self.limits.values, self.limits.symbol_bytes] {
             w_usize(&mut out, v);
         }
+        w_usize(&mut out, self.string_count);
         w_usize(&mut out, self.functions.len());
         for (index, f) in self.functions.iter().enumerate() {
             let name = self.names.iter().find(|(_, &i)| i == index).map(|(n, _)| n.as_str()).unwrap_or("");
@@ -886,6 +1067,8 @@ impl PreparedProgram {
             nesting: stored[3], locals_per_frame: stored[4], frames: stored[5],
             live_locals: stored[6], values: stored[7], symbol_bytes: stored[8],
         };
+        let string_count = c.usize()?;
+        if string_count > 1_000_000 { return Err(EvalError::ResourceLimit); }
         let n_functions = c.usize()?;
         c.bounded(n_functions, limits.functions)?;
         let mut names: HashMap<String, usize> = HashMap::new();
@@ -948,6 +1131,6 @@ impl PreparedProgram {
                 }
             }
         }
-        Ok(Self { functions, names, limits })
+        Ok(Self { functions, names, limits, string_count })
     }
 }
