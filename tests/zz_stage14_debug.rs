@@ -196,9 +196,14 @@ fn main() -> int {
 #[test]
 fn o2_utime_exact_probe() {
     use golda::cpu::CpuFeatures;
-    let Ok(src) = std::fs::read_to_string("/tmp/utime_exact.src") else {
-        eprintln!("o2_utime_exact_probe: skip, /tmp/utime_exact.src absent");
-        return;
+    // The exact-repro source is a machine-local scratch file; skip the probe
+    // on hosts that do not have it (include_str! would not even compile).
+    let src = match std::fs::read_to_string("/tmp/utime_exact.src") {
+        Ok(s) => s,
+        Err(_) => {
+            println!("EXACT: skipped (/tmp/utime_exact.src absent)");
+            return;
+        }
     };
     for tier in [OptTier::O0, OptTier::O1, OptTier::O2, OptTier::O3] {
         let res = golda::compile_source_with_options(
@@ -213,11 +218,13 @@ fn o2_utime_exact_probe() {
 #[test]
 fn o2_bisect_probe() {
     use golda::cpu::CpuFeatures;
-    let Ok(rd) = std::fs::read_dir("/tmp/probes") else {
-        eprintln!("o2_bisect_probe: skip, /tmp/probes absent");
-        return;
+    let mut files: Vec<_> = match std::fs::read_dir("/tmp/probes") {
+        Ok(rd) => rd.map(|e| e.unwrap().path()).collect(),
+        Err(_) => {
+            println!("BISECT: skipped (/tmp/probes absent)");
+            return;
+        }
     };
-    let mut files: Vec<_> = rd.map(|e| e.unwrap().path()).collect();
     files.sort();
     for path in files {
         let src = std::fs::read_to_string(&path).unwrap();
@@ -235,11 +242,13 @@ fn o2_bisect_probe() {
 fn o2_suite_bodies_probe() {
     use golda::cpu::CpuFeatures;
     let dir = std::env::var("PROBE_DIR").unwrap_or("/tmp/probe_bodies".into());
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        eprintln!("o2_suite_bodies_probe: skip, {dir} absent");
-        return;
+    let mut files: Vec<_> = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd.map(|e| e.unwrap().path()).collect(),
+        Err(_) => {
+            println!("BODY: skipped ({dir} absent)");
+            return;
+        }
     };
-    let mut files: Vec<_> = rd.map(|e| e.unwrap().path()).collect();
     files.sort();
     for path in files {
         let src = std::fs::read_to_string(&path).unwrap();
