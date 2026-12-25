@@ -1,0 +1,59 @@
+name: qemu-targets
+on:
+  workflow_dispatch:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  qemu-targets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUST_MIN_STACK: '16777216'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select complete Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Build Rust compiler
+        run: cargo build --release
+      - name: Install QEMU and file
+        run: sudo apt-get update -y && sudo apt-get install -y qemu-user file
+      - name: Build AArch64 binary
+        run: |
+          mkdir -p tmp_bench/p9_qemu/logs
+          ./target/release/golda build benchmarks/p9_qemu/cross_add_mul.gld --target linux-aarch64 -o tmp_bench/p9_qemu/prog_aarch64
+      - name: Build RISC-V 64 binary
+        run: ./target/release/golda build benchmarks/p9_qemu/cross_add_mul.gld --target linux-riscv64 -o tmp_bench/p9_qemu/prog_riscv64
+      - name: Inspect ELF files
+        run: file tmp_bench/p9_qemu/prog_aarch64 tmp_bench/p9_qemu/prog_riscv64 | tee tmp_bench/p9_qemu/logs/file.log
+      - name: Run AArch64 under QEMU
+        shell: bash
+        run: |
+          set +e
+          qemu-aarch64 tmp_bench/p9_qemu/prog_aarch64 > tmp_bench/p9_qemu/logs/aarch64-qemu.log 2>&1
+          code=$?
+          set -e
+          cat tmp_bench/p9_qemu/logs/aarch64-qemu.log
+          echo "qemu-aarch64 exit=$code"
+          test "$code" -eq 45
+      - name: Run RISC-V 64 under QEMU
+        shell: bash
+        run: |
+          set +e
+          qemu-riscv64 tmp_bench/p9_qemu/prog_riscv64 > tmp_bench/p9_qemu/logs/riscv64-qemu.log 2>&1
+          code=$?
+          set -e
+          cat tmp_bench/p9_qemu/logs/riscv64-qemu.log
+          echo "qemu-riscv64 exit=$code"
+          test "$code" -eq 45
+      - name: Preserve evidence, including failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-targets-evidence
+          path: |
+            tmp_bench/p9_qemu/
+          if-no-files-found: warn
