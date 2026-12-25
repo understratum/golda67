@@ -415,3 +415,8 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   владельца (исходники 16MiB/агрегат 64MiB/1024 модуля/depth 64; PGO 16MiB;
   fuzzer cap 100k; CLI args 1MiB; cpuinfo 1MiB; embed_str 1MiB; process
   timeout 60s + output 16MiB). B2 по-прежнему ждёт PR #163 в main.
+- 2026-12-25: агент 6 внёс захват stdout теста в evidence workflow
+  (pwsh Tee-Object + --nocapture, коммит 621ae5d); артефакт вырос
+  681408 -> 682213 байт, test-stdout.txt внутри. Гейт process-native по-
+  прежнему красный (захват не чинит тест). Текст падения — только через
+  браузер владельца (blob-хранилище логов вне allowlist песочниц).
