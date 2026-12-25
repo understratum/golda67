@@ -20,7 +20,13 @@ jobs:
           rustup default stable
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run native windows process test
-        run: cargo test --test windows_process_tests native_windows_executes_process_images_and_compares_exit_codes -- --exact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force tmp_bench/windows_process | Out-Null
+
+          cargo test --test windows_process_tests native_windows_executes_process_images_and_compares_exit_codes -- --exact --nocapture 2>&1 | Tee-Object -FilePath tmp_bench/windows_process/test-stdout.txt
+
+          exit $LASTEXITCODE
       - name: Preserve evidence, including failures
         if: always()
         uses: actions/upload-artifact@v4
