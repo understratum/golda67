@@ -428,3 +428,11 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   агенту 4 приоритетно перед срезом 2 (установить настоящий child,
   скомпилированный Golda, стратегия пути на его выбор с обоснованием).
   PR #165 удержан до зелёного process-native; агент 6 идёт в фазу 4 (QEMU).
+- 2026-12-25: PR #169 агента 3 смержен пятым в main (B1 embed_bytes в main).
+  Агент 4 реализовал срез 2 по решениям координатора a/b/c (коммит 12854f7
+  в обновлённом PR #167: общий allocation ordinal HeapWrite tree/VM/memory,
+  raw HostCall/HostWrite, observations в memory_oracle; файлы vs main —
+  memory_oracle/oracle_vm/reference_eval/trust + 2 тест-файла). Process-
+  native фикс им НЕ сделан — перевыдан приоритетом следующим промптом;
+  далее срез 3: VM-нога region capsules (TODO(P7)). PR #167/#168 ждут
+  unreachable-cwd CI.
