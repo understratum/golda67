@@ -1,0 +1,233 @@
+//! P7 start: witness checker whitelist + function capsules.
+//! Every whitelisted rule has a positive witness; negative witnesses cover
+//! pattern mismatch, operand class, dropped effects/traps, and unknown rules
+//! (unknown policy = deny). Capsule tests cover accept, mismatch, invalid
+//! SIR, signature drift, missing function, empty cases and inconclusive cases.
+#![forbid(unsafe_code)]
+use golda::ast::{BinOp, Interval, LocalSlot, SirExpr, SirFunc, SirStmt, Type};
+use golda::reference_eval::Value;
+use golda::span::Span;
+use golda::trust::{check_function_capsule, check_rewrite_witness, CapsuleCase, CapsuleDeny,
+                   CapsuleVerdict, FunctionCapsuleWitness, RewriteRule, RewriteWitness, WitnessDeny,
+                   WitnessVerdict};
+
+fn func() -> SirFunc {
+    // f(a: int, b: bool, c: float) -> int ; slots 0,1,2 (+ param temporaries)
+    golda::compile_to_sir_with_tier(
+        "pure fn f(a: int, b: bool, c: float) -> int { return a }\nfn main() -> int { return f(1, true, 1.5) }",
+        golda::ast::OptTier::O0,
+    ).unwrap().funcs.into_iter().find(|f| f.name == "f").unwrap()
+}
+fn slot(f: &SirFunc, name: &str) -> usize {
+    f.locals.iter().position(|l| l.name == name).expect("local exists")
+}
+
+fn int_local() -> SirExpr { SirExpr::Var(0) }
+fn bool_local() -> SirExpr { SirExpr::Var(1) }
+fn float_local() -> SirExpr { SirExpr::Var(2) }
+fn bin(op: BinOp, l: SirExpr, r: SirExpr) -> SirExpr {
+    SirExpr::Binary { op, lhs: Box::new(l), rhs: Box::new(r), lhs_iv: Interval::full_i64(), rhs_iv: Interval::full_i64() }
+}
+fn wit(rule: RewriteRule, before: SirExpr, after: SirExpr) -> RewriteWitness {
+    RewriteWitness { rule: rule.name().to_string(), before, after }
+}
+fn accept(rule: RewriteRule, before: SirExpr, after: SirExpr) {
+    assert_eq!(check_rewrite_witness(&wit(rule, before, after), &func()), WitnessVerdict::Accept, "{rule:?}");
+}
+fn deny(rule_name: &str, before: SirExpr, after: SirExpr, want: WitnessDeny) {
+    let w = RewriteWitness { rule: rule_name.to_string(), before, after };
+    assert_eq!(check_rewrite_witness(&w, &func()), WitnessVerdict::Deny(want), "{rule_name}");
+}
+
+#[test]
+fn p7_whitelist_positive_witnesses_accept() {
+    accept(RewriteRule::AddZeroRight, bin(BinOp::Add, int_local(), SirExpr::Int(0)), int_local());
+    accept(RewriteRule::AddZeroLeft, bin(BinOp::Add, SirExpr::Int(0), int_local()), int_local());
+    accept(RewriteRule::SubZeroRight, bin(BinOp::Sub, int_local(), SirExpr::Int(0)), int_local());
+    accept(RewriteRule::MulOneRight, bin(BinOp::Mul, int_local(), SirExpr::Int(1)), int_local());
+    accept(RewriteRule::MulOneLeft, bin(BinOp::Mul, SirExpr::Int(1), int_local()), int_local());
+    accept(RewriteRule::MulZeroRight, bin(BinOp::Mul, bin(BinOp::Add, int_local(), SirExpr::Int(3)), SirExpr::Int(0)), SirExpr::Int(0));
+    accept(RewriteRule::MulZeroLeft, bin(BinOp::Mul, SirExpr::Int(0), int_local()), SirExpr::Int(0));
+    accept(RewriteRule::BitXorSelfZero, bin(BinOp::BitXor, int_local(), int_local()), SirExpr::Int(0));
+    accept(RewriteRule::AndTrueRight, bin(BinOp::And, bool_local(), SirExpr::Bool(true)), bool_local());
+    accept(RewriteRule::OrFalseRight, bin(BinOp::Or, bool_local(), SirExpr::Bool(false)), bool_local());
+}
+
+#[test]
+fn p7_negative_witness_pattern_mismatch_per_rule_shape() {
+    // Wrong `after` for additive identity.
+    deny("add_zero_right", bin(BinOp::Add, int_local(), SirExpr::Int(0)), SirExpr::Int(0), WitnessDeny::PatternMismatch);
+    // Wrong literal (1 is not the additive identity).
+    deny("add_zero_right", bin(BinOp::Add, int_local(), SirExpr::Int(1)), int_local(), WitnessDeny::PatternMismatch);
+    // Wrong operator for the named rule.
+    deny("sub_zero_right", bin(BinOp::Add, int_local(), SirExpr::Int(0)), int_local(), WitnessDeny::PatternMismatch);
+    deny("mul_one_right", bin(BinOp::Mul, int_local(), SirExpr::Int(0)), int_local(), WitnessDeny::PatternMismatch);
+    // MulZero must produce the literal 0, not keep the operand.
+    deny("mul_zero_right", bin(BinOp::Mul, int_local(), SirExpr::Int(0)), int_local(), WitnessDeny::PatternMismatch);
+    // BitXorSelf requires structurally identical sides.
+    deny("bitxor_self_zero", bin(BinOp::BitXor, int_local(), SirExpr::Var(3)), SirExpr::Int(0), WitnessDeny::PatternMismatch);
+    // Bool identities require the exact literal side.
+    deny("and_true_right", bin(BinOp::And, bool_local(), SirExpr::Bool(false)), bool_local(), WitnessDeny::PatternMismatch);
+    deny("or_false_right", bin(BinOp::Or, bool_local(), SirExpr::Bool(true)), bool_local(), WitnessDeny::PatternMismatch);
+}
+
+#[test]
+fn p7_negative_witness_operand_type_per_rule_class() {
+    // Float operand can never justify an integer identity (mul by zero on
+    // inf/NaN is not zero; integer algebra does not transfer to FP).
+    deny("mul_zero_right", bin(BinOp::Mul, float_local(), SirExpr::Int(0)), SirExpr::Int(0), WitnessDeny::OperandType);
+    deny("add_zero_right", bin(BinOp::Add, float_local(), SirExpr::Int(0)), float_local(), WitnessDeny::OperandType);
+    // Bool operand is not an int operand.
+    deny("mul_one_left", bin(BinOp::Mul, SirExpr::Int(1), bool_local()), bool_local(), WitnessDeny::OperandType);
+    // Int operand is not a bool operand.
+    deny("and_true_right", bin(BinOp::And, int_local(), SirExpr::Bool(true)), int_local(), WitnessDeny::OperandType);
+    // Out-of-frame slot: type is unproven, never assumed.
+    deny("sub_zero_right", bin(BinOp::Sub, SirExpr::Var(99), SirExpr::Int(0)), SirExpr::Var(99), WitnessDeny::OperandType);
+}
+
+#[test]
+fn p7_negative_witness_dropped_effect_and_trap() {
+    // Dropping a call changes observable behavior.
+    let call = SirExpr::Call { func_name: "f".to_string(), args: vec![SirExpr::Int(1), SirExpr::Bool(true), SirExpr::FloatBits(1.5f64.to_bits())] };
+    deny("mul_zero_right", bin(BinOp::Mul, call, SirExpr::Int(0)), SirExpr::Int(0), WitnessDeny::DroppedEffect);
+    // Dropping a division drops its ZeroDivisor trap.
+    let div = bin(BinOp::Div, int_local(), SirExpr::Int(0));
+    deny("mul_zero_left", bin(BinOp::Mul, SirExpr::Int(0), div), SirExpr::Int(0), WitnessDeny::DroppedTrap);
+    // BitXorSelf on a trapping operand drops both evaluations.
+    let div2 = bin(BinOp::Rem, int_local(), int_local());
+    deny("bitxor_self_zero", bin(BinOp::BitXor, div2.clone(), div2), SirExpr::Int(0), WitnessDeny::DroppedTrap);
+}
+
+#[test]
+fn p7_unknown_rule_is_denied_never_accepted() {
+    for name in ["mul_zero_fast", "fp_reassociate", "", "ADD_ZERO_RIGHT", "add_zero"] {
+        deny(name, bin(BinOp::Add, int_local(), SirExpr::Int(0)), int_local(), WitnessDeny::UnknownRule);
+    }
+    assert_eq!(RewriteRule::from_name("add_zero_right"), Some(RewriteRule::AddZeroRight));
+}
+
+// --- Function capsules ---
+
+fn capsule_pair(baseline_src: &str, candidate_src: &str, cases: Vec<CapsuleCase>) -> FunctionCapsuleWitness {
+    FunctionCapsuleWitness {
+        baseline: golda::compile_to_sir_with_tier(baseline_src, golda::ast::OptTier::O0).unwrap(),
+        candidate: golda::compile_to_sir_with_tier(candidate_src, golda::ast::OptTier::O0).unwrap(),
+        function: "f".to_string(),
+        cases,
+    }
+}
+fn int_cases(args: &[i64]) -> Vec<CapsuleCase> {
+    args.iter().map(|a| CapsuleCase { arguments: vec![Value::Int(*a)], fuel: 100_000 }).collect()
+}
+
+#[test]
+fn p7_capsule_accepts_equivalent_candidate() {
+    // Candidate is a different-but-equivalent formulation of the same function.
+    let w = capsule_pair(
+        "pure fn f(a: int) -> int { return a * 2 + 1 }\nfn main() -> int { return f(0) }",
+        "pure fn f(a: int) -> int { return a + a + 1 }\nfn main() -> int { return f(0) }",
+        int_cases(&[0, 1, -1, 41, i64::MAX, i64::MIN]),
+    );
+    assert_eq!(check_function_capsule(&w), CapsuleVerdict::Accept { agreed: 6 });
+}
+
+#[test]
+fn p7_capsule_denies_value_mismatch() {
+    let w = capsule_pair(
+        "pure fn f(a: int) -> int { return a * 2 + 1 }\nfn main() -> int { return f(0) }",
+        "pure fn f(a: int) -> int { return a * 2 + 2 }\nfn main() -> int { return f(0) }",
+        int_cases(&[0, 1]),
+    );
+    assert_eq!(check_function_capsule(&w), CapsuleVerdict::Deny(CapsuleDeny::CaseMismatch { case: 0 }));
+}
+
+#[test]
+fn p7_capsule_denies_observation_mismatch_same_return() {
+    // Same returned value (a[0]), different observable array write (a[1]).
+    let mut w = capsule_pair(
+        "fn f(a: int) -> int { let mut arr: [int; 2] = [a; 2]\narr[1] = 41\nreturn arr[0] }\nfn main() -> int { return f(7) }",
+        "fn f(a: int) -> int { let mut arr: [int; 2] = [a; 2]\narr[1] = 42\nreturn arr[0] }\nfn main() -> int { return f(7) }",
+        int_cases(&[7]),
+    );
+    let verdict = check_function_capsule(&w);
+    assert_eq!(verdict, CapsuleVerdict::Deny(CapsuleDeny::CaseMismatch { case: 0 }), "{verdict:?}");
+    w.cases.clear();
+    assert_eq!(check_function_capsule(&w), CapsuleVerdict::Deny(CapsuleDeny::NoCases));
+}
+
+#[test]
+fn p7_capsule_denies_signature_drift_invalid_sir_and_unknown_function() {
+    // Signature drift: candidate f's return type mutated after compilation
+    // (signature equality is checked before SIR validity, by design).
+    let mut w = capsule_pair(
+        "pure fn f(a: int) -> int { return a }\nfn main() -> int { return f(0) }",
+        "pure fn f(a: int) -> int { return a }\nfn main() -> int { return f(0) }",
+        int_cases(&[0]),
+    );
+    w.candidate.funcs[0].ret_ty = Type::Bool;
+    assert_eq!(check_function_capsule(&w), CapsuleVerdict::Deny(CapsuleDeny::SignatureMismatch));
+    // Invalid candidate SIR (mutated after compilation) never reaches engines.
+    let mut w = capsule_pair(
+        "pure fn f(a: int) -> int { return a }\nfn main() -> int { return f(0) }",
+        "pure fn f(a: int) -> int { return a }\nfn main() -> int { return f(0) }",
+        int_cases(&[3]),
+    );
+    w.candidate.funcs[0].body = vec![SirStmt::Return(Some(SirExpr::Var(usize::MAX)))];
+    assert!(matches!(check_function_capsule(&w), CapsuleVerdict::Deny(CapsuleDeny::InvalidSir(_))));
+    // Unknown function name.
+    let mut w = capsule_pair(
+        "pure fn f(a: int) -> int { return a }\nfn main() -> int { return f(0) }",
+        "pure fn f(a: int) -> int { return a }\nfn main() -> int { return f(0) }",
+        int_cases(&[3]),
+    );
+    w.function = "missing".to_string();
+    assert_eq!(check_function_capsule(&w), CapsuleVerdict::Deny(CapsuleDeny::UnknownFunction));
+    // Inconclusive: wrong argument count errors in both engines => deny.
+    let mut w = capsule_pair(
+        "pure fn f(a: int) -> int { return a }\nfn main() -> int { return f(0) }",
+        "pure fn f(a: int) -> int { return a }\nfn main() -> int { return f(0) }",
+        vec![CapsuleCase { arguments: vec![], fuel: 10_000 }],
+    );
+    assert_eq!(check_function_capsule(&w), CapsuleVerdict::Deny(CapsuleDeny::CaseInconclusive { case: 0 }));
+    let _ = Type::int();
+}
+
+// --- Phase 3 audit pins (scalar rules + plan §6.1 non-enabled rows) ---
+
+#[test]
+fn p7_phase3_audit_scalar_negative_pins() {
+    // BitXorSelf with a call on both sides: the dropped operand carries an
+    // effect (evaluated twice before, zero times after).
+    let call = SirExpr::Call { func_name: "f".to_string(), args: vec![SirExpr::Int(1)] };
+    deny("bitxor_self_zero", bin(BinOp::BitXor, call.clone(), call), SirExpr::Int(0), WitnessDeny::DroppedEffect);
+    // MulZero with an index load dropped: potentially trapping operand.
+    // int_typed(Index) is false, so the operand-type class fires before
+    // the droppable trap check — still a hard Deny, never Accept.
+    // (hand-built frame: slot 0 = [int; 4] array, slot 1 = int)
+    let f = SirFunc {
+        name: "h".to_string(), params: vec![], ret_ty: Type::int(), is_pure: false, is_async: false,
+        locals: vec![
+            LocalSlot { name: "arr".to_string(), qword_count: 4, ty: Type::Array(Box::new(Type::int()), 4) },
+            LocalSlot { name: "x".to_string(), qword_count: 1, ty: Type::int() },
+        ],
+        body: vec![], span: Span::new(0, 0),
+    };
+    let idx = SirExpr::Index { base_slot: 0, idx: Box::new(SirExpr::Int(0)), elem_size: 8 };
+    let w = wit(RewriteRule::MulZeroRight, bin(BinOp::Mul, idx, SirExpr::Int(0)), SirExpr::Int(0));
+    assert_eq!(check_rewrite_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::OperandType));
+    // AddZeroLeft / MulOneRight kept-operand type-class pins.
+    deny("add_zero_left", bin(BinOp::Add, SirExpr::Int(0), float_local()), float_local(), WitnessDeny::OperandType);
+    deny("mul_one_right", bin(BinOp::Mul, float_local(), SirExpr::Int(1)), float_local(), WitnessDeny::OperandType);
+    // OrFalseRight with a non-bool kept operand mirrors the AndTrue pin.
+    deny("or_false_right", bin(BinOp::Or, int_local(), SirExpr::Bool(false)), int_local(), WitnessDeny::OperandType);
+}
+
+#[test]
+fn p7_phase3_plan_non_enabled_rows_are_unknown_rules() {
+    // Plan §6.1 lists tail-call lowering, vectorization and closed-form
+    // loops as witness examples, but no checker exists for them in this
+    // slice: they must stay un-enabled (UnknownRule), never verified.
+    for name in ["tail_call_lowering", "vectorization", "closed_form_loop"] {
+        deny(name, bin(BinOp::Add, int_local(), SirExpr::Int(0)), int_local(), WitnessDeny::UnknownRule);
+    }
+}
