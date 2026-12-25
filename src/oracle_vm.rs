@@ -3,10 +3,13 @@
 //! work/value/frame stacks. Unsupported operations are errors, never zero values.
 //!
 //! Fuel unit: one entered function, statement or expression, matching the tree
-//! oracle's supported subset. Administrative bytecode instructions cost no fuel.
+//! oracle's supported subset (now including fixed arrays, Switch, ForRange and
+//! CfgGraph). Administrative bytecode instructions cost no fuel.
+//! Memory effects (IndexAssign writes) are recorded as Observations on the
+//! Scratch and reported by execute_observed/replay_record.
 //! A prepared program is an owned snapshot; later source SIR edits cannot alter it.
 use crate::ast::{BinOp, CompiledProgram, SirExpr, SirStmt, Type, UnaryOp};
-use crate::reference_eval::{Comparison, EvalError, Value};
+use crate::reference_eval::{Comparison, EvalError, ExecutionRecord, Observation, ObservedComparison, Value};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy)]
@@ -30,23 +33,30 @@ impl Default for Limits {
         }
     }
 }
-#[derive(Debug, Clone, Copy)]
-enum Ty { Int, Bool, Float, Void, Unsupported }
+#[derive(Debug, Clone)]
+enum Ty { Int, Bool, Float, Void, Unsupported, Array(Box<Ty>, usize) }
 impl Ty {
     fn from_sir(t: &Type) -> Self {
-        match t { Type::Int(_) => Self::Int, Type::Bool => Self::Bool,Type::Float(_) => Self::Float, Type::Void => Self::Void, _ => Self::Unsupported }
+        match t { Type::Int(_) => Self::Int, Type::Bool => Self::Bool,Type::Float(_) => Self::Float, Type::Void => Self::Void,
+            Type::Array(elem, len) => Self::Array(Box::new(Self::from_sir(elem)), *len), _ => Self::Unsupported }
     }
-    fn check(self, v: &Value) -> Result<(), EvalError> {
+    fn check(&self, v: &Value) -> Result<(), EvalError> {
         match (self, v) {
             (Self::Int, Value::Int(_)) | (Self::Bool, Value::Bool(_)) | (Self::Float,Value::FloatBits(_)) | (Self::Void, Value::Void) => Ok(()),
             (Self::Unsupported, _) => Err(EvalError::Unsupported),
+            (Self::Array(elem, len), Value::Array(elems)) => {
+                if elems.len() != *len { return Err(EvalError::Type); }
+                for el in elems { elem.check(el)?; }
+                Ok(())
+            }
             _ => Err(EvalError::Type),
         }
     }
 }
 #[derive(Debug)]
 enum Op {
-    Tick, Nop, Const(Value), Load(usize), Store(usize), Drop,
+    Tick, Nop, Const(Value), Load(usize), Store(usize), Drop, Dup,
+    MakeArray(usize), MakeArrayRepeat(usize), IndexLoad(usize), IndexLoadOr { slot: usize, len: usize, target: usize }, IndexStore(usize),
     Unary(UnaryOp), Binary(BinOp), FloatBinary(BinOp), Fma, FpIntrinsic(crate::stdlib::StdFn,usize), CheckBool,
     Jump(usize), BranchFalse(usize), ShortCircuit { is_or: bool, target: usize },
     Call { function: usize, arguments: usize }, Return, Fail(EvalError),
@@ -63,7 +73,7 @@ pub struct PreparedProgram {
 }
 #[derive(Default)]
 pub struct Scratch {
-    values: Vec<Value>, locals: Vec<Option<Value>>, frames: Vec<Frame>,
+    values: Vec<Value>, locals: Vec<Option<Value>>, frames: Vec<Frame>, observations: Vec<Observation>,
 }
 struct Frame { function: usize, pc: usize, locals_base: usize, values_base: usize }
 
@@ -171,6 +181,28 @@ impl<'a> Builder<'a> {
                             self.room(args.len())?;
                             self.tasks.extend(args.iter().rev().map(|e| Task::Expr(e, next)));
                         }
+                        SirExpr::ArrayLit { elems, .. } => {
+                            self.task(Task::Emit(Op::MakeArray(elems.len())))?;
+                            for el in elems.iter().rev() { self.task(Task::Expr(el, next))?; }
+                        }
+                        SirExpr::ArrayRepeat { len, val, .. } => {
+                            self.task(Task::Emit(Op::MakeArrayRepeat(*len)))?;
+                            self.task(Task::Expr(val, next))?;
+                        }
+                        SirExpr::Index { base_slot, idx, .. } => {
+                            self.task(Task::Emit(Op::IndexLoad(*base_slot)))?;
+                            self.task(Task::Expr(idx, next))?;
+                        }
+                        SirExpr::SafeGetOr { base_slot, len, idx, fallback } => {
+                            let else_label = self.label()?;
+                            let end = self.label()?;
+                            self.task(Task::Label(end))?;
+                            self.task(Task::Expr(fallback, next))?;
+                            self.task(Task::Label(else_label))?;
+                            self.task(Task::Emit(Op::Jump(end)))?;
+                            self.task(Task::Emit(Op::IndexLoadOr { slot: *base_slot, len: *len, target: else_label }))?;
+                            self.task(Task::Expr(idx, next))?;
+                        }
                         _ => self.emit(Op::Fail(EvalError::Unsupported))?,
                     }
                 }
@@ -212,6 +244,102 @@ impl<'a> Builder<'a> {
                             self.task(Task::Expr(cond, next))?;
                             self.task(Task::Label(head))?;
                         }
+                        SirStmt::IndexAssign { base_slot, idx, val } => {
+                            self.task(Task::Emit(Op::IndexStore(*base_slot)))?;
+                            self.task(Task::Expr(val, next))?;
+                            self.task(Task::Expr(idx, next))?;
+                        }
+                        SirStmt::Switch { scrut, cases, default_body } => {
+                            let end = self.label()?;
+                            let body_labels: Vec<usize> = cases.iter().map(|_| self.label()).collect::<Result<Vec<_>, _>>()?;
+                            // Flattened (case_index, value) tests in execution order.
+                            let tests: Vec<(usize, i64)> = cases.iter().enumerate().flat_map(|(i, (vals, _))| vals.iter().map(move |v| (i, *v))).collect();
+                            let next_labels: Vec<usize> = tests.iter().map(|_| self.label()).collect::<Result<Vec<_>, _>>()?;
+                            self.task(Task::Label(end))?;
+                            for (idx, bl) in body_labels.iter().enumerate().rev() {
+                                // Execution order in this segment: Label(body)
+                                // (lands here), Drop(scrut), body, Jump(end).
+                                // Tasks are LIFO, so queue in exact reverse:
+                                self.task(Task::Emit(Op::Jump(end)))?;
+                                let (_, body) = &cases[idx];
+                                self.body(body, next, loops)?;
+                                self.task(Task::Emit(Op::Drop))?;
+                                self.task(Task::Label(*bl))?;
+                            }
+                            self.task(Task::Emit(Op::Jump(end)))?;
+                            self.body(default_body, next, loops)?;
+                            self.task(Task::Emit(Op::Drop))?;
+                            for (ti, (ci, v)) in tests.iter().enumerate().rev() {
+                                self.task(Task::Label(next_labels[ti]))?;
+                                self.task(Task::Emit(Op::Jump(body_labels[*ci])))?;
+                                self.task(Task::Emit(Op::BranchFalse(next_labels[ti])))?;
+                                self.task(Task::Emit(Op::Binary(BinOp::Eq)))?;
+                                self.task(Task::Emit(Op::Const(Value::Int(*v))))?;
+                                self.task(Task::Emit(Op::Dup))?;
+                            }
+                            self.task(Task::Expr(scrut, next))?;
+                        }
+                        SirStmt::ForRange { iter_slot, start, end, body, .. } => {
+                            // Layout: start -> Store(iter); head: Load(iter),
+                            // end-expr, Lt, BranchFalse(end); body (Break->
+                            // end, Continue->incr); incr: iter+=1 (admin fuel,
+                            // matching the tree oracle's internal increment);
+                            // Jump(head); end:
+                            let head = self.label()?;
+                            let incr = self.label()?;
+                            let end_label = self.label()?;
+                            self.task(Task::Label(end_label))?;
+                            self.task(Task::Emit(Op::Jump(head)))?;
+                            self.task(Task::Emit(Op::Store(*iter_slot)))?;
+                            self.task(Task::Emit(Op::Binary(BinOp::Add)))?;
+                            self.task(Task::Emit(Op::Const(Value::Int(1))))?;
+                            self.task(Task::Emit(Op::Load(*iter_slot)))?;
+                            self.task(Task::Label(incr))?;
+                            self.body(body, next, Some((end_label, incr)))?;
+                            self.task(Task::Emit(Op::BranchFalse(end_label)))?;
+                            self.task(Task::Emit(Op::Binary(BinOp::Lt)))?;
+                            self.task(Task::Expr(end, next))?;
+                            self.task(Task::Emit(Op::Load(*iter_slot)))?;
+                            self.task(Task::Label(head))?;
+                            self.task(Task::Emit(Op::Store(*iter_slot)))?;
+                            self.task(Task::Expr(start, next))?;
+                        }
+                        SirStmt::CfgGraph { entry, blocks } => {
+                            let graph_end = self.label()?;
+                            let block_labels: Vec<usize> = blocks.iter().map(|_| self.label()).collect::<Result<Vec<_>, _>>()?;
+                            self.task(Task::Label(graph_end))?;
+                            for (bi, b) in blocks.iter().enumerate().rev() {
+                                match &b.term {
+                                    crate::ast::SirCfgTerm::Jump(dst) => {
+                                        if *dst < blocks.len() { self.task(Task::Emit(Op::Jump(block_labels[*dst])))?; }
+                                        else { self.task(Task::Emit(Op::Fail(EvalError::Bounds)))?; }
+                                    }
+                                    crate::ast::SirCfgTerm::Branch { cond, then_bb, else_bb } => {
+                                        if *then_bb < blocks.len() && *else_bb < blocks.len() {
+                                            self.task(Task::Emit(Op::Jump(block_labels[*then_bb])))?;
+                                            self.task(Task::Emit(Op::BranchFalse(block_labels[*else_bb])))?;
+                                            self.task(Task::Expr(cond, next))?;
+                                        } else { self.task(Task::Emit(Op::Fail(EvalError::Bounds)))?; }
+                                    }
+                                    crate::ast::SirCfgTerm::Return(e) => {
+                                        self.task(Task::Emit(Op::Return))?;
+                                        match e {
+                                            Some(e2) => self.task(Task::Expr(e2, next))?,
+                                            None => self.task(Task::Emit(Op::Const(Value::Void)))?,
+                                        }
+                                    }
+                                    crate::ast::SirCfgTerm::ExitCfg => { self.task(Task::Emit(Op::Jump(graph_end)))?; }
+                                }
+                                self.body(&b.stmts, next, loops)?;
+                                self.task(Task::Emit(Op::Tick))?;
+                                self.task(Task::Label(block_labels[bi]))?;
+                            }
+                            if *entry < blocks.len() {
+                                self.task(Task::Emit(Op::Jump(block_labels[*entry])))?;
+                            } else {
+                                self.task(Task::Emit(Op::Fail(EvalError::Bounds)))?;
+                            }
+                        }
                         SirStmt::Break | SirStmt::Continue => {
                             self.emit(match loops {
                                 Some((end, head)) => Op::Jump(if matches!(s, SirStmt::Break) { end } else { head }),
@@ -226,7 +354,7 @@ impl<'a> Builder<'a> {
         self.emit(Op::Fail(EvalError::Unsupported))?; // falling off a function
         for instruction in &mut self.code {
             let target = match &mut instruction.op {
-                Op::Jump(t) | Op::BranchFalse(t) | Op::ShortCircuit { target: t, .. } => t,
+                Op::Jump(t) | Op::BranchFalse(t) | Op::ShortCircuit { target: t, .. } | Op::IndexLoadOr { target: t, .. } => t,
                 _ => continue,
             };
             *target = self.labels.get(*target).and_then(|x| *x).ok_or(EvalError::Unsupported)?;
@@ -256,12 +384,23 @@ impl PreparedProgram {
         Ok(Self { functions, names, limits })
     }
     pub fn execute(&self, name: &str, args: &[Value], fuel: &mut usize, scratch: &mut Scratch) -> Result<Value, EvalError> {
-        // Clear even after a previous failed execution: no inherited initialized
-        // locals, operand values, PCs or frames can survive scratch reuse.
-        scratch.values.clear(); scratch.locals.clear(); scratch.frames.clear();
+        self.execute_observed(name, args, fuel, scratch).0
+    }
+    /// Execute and report the observable memory effects (array writes) in
+    /// order. Scratch is fully cleared before and after, as in execute().
+    pub fn execute_observed(&self, name: &str, args: &[Value], fuel: &mut usize, scratch: &mut Scratch) -> (Result<Value, EvalError>, Vec<Observation>) {
+        scratch.values.clear(); scratch.locals.clear(); scratch.frames.clear(); scratch.observations.clear();
         let result = self.run(name, args, fuel, scratch);
+        let observations = std::mem::take(&mut scratch.observations);
         scratch.values.clear(); scratch.locals.clear(); scratch.frames.clear();
-        result
+        (result, observations)
+    }
+    /// Deterministic replay record: outcome, observations and exact fuel
+    /// consumed, as plain owned data (see also to_bytes/from_bytes).
+    pub fn replay_record(&self, name: &str, args: &[Value], fuel: usize, scratch: &mut Scratch) -> ExecutionRecord {
+        let mut remaining = fuel;
+        let (outcome, observations) = self.execute_observed(name, args, &mut remaining, scratch);
+        ExecutionRecord { outcome, observations, fuel_used: fuel.saturating_sub(remaining) }
     }
     fn enter(&self, function: usize, count: usize, fuel: &mut usize, s: &mut Scratch) -> Result<(), EvalError> {
         tick(fuel)?;
@@ -311,6 +450,40 @@ impl PreparedProgram {
                     s.locals[frame.locals_base + slot] = Some(pop(&mut s.values, frame.values_base)?);
                 }
                 Op::Drop => { pop(&mut s.values, frame.values_base)?; }
+                Op::Dup => {
+                    let v = s.values.last().cloned().ok_or(EvalError::Bounds)?;
+                    if s.values.len() <= frame.values_base { return Err(EvalError::Bounds); }
+                    push(&mut s.values, v, self.limits.values)?;
+                }
+                Op::MakeArray(n) => {
+                    if s.values.len().saturating_sub(frame.values_base) < *n { return Err(EvalError::Bounds); }
+                    let at = s.values.len() - n;
+                    let elems: Vec<Value> = s.values.drain(at..).collect();
+                    push(&mut s.values, Value::Array(elems), self.limits.values)?;
+                }
+                Op::MakeArrayRepeat(len) => {
+                    let v = pop(&mut s.values, frame.values_base)?;
+                    if *len > 1_000_000 { return Err(EvalError::ResourceLimit); }
+                    push(&mut s.values, Value::Array(vec![v; *len]), self.limits.values)?;
+                }
+                Op::IndexLoad(slot) => {
+                    let idx = int_value(pop(&mut s.values, frame.values_base)?)?;
+                    let v = index_load(&s.locals, frame.locals_base, *slot, idx)?;
+                    push(&mut s.values, v, self.limits.values)?;
+                }
+                Op::IndexLoadOr { slot, len, target } => {
+                    let idx = int_value(pop(&mut s.values, frame.values_base)?)?;
+                    match index_load_or(&s.locals, frame.locals_base, *slot, *len, idx) {
+                        Some(v) => push(&mut s.values, v, self.limits.values)?,
+                        None => frame.pc = *target,
+                    }
+                }
+                Op::IndexStore(slot) => {
+                    let v = pop(&mut s.values, frame.values_base)?;
+                    let idx = int_value(pop(&mut s.values, frame.values_base)?)?;
+                    index_store(&mut s.locals, frame.locals_base, *slot, idx, v.clone())?;
+                    s.observations.push(Observation::ArrayWrite { slot: *slot, index: idx, value: v });
+                }
                 Op::Unary(op) => {
                     let v = pop(&mut s.values, frame.values_base)?;
                     let out = match op {
@@ -405,6 +578,42 @@ fn binary(op: BinOp, a: Value, b: Value) -> Result<Value, EvalError> {
     }))
 }
 
+fn index_load(locals: &[Option<Value>], base: usize, slot: usize, idx: i64) -> Result<Value, EvalError> {
+    let cell = locals.get(base + slot).ok_or(EvalError::Bounds)?;
+    match cell.as_ref().ok_or(EvalError::Uninitialized)? {
+        Value::Array(elems) => {
+            if idx < 0 || (idx as usize) >= elems.len() { return Err(EvalError::Bounds); }
+            Ok(elems[idx as usize].clone())
+        }
+        _ => Err(EvalError::Type),
+    }
+}
+fn index_load_or(locals: &[Option<Value>], base: usize, slot: usize, len: usize, idx: i64) -> Option<Value> {
+    match locals.get(base + slot) {
+        Some(Some(Value::Array(elems))) if idx >= 0 && (idx as usize) < len && (idx as usize) < elems.len() => Some(elems[idx as usize].clone()),
+        _ => None,
+    }
+}
+fn index_store(locals: &mut [Option<Value>], base: usize, slot: usize, idx: i64, v: Value) -> Result<(), EvalError> {
+    let cell = locals.get_mut(base + slot).ok_or(EvalError::Bounds)?;
+    match cell.as_mut().ok_or(EvalError::Uninitialized)? {
+        Value::Array(elems) => {
+            if idx < 0 || (idx as usize) >= elems.len() { return Err(EvalError::Bounds); }
+            elems[idx as usize] = v; Ok(())
+        }
+        _ => Err(EvalError::Type),
+    }
+}
+/// Bytecode-to-bytecode observed comparison (outcome + memory effects).
+pub fn compare_call_observed(baseline: &PreparedProgram, candidate: &PreparedProgram, name: &str, args: &[Value], fuel: usize) -> ObservedComparison {
+    let left = baseline.replay_record(name, args, fuel, &mut Scratch::default());
+    let right = candidate.replay_record(name, args, fuel, &mut Scratch::default());
+    match (&left.outcome, &right.outcome) {
+        (Ok(a), Ok(b)) if a == b && left.observations == right.observations => ObservedComparison::AgreeOnCase { value: a.clone(), observations: left.observations },
+        (Ok(_), Ok(_)) => ObservedComparison::Mismatch { baseline: left, candidate: right },
+        _ => ObservedComparison::Inconclusive { baseline: left, candidate: right },
+    }
+}
 /// Bytecode execution errors, including two identical ones, remain inconclusive.
 /// This is evidence for one case, not proof of equivalence for all inputs.
 pub fn compare_call(baseline: &PreparedProgram, candidate: &PreparedProgram, name: &str, args: &[Value], fuel: usize) -> Comparison {
@@ -467,4 +676,279 @@ fn fp_intrinsic(op:crate::stdlib::StdFn,a:&[Value])->Result<Value,EvalError>{
         },
         _=>return Err(EvalError::Unsupported),
     };Ok(Value::FloatBits(out))
+}
+
+// --- Portable replay: versioned byte serialization of a prepared program ---
+// Untrusted input on decode: every count is bounded by the stored limits
+// (themselves capped at the default ceilings) and by the remaining input
+// length before allocation; jump/call/local references are validated.
+// Decoding never panics on malformed input, it returns Err.
+const REPLAY_MAGIC: &[u8; 4] = b"GVMP";
+const REPLAY_VERSION: u8 = 1;
+
+fn w_u8(out: &mut Vec<u8>, v: u8) { out.push(v); }
+fn w_u64(out: &mut Vec<u8>, v: u64) { out.extend_from_slice(&v.to_le_bytes()); }
+fn w_usize(out: &mut Vec<u8>, v: usize) { w_u64(out, v as u64); }
+fn w_value(out: &mut Vec<u8>, v: &Value) {
+    match v {
+        Value::Int(i) => { w_u8(out, 0); w_u64(out, *i as u64); }
+        Value::Bool(b) => { w_u8(out, 1); w_u8(out, *b as u8); }
+        Value::FloatBits(b) => { w_u8(out, 2); w_u64(out, *b); }
+        Value::Void => w_u8(out, 3),
+        Value::Array(elems) => { w_u8(out, 4); w_usize(out, elems.len()); for e in elems { w_value(out, e); } }
+    }
+}
+fn w_ty(out: &mut Vec<u8>, t: &Ty) {
+    match t {
+        Ty::Int => w_u8(out, 0), Ty::Bool => w_u8(out, 1), Ty::Float => w_u8(out, 2),
+        Ty::Void => w_u8(out, 3), Ty::Unsupported => w_u8(out, 4),
+        Ty::Array(elem, len) => { w_u8(out, 5); w_ty(out, elem); w_usize(out, *len); }
+    }
+}
+fn binop_tag(op: BinOp) -> u8 {
+    use BinOp::*;
+    match op { Add=>0, Sub=>1, Mul=>2, Div=>3, SafeDiv=>4, Rem=>5, BitAnd=>6, BitOr=>7, BitXor=>8,
+        Shl=>9, Shr=>10, Eq=>11, Ne=>12, Lt=>13, Le=>14, Gt=>15, Ge=>16, And=>17, Or=>18 }
+}
+fn binop_from_tag(t: u8) -> Result<BinOp, EvalError> {
+    use BinOp::*;
+    Ok(match t { 0=>Add,1=>Sub,2=>Mul,3=>Div,4=>SafeDiv,5=>Rem,6=>BitAnd,7=>BitOr,8=>BitXor,
+        9=>Shl,10=>Shr,11=>Eq,12=>Ne,13=>Lt,14=>Le,15=>Gt,16=>Ge,17=>And,18=>Or, _=>return Err(EvalError::Unsupported) })
+}
+fn unaryop_tag(op: UnaryOp) -> u8 { match op { UnaryOp::Neg=>0, UnaryOp::Not=>1, UnaryOp::BitNot=>2 } }
+fn unaryop_from_tag(t: u8) -> Result<UnaryOp, EvalError> {
+    Ok(match t { 0=>UnaryOp::Neg, 1=>UnaryOp::Not, 2=>UnaryOp::BitNot, _=>return Err(EvalError::Unsupported) })
+}
+fn fp_tag(op: crate::stdlib::StdFn) -> u8 {
+    use crate::stdlib::StdFn::*;
+    match op { BlackBox=>0, FloatToBits=>1, BitsToFloat=>2, IntToFloat=>3, FloatToInt=>4, Fsqrt=>5,
+        RsqrtFast=>6, Fabs=>7, Ffloor=>8, Fceil=>9, Ftrunc=>10, Fround=>11, Fmin=>12, Fmax=>13,
+        Copysign=>14, Fma=>15, _=>255 }
+}
+fn fp_from_tag(t: u8) -> Result<crate::stdlib::StdFn, EvalError> {
+    use crate::stdlib::StdFn::*;
+    Ok(match t { 0=>BlackBox,1=>FloatToBits,2=>BitsToFloat,3=>IntToFloat,4=>FloatToInt,5=>Fsqrt,
+        6=>RsqrtFast,7=>Fabs,8=>Ffloor,9=>Fceil,10=>Ftrunc,11=>Fround,12=>Fmin,13=>Fmax,
+        14=>Copysign,15=>Fma, _=>return Err(EvalError::Unsupported) })
+}
+fn err_tag(e: &EvalError) -> u8 {
+    match e { EvalError::Unsupported=>0, EvalError::Uninitialized=>1, EvalError::Type=>2, EvalError::Bounds=>3,
+        EvalError::ZeroDivisor=>4, EvalError::Overflow=>5, EvalError::Fuel=>6, EvalError::MissingFunction=>7,
+        EvalError::Arity=>8, EvalError::ResourceLimit=>9 }
+}
+fn err_from_tag(t: u8) -> Result<EvalError, EvalError> {
+    Ok(match t { 0=>EvalError::Unsupported,1=>EvalError::Uninitialized,2=>EvalError::Type,3=>EvalError::Bounds,
+        4=>EvalError::ZeroDivisor,5=>EvalError::Overflow,6=>EvalError::Fuel,7=>EvalError::MissingFunction,
+        8=>EvalError::Arity,9=>EvalError::ResourceLimit, _=>return Err(EvalError::Unsupported) })
+}
+fn w_op(out: &mut Vec<u8>, op: &Op) {
+    match op {
+        Op::Tick => w_u8(out, 0),
+        Op::Nop => w_u8(out, 1),
+        Op::Const(v) => { w_u8(out, 2); w_value(out, v); }
+        Op::Load(s) => { w_u8(out, 3); w_usize(out, *s); }
+        Op::Store(s) => { w_u8(out, 4); w_usize(out, *s); }
+        Op::Drop => w_u8(out, 5),
+        Op::Dup => w_u8(out, 6),
+        Op::MakeArray(n) => { w_u8(out, 7); w_usize(out, *n); }
+        Op::MakeArrayRepeat(n) => { w_u8(out, 8); w_usize(out, *n); }
+        Op::IndexLoad(s) => { w_u8(out, 9); w_usize(out, *s); }
+        Op::IndexLoadOr { slot, len, target } => { w_u8(out, 10); w_usize(out, *slot); w_usize(out, *len); w_usize(out, *target); }
+        Op::IndexStore(s) => { w_u8(out, 11); w_usize(out, *s); }
+        Op::Unary(u) => { w_u8(out, 12); w_u8(out, unaryop_tag(*u)); }
+        Op::Binary(b) => { w_u8(out, 13); w_u8(out, binop_tag(*b)); }
+        Op::FloatBinary(b) => { w_u8(out, 14); w_u8(out, binop_tag(*b)); }
+        Op::Fma => w_u8(out, 15),
+        Op::FpIntrinsic(f, n) => { w_u8(out, 16); w_u8(out, fp_tag(*f)); w_usize(out, *n); }
+        Op::CheckBool => w_u8(out, 17),
+        Op::Jump(t) => { w_u8(out, 18); w_usize(out, *t); }
+        Op::BranchFalse(t) => { w_u8(out, 19); w_usize(out, *t); }
+        Op::ShortCircuit { is_or, target } => { w_u8(out, 20); w_u8(out, *is_or as u8); w_usize(out, *target); }
+        Op::Call { function, arguments } => { w_u8(out, 21); w_usize(out, *function); w_usize(out, *arguments); }
+        Op::Return => w_u8(out, 22),
+        Op::Fail(e) => { w_u8(out, 23); w_u8(out, err_tag(e)); }
+    }
+}
+
+struct Cursor<'a> { bytes: &'a [u8], pos: usize }
+impl<'a> Cursor<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], EvalError> {
+        let end = self.pos.checked_add(n).ok_or(EvalError::ResourceLimit)?;
+        let out = self.bytes.get(self.pos..end).ok_or(EvalError::Unsupported)?;
+        self.pos = end; Ok(out)
+    }
+    fn u8(&mut self) -> Result<u8, EvalError> { Ok(self.take(1)?[0]) }
+    fn u64(&mut self) -> Result<u64, EvalError> { Ok(u64::from_le_bytes(self.take(8)?.try_into().map_err(|_| EvalError::Unsupported)?)) }
+    fn usize(&mut self) -> Result<usize, EvalError> { usize::try_from(self.u64()?).map_err(|_| EvalError::ResourceLimit) }
+    fn bounded(&self, count: usize, cap: usize) -> Result<(), EvalError> {
+        // Each encoded item costs at least one byte; reject absurd counts
+        // before allocating based on them.
+        if count > cap || count > self.bytes.len() - self.pos { return Err(EvalError::ResourceLimit); }
+        Ok(())
+    }
+    fn value(&mut self, depth: usize) -> Result<Value, EvalError> {
+        if depth > 64 { return Err(EvalError::ResourceLimit); }
+        Ok(match self.u8()? {
+            0 => Value::Int(self.u64()? as i64),
+            1 => { let b = self.u8()?; if b > 1 { return Err(EvalError::Unsupported); } Value::Bool(b == 1) }
+            2 => Value::FloatBits(self.u64()?),
+            3 => Value::Void,
+            4 => {
+                let n = self.usize()?;
+                self.bounded(n, 1_000_000)?;
+                let mut elems = Vec::new();
+                for _ in 0..n { elems.push(self.value(depth + 1)?); }
+                Value::Array(elems)
+            }
+            _ => return Err(EvalError::Unsupported),
+        })
+    }
+    fn ty(&mut self, depth: usize) -> Result<Ty, EvalError> {
+        if depth > 64 { return Err(EvalError::ResourceLimit); }
+        Ok(match self.u8()? {
+            0 => Ty::Int, 1 => Ty::Bool, 2 => Ty::Float, 3 => Ty::Void, 4 => Ty::Unsupported,
+            5 => { let elem = Box::new(self.ty(depth + 1)?); let len = self.usize()?; Ty::Array(elem, len) }
+            _ => return Err(EvalError::Unsupported),
+        })
+    }
+    fn op(&mut self) -> Result<Op, EvalError> {
+        Ok(match self.u8()? {
+            0 => Op::Tick, 1 => Op::Nop,
+            2 => Op::Const(self.value(0)?),
+            3 => Op::Load(self.usize()?),
+            4 => Op::Store(self.usize()?),
+            5 => Op::Drop, 6 => Op::Dup,
+            7 => Op::MakeArray(self.usize()?),
+            8 => Op::MakeArrayRepeat(self.usize()?),
+            9 => Op::IndexLoad(self.usize()?),
+            10 => { let slot = self.usize()?; let len = self.usize()?; let target = self.usize()?; Op::IndexLoadOr { slot, len, target } }
+            11 => Op::IndexStore(self.usize()?),
+            12 => Op::Unary(unaryop_from_tag(self.u8()?)?),
+            13 => Op::Binary(binop_from_tag(self.u8()?)?),
+            14 => Op::FloatBinary(binop_from_tag(self.u8()?)?),
+            15 => Op::Fma,
+            16 => { let f = fp_from_tag(self.u8()?)?; let n = self.usize()?; Op::FpIntrinsic(f, n) }
+            17 => Op::CheckBool,
+            18 => Op::Jump(self.usize()?),
+            19 => Op::BranchFalse(self.usize()?),
+            20 => { let b = self.u8()?; if b > 1 { return Err(EvalError::Unsupported); } let target = self.usize()?; Op::ShortCircuit { is_or: b == 1, target } }
+            21 => { let function = self.usize()?; let arguments = self.usize()?; Op::Call { function, arguments } }
+            22 => Op::Return,
+            23 => Op::Fail(err_from_tag(self.u8()?)?),
+            _ => return Err(EvalError::Unsupported),
+        })
+    }
+}
+
+impl PreparedProgram {
+    /// Serialize to the versioned portable format (deterministic: functions
+    /// are stored in index order with their names, never in HashMap order).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(REPLAY_MAGIC);
+        w_u8(&mut out, REPLAY_VERSION);
+        for v in [self.limits.functions, self.limits.instructions, self.limits.preparation_tasks,
+                  self.limits.nesting, self.limits.locals_per_frame, self.limits.frames,
+                  self.limits.live_locals, self.limits.values, self.limits.symbol_bytes] {
+            w_usize(&mut out, v);
+        }
+        w_usize(&mut out, self.functions.len());
+        for (index, f) in self.functions.iter().enumerate() {
+            let name = self.names.iter().find(|(_, &i)| i == index).map(|(n, _)| n.as_str()).unwrap_or("");
+            w_usize(&mut out, name.len());
+            out.extend_from_slice(name.as_bytes());
+            w_usize(&mut out, f.locals);
+            w_ty(&mut out, &f.ret);
+            w_usize(&mut out, f.params.len());
+            for (t, slot) in &f.params { w_ty(&mut out, t); w_usize(&mut out, *slot); }
+            w_usize(&mut out, f.code.len());
+            for ins in &f.code { w_usize(&mut out, ins.fuel); w_op(&mut out, &ins.op); }
+        }
+        out
+    }
+    /// Decode a prepared program from portable bytes. Malformed or
+    /// out-of-bound input is an Err, never a panic; references (jump/call/
+    /// local slots) and intrinsic arities are validated before use.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, EvalError> {
+        let mut c = Cursor { bytes, pos: 0 };
+        if c.take(4)? != REPLAY_MAGIC { return Err(EvalError::Unsupported); }
+        if c.u8()? != REPLAY_VERSION { return Err(EvalError::Unsupported); }
+        let d = Limits::default();
+        let ceilings = [d.functions, d.instructions, d.preparation_tasks, d.nesting,
+                        d.locals_per_frame, d.frames, d.live_locals, d.values, d.symbol_bytes];
+        let mut stored = [0usize; 9];
+        for (slot, ceil) in stored.iter_mut().zip(ceilings) {
+            *slot = c.usize()?;
+            if *slot > ceil { return Err(EvalError::ResourceLimit); }
+        }
+        let limits = Limits {
+            functions: stored[0], instructions: stored[1], preparation_tasks: stored[2],
+            nesting: stored[3], locals_per_frame: stored[4], frames: stored[5],
+            live_locals: stored[6], values: stored[7], symbol_bytes: stored[8],
+        };
+        let n_functions = c.usize()?;
+        c.bounded(n_functions, limits.functions)?;
+        let mut names: HashMap<String, usize> = HashMap::new();
+        let mut functions: Vec<Function> = Vec::new();
+        let mut total_instructions = 0usize;
+        let mut symbol_budget = limits.symbol_bytes;
+        for index in 0..n_functions {
+            let name_len = c.usize()?;
+            c.bounded(name_len, limits.symbol_bytes)?;
+            symbol_budget = symbol_budget.checked_sub(name_len).ok_or(EvalError::ResourceLimit)?;
+            let name = String::from_utf8(c.take(name_len)?.to_vec()).map_err(|_| EvalError::Unsupported)?;
+            if names.insert(name, index).is_some() { return Err(EvalError::Unsupported); }
+            let locals = c.usize()?;
+            if locals > limits.locals_per_frame { return Err(EvalError::ResourceLimit); }
+            let ret = c.ty(0)?;
+            let n_params = c.usize()?;
+            c.bounded(n_params, limits.locals_per_frame)?;
+            let mut params = Vec::new();
+            for _ in 0..n_params {
+                let t = c.ty(0)?;
+                let slot = c.usize()?;
+                if slot >= locals.max(1) && locals > 0 { return Err(EvalError::Bounds); }
+                if slot >= locals { return Err(EvalError::Bounds); }
+                params.push((t, slot));
+            }
+            let n_code = c.usize()?;
+            c.bounded(n_code, limits.instructions)?;
+            total_instructions = total_instructions.checked_add(n_code).ok_or(EvalError::ResourceLimit)?;
+            if total_instructions > limits.instructions { return Err(EvalError::ResourceLimit); }
+            let mut code = Vec::new();
+            for _ in 0..n_code {
+                let fuel = c.usize()?;
+                let op = c.op()?;
+                code.push(Instruction { fuel, op });
+            }
+            functions.push(Function { code, params, ret, locals });
+        }
+        if c.pos != bytes.len() { return Err(EvalError::Unsupported); }
+        for f in &functions {
+            for ins in &f.code {
+                match &ins.op {
+                    Op::Jump(t) | Op::BranchFalse(t) | Op::ShortCircuit { target: t, .. } | Op::IndexLoadOr { target: t, .. } => {
+                        if *t >= f.code.len() { return Err(EvalError::Bounds); }
+                    }
+                    Op::Call { function, .. } => {
+                        if *function >= functions.len() { return Err(EvalError::Bounds); }
+                    }
+                    Op::Load(s) | Op::Store(s) | Op::IndexLoad(s) | Op::IndexStore(s) => {
+                        if *s >= f.locals { return Err(EvalError::Bounds); }
+                    }
+                    Op::IndexLoadOr { slot, .. } => {
+                        if *slot >= f.locals { return Err(EvalError::Bounds); }
+                    }
+                    Op::MakeArrayRepeat(n) => {
+                        if *n > 1_000_000 { return Err(EvalError::ResourceLimit); }
+                    }
+                    Op::FpIntrinsic(op, n) => {
+                        if fp_arity(*op) != Some(*n) { return Err(EvalError::Unsupported); }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(Self { functions, names, limits })
+    }
 }
