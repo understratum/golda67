@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::ast::{
-    BinOp, CompiledProgram, SirCfgTerm, SirExpr, SirFunc, SirStmt, UnaryOp, VecLoopKind,
+    BinOp, CompiledProgram, SirCfgTerm, SirExpr, SirFunc, SirStmt, Type, UnaryOp, VecLoopKind,
 };
 use crate::stdlib::StdFn;
 
@@ -1341,4 +1341,284 @@ fn set_interp_slice_heap(id: usize, idx: i64, val: i64) {
 
 fn read_interp_slice_heap(id: usize) -> Option<Vec<i64>> {
     INTERP_SLICE_HEAP.with(|h| h.borrow().get(id).cloned())
+}
+
+// --- P7: witness checker for whitelisted rewrite rules + function capsules ---
+// The witness is untrusted input: this checker is small, separate from any
+// optimizer pass, and owns no receipt. Unknown rules, pattern mismatches,
+// type-class violations and dropped effects/traps are all Deny (fail closed).
+// Rules are bound to i64 wrapping integer semantics (the oracle model) and to
+// exact operand/literal structure; an i64 rule is never evidence for a
+// different width or for floating point.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RewriteRule {
+    AddZeroRight, AddZeroLeft, SubZeroRight,
+    MulOneRight, MulOneLeft, MulZeroRight, MulZeroLeft,
+    BitXorSelfZero, AndTrueRight, OrFalseRight,
+}
+impl RewriteRule {
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "add_zero_right" => Self::AddZeroRight,
+            "add_zero_left" => Self::AddZeroLeft,
+            "sub_zero_right" => Self::SubZeroRight,
+            "mul_one_right" => Self::MulOneRight,
+            "mul_one_left" => Self::MulOneLeft,
+            "mul_zero_right" => Self::MulZeroRight,
+            "mul_zero_left" => Self::MulZeroLeft,
+            "bitxor_self_zero" => Self::BitXorSelfZero,
+            "and_true_right" => Self::AndTrueRight,
+            "or_false_right" => Self::OrFalseRight,
+            _ => return None,
+        })
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AddZeroRight => "add_zero_right",
+            Self::AddZeroLeft => "add_zero_left",
+            Self::SubZeroRight => "sub_zero_right",
+            Self::MulOneRight => "mul_one_right",
+            Self::MulOneLeft => "mul_one_left",
+            Self::MulZeroRight => "mul_zero_right",
+            Self::MulZeroLeft => "mul_zero_left",
+            Self::BitXorSelfZero => "bitxor_self_zero",
+            Self::AndTrueRight => "and_true_right",
+            Self::OrFalseRight => "or_false_right",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewriteWitness {
+    pub rule: String,
+    pub before: SirExpr,
+    pub after: SirExpr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WitnessDeny {
+    UnknownRule,
+    PatternMismatch,
+    OperandType,
+    DroppedEffect,
+    DroppedTrap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WitnessVerdict {
+    Accept,
+    Deny(WitnessDeny),
+}
+use WitnessDeny as WD;
+use WitnessVerdict as WV;
+fn deny(d: WitnessDeny) -> WitnessVerdict { WV::Deny(d) }
+
+fn expr_eq(a: &SirExpr, b: &SirExpr) -> bool {
+    match (a, b) {
+        (SirExpr::Binary { op: o1, lhs: l1, rhs: r1, .. }, SirExpr::Binary { op: o2, lhs: l2, rhs: r2, .. }) =>
+            o1 == o2 && expr_eq(l1, l2) && expr_eq(r1, r2),
+        (SirExpr::FloatBin { op: o1, lhs: l1, rhs: r1, fast_math: f1 }, SirExpr::FloatBin { op: o2, lhs: l2, rhs: r2, fast_math: f2 }) =>
+            o1 == o2 && f1 == f2 && expr_eq(l1, l2) && expr_eq(r1, r2),
+        (SirExpr::Unary { op: o1, expr: e1 }, SirExpr::Unary { op: o2, expr: e2 }) =>
+            o1 == o2 && expr_eq(e1, e2),
+        (SirExpr::Select { cond: c1, then_val: t1, else_val: e1 }, SirExpr::Select { cond: c2, then_val: t2, else_val: e2 }) =>
+            expr_eq(c1, c2) && expr_eq(t1, t2) && expr_eq(e1, e2),
+        (SirExpr::Call { func_name: n1, args: a1 }, SirExpr::Call { func_name: n2, args: a2 }) =>
+            n1 == n2 && a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| expr_eq(x, y)),
+        (SirExpr::Fma { a: a1, b: b1, c: c1 }, SirExpr::Fma { a: a2, b: b2, c: c2 }) =>
+            expr_eq(a1, a2) && expr_eq(b1, b2) && expr_eq(c1, c2),
+        _ => a == b,
+    }
+}
+
+fn int_typed(e: &SirExpr, func: &SirFunc) -> bool {
+    match e {
+        SirExpr::Int(_) => true,
+        SirExpr::Var(s) => func.locals.get(*s).is_some_and(|l| matches!(l.ty, Type::Int(_))),
+        SirExpr::Unary { op: UnaryOp::Neg | UnaryOp::BitNot, expr } => int_typed(expr, func),
+        SirExpr::Binary { op, lhs, rhs, .. } =>
+            matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::SafeDiv | BinOp::Rem
+                | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr)
+                && int_typed(lhs, func) && int_typed(rhs, func),
+        SirExpr::Select { cond, then_val, else_val } =>
+            bool_typed(cond, func) && int_typed(then_val, func) && int_typed(else_val, func),
+        _ => false,
+    }
+}
+fn bool_typed(e: &SirExpr, func: &SirFunc) -> bool {
+    match e {
+        SirExpr::Bool(_) => true,
+        SirExpr::Var(s) => func.locals.get(*s).is_some_and(|l| l.ty == Type::Bool),
+        SirExpr::Unary { op: UnaryOp::Not, expr } => bool_typed(expr, func),
+        SirExpr::Binary { op, lhs, rhs, .. } => match op {
+            BinOp::And | BinOp::Or => bool_typed(lhs, func) && bool_typed(rhs, func),
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge =>
+                (int_typed(lhs, func) && int_typed(rhs, func)) || (bool_typed(lhs, func) && bool_typed(rhs, func)),
+            _ => false,
+        },
+        SirExpr::Select { cond, then_val, else_val } =>
+            bool_typed(cond, func) && bool_typed(then_val, func) && bool_typed(else_val, func),
+        _ => false,
+    }
+}
+
+/// Dropping the evaluation of `e` entirely (MulZero / BitXorSelf) is sound
+/// only when e is a leaf or a composition of non-trapping, effect-free ops.
+/// Calls and StdCalls are effects; Div/Rem/Index are traps; anything else
+/// (float ops, aggregates, SafeGetOr fallback) is conservatively denied.
+fn droppable(e: &SirExpr) -> Result<(), WitnessDeny> {
+    match e {
+        SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::Var(_) => Ok(()),
+        SirExpr::Unary { expr, .. } => droppable(expr),
+        SirExpr::Binary { op, lhs, rhs, .. } => {
+            if matches!(op, BinOp::Div | BinOp::Rem | BinOp::SafeDiv) { return Err(WD::DroppedTrap); }
+            droppable(lhs)?; droppable(rhs)
+        }
+        SirExpr::Select { cond, then_val, else_val } => { droppable(cond)?; droppable(then_val)?; droppable(else_val) }
+        SirExpr::Call { .. } | SirExpr::StdCall { .. } => Err(WD::DroppedEffect),
+        SirExpr::Index { .. } | SirExpr::SafeGetOr { .. } => Err(WD::DroppedTrap),
+        _ => Err(WD::DroppedEffect),
+    }
+}
+
+fn contains_call(e: &SirExpr) -> bool {
+    match e {
+        SirExpr::Call { .. } | SirExpr::StdCall { .. } => true,
+        SirExpr::Unary { expr, .. } => contains_call(expr),
+        SirExpr::Binary { lhs, rhs, .. } | SirExpr::FloatBin { lhs, rhs, .. } => contains_call(lhs) || contains_call(rhs),
+        SirExpr::Select { cond, then_val, else_val } => contains_call(cond) || contains_call(then_val) || contains_call(else_val),
+        SirExpr::Fma { a, b, c } => contains_call(a) || contains_call(b) || contains_call(c),
+        SirExpr::ArrayLit { elems, .. } => elems.iter().any(contains_call),
+        SirExpr::ArrayRepeat { val, .. } => contains_call(val),
+        SirExpr::Index { idx, .. } | SirExpr::SafeGetOr { idx, .. } => contains_call(idx),
+        _ => false,
+    }
+}
+
+fn bin_parts<'a>(e: &'a SirExpr, op: BinOp) -> Option<(&'a SirExpr, &'a SirExpr)> {
+    match e {
+        SirExpr::Binary { op: o, lhs, rhs, .. } if *o == op => Some((lhs, rhs)),
+        _ => None,
+    }
+}
+fn is_int(e: &SirExpr, v: i64) -> bool { matches!(e, SirExpr::Int(x) if *x == v) }
+
+/// Check one rewrite witness against the closed whitelist. `func` supplies
+/// local slot types for operand-class claims; variable slots outside the
+/// frame fail the operand-type check rather than being assumed.
+pub fn check_rewrite_witness(w: &RewriteWitness, func: &SirFunc) -> WitnessVerdict {
+    let Some(rule) = RewriteRule::from_name(&w.rule) else { return deny(WD::UnknownRule) };
+    // Kept-operand rules: x + 0, 0 + x, x - 0, x * 1, 1 * x (int), x && true, x || false (bool).
+    let kept: Option<(&SirExpr, bool)> = match rule {
+        RewriteRule::AddZeroRight => bin_parts(&w.before, BinOp::Add).filter(|(_, r)| is_int(r, 0)).map(|(l, _)| (l, true)),
+        RewriteRule::AddZeroLeft => bin_parts(&w.before, BinOp::Add).filter(|(l, _)| is_int(l, 0)).map(|(_, r)| (r, true)),
+        RewriteRule::SubZeroRight => bin_parts(&w.before, BinOp::Sub).filter(|(_, r)| is_int(r, 0)).map(|(l, _)| (l, true)),
+        RewriteRule::MulOneRight => bin_parts(&w.before, BinOp::Mul).filter(|(_, r)| is_int(r, 1)).map(|(l, _)| (l, true)),
+        RewriteRule::MulOneLeft => bin_parts(&w.before, BinOp::Mul).filter(|(l, _)| is_int(l, 1)).map(|(_, r)| (r, true)),
+        RewriteRule::AndTrueRight => bin_parts(&w.before, BinOp::And).filter(|(_, r)| matches!(r, SirExpr::Bool(true))).map(|(l, _)| (l, false)),
+        RewriteRule::OrFalseRight => bin_parts(&w.before, BinOp::Or).filter(|(_, r)| matches!(r, SirExpr::Bool(false))).map(|(l, _)| (l, false)),
+        _ => None,
+    };
+    if let Some((x, int_rule)) = kept {
+        if !expr_eq(&w.after, x) { return deny(WD::PatternMismatch); }
+        let typed = if int_rule { int_typed(x, func) } else { bool_typed(x, func) };
+        return if typed { WV::Accept } else { deny(WD::OperandType) };
+    }
+    // Dropped-operand rules: x * 0 -> 0 (either side), x ^ x -> 0.
+    let dropped: Option<&SirExpr> = match rule {
+        RewriteRule::MulZeroRight => bin_parts(&w.before, BinOp::Mul).filter(|(_, r)| is_int(r, 0)).map(|(l, _)| l),
+        RewriteRule::MulZeroLeft => bin_parts(&w.before, BinOp::Mul).filter(|(l, _)| is_int(l, 0)).map(|(_, r)| r),
+        RewriteRule::BitXorSelfZero => bin_parts(&w.before, BinOp::BitXor).filter(|(l, r)| expr_eq(l, r)).map(|(l, _)| l),
+        _ => None,
+    };
+    if let Some(x) = dropped {
+        if !is_int(&w.after, 0) { return deny(WD::PatternMismatch); }
+        if !int_typed(x, func) {
+            // A call inside the dropped operand is an effect denial, more
+            // specific than the plain type-class failure.
+            return deny(if contains_call(x) { WD::DroppedEffect } else { WD::OperandType });
+        }
+        return match droppable(x) {
+            Ok(()) => WV::Accept,
+            Err(d) => deny(d),
+        };
+    }
+    deny(WD::PatternMismatch)
+}
+
+/// One deterministic capsule case: exact arguments and per-engine fuel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapsuleCase {
+    pub arguments: Vec<crate::reference_eval::Value>,
+    pub fuel: usize,
+}
+
+/// Function-capsule witness: immutable baseline/candidate programs plus cases.
+/// Acceptance requires: both programs verify, signatures identical, both
+/// oracle engines agree with each other on every case, and baseline ==
+/// candidate (value and observations) on every case. Any error, mismatch,
+/// engine disagreement or empty case list is Deny (unknown = refuse).
+#[derive(Debug, Clone)]
+pub struct FunctionCapsuleWitness {
+    pub baseline: CompiledProgram,
+    pub candidate: CompiledProgram,
+    pub function: String,
+    pub cases: Vec<CapsuleCase>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapsuleDeny {
+    NoCases,
+    UnknownFunction,
+    SignatureMismatch,
+    InvalidSir(String),
+    EngineDisagreement { case: usize },
+    CaseMismatch { case: usize },
+    CaseInconclusive { case: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapsuleVerdict {
+    Accept { agreed: usize },
+    Deny(CapsuleDeny),
+}
+
+pub fn check_function_capsule(w: &FunctionCapsuleWitness) -> CapsuleVerdict {
+    use crate::reference_eval::evaluate_observed;
+    use CapsuleDeny as CD;
+    if w.cases.is_empty() { return CapsuleVerdict::Deny(CD::NoCases); }
+    let bidx = w.baseline.funcs.iter().position(|f| f.name == w.function);
+    let cidx = w.candidate.funcs.iter().position(|f| f.name == w.function);
+    let (Some(bi), Some(ci)) = (bidx, cidx) else {
+        return CapsuleVerdict::Deny(CD::UnknownFunction);
+    };
+    let (bf, cf) = (&w.baseline.funcs[bi], &w.candidate.funcs[ci]);
+    let sig = |f: &SirFunc| (f.ret_ty.clone(), f.params.iter().map(|(_, t, s)| (t.clone(), *s)).collect::<Vec<_>>());
+    if sig(bf) != sig(cf) { return CapsuleVerdict::Deny(CD::SignatureMismatch); }
+    for p in [&w.baseline, &w.candidate] {
+        if let Err(e) = crate::sir_verify::verify_program(p) {
+            return CapsuleVerdict::Deny(CD::InvalidSir(e.code.to_string()));
+        }
+    }
+    let (Ok(bvm), Ok(cvm)) = (crate::oracle_vm::PreparedProgram::new(&w.baseline), crate::oracle_vm::PreparedProgram::new(&w.candidate)) else {
+        return CapsuleVerdict::Deny(CD::CaseInconclusive { case: usize::MAX });
+    };
+    let mut agreed = 0usize;
+    for (i, case) in w.cases.iter().enumerate() {
+        let mut scratch = crate::oracle_vm::Scratch::default();
+        let b_tree = evaluate_observed(&w.baseline, &w.function, &case.arguments, &mut { case.fuel });
+        let b_vm = bvm.replay_record(&w.function, &case.arguments, case.fuel, &mut scratch);
+        let c_tree = evaluate_observed(&w.candidate, &w.function, &case.arguments, &mut { case.fuel });
+        let c_vm = cvm.replay_record(&w.function, &case.arguments, case.fuel, &mut scratch);
+        if b_tree != b_vm || c_tree != c_vm {
+            return CapsuleVerdict::Deny(CD::EngineDisagreement { case: i });
+        }
+        match (&b_vm.outcome, &c_vm.outcome) {
+            (Ok(bv), Ok(cv)) if bv == cv && b_vm.observations == c_vm.observations => agreed += 1,
+            (Ok(_), Ok(_)) => return CapsuleVerdict::Deny(CD::CaseMismatch { case: i }),
+            _ => return CapsuleVerdict::Deny(CD::CaseInconclusive { case: i }),
+        }
+    }
+    CapsuleVerdict::Accept { agreed }
 }
