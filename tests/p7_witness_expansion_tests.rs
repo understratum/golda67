@@ -1,0 +1,261 @@
+//! P7 expansion: bounds-check elimination, load forwarding, dead-store
+//! rules and CFG-region capsules. Every new rule has positive witnesses and
+//! negatives across the deny classes (unknown/pattern/type/effect/trap),
+//! with the established classification order (call -> DroppedEffect first).
+#![forbid(unsafe_code)]
+use golda::ast::{BinOp, Interval, SirExpr, SirFunc, SirStmt, Type};
+use golda::reference_eval::Value;
+use golda::trust::{check_region_capsule, check_rewrite_witness,
+                   check_stmt_witness, CapsuleDeny, CapsuleVerdict, RegionCapsuleWitness, RegionCase,
+                   RewriteWitness, StmtWitness, WitnessDeny, WitnessVerdict};
+
+fn slot(f: &SirFunc, name: &str) -> usize {
+    f.locals.iter().position(|l| l.name == name).unwrap_or_else(|| panic!("no local {name} in {:?}", f.locals.iter().map(|l| &l.name).collect::<Vec<_>>()))
+}
+fn func() -> SirFunc {
+    golda::compile_to_sir_with_tier(
+        "pure fn f(a: int, idx: int[0..3], flag: bool, x: float) -> int { let mut arr: [int; 4] = [0; 4]\nreturn a + arr[0] }\nfn main() -> int { return f(1, 2, true, 1.5) }",
+        golda::ast::OptTier::O0,
+    ).unwrap().funcs.into_iter().find(|f| f.name == "f").unwrap()
+}
+fn bin(op: BinOp, l: SirExpr, r: SirExpr) -> SirExpr {
+    SirExpr::Binary { op, lhs: Box::new(l), rhs: Box::new(r), lhs_iv: Interval::full_i64(), rhs_iv: Interval::full_i64() }
+}
+fn call_f() -> SirExpr {
+    SirExpr::Call { func_name: "f".to_string(), args: vec![SirExpr::Int(1), SirExpr::Int(2), SirExpr::Bool(true), SirExpr::FloatBits(1.5f64.to_bits())] }
+}
+fn expr_wit(rule: &str, before: SirExpr, after: SirExpr) -> RewriteWitness {
+    RewriteWitness { rule: rule.to_string(), before, after }
+}
+fn sgo(base: usize, len: usize, idx: SirExpr, fallback: SirExpr) -> SirExpr {
+    SirExpr::SafeGetOr { base_slot: base, len, idx: Box::new(idx), fallback: Box::new(fallback) }
+}
+fn idx_expr(base: usize, idx: SirExpr, elem_size: usize) -> SirExpr {
+    SirExpr::Index { base_slot: base, idx: Box::new(idx), elem_size }
+}
+
+// --- bounds_check_elimination ---
+
+#[test]
+fn p7_bounds_elimination_positive_proofs() {
+    let f = func();
+    let arr = slot(&f, "arr");
+    let a = slot(&f, "a");
+    let refined = slot(&f, "idx");
+    // Literal index.
+    let w = expr_wit("bounds_check_elimination",
+        sgo(arr, 4, SirExpr::Int(2), SirExpr::Int(-1)),
+        idx_expr(arr, SirExpr::Int(2), 8));
+    assert_eq!(check_rewrite_witness(&w, &f), WitnessVerdict::Accept);
+    // Mask proof: a & 3 with len 4.
+    let masked = bin(BinOp::BitAnd, SirExpr::Var(a), SirExpr::Int(3));
+    let w = expr_wit("bounds_check_elimination",
+        sgo(arr, 4, masked.clone(), SirExpr::Int(-1)),
+        idx_expr(arr, masked, 8));
+    assert_eq!(check_rewrite_witness(&w, &f), WitnessVerdict::Accept);
+    // Frame-refined local interval int[0..3] with len 4.
+    let w = expr_wit("bounds_check_elimination",
+        sgo(arr, 4, SirExpr::Var(refined), SirExpr::Int(-1)),
+        idx_expr(arr, SirExpr::Var(refined), 8));
+    assert_eq!(check_rewrite_witness(&w, &f), WitnessVerdict::Accept);
+}
+
+#[test]
+fn p7_bounds_elimination_negatives_by_class() {
+    let f = func();
+    let arr = slot(&f, "arr");
+    let a = slot(&f, "a");
+    let deny = |before: SirExpr, after: SirExpr, want: WitnessDeny, what: &str| {
+        assert_eq!(check_rewrite_witness(&expr_wit("bounds_check_elimination", before, after), &f),
+                   WitnessVerdict::Deny(want), "{what}");
+    };
+    // Range not provable: literal at the boundary, oversized mask, unrefined var.
+    deny(sgo(arr, 4, SirExpr::Int(4), SirExpr::Int(-1)), idx_expr(arr, SirExpr::Int(4), 8), WitnessDeny::OperandType, "literal len");
+    let wide = bin(BinOp::BitAnd, SirExpr::Var(a), SirExpr::Int(7));
+    deny(sgo(arr, 4, wide.clone(), SirExpr::Int(-1)), idx_expr(arr, wide, 8), WitnessDeny::OperandType, "mask too wide");
+    deny(sgo(arr, 4, SirExpr::Var(a), SirExpr::Int(-1)), idx_expr(arr, SirExpr::Var(a), 8), WitnessDeny::OperandType, "unrefined var");
+    // Fallback evaluation would be dropped: call (effect) and div (trap),
+    // classified before the operand-type check by design.
+    deny(sgo(arr, 4, SirExpr::Int(2), call_f()), idx_expr(arr, SirExpr::Int(2), 8), WitnessDeny::DroppedEffect, "fallback call");
+    let div = bin(BinOp::Div, SirExpr::Int(1), SirExpr::Int(0));
+    deny(sgo(arr, 4, SirExpr::Int(2), div.clone()), idx_expr(arr, SirExpr::Int(2), 8), WitnessDeny::DroppedTrap, "fallback div");
+    // Shape: different base slot in the candidate.
+    deny(sgo(arr, 4, SirExpr::Int(2), SirExpr::Int(-1)), idx_expr(a, SirExpr::Int(2), 8), WitnessDeny::PatternMismatch, "base mismatch");
+    // Element size disagrees with the array element type.
+    deny(sgo(arr, 4, SirExpr::Int(2), SirExpr::Int(-1)), idx_expr(arr, SirExpr::Int(2), 4), WitnessDeny::OperandType, "elem size");
+    // Unknown rule name on the same shapes.
+    let w = expr_wit("bounds_elimination_fast", sgo(arr, 4, SirExpr::Int(2), SirExpr::Int(-1)), idx_expr(arr, SirExpr::Int(2), 8));
+    assert_eq!(check_rewrite_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::UnknownRule));
+}
+
+// --- statement-level rules ---
+
+fn idx_assign(base: usize, idx: SirExpr, val: SirExpr) -> SirStmt {
+    SirStmt::IndexAssign { base_slot: base, idx, val }
+}
+fn assign(slot: usize, val: SirExpr) -> SirStmt { SirStmt::Assign { slot, val } }
+fn let_stmt(slot: usize, init: SirExpr) -> SirStmt { SirStmt::Let { slot, init } }
+fn load_stmt(slot: usize, base: usize, idx: SirExpr) -> SirStmt {
+    let_stmt(slot, SirExpr::Index { base_slot: base, idx: Box::new(idx), elem_size: 8 })
+}
+fn stmt_wit(rule: &str, before: Vec<SirStmt>, after: Vec<SirStmt>) -> StmtWitness {
+    StmtWitness { rule: rule.to_string(), before, after }
+}
+
+#[test]
+fn p7_load_forwarding_positive_and_interference_negatives() {
+    let f = func();
+    let (arr, a) = (slot(&f, "arr"), slot(&f, "a"));
+    // The destination slot is not type-checked by this rule (any local);
+    // reuse the `flag` slot as a distinct target in the synthetic sequence.
+    let dst = slot(&f, "flag");
+    let store = idx_assign(arr, SirExpr::Int(2), SirExpr::Var(a));
+    let load = load_stmt(dst, arr, SirExpr::Int(2));
+    let forwarded = assign(dst, SirExpr::Var(a));
+    let w = stmt_wit("load_forwarding",
+        vec![store.clone(), assign(slot(&f, "x"), SirExpr::Int(5)), load.clone()],
+        vec![store.clone(), assign(slot(&f, "x"), SirExpr::Int(5)), forwarded.clone()]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept);
+    // Intervening aliasing write to the same array.
+    let w = stmt_wit("load_forwarding",
+        vec![store.clone(), idx_assign(arr, SirExpr::Int(3), SirExpr::Int(9)), load.clone()],
+        vec![store.clone(), idx_assign(arr, SirExpr::Int(3), SirExpr::Int(9)), forwarded.clone()]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedEffect), "aliasing write");
+    // Intervening call may observe/mutate the array.
+    let w = stmt_wit("load_forwarding",
+        vec![store.clone(), SirStmt::Expr(call_f()), load.clone()],
+        vec![store.clone(), SirStmt::Expr(call_f()), forwarded.clone()]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedEffect), "intervening call");
+    // Value slot overwritten between store and load.
+    let w = stmt_wit("load_forwarding",
+        vec![store.clone(), assign(a, SirExpr::Int(0)), load.clone()],
+        vec![store.clone(), assign(a, SirExpr::Int(0)), forwarded.clone()]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedEffect), "value overwritten");
+    // Different index expression: not the forwarded element.
+    let other_load = load_stmt(dst, arr, SirExpr::Int(1));
+    let w = stmt_wit("load_forwarding",
+        vec![store.clone(), other_load],
+        vec![store.clone(), forwarded.clone()]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "index mismatch");
+    // Trapping index expression (evaluated twice originally, once after):
+    let div_idx = bin(BinOp::Div, SirExpr::Var(a), SirExpr::Int(2));
+    let w = stmt_wit("load_forwarding",
+        vec![idx_assign(arr, div_idx.clone(), SirExpr::Var(a)), load_stmt(dst, arr, div_idx.clone())],
+        vec![idx_assign(arr, div_idx.clone(), SirExpr::Var(a)), assign(dst, SirExpr::Var(a))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedTrap), "div index");
+    // Unknown statement rule.
+    let w = stmt_wit("load_forwarding_fast", vec![store.clone(), load.clone()], vec![store, forwarded]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::UnknownRule));
+}
+
+#[test]
+fn p7_dead_store_rules_positive_and_negatives() {
+    let f = func();
+    let (arr, a) = (slot(&f, "arr"), slot(&f, "a"));
+    // Adjacent overwrite: first store is dead.
+    let s1 = idx_assign(arr, SirExpr::Int(1), bin(BinOp::Add, SirExpr::Var(a), SirExpr::Int(1)));
+    let s2 = idx_assign(arr, SirExpr::Int(1), SirExpr::Int(7));
+    let w = stmt_wit("dead_store_overwrite", vec![s1.clone(), s2.clone()], vec![s2.clone()]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept);
+    // Dropped value is a call -> effect.
+    let w = stmt_wit("dead_store_overwrite", vec![idx_assign(arr, SirExpr::Int(1), call_f()), s2.clone()], vec![s2.clone()]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedEffect));
+    // Dropped value traps (division).
+    let div = bin(BinOp::Div, SirExpr::Var(a), SirExpr::Int(2));
+    let w = stmt_wit("dead_store_overwrite", vec![idx_assign(arr, SirExpr::Int(1), div), s2.clone()], vec![s2.clone()]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedTrap));
+    // Different index: the first store is not overwritten.
+    let w = stmt_wit("dead_store_overwrite", vec![s1.clone(), idx_assign(arr, SirExpr::Int(2), SirExpr::Int(7))], vec![idx_assign(arr, SirExpr::Int(2), SirExpr::Int(7))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch));
+    // Non-adjacent with an intervening read is outside the rule shape.
+    let read = let_stmt(slot(&f, "flag"), idx_expr(arr, SirExpr::Int(1), 8));
+    let w = stmt_wit("dead_store_overwrite", vec![s1.clone(), read.clone(), s2.clone()], vec![read, s2]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch));
+    // Dead local: Let overwritten by the immediately following Assign.
+    let x = slot(&f, "x");
+    let w = stmt_wit("dead_local_store",
+        vec![let_stmt(x, bin(BinOp::Mul, SirExpr::Var(a), SirExpr::Int(3))), assign(x, SirExpr::Int(0))],
+        vec![assign(x, SirExpr::Int(0))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept);
+    let w = stmt_wit("dead_local_store",
+        vec![let_stmt(x, call_f()), assign(x, SirExpr::Int(0))],
+        vec![assign(x, SirExpr::Int(0))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedEffect));
+    let w = stmt_wit("dead_local_store",
+        vec![let_stmt(x, SirExpr::Int(1)), assign(a, SirExpr::Int(0))],
+        vec![assign(a, SirExpr::Int(0))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch));
+    let _ = Type::int();
+}
+
+// --- region capsules ---
+
+fn region_witness(baseline_src: &str, candidate_src: &str, brange: (usize, usize), crange: (usize, usize),
+                  live_in: Vec<usize>, live_out: Vec<usize>, cases: Vec<RegionCase>) -> RegionCapsuleWitness {
+    RegionCapsuleWitness {
+        baseline: golda::compile_to_sir_with_tier(baseline_src, golda::ast::OptTier::O0).unwrap(),
+        candidate: golda::compile_to_sir_with_tier(candidate_src, golda::ast::OptTier::O0).unwrap(),
+        function: "f".to_string(),
+        baseline_range: brange, candidate_range: crange,
+        live_in_slots: live_in, live_out_slots: live_out, cases,
+    }
+}
+fn region_cases(rows: &[(i64, i64)]) -> Vec<RegionCase> {
+    rows.iter().map(|(a, b)| RegionCase { inputs: vec![Value::Int(*a), Value::Int(*b)], fuel: 10_000 }).collect()
+}
+
+#[test]
+fn p7_region_capsule_accepts_equivalent_region() {
+    // Identical slot layout in both: [a(0), b(1), t(2), c(3)].
+    let w = region_witness(
+        "fn f(a: int, b: int) -> int { let mut t = a + b\nlet mut c = t * 2\nreturn c }\nfn main() -> int { return f(0, 0) }",
+        "fn f(a: int, b: int) -> int { let mut t = a + b\nlet mut c = t + t\nreturn c }\nfn main() -> int { return f(0, 0) }",
+        (0, 2), (0, 2), vec![0, 1], vec![3],
+        region_cases(&[(0, 0), (3, 4), (-5, 5), (i64::MAX, 1)]),
+    );
+    assert_eq!(check_region_capsule(&w), CapsuleVerdict::Accept { agreed: 4 });
+}
+
+#[test]
+fn p7_region_capsule_negatives_by_class() {
+    let base = "fn f(a: int, b: int) -> int { let mut t = a + b\nlet mut c = t * 2\nreturn c }\nfn main() -> int { return f(0, 0) }";
+    // Live-out mismatch on the first case.
+    let w = region_witness(base,
+        "fn f(a: int, b: int) -> int { let mut t = a + b\nlet mut c = t * 2 + 1\nreturn c }\nfn main() -> int { return f(0, 0) }",
+        (0, 2), (0, 2), vec![0, 1], vec![3], region_cases(&[(1, 2)]));
+    assert_eq!(check_region_capsule(&w), CapsuleVerdict::Deny(CapsuleDeny::CaseMismatch { case: 0 }));
+    // Region including the Return is not closed.
+    let w = region_witness(base, base, (0, 3), (0, 3), vec![0, 1], vec![3], region_cases(&[(1, 2)]));
+    assert_eq!(check_region_capsule(&w), CapsuleVerdict::Deny(CapsuleDeny::RegionNotClosed));
+    // Out-of-bounds range.
+    let w = region_witness(base, base, (0, 99), (0, 2), vec![0, 1], vec![3], region_cases(&[(1, 2)]));
+    assert_eq!(check_region_capsule(&w), CapsuleVerdict::Deny(CapsuleDeny::InvalidRegion));
+    // Empty case list proves nothing.
+    let mut w = region_witness(base, base, (0, 2), (0, 2), vec![0, 1], vec![3], region_cases(&[(1, 2)]));
+    w.cases.clear();
+    assert_eq!(check_region_capsule(&w), CapsuleVerdict::Deny(CapsuleDeny::NoCases));
+    // Wrong input arity is inconclusive, hence deny.
+    let w = region_witness(base, base, (0, 2), (0, 2), vec![0, 1], vec![3],
+        vec![RegionCase { inputs: vec![Value::Int(1)], fuel: 10_000 }]);
+    assert_eq!(check_region_capsule(&w), CapsuleVerdict::Deny(CapsuleDeny::CaseInconclusive { case: 0 }));
+}
+
+#[test]
+fn p7_region_capsule_observation_mismatch_same_liveout() {
+    // Regions write different values into arr[0] but return the same live-out
+    // (a): only the observation stream distinguishes them.
+    let mk = |v: i64| format!("fn f(a: int) -> int {{ let mut arr: [int; 2] = [a; 2]\narr[0] = {v}\nreturn a }}\nfn main() -> int {{ return f(0) }}");
+    // Slot layout from the compiled baseline: params first, then arr local.
+    let probe = golda::compile_to_sir_with_tier(&mk(1), golda::ast::OptTier::O0).unwrap();
+    let f = &probe.funcs[0];
+    let (a_slot, arr_slot) = (slot(f, "a"), slot(f, "arr"));
+    let w = RegionCapsuleWitness {
+        baseline: golda::compile_to_sir_with_tier(&mk(41), golda::ast::OptTier::O0).unwrap(),
+        candidate: golda::compile_to_sir_with_tier(&mk(42), golda::ast::OptTier::O0).unwrap(),
+        function: "f".to_string(),
+        baseline_range: (1, 2), candidate_range: (1, 2),
+        live_in_slots: vec![arr_slot, a_slot], live_out_slots: vec![a_slot],
+        cases: vec![RegionCase { inputs: vec![Value::Array(vec![Value::Int(0), Value::Int(0)]), Value::Int(9)], fuel: 10_000 }],
+    };
+    assert_eq!(check_region_capsule(&w), CapsuleVerdict::Deny(CapsuleDeny::CaseMismatch { case: 0 }));
+}

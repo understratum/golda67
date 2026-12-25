@@ -1355,7 +1355,7 @@ fn read_interp_slice_heap(id: usize) -> Option<Vec<i64>> {
 pub enum RewriteRule {
     AddZeroRight, AddZeroLeft, SubZeroRight,
     MulOneRight, MulOneLeft, MulZeroRight, MulZeroLeft,
-    BitXorSelfZero, AndTrueRight, OrFalseRight,
+    BitXorSelfZero, AndTrueRight, OrFalseRight, BoundsCheckElimination,
 }
 impl RewriteRule {
     pub fn from_name(name: &str) -> Option<Self> {
@@ -1370,6 +1370,7 @@ impl RewriteRule {
             "bitxor_self_zero" => Self::BitXorSelfZero,
             "and_true_right" => Self::AndTrueRight,
             "or_false_right" => Self::OrFalseRight,
+            "bounds_check_elimination" => Self::BoundsCheckElimination,
             _ => return None,
         })
     }
@@ -1385,6 +1386,7 @@ impl RewriteRule {
             Self::BitXorSelfZero => "bitxor_self_zero",
             Self::AndTrueRight => "and_true_right",
             Self::OrFalseRight => "or_false_right",
+            Self::BoundsCheckElimination => "bounds_check_elimination",
         }
     }
 }
@@ -1509,6 +1511,7 @@ fn is_int(e: &SirExpr, v: i64) -> bool { matches!(e, SirExpr::Int(x) if *x == v)
 /// frame fail the operand-type check rather than being assumed.
 pub fn check_rewrite_witness(w: &RewriteWitness, func: &SirFunc) -> WitnessVerdict {
     let Some(rule) = RewriteRule::from_name(&w.rule) else { return deny(WD::UnknownRule) };
+    if rule == RewriteRule::BoundsCheckElimination { return check_bounds_elimination(w, func); }
     // Kept-operand rules: x + 0, 0 + x, x - 0, x * 1, 1 * x (int), x && true, x || false (bool).
     let kept: Option<(&SirExpr, bool)> = match rule {
         RewriteRule::AddZeroRight => bin_parts(&w.before, BinOp::Add).filter(|(_, r)| is_int(r, 0)).map(|(l, _)| (l, true)),
@@ -1573,6 +1576,8 @@ pub enum CapsuleDeny {
     UnknownFunction,
     SignatureMismatch,
     InvalidSir(String),
+    InvalidRegion,
+    RegionNotClosed,
     EngineDisagreement { case: usize },
     CaseMismatch { case: usize },
     CaseInconclusive { case: usize },
@@ -1616,6 +1621,285 @@ pub fn check_function_capsule(w: &FunctionCapsuleWitness) -> CapsuleVerdict {
         }
         match (&b_vm.outcome, &c_vm.outcome) {
             (Ok(bv), Ok(cv)) if bv == cv && b_vm.observations == c_vm.observations => agreed += 1,
+            (Ok(_), Ok(_)) => return CapsuleVerdict::Deny(CD::CaseMismatch { case: i }),
+            _ => return CapsuleVerdict::Deny(CD::CaseInconclusive { case: i }),
+        }
+    }
+    CapsuleVerdict::Accept { agreed }
+}
+
+// --- P7 expansion: bounds-check elimination (expression-level rule) ---
+
+fn prove_in_range(idx: &SirExpr, len: usize, func: &SirFunc) -> bool {
+    match idx {
+        SirExpr::Int(c) => *c >= 0 && (*c as usize) < len,
+        SirExpr::Var(s) => match func.locals.get(*s) {
+            Some(l) => match &l.ty {
+                Type::Int(iv) => iv.lo >= 0 && iv.hi < len as i128 && iv.lo <= iv.hi,
+                _ => false,
+            },
+            None => false,
+        },
+        SirExpr::Binary { op: BinOp::BitAnd, lhs: _, rhs, .. } => {
+            // x & mask with mask+1 a power of two and mask < len proves
+            // 0 <= idx <= mask < len, for int-typed x (frame-checked).
+            match &**rhs {
+                SirExpr::Int(mask) => int_typed(idx, func) && *mask >= 0 && (mask & mask.wrapping_add(1)) == 0 && (*mask as usize) < len,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// SafeGetOr{slot,len,idx,fallback} -> Index{slot,idx,elem_size}.
+/// Deny order (documented, consistent with the scalar rules): shape, then
+/// the dropped fallback evaluation (call -> DroppedEffect before any
+/// OperandType), then range proof and element size (OperandType). The range
+/// proof must come from the checker itself (literal, frame-refined local
+/// interval, or mask arithmetic), never from a witness-supplied claim.
+fn check_bounds_elimination(w: &RewriteWitness, func: &SirFunc) -> WitnessVerdict {
+    let (SirExpr::SafeGetOr { base_slot, len, idx, fallback }, SirExpr::Index { base_slot: b2, idx: idx2, elem_size }) =
+        (&w.before, &w.after) else { return deny(WD::PatternMismatch) };
+    if base_slot != b2 || !expr_eq(idx, idx2) { return deny(WD::PatternMismatch); }
+    if contains_call(fallback) { return deny(WD::DroppedEffect); }
+    if let Err(d) = droppable(fallback) { return deny(d); }
+    if !prove_in_range(idx, *len, func) { return deny(WD::OperandType); }
+    let expected = match func.locals.get(*base_slot) {
+        Some(l) => match &l.ty {
+            Type::Array(elem, _) => match &**elem {
+                Type::Bool => Some(1usize),
+                Type::Int(_) | Type::Float(_) => Some(8),
+                Type::F32 => Some(4),
+                _ => None,
+            },
+            _ => None,
+        },
+        None => None,
+    };
+    if expected != Some(*elem_size) { return deny(WD::OperandType); }
+    WV::Accept
+}
+
+// --- P7 expansion: statement-level witness rules ---
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StmtWitness {
+    pub rule: String,
+    pub before: Vec<SirStmt>,
+    pub after: Vec<SirStmt>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StmtRule { LoadForwarding, DeadStoreOverwrite, DeadLocalStore }
+impl StmtRule {
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "load_forwarding" => Self::LoadForwarding,
+            "dead_store_overwrite" => Self::DeadStoreOverwrite,
+            "dead_local_store" => Self::DeadLocalStore,
+            _ => return None,
+        })
+    }
+}
+
+fn contains_call_stmt(s: &SirStmt) -> bool {
+    match s {
+        SirStmt::Let { init, .. } | SirStmt::Assign { val: init, .. } => contains_call(init),
+        SirStmt::IndexAssign { idx, val, .. } => contains_call(idx) || contains_call(val),
+        SirStmt::FieldAssign { val, .. } => contains_call(val),
+        SirStmt::Expr(e) => contains_call(e),
+        SirStmt::Return(e) => e.as_ref().is_some_and(|x| contains_call(x)),
+        SirStmt::If { cond, then_body, else_body } =>
+            contains_call(cond) || then_body.iter().any(contains_call_stmt) || else_body.iter().any(contains_call_stmt),
+        SirStmt::While { cond, body } => contains_call(cond) || body.iter().any(contains_call_stmt),
+        SirStmt::ForRange { start, end, body, .. } =>
+            contains_call(start) || contains_call(end) || body.iter().any(contains_call_stmt),
+        SirStmt::Switch { scrut, cases, default_body } =>
+            contains_call(scrut)
+                || cases.iter().flat_map(|(_, b)| b.iter()).any(contains_call_stmt)
+                || default_body.iter().any(contains_call_stmt),
+        SirStmt::Prefetch { idx, .. } => contains_call(idx),
+        SirStmt::TailCallSelf { .. } => true,
+        SirStmt::CfgGraph { blocks, .. } => blocks.iter().any(|b| {
+            b.stmts.iter().any(contains_call_stmt)
+                || match &b.term {
+                    SirCfgTerm::Branch { cond, .. } => contains_call(cond),
+                    SirCfgTerm::Return(Some(e)) => contains_call(e),
+                    _ => false,
+                }
+        }),
+        _ => false,
+    }
+}
+
+pub fn check_stmt_witness(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
+    let Some(rule) = StmtRule::from_name(&w.rule) else { return deny(WD::UnknownRule) };
+    match rule {
+        StmtRule::LoadForwarding => check_load_forwarding(w, func),
+        StmtRule::DeadStoreOverwrite => check_dead_store(w, func),
+        StmtRule::DeadLocalStore => check_dead_local(w, func),
+    }
+}
+
+/// arr[i] = v (v materialized in a local), no interfering store/call/rebind
+/// in between, then dst = arr[i]  ==>  dst = v. The index expression is
+/// evaluated twice by the original program and once by the candidate, so it
+/// must be droppable; intervening effects that could change arr[i], i, or v
+/// deny as DroppedEffect (call-first classification, as in the scalar rules).
+fn check_load_forwarding(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
+    let n = w.before.len();
+    if n == 0 || w.after.len() != n { return deny(WD::PatternMismatch); }
+    let SirStmt::IndexAssign { base_slot, idx, val } = &w.before[0] else { return deny(WD::PatternMismatch) };
+    let SirExpr::Var(vs) = val else { return deny(WD::PatternMismatch) };
+    let load = match &w.before[n - 1] {
+        SirStmt::Let { slot, init } => Some((*slot, init)),
+        SirStmt::Assign { slot, val } => Some((*slot, val)),
+        _ => None,
+    };
+    let Some((_, SirExpr::Index { base_slot: b2, idx: idx2, .. })) = load else { return deny(WD::PatternMismatch) };
+    if b2 != base_slot || !expr_eq(idx, idx2) { return deny(WD::PatternMismatch); }
+    // `after` must be `before` with exactly the last load rewritten to Var(vs).
+    if w.after[..n - 1] != w.before[..n - 1] { return deny(WD::PatternMismatch); }
+    let bslot = match &w.before[n - 1] { SirStmt::Let { slot, .. } | SirStmt::Assign { slot, .. } => Some(*slot), _ => None };
+    let after_ok = match &w.after[n - 1] {
+        SirStmt::Let { slot, init } => Some(*slot) == bslot && matches!(init, SirExpr::Var(v) if v == vs),
+        SirStmt::Assign { slot, val } => Some(*slot) == bslot && matches!(val, SirExpr::Var(v) if v == vs),
+        _ => false,
+    };
+    if !after_ok { return deny(WD::PatternMismatch); }
+    for s in &w.before[1..n - 1] {
+        let interferes = contains_call_stmt(s)
+            || matches!(s, SirStmt::IndexAssign { base_slot: b, .. } if b == base_slot)
+            || matches!(s, SirStmt::Let { slot, .. } | SirStmt::Assign { slot, .. } if *slot == *vs || *slot == *base_slot);
+        if interferes { return deny(WD::DroppedEffect); }
+    }
+    let array_ok = matches!(func.locals.get(*base_slot), Some(l) if matches!(l.ty, Type::Array(..)));
+    if !array_ok || func.locals.get(*vs).is_none() || !int_typed(idx, func) { return deny(WD::OperandType); }
+    match droppable(idx) {
+        Ok(()) => WV::Accept,
+        Err(d) => deny(d),
+    }
+}
+
+/// Adjacent overwrite of the same array element: the first store (and its
+/// index/value evaluations) are dead. Non-adjacent or different-index
+/// rewrites are outside this rule's shape.
+fn check_dead_store(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
+    if w.before.len() < 2 || w.after.len() != w.before.len() - 1 { return deny(WD::PatternMismatch); }
+    let SirStmt::IndexAssign { base_slot: b1, idx: i1, val: v1 } = &w.before[0] else { return deny(WD::PatternMismatch) };
+    let SirStmt::IndexAssign { base_slot: b2, idx: i2, .. } = &w.before[1] else { return deny(WD::PatternMismatch) };
+    if b1 != b2 || !expr_eq(i1, i2) { return deny(WD::PatternMismatch); }
+    if w.after[..] != w.before[1..] { return deny(WD::PatternMismatch); }
+    if contains_call(v1) || contains_call(i1) { return deny(WD::DroppedEffect); }
+    if !int_typed(i1, func) { return deny(WD::OperandType); }
+    if let Err(d) = droppable(v1) { return deny(d); }
+    match droppable(i1) {
+        Ok(()) => WV::Accept,
+        Err(d) => deny(d),
+    }
+}
+
+/// Adjacent overwrite of the same local: the first Let is dead when its
+/// initializer is droppable.
+fn check_dead_local(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
+    if w.before.len() < 2 || w.after.len() != w.before.len() - 1 { return deny(WD::PatternMismatch); }
+    let SirStmt::Let { slot, init } = &w.before[0] else { return deny(WD::PatternMismatch) };
+    let second_ok = match &w.before[1] {
+        SirStmt::Let { slot: s2, .. } | SirStmt::Assign { slot: s2, .. } => s2 == slot,
+        _ => false,
+    };
+    if !second_ok { return deny(WD::PatternMismatch); }
+    if w.after[..] != w.before[1..] { return deny(WD::PatternMismatch); }
+    if contains_call(init) { return deny(WD::DroppedEffect); }
+    if func.locals.get(*slot).is_none() { return deny(WD::OperandType); }
+    match droppable(init) {
+        Ok(()) => WV::Accept,
+        Err(d) => deny(d),
+    }
+}
+
+// --- P7 expansion: CFG-region capsules ---
+// A region capsule binds a straight-line slice of a function body (no
+// escaping Return/Break/Continue, no nested CfgGraph/tail-call) between
+// declared live-in and live-out local slots. Baseline and candidate regions
+// are executed by the independent tree oracle from identical live-in values;
+// acceptance requires identical live-out values and observations per case.
+// (The bytecode-VM engine leg exists only for whole-function capsules.)
+// TODO(P7): a VM region engine (bytecode slice execution with the same
+// live-in seeding) would give region capsules the same two-engine
+// independence as function capsules; until then the tree oracle is the
+// sole region engine and this is documented, not hidden.
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegionCase {
+    pub inputs: Vec<crate::reference_eval::Value>,
+    pub fuel: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct RegionCapsuleWitness {
+    pub baseline: CompiledProgram,
+    pub candidate: CompiledProgram,
+    pub function: String,
+    pub baseline_range: (usize, usize),
+    pub candidate_range: (usize, usize),
+    pub live_in_slots: Vec<usize>,
+    pub live_out_slots: Vec<usize>,
+    pub cases: Vec<RegionCase>,
+}
+
+fn region_closed(stmts: &[SirStmt]) -> bool {
+    stmts.iter().all(|s| match s {
+        SirStmt::Return(_) | SirStmt::Break | SirStmt::Continue | SirStmt::CfgGraph { .. } | SirStmt::TailCallSelf { .. } => false,
+        SirStmt::If { then_body, else_body, .. } => region_closed(then_body) && region_closed(else_body),
+        SirStmt::While { body, .. } | SirStmt::ForRange { body, .. } => region_closed(body),
+        SirStmt::Switch { cases, default_body, .. } =>
+            cases.iter().all(|(_, b)| region_closed(b)) && region_closed(default_body),
+        _ => true,
+    })
+}
+
+pub fn check_region_capsule(w: &RegionCapsuleWitness) -> CapsuleVerdict {
+    use CapsuleDeny as CD;
+    if w.cases.is_empty() { return CapsuleVerdict::Deny(CD::NoCases); }
+    let bidx = w.baseline.funcs.iter().position(|f| f.name == w.function);
+    let cidx = w.candidate.funcs.iter().position(|f| f.name == w.function);
+    let (Some(bi), Some(ci)) = (bidx, cidx) else { return CapsuleVerdict::Deny(CD::UnknownFunction) };
+    let (bf, cf) = (&w.baseline.funcs[bi], &w.candidate.funcs[ci]);
+    let sig = |f: &SirFunc| (f.ret_ty.clone(), f.params.iter().map(|(_, t, s)| (t.clone(), *s)).collect::<Vec<_>>());
+    if sig(bf) != sig(cf) { return CapsuleVerdict::Deny(CD::SignatureMismatch); }
+    for p in [&w.baseline, &w.candidate] {
+        if let Err(e) = crate::sir_verify::verify_program(p) {
+            return CapsuleVerdict::Deny(CD::InvalidSir(e.code.to_string()));
+        }
+    }
+    let in_range = |f: &SirFunc, r: (usize, usize)| r.0 <= r.1 && r.1 <= f.body.len();
+    let duplicate_slots = {
+        let mut seen = std::collections::HashSet::new();
+        w.live_in_slots.iter().any(|s| !seen.insert(*s))
+    };
+    let slots_ok = w.live_in_slots.iter().chain(w.live_out_slots.iter())
+        .all(|s| *s < bf.locals.len() && *s < cf.locals.len());
+    if !in_range(bf, w.baseline_range) || !in_range(cf, w.candidate_range) || duplicate_slots || !slots_ok {
+        return CapsuleVerdict::Deny(CD::InvalidRegion);
+    }
+    let b_slice = &bf.body[w.baseline_range.0..w.baseline_range.1];
+    let c_slice = &cf.body[w.candidate_range.0..w.candidate_range.1];
+    if !region_closed(b_slice) || !region_closed(c_slice) {
+        return CapsuleVerdict::Deny(CD::RegionNotClosed);
+    }
+    let mut agreed = 0usize;
+    for (i, case) in w.cases.iter().enumerate() {
+        if case.inputs.len() != w.live_in_slots.len() {
+            return CapsuleVerdict::Deny(CD::CaseInconclusive { case: i });
+        }
+        let live_in: Vec<(usize, crate::reference_eval::Value)> =
+            w.live_in_slots.iter().copied().zip(case.inputs.iter().cloned()).collect();
+        let b = crate::reference_eval::evaluate_region(&w.baseline, bf, w.baseline_range, &live_in, &w.live_out_slots, &mut { case.fuel });
+        let c = crate::reference_eval::evaluate_region(&w.candidate, cf, w.candidate_range, &live_in, &w.live_out_slots, &mut { case.fuel });
+        match (&b.outcome, &c.outcome) {
+            (Ok(bv), Ok(cv)) if bv == cv && b.observations == c.observations => agreed += 1,
             (Ok(_), Ok(_)) => return CapsuleVerdict::Deny(CD::CaseMismatch { case: i }),
             _ => return CapsuleVerdict::Deny(CD::CaseInconclusive { case: i }),
         }

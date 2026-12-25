@@ -292,3 +292,32 @@ fn fp_intrinsic(op:crate::stdlib::StdFn,a:&[Value])->Result<Value,EvalError>{
         }
     }
 }
+
+/// Result of executing one straight-line region slice of a function body:
+/// live-out slot values (in the requested order), observations, fuel used.
+/// Used by P7 region capsules; not a whole-program entry point.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct RegionRecord { pub outcome:Result<Vec<Value>,EvalError>, pub observations:Vec<Observation>, pub fuel_used:usize }
+
+/// Execute `func.body[range]` with locals initialized only from `live_in`
+/// (slot, value) pairs. A region that lets Return/Break/Continue escape is
+/// not closed: the outcome is Err(Unsupported) rather than a fabricated
+/// live-out snapshot. Calls inside the region resolve against `p` normally.
+pub fn evaluate_region(p:&CompiledProgram,func:&SirFunc,range:(usize,usize),live_in:&[(usize,Value)],live_out:&[usize],fuel:&mut usize)->RegionRecord {
+    let budget=*fuel;
+    let mut observations=Vec::new();
+    let outcome=(|| {
+        let slice=func.body.get(range.0..range.1).ok_or(EvalError::Bounds)?;
+        let mut env:Vec<Option<Value>>=vec![None;func.locals.len()];
+        for (slot,v) in live_in { write(&mut env,*slot,v.clone())?; }
+        match statements(slice,&mut env,p,fuel,0,&mut observations)? {
+            Flow::Next=>{
+                let mut out=Vec::with_capacity(live_out.len());
+                for s in live_out { out.push(read(&env,*s)?); }
+                Ok(out)
+            },
+            _=>Err(EvalError::Unsupported),
+        }
+    })();
+    RegionRecord { outcome, observations, fuel_used:budget.saturating_sub(*fuel) }
+}
