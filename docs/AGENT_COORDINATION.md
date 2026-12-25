@@ -457,3 +457,11 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   A4 — process-native фикс, VM-нога region capsules, hardening P7;
   A6 — P9 QEMU: программа из кандидата 1 (cross_src -> .gld, exit 45),
   CLI --target linux-aarch64/linux-riscv64 существует.
+- 2026-12-25: агент 4 сдал дела 1-2 (1bc3eb0 process-native фикс:
+  относительный child.exe + настоящий Golda child return 0/42, путь (i);
+  0d62630 VM-нога region capsules, TODO(P7) убран). Проверено координатором:
+  диффы соответствуют отчёту, grep TODO(P7) чист, CI PR #167 зелёный.
+  PR #167 СМЕРЖЕН в main (ca8011c), следом PR #168 (determinism fix) — оба
+  в main. Доказательство process-native — только через PR #165 после синка
+  агента 6 с main (workflow в #167 не было). Агент 4: дело 3 hardening
+  следующим пакетом после merge main в свою ветку.
