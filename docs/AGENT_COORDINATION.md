@@ -616,3 +616,10 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   сохранением обеих сторон, CI 3/3 зелёный. Агент 6: merge main в #165
   даёт финальное доказательство process-native. Агент 4: следующий
   пакет — statement-rule hooks + dual-engine Phase E.
+- 2026-12-25: агент 6 сам перестроил qemu workflow (matrix + always()
+  шаги + exit-codes): cross_add_mul QEMU PASS exit=45 на ОБОИХ таргетах
+  (tier-1 исполнение доказано), page_mapping QEMU FAIL exit=102 на обоих
+  (логи пусты — детерминированный программный выход, не крэш qemu).
+  Диагноз exit=102 назначен агенту 1 (хелперы page-mapping/syscall-номера/
+  путь возврата main) после его групп схем. process-native ждёт merge
+  свежего main агентом 6 в PR #165 (main уже с #175).
