@@ -1069,10 +1069,24 @@ pub fn validate_translation_equivalence(
     unoptimized: &CompiledProgram,
     optimized: &CompiledProgram,
 ) -> Result<usize, String> {
+    validate_translation_equivalence_with_policy(unoptimized, optimized, Policy::Legacy)
+}
+
+/// Policy-aware Phase-E backstop. `Agree` passes under every policy and
+/// `Mismatch` fails under every policy. `Inconclusive` fails only under
+/// `Certified` (unknown = refuse); under `Legacy`/`Experimental` it
+/// keeps the historical `Ok(0)` (zero validated cases, build proceeds).
+pub fn validate_translation_equivalence_with_policy(
+    unoptimized: &CompiledProgram,
+    optimized: &CompiledProgram,
+    policy: Policy,
+) -> Result<usize, String> {
     use crate::reference_eval::{compare_call,Comparison};
     match compare_call(unoptimized,optimized,"main",&[],50_000) {
         Comparison::AgreeOnCase { .. }=>Ok(1),
         Comparison::Mismatch { baseline,candidate }=>Err(format!("bounded scalar translation mismatch: O0={baseline:?}, optimized={candidate:?}")),
+        Comparison::Inconclusive { .. } if policy.is_certified() =>
+            Err("bounded scalar translation inconclusive under certified policy (fuel/unsupported); refusing to admit optimized output".to_string()),
         Comparison::Inconclusive { .. }=>Ok(0),
     }
 }
@@ -1587,6 +1601,82 @@ pub enum CapsuleDeny {
 pub enum CapsuleVerdict {
     Accept { agreed: usize },
     Deny(CapsuleDeny),
+}
+
+/// Admission policy for witness-gated rewrites (integration slice; see
+/// `benchmarks/p7_integration_design.md`). Default is `Legacy` — current
+/// behavior is preserved: checker denies are recorded in the report
+/// counters but the rewrite is still applied. `Certified` is explicit
+/// opt-in (`--p7-policy=certified`): only checker-`Accept` admits; any
+/// deny (including `UnknownRule` and capsule `CaseInconclusive`) rejects
+/// the rewrite. `Experimental` behaves like `Legacy` for admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Policy {
+    #[default]
+    Legacy,
+    Certified,
+    Experimental,
+}
+
+impl Policy {
+    pub fn is_certified(self) -> bool { matches!(self, Policy::Certified) }
+}
+
+/// Pure admission gate for an expression rewrite witness. Runs the
+/// checker, updates the report counters, and returns whether the rewrite
+/// may be applied under `policy`.
+pub fn admit_rewrite(
+    w: &RewriteWitness,
+    func: &SirFunc,
+    policy: Policy,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    match check_rewrite_witness(w, func) {
+        WitnessVerdict::Accept => {
+            report.p7_admitted += 1;
+            true
+        }
+        WitnessVerdict::Deny(deny) => {
+            match deny {
+                WitnessDeny::UnknownRule => report.p7_rejected_unknown_rule += 1,
+                WitnessDeny::PatternMismatch => report.p7_rejected_pattern_mismatch += 1,
+                WitnessDeny::OperandType => report.p7_rejected_operand_type += 1,
+                WitnessDeny::DroppedEffect => report.p7_rejected_dropped_effect += 1,
+                WitnessDeny::DroppedTrap => report.p7_rejected_dropped_trap += 1,
+            }
+            if policy.is_certified() {
+                false
+            } else {
+                report.p7_admitted += 1;
+                true
+            }
+        }
+    }
+}
+
+/// Pure admission gate for a capsule verdict (function or region).
+/// `Accept` admits under every policy; any `Deny` rejects under
+/// `Certified` and admits-with-record otherwise.
+pub fn admit_capsule(
+    verdict: &CapsuleVerdict,
+    policy: Policy,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    match verdict {
+        CapsuleVerdict::Accept { .. } => {
+            report.p7_capsule_admitted += 1;
+            true
+        }
+        CapsuleVerdict::Deny(_) => {
+            report.p7_capsule_rejected += 1;
+            if policy.is_certified() {
+                false
+            } else {
+                report.p7_capsule_admitted += 1;
+                true
+            }
+        }
+    }
 }
 
 pub fn check_function_capsule(w: &FunctionCapsuleWitness) -> CapsuleVerdict {
