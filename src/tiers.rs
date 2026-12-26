@@ -84,8 +84,19 @@ pub fn optimize_program_with_tier(
     cpu: &CpuFeatures,
     pgo_weights: Option<&HashMap<String, u64>>,
 ) -> Result<SuperoptReport, crate::diag::Diagnostic> {
+    optimize_program_with_tier_policy(prog, tier, cpu, pgo_weights, crate::trust::Policy::Legacy)
+}
+
+pub fn optimize_program_with_tier_policy(
+    prog: &mut CompiledProgram,
+    tier: OptTier,
+    cpu: &CpuFeatures,
+    pgo_weights: Option<&HashMap<String, u64>>,
+    policy: crate::trust::Policy,
+) -> Result<SuperoptReport, crate::diag::Diagnostic> {
     crate::sir_verify::verify_program(prog)?;
     let mut total_report = std::mem::take(&mut prog.report);
+    total_report.p7_policy = policy;
     // A program that passes mandatory verification but still trips the
     // independent scoped fence contains reserved metadata or operations.
     // Preserve it by identity at every tier: no transformation, cache
@@ -197,7 +208,7 @@ pub fn optimize_program_with_tier(
             loop {
                 let next=queue.lock().unwrap_or_else(|e|e.into_inner()).next();
                 let Some((index,f))=next else { break; };
-                results.push((index,optimize_single_function_cached(f,&structs,tier,cpu)));
+                results.push((index,optimize_single_function_cached(f,&structs,tier,cpu,policy)));
             }
             results
         };
@@ -214,7 +225,7 @@ pub fn optimize_program_with_tier(
             results.into_iter().map(|(_,r)|r).collect()
         })
     } else {
-        funcs_snapshot.into_iter().map(|f|optimize_single_function_cached(f,&structs,tier,cpu)).collect()
+        funcs_snapshot.into_iter().map(|f|optimize_single_function_cached(f,&structs,tier,cpu,policy)).collect()
     };
 
     let mut new_funcs = Vec::with_capacity(results.len());
@@ -241,7 +252,7 @@ pub fn optimize_program_with_tier(
         let mv = crate::multiversion::find_multiversion_candidates(&prog.funcs, cpu);
         total_report.multiversioned_funcs += mv.len();
         if let Some(ref pre) = pre_opt_snapshot {
-            match crate::trust::validate_translation_equivalence(pre, prog) {
+            match crate::trust::validate_translation_equivalence_with_policy(pre, prog, policy) {
                 Ok(validated) => total_report.alive2_validated_rewrites += validated,
                 Err(message) => return Err(crate::diag::Diagnostic::error(
                     "E0904",message,crate::span::Span::new(0,0),"optimizer changed the scalar reference result")
@@ -260,6 +271,7 @@ fn optimize_single_function_cached(
     structs: &[StructDef],
     tier: OptTier,
     cpu: &CpuFeatures,
+    policy: crate::trust::Policy,
 ) -> (SirFunc, SuperoptReport, bool) {
     // Neither cache identity nor the function passes model a symbolic scoped
     // worker binding and its program-wide lifetime. Preserve a direct owner or
@@ -281,6 +293,7 @@ fn optimize_single_function_cached(
     // Preserve the actual pre-transform input, never the optimized output as key.
     let original=func.clone();
     let mut rep = SuperoptReport::default();
+    rep.p7_policy = policy;
 
     // 1. Escape Analysis + SROA + Small `OwnedBuf` Stack Promotion (`O2`/`O3`)
     if matches!(tier, OptTier::O2 | OptTier::O3) {
@@ -349,6 +362,14 @@ fn optimize_single_function_cached(
 }
 
 pub fn merge_report(dst: &mut SuperoptReport, src: SuperoptReport) {
+    dst.p7_admitted += src.p7_admitted;
+    dst.p7_rejected_unknown_rule += src.p7_rejected_unknown_rule;
+    dst.p7_rejected_pattern_mismatch += src.p7_rejected_pattern_mismatch;
+    dst.p7_rejected_operand_type += src.p7_rejected_operand_type;
+    dst.p7_rejected_dropped_effect += src.p7_rejected_dropped_effect;
+    dst.p7_rejected_dropped_trap += src.p7_rejected_dropped_trap;
+    dst.p7_capsule_admitted += src.p7_capsule_admitted;
+    dst.p7_capsule_rejected += src.p7_capsule_rejected;
     dst.loops_collapsed_o1 += src.loops_collapsed_o1;
     dst.hardware_idioms_synthesized += src.hardware_idioms_synthesized;
     dst.magic_divisions_synthesized += src.magic_divisions_synthesized;
@@ -497,7 +518,7 @@ mod cache_regressions {
                     guard.get_or_insert_with(FunctionCache::default).insert(key,stale);
                 }
                 for _ in 0..2 {
-                    let (out,_,hit)=optimize_single_function_cached(f.clone(),&[],tier,&cpu);
+                    let (out,_,hit)=optimize_single_function_cached(f.clone(),&[],tier,&cpu,crate::trust::Policy::Legacy);
                     assert!(!hit,"case={case} tier={tier:?}");
                     assert_eq!(out,f,"case={case} tier={tier:?}");
                 }
