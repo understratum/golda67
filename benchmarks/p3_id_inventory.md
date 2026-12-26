@@ -101,3 +101,48 @@ The P0 nondeterminism came from `HashMap` iteration in
 but it does touch the same allocation order (`alloc_local` / slot numbering).
 The determinism CI gate (`.github/workflows/build-determinism.yml`) runs after
 every slice to catch any order change that the typed layer might introduce.
+
+## 7. Status after S2–S3 (track branch, slice commits)
+
+Scope kept to non-frozen code. The futex-gate files (`sir_scope_confinement.rs`,
+`sir_verify.rs`, `tiers.rs`, `sir_layout.rs`) are byte-equal to `origin/main`.
+They receive no typed handle: the frontend converts at SIR construction, which
+is the adapter boundary. Conversion is `typed → usize` only through
+`Scope::remap` (owner, revision, bounds).
+
+**S2 — slots (done).** `alloc_local_typed` is the typed core (mints `SlotId`).
+`alloc_local` keeps its `usize` return type as a wrapper: it calls
+`alloc_local_typed` and then `local_index`, which runs the checked remap.
+Every `alloc_local(` call site goes through this path. The SIR fields
+(`Var(usize)`, `*_slot: usize`) are unchanged, because they belong to the frozen
+consumers. Revision bumps at the pop/swap/take sites are unchanged. A handle
+held across such a site is refused (`E0921`), tested in
+`src/frontend_typed_ids_tests.rs`.
+
+**S3 — string pool, frontend intern path (done).** `intern_string_ref` is the
+typed core (mints `StrRef` from `StrScope`). `intern_string` keeps the `usize`
+return as a wrapper through `str_index` (checked remap). The pool is
+append-only, so it has no revision bumps. Dedup returns the same handle.
+
+**S3b — remaining string writers (not migrated).** Three paths still write raw
+indices into the pool:
+- `src/futamura.rs` (`flush`, `peval_expr`, `StrInterner`) appends to
+  `&mut Vec<String>`. It is reached from the frontend through 7
+  `&mut self.strings` call sites (`frontend.rs`, Futamura specialization).
+- `src/codegen_x86_64.rs:9271` pushes the `"worker"` symbol after the frontend.
+- `lir_x86_64` / codegen read `program.strings` by index (read-only, after the
+  pool is sealed).
+
+These need a `StrScope` passed through `futamura.rs` (not frozen; allowed). They
+are the next slice, S3b. They are not in this PR.
+
+**Site-level tests.**
+- `src/frontend_typed_ids_tests.rs` (9): slot route and qword preservation;
+  stale after pop+bump (`E0921`); foreign compiler (`E0920`); index beyond the
+  table (`E0922`); string dedup and checked index; foreign pool; out of range;
+  independent owners.
+- `tests/typed_ids_tests.rs` (+3 golda-level): string literals and locals
+  through the typed boundary verify as one revision (`VerifiedRevision`); test
+  blocks; 40+ locals keep checked indices in range.
+- Compile-fail doctests: forged `SlotId` (E0451 class), cross-kind `StrRef` to
+  `SlotKind` remap, private owner field.
