@@ -75,3 +75,25 @@ Both STOP verdicts above were taken into work by coordinator decision:
   admitted whole-expr substitution, non-Var stored-value
   `PatternMismatch` adversarial). No GVN restructuring beyond
   provenance recording + the interception point was needed.
+
+## Remainder addendum (P7-остаток package)
+
+- **Inventory (phase 1):** `benchmarks/p7_ungated_inventory.md` —
+  every remaining ungated transformation in ssa_opt/egraph/superopt/
+  scev classified A (checker form exists: 4 superopt_binary arms),
+  B (honest generalization: FieldAssign-overwrite first, then scalar
+  identity/cancellation/liveness families), C (named missing
+  facility: LEA family, magic synthesis, idiom/closed-form collapses,
+  density/egraph extraction, GVN scalar steps, LICM/hoists, CFG
+  facilities, single-use forwarding).
+- **FieldAssign-overwrite (phase 2, coordinator priority) — HOOKED.**
+  `check_dead_store` generalized: FieldAssign pair with identity
+  (`base_slot`, `offset_slots`) carried by the witness statements;
+  dropped first value must be droppable, second store's value must
+  not read the base (it may observe the first store). The
+  `run_dse_block` FieldAssign arm (ex-`DseKill::Other`) emits the
+  witness through `admit_stmt_witness`. Adversarial `p.x = 10 / d;
+  p.x = 7`: Certified preserves both stores + Div (dse=0), Legacy
+  eliminates + records `DroppedTrap`; pure value admits under
+  Certified. No semantics lost in the witness — field identity is
+  structural in the stmts.
