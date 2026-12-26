@@ -629,3 +629,10 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   P7 ~72%, P8 ~8%, P9 ~48%, P10 ~7%. Проекция после текущих пакетов
   (A1 группы+RISC-V Lea+page_mapping-фикс, A2 S3b+S4, A3 Phase3 budgets,
   A4 statement hooks+PhaseE, A6 process-доказательство): ~65%.
+- 2026-12-25: PR #179 агента 4 СМЕРЖЕН в main (c119218):
+  BCE + dead_store_overwrite hooked (admit на сайтах scev/ssa_opt),
+  Phase E на dual-engine capsule, диагностика main.rs на том же replay.
+  STOP-решения координатора: dead_local_store — РАСШИРИТЬ чекер на
+  Assign-first форму (Assign;Assign с droppable RHS) и хукнуть scalar
+  DSE-сайт; load_forwarding — фазы: provenance в SsaMemState + fail-closed
+  блок generic-подстановок под Certified, затем stmt-interception.
