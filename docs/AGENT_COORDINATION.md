@@ -726,3 +726,15 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   windows_* сьютов; #181 мержить только после зелёного memory-native.
   Класс C (LEA/BMI/magic/egraph facility) гейт НЕ блокирует —
   отдельный design-пакет после мержа #181.
+- 2026-12-27: PR #181 СМЕРЖЕН координатором в main (a74a89f) после
+  фикса 77d9e9c (DuplicateHandle в expected-списке windows_memory;
+  чеки 3/3 pass, фикс — одна строка). Также сверено: PR #182 агента 1
+  уже в main (8610cb3) и фикс --lib (5 вызовов) в нём присутствует —
+  tiers Policy::Legacy, ssa_opt func_view+store_forward_ok=true.
+  Фаза 0 process (cb=104, bInheritHandles, DuplicateHandle) теперь в
+  main: агент 6 НЕМЕДЛЕННО синкает a74a89f в #165 — process-native
+  на этом head решает единственную строку инвентаря; QEMU не трогать.
+  Агент 4: следующий пакет — класс C design-only (facility-дизайн
+  LEA/BMI/magic/egraph: сайты, недостающие формы/proof-обязанности,
+  риски, оценки, порядок реализации); src не трогать до апрува
+  скоупа координатором.
