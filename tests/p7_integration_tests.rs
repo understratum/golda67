@@ -316,3 +316,37 @@ fn p7_pipeline_dead_local_store_pure_rhs_admits_under_certified() {
     assert_eq!(cert.report.p7_rejected_dropped_trap, 0);
     assert_eq!(cert.report.p7_rejected_pattern_mismatch, 0);
 }
+
+#[test]
+fn p7_pipeline_load_forwarding_fail_closed_without_provenance() {
+    // Phase 2 (hook expansion): GVN store-forward substitutions carry
+    // recorded store provenance; the generic expr-level path has no
+    // statement context, so under Certified it never substitutes
+    // (fail-closed). Legacy keeps the generic forwarding.
+    // Cross-block: store in the outer block, load in an If branch.
+    let cross = "fn f(x: int) -> int { let mut a: [int; 4] = [0; 4]\na[1] = x\nif x > 0 { return a[1] }\nreturn 0 }\nfn main() -> int { return f(2) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(cross, OptTier::O1, Policy::Legacy).unwrap();
+    assert_eq!(legacy.report.memory_ssa_forwards, 1, "Legacy generic forwarding unchanged");
+    let cert = golda::compile_to_sir_with_tier_policy(cross, OptTier::O1, Policy::Certified).unwrap();
+    assert_eq!(cert.report.memory_ssa_forwards, 0, "Certified: no substitution without stmt-level provenance");
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(body_debug(cf).contains("Index { base_slot"), "load reads from memory under Certified: {:?}", cf.body);
+
+    // Straight-line whole-expr load: also fully blocked in the generic
+    // path under Certified in phase 2 (interception is phase 3).
+    let straight = "fn f(x: int) -> int { let mut a: [int; 4] = [0; 4]\na[1] = x\nlet y = a[1]\nreturn y }\nfn main() -> int { return f(2) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(straight, OptTier::O1, Policy::Legacy).unwrap();
+    assert_eq!(legacy.report.memory_ssa_forwards, 1);
+    let cert = golda::compile_to_sir_with_tier_policy(straight, OptTier::O1, Policy::Certified).unwrap();
+    assert_eq!(cert.report.memory_ssa_forwards, 0);
+
+    // BufRead twin: no checker shape exists, so the generic path is its
+    // only route -- fail-closed under Certified (value from memory).
+    let buf = "fn f(x: int) -> int { let b = alloc_buf(4)\nbuf_write(b, 0, x)\nlet r = buf_read(b, 0, 0)\nfree_buf(b)\nreturn r }\nfn main() -> int { return f(2) }";
+    for policy in [Policy::Legacy, Policy::Certified] {
+        let p = golda::compile_to_sir_with_tier_policy(buf, OptTier::O1, policy).unwrap();
+        assert_eq!(p.report.memory_ssa_forwards, 0, "{policy:?}: BufRead twin never substitutes here");
+        let f = p.funcs.iter().find(|f| f.name == "f").unwrap();
+        assert!(body_debug(f).contains("BufRead"), "{policy:?}: BufRead load preserved");
+    }
+}
