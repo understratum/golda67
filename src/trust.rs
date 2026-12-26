@@ -1459,6 +1459,9 @@ fn int_typed(e: &SirExpr, func: &SirFunc) -> bool {
                 && int_typed(lhs, func) && int_typed(rhs, func),
         SirExpr::Select { cond, then_val, else_val } =>
             bool_typed(cond, func) && int_typed(then_val, func) && int_typed(else_val, func),
+        // LEA-fused address arithmetic is int-valued iff its parts are.
+        SirExpr::Lea { base, index, .. } =>
+            base.as_ref().map_or(true, |b| int_typed(b, func)) && int_typed(index, func),
         _ => false,
     }
 }
@@ -1492,6 +1495,13 @@ fn droppable(e: &SirExpr) -> Result<(), WitnessDeny> {
             droppable(lhs)?; droppable(rhs)
         }
         SirExpr::Select { cond, then_val, else_val } => { droppable(cond)?; droppable(then_val)?; droppable(else_val) }
+        // LEA is pure address arithmetic (optimizer-fused a+const forms
+        // reach mul-zero witnesses in this shape); droppable iff its
+        // subexpressions are.
+        SirExpr::Lea { base, index, .. } => {
+            if let Some(b) = base { droppable(b)?; }
+            droppable(index)
+        }
         SirExpr::Call { .. } | SirExpr::StdCall { .. } => Err(WD::DroppedEffect),
         SirExpr::Index { .. } | SirExpr::SafeGetOr { .. } => Err(WD::DroppedTrap),
         _ => Err(WD::DroppedEffect),
