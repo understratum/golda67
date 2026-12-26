@@ -51,6 +51,16 @@ fn p7_whitelist_positive_witnesses_accept() {
     accept(RewriteRule::BitXorSelfZero, bin(BinOp::BitXor, int_local(), int_local()), SirExpr::Int(0));
     accept(RewriteRule::AndTrueRight, bin(BinOp::And, bool_local(), SirExpr::Bool(true)), bool_local());
     accept(RewriteRule::OrFalseRight, bin(BinOp::Or, bool_local(), SirExpr::Bool(false)), bool_local());
+    // S2 kept-once identities.
+    accept(RewriteRule::XorZeroRight, bin(BinOp::BitXor, int_local(), SirExpr::Int(0)), int_local());
+    accept(RewriteRule::XorZeroLeft, bin(BinOp::BitXor, SirExpr::Int(0), int_local()), int_local());
+    accept(RewriteRule::OrZeroRight, bin(BinOp::BitOr, int_local(), SirExpr::Int(0)), int_local());
+    accept(RewriteRule::AndAllOnesRight, bin(BinOp::BitAnd, int_local(), SirExpr::Int(-1)), int_local());
+    accept(RewriteRule::DivOneRight, bin(BinOp::Div, int_local(), SirExpr::Int(1)), int_local());
+    accept(RewriteRule::MulNegOneRight, bin(BinOp::Mul, int_local(), SirExpr::Int(-1)), SirExpr::Unary { op: golda::ast::UnaryOp::Neg, expr: Box::new(int_local()) });
+    accept(RewriteRule::MulNegOneLeft, bin(BinOp::Mul, SirExpr::Int(-1), int_local()), SirExpr::Unary { op: golda::ast::UnaryOp::Neg, expr: Box::new(int_local()) });
+    accept(RewriteRule::MulPow2Shift, bin(BinOp::Mul, int_local(), SirExpr::Int(16)), bin(BinOp::Shl, int_local(), SirExpr::Int(4)));
+    accept(RewriteRule::MulPow2Shift, bin(BinOp::Mul, SirExpr::Int(8), int_local()), bin(BinOp::Shl, int_local(), SirExpr::Int(3)));
 }
 
 #[test]
@@ -230,4 +240,22 @@ fn p7_phase3_plan_non_enabled_rows_are_unknown_rules() {
     for name in ["tail_call_lowering", "vectorization", "closed_form_loop"] {
         deny(name, bin(BinOp::Add, int_local(), SirExpr::Int(0)), int_local(), WitnessDeny::UnknownRule);
     }
+}
+
+#[test]
+fn p7_s2_kept_identities_negative_witnesses() {
+    // S2 variants: wrong literal, wrong `after`, wrong operand class.
+    deny("xor_zero_right", bin(BinOp::BitXor, int_local(), SirExpr::Int(1)), int_local(), WitnessDeny::PatternMismatch);
+    deny("xor_zero_left", bin(BinOp::BitXor, SirExpr::Int(0), int_local()), SirExpr::Int(0), WitnessDeny::PatternMismatch);
+    deny("or_zero_right", bin(BinOp::BitOr, int_local(), SirExpr::Int(0)), bool_local(), WitnessDeny::PatternMismatch);
+    deny("and_allones_right", bin(BinOp::BitAnd, int_local(), SirExpr::Int(1)), int_local(), WitnessDeny::PatternMismatch);
+    deny("div_one_right", bin(BinOp::Div, int_local(), SirExpr::Int(2)), int_local(), WitnessDeny::PatternMismatch);
+    deny("mul_neg_one_right", bin(BinOp::Mul, int_local(), SirExpr::Int(-1)), int_local(), WitnessDeny::PatternMismatch);
+    deny("mul_neg_one_left", bin(BinOp::Mul, SirExpr::Int(-1), int_local()), SirExpr::Unary { op: golda::ast::UnaryOp::Neg, expr: Box::new(bool_local()) }, WitnessDeny::PatternMismatch);
+    deny("mul_pow2_shift", bin(BinOp::Mul, int_local(), SirExpr::Int(16)), bin(BinOp::Shl, int_local(), SirExpr::Int(5)), WitnessDeny::PatternMismatch);
+    deny("mul_pow2_shift", bin(BinOp::Mul, int_local(), SirExpr::Int(12)), bin(BinOp::Shl, int_local(), SirExpr::Int(2)), WitnessDeny::PatternMismatch);
+    deny("xor_zero_right", bin(BinOp::BitXor, bool_local(), SirExpr::Int(0)), bool_local(), WitnessDeny::OperandType);
+    deny("div_one_right", bin(BinOp::Div, float_local(), SirExpr::Int(1)), float_local(), WitnessDeny::OperandType);
+    deny("mul_neg_one_right", bin(BinOp::Mul, float_local(), SirExpr::Int(-1)), SirExpr::Unary { op: golda::ast::UnaryOp::Neg, expr: Box::new(float_local()) }, WitnessDeny::OperandType);
+    deny("mul_pow2_shift", bin(BinOp::Mul, bool_local(), SirExpr::Int(4)), bin(BinOp::Shl, bool_local(), SirExpr::Int(2)), WitnessDeny::OperandType);
 }

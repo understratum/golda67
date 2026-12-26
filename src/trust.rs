@@ -1428,6 +1428,8 @@ pub enum RewriteRule {
     AddZeroRight, AddZeroLeft, SubZeroRight,
     MulOneRight, MulOneLeft, MulZeroRight, MulZeroLeft,
     BitXorSelfZero, AndTrueRight, OrFalseRight, BoundsCheckElimination,
+    XorZeroRight, XorZeroLeft, OrZeroRight, AndAllOnesRight,
+    DivOneRight, MulNegOneRight, MulNegOneLeft, MulPow2Shift,
 }
 impl RewriteRule {
     pub fn from_name(name: &str) -> Option<Self> {
@@ -1443,6 +1445,14 @@ impl RewriteRule {
             "and_true_right" => Self::AndTrueRight,
             "or_false_right" => Self::OrFalseRight,
             "bounds_check_elimination" => Self::BoundsCheckElimination,
+            "xor_zero_right" => Self::XorZeroRight,
+            "xor_zero_left" => Self::XorZeroLeft,
+            "or_zero_right" => Self::OrZeroRight,
+            "and_allones_right" => Self::AndAllOnesRight,
+            "div_one_right" => Self::DivOneRight,
+            "mul_neg_one_right" => Self::MulNegOneRight,
+            "mul_neg_one_left" => Self::MulNegOneLeft,
+            "mul_pow2_shift" => Self::MulPow2Shift,
             _ => return None,
         })
     }
@@ -1459,6 +1469,14 @@ impl RewriteRule {
             Self::AndTrueRight => "and_true_right",
             Self::OrFalseRight => "or_false_right",
             Self::BoundsCheckElimination => "bounds_check_elimination",
+            Self::XorZeroRight => "xor_zero_right",
+            Self::XorZeroLeft => "xor_zero_left",
+            Self::OrZeroRight => "or_zero_right",
+            Self::AndAllOnesRight => "and_allones_right",
+            Self::DivOneRight => "div_one_right",
+            Self::MulNegOneRight => "mul_neg_one_right",
+            Self::MulNegOneLeft => "mul_neg_one_left",
+            Self::MulPow2Shift => "mul_pow2_shift",
         }
     }
 }
@@ -1603,12 +1621,55 @@ pub fn check_rewrite_witness(w: &RewriteWitness, func: &SirFunc) -> WitnessVerdi
         RewriteRule::MulOneLeft => bin_parts(&w.before, BinOp::Mul).filter(|(l, _)| is_int(l, 1)).map(|(_, r)| (r, true)),
         RewriteRule::AndTrueRight => bin_parts(&w.before, BinOp::And).filter(|(_, r)| matches!(r, SirExpr::Bool(true))).map(|(l, _)| (l, false)),
         RewriteRule::OrFalseRight => bin_parts(&w.before, BinOp::Or).filter(|(_, r)| matches!(r, SirExpr::Bool(false))).map(|(l, _)| (l, false)),
+        // S2 kept-once int identities (operand evaluated once on both
+        // sides): x ^ 0, 0 ^ x, x | 0, x & -1, x / 1 (checked_div(x, 1)
+        // never overflows). Same OperandType discipline as x + 0.
+        RewriteRule::XorZeroRight => bin_parts(&w.before, BinOp::BitXor).filter(|(_, r)| is_int(r, 0)).map(|(l, _)| (l, true)),
+        RewriteRule::XorZeroLeft => bin_parts(&w.before, BinOp::BitXor).filter(|(l, _)| is_int(l, 0)).map(|(_, r)| (r, true)),
+        RewriteRule::OrZeroRight => bin_parts(&w.before, BinOp::BitOr).filter(|(_, r)| is_int(r, 0)).map(|(l, _)| (l, true)),
+        RewriteRule::AndAllOnesRight => bin_parts(&w.before, BinOp::BitAnd).filter(|(_, r)| is_int(r, -1)).map(|(l, _)| (l, true)),
+        RewriteRule::DivOneRight => bin_parts(&w.before, BinOp::Div).filter(|(_, r)| is_int(r, 1)).map(|(l, _)| (l, true)),
         _ => None,
     };
     if let Some((x, int_rule)) = kept {
         if !expr_eq(&w.after, x) { return deny(WD::PatternMismatch); }
         let typed = if int_rule { int_typed(x, func) } else { bool_typed(x, func) };
         return if typed { WV::Accept } else { deny(WD::OperandType) };
+    }
+    // mul_neg_one_right/left: x * -1 -> -x. Mul and Neg both wrap
+    // (wrapping_mul / wrapping_neg), so the identity holds for every int
+    // x including i64::MIN; kept-once like mul_one.
+    if matches!(rule, RewriteRule::MulNegOneRight | RewriteRule::MulNegOneLeft) {
+        let x = match rule {
+            RewriteRule::MulNegOneRight => bin_parts(&w.before, BinOp::Mul).filter(|(_, r)| is_int(r, -1)).map(|(l, _)| l),
+            _ => bin_parts(&w.before, BinOp::Mul).filter(|(l, _)| is_int(l, -1)).map(|(_, r)| r),
+        };
+        let Some(x) = x else { return deny(WD::PatternMismatch) };
+        let neg_x = SirExpr::Unary { op: UnaryOp::Neg, expr: Box::new(x.clone()) };
+        if !expr_eq(&w.after, &neg_x) { return deny(WD::PatternMismatch); }
+        return if int_typed(x, func) { WV::Accept } else { deny(WD::OperandType) };
+    }
+    // mul_pow2_shift: x * 2^k -> x << k (either const side, k >= 0).
+    // Wrapping equality holds for every int x and every positive i64
+    // power of two (shift amount <= 62), so this is a kept-once rule;
+    // the expected shift is recomputed here, not trusted from the site.
+    if rule == RewriteRule::MulPow2Shift {
+        let extracted = bin_parts(&w.before, BinOp::Mul).and_then(|(l, r)| match (l, r) {
+            (SirExpr::Int(k), x) | (x, SirExpr::Int(k)) if *k > 0 && (*k as u64).is_power_of_two() => {
+                Some((x, (*k as u64).trailing_zeros() as i64))
+            }
+            _ => None,
+        });
+        let Some((x, sh)) = extracted else { return deny(WD::PatternMismatch) };
+        let expected = SirExpr::Binary {
+            op: BinOp::Shl,
+            lhs: Box::new(x.clone()),
+            rhs: Box::new(SirExpr::Int(sh)),
+            lhs_iv: crate::ast::Interval::full_i64(),
+            rhs_iv: crate::ast::Interval::full_i64(),
+        };
+        if !expr_eq(&w.after, &expected) { return deny(WD::PatternMismatch); }
+        return if int_typed(x, func) { WV::Accept } else { deny(WD::OperandType) };
     }
     // Dropped-operand rules: x * 0 -> 0 (either side), x ^ x -> 0.
     let dropped: Option<&SirExpr> = match rule {
