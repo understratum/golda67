@@ -623,3 +623,9 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   Диагноз exit=102 назначен агенту 1 (хелперы page-mapping/syscall-номера/
   путь возврата main) после его групп схем. process-native ждёт merge
   свежего main агентом 6 в PR #165 (main уже с #175).
+- 2026-12-25: снапшот прогресса Px №3 (после мержа #173/#174/#175/
+  #176/#177/#178 и QEMU tier-1 PASS): сделано ~54% (осталось ~46%).
+  P0 ~97%, P1 ~68%, P2 ~42%, P3 ~32%, P4 ~37%, P5 ~16%, P6 ~82%,
+  P7 ~72%, P8 ~8%, P9 ~48%, P10 ~7%. Проекция после текущих пакетов
+  (A1 группы+RISC-V Lea+page_mapping-фикс, A2 S3b+S4, A3 Phase3 budgets,
+  A4 statement hooks+PhaseE, A6 process-доказательство): ~65%.
