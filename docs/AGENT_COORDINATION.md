@@ -608,3 +608,11 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   по его дизайн-доку с дефолтами координатора в центральных константах;
   Phase 4 (whole-program/opt/codegen) — позже срезом по зонам агентов.
   P5 design-only до стабильности P2-P4.
+- 2026-12-25: PR #175 агента 4 СМЕРЖЕН в main (b1fb511):
+  wiring-срез (Policy default Legacy + Certified opt-in, admit_*,
+  счётчики, Phase E backstop), process round 2 (runtime arg-slot фикс
+  CreateProcessW + абсолютный путь в тесте) и фаза 5 (76 = усечение
+  exit-code; 332 по stdout). Конфликт lib.rs с #173 разрешён агентом 4
+  сохранением обеих сторон, CI 3/3 зелёный. Агент 6: merge main в #165
+  даёт финальное доказательство process-native. Агент 4: следующий
+  пакет — statement-rule hooks + dual-engine Phase E.
