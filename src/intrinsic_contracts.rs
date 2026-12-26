@@ -861,6 +861,213 @@ impl StdFn {
     }
 }
 
+/// Explicit schema for the string/slice/array group (P1 slice 3).
+///
+/// Operands are checked against `operands` (positional, after `arity`). `pure` is
+/// `false` when the member mutates memory reachable from `writes_operand0`.
+/// `cross_target` is `true` only where an AArch64/RISC-V lowering exists; every
+/// other member is rejected for cross targets with a named E0902.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct GroupSchema {
+    pub arity: Arity,
+    pub operands: &'static [ArgKind],
+    pub result: ResultKind,
+    pub pure: bool,
+    pub writes_operand0: bool,
+    pub cross_target: bool,
+    /// `false`: no native x86-64 lowering exists; the verifier rejects with E0902.
+    pub x86_native: bool,
+}
+
+/// Members of the string/slice/array group. Every variant of this family
+/// is listed by `group_schema`; anything else returns `None` (fail-closed).
+pub(crate) const STR_SLICE_ARRAY_FAMILIES: &[&str] = &[
+    "StrEq", "StrEqIgnoreCase", "StrStartsWith", "StrEndsWith", "StrContains", "StrFind",
+    "StrByteAt", "StrCountByte", "StrSlice", "StrTrim", "StrHash64", "StrParseInt", "StrParseFloat",
+    "SliceFromBuf", "SliceFromArray", "SliceGet", "SliceSet", "SliceLen", "SliceSum", "SliceSubslice",
+    "ArrayContains", "ArrayCount", "ArraySum", "ArrayMin", "ArrayMax", "ArraySort", "ArrayReverse",
+    "BinarySearch", "DotProduct",
+];
+
+impl StdFn {
+    /// Fail-closed: `None` means the variant is outside the string/slice/array group.
+    pub fn group_schema(self) -> Option<GroupSchema> {
+        use ArgKind as A;
+        use ResultKind as R;
+        use StdFn::*;
+        let mk = |arity: Arity, operands: &'static [ArgKind], result: ResultKind, writes: bool, cross: bool| {
+            Some(GroupSchema {
+                arity,
+                operands,
+                result,
+                pure: !writes && self.is_pure(),
+                writes_operand0: writes,
+                cross_target: cross,
+                x86_native: !matches!(self, ArrayContains | ArrayCount | ArraySort | ArrayReverse | BinarySearch),
+            })
+        };
+        match self {
+            StrEq | StrEqIgnoreCase | StrStartsWith | StrEndsWith | StrContains =>
+                mk(Arity::Exact(2), &[A::Str, A::Str], R::Bool, false, false),
+            StrFind => mk(Arity::Exact(2), &[A::Str, A::Str], R::Int, false, false),
+            StrByteAt | StrCountByte => mk(Arity::Exact(2), &[A::Str, A::Int], R::Int, false, false),
+            StrSlice => mk(Arity::Exact(3), &[A::Str, A::Int, A::Int], R::Str, false, false),
+            StrTrim => mk(Arity::Exact(1), &[A::Str], R::Str, false, false),
+            StrHash64 => mk(Arity::Exact(1), &[A::Str], R::Int, false, false),
+            StrParseInt => mk(Arity::OneOf(1, 2), &[A::Str, A::Int], R::Int, false, false),
+            StrParseFloat => mk(Arity::Exact(1), &[A::Str], R::Float, false, false),
+            SliceFromBuf => mk(Arity::Exact(2), &[A::Owned, A::Int], R::Slice, false, false),
+            SliceFromArray => mk(Arity::Exact(2), &[A::Array, A::Int], R::Slice, false, true),
+            SliceGet { elem_size, is_f32, .. } => mk(
+                Arity::Exact(2),
+                &[A::Slice, A::Int],
+                if is_f32 { R::Float } else { R::Int },
+                false,
+                elem_size == 8,
+            ),
+            SliceSet { .. } => mk(Arity::Exact(3), &[A::Slice, A::Int, A::Word], R::Void, true, false),
+            SliceLen => mk(Arity::Exact(1), &[A::Slice], R::Int, false, false),
+            SliceSum { .. } => mk(Arity::Exact(1), &[A::Slice], R::Int, false, false),
+            SliceSubslice { .. } => mk(Arity::Exact(3), &[A::Slice, A::Int, A::Int], R::Slice, false, false),
+            ArrayContains => mk(Arity::Exact(2), &[A::Array, A::Any], R::Bool, false, false),
+            ArrayCount | BinarySearch => mk(Arity::Exact(2), &[A::Array, A::Any], R::Int, false, false),
+            ArraySum | ArrayMin | ArrayMax => mk(Arity::Exact(1), &[A::ArrayOrSlice], R::Int, false, false),
+            ArraySort | ArrayReverse => mk(Arity::Exact(1), &[A::Array], R::Void, true, false),
+            DotProduct => mk(Arity::Exact(2), &[A::Array, A::Array], R::Int, false, false),
+            _ => None,
+        }
+    }
+
+    /// Element shape of slice members: lanes are 1, 2, 4 or 8 bytes; the logical
+    /// width `bits` is 1..=8*elem_size (a narrow BitInt lane such as `u23` in a
+    /// 4-byte lane is valid: values are stored masked); `f32` lanes are exactly 4 bytes.
+    /// Anything else is rejected (ABI int64 words).
+    pub fn slice_element_shape_ok(self) -> bool {
+        let lane_ok = |elem_size: u8, bits: u8| {
+            matches!(elem_size, 1 | 2 | 4 | 8) && (1..=elem_size.saturating_mul(8)).contains(&bits)
+        };
+        match self {
+            StdFn::SliceGet { elem_size, bits, is_f32, .. } => {
+                lane_ok(elem_size, bits) && (!is_f32 || elem_size == 4)
+            }
+            StdFn::SliceSet { elem_size, is_f32 } => {
+                matches!(elem_size, 1 | 2 | 4 | 8) && (!is_f32 || elem_size == 4)
+            }
+            StdFn::SliceSum { elem_size, bits, .. } => lane_ok(elem_size, bits),
+            _ => true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod str_slice_array_schema_tests {
+    use super::*;
+
+    fn family(func: StdFn) -> String {
+        format!("{func:?}").chars().take_while(|c| c.is_ascii_alphanumeric()).collect()
+    }
+
+    #[test]
+    fn every_listed_family_has_a_variant_in_all_and_every_group_variant_has_a_schema() {
+        for name in STR_SLICE_ARRAY_FAMILIES {
+            assert!(
+                ALL.iter().any(|f| family(*f) == *name),
+                "family {name} has no variant in ALL"
+            );
+        }
+        let mut covered = 0usize;
+        for &func in ALL {
+            let in_family = STR_SLICE_ARRAY_FAMILIES.contains(&family(func).as_str());
+            assert_eq!(
+                func.group_schema().is_some(),
+                in_family,
+                "{func:?}: schema presence must match family membership"
+            );
+            if in_family {
+                covered += 1;
+            }
+        }
+        assert!(covered >= STR_SLICE_ARRAY_FAMILIES.len());
+    }
+
+    #[test]
+    fn group_schema_agrees_with_arity_and_signature() {
+        for &func in ALL {
+            let Some(s) = func.group_schema() else { continue };
+            assert_eq!(s.arity, func.sir_arity(), "{func:?} arity");
+            assert_eq!(s.operands, func.signature().arguments, "{func:?} operands");
+            assert_eq!(s.result, func.signature().result, "{func:?} result");
+            assert!(s.operands.len() >= 1, "{func:?}");
+        }
+    }
+
+    #[test]
+    fn purity_is_false_exactly_for_mutating_members() {
+        for &func in ALL {
+            let Some(s) = func.group_schema() else { continue };
+            assert_eq!(s.pure, !s.writes_operand0 && func.is_pure(), "{func:?}");
+            if s.writes_operand0 {
+                assert!(
+                    matches!(func, StdFn::SliceSet { .. } | StdFn::ArraySort | StdFn::ArrayReverse),
+                    "{func:?} writes its first operand"
+                );
+                assert!(!s.pure, "{func:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn cross_target_members_are_exactly_the_lowered_ones() {
+        // AArch64 lowers SliceFromArray and SliceGet(8-byte); RISC-V lowers SliceGet(8-byte)
+        // and SliceFromArray only with local array storage (checked at SIR level in tests).
+        for &func in ALL {
+            let Some(s) = func.group_schema() else { continue };
+            let expected = matches!(
+                func,
+                StdFn::SliceFromArray | StdFn::SliceGet { elem_size: 8, .. }
+            );
+            assert_eq!(s.cross_target, expected, "{func:?}");
+        }
+    }
+
+    #[test]
+    fn x86_native_is_false_exactly_for_unimplemented_array_members() {
+        for &func in ALL {
+            let Some(s) = func.group_schema() else { continue };
+            let expected = !matches!(
+                func,
+                StdFn::ArrayContains | StdFn::ArrayCount | StdFn::ArraySort | StdFn::ArrayReverse | StdFn::BinarySearch
+            );
+            assert_eq!(s.x86_native, expected, "{func:?}");
+        }
+    }
+
+    #[test]
+    fn non_members_have_no_group_schema() {
+        for func in [StdFn::Abs, StdFn::Min, StdFn::Clamp, StdFn::Popcnt, StdFn::Print, StdFn::MulHi64] {
+            assert!(func.group_schema().is_none(), "{func:?}");
+        }
+    }
+
+    #[test]
+    fn slice_element_shape_rejects_widths_outside_int64_lanes() {
+        let get = |elem_size, bits, is_f32| StdFn::SliceGet { elem_size, signed: true, bits, is_f32 };
+        assert!(get(8, 64, false).slice_element_shape_ok());
+        assert!(get(1, 8, false).slice_element_shape_ok());
+        assert!(get(2, 16, false).slice_element_shape_ok());
+        assert!(get(4, 32, true).slice_element_shape_ok());
+        assert!(!get(3, 24, false).slice_element_shape_ok(), "3-byte lanes");
+        assert!(get(4, 23, false).slice_element_shape_ok(), "u23 in a 4-byte lane is valid");
+        assert!(!get(8, 0, false).slice_element_shape_ok(), "zero width");
+        assert!(!get(4, 33, false).slice_element_shape_ok(), "bits wider than the lane");
+        assert!(!get(8, 64, true).slice_element_shape_ok(), "f32 lanes are 4 bytes");
+        assert!(StdFn::SliceSet { elem_size: 4, is_f32: true }.slice_element_shape_ok());
+        assert!(!StdFn::SliceSet { elem_size: 16, is_f32: false }.slice_element_shape_ok());
+        assert!(!StdFn::SliceSum { elem_size: 5, signed: false, bits: 40 }.slice_element_shape_ok());
+        assert!(StdFn::SliceSum { elem_size: 4, signed: false, bits: 23 }.slice_element_shape_ok());
+    }
+}
+
 #[cfg(test)]
 mod scalar_schema_tests {
     use super::*;
