@@ -482,3 +482,14 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   CI зелёный. PR #170 СМЕРЖЕН в main (88eba4c). Следующий
   пакет агента 4: интеграция capsule-вердиктов + корпусный differential
   P6 (tree/VM/native), %-кейс — по сигналу о фиксе агента 2.
+- 2026-12-25: агент 6 сдал фазы 4-7 P9 (коммиты 8b31818/3471900/
+  6d15e64; PR #165: qemu-targets fail, process-native fail, остальные
+  зелёные). Факты: механизм failure-tail комментариев РАБОТАЕТ (run 4-8:
+  всё тот же success-O0-normal exit 101 — относительный путь не помог);
+  cross_add_mul CLI-сборка падает E0902 на дефолтном O3 (тест-доказательство
+  было O0), page_mapping собирается на обоих таргетах, QEMU не запускался
+  (workflow умирает на первом билде). Решения: A6 перестраивает workflow
+  (matrix по таргетам, page_mapping первым, cross_add_mul с -O0); A4 —
+  process-native round 2 (абсолютный путь + прямой запуск child в тесте +
+  stdout в ассерт); E0902-на-O3 для cross поставлен в очередь агенту 1
+  после BitInt-гейта.
