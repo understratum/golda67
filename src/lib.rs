@@ -25,6 +25,7 @@ pub mod loop_nest;
 pub mod multiversion;
 pub mod pe64;
 pub mod pgo_branch;
+pub mod process_budget;
 pub mod regalloc;
 pub mod scev;
 pub mod span;
@@ -68,6 +69,7 @@ pub mod ssa_opt;
 pub mod std_catalog;
 pub mod stdlib;
 pub mod intrinsic_contracts;
+pub mod input_budgets;
 pub mod stoke;
 pub mod supercompile;
 pub mod superopt;
@@ -90,6 +92,10 @@ use cpu::CpuFeatures;
 use diag::Diagnostic;
 use frontend::SinglePassCompiler;
 use span::SourceFile;
+use input_budgets::{
+    read_string as read_bounded_string, ReadError, GLD_FILE_MAX_BYTES,
+    IMPORT_AGGREGATE_MAX_BYTES, IMPORT_MAX_DEPTH, IMPORT_MAX_MODULES,
+};
 
 pub struct BuildArtifact {
     pub bytes: Vec<u8>,
@@ -234,16 +240,170 @@ pub fn compile_file_to_path_with_cpu(
     compile_file_to_path_with_options(input_path, output_path, target, cpu, tier, None)
 }
 
+pub fn read_gld_source(path: &Path) -> Result<String, String> {
+    read_bounded_string(path, GLD_FILE_MAX_BYTES).map_err(|error| {
+        let detail = match error {
+            ReadError::TooLarge => {
+                format!("file exceeds the {GLD_FILE_MAX_BYTES} byte limit")
+            }
+            ReadError::Io(error) => error.to_string(),
+        };
+        format!("failed to read `{}`: {detail}", path.display())
+    })
+}
+
+#[derive(Clone, Copy)]
+struct ImportLimits {
+    file_bytes: u64,
+    source_bytes: u64,
+    output_bytes: u64,
+    modules: usize,
+    depth: usize,
+}
+
+impl Default for ImportLimits {
+    fn default() -> Self {
+        Self {
+            file_bytes: GLD_FILE_MAX_BYTES,
+            source_bytes: IMPORT_AGGREGATE_MAX_BYTES,
+            output_bytes: IMPORT_AGGREGATE_MAX_BYTES,
+            modules: IMPORT_MAX_MODULES,
+            depth: IMPORT_MAX_DEPTH,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ImportState {
+    modules: usize,
+    source_bytes: u64,
+    output_bytes: u64,
+    limits: ImportLimits,
+}
+
+impl ImportState {
+    fn check_module(&self, depth: usize) -> Result<(), String> {
+        if depth > self.limits.depth {
+            return Err(format!(
+                "import depth exceeds the {} limit",
+                self.limits.depth
+            ));
+        }
+        if self.modules >= self.limits.modules {
+            return Err(format!(
+                "import module count exceeds the {} limit",
+                self.limits.modules
+            ));
+        }
+        Ok(())
+    }
+
+    fn register_module(&mut self, source_len: usize, depth: usize) -> Result<(), String> {
+        self.check_module(depth)?;
+        let source_bytes = self
+            .source_bytes
+            .checked_add(source_len as u64)
+            .ok_or_else(|| "import source byte count overflow".to_string())?;
+        if source_bytes > self.limits.source_bytes {
+            return Err(format!(
+                "aggregate import source exceeds the {} byte limit",
+                self.limits.source_bytes
+            ));
+        }
+        self.modules += 1;
+        self.source_bytes = source_bytes;
+        Ok(())
+    }
+
+    fn append(&mut self, out: &mut String, text: &str) -> Result<(), String> {
+        let output_bytes = self
+            .output_bytes
+            .checked_add(text.len() as u64)
+            .ok_or_else(|| "bundled import byte count overflow".to_string())?;
+        if output_bytes > self.limits.output_bytes {
+            return Err(format!(
+                "bundled import output exceeds the {} byte limit",
+                self.limits.output_bytes
+            ));
+        }
+        out.push_str(text);
+        self.output_bytes = output_bytes;
+        Ok(())
+    }
+}
+
+fn read_imported_source(
+    path: &Path,
+    max_bytes: u64,
+    file_bytes: u64,
+    aggregate_bytes: u64,
+) -> Result<String, String> {
+    read_bounded_string(path, max_bytes).map_err(|error| {
+        let detail = match error {
+            ReadError::TooLarge if max_bytes < file_bytes => {
+                format!("aggregate import source exceeds the {aggregate_bytes} byte limit")
+            }
+            ReadError::TooLarge => format!("file exceeds the {file_bytes} byte limit"),
+            ReadError::Io(error) => error.to_string(),
+        };
+        format!(
+            "failed to read imported module `{}`: {detail}",
+            path.display()
+        )
+    })
+}
+
 fn bundle_local_imports(
     entry_path: &Path,
     raw_src: &str,
     visited: &mut std::collections::HashSet<std::path::PathBuf>,
 ) -> Result<String, String> {
+    bundle_local_imports_with_limits(
+        entry_path,
+        raw_src,
+        visited,
+        ImportLimits::default(),
+    )
+}
+
+fn bundle_local_imports_with_limits(
+    entry_path: &Path,
+    raw_src: &str,
+    visited: &mut std::collections::HashSet<std::path::PathBuf>,
+    limits: ImportLimits,
+) -> Result<String, String> {
+    if raw_src.len() as u64 > limits.file_bytes {
+        return Err(format!("file exceeds the {} byte limit", limits.file_bytes));
+    }
+    let mut state = ImportState {
+        limits,
+        ..ImportState::default()
+    };
+    state.register_module(raw_src.len(), 0)?;
+    let mut out = String::new();
+    bundle_local_imports_inner(
+        entry_path,
+        raw_src,
+        visited,
+        0,
+        &mut state,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+fn bundle_local_imports_inner(
+    entry_path: &Path,
+    raw_src: &str,
+    visited: &mut std::collections::HashSet<std::path::PathBuf>,
+    depth: usize,
+    state: &mut ImportState,
+    out: &mut String,
+) -> Result<(), String> {
     if let Ok(canon) = entry_path.canonicalize() {
         visited.insert(canon);
     }
     let base_dir = entry_path.parent().unwrap_or_else(|| Path::new("."));
-    let mut out = String::with_capacity(raw_src.len());
     for line in raw_src.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("import ") {
@@ -269,20 +429,41 @@ fn bundle_local_imports(
                 if cand.is_file() {
                     let canon = cand.canonicalize().unwrap_or_else(|_| cand.clone());
                     if !visited.contains(&canon) {
-                        let sub_src = fs::read_to_string(&cand)
-                            .map_err(|e| format!("failed to read imported module `{}`: {e}", cand.display()))?;
-                        let expanded = bundle_local_imports(&cand, &sub_src, visited)?;
-                        out.push_str(&expanded);
-                        out.push('\n');
+                        let next_depth = depth
+                            .checked_add(1)
+                            .ok_or_else(|| "import depth overflow".to_string())?;
+                        // Check count and depth before reading the next file.
+                        state.check_module(next_depth)?;
+                        let limits = state.limits;
+                        let remaining = limits
+                            .source_bytes
+                            .saturating_sub(state.source_bytes);
+                        let max_bytes = limits.file_bytes.min(remaining);
+                        let sub_src = read_imported_source(
+                            &cand,
+                            max_bytes,
+                            limits.file_bytes,
+                            limits.source_bytes,
+                        )?;
+                        state.register_module(sub_src.len(), next_depth)?;
+                        bundle_local_imports_inner(
+                            &cand,
+                            &sub_src,
+                            visited,
+                            next_depth,
+                            state,
+                            out,
+                        )?;
+                        state.append(out, "\n")?;
                     }
                     continue;
                 }
             }
         }
-        out.push_str(line);
-        out.push('\n');
+        state.append(out, line)?;
+        state.append(out, "\n")?;
     }
-    Ok(out)
+    Ok(())
 }
 
 pub fn compile_file_with_options(
@@ -292,8 +473,7 @@ pub fn compile_file_with_options(
     tier: OptTier,
     pgo_weights: Option<&HashMap<String, u64>>,
 ) -> Result<BuildArtifact, String> {
-    let raw_src = fs::read_to_string(input_path)
-        .map_err(|e| format!("failed to read `{}`: {e}", input_path.display()))?;
+    let raw_src = read_gld_source(input_path)?;
     let mut visited = std::collections::HashSet::new();
     let src = bundle_local_imports(input_path, &raw_src, &mut visited)?;
     let sf = SourceFile::new(input_path.display().to_string(), src.clone());
@@ -329,8 +509,7 @@ pub fn compile_file_to_path_with_symbols(
     pgo_weights: Option<&HashMap<String, u64>>,
     emit_symbols: bool,
 ) -> Result<BuildArtifact, String> {
-    let raw_src = fs::read_to_string(input_path)
-        .map_err(|e| format!("failed to read `{}`: {e}", input_path.display()))?;
+    let raw_src = read_gld_source(input_path)?;
     let mut visited = std::collections::HashSet::new();
     let src = bundle_local_imports(input_path, &raw_src, &mut visited)?;
     let sf = SourceFile::new(input_path.display().to_string(), src.clone());
@@ -363,8 +542,7 @@ pub fn disassemble_file(
     tier: OptTier,
     filter_fn: Option<&str>,
 ) -> Result<String, String> {
-    let raw_src = fs::read_to_string(input_path)
-        .map_err(|e| format!("failed to read `{}`: {e}", input_path.display()))?;
+    let raw_src = read_gld_source(input_path)?;
     let mut visited = std::collections::HashSet::new();
     let src = bundle_local_imports(input_path, &raw_src, &mut visited)?;
     let sf = SourceFile::new(input_path.display().to_string(), src.clone());
@@ -411,8 +589,7 @@ pub fn compile_tests_file_to_path(
     tier: OptTier,
     filter: Option<&str>,
 ) -> Result<BuildArtifact, String> {
-    let raw_src = fs::read_to_string(input_path)
-        .map_err(|e| format!("failed to read `{}`: {e}", input_path.display()))?;
+    let raw_src = read_gld_source(input_path)?;
     let mut visited = std::collections::HashSet::new();
     let src = bundle_local_imports(input_path, &raw_src, &mut visited)?;
     let sf = SourceFile::new(input_path.display().to_string(), src.clone());
@@ -436,4 +613,220 @@ pub fn compile_tests_file_to_path(
     }
 
     Ok(artifact)
+}
+
+#[cfg(test)]
+mod import_budget_tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "golda_import_budget_{}_{}",
+                std::process::id(),
+                NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn limits(source_bytes: u64, output_bytes: u64, modules: usize, depth: usize) -> ImportLimits {
+        ImportLimits {
+            file_bytes: 1024,
+            source_bytes,
+            output_bytes,
+            modules,
+            depth,
+        }
+    }
+
+    fn bundle(
+        entry: &Path,
+        raw: &str,
+        limits: ImportLimits,
+    ) -> Result<String, String> {
+        bundle_local_imports_with_limits(entry, raw, &mut HashSet::new(), limits)
+    }
+
+    // This is the pre-Phase-2 algorithm, retained only as a test oracle.
+    fn reference_bundle(
+        entry_path: &Path,
+        raw_src: &str,
+        visited: &mut HashSet<PathBuf>,
+    ) -> String {
+        if let Ok(canon) = entry_path.canonicalize() {
+            visited.insert(canon);
+        }
+        let base_dir = entry_path.parent().unwrap_or_else(|| Path::new("."));
+        let mut out = String::with_capacity(raw_src.len());
+        for line in raw_src.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("import ") {
+                let raw_spec = rest.trim().trim_end_matches(';').trim();
+                let unquoted = raw_spec
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(raw_spec);
+                let mod_spec = unquoted.strip_suffix(".gld").unwrap_or(unquoted);
+                if !mod_spec.is_empty()
+                    && !mod_spec.starts_with("std.")
+                    && mod_spec != "std"
+                    && mod_spec
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'/')
+                {
+                    let rel_file = if mod_spec.contains('/') {
+                        format!("{mod_spec}.gld")
+                    } else {
+                        format!("{}.gld", mod_spec.replace('.', "/"))
+                    };
+                    let cand = base_dir.join(&rel_file);
+                    if cand.is_file() {
+                        let canon = cand.canonicalize().unwrap_or_else(|_| cand.clone());
+                        if !visited.contains(&canon) {
+                            let sub_src = std::fs::read_to_string(&cand).unwrap();
+                            let expanded = reference_bundle(&cand, &sub_src, visited);
+                            out.push_str(&expanded);
+                            out.push('\n');
+                        }
+                        continue;
+                    }
+                }
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn default_limits_come_from_the_central_budget_module() {
+        let limits = ImportLimits::default();
+        assert_eq!(limits.file_bytes, GLD_FILE_MAX_BYTES);
+        assert_eq!(limits.source_bytes, IMPORT_AGGREGATE_MAX_BYTES);
+        assert_eq!(limits.output_bytes, IMPORT_AGGREGATE_MAX_BYTES);
+        assert_eq!(limits.modules, IMPORT_MAX_MODULES);
+        assert_eq!(limits.depth, IMPORT_MAX_DEPTH);
+    }
+
+    #[test]
+    fn recursive_boundaries_are_exact() {
+        let dir = TempDir::new();
+        let entry = dir.0.join("entry.gld");
+        let raw = "import \"leaf\"\n";
+        let leaf = "// leaf\n";
+        std::fs::write(&entry, raw).unwrap();
+        std::fs::write(dir.0.join("leaf.gld"), leaf).unwrap();
+        let source_exact = (raw.len() + leaf.len()) as u64;
+        let output_exact = (leaf.len() + 1) as u64;
+
+        let exact = bundle(
+            &entry,
+            raw,
+            limits(source_exact, output_exact, 2, 1),
+        )
+        .unwrap();
+        assert_eq!(exact, "// leaf\n\n");
+
+        let count_over = bundle(&entry, raw, limits(source_exact, output_exact, 1, 1))
+            .unwrap_err();
+        assert!(count_over.contains("module count"), "{count_over}");
+
+        let depth_over = bundle(&entry, raw, limits(source_exact, output_exact, 2, 0))
+            .unwrap_err();
+        assert!(depth_over.contains("depth"), "{depth_over}");
+
+        let source_over = bundle(
+            &entry,
+            raw,
+            limits(source_exact - 1, output_exact, 2, 1),
+        )
+        .unwrap_err();
+        assert!(source_over.contains("aggregate import source"), "{source_over}");
+
+        let output_over = bundle(
+            &entry,
+            raw,
+            limits(source_exact, output_exact - 1, 2, 1),
+        )
+        .unwrap_err();
+        assert!(output_over.contains("bundled import output"), "{output_over}");
+    }
+
+    #[test]
+    fn shared_output_matches_the_original_cyclic_and_diamond_expansion() {
+        let dir = TempDir::new();
+        let entry = dir.0.join("entry.gld");
+        let raw = "entry before\nimport \"left\"\nimport \"right\"\nentry after\n";
+        std::fs::write(&entry, raw).unwrap();
+        std::fs::write(
+            dir.0.join("left.gld"),
+            "left before\nimport \"shared\"\nimport \"entry\"\nleft after\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.0.join("right.gld"),
+            "right before\nimport \"shared\"\nright after\n",
+        )
+        .unwrap();
+        std::fs::write(dir.0.join("shared.gld"), "shared\n").unwrap();
+
+        let expected = reference_bundle(&entry, raw, &mut HashSet::new());
+        let actual = bundle(
+            &entry,
+            raw,
+            limits(1024, 1024, 16, 16),
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn imported_file_limit_is_distinct_from_aggregate_limit() {
+        let dir = TempDir::new();
+        let entry = dir.0.join("entry.gld");
+        let raw = "import \"leaf\"\n";
+        std::fs::write(&entry, raw).unwrap();
+        std::fs::write(dir.0.join("leaf.gld"), "12345678901234567890").unwrap();
+
+        let error = bundle(
+            &entry,
+            raw,
+            ImportLimits {
+                file_bytes: 14,
+                ..limits(1024, 1024, 2, 1)
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("file exceeds the 14 byte limit"), "{error}");
+    }
+
+    #[test]
+    fn oversized_import_is_a_diagnostic() {
+        let dir = TempDir::new();
+        let entry = dir.0.join("entry.gld");
+        let raw = "import \"oversized\"\n";
+        std::fs::write(&entry, raw).unwrap();
+        let oversized = dir.0.join("oversized.gld");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(GLD_FILE_MAX_BYTES + 1).unwrap();
+
+        let error = bundle_local_imports(&entry, raw, &mut HashSet::new()).unwrap_err();
+        assert!(error.contains("failed to read imported module"), "{error}");
+        assert!(error.contains("byte limit"), "{error}");
+    }
 }

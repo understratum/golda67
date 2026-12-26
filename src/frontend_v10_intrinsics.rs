@@ -1,3 +1,48 @@
+use crate::input_budgets::{
+    EMBED_BYTES_MAX_BYTES as EMBED_BYTES_MAX_LEN, EMBED_BYTES_LIMIT_ERROR,
+};
+
+fn embed_bytes_io_error(path: &str, error: std::io::Error) -> String {
+    format!("cannot embed `{path}`: {error}")
+}
+
+fn read_embed_bytes_from<R: std::io::Read>(
+    path: &str,
+    file: R,
+    metadata_len: u64,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+
+    // Keep the metadata check in the bounded reader as well as in the caller.
+    // This makes the no-read guarantee explicit and testable with any reader.
+    if metadata_len > EMBED_BYTES_MAX_LEN {
+        return Err(EMBED_BYTES_LIMIT_ERROR.to_string());
+    }
+
+    let mut bytes = Vec::new();
+    file.take(EMBED_BYTES_MAX_LEN + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| embed_bytes_io_error(path, e))?;
+    // The metadata can be stale or describe a non-regular file. Never accept
+    // more than the limit even if the content grows after the first check.
+    if bytes.len() as u64 > EMBED_BYTES_MAX_LEN {
+        return Err(EMBED_BYTES_LIMIT_ERROR.to_string());
+    }
+    Ok(bytes)
+}
+
+fn read_embed_bytes(path: &str) -> Result<Vec<u8>, String> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|e| embed_bytes_io_error(path, e))?;
+    // Refuse an oversized regular file before opening or reading its contents.
+    if metadata.len() > EMBED_BYTES_MAX_LEN {
+        return Err(EMBED_BYTES_LIMIT_ERROR.to_string());
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|e| embed_bytes_io_error(path, e))?;
+    read_embed_bytes_from(path, file, metadata.len())
+}
+
 impl SinglePassCompiler {
     // Compile a tiny ordinary Golda helper once. All targets share the same SIR lowering.
     fn mega_helper(&mut self, key: &str, signature: &str, body: &str, args: Vec<ExprOut>, span: Span) -> Result<ExprOut, Diagnostic> {
@@ -164,9 +209,9 @@ impl SinglePassCompiler {
             }
             "embed_bytes" => {
                 let path = self.mega_ct_str(span)?;
-                let bytes = std::fs::read(&path).map_err(|e| Self::mega_error("E0404", format!("cannot embed `{path}`: {e}"), span))?;
+                let bytes = read_embed_bytes(&path)
+                    .map_err(|message| Self::mega_error("E0404", message, span))?;
                 if bytes.is_empty() { return Err(Self::mega_error("E0404", "Golda fixed arrays cannot be empty", span)); }
-                if bytes.len() > 1_048_576 { return Err(Self::mega_error("E0404", "@embed_bytes exceeds the 1 MiB compile-time limit", span)); }
                 let elem = Type::BitInt { signed: false, bits: 8 };
                 let ty = Type::Array(Box::new(elem), bytes.len());
                 let vals = bytes.iter().map(|b| ComptimeVal::Int(*b as i64)).collect::<Vec<_>>();
@@ -355,5 +400,74 @@ impl SinglePassCompiler {
             }
         };
         Ok(Some(out))
+    }
+}
+
+#[cfg(test)]
+mod embed_bytes_input_budget_tests {
+    use super::{
+        read_embed_bytes, read_embed_bytes_from, EMBED_BYTES_LIMIT_ERROR, EMBED_BYTES_MAX_LEN,
+    };
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempFile(PathBuf);
+
+    impl TempFile {
+        fn new(label: &str, len: u64) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "golda_embed_bytes_{label}_{}_{}",
+                std::process::id(),
+                NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+            ));
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_len(len).unwrap();
+            Self(path)
+        }
+
+        fn as_str(&self) -> &str {
+            self.0.to_str().unwrap()
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    struct PanicReader;
+
+    impl std::io::Read for PanicReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            panic!("oversized embed_bytes content was read")
+        }
+    }
+
+    #[test]
+    fn embed_bytes_accepts_exactly_one_mib() {
+        let file = TempFile::new("exact", EMBED_BYTES_MAX_LEN);
+        let bytes = read_embed_bytes(file.as_str()).unwrap();
+        assert_eq!(bytes.len(), EMBED_BYTES_MAX_LEN as usize);
+    }
+
+    #[test]
+    fn embed_bytes_rejects_one_mib_plus_one() {
+        let file = TempFile::new("over", EMBED_BYTES_MAX_LEN + 1);
+        let error = read_embed_bytes(file.as_str()).unwrap_err();
+        assert_eq!(error, EMBED_BYTES_LIMIT_ERROR);
+    }
+
+    #[test]
+    fn oversized_metadata_is_rejected_without_reading() {
+        let error = read_embed_bytes_from(
+            "oversized",
+            PanicReader,
+            EMBED_BYTES_MAX_LEN + 1,
+        )
+        .unwrap_err();
+        assert_eq!(error, EMBED_BYTES_LIMIT_ERROR);
     }
 }
