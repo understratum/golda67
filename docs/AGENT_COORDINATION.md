@@ -713,3 +713,16 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   только после мержа process-фикса A4; A5 — релизная подготовка O1
   (v0.1.0 checklist) + O2-харнесс дизайн + мержи срезов без relay
   каждой мелочи владельцу.
+- 2026-12-27: агент 4 закрыл фазы 0-2 PR #181 (head 70350a6: S6
+  superopt_stmts, S7 ssa_opt + фикс фрейма: dead_unread_store теперь
+  консультирует полный клон-снапшот входа вместо пустого
+  locals_only_view — дыра в своей же проводке поймана до мержа).
+  Проверено координатором: memory-native FAIL при 2/3 зелёных;
+  воспроизведено локально на head — фаза 0 добавила импорт
+  DuplicateHandle (cb 112->104, bInheritHandles, inheritable stdio),
+  KERNEL32_IMPORT_COUNT=33 обновлён, но windows_memory_tests.rs:77
+  хардкодит точный список импортов без него. РЕШЕНИЕ: дописать
+  "DuplicateHandle" в список (одна строка) + прогон всех шести
+  windows_* сьютов; #181 мержить только после зелёного memory-native.
+  Класс C (LEA/BMI/magic/egraph facility) гейт НЕ блокирует —
+  отдельный design-пакет после мержа #181.
