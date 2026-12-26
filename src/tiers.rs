@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::mem::size_of;
 use std::sync::Mutex;
 
 use crate::ast::{CompiledProgram, OptTier, SirFunc, StructDef, SuperoptReport};
@@ -20,11 +21,9 @@ use crate::cpu::CpuFeatures;
 // disk, so a bump is not needed today. It IS required for any change to the key's
 // field set or to pass semantics, and becomes critical once a persistent cache exists.
 const CACHE_SCHEMA: u32 = 2;
-#[derive(Default)]
-struct FunctionCache {
-    buckets: HashMap<u64, Vec<CacheEntry>>,
-    entries: usize,
-}
+const FUNCTION_CACHE_ENTRY_CAP: usize = 2048;
+const FUNCTION_CACHE_BYTE_CAP: usize = 64 * 1024 * 1024;
+
 struct CacheEntry {
     input: SirFunc,
     structs: Vec<StructDef>,
@@ -33,20 +32,333 @@ struct CacheEntry {
     output: SirFunc,
     report: SuperoptReport,
 }
+
+// The slot metadata is inline cache bookkeeping, not part of the exact key.
+struct CacheSlot {
+    id: u64,
+    bytes: usize,
+    entry: CacheEntry,
+}
+
+// Logical retained size is exactly
+//   size_of::<CacheSlot>() + heap(input) + heap(structs) + heap(cpu)
+//   + heap(output) + heap(report).
+// heap(String) is its capacity; heap(Vec<T>) is capacity * size_of::<T>()
+// plus the heap sizes of its elements; heap(Box<T>) is size_of::<T>() plus
+// heap(T); heap(Option<T>) is heap(T); tuples and structs sum their
+// heap-bearing fields. Thus inline metadata, every nested SIR/type, struct
+// metadata, CPU/profile strings, report notes, and payload Vec capacities are
+// included once. Cache HashMap/bucket-Vec allocations and allocator padding
+// are excluded; all size arithmetic is checked and overflow rejects insertion.
+struct RetainedSize(Option<usize>);
+impl RetainedSize {
+    fn new(bytes: usize) -> Self { Self(Some(bytes)) }
+    fn add(&mut self, bytes: usize) {
+        self.0 = self.0.and_then(|total| total.checked_add(bytes));
+    }
+    fn add_capacity<T>(&mut self, capacity: usize) {
+        match capacity.checked_mul(size_of::<T>()) {
+            Some(bytes) => self.add(bytes),
+            None => self.0 = None,
+        }
+    }
+    fn finish(self) -> Option<usize> { self.0 }
+}
+
+trait RetainedHeapSize {
+    fn retained_heap_size(&self, size: &mut RetainedSize);
+}
+impl RetainedHeapSize for String {
+    fn retained_heap_size(&self, size: &mut RetainedSize) { size.add(self.capacity()); }
+}
+impl<T: RetainedHeapSize> RetainedHeapSize for Vec<T> {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        size.add_capacity::<T>(self.capacity());
+        for item in self { item.retained_heap_size(size); }
+    }
+}
+impl<T: RetainedHeapSize> RetainedHeapSize for Box<T> {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        size.add(size_of::<T>());
+        (**self).retained_heap_size(size);
+    }
+}
+impl<T: RetainedHeapSize> RetainedHeapSize for Option<T> {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        if let Some(value) = self { value.retained_heap_size(size); }
+    }
+}
+impl<A: RetainedHeapSize, B: RetainedHeapSize> RetainedHeapSize for (A, B) {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        self.0.retained_heap_size(size);
+        self.1.retained_heap_size(size);
+    }
+}
+impl<A: RetainedHeapSize, B: RetainedHeapSize, C: RetainedHeapSize> RetainedHeapSize for (A, B, C) {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        self.0.retained_heap_size(size);
+        self.1.retained_heap_size(size);
+        self.2.retained_heap_size(size);
+    }
+}
+macro_rules! no_heap_size {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl RetainedHeapSize for $ty {
+            fn retained_heap_size(&self, _size: &mut RetainedSize) {}
+        }
+    )+};
+}
+no_heap_size!(bool, u8, u16, u32, u64, u128, i8, i16, i32, i64, i128, usize);
+
+impl RetainedHeapSize for crate::ast::Type {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        use crate::ast::Type;
+        match self {
+            Type::DeviceCap(name) | Type::IrqCap(name) | Type::Sret(name)
+            | Type::Struct(name) | Type::Enum(name) => name.retained_heap_size(size),
+            Type::Chan(inner, _) | Type::Future(inner, _) | Type::Ref(inner)
+            | Type::Array(inner, _) => inner.retained_heap_size(size),
+            Type::AbiWord { view, .. } => view.retained_heap_size(size),
+            Type::Slice { elem, .. } => elem.retained_heap_size(size),
+            Type::Int(_) | Type::BitInt { .. } | Type::Float(_) | Type::F32
+            | Type::I64x4 | Type::F64x4 | Type::Bool | Type::Str | Type::Void
+            | Type::OwnedBuf | Type::MappedPages | Type::ScopedFutexWord
+            | Type::ScopedFutexParticipant | Type::DmaBuf | Type::DmaInFlight => {}
+        }
+    }
+}
+
+impl RetainedHeapSize for crate::ast::SirExpr {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        use crate::ast::SirExpr;
+        match self {
+            SirExpr::Binary { lhs, rhs, .. } | SirExpr::FloatBin { lhs, rhs, .. } => {
+                lhs.retained_heap_size(size); rhs.retained_heap_size(size);
+            }
+            SirExpr::Rotl(a, b) | SirExpr::Rotr(a, b) | SirExpr::Min(a, b)
+            | SirExpr::Max(a, b) | SirExpr::AndNot(a, b) => {
+                a.retained_heap_size(size); b.retained_heap_size(size);
+            }
+            SirExpr::Fma { a, b, c } => {
+                a.retained_heap_size(size); b.retained_heap_size(size); c.retained_heap_size(size);
+            }
+            SirExpr::RuntimeDivMagic { dividend, divisor, .. } => {
+                dividend.retained_heap_size(size); divisor.retained_heap_size(size);
+            }
+            SirExpr::Unary { expr, .. } => expr.retained_heap_size(size),
+            SirExpr::Popcnt(expr) | SirExpr::Tzcnt(expr) | SirExpr::Lzcnt(expr)
+            | SirExpr::Bswap(expr) | SirExpr::Abs(expr) | SirExpr::Blsr(expr)
+            | SirExpr::Blsi(expr) => expr.retained_heap_size(size),
+            SirExpr::Clamp(a, b, c) => {
+                a.retained_heap_size(size); b.retained_heap_size(size); c.retained_heap_size(size);
+            }
+            SirExpr::Select { cond, then_val, else_val } => {
+                cond.retained_heap_size(size); then_val.retained_heap_size(size);
+                else_val.retained_heap_size(size);
+            }
+            SirExpr::ClosedFormLinearSum { start, end, .. } => {
+                start.retained_heap_size(size); end.retained_heap_size(size);
+            }
+            SirExpr::ClosedFormSquareSum { end } | SirExpr::ClosedFormXorZeroToN { end } => {
+                end.retained_heap_size(size);
+            }
+            SirExpr::Lea { base, index, .. } => {
+                base.retained_heap_size(size); index.retained_heap_size(size);
+            }
+            SirExpr::ArrayLit { elems, .. } => elems.retained_heap_size(size),
+            SirExpr::ArrayRepeat { val, .. } => val.retained_heap_size(size),
+            SirExpr::Index { idx, .. } => idx.retained_heap_size(size),
+            SirExpr::SafeGetOr { idx, fallback, .. } => {
+                idx.retained_heap_size(size); fallback.retained_heap_size(size);
+            }
+            SirExpr::StructLit { fields, .. } => fields.retained_heap_size(size),
+            SirExpr::Call { func_name, args } => {
+                func_name.retained_heap_size(size); args.retained_heap_size(size);
+            }
+            SirExpr::StdCall { args, .. } => args.retained_heap_size(size),
+            SirExpr::ParReduce { start, end, init, body_expr, .. } => {
+                start.retained_heap_size(size); end.retained_heap_size(size);
+                init.retained_heap_size(size); body_expr.retained_heap_size(size);
+            }
+            SirExpr::Int(_) | SirExpr::FloatBits(_) | SirExpr::Bool(_)
+            | SirExpr::StrId(_) | SirExpr::Var(_) | SirExpr::FieldLoad { .. }
+            | SirExpr::Await { .. } => {}
+        }
+    }
+}
+
+impl RetainedHeapSize for crate::ast::SirStmt {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        use crate::ast::SirStmt;
+        match self {
+            SirStmt::Let { init: expr, .. } | SirStmt::Assign { val: expr, .. }
+            | SirStmt::FieldAssign { val: expr, .. } | SirStmt::Expr(expr) => {
+                expr.retained_heap_size(size);
+            }
+            SirStmt::IndexAssign { idx, val, .. } => {
+                idx.retained_heap_size(size); val.retained_heap_size(size);
+            }
+            SirStmt::If { cond, then_body, else_body } => {
+                cond.retained_heap_size(size); then_body.retained_heap_size(size);
+                else_body.retained_heap_size(size);
+            }
+            SirStmt::While { cond, body } => {
+                cond.retained_heap_size(size); body.retained_heap_size(size);
+            }
+            SirStmt::ForRange { start, end, body, .. } => {
+                start.retained_heap_size(size); end.retained_heap_size(size);
+                body.retained_heap_size(size);
+            }
+            SirStmt::Switch { scrut, cases, default_body } => {
+                scrut.retained_heap_size(size); cases.retained_heap_size(size);
+                default_body.retained_heap_size(size);
+            }
+            SirStmt::Prefetch { idx, .. } => idx.retained_heap_size(size),
+            SirStmt::TailCallSelf { args } => args.retained_heap_size(size),
+            SirStmt::CfgGraph { blocks, .. } => blocks.retained_heap_size(size),
+            SirStmt::Return(expr) => expr.retained_heap_size(size),
+            SirStmt::SimdVecLoop { .. } | SirStmt::Break | SirStmt::Continue => {}
+        }
+    }
+}
+
+impl RetainedHeapSize for crate::ast::SirCfgBlock {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        self.stmts.retained_heap_size(size);
+        self.term.retained_heap_size(size);
+    }
+}
+impl RetainedHeapSize for crate::ast::SirCfgTerm {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        match self {
+            Self::Branch { cond, .. } => cond.retained_heap_size(size),
+            Self::Return(expr) => expr.retained_heap_size(size),
+            Self::Jump(_) | Self::ExitCfg => {}
+        }
+    }
+}
+impl RetainedHeapSize for crate::ast::LocalSlot {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        self.name.retained_heap_size(size);
+        self.ty.retained_heap_size(size);
+    }
+}
+impl RetainedHeapSize for SirFunc {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        self.name.retained_heap_size(size);
+        self.params.retained_heap_size(size);
+        self.ret_ty.retained_heap_size(size);
+        self.locals.retained_heap_size(size);
+        self.body.retained_heap_size(size);
+    }
+}
+impl RetainedHeapSize for StructDef {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        self.name.retained_heap_size(size);
+        self.fields.retained_heap_size(size);
+    }
+}
+impl RetainedHeapSize for CpuFeatures {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        self.profile_name.retained_heap_size(size);
+        self.model_name.retained_heap_size(size);
+        self.vendor.retained_heap_size(size);
+    }
+}
+impl RetainedHeapSize for SuperoptReport {
+    fn retained_heap_size(&self, size: &mut RetainedSize) { self.notes.retained_heap_size(size); }
+}
+impl RetainedHeapSize for CacheEntry {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        self.input.retained_heap_size(size);
+        self.structs.retained_heap_size(size);
+        self.cpu.retained_heap_size(size);
+        self.output.retained_heap_size(size);
+        self.report.retained_heap_size(size);
+    }
+}
+
+fn retained_entry_size(entry: &CacheEntry) -> Option<usize> {
+    let mut size = RetainedSize::new(size_of::<CacheSlot>());
+    entry.retained_heap_size(&mut size);
+    size.finish()
+}
+
+struct FunctionCache {
+    buckets: HashMap<u64, Vec<CacheSlot>>,
+    entries: usize,
+    retained_bytes: usize,
+    oldest: VecDeque<(u64, u64)>,
+    next_id: u64,
+    entry_cap: usize,
+    byte_cap: usize,
+}
+impl Default for FunctionCache {
+    fn default() -> Self {
+        Self {
+            buckets: HashMap::new(),
+            entries: 0,
+            retained_bytes: 0,
+            oldest: VecDeque::new(),
+            next_id: 0,
+            entry_cap: FUNCTION_CACHE_ENTRY_CAP,
+            byte_cap: FUNCTION_CACHE_BYTE_CAP,
+        }
+    }
+}
 impl FunctionCache {
+    #[cfg(test)]
+    fn with_limits(entry_cap: usize, byte_cap: usize) -> Self {
+        Self { entry_cap, byte_cap, ..Self::default() }
+    }
     fn lookup(&self, hash:u64, input:&SirFunc, structs:&[StructDef], tier:OptTier, cpu:&CpuFeatures)
         -> Option<(SirFunc,SuperoptReport)> {
-        self.buckets.get(&hash)?.iter().find(|e|
-            e.tier==tier && e.cpu==*cpu && e.structs==structs && e.input==*input)
-            .map(|e|(e.output.clone(),e.report.clone()))
+        self.buckets.get(&hash)?.iter().find(|slot|
+            slot.entry.tier==tier && slot.entry.cpu==*cpu
+            && slot.entry.structs==structs && slot.entry.input==*input)
+            .map(|slot|(slot.entry.output.clone(),slot.entry.report.clone()))
     }
-    /// Bounded at 2048 entries with no eviction. Past the bound, inserts are
-    /// dropped silently: this costs only a future miss. The caller always
-    /// returns the freshly computed function, so a refusal never changes output.
+    fn evict_oldest(&mut self) -> Option<()> {
+        let (hash, id) = *self.oldest.front()?;
+        let (index, bytes) = {
+            let bucket = self.buckets.get(&hash)?;
+            let index = bucket.iter().position(|slot| slot.id == id)?;
+            (index, bucket[index].bytes)
+        };
+        let retained_bytes = self.retained_bytes.checked_sub(bytes)?;
+        let entries = self.entries.checked_sub(1)?;
+        self.oldest.pop_front();
+        let empty = {
+            let bucket = self.buckets.get_mut(&hash).expect("oldest cache bucket disappeared");
+            bucket.remove(index);
+            bucket.is_empty()
+        };
+        self.retained_bytes = retained_bytes;
+        self.entries = entries;
+        if empty { self.buckets.remove(&hash); }
+        Some(())
+    }
+    /// Insert in FIFO order, evicting oldest slots until both caps fit. An
+    /// individually oversized entry is refused before mutation; the caller
+    /// always returns the freshly computed function, so refusal is only a miss.
     fn insert(&mut self, hash:u64, entry:CacheEntry) {
-        if self.entries>=2048 { return; }
-        self.buckets.entry(hash).or_default().push(entry);
-        self.entries+=1;
+        let Some(bytes) = retained_entry_size(&entry) else { return; };
+        if self.entry_cap == 0 || bytes > self.byte_cap { return; }
+        // Reject arithmetic overflow before evicting anything; never wrap.
+        if self.retained_bytes.checked_add(bytes).is_none() { return; }
+        let id = self.next_id;
+        let Some(next_id) = id.checked_add(1) else { return; };
+        let retained_bytes = loop {
+            let Some(total) = self.retained_bytes.checked_add(bytes) else { return; };
+            if self.entries < self.entry_cap && total <= self.byte_cap { break total; }
+            if self.evict_oldest().is_none() { return; }
+        };
+        let Some(entries) = self.entries.checked_add(1) else { return; };
+        self.buckets.entry(hash).or_default().push(CacheSlot { id, bytes, entry });
+        self.oldest.push_back((hash, id));
+        self.entries = entries;
+        self.retained_bytes = retained_bytes;
+        self.next_id = next_id;
     }
 }
 static INCREMENTAL_FUNC_CACHE: Mutex<Option<FunctionCache>> = Mutex::new(None);
@@ -563,15 +875,92 @@ mod cache_regressions {
         assert_ne!(fnv1a_hash_func(&f,&[],OptTier::O2,&cpu),fnv1a_hash_func(&moved,&[],OptTier::O2,&cpu));
     }
     #[test]
-    fn insert_is_bounded_and_refusal_is_only_a_miss() {
-        let f=input(); let cpu=CpuFeatures::baseline(); let mut cache=FunctionCache::default();
-        for i in 0..2048u64 { cache.insert(i,entry(&f,&[],&cpu)); }
-        assert_eq!(cache.entries,2048);
-        let mut extra=f.clone(); extra.name="overflow".into();
-        cache.insert(9999,entry(&extra,&[],&cpu));
-        assert_eq!(cache.entries,2048);
-        assert!(cache.lookup(9999,&extra,&[],OptTier::O2,&cpu).is_none());
-        assert!(cache.lookup(0,&f,&[],OptTier::O2,&cpu).is_some());
+    fn exact_byte_cap_fit_and_overflow_evicts_oldest() {
+        let f=input(); let cpu=CpuFeatures::baseline();
+        let make_entry=|| entry(&f,&[],&cpu);
+        let first_size=retained_entry_size(&make_entry()).unwrap();
+        let mut exact=FunctionCache::with_limits(8,first_size);
+        exact.insert(7,make_entry());
+        assert_eq!(exact.entries,1);
+        assert_eq!(exact.retained_bytes,first_size);
+        assert!(exact.lookup(7,&f,&[],OptTier::O2,&cpu).is_some());
+        // Two equal entries total exactly one byte over this cap. The oldest
+        // is evicted, while the new exact-fit-after-eviction entry is admitted.
+        let overflow_cap=first_size*2-1;
+        let mut cache=FunctionCache::with_limits(8,overflow_cap);
+        cache.insert(7,make_entry());
+        let mut second=make_entry(); second.tier=OptTier::O3;
+        assert_eq!(first_size*2,overflow_cap+1);
+        cache.insert(7,second);
+        assert_eq!(cache.entries,1);
+        assert_eq!(cache.retained_bytes,first_size);
+        assert!(cache.lookup(7,&f,&[],OptTier::O2,&cpu).is_none());
+        assert!(cache.lookup(7,&f,&[],OptTier::O3,&cpu).is_some());
+        assert_eq!(cache.oldest.len(),1);
+    }
+    #[test]
+    fn entry_cap_also_evicts_oldest() {
+        let f=input(); let cpu=CpuFeatures::baseline();
+        let first=entry(&f,&[],&cpu);
+        let mut second=entry(&f,&[],&cpu); second.tier=OptTier::O3;
+        let mut cache=FunctionCache::with_limits(1,usize::MAX);
+        cache.insert(7,first);
+        cache.insert(7,second);
+        assert_eq!(cache.entries,1);
+        assert!(cache.lookup(7,&f,&[],OptTier::O2,&cpu).is_none());
+        assert!(cache.lookup(7,&f,&[],OptTier::O3,&cpu).is_some());
+    }
+    #[test]
+    fn oversized_entry_refusal_preserves_existing_cache() {
+        let f=input(); let cpu=CpuFeatures::baseline();
+        let first=entry(&f,&[],&cpu);
+        let first_size=retained_entry_size(&first).unwrap();
+        let mut cache=FunctionCache::with_limits(8,first_size);
+        cache.insert(1,first);
+        let before=cache.retained_bytes;
+        let mut oversized=entry(&f,&[],&cpu);
+        oversized.input.name="x".repeat(first_size+1);
+        assert!(retained_entry_size(&oversized).unwrap()>first_size);
+        cache.insert(2,oversized);
+        assert_eq!(cache.entries,1);
+        assert_eq!(cache.retained_bytes,before);
+        assert!(cache.lookup(1,&f,&[],OptTier::O2,&cpu).is_some());
+        assert!(cache.lookup(2,&f,&[],OptTier::O2,&cpu).is_none());
+    }
+    #[test]
+    fn refused_entry_still_returns_fresh_compilation() {
+        let mut f=input(); f.name="b2_refusal_compilation".into();
+        let mut cpu=CpuFeatures::baseline(); cpu.profile_name="b2-refusal-test".into();
+        let previous={
+            let mut guard=INCREMENTAL_FUNC_CACHE.lock().unwrap();
+            guard.replace(FunctionCache::with_limits(1,1))
+        };
+        let first=optimize_single_function_cached(f.clone(),&[],OptTier::O0,&cpu);
+        let second=optimize_single_function_cached(f.clone(),&[],OptTier::O0,&cpu);
+        assert!(!first.2); assert!(!second.2);
+        assert_eq!(first.0,second.0);
+        *INCREMENTAL_FUNC_CACHE.lock().unwrap()=previous;
+    }
+    #[test]
+    fn retained_size_covers_nested_sir_and_report_notes() {
+        let f=input(); let cpu=CpuFeatures::baseline();
+        let base_size=retained_entry_size(&entry(&f,&[],&cpu)).unwrap();
+        let mut nested_f=f.clone();
+        nested_f.body.push(crate::ast::SirStmt::Expr(crate::ast::SirExpr::Call {
+            func_name:"nested".repeat(32),
+            args:vec![crate::ast::SirExpr::Int(1);4],
+        }));
+        assert!(retained_entry_size(&entry(&nested_f,&[],&cpu)).unwrap()>base_size);
+        let mut noted=entry(&f,&[],&cpu);
+        noted.report.notes.push("note".repeat(128));
+        assert!(retained_entry_size(&noted).unwrap()>base_size);
+    }
+    #[test]
+    fn retained_size_overflow_is_rejected() {
+        let mut size=RetainedSize::new(usize::MAX); size.add(1);
+        assert_eq!(size.finish(),None);
+        let mut size=RetainedSize::new(0); size.add_capacity::<u64>(usize::MAX);
+        assert_eq!(size.finish(),None);
     }
 }
 
