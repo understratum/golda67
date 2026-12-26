@@ -439,13 +439,13 @@ __rt_host_run:
     mov rcx, 14
     rep stosq
     mov DWORD PTR [rsp+248], 112
-    mov DWORD PTR [rsp+312], 0x100
+    mov DWORD PTR [rsp+308], 0x100
     mov rax, [rsp+224]
-    mov [rsp+336], rax
+    mov [rsp+328], rax
     mov rax, [rsp+232]
-    mov [rsp+344], rax
+    mov [rsp+336], rax
     mov rax, [rsp+240]
-    mov [rsp+352], rax
+    mov [rsp+344], rax
 
     # PROCESS_INFORMATION: 24 bytes, both handles closed after wait.
     xor rax, rax
@@ -457,12 +457,23 @@ __rt_host_run:
     xor r9d, r9d
     mov rcx, r12
     mov rdx, r13
+    mov rax, [rsp+64]
+    mov [rsp+384], rax
+    mov rax, [rsp+72]
+    mov [rsp+392], rax
     mov QWORD PTR [rsp+32], 0
+    mov QWORD PTR [rsp+40], 0
+    mov QWORD PTR [rsp+48], 0
+    mov QWORD PTR [rsp+56], 0
     lea rax, [rsp+248]
-    mov QWORD PTR [rsp+40], rax
+    mov QWORD PTR [rsp+64], rax
     lea rax, [rsp+360]
-    mov QWORD PTR [rsp+48], rax
+    mov QWORD PTR [rsp+72], rax
     WIN CreateProcessW
+    mov rax, [rsp+384]
+    mov [rsp+64], rax
+    mov rax, [rsp+392]
+    mov [rsp+72], rax
     test eax, eax
     jz .Lrun_create_error
 

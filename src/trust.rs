@@ -1069,11 +1069,75 @@ pub fn validate_translation_equivalence(
     unoptimized: &CompiledProgram,
     optimized: &CompiledProgram,
 ) -> Result<usize, String> {
+    validate_translation_equivalence_with_policy(unoptimized, optimized, Policy::Legacy)
+}
+
+/// Policy-aware Phase-E backstop. `Agree` passes under every policy and
+/// `Mismatch` fails under every policy. `Inconclusive` fails only under
+/// `Certified` (unknown = refuse); under `Legacy`/`Experimental` it
+/// keeps the historical `Ok(0)` (zero validated cases, build proceeds).
+pub fn validate_translation_equivalence_with_policy(
+    unoptimized: &CompiledProgram,
+    optimized: &CompiledProgram,
+    policy: Policy,
+) -> Result<usize, String> {
     use crate::reference_eval::{compare_call,Comparison};
     match compare_call(unoptimized,optimized,"main",&[],50_000) {
         Comparison::AgreeOnCase { .. }=>Ok(1),
         Comparison::Mismatch { baseline,candidate }=>Err(format!("bounded scalar translation mismatch: O0={baseline:?}, optimized={candidate:?}")),
+        Comparison::Inconclusive { .. } if policy.is_certified() =>
+            Err("bounded scalar translation inconclusive under certified policy (fuel/unsupported); refusing to admit optimized output".to_string()),
         Comparison::Inconclusive { .. }=>Ok(0),
+    }
+}
+
+/// Policy-aware Phase-E backstop on the DUAL-ENGINE capsule checker
+/// (`check_function_capsule`: tree oracle + bytecode VM, same case set
+/// as the former tree-only check -- one `main` case, no arguments,
+/// 50_000 fuel). Verdict mapping preserves the historical policy
+/// structure: hard denies (`CaseMismatch`, `EngineDisagreement`,
+/// signature/validity failures -- the optimized output or an oracle
+/// disagrees) fail under EVERY policy; `CaseInconclusive` fails only
+/// under `Certified` (unknown = refuse). Capsule counters are recorded
+/// in `report` via `admit_capsule` either way.
+pub fn validate_translation_capsule_with_policy(
+    unoptimized: &CompiledProgram,
+    optimized: &CompiledProgram,
+    policy: Policy,
+    report: &mut crate::ast::SuperoptReport,
+) -> Result<usize, String> {
+    use CapsuleDeny as CD;
+    let w = FunctionCapsuleWitness {
+        baseline: unoptimized.clone(),
+        candidate: optimized.clone(),
+        function: "main".to_string(),
+        cases: vec![CapsuleCase { arguments: Vec::new(), fuel: 50_000 }],
+    };
+    let verdict = check_function_capsule(&w);
+    let _ = admit_capsule(&verdict, policy, report);
+    match &verdict {
+        CapsuleVerdict::Accept { agreed } => Ok(*agreed),
+        CapsuleVerdict::Deny(deny) => match deny {
+            CD::CaseInconclusive { .. } | CD::NoCases => {
+                if policy.is_certified() {
+                    Err("bounded capsule translation inconclusive under certified policy (fuel/unsupported/engine prepare); refusing to admit optimized output".to_string())
+                } else {
+                    Ok(0)
+                }
+            }
+            CD::CaseMismatch { case } => Err(format!(
+                "bounded capsule translation mismatch on case {case}: optimized output disagrees with baseline"
+            )),
+            CD::EngineDisagreement { case } => Err(format!(
+                "oracle engine disagreement on case {case} (tree oracle vs bytecode VM); refusing optimized output"
+            )),
+            CD::SignatureMismatch => Err("bounded capsule: baseline/candidate signature mismatch".to_string()),
+            CD::UnknownFunction => Err("bounded capsule: `main` not found in baseline or candidate".to_string()),
+            CD::InvalidSir(code) => Err(format!("bounded capsule: invalid SIR in baseline or candidate ({code})")),
+            CD::InvalidRegion | CD::RegionNotClosed => {
+                Err("bounded capsule: invalid region witness (function capsule expected)".to_string())
+            }
+        },
     }
 }
 
@@ -1453,6 +1517,9 @@ fn int_typed(e: &SirExpr, func: &SirFunc) -> bool {
                 && int_typed(lhs, func) && int_typed(rhs, func),
         SirExpr::Select { cond, then_val, else_val } =>
             bool_typed(cond, func) && int_typed(then_val, func) && int_typed(else_val, func),
+        // LEA-fused address arithmetic is int-valued iff its parts are.
+        SirExpr::Lea { base, index, .. } =>
+            base.as_ref().map_or(true, |b| int_typed(b, func)) && int_typed(index, func),
         _ => false,
     }
 }
@@ -1486,6 +1553,13 @@ fn droppable(e: &SirExpr) -> Result<(), WitnessDeny> {
             droppable(lhs)?; droppable(rhs)
         }
         SirExpr::Select { cond, then_val, else_val } => { droppable(cond)?; droppable(then_val)?; droppable(else_val) }
+        // LEA is pure address arithmetic (optimizer-fused a+const forms
+        // reach mul-zero witnesses in this shape); droppable iff its
+        // subexpressions are.
+        SirExpr::Lea { base, index, .. } => {
+            if let Some(b) = base { droppable(b)?; }
+            droppable(index)
+        }
         SirExpr::Call { .. } | SirExpr::StdCall { .. } => Err(WD::DroppedEffect),
         SirExpr::Index { .. } | SirExpr::SafeGetOr { .. } => Err(WD::DroppedTrap),
         _ => Err(WD::DroppedEffect),
@@ -1595,6 +1669,133 @@ pub enum CapsuleDeny {
 pub enum CapsuleVerdict {
     Accept { agreed: usize },
     Deny(CapsuleDeny),
+}
+
+/// Admission policy for witness-gated rewrites (integration slice; see
+/// `benchmarks/p7_integration_design.md`). Default is `Legacy` — current
+/// behavior is preserved: checker denies are recorded in the report
+/// counters but the rewrite is still applied. `Certified` is explicit
+/// opt-in (`--p7-policy=certified`): only checker-`Accept` admits; any
+/// deny (including `UnknownRule` and capsule `CaseInconclusive`) rejects
+/// the rewrite. `Experimental` behaves like `Legacy` for admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Policy {
+    #[default]
+    Legacy,
+    Certified,
+    Experimental,
+}
+
+impl Policy {
+    pub fn is_certified(self) -> bool { matches!(self, Policy::Certified) }
+}
+
+/// Pure admission gate for an expression rewrite witness. Runs the
+/// checker, updates the report counters, and returns whether the rewrite
+/// may be applied under `policy`.
+pub fn admit_rewrite(
+    w: &RewriteWitness,
+    func: &SirFunc,
+    policy: Policy,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    match check_rewrite_witness(w, func) {
+        WitnessVerdict::Accept => {
+            report.p7_admitted += 1;
+            true
+        }
+        WitnessVerdict::Deny(deny) => {
+            match deny {
+                WitnessDeny::UnknownRule => report.p7_rejected_unknown_rule += 1,
+                WitnessDeny::PatternMismatch => report.p7_rejected_pattern_mismatch += 1,
+                WitnessDeny::OperandType => report.p7_rejected_operand_type += 1,
+                WitnessDeny::DroppedEffect => report.p7_rejected_dropped_effect += 1,
+                WitnessDeny::DroppedTrap => report.p7_rejected_dropped_trap += 1,
+            }
+            if policy.is_certified() {
+                false
+            } else {
+                report.p7_admitted += 1;
+                true
+            }
+        }
+    }
+}
+
+/// Pure admission gate for a capsule verdict (function or region).
+/// `Accept` admits under every policy; any `Deny` rejects under
+/// `Certified` and admits-with-record otherwise.
+pub fn admit_capsule(
+    verdict: &CapsuleVerdict,
+    policy: Policy,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    match verdict {
+        CapsuleVerdict::Accept { .. } => {
+            report.p7_capsule_admitted += 1;
+            true
+        }
+        CapsuleVerdict::Deny(_) => {
+            report.p7_capsule_rejected += 1;
+            if policy.is_certified() {
+                false
+            } else {
+                report.p7_capsule_admitted += 1;
+                true
+            }
+        }
+    }
+}
+
+/// Pure admission gate for a statement-level witness (the Slice-1 rules
+/// `load_forwarding` / `dead_store_overwrite` / `dead_local_store`). Same
+/// counter discipline as `admit_rewrite`: `Accept` admits everywhere;
+/// `Deny` records per-class and admits only under non-Certified policy.
+pub fn admit_stmt_witness(
+    w: &StmtWitness,
+    func: &SirFunc,
+    policy: Policy,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    match check_stmt_witness(w, func) {
+        WitnessVerdict::Accept => {
+            report.p7_admitted += 1;
+            true
+        }
+        WitnessVerdict::Deny(deny) => {
+            match deny {
+                WitnessDeny::UnknownRule => report.p7_rejected_unknown_rule += 1,
+                WitnessDeny::PatternMismatch => report.p7_rejected_pattern_mismatch += 1,
+                WitnessDeny::OperandType => report.p7_rejected_operand_type += 1,
+                WitnessDeny::DroppedEffect => report.p7_rejected_dropped_effect += 1,
+                WitnessDeny::DroppedTrap => report.p7_rejected_dropped_trap += 1,
+            }
+            if policy.is_certified() {
+                false
+            } else {
+                report.p7_admitted += 1;
+                true
+            }
+        }
+    }
+}
+
+/// Locals-only view of a function for witness checkers that consult only
+/// `func.locals` (the bounds-elimination and dead-store hooks live in
+/// passes holding `&mut` slices borrowed from the function body, so the
+/// full `&SirFunc` cannot be threaded through). Body/params stay empty;
+/// no checker reads them.
+pub fn locals_only_view(func: &SirFunc) -> SirFunc {
+    SirFunc {
+        name: func.name.clone(),
+        params: Vec::new(),
+        ret_ty: func.ret_ty.clone(),
+        is_pure: func.is_pure,
+        is_async: false,
+        locals: func.locals.clone(),
+        body: Vec::new(),
+        span: func.span,
+    }
 }
 
 pub fn check_function_capsule(w: &FunctionCapsuleWitness) -> CapsuleVerdict {
@@ -1830,19 +2031,32 @@ fn check_dead_store(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
     }
 }
 
-/// Adjacent overwrite of the same local: the first Let is dead when its
-/// initializer is droppable.
+/// Overwrite of the same local before any read: the first store
+/// (`Let` or `Assign`) is dead when its initializer is droppable.
+/// Generalized (hook-expansion phase 1): the first store may be an
+/// `Assign` (the `run_dse_block` scalar site is Assign;Assign), and
+/// the rebinding store need not be adjacent -- but every intervening
+/// statement must leave the slot unread, otherwise the first store is
+/// still live and the pattern mismatches.
 fn check_dead_local(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
     if w.before.len() < 2 || w.after.len() != w.before.len() - 1 { return deny(WD::PatternMismatch); }
-    let SirStmt::Let { slot, init } = &w.before[0] else { return deny(WD::PatternMismatch) };
-    let second_ok = match &w.before[1] {
-        SirStmt::Let { slot: s2, .. } | SirStmt::Assign { slot: s2, .. } => s2 == slot,
-        _ => false,
+    let (slot, init) = match &w.before[0] {
+        SirStmt::Let { slot, init } | SirStmt::Assign { slot, val: init } => (*slot, init),
+        _ => return deny(WD::PatternMismatch),
     };
-    if !second_ok { return deny(WD::PatternMismatch); }
+    // First subsequent rebind of the same slot bounds the dead window.
+    let rebind_at = w.before[1..].iter().position(|s| match s {
+        SirStmt::Let { slot: s2, .. } | SirStmt::Assign { slot: s2, .. } => *s2 == slot,
+        _ => false,
+    });
+    let Some(k) = rebind_at.map(|pos| pos + 1) else { return deny(WD::PatternMismatch) };
+    // Intervening reads keep the first store live.
+    let mut reads = std::collections::HashSet::new();
+    crate::ssa_opt::collect_read_slots_stmts(&w.before[1..k], &mut reads);
+    if reads.contains(&slot) { return deny(WD::PatternMismatch); }
     if w.after[..] != w.before[1..] { return deny(WD::PatternMismatch); }
     if contains_call(init) { return deny(WD::DroppedEffect); }
-    if func.locals.get(*slot).is_none() { return deny(WD::OperandType); }
+    if func.locals.get(slot).is_none() { return deny(WD::OperandType); }
     match droppable(init) {
         Ok(()) => WV::Accept,
         Err(d) => deny(d),

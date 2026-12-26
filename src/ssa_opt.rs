@@ -46,8 +46,12 @@ struct SsaMemState {
     const_val: HashMap<(usize, u32), SirExpr>,
     /// SSA scalar copy-propagation table: `(slot, ver) -> (src_slot, src_ver)`
     copy_alias: HashMap<(usize, u32), (usize, u32)>,
-    /// MemorySSA Store-to-Load table: `(base_slot, mem_ver, idx_key) -> stored pure SirExpr`
-    store_forward: HashMap<(usize, u32, ValueKey), SirExpr>,
+    /// MemorySSA Store-to-Load table:
+    /// `(base_slot, mem_ver, idx_key) -> (stored pure SirExpr, provenance)`
+    /// where provenance is the (post-rewrite) store statement that
+    /// recorded the entry — the load_forwarding witness gate
+    /// (hook-expansion phase 3) builds its statement window from it.
+    store_forward: HashMap<(usize, u32, ValueKey), (SirExpr, SirStmt)>,
 }
 
 impl SsaMemState {
@@ -60,7 +64,7 @@ impl SsaMemState {
         self.scalar_ver.insert(slot, next);
         // Invalidate store-forward entries whose stored expression reads old `slot`
         self.store_forward
-            .retain(|_, expr| !expr_reads_slot(expr, slot));
+            .retain(|_, (expr, _prov)| !expr_reads_slot(expr, slot));
         next
     }
 
@@ -152,11 +156,14 @@ impl SsaMemState {
 
 pub fn run_ssa_mem_licm_dce(func: &mut SirFunc, report: &mut SuperoptReport) {
     // 1. Dead Store Elimination (DSE) on overwritten adjacent stores & dead local stores
-    run_dse_block(&mut func.body, report);
+    // P7 witness checkers consult only `locals`; this pass holds `&mut`
+    // slices of the body, so thread a locals-only view (see trust.rs).
+    let func_view = crate::trust::locals_only_view(func);
+    run_dse_block(&mut func.body, &func_view, report);
 
     // 2. SSA-Lite + MemorySSA Store-to-Load Forwarding + Memory-aware GVN
     let mut state = SsaMemState::default();
-    run_gvn_memssa_block(&mut func.body, &mut func.locals, &mut state, report);
+    run_gvn_memssa_block(&mut func.body, &mut func.locals, &func_view, &mut state, report);
 
     // 3. LICM + Runtime Loop-Invariant Expensive-Op (Granlund-Montgomery Divider) Hoisting!
     let mut body = std::mem::take(&mut func.body);
@@ -478,7 +485,7 @@ fn subst_var_sentinel_stmt(s: &mut SirStmt, slot: usize, repl: &SirExpr) {
     }
 }
 
-fn run_dse_block(stmts: &mut Vec<SirStmt>, report: &mut SuperoptReport) {
+fn run_dse_block(stmts: &mut Vec<SirStmt>, func_view: &SirFunc, report: &mut SuperoptReport) {
     for s in stmts.iter_mut() {
         match s {
             SirStmt::If {
@@ -486,11 +493,11 @@ fn run_dse_block(stmts: &mut Vec<SirStmt>, report: &mut SuperoptReport) {
                 else_body,
                 ..
             } => {
-                run_dse_block(then_body, report);
-                run_dse_block(else_body, report);
+                run_dse_block(then_body, func_view, report);
+                run_dse_block(else_body, func_view, report);
             }
             SirStmt::ForRange { body, .. } | SirStmt::While { body, .. } => {
-                run_dse_block(body, report);
+                run_dse_block(body, func_view, report);
             }
             SirStmt::Switch {
                 cases,
@@ -498,13 +505,13 @@ fn run_dse_block(stmts: &mut Vec<SirStmt>, report: &mut SuperoptReport) {
                 ..
             } => {
                 for (_, cb) in cases.iter_mut() {
-                    run_dse_block(cb, report);
+                    run_dse_block(cb, func_view, report);
                 }
-                run_dse_block(default_body, report);
+                run_dse_block(default_body, func_view, report);
             }
             SirStmt::CfgGraph { blocks, .. } => {
                 for b in blocks.iter_mut() {
-                    run_dse_block(&mut b.stmts, report);
+                    run_dse_block(&mut b.stmts, func_view, report);
                 }
             }
             _ => {}
@@ -512,6 +519,13 @@ fn run_dse_block(stmts: &mut Vec<SirStmt>, report: &mut SuperoptReport) {
     }
 
     // Eliminate overwritten stores `arr[idx] = v1; ... arr[idx] = v2` with no intervening read of `arr`!
+    // The adjacent IndexAssign overwrite is the P7 `dead_store_overwrite`
+    // rule's site and the scalar Assign overwrite is the (generalized)
+    // `dead_local_store` rule's site: both go through
+    // `admit_stmt_witness` below. The FieldAssign arm has no checker
+    // shape and stays ungated.
+    #[derive(PartialEq)]
+    enum DseKill { Keep, IndexOverwrite, LocalOverwrite, Other }
     let mut idx = 0;
     while idx + 1 < stmts.len() {
         let kill_current = match (&stmts[idx], &stmts[idx + 1]) {
@@ -533,7 +547,7 @@ fn run_dse_block(stmts: &mut Vec<SirStmt>, report: &mut SuperoptReport) {
                 && !expr_reads_slot(i2, *b1)
                 && !expr_reads_slot(v2, *b1) =>
             {
-                true
+                DseKill::IndexOverwrite
             }
             (
                 SirStmt::FieldAssign {
@@ -547,21 +561,52 @@ fn run_dse_block(stmts: &mut Vec<SirStmt>, report: &mut SuperoptReport) {
                     val: v2,
                 },
             ) if b1 == b2 && o1 == o2 && is_side_effect_free(v1) && !expr_reads_slot(v2, *b1) => {
-                true
+                DseKill::Other
             }
             // Scalar dead-overwrite: `x = v1; x = v2` where `v2` doesn't read `x`!
             (SirStmt::Assign { slot: s1, val: v1 }, SirStmt::Assign { slot: s2, val: v2 })
                 if s1 == s2 && is_side_effect_free(v1) && !expr_reads_slot(v2, *s1) =>
             {
-                true
+                DseKill::LocalOverwrite
             }
-            _ => false,
+            _ => DseKill::Keep,
         };
 
-        if kill_current {
-            stmts.remove(idx);
-            report.dse_eliminations += 1;
-            report.estimated_cycles_saved += 6;
+        if kill_current != DseKill::Keep {
+            // P7 gate for the IndexAssign overwrite: the pass guard
+            // (`is_side_effect_free`) admits trapping operands such as
+            // `10 / x`; the checker denies dropping them. Certified
+            // keeps the first store; Legacy applies and records.
+            let admitted = match kill_current {
+                DseKill::IndexOverwrite => {
+                    let witness = crate::trust::StmtWitness {
+                        rule: "dead_store_overwrite".to_string(),
+                        before: vec![stmts[idx].clone(), stmts[idx + 1].clone()],
+                        after: vec![stmts[idx + 1].clone()],
+                    };
+                    crate::trust::admit_stmt_witness(&witness, func_view, report.p7_policy, report)
+                }
+                // P7 gate for the scalar overwrite (`x = v1; x = v2`):
+                // the dead_local_store checker (generalized to
+                // Assign-first) requires the dropped first RHS to be
+                // droppable; Certified keeps it on deny (e.g. trap RHS).
+                DseKill::LocalOverwrite => {
+                    let witness = crate::trust::StmtWitness {
+                        rule: "dead_local_store".to_string(),
+                        before: vec![stmts[idx].clone(), stmts[idx + 1].clone()],
+                        after: vec![stmts[idx + 1].clone()],
+                    };
+                    crate::trust::admit_stmt_witness(&witness, func_view, report.p7_policy, report)
+                }
+                _ => true,
+            };
+            if admitted {
+                stmts.remove(idx);
+                report.dse_eliminations += 1;
+                report.estimated_cycles_saved += 6;
+            } else {
+                idx += 1;
+            }
         } else {
             idx += 1;
         }
@@ -592,16 +637,92 @@ fn run_dse_block(stmts: &mut Vec<SirStmt>, report: &mut SuperoptReport) {
     }
 }
 
+/// Phase-3 interception candidate: a whole-expr `Index` load in the
+/// last statement of `window` whose store-forward entry carries a
+/// provenance statement present earlier in the same slice. The
+/// witness window is the honest slice `window[j..=last]` (current IR
+/// forms: the load stmt is pre-rewrite, intervening stmts already
+/// GVN-rewritten -- the forms that will execute); `after` is the same
+/// window with the load replaced by the stored expr. No candidate
+/// (cross-block provenance, nested load, BufRead, no entry) -> the
+/// generic path decides (fail-closed under Certified).
+struct LoadForwardCandidate {
+    witness: crate::trust::StmtWitness,
+    stored: SirExpr,
+}
+
+fn load_forward_candidate(window: &[SirStmt], state: &SsaMemState) -> Option<LoadForwardCandidate> {
+    let last = window.last()?;
+    let load_expr = match last {
+        SirStmt::Let { init, .. } => init,
+        SirStmt::Assign { val, .. } => val,
+        _ => return None,
+    };
+    let SirExpr::Index { base_slot, idx, .. } = load_expr else { return None };
+    let ik = state.value_key(idx)?;
+    let (stored, prov) = state
+        .store_forward
+        .get(&(*base_slot, state.mem_version(*base_slot), ik))?;
+    let j = window[..window.len() - 1].iter().position(|s| s == prov)?;
+    let before: Vec<SirStmt> = window[j..].to_vec();
+    let mut after = before.clone();
+    match after.last_mut() {
+        Some(SirStmt::Let { init, .. }) => *init = stored.clone(),
+        Some(SirStmt::Assign { val, .. }) => *val = stored.clone(),
+        _ => return None,
+    }
+    Some(LoadForwardCandidate {
+        witness: crate::trust::StmtWitness {
+            rule: "load_forwarding".to_string(),
+            before,
+            after,
+        },
+        stored: stored.clone(),
+    })
+}
+
 fn run_gvn_memssa_block(
     stmts: &mut [SirStmt],
     locals: &mut Vec<LocalSlot>,
+    func_view: &SirFunc,
     state: &mut SsaMemState,
     report: &mut SuperoptReport,
 ) {
-    for stmt in stmts.iter_mut() {
+    // Phase-2 fail-closed (hook expansion): the generic expr-level
+    // store-forward substitution has no statement context, hence no
+    // provenance/witness. Under Certified it is skipped everywhere;
+    // whole-expr loads with same-block provenance are instead handled
+    // by the stmt-level interception below (phase 3), gated by
+    // admit_stmt_witness. Legacy keeps the generic behavior.
+    let sf_ok = !report.p7_policy.is_certified();
+    let mut stmt_idx = 0;
+    while stmt_idx < stmts.len() {
+        let cur = stmt_idx;
+        stmt_idx += 1;
+        // Phase-3 interception pre-check (immutable access): candidate
+        // whole-expr Index load whose provenance store sits earlier in
+        // this same block slice. Built before the &mut borrow; the
+        // admit decision runs inside the Let/Assign arms.
+        let intercept = load_forward_candidate(&stmts[..=cur], state);
+        let stmt = &mut stmts[cur];
         match stmt {
             SirStmt::Let { slot, init } => {
-                rewrite_expr_gvn_mem(init, state, report);
+                // Phase-3 interception: admitted -> substitute here and
+                // skip the generic rewrite for this expr; denied
+                // (Certified) -> generic path with store-forward off
+                // (load stays, other GVN still runs).
+                let mut intercepted = false;
+                if let Some(cand) = &intercept {
+                    if crate::trust::admit_stmt_witness(&cand.witness, func_view, report.p7_policy, report) {
+                        *init = cand.stored.clone();
+                        report.memory_ssa_forwards += 1;
+                        report.estimated_cycles_saved += 6;
+                        intercepted = true;
+                    }
+                }
+                if !intercepted {
+                    rewrite_expr_gvn_mem(init, state, sf_ok, report);
+                }
                 let mut expr_mems = HashSet::new();
                 collect_expr_mem_mutations(init, locals.len(), &mut expr_mems);
                 for m in expr_mems {
@@ -641,7 +762,18 @@ fn run_gvn_memssa_block(
                 }
             }
             SirStmt::Assign { slot, val } => {
-                rewrite_expr_gvn_mem(val, state, report);
+                let mut intercepted = false;
+                if let Some(cand) = &intercept {
+                    if crate::trust::admit_stmt_witness(&cand.witness, func_view, report.p7_policy, report) {
+                        *val = cand.stored.clone();
+                        report.memory_ssa_forwards += 1;
+                        report.estimated_cycles_saved += 6;
+                        intercepted = true;
+                    }
+                }
+                if !intercepted {
+                    rewrite_expr_gvn_mem(val, state, sf_ok, report);
+                }
                 let mut expr_mems = HashSet::new();
                 collect_expr_mem_mutations(val, locals.len(), &mut expr_mems);
                 for m in expr_mems {
@@ -667,14 +799,19 @@ fn run_gvn_memssa_block(
                 idx,
                 val,
             } => {
-                rewrite_expr_gvn_mem(idx, state, report);
-                rewrite_expr_gvn_mem(val, state, report);
+                rewrite_expr_gvn_mem(idx, state, sf_ok, report);
+                rewrite_expr_gvn_mem(val, state, sf_ok, report);
                 let new_mver = state.bump_mem(*base_slot);
                 if is_cheap_forwardable(val) {
                     if let Some(ik) = state.value_key(idx) {
+                        let provenance = SirStmt::IndexAssign {
+                            base_slot: *base_slot,
+                            idx: idx.clone(),
+                            val: val.clone(),
+                        };
                         state
                             .store_forward
-                            .insert((*base_slot, new_mver, ik), val.clone());
+                            .insert((*base_slot, new_mver, ik), (val.clone(), provenance));
                     }
                 }
             }
@@ -683,26 +820,30 @@ fn run_gvn_memssa_block(
                 args,
             }) if args.len() == 3 => {
                 for a in args.iter_mut() {
-                    rewrite_expr_gvn_mem(a, state, report);
+                    rewrite_expr_gvn_mem(a, state, sf_ok, report);
                 }
                 if let SirExpr::Var(buf_slot) = &args[0] {
                     let bslot = *buf_slot;
                     let new_mver = state.bump_mem(bslot);
                     if is_cheap_forwardable(&args[2]) {
                         if let Some(ik) = state.value_key(&args[1]) {
+                            let provenance = SirStmt::Expr(SirExpr::StdCall {
+                                func: StdFn::BufWrite,
+                                args: args.clone(),
+                            });
                             state
                                 .store_forward
-                                .insert((bslot, new_mver, ik), args[2].clone());
+                                .insert((bslot, new_mver, ik), (args[2].clone(), provenance));
                         }
                     }
                 }
             }
             SirStmt::FieldAssign { base_slot, val, .. } => {
-                rewrite_expr_gvn_mem(val, state, report);
+                rewrite_expr_gvn_mem(val, state, sf_ok, report);
                 state.bump_mem(*base_slot);
             }
             SirStmt::Expr(e) | SirStmt::Return(Some(e)) => {
-                rewrite_expr_gvn_mem(e, state, report);
+                rewrite_expr_gvn_mem(e, state, sf_ok, report);
                 let mut expr_mems = HashSet::new();
                 collect_expr_mem_mutations(e, locals.len(), &mut expr_mems);
                 for m in expr_mems {
@@ -714,11 +855,11 @@ fn run_gvn_memssa_block(
                 then_body,
                 else_body,
             } => {
-                rewrite_expr_gvn_mem(cond, state, report);
+                rewrite_expr_gvn_mem(cond, state, sf_ok, report);
                 let mut then_st = state.clone();
                 let mut else_st = state.clone();
-                run_gvn_memssa_block(then_body, locals, &mut then_st, report);
-                run_gvn_memssa_block(else_body, locals, &mut else_st, report);
+                run_gvn_memssa_block(then_body, locals, func_view, &mut then_st, report);
+                run_gvn_memssa_block(else_body, locals, func_view, &mut else_st, report);
                 // MemoryPhi / ScalarPhi conservative merge: bump any slot/memory mutated in either branch!
                 let mut mutated_scalars = HashSet::new();
                 let mut mutated_mems = HashSet::new();
@@ -737,8 +878,8 @@ fn run_gvn_memssa_block(
                 end,
                 body, ..
             } => {
-                rewrite_expr_gvn_mem(start, state, report);
-                rewrite_expr_gvn_mem(end, state, report);
+                rewrite_expr_gvn_mem(start, state, sf_ok, report);
+                rewrite_expr_gvn_mem(end, state, sf_ok, report);
                 let mut mutated_scalars = HashSet::new();
                 let mut mutated_mems = HashSet::new();
                 mutated_scalars.insert(*iter_slot);
@@ -750,7 +891,7 @@ fn run_gvn_memssa_block(
                     state.bump_mem(m);
                 }
                 let mut loop_state = state.clone();
-                run_gvn_memssa_block(body, locals, &mut loop_state, report);
+                run_gvn_memssa_block(body, locals, func_view, &mut loop_state, report);
                 for s in mutated_scalars {
                     state.bump_scalar(s);
                 }
@@ -768,9 +909,9 @@ fn run_gvn_memssa_block(
                 for &m in &mutated_mems {
                     state.bump_mem(m);
                 }
-                rewrite_expr_gvn_mem(cond, state, report);
+                rewrite_expr_gvn_mem(cond, state, sf_ok, report);
                 let mut loop_state = state.clone();
-                run_gvn_memssa_block(body, locals, &mut loop_state, report);
+                run_gvn_memssa_block(body, locals, func_view, &mut loop_state, report);
                 for s in mutated_scalars {
                     state.bump_scalar(s);
                 }
@@ -783,16 +924,16 @@ fn run_gvn_memssa_block(
                 cases,
                 default_body,
             } => {
-                rewrite_expr_gvn_mem(scrut, state, report);
+                rewrite_expr_gvn_mem(scrut, state, sf_ok, report);
                 let mut mutated_scalars = HashSet::new();
                 let mut mutated_mems = HashSet::new();
                 for (_, cb) in cases.iter_mut() {
                     let mut arm_st = state.clone();
-                    run_gvn_memssa_block(cb, locals, &mut arm_st, report);
+                    run_gvn_memssa_block(cb, locals, func_view, &mut arm_st, report);
                     collect_mutations(cb, &mut mutated_scalars, &mut mutated_mems);
                 }
                 let mut def_st = state.clone();
-                run_gvn_memssa_block(default_body, locals, &mut def_st, report);
+                run_gvn_memssa_block(default_body, locals, func_view, &mut def_st, report);
                 collect_mutations(default_body, &mut mutated_scalars, &mut mutated_mems);
                 for s in mutated_scalars {
                     state.bump_scalar(s);
@@ -818,13 +959,13 @@ fn run_gvn_memssa_block(
                 }
                 for b in blocks.iter_mut() {
                     let mut blk_st = state.clone();
-                    run_gvn_memssa_block(&mut b.stmts, locals, &mut blk_st, report);
+                    run_gvn_memssa_block(&mut b.stmts, locals, func_view, &mut blk_st, report);
                     match &mut b.term {
                         SirCfgTerm::Branch { cond, .. } => {
-                            rewrite_expr_gvn_mem(cond, &blk_st, report);
+                            rewrite_expr_gvn_mem(cond, &blk_st, sf_ok, report);
                         }
                         SirCfgTerm::Return(Some(e)) => {
-                            rewrite_expr_gvn_mem(e, &blk_st, report);
+                            rewrite_expr_gvn_mem(e, &blk_st, sf_ok, report);
                         }
                         _ => {}
                     }
@@ -1167,7 +1308,7 @@ fn hoist_cfg_branch_chain_loads(
     }
 }
 
-fn rewrite_expr_gvn_mem(expr: &mut SirExpr, state: &SsaMemState, report: &mut SuperoptReport) {
+fn rewrite_expr_gvn_mem(expr: &mut SirExpr, state: &SsaMemState, store_forward_ok: bool, report: &mut SuperoptReport) {
     // An address operand denotes storage identity, not its current value.
     if matches!(expr,SirExpr::StdCall {func:StdFn::SharedBorrow,..}){return;}
     // Bottom-up rewrite children first
@@ -1179,7 +1320,7 @@ fn rewrite_expr_gvn_mem(expr: &mut SirExpr, state: &SsaMemState, report: &mut Su
         | SirExpr::Bswap(a)
         | SirExpr::Blsr(a)
         | SirExpr::Blsi(a)
-        | SirExpr::Abs(a) => rewrite_expr_gvn_mem(a, state, report),
+        | SirExpr::Abs(a) => rewrite_expr_gvn_mem(a, state, store_forward_ok, report),
         SirExpr::Binary { lhs, rhs, .. }
         | SirExpr::FloatBin { lhs, rhs, .. }
         | SirExpr::Rotl(lhs, rhs)
@@ -1187,8 +1328,8 @@ fn rewrite_expr_gvn_mem(expr: &mut SirExpr, state: &SsaMemState, report: &mut Su
         | SirExpr::AndNot(lhs, rhs)
         | SirExpr::Min(lhs, rhs)
         | SirExpr::Max(lhs, rhs) => {
-            rewrite_expr_gvn_mem(lhs, state, report);
-            rewrite_expr_gvn_mem(rhs, state, report);
+            rewrite_expr_gvn_mem(lhs, state, store_forward_ok, report);
+            rewrite_expr_gvn_mem(rhs, state, store_forward_ok, report);
         }
         SirExpr::Fma { a, b, c }
         | SirExpr::Clamp(a, b, c)
@@ -1197,20 +1338,20 @@ fn rewrite_expr_gvn_mem(expr: &mut SirExpr, state: &SsaMemState, report: &mut Su
             then_val: b,
             else_val: c,
         } => {
-            rewrite_expr_gvn_mem(a, state, report);
-            rewrite_expr_gvn_mem(b, state, report);
-            rewrite_expr_gvn_mem(c, state, report);
+            rewrite_expr_gvn_mem(a, state, store_forward_ok, report);
+            rewrite_expr_gvn_mem(b, state, store_forward_ok, report);
+            rewrite_expr_gvn_mem(c, state, store_forward_ok, report);
         }
         SirExpr::Lea { base, index, .. } => {
             if let Some(b) = base {
-                rewrite_expr_gvn_mem(b, state, report);
+                rewrite_expr_gvn_mem(b, state, store_forward_ok, report);
             }
-            rewrite_expr_gvn_mem(index, state, report);
+            rewrite_expr_gvn_mem(index, state, store_forward_ok, report);
         }
-        SirExpr::Index { idx, .. } => rewrite_expr_gvn_mem(idx, state, report),
+        SirExpr::Index { idx, .. } => rewrite_expr_gvn_mem(idx, state, store_forward_ok, report),
         SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
             for a in args {
-                rewrite_expr_gvn_mem(a, state, report);
+                rewrite_expr_gvn_mem(a, state, store_forward_ok, report);
             }
         }
         _ => {}
@@ -1268,15 +1409,20 @@ fn rewrite_expr_gvn_mem(expr: &mut SirExpr, state: &SsaMemState, report: &mut Su
     }
 
     // 1. MemorySSA Store-to-Load Forwarding (`arr[idx]` or `buf_read(buf, idx)`)!
+    // Gated by `store_forward_ok`: under Certified the generic path
+    // never substitutes (fail-closed; provenance-bearing whole-stmt
+    // loads are handled by stmt-level interception instead).
     match expr {
         SirExpr::Index { base_slot, idx, .. } => {
-            let mver = state.mem_version(*base_slot);
-            if let Some(ik) = state.value_key(idx) {
-                if let Some(forwarded) = state.store_forward.get(&(*base_slot, mver, ik)) {
-                    *expr = forwarded.clone();
-                    report.memory_ssa_forwards += 1;
-                    report.estimated_cycles_saved += 6;
-                    return;
+            if store_forward_ok {
+                let mver = state.mem_version(*base_slot);
+                if let Some(ik) = state.value_key(idx) {
+                    if let Some((forwarded, _prov)) = state.store_forward.get(&(*base_slot, mver, ik)) {
+                        *expr = forwarded.clone();
+                        report.memory_ssa_forwards += 1;
+                        report.estimated_cycles_saved += 6;
+                        return;
+                    }
                 }
             }
         }
@@ -1284,14 +1430,16 @@ fn rewrite_expr_gvn_mem(expr: &mut SirExpr, state: &SsaMemState, report: &mut Su
             func: StdFn::BufRead,
             args,
         } if args.len() == 2 => {
-            if let SirExpr::Var(bslot) = &args[0] {
-                let mver = state.mem_version(*bslot);
-                if let Some(ik) = state.value_key(&args[1]) {
-                    if let Some(forwarded) = state.store_forward.get(&(*bslot, mver, ik)) {
-                        *expr = forwarded.clone();
-                        report.memory_ssa_forwards += 1;
-                        report.estimated_cycles_saved += 8;
-                        return;
+            if store_forward_ok {
+                if let SirExpr::Var(bslot) = &args[0] {
+                    let mver = state.mem_version(*bslot);
+                    if let Some(ik) = state.value_key(&args[1]) {
+                        if let Some((forwarded, _prov)) = state.store_forward.get(&(*bslot, mver, ik)) {
+                            *expr = forwarded.clone();
+                            report.memory_ssa_forwards += 1;
+                            report.estimated_cycles_saved += 8;
+                            return;
+                        }
                     }
                 }
             }
