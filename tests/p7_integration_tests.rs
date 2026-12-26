@@ -7,7 +7,7 @@ use golda::ast::{BinOp, Interval, OptTier, SirExpr, SirFunc, SirStmt, SuperoptRe
 use golda::cpu::CpuFeatures;
 use golda::reference_eval::Value;
 use golda::trust::{
-    admit_capsule, admit_rewrite, check_function_capsule, validate_translation_equivalence_with_policy,
+    admit_capsule, admit_rewrite, check_function_capsule, validate_translation_capsule_with_policy,
     CapsuleCase, CapsuleDeny, CapsuleVerdict, FunctionCapsuleWitness, Policy, RewriteWitness,
 };
 
@@ -166,8 +166,22 @@ fn p7_phase_e_inconclusive_fails_only_under_certified() {
     // exhaust -> Inconclusive. Legacy keeps Ok(0); Certified fails.
     let src = "fn main() -> int { let mut i = 0\nwhile i >= 0 { i = i + 1 }\nreturn i }";
     let p = golda::compile_to_sir_with_tier(src, OptTier::O0).unwrap();
-    assert_eq!(validate_translation_equivalence_with_policy(&p, &p, Policy::Legacy).unwrap(), 0);
-    assert!(validate_translation_equivalence_with_policy(&p, &p, Policy::Certified).is_err());
+    // Dual-engine capsule Phase E (phase 2 of the hook expansion):
+    // both engines exhaust fuel -> CaseInconclusive.
+    let mut rep = SuperoptReport::default();
+    assert_eq!(validate_translation_capsule_with_policy(&p, &p, Policy::Legacy, &mut rep).unwrap(), 0);
+    assert_eq!(rep.p7_capsule_rejected, 1, "inconclusive capsule deny recorded");
+    assert_eq!(rep.p7_capsule_admitted, 1, "Legacy admits with record");
+    let mut rep = SuperoptReport::default();
+    assert!(validate_translation_capsule_with_policy(&p, &p, Policy::Certified, &mut rep).is_err());
+    assert_eq!(rep.p7_capsule_rejected, 1);
+    assert_eq!(rep.p7_capsule_admitted, 0, "Certified does not admit an inconclusive capsule");
+    // Pipeline-level counters (phase 3): the O3-only backstop records the
+    // capsule verdict in the program report under Legacy.
+    let legacy_o3 = golda::compile_to_sir_with_tier_policy(src, OptTier::O3, Policy::Legacy).unwrap();
+    assert_eq!(legacy_o3.report.p7_capsule_rejected, 1);
+    assert_eq!(legacy_o3.report.p7_capsule_admitted, 1);
+    assert_eq!(legacy_o3.report.alive2_validated_rewrites, 0, "inconclusive validates nothing");
     // Pipeline level at O3: Certified fails the build (E0904 backstop),
     // Legacy compiles.
     let ok = golda::compile_source_with_options_policy(
@@ -185,7 +199,89 @@ fn p7_phase_e_inconclusive_fails_only_under_certified() {
 fn p7_validate_with_policy_mismatch_fails_under_both() {
     let a = golda::compile_to_sir_with_tier("fn main() -> int { return 1 }", OptTier::O0).unwrap();
     let b = golda::compile_to_sir_with_tier("fn main() -> int { return 2 }", OptTier::O0).unwrap();
-    assert!(validate_translation_equivalence_with_policy(&a, &b, Policy::Legacy).is_err());
-    assert!(validate_translation_equivalence_with_policy(&a, &b, Policy::Certified).is_err());
-    assert_eq!(validate_translation_equivalence_with_policy(&a, &a, Policy::Certified).unwrap(), 1);
+    let mut rep = SuperoptReport::default();
+    assert!(validate_translation_capsule_with_policy(&a, &b, Policy::Legacy, &mut rep).is_err());
+    let mut rep = SuperoptReport::default();
+    assert!(validate_translation_capsule_with_policy(&a, &b, Policy::Certified, &mut rep).is_err());
+    let mut rep = SuperoptReport::default();
+    assert_eq!(validate_translation_capsule_with_policy(&a, &a, Policy::Certified, &mut rep).unwrap(), 1);
+    assert_eq!(rep.p7_capsule_admitted, 1);
+}
+
+// --- Phase 1 hooks: statement-rule sites through admit_* ---
+
+fn body_debug(f: &SirFunc) -> String {
+    format!("{:?}", f.body)
+}
+
+#[test]
+fn p7_pipeline_dead_store_overwrite_trapping_value_gated_by_policy() {
+    // Adjacent `a[1] = 10 / x; a[1] = 7`: the DSE pass guard
+    // (is_side_effect_free) admits the trapping Div as the dropped
+    // first value; the dead_store_overwrite checker denies it
+    // (DroppedTrap). Legacy: store dropped + deny recorded.
+    // Certified: first store preserved (Div and both IndexAssigns stay).
+    let src = "fn f(x: int[1..100]) -> int { let mut a: [int; 4] = [0; 4]\na[1] = 10 / x\na[1] = 7\nreturn a[1] }\nfn main() -> int { return f(2) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Legacy).unwrap();
+    let lf = legacy.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(!body_debug(lf).contains("op: Div"), "Legacy must drop the trapping first store: {:?}", lf.body);
+    assert_eq!(legacy.report.dse_eliminations, 1);
+    assert_eq!(legacy.report.p7_rejected_dropped_trap, 1);
+    assert_eq!(legacy.report.p7_admitted, 1, "rewrite applied under Legacy with record");
+
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(body_debug(cf).contains("op: Div"), "Certified must keep the trapping first store: {:?}", cf.body);
+    assert_eq!(body_debug(cf).matches("IndexAssign").count(), 2, "both stores preserved under Certified");
+    assert_eq!(cert.report.dse_eliminations, 0, "no dead-store elimination under Certified on deny");
+    assert_eq!(cert.report.p7_rejected_dropped_trap, 1);
+    assert_eq!(cert.report.p7_admitted, 0);
+}
+
+#[test]
+fn p7_pipeline_dead_store_overwrite_pure_value_admits_under_certified() {
+    // Droppable first value (`x + 1`): checker accepts, Certified applies.
+    let src = "fn f(x: int) -> int { let mut a: [int; 4] = [0; 4]\na[1] = x + 1\na[1] = 7\nreturn a[1] }\nfn main() -> int { return f(2) }";
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    assert_eq!(cert.report.dse_eliminations, 1, "Certified applies the accepted overwrite elimination");
+    assert_eq!(cert.report.p7_admitted, 1);
+    assert_eq!(cert.report.p7_rejected_dropped_trap, 0);
+}
+
+#[test]
+fn p7_pipeline_bce_trapping_fallback_gated_by_policy() {
+    // `get_or(a, i, 10 / x)` in a fully-proven loop: SCEV proves the
+    // index in range and wants the zero-check upgrade, but dropping the
+    // SafeGetOr fallback drops a trapping Div -- the
+    // bounds_check_elimination checker denies it (DroppedTrap).
+    // Legacy: eliminated + recorded. Certified: checked form kept.
+    let src = "fn f(x: int[1..100]) -> int { let a: [int; 4] = [1, 2, 3, 4]\nlet mut s = 0\nfor i in 0..4 { s = s + get_or(a, i, 10 / x) }\nreturn s }\nfn main() -> int { return f(2) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, Policy::Legacy).unwrap();
+    let lf = legacy.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(!body_debug(lf).contains("SafeGetOr"), "Legacy must eliminate the bounds check: {:?}", lf.body);
+    assert_eq!(legacy.report.scev_bounds_proven, 1);
+    assert_eq!(legacy.report.p7_rejected_dropped_trap, 1);
+    assert_eq!(legacy.report.p7_admitted, 1);
+
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(body_debug(cf).contains("SafeGetOr"), "Certified must keep the checked SafeGetOr: {:?}", cf.body);
+    assert!(body_debug(cf).contains("op: Div"), "trapping fallback preserved under Certified");
+    assert_eq!(cert.report.scev_bounds_proven, 0, "no SCEV bounds elimination under Certified on deny");
+    assert_eq!(cert.report.p7_rejected_dropped_trap, 1);
+    assert_eq!(cert.report.p7_admitted, 0);
+}
+
+#[test]
+fn p7_pipeline_bce_loop_index_admits_under_certified() {
+    // Droppable fallback (0) and a checker-provable loop index: the
+    // bounds_check_elimination checker accepts, Certified eliminates.
+    let src = "fn main() -> int { let a: [int; 4] = [1, 2, 3, 4]\nlet mut s = 0\nfor i in 0..4 { s = s + get_or(a, i, 0) }\nreturn s }";
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, Policy::Certified).unwrap();
+    let mf = cert.funcs.iter().find(|f| f.name == "main").unwrap();
+    assert!(!body_debug(mf).contains("SafeGetOr"), "Certified must apply the accepted BCE: {:?}", mf.body);
+    assert_eq!(cert.report.scev_bounds_proven, 1);
+    assert_eq!(cert.report.p7_admitted, 1);
+    assert_eq!(cert.report.p7_rejected_dropped_trap, 0);
+    assert_eq!(cert.report.p7_rejected_operand_type, 0);
 }

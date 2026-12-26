@@ -802,23 +802,31 @@ fn main() {
                 Err(ve)=> { eprintln!("bounded translation validation error: {ve}"); process::exit(1); }
             };
             println!("bounded scalar translation checks: {validated} (0 = inconclusive/unsupported; not a formal proof)");
-            // Diagnostic-only dual-engine capsule. Do not replace the cheaper
-            // O3 tree gate or claim arbitrary-input equivalence from one case.
-            let cases=[golda::oracle_capsule::Case {id:0,arguments:vec![],fuel:50_000}];
-            match golda::oracle_capsule::ScalarCapsule::capture(&unopt,&prog,"main",&cases) {
-                Ok(capsule)=> {
-                    let report=capsule.replay();
-                    if report.has_mismatch() {
-                        eprintln!("scalar capsule mismatch: {report:?}");process::exit(1);
-                    }
-                    println!("tree/bytecode capsule: {} agreed case(s), {} inconclusive (scalar return only; not a formal proof)",report.agreements(),report.inconclusive());
-                    for case in &report.cases {
-                        if case.verdict==golda::oracle_capsule::Verdict::Inconclusive {
-                            println!("  case {}: baseline={:?}, candidate={:?}",case.id,case.baseline,case.candidate);
+            // Diagnostic dual-engine capsule replay: the same
+            // check_function_capsule the O3 Phase E backstop uses (tree
+            // oracle + bytecode VM must agree with each other and with
+            // the candidate on the bounded main case). One case is not
+            // an arbitrary-input equivalence proof.
+            let capsule_witness = golda::trust::FunctionCapsuleWitness {
+                baseline: unopt.clone(),
+                candidate: prog.clone(),
+                function: "main".to_string(),
+                cases: vec![golda::trust::CapsuleCase { arguments: vec![], fuel: 50_000 }],
+            };
+            match golda::trust::check_function_capsule(&capsule_witness) {
+                golda::trust::CapsuleVerdict::Accept { agreed } => {
+                    println!("tree/bytecode capsule: {agreed} agreed case(s) (scalar return only; not a formal proof)");
+                }
+                golda::trust::CapsuleVerdict::Deny(ref deny) => {
+                    use golda::trust::CapsuleDeny as CD;
+                    match deny {
+                        CD::CaseMismatch { case } | CD::EngineDisagreement { case } => {
+                            eprintln!("tree/bytecode capsule fatal deny on case {case}: {deny:?}");
+                            process::exit(1);
                         }
+                        other => println!("tree/bytecode capsule: inconclusive: {other:?}"),
                     }
                 }
-                Err(reason)=>println!("tree/bytecode capsule: inconclusive during preparation: {reason:?}"),
             }
 
             let us = t0.elapsed().as_micros();

@@ -1091,6 +1091,56 @@ pub fn validate_translation_equivalence_with_policy(
     }
 }
 
+/// Policy-aware Phase-E backstop on the DUAL-ENGINE capsule checker
+/// (`check_function_capsule`: tree oracle + bytecode VM, same case set
+/// as the former tree-only check -- one `main` case, no arguments,
+/// 50_000 fuel). Verdict mapping preserves the historical policy
+/// structure: hard denies (`CaseMismatch`, `EngineDisagreement`,
+/// signature/validity failures -- the optimized output or an oracle
+/// disagrees) fail under EVERY policy; `CaseInconclusive` fails only
+/// under `Certified` (unknown = refuse). Capsule counters are recorded
+/// in `report` via `admit_capsule` either way.
+pub fn validate_translation_capsule_with_policy(
+    unoptimized: &CompiledProgram,
+    optimized: &CompiledProgram,
+    policy: Policy,
+    report: &mut crate::ast::SuperoptReport,
+) -> Result<usize, String> {
+    use CapsuleDeny as CD;
+    let w = FunctionCapsuleWitness {
+        baseline: unoptimized.clone(),
+        candidate: optimized.clone(),
+        function: "main".to_string(),
+        cases: vec![CapsuleCase { arguments: Vec::new(), fuel: 50_000 }],
+    };
+    let verdict = check_function_capsule(&w);
+    let _ = admit_capsule(&verdict, policy, report);
+    match &verdict {
+        CapsuleVerdict::Accept { agreed } => Ok(*agreed),
+        CapsuleVerdict::Deny(deny) => match deny {
+            CD::CaseInconclusive { .. } | CD::NoCases => {
+                if policy.is_certified() {
+                    Err("bounded capsule translation inconclusive under certified policy (fuel/unsupported/engine prepare); refusing to admit optimized output".to_string())
+                } else {
+                    Ok(0)
+                }
+            }
+            CD::CaseMismatch { case } => Err(format!(
+                "bounded capsule translation mismatch on case {case}: optimized output disagrees with baseline"
+            )),
+            CD::EngineDisagreement { case } => Err(format!(
+                "oracle engine disagreement on case {case} (tree oracle vs bytecode VM); refusing optimized output"
+            )),
+            CD::SignatureMismatch => Err("bounded capsule: baseline/candidate signature mismatch".to_string()),
+            CD::UnknownFunction => Err("bounded capsule: `main` not found in baseline or candidate".to_string()),
+            CD::InvalidSir(code) => Err(format!("bounded capsule: invalid SIR in baseline or candidate ({code})")),
+            CD::InvalidRegion | CD::RegionNotClosed => {
+                Err("bounded capsule: invalid region witness (function capsule expected)".to_string())
+            }
+        },
+    }
+}
+
 /// Exhaustive 8-bit (`u8`) Formal Verification of Peephole / Closed-Form / Magic-Multiplier Identities!
 pub fn prove_peephole_identities_exhaustive() -> Result<usize, String> {
     let mut proven_cases = 0usize;
@@ -1694,6 +1744,57 @@ pub fn admit_capsule(
                 true
             }
         }
+    }
+}
+
+/// Pure admission gate for a statement-level witness (the Slice-1 rules
+/// `load_forwarding` / `dead_store_overwrite` / `dead_local_store`). Same
+/// counter discipline as `admit_rewrite`: `Accept` admits everywhere;
+/// `Deny` records per-class and admits only under non-Certified policy.
+pub fn admit_stmt_witness(
+    w: &StmtWitness,
+    func: &SirFunc,
+    policy: Policy,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    match check_stmt_witness(w, func) {
+        WitnessVerdict::Accept => {
+            report.p7_admitted += 1;
+            true
+        }
+        WitnessVerdict::Deny(deny) => {
+            match deny {
+                WitnessDeny::UnknownRule => report.p7_rejected_unknown_rule += 1,
+                WitnessDeny::PatternMismatch => report.p7_rejected_pattern_mismatch += 1,
+                WitnessDeny::OperandType => report.p7_rejected_operand_type += 1,
+                WitnessDeny::DroppedEffect => report.p7_rejected_dropped_effect += 1,
+                WitnessDeny::DroppedTrap => report.p7_rejected_dropped_trap += 1,
+            }
+            if policy.is_certified() {
+                false
+            } else {
+                report.p7_admitted += 1;
+                true
+            }
+        }
+    }
+}
+
+/// Locals-only view of a function for witness checkers that consult only
+/// `func.locals` (the bounds-elimination and dead-store hooks live in
+/// passes holding `&mut` slices borrowed from the function body, so the
+/// full `&SirFunc` cannot be threaded through). Body/params stay empty;
+/// no checker reads them.
+pub fn locals_only_view(func: &SirFunc) -> SirFunc {
+    SirFunc {
+        name: func.name.clone(),
+        params: Vec::new(),
+        ret_ty: func.ret_ty.clone(),
+        is_pure: func.is_pure,
+        is_async: false,
+        locals: func.locals.clone(),
+        body: Vec::new(),
+        span: func.span,
     }
 }
 

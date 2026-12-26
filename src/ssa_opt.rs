@@ -152,7 +152,10 @@ impl SsaMemState {
 
 pub fn run_ssa_mem_licm_dce(func: &mut SirFunc, report: &mut SuperoptReport) {
     // 1. Dead Store Elimination (DSE) on overwritten adjacent stores & dead local stores
-    run_dse_block(&mut func.body, report);
+    // P7 witness checkers consult only `locals`; this pass holds `&mut`
+    // slices of the body, so thread a locals-only view (see trust.rs).
+    let func_view = crate::trust::locals_only_view(func);
+    run_dse_block(&mut func.body, &func_view, report);
 
     // 2. SSA-Lite + MemorySSA Store-to-Load Forwarding + Memory-aware GVN
     let mut state = SsaMemState::default();
@@ -478,7 +481,7 @@ fn subst_var_sentinel_stmt(s: &mut SirStmt, slot: usize, repl: &SirExpr) {
     }
 }
 
-fn run_dse_block(stmts: &mut Vec<SirStmt>, report: &mut SuperoptReport) {
+fn run_dse_block(stmts: &mut Vec<SirStmt>, func_view: &SirFunc, report: &mut SuperoptReport) {
     for s in stmts.iter_mut() {
         match s {
             SirStmt::If {
@@ -486,11 +489,11 @@ fn run_dse_block(stmts: &mut Vec<SirStmt>, report: &mut SuperoptReport) {
                 else_body,
                 ..
             } => {
-                run_dse_block(then_body, report);
-                run_dse_block(else_body, report);
+                run_dse_block(then_body, func_view, report);
+                run_dse_block(else_body, func_view, report);
             }
             SirStmt::ForRange { body, .. } | SirStmt::While { body, .. } => {
-                run_dse_block(body, report);
+                run_dse_block(body, func_view, report);
             }
             SirStmt::Switch {
                 cases,
@@ -498,13 +501,13 @@ fn run_dse_block(stmts: &mut Vec<SirStmt>, report: &mut SuperoptReport) {
                 ..
             } => {
                 for (_, cb) in cases.iter_mut() {
-                    run_dse_block(cb, report);
+                    run_dse_block(cb, func_view, report);
                 }
-                run_dse_block(default_body, report);
+                run_dse_block(default_body, func_view, report);
             }
             SirStmt::CfgGraph { blocks, .. } => {
                 for b in blocks.iter_mut() {
-                    run_dse_block(&mut b.stmts, report);
+                    run_dse_block(&mut b.stmts, func_view, report);
                 }
             }
             _ => {}
@@ -512,6 +515,12 @@ fn run_dse_block(stmts: &mut Vec<SirStmt>, report: &mut SuperoptReport) {
     }
 
     // Eliminate overwritten stores `arr[idx] = v1; ... arr[idx] = v2` with no intervening read of `arr`!
+    // The adjacent IndexAssign overwrite is the P7 `dead_store_overwrite`
+    // rule's site: it goes through `admit_stmt_witness` below. The
+    // FieldAssign and scalar-Assign arms have no checker shape and stay
+    // ungated (see the hook-expansion report).
+    #[derive(PartialEq)]
+    enum DseKill { Keep, IndexOverwrite, Other }
     let mut idx = 0;
     while idx + 1 < stmts.len() {
         let kill_current = match (&stmts[idx], &stmts[idx + 1]) {
@@ -533,7 +542,7 @@ fn run_dse_block(stmts: &mut Vec<SirStmt>, report: &mut SuperoptReport) {
                 && !expr_reads_slot(i2, *b1)
                 && !expr_reads_slot(v2, *b1) =>
             {
-                true
+                DseKill::IndexOverwrite
             }
             (
                 SirStmt::FieldAssign {
@@ -547,21 +556,37 @@ fn run_dse_block(stmts: &mut Vec<SirStmt>, report: &mut SuperoptReport) {
                     val: v2,
                 },
             ) if b1 == b2 && o1 == o2 && is_side_effect_free(v1) && !expr_reads_slot(v2, *b1) => {
-                true
+                DseKill::Other
             }
             // Scalar dead-overwrite: `x = v1; x = v2` where `v2` doesn't read `x`!
             (SirStmt::Assign { slot: s1, val: v1 }, SirStmt::Assign { slot: s2, val: v2 })
                 if s1 == s2 && is_side_effect_free(v1) && !expr_reads_slot(v2, *s1) =>
             {
-                true
+                DseKill::Other
             }
-            _ => false,
+            _ => DseKill::Keep,
         };
 
-        if kill_current {
-            stmts.remove(idx);
-            report.dse_eliminations += 1;
-            report.estimated_cycles_saved += 6;
+        if kill_current != DseKill::Keep {
+            // P7 gate for the IndexAssign overwrite: the pass guard
+            // (`is_side_effect_free`) admits trapping operands such as
+            // `10 / x`; the checker denies dropping them. Certified
+            // keeps the first store; Legacy applies and records.
+            let admitted = kill_current != DseKill::IndexOverwrite || {
+                let witness = crate::trust::StmtWitness {
+                    rule: "dead_store_overwrite".to_string(),
+                    before: vec![stmts[idx].clone(), stmts[idx + 1].clone()],
+                    after: vec![stmts[idx + 1].clone()],
+                };
+                crate::trust::admit_stmt_witness(&witness, func_view, report.p7_policy, report)
+            };
+            if admitted {
+                stmts.remove(idx);
+                report.dse_eliminations += 1;
+                report.estimated_cycles_saved += 6;
+            } else {
+                idx += 1;
+            }
         } else {
             idx += 1;
         }
