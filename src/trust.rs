@@ -1189,6 +1189,14 @@ pub fn prove_peephole_identities_exhaustive() -> Result<usize, String> {
 /// structs, loops, arrays, switches, bitwise idioms, and tail recursion, compiling each at `-O0`
 /// and `-O3` and verifying bit-identical execution!
 pub fn run_differential_fuzzer(num_programs: usize) -> Result<usize, String> {
+    crate::input_budgets::validate_fuzzer_count(num_programs)?;
+    if num_programs == 0 {
+        return Ok(0);
+    }
+    // Host metadata is an input to every O3 compilation, but it is invariant
+    // across this invocation. Detect it once rather than rereading `/proc/cpuinfo`
+    // for every generated program.
+    let host_cpu = crate::cpu::CpuFeatures::try_detect_host()?;
     let mut state: u64 = 0x676F_6C64_6136_3721; // deterministic seed `"golda67!"`
     let mut next_u64 = || -> u64 {
         state ^= state << 13;
@@ -1252,7 +1260,7 @@ fn main() -> int {{
         let (prog_o3, _) = crate::compile_to_sir_with_tier_and_report(
             &src,
             crate::ast::OptTier::O3,
-            &crate::cpu::CpuFeatures::detect_host(),
+            &host_cpu,
         )
         .map_err(|e| format!("Fuzz #{idx} O3 compile error: {e}"))?;
 

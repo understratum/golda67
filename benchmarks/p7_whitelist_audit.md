@@ -67,3 +67,15 @@ unknown-rule deny guarantees they can never be silently "verified".
 
 No enabled rule was found dishonest beyond the two holes above; no rule
 needed demotion to unsupported/experimental in this packet.
+
+## Addendum (integration packet, phase 3): fuel parity
+
+Tree and VM fuel units are identical by construction and verified
+exhaustively on an observation-emitting program: for every budget
+0..=104 (full run), both engines agree on completion, `EvalError::Fuel`
+on exhaustion, the partial observation prefix, and exact `fuel_used`
+(`tests/p6_corpus_differential_tests.rs::p6_fuel_parity_sweep_mid_observation_stream`).
+Units: tree = 1 tick per call entry / statement / expression node /
+CfgGraph block step (`reference_eval::tick`); VM = same ticks bundled
+per instruction at prepare time (`pending_fuel`), charged lump-sum.
+No gap.

@@ -11,7 +11,6 @@ use golda::cost_model::simulate_loop_mca;
 use golda::cpu::CpuFeatures;
 use golda::frontend::SinglePassCompiler;
 use golda::ll1::verify_ll1_grammar;
-use golda::pgo_branch::parse_pgo_profile;
 use golda::span::SourceFile;
 use golda::trust::{
     prove_peephole_identities_exhaustive, run_differential_fuzzer, validate_translation_equivalence,
@@ -192,7 +191,7 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
     let mut cpu = CpuFeatures::baseline();
     let mut tier = OptTier::O3;
     let mut pgo_weights: Option<HashMap<String, u64>> = None;
-    let mut fuzz_count = 64usize;
+    let mut fuzz_count = golda::input_budgets::FUZZER_DEFAULT_PROGRAMS;
     let mut emit_symbols = false;
     let mut filter_fn: Option<String> = None;
     let mut test_filter: Option<String> = None;
@@ -219,7 +218,7 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
                 i += 1;
             }
             "-native" | "--native" => {
-                cpu = CpuFeatures::native();
+                cpu = CpuFeatures::try_detect_host()?;
                 i += 1;
             }
             "-g" | "--symbols" => {
@@ -271,16 +270,16 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
                 if i + 1 >= args.len() {
                     return Err("expected profile path after `--pgo`".to_string());
                 }
-                let text = fs::read_to_string(&args[i + 1])
-                    .map_err(|e| format!("cannot read PGO profile `{}`: {e}", args[i + 1]))?;
-                pgo_weights = Some(parse_pgo_profile(&text));
+                pgo_weights = Some(golda::pgo_branch::read_pgo_profile(
+                    std::path::Path::new(&args[i + 1]),
+                )?);
                 i += 2;
             }
             _ if a.starts_with("--pgo=") => {
                 let p = &a["--pgo=".len()..];
-                let text = fs::read_to_string(p)
-                    .map_err(|e| format!("cannot read PGO profile `{p}`: {e}"))?;
-                pgo_weights = Some(parse_pgo_profile(&text));
+                pgo_weights = Some(golda::pgo_branch::read_pgo_profile(
+                    std::path::Path::new(p),
+                )?);
                 i += 1;
             }
             "-o" | "--output" => {
@@ -322,6 +321,7 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
                     fuzz_count = positional
                         .parse::<usize>()
                         .map_err(|_| format!("expected integer fuzz count, got `{positional}`"))?;
+                    golda::input_budgets::validate_fuzzer_count(fuzz_count)?;
                     i += 1;
                 } else if subcommand.as_deref() == Some("std") && input.is_none() {
                     input = Some(PathBuf::from(positional));
@@ -358,6 +358,32 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
         test_filter,
         color,
     })
+}
+
+fn finish_compiled_process(
+    result: Result<golda::process_budget::ProcessOutput, golda::process_budget::ProcessError>,
+    description: &str,
+) -> ! {
+    use std::io::Write;
+
+    match result {
+        Ok(output) => {
+            let write_result = std::io::stdout()
+                .write_all(&output.stdout)
+                .and_then(|_| std::io::stdout().flush())
+                .and_then(|_| std::io::stderr().write_all(&output.stderr))
+                .and_then(|_| std::io::stderr().flush());
+            if let Err(error) = write_result {
+                eprintln!("error: failed to forward compiled program output: {error}");
+                process::exit(1);
+            }
+            process::exit(output.status.code().unwrap_or(1));
+        }
+        Err(error) => {
+            eprintln!("error: failed to execute {description}: {error}");
+            process::exit(1);
+        }
+    }
 }
 
 fn require_input<'a>(opts: &'a CliOptions, cmd: &str) -> &'a Path {
@@ -438,7 +464,23 @@ fn collect_loop_exprs<'a>(stmts: &'a [SirStmt], out: &mut Vec<&'a SirExpr>, stor
 }
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut collected_args = golda::input_budgets::CliArgs::new(
+        golda::input_budgets::CLI_ARGS_MAX_BYTES,
+    );
+    for arg in env::args_os().skip(1) {
+        if let Err(error) = collected_args.push_os(arg) {
+            eprintln!("error: {error}");
+            process::exit(1);
+        }
+    }
+    let args = collected_args.into_inner();
+    if let Err(error) = golda::input_budgets::validate_cli_args(
+        &args,
+        golda::input_budgets::CLI_ARGS_MAX_BYTES,
+    ) {
+        eprintln!("error: {error}");
+        process::exit(1);
+    }
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help" || a == "help") {
         print_help();
         return;
@@ -624,7 +666,13 @@ fn main() {
             }
         }
         "cpu" | "--cpu-info" => {
-            let host = CpuFeatures::native();
+            let host = match CpuFeatures::try_detect_host() {
+                Ok(host) => host,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    process::exit(1);
+                }
+            };
             let base = CpuFeatures::baseline();
             println!("{}", color::bold_cyan("=== Golda Host CPU & `-native` ISA Profile ==="));
             println!("  Detected Host CPU             : {}", host.model_name);
@@ -644,8 +692,8 @@ fn main() {
         }
         "mca" => {
             let path = require_input(&opts, "mca");
-            let src = fs::read_to_string(path).unwrap_or_else(|e| {
-                eprintln!("error: cannot read `{}`: {e}", path.display());
+            let src = golda::read_gld_source(path).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
                 process::exit(1);
             });
             let sf = SourceFile::new(path.display().to_string(), src.clone());
@@ -691,10 +739,10 @@ fn main() {
         }
         "check" => {
             let path = require_input(&opts, "check");
-            let src = match fs::read_to_string(path) {
+            let src = match golda::read_gld_source(path) {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("error: cannot read `{}`: {e}", path.display());
+                    eprintln!("error: {e}");
                     process::exit(1);
                 }
             };
@@ -1068,15 +1116,11 @@ fn main() {
                         artifact.compile_duration.as_secs_f64() * 1000.0,
                         artifact.bytes.len(),
                     );
-                    let status = Command::new(&tmp_bin).status();
+                    let result = golda::process_budget::run_compiled_program(
+                        &mut Command::new(&tmp_bin),
+                    );
                     let _ = fs::remove_file(&tmp_bin);
-                    match status {
-                        Ok(st) => process::exit(st.code().unwrap_or(1)),
-                        Err(e) => {
-                            eprintln!("error: failed to execute compiled test binary: {e}");
-                            process::exit(1);
-                        }
-                    }
+                    finish_compiled_process(result, "compiled test binary");
                 }
                 Err(rendered) => {
                     eprint!("{rendered}");
@@ -1109,15 +1153,11 @@ fn main() {
                 opts.pgo_weights.as_ref(),
             ) {
                 Ok(_) => {
-                    let status = Command::new(&tmp_bin).status();
+                    let result = golda::process_budget::run_compiled_program(
+                        &mut Command::new(&tmp_bin),
+                    );
                     let _ = fs::remove_file(&tmp_bin);
-                    match status {
-                        Ok(st) => process::exit(st.code().unwrap_or(1)),
-                        Err(e) => {
-                            eprintln!("error: failed to execute compiled binary: {e}");
-                            process::exit(1);
-                        }
-                    }
+                    finish_compiled_process(result, "compiled binary");
                 }
                 Err(rendered) => {
                     eprint!("{rendered}");

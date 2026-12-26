@@ -310,6 +310,10 @@ pub struct SinglePassCompiler {
 
     // Active function state
     locals: Vec<LocalSlot>,
+    /// P3 typed IDs: owner/revision identity of `locals`; bumped on every table swap/truncation.
+    slot_scope: crate::typed_ids::SlotScope,
+    /// P3 typed IDs: owner identity of the string pool (append-only, so no revision bumps).
+    str_scope: crate::typed_ids::StrScope,
     scopes: Vec<VarBinding>,
     scope_depth: usize,
     current_ret_ty: Type,
@@ -441,6 +445,8 @@ impl SinglePassCompiler {
             type_param_env: HashMap::new(),
             const_param_env: HashMap::new(),
             locals: Vec::new(),
+            slot_scope: crate::typed_ids::SlotScope::new(),
+            str_scope: crate::typed_ids::StrScope::new(),
             scopes: Vec::new(),
             scope_depth: 0,
             current_ret_ty: Type::Void,
@@ -479,6 +485,7 @@ impl SinglePassCompiler {
     ) -> Result<T, Diagnostic> {
         let saved_lexer = std::mem::replace(&mut self.lexer, Lexer::new(new_src));
         let saved_locals = std::mem::take(&mut self.locals);
+        self.slot_scope.bump();
         let saved_scopes = std::mem::take(&mut self.scopes);
         let saved_scope_depth = std::mem::replace(&mut self.scope_depth, 0);
         let saved_ret_ty = std::mem::replace(&mut self.current_ret_ty, Type::Void);
@@ -504,6 +511,7 @@ impl SinglePassCompiler {
 
         self.lexer = saved_lexer;
         self.locals = saved_locals;
+        self.slot_scope.bump();
         self.scopes = saved_scopes;
         self.scope_depth = saved_scope_depth;
         self.current_ret_ty = saved_ret_ty;
@@ -738,14 +746,30 @@ impl SinglePassCompiler {
         })
     }
 
+    /// Typed core: interns `s` and returns a handle bound to the string pool's owner.
+    fn intern_string_ref(&mut self, s: String) -> crate::typed_ids::StrRef {
+        let id = if let Some(&id) = self.string_dedup.get(&s) {
+            id
+        } else {
+            let id = self.strings.len();
+            self.string_dedup.insert(s.clone(), id);
+            self.strings.push(s);
+            id
+        };
+        self.str_scope.mint(id)
+    }
+    /// Checked remap of a string handle to its SIR pool index. A handle is minted
+    /// by this compiler's pool, which never truncates, so a refusal here is an
+    /// internal invariant violation, not user input.
+    fn str_index(&self, r: crate::typed_ids::StrRef) -> usize {
+        self.str_scope
+            .remap(r, self.strings.len())
+            .unwrap_or_else(|e| panic!("internal: string handle rejected by checked remap ({})", e.code()))
+    }
+    /// usize boundary for SIR construction (`SirExpr::StrId`): intern, then remap.
     fn intern_string(&mut self, s: String) -> usize {
-        if let Some(&id) = self.string_dedup.get(&s) {
-            return id;
-        }
-        let id = self.strings.len();
-        self.string_dedup.insert(s.clone(), id);
-        self.strings.push(s);
-        id
+        let r = self.intern_string_ref(s);
+        self.str_index(r)
     }
 
     fn eat_optional_semi(&mut self) -> Result<(), Diagnostic> {
@@ -2642,6 +2666,7 @@ impl SinglePassCompiler {
 
         // Always typecheck and ownership-verify `test "..." { ... }`!
         self.locals.clear();
+        self.slot_scope.bump();
         self.scopes.clear();
         self.local_slice_tainted_slots.clear();
         self.pending_stmts.clear();
@@ -2668,6 +2693,7 @@ impl SinglePassCompiler {
         self.defers.clear();
 
         let locals = std::mem::take(&mut self.locals);
+        self.slot_scope.bump();
         let matches_filter = self
             .test_filter
             .as_ref()
@@ -3158,8 +3184,44 @@ impl SinglePassCompiler {
         }
     }
 
+    /// Typed core of local allocation: returns a handle bound to the current
+    /// local-table revision.
+    pub(crate) fn alloc_local_typed(&mut self, name: String, ty: Type) -> crate::typed_ids::SlotId {
+        let qwords = self.local_qword_count(&ty);
+        let idx = self.locals.len();
+        self.locals.push(LocalSlot {
+            name,
+            ty,
+            qword_count: qwords,
+        });
+        self.slot_scope.mint(idx)
+    }
+
+    /// usize boundary for SIR construction: allocate typed, then remap immediately.
+    /// The handle is current by construction, so this can only fail on an internal bug.
     fn alloc_local(&mut self, name: String, ty: Type) -> usize {
-        let qwords = match &ty {
+        let id = self.alloc_local_typed(name, ty);
+        self.local_index(id)
+    }
+
+    /// Checked remap of a slot handle to its SIR index (internal invariant, see `str_index`).
+    fn local_index(&self, id: crate::typed_ids::SlotId) -> usize {
+        self.slot_scope
+            .remap(id, self.locals.len())
+            .unwrap_or_else(|e| panic!("internal: slot handle rejected by checked remap ({})", e.code()))
+    }
+
+    /// Checked remap of a typed slot handle; refusals map to E0920..E0922.
+    #[allow(dead_code)] // slice 1: consumers migrate in later P3 slices
+    pub(crate) fn resolve_local_id(&self, id: crate::typed_ids::SlotId) -> Result<usize, Diagnostic> {
+        self.slot_scope.remap(id, self.locals.len()).map_err(|e| {
+            Diagnostic::error(e.code(), "local slot handle rejected by checked remap", Span::new(0, 0), "stale or foreign slot handle")
+                .with_fix("resolve the slot again in the current local-table revision")
+        })
+    }
+
+    fn local_qword_count(&self, ty: &Type) -> usize {
+        match ty {
             Type::Void => 1,
             Type::Str | Type::Ref(_) | Type::Slice { .. } => 2,
             Type::I64x4 | Type::F64x4 => 4,
@@ -3174,14 +3236,7 @@ impl SinglePassCompiler {
                 .map(|s| s.fields.len().max(1))
                 .unwrap_or(1),
             _ => 1,
-        };
-        let idx = self.locals.len();
-        self.locals.push(LocalSlot {
-            name,
-            ty,
-            qword_count: qwords,
-        });
-        idx
+        }
     }
 
     fn parse_device_def(&mut self) -> Result<(), Diagnostic> {
@@ -8614,6 +8669,7 @@ impl SinglePassCompiler {
         self.expect(&TokenKind::LParen, "`(`")?;
 
         self.locals.clear();
+        self.slot_scope.bump();
         self.scopes.clear();
         self.pending_stmts.clear();
         self.defers.clear();
@@ -8785,6 +8841,7 @@ impl SinglePassCompiler {
                         slot_names.remove(&popped.slot);
                     }
                     self.locals.pop();
+                    self.slot_scope.bump();
                 }
                 return Err(Diagnostic::error(
                     if is_req { "E0507" } else { "E0508" },
@@ -8804,6 +8861,7 @@ impl SinglePassCompiler {
                     slot_names.remove(&popped.slot);
                 }
                 self.locals.pop();
+                self.slot_scope.bump();
             }
 
             let Some(sym_ce) = sym_opt else {
@@ -9063,7 +9121,10 @@ impl SinglePassCompiler {
             ret_ty: sir_ret_ty,
             is_pure: inferred_pure,
             is_async: is_async_kw,
-            locals: std::mem::take(&mut self.locals),
+            locals: {
+                self.slot_scope.bump();
+                std::mem::take(&mut self.locals)
+            },
             body,
             span: fn_span.merge(name_span),
         };
@@ -9322,6 +9383,7 @@ impl SinglePassCompiler {
         self.in_defer_depth -= 1;
         self.scopes = saved_scopes;
         self.locals = saved_locals;
+        self.slot_scope.bump();
         self.pending_stmts = saved_pending;
         check_res.map_err(|mut d| {
             if !d.original_source_span {
@@ -15700,10 +15762,21 @@ impl SinglePassCompiler {
                         "forbidden path traversal",
                     ));
                 }
-                let data = std::fs::read_to_string(&rel_path).map_err(|err| {
+                let data = crate::input_budgets::read_string(
+                    std::path::Path::new(&rel_path),
+                    crate::input_budgets::EMBED_STR_MAX_BYTES,
+                )
+                .map_err(|err| {
+                    let detail = match err {
+                        crate::input_budgets::ReadError::TooLarge => format!(
+                            "file exceeds the {} byte limit",
+                            crate::input_budgets::EMBED_STR_MAX_BYTES
+                        ),
+                        crate::input_budgets::ReadError::Io(err) => err.to_string(),
+                    };
                     Diagnostic::error(
                         "E0405",
-                        format!("`@embed_str` failed to read `{rel_path}`: {err}"),
+                        format!("`@embed_str` failed to read `{rel_path}`: {detail}"),
                         span,
                         "file read failed",
                     )
@@ -20706,3 +20779,7 @@ mod lazy_statement_template_recursion_tests {
         assert!(try_capture(&c, "t1", 4096).0);
     }
 }
+
+#[cfg(test)]
+#[path = "frontend_typed_ids_tests.rs"]
+mod typed_ids_site_tests;

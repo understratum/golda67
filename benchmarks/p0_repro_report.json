@@ -1,5 +1,5 @@
 {
-  "generated_utc": "2026-12-25T17:04:34.829460+00:00",
+  "generated_utc": "2026-12-25T20:56:27.408273+00:00",
   "golda_binary": "/home/user/golda67/target/release/golda",
   "runs_per_file": 10,
   "command": "./target/release/golda build <file> -o <tmp>",
@@ -12,7 +12,7 @@
           "exit_code": 0,
           "size": 1256,
           "sha256": "d13d8b592be3bfcac22a95b72e737fb48af3a1890add63b3a2f66ff71f7b37cf",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_05_futamura_simd_shader.run01.bin` (linux-x86_64, O3, profile `x86-64`, 1256 bytes) in 5257 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_05_futamura_simd_shader.run01.bin` (linux-x86_64, O3, profile `x86-64`, 1256 bytes) in 5250 \u00b5s",
           "run": 1,
           "seconds": 0.008
         },
@@ -20,73 +20,73 @@
           "exit_code": 0,
           "size": 1256,
           "sha256": "d13d8b592be3bfcac22a95b72e737fb48af3a1890add63b3a2f66ff71f7b37cf",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_05_futamura_simd_shader.run02.bin` (linux-x86_64, O3, profile `x86-64`, 1256 bytes) in 5025 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_05_futamura_simd_shader.run02.bin` (linux-x86_64, O3, profile `x86-64`, 1256 bytes) in 3739 \u00b5s",
           "run": 2,
-          "seconds": 0.007
+          "seconds": 0.005
         },
         {
           "exit_code": 0,
           "size": 1256,
           "sha256": "d13d8b592be3bfcac22a95b72e737fb48af3a1890add63b3a2f66ff71f7b37cf",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_05_futamura_simd_shader.run03.bin` (linux-x86_64, O3, profile `x86-64`, 1256 bytes) in 5110 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_05_futamura_simd_shader.run03.bin` (linux-x86_64, O3, profile `x86-64`, 1256 bytes) in 3550 \u00b5s",
           "run": 3,
+          "seconds": 0.005
+        },
+        {
+          "exit_code": 0,
+          "size": 1256,
+          "sha256": "d13d8b592be3bfcac22a95b72e737fb48af3a1890add63b3a2f66ff71f7b37cf",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_05_futamura_simd_shader.run04.bin` (linux-x86_64, O3, profile `x86-64`, 1256 bytes) in 3584 \u00b5s",
+          "run": 4,
+          "seconds": 0.005
+        },
+        {
+          "exit_code": 0,
+          "size": 1256,
+          "sha256": "d13d8b592be3bfcac22a95b72e737fb48af3a1890add63b3a2f66ff71f7b37cf",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_05_futamura_simd_shader.run05.bin` (linux-x86_64, O3, profile `x86-64`, 1256 bytes) in 3569 \u00b5s",
+          "run": 5,
+          "seconds": 0.005
+        },
+        {
+          "exit_code": 0,
+          "size": 1256,
+          "sha256": "d13d8b592be3bfcac22a95b72e737fb48af3a1890add63b3a2f66ff71f7b37cf",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_05_futamura_simd_shader.run06.bin` (linux-x86_64, O3, profile `x86-64`, 1256 bytes) in 3603 \u00b5s",
+          "run": 6,
+          "seconds": 0.005
+        },
+        {
+          "exit_code": 0,
+          "size": 1256,
+          "sha256": "d13d8b592be3bfcac22a95b72e737fb48af3a1890add63b3a2f66ff71f7b37cf",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_05_futamura_simd_shader.run07.bin` (linux-x86_64, O3, profile `x86-64`, 1256 bytes) in 3503 \u00b5s",
+          "run": 7,
+          "seconds": 0.005
+        },
+        {
+          "exit_code": 0,
+          "size": 1256,
+          "sha256": "d13d8b592be3bfcac22a95b72e737fb48af3a1890add63b3a2f66ff71f7b37cf",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_05_futamura_simd_shader.run08.bin` (linux-x86_64, O3, profile `x86-64`, 1256 bytes) in 3464 \u00b5s",
+          "run": 8,
+          "seconds": 0.005
+        },
+        {
+          "exit_code": 0,
+          "size": 1256,
+          "sha256": "d13d8b592be3bfcac22a95b72e737fb48af3a1890add63b3a2f66ff71f7b37cf",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_05_futamura_simd_shader.run09.bin` (linux-x86_64, O3, profile `x86-64`, 1256 bytes) in 4951 \u00b5s",
+          "run": 9,
           "seconds": 0.007
         },
         {
           "exit_code": 0,
           "size": 1256,
           "sha256": "d13d8b592be3bfcac22a95b72e737fb48af3a1890add63b3a2f66ff71f7b37cf",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_05_futamura_simd_shader.run04.bin` (linux-x86_64, O3, profile `x86-64`, 1256 bytes) in 6069 \u00b5s",
-          "run": 4,
-          "seconds": 0.009
-        },
-        {
-          "exit_code": 0,
-          "size": 1256,
-          "sha256": "d13d8b592be3bfcac22a95b72e737fb48af3a1890add63b3a2f66ff71f7b37cf",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_05_futamura_simd_shader.run05.bin` (linux-x86_64, O3, profile `x86-64`, 1256 bytes) in 8192 \u00b5s",
-          "run": 5,
-          "seconds": 0.011
-        },
-        {
-          "exit_code": 0,
-          "size": 1256,
-          "sha256": "d13d8b592be3bfcac22a95b72e737fb48af3a1890add63b3a2f66ff71f7b37cf",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_05_futamura_simd_shader.run06.bin` (linux-x86_64, O3, profile `x86-64`, 1256 bytes) in 8246 \u00b5s",
-          "run": 6,
-          "seconds": 0.011
-        },
-        {
-          "exit_code": 0,
-          "size": 1256,
-          "sha256": "d13d8b592be3bfcac22a95b72e737fb48af3a1890add63b3a2f66ff71f7b37cf",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_05_futamura_simd_shader.run07.bin` (linux-x86_64, O3, profile `x86-64`, 1256 bytes) in 7714 \u00b5s",
-          "run": 7,
-          "seconds": 0.01
-        },
-        {
-          "exit_code": 0,
-          "size": 1256,
-          "sha256": "d13d8b592be3bfcac22a95b72e737fb48af3a1890add63b3a2f66ff71f7b37cf",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_05_futamura_simd_shader.run08.bin` (linux-x86_64, O3, profile `x86-64`, 1256 bytes) in 7585 \u00b5s",
-          "run": 8,
-          "seconds": 0.01
-        },
-        {
-          "exit_code": 0,
-          "size": 1256,
-          "sha256": "d13d8b592be3bfcac22a95b72e737fb48af3a1890add63b3a2f66ff71f7b37cf",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_05_futamura_simd_shader.run09.bin` (linux-x86_64, O3, profile `x86-64`, 1256 bytes) in 7650 \u00b5s",
-          "run": 9,
-          "seconds": 0.01
-        },
-        {
-          "exit_code": 0,
-          "size": 1256,
-          "sha256": "d13d8b592be3bfcac22a95b72e737fb48af3a1890add63b3a2f66ff71f7b37cf",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_05_futamura_simd_shader.run10.bin` (linux-x86_64, O3, profile `x86-64`, 1256 bytes) in 7729 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_05_futamura_simd_shader.run10.bin` (linux-x86_64, O3, profile `x86-64`, 1256 bytes) in 4594 \u00b5s",
           "run": 10,
-          "seconds": 0.01
+          "seconds": 0.006
         }
       ],
       "distinct_hashes": 1,
@@ -128,87 +128,86 @@
           "exit_code": 0,
           "size": 1048,
           "sha256": "78ebf9ad185d1d0c9ed051fd1ab591b37a5ed1cb08bc77aef0f40048a03bb52a",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_06_futamura_cyclic_vm.run01.bin` (linux-x86_64, O3, profile `x86-64`, 1048 bytes) in 12685 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_06_futamura_cyclic_vm.run01.bin` (linux-x86_64, O3, profile `x86-64`, 1048 bytes) in 7475 \u00b5s",
           "run": 1,
-          "seconds": 0.015
+          "seconds": 0.009
         },
         {
           "exit_code": 0,
           "size": 1048,
           "sha256": "78ebf9ad185d1d0c9ed051fd1ab591b37a5ed1cb08bc77aef0f40048a03bb52a",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_06_futamura_cyclic_vm.run02.bin` (linux-x86_64, O3, profile `x86-64`, 1048 bytes) in 10693 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_06_futamura_cyclic_vm.run02.bin` (linux-x86_64, O3, profile `x86-64`, 1048 bytes) in 7255 \u00b5s",
           "run": 2,
-          "seconds": 0.013
+          "seconds": 0.009
         },
         {
           "exit_code": 0,
           "size": 1048,
-          "sha256": "7ba975d8641fdde3486d68ab4de45d8f6305b01f2122bcd3da037b3ce756565f",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_06_futamura_cyclic_vm.run03.bin` (linux-x86_64, O3, profile `x86-64`, 1048 bytes) in 8318 \u00b5s",
+          "sha256": "78ebf9ad185d1d0c9ed051fd1ab591b37a5ed1cb08bc77aef0f40048a03bb52a",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_06_futamura_cyclic_vm.run03.bin` (linux-x86_64, O3, profile `x86-64`, 1048 bytes) in 7252 \u00b5s",
           "run": 3,
+          "seconds": 0.009
+        },
+        {
+          "exit_code": 0,
+          "size": 1048,
+          "sha256": "78ebf9ad185d1d0c9ed051fd1ab591b37a5ed1cb08bc77aef0f40048a03bb52a",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_06_futamura_cyclic_vm.run04.bin` (linux-x86_64, O3, profile `x86-64`, 1048 bytes) in 7302 \u00b5s",
+          "run": 4,
+          "seconds": 0.009
+        },
+        {
+          "exit_code": 0,
+          "size": 1048,
+          "sha256": "78ebf9ad185d1d0c9ed051fd1ab591b37a5ed1cb08bc77aef0f40048a03bb52a",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_06_futamura_cyclic_vm.run05.bin` (linux-x86_64, O3, profile `x86-64`, 1048 bytes) in 7381 \u00b5s",
+          "run": 5,
+          "seconds": 0.009
+        },
+        {
+          "exit_code": 0,
+          "size": 1048,
+          "sha256": "78ebf9ad185d1d0c9ed051fd1ab591b37a5ed1cb08bc77aef0f40048a03bb52a",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_06_futamura_cyclic_vm.run06.bin` (linux-x86_64, O3, profile `x86-64`, 1048 bytes) in 7679 \u00b5s",
+          "run": 6,
           "seconds": 0.01
         },
         {
           "exit_code": 0,
           "size": 1048,
           "sha256": "78ebf9ad185d1d0c9ed051fd1ab591b37a5ed1cb08bc77aef0f40048a03bb52a",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_06_futamura_cyclic_vm.run04.bin` (linux-x86_64, O3, profile `x86-64`, 1048 bytes) in 8490 \u00b5s",
-          "run": 4,
-          "seconds": 0.011
-        },
-        {
-          "exit_code": 0,
-          "size": 1048,
-          "sha256": "7ba975d8641fdde3486d68ab4de45d8f6305b01f2122bcd3da037b3ce756565f",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_06_futamura_cyclic_vm.run05.bin` (linux-x86_64, O3, profile `x86-64`, 1048 bytes) in 10299 \u00b5s",
-          "run": 5,
-          "seconds": 0.012
-        },
-        {
-          "exit_code": 0,
-          "size": 1048,
-          "sha256": "7ba975d8641fdde3486d68ab4de45d8f6305b01f2122bcd3da037b3ce756565f",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_06_futamura_cyclic_vm.run06.bin` (linux-x86_64, O3, profile `x86-64`, 1048 bytes) in 11048 \u00b5s",
-          "run": 6,
-          "seconds": 0.014
-        },
-        {
-          "exit_code": 0,
-          "size": 1048,
-          "sha256": "7ba975d8641fdde3486d68ab4de45d8f6305b01f2122bcd3da037b3ce756565f",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_06_futamura_cyclic_vm.run07.bin` (linux-x86_64, O3, profile `x86-64`, 1048 bytes) in 11991 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_06_futamura_cyclic_vm.run07.bin` (linux-x86_64, O3, profile `x86-64`, 1048 bytes) in 7625 \u00b5s",
           "run": 7,
-          "seconds": 0.015
+          "seconds": 0.009
         },
         {
           "exit_code": 0,
           "size": 1048,
-          "sha256": "7ba975d8641fdde3486d68ab4de45d8f6305b01f2122bcd3da037b3ce756565f",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_06_futamura_cyclic_vm.run08.bin` (linux-x86_64, O3, profile `x86-64`, 1048 bytes) in 8581 \u00b5s",
+          "sha256": "78ebf9ad185d1d0c9ed051fd1ab591b37a5ed1cb08bc77aef0f40048a03bb52a",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_06_futamura_cyclic_vm.run08.bin` (linux-x86_64, O3, profile `x86-64`, 1048 bytes) in 7729 \u00b5s",
           "run": 8,
-          "seconds": 0.011
+          "seconds": 0.01
         },
         {
           "exit_code": 0,
           "size": 1048,
           "sha256": "78ebf9ad185d1d0c9ed051fd1ab591b37a5ed1cb08bc77aef0f40048a03bb52a",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_06_futamura_cyclic_vm.run09.bin` (linux-x86_64, O3, profile `x86-64`, 1048 bytes) in 8576 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_06_futamura_cyclic_vm.run09.bin` (linux-x86_64, O3, profile `x86-64`, 1048 bytes) in 7588 \u00b5s",
           "run": 9,
-          "seconds": 0.011
+          "seconds": 0.01
         },
         {
           "exit_code": 0,
           "size": 1048,
           "sha256": "78ebf9ad185d1d0c9ed051fd1ab591b37a5ed1cb08bc77aef0f40048a03bb52a",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_06_futamura_cyclic_vm.run10.bin` (linux-x86_64, O3, profile `x86-64`, 1048 bytes) in 10236 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_06_futamura_cyclic_vm.run10.bin` (linux-x86_64, O3, profile `x86-64`, 1048 bytes) in 7722 \u00b5s",
           "run": 10,
-          "seconds": 0.013
+          "seconds": 0.01
         }
       ],
-      "distinct_hashes": 2,
+      "distinct_hashes": 1,
       "distinct_sha256": [
-        "78ebf9ad185d1d0c9ed051fd1ab591b37a5ed1cb08bc77aef0f40048a03bb52a",
-        "7ba975d8641fdde3486d68ab4de45d8f6305b01f2122bcd3da037b3ce756565f"
+        "78ebf9ad185d1d0c9ed051fd1ab591b37a5ed1cb08bc77aef0f40048a03bb52a"
       ],
       "sizes": [
         1048,
@@ -234,13 +233,8 @@
         0,
         0
       ],
-      "deterministic": false,
-      "first_divergence": {
-        "run": 3,
-        "sha256": "7ba975d8641fdde3486d68ab4de45d8f6305b01f2122bcd3da037b3ce756565f",
-        "reference_run": 1,
-        "reference_sha256": "78ebf9ad185d1d0c9ed051fd1ab591b37a5ed1cb08bc77aef0f40048a03bb52a"
-      }
+      "deterministic": true,
+      "first_divergence": null
     },
     {
       "file": "benchmarks/golda_07_futamura_cogen_regex.gld",
@@ -250,63 +244,63 @@
           "exit_code": 0,
           "size": 1472,
           "sha256": "83a9023fdf0a0115de5bf7f97a1cfcb0d5a5135789e03a6fd0e6aeaf94dd16a2",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_07_futamura_cogen_regex.run01.bin` (linux-x86_64, O3, profile `x86-64`, 1472 bytes) in 10031 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_07_futamura_cogen_regex.run01.bin` (linux-x86_64, O3, profile `x86-64`, 1472 bytes) in 5091 \u00b5s",
           "run": 1,
-          "seconds": 0.013
+          "seconds": 0.007
         },
         {
           "exit_code": 0,
           "size": 1472,
           "sha256": "83a9023fdf0a0115de5bf7f97a1cfcb0d5a5135789e03a6fd0e6aeaf94dd16a2",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_07_futamura_cogen_regex.run02.bin` (linux-x86_64, O3, profile `x86-64`, 1472 bytes) in 6797 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_07_futamura_cogen_regex.run02.bin` (linux-x86_64, O3, profile `x86-64`, 1472 bytes) in 5177 \u00b5s",
           "run": 2,
-          "seconds": 0.01
+          "seconds": 0.007
         },
         {
           "exit_code": 0,
           "size": 1472,
           "sha256": "83a9023fdf0a0115de5bf7f97a1cfcb0d5a5135789e03a6fd0e6aeaf94dd16a2",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_07_futamura_cogen_regex.run03.bin` (linux-x86_64, O3, profile `x86-64`, 1472 bytes) in 6286 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_07_futamura_cogen_regex.run03.bin` (linux-x86_64, O3, profile `x86-64`, 1472 bytes) in 5045 \u00b5s",
           "run": 3,
-          "seconds": 0.009
+          "seconds": 0.007
         },
         {
           "exit_code": 0,
           "size": 1472,
           "sha256": "83a9023fdf0a0115de5bf7f97a1cfcb0d5a5135789e03a6fd0e6aeaf94dd16a2",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_07_futamura_cogen_regex.run04.bin` (linux-x86_64, O3, profile `x86-64`, 1472 bytes) in 6575 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_07_futamura_cogen_regex.run04.bin` (linux-x86_64, O3, profile `x86-64`, 1472 bytes) in 5078 \u00b5s",
           "run": 4,
-          "seconds": 0.009
+          "seconds": 0.007
         },
         {
           "exit_code": 0,
           "size": 1472,
           "sha256": "83a9023fdf0a0115de5bf7f97a1cfcb0d5a5135789e03a6fd0e6aeaf94dd16a2",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_07_futamura_cogen_regex.run05.bin` (linux-x86_64, O3, profile `x86-64`, 1472 bytes) in 7083 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_07_futamura_cogen_regex.run05.bin` (linux-x86_64, O3, profile `x86-64`, 1472 bytes) in 5324 \u00b5s",
           "run": 5,
-          "seconds": 0.009
+          "seconds": 0.007
         },
         {
           "exit_code": 0,
           "size": 1472,
           "sha256": "83a9023fdf0a0115de5bf7f97a1cfcb0d5a5135789e03a6fd0e6aeaf94dd16a2",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_07_futamura_cogen_regex.run06.bin` (linux-x86_64, O3, profile `x86-64`, 1472 bytes) in 6097 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_07_futamura_cogen_regex.run06.bin` (linux-x86_64, O3, profile `x86-64`, 1472 bytes) in 5114 \u00b5s",
           "run": 6,
-          "seconds": 0.008
+          "seconds": 0.007
         },
         {
           "exit_code": 0,
           "size": 1472,
           "sha256": "83a9023fdf0a0115de5bf7f97a1cfcb0d5a5135789e03a6fd0e6aeaf94dd16a2",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_07_futamura_cogen_regex.run07.bin` (linux-x86_64, O3, profile `x86-64`, 1472 bytes) in 5731 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_07_futamura_cogen_regex.run07.bin` (linux-x86_64, O3, profile `x86-64`, 1472 bytes) in 5086 \u00b5s",
           "run": 7,
-          "seconds": 0.008
+          "seconds": 0.007
         },
         {
           "exit_code": 0,
           "size": 1472,
           "sha256": "83a9023fdf0a0115de5bf7f97a1cfcb0d5a5135789e03a6fd0e6aeaf94dd16a2",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_07_futamura_cogen_regex.run08.bin` (linux-x86_64, O3, profile `x86-64`, 1472 bytes) in 5613 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_07_futamura_cogen_regex.run08.bin` (linux-x86_64, O3, profile `x86-64`, 1472 bytes) in 5666 \u00b5s",
           "run": 8,
           "seconds": 0.008
         },
@@ -314,7 +308,7 @@
           "exit_code": 0,
           "size": 1472,
           "sha256": "83a9023fdf0a0115de5bf7f97a1cfcb0d5a5135789e03a6fd0e6aeaf94dd16a2",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_07_futamura_cogen_regex.run09.bin` (linux-x86_64, O3, profile `x86-64`, 1472 bytes) in 5661 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_07_futamura_cogen_regex.run09.bin` (linux-x86_64, O3, profile `x86-64`, 1472 bytes) in 5445 \u00b5s",
           "run": 9,
           "seconds": 0.008
         },
@@ -322,7 +316,7 @@
           "exit_code": 0,
           "size": 1472,
           "sha256": "83a9023fdf0a0115de5bf7f97a1cfcb0d5a5135789e03a6fd0e6aeaf94dd16a2",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/golda_07_futamura_cogen_regex.run10.bin` (linux-x86_64, O3, profile `x86-64`, 1472 bytes) in 5747 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/golda_07_futamura_cogen_regex.run10.bin` (linux-x86_64, O3, profile `x86-64`, 1472 bytes) in 5640 \u00b5s",
           "run": 10,
           "seconds": 0.008
         }
@@ -366,47 +360,47 @@
           "exit_code": 0,
           "size": 1314,
           "sha256": "4864233d11557518a94c77d5176c4efcc3d356d7a2635c50e17a80e960fb5b68",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/01_hello.run01.bin` (linux-x86_64, O3, profile `x86-64`, 1314 bytes) in 620 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/01_hello.run01.bin` (linux-x86_64, O3, profile `x86-64`, 1314 bytes) in 710 \u00b5s",
           "run": 1,
-          "seconds": 0.002
+          "seconds": 0.003
         },
         {
           "exit_code": 0,
           "size": 1314,
           "sha256": "4864233d11557518a94c77d5176c4efcc3d356d7a2635c50e17a80e960fb5b68",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/01_hello.run02.bin` (linux-x86_64, O3, profile `x86-64`, 1314 bytes) in 723 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/01_hello.run02.bin` (linux-x86_64, O3, profile `x86-64`, 1314 bytes) in 699 \u00b5s",
           "run": 2,
-          "seconds": 0.002
+          "seconds": 0.003
         },
         {
           "exit_code": 0,
           "size": 1314,
           "sha256": "4864233d11557518a94c77d5176c4efcc3d356d7a2635c50e17a80e960fb5b68",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/01_hello.run03.bin` (linux-x86_64, O3, profile `x86-64`, 1314 bytes) in 607 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/01_hello.run03.bin` (linux-x86_64, O3, profile `x86-64`, 1314 bytes) in 659 \u00b5s",
           "run": 3,
-          "seconds": 0.002
+          "seconds": 0.003
         },
         {
           "exit_code": 0,
           "size": 1314,
           "sha256": "4864233d11557518a94c77d5176c4efcc3d356d7a2635c50e17a80e960fb5b68",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/01_hello.run04.bin` (linux-x86_64, O3, profile `x86-64`, 1314 bytes) in 607 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/01_hello.run04.bin` (linux-x86_64, O3, profile `x86-64`, 1314 bytes) in 722 \u00b5s",
           "run": 4,
-          "seconds": 0.002
+          "seconds": 0.003
         },
         {
           "exit_code": 0,
           "size": 1314,
           "sha256": "4864233d11557518a94c77d5176c4efcc3d356d7a2635c50e17a80e960fb5b68",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/01_hello.run05.bin` (linux-x86_64, O3, profile `x86-64`, 1314 bytes) in 585 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/01_hello.run05.bin` (linux-x86_64, O3, profile `x86-64`, 1314 bytes) in 741 \u00b5s",
           "run": 5,
-          "seconds": 0.002
+          "seconds": 0.003
         },
         {
           "exit_code": 0,
           "size": 1314,
           "sha256": "4864233d11557518a94c77d5176c4efcc3d356d7a2635c50e17a80e960fb5b68",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/01_hello.run06.bin` (linux-x86_64, O3, profile `x86-64`, 1314 bytes) in 640 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/01_hello.run06.bin` (linux-x86_64, O3, profile `x86-64`, 1314 bytes) in 646 \u00b5s",
           "run": 6,
           "seconds": 0.002
         },
@@ -414,33 +408,33 @@
           "exit_code": 0,
           "size": 1314,
           "sha256": "4864233d11557518a94c77d5176c4efcc3d356d7a2635c50e17a80e960fb5b68",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/01_hello.run07.bin` (linux-x86_64, O3, profile `x86-64`, 1314 bytes) in 643 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/01_hello.run07.bin` (linux-x86_64, O3, profile `x86-64`, 1314 bytes) in 817 \u00b5s",
           "run": 7,
-          "seconds": 0.002
+          "seconds": 0.003
         },
         {
           "exit_code": 0,
           "size": 1314,
           "sha256": "4864233d11557518a94c77d5176c4efcc3d356d7a2635c50e17a80e960fb5b68",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/01_hello.run08.bin` (linux-x86_64, O3, profile `x86-64`, 1314 bytes) in 633 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/01_hello.run08.bin` (linux-x86_64, O3, profile `x86-64`, 1314 bytes) in 841 \u00b5s",
           "run": 8,
-          "seconds": 0.002
+          "seconds": 0.003
         },
         {
           "exit_code": 0,
           "size": 1314,
           "sha256": "4864233d11557518a94c77d5176c4efcc3d356d7a2635c50e17a80e960fb5b68",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/01_hello.run09.bin` (linux-x86_64, O3, profile `x86-64`, 1314 bytes) in 586 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/01_hello.run09.bin` (linux-x86_64, O3, profile `x86-64`, 1314 bytes) in 638 \u00b5s",
           "run": 9,
-          "seconds": 0.002
+          "seconds": 0.003
         },
         {
           "exit_code": 0,
           "size": 1314,
           "sha256": "4864233d11557518a94c77d5176c4efcc3d356d7a2635c50e17a80e960fb5b68",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/01_hello.run10.bin` (linux-x86_64, O3, profile `x86-64`, 1314 bytes) in 598 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/01_hello.run10.bin` (linux-x86_64, O3, profile `x86-64`, 1314 bytes) in 654 \u00b5s",
           "run": 10,
-          "seconds": 0.002
+          "seconds": 0.003
         }
       ],
       "distinct_hashes": 1,
@@ -482,7 +476,7 @@
           "exit_code": 0,
           "size": 1701,
           "sha256": "466b9aca530be755673ce75d1c3fbf1ede2e75543d80305c1f80c2f5300aee0d",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/05_superopt_showcase.run01.bin` (linux-x86_64, O3, profile `x86-64`, 1701 bytes) in 4367 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/05_superopt_showcase.run01.bin` (linux-x86_64, O3, profile `x86-64`, 1701 bytes) in 3675 \u00b5s",
           "run": 1,
           "seconds": 0.006
         },
@@ -490,7 +484,7 @@
           "exit_code": 0,
           "size": 1701,
           "sha256": "466b9aca530be755673ce75d1c3fbf1ede2e75543d80305c1f80c2f5300aee0d",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/05_superopt_showcase.run02.bin` (linux-x86_64, O3, profile `x86-64`, 1701 bytes) in 4323 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/05_superopt_showcase.run02.bin` (linux-x86_64, O3, profile `x86-64`, 1701 bytes) in 3621 \u00b5s",
           "run": 2,
           "seconds": 0.006
         },
@@ -498,15 +492,15 @@
           "exit_code": 0,
           "size": 1701,
           "sha256": "466b9aca530be755673ce75d1c3fbf1ede2e75543d80305c1f80c2f5300aee0d",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/05_superopt_showcase.run03.bin` (linux-x86_64, O3, profile `x86-64`, 1701 bytes) in 4793 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/05_superopt_showcase.run03.bin` (linux-x86_64, O3, profile `x86-64`, 1701 bytes) in 3597 \u00b5s",
           "run": 3,
-          "seconds": 0.007
+          "seconds": 0.005
         },
         {
           "exit_code": 0,
           "size": 1701,
           "sha256": "466b9aca530be755673ce75d1c3fbf1ede2e75543d80305c1f80c2f5300aee0d",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/05_superopt_showcase.run04.bin` (linux-x86_64, O3, profile `x86-64`, 1701 bytes) in 4414 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/05_superopt_showcase.run04.bin` (linux-x86_64, O3, profile `x86-64`, 1701 bytes) in 4552 \u00b5s",
           "run": 4,
           "seconds": 0.006
         },
@@ -514,23 +508,23 @@
           "exit_code": 0,
           "size": 1701,
           "sha256": "466b9aca530be755673ce75d1c3fbf1ede2e75543d80305c1f80c2f5300aee0d",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/05_superopt_showcase.run05.bin` (linux-x86_64, O3, profile `x86-64`, 1701 bytes) in 4390 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/05_superopt_showcase.run05.bin` (linux-x86_64, O3, profile `x86-64`, 1701 bytes) in 3586 \u00b5s",
           "run": 5,
+          "seconds": 0.005
+        },
+        {
+          "exit_code": 0,
+          "size": 1701,
+          "sha256": "466b9aca530be755673ce75d1c3fbf1ede2e75543d80305c1f80c2f5300aee0d",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/05_superopt_showcase.run06.bin` (linux-x86_64, O3, profile `x86-64`, 1701 bytes) in 4146 \u00b5s",
+          "run": 6,
           "seconds": 0.006
         },
         {
           "exit_code": 0,
           "size": 1701,
           "sha256": "466b9aca530be755673ce75d1c3fbf1ede2e75543d80305c1f80c2f5300aee0d",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/05_superopt_showcase.run06.bin` (linux-x86_64, O3, profile `x86-64`, 1701 bytes) in 4498 \u00b5s",
-          "run": 6,
-          "seconds": 0.007
-        },
-        {
-          "exit_code": 0,
-          "size": 1701,
-          "sha256": "466b9aca530be755673ce75d1c3fbf1ede2e75543d80305c1f80c2f5300aee0d",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/05_superopt_showcase.run07.bin` (linux-x86_64, O3, profile `x86-64`, 1701 bytes) in 4504 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/05_superopt_showcase.run07.bin` (linux-x86_64, O3, profile `x86-64`, 1701 bytes) in 3943 \u00b5s",
           "run": 7,
           "seconds": 0.006
         },
@@ -538,7 +532,7 @@
           "exit_code": 0,
           "size": 1701,
           "sha256": "466b9aca530be755673ce75d1c3fbf1ede2e75543d80305c1f80c2f5300aee0d",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/05_superopt_showcase.run08.bin` (linux-x86_64, O3, profile `x86-64`, 1701 bytes) in 4300 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/05_superopt_showcase.run08.bin` (linux-x86_64, O3, profile `x86-64`, 1701 bytes) in 3906 \u00b5s",
           "run": 8,
           "seconds": 0.006
         },
@@ -546,7 +540,7 @@
           "exit_code": 0,
           "size": 1701,
           "sha256": "466b9aca530be755673ce75d1c3fbf1ede2e75543d80305c1f80c2f5300aee0d",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/05_superopt_showcase.run09.bin` (linux-x86_64, O3, profile `x86-64`, 1701 bytes) in 4386 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/05_superopt_showcase.run09.bin` (linux-x86_64, O3, profile `x86-64`, 1701 bytes) in 3947 \u00b5s",
           "run": 9,
           "seconds": 0.006
         },
@@ -554,7 +548,7 @@
           "exit_code": 0,
           "size": 1701,
           "sha256": "466b9aca530be755673ce75d1c3fbf1ede2e75543d80305c1f80c2f5300aee0d",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/05_superopt_showcase.run10.bin` (linux-x86_64, O3, profile `x86-64`, 1701 bytes) in 4294 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/05_superopt_showcase.run10.bin` (linux-x86_64, O3, profile `x86-64`, 1701 bytes) in 4116 \u00b5s",
           "run": 10,
           "seconds": 0.006
         }
@@ -598,7 +592,7 @@
           "exit_code": 0,
           "size": 3336,
           "sha256": "e1f4bb4127660a220fcac1d33a84f177011c498827562ded5a42b5c41a9271c8",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/09_nextgen_optimizer.run01.bin` (linux-x86_64, O3, profile `x86-64`, 3336 bytes) in 18489 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/09_nextgen_optimizer.run01.bin` (linux-x86_64, O3, profile `x86-64`, 3336 bytes) in 17786 \u00b5s",
           "run": 1,
           "seconds": 0.02
         },
@@ -606,73 +600,73 @@
           "exit_code": 0,
           "size": 3336,
           "sha256": "e1f4bb4127660a220fcac1d33a84f177011c498827562ded5a42b5c41a9271c8",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/09_nextgen_optimizer.run02.bin` (linux-x86_64, O3, profile `x86-64`, 3336 bytes) in 18728 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/09_nextgen_optimizer.run02.bin` (linux-x86_64, O3, profile `x86-64`, 3336 bytes) in 15868 \u00b5s",
           "run": 2,
-          "seconds": 0.021
+          "seconds": 0.018
         },
         {
           "exit_code": 0,
           "size": 3336,
           "sha256": "e1f4bb4127660a220fcac1d33a84f177011c498827562ded5a42b5c41a9271c8",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/09_nextgen_optimizer.run03.bin` (linux-x86_64, O3, profile `x86-64`, 3336 bytes) in 23610 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/09_nextgen_optimizer.run03.bin` (linux-x86_64, O3, profile `x86-64`, 3336 bytes) in 15905 \u00b5s",
           "run": 3,
-          "seconds": 0.026
+          "seconds": 0.018
         },
         {
           "exit_code": 0,
           "size": 3336,
           "sha256": "e1f4bb4127660a220fcac1d33a84f177011c498827562ded5a42b5c41a9271c8",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/09_nextgen_optimizer.run04.bin` (linux-x86_64, O3, profile `x86-64`, 3336 bytes) in 18695 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/09_nextgen_optimizer.run04.bin` (linux-x86_64, O3, profile `x86-64`, 3336 bytes) in 13246 \u00b5s",
           "run": 4,
-          "seconds": 0.021
+          "seconds": 0.015
         },
         {
           "exit_code": 0,
           "size": 3336,
           "sha256": "e1f4bb4127660a220fcac1d33a84f177011c498827562ded5a42b5c41a9271c8",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/09_nextgen_optimizer.run05.bin` (linux-x86_64, O3, profile `x86-64`, 3336 bytes) in 31090 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/09_nextgen_optimizer.run05.bin` (linux-x86_64, O3, profile `x86-64`, 3336 bytes) in 13030 \u00b5s",
           "run": 5,
-          "seconds": 0.034
+          "seconds": 0.015
         },
         {
           "exit_code": 0,
           "size": 3336,
           "sha256": "e1f4bb4127660a220fcac1d33a84f177011c498827562ded5a42b5c41a9271c8",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/09_nextgen_optimizer.run06.bin` (linux-x86_64, O3, profile `x86-64`, 3336 bytes) in 21913 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/09_nextgen_optimizer.run06.bin` (linux-x86_64, O3, profile `x86-64`, 3336 bytes) in 13741 \u00b5s",
           "run": 6,
-          "seconds": 0.025
+          "seconds": 0.015
         },
         {
           "exit_code": 0,
           "size": 3336,
           "sha256": "e1f4bb4127660a220fcac1d33a84f177011c498827562ded5a42b5c41a9271c8",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/09_nextgen_optimizer.run07.bin` (linux-x86_64, O3, profile `x86-64`, 3336 bytes) in 17943 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/09_nextgen_optimizer.run07.bin` (linux-x86_64, O3, profile `x86-64`, 3336 bytes) in 12865 \u00b5s",
           "run": 7,
-          "seconds": 0.02
+          "seconds": 0.014
         },
         {
           "exit_code": 0,
           "size": 3336,
           "sha256": "e1f4bb4127660a220fcac1d33a84f177011c498827562ded5a42b5c41a9271c8",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/09_nextgen_optimizer.run08.bin` (linux-x86_64, O3, profile `x86-64`, 3336 bytes) in 20654 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/09_nextgen_optimizer.run08.bin` (linux-x86_64, O3, profile `x86-64`, 3336 bytes) in 12899 \u00b5s",
           "run": 8,
-          "seconds": 0.023
+          "seconds": 0.014
         },
         {
           "exit_code": 0,
           "size": 3336,
           "sha256": "e1f4bb4127660a220fcac1d33a84f177011c498827562ded5a42b5c41a9271c8",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/09_nextgen_optimizer.run09.bin` (linux-x86_64, O3, profile `x86-64`, 3336 bytes) in 18631 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/09_nextgen_optimizer.run09.bin` (linux-x86_64, O3, profile `x86-64`, 3336 bytes) in 12659 \u00b5s",
           "run": 9,
-          "seconds": 0.021
+          "seconds": 0.014
         },
         {
           "exit_code": 0,
           "size": 3336,
           "sha256": "e1f4bb4127660a220fcac1d33a84f177011c498827562ded5a42b5c41a9271c8",
-          "output_tail": "\u2713 Built `/tmp/p0_repro_ks6f0g5e/09_nextgen_optimizer.run10.bin` (linux-x86_64, O3, profile `x86-64`, 3336 bytes) in 18553 \u00b5s",
+          "output_tail": "\u2713 Built `/tmp/p0_repro_0n8dnga5/09_nextgen_optimizer.run10.bin` (linux-x86_64, O3, profile `x86-64`, 3336 bytes) in 12725 \u00b5s",
           "run": 10,
-          "seconds": 0.021
+          "seconds": 0.014
         }
       ],
       "distinct_hashes": 1,

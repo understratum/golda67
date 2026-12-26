@@ -576,6 +576,9 @@ impl PreparedProgram {
             let frame = s.frames.last_mut().ok_or(EvalError::Bounds)?;
             let f = &self.functions[frame.function];
             let instruction = f.code.get(frame.pc).ok_or(EvalError::Bounds)?;
+            // Fuel unit (VM): instruction.fuel is a pre-charged bundle of
+            // tree ticks (see reference_eval::tick); charged lump-sum before
+            // execution. Exhaustion zeroes the budget => EvalError::Fuel.
             if *fuel < instruction.fuel { *fuel = 0; return Err(EvalError::Fuel); }
             *fuel -= instruction.fuel;
             frame.pc += 1;

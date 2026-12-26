@@ -13,6 +13,7 @@ A file with more than one distinct hash is a *result*, not a failure of
 this harness: the first diverging run and both hashes are recorded.
 """
 
+import argparse
 import hashlib
 import json
 import os
@@ -232,7 +233,29 @@ def render_md(report):
     return "\n".join(lines)
 
 
-def main():
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="P0 build-determinism harness")
+    ap.add_argument(
+        "--check",
+        action="store_true",
+        help="CI gate: write reports to --out-dir (committed reports are not "
+        "touched) and exit 1 if any corpus file yields >1 distinct hash, "
+        "any run exits non-zero, or a corpus file is missing.",
+    )
+    ap.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="report directory (default: benchmarks/ in normal mode, "
+        "target/determinism/ in --check mode)",
+    )
+    args = ap.parse_args(argv)
+    out_dir = args.out_dir or (
+        REPO / "target" / "determinism" if args.check else REPO / "benchmarks"
+    )
+    report_json = out_dir / REPORT_JSON.name
+    report_md = out_dir / REPORT_MD.name
+
     started = datetime.now(timezone.utc).isoformat()
     if not ensure_release_binary():
         return 1
@@ -251,10 +274,11 @@ def main():
         "command": COMMAND,
         "files": results,
     }
-    REPORT_JSON.write_text(json.dumps(report, indent=2) + "\n")
-    REPORT_MD.write_text(render_md(report))
-    print(f"[harness] wrote {REPORT_JSON}", flush=True)
-    print(f"[harness] wrote {REPORT_MD}", flush=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report_json.write_text(json.dumps(report, indent=2) + "\n")
+    report_md.write_text(render_md(report))
+    print(f"[harness] wrote {report_json}", flush=True)
+    print(f"[harness] wrote {report_md}", flush=True)
     print("[harness] === summary ===", flush=True)
     for f in results:
         print(
@@ -262,6 +286,37 @@ def main():
             f"deterministic={f['deterministic']}",
             flush=True,
         )
+    if not args.check:
+        return 0
+    return check_failures(results)
+
+
+def check_failures(results):
+    """CI gate verdict: 0 only if every file is single-hash and clean."""
+    failures = []
+    for f in results:
+        if f.get("error"):
+            failures.append(f"{f['file']}: {f['error']}")
+        elif f["distinct_hashes"] != 1:
+            failures.append(
+                f"{f['file']}: {f['distinct_hashes']} distinct hashes "
+                f"(expected 1): {', '.join(f['distinct_sha256'])}"
+            )
+        bad_exit = [r for r in f.get("runs", []) if r.get("exit_code") != 0]
+        if bad_exit:
+            failures.append(
+                f"{f['file']}: {len(bad_exit)} run(s) with non-zero exit"
+            )
+    if failures:
+        print("[harness] DETERMINISM GATE FAILED:", flush=True)
+        for line in failures:
+            print(f"[harness]   - {line}", flush=True)
+        return 1
+    print(
+        f"[harness] DETERMINISM GATE PASSED: {len(results)} files, "
+        f"{RUNS} runs each, 1 hash per file",
+        flush=True,
+    )
     return 0
 
 
