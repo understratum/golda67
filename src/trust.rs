@@ -2018,16 +2018,43 @@ fn check_load_forwarding(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
 /// rewrites are outside this rule's shape.
 fn check_dead_store(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
     if w.before.len() < 2 || w.after.len() != w.before.len() - 1 { return deny(WD::PatternMismatch); }
-    let SirStmt::IndexAssign { base_slot: b1, idx: i1, val: v1 } = &w.before[0] else { return deny(WD::PatternMismatch) };
-    let SirStmt::IndexAssign { base_slot: b2, idx: i2, .. } = &w.before[1] else { return deny(WD::PatternMismatch) };
-    if b1 != b2 || !expr_eq(i1, i2) { return deny(WD::PatternMismatch); }
     if w.after[..] != w.before[1..] { return deny(WD::PatternMismatch); }
-    if contains_call(v1) || contains_call(i1) { return deny(WD::DroppedEffect); }
-    if !int_typed(i1, func) { return deny(WD::OperandType); }
-    if let Err(d) = droppable(v1) { return deny(d); }
-    match droppable(i1) {
-        Ok(()) => WV::Accept,
-        Err(d) => deny(d),
+    match (&w.before[0], &w.before[1]) {
+        (
+            SirStmt::IndexAssign { base_slot: b1, idx: i1, val: v1 },
+            SirStmt::IndexAssign { base_slot: b2, idx: i2, .. },
+        ) => {
+            if b1 != b2 || !expr_eq(i1, i2) { return deny(WD::PatternMismatch); }
+            if contains_call(v1) || contains_call(i1) { return deny(WD::DroppedEffect); }
+            if !int_typed(i1, func) { return deny(WD::OperandType); }
+            if let Err(d) = droppable(v1) { return deny(d); }
+            match droppable(i1) {
+                Ok(()) => WV::Accept,
+                Err(d) => deny(d),
+            }
+        }
+        // Generalized (hook-expansion remainder phase 2): adjacent
+        // overwrite of the same struct field. Field identity
+        // (`base_slot`, `offset_slots`) is carried by the witness
+        // statements themselves -- nothing is lost in translation.
+        // The dropped first value must be droppable, and the second
+        // store's value must not read the base: it may observe the
+        // first store's field value (the optimizer site guards this
+        // too, but the checker re-derives it -- witnesses are
+        // self-certifying, not site-trusting).
+        (
+            SirStmt::FieldAssign { base_slot: b1, offset_slots: o1, val: v1 },
+            SirStmt::FieldAssign { base_slot: b2, offset_slots: o2, val: v2 },
+        ) => {
+            if b1 != b2 || o1 != o2 { return deny(WD::PatternMismatch); }
+            if crate::ssa_opt::expr_reads_slot(v2, *b1) { return deny(WD::PatternMismatch); }
+            if contains_call(v1) { return deny(WD::DroppedEffect); }
+            match droppable(v1) {
+                Ok(()) => WV::Accept,
+                Err(d) => deny(d),
+            }
+        }
+        _ => deny(WD::PatternMismatch),
     }
 }
 

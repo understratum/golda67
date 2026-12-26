@@ -173,6 +173,27 @@ fn p7_dead_store_rules_positive_and_negatives() {
     let read = let_stmt(slot(&f, "flag"), idx_expr(arr, SirExpr::Int(1), 8));
     let w = stmt_wit("dead_store_overwrite", vec![s1.clone(), read.clone(), s2.clone()], vec![read, s2]);
     assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch));
+    // Generalized dead_store_overwrite: adjacent FieldAssign overwrite
+    // (identity = (base_slot, offset_slots) carried by the stmts).
+    let fa = |base: usize, off: usize, val: SirExpr| SirStmt::FieldAssign { base_slot: base, offset_slots: off, val };
+    let w = stmt_wit("dead_store_overwrite",
+        vec![fa(arr, 0, SirExpr::Int(3)), fa(arr, 0, SirExpr::Int(7))],
+        vec![fa(arr, 0, SirExpr::Int(7))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept, "FieldAssign overwrite accept");
+    let w = stmt_wit("dead_store_overwrite",
+        vec![fa(arr, 0, SirExpr::Int(3)), fa(arr, 1, SirExpr::Int(7))],
+        vec![fa(arr, 1, SirExpr::Int(7))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "different field offset");
+    // Second store reading the base may observe the first store: deny.
+    let w = stmt_wit("dead_store_overwrite",
+        vec![fa(arr, 0, SirExpr::Int(3)), fa(arr, 0, SirExpr::FieldLoad { base_slot: arr, offset_slots: 0 })],
+        vec![fa(arr, 0, SirExpr::FieldLoad { base_slot: arr, offset_slots: 0 })]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "second value reads base");
+    // Trapping dropped field value denies DroppedTrap.
+    let w = stmt_wit("dead_store_overwrite",
+        vec![fa(arr, 0, bin(BinOp::Div, SirExpr::Int(10), SirExpr::Var(a))), fa(arr, 0, SirExpr::Int(7))],
+        vec![fa(arr, 0, SirExpr::Int(7))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedTrap), "trapping dropped field value");
     // Dead local: Let overwritten by the immediately following Assign.
     let x = slot(&f, "x");
     let w = stmt_wit("dead_local_store",

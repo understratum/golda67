@@ -373,3 +373,40 @@ fn p7_pipeline_load_forwarding_interception_adversarial_int_store() {
     let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
     assert!(body_debug(cf).contains("init: Index"), "load reads from memory under Certified: {:?}", cf.body);
 }
+
+#[test]
+fn p7_pipeline_dead_store_overwrite_field_trapping_value_gated_by_policy() {
+    // Generalized dead_store_overwrite (FieldAssign form): adjacent
+    // `p.x = 10 / d; p.x = 7`. The DSE pass guard admits the trapping
+    // Div as the dropped first value; the checker denies DroppedTrap
+    // (field identity carried by the witness stmts). Legacy drops the
+    // first store + records; Certified preserves both stores + Div.
+    let src = "struct P {x:int,y:int}\nfn f(d: int[1..100]) -> int { let mut p = P::{x:0,y:0}\np.x = 10 / d\np.x = 7\nreturn p.x + p.y }\nfn main() -> int { return f(2) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Legacy).unwrap();
+    let lf = legacy.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert_eq!(body_debug(lf).matches("FieldAssign").count(), 1, "Legacy drops the first field store: {:?}", lf.body);
+    assert_eq!(legacy.report.dse_eliminations, 1);
+    assert_eq!(legacy.report.p7_rejected_dropped_trap, 1);
+    assert_eq!(legacy.report.p7_admitted, 1);
+
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert_eq!(body_debug(cf).matches("FieldAssign").count(), 2, "Certified preserves both field stores: {:?}", cf.body);
+    assert!(body_debug(cf).contains("op: Div"), "trapping first field value preserved");
+    assert_eq!(cert.report.dse_eliminations, 0);
+    assert_eq!(cert.report.p7_rejected_dropped_trap, 1);
+    assert_eq!(cert.report.p7_admitted, 0);
+}
+
+#[test]
+fn p7_pipeline_dead_store_overwrite_field_pure_value_admits_under_certified() {
+    // Droppable first field value: generalized checker accepts,
+    // Certified applies the elimination.
+    let src = "struct P {x:int,y:int}\nfn f(d: int) -> int { let mut p = P::{x:0,y:0}\np.x = d + 1\np.x = 7\nreturn p.x + p.y }\nfn main() -> int { return f(2) }";
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert_eq!(body_debug(cf).matches("FieldAssign").count(), 1, "Certified applies the accepted field overwrite");
+    assert_eq!(cert.report.dse_eliminations, 1);
+    assert_eq!(cert.report.p7_admitted, 1);
+    assert_eq!(cert.report.p7_rejected_dropped_trap, 0);
+}
