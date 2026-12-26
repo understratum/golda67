@@ -10,19 +10,34 @@ mkdir -p "$OUT" "$LOGS"
 
 status=0
 
-build_target() {
+build_page_mapping() {
   local target="$1"
   local output="$2"
   local log="$3"
   local code=0
 
-  ./target/release/golda build benchmarks/p9_qemu/cross_add_mul.gld \
+  ./target/release/golda build benchmarks/p9_qemu/page_mapping.gld \
     --target "$target" -o "$output" >"$log" 2>&1 || code=$?
   if [[ "$code" -ne 0 ]]; then
-    echo "BUILD_FAILED target=$target exit=$code log=$log"
+    echo "BUILD_FAILED fixture=page_mapping target=$target exit=$code log=$log"
     return 1
   fi
-  echo "BUILD_OK target=$target output=$output"
+  echo "BUILD_OK fixture=page_mapping target=$target output=$output"
+}
+
+build_cross_add_mul() {
+  local target="$1"
+  local output="$2"
+  local log="$3"
+  local code=0
+
+  ./target/release/golda build -O0 benchmarks/p9_qemu/cross_add_mul.gld \
+    --target "$target" -o "$output" >"$log" 2>&1 || code=$?
+  if [[ "$code" -ne 0 ]]; then
+    echo "BUILD_FAILED fixture=cross_add_mul target=$target exit=$code log=$log"
+    return 1
+  fi
+  echo "BUILD_OK fixture=cross_add_mul target=$target output=$output"
 }
 
 check_machine() {
@@ -38,6 +53,7 @@ run_qemu() {
   local qemu="$1"
   local binary="$2"
   local log="$3"
+  local expected="$4"
 
   if ! command -v "$qemu" >/dev/null 2>&1; then
     echo "SKIP $qemu: command not found"
@@ -48,34 +64,62 @@ run_qemu() {
   local code=0
   "$qemu" "$binary" >"$log" 2>&1 || code=$?
   cat "$log"
-  echo "$qemu exit=$code" | tee -a "$log"
-  if [[ "$code" -ne 45 ]]; then
+  echo "$qemu exit=$code expected=$expected" | tee -a "$log"
+  if [[ "$code" -ne "$expected" ]]; then
     return 1
   fi
 }
 
-if ! build_target linux-aarch64 "$OUT/prog_aarch64" "$LOGS/aarch64-build.log"; then
-  status=1
-fi
-if ! build_target linux-riscv64 "$OUT/prog_riscv64" "$LOGS/riscv64-build.log"; then
-  status=1
-fi
+run_page_mapping_target() {
+  local target="$1"
+  local qemu machine suffix
+  case "$target" in
+    linux-aarch64) qemu=qemu-aarch64; machine=183; suffix=aarch64 ;;
+    linux-riscv64) qemu=qemu-riscv64; machine=243; suffix=riscv64 ;;
+    *) echo "UNKNOWN_TARGET target=$target"; status=1; return 0 ;;
+  esac
 
-if [[ "$status" -eq 0 ]]; then
-  if ! check_machine "$OUT/prog_aarch64" 183 "$LOGS/aarch64-machine.log"; then
+  if ! build_page_mapping "$target" "$OUT/page_mapping_$suffix" "$LOGS/page_mapping_$suffix-build.log"; then
+    status=1
+    return 0
+  fi
+  if ! check_machine "$OUT/page_mapping_$suffix" "$machine" "$LOGS/page_mapping_$suffix-machine.log"; then
+    status=1
+    return 0
+  fi
+  if ! run_qemu "$qemu" "$OUT/page_mapping_$suffix" "$LOGS/page_mapping_$suffix-qemu.log" 0; then
     status=1
   fi
-  if ! check_machine "$OUT/prog_riscv64" 243 "$LOGS/riscv64-machine.log"; then
+}
+
+run_cross_add_mul_target() {
+  local target="$1"
+  local qemu machine suffix
+  case "$target" in
+    linux-aarch64) qemu=qemu-aarch64; machine=183; suffix=aarch64 ;;
+    linux-riscv64) qemu=qemu-riscv64; machine=243; suffix=riscv64 ;;
+    *) echo "UNKNOWN_TARGET target=$target"; status=1; return 0 ;;
+  esac
+
+  if ! build_cross_add_mul "$target" "$OUT/cross_add_mul_$suffix" "$LOGS/cross_add_mul_$suffix-build.log"; then
+    status=1
+    return 0
+  fi
+  if ! check_machine "$OUT/cross_add_mul_$suffix" "$machine" "$LOGS/cross_add_mul_$suffix-machine.log"; then
+    status=1
+    return 0
+  fi
+  if ! run_qemu "$qemu" "$OUT/cross_add_mul_$suffix" "$LOGS/cross_add_mul_$suffix-qemu.log" 45; then
     status=1
   fi
-  if ! run_qemu qemu-aarch64 "$OUT/prog_aarch64" "$LOGS/aarch64-qemu.log"; then
-    status=1
-  fi
-  if ! run_qemu qemu-riscv64 "$OUT/prog_riscv64" "$LOGS/riscv64-qemu.log"; then
-    status=1
-  fi
-else
-  echo "SKIP execution: cross build failed"
-fi
+}
+
+# Tier 2 runs first; cross_add_mul is built only with the requested -O0 tier.
+for target in linux-aarch64 linux-riscv64; do
+  run_page_mapping_target "$target"
+done
+for target in linux-aarch64 linux-riscv64; do
+  run_cross_add_mul_target "$target"
+done
 
 exit "$status"

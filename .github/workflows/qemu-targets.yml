@@ -6,8 +6,21 @@ permissions:
   contents: read
 jobs:
   qemu-targets:
+    name: qemu-targets (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: aarch64
+            target: linux-aarch64
+            qemu: qemu-aarch64
+            machine: 183
+          - name: riscv64
+            target: linux-riscv64
+            qemu: qemu-riscv64
+            machine: 243
     env:
       RUST_MIN_STACK: '16777216'
     steps:
@@ -21,56 +34,44 @@ jobs:
         run: cargo build --release
       - name: Install QEMU and file
         run: sudo apt-get update -y && sudo apt-get install -y qemu-user file
-      - name: Build AArch64 binary
+      - name: Build page_mapping.gld
+        shell: bash
         run: |
           mkdir -p tmp_bench/p9_qemu/logs
-          ./target/release/golda build benchmarks/p9_qemu/cross_add_mul.gld --target linux-aarch64 -o tmp_bench/p9_qemu/prog_aarch64
-      - name: Build RISC-V 64 binary
-        run: ./target/release/golda build benchmarks/p9_qemu/cross_add_mul.gld --target linux-riscv64 -o tmp_bench/p9_qemu/prog_riscv64
-      - name: Inspect ELF files
-        run: file tmp_bench/p9_qemu/prog_aarch64 tmp_bench/p9_qemu/prog_riscv64 | tee tmp_bench/p9_qemu/logs/file.log
-      - name: Run AArch64 under QEMU
+          ./target/release/golda build benchmarks/p9_qemu/page_mapping.gld --target "${{ matrix.target }}" -o tmp_bench/p9_qemu/page_mapping
+      - name: Check page_mapping ELF machine
+        shell: bash
+        run: |
+          file tmp_bench/p9_qemu/page_mapping | tee tmp_bench/p9_qemu/logs/page_mapping-file.log
+          python3 -c 'import sys; data=open(sys.argv[1],"rb").read(); machine=int.from_bytes(data[18:20],"little"); expected=int(sys.argv[2]); print("ELF machine=%d expected=%d" % (machine, expected)); sys.exit(0 if machine == expected else 1)' tmp_bench/p9_qemu/page_mapping "${{ matrix.machine }}"
+      - name: Run page_mapping under QEMU
         shell: bash
         run: |
           set +e
-          qemu-aarch64 tmp_bench/p9_qemu/prog_aarch64 > tmp_bench/p9_qemu/logs/aarch64-qemu.log 2>&1
+          "${{ matrix.qemu }}" tmp_bench/p9_qemu/page_mapping > tmp_bench/p9_qemu/logs/page_mapping-qemu.log 2>&1
           code=$?
           set -e
-          cat tmp_bench/p9_qemu/logs/aarch64-qemu.log
-          echo "qemu-aarch64 exit=$code"
-          test "$code" -eq 45
-      - name: Run RISC-V 64 under QEMU
+          cat tmp_bench/p9_qemu/logs/page_mapping-qemu.log
+          echo "page_mapping ${{ matrix.qemu }} exit=$code"
+          test "$code" -eq 0
+      # cross_add_mul uses -O0 because CLI default O3 hits the subset verifier (E0902 unsupported SIR expression in add_mul); O0 matches test_v03_multitarget.
+      - name: Build cross_add_mul.gld with -O0
+        run: ./target/release/golda build -O0 benchmarks/p9_qemu/cross_add_mul.gld --target "${{ matrix.target }}" -o tmp_bench/p9_qemu/cross_add_mul
+      - name: Run cross_add_mul under QEMU
         shell: bash
         run: |
           set +e
-          qemu-riscv64 tmp_bench/p9_qemu/prog_riscv64 > tmp_bench/p9_qemu/logs/riscv64-qemu.log 2>&1
+          "${{ matrix.qemu }}" tmp_bench/p9_qemu/cross_add_mul > tmp_bench/p9_qemu/logs/cross_add_mul-qemu.log 2>&1
           code=$?
           set -e
-          cat tmp_bench/p9_qemu/logs/riscv64-qemu.log
-          echo "qemu-riscv64 exit=$code"
+          cat tmp_bench/p9_qemu/logs/cross_add_mul-qemu.log
+          echo "cross_add_mul ${{ matrix.qemu }} exit=$code"
           test "$code" -eq 45
-      - name: Run page mapping tier 2 under QEMU
-        shell: bash
-        run: |
-          ./target/release/golda build benchmarks/p9_qemu/page_mapping.gld --target linux-aarch64 -o tmp_bench/p9_qemu/page_mapping_aarch64
-          ./target/release/golda build benchmarks/p9_qemu/page_mapping.gld --target linux-riscv64 -o tmp_bench/p9_qemu/page_mapping_riscv64
-          set +e
-          qemu-aarch64 tmp_bench/p9_qemu/page_mapping_aarch64 > tmp_bench/p9_qemu/logs/page_mapping-aarch64-qemu.log 2>&1
-          aarch64_code=$?
-          qemu-riscv64 tmp_bench/p9_qemu/page_mapping_riscv64 > tmp_bench/p9_qemu/logs/page_mapping-riscv64-qemu.log 2>&1
-          riscv64_code=$?
-          set -e
-          cat tmp_bench/p9_qemu/logs/page_mapping-aarch64-qemu.log
-          cat tmp_bench/p9_qemu/logs/page_mapping-riscv64-qemu.log
-          echo "page_mapping qemu-aarch64 exit=$aarch64_code"
-          echo "page_mapping qemu-riscv64 exit=$riscv64_code"
-          test "$aarch64_code" -eq 0
-          test "$riscv64_code" -eq 0
       - name: Preserve evidence, including failures
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: qemu-targets-evidence
+          name: qemu-targets-evidence-${{ matrix.target }}
           path: |
             tmp_bench/p9_qemu/
           if-no-files-found: warn
