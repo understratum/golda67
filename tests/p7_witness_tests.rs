@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 use golda::ast::{BinOp, Interval, LocalSlot, SirExpr, SirFunc, SirStmt, Type};
 use golda::reference_eval::Value;
+use golda::stdlib::StdFn;
 use golda::span::Span;
 use golda::trust::{check_function_capsule, check_rewrite_witness, CapsuleCase, CapsuleDeny,
                    CapsuleVerdict, FunctionCapsuleWitness, RewriteRule, RewriteWitness, WitnessDeny,
@@ -51,6 +52,44 @@ fn p7_whitelist_positive_witnesses_accept() {
     accept(RewriteRule::BitXorSelfZero, bin(BinOp::BitXor, int_local(), int_local()), SirExpr::Int(0));
     accept(RewriteRule::AndTrueRight, bin(BinOp::And, bool_local(), SirExpr::Bool(true)), bool_local());
     accept(RewriteRule::OrFalseRight, bin(BinOp::Or, bool_local(), SirExpr::Bool(false)), bool_local());
+    // S2 kept-once identities.
+    accept(RewriteRule::XorZeroRight, bin(BinOp::BitXor, int_local(), SirExpr::Int(0)), int_local());
+    accept(RewriteRule::XorZeroLeft, bin(BinOp::BitXor, SirExpr::Int(0), int_local()), int_local());
+    accept(RewriteRule::OrZeroRight, bin(BinOp::BitOr, int_local(), SirExpr::Int(0)), int_local());
+    accept(RewriteRule::AndAllOnesRight, bin(BinOp::BitAnd, int_local(), SirExpr::Int(-1)), int_local());
+    accept(RewriteRule::DivOneRight, bin(BinOp::Div, int_local(), SirExpr::Int(1)), int_local());
+    accept(RewriteRule::MulNegOneRight, bin(BinOp::Mul, int_local(), SirExpr::Int(-1)), SirExpr::Unary { op: golda::ast::UnaryOp::Neg, expr: Box::new(int_local()) });
+    accept(RewriteRule::MulNegOneLeft, bin(BinOp::Mul, SirExpr::Int(-1), int_local()), SirExpr::Unary { op: golda::ast::UnaryOp::Neg, expr: Box::new(int_local()) });
+    accept(RewriteRule::MulPow2Shift, bin(BinOp::Mul, int_local(), SirExpr::Int(16)), bin(BinOp::Shl, int_local(), SirExpr::Int(4)));
+    accept(RewriteRule::MulPow2Shift, bin(BinOp::Mul, SirExpr::Int(8), int_local()), bin(BinOp::Shl, int_local(), SirExpr::Int(3)));
+    // S3 dropped/self identities.
+    accept(RewriteRule::AndZeroRight, bin(BinOp::BitAnd, int_local(), SirExpr::Int(0)), SirExpr::Int(0));
+    accept(RewriteRule::AndSelf, bin(BinOp::BitAnd, int_local(), int_local()), int_local());
+    accept(RewriteRule::OrSelf, bin(BinOp::BitOr, int_local(), int_local()), int_local());
+    accept(RewriteRule::SubSelfZero, bin(BinOp::Sub, int_local(), int_local()), SirExpr::Int(0));
+    accept(RewriteRule::RemOneRight, bin(BinOp::Rem, int_local(), SirExpr::Int(1)), SirExpr::Int(0));
+    accept(RewriteRule::RemNegOneRight, bin(BinOp::Rem, SirExpr::Int(5), SirExpr::Int(-1)), SirExpr::Int(0));
+    // S4 cancellations / absorption (b2 != a so shapes are unambiguous).
+    let b2 = bin(BinOp::Add, int_local(), SirExpr::Int(1));
+    accept(RewriteRule::AddCancelSubRight, bin(BinOp::Add, bin(BinOp::Sub, int_local(), b2.clone()), b2.clone()), int_local());
+    accept(RewriteRule::SubCancelAddRight, bin(BinOp::Sub, bin(BinOp::Add, int_local(), b2.clone()), b2.clone()), int_local());
+    accept(RewriteRule::SubCancelAddLeft, bin(BinOp::Sub, bin(BinOp::Add, int_local(), b2.clone()), int_local()), b2.clone());
+    accept(RewriteRule::XorCancelRight, bin(BinOp::BitXor, bin(BinOp::BitXor, int_local(), b2.clone()), b2.clone()), int_local());
+    accept(RewriteRule::XorCancelLeft, bin(BinOp::BitXor, bin(BinOp::BitXor, int_local(), b2.clone()), int_local()), b2.clone());
+    accept(RewriteRule::OrAbsorption,
+        bin(BinOp::BitOr, bin(BinOp::BitAnd, int_local(), b2.clone()), bin(BinOp::BitAnd, int_local(), SirExpr::Unary { op: golda::ast::UnaryOp::BitNot, expr: Box::new(b2.clone()) })),
+        int_local());
+    accept(RewriteRule::OrAbsorption,
+        bin(BinOp::BitOr, bin(BinOp::BitAnd, int_local(), b2.clone()), SirExpr::AndNot(Box::new(b2.clone()), Box::new(int_local()))),
+        int_local());
+    // S5 const_fold (checker re-evaluates the literal fold).
+    accept(RewriteRule::ConstFold, bin(BinOp::Add, SirExpr::Int(2), SirExpr::Int(3)), SirExpr::Int(5));
+    accept(RewriteRule::ConstFold, bin(BinOp::Div, SirExpr::Int(10), SirExpr::Int(3)), SirExpr::Int(3));
+    accept(RewriteRule::ConstFold, bin(BinOp::Rem, SirExpr::Int(10), SirExpr::Int(3)), SirExpr::Int(1));
+    accept(RewriteRule::ConstFold, bin(BinOp::Shl, SirExpr::Int(1), SirExpr::Int(4)), SirExpr::Int(16));
+    accept(RewriteRule::ConstFold, bin(BinOp::Eq, SirExpr::Int(2), SirExpr::Int(2)), SirExpr::Bool(true));
+    accept(RewriteRule::ConstFold, bin(BinOp::SafeDiv, SirExpr::Int(10), SirExpr::Int(0)), SirExpr::Int(0));
+    accept(RewriteRule::ConstFold, bin(BinOp::Mul, SirExpr::Int(i64::MIN), SirExpr::Int(-1)), SirExpr::Int(i64::MIN));
 }
 
 #[test]
@@ -231,3 +270,100 @@ fn p7_phase3_plan_non_enabled_rows_are_unknown_rules() {
         deny(name, bin(BinOp::Add, int_local(), SirExpr::Int(0)), int_local(), WitnessDeny::UnknownRule);
     }
 }
+
+#[test]
+fn p7_s2_kept_identities_negative_witnesses() {
+    // S2 variants: wrong literal, wrong `after`, wrong operand class.
+    deny("xor_zero_right", bin(BinOp::BitXor, int_local(), SirExpr::Int(1)), int_local(), WitnessDeny::PatternMismatch);
+    deny("xor_zero_left", bin(BinOp::BitXor, SirExpr::Int(0), int_local()), SirExpr::Int(0), WitnessDeny::PatternMismatch);
+    deny("or_zero_right", bin(BinOp::BitOr, int_local(), SirExpr::Int(0)), bool_local(), WitnessDeny::PatternMismatch);
+    deny("and_allones_right", bin(BinOp::BitAnd, int_local(), SirExpr::Int(1)), int_local(), WitnessDeny::PatternMismatch);
+    deny("div_one_right", bin(BinOp::Div, int_local(), SirExpr::Int(2)), int_local(), WitnessDeny::PatternMismatch);
+    deny("mul_neg_one_right", bin(BinOp::Mul, int_local(), SirExpr::Int(-1)), int_local(), WitnessDeny::PatternMismatch);
+    deny("mul_neg_one_left", bin(BinOp::Mul, SirExpr::Int(-1), int_local()), SirExpr::Unary { op: golda::ast::UnaryOp::Neg, expr: Box::new(bool_local()) }, WitnessDeny::PatternMismatch);
+    deny("mul_pow2_shift", bin(BinOp::Mul, int_local(), SirExpr::Int(16)), bin(BinOp::Shl, int_local(), SirExpr::Int(5)), WitnessDeny::PatternMismatch);
+    deny("mul_pow2_shift", bin(BinOp::Mul, int_local(), SirExpr::Int(12)), bin(BinOp::Shl, int_local(), SirExpr::Int(2)), WitnessDeny::PatternMismatch);
+    deny("xor_zero_right", bin(BinOp::BitXor, bool_local(), SirExpr::Int(0)), bool_local(), WitnessDeny::OperandType);
+    deny("div_one_right", bin(BinOp::Div, float_local(), SirExpr::Int(1)), float_local(), WitnessDeny::OperandType);
+    deny("mul_neg_one_right", bin(BinOp::Mul, float_local(), SirExpr::Int(-1)), SirExpr::Unary { op: golda::ast::UnaryOp::Neg, expr: Box::new(float_local()) }, WitnessDeny::OperandType);
+    deny("mul_pow2_shift", bin(BinOp::Mul, bool_local(), SirExpr::Int(4)), bin(BinOp::Shl, bool_local(), SirExpr::Int(2)), WitnessDeny::OperandType);
+}
+
+#[test]
+fn p7_s3_dropped_self_negative_witnesses() {
+    // S3: trapping dropped operand denies DroppedTrap; rem_neg_one
+    // without a MIN-excluding proof denies DroppedTrap as well.
+    let div = bin(BinOp::Div, int_local(), int_local());
+    deny("and_zero_right", bin(BinOp::BitAnd, div.clone(), SirExpr::Int(0)), SirExpr::Int(0), WitnessDeny::DroppedTrap);
+    deny("and_self", bin(BinOp::BitAnd, div.clone(), div.clone()), div.clone(), WitnessDeny::DroppedTrap);
+    deny("or_self", bin(BinOp::BitOr, div.clone(), div.clone()), div.clone(), WitnessDeny::DroppedTrap);
+    deny("sub_self_zero", bin(BinOp::Sub, div.clone(), div.clone()), SirExpr::Int(0), WitnessDeny::DroppedTrap);
+    deny("rem_one_right", bin(BinOp::Rem, div, SirExpr::Int(1)), SirExpr::Int(0), WitnessDeny::DroppedTrap);
+    // rem_neg_one: full-range Var and the MIN literal itself are unproven.
+    deny("rem_neg_one_right", bin(BinOp::Rem, int_local(), SirExpr::Int(-1)), SirExpr::Int(0), WitnessDeny::DroppedTrap);
+    deny("rem_neg_one_right", bin(BinOp::Rem, SirExpr::Int(i64::MIN), SirExpr::Int(-1)), SirExpr::Int(0), WitnessDeny::DroppedTrap);
+    // Pattern discipline.
+    deny("rem_neg_one_right", bin(BinOp::Rem, SirExpr::Int(5), SirExpr::Int(1)), SirExpr::Int(0), WitnessDeny::PatternMismatch);
+    deny("and_self", bin(BinOp::BitAnd, int_local(), int_local()), SirExpr::Int(0), WitnessDeny::PatternMismatch);
+    deny("sub_self_zero", bin(BinOp::Sub, int_local(), int_local()), int_local(), WitnessDeny::PatternMismatch);
+    deny("and_self", bin(BinOp::BitAnd, bool_local(), bool_local()), bool_local(), WitnessDeny::OperandType);
+}
+
+#[test]
+fn p7_s4_cancellation_negative_witnesses() {
+    let div = bin(BinOp::Div, int_local(), int_local());
+    let b2 = bin(BinOp::Add, int_local(), SirExpr::Int(1));
+    // Cancelled operand is evaluated twice then dropped: DroppedTrap.
+    deny("add_cancel_sub_right", bin(BinOp::Add, bin(BinOp::Sub, int_local(), div.clone()), div.clone()), int_local(), WitnessDeny::DroppedTrap);
+    deny("sub_cancel_add_right", bin(BinOp::Sub, bin(BinOp::Add, int_local(), div.clone()), div.clone()), int_local(), WitnessDeny::DroppedTrap);
+    deny("sub_cancel_add_left", bin(BinOp::Sub, bin(BinOp::Add, div.clone(), int_local()), div.clone()), int_local(), WitnessDeny::DroppedTrap);
+    deny("xor_cancel_right", bin(BinOp::BitXor, bin(BinOp::BitXor, int_local(), div.clone()), div.clone()), int_local(), WitnessDeny::DroppedTrap);
+    deny("xor_cancel_left", bin(BinOp::BitXor, bin(BinOp::BitXor, div.clone(), int_local()), div.clone()), int_local(), WitnessDeny::DroppedTrap);
+    // Absorption: trapping y (twice -> never) and trapping x (twice -> once).
+    deny("or_absorption", bin(BinOp::BitOr, bin(BinOp::BitAnd, int_local(), div.clone()), bin(BinOp::BitAnd, int_local(), SirExpr::Unary { op: golda::ast::UnaryOp::BitNot, expr: Box::new(div.clone()) })), int_local(), WitnessDeny::DroppedTrap);
+    deny("or_absorption", bin(BinOp::BitOr, bin(BinOp::BitAnd, div.clone(), b2.clone()), bin(BinOp::BitAnd, div.clone(), SirExpr::Unary { op: golda::ast::UnaryOp::BitNot, expr: Box::new(b2.clone()) })), div.clone(), WitnessDeny::DroppedTrap);
+    // Pattern discipline: wrong kept operand, mismatched cancelled operand,
+    // absorption without the complement.
+    deny("add_cancel_sub_right", bin(BinOp::Add, bin(BinOp::Sub, int_local(), b2.clone()), b2.clone()), b2.clone(), WitnessDeny::PatternMismatch);
+    deny("sub_cancel_add_right", bin(BinOp::Sub, bin(BinOp::Add, int_local(), b2.clone()), SirExpr::Int(9)), int_local(), WitnessDeny::PatternMismatch);
+    deny("or_absorption", bin(BinOp::BitOr, bin(BinOp::BitAnd, int_local(), b2.clone()), bin(BinOp::BitAnd, int_local(), b2)), int_local(), WitnessDeny::PatternMismatch);
+    // Operand class: bool y in absorption.
+    deny("or_absorption", bin(BinOp::BitOr, bin(BinOp::BitAnd, int_local(), bool_local()), bin(BinOp::BitAnd, int_local(), SirExpr::Unary { op: golda::ast::UnaryOp::BitNot, expr: Box::new(bool_local()) })), int_local(), WitnessDeny::OperandType);
+}
+
+#[test]
+fn p7_s5_const_fold_negative_witnesses() {
+    // Wrong folded value, non-foldable shapes (divide by zero, MIN / -1),
+    // and non-literal operands all deny: the checker re-evaluates.
+    deny("const_fold", bin(BinOp::Add, SirExpr::Int(2), SirExpr::Int(3)), SirExpr::Int(6), WitnessDeny::PatternMismatch);
+    deny("const_fold", bin(BinOp::Div, SirExpr::Int(10), SirExpr::Int(0)), SirExpr::Int(0), WitnessDeny::PatternMismatch);
+    deny("const_fold", bin(BinOp::Div, SirExpr::Int(i64::MIN), SirExpr::Int(-1)), SirExpr::Int(0), WitnessDeny::PatternMismatch);
+    deny("const_fold", bin(BinOp::Rem, SirExpr::Int(10), SirExpr::Int(0)), SirExpr::Int(0), WitnessDeny::PatternMismatch);
+    deny("const_fold", bin(BinOp::Mul, int_local(), SirExpr::Int(1)), int_local(), WitnessDeny::PatternMismatch);
+    deny("const_fold", bin(BinOp::Shl, SirExpr::Int(1), SirExpr::Int(4)), SirExpr::Int(8), WitnessDeny::PatternMismatch);
+}
+
+#[test]
+fn p7_s7_fatptr_projection_witnesses() {
+    fn sc(func: StdFn, args: Vec<SirExpr>) -> SirExpr { SirExpr::StdCall { func, args } }
+    let make = |p: SirExpr, l: SirExpr| sc(StdFn::FatPtrMake, vec![p, l]);
+    let (p, l) = (int_local(), SirExpr::Int(4));
+    // Positives: raw-ptr keeps p, len-like projections keep l.
+    accept(RewriteRule::FatPtrProjection, sc(StdFn::FatPtrRawPtr, vec![make(p.clone(), l.clone())]), p.clone());
+    accept(RewriteRule::FatPtrProjection, sc(StdFn::FatPtrRawLen, vec![make(p.clone(), l.clone())]), l.clone());
+    accept(RewriteRule::FatPtrProjection, sc(StdFn::StrLen, vec![make(p.clone(), l.clone())]), l.clone());
+    accept(RewriteRule::FatPtrProjection, sc(StdFn::SliceLen, vec![make(p.clone(), l.clone())]), l.clone());
+    // Wrong kept component denies (checker re-derives from `before`).
+    deny("fatptr_projection", sc(StdFn::FatPtrRawPtr, vec![make(p.clone(), l.clone())]), l.clone(), WitnessDeny::PatternMismatch);
+    deny("fatptr_projection", sc(StdFn::FatPtrRawLen, vec![make(p.clone(), l.clone())]), p.clone(), WitnessDeny::PatternMismatch);
+    // Non-Make inner denies.
+    deny("fatptr_projection", sc(StdFn::FatPtrRawPtr, vec![p.clone()]), p.clone(), WitnessDeny::PatternMismatch);
+    // Trapping dropped component denies DroppedTrap (Make evaluates both).
+    let trap = bin(BinOp::Div, SirExpr::Int(10), int_local());
+    deny("fatptr_projection", sc(StdFn::FatPtrRawPtr, vec![make(p.clone(), trap.clone())]), p.clone(), WitnessDeny::DroppedTrap);
+    deny("fatptr_projection", sc(StdFn::SliceLen, vec![make(trap, l.clone())]), l, WitnessDeny::DroppedTrap);
+    // Effectful dropped component denies DroppedEffect.
+    let call = SirExpr::Call { func_name: "f".to_string(), args: vec![int_local(), SirExpr::Bool(true), float_local()] };
+    deny("fatptr_projection", sc(StdFn::FatPtrRawPtr, vec![make(p.clone(), call)]), p, WitnessDeny::DroppedEffect);
+}
+

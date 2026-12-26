@@ -1428,6 +1428,12 @@ pub enum RewriteRule {
     AddZeroRight, AddZeroLeft, SubZeroRight,
     MulOneRight, MulOneLeft, MulZeroRight, MulZeroLeft,
     BitXorSelfZero, AndTrueRight, OrFalseRight, BoundsCheckElimination,
+    XorZeroRight, XorZeroLeft, OrZeroRight, AndAllOnesRight,
+    DivOneRight, MulNegOneRight, MulNegOneLeft, MulPow2Shift,
+    AndZeroRight, AndSelf, OrSelf, SubSelfZero, RemOneRight, RemNegOneRight,
+    AddCancelSubRight, SubCancelAddRight, SubCancelAddLeft,
+    XorCancelRight, XorCancelLeft, OrAbsorption,
+    ConstFold, FatPtrProjection,
 }
 impl RewriteRule {
     pub fn from_name(name: &str) -> Option<Self> {
@@ -1443,6 +1449,28 @@ impl RewriteRule {
             "and_true_right" => Self::AndTrueRight,
             "or_false_right" => Self::OrFalseRight,
             "bounds_check_elimination" => Self::BoundsCheckElimination,
+            "xor_zero_right" => Self::XorZeroRight,
+            "xor_zero_left" => Self::XorZeroLeft,
+            "or_zero_right" => Self::OrZeroRight,
+            "and_allones_right" => Self::AndAllOnesRight,
+            "div_one_right" => Self::DivOneRight,
+            "mul_neg_one_right" => Self::MulNegOneRight,
+            "mul_neg_one_left" => Self::MulNegOneLeft,
+            "mul_pow2_shift" => Self::MulPow2Shift,
+            "and_zero_right" => Self::AndZeroRight,
+            "and_self" => Self::AndSelf,
+            "or_self" => Self::OrSelf,
+            "sub_self_zero" => Self::SubSelfZero,
+            "rem_one_right" => Self::RemOneRight,
+            "rem_neg_one_right" => Self::RemNegOneRight,
+            "add_cancel_sub_right" => Self::AddCancelSubRight,
+            "sub_cancel_add_right" => Self::SubCancelAddRight,
+            "sub_cancel_add_left" => Self::SubCancelAddLeft,
+            "xor_cancel_right" => Self::XorCancelRight,
+            "xor_cancel_left" => Self::XorCancelLeft,
+            "or_absorption" => Self::OrAbsorption,
+            "const_fold" => Self::ConstFold,
+            "fatptr_projection" => Self::FatPtrProjection,
             _ => return None,
         })
     }
@@ -1459,6 +1487,28 @@ impl RewriteRule {
             Self::AndTrueRight => "and_true_right",
             Self::OrFalseRight => "or_false_right",
             Self::BoundsCheckElimination => "bounds_check_elimination",
+            Self::XorZeroRight => "xor_zero_right",
+            Self::XorZeroLeft => "xor_zero_left",
+            Self::OrZeroRight => "or_zero_right",
+            Self::AndAllOnesRight => "and_allones_right",
+            Self::DivOneRight => "div_one_right",
+            Self::MulNegOneRight => "mul_neg_one_right",
+            Self::MulNegOneLeft => "mul_neg_one_left",
+            Self::MulPow2Shift => "mul_pow2_shift",
+            Self::AndZeroRight => "and_zero_right",
+            Self::AndSelf => "and_self",
+            Self::OrSelf => "or_self",
+            Self::SubSelfZero => "sub_self_zero",
+            Self::RemOneRight => "rem_one_right",
+            Self::RemNegOneRight => "rem_neg_one_right",
+            Self::AddCancelSubRight => "add_cancel_sub_right",
+            Self::SubCancelAddRight => "sub_cancel_add_right",
+            Self::SubCancelAddLeft => "sub_cancel_add_left",
+            Self::XorCancelRight => "xor_cancel_right",
+            Self::XorCancelLeft => "xor_cancel_left",
+            Self::OrAbsorption => "or_absorption",
+            Self::ConstFold => "const_fold",
+            Self::FatPtrProjection => "fatptr_projection",
         }
     }
 }
@@ -1603,6 +1653,14 @@ pub fn check_rewrite_witness(w: &RewriteWitness, func: &SirFunc) -> WitnessVerdi
         RewriteRule::MulOneLeft => bin_parts(&w.before, BinOp::Mul).filter(|(l, _)| is_int(l, 1)).map(|(_, r)| (r, true)),
         RewriteRule::AndTrueRight => bin_parts(&w.before, BinOp::And).filter(|(_, r)| matches!(r, SirExpr::Bool(true))).map(|(l, _)| (l, false)),
         RewriteRule::OrFalseRight => bin_parts(&w.before, BinOp::Or).filter(|(_, r)| matches!(r, SirExpr::Bool(false))).map(|(l, _)| (l, false)),
+        // S2 kept-once int identities (operand evaluated once on both
+        // sides): x ^ 0, 0 ^ x, x | 0, x & -1, x / 1 (checked_div(x, 1)
+        // never overflows). Same OperandType discipline as x + 0.
+        RewriteRule::XorZeroRight => bin_parts(&w.before, BinOp::BitXor).filter(|(_, r)| is_int(r, 0)).map(|(l, _)| (l, true)),
+        RewriteRule::XorZeroLeft => bin_parts(&w.before, BinOp::BitXor).filter(|(l, _)| is_int(l, 0)).map(|(_, r)| (r, true)),
+        RewriteRule::OrZeroRight => bin_parts(&w.before, BinOp::BitOr).filter(|(_, r)| is_int(r, 0)).map(|(l, _)| (l, true)),
+        RewriteRule::AndAllOnesRight => bin_parts(&w.before, BinOp::BitAnd).filter(|(_, r)| is_int(r, -1)).map(|(l, _)| (l, true)),
+        RewriteRule::DivOneRight => bin_parts(&w.before, BinOp::Div).filter(|(_, r)| is_int(r, 1)).map(|(l, _)| (l, true)),
         _ => None,
     };
     if let Some((x, int_rule)) = kept {
@@ -1610,11 +1668,211 @@ pub fn check_rewrite_witness(w: &RewriteWitness, func: &SirFunc) -> WitnessVerdi
         let typed = if int_rule { int_typed(x, func) } else { bool_typed(x, func) };
         return if typed { WV::Accept } else { deny(WD::OperandType) };
     }
-    // Dropped-operand rules: x * 0 -> 0 (either side), x ^ x -> 0.
+    // mul_neg_one_right/left: x * -1 -> -x. Mul and Neg both wrap
+    // (wrapping_mul / wrapping_neg), so the identity holds for every int
+    // x including i64::MIN; kept-once like mul_one.
+    if matches!(rule, RewriteRule::MulNegOneRight | RewriteRule::MulNegOneLeft) {
+        let x = match rule {
+            RewriteRule::MulNegOneRight => bin_parts(&w.before, BinOp::Mul).filter(|(_, r)| is_int(r, -1)).map(|(l, _)| l),
+            _ => bin_parts(&w.before, BinOp::Mul).filter(|(l, _)| is_int(l, -1)).map(|(_, r)| r),
+        };
+        let Some(x) = x else { return deny(WD::PatternMismatch) };
+        let neg_x = SirExpr::Unary { op: UnaryOp::Neg, expr: Box::new(x.clone()) };
+        if !expr_eq(&w.after, &neg_x) { return deny(WD::PatternMismatch); }
+        return if int_typed(x, func) { WV::Accept } else { deny(WD::OperandType) };
+    }
+    // mul_pow2_shift: x * 2^k -> x << k (either const side, k >= 0).
+    // Wrapping equality holds for every int x and every positive i64
+    // power of two (shift amount <= 62), so this is a kept-once rule;
+    // the expected shift is recomputed here, not trusted from the site.
+    if rule == RewriteRule::MulPow2Shift {
+        let extracted = bin_parts(&w.before, BinOp::Mul).and_then(|(l, r)| match (l, r) {
+            (SirExpr::Int(k), x) | (x, SirExpr::Int(k)) if *k > 0 && (*k as u64).is_power_of_two() => {
+                Some((x, (*k as u64).trailing_zeros() as i64))
+            }
+            _ => None,
+        });
+        let Some((x, sh)) = extracted else { return deny(WD::PatternMismatch) };
+        let expected = SirExpr::Binary {
+            op: BinOp::Shl,
+            lhs: Box::new(x.clone()),
+            rhs: Box::new(SirExpr::Int(sh)),
+            lhs_iv: crate::ast::Interval::full_i64(),
+            rhs_iv: crate::ast::Interval::full_i64(),
+        };
+        if !expr_eq(&w.after, &expected) { return deny(WD::PatternMismatch); }
+        return if int_typed(x, func) { WV::Accept } else { deny(WD::OperandType) };
+    }
+    // and_self / or_self: x & x -> x, x | x -> x. The second evaluation
+    // of x is dropped, so x must be droppable (same discipline as the
+    // dropped-operand bucket below; purely trapping operands are denied
+    // conservatively even though the first evaluation traps identically).
+    if matches!(rule, RewriteRule::AndSelf | RewriteRule::OrSelf) {
+        let op = if rule == RewriteRule::AndSelf { BinOp::BitAnd } else { BinOp::BitOr };
+        let Some(x) = bin_parts(&w.before, op).filter(|(l, r)| expr_eq(l, r)).map(|(l, _)| l) else { return deny(WD::PatternMismatch) };
+        if !expr_eq(&w.after, x) { return deny(WD::PatternMismatch); }
+        if !int_typed(x, func) {
+            return deny(if contains_call(x) { WD::DroppedEffect } else { WD::OperandType });
+        }
+        return match droppable(x) {
+            Ok(()) => WV::Accept,
+            Err(d) => deny(d),
+        };
+    }
+    // rem_neg_one_right: x % -1 -> 0. checked_rem(x, -1) overflows
+    // (traps) exactly at x == i64::MIN, so the rewrite is sound only
+    // under a proof excluding MIN, re-derived from the frame like BCE:
+    // an Int literal other than MIN, or a Var whose refined slot type
+    // excludes MIN. Anything else denies DroppedTrap (fail-closed);
+    // x is fully dropped, hence droppable is still required.
+    if rule == RewriteRule::RemNegOneRight {
+        let Some(x) = bin_parts(&w.before, BinOp::Rem).filter(|(_, r)| is_int(r, -1)).map(|(l, _)| l) else { return deny(WD::PatternMismatch) };
+        if !is_int(&w.after, 0) { return deny(WD::PatternMismatch); }
+        if !int_typed(x, func) {
+            return deny(if contains_call(x) { WD::DroppedEffect } else { WD::OperandType });
+        }
+        let excludes_min = match x {
+            SirExpr::Int(v) => *v != i64::MIN,
+            SirExpr::Var(s) => matches!(func.locals.get(*s).map(|l| &l.ty), Some(Type::Int(iv)) if iv.lo > i64::MIN as i128),
+            _ => false,
+        };
+        if !excludes_min { return deny(WD::DroppedTrap); }
+        return match droppable(x) {
+            Ok(()) => WV::Accept,
+            Err(d) => deny(d),
+        };
+    }
+    // Cancellations: (a - b) + b -> a, (a + b) - b -> a, (a + b) - a -> b,
+    // (a ^ b) ^ b -> a, (a ^ b) ^ a -> b. The cancelled operand is
+    // evaluated twice before and never after: droppable is required.
+    // The kept operand is evaluated once on both sides (wrapping ring /
+    // xor involution identities hold for every int value).
+    let cancel: Option<(&SirExpr, &SirExpr)> = match rule {
+        RewriteRule::AddCancelSubRight => bin_parts(&w.before, BinOp::Add).and_then(|(inner, r)| {
+            bin_parts(inner, BinOp::Sub).filter(|(a, b)| expr_eq(b, r)).map(|(a, b)| (a, b))
+        }),
+        RewriteRule::SubCancelAddRight => bin_parts(&w.before, BinOp::Sub).and_then(|(inner, r)| {
+            bin_parts(inner, BinOp::Add).filter(|(a, b)| expr_eq(b, r)).map(|(a, b)| (a, b))
+        }),
+        RewriteRule::SubCancelAddLeft => bin_parts(&w.before, BinOp::Sub).and_then(|(inner, r)| {
+            bin_parts(inner, BinOp::Add).filter(|(a, b)| expr_eq(a, r)).map(|(a, b)| (b, a))
+        }),
+        RewriteRule::XorCancelRight => bin_parts(&w.before, BinOp::BitXor).and_then(|(inner, r)| {
+            bin_parts(inner, BinOp::BitXor).filter(|(a, b)| expr_eq(b, r)).map(|(a, b)| (a, b))
+        }),
+        RewriteRule::XorCancelLeft => bin_parts(&w.before, BinOp::BitXor).and_then(|(inner, r)| {
+            bin_parts(inner, BinOp::BitXor).filter(|(a, b)| expr_eq(a, r)).map(|(a, b)| (b, a))
+        }),
+        _ => None,
+    };
+    if matches!(rule, RewriteRule::AddCancelSubRight | RewriteRule::SubCancelAddRight | RewriteRule::SubCancelAddLeft | RewriteRule::XorCancelRight | RewriteRule::XorCancelLeft) {
+        let Some((kept, cancelled)) = cancel else { return deny(WD::PatternMismatch) };
+        if !expr_eq(&w.after, kept) { return deny(WD::PatternMismatch); }
+        if !int_typed(kept, func) {
+            return deny(if contains_call(kept) { WD::DroppedEffect } else { WD::OperandType });
+        }
+        return match droppable(cancelled) {
+            Ok(()) => WV::Accept,
+            Err(d) => deny(d),
+        };
+    }
+    // or_absorption: (x & y) | (x & ~y) -> x and the AndNot spelling
+    // (x & y) | AndNot(y, x) -> x. x evaluates twice before and once
+    // after, y twice and never: both must be int-typed and droppable.
+    if rule == RewriteRule::OrAbsorption {
+        let extracted = bin_parts(&w.before, BinOp::BitOr).and_then(|(l, r)| match (l, r) {
+            (SirExpr::Binary { op: BinOp::BitAnd, lhs: x1, rhs: y1, .. },
+             SirExpr::Binary { op: BinOp::BitAnd, lhs: x2, rhs: ny, .. }) if expr_eq(x1, x2) => match ny.as_ref() {
+                SirExpr::Unary { op: UnaryOp::BitNot, expr: y2 } if expr_eq(y1, y2) => Some((&**x1, &**y1)),
+                _ => None,
+            },
+            (SirExpr::Binary { op: BinOp::BitAnd, lhs: x1, rhs: y1, .. },
+             SirExpr::AndNot(y2, x2)) if expr_eq(x1, x2) && expr_eq(y1, y2) => Some((&**x1, &**y1)),
+            _ => None,
+        });
+        let Some((x, y)) = extracted else { return deny(WD::PatternMismatch) };
+        if !expr_eq(&w.after, x) { return deny(WD::PatternMismatch); }
+        if !int_typed(x, func) || !int_typed(y, func) {
+            return deny(if contains_call(x) || contains_call(y) { WD::DroppedEffect } else { WD::OperandType });
+        }
+        if let Err(d) = droppable(x) { return deny(d); }
+        return match droppable(y) {
+            Ok(()) => WV::Accept,
+            Err(d) => deny(d),
+        };
+    }
+    // const_fold: both operands are Int literals and `after` is exactly
+    // the literal the operation evaluates to. The fold is re-evaluated
+    // here from SIR literal semantics (wrapping arithmetic; checked
+    // div/rem -- a divide-by-zero or MIN/-1 fold has no literal value
+    // and denies), never trusted from the site.
+    if rule == RewriteRule::ConstFold {
+        let expected = match &w.before {
+            SirExpr::Binary { op, lhs, rhs, .. } => match (lhs.as_ref(), rhs.as_ref()) {
+                (SirExpr::Int(a), SirExpr::Int(b)) => match op {
+                    BinOp::Add => Some(SirExpr::Int(a.wrapping_add(*b))),
+                    BinOp::Sub => Some(SirExpr::Int(a.wrapping_sub(*b))),
+                    BinOp::Mul => Some(SirExpr::Int(a.wrapping_mul(*b))),
+                    BinOp::Div => a.checked_div(*b).map(SirExpr::Int),
+                    BinOp::SafeDiv => Some(SirExpr::Int(if *b == 0 || (*a == i64::MIN && *b == -1) { 0 } else { a / b })),
+                    BinOp::Rem => a.checked_rem(*b).map(SirExpr::Int),
+                    BinOp::BitAnd => Some(SirExpr::Int(a & b)),
+                    BinOp::BitOr => Some(SirExpr::Int(a | b)),
+                    BinOp::BitXor => Some(SirExpr::Int(a ^ b)),
+                    BinOp::Shl => Some(SirExpr::Int(a.wrapping_shl(*b as u32))),
+                    BinOp::Shr => Some(SirExpr::Int(a.wrapping_shr(*b as u32))),
+                    BinOp::Eq => Some(SirExpr::Bool(a == b)),
+                    BinOp::Ne => Some(SirExpr::Bool(a != b)),
+                    BinOp::Lt => Some(SirExpr::Bool(a < b)),
+                    BinOp::Le => Some(SirExpr::Bool(a <= b)),
+                    BinOp::Gt => Some(SirExpr::Bool(a > b)),
+                    BinOp::Ge => Some(SirExpr::Bool(a >= b)),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        return match expected {
+            Some(e) if expr_eq(&w.after, &e) => WV::Accept,
+            _ => deny(WD::PatternMismatch),
+        };
+    }
+    // FatPtr projection (S7): `FatPtrRawPtr(FatPtrMake(p, l))` ==> p,
+    // `FatPtrRawLen|StrLen|SliceLen(FatPtrMake(p, l))` ==> l. The
+    // checker re-derives kept/dropped from `before`: `after` must be
+    // exactly the kept component and the dropped component droppable
+    // (FatPtrMake evaluates both operands, so a trapping dropped
+    // component still denies DroppedTrap/DroppedEffect).
+    if rule == RewriteRule::FatPtrProjection {
+        let parts = match &w.before {
+            SirExpr::StdCall { func: proj, args: pargs } if pargs.len() == 1 => {
+                let is_ptr = matches!(proj, StdFn::FatPtrRawPtr);
+                let is_len = matches!(proj, StdFn::FatPtrRawLen | StdFn::StrLen | StdFn::SliceLen);
+                match &pargs[0] {
+                    SirExpr::StdCall { func: StdFn::FatPtrMake, args: inner } if inner.len() == 2 && (is_ptr || is_len) =>
+                        Some(if is_ptr { (&inner[0], &inner[1]) } else { (&inner[1], &inner[0]) }),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        return match parts {
+            Some((kept, dropped)) if expr_eq(&w.after, kept) => {
+                if let Err(d) = droppable(dropped) { deny(d) } else { WV::Accept }
+            }
+            _ => deny(WD::PatternMismatch),
+        };
+    }
+    // Dropped-operand rules: x * 0 -> 0 (either side), x ^ x -> 0,
+    // x & 0 -> 0, x - x -> 0, x % 1 -> 0 (operand fully dropped).
     let dropped: Option<&SirExpr> = match rule {
         RewriteRule::MulZeroRight => bin_parts(&w.before, BinOp::Mul).filter(|(_, r)| is_int(r, 0)).map(|(l, _)| l),
         RewriteRule::MulZeroLeft => bin_parts(&w.before, BinOp::Mul).filter(|(l, _)| is_int(l, 0)).map(|(_, r)| r),
         RewriteRule::BitXorSelfZero => bin_parts(&w.before, BinOp::BitXor).filter(|(l, r)| expr_eq(l, r)).map(|(l, _)| l),
+        RewriteRule::AndZeroRight => bin_parts(&w.before, BinOp::BitAnd).filter(|(_, r)| is_int(r, 0)).map(|(l, _)| l),
+        RewriteRule::SubSelfZero => bin_parts(&w.before, BinOp::Sub).filter(|(l, r)| expr_eq(l, r)).map(|(l, _)| l),
+        RewriteRule::RemOneRight => bin_parts(&w.before, BinOp::Rem).filter(|(_, r)| is_int(r, 1)).map(|(l, _)| l),
         _ => None,
     };
     if let Some(x) = dropped {
@@ -1903,13 +2161,20 @@ pub struct StmtWitness {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StmtRule { LoadForwarding, DeadStoreOverwrite, DeadLocalStore }
+enum StmtRule { LoadForwarding, DeadStoreOverwrite, DeadLocalStore,
+    SelfAssignElimination, ConstBranchElimination, BranchlessSelect,
+    LetAssignCollapse, DeadUnreadStore }
 impl StmtRule {
     fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "load_forwarding" => Self::LoadForwarding,
             "dead_store_overwrite" => Self::DeadStoreOverwrite,
             "dead_local_store" => Self::DeadLocalStore,
+            "self_assign_elimination" => Self::SelfAssignElimination,
+            "const_branch_elimination" => Self::ConstBranchElimination,
+            "branchless_select" => Self::BranchlessSelect,
+            "let_assign_collapse" => Self::LetAssignCollapse,
+            "dead_unread_store" => Self::DeadUnreadStore,
             _ => return None,
         })
     }
@@ -1973,7 +2238,245 @@ pub fn check_stmt_witness(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
         StmtRule::LoadForwarding => check_load_forwarding(w, func),
         StmtRule::DeadStoreOverwrite => check_dead_store(w, func),
         StmtRule::DeadLocalStore => check_dead_local(w, func),
+        StmtRule::SelfAssignElimination => check_self_assign(w, func),
+        StmtRule::ConstBranchElimination => check_const_branch(w, func),
+        StmtRule::BranchlessSelect => check_branchless_select(w, func),
+        StmtRule::LetAssignCollapse => check_let_assign_collapse(w, func),
+        StmtRule::DeadUnreadStore => check_dead_unread_store(w, func),
     }
+}
+
+/// `x = x` elimination: the dropped statement reads its own slot and
+/// writes it back unchanged. A Var read cannot trap or effect, so the
+/// elimination is sound whenever the exact shape holds.
+fn check_self_assign(w: &StmtWitness, _func: &SirFunc) -> WitnessVerdict {
+    if w.before.len() == 1 && w.after.is_empty() {
+        if let SirStmt::Assign { slot, val } = &w.before[0] {
+            if matches!(val, SirExpr::Var(s) if s == slot) { return WV::Accept; }
+        }
+    }
+    deny(WD::PatternMismatch)
+}
+
+/// Constant-branch elimination: `if (true) {A} else {B}` ==> A (and the
+/// dual). The condition is a Bool literal, so evaluating it cannot trap
+/// and the untaken branch never executes; `after` must be exactly the
+/// taken branch's statements.
+fn check_const_branch(w: &StmtWitness, _func: &SirFunc) -> WitnessVerdict {
+    if w.before.len() == 1 {
+        if let SirStmt::If { cond: SirExpr::Bool(b), then_body, else_body } = &w.before[0] {
+            let expected = if *b { then_body } else { else_body };
+            if w.after == *expected { return WV::Accept; }
+        }
+    }
+    deny(WD::PatternMismatch)
+}
+
+/// Branchless select: `if c {x = a} else {x = b}` ==> `x = Select(c, a,
+/// b)` (and the Return spelling). Select is lazy at SIR semantics, but
+/// the cmov lowering may evaluate both arms, so both values must be
+/// droppable. The condition evaluates exactly once on both sides.
+fn check_branchless_select(w: &StmtWitness, _func: &SirFunc) -> WitnessVerdict {
+    if w.before.len() == 1 && w.after.len() == 1 {
+        if let SirStmt::If { cond, then_body, else_body } = &w.before[0] {
+            let (v1, v2, slot) = match (&then_body[..], &else_body[..]) {
+                ([SirStmt::Assign { slot: s1, val: v1 }], [SirStmt::Assign { slot: s2, val: v2 }]) if s1 == s2 => (v1, v2, Some(*s1)),
+                ([SirStmt::Return(Some(v1))], [SirStmt::Return(Some(v2))]) => (v1, v2, None),
+                _ => return deny(WD::PatternMismatch),
+            };
+            let expect = SirExpr::Select {
+                cond: Box::new(cond.clone()),
+                then_val: Box::new(v1.clone()),
+                else_val: Box::new(v2.clone()),
+            };
+            let after_ok = match (&w.after[0], slot) {
+                (SirStmt::Assign { slot: s, val }, Some(want)) => *s == want && expr_eq(val, &expect),
+                (SirStmt::Return(Some(val)), None) => expr_eq(val, &expect),
+                _ => false,
+            };
+            if !after_ok { return deny(WD::PatternMismatch); }
+            if let Err(d) = droppable(v1) { return deny(d); }
+            if let Err(d) = droppable(v2) { return deny(d); }
+            return WV::Accept;
+        }
+    }
+    deny(WD::PatternMismatch)
+}
+
+fn check_let_assign_collapse(w: &StmtWitness, _func: &SirFunc) -> WitnessVerdict {
+    if w.before.len() == 2 && w.after.len() == 1 {
+        if let (
+            SirStmt::Let { slot: s1, init },
+            SirStmt::Assign { slot: s2, val },
+            SirStmt::Let { slot: s3, init: after_init },
+        ) = (&w.before[0], &w.before[1], &w.after[0])
+        {
+            if s1 == s2 && s2 == s3 && expr_eq(val, after_init) {
+                if matches!(init, SirExpr::ArrayLit { .. } | SirExpr::ArrayRepeat { .. } | SirExpr::StructLit { .. }) {
+                    return deny(WD::PatternMismatch);
+                }
+                if let Err(d) = droppable(init) { return deny(d); }
+                let mut reads = std::collections::HashSet::new();
+                collect_expr_var_reads(val, &mut reads);
+                if reads.contains(s1) { return deny(WD::PatternMismatch); }
+                return WV::Accept;
+            }
+        }
+    }
+    deny(WD::PatternMismatch)
+}
+
+/// Collect every slot read by `e` (Var plus implicit base/magic slots).
+/// Checker-local superset of the ssa liveness walkers: `Await` reads
+/// its future slot; `CountedIter`'s slot fields read implicitly;
+/// `RuntimeDivMagic` reads its mul/shift slots.
+fn collect_expr_var_reads(e: &SirExpr, out: &mut std::collections::HashSet<usize>) {
+    match e {
+        SirExpr::Var(s) => { out.insert(*s); }
+        SirExpr::Await { future_slot } => { out.insert(*future_slot); }
+        SirExpr::Index { base_slot, idx, .. } => { out.insert(*base_slot); collect_expr_var_reads(idx, out); }
+        SirExpr::SafeGetOr { base_slot, idx, fallback, .. } => {
+            out.insert(*base_slot);
+            collect_expr_var_reads(idx, out);
+            collect_expr_var_reads(fallback, out);
+        }
+        SirExpr::FieldLoad { base_slot, .. } => { out.insert(*base_slot); }
+        SirExpr::RuntimeDivMagic { dividend, divisor, mul_slot, shift_slot } => {
+            out.insert(*mul_slot);
+            out.insert(*shift_slot);
+            collect_expr_var_reads(dividend, out);
+            collect_expr_var_reads(divisor, out);
+        }
+        SirExpr::ArrayLit { elems, .. } | SirExpr::StructLit { fields: elems, .. } => {
+            for el in elems { collect_expr_var_reads(el, out); }
+        }
+        SirExpr::ArrayRepeat { val, .. } => collect_expr_var_reads(val, out),
+        SirExpr::Unary { expr: a, .. } | SirExpr::Popcnt(a) | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a) | SirExpr::Bswap(a) | SirExpr::Blsr(a) | SirExpr::Blsi(a)
+        | SirExpr::Abs(a) | SirExpr::ClosedFormSquareSum { end: a }
+        | SirExpr::ClosedFormXorZeroToN { end: a } => collect_expr_var_reads(a, out),
+        SirExpr::ClosedFormLinearSum { start, end, .. } => {
+            collect_expr_var_reads(start, out);
+            collect_expr_var_reads(end, out);
+        }
+        SirExpr::Binary { lhs, rhs, .. } | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs) | SirExpr::Rotr(lhs, rhs) | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs) | SirExpr::Max(lhs, rhs) => {
+            collect_expr_var_reads(lhs, out);
+            collect_expr_var_reads(rhs, out);
+        }
+        SirExpr::Fma { a, b, c } | SirExpr::Clamp(a, b, c)
+        | SirExpr::Select { cond: a, then_val: b, else_val: c } => {
+            collect_expr_var_reads(a, out);
+            collect_expr_var_reads(b, out);
+            collect_expr_var_reads(c, out);
+        }
+        SirExpr::Lea { base, index, .. } => {
+            if let Some(b) = base { collect_expr_var_reads(b, out); }
+            collect_expr_var_reads(index, out);
+        }
+        SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
+            for a in args { collect_expr_var_reads(a, out); }
+        }
+        SirExpr::ParReduce { start, end, init, body_expr, .. } => {
+            collect_expr_var_reads(start, out);
+            collect_expr_var_reads(end, out);
+            collect_expr_var_reads(init, out);
+            collect_expr_var_reads(body_expr, out);
+        }
+        SirExpr::Int(_) | SirExpr::FloatBits(_) | SirExpr::Bool(_) | SirExpr::StrId(_) => {}
+    }
+}
+
+/// Collect every slot read by a statement list, mirroring the ssa
+/// liveness walker (`collect_read_slots_stmts`) plus `CountedIter`
+/// slots. `Expr` statements count their reads; loops/branches recurse;
+/// `SimdVecLoop`'s operand slots and `Prefetch`'s base count as reads.
+fn collect_stmt_var_reads(stmts: &[SirStmt], out: &mut std::collections::HashSet<usize>) {
+    for s in stmts {
+        match s {
+            SirStmt::Let { init, .. } | SirStmt::Assign { val: init, .. } | SirStmt::Expr(init) => {
+                collect_expr_var_reads(init, out);
+            }
+            SirStmt::IndexAssign { base_slot, idx, val } => {
+                out.insert(*base_slot);
+                collect_expr_var_reads(idx, out);
+                collect_expr_var_reads(val, out);
+            }
+            SirStmt::FieldAssign { base_slot, val, .. } => {
+                out.insert(*base_slot);
+                collect_expr_var_reads(val, out);
+            }
+            SirStmt::Return(Some(v)) => collect_expr_var_reads(v, out),
+            SirStmt::If { cond, then_body, else_body } => {
+                collect_expr_var_reads(cond, out);
+                collect_stmt_var_reads(then_body, out);
+                collect_stmt_var_reads(else_body, out);
+            }
+            SirStmt::While { cond, body } => {
+                collect_expr_var_reads(cond, out);
+                collect_stmt_var_reads(body, out);
+            }
+            SirStmt::ForRange { start, end, body, .. } => {
+                collect_expr_var_reads(start, out);
+                collect_expr_var_reads(end, out);
+                collect_stmt_var_reads(body, out);
+            }
+            SirStmt::Switch { scrut, cases, default_body } => {
+                collect_expr_var_reads(scrut, out);
+                for (_, cb) in cases { collect_stmt_var_reads(cb, out); }
+                collect_stmt_var_reads(default_body, out);
+            }
+            SirStmt::SimdVecLoop { dst_slot, src_a, src_b, kind, .. } => {
+                out.insert(*dst_slot);
+                out.insert(*src_a);
+                if let Some(sb) = src_b { out.insert(*sb); }
+                if let Some(ls) = kind.dyn_len_slot() { out.insert(ls); }
+            }
+            SirStmt::Prefetch { base_slot, idx } => {
+                out.insert(*base_slot);
+                collect_expr_var_reads(idx, out);
+            }
+            SirStmt::TailCallSelf { args } => {
+                for a in args { collect_expr_var_reads(a, out); }
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for b in blocks {
+                    collect_stmt_var_reads(&b.stmts, out);
+                    match &b.term {
+                        SirCfgTerm::Branch { cond, .. } => collect_expr_var_reads(cond, out),
+                        SirCfgTerm::Return(Some(v)) => collect_expr_var_reads(v, out),
+                        _ => {}
+                    }
+                }
+            }
+            SirStmt::Return(None) | SirStmt::Break | SirStmt::Continue => {}
+        }
+    }
+}
+
+/// Dead unread scalar store: `[Let{s, v}]` or `[Assign{s, v}]` ==> [].
+/// The slot is not a parameter, is read nowhere in the enclosing
+/// function body, and the stored value is droppable. (The caller
+/// frame: liveness is a function-wide property, so `before` carries
+/// only the dropped statement itself -- the frame supplies the rest.)
+fn check_dead_unread_store(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
+    if w.before.len() == 1 && w.after.is_empty() {
+        let (slot, val) = match &w.before[0] {
+            SirStmt::Let { slot, init } => (*slot, init),
+            SirStmt::Assign { slot, val } => (*slot, val),
+            _ => return deny(WD::PatternMismatch),
+        };
+        if func.params.iter().any(|(_, _, ps)| *ps == slot) {
+            return deny(WD::PatternMismatch);
+        }
+        if let Err(d) = droppable(val) { return deny(d); }
+        let mut reads = std::collections::HashSet::new();
+        collect_stmt_var_reads(&func.body, &mut reads);
+        if reads.contains(&slot) { return deny(WD::PatternMismatch); }
+        return WV::Accept;
+    }
+    deny(WD::PatternMismatch)
 }
 
 /// arr[i] = v (v materialized in a local), no interfering store/call/rebind
@@ -2018,16 +2521,43 @@ fn check_load_forwarding(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
 /// rewrites are outside this rule's shape.
 fn check_dead_store(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
     if w.before.len() < 2 || w.after.len() != w.before.len() - 1 { return deny(WD::PatternMismatch); }
-    let SirStmt::IndexAssign { base_slot: b1, idx: i1, val: v1 } = &w.before[0] else { return deny(WD::PatternMismatch) };
-    let SirStmt::IndexAssign { base_slot: b2, idx: i2, .. } = &w.before[1] else { return deny(WD::PatternMismatch) };
-    if b1 != b2 || !expr_eq(i1, i2) { return deny(WD::PatternMismatch); }
     if w.after[..] != w.before[1..] { return deny(WD::PatternMismatch); }
-    if contains_call(v1) || contains_call(i1) { return deny(WD::DroppedEffect); }
-    if !int_typed(i1, func) { return deny(WD::OperandType); }
-    if let Err(d) = droppable(v1) { return deny(d); }
-    match droppable(i1) {
-        Ok(()) => WV::Accept,
-        Err(d) => deny(d),
+    match (&w.before[0], &w.before[1]) {
+        (
+            SirStmt::IndexAssign { base_slot: b1, idx: i1, val: v1 },
+            SirStmt::IndexAssign { base_slot: b2, idx: i2, .. },
+        ) => {
+            if b1 != b2 || !expr_eq(i1, i2) { return deny(WD::PatternMismatch); }
+            if contains_call(v1) || contains_call(i1) { return deny(WD::DroppedEffect); }
+            if !int_typed(i1, func) { return deny(WD::OperandType); }
+            if let Err(d) = droppable(v1) { return deny(d); }
+            match droppable(i1) {
+                Ok(()) => WV::Accept,
+                Err(d) => deny(d),
+            }
+        }
+        // Generalized (hook-expansion remainder phase 2): adjacent
+        // overwrite of the same struct field. Field identity
+        // (`base_slot`, `offset_slots`) is carried by the witness
+        // statements themselves -- nothing is lost in translation.
+        // The dropped first value must be droppable, and the second
+        // store's value must not read the base: it may observe the
+        // first store's field value (the optimizer site guards this
+        // too, but the checker re-derives it -- witnesses are
+        // self-certifying, not site-trusting).
+        (
+            SirStmt::FieldAssign { base_slot: b1, offset_slots: o1, val: v1 },
+            SirStmt::FieldAssign { base_slot: b2, offset_slots: o2, val: v2 },
+        ) => {
+            if b1 != b2 || o1 != o2 { return deny(WD::PatternMismatch); }
+            if crate::ssa_opt::expr_reads_slot(v2, *b1) { return deny(WD::PatternMismatch); }
+            if contains_call(v1) { return deny(WD::DroppedEffect); }
+            match droppable(v1) {
+                Ok(()) => WV::Accept,
+                Err(d) => deny(d),
+            }
+        }
+        _ => deny(WD::PatternMismatch),
     }
 }
 

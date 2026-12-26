@@ -86,7 +86,7 @@ fn windows_process_pe_layout_and_imports(){
   let pe=u32_at(&b,0x3c);assert_eq!(&b[pe..pe+4],b"PE\0\0");
   assert_eq!(u16_at(&b,pe+4),0x8664);assert_eq!(u16_at(&b,pe+24),0x20b);
   let names=imports(&b);assert_eq!(names.len(),KERNEL32_IMPORT_COUNT);
-  for name in ["CreateProcessW","WaitForSingleObject","GetExitCodeProcess","CloseHandle","VirtualAlloc","VirtualFree","MultiByteToWideChar","GetStdHandle","GetLastError","ExitProcess"]{assert!(names.iter().any(|(n,_)|n==name),"{name} missing in {:?}",image);}
+  for name in ["CreateProcessW","WaitForSingleObject","GetExitCodeProcess","CloseHandle","VirtualAlloc","VirtualFree","MultiByteToWideChar","GetStdHandle","GetLastError","ExitProcess","DuplicateHandle"]{assert!(names.iter().any(|(n,_)|n==name),"{name} missing in {:?}",image);}
  }
  assert_eq!(images().len(),160);
 }
@@ -107,6 +107,38 @@ fn windows_process_preserves_output_types_init_effect_and_target_guards(){
 fn windows_process_images_keep_pe_import_count(){
  for image in images(){let b=fs::read(&image.path).unwrap();let names=imports(&b);assert_eq!(names.len(),KERNEL32_IMPORT_COUNT);assert!(names.iter().any(|(n,_)|n=="CreateProcessW"));}
  assert_eq!(images().len(),160);
+}
+#[test]
+fn windows_process_diagnostic_image_returns_host_run_directly(){
+ // Diagnostic image (Phase 0, #165): main RETURNS host_run(...) so the
+ // process exit code is host_run's own result. The assert(...) images mask
+ // a host_run failure behind exit 101; here a failure surfaces as the raw
+ // return (e.g. -22 -> exit 234), which separates "host_run refused" from
+ // "assert fired". Deliberately NOT part of images(): the 160-image count
+ // and manifest stay untouched.
+ let dir=Path::new(env!("CARGO_MANIFEST_DIR")).join("tmp_bench/windows_process/images");
+ fs::create_dir_all(&dir).unwrap();
+ let cdir=dir.join("diag-child");
+ let child_abs=cdir.join("child.exe");
+ let body=r#"let mut argv:[u8;64]=[u8(0);64]
+let u=append(&mut argv,0,"child.exe")
+return host_run("{CHILD}",(&argv).slice(0,u),0,1,2)"#;
+ let src=source_append(&body.replace("{CHILD}",&child_abs.to_string_lossy().replace('\\',"\\\\")));
+ let art=golda::compile_source_with_options(&src,TargetOs::WindowsX86_64,CpuFeatures::baseline(),OptTier::O0,None).unwrap();
+ let path=dir.join("diag-hostrun.exe");fs::write(&path,&art.bytes).unwrap();
+ let b=fs::read(&path).unwrap();assert_eq!(&b[..2],b"MZ");
+ let names=imports(&b);assert_eq!(names.len(),KERNEL32_IMPORT_COUNT);
+ assert!(names.iter().any(|(n,_)|n=="DuplicateHandle"),"DuplicateHandle missing in diagnostic image");
+ assert!(names.iter().any(|(n,_)|n=="CreateProcessW"),"CreateProcessW missing in diagnostic image");
+ if cfg!(all(target_os="windows",target_arch="x86_64")){
+  if cdir.exists(){fs::remove_dir_all(&cdir).unwrap();}fs::create_dir_all(&cdir).unwrap();
+  let child_art=golda::compile_source_with_options("fn main()->int{return 0}",TargetOs::WindowsX86_64,CpuFeatures::baseline(),OptTier::O0,None).unwrap();
+  fs::write(&child_abs,&child_art.bytes).unwrap();
+  let direct=std::process::Command::new(&child_abs).current_dir(&cdir).output().unwrap();
+  assert_eq!(direct.status.code(),Some(0),"direct child run: stdout={:?} stderr={:?}",String::from_utf8_lossy(&direct.stdout),String::from_utf8_lossy(&direct.stderr));
+  let run=std::process::Command::new(&path).current_dir(&cdir).output().unwrap();
+  assert_eq!(run.status.code(),Some(0),"diagnostic host_run raw return as process exit: stdout={:?} stderr={:?}",String::from_utf8_lossy(&run.stdout),String::from_utf8_lossy(&run.stderr));
+ }
 }
 #[cfg(all(target_os="windows",target_arch="x86_64"))]
 #[test]
