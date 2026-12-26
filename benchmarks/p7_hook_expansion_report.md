@@ -45,3 +45,33 @@ All asserted in `tests/p7_integration_tests.rs` on the merged `SuperoptReport` o
 
 ## Behavior summary
 Default `Legacy` builds: identical output IR/results as before the package; only P7 counters are newly recorded for the two hooked sites and the Phase E capsule verdict. `Certified` builds: trapping-operand BCE and dead-store eliminations are refused (checked forms/stores preserved), inconclusive Phase E refuses the build.
+
+## Resolution addendum (follow-up packet, agent 4 decisions)
+
+Both STOP verdicts above were taken into work by coordinator decision:
+
+- **dead_local_store — resolved (checker generalized).** `check_dead_local`
+  now accepts Assign-first overwrites: first store may be `Let` or
+  `Assign`, the rebinding store is the first subsequent rebind of the
+  same slot, intervening statements must not read the slot
+  (`PatternMismatch` otherwise), dropped first RHS must be droppable.
+  The `run_dse_block` scalar Assign;Assign arm is hooked through
+  `admit_stmt_witness` (trap RHS: Certified preserves, Legacy
+  eliminates + records). Pipeline pins:
+  `p7_pipeline_dead_local_store_*`; checker pins in
+  `p7_witness_expansion_tests` (Assign-first accept, non-adjacent
+  no-read accept, read-between `PatternMismatch`, Div `DroppedTrap`).
+- **load_forwarding — resolved (provenance + interception).**
+  `SsaMemState.store_forward` values now carry the recorded store
+  statement (provenance). Phase 2: the generic expr-level substitution
+  (Index and BufRead twin) is fail-closed under `Certified`
+  (`store_forward_ok` flag; Legacy unchanged). Phase 3: stmt-level
+  interception in `run_gvn_memssa_block` builds the `load_forwarding`
+  witness window from the same block slice (provenance located by
+  equality search) and substitutes only on `admit_stmt_witness`;
+  non-intercepted forms (nested/cross-block/Return loads, BufRead)
+  stay blocked under Certified. Pipeline pins:
+  `p7_pipeline_load_forwarding_*` (fail-closed cross-block/BufRead,
+  admitted whole-expr substitution, non-Var stored-value
+  `PatternMismatch` adversarial). No GVN restructuring beyond
+  provenance recording + the interception point was needed.
