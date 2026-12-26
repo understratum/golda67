@@ -312,6 +312,8 @@ pub struct SinglePassCompiler {
     locals: Vec<LocalSlot>,
     /// P3 typed IDs: owner/revision identity of `locals`; bumped on every table swap/truncation.
     slot_scope: crate::typed_ids::SlotScope,
+    /// P3 typed IDs: owner identity of the string pool (append-only, so no revision bumps).
+    str_scope: crate::typed_ids::StrScope,
     scopes: Vec<VarBinding>,
     scope_depth: usize,
     current_ret_ty: Type,
@@ -444,6 +446,7 @@ impl SinglePassCompiler {
             const_param_env: HashMap::new(),
             locals: Vec::new(),
             slot_scope: crate::typed_ids::SlotScope::new(),
+            str_scope: crate::typed_ids::StrScope::new(),
             scopes: Vec::new(),
             scope_depth: 0,
             current_ret_ty: Type::Void,
@@ -743,14 +746,30 @@ impl SinglePassCompiler {
         })
     }
 
+    /// Typed core: interns `s` and returns a handle bound to the string pool's owner.
+    fn intern_string_ref(&mut self, s: String) -> crate::typed_ids::StrRef {
+        let id = if let Some(&id) = self.string_dedup.get(&s) {
+            id
+        } else {
+            let id = self.strings.len();
+            self.string_dedup.insert(s.clone(), id);
+            self.strings.push(s);
+            id
+        };
+        self.str_scope.mint(id)
+    }
+    /// Checked remap of a string handle to its SIR pool index. A handle is minted
+    /// by this compiler's pool, which never truncates, so a refusal here is an
+    /// internal invariant violation, not user input.
+    fn str_index(&self, r: crate::typed_ids::StrRef) -> usize {
+        self.str_scope
+            .remap(r, self.strings.len())
+            .unwrap_or_else(|e| panic!("internal: string handle rejected by checked remap ({})", e.code()))
+    }
+    /// usize boundary for SIR construction (`SirExpr::StrId`): intern, then remap.
     fn intern_string(&mut self, s: String) -> usize {
-        if let Some(&id) = self.string_dedup.get(&s) {
-            return id;
-        }
-        let id = self.strings.len();
-        self.string_dedup.insert(s.clone(), id);
-        self.strings.push(s);
-        id
+        let r = self.intern_string_ref(s);
+        self.str_index(r)
     }
 
     fn eat_optional_semi(&mut self) -> Result<(), Diagnostic> {
@@ -891,8 +910,7 @@ impl SinglePassCompiler {
     /// Normalizes a `BitInt` value to its exact 64-bit `int` value. Used by
     /// `@int_cast(int, x)` so the result is an `int`-typed SIR expression: an
     /// unsigned narrow value is masked, a signed one is sign-extended with a
-    /// shift pair. Literals fold to the normalized constant. `bits == 64`
-    /// unsigned is the identity mask `-1`; signed 64 is a zero-width shift.
+    /// shift pair (shift 0 for 64 bits). Literals fold to the normalized constant.
     fn normalize_bitint_to_int(expr: SirExpr, bits: u8, signed: bool) -> SirExpr {
         if bits == 0 || bits > 64 {
             return expr;
@@ -908,8 +926,12 @@ impl SinglePassCompiler {
             };
             return SirExpr::Int(folded);
         }
-        if !signed {
-            let mask = if bits == 64 { -1 } else { ((1u64 << bits) - 1) as i64 };
+        // Unsigned narrow: mask. Everything else (signed narrow, and 64-bit of either
+        // sign) uses the shift pair; for 64 bits the shift is 0, the identity on the
+        // value bits. The shift form is not folded by the superoptimizer at O1, and
+        // the e-graph keeps `x << 0` over a BitInt read (R3).
+        if !signed && bits < 64 {
+            let mask = ((1u64 << bits) - 1) as i64;
             SirExpr::Binary {
                 op: BinOp::BitAnd,
                 lhs: Box::new(expr),
@@ -918,7 +940,7 @@ impl SinglePassCompiler {
                 rhs_iv: Interval::exact(mask),
             }
         } else {
-            let sh = (64 - bits) as i64;
+            let sh = (64 - bits) as i64;  // 0 for 64-bit: identity on the value bits
             SirExpr::Binary {
                 op: BinOp::Shr,
                 lhs: Box::new(SirExpr::Binary {
@@ -3162,12 +3184,31 @@ impl SinglePassCompiler {
         }
     }
 
-    /// Typed-ID entry point: same allocation as `alloc_local`, returning a
-    /// handle bound to the current local-table revision.
-    #[allow(dead_code)] // slice 1: consumers migrate in later P3 slices
-    pub(crate) fn alloc_local_id(&mut self, name: String, ty: Type) -> crate::typed_ids::SlotId {
-        let idx = self.alloc_local(name, ty);
+    /// Typed core of local allocation: returns a handle bound to the current
+    /// local-table revision.
+    pub(crate) fn alloc_local_typed(&mut self, name: String, ty: Type) -> crate::typed_ids::SlotId {
+        let qwords = self.local_qword_count(&ty);
+        let idx = self.locals.len();
+        self.locals.push(LocalSlot {
+            name,
+            ty,
+            qword_count: qwords,
+        });
         self.slot_scope.mint(idx)
+    }
+
+    /// usize boundary for SIR construction: allocate typed, then remap immediately.
+    /// The handle is current by construction, so this can only fail on an internal bug.
+    fn alloc_local(&mut self, name: String, ty: Type) -> usize {
+        let id = self.alloc_local_typed(name, ty);
+        self.local_index(id)
+    }
+
+    /// Checked remap of a slot handle to its SIR index (internal invariant, see `str_index`).
+    fn local_index(&self, id: crate::typed_ids::SlotId) -> usize {
+        self.slot_scope
+            .remap(id, self.locals.len())
+            .unwrap_or_else(|e| panic!("internal: slot handle rejected by checked remap ({})", e.code()))
     }
 
     /// Checked remap of a typed slot handle; refusals map to E0920..E0922.
@@ -3179,8 +3220,8 @@ impl SinglePassCompiler {
         })
     }
 
-    fn alloc_local(&mut self, name: String, ty: Type) -> usize {
-        let qwords = match &ty {
+    fn local_qword_count(&self, ty: &Type) -> usize {
+        match ty {
             Type::Void => 1,
             Type::Str | Type::Ref(_) | Type::Slice { .. } => 2,
             Type::I64x4 | Type::F64x4 => 4,
@@ -3195,14 +3236,7 @@ impl SinglePassCompiler {
                 .map(|s| s.fields.len().max(1))
                 .unwrap_or(1),
             _ => 1,
-        };
-        let idx = self.locals.len();
-        self.locals.push(LocalSlot {
-            name,
-            ty,
-            qword_count: qwords,
-        });
-        idx
+        }
     }
 
     fn parse_device_def(&mut self) -> Result<(), Diagnostic> {
@@ -20745,3 +20779,7 @@ mod lazy_statement_template_recursion_tests {
         assert!(try_capture(&c, "t1", 4096).0);
     }
 }
+
+#[cfg(test)]
+#[path = "frontend_typed_ids_tests.rs"]
+mod typed_ids_site_tests;

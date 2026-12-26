@@ -225,6 +225,31 @@ fn p6_corpus_tree_vm_differential() {
 
 // --- native leg (existing helper pattern from p6_oracle_coverage_tests) ---
 
+fn native_stdout(src: &str, tier: OptTier, tag: &str) -> String {
+    let art = golda::compile_source_with_options(src, TargetOs::LinuxX86_64, CpuFeatures::baseline(), tier, None).unwrap();
+    let n = NATIVE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("golda-p6corpus-{tag}-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("prog");
+    std::fs::write(&exe, &art.bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for attempt in 0..20 {
+        match std::process::Command::new("timeout").arg("10").arg(&exe).output() {
+            Ok(out) => {
+                assert_eq!(out.status.code(), Some(0), "native_stdout {tier:?} [{tag}] failed: {}", String::from_utf8_lossy(&out.stderr));
+                return String::from_utf8_lossy(&out.stdout).trim().to_string();
+            }
+            Err(e) if e.raw_os_error() == Some(26) && attempt < 19 => std::thread::sleep(std::time::Duration::from_millis(2)),
+            Err(e) => panic!("run native_stdout: {e}"),
+        }
+    }
+    panic!("native_stdout: ETXTBSY retries exhausted");
+}
+
 fn native_exit(src: &str, tier: OptTier, tag: &str) -> i32 {
     let art = golda::compile_source_with_options(src, TargetOs::LinuxX86_64, CpuFeatures::baseline(), tier, None).unwrap();
     let n = NATIVE_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -249,10 +274,14 @@ fn native_exit(src: &str, tier: OptTier, tag: &str) -> i32 {
 
 /// Native O0 and O3 exit codes (low byte) must match the tree oracle.
 /// Programs are chosen from the tree/VM corpus classes that are
-/// executable through the existing helpers. `%` is deliberately absent
-/// from the native set until the Agent-2 remainder fix lands (phase 5);
-/// Rem remains covered tree-vs-VM above. Heap programs have no native
-/// leg (no existing native helper coverage for alloc_buf in the p6 set).
+/// executable through the existing helpers. `%` joined the native set
+/// in phase 5 (agent 4, after agent 2's magic gate PR #174): the
+/// original probe datum 4503599627370496 % 997 == 332 is checked
+/// full-value via stdout, because the exit-code leg only sees
+/// 332 & 255 == 76 (the historical "76" was the low byte, not a wrong
+/// remainder -- see tests/p6_oracle_coverage_tests.rs). Heap programs
+/// have no native leg (no existing native helper coverage for
+/// alloc_buf in the p6 set).
 #[test]
 fn p6_corpus_native_o0_o3_agree() {
     let cases: &[(&str, &str)] = &[
@@ -266,6 +295,10 @@ fn p6_corpus_native_o0_o3_agree() {
         ("cmp", "fn main() -> int { let a = -7\nlet b = 9\nif a < b { return 1 } if a == b { return 2 } return 3 }"),
         ("while_accum", "fn main() -> int { let mut t = 0\nlet mut i = 0\nwhile i < 10 { t = t + i * i\ni = i + 1 }\nreturn t }"),
         ("min_edge", "fn main() -> int { let a = 0 - 9223372036854775807 - 1\nreturn a + 1 }"),
+        ("rem_small", "fn main() -> int { let a = 100\nlet b = 7\nreturn a % b }"),
+        ("rem_neg", "fn main() -> int { let a = 0 - 100\nlet b = 7\nreturn a % b }"),
+        ("rem_bigdivisor", "fn main() -> int { let a = 1234567890123\nlet b = 1000003\nreturn a % b }"),
+        ("rem_probe", "fn main() -> int { return 4503599627370496 % 997 }"),
     ];
     for &(tag, src) in cases {
         let p = sir(src);
@@ -278,6 +311,14 @@ fn p6_corpus_native_o0_o3_agree() {
             let got = native_exit(src, tier, tag);
             assert_eq!(got, want, "native {tier:?} mismatch [{tag}]: exit={got}, want low byte {want}");
         }
+    }
+    // Full-value Rem probe (phase 5): the original datum through stdout
+    // at both tiers -- 332, not its low byte 76.
+    for tier in [OptTier::O0, OptTier::O3] {
+        let out = native_stdout("fn main() -> int { println(4503599627370496 % 997)\nreturn 0 }", tier, "rem_probe_stdout");
+        assert_eq!(out, "332", "native {tier:?} rem probe stdout");
+        let out = native_stdout("fn main() -> int { println((0 - 4503599627370496) % 997)\nreturn 0 }", tier, "rem_probe_neg");
+        assert_eq!(out, "-332", "native {tier:?} rem probe (negative) stdout");
     }
 }
 

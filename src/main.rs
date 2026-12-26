@@ -14,6 +14,7 @@ use golda::ll1::verify_ll1_grammar;
 use golda::span::SourceFile;
 use golda::trust::{
     prove_peephole_identities_exhaustive, run_differential_fuzzer, validate_translation_equivalence,
+    validate_translation_equivalence_with_policy, Policy,
 };
 use golda::{
     compile_file_to_path_with_options, compile_file_to_path_with_symbols, compile_file_with_options,
@@ -181,6 +182,16 @@ struct CliOptions {
     filter_fn: Option<String>,
     test_filter: Option<String>,
     color: Option<bool>,
+    p7_policy: Policy,
+}
+
+fn parse_p7_policy(v: &str) -> Result<Policy, String> {
+    match v {
+        "certified" => Ok(Policy::Certified),
+        "legacy" => Ok(Policy::Legacy),
+        "experimental" => Ok(Policy::Experimental),
+        other => Err(format!("unknown --p7-policy `{other}` (expected certified|legacy|experimental)")),
+    }
 }
 
 fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
@@ -196,6 +207,7 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
     let mut filter_fn: Option<String> = None;
     let mut test_filter: Option<String> = None;
     let mut color: Option<bool> = None;
+    let mut p7_policy = Policy::Legacy;
 
     let mut i = 0;
     while i < args.len() {
@@ -223,6 +235,16 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
             }
             "-g" | "--symbols" => {
                 emit_symbols = true;
+                i += 1;
+            }
+            "--p7-policy" => {
+                i += 1;
+                let v = args.get(i).ok_or("--p7-policy requires a value (certified|legacy|experimental)")?;
+                p7_policy = parse_p7_policy(v)?;
+                i += 1;
+            }
+            _ if a.starts_with("--p7-policy=") => {
+                p7_policy = parse_p7_policy(&a["--p7-policy=".len()..])?;
                 i += 1;
             }
             "--color" => {
@@ -357,6 +379,7 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
         filter_fn,
         test_filter,
         color,
+        p7_policy,
     })
 }
 
@@ -697,12 +720,13 @@ fn main() {
                 process::exit(1);
             });
             let sf = SourceFile::new(path.display().to_string(), src.clone());
-            match compile_source_with_options(
+            match golda::compile_source_with_options_policy(
                 &src,
                 opts.target,
                 opts.cpu.clone(),
                 opts.tier,
                 opts.pgo_weights.as_ref(),
+                opts.p7_policy,
             ) {
                 Ok(art) => {
                     println!(
@@ -773,7 +797,7 @@ fn main() {
                 eprint!("{}",diag.render(&sf,true));
                 process::exit(1);
             }
-            let validated = match validate_translation_equivalence(&unopt, &prog) {
+            let validated = match validate_translation_equivalence_with_policy(&unopt, &prog, opts.p7_policy) {
                 Ok(n)=>n,
                 Err(ve)=> { eprintln!("bounded translation validation error: {ve}"); process::exit(1); }
             };
@@ -813,12 +837,13 @@ fn main() {
         "inspect" => {
             let path = require_input(&opts, "inspect");
             let ll1 = verify_ll1_grammar();
-            match compile_file_with_options(
+            match golda::compile_file_with_options_policy(
                 path,
                 opts.target,
                 opts.cpu.clone(),
                 opts.tier,
                 opts.pgo_weights.as_ref(),
+                opts.p7_policy,
             ) {
                 Ok(art) => {
                     let r = &art.program.report;
@@ -951,12 +976,13 @@ fn main() {
         }
         "futamura" => {
             let path = require_input(&opts, "futamura");
-            match compile_file_with_options(
+            match golda::compile_file_with_options_policy(
                 path,
                 opts.target,
                 opts.cpu.clone(),
                 opts.tier,
                 opts.pgo_weights.as_ref(),
+                opts.p7_policy,
             ) {
                 Ok(art) => {
                     let r = &art.program.report;

@@ -23,7 +23,7 @@ pub fn superoptimize_function(
     func.locals.extend(dense_locals);
     // Rewrite-rule superoptimization (LEA fusion, algebraic rewrites, etc.)
     // runs after density, further optimizing the canonical-form result.
-    let body = superopt_stmts(dense_body, report);
+    let body = superopt_stmts(dense_body, report, func);
     func.body = body;
     let after_cost = estimate_stmts_cost(&func.body);
     if before_cost > after_cost {
@@ -361,16 +361,16 @@ fn remap_expr_slots(e: &SirExpr, map: &HashMap<usize, usize>) -> SirExpr {
     }
 }
 
-fn superopt_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport) -> Vec<SirStmt> {
+fn superopt_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport, func_ctx: &SirFunc) -> Vec<SirStmt> {
     let mut out = Vec::with_capacity(stmts.len());
     for stmt in stmts {
         match stmt {
             SirStmt::Let { slot, init } => {
-                let opt = superopt_expr(init, report);
+                let opt = superopt_expr(init, report, func_ctx);
                 out.push(SirStmt::Let { slot, init: opt });
             }
             SirStmt::Assign { slot, val } => {
-                let opt = superopt_expr(val, report);
+                let opt = superopt_expr(val, report, func_ctx);
                 // Eliminate self-assignment `x = x`
                 if matches!(&opt, SirExpr::Var(s) if *s == slot) {
                     report.algebraic_rewrites += 1;
@@ -385,8 +385,8 @@ fn superopt_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport) -> Vec<SirSt
             } => {
                 out.push(SirStmt::IndexAssign {
                     base_slot,
-                    idx: superopt_expr(idx, report),
-                    val: superopt_expr(val, report),
+                    idx: superopt_expr(idx, report, func_ctx),
+                    val: superopt_expr(val, report, func_ctx),
                 });
             }
             SirStmt::FieldAssign {
@@ -397,11 +397,11 @@ fn superopt_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport) -> Vec<SirSt
                 out.push(SirStmt::FieldAssign {
                     base_slot,
                     offset_slots,
-                    val: superopt_expr(val, report),
+                    val: superopt_expr(val, report, func_ctx),
                 });
             }
             SirStmt::Expr(e) => {
-                let opt = superopt_expr(e, report);
+                let opt = superopt_expr(e, report, func_ctx);
                 out.push(SirStmt::Expr(opt));
             }
             SirStmt::If {
@@ -409,9 +409,9 @@ fn superopt_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport) -> Vec<SirSt
                 then_body,
                 else_body,
             } => {
-                let cond_opt = superopt_expr(cond, report);
-                let then_opt = superopt_stmts(then_body, report);
-                let else_opt = superopt_stmts(else_body, report);
+                let cond_opt = superopt_expr(cond, report, func_ctx);
+                let then_opt = superopt_stmts(then_body, report, func_ctx);
+                let else_opt = superopt_stmts(else_body, report, func_ctx);
 
                 // Constant branch elimination
                 if let SirExpr::Bool(b) = cond_opt {
@@ -480,8 +480,8 @@ fn superopt_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport) -> Vec<SirSt
                 });
             }
             SirStmt::While { cond, body } => {
-                let cond_opt = superopt_expr(cond, report);
-                let body_opt = superopt_stmts(body, report);
+                let cond_opt = superopt_expr(cond, report, func_ctx);
+                let body_opt = superopt_stmts(body, report, func_ctx);
 
                 // Synthesize hardware `popcnt` from Brian Kernighan bit-counting loop:
                 // `while x != 0 { x = x & (x - 1); c = c + 1 }`
@@ -509,12 +509,12 @@ fn superopt_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport) -> Vec<SirSt
                 body,
                 is_parallel,
             } => {
-                let start_opt = superopt_expr(start, report);
-                let end_opt = superopt_expr(end, report);
-                let body_opt = superopt_stmts(body, report);
+                let start_opt = superopt_expr(start, report, func_ctx);
+                let end_opt = superopt_expr(end, report, func_ctx);
+                let body_opt = superopt_stmts(body, report, func_ctx);
 
                 if let Some(collapsed_stmt) =
-                    try_collapse_for_range(iter_slot, &start_opt, &end_opt, &body_opt, report)
+                    try_collapse_for_range(iter_slot, &start_opt, &end_opt, &body_opt, report, func_ctx)
                 {
                     out.push(collapsed_stmt);
                     continue;
@@ -529,26 +529,26 @@ fn superopt_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport) -> Vec<SirSt
                 });
             }
             SirStmt::Return(Some(e)) => {
-                out.push(SirStmt::Return(Some(superopt_expr(e, report))));
+                out.push(SirStmt::Return(Some(superopt_expr(e, report, func_ctx))));
             }
             SirStmt::CfgGraph { entry, blocks } => {
                 let new_blocks = blocks
                     .into_iter()
                     .map(|b| SirCfgBlock {
                         id: b.id,
-                        stmts: superopt_stmts(b.stmts, report),
+                        stmts: superopt_stmts(b.stmts, report, func_ctx),
                         term: match b.term {
                             SirCfgTerm::Branch {
                                 cond,
                                 then_bb,
                                 else_bb,
                             } => SirCfgTerm::Branch {
-                                cond: superopt_expr(cond, report),
+                                cond: superopt_expr(cond, report, func_ctx),
                                 then_bb,
                                 else_bb,
                             },
                             SirCfgTerm::Return(Some(e)) => {
-                                SirCfgTerm::Return(Some(superopt_expr(e, report)))
+                                SirCfgTerm::Return(Some(superopt_expr(e, report, func_ctx)))
                             }
                             other => other,
                         },
@@ -695,6 +695,7 @@ fn try_collapse_for_range(
     end: &SirExpr,
     body: &[SirStmt],
     report: &mut SuperoptReport,
+    func_ctx: &SirFunc,
 ) -> Option<SirStmt> {
     if body.len() != 1 {
         return None;
@@ -733,7 +734,7 @@ fn try_collapse_for_range(
                             lhs_iv: Interval::full_i64(),
                             rhs_iv: Interval::full_i64(),
                         },
-                        report,
+                        report, func_ctx,
                     ),
                 });
             }
@@ -1056,10 +1057,10 @@ fn is_var_squared(e: &SirExpr, iter_slot: usize) -> bool {
     )
 }
 
-fn superopt_expr(expr: SirExpr, report: &mut SuperoptReport) -> SirExpr {
+fn superopt_expr(expr: SirExpr, report: &mut SuperoptReport, func_ctx: &SirFunc) -> SirExpr {
     match expr {
         SirExpr::Unary { op, expr } => {
-            let inner = superopt_expr(*expr, report);
+            let inner = superopt_expr(*expr, report, func_ctx);
             match (op, inner) {
                 (UnaryOp::Neg, SirExpr::Int(v)) => SirExpr::Int(v.wrapping_neg()),
                 (UnaryOp::Neg, SirExpr::Unary { op: UnaryOp::Neg, expr: x }) => {
@@ -1089,18 +1090,18 @@ fn superopt_expr(expr: SirExpr, report: &mut SuperoptReport) -> SirExpr {
             lhs_iv,
             rhs_iv,
         } => {
-            let l = superopt_expr(*lhs, report);
-            let r = superopt_expr(*rhs, report);
-            superopt_binary(op, l, r, lhs_iv, rhs_iv, report)
+            let l = superopt_expr(*lhs, report, func_ctx);
+            let r = superopt_expr(*rhs, report, func_ctx);
+            superopt_binary(op, l, r, lhs_iv, rhs_iv, report, func_ctx)
         }
         SirExpr::Select {
             cond,
             then_val,
             else_val,
         } => {
-            let c = superopt_expr(*cond, report);
-            let tv = superopt_expr(*then_val, report);
-            let ev = superopt_expr(*else_val, report);
+            let c = superopt_expr(*cond, report, func_ctx);
+            let tv = superopt_expr(*then_val, report, func_ctx);
+            let ev = superopt_expr(*else_val, report, func_ctx);
             if let SirExpr::Bool(b) = c {
                 return if b { tv } else { ev };
             }
@@ -1122,10 +1123,10 @@ fn superopt_expr(expr: SirExpr, report: &mut SuperoptReport) -> SirExpr {
             op,
             body_expr,
         } => {
-            let s = superopt_expr(*start, report);
-            let e = superopt_expr(*end, report);
-            let ini = superopt_expr(*init, report);
-            let b = superopt_expr(*body_expr, report);
+            let s = superopt_expr(*start, report, func_ctx);
+            let e = superopt_expr(*end, report, func_ctx);
+            let ini = superopt_expr(*init, report, func_ctx);
+            let b = superopt_expr(*body_expr, report, func_ctx);
 
             // Superoptimize `par_reduce(s..e, init, +, i => a*i + b)` to O(1)!
             if op == ReduceOp::Add {
@@ -1149,7 +1150,7 @@ fn superopt_expr(expr: SirExpr, report: &mut SuperoptReport) -> SirExpr {
                             lhs_iv: Interval::full_i64(),
                             rhs_iv: Interval::full_i64(),
                         },
-                        report,
+                        report, func_ctx,
                     );
                 }
                 if is_var_squared(&b, iter_slot)
@@ -1169,7 +1170,7 @@ fn superopt_expr(expr: SirExpr, report: &mut SuperoptReport) -> SirExpr {
                             lhs_iv: Interval::full_i64(),
                             rhs_iv: Interval::full_i64(),
                         },
-                        report,
+                        report, func_ctx,
                     );
                 }
             }
@@ -1183,29 +1184,29 @@ fn superopt_expr(expr: SirExpr, report: &mut SuperoptReport) -> SirExpr {
                 body_expr: Box::new(b),
             }
         }
-        SirExpr::Popcnt(x) => SirExpr::Popcnt(Box::new(superopt_expr(*x, report))),
-        SirExpr::Tzcnt(x) => SirExpr::Tzcnt(Box::new(superopt_expr(*x, report))),
-        SirExpr::Lzcnt(x) => SirExpr::Lzcnt(Box::new(superopt_expr(*x, report))),
-        SirExpr::Bswap(x) => SirExpr::Bswap(Box::new(superopt_expr(*x, report))),
-        SirExpr::Blsr(x) => SirExpr::Blsr(Box::new(superopt_expr(*x, report))),
-        SirExpr::Blsi(x) => SirExpr::Blsi(Box::new(superopt_expr(*x, report))),
+        SirExpr::Popcnt(x) => SirExpr::Popcnt(Box::new(superopt_expr(*x, report, func_ctx))),
+        SirExpr::Tzcnt(x) => SirExpr::Tzcnt(Box::new(superopt_expr(*x, report, func_ctx))),
+        SirExpr::Lzcnt(x) => SirExpr::Lzcnt(Box::new(superopt_expr(*x, report, func_ctx))),
+        SirExpr::Bswap(x) => SirExpr::Bswap(Box::new(superopt_expr(*x, report, func_ctx))),
+        SirExpr::Blsr(x) => SirExpr::Blsr(Box::new(superopt_expr(*x, report, func_ctx))),
+        SirExpr::Blsi(x) => SirExpr::Blsi(Box::new(superopt_expr(*x, report, func_ctx))),
         SirExpr::AndNot(a, b) => SirExpr::AndNot(
-            Box::new(superopt_expr(*a, report)),
-            Box::new(superopt_expr(*b, report)),
+            Box::new(superopt_expr(*a, report, func_ctx)),
+            Box::new(superopt_expr(*b, report, func_ctx)),
         ),
-        SirExpr::Abs(x) => SirExpr::Abs(Box::new(superopt_expr(*x, report))),
+        SirExpr::Abs(x) => SirExpr::Abs(Box::new(superopt_expr(*x, report, func_ctx))),
         SirExpr::Min(a, b) => SirExpr::Min(
-            Box::new(superopt_expr(*a, report)),
-            Box::new(superopt_expr(*b, report)),
+            Box::new(superopt_expr(*a, report, func_ctx)),
+            Box::new(superopt_expr(*b, report, func_ctx)),
         ),
         SirExpr::Max(a, b) => SirExpr::Max(
-            Box::new(superopt_expr(*a, report)),
-            Box::new(superopt_expr(*b, report)),
+            Box::new(superopt_expr(*a, report, func_ctx)),
+            Box::new(superopt_expr(*b, report, func_ctx)),
         ),
         SirExpr::Clamp(a, b, c) => SirExpr::Clamp(
-            Box::new(superopt_expr(*a, report)),
-            Box::new(superopt_expr(*b, report)),
-            Box::new(superopt_expr(*c, report)),
+            Box::new(superopt_expr(*a, report, func_ctx)),
+            Box::new(superopt_expr(*b, report, func_ctx)),
+            Box::new(superopt_expr(*c, report, func_ctx)),
         ),
         SirExpr::Index {
             base_slot,
@@ -1213,7 +1214,7 @@ fn superopt_expr(expr: SirExpr, report: &mut SuperoptReport) -> SirExpr {
             elem_size,
         } => SirExpr::Index {
             base_slot,
-            idx: Box::new(superopt_expr(*idx, report)),
+            idx: Box::new(superopt_expr(*idx, report, func_ctx)),
             elem_size,
         },
         SirExpr::SafeGetOr {
@@ -1224,16 +1225,16 @@ fn superopt_expr(expr: SirExpr, report: &mut SuperoptReport) -> SirExpr {
         } => SirExpr::SafeGetOr {
             base_slot,
             len,
-            idx: Box::new(superopt_expr(*idx, report)),
-            fallback: Box::new(superopt_expr(*fallback, report)),
+            idx: Box::new(superopt_expr(*idx, report, func_ctx)),
+            fallback: Box::new(superopt_expr(*fallback, report, func_ctx)),
         },
         SirExpr::Call { func_name, args } => SirExpr::Call {
             func_name,
-            args: args.into_iter().map(|a| superopt_expr(a, report)).collect(),
+            args: args.into_iter().map(|a| superopt_expr(a, report, func_ctx)).collect(),
         },
         SirExpr::StdCall { func, args } => SirExpr::StdCall {
             func,
-            args: args.into_iter().map(|a| superopt_expr(a, report)).collect(),
+            args: args.into_iter().map(|a| superopt_expr(a, report, func_ctx)).collect(),
         },
         other => other,
     }
@@ -1246,6 +1247,7 @@ fn superopt_binary(
     lhs_iv: Interval,
     rhs_iv: Interval,
     report: &mut SuperoptReport,
+    func_ctx: &SirFunc,
 ) -> SirExpr {
     // Immediate constant folding
     if let (SirExpr::Int(a), SirExpr::Int(b)) = (&l, &r) {
@@ -1442,15 +1444,41 @@ fn superopt_binary(
             }
         }
         BinOp::Mul => {
-            let (expr_x, const_k) = match (&l, &r) {
-                (_, SirExpr::Int(k)) => (Some(&l), Some(*k)),
-                (SirExpr::Int(k), _) => (Some(&r), Some(*k)),
-                _ => (None, None),
+            let (expr_x, const_k, const_on_left) = match (&l, &r) {
+                (_, SirExpr::Int(k)) => (Some(&l), Some(*k), false),
+                (SirExpr::Int(k), _) => (Some(&r), Some(*k), true),
+                _ => (None, None, false),
             };
             if let (Some(x), Some(k)) = (expr_x, const_k) {
                 if k == 0 && is_side_effect_free(x) {
-                    report.algebraic_rewrites += 1;
-                    return SirExpr::Int(0);
+                    // P7 witness gate (integration slice): the checker
+                    // decides whether dropping `x` is sound (droppable =
+                    // no traps/effects; is_side_effect_free alone admits
+                    // trapping operands like Div). Under Certified a deny
+                    // keeps the original expression; under Legacy the
+                    // rewrite applies as before and the deny is recorded
+                    // in the p7 counters by admit_rewrite.
+                    let witness = crate::trust::RewriteWitness {
+                        rule: (if const_on_left {
+                            crate::trust::RewriteRule::MulZeroLeft
+                        } else {
+                            crate::trust::RewriteRule::MulZeroRight
+                        })
+                        .name()
+                        .to_string(),
+                        before: SirExpr::Binary {
+                            op: BinOp::Mul,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        },
+                        after: SirExpr::Int(0),
+                    };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        report.algebraic_rewrites += 1;
+                        return SirExpr::Int(0);
+                    }
                 }
                 if k == 1 {
                     report.algebraic_rewrites += 1;

@@ -1071,6 +1071,20 @@ pub struct SuperoptReport {
     pub multiversioned_funcs: usize,
     pub stoke_synthesized_blocks: usize,
     pub alive2_validated_rewrites: usize,
+    // P7 witness-gate accounting (integration slice): admitting policy
+    // plus per-deny-class counters. Under Legacy/Experimental the
+    // rejected_* counters record checker denies that were overridden
+    // (rewrite applied anyway); under Certified they count rewrites
+    // that were NOT applied. Capsule counters are aggregate.
+    pub p7_policy: crate::trust::Policy,
+    pub p7_admitted: usize,
+    pub p7_rejected_unknown_rule: usize,
+    pub p7_rejected_pattern_mismatch: usize,
+    pub p7_rejected_operand_type: usize,
+    pub p7_rejected_dropped_effect: usize,
+    pub p7_rejected_dropped_trap: usize,
+    pub p7_capsule_admitted: usize,
+    pub p7_capsule_rejected: usize,
     pub incremental_cache_hits: usize,
     // v0.7.0 Complete Futamura Projection Engine (1st + 2nd + 3rd Projections + Direct LIR CFG):
     pub futamura_1st_specializations: usize,
