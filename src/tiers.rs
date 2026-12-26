@@ -16,6 +16,9 @@ use crate::cpu::CpuFeatures;
 
 // Hashes select buckets only. Exact inputs remain authoritative, including
 // layouts and every CPU field. This cache contains candidates, not proof receipts.
+// Bump policy: the cache lives only in process memory and is never written to
+// disk, so a bump is not needed today. It IS required for any change to the key's
+// field set or to pass semantics, and becomes critical once a persistent cache exists.
 const CACHE_SCHEMA: u32 = 2;
 #[derive(Default)]
 struct FunctionCache {

@@ -867,6 +867,69 @@ impl SinglePassCompiler {
         }
     }
 
+    /// Variant 1 (R1): a `BitInt` operand of the scalar group is rejected at
+    /// the frontend as well as in SIR. Constant operands lower to plain literals,
+    /// so the SIR gate cannot see their width; rejecting here keeps them out of
+    /// both the 64-bit fold and the 64-bit runtime call.
+    fn reject_bitint_scalar_operand(name: &str, operand_tys: &[&Type], span: Span) -> Result<(), Diagnostic> {
+        if operand_tys.iter().any(|t| matches!(t, Type::BitInt { .. })) {
+            return Err(Diagnostic::error(
+                "E0901",
+                format!("{name}: BitInt operand is unsupported in the scalar group (int64-only ABI)"),
+                span,
+                "convert the operand first with `@int_cast(int, x)`",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Normalizes a `BitInt` value to its exact 64-bit `int` value. Used by
+    /// `@int_cast(int, x)` so the result is an `int`-typed SIR expression: an
+    /// unsigned narrow value is masked, a signed one is sign-extended with a
+    /// shift pair. Literals fold to the normalized constant. `bits == 64`
+    /// unsigned is the identity mask `-1`; signed 64 is a zero-width shift.
+    fn normalize_bitint_to_int(expr: SirExpr, bits: u8, signed: bool) -> SirExpr {
+        if bits == 0 || bits > 64 {
+            return expr;
+        }
+        if let SirExpr::Int(v) = expr {
+            let folded = if signed && bits < 64 {
+                let sh = 64 - bits as u32;
+                (v << sh) >> sh
+            } else if !signed && bits < 64 {
+                v & (((1u64 << bits) - 1) as i64)
+            } else {
+                v
+            };
+            return SirExpr::Int(folded);
+        }
+        if !signed {
+            let mask = if bits == 64 { -1 } else { ((1u64 << bits) - 1) as i64 };
+            SirExpr::Binary {
+                op: BinOp::BitAnd,
+                lhs: Box::new(expr),
+                rhs: Box::new(SirExpr::Int(mask)),
+                lhs_iv: Interval::full_i64(),
+                rhs_iv: Interval::exact(mask),
+            }
+        } else {
+            let sh = (64 - bits) as i64;
+            SirExpr::Binary {
+                op: BinOp::Shr,
+                lhs: Box::new(SirExpr::Binary {
+                    op: BinOp::Shl,
+                    lhs: Box::new(expr),
+                    rhs: Box::new(SirExpr::Int(sh)),
+                    lhs_iv: Interval::full_i64(),
+                    rhs_iv: Interval::exact(sh),
+                }),
+                rhs: Box::new(SirExpr::Int(sh)),
+                lhs_iv: Interval::full_i64(),
+                rhs_iv: Interval::exact(sh),
+            }
+        }
+    }
+
     /// Wraps an integer/float `SirExpr` to match a Zig arbitrary-bitwidth `BitInt` (`i1..i64`, `u1..u64`) or `f32`.
     fn wrap_sir_to_type(expr: SirExpr, target_ty: &Type) -> SirExpr {
         match target_ty {
@@ -14512,6 +14575,8 @@ impl SinglePassCompiler {
                         func: StdFn::FloatToInt,
                         args: vec![src.sir],
                     }
+                } else if let Type::BitInt { bits, signed } = src.ty {
+                    Self::normalize_bitint_to_int(src.sir, bits, signed)
                 } else {
                     src.sir
                 };
@@ -14594,6 +14659,7 @@ impl SinglePassCompiler {
                 let a = self.parse_expr()?;
                 self.expect(&TokenKind::Comma, "`,`")?;
                 let b = self.parse_expr()?;
+                Self::reject_bitint_scalar_operand(name, &[&a.ty, &b.ty], span)?;
                 if let (Some(ComptimeVal::Int(va)), Some(ComptimeVal::Int(vb))) =
                     (&a.comptime, &b.comptime)
                 {
@@ -19086,6 +19152,10 @@ impl SinglePassCompiler {
             _ => {}
         }
 
+        if func.scalar_schema().is_some() {
+            let tys: Vec<&Type> = args.iter().map(|a| &a.ty).collect();
+            Self::reject_bitint_scalar_operand(&format!("{func:?}"), &tys, span)?;
+        }
         // General Comptime evaluation for any pure std function!
         if func.is_pure() && args.iter().all(|a| a.comptime.is_some()) {
             let ct_args: Vec<ComptimeVal> =

@@ -825,3 +825,250 @@ impl ArgKind {
         }
     }
 }
+
+/// Width/ABI contract for a scalar group member. Every operand and the result
+/// is one 64-bit two's-complement `int` word. Narrow `BitInt` values are not
+/// width-checked by the verifier today; see `benchmarks/p1_schemas_scalar.md`.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum WordAbi { Int64 }
+
+/// Complete explicit schema for the scalar arithmetic/bit group (P1, first slice).
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct ScalarSchema {
+    pub operands: &'static [ArgKind],
+    pub result: ResultKind,
+    pub pure: bool,
+    pub width: WordAbi,
+}
+
+/// Members of the first P1 slice. Anything not listed has no scalar schema.
+pub(crate) const SCALAR_GROUP: &[StdFn] = &[
+    StdFn::Min, StdFn::Max, StdFn::Pow, StdFn::Gcd, StdFn::Lcm, StdFn::DivCeil,
+    StdFn::WrappingAdd, StdFn::WrappingMul, StdFn::SaturatingAdd, StdFn::SaturatingSub,
+    StdFn::Rotl, StdFn::Rotr, StdFn::BitGet, StdFn::BitSet, StdFn::BitClear, StdFn::BitToggle,
+];
+
+impl StdFn {
+    /// Fail-closed: `None` means the variant has no explicit scalar schema.
+    pub fn scalar_schema(self) -> Option<ScalarSchema> {
+        if !SCALAR_GROUP.contains(&self) { return None; }
+        Some(ScalarSchema {
+            operands: &[ArgKind::Int, ArgKind::Int],
+            result: ResultKind::Int,
+            pure: self.is_pure(),
+            width: WordAbi::Int64,
+        })
+    }
+}
+
+#[cfg(test)]
+mod scalar_schema_tests {
+    use super::*;
+    use crate::ast::*;
+
+    fn base() -> CompiledProgram {
+        crate::compile_to_sir_with_tier("fn main() -> int { return 0 }", OptTier::O0).unwrap()
+    }
+    fn call(p: &CompiledProgram, func: StdFn, args: Vec<SirExpr>) -> Result<(), crate::diag::Diagnostic> {
+        let mut p = p.clone();
+        p.funcs[0].body.insert(0, SirStmt::Expr(SirExpr::StdCall { func, args }));
+        crate::sir_verify::verify_program(&p).map(|_| ())
+    }
+
+    #[test]
+    fn scalar_group_schema_is_total_pure_and_matches_arity_and_signature() {
+        assert_eq!(SCALAR_GROUP.len(), 16);
+        for &func in SCALAR_GROUP {
+            let s = func.scalar_schema().unwrap_or_else(|| panic!("{func:?} lacks schema"));
+            assert_eq!(s.operands.len(), 2, "{func:?}");
+            assert!(func.sir_arity().accepts(2), "{func:?}");
+            assert_eq!(s.operands, func.signature().arguments, "{func:?}");
+            assert_eq!(s.result, func.signature().result, "{func:?}");
+            assert!(s.pure, "{func:?} must be pure");
+            assert_eq!(s.width, WordAbi::Int64);
+        }
+    }
+
+    #[test]
+    fn scalar_group_fail_closed_for_non_members() {
+        assert!(StdFn::Abs.scalar_schema().is_none());
+        assert!(StdFn::Clamp.scalar_schema().is_none());
+        assert!(StdFn::Popcnt.scalar_schema().is_none());
+    }
+
+    #[test]
+    fn scalar_group_positive_int_calls_verify() {
+        let p = base();
+        for &func in SCALAR_GROUP {
+            call(&p, func, vec![SirExpr::Int(7), SirExpr::Int(3)])
+                .unwrap_or_else(|e| panic!("{func:?} int operands rejected: {e:?}"));
+        }
+    }
+
+    #[test]
+    fn scalar_group_rejects_bool_operand() {
+        let p = base();
+        for &func in SCALAR_GROUP {
+            for pos in 0..2 {
+                let mut a = vec![SirExpr::Int(7), SirExpr::Int(3)];
+                a[pos] = SirExpr::Bool(true);
+                assert_eq!(call(&p, func, a).unwrap_err().code, "E0901", "{func:?} arg {pos}");
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_group_rejects_str_and_float_operands() {
+        let p = base();
+        for &func in SCALAR_GROUP {
+            assert_eq!(call(&p, func, vec![SirExpr::StrId(0), SirExpr::Int(3)]).unwrap_err().code, "E0901", "{func:?} str");
+            assert_eq!(call(&p, func, vec![SirExpr::FloatBits(0), SirExpr::Int(3)]).unwrap_err().code, "E0901", "{func:?} float");
+        }
+    }
+
+    #[test]
+    fn scalar_group_rejects_wrong_arity() {
+        let p = base();
+        for &func in SCALAR_GROUP {
+            for n in [0usize, 1, 3] {
+                assert_eq!(call(&p, func, vec![SirExpr::Int(1); n]).unwrap_err().code, "E0901", "{func:?}/{n}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod narrow_width_tests {
+    use super::*;
+    use crate::ast::*;
+
+    /// Rotl/Rotr/Min/Max lower to dedicated SIR nodes; every other member is a StdCall.
+    fn expr_for(func: StdFn, mut args: Vec<SirExpr>) -> SirExpr {
+        let b = args.pop().unwrap();
+        let a = args.pop().unwrap();
+        match func {
+            StdFn::Rotl => SirExpr::Rotl(Box::new(a), Box::new(b)),
+            StdFn::Rotr => SirExpr::Rotr(Box::new(a), Box::new(b)),
+            StdFn::Min => SirExpr::Min(Box::new(a), Box::new(b)),
+            StdFn::Max => SirExpr::Max(Box::new(a), Box::new(b)),
+            _ => { args.push(a); args.push(b); SirExpr::StdCall { func, args } }
+        }
+    }
+    fn with_local(ty: Type) -> (CompiledProgram, usize) {
+        let mut p = crate::compile_to_sir_with_tier("fn main() -> int { return 0 }", OptTier::O0).unwrap();
+        let slot = p.funcs[0].locals.len();
+        p.funcs[0].locals.push(LocalSlot { name: "w".into(), ty, qword_count: 1 });
+        (p, slot)
+    }
+    /// Returns the verifier result for `func(args)` evaluated as a statement in `main`.
+    fn check(p: &CompiledProgram, init_slot: Option<usize>, func: StdFn, args: Vec<SirExpr>) -> Result<(), crate::diag::Diagnostic> {
+        let mut q = p.clone();
+        q.funcs[0].body.insert(0, SirStmt::Expr(expr_for(func, args)));
+        if let Some(slot) = init_slot {
+            q.funcs[0].body.insert(0, SirStmt::Let { slot, init: SirExpr::Int(5) });
+        }
+        crate::sir_verify::verify_program(&q).map(|_| ())
+    }
+
+    #[test]
+    fn narrow_bitint_operands_are_rejected_for_every_group_member() {
+        for (signed, bits) in [(false, 8u8), (false, 32), (true, 32), (false, 64), (true, 64)] {
+            let (p, slot) = with_local(Type::BitInt { signed, bits });
+            for &func in SCALAR_GROUP {
+                for pos in 0..2 {
+                    let mut a = vec![SirExpr::Int(7), SirExpr::Int(3)];
+                    a[pos] = SirExpr::Var(slot);
+                    let e = check(&p, None, func, a).unwrap_err();
+                    assert_eq!(e.code, "E0901", "{func:?} u{bits} arg {pos}");
+                    assert!(e.title.contains("BitInt operand is unsupported"), "{func:?} u{bits}: {}", e.title);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn normalized_bitint_read_is_accepted_for_every_group_member() {
+        // Shapes produced by `@int_cast(int, x)` for a narrow local: unsigned mask
+        // and signed sign-extension pair. Both are int-typed for the gate.
+        let (p, slot) = with_local(Type::BitInt { signed: false, bits: 8 });
+        let mask = SirExpr::Binary {
+            op: BinOp::BitAnd,
+            lhs: Box::new(SirExpr::Var(slot)),
+            rhs: Box::new(SirExpr::Int(255)),
+            lhs_iv: Interval::full_i64(),
+            rhs_iv: Interval::exact(255),
+        };
+        let (ps, sslot) = with_local(Type::BitInt { signed: true, bits: 32 });
+        let sh = |x: SirExpr| SirExpr::Binary {
+            op: BinOp::Shr,
+            lhs: Box::new(SirExpr::Binary {
+                op: BinOp::Shl,
+                lhs: Box::new(x),
+                rhs: Box::new(SirExpr::Int(32)),
+                lhs_iv: Interval::full_i64(),
+                rhs_iv: Interval::exact(32),
+            }),
+            rhs: Box::new(SirExpr::Int(32)),
+            lhs_iv: Interval::full_i64(),
+            rhs_iv: Interval::exact(32),
+        };
+        for &func in SCALAR_GROUP {
+            check(&p, Some(slot), func, vec![mask.clone(), SirExpr::Int(3)])
+                .unwrap_or_else(|e| panic!("{func:?} unsigned mask rejected: {e:?}"));
+            check(&ps, Some(sslot), func, vec![sh(SirExpr::Var(sslot)), SirExpr::Int(3)])
+                .unwrap_or_else(|e| panic!("{func:?} signed shift pair rejected: {e:?}"));
+        }
+    }
+
+    #[test]
+    fn int_cast_programs_verify_at_every_tier_for_narrow_widths() {
+        for tier in [OptTier::O0, OptTier::O1, OptTier::O2, OptTier::O3] {
+            let src = "fn g(a: u8, b: i32) -> int { return @wrap_mul(@int_cast(int, a), 7) + @wrap_add(@int_cast(int, b), 1) }\nfn main() -> int { return g(200, -5) }\n";
+            crate::compile_to_sir_with_tier(src, tier)
+                .unwrap_or_else(|e| panic!("u8/i32 via int_cast rejected at {tier:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn full_width_bitint_operands_are_rejected_without_int_cast() {
+        for signed in [true, false] {
+            let (p, slot) = with_local(Type::BitInt { signed, bits: 64 });
+            for &func in SCALAR_GROUP {
+                let e = check(&p, Some(slot), func, vec![SirExpr::Var(slot), SirExpr::Int(3)])
+                    .unwrap_err();
+                assert_eq!(e.code, "E0901", "{func:?} signed={signed}");
+            }
+        }
+    }
+
+    #[test]
+    fn constant_narrow_operand_is_rejected_before_fold() {
+        // R1: the literal is folded by the frontend before SIR; the rejection
+        // happens at the call site, so the 64-bit result 300 is never produced.
+        let src = "fn main() -> int {\n    let a: u8 = 200\n    return @wrap_add(a, 100)\n}\n";
+        for tier in [OptTier::O0, OptTier::O2] {
+            let err = crate::compile_to_sir_with_tier(src, tier)
+                .err()
+                .unwrap_or_else(|| panic!("constant u8 operand folded at {tier:?}"));
+            assert!(err.contains("E0901") && err.contains("BitInt operand is unsupported"), "{err}");
+        }
+    }
+
+    #[test]
+    fn narrow_probe_programs_from_width_audit_are_rejected() {
+        // Parameter path: the call survives into SIR, so the verifier gate sees it.
+        // Constant-literal operands are folded by the frontend before SIR (residual R1,
+        // benchmarks/p1_schemas_scalar.md).
+        for expr in [
+            "std.math.wrapping_add(a, b)",
+            "std.math.saturating_sub(b, a)",
+            "std.bits.rotl(a, 3)",
+            "std.math.wrapping_mul(a, b)",
+        ] {
+            let src = format!("fn g(a: u8, b: u8) -> int {{\n    return {expr}\n}}\nfn main() -> int {{\n    return g(200, 100)\n}}\n");
+            let err = crate::compile_to_sir_with_tier(&src, OptTier::O0).err()
+                .unwrap_or_else(|| panic!("`{expr}` with u8 operands must be rejected"));
+            assert!(err.contains("BitInt operand is unsupported"), "`{expr}`: {err}");
+        }
+    }
+}
