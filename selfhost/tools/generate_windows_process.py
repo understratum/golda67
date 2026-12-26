@@ -15,7 +15,7 @@ SOURCE = ROOT/'runtime/host/windows_process_x86.s'
 DEST = ROOT/'src/windows_process_x86.rs'
 IMPORTS = {'VirtualAlloc','VirtualFree','ExitProcess','GetStdHandle','CloseHandle',
            'MultiByteToWideChar','GetLastError','CreateProcessW','WaitForSingleObject',
-           'GetExitCodeProcess'}
+           'GetExitCodeProcess','DuplicateHandle'}
 
 
 def generate():
@@ -36,7 +36,7 @@ def generate():
             symbol=symbol.split('-0x')[0]
             assert symbol=='__golda_fd_table' or symbol.removeprefix('__win_') in IMPORTS,symbol
             relocs.append((at,symbol))
-        assert len(relocs)==32, len(relocs)
+        assert len(relocs)==39, len(relocs)
         code=raw.read_bytes()
         for at,_ in relocs:
             assert code[at:at+4] == bytes(4), 'unexpected PC32 addend'

@@ -53,6 +53,8 @@ The frontend fold of `StdFn` and of the intrinsic `wrap_*`/`sat_*`/`rotl`/`min`/
 
 ### R3 — `@int_cast(int, u64/i64)` at -O1..-O3: closed (variant 1 follow-up)
 
+Coordinator decision: the shift-pair form for 64-bit BitInt is approved. A `x & -1` node is not required.
+
 Cause: the 64-bit normalization was the identity `x & -1` (unsigned) or `(x << 0) >> 0` (signed). Two identity rules erased it: `superopt.rs` (`x & -1 -> x`, ungated, runs at O1..O3) and `egraph.rs` (`x << 0 -> x`, O2/O3). Both only see SIR, not local types.
 
 Fix (no new SIR node, no type plumbing in superopt):
@@ -66,6 +68,19 @@ Verified (`tests/int_cast_bitint_tests.rs`, runtime at O0, O1, O2, O3): `u64` = 
 ### R4 — non-normalized narrow expressions
 
 The frontend masks a narrow value on store, not on every arithmetic node. A narrow `Var` is always in range, so `int_cast` over a `Var` is exact. `int_cast` over a compound narrow expression (e.g. `(a + b) / 2`) is not normalized per node. Because the gate rejects every `BitInt` read that is not a direct normalization shape, such expressions are rejected too (fail-closed). They are not silently accepted.
+
+## Lea (E0902 at -O2/-O3 on linux-aarch64)
+
+The e-graph introduces `SirExpr::Lea` for small multiplies and shifts. The subset verifier
+(`sir_verify.rs`, `verify_target`) accepts `Lea` for `linux-aarch64` only when the scale is
+1, 2, 4 or 8, matching the AArch64 emitter. Full report: `benchmarks/p1_cross_o3_e0902.md`.
+RISC-V64 status: see the section below (phase 4).
+
+## Coverage (scalar group)
+
+`python3 benchmarks/p1_schema_coverage.py`: scalar group members 16, ALL instances 16. Explicit
+schema for all 16. The full combined count (scalar + string/slice/array) is in
+`benchmarks/p1_schemas_strings_slices.md`.
 
 ## Negative tests (in `src/intrinsic_contracts.rs`, module `scalar_schema_tests`)
 

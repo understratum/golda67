@@ -173,6 +173,27 @@ fn p7_dead_store_rules_positive_and_negatives() {
     let read = let_stmt(slot(&f, "flag"), idx_expr(arr, SirExpr::Int(1), 8));
     let w = stmt_wit("dead_store_overwrite", vec![s1.clone(), read.clone(), s2.clone()], vec![read, s2]);
     assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch));
+    // Generalized dead_store_overwrite: adjacent FieldAssign overwrite
+    // (identity = (base_slot, offset_slots) carried by the stmts).
+    let fa = |base: usize, off: usize, val: SirExpr| SirStmt::FieldAssign { base_slot: base, offset_slots: off, val };
+    let w = stmt_wit("dead_store_overwrite",
+        vec![fa(arr, 0, SirExpr::Int(3)), fa(arr, 0, SirExpr::Int(7))],
+        vec![fa(arr, 0, SirExpr::Int(7))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept, "FieldAssign overwrite accept");
+    let w = stmt_wit("dead_store_overwrite",
+        vec![fa(arr, 0, SirExpr::Int(3)), fa(arr, 1, SirExpr::Int(7))],
+        vec![fa(arr, 1, SirExpr::Int(7))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "different field offset");
+    // Second store reading the base may observe the first store: deny.
+    let w = stmt_wit("dead_store_overwrite",
+        vec![fa(arr, 0, SirExpr::Int(3)), fa(arr, 0, SirExpr::FieldLoad { base_slot: arr, offset_slots: 0 })],
+        vec![fa(arr, 0, SirExpr::FieldLoad { base_slot: arr, offset_slots: 0 })]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "second value reads base");
+    // Trapping dropped field value denies DroppedTrap.
+    let w = stmt_wit("dead_store_overwrite",
+        vec![fa(arr, 0, bin(BinOp::Div, SirExpr::Int(10), SirExpr::Var(a))), fa(arr, 0, SirExpr::Int(7))],
+        vec![fa(arr, 0, SirExpr::Int(7))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedTrap), "trapping dropped field value");
     // Dead local: Let overwritten by the immediately following Assign.
     let x = slot(&f, "x");
     let w = stmt_wit("dead_local_store",
@@ -187,6 +208,27 @@ fn p7_dead_store_rules_positive_and_negatives() {
         vec![let_stmt(x, SirExpr::Int(1)), assign(a, SirExpr::Int(0))],
         vec![assign(a, SirExpr::Int(0))]);
     assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch));
+    // Generalized forms (hook-expansion phase 1): Assign-first overwrite
+    // on the same slot accepts with a droppable first RHS.
+    let w = stmt_wit("dead_local_store",
+        vec![assign(x, bin(BinOp::Mul, SirExpr::Var(a), SirExpr::Int(3))), assign(x, SirExpr::Int(0))],
+        vec![assign(x, SirExpr::Int(0))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept, "Assign-first overwrite");
+    // Non-adjacent rebind with no intervening read of the slot accepts.
+    let w = stmt_wit("dead_local_store",
+        vec![assign(x, SirExpr::Int(1)), let_stmt(a, SirExpr::Int(5)), assign(x, SirExpr::Int(0))],
+        vec![let_stmt(a, SirExpr::Int(5)), assign(x, SirExpr::Int(0))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept, "non-adjacent rebinding without reads");
+    // An intervening read keeps the first store live: PatternMismatch.
+    let w = stmt_wit("dead_local_store",
+        vec![assign(x, SirExpr::Int(1)), let_stmt(a, SirExpr::Var(x)), assign(x, SirExpr::Int(0))],
+        vec![let_stmt(a, SirExpr::Var(x)), assign(x, SirExpr::Int(0))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "intervening read");
+    // Assign-first with a trapping first RHS denies DroppedTrap.
+    let w = stmt_wit("dead_local_store",
+        vec![assign(x, bin(BinOp::Div, SirExpr::Int(10), SirExpr::Var(a))), assign(x, SirExpr::Int(0))],
+        vec![assign(x, SirExpr::Int(0))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedTrap), "trapping first RHS");
     let _ = Type::int();
 }
 
@@ -564,4 +606,105 @@ fn p7_phase3_load_forwarding_nested_interference_denies() {
         vec![store.clone(), cond_if(vec![assign(x, SirExpr::Int(5))]), load.clone()],
         vec![store.clone(), cond_if(vec![assign(x, SirExpr::Int(5))]), forwarded]);
     assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept, "nested pure control");
+}
+
+#[test]
+fn p7_s6_stmt_sites_positive_and_negative_witnesses() {
+    let f = func();
+    let (a, idx, flag) = (slot(&f, "a"), slot(&f, "idx"), slot(&f, "flag"));
+    let ret = |e: SirExpr| SirStmt::Return(Some(e));
+    let sel = |c: SirExpr, t: SirExpr, e: SirExpr| SirExpr::Select {
+        cond: Box::new(c), then_val: Box::new(t), else_val: Box::new(e),
+    };
+    let div = bin(BinOp::Div, SirExpr::Var(a), SirExpr::Var(a));
+
+    // self_assign_elimination: x = x ==> (dropped).
+    let w = stmt_wit("self_assign_elimination", vec![assign(a, SirExpr::Var(a))], vec![]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept);
+    let w = stmt_wit("self_assign_elimination", vec![assign(a, SirExpr::Var(idx))], vec![]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "other slot read");
+    let w = stmt_wit("self_assign_elimination", vec![assign(a, SirExpr::Var(a))], vec![assign(a, SirExpr::Var(a))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "statement kept");
+
+    // const_branch_elimination: literal cond splices the taken branch.
+    let if_true = SirStmt::If { cond: SirExpr::Bool(true), then_body: vec![ret(SirExpr::Int(1))], else_body: vec![ret(SirExpr::Int(2))] };
+    let w = stmt_wit("const_branch_elimination", vec![if_true.clone()], vec![ret(SirExpr::Int(1))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept);
+    let w = stmt_wit("const_branch_elimination", vec![if_true], vec![ret(SirExpr::Int(2))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "untaken branch spliced");
+    let if_false = SirStmt::If { cond: SirExpr::Bool(false), then_body: vec![ret(SirExpr::Int(1))], else_body: vec![ret(SirExpr::Int(2))] };
+    let w = stmt_wit("const_branch_elimination", vec![if_false], vec![ret(SirExpr::Int(2))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept);
+    let if_var = SirStmt::If { cond: SirExpr::Var(flag), then_body: vec![ret(SirExpr::Int(1))], else_body: vec![ret(SirExpr::Int(2))] };
+    let w = stmt_wit("const_branch_elimination", vec![if_var], vec![ret(SirExpr::Int(1))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "non-literal cond");
+
+    // branchless_select: both spellings accept on droppable arms.
+    let if_assign = SirStmt::If { cond: SirExpr::Var(flag), then_body: vec![assign(a, SirExpr::Int(1))], else_body: vec![assign(a, SirExpr::Int(2))] };
+    let w = stmt_wit("branchless_select", vec![if_assign.clone()], vec![assign(a, sel(SirExpr::Var(flag), SirExpr::Int(1), SirExpr::Int(2)))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept);
+    let if_ret = SirStmt::If { cond: SirExpr::Var(flag), then_body: vec![ret(SirExpr::Int(1))], else_body: vec![ret(SirExpr::Int(2))] };
+    let w = stmt_wit("branchless_select", vec![if_ret.clone()], vec![ret(sel(SirExpr::Var(flag), SirExpr::Int(1), SirExpr::Int(2)))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept);
+    // Trapping arm values deny DroppedTrap (cmov may evaluate both arms).
+    let if_div = SirStmt::If { cond: SirExpr::Var(flag), then_body: vec![assign(a, div.clone())], else_body: vec![assign(a, SirExpr::Int(2))] };
+    let w = stmt_wit("branchless_select", vec![if_div], vec![assign(a, sel(SirExpr::Var(flag), div.clone(), SirExpr::Int(2)))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedTrap), "trapping then-arm");
+    let if_div2 = SirStmt::If { cond: SirExpr::Var(flag), then_body: vec![ret(SirExpr::Int(1))], else_body: vec![ret(div.clone())] };
+    let w = stmt_wit("branchless_select", vec![if_div2], vec![ret(sel(SirExpr::Var(flag), SirExpr::Int(1), div))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedTrap), "trapping else-arm");
+    // Mismatched target slots deny.
+    let if_mismatch = SirStmt::If { cond: SirExpr::Var(flag), then_body: vec![assign(a, SirExpr::Int(1))], else_body: vec![assign(idx, SirExpr::Int(2))] };
+    let w = stmt_wit("branchless_select", vec![if_mismatch], vec![assign(a, sel(SirExpr::Var(flag), SirExpr::Int(1), SirExpr::Int(2)))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "slot mismatch");
+}
+
+#[test]
+fn p7_s7_let_assign_collapse_and_dead_unread_store_witnesses() {
+    let mut f = func();
+    let (a, idx, arr) = (slot(&f, "a"), slot(&f, "idx"), slot(&f, "arr"));
+    let div = bin(BinOp::Div, SirExpr::Var(a), SirExpr::Var(a));
+    let call = call_f();
+
+    // let_assign_collapse: [Let{s, i}, Assign{s, v}] ==> [Let{s, v}].
+    let w = stmt_wit("let_assign_collapse",
+        vec![let_stmt(idx, SirExpr::Int(0)), assign(idx, SirExpr::Var(a))],
+        vec![let_stmt(idx, SirExpr::Var(a))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept);
+    let w = stmt_wit("let_assign_collapse",
+        vec![let_stmt(idx, div.clone()), assign(idx, SirExpr::Int(1))],
+        vec![let_stmt(idx, SirExpr::Int(1))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedTrap), "trapping init");
+    let w = stmt_wit("let_assign_collapse",
+        vec![let_stmt(idx, call), assign(idx, SirExpr::Int(1))],
+        vec![let_stmt(idx, SirExpr::Int(1))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedEffect), "call init");
+    let bulk = SirExpr::ArrayLit { slot: arr, elems: vec![SirExpr::Int(1), SirExpr::Int(2)] };
+    let w = stmt_wit("let_assign_collapse",
+        vec![let_stmt(idx, bulk), assign(idx, SirExpr::Int(1))],
+        vec![let_stmt(idx, SirExpr::Int(1))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "bulk literal init");
+    let w = stmt_wit("let_assign_collapse",
+        vec![let_stmt(idx, SirExpr::Int(0)), assign(idx, SirExpr::Var(idx))],
+        vec![let_stmt(idx, SirExpr::Var(idx))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "self-read value");
+    let w = stmt_wit("let_assign_collapse",
+        vec![let_stmt(idx, SirExpr::Int(0)), assign(a, SirExpr::Int(1))],
+        vec![let_stmt(a, SirExpr::Int(1))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "slot mismatch");
+
+    // dead_unread_store: function-wide unread + non-param + droppable.
+    // The checker scans func.body, so pin the body per case.
+    f.body = vec![SirStmt::Return(Some(SirExpr::Var(a)))];
+    let w = stmt_wit("dead_unread_store", vec![let_stmt(arr, SirExpr::Int(1))], vec![]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept, "unread let");
+    let w = stmt_wit("dead_unread_store", vec![assign(arr, SirExpr::Int(1))], vec![]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept, "unread assign");
+    let w = stmt_wit("dead_unread_store", vec![let_stmt(a, SirExpr::Int(1))], vec![]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "parameter slot");
+    let w = stmt_wit("dead_unread_store", vec![let_stmt(arr, div)], vec![]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedTrap), "trapping value");
+    f.body = vec![SirStmt::Return(Some(SirExpr::Var(arr)))];
+    let w = stmt_wit("dead_unread_store", vec![let_stmt(arr, SirExpr::Int(1))], vec![]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "slot read in body");
 }

@@ -585,6 +585,12 @@ pub fn verify_target(p:&CompiledProgram,target:TargetOs)->Result<(),Diagnostic> 
                         Select { .. }=>true,
                         _=>page_sir_supported,
                     };
+                    if let SirExpr::StdCall {func,..}=e {
+                        if func.group_schema().is_some_and(|g|!g.cross_target) {
+                            return Err(Diagnostic::error("E0902",format!("{target:?}: {func:?} is not implemented (string/slice/array group) in `{}`",f.name),f.span,"unsupported backend operation")
+                                .with_fix("use linux-x86_64 for this intrinsic, or rewrite with the cross-target scalar and fixed-array subset"));
+                        }
+                    }
                     if !supported { return Err(unsupported(f,target,"SIR expression")); }
                     if matches!(e,Binary { op:BinOp::Div|BinOp::Rem|BinOp::SafeDiv|BinOp::And|BinOp::Or,.. }) { return Err(unsupported(f,target,"division/remainder or short-circuit boolean operation")); }
                     if expr_children(e).len()>remaining { return Err(unsupported(f,target,"expression width")); }
@@ -654,6 +660,12 @@ fn verify_x86_intrinsics(p:&CompiledProgram,target:TargetOs,_cpu:Option<&crate::
                     if let SirExpr::Call {func_name,args}=e {
                         let callee=p.funcs.iter().find(|f|f.name==*func_name).ok_or_else(||error(f,"unknown physical ABI callee"))?;
                         crate::sir_physical_abi::argument_forms(f,args,callee,p)?;
+                    }
+                    if let SirExpr::StdCall { func,.. }=e {
+                        if func.group_schema().is_some_and(|g|!g.x86_native) {
+                            return Err(Diagnostic::error("E0902",format!("{target:?}: runtime intrinsic {func:?} is not implemented (string/slice/array group)"),f.span,"unsupported backend operation")
+                                .with_fix("use constant arguments for comptime evaluation, or implement this operation with supported source functions"));
+                        }
                     }
                     if let SirExpr::StdCall { func,.. }=e {
                         if !func.x86_runtime_supported() || (func.linux_only_host() && target!=TargetOs::LinuxX86_64)
@@ -778,7 +790,22 @@ fn intrinsic_type(func:StdFn,args:&[SirExpr],actual:&[Option<Scalar>],f:&SirFunc
     // Scalar-group members use their explicit schema table (fail-closed: no
     // schema means the generic signature, which is exhaustive over StdFn).
     let signature=func.scalar_schema().map(|s|crate::intrinsic_contracts::Signature{arguments:s.operands,result:s.result})
+        .or_else(||func.group_schema().map(|g|crate::intrinsic_contracts::Signature{arguments:g.operands,result:g.result}))
         .unwrap_or_else(||func.signature());
+    // String/slice/array group (P1 slice 3): lane width must be a supported shape, and a
+    // member that writes through its first operand needs a mutable slice local.
+    if !func.slice_element_shape_ok() {
+        return Err(error(f,format!("{func:?}: unsupported slice element width (int64 lanes only: 1/2/4/8 bytes, bits = 8*elem_size)")));
+    }
+    if let Some(g)=func.group_schema() {
+        if g.writes_operand0 {
+            if let Some(SirExpr::Var(slot))=args.first() {
+                if matches!(f.locals.get(*slot).map(|l|&l.ty),Some(Type::Slice {mutable:false,..})) {
+                    return Err(error(f,format!("{func:?}: write through an immutable slice")));
+                }
+            }
+        }
+    }
     // Variant 1 (fail-closed): the scalar group is int64-only. A narrow BitInt operand
     // would be computed on 64 bits and produce wrong results, so it is rejected here.
     if func.scalar_schema().is_some() && args.iter().any(|a|reads_bitint(a,f)) {
