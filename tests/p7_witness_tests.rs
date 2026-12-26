@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 use golda::ast::{BinOp, Interval, LocalSlot, SirExpr, SirFunc, SirStmt, Type};
 use golda::reference_eval::Value;
+use golda::stdlib::StdFn;
 use golda::span::Span;
 use golda::trust::{check_function_capsule, check_rewrite_witness, CapsuleCase, CapsuleDeny,
                    CapsuleVerdict, FunctionCapsuleWitness, RewriteRule, RewriteWitness, WitnessDeny,
@@ -341,3 +342,28 @@ fn p7_s5_const_fold_negative_witnesses() {
     deny("const_fold", bin(BinOp::Mul, int_local(), SirExpr::Int(1)), int_local(), WitnessDeny::PatternMismatch);
     deny("const_fold", bin(BinOp::Shl, SirExpr::Int(1), SirExpr::Int(4)), SirExpr::Int(8), WitnessDeny::PatternMismatch);
 }
+
+#[test]
+fn p7_s7_fatptr_projection_witnesses() {
+    fn sc(func: StdFn, args: Vec<SirExpr>) -> SirExpr { SirExpr::StdCall { func, args } }
+    let make = |p: SirExpr, l: SirExpr| sc(StdFn::FatPtrMake, vec![p, l]);
+    let (p, l) = (int_local(), SirExpr::Int(4));
+    // Positives: raw-ptr keeps p, len-like projections keep l.
+    accept(RewriteRule::FatPtrProjection, sc(StdFn::FatPtrRawPtr, vec![make(p.clone(), l.clone())]), p.clone());
+    accept(RewriteRule::FatPtrProjection, sc(StdFn::FatPtrRawLen, vec![make(p.clone(), l.clone())]), l.clone());
+    accept(RewriteRule::FatPtrProjection, sc(StdFn::StrLen, vec![make(p.clone(), l.clone())]), l.clone());
+    accept(RewriteRule::FatPtrProjection, sc(StdFn::SliceLen, vec![make(p.clone(), l.clone())]), l.clone());
+    // Wrong kept component denies (checker re-derives from `before`).
+    deny("fatptr_projection", sc(StdFn::FatPtrRawPtr, vec![make(p.clone(), l.clone())]), l.clone(), WitnessDeny::PatternMismatch);
+    deny("fatptr_projection", sc(StdFn::FatPtrRawLen, vec![make(p.clone(), l.clone())]), p.clone(), WitnessDeny::PatternMismatch);
+    // Non-Make inner denies.
+    deny("fatptr_projection", sc(StdFn::FatPtrRawPtr, vec![p.clone()]), p.clone(), WitnessDeny::PatternMismatch);
+    // Trapping dropped component denies DroppedTrap (Make evaluates both).
+    let trap = bin(BinOp::Div, SirExpr::Int(10), int_local());
+    deny("fatptr_projection", sc(StdFn::FatPtrRawPtr, vec![make(p.clone(), trap.clone())]), p.clone(), WitnessDeny::DroppedTrap);
+    deny("fatptr_projection", sc(StdFn::SliceLen, vec![make(trap, l.clone())]), l, WitnessDeny::DroppedTrap);
+    // Effectful dropped component denies DroppedEffect.
+    let call = SirExpr::Call { func_name: "f".to_string(), args: vec![int_local(), SirExpr::Bool(true), float_local()] };
+    deny("fatptr_projection", sc(StdFn::FatPtrRawPtr, vec![make(p.clone(), call)]), p, WitnessDeny::DroppedEffect);
+}
+

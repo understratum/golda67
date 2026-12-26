@@ -1433,7 +1433,7 @@ pub enum RewriteRule {
     AndZeroRight, AndSelf, OrSelf, SubSelfZero, RemOneRight, RemNegOneRight,
     AddCancelSubRight, SubCancelAddRight, SubCancelAddLeft,
     XorCancelRight, XorCancelLeft, OrAbsorption,
-    ConstFold,
+    ConstFold, FatPtrProjection,
 }
 impl RewriteRule {
     pub fn from_name(name: &str) -> Option<Self> {
@@ -1470,6 +1470,7 @@ impl RewriteRule {
             "xor_cancel_left" => Self::XorCancelLeft,
             "or_absorption" => Self::OrAbsorption,
             "const_fold" => Self::ConstFold,
+            "fatptr_projection" => Self::FatPtrProjection,
             _ => return None,
         })
     }
@@ -1507,6 +1508,7 @@ impl RewriteRule {
             Self::XorCancelLeft => "xor_cancel_left",
             Self::OrAbsorption => "or_absorption",
             Self::ConstFold => "const_fold",
+            Self::FatPtrProjection => "fatptr_projection",
         }
     }
 }
@@ -1836,6 +1838,32 @@ pub fn check_rewrite_witness(w: &RewriteWitness, func: &SirFunc) -> WitnessVerdi
             _ => deny(WD::PatternMismatch),
         };
     }
+    // FatPtr projection (S7): `FatPtrRawPtr(FatPtrMake(p, l))` ==> p,
+    // `FatPtrRawLen|StrLen|SliceLen(FatPtrMake(p, l))` ==> l. The
+    // checker re-derives kept/dropped from `before`: `after` must be
+    // exactly the kept component and the dropped component droppable
+    // (FatPtrMake evaluates both operands, so a trapping dropped
+    // component still denies DroppedTrap/DroppedEffect).
+    if rule == RewriteRule::FatPtrProjection {
+        let parts = match &w.before {
+            SirExpr::StdCall { func: proj, args: pargs } if pargs.len() == 1 => {
+                let is_ptr = matches!(proj, StdFn::FatPtrRawPtr);
+                let is_len = matches!(proj, StdFn::FatPtrRawLen | StdFn::StrLen | StdFn::SliceLen);
+                match &pargs[0] {
+                    SirExpr::StdCall { func: StdFn::FatPtrMake, args: inner } if inner.len() == 2 && (is_ptr || is_len) =>
+                        Some(if is_ptr { (&inner[0], &inner[1]) } else { (&inner[1], &inner[0]) }),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        return match parts {
+            Some((kept, dropped)) if expr_eq(&w.after, kept) => {
+                if let Err(d) = droppable(dropped) { deny(d) } else { WV::Accept }
+            }
+            _ => deny(WD::PatternMismatch),
+        };
+    }
     // Dropped-operand rules: x * 0 -> 0 (either side), x ^ x -> 0,
     // x & 0 -> 0, x - x -> 0, x % 1 -> 0 (operand fully dropped).
     let dropped: Option<&SirExpr> = match rule {
@@ -2134,7 +2162,8 @@ pub struct StmtWitness {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StmtRule { LoadForwarding, DeadStoreOverwrite, DeadLocalStore,
-    SelfAssignElimination, ConstBranchElimination, BranchlessSelect }
+    SelfAssignElimination, ConstBranchElimination, BranchlessSelect,
+    LetAssignCollapse, DeadUnreadStore }
 impl StmtRule {
     fn from_name(name: &str) -> Option<Self> {
         Some(match name {
@@ -2144,6 +2173,8 @@ impl StmtRule {
             "self_assign_elimination" => Self::SelfAssignElimination,
             "const_branch_elimination" => Self::ConstBranchElimination,
             "branchless_select" => Self::BranchlessSelect,
+            "let_assign_collapse" => Self::LetAssignCollapse,
+            "dead_unread_store" => Self::DeadUnreadStore,
             _ => return None,
         })
     }
@@ -2210,6 +2241,8 @@ pub fn check_stmt_witness(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
         StmtRule::SelfAssignElimination => check_self_assign(w, func),
         StmtRule::ConstBranchElimination => check_const_branch(w, func),
         StmtRule::BranchlessSelect => check_branchless_select(w, func),
+        StmtRule::LetAssignCollapse => check_let_assign_collapse(w, func),
+        StmtRule::DeadUnreadStore => check_dead_unread_store(w, func),
     }
 }
 
@@ -2266,6 +2299,182 @@ fn check_branchless_select(w: &StmtWitness, _func: &SirFunc) -> WitnessVerdict {
             if let Err(d) = droppable(v2) { return deny(d); }
             return WV::Accept;
         }
+    }
+    deny(WD::PatternMismatch)
+}
+
+fn check_let_assign_collapse(w: &StmtWitness, _func: &SirFunc) -> WitnessVerdict {
+    if w.before.len() == 2 && w.after.len() == 1 {
+        if let (
+            SirStmt::Let { slot: s1, init },
+            SirStmt::Assign { slot: s2, val },
+            SirStmt::Let { slot: s3, init: after_init },
+        ) = (&w.before[0], &w.before[1], &w.after[0])
+        {
+            if s1 == s2 && s2 == s3 && expr_eq(val, after_init) {
+                if matches!(init, SirExpr::ArrayLit { .. } | SirExpr::ArrayRepeat { .. } | SirExpr::StructLit { .. }) {
+                    return deny(WD::PatternMismatch);
+                }
+                if let Err(d) = droppable(init) { return deny(d); }
+                let mut reads = std::collections::HashSet::new();
+                collect_expr_var_reads(val, &mut reads);
+                if reads.contains(s1) { return deny(WD::PatternMismatch); }
+                return WV::Accept;
+            }
+        }
+    }
+    deny(WD::PatternMismatch)
+}
+
+/// Collect every slot read by `e` (Var plus implicit base/magic slots).
+/// Checker-local superset of the ssa liveness walkers: `Await` reads
+/// its future slot; `CountedIter`'s slot fields read implicitly;
+/// `RuntimeDivMagic` reads its mul/shift slots.
+fn collect_expr_var_reads(e: &SirExpr, out: &mut std::collections::HashSet<usize>) {
+    match e {
+        SirExpr::Var(s) => { out.insert(*s); }
+        SirExpr::Await { future_slot } => { out.insert(*future_slot); }
+        SirExpr::Index { base_slot, idx, .. } => { out.insert(*base_slot); collect_expr_var_reads(idx, out); }
+        SirExpr::SafeGetOr { base_slot, idx, fallback, .. } => {
+            out.insert(*base_slot);
+            collect_expr_var_reads(idx, out);
+            collect_expr_var_reads(fallback, out);
+        }
+        SirExpr::FieldLoad { base_slot, .. } => { out.insert(*base_slot); }
+        SirExpr::RuntimeDivMagic { dividend, divisor, mul_slot, shift_slot } => {
+            out.insert(*mul_slot);
+            out.insert(*shift_slot);
+            collect_expr_var_reads(dividend, out);
+            collect_expr_var_reads(divisor, out);
+        }
+        SirExpr::ArrayLit { elems, .. } | SirExpr::StructLit { fields: elems, .. } => {
+            for el in elems { collect_expr_var_reads(el, out); }
+        }
+        SirExpr::ArrayRepeat { val, .. } => collect_expr_var_reads(val, out),
+        SirExpr::Unary { expr: a, .. } | SirExpr::Popcnt(a) | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a) | SirExpr::Bswap(a) | SirExpr::Blsr(a) | SirExpr::Blsi(a)
+        | SirExpr::Abs(a) | SirExpr::ClosedFormSquareSum { end: a }
+        | SirExpr::ClosedFormXorZeroToN { end: a } => collect_expr_var_reads(a, out),
+        SirExpr::ClosedFormLinearSum { start, end, .. } => {
+            collect_expr_var_reads(start, out);
+            collect_expr_var_reads(end, out);
+        }
+        SirExpr::Binary { lhs, rhs, .. } | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs) | SirExpr::Rotr(lhs, rhs) | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs) | SirExpr::Max(lhs, rhs) => {
+            collect_expr_var_reads(lhs, out);
+            collect_expr_var_reads(rhs, out);
+        }
+        SirExpr::Fma { a, b, c } | SirExpr::Clamp(a, b, c)
+        | SirExpr::Select { cond: a, then_val: b, else_val: c } => {
+            collect_expr_var_reads(a, out);
+            collect_expr_var_reads(b, out);
+            collect_expr_var_reads(c, out);
+        }
+        SirExpr::Lea { base, index, .. } => {
+            if let Some(b) = base { collect_expr_var_reads(b, out); }
+            collect_expr_var_reads(index, out);
+        }
+        SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
+            for a in args { collect_expr_var_reads(a, out); }
+        }
+        SirExpr::ParReduce { start, end, init, body_expr, .. } => {
+            collect_expr_var_reads(start, out);
+            collect_expr_var_reads(end, out);
+            collect_expr_var_reads(init, out);
+            collect_expr_var_reads(body_expr, out);
+        }
+        SirExpr::Int(_) | SirExpr::FloatBits(_) | SirExpr::Bool(_) | SirExpr::StrId(_) => {}
+    }
+}
+
+/// Collect every slot read by a statement list, mirroring the ssa
+/// liveness walker (`collect_read_slots_stmts`) plus `CountedIter`
+/// slots. `Expr` statements count their reads; loops/branches recurse;
+/// `SimdVecLoop`'s operand slots and `Prefetch`'s base count as reads.
+fn collect_stmt_var_reads(stmts: &[SirStmt], out: &mut std::collections::HashSet<usize>) {
+    for s in stmts {
+        match s {
+            SirStmt::Let { init, .. } | SirStmt::Assign { val: init, .. } | SirStmt::Expr(init) => {
+                collect_expr_var_reads(init, out);
+            }
+            SirStmt::IndexAssign { base_slot, idx, val } => {
+                out.insert(*base_slot);
+                collect_expr_var_reads(idx, out);
+                collect_expr_var_reads(val, out);
+            }
+            SirStmt::FieldAssign { base_slot, val, .. } => {
+                out.insert(*base_slot);
+                collect_expr_var_reads(val, out);
+            }
+            SirStmt::Return(Some(v)) => collect_expr_var_reads(v, out),
+            SirStmt::If { cond, then_body, else_body } => {
+                collect_expr_var_reads(cond, out);
+                collect_stmt_var_reads(then_body, out);
+                collect_stmt_var_reads(else_body, out);
+            }
+            SirStmt::While { cond, body } => {
+                collect_expr_var_reads(cond, out);
+                collect_stmt_var_reads(body, out);
+            }
+            SirStmt::ForRange { start, end, body, .. } => {
+                collect_expr_var_reads(start, out);
+                collect_expr_var_reads(end, out);
+                collect_stmt_var_reads(body, out);
+            }
+            SirStmt::Switch { scrut, cases, default_body } => {
+                collect_expr_var_reads(scrut, out);
+                for (_, cb) in cases { collect_stmt_var_reads(cb, out); }
+                collect_stmt_var_reads(default_body, out);
+            }
+            SirStmt::SimdVecLoop { dst_slot, src_a, src_b, kind, .. } => {
+                out.insert(*dst_slot);
+                out.insert(*src_a);
+                if let Some(sb) = src_b { out.insert(*sb); }
+                if let Some(ls) = kind.dyn_len_slot() { out.insert(ls); }
+            }
+            SirStmt::Prefetch { base_slot, idx } => {
+                out.insert(*base_slot);
+                collect_expr_var_reads(idx, out);
+            }
+            SirStmt::TailCallSelf { args } => {
+                for a in args { collect_expr_var_reads(a, out); }
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for b in blocks {
+                    collect_stmt_var_reads(&b.stmts, out);
+                    match &b.term {
+                        SirCfgTerm::Branch { cond, .. } => collect_expr_var_reads(cond, out),
+                        SirCfgTerm::Return(Some(v)) => collect_expr_var_reads(v, out),
+                        _ => {}
+                    }
+                }
+            }
+            SirStmt::Return(None) | SirStmt::Break | SirStmt::Continue => {}
+        }
+    }
+}
+
+/// Dead unread scalar store: `[Let{s, v}]` or `[Assign{s, v}]` ==> [].
+/// The slot is not a parameter, is read nowhere in the enclosing
+/// function body, and the stored value is droppable. (The caller
+/// frame: liveness is a function-wide property, so `before` carries
+/// only the dropped statement itself -- the frame supplies the rest.)
+fn check_dead_unread_store(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
+    if w.before.len() == 1 && w.after.is_empty() {
+        let (slot, val) = match &w.before[0] {
+            SirStmt::Let { slot, init } => (*slot, init),
+            SirStmt::Assign { slot, val } => (*slot, val),
+            _ => return deny(WD::PatternMismatch),
+        };
+        if func.params.iter().any(|(_, _, ps)| *ps == slot) {
+            return deny(WD::PatternMismatch);
+        }
+        if let Err(d) = droppable(val) { return deny(d); }
+        let mut reads = std::collections::HashSet::new();
+        collect_stmt_var_reads(&func.body, &mut reads);
+        if reads.contains(&slot) { return deny(WD::PatternMismatch); }
+        return WV::Accept;
     }
     deny(WD::PatternMismatch)
 }

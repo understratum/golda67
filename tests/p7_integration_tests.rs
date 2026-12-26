@@ -297,12 +297,20 @@ fn p7_pipeline_dead_local_store_trapping_rhs_gated_by_policy() {
     let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Legacy).unwrap();
     assert_eq!(legacy.report.dse_eliminations, 1, "Legacy eliminates the dead first assign");
     assert_eq!(legacy.report.p7_rejected_dropped_trap, 1);
-    assert_eq!(legacy.report.p7_admitted, 1);
+    // Two admissions: dead_local_store (the overwrite) + one S7-gated
+    // site on the remaining pair (`let t = 0; t = 7` collapse /
+    // dead_unread prune), now recorded since S7.
+    assert_eq!(legacy.report.p7_admitted, 2);
 
     let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
     assert_eq!(cert.report.dse_eliminations, 0, "Certified preserves the trapping first assign");
-    assert_eq!(cert.report.p7_rejected_dropped_trap, 1);
-    assert_eq!(cert.report.p7_admitted, 0);
+    // Composition under Certified: `let t = 0; t = 10/x` collapses
+    // (let_assign_collapse admits, init droppable) -> admitted=1;
+    // the overwrite drop denies DroppedTrap at dead_local_store, and
+    // the prune loop re-consults the now-trapping collapsed pair in
+    // its remaining iterations (rej_dt = 1 + 2). The Div survives.
+    assert_eq!(cert.report.p7_rejected_dropped_trap, 3);
+    assert_eq!(cert.report.p7_admitted, 1);
 }
 
 #[test]
@@ -312,7 +320,10 @@ fn p7_pipeline_dead_local_store_pure_rhs_admits_under_certified() {
     let src = "fn f(x: int) -> int { let mut t = 0\nt = x + 1\nt = 7\nreturn t }\nfn main() -> int { return f(2) }";
     let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
     assert_eq!(cert.report.dse_eliminations, 1);
-    assert_eq!(cert.report.p7_admitted, 1);
+    // dead_local_store admits the overwrite drop; the adjacent
+    // `let t = 0; t = 7` pair then collapses under the S7
+    // let_assign_collapse gate (recorded since S7).
+    assert_eq!(cert.report.p7_admitted, 2);
     assert_eq!(cert.report.p7_rejected_dropped_trap, 0);
     assert_eq!(cert.report.p7_rejected_pattern_mismatch, 0);
 }
@@ -1085,15 +1096,19 @@ fn p7_pipeline_const_fold_literal_programs_agree_by_policy() {
     // Literal pairs are folded before superopt_binary runs (earlier
     // passes), so the gated const_fold site is currently unreachable
     // from source programs; pin that both policies still produce the
-    // folded literal and record no admission. The checker form itself
-    // (re-evaluation, divergence denies) is pinned at witness level in
+    // folded literal. The checker form itself (re-evaluation,
+    // divergence denies) is pinned at witness level in
     // p7_witness_tests (p7_s5_const_fold_negative_witnesses).
+    // Since S7 the folded `let x = 42` is pruned by the newly gated
+    // dead_unread_store site after forwarding substitutes it into the
+    // return -- that single admission is dead_unread_store's, not
+    // const_fold's (the literal already folded upstream).
     let src = "fn f() -> int { let x = 6 * 7; return x }\nfn main() -> int { return f() }";
     for policy in [Policy::Legacy, Policy::Certified] {
         let p = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, policy).unwrap();
         let f = p.funcs.iter().find(|f| f.name == "f").unwrap();
         assert!(body_debug(f).contains("Int(42)"), "literal folded under {policy:?}: {:?}", f.body);
-        assert_eq!(p.report.p7_admitted, 0, "const_fold site unreachable from source today under {policy:?}");
+        assert_eq!(p.report.p7_admitted, 1, "only the S7 dead_unread_store pruning admitted under {policy:?}");
     }
 }
 
@@ -1110,7 +1125,9 @@ fn p7_pipeline_self_assign_elimination_admits_by_policy() {
         let p = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, policy).unwrap();
         let f = p.funcs.iter().find(|f| f.name == "f").unwrap();
         assert!(!body_debug(f).contains("Assign"), "self-assign eliminated under {policy:?}: {:?}", f.body);
-        assert_eq!(p.report.p7_admitted, 1, "self_assign_elimination admitted under {policy:?}");
+        // self_assign_elimination + the S7-gated let_assign_collapse
+        // of the adjacent `let x = a; x = a + 1` pair.
+        assert_eq!(p.report.p7_admitted, 2, "self_assign_elimination (+collapse) admitted under {policy:?}");
         assert_eq!(p.report.algebraic_rewrites, 1);
     }
 }
@@ -1197,4 +1214,91 @@ fn p7_pipeline_branchless_select_return_gated_by_policy() {
     assert_eq!(cert.report.branchless_selects, 0);
     assert_eq!(cert.report.p7_rejected_dropped_trap, 1);
     assert_eq!(cert.report.p7_admitted, 0);
+}
+
+// ---- S7: ssa_opt sites (dead stores / collapse / FatPtr) ----
+
+#[test]
+fn p7_pipeline_dead_unread_store_branch_gated_by_policy() {
+    // Dead let with a trapping initializer inside a branch: Legacy
+    // prunes it, Certified keeps it (dce counts drop to zero).
+    let src = "fn f(c: bool, d: int[1..100]) -> int { let mut x = 0; if c { let t = 10 / d; x = 1 } else { x = 2 }; return x }\nfn main() -> int { return f(true, 2) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, Policy::Legacy).unwrap();
+    let lf = legacy.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(!body_debug(lf).contains("op: Div"), "Legacy prunes the dead trapping let: {:?}", lf.body);
+    assert!(legacy.report.dce_eliminations >= 1, "Legacy dce fired");
+    assert!(legacy.report.p7_admitted >= 1);
+
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(body_debug(cf).contains("op: Div"), "Certified keeps the trapping let: {:?}", cf.body);
+    assert_eq!(cert.report.dce_eliminations, 0, "no dead-store elimination under Certified");
+    assert_eq!(cert.report.p7_admitted, 0);
+    assert!(cert.report.p7_rejected_dropped_trap >= 1);
+
+    // Pure dead let: both policies reach the same body.
+    let src = "fn f(c: bool, a: int) -> int { let mut x = 0; if c { let t = a + 1; x = 1 } else { x = 2 }; return x }\nfn main() -> int { return f(true, 3) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, Policy::Legacy).unwrap();
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, Policy::Certified).unwrap();
+    let lf = legacy.funcs.iter().find(|f| f.name == "f").unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert_eq!(body_debug(lf), body_debug(cf), "pure dead let: identical bodies");
+    assert!(cert.report.p7_admitted >= 1, "dead_unread_store admitted under Certified");
+}
+
+#[test]
+fn p7_pipeline_let_assign_collapse_branch_gated_by_policy() {
+    // `let mut y = 10/d; y = 7` inside a branch: Legacy collapses
+    // (dropping the trapping initializer), Certified keeps both.
+    let src = "fn f(c: bool, d: int[1..100]) -> int { let mut x = 0; if c { let mut y = 10 / d; y = 7; x = y } else { x = 1 }; return x }\nfn main() -> int { return f(true, 2) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, Policy::Legacy).unwrap();
+    let lf = legacy.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(body_debug(lf).contains("Select"), "Legacy collapses + branchless: {:?}", lf.body);
+    assert!(!body_debug(lf).contains("op: Div"), "trapping init collapsed away: {:?}", lf.body);
+
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(body_debug(cf).contains("op: Div"), "Certified keeps the trapping initializer: {:?}", cf.body);
+
+    // Pure initializer: identical bodies under both policies.
+    let src = "fn f(c: bool, a: int) -> int { let mut x = 0; if c { let mut y = a; y = a + 1; x = y } else { x = 1 }; return x }\nfn main() -> int { return f(true, 3) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, Policy::Legacy).unwrap();
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, Policy::Certified).unwrap();
+    let lf = legacy.funcs.iter().find(|f| f.name == "f").unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert_eq!(body_debug(lf), body_debug(cf), "pure collapse: identical bodies");
+    assert!(body_debug(cf).contains("Select"), "branchless form reached: {:?}", cf.body);
+}
+
+#[test]
+fn p7_pipeline_dse_trailing_dead_store_gated_by_policy() {
+    // Block-local trailing assignment whose slot is read earlier in
+    // the function: the site's block-local test passes, but the
+    // function-wide checker denies under Certified.
+    let src = "fn f(c: bool, a: int, d: int[1..100]) -> int { let mut r = 0; if c { let mut y = a; let z = y + 1; y = 10 / d; r = z } else { r = 1 }; return r }\nfn main() -> int { return f(true, 3, 2) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, Policy::Legacy).unwrap();
+    let lf = legacy.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(!body_debug(lf).contains("op: Div"), "Legacy drops the trailing trapping assign: {:?}", lf.body);
+    assert!(legacy.report.dse_eliminations >= 1, "Legacy dse fired");
+
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(body_debug(cf).contains("op: Div"), "Certified keeps the trailing assign: {:?}", cf.body);
+    assert_eq!(cert.report.dse_eliminations, 0, "trailing dead store gated off");
+}
+
+#[test]
+fn p7_pipeline_fatptr_projection_unreachable_from_source() {
+    // `SliceLen(SliceFromBuf(...))` never forms FatPtrMake(...) in
+    // today's lowering, so the fatptr_projection site is unreachable
+    // from source (like S5 const_fold): both policies leave the IR
+    // untouched; divergence-resistance is pinned at checker level.
+    let src = "fn f() -> int { let b = alloc_buf(3); let view: &[int] = slice_from_buf(b, 3); let n = len(view); free_buf(b); return n }\nfn main() -> int { return f() }";
+    for policy in [Policy::Legacy, Policy::Certified] {
+        let p = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, policy).unwrap();
+        let f = p.funcs.iter().find(|f| f.name == "f").unwrap();
+        assert!(body_debug(f).contains("SliceLen"), "projection untouched under {policy:?}: {:?}", f.body);
+        assert_eq!(p.report.ssa_gvn_eliminations, 0, "no GVN projection fired under {policy:?}");
+        assert_eq!(p.report.p7_admitted, 0, "fatptr_projection site unreachable from source under {policy:?}");
+    }
 }

@@ -658,3 +658,53 @@ fn p7_s6_stmt_sites_positive_and_negative_witnesses() {
     let w = stmt_wit("branchless_select", vec![if_mismatch], vec![assign(a, sel(SirExpr::Var(flag), SirExpr::Int(1), SirExpr::Int(2)))]);
     assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "slot mismatch");
 }
+
+#[test]
+fn p7_s7_let_assign_collapse_and_dead_unread_store_witnesses() {
+    let mut f = func();
+    let (a, idx, arr) = (slot(&f, "a"), slot(&f, "idx"), slot(&f, "arr"));
+    let div = bin(BinOp::Div, SirExpr::Var(a), SirExpr::Var(a));
+    let call = call_f();
+
+    // let_assign_collapse: [Let{s, i}, Assign{s, v}] ==> [Let{s, v}].
+    let w = stmt_wit("let_assign_collapse",
+        vec![let_stmt(idx, SirExpr::Int(0)), assign(idx, SirExpr::Var(a))],
+        vec![let_stmt(idx, SirExpr::Var(a))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept);
+    let w = stmt_wit("let_assign_collapse",
+        vec![let_stmt(idx, div.clone()), assign(idx, SirExpr::Int(1))],
+        vec![let_stmt(idx, SirExpr::Int(1))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedTrap), "trapping init");
+    let w = stmt_wit("let_assign_collapse",
+        vec![let_stmt(idx, call), assign(idx, SirExpr::Int(1))],
+        vec![let_stmt(idx, SirExpr::Int(1))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedEffect), "call init");
+    let bulk = SirExpr::ArrayLit { slot: arr, elems: vec![SirExpr::Int(1), SirExpr::Int(2)] };
+    let w = stmt_wit("let_assign_collapse",
+        vec![let_stmt(idx, bulk), assign(idx, SirExpr::Int(1))],
+        vec![let_stmt(idx, SirExpr::Int(1))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "bulk literal init");
+    let w = stmt_wit("let_assign_collapse",
+        vec![let_stmt(idx, SirExpr::Int(0)), assign(idx, SirExpr::Var(idx))],
+        vec![let_stmt(idx, SirExpr::Var(idx))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "self-read value");
+    let w = stmt_wit("let_assign_collapse",
+        vec![let_stmt(idx, SirExpr::Int(0)), assign(a, SirExpr::Int(1))],
+        vec![let_stmt(a, SirExpr::Int(1))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "slot mismatch");
+
+    // dead_unread_store: function-wide unread + non-param + droppable.
+    // The checker scans func.body, so pin the body per case.
+    f.body = vec![SirStmt::Return(Some(SirExpr::Var(a)))];
+    let w = stmt_wit("dead_unread_store", vec![let_stmt(arr, SirExpr::Int(1))], vec![]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept, "unread let");
+    let w = stmt_wit("dead_unread_store", vec![assign(arr, SirExpr::Int(1))], vec![]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept, "unread assign");
+    let w = stmt_wit("dead_unread_store", vec![let_stmt(a, SirExpr::Int(1))], vec![]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "parameter slot");
+    let w = stmt_wit("dead_unread_store", vec![let_stmt(arr, div)], vec![]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedTrap), "trapping value");
+    f.body = vec![SirStmt::Return(Some(SirExpr::Var(arr)))];
+    let w = stmt_wit("dead_unread_store", vec![let_stmt(arr, SirExpr::Int(1))], vec![]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "slot read in body");
+}
