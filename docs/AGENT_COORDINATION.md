@@ -636,3 +636,14 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   Assign-first форму (Assign;Assign с droppable RHS) и хукнуть scalar
   DSE-сайт; load_forwarding — фазы: provenance в SsaMemState + fail-closed
   блок generic-подстановок под Certified, затем stmt-interception.
+- 2026-12-25: владелец поставил стратегическую цель «обогнать Blood,
+  сделать идеальный язык». Координатор зафиксировал план
+  docs/GOLDA_IDEAL_OVERTAKE_PLAN.md: по календарю/строкам/экосистеме
+  Blood (v0.0.23, self-hosted ~3,6-4,0M строк, LLVM) недостижим и
+  недостижим принципиально; обгон — только по проверяемым гарантиям
+  (детерминизм, fail-closed доказательства, бюджеты, riscv64/bare-metal,
+  машиночитаемый самохостинг). Фазы O1 (хвост Px + релиз v0.1.0) →
+  O2 (публичный бенч-харнесс + инкрементальность) → O3 (R-трек, G1) →
+  O4 (запуск). Текущие пакеты агентов НЕ меняются; O2-работы — после
+  гейтов Px. Критерии победы измеримы (§5 плана), включая закрытие
+  page_mapping exit=102 в QEMU-матрице.
