@@ -282,6 +282,11 @@ fn optimize_single_function_cached(
         return (func,SuperoptReport::default(),false);
     }
     let key = fnv1a_hash_func(&func, structs, tier, cpu);
+    // P7 admission policy changes which rewrites may be applied (see
+    // superopt Mul-zero gate): a cached Legacy optimization must never
+    // be served to a Certified build. Split the cache space by
+    // certified-ness (lookup still compares the function itself).
+    let key = if policy.is_certified() { key ^ 0x9E37_79B9_7F4A_7C15 } else { key };
     if let Ok(guard) = INCREMENTAL_FUNC_CACHE.lock() {
         if let Some(map) = guard.as_ref() {
             if let Some((cached_f,cached_rep)) = map.lookup(key,&func,structs,tier,cpu) {
