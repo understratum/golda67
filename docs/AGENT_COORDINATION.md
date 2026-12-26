@@ -567,3 +567,11 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   21/21, compiler_tests 146/146 — все зелёные. PR #173 СМЕРЖЕН в main
   (1350b42). Агенту 3 активирована B2 (tiers.rs byte-cap;
   #163 уже в main, числа утверждены владельцем).
+- 2026-12-25: агент 4 сдал PR #175 (process round 2: фикс arg-slot
+  CreateProcessW в windows_process_x86.rs + wiring Policy/admit +
+  фаза 5). Корень «76» НАЙДЕН: 332 & 255 == 76 — исходная проба мерила
+  exit code (только младший байт), магический кодоген был прав; запись
+  про «попутный фикс #163» выше неверна. PR #175 CONFLICTING с main
+  (#173 смержен после базы агента 4; lib.rs/main.rs/trust.rs) и без
+  чеков. Агент 4: merge main, разрешить, сьюты включая magic-property
+  (он тронул superopt.rs) — затем мерж и синк PR #165 агентом 6.
