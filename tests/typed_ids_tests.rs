@@ -2,12 +2,12 @@
 //! Compile-fail cases (private fields, forged handles) are doctests in
 //! `src/typed_ids.rs`; this file covers the runtime refusal paths.
 
-use golda::typed_ids::{RemapError, SlotScope};
+use golda::typed_ids::{RemapError, SlotKind, SlotScope};
 
 #[test]
 fn own_handle_remaps_to_its_index() {
     let scope = SlotScope::new();
-    let id = scope.mint(3);
+    let id = scope.mint::<SlotKind>(3);
     assert_eq!(scope.remap(id, 4), Ok(3));
     assert_eq!(id.index(), 3);
     assert_eq!(id.owner(), scope.owner());
@@ -19,7 +19,7 @@ fn foreign_owner_is_refused() {
     let a = SlotScope::new();
     let b = SlotScope::new();
     assert_ne!(a.owner(), b.owner());
-    let id = a.mint(0);
+    let id = a.mint::<SlotKind>(0);
     match b.remap(id, 8) {
         Err(RemapError::ForeignOwner { expected, found }) => {
             assert_eq!(expected, b.owner());
@@ -33,7 +33,7 @@ fn foreign_owner_is_refused() {
 #[test]
 fn stale_revision_is_refused_after_bump() {
     let mut scope = SlotScope::new();
-    let old = scope.mint(1);
+    let old = scope.mint::<SlotKind>(1);
     scope.bump();
     assert_eq!(scope.revision(), 1);
     match scope.remap(old, 4) {
@@ -44,7 +44,7 @@ fn stale_revision_is_refused_after_bump() {
         other => panic!("expected StaleRevision, got {other:?}"),
     }
     // A handle minted after the bump is current again.
-    let fresh = scope.mint(1);
+    let fresh = scope.mint::<SlotKind>(1);
     assert_eq!(scope.remap(fresh, 4), Ok(1));
     assert_eq!(RemapError::StaleRevision { current: 1, found: 0 }.code(), "E0921");
 }
@@ -53,9 +53,9 @@ fn stale_revision_is_refused_after_bump() {
 fn reused_index_does_not_revive_old_handle() {
     // Models frontend truncation: a popped slot whose index is re-allocated.
     let mut scope = SlotScope::new();
-    let popped = scope.mint(2);
+    let popped = scope.mint::<SlotKind>(2);
     scope.bump(); // pop
-    let reallocated = scope.mint(2); // same index, new revision
+    let reallocated = scope.mint::<SlotKind>(2); // same index, new revision
     assert_eq!(scope.remap(reallocated, 3), Ok(2));
     assert!(matches!(
         scope.remap(popped, 3),
@@ -66,7 +66,7 @@ fn reused_index_does_not_revive_old_handle() {
 #[test]
 fn out_of_range_is_refused() {
     let scope = SlotScope::new();
-    let id = scope.mint(5);
+    let id = scope.mint::<SlotKind>(5);
     assert_eq!(
         scope.remap(id, 5),
         Err(RemapError::OutOfRange { index: 5, len: 5 })
@@ -78,7 +78,7 @@ fn out_of_range_is_refused() {
 fn checks_run_in_owner_revision_bounds_order() {
     // Foreign and stale and out-of-range at once: owner wins, then revision.
     let mut a = SlotScope::new();
-    let stale_foreign = a.mint(99);
+    let stale_foreign = a.mint::<SlotKind>(99);
     a.bump();
     let b = SlotScope::new();
     assert!(matches!(
@@ -86,7 +86,7 @@ fn checks_run_in_owner_revision_bounds_order() {
         Err(RemapError::ForeignOwner { .. })
     ));
     let mut same = SlotScope::new();
-    let old = same.mint(99);
+    let old = same.mint::<SlotKind>(99);
     same.bump();
     assert!(matches!(
         same.remap(old, 0),
@@ -101,4 +101,86 @@ fn owners_are_process_unique() {
     sorted.sort_unstable();
     sorted.dedup();
     assert_eq!(sorted.len(), owners.len());
+}
+
+// ---- site-level (P3 S2–S3): programs through the frontend typed boundary ----
+
+use golda::ast::OptTier;
+use golda::verified::VerifiedRevision;
+
+fn sir(src: &str) -> golda::ast::CompiledProgram {
+    golda::compile_to_sir_with_tier(src, OptTier::O0).expect("program must compile to SIR")
+}
+
+#[test]
+fn string_literals_and_locals_survive_the_typed_boundary() {
+    // Repeated literal (dedup through the typed core), nested blocks (slot pops),
+    // and a helper function (separate local table) must verify as one revision.
+    let src = r#"
+        fn helper(a: int) -> int {
+            let t = a + 1
+            if t > 2 { let u = t * 2
+                return u }
+            return t
+        }
+        fn main() -> int {
+            let s = "hello"
+            let w = "world"
+            let again = "hello"
+            if s == again { let inner = "nested" }
+            print(s)
+            print(w)
+            return helper(3)
+        }
+    "#;
+    let program = sir(src);
+    for lit in ["hello", "world", "nested"] {
+        assert!(
+            program.strings.iter().any(|s| s == lit),
+            "literal {lit:?} missing from pool: {:?}",
+            program.strings
+        );
+    }
+    // dedup: "hello" appears exactly once in the pool
+    assert_eq!(program.strings.iter().filter(|s| *s == "hello").count(), 1);
+    VerifiedRevision::new(program).expect("typed-boundary SIR must pass the verifier");
+}
+
+#[test]
+fn test_blocks_and_comptime_strings_verify_as_one_revision() {
+    let src = r#"
+        test "typed boundary" {
+            let v = "inside test"
+            assert(v == "inside test")
+        }
+        fn main() -> int {
+            let k = "outside"
+            print(k)
+            return 0
+        }
+    "#;
+    let program = sir(src);
+    assert!(program.strings.iter().any(|s| s == "outside"));
+    VerifiedRevision::new(program).expect("test-block SIR must verify");
+}
+
+#[test]
+fn many_locals_across_scopes_keep_checked_indices_in_range() {
+    let mut body = String::new();
+    for i in 0..40 {
+        body.push_str(&format!("    let v{i} = {i}\n"));
+    }
+    body.push_str("    let mut acc = 0\n");
+    for i in 0..40 {
+        body.push_str(&format!("    acc = acc + v{i}\n"));
+    }
+    let src = format!("fn main() -> int {{\n{body}    return acc\n}}\n");
+    let program = sir(&src);
+    let main = program
+        .funcs
+        .iter()
+        .find(|f| f.name == "main")
+        .expect("main present");
+    assert!(main.locals.len() >= 41, "expected >= 41 locals, got {}", main.locals.len());
+    VerifiedRevision::new(program).expect("all slot indices in range");
 }
