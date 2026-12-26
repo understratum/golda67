@@ -17,10 +17,10 @@ fn images()->&'static Vec<Image>{
    ("success",source_append(r#"let mut argv:[u8;64]=[u8(0);64]
 let mut u=append(&mut argv,0,"child.exe")
 u=append(&mut argv,u,"arg with spaces")
-assert(host_run("child.exe",(&argv).slice(0,u),0,1,2)==0)"#),true,0,0),
+assert(host_run("{CHILD}",(&argv).slice(0,u),0,1,2)==0)"#),true,0,0),
    ("exit_code",source_append(r#"let mut argv:[u8;64]=[u8(0);64]
 let u=append(&mut argv,0,"child.exe")
-assert(host_run("child.exe",(&argv).slice(0,u),0,1,2)==42)"#),true,0,42),
+assert(host_run("{CHILD}",(&argv).slice(0,u),0,1,2)==42)"#),true,0,42),
    ("path_invalid",source(r#"let mut argv:[u8;8]=[u8(0);8]
 assert(host_run("",(&argv).slice(0,8),0,1,2)==-22)"#),false,0,0),
    ("path_long",source(r#"let mut argv:[u8;8]=[u8(0);8]
@@ -63,9 +63,16 @@ host_run("C:\\child.exe",(&argv).slice(0,8),0,1,2)"#),false,103,0),
   ];
   let mut out=Vec::new();
   for (tier_index,tier) in TIERS.into_iter().enumerate(){for (case,src,native,exit,child_exit) in &cases{
-   let art=golda::compile_source_with_options(&src,TargetOs::WindowsX86_64,CpuFeatures::baseline(),tier,None).unwrap_or_else(|e|panic!("{case}: {e:?}"));
-   for diagnostic in [false,true]{let bytes=if diagnostic{golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(&art.program,TargetOs::WindowsX86_64,&CpuFeatures::baseline(),false,true).unwrap()}else{art.bytes.clone()};
-    let name=format!("{case}-O{tier_index}-{}",if diagnostic{"diagnostic"}else{"normal"});let path=dir.join(format!("{name}.exe"));fs::write(&path,bytes).unwrap();out.push(Image{name,path,case:case.to_string(),native:*native,exit:*exit,child_exit:*child_exit});
+   for diagnostic in [false,true]{
+    let name=format!("{case}-O{tier_index}-{}",if diagnostic{"diagnostic"}else{"normal"});
+    // Native cases embed the ABSOLUTE child.exe path (per-image dir under
+    // CARGO_MANIFEST_DIR, backslashes escaped for the Golda source); the
+    // runtime passes it to CreateProcessW unchanged. No relative search.
+    let child_abs=dir.join(&name).join("child.exe");
+    let src_i=src.replace("{CHILD}",&child_abs.to_string_lossy().replace('\\',"\\\\"));
+    let art=golda::compile_source_with_options(&src_i,TargetOs::WindowsX86_64,CpuFeatures::baseline(),tier,None).unwrap_or_else(|e|panic!("{case}: {e:?}"));
+    let bytes=if diagnostic{golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(&art.program,TargetOs::WindowsX86_64,&CpuFeatures::baseline(),false,true).unwrap()}else{art.bytes.clone()};
+    let path=dir.join(format!("{name}.exe"));fs::write(&path,bytes).unwrap();out.push(Image{name,path,case:case.to_string(),native:*native,exit:*exit,child_exit:*child_exit});
    }
   }}
   let records=out.iter().map(|r|format!(r#"{{"name":"{}","case":"{}","file":"{}.exe","native":{},"exit":{},"child_exit":{}}}"#,r.name,r.case,r.name,r.native,r.exit,r.child_exit)).collect::<Vec<_>>().join(",\n");
@@ -107,16 +114,19 @@ fn native_windows_executes_process_images_and_compares_exit_codes(){
  for image in images().iter().filter(|i|i.native){
   let dir=image.path.parent().unwrap().join(&image.name);if dir.exists(){fs::remove_dir_all(&dir).unwrap();}fs::create_dir_all(&dir).unwrap();
   // Install a real Golda child (return 0 / return 42) as child.exe in the
-  // per-image dir. The image runs with cwd=dir and calls
-  // host_run("child.exe", ...); the runtime passes that relative path to
-  // CreateProcessW unchanged, whose search includes the caller's current
-  // directory, so the child is found there. (Path choice (i): relative +
-  // per-image dir — no absolute-path install/backup/restore.)
+  // per-image dir. The image was compiled in images() with the ABSOLUTE
+  // path of this child.exe embedded in its host_run call (assembled from
+  // CARGO_MANIFEST_DIR); no relative-path search is relied upon. Round-2
+  // root cause (CreateProcessW arg slots) is fixed in the runtime helper.
   let child_src=format!("fn main()->int{{return {}}}",image.child_exit);
   let child_art=golda::compile_source_with_options(&child_src,TargetOs::WindowsX86_64,CpuFeatures::baseline(),OptTier::O0,None).unwrap();
   let child=dir.join("child.exe");fs::write(&child,&child_art.bytes).unwrap();
+  // Diagnostic separation: run the child directly first — a failure here
+  // means "child does not start", not "host_run cannot find/run it".
+  let child_run=std::process::Command::new(&child).current_dir(&dir).output().unwrap();
+  assert_eq!(child_run.status.code(),Some(image.child_exit),"direct child run {}: stdout={:?} stderr={:?}",image.name,String::from_utf8_lossy(&child_run.stdout),String::from_utf8_lossy(&child_run.stderr));
   let result=std::process::Command::new(&image.path).current_dir(&dir).output().unwrap();
-  assert_eq!(result.status.code(),Some(image.exit),"{} {:?}",image.name,result.stderr);
+  assert_eq!(result.status.code(),Some(image.exit),"{} stdout={:?} stderr={:?}",image.name,String::from_utf8_lossy(&result.stdout),String::from_utf8_lossy(&result.stderr));
   assert!(result.stderr.is_empty(),"{}",image.name);
   println!("WINDOWS_PROCESS_NATIVE_PASS {}",image.name);
  }
