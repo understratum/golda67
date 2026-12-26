@@ -607,3 +607,54 @@ fn p7_phase3_load_forwarding_nested_interference_denies() {
         vec![store.clone(), cond_if(vec![assign(x, SirExpr::Int(5))]), forwarded]);
     assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept, "nested pure control");
 }
+
+#[test]
+fn p7_s6_stmt_sites_positive_and_negative_witnesses() {
+    let f = func();
+    let (a, idx, flag) = (slot(&f, "a"), slot(&f, "idx"), slot(&f, "flag"));
+    let ret = |e: SirExpr| SirStmt::Return(Some(e));
+    let sel = |c: SirExpr, t: SirExpr, e: SirExpr| SirExpr::Select {
+        cond: Box::new(c), then_val: Box::new(t), else_val: Box::new(e),
+    };
+    let div = bin(BinOp::Div, SirExpr::Var(a), SirExpr::Var(a));
+
+    // self_assign_elimination: x = x ==> (dropped).
+    let w = stmt_wit("self_assign_elimination", vec![assign(a, SirExpr::Var(a))], vec![]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept);
+    let w = stmt_wit("self_assign_elimination", vec![assign(a, SirExpr::Var(idx))], vec![]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "other slot read");
+    let w = stmt_wit("self_assign_elimination", vec![assign(a, SirExpr::Var(a))], vec![assign(a, SirExpr::Var(a))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "statement kept");
+
+    // const_branch_elimination: literal cond splices the taken branch.
+    let if_true = SirStmt::If { cond: SirExpr::Bool(true), then_body: vec![ret(SirExpr::Int(1))], else_body: vec![ret(SirExpr::Int(2))] };
+    let w = stmt_wit("const_branch_elimination", vec![if_true.clone()], vec![ret(SirExpr::Int(1))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept);
+    let w = stmt_wit("const_branch_elimination", vec![if_true], vec![ret(SirExpr::Int(2))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "untaken branch spliced");
+    let if_false = SirStmt::If { cond: SirExpr::Bool(false), then_body: vec![ret(SirExpr::Int(1))], else_body: vec![ret(SirExpr::Int(2))] };
+    let w = stmt_wit("const_branch_elimination", vec![if_false], vec![ret(SirExpr::Int(2))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept);
+    let if_var = SirStmt::If { cond: SirExpr::Var(flag), then_body: vec![ret(SirExpr::Int(1))], else_body: vec![ret(SirExpr::Int(2))] };
+    let w = stmt_wit("const_branch_elimination", vec![if_var], vec![ret(SirExpr::Int(1))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "non-literal cond");
+
+    // branchless_select: both spellings accept on droppable arms.
+    let if_assign = SirStmt::If { cond: SirExpr::Var(flag), then_body: vec![assign(a, SirExpr::Int(1))], else_body: vec![assign(a, SirExpr::Int(2))] };
+    let w = stmt_wit("branchless_select", vec![if_assign.clone()], vec![assign(a, sel(SirExpr::Var(flag), SirExpr::Int(1), SirExpr::Int(2)))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept);
+    let if_ret = SirStmt::If { cond: SirExpr::Var(flag), then_body: vec![ret(SirExpr::Int(1))], else_body: vec![ret(SirExpr::Int(2))] };
+    let w = stmt_wit("branchless_select", vec![if_ret.clone()], vec![ret(sel(SirExpr::Var(flag), SirExpr::Int(1), SirExpr::Int(2)))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept);
+    // Trapping arm values deny DroppedTrap (cmov may evaluate both arms).
+    let if_div = SirStmt::If { cond: SirExpr::Var(flag), then_body: vec![assign(a, div.clone())], else_body: vec![assign(a, SirExpr::Int(2))] };
+    let w = stmt_wit("branchless_select", vec![if_div], vec![assign(a, sel(SirExpr::Var(flag), div.clone(), SirExpr::Int(2)))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedTrap), "trapping then-arm");
+    let if_div2 = SirStmt::If { cond: SirExpr::Var(flag), then_body: vec![ret(SirExpr::Int(1))], else_body: vec![ret(div.clone())] };
+    let w = stmt_wit("branchless_select", vec![if_div2], vec![ret(sel(SirExpr::Var(flag), SirExpr::Int(1), div))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedTrap), "trapping else-arm");
+    // Mismatched target slots deny.
+    let if_mismatch = SirStmt::If { cond: SirExpr::Var(flag), then_body: vec![assign(a, SirExpr::Int(1))], else_body: vec![assign(idx, SirExpr::Int(2))] };
+    let w = stmt_wit("branchless_select", vec![if_mismatch], vec![assign(a, sel(SirExpr::Var(flag), SirExpr::Int(1), SirExpr::Int(2)))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "slot mismatch");
+}

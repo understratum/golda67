@@ -2133,13 +2133,17 @@ pub struct StmtWitness {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StmtRule { LoadForwarding, DeadStoreOverwrite, DeadLocalStore }
+enum StmtRule { LoadForwarding, DeadStoreOverwrite, DeadLocalStore,
+    SelfAssignElimination, ConstBranchElimination, BranchlessSelect }
 impl StmtRule {
     fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "load_forwarding" => Self::LoadForwarding,
             "dead_store_overwrite" => Self::DeadStoreOverwrite,
             "dead_local_store" => Self::DeadLocalStore,
+            "self_assign_elimination" => Self::SelfAssignElimination,
+            "const_branch_elimination" => Self::ConstBranchElimination,
+            "branchless_select" => Self::BranchlessSelect,
             _ => return None,
         })
     }
@@ -2203,7 +2207,67 @@ pub fn check_stmt_witness(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
         StmtRule::LoadForwarding => check_load_forwarding(w, func),
         StmtRule::DeadStoreOverwrite => check_dead_store(w, func),
         StmtRule::DeadLocalStore => check_dead_local(w, func),
+        StmtRule::SelfAssignElimination => check_self_assign(w, func),
+        StmtRule::ConstBranchElimination => check_const_branch(w, func),
+        StmtRule::BranchlessSelect => check_branchless_select(w, func),
     }
+}
+
+/// `x = x` elimination: the dropped statement reads its own slot and
+/// writes it back unchanged. A Var read cannot trap or effect, so the
+/// elimination is sound whenever the exact shape holds.
+fn check_self_assign(w: &StmtWitness, _func: &SirFunc) -> WitnessVerdict {
+    if w.before.len() == 1 && w.after.is_empty() {
+        if let SirStmt::Assign { slot, val } = &w.before[0] {
+            if matches!(val, SirExpr::Var(s) if s == slot) { return WV::Accept; }
+        }
+    }
+    deny(WD::PatternMismatch)
+}
+
+/// Constant-branch elimination: `if (true) {A} else {B}` ==> A (and the
+/// dual). The condition is a Bool literal, so evaluating it cannot trap
+/// and the untaken branch never executes; `after` must be exactly the
+/// taken branch's statements.
+fn check_const_branch(w: &StmtWitness, _func: &SirFunc) -> WitnessVerdict {
+    if w.before.len() == 1 {
+        if let SirStmt::If { cond: SirExpr::Bool(b), then_body, else_body } = &w.before[0] {
+            let expected = if *b { then_body } else { else_body };
+            if w.after == *expected { return WV::Accept; }
+        }
+    }
+    deny(WD::PatternMismatch)
+}
+
+/// Branchless select: `if c {x = a} else {x = b}` ==> `x = Select(c, a,
+/// b)` (and the Return spelling). Select is lazy at SIR semantics, but
+/// the cmov lowering may evaluate both arms, so both values must be
+/// droppable. The condition evaluates exactly once on both sides.
+fn check_branchless_select(w: &StmtWitness, _func: &SirFunc) -> WitnessVerdict {
+    if w.before.len() == 1 && w.after.len() == 1 {
+        if let SirStmt::If { cond, then_body, else_body } = &w.before[0] {
+            let (v1, v2, slot) = match (&then_body[..], &else_body[..]) {
+                ([SirStmt::Assign { slot: s1, val: v1 }], [SirStmt::Assign { slot: s2, val: v2 }]) if s1 == s2 => (v1, v2, Some(*s1)),
+                ([SirStmt::Return(Some(v1))], [SirStmt::Return(Some(v2))]) => (v1, v2, None),
+                _ => return deny(WD::PatternMismatch),
+            };
+            let expect = SirExpr::Select {
+                cond: Box::new(cond.clone()),
+                then_val: Box::new(v1.clone()),
+                else_val: Box::new(v2.clone()),
+            };
+            let after_ok = match (&w.after[0], slot) {
+                (SirStmt::Assign { slot: s, val }, Some(want)) => *s == want && expr_eq(val, &expect),
+                (SirStmt::Return(Some(val)), None) => expr_eq(val, &expect),
+                _ => false,
+            };
+            if !after_ok { return deny(WD::PatternMismatch); }
+            if let Err(d) = droppable(v1) { return deny(d); }
+            if let Err(d) = droppable(v2) { return deny(d); }
+            return WV::Accept;
+        }
+    }
+    deny(WD::PatternMismatch)
 }
 
 /// arr[i] = v (v materialized in a local), no interfering store/call/rebind

@@ -1096,3 +1096,105 @@ fn p7_pipeline_const_fold_literal_programs_agree_by_policy() {
         assert_eq!(p.report.p7_admitted, 0, "const_fold site unreachable from source today under {policy:?}");
     }
 }
+
+// ---- S6: statement-level superopt sites ----
+
+#[test]
+fn p7_pipeline_self_assign_elimination_admits_by_policy() {
+    // x = x after a real write reaches the site (plain let-init shapes are
+    // copy-propagated away earlier). Exact-shape witness: admits under
+    // both policies; deny side is checker-pinned (site construction is
+    // exact by its matches! guard), so no pipeline adversarial exists.
+    let src = "fn f(a: int) -> int { let mut x = a; x = a + 1; x = x; return x }\nfn main() -> int { return f(3) }";
+    for policy in [Policy::Legacy, Policy::Certified] {
+        let p = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, policy).unwrap();
+        let f = p.funcs.iter().find(|f| f.name == "f").unwrap();
+        assert!(!body_debug(f).contains("Assign"), "self-assign eliminated under {policy:?}: {:?}", f.body);
+        assert_eq!(p.report.p7_admitted, 1, "self_assign_elimination admitted under {policy:?}");
+        assert_eq!(p.report.algebraic_rewrites, 1);
+    }
+}
+
+#[test]
+fn p7_pipeline_const_branch_elimination_by_policy() {
+    // Literal condition: taken branch spliced, admitted under Certified.
+    let src = "fn f(a: int) -> int { if true { return a + 1 } else { return a + 2 } }\nfn main() -> int { return f(3) }";
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(!body_debug(cf).contains("If"), "constant branch spliced under Certified: {:?}", cf.body);
+    assert_eq!(cert.report.p7_admitted, 1);
+    assert_eq!(cert.report.algebraic_rewrites, 1);
+
+    let src = "fn f(a: int) -> int { if false { return a + 1 } else { return a + 2 } }\nfn main() -> int { return f(3) }";
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(!body_debug(cf).contains("If"), "constant branch spliced under Certified: {:?}", cf.body);
+    assert!(body_debug(cf).contains("disp: 2"), "else branch taken: {:?}", cf.body);
+    assert_eq!(cert.report.p7_admitted, 1);
+
+    // Non-literal condition (multi-statement branches so branchless-select
+    // cannot fire): the If survives under both policies, gate untouched.
+    let src = "fn f(c: bool, a: int) -> int { let mut x = 0; if c { x = a; x = x + 1 } else { x = a; x = x + 2 }; return x }\nfn main() -> int { return f(true, 3) }";
+    for policy in [Policy::Legacy, Policy::Certified] {
+        let p = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, policy).unwrap();
+        let f = p.funcs.iter().find(|f| f.name == "f").unwrap();
+        assert!(body_debug(f).contains("If"), "non-constant branch kept under {policy:?}: {:?}", f.body);
+        assert_eq!(p.report.p7_admitted, 0, "no stmt rule consulted under {policy:?}");
+    }
+}
+
+#[test]
+fn p7_pipeline_branchless_select_assign_gated_by_policy() {
+    let src = "fn f(c: bool, a: int, b: int) -> int { let mut x = 0; if c { x = a } else { x = b }; return x }\nfn main() -> int { return f(true, 3, 4) }";
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(body_debug(cf).contains("Select"), "Certified applies branchless_select: {:?}", cf.body);
+    assert!(!body_debug(cf).contains("If"), "branch gone under Certified: {:?}", cf.body);
+    assert_eq!(cert.report.branchless_selects, 1);
+    assert_eq!(cert.report.p7_admitted, 1);
+    assert_eq!(cert.report.p7_rejected_dropped_trap, 0);
+
+    let src = "fn f(c: bool, d: int[1..100]) -> int { let mut x = 0; if c { x = 10 / d } else { x = 1 }; return x }\nfn main() -> int { return f(true, 2) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Legacy).unwrap();
+    let lf = legacy.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(body_debug(lf).contains("Select"), "Legacy synthesizes cmov: {:?}", lf.body);
+    assert_eq!(legacy.report.branchless_selects, 1);
+    assert_eq!(legacy.report.p7_rejected_dropped_trap, 1);
+    assert_eq!(legacy.report.p7_admitted, 1);
+
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(body_debug(cf).contains("If"), "Certified keeps the branch: {:?}", cf.body);
+    assert!(body_debug(cf).contains("op: Div"), "trapping arm preserved: {:?}", cf.body);
+    assert_eq!(cert.report.branchless_selects, 0);
+    assert_eq!(cert.report.p7_rejected_dropped_trap, 1);
+    assert_eq!(cert.report.p7_admitted, 0);
+}
+
+#[test]
+fn p7_pipeline_branchless_select_return_gated_by_policy() {
+    let src = "fn f(c: bool, a: int, b: int) -> int { if c { return a } else { return b } }\nfn main() -> int { return f(true, 3, 4) }";
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(body_debug(cf).contains("Select"), "Certified applies branchless_select (return): {:?}", cf.body);
+    assert!(!body_debug(cf).contains("If"), "branch gone under Certified: {:?}", cf.body);
+    assert_eq!(cert.report.branchless_selects, 1);
+    assert_eq!(cert.report.p7_admitted, 1);
+    assert_eq!(cert.report.p7_rejected_dropped_trap, 0);
+
+    let src = "fn f(c: bool, d: int[1..100]) -> int { if c { return 10 / d } else { return 1 } }\nfn main() -> int { return f(true, 2) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Legacy).unwrap();
+    let lf = legacy.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(body_debug(lf).contains("Select"), "Legacy synthesizes cmov: {:?}", lf.body);
+    assert_eq!(legacy.report.branchless_selects, 1);
+    assert_eq!(legacy.report.p7_rejected_dropped_trap, 1);
+    assert_eq!(legacy.report.p7_admitted, 1);
+
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(body_debug(cf).contains("If"), "Certified keeps the branch: {:?}", cf.body);
+    assert!(body_debug(cf).contains("op: Div"), "trapping arm preserved: {:?}", cf.body);
+    assert_eq!(cert.report.branchless_selects, 0);
+    assert_eq!(cert.report.p7_rejected_dropped_trap, 1);
+    assert_eq!(cert.report.p7_admitted, 0);
+}

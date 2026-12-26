@@ -371,10 +371,19 @@ fn superopt_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport, func_ctx: &S
             }
             SirStmt::Assign { slot, val } => {
                 let opt = superopt_expr(val, report, func_ctx);
-                // Eliminate self-assignment `x = x`
+                // Eliminate self-assignment `x = x` (P7 gate S6:
+                // self_assign_elimination; a Var read cannot trap/effect,
+                // so the exact-shape witness always admits).
                 if matches!(&opt, SirExpr::Var(s) if *s == slot) {
-                    report.algebraic_rewrites += 1;
-                    continue;
+                    let witness = crate::trust::StmtWitness {
+                        rule: "self_assign_elimination".to_string(),
+                        before: vec![SirStmt::Assign { slot, val: opt.clone() }],
+                        after: Vec::new(),
+                    };
+                    if crate::trust::admit_stmt_witness(&witness, func_ctx, report.p7_policy, report) {
+                        report.algebraic_rewrites += 1;
+                        continue;
+                    }
                 }
                 out.push(SirStmt::Assign { slot, val: opt });
             }
@@ -413,15 +422,30 @@ fn superopt_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport, func_ctx: &S
                 let then_opt = superopt_stmts(then_body, report, func_ctx);
                 let else_opt = superopt_stmts(else_body, report, func_ctx);
 
-                // Constant branch elimination
-                if let SirExpr::Bool(b) = cond_opt {
-                    report.algebraic_rewrites += 1;
-                    if b {
-                        out.extend(then_opt);
-                    } else {
-                        out.extend(else_opt);
+                // Constant branch elimination (P7 gate S6:
+                // const_branch_elimination; cond is a Bool literal and
+                // `after` is exactly the taken branch).
+                if let SirExpr::Bool(b) = &cond_opt {
+                    let b = *b;
+                    let chosen = if b { &then_opt } else { &else_opt };
+                    let witness = crate::trust::StmtWitness {
+                        rule: "const_branch_elimination".to_string(),
+                        before: vec![SirStmt::If {
+                            cond: cond_opt.clone(),
+                            then_body: then_opt.clone(),
+                            else_body: else_opt.clone(),
+                        }],
+                        after: chosen.clone(),
+                    };
+                    if crate::trust::admit_stmt_witness(&witness, func_ctx, report.p7_policy, report) {
+                        report.algebraic_rewrites += 1;
+                        if b {
+                            out.extend(then_opt);
+                        } else {
+                            out.extend(else_opt);
+                        }
+                        continue;
                     }
-                    continue;
                 }
 
                 // Branchless CMOV conversion: `if cond { x = a } else { x = b }` -> `x = Select(cond, a, b)`!
@@ -437,37 +461,63 @@ fn superopt_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport, func_ctx: &S
                                 val: v2,
                             },
                         ) if s1 == s2 && is_side_effect_free(v1) && is_side_effect_free(v2) => {
-                            report.branchless_selects += 1;
-                            report.estimated_cycles_saved += 16; // Branch misprediction penalty avoided
-                            report.notes.push(
-                                "branchless CMOV synthesis: replaced `if/else` assignment with `cmovcc`"
-                                    .to_string(),
-                            );
-                            out.push(SirStmt::Assign {
-                                slot: *s1,
-                                val: SirExpr::Select {
-                                    cond: Box::new(cond_opt),
-                                    then_val: Box::new(v1.clone()),
-                                    else_val: Box::new(v2.clone()),
-                                },
-                            });
-                            continue;
+                            // P7 gate (S6): branchless_select. Both arms
+                            // must be droppable (cmov lowering may
+                            // evaluate either); a trapping operand keeps
+                            // the branch under Certified.
+                            let select = SirExpr::Select {
+                                cond: Box::new(cond_opt.clone()),
+                                then_val: Box::new(v1.clone()),
+                                else_val: Box::new(v2.clone()),
+                            };
+                            let witness = crate::trust::StmtWitness {
+                                rule: "branchless_select".to_string(),
+                                before: vec![SirStmt::If {
+                                    cond: cond_opt.clone(),
+                                    then_body: then_opt.clone(),
+                                    else_body: else_opt.clone(),
+                                }],
+                                after: vec![SirStmt::Assign { slot: *s1, val: select.clone() }],
+                            };
+                            if crate::trust::admit_stmt_witness(&witness, func_ctx, report.p7_policy, report) {
+                                report.branchless_selects += 1;
+                                report.estimated_cycles_saved += 16; // Branch misprediction penalty avoided
+                                report.notes.push(
+                                    "branchless CMOV synthesis: replaced `if/else` assignment with `cmovcc`"
+                                        .to_string(),
+                                );
+                                out.push(SirStmt::Assign { slot: *s1, val: select });
+                                continue;
+                            }
                         }
                         (SirStmt::Return(Some(v1)), SirStmt::Return(Some(v2)))
                             if is_side_effect_free(v1) && is_side_effect_free(v2) =>
                         {
-                            report.branchless_selects += 1;
-                            report.estimated_cycles_saved += 16;
-                            report.notes.push(
-                                "branchless CMOV synthesis: replaced `if/else` return with `cmovcc`"
-                                    .to_string(),
-                            );
-                            out.push(SirStmt::Return(Some(SirExpr::Select {
-                                cond: Box::new(cond_opt),
+                            // P7 gate (S6): branchless_select (Return form).
+                            let select = SirExpr::Select {
+                                cond: Box::new(cond_opt.clone()),
                                 then_val: Box::new(v1.clone()),
                                 else_val: Box::new(v2.clone()),
-                            })));
-                            continue;
+                            };
+                            let witness = crate::trust::StmtWitness {
+                                rule: "branchless_select".to_string(),
+                                before: vec![SirStmt::If {
+                                    cond: cond_opt.clone(),
+                                    then_body: then_opt.clone(),
+                                    else_body: else_opt.clone(),
+                                }],
+                                after: vec![SirStmt::Return(Some(select.clone()))],
+                            };
+                            if crate::trust::admit_stmt_witness(&witness, func_ctx, report.p7_policy, report) {
+                                report.branchless_selects += 1;
+                                report.estimated_cycles_saved += 16;
+                                report.notes.push(
+                                    "branchless CMOV synthesis: replaced `if/else` return with `cmovcc`"
+                                        .to_string(),
+                                );
+                                out.push(SirStmt::Return(Some(select)));
+                                continue;
+                            }
                         }
                         _ => {}
                     }
