@@ -332,13 +332,15 @@ fn p7_pipeline_load_forwarding_fail_closed_without_provenance() {
     let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
     assert!(body_debug(cf).contains("Index { base_slot"), "load reads from memory under Certified: {:?}", cf.body);
 
-    // Straight-line whole-expr load: also fully blocked in the generic
-    // path under Certified in phase 2 (interception is phase 3).
+    // Straight-line whole-expr load: the generic path is blocked under
+    // Certified, but phase 3's stmt-level interception substitutes it
+    // through the witness gate (see the interception test below).
     let straight = "fn f(x: int) -> int { let mut a: [int; 4] = [0; 4]\na[1] = x\nlet y = a[1]\nreturn y }\nfn main() -> int { return f(2) }";
     let legacy = golda::compile_to_sir_with_tier_policy(straight, OptTier::O1, Policy::Legacy).unwrap();
     assert_eq!(legacy.report.memory_ssa_forwards, 1);
     let cert = golda::compile_to_sir_with_tier_policy(straight, OptTier::O1, Policy::Certified).unwrap();
-    assert_eq!(cert.report.memory_ssa_forwards, 0);
+    assert_eq!(cert.report.memory_ssa_forwards, 1, "phase-3 interception substitutes under Certified");
+    assert_eq!(cert.report.p7_admitted, 1, "load_forwarding witness admitted");
 
     // BufRead twin: no checker shape exists, so the generic path is its
     // only route -- fail-closed under Certified (value from memory).
@@ -349,4 +351,25 @@ fn p7_pipeline_load_forwarding_fail_closed_without_provenance() {
         let f = p.funcs.iter().find(|f| f.name == "f").unwrap();
         assert!(body_debug(f).contains("BufRead"), "{policy:?}: BufRead load preserved");
     }
+}
+
+#[test]
+fn p7_pipeline_load_forwarding_interception_adversarial_int_store() {
+    // Phase 3: a whole-expr load with same-block provenance builds a
+    // load_forwarding StmtWitness. A non-Var stored value (Int 7 --
+    // cheap-forwardable for GVN, but the checker requires Var) denies
+    // PatternMismatch: Certified keeps the load (value from memory),
+    // Legacy substitutes with the deny recorded.
+    let src = "fn f(x: int) -> int { let mut a: [int; 4] = [0; 4]\na[1] = 7\nlet y = a[1]\nreturn y + x }\nfn main() -> int { return f(2) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Legacy).unwrap();
+    assert_eq!(legacy.report.memory_ssa_forwards, 1, "Legacy substitutes with deny recorded");
+    assert_eq!(legacy.report.p7_rejected_pattern_mismatch, 1);
+    assert_eq!(legacy.report.p7_admitted, 1);
+
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    assert_eq!(cert.report.memory_ssa_forwards, 0, "Certified: witness deny blocks the substitution");
+    assert_eq!(cert.report.p7_rejected_pattern_mismatch, 1);
+    assert_eq!(cert.report.p7_admitted, 0);
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(body_debug(cf).contains("init: Index"), "load reads from memory under Certified: {:?}", cf.body);
 }
