@@ -647,3 +647,16 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   O4 (запуск). Текущие пакеты агентов НЕ меняются; O2-работы — после
   гейтов Px. Критерии победы измеримы (§5 плана), включая закрытие
   page_mapping exit=102 в QEMU-матрице.
+- 2026-12-25: агент 4 сдал PR #180 (head f4bef4b, 6 файлов:
+  trust.rs/ssa_opt.rs/тесты/доки). Проверено координатором вживую:
+  MERGEABLE, чеки 3/3 pass, тесты p7_integration 15 + witness_expansion
+  21 на месте. PR #180 СМЕРЖЕН в main (d399c71). Оба бывших STOP
+  закрыты: dead_local_store — чекер обобщён на Assign-first + скан
+  чтений между сторами, scalar DSE хукнут через admit_stmt_witness;
+  load_forwarding — provenance в store_forward + fail-closed generic
+  под Certified + stmt-interception whole-expr loads. Все 4 правила
+  пакета теперь имеют гейт; негейченны только плечи без формы чекера
+  (FieldAssign-overwrite, trailing dead-assign, prune-collapse,
+  scalar GVN 1b+) — перечислены в аудите. Следующий пакет агента 4:
+  инвентаризация остатка + следующий хук по критериям плана в ответе
+  координатора.
