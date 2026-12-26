@@ -15728,10 +15728,21 @@ impl SinglePassCompiler {
                         "forbidden path traversal",
                     ));
                 }
-                let data = std::fs::read_to_string(&rel_path).map_err(|err| {
+                let data = crate::input_budgets::read_string(
+                    std::path::Path::new(&rel_path),
+                    crate::input_budgets::EMBED_STR_MAX_BYTES,
+                )
+                .map_err(|err| {
+                    let detail = match err {
+                        crate::input_budgets::ReadError::TooLarge => format!(
+                            "file exceeds the {} byte limit",
+                            crate::input_budgets::EMBED_STR_MAX_BYTES
+                        ),
+                        crate::input_budgets::ReadError::Io(err) => err.to_string(),
+                    };
                     Diagnostic::error(
                         "E0405",
-                        format!("`@embed_str` failed to read `{rel_path}`: {err}"),
+                        format!("`@embed_str` failed to read `{rel_path}`: {detail}"),
                         span,
                         "file read failed",
                     )
