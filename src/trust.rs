@@ -2031,19 +2031,32 @@ fn check_dead_store(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
     }
 }
 
-/// Adjacent overwrite of the same local: the first Let is dead when its
-/// initializer is droppable.
+/// Overwrite of the same local before any read: the first store
+/// (`Let` or `Assign`) is dead when its initializer is droppable.
+/// Generalized (hook-expansion phase 1): the first store may be an
+/// `Assign` (the `run_dse_block` scalar site is Assign;Assign), and
+/// the rebinding store need not be adjacent -- but every intervening
+/// statement must leave the slot unread, otherwise the first store is
+/// still live and the pattern mismatches.
 fn check_dead_local(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
     if w.before.len() < 2 || w.after.len() != w.before.len() - 1 { return deny(WD::PatternMismatch); }
-    let SirStmt::Let { slot, init } = &w.before[0] else { return deny(WD::PatternMismatch) };
-    let second_ok = match &w.before[1] {
-        SirStmt::Let { slot: s2, .. } | SirStmt::Assign { slot: s2, .. } => s2 == slot,
-        _ => false,
+    let (slot, init) = match &w.before[0] {
+        SirStmt::Let { slot, init } | SirStmt::Assign { slot, val: init } => (*slot, init),
+        _ => return deny(WD::PatternMismatch),
     };
-    if !second_ok { return deny(WD::PatternMismatch); }
+    // First subsequent rebind of the same slot bounds the dead window.
+    let rebind_at = w.before[1..].iter().position(|s| match s {
+        SirStmt::Let { slot: s2, .. } | SirStmt::Assign { slot: s2, .. } => *s2 == slot,
+        _ => false,
+    });
+    let Some(k) = rebind_at.map(|pos| pos + 1) else { return deny(WD::PatternMismatch) };
+    // Intervening reads keep the first store live.
+    let mut reads = std::collections::HashSet::new();
+    crate::ssa_opt::collect_read_slots_stmts(&w.before[1..k], &mut reads);
+    if reads.contains(&slot) { return deny(WD::PatternMismatch); }
     if w.after[..] != w.before[1..] { return deny(WD::PatternMismatch); }
     if contains_call(init) { return deny(WD::DroppedEffect); }
-    if func.locals.get(*slot).is_none() { return deny(WD::OperandType); }
+    if func.locals.get(slot).is_none() { return deny(WD::OperandType); }
     match droppable(init) {
         Ok(()) => WV::Accept,
         Err(d) => deny(d),

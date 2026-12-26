@@ -285,3 +285,34 @@ fn p7_pipeline_bce_loop_index_admits_under_certified() {
     assert_eq!(cert.report.p7_rejected_dropped_trap, 0);
     assert_eq!(cert.report.p7_rejected_operand_type, 0);
 }
+
+#[test]
+fn p7_pipeline_dead_local_store_trapping_rhs_gated_by_policy() {
+    // Scalar Assign overwrite `t = 10 / x; t = 7` (generalized
+    // dead_local_store site in run_dse_block): the pass guard admits
+    // the trapping Div as the dropped first RHS; the checker denies
+    // DroppedTrap. Legacy eliminates + records; Certified preserves
+    // the first store (observable: no dse elimination at the site).
+    let src = "fn f(x: int[1..100]) -> int { let mut t = 0\nt = 10 / x\nt = 7\nreturn t }\nfn main() -> int { return f(2) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Legacy).unwrap();
+    assert_eq!(legacy.report.dse_eliminations, 1, "Legacy eliminates the dead first assign");
+    assert_eq!(legacy.report.p7_rejected_dropped_trap, 1);
+    assert_eq!(legacy.report.p7_admitted, 1);
+
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    assert_eq!(cert.report.dse_eliminations, 0, "Certified preserves the trapping first assign");
+    assert_eq!(cert.report.p7_rejected_dropped_trap, 1);
+    assert_eq!(cert.report.p7_admitted, 0);
+}
+
+#[test]
+fn p7_pipeline_dead_local_store_pure_rhs_admits_under_certified() {
+    // Droppable first RHS (`x + 1`): generalized checker accepts the
+    // Assign-first form, Certified applies the elimination.
+    let src = "fn f(x: int) -> int { let mut t = 0\nt = x + 1\nt = 7\nreturn t }\nfn main() -> int { return f(2) }";
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    assert_eq!(cert.report.dse_eliminations, 1);
+    assert_eq!(cert.report.p7_admitted, 1);
+    assert_eq!(cert.report.p7_rejected_dropped_trap, 0);
+    assert_eq!(cert.report.p7_rejected_pattern_mismatch, 0);
+}

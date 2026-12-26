@@ -516,11 +516,12 @@ fn run_dse_block(stmts: &mut Vec<SirStmt>, func_view: &SirFunc, report: &mut Sup
 
     // Eliminate overwritten stores `arr[idx] = v1; ... arr[idx] = v2` with no intervening read of `arr`!
     // The adjacent IndexAssign overwrite is the P7 `dead_store_overwrite`
-    // rule's site: it goes through `admit_stmt_witness` below. The
-    // FieldAssign and scalar-Assign arms have no checker shape and stay
-    // ungated (see the hook-expansion report).
+    // rule's site and the scalar Assign overwrite is the (generalized)
+    // `dead_local_store` rule's site: both go through
+    // `admit_stmt_witness` below. The FieldAssign arm has no checker
+    // shape and stays ungated.
     #[derive(PartialEq)]
-    enum DseKill { Keep, IndexOverwrite, Other }
+    enum DseKill { Keep, IndexOverwrite, LocalOverwrite, Other }
     let mut idx = 0;
     while idx + 1 < stmts.len() {
         let kill_current = match (&stmts[idx], &stmts[idx + 1]) {
@@ -562,7 +563,7 @@ fn run_dse_block(stmts: &mut Vec<SirStmt>, func_view: &SirFunc, report: &mut Sup
             (SirStmt::Assign { slot: s1, val: v1 }, SirStmt::Assign { slot: s2, val: v2 })
                 if s1 == s2 && is_side_effect_free(v1) && !expr_reads_slot(v2, *s1) =>
             {
-                DseKill::Other
+                DseKill::LocalOverwrite
             }
             _ => DseKill::Keep,
         };
@@ -572,13 +573,28 @@ fn run_dse_block(stmts: &mut Vec<SirStmt>, func_view: &SirFunc, report: &mut Sup
             // (`is_side_effect_free`) admits trapping operands such as
             // `10 / x`; the checker denies dropping them. Certified
             // keeps the first store; Legacy applies and records.
-            let admitted = kill_current != DseKill::IndexOverwrite || {
-                let witness = crate::trust::StmtWitness {
-                    rule: "dead_store_overwrite".to_string(),
-                    before: vec![stmts[idx].clone(), stmts[idx + 1].clone()],
-                    after: vec![stmts[idx + 1].clone()],
-                };
-                crate::trust::admit_stmt_witness(&witness, func_view, report.p7_policy, report)
+            let admitted = match kill_current {
+                DseKill::IndexOverwrite => {
+                    let witness = crate::trust::StmtWitness {
+                        rule: "dead_store_overwrite".to_string(),
+                        before: vec![stmts[idx].clone(), stmts[idx + 1].clone()],
+                        after: vec![stmts[idx + 1].clone()],
+                    };
+                    crate::trust::admit_stmt_witness(&witness, func_view, report.p7_policy, report)
+                }
+                // P7 gate for the scalar overwrite (`x = v1; x = v2`):
+                // the dead_local_store checker (generalized to
+                // Assign-first) requires the dropped first RHS to be
+                // droppable; Certified keeps it on deny (e.g. trap RHS).
+                DseKill::LocalOverwrite => {
+                    let witness = crate::trust::StmtWitness {
+                        rule: "dead_local_store".to_string(),
+                        before: vec![stmts[idx].clone(), stmts[idx + 1].clone()],
+                        after: vec![stmts[idx + 1].clone()],
+                    };
+                    crate::trust::admit_stmt_witness(&witness, func_view, report.p7_policy, report)
+                }
+                _ => true,
             };
             if admitted {
                 stmts.remove(idx);

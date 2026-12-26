@@ -187,6 +187,27 @@ fn p7_dead_store_rules_positive_and_negatives() {
         vec![let_stmt(x, SirExpr::Int(1)), assign(a, SirExpr::Int(0))],
         vec![assign(a, SirExpr::Int(0))]);
     assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch));
+    // Generalized forms (hook-expansion phase 1): Assign-first overwrite
+    // on the same slot accepts with a droppable first RHS.
+    let w = stmt_wit("dead_local_store",
+        vec![assign(x, bin(BinOp::Mul, SirExpr::Var(a), SirExpr::Int(3))), assign(x, SirExpr::Int(0))],
+        vec![assign(x, SirExpr::Int(0))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept, "Assign-first overwrite");
+    // Non-adjacent rebind with no intervening read of the slot accepts.
+    let w = stmt_wit("dead_local_store",
+        vec![assign(x, SirExpr::Int(1)), let_stmt(a, SirExpr::Int(5)), assign(x, SirExpr::Int(0))],
+        vec![let_stmt(a, SirExpr::Int(5)), assign(x, SirExpr::Int(0))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Accept, "non-adjacent rebinding without reads");
+    // An intervening read keeps the first store live: PatternMismatch.
+    let w = stmt_wit("dead_local_store",
+        vec![assign(x, SirExpr::Int(1)), let_stmt(a, SirExpr::Var(x)), assign(x, SirExpr::Int(0))],
+        vec![let_stmt(a, SirExpr::Var(x)), assign(x, SirExpr::Int(0))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::PatternMismatch), "intervening read");
+    // Assign-first with a trapping first RHS denies DroppedTrap.
+    let w = stmt_wit("dead_local_store",
+        vec![assign(x, bin(BinOp::Div, SirExpr::Int(10), SirExpr::Var(a))), assign(x, SirExpr::Int(0))],
+        vec![assign(x, SirExpr::Int(0))]);
+    assert_eq!(check_stmt_witness(&w, &f), WitnessVerdict::Deny(WitnessDeny::DroppedTrap), "trapping first RHS");
     let _ = Type::int();
 }
 
