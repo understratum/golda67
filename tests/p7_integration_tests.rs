@@ -410,3 +410,170 @@ fn p7_pipeline_dead_store_overwrite_field_pure_value_admits_under_certified() {
     assert_eq!(cert.report.p7_admitted, 1);
     assert_eq!(cert.report.p7_rejected_dropped_trap, 0);
 }
+
+#[test]
+fn p7_pipeline_add_zero_right_gated_by_policy() {
+    // Class A (superopt_binary Add arm): x + 0 -> x. Kept-operand rule;
+    // the checker requires a provably int-typed operand in frame. A Call
+    // operand denies OperandType: Legacy applies + records, Certified
+    // refuses the add_zero rewrite (a later LEA normalization may still
+    // shape the kept expression; the p7 counters are the gate record).
+    let src = "fn f(a: int) -> int { return a + 0 }\nfn main() -> int { return f(3) }";
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(!func_contains(cf, &|e| matches!(e, SirExpr::Binary { op: BinOp::Add, .. })), "Certified applies accepted add_zero_right: {:?}", cf.body);
+    assert_eq!(cert.report.p7_admitted, 1);
+    assert_eq!(cert.report.p7_rejected_operand_type, 0);
+
+    let src = "fn g(x: int) -> int { return x + 1 }\nfn f(a: int) -> int { return g(a) + 0 }\nfn main() -> int { return f(3) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Legacy).unwrap();
+    let lf = legacy.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(func_contains(lf, &|e| matches!(e, SirExpr::Call { .. })), "Legacy keeps the call: {:?}", lf.body);
+    assert!(!func_contains(lf, &|e| matches!(e, SirExpr::Binary { op: BinOp::Add, .. })), "Legacy drops +0: {:?}", lf.body);
+    assert_eq!(legacy.report.p7_admitted, 1);
+    assert_eq!(legacy.report.p7_rejected_operand_type, 1);
+
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert_eq!(cert.report.p7_admitted, 0, "Certified must refuse denied add_zero_right");
+    assert_eq!(cert.report.p7_rejected_operand_type, 1);
+    assert!(body_debug(cf).contains("Lea"), "add_zero denied: +0 not dropped by this rule: {:?}", cf.body);
+}
+
+#[test]
+fn p7_pipeline_add_zero_left_gated_by_policy() {
+    // Class A: 0 + x -> x (mirror of add_zero_right).
+    let src = "fn f(a: int) -> int { return 0 + a }\nfn main() -> int { return f(3) }";
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(!func_contains(cf, &|e| matches!(e, SirExpr::Binary { op: BinOp::Add, .. })), "Certified applies accepted add_zero_left: {:?}", cf.body);
+    assert_eq!(cert.report.p7_admitted, 1);
+    assert_eq!(cert.report.p7_rejected_operand_type, 0);
+
+    let src = "fn g(x: int) -> int { return x + 1 }\nfn f(a: int) -> int { return 0 + g(a) }\nfn main() -> int { return f(3) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Legacy).unwrap();
+    let lf = legacy.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(!func_contains(lf, &|e| matches!(e, SirExpr::Binary { op: BinOp::Add, .. })), "Legacy drops 0+: {:?}", lf.body);
+    assert_eq!(legacy.report.p7_admitted, 1);
+    assert_eq!(legacy.report.p7_rejected_operand_type, 1);
+
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(func_contains(cf, &|e| matches!(e, SirExpr::Binary { op: BinOp::Add, .. })), "Certified keeps 0 + g(a): {:?}", cf.body);
+    assert_eq!(cert.report.p7_admitted, 0);
+    assert_eq!(cert.report.p7_rejected_operand_type, 1);
+}
+
+#[test]
+fn p7_pipeline_sub_zero_right_gated_by_policy() {
+    // Class A: x - 0 -> x (mirror of add_zero_right).
+    let src = "fn f(a: int) -> int { return a - 0 }\nfn main() -> int { return f(3) }";
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(!func_contains(cf, &|e| matches!(e, SirExpr::Binary { op: BinOp::Sub, .. })), "Certified applies accepted sub_zero_right: {:?}", cf.body);
+    assert_eq!(cert.report.p7_admitted, 1);
+    assert_eq!(cert.report.p7_rejected_operand_type, 0);
+
+    let src = "fn g(x: int) -> int { return x + 1 }\nfn f(a: int) -> int { return g(a) - 0 }\nfn main() -> int { return f(3) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Legacy).unwrap();
+    let lf = legacy.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(!func_contains(lf, &|e| matches!(e, SirExpr::Binary { op: BinOp::Sub, .. })), "Legacy drops -0: {:?}", lf.body);
+    assert_eq!(legacy.report.p7_admitted, 1);
+    assert_eq!(legacy.report.p7_rejected_operand_type, 1);
+
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert_eq!(cert.report.p7_admitted, 0, "Certified must refuse denied sub_zero_right");
+    assert_eq!(cert.report.p7_rejected_operand_type, 1);
+    assert!(body_debug(cf).contains("Lea"), "sub_zero denied: -0 not dropped by this rule: {:?}", cf.body);
+}
+
+#[test]
+fn p7_pipeline_mul_one_right_gated_by_policy() {
+    // Class A: x * 1 -> x (Mul arm, const on right). Adversarial Call
+    // operand denies OperandType; after the deny the ungated pow2-shift
+    // family may still shape x * 1 as x << 0 (separate family; counters
+    // are the gate record for mul_one_right itself).
+    let src = "fn f(a: int) -> int { return a * 1 }\nfn main() -> int { return f(3) }";
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(!func_contains(cf, &|e| matches!(e, SirExpr::Binary { op: BinOp::Mul, .. })), "Certified applies accepted mul_one_right: {:?}", cf.body);
+    assert_eq!(cert.report.p7_admitted, 1);
+    assert_eq!(cert.report.p7_rejected_operand_type, 0);
+
+    let src = "fn g(x: int) -> int { return x + 1 }\nfn f(a: int) -> int { return g(a) * 1 }\nfn main() -> int { return f(3) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Legacy).unwrap();
+    let lf = legacy.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(func_contains(lf, &|e| matches!(e, SirExpr::Call { .. })), "Legacy keeps the call: {:?}", lf.body);
+    assert!(!func_contains(lf, &|e| matches!(e, SirExpr::Binary { op: BinOp::Mul, .. })), "Legacy drops *1: {:?}", lf.body);
+    assert_eq!(legacy.report.p7_admitted, 1);
+    assert_eq!(legacy.report.p7_rejected_operand_type, 1);
+
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert_eq!(cert.report.p7_admitted, 0, "Certified must refuse denied mul_one_right");
+    assert_eq!(cert.report.p7_rejected_operand_type, 1);
+    assert!(body_debug(cf).contains("Shl"), "mul_one denied: *1 not dropped by this rule: {:?}", cf.body);
+}
+
+#[test]
+fn p7_pipeline_mul_one_left_gated_by_policy() {
+    // Class A: 1 * x -> x (Mul arm, const on left; same site as right).
+    let src = "fn f(a: int) -> int { return 1 * a }\nfn main() -> int { return f(3) }";
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(!func_contains(cf, &|e| matches!(e, SirExpr::Binary { op: BinOp::Mul, .. })), "Certified applies accepted mul_one_left: {:?}", cf.body);
+    assert_eq!(cert.report.p7_admitted, 1);
+    assert_eq!(cert.report.p7_rejected_operand_type, 0);
+
+    let src = "fn g(x: int) -> int { return x + 1 }\nfn f(a: int) -> int { return 1 * g(a) }\nfn main() -> int { return f(3) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Legacy).unwrap();
+    let lf = legacy.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(!func_contains(lf, &|e| matches!(e, SirExpr::Binary { op: BinOp::Mul, .. })), "Legacy drops 1*: {:?}", lf.body);
+    assert_eq!(legacy.report.p7_admitted, 1);
+    assert_eq!(legacy.report.p7_rejected_operand_type, 1);
+
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert_eq!(cert.report.p7_admitted, 0, "Certified must refuse denied mul_one_left");
+    assert_eq!(cert.report.p7_rejected_operand_type, 1);
+    assert!(body_debug(cf).contains("Shl"), "mul_one denied: 1* not dropped by this rule: {:?}", cf.body);
+}
+
+#[test]
+fn p7_pipeline_bitxor_self_zero_gated_by_policy() {
+    // Class A: x ^ x -> 0. Dropped-operand rule: the pass's
+    // is_side_effect_free guard admits trapping Div operands; the
+    // checker denies DroppedTrap. Call operands never reach the hook
+    // (pass guard blocks under both policies; neither call is dropped).
+    let src = "fn f(a: int) -> int { return a ^ a }\nfn main() -> int { return f(3) }";
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(func_contains(cf, &|e| matches!(e, SirExpr::Int(0))), "Certified applies accepted bitxor_self_zero: {:?}", cf.body);
+    assert!(!func_contains(cf, &|e| matches!(e, SirExpr::Binary { op: BinOp::BitXor, .. })), "BitXor gone under Certified: {:?}", cf.body);
+    assert_eq!(cert.report.p7_admitted, 1);
+    assert_eq!(cert.report.p7_rejected_dropped_trap, 0);
+
+    let src = "fn f(d: int[1..100]) -> int { return (10 / d) ^ (10 / d) }\nfn main() -> int { return f(2) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Legacy).unwrap();
+    let lf = legacy.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(!has_div(lf), "Legacy folds trapping x^x to 0: {:?}", lf.body);
+    assert_eq!(legacy.report.p7_rejected_dropped_trap, 1);
+    assert_eq!(legacy.report.p7_admitted, 1);
+
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(has_div(cf), "Certified preserves both trapping Div operands: {:?}", cf.body);
+    assert!(func_contains(cf, &|e| matches!(e, SirExpr::Binary { op: BinOp::BitXor, .. })), "Certified keeps the BitXor: {:?}", cf.body);
+    assert_eq!(cert.report.p7_rejected_dropped_trap, 1);
+    assert_eq!(cert.report.p7_admitted, 0);
+
+    let src = "fn g(x: int) -> int { return x + 1 }\nfn f(a: int) -> int { return g(a) ^ g(a) }\nfn main() -> int { return f(3) }";
+    for policy in [Policy::Legacy, Policy::Certified] {
+        let p = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, policy).unwrap();
+        let f = p.funcs.iter().find(|f| f.name == "f").unwrap();
+        assert!(func_contains(f, &|e| matches!(e, SirExpr::Binary { op: BinOp::BitXor, .. })), "both calls preserved under {policy:?}: {:?}", f.body);
+        assert_eq!(p.report.p7_admitted, 0, "hook not consulted for effectful operand under {policy:?}");
+        assert_eq!(p.report.p7_rejected_dropped_trap, 0);
+    }
+}
