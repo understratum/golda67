@@ -285,3 +285,91 @@ fn p7_pipeline_bce_loop_index_admits_under_certified() {
     assert_eq!(cert.report.p7_rejected_dropped_trap, 0);
     assert_eq!(cert.report.p7_rejected_operand_type, 0);
 }
+
+#[test]
+fn p7_pipeline_dead_local_store_trapping_rhs_gated_by_policy() {
+    // Scalar Assign overwrite `t = 10 / x; t = 7` (generalized
+    // dead_local_store site in run_dse_block): the pass guard admits
+    // the trapping Div as the dropped first RHS; the checker denies
+    // DroppedTrap. Legacy eliminates + records; Certified preserves
+    // the first store (observable: no dse elimination at the site).
+    let src = "fn f(x: int[1..100]) -> int { let mut t = 0\nt = 10 / x\nt = 7\nreturn t }\nfn main() -> int { return f(2) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Legacy).unwrap();
+    assert_eq!(legacy.report.dse_eliminations, 1, "Legacy eliminates the dead first assign");
+    assert_eq!(legacy.report.p7_rejected_dropped_trap, 1);
+    assert_eq!(legacy.report.p7_admitted, 1);
+
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    assert_eq!(cert.report.dse_eliminations, 0, "Certified preserves the trapping first assign");
+    assert_eq!(cert.report.p7_rejected_dropped_trap, 1);
+    assert_eq!(cert.report.p7_admitted, 0);
+}
+
+#[test]
+fn p7_pipeline_dead_local_store_pure_rhs_admits_under_certified() {
+    // Droppable first RHS (`x + 1`): generalized checker accepts the
+    // Assign-first form, Certified applies the elimination.
+    let src = "fn f(x: int) -> int { let mut t = 0\nt = x + 1\nt = 7\nreturn t }\nfn main() -> int { return f(2) }";
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    assert_eq!(cert.report.dse_eliminations, 1);
+    assert_eq!(cert.report.p7_admitted, 1);
+    assert_eq!(cert.report.p7_rejected_dropped_trap, 0);
+    assert_eq!(cert.report.p7_rejected_pattern_mismatch, 0);
+}
+
+#[test]
+fn p7_pipeline_load_forwarding_fail_closed_without_provenance() {
+    // Phase 2 (hook expansion): GVN store-forward substitutions carry
+    // recorded store provenance; the generic expr-level path has no
+    // statement context, so under Certified it never substitutes
+    // (fail-closed). Legacy keeps the generic forwarding.
+    // Cross-block: store in the outer block, load in an If branch.
+    let cross = "fn f(x: int) -> int { let mut a: [int; 4] = [0; 4]\na[1] = x\nif x > 0 { return a[1] }\nreturn 0 }\nfn main() -> int { return f(2) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(cross, OptTier::O1, Policy::Legacy).unwrap();
+    assert_eq!(legacy.report.memory_ssa_forwards, 1, "Legacy generic forwarding unchanged");
+    let cert = golda::compile_to_sir_with_tier_policy(cross, OptTier::O1, Policy::Certified).unwrap();
+    assert_eq!(cert.report.memory_ssa_forwards, 0, "Certified: no substitution without stmt-level provenance");
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(body_debug(cf).contains("Index { base_slot"), "load reads from memory under Certified: {:?}", cf.body);
+
+    // Straight-line whole-expr load: the generic path is blocked under
+    // Certified, but phase 3's stmt-level interception substitutes it
+    // through the witness gate (see the interception test below).
+    let straight = "fn f(x: int) -> int { let mut a: [int; 4] = [0; 4]\na[1] = x\nlet y = a[1]\nreturn y }\nfn main() -> int { return f(2) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(straight, OptTier::O1, Policy::Legacy).unwrap();
+    assert_eq!(legacy.report.memory_ssa_forwards, 1);
+    let cert = golda::compile_to_sir_with_tier_policy(straight, OptTier::O1, Policy::Certified).unwrap();
+    assert_eq!(cert.report.memory_ssa_forwards, 1, "phase-3 interception substitutes under Certified");
+    assert_eq!(cert.report.p7_admitted, 1, "load_forwarding witness admitted");
+
+    // BufRead twin: no checker shape exists, so the generic path is its
+    // only route -- fail-closed under Certified (value from memory).
+    let buf = "fn f(x: int) -> int { let b = alloc_buf(4)\nbuf_write(b, 0, x)\nlet r = buf_read(b, 0, 0)\nfree_buf(b)\nreturn r }\nfn main() -> int { return f(2) }";
+    for policy in [Policy::Legacy, Policy::Certified] {
+        let p = golda::compile_to_sir_with_tier_policy(buf, OptTier::O1, policy).unwrap();
+        assert_eq!(p.report.memory_ssa_forwards, 0, "{policy:?}: BufRead twin never substitutes here");
+        let f = p.funcs.iter().find(|f| f.name == "f").unwrap();
+        assert!(body_debug(f).contains("BufRead"), "{policy:?}: BufRead load preserved");
+    }
+}
+
+#[test]
+fn p7_pipeline_load_forwarding_interception_adversarial_int_store() {
+    // Phase 3: a whole-expr load with same-block provenance builds a
+    // load_forwarding StmtWitness. A non-Var stored value (Int 7 --
+    // cheap-forwardable for GVN, but the checker requires Var) denies
+    // PatternMismatch: Certified keeps the load (value from memory),
+    // Legacy substitutes with the deny recorded.
+    let src = "fn f(x: int) -> int { let mut a: [int; 4] = [0; 4]\na[1] = 7\nlet y = a[1]\nreturn y + x }\nfn main() -> int { return f(2) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Legacy).unwrap();
+    assert_eq!(legacy.report.memory_ssa_forwards, 1, "Legacy substitutes with deny recorded");
+    assert_eq!(legacy.report.p7_rejected_pattern_mismatch, 1);
+    assert_eq!(legacy.report.p7_admitted, 1);
+
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    assert_eq!(cert.report.memory_ssa_forwards, 0, "Certified: witness deny blocks the substitution");
+    assert_eq!(cert.report.p7_rejected_pattern_mismatch, 1);
+    assert_eq!(cert.report.p7_admitted, 0);
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(body_debug(cf).contains("init: Index"), "load reads from memory under Certified: {:?}", cf.body);
+}
