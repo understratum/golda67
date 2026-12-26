@@ -135,7 +135,20 @@ pub fn compile_source_with_options(
     tier: OptTier,
     pgo_weights: Option<&HashMap<String, u64>>,
 ) -> Result<BuildArtifact, Diagnostic> {
-    compile_source_with_symbols(src, target, cpu, tier, pgo_weights, false)
+    compile_source_with_options_policy(src, target, cpu, tier, pgo_weights, trust::Policy::Legacy)
+}
+
+/// Same as [`compile_source_with_options`] with an explicit P7 admission
+/// policy (default `Legacy` in the un-suffixed entry point).
+pub fn compile_source_with_options_policy(
+    src: &str,
+    target: TargetOs,
+    cpu: CpuFeatures,
+    tier: OptTier,
+    pgo_weights: Option<&HashMap<String, u64>>,
+    policy: trust::Policy,
+) -> Result<BuildArtifact, Diagnostic> {
+    compile_source_with_symbols_policy(src, target, cpu, tier, pgo_weights, false, policy)
 }
 
 pub fn compile_source_with_symbols(
@@ -146,10 +159,22 @@ pub fn compile_source_with_symbols(
     pgo_weights: Option<&HashMap<String, u64>>,
     emit_symbols: bool,
 ) -> Result<BuildArtifact, Diagnostic> {
+    compile_source_with_symbols_policy(src, target, cpu, tier, pgo_weights, emit_symbols, trust::Policy::Legacy)
+}
+
+pub fn compile_source_with_symbols_policy(
+    src: &str,
+    target: TargetOs,
+    cpu: CpuFeatures,
+    tier: OptTier,
+    pgo_weights: Option<&HashMap<String, u64>>,
+    emit_symbols: bool,
+    policy: trust::Policy,
+) -> Result<BuildArtifact, Diagnostic> {
     let t0 = Instant::now();
     let mut program =
         SinglePassCompiler::with_cpu_and_tier(src, target, cpu.clone(), tier).compile_unoptimized()?;
-    let _ = tiers::optimize_program_with_tier(&mut program, tier, &cpu, pgo_weights)?;
+    let _ = tiers::optimize_program_with_tier_policy(&mut program, tier, &cpu, pgo_weights, policy)?;
     let revision=verified::VerifiedRevision::new(program)?;
     let verified=revision.borrowed().for_target(target)?;
     let verification_stats=verified.stats();
@@ -205,6 +230,23 @@ pub fn compile_to_sir_with_tier(src: &str, tier: OptTier) -> Result<CompiledProg
     .map_err(|d| d.render(&sf, false))?;
     sir_verify::verify_program(&prog).map_err(|d| d.render(&sf,false))?;
     let _ = tiers::optimize_program_with_tier(&mut prog, tier, &CpuFeatures::baseline(), None).map_err(|d| d.render(&sf,false))?;
+    sir_verify::verify_program(&prog).map_err(|d| d.render(&sf,false))?;
+    Ok(prog)
+}
+
+/// Same as [`compile_to_sir_with_tier`] with an explicit P7 admission policy.
+pub fn compile_to_sir_with_tier_policy(src: &str, tier: OptTier, policy: trust::Policy) -> Result<CompiledProgram, String> {
+    let sf = SourceFile::new("<sir>".to_string(), src.to_string());
+    let mut prog = SinglePassCompiler::with_cpu_and_tier(
+        src,
+        TargetOs::LinuxX86_64,
+        CpuFeatures::baseline(),
+        tier,
+    )
+    .compile_unoptimized()
+    .map_err(|d| d.render(&sf, false))?;
+    sir_verify::verify_program(&prog).map_err(|d| d.render(&sf,false))?;
+    let _ = tiers::optimize_program_with_tier_policy(&mut prog, tier, &CpuFeatures::baseline(), None, policy).map_err(|d| d.render(&sf,false))?;
     sir_verify::verify_program(&prog).map_err(|d| d.render(&sf,false))?;
     Ok(prog)
 }
@@ -480,11 +522,23 @@ pub fn compile_file_with_options(
     tier: OptTier,
     pgo_weights: Option<&HashMap<String, u64>>,
 ) -> Result<BuildArtifact, String> {
+    compile_file_with_options_policy(input_path, target, cpu, tier, pgo_weights, trust::Policy::Legacy)
+}
+
+/// Same as [`compile_file_with_options`] with an explicit P7 admission policy.
+pub fn compile_file_with_options_policy(
+    input_path: &Path,
+    target: TargetOs,
+    cpu: CpuFeatures,
+    tier: OptTier,
+    pgo_weights: Option<&HashMap<String, u64>>,
+    policy: trust::Policy,
+) -> Result<BuildArtifact, String> {
     let raw_src = read_gld_source(input_path)?;
     let mut visited = std::collections::HashSet::new();
     let src = bundle_local_imports(input_path, &raw_src, &mut visited)?;
     let sf = SourceFile::new(input_path.display().to_string(), src.clone());
-    compile_source_with_options(&src, target, cpu, tier, pgo_weights)
+    compile_source_with_options_policy(&src, target, cpu, tier, pgo_weights, policy)
         .map_err(|d| d.render(&sf, true))
 }
 
