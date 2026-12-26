@@ -213,6 +213,10 @@ pub fn compare_call(baseline:&CompiledProgram,candidate:&CompiledProgram,name:&s
 
 fn int(v:Value)->Result<i64,EvalError> { if let Value::Int(i)=v { Ok(i) } else { Err(EvalError::Type) } }
 fn boolean(v:Value)->Result<bool,EvalError> { if let Value::Bool(b)=v { Ok(b) } else { Err(EvalError::Type) } }
+/// Fuel unit (tree engine): 1 per function-call entry, statement,
+/// expression node, and CfgGraph block step. Exhaustion consumes the
+/// whole budget and fails with EvalError::Fuel. The VM charges the same
+/// ticks, bundled per instruction at prepare time (oracle_vm pending_fuel).
 fn tick(fuel:&mut usize)->Result<(),EvalError> { if *fuel==0 { return Err(EvalError::Fuel); } *fuel-=1; Ok(()) }
 fn read(env:&[Option<Value>],s:usize)->Result<Value,EvalError> { env.get(s).ok_or(EvalError::Bounds)?.clone().ok_or(EvalError::Uninitialized) }
 fn write(env:&mut [Option<Value>],s:usize,v:Value)->Result<(),EvalError> { *env.get_mut(s).ok_or(EvalError::Bounds)?=Some(v); Ok(()) }
