@@ -25,9 +25,11 @@ fn main() -> int {
 ```sh
 cargo build --release
 ./target/release/golda build benchmarks/p9_qemu/cross_add_mul.gld -o /tmp/prog_x86
-./target/release/golda build benchmarks/p9_qemu/cross_add_mul.gld --target linux-aarch64 -o /tmp/prog_aarch64
-./target/release/golda build benchmarks/p9_qemu/cross_add_mul.gld --target linux-riscv64 -o /tmp/prog_riscv64
+./target/release/golda build -O0 benchmarks/p9_qemu/cross_add_mul.gld --target linux-aarch64 -o /tmp/prog_aarch64
+./target/release/golda build -O0 benchmarks/p9_qemu/cross_add_mul.gld --target linux-riscv64 -o /tmp/prog_riscv64
 ```
+
+Known issue E0902-O3: CLI default O3 for `cross_add_mul.gld` fails with `E0902 unsupported SIR expression in add_mul`; the workflow/script specify `-O0` for cross builds, and the underlying fix belongs to agent 1, not this package.
 
 При ошибке self-contained linker используйте:
 
@@ -63,4 +65,17 @@ Fixture `page_mapping.gld` извлечён буквально из `CLEANUP_HEL
 - `qemu-riscv64 /tmp/page_mapping_riscv64`: `NOT_RUN_LOCAL` — команда не найдена; exit code программы не наблюдался.
 - Ожидаемый exit code workflow для каждого page-mapping запуска: `0`; это не локальный результат выполнения.
 
-CI run `51843312492` (`qemu-targets`): `gh run watch 51843312492 --exit-status --interval 10` завершился exit `1`; job `qemu-targets` имеет conclusion `failure`, а шаг `Build AArch64 binary` — `failure`. Шаги QEMU были `skipped`. Попытка получить лог шага через `gh run view 51843312492 --job 160278871689 --log-failed` завершилась exit `1` с ошибкой `EOF`; точный exit code и диагностический текст CI сборки: «неизвестно». Локальные ошибки `cross_add_mul` остаются зафиксированными выше.
+## CI результат фазы 3 (run `51927224555`, commit `f5ae0a8`)
+
+Только QEMU user execution; native/hardware execution не утверждается.
+
+| Matrix job | page_mapping build | ELF machine check | QEMU page_mapping (expected exit `0`) | cross_add_mul `-O0` build | QEMU cross_add_mul (expected exit `45`) | Evidence |
+|---|---|---|---|---|---|---|
+| `aarch64` | success | success, expected machine `183` | **FAIL** | skipped | skipped | job `160547877434`; artifact `qemu-targets-evidence-linux-aarch64` (`17903957268`) |
+| `riscv64` | success | success, expected machine `243` | **FAIL** | skipped | skipped | job `160547877219`; artifact `qemu-targets-evidence-linux-riscv64` (`17904470385`) |
+
+Run: https://github.com/understratum/golda67/actions/runs/51927224555
+
+Both jobs passed checkout, toolchain selection, `cargo build --release`, QEMU/file installation, page_mapping build, ELF machine check, and evidence upload. `Run page_mapping under QEMU` failed in both jobs; the expected exit was `0`. The numeric QEMU exit code and diagnostic text are «неизвестно» because both `gh run view ... --log-failed` and artifact download returned `EOF`. The cross_add_mul build and QEMU steps were skipped after that failure, so no CI cross_add_mul ELF or exit-`45` result is claimed.
+
+Historical CI run `51843312492` failed earlier at `Build AArch64 binary`; its QEMU steps were skipped.
