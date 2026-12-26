@@ -532,3 +532,10 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   единственный приоритет до мерджа; затем P3 S2-S3. Решение координатора
   по futex-freeze: НЕ снимать (frozen файлы байт-в-байт = main), на их
   границе адаптер checked remap typed handle -> usize.
+- 2026-12-25: отчёт агента 4 по integration-пакету получен постфактум
+  (PR #172 уже смержен). Следующий пакет агента 4: (1) process-native
+  round 2 первым; (2) минимальный wiring-срез по его же дизайну:
+  Policy/admit_* в trust.rs + счётчики, Phase E backstop под Certified,
+  дефолт политики — Legacy (поведение не ломаем), Certified — opt-in
+  fail-closed флагом --p7-policy. Фаза 5 (%-ожидание) по-прежнему ждёт
+  сигнал о magic-фиксе агента 2.
