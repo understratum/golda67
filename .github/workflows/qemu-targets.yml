@@ -1,0 +1,125 @@
+name: qemu-targets
+on:
+  workflow_dispatch:
+  pull_request:
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  qemu-targets:
+    name: qemu-targets (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: aarch64
+            target: linux-aarch64
+            qemu: qemu-aarch64
+            machine: 183
+          - name: riscv64
+            target: linux-riscv64
+            qemu: qemu-riscv64
+            machine: 243
+    env:
+      RUST_MIN_STACK: '16777216'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select complete Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Build Rust compiler
+        run: cargo build --release
+      - name: Install QEMU and file
+        run: sudo apt-get update -y && sudo apt-get install -y qemu-user file
+      # cross_add_mul uses -O0 because CLI default O3 hits the subset verifier (E0902 unsupported SIR expression in add_mul); O0 matches test_v03_multitarget.
+      - name: Build cross_add_mul.gld with -O0
+        id: build_cross_add_mul
+        shell: bash
+        run: |
+          mkdir -p tmp_bench/p9_qemu/logs
+          ./target/release/golda build -O0 benchmarks/p9_qemu/cross_add_mul.gld --target "${{ matrix.target }}" -o tmp_bench/p9_qemu/cross_add_mul
+      - name: Run cross_add_mul under QEMU
+        id: run_cross_add_mul
+        if: always() && steps.build_cross_add_mul.conclusion == 'success'
+        shell: bash
+        run: |
+          set +e
+          "${{ matrix.qemu }}" tmp_bench/p9_qemu/cross_add_mul > tmp_bench/p9_qemu/logs/cross_add_mul-qemu.log 2>&1
+          code=$?
+          set -e
+          cat tmp_bench/p9_qemu/logs/cross_add_mul-qemu.log
+          echo "cross_add_mul ${{ matrix.qemu }} exit=$code" | tee -a tmp_bench/p9_qemu/logs/exit-codes.log
+          test "$code" -eq 45
+      - name: Build page_mapping.gld
+        id: build_page_mapping
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p tmp_bench/p9_qemu/logs
+          ./target/release/golda build benchmarks/p9_qemu/page_mapping.gld --target "${{ matrix.target }}" -o tmp_bench/p9_qemu/page_mapping
+      - name: Check page_mapping ELF machine
+        id: check_page_mapping
+        if: always() && steps.build_page_mapping.conclusion == 'success'
+        shell: bash
+        run: |
+          file tmp_bench/p9_qemu/page_mapping | tee tmp_bench/p9_qemu/logs/page_mapping-file.log
+          python3 -c 'import sys; data=open(sys.argv[1],"rb").read(); machine=int.from_bytes(data[18:20],"little"); expected=int(sys.argv[2]); print("ELF machine=%d expected=%d" % (machine, expected)); sys.exit(0 if machine == expected else 1)' tmp_bench/p9_qemu/page_mapping "${{ matrix.machine }}"
+      - name: Run page_mapping under QEMU
+        id: run_page_mapping
+        if: always() && steps.check_page_mapping.conclusion == 'success'
+        shell: bash
+        run: |
+          set +e
+          "${{ matrix.qemu }}" tmp_bench/p9_qemu/page_mapping > tmp_bench/p9_qemu/logs/page_mapping-qemu.log 2>&1
+          code=$?
+          set -e
+          cat tmp_bench/p9_qemu/logs/page_mapping-qemu.log
+          echo "page_mapping ${{ matrix.qemu }} exit=$code" | tee -a tmp_bench/p9_qemu/logs/exit-codes.log
+          test "$code" -eq 0
+      - name: Comment failure tail on PR
+        if: failure()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          log_dir="tmp_bench/p9_qemu/logs"
+          comment_file="tmp_bench/p9_qemu/failure-comment.md"
+          mkdir -p "$log_dir"
+          header="qemu-targets failure tail (${{ matrix.target }}, run ${{ github.run_attempt }})"
+          {
+            echo "$header"
+            echo
+            for log in "$log_dir"/*-file.log "$log_dir"/*-qemu.log; do
+              if [ -f "$log" ]; then
+                echo "### $log"
+                tail -n 60 "$log"
+                echo
+              fi
+            done
+            echo "### Numeric exit codes"
+            if [ -f "$log_dir/exit-codes.log" ]; then
+              while IFS= read -r line; do
+                echo "$line"
+              done < "$log_dir/exit-codes.log"
+            else
+              echo "exit code unavailable"
+            fi
+          } > "$comment_file"
+          if [ -n "${PR_NUMBER:-}" ] && command -v gh >/dev/null 2>&1; then
+            gh pr comment "$PR_NUMBER" --repo "${{ github.repository }}" --body-file "$comment_file"
+          else
+            cat "$comment_file"
+          fi
+      - name: Preserve evidence, including failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-targets-evidence-${{ matrix.target }}
+          path: |
+            tmp_bench/p9_qemu/
+          if-no-files-found: warn

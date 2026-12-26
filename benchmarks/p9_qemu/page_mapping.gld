@@ -1,0 +1,21 @@
+
+fn unmap_wrapper(mapping: MappedPages, status: &mut [int]) -> PageUnmapResult {
+    return std.mem.unmap_pages(mapping, status)
+}
+fn cleanup_pages(mapping: MappedPages, status: &mut [int]) -> int {
+    match unmap_wrapper(mapping, status) {
+        PageUnmapResult::Unmapped => return 0,
+        PageUnmapResult::Failed(recovered, errno) => return 1 + cleanup_pages(recovered, status),
+    }
+    return 0
+}
+
+
+fn main()->int {
+    let mut status:[int;1]=[0]
+    let mapping=std.mem.map_pages(64,&mut status)
+    let mapping=std.mem.protect_pages(mapping,std.mem.PageAccess.ReadWrite,&mut status)
+    std.mem.mapped_write(mapping,0,165)
+    std.mem.mapped_read(mapping,0)
+    return cleanup_pages(mapping,&mut status)
+}
