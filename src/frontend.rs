@@ -310,6 +310,8 @@ pub struct SinglePassCompiler {
 
     // Active function state
     locals: Vec<LocalSlot>,
+    /// P3 typed IDs: owner/revision identity of `locals`; bumped on every table swap/truncation.
+    slot_scope: crate::typed_ids::SlotScope,
     scopes: Vec<VarBinding>,
     scope_depth: usize,
     current_ret_ty: Type,
@@ -441,6 +443,7 @@ impl SinglePassCompiler {
             type_param_env: HashMap::new(),
             const_param_env: HashMap::new(),
             locals: Vec::new(),
+            slot_scope: crate::typed_ids::SlotScope::new(),
             scopes: Vec::new(),
             scope_depth: 0,
             current_ret_ty: Type::Void,
@@ -479,6 +482,7 @@ impl SinglePassCompiler {
     ) -> Result<T, Diagnostic> {
         let saved_lexer = std::mem::replace(&mut self.lexer, Lexer::new(new_src));
         let saved_locals = std::mem::take(&mut self.locals);
+        self.slot_scope.bump();
         let saved_scopes = std::mem::take(&mut self.scopes);
         let saved_scope_depth = std::mem::replace(&mut self.scope_depth, 0);
         let saved_ret_ty = std::mem::replace(&mut self.current_ret_ty, Type::Void);
@@ -504,6 +508,7 @@ impl SinglePassCompiler {
 
         self.lexer = saved_lexer;
         self.locals = saved_locals;
+        self.slot_scope.bump();
         self.scopes = saved_scopes;
         self.scope_depth = saved_scope_depth;
         self.current_ret_ty = saved_ret_ty;
@@ -2639,6 +2644,7 @@ impl SinglePassCompiler {
 
         // Always typecheck and ownership-verify `test "..." { ... }`!
         self.locals.clear();
+        self.slot_scope.bump();
         self.scopes.clear();
         self.local_slice_tainted_slots.clear();
         self.pending_stmts.clear();
@@ -2665,6 +2671,7 @@ impl SinglePassCompiler {
         self.defers.clear();
 
         let locals = std::mem::take(&mut self.locals);
+        self.slot_scope.bump();
         let matches_filter = self
             .test_filter
             .as_ref()
@@ -3153,6 +3160,23 @@ impl SinglePassCompiler {
                 "expected type annotation",
             )),
         }
+    }
+
+    /// Typed-ID entry point: same allocation as `alloc_local`, returning a
+    /// handle bound to the current local-table revision.
+    #[allow(dead_code)] // slice 1: consumers migrate in later P3 slices
+    pub(crate) fn alloc_local_id(&mut self, name: String, ty: Type) -> crate::typed_ids::SlotId {
+        let idx = self.alloc_local(name, ty);
+        self.slot_scope.mint(idx)
+    }
+
+    /// Checked remap of a typed slot handle; refusals map to E0920..E0922.
+    #[allow(dead_code)] // slice 1: consumers migrate in later P3 slices
+    pub(crate) fn resolve_local_id(&self, id: crate::typed_ids::SlotId) -> Result<usize, Diagnostic> {
+        self.slot_scope.remap(id, self.locals.len()).map_err(|e| {
+            Diagnostic::error(e.code(), "local slot handle rejected by checked remap", Span::new(0, 0), "stale or foreign slot handle")
+                .with_fix("resolve the slot again in the current local-table revision")
+        })
     }
 
     fn alloc_local(&mut self, name: String, ty: Type) -> usize {
@@ -8611,6 +8635,7 @@ impl SinglePassCompiler {
         self.expect(&TokenKind::LParen, "`(`")?;
 
         self.locals.clear();
+        self.slot_scope.bump();
         self.scopes.clear();
         self.pending_stmts.clear();
         self.defers.clear();
@@ -8782,6 +8807,7 @@ impl SinglePassCompiler {
                         slot_names.remove(&popped.slot);
                     }
                     self.locals.pop();
+                    self.slot_scope.bump();
                 }
                 return Err(Diagnostic::error(
                     if is_req { "E0507" } else { "E0508" },
@@ -8801,6 +8827,7 @@ impl SinglePassCompiler {
                     slot_names.remove(&popped.slot);
                 }
                 self.locals.pop();
+                self.slot_scope.bump();
             }
 
             let Some(sym_ce) = sym_opt else {
@@ -9060,7 +9087,10 @@ impl SinglePassCompiler {
             ret_ty: sir_ret_ty,
             is_pure: inferred_pure,
             is_async: is_async_kw,
-            locals: std::mem::take(&mut self.locals),
+            locals: {
+                self.slot_scope.bump();
+                std::mem::take(&mut self.locals)
+            },
             body,
             span: fn_span.merge(name_span),
         };
@@ -9319,6 +9349,7 @@ impl SinglePassCompiler {
         self.in_defer_depth -= 1;
         self.scopes = saved_scopes;
         self.locals = saved_locals;
+        self.slot_scope.bump();
         self.pending_stmts = saved_pending;
         check_res.map_err(|mut d| {
             if !d.original_source_span {
