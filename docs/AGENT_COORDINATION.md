@@ -575,3 +575,11 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   (#173 смержен после базы агента 4; lib.rs/main.rs/trust.rs) и без
   чеков. Агент 4: merge main, разрешить, сьюты включая magic-property
   (он тронул superopt.rs) — затем мерж и синк PR #165 агентом 6.
+- 2026-12-25: агент 6 перестроил qemu workflow (matrix, коммит f5ae0a8):
+  page_mapping собирается и проходит machine-check на обоих таргетах, но
+  QEMU-прогон FAIL (runtime, числовой exit неизвестен — логи EOF);
+  cross_add_mul шаги skipped из-за порядка. Решение координатора:
+  агенту 6 — cross_add_mul первым + failure-comment шаг с хвостами логов
+  в qemu workflow; диагноз page_mapping runtime — агенту 1 в его
+  E0902-фазу после получения логов. process-native по-прежнему ждёт
+  мерджа PR #175 агента 4.
