@@ -502,3 +502,13 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   новый узел SirExpr НЕ делается; мерж #163 сделан до R3 (fail-closed).
   B2 агента 3 разблокирован. Следующий пакет агента 1: R3 + диагностика
   E0902-O3-cross + группы строк/срезов/массивов.
+- 2026-12-25: агент 3 реализовал Phase 2 ingestion budgets локально
+  (src/input_budgets.rs + process_budget.rs, import accounting с
+  cyclic/diamond oracle-тестами, CLI/fuzzer/cpu точки; полный прогон в его
+  воркспейсе 2303 passed / 0 failed) и дизайн-доки B2/P5/Phase3/4, НО ничего
+  не закоммитил (owner-pending числа). Координатор предписал: коммит+push+PR
+  как сохраняемый артефакт, мерж удержан до утверждения владельца; затем
+  merge origin/main (бейз агента устарел: #163 и #170 уже в main).
+  Известные ограничения приняты как задокументированные: PGO map-entry
+  amplification (нужна политика владельца), process-tree cleanup вне
+  direct-child wrapper.
