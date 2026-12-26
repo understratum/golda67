@@ -600,3 +600,11 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   СМЕРЖЕН в main (c7a7799). Решение по вопросу агента 2:
   сначала мерж, затем S3b (futamura 7 сайтов + кодоген worker) и S4
   следующим пакетом.
+- 2026-12-25: B2 агента 3 (PR #176, только tiers.rs: byte-cap 64MiB,
+  FIFO eviction по суммарному logical size, CACHE_SCHEMA=2 и ключ без
+  изменений) проверен координатором (CI 3/3, локально агента 3 --lib 154
+  зелёный) и СМЕРЖЕН в main (d0ae84a). Следующий пакет
+  агента 3: реализация Phase 3 (parser/frontend amplification R08-R16)
+  по его дизайн-доку с дефолтами координатора в центральных константах;
+  Phase 4 (whole-program/opt/codegen) — позже срезом по зонам агентов.
+  P5 design-only до стабильности P2-P4.
