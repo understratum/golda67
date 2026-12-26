@@ -1329,7 +1329,9 @@ fn superopt_binary(
                     disp: 0,
                 };
             }
-            // `(a - b) + b -> a`
+            // `(a - b) + b -> a` (P7 gate S4: add_cancel_sub_right; the
+            // cancelled b is evaluated twice before, never after, so the
+            // checker requires droppable(b)).
             if let SirExpr::Binary {
                 op: BinOp::Sub,
                 lhs: a,
@@ -1338,8 +1340,21 @@ fn superopt_binary(
             } = &l
             {
                 if exprs_structurally_eq(b, &r) && is_side_effect_free(&r) {
-                    report.algebraic_rewrites += 1;
-                    return (**a).clone();
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::AddCancelSubRight.name().to_string(),
+                        before: SirExpr::Binary {
+                            op: BinOp::Add,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        },
+                        after: (**a).clone(),
+                    };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        report.algebraic_rewrites += 1;
+                        return (**a).clone();
+                    }
                 }
             }
             // 3-operand LEA fusion: `Lea(None, idx, scale, d1) + base` -> `Lea(Some(base), idx, scale, d1)`!
@@ -1458,7 +1473,10 @@ fn superopt_binary(
                     return SirExpr::Int(0);
                 }
             }
-            // `(a + b) - b -> a` and `(a + b) - a -> b`
+            // `(a + b) - b -> a` and `(a + b) - a -> b` (P7 gate S4:
+            // sub_cancel_add_right / sub_cancel_add_left; cancelled
+            // operand evaluated twice before, never after ->
+            // droppable required by the checker).
             if let SirExpr::Binary {
                 op: BinOp::Add,
                 lhs: a,
@@ -1467,12 +1485,38 @@ fn superopt_binary(
             } = &l
             {
                 if exprs_structurally_eq(b, &r) && is_side_effect_free(&r) {
-                    report.algebraic_rewrites += 1;
-                    return (**a).clone();
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::SubCancelAddRight.name().to_string(),
+                        before: SirExpr::Binary {
+                            op: BinOp::Sub,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        },
+                        after: (**a).clone(),
+                    };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        report.algebraic_rewrites += 1;
+                        return (**a).clone();
+                    }
                 }
                 if exprs_structurally_eq(a, &r) && is_side_effect_free(&r) {
-                    report.algebraic_rewrites += 1;
-                    return (**b).clone();
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::SubCancelAddLeft.name().to_string(),
+                        before: SirExpr::Binary {
+                            op: BinOp::Sub,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        },
+                        after: (**b).clone(),
+                    };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        report.algebraic_rewrites += 1;
+                        return (**b).clone();
+                    }
                 }
             }
             if let SirExpr::Lea {
@@ -1841,7 +1885,8 @@ fn superopt_binary(
                     return SirExpr::Int(0);
                 }
             }
-            // `(a ^ b) ^ b -> a`
+            // `(a ^ b) ^ b -> a` (P7 gate S4: xor_cancel_right /
+            // xor_cancel_left; droppable required for the cancelled b).
             if let SirExpr::Binary {
                 op: BinOp::BitXor,
                 lhs: a,
@@ -1850,12 +1895,38 @@ fn superopt_binary(
             } = &l
             {
                 if exprs_structurally_eq(b, &r) && is_side_effect_free(&r) {
-                    report.algebraic_rewrites += 1;
-                    return (**a).clone();
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::XorCancelRight.name().to_string(),
+                        before: SirExpr::Binary {
+                            op: BinOp::BitXor,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        },
+                        after: (**a).clone(),
+                    };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        report.algebraic_rewrites += 1;
+                        return (**a).clone();
+                    }
                 }
                 if exprs_structurally_eq(a, &r) && is_side_effect_free(&r) {
-                    report.algebraic_rewrites += 1;
-                    return (**b).clone();
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::XorCancelLeft.name().to_string(),
+                        before: SirExpr::Binary {
+                            op: BinOp::BitXor,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        },
+                        after: (**b).clone(),
+                    };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        report.algebraic_rewrites += 1;
+                        return (**b).clone();
+                    }
                 }
             }
         }
@@ -2029,11 +2100,27 @@ fn superopt_binary(
                     && is_side_effect_free(x1)
                     && is_side_effect_free(y1)
                 {
-                    report.algebraic_rewrites += 1;
-                    report.notes.push(
-                        "boolean absorption superopt: `(x & y) | (x & ~y) -> x`".to_string(),
-                    );
-                    return (**x1).clone();
+                    // P7 gate (S4): or_absorption (AndNot spelling). x is
+                    // evaluated twice before / once after and y twice /
+                    // never: the checker requires both droppable.
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::OrAbsorption.name().to_string(),
+                        before: SirExpr::Binary {
+                            op: BinOp::BitOr,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        },
+                        after: (**x1).clone(),
+                    };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        report.algebraic_rewrites += 1;
+                        report.notes.push(
+                            "boolean absorption superopt: `(x & y) | (x & ~y) -> x`".to_string(),
+                        );
+                        return (**x1).clone();
+                    }
                 }
             }
             // Boolean absorption: `(x & y) | (x & ~y) -> x`!
@@ -2062,11 +2149,25 @@ fn superopt_binary(
                     } = not_y2.as_ref()
                     {
                         if exprs_structurally_eq(y1, y2) {
-                            report.algebraic_rewrites += 1;
-                            report.notes.push(
-                                "boolean absorption superopt: `(x & y) | (x & ~y) -> x`".to_string(),
-                            );
-                            return (**x1).clone();
+                            // P7 gate (S4): or_absorption (BitNot spelling).
+                            let witness = crate::trust::RewriteWitness {
+                                rule: crate::trust::RewriteRule::OrAbsorption.name().to_string(),
+                                before: SirExpr::Binary {
+                                    op: BinOp::BitOr,
+                                    lhs: Box::new(l.clone()),
+                                    rhs: Box::new(r.clone()),
+                                    lhs_iv,
+                                    rhs_iv,
+                                },
+                                after: (**x1).clone(),
+                            };
+                            if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                                report.algebraic_rewrites += 1;
+                                report.notes.push(
+                                    "boolean absorption superopt: `(x & y) | (x & ~y) -> x`".to_string(),
+                                );
+                                return (**x1).clone();
+                            }
                         }
                     }
                 }

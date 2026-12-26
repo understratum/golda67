@@ -68,6 +68,19 @@ fn p7_whitelist_positive_witnesses_accept() {
     accept(RewriteRule::SubSelfZero, bin(BinOp::Sub, int_local(), int_local()), SirExpr::Int(0));
     accept(RewriteRule::RemOneRight, bin(BinOp::Rem, int_local(), SirExpr::Int(1)), SirExpr::Int(0));
     accept(RewriteRule::RemNegOneRight, bin(BinOp::Rem, SirExpr::Int(5), SirExpr::Int(-1)), SirExpr::Int(0));
+    // S4 cancellations / absorption (b2 != a so shapes are unambiguous).
+    let b2 = bin(BinOp::Add, int_local(), SirExpr::Int(1));
+    accept(RewriteRule::AddCancelSubRight, bin(BinOp::Add, bin(BinOp::Sub, int_local(), b2.clone()), b2.clone()), int_local());
+    accept(RewriteRule::SubCancelAddRight, bin(BinOp::Sub, bin(BinOp::Add, int_local(), b2.clone()), b2.clone()), int_local());
+    accept(RewriteRule::SubCancelAddLeft, bin(BinOp::Sub, bin(BinOp::Add, int_local(), b2.clone()), int_local()), b2.clone());
+    accept(RewriteRule::XorCancelRight, bin(BinOp::BitXor, bin(BinOp::BitXor, int_local(), b2.clone()), b2.clone()), int_local());
+    accept(RewriteRule::XorCancelLeft, bin(BinOp::BitXor, bin(BinOp::BitXor, int_local(), b2.clone()), int_local()), b2.clone());
+    accept(RewriteRule::OrAbsorption,
+        bin(BinOp::BitOr, bin(BinOp::BitAnd, int_local(), b2.clone()), bin(BinOp::BitAnd, int_local(), SirExpr::Unary { op: golda::ast::UnaryOp::BitNot, expr: Box::new(b2.clone()) })),
+        int_local());
+    accept(RewriteRule::OrAbsorption,
+        bin(BinOp::BitOr, bin(BinOp::BitAnd, int_local(), b2.clone()), SirExpr::AndNot(Box::new(b2.clone()), Box::new(int_local()))),
+        int_local());
 }
 
 #[test]
@@ -285,4 +298,26 @@ fn p7_s3_dropped_self_negative_witnesses() {
     deny("and_self", bin(BinOp::BitAnd, int_local(), int_local()), SirExpr::Int(0), WitnessDeny::PatternMismatch);
     deny("sub_self_zero", bin(BinOp::Sub, int_local(), int_local()), int_local(), WitnessDeny::PatternMismatch);
     deny("and_self", bin(BinOp::BitAnd, bool_local(), bool_local()), bool_local(), WitnessDeny::OperandType);
+}
+
+#[test]
+fn p7_s4_cancellation_negative_witnesses() {
+    let div = bin(BinOp::Div, int_local(), int_local());
+    let b2 = bin(BinOp::Add, int_local(), SirExpr::Int(1));
+    // Cancelled operand is evaluated twice then dropped: DroppedTrap.
+    deny("add_cancel_sub_right", bin(BinOp::Add, bin(BinOp::Sub, int_local(), div.clone()), div.clone()), int_local(), WitnessDeny::DroppedTrap);
+    deny("sub_cancel_add_right", bin(BinOp::Sub, bin(BinOp::Add, int_local(), div.clone()), div.clone()), int_local(), WitnessDeny::DroppedTrap);
+    deny("sub_cancel_add_left", bin(BinOp::Sub, bin(BinOp::Add, div.clone(), int_local()), div.clone()), int_local(), WitnessDeny::DroppedTrap);
+    deny("xor_cancel_right", bin(BinOp::BitXor, bin(BinOp::BitXor, int_local(), div.clone()), div.clone()), int_local(), WitnessDeny::DroppedTrap);
+    deny("xor_cancel_left", bin(BinOp::BitXor, bin(BinOp::BitXor, div.clone(), int_local()), div.clone()), int_local(), WitnessDeny::DroppedTrap);
+    // Absorption: trapping y (twice -> never) and trapping x (twice -> once).
+    deny("or_absorption", bin(BinOp::BitOr, bin(BinOp::BitAnd, int_local(), div.clone()), bin(BinOp::BitAnd, int_local(), SirExpr::Unary { op: golda::ast::UnaryOp::BitNot, expr: Box::new(div.clone()) })), int_local(), WitnessDeny::DroppedTrap);
+    deny("or_absorption", bin(BinOp::BitOr, bin(BinOp::BitAnd, div.clone(), b2.clone()), bin(BinOp::BitAnd, div.clone(), SirExpr::Unary { op: golda::ast::UnaryOp::BitNot, expr: Box::new(b2.clone()) })), div.clone(), WitnessDeny::DroppedTrap);
+    // Pattern discipline: wrong kept operand, mismatched cancelled operand,
+    // absorption without the complement.
+    deny("add_cancel_sub_right", bin(BinOp::Add, bin(BinOp::Sub, int_local(), b2.clone()), b2.clone()), b2.clone(), WitnessDeny::PatternMismatch);
+    deny("sub_cancel_add_right", bin(BinOp::Sub, bin(BinOp::Add, int_local(), b2.clone()), SirExpr::Int(9)), int_local(), WitnessDeny::PatternMismatch);
+    deny("or_absorption", bin(BinOp::BitOr, bin(BinOp::BitAnd, int_local(), b2.clone()), bin(BinOp::BitAnd, int_local(), b2)), int_local(), WitnessDeny::PatternMismatch);
+    // Operand class: bool y in absorption.
+    deny("or_absorption", bin(BinOp::BitOr, bin(BinOp::BitAnd, int_local(), bool_local()), bin(BinOp::BitAnd, int_local(), SirExpr::Unary { op: golda::ast::UnaryOp::BitNot, expr: Box::new(bool_local()) })), int_local(), WitnessDeny::OperandType);
 }

@@ -1431,6 +1431,8 @@ pub enum RewriteRule {
     XorZeroRight, XorZeroLeft, OrZeroRight, AndAllOnesRight,
     DivOneRight, MulNegOneRight, MulNegOneLeft, MulPow2Shift,
     AndZeroRight, AndSelf, OrSelf, SubSelfZero, RemOneRight, RemNegOneRight,
+    AddCancelSubRight, SubCancelAddRight, SubCancelAddLeft,
+    XorCancelRight, XorCancelLeft, OrAbsorption,
 }
 impl RewriteRule {
     pub fn from_name(name: &str) -> Option<Self> {
@@ -1460,6 +1462,12 @@ impl RewriteRule {
             "sub_self_zero" => Self::SubSelfZero,
             "rem_one_right" => Self::RemOneRight,
             "rem_neg_one_right" => Self::RemNegOneRight,
+            "add_cancel_sub_right" => Self::AddCancelSubRight,
+            "sub_cancel_add_right" => Self::SubCancelAddRight,
+            "sub_cancel_add_left" => Self::SubCancelAddLeft,
+            "xor_cancel_right" => Self::XorCancelRight,
+            "xor_cancel_left" => Self::XorCancelLeft,
+            "or_absorption" => Self::OrAbsorption,
             _ => return None,
         })
     }
@@ -1490,6 +1498,12 @@ impl RewriteRule {
             Self::SubSelfZero => "sub_self_zero",
             Self::RemOneRight => "rem_one_right",
             Self::RemNegOneRight => "rem_neg_one_right",
+            Self::AddCancelSubRight => "add_cancel_sub_right",
+            Self::SubCancelAddRight => "sub_cancel_add_right",
+            Self::SubCancelAddLeft => "sub_cancel_add_left",
+            Self::XorCancelRight => "xor_cancel_right",
+            Self::XorCancelLeft => "xor_cancel_left",
+            Self::OrAbsorption => "or_absorption",
         }
     }
 }
@@ -1719,6 +1733,65 @@ pub fn check_rewrite_witness(w: &RewriteWitness, func: &SirFunc) -> WitnessVerdi
         };
         if !excludes_min { return deny(WD::DroppedTrap); }
         return match droppable(x) {
+            Ok(()) => WV::Accept,
+            Err(d) => deny(d),
+        };
+    }
+    // Cancellations: (a - b) + b -> a, (a + b) - b -> a, (a + b) - a -> b,
+    // (a ^ b) ^ b -> a, (a ^ b) ^ a -> b. The cancelled operand is
+    // evaluated twice before and never after: droppable is required.
+    // The kept operand is evaluated once on both sides (wrapping ring /
+    // xor involution identities hold for every int value).
+    let cancel: Option<(&SirExpr, &SirExpr)> = match rule {
+        RewriteRule::AddCancelSubRight => bin_parts(&w.before, BinOp::Add).and_then(|(inner, r)| {
+            bin_parts(inner, BinOp::Sub).filter(|(a, b)| expr_eq(b, r)).map(|(a, b)| (a, b))
+        }),
+        RewriteRule::SubCancelAddRight => bin_parts(&w.before, BinOp::Sub).and_then(|(inner, r)| {
+            bin_parts(inner, BinOp::Add).filter(|(a, b)| expr_eq(b, r)).map(|(a, b)| (a, b))
+        }),
+        RewriteRule::SubCancelAddLeft => bin_parts(&w.before, BinOp::Sub).and_then(|(inner, r)| {
+            bin_parts(inner, BinOp::Add).filter(|(a, b)| expr_eq(a, r)).map(|(a, b)| (b, a))
+        }),
+        RewriteRule::XorCancelRight => bin_parts(&w.before, BinOp::BitXor).and_then(|(inner, r)| {
+            bin_parts(inner, BinOp::BitXor).filter(|(a, b)| expr_eq(b, r)).map(|(a, b)| (a, b))
+        }),
+        RewriteRule::XorCancelLeft => bin_parts(&w.before, BinOp::BitXor).and_then(|(inner, r)| {
+            bin_parts(inner, BinOp::BitXor).filter(|(a, b)| expr_eq(a, r)).map(|(a, b)| (b, a))
+        }),
+        _ => None,
+    };
+    if matches!(rule, RewriteRule::AddCancelSubRight | RewriteRule::SubCancelAddRight | RewriteRule::SubCancelAddLeft | RewriteRule::XorCancelRight | RewriteRule::XorCancelLeft) {
+        let Some((kept, cancelled)) = cancel else { return deny(WD::PatternMismatch) };
+        if !expr_eq(&w.after, kept) { return deny(WD::PatternMismatch); }
+        if !int_typed(kept, func) {
+            return deny(if contains_call(kept) { WD::DroppedEffect } else { WD::OperandType });
+        }
+        return match droppable(cancelled) {
+            Ok(()) => WV::Accept,
+            Err(d) => deny(d),
+        };
+    }
+    // or_absorption: (x & y) | (x & ~y) -> x and the AndNot spelling
+    // (x & y) | AndNot(y, x) -> x. x evaluates twice before and once
+    // after, y twice and never: both must be int-typed and droppable.
+    if rule == RewriteRule::OrAbsorption {
+        let extracted = bin_parts(&w.before, BinOp::BitOr).and_then(|(l, r)| match (l, r) {
+            (SirExpr::Binary { op: BinOp::BitAnd, lhs: x1, rhs: y1, .. },
+             SirExpr::Binary { op: BinOp::BitAnd, lhs: x2, rhs: ny, .. }) if expr_eq(x1, x2) => match ny.as_ref() {
+                SirExpr::Unary { op: UnaryOp::BitNot, expr: y2 } if expr_eq(y1, y2) => Some((&**x1, &**y1)),
+                _ => None,
+            },
+            (SirExpr::Binary { op: BinOp::BitAnd, lhs: x1, rhs: y1, .. },
+             SirExpr::AndNot(y2, x2)) if expr_eq(x1, x2) && expr_eq(y1, y2) => Some((&**x1, &**y1)),
+            _ => None,
+        });
+        let Some((x, y)) = extracted else { return deny(WD::PatternMismatch) };
+        if !expr_eq(&w.after, x) { return deny(WD::PatternMismatch); }
+        if !int_typed(x, func) || !int_typed(y, func) {
+            return deny(if contains_call(x) || contains_call(y) { WD::DroppedEffect } else { WD::OperandType });
+        }
+        if let Err(d) = droppable(x) { return deny(d); }
+        return match droppable(y) {
             Ok(()) => WV::Accept,
             Err(d) => deny(d),
         };
