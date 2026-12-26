@@ -40,7 +40,14 @@ fn temp_exe(label: &str) -> PathBuf {
     ))
 }
 
+// Serializes write+exec across the parallel test threads of this binary.
+// Without it, a concurrent fork() from another test inherits the write fd of
+// a binary that is still being written, and exec() of that binary fails with
+// ETXTBSY ("Text file busy") — a flaky harness race, not a policy failure.
+static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn spawn(art: &golda::BuildArtifact, label: &str) -> std::process::Child {
+    let _guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = temp_exe(label);
     fs::write(&path, &art.bytes).expect("write progress-policy binary");
     let mut perm = fs::metadata(&path).expect("stat progress-policy binary").permissions();

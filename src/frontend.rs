@@ -310,6 +310,8 @@ pub struct SinglePassCompiler {
 
     // Active function state
     locals: Vec<LocalSlot>,
+    /// P3 typed IDs: owner/revision identity of `locals`; bumped on every table swap/truncation.
+    slot_scope: crate::typed_ids::SlotScope,
     scopes: Vec<VarBinding>,
     scope_depth: usize,
     current_ret_ty: Type,
@@ -441,6 +443,7 @@ impl SinglePassCompiler {
             type_param_env: HashMap::new(),
             const_param_env: HashMap::new(),
             locals: Vec::new(),
+            slot_scope: crate::typed_ids::SlotScope::new(),
             scopes: Vec::new(),
             scope_depth: 0,
             current_ret_ty: Type::Void,
@@ -479,6 +482,7 @@ impl SinglePassCompiler {
     ) -> Result<T, Diagnostic> {
         let saved_lexer = std::mem::replace(&mut self.lexer, Lexer::new(new_src));
         let saved_locals = std::mem::take(&mut self.locals);
+        self.slot_scope.bump();
         let saved_scopes = std::mem::take(&mut self.scopes);
         let saved_scope_depth = std::mem::replace(&mut self.scope_depth, 0);
         let saved_ret_ty = std::mem::replace(&mut self.current_ret_ty, Type::Void);
@@ -504,6 +508,7 @@ impl SinglePassCompiler {
 
         self.lexer = saved_lexer;
         self.locals = saved_locals;
+        self.slot_scope.bump();
         self.scopes = saved_scopes;
         self.scope_depth = saved_scope_depth;
         self.current_ret_ty = saved_ret_ty;
@@ -864,6 +869,69 @@ impl SinglePassCompiler {
             TokenKind::RBracket => "]".into(),
             TokenKind::Eof => "end of file".into(),
             other => format!("{other:?}"),
+        }
+    }
+
+    /// Variant 1 (R1): a `BitInt` operand of the scalar group is rejected at
+    /// the frontend as well as in SIR. Constant operands lower to plain literals,
+    /// so the SIR gate cannot see their width; rejecting here keeps them out of
+    /// both the 64-bit fold and the 64-bit runtime call.
+    fn reject_bitint_scalar_operand(name: &str, operand_tys: &[&Type], span: Span) -> Result<(), Diagnostic> {
+        if operand_tys.iter().any(|t| matches!(t, Type::BitInt { .. })) {
+            return Err(Diagnostic::error(
+                "E0901",
+                format!("{name}: BitInt operand is unsupported in the scalar group (int64-only ABI)"),
+                span,
+                "convert the operand first with `@int_cast(int, x)`",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Normalizes a `BitInt` value to its exact 64-bit `int` value. Used by
+    /// `@int_cast(int, x)` so the result is an `int`-typed SIR expression: an
+    /// unsigned narrow value is masked, a signed one is sign-extended with a
+    /// shift pair. Literals fold to the normalized constant. `bits == 64`
+    /// unsigned is the identity mask `-1`; signed 64 is a zero-width shift.
+    fn normalize_bitint_to_int(expr: SirExpr, bits: u8, signed: bool) -> SirExpr {
+        if bits == 0 || bits > 64 {
+            return expr;
+        }
+        if let SirExpr::Int(v) = expr {
+            let folded = if signed && bits < 64 {
+                let sh = 64 - bits as u32;
+                (v << sh) >> sh
+            } else if !signed && bits < 64 {
+                v & (((1u64 << bits) - 1) as i64)
+            } else {
+                v
+            };
+            return SirExpr::Int(folded);
+        }
+        if !signed {
+            let mask = if bits == 64 { -1 } else { ((1u64 << bits) - 1) as i64 };
+            SirExpr::Binary {
+                op: BinOp::BitAnd,
+                lhs: Box::new(expr),
+                rhs: Box::new(SirExpr::Int(mask)),
+                lhs_iv: Interval::full_i64(),
+                rhs_iv: Interval::exact(mask),
+            }
+        } else {
+            let sh = (64 - bits) as i64;
+            SirExpr::Binary {
+                op: BinOp::Shr,
+                lhs: Box::new(SirExpr::Binary {
+                    op: BinOp::Shl,
+                    lhs: Box::new(expr),
+                    rhs: Box::new(SirExpr::Int(sh)),
+                    lhs_iv: Interval::full_i64(),
+                    rhs_iv: Interval::exact(sh),
+                }),
+                rhs: Box::new(SirExpr::Int(sh)),
+                lhs_iv: Interval::full_i64(),
+                rhs_iv: Interval::exact(sh),
+            }
         }
     }
 
@@ -2576,6 +2644,7 @@ impl SinglePassCompiler {
 
         // Always typecheck and ownership-verify `test "..." { ... }`!
         self.locals.clear();
+        self.slot_scope.bump();
         self.scopes.clear();
         self.local_slice_tainted_slots.clear();
         self.pending_stmts.clear();
@@ -2602,6 +2671,7 @@ impl SinglePassCompiler {
         self.defers.clear();
 
         let locals = std::mem::take(&mut self.locals);
+        self.slot_scope.bump();
         let matches_filter = self
             .test_filter
             .as_ref()
@@ -3090,6 +3160,23 @@ impl SinglePassCompiler {
                 "expected type annotation",
             )),
         }
+    }
+
+    /// Typed-ID entry point: same allocation as `alloc_local`, returning a
+    /// handle bound to the current local-table revision.
+    #[allow(dead_code)] // slice 1: consumers migrate in later P3 slices
+    pub(crate) fn alloc_local_id(&mut self, name: String, ty: Type) -> crate::typed_ids::SlotId {
+        let idx = self.alloc_local(name, ty);
+        self.slot_scope.mint(idx)
+    }
+
+    /// Checked remap of a typed slot handle; refusals map to E0920..E0922.
+    #[allow(dead_code)] // slice 1: consumers migrate in later P3 slices
+    pub(crate) fn resolve_local_id(&self, id: crate::typed_ids::SlotId) -> Result<usize, Diagnostic> {
+        self.slot_scope.remap(id, self.locals.len()).map_err(|e| {
+            Diagnostic::error(e.code(), "local slot handle rejected by checked remap", Span::new(0, 0), "stale or foreign slot handle")
+                .with_fix("resolve the slot again in the current local-table revision")
+        })
     }
 
     fn alloc_local(&mut self, name: String, ty: Type) -> usize {
@@ -8548,6 +8635,7 @@ impl SinglePassCompiler {
         self.expect(&TokenKind::LParen, "`(`")?;
 
         self.locals.clear();
+        self.slot_scope.bump();
         self.scopes.clear();
         self.pending_stmts.clear();
         self.defers.clear();
@@ -8719,6 +8807,7 @@ impl SinglePassCompiler {
                         slot_names.remove(&popped.slot);
                     }
                     self.locals.pop();
+                    self.slot_scope.bump();
                 }
                 return Err(Diagnostic::error(
                     if is_req { "E0507" } else { "E0508" },
@@ -8738,6 +8827,7 @@ impl SinglePassCompiler {
                     slot_names.remove(&popped.slot);
                 }
                 self.locals.pop();
+                self.slot_scope.bump();
             }
 
             let Some(sym_ce) = sym_opt else {
@@ -8997,7 +9087,10 @@ impl SinglePassCompiler {
             ret_ty: sir_ret_ty,
             is_pure: inferred_pure,
             is_async: is_async_kw,
-            locals: std::mem::take(&mut self.locals),
+            locals: {
+                self.slot_scope.bump();
+                std::mem::take(&mut self.locals)
+            },
             body,
             span: fn_span.merge(name_span),
         };
@@ -9256,6 +9349,7 @@ impl SinglePassCompiler {
         self.in_defer_depth -= 1;
         self.scopes = saved_scopes;
         self.locals = saved_locals;
+        self.slot_scope.bump();
         self.pending_stmts = saved_pending;
         check_res.map_err(|mut d| {
             if !d.original_source_span {
@@ -14512,6 +14606,8 @@ impl SinglePassCompiler {
                         func: StdFn::FloatToInt,
                         args: vec![src.sir],
                     }
+                } else if let Type::BitInt { bits, signed } = src.ty {
+                    Self::normalize_bitint_to_int(src.sir, bits, signed)
                 } else {
                     src.sir
                 };
@@ -14594,6 +14690,7 @@ impl SinglePassCompiler {
                 let a = self.parse_expr()?;
                 self.expect(&TokenKind::Comma, "`,`")?;
                 let b = self.parse_expr()?;
+                Self::reject_bitint_scalar_operand(name, &[&a.ty, &b.ty], span)?;
                 if let (Some(ComptimeVal::Int(va)), Some(ComptimeVal::Int(vb))) =
                     (&a.comptime, &b.comptime)
                 {
@@ -19086,6 +19183,10 @@ impl SinglePassCompiler {
             _ => {}
         }
 
+        if func.scalar_schema().is_some() {
+            let tys: Vec<&Type> = args.iter().map(|a| &a.ty).collect();
+            Self::reject_bitint_scalar_operand(&format!("{func:?}"), &tys, span)?;
+        }
         // General Comptime evaluation for any pure std function!
         if func.is_pure() && args.iter().all(|a| a.comptime.is_some()) {
             let ct_args: Vec<ComptimeVal> =

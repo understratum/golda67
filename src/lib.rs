@@ -59,6 +59,7 @@ mod sir_effects;
 mod sir_param_contracts;
 mod sir_regions;
 mod sir_ranges;
+pub mod typed_ids;
 pub mod verified;
 pub mod checked_arena;
 pub mod reference_eval;
