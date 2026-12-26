@@ -316,3 +316,57 @@ fn p6_corpus_midstream_trap_observations_match() {
         case(&p, &vm, &mut scratch, "f", &[Value::Int(n)], "midstream_trap", i);
     }
 }
+
+// --- Phase 3: fuel parity across the exhaustion boundary ---
+
+#[test]
+fn p6_fuel_parity_sweep_mid_observation_stream() {
+    use golda::reference_eval::EvalError;
+    let src = "fn f(n: int) -> int { let mut a: [int; 8] = [0; 8]\nfor i in 0..n { if i < 8 { a[i] = i * 7 - 3 } }\nlet b = alloc_buf(2)\nbuf_write(b, 0, 41)\nbuf_write(b, 1, 42)\nlet r = buf_read(b, 1, -1)\nfree_buf(b)\nreturn r + a[0] }\nfn main() -> int { return f(0) }";
+    let p = sir(src);
+    let vm = PreparedProgram::new(&p).unwrap();
+    let mut scratch = Scratch::default();
+    let args = [Value::Int(6)];
+    let full = reference_eval::evaluate_observed(&p, "f", &args, &mut { FUEL });
+    assert!(full.outcome.is_ok(), "full-budget run must succeed: {full:?}");
+    let f_full = full.fuel_used;
+    assert!(f_full > 10, "program too small to sweep: {f_full}");
+    for budget in 0..=f_full {
+        let tree = reference_eval::evaluate_observed(&p, "f", &args, &mut { budget });
+        let replay = vm.replay_record("f", &args, budget, &mut scratch);
+        // Both-or-neither completion: exhaustion is never one-sided.
+        assert_eq!(tree.outcome.is_ok(), replay.outcome.is_ok(),
+            "budget {budget}: tree={:?} vm={:?}", tree.outcome, replay.outcome);
+        if budget < f_full {
+            assert_eq!(tree.outcome, Err(EvalError::Fuel), "budget {budget} tree");
+            assert_eq!(replay.outcome, Err(EvalError::Fuel), "budget {budget} vm");
+        }
+        // Identical partial observation streams at every budget.
+        assert_eq!(tree.observations, replay.observations,
+            "budget {budget}: observation prefix divergence\ntree={:?}\nvm  ={:?}",
+            tree.observations, replay.observations);
+        // Identical fuel accounting: full consumption on exhaustion,
+        // exact cost on completion.
+        assert_eq!(tree.fuel_used, replay.fuel_used, "budget {budget}: fuel_used");
+        if budget < f_full { assert_eq!(tree.fuel_used, budget, "budget {budget} fully consumed"); }
+    }
+    println!("fuel parity sweep: budgets 0..={f_full} all agree ({} observations at full run)", full.observations.len());
+}
+
+#[test]
+fn p6_fuel_exhaustion_case_is_capsule_inconclusive_not_agree() {
+    use golda::trust::{check_function_capsule, CapsuleCase, CapsuleVerdict, FunctionCapsuleWitness};
+    let src = "fn f(n: int) -> int { let mut a: [int; 8] = [0; 8]\nfor i in 0..n { if i < 8 { a[i] = i * 7 - 3 } }\nreturn a[0] + a[7] }\nfn main() -> int { return f(0) }";
+    let p = sir(src);
+    let full = reference_eval::evaluate_observed(&p, "f", &[Value::Int(8)], &mut { FUEL });
+    let mid = full.fuel_used / 2;
+    assert!(mid > 0 && mid < full.fuel_used);
+    // Identical baseline/candidate, but the only case is fuel-starved
+    // mid-stream: verdict must be Inconclusive, never Accept/Agree.
+    let w = FunctionCapsuleWitness {
+        baseline: sir(src), candidate: sir(src), function: "f".to_string(),
+        cases: vec![CapsuleCase { arguments: vec![Value::Int(8)], fuel: mid }],
+    };
+    assert_eq!(check_function_capsule(&w),
+        CapsuleVerdict::Deny(golda::trust::CapsuleDeny::CaseInconclusive { case: 0 }));
+}
