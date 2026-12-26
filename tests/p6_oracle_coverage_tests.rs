@@ -22,6 +22,31 @@ fn tree_vm_agree(p: &golda::ast::CompiledProgram, name: &str, args: &[Value]) ->
     tree
 }
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
+fn native_stdout(src: &str, tag: &str) -> String {
+    let art = golda::compile_source_with_options(src, TargetOs::LinuxX86_64, CpuFeatures::baseline(), OptTier::O0, None).unwrap();
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("golda-p6-{tag}-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("prog");
+    std::fs::write(&exe, &art.bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for attempt in 0..20 {
+        match std::process::Command::new("timeout").arg("10").arg(&exe).output() {
+            Ok(out) => {
+                assert_eq!(out.status.code(), Some(0), "native_stdout program failed: {}", String::from_utf8_lossy(&out.stderr));
+                return String::from_utf8_lossy(&out.stdout).trim().to_string();
+            }
+            Err(e) if e.raw_os_error() == Some(26) && attempt < 19 => std::thread::sleep(std::time::Duration::from_millis(2)),
+            Err(e) => panic!("native_stdout spawn failed: {e}"),
+        }
+    }
+    panic!("native_stdout: ETXTBSY retries exhausted");
+}
+
 fn native_exit(src: &str, tag: &str) -> i32 {
     let art = golda::compile_source_with_options(src, TargetOs::LinuxX86_64, CpuFeatures::baseline(), OptTier::O0, None).unwrap();
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -232,15 +257,24 @@ fn p6_fp_matrix_native_projection_matches() {
             let args = [Value::FloatBits(a), Value::FloatBits(b)];
             let Ok(tree) = reference_eval::evaluate(&p, "f", &args, &mut FUEL) else { continue }; // NaN results are Unsupported in both oracle engines; native legs cover non-NaN cells
             let Value::FloatBits(bits) = tree else { continue };
-            // NOTE: projection must avoid native `%` on huge ints: probing
-            // showed Golda native `4503599627370496 % 997` returns 76 while
-            // truncating remainder is 332 (production magic-division path,
-            // outside this track's zone; recorded as a residual gap).
-            // XOR-folding shifts is division-free and semantics-identical.
-            let src = format!("fn main() -> int {{ let b = float_to_bits(bits_to_float(0x{:x}) {opname} bits_to_float(0x{:x}))\nreturn (b ^ (b >> 8) ^ (b >> 16) ^ (b >> 24) ^ (b >> 32) ^ (b >> 40) ^ (b >> 48) ^ (b >> 56)) & 255 }}", a, b);
-            let got = native_exit(&src, "fpmat");
-            let want = proj(bits);
-            assert_eq!(got, want, "{opname} a={a:#x} b={b:#x} bits={bits:#x}");
+            // Full-value comparison via stdout (an exit code only carries
+            // the low byte: 332 % 256 == 76). History: this file once
+            // recorded `4503599627370496 % 997` returning 76 natively --
+            // 76 is 332 mod 256, i.e. the low byte of the correct
+            // truncating remainder, not the remainder itself. Agent 2's
+            // magic gate (PR #174, benchmarks/magic_mod_gate.md) found no
+            // mismatch on current main, and agent 4's verbatim re-probe
+            // below (this commit) confirms 332 at every tier:
+            //   fn main() -> int { println(4503599627370496 % 997)
+            //   return 0 }
+            //   O0/O1/O2/O3 stdout: 332 (control 4503599627370497 % 997
+            //   prints 333, so the channel distinguishes neighbours).
+            // The old XOR-fold projection (&255) could not tell 76 from
+            // 332; it is replaced by the full value.
+            let src = format!("fn main() -> int {{ let b = float_to_bits(bits_to_float(0x{:x}) {opname} bits_to_float(0x{:x}))\nprintln(b)\nreturn 0 }}", a, b);
+            let text = native_stdout(&src, "fpmat");
+            let got: i64 = text.parse().unwrap_or_else(|_| panic!("{opname} a={a:#x} b={b:#x}: unparsable stdout {text:?}"));
+            assert_eq!(got as u64, bits, "{opname} a={a:#x} b={b:#x} bits={bits:#x} stdout={text:?}");
         }
     }
 }
