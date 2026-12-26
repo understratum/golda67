@@ -539,3 +539,8 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   дефолт политики — Legacy (поведение не ломаем), Certified — opt-in
   fail-closed флагом --p7-policy. Фаза 5 (%-ожидание) по-прежнему ждёт
   сигнал о magic-фиксе агента 2.
+- 2026-12-25: агент 6 ещё не перестроил qemu workflow (проверено:
+  ветка на 6d15e64, старый single-job, cross_add_mul без -O0). Выдан
+  повторный полный пакет: merge main, matrix по таргетам, page_mapping
+  первым, cross_add_mul с -O0, симметричный скрипт, инвентарь по факту
+  прогонов. process-native ждёт round 2 агента 4, тест не трогать.
