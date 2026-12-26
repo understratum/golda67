@@ -1,5 +1,6 @@
-const EMBED_BYTES_MAX_LEN: u64 = 1_048_576;
-const EMBED_BYTES_LIMIT_ERROR: &str = "@embed_bytes exceeds the 1 MiB compile-time limit";
+use crate::input_budgets::{
+    EMBED_BYTES_MAX_BYTES as EMBED_BYTES_MAX_LEN, EMBED_BYTES_LIMIT_ERROR,
+};
 
 fn embed_bytes_io_error(path: &str, error: std::io::Error) -> String {
     format!("cannot embed `{path}`: {error}")
