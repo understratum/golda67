@@ -65,17 +65,19 @@ Fixture `page_mapping.gld` извлечён буквально из `CLEANUP_HEL
 - `qemu-riscv64 /tmp/page_mapping_riscv64`: `NOT_RUN_LOCAL` — команда не найдена; exit code программы не наблюдался.
 - Ожидаемый exit code workflow для каждого page-mapping запуска: `0`; это не локальный результат выполнения.
 
-## CI результат (run `51927224555`, commit `f5ae0a8`)
+## CI результат (run `51932099968`, workflow commit `ce9bb0a`)
 
 Только QEMU user execution; native/hardware execution не утверждается.
 
-| Matrix job | page_mapping build | ELF machine check | QEMU page_mapping (expected exit `0`) | cross_add_mul `-O0` build | QEMU cross_add_mul (expected exit `45`) | Evidence |
+| Matrix job | cross_add_mul `-O0` build | QEMU cross_add_mul (expected exit `45`) | page_mapping build | ELF machine check | QEMU page_mapping (expected exit `0`) | Evidence |
 |---|---|---|---|---|---|---|
-| `aarch64` | success | success, expected machine `183` | **FAIL** | skipped | skipped | job `160547877434`; artifact `qemu-targets-evidence-linux-aarch64` (`17903957268`) |
-| `riscv64` | success | success, expected machine `243` | **FAIL** | skipped | skipped | job `160547877219`; artifact `qemu-targets-evidence-linux-riscv64` (`17904470385`) |
+| `aarch64` | success | **PASS**, numeric exit `45` | success | success, expected machine `183` | **FAIL**, numeric exit `102` | job `160563210209`; PR comment `8090386973`; artifact `qemu-targets-evidence-linux-aarch64` (`17906097022`) |
+| `riscv64` | success | **PASS**, numeric exit `45` | success | success, expected machine `243` | **FAIL**, numeric exit `102` | job `160563210473`; PR comment `8090387011`; artifact `qemu-targets-evidence-linux-riscv64` (`17906007371`) |
 
-Run: https://github.com/understratum/golda67/actions/runs/51927224555
+Run: https://github.com/understratum/golda67/actions/runs/51932099968
 
-Both jobs passed checkout, toolchain selection, `cargo build --release`, QEMU/file installation, page_mapping build, ELF machine check, and evidence upload. `Run page_mapping under QEMU` failed in both jobs; the expected exit was `0`. The numeric QEMU exit code and diagnostic text are «неизвестно» because both `gh run view ... --log-failed` and artifact download returned `EOF`. The cross_add_mul build and QEMU steps were skipped after that failure, so no CI cross_add_mul ELF or exit-`45` result is claimed.
+PR comments were verified through the GitHub API. Their titles are `qemu-targets failure tail (linux-aarch64, run 1)` and `qemu-targets failure tail (linux-riscv64, run 1)`. Both comments contain the numeric exit codes `cross_add_mul ... exit=45` and `page_mapping ... exit=102`. Thus cross_add_mul QEMU passed on both targets, while page_mapping QEMU failed on both targets because the expected exit was `0` and the observed exit was `102`.
 
-Historical CI run `51843312492` failed earlier at `Build AArch64 binary`; its QEMU steps were skipped.
+Both jobs passed checkout, toolchain selection, `cargo build --release`, QEMU/file installation, cross_add_mul `-O0` build and QEMU, page_mapping build, ELF machine check, PR comment, and evidence upload. The page_mapping QEMU step failed in both jobs, so both job conclusions remain `failure`; the comment step did not turn them green.
+
+Historical CI run `51843312492` failed earlier at `Build AArch64 binary`; its QEMU steps were skipped. Earlier run `51927224555` had page_mapping QEMU failures with unavailable numeric exits; it is not the evidence for the results above.
