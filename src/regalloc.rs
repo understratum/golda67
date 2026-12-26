@@ -108,6 +108,8 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
             | Type::Enum(_)
             | Type::OwnedBuf
             | Type::MappedPages
+            | Type::ScopedFutexWord
+            | Type::ScopedFutexParticipant
             | Type::DmaBuf
             | Type::DmaInFlight
             | Type::DeviceCap(_) => scalar_intervals.push(iv),
@@ -116,8 +118,12 @@ pub fn allocate_registers_and_frame(func: &SirFunc, target: TargetOs) -> RegAllo
     }
 
     // Sort by start point for Poletto–Sarkar linear scan!
-    scalar_intervals.sort_by_key(|iv| (iv.start, std::cmp::Reverse(iv.hotness_score)));
-    float_intervals.sort_by_key(|iv| (iv.start, std::cmp::Reverse(iv.hotness_score)));
+    // `slot` is the final tie-break: intervals arrive from a HashMap in
+    // per-process random order, and equal (start, hotness) pairs (e.g. two
+    // live-in params) must not inherit that order (build nondeterminism:
+    // r8/r9 swap in benchmarks/golda_06_futamura_cyclic_vm.gld).
+    scalar_intervals.sort_by_key(|iv| (iv.start, std::cmp::Reverse(iv.hotness_score), iv.slot));
+    float_intervals.sort_by_key(|iv| (iv.start, std::cmp::Reverse(iv.hotness_score), iv.slot));
 
     let has_fat_or_agg_param = func.params.iter().any(|(_, ty, ps)| {
         func.locals[*ps].qword_count > 1

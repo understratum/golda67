@@ -236,6 +236,14 @@ fn catalog_contains_the_versioned_syscall_table_and_core_uapi_constants() {
         "MSG_NOSIGNAL",
         "IPPROTO_TCP",
         "EPOLLIN",
+        "EPOLL_CTL_ADD",
+        "EPOLL_CTL_DEL",
+        "EPOLL_CTL_MOD",
+        "EPOLL_CLOEXEC",
+        "TFD_CLOEXEC",
+        "TFD_NONBLOCK",
+        "TFD_TIMER_ABSTIME",
+        "TFD_TIMER_CANCEL_ON_SET",
     ] {
         assert!(os.exported_consts.contains(&name), "missing std.os.{name}");
         assert!(
@@ -243,10 +251,10 @@ fn catalog_contains_the_versioned_syscall_table_and_core_uapi_constants() {
             "constant resolver cannot find std.os.{name}"
         );
     }
-    for name in ["OpenMode", "SeekOrigin", "WriteAllResult", "Clock", "Timespec", "PollInterest", "PollResult", "SocketKind", "SocketFamily", "SocketOption", "SocketFd", "SocketPair", "Ipv4Endpoint", "SocketRead", "EventFdMode", "EventFd", "ProcessId", "PidFd", "Signal", "ProcessStatus"] {
+    for name in ["OpenMode", "SeekOrigin", "WriteAllResult", "Clock", "Timespec", "PollInterest", "PollResult", "SocketKind", "SocketFamily", "SocketOption", "SocketFd", "SocketPair", "Ipv4Endpoint", "SocketRead", "EventFdMode", "EventFd", "ProcessId", "PidFd", "Signal", "ProcessStatus", "Epoll", "EpollInterest", "EpollEvent", "EpollEventKind", "TimerFd", "TimerClock", "TimerWhen", "TimerValue"] {
         assert!(os.exported_types.contains(&name), "missing std.os type {name}");
     }
-    for name in ["open_bytes", "open_dir_bytes", "read_some", "write_some", "write_all", "close", "seek", "truncate", "fstat_raw", "read_dir", "clock_gettime", "poll_one", "poll_many", "socket_open", "socket_connect_ipv4", "socket_bind_ipv4", "socket_listen", "socket_accept", "socket_pair", "socket_option", "socket_send", "socket_recv", "socket_close", "eventfd_open", "eventfd_read", "eventfd_write", "eventfd_close", "current_pid", "process_id_value", "send_signal", "pidfd_open", "pidfd_process_id", "pidfd_send_signal", "pidfd_close", "run"] {
+    for name in ["open_bytes", "open_dir_bytes", "read_some", "write_some", "write_all", "close", "seek", "truncate", "fstat_raw", "read_dir", "clock_gettime", "poll_one", "poll_many", "socket_open", "socket_connect_ipv4", "socket_bind_ipv4", "socket_listen", "socket_accept", "socket_pair", "socket_option", "socket_send", "socket_recv", "socket_close", "eventfd_open", "eventfd_read", "eventfd_write", "eventfd_close", "current_pid", "process_id_value", "send_signal", "pidfd_open", "pidfd_process_id", "pidfd_send_signal", "pidfd_close", "run", "epoll_open", "epoll_add", "epoll_modify", "epoll_remove", "epoll_wait", "epoll_pwait", "epoll_event_at", "epoll_event_is", "epoll_close", "timerfd_open", "timerfd_open_nonblocking", "timerfd_settime", "timerfd_gettime", "timerfd_close"] {
         assert!(os.exported_fns.contains(&name), "missing std.os function {name}");
         assert!(golda::std_catalog::catalog_mangled_fn("os", name).is_some(), "missing resolver for std.os.{name}");
     }

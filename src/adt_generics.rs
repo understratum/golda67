@@ -79,6 +79,8 @@ pub fn mangle_type(ty: &Type) -> String {
         Type::Void => "void".to_string(),
         Type::OwnedBuf => "OwnedBuf".to_string(),
         Type::MappedPages => "MappedPages".to_string(),
+        Type::ScopedFutexWord => "InternalScopedFutexWord".to_string(),
+        Type::ScopedFutexParticipant => "InternalScopedFutexParticipant".to_string(),
         Type::DmaBuf => "DmaBuf".to_string(),
         Type::DmaInFlight => "DmaInFlight".to_string(),
         Type::DeviceCap(d) => format!("Dev_{d}"),
@@ -338,6 +340,8 @@ pub fn flatten_value_type_to_scalars(
         | Type::Enum(_)
         | Type::OwnedBuf
         | Type::MappedPages
+        | Type::ScopedFutexWord
+        | Type::ScopedFutexParticipant
         | Type::DmaBuf
         | Type::DmaInFlight
         | Type::DeviceCap(_)

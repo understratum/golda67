@@ -12,22 +12,30 @@ impl StdFn {
     pub fn sir_arity(self)->Arity {
         use StdFn::*;
         match self {
-            SretBorrow | SharedBorrow | SharedRead {..} | DropEmptyMappedPages => Arity::Exact(1),
+            SretBorrow | SharedBorrow | SharedRead {..} | DropEmptyMappedPages | ScopedWordLoad => Arity::Exact(1),
+            HostGetcwd | HostUname | HostGetcpu | HostSysinfo | HostTimes | HostIdentity | HostSigpending | HostSigsuspend => Arity::Exact(1),
+            ScopedExecute {..} | ScopedRun {..} | ScopedWordCreate | ScopedWordDrop | ScopedWordStore | ScopedWordWait | ScopedWordWake => Arity::Exact(2),
+            ScopedWordCas => Arity::Exact(3),
             HostSocketConnect6 | HostSocketMulticast | HostSocketBind6 | HostSocketSendTo | HostSocketRecvFrom => Arity::Exact(5),
-            HostInotifyAdd | HostXattrGet => Arity::Exact(3),
-            HostXattrSet => Arity::Exact(4),
-            SretStore {..} | HostXattrList | HostXattrRemove | HostInotifyRemove | HostMemfdAddSeal | HostSocketListen | HostSocketShutdown | HostSocketNonblocking | HostEventfdOpen | HostPidfdSendSignal => Arity::Exact(2),
-            EmptyBuf | HostSocketPair | HostEnvCount | HostArgCount | ClockNs | Rdtsc | Fence | SpinLoopHint | GetPid | LinuxOsFileGuard => Arity::Exact(0),
-            MapPages | UnmapPages | HostSignal | HostRenameNew | HostClockRead | HostFstat | HostSocketLocal | HostSocketPeer | HostTruncate | HostLstat | HostMkdir | HostRemove | HostRename | HostReadDir | HostChmod | HostOpen | HostWriteByte | Min | Max | Pow | Gcd | Lcm | DivCeil | Binom | WrappingAdd | WrappingMul | SaturatingAdd | SaturatingSub | Rotl | Rotr | BitGet | BitSet | BitClear | BitToggle | PackU32 | DotProduct | ArrayContains | ArrayCount | BinarySearch | StrEq | StrStartsWith | StrEndsWith | StrContains | StrFind | StrByteAt | StrCountByte | SiphashRound | ConstantTimeEq | XorCipher64 | PrintJsonKvInt | PrintJsonKvStr | WriteFile | AssertEq | AssertNe | SwissMatchMask | EytzingerSearch | SliceFromBuf | SliceGet { .. } | Fmin | Fmax | Copysign | AtomicLoad | StrEqIgnoreCase | FatPtrMake | MulHi64 | UMulHi64 | IrqEnable | IrqDisable => Arity::Exact(2),
-            TryResizeBuf | HostSeek | HostPollOne | HostPollMany | HostSocketConnect | HostSocketBind | HostSocketOption | HostSocketTimeout | HostSocketMulticastInterface | Clamp | DivOr | ModOr | ModPow | Lerp | GetOr | ChaChaQuarter | RandRange | Fma | SliceSet { .. } | AtomicStore | AtomicFetchAdd | StrSlice | SliceSubslice { .. } | DmaRead | DmaWrite => Arity::Exact(3),
-            HostSocketIpOption | HostRead | HostWrite | HostSocketSend | HostSocketRecv | AtomicCas | MmioRead | MmioWrite | BufFill => Arity::Exact(4),
+            HostPread | HostPwrite => Arity::Exact(5),
+            HostPreadv2 | HostPwritev2 | HostSplice | HostUtimes | HostOpenat2 => Arity::Exact(5),
+            HostFutimesat => Arity::Exact(6),
+            HostPreadv | HostPwritev => Arity::Exact(4),
+            HostTee | Msync | Mincore | HostUtimensat | HostRunAt | FutexWaitv => Arity::Exact(4),
+            HostVmsplice | Mlock | Munlock | HostSetpriority | HostSetrlimit | HostReadahead | HostUtime | FutexWake => Arity::Exact(3),
+            HostReadv2 | HostWritev2 | HostInotifyAdd | HostXattrGet | HostEpollWait | HostReadlink | HostSymlink | HostXattrPathGet | HostXattrLpathGet | HostFstatat => Arity::Exact(3),
+            HostXattrSet | HostEpollCtl | HostEpollPwait | HostTimerfdSettime | HostXattrPathSet | HostXattrLpathSet | HostSocketSendMsg | HostSocketRecvMsg | HostSocketSendMmsg | HostSocketRecvMmsg | Mlock2 | HostStatx | HostFaccessat | HostFaccessat2 | HostFchmodat => Arity::Exact(4),
+            HostFdDup3 | SretStore {..} | HostXattrList | HostGetrandom | HostSchedGetparam | HostSchedRrGetInterval | HostSchedGetattr | HostCapget | HostGetpriority | HostIoprioGet | HostFlock | HostClockRes | HostClockSleep | HostResIds | HostGroups | HostRlimit | HostRusage | HostSessionQuery | HostXattrRemove | HostInotifyRemove | HostTimerfdCreate | HostTimerfdGettime | HostMemfdAddSeal | HostSocketListen | HostSocketShutdown | HostSocketNonblocking | HostEventfdOpen | HostPidfdSendSignal | HostXattrPathRemove | HostXattrLpathRemove | HostXattrPathList | HostXattrLpathList | HostAccess | HostStatfs | HostFstatfs | HostFchmod | HostTruncatePath | HostSignalfd | HostPselect | HostSchedSetparam | HostSchedSetaffinity | HostSchedSetattr => Arity::Exact(2), EmptyBuf | HostSocketPair | HostEnvCount | HostArgCount | ClockNs | Rdtsc | Fence | SpinLoopHint | GetPid | LinuxOsFileGuard | HostGroupsCount | HostSetsid | HostSchedYield => Arity::Exact(0),
+            MapPages | UnmapPages | HostSignal | HostRenameNew | HostClockRead | HostFstat | HostSocketLocal | HostSocketPeer | HostTruncate | HostLstat | HostMkdir | HostRemove | HostRename | HostReadDir | HostChmod | HostOpen | HostWriteByte | Min | Max | Pow | Gcd | Lcm | DivCeil | Binom | WrappingAdd | WrappingMul | SaturatingAdd | SaturatingSub | Rotl | Rotr | BitGet | BitSet | BitClear | BitToggle | PackU32 | DotProduct | ArrayContains | ArrayCount | BinarySearch | StrEq | StrStartsWith | StrEndsWith | StrContains | StrFind | StrByteAt | StrCountByte | SiphashRound | ConstantTimeEq | XorCipher64 | PrintJsonKvInt | PrintJsonKvStr | WriteFile | AssertEq | AssertNe | SwissMatchMask | EytzingerSearch | SliceFromBuf | SliceGet { .. } | Fmin | Fmax | Copysign | AtomicLoad | StrEqIgnoreCase | FatPtrMake | MulHi64 | UMulHi64 | IrqEnable | IrqDisable | HostSetpgid | HostPidfdGetfd => Arity::Exact(2),
+            TryResizeBuf | HostSeek | HostPollOne | HostPollMany | HostSocketConnect | HostSocketBind | HostSocketOption | HostSocketTimeout | HostSocketMulticastInterface | Clamp | DivOr | ModOr | ModPow | Lerp | GetOr | ChaChaQuarter | RandRange | Fma | SliceSet { .. } | AtomicStore | AtomicFetchAdd | StrSlice | SliceSubslice { .. } | DmaRead | DmaWrite | HostFchown | HostLchown | HostMkdirat | HostSigProcmask | HostSigtimedwait | HostSigqueue | HostTgkill | HostSchedSetscheduler => Arity::Exact(3),
+            HostSocketIpOption | HostRead | HostWrite | HostSocketSend | HostSocketRecv | AtomicCas | MmioRead | MmioWrite | BufFill | HostFallocate | HostFadvise64 | HostSyncFileRange | HostSendfile | HostEpollPwait2 | HostTgSigqueue | HostWaitid => Arity::Exact(4),
             BufRead | BufWrite | MappedWrite | ProtectPages => Arity::Exact(3),
             SliceFromArray | MappedRead | AdvisePages => Arity::Exact(2),
             StrParseInt => Arity::OneOf(1,2),
             Wyhash64 => Arity::OneOf(1,2),
-            HostRun | BufCopy => Arity::Exact(5),
+            HostRun | BufCopy | HostLinkat | HostCopyFileRange | HostFchownat => Arity::Exact(5),
             Print | Println | Eprintln => Arity::TaggedPairs,
-            HostInotifyOpen | HostMemfdCreate | HostMemfdGetSeals | HostCreateNew | HostSocketOpen | HostSocketOpen6 | HostSocketError | HostSocketDisconnect | HostSocketAccept | HostPidfdOpen | BytesAsStr | HostEnvAt | HostOpenDir | HostArgAt | HostReadByte | HostClose | PrintInt | PrintHex | PrintBool | Abs | Isqrt | Fib | Factorial | IsPrime | SinFixed | CosFixed | Popcnt | Clz | Ctz | Bswap | ReverseBits | Parity | IsPowerOfTwo | NextPow2 | UnpackLo | UnpackHi | Len | ArraySum | ArrayMin | ArrayMax | ArraySort | ArrayReverse | AllocBuf | BufLen | FreeBuf | MappedLen | StrLen | StrIsAscii | Fnv1a64 | Splitmix64 | Crc32Int | Crc32c | RandNext | HexNibble | Base64EncodedLen | BlackBox | Exit | Assert | Fsqrt | RsqrtFast | FloatToBits | BitsToFloat | IntToFloat | FloatToInt | Utf8IsValid | StrParseFloat | SliceLen | SliceSum { .. } | Fabs | Ffloor | Fceil | Ftrunc | Fround | FileExists | FileSize | StrTrim | StrHash64 | FatPtrRawPtr | FatPtrRawLen | DeviceClaim | DeviceRelease | DmaAlloc | DmaSubmit | DmaComplete | DmaFree | IrqClaim | IrqRelease | IrqAck | IrqPending => Arity::Exact(1),
+            HostInotifyOpen | HostEpollOpen | HostSyncfs | HostNanosleep | HostMembarrier | HostMemfdCreate | HostFdPipe | HostFdDup | HostFdSync | HostFdDataSync | HostMemfdGetSeals | HostCreateNew | HostSocketOpen | HostSocketOpen6 | HostSocketError | HostSocketDisconnect | HostSocketAccept | HostPidfdOpen | HostSchedGetscheduler | HostSchedGetPriorityMin | HostSchedGetPriorityMax | BytesAsStr | HostEnvAt | HostOpenDir | HostArgAt | HostReadByte | HostClose | PrintInt | PrintHex | PrintBool | Abs | Isqrt | Fib | Factorial | IsPrime | SinFixed | CosFixed | Popcnt | Clz | Ctz | Bswap | ReverseBits | Parity | IsPowerOfTwo | NextPow2 | UnpackLo | UnpackHi | Len | ArraySum | ArrayMin | ArrayMax | ArraySort | ArrayReverse | AllocBuf | BufLen | FreeBuf | MappedLen | StrLen | StrIsAscii | Fnv1a64 | Splitmix64 | Crc32Int | Crc32c | RandNext | HexNibble | Base64EncodedLen | BlackBox | Exit | Assert | Fsqrt | RsqrtFast | FloatToBits | BitsToFloat | IntToFloat | FloatToInt | Utf8IsValid | StrParseFloat | SliceLen | SliceSum { .. } | Fabs | Ffloor | Fceil | Ftrunc | Fround | FileExists | FileSize | StrTrim | StrHash64 | FatPtrRawPtr | FatPtrRawLen | DeviceClaim | DeviceRelease | DmaAlloc | DmaSubmit | DmaComplete | DmaFree | IrqClaim | IrqRelease | IrqAck | IrqPending => Arity::Exact(1),
             // Phase-2 deterministic cooperative scheduler (`std.sched`)
             SchedSpawn => Arity::Exact(2),
             SchedPoll | SchedValue | SchedFree | SchedCancel => Arity::Exact(1),
@@ -44,11 +52,15 @@ impl StdFn {
     /// Physical ownership transfer. Other operands are borrowed for the call.
     /// Polymorphic BlackBox is handled from its instantiated operand type.
     pub fn consumes_argument(self,index:usize)->bool {
-            (index==0 && matches!(self,Self::TryResizeBuf|Self::ProtectPages|Self::UnmapPages|Self::DropEmptyMappedPages|Self::FreeBuf|Self::DeviceRelease|Self::DmaSubmit|Self::DmaComplete|Self::DmaFree|Self::IrqRelease|Self::SchedFree|Self::SchedCancel|Self::ChanClose|Self::ChanFree|Self::IrqFuture))
+            (index==0 && matches!(self,Self::TryResizeBuf|Self::ProtectPages|Self::UnmapPages|Self::ScopedWordDrop|Self::DropEmptyMappedPages|Self::FreeBuf|Self::DeviceRelease|Self::DmaSubmit|Self::DmaComplete|Self::DmaFree|Self::IrqRelease|Self::SchedFree|Self::SchedCancel|Self::ChanClose|Self::ChanFree|Self::IrqFuture))
                 || (index==1 && matches!(self,Self::SretStore {..}))
     }
     pub fn source_arity(self)->Arity {
         match self {
+            // From source the worker function name is an explicit leading
+            // argument (`futex_run(worker, word, count)`), even though the
+            // SIR variant carries it as a symbol field rather than an operand.
+            Self::ScopedRun{..}|Self::ScopedExecute{..}=>Arity::Exact(3),
             Self::Print|Self::Println|Self::Eprintln=>Arity::Variadic,
             Self::BufFill=>Arity::OneOf(2,4),
             Self::BufCopy=>Arity::OneOf(2,5),
@@ -62,8 +74,8 @@ impl StdFn {
     pub fn x86_runtime_supported(self)->bool {
         use StdFn::*;
         match self {
-            EmptyBuf | TryResizeBuf | LinuxOsFileGuard | HostCreateNew | HostRenameNew | HostSignal | HostPollOne | HostPollMany | HostSocketOpen | HostSocketOpen6 | HostSocketError | HostSocketDisconnect | HostSocketConnect | HostSocketBind | HostSocketConnect6 | HostSocketMulticast | HostSocketBind6 | HostSocketListen | HostSocketShutdown | HostSocketNonblocking | HostSocketAccept | HostSocketPair | HostXattrGet | HostXattrSet | HostXattrList | HostXattrRemove | HostInotifyOpen | HostInotifyAdd | HostInotifyRemove | HostMemfdCreate | HostMemfdGetSeals | HostMemfdAddSeal | HostEventfdOpen | HostPidfdOpen | HostPidfdSendSignal | HostSocketOption | HostSocketTimeout | HostSocketMulticastInterface | HostSocketIpOption | HostSocketSend | HostSocketSendTo | HostSocketRecvFrom | HostSocketRecv | HostClockRead | HostSeek | HostTruncate | HostFstat | HostSocketLocal | HostSocketPeer | HostLstat | HostEnvCount | HostEnvAt | HostArgCount | HostArgAt | HostOpen | HostReadByte | HostWriteByte | HostClose | HostRead | HostWrite | HostRun | HostChmod | HostMkdir | HostRemove | HostRename | HostOpenDir | HostReadDir | SretBorrow | SretStore {..} | SharedBorrow | SharedRead {..} | Isqrt | Print | Println | Eprintln | PrintInt | PrintHex | PrintBool | StrParseInt | BufWrite | BufRead | SliceFromArray | Wyhash64 | Pow | Gcd | DivOr | ModOr | WrappingAdd | WrappingMul | SaturatingAdd | SaturatingSub | BitGet | BitSet | BitClear | BitToggle | Parity | IsPowerOfTwo | PackU32 | UnpackLo | UnpackHi | ArraySum | DotProduct | AllocBuf | BufLen | FreeBuf | MapPages | ProtectPages | UnmapPages | DropEmptyMappedPages | MappedLen | MappedRead | MappedWrite | AdvisePages | StrLen | StrEq | StrStartsWith | StrEndsWith | StrContains | StrFind | StrByteAt | Splitmix64 | Crc32c | ConstantTimeEq | XorCipher64 | RandNext | PrintJsonKvInt | ClockNs | Rdtsc | BlackBox | Exit | WriteFile | Fence | Assert | AssertEq | AssertNe | Fsqrt | RsqrtFast | FloatToBits | BitsToFloat | IntToFloat | FloatToInt | SwissMatchMask | EytzingerSearch | SliceFromBuf | SliceLen | SliceGet { .. } | SliceSet { .. } | SliceSum { .. } | Fabs | Ffloor | Fceil | Ftrunc | Fround | Fmin | Fmax | Copysign | SpinLoopHint | AtomicLoad | AtomicStore | AtomicFetchAdd | AtomicCas | GetPid | FileExists | FileSize | BufCopy | BufFill | BytesAsStr | StrSlice | StrTrim | StrEqIgnoreCase | StrHash64 | FatPtrRawPtr | FatPtrRawLen | FatPtrMake | SliceSubslice { .. } | MulHi64 | UMulHi64 | DeviceClaim | DeviceRelease | MmioRead | MmioWrite | DmaAlloc | DmaRead | DmaWrite | DmaSubmit | DmaComplete | DmaFree | IrqClaim | IrqRelease | IrqEnable | IrqDisable | IrqAck | IrqPending => true,
-            SchedSpawn | SchedPoll | SchedValue | SchedYield | SchedSelect2 | SchedSelect3 | SchedRun | SchedFree | SchedCancel => true,
+            EmptyBuf | TryResizeBuf | LinuxOsFileGuard | HostCreateNew | HostRenameNew | HostSignal | HostPollOne | HostPollMany | HostSocketOpen | HostSocketOpen6 | HostSocketError | HostSocketDisconnect | HostSocketConnect | HostSocketBind | HostSocketConnect6 | HostSocketMulticast | HostSocketBind6 | HostSocketListen | HostSocketShutdown | HostSocketNonblocking | HostSocketAccept | HostSocketPair | HostXattrGet | HostXattrSet | HostXattrList | HostXattrRemove | HostInotifyOpen | HostInotifyAdd | HostInotifyRemove | HostTimerfdCreate | HostTimerfdSettime | HostTimerfdGettime | HostEpollOpen | HostEpollCtl | HostEpollWait | HostEpollPwait | HostMemfdCreate | HostReadv2 | HostWritev2 | HostPread | HostPwrite | HostFdDup3 | HostFdPipe | HostFdDup | HostFdSync | HostFdDataSync | HostMemfdGetSeals | HostMemfdAddSeal | HostEventfdOpen | HostPidfdOpen | HostPidfdSendSignal | HostSocketOption | HostSocketTimeout | HostSocketMulticastInterface | HostSocketIpOption | HostSocketSend | HostSocketSendTo | HostSocketRecvFrom | HostSocketRecv | HostClockRead | HostSeek | HostTruncate | HostFstat | HostSocketLocal | HostSocketPeer | HostLstat | HostEnvCount | HostEnvAt | HostArgCount | HostArgAt | HostOpen | HostReadByte | HostWriteByte | HostClose | HostRead | HostWrite | HostRun | HostChmod | HostMkdir | HostRemove | HostRename | HostOpenDir | HostReadDir | HostReadlink | HostSymlink | HostLinkat | HostGetcwd | HostUname | HostGetrandom | HostGetcpu | HostSysinfo | HostTimes | HostGetpriority | HostIoprioGet | HostSchedGetscheduler | HostSchedGetparam | HostSchedGetPriorityMin | HostSchedGetPriorityMax | HostSchedRrGetInterval | HostSchedGetattr | HostCapget | HostFallocate | HostFadvise64 | HostSyncFileRange | HostSyncfs | HostFlock | HostSendfile | HostCopyFileRange | HostPreadv | HostPwritev | HostPreadv2 | HostPwritev2 | HostSplice | HostVmsplice | HostTee | HostClockRes | HostClockSleep | HostEpollPwait2 | HostIdentity | HostSessionQuery | HostResIds | HostGroups | HostGroupsCount | HostRlimit | HostRusage | SretBorrow | SretStore {..} | SharedBorrow | SharedRead {..} | Isqrt | Print | Println | Eprintln | PrintInt | PrintHex | PrintBool | StrParseInt | BufWrite | BufRead | SliceFromArray | Wyhash64 | Pow | Gcd | DivOr | ModOr | WrappingAdd | WrappingMul | SaturatingAdd | SaturatingSub | BitGet | BitSet | BitClear | BitToggle | Parity | IsPowerOfTwo | PackU32 | UnpackLo | UnpackHi | ArraySum | DotProduct | AllocBuf | BufLen | FreeBuf | MapPages | ProtectPages | UnmapPages | DropEmptyMappedPages | MappedLen | MappedRead | MappedWrite | AdvisePages | Msync | Mincore | Mlock | Munlock | StrLen | StrEq | StrStartsWith | StrEndsWith | StrContains | StrFind | StrByteAt | Splitmix64 | Crc32c | ConstantTimeEq | XorCipher64 | RandNext | PrintJsonKvInt | ClockNs | Rdtsc | BlackBox | Exit | WriteFile | Fence | Assert | AssertEq | AssertNe | Fsqrt | RsqrtFast | FloatToBits | BitsToFloat | IntToFloat | FloatToInt | SwissMatchMask | EytzingerSearch | SliceFromBuf | SliceLen | SliceGet { .. } | SliceSet { .. } | SliceSum { .. } | Fabs | Ffloor | Fceil | Ftrunc | Fround | Fmin | Fmax | Copysign | SpinLoopHint | AtomicLoad | AtomicStore | AtomicFetchAdd | AtomicCas | GetPid | FileExists | FileSize | BufCopy | BufFill | BytesAsStr | StrSlice | StrTrim | StrEqIgnoreCase | StrHash64 | FatPtrRawPtr | FatPtrRawLen | FatPtrMake | SliceSubslice { .. } | MulHi64 | UMulHi64 | DeviceClaim | DeviceRelease | MmioRead | MmioWrite | DmaAlloc | DmaRead | DmaWrite | DmaSubmit | DmaComplete | DmaFree | IrqClaim | IrqRelease | IrqEnable | IrqDisable | IrqAck | IrqPending | HostXattrPathGet | HostXattrPathSet | HostXattrPathList | HostXattrPathRemove | HostXattrLpathGet | HostXattrLpathSet | HostXattrLpathList | HostXattrLpathRemove | HostSocketSendMsg | HostSocketRecvMsg | HostSocketSendMmsg | HostSocketRecvMmsg | HostNanosleep | HostMembarrier | Mlock2 | HostStatx | HostFstatat | HostAccess | HostFaccessat | HostFaccessat2 | HostStatfs | HostFstatfs | HostFchmod | HostFchmodat | HostFchown | HostFchownat | HostLchown | HostMkdirat | HostTruncatePath | HostSetpgid | HostSetsid | HostSetpriority | HostSetrlimit | HostReadahead | HostOpenat2 | HostPidfdGetfd | HostUtime | HostUtimes | HostFutimesat | HostUtimensat | HostRunAt | FutexWaitv | FutexWake | HostSigProcmask | HostSigpending | HostSigsuspend | HostSigtimedwait | HostSigqueue | HostTgSigqueue | HostSignalfd | HostTgkill | HostPselect | HostWaitid | HostSchedYield | HostSchedSetparam | HostSchedSetscheduler | HostSchedSetaffinity | HostSchedSetattr => true,
+            ScopedExecute {..} | ScopedRun {..} | ScopedWordCreate | ScopedWordDrop | ScopedWordLoad | ScopedWordStore | ScopedWordCas | ScopedWordWait | ScopedWordWake => true,            SchedSpawn | SchedPoll | SchedValue | SchedYield | SchedSelect2 | SchedSelect3 | SchedRun | SchedFree | SchedCancel => true,
             ChanCreate | ChanSend | ChanReceive | ChanClose | ChanFree => true,
             IoFuture | IrqFuture | SchedIoPoll => true,
             SchedMmap | SchedFork | SchedWait | SchedLoad | SchedStore | SchedWorkers => true,
@@ -110,10 +122,34 @@ pub(crate) const ALL: &[StdFn] = &[
     StdFn::HostXattrSet,
     StdFn::HostXattrList,
     StdFn::HostXattrRemove,
+    StdFn::HostXattrPathGet,
+    StdFn::HostXattrPathSet,
+    StdFn::HostXattrPathList,
+    StdFn::HostXattrPathRemove,
+    StdFn::HostXattrLpathGet,
+    StdFn::HostXattrLpathSet,
+    StdFn::HostXattrLpathList,
+    StdFn::HostXattrLpathRemove,
     StdFn::HostInotifyOpen,
     StdFn::HostInotifyAdd,
     StdFn::HostInotifyRemove,
+    StdFn::HostTimerfdCreate,
+    StdFn::HostTimerfdSettime,
+    StdFn::HostTimerfdGettime,
+    StdFn::HostEpollOpen,
+    StdFn::HostEpollCtl,
+    StdFn::HostEpollWait,
+    StdFn::HostEpollPwait,
     StdFn::HostMemfdCreate,
+    StdFn::HostReadv2,
+    StdFn::HostWritev2,
+    StdFn::HostPread,
+    StdFn::HostPwrite,
+    StdFn::HostFdDup3,
+    StdFn::HostFdPipe,
+    StdFn::HostFdDup,
+    StdFn::HostFdSync,
+    StdFn::HostFdDataSync,
     StdFn::HostMemfdGetSeals,
     StdFn::HostMemfdAddSeal,
     StdFn::HostEventfdOpen,
@@ -127,6 +163,10 @@ pub(crate) const ALL: &[StdFn] = &[
     StdFn::HostSocketSendTo,
     StdFn::HostSocketRecvFrom,
     StdFn::HostSocketRecv,
+    StdFn::HostSocketSendMsg,
+    StdFn::HostSocketRecvMsg,
+    StdFn::HostSocketSendMmsg,
+    StdFn::HostSocketRecvMmsg,
     StdFn::HostChmod,
     StdFn::HostMkdir,
     StdFn::HostRemove,
@@ -134,6 +174,93 @@ pub(crate) const ALL: &[StdFn] = &[
     StdFn::HostOpenDir,
     StdFn::HostReadDir,
     StdFn::HostLstat,
+    StdFn::HostReadlink,
+    StdFn::HostSymlink,
+    StdFn::HostLinkat,
+    StdFn::HostGetcwd,
+    StdFn::HostUname,
+    StdFn::HostGetrandom,
+    StdFn::HostGetcpu,
+    StdFn::HostSysinfo,
+    StdFn::HostTimes,
+    StdFn::HostGetpriority,
+    StdFn::HostIoprioGet,
+    StdFn::HostSchedGetscheduler,
+    StdFn::HostSchedGetparam,
+    StdFn::HostSchedGetPriorityMin,
+    StdFn::HostSchedGetPriorityMax,
+    StdFn::HostSchedRrGetInterval,
+    StdFn::HostSchedGetattr,
+    StdFn::HostSigProcmask,
+    StdFn::HostSigpending,
+    StdFn::HostSigsuspend,
+    StdFn::HostSigtimedwait,
+    StdFn::HostSigqueue,
+    StdFn::HostTgSigqueue,
+    StdFn::HostSignalfd,
+    StdFn::HostTgkill,
+    StdFn::HostPselect,
+    StdFn::HostWaitid,
+    StdFn::HostSchedYield,
+    StdFn::HostSchedSetparam,
+    StdFn::HostSchedSetscheduler,
+    StdFn::HostSchedSetaffinity,
+    StdFn::HostSchedSetattr,
+    StdFn::HostCapget,
+    StdFn::HostFallocate,
+    StdFn::HostFadvise64,
+    StdFn::HostSyncFileRange,
+    StdFn::HostSyncfs,
+    StdFn::HostFlock,
+    StdFn::HostSendfile,
+    StdFn::HostCopyFileRange,
+    StdFn::HostPreadv,
+    StdFn::HostPwritev,
+    StdFn::HostPreadv2,
+    StdFn::HostPwritev2,
+    StdFn::HostSplice,
+    StdFn::HostVmsplice,
+    StdFn::HostTee,
+    StdFn::HostSetpgid,
+    StdFn::HostSetsid,
+    StdFn::HostSetpriority,
+    StdFn::HostSetrlimit,
+    StdFn::HostReadahead,
+    StdFn::HostOpenat2,
+    StdFn::HostPidfdGetfd,
+    StdFn::HostUtime,
+    StdFn::HostUtimes,
+    StdFn::HostFutimesat,
+    StdFn::HostUtimensat,
+    StdFn::HostRunAt,
+    StdFn::FutexWaitv,
+    StdFn::FutexWake,
+    StdFn::HostClockRes,
+    StdFn::HostClockSleep,
+    StdFn::HostNanosleep,
+    StdFn::HostMembarrier,
+    StdFn::HostEpollPwait2,
+    StdFn::HostIdentity,
+    StdFn::HostSessionQuery,
+    StdFn::HostResIds,
+    StdFn::HostGroups,
+    StdFn::HostGroupsCount,
+    StdFn::HostRlimit,
+    StdFn::HostRusage,
+    StdFn::HostStatx,
+    StdFn::HostFstatat,
+    StdFn::HostAccess,
+    StdFn::HostFaccessat,
+    StdFn::HostFaccessat2,
+    StdFn::HostStatfs,
+    StdFn::HostFstatfs,
+    StdFn::HostFchmod,
+    StdFn::HostFchmodat,
+    StdFn::HostFchown,
+    StdFn::HostFchownat,
+    StdFn::HostLchown,
+    StdFn::HostMkdirat,
+    StdFn::HostTruncatePath,
     StdFn::HostSeek,
     StdFn::HostTruncate,
     StdFn::HostFstat,
@@ -217,6 +344,12 @@ pub(crate) const ALL: &[StdFn] = &[
     StdFn::MappedRead,
     StdFn::MappedWrite,
     StdFn::AdvisePages,
+    StdFn::Msync,
+    StdFn::Mincore,
+    StdFn::Mlock,
+    StdFn::Mlock2,
+    StdFn::Munlock,
+    StdFn::ScopedExecute {worker:0}, StdFn::ScopedRun {worker:0}, StdFn::ScopedWordCreate, StdFn::ScopedWordDrop, StdFn::ScopedWordLoad, StdFn::ScopedWordStore, StdFn::ScopedWordCas, StdFn::ScopedWordWait, StdFn::ScopedWordWake,
     StdFn::StrLen,
     StdFn::StrEq,
     StdFn::StrStartsWith,
@@ -373,12 +506,87 @@ mod tests {
     }
     #[test]
     fn every_intrinsic_has_a_complete_operand_and_result_schema() {
-        assert_eq!(ALL.len(),256);
+        assert_eq!(ALL.len(),385);
         for &func in ALL {
             if matches!(func,StdFn::Print|StdFn::Println|StdFn::Eprintln){continue;}
             let signature=func.signature();
             assert!(func.sir_arity().accepts(signature.arguments.len()),"{func:?}");
             if let ResultKind::Argument(i)=signature.result {assert!(i<signature.arguments.len(),"{func:?}");}
+        }
+    }
+    #[test]
+    fn scoped_futex_intrinsics_are_internal_typed_effectful_and_fail_closed() {
+        use crate::ast::*;
+        let base=crate::compile_to_sir_with_tier("fn main()->int{return 0}",OptTier::O0).unwrap();
+        for func in [StdFn::ScopedWordLoad,StdFn::ScopedWordStore,StdFn::ScopedWordCas,StdFn::ScopedWordWait,StdFn::ScopedWordWake] {
+            let sig=func.signature();
+            assert_eq!(sig.arguments[0],ArgKind::ScopedWordAccess);
+            assert!(ArgKind::ScopedWordAccess.accepts_type(&Type::ScopedFutexWord));
+            assert!(ArgKind::ScopedWordAccess.accepts_type(&Type::ScopedFutexParticipant));
+            assert!(!ArgKind::ScopedWord.accepts_type(&Type::ScopedFutexParticipant));
+            assert!(ArgKind::ScopedWord.accepts_type(&Type::ScopedFutexWord));
+            assert!(!ArgKind::ScopedWord.accepts_type(&Type::int()));
+            assert!(!func.is_pure());
+            assert!(func.x86_runtime_supported() && func.linux_only_host());
+            let mut p=base.clone();
+            p.funcs[0].body.insert(0,SirStmt::Expr(SirExpr::StdCall {func,args:vec![SirExpr::Int(0);sig.arguments.len()]}));
+            assert_eq!(crate::sir_verify::verify_program(&p).unwrap_err().code,"E0901","forged {func:?}");
+            for target in [TargetOs::WindowsX86_64,TargetOs::BareMetalX86_64,TargetOs::LinuxAarch64,TargetOs::LinuxRiscv64] {
+                assert_eq!(crate::sir_verify::verify_target(&p,target).unwrap_err().code,"E0902","{func:?} {target:?}");
+            }
+            let mut p=base.clone();
+            p.funcs[0].locals.push(LocalSlot {name:"owner".into(),ty:Type::ScopedFutexWord,qword_count:1});
+            // The bounded owner form admits a direct, inert owner local
+            // (no operation bound to it): it can never hold a word because
+            // no create site exists, and the independent optimizer fence
+            // still forces identity for any program carrying the reserved
+            // type. Every forged operation above stays E0901.
+            crate::sir_verify::verify_program(&p).unwrap_or_else(|e|panic!("inert owner local must stay admissible for {func:?}: {e:?}"));
+            assert!(crate::sir_scope_confinement::reject_optimizer_operations(
+                &p,crate::sir_verify::VerificationLimits::default().max_nodes).is_err(),
+                "optimizer fence must stay closed for {func:?}");
+        }
+        for func in [StdFn::ScopedExecute {worker:0},StdFn::ScopedExecute {worker:usize::MAX}] {
+            assert_eq!(func.signature().arguments,&[ArgKind::Int,ArgKind::Int]);
+            assert_eq!(func.signature().result,ResultKind::Int);
+            assert!(!func.is_pure() && func.x86_runtime_supported() && func.linux_only_host());
+            let mut p=base.clone();
+            p.funcs[0].body.insert(0,SirStmt::Expr(SirExpr::StdCall {func,args:vec![SirExpr::Int(0);2]}));
+            assert_eq!(crate::sir_verify::verify_program(&p).unwrap_err().code,"E0901");
+            for target in [TargetOs::WindowsX86_64,TargetOs::BareMetalX86_64,TargetOs::LinuxAarch64,TargetOs::LinuxRiscv64] {
+                assert_eq!(crate::sir_verify::verify_target(&p,target).unwrap_err().code,"E0902","{func:?} {target:?}");
+            }
+        }
+        for func in [StdFn::ScopedRun {worker:0},StdFn::ScopedRun {worker:usize::MAX}] {
+            assert_eq!(func.signature().arguments,&[ArgKind::ScopedWord,ArgKind::Int]);
+            assert_eq!(func.signature().result,ResultKind::Int);
+            assert!(!func.is_pure() && func.x86_runtime_supported() && func.linux_only_host());
+            let mut p=base.clone();
+            p.funcs[0].body.insert(0,SirStmt::Expr(SirExpr::StdCall {func,args:vec![SirExpr::Int(0);2]}));
+            assert_eq!(crate::sir_verify::verify_program(&p).unwrap_err().code,"E0901");
+            for target in [TargetOs::WindowsX86_64,TargetOs::BareMetalX86_64,TargetOs::LinuxAarch64,TargetOs::LinuxRiscv64] {
+                assert_eq!(crate::sir_verify::verify_target(&p,target).unwrap_err().code,"E0902","{func:?} {target:?}");
+            }
+        }
+        for func in [StdFn::ScopedWordCreate,StdFn::ScopedWordDrop] {
+            assert_eq!(func.signature().result,ResultKind::ScopedWord);
+            assert_eq!(func.signature().arguments[1],ArgKind::Slice);
+            assert!(!func.is_pure() && func.linux_only_host());
+            assert_eq!(func.consumes_argument(0),func==StdFn::ScopedWordDrop);
+            let mut p=base.clone();
+            p.funcs[0].body.insert(0,SirStmt::Expr(SirExpr::StdCall {func,args:vec![SirExpr::Int(0);2]}));
+            assert_eq!(crate::sir_verify::verify_program(&p).unwrap_err().code,"E0901");
+            for target in [TargetOs::WindowsX86_64,TargetOs::BareMetalX86_64,TargetOs::LinuxAarch64,TargetOs::LinuxRiscv64] {
+                assert_eq!(crate::sir_verify::verify_target(&p,target).unwrap_err().code,"E0902","{func:?} {target:?}");
+            }
+        }
+        for ty in ["ScopedFutexWord","ScopedFutexParticipant"] {
+            let src=format!("fn f(x:{ty})->int {{return 0}}\nfn main()->int {{return 0}}");
+            assert!(crate::compile_to_sir_with_tier(&src,OptTier::O0).is_err(),"{ty} must not be source-resolvable");
+        }
+        for name in ["scoped_execute","scoped_run","scoped_word_create","scoped_word_drop","scoped_word_load","scoped_word_store","scoped_word_cas","scoped_word_wait","scoped_word_wake"] {
+            assert!(StdFn::resolve(None,name).is_none());
+            assert!(StdFn::resolve(Some("os"),name).is_none());
         }
     }
     #[test]
@@ -394,9 +602,9 @@ mod tests {
 
 /// Lowered physical operand/result contracts, not a complete borrow/effects model.
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum ArgKind { Sret, Ref, Int,Bool,Float,Str,Array,Owned,Mapped,PageAccess,PageAdvice,Slice,ByteSlice {mutable:bool},Device,Irq,Dma,Flight,Any,ArrayOrSlice,Word,FatPtr,Hashable,Sized }
+pub enum ArgKind { Sret, Ref, Int,Bool,Float,Str,Array,Owned,Mapped,ScopedWord,ScopedWordAccess,PageAccess,PageAdvice,Slice,ByteSlice {mutable:bool},Device,Irq,Dma,Flight,Any,ArrayOrSlice,Word,FatPtr,Hashable,Sized }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum ResultKind { Sret, Ref, Int,Bool,Float,Str,Void,Owned,Mapped,Slice,Device,Irq,Dma,Flight,Fat,Argument(usize),Future,Chan }
+pub enum ResultKind { Sret, Ref, Int,Bool,Float,Str,Void,Owned,Mapped,ScopedWord,Slice,Device,Irq,Dma,Flight,Fat,Argument(usize),Future,Chan }
 pub struct Signature { pub arguments:&'static [ArgKind], pub result:ResultKind }
 impl StdFn {
     pub fn signature(self)->Signature {
@@ -404,36 +612,84 @@ impl StdFn {
         match self {
             EmptyBuf=>Signature {arguments:&[],result:ResultKind::Owned},
             TryResizeBuf=>Signature {arguments:&[ArgKind::Owned,ArgKind::Int,ArgKind::Slice],result:ResultKind::Owned},
+            HostSigProcmask=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::ByteSlice {mutable:true}],result:ResultKind::Int},
+            HostPselect=>Signature {arguments:&[ArgKind::ByteSlice {mutable:true},ArgKind::Int],result:ResultKind::Int},
+            HostWaitid=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int,ArgKind::ByteSlice {mutable:true}],result:ResultKind::Int},
             HostLstat=>Signature {arguments:&[ArgKind::Str,ArgKind::ByteSlice {mutable:true}],result:ResultKind::Int},
-            HostSeek=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
-            HostTruncate=>Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
-            HostClockRead|HostFstat|HostSocketLocal|HostSocketPeer|HostReadDir=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:true}],result:ResultKind::Int},
-            HostXattrGet=>Signature {arguments:&[ArgKind::Str,ArgKind::ByteSlice {mutable:true},ArgKind::Int],result:ResultKind::Int},
+            HostSeek|HostSigtimedwait|HostSigqueue|HostTgkill|HostSchedSetscheduler=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostTruncate|HostSessionQuery|HostFchmod|HostSetpgid|HostPidfdGetfd|HostSignalfd|HostSchedSetparam|HostSchedSetaffinity=>Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostSetpriority|HostSetrlimit|HostReadahead=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostUtime=>Signature {arguments:&[ArgKind::Str,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostUtimes=>Signature {arguments:&[ArgKind::Str,ArgKind::Int,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostOpenat2=>Signature {arguments:&[ArgKind::Int,ArgKind::Str,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostFutimesat=>Signature {arguments:&[ArgKind::Int,ArgKind::Str,ArgKind::Int,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostUtimensat=>Signature {arguments:&[ArgKind::Int,ArgKind::Str,ArgKind::ByteSlice {mutable:false},ArgKind::Int],result:ResultKind::Int},
+            HostRunAt=>Signature {arguments:&[ArgKind::Int,ArgKind::Str,ArgKind::ByteSlice {mutable:false},ArgKind::Int],result:ResultKind::Int},
+            HostClockRead|HostFstat|HostSocketLocal|HostSocketPeer|HostReadDir|HostTimerfdGettime|HostGetrandom|HostSchedGetparam|HostSchedRrGetInterval|HostSchedGetattr|HostCapget|HostClockRes|HostResIds|HostGroups|HostRlimit|HostRusage|HostFstatfs|HostSchedSetattr=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:true}],result:ResultKind::Int},
+            HostFallocate|HostFadvise64|HostSyncFileRange|HostSendfile|HostTgSigqueue=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostPreadv=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:true},ArgKind::ByteSlice {mutable:true},ArgKind::Int],result:ResultKind::Int},
+            HostPwritev=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:false},ArgKind::ByteSlice {mutable:false},ArgKind::Int],result:ResultKind::Int},
+            HostPreadv2=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:true},ArgKind::ByteSlice {mutable:true},ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostPwritev2=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:false},ArgKind::ByteSlice {mutable:false},ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostSplice=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostTee=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostVmsplice=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:false},ArgKind::Int],result:ResultKind::Int},
+            HostFlock|HostClockSleep=>Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostSyncfs=>Signature {arguments:&[ArgKind::Int],result:ResultKind::Int},
+            HostMembarrier|HostNanosleep=>Signature {arguments:&[ArgKind::Int],result:ResultKind::Int},
+            HostCopyFileRange=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostEpollPwait2=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:true},ArgKind::Int,ArgKind::ByteSlice {mutable:false}],result:ResultKind::Int},
+            HostXattrGet|HostFstatat=>Signature {arguments:&[ArgKind::Str,ArgKind::ByteSlice {mutable:true},ArgKind::Int],result:ResultKind::Int},
+            HostXattrPathGet|HostXattrLpathGet=>Signature {arguments:&[ArgKind::Str,ArgKind::Str,ArgKind::ByteSlice {mutable:true}],result:ResultKind::Int},
+            HostStatfs=>Signature {arguments:&[ArgKind::Str,ArgKind::ByteSlice {mutable:true}],result:ResultKind::Int},
+            HostStatx=>Signature {arguments:&[ArgKind::Str,ArgKind::ByteSlice {mutable:true},ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostFaccessat|HostFaccessat2|HostFchmodat=>Signature {arguments:&[ArgKind::Str,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostAccess|HostTruncatePath=>Signature {arguments:&[ArgKind::Str,ArgKind::Int],result:ResultKind::Int},
+            HostFchown=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostLchown|HostMkdirat=>Signature {arguments:&[ArgKind::Str,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostFchownat=>Signature {arguments:&[ArgKind::Str,ArgKind::Int,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostReadlink=>Signature {arguments:&[ArgKind::Str,ArgKind::ByteSlice {mutable:true},ArgKind::Int],result:ResultKind::Int},
+            HostGetcwd|HostUname|HostGetcpu|HostSysinfo|HostTimes|HostSigpending=>Signature {arguments:&[ArgKind::ByteSlice {mutable:true}],result:ResultKind::Int},
+            HostGetpriority|HostIoprioGet=>Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostSchedGetscheduler|HostSchedGetPriorityMin|HostSchedGetPriorityMax|HostSigsuspend=>Signature {arguments:&[ArgKind::Int],result:ResultKind::Int},
+            HostSymlink=>Signature {arguments:&[ArgKind::Str,ArgKind::Str,ArgKind::Int],result:ResultKind::Int},
+            HostLinkat=>Signature {arguments:&[ArgKind::Str,ArgKind::Str,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             HostXattrSet=>Signature {arguments:&[ArgKind::Str,ArgKind::ByteSlice {mutable:false},ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostXattrPathSet|HostXattrLpathSet=>Signature {arguments:&[ArgKind::Str,ArgKind::Str,ArgKind::ByteSlice {mutable:false},ArgKind::Int],result:ResultKind::Int},
             HostXattrList=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:true}],result:ResultKind::Int},
+            HostXattrPathList|HostXattrLpathList=>Signature {arguments:&[ArgKind::Str,ArgKind::ByteSlice {mutable:true}],result:ResultKind::Int},
             HostXattrRemove=>Signature {arguments:&[ArgKind::Str,ArgKind::Int],result:ResultKind::Int},
+            HostXattrPathRemove|HostXattrLpathRemove=>Signature {arguments:&[ArgKind::Str,ArgKind::Str],result:ResultKind::Int},
             HostInotifyAdd=>Signature {arguments:&[ArgKind::Str,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             HostMemfdCreate|HostCreateNew|HostOpenDir=>Signature {arguments:&[ArgKind::Str],result:ResultKind::Int},
             HostRenameNew|HostRename=>Signature {arguments:&[ArgKind::Str,ArgKind::Str],result:ResultKind::Int},
             HostRun=>Signature {arguments:&[ArgKind::Str,ArgKind::ByteSlice {mutable:false},ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostReadv2|HostWritev2=>Signature {arguments:if self==HostReadv2 {&[ArgKind::Int,ArgKind::ByteSlice {mutable:true},ArgKind::ByteSlice {mutable:true}]}else{&[ArgKind::Int,ArgKind::ByteSlice {mutable:false},ArgKind::ByteSlice {mutable:false}]},result:ResultKind::Int},
+            HostPread|HostPwrite=>Signature {arguments:if self==HostPread {&[ArgKind::Int,ArgKind::ByteSlice {mutable:true},ArgKind::Int,ArgKind::Int,ArgKind::Int]}else{&[ArgKind::Int,ArgKind::ByteSlice {mutable:false},ArgKind::Int,ArgKind::Int,ArgKind::Int]},result:ResultKind::Int},
             HostRead|HostWrite=>Signature {arguments:if self==HostRead {&[ArgKind::Int,ArgKind::ByteSlice {mutable:true},ArgKind::Int,ArgKind::Int]}else{&[ArgKind::Int,ArgKind::ByteSlice {mutable:false},ArgKind::Int,ArgKind::Int]},result:ResultKind::Int},
-            HostEnvCount|HostArgCount=>Signature {arguments:&[],result:ResultKind::Int},
+            HostEnvCount|HostArgCount|HostGroupsCount|HostSetsid|HostSchedYield=>Signature {arguments:&[],result:ResultKind::Int},
             HostEnvAt|HostArgAt=>Signature {arguments:&[ArgKind::Int],result:ResultKind::Str},
             HostOpen|HostChmod|HostMkdir|HostRemove=>Signature {arguments:&[ArgKind::Str,ArgKind::Int],result:ResultKind::Int},
             HostReadByte|HostClose=>Signature {arguments:&[ArgKind::Int],result:ResultKind::Int},
             LinuxOsFileGuard=>Signature {arguments:&[],result:ResultKind::Void},
             HostWriteByte|HostSignal=>Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
-            HostInotifyOpen|HostMemfdGetSeals|HostSocketOpen|HostSocketOpen6|HostSocketError|HostSocketDisconnect|HostSocketAccept|HostPidfdOpen=>Signature {arguments:&[ArgKind::Int],result:ResultKind::Int},
+            HostInotifyOpen|HostEpollOpen|HostFdPipe|HostFdDup|HostFdSync|HostFdDataSync|HostMemfdGetSeals|HostSocketOpen|HostSocketOpen6|HostSocketError|HostSocketDisconnect|HostSocketAccept|HostPidfdOpen=>Signature {arguments:&[ArgKind::Int],result:ResultKind::Int},
             HostSocketPair=>Signature {arguments:&[],result:ResultKind::Int},
-            HostInotifyRemove|HostMemfdAddSeal|HostSocketListen|HostSocketShutdown|HostSocketNonblocking|HostEventfdOpen|HostPidfdSendSignal=>Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostFdDup3|HostInotifyRemove|HostMemfdAddSeal|HostSocketListen|HostSocketShutdown|HostSocketNonblocking|HostEventfdOpen|HostPidfdSendSignal|HostTimerfdCreate=>Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             HostSocketConnect|HostSocketBind|HostSocketOption|HostSocketTimeout|HostSocketMulticastInterface=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             HostSocketConnect6|HostSocketMulticast|HostSocketBind6=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
-            HostSocketIpOption=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostSocketIpOption|HostEpollCtl|HostTimerfdSettime=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             HostSocketRecvFrom=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:true},ArgKind::Int,ArgKind::Int,ArgKind::ByteSlice {mutable:true}],result:ResultKind::Int},
             HostSocketSendTo=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:false},ArgKind::Int,ArgKind::Int,ArgKind::ByteSlice {mutable:false}],result:ResultKind::Int},
             HostSocketSend|HostSocketRecv=>Signature {arguments:if self==HostSocketRecv {&[ArgKind::Int,ArgKind::ByteSlice {mutable:true},ArgKind::Int,ArgKind::Int]}else{&[ArgKind::Int,ArgKind::ByteSlice {mutable:false},ArgKind::Int,ArgKind::Int]},result:ResultKind::Int},
+            HostSocketSendMsg=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:false},ArgKind::ByteSlice {mutable:false},ArgKind::Int],result:ResultKind::Int},
+            HostSocketRecvMsg=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:true},ArgKind::ByteSlice {mutable:true},ArgKind::Int],result:ResultKind::Int},
+            HostSocketSendMmsg=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:false},ArgKind::ByteSlice {mutable:false},ArgKind::Int],result:ResultKind::Int},
+            HostSocketRecvMmsg=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:true},ArgKind::ByteSlice {mutable:true},ArgKind::ByteSlice {mutable:true}],result:ResultKind::Int},
             HostPollOne=>Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             HostPollMany=>Signature {arguments:&[ArgKind::ByteSlice {mutable:true},ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            HostEpollWait=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:true},ArgKind::Int],result:ResultKind::Int},
+            HostEpollPwait=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:true},ArgKind::Int,ArgKind::ByteSlice {mutable:false}],result:ResultKind::Int},
             SretBorrow=>Signature {arguments:&[ArgKind::Any],result:ResultKind::Sret},
             SretStore {..}=>Signature {arguments:&[ArgKind::Sret,ArgKind::Any],result:ResultKind::Void},
             SharedBorrow=>Signature {arguments:&[ArgKind::Any],result:ResultKind::Ref},
@@ -442,7 +698,7 @@ impl StdFn {
             Print | Println | Eprintln | Fence | SpinLoopHint => Signature {arguments:&[],result:ResultKind::Void},
             PrintInt | PrintHex | Exit => Signature {arguments:&[ArgKind::Int],result:ResultKind::Void},
             PrintBool | Assert => Signature {arguments:&[ArgKind::Bool],result:ResultKind::Void},
-            Abs | Isqrt | Fib | Factorial | SinFixed | CosFixed | Popcnt | Clz | Ctz | Bswap | ReverseBits | Parity | NextPow2 | UnpackLo | UnpackHi | Splitmix64 | Crc32Int | RandNext | HexNibble | Base64EncodedLen => Signature {arguments:&[ArgKind::Int],result:ResultKind::Int},
+            Abs | Isqrt | Fib | Factorial | SinFixed | CosFixed | Popcnt | Clz | Ctz | Bswap | ReverseBits | Parity | NextPow2 | UnpackLo | UnpackHi | Splitmix64 | Crc32Int | RandNext | HexNibble | Base64EncodedLen | HostIdentity => Signature {arguments:&[ArgKind::Int],result:ResultKind::Int},
             Min | Max | Pow | Gcd | Lcm | DivCeil | Binom | WrappingAdd | WrappingMul | SaturatingAdd | SaturatingSub | Rotl | Rotr | BitGet | BitSet | BitClear | BitToggle | PackU32 | Wyhash64 | SiphashRound | XorCipher64 | SwissMatchMask | MulHi64 | UMulHi64 => Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             Clamp | DivOr | ModOr | ModPow | Lerp | ChaChaQuarter | RandRange => Signature {arguments:&[ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             IsPrime | IsPowerOfTwo => Signature {arguments:&[ArgKind::Int],result:ResultKind::Bool},
@@ -462,6 +718,17 @@ impl StdFn {
             MappedRead => Signature {arguments:&[ArgKind::Mapped,ArgKind::Int],result:ResultKind::Int},
             MappedWrite => Signature {arguments:&[ArgKind::Mapped,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             AdvisePages => Signature {arguments:&[ArgKind::Mapped,ArgKind::PageAdvice],result:ResultKind::Int},
+            Msync|FutexWaitv => Signature {arguments:&[ArgKind::Mapped,ArgKind::Int,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            Mincore => Signature {arguments:&[ArgKind::Mapped,ArgKind::Int,ArgKind::Int,ArgKind::ByteSlice {mutable:true}],result:ResultKind::Int},
+            Mlock|Munlock|FutexWake => Signature {arguments:&[ArgKind::Mapped,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            Mlock2 => Signature {arguments:&[ArgKind::Mapped,ArgKind::Int,ArgKind::Int,ArgKind::Bool],result:ResultKind::Int},
+            ScopedExecute {..} => Signature {arguments:&[ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
+            ScopedRun {..} => Signature {arguments:&[ArgKind::ScopedWord,ArgKind::Int],result:ResultKind::Int},
+            ScopedWordCreate => Signature {arguments:&[ArgKind::Int,ArgKind::Slice],result:ResultKind::ScopedWord},
+            ScopedWordDrop => Signature {arguments:&[ArgKind::ScopedWord,ArgKind::Slice],result:ResultKind::ScopedWord},
+            ScopedWordLoad => Signature {arguments:&[ArgKind::ScopedWordAccess],result:ResultKind::Int},
+            ScopedWordStore|ScopedWordWait|ScopedWordWake => Signature {arguments:&[ArgKind::ScopedWordAccess,ArgKind::Int],result:ResultKind::Int},
+            ScopedWordCas => Signature {arguments:&[ArgKind::ScopedWordAccess,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             BufWrite | AtomicStore => Signature {arguments:&[ArgKind::Owned,ArgKind::Int,ArgKind::Int],result:ResultKind::Void},
             BufRead | AtomicFetchAdd => Signature {arguments:&[ArgKind::Owned,ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             BufLen => Signature {arguments:&[ArgKind::Owned],result:ResultKind::Int},
@@ -548,13 +815,260 @@ impl ArgKind {
             Self::Int=>t.is_int()||matches!(t,Type::Enum(_)),Self::Bool=>matches!(t,Type::Bool),Self::Float=>t.is_float(),
             Self::Str=>matches!(t,Type::Str),Self::Array=>matches!(t,Type::Array(..)),
             Self::ByteSlice {mutable:write}=>matches!(t,Type::Slice {elem,mutable} if matches!(elem.as_ref(),Type::BitInt {signed:false,bits:8}) && (!write||*mutable)),
-            Self::Owned=>matches!(t,Type::OwnedBuf),Self::Mapped=>matches!(t,Type::MappedPages),Self::PageAccess=>matches!(t,Type::Enum(name) if name=="PageAccess"),Self::PageAdvice=>matches!(t,Type::Enum(name) if name=="PageAdvice"),Self::Slice=>matches!(t,Type::Slice {..}),
+            Self::Owned=>matches!(t,Type::OwnedBuf),Self::Mapped=>matches!(t,Type::MappedPages),Self::ScopedWord=>matches!(t,Type::ScopedFutexWord),Self::ScopedWordAccess=>matches!(t,Type::ScopedFutexWord|Type::ScopedFutexParticipant),Self::PageAccess=>matches!(t,Type::Enum(name) if name=="PageAccess"),Self::PageAdvice=>matches!(t,Type::Enum(name) if name=="PageAdvice"),Self::Slice=>matches!(t,Type::Slice {..}),
             Self::Device=>matches!(t,Type::DeviceCap(_)),Self::Irq=>matches!(t,Type::IrqCap(_)),Self::Dma=>matches!(t,Type::DmaBuf),Self::Flight=>matches!(t,Type::DmaInFlight),
             Self::Any=>true,Self::ArrayOrSlice=>matches!(t,Type::Array(..)|Type::Slice {..}),
             Self::Word=>t.is_int()||t.is_float()||matches!(t,Type::Bool|Type::Enum(_)),
             Self::FatPtr=>matches!(t,Type::Str|Type::Slice {..}|Type::Ref(_)),Self::Hashable=>t.is_int()||matches!(t,Type::Str),
             Self::Sret=>matches!(t,Type::Sret(_)),Self::Ref=>matches!(t,Type::Ref(_)),
             Self::Sized=>matches!(t,Type::Str|Type::Slice {..}|Type::Array(..)|Type::OwnedBuf|Type::MappedPages),
+        }
+    }
+}
+
+/// Width/ABI contract for a scalar group member. Every operand and the result
+/// is one 64-bit two's-complement `int` word. Narrow `BitInt` values are not
+/// width-checked by the verifier today; see `benchmarks/p1_schemas_scalar.md`.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum WordAbi { Int64 }
+
+/// Complete explicit schema for the scalar arithmetic/bit group (P1, first slice).
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub struct ScalarSchema {
+    pub operands: &'static [ArgKind],
+    pub result: ResultKind,
+    pub pure: bool,
+    pub width: WordAbi,
+}
+
+/// Members of the first P1 slice. Anything not listed has no scalar schema.
+pub(crate) const SCALAR_GROUP: &[StdFn] = &[
+    StdFn::Min, StdFn::Max, StdFn::Pow, StdFn::Gcd, StdFn::Lcm, StdFn::DivCeil,
+    StdFn::WrappingAdd, StdFn::WrappingMul, StdFn::SaturatingAdd, StdFn::SaturatingSub,
+    StdFn::Rotl, StdFn::Rotr, StdFn::BitGet, StdFn::BitSet, StdFn::BitClear, StdFn::BitToggle,
+];
+
+impl StdFn {
+    /// Fail-closed: `None` means the variant has no explicit scalar schema.
+    pub fn scalar_schema(self) -> Option<ScalarSchema> {
+        if !SCALAR_GROUP.contains(&self) { return None; }
+        Some(ScalarSchema {
+            operands: &[ArgKind::Int, ArgKind::Int],
+            result: ResultKind::Int,
+            pure: self.is_pure(),
+            width: WordAbi::Int64,
+        })
+    }
+}
+
+#[cfg(test)]
+mod scalar_schema_tests {
+    use super::*;
+    use crate::ast::*;
+
+    fn base() -> CompiledProgram {
+        crate::compile_to_sir_with_tier("fn main() -> int { return 0 }", OptTier::O0).unwrap()
+    }
+    fn call(p: &CompiledProgram, func: StdFn, args: Vec<SirExpr>) -> Result<(), crate::diag::Diagnostic> {
+        let mut p = p.clone();
+        p.funcs[0].body.insert(0, SirStmt::Expr(SirExpr::StdCall { func, args }));
+        crate::sir_verify::verify_program(&p).map(|_| ())
+    }
+
+    #[test]
+    fn scalar_group_schema_is_total_pure_and_matches_arity_and_signature() {
+        assert_eq!(SCALAR_GROUP.len(), 16);
+        for &func in SCALAR_GROUP {
+            let s = func.scalar_schema().unwrap_or_else(|| panic!("{func:?} lacks schema"));
+            assert_eq!(s.operands.len(), 2, "{func:?}");
+            assert!(func.sir_arity().accepts(2), "{func:?}");
+            assert_eq!(s.operands, func.signature().arguments, "{func:?}");
+            assert_eq!(s.result, func.signature().result, "{func:?}");
+            assert!(s.pure, "{func:?} must be pure");
+            assert_eq!(s.width, WordAbi::Int64);
+        }
+    }
+
+    #[test]
+    fn scalar_group_fail_closed_for_non_members() {
+        assert!(StdFn::Abs.scalar_schema().is_none());
+        assert!(StdFn::Clamp.scalar_schema().is_none());
+        assert!(StdFn::Popcnt.scalar_schema().is_none());
+    }
+
+    #[test]
+    fn scalar_group_positive_int_calls_verify() {
+        let p = base();
+        for &func in SCALAR_GROUP {
+            call(&p, func, vec![SirExpr::Int(7), SirExpr::Int(3)])
+                .unwrap_or_else(|e| panic!("{func:?} int operands rejected: {e:?}"));
+        }
+    }
+
+    #[test]
+    fn scalar_group_rejects_bool_operand() {
+        let p = base();
+        for &func in SCALAR_GROUP {
+            for pos in 0..2 {
+                let mut a = vec![SirExpr::Int(7), SirExpr::Int(3)];
+                a[pos] = SirExpr::Bool(true);
+                assert_eq!(call(&p, func, a).unwrap_err().code, "E0901", "{func:?} arg {pos}");
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_group_rejects_str_and_float_operands() {
+        let p = base();
+        for &func in SCALAR_GROUP {
+            assert_eq!(call(&p, func, vec![SirExpr::StrId(0), SirExpr::Int(3)]).unwrap_err().code, "E0901", "{func:?} str");
+            assert_eq!(call(&p, func, vec![SirExpr::FloatBits(0), SirExpr::Int(3)]).unwrap_err().code, "E0901", "{func:?} float");
+        }
+    }
+
+    #[test]
+    fn scalar_group_rejects_wrong_arity() {
+        let p = base();
+        for &func in SCALAR_GROUP {
+            for n in [0usize, 1, 3] {
+                assert_eq!(call(&p, func, vec![SirExpr::Int(1); n]).unwrap_err().code, "E0901", "{func:?}/{n}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod narrow_width_tests {
+    use super::*;
+    use crate::ast::*;
+
+    /// Rotl/Rotr/Min/Max lower to dedicated SIR nodes; every other member is a StdCall.
+    fn expr_for(func: StdFn, mut args: Vec<SirExpr>) -> SirExpr {
+        let b = args.pop().unwrap();
+        let a = args.pop().unwrap();
+        match func {
+            StdFn::Rotl => SirExpr::Rotl(Box::new(a), Box::new(b)),
+            StdFn::Rotr => SirExpr::Rotr(Box::new(a), Box::new(b)),
+            StdFn::Min => SirExpr::Min(Box::new(a), Box::new(b)),
+            StdFn::Max => SirExpr::Max(Box::new(a), Box::new(b)),
+            _ => { args.push(a); args.push(b); SirExpr::StdCall { func, args } }
+        }
+    }
+    fn with_local(ty: Type) -> (CompiledProgram, usize) {
+        let mut p = crate::compile_to_sir_with_tier("fn main() -> int { return 0 }", OptTier::O0).unwrap();
+        let slot = p.funcs[0].locals.len();
+        p.funcs[0].locals.push(LocalSlot { name: "w".into(), ty, qword_count: 1 });
+        (p, slot)
+    }
+    /// Returns the verifier result for `func(args)` evaluated as a statement in `main`.
+    fn check(p: &CompiledProgram, init_slot: Option<usize>, func: StdFn, args: Vec<SirExpr>) -> Result<(), crate::diag::Diagnostic> {
+        let mut q = p.clone();
+        q.funcs[0].body.insert(0, SirStmt::Expr(expr_for(func, args)));
+        if let Some(slot) = init_slot {
+            q.funcs[0].body.insert(0, SirStmt::Let { slot, init: SirExpr::Int(5) });
+        }
+        crate::sir_verify::verify_program(&q).map(|_| ())
+    }
+
+    #[test]
+    fn narrow_bitint_operands_are_rejected_for_every_group_member() {
+        for (signed, bits) in [(false, 8u8), (false, 32), (true, 32), (false, 64), (true, 64)] {
+            let (p, slot) = with_local(Type::BitInt { signed, bits });
+            for &func in SCALAR_GROUP {
+                for pos in 0..2 {
+                    let mut a = vec![SirExpr::Int(7), SirExpr::Int(3)];
+                    a[pos] = SirExpr::Var(slot);
+                    let e = check(&p, None, func, a).unwrap_err();
+                    assert_eq!(e.code, "E0901", "{func:?} u{bits} arg {pos}");
+                    assert!(e.title.contains("BitInt operand is unsupported"), "{func:?} u{bits}: {}", e.title);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn normalized_bitint_read_is_accepted_for_every_group_member() {
+        // Shapes produced by `@int_cast(int, x)` for a narrow local: unsigned mask
+        // and signed sign-extension pair. Both are int-typed for the gate.
+        let (p, slot) = with_local(Type::BitInt { signed: false, bits: 8 });
+        let mask = SirExpr::Binary {
+            op: BinOp::BitAnd,
+            lhs: Box::new(SirExpr::Var(slot)),
+            rhs: Box::new(SirExpr::Int(255)),
+            lhs_iv: Interval::full_i64(),
+            rhs_iv: Interval::exact(255),
+        };
+        let (ps, sslot) = with_local(Type::BitInt { signed: true, bits: 32 });
+        let sh = |x: SirExpr| SirExpr::Binary {
+            op: BinOp::Shr,
+            lhs: Box::new(SirExpr::Binary {
+                op: BinOp::Shl,
+                lhs: Box::new(x),
+                rhs: Box::new(SirExpr::Int(32)),
+                lhs_iv: Interval::full_i64(),
+                rhs_iv: Interval::exact(32),
+            }),
+            rhs: Box::new(SirExpr::Int(32)),
+            lhs_iv: Interval::full_i64(),
+            rhs_iv: Interval::exact(32),
+        };
+        for &func in SCALAR_GROUP {
+            check(&p, Some(slot), func, vec![mask.clone(), SirExpr::Int(3)])
+                .unwrap_or_else(|e| panic!("{func:?} unsigned mask rejected: {e:?}"));
+            check(&ps, Some(sslot), func, vec![sh(SirExpr::Var(sslot)), SirExpr::Int(3)])
+                .unwrap_or_else(|e| panic!("{func:?} signed shift pair rejected: {e:?}"));
+        }
+    }
+
+    #[test]
+    fn int_cast_programs_verify_at_every_tier_for_narrow_widths() {
+        for tier in [OptTier::O0, OptTier::O1, OptTier::O2, OptTier::O3] {
+            let src = "fn g(a: u8, b: i32) -> int { return @wrap_mul(@int_cast(int, a), 7) + @wrap_add(@int_cast(int, b), 1) }\nfn main() -> int { return g(200, -5) }\n";
+            crate::compile_to_sir_with_tier(src, tier)
+                .unwrap_or_else(|e| panic!("u8/i32 via int_cast rejected at {tier:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn full_width_bitint_operands_are_rejected_without_int_cast() {
+        for signed in [true, false] {
+            let (p, slot) = with_local(Type::BitInt { signed, bits: 64 });
+            for &func in SCALAR_GROUP {
+                let e = check(&p, Some(slot), func, vec![SirExpr::Var(slot), SirExpr::Int(3)])
+                    .unwrap_err();
+                assert_eq!(e.code, "E0901", "{func:?} signed={signed}");
+            }
+        }
+    }
+
+    #[test]
+    fn constant_narrow_operand_is_rejected_before_fold() {
+        // R1: the literal is folded by the frontend before SIR; the rejection
+        // happens at the call site, so the 64-bit result 300 is never produced.
+        let src = "fn main() -> int {\n    let a: u8 = 200\n    return @wrap_add(a, 100)\n}\n";
+        for tier in [OptTier::O0, OptTier::O2] {
+            let err = crate::compile_to_sir_with_tier(src, tier)
+                .err()
+                .unwrap_or_else(|| panic!("constant u8 operand folded at {tier:?}"));
+            assert!(err.contains("E0901") && err.contains("BitInt operand is unsupported"), "{err}");
+        }
+    }
+
+    #[test]
+    fn narrow_probe_programs_from_width_audit_are_rejected() {
+        // Parameter path: the call survives into SIR, so the verifier gate sees it.
+        // Constant-literal operands are folded by the frontend before SIR (residual R1,
+        // benchmarks/p1_schemas_scalar.md).
+        for expr in [
+            "std.math.wrapping_add(a, b)",
+            "std.math.saturating_sub(b, a)",
+            "std.bits.rotl(a, 3)",
+            "std.math.wrapping_mul(a, b)",
+        ] {
+            let src = format!("fn g(a: u8, b: u8) -> int {{\n    return {expr}\n}}\nfn main() -> int {{\n    return g(200, 100)\n}}\n");
+            let err = crate::compile_to_sir_with_tier(&src, OptTier::O0).err()
+                .unwrap_or_else(|| panic!("`{expr}` with u8 operands must be rejected"));
+            assert!(err.contains("BitInt operand is unsupported"), "`{expr}`: {err}");
         }
     }
 }

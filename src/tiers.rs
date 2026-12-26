@@ -16,6 +16,9 @@ use crate::cpu::CpuFeatures;
 
 // Hashes select buckets only. Exact inputs remain authoritative, including
 // layouts and every CPU field. This cache contains candidates, not proof receipts.
+// Bump policy: the cache lives only in process memory and is never written to
+// disk, so a bump is not needed today. It IS required for any change to the key's
+// field set or to pass semantics, and becomes critical once a persistent cache exists.
 const CACHE_SCHEMA: u32 = 2;
 #[derive(Default)]
 struct FunctionCache {
@@ -37,6 +40,9 @@ impl FunctionCache {
             e.tier==tier && e.cpu==*cpu && e.structs==structs && e.input==*input)
             .map(|e|(e.output.clone(),e.report.clone()))
     }
+    /// Bounded at 2048 entries with no eviction. Past the bound, inserts are
+    /// dropped silently: this costs only a future miss. The caller always
+    /// returns the freshly computed function, so a refusal never changes output.
     fn insert(&mut self, hash:u64, entry:CacheEntry) {
         if self.entries>=2048 { return; }
         self.buckets.entry(hash).or_default().push(entry);
@@ -63,6 +69,15 @@ fn fnv1a_hash_func(func:&SirFunc, structs:&[StructDef], tier:OptTier, cpu:&CpuFe
     h.finish()
 }
 
+// This is a second, independently bounded operation scan after mandatory SIR
+// verification. It rejects nested reserved metadata and forged calls even
+// without direct nominal metadata; it does not authorize any candidate or
+// prove optimizer preservation.
+fn reject_scoped_optimization(prog:&CompiledProgram)->Result<(),crate::diag::Diagnostic> {
+    crate::sir_scope_confinement::reject_optimizer_operations(prog,
+        crate::sir_verify::VerificationLimits::default().max_nodes)
+}
+
 pub fn optimize_program_with_tier(
     prog: &mut CompiledProgram,
     tier: OptTier,
@@ -71,6 +86,16 @@ pub fn optimize_program_with_tier(
 ) -> Result<SuperoptReport, crate::diag::Diagnostic> {
     crate::sir_verify::verify_program(prog)?;
     let mut total_report = std::mem::take(&mut prog.report);
+    // A program that passes mandatory verification but still trips the
+    // independent scoped fence contains reserved metadata or operations.
+    // Preserve it by identity at every tier: no transformation, cache
+    // insert, inlining or string/symbol rewrite may touch the snapshot, so
+    // worker binding and effect ordering survive by construction. Forged
+    // SIR never reaches this branch — verification already rejected it.
+    if reject_scoped_optimization(prog).is_err() {
+        prog.report = total_report.clone();
+        return Ok(total_report);
+    }
     if tier == OptTier::O0 {
         prog.report = total_report.clone();
         return Ok(total_report);
@@ -236,6 +261,14 @@ fn optimize_single_function_cached(
     tier: OptTier,
     cpu: &CpuFeatures,
 ) -> (SirFunc, SuperoptReport, bool) {
+    // Neither cache identity nor the function passes model a symbolic scoped
+    // worker binding and its program-wide lifetime. Preserve a direct owner or
+    // participant function without looking it up, transforming it, or
+    // caching it. This is defense in depth, not an enabling verifier; earlier
+    // and later program-wide phases remain outside this guard.
+    if crate::sir_scope_confinement::has_direct_capability(&func) {
+        return (func,SuperoptReport::default(),false);
+    }
     let key = fnv1a_hash_func(&func, structs, tier, cpu);
     if let Ok(guard) = INCREMENTAL_FUNC_CACHE.lock() {
         if let Some(map) = guard.as_ref() {
@@ -400,6 +433,78 @@ mod cache_regressions {
             cpu:cpu.clone(),output:f.clone(),report:SuperoptReport::default() }
     }
     #[test]
+    fn separate_scoped_optimizer_fence_rejects_before_any_mutation() {
+        let mut p=crate::compile_to_sir_with_tier("fn main()->int{return 7}",OptTier::O0).unwrap();
+        p.funcs[0].locals.push(crate::ast::LocalSlot {name:"owner".into(),
+            ty:crate::ast::Type::ScopedFutexWord,qword_count:1});
+        let before=p.funcs.clone();
+        // The independent optimizer fence still rejects the reserved type;
+        // mandatory verification now admits the inert owner local (bounded
+        // owner form), so optimization succeeds only as the identity
+        // preservation path — never by mutating the snapshot.
+        assert_eq!(reject_scoped_optimization(&p).unwrap_err().code,"E0901");
+        for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {
+            let mut candidate=p.clone();
+            optimize_program_with_tier(&mut candidate,tier,&CpuFeatures::baseline(),None)
+                .unwrap_or_else(|e|panic!("{tier:?}: reserved metadata must take the identity path: {e:?}"));
+            assert_eq!(candidate.funcs,before);
+        }
+        p.funcs[0].locals.pop();
+        assert!(reject_scoped_optimization(&p).is_ok());
+        // Even forged nested metadata with no direct capability is stopped by
+        // the separate fence, independently of mandatory layout rejection.
+        p.funcs[0].locals.push(crate::ast::LocalSlot {name:"nested".into(),
+            ty:crate::ast::Type::Array(Box::new(crate::ast::Type::ScopedFutexParticipant),1),qword_count:1});
+        assert_eq!(reject_scoped_optimization(&p).unwrap_err().code,"E0901");
+        let before=p.funcs.clone();
+        for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {
+            let mut candidate=p.clone();
+            assert_eq!(optimize_program_with_tier(&mut candidate,tier,&CpuFeatures::baseline(),None).unwrap_err().code,"E0901");
+            assert_eq!(candidate.funcs,before);
+        }
+        p.funcs[0].locals.pop();
+        // The independent fence also catches malformed operation-only SIR,
+        // rather than relying on a worker or owner type to be present.
+        p.funcs[0].body=vec![crate::ast::SirStmt::Return(Some(crate::ast::SirExpr::StdCall {
+            func:crate::stdlib::StdFn::ScopedExecute {worker:0},args:vec![]}))];
+        let before=p.funcs.clone();
+        assert_eq!(reject_scoped_optimization(&p).unwrap_err().code,"E0901");
+        for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {
+            let mut candidate=p.clone();
+            assert_eq!(optimize_program_with_tier(&mut candidate,tier,&CpuFeatures::baseline(),None).unwrap_err().code,"E0901");
+            assert_eq!(candidate.funcs,before);
+        }
+    }
+    #[test]
+    fn scoped_functions_bypass_cache_and_function_optimization_at_every_tier() {
+        use crate::ast::{LocalSlot,SirExpr,SirStmt,Type};
+        let cpu=CpuFeatures::baseline();
+        for (case,ty) in [(0,Type::ScopedFutexWord),(1,Type::ScopedFutexParticipant),(2,Type::ScopedFutexParticipant)] {
+            let mut f=input();f.name=format!("scoped_cache_guard_{case}");
+            match case {
+                0=>f.locals.push(LocalSlot {name:"owner".into(),ty,qword_count:1}),
+                1=>f.params.push(("participant".into(),ty,0)),
+                _=>f.ret_ty=ty,
+            }
+            for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {
+                // Even a pre-existing cache entry with an incorrect output may
+                // not be consulted for a scoped function.
+                let mut stale=entry(&f,&[],&cpu);stale.tier=tier;
+                stale.output.body=vec![SirStmt::Return(Some(SirExpr::Int(19)))];
+                let key=fnv1a_hash_func(&f,&[],tier,&cpu);
+                {
+                    let mut guard=INCREMENTAL_FUNC_CACHE.lock().unwrap();
+                    guard.get_or_insert_with(FunctionCache::default).insert(key,stale);
+                }
+                for _ in 0..2 {
+                    let (out,_,hit)=optimize_single_function_cached(f.clone(),&[],tier,&cpu);
+                    assert!(!hit,"case={case} tier={tier:?}");
+                    assert_eq!(out,f,"case={case} tier={tier:?}");
+                }
+            }
+        }
+    }
+    #[test]
     fn collisions_never_substitute_another_input() {
         let a=input(); let mut b=a.clone();
         b.body=vec![crate::ast::SirStmt::Return(Some(crate::ast::SirExpr::Int(19)))];
@@ -429,6 +534,44 @@ mod cache_regressions {
         check_bits!(is_native,sse4_2,popcnt,lzcnt,bmi1,bmi2,avx2,fma,avx512f,
             avx512vl,avx512dq,avx512bw,avx512_vpopcntdq,movbe,adx,erms);
         assert!(cache.lookup(1,&f,&[layout],OptTier::O2,&cpu).is_some());
+    }
+    #[test]
+    fn string_cpu_fields_are_exact_dependencies() {
+        let f=input(); let cpu=CpuFeatures::baseline(); let mut cache=FunctionCache::default();
+        cache.insert(1,entry(&f,&[],&cpu));
+        assert!(cache.lookup(1,&f,&[],OptTier::O2,&cpu).is_some());
+        // Each string field flipped alone: exact lookup and key hash must both see it.
+        let mut p=cpu.clone(); p.profile_name.push('!');
+        let mut m=cpu.clone(); m.model_name.push('!');
+        let mut v=cpu.clone(); v.vendor.push('!');
+        // Boundary shift: one byte moved from profile_name into model_name must still differ.
+        let mut s=cpu.clone(); let c=s.profile_name.pop().unwrap(); s.model_name.insert(0,c);
+        for (label,other) in [("profile_name",p),("model_name",m),("vendor",v),("boundary_shift",s)] {
+            assert!(cache.lookup(1,&f,&[],OptTier::O2,&other).is_none(),"{label}");
+            assert_ne!(fnv1a_hash_func(&f,&[],OptTier::O2,&cpu),fnv1a_hash_func(&f,&[],OptTier::O2,&other),"{label}");
+        }
+    }
+    #[test]
+    fn span_is_a_conservative_key_component() {
+        // Span is part of SirFunc's derived Hash and PartialEq. A span-only change is a
+        // false miss (recomputed), never a wrong hit.
+        let f=input(); let cpu=CpuFeatures::baseline(); let mut cache=FunctionCache::default();
+        cache.insert(1,entry(&f,&[],&cpu));
+        let mut moved=f.clone(); moved.span=crate::span::Span::new(5,9);
+        assert_ne!(f.span,moved.span);
+        assert!(cache.lookup(1,&moved,&[],OptTier::O2,&cpu).is_none());
+        assert_ne!(fnv1a_hash_func(&f,&[],OptTier::O2,&cpu),fnv1a_hash_func(&moved,&[],OptTier::O2,&cpu));
+    }
+    #[test]
+    fn insert_is_bounded_and_refusal_is_only_a_miss() {
+        let f=input(); let cpu=CpuFeatures::baseline(); let mut cache=FunctionCache::default();
+        for i in 0..2048u64 { cache.insert(i,entry(&f,&[],&cpu)); }
+        assert_eq!(cache.entries,2048);
+        let mut extra=f.clone(); extra.name="overflow".into();
+        cache.insert(9999,entry(&extra,&[],&cpu));
+        assert_eq!(cache.entries,2048);
+        assert!(cache.lookup(9999,&extra,&[],OptTier::O2,&cpu).is_none());
+        assert!(cache.lookup(0,&f,&[],OptTier::O2,&cpu).is_some());
     }
 }
 

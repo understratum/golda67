@@ -31,6 +31,7 @@ pub mod scev;
 pub mod span;
 pub mod sir_verify;
 mod sir_layout;
+mod sir_scope_confinement;
 mod sir_init;
 mod sir_lifetime;
 mod sir_descriptors;
@@ -59,6 +60,7 @@ mod sir_effects;
 mod sir_param_contracts;
 mod sir_regions;
 mod sir_ranges;
+pub mod typed_ids;
 pub mod verified;
 pub mod checked_arena;
 pub mod reference_eval;
@@ -103,6 +105,9 @@ pub struct BuildArtifact {
     pub cpu: CpuFeatures,
     pub tier: OptTier,
     pub compile_duration: Duration,
+    /// VerificationStats of the final program, taken from the verified
+    /// revision that gated emission (no repeat verification is performed).
+    pub verification_stats: sir_verify::VerificationStats,
 }
 
 /// Compiles Golda source text into a standalone portable `x86-64` Linux ELF64, Windows PE32+,
@@ -147,6 +152,7 @@ pub fn compile_source_with_symbols(
     let _ = tiers::optimize_program_with_tier(&mut program, tier, &cpu, pgo_weights)?;
     let revision=verified::VerifiedRevision::new(program)?;
     let verified=revision.borrowed().for_target(target)?;
+    let verification_stats=verified.stats();
 
     let bytes = match target {
         TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64 | TargetOs::BareMetalX86_64 => {
@@ -163,6 +169,7 @@ pub fn compile_source_with_symbols(
         cpu,
         tier,
         compile_duration,
+        verification_stats,
     })
 }
 
@@ -564,6 +571,7 @@ pub fn compile_tests_source(
         .compile_unoptimized()?;
     let _ = tiers::optimize_program_with_tier(&mut program, tier, &cpu, None)?;
     let verified=verified::VerifiedProgram::new(&program)?.for_target(target)?;
+    let verification_stats=verified.stats();
     let bytes = match target {
         TargetOs::LinuxX86_64 | TargetOs::WindowsX86_64 | TargetOs::BareMetalX86_64 => {
             CodegenX86_64::emit_verified(&verified, &cpu, false, tier == OptTier::O0)?
@@ -578,6 +586,7 @@ pub fn compile_tests_source(
         cpu,
         tier,
         compile_duration,
+        verification_stats,
     })
 }
 

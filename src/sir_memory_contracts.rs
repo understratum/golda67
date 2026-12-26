@@ -683,6 +683,13 @@ impl Run<'_,'_,'_>{
                     for input in &args {self.read(g.f,state,*input,None,None,check)?;}
                     Argument::default()
                 },
+                StdFn::HostSymlink|StdFn::HostLinkat=>{
+                    // Only the byte-path strings are memory inputs; dirfd and
+                    // flag integers carry no descriptor.
+                    self.read(g.f,state,args[0],None,None,check)?;
+                    self.read(g.f,state,args[1],None,None,check)?;
+                    Argument::default()
+                },
                 StdFn::HostPollMany=>{
                     let target=args[0];let Some(d)=target.descriptor else{return Ok(None);};
                     if check {
@@ -693,28 +700,131 @@ impl Run<'_,'_,'_>{
                     self.store_payload(state,target,None,None,Argument::default(),false);
                     Argument::default()
                 },
-                StdFn::HostRun=>{
-                    let input=args[1];let Some(d)=input.descriptor else{return Ok(None);};
+                StdFn::HostGetcwd|StdFn::HostUname|StdFn::HostGetcpu|StdFn::HostSysinfo|StdFn::HostTimes=>{
+                    let target=args[0];let Some(d)=target.descriptor else{return Ok(None);};
+                    if check {
+                        d.access(1,true).map_err(|m|err(g.f,m))?;
+                        if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"host output requires u8 kernel-layout bytes"));}
+                    }
+                    self.read(g.f,state,target,None,None,check)?;
+                    self.store_payload(state,target,None,None,Argument::default(),false);
+                    Argument::default()
+                },
+                StdFn::HostRun|StdFn::HostRunAt=>{
+                    // run: argv at args[1] with the path at args[0];
+                    // run_at: dirfd scalar at args[0] (not a memory input),
+                    // path at args[1], argv at args[2].
+                    let input=if matches!(func,StdFn::HostRunAt){args[2]}else{args[1]};
+                    let Some(d)=input.descriptor else{return Ok(None);};
                     if check {d.access(1,false).map_err(|m|err(g.f,m))?;if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"host run requires u8 argv encoding"));}}
-                    self.read(g.f,state,a,None,None,check)?;
+                    if matches!(func,StdFn::HostRun){self.read(g.f,state,a,None,None,check)?;}
                     self.read(g.f,state,input,None,None,check)?;
                     Argument::default()
                 },
-                StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostLstat|StdFn::HostReadDir|StdFn::HostRead|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv=>{
+                StdFn::HostUtimensat=>{
+                    // Path bytes at args[1] and the packed times record at
+                    // args[2] are the two memory views this call consumes.
+                    let path=args[1];let Some(d)=path.descriptor else{return Ok(None);};
+                    if check {d.access(1,false).map_err(|m|err(g.f,m))?;if d.encoding!=crate::sir_descriptors::Encoding::Bytes{return Err(err(g.f,"utimensat path encoding mismatch"));}}
+                    self.read(g.f,state,path,None,None,check)?;
+                    let times=args[2];let Some(d)=times.descriptor else{return Ok(None);};
+                    if check {d.access(1,false).map_err(|m|err(g.f,m))?;if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"utimensat times require u8 kernel-layout bytes"));}}
+                    self.read(g.f,state,times,None,None,check)?;
+                    Argument::default()
+                },
+                StdFn::HostUtime|StdFn::HostUtimes|StdFn::HostFutimesat|StdFn::HostOpenat2=>{
+                    // Byte-path inputs: utime/utimes lead with the path at
+                    // args[0]; futimesat and openat2 pass dirfd first, so the
+                    // path sits at args[1]. The scalar seconds/usec/flags/
+                    // resolve words carry no memory descriptor.
+                    let path=if matches!(func,StdFn::HostUtime|StdFn::HostUtimes){args[0]}else{args[1]};
+                    self.read(g.f,state,path,None,None,check)?;
+                    Argument::default()
+                },
+                StdFn::HostXattrGet|StdFn::HostXattrSet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostLstat|StdFn::HostReadlink|StdFn::HostGetrandom|StdFn::HostSchedGetparam|StdFn::HostSchedRrGetInterval|StdFn::HostSchedGetattr|StdFn::HostCapget|StdFn::HostResIds|StdFn::HostGroups|StdFn::HostRlimit|StdFn::HostRusage|StdFn::HostReadDir|StdFn::HostReadv2|StdFn::HostPread|StdFn::HostRead|StdFn::HostWritev2|StdFn::HostPwrite|StdFn::HostPwritev|StdFn::HostPreadv|StdFn::HostPwritev2|StdFn::HostPreadv2|StdFn::HostVmsplice|StdFn::HostWrite|StdFn::HostSocketSend|StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostEpollPwait2|StdFn::HostTimerfdGettime|StdFn::HostClockRes|StdFn::HostStatx|StdFn::HostFstatat|StdFn::HostStatfs|StdFn::HostFstatfs=>{
                     let target=args[1];let Some(d)=target.descriptor else{return Ok(None);};
                     if check {
-                        d.access(1,matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv)).map_err(|m|err(g.f,m))?;
-                        if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"host bulk I/O requires u8 encoding"));}
+                        d.access(1,matches!(func,StdFn::HostReadv2|StdFn::HostPread|StdFn::HostPreadv|StdFn::HostPreadv2|StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostReadlink|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostEpollPwait2|StdFn::HostTimerfdGettime|StdFn::HostGetrandom|StdFn::HostSchedGetparam|StdFn::HostSchedRrGetInterval|StdFn::HostSchedGetattr|StdFn::HostCapget|StdFn::HostClockRes|StdFn::HostResIds|StdFn::HostGroups|StdFn::HostRlimit|StdFn::HostRusage|StdFn::HostStatx|StdFn::HostFstatat|StdFn::HostStatfs|StdFn::HostFstatfs)).map_err(|m|err(g.f,m))?;                        if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"host bulk I/O requires u8 encoding"));}
                     }
-                    if matches!(func,StdFn::HostLstat|StdFn::HostXattrGet|StdFn::HostXattrSet) {self.read(g.f,state,a,None,None,check)?;}
+                    if matches!(func,StdFn::HostLstat|StdFn::HostReadlink|StdFn::HostXattrGet|StdFn::HostXattrSet) {self.read(g.f,state,a,None,None,check)?;}
+                    if matches!(func,StdFn::HostReadv2|StdFn::HostWritev2|StdFn::HostPreadv|StdFn::HostPwritev|StdFn::HostPreadv2|StdFn::HostPwritev2) {
+                        let second=args[2];let Some(d)=second.descriptor else{return Ok(None);};
+                        if check {d.access(1,matches!(func,StdFn::HostReadv2|StdFn::HostPreadv|StdFn::HostPreadv2)).map_err(|m|err(g.f,m))?;if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"vectored I/O requires u8 encoding"));}}
+                        self.read(g.f,state,second,None,None,check)?;
+                        if matches!(func,StdFn::HostReadv2|StdFn::HostPreadv|StdFn::HostPreadv2) {self.store_payload(state,second,None,None,Argument::default(),false);}
+                    }
                     if matches!(func,StdFn::HostSocketSendTo|StdFn::HostSocketRecvFrom) {
                         let addr=args[4];let Some(d)=addr.descriptor else{return Ok(None);};
                         if check {d.access(1,*func==StdFn::HostSocketRecvFrom).map_err(|m|err(g.f,m))?;if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"socket address requires u8 encoding"));}}
                         self.read(g.f,state,addr,None,None,check)?;
                         if *func==StdFn::HostSocketRecvFrom {self.store_payload(state,addr,None,None,Argument::default(),false);}
                     }
+                    if matches!(func,StdFn::HostEpollPwait|StdFn::HostEpollPwait2) {
+                        let sigset=args[3];let Some(d)=sigset.descriptor else{return Ok(None);};
+                        if check {d.access(1,false).map_err(|m|err(g.f,m))?;if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"epoll signal set requires u8 encoding"));}}
+                        self.read(g.f,state,sigset,None,None,check)?;
+                    }
                     self.read(g.f,state,target,None,None,check)?;
-                    if matches!(func,StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv) {self.store_payload(state,target,None,None,Argument::default(),false);}
+                    if matches!(func,StdFn::HostReadv2|StdFn::HostPread|StdFn::HostPreadv|StdFn::HostPreadv2|StdFn::HostRead|StdFn::HostReadDir|StdFn::HostLstat|StdFn::HostReadlink|StdFn::HostXattrGet|StdFn::HostXattrList|StdFn::HostClockRead|StdFn::HostFstat|StdFn::HostSocketLocal|StdFn::HostSocketPeer|StdFn::HostSocketRecvFrom|StdFn::HostSocketRecv|StdFn::HostEpollWait|StdFn::HostEpollPwait|StdFn::HostEpollPwait2|StdFn::HostTimerfdGettime|StdFn::HostGetrandom|StdFn::HostSchedGetparam|StdFn::HostSchedRrGetInterval|StdFn::HostSchedGetattr|StdFn::HostCapget|StdFn::HostClockRes|StdFn::HostResIds|StdFn::HostGroups|StdFn::HostRlimit|StdFn::HostRusage|StdFn::HostStatx|StdFn::HostFstatat|StdFn::HostStatfs|StdFn::HostFstatfs) {self.store_payload(state,target,None,None,Argument::default(),false);}
+                    Argument::default()
+                },
+                StdFn::HostXattrPathGet|StdFn::HostXattrLpathGet|StdFn::HostXattrPathSet|StdFn::HostXattrLpathSet|StdFn::HostXattrPathList|StdFn::HostXattrLpathList|StdFn::HostXattrPathRemove|StdFn::HostXattrLpathRemove=>{
+                    // Path xattrs: args[0]=path Str loan; name-bearing forms
+                    // (get/set/remove) also loan args[1] as a Str. The value
+                    // buffer is args[2] for get/set and args[1] for list;
+                    // get/list publish into it, set only reads it.
+                    self.read(g.f,state,a,None,None,check)?;
+                    let writable=matches!(func,StdFn::HostXattrPathGet|StdFn::HostXattrLpathGet|StdFn::HostXattrPathList|StdFn::HostXattrLpathList);
+                    if !matches!(func,StdFn::HostXattrPathList|StdFn::HostXattrLpathList) {self.read(g.f,state,args[1],None,None,check)?;}
+                    if !matches!(func,StdFn::HostXattrPathRemove|StdFn::HostXattrLpathRemove) {
+                        let target=if matches!(func,StdFn::HostXattrPathList|StdFn::HostXattrLpathList) {args[1]} else {args[2]};
+                        let Some(d)=target.descriptor else{return Ok(None);};
+                        if check {
+                            d.access(1,writable).map_err(|m|err(g.f,m))?;
+                            if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"path xattr buffer requires u8 encoding"));}
+                        }
+                        self.read(g.f,state,target,None,None,check)?;
+                        if writable {self.store_payload(state,target,None,None,Argument::default(),false);}
+                    }
+                    Argument::default()
+                },
+                StdFn::HostSocketSendMsg|StdFn::HostSocketRecvMsg|StdFn::HostSocketSendMmsg|StdFn::HostSocketRecvMmsg=>{
+                    // args[0]=fd; message buffers are args[1] and args[2]
+                    // (two messages of one iovec each for the batch forms);
+                    // recvmmsg also publishes into the flags+lens record at
+                    // args[3]. Send forms only read their slices.
+                    let writable=matches!(func,StdFn::HostSocketRecvMsg|StdFn::HostSocketRecvMmsg);
+                    for k in [1usize,2] {
+                        let target=args[k];let Some(d)=target.descriptor else{return Ok(None);};
+                        if check {
+                            d.access(1,writable).map_err(|m|err(g.f,m))?;
+                            if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"socket message buffer requires u8 encoding"));}
+                        }
+                        self.read(g.f,state,target,None,None,check)?;
+                        if writable {self.store_payload(state,target,None,None,Argument::default(),false);}
+                    }
+                    if matches!(func,StdFn::HostSocketRecvMmsg) {
+                        let record=args[3];let Some(d)=record.descriptor else{return Ok(None);};
+                        if check {
+                            d.access(1,true).map_err(|m|err(g.f,m))?;
+                            if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"recvmmsg record requires u8 encoding"));}
+                        }
+                        self.read(g.f,state,record,None,None,check)?;
+                        self.store_payload(state,record,None,None,Argument::default(),false);
+                    }
+                    Argument::default()
+                },
+                StdFn::Mincore=>{
+                    // Residency query: the kernel publishes the vector only
+                    // into the caller's out buffer — read-side discipline at
+                    // args[3]; the owner contributes no byte contract here.
+                    let target=args[3];let Some(d)=target.descriptor else{return Ok(None);};
+                    if check {
+                        d.access(1,true).map_err(|m|err(g.f,m))?;
+                        if d.encoding!=crate::sir_descriptors::Encoding::Integer(false,8){return Err(err(g.f,"mincore out buffer requires u8 encoding"));}
+                    }
+                    self.read(g.f,state,target,None,None,check)?;
+                    self.store_payload(state,target,None,None,Argument::default(),false);
                     Argument::default()
                 },
                 StdFn::SharedRead {..}=>{self.read(g.f,state,a,Some(0),Some(8),check)?;self.payload(g.f,state,a,Some(0),Some(8),check)?},

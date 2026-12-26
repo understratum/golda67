@@ -82,12 +82,12 @@ pub(crate) fn shared_address_slots(f:&SirFunc)->HashSet<usize> {
 }
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-enum Scalar { Sret, Ref,Int,Bool,Float,Str,Void,Array,Slice,Struct,Owned,Mapped,PageAccess,PageAdvice,Dma,Flight,Device,Irq,Vector,Fat }
+enum Scalar { Sret, Ref,Int,Bool,Float,Str,Void,Array,Slice,Struct,Owned,Mapped,ScopedFutex,ScopedParticipant,PageAccess,PageAdvice,Dma,Flight,Device,Irq,Vector,Fat }
 fn scalar_type(t:&Type)->Option<Scalar> {
     match t { Type::AbiWord {..}=>Some(Scalar::Int),Type::Sret(_)=>Some(Scalar::Sret),Type::Ref(_)=>Some(Scalar::Ref),Type::Int(_)|Type::BitInt { .. }=>Some(Scalar::Int),Type::Bool=>Some(Scalar::Bool),
         Type::Float(_)|Type::F32=>Some(Scalar::Float),Type::Str=>Some(Scalar::Str),Type::Void=>Some(Scalar::Void),
         Type::Array(..)=>Some(Scalar::Array),Type::Slice {..}=>Some(Scalar::Slice),Type::Struct(_)=>Some(Scalar::Struct),
-        Type::OwnedBuf=>Some(Scalar::Owned),Type::MappedPages=>Some(Scalar::Mapped),Type::Enum(name) if name=="PageAccess"=>Some(Scalar::PageAccess),Type::Enum(name) if name=="PageAdvice"=>Some(Scalar::PageAdvice),Type::DmaBuf=>Some(Scalar::Dma),Type::DmaInFlight=>Some(Scalar::Flight),
+        Type::OwnedBuf=>Some(Scalar::Owned),Type::MappedPages=>Some(Scalar::Mapped),Type::ScopedFutexWord=>Some(Scalar::ScopedFutex),Type::ScopedFutexParticipant=>Some(Scalar::ScopedParticipant),Type::Enum(name) if name=="PageAccess"=>Some(Scalar::PageAccess),Type::Enum(name) if name=="PageAdvice"=>Some(Scalar::PageAdvice),Type::DmaBuf=>Some(Scalar::Dma),Type::DmaInFlight=>Some(Scalar::Flight),
         Type::DeviceCap(_)=>Some(Scalar::Device),Type::IrqCap(_)=>Some(Scalar::Irq),Type::Future(..)=>Some(Scalar::Int),Type::Chan(..)=>Some(Scalar::Int),Type::Enum(_)=>Some(Scalar::Int),Type::I64x4|Type::F64x4=>Some(Scalar::Vector) }
 }
 fn compatible(a:Option<Scalar>,b:Option<Scalar>,f:&SirFunc)->Result<(),Diagnostic> {
@@ -200,6 +200,10 @@ pub fn verify_program_with_limits(p:&CompiledProgram,limits:VerificationLimits)-
     let mut types:Vec<Option<Scalar>>=Vec::new();
     let mut params=Vec::new();
     let mut remaining=limits.max_nodes;
+    // Run the whole-program confinement receipt once when a scoped operation
+    // appears. Reserved metadata already triggered it in layout preflight,
+    // but operation-only SIR (no reserved type anywhere) must not bypass it.
+    let mut scoped_confinement_checked=false;
     for f in &p.funcs {
         stats.functions+=1;
         if f.locals.len()>limits.max_nodes { return Err(error(f,"verification local-count limit exceeded")); }
@@ -288,6 +292,26 @@ pub fn verify_program_with_limits(p:&CompiledProgram,limits:VerificationLimits)-
                         }
                         SirExpr::StdCall { func,args }=> {
                             if !func.sir_arity().accepts(args.len()) { return Err(error(f,format!("{func:?}: invalid lowered intrinsic arity {}",args.len()))); }
+                            // The execute form, the bounded owner form and
+                            // participant word operations are admissible
+                            // only behind the whole-program confinement
+                            // receipt: worker binding, owner site arity,
+                            // operand and statement-context rules are
+                            // rechecked on this exact snapshot. Argument
+                            // types and result shapes (including the
+                            // owner's status slice) are checked
+                            // independently below by intrinsic_type and
+                            // again by the dedicated SIR type pass; the
+                            // linear owner discipline is established by the
+                            // definite-initialization and resource-lifetime
+                            // dataflow that follows on the same program.
+                            if matches!(func,StdFn::ScopedExecute {..}|StdFn::ScopedRun {..}|StdFn::ScopedWordCreate|StdFn::ScopedWordDrop|
+                                StdFn::ScopedWordLoad|StdFn::ScopedWordStore|StdFn::ScopedWordCas|StdFn::ScopedWordWait|StdFn::ScopedWordWake) {
+                                if !scoped_confinement_checked {
+                                    scoped_confinement_checked=true;
+                                    crate::sir_scope_confinement::verify(p,limits)?;
+                                }
+                            }
                             if matches!(func,StdFn::Print|StdFn::Println|StdFn::Eprintln) {
                                 for pair in args.chunks_exact(2) {
                                     if !matches!(pair[0],SirExpr::Int(0..=3)) { return Err(error(f,"invalid print type tag")); }
@@ -302,6 +326,11 @@ pub fn verify_program_with_limits(p:&CompiledProgram,limits:VerificationLimits)-
                                 StdFn::SliceSubslice { elem_size }=>if !matches!(elem_size,1|2|4|8) { return Err(error(f,"invalid subslice descriptor")); },
                                 _=>{}
                             }
+                        }
+                        // Rotl/Rotr/Min/Max are lowered to dedicated nodes, not StdCall; the same int64-only gate applies.
+                        SirExpr::Rotl(a,b)|SirExpr::Rotr(a,b)|SirExpr::Min(a,b)|SirExpr::Max(a,b)
+                            if reads_bitint(a,f)||reads_bitint(b,f) => {
+                            return Err(error(f,"scalar node: BitInt operand is unsupported in the scalar group (int64-only ABI); convert with @int_cast(int, x)"));
                         }
                         SirExpr::Fma {..}=>stats.exact_fma_operations+=1,
                         SirExpr::ParReduce { iter_slot,.. }=>{
@@ -689,6 +718,38 @@ fn verify_x86_intrinsics(p:&CompiledProgram,target:TargetOs,_cpu:Option<&crate::
     Ok(())
 }
 
+/// True when a narrow (`bits < 64`) `BitInt` local/param is read anywhere in `e`.
+/// The int64 ABI of the scalar group cannot honour narrow width (P1 variant 1).
+/// Variant 1 (fail-closed, int64-only ABI): any `BitInt` value (every width and
+/// sign, including `u64`/`i64`) read by a width-sensitive scalar-group operation is
+/// rejected. The legal path is `@int_cast(int, x)`, which the frontend lowers to a
+/// normalization shape over the `BitInt` read (see `is_bitint_normalizer`).
+fn reads_bitint(e:&SirExpr,f:&SirFunc)->bool {
+    if is_bitint_normalizer(e,f) { return false; }
+    if let SirExpr::Var(s)=e {
+        if matches!(f.locals.get(*s).map(|l|&l.ty),Some(Type::BitInt{..})) { return true; }
+    }
+    expr_children(e).any(|c|reads_bitint(c,f))
+}
+/// True for the exact int-typed normalization of a direct `BitInt` local read:
+/// `x & m` with `m >= -1`, or `(x << s) >> s` (arithmetic). Locals of narrow type
+/// always hold in-range values (stores are masked), so the 64-bit result equals the
+/// mathematical value of `x`. Any other shape over a `BitInt` is not normalized.
+fn is_bitint_normalizer(e:&SirExpr,f:&SirFunc)->bool {
+    let is_bitint_var=|x:&SirExpr|matches!(x,SirExpr::Var(s) if matches!(f.locals.get(*s).map(|l|&l.ty),Some(Type::BitInt{..})));
+    match e {
+        SirExpr::Binary{op:BinOp::BitAnd,lhs,rhs,..} => {
+            matches!(rhs.as_ref(),SirExpr::Int(m) if *m>=-1) && is_bitint_var(lhs)
+        }
+        SirExpr::Binary{op:BinOp::Shr,lhs,rhs,..} => match (lhs.as_ref(),rhs.as_ref()) {
+            (SirExpr::Binary{op:BinOp::Shl,lhs:inner,rhs:s1,..},SirExpr::Int(s2)) => {
+                matches!(s1.as_ref(),SirExpr::Int(s1v) if s1v==s2 && (0..64).contains(s2)) && is_bitint_var(inner)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
 fn intrinsic_type(func:StdFn,args:&[SirExpr],actual:&[Option<Scalar>],f:&SirFunc)->Result<Option<Scalar>,Diagnostic> {
     use crate::intrinsic_contracts::{ArgKind as A,ResultKind as R};
     use Scalar as S;
@@ -696,7 +757,7 @@ fn intrinsic_type(func:StdFn,args:&[SirExpr],actual:&[Option<Scalar>],f:&SirFunc
         let Some(actual)=actual else{return false;};
         match expected {
             A::Sret=>actual==S::Sret,A::Ref=>matches!(actual,S::Ref|S::Fat),A::Int=>actual==S::Int,A::Bool=>actual==S::Bool,A::Float=>actual==S::Float,A::Str=>matches!(actual,S::Str|S::Fat),
-            A::Array=>actual==S::Array,A::Owned=>actual==S::Owned,A::Mapped=>actual==S::Mapped,A::PageAccess=>actual==S::PageAccess,A::PageAdvice=>actual==S::PageAdvice,A::Slice|A::ByteSlice {..}=>matches!(actual,S::Slice|S::Fat),
+            A::Array=>actual==S::Array,A::Owned=>actual==S::Owned,A::Mapped=>actual==S::Mapped,A::ScopedWord=>actual==S::ScopedFutex,A::ScopedWordAccess=>matches!(actual,S::ScopedFutex|S::ScopedParticipant),A::PageAccess=>actual==S::PageAccess,A::PageAdvice=>actual==S::PageAdvice,A::Slice|A::ByteSlice {..}=>matches!(actual,S::Slice|S::Fat),
             A::Device=>actual==S::Device,A::Irq=>actual==S::Irq,A::Dma=>actual==S::Dma,A::Flight=>actual==S::Flight,A::Any=>true,
             A::ArrayOrSlice=>matches!(actual,S::Array|S::Slice|S::Fat),A::Word=>matches!(actual,S::Int|S::Bool|S::Float),
             A::FatPtr=>matches!(actual,S::Str|S::Slice|S::Ref|S::Fat),A::Hashable=>matches!(actual,S::Int|S::Str),
@@ -710,7 +771,15 @@ fn intrinsic_type(func:StdFn,args:&[SirExpr],actual:&[Option<Scalar>],f:&SirFunc
         }
         return Ok(Some(S::Void));
     }
-    let signature=func.signature();
+    // Scalar-group members use their explicit schema table (fail-closed: no
+    // schema means the generic signature, which is exhaustive over StdFn).
+    let signature=func.scalar_schema().map(|s|crate::intrinsic_contracts::Signature{arguments:s.operands,result:s.result})
+        .unwrap_or_else(||func.signature());
+    // Variant 1 (fail-closed): the scalar group is int64-only. A narrow BitInt operand
+    // would be computed on 64 bits and produce wrong results, so it is rejected here.
+    if func.scalar_schema().is_some() && args.iter().any(|a|reads_bitint(a,f)) {
+        return Err(error(f,format!("{func:?}: BitInt operand is unsupported in the scalar group (int64-only ABI); convert with @int_cast(int, x)")));
+    }
     for (i,(&expected,&actual)) in signature.arguments.iter().zip(actual).enumerate() {
         // Simple enum variants lower to integer literals in current SIR. Keep
         // PageAccess sealed to the three declared discriminants at that boundary;
@@ -722,7 +791,7 @@ fn intrinsic_type(func:StdFn,args:&[SirExpr],actual:&[Option<Scalar>],f:&SirFunc
     if matches!(func,StdFn::AssertEq|StdFn::AssertNe){compatible(actual[0],actual[1],f)?;}
     Ok(match signature.result {
         R::Sret=>Some(S::Sret),R::Ref=>Some(S::Ref),R::Int=>Some(S::Int),R::Bool=>Some(S::Bool),R::Float=>Some(S::Float),R::Str=>Some(S::Str),R::Void=>Some(S::Void),
-        R::Owned=>Some(S::Owned),R::Mapped=>Some(S::Mapped),R::Slice=>Some(S::Slice),R::Device=>Some(S::Device),R::Irq=>Some(S::Irq),R::Dma=>Some(S::Dma),R::Flight=>Some(S::Flight),R::Fat=>Some(S::Fat),
+        R::Owned=>Some(S::Owned),R::Mapped=>Some(S::Mapped),R::ScopedWord=>Some(S::ScopedFutex),R::Slice=>Some(S::Slice),R::Device=>Some(S::Device),R::Irq=>Some(S::Irq),R::Dma=>Some(S::Dma),R::Flight=>Some(S::Flight),R::Fat=>Some(S::Fat),
         R::Argument(i)=>actual.get(i).copied().ok_or_else(||error(f,"intrinsic dependent result argument missing"))?,
         R::Future=>Some(S::Int),
         R::Chan=>Some(S::Int),
