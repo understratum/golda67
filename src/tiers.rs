@@ -564,7 +564,7 @@ pub fn optimize_program_with_tier_policy(
         let mv = crate::multiversion::find_multiversion_candidates(&prog.funcs, cpu);
         total_report.multiversioned_funcs += mv.len();
         if let Some(ref pre) = pre_opt_snapshot {
-            match crate::trust::validate_translation_equivalence_with_policy(pre, prog, policy) {
+            match crate::trust::validate_translation_capsule_with_policy(pre, prog, policy, &mut total_report) {
                 Ok(validated) => total_report.alive2_validated_rewrites += validated,
                 Err(message) => return Err(crate::diag::Diagnostic::error(
                     "E0904",message,crate::span::Span::new(0,0),"optimizer changed the scalar reference result")
