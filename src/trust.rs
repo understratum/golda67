@@ -1430,6 +1430,7 @@ pub enum RewriteRule {
     BitXorSelfZero, AndTrueRight, OrFalseRight, BoundsCheckElimination,
     XorZeroRight, XorZeroLeft, OrZeroRight, AndAllOnesRight,
     DivOneRight, MulNegOneRight, MulNegOneLeft, MulPow2Shift,
+    AndZeroRight, AndSelf, OrSelf, SubSelfZero, RemOneRight, RemNegOneRight,
 }
 impl RewriteRule {
     pub fn from_name(name: &str) -> Option<Self> {
@@ -1453,6 +1454,12 @@ impl RewriteRule {
             "mul_neg_one_right" => Self::MulNegOneRight,
             "mul_neg_one_left" => Self::MulNegOneLeft,
             "mul_pow2_shift" => Self::MulPow2Shift,
+            "and_zero_right" => Self::AndZeroRight,
+            "and_self" => Self::AndSelf,
+            "or_self" => Self::OrSelf,
+            "sub_self_zero" => Self::SubSelfZero,
+            "rem_one_right" => Self::RemOneRight,
+            "rem_neg_one_right" => Self::RemNegOneRight,
             _ => return None,
         })
     }
@@ -1477,6 +1484,12 @@ impl RewriteRule {
             Self::MulNegOneRight => "mul_neg_one_right",
             Self::MulNegOneLeft => "mul_neg_one_left",
             Self::MulPow2Shift => "mul_pow2_shift",
+            Self::AndZeroRight => "and_zero_right",
+            Self::AndSelf => "and_self",
+            Self::OrSelf => "or_self",
+            Self::SubSelfZero => "sub_self_zero",
+            Self::RemOneRight => "rem_one_right",
+            Self::RemNegOneRight => "rem_neg_one_right",
         }
     }
 }
@@ -1671,11 +1684,54 @@ pub fn check_rewrite_witness(w: &RewriteWitness, func: &SirFunc) -> WitnessVerdi
         if !expr_eq(&w.after, &expected) { return deny(WD::PatternMismatch); }
         return if int_typed(x, func) { WV::Accept } else { deny(WD::OperandType) };
     }
-    // Dropped-operand rules: x * 0 -> 0 (either side), x ^ x -> 0.
+    // and_self / or_self: x & x -> x, x | x -> x. The second evaluation
+    // of x is dropped, so x must be droppable (same discipline as the
+    // dropped-operand bucket below; purely trapping operands are denied
+    // conservatively even though the first evaluation traps identically).
+    if matches!(rule, RewriteRule::AndSelf | RewriteRule::OrSelf) {
+        let op = if rule == RewriteRule::AndSelf { BinOp::BitAnd } else { BinOp::BitOr };
+        let Some(x) = bin_parts(&w.before, op).filter(|(l, r)| expr_eq(l, r)).map(|(l, _)| l) else { return deny(WD::PatternMismatch) };
+        if !expr_eq(&w.after, x) { return deny(WD::PatternMismatch); }
+        if !int_typed(x, func) {
+            return deny(if contains_call(x) { WD::DroppedEffect } else { WD::OperandType });
+        }
+        return match droppable(x) {
+            Ok(()) => WV::Accept,
+            Err(d) => deny(d),
+        };
+    }
+    // rem_neg_one_right: x % -1 -> 0. checked_rem(x, -1) overflows
+    // (traps) exactly at x == i64::MIN, so the rewrite is sound only
+    // under a proof excluding MIN, re-derived from the frame like BCE:
+    // an Int literal other than MIN, or a Var whose refined slot type
+    // excludes MIN. Anything else denies DroppedTrap (fail-closed);
+    // x is fully dropped, hence droppable is still required.
+    if rule == RewriteRule::RemNegOneRight {
+        let Some(x) = bin_parts(&w.before, BinOp::Rem).filter(|(_, r)| is_int(r, -1)).map(|(l, _)| l) else { return deny(WD::PatternMismatch) };
+        if !is_int(&w.after, 0) { return deny(WD::PatternMismatch); }
+        if !int_typed(x, func) {
+            return deny(if contains_call(x) { WD::DroppedEffect } else { WD::OperandType });
+        }
+        let excludes_min = match x {
+            SirExpr::Int(v) => *v != i64::MIN,
+            SirExpr::Var(s) => matches!(func.locals.get(*s).map(|l| &l.ty), Some(Type::Int(iv)) if iv.lo > i64::MIN as i128),
+            _ => false,
+        };
+        if !excludes_min { return deny(WD::DroppedTrap); }
+        return match droppable(x) {
+            Ok(()) => WV::Accept,
+            Err(d) => deny(d),
+        };
+    }
+    // Dropped-operand rules: x * 0 -> 0 (either side), x ^ x -> 0,
+    // x & 0 -> 0, x - x -> 0, x % 1 -> 0 (operand fully dropped).
     let dropped: Option<&SirExpr> = match rule {
         RewriteRule::MulZeroRight => bin_parts(&w.before, BinOp::Mul).filter(|(_, r)| is_int(r, 0)).map(|(l, _)| l),
         RewriteRule::MulZeroLeft => bin_parts(&w.before, BinOp::Mul).filter(|(l, _)| is_int(l, 0)).map(|(_, r)| r),
         RewriteRule::BitXorSelfZero => bin_parts(&w.before, BinOp::BitXor).filter(|(l, r)| expr_eq(l, r)).map(|(l, _)| l),
+        RewriteRule::AndZeroRight => bin_parts(&w.before, BinOp::BitAnd).filter(|(_, r)| is_int(r, 0)).map(|(l, _)| l),
+        RewriteRule::SubSelfZero => bin_parts(&w.before, BinOp::Sub).filter(|(l, r)| expr_eq(l, r)).map(|(l, _)| l),
+        RewriteRule::RemOneRight => bin_parts(&w.before, BinOp::Rem).filter(|(_, r)| is_int(r, 1)).map(|(l, _)| l),
         _ => None,
     };
     if let Some(x) = dropped {

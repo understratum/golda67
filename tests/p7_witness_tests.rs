@@ -61,6 +61,13 @@ fn p7_whitelist_positive_witnesses_accept() {
     accept(RewriteRule::MulNegOneLeft, bin(BinOp::Mul, SirExpr::Int(-1), int_local()), SirExpr::Unary { op: golda::ast::UnaryOp::Neg, expr: Box::new(int_local()) });
     accept(RewriteRule::MulPow2Shift, bin(BinOp::Mul, int_local(), SirExpr::Int(16)), bin(BinOp::Shl, int_local(), SirExpr::Int(4)));
     accept(RewriteRule::MulPow2Shift, bin(BinOp::Mul, SirExpr::Int(8), int_local()), bin(BinOp::Shl, int_local(), SirExpr::Int(3)));
+    // S3 dropped/self identities.
+    accept(RewriteRule::AndZeroRight, bin(BinOp::BitAnd, int_local(), SirExpr::Int(0)), SirExpr::Int(0));
+    accept(RewriteRule::AndSelf, bin(BinOp::BitAnd, int_local(), int_local()), int_local());
+    accept(RewriteRule::OrSelf, bin(BinOp::BitOr, int_local(), int_local()), int_local());
+    accept(RewriteRule::SubSelfZero, bin(BinOp::Sub, int_local(), int_local()), SirExpr::Int(0));
+    accept(RewriteRule::RemOneRight, bin(BinOp::Rem, int_local(), SirExpr::Int(1)), SirExpr::Int(0));
+    accept(RewriteRule::RemNegOneRight, bin(BinOp::Rem, SirExpr::Int(5), SirExpr::Int(-1)), SirExpr::Int(0));
 }
 
 #[test]
@@ -258,4 +265,24 @@ fn p7_s2_kept_identities_negative_witnesses() {
     deny("div_one_right", bin(BinOp::Div, float_local(), SirExpr::Int(1)), float_local(), WitnessDeny::OperandType);
     deny("mul_neg_one_right", bin(BinOp::Mul, float_local(), SirExpr::Int(-1)), SirExpr::Unary { op: golda::ast::UnaryOp::Neg, expr: Box::new(float_local()) }, WitnessDeny::OperandType);
     deny("mul_pow2_shift", bin(BinOp::Mul, bool_local(), SirExpr::Int(4)), bin(BinOp::Shl, bool_local(), SirExpr::Int(2)), WitnessDeny::OperandType);
+}
+
+#[test]
+fn p7_s3_dropped_self_negative_witnesses() {
+    // S3: trapping dropped operand denies DroppedTrap; rem_neg_one
+    // without a MIN-excluding proof denies DroppedTrap as well.
+    let div = bin(BinOp::Div, int_local(), int_local());
+    deny("and_zero_right", bin(BinOp::BitAnd, div.clone(), SirExpr::Int(0)), SirExpr::Int(0), WitnessDeny::DroppedTrap);
+    deny("and_self", bin(BinOp::BitAnd, div.clone(), div.clone()), div.clone(), WitnessDeny::DroppedTrap);
+    deny("or_self", bin(BinOp::BitOr, div.clone(), div.clone()), div.clone(), WitnessDeny::DroppedTrap);
+    deny("sub_self_zero", bin(BinOp::Sub, div.clone(), div.clone()), SirExpr::Int(0), WitnessDeny::DroppedTrap);
+    deny("rem_one_right", bin(BinOp::Rem, div, SirExpr::Int(1)), SirExpr::Int(0), WitnessDeny::DroppedTrap);
+    // rem_neg_one: full-range Var and the MIN literal itself are unproven.
+    deny("rem_neg_one_right", bin(BinOp::Rem, int_local(), SirExpr::Int(-1)), SirExpr::Int(0), WitnessDeny::DroppedTrap);
+    deny("rem_neg_one_right", bin(BinOp::Rem, SirExpr::Int(i64::MIN), SirExpr::Int(-1)), SirExpr::Int(0), WitnessDeny::DroppedTrap);
+    // Pattern discipline.
+    deny("rem_neg_one_right", bin(BinOp::Rem, SirExpr::Int(5), SirExpr::Int(1)), SirExpr::Int(0), WitnessDeny::PatternMismatch);
+    deny("and_self", bin(BinOp::BitAnd, int_local(), int_local()), SirExpr::Int(0), WitnessDeny::PatternMismatch);
+    deny("sub_self_zero", bin(BinOp::Sub, int_local(), int_local()), int_local(), WitnessDeny::PatternMismatch);
+    deny("and_self", bin(BinOp::BitAnd, bool_local(), bool_local()), bool_local(), WitnessDeny::OperandType);
 }
