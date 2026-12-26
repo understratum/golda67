@@ -37,7 +37,7 @@ The owner chose variant 1 by default. The whole scalar group is int64-only, `int
 - Any `BitInt` operand (every width and sign, including `u64` and `i64`) is rejected in a width-sensitive scalar-group call.
 - SIR: `E0901`, title `… BitInt operand is unsupported in the scalar group (int64-only ABI); convert with @int_cast(int, x)`. Enforced in `src/sir_verify.rs` (`reads_bitint()`) for the `StdCall` path of every member with `scalar_schema()`, and for the dedicated nodes `SirExpr::Rotl/Rotr/Min/Max`.
 - Frontend: the same `E0901` is raised at the call site (`reject_bitint_scalar_operand` in `src/frontend.rs`), before any comptime fold. Constant operands lower to plain literals, so SIR cannot see their width.
-- Legal path: `@int_cast(int, x)`. The frontend lowers a `BitInt` read to an int-typed normalization shape: `x & m` for unsigned narrow (`m = 2^bits-1`), `(x << s) >> s` for signed narrow (`s = 64-bits`), and `x & -1` for unsigned 64. The gate accepts exactly these shapes over a direct `BitInt` local (`is_bitint_normalizer()`). Locals of narrow type always hold in-range values, so the 64-bit result equals the mathematical value of `x`.
+- Legal path: `@int_cast(int, x)`. The frontend lowers a `BitInt` read to an int-typed normalization shape: `x & m` for unsigned narrow (`m = 2^bits-1`), and `(x << s) >> s` for signed narrow and for 64 bits of either sign (`s = 64-bits`, so `s = 0` at 64). The gate accepts exactly these shapes over a direct `BitInt` local (`is_bitint_normalizer()`). Locals of narrow type always hold in-range values, so the 64-bit result equals the mathematical value of `x`.
 
 Verified: `u8` and `i32` through `@int_cast(int, x)` verify at O0–O3 (`int_cast_programs_verify_at_every_tier_for_narrow_widths`). Narrow and 64-bit `BitInt` operands without `int_cast` are negative tests (`narrow_bitint_operands_are_rejected_for_every_group_member`, `full_width_bitint_operands_are_rejected_without_int_cast`). Constant-folded probe `let a: u8 = 200; @wrap_add(a, 100)` is rejected at compile time (`constant_narrow_operand_is_rejected_before_fold`).
 
@@ -51,9 +51,17 @@ The frontend fold of `StdFn` and of the intrinsic `wrap_*`/`sat_*`/`rotl`/`min`/
 
 `BitInt{bits:64, signed:false}` is no longer an accepted operand, so the group's int64 semantics are never applied to unsigned values. The legal conversion is `@int_cast(int, x)`.
 
-### Residual R3 — `@int_cast(int, u64/i64)` is blocked at -O2 and above (open)
+### R3 — `@int_cast(int, u64/i64)` at -O1..-O3: closed (variant 1 follow-up)
 
-The normalization of a 64-bit `BitInt` is the identity `x & -1` (unsigned) or `(x << 0) >> 0` (signed). The e-graph folds these identities (`src/egraph.rs`, `x & -1 -> x`), so the optimized SIR contains the raw `BitInt` read and the gate rejects it with `E0901`. Result: fail-closed, never wrong code. At -O0 and -O1 the path verifies. Fixing this needs either a dedicated SIR conversion node (`SirExpr::Widen`, touches ast, optimizer, all codegens, interpreter, verifier), or a non-foldable marker in the e-graph (outside this track). Owner decision pending. Until then 64-bit `BitInt` values cannot enter the scalar group at -O2+.
+Cause: the 64-bit normalization was the identity `x & -1` (unsigned) or `(x << 0) >> 0` (signed). Two identity rules erased it: `superopt.rs` (`x & -1 -> x`, ungated, runs at O1..O3) and `egraph.rs` (`x << 0 -> x`, O2/O3). Both only see SIR, not local types.
+
+Fix (no new SIR node, no type plumbing in superopt):
+- `frontend.rs` `normalize_bitint_to_int`: 64-bit of either sign now uses the shift pair with shift 0, `Shr(Shl(x, 0), 0)`. Unsigned narrow keeps the mask.
+- `egraph.rs`: the `x << 0 -> x` rule is skipped when the operand's e-class reads a `BitInt` local (`EGraph::class_reads_bitint`, slots from `func.locals`). The `x & -1 -> x` rule has the same guard.
+- `superopt.rs` is unchanged. Its `x & -1` rule no longer applies to this shape, because the frontend does not emit `AND -1`.
+- `sir_verify::is_bitint_normalizer` already accepts `(x << s) >> s` for `0 <= s < 64`.
+
+Verified (`tests/int_cast_bitint_tests.rs`, runtime at O0, O1, O2, O3): `u64` = `@bit_cast(u64, -1)` gives `-1`; `g` gives `0`; `u64` 41 gives `42`; `i64` -7 gives `-21`. `u64::MAX` (above `i64::MAX`) keeps its 64-bit pattern as `int -1`.
 
 ### R4 — non-normalized narrow expressions
 

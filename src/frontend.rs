@@ -891,8 +891,7 @@ impl SinglePassCompiler {
     /// Normalizes a `BitInt` value to its exact 64-bit `int` value. Used by
     /// `@int_cast(int, x)` so the result is an `int`-typed SIR expression: an
     /// unsigned narrow value is masked, a signed one is sign-extended with a
-    /// shift pair. Literals fold to the normalized constant. `bits == 64`
-    /// unsigned is the identity mask `-1`; signed 64 is a zero-width shift.
+    /// shift pair (shift 0 for 64 bits). Literals fold to the normalized constant.
     fn normalize_bitint_to_int(expr: SirExpr, bits: u8, signed: bool) -> SirExpr {
         if bits == 0 || bits > 64 {
             return expr;
@@ -908,8 +907,12 @@ impl SinglePassCompiler {
             };
             return SirExpr::Int(folded);
         }
-        if !signed {
-            let mask = if bits == 64 { -1 } else { ((1u64 << bits) - 1) as i64 };
+        // Unsigned narrow: mask. Everything else (signed narrow, and 64-bit of either
+        // sign) uses the shift pair; for 64 bits the shift is 0, the identity on the
+        // value bits. The shift form is not folded by the superoptimizer at O1, and
+        // the e-graph keeps `x << 0` over a BitInt read (R3).
+        if !signed && bits < 64 {
+            let mask = ((1u64 << bits) - 1) as i64;
             SirExpr::Binary {
                 op: BinOp::BitAnd,
                 lhs: Box::new(expr),
@@ -918,7 +921,7 @@ impl SinglePassCompiler {
                 rhs_iv: Interval::exact(mask),
             }
         } else {
-            let sh = (64 - bits) as i64;
+            let sh = (64 - bits) as i64;  // 0 for 64-bit: identity on the value bits
             SirExpr::Binary {
                 op: BinOp::Shr,
                 lhs: Box::new(SirExpr::Binary {

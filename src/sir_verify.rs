@@ -578,6 +578,10 @@ pub fn verify_target(p:&CompiledProgram,target:TargetOs)->Result<(),Diagnostic> 
                     let supported=match e {
                         Int(_)|Bool(_)|Var(_)|Unary { .. }|Binary { .. }|Call { .. }=>true,
                         AndNot(_,_)=>target==TargetOs::LinuxAarch64,
+                        // AArch64 emits LEA as LSL + ADD for scales 1/2/4/8 (codegen_aarch64.rs
+                        // SirExpr::Lea). The e-graph produces only these scales. RISC-V has no
+                        // LEA emitter, so it stays rejected (benchmarks/p1_cross_o3_e0902.md).
+                        Lea { scale,.. }=>target==TargetOs::LinuxAarch64 && matches!(scale,1|2|4|8),
                         Select { .. }=>true,
                         _=>page_sir_supported,
                     };
