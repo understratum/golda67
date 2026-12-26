@@ -25,8 +25,8 @@ fn main() -> int {
 ```sh
 cargo build --release
 ./target/release/golda build benchmarks/p9_qemu/cross_add_mul.gld -o /tmp/prog_x86
-./target/release/golda build -O0 benchmarks/p9_qemu/cross_add_mul.gld --target linux-aarch64 -o /tmp/prog_aarch64
-./target/release/golda build -O0 benchmarks/p9_qemu/cross_add_mul.gld --target linux-riscv64 -o /tmp/prog_riscv64
+./target/release/golda build benchmarks/p9_qemu/cross_add_mul.gld --target linux-aarch64 -o /tmp/prog_aarch64
+./target/release/golda build benchmarks/p9_qemu/cross_add_mul.gld --target linux-riscv64 -o /tmp/prog_riscv64
 ```
 
 Known issue E0902-O3: CLI default O3 for `cross_add_mul.gld` fails with `E0902 unsupported SIR expression in add_mul`; the workflow/script specify `-O0` for cross builds, and the underlying fix belongs to agent 1, not this package.
@@ -65,7 +65,7 @@ Fixture `page_mapping.gld` извлечён буквально из `CLEANUP_HEL
 - `qemu-riscv64 /tmp/page_mapping_riscv64`: `NOT_RUN_LOCAL` — команда не найдена; exit code программы не наблюдался.
 - Ожидаемый exit code workflow для каждого page-mapping запуска: `0`; это не локальный результат выполнения.
 
-## CI результат фазы 3 (run `51927224555`, commit `f5ae0a8`)
+## CI результат (run `51927224555`, commit `f5ae0a8`)
 
 Только QEMU user execution; native/hardware execution не утверждается.
 
