@@ -512,3 +512,12 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   Известные ограничения приняты как задокументированные: PGO map-entry
   amplification (нужна политика владельца), process-tree cleanup вне
   direct-child wrapper.
+- 2026-12-25: владелец УТВЕРДИЛ таблицу ingestion-лимитов целиком.
+  Агенту 3: коммит+push+PR Phase 2, синк с main (#163/#170/#171/#172),
+  мерж после зелёного CI разрешён; следом активируется B2 (tiers.rs
+  byte-cap, #163 уже в main). PR #172 агента 4 СМЕРЖЕН (integration
+  design: wiring-точки нет, не выдумывал; corpus 3256 кейсов; fuel parity
+  точная; reuse prepare 2.2us vs execute 27.6us). PR #171 агента 2
+  СМЕРЖЕН (determinism CI-гард + P3 C1 SlotId + инвентарь), НО фикса
+  magic-mod в диффе НЕТ — баг перепвыдан агенту 2 единственным
+  приоритетом до C2. Снятие futex-freeze для P3 S4-S6 — решение владельца.
