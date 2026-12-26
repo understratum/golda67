@@ -1079,3 +1079,20 @@ fn p7_pipeline_or_absorption_gated_by_policy() {
     assert_eq!(cert.report.p7_rejected_dropped_trap, 1);
     assert_eq!(cert.report.p7_admitted, 0);
 }
+
+#[test]
+fn p7_pipeline_const_fold_literal_programs_agree_by_policy() {
+    // Literal pairs are folded before superopt_binary runs (earlier
+    // passes), so the gated const_fold site is currently unreachable
+    // from source programs; pin that both policies still produce the
+    // folded literal and record no admission. The checker form itself
+    // (re-evaluation, divergence denies) is pinned at witness level in
+    // p7_witness_tests (p7_s5_const_fold_negative_witnesses).
+    let src = "fn f() -> int { let x = 6 * 7; return x }\nfn main() -> int { return f() }";
+    for policy in [Policy::Legacy, Policy::Certified] {
+        let p = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, policy).unwrap();
+        let f = p.funcs.iter().find(|f| f.name == "f").unwrap();
+        assert!(body_debug(f).contains("Int(42)"), "literal folded under {policy:?}: {:?}", f.body);
+        assert_eq!(p.report.p7_admitted, 0, "const_fold site unreachable from source today under {policy:?}");
+    }
+}

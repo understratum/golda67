@@ -1272,8 +1272,26 @@ fn superopt_binary(
             _ => None,
         };
         if let Some(f) = folded {
-            report.algebraic_rewrites += 1;
-            return f;
+            // P7 witness gate (S5): const_fold. The checker re-evaluates
+            // the literal fold independently; on deny (checker/site
+            // divergence) execution falls through to the identity arms
+            // below -- each checker-verified in its turn -- or to the
+            // rebuilt Binary, so semantics are preserved either way.
+            let witness = crate::trust::RewriteWitness {
+                rule: crate::trust::RewriteRule::ConstFold.name().to_string(),
+                before: SirExpr::Binary {
+                    op,
+                    lhs: Box::new(l.clone()),
+                    rhs: Box::new(r.clone()),
+                    lhs_iv,
+                    rhs_iv,
+                },
+                after: f.clone(),
+            };
+            if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                report.algebraic_rewrites += 1;
+                return f;
+            }
         }
     }
 

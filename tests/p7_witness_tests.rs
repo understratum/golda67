@@ -81,6 +81,14 @@ fn p7_whitelist_positive_witnesses_accept() {
     accept(RewriteRule::OrAbsorption,
         bin(BinOp::BitOr, bin(BinOp::BitAnd, int_local(), b2.clone()), SirExpr::AndNot(Box::new(b2.clone()), Box::new(int_local()))),
         int_local());
+    // S5 const_fold (checker re-evaluates the literal fold).
+    accept(RewriteRule::ConstFold, bin(BinOp::Add, SirExpr::Int(2), SirExpr::Int(3)), SirExpr::Int(5));
+    accept(RewriteRule::ConstFold, bin(BinOp::Div, SirExpr::Int(10), SirExpr::Int(3)), SirExpr::Int(3));
+    accept(RewriteRule::ConstFold, bin(BinOp::Rem, SirExpr::Int(10), SirExpr::Int(3)), SirExpr::Int(1));
+    accept(RewriteRule::ConstFold, bin(BinOp::Shl, SirExpr::Int(1), SirExpr::Int(4)), SirExpr::Int(16));
+    accept(RewriteRule::ConstFold, bin(BinOp::Eq, SirExpr::Int(2), SirExpr::Int(2)), SirExpr::Bool(true));
+    accept(RewriteRule::ConstFold, bin(BinOp::SafeDiv, SirExpr::Int(10), SirExpr::Int(0)), SirExpr::Int(0));
+    accept(RewriteRule::ConstFold, bin(BinOp::Mul, SirExpr::Int(i64::MIN), SirExpr::Int(-1)), SirExpr::Int(i64::MIN));
 }
 
 #[test]
@@ -320,4 +328,16 @@ fn p7_s4_cancellation_negative_witnesses() {
     deny("or_absorption", bin(BinOp::BitOr, bin(BinOp::BitAnd, int_local(), b2.clone()), bin(BinOp::BitAnd, int_local(), b2)), int_local(), WitnessDeny::PatternMismatch);
     // Operand class: bool y in absorption.
     deny("or_absorption", bin(BinOp::BitOr, bin(BinOp::BitAnd, int_local(), bool_local()), bin(BinOp::BitAnd, int_local(), SirExpr::Unary { op: golda::ast::UnaryOp::BitNot, expr: Box::new(bool_local()) })), int_local(), WitnessDeny::OperandType);
+}
+
+#[test]
+fn p7_s5_const_fold_negative_witnesses() {
+    // Wrong folded value, non-foldable shapes (divide by zero, MIN / -1),
+    // and non-literal operands all deny: the checker re-evaluates.
+    deny("const_fold", bin(BinOp::Add, SirExpr::Int(2), SirExpr::Int(3)), SirExpr::Int(6), WitnessDeny::PatternMismatch);
+    deny("const_fold", bin(BinOp::Div, SirExpr::Int(10), SirExpr::Int(0)), SirExpr::Int(0), WitnessDeny::PatternMismatch);
+    deny("const_fold", bin(BinOp::Div, SirExpr::Int(i64::MIN), SirExpr::Int(-1)), SirExpr::Int(0), WitnessDeny::PatternMismatch);
+    deny("const_fold", bin(BinOp::Rem, SirExpr::Int(10), SirExpr::Int(0)), SirExpr::Int(0), WitnessDeny::PatternMismatch);
+    deny("const_fold", bin(BinOp::Mul, int_local(), SirExpr::Int(1)), int_local(), WitnessDeny::PatternMismatch);
+    deny("const_fold", bin(BinOp::Shl, SirExpr::Int(1), SirExpr::Int(4)), SirExpr::Int(8), WitnessDeny::PatternMismatch);
 }

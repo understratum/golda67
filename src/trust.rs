@@ -1433,6 +1433,7 @@ pub enum RewriteRule {
     AndZeroRight, AndSelf, OrSelf, SubSelfZero, RemOneRight, RemNegOneRight,
     AddCancelSubRight, SubCancelAddRight, SubCancelAddLeft,
     XorCancelRight, XorCancelLeft, OrAbsorption,
+    ConstFold,
 }
 impl RewriteRule {
     pub fn from_name(name: &str) -> Option<Self> {
@@ -1468,6 +1469,7 @@ impl RewriteRule {
             "xor_cancel_right" => Self::XorCancelRight,
             "xor_cancel_left" => Self::XorCancelLeft,
             "or_absorption" => Self::OrAbsorption,
+            "const_fold" => Self::ConstFold,
             _ => return None,
         })
     }
@@ -1504,6 +1506,7 @@ impl RewriteRule {
             Self::XorCancelRight => "xor_cancel_right",
             Self::XorCancelLeft => "xor_cancel_left",
             Self::OrAbsorption => "or_absorption",
+            Self::ConstFold => "const_fold",
         }
     }
 }
@@ -1794,6 +1797,43 @@ pub fn check_rewrite_witness(w: &RewriteWitness, func: &SirFunc) -> WitnessVerdi
         return match droppable(y) {
             Ok(()) => WV::Accept,
             Err(d) => deny(d),
+        };
+    }
+    // const_fold: both operands are Int literals and `after` is exactly
+    // the literal the operation evaluates to. The fold is re-evaluated
+    // here from SIR literal semantics (wrapping arithmetic; checked
+    // div/rem -- a divide-by-zero or MIN/-1 fold has no literal value
+    // and denies), never trusted from the site.
+    if rule == RewriteRule::ConstFold {
+        let expected = match &w.before {
+            SirExpr::Binary { op, lhs, rhs, .. } => match (lhs.as_ref(), rhs.as_ref()) {
+                (SirExpr::Int(a), SirExpr::Int(b)) => match op {
+                    BinOp::Add => Some(SirExpr::Int(a.wrapping_add(*b))),
+                    BinOp::Sub => Some(SirExpr::Int(a.wrapping_sub(*b))),
+                    BinOp::Mul => Some(SirExpr::Int(a.wrapping_mul(*b))),
+                    BinOp::Div => a.checked_div(*b).map(SirExpr::Int),
+                    BinOp::SafeDiv => Some(SirExpr::Int(if *b == 0 || (*a == i64::MIN && *b == -1) { 0 } else { a / b })),
+                    BinOp::Rem => a.checked_rem(*b).map(SirExpr::Int),
+                    BinOp::BitAnd => Some(SirExpr::Int(a & b)),
+                    BinOp::BitOr => Some(SirExpr::Int(a | b)),
+                    BinOp::BitXor => Some(SirExpr::Int(a ^ b)),
+                    BinOp::Shl => Some(SirExpr::Int(a.wrapping_shl(*b as u32))),
+                    BinOp::Shr => Some(SirExpr::Int(a.wrapping_shr(*b as u32))),
+                    BinOp::Eq => Some(SirExpr::Bool(a == b)),
+                    BinOp::Ne => Some(SirExpr::Bool(a != b)),
+                    BinOp::Lt => Some(SirExpr::Bool(a < b)),
+                    BinOp::Le => Some(SirExpr::Bool(a <= b)),
+                    BinOp::Gt => Some(SirExpr::Bool(a > b)),
+                    BinOp::Ge => Some(SirExpr::Bool(a >= b)),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        return match expected {
+            Some(e) if expr_eq(&w.after, &e) => WV::Accept,
+            _ => deny(WD::PatternMismatch),
         };
     }
     // Dropped-operand rules: x * 0 -> 0 (either side), x ^ x -> 0,
