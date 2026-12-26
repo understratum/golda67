@@ -961,8 +961,8 @@ mod cache_regressions {
             let mut guard=INCREMENTAL_FUNC_CACHE.lock().unwrap();
             guard.replace(FunctionCache::with_limits(1,1))
         };
-        let first=optimize_single_function_cached(f.clone(),&[],OptTier::O0,&cpu);
-        let second=optimize_single_function_cached(f.clone(),&[],OptTier::O0,&cpu);
+        let first=optimize_single_function_cached(f.clone(),&[],OptTier::O0,&cpu,crate::trust::Policy::Legacy);
+        let second=optimize_single_function_cached(f.clone(),&[],OptTier::O0,&cpu,crate::trust::Policy::Legacy);
         assert!(!first.2); assert!(!second.2);
         assert_eq!(first.0,second.0);
         *INCREMENTAL_FUNC_CACHE.lock().unwrap()=previous;
