@@ -1045,3 +1045,15 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   (коэффициенты mod 2^64, scale {1,2,4,8}, disp i32, int-typed atoms,
   droppable при уменьшении числа вычислений), гейт всех 8 superopt
   сайтов; C10 остаётся S20.
+- 2026-12-27: агент 6 синкнул #165 с main b22665d (merge 7d5abbb,
+  conflict fixture разрешён версией main #189) и перепрогонил протокол.
+  QEMU run 52137685535 PASS на обоих таргетах: cross_add_mul exit45 и
+  page_mapping exit0 assertion-steps успешны (tier-1 user-mode;
+  numeric exit-codes.log через artifact/job endpoints недоступен —
+  EOF, не выдумывать). Process-native FAIL, но режим изменился:
+  V1 все 16 верны; V2 все 16 = Some(-13) вместо прежних -22 —
+  валидация/стейджинг пройдены, −13 = EACCES (Win32 5) по MAP_ERROR
+  хелпера. Координатор: QEMU-строки инвентаря page_mapping агент 6
+  обновляет по job-receipts отдельно от process; windows-process
+  остаётся FAIL до зелёного exact. Диагноз стадии -13 — агенту 4,
+  ПРЕРЫВАЕТ C1 до нативного V2=0/42.
