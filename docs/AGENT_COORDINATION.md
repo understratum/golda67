@@ -864,3 +864,19 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   песочницы (прецеденты есть). Падение build-determinism negative
   wiring на отсутствующем p0_repro_harness.check_failures — unrelated
   к Phase 3 (файл есть в main), не трогать.
+- 2026-12-27: агент 1 закрыл диагноз P9: Let/Assign слота-среза в
+  codegen_aarch64.rs:410-416 и codegen_riscv64.rs:388-394 пишет только
+  ptr (x0/a0), длина теряется -> __rt_page_unmap exit_group(102).
+  Доказательства: SIR-дамп, дизасм с регистрами (x2=0), Unicorn-трасса
+  на CI-раннере; кандидатный патч только на раннере дал 8/8 exit=0
+  (mmap->mprotect->munmap). Координатор ОДОБРИЛ фикс в обоих
+  кодогенах отдельным PR (правило «шире одного файла — стоп»
+  исполнено агентом корректно, решение принято): PR несёт только
+  фикс + page_mapping.gld + Unicorn-харнесс + диагноз; probe-workflow
+  и probe_out бот-коммиты из PR-истории убрать cleanup-коммитом
+  (net-diff ноль), candidate_patch после лендинга удалить. Также
+  одобрена реализация ArgKind hardening (диагностика вместо
+  unreachable!() в sir_lifetime + новые ArgKind) следующим срезом
+  после P9. Фаза B (334 инстанса по функциональным группам: Fat/Buf,
+  Float, Atomic, Print/IO, math/bitops) — без ожидания новых
+  решений, порядок/гейты как в пакете агента 1.
