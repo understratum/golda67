@@ -1697,3 +1697,76 @@ fn p7_pipeline_runtime_divisor_call_kill_denied_under_certified() {
     assert!(body_debug(lf).contains("RuntimeDivMagic"), "Legacy rewrites with record: {:?}", lf.body);
     assert!(legacy.report.p7_rejected_operand_type >= 1, "invariance deny recorded under Legacy");
 }
+
+
+#[test]
+fn p7_pipeline_licm_let_clean_hoist_admits() {
+    // C9 part (1) positive: an invariant, trap-free let hoists
+    // under both policies with the checker admission recorded.
+    let src = "fn f(a: int, b: int, n: int) -> int { let mut s = 0\nfor i in 0..n { let q = a + b\ns = s + q }\nreturn s }\nfn main() -> int { return f(1, 2, 3) }";
+    for policy in [Policy::Legacy, Policy::Certified] {
+        let p = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, policy).unwrap();
+        assert_eq!(p.report.licm_hoists, 1, "clean let hoisted under {policy:?}");
+        assert_eq!(p.report.p7_admitted, 1, "invariance admitted under {policy:?}");
+        assert_eq!(p.report.p7_rejected_operand_type, 0, "no denies under {policy:?}");
+    }
+}
+
+#[test]
+fn p7_pipeline_licm_let_trapping_init_denied_under_certified() {
+    // C9 part (1) adversarial (design): `let q = a / d` inside the
+    // loop -- the site filter admits it (side-effect-free and
+    // invariant reads), so today it hoists into the preheader and
+    // a zero-trip loop gains a division. droppable denies under
+    // Certified: the let stays in the body (licm_hoists == 0) and
+    // part (3) then magic-rewrites the still-in-body Div under
+    // its own S9 gate. Legacy keeps today's hoist with the deny
+    // recorded.
+    let src = "fn f(a: int[0..100], d: int[2..100], n: int) -> int { let mut s = 0\nfor i in 0..n { let q = a / d\ns = s + q }\nreturn s }\nfn main() -> int { return f(9, 2, 3) }";
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert_eq!(cert.report.licm_hoists, 0, "trapping let NOT hoisted under Certified");
+    assert!(cert.report.p7_rejected_operand_type >= 1, "droppable deny recorded (OperandType)");
+    assert!(body_debug(cf).contains("RuntimeDivMagic"), "part (3) rewrites the in-body Div under Certified: {:?}", cf.body);
+
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, Policy::Legacy).unwrap();
+    let lf = legacy.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert_eq!(legacy.report.licm_hoists, 1, "Legacy keeps the pre-C9 hoist");
+    assert!(legacy.report.p7_rejected_operand_type >= 1, "deny recorded under Legacy");
+    assert!(!body_debug(lf).contains("RuntimeDivMagic"), "Legacy: no div rewrite (let hoisted whole): {:?}", lf.body);
+}
+
+#[test]
+fn p7_pipeline_licm_let_index_init_denied_under_certified() {
+    // C9 part (1) adversarial, Index form: `let q = values[5]` is
+    // invariant-read and side-effect-free by the site's lights,
+    // but hoisting it would trap on a zero-trip loop. droppable
+    // denies Index under Certified; Legacy hoists with record.
+    let src = "fn f(n: int) -> int { let mut values: [int; 64] = [0; 64]\nfor i in 0..64 { values[i] = i + n }\nlet mut total = 0\nfor i in 0..n { let q = values[5]\ntotal = total + q }\nreturn total }\nfn main() -> int { return f(3) }";
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, Policy::Certified).unwrap();
+    assert_eq!(cert.report.licm_hoists, 0, "index let NOT hoisted under Certified");
+    assert!(cert.report.p7_rejected_operand_type >= 1, "droppable deny recorded (OperandType)");
+
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, Policy::Legacy).unwrap();
+    assert_eq!(legacy.report.licm_hoists, 1, "Legacy keeps the pre-C9 hoist");
+    assert!(legacy.report.p7_rejected_operand_type >= 1, "deny recorded under Legacy");
+}
+
+#[test]
+fn p7_pipeline_arraysum_hoist_admits_under_certified() {
+    // C9 part (2) positive (same shape as the compiler_tests
+    // execution pin): the array is filled before the preheader
+    // point and never written in the span, so the checker admits
+    // and the sum hoists under both policies. The fill loop's
+    // writes happen-before the preheader and correctly do not
+    // deny.
+    let src = "fn f(n: int) -> int { let mut values: [int; 64] = [0; 64]\nfor i in 0..64 { values[i] = i + 1 }\nlet mut total = 0\nfor i in 0..n { total = total + array_sum(values) }\nreturn total }\nfn main() -> int { return f(3) }";
+    for policy in [Policy::Legacy, Policy::Certified] {
+        let p = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, policy).unwrap();
+        let f = p.funcs.iter().find(|f| f.name == "f").unwrap();
+        assert_eq!(p.report.licm_hoists, 1, "array sum hoisted under {policy:?}");
+        assert_eq!(p.report.p7_admitted, 1, "base-unwritten admitted under {policy:?}");
+        assert_eq!(p.report.p7_rejected_operand_type, 0, "no denies under {policy:?}");
+        assert!(f.locals.iter().any(|l| l.name.contains("__licm_array_sum_")), "sum slot allocated under {policy:?}");
+    }
+}

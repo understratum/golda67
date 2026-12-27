@@ -2578,6 +2578,17 @@ struct LicmWrites {
     scalars: HashSet<usize>,
     mems: HashSet<usize>,
     all_mems: bool,
+    /// Total write mentions per slot (direct writes plus call-kill
+    /// mentions); backs the C9 part (1) "written exactly once"
+    /// obligation. Count semantics are deliberately fail-closed:
+    /// a call mentioning a slot twice counts two writes.
+    counts: HashMap<usize, usize>,
+}
+
+impl LicmWrites {
+    fn bump(&mut self, slot: usize) {
+        *self.counts.entry(slot).or_insert(0) += 1;
+    }
 }
 
 fn licm_scan_expr_writes(e: &SirExpr, w: &mut LicmWrites) -> bool {
@@ -2592,6 +2603,7 @@ fn licm_scan_expr_writes(e: &SirExpr, w: &mut LicmWrites) -> bool {
         } => {
             if let Some(SirExpr::Var(bs)) = args.first() {
                 w.mems.insert(*bs);
+                w.bump(*bs);
             }
             args.iter().all(|a| licm_scan_expr_writes(a, w))
         }
@@ -2617,6 +2629,7 @@ fn licm_scan_expr_writes(e: &SirExpr, w: &mut LicmWrites) -> bool {
                     } => {
                         if let Some(SirExpr::Var(bs)) = sargs.first() {
                             w.mems.insert(*bs);
+                            w.bump(*bs);
                         }
                     }
                     SirExpr::Var(_) | SirExpr::Select { .. } | SirExpr::Call { .. }
@@ -2629,7 +2642,10 @@ fn licm_scan_expr_writes(e: &SirExpr, w: &mut LicmWrites) -> bool {
                 // argument may be mutated through the call.
                 let mut vars = HashSet::new();
                 if !licm_expr_read_slots(a, &mut vars) { return false; }
-                w.scalars.extend(vars);
+                for v in vars {
+                    w.scalars.insert(v);
+                    w.bump(v);
+                }
                 if !licm_scan_expr_writes(a, w) { return false; }
             }
             true
@@ -2682,14 +2698,17 @@ fn licm_scan_writes(stmts: &[SirStmt], w: &mut LicmWrites) -> bool {
         let ok = match s {
             SirStmt::Let { slot, init } | SirStmt::Assign { slot, val: init } => {
                 w.scalars.insert(*slot);
+                w.bump(*slot);
                 licm_scan_expr_writes(init, w)
             }
             SirStmt::IndexAssign { base_slot, idx, val } => {
                 w.mems.insert(*base_slot);
+                w.bump(*base_slot);
                 licm_scan_expr_writes(idx, w) && licm_scan_expr_writes(val, w)
             }
             SirStmt::FieldAssign { base_slot, val, .. } => {
                 w.mems.insert(*base_slot);
+                w.bump(*base_slot);
                 licm_scan_expr_writes(val, w)
             }
             SirStmt::Expr(e) => licm_scan_expr_writes(e, w),
@@ -2705,6 +2724,7 @@ fn licm_scan_writes(stmts: &[SirStmt], w: &mut LicmWrites) -> bool {
             }
             SirStmt::ForRange { iter_slot, start, end, body, .. } => {
                 w.scalars.insert(*iter_slot);
+                w.bump(*iter_slot);
                 licm_scan_expr_writes(start, w)
                     && licm_scan_expr_writes(end, w)
                     && licm_scan_writes(body, w)
@@ -2716,6 +2736,7 @@ fn licm_scan_writes(stmts: &[SirStmt], w: &mut LicmWrites) -> bool {
             }
             SirStmt::SimdVecLoop { dst_slot, .. } => {
                 w.mems.insert(*dst_slot);
+                w.bump(*dst_slot);
                 true
             }
             SirStmt::Prefetch { idx, .. } => licm_scan_expr_writes(idx, w),
@@ -2822,6 +2843,125 @@ pub fn admit_divisor_invariant(
     report: &mut crate::ast::SuperoptReport,
 ) -> bool {
     if check_divisor_invariant(body, d_slot) {
+        report.p7_admitted += 1;
+        true
+    } else {
+        report.p7_rejected_operand_type += 1;
+        if policy.is_certified() { false } else { report.p7_admitted += 1; true }
+    }
+}
+
+
+fn licm_expr_reads_mem(e: &SirExpr) -> bool {
+    match e {
+        SirExpr::Index { .. } | SirExpr::SafeGetOr { .. } | SirExpr::FieldLoad { .. } => true,
+        SirExpr::Unary { expr: a, .. } | SirExpr::Popcnt(a) | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a) | SirExpr::Bswap(a) | SirExpr::Abs(a) | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a) => licm_expr_reads_mem(a),
+        SirExpr::Binary { lhs, rhs, .. } | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs) | SirExpr::Rotr(lhs, rhs) | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs) | SirExpr::Max(lhs, rhs) => {
+            licm_expr_reads_mem(lhs) || licm_expr_reads_mem(rhs)
+        }
+        SirExpr::Fma { a, b, c } | SirExpr::Clamp(a, b, c)
+        | SirExpr::Select { cond: a, then_val: b, else_val: c } => {
+            licm_expr_reads_mem(a) || licm_expr_reads_mem(b) || licm_expr_reads_mem(c)
+        }
+        SirExpr::ClosedFormLinearSum { start, end, .. } => {
+            licm_expr_reads_mem(start) || licm_expr_reads_mem(end)
+        }
+        SirExpr::ClosedFormSquareSum { end } | SirExpr::ClosedFormXorZeroToN { end } => {
+            licm_expr_reads_mem(end)
+        }
+        SirExpr::RuntimeDivMagic { dividend, divisor, .. } => {
+            licm_expr_reads_mem(dividend) || licm_expr_reads_mem(divisor)
+        }
+        SirExpr::Lea { base, index, .. } => {
+            base.as_ref().is_some_and(|b| licm_expr_reads_mem(b)) || licm_expr_reads_mem(index)
+        }
+        SirExpr::ArrayLit { elems, .. } | SirExpr::StructLit { fields: elems, .. } => {
+            elems.iter().any(licm_expr_reads_mem)
+        }
+        SirExpr::ArrayRepeat { val, .. } => licm_expr_reads_mem(val),
+        SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
+            args.iter().any(licm_expr_reads_mem)
+        }
+        SirExpr::ParReduce { start, end, init, body_expr, .. } => {
+            licm_expr_reads_mem(start) || licm_expr_reads_mem(end)
+                || licm_expr_reads_mem(init) || licm_expr_reads_mem(body_expr)
+        }
+        SirExpr::Int(_) | SirExpr::FloatBits(_) | SirExpr::Bool(_) | SirExpr::StrId(_)
+        | SirExpr::Var(_) | SirExpr::Await { .. } => false,
+    }
+}
+
+/// C9 part (1) invariant-Let facility: the checker re-derives the
+/// three design obligations over the current loop body (the site
+/// hands us the body with earlier hoists already removed, so
+/// chained invariant lets re-derive cleanly):
+///   * init reads only slots never written in the body
+///     (recomputed writes incl. nested stmts and call kills);
+///   * init is `droppable` -- a zero-trip loop must not gain a
+///     trap (denies Div/Rem/Index/SafeGetOr and effectful forms;
+///     the site's `is_side_effect_free` alone admits trapping
+///     inits, which is exactly the design's adversarial case);
+///   * the let's slot is written exactly once in the body (the
+///     hoisted Let itself; call-kill mentions count as writes).
+/// Any unaccountable form denies (fail-closed).
+pub fn check_licm_let_admissible(body: &[SirStmt], slot: usize, init: &SirExpr) -> bool {
+    let mut w = LicmWrites::default();
+    if !licm_scan_writes(body, &mut w) { return false; }
+    if w.counts.get(&slot).copied().unwrap_or(0) != 1 { return false; }
+    if droppable(init).is_err() { return false; }
+    let mut reads = HashSet::new();
+    if !licm_expr_read_slots(init, &mut reads) { return false; }
+    if reads.iter().any(|r| w.scalars.contains(r)) { return false; }
+    if licm_expr_reads_mem(init) && (w.all_mems || reads.iter().any(|r| w.mems.contains(r))) {
+        return false;
+    }
+    true
+}
+
+/// Counter/policy gate for the invariant-Let hoist; deny class is
+/// OperandType (unproven invariance obligation, same family as
+/// `admit_runtime_magic` / `admit_divisor_invariant`).
+pub fn admit_licm_let_hoist(
+    body: &[SirStmt], slot: usize, init: &SirExpr, policy: Policy,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    if check_licm_let_admissible(body, slot, init) {
+        report.p7_admitted += 1;
+        true
+    } else {
+        report.p7_rejected_operand_type += 1;
+        if policy.is_certified() { false } else { report.p7_admitted += 1; true }
+    }
+}
+
+/// C9 part (2) ArraySum facility: the sum's base slot must be
+/// unwritten over the whole span that executes from the preheader
+/// point -- site-supplied `span` is `preheader ++ body` (hoisted
+/// lets are preheader writes; writes before the preheader point
+/// happen-before the loop and cannot affect invariance). The
+/// recomputed scan includes nested bodies and call kills, so an
+/// aliasing `arr[i] = ...` anywhere in the span denies. Fail
+/// closed on unaccountable forms and on all-mems poisoning. (The
+/// ArraySum itself needs no `droppable` proof: it is a pure read
+/// of a fixed-size array -- trap-free by construction, and its
+/// result is dead on a zero-trip loop.)
+pub fn check_arraysum_base_unwritten(span: &[SirStmt], base_slot: usize) -> bool {
+    let mut w = LicmWrites::default();
+    if !licm_scan_writes(span, &mut w) { return false; }
+    !w.all_mems && !w.scalars.contains(&base_slot) && !w.mems.contains(&base_slot)
+}
+
+/// Counter/policy gate for the ArraySum hoist; deny class is
+/// OperandType (same algebra as `admit_licm_let_hoist`).
+pub fn admit_arraysum_hoist(
+    span: &[SirStmt], base_slot: usize, policy: Policy,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    if check_arraysum_base_unwritten(span, base_slot) {
         report.p7_admitted += 1;
         true
     } else {

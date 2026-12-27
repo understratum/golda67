@@ -1577,21 +1577,50 @@ fn run_licm_and_runtime_hoist(
                 // 1. Hoist loop-invariant `Let { slot, init }` out of the loop!
                 let mut preheader: Vec<SirStmt> = Vec::new();
                 let mut remaining: Vec<SirStmt> = Vec::with_capacity(inner.len());
-                for s in inner {
-                    if let SirStmt::Let { slot, ref init } = s {
+                let mut hoist_idx = 0;
+                while hoist_idx < inner.len() {
+                    let cur = hoist_idx;
+                    hoist_idx += 1;
+                    // Placeholder swap keeps the unprocessed tail
+                    // addressable for the C9 checker (its body view
+                    // is remaining ++ current ++ tail; placeholders
+                    // in the processed prefix are never scanned).
+                    let s = std::mem::replace(&mut inner[cur], SirStmt::Break);
+                    let mut hoisted_slot: Option<usize> = None;
+                    if let SirStmt::Let { slot, init } = &s {
+                        let slot = *slot;
                         if !matches!(init, SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::Var(_))
                             && is_side_effect_free(init)
                             && expr_is_loop_invariant(init, &mutated_scalars, &mutated_mems)
                             && count_slot_writes(&remaining, slot) == 0
                         {
+                            // C9 facility (part 1): the checker
+                            // re-derives invariance + droppable +
+                            // written-exactly-once over the current
+                            // body BEFORE the hoist (fail-closed:
+                            // Certified keeps the Let in the body;
+                            // the zero-trip trap case -- a trapping
+                            // init the site filter admits -- denies
+                            // here).
+                            let mut full_body: Vec<SirStmt> = remaining.clone();
+                            full_body.push(s.clone());
+                            full_body.extend(inner[hoist_idx..].iter().cloned());
+                            if crate::trust::admit_licm_let_hoist(
+                                &full_body, slot, init, report.p7_policy, report,
+                            ) {
+                                hoisted_slot = Some(slot);
+                            }
+                        }
+                    }
+                    match hoisted_slot {
+                        Some(slot) => {
                             preheader.push(s);
                             mutated_scalars.remove(&slot);
                             report.licm_hoists += 1;
                             report.estimated_cycles_saved += 32;
-                            continue;
                         }
+                        None => remaining.push(s),
                     }
-                    remaining.push(s);
                 }
                 inner = remaining;
 
@@ -1626,7 +1655,7 @@ fn run_licm_and_runtime_hoist(
                                             && !mutated_mems.contains(&base_slot)
                                             && matches!(locals.get(base_slot).map(|l| &l.ty), Some(Type::Array(_, _))) =>
                                     {
-                                        Some(rhs.clone())
+                                        Some((rhs.clone(), base_slot))
                                     }
                                     _ => None,
                                 },
@@ -1635,26 +1664,38 @@ fn run_licm_and_runtime_hoist(
                         }
                         _ => None,
                     };
-                    if let Some(sum_expr) = invariant_sum {
-                        let sum_slot = locals.len();
-                        locals.push(LocalSlot {
-                            name: format!("__licm_array_sum_{sum_slot}"),
-                            ty: Type::int(),
-                            qword_count: 1,
-                        });
-                        preheader.push(SirStmt::Let {
-                            slot: sum_slot,
-                            init: *sum_expr,
-                        });
-                        if let SirStmt::Assign {
-                            val: SirExpr::Binary { rhs, .. },
-                            ..
-                        } = &mut inner[0]
-                        {
-                            *rhs = Box::new(SirExpr::Var(sum_slot));
+                    if let Some((sum_expr, base_slot)) = invariant_sum {
+                        // C9 facility (part 2): the checker
+                        // re-derives that the base slot is unwritten
+                        // over the whole preheader-to-loop span
+                        // BEFORE the sum slot allocates (fail-closed:
+                        // Certified keeps the in-loop ArraySum; an
+                        // aliasing write in the span denies).
+                        let mut span: Vec<SirStmt> = preheader.clone();
+                        span.extend(inner.iter().cloned());
+                        if crate::trust::admit_arraysum_hoist(
+                            &span, base_slot, report.p7_policy, report,
+                        ) {
+                            let sum_slot = locals.len();
+                            locals.push(LocalSlot {
+                                name: format!("__licm_array_sum_{sum_slot}"),
+                                ty: Type::int(),
+                                qword_count: 1,
+                            });
+                            preheader.push(SirStmt::Let {
+                                slot: sum_slot,
+                                init: *sum_expr,
+                            });
+                            if let SirStmt::Assign {
+                                val: SirExpr::Binary { rhs, .. },
+                                ..
+                            } = &mut inner[0]
+                            {
+                                *rhs = Box::new(SirExpr::Var(sum_slot));
+                            }
+                            report.licm_hoists += 1;
+                            report.estimated_cycles_saved += 32;
                         }
-                        report.licm_hoists += 1;
-                        report.estimated_cycles_saved += 32;
                     }
                 }
 
