@@ -1033,3 +1033,15 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   Инвентарь windows-process НЕ изменён: доказательство — нативный
   V2=0/42 следующим синком агента 6 в #165. C9 разблокирован
   координатором следующим срезом агента 4.
+- 2026-12-27: агент 4 закрыл C9 PR #195 (3 stacked-коммита поверх
+  b22665d: divider invariance+lazy slots; invariant-Let gate с
+  droppable/written-once — закрыта живая zero-trip trap-дыра сайта;
+  ArraySum span preheader++body; write-scan facility в trust.rs,
+  call-kills fail-closed). Координатор дождался зелёных чеков 3/3
+  вживую (pending→pass), состав 6 файлов без windows_process;
+  PR #195 СМЕРЖЕН в main (1ce55d1). Остаток класса C: 14→13.
+  Следующий срез агента 4 по рекомендованному порядку дизайна —
+  S10/C1 LEA family (не C10): lea_identity checker в trust.rs
+  (коэффициенты mod 2^64, scale {1,2,4,8}, disp i32, int-typed atoms,
+  droppable при уменьшении числа вычислений), гейт всех 8 superopt
+  сайтов; C10 остаётся S20.
