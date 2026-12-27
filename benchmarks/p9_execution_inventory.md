@@ -16,7 +16,8 @@
 | Windows no-follow paths/no-replace publication native gate | `.github/workflows/windows-memory.yml:30-31` | исполняется в CI |
 | Windows handle-based directory iteration native gate | `.github/workflows/windows-memory.yml:32-33` | исполняется в CI |
 | Windows process native execution receipt | `docs/GOLDA_R1_PROCESS.md:195-196`; `docs/GOLDA_R1_WINDOWS_PROCESS_RECEIPT.json:16` | пропущено |
-| `native_windows_executes_process_images_and_compares_exit_codes` | `tests/windows_process_tests.rs:104-106`; `.github/workflows/windows-memory.yml:22-33`; `.github/workflows/unreachable-cwd.yml:95-106` | неизвестно |
+| `native_windows_executes_process_images_and_compares_exit_codes` | `tests/windows_process_tests.rs`; `.github/workflows/windows-process.yml`; CI run `52144504832`, job `161240841854`, head `f8b9ba31fbaf3a9b9f50291ce89e2252cf4a92c0` | **PASS/executed**: exact test via `windows-process.yml`; V1/V2 assertions passed for all 16 native images |
+| Windows process native execution (windows-process workflow) | `.github/workflows/windows-process.yml`; CI run `52144504832`, job `161240841854`, head `f8b9ba31fbaf3a9b9f50291ce89e2252cf4a92c0` | **PASS/executed**: native execution via `windows-process.yml`; asserting V1/V2 ladder passed for all 16 native images |
 | Windows process Rust PE/layout/imports gate | `docs/GOLDA_R1_PROCESS.md:186-188`; `tests/windows_process_tests.rs:75-103` | только emit |
 | Windows process Unicorn shim | `docs/GOLDA_R1_PROCESS.md:189-196`; `docs/GOLDA_R1_WINDOWS_PROCESS_EMULATION.json:2-5` | неизвестно |
 | Windows scheduler generated-byte checks | `docs/WINDOWS_SCHEDULER.md:11` | только emit |
