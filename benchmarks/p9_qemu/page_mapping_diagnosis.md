@@ -71,39 +71,24 @@ Runtime uses `mmap=222`, `mprotect=226`, `munmap=215` on both AArch64
 (`mov x8,#…`) and RISC-V (`li a7,…`). These match the generic Linux table and the
 harness. Exit is `exit_group=94` on both. The numbers are **not** the cause.
 
-## Candidate fix (STOP: touches two files, so not committed)
+## Status
 
-`benchmarks/p9_qemu/candidate_let_slice_len.patch`: in both codegens, after the
-first-register store in `Let`/`Assign`, also store the length register when the
-slot is a slice:
+**Fix in `main` through this branch's PR** (not yet merged when this line was
+written; see the PR for the merge state). The fix is the slice-`Let` store in
+`src/codegen_aarch64.rs` and `src/codegen_riscv64.rs`: when the destination
+slot is a slice, the length register is stored at `off + 8` as well as the
+pointer at `off`. The layout matches the `SirExpr::Var` load on both targets.
+Scalar paths are unchanged. x86-64 already stores both words in
+`emit_store_expr_into_slot` and is the reference for this change.
 
-```rust
-if self.slot_is_slice.get(*slot).copied().unwrap_or(false) {
-    self.emit_str_fp_off(1, off + 8);   // aarch64; riscv64: emit_sd_fp(11, off + 8)
-}
-```
+Checks:
 
-Experiment (applied on the CI runner only, `src/` untouched in git): **8 of 8 runs
-exit 0** with the trace `mmap → mprotect → munmap(0x400000000000, 0x2000) → exit(0)`
-(`benchmarks/p9_qemu/probe_out.txt`).
-
-## Why this is STOP, not a commit
-
-The coordinator's rule: a fix that is wider than one file is a stop with a plan.
-This fix needs both `codegen_aarch64.rs` and `codegen_riscv64.rs`, and it changes
-every slice `Let`/`Assign` on both targets, so the blast radius is wider than a
-page-mapping test. The plan, to be approved before any commit:
-
-1. Apply the patch to `src/codegen_aarch64.rs` and `src/codegen_riscv64.rs`.
-2. Add `page_mapping_runtime_tests` cases that execute the program under Unicorn
-   (harness `benchmarks/p9_qemu/unicorn_linux_svc.py`) for both targets and O0..O3,
-   with expected exit 0, plus a regression that the trap (102) is gone.
-3. Re-run the full aarch64 and riscv64 suites (`aarch64_lea_subset_tests`,
-   `riscv64_lea_subset_tests`, `page_mapping_runtime_tests`, the cross-target
-   schema tests) and the full `cargo test --release --no-fail-fast`.
-4. Check that the slice-`Let` change does not alter any x86-64 output (the patch
-   does not touch x86).
-5. QEMU run when available; until then, Unicorn is the strongest evidence.
+- `tests/p9_page_mapping_elf_tests.rs`: `page_mapping.gld` compiles to a valid
+  ELF for linux-aarch64 and linux-riscv64 at O0..O3 (ELF level).
+- `benchmarks/p9_qemu/run_page_mapping_matrix.py`: builds the same 8 cases and runs
+  them in the Unicorn harness; every case must exit 0. Before the fix: 8 of 8
+  exit 102 (`probe_out_baseline.txt`, in git history at `00b3582`; removed from the tree by `0b56095`); with
+  the fix: 8 of 8 exit 0 (candidate experiment on the runner).
 
 ## Limits (stated plainly)
 
@@ -112,5 +97,5 @@ page-mapping test. The plan, to be approved before any commit:
   the compiler is built and run in CI only.
 - The harness supports `mmap`, `mprotect`, `munmap`, `madvise`, `write`, `exit`,
   `exit_group`. Any other syscall returns `-ENOSYS` and is reported.
-- The candidate fix is validated on the 4-syscall page-mapping program only. Other
+- The fix is validated on the 4-syscall page-mapping program only. Other
   slice-`Let` shapes on AArch64 and RISC-V are not covered by the probe.
