@@ -1,0 +1,69 @@
+warning: unused variable: `b`
+    --> src/trust.rs:1881:57
+     |
+1881 |             bin_parts(inner, BinOp::BitXor).filter(|(a, b)| expr_eq(a, r)).map(|(a, b)| (b, a))
+     |                                                         ^ help: if this is intentional, prefix it with an underscore: `_b`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `a`
+    --> src/trust.rs:1878:54
+     |
+1878 |             bin_parts(inner, BinOp::BitXor).filter(|(a, b)| expr_eq(b, r)).map(|(a, b)| (a, b))
+     |                                                      ^ help: if this is intentional, prefix it with an underscore: `_a`
+
+warning: unused variable: `b`
+    --> src/trust.rs:1875:54
+     |
+1875 |             bin_parts(inner, BinOp::Add).filter(|(a, b)| expr_eq(a, r)).map(|(a, b)| (b, a))
+     |                                                      ^ help: if this is intentional, prefix it with an underscore: `_b`
+
+warning: unused variable: `a`
+    --> src/trust.rs:1872:51
+     |
+1872 |             bin_parts(inner, BinOp::Add).filter(|(a, b)| expr_eq(b, r)).map(|(a, b)| (a, b))
+     |                                                   ^ help: if this is intentional, prefix it with an underscore: `_a`
+
+warning: unused variable: `a`
+    --> src/trust.rs:1869:51
+     |
+1869 |             bin_parts(inner, BinOp::Sub).filter(|(a, b)| expr_eq(b, r)).map(|(a, b)| (a, b))
+     |                                                   ^ help: if this is intentional, prefix it with an underscore: `_a`
+
+warning: `golda` (lib) generated 5 warnings (run `cargo fix --lib -p golda` to apply 5 suggestions)
+   Compiling golda v1.0.0 (/home/runner/work/golda67/golda67)
+warning: unused import: `validate_translation_equivalence`
+  --> src/main.rs:16:68
+   |
+16 |     prove_peephole_identities_exhaustive, run_differential_fuzzer, validate_translation_equivalence,
+   |                                                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused imports: `compile_file_with_options` and `compile_source_with_options`
+  --> src/main.rs:20:75
+   |
+20 |     compile_file_to_path_with_options, compile_file_to_path_with_symbols, compile_file_with_options,
+   |                                                                           ^^^^^^^^^^^^^^^^^^^^^^^^^
+21 |     compile_source_with_options, compile_tests_file_to_path, disassemble_file,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `golda` (bin "golda") generated 2 warnings (run `cargo fix --bin "golda" -p golda` to apply 2 suggestions)
+    Finished `release` profile [optimized] target(s) in 37.68s
+     Running tests/linear_struct_field_tests.rs (target/release/build/golda/80c5b43fcc73b23d/out/linear_struct_field_tests-80c5b43fcc73b23d)
+
+running 10 tests
+test aggregate_field_reinitialization_requires_all_old_owners_to_be_consumed ... ok
+test allocator_owned_buffer_round_trips_through_nested_helper_sret ... ok
+test borrowed_field_alias_is_usable_until_owner_consumption_but_not_after ... ok
+test helper_can_return_a_fresh_owner_inside_a_struct ... ok
+test linear_struct_can_move_through_a_helper_and_sret_return ... ok
+test nested_field_assignment_reinitializes_only_after_all_old_owners_move ... ok
+test nested_field_moves_preserve_siblings_and_scalar_fields ... ok
+test overwriting_a_live_linear_field_is_rejected ... ok
+test ownership_state_must_agree_across_if_branches ... ok
+test partially_moved_aggregate_cannot_be_passed_as_a_whole ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+RERUN_RC=0
