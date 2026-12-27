@@ -4,6 +4,9 @@ name: P9 page_mapping Unicorn probe (diagnostic)
 # syscall interception. Evidence level: emulation, not QEMU/hardware.
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - arena/6609a177-golda67
 permissions:
   contents: read
 jobs:
