@@ -535,3 +535,50 @@ fn p7_s8_b5_mulhi_const_fold_witnesses() {
     let nonlit = SirExpr::StdCall { func: StdFn::MulHi64, args: vec![int_local(), SirExpr::Int(2)] };
     deny("const_fold", nonlit, SirExpr::Int(0), WitnessDeny::PatternMismatch);
 }
+
+// --- S8 / B6: add reassociation (codegen prep) ---
+
+#[test]
+fn p7_s8_b6_add_reassociate_witnesses() {
+    let a = int_local(); // slot 0 (acc)
+    let i1 = SirExpr::Int(1);
+    let i2 = SirExpr::Int(2);
+    let i3 = SirExpr::Int(3);
+    // Positives: (acc + x) + y -> acc + (x + y), deeper spines, and
+    // the innermost-Var-on-the-right spelling the site extracts.
+    accept(RewriteRule::AddReassociateRight,
+        bin(BinOp::Add, bin(BinOp::Add, a.clone(), i1.clone()), i2.clone()),
+        bin(BinOp::Add, a.clone(), bin(BinOp::Add, i1.clone(), i2.clone())));
+    accept(RewriteRule::AddReassociateRight,
+        bin(BinOp::Add, bin(BinOp::Add, bin(BinOp::Add, a.clone(), i1.clone()), i2.clone()), i3.clone()),
+        bin(BinOp::Add, a.clone(), bin(BinOp::Add, bin(BinOp::Add, i1.clone(), i2.clone()), i3.clone())));
+    accept(RewriteRule::AddReassociateRight,
+        bin(BinOp::Add, bin(BinOp::Add, i1.clone(), a.clone()), i2.clone()),
+        bin(BinOp::Add, a.clone(), bin(BinOp::Add, i1.clone(), i2.clone())));
+    // Rest mismatch (operand-swapped flattening) denies.
+    deny("add_reassociate_right",
+        bin(BinOp::Add, bin(BinOp::Add, a.clone(), i1.clone()), i2.clone()),
+        bin(BinOp::Add, a.clone(), bin(BinOp::Add, i2.clone(), i1.clone())), WitnessDeny::PatternMismatch);
+    // Reassociation across a non-Add node has no acc strip.
+    deny("add_reassociate_right",
+        bin(BinOp::Mul, bin(BinOp::Add, a.clone(), i1.clone()), i2.clone()),
+        bin(BinOp::Add, a.clone(), bin(BinOp::Add, i1.clone(), i2.clone())), WitnessDeny::PatternMismatch);
+    // No-op witness (already flattened) denies.
+    deny("add_reassociate_right",
+        bin(BinOp::Add, a.clone(), bin(BinOp::Add, i1.clone(), i2.clone())),
+        bin(BinOp::Add, a.clone(), bin(BinOp::Add, i1.clone(), i2.clone())), WitnessDeny::PatternMismatch);
+    // After lhs not the accumulator Var denies.
+    deny("add_reassociate_right",
+        bin(BinOp::Add, bin(BinOp::Add, a.clone(), i1.clone()), i2.clone()),
+        bin(BinOp::Add, bin(BinOp::Add, a.clone(), i1.clone()), i2.clone()), WitnessDeny::PatternMismatch);
+    // Aliasing: the rest reads the accumulator slot -- denied
+    // fail-closed (slot-aliasing adversarial).
+    deny("add_reassociate_right",
+        bin(BinOp::Add, bin(BinOp::Add, a.clone(), a.clone()), i1.clone()),
+        bin(BinOp::Add, a.clone(), bin(BinOp::Add, a.clone(), i1.clone())), WitnessDeny::PatternMismatch);
+    // Float accumulator denies OperandType.
+    let fl = float_local();
+    deny("add_reassociate_right",
+        bin(BinOp::Add, bin(BinOp::Add, fl.clone(), i1.clone()), i2.clone()),
+        bin(BinOp::Add, fl.clone(), bin(BinOp::Add, i1.clone(), i2.clone())), WitnessDeny::OperandType);
+}

@@ -1524,3 +1524,55 @@ fn p7_pipeline_mulhi_const_fold_admits_under_certified() {
         }
     }
 }
+
+// ---- S8 / B6: add reassociation in codegen prep ----
+
+fn acc_slot(f: &SirFunc) -> usize {
+    f.locals.iter().position(|l| l.name == "acc").expect("acc local")
+}
+fn has_flattened_acc_add(f: &SirFunc) -> bool {
+    let acc = acc_slot(f);
+    func_contains(f, &|e| matches!(e, SirExpr::Binary { op: BinOp::Add, lhs, rhs, .. }
+        if matches!(lhs.as_ref(), SirExpr::Var(s) if *s == acc)
+            && matches!(rhs.as_ref(), SirExpr::Binary { op: BinOp::Add, .. })))
+}
+
+#[test]
+fn p7_pipeline_add_reassociate_admits_under_certified() {
+    // acc must not be copy-propagated away before prep (a plain
+    // `acc = a` init is substituted upstream); a*2 init keeps the
+    // Var(acc) spine alive for the gated site.
+    let src = "fn f(a: int, b: int) -> int { let mut acc = a * 2\nacc = acc + a + b\nreturn acc }\nfn main() -> int { return f(3, 1) }";
+    for policy in [Policy::Legacy, Policy::Certified] {
+        let p = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, policy).unwrap();
+        let f = p.funcs.iter().find(|f| f.name == "f").unwrap();
+        assert!(has_flattened_acc_add(f), "reassociated acc + (a + b) under {policy:?}: {:?}", f.body);
+        assert_eq!(p.report.p7_admitted, 1, "add_reassociate_right admitted under {policy:?}");
+        assert_eq!(p.report.p7_rejected_pattern_mismatch, 0);
+    }
+}
+
+#[test]
+fn p7_pipeline_add_reassociate_aliasing_rest_gated_by_policy() {
+    // The rest (10 / acc) + b reads the accumulator slot: Certified
+    // keeps the original (acc + (10/acc)) + b nesting; Legacy
+    // flattens with the PatternMismatch deny recorded. (Plain
+    // acc-reading rests like acc + acc are LEA-fused by superopt
+    // before prep; the Div read is the surviving aliasing shape.)
+    let src = "fn f(a: int[1..100], b: int) -> int { let mut acc = a * 2\nacc = acc + (10 / acc) + b\nreturn acc }\nfn main() -> int { return f(3, 1) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Legacy).unwrap();
+    let lf = legacy.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(has_flattened_acc_add(lf), "Legacy flattens aliased reassociation: {:?}", lf.body);
+    assert_eq!(legacy.report.p7_rejected_pattern_mismatch, 1);
+    assert_eq!(legacy.report.p7_admitted, 1);
+
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(!has_flattened_acc_add(cf), "Certified keeps original nesting: {:?}", cf.body);
+    let acc = acc_slot(cf);
+    assert!(func_contains(cf, &|e| matches!(e, SirExpr::Binary { op: BinOp::Add, lhs, .. }
+        if matches!(lhs.as_ref(), SirExpr::Binary { op: BinOp::Add, lhs: l2, .. } if matches!(l2.as_ref(), SirExpr::Var(s) if *s == acc)))),
+        "Certified keeps (acc + (10/acc)) + b shape: {:?}", cf.body);
+    assert_eq!(cert.report.p7_rejected_pattern_mismatch, 1);
+    assert_eq!(cert.report.p7_admitted, 0);
+}

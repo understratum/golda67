@@ -1438,6 +1438,7 @@ pub enum RewriteRule {
     SelectConstArm, SelectSameArms,
     DivPow2Shift, RemPow2Mask,
     AndnLeft, AndnRight, Blsi, Blsr,
+    AddReassociateRight,
 }
 impl RewriteRule {
     pub fn from_name(name: &str) -> Option<Self> {
@@ -1487,6 +1488,7 @@ impl RewriteRule {
             "andn_right" => Self::AndnRight,
             "blsi" => Self::Blsi,
             "blsr" => Self::Blsr,
+            "add_reassociate_right" => Self::AddReassociateRight,
             _ => return None,
         })
     }
@@ -1537,6 +1539,7 @@ impl RewriteRule {
             Self::AndnRight => "andn_right",
             Self::Blsi => "blsi",
             Self::Blsr => "blsr",
+            Self::AddReassociateRight => "add_reassociate_right",
         }
     }
 }
@@ -1654,6 +1657,78 @@ fn contains_call(e: &SirExpr) -> bool {
         SirExpr::ArrayLit { elems, .. } => elems.iter().any(contains_call),
         SirExpr::ArrayRepeat { val, .. } => contains_call(val),
         SirExpr::Index { idx, .. } | SirExpr::SafeGetOr { idx, .. } => contains_call(idx),
+        _ => false,
+    }
+}
+
+/// Checker-side mirror of the codegen-prep accumulator strip
+/// (ssa_opt::extract_left_acc_add): remove the single Var(slot)
+/// leaf from a left-nested Add spine (either side at the innermost
+/// Add), returning the remaining sum. Recomputed here, never
+/// trusted from the site.
+fn strip_acc_add(e: &SirExpr, slot: usize) -> Option<SirExpr> {
+    match e {
+        SirExpr::Binary { op: BinOp::Add, lhs, rhs, .. } => {
+            if matches!(lhs.as_ref(), SirExpr::Var(s) if *s == slot) {
+                Some((**rhs).clone())
+            } else if matches!(rhs.as_ref(), SirExpr::Var(s) if *s == slot) {
+                Some((**lhs).clone())
+            } else {
+                strip_acc_add(lhs, slot).map(|rem_l| SirExpr::Binary {
+                    op: BinOp::Add,
+                    lhs: Box::new(rem_l),
+                    rhs: rhs.clone(),
+                    lhs_iv: crate::ast::Interval::full_i64(),
+                    rhs_iv: crate::ast::Interval::full_i64(),
+                })
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Does `e` read local slot `slot` anywhere (Var use, or a
+/// slot-indexed form naming it)? Conservative alias scan for the
+/// reassociation rule: exotic composite forms not listed fall to
+/// `false`, which only weakens this extra guard -- the wrapping
+/// identity itself is order-preserving regardless.
+fn expr_reads_slot(e: &SirExpr, slot: usize) -> bool {
+    match e {
+        SirExpr::Var(s) => *s == slot,
+        SirExpr::Unary { expr, .. }
+        | SirExpr::Popcnt(expr) | SirExpr::Tzcnt(expr) | SirExpr::Lzcnt(expr)
+        | SirExpr::Bswap(expr) | SirExpr::Abs(expr) | SirExpr::Blsr(expr) | SirExpr::Blsi(expr)
+        | SirExpr::ArrayRepeat { val: expr, .. } =>
+            expr_reads_slot(expr, slot),
+        SirExpr::Index { base_slot, idx, .. } =>
+            *base_slot == slot || expr_reads_slot(idx, slot),
+        SirExpr::Binary { lhs, rhs, .. } | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs) | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs) | SirExpr::Min(lhs, rhs) | SirExpr::Max(lhs, rhs) =>
+            expr_reads_slot(lhs, slot) || expr_reads_slot(rhs, slot),
+        SirExpr::Fma { a, b, c } | SirExpr::Clamp(a, b, c) =>
+            expr_reads_slot(a, slot) || expr_reads_slot(b, slot) || expr_reads_slot(c, slot),
+        SirExpr::Select { cond, then_val, else_val } =>
+            expr_reads_slot(cond, slot) || expr_reads_slot(then_val, slot) || expr_reads_slot(else_val, slot),
+        SirExpr::RuntimeDivMagic { dividend, divisor, mul_slot, shift_slot } =>
+            *mul_slot == slot || *shift_slot == slot
+                || expr_reads_slot(dividend, slot) || expr_reads_slot(divisor, slot),
+        SirExpr::Lea { base, index, .. } =>
+            base.as_ref().is_some_and(|b| expr_reads_slot(b, slot)) || expr_reads_slot(index, slot),
+        SirExpr::ClosedFormLinearSum { start, end, .. } =>
+            expr_reads_slot(start, slot) || expr_reads_slot(end, slot),
+        SirExpr::ClosedFormSquareSum { end } | SirExpr::ClosedFormXorZeroToN { end } =>
+            expr_reads_slot(end, slot),
+        SirExpr::ArrayLit { elems, .. } | SirExpr::StructLit { fields: elems, .. } =>
+            elems.iter().any(|x| expr_reads_slot(x, slot)),
+        SirExpr::SafeGetOr { base_slot, idx, fallback, .. } =>
+            *base_slot == slot || expr_reads_slot(idx, slot) || expr_reads_slot(fallback, slot),
+        SirExpr::FieldLoad { base_slot, .. } => *base_slot == slot,
+        SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } =>
+            args.iter().any(|a| expr_reads_slot(a, slot)),
+        SirExpr::ParReduce { start, end, init, body_expr, .. } =>
+            expr_reads_slot(start, slot) || expr_reads_slot(end, slot)
+                || expr_reads_slot(init, slot) || expr_reads_slot(body_expr, slot),
         _ => false,
     }
 }
@@ -2086,6 +2161,37 @@ pub fn check_rewrite_witness(w: &RewriteWitness, func: &SirFunc) -> WitnessVerdi
             Ok(()) => WV::Accept,
             Err(d) => deny(d),
         };
+    }
+    // add_reassociate_right (S8/B6): (acc + a) + b -> acc + (a + b),
+    // generalized over the left Add spine the codegen-prep site
+    // extracts. Wrapping addition is associative and every operand
+    // keeps its evaluation position (acc, then the rest in order),
+    // so this is a kept-once identity. The checker still requires:
+    // after == Add(Var(acc), rest) with rest exactly the
+    // acc-stripped before-spine (recomputed by strip_acc_add),
+    // before != after (no no-op witnesses), the whole `after`
+    // int-typed in the frame (acc slot included), and rest not
+    // reading acc -- a subexpression read of the accumulator slot
+    // is an aliasing shape the flattening admits only fail-closed
+    // (PatternMismatch). Reassociation across a non-Add node has
+    // no strip and denies the same way.
+    if rule == RewriteRule::AddReassociateRight {
+        let parts = match &w.after {
+            SirExpr::Binary { op: BinOp::Add, lhs, rhs, .. } => match lhs.as_ref() {
+                SirExpr::Var(s) => Some((*s, rhs.as_ref())),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((slot, rest)) = parts else { return deny(WD::PatternMismatch) };
+        if expr_eq(&w.before, &w.after) { return deny(WD::PatternMismatch); }
+        let Some(stripped) = strip_acc_add(&w.before, slot) else { return deny(WD::PatternMismatch) };
+        if !expr_eq(rest, &stripped) { return deny(WD::PatternMismatch); }
+        if !int_typed(&w.after, func) {
+            return deny(if contains_call(&w.after) { WD::DroppedEffect } else { WD::OperandType });
+        }
+        if expr_reads_slot(rest, slot) { return deny(WD::PatternMismatch); }
+        return WV::Accept;
     }
     // Dropped-operand rules: x * 0 -> 0 (either side), x ^ x -> 0,
     // x & 0 -> 0, x - x -> 0, x % 1 -> 0 (operand fully dropped).

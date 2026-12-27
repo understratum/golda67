@@ -2981,9 +2981,12 @@ pub fn collect_read_slots_stmts(stmts: &[SirStmt], out: &mut HashSet<usize>) {
 ///    unsigned Granlund-Montgomery `mul r8`/`mul r9` and 2x scalar loop unrolling!
 /// 2. Reassociates `(acc + a) + b` -> `acc + (a + b)` on self-accumulating `Assign` statements
 ///    so `acc` updates in-place (`add <hw_reg>, rax`) while keeping `a` at `scratch_depth == 0`!
-pub fn finalize_scalar_codegen_prep(func: &mut SirFunc) {
+pub fn finalize_scalar_codegen_prep(func: &mut SirFunc, report: &mut crate::ast::SuperoptReport) {
     let mut nonneg = HashSet::new();
-    prep_stmts(&mut func.body, &mut nonneg);
+    // Locals-only view for witness checkers (the prep walk holds
+    // &mut body slices, so the full &SirFunc cannot be threaded).
+    let func_view = crate::trust::locals_only_view(func);
+    prep_stmts(&mut func.body, &mut nonneg, &func_view, report);
 }
 
 fn expr_proven_nonneg(e: &SirExpr, nonneg_slots: &HashSet<usize>) -> bool {
@@ -3109,10 +3112,20 @@ fn extract_left_acc_add(e: &SirExpr, slot: usize) -> Option<SirExpr> {
     }
 }
 
-fn try_reassociate_acc_add(slot: usize, val: &mut SirExpr) {
+fn try_reassociate_acc_add(
+    slot: usize,
+    val: &mut SirExpr,
+    func_view: &SirFunc,
+    report: &mut crate::ast::SuperoptReport,
+) {
     // Recursively flatten `(((Var(slot) + a) + b) + c)` -> `Var(slot) + ((a + b) + c)`
     // (exact 2's complement associativity) so `SirStmt::Assign` hits 1-cycle `add <hw>, rax`!
-    if let SirExpr::Binary {
+    // P7 witness gate (S8/B6): add_reassociate_right. The checker
+    // recomputes the acc-stripped spine, requires before != after,
+    // int-typed acc, and no acc read inside the rest; on deny the
+    // value keeps its original nesting (Legacy still flattens with
+    // the deny recorded).
+    let candidate = if let SirExpr::Binary {
         op: BinOp::Add,
         lhs,
         rhs,
@@ -3120,9 +3133,9 @@ fn try_reassociate_acc_add(slot: usize, val: &mut SirExpr) {
     } = val
     {
         if !matches!(lhs.as_ref(), SirExpr::Var(s) if *s == slot) {
-            if let Some(rem_l) = extract_left_acc_add(lhs, slot) {
+            extract_left_acc_add(lhs, slot).map(|rem_l| {
                 let rhs_cloned = (**rhs).clone();
-                *val = SirExpr::Binary {
+                SirExpr::Binary {
                     op: BinOp::Add,
                     lhs: Box::new(SirExpr::Var(slot)),
                     rhs: Box::new(SirExpr::Binary {
@@ -3134,8 +3147,22 @@ fn try_reassociate_acc_add(slot: usize, val: &mut SirExpr) {
                     }),
                     lhs_iv: Interval::full_i64(),
                     rhs_iv: Interval::full_i64(),
-                };
-            }
+                }
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(candidate) = candidate {
+        let witness = crate::trust::RewriteWitness {
+            rule: crate::trust::RewriteRule::AddReassociateRight.name().to_string(),
+            before: val.clone(),
+            after: candidate.clone(),
+        };
+        if crate::trust::admit_rewrite(&witness, func_view, report.p7_policy, report) {
+            *val = candidate;
         }
     }
 }
@@ -3201,7 +3228,7 @@ fn collect_written_slots_stmt(s: &SirStmt, out: &mut HashSet<usize>) {
     }
 }
 
-fn prep_stmts(stmts: &mut [SirStmt], nonneg_slots: &mut HashSet<usize>) {
+fn prep_stmts(stmts: &mut [SirStmt], nonneg_slots: &mut HashSet<usize>, func_view: &SirFunc, report: &mut crate::ast::SuperoptReport) {
     // Collect any slot mutated anywhere in this block so we never mark mutated locals non-negative
     let mut mutated = HashSet::new();
     for s in stmts.iter() {
@@ -3219,7 +3246,7 @@ fn prep_stmts(stmts: &mut [SirStmt], nonneg_slots: &mut HashSet<usize>) {
             }
             SirStmt::Assign { slot, val } => {
                 nonneg_slots.remove(slot);
-                try_reassociate_acc_add(*slot, val);
+                try_reassociate_acc_add(*slot, val, func_view, report);
                 stamp_nonneg_expr(val, nonneg_slots);
             }
             SirStmt::IndexAssign { idx, val, .. } => {
@@ -3237,8 +3264,8 @@ fn prep_stmts(stmts: &mut [SirStmt], nonneg_slots: &mut HashSet<usize>) {
                 stamp_nonneg_expr(cond, nonneg_slots);
                 let mut t_set = nonneg_slots.clone();
                 let mut e_set = nonneg_slots.clone();
-                prep_stmts(then_body, &mut t_set);
-                prep_stmts(else_body, &mut e_set);
+                prep_stmts(then_body, &mut t_set, func_view, report);
+                prep_stmts(else_body, &mut e_set, func_view, report);
             }
             SirStmt::While { cond, body } => {
                 let mut body_mut = HashSet::new();
@@ -3251,7 +3278,7 @@ fn prep_stmts(stmts: &mut [SirStmt], nonneg_slots: &mut HashSet<usize>) {
                     .filter(|sl| !body_mut.contains(sl))
                     .collect();
                 stamp_nonneg_expr(cond, &inner_set);
-                prep_stmts(body, &mut inner_set);
+                prep_stmts(body, &mut inner_set, func_view, report);
             }
             SirStmt::ForRange {
                 iter_slot,
@@ -3273,7 +3300,7 @@ fn prep_stmts(stmts: &mut [SirStmt], nonneg_slots: &mut HashSet<usize>) {
                 if !body_mut.contains(iter_slot) && expr_proven_nonneg(start, nonneg_slots) {
                     inner_set.insert(*iter_slot);
                 }
-                prep_stmts(body, &mut inner_set);
+                prep_stmts(body, &mut inner_set, func_view, report);
             }
             SirStmt::Switch {
                 scrut,
@@ -3283,10 +3310,10 @@ fn prep_stmts(stmts: &mut [SirStmt], nonneg_slots: &mut HashSet<usize>) {
                 stamp_nonneg_expr(scrut, nonneg_slots);
                 for (_, cb) in cases {
                     let mut c_set = nonneg_slots.clone();
-                    prep_stmts(cb, &mut c_set);
+                    prep_stmts(cb, &mut c_set, func_view, report);
                 }
                 let mut d_set = nonneg_slots.clone();
-                prep_stmts(default_body, &mut d_set);
+                prep_stmts(default_body, &mut d_set, func_view, report);
             }
             SirStmt::Return(Some(e)) => stamp_nonneg_expr(e, nonneg_slots),
             SirStmt::TailCallSelf { args } => {
@@ -3308,7 +3335,7 @@ fn prep_stmts(stmts: &mut [SirStmt], nonneg_slots: &mut HashSet<usize>) {
                     .collect();
                 for b in blocks.iter_mut() {
                     let mut b_set = inner_base.clone();
-                    prep_stmts(&mut b.stmts, &mut b_set);
+                    prep_stmts(&mut b.stmts, &mut b_set, func_view, report);
                     match &mut b.term {
                         SirCfgTerm::Branch { cond, .. } => stamp_nonneg_expr(cond, &b_set),
                         SirCfgTerm::Return(Some(e)) => stamp_nonneg_expr(e, &b_set),
