@@ -1850,6 +1850,18 @@ pub fn check_rewrite_witness(w: &RewriteWitness, func: &SirFunc) -> WitnessVerdi
     // and denies), never trusted from the site.
     if rule == RewriteRule::ConstFold {
         let expected = match &w.before {
+            // S8/B5: MulHi64/UMulHi64 literal folds (ssa_opt GVN site).
+            // The hi word is recomputed with i128/u128 math exactly as
+            // the site does -- arithmetic shift for signed, logical
+            // for unsigned; a signed/unsigned-conflated literal (e.g.
+            // UMulHi64(-1,-1) claimed as 0) denies.
+            SirExpr::StdCall { func, args } if args.len() == 2 => match (func, &args[0], &args[1]) {
+                (StdFn::MulHi64, SirExpr::Int(a), SirExpr::Int(b)) =>
+                    Some(SirExpr::Int((((*a as i128) * (*b as i128)) >> 64) as i64)),
+                (StdFn::UMulHi64, SirExpr::Int(a), SirExpr::Int(b)) =>
+                    Some(SirExpr::Int(((((*a as u64) as u128) * ((*b as u64) as u128)) >> 64) as i64)),
+                _ => None,
+            },
             SirExpr::Binary { op, lhs, rhs, .. } => match (lhs.as_ref(), rhs.as_ref()) {
                 (SirExpr::Int(a), SirExpr::Int(b)) => match op {
                     BinOp::Add => Some(SirExpr::Int(a.wrapping_add(*b))),

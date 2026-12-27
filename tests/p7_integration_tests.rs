@@ -1500,3 +1500,27 @@ fn p7_pipeline_blsi_trapping_operand_gated_by_policy() {
     assert_eq!(cert.report.p7_admitted, 0);
     assert_eq!(cert.report.hardware_idioms_synthesized, 0);
 }
+
+// ---- S8 / B5: MulHi64/UMulHi64 const_fold ----
+
+#[test]
+fn p7_pipeline_mulhi_const_fold_admits_under_certified() {
+    // Direct literal args fold at the frontend (comptime), but a
+    // copy-propagated literal reaches the gated ssa_opt site at O1;
+    // the checker recomputes the hi word and admits under both
+    // policies. Signed (-1 * -1) -> 0 vs unsigned -> -2 separates
+    // the two forms end to end.
+    for (src, want) in [
+        ("fn f() -> int { let x = -1\nreturn @mul_hi64(x, x) }\nfn main() -> int { return f() }", 0),
+        ("fn f() -> int { let x = -1\nreturn @umul_hi64(x, x) }\nfn main() -> int { return f() }", -2),
+    ] {
+        for policy in [Policy::Legacy, Policy::Certified] {
+            let p = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, policy).unwrap();
+            let f = p.funcs.iter().find(|f| f.name == "f").unwrap();
+            assert!(!func_contains(f, &|e| matches!(e, SirExpr::StdCall { func: golda::stdlib::StdFn::MulHi64 | golda::stdlib::StdFn::UMulHi64, .. })), "mulhi folded under {policy:?}: {:?}", f.body);
+            assert!(func_contains(f, &|e| matches!(e, SirExpr::Int(v) if *v == want)), "hi word {want} under {policy:?}: {:?}", f.body);
+            assert_eq!(p.report.p7_admitted, 1, "const_fold mulhi admitted under {policy:?}");
+            assert_eq!(p.report.p7_rejected_pattern_mismatch, 0);
+        }
+    }
+}

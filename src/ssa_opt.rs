@@ -1443,17 +1443,36 @@ fn rewrite_expr_gvn_mem(expr: &mut SirExpr, state: &SsaMemState, store_forward_o
         } else if args.len() == 2 {
             if let (SirExpr::Int(a), SirExpr::Int(b)) = (&args[0], &args[1]) {
                 match func {
+                    // P7 witness gate (S8/B5): const_fold extended to
+                    // MulHi64/UMulHi64 -- the checker recomputes the hi
+                    // word (i128/u128) instead of trusting the site.
                     StdFn::MulHi64 => {
-                        *expr = SirExpr::Int((((*a as i128) * (*b as i128)) >> 64) as i64);
-                        report.ssa_gvn_eliminations += 1;
-                        return;
+                        let folded = SirExpr::Int((((*a as i128) * (*b as i128)) >> 64) as i64);
+                        let witness = crate::trust::RewriteWitness {
+                            rule: crate::trust::RewriteRule::ConstFold.name().to_string(),
+                            before: expr.clone(),
+                            after: folded.clone(),
+                        };
+                        if crate::trust::admit_rewrite(&witness, func_view, report.p7_policy, report) {
+                            *expr = folded;
+                            report.ssa_gvn_eliminations += 1;
+                            return;
+                        }
                     }
                     StdFn::UMulHi64 => {
-                        *expr = SirExpr::Int(
+                        let folded = SirExpr::Int(
                             ((((*a as u64) as u128) * ((*b as u64) as u128)) >> 64) as i64,
                         );
-                        report.ssa_gvn_eliminations += 1;
-                        return;
+                        let witness = crate::trust::RewriteWitness {
+                            rule: crate::trust::RewriteRule::ConstFold.name().to_string(),
+                            before: expr.clone(),
+                            after: folded.clone(),
+                        };
+                        if crate::trust::admit_rewrite(&witness, func_view, report.p7_policy, report) {
+                            *expr = folded;
+                            report.ssa_gvn_eliminations += 1;
+                            return;
+                        }
                     }
                     _ => {}
                 }

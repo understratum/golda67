@@ -509,3 +509,29 @@ fn p7_s8_b4_bmi_witnesses() {
     // Float x under blsi: OperandType.
     deny("blsi", bin(BinOp::BitAnd, float_local(), un(UnaryOp::Neg, float_local())), blsi(float_local()), WitnessDeny::OperandType);
 }
+
+// --- S8 / B5: MulHi64/UMulHi64 const_fold extension ---
+
+#[test]
+fn p7_s8_b5_mulhi_const_fold_witnesses() {
+    fn sc(func: StdFn, a: i64, b: i64) -> SirExpr {
+        SirExpr::StdCall { func, args: vec![SirExpr::Int(a), SirExpr::Int(b)] }
+    }
+    // Signed hi word recomputed via i128: (MAX*MAX)>>64 = 2^62-1,
+    // (MIN*MIN)>>64 = 2^62, (-1*MAX)>>64 = -1 (arithmetic shift).
+    accept(RewriteRule::ConstFold, sc(StdFn::MulHi64, i64::MAX, i64::MAX), SirExpr::Int(4611686018427387903));
+    accept(RewriteRule::ConstFold, sc(StdFn::MulHi64, i64::MIN, i64::MIN), SirExpr::Int(4611686018427387904));
+    accept(RewriteRule::ConstFold, sc(StdFn::MulHi64, -1, i64::MAX), SirExpr::Int(-1));
+    accept(RewriteRule::ConstFold, sc(StdFn::MulHi64, -1, -1), SirExpr::Int(0));
+    // Unsigned hi word via u128: (2^64-1)^2 >> 64 = 2^64-2 -> -2 as i64.
+    accept(RewriteRule::ConstFold, sc(StdFn::UMulHi64, -1, -1), SirExpr::Int(-2));
+    accept(RewriteRule::ConstFold, sc(StdFn::UMulHi64, i64::MAX, i64::MAX), SirExpr::Int(4611686018427387903));
+    // Signed/unsigned conflation denies -- the (-1, -1) pair separates
+    // the two hi words (0 signed vs -2 unsigned).
+    deny("const_fold", sc(StdFn::UMulHi64, -1, -1), SirExpr::Int(0), WitnessDeny::PatternMismatch);
+    deny("const_fold", sc(StdFn::MulHi64, -1, -1), SirExpr::Int(-2), WitnessDeny::PatternMismatch);
+    // Off-by-one hi word and non-literal argument deny.
+    deny("const_fold", sc(StdFn::MulHi64, i64::MAX, i64::MAX), SirExpr::Int(4611686018427387904), WitnessDeny::PatternMismatch);
+    let nonlit = SirExpr::StdCall { func: StdFn::MulHi64, args: vec![int_local(), SirExpr::Int(2)] };
+    deny("const_fold", nonlit, SirExpr::Int(0), WitnessDeny::PatternMismatch);
+}
