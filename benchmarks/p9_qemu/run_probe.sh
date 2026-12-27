@@ -9,6 +9,10 @@ SRC=${SRC:-benchmarks/p9_qemu/page_mapping.gld}
 : > "$OUT"
 exec > >(tee -a "$OUT") 2>&1
 echo "source=$SRC golda=$($GOLDA --version 2>/dev/null | head -1)"
+echo "=== SIR dump (O0) of $SRC"
+cp benchmarks/p9_qemu/dump_sir.rs examples/p9_dump_sir.rs
+cargo run --quiet --release --example p9_dump_sir -- "$SRC" 2>&1
+rm -f examples/p9_dump_sir.rs
 for target in linux-aarch64 linux-riscv64; do
   case $target in linux-aarch64) arch=aarch64;; linux-riscv64) arch=riscv64;; esac
   for O in 0 1 2 3; do
