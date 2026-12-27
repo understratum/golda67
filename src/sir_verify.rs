@@ -587,7 +587,7 @@ pub fn verify_target(p:&CompiledProgram,target:TargetOs)->Result<(),Diagnostic> 
                     };
                     if let SirExpr::StdCall {func,..}=e {
                         if func.group_schema().is_some_and(|g|!g.cross_target) {
-                            return Err(Diagnostic::error("E0902",format!("{target:?}: {func:?} is not implemented (string/slice/array group) in `{}`",f.name),f.span,"unsupported backend operation")
+                            return Err(Diagnostic::error("E0902",format!("{target:?}: {func:?} is not implemented (group member) in `{}`",f.name),f.span,"unsupported backend operation")
                                 .with_fix("use linux-x86_64 for this intrinsic, or rewrite with the cross-target scalar and fixed-array subset"));
                         }
                     }
@@ -663,7 +663,7 @@ fn verify_x86_intrinsics(p:&CompiledProgram,target:TargetOs,_cpu:Option<&crate::
                     }
                     if let SirExpr::StdCall { func,.. }=e {
                         if func.group_schema().is_some_and(|g|!g.x86_native) {
-                            return Err(Diagnostic::error("E0902",format!("{target:?}: runtime intrinsic {func:?} is not implemented (string/slice/array group)"),f.span,"unsupported backend operation")
+                            return Err(Diagnostic::error("E0902",format!("{target:?}: runtime intrinsic {func:?} is not implemented (group member)"),f.span,"unsupported backend operation")
                                 .with_fix("use constant arguments for comptime evaluation, or implement this operation with supported source functions"));
                         }
                     }
