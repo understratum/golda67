@@ -1,0 +1,36 @@
+name: P9 page_mapping Unicorn probe (diagnostic)
+# Manual diagnostic: build golda, compile benchmarks/p9_qemu/page_mapping.gld for
+# linux-aarch64 and linux-riscv64 at O0..O3, run each ELF under Unicorn with
+# syscall interception. Evidence level: emulation, not QEMU/hardware.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build golda (release)
+        shell: bash
+        run: cargo build --release --bin golda
+      - name: Install Unicorn
+        shell: bash
+        run: python3 -m pip install --user -q unicorn
+      - name: Compile and emulate page_mapping
+        shell: bash
+        run: |
+          set -u
+          for target in linux-aarch64 linux-riscv64; do
+            case $target in linux-aarch64) arch=aarch64;; linux-riscv64) arch=riscv64;; esac
+            for O in 0 1 2 3; do
+              out=/tmp/pm_${arch}_O${O}.elf
+              echo "=== build $target -O$O"
+              ./target/release/golda build -O$O --target $target benchmarks/p9_qemu/page_mapping.gld -o $out
+              echo "build_rc=$?"
+              echo "=== emulate $arch -O$O"
+              python3 benchmarks/p9_qemu/unicorn_linux_svc.py $arch $out
+              echo "emulate_rc=$?"
+            done
+          done

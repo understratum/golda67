@@ -1,0 +1,22 @@
+// P9 diagnostic: linux-aarch64 / linux-riscv64 page-mapping round trip.
+// Same program as tests/page_mapping_runtime_tests.rs::aarch64_and_riscv64_emit_typed_page_mapping_elfs.
+// Expected exit code: 0. Exit 102 is the runtime helper's bad-status trap
+// (__rt_page_map / __rt_page_protect / __rt_page_unmap with status length < 1).
+fn unmap_wrapper(mapping: MappedPages, status: &mut [int]) -> PageUnmapResult {
+    return std.mem.unmap_pages(mapping, status)
+}
+fn cleanup_pages(mapping: MappedPages, status: &mut [int]) -> int {
+    match unmap_wrapper(mapping, status) {
+        PageUnmapResult::Unmapped => return 0,
+        PageUnmapResult::Failed(recovered, errno) => return 1 + cleanup_pages(recovered, status),
+    }
+    return 0
+}
+fn main() -> int {
+    let mut status: [int;1] = [0]
+    let mapping = std.mem.map_pages(64, &mut status)
+    let mapping = std.mem.protect_pages(mapping, std.mem.PageAccess.ReadWrite, &mut status)
+    std.mem.mapped_write(mapping, 0, 165)
+    std.mem.mapped_read(mapping, 0)
+    return cleanup_pages(mapping, &mut status)
+}
