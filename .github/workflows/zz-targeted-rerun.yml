@@ -1,0 +1,50 @@
+name: Temporary targeted reruns (ETXTBSY flake, --test-threads=1)
+# TEMPORARY: reruns only the four binaries that hit ETXTBSY, one at a time,
+# with --test-threads=1. Logs are committed back with [skip ci]. Removed before merge.
+on:
+  push:
+    branches:
+      - arena/6609a177-golda67
+permissions:
+  contents: write
+jobs:
+  targeted:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        shell: bash
+        run: |
+          mkdir -p benchmarks/rerun_logs
+          rustc --version | tee benchmarks/rerun_logs/env.txt
+          cargo --version | tee -a benchmarks/rerun_logs/env.txt
+      - name: futex_v3_source_api --test-threads=1
+        shell: bash
+        run: |
+          cargo test --release --test futex_v3_source_api -- --test-threads=1 > benchmarks/rerun_logs/futex_v3_source_api.log 2>&1
+          echo "RERUN_RC=$?" >> benchmarks/rerun_logs/futex_v3_source_api.log
+      - name: lazy_scalar_tests --test-threads=1
+        shell: bash
+        run: |
+          cargo test --release --test lazy_scalar_tests -- --test-threads=1 > benchmarks/rerun_logs/lazy_scalar_tests.log 2>&1
+          echo "RERUN_RC=$?" >> benchmarks/rerun_logs/lazy_scalar_tests.log
+      - name: linear_struct_field_tests --test-threads=1
+        shell: bash
+        run: |
+          cargo test --release --test linear_struct_field_tests -- --test-threads=1 > benchmarks/rerun_logs/linear_struct_field_tests.log 2>&1
+          echo "RERUN_RC=$?" >> benchmarks/rerun_logs/linear_struct_field_tests.log
+      - name: linux_inotify_stage8_tests --test-threads=1
+        shell: bash
+        run: |
+          cargo test --release --test linux_inotify_stage8_tests -- --test-threads=1 > benchmarks/rerun_logs/linux_inotify_stage8_tests.log 2>&1
+          echo "RERUN_RC=$?" >> benchmarks/rerun_logs/linux_inotify_stage8_tests.log
+      - name: Commit logs back
+        if: always()
+        shell: bash
+        run: |
+          git config user.name "gate-bot"
+          git config user.email "gate-bot@users.noreply.github.com"
+          git add benchmarks/rerun_logs
+          git commit -m "targeted rerun logs [skip ci]" || exit 0
+          git push origin HEAD:arena/6609a177-golda67
