@@ -75,7 +75,7 @@ sites below (class B), verified against `check_rewrite_witness`.
 | `egraph.rs:1204-1216` saturation + extraction (incl. `fma_contractions` :1214) | e-graph rewrite extraction; Mul+Add -> FMA | extraction-choice certification (per-rewrite justification inside the e-graph) + float exactness analysis for FMA contraction (single-rounding divergence is the *point* — needs an exactness precondition checker). Capsule backstop applies. |
 | `superopt.rs:178` callee-inline return remap | call inlining substitution | inlining facility: arg effect/trap accounting at each use site, slot remapping proof. |
 | `ssa_opt.rs:1450` GVN copy-prop step 1b; `:1463` GVN available-expr step 2 | versioned scalar substitutions | dataflow-provenance facility (versions/positions are not carried by expr witnesses) — same class of work load_forwarding phase 2/3 did for stores, generalized to scalar defs. |
-| `ssa_opt.rs:1505` LICM hoist, `:1584` invariant array-sum hoist, `:1624` runtime-invariant (magic divisor) hoist | loop motion | loop-invariance/preheader provenance facility + (for :1624) the magic-triple verifier above. Divider part **S9-gated** via C2 (`admit_runtime_magic`); invariant-Let/ArraySum provenance remains class C (C9 parts (1)(2)). |
+| `ssa_opt.rs:1505` LICM hoist, `:1584` invariant array-sum hoist, `:1624` runtime-invariant (magic divisor) hoist | loop motion | loop-invariance/preheader provenance facility + (for :1624) the magic-triple verifier above. Divider part **S9-gated** via C2 (`admit_runtime_magic`); all three parts **C9-gated** (predicate write-scan facility in `src/trust.rs`; audit addendum C9). |
 | `ssa_opt.rs:1681` `canonicalize_full_array_reduction` | full-array reduction canonicalization | reduction-pattern identity checker over loop bodies. |
 | `ssa_opt.rs:252` `fold_cfg_block_local_branch_temps` (inc. :346) | fold block-local branch temps into CFG branch conds | cross-block stmt-window facility (windows spanning blocks/terminators). |
 | `ssa_opt.rs:984` `dedup_identical_cfg_blocks` (inc. :1076) | identical-block merging (ICF) | CFG equivalence checker (terminators + jump-target coherence, not just stmt equality). |
@@ -130,3 +130,28 @@ admitted at gate (b); what remains is the invariance/preheader
 provenance facility for parts (1)(2)). Recorded here as the
 next available slice; not started pending coordinator
 confirmation.
+
+## Addendum (C9): LICM family gated; class-C remainder recount
+
+C9 is closed in all three parts (predicate form; audit addendum
+C9 in `p7_whitelist_audit.md`): (3) divisor invariance re-derived
+by the checker before the divider rewrite materializes anything
+(S9 frame proof at each Div unchanged); (1) invariant-Let hoist
+gated on recomputed invariance + `droppable` + written-exactly-
+once (closes the live zero-trip trap-introduction hole: the site
+filter alone admitted trapping Div/Index inits into the
+preheader); (2) ArraySum hoist gated on base-unwritten over the
+preheader-to-loop span. The trust-side write-scan (nested bodies,
+IndexAssign bases, expression memory writers, design call kills,
+fail-closed on unaccountable forms) is the F4-lite predicate
+facility; the design's While-window StmtRule witness form remains
+unbuilt.
+
+Class-C remainder after C9: C1 LEA family, C3 popcnt, C4 closed
+forms, C5 density, C6 egraph+FMA, C7 inlining, C8 GVN scalar
+steps, C10 array-reduction canonicalize, C11 CFG branch-temp
+fold, C12 block merge, C13 branch-chain load hoist, C14
+single-use let forwarding, C16 len rematerialization -- 13 items
+(C9 closed; C2 closed in S9, C15 closed inside B3). Facilities:
+F5 landed with C2; F4-lite predicate facility landed with C9;
+F2/F3 and the full F4 witness form remain unbuilt.
