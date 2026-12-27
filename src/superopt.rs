@@ -1111,21 +1111,107 @@ fn superopt_expr(expr: SirExpr, report: &mut SuperoptReport, func_ctx: &SirFunc)
     match expr {
         SirExpr::Unary { op, expr } => {
             let inner = superopt_expr(*expr, report, func_ctx);
+            // P7 witness gate (S8/B1): const_unary_fold for the literal
+            // arms (uncounted before, still uncounted) and neg_neg /
+            // bitnot_bitnot / not_not for the involution arms. The
+            // checker re-derives the fold / kept operand from `before`;
+            // on deny the unary is rebuilt unchanged (fall-through).
             match (op, inner) {
-                (UnaryOp::Neg, SirExpr::Int(v)) => SirExpr::Int(v.wrapping_neg()),
+                (UnaryOp::Neg, SirExpr::Int(v)) => {
+                    let folded = SirExpr::Int(v.wrapping_neg());
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::ConstUnaryFold.name().to_string(),
+                        before: SirExpr::Unary { op: UnaryOp::Neg, expr: Box::new(SirExpr::Int(v)) },
+                        after: folded.clone(),
+                    };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        folded
+                    } else {
+                        SirExpr::Unary { op: UnaryOp::Neg, expr: Box::new(SirExpr::Int(v)) }
+                    }
+                }
                 (UnaryOp::Neg, SirExpr::Unary { op: UnaryOp::Neg, expr: x }) => {
-                    report.algebraic_rewrites += 1;
-                    *x
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::NegNeg.name().to_string(),
+                        before: SirExpr::Unary {
+                            op: UnaryOp::Neg,
+                            expr: Box::new(SirExpr::Unary { op: UnaryOp::Neg, expr: x.clone() }),
+                        },
+                        after: (*x).clone(),
+                    };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        report.algebraic_rewrites += 1;
+                        *x
+                    } else {
+                        SirExpr::Unary {
+                            op: UnaryOp::Neg,
+                            expr: Box::new(SirExpr::Unary { op: UnaryOp::Neg, expr: x }),
+                        }
+                    }
                 }
-                (UnaryOp::BitNot, SirExpr::Int(v)) => SirExpr::Int(!v),
+                (UnaryOp::BitNot, SirExpr::Int(v)) => {
+                    let folded = SirExpr::Int(!v);
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::ConstUnaryFold.name().to_string(),
+                        before: SirExpr::Unary { op: UnaryOp::BitNot, expr: Box::new(SirExpr::Int(v)) },
+                        after: folded.clone(),
+                    };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        folded
+                    } else {
+                        SirExpr::Unary { op: UnaryOp::BitNot, expr: Box::new(SirExpr::Int(v)) }
+                    }
+                }
                 (UnaryOp::BitNot, SirExpr::Unary { op: UnaryOp::BitNot, expr: x }) => {
-                    report.algebraic_rewrites += 1;
-                    *x
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::BitNotBitNot.name().to_string(),
+                        before: SirExpr::Unary {
+                            op: UnaryOp::BitNot,
+                            expr: Box::new(SirExpr::Unary { op: UnaryOp::BitNot, expr: x.clone() }),
+                        },
+                        after: (*x).clone(),
+                    };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        report.algebraic_rewrites += 1;
+                        *x
+                    } else {
+                        SirExpr::Unary {
+                            op: UnaryOp::BitNot,
+                            expr: Box::new(SirExpr::Unary { op: UnaryOp::BitNot, expr: x }),
+                        }
+                    }
                 }
-                (UnaryOp::Not, SirExpr::Bool(b)) => SirExpr::Bool(!b),
+                (UnaryOp::Not, SirExpr::Bool(b)) => {
+                    let folded = SirExpr::Bool(!b);
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::ConstUnaryFold.name().to_string(),
+                        before: SirExpr::Unary { op: UnaryOp::Not, expr: Box::new(SirExpr::Bool(b)) },
+                        after: folded.clone(),
+                    };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        folded
+                    } else {
+                        SirExpr::Unary { op: UnaryOp::Not, expr: Box::new(SirExpr::Bool(b)) }
+                    }
+                }
                 (UnaryOp::Not, SirExpr::Unary { op: UnaryOp::Not, expr: x }) => {
-                    report.algebraic_rewrites += 1;
-                    *x
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::NotNot.name().to_string(),
+                        before: SirExpr::Unary {
+                            op: UnaryOp::Not,
+                            expr: Box::new(SirExpr::Unary { op: UnaryOp::Not, expr: x.clone() }),
+                        },
+                        after: (*x).clone(),
+                    };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        report.algebraic_rewrites += 1;
+                        *x
+                    } else {
+                        SirExpr::Unary {
+                            op: UnaryOp::Not,
+                            expr: Box::new(SirExpr::Unary { op: UnaryOp::Not, expr: x }),
+                        }
+                    }
                 }
                 (op, inner) => SirExpr::Unary {
                     op,

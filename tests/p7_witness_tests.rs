@@ -367,3 +367,42 @@ fn p7_s7_fatptr_projection_witnesses() {
     deny("fatptr_projection", sc(StdFn::FatPtrRawPtr, vec![make(p.clone(), call)]), p, WitnessDeny::DroppedEffect);
 }
 
+
+// --- S8 / B1: unary involutions + const_unary_fold ---
+
+#[test]
+fn p7_s8_b1_unary_involution_witnesses() {
+    let un = |op: golda::ast::UnaryOp, e: SirExpr| SirExpr::Unary { op, expr: Box::new(e) };
+    use golda::ast::UnaryOp;
+    // Positives: kept-once involutions on provably-typed locals.
+    accept(RewriteRule::NegNeg, un(UnaryOp::Neg, un(UnaryOp::Neg, int_local())), int_local());
+    accept(RewriteRule::BitNotBitNot, un(UnaryOp::BitNot, un(UnaryOp::BitNot, int_local())), int_local());
+    accept(RewriteRule::NotNot, un(UnaryOp::Not, un(UnaryOp::Not, bool_local())), bool_local());
+    // Wrong kept operand / wrong nesting / single unary: PatternMismatch.
+    deny("neg_neg", un(UnaryOp::Neg, un(UnaryOp::Neg, int_local())), bool_local(), WitnessDeny::PatternMismatch);
+    deny("neg_neg", un(UnaryOp::Neg, un(UnaryOp::BitNot, int_local())), int_local(), WitnessDeny::PatternMismatch);
+    deny("neg_neg", un(UnaryOp::Neg, int_local()), int_local(), WitnessDeny::PatternMismatch);
+    deny("not_not", un(UnaryOp::Not, int_local()), int_local(), WitnessDeny::PatternMismatch);
+    deny("bitnot_bitnot", un(UnaryOp::BitNot, un(UnaryOp::Neg, int_local())), int_local(), WitnessDeny::PatternMismatch);
+    // Operand class (type confusion): float under neg_neg, int under
+    // not_not, bool under bitnot_bitnot -- all OperandType.
+    deny("neg_neg", un(UnaryOp::Neg, un(UnaryOp::Neg, float_local())), float_local(), WitnessDeny::OperandType);
+    deny("not_not", un(UnaryOp::Not, un(UnaryOp::Not, int_local())), int_local(), WitnessDeny::OperandType);
+    deny("bitnot_bitnot", un(UnaryOp::BitNot, un(UnaryOp::BitNot, bool_local())), bool_local(), WitnessDeny::OperandType);
+}
+
+#[test]
+fn p7_s8_b1_const_unary_fold_witnesses() {
+    let un = |op: golda::ast::UnaryOp, e: SirExpr| SirExpr::Unary { op, expr: Box::new(e) };
+    use golda::ast::UnaryOp;
+    accept(RewriteRule::ConstUnaryFold, un(UnaryOp::Neg, SirExpr::Int(5)), SirExpr::Int(-5));
+    // wrapping_neg(MIN) == MIN: the fold mirrors wrapping semantics.
+    accept(RewriteRule::ConstUnaryFold, un(UnaryOp::Neg, SirExpr::Int(i64::MIN)), SirExpr::Int(i64::MIN));
+    accept(RewriteRule::ConstUnaryFold, un(UnaryOp::BitNot, SirExpr::Int(0)), SirExpr::Int(-1));
+    accept(RewriteRule::ConstUnaryFold, un(UnaryOp::Not, SirExpr::Bool(true)), SirExpr::Bool(false));
+    // Wrong literal value, non-literal operand, op/class confusion.
+    deny("const_unary_fold", un(UnaryOp::Neg, SirExpr::Int(5)), SirExpr::Int(5), WitnessDeny::PatternMismatch);
+    deny("const_unary_fold", un(UnaryOp::Neg, int_local()), int_local(), WitnessDeny::PatternMismatch);
+    deny("const_unary_fold", un(UnaryOp::Not, SirExpr::Int(1)), SirExpr::Int(0), WitnessDeny::PatternMismatch);
+    deny("const_unary_fold", un(UnaryOp::BitNot, SirExpr::Bool(true)), SirExpr::Bool(false), WitnessDeny::PatternMismatch);
+}

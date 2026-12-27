@@ -1302,3 +1302,53 @@ fn p7_pipeline_fatptr_projection_unreachable_from_source() {
         assert_eq!(p.report.p7_admitted, 0, "fatptr_projection site unreachable from source under {policy:?}");
     }
 }
+
+// ---- S8 / B1: unary involutions ----
+
+fn has_double_unary(f: &SirFunc, op: golda::ast::UnaryOp) -> bool {
+    func_contains(f, &|e| matches!(e, SirExpr::Unary { op: o1, expr: i1 }
+        if *o1 == op && matches!(i1.as_ref(), SirExpr::Unary { op: o2, .. } if *o2 == op)))
+}
+
+#[test]
+fn p7_pipeline_neg_neg_admits_under_certified() {
+    let src = "fn f(a: int) -> int { return -(-a) }\nfn main() -> int { return f(3) }";
+    for policy in [Policy::Legacy, Policy::Certified] {
+        let p = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, policy).unwrap();
+        let f = p.funcs.iter().find(|f| f.name == "f").unwrap();
+        assert!(!has_double_unary(f, golda::ast::UnaryOp::Neg), "neg_neg applied under {policy:?}: {:?}", f.body);
+        assert_eq!(p.report.p7_admitted, 1, "neg_neg admitted under {policy:?}");
+        assert_eq!(p.report.p7_rejected_operand_type, 0);
+    }
+}
+
+#[test]
+fn p7_pipeline_neg_neg_call_operand_gated_by_policy() {
+    // Kept-once operand whose class the frame cannot prove (a Call
+    // result): Certified keeps the double negation fail-closed;
+    // Legacy applies with the OperandType deny recorded. The call
+    // itself is evaluated once either way -- only the typing proof
+    // is missing.
+    let src = "fn g(x: int) -> int { return x + 1 }\nfn f(a: int) -> int { return -(-g(a)) }\nfn main() -> int { return f(3) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Legacy).unwrap();
+    let lf = legacy.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(!has_double_unary(lf, golda::ast::UnaryOp::Neg), "Legacy collapses -(-g()): {:?}", lf.body);
+    assert_eq!(legacy.report.p7_rejected_operand_type, 1);
+    assert_eq!(legacy.report.p7_admitted, 1);
+
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(has_double_unary(cf, golda::ast::UnaryOp::Neg), "Certified keeps -(-g()): {:?}", cf.body);
+    assert_eq!(cert.report.p7_rejected_operand_type, 1);
+    assert_eq!(cert.report.p7_admitted, 0);
+}
+
+#[test]
+fn p7_pipeline_not_not_admits_under_certified() {
+    let src = "fn f(b: bool) -> bool { return !!b }\nfn main() -> bool { return f(true) }";
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(!has_double_unary(cf, golda::ast::UnaryOp::Not), "Certified applies not_not: {:?}", cf.body);
+    assert_eq!(cert.report.p7_admitted, 1);
+    assert_eq!(cert.report.p7_rejected_operand_type, 0);
+}

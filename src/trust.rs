@@ -1434,6 +1434,7 @@ pub enum RewriteRule {
     AddCancelSubRight, SubCancelAddRight, SubCancelAddLeft,
     XorCancelRight, XorCancelLeft, OrAbsorption,
     ConstFold, FatPtrProjection,
+    NegNeg, BitNotBitNot, NotNot, ConstUnaryFold,
 }
 impl RewriteRule {
     pub fn from_name(name: &str) -> Option<Self> {
@@ -1471,6 +1472,10 @@ impl RewriteRule {
             "or_absorption" => Self::OrAbsorption,
             "const_fold" => Self::ConstFold,
             "fatptr_projection" => Self::FatPtrProjection,
+            "neg_neg" => Self::NegNeg,
+            "bitnot_bitnot" => Self::BitNotBitNot,
+            "not_not" => Self::NotNot,
+            "const_unary_fold" => Self::ConstUnaryFold,
             _ => return None,
         })
     }
@@ -1509,6 +1514,10 @@ impl RewriteRule {
             Self::OrAbsorption => "or_absorption",
             Self::ConstFold => "const_fold",
             Self::FatPtrProjection => "fatptr_projection",
+            Self::NegNeg => "neg_neg",
+            Self::BitNotBitNot => "bitnot_bitnot",
+            Self::NotNot => "not_not",
+            Self::ConstUnaryFold => "const_unary_fold",
         }
     }
 }
@@ -1636,6 +1645,12 @@ fn bin_parts<'a>(e: &'a SirExpr, op: BinOp) -> Option<(&'a SirExpr, &'a SirExpr)
         _ => None,
     }
 }
+fn unary_inner<'a>(e: &'a SirExpr, op: UnaryOp) -> Option<&'a SirExpr> {
+    match e {
+        SirExpr::Unary { op: o, expr } if *o == op => Some(expr.as_ref()),
+        _ => None,
+    }
+}
 fn is_int(e: &SirExpr, v: i64) -> bool { matches!(e, SirExpr::Int(x) if *x == v) }
 
 /// Check one rewrite witness against the closed whitelist. `func` supplies
@@ -1661,6 +1676,14 @@ pub fn check_rewrite_witness(w: &RewriteWitness, func: &SirFunc) -> WitnessVerdi
         RewriteRule::OrZeroRight => bin_parts(&w.before, BinOp::BitOr).filter(|(_, r)| is_int(r, 0)).map(|(l, _)| (l, true)),
         RewriteRule::AndAllOnesRight => bin_parts(&w.before, BinOp::BitAnd).filter(|(_, r)| is_int(r, -1)).map(|(l, _)| (l, true)),
         RewriteRule::DivOneRight => bin_parts(&w.before, BinOp::Div).filter(|(_, r)| is_int(r, 1)).map(|(l, _)| (l, true)),
+        // S8/B1 unary involutions (kept-once identities): wrapping_neg
+        // and bitnot are involutions on every i64 (incl. MIN, whose
+        // wrapping negation is itself), logical not on every bool. The
+        // operand is evaluated once on both sides; the checker still
+        // requires the provable int/bool class in the frame.
+        RewriteRule::NegNeg => unary_inner(&w.before, UnaryOp::Neg).and_then(|i| unary_inner(i, UnaryOp::Neg)).map(|x| (x, true)),
+        RewriteRule::BitNotBitNot => unary_inner(&w.before, UnaryOp::BitNot).and_then(|i| unary_inner(i, UnaryOp::BitNot)).map(|x| (x, true)),
+        RewriteRule::NotNot => unary_inner(&w.before, UnaryOp::Not).and_then(|i| unary_inner(i, UnaryOp::Not)).map(|x| (x, false)),
         _ => None,
     };
     if let Some((x, int_rule)) = kept {
@@ -1829,6 +1852,30 @@ pub fn check_rewrite_witness(w: &RewriteWitness, func: &SirFunc) -> WitnessVerdi
                     BinOp::Ge => Some(SirExpr::Bool(a >= b)),
                     _ => None,
                 },
+                _ => None,
+            },
+            _ => None,
+        };
+        return match expected {
+            Some(e) if expr_eq(&w.after, &e) => WV::Accept,
+            _ => deny(WD::PatternMismatch),
+        };
+    }
+    // const_unary_fold (S8/B1): literal unary folds -(Int) / ~(Int) /
+    // !(Bool), re-evaluated here exactly like const_fold (wrapping_neg
+    // of MIN is MIN -- the same wrapping semantics the site uses).
+    if rule == RewriteRule::ConstUnaryFold {
+        let expected = match &w.before {
+            SirExpr::Unary { op: UnaryOp::Neg, expr } => match expr.as_ref() {
+                SirExpr::Int(v) => Some(SirExpr::Int(v.wrapping_neg())),
+                _ => None,
+            },
+            SirExpr::Unary { op: UnaryOp::BitNot, expr } => match expr.as_ref() {
+                SirExpr::Int(v) => Some(SirExpr::Int(!v)),
+                _ => None,
+            },
+            SirExpr::Unary { op: UnaryOp::Not, expr } => match expr.as_ref() {
+                SirExpr::Bool(b) => Some(SirExpr::Bool(!b)),
                 _ => None,
             },
             _ => None,
