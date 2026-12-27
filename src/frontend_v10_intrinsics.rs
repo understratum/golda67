@@ -520,7 +520,7 @@ impl SinglePassCompiler {
             "magic_div_mul" | "magic_div_shift" | "magic_div_add" => {
                 let d = self.mega_ct_int(span)?;
                 if d < 2 { return Err(Self::mega_error("E0404", "magic divisor must be >= 2", span)); }
-                let (mul, shift, add) = crate::superopt::magic_signed_i64(d);
+                let (mul, shift, add) = crate::trust::magic_signed_i64(d);
                 self.mega_value(match name { "magic_div_mul" => ComptimeVal::Int(mul), "magic_div_shift" => ComptimeVal::Int(shift as i64), _ => ComptimeVal::Bool(add) })?
             }
             "mul_hi64" | "umul_hi64" => {

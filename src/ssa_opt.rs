@@ -1691,7 +1691,7 @@ fn run_licm_and_runtime_hoist(
                         slot: mul_slot,
                         init: SirExpr::Var(d_slot), // Marker: codegen upgrades `(mul_slot, sh_slot)` or uses hardware reciprocal!
                     });
-                    let count = rewrite_div_to_runtime_magic(&mut inner, d_slot, mul_slot, sh_slot);
+                    let count = rewrite_div_to_runtime_magic(&mut inner, d_slot, mul_slot, sh_slot, locals, report);
                     if count > 0 {
                         report.runtime_invariants_hoisted += count;
                         report.estimated_cycles_saved += (count as u64) * 256;
@@ -1893,23 +1893,32 @@ fn rewrite_div_to_runtime_magic(
     d_slot: usize,
     mul_slot: usize,
     sh_slot: usize,
+    locals: &[LocalSlot],
+    report: &mut SuperoptReport,
 ) -> usize {
-    fn rw_expr(e: &mut SirExpr, d_slot: usize, mul_slot: usize, sh_slot: usize) -> usize {
+    fn rw_expr(
+        e: &mut SirExpr,
+        d_slot: usize,
+        mul_slot: usize,
+        sh_slot: usize,
+        locals: &[LocalSlot],
+        report: &mut SuperoptReport,
+    ) -> usize {
         let mut c = 0;
         match e {
             SirExpr::Binary { lhs, rhs, .. } => {
-                c += rw_expr(lhs, d_slot, mul_slot, sh_slot);
-                c += rw_expr(rhs, d_slot, mul_slot, sh_slot);
+                c += rw_expr(lhs, d_slot, mul_slot, sh_slot, locals, report);
+                c += rw_expr(rhs, d_slot, mul_slot, sh_slot, locals, report);
             }
-            SirExpr::Unary { expr: a, .. } => c += rw_expr(a, d_slot, mul_slot, sh_slot),
+            SirExpr::Unary { expr: a, .. } => c += rw_expr(a, d_slot, mul_slot, sh_slot, locals, report),
             SirExpr::Select {
                 cond,
                 then_val,
                 else_val,
             } => {
-                c += rw_expr(cond, d_slot, mul_slot, sh_slot);
-                c += rw_expr(then_val, d_slot, mul_slot, sh_slot);
-                c += rw_expr(else_val, d_slot, mul_slot, sh_slot);
+                c += rw_expr(cond, d_slot, mul_slot, sh_slot, locals, report);
+                c += rw_expr(then_val, d_slot, mul_slot, sh_slot, locals, report);
+                c += rw_expr(else_val, d_slot, mul_slot, sh_slot, locals, report);
             }
             _ => {}
         }
@@ -1921,7 +1930,17 @@ fn rewrite_div_to_runtime_magic(
             ..
         } = e
         {
-            if matches!(rhs.as_ref(), SirExpr::Var(s) if *s == d_slot) && lhs_iv.lo >= 0 {
+            // P7 witness gate (S9/C2): runtime magic admission. The
+            // checker re-derives the frame proof (divisor slot
+            // interval >= 2, dividend >= 0) from the locals; on deny
+            // the plain Div -- with its trap semantics -- is kept
+            // under Certified (Legacy rewrites with the deny
+            // recorded). The LICM collection guard stays as a
+            // pre-filter; this checker is the authority.
+            if matches!(rhs.as_ref(), SirExpr::Var(s) if *s == d_slot)
+                && lhs_iv.lo >= 0
+                && crate::trust::admit_runtime_magic(locals, d_slot, lhs_iv, report.p7_policy, report)
+            {
                 let divd = std::mem::replace(lhs.as_mut(), SirExpr::Int(0));
                 *e = SirExpr::RuntimeDivMagic {
                     dividend: Box::new(divd),
@@ -1939,20 +1958,20 @@ fn rewrite_div_to_runtime_magic(
     for s in stmts {
         match s {
             SirStmt::Let { init, .. } | SirStmt::Assign { val: init, .. } => {
-                total += rw_expr(init, d_slot, mul_slot, sh_slot);
+                total += rw_expr(init, d_slot, mul_slot, sh_slot, locals, report);
             }
             SirStmt::IndexAssign { idx, val, .. } => {
-                total += rw_expr(idx, d_slot, mul_slot, sh_slot);
-                total += rw_expr(val, d_slot, mul_slot, sh_slot);
+                total += rw_expr(idx, d_slot, mul_slot, sh_slot, locals, report);
+                total += rw_expr(val, d_slot, mul_slot, sh_slot, locals, report);
             }
             SirStmt::If {
                 cond,
                 then_body,
                 else_body,
             } => {
-                total += rw_expr(cond, d_slot, mul_slot, sh_slot);
-                total += rewrite_div_to_runtime_magic(then_body, d_slot, mul_slot, sh_slot);
-                total += rewrite_div_to_runtime_magic(else_body, d_slot, mul_slot, sh_slot);
+                total += rw_expr(cond, d_slot, mul_slot, sh_slot, locals, report);
+                total += rewrite_div_to_runtime_magic(then_body, d_slot, mul_slot, sh_slot, locals, report);
+                total += rewrite_div_to_runtime_magic(else_body, d_slot, mul_slot, sh_slot, locals, report);
             }
             _ => {}
         }

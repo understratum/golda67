@@ -145,3 +145,59 @@ literals). The wrapped-negative pipeline pin
 end-to-end that a negative-going dividend earns no stamp.
 `scev.rs` trip-count intervals feed the same annotation class and
 stay a named F1 obligation for their consuming slices (C9).
+
+
+## Addendum (S9): C2 magic-triple verifier (facility F5)
+
+Design: `benchmarks/p7_class_c_facility_design.md` §C2 + §F5,
+as amended by the coordinator instruction (single source; sites
+switched to the verifier, no duplicate helpers). Synthesis
+(`magic_signed_i64` / `magic_unsigned_i64`) moved from
+`superopt.rs` into `trust.rs`; every consumer (superopt notes,
+codegen templates, lir imm64 counting, frontend comptime
+intrinsics, tests) resolves through trust. Verifiers
+`check_magic_triple_signed` / `check_magic_triple_unsigned`
+re-derive the canonical triple from `d` alone and require exact
+equality. Exactness is deliberate (deviation from the design's
+GM-sufficiency sketch): a round-up unsigned triple can satisfy
+the signed Granlund-Montgomery break condition at a larger
+shift (d = 5: unsigned `(0xCCCC...CCCD, 2)` is a valid signed
+magic at shift 2), so a sufficiency-style check cannot deny
+signed/unsigned conflation; synthesis correctness is pinned by
+the property grid instead (below).
+
+| Gate | Site | Under Certified | Pins |
+|---|---|---|---|
+| (a) const-divisor admission | superopt Div/Rem `*d > 1` note arms via `admit_magic_signed` / `admit_magic_unsigned` (unsigned when `lhs_iv.lo >= 0` and non-pow2, else signed -- mirroring codegen's template choice) | deny records `p7_rejected_pattern_mismatch` and drops the note, counter, and cycle estimate | pipeline `p7_pipeline_magic_const_div_rem_admit_under_certified` (signed + unsigned, div + rem) |
+| (b) runtime-divisor rewrite | `ssa_opt::rewrite_div_to_runtime_magic` via `admit_runtime_magic` (frame re-read: divisor slot `Type::Int` interval `lo >= 2`, dividend `lhs_iv.lo >= 0`; LICM collection guard stays as pre-filter) | unproven frame denies OperandType; plain Div with trap semantics kept | pipeline `p7_pipeline_runtime_magic_refined_admits_under_certified`; adversarial `..._unproven_local_denied_under_certified` (`let d = b + 1` -- LICM collects, frame type unrefined, deny) |
+| (c) codegen materialization | unsigned BMI2/mul and signed imul templates verify the triple before emitting; on divergence control falls through to generic idiv (signed template verifies before emitting `lhs`, so no double evaluation) | no unverified triple is ever templated | checker pins `s9_verifier_*` / `s9_admit_magic_*` / `s9_runtime_magic_frame_predicate`; grid `s9_magic_grid_vs_i128_u128_reference` |
+
+Domain honesty: verifiers require `d >= 2` (signed) and
+`2 <= d <= i64::MAX`, non-power-of-two (unsigned). Divisors
+0/1/-1 never reach a template, so the `MIN / -1` Overflow trap
+is preserved structurally, not by case analysis. Pow2 unsigned
+pairs are outside the verifier domain (shift/mask fastpaths own
+them in codegen; signed pow2 uses the synthesis special case).
+
+Property grid (this slice): 2,112 divisors (2..=2048, pow2
+1..2^62, 2^52/2^53 neighbourhoods, MAX-1/MAX, misc large) x edge
++ random dividends vs i128/u128 reference division, simulating
+the codegen-exact signed sequence (post-shift sign correction):
+`cases=333594 unsigned_none=788 divisors=2112`, 0 divergences --
+9x the agent-2 grid precedent (36k+ cases). 788 divisors have no
+64-bit unsigned round-up magic and use the signed fallback, as
+before.
+
+Counter evolution in S9: the B3 wrapped-negative pipeline pin
+(`p7_pipeline_pow2_wrapped_negative_never_reduced`) now counts
+`p7_admitted == 1` -- the C2 magic admission for the const
+divisor (2 / 4) -- where S8 pinned 0 because no gate existed at
+that site. The pow2 witness itself still never fires there
+(site pre-filter `lhs_iv.lo >= 0`); the Div-kept / no-Shr shape
+pins are unchanged. Test comment updated in S9.
+
+C9 note: the LICM divider hoist's C2 dependency is discharged
+by gate (b). The remaining C9 parts (invariant-Let and
+invariant-ArraySum hoist provenance) are recorded in
+`p7_ungated_inventory.md` as the next available slice -- not
+started here.

@@ -1454,7 +1454,12 @@ fn p7_pipeline_pow2_wrapped_negative_never_reduced() {
             let f = p.funcs.iter().find(|f| f.name == "f").unwrap();
             assert!(func_contains(f, &|e| matches!(e, SirExpr::Binary { op: o, .. } if *o == op)), "{op:?} kept under {policy:?}: {:?}", f.body);
             assert!(!func_contains(f, &|e| matches!(e, SirExpr::Binary { op: BinOp::Shr, .. })), "no Shr under {policy:?}: {:?}", f.body);
-            assert_eq!(p.report.p7_admitted, 0, "no pow2 witness admitted under {policy:?}");
+            // S9: admitted == 1 is the magic-triple admission for the
+            // const divisor (2 / 4), counted per the C2 gate; the
+            // pow2 strength-reduction witness itself never fires
+            // (site pre-filter requires lhs_iv.lo >= 0), which the
+            // Div-kept / no-Shr shape pins above are the real check.
+            assert_eq!(p.report.p7_admitted, 1, "only S9 magic admission; no pow2 witness under {policy:?}");
         }
     }
 }
@@ -1591,4 +1596,68 @@ fn p7_pipeline_const_unary_fold_admits_under_certified() {
         assert_eq!(p.report.p7_admitted, 1, "const_unary_fold admitted under {policy:?}");
         assert_eq!(p.report.p7_rejected_pattern_mismatch, 0);
     }
+}
+
+// --- S9/C2: magic-triple verifier sites (trust.rs F5) ---
+
+#[test]
+fn p7_pipeline_magic_const_div_rem_admit_under_certified() {
+    // Const-divisor magic admission (site a): the superopt note
+    // counters now sit behind admit_magic_signed /
+    // admit_magic_unsigned, which re-derive the exact triple codegen
+    // would emit. Normal signed and unsigned (non-negative
+    // dividend) cases admit under Certified with counters; the IR
+    // keeps the plain Div/Rem (templating happens in codegen, which
+    // re-verifies independently before emitting the magic sequence).
+    for (src, tag) in [
+        ("fn f(a: int) -> int { return a / 7 }\nfn main() -> int { return f(9) }", "div7 signed"),
+        ("fn f(a: int) -> int { return a % 7 }\nfn main() -> int { return f(9) }", "rem7 signed"),
+        ("fn f(a: int[0..100]) -> int { return a / 7 }\nfn main() -> int { return f(9) }", "div7 unsigned"),
+        ("fn f(a: int[0..100]) -> int { return a % 7 }\nfn main() -> int { return f(9) }", "rem7 unsigned"),
+    ] {
+        for policy in [Policy::Legacy, Policy::Certified] {
+            let p = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, policy).unwrap();
+            assert_eq!(p.report.p7_admitted, 1, "{tag} admitted under {policy:?}");
+            assert_eq!(p.report.magic_divisions_synthesized, 1, "{tag} note under {policy:?}");
+            assert_eq!(p.report.p7_rejected_pattern_mismatch, 0, "{tag} no denies under {policy:?}");
+        }
+    }
+}
+
+#[test]
+fn p7_pipeline_runtime_magic_refined_admits_under_certified() {
+    // Runtime-divisor magic (site b): divisor parameter refined to
+    // int[2..100] proves the frame interval >= 2 the checker
+    // re-derives from locals, dividend int[0..100] proves >= 0.
+    // The rewrite fires under Certified with the admission counted.
+    let src = "fn f(a: int[0..100], d: int[2..100]) -> int { let mut s = 0\nfor i in 0..10 { s = s + a / d }\nreturn s }\nfn main() -> int { return f(9, 2) }";
+    for policy in [Policy::Legacy, Policy::Certified] {
+        let p = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, policy).unwrap();
+        let f = p.funcs.iter().find(|f| f.name == "f").unwrap();
+        assert!(body_debug(f).contains("RuntimeDivMagic"), "runtime magic rewrite under {policy:?}: {:?}", f.body);
+        assert_eq!(p.report.p7_admitted, 1, "admitted under {policy:?}");
+        assert_eq!(p.report.p7_rejected_operand_type, 0, "no denies under {policy:?}");
+    }
+}
+
+#[test]
+fn p7_pipeline_runtime_magic_unproven_local_denied_under_certified() {
+    // Adversarial (S9/C2): the divisor reaches the loop through
+    // `let d = b + 1` -- LICM still collects it (the derived
+    // interval proves >= 2 for rewriting), but the slot's frame
+    // type is plain int, so the checker cannot re-derive the
+    // divisor interval >= 2 from locals and denies (OperandType).
+    // Certified keeps the plain Div with its trap semantics;
+    // Legacy rewrites with the deny recorded.
+    let src = "fn f(a: int[0..100], b: int[1..100]) -> int { let d = b + 1\nlet mut s = 0\nfor i in 0..10 { s = s + a / d }\nreturn s }\nfn main() -> int { return f(9, 2) }";
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, Policy::Legacy).unwrap();
+    let lf = legacy.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(body_debug(lf).contains("RuntimeDivMagic"), "Legacy rewrites: {:?}", lf.body);
+    assert!(legacy.report.p7_rejected_operand_type >= 1, "deny recorded under Legacy");
+
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(!body_debug(cf).contains("RuntimeDivMagic"), "Certified keeps plain Div: {:?}", cf.body);
+    assert!(body_debug(cf).contains("op: Div"), "plain Div preserved under Certified: {:?}", cf.body);
+    assert!(cert.report.p7_rejected_operand_type >= 1, "deny recorded under Certified");
 }

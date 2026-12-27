@@ -2385,6 +2385,181 @@ pub fn locals_only_view(func: &SirFunc) -> SirFunc {
     }
 }
 
+/// Computes exact Granlund-Montgomery signed 64-bit magic multiplier `(magic_m, shift_s, add_flag)`
+/// for positive constant divisor `d >= 2`, replacing 35-cycle `idiv` with 3-cycle `imul + sar`!
+pub fn magic_signed_i64(d: i64) -> (i64, u8, bool) {
+    debug_assert!(d >= 2);
+    if (d as u64).is_power_of_two() {
+        let k = d.trailing_zeros() as u8;
+        let m_u64 = (1u64 << 63) + 1;
+        return (m_u64 as i64, k - 1, true);
+    }
+    let ad = d as u128;
+    let two63: u128 = 1u128 << 63;
+    let t = two63 + ((d as u64) >> 63) as u128;
+    let anc = t - 1 - (t % ad);
+    let mut p: u32 = 63;
+    let mut q1 = two63 / anc;
+    let mut r1 = two63 - q1 * anc;
+    let mut q2 = two63 / ad;
+    let mut r2 = two63 - q2 * ad;
+
+    loop {
+        p += 1;
+        q1 *= 2;
+        r1 *= 2;
+        if r1 >= anc {
+            q1 += 1;
+            r1 -= anc;
+        }
+        q2 *= 2;
+        r2 *= 2;
+        if r2 >= ad {
+            q2 += 1;
+            r2 -= ad;
+        }
+        let delta = ad - r2;
+        if q1 > delta || (q1 == delta && r1 == 0) {
+            break;
+        }
+    }
+
+    let m_u64 = (q2 + 1) as u64;
+    let m_i64 = m_u64 as i64;
+    let shift = (p - 64) as u8;
+    let need_add = m_i64 < 0;
+    (m_i64, shift, need_add)
+}
+
+/// Unsigned magic multiplier for division/modulo by a positive constant `d >= 2`
+/// that is **not** a power of two. Returns `Some((m, shift))` such that
+/// `floor(x / d) == (x * m) >> (64 + shift)` for all `0 <= x < 2^64`, or `None` when no
+/// 64-bit round-up magic exists for `d` (the caller must then fall back to the signed path).
+///
+/// This is the Granlund–Montgomery **round-up** magic: `m = ceil(2^(64+s) / d)` for the
+/// smallest shift `s` satisfying the admissibility bound `(2^64 - 1) * e < 2^(64+s)`, where
+/// `e = m*d - 2^(64+s)` (the round-up error, always in `[0, d)`). Unlike the signed magic,
+/// the unsigned variant needs **no** `+x` correction — the shift alone makes it exact. The
+/// multiplier must also fit in a `u64` (`m < 2^64`); some divisors (e.g. `d=7`) admit no such
+/// round-up magic and return `None`.
+///
+/// NOTE: this is a *different* magic from [`magic_signed_i64`] for most divisors (e.g. `d=5`
+/// gives `m=0xcccccccccccccccd, shift=2` here vs `m=0x0666666666666667, shift=1` signed),
+/// so the unsigned codegen path must use this function, not the signed one.
+pub fn magic_unsigned_i64(d: i64) -> Option<(u64, u8)> {
+    let d = d as u64;
+    debug_assert!(d >= 2 && !d.is_power_of_two());
+    let mut s: u32 = 0;
+    while s <= 63 {
+        let m128 = ((1u128 << (64 + s)) + d as u128 - 1) / d as u128; // ceil(2^(64+s)/d)
+        if m128 < (1u128 << 64) {
+            let m = m128 as u64;
+            let e = (m as u128) * (d as u128) - (1u128 << (64 + s)); // m*d - 2^(64+s), in [0, d)
+            if ((1u128 << 64) - 1) * e < (1u128 << (64 + s)) {
+                return Some((m, s as u8));
+            }
+        }
+        s += 1;
+    }
+    None
+}
+
+/// Verify a claimed signed magic triple `(d, m, shift, add)` for the
+/// codegen signed-template sequence (imulhi, optional `+x`, sar,
+/// sign correction). The checker re-derives the canonical triple
+/// from `d` alone via the single-source synthesis above and requires
+/// exact equality -- any perturbation (off-by-one `m`, shifted
+/// `shift`, flipped `add`) and any signed/unsigned conflated triple
+/// denies. Exactness is deliberate: a round-up unsigned triple can
+/// coincidentally satisfy the signed Granlund-Montgomery conditions
+/// at a larger shift (e.g. d = 5), so a sufficiency-style check
+/// cannot deny conflation; synthesis correctness itself is pinned
+/// by the property grid against i128/u128 reference division
+/// (`tests/magic_triple_verifier_tests.rs`, `tests/magic_division_property_tests.rs`).
+/// Domain: `d >= 2` (the template contract -- divisors 0/1/-1 never
+/// reach the template, so the `MIN / -1` overflow trap is
+/// structurally preserved); power-of-two divisors use the
+/// synthesis special case exactly.
+pub fn check_magic_triple_signed(d: i64, m: i64, shift: u8, add: bool) -> bool {
+    d >= 2 && magic_signed_i64(d) == (m, shift, add)
+}
+
+/// Verify a claimed unsigned round-up magic pair `(d, m, shift)`:
+/// floor(x / d) == (x * m) >> (64 + shift) for all x < 2^64. Same
+/// exact re-derivation discipline as the signed verifier: the
+/// claimed pair must equal the synthesized round-up pair for `d`.
+/// Domain: `2 <= d <= i64::MAX`, non-power-of-two. Powers of two
+/// are outside the unsigned template domain (codegen owns them via
+/// the shift/mask fastpaths) and deny here.
+pub fn check_magic_triple_unsigned(d: u64, m: u64, shift: u8) -> bool {
+    d >= 2
+        && d <= i64::MAX as u64
+        && !d.is_power_of_two()
+        && magic_unsigned_i64(d as i64) == Some((m, shift))
+}
+
+/// Admission gate for a synthesized signed magic triple (S9/C2).
+/// Same counter/policy algebra as `admit_rewrite`: accept admits
+/// everywhere; deny records PatternMismatch and admits only under
+/// non-Certified policy. The claimed triple is re-verified by
+/// `check_magic_triple_signed`, never trusted from the site.
+pub fn admit_magic_signed(
+    d: i64, m: i64, shift: u8, add: bool, policy: Policy,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    if check_magic_triple_signed(d, m, shift, add) {
+        report.p7_admitted += 1;
+        true
+    } else {
+        report.p7_rejected_pattern_mismatch += 1;
+        if policy.is_certified() { false } else { report.p7_admitted += 1; true }
+    }
+}
+
+/// Admission gate for a synthesized unsigned magic pair (S9/C2);
+/// see `admit_magic_signed` for the counter/policy algebra.
+pub fn admit_magic_unsigned(
+    d: i64, m: u64, shift: u8, policy: Policy,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    if d >= 2 && check_magic_triple_unsigned(d as u64, m, shift) {
+        report.p7_admitted += 1;
+        true
+    } else {
+        report.p7_rejected_pattern_mismatch += 1;
+        if policy.is_certified() { false } else { report.p7_admitted += 1; true }
+    }
+}
+
+/// Frame proof for the runtime-divisor magic rewrite (S9/C2): the
+/// divisor slot must be provably `>= 2` from its frame type and the
+/// dividend interval non-negative -- both re-read here (frame data,
+/// F1), mirroring the LICM collection guards (`slot_iv.lo >= 2`,
+/// `lhs_iv.lo >= 0`). Anything unproven denies: the plain Div, with
+/// its trap semantics, is kept under Certified.
+pub fn check_runtime_magic_frame(
+    locals: &[crate::ast::LocalSlot], d_slot: usize, lhs_iv: &crate::ast::Interval,
+) -> bool {
+    lhs_iv.lo >= 0
+        && matches!(locals.get(d_slot).map(|l| &l.ty), Some(crate::ast::Type::Int(iv)) if iv.lo >= 2)
+}
+
+/// Counter/policy gate for one runtime-divisor rewrite candidate;
+/// deny class is OperandType (unproven frame intervals, BCE
+/// precedent). See `admit_magic_signed` for the algebra.
+pub fn admit_runtime_magic(
+    locals: &[crate::ast::LocalSlot], d_slot: usize, lhs_iv: &crate::ast::Interval,
+    policy: Policy, report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    if check_runtime_magic_frame(locals, d_slot, lhs_iv) {
+        report.p7_admitted += 1;
+        true
+    } else {
+        report.p7_rejected_operand_type += 1;
+        if policy.is_certified() { false } else { report.p7_admitted += 1; true }
+    }
+}
+
 pub fn check_function_capsule(w: &FunctionCapsuleWitness) -> CapsuleVerdict {
     use crate::reference_eval::evaluate_observed;
     use CapsuleDeny as CD;
