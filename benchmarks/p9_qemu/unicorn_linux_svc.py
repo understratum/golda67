@@ -20,11 +20,12 @@ Usage: unicorn_linux_svc.py <aarch64|riscv64> <elf> [--trace-insns]
 Exit status of this script: 0 if the emulated program exited normally,
 1 if emulation faulted or an unsupported syscall was hit.
 """
+import collections
 import struct
 import sys
 
 from unicorn import (
-    UC_ARCH_ARM64, UC_ARCH_RISCV, UC_HOOK_INTR, UC_MODE_ARM, UC_MODE_RISCV64,
+    UC_ARCH_ARM64, UC_ARCH_RISCV, UC_HOOK_CODE, UC_HOOK_INTR, UC_MODE_ARM, UC_MODE_RISCV64,
     UC_PROT_ALL, UC_PROT_EXEC, UC_PROT_READ, UC_PROT_WRITE, Uc, UcError,
 )
 from unicorn import arm64_const as A
@@ -102,12 +103,41 @@ class Harness:
         self.exit_code = None
         self.fault = None
         self.trace_insns = trace_insns
+        self.ring = collections.deque(maxlen=200)  # (addr, size, bytes) of recent insns
         self.uc.hook_add(UC_HOOK_INTR, self.on_intr)
-        if trace_insns:
-            self.uc.hook_add(2, self.on_insn)  # UC_HOOK_CODE
+        self.uc.hook_add(UC_HOOK_CODE, self.on_insn)  # ring buffer for the tail dump
 
     def on_insn(self, uc, addr, size, _):
-        print(f"  insn 0x{addr:x} size={size}")
+        self.ring.append((addr, size, bytes(uc.mem_read(addr, size))))
+        if self.trace_insns:
+            print(f"  insn 0x{addr:x} size={size}")
+
+    def dump_tail(self, uc):
+        """Disassemble the last instructions and dump the register file."""
+        try:
+            import capstone
+            if self.arch == "aarch64":
+                md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
+            else:
+                md = capstone.Cs(capstone.CS_ARCH_RISCV, capstone.CS_MODE_RISCV64)
+        except ImportError:
+            md = None
+        print("--- last instructions before exit (oldest first) ---")
+        for addr, size, raw in self.ring:
+            if md is not None:
+                ins = next(md.disasm(raw, addr), None)
+                text = f"{ins.mnemonic} {ins.op_str}" if ins else raw.hex()
+            else:
+                text = raw.hex()
+            print(f"  0x{addr:x}: {text}")
+        if self.arch == "aarch64":
+            regs_ids = {f"x{i}": getattr(A, f"UC_ARM64_REG_X{i}") for i in list(range(0, 9)) + [9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 29, 30]}
+            regs_ids["sp"] = A.UC_ARM64_REG_SP
+        else:
+            regs_ids = {f"a{i}": getattr(R, f"UC_RISCV_REG_A{i}") for i in range(8)}
+            regs_ids["sp"] = R.UC_RISCV_REG_SP
+        regs = [f"{n}=0x{uc.reg_read(cid):x}" for n, cid in regs_ids.items()]
+        print("--- registers at exit: " + " ".join(regs))
 
     def on_intr(self, uc, intno, _):
         pc = uc.reg_read(self.REG["pc"])
@@ -125,6 +155,8 @@ class Harness:
         self.log.append((nr, name, args[:3], ret))
         print(f"  svc nr={nr}({name}) args={[hex(a) for a in args[:3]]} -> {ret}")
         if self.exit_code is not None:
+            if self.exit_code == 102:
+                self.dump_tail(uc)
             uc.emu_stop()
             return
         uc.reg_write(self.REG["ret"], ret & (2**64 - 1))
