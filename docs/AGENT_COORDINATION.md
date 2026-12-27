@@ -1006,3 +1006,16 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   таблицы, заявления без замеров) и фокус по агентам. Receipt модуля
   без intrinsic/comptime-аудита и дельты compile time/RSS/размера
   против B0 не принимается.
+- 2026-12-27: агент 3 закрыл Phase 4a PR #193 (общий InvocationBudget
+  через импорты/frontend/CTFE; повторные/циклические импорты не
+  умножают учёт; потолок import-source — алиас существующего 64 MiB).
+  Координатор сверил вживую: head 143a516, ровно 5 разрешённых файлов,
+  чеки 3/3 pass, merge-tree против main 4fbf6cc чист; PR #193 СМЕРЖЕН
+  в main (f23792b). Гейт агента: budget tests 40/40, lib phase3 19/19,
+  phase4 1/1, compiler 146/146, полный lib 204/204, differential
+  880/928/976 байт побайтово. Следующий пакет агента 3: Phase 4b только
+  в своих зонах — учёт repeat/clone-амплификации во frontend (charge
+  before ArrayRepeat construction) малыми injected лимитами +
+  аудит оставшихся свежих InvocationBudget::new() в lexer/frontend/ast/
+  comptime/lib путях; чужие R17–R29 сайты остаются инвентарём
+  владельцам, не редактируются.
