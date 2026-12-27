@@ -390,6 +390,12 @@ impl<'a> Riscv64Emitter<'a> {
                 if !matches!(init, SirExpr::ArrayLit { .. } | SirExpr::ArrayRepeat { .. } | SirExpr::StructLit { .. }) {
                     let off = self.slot_offsets[*slot];
                     self.emit_sd_fp(10, off);
+                    // Slice locals keep (ptr, len) at (off, off+8), the layout `SirExpr::Var`
+                    // reads back (`emit_ld_fp(11, off + 8)`). Without this store the
+                    // length stayed 0 (P9: page_mapping exit=102).
+                    if self.slot_is_slice.get(*slot).copied().unwrap_or(false) {
+                        self.emit_sd_fp(11, off + 8);
+                    }
                 }
             }
             SirStmt::FieldAssign { base_slot, offset_slots, val } => {
