@@ -17,6 +17,13 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - name: Apply candidate patch on the runner only (experiment, not committed to src/)
+        shell: bash
+        run: |
+          if [ -f benchmarks/p9_qemu/candidate_let_slice_len.patch ]; then
+            git apply benchmarks/p9_qemu/candidate_let_slice_len.patch
+            echo "candidate patch applied"
+          fi
       - name: Build golda (release)
         shell: bash
         run: cargo build --release --bin golda
