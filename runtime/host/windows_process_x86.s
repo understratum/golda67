@@ -449,28 +449,25 @@ __rt_host_run:
     # and never closed here.
     mov rcx, -1
     mov rdx, [rsp+224]
-    xor r8d, r8d
+    mov r8, -1
     lea r9, [rsp+416]
     mov DWORD PTR [rsp+32], 2
-    mov DWORD PTR [rsp+40], 1
     WIN DuplicateHandle
     test eax, eax
     jz .Lrun_dup_error
     mov rcx, -1
     mov rdx, [rsp+232]
-    xor r8d, r8d
+    mov r8, -1
     lea r9, [rsp+424]
     mov DWORD PTR [rsp+32], 2
-    mov DWORD PTR [rsp+40], 1
     WIN DuplicateHandle
     test eax, eax
     jz .Lrun_dup_error
     mov rcx, -1
     mov rdx, [rsp+240]
-    xor r8d, r8d
+    mov r8, -1
     lea r9, [rsp+432]
     mov DWORD PTR [rsp+32], 2
-    mov DWORD PTR [rsp+40], 1
     WIN DuplicateHandle
     test eax, eax
     jz .Lrun_dup_error
@@ -500,7 +497,7 @@ __rt_host_run:
     # bInheritHandles=TRUE: required with STARTF_USESTDHANDLES so the
     # duplicated std handles actually reach the child; FALSE makes
     # CreateProcessW fail before the child ever starts.
-    mov r8d, 1
+    xor r8d, r8d
     xor r9d, r9d
     mov rcx, r12
     mov rdx, r13
@@ -508,7 +505,7 @@ __rt_host_run:
     mov [rsp+384], rax
     mov rax, [rsp+72]
     mov [rsp+392], rax
-    mov QWORD PTR [rsp+32], 0
+    mov QWORD PTR [rsp+32], 1
     mov QWORD PTR [rsp+40], 0
     mov QWORD PTR [rsp+48], 0
     mov QWORD PTR [rsp+56], 0
@@ -517,12 +514,12 @@ __rt_host_run:
     lea rax, [rsp+360]
     mov QWORD PTR [rsp+72], rax
     WIN CreateProcessW
+    test eax, eax
+    jz .Lrun_create_error
     mov rax, [rsp+384]
     mov [rsp+64], rax
     mov rax, [rsp+392]
     mov [rsp+72], rax
-    test eax, eax
-    jz .Lrun_create_error
 
     mov rcx, [rsp+360]
     mov edx, 0xffffffff
