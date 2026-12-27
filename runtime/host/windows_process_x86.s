@@ -47,7 +47,6 @@
 .if !\captured
     WIN GetLastError
 .endif
-    mov DWORD PTR [rsp+440], eax
     cmp eax, 2
     je \prefix\()_enoent
     cmp eax, 3
@@ -149,27 +148,6 @@
 \prefix\()_ecanceled: mov rax, -125
 \prefix\()_mapped:
 .endm
-# TEMPORARY DIAGNOSTIC PROBE (V2=-13 stage localization; DO NOT SHIP --
-# agent 6 runs this build natively and reports the decoded stage):
-# failure return = -(stage*100000 + sub*1000 + min(raw,999)), raw = the
-# GetLastError code stashed by MAP_ERROR at [rsp+440] (zeroed at entry).
-# Stages: 1=path_convert 2=arg_convert 3=std-resolve/dup 4=create.
-# Stage-3 subs: 1/2/3 = GetStdHandle stdin/stdout/stderr bad (raw=0:
-# value-detected); 4/5/6 = DuplicateHandle stdin/stdout/stderr failed
-# (raw = Win32 code; sub travels in frame slot [rsp+444]).
-.macro PROBE_ERROR stage, sub
-    mov eax, DWORD PTR [rsp+440]
-    cmp eax, 999
-    jbe .Lpr_\stage\()_\sub\()_done
-    mov eax, 999
-.Lpr_\stage\()_\sub\()_done:
-    mov ecx, \stage
-    imul ecx, 100000
-    add ecx, \sub * 1000
-    add ecx, eax
-    neg rcx
-    mov r15, rcx
-.endm
 # Append one UTF-16 unit, refusing to exceed the Windows command-line bound
 # before the required terminating NUL.
 .macro APPEND_WORD
@@ -200,8 +178,6 @@ __rt_host_run:
     mov QWORD PTR [rsp+416], 0
     mov QWORD PTR [rsp+424], 0
     mov QWORD PTR [rsp+432], 0
-    mov DWORD PTR [rsp+440], 0
-    mov DWORD PTR [rsp+444], 0
 
     # --- executable path: counted strict UTF-8, no NUL, bounded units ---
     mov r10, [rsp+160]
@@ -471,7 +447,6 @@ __rt_host_run:
     # 416/424/432 and are closed in .Lrun_cleanup on every exit path; the
     # raw resolved handles in 224/232/240 are never owned by this helper
     # and never closed here.
-    mov DWORD PTR [rsp+444], 4
     mov rcx, -1
     mov rdx, [rsp+224]
     mov r8, -1
@@ -480,7 +455,6 @@ __rt_host_run:
     WIN DuplicateHandle
     test eax, eax
     jz .Lrun_dup_error
-    mov DWORD PTR [rsp+444], 5
     mov rcx, -1
     mov rdx, [rsp+232]
     mov r8, -1
@@ -489,7 +463,6 @@ __rt_host_run:
     WIN DuplicateHandle
     test eax, eax
     jz .Lrun_dup_error
-    mov DWORD PTR [rsp+444], 6
     mov rcx, -1
     mov rdx, [rsp+240]
     mov r8, -1
@@ -633,7 +606,7 @@ __rt_host_run:
     jmp .Lrun_cleanup
 .Lrun_path_convert:
     MAP_ERROR .Lrun_path_convert
-    PROBE_ERROR 1, 0
+    mov r15, rax
     jmp .Lrun_cleanup
 .Lrun_path_mismatch:
     mov r15, -84
@@ -652,37 +625,23 @@ __rt_host_run:
     jmp .Lrun_cleanup
 .Lrun_arg_convert:
     MAP_ERROR .Lrun_arg_convert
-    PROBE_ERROR 2, 0
+    mov r15, rax
     jmp .Lrun_cleanup
 .Lrun_cmd_long:
     mov r15, -7
     jmp .Lrun_cleanup
 .Lrun_stdin_bad:
-    PROBE_ERROR 3, 1
-    jmp .Lrun_cleanup
 .Lrun_stdout_bad:
-    PROBE_ERROR 3, 2
-    jmp .Lrun_cleanup
 .Lrun_stderr_bad:
-    PROBE_ERROR 3, 3
+    mov r15, -9
     jmp .Lrun_cleanup
 .Lrun_dup_error:
     MAP_ERROR .Lrun_dup
-    mov eax, DWORD PTR [rsp+440]
-    cmp eax, 999
-    jbe .Lpr_dup_done
-    mov eax, 999
-.Lpr_dup_done:
-    mov ecx, DWORD PTR [rsp+444]
-    imul ecx, 1000
-    add ecx, 300000
-    add ecx, eax
-    neg rcx
-    mov r15, rcx
+    mov r15, rax
     jmp .Lrun_cleanup
 .Lrun_create_error:
     MAP_ERROR .Lrun_create
-    PROBE_ERROR 4, 0
+    mov r15, rax
     jmp .Lrun_cleanup
 .Lrun_wait_error:
     mov r15, -5
