@@ -1068,3 +1068,14 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   покрытие; расширять его в Px не будем — паритет целей закрываем в
   self-hosted R9 (агент 6; дыры до закрытия — явные строки isa_matrix
   с receipt). Записано в SELF_HOSTED_AGENT_ZONES.md §2/§8.
+- 2026-12-27: агент 4 по process -13: эмуляция со строгими стабами
+  воспроизвела −13 на модели «console stdin без DUPLICATE_ACCESS →
+  первый DuplicateHandle SAME_ACCESS падает с 5»; отдельно найден
+  латентный warm-stack баг (dwOptions [rsp+48] не инициализируется →
+  87, сигнатура не нативная — не чинить до стадии). Проба 51e6c93
+  (TEMPORARY, DO NOT MERGE; только .s+generated .rs, релоков 39):
+  return = −(stage·100000+sub·1000+raw), стадии 1 path/2 arg/3 dup
+  (sub 1–3 GetStdHandle, 4–6 DuplicateHandle)/4 create; валидирована
+  эмуляцией (dup-EACCES→−304005). Агент 6 прогоняет пробу временным
+  cherry-pick на #165 с немедленным revert; S11 у агента 4 на паузе
+  до кода стадии.
