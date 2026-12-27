@@ -1111,21 +1111,107 @@ fn superopt_expr(expr: SirExpr, report: &mut SuperoptReport, func_ctx: &SirFunc)
     match expr {
         SirExpr::Unary { op, expr } => {
             let inner = superopt_expr(*expr, report, func_ctx);
+            // P7 witness gate (S8/B1): const_unary_fold for the literal
+            // arms (uncounted before, still uncounted) and neg_neg /
+            // bitnot_bitnot / not_not for the involution arms. The
+            // checker re-derives the fold / kept operand from `before`;
+            // on deny the unary is rebuilt unchanged (fall-through).
             match (op, inner) {
-                (UnaryOp::Neg, SirExpr::Int(v)) => SirExpr::Int(v.wrapping_neg()),
+                (UnaryOp::Neg, SirExpr::Int(v)) => {
+                    let folded = SirExpr::Int(v.wrapping_neg());
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::ConstUnaryFold.name().to_string(),
+                        before: SirExpr::Unary { op: UnaryOp::Neg, expr: Box::new(SirExpr::Int(v)) },
+                        after: folded.clone(),
+                    };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        folded
+                    } else {
+                        SirExpr::Unary { op: UnaryOp::Neg, expr: Box::new(SirExpr::Int(v)) }
+                    }
+                }
                 (UnaryOp::Neg, SirExpr::Unary { op: UnaryOp::Neg, expr: x }) => {
-                    report.algebraic_rewrites += 1;
-                    *x
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::NegNeg.name().to_string(),
+                        before: SirExpr::Unary {
+                            op: UnaryOp::Neg,
+                            expr: Box::new(SirExpr::Unary { op: UnaryOp::Neg, expr: x.clone() }),
+                        },
+                        after: (*x).clone(),
+                    };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        report.algebraic_rewrites += 1;
+                        *x
+                    } else {
+                        SirExpr::Unary {
+                            op: UnaryOp::Neg,
+                            expr: Box::new(SirExpr::Unary { op: UnaryOp::Neg, expr: x }),
+                        }
+                    }
                 }
-                (UnaryOp::BitNot, SirExpr::Int(v)) => SirExpr::Int(!v),
+                (UnaryOp::BitNot, SirExpr::Int(v)) => {
+                    let folded = SirExpr::Int(!v);
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::ConstUnaryFold.name().to_string(),
+                        before: SirExpr::Unary { op: UnaryOp::BitNot, expr: Box::new(SirExpr::Int(v)) },
+                        after: folded.clone(),
+                    };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        folded
+                    } else {
+                        SirExpr::Unary { op: UnaryOp::BitNot, expr: Box::new(SirExpr::Int(v)) }
+                    }
+                }
                 (UnaryOp::BitNot, SirExpr::Unary { op: UnaryOp::BitNot, expr: x }) => {
-                    report.algebraic_rewrites += 1;
-                    *x
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::BitNotBitNot.name().to_string(),
+                        before: SirExpr::Unary {
+                            op: UnaryOp::BitNot,
+                            expr: Box::new(SirExpr::Unary { op: UnaryOp::BitNot, expr: x.clone() }),
+                        },
+                        after: (*x).clone(),
+                    };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        report.algebraic_rewrites += 1;
+                        *x
+                    } else {
+                        SirExpr::Unary {
+                            op: UnaryOp::BitNot,
+                            expr: Box::new(SirExpr::Unary { op: UnaryOp::BitNot, expr: x }),
+                        }
+                    }
                 }
-                (UnaryOp::Not, SirExpr::Bool(b)) => SirExpr::Bool(!b),
+                (UnaryOp::Not, SirExpr::Bool(b)) => {
+                    let folded = SirExpr::Bool(!b);
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::ConstUnaryFold.name().to_string(),
+                        before: SirExpr::Unary { op: UnaryOp::Not, expr: Box::new(SirExpr::Bool(b)) },
+                        after: folded.clone(),
+                    };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        folded
+                    } else {
+                        SirExpr::Unary { op: UnaryOp::Not, expr: Box::new(SirExpr::Bool(b)) }
+                    }
+                }
                 (UnaryOp::Not, SirExpr::Unary { op: UnaryOp::Not, expr: x }) => {
-                    report.algebraic_rewrites += 1;
-                    *x
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::NotNot.name().to_string(),
+                        before: SirExpr::Unary {
+                            op: UnaryOp::Not,
+                            expr: Box::new(SirExpr::Unary { op: UnaryOp::Not, expr: x.clone() }),
+                        },
+                        after: (*x).clone(),
+                    };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        report.algebraic_rewrites += 1;
+                        *x
+                    } else {
+                        SirExpr::Unary {
+                            op: UnaryOp::Not,
+                            expr: Box::new(SirExpr::Unary { op: UnaryOp::Not, expr: x }),
+                        }
+                    }
                 }
                 (op, inner) => SirExpr::Unary {
                     op,
@@ -1153,11 +1239,50 @@ fn superopt_expr(expr: SirExpr, report: &mut SuperoptReport, func_ctx: &SirFunc)
             let tv = superopt_expr(*then_val, report, func_ctx);
             let ev = superopt_expr(*else_val, report, func_ctx);
             if let SirExpr::Bool(b) = c {
-                return if b { tv } else { ev };
+                // P7 witness gate (S8/B2): select_const_arm. The cond
+                // is a literal (nothing evaluated for it); the dropped
+                // arm is never evaluated under lazy Select semantics.
+                // Uncounted before, still uncounted; on deny the
+                // original Select is rebuilt unchanged.
+                let after = if b { tv.clone() } else { ev.clone() };
+                let witness = crate::trust::RewriteWitness {
+                    rule: crate::trust::RewriteRule::SelectConstArm.name().to_string(),
+                    before: SirExpr::Select {
+                        cond: Box::new(SirExpr::Bool(b)),
+                        then_val: Box::new(tv.clone()),
+                        else_val: Box::new(ev.clone()),
+                    },
+                    after: after.clone(),
+                };
+                if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                    return after;
+                }
+                return SirExpr::Select {
+                    cond: Box::new(SirExpr::Bool(b)),
+                    then_val: Box::new(tv),
+                    else_val: Box::new(ev),
+                };
             }
             if exprs_structurally_eq(&tv, &ev) && is_side_effect_free(&c) {
-                report.algebraic_rewrites += 1;
-                return tv;
+                // P7 witness gate (S8/B2): select_same_arms. The site
+                // guard stays is_side_effect_free (Legacy behavior);
+                // the checker additionally requires a bool-typed,
+                // droppable cond -- a trapping cond (10/x) is
+                // side-effect-free but not droppable, so Certified
+                // keeps the Select.
+                let witness = crate::trust::RewriteWitness {
+                    rule: crate::trust::RewriteRule::SelectSameArms.name().to_string(),
+                    before: SirExpr::Select {
+                        cond: Box::new(c.clone()),
+                        then_val: Box::new(tv.clone()),
+                        else_val: Box::new(ev.clone()),
+                    },
+                    after: tv.clone(),
+                };
+                if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                    report.algebraic_rewrites += 1;
+                    return tv;
+                }
             }
             SirExpr::Select {
                 cond: Box::new(c),
@@ -1822,19 +1947,43 @@ fn superopt_binary(
                 if *d > 1 && (*d as u64).is_power_of_two() && lhs_iv.lo >= 0 {
                     // Safety-Guided Superoptimization!
                     // Because Golda proved `lhs >= 0`, signed division by `2^k` is a single 1-cycle `shr`!
+                    // P7 witness gate (S8/B3): div_pow2_shift. The
+                    // checker re-derives the nonneg proof from the
+                    // before node's lhs_iv annotation and the exact
+                    // Shr form; on deny fall through (the generic magic
+                    // note below still applies, Div is kept).
                     let sh = (*d as u64).trailing_zeros() as i64;
-                    report.magic_divisions_synthesized += 1;
-                    report.estimated_cycles_saved += 34;
-                    report.notes.push(format!(
-                        "refinement-guided superopt: proved dividend >= 0, lowered `/ {d}` to 1-cycle `shr {sh}`"
-                    ));
-                    return SirExpr::Binary {
-                        op: BinOp::Shr,
-                        lhs: Box::new(l),
-                        rhs: Box::new(SirExpr::Int(sh)),
-                        lhs_iv,
-                        rhs_iv: Interval::exact(sh),
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::DivPow2Shift.name().to_string(),
+                        before: SirExpr::Binary {
+                            op: BinOp::Div,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        },
+                        after: SirExpr::Binary {
+                            op: BinOp::Shr,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(SirExpr::Int(sh)),
+                            lhs_iv,
+                            rhs_iv: Interval::exact(sh),
+                        },
                     };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        report.magic_divisions_synthesized += 1;
+                        report.estimated_cycles_saved += 34;
+                        report.notes.push(format!(
+                            "refinement-guided superopt: proved dividend >= 0, lowered `/ {d}` to 1-cycle `shr {sh}`"
+                        ));
+                        return SirExpr::Binary {
+                            op: BinOp::Shr,
+                            lhs: Box::new(l),
+                            rhs: Box::new(SirExpr::Int(sh)),
+                            lhs_iv,
+                            rhs_iv: Interval::exact(sh),
+                        };
+                    }
                 }
                 if *d > 1 {
                     report.magic_divisions_synthesized += 1;
@@ -1874,19 +2023,41 @@ fn superopt_binary(
             }
             if let SirExpr::Int(d) = &r {
                 if *d > 1 && (*d as u64).is_power_of_two() && lhs_iv.lo >= 0 {
+                    // P7 witness gate (S8/B3): rem_pow2_mask. Same
+                    // re-derived nonneg proof as div_pow2_shift; the
+                    // checker recomputes the mask form.
                     let mask = *d - 1;
-                    report.magic_divisions_synthesized += 1;
-                    report.estimated_cycles_saved += 34;
-                    report.notes.push(format!(
-                        "refinement-guided superopt: proved dividend >= 0, lowered `% {d}` to 1-cycle `& {mask}`"
-                    ));
-                    return SirExpr::Binary {
-                        op: BinOp::BitAnd,
-                        lhs: Box::new(l),
-                        rhs: Box::new(SirExpr::Int(mask)),
-                        lhs_iv,
-                        rhs_iv: Interval::exact(mask),
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::RemPow2Mask.name().to_string(),
+                        before: SirExpr::Binary {
+                            op: BinOp::Rem,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        },
+                        after: SirExpr::Binary {
+                            op: BinOp::BitAnd,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(SirExpr::Int(mask)),
+                            lhs_iv,
+                            rhs_iv: Interval::exact(mask),
+                        },
                     };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        report.magic_divisions_synthesized += 1;
+                        report.estimated_cycles_saved += 34;
+                        report.notes.push(format!(
+                            "refinement-guided superopt: proved dividend >= 0, lowered `% {d}` to 1-cycle `& {mask}`"
+                        ));
+                        return SirExpr::Binary {
+                            op: BinOp::BitAnd,
+                            lhs: Box::new(l),
+                            rhs: Box::new(SirExpr::Int(mask)),
+                            lhs_iv,
+                            rhs_iv: Interval::exact(mask),
+                        };
+                    }
                 }
                 if *d > 1 {
                     report.magic_divisions_synthesized += 1;
@@ -2058,34 +2229,84 @@ fn superopt_binary(
                 }
             }
             // BMI1 `andn`: `(~a) & b` or `b & (~a)` -> `AndNot(a, b)`
+            // P7 witness gate (S8/B4): andn_left / andn_right.
+            // Kept-both-exact; the checker re-derives (a, b) from the
+            // BitNot position. On deny fall through (the remaining
+            // checks re-test independently; each admitted rewrite is
+            // checker-proven on its own witness).
             if let SirExpr::Unary {
                 op: UnaryOp::BitNot,
                 expr: a,
             } = &l
             {
-                report.hardware_idioms_synthesized += 1;
-                return SirExpr::AndNot(a.clone(), Box::new(r));
+                let witness = crate::trust::RewriteWitness {
+                    rule: crate::trust::RewriteRule::AndnLeft.name().to_string(),
+                    before: SirExpr::Binary {
+                        op: BinOp::BitAnd,
+                        lhs: Box::new(l.clone()),
+                        rhs: Box::new(r.clone()),
+                        lhs_iv,
+                        rhs_iv,
+                    },
+                    after: SirExpr::AndNot(a.clone(), Box::new(r.clone())),
+                };
+                if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                    report.hardware_idioms_synthesized += 1;
+                    return SirExpr::AndNot(a.clone(), Box::new(r));
+                }
             }
             if let SirExpr::Unary {
                 op: UnaryOp::BitNot,
                 expr: a,
             } = &r
             {
-                report.hardware_idioms_synthesized += 1;
-                return SirExpr::AndNot(a.clone(), Box::new(l));
+                let witness = crate::trust::RewriteWitness {
+                    rule: crate::trust::RewriteRule::AndnRight.name().to_string(),
+                    before: SirExpr::Binary {
+                        op: BinOp::BitAnd,
+                        lhs: Box::new(l.clone()),
+                        rhs: Box::new(r.clone()),
+                        lhs_iv,
+                        rhs_iv,
+                    },
+                    after: SirExpr::AndNot(a.clone(), Box::new(l.clone())),
+                };
+                if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                    report.hardware_idioms_synthesized += 1;
+                    return SirExpr::AndNot(a.clone(), Box::new(l));
+                }
             }
             // BMI1 `blsi`: `x & (-x)` -> `Blsi(x)`
+            // P7 witness gate (S8/B4): blsi. x evaluates twice before,
+            // once after -- the checker requires int-typed + droppable
+            // beyond the site's is_side_effect_free guard.
             if let SirExpr::Unary {
                 op: UnaryOp::Neg,
                 expr: neg_x,
             } = &r
             {
                 if exprs_structurally_eq(&l, neg_x) && is_side_effect_free(&l) {
-                    report.hardware_idioms_synthesized += 1;
-                    return SirExpr::Blsi(Box::new(l));
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::Blsi.name().to_string(),
+                        before: SirExpr::Binary {
+                            op: BinOp::BitAnd,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        },
+                        after: SirExpr::Blsi(Box::new(l.clone())),
+                    };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        report.hardware_idioms_synthesized += 1;
+                        return SirExpr::Blsi(Box::new(l));
+                    }
                 }
             }
-            // BMI1 `blsr`: `x & (x - 1)` -> `Blsr(x)`
+            // BMI1 `blsr`: `x & (x - 1)` -> `Blsr(x)` (Sub and Lea
+            // spellings). P7 witness gate (S8/B4): blsr -- checker
+            // accepts either before-form, same twice->once discipline
+            // as blsi.
             if let SirExpr::Binary {
                 op: BinOp::Sub,
                 lhs: sub_x,
@@ -2097,8 +2318,21 @@ fn superopt_binary(
                     && exprs_structurally_eq(&l, sub_x)
                     && is_side_effect_free(&l)
                 {
-                    report.hardware_idioms_synthesized += 1;
-                    return SirExpr::Blsr(Box::new(l));
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::Blsr.name().to_string(),
+                        before: SirExpr::Binary {
+                            op: BinOp::BitAnd,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        },
+                        after: SirExpr::Blsr(Box::new(l.clone())),
+                    };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        report.hardware_idioms_synthesized += 1;
+                        return SirExpr::Blsr(Box::new(l));
+                    }
                 }
             }
             if let SirExpr::Lea {
@@ -2109,8 +2343,21 @@ fn superopt_binary(
             } = &r
             {
                 if exprs_structurally_eq(&l, sub_x) && is_side_effect_free(&l) {
-                    report.hardware_idioms_synthesized += 1;
-                    return SirExpr::Blsr(Box::new(l));
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::Blsr.name().to_string(),
+                        before: SirExpr::Binary {
+                            op: BinOp::BitAnd,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        },
+                        after: SirExpr::Blsr(Box::new(l.clone())),
+                    };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        report.hardware_idioms_synthesized += 1;
+                        return SirExpr::Blsr(Box::new(l));
+                    }
                 }
             }
         }

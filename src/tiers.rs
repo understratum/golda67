@@ -661,7 +661,7 @@ fn optimize_single_function_cached(
 
     // 10. Post-EGraph Scalar Codegen Prep: stamp proven non-negative loop induction intervals
     //    (surviving E-Graph/STOKE extraction) + reassociate `(acc + a) + b -> acc + (a + b)`!
-    crate::ssa_opt::finalize_scalar_codegen_prep(&mut func);
+    crate::ssa_opt::finalize_scalar_codegen_prep(&mut func, &mut rep);
 
     // 11. Post-Mid-End Direct CFG Promotion (`O2`/`O3`): lowers `while + switch(pc)` state machines
     //    into zero-`pc`, zero-`switch` `SirStmt::CfgGraph` basic blocks right before `regalloc`!
