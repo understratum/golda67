@@ -893,3 +893,15 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   детерминизм 6x10, PR сам. Восстановление его песочницы
   (побайтовая сверка 675 файлов + reset --mixed вместо --hard) —
   образец для остальных.
+- 2026-12-27: агент 4 сдал S8 стеком в PR #188 (B1-B6; GitHub не даёт
+  два PR с одной ветки — коммиты по кускам внутри одного PR, принято
+  как прецедент для стеков). Координатор: MERGEABLE, чеки 3/3 pass;
+  PR #188 СМЕРЖЕН в main (c641adc). Гейт S8 по агенту: integration 67,
+  witness 23, expansion 23, oracle-сьюты, compiler 146, lib 179.
+  S9 (C2 magic verifier, facility F5) координатором АППРУВЛЕН
+  следующим срезом агента 4 с условиями: верификатор перевыводит
+  magic-triple сам (не доверяет хелперам superopt/codegen/ssa_opt),
+  property-сетка против i128/u128, signed/unsigned conflation deny,
+  runtime-divisor adversarial; процессный фикс по кодам A6 прерывает
+  S9 в любой момент. Стейш-гигиена агента 4 (stash чужих WIP перед
+  unshallow/ff) — правильно.
