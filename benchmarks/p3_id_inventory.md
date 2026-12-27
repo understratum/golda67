@@ -288,3 +288,132 @@ drop-stale change. It was not proven; C3 was not implemented.
   Drop-stale would be unobservable (dead branch). Options for the coordinator:
   (i) close C3 as "no reachable stale path, keep usize", or (ii) keep drop-stale as a defensive
   change without a reproducer (this violates condition (a)).
+
+## 10. S6 design addendum (design only: no code, `sir_verify.rs` stays frozen)
+
+Status: design only. S6 is not unfrozen and no code is written here. Numbers were
+measured on `main` at `c7bbb95` (the code is unchanged on `main` at `88aa9cb`).
+Correction to §8: the "about 33 downstream files" estimate was low. The exact
+recount below gives 38 consumer files in `src/` plus `typed_ids.rs`.
+
+### 10.1 Public SIR identity fields (`src/ast.rs`): 31 fields
+Identity = slot, string-pool, or block index. Lengths and offsets are not identities.
+
+| owner | field | identity kind | ast.rs line |
+|---|---|---|---:|
+| `SirExpr::StrId(usize)` | string pool index | 1228 |
+| `SirExpr::Var(usize)` | local slot | 1229 |
+| `SirExpr::RuntimeDivMagic` | `mul_slot`, `shift_slot` | local slot | 1254–1255 |
+| `SirExpr::ArrayLit` | `slot` | local slot | 1304 |
+| `SirExpr::ArrayRepeat` | `slot` | local slot | 1308 |
+| `SirExpr::Index` | `base_slot` | local slot | 1314 |
+| `SirExpr::SafeGetOr` | `base_slot` | local slot | 1320 |
+| `SirExpr::StructLit` | `slot` | local slot | 1326 |
+| `SirExpr::FieldLoad` | `base_slot` | local slot | 1330 |
+| `SirExpr::ParReduce` | `iter_slot` | local slot | 1342 |
+| `SirExpr::Await` | `future_slot` | local slot | 1353 |
+| `SirStmt::Let` / `Assign` | `slot` | local slot | 1360, 1364 |
+| `SirStmt::IndexAssign` / `FieldAssign` | `base_slot` | local slot | 1368, 1373 |
+| `SirStmt::ForRange` | `iter_slot` | local slot | 1388 |
+| `SirStmt::SimdVecLoop` | `dst_slot`, `src_a`, `src_b: Option` | local slot | 1407–1409 |
+| `SirStmt::Prefetch` | `base_slot` | local slot | 1415 |
+| `SirStmt::CfgGraph` | `entry` | block index | 1425 |
+| `SirCfgBlock` | `id` | block index | 1435 |
+| `SirCfgTerm::Jump` / `Branch` | `Jump(usize)`, `then_bb`, `else_bb` | block index | 1442, 1445–1446 |
+| `SirFunc.params` | `Vec<(String, Type, usize)>` | local slot | 1462 |
+| `VecLoopKind::DynAddI64/DynAddF64` | `len_slot` | local slot | 1131, 1133 |
+| `VecLoopKind::ScaleBiasI64/ScaleBiasF64` | `dyn_len_slot: Option` | local slot | 1138, 1145 |
+
+Count: SirExpr 12, SirStmt 10, CFG 4, params 1, VecLoopKind 4 = **31**.
+Not identities (stay `usize`): `ArrayRepeat.len`, `Index.elem_size`, `SafeGetOr.len`,
+`SimdVecLoop.len`, `FieldLoad.offset_slots`, `FieldAssign.offset_slots` (6 fields),
+`LocalSlot.qword_count`. Also by name, not index: `Call { func_name: String }`
+(16 resolution sites in 12 files, §2). It is out of S6 scope and listed as a separate item.
+
+### 10.2 Consumer sites (grep-level, measured on `c7bbb95`)
+A site = a line that matches an ID variant pattern (`SirExpr::Var`, ...) or an ID field
+name. Method: `grep -cE` per file. These are an upper bound: a line may match twice, and
+a same-named field in an unrelated type can be counted. The exact count comes from the
+compiler error list after the first change, not from this grep.
+
+| zone | files | variant lines | field lines | notes |
+|---|---:|---:|---:|---|
+| SIR definition `src/ast.rs` | 1 | 9 | 24 | owner of the contract |
+| S5 zone (`frontend.rs`, `frontend_v10_intrinsics.rs`, `futamura.rs`, `futamura_typed_pool_tests.rs`) | 4 | 476 | 184 | `frontend.rs` alone: 288 / 117 |
+| **frozen**: `sir_verify.rs` 46/19, `sir_scope_confinement.rs` 99/8, `tiers.rs` 21/0 | 3 | 166 | 27 | cannot change without unfreeze |
+| **downstream consumers in `src/`** | **38** | **1645** | **695** | list in 10.3 |
+| `src/typed_ids.rs` (typed module itself) | 1 | 1 | 0 | |
+| tests (`tests/*.rs`) | 56 | 472 | 91 | |
+| examples (`examples/lifetime_bench.rs`) | 1 | 12 | 1 | |
+
+### 10.3 Downstream consumer files (38), by pass family, lines = variant + field
+- **Optimizer / rewrite:** `ssa_opt.rs` 329, `supercompile.rs` 256, `superopt.rs` 150,
+  `sroa_escape.rs` 180, `whole_prog.rs` 93, `vectorizer.rs` 103, `loop_nest.rs` 52,
+  `scev.rs` 23, `stoke.rs` 18, `egraph.rs` 9, `pgo_branch.rs` 8, `multiversion.rs` 2 (≈1 220)
+- **Codegen / backend:** `codegen_x86_64.rs` 296, `regalloc.rs` 124, `codegen_aarch64.rs` 41,
+  `codegen_riscv64.rs` 23, `lir_x86_64.rs` 8, `cost_model.rs` 7 (≈500)
+- **Safety / lifetime / contracts:** `trust.rs` 140, `across_await.rs` 83, `sir_lifetime.rs` 67,
+  `sir_init.rs` 55, `sir_memory_contracts.rs` 39, `async_safety.rs` 36, `sir_ranges.rs` 34,
+  `hw_safety.rs` 29, `sir_regions.rs` 18, `sir_types.rs` 14, `sir_effects.rs` 10,
+  `sir_param_contracts.rs` 13, `intrinsic_contracts.rs` 6, `sir_simd.rs` 1, `sir_physical_abi.rs` 1 (≈550)
+- **Tooling / oracle / driver:** `oracle_vm.rs` 19, `memory_oracle.rs` 14, `reference_eval.rs` 13,
+  `comptime_mega.rs` 14, `main.rs` 12 (≈72)
+
+### 10.4 Contract change: options
+**A. Staged, dual fields with a boundary adapter (recommended).** Keep the raw `usize`
+fields. Add a typed field next to each one (for example `base: SlotId`, `block: BlockId`,
+`StrRef`). The constructor asserts `typed.index() == raw` on every emitted node.
+Consumers migrate one family at a time, and each slice has its own gate. The frozen
+`sir_verify.rs` keeps reading the `usize` fields during every slice, so **no unfreeze is
+needed until the last slice**. The last slice removes the raw fields. That slice touches
+`sir_verify.rs`, `tiers.rs` and `sir_scope_confinement.rs`, so it needs a decision.
+- Cost: dual state in every node (memory, constructor checks) during the migration.
+
+**B. One-shot contract change.** Change all 31 fields and rebuild every consumer in one
+PR. This touches the frozen files from day one, so the unfreeze comes first. The diff is
+about 2 500 lines across about 100 files. Review is hard, and the byte gate only runs at
+the end, so a regression cannot be localised.
+
+Recommendation: **A**. The unfreeze is then a single, late, small decision, and every
+slice has a byte-for-byte gate.
+
+### 10.5 Slices and hour estimates (estimates, not measured)
+Assumptions: mechanical edits guided by the compiler; one full gate per slice (full
+`cargo test --release --no-fail-fast` ≈ 70 min on 2 cores, measured in S5; 150-pair byte
+compare; harness 6×10); +30 % contingency.
+
+| slice | scope | est. hours |
+|---|---|---:|
+| S6.0 | typed fields + constructor assertion in `ast.rs`, `typed_ids.rs`; no consumer change | 6 |
+| S6.1 | producers: `frontend.rs` (288/117), `frontend_v10_intrinsics.rs`, S5-zone `futamura.rs` | 12 |
+| S6.2 | optimizer family (≈1 220 lines, 12 files) | 25 |
+| S6.3 | codegen family (≈500 lines, 6 files) | 15 |
+| S6.4 | safety / lifetime family (≈550 lines, 15 files) | 15 |
+| S6.5 | tooling / oracle family (≈72 lines, 5 files) | 4 |
+| S6.6 | tests (56 files, ≈560 lines) and the example | 12 |
+| S6.7 | remove raw fields; frozen files updated (needs decision) | 8 |
+| **total** | | **≈ 97** (range 70–125) |
+
+### 10.6 Gate tests per stage
+Every stage: full `cargo test --release --no-fail-fast`; 150-pair byte-for-byte against a
+fresh `main` (separate target dirs, neutral source dir); harness 6×10 (cyclic hash must
+stay `78ebf9ad…`); O2 harness sha256 of the 16 golda binaries unchanged.
+- S6.0: unit tests for the typed handles; a test that `typed == raw` holds on every emitted node of the corpus.
+- S6.1: `compile_fail`/unit tests for stale or foreign handles (E0920–E0922 paths).
+- S6.2–S6.6: binary byte equality is the main gate. Frozen files stay byte-equal to `main`
+  (blob comparison, as in S5).
+- S6.7: `sir_verify.rs` with typed fields; the frozen-file diff is reported, not hidden.
+
+### 10.7 What blocks implementation
+1. **Unfreeze decision for `sir_verify.rs`** (and for `tiers.rs`, `sir_scope_confinement.rs`).
+   Required only for S6.7 under option A, and from day one under option B.
+2. **P2 wave decision: per-function `Arc` storage** (`CompiledProgram.funcs: Vec<Arc<SirFunc>>`,
+   `benchmarks/p2_sealed_boundaries_plan.md` §4). It changes the same `SirFunc` and
+   `CompiledProgram` surface. S6 and P2 need an agreed order. Both at once conflict on
+   `frontend.rs`, `main.rs` and the verifier entry points.
+3. P2 also depends on the P5 gate ("incremental == full on corpus"), which does not exist yet.
+   This does not block S6.0–S6.6, but it limits what P2 can claim.
+4. Coordinator approval of the ≈97 h budget and of the slot in the track order.
+
+Not in S6 (separate items): `Call { func_name }` by-name resolution (16 sites / 12 files,
+§2); the S5 frontend `RefineFact.slot` (closed as unreachable, §9).
