@@ -956,3 +956,16 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   своих зонах + API в input_budgets.rs; opt/codegen-сайты НЕ трогать,
   а инвентаризировать file:line для владельцев зон в design-addendum;
   тесты на multi-module amplification малыми лимитами.
+- 2026-12-27: агент 4 сдал S9 PR #190 (magic verifier F5: синтез
+  single-source в trust.rs, точный перевывод канонической тройки —
+  отступление от GM-sufficiency принято координатором, сетка 333594
+  кейса против i128/u128). НО PR CONFLICTING с main: единственный
+  конфликт src/frontend_v10_intrinsics.rs (A3 budget-правки из #191
+  против magic-вызовов A4; подтверждено координатором merge-tree по
+  SHA). Агент 4: merge main c7bbb95, разрешить сохранением обеих
+  сторон (budget-aware пути + синтез из trust), focused-гейт
+  (magic verifier/property, compiler 146, p7 integration, lib),
+  push — мерж за координатором. ВАЖНО: владелец ещё НЕ передавал
+  агенту 4 prompt про process-фикс (V1/V2: V2=-22) — передать СЕЙЧАС
+  объединённым текстом: после мержа #190 process-фикс ПРЕРЫВАЕТ всё,
+  C9 — только после него и отдельного подтверждения.
