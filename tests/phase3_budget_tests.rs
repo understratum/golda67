@@ -804,3 +804,195 @@ fn comptime_split_at_charges_scan_and_result_clone() {
     limits.ctfe_work = work - 1;
     assert_eq!(compile_with_limits(source, limits), Err("E0905".to_string()));
 }
+
+static PHASE4_NEXT_DIR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct Phase4TempDir(std::path::PathBuf);
+
+impl Phase4TempDir {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "golda_phase4a_{label}_{}_{}",
+            std::process::id(),
+            PHASE4_NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Phase4TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn phase4_file_limits() -> InvocationBudgetLimits {
+    let mut limits = InvocationBudgetLimits::default();
+    // File invocations charge raw module sources, rather than charging the
+    // bundled copy a second time.  Use the existing aggregate import ceiling.
+    limits.source_bytes = golda::input_budgets::INVOCATION_IMPORT_SOURCE_MAX_BYTES;
+    limits
+}
+
+fn phase4_compile_file(
+    path: &std::path::Path,
+    budget: InvocationBudget,
+) -> Result<golda::BuildArtifact, String> {
+    golda::compile_file_with_options_and_budget(
+        path,
+        golda::ast::TargetOs::LinuxX86_64,
+        golda::cpu::CpuFeatures::baseline(),
+        golda::ast::OptTier::O0,
+        None,
+        budget,
+    )
+}
+
+#[test]
+fn multi_module_tokens_ast_and_ctfe_have_exact_shared_boundaries() {
+    let dir = Phase4TempDir::new("multi");
+    let entry_source = "import \"a\"\nimport \"b\"\nfn main() -> int { return A + B }\n";
+    let a_source = "comptime fn a(x: int) -> int { return x + 1 }\nconst A = a(1)\n";
+    let b_source = "comptime fn b(x: int) -> int { return x + 2 }\nconst B = b(1)\n";
+    let one_source = "import \"a\"\nfn main() -> int { return A }\n";
+    let entry = dir.0.join("entry.gld");
+    std::fs::write(&entry, entry_source).unwrap();
+    std::fs::write(dir.0.join("a.gld"), a_source).unwrap();
+    std::fs::write(dir.0.join("b.gld"), b_source).unwrap();
+    let one = dir.0.join("one.gld");
+    std::fs::write(&one, one_source).unwrap();
+
+    let measurement_budget = InvocationBudget::new_for_imports();
+    let measurement = phase4_compile_file(&entry, measurement_budget.clone()).unwrap();
+    let snapshot = measurement_budget.snapshot();
+    assert_eq!(
+        golda::input_budgets::INVOCATION_IMPORT_SOURCE_MAX_BYTES,
+        golda::input_budgets::IMPORT_AGGREGATE_MAX_BYTES
+    );
+    let one_budget = InvocationBudget::new_for_imports();
+    phase4_compile_file(&one, one_budget.clone()).unwrap();
+    let one_snapshot = one_budget.snapshot();
+
+    // The second module adds real lexer, parser/type and CTFE work; it does
+    // not receive a fresh allowance of its own.
+    assert!(snapshot.3 > one_snapshot.3, "tokens: {snapshot:?} vs {one_snapshot:?}");
+    assert!(snapshot.4 > one_snapshot.4, "AST/type nodes: {snapshot:?} vs {one_snapshot:?}");
+    assert!(snapshot.6 > one_snapshot.6, "CTFE: {snapshot:?} vs {one_snapshot:?}");
+    assert!(snapshot.6 > 0);
+    // Raw module bytes are charged once; the bundled copy is not charged again.
+    assert_eq!(
+        snapshot.0 as usize,
+        entry_source.len() + a_source.len() + b_source.len()
+    );
+
+    for counter in 0..3 {
+        let exact = match counter {
+            0 => snapshot.3,
+            1 => snapshot.4,
+            _ => snapshot.6,
+        };
+        let mut limits = phase4_file_limits();
+        match counter {
+            0 => limits.tokens = exact,
+            1 => limits.ast_nodes = exact,
+            _ => limits.ctfe_work = exact,
+        }
+        let budget = InvocationBudget::with_limits(limits);
+        let artifact = phase4_compile_file(&entry, budget.clone()).unwrap();
+        assert_eq!(artifact.bytes.as_slice(), measurement.bytes.as_slice());
+        let actual = match counter {
+            0 => budget.snapshot().3,
+            1 => budget.snapshot().4,
+            _ => budget.snapshot().6,
+        };
+        assert_eq!(actual, exact);
+
+        // N units of work fit exactly; N units with a limit of N-1 is the
+        // one-unit-over aggregate rejection case.
+        let mut over = phase4_file_limits();
+        match counter {
+            0 => over.tokens = exact - 1,
+            1 => over.ast_nodes = exact - 1,
+            _ => over.ctfe_work = exact - 1,
+        }
+        let error = phase4_compile_file(
+            &entry,
+            InvocationBudget::with_limits(over),
+        )
+        .err()
+        .expect("over-limit compilation must fail");
+        assert!(error.contains("E0905"), "counter {counter}: {error}");
+    }
+
+    let mut exact_source = phase4_file_limits();
+    exact_source.source_bytes = snapshot.0;
+    let budget = InvocationBudget::with_limits(exact_source);
+    let artifact = phase4_compile_file(&entry, budget.clone()).unwrap();
+    assert_eq!(artifact.bytes.as_slice(), measurement.bytes.as_slice());
+    assert_eq!(budget.snapshot().0, snapshot.0);
+    exact_source.source_bytes -= 1;
+    let error = phase4_compile_file(
+        &entry,
+        InvocationBudget::with_limits(exact_source),
+    )
+    .err()
+    .expect("over-limit source compilation must fail");
+    assert!(error.contains("E0905"), "aggregate source: {error}");
+}
+
+#[test]
+fn repeated_and_cyclic_imports_do_not_amplify_shared_work() {
+    let canonical_dir = Phase4TempDir::new("canonical");
+    let repeated_dir = Phase4TempDir::new("repeated");
+    let shared_source =
+        "comptime fn shared_value(x: int) -> int { return x + 3 }\nconst SHARED = shared_value(0)\n";
+    let left_source = "import \"shared\"\nimport \"entry\"\ncomptime fn left_value(x: int) -> int { return x + 1 }\nconst LEFT = left_value(0)\n";
+    let right_source = "import \"shared\"\ncomptime fn right_value(x: int) -> int { return x + 2 }\nconst RIGHT = right_value(0)\n";
+    let main_source = "fn main() -> int { return LEFT + RIGHT + SHARED }\n";
+    let canonical_entry = format!("import \"left\"\nimport \"right\"\n{main_source}");
+    let repeated_entry = format!(
+        "import \"left\"\nimport \"left\"\nimport \"right\"\nimport \"shared\"\nimport \"entry\"\n{main_source}"
+    );
+
+    for (dir, entry_source) in [
+        (&canonical_dir, canonical_entry.as_str()),
+        (&repeated_dir, repeated_entry.as_str()),
+    ] {
+        std::fs::write(dir.0.join("entry.gld"), entry_source).unwrap();
+        std::fs::write(dir.0.join("shared.gld"), shared_source).unwrap();
+        std::fs::write(dir.0.join("left.gld"), left_source).unwrap();
+        std::fs::write(dir.0.join("right.gld"), right_source).unwrap();
+    }
+
+    let canonical_budget = InvocationBudget::new_for_imports();
+    let canonical = phase4_compile_file(&canonical_dir.0.join("entry.gld"), canonical_budget.clone())
+        .unwrap();
+    let repeated_budget = InvocationBudget::new_for_imports();
+    let repeated = phase4_compile_file(&repeated_dir.0.join("entry.gld"), repeated_budget.clone())
+        .unwrap();
+    let canonical_snapshot = canonical_budget.snapshot();
+    let repeated_snapshot = repeated_budget.snapshot();
+
+    // The visited set suppresses duplicate and back edges exactly as before;
+    // they do not produce another copy of declarations or another CTFE pass.
+    assert_eq!(canonical.bytes.as_slice(), repeated.bytes.as_slice());
+    assert_eq!(
+        (canonical_snapshot.3, canonical_snapshot.4, canonical_snapshot.6),
+        (repeated_snapshot.3, repeated_snapshot.4, repeated_snapshot.6)
+    );
+    assert!(canonical_snapshot.3 > 0 && canonical_snapshot.4 > 0 && canonical_snapshot.6 > 0);
+    assert_eq!(
+        repeated_snapshot.0,
+        canonical_snapshot.0 + (repeated_entry.len() - canonical_entry.len()) as u64
+    );
+
+    // Even with the larger raw entry buffer, the same token boundary accepts
+    // the repeated/cyclic graph and produces the same artifact bytes.
+    let mut limits = phase4_file_limits();
+    limits.tokens = canonical_snapshot.3;
+    let budget = InvocationBudget::with_limits(limits);
+    let artifact = phase4_compile_file(&repeated_dir.0.join("entry.gld"), budget.clone()).unwrap();
+    assert_eq!(artifact.bytes.as_slice(), canonical.bytes.as_slice());
+    assert_eq!(budget.snapshot().3, canonical_snapshot.3);
+}
