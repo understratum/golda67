@@ -245,3 +245,26 @@ pins this.
 ### Out of scope for this package
 - Frontend `RefineFact.slot` (C3): depends on whether a slot revision bump can occur between a fact's creation and its application. Checked before implementation, see below.
 - S6: public SIR `Var(usize)` / `*_slot: usize` fields and `sir_verify.rs` (frozen). Design note only, no code, pending coordinator decision on unfreezing.
+
+### S5 status after phase 2
+- **Done (C1, C2):** `SlotTable` (owner + fixed length, checked `adopt`/`index_of`); `MixEnv`
+  storage keyed by `SlotId` (`ints`, `bools`, `arrays`, `strs`), shared table via `Rc`; 47 access
+  sites moved to the checked query API; set-based analysis takes keys through egress.
+- **Done, decided by design (not converted):** the SIR walkers (`collect_*`, `expr_mentions_slot`,
+  `stmt_mentions_slot`, `collect_read_slots_*`, `expr_only_uses_slots`, `extract_sigma`'s list
+  parameter, and `*_slot` prologue values). They are boundary functions over SIR `usize`. Their
+  results enter typed storage through the checked API. Converting them would wrap comparisons
+  that have no owner-bound value.
+- **STOP: frontend `RefineFact.slot` (C3).** Reason, from the code: `ExprOut.refine_facts_*`
+  (frontend.rs:127) carries facts from a condition to the `if`/`while` that applies them
+  (10513, 10519, 11334), and to the early-return guard narrowing that applies `refine_facts_false`
+  to statements after the `if` (10540). A condition containing a block with `let` pops its
+  locals (`locals.pop()` + `slot_scope.bump()`, frontend.rs ~8846) before the fact is applied.
+  A typed `SlotId` minted before that bump is refused (E0921) and the fact is skipped. The current
+  `usize` code applies it to whatever binding holds that index now, even if the index was reused.
+  So typing it changes behaviour in that case: either a fact is skipped (a semantic change) or it
+  is kept as an unchecked `usize` (no gain). Not verified by a test program. Needs a coordinator
+  decision: fix as a latent bug (skip stale facts), or keep byte-identical behaviour.
+- **S6 (design note only, no code):** public SIR fields (`Var(usize)`, `*_slot: usize`) and
+  `sir_verify.rs` (frozen). Typing them changes the public SIR contract. Pending a coordinator
+  decision on unfreezing.
