@@ -2229,34 +2229,84 @@ fn superopt_binary(
                 }
             }
             // BMI1 `andn`: `(~a) & b` or `b & (~a)` -> `AndNot(a, b)`
+            // P7 witness gate (S8/B4): andn_left / andn_right.
+            // Kept-both-exact; the checker re-derives (a, b) from the
+            // BitNot position. On deny fall through (the remaining
+            // checks re-test independently; each admitted rewrite is
+            // checker-proven on its own witness).
             if let SirExpr::Unary {
                 op: UnaryOp::BitNot,
                 expr: a,
             } = &l
             {
-                report.hardware_idioms_synthesized += 1;
-                return SirExpr::AndNot(a.clone(), Box::new(r));
+                let witness = crate::trust::RewriteWitness {
+                    rule: crate::trust::RewriteRule::AndnLeft.name().to_string(),
+                    before: SirExpr::Binary {
+                        op: BinOp::BitAnd,
+                        lhs: Box::new(l.clone()),
+                        rhs: Box::new(r.clone()),
+                        lhs_iv,
+                        rhs_iv,
+                    },
+                    after: SirExpr::AndNot(a.clone(), Box::new(r.clone())),
+                };
+                if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                    report.hardware_idioms_synthesized += 1;
+                    return SirExpr::AndNot(a.clone(), Box::new(r));
+                }
             }
             if let SirExpr::Unary {
                 op: UnaryOp::BitNot,
                 expr: a,
             } = &r
             {
-                report.hardware_idioms_synthesized += 1;
-                return SirExpr::AndNot(a.clone(), Box::new(l));
+                let witness = crate::trust::RewriteWitness {
+                    rule: crate::trust::RewriteRule::AndnRight.name().to_string(),
+                    before: SirExpr::Binary {
+                        op: BinOp::BitAnd,
+                        lhs: Box::new(l.clone()),
+                        rhs: Box::new(r.clone()),
+                        lhs_iv,
+                        rhs_iv,
+                    },
+                    after: SirExpr::AndNot(a.clone(), Box::new(l.clone())),
+                };
+                if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                    report.hardware_idioms_synthesized += 1;
+                    return SirExpr::AndNot(a.clone(), Box::new(l));
+                }
             }
             // BMI1 `blsi`: `x & (-x)` -> `Blsi(x)`
+            // P7 witness gate (S8/B4): blsi. x evaluates twice before,
+            // once after -- the checker requires int-typed + droppable
+            // beyond the site's is_side_effect_free guard.
             if let SirExpr::Unary {
                 op: UnaryOp::Neg,
                 expr: neg_x,
             } = &r
             {
                 if exprs_structurally_eq(&l, neg_x) && is_side_effect_free(&l) {
-                    report.hardware_idioms_synthesized += 1;
-                    return SirExpr::Blsi(Box::new(l));
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::Blsi.name().to_string(),
+                        before: SirExpr::Binary {
+                            op: BinOp::BitAnd,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        },
+                        after: SirExpr::Blsi(Box::new(l.clone())),
+                    };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        report.hardware_idioms_synthesized += 1;
+                        return SirExpr::Blsi(Box::new(l));
+                    }
                 }
             }
-            // BMI1 `blsr`: `x & (x - 1)` -> `Blsr(x)`
+            // BMI1 `blsr`: `x & (x - 1)` -> `Blsr(x)` (Sub and Lea
+            // spellings). P7 witness gate (S8/B4): blsr -- checker
+            // accepts either before-form, same twice->once discipline
+            // as blsi.
             if let SirExpr::Binary {
                 op: BinOp::Sub,
                 lhs: sub_x,
@@ -2268,8 +2318,21 @@ fn superopt_binary(
                     && exprs_structurally_eq(&l, sub_x)
                     && is_side_effect_free(&l)
                 {
-                    report.hardware_idioms_synthesized += 1;
-                    return SirExpr::Blsr(Box::new(l));
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::Blsr.name().to_string(),
+                        before: SirExpr::Binary {
+                            op: BinOp::BitAnd,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        },
+                        after: SirExpr::Blsr(Box::new(l.clone())),
+                    };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        report.hardware_idioms_synthesized += 1;
+                        return SirExpr::Blsr(Box::new(l));
+                    }
                 }
             }
             if let SirExpr::Lea {
@@ -2280,8 +2343,21 @@ fn superopt_binary(
             } = &r
             {
                 if exprs_structurally_eq(&l, sub_x) && is_side_effect_free(&l) {
-                    report.hardware_idioms_synthesized += 1;
-                    return SirExpr::Blsr(Box::new(l));
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::Blsr.name().to_string(),
+                        before: SirExpr::Binary {
+                            op: BinOp::BitAnd,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        },
+                        after: SirExpr::Blsr(Box::new(l.clone())),
+                    };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        report.hardware_idioms_synthesized += 1;
+                        return SirExpr::Blsr(Box::new(l));
+                    }
                 }
             }
         }

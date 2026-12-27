@@ -471,3 +471,41 @@ fn p7_s8_b3_pow2_witnesses() {
     deny("rem_pow2_mask", bin_iv(BinOp::Rem, int_local(), SirExpr::Int(-4), 0), bin(BinOp::BitAnd, int_local(), SirExpr::Int(-5)), WitnessDeny::PatternMismatch);
     deny("div_pow2_shift", bin_iv(BinOp::Div, int_local(), SirExpr::Int(4), 0), bin(BinOp::BitAnd, int_local(), SirExpr::Int(3)), WitnessDeny::PatternMismatch);
 }
+
+// --- S8 / B4: BMI idioms (andn / blsi / blsr) ---
+
+#[test]
+fn p7_s8_b4_bmi_witnesses() {
+    let un = |op: golda::ast::UnaryOp, e: SirExpr| SirExpr::Unary { op, expr: Box::new(e) };
+    use golda::ast::UnaryOp;
+    let andnot = |a: SirExpr, b: SirExpr| SirExpr::AndNot(Box::new(a), Box::new(b));
+    // andn positives (both spellings; operands kept once).
+    accept(RewriteRule::AndnLeft, bin(BinOp::BitAnd, un(UnaryOp::BitNot, int_local()), SirExpr::Int(5)), andnot(int_local(), SirExpr::Int(5)));
+    accept(RewriteRule::AndnRight, bin(BinOp::BitAnd, SirExpr::Int(5), un(UnaryOp::BitNot, int_local())), andnot(int_local(), SirExpr::Int(5)));
+    // Swapped AndNot args / wrong-side rule spelling deny (match
+    // order mirrors the site: left BitNot is the left rule's form).
+    deny("andn_left", bin(BinOp::BitAnd, un(UnaryOp::BitNot, int_local()), SirExpr::Int(5)), andnot(SirExpr::Int(5), int_local()), WitnessDeny::PatternMismatch);
+    deny("andn_left", bin(BinOp::BitAnd, SirExpr::Int(5), un(UnaryOp::BitNot, int_local())), andnot(int_local(), SirExpr::Int(5)), WitnessDeny::PatternMismatch);
+    deny("andn_right", bin(BinOp::BitAnd, un(UnaryOp::BitNot, int_local()), SirExpr::Int(5)), andnot(int_local(), SirExpr::Int(5)), WitnessDeny::PatternMismatch);
+    // Float under the BitNot denies OperandType (kept-both type proof).
+    deny("andn_left", bin(BinOp::BitAnd, un(UnaryOp::BitNot, float_local()), int_local()), andnot(float_local(), int_local()), WitnessDeny::OperandType);
+    // blsi positives and shape negatives.
+    let blsi = |x: SirExpr| SirExpr::Blsi(Box::new(x));
+    let blsr = |x: SirExpr| SirExpr::Blsr(Box::new(x));
+    accept(RewriteRule::Blsi, bin(BinOp::BitAnd, int_local(), un(UnaryOp::Neg, int_local())), blsi(int_local()));
+    accept(RewriteRule::Blsr, bin(BinOp::BitAnd, int_local(), bin(BinOp::Sub, int_local(), SirExpr::Int(1))), blsr(int_local()));
+    let lea_m1 = SirExpr::Lea { base: None, index: Box::new(int_local()), scale: 1, disp: -1 };
+    accept(RewriteRule::Blsr, bin(BinOp::BitAnd, int_local(), lea_m1), blsr(int_local()));
+    deny("blsi", bin(BinOp::BitAnd, int_local(), un(UnaryOp::Neg, int_local())), int_local(), WitnessDeny::PatternMismatch);
+    deny("blsr", bin(BinOp::BitAnd, int_local(), bin(BinOp::Sub, int_local(), SirExpr::Int(2))), blsr(int_local()), WitnessDeny::PatternMismatch);
+    let lea_s2 = SirExpr::Lea { base: None, index: Box::new(int_local()), scale: 2, disp: -1 };
+    deny("blsr", bin(BinOp::BitAnd, int_local(), lea_s2), blsr(int_local()), WitnessDeny::PatternMismatch);
+    // Twice-evaluated trapping x: second evaluation dropped -> trap deny.
+    let trap = bin(BinOp::Div, SirExpr::Int(10), int_local());
+    deny("blsi", bin(BinOp::BitAnd, trap.clone(), un(UnaryOp::Neg, trap)), blsi(bin(BinOp::Div, SirExpr::Int(10), int_local())), WitnessDeny::DroppedTrap);
+    // Effectful x: DroppedEffect ahead of the type check.
+    let call = SirExpr::Call { func_name: "f".to_string(), args: vec![int_local(), SirExpr::Bool(true), float_local()] };
+    deny("blsr", bin(BinOp::BitAnd, call.clone(), bin(BinOp::Sub, call.clone(), SirExpr::Int(1))), blsr(call), WitnessDeny::DroppedEffect);
+    // Float x under blsi: OperandType.
+    deny("blsi", bin(BinOp::BitAnd, float_local(), un(UnaryOp::Neg, float_local())), blsi(float_local()), WitnessDeny::OperandType);
+}

@@ -1437,6 +1437,7 @@ pub enum RewriteRule {
     NegNeg, BitNotBitNot, NotNot, ConstUnaryFold,
     SelectConstArm, SelectSameArms,
     DivPow2Shift, RemPow2Mask,
+    AndnLeft, AndnRight, Blsi, Blsr,
 }
 impl RewriteRule {
     pub fn from_name(name: &str) -> Option<Self> {
@@ -1482,6 +1483,10 @@ impl RewriteRule {
             "select_same_arms" => Self::SelectSameArms,
             "div_pow2_shift" => Self::DivPow2Shift,
             "rem_pow2_mask" => Self::RemPow2Mask,
+            "andn_left" => Self::AndnLeft,
+            "andn_right" => Self::AndnRight,
+            "blsi" => Self::Blsi,
+            "blsr" => Self::Blsr,
             _ => return None,
         })
     }
@@ -1528,6 +1533,10 @@ impl RewriteRule {
             Self::SelectSameArms => "select_same_arms",
             Self::DivPow2Shift => "div_pow2_shift",
             Self::RemPow2Mask => "rem_pow2_mask",
+            Self::AndnLeft => "andn_left",
+            Self::AndnRight => "andn_right",
+            Self::Blsi => "blsi",
+            Self::Blsr => "blsr",
         }
     }
 }
@@ -2005,6 +2014,66 @@ pub fn check_rewrite_witness(w: &RewriteWitness, func: &SirFunc) -> WitnessVerdi
         if !expr_eq(&w.after, &expected) { return deny(WD::PatternMismatch); }
         if lhs_iv.lo < 0 || !int_typed(lhs, func) { return deny(WD::OperandType); }
         return WV::Accept;
+    }
+    // andn_left / andn_right (S8/B4): (~a) & b -> AndNot(a, b) and
+    // b & (~a) -> AndNot(a, b). Both operands are kept exactly once;
+    // the checker re-derives (a, b) from the BitNot position (left
+    // rule accepts only a left BitNot, right rule only a right one --
+    // the overlapping (~a) & (~b) case is decided by site match
+    // order, left first) and requires both operands int-typed.
+    if matches!(rule, RewriteRule::AndnLeft | RewriteRule::AndnRight) {
+        let extracted = match (&w.before, rule) {
+            (SirExpr::Binary { op: BinOp::BitAnd, lhs, rhs, .. }, RewriteRule::AndnLeft) =>
+                match lhs.as_ref() {
+                    SirExpr::Unary { op: UnaryOp::BitNot, expr: a } => Some((a.as_ref(), rhs.as_ref())),
+                    _ => None,
+                },
+            (SirExpr::Binary { op: BinOp::BitAnd, lhs, rhs, .. }, RewriteRule::AndnRight) =>
+                match rhs.as_ref() {
+                    SirExpr::Unary { op: UnaryOp::BitNot, expr: a } => Some((a.as_ref(), lhs.as_ref())),
+                    _ => None,
+                },
+            _ => None,
+        };
+        let Some((a, b)) = extracted else { return deny(WD::PatternMismatch) };
+        let expected = SirExpr::AndNot(Box::new(a.clone()), Box::new(b.clone()));
+        if !expr_eq(&w.after, &expected) { return deny(WD::PatternMismatch); }
+        return if int_typed(a, func) && int_typed(b, func) { WV::Accept } else { deny(WD::OperandType) };
+    }
+    // blsi / blsr (S8/B4): x & (-x) -> Blsi(x); x & (x - 1) -> Blsr(x)
+    // in Sub and Lea-disp spellings. x is evaluated twice before and
+    // once after, so the dropped-bucket discipline applies:
+    // int-typed (call inside x denies DroppedEffect first) and
+    // droppable x required.
+    if matches!(rule, RewriteRule::Blsi | RewriteRule::Blsr) {
+        let is_blsi = rule == RewriteRule::Blsi;
+        let extracted = bin_parts(&w.before, BinOp::BitAnd).and_then(|(l, r)| {
+            let form_ok = if is_blsi {
+                matches!(r, SirExpr::Unary { op: UnaryOp::Neg, expr: nx } if expr_eq(l, nx))
+            } else {
+                match r {
+                    SirExpr::Binary { op: BinOp::Sub, lhs: sx, rhs: one, .. } =>
+                        matches!(one.as_ref(), SirExpr::Int(1)) && expr_eq(l, sx),
+                    SirExpr::Lea { base: None, index: sx, scale: 1, disp: -1 } => expr_eq(l, sx),
+                    _ => false,
+                }
+            };
+            if form_ok { Some(l) } else { None }
+        });
+        let Some(x) = extracted else { return deny(WD::PatternMismatch) };
+        let expected = if is_blsi {
+            SirExpr::Blsi(Box::new(x.clone()))
+        } else {
+            SirExpr::Blsr(Box::new(x.clone()))
+        };
+        if !expr_eq(&w.after, &expected) { return deny(WD::PatternMismatch); }
+        if !int_typed(x, func) {
+            return deny(if contains_call(x) { WD::DroppedEffect } else { WD::OperandType });
+        }
+        return match droppable(x) {
+            Ok(()) => WV::Accept,
+            Err(d) => deny(d),
+        };
     }
     // Dropped-operand rules: x * 0 -> 0 (either side), x ^ x -> 0,
     // x & 0 -> 0, x - x -> 0, x % 1 -> 0 (operand fully dropped).
