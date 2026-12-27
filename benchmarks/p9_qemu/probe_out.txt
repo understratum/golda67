@@ -1,0 +1,89 @@
+source=benchmarks/p9_qemu/page_mapping.gld golda=golda 1.0.0 (strict LL(1) [346 prods, 0 conflicts], Zero-Vtable Static Traits & `impl`, Zero-Copy `str`/`&[T]` ADTs, Zero-Annotation Futamura Engine + Direct LIR CFG, Bounded Generics, `defer`/`errdefer`, Built-in `golda test`, 67 `std` namespaces, 158 `std` types, 180 `@comptime` intrinsics, #![forbid(unsafe_code)], targets: linux-x86_64, windows-x86_64, linux-aarch64, linux-riscv64)
+=== build linux-aarch64 -O0
+✓ Built `/tmp/pm_aarch64_O0.elf` (linux-aarch64, O0, profile `x86-64`, 2064 bytes) in 1591 µs
+build_rc=0
+=== emulate aarch64 -O0
+entry=0x400080 loads=[('0x400000', 2064, 5)]
+  svc nr=222(mmap) args=['0x0', '0x2000', '0x3'] -> 70368744177664
+  svc nr=226(mprotect) args=['0x400000001000', '0x1000', '0x3'] -> 0
+  svc nr=94(exit_group) args=['0x66', '0x7ffeffffefe8', '0x0'] -> 0
+SYSCALLS=3 EXIT=102 FAULT=None
+exit_status_of_emulated_program=102
+emulate_rc=0
+=== build linux-aarch64 -O1
+✓ Built `/tmp/pm_aarch64_O1.elf` (linux-aarch64, O1, profile `x86-64`, 2048 bytes) in 5664 µs
+build_rc=0
+=== emulate aarch64 -O1
+entry=0x400080 loads=[('0x400000', 2048, 5)]
+  svc nr=222(mmap) args=['0x0', '0x2000', '0x3'] -> 70368744177664
+  svc nr=226(mprotect) args=['0x400000001000', '0x1000', '0x3'] -> 0
+  svc nr=94(exit_group) args=['0x66', '0x7ffeffffefe8', '0x0'] -> 0
+SYSCALLS=3 EXIT=102 FAULT=None
+exit_status_of_emulated_program=102
+emulate_rc=0
+=== build linux-aarch64 -O2
+✓ Built `/tmp/pm_aarch64_O2.elf` (linux-aarch64, O2, profile `x86-64`, 1872 bytes) in 4364 µs
+build_rc=0
+=== emulate aarch64 -O2
+entry=0x400080 loads=[('0x400000', 1872, 5)]
+  svc nr=222(mmap) args=['0x0', '0x2000', '0x3'] -> 70368744177664
+  svc nr=226(mprotect) args=['0x400000001000', '0x1000', '0x3'] -> 0
+  svc nr=94(exit_group) args=['0x66', '0x7ffeffffefe8', '0x0'] -> 0
+SYSCALLS=3 EXIT=102 FAULT=None
+exit_status_of_emulated_program=102
+emulate_rc=0
+=== build linux-aarch64 -O3
+✓ Built `/tmp/pm_aarch64_O3.elf` (linux-aarch64, O3, profile `x86-64`, 1872 bytes) in 5215 µs
+build_rc=0
+=== emulate aarch64 -O3
+entry=0x400080 loads=[('0x400000', 1872, 5)]
+  svc nr=222(mmap) args=['0x0', '0x2000', '0x3'] -> 70368744177664
+  svc nr=226(mprotect) args=['0x400000001000', '0x1000', '0x3'] -> 0
+  svc nr=94(exit_group) args=['0x66', '0x7ffeffffefe8', '0x0'] -> 0
+SYSCALLS=3 EXIT=102 FAULT=None
+exit_status_of_emulated_program=102
+emulate_rc=0
+=== build linux-riscv64 -O0
+✓ Built `/tmp/pm_riscv64_O0.elf` (linux-riscv64, O0, profile `x86-64`, 2208 bytes) in 1624 µs
+build_rc=0
+=== emulate riscv64 -O0
+entry=0x10080 loads=[('0x10000', 2208, 5)]
+  svc nr=222(mmap) args=['0x0', '0x2000', '0x3'] -> 70368744177664
+  svc nr=226(mprotect) args=['0x400000001000', '0x1000', '0x3'] -> 0
+  svc nr=94(exit_group) args=['0x66', '0x7ffeffffefe0', '0x0'] -> 0
+SYSCALLS=3 EXIT=102 FAULT=None
+exit_status_of_emulated_program=102
+emulate_rc=0
+=== build linux-riscv64 -O1
+✓ Built `/tmp/pm_riscv64_O1.elf` (linux-riscv64, O1, profile `x86-64`, 2208 bytes) in 5514 µs
+build_rc=0
+=== emulate riscv64 -O1
+entry=0x10080 loads=[('0x10000', 2208, 5)]
+  svc nr=222(mmap) args=['0x0', '0x2000', '0x3'] -> 70368744177664
+  svc nr=226(mprotect) args=['0x400000001000', '0x1000', '0x3'] -> 0
+  svc nr=94(exit_group) args=['0x66', '0x7ffeffffefe0', '0x0'] -> 0
+SYSCALLS=3 EXIT=102 FAULT=None
+exit_status_of_emulated_program=102
+emulate_rc=0
+=== build linux-riscv64 -O2
+✓ Built `/tmp/pm_riscv64_O2.elf` (linux-riscv64, O2, profile `x86-64`, 1952 bytes) in 7144 µs
+build_rc=0
+=== emulate riscv64 -O2
+entry=0x10080 loads=[('0x10000', 1952, 5)]
+  svc nr=222(mmap) args=['0x0', '0x2000', '0x3'] -> 70368744177664
+  svc nr=226(mprotect) args=['0x400000001000', '0x1000', '0x3'] -> 0
+  svc nr=94(exit_group) args=['0x66', '0x7ffeffffefe0', '0x0'] -> 0
+SYSCALLS=3 EXIT=102 FAULT=None
+exit_status_of_emulated_program=102
+emulate_rc=0
+=== build linux-riscv64 -O3
+✓ Built `/tmp/pm_riscv64_O3.elf` (linux-riscv64, O3, profile `x86-64`, 1952 bytes) in 5136 µs
+build_rc=0
+=== emulate riscv64 -O3
+entry=0x10080 loads=[('0x10000', 1952, 5)]
+  svc nr=222(mmap) args=['0x0', '0x2000', '0x3'] -> 70368744177664
+  svc nr=226(mprotect) args=['0x400000001000', '0x1000', '0x3'] -> 0
+  svc nr=94(exit_group) args=['0x66', '0x7ffeffffefe0', '0x0'] -> 0
+SYSCALLS=3 EXIT=102 FAULT=None
+exit_status_of_emulated_program=102
+emulate_rc=0
