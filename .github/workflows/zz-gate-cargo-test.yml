@@ -1,0 +1,51 @@
+name: Temporary gate (cargo test + page_mapping matrix)
+# TEMPORARY (development only, removed before merge): full gate on the runner;
+# logs are committed back under benchmarks/gate_logs/ with [skip ci].
+on:
+  push:
+    branches:
+      - arena/6609a177-golda67
+permissions:
+  contents: write
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        shell: bash
+        run: |
+          mkdir -p benchmarks/gate_logs
+          rustc --version | tee benchmarks/gate_logs/gate_env.txt
+          cargo --version | tee -a benchmarks/gate_logs/gate_env.txt
+          pip install -q unicorn capstone
+      - name: Build golda (release)
+        shell: bash
+        run: |
+          cargo build --release --bin golda > benchmarks/gate_logs/build.log 2>&1
+          echo "BUILD_RC=$?" >> benchmarks/gate_logs/build.log
+      - name: Full cargo test --release --no-fail-fast
+        shell: bash
+        run: |
+          cargo test --release --no-fail-fast > benchmarks/gate_logs/cargo_test_full.log 2>&1
+          echo "FULL_RC=$?" >> benchmarks/gate_logs/cargo_test_full.log
+      - name: cargo test --release --lib
+        shell: bash
+        run: |
+          cargo test --release --lib > benchmarks/gate_logs/cargo_test_lib.log 2>&1
+          echo "LIB_RC=$?" >> benchmarks/gate_logs/cargo_test_lib.log
+      - name: page_mapping Unicorn matrix
+        shell: bash
+        run: |
+          python3 benchmarks/p9_qemu/run_page_mapping_matrix.py ./target/release/golda > benchmarks/gate_logs/page_mapping_matrix.log 2>&1
+          echo "MATRIX_RC=$?" >> benchmarks/gate_logs/page_mapping_matrix.log
+      - name: Commit logs back
+        if: always()
+        shell: bash
+        run: |
+          git config user.name "gate-bot"
+          git config user.email "gate-bot@users.noreply.github.com"
+          git add benchmarks/gate_logs
+          git commit -m "gate logs [skip ci]" || exit 0
+          git push origin HEAD:arena/6609a177-golda67
