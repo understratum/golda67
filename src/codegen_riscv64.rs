@@ -697,6 +697,30 @@ impl<'a> Riscv64Emitter<'a> {
                 self.code[branch_off..branch_off + 4].copy_from_slice(&Self::enc_b((else_off as i32) - branch_off as i32, 0, 10, 0b000, 0b1100011).to_le_bytes());
                 self.code[jump_off..jump_off + 4].copy_from_slice(&Self::enc_j((end_off as i32) - jump_off as i32, 0, 0b1101111).to_le_bytes());
             }
+            SirExpr::Lea { base, index, scale, disp } => {
+                // Same shape as the AArch64 emitter: index << log2(scale) (+ base) (+ disp).
+                self.emit_expr(index);
+                let sh = match scale {
+                    2 => 1u32,
+                    4 => 2u32,
+                    8 => 3u32,
+                    _ => 0u32,
+                };
+                if sh > 0 {
+                    // `SLLI a0, a0, sh` (`000000` | shamt | funct3=`001` | `0010011`)
+                    self.emit32(Self::enc_i(sh as i32, 10, 0b001, 10, 0b0010011));
+                }
+                if let Some(b) = base {
+                    self.emit_push_a0();
+                    self.emit_expr(b);
+                    self.emit_pop_reg(11); // `a1 = index`, `a0 = base`
+                    self.emit32(Self::enc_r(0, 11, 10, 0b000, 10, 0b0110011)); // `ADD a0, a0, a1`
+                }
+                if *disp != 0 {
+                    self.emit_li(11, i64::from(*disp));
+                    self.emit32(Self::enc_r(0, 11, 10, 0b000, 10, 0b0110011)); // `ADD a0, a0, a1`
+                }
+            }
             SirExpr::Call { func_name, args } => self.emit_user_call(func_name, args),
             SirExpr::StdCall { func: StdFn::SretBorrow, args } => {
                 if let Some(SirExpr::Var(slot)) = args.first() {

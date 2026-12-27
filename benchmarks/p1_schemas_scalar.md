@@ -69,12 +69,19 @@ Verified (`tests/int_cast_bitint_tests.rs`, runtime at O0, O1, O2, O3): `u64` = 
 
 The frontend masks a narrow value on store, not on every arithmetic node. A narrow `Var` is always in range, so `int_cast` over a `Var` is exact. `int_cast` over a compound narrow expression (e.g. `(a + b) / 2`) is not normalized per node. Because the gate rejects every `BitInt` read that is not a direct normalization shape, such expressions are rejected too (fail-closed). They are not silently accepted.
 
-## Lea (E0902 at -O2/-O3 on linux-aarch64)
+## Lea (linux-aarch64 and linux-riscv64, scales 1/2/4/8)
 
 The e-graph introduces `SirExpr::Lea` for small multiplies and shifts. The subset verifier
-(`sir_verify.rs`, `verify_target`) accepts `Lea` for `linux-aarch64` only when the scale is
-1, 2, 4 or 8, matching the AArch64 emitter. Full report: `benchmarks/p1_cross_o3_e0902.md`.
-RISC-V64 status: see the section below (phase 4).
+(`sir_verify.rs`, `verify_target`) accepts `Lea` for `linux-aarch64` and `linux-riscv64` only
+when the scale is 1, 2, 4 or 8. Both emitters lower it as shift + ADD (AArch64 `codegen_aarch64.rs`,
+RISC-V `codegen_riscv64.rs` `SirExpr::Lea`). Scale 3 and other scales stay E0902.
+Before phase 4, RISC-V had no emitter and was E0902 (history: `benchmarks/p1_cross_o3_e0902.md`).
+
+Phase 4 evidence (`tests/riscv64_lea_subset_tests.rs`, Unicorn matrix in
+`benchmarks/p1_riscv64_lea_execution.md`): positive optimizer forms at O2/O3, scales 1/2/4/8 with
+and without base, displacement accepted, scale 3 E0902. Execution: the Lea-bearing callee is
+run on live inputs in a RISC-V Unicorn emulator; `main` is constant-folded, so the callee is
+called directly (see the caveat in that report).
 
 ## Coverage (scalar group)
 
