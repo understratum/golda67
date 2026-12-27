@@ -1434,6 +1434,11 @@ pub enum RewriteRule {
     AddCancelSubRight, SubCancelAddRight, SubCancelAddLeft,
     XorCancelRight, XorCancelLeft, OrAbsorption,
     ConstFold, FatPtrProjection,
+    NegNeg, BitNotBitNot, NotNot, ConstUnaryFold,
+    SelectConstArm, SelectSameArms,
+    DivPow2Shift, RemPow2Mask,
+    AndnLeft, AndnRight, Blsi, Blsr,
+    AddReassociateRight,
 }
 impl RewriteRule {
     pub fn from_name(name: &str) -> Option<Self> {
@@ -1471,6 +1476,19 @@ impl RewriteRule {
             "or_absorption" => Self::OrAbsorption,
             "const_fold" => Self::ConstFold,
             "fatptr_projection" => Self::FatPtrProjection,
+            "neg_neg" => Self::NegNeg,
+            "bitnot_bitnot" => Self::BitNotBitNot,
+            "not_not" => Self::NotNot,
+            "const_unary_fold" => Self::ConstUnaryFold,
+            "select_const_arm" => Self::SelectConstArm,
+            "select_same_arms" => Self::SelectSameArms,
+            "div_pow2_shift" => Self::DivPow2Shift,
+            "rem_pow2_mask" => Self::RemPow2Mask,
+            "andn_left" => Self::AndnLeft,
+            "andn_right" => Self::AndnRight,
+            "blsi" => Self::Blsi,
+            "blsr" => Self::Blsr,
+            "add_reassociate_right" => Self::AddReassociateRight,
             _ => return None,
         })
     }
@@ -1509,6 +1527,19 @@ impl RewriteRule {
             Self::OrAbsorption => "or_absorption",
             Self::ConstFold => "const_fold",
             Self::FatPtrProjection => "fatptr_projection",
+            Self::NegNeg => "neg_neg",
+            Self::BitNotBitNot => "bitnot_bitnot",
+            Self::NotNot => "not_not",
+            Self::ConstUnaryFold => "const_unary_fold",
+            Self::SelectConstArm => "select_const_arm",
+            Self::SelectSameArms => "select_same_arms",
+            Self::DivPow2Shift => "div_pow2_shift",
+            Self::RemPow2Mask => "rem_pow2_mask",
+            Self::AndnLeft => "andn_left",
+            Self::AndnRight => "andn_right",
+            Self::Blsi => "blsi",
+            Self::Blsr => "blsr",
+            Self::AddReassociateRight => "add_reassociate_right",
         }
     }
 }
@@ -1630,9 +1661,87 @@ fn contains_call(e: &SirExpr) -> bool {
     }
 }
 
+/// Checker-side mirror of the codegen-prep accumulator strip
+/// (ssa_opt::extract_left_acc_add): remove the single Var(slot)
+/// leaf from a left-nested Add spine (either side at the innermost
+/// Add), returning the remaining sum. Recomputed here, never
+/// trusted from the site.
+fn strip_acc_add(e: &SirExpr, slot: usize) -> Option<SirExpr> {
+    match e {
+        SirExpr::Binary { op: BinOp::Add, lhs, rhs, .. } => {
+            if matches!(lhs.as_ref(), SirExpr::Var(s) if *s == slot) {
+                Some((**rhs).clone())
+            } else if matches!(rhs.as_ref(), SirExpr::Var(s) if *s == slot) {
+                Some((**lhs).clone())
+            } else {
+                strip_acc_add(lhs, slot).map(|rem_l| SirExpr::Binary {
+                    op: BinOp::Add,
+                    lhs: Box::new(rem_l),
+                    rhs: rhs.clone(),
+                    lhs_iv: crate::ast::Interval::full_i64(),
+                    rhs_iv: crate::ast::Interval::full_i64(),
+                })
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Does `e` read local slot `slot` anywhere (Var use, or a
+/// slot-indexed form naming it)? Conservative alias scan for the
+/// reassociation rule: exotic composite forms not listed fall to
+/// `false`, which only weakens this extra guard -- the wrapping
+/// identity itself is order-preserving regardless.
+fn expr_reads_slot(e: &SirExpr, slot: usize) -> bool {
+    match e {
+        SirExpr::Var(s) => *s == slot,
+        SirExpr::Unary { expr, .. }
+        | SirExpr::Popcnt(expr) | SirExpr::Tzcnt(expr) | SirExpr::Lzcnt(expr)
+        | SirExpr::Bswap(expr) | SirExpr::Abs(expr) | SirExpr::Blsr(expr) | SirExpr::Blsi(expr)
+        | SirExpr::ArrayRepeat { val: expr, .. } =>
+            expr_reads_slot(expr, slot),
+        SirExpr::Index { base_slot, idx, .. } =>
+            *base_slot == slot || expr_reads_slot(idx, slot),
+        SirExpr::Binary { lhs, rhs, .. } | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs) | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs) | SirExpr::Min(lhs, rhs) | SirExpr::Max(lhs, rhs) =>
+            expr_reads_slot(lhs, slot) || expr_reads_slot(rhs, slot),
+        SirExpr::Fma { a, b, c } | SirExpr::Clamp(a, b, c) =>
+            expr_reads_slot(a, slot) || expr_reads_slot(b, slot) || expr_reads_slot(c, slot),
+        SirExpr::Select { cond, then_val, else_val } =>
+            expr_reads_slot(cond, slot) || expr_reads_slot(then_val, slot) || expr_reads_slot(else_val, slot),
+        SirExpr::RuntimeDivMagic { dividend, divisor, mul_slot, shift_slot } =>
+            *mul_slot == slot || *shift_slot == slot
+                || expr_reads_slot(dividend, slot) || expr_reads_slot(divisor, slot),
+        SirExpr::Lea { base, index, .. } =>
+            base.as_ref().is_some_and(|b| expr_reads_slot(b, slot)) || expr_reads_slot(index, slot),
+        SirExpr::ClosedFormLinearSum { start, end, .. } =>
+            expr_reads_slot(start, slot) || expr_reads_slot(end, slot),
+        SirExpr::ClosedFormSquareSum { end } | SirExpr::ClosedFormXorZeroToN { end } =>
+            expr_reads_slot(end, slot),
+        SirExpr::ArrayLit { elems, .. } | SirExpr::StructLit { fields: elems, .. } =>
+            elems.iter().any(|x| expr_reads_slot(x, slot)),
+        SirExpr::SafeGetOr { base_slot, idx, fallback, .. } =>
+            *base_slot == slot || expr_reads_slot(idx, slot) || expr_reads_slot(fallback, slot),
+        SirExpr::FieldLoad { base_slot, .. } => *base_slot == slot,
+        SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } =>
+            args.iter().any(|a| expr_reads_slot(a, slot)),
+        SirExpr::ParReduce { start, end, init, body_expr, .. } =>
+            expr_reads_slot(start, slot) || expr_reads_slot(end, slot)
+                || expr_reads_slot(init, slot) || expr_reads_slot(body_expr, slot),
+        _ => false,
+    }
+}
+
 fn bin_parts<'a>(e: &'a SirExpr, op: BinOp) -> Option<(&'a SirExpr, &'a SirExpr)> {
     match e {
         SirExpr::Binary { op: o, lhs, rhs, .. } if *o == op => Some((lhs, rhs)),
+        _ => None,
+    }
+}
+fn unary_inner<'a>(e: &'a SirExpr, op: UnaryOp) -> Option<&'a SirExpr> {
+    match e {
+        SirExpr::Unary { op: o, expr } if *o == op => Some(expr.as_ref()),
         _ => None,
     }
 }
@@ -1661,6 +1770,14 @@ pub fn check_rewrite_witness(w: &RewriteWitness, func: &SirFunc) -> WitnessVerdi
         RewriteRule::OrZeroRight => bin_parts(&w.before, BinOp::BitOr).filter(|(_, r)| is_int(r, 0)).map(|(l, _)| (l, true)),
         RewriteRule::AndAllOnesRight => bin_parts(&w.before, BinOp::BitAnd).filter(|(_, r)| is_int(r, -1)).map(|(l, _)| (l, true)),
         RewriteRule::DivOneRight => bin_parts(&w.before, BinOp::Div).filter(|(_, r)| is_int(r, 1)).map(|(l, _)| (l, true)),
+        // S8/B1 unary involutions (kept-once identities): wrapping_neg
+        // and bitnot are involutions on every i64 (incl. MIN, whose
+        // wrapping negation is itself), logical not on every bool. The
+        // operand is evaluated once on both sides; the checker still
+        // requires the provable int/bool class in the frame.
+        RewriteRule::NegNeg => unary_inner(&w.before, UnaryOp::Neg).and_then(|i| unary_inner(i, UnaryOp::Neg)).map(|x| (x, true)),
+        RewriteRule::BitNotBitNot => unary_inner(&w.before, UnaryOp::BitNot).and_then(|i| unary_inner(i, UnaryOp::BitNot)).map(|x| (x, true)),
+        RewriteRule::NotNot => unary_inner(&w.before, UnaryOp::Not).and_then(|i| unary_inner(i, UnaryOp::Not)).map(|x| (x, false)),
         _ => None,
     };
     if let Some((x, int_rule)) = kept {
@@ -1808,6 +1925,18 @@ pub fn check_rewrite_witness(w: &RewriteWitness, func: &SirFunc) -> WitnessVerdi
     // and denies), never trusted from the site.
     if rule == RewriteRule::ConstFold {
         let expected = match &w.before {
+            // S8/B5: MulHi64/UMulHi64 literal folds (ssa_opt GVN site).
+            // The hi word is recomputed with i128/u128 math exactly as
+            // the site does -- arithmetic shift for signed, logical
+            // for unsigned; a signed/unsigned-conflated literal (e.g.
+            // UMulHi64(-1,-1) claimed as 0) denies.
+            SirExpr::StdCall { func, args } if args.len() == 2 => match (func, &args[0], &args[1]) {
+                (StdFn::MulHi64, SirExpr::Int(a), SirExpr::Int(b)) =>
+                    Some(SirExpr::Int((((*a as i128) * (*b as i128)) >> 64) as i64)),
+                (StdFn::UMulHi64, SirExpr::Int(a), SirExpr::Int(b)) =>
+                    Some(SirExpr::Int(((((*a as u64) as u128) * ((*b as u64) as u128)) >> 64) as i64)),
+                _ => None,
+            },
             SirExpr::Binary { op, lhs, rhs, .. } => match (lhs.as_ref(), rhs.as_ref()) {
                 (SirExpr::Int(a), SirExpr::Int(b)) => match op {
                     BinOp::Add => Some(SirExpr::Int(a.wrapping_add(*b))),
@@ -1829,6 +1958,30 @@ pub fn check_rewrite_witness(w: &RewriteWitness, func: &SirFunc) -> WitnessVerdi
                     BinOp::Ge => Some(SirExpr::Bool(a >= b)),
                     _ => None,
                 },
+                _ => None,
+            },
+            _ => None,
+        };
+        return match expected {
+            Some(e) if expr_eq(&w.after, &e) => WV::Accept,
+            _ => deny(WD::PatternMismatch),
+        };
+    }
+    // const_unary_fold (S8/B1): literal unary folds -(Int) / ~(Int) /
+    // !(Bool), re-evaluated here exactly like const_fold (wrapping_neg
+    // of MIN is MIN -- the same wrapping semantics the site uses).
+    if rule == RewriteRule::ConstUnaryFold {
+        let expected = match &w.before {
+            SirExpr::Unary { op: UnaryOp::Neg, expr } => match expr.as_ref() {
+                SirExpr::Int(v) => Some(SirExpr::Int(v.wrapping_neg())),
+                _ => None,
+            },
+            SirExpr::Unary { op: UnaryOp::BitNot, expr } => match expr.as_ref() {
+                SirExpr::Int(v) => Some(SirExpr::Int(!v)),
+                _ => None,
+            },
+            SirExpr::Unary { op: UnaryOp::Not, expr } => match expr.as_ref() {
+                SirExpr::Bool(b) => Some(SirExpr::Bool(!b)),
                 _ => None,
             },
             _ => None,
@@ -1863,6 +2016,182 @@ pub fn check_rewrite_witness(w: &RewriteWitness, func: &SirFunc) -> WitnessVerdi
             }
             _ => deny(WD::PatternMismatch),
         };
+    }
+    // select_const_arm (S8/B2): select(Bool(b), t, e) -> taken arm.
+    // The cond is a literal (nothing is evaluated for it) and the
+    // dropped arm is never evaluated under lazy Select semantics;
+    // `after` must be exactly the taken arm, re-derived here.
+    if rule == RewriteRule::SelectConstArm {
+        let taken = match &w.before {
+            SirExpr::Select { cond, then_val, else_val } => match cond.as_ref() {
+                SirExpr::Bool(true) => Some(then_val.as_ref()),
+                SirExpr::Bool(false) => Some(else_val.as_ref()),
+                _ => None,
+            },
+            _ => None,
+        };
+        return match taken {
+            Some(t) if expr_eq(&w.after, t) => WV::Accept,
+            _ => deny(WD::PatternMismatch),
+        };
+    }
+    // select_same_arms (S8/B2): select(c, t, t) -> t. The cond is
+    // evaluated once before and never after, so it must be
+    // bool-typed and droppable (same classification order as the
+    // dropped-operand bucket: a call inside the cond denies
+    // DroppedEffect ahead of the type check).
+    if rule == RewriteRule::SelectSameArms {
+        let parts = match &w.before {
+            SirExpr::Select { cond, then_val, else_val } if expr_eq(then_val, else_val) =>
+                Some((cond.as_ref(), then_val.as_ref())),
+            _ => None,
+        };
+        let Some((cond, t)) = parts else { return deny(WD::PatternMismatch) };
+        if !expr_eq(&w.after, t) { return deny(WD::PatternMismatch); }
+        if !bool_typed(cond, func) {
+            return deny(if contains_call(cond) { WD::DroppedEffect } else { WD::OperandType });
+        }
+        return match droppable(cond) {
+            Ok(()) => WV::Accept,
+            Err(d) => deny(d),
+        };
+    }
+    // div_pow2_shift / rem_pow2_mask (S8/B3): x / 2^k -> x >> k and
+    // x % 2^k -> x & (2^k - 1) for a literal pow2 divisor (k >= 1,
+    // mirroring the site guard). Sound only for x >= 0 -- (-7)/2 = -3
+    // but (-7)>>1 = -4 -- so the checker re-derives the nonneg proof
+    // from the `before` node's lhs interval annotation (the F1 trust
+    // boundary: annotations are data the checker re-reads; stamper
+    // soundness is a named obligation of this slice) and requires
+    // int_typed(lhs). Divisor 1 is div_one_right's territory and
+    // denies here. An unproven range denies OperandType (BCE
+    // precedent); lhs is kept-once, so no droppable requirement.
+    if matches!(rule, RewriteRule::DivPow2Shift | RewriteRule::RemPow2Mask) {
+        let is_div = rule == RewriteRule::DivPow2Shift;
+        let extracted = match &w.before {
+            SirExpr::Binary { op, lhs, rhs, lhs_iv, .. }
+                if *op == (if is_div { BinOp::Div } else { BinOp::Rem }) =>
+            {
+                match rhs.as_ref() {
+                    SirExpr::Int(d) if *d > 1 && (*d as u64).is_power_of_two() =>
+                        Some((lhs.as_ref(), *d, *lhs_iv)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let Some((lhs, d, lhs_iv)) = extracted else { return deny(WD::PatternMismatch) };
+        let expected = if is_div {
+            SirExpr::Binary {
+                op: BinOp::Shr,
+                lhs: Box::new(lhs.clone()),
+                rhs: Box::new(SirExpr::Int((d as u64).trailing_zeros() as i64)),
+                lhs_iv: crate::ast::Interval::full_i64(),
+                rhs_iv: crate::ast::Interval::full_i64(),
+            }
+        } else {
+            SirExpr::Binary {
+                op: BinOp::BitAnd,
+                lhs: Box::new(lhs.clone()),
+                rhs: Box::new(SirExpr::Int(d - 1)),
+                lhs_iv: crate::ast::Interval::full_i64(),
+                rhs_iv: crate::ast::Interval::full_i64(),
+            }
+        };
+        if !expr_eq(&w.after, &expected) { return deny(WD::PatternMismatch); }
+        if lhs_iv.lo < 0 || !int_typed(lhs, func) { return deny(WD::OperandType); }
+        return WV::Accept;
+    }
+    // andn_left / andn_right (S8/B4): (~a) & b -> AndNot(a, b) and
+    // b & (~a) -> AndNot(a, b). Both operands are kept exactly once;
+    // the checker re-derives (a, b) from the BitNot position (left
+    // rule accepts only a left BitNot, right rule only a right one --
+    // the overlapping (~a) & (~b) case is decided by site match
+    // order, left first) and requires both operands int-typed.
+    if matches!(rule, RewriteRule::AndnLeft | RewriteRule::AndnRight) {
+        let extracted = match (&w.before, rule) {
+            (SirExpr::Binary { op: BinOp::BitAnd, lhs, rhs, .. }, RewriteRule::AndnLeft) =>
+                match lhs.as_ref() {
+                    SirExpr::Unary { op: UnaryOp::BitNot, expr: a } => Some((a.as_ref(), rhs.as_ref())),
+                    _ => None,
+                },
+            (SirExpr::Binary { op: BinOp::BitAnd, lhs, rhs, .. }, RewriteRule::AndnRight) =>
+                match rhs.as_ref() {
+                    SirExpr::Unary { op: UnaryOp::BitNot, expr: a } => Some((a.as_ref(), lhs.as_ref())),
+                    _ => None,
+                },
+            _ => None,
+        };
+        let Some((a, b)) = extracted else { return deny(WD::PatternMismatch) };
+        let expected = SirExpr::AndNot(Box::new(a.clone()), Box::new(b.clone()));
+        if !expr_eq(&w.after, &expected) { return deny(WD::PatternMismatch); }
+        return if int_typed(a, func) && int_typed(b, func) { WV::Accept } else { deny(WD::OperandType) };
+    }
+    // blsi / blsr (S8/B4): x & (-x) -> Blsi(x); x & (x - 1) -> Blsr(x)
+    // in Sub and Lea-disp spellings. x is evaluated twice before and
+    // once after, so the dropped-bucket discipline applies:
+    // int-typed (call inside x denies DroppedEffect first) and
+    // droppable x required.
+    if matches!(rule, RewriteRule::Blsi | RewriteRule::Blsr) {
+        let is_blsi = rule == RewriteRule::Blsi;
+        let extracted = bin_parts(&w.before, BinOp::BitAnd).and_then(|(l, r)| {
+            let form_ok = if is_blsi {
+                matches!(r, SirExpr::Unary { op: UnaryOp::Neg, expr: nx } if expr_eq(l, nx))
+            } else {
+                match r {
+                    SirExpr::Binary { op: BinOp::Sub, lhs: sx, rhs: one, .. } =>
+                        matches!(one.as_ref(), SirExpr::Int(1)) && expr_eq(l, sx),
+                    SirExpr::Lea { base: None, index: sx, scale: 1, disp: -1 } => expr_eq(l, sx),
+                    _ => false,
+                }
+            };
+            if form_ok { Some(l) } else { None }
+        });
+        let Some(x) = extracted else { return deny(WD::PatternMismatch) };
+        let expected = if is_blsi {
+            SirExpr::Blsi(Box::new(x.clone()))
+        } else {
+            SirExpr::Blsr(Box::new(x.clone()))
+        };
+        if !expr_eq(&w.after, &expected) { return deny(WD::PatternMismatch); }
+        if !int_typed(x, func) {
+            return deny(if contains_call(x) { WD::DroppedEffect } else { WD::OperandType });
+        }
+        return match droppable(x) {
+            Ok(()) => WV::Accept,
+            Err(d) => deny(d),
+        };
+    }
+    // add_reassociate_right (S8/B6): (acc + a) + b -> acc + (a + b),
+    // generalized over the left Add spine the codegen-prep site
+    // extracts. Wrapping addition is associative and every operand
+    // keeps its evaluation position (acc, then the rest in order),
+    // so this is a kept-once identity. The checker still requires:
+    // after == Add(Var(acc), rest) with rest exactly the
+    // acc-stripped before-spine (recomputed by strip_acc_add),
+    // before != after (no no-op witnesses), the whole `after`
+    // int-typed in the frame (acc slot included), and rest not
+    // reading acc -- a subexpression read of the accumulator slot
+    // is an aliasing shape the flattening admits only fail-closed
+    // (PatternMismatch). Reassociation across a non-Add node has
+    // no strip and denies the same way.
+    if rule == RewriteRule::AddReassociateRight {
+        let parts = match &w.after {
+            SirExpr::Binary { op: BinOp::Add, lhs, rhs, .. } => match lhs.as_ref() {
+                SirExpr::Var(s) => Some((*s, rhs.as_ref())),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((slot, rest)) = parts else { return deny(WD::PatternMismatch) };
+        if expr_eq(&w.before, &w.after) { return deny(WD::PatternMismatch); }
+        let Some(stripped) = strip_acc_add(&w.before, slot) else { return deny(WD::PatternMismatch) };
+        if !expr_eq(rest, &stripped) { return deny(WD::PatternMismatch); }
+        if !int_typed(&w.after, func) {
+            return deny(if contains_call(&w.after) { WD::DroppedEffect } else { WD::OperandType });
+        }
+        if expr_reads_slot(rest, slot) { return deny(WD::PatternMismatch); }
+        return WV::Accept;
     }
     // Dropped-operand rules: x * 0 -> 0 (either side), x ^ x -> 0,
     // x & 0 -> 0, x - x -> 0, x % 1 -> 0 (operand fully dropped).

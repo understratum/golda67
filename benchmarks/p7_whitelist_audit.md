@@ -107,3 +107,41 @@ Remaining ungated transformations are inventoried with classes
 Phase E backstop (`tiers.rs`, O3) now runs `check_function_capsule`
 (tree+VM) via `validate_translation_capsule_with_policy`: hard denies
 fail under every policy; `CaseInconclusive` only under Certified.
+
+## Addendum (S8): class-B leftovers gated (B1–B6)
+
+Design: `benchmarks/p7_class_c_facility_design.md` §B. One commit per
+piece; per-piece adversarial tests (trap/effect preserved under
+Certified, admitted-with-record under Legacy, normal case admitted
+under Certified) and `p7_*` counters on every new rule. Checker pins
+in `tests/p7_witness_tests.rs` (`p7_s8_b*_witnesses`), pipeline pins
+in `tests/p7_integration_tests.rs` (`p7_pipeline_*_s8` shapes below).
+
+| Rule(s) | Site | Under Certified | Pins |
+|---|---|---|---|
+| neg_neg, bitnot_bitnot, not_not | `superopt_expr` Unary involution arms | unprovable operand class (e.g. Call result) keeps the double negation | checker `p7_s8_b1_unary_involution_witnesses`; pipeline `-(-a)`/`!!b` admit, `-(-g(a))` kept (`p7_rejected_operand_type=1`) |
+| const_unary_fold | `superopt_expr` Unary literal arms | checker re-evaluates wrapping fold; direct literals fold upstream in the frontend, a copy-propagated literal reaches the site at O1 | checker `p7_s8_b1_const_unary_fold_witnesses`; pipeline `p7_pipeline_const_unary_fold_admits_under_certified` |
+| select_const_arm | `superopt_expr` Select, Bool-literal cond | unreachable from source (frontend folds literal-cond selects); `after` must be the taken arm re-derived by the checker | checker `p7_s8_b2_select_witnesses`; pipeline unreachable pin |
+| select_same_arms | `superopt_expr` Select, structurally equal arms | trapping cond `(10/d)==0` kept (DroppedTrap); site guard remains `is_side_effect_free` | checker (same); pipeline `p7_pipeline_select_same_arms_*` |
+| div_pow2_shift, rem_pow2_mask | `superopt` Div/Rem pow2 arms | unproven lhs range denies OperandType (BCE precedent); Div/Rem kept | checker `p7_s8_b3_pow2_witnesses`; pipeline refined-dividend admits + wrapped-negative pin |
+| andn_left, andn_right | `superopt` BitAnd BMI arms | non-int operand denies OperandType; kept-both otherwise; each rule accepts only its own BitNot side | checker `p7_s8_b4_bmi_witnesses`; pipeline `p7_pipeline_bmi_idioms_admit_under_certified` |
+| blsi, blsr | `superopt` BitAnd BMI arms (Sub + Lea spellings) | duplicated trapping operand kept (`(10/d) & (-(10/d))`, DroppedTrap); effectful x DroppedEffect | checker (same); pipeline `p7_pipeline_blsi_trapping_operand_gated_by_policy` |
+| const_fold (StdCall MulHi64/UMulHi64 form) | `ssa_opt::rewrite_expr_gvn_mem` | hi word recomputed via i128/u128; signed/unsigned conflation denies PatternMismatch | checker `p7_s8_b5_mulhi_const_fold_witnesses`; pipeline O1 copy-prop reachability admits |
+| add_reassociate_right | `ssa_opt::try_reassociate_acc_add` via `prep_stmts`/`finalize_scalar_codegen_prep` (report threaded from `tiers.rs`) | acc-reading rest keeps original nesting (PatternMismatch); non-Add spine, no-op, swapped rest deny | checker `p7_s8_b6_add_reassociate_witnesses`; pipeline `p7_pipeline_add_reassociate_*` |
+
+Counter evolution in S8: gating the inner andn sites means the S4
+`or_absorption` pipeline cases now also count the inner admitted BMI
+rewrite (`p7_admitted` 1 -> 2 where absorption admits; in the trapping
+case the kept-both andn admission counts, the absorption DroppedTrap
+record is unchanged). Test comments updated in B4.
+
+F1 stamper audit (B3 slice obligation): both producers of the `lhs_iv`
+annotation on Div/Rem nodes were re-read — frontend refined types
+(source-annotated intervals) and `finalize_scalar_codegen_prep`'s
+`stamp_nonneg_expr`, which stamps `[0, MAX]` only under
+`expr_proven_nonneg` (recursive proof over nonneg-tracked slots and
+literals). The wrapped-negative pipeline pin
+(`p7_pipeline_pow2_wrapped_negative_never_reduced`) proves
+end-to-end that a negative-going dividend earns no stamp.
+`scev.rs` trip-count intervals feed the same annotation class and
+stay a named F1 obligation for their consuming slices (C9).
