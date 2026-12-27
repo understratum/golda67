@@ -216,3 +216,32 @@ pins this.
   identical logs (after stripping the output path and build time).
 - Frozen files byte-equal to `origin/main`: `sir_scope_confinement.rs`, `sir_verify.rs`,
   `tiers.rs`, `sir_layout.rs`, `docs/LINUX_FUTEX_V1_DESIGN.md`.
+
+## 9. S5 design: MixEnv boundary (phase 1, before code)
+
+### Facts established from the code (not assumed)
+- `specialize_with_bta` creates exactly one `MixEnv` (`MixEnv::default()`, futamura.rs:670). Every other environment is a `clone()` fork (`env_t`, `env_e`, `inner_env`, `arm_env`, `def_env`, `step_env`). Forks never create slots.
+- The locals table `locals: Vec<LocalSlot>` grows at exactly one site: the static-array prologue (`locals.push`, futamura.rs:737). That site runs **after** the whole `peval_block` (line 707), and `env` is not read between 707 and the push. So during any `MixEnv` use the table length is fixed at `interp.locals.len()`.
+- The table is never truncated, so no revision bump is needed inside the pass.
+
+### Design
+1. **`SlotTable` (typed_ids.rs)**: owner token (`SlotScope`) plus `len`, immutable for the lifetime of one specialization.
+   - `adopt(usize) -> Result<SlotId, RemapError>`: the SIR boundary. Checked against `len` (E0922 on refusal).
+   - `index_of(SlotId) -> Result<usize, RemapError>`: the egress boundary. Checked against owner and revision (E0920/E0921), then bounds.
+2. **`MixEnv` storage keyed by `SlotId`** (`ints`, `bools`, `arrays`, `strs`). The env holds `Rc<SlotTable>`, so forks share one table identity and `clone()` stays cheap.
+3. **Query API takes SIR `usize`** and adopts internally:
+   - reads (`int`, `bool_of`, `arr`, `str_of`, `has_arr`, `has_str`): a refused index is an absent fact (`None`/`false`). This is exactly the old behaviour of a `HashMap` miss for an out-of-table slot.
+   - writes (`set_int`, `set_bool`, `set_arr`, `set_str`, `arr_mut`): a refused index is an internal invariant violation (panic with the E0922 code). Interpreter SIR never names a slot outside its own function's locals.
+   - enumeration (`int_slots`, `arr_slots`, `str_slots`, `bool_slots`): egress via `index_of`. These feed the SIR-side polyvariant analysis, which stays on `usize` sets.
+4. **SIR walkers stay `usize` (boundary functions, not residue).** `collect_*`, `expr_mentions_slot`, `stmt_mentions_slot`, `collect_read_slots_*`, `expr_only_uses_slots` compare SIR indices with SIR indices. They hold no owner-bound value. Typing them would wrap every comparison in fallible code without adding a guarantee. Their results enter typed storage only through the checked query API above.
+5. **Prologue `arr_slot` (futamura.rs:736)** remains `usize`: it is SIR construction after the pass, outside any `MixEnv` use.
+
+### Invariants and tests planned
+- Reads outside the table: absent (tested). Writes outside: refused with E0922 (`#[should_panic]`).
+- Foreign table handle reaching `index_of`: E0920 (tested).
+- Fork independence: a write in a fork is not visible in its parent (existing behaviour, tested).
+- Byte-for-byte equality with `origin/main` over the corpus (phase 3).
+
+### Out of scope for this package
+- Frontend `RefineFact.slot` (C3): depends on whether a slot revision bump can occur between a fact's creation and its application. Checked before implementation, see below.
+- S6: public SIR `Var(usize)` / `*_slot: usize` fields and `sir_verify.rs` (frozen). Design note only, no code, pending coordinator decision on unfreezing.
