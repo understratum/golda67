@@ -447,11 +447,25 @@ __rt_host_run:
     # 416/424/432 and are closed in .Lrun_cleanup on every exit path; the
     # raw resolved handles in 224/232/240 are never owned by this helper
     # and never closed here.
+    # Canonical DuplicateHandle form: dwOptions=DUPLICATE_SAME_ACCESS(2)
+    # (SAME_ACCESS is an OPTIONS flag, not a desired-access value: with
+    # it the duplicate carries the source handle's exact access rights
+    # and dwDesiredAccess is ignored, so 0 is passed; bInheritHandle=1
+    # makes the copy inheritable for CreateProcessW). All three stack
+    # slots are initialized at every call -- no frame residue. The
+    # previous form put DUPLICATE_SAME_ACCESS's value 2 into
+    # dwDesiredAccess (i.e. requested only DUPLICATE_ACCESS rights,
+    # without the option), which requires the source handle itself to
+    # carry DUPLICATE_ACCESS; console std handles do not, so the first
+    # duplication failed ERROR_ACCESS_DENIED (native V2=-13, probe
+    # stage 3/sub 4/raw 5).
     mov rcx, -1
     mov rdx, [rsp+224]
     mov r8, -1
     lea r9, [rsp+416]
-    mov DWORD PTR [rsp+32], 2
+    mov QWORD PTR [rsp+32], 0
+    mov QWORD PTR [rsp+40], 1
+    mov QWORD PTR [rsp+48], 2
     WIN DuplicateHandle
     test eax, eax
     jz .Lrun_dup_error
@@ -459,7 +473,9 @@ __rt_host_run:
     mov rdx, [rsp+232]
     mov r8, -1
     lea r9, [rsp+424]
-    mov DWORD PTR [rsp+32], 2
+    mov QWORD PTR [rsp+32], 0
+    mov QWORD PTR [rsp+40], 1
+    mov QWORD PTR [rsp+48], 2
     WIN DuplicateHandle
     test eax, eax
     jz .Lrun_dup_error
@@ -467,7 +483,9 @@ __rt_host_run:
     mov rdx, [rsp+240]
     mov r8, -1
     lea r9, [rsp+432]
-    mov DWORD PTR [rsp+32], 2
+    mov QWORD PTR [rsp+32], 0
+    mov QWORD PTR [rsp+40], 1
+    mov QWORD PTR [rsp+48], 2
     WIN DuplicateHandle
     test eax, eax
     jz .Lrun_dup_error
