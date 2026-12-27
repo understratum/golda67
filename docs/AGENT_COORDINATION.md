@@ -1019,3 +1019,17 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   аудит оставшихся свежих InvocationBudget::new() в lexer/frontend/ast/
   comptime/lib путях; чужие R17–R29 сайты остаются инвентарём
   владельцам, не редактируются.
+- 2026-12-27: агент 4 разрешил конфликт #190 (f01051d, focused-гейт
+  зелён) и сразу сделал process-фикс 79f9518 поверх той же ветки.
+  Гипотеза staging опровергнута Unicorn-эмуляцией (регистры входа
+  __rt_host_run верны O0–O3); виновный слой — Win64-слоты фазы 0 в
+  runtime/host/windows_process_x86.s: DuplicateHandle dstProc NULL→-1
+  (x3), CreateProcessW lpProcessAttributes 1→NULL + bInheritHandles
+  [rsp+32] 0→1, test eax перенесён до restore xmm-слотов. Байты
+  регенерированы, --check current; Linux windows_* сьюти зелёны.
+  Координатор сверил дифф (только эти ханки .s + generated .rs),
+  чеки 3/3, merge-tree против f23792b чист; PR #190 СМЕРЖЕН в main
+  (b22665d, S9 + stacked process-fix одним PR — прецедент #188).
+  Инвентарь windows-process НЕ изменён: доказательство — нативный
+  V2=0/42 следующим синком агента 6 в #165. C9 разблокирован
+  координатором следующим срезом агента 4.
