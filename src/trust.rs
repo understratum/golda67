@@ -2970,6 +2970,267 @@ pub fn admit_arraysum_hoist(
     }
 }
 
+
+/// C1 LEA-identity facility (design §C1): one normalizer/checker
+/// for the whole superopt Lea fusion family (x+x, Add-Lea fusions
+/// and disp folds, Sub-Lea cancels/disp, Mul small-const synthesis).
+/// Both sides normalize to coefficient form `(const, Σ coeff_i ·
+/// atom_i)` over structural atoms (non-decomposable subexprs;
+/// atom identity is `expr_eq`), coefficients compared as wrapping
+/// i64 values (mod 2^64). Every site is a wrapping-linear identity,
+/// so form equality is the proof. Obligations, all re-derived here
+/// and never trusted from the site:
+///   * both sides normalize to linear form (fail-closed cap);
+///   * when the after side is a Lea, its encoding is hardware-exact:
+///     scale in {1,2,4,8} (whitelist -- scale-3-shaped encodings the
+///     machine cannot emit deny even when the identity holds) and
+///     disp fitting i32 (the node field is i32, so the binding form
+///     of the obligation is that normalization runs in i64: a fusion
+///     whose implied disp overflows i32 cannot match any
+///     representable after form and denies on form equality -- the
+///     checker's re-derivation of the sites' `i32::try_from` guard,
+///     now applied to ALL forms, not only the Add disp-folds);
+///   * every atom is int-typed in the frame (`int_typed` -- the
+///     coefficient arithmetic is wrapping-integer arithmetic;
+///     float-bits atoms deny OperandType, as do Index/Call atoms,
+///     which `int_typed` does not prove);
+///   * equal normal forms mod 2^64;
+///   * occurrence counts: an atom evaluated FEWER times in the
+///     after form than in the before form (Sub-Lea cancels) must be
+///     `droppable` -- its trap/effect cannot silently vanish.
+///     Equal counts admit regardless of trapping (x+x duplicates
+///     the atom in both forms; trap behavior is preserved by
+///     construction). Increased counts admit because int-typed
+///     atoms are pure -- there is no effect to duplicate, and a
+///     pure trap fires identically at its first evaluation either
+///     way (Mul *3/*5/*9 duplicate the atom in the after form).
+/// Deny classes: PatternMismatch for form/encoding/count failures,
+/// OperandType for non-int-typed atoms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaDeny {
+    PatternMismatch,
+    OperandType,
+}
+
+struct LeaNorm {
+    konst: i64,
+    terms: Vec<(SirExpr, i64)>,
+}
+
+/// Fail-closed size cap on normal forms (site terms are tiny;
+/// anything larger is not a LEA-fusion shape).
+const LEA_NORM_CAP: usize = 64;
+
+impl LeaNorm {
+    fn konst_of(k: i64) -> Self {
+        LeaNorm { konst: k, terms: Vec::new() }
+    }
+    fn atom_of(atom: SirExpr) -> Self {
+        LeaNorm { konst: 0, terms: vec![(atom, 1)] }
+    }
+    fn is_const(&self) -> bool {
+        self.terms.is_empty()
+    }
+    fn add_term(&mut self, atom: &SirExpr, coeff: i64) -> Option<()> {
+        if coeff == 0 { return Some(()); }
+        for (a, c) in &mut self.terms {
+            if expr_eq(a, atom) {
+                *c = c.wrapping_add(coeff);
+                return Some(());
+            }
+        }
+        if self.terms.len() >= LEA_NORM_CAP { return None; }
+        self.terms.push((atom.clone(), coeff));
+        Some(())
+    }
+    fn absorb(&mut self, other: &LeaNorm, sign: i64) -> Option<()> {
+        self.konst = self.konst.wrapping_add(other.konst.wrapping_mul(sign));
+        for (a, c) in &other.terms {
+            self.add_term(a, c.wrapping_mul(sign))?;
+        }
+        self.terms.retain(|(_, c)| *c != 0);
+        Some(())
+    }
+    fn scale_by(&mut self, k: i64) {
+        self.konst = self.konst.wrapping_mul(k);
+        for (_, c) in &mut self.terms {
+            *c = c.wrapping_mul(k);
+        }
+        self.terms.retain(|(_, c)| *c != 0);
+    }
+    fn eq_form(&self, other: &LeaNorm) -> bool {
+        if self.konst != other.konst || self.terms.len() != other.terms.len() {
+            return false;
+        }
+        other.terms.iter().all(|(a, c)| {
+            self.terms.iter().any(|(a2, c2)| *c == *c2 && expr_eq(a, a2))
+        })
+    }
+}
+
+fn lea_normalize(e: &SirExpr) -> Option<LeaNorm> {
+    match e {
+        SirExpr::Int(c) => Some(LeaNorm::konst_of(*c)),
+        SirExpr::Binary { op: BinOp::Add, lhs, rhs, .. } => {
+            let mut n = lea_normalize(lhs)?;
+            n.absorb(&lea_normalize(rhs)?, 1)?;
+            Some(n)
+        }
+        SirExpr::Binary { op: BinOp::Sub, lhs, rhs, .. } => {
+            let mut n = lea_normalize(lhs)?;
+            n.absorb(&lea_normalize(rhs)?, -1)?;
+            Some(n)
+        }
+        SirExpr::Binary { op: BinOp::Mul, lhs, rhs, .. } => {
+            let ln = lea_normalize(lhs)?;
+            let rn = lea_normalize(rhs)?;
+            if ln.is_const() {
+                let k = ln.konst;
+                let mut n = rn;
+                n.scale_by(k);
+                Some(n)
+            } else if rn.is_const() {
+                let k = rn.konst;
+                let mut n = ln;
+                n.scale_by(k);
+                Some(n)
+            } else {
+                // Non-linear product: the whole Mul is one atom.
+                Some(LeaNorm::atom_of(e.clone()))
+            }
+        }
+        SirExpr::Unary { op: UnaryOp::Neg, expr } => {
+            let mut n = lea_normalize(expr)?;
+            n.scale_by(-1);
+            Some(n)
+        }
+        SirExpr::Lea { base, index, scale, disp } => {
+            let mut n = lea_normalize(index)?;
+            n.scale_by(i64::from(*scale));
+            if let Some(b) = base {
+                n.absorb(&lea_normalize(b)?, 1)?;
+            }
+            n.konst = n.konst.wrapping_add(i64::from(*disp));
+            Some(n)
+        }
+        _ => Some(LeaNorm::atom_of(e.clone())),
+    }
+}
+
+/// Atom occurrence counts, mirroring `lea_normalize` decomposition
+/// boundaries exactly (atoms are counted whole, never descended).
+fn lea_bump(out: &mut Vec<(SirExpr, usize)>, atom: &SirExpr) {
+    for (a, n) in out.iter_mut() {
+        if expr_eq(a, atom) {
+            *n += 1;
+            return;
+        }
+    }
+    out.push((atom.clone(), 1));
+}
+
+fn lea_occurrences(e: &SirExpr, out: &mut Vec<(SirExpr, usize)>) {
+    match e {
+        SirExpr::Int(_) => {}
+        SirExpr::Binary { op: BinOp::Add | BinOp::Sub, lhs, rhs, .. } => {
+            lea_occurrences(lhs, out);
+            lea_occurrences(rhs, out);
+        }
+        SirExpr::Binary { op: BinOp::Mul, lhs, rhs, .. } => {
+            let l_const = lea_normalize(lhs).is_some_and(|n| n.is_const());
+            let r_const = lea_normalize(rhs).is_some_and(|n| n.is_const());
+            if l_const {
+                lea_occurrences(rhs, out);
+            } else if r_const {
+                lea_occurrences(lhs, out);
+            } else {
+                lea_bump(out, e);
+            }
+        }
+        SirExpr::Unary { op: UnaryOp::Neg, expr } => lea_occurrences(expr, out),
+        SirExpr::Lea { base, index, .. } => {
+            if let Some(b) = base {
+                lea_occurrences(b, out);
+            }
+            lea_occurrences(index, out);
+        }
+        _ => lea_bump(out, e),
+    }
+}
+
+fn lea_occurrence(out: &[(SirExpr, usize)], atom: &SirExpr) -> usize {
+    out.iter()
+        .find(|(a, _)| expr_eq(a, atom))
+        .map(|(_, n)| *n)
+        .unwrap_or(0)
+}
+
+/// The C1 checker: `before` may rewrite to `after` iff both sides
+/// have equal wrapping-linear normal forms over int-typed atoms,
+/// the after Lea encoding (when present) is hardware-exact, and no
+/// atom's evaluation count decreases without being droppable.
+pub fn check_lea_identity(
+    before: &SirExpr, after: &SirExpr, func: &SirFunc,
+) -> Result<(), LeaDeny> {
+    let nb = lea_normalize(before).ok_or(LeaDeny::PatternMismatch)?;
+    let na = lea_normalize(after).ok_or(LeaDeny::PatternMismatch)?;
+    // Hardware-exact after encoding (re-derived for every form).
+    if let SirExpr::Lea { scale, disp, .. } = after {
+        if !matches!(scale, 1 | 2 | 4 | 8) {
+            return Err(LeaDeny::PatternMismatch);
+        }
+        // The disp field is i32 by type; keep the range obligation
+        // explicit (i64 normalization above is what makes an
+        // overflowing implied disp deny on form equality below).
+        if i32::try_from(i64::from(*disp)).is_err() {
+            return Err(LeaDeny::PatternMismatch);
+        }
+    }
+    // Atoms int-typed in the frame (both forms).
+    for (atom, _) in nb.terms.iter().chain(na.terms.iter()) {
+        if !int_typed(atom, func) {
+            return Err(LeaDeny::OperandType);
+        }
+    }
+    if !nb.eq_form(&na) {
+        return Err(LeaDeny::PatternMismatch);
+    }
+    // Count decreases require droppable atoms.
+    let mut occ_before: Vec<(SirExpr, usize)> = Vec::new();
+    lea_occurrences(before, &mut occ_before);
+    let mut occ_after: Vec<(SirExpr, usize)> = Vec::new();
+    lea_occurrences(after, &mut occ_after);
+    for (atom, n_before) in &occ_before {
+        if lea_occurrence(&occ_after, atom) < *n_before && droppable(atom).is_err() {
+            return Err(LeaDeny::PatternMismatch);
+        }
+    }
+    Ok(())
+}
+
+/// Counter/policy gate for the LEA fusion family; deny classes map
+/// to the matching p7 counters (PatternMismatch / OperandType).
+/// Certified denies keep the original expression; Legacy admits
+/// with the deny recorded.
+pub fn admit_lea_identity(
+    before: &SirExpr, after: &SirExpr, func: &SirFunc, policy: Policy,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    match check_lea_identity(before, after, func) {
+        Ok(()) => {
+            report.p7_admitted += 1;
+            true
+        }
+        Err(deny) => {
+            match deny {
+                LeaDeny::PatternMismatch => report.p7_rejected_pattern_mismatch += 1,
+                LeaDeny::OperandType => report.p7_rejected_operand_type += 1,
+            }
+            if policy.is_certified() { false } else { report.p7_admitted += 1; true }
+        }
+    }
+}
+
 pub fn check_function_capsule(w: &FunctionCapsuleWitness) -> CapsuleVerdict {
     use crate::reference_eval::evaluate_observed;
     use CapsuleDeny as CD;

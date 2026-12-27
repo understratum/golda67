@@ -249,3 +249,79 @@ Residual caveats (recorded, not gated here):
 - Legacy semantics are unchanged everywhere in C9 (gates record
   admits/denies only); all C9 behavior change is Certified-only
   restriction toward the pre-hoist forms.
+
+## Addendum (C1): LEA fusion family gated (lea_identity facility)
+
+All eight Lea site groups in `superopt::superopt_binary` now pass
+`admit_lea_identity` (`src/trust.rs`) before returning: x+x,
+Add-Lea fusions (disp folds both base variants, base attaches
+both orientations) and the x+disp synth, Sub-Lea cancels (both)
+and the Sub disp synth, Mul small-const synthesis
+(*2/*3/*4/*5/*8/*9). One normalizer/checker for the family, per
+the design's recommendation over per-shape rules.
+
+Facility: both sides normalize to coefficient form
+`(const, Σ coeff_i·atom_i)` over structural atoms (`expr_eq`
+identity; non-decomposable subexprs are atoms), coefficients
+compared as wrapping i64. Obligations re-derived in the checker:
+
+| Obligation | Mechanism | Deny class |
+|---|---|---|
+| linear forms both sides | normalizer (fail-closed 64-term cap) | PatternMismatch |
+| after-Lea encoding hardware-exact | scale whitelist {1,2,4,8} (scale-3-shaped encodings deny even when the identity holds); disp: node field is i32 and normalization runs in i64, so any pair whose implied disp overflows i32 cannot match a representable after form -- the re-derivation of the sites' `i32::try_from` guard for ALL forms, not only the Add disp-folds the sites pre-check | PatternMismatch |
+| atoms int-typed in frame | `int_typed` (float-bits atoms deny; Index/Call atoms deny here too -- `int_typed` is the frame predicate and does not prove them) | OperandType |
+| equal forms mod 2^64 | wrapping coefficient comparison | PatternMismatch |
+| occurrence counts | decrease (Sub-Lea cancels: 2->0) requires `droppable` atom; equal admits regardless of trapping; increase admits via purity (below) | PatternMismatch |
+
+Count semantics, stated precisely (the design's informal gloss
+"Mx `*3` keeps count 2=2" is occurrence counting under a
+different convention): implemented counting is syntactic atom
+occurrences in the expression tree. x+x is 2->2 (equal: trapping
+Div atom admits, pinned at checker and pipeline level -- a trap
+fires identically in both forms). *2/*4/*8 are 1->1. *3/*5/*9
+are 1->2 INCREASES; they admit because int-typed atoms are pure
+(leaves are Int/Var, ops are arithmetic -- no effects exist to
+duplicate, and a pure trap fires at its first evaluation either
+way). Effectful atoms (Call) never reach the count rule: they
+deny OperandType at the int-typed obligation (pinned: `g(a) * 2`
+denied Certified, fused Legacy with record). Decreases are the
+soundness-critical direction and are gated as designed: the
+trapping Sub-Lea cancel `(a/b + a/b) - (a/b)` is denied
+PatternMismatch under Certified (pipeline pin; at checker level
+both cancel orientations). This closes a second latent hole of
+the same family as C9 part (1): the site pre-filter
+`is_side_effect_free` admits trapping cancelled operands.
+
+Property grid (`tests/lea_identity_property_tests.rs`, exact
+wrapping reference evaluator, no sufficiency shortcut): 3,000
+generated pairs (valid=575, perturbed=2425, admitted=575);
+admit implies eval-equal on 52 assignments (basis, i64
+extremes, randoms); template-valid pairs admit; scale-3,
+disp-off-by-one, implied-disp-overflow, and coeff-swap
+perturbations deny.
+
+Counter evolution in C1: every Lea fusion now records a
+`p7_admitted`, so 22 pre-existing integration pins asserting
+exact program-wide admission counts were updated by their
+measured deltas (+1 per program containing a Lea fusion;
+const_branch_elimination counts 3 where it pinned 1). Two pins
+(add_zero_right/sub_zero_right, Call-operand programs) now also
+record the LEA OperandType deny on the kept expression
+(`p7_rejected_operand_type` 1->2) and assert the Certified body
+keeps the plain Add -- the "later LEA normalization may still
+shape the kept expression" those pins anticipated is itself
+gated now. All shape assertions otherwise unchanged.
+
+Residuals (recorded, not gated here):
+- Egraph-internal Lea synthesis untouched (design: covered
+  under C6 extraction).
+- The scale whitelist constrains after-Lea encodings at these
+  sites only; pre-existing Lea nodes from other constructors
+  are decoded by the normalizer at face value on the before
+  side (identity math is scale-agnostic).
+- Index atoms deny OperandType even for equal-count x+x
+  (conservative `int_typed`); Certified loses those fusions
+  vs Legacy. Soundness-neutral restriction, documented in
+  the unit pin.
+- Predicate-facility form (no witness fabricated), C9
+  precedent; Legacy semantics unchanged everywhere.
