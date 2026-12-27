@@ -67,7 +67,7 @@ sites below (class B), verified against `check_rewrite_witness`.
 
 | Site | Transformation | Missing facility |
 |---|---|---|
-| `superopt.rs` LEA fusion family (Add/Sub/Mul arms, ~1309-1368, ~1440, ~1497-1542 incl. `x+x -> Lea`, `*2/*3/*4/*5/*8/*9` synth) | address-arithmetic identities | a Lea-identity checker family (scale/disp algebra over `base`/`index` exprs + droppable side operands). Doable but a new rule family, not a generalization of an existing one. |
+| `superopt.rs` LEA fusion family (Add/Sub/Mul arms, ~1309-1368, ~1440, ~1497-1542 incl. `x+x -> Lea`, `*2/*3/*4/*5/*8/*9` synth) | address-arithmetic identities | a Lea-identity checker family (scale/disp algebra over `base`/`index` exprs + droppable side operands). Doable but a new rule family, not a generalization of an existing one. **C1-gated**: `lea_identity` normalizer/checker in `src/trust.rs`, all 8 site groups hooked (audit addendum C1). |
 | `superopt.rs` magic division (~1576+, `*d > 1` arms); `ssa_opt.rs:1819` `rewrite_div_to_runtime_magic` | Granlund-Montgomery multiplier synthesis | per-site witness is the wrong tool: correctness is a property of (multiplier, shift, divisor) triples — already covered by the dedicated property grid (`magic_division_property_tests`) + Phase E capsule. A witness form would need a magic-triple verifier in trust.rs. **S9/C2 gated**: F5 verifier landed in `src/trust.rs` (exact re-derivation; audit addendum S9). |
 | `superopt.rs:488/569` Kernighan popcnt collapse; BMI idioms AndNot/Blsi/Blsr (~1674-1720) | loop/idiom synthesis | loop-shape + idiom pattern checkers (termination/counting semantics for popcnt). The BMI expr patterns were reclassified class-B in the class-C design rescan (pure expr patterns, not loop collapses) and **gated in S8/B4** (`andn_left`/`andn_right`, `blsi`, `blsr`); the Kernighan popcnt loop remains C3. |
 | `superopt.rs:692` `try_collapse_for_range` (Gauss :715, Faulhaber :746, XOR :788), `par_reduce` collapses (:1134/:1159) | closed-form loop replacement | closed-form equivalence checker over ranges (series identities + overflow semantics). Phase E capsule is today's backstop. |
@@ -155,3 +155,26 @@ single-use let forwarding, C16 len rematerialization -- 13 items
 (C9 closed; C2 closed in S9, C15 closed inside B3). Facilities:
 F5 landed with C2; F4-lite predicate facility landed with C9;
 F2/F3 and the full F4 witness form remain unbuilt.
+
+## Addendum (C1): LEA family gated; class-C remainder recount
+
+C1 is closed: the `lea_identity` coefficient-form checker
+(`check_lea_identity` / `admit_lea_identity` in `src/trust.rs`)
+gates all eight superopt Lea site groups (x+x, Add-Lea fusions
++ disp folds, Sub-Lea cancels/disp, Mul small-const LEA) with
+hardware-exact after-encodings (scale whitelist, i64-normalized
+disp obligation), int-typed atoms from the frame, and
+occurrence-count obligations (audit addendum C1 in
+`p7_whitelist_audit.md`; property grid 3,000 pairs vs wrapping
+reference). Egraph-internal Lea synthesis remains under C6 per
+the design.
+
+Class-C remainder after C1: C3 popcnt, C4 closed forms, C5
+density, C6 egraph+FMA, C7 inlining, C8 GVN scalar steps, C10
+array-reduction canonicalize, C11 CFG branch-temp fold, C12
+block merge, C13 branch-chain load hoist, C14 single-use let
+forwarding, C16 len rematerialization -- 12 items (C1, C2, C9
+closed; C15 closed inside B3). Facilities: F5 landed with C2;
+F4-lite predicate facility landed with C9; the C1 normalizer is
+a standalone predicate facility (no F-number claimed); F2/F3
+and the full F4 witness form remain unbuilt.
