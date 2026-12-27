@@ -1576,3 +1576,19 @@ fn p7_pipeline_add_reassociate_aliasing_rest_gated_by_policy() {
     assert_eq!(cert.report.p7_rejected_pattern_mismatch, 1);
     assert_eq!(cert.report.p7_admitted, 0);
 }
+
+#[test]
+fn p7_pipeline_const_unary_fold_admits_under_certified() {
+    // Direct literals fold in the frontend; a copy-propagated literal
+    // reaches the gated site at O1 and the checker re-evaluates the
+    // fold (like B5 mulhi). Wrong-fold divergence is pinned at
+    // checker level (p7_s8_b1_const_unary_fold_witnesses).
+    let src = "fn f() -> int { let x = 5\nreturn -x }\nfn main() -> int { return f() }";
+    for policy in [Policy::Legacy, Policy::Certified] {
+        let p = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, policy).unwrap();
+        let f = p.funcs.iter().find(|f| f.name == "f").unwrap();
+        assert!(func_contains(f, &|e| matches!(e, SirExpr::Int(-5))), "-(5) folded under {policy:?}: {:?}", f.body);
+        assert_eq!(p.report.p7_admitted, 1, "const_unary_fold admitted under {policy:?}");
+        assert_eq!(p.report.p7_rejected_pattern_mismatch, 0);
+    }
+}
