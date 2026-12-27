@@ -11,6 +11,9 @@ use crate::hw_safety::{self, ContractClause, DeviceDef, IrqControllerDef, RegDef
 use crate::lexer::{Lexer, Token, TokenKind};
 use crate::span::Span;
 use crate::stdlib::StdFn;
+use crate::input_budgets::{
+    BudgetError, InvocationBudget,
+};
 
 thread_local! { static CTFE_CALL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 struct CtfeCallGuard;
@@ -26,6 +29,74 @@ impl CtfeCallGuard {
 }
 impl Drop for CtfeCallGuard {
     fn drop(&mut self) { CTFE_CALL_DEPTH.with(|d|d.set(d.get()-1)); }
+}
+
+#[derive(Debug)]
+struct FrontendBudgetGuard {
+    _guard: crate::input_budgets::NestingGuard,
+}
+
+/// Grow a compiler-owned vector only after charging the capacity slots which
+/// will actually be added.  This is used by producer-side compile-time
+/// intrinsics whose temporary vectors are not represented by an AST node.
+fn phase3_push_checked_vec<T>(
+    budget: &InvocationBudget,
+    values: &mut Vec<T>,
+    value: T,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    let needed = values.len().checked_add(1).ok_or_else(|| {
+        budget.resource_diagnostic(
+            span,
+            &BudgetError::overflow("compile-time vector length overflow"),
+        )
+    })?;
+    let grow = needed.saturating_sub(values.capacity());
+    budget
+        .charge_allocation(grow, std::mem::size_of::<T>())
+        .map_err(|error| budget.resource_diagnostic(span, &error))?;
+    values.try_reserve_exact(1).map_err(|_| {
+        budget.resource_diagnostic(
+            span,
+            &BudgetError::allocation_failed("cannot reserve compile-time vector"),
+        )
+    })?;
+    values.push(value);
+    Ok(())
+}
+
+/// Append an owned compile-time string to a producer result.  Reserve and
+/// charge before `push_str`; empty appends still observe a sticky failure.
+fn phase3_append_comptime_string(
+    budget: &InvocationBudget,
+    output: &mut String,
+    text: &str,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    budget.ensure_ok().map_err(|error| {
+        budget.resource_diagnostic(span, &error)
+    })?;
+    if text.is_empty() {
+        return Ok(());
+    }
+    let needed = output.len().checked_add(text.len()).ok_or_else(|| {
+        budget.resource_diagnostic(
+            span,
+            &BudgetError::overflow("compile-time string length overflow"),
+        )
+    })?;
+    let grow = needed.saturating_sub(output.capacity());
+    budget
+        .charge_allocation_bytes(grow)
+        .map_err(|error| budget.resource_diagnostic(span, &error))?;
+    output.try_reserve_exact(text.len()).map_err(|_| {
+        budget.resource_diagnostic(
+            span,
+            &BudgetError::allocation_failed("cannot reserve compile-time string"),
+        )
+    })?;
+    output.push_str(text);
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -244,6 +315,7 @@ pub struct SinglePassCompiler {
     dependent_defs: HashMap<String,crate::dependent::Checked>,
     lexer: Lexer,
     root_lexer: Lexer,
+    budget: InvocationBudget,
     target: TargetOs,
     cpu: CpuFeatures,
     tier: OptTier,
@@ -339,11 +411,37 @@ impl SinglePassCompiler {
         Self::with_cpu(src, target, CpuFeatures::baseline())
     }
 
+    pub fn new_with_budget(src: &str, target: TargetOs, budget: InvocationBudget) -> Self {
+        Self::with_cpu_and_tier_and_budget(
+            src,
+            target,
+            CpuFeatures::baseline(),
+            OptTier::O2,
+            budget,
+        )
+    }
+
     pub fn with_cpu(src: &str, target: TargetOs, cpu: CpuFeatures) -> Self {
         Self::with_cpu_and_tier(src, target, cpu, OptTier::O2)
     }
 
     pub fn with_cpu_and_tier(src: &str, target: TargetOs, cpu: CpuFeatures, tier: OptTier) -> Self {
+        Self::with_cpu_and_tier_and_budget(
+            src,
+            target,
+            cpu,
+            tier,
+            InvocationBudget::new(),
+        )
+    }
+
+    pub fn with_cpu_and_tier_and_budget(
+        src: &str,
+        target: TargetOs,
+        cpu: CpuFeatures,
+        tier: OptTier,
+        budget: InvocationBudget,
+    ) -> Self {
         let mut consts = HashMap::new();
         consts.insert("MAX_I64".to_string(), ComptimeVal::Int(i64::MAX));
         consts.insert("MIN_I64".to_string(), ComptimeVal::Int(i64::MIN));
@@ -379,11 +477,12 @@ impl SinglePassCompiler {
             },
         );
 
-        let lexer = Lexer::new(src);
+        let lexer = Lexer::new_with_budget(src, budget.clone());
         Self {
             dependent:crate::dependent::Kernel::default(),dependent_defs:HashMap::new(),
             root_lexer: lexer.clone(),
             lexer,
+            budget,
             target,
             cpu,
             tier,
@@ -472,12 +571,31 @@ impl SinglePassCompiler {
         self
     }
 
+    /// Give a sticky invocation failure precedence over an ordinary error or
+    /// an optional parser fallback.  This is deliberately separate from the
+    /// lexer: speculative scanners often intentionally convert lexer errors
+    /// to `None`/`false`, so the invocation boundary must check the budget.
+    fn finish_budget<T>(&self, result: Result<T, Diagnostic>) -> Result<T, Diagnostic> {
+        if let Some(error) = self.budget.failure() {
+            let span = match &result {
+                Err(diagnostic) => diagnostic.span,
+                Ok(_) => Span::new(0, 0),
+            };
+            Err(self.budget.resource_diagnostic(span, &error))
+        } else {
+            result
+        }
+    }
+
     fn with_saved_fn_state<T>(
         &mut self,
         new_src: &str,
         f: impl FnOnce(&mut Self) -> Result<T, Diagnostic>,
     ) -> Result<T, Diagnostic> {
-        let saved_lexer = std::mem::replace(&mut self.lexer, Lexer::new(new_src));
+        let _budget_guard = self.budget.enter_nesting().map_err(|error| {
+            self.budget.resource_diagnostic(Span::new(0, 0), &error)
+        })?;
+        let saved_lexer = std::mem::replace(&mut self.lexer, Lexer::new_shared_with_budget(new_src, self.budget.clone()));
         let saved_locals = std::mem::take(&mut self.locals);
         let saved_scopes = std::mem::take(&mut self.scopes);
         let saved_scope_depth = std::mem::replace(&mut self.scope_depth, 0);
@@ -501,6 +619,7 @@ impl SinglePassCompiler {
         let saved_tainted = std::mem::take(&mut self.local_slice_tainted_slots);
 
         let res = f(self);
+        let res = self.finish_budget(res);
 
         self.lexer = saved_lexer;
         self.locals = saved_locals;
@@ -534,6 +653,12 @@ impl SinglePassCompiler {
         if !self.loaded_std_modules.insert(spec.name) {
             return Ok(());
         }
+        // Stdlib source is compiler-owned generated input, not a second copy
+        // of the caller's entry buffer.  Charge it once when the module is
+        // loaded; the nested lexer then shares tokens without recharging bytes.
+        self.budget.charge_expanded_bytes(spec.golda_source.len()).map_err(|error| {
+            self.budget.resource_diagnostic(Span::new(0, 0), &error)
+        })?;
         self.with_saved_fn_state(spec.golda_source, |this| {
             while this.lexer.peek()?.kind != TokenKind::Eof {
                 this.parse_top_level()?;
@@ -647,23 +772,73 @@ impl SinglePassCompiler {
         Ok(prog)
     }
 
-    pub fn compile_unoptimized(mut self) -> Result<CompiledProgram, Diagnostic> {
-        while self.lexer.peek()?.kind != TokenKind::Eof {
-            if self.profile_items {
-                let token = self.lexer.peek()?.clone();
-                let label = self.lexer.source_slice(token.span.start, token.span.end).to_owned();
-                let start = Instant::now();
-                self.parse_top_level()?;
-                eprintln!(
-                    "frontend-item,{},{},{}",
-                    token.span.start,
-                    label,
-                    start.elapsed().as_nanos()
-                );
-            } else {
-                self.parse_top_level()?;
-            }
+    pub fn compile_unoptimized(self) -> Result<CompiledProgram, Diagnostic> {
+        // Recursive descent has many frames per language-level nesting level.
+        // A normal test/main thread can overflow before the 512-level logical
+        // guard is reached.  Deep or macro-generated inputs get a bounded
+        // large-stack worker; ordinary inputs keep the caller's thread.
+        if self.root_lexer.requires_large_stack() {
+            let budget = self.budget.clone();
+            let worker = std::thread::Builder::new()
+                .name("golda-frontend".to_string())
+                .stack_size(96 * 1024 * 1024)
+                .spawn(move || self.compile_unoptimized_inner());
+            let worker = match worker {
+                Ok(worker) => worker,
+                Err(_) => {
+                    return Err(budget.resource_diagnostic(
+                        Span::new(0, 0),
+                        &BudgetError::allocation_failed("cannot start bounded frontend worker"),
+                    ));
+                }
+            };
+            return match worker.join() {
+                Ok(result) => result,
+                Err(payload) => {
+                    if budget.failure().is_some() {
+                        Err(budget.resource_diagnostic(
+                            Span::new(0, 0),
+                            &BudgetError::allocation_failed("bounded frontend worker failed"),
+                        ))
+                    } else {
+                        std::panic::resume_unwind(payload)
+                    }
+                }
+            };
         }
+        self.compile_unoptimized_inner()
+    }
+
+    fn compile_unoptimized_inner(mut self) -> Result<CompiledProgram, Diagnostic> {
+        while self.lexer.peek()?.kind != TokenKind::Eof {
+            // Speculative scanners intentionally return `None`/`false` for
+            // ordinary unsupported syntax.  A resource failure is different:
+            // it is sticky and must win over any fallback diagnostic.
+            let parsed = (|| -> Result<(), Diagnostic> {
+                if self.profile_items {
+                    let token = self.lexer.peek()?.clone();
+                    let label = self.lexer.source_slice(token.span.start, token.span.end).to_owned();
+                    let start = Instant::now();
+                    self.parse_top_level()?;
+                    eprintln!(
+                        "frontend-item,{},{},{}",
+                        token.span.start,
+                        label,
+                        start.elapsed().as_nanos()
+                    );
+                } else {
+                    self.parse_top_level()?;
+                }
+                Ok(())
+            })();
+            self.budget.ensure_ok().map_err(|error| {
+                self.budget.resource_diagnostic(Span::new(0, 0), &error)
+            })?;
+            parsed?;
+        }
+        self.budget.ensure_ok().map_err(|error| {
+            self.budget.resource_diagnostic(Span::new(0, 0), &error)
+        })?;
         if let Some((name, declaration))=self.function_declarations.iter()
             .filter(|(_,d)|!d.defined).min_by_key(|(name,d)|(d.span.start,name.as_str())) {
             return Err(Diagnostic::error("E0113",format!("function `{name}` is declared but has no definition"),declaration.span,"missing Golda function body")
@@ -715,6 +890,9 @@ impl SinglePassCompiler {
             harness.push_str("    print(__suite_us)\n");
             harness.push_str("    println(\" us)\")\n");
             harness.push_str("    return 0\n}\n");
+            self.budget.charge_expanded_bytes(harness.len()).map_err(|error| {
+                self.budget.resource_diagnostic(Span::new(0, 0), &error)
+            })?;
             self.with_saved_fn_state(&harness, |this| this.parse_top_level())?;
         } else if !self.fn_sigs.contains_key("main") {
             return Err(Diagnostic::error(
@@ -728,6 +906,9 @@ impl SinglePassCompiler {
         }
 
         hw_safety::verify_all_irq_safe_functions(&self.funcs, &self.irq_safe_fns)?;
+        self.budget.ensure_ok().map_err(|error| {
+            self.budget.resource_diagnostic(Span::new(0, 0), &error)
+        })?;
 
         Ok(CompiledProgram {
             funcs: self.funcs,
@@ -852,6 +1033,8 @@ impl SinglePassCompiler {
             TokenKind::Question => "?".into(),
             TokenKind::TyDmaBuf => "DmaBuf".into(),
             TokenKind::TyDmaInFlight => "DmaInFlight".into(),
+            TokenKind::TyFutexWord => "FutexWord".into(),
+            TokenKind::TyFutexParticipant => "FutexParticipant".into(),
             TokenKind::At => "@".into(),
             TokenKind::Unsafe => "unsafe".into(),
             TokenKind::LParen => "(".into(),
@@ -1056,6 +1239,13 @@ impl SinglePassCompiler {
         out.sort_unstable();out.dedup();out
     }
     fn ownership_for_type(&self,ty:&Type,created_at:Span)->Ownership {
+        // The scoped futex participant is a borrow token: source never
+        // creates, moves or destroys it (the mandatory SIR verifier gates
+        // every use), so it carries no source-level consume obligation —
+        // otherwise every worker parameter would fail the scope-exit check
+        // with no legal way to satisfy it. The owner word stays linear:
+        // create binds it to a `let`, drop consumes it exactly once.
+        if matches!(ty,Type::ScopedFutexParticipant){return Ownership::Copyable;}
         if ty.is_linear(){return Ownership::Alive {created_at};}
         let offsets=self.linear_leaf_offsets(ty);
         if offsets.is_empty(){Ownership::Copyable}else{Ownership::Fields(offsets.into_iter().map(|offset|(offset,Ownership::Alive {created_at})).collect())}
@@ -1615,7 +1805,7 @@ impl SinglePassCompiler {
                         break;
                     }
                     let arg = self.parse_expr()?;
-                    let sv = Self::extract_static_val_or_err(&arg, ispan, &interp_name)?;
+                    let sv = self.extract_static_val_or_err(&arg, ispan, &interp_name)?;
                     static_vals.push(sv);
                 }
                 let end = self.expect(&TokenKind::RParen, "`)`")?;
@@ -1676,7 +1866,7 @@ impl SinglePassCompiler {
                         break;
                     }
                     let arg = self.parse_expr()?;
-                    let sv = Self::extract_static_val_or_err(
+                    let sv = self.extract_static_val_or_err(
                         &arg,
                         intr_tok.span,
                         &gen_ext.interp_func.name,
@@ -1720,7 +1910,7 @@ impl SinglePassCompiler {
                         break;
                     }
                     let arg = self.parse_expr()?;
-                    let sv = Self::extract_static_val_or_err(&arg, ispan, &interp_name)?;
+                    let sv = self.extract_static_val_or_err(&arg, ispan, &interp_name)?;
                     static_vals.push(sv);
                 }
                 let end = self.expect(&TokenKind::RParen, "`)`")?;
@@ -1771,28 +1961,51 @@ impl SinglePassCompiler {
         self.eat_optional_semi()
     }
 
-    fn comptime_to_static_val(cv: &ComptimeVal) -> Option<crate::futamura::StaticVal> {
+    fn comptime_to_static_val(
+        &self,
+        cv: &ComptimeVal,
+        span: Span,
+    ) -> Result<Option<crate::futamura::StaticVal>, Diagnostic> {
         use crate::futamura::StaticVal;
         match cv {
-            ComptimeVal::Int(v) => Some(StaticVal::Int(*v)),
-            ComptimeVal::Bool(b) => Some(StaticVal::Bool(*b)),
-            ComptimeVal::Str(s) => Some(StaticVal::Str(s.clone())),
+            ComptimeVal::Int(v) => Ok(Some(StaticVal::Int(*v))),
+            ComptimeVal::Bool(b) => Ok(Some(StaticVal::Bool(*b))),
+            ComptimeVal::Str(s) => {
+                let text = self.clone_comptime_string(s, span)?;
+                Ok(Some(StaticVal::Str(text)))
+            }
             ComptimeVal::Array(items) => {
-                let mut out = Vec::with_capacity(items.len());
+                // Reject unsupported payloads before reserving the output
+                // vector, then charge every output slot before allocation.
+                if items.iter().any(|item| !matches!(item, ComptimeVal::Int(_) | ComptimeVal::Bool(_))) {
+                    return Ok(None);
+                }
+                let mut out = self.reserve_checked_vec(items.len(), span)?;
                 for item in items {
                     match item {
                         ComptimeVal::Int(v) => out.push(*v),
                         ComptimeVal::Bool(b) => out.push(i64::from(*b)),
-                        _ => return None,
+                        _ => unreachable!(),
                     }
                 }
-                Some(StaticVal::IntArray(out))
+                Ok(Some(StaticVal::IntArray(out)))
             }
-            _ => None,
+            _ => Ok(None),
+        }
+    }
+
+    fn comptime_to_static_val_for_scan(&self, cv: &ComptimeVal) -> Option<crate::futamura::StaticVal> {
+        // Speculative scanners use Option for ordinary unsupported syntax.  A
+        // resource error remains sticky and is observed by the lexer or the
+        // invocation boundary rather than becoming an equivalence proof.
+        match self.comptime_to_static_val(cv, Span::new(0, 0)) {
+            Ok(value) => value,
+            Err(_) => None,
         }
     }
 
     fn extract_static_val_or_err(
+        &self,
         arg: &ExprOut,
         span: Span,
         fn_name: &str,
@@ -1808,7 +2021,7 @@ impl SinglePassCompiler {
             )
             .with_fix("pass a `const` / `comptime` array slice `&BYTECODE`, string literal, or integer constant"));
         };
-        Self::comptime_to_static_val(cv).ok_or_else(|| {
+        self.comptime_to_static_val(cv, span)?.ok_or_else(|| {
             Diagnostic::error(
                 "E0403",
                 format!(
@@ -2368,6 +2581,7 @@ impl SinglePassCompiler {
             let (fname, fspan) = self.expect_ident("field")?;
             self.expect(&TokenKind::Colon, "`:`")?;
             let fty = self.parse_type()?;
+            self.validate_type_layout(&fty, fspan)?;
             let leaves =
                 crate::adt_generics::flatten_value_type_to_scalars(&fty, &self.structs, fspan, &name)?;
             let qword_offset = flat_fields.len();
@@ -2401,10 +2615,11 @@ impl SinglePassCompiler {
         );
         self.struct_names.insert(name.clone());
         self.structs.push(StructDef {
-            name,
+            name: name.clone(),
             fields: flat_fields,
             span: head_span.merge(end.span),
         });
+        self.validate_type_layout(&Type::Struct(name), head_span.merge(end.span))?;
         Ok(())
     }
 
@@ -2630,7 +2845,7 @@ impl SinglePassCompiler {
 
     fn parse_macro_def(&mut self) -> Result<(), Diagnostic> {
         self.lexer.next_token()?; // `macro`
-        let (name, _) = self.expect_ident("macro")?;
+        let (name, name_span) = self.expect_ident("macro")?;
         self.expect(&TokenKind::LParen, "`(`")?;
         let mut params = Vec::new();
         while self.lexer.peek()?.kind != TokenKind::RParen {
@@ -2655,20 +2870,25 @@ impl SinglePassCompiler {
                 }
                 let t = self.lexer.next_token()?;
                 match t.kind {
-                    TokenKind::LParen | TokenKind::LBrace | TokenKind::LBracket => depth += 1,
+                    TokenKind::LParen | TokenKind::LBrace | TokenKind::LBracket => {
+                        self.update_macro_depth(&mut depth, true, name_span)?;
+                    }
                     TokenKind::RParen | TokenKind::RBrace | TokenKind::RBracket => {
-                        depth = depth.saturating_sub(1);
+                        self.update_macro_depth(&mut depth, false, name_span)?;
                     }
                     _ => {}
                 }
-                toks.push(Self::token_to_source(&t.kind));
+                let text = self.token_to_source_checked(&t.kind, true, name_span)?;
+                self.reserve_macro_vec_slot(&mut toks, true, name_span)?;
+                toks.push(text);
             }
             self.eat_optional_semi()?;
+            let body_src = self.checked_macro_join(&toks, " ", true, name_span)?;
             self.macros.insert(
                 name,
                 MacroDef {
                     params,
-                    body_src: toks.join(" "),
+                    body_src,
                     is_expr: true,
                 },
             );
@@ -2722,6 +2942,8 @@ impl SinglePassCompiler {
             TokenKind::TyVoid => "void".into(),
             TokenKind::TyOwnedBuf => "OwnedBuf".into(),
             TokenKind::TyMappedPages => "MappedPages".into(),
+            TokenKind::TyFutexWord => "FutexWord".into(),
+            TokenKind::TyFutexParticipant => "FutexParticipant".into(),
             TokenKind::Plus => "+".into(),
             TokenKind::Minus => "-".into(),
             TokenKind::Star => "*".into(),
@@ -2766,24 +2988,278 @@ impl SinglePassCompiler {
         }
     }
 
+    /// Conservative allocation bound for a serialized token.  Payload forms
+    /// which can be large are measured without allocating; integer and float
+    /// formatting is bounded by fixed maxima, and unit variants have small
+    /// debug spellings.  The bound is checked before `token_to_source` runs.
+    fn token_source_len(k: &TokenKind) -> usize {
+        match k {
+            TokenKind::Int(_) => 20,
+            TokenKind::FloatBits(_) => 64,
+            TokenKind::Str(s) => Self::string_source_len(s),
+            TokenKind::Ident(s) => s.len(),
+            TokenKind::Intrinsic(s) => s.len().saturating_add(1),
+            _ => 128,
+        }
+    }
+
+
+    fn string_source_len(text: &str) -> usize {
+        text.chars().fold(2usize, |len, ch| {
+            let escaped = matches!(ch, '\\' | '"' | '\n');
+            len.saturating_add(if escaped { 2 } else { ch.len_utf8() })
+        })
+    }
+
+    fn charge_temporary_macro_bytes(
+        &self,
+        amount: usize,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        self.budget.charge_allocation_bytes(amount)
+            .map_err(|error| self.budget.resource_diagnostic(span, &error))
+    }
+
+    fn charge_macro_source_bytes(
+        &self,
+        amount: usize,
+        capture: bool,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        if capture {
+            self.budget.charge_macro_capture_bytes(amount)
+        } else {
+            self.budget.charge_expanded_bytes(amount)
+        }
+        .map_err(|error| self.budget.resource_diagnostic(span, &error))
+    }
+
+    /// Charge a token's complete serialized payload before constructing its
+    /// temporary String.  The joined source is charged separately by
+    /// `checked_macro_join`, since both allocations coexist during expansion.
+    fn string_token_to_source_checked(
+        &self,
+        text: &str,
+        span: Span,
+    ) -> Result<String, Diagnostic> {
+        let len = Self::string_source_len(text);
+        self.charge_temporary_macro_bytes(len, span)?;
+        // Build the escaped representation directly.  The old chained replace
+        // calls could allocate several payload-sized temporaries before the
+        // final String was returned.
+        let mut out = String::new();
+        out.try_reserve_exact(len).map_err(|_| {
+            self.budget.resource_diagnostic(
+                span,
+                &BudgetError::allocation_failed("cannot allocate macro string token"),
+            )
+        })?;
+        out.push('"');
+        for ch in text.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\n"),
+                _ => out.push(ch),
+            }
+        }
+        out.push('"');
+        debug_assert_eq!(out.len(), len);
+        Ok(out)
+    }
+
+    fn token_to_source_checked(
+        &self,
+        k: &TokenKind,
+        capture: bool,
+        span: Span,
+    ) -> Result<String, Diagnostic> {
+        let _ = capture; // capture/output limits apply to the joined source.
+        if let TokenKind::Str(text) = k {
+            return self.string_token_to_source_checked(text, span);
+        }
+        let len = Self::token_source_len(k);
+        self.charge_temporary_macro_bytes(len, span)?;
+        Ok(Self::token_to_source(k))
+    }
+
+    /// Speculative scanners use Option rather than Diagnostic.  A charging
+    /// failure is still recorded in the shared invocation budget, so the
+    /// outer compiler boundary can report E0905 instead of hiding it as an
+    /// ordinary unsupported-syntax fallback.
+    fn token_to_source_for_scan(
+        &self,
+        k: &TokenKind,
+        capture: bool,
+    ) -> Option<String> {
+        self.token_to_source_checked(k, capture, Span::new(0, 0)).ok()
+    }
+
+
+    fn reserve_macro_vec_slot<T>(
+        &self,
+        values: &mut Vec<T>,
+        capture: bool,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let _ = capture; // Vector slots are temporary allocation, not source bytes.
+        self.charge_temporary_macro_bytes(std::mem::size_of::<T>(), span)?;
+        values.try_reserve(1).map_err(|_| {
+            self.budget.resource_diagnostic(
+                span,
+                &BudgetError::allocation_failed("cannot reserve macro source tokens"),
+            )
+        })
+    }
+
+    fn push_macro_source_part(
+        &self,
+        values: &mut Vec<String>,
+        text: &str,
+        capture: bool,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let _ = capture; // The final join charges capture/output source bytes.
+        self.charge_temporary_macro_bytes(text.len(), span)?;
+        self.reserve_macro_vec_slot(values, capture, span)?;
+        values.push(text.to_owned());
+        Ok(())
+    }
+
+    fn update_macro_depth(
+        &self,
+        depth: &mut usize,
+        opening: bool,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        if opening {
+            let next = depth.checked_add(1).ok_or_else(|| {
+                self.budget.resource_diagnostic(span, &BudgetError::overflow("macro delimiter depth overflow"))
+            })?;
+            if next > self.budget.limits().nesting_depth {
+                return Err(self.budget.resource_diagnostic(
+                    span,
+                    &BudgetError::new(
+                        crate::input_budgets::BudgetErrorKind::NestingDepth,
+                        format!("macro delimiter nesting exceeds the {} limit", self.budget.limits().nesting_depth),
+                    ),
+                ));
+            }
+            *depth = next;
+        } else {
+            // A closing delimiter at depth zero is malformed macro syntax,
+            // not resource exhaustion.  Preserve the old saturating behavior
+            // so the ordinary parser can report its syntax diagnostic.
+            *depth = depth.saturating_sub(1);
+        }
+        Ok(())
+    }
+
+    fn checked_macro_join(
+        &self,
+        parts: &[String],
+        separator: &str,
+        capture: bool,
+        span: Span,
+    ) -> Result<String, Diagnostic> {
+        let mut total = 0usize;
+        for (index, part) in parts.iter().enumerate() {
+            let separator_len = if index == 0 { 0 } else { separator.len() };
+            let next = part.len().checked_add(separator_len).and_then(|n| total.checked_add(n)).ok_or_else(|| {
+                self.budget.resource_diagnostic(span, &BudgetError::overflow("macro source length overflow"))
+            })?;
+            total = next;
+        }
+        self.charge_macro_source_bytes(total, capture, span)?;
+        self.charge_temporary_macro_bytes(total, span)?;
+        let mut out = String::new();
+        out.try_reserve_exact(total).map_err(|_| {
+            self.budget.resource_diagnostic(span, &BudgetError::allocation_failed("cannot allocate macro source"))
+        })?;
+        for (index, part) in parts.iter().enumerate() {
+            if index != 0 { out.push_str(separator); }
+            out.push_str(part);
+        }
+        Ok(out)
+    }
+
+    fn push_macro_text(
+        &self,
+        out: &mut String,
+        text: &str,
+        separator: bool,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let separator_len = usize::from(separator && !out.is_empty());
+        let extra = text.len().checked_add(separator_len).ok_or_else(|| {
+            self.budget.resource_diagnostic(span, &BudgetError::overflow("macro output length overflow"))
+        })?;
+        self.budget.charge_expanded_bytes(extra).map_err(|error| self.budget.resource_diagnostic(span, &error))?;
+        self.charge_temporary_macro_bytes(extra, span)?;
+        out.try_reserve_exact(extra).map_err(|_| {
+            self.budget.resource_diagnostic(span, &BudgetError::allocation_failed("cannot grow macro output"))
+        })?;
+        if separator && !out.is_empty() { out.push(' '); }
+        out.push_str(text);
+        Ok(())
+    }
+
+    fn push_macro_substitution(
+        &self,
+        out: &mut String,
+        argument: &str,
+        parenthesize: bool,
+        separator: bool,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let separator_len = usize::from(separator && !out.is_empty());
+        let wrapper_len = if parenthesize { 2 } else { 0 };
+        let extra = argument.len().checked_add(wrapper_len).and_then(|n| n.checked_add(separator_len)).ok_or_else(|| {
+            self.budget.resource_diagnostic(span, &BudgetError::overflow("macro substitution length overflow"))
+        })?;
+        // Charge the complete substitution before allocating or writing any
+        // part of it; no temporary format! string is needed.
+        self.budget.charge_expanded_bytes(extra).map_err(|error| self.budget.resource_diagnostic(span, &error))?;
+        self.charge_temporary_macro_bytes(extra, span)?;
+        out.try_reserve_exact(extra).map_err(|_| {
+            self.budget.resource_diagnostic(span, &BudgetError::allocation_failed("cannot grow macro substitution"))
+        })?;
+        if separator && !out.is_empty() { out.push(' '); }
+        if parenthesize { out.push('('); }
+        out.push_str(argument);
+        if parenthesize { out.push(')'); }
+        Ok(())
+    }
+
     fn expand_hygienic_macro(&mut self, mdef: &MacroDef, args_src: &[String]) -> Result<String, Diagnostic> {
+        let span = Span::new(0, 0);
+        let _nesting = self.budget.enter_nesting().map_err(|error| self.budget.resource_diagnostic(span, &error))?;
         self.materialize_prior_hygiene_users()?;
-        self.macro_hygiene_counter += 1;
+        self.macro_hygiene_counter = self.macro_hygiene_counter.checked_add(1).ok_or_else(|| {
+            self.budget.resource_diagnostic(span, &BudgetError::overflow("macro hygiene counter overflow"))
+        })?;
         let hyg_id = self.macro_hygiene_counter;
-        let mut sub_lex = Lexer::new(&mdef.body_src);
+        let mut sub_lex = self.new_lexer(&mdef.body_src);
 
         // First scan: collect internal `let [mut] <name>` bindings for hygiene!
         let mut local_renames: HashMap<String, String> = HashMap::new();
         let mut raw_tokens = Vec::new();
         while sub_lex.peek()?.kind != TokenKind::Eof {
-            raw_tokens.push(sub_lex.next_token()?);
+            let token = sub_lex.next_token()?;
+            self.reserve_macro_vec_slot(&mut raw_tokens, false, span)?;
+            raw_tokens.push(token);
         }
         for i in 0..raw_tokens.len() {
             if raw_tokens[i].kind == TokenKind::Let {
-                let ident_idx = if raw_tokens.get(i + 1).is_some_and(|t| t.kind == TokenKind::Mut) {
-                    i + 2
+                let next = i.checked_add(1).ok_or_else(|| {
+                    self.budget.resource_diagnostic(span, &BudgetError::overflow("macro token index overflow"))
+                })?;
+                let ident_idx = if raw_tokens.get(next).is_some_and(|t| t.kind == TokenKind::Mut) {
+                    next.checked_add(1).ok_or_else(|| {
+                        self.budget.resource_diagnostic(span, &BudgetError::overflow("macro token index overflow"))
+                    })?
                 } else {
-                    i + 1
+                    next
                 };
                 if let Some(Token {
                     kind: TokenKind::Ident(vname),
@@ -2797,28 +3273,31 @@ impl SinglePassCompiler {
             }
         }
 
-        let mut out_parts = Vec::with_capacity(raw_tokens.len() + 4);
+        let mut out = String::new();
         for tok in &raw_tokens {
             if tok.had_newline {
-                out_parts.push("\n".to_string());
+                self.push_macro_text(&mut out, "\n", true, span)?;
             }
             if let TokenKind::Ident(ref id) = tok.kind {
                 if let Some(pos) = mdef.params.iter().position(|p| p == id) {
-                    if mdef.is_expr {
-                        out_parts.push(format!("({})", args_src[pos]));
-                    } else {
-                        out_parts.push(args_src[pos].clone());
-                    }
+                    let argument = args_src.get(pos).ok_or_else(|| {
+                        self.budget.resource_diagnostic(span, &BudgetError::new(
+                            crate::input_budgets::BudgetErrorKind::MacroCaptureBytes,
+                            "macro parameter has no captured argument",
+                        ))
+                    })?;
+                    self.push_macro_substitution(&mut out, argument, mdef.is_expr, true, span)?;
                     continue;
                 }
                 if let Some(hyg_name) = local_renames.get(id) {
-                    out_parts.push(hyg_name.clone());
+                    self.push_macro_text(&mut out, hyg_name, true, span)?;
                     continue;
                 }
             }
-            out_parts.push(Self::token_to_source(&tok.kind));
+            let text = self.token_to_source_checked(&tok.kind, false, span)?;
+            self.push_macro_text(&mut out, &text, true, span)?;
         }
-        Ok(out_parts.join(" "))
+        Ok(out)
     }
 
     fn capture_macro_call_args(&mut self, expected_arity: usize, call_span: Span, mname: &str) -> Result<Vec<String>, Diagnostic> {
@@ -2837,15 +3316,21 @@ impl SinglePassCompiler {
                 }
                 let t = self.lexer.next_token()?;
                 match t.kind {
-                    TokenKind::LParen | TokenKind::LBrace | TokenKind::LBracket => depth += 1,
+                    TokenKind::LParen | TokenKind::LBrace | TokenKind::LBracket => {
+                        self.update_macro_depth(&mut depth, true, call_span)?;
+                    }
                     TokenKind::RParen | TokenKind::RBrace | TokenKind::RBracket => {
-                        depth = depth.saturating_sub(1);
+                        self.update_macro_depth(&mut depth, false, call_span)?;
                     }
                     _ => {}
                 }
-                arg_toks.push(Self::token_to_source(&t.kind));
+                let text = self.token_to_source_checked(&t.kind, true, call_span)?;
+                self.reserve_macro_vec_slot(&mut arg_toks, true, call_span)?;
+                arg_toks.push(text);
             }
-            args.push(arg_toks.join(" "));
+            let arg = self.checked_macro_join(&arg_toks, " ", true, call_span)?;
+            self.reserve_macro_vec_slot(&mut args, true, call_span)?;
+            args.push(arg);
             if self.lexer.peek()?.kind == TokenKind::Comma {
                 self.lexer.next_token()?;
             }
@@ -2870,25 +3355,34 @@ impl SinglePassCompiler {
         spliced: &str,
         out: &mut Vec<SirStmt>,
     ) -> Result<(), Diagnostic> {
-        let saved = std::mem::replace(&mut self.lexer, Lexer::new(spliced));
+        let _budget_guard = self.budget.enter_nesting().map_err(|error| {
+            self.budget.resource_diagnostic(Span::new(0, 0), &error)
+        })?;
+        let saved = std::mem::replace(&mut self.lexer, Lexer::new_shared_with_budget(spliced, self.budget.clone()));
         let res = (|| -> Result<(), Diagnostic> {
             while self.lexer.peek()?.kind != TokenKind::Eof {
                 self.parse_stmt(out)?;
             }
             Ok(())
         })();
+        let res = self.finish_budget(res);
         self.lexer = saved;
         res
     }
 
     fn splice_and_parse_expr(&mut self, spliced: &str) -> Result<ExprOut, Diagnostic> {
-        let saved = std::mem::replace(&mut self.lexer, Lexer::new(spliced));
+        let _budget_guard = self.budget.enter_nesting().map_err(|error| {
+            self.budget.resource_diagnostic(Span::new(0, 0), &error)
+        })?;
+        let saved = std::mem::replace(&mut self.lexer, Lexer::new_shared_with_budget(spliced, self.budget.clone()));
         let res = self.parse_expr();
+        let res = self.finish_budget(res);
         self.lexer = saved;
         res
     }
 
     fn parse_type(&mut self) -> Result<Type, Diagnostic> {
+        let _budget_guard = self.enter_frontend_node()?;
         let tok = self.lexer.next_token()?;
         match tok.kind {
             TokenKind::TyInt => {
@@ -2950,13 +3444,20 @@ impl SinglePassCompiler {
             TokenKind::TyMappedPages => Ok(Type::MappedPages),
             TokenKind::TyDmaBuf => Ok(Type::DmaBuf),
             TokenKind::TyDmaInFlight => Ok(Type::DmaInFlight),
+            TokenKind::TyFutexWord => Ok(Type::ScopedFutexWord),
+            TokenKind::TyFutexParticipant => Ok(Type::ScopedFutexParticipant),
             TokenKind::LBracket => {
                 let elem_ty = self.parse_type()?;
                 self.expect(&TokenKind::Semi, "`;` in array type `[T; N]`")?;
                 let len_expr = self.parse_expr()?;
                 let end = self.expect(&TokenKind::RBracket, "`]`")?;
                 let len = match len_expr.comptime {
-                    Some(ComptimeVal::Int(n)) if n > 0 => n as usize,
+                    Some(ComptimeVal::Int(n)) if n > 0 => usize::try_from(n).map_err(|_| {
+                        self.budget.resource_diagnostic(
+                            tok.span.merge(end.span),
+                            &BudgetError::overflow("array length does not fit usize"),
+                        )
+                    })?,
                     _ => {
                         return Err(Diagnostic::error(
                             "E0107",
@@ -2967,7 +3468,9 @@ impl SinglePassCompiler {
                         .with_fix("write `[int; 16]` or `[int; MY_CONST]` where `MY_CONST > 0`"));
                     }
                 };
-                Ok(Type::Array(Box::new(elem_ty), len))
+                let array_ty = Type::Array(Box::new(elem_ty), len);
+                self.validate_type_layout(&array_ty, tok.span.merge(end.span))?;
+                Ok(array_ty)
             }
             TokenKind::Amp => {
                 let mutable = if self.lexer.peek()?.kind == TokenKind::Mut {
@@ -3046,7 +3549,7 @@ impl SinglePassCompiler {
                         Ok(None) => {}
                     }
                     let mut cands: Vec<&str> =
-                        vec!["int", "float", "f32", "f64", "u8", "u16", "u32", "i32", "u64", "bool", "str", "void", "OwnedBuf", "MappedPages"];
+                        vec!["int", "float", "f32", "f64", "u8", "u16", "u32", "i32", "u64", "bool", "str", "void", "OwnedBuf", "MappedPages", "FutexWord", "FutexParticipant"];
                     for s in &self.structs {
                         cands.push(&s.name);
                     }
@@ -3079,30 +3582,48 @@ impl SinglePassCompiler {
         }
     }
 
-    fn alloc_local(&mut self, name: String, ty: Type) -> usize {
-        let qwords = match &ty {
-            Type::Void => 1,
-            Type::Str | Type::Ref(_) | Type::Slice { .. } => 2,
-            Type::I64x4 | Type::F64x4 => 4,
-            Type::Array(elem, len) => {
-                let total_bytes = elem.byte_size(&self.structs) * len;
-                ((total_bytes + 7) / 8).max(1)
-            }
-            Type::Struct(sname) => self
-                .structs
-                .iter()
-                .find(|s| s.name == *sname)
-                .map(|s| s.fields.len().max(1))
-                .unwrap_or(1),
-            _ => 1,
-        };
+    fn alloc_local(&mut self, name: String, ty: Type) -> Result<usize, Diagnostic> {
+        let qwords = self.local_qword_count(&ty, Span::new(0, 0))?;
         let idx = self.locals.len();
         self.locals.push(LocalSlot {
             name,
             ty,
             qword_count: qwords,
         });
-        idx
+        Ok(idx)
+    }
+
+    fn local_qword_count(&self, ty: &Type, span: Span) -> Result<usize, Diagnostic> {
+        match ty {
+            Type::Void => Ok(1),
+            Type::Str | Type::Ref(_) | Type::Slice { .. } => Ok(2),
+            Type::I64x4 | Type::F64x4 => Ok(4),
+            Type::Array(elem, len) => {
+                let element_bytes = elem
+                    .checked_byte_size(&self.structs, &self.budget)
+                    .map_err(|error| self.budget.resource_diagnostic(span, &error))?;
+                let total_bytes = element_bytes.checked_mul(*len).ok_or_else(|| {
+                    self.budget.resource_diagnostic(span, &BudgetError::overflow("array layout byte-size overflow"))
+                })?;
+                total_bytes
+                    .checked_add(7)
+                    .map(|value| (value / 8).max(1))
+                    .ok_or_else(|| {
+                        self.budget.resource_diagnostic(span, &BudgetError::overflow("array qword-size rounding overflow"))
+                    })
+            }
+            Type::Struct(sname) => {
+                ty.checked_byte_size(&self.structs, &self.budget)
+                    .map_err(|error| self.budget.resource_diagnostic(span, &error))?;
+                Ok(self
+                    .structs
+                    .iter()
+                    .find(|s| s.name == *sname)
+                    .map(|s| s.fields.len().max(1))
+                    .unwrap_or(1))
+            }
+            _ => Ok(1),
+        }
     }
 
     fn parse_device_def(&mut self) -> Result<(), Diagnostic> {
@@ -3320,6 +3841,7 @@ impl SinglePassCompiler {
         &mut self,
         gparams: &[crate::adt_generics::GenericParam],
     ) -> Result<crate::adt_generics::TypePat, Diagnostic> {
+        let _budget_guard = self.enter_frontend_node()?;
         let tok = self.lexer.next_token()?;
         match tok.kind {
             TokenKind::TyInt => {
@@ -3340,6 +3862,8 @@ impl SinglePassCompiler {
             TokenKind::TyVoid => Ok(crate::adt_generics::TypePat::Concrete(Type::Void)),
             TokenKind::TyOwnedBuf => Ok(crate::adt_generics::TypePat::Concrete(Type::OwnedBuf)),
             TokenKind::TyMappedPages => Ok(crate::adt_generics::TypePat::Concrete(Type::MappedPages)),
+            TokenKind::TyFutexWord => Ok(crate::adt_generics::TypePat::Concrete(Type::ScopedFutexWord)),
+            TokenKind::TyFutexParticipant => Ok(crate::adt_generics::TypePat::Concrete(Type::ScopedFutexParticipant)),
             TokenKind::TyDmaBuf => Ok(crate::adt_generics::TypePat::Concrete(Type::DmaBuf)),
             TokenKind::TyDmaInFlight => {
                 Ok(crate::adt_generics::TypePat::Concrete(Type::DmaInFlight))
@@ -4373,7 +4897,7 @@ impl SinglePassCompiler {
                 let argument_start=self.pending_stmts.len();                let a_res = self.parse_expr();
                 self.expected_ty_hint = saved_h;
                 let argument=a_res?;
-                self.sequence_pending_operands(&mut call_args,argument_start);
+                self.sequence_pending_operands(&mut call_args,argument_start)?;
                 call_args.push(argument);
                 if self.lexer.peek()?.kind == TokenKind::Comma {
                     self.lexer.next_token()?;
@@ -4463,7 +4987,7 @@ impl SinglePassCompiler {
                 let argument_start=self.pending_stmts.len();                let a_res = self.parse_expr();
                 self.expected_ty_hint = saved_h;
                 let argument=a_res?;
-                self.sequence_pending_operands(&mut call_args,argument_start);
+                self.sequence_pending_operands(&mut call_args,argument_start)?;
                 call_args.push(argument);
                 idx += 1;
                 if self.lexer.peek()?.kind == TokenKind::Comma {
@@ -4529,7 +5053,7 @@ impl SinglePassCompiler {
                 let argument_start=self.pending_stmts.len();                let a_res = self.parse_expr();
                 self.expected_ty_hint = saved_h;
                 let argument=a_res?;
-                self.sequence_pending_operands(&mut call_args,argument_start);
+                self.sequence_pending_operands(&mut call_args,argument_start)?;
                 call_args.push(argument);
                 if self.lexer.peek()?.kind == TokenKind::Comma {
                     self.lexer.next_token()?;
@@ -4668,7 +5192,7 @@ impl SinglePassCompiler {
             let argument_start=self.pending_stmts.len();            let a_res = self.parse_expr();
             self.expected_ty_hint = saved_h;
             let argument=a_res?;
-            self.sequence_pending_operands(&mut call_args,argument_start);
+            self.sequence_pending_operands(&mut call_args,argument_start)?;
             call_args.push(argument);
             if self.lexer.peek()?.kind == TokenKind::Comma {
                 self.lexer.next_token()?;
@@ -5009,9 +5533,9 @@ impl SinglePassCompiler {
     fn capture_user_template_body(&self, name: &str, scopes: &[HashSet<String>], stack: &mut Vec<String>, budget: &mut usize) -> Option<(usize, HashMap<String, ComptimeVal>, HashSet<String>, HashMap<String, Type>, HashSet<String>, bool)> {
         let UserAtFnDef::Template { params, body_src, is_expr: true } = self.user_at_fns.get(name)? else { return None; };
         if body_src.len() > 8192 || params.len() > 128 { return None; }
-        let mut syntax = crate::lazy_syntax::expression_end(Lexer::new(body_src))?;
+        let mut syntax = crate::lazy_syntax::expression_end(self.new_lexer(body_src))?;
         if !matches!(syntax.peek(), Ok(t) if t.kind == TokenKind::Eof) { return None; }
-        let mut lexer = Lexer::new(body_src);
+        let mut lexer = self.new_lexer(body_src);
         let mut constants = HashMap::new();
         let mut calls = HashSet::new();
         let mut types = HashMap::new();
@@ -5262,7 +5786,7 @@ impl SinglePassCompiler {
         if !matches!(boundary.kind, TokenKind::Comma | TokenKind::RParen) { return false; }
         let source = end.source_slice(first.span.start, boundary.span.start);
         if source.len() > 8192 { return false; }
-        let mut lex = Lexer::new(source);
+        let mut lex = self.new_lexer(source);
         let mut captured = HashMap::new();
         for _ in 0..1024 {
             let Ok(t) = lex.next_token() else { return false; };
@@ -5622,7 +6146,7 @@ impl SinglePassCompiler {
     fn is_type_query_leaf_template(&self, name: &str) -> bool {
         let Some(UserAtFnDef::Template { params, body_src, is_expr: true }) = self.user_at_fns.get(name) else { return false; };
         if body_src.len() > 8192 { return false; }
-        let mut lexer = Lexer::new(body_src);
+        let mut lexer = self.new_lexer(body_src);
         for _ in 0..1024 {
             let Ok(t) = lexer.next_token() else { return false; };
             match t.kind {
@@ -5673,7 +6197,7 @@ impl SinglePassCompiler {
         if body_src.len() > 8192 { return None; }
         stack.push(name.to_owned());
         let result = (|| {
-            let mut lexer = Lexer::new(body_src);
+            let mut lexer = self.new_lexer(body_src);
             for _ in 0..1024 {
                 *budget = budget.checked_sub(1)?;
                 match lexer.next_token().ok()?.kind {
@@ -5705,9 +6229,9 @@ impl SinglePassCompiler {
 
     fn capture_type_query_value_expr(&self, source: &str, params: &[String], scopes: &[HashSet<String>], constants: &mut HashMap<String, ComptimeVal>, calls: &mut HashSet<String>, types: &mut HashMap<String, Type>, value_queries: &mut HashSet<String>, needs_decl_context: &mut bool) -> bool {
         if source.len() > 8192 { return false; }
-        let Some(mut syntax) = crate::lazy_syntax::expression_end(Lexer::new(source)) else { return false; };
+        let Some(mut syntax) = crate::lazy_syntax::expression_end(self.new_lexer(source)) else { return false; };
         if !matches!(syntax.peek(), Ok(t) if t.kind == TokenKind::Eof) { return false; }
-        let mut lexer = Lexer::new(source);
+        let mut lexer = self.new_lexer(source);
         for _ in 0..1024 {
             let Ok(token) = lexer.next_token() else { return false; };
             match token.kind {
@@ -5784,7 +6308,7 @@ impl SinglePassCompiler {
         if depth >= 16 { return false; }
         let Ok(tok) = scan.next_token() else { return false; };
         match tok.kind {
-            TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr | TokenKind::TyVoid | TokenKind::TyOwnedBuf | TokenKind::TyMappedPages => true,
+            TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr | TokenKind::TyVoid | TokenKind::TyOwnedBuf | TokenKind::TyMappedPages | TokenKind::TyFutexWord | TokenKind::TyFutexParticipant => true,
             TokenKind::Ident(n) => {
                 if self.capture_local_width_type(&n, types) { return true; }
                 if self.type_param_env.contains_key(&n) || crate::std_catalog::find_module_defining_type(&n).is_some() { return false; }
@@ -5925,9 +6449,9 @@ impl SinglePassCompiler {
     // richer form falls back to the ordinary frontend.
     fn capture_format_expr(&self, source: &str, scopes: &[HashSet<String>], constants: &mut HashMap<String, ComptimeVal>, calls: &mut HashSet<String>) -> bool {
         if source.len() > 8192 { return false; }
-        let mut syntax = match crate::lazy_syntax::expression_end(Lexer::new(source)) { Some(s) => s, None => return false };
+        let mut syntax = match crate::lazy_syntax::expression_end(self.new_lexer(source)) { Some(s) => s, None => return false };
         if !matches!(syntax.peek(), Ok(t) if t.kind == TokenKind::Eof) { return false; }
-        let mut lexer = Lexer::new(source);
+        let mut lexer = self.new_lexer(source);
         for _ in 0..1024 {
             let token = match lexer.next_token() { Ok(t) => t, Err(_) => return false };
             match token.kind {
@@ -5967,14 +6491,23 @@ impl SinglePassCompiler {
                     TokenKind::Str(s) => s,
                     TokenKind::Ident(n) if !scopes.iter().rev().any(|scope| scope.contains(&n)) => {
                         if !self.capture_scalar_constant(&n, &mut captured) { return false; }
-                        match captured.get(&n) { Some(ComptimeVal::Str(s)) => s.clone(), _ => return false }
+                        match captured.get(&n) {
+                            Some(ComptimeVal::Str(s)) => {
+                                let Some(text) = self.clone_comptime_string_for_scan(s) else { return false; };
+                                text
+                            }
+                            _ => return false,
+                        }
                     }
                     _ => return false,
                 },
                 Err(_) => return false,
             };
             if matches!(name, "fmt" | "print_fmt" | "println_fmt") {
-                let pieces = match crate::comptime_mega::parse_fmt_template(&text) { Ok(p) => p, Err(_) => return false };
+                let pieces = match crate::comptime_mega::parse_fmt_template_with_budget(&text, &self.budget) {
+                    Ok(p) => p,
+                    Err(_) => return false,
+                };
                 for piece in pieces {
                     if let crate::comptime_mega::FmtPiece::Expr(src) = piece {
                         if !self.capture_format_expr(&src, scopes, &mut captured, &mut captured_calls) { return false; }
@@ -6127,17 +6660,21 @@ impl SinglePassCompiler {
                     TokenKind::LBrace | TokenKind::RBrace | TokenKind::LBracket | TokenKind::RBracket => return false,
                     _ => {},
                 }
-                pieces.push(Self::token_to_source(&token.kind));
+                if self.reserve_macro_vec_slot(&mut pieces, true, Span::new(0, 0)).is_err() { return false; }
+                let Some(text) = self.token_to_source_for_scan(&token.kind, true) else { return false; };
+                pieces.push(text);
             }
             if pieces.is_empty() { return false; }
-            args.push(pieces.join(" "));
+            let Some(arg) = self.checked_macro_join(&pieces, " ", true, Span::new(0, 0)).ok() else { return false; };
+            if self.reserve_macro_vec_slot(&mut args, true, Span::new(0, 0)).is_err() { return false; }
+            args.push(arg);
             if matches!(call.peek(), Ok(t) if t.kind == TokenKind::Comma) { if call.next_token().is_err() { return false; } }
             else { break; }
         }
         if args.len() != params.len() || !matches!(call.next_token(), Ok(t) if t.kind == TokenKind::RParen) { return false; }
         let Ok(boundary) = call.peek() else { return false; };
         if !boundary.had_newline && !matches!(boundary.kind, TokenKind::Semi | TokenKind::RBrace) { return false; }
-        let mut body = Lexer::new(body_src);
+        let mut body = self.new_lexer(body_src);
         let mut raw = Vec::new();
         let mut closed = false;
         for _ in 0..1024 {
@@ -6192,15 +6729,18 @@ impl SinglePassCompiler {
             let piece = match token.kind {
                 TokenKind::Ident(ref n) if params.contains(n) => args[params.iter().position(|p| p == n).unwrap()].clone(),
                 TokenKind::Ident(ref n) if renamed.contains_key(n) => renamed[n].clone(),
-                other => Self::token_to_source(&other),
+                other => {
+                    let Some(text) = self.token_to_source_for_scan(&other, false) else { return false; };
+                    text
+                },
             };
             expanded_bytes = match expanded_bytes.checked_add(piece.len() + 2) { Some(n) if n <= 32768 => n, _ => return false };
             pieces.push(piece);
         }
-        let expanded = pieces.join(" ");
-        let Some(mut syntax) = crate::lazy_syntax::body_end(Lexer::new(&expanded)) else { return false; };
+        let Some(expanded) = self.checked_macro_join(&pieces, " ", false, Span::new(0, 0)).ok() else { return false; };
+        let Some(mut syntax) = crate::lazy_syntax::body_end(self.new_lexer(&expanded)) else { return false; };
         if !matches!(syntax.peek(), Ok(t) if t.kind == TokenKind::Eof) { return false; }
-        let mut lexer = Lexer::new(&expanded);
+        let mut lexer = self.new_lexer(&expanded);
         let mut template_scopes = scopes.to_vec();
         let mut refs = DeferredScalarRefs {
             calls: HashSet::new(), constants: HashMap::new(), local_types: HashMap::new(),
@@ -6355,7 +6895,7 @@ impl SinglePassCompiler {
         if boundary.kind != TokenKind::LBrace { return false; }
         let condition = end.source_slice(start, boundary.span.start);
         // A trailing bare name can later become a struct-literal prefix.
-        if Self::scalar_source_may_end_in_bare_name(condition) { return false; }
+        if self.scalar_source_may_end_in_bare_name(condition) { return false; }
         if !self.capture_assignment_template_expr(condition, scopes, &mut refs.constants, &mut refs.calls, &mut refs.local_types, &mut refs.value_query_names, &mut refs.needs_decl_context) { return false; }
         *lexer = end;
         if !self.capture_statement_template_block(lexer, scopes, renamed, refs, state, depth) { return false; }
@@ -6368,8 +6908,8 @@ impl SinglePassCompiler {
         true
     }
 
-    fn scalar_source_may_end_in_bare_name(source: &str) -> bool {
-        let mut lexer = Lexer::new(source);
+    fn scalar_source_may_end_in_bare_name(&self, source: &str) -> bool {
+        let mut lexer = self.new_lexer(source);
         let mut last = None;
         for _ in 0..1024 {
             let Ok(t) = lexer.next_token() else { return true; };
@@ -6395,7 +6935,7 @@ impl SinglePassCompiler {
                 if !matches!(boundary.kind, TokenKind::DotDot | TokenKind::DotDotEq) { return false; }
             } else if boundary.kind != TokenKind::LBrace { return false; }
             let source = end.source_slice(start, boundary.span.start);
-            if bound == 1 && Self::scalar_source_may_end_in_bare_name(source) { return false; }
+            if bound == 1 && self.scalar_source_may_end_in_bare_name(source) { return false; }
             if !self.capture_assignment_template_expr(source, scopes, &mut refs.constants, &mut refs.calls, &mut refs.local_types, &mut refs.value_query_names, &mut refs.needs_decl_context) { return false; }
             *lexer = end;
             if bound == 0 && lexer.next_token().is_err() { return false; }
@@ -6414,9 +6954,9 @@ impl SinglePassCompiler {
     // Keep this opt-in: other users of the template scanner have their own
     // ownership and declaration-time preflight restrictions.
     fn capture_assignment_template_expr_inner(&self, source: &str, scopes: &[HashSet<String>], constants: &mut HashMap<String, ComptimeVal>, calls: &mut HashSet<String>, types: &mut HashMap<String, Type>, value_queries: &mut HashSet<String>, needs_decl_context: &mut bool, projection_aggregates: bool) -> bool {
-        let Some(mut syntax) = crate::lazy_syntax::expression_end(Lexer::new(source)) else { return false; };
+        let Some(mut syntax) = crate::lazy_syntax::expression_end(self.new_lexer(source)) else { return false; };
         if !matches!(syntax.peek(), Ok(t) if t.kind == TokenKind::Eof) { return false; }
-        let mut lexer = Lexer::new(source);
+        let mut lexer = self.new_lexer(source);
         for _ in 0..1024 {
             let Ok(token) = lexer.next_token() else { return false; };
             match token.kind {
@@ -6591,7 +7131,8 @@ impl SinglePassCompiler {
         if name == "None" { return false; }
         match self.consts.get(name) {
             Some(value @ (ComptimeVal::Int(_) | ComptimeVal::FloatBits(_) | ComptimeVal::Bool(_) | ComptimeVal::Str(_))) => {
-                captured.insert(name.to_owned(), value.clone());
+                let Some(value) = self.clone_comptime_value_for_scan(value) else { return false; };
+                captured.insert(name.to_owned(), value);
                 true
             }
             _ => false,
@@ -6620,7 +7161,7 @@ impl SinglePassCompiler {
         if depth >= 16 { return false; }
         let Ok(tok) = scan.next_token() else { return false; };
         match tok.kind {
-            TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr | TokenKind::TyOwnedBuf | TokenKind::TyMappedPages => true,
+            TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr | TokenKind::TyOwnedBuf | TokenKind::TyMappedPages | TokenKind::TyFutexWord | TokenKind::TyFutexParticipant => true,
             TokenKind::Ident(name) => {
                 if self.capture_local_width_type(&name, types) { return true; }
                 let ty = Type::Struct(name.clone());
@@ -6880,7 +7421,8 @@ impl SinglePassCompiler {
         let TokenKind::Ident(name) = token.kind else { return false; };
         if name == "None" || scopes.iter().rev().any(|scope| scope.contains(&name)) { return false; }
         let Some(value @ ComptimeVal::Array(_)) = self.consts.get(&name) else { return false; };
-        constants.insert(name, value.clone());
+        let Some(value) = self.clone_comptime_value_for_scan(value) else { return false; };
+        constants.insert(name, value);
         scan.restore_cursor(look.save_cursor());
         true
     }
@@ -6980,8 +7522,8 @@ impl SinglePassCompiler {
     // A directly marked parameter lowers to Var, and an independently
     // validated typed runtime call lowers to Call (or an aggregate result
     // slot), never a literal Int. Grouping does not change that property.
-    fn runtime_marker_is_direct_value(source: &str, marker: &str) -> bool {
-        let mut scan = Lexer::new(source);
+    fn runtime_marker_is_direct_value(&self, source: &str, marker: &str) -> bool {
+        let mut scan = self.new_lexer(source);
         let mut parens = 0usize;
         loop {
             match scan.peek() {
@@ -7006,11 +7548,11 @@ impl SinglePassCompiler {
         if depth >= 32 { return false; }
         let Some(left) = budget.checked_sub(1) else { return false; };
         *budget = left;
-        if Self::runtime_marker_is_direct_value(source, marker) { return true; }
+        if self.runtime_marker_is_direct_value(source, marker) { return true; }
         // Arithmetic, comparisons and short-circuit binary operators emit
         // Binary/FloatBin/Var (or a string equality call) when not comptime;
         // the parser does not simplify them to an integer literal here.
-        let mut operators = Lexer::new(source);
+        let mut operators = self.new_lexer(source);
         let mut nesting = 0usize;
         let mut previous_ends_operand = false;
         for _ in 0..1024 {
@@ -7032,7 +7574,7 @@ impl SinglePassCompiler {
             previous_ends_operand = matches!(token.kind, TokenKind::Int(_) | TokenKind::FloatBits(_) | TokenKind::Str(_)
                 | TokenKind::Ident(_) | TokenKind::True | TokenKind::False | TokenKind::RParen | TokenKind::RBracket);
         }
-        let mut scan = Lexer::new(source);
+        let mut scan = self.new_lexer(source);
         let Ok(token) = scan.next_token() else { return false; };
         match token.kind {
             TokenKind::Minus | TokenKind::Not | TokenKind::Tilde =>
@@ -7065,7 +7607,7 @@ impl SinglePassCompiler {
                 // A runtime condition constructs Select itself; a comptime
                 // condition returns one branch unchanged, including its SIR.
                 if args[0].contains(marker) && self.runtime_marker_flows_through_calls(&args[0], marker, depth + 1, budget) { return true; }
-                let mut condition = Lexer::new(&args[0]);
+                let mut condition = self.new_lexer(&args[0]);
                 let selected = match (condition.next_token(), condition.next_token()) {
                     (Ok(t), Ok(end)) if end.kind == TokenKind::Eof => match t.kind {
                         TokenKind::True => Some(1), TokenKind::False => Some(2), _ => None,
@@ -7101,7 +7643,7 @@ impl SinglePassCompiler {
         // top-level operator and recursively prove either operand. This is
         // deliberately syntax-only: calls, @select and other subexpressions
         // must still prove their own result runtime.
-        let mut operators = Lexer::new(source);
+        let mut operators = self.new_lexer(source);
         let mut parens = 0usize;
         let mut brackets = 0usize;
         let mut previous_ends_operand = false;
@@ -7132,7 +7674,7 @@ impl SinglePassCompiler {
                 | TokenKind::Ident(_) | TokenKind::True | TokenKind::False | TokenKind::RParen | TokenKind::RBracket);
         }
         if !finished || parens != 0 || brackets != 0 { return false; }
-        let mut scan = Lexer::new(source);
+        let mut scan = self.new_lexer(source);
         let Ok(first) = scan.next_token() else { return false; };
         match first.kind {
             TokenKind::Minus | TokenKind::Not | TokenKind::Tilde => {
@@ -7212,7 +7754,7 @@ impl SinglePassCompiler {
                     if !matches!(boundary.kind, TokenKind::Comma | TokenKind::RParen) { return false; }
                     let arg = end.source_slice(start, boundary.span.start);
                     if is_select && i == 0 {
-                        let mut literal = Lexer::new(arg);
+                        let mut literal = self.new_lexer(arg);
                         select_literal = match (literal.next_token(), literal.next_token()) {
                             (Ok(t), Ok(end)) if end.kind == TokenKind::Eof => match t.kind {
                                 TokenKind::True => Some(true),
@@ -7252,7 +7794,7 @@ impl SinglePassCompiler {
     // remaining bindings. Only known scalar calls and numeric intrinsics may
     // surround a typed call; other constructs may reinterpret their arguments.
     fn capture_composed_typed_argument(&self, source: &str, params: &[(String, Type, usize)], locals: &[String], refs: &mut DeferredScalarRefs, remaining: &mut usize, depth: usize, max_depth: usize) -> Option<bool> {
-        let mut scan = Lexer::new(source);
+        let mut scan = self.new_lexer(source);
         let mut unsafe_parens = Vec::new();
         let mut previous_call_is_safe = None;
         const RUNTIME_MARKER: &str = "__golda_runtime_proof_marker_2147483647";
@@ -7366,7 +7908,7 @@ impl SinglePassCompiler {
                 // Accept literal integers and booleans or a captured scalar
                 // constant that cannot be shadowed by a parameter or local.
                 // Do not interpret expressions or interpolated strings.
-                let mut literal = Lexer::new(source);
+                let mut literal = self.new_lexer(source);
                 let value = match literal.next_token().ok()?.kind {
                     TokenKind::Int(v) => crate::futamura::StaticVal::Int(v),
                     TokenKind::True => crate::futamura::StaticVal::Bool(true),
@@ -7374,7 +7916,7 @@ impl SinglePassCompiler {
                     TokenKind::Ident(ref name) if self.deferred_constants.is_none()
                         && !params.iter().any(|(p, _, _)| p == name) && !locals.contains(name)
                         && self.capture_scalar_constant(name, &mut refs.constants) =>
-                        Self::comptime_to_static_val(refs.constants.get(name)?)?,
+                        self.comptime_to_static_val_for_scan(refs.constants.get(name)?)?,
                     TokenKind::Minus => match literal.next_token().ok()?.kind {
                         TokenKind::Int(v) => crate::futamura::StaticVal::Int(v.checked_neg()?),
                         _ => return None,
@@ -7389,7 +7931,7 @@ impl SinglePassCompiler {
             // Some intrinsics produce comptime results even from runtime input.
             // Capture the expression, and prove runtime only through audited
             // operations that preserve non-comptime values.
-            let mut probe = Lexer::new(source);
+            let mut probe = self.new_lexer(source);
             let mut has_intrinsic = false;
             let mut probe_finished = false;
             for _ in 0..1024 {
@@ -7408,7 +7950,7 @@ impl SinglePassCompiler {
                 *scan = end;
                 continue;
             }
-            let mut expr = Lexer::new(source);
+            let mut expr = self.new_lexer(source);
             let mut finished = false;
             for _ in 0..1024 {
                 match expr.next_token().ok()?.kind {
@@ -7506,7 +8048,7 @@ impl SinglePassCompiler {
     // initializers and final returns. Its lexer is always restored on failure.
     fn capture_typed_prefix_expression(&mut self, source: &str, params: &[(String, Type, usize)], locals: &[String], max_depth: usize) -> Option<DeferredScalarRefs> {
         if !source.contains('@') { return None; }
-        let mut lexer = Lexer::new(source);
+        let mut lexer = self.new_lexer(source);
         let mut has_typed = false;
         let mut finished = false;
         for _ in 0..1024 {
@@ -7520,7 +8062,7 @@ impl SinglePassCompiler {
         }
         if !finished || !has_typed { return None; }
         let fake = format!("{{ return {source} }}");
-        let original = std::mem::replace(&mut self.lexer, Lexer::new(&fake));
+        let original = std::mem::replace(&mut self.lexer, Lexer::new_shared_with_budget(&fake, self.budget.clone()));
         let result = self.skip_existing_typed_runtime_body(params, locals, max_depth);
         self.lexer = original;
         result
@@ -7568,10 +8110,13 @@ impl SinglePassCompiler {
                     TokenKind::Eof | TokenKind::LBrace | TokenKind::RBrace | TokenKind::LBracket | TokenKind::RBracket => return None,
                     _ => {},
                 }
-                parts.push(Self::token_to_source(&token.kind));
+                self.reserve_macro_vec_slot(&mut parts, true, Span::new(0, 0)).ok()?;
+                parts.push(self.token_to_source_for_scan(&token.kind, true)?);
             }
             if parts.is_empty() { return None; }
-            args.push(parts.join(" "));
+            let arg = self.checked_macro_join(&parts, " ", true, Span::new(0, 0)).ok()?;
+            self.reserve_macro_vec_slot(&mut args, true, Span::new(0, 0)).ok()?;
+            args.push(arg);
             if args.len() > template_params.len() { return None; }
             if matches!(call.peek(), Ok(t) if t.kind == TokenKind::Comma) { call.next_token().ok()?; }
             else { break; }
@@ -7579,7 +8124,7 @@ impl SinglePassCompiler {
         if args.len() != template_params.len() || call.next_token().ok()?.kind != TokenKind::RParen { return None; }
         let boundary = call.peek().ok()?.clone();
         if !boundary.had_newline && !matches!(boundary.kind, TokenKind::Semi | TokenKind::RBrace) { return None; }
-        let mut body = Lexer::new(&body_src);
+        let mut body = self.new_lexer(&body_src);
         let mut pieces = Vec::new();
         let mut expanded_bytes = 0usize;
         let mut closed = false;
@@ -7595,7 +8140,7 @@ impl SinglePassCompiler {
             }
             let piece = match &token.kind {
                 TokenKind::Ident(n) if template_params.contains(n) => args[template_params.iter().position(|p| p == n)?].clone(),
-                _ => Self::token_to_source(&token.kind),
+                _ => self.token_to_source_for_scan(&token.kind, false)?,
             };
             expanded_bytes = expanded_bytes.checked_add(piece.len() + 1)?;
             state.byte_budget = state.byte_budget.checked_sub(piece.len() + 1)?;
@@ -7603,9 +8148,9 @@ impl SinglePassCompiler {
             pieces.push(piece);
         }
         if !closed { return None; }
-        let expanded = pieces.join(" ");
+        let expanded = self.checked_macro_join(&pieces, " ", false, Span::new(0, 0)).ok()?;
         if expanded.len() > 32768 { return None; }
-        let mut lex = Lexer::new(&expanded);
+        let mut lex = self.new_lexer(&expanded);
         if lex.next_token().ok()?.kind != TokenKind::LBrace { return None; }
         let mut refs = DeferredScalarRefs { calls: HashSet::new(), constants: HashMap::new(), local_types: HashMap::new(), value_query_names: HashSet::new(), needs_decl_context: false };
         let mut captured = false;
@@ -7652,7 +8197,7 @@ impl SinglePassCompiler {
                         // A failed typed-call proof must never fall through to
                         // the more general scanner (which can consume whole
                         // intrinsic arguments for reflection and type queries).
-                        let mut probe = Lexer::new(source);
+                        let mut probe = self.new_lexer(source);
                         let mut finished = false;
                         for _ in 0..1024 {
                             match probe.next_token().ok()?.kind {
@@ -7811,7 +8356,7 @@ impl SinglePassCompiler {
                 if let Some(found) = self.capture_typed_prefix_expression(&source, params, &previous_locals, 16) {
                     // A trailing bare name before `{` can later resolve as a
                     // struct literal; masking it must not hide that ambiguity.
-                    if unsafe_scope || ranges.len() >= 16 || (index + 1 == bounds && Self::scalar_source_may_end_in_bare_name(&source)) { return None; }
+                    if unsafe_scope || ranges.len() >= 16 || (index + 1 == bounds && self.scalar_source_may_end_in_bare_name(&source)) { return None; }
                     ranges.push((first.span.start, boundary.span.start));
                     refs.calls.extend(found.calls);
                     refs.constants.extend(found.constants);
@@ -7857,7 +8402,7 @@ impl SinglePassCompiler {
             segment = hi;
         }
         masked.push_str(self.lexer.source_slice(segment, end));
-        let original = std::mem::replace(&mut self.lexer, Lexer::new(&masked));
+        let original = std::mem::replace(&mut self.lexer, Lexer::new_shared_with_budget(&masked, self.budget.clone()));
         let remaining_refs = self.skip_scalar_body_general(params);
         self.lexer = original;
         let other = remaining_refs?;
@@ -7875,12 +8420,12 @@ impl SinglePassCompiler {
     // or have effects while being parsed and require the normal eager path.
     fn first_typed_helper_is_context_safe(&self, params: &[(String, String, bool)], ret: &Option<String>, body: &str) -> bool {
         let primitive = |src: &str| {
-            let mut lexer = Lexer::new(src);
+            let mut lexer = self.new_lexer(src);
             matches!(lexer.next_token(), Ok(t) if matches!(t.kind, TokenKind::TyInt | TokenKind::TyFloat | TokenKind::TyBool | TokenKind::TyStr))
                 && matches!(lexer.next_token(), Ok(t) if t.kind == TokenKind::Eof)
         };
         if !params.iter().all(|(_, ty, _)| primitive(ty)) || !ret.as_ref().is_some_and(|ty| primitive(ty)) { return false; }
-        let mut scan = Lexer::new(body);
+        let mut scan = self.new_lexer(body);
         if !matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::LBrace)
             || !matches!(scan.next_token(), Ok(t) if t.kind == TokenKind::Return) { return false; }
         let mut end = match crate::lazy_syntax::expression_end(scan.clone()) { Some(end) => end, None => return false };
@@ -8339,7 +8884,7 @@ impl SinglePassCompiler {
     // Macro and generated-helper names share a counter. Detect any deferred
     // body that could advance it; uncertainty is conservatively treated as use.
     fn source_may_use_hygiene(&self, source: &str, budget: &mut usize) -> bool {
-        let mut lexer = Lexer::new(source);
+        let mut lexer = self.new_lexer(source);
         loop {
             let Some(remaining) = budget.checked_sub(1) else { return true; };
             *budget = remaining;
@@ -8359,7 +8904,7 @@ impl SinglePassCompiler {
     // deferred generator can be skipped until a later observer/generator needs
     // the state, then earlier generators are materialized in source order.
     fn source_may_use_futamura(&self, source: &str, budget: &mut usize) -> bool {
-        let mut lexer = Lexer::new(source);
+        let mut lexer = self.new_lexer(source);
         loop {
             let Some(remaining) = budget.checked_sub(1) else { return true; };
             *budget = remaining;
@@ -8595,11 +9140,11 @@ impl SinglePassCompiler {
                 let mut field_vars = Vec::with_capacity(sdef_fields.len());
                 for (fi, (_, fty)) in sdef_fields.iter().enumerate() {
                     let fp_name = format!("__p_{pname}_{fi}");
-                    let fp_slot = self.alloc_local(fp_name.clone(), fty.clone());
+                    let fp_slot = self.alloc_local(fp_name.clone(), fty.clone())?;
                     sir_params.push((fp_name, fty.clone(), fp_slot));
                     field_vars.push(SirExpr::Var(fp_slot));
                 }
-                let slot = self.alloc_local(pname.clone(), pty.clone());
+                let slot = self.alloc_local(pname.clone(), pty.clone())?;
                 struct_param_prologue.push(SirStmt::Let {
                     slot,
                     init: SirExpr::StructLit {
@@ -8621,7 +9166,7 @@ impl SinglePassCompiler {
                 params.push((pname, pty));
                 comptime_params.push(is_ct_param);
             } else {
-                let slot = self.alloc_local(pname.clone(), pty.clone());
+                let slot = self.alloc_local(pname.clone(), pty.clone())?;
                 let ownership = self.ownership_for_type(&pty, pspan);
                 self.scopes.push(VarBinding {
                     name: pname.clone(),
@@ -8654,7 +9199,7 @@ impl SinglePassCompiler {
         let sret_slot_opt = if matches!(ret_ty, Type::Struct(_)) {
             let Type::Struct(ref name)=ret_ty else{unreachable!()};
             let sret_ty = Type::Sret(name.clone());
-            let sret_slot = self.alloc_local("__sret".to_string(), sret_ty.clone());
+            let sret_slot = self.alloc_local("__sret".to_string(), sret_ty.clone())?;
             sir_params.push(("__sret".to_string(), sret_ty, sret_slot));
             Some(sret_slot)
         } else {
@@ -8678,7 +9223,7 @@ impl SinglePassCompiler {
             let is_req = ctok.kind == TokenKind::Requires;
             let mut pushed_result = false;
             if !is_req && !matches!(ret_ty, Type::Void) {
-                let res_slot = self.alloc_local("__contract_result".to_string(), ret_ty.clone());
+                let res_slot = self.alloc_local("__contract_result".to_string(), ret_ty.clone())?;
                 slot_names.insert(res_slot, "result".to_string());
                 self.scopes.push(VarBinding {
                     name: "result".to_string(),
@@ -9231,7 +9776,7 @@ impl SinglePassCompiler {
         self.in_defer_depth += 1;
         let mut dry_stmts = Vec::new();
         let check_res = if body_src.trim_start().starts_with('{') {
-            let saved_lex = std::mem::replace(&mut self.lexer, Lexer::new(&body_src));
+            let saved_lex = std::mem::replace(&mut self.lexer, Lexer::new_shared_with_budget(&body_src, self.budget.clone()));
             let r = self.parse_block(true).map(|_| ());
             self.lexer = saved_lex;
             r
@@ -9268,7 +9813,7 @@ impl SinglePassCompiler {
         let saved_pending = std::mem::take(&mut self.pending_stmts);
         self.in_defer_depth += 1;
         let res = if entry.body_src.trim_start().starts_with('{') {
-            let saved_lex = std::mem::replace(&mut self.lexer, Lexer::new(&entry.body_src));
+            let saved_lex = std::mem::replace(&mut self.lexer, Lexer::new_shared_with_budget(&entry.body_src, self.budget.clone()));
             let r = self.parse_block(true);
             self.lexer = saved_lex;
             r.map(|blk| out.extend(blk))
@@ -9365,12 +9910,12 @@ impl SinglePassCompiler {
         expr: SirExpr,
         ty: &Type,
         stmts_out: &mut Vec<SirStmt>,
-    ) -> usize {
+    ) -> Result<usize, Diagnostic> {
         if let SirExpr::Var(s) = expr {
-            return s;
+            return Ok(s);
         }
         let tainted = Self::expr_uses_local_frame_slice(&expr, &self.local_slice_tainted_slots);
-        let slot = self.alloc_local("__agg_tmp".to_string(), ty.clone());
+        let slot = self.alloc_local("__agg_tmp".to_string(), ty.clone())?;
         if tainted {
             self.local_slice_tainted_slots.insert(slot);
         }
@@ -9379,7 +9924,7 @@ impl SinglePassCompiler {
             other => other,
         };
         stmts_out.push(SirStmt::Let { slot, init: fixed });
-        slot
+        Ok(slot)
     }
 
     fn extract_value_leaf_exprs(
@@ -9387,11 +9932,11 @@ impl SinglePassCompiler {
         expr: SirExpr,
         ty: &Type,
         stmts_out: &mut Vec<SirStmt>,
-    ) -> Vec<SirExpr> {
-        match ty {
+    ) -> Result<Vec<SirExpr>, Diagnostic> {
+        let leaves = match ty {
             Type::Struct(sname) => {
                 if let SirExpr::StructLit { fields, .. } = expr {
-                    return fields;
+                    return Ok(fields);
                 }
                 let n = self
                     .structs
@@ -9399,7 +9944,7 @@ impl SinglePassCompiler {
                     .find(|s| s.name == *sname)
                     .map(|s| s.fields.len())
                     .unwrap_or(1);
-                let base_slot = self.spill_struct_expr_to_slot(expr, ty, stmts_out);
+                let base_slot = self.spill_struct_expr_to_slot(expr, ty, stmts_out)?;
                 (0..n)
                     .map(|i| SirExpr::FieldLoad {
                         base_slot,
@@ -9414,12 +9959,12 @@ impl SinglePassCompiler {
                 } = expr
                 {
                     if args.len() == 2 {
-                        return args;
+                        return Ok(args);
                     }
-                    return vec![SirExpr::Int(0), SirExpr::Int(0)];
+                    return Ok(vec![SirExpr::Int(0), SirExpr::Int(0)]);
                 }
                 if matches!(expr, SirExpr::Var(_) | SirExpr::StrId(_)) {
-                    return vec![
+                    return Ok(vec![
                         SirExpr::StdCall {
                             func: StdFn::FatPtrRawPtr,
                             args: vec![expr.clone()],
@@ -9428,11 +9973,11 @@ impl SinglePassCompiler {
                             func: StdFn::FatPtrRawLen,
                             args: vec![expr],
                         },
-                    ];
+                    ]);
                 }
                 let tainted =
                     Self::expr_uses_local_frame_slice(&expr, &self.local_slice_tainted_slots);
-                let tmp = self.alloc_local("__fat_val".to_string(), ty.clone());
+                let tmp = self.alloc_local("__fat_val".to_string(), ty.clone())?;
                 if tainted {
                     self.local_slice_tainted_slots.insert(tmp);
                 }
@@ -9460,10 +10005,10 @@ impl SinglePassCompiler {
                             Type::Struct(_) | Type::Array(_, _) | Type::Str | Type::Ref(_) | Type::Slice { .. }
                         ) =>
                     {
-                        return elems;
+                        return Ok(elems);
                     }
                     other => {
-                        let tmp = self.alloc_local("__arr_val".to_string(), ty.clone());
+                        let tmp = self.alloc_local("__arr_val".to_string(), ty.clone())?;
                         let fixed = match other {
                             SirExpr::ArrayLit { elems, .. } => {
                                 SirExpr::ArrayLit { slot: tmp, elems }
@@ -9482,7 +10027,7 @@ impl SinglePassCompiler {
                         tmp
                     }
                 };
-                let elem_sz = elem.byte_size(&self.structs).max(1);
+                let elem_sz = self.checked_byte_size(elem)?.max(1);
                 (0..*len)
                     .map(|i| SirExpr::Index {
                         base_slot,
@@ -9492,7 +10037,8 @@ impl SinglePassCompiler {
                     .collect()
             }
             _ => vec![Self::wrap_sir_to_type(expr, ty)],
-        }
+        };
+        Ok(leaves)
     }
 
     fn parse_block(&mut self, push_new_scope: bool) -> Result<Vec<SirStmt>, Diagnostic> {
@@ -9548,6 +10094,10 @@ impl SinglePassCompiler {
     }
 
     fn parse_stmt(&mut self, out: &mut Vec<SirStmt>) -> Result<(), Diagnostic> {
+        // A statement guard stays alive while nested blocks, match arms and
+        // else-if chains recurse.  Sequential statements do not accumulate
+        // depth because this guard is dropped on return.
+        let _budget_guard = self.enter_frontend_node()?;
         let peek = self.lexer.peek()?.clone();
         match peek.kind {
             TokenKind::Intrinsic(ref n) if n == "fn" => self.parse_user_at_fn_top(),
@@ -9657,7 +10207,7 @@ impl SinglePassCompiler {
                 if self.is_linear_type(&declared_ty) {
                     self.consume_linear_expr(&init.sir, &declared_ty, name_span)?;
                 }
-                let slot = self.alloc_local(name.clone(), declared_ty.clone());
+                let slot = self.alloc_local(name.clone(), declared_ty.clone())?;
                 let init_tainted = self.type_contains_slice(&declared_ty)
                     && Self::expr_uses_local_frame_slice(&init.sir, &self.local_slice_tainted_slots);
                 if init_tainted {
@@ -9742,19 +10292,22 @@ impl SinglePassCompiler {
                 let init_res = self.parse_expr();
                 self.in_comptime_eval = prev_ct;
                 let init = init_res?;
-                let cval = init.comptime.clone().ok_or_else(|| {
-                    Diagnostic::error(
-                        "E0402",
-                        format!("`const {name}` requires a compile-time constant expression"),
-                        span,
-                        "not known at compile time",
-                    )
-                    .with_fix(format!("use `let {name} = ...` for runtime values"))
-                })?;
+                let cval = match init.comptime.as_ref() {
+                    Some(value) => self.clone_comptime_value(value, span)?,
+                    None => {
+                        return Err(Diagnostic::error(
+                            "E0402",
+                            format!("`const {name}` requires a compile-time constant expression"),
+                            span,
+                            "not known at compile time",
+                        )
+                        .with_fix(format!("use `let {name} = ...` for runtime values")));
+                    }
+                };
                 if let Some(ref decl) = explicit_ty {
                     self.verify_type_compat(decl, &init.ty, span, &name)?;
                 }
-                let slot = self.alloc_local(name.clone(), init.ty.clone());
+                let slot = self.alloc_local(name.clone(), init.ty.clone())?;
                 self.scopes.push(VarBinding {
                     name,
                     slot,
@@ -9858,7 +10411,7 @@ impl SinglePassCompiler {
                     if let Some(sret_slot) = self.current_sret_slot {
                         // Evaluate/spill struct return BEFORE running `defer`/`errdefer`!
                         let leaf_exprs = if !self.defers.is_empty() {
-                            let tmp_s = self.spill_struct_expr_to_slot(val.sir, &expected, out);
+                            let tmp_s = self.spill_struct_expr_to_slot(val.sir, &expected, out)?;
                             let n = match &expected {
                                 Type::Struct(sn) => self
                                     .structs
@@ -9875,7 +10428,7 @@ impl SinglePassCompiler {
                                 })
                                 .collect::<Vec<_>>()
                         } else {
-                            self.extract_value_leaf_exprs(val.sir, &expected, out)
+                            self.extract_value_leaf_exprs(val.sir, &expected, out)?
                         };
 
                         let err_tag_opt = match &expected {
@@ -9956,7 +10509,7 @@ impl SinglePassCompiler {
                         }
                         out.push(SirStmt::Return(Some(SirExpr::Int(0))));
                     } else if !self.defers.is_empty() {
-                        let ret_tmp = self.alloc_local("__ret_val".to_string(), expected);
+                        let ret_tmp = self.alloc_local("__ret_val".to_string(), expected)?;
                         out.push(SirStmt::Let {
                             slot: ret_tmp,
                             init: val.sir,
@@ -10195,7 +10748,7 @@ impl SinglePassCompiler {
                 }
                 self.expect(&TokenKind::Eq, "`=`")?;
                 let init = self.parse_expr()?;
-                let cval = init.comptime.clone().ok_or_else(|| {
+                let cval_ref = init.comptime.as_ref().ok_or_else(|| {
                     Diagnostic::error(
                         "E0402",
                         format!("`comptime {name}` expression could not be evaluated at compile time"),
@@ -10203,7 +10756,13 @@ impl SinglePassCompiler {
                         "depends on runtime state",
                     )
                 })?;
-                let slot = self.alloc_local(name.clone(), init.ty.clone());
+                let declared_ty = cval_ref
+                    .to_type_with_budget(&self.budget)
+                    .map_err(|error| {
+                        self.budget.resource_diagnostic(span, &error)
+                    })?;
+                let cval = self.clone_comptime_value(cval_ref, span)?;
+                let slot = self.alloc_local(name.clone(), init.ty.clone())?;
                 let mut sir = init.sir;
                 if let SirExpr::ArrayLit { slot: s, .. } = &mut sir {
                     *s = slot;
@@ -10212,7 +10771,7 @@ impl SinglePassCompiler {
                     name,
                     slot,
                     ty: init.ty,
-                    declared_ty: cval.to_type(),
+                    declared_ty,
                     mutable: false,
                     is_loop_induction: false,
                     ownership: Ownership::Copyable,
@@ -10227,11 +10786,13 @@ impl SinglePassCompiler {
     }
 
     fn capture_brace_block_source(&mut self) -> Result<String, Diagnostic> {
-        self.expect(&TokenKind::LBrace, "`{`")?;
+        let open = self.expect(&TokenKind::LBrace, "`{`")?;
         let mut toks = Vec::new();
         let mut depth = 1usize;
+        let mut end_span = open.span;
         while depth > 0 {
             let t = self.lexer.next_token()?;
+            end_span = t.span;
             if t.kind == TokenKind::Eof {
                 return Err(Diagnostic::error(
                     "E0009",
@@ -10241,23 +10802,27 @@ impl SinglePassCompiler {
                 ));
             }
             if t.had_newline {
-                toks.push("\n".to_string());
+                self.push_macro_source_part(&mut toks, "\n", true, open.span)?;
             }
             match t.kind {
                 TokenKind::LBrace => {
                     depth += 1;
-                    toks.push("{".to_string());
+                    self.push_macro_source_part(&mut toks, "{", true, open.span)?;
                 }
                 TokenKind::RBrace => {
                     depth -= 1;
                     if depth > 0 {
-                        toks.push("}".to_string());
+                        self.push_macro_source_part(&mut toks, "}", true, open.span)?;
                     }
                 }
-                _ => toks.push(Self::token_to_source(&t.kind)),
+                _ => {
+                    let text = self.token_to_source_checked(&t.kind, true, open.span)?;
+                    self.reserve_macro_vec_slot(&mut toks, true, open.span)?;
+                    toks.push(text);
+                }
             }
         }
-        Ok(toks.join(" "))
+        self.checked_macro_join(&toks, " ", true, open.span.merge(end_span))
     }
 
     fn skip_balanced_braces_or_if(&mut self) -> Result<(), Diagnostic> {
@@ -10531,7 +11096,7 @@ impl SinglePassCompiler {
                 }
                 continue;
             }
-            let b_slot = self.alloc_local(bname.clone(), pty.clone());
+            let b_slot = self.alloc_local(bname.clone(), pty.clone())?;
             if self.local_slice_tainted_slots.contains(&scrut_slot)
                 && self.type_contains_slice(pty)
             {
@@ -10724,7 +11289,7 @@ impl SinglePassCompiler {
         {
             self.consume_linear_expr(&scrut.sir, &scrut.ty, m_span)?;
         }
-        let scrut_slot = self.spill_struct_expr_to_slot(scrut.sir, &scrut.ty, out);
+        let scrut_slot = self.spill_struct_expr_to_slot(scrut.sir, &scrut.ty, out)?;
         self.expect(&TokenKind::LBrace, "`{`")?;
         let mut arms: Vec<(Option<i64>, Vec<SirStmt>)> = Vec::new();
         let mut covered_tags = Vec::new();
@@ -10778,7 +11343,7 @@ impl SinglePassCompiler {
                     self.consume_linear_expr(&scrut.sir, &scrut.ty, m_span)?;
                 }
                 let scrut_slot =
-                    self.spill_struct_expr_to_slot(scrut.sir, &scrut.ty, &mut match_stmts);
+                    self.spill_struct_expr_to_slot(scrut.sir, &scrut.ty, &mut match_stmts)?;
                 self.expect(&TokenKind::LBrace, "`{`")?;
                 let mut raw_arms: Vec<(Option<i64>, Vec<SirStmt>, ExprOut)> = Vec::new();
                 let mut covered_tags = Vec::new();
@@ -10856,7 +11421,7 @@ impl SinglePassCompiler {
                         res_ty = Type::Int(res_ty.interval().join(av.ty.interval()));
                     }
                 }
-                let res_slot = self.alloc_local("__match_res".to_string(), res_ty.clone());
+                let res_slot = self.alloc_local("__match_res".to_string(), res_ty.clone())?;
                 // Initialize `res_slot` with zero/default `StructLit` or scalar so `sroa_escape` scalarizes cleanly!
                 let init_res = match &res_ty {
                     Type::Struct(rs) => {
@@ -10886,7 +11451,7 @@ impl SinglePassCompiler {
                 for (tag_opt, mut astmts, aval) in raw_arms {
                     if matches!(res_ty, Type::Struct(_)) {
                         let leaves =
-                            self.extract_value_leaf_exprs(aval.sir, &res_ty, &mut astmts);
+                            self.extract_value_leaf_exprs(aval.sir, &res_ty, &mut astmts)?;
                         for (q, le) in leaves.into_iter().enumerate() {
                             astmts.push(SirStmt::FieldAssign {
                                 base_slot: res_slot,
@@ -10909,7 +11474,7 @@ impl SinglePassCompiler {
         }
 
         // Scalar / Enum `match` expression!
-        let tmp_slot = self.alloc_local("__match_scrut".into(), scrut.ty.clone());
+        let tmp_slot = self.alloc_local("__match_scrut".into(), scrut.ty.clone())?;
         match_stmts.push(SirStmt::Let {
             slot: tmp_slot,
             init: scrut.sir,
@@ -10983,7 +11548,7 @@ impl SinglePassCompiler {
             Type::Int(_) => Type::int(),
             other => other.clone(),
         };
-        let res_slot = self.alloc_local("__match_res".into(), res_ty.clone());
+        let res_slot = self.alloc_local("__match_res".into(), res_ty.clone())?;
         match_stmts.push(SirStmt::Let {
             slot: res_slot,
             init: crate::adt_generics::default_zero_sir_for_scalar(&res_ty),
@@ -11030,7 +11595,7 @@ impl SinglePassCompiler {
                 return self.parse_adt_match_stmt(&adt, scrut, m_tok.span, out);
             }
         }
-        let tmp_slot = self.alloc_local("__match_scrut".into(), scrut.ty.clone());
+        let tmp_slot = self.alloc_local("__match_scrut".into(), scrut.ty.clone())?;
         out.push(SirStmt::Let {
             slot: tmp_slot,
             init: scrut.sir,
@@ -11253,7 +11818,7 @@ impl SinglePassCompiler {
         self.widen_mutable_vars_for_loop();
         self.scope_depth += 1;
         let loop_scope = self.scope_depth;
-        let iter_slot = self.alloc_local(var_name.clone(), Type::Int(iter_iv));
+        let iter_slot = self.alloc_local(var_name.clone(), Type::Int(iter_iv))?;
         self.scopes.push(VarBinding {
             name: var_name,
             slot: iter_slot,
@@ -11348,20 +11913,20 @@ impl SinglePassCompiler {
                 SirExpr::Index {idx,..}=>{
                     if rhs_effects||!Self::expr_is_pure(idx,&self.fn_sigs){
                         let mut index=ExprOut::simple((**idx).clone(),Type::int(),None);
-                        self.snapshot_pending_operand(&mut index);**idx=index.sir;
+                        self.snapshot_pending_operand(&mut index)?;**idx=index.sir;
                     }
                 },
                 SirExpr::StdCall {func:StdFn::SliceGet {..},args} if args.len()==2=>{
                     if rhs_effects||!Self::expr_is_pure(&args[1],&self.fn_sigs){
                         let mut index=ExprOut::simple(args[1].clone(),Type::int(),None);
-                        self.snapshot_pending_operand(&mut index);args[1]=index.sir;
+                        self.snapshot_pending_operand(&mut index)?;args[1]=index.sir;
                     }
                 },
                 _=>{},
             }
             let mut compound_value=if compound_op.is_some(){
                 let mut value=ExprOut::simple(lhs.sir.clone(),lhs.ty.clone(),None);
-                if rhs_effects{self.snapshot_pending_operand(&mut value);}Some(value)
+                if rhs_effects{self.snapshot_pending_operand(&mut value)?;}Some(value)
             }else{None};
             out.append(&mut self.pending_stmts);
             out.extend(rhs_pre);
@@ -11452,7 +12017,7 @@ impl SinglePassCompiler {
                     self.scopes[binding_idx].comptime_val = None;
                     if matches!(b.declared_ty, Type::Struct(_)) {
                         let leaves =
-                            self.extract_value_leaf_exprs(wrapped_sir, &b.declared_ty, out);
+                            self.extract_value_leaf_exprs(wrapped_sir, &b.declared_ty, out)?;
                         for (q, le) in leaves.into_iter().enumerate() {
                             out.push(SirStmt::FieldAssign {
                                 base_slot: slot,
@@ -11610,7 +12175,7 @@ impl SinglePassCompiler {
                         self.reinitialize_linear_field(base_slot,offset_slots,&lhs.ty,op_tok.span)?;
                     }
                     if matches!(&lhs.ty, Type::Struct(_)) {
-                        let leaves = self.extract_value_leaf_exprs(wrapped, &lhs.ty, out);
+                        let leaves = self.extract_value_leaf_exprs(wrapped, &lhs.ty, out)?;
                         for (index, leaf) in leaves.into_iter().enumerate() {
                             let field_offset = offset_slots.checked_add(index).ok_or_else(|| {
                                 Diagnostic::error(
@@ -11653,35 +12218,201 @@ impl SinglePassCompiler {
 
     // ==================== EXPRESSION PARSER ====================
 
+    fn new_lexer(&self, src: &str) -> Lexer {
+        Lexer::new_shared_with_budget(src, self.budget.clone())
+    }
+
+    fn checked_byte_size(&self, ty: &Type) -> Result<usize, Diagnostic> {
+        ty.checked_byte_size(&self.structs, &self.budget)
+            .map_err(|error| self.budget.resource_diagnostic(Span::new(0, 0), &error))
+    }
+
+    fn checked_bit_size(&self, ty: &Type) -> Result<usize, Diagnostic> {
+        ty.checked_bit_size(&self.structs, &self.budget)
+            .map_err(|error| self.budget.resource_diagnostic(Span::new(0, 0), &error))
+    }
+
+    fn checked_qword_size(&self, ty: &Type) -> Result<usize, Diagnostic> {
+        ty.checked_qword_size(&self.structs, &self.budget)
+            .map_err(|error| self.budget.resource_diagnostic(Span::new(0, 0), &error))
+    }
+
+    fn validate_type_layout(&self, ty: &Type, span: Span) -> Result<usize, Diagnostic> {
+        let size = ty
+            .checked_byte_size(&self.structs, &self.budget)
+            .map_err(|error| self.budget.resource_diagnostic(span, &error))?;
+        let size_u64 = u64::try_from(size).unwrap_or(u64::MAX);
+        if size_u64 > self.budget.limits().allocation_bytes {
+            return Err(self.budget.resource_diagnostic(
+                span,
+                &BudgetError::new(
+                    crate::input_budgets::BudgetErrorKind::AllocationBytes,
+                    format!("type layout exceeds the {} byte allocation limit", self.budget.limits().allocation_bytes),
+                ),
+            ));
+        }
+        Ok(size)
+    }
+
+    fn charge_array_layout(&self, elem_ty: &Type, len: usize, span: Span) -> Result<(), Diagnostic> {
+        let elem_size = self.checked_byte_size(elem_ty)?;
+        self.budget
+            .charge_allocation(len, elem_size)
+            .map_err(|error| self.budget.resource_diagnostic(span, &error))
+    }
+
+    fn charge_comptime_repeat(&self, value: &ComptimeVal, len: usize, span: Span) -> Result<(), Diagnostic> {
+        let value_size = value
+            .checked_allocation_size(&self.budget)
+            .map_err(|error| self.budget.resource_diagnostic(span, &error))?;
+        self.budget
+            .charge_allocation(len, value_size)
+            .map_err(|error| self.budget.resource_diagnostic(span, &error))
+    }
+
+    fn make_comptime_repeat(&self, value: &ComptimeVal, len: usize, span: Span) -> Result<ComptimeVal, Diagnostic> {
+        // The charge precedes both the vector reservation and every clone.
+        self.charge_comptime_repeat(value, len, span)?;
+        let mut values = Vec::new();
+        values.try_reserve_exact(len).map_err(|_| {
+            self.budget.resource_diagnostic(
+                span,
+                &BudgetError::allocation_failed("cannot reserve repeated comptime array"),
+            )
+        })?;
+        // Do not use resize(len, value.clone()): that creates an additional
+        // clone before resize and makes the pre-charge miss one whole value.
+        // Every element clone is covered by the aggregate charge above.
+        for _ in 0..len {
+            values.push(value.clone());
+        }
+        Ok(ComptimeVal::Array(values))
+    }
+
+    fn clone_comptime_value(
+        &self,
+        value: &ComptimeVal,
+        span: Span,
+    ) -> Result<ComptimeVal, Diagnostic> {
+        let size = value
+            .checked_allocation_size(&self.budget)
+            .map_err(|error| self.budget.resource_diagnostic(span, &error))?;
+        self.budget
+            .charge_allocation_bytes(size)
+            .map_err(|error| self.budget.resource_diagnostic(span, &error))?;
+        Ok(value.clone())
+    }
+
+    fn clone_comptime_string(&self, text: &str, span: Span) -> Result<String, Diagnostic> {
+        self.budget
+            .charge_allocation_bytes(text.len())
+            .map_err(|error| self.budget.resource_diagnostic(span, &error))?;
+        Ok(text.to_owned())
+    }
+
+    fn clone_comptime_value_for_scan(&self, value: &ComptimeVal) -> Option<ComptimeVal> {
+        // Lazy scanners use Option for ordinary unsupported syntax.  Keep the
+        // resource failure sticky so the next lexer operation or invocation
+        // boundary reports E0905 instead of silently taking an unbounded path.
+        match self.clone_comptime_value(value, Span::new(0, 0)) {
+            Ok(value) => Some(value),
+            Err(_) => None,
+        }
+    }
+
+    fn clone_comptime_string_for_scan(&self, text: &str) -> Option<String> {
+        match self.clone_comptime_string(text, Span::new(0, 0)) {
+            Ok(text) => Some(text),
+            Err(_) => None,
+        }
+    }
+
+    fn clone_comptime_args(
+        &self,
+        args: &[ExprOut],
+        span: Span,
+    ) -> Result<Option<Vec<ComptimeVal>>, Diagnostic> {
+        if !args.iter().all(|arg| arg.comptime.is_some()) {
+            return Ok(None);
+        }
+        let mut values = self.reserve_checked_vec(args.len(), span)?;
+        for arg in args {
+            let value = arg.comptime.as_ref().ok_or_else(|| {
+                self.budget.resource_diagnostic(
+                    span,
+                    &BudgetError::allocation_failed("missing comptime argument during checked clone"),
+                )
+            })?;
+            values.push(self.clone_comptime_value(value, span)?);
+        }
+        Ok(Some(values))
+    }
+
+    fn reserve_checked_vec<T>(&self, len: usize, span: Span) -> Result<Vec<T>, Diagnostic> {
+        self.budget
+            .charge_allocation(len, std::mem::size_of::<T>())
+            .map_err(|error| self.budget.resource_diagnostic(span, &error))?;
+        let mut values = Vec::new();
+        values.try_reserve_exact(len).map_err(|_| {
+            self.budget.resource_diagnostic(
+                span,
+                &BudgetError::allocation_failed("cannot reserve compile-time vector"),
+            )
+        })?;
+        Ok(values)
+    }
+
+    fn make_comptime_env(&self, len: usize, span: Span) -> Result<Vec<ComptimeVal>, Diagnostic> {
+        let mut env = self.reserve_checked_vec(len, span)?;
+        env.resize(len, ComptimeVal::Void);
+        Ok(env)
+    }
+
+    fn enter_frontend_node(&mut self) -> Result<FrontendBudgetGuard, Diagnostic> {
+        let span = match self.lexer.peek() {
+            Ok(token) => token.span,
+            Err(error) => return Err(error),
+        };
+        self.budget.charge_ast_node().map_err(|error| {
+            self.budget.resource_diagnostic(span, &error)
+        })?;
+        let guard = self.budget.enter_nesting().map_err(|error| {
+            self.budget.resource_diagnostic(span, &error)
+        })?;
+        Ok(FrontendBudgetGuard { _guard: guard })
+    }
+
     fn parse_expr(&mut self) -> Result<ExprOut, Diagnostic> {
         self.parse_or()
     }
 
-    fn snapshot_pending_operand(&mut self,value:&mut ExprOut){
-        if self.is_linear_type(&value.ty)||matches!(value.sir,SirExpr::Int(_)|SirExpr::Bool(_)|SirExpr::FloatBits(_)|SirExpr::StrId(_)){return;}
-        let slot=self.alloc_local("__operand_snapshot".into(),value.ty.clone());
+    fn snapshot_pending_operand(&mut self,value:&mut ExprOut)->Result<(),Diagnostic>{
+        if self.is_linear_type(&value.ty)||matches!(value.sir,SirExpr::Int(_)|SirExpr::Bool(_)|SirExpr::FloatBits(_)|SirExpr::StrId(_)){return Ok(());}
+        let slot=self.alloc_local("__operand_snapshot".into(),value.ty.clone())?;
         if Self::expr_uses_local_frame_slice(&value.sir,&self.local_slice_tainted_slots){self.local_slice_tainted_slots.insert(slot);}
         let mut init=std::mem::replace(&mut value.sir,SirExpr::Var(slot));
         match &mut init{SirExpr::StructLit {slot:target,..}|SirExpr::ArrayLit {slot:target,..}|SirExpr::ArrayRepeat {slot:target,..}=>*target=slot,_=>{}}
         self.pending_stmts.push(SirStmt::Let {slot,init});
+        Ok(())
     }
-    fn sequence_pending_operands(&mut self,values:&mut [ExprOut],start:usize){
-        if self.pending_stmts.len()==start{return;}
+    fn sequence_pending_operands(&mut self,values:&mut [ExprOut],start:usize)->Result<(),Diagnostic>{
+        if self.pending_stmts.len()==start{return Ok(());}
         let pre=self.pending_stmts.split_off(start);
-        for value in values{self.snapshot_pending_operand(value);}
+        for value in values{self.snapshot_pending_operand(value)?;}
         self.pending_stmts.extend(pre);
+        Ok(())
     }
 
     // Pending aggregate/SRET effects belong to the RHS evaluation region,
     // not to its enclosing statement. Capture the LHS before entering it so
     // neither short-circuit guards nor sibling snapshots are reordered.
-    fn guarded_rhs(&mut self,lhs:SirExpr,rhs:SirExpr,mut pre:Vec<SirStmt>,is_or:bool)->SirExpr{
-        let slot=self.alloc_local("__short_circuit".into(),Type::Bool);
+    fn guarded_rhs(&mut self,lhs:SirExpr,rhs:SirExpr,mut pre:Vec<SirStmt>,is_or:bool)->Result<SirExpr,Diagnostic>{
+        let slot=self.alloc_local("__short_circuit".into(),Type::Bool)?;
         self.pending_stmts.push(SirStmt::Let {slot,init:lhs});
         pre.push(SirStmt::Assign {slot,val:rhs});
         let (then_body,else_body)=if is_or{(Vec::new(),pre)}else{(pre,Vec::new())};
         self.pending_stmts.push(SirStmt::If {cond:SirExpr::Var(slot),then_body,else_body});
-        SirExpr::Var(slot)
+        Ok(SirExpr::Var(slot))
     }
 
     fn parse_or(&mut self) -> Result<ExprOut, Diagnostic> {
@@ -11709,7 +12440,7 @@ impl SinglePassCompiler {
                 _ => None,
             };
             let sir = if !rhs_pre.is_empty(){
-                self.guarded_rhs(lhs.sir,rhs.sir,rhs_pre,true)
+                self.guarded_rhs(lhs.sir,rhs.sir,rhs_pre,true)?
             }else if let Some(ComptimeVal::Bool(b)) = ct {
                 SirExpr::Bool(b)
             } else {
@@ -11756,7 +12487,7 @@ impl SinglePassCompiler {
                 _ => None,
             };
             let sir = if !rhs_pre.is_empty(){
-                self.guarded_rhs(lhs.sir,rhs.sir,rhs_pre,false)
+                self.guarded_rhs(lhs.sir,rhs.sir,rhs_pre,false)?
             }else if let Some(ComptimeVal::Bool(b)) = ct {
                 SirExpr::Bool(b)
             } else {
@@ -11794,7 +12525,7 @@ impl SinglePassCompiler {
             let op_tok = self.lexer.next_token()?;
             let rhs_start=self.pending_stmts.len();
             let rhs = self.parse_bitor()?;
-            self.sequence_pending_operands(std::slice::from_mut(&mut lhs),rhs_start);
+            self.sequence_pending_operands(std::slice::from_mut(&mut lhs),rhs_start)?;
             return self.build_cmp_expr(op, lhs, rhs, op_tok.span);
         }
         Ok(lhs)
@@ -12031,7 +12762,7 @@ impl SinglePassCompiler {
             let op_tok = self.lexer.next_token()?;
             let rhs_start=self.pending_stmts.len();
             let rhs = self.parse_bitxor()?;
-            self.sequence_pending_operands(std::slice::from_mut(&mut lhs),rhs_start);
+            self.sequence_pending_operands(std::slice::from_mut(&mut lhs),rhs_start)?;
             lhs = self.build_binary_expr(BinOp::BitOr, lhs, rhs, op_tok.span)?;
         }
         Ok(lhs)
@@ -12043,7 +12774,7 @@ impl SinglePassCompiler {
             let op_tok = self.lexer.next_token()?;
             let rhs_start=self.pending_stmts.len();
             let rhs = self.parse_bitand()?;
-            self.sequence_pending_operands(std::slice::from_mut(&mut lhs),rhs_start);
+            self.sequence_pending_operands(std::slice::from_mut(&mut lhs),rhs_start)?;
             lhs = self.build_binary_expr(BinOp::BitXor, lhs, rhs, op_tok.span)?;
         }
         Ok(lhs)
@@ -12055,7 +12786,7 @@ impl SinglePassCompiler {
             let op_tok = self.lexer.next_token()?;
             let rhs_start=self.pending_stmts.len();
             let rhs = self.parse_shift()?;
-            self.sequence_pending_operands(std::slice::from_mut(&mut lhs),rhs_start);
+            self.sequence_pending_operands(std::slice::from_mut(&mut lhs),rhs_start)?;
             lhs = self.build_binary_expr(BinOp::BitAnd, lhs, rhs, op_tok.span)?;
         }
         Ok(lhs)
@@ -12072,7 +12803,7 @@ impl SinglePassCompiler {
             let op_tok = self.lexer.next_token()?;
             let rhs_start=self.pending_stmts.len();
             let rhs = self.parse_add()?;
-            self.sequence_pending_operands(std::slice::from_mut(&mut lhs),rhs_start);
+            self.sequence_pending_operands(std::slice::from_mut(&mut lhs),rhs_start)?;
             lhs = self.build_binary_expr(op, lhs, rhs, op_tok.span)?;
         }
         Ok(lhs)
@@ -12089,7 +12820,7 @@ impl SinglePassCompiler {
             let op_tok = self.lexer.next_token()?;
             let rhs_start=self.pending_stmts.len();
             let rhs = self.parse_mul()?;
-            self.sequence_pending_operands(std::slice::from_mut(&mut lhs),rhs_start);
+            self.sequence_pending_operands(std::slice::from_mut(&mut lhs),rhs_start)?;
             lhs = self.build_binary_expr(op, lhs, rhs, op_tok.span)?;
         }
         Ok(lhs)
@@ -12108,7 +12839,7 @@ impl SinglePassCompiler {
             let op_tok = self.lexer.next_token()?;
             let rhs_start=self.pending_stmts.len();
             let rhs = self.parse_unary()?;
-            self.sequence_pending_operands(std::slice::from_mut(&mut lhs),rhs_start);
+            self.sequence_pending_operands(std::slice::from_mut(&mut lhs),rhs_start)?;
             lhs = self.build_binary_expr(op, lhs, rhs, op_tok.span)?;
         }
         Ok(lhs)
@@ -12392,6 +13123,7 @@ impl SinglePassCompiler {
     // Intrinsic-heavy nested expressions are common in @fn arguments. Avoid
     // retaining the large unary parser frame when no prefix operator is present.
     fn parse_unary(&mut self) -> Result<ExprOut, Diagnostic> {
+        let _budget_guard = self.enter_frontend_node()?;
         if matches!(self.lexer.peek()?.kind, TokenKind::Intrinsic(_)) { self.parse_postfix() }
         else { self.parse_unary_slow() }
     }
@@ -12549,7 +13281,7 @@ impl SinglePassCompiler {
                                 Some(ComptimeVal::FloatBits(_)) => Type::float(),
                                 _ => Type::int(),
                             };
-                            let arr_sir = self.comptime_val_to_sir(&cv);
+                            let arr_sir = self.comptime_val_to_sir(&cv)?;
                             return Ok(ExprOut::simple(
                                 SirExpr::StdCall {
                                     func: StdFn::SliceFromArray,
@@ -12653,7 +13385,7 @@ impl SinglePassCompiler {
                     let index_start=self.pending_stmts.len();
                     let idx = self.parse_expr()?;
                     let index_pre=self.pending_stmts.split_off(index_start);
-                    if !matches!(base.sir,SirExpr::Var(_))||(!index_pre.is_empty()&&!matches!(base.ty,Type::Array(..))){self.snapshot_pending_operand(&mut base);}
+                    if !matches!(base.sir,SirExpr::Var(_))||(!index_pre.is_empty()&&!matches!(base.ty,Type::Array(..))){self.snapshot_pending_operand(&mut base)?;}
                     self.pending_stmts.extend(index_pre);
                     let rb = self.expect(&TokenKind::RBracket, "`]`")?;
                     let idx_span = lb.span.merge(rb.span);
@@ -12707,9 +13439,12 @@ impl SinglePassCompiler {
                             if let (Some(ComptimeVal::Array(items)), Some(ComptimeVal::Int(ci))) =
                                 (&base.comptime, &idx.comptime)
                             {
-                                let v = items[*ci as usize].clone();
-                                let v_sir = self.comptime_val_to_sir(&v);
-                                let v_ty = v.to_type();
+                                let v = self.clone_comptime_value(
+                                    &items[*ci as usize],
+                                    idx_span,
+                                )?;
+                                let v_sir = self.comptime_val_to_sir_at(&v, idx_span)?;
+                                let v_ty = self.comptime_val_to_type(&v, idx_span)?;
                                 base = ExprOut::simple(v_sir, v_ty, Some(v));
                                 continue;
                             }
@@ -12717,12 +13452,12 @@ impl SinglePassCompiler {
                             let base_slot = match base.sir {
                                 SirExpr::Var(s) => s,
                                 other => {
-                                    let tmp = self.alloc_local("__arr_tmp".into(), base.ty.clone());
+                                    let tmp = self.alloc_local("__arr_tmp".into(), base.ty.clone())?;
                                     self.pending_stmts.push(SirStmt::Let {slot:tmp,init:other});
                                     tmp
                                 }
                             };
-                            let elem_sz = elem_ty.byte_size(&self.structs).max(1);
+                            let elem_sz = self.checked_byte_size(&elem_ty)?.max(1);
                             base = ExprOut::simple(
                                 SirExpr::Index {
                                     base_slot,
@@ -12735,7 +13470,7 @@ impl SinglePassCompiler {
                         }
                         Type::Slice { elem, .. } => {
                             let elem_ty = (**elem).clone();
-                            let elem_sz = elem_ty.byte_size(&self.structs).max(1) as u8;
+                            let elem_sz = self.checked_byte_size(&elem_ty)?.max(1) as u8;
                             let signed = matches!(
                                 elem_ty,
                                 Type::Int(_) | Type::BitInt { signed: true, .. }
@@ -12809,8 +13544,8 @@ impl SinglePassCompiler {
                         // body free of real I/O resolves entirely at compile time —
                         // zero runtime future, zero allocation, zero overhead.
                         if let SirExpr::Call { func_name, args } = &base.sir {
-                            if let Some(resolved) = self.try_eval_async_call_comptime(func_name, args, span) {
-                                let sir = self.comptime_val_to_sir(&resolved);
+                            if let Some(resolved) = self.try_eval_async_call_comptime(func_name, args, span)? {
+                                let sir = self.comptime_val_to_sir(&resolved)?;
                                 self.report.comptime_folds += 1;
                                 base = ExprOut::simple(sir, inner, Some(resolved));
                                 continue;
@@ -12820,14 +13555,17 @@ impl SinglePassCompiler {
                         let future_slot = match base.sir {
                             SirExpr::Var(s) => s,
                             other => {
-                                let tmp = self.alloc_local("__future_tmp".into(), base.ty.clone());
+                                let tmp = self.alloc_local("__future_tmp".into(), base.ty.clone())?;
                                 self.pending_stmts.push(SirStmt::Let { slot: tmp, init: other });
                                 tmp
                             }
                         };
                         // Linear consumption: the future is moved out here and
                         // must never be awaited or used again (E0201 on reuse).
-                        let resolved = base.comptime.clone();
+                        let resolved = match base.comptime.as_ref() {
+                            Some(value) => Some(self.clone_comptime_value(value, span)?),
+                            None => None,
+                        };
                         base = ExprOut::simple(SirExpr::Await { future_slot }, inner, resolved);
                         continue;
                     }
@@ -13039,7 +13777,7 @@ impl SinglePassCompiler {
                                     self.expect(&TokenKind::RParen, "`)`")?;
                                     self.verify_type_compat(&Type::int(), &st.ty, fspan, "start")?;
                                     self.verify_type_compat(&Type::int(), &en.ty, fspan, "end")?;
-                                    let elem_sz = elem.byte_size(&self.structs).max(1) as u8;
+                                    let elem_sz = self.checked_byte_size(&elem)?.max(1) as u8;
                                     base = ExprOut::simple(
                                         SirExpr::StdCall {
                                             func: StdFn::SliceSubslice { elem_size: elem_sz },
@@ -13053,7 +13791,7 @@ impl SinglePassCompiler {
                                 "sum" if elem.is_int() => {
                                     self.lexer.next_token()?;
                                     self.expect(&TokenKind::RParen, "`)`")?;
-                                    let elem_size = elem.byte_size(&self.structs).max(1) as u8;
+                                    let elem_size = self.checked_byte_size(&elem)?.max(1) as u8;
                                     let (signed, bits) = match *elem {
                                         Type::BitInt { signed, bits } => (signed, bits),
                                         Type::Bool => (false, 1),
@@ -13092,7 +13830,7 @@ impl SinglePassCompiler {
                                         base.sir.clone(),
                                         &base.ty,
                                         &mut m_stmts,
-                                    );
+                                    )?;
                                     let tag_e = SirExpr::FieldLoad {
                                         base_slot: b_slot,
                                         offset_slots: 0,
@@ -13138,7 +13876,7 @@ impl SinglePassCompiler {
                                         };
                                         if matches!(inner_ty, Type::Struct(_)) {
                                             let res_slot = self
-                                                .alloc_local("__unwrap_or".into(), inner_ty.clone());
+                                                .alloc_local("__unwrap_or".into(), inner_ty.clone())?;
                                             let zero_fields: Vec<SirExpr> = f_indices
                                                 .iter()
                                                 .map(|_| SirExpr::Int(0))
@@ -13166,7 +13904,7 @@ impl SinglePassCompiler {
                                                 fallback.sir,
                                                 &inner_ty,
                                                 &mut else_b,
-                                            );
+                                            )?;
                                             for (q, le) in fb_leaves.into_iter().enumerate() {
                                                 else_b.push(SirStmt::FieldAssign {
                                                     base_slot: res_slot,
@@ -13194,7 +13932,7 @@ impl SinglePassCompiler {
                                                 fallback.sir,
                                                 &inner_ty,
                                                 &mut m_stmts,
-                                            );
+                                            )?;
                                             let sel_ptr = SirExpr::Select {
                                                 cond: Box::new(cond.clone()),
                                                 then_val: Box::new(SirExpr::FieldLoad {
@@ -13326,8 +14064,10 @@ impl SinglePassCompiler {
                                     })?;
                                 if let Some(ComptimeVal::Struct(_, ref kv)) = base.comptime {
                                     if let Some((_, cv)) = kv.iter().find(|(k, _)| *k == fname) {
-                                        let sir = self.comptime_val_to_sir(cv);
-                                        base = ExprOut::simple(sir, cv.to_type(), Some(cv.clone()));
+                                        let cv = self.clone_comptime_value(cv, fspan)?;
+                                        let sir = self.comptime_val_to_sir(&cv)?;
+                                        let ty = self.comptime_val_to_type(&cv, fspan)?;
+                                        base = ExprOut::simple(sir, ty, Some(cv));
                                         continue;
                                     }
                                 }
@@ -13342,7 +14082,7 @@ impl SinglePassCompiler {
                                             other,
                                             &base.ty,
                                             &mut pre,
-                                        );
+                                        )?;
                                         self.pending_stmts.extend(pre);
                                         (base_slot, 0)
                                     }
@@ -13412,7 +14152,7 @@ impl SinglePassCompiler {
                                             )?;
                                         }
                                         let sub_slot =
-                                            self.alloc_local("__field_sub".into(), lf.ty.clone());
+                                            self.alloc_local("__field_sub".into(), lf.ty.clone())?;
                                         if self.local_slice_tainted_slots.contains(&base_slot)
                                             && self.type_contains_slice(&lf.ty)
                                         {
@@ -13460,7 +14200,7 @@ impl SinglePassCompiler {
                                     );
                                 } else if matches!(lf.ty, Type::Array(_, _)) {
                                     let arr_slot =
-                                        self.alloc_local("__field_arr".into(), lf.ty.clone());
+                                        self.alloc_local("__field_arr".into(), lf.ty.clone())?;
                                     let elems: Vec<SirExpr> = (0..lf.qword_len)
                                         .map(|k| SirExpr::FieldLoad {
                                             base_slot,
@@ -13537,14 +14277,16 @@ impl SinglePassCompiler {
                                 let fty = sdef.fields[pos].1.clone();
                                 if let Some(ComptimeVal::Struct(_, ref kv)) = base.comptime {
                                     if let Some((_, cv)) = kv.iter().find(|(k, _)| *k == fname) {
-                                        let sir = self.comptime_val_to_sir(cv);
-                                        base = ExprOut::simple(sir, cv.to_type(), Some(cv.clone()));
+                                        let cv = self.clone_comptime_value(cv, fspan)?;
+                                        let sir = self.comptime_val_to_sir(&cv)?;
+                                        let ty = self.comptime_val_to_type(&cv, fspan)?;
+                                        base = ExprOut::simple(sir, ty, Some(cv));
                                         continue;
                                     }
                                 }
                                 let mut pre = Vec::new();
                                 let base_slot =
-                                    self.spill_struct_expr_to_slot(base.sir, &base.ty, &mut pre);
+                                    self.spill_struct_expr_to_slot(base.sir, &base.ty, &mut pre)?;
                                 self.pending_stmts.extend(pre);
                                 let assignment_target = matches!(
                                     self.lexer.peek()?.kind,
@@ -13671,7 +14413,7 @@ impl SinglePassCompiler {
 
                     let mut pre = Vec::new();
                     let tmp_slot =
-                        self.spill_struct_expr_to_slot(base.sir, &base.ty, &mut pre);
+                        self.spill_struct_expr_to_slot(base.sir, &base.ty, &mut pre)?;
 
                     if self.in_test_block {
                         let saved_sc = self.scopes.clone();
@@ -13835,7 +14577,7 @@ impl SinglePassCompiler {
 
                     if matches!(unwrapped_ty, Type::Struct(_)) {
                         let out_slot =
-                            self.alloc_local("__unwrap_ok".into(), unwrapped_ty.clone());
+                            self.alloc_local("__unwrap_ok".into(), unwrapped_ty.clone())?;
                         if self.local_slice_tainted_slots.contains(&tmp_slot)
                             && self.type_contains_slice(&unwrapped_ty)
                         {
@@ -13881,7 +14623,7 @@ impl SinglePassCompiler {
                         );
                     } else if matches!(unwrapped_ty, Type::Array(_, _)) {
                         let out_slot =
-                            self.alloc_local("__unwrap_arr".into(), unwrapped_ty.clone());
+                            self.alloc_local("__unwrap_arr".into(), unwrapped_ty.clone())?;
                         let elems: Vec<SirExpr> = ok_indices
                             .iter()
                             .map(|&fi| SirExpr::FieldLoad {
@@ -13917,8 +14659,42 @@ impl SinglePassCompiler {
         Ok(base)
     }
 
-    fn comptime_val_to_sir(&mut self, cv: &ComptimeVal) -> SirExpr {
-        match cv {
+    fn comptime_val_to_type(
+        &self,
+        cv: &ComptimeVal,
+        span: Span,
+    ) -> Result<Type, Diagnostic> {
+        cv.to_type_with_budget(&self.budget)
+            .map_err(|error| self.budget.resource_diagnostic(span, &error))
+    }
+
+    fn comptime_val_to_sir(&mut self, cv: &ComptimeVal) -> Result<SirExpr, Diagnostic> {
+        self.comptime_val_to_sir_at(cv, Span::new(0, 0))
+    }
+
+    fn comptime_val_to_sir_at(
+        &mut self,
+        cv: &ComptimeVal,
+        span: Span,
+    ) -> Result<SirExpr, Diagnostic> {
+        // Preflight the complete owned graph before the recursive SIR lowering
+        // allocates vectors or clones strings.  The iterative preflight also
+        // rejects excessive value nesting before recursive lowering begins.
+        let size = cv
+            .checked_allocation_size(&self.budget)
+            .map_err(|error| self.budget.resource_diagnostic(span, &error))?;
+        self.budget
+            .charge_allocation_bytes(size)
+            .map_err(|error| self.budget.resource_diagnostic(span, &error))?;
+        self.comptime_val_to_sir_inner(cv, span)
+    }
+
+    fn comptime_val_to_sir_inner(
+        &mut self,
+        cv: &ComptimeVal,
+        span: Span,
+    ) -> Result<SirExpr, Diagnostic> {
+        let sir = match cv {
             ComptimeVal::Int(v) => SirExpr::Int(*v),
             ComptimeVal::FloatBits(b) => SirExpr::FloatBits(*b),
             ComptimeVal::Bool(b) => SirExpr::Bool(*b),
@@ -13927,27 +14703,30 @@ impl SinglePassCompiler {
                 SirExpr::StrId(id)
             }
             ComptimeVal::Array(items) => {
-                let elems: Vec<SirExpr> =
-                    items.iter().map(|x| self.comptime_val_to_sir(x)).collect();
+                let mut elems = self.reserve_checked_vec(items.len(), span)?;
+                for item in items {
+                    elems.push(self.comptime_val_to_sir_inner(item, span)?);
+                }
                 let slot = self.alloc_local(
                     "__ct_arr".into(),
                     Type::Array(Box::new(Type::int()), elems.len()),
-                );
+                )?;
                 SirExpr::ArrayLit { slot, elems }
             }
             ComptimeVal::Struct(sname, fields) => {
-                let fs: Vec<SirExpr> = fields
-                    .iter()
-                    .map(|(_, v)| self.comptime_val_to_sir(v))
-                    .collect();
-                let slot = self.alloc_local("__ct_struct".into(), Type::Struct(sname.clone()));
+                let mut fs = self.reserve_checked_vec(fields.len(), span)?;
+                for (_, value) in fields {
+                    fs.push(self.comptime_val_to_sir_inner(value, span)?);
+                }
+                let slot = self.alloc_local("__ct_struct".into(), Type::Struct(sname.clone()))?;
                 SirExpr::StructLit {
                     slot,
                     fields: fs,
                 }
             }
             ComptimeVal::Void => SirExpr::Int(0),
-        }
+        };
+        Ok(sir)
     }
 
     fn parse_primary(&mut self) -> Result<ExprOut, Diagnostic> {
@@ -14049,7 +14828,12 @@ impl SinglePassCompiler {
                     let len_e = self.parse_expr()?;
                     let end = self.expect(&TokenKind::RBracket, "`]`")?;
                     let len = match len_e.comptime {
-                        Some(ComptimeVal::Int(n)) if n > 0 => n as usize,
+                        Some(ComptimeVal::Int(n)) if n > 0 => usize::try_from(n).map_err(|_| {
+                            self.budget.resource_diagnostic(
+                                tok.span.merge(end.span),
+                                &BudgetError::overflow("repeat length does not fit usize"),
+                            )
+                        })?,
                         _ => {
                             return Err(Diagnostic::error(
                                 "E0107",
@@ -14059,19 +14843,22 @@ impl SinglePassCompiler {
                             ));
                         }
                     };
-                    let tmp_slot =
-                        self.alloc_local("__arr_lit".into(), Type::Array(Box::new(first.ty.clone()), len));
-                    let ct = first
-                        .comptime
-                        .as_ref()
-                        .map(|cv| ComptimeVal::Array(vec![cv.clone(); len]));
+                    let arr_ty = Type::Array(Box::new(first.ty.clone()), len);
+                    let repeat_span = tok.span.merge(end.span);
+                    self.validate_type_layout(&arr_ty, repeat_span)?;
+                    self.charge_array_layout(&first.ty, len, repeat_span)?;
+                    let tmp_slot = self.alloc_local("__arr_lit".into(), arr_ty.clone())?;
+                    let ct = match first.comptime.as_ref() {
+                        Some(cv) => Some(self.make_comptime_repeat(cv, len, repeat_span)?),
+                        None => None,
+                    };
                     Ok(ExprOut::simple(
                         SirExpr::ArrayRepeat {
                             slot: tmp_slot,
                             val: Box::new(first.sir),
                             len,
                         },
-                        Type::Array(Box::new(first.ty), len),
+                        arr_ty,
                         ct,
                     ))
                 } else {
@@ -14083,7 +14870,7 @@ impl SinglePassCompiler {
                         }
                         let element_start=self.pending_stmts.len();
                         let e = self.parse_expr()?;
-                        self.sequence_pending_operands(&mut elems,element_start);
+                        self.sequence_pending_operands(&mut elems,element_start)?;
                         if !elems[0].ty.same_base(&e.ty) {
                             return Err(Diagnostic::error(
                                 "E0100",
@@ -14105,15 +14892,11 @@ impl SinglePassCompiler {
                     } else {
                         elems[0].ty.clone()
                     };
-                    let ct = if elems.iter().all(|e| e.comptime.is_some()) {
-                        Some(ComptimeVal::Array(
-                            elems.iter().map(|e| e.comptime.clone().unwrap()).collect(),
-                        ))
-                    } else {
-                        None
-                    };
+                    let ct = self
+                        .clone_comptime_args(&elems, tok.span)?
+                        .map(ComptimeVal::Array);
                     let tmp_slot =
-                        self.alloc_local("__arr_lit".into(), Type::Array(Box::new(elem_ty.clone()), len));
+                        self.alloc_local("__arr_lit".into(), Type::Array(Box::new(elem_ty.clone()), len))?;
                     Ok(ExprOut::simple(
                         SirExpr::ArrayLit {
                             slot: tmp_slot,
@@ -14169,7 +14952,7 @@ impl SinglePassCompiler {
                     return Ok(if b { then_v } else { else_v });
                 }
                 if let Type::Struct(ref rs) = joined_ty {
-                    let res_slot = self.alloc_local("__if_struct".into(), joined_ty.clone());
+                    let res_slot = self.alloc_local("__if_struct".into(), joined_ty.clone())?;
                     let zero_fields = self
                         .structs
                         .iter()
@@ -14190,7 +14973,7 @@ impl SinglePassCompiler {
                     });
                     let mut tb = then_pre;
                     let t_leaves =
-                        self.extract_value_leaf_exprs(then_v.sir, &joined_ty, &mut tb);
+                        self.extract_value_leaf_exprs(then_v.sir, &joined_ty, &mut tb)?;
                     for (q, le) in t_leaves.into_iter().enumerate() {
                         tb.push(SirStmt::FieldAssign {
                             base_slot: res_slot,
@@ -14200,7 +14983,7 @@ impl SinglePassCompiler {
                     }
                     let mut eb = else_pre;
                     let e_leaves =
-                        self.extract_value_leaf_exprs(else_v.sir, &joined_ty, &mut eb);
+                        self.extract_value_leaf_exprs(else_v.sir, &joined_ty, &mut eb)?;
                     for (q, le) in e_leaves.into_iter().enumerate() {
                         eb.push(SirStmt::FieldAssign {
                             base_slot: res_slot,
@@ -14216,7 +14999,7 @@ impl SinglePassCompiler {
                     return Ok(ExprOut::simple(SirExpr::Var(res_slot), joined_ty, None));
                 }
                 if !then_pre.is_empty()||!else_pre.is_empty(){
-                    let slot=self.alloc_local("__if_effect".into(),joined_ty.clone());
+                    let slot=self.alloc_local("__if_effect".into(),joined_ty.clone())?;
                     if self.type_contains_slice(&joined_ty)&&(Self::expr_uses_local_frame_slice(&then_v.sir,&self.local_slice_tainted_slots)||Self::expr_uses_local_frame_slice(&else_v.sir,&self.local_slice_tainted_slots)){self.local_slice_tainted_slots.insert(slot);}
                     let mut then_body=then_pre;then_body.push(SirStmt::Let {slot,init:then_v.sir});
                     let mut else_body=else_pre;else_body.push(SirStmt::Let {slot,init:else_v.sir});
@@ -14330,7 +15113,7 @@ impl SinglePassCompiler {
                 let _ = self.parse_type()?;
             }
             self.expect(&TokenKind::FatArrow, "`=>` in `par_reduce` lambda")?;
-            let slot = self.alloc_local(iname.clone(), Type::Int(iter_iv));
+            let slot = self.alloc_local(iname.clone(), Type::Int(iter_iv))?;
             self.scopes.push(VarBinding {
                 name: iname,
                 slot,
@@ -14358,7 +15141,7 @@ impl SinglePassCompiler {
                 self.lexer.next_token()?;
                 let _ = self.parse_type()?;
             }
-            let slot = self.alloc_local(iname.clone(), Type::Int(iter_iv));
+            let slot = self.alloc_local(iname.clone(), Type::Int(iter_iv))?;
             self.scopes.push(VarBinding {
                 name: iname,
                 slot,
@@ -14441,8 +15224,8 @@ impl SinglePassCompiler {
                 let dst_ty = self.parse_type()?;
                 self.expect(&TokenKind::Comma, "`,`")?;
                 let src = self.parse_expr()?;
-                let dst_sz = dst_ty.byte_size(&self.structs);
-                let src_sz = src.ty.byte_size(&self.structs);
+                let dst_sz = self.checked_byte_size(&dst_ty)?;
+                let src_sz = self.checked_byte_size(&src.ty)?;
                 if dst_sz != src_sz {
                     return Err(Diagnostic::error(
                         "E0100",
@@ -14556,9 +15339,13 @@ impl SinglePassCompiler {
                     "bit_reverse" => StdFn::ReverseBits,
                     _ => StdFn::Abs,
                 };
-                if let Some(cv) = e.comptime.as_ref().and_then(|c| sfn.eval_comptime(std::slice::from_ref(c))) {
-                    let sir = self.comptime_val_to_sir(&cv);
-                    ExprOut::simple(sir, cv.to_type(), Some(cv))
+                let folded = match e.comptime.as_ref() {
+                    Some(value) => self.eval_std_comptime(sfn, std::slice::from_ref(value), span)?,
+                    None => None,
+                };
+                if let Some(cv) = folded {
+                    let sir = self.comptime_val_to_sir(&cv)?;
+                    ExprOut::simple(sir, self.comptime_val_to_type(&cv, span)?, Some(cv))
                 } else {
                     let sir = match sfn {
                         StdFn::Clz => SirExpr::Lzcnt(Box::new(e.sir)),
@@ -15000,7 +15787,7 @@ impl SinglePassCompiler {
                 } else {
                     self.parse_expr()?.ty
                 };
-                let sz = ty.byte_size(&self.structs) as i64;
+                let sz = self.checked_byte_size(&ty)? as i64;
                 ExprOut::simple(
                     SirExpr::Int(sz),
                     Type::Int(Interval::exact(sz)),
@@ -15013,7 +15800,7 @@ impl SinglePassCompiler {
                 } else {
                     self.parse_expr()?.ty
                 };
-                let bsz = ty.bit_size(&self.structs) as i64;
+                let bsz = self.checked_bit_size(&ty)? as i64;
                 ExprOut::simple(
                     SirExpr::Int(bsz),
                     Type::Int(Interval::exact(bsz)),
@@ -15121,7 +15908,7 @@ impl SinglePassCompiler {
                         found = Some(byte_off);
                         break;
                     }
-                    byte_off += (fty.qword_size(&self.structs) as i64) * 8;
+                    byte_off += (self.checked_qword_size(fty)? as i64) * 8;
                 }
                 let off = found.ok_or_else(|| {
                     Diagnostic::error(
@@ -15406,8 +16193,8 @@ impl SinglePassCompiler {
                     self.parse_expr()?.ty
                 };
                 let elem_sz = match &ty {
-                    Type::Array(inner, _) => inner.byte_size(&self.structs),
-                    _ => ty.byte_size(&self.structs),
+                    Type::Array(inner, _) => self.checked_byte_size(inner)?,
+                    _ => self.checked_byte_size(&ty)?,
                 };
                 let al = match elem_sz {
                     0 | 1 => 1i64,
@@ -15472,7 +16259,7 @@ impl SinglePassCompiler {
                     || matches!(Type::parse_zig_width_type(&tq), Ok(Some(_)))
                     || matches!(
                         tq.as_str(),
-                        "int" | "float" | "bool" | "str" | "void" | "OwnedBuf" | "MappedPages" | "i64x4" | "f64x4"
+                        "int" | "float" | "bool" | "str" | "void" | "OwnedBuf" | "MappedPages" | "FutexWord" | "FutexParticipant" | "i64x4" | "f64x4"
                     );
                 ExprOut::simple(SirExpr::Bool(has), Type::Bool, Some(ComptimeVal::Bool(has)))
             }
@@ -15493,8 +16280,8 @@ impl SinglePassCompiler {
                     .or_else(|| constants.get(&format!("OPT_{opt_key}")))
                     .cloned()
                 {
-                    let sir = self.comptime_val_to_sir(&cv);
-                    ExprOut::simple(sir, cv.to_type(), Some(cv))
+                    let sir = self.comptime_val_to_sir(&cv)?;
+                    ExprOut::simple(sir, self.comptime_val_to_type(&cv, span)?, Some(cv))
                 } else {
                     def
                 }
@@ -15582,17 +16369,22 @@ impl SinglePassCompiler {
                         "invalid splat length",
                     ));
                 }
-                let arr_ty = Type::Array(Box::new(val_e.ty.clone()), n as usize);
-                let slot = self.alloc_local("__splat_arr".into(), arr_ty.clone());
-                let ct = val_e
-                    .comptime
-                    .as_ref()
-                    .map(|cv| ComptimeVal::Array(vec![cv.clone(); n as usize]));
+                let len = usize::try_from(n).map_err(|_| {
+                    self.budget.resource_diagnostic(span, &BudgetError::overflow("@splat length does not fit usize"))
+                })?;
+                let arr_ty = Type::Array(Box::new(val_e.ty.clone()), len);
+                self.validate_type_layout(&arr_ty, span)?;
+                self.charge_array_layout(&val_e.ty, len, span)?;
+                let slot = self.alloc_local("__splat_arr".into(), arr_ty.clone())?;
+                let ct = match val_e.comptime.as_ref() {
+                    Some(cv) => Some(self.make_comptime_repeat(cv, len, span)?),
+                    None => None,
+                };
                 ExprOut::simple(
                     SirExpr::ArrayRepeat {
                         slot,
                         val: Box::new(val_e.sir),
-                        len: n as usize,
+                        len,
                     },
                     arr_ty,
                     ct,
@@ -15616,10 +16408,21 @@ impl SinglePassCompiler {
                         "forbidden path traversal",
                     ));
                 }
-                let data = std::fs::read_to_string(&rel_path).map_err(|err| {
+                let data = crate::input_budgets::read_string(
+                    std::path::Path::new(&rel_path),
+                    crate::input_budgets::EMBED_STR_MAX_BYTES,
+                )
+                .map_err(|err| {
+                    let detail = match err {
+                        crate::input_budgets::ReadError::TooLarge => format!(
+                            "file exceeds the {} byte limit",
+                            crate::input_budgets::EMBED_STR_MAX_BYTES
+                        ),
+                        crate::input_budgets::ReadError::Io(err) => err.to_string(),
+                    };
                     Diagnostic::error(
                         "E0405",
-                        format!("`@embed_str` failed to read `{rel_path}`: {err}"),
+                        format!("`@embed_str` failed to read `{rel_path}`: {detail}"),
                         span,
                         "file read failed",
                     )
@@ -15907,7 +16710,7 @@ impl SinglePassCompiler {
                 let e_res = self.parse_expr();
                 self.in_comptime_eval = prev_ct;
                 let e = e_res?;
-                let Some(cv) = e.comptime.clone() else {
+                let Some(cv_ref) = e.comptime.as_ref() else {
                     return Err(Diagnostic::error(
                         "E0402",
                         "`@comptime_eval(...)` argument cannot be evaluated at compile time",
@@ -15915,8 +16718,10 @@ impl SinglePassCompiler {
                         "expression depends on runtime state",
                     ));
                 };
-                let sir = self.comptime_val_to_sir(&cv);
-                ExprOut::simple(sir, cv.to_type(), Some(cv))
+                let cv = self.clone_comptime_value(cv_ref, span)?;
+                let sir = self.comptime_val_to_sir(&cv)?;
+                let ty = self.comptime_val_to_type(&cv, span)?;
+                ExprOut::simple(sir, ty, Some(cv))
             }
             "comptime_assert" => {
                 let cond = self.parse_expr()?;
@@ -15972,15 +16777,21 @@ impl SinglePassCompiler {
                         "invalid table length",
                     ));
                 }
-                let mut vals = Vec::with_capacity(n as usize);
-                let mut elems_sir = Vec::with_capacity(n as usize);
+                let len = usize::try_from(n).map_err(|_| {
+                    self.budget.resource_diagnostic(span, &BudgetError::overflow("@bake_table length does not fit usize"))
+                })?;
+                let mut vals = self.reserve_checked_vec(len, span)?;
+                let mut elems_sir = self.reserve_checked_vec(len, span)?;
                 let mut lo = i128::MAX;
                 let mut hi = i128::MIN;
                 for i in 0..n {
                     let args = [ComptimeVal::Int(i)];
                     let v = match self.eval_named_fn_comptime(&fn_name, &args, fn_span) {
                         Ok(value) => value,
-                        Err(_) if self.deferred_scalar_functions.contains_key(&fn_name) => {
+                        Err(error)
+                            if error.code != crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE
+                                && self.deferred_scalar_functions.contains_key(&fn_name) =>
+                        {
                             self.materialize_scalar_function(&fn_name)?;
                             self.eval_named_fn_comptime(&fn_name, &args, fn_span)?
                         }
@@ -15999,12 +16810,14 @@ impl SinglePassCompiler {
                     vals.push(ComptimeVal::Int(iv));
                     elems_sir.push(SirExpr::Int(iv));
                 }
-                let arr_ty = Type::Array(
-                    Box::new(Type::Int(Interval::range(lo, hi))),
-                    n as usize,
-                );
-                let slot = self.alloc_local("__baked_tbl".into(), arr_ty.clone());
-                self.report.comptime_folds += n as usize;
+                let elem_ty = Type::Int(Interval::range(lo, hi));
+                let arr_ty = Type::Array(Box::new(elem_ty.clone()), len);
+                self.validate_type_layout(&arr_ty, span)?;
+                self.charge_array_layout(&elem_ty, len, span)?;
+                let slot = self.alloc_local("__baked_tbl".into(), arr_ty.clone())?;
+                self.report.comptime_folds = self.report.comptime_folds.checked_add(len).ok_or_else(|| {
+                    self.budget.resource_diagnostic(span, &BudgetError::overflow("comptime fold counter overflow"))
+                })?;
                 ExprOut::simple(
                     SirExpr::ArrayLit {
                         slot,
@@ -16206,7 +17019,7 @@ impl SinglePassCompiler {
                     let (pname, pty) = &orig_sig.params[i];
                     self.verify_type_compat(pty, &arg.ty, span, pname)?;
                     if static_mask[i] {
-                        static_vals.push(Self::extract_static_val_or_err(
+                        static_vals.push(self.extract_static_val_or_err(
                             &arg,
                             span,
                             &interp_name,
@@ -16293,7 +17106,7 @@ impl SinglePassCompiler {
                     let (pname, pty) = &orig_sig.params[i];
                     self.verify_type_compat(pty, &arg.ty, span, pname)?;
                     if static_mask[i] {
-                        static_vals.push(Self::extract_static_val_or_err(
+                        static_vals.push(self.extract_static_val_or_err(
                             &arg,
                             span,
                             &orig_sig.name,
@@ -16362,7 +17175,7 @@ impl SinglePassCompiler {
                     let (pname, pty) = &orig_sig.params[i];
                     self.verify_type_compat(pty, &arg.ty, span, pname)?;
                     if static_mask[i] {
-                        static_vals.push(Self::extract_static_val_or_err(
+                        static_vals.push(self.extract_static_val_or_err(
                             &arg,
                             span,
                             &interp_name,
@@ -16559,7 +17372,9 @@ impl SinglePassCompiler {
             | TokenKind::TyOwnedBuf
             | TokenKind::TyMappedPages
             | TokenKind::TyDmaBuf
-            | TokenKind::TyDmaInFlight => Ok(true),
+            | TokenKind::TyDmaInFlight
+            | TokenKind::TyFutexWord
+            | TokenKind::TyFutexParticipant => Ok(true),
             TokenKind::Intrinsic(ref s)
                 if matches!(
                     s.as_str(),
@@ -16644,8 +17459,8 @@ impl SinglePassCompiler {
                 .or_else(|| self.consts.get(&format!("OPT_{fn_name}")))
                 .cloned()
             {
-                let sir = self.comptime_val_to_sir(&cv);
-                return Ok(ExprOut::simple(sir, cv.to_type(), Some(cv)));
+                let sir = self.comptime_val_to_sir(&cv)?;
+                return Ok(ExprOut::simple(sir, self.comptime_val_to_type(&cv, fspan)?, Some(cv)));
             }
             let default_cv = match fn_name {
                 "log_level" => ComptimeVal::Int(2),
@@ -16654,23 +17469,23 @@ impl SinglePassCompiler {
                 "stack_size" => ComptimeVal::Int(16 * 1024 * 1024),
                 _ => ComptimeVal::Int(0),
             };
-            let sir = self.comptime_val_to_sir(&default_cv);
-            return Ok(ExprOut::simple(sir, default_cv.to_type(), Some(default_cv)));
+            let sir = self.comptime_val_to_sir(&default_cv)?;
+            return Ok(ExprOut::simple(sir, self.comptime_val_to_type(&default_cv, fspan)?, Some(default_cv)));
         }
 
         // 2. Constants (`std.math.PI`, `std.elf.ELF_MAGIC_LE`, `std.http.OK`, etc.)
         if self.lexer.peek()?.kind != TokenKind::LParen {
             if let Some(cv) = self.consts.get(fn_name).cloned() {
-                let sir = self.comptime_val_to_sir(&cv);
-                return Ok(ExprOut::simple(sir, cv.to_type(), Some(cv)));
+                let sir = self.comptime_val_to_sir(&cv)?;
+                return Ok(ExprOut::simple(sir, self.comptime_val_to_type(&cv, fspan)?, Some(cv)));
             }
             if let Some((spec, mangled_c)) =
                 crate::std_catalog::catalog_mangled_const(mod_or_fn, fn_name)
             {
                 self.ensure_std_module_loaded(spec)?;
                 if let Some(cv) = self.consts.get(&mangled_c).cloned() {
-                    let sir = self.comptime_val_to_sir(&cv);
-                    return Ok(ExprOut::simple(sir, cv.to_type(), Some(cv)));
+                    let sir = self.comptime_val_to_sir(&cv)?;
+                    return Ok(ExprOut::simple(sir, self.comptime_val_to_type(&cv, fspan)?, Some(cv)));
                 }
             }
             // `std.<ns>.StructType::{ ... }` qualified struct constructor!
@@ -17123,7 +17938,7 @@ impl SinglePassCompiler {
                     let argument_start=self.pending_stmts.len();                    let a_res = self.parse_expr();
                     self.expected_ty_hint = saved_h;
                     let argument=a_res?;
-                    self.sequence_pending_operands(&mut args,argument_start);
+                    self.sequence_pending_operands(&mut args,argument_start)?;
                     args.push(argument);
                     if self.lexer.peek()?.kind == TokenKind::Comma {
                         self.lexer.next_token()?;
@@ -17269,22 +18084,22 @@ impl SinglePassCompiler {
         // Deferred ordinary bodies bind eligible globals at definition time,
         // before any generic const environment of the eventual caller exists.
         if let Some(cv) = self.deferred_constants.as_ref().and_then(|values| values.get(&name)).cloned() {
-            let sir = self.comptime_val_to_sir(&cv);
-            let ty = cv.to_type();
+            let sir = self.comptime_val_to_sir(&cv)?;
+            let ty = self.comptime_val_to_type(&cv, span)?;
             return Ok(ExprOut::simple(sir, ty, Some(cv)));
         }
 
         // 5b. Generic `const N: int` parameter in scope!
         if let Some(cv) = self.const_param_env.get(&name).cloned() {
-            let sir = self.comptime_val_to_sir(&cv);
-            let ty = cv.to_type();
+            let sir = self.comptime_val_to_sir(&cv)?;
+            let ty = self.comptime_val_to_type(&cv, span)?;
             return Ok(ExprOut::simple(sir, ty, Some(cv)));
         }
 
         // 6. Top-level constant / comptime value
         if let Some(cv) = self.consts.get(&name).cloned() {
-            let sir = self.comptime_val_to_sir(&cv);
-            let ty = cv.to_type();
+            let sir = self.comptime_val_to_sir(&cv)?;
+            let ty = self.comptime_val_to_type(&cv, span)?;
             return Ok(ExprOut::simple(sir, ty, Some(cv)));
         }
 
@@ -17342,7 +18157,7 @@ impl SinglePassCompiler {
             let e_res = self.parse_expr();
             self.expected_ty_hint = saved_h;
             let argument=e_res?;
-            self.sequence_pending_operands(&mut args,argument_start);
+            self.sequence_pending_operands(&mut args,argument_start)?;
             args.push(argument);
             idx += 1;
             if self.lexer.peek()?.kind == TokenKind::Comma {
@@ -17397,13 +18212,13 @@ impl SinglePassCompiler {
         for (i, arg) in args.into_iter().enumerate() {
             let expected_pty = &vdef.payload_tys[i];
             self.verify_type_compat(expected_pty, &arg.ty, span, vname)?;
-            let leaves = self.extract_value_leaf_exprs(arg.sir, expected_pty, &mut pre);
+            let leaves = self.extract_value_leaf_exprs(arg.sir, expected_pty, &mut pre)?;
             for (&dst_fi, le) in vdef.payload_field_indices[i].iter().zip(leaves.into_iter()) {
                 fields[dst_fi] = le;
             }
         }
         self.pending_stmts.extend(pre);
-        let slot = self.alloc_local("__adt_lit".into(), Type::Struct(adt.name.clone()));
+        let slot = self.alloc_local("__adt_lit".into(), Type::Struct(adt.name.clone()))?;
         Ok(ExprOut::simple(
             SirExpr::StructLit { slot, fields },
             Type::Struct(adt.name.clone()),
@@ -17449,7 +18264,7 @@ impl SinglePassCompiler {
             let fval_res = self.parse_expr();
             self.expected_ty_hint = saved_h;
             let fval = fval_res?;
-            if self.pending_stmts.len()!=field_start{let pre=self.pending_stmts.split_off(field_start);for name in &parsed_fields{self.snapshot_pending_operand(field_map.get_mut(name).unwrap());}self.pending_stmts.extend(pre);}
+            if self.pending_stmts.len()!=field_start{let pre=self.pending_stmts.split_off(field_start);for name in &parsed_fields{self.snapshot_pending_operand(field_map.get_mut(name).unwrap())?;}self.pending_stmts.extend(pre);}
             self.verify_type_compat(&expected_ty, &fval.ty, fspan, &fname)?;
             parsed_fields.push(fname.clone());
             field_map.insert(fname, fval);
@@ -17482,7 +18297,7 @@ impl SinglePassCompiler {
                 } else {
                     all_ct = false;
                 }
-                let leaves = self.extract_value_leaf_exprs(fv.sir, &uf.ty, &mut pre);
+                let leaves = self.extract_value_leaf_exprs(fv.sir, &uf.ty, &mut pre)?;
                 for (k, le) in leaves.into_iter().enumerate() {
                     ordered_sir[uf.qword_offset + k] = le;
                 }
@@ -17509,7 +18324,7 @@ impl SinglePassCompiler {
             }
         }
         self.pending_stmts.extend(pre);
-        let slot = self.alloc_local("__struct_lit".into(), Type::Struct(name.to_string()));
+        let slot = self.alloc_local("__struct_lit".into(), Type::Struct(name.to_string()))?;
         let ct = if all_ct {
             Some(ComptimeVal::Struct(name.to_string(), ordered_ct))
         } else {
@@ -17536,7 +18351,7 @@ impl SinglePassCompiler {
             let a_res = self.parse_expr();
             self.expected_ty_hint = saved_h;
             let argument=a_res?;
-            self.sequence_pending_operands(&mut args,argument_start);
+            self.sequence_pending_operands(&mut args,argument_start)?;
             args.push(argument);
             idx += 1;
             if self.lexer.peek()?.kind == TokenKind::Comma {
@@ -17714,7 +18529,7 @@ impl SinglePassCompiler {
             let is_ct_param = sig.comptime_params.get(i).copied().unwrap_or(false);
             self.verify_type_compat(pty, &arg.ty, span.merge(end_span), pname)?;
             if is_ct_param {
-                let sv = Self::extract_static_val_or_err(&arg, span.merge(end_span), &sig.name)?;
+                let sv = self.extract_static_val_or_err(&arg, span.merge(end_span), &sig.name)?;
                 static_param_vals.push(sv);
             }
             if self.is_linear_type(pty) {
@@ -17731,14 +18546,17 @@ impl SinglePassCompiler {
                     call_subst.insert(pname.clone(), sym_arg);
                 }
             }
-            auto_ct_opts.push(arg.comptime.clone());
+            auto_ct_opts.push(match arg.comptime.as_ref() {
+                Some(value) => Some(self.clone_comptime_value(value, span.merge(end_span))?),
+                None => None,
+            });
             if let Some(cv) = arg.comptime {
                 ct_args.push(cv);
             } else {
                 all_ct = false;
             }
             if matches!(pty, Type::Struct(_)) {
-                let leaves = self.extract_value_leaf_exprs(arg.sir, pty, &mut call_pre);
+                let leaves = self.extract_value_leaf_exprs(arg.sir, pty, &mut call_pre)?;
                 if !is_ct_param {
                     dyn_sir_args.extend(leaves.iter().cloned());
                 }
@@ -17789,7 +18607,7 @@ impl SinglePassCompiler {
 
         if has_struct_abi {
             if let Type::Struct(ref ret_sname) = refined_ret_ty {
-                let sret_arr = self.alloc_local("__sret_buf".into(),Type::Struct(ret_sname.clone()));
+                let sret_arr = self.alloc_local("__sret_buf".into(),Type::Struct(ret_sname.clone()))?;
                 sir_args.push(SirExpr::StdCall {
                     func: StdFn::SretBorrow,
                     args: vec![SirExpr::Var(sret_arr)],
@@ -17798,7 +18616,7 @@ impl SinglePassCompiler {
                     func_name: sig.name,
                     args: sir_args,
                 }));
-                let res_slot = self.alloc_local("__call_res".into(), refined_ret_ty.clone());
+                let res_slot = self.alloc_local("__call_res".into(), refined_ret_ty.clone())?;
                 if any_user_arg_tainted && self.type_contains_slice(&refined_ret_ty) {
                     self.local_slice_tainted_slots.insert(res_slot);
                 }
@@ -17828,14 +18646,20 @@ impl SinglePassCompiler {
 
         // Automatic Compile-Time Partial Evaluation of pure calls with constant arguments!
         if all_ct {
-            if let Ok(cv) = self.eval_named_fn_comptime(&sig.name, &ct_args, span) {
-                let sir = self.comptime_val_to_sir(&cv);
-                let ty = match (&refined_ret_ty, &cv) {
-                    (Type::Int(_), ComptimeVal::Int(v)) => Type::Int(Interval::exact(*v)),
-                    _ => refined_ret_ty.clone(),
-                };
-                self.report.comptime_folds += 1;
-                return Ok(ExprOut::simple(sir, ty, Some(cv)));
+            match self.eval_named_fn_comptime(&sig.name, &ct_args, span) {
+                Ok(cv) => {
+                    let sir = self.comptime_val_to_sir(&cv)?;
+                    let ty = match (&refined_ret_ty, &cv) {
+                        (Type::Int(_), ComptimeVal::Int(v)) => Type::Int(Interval::exact(*v)),
+                        _ => refined_ret_ty.clone(),
+                    };
+                    self.report.comptime_folds += 1;
+                    return Ok(ExprOut::simple(sir, ty, Some(cv)));
+                }
+                Err(error) if error.code == crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE => {
+                    return Err(error);
+                }
+                Err(_) => {}
             }
         }
 
@@ -17874,10 +18698,11 @@ impl SinglePassCompiler {
                     Type::Slice { mutable: false, .. } | Type::Array(_, _)
                 );
                 if is_static_prog_ty {
-                    if let Some(Some(sv)) = auto_ct_opts
-                        .get(idx)
-                        .and_then(|o| o.as_ref().map(Self::comptime_to_static_val))
-                    {
+                    let static_value = match auto_ct_opts.get(idx).and_then(|o| o.as_ref()) {
+                        Some(cv) => self.comptime_to_static_val(cv, span)?,
+                        None => None,
+                    };
+                    if let Some(sv) = static_value {
                         auto_mask[idx] = true;
                         auto_svals.push(sv);
                         continue;
@@ -17912,20 +18737,274 @@ impl SinglePassCompiler {
         ))
     }
 
-    fn pending_fallback_read(&mut self,mut target:ExprOut,index:ExprOut,fallback:ExprOut,mut pre:Vec<SirStmt>,len:Option<usize>,ty:Type)->ExprOut{
+    fn pending_fallback_read(&mut self,mut target:ExprOut,index:ExprOut,fallback:ExprOut,mut pre:Vec<SirStmt>,len:Option<usize>,ty:Type)->Result<ExprOut,Diagnostic>{
         if !matches!(target.sir,SirExpr::Var(_)){
-            let slot=self.alloc_local("__read_target".into(),target.ty.clone());let mut init=std::mem::replace(&mut target.sir,SirExpr::Var(slot));
+            let slot=self.alloc_local("__read_target".into(),target.ty.clone())?;let mut init=std::mem::replace(&mut target.sir,SirExpr::Var(slot));
             match &mut init{SirExpr::ArrayLit {slot:base,..}|SirExpr::ArrayRepeat {slot:base,..}=>*base=slot,_=>{}}
             self.pending_stmts.push(SirStmt::Let {slot,init});
         }
-        let index_slot=self.alloc_local("__read_index".into(),index.ty);self.pending_stmts.push(SirStmt::Let {slot:index_slot,init:index.sir});
+        let index_slot=self.alloc_local("__read_index".into(),index.ty)?;self.pending_stmts.push(SirStmt::Let {slot:index_slot,init:index.sir});
         let count=len.map_or_else(||SirExpr::StdCall {func:StdFn::BufLen,args:vec![target.sir.clone()]},|n|SirExpr::Int(n as i64));
         let binary=|op,lhs,rhs|SirExpr::Binary {op,lhs:Box::new(lhs),rhs:Box::new(rhs),lhs_iv:Interval::full_i64(),rhs_iv:Interval::full_i64()};
         let cond=binary(BinOp::And,binary(BinOp::Ge,SirExpr::Var(index_slot),SirExpr::Int(0)),binary(BinOp::Lt,SirExpr::Var(index_slot),count));
         let read=if let Some(len)=len{let SirExpr::Var(base_slot)=target.sir else{unreachable!()};SirExpr::SafeGetOr {base_slot,len,idx:Box::new(SirExpr::Var(index_slot)),fallback:Box::new(crate::adt_generics::default_zero_sir_for_scalar(&ty))}}else{SirExpr::StdCall {func:StdFn::BufRead,args:vec![target.sir,SirExpr::Var(index_slot),SirExpr::Int(0)]}};
-        let slot=self.alloc_local("__read_value".into(),ty.clone());pre.push(SirStmt::Let {slot,init:fallback.sir});
+        let slot=self.alloc_local("__read_value".into(),ty.clone())?;pre.push(SirStmt::Let {slot,init:fallback.sir});
         self.pending_stmts.push(SirStmt::If {cond,then_body:vec![SirStmt::Let {slot,init:read}],else_body:pre});
-        ExprOut::simple(SirExpr::Var(slot),ty,None)
+        Ok(ExprOut::simple(SirExpr::Var(slot),ty,None))
+    }
+
+    /// Source spelling of the scoped futex intrinsics (futex v3). These arms
+    /// only shape source syntax into the SIR forms the mandatory verifier
+    /// admits — binding statements for create/drop, direct local operands, a
+    /// compile-time worker name — and produce precise source diagnostics.
+    /// Every safety property remains the verifier's fail-closed judgement on
+    /// the final snapshot: source that slips past these checks is still
+    /// rejected there as E0901.
+    fn parse_futex_std_call(&mut self, func: StdFn, span: Span) -> Result<ExprOut, Diagnostic> {
+        self.expect(&TokenKind::LParen, "`(`")?;
+        // The leading worker name of run/execute is a compile-time symbol,
+        // not a value: the language has no function pointers, and the SIR
+        // variant carries the bound name as its symbol field. The mandatory
+        // verifier re-checks the bound signature on the final snapshot.
+        let worker = if matches!(func, StdFn::ScopedRun { .. } | StdFn::ScopedExecute { .. }) {
+            let (name, nspan) = self.expect_ident("futex worker function")?;
+            if self.generic_fns.contains_key(&name) {
+                return Err(Diagnostic::error(
+                    "E0113",
+                    format!("futex worker `{name}` must be a non-generic function"),
+                    nspan,
+                    "generic worker rejected",
+                )
+                .with_fix("give the worker a concrete signature without type parameters"));
+            }
+            if !self.fn_sigs.contains_key(&name)
+                && !self.function_declarations.contains_key(&name)
+                && !self.funcs.iter().any(|f| f.name == name)
+            {
+                return Err(Diagnostic::error(
+                    "E0012",
+                    format!("futex worker `{name}` is not declared in this program"),
+                    nspan,
+                    "unknown worker function",
+                )
+                .with_fix(&format!(
+                    "declare `fn {name}(p: FutexParticipant, index: int) -> int` before this call"
+                )));
+            }
+            if self.lexer.peek()?.kind != TokenKind::Comma {
+                return Err(Diagnostic::error(
+                    "E0113",
+                    format!("`{func:?}` expects the worker function name followed by its operands"),
+                    nspan,
+                    "missing worker operands",
+                )
+                .with_fix("call it as `std.os.futex_run(worker, word, count)`"));
+            }
+            self.lexer.next_token()?;
+            Some(self.intern_string(name))
+        } else {
+            None
+        };
+        let mut args: Vec<ExprOut> = Vec::new();
+        while self.lexer.peek()?.kind != TokenKind::RParen {
+            args.push(self.parse_expr()?);
+            if self.lexer.peek()?.kind == TokenKind::Comma {
+                self.lexer.next_token()?;
+            }
+        }
+        let end = self.expect(&TokenKind::RParen, "`)`")?;
+        let call_span = span.merge(end.span);
+        let expect = match func {
+            StdFn::ScopedWordLoad => 1,
+            StdFn::ScopedWordStore | StdFn::ScopedWordWait | StdFn::ScopedWordWake => 2,
+            StdFn::ScopedWordCas => 3,
+            _ => 2,
+        };
+        if args.len() != expect {
+            return Err(Diagnostic::error(
+                "E0113",
+                format!("`{func:?}` expects {expect} operand(s), got {}", args.len()),
+                call_span,
+                "invalid futex operand count",
+            )
+            .with_fix("pass the documented number of operands for this futex operation"));
+        }
+        let err = |msg: String, fix: String| {
+            Diagnostic::error("E0113", msg, call_span, "invalid futex operand type").with_fix(&fix)
+        };
+        match func {
+            StdFn::ScopedRun { .. } | StdFn::ScopedExecute { .. } => {
+                let worker = worker.expect("worker name parsed for run/execute");
+                let (word, count) = (&args[0], &args[1]);
+                match func {
+                    StdFn::ScopedRun { .. } => {
+                        if !matches!(word.ty, Type::ScopedFutexWord) || !matches!(word.sir, SirExpr::Var(_)) {
+                            return Err(err(
+                                "futex_run expects the futex word as a direct local variable".into(),
+                                "bind the word with `let w = std.os.futex_create(...)` and pass `w`".into(),
+                            ));
+                        }
+                        if !count.ty.is_int() {
+                            return Err(err(
+                                "futex_run expects an integer worker count".into(),
+                                "pass an integer count in 0..=64, e.g. `std.os.futex_run(worker, w, 4)`".into(),
+                            ));
+                        }
+                        return Ok(ExprOut::simple(
+                            SirExpr::StdCall {
+                                func: StdFn::ScopedRun { worker },
+                                args: vec![word.sir.clone(), count.sir.clone()],
+                            },
+                            Type::int(),
+                            None,
+                        ));
+                    }
+                    StdFn::ScopedExecute { .. } => {
+                        if !word.ty.is_int() || !count.ty.is_int() {
+                            return Err(err(
+                                "futex_execute expects integer (initial, count) operands".into(),
+                                "pass `std.os.futex_execute(worker, initial, count)` with integers".into(),
+                            ));
+                        }
+                        return Ok(ExprOut::simple(
+                            SirExpr::StdCall {
+                                func: StdFn::ScopedExecute { worker },
+                                args: vec![word.sir.clone(), count.sir.clone()],
+                            },
+                            Type::int(),
+                            None,
+                        ));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            StdFn::ScopedWordCreate => {
+                if !args[0].ty.is_int() {
+                    return Err(err(
+                        "futex_create expects an integer initial word".into(),
+                        "pass a u32-range integer, e.g. `std.os.futex_create(0, status)`".into(),
+                    ));
+                }
+                let valid_status = matches!(
+                    &args[1].ty,
+                    Type::Slice { elem, mutable: true } if matches!(elem.as_ref(), Type::Int(_))
+                );
+                if !valid_status {
+                    return Err(err(
+                        "futex_create expects a mutable int slice status buffer".into(),
+                        "pass `&mut status` over a local `[int; N]` array, e.g. `std.os.futex_create(0, &mut status)`".into(),
+                    ));
+                }
+                self.invalidate_comptime_slice(&args[1].sir);
+                // Materialize a non-local slice operand (e.g. `&mut arr`)
+                // into its own slice local: the mandatory status-site check
+                // requires a direct slice local whose defining let is
+                // `SliceFromArray(frame_array, literal_extent)`.
+                if !matches!(args[1].sir, SirExpr::Var(_)) {
+                    self.snapshot_pending_operand(&mut args[1])?;
+                }
+                return Ok(ExprOut::simple(
+                    SirExpr::StdCall {
+                        func: StdFn::ScopedWordCreate,
+                        args: vec![args[0].sir.clone(), args[1].sir.clone()],
+                    },
+                    Type::ScopedFutexWord,
+                    None,
+                ));
+            }
+            StdFn::ScopedWordDrop => {
+                if !matches!(args[0].ty, Type::ScopedFutexWord) || !matches!(args[0].sir, SirExpr::Var(_)) {
+                    return Err(err(
+                        "futex_drop expects the futex word as a direct local variable".into(),
+                        "pass the word variable created by `futex_create`".into(),
+                    ));
+                }
+                let valid_status = matches!(
+                    &args[1].ty,
+                    Type::Slice { elem, mutable: true } if matches!(elem.as_ref(), Type::Int(_))
+                );
+                if !valid_status {
+                    return Err(err(
+                        "futex_drop expects a mutable int slice status buffer".into(),
+                        "pass the same `&mut status` slice used at creation".into(),
+                    ));
+                }
+                self.consume_linear_expr(&args[0].sir, &args[0].ty, call_span)?;
+                self.invalidate_comptime_slice(&args[1].sir);
+                if !matches!(args[1].sir, SirExpr::Var(_)) {
+                    self.snapshot_pending_operand(&mut args[1])?;
+                }
+                return Ok(ExprOut::simple(
+                    SirExpr::StdCall {
+                        func: StdFn::ScopedWordDrop,
+                        args: vec![args[0].sir.clone(), args[1].sir.clone()],
+                    },
+                    Type::ScopedFutexWord,
+                    None,
+                ));
+            }
+            StdFn::ScopedWordLoad => {
+                if !matches!(args[0].ty, Type::ScopedFutexParticipant) || !matches!(args[0].sir, SirExpr::Var(_)) {
+                    return Err(err(
+                        "futex_load expects the worker's participant parameter".into(),
+                        "word operations are only valid inside the bound worker, on its `FutexParticipant` parameter".into(),
+                    ));
+                }
+                return Ok(ExprOut::simple(
+                    SirExpr::StdCall {
+                        func: StdFn::ScopedWordLoad,
+                        args: vec![args[0].sir.clone()],
+                    },
+                    Type::int(),
+                    None,
+                ));
+            }
+            StdFn::ScopedWordStore | StdFn::ScopedWordWait | StdFn::ScopedWordWake => {
+                if !matches!(args[0].ty, Type::ScopedFutexParticipant) || !matches!(args[0].sir, SirExpr::Var(_)) {
+                    return Err(err(
+                        "futex word operations expect the worker's participant parameter".into(),
+                        "word operations are only valid inside the bound worker, on its `FutexParticipant` parameter".into(),
+                    ));
+                }
+                if !args[1].ty.is_int() {
+                    return Err(err(
+                        format!("`{func:?}` expects an integer operand"),
+                        "pass an integer value/expected/count operand".into(),
+                    ));
+                }
+                return Ok(ExprOut::simple(
+                    SirExpr::StdCall {
+                        func,
+                        args: vec![args[0].sir.clone(), args[1].sir.clone()],
+                    },
+                    Type::int(),
+                    None,
+                ));
+            }
+            StdFn::ScopedWordCas => {
+                if !matches!(args[0].ty, Type::ScopedFutexParticipant) || !matches!(args[0].sir, SirExpr::Var(_)) {
+                    return Err(err(
+                        "futex_cas expects the worker's participant parameter".into(),
+                        "word operations are only valid inside the bound worker, on its `FutexParticipant` parameter".into(),
+                    ));
+                }
+                if !args[1].ty.is_int() || !args[2].ty.is_int() {
+                    return Err(err(
+                        "futex_cas expects integer (expected, new) operands".into(),
+                        "pass integer operands, e.g. `std.os.futex_cas(p, old, old + 1)`".into(),
+                    ));
+                }
+                return Ok(ExprOut::simple(
+                    SirExpr::StdCall {
+                        func: StdFn::ScopedWordCas,
+                        args: vec![args[0].sir.clone(), args[1].sir.clone(), args[2].sir.clone()],
+                    },
+                    Type::int(),
+                    None,
+                ));
+            }
+            _ => unreachable!(),
+        }
     }
 
     fn parse_std_call(&mut self, func: StdFn, span: Span) -> Result<ExprOut, Diagnostic> {
@@ -17953,6 +19032,23 @@ impl SinglePassCompiler {
         ) {
             return self.parse_hw_dma_std_call(func, span);
         }
+        // Scoped futex source API (futex v3): the bounded owner form and the
+        // complete-scope execute form, spelled for source with the worker
+        // function named at the call site.
+        if matches!(
+            func,
+            StdFn::ScopedRun { .. }
+                | StdFn::ScopedExecute { .. }
+                | StdFn::ScopedWordCreate
+                | StdFn::ScopedWordDrop
+                | StdFn::ScopedWordLoad
+                | StdFn::ScopedWordStore
+                | StdFn::ScopedWordCas
+                | StdFn::ScopedWordWait
+                | StdFn::ScopedWordWake
+        ) {
+            return self.parse_futex_std_call(func, span);
+        }
         self.expect(&TokenKind::LParen, "`(`")?;
         let mut args:Vec<ExprOut> = Vec::new();
         let mut fallback_pre=Vec::new();
@@ -17967,7 +19063,7 @@ impl SinglePassCompiler {
                     // aggregate copies. Preserve a named target's identity;
                     // materialize only an unevaluated inline constructor.
                     if matches!(value.ty,Type::Array(..))&&matches!(value.sir,SirExpr::Var(_)){continue;}
-                    self.snapshot_pending_operand(value);
+                    self.snapshot_pending_operand(value)?;
                 }
                 self.pending_stmts.extend(pre);
             }
@@ -18279,17 +19375,15 @@ impl SinglePassCompiler {
                 if !fallback_pre.is_empty(){
                     let ty=if elem_ty.is_int(){Type::Int(elem_ty.interval().join(args[2].ty.interval()))}else{(*elem_ty).clone()};
                     let target=args.remove(0);let index=args.remove(0);let fallback=args.remove(0);
-                    return Ok(self.pending_fallback_read(target,index,fallback,fallback_pre,Some(len),ty));
+                    return Ok(self.pending_fallback_read(target,index,fallback,fallback_pre,Some(len),ty)?);
                 }
-                if args.iter().all(|a| a.comptime.is_some()) {
-                    let cargs: Vec<ComptimeVal> =
-                        args.iter().map(|a| a.comptime.clone().unwrap()).collect();
-                    if let Some(cv) = StdFn::GetOr.eval_comptime(&cargs) {
-                        let sir = self.comptime_val_to_sir(&cv);
-                        return Ok(ExprOut::simple(sir, cv.to_type(), Some(cv)));
+                if let Some(cargs) = self.clone_comptime_args(&args, span)? {
+                    if let Some(cv) = self.eval_std_comptime(StdFn::GetOr, &cargs, span)? {
+                        let sir = self.comptime_val_to_sir(&cv)?;
+                        return Ok(ExprOut::simple(sir, self.comptime_val_to_type(&cv, span)?, Some(cv)));
                     }
                 }
-                if !matches!(args[0].sir,SirExpr::Var(_)){self.snapshot_pending_operand(&mut args[0]);}
+                if !matches!(args[0].sir,SirExpr::Var(_)){self.snapshot_pending_operand(&mut args[0])?;}
                 let SirExpr::Var(base_slot)=args[0].sir else{unreachable!()};
                 let joined_ty = if elem_ty.is_int() {
                     Type::Int(elem_ty.interval().join(args[2].ty.interval()))
@@ -18353,9 +19447,9 @@ impl SinglePassCompiler {
                 self.consume_linear_expr(&args[0].sir, &args[0].ty, call_span)?;
                 self.invalidate_comptime_slice(&args[1].sir);
 
-                let status_slot = self.alloc_local("__page_unmap_status".into(), args[1].ty.clone());
+                let status_slot = self.alloc_local("__page_unmap_status".into(), args[1].ty.clone())?;
                 self.pending_stmts.push(SirStmt::Let { slot: status_slot, init: args[1].sir.clone() });
-                let owner_slot = self.alloc_local("__page_unmap_owner".into(), Type::MappedPages);
+                let owner_slot = self.alloc_local("__page_unmap_owner".into(), Type::MappedPages)?;
                 self.pending_stmts.push(SirStmt::Let {
                     slot: owner_slot,
                     init: SirExpr::StdCall { func: StdFn::UnmapPages, args: vec![args[0].sir.clone(), SirExpr::Var(status_slot)] },
@@ -18372,7 +19466,7 @@ impl SinglePassCompiler {
                 };
                 fields[failed.payload_field_indices[0][0]] = SirExpr::Var(owner_slot);
                 fields[failed.payload_field_indices[1][0]] = status_value;
-                let result_slot = self.alloc_local("__page_unmap_result".into(), result_ty.clone());
+                let result_slot = self.alloc_local("__page_unmap_result".into(), result_ty.clone())?;
                 return Ok(ExprOut::simple(SirExpr::StructLit { slot: result_slot, fields }, result_ty, None));
             }
             StdFn::MappedLen => {
@@ -18395,6 +19489,48 @@ impl SinglePassCompiler {
                 }
                 if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::AdvisePages,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
+            }
+            StdFn::Msync => {
+                if args.len()!=4 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() || args[3].ty!=Type::Enum("MsSync".into()) {
+                    return Err(Diagnostic::error("E0113", "msync expects (MappedPages, byte_offset, byte_len, MsSync)", call_span, "invalid msync operands"));
+                }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::Msync,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
+            }
+            StdFn::Mincore => {
+                if args.len()!=4 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() || !matches!(args[3].ty,Type::Slice {..}) {
+                    return Err(Diagnostic::error("E0113", "mincore expects (MappedPages, byte_offset, byte_len, &mut [u8])", call_span, "invalid mincore operands"));
+                }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::Mincore,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
+            }
+            StdFn::Mlock => {
+                if args.len()!=3 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() {
+                    return Err(Diagnostic::error("E0113", "mlock expects (MappedPages, byte_offset, byte_len)", call_span, "invalid mlock operands"));
+                }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::Mlock,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
+            }
+            StdFn::Munlock => {
+                if args.len()!=3 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() {
+                    return Err(Diagnostic::error("E0113", "munlock expects (MappedPages, byte_offset, byte_len)", call_span, "invalid munlock operands"));
+                }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::Munlock,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
+            }
+            StdFn::FutexWaitv => {
+                if args.len()!=4 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() || !args[3].ty.is_int() {
+                    return Err(Diagnostic::error("E0113", "futex_waitv expects (MappedPages, byte_offset, expected_value, timeout_ms)", call_span, "invalid futex_waitv operands"));
+                }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::FutexWaitv,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
+            }
+            StdFn::FutexWake => {
+                if args.len()!=3 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() {
+                    return Err(Diagnostic::error("E0113", "futex_wake expects (MappedPages, byte_offset, count)", call_span, "invalid futex_wake operands"));
+                }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::FutexWake,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
             }
             StdFn::MappedWrite => {
                 if args.len()!=3 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() {
@@ -18482,7 +19618,7 @@ impl SinglePassCompiler {
                 if let SirExpr::Var(s) = args[0].sir {
                     self.check_linear_alive(s, call_span)?;
                 }
-                if !fallback_pre.is_empty(){let target=args.remove(0);let index=args.remove(0);let fallback=args.remove(0);return Ok(self.pending_fallback_read(target,index,fallback,fallback_pre,None,Type::int()));}
+                if !fallback_pre.is_empty(){let target=args.remove(0);let index=args.remove(0);let fallback=args.remove(0);return Ok(self.pending_fallback_read(target,index,fallback,fallback_pre,None,Type::int())?);}
                 return Ok(ExprOut::simple(
                     SirExpr::StdCall {
                         func: StdFn::BufRead,
@@ -18732,7 +19868,7 @@ impl SinglePassCompiler {
                                 "expected integer slice",
                             ));
                         }
-                        let elem_size = elem.byte_size(&self.structs) as u8;
+                        let elem_size = self.checked_byte_size(&elem)? as u8;
                         let (signed, bits) = match **elem {
                             Type::BitInt { signed, bits } => (signed, bits),
                             Type::Bool => (false, 1),
@@ -18757,21 +19893,25 @@ impl SinglePassCompiler {
         }
 
         // General Comptime evaluation for any pure std function!
-        if func.is_pure() && args.iter().all(|a| a.comptime.is_some()) {
-            let ct_args: Vec<ComptimeVal> =
-                args.iter().map(|a| a.comptime.clone().unwrap()).collect();
-            if let Some(cv) = func.eval_comptime(&ct_args) {
-                let sir = self.comptime_val_to_sir(&cv);
-                let ty = cv.to_type();
-                self.report.comptime_folds += 1;
-                return Ok(ExprOut::simple(sir, ty, Some(cv)));
+        if func.is_pure() {
+            if let Some(ct_args) = self.clone_comptime_args(&args, span)? {
+                if let Some(cv) = self.eval_std_comptime(func, &ct_args, span)? {
+                    let sir = self.comptime_val_to_sir(&cv)?;
+                    let ty = self.comptime_val_to_type(&cv, span)?;
+                    self.report.comptime_folds += 1;
+                    return Ok(ExprOut::simple(sir, ty, Some(cv)));
+                }
             }
         }
 
         if func==StdFn::Utf8IsValid {
             if args.len()!=1 || !matches!(args[0].ty,Type::Str) {return Err(Diagnostic::error("E0100","utf8_is_valid expects one str",call_span,"invalid UTF-8 validator operand"));}
             if self.loaded_std_modules.insert("$runtime.utf8") {
-                self.with_saved_fn_state(include_str!("../runtime/host/utf8.gld"),|this| {
+                let utf8_source = include_str!("../runtime/host/utf8.gld");
+                self.budget.charge_expanded_bytes(utf8_source.len()).map_err(|error| {
+                    self.budget.resource_diagnostic(span, &error)
+                })?;
+                self.with_saved_fn_state(utf8_source,|this| {
                     while this.lexer.peek()?.kind!=TokenKind::Eof {this.parse_top_level()?;}Ok(())
                 })?;
             }
@@ -19515,6 +20655,16 @@ impl SinglePassCompiler {
 
     // ==================== COMPTIME SIR INTERPRETER (CTFE) ====================
 
+    fn eval_std_comptime(
+        &self,
+        func: StdFn,
+        args: &[ComptimeVal],
+        span: Span,
+    ) -> Result<Option<ComptimeVal>, Diagnostic> {
+        func.eval_comptime_with_budget(args, &self.budget)
+            .map_err(|error| self.budget.resource_diagnostic(span, &error))
+    }
+
     pub fn eval_named_fn_comptime(
         &self,
         name: &str,
@@ -19522,7 +20672,7 @@ impl SinglePassCompiler {
         span: Span,
     ) -> Result<ComptimeVal, Diagnostic> {
         if let Some(std_fn) = StdFn::resolve(None, name) {
-            if let Some(v) = std_fn.eval_comptime(args) {
+            if let Some(v) = self.eval_std_comptime(std_fn, args, span)? {
                 return Ok(v);
             }
         }
@@ -19556,22 +20706,36 @@ impl SinglePassCompiler {
         func_name: &str,
         args: &[SirExpr],
         span: Span,
-    ) -> Option<ComptimeVal> {
-        let f = self.funcs.iter().find(|f| f.name == func_name)?;
+    ) -> Result<Option<ComptimeVal>, Diagnostic> {
+        let Some(f) = self.funcs.iter().find(|f| f.name == func_name) else {
+            return Ok(None);
+        };
         if !f.is_async {
-            return None;
+            return Ok(None);
         }
         // Evaluate arguments at comptime with a minimal (empty) environment.
-        // Non-constant args (e.g. local `Var`s) fail here and skip the fold.
-        let mut env = vec![ComptimeVal::Void; 1];
-        let mut ct_args = Vec::with_capacity(args.len());
-        for a in args {
-            let mut fuel = 500_000usize;
-            let v = self.eval_sir_expr(a, &mut env, &mut fuel, span).ok()?;
-            ct_args.push(v);
-        }
+        // Ordinary evaluation failures still skip the optional fold, but a
+        // resource exhaustion must never be hidden by that fallback.
+        let mut env = self.make_comptime_env(1, span)?;
+        let mut ct_args = self.reserve_checked_vec(args.len(), span)?;
+        // Argument evaluation and the eventual call are one logical CTFE
+        // operation.  Keep the compatibility fuel across both instead of
+        // granting a fresh local allowance to every argument.
         let mut fuel = 500_000usize;
-        self.eval_sir_fn(f, &ct_args, &mut fuel, span).ok()
+        for a in args {
+            match self.eval_sir_expr(a, &mut env, &mut fuel, span) {
+                Ok(v) => ct_args.push(v),
+                Err(error) if error.code == crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE => {
+                    return Err(error);
+                }
+                Err(_) => return Ok(None),
+            }
+        }
+        match self.eval_sir_fn(f, &ct_args, &mut fuel, span) {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if error.code == crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE => Err(error),
+            Err(_) => Ok(None),
+        }
     }
 
     fn eval_sir_fn(
@@ -19581,12 +20745,17 @@ impl SinglePassCompiler {
         fuel: &mut usize,
         span: Span,
     ) -> Result<ComptimeVal, Diagnostic> {
+        // The legacy thread-local call guard remains a compatibility check,
+        // but nested calls also consume the invocation's shared depth budget.
+        let _budget_depth = self.budget.enter_nesting().map_err(|error| {
+            self.budget.resource_diagnostic(span, &error)
+        })?;
         let _depth = CtfeCallGuard::enter(span)?;
         if args.len() != f.params.len() { return Err(Self::mega_error("E0903", "comptime call arity mismatch", span)); }
-        let mut env = vec![ComptimeVal::Void; f.locals.len().max(1)];
+        let mut env = self.make_comptime_env(f.locals.len().max(1), span)?;
         for (i, (_, _, slot)) in f.params.iter().enumerate() {
             if let Some(v) = args.get(i) {
-                env[*slot] = v.clone();
+                env[*slot] = self.clone_comptime_value(v, span)?;
             }
         }
         match self.eval_sir_stmts(&f.body, &mut env, fuel, span)? {
@@ -19595,8 +20764,18 @@ impl SinglePassCompiler {
         }
     }
 
-    fn tick_fuel(fuel: &mut usize, span: Span) -> Result<(), Diagnostic> {
+    fn tick_fuel(&self, fuel: &mut usize, span: Span) -> Result<(), Diagnostic> {
+        // The legacy per-call fuel is only a compatibility guard.  The shared
+        // invocation counter is charged first and is never reset by nested
+        // evaluator calls.
+        self.budget.charge_ctfe_work(1).map_err(|error| {
+            self.budget.resource_diagnostic(span, &error)
+        })?;
         if *fuel == 0 {
+            // This is the legacy per-evaluation compatibility guard, not the
+            // invocation budget. Optional CTFE folds may still fall back to
+            // runtime code when this local guard is exhausted; the shared
+            // charge above remains fatal and is never hidden by that fallback.
             return Err(Diagnostic::error(
                 "E0401",
                 "`comptime` evaluation exceeded 500,000 deterministic steps",
@@ -19605,7 +20784,9 @@ impl SinglePassCompiler {
             )
             .with_fix("ensure your `comptime` loop/recursion has a terminating base case"));
         }
-        *fuel -= 1;
+        *fuel = fuel.checked_sub(1).ok_or_else(|| {
+            self.budget.resource_diagnostic(span, &BudgetError::overflow("CTFE fuel underflow"))
+        })?;
         Ok(())
     }
 
@@ -19617,7 +20798,7 @@ impl SinglePassCompiler {
         span: Span,
     ) -> Result<CtFlow, Diagnostic> {
         for s in stmts {
-            Self::tick_fuel(fuel, span)?;
+            self.tick_fuel(fuel, span)?;
             match s {
                 SirStmt::Let { slot, init } | SirStmt::Assign { slot, val: init } => {
                     let v = self.eval_sir_expr(init, env, fuel, span)?;
@@ -19670,7 +20851,7 @@ impl SinglePassCompiler {
                 }
                 SirStmt::While { cond, body } => {
                     while self.eval_sir_bool(cond, env, fuel, span)? {
-                        Self::tick_fuel(fuel, span)?;
+                        self.tick_fuel(fuel, span)?;
                         match self.eval_sir_stmts(body, env, fuel, span)? {
                             CtFlow::Next | CtFlow::Continue => {}
                             CtFlow::Break => break,
@@ -19687,7 +20868,7 @@ impl SinglePassCompiler {
                     let s = self.eval_sir_int(start, env, fuel, span)?;
                     let e = self.eval_sir_int(end, env, fuel, span)?;
                     for iv in s..e {
-                        Self::tick_fuel(fuel, span)?;
+                        self.tick_fuel(fuel, span)?;
                         env[*iter_slot] = ComptimeVal::Int(iv);
                         match self.eval_sir_stmts(body, env, fuel, span)? {
                             CtFlow::Next | CtFlow::Continue => {}
@@ -19704,7 +20885,17 @@ impl SinglePassCompiler {
                     let sv = self.eval_sir_int(scrut, env, fuel, span)?;
                     let mut matched = false;
                     for (vals, cb) in cases {
-                        if vals.contains(&sv) {
+                        let mut case_matched = false;
+                        for value in vals {
+                            self.budget.charge_ctfe_work(1).map_err(|error| {
+                                self.budget.resource_diagnostic(span, &error)
+                            })?;
+                            if *value == sv {
+                                case_matched = true;
+                                break;
+                            }
+                        }
+                        if case_matched {
                             matched = true;
                             let fl = self.eval_sir_stmts(cb, env, fuel, span)?;
                             if !matches!(fl, CtFlow::Next) {
@@ -19728,8 +20919,18 @@ impl SinglePassCompiler {
                     if !blocks.is_empty() {
                         let mut cur_bb = *entry;
                         loop {
-                            Self::tick_fuel(fuel, span)?;
-                            let Some(b) = blocks.iter().find(|b| b.id == cur_bb) else {
+                            self.tick_fuel(fuel, span)?;
+                            let mut current = None;
+                            for block in blocks {
+                                self.budget.charge_ctfe_work(1).map_err(|error| {
+                                    self.budget.resource_diagnostic(span, &error)
+                                })?;
+                                if block.id == cur_bb {
+                                    current = Some(block);
+                                    break;
+                                }
+                            }
+                            let Some(b) = current else {
                                 return Err(Self::mega_error("E0903", "dangling comptime CFG target", span));
                             };
                             match self.eval_sir_stmts(&b.stmts, env, fuel, span)? {
@@ -19801,19 +21002,23 @@ impl SinglePassCompiler {
         fuel: &mut usize,
         span: Span,
     ) -> Result<ComptimeVal, Diagnostic> {
-        Self::tick_fuel(fuel, span)?;
+        self.tick_fuel(fuel, span)?;
         match e {
             SirExpr::Int(v) => Ok(ComptimeVal::Int(*v)),
             SirExpr::FloatBits(b) => Ok(ComptimeVal::FloatBits(*b)),
             SirExpr::Bool(b) => Ok(ComptimeVal::Bool(*b)),
-            SirExpr::StrId(id) => self.strings.get(*id).cloned().map(ComptimeVal::Str)
-                .ok_or_else(|| Self::mega_error("E0903", "invalid comptime string index", span)),
+            SirExpr::StrId(id) => {
+                let Some(text) = self.strings.get(*id) else {
+                    return Err(Self::mega_error("E0903", "invalid comptime string index", span));
+                };
+                Ok(ComptimeVal::Str(self.clone_comptime_string(text, span)?))
+            }
             SirExpr::Var(slot) => match env.get(*slot) {
-                Some(v) if !matches!(v,ComptimeVal::Void) => Ok(v.clone()),
+                Some(v) if !matches!(v,ComptimeVal::Void) => self.clone_comptime_value(v, span),
                 _ => Err(Self::mega_error("E0903", "comptime read of uninitialized or invalid slot", span)),
             },
             SirExpr::Await { future_slot } => match env.get(*future_slot) {
-                Some(v) if !matches!(v,ComptimeVal::Void) => Ok(v.clone()),
+                Some(v) if !matches!(v,ComptimeVal::Void) => self.clone_comptime_value(v, span),
                 _ => Err(Self::mega_error("E0903", "comptime await of an unresolved future", span)),
             },
             SirExpr::Unary { op, expr } => {
@@ -20020,7 +21225,7 @@ impl SinglePassCompiler {
                 ))
             }
             SirExpr::ArrayLit { elems, .. } => {
-                let mut out = Vec::with_capacity(elems.len());
+                let mut out = self.reserve_checked_vec(elems.len(), span)?;
                 for el in elems {
                     out.push(self.eval_sir_expr(el, env, fuel, span)?);
                 }
@@ -20028,13 +21233,13 @@ impl SinglePassCompiler {
             }
             SirExpr::ArrayRepeat { val, len, .. } => {
                 let v = self.eval_sir_expr(val, env, fuel, span)?;
-                Ok(ComptimeVal::Array(vec![v; *len]))
+                self.make_comptime_repeat(&v, *len, span)
             }
             SirExpr::Index { base_slot, idx, .. } => {
                 let i = self.eval_sir_int(idx, env, fuel, span)?;
                 if let ComptimeVal::Array(ref arr) = *env.get_mut(*base_slot).ok_or_else(|| Self::mega_error("E0903", "invalid comptime base slot", span))? {
                     if i >= 0 && (i as usize) < arr.len() {
-                        return Ok(arr[i as usize].clone());
+                        return self.clone_comptime_value(&arr[i as usize], span);
                     }
                 }
                 Err(Self::mega_error("E0903", "comptime array index outside initialized storage", span))
@@ -20048,7 +21253,7 @@ impl SinglePassCompiler {
                 let i = self.eval_sir_int(idx, env, fuel, span)?;
                 if let ComptimeVal::Array(ref arr) = *env.get_mut(*base_slot).ok_or_else(|| Self::mega_error("E0903", "invalid comptime base slot", span))? {
                     if i >= 0 && (i as usize) < arr.len() {
-                        return Ok(arr[i as usize].clone());
+                        return self.clone_comptime_value(&arr[i as usize], span);
                     }
                 }
                 if !matches!(env.get(*base_slot),Some(ComptimeVal::Array(_))) {
@@ -20057,7 +21262,7 @@ impl SinglePassCompiler {
                 self.eval_sir_expr(fallback, env, fuel, span)
             }
             SirExpr::StructLit { fields, .. } => {
-                let mut fs = Vec::with_capacity(fields.len());
+                let mut fs = self.reserve_checked_vec(fields.len(), span)?;
                 for (k, fe) in fields.iter().enumerate() {
                     fs.push((format!("{k}"), self.eval_sir_expr(fe, env, fuel, span)?));
                 }
@@ -20069,17 +21274,17 @@ impl SinglePassCompiler {
             } => {
                 if let ComptimeVal::Struct(_, ref fs) = *env.get_mut(*base_slot).ok_or_else(|| Self::mega_error("E0903", "invalid comptime base slot", span))? {
                     if let Some((_, v)) = fs.get(*offset_slots) {
-                        return Ok(v.clone());
+                        return self.clone_comptime_value(v, span);
                     }
                 }
                 Err(Self::mega_error("E0903", "invalid comptime field load", span))
             }
             SirExpr::StdCall { func, args } => {
-                let mut ev = Vec::with_capacity(args.len());
+                let mut ev = self.reserve_checked_vec(args.len(), span)?;
                 for a in args {
                     ev.push(self.eval_sir_expr(a, env, fuel, span)?);
                 }
-                func.eval_comptime(&ev).ok_or_else(|| {
+                self.eval_std_comptime(*func, &ev, span)?.ok_or_else(|| {
                     Diagnostic::error(
                         "E0402",
                         format!("cannot evaluate `{func:?}` at compile time"),
@@ -20089,7 +21294,7 @@ impl SinglePassCompiler {
                 })
             }
             SirExpr::Call { func_name, args } => {
-                let mut ev = Vec::with_capacity(args.len());
+                let mut ev = self.reserve_checked_vec(args.len(), span)?;
                 for a in args {
                     ev.push(self.eval_sir_expr(a, env, fuel, span)?);
                 }
@@ -20301,5 +21506,295 @@ mod lazy_statement_template_recursion_tests {
         }
         assert!(!try_capture(&c, "t0", 4096).0);
         assert!(try_capture(&c, "t1", 4096).0);
+    }
+}
+
+#[cfg(test)]
+
+#[cfg(test)]
+mod phase3_ctfe_budget_tests {
+    use super::*;
+
+    #[test]
+    fn fresh_local_fuel_does_not_reset_the_invocation_ctfe_budget() {
+        let mut limits = crate::input_budgets::InvocationBudgetLimits::default();
+        limits.ctfe_work = 1;
+        let budget = InvocationBudget::with_limits(limits);
+        let compiler = SinglePassCompiler::new_with_budget(
+            "",
+            TargetOs::LinuxX86_64,
+            budget.clone(),
+        );
+        let mut first_call_fuel = 1;
+        compiler
+            .tick_fuel(&mut first_call_fuel, Span::new(0, 0))
+            .unwrap();
+        let mut nested_call_fuel = 1;
+        let error = compiler
+            .tick_fuel(&mut nested_call_fuel, Span::new(0, 0))
+            .unwrap_err();
+        assert_eq!(error.code, "E0905");
+        assert_eq!(
+            budget.failure().map(|error| error.kind),
+            Some(crate::input_budgets::BudgetErrorKind::CtfeWork)
+        );
+    }
+
+    #[test]
+    fn local_fuel_exhaustion_remains_an_optional_fold_fallback() {
+        let mut limits = crate::input_budgets::InvocationBudgetLimits::default();
+        limits.ctfe_work = 1;
+        let budget = InvocationBudget::with_limits(limits);
+        let compiler = SinglePassCompiler::new_with_budget(
+            "",
+            TargetOs::LinuxX86_64,
+            budget.clone(),
+        );
+        let mut fuel = 0;
+        assert_eq!(
+            compiler.tick_fuel(&mut fuel, Span::new(0, 0)).unwrap_err().code,
+            "E0401"
+        );
+        // The next unit of work exhausts the shared invocation budget and is
+        // fatal even though the first failure was only a local fallback.
+        assert_eq!(
+            compiler.tick_fuel(&mut fuel, Span::new(0, 0)).unwrap_err().code,
+            "E0905"
+        );
+    }
+
+    #[test]
+    fn nested_ctfe_calls_consume_shared_nesting_depth() {
+        let mut limits = crate::input_budgets::InvocationBudgetLimits::default();
+        limits.nesting_depth = 1;
+        let budget = InvocationBudget::with_limits(limits);
+        let mut compiler = SinglePassCompiler::new_with_budget(
+            "",
+            TargetOs::LinuxX86_64,
+            budget.clone(),
+        );
+        let function = SirFunc {
+            name: "recurse".to_string(),
+            params: Vec::new(),
+            ret_ty: Type::int(),
+            is_pure: true,
+            is_async: false,
+            locals: Vec::new(),
+            body: vec![SirStmt::Expr(SirExpr::Call {
+                func_name: "recurse".to_string(),
+                args: Vec::new(),
+            })],
+            span: Span::new(0, 0),
+        };
+        compiler.funcs.push(function.clone());
+        let mut fuel = 500_000;
+        let error = compiler
+            .eval_sir_fn(&function, &[], &mut fuel, Span::new(0, 0))
+            .unwrap_err();
+        assert_eq!(error.code, "E0905");
+        assert_eq!(
+            budget.failure().map(|error| error.kind),
+            Some(crate::input_budgets::BudgetErrorKind::NestingDepth)
+        );
+    }
+
+    #[test]
+    fn switch_case_scans_consume_shared_ctfe_work() {
+        let run = |budget: InvocationBudget| {
+            let compiler = SinglePassCompiler::new_with_budget(
+                "",
+                TargetOs::LinuxX86_64,
+                budget,
+            );
+            let statement = SirStmt::Switch {
+                scrut: SirExpr::Int(2),
+                cases: vec![(
+                    vec![0, 1, 2],
+                    vec![SirStmt::Return(Some(SirExpr::Int(7)))],
+                )],
+                default_body: Vec::new(),
+            };
+            let mut env = [ComptimeVal::Int(2)];
+            let mut fuel = 500_000;
+            compiler.eval_sir_stmts(
+                &[statement],
+                &mut env,
+                &mut fuel,
+                Span::new(0, 0),
+            )
+        };
+
+        let measurement = InvocationBudget::new();
+        assert!(run(measurement.clone()).is_ok());
+        let work = measurement.snapshot().6;
+        let mut limits = crate::input_budgets::InvocationBudgetLimits::default();
+        limits.ctfe_work = work;
+        assert!(run(InvocationBudget::with_limits(limits.clone())).is_ok());
+
+        limits.ctfe_work = work - 1;
+        let budget = InvocationBudget::with_limits(limits);
+        let error = run(budget.clone()).err().unwrap();
+        assert_eq!(error.code, "E0905");
+        assert_eq!(
+            budget.failure().map(|error| error.kind),
+            Some(crate::input_budgets::BudgetErrorKind::CtfeWork)
+        );
+    }
+
+    #[test]
+    fn cfg_block_lookup_consumes_shared_ctfe_work() {
+        let run = |budget: InvocationBudget| {
+            let compiler = SinglePassCompiler::new_with_budget(
+                "",
+                TargetOs::LinuxX86_64,
+                budget,
+            );
+            let blocks = (0..3)
+                .map(|id| crate::ast::SirCfgBlock {
+                    id,
+                    stmts: Vec::new(),
+                    term: SirCfgTerm::ExitCfg,
+                })
+                .collect();
+            let statement = SirStmt::CfgGraph { entry: 2, blocks };
+            let mut env = [ComptimeVal::Void];
+            let mut fuel = 500_000;
+            compiler.eval_sir_stmts(
+                &[statement],
+                &mut env,
+                &mut fuel,
+                Span::new(0, 0),
+            )
+        };
+
+        let measurement = InvocationBudget::new();
+        assert!(run(measurement.clone()).is_ok());
+        let work = measurement.snapshot().6;
+        let mut limits = crate::input_budgets::InvocationBudgetLimits::default();
+        limits.ctfe_work = work;
+        assert!(run(InvocationBudget::with_limits(limits.clone())).is_ok());
+
+        limits.ctfe_work = work - 1;
+        let budget = InvocationBudget::with_limits(limits);
+        let error = run(budget.clone()).err().unwrap();
+        assert_eq!(error.code, "E0905");
+        assert_eq!(
+            budget.failure().map(|error| error.kind),
+            Some(crate::input_budgets::BudgetErrorKind::CtfeWork)
+        );
+    }
+}
+
+#[cfg(test)]
+mod phase3_parser_budget_tests {
+    use super::*;
+
+    fn parse_with_depth(source: &str, depth: usize) -> (Result<ExprOut, Diagnostic>, InvocationBudget) {
+        let mut limits = crate::input_budgets::InvocationBudgetLimits::default();
+        limits.nesting_depth = depth;
+        let budget = InvocationBudget::with_limits(limits);
+        let mut compiler = SinglePassCompiler::new_with_budget(
+            source,
+            TargetOs::LinuxX86_64,
+            budget.clone(),
+        );
+        let result = compiler.parse_expr();
+        let result = compiler.finish_budget(result);
+        (result, budget)
+    }
+
+    #[test]
+    fn unary_and_parenthesized_parser_depth_boundaries_are_exact() {
+        // parse_unary charges the base expression as well as each wrapper.
+        // Eight wrappers therefore occupy nine nesting levels, not eight.
+        for (source, depth) in [
+            ("not ".repeat(8) + "true", 9),
+            ("(".repeat(8) + "1" + &")".repeat(8), 9),
+        ] {
+            let (result, _) = parse_with_depth(&source, depth);
+            assert!(result.is_ok(), "exact depth {depth} failed: {:?}", result.err());
+            let (result, budget) = parse_with_depth(&source, depth - 1);
+            assert_eq!(result.unwrap_err().code, "E0905");
+            assert_eq!(
+                budget.failure().map(|error| error.kind),
+                Some(crate::input_budgets::BudgetErrorKind::NestingDepth)
+            );
+        }
+    }
+
+    #[test]
+    fn checked_macro_string_serialization_preserves_token_spelling() {
+        let compiler = SinglePassCompiler::new_with_budget(
+            "",
+            TargetOs::LinuxX86_64,
+            InvocationBudget::new(),
+        );
+        for text in ["plain", "back\\slash", "quote\"", "line\nfeed", "unicode λ"] {
+            let token = TokenKind::Str(text.to_string());
+            let expected = SinglePassCompiler::token_to_source(&token);
+            let actual = compiler
+                .string_token_to_source_checked(text, Span::new(0, 0))
+                .unwrap();
+            assert_eq!(actual, expected, "string token {text:?}");
+        }
+    }
+
+    #[test]
+    fn unmatched_macro_closing_delimiter_is_not_resource_exhaustion() {
+        let mut limits = crate::input_budgets::InvocationBudgetLimits::default();
+        limits.nesting_depth = 0;
+        let budget = InvocationBudget::with_limits(limits);
+        let compiler = SinglePassCompiler::new_with_budget(
+            "",
+            TargetOs::LinuxX86_64,
+            budget.clone(),
+        );
+        let mut depth = 0;
+        compiler
+            .update_macro_depth(&mut depth, false, Span::new(0, 0))
+            .unwrap();
+        assert_eq!(depth, 0);
+        assert!(budget.failure().is_none());
+    }
+
+    #[test]
+    fn speculative_constant_capture_preserves_sticky_allocation_failure() {
+        let mut limits = crate::input_budgets::InvocationBudgetLimits::default();
+        limits.allocation_bytes = 0;
+        let budget = InvocationBudget::with_limits(limits);
+        let mut compiler = SinglePassCompiler::new_with_budget(
+            "",
+            TargetOs::LinuxX86_64,
+            budget.clone(),
+        );
+        compiler.consts.insert(
+            "captured".to_string(),
+            ComptimeVal::Str("payload".to_string()),
+        );
+        let mut captured = std::collections::HashMap::new();
+        assert!(!compiler.capture_scalar_constant("captured", &mut captured));
+        assert!(captured.is_empty());
+        assert_eq!(
+            budget.failure().map(|error| error.kind),
+            Some(crate::input_budgets::BudgetErrorKind::AllocationBytes)
+        );
+        assert_eq!(compiler.finish_budget(Ok(())).unwrap_err().code, "E0905");
+    }
+
+    #[test]
+    fn static_array_conversion_charges_before_reserving_output() {
+        let mut limits = crate::input_budgets::InvocationBudgetLimits::default();
+        limits.allocation_bytes = 0;
+        let budget = InvocationBudget::with_limits(limits);
+        let compiler = SinglePassCompiler::new_with_budget(
+            "",
+            TargetOs::LinuxX86_64,
+            budget,
+        );
+        let value = ComptimeVal::Array(vec![ComptimeVal::Int(1); 4]);
+        let error = compiler
+            .comptime_to_static_val(&value, Span::new(0, 0))
+            .unwrap_err();
+        assert_eq!(error.code, "E0905");
     }
 }
