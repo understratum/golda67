@@ -1630,12 +1630,14 @@ fn p7_pipeline_runtime_magic_refined_admits_under_certified() {
     // int[2..100] proves the frame interval >= 2 the checker
     // re-derives from locals, dividend int[0..100] proves >= 0.
     // The rewrite fires under Certified with the admission counted.
+    // C9: admitted == 2 -- the divisor-invariance admission (per
+    // candidate) plus the per-site frame admission from S9.
     let src = "fn f(a: int[0..100], d: int[2..100]) -> int { let mut s = 0\nfor i in 0..10 { s = s + a / d }\nreturn s }\nfn main() -> int { return f(9, 2) }";
     for policy in [Policy::Legacy, Policy::Certified] {
         let p = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, policy).unwrap();
         let f = p.funcs.iter().find(|f| f.name == "f").unwrap();
         assert!(body_debug(f).contains("RuntimeDivMagic"), "runtime magic rewrite under {policy:?}: {:?}", f.body);
-        assert_eq!(p.report.p7_admitted, 1, "admitted under {policy:?}");
+        assert_eq!(p.report.p7_admitted, 2, "invariance + frame admitted under {policy:?}");
         assert_eq!(p.report.p7_rejected_operand_type, 0, "no denies under {policy:?}");
     }
 }
@@ -1660,4 +1662,38 @@ fn p7_pipeline_runtime_magic_unproven_local_denied_under_certified() {
     assert!(!body_debug(cf).contains("RuntimeDivMagic"), "Certified keeps plain Div: {:?}", cf.body);
     assert!(body_debug(cf).contains("op: Div"), "plain Div preserved under Certified: {:?}", cf.body);
     assert!(cert.report.p7_rejected_operand_type >= 1, "deny recorded under Certified");
+    // C9 fail-closed body: the frame deny now leaves NO dead
+    // preheader behind (slots allocate lazily on first admitted
+    // Div; the Lzcnt preheader let exists only after a rewrite).
+    // Before C9 the Certified body still carried the dead
+    // __hoist_div_* lets.
+    assert!(!body_debug(cf).contains("Lzcnt"), "no dead preheader under Certified: {:?}", cf.body);
+    assert!(!cf.locals.iter().any(|l| l.name.contains("hoist_div")), "no dead hoist slots under Certified");
+    assert!(body_debug(lf).contains("Lzcnt"), "Legacy keeps preheader: {:?}", lf.body);
+}
+
+
+#[test]
+fn p7_pipeline_runtime_divisor_call_kill_denied_under_certified() {
+    // C9 divider facility adversarial: the divisor is mentioned by
+    // a user call inside the loop (`g(d)`). The site mutation scan
+    // tracks only mem writes through calls, so LICM still collects
+    // the divisor; the checker re-derivation applies the design's
+    // call kill (any Var(d) in a call argument may be mutated
+    // through &mut aliasing) and denies invariance. Certified:
+    // no rewrite, no preheader, deny recorded. Legacy: rewrite
+    // proceeds with the deny recorded. (O1: at O2 the inliner
+    // folds the loop before LICM sees it.)
+    let src = "fn g(x: int) -> int { return x + 1 }\nfn f(a: int[0..100], d: int[2..100]) -> int { let mut s = 0\nfor i in 0..10 { s = s + a / d + g(d) }\nreturn s }\nfn main() -> int { return f(9, 2) }";
+    let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Certified).unwrap();
+    let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(!body_debug(cf).contains("RuntimeDivMagic"), "Certified: no rewrite on call kill: {:?}", cf.body);
+    assert!(!body_debug(cf).contains("Lzcnt"), "Certified: no preheader on call kill: {:?}", cf.body);
+    assert!(!cf.locals.iter().any(|l| l.name.contains("hoist_div")), "Certified: no hoist slots on call kill");
+    assert!(cert.report.p7_rejected_operand_type >= 1, "invariance deny recorded (OperandType)");
+
+    let legacy = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, Policy::Legacy).unwrap();
+    let lf = legacy.funcs.iter().find(|f| f.name == "f").unwrap();
+    assert!(body_debug(lf).contains("RuntimeDivMagic"), "Legacy rewrites with record: {:?}", lf.body);
+    assert!(legacy.report.p7_rejected_operand_type >= 1, "invariance deny recorded under Legacy");
 }

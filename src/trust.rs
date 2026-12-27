@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
     BinOp, CompiledProgram, SirCfgTerm, SirExpr, SirFunc, SirStmt, Type, UnaryOp, VecLoopKind,
@@ -2552,6 +2552,276 @@ pub fn admit_runtime_magic(
     policy: Policy, report: &mut crate::ast::SuperoptReport,
 ) -> bool {
     if check_runtime_magic_frame(locals, d_slot, lhs_iv) {
+        report.p7_admitted += 1;
+        true
+    } else {
+        report.p7_rejected_operand_type += 1;
+        if policy.is_certified() { false } else { report.p7_admitted += 1; true }
+    }
+}
+
+
+/// Loop-body write sets for the LICM family (C9 facility, F4-lite
+/// predicate form; design `p7_class_c_facility_design.md` §C9).
+/// The checker independently recomputes scalar/mem writes over a
+/// loop body -- Let/Assign slots (scalars), IndexAssign/FieldAssign
+/// bases (mems), nested bodies, expression-level memory writers --
+/// mirroring the ssa_opt site scan (`collect_mutations`) and
+/// deliberately STRICTER in one respect, per the C9 design's
+/// "call kills": a user `Call` whose arguments mention Var(s)
+/// anywhere marks `s` scalar-written, because &mut aliasing
+/// cannot be excluded at SIR level. Scan failure (a form the
+/// walker cannot fully account for) poisons the verdict: every
+/// predicate below fails closed.
+#[derive(Default)]
+struct LicmWrites {
+    scalars: HashSet<usize>,
+    mems: HashSet<usize>,
+    all_mems: bool,
+}
+
+fn licm_scan_expr_writes(e: &SirExpr, w: &mut LicmWrites) -> bool {
+    match e {
+        SirExpr::StdCall {
+            func:
+                StdFn::BufWrite | StdFn::BufFill | StdFn::BufCopy | StdFn::DmaWrite
+                | StdFn::DmaSubmit | StdFn::DmaComplete | StdFn::DmaFree
+                | StdFn::AtomicStore | StdFn::AtomicFetchAdd | StdFn::AtomicCas
+                | StdFn::ArraySort | StdFn::ArrayReverse | StdFn::FreeBuf,
+            args,
+        } => {
+            if let Some(SirExpr::Var(bs)) = args.first() {
+                w.mems.insert(*bs);
+            }
+            args.iter().all(|a| licm_scan_expr_writes(a, w))
+        }
+        SirExpr::StdCall {
+            func:
+                StdFn::TryResizeBuf | StdFn::MapPages | StdFn::ProtectPages
+                | StdFn::UnmapPages | StdFn::HostClockRead | StdFn::HostFstat
+                | StdFn::HostLstat | StdFn::HostReadDir | StdFn::HostRead
+                | StdFn::SretStore { .. } | StdFn::SliceSet { .. },
+            args,
+        } => {
+            // May alias any local array/buffer (site precedent).
+            w.all_mems = true;
+            args.iter().all(|a| licm_scan_expr_writes(a, w))
+        }
+        SirExpr::StdCall { args, .. } => args.iter().all(|a| licm_scan_expr_writes(a, w)),
+        SirExpr::Call { args, .. } => {
+            for a in args {
+                match a {
+                    SirExpr::StdCall {
+                        func: StdFn::SretBorrow | StdFn::SliceFromArray | StdFn::SliceFromBuf,
+                        args: sargs,
+                    } => {
+                        if let Some(SirExpr::Var(bs)) = sargs.first() {
+                            w.mems.insert(*bs);
+                        }
+                    }
+                    SirExpr::Var(_) | SirExpr::Select { .. } | SirExpr::Call { .. }
+                    | SirExpr::StdCall { func: StdFn::SliceSubslice { .. } | StdFn::FatPtrMake, .. } => {
+                        w.all_mems = true;
+                    }
+                    _ => {}
+                }
+                // Design call-kill: any Var mentioned in a user-call
+                // argument may be mutated through the call.
+                let mut vars = HashSet::new();
+                if !licm_expr_read_slots(a, &mut vars) { return false; }
+                w.scalars.extend(vars);
+                if !licm_scan_expr_writes(a, w) { return false; }
+            }
+            true
+        }
+        SirExpr::Binary { lhs, rhs, .. } | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs) | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs) | SirExpr::Min(lhs, rhs) | SirExpr::Max(lhs, rhs) => {
+            licm_scan_expr_writes(lhs, w) && licm_scan_expr_writes(rhs, w)
+        }
+        SirExpr::Unary { expr: a, .. } | SirExpr::Popcnt(a) | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a) | SirExpr::Bswap(a) | SirExpr::Abs(a) | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a) => licm_scan_expr_writes(a, w),
+        SirExpr::Fma { a, b, c } | SirExpr::Clamp(a, b, c)
+        | SirExpr::Select { cond: a, then_val: b, else_val: c } => {
+            licm_scan_expr_writes(a, w) && licm_scan_expr_writes(b, w) && licm_scan_expr_writes(c, w)
+        }
+        SirExpr::Lea { base, index, .. } => {
+            base.as_ref().is_none_or(|b| licm_scan_expr_writes(b, w))
+                && licm_scan_expr_writes(index, w)
+        }
+        SirExpr::Index { idx, .. } => licm_scan_expr_writes(idx, w),
+        SirExpr::SafeGetOr { idx, fallback, .. } => {
+            licm_scan_expr_writes(idx, w) && licm_scan_expr_writes(fallback, w)
+        }
+        SirExpr::FieldLoad { .. } => true,
+        SirExpr::ArrayLit { elems, .. } | SirExpr::StructLit { fields: elems, .. } => {
+            elems.iter().all(|a| licm_scan_expr_writes(a, w))
+        }
+        SirExpr::ArrayRepeat { val, .. } => licm_scan_expr_writes(val, w),
+        SirExpr::RuntimeDivMagic { dividend, divisor, .. } => {
+            licm_scan_expr_writes(dividend, w) && licm_scan_expr_writes(divisor, w)
+        }
+        SirExpr::ClosedFormLinearSum { start, end, .. } => {
+            licm_scan_expr_writes(start, w) && licm_scan_expr_writes(end, w)
+        }
+        SirExpr::ClosedFormSquareSum { end } | SirExpr::ClosedFormXorZeroToN { end } => {
+            licm_scan_expr_writes(end, w)
+        }
+        SirExpr::ParReduce { start, end, init, body_expr, .. } => {
+            licm_scan_expr_writes(start, w) && licm_scan_expr_writes(end, w)
+                && licm_scan_expr_writes(init, w) && licm_scan_expr_writes(body_expr, w)
+        }
+        SirExpr::Await { .. } | SirExpr::Int(_) | SirExpr::FloatBits(_) | SirExpr::Bool(_)
+        | SirExpr::StrId(_) | SirExpr::Var(_) => true,
+    }
+}
+
+fn licm_scan_writes(stmts: &[SirStmt], w: &mut LicmWrites) -> bool {
+    for s in stmts {
+        let ok = match s {
+            SirStmt::Let { slot, init } | SirStmt::Assign { slot, val: init } => {
+                w.scalars.insert(*slot);
+                licm_scan_expr_writes(init, w)
+            }
+            SirStmt::IndexAssign { base_slot, idx, val } => {
+                w.mems.insert(*base_slot);
+                licm_scan_expr_writes(idx, w) && licm_scan_expr_writes(val, w)
+            }
+            SirStmt::FieldAssign { base_slot, val, .. } => {
+                w.mems.insert(*base_slot);
+                licm_scan_expr_writes(val, w)
+            }
+            SirStmt::Expr(e) => licm_scan_expr_writes(e, w),
+            SirStmt::Return(Some(e)) => licm_scan_expr_writes(e, w),
+            SirStmt::Return(None) | SirStmt::Break | SirStmt::Continue => true,
+            SirStmt::If { cond, then_body, else_body } => {
+                licm_scan_expr_writes(cond, w)
+                    && licm_scan_writes(then_body, w)
+                    && licm_scan_writes(else_body, w)
+            }
+            SirStmt::While { cond, body } => {
+                licm_scan_expr_writes(cond, w) && licm_scan_writes(body, w)
+            }
+            SirStmt::ForRange { iter_slot, start, end, body, .. } => {
+                w.scalars.insert(*iter_slot);
+                licm_scan_expr_writes(start, w)
+                    && licm_scan_expr_writes(end, w)
+                    && licm_scan_writes(body, w)
+            }
+            SirStmt::Switch { scrut, cases, default_body } => {
+                licm_scan_expr_writes(scrut, w)
+                    && cases.iter().all(|(_, cb)| licm_scan_writes(cb, w))
+                    && licm_scan_writes(default_body, w)
+            }
+            SirStmt::SimdVecLoop { dst_slot, .. } => {
+                w.mems.insert(*dst_slot);
+                true
+            }
+            SirStmt::Prefetch { idx, .. } => licm_scan_expr_writes(idx, w),
+            SirStmt::TailCallSelf { args } => args.iter().all(|a| licm_scan_expr_writes(a, w)),
+            SirStmt::CfgGraph { blocks, .. } => {
+                blocks.iter().all(|b| {
+                    licm_scan_writes(&b.stmts, w)
+                        && match &b.term {
+                            SirCfgTerm::Branch { cond, .. } => licm_scan_expr_writes(cond, w),
+                            SirCfgTerm::Return(Some(e)) => licm_scan_expr_writes(e, w),
+                            _ => true,
+                        }
+                })
+            }
+        };
+        if !ok { return false; }
+    }
+    true
+}
+
+/// Read slots of an expression (Var uses plus Index/SafeGetOr/
+/// FieldLoad bases), mirroring `ssa_opt::collect_read_slots_expr`.
+/// Returns false on a form the collector cannot account for
+/// (fail-closed poison for callers).
+fn licm_expr_read_slots(e: &SirExpr, out: &mut HashSet<usize>) -> bool {
+    match e {
+        SirExpr::Var(s) => {
+            out.insert(*s);
+            true
+        }
+        SirExpr::Await { future_slot } => {
+            out.insert(*future_slot);
+            true
+        }
+        SirExpr::Index { base_slot, idx, .. } => {
+            out.insert(*base_slot);
+            licm_expr_read_slots(idx, out)
+        }
+        SirExpr::SafeGetOr { base_slot, idx, fallback, .. } => {
+            out.insert(*base_slot);
+            licm_expr_read_slots(idx, out) && licm_expr_read_slots(fallback, out)
+        }
+        SirExpr::FieldLoad { base_slot, .. } => {
+            out.insert(*base_slot);
+            true
+        }
+        SirExpr::ArrayLit { elems, .. } | SirExpr::StructLit { fields: elems, .. } => {
+            elems.iter().all(|el| licm_expr_read_slots(el, out))
+        }
+        SirExpr::ArrayRepeat { val, .. } => licm_expr_read_slots(val, out),
+        SirExpr::Unary { expr: a, .. } | SirExpr::Popcnt(a) | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a) | SirExpr::Bswap(a) | SirExpr::Abs(a) | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a) | SirExpr::ClosedFormSquareSum { end: a }
+        | SirExpr::ClosedFormXorZeroToN { end: a } => licm_expr_read_slots(a, out),
+        SirExpr::ClosedFormLinearSum { start, end, .. } => {
+            licm_expr_read_slots(start, out) && licm_expr_read_slots(end, out)
+        }
+        SirExpr::Binary { lhs, rhs, .. } | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs) | SirExpr::Rotr(lhs, rhs) | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs) | SirExpr::Max(lhs, rhs) => {
+            licm_expr_read_slots(lhs, out) && licm_expr_read_slots(rhs, out)
+        }
+        SirExpr::RuntimeDivMagic { dividend, divisor, mul_slot, shift_slot } => {
+            out.insert(*mul_slot);
+            out.insert(*shift_slot);
+            licm_expr_read_slots(dividend, out) && licm_expr_read_slots(divisor, out)
+        }
+        SirExpr::Fma { a, b, c } | SirExpr::Clamp(a, b, c)
+        | SirExpr::Select { cond: a, then_val: b, else_val: c } => {
+            licm_expr_read_slots(a, out) && licm_expr_read_slots(b, out) && licm_expr_read_slots(c, out)
+        }
+        SirExpr::Lea { base, index, .. } => {
+            base.as_ref().is_none_or(|b| licm_expr_read_slots(b, out))
+                && licm_expr_read_slots(index, out)
+        }
+        SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
+            args.iter().all(|a| licm_expr_read_slots(a, out))
+        }
+        SirExpr::ParReduce { start, end, init, body_expr, .. } => {
+            licm_expr_read_slots(start, out) && licm_expr_read_slots(end, out)
+                && licm_expr_read_slots(init, out) && licm_expr_read_slots(body_expr, out)
+        }
+        SirExpr::Int(_) | SirExpr::FloatBits(_) | SirExpr::Bool(_) | SirExpr::StrId(_) => true,
+    }
+}
+
+/// C9 divider facility: the runtime divisor slot must be provably
+/// unwritten inside the loop body (recomputed from the body here,
+/// never trusted from the site's mutation sets). Any write form --
+/// direct assignment at any nesting depth, memory-base write, or
+/// a user call mentioning the slot (call kill) -- denies. An
+/// unaccountable body form denies (fail-closed).
+pub fn check_divisor_invariant(body: &[SirStmt], d_slot: usize) -> bool {
+    let mut w = LicmWrites::default();
+    if !licm_scan_writes(body, &mut w) { return false; }
+    !w.scalars.contains(&d_slot) && !w.mems.contains(&d_slot)
+}
+
+/// Counter/policy gate for the divider invariance proof; deny class
+/// is OperandType (unproven frame obligation, same family as
+/// `admit_runtime_magic`).
+pub fn admit_divisor_invariant(
+    body: &[SirStmt], d_slot: usize, policy: Policy,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    if check_divisor_invariant(body, d_slot) {
         report.p7_admitted += 1;
         true
     } else {
