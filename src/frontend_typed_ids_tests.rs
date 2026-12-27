@@ -71,7 +71,7 @@ fn interning_dedups_and_returns_checked_pool_index() {
     assert_ne!(r1, r2);
     assert_eq!(c.str_index(r1), 0);
     assert_eq!(c.str_index(r2), 1);
-    assert_eq!(c.strings[c.str_index(r2)], "world");
+    assert_eq!(c.strings.resolve(r2).unwrap(), "world");
     // the usize boundary agrees with the typed core
     assert_eq!(c.intern_string("world".into()), 1);
 }
@@ -80,7 +80,7 @@ fn interning_dedups_and_returns_checked_pool_index() {
 fn string_handle_from_foreign_pool_is_refused() {
     let c = compiler();
     let other: crate::typed_ids::StrRef = StrScope::new().mint(0);
-    let got = c.str_scope.remap(other, c.strings.len());
+    let got = c.strings.index_of(other);
     assert!(matches!(
         got,
         Err(crate::typed_ids::RemapError::ForeignOwner { .. })
@@ -91,10 +91,9 @@ fn string_handle_from_foreign_pool_is_refused() {
 fn string_index_beyond_pool_is_refused() {
     let mut c = compiler();
     let _ = c.intern_string_ref("only".into());
-    let far: crate::typed_ids::StrRef = c.str_scope.mint(7);
-    let got = c.str_scope.remap(far, c.strings.len());
+    // boundary: an index read back from SIR is checked against the pool length
     assert_eq!(
-        got,
+        c.strings.adopt(7),
         Err(crate::typed_ids::RemapError::OutOfRange { index: 7, len: 1 })
     );
 }
@@ -102,6 +101,42 @@ fn string_index_beyond_pool_is_refused() {
 #[test]
 fn slot_and_string_scopes_are_independent_owners() {
     let c = compiler();
-    assert_ne!(c.slot_scope.owner(), c.str_scope.owner());
+    assert_ne!(c.slot_scope.owner(), c.strings.owner());
     let _unused: Scope = Scope::new();
+}
+
+// ---- S4: linear-ownership consumers take typed slot handles ----
+
+#[test]
+fn linear_check_accepts_current_slot_handle() {
+    let mut c = compiler();
+    let idx = c.alloc_local("r".into(), Type::int());
+    assert!(c.check_linear_alive(c.local_id(idx), Span::new(0, 0)).is_ok());
+}
+
+#[test]
+fn linear_check_refuses_stale_slot_handle_after_table_swap() {
+    let mut c = compiler();
+    let idx = c.alloc_local("r".into(), Type::int());
+    let stale = c.local_id(idx);
+    c.slot_scope.bump(); // table swap / truncation
+    let err = c.check_linear_alive(stale, Span::new(0, 0)).unwrap_err();
+    assert_eq!(err.code, "E0921");
+}
+
+#[test]
+fn linear_check_refuses_foreign_slot_handle() {
+    let c = compiler();
+    let foreign = SlotScope::new().mint::<crate::typed_ids::SlotKind>(0);
+    let err = c.check_linear_alive(foreign, Span::new(0, 0)).unwrap_err();
+    assert_eq!(err.code, "E0920");
+}
+
+#[test]
+fn linear_check_refuses_slot_handle_beyond_table() {
+    let mut c = compiler();
+    let _ = c.alloc_local("r".into(), Type::int());
+    let far = c.slot_scope.mint::<crate::typed_ids::SlotKind>(9);
+    let err = c.check_linear_alive(far, Span::new(0, 0)).unwrap_err();
+    assert_eq!(err.code, "E0922");
 }

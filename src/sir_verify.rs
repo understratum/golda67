@@ -578,16 +578,16 @@ pub fn verify_target(p:&CompiledProgram,target:TargetOs)->Result<(),Diagnostic> 
                     let supported=match e {
                         Int(_)|Bool(_)|Var(_)|Unary { .. }|Binary { .. }|Call { .. }=>true,
                         AndNot(_,_)=>target==TargetOs::LinuxAarch64,
-                        // AArch64 emits LEA as LSL + ADD for scales 1/2/4/8 (codegen_aarch64.rs
-                        // SirExpr::Lea). The e-graph produces only these scales. RISC-V has no
-                        // LEA emitter, so it stays rejected (benchmarks/p1_cross_o3_e0902.md).
-                        Lea { scale,.. }=>target==TargetOs::LinuxAarch64 && matches!(scale,1|2|4|8),
+                        // LEA is emitted as shift + ADD for scales 1/2/4/8 on AArch64
+                        // (codegen_aarch64.rs) and RISC-V (codegen_riscv64.rs SirExpr::Lea).
+                        // Other scales stay rejected.
+                        Lea { scale,.. }=>matches!(target,TargetOs::LinuxAarch64|TargetOs::LinuxRiscv64) && matches!(scale,1|2|4|8),
                         Select { .. }=>true,
                         _=>page_sir_supported,
                     };
                     if let SirExpr::StdCall {func,..}=e {
                         if func.group_schema().is_some_and(|g|!g.cross_target) {
-                            return Err(Diagnostic::error("E0902",format!("{target:?}: {func:?} is not implemented (string/slice/array group) in `{}`",f.name),f.span,"unsupported backend operation")
+                            return Err(Diagnostic::error("E0902",format!("{target:?}: {func:?} is not implemented (group member) in `{}`",f.name),f.span,"unsupported backend operation")
                                 .with_fix("use linux-x86_64 for this intrinsic, or rewrite with the cross-target scalar and fixed-array subset"));
                         }
                     }
@@ -663,7 +663,7 @@ fn verify_x86_intrinsics(p:&CompiledProgram,target:TargetOs,_cpu:Option<&crate::
                     }
                     if let SirExpr::StdCall { func,.. }=e {
                         if func.group_schema().is_some_and(|g|!g.x86_native) {
-                            return Err(Diagnostic::error("E0902",format!("{target:?}: runtime intrinsic {func:?} is not implemented (string/slice/array group)"),f.span,"unsupported backend operation")
+                            return Err(Diagnostic::error("E0902",format!("{target:?}: runtime intrinsic {func:?} is not implemented (group member)"),f.span,"unsupported backend operation")
                                 .with_fix("use constant arguments for comptime evaluation, or implement this operation with supported source functions"));
                         }
                     }

@@ -879,8 +879,15 @@ pub struct GroupSchema {
     pub x86_native: bool,
 }
 
+/// Members of the Sret/Ref group (P1 phase 5). Every variant is listed by `group_schema`.
+/// Read by the cfg(test) coverage tests only; the schema itself is `group_schema`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const SRET_REF_FAMILIES: &[&str] = &["SretBorrow", "SretStore", "SharedBorrow", "SharedRead"];
+
 /// Members of the string/slice/array group. Every variant of this family
 /// is listed by `group_schema`; anything else returns `None` (fail-closed).
+/// Read by the cfg(test) coverage tests only; the schema itself is `group_schema`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const STR_SLICE_ARRAY_FAMILIES: &[&str] = &[
     "StrEq", "StrEqIgnoreCase", "StrStartsWith", "StrEndsWith", "StrContains", "StrFind",
     "StrByteAt", "StrCountByte", "StrSlice", "StrTrim", "StrHash64", "StrParseInt", "StrParseFloat",
@@ -934,6 +941,23 @@ impl StdFn {
             ArraySum | ArrayMin | ArrayMax => mk(Arity::Exact(1), &[A::ArrayOrSlice], R::Int, false, false),
             ArraySort | ArrayReverse => mk(Arity::Exact(1), &[A::Array], R::Void, true, false),
             DotProduct => mk(Arity::Exact(2), &[A::Array, A::Array], R::Int, false, false),
+            // Sret/Ref family (P1 phase 5). SretStore writes its nominal target (operand 0).
+            // SretBorrow lowers on AArch64/RISC-V (codegen arms exist); SharedBorrow and
+            // SharedRead have no cross-target arm, so they are explicit E0902 there.
+            SretBorrow => mk(Arity::Exact(1), &[A::Any], R::Sret, false, true),
+            SretStore { .. } => mk(Arity::Exact(2), &[A::Sret, A::Any], R::Void, true, true),
+            SharedBorrow => mk(Arity::Exact(1), &[A::Any], R::Ref, false, false),
+            SharedRead { kind } => mk(
+                Arity::Exact(1),
+                &[A::Ref],
+                match kind {
+                    crate::stdlib::RefKind::Int => R::Int,
+                    crate::stdlib::RefKind::Bool => R::Bool,
+                    crate::stdlib::RefKind::Float => R::Float,
+                },
+                false,
+                false,
+            ),
             _ => None,
         }
     }
@@ -947,8 +971,14 @@ impl StdFn {
             matches!(elem_size, 1 | 2 | 4 | 8) && (1..=elem_size.saturating_mul(8)).contains(&bits)
         };
         match self {
+            // f32 loads ignore `bits` (the result is a float word), matching sir_verify:
+            // only the 4-byte lane is checked. Integer loads need a logical width.
             StdFn::SliceGet { elem_size, bits, is_f32, .. } => {
-                lane_ok(elem_size, bits) && (!is_f32 || elem_size == 4)
+                if is_f32 {
+                    elem_size == 4
+                } else {
+                    lane_ok(elem_size, bits)
+                }
             }
             StdFn::SliceSet { elem_size, is_f32 } => {
                 matches!(elem_size, 1 | 2 | 4 | 8) && (!is_f32 || elem_size == 4)
@@ -969,7 +999,7 @@ mod str_slice_array_schema_tests {
 
     #[test]
     fn every_listed_family_has_a_variant_in_all_and_every_group_variant_has_a_schema() {
-        for name in STR_SLICE_ARRAY_FAMILIES {
+        for name in STR_SLICE_ARRAY_FAMILIES.iter().chain(SRET_REF_FAMILIES) {
             assert!(
                 ALL.iter().any(|f| family(*f) == *name),
                 "family {name} has no variant in ALL"
@@ -977,7 +1007,8 @@ mod str_slice_array_schema_tests {
         }
         let mut covered = 0usize;
         for &func in ALL {
-            let in_family = STR_SLICE_ARRAY_FAMILIES.contains(&family(func).as_str());
+            let fam = family(func);
+            let in_family = STR_SLICE_ARRAY_FAMILIES.contains(&fam.as_str()) || SRET_REF_FAMILIES.contains(&fam.as_str());
             assert_eq!(
                 func.group_schema().is_some(),
                 in_family,
@@ -987,7 +1018,7 @@ mod str_slice_array_schema_tests {
                 covered += 1;
             }
         }
-        assert!(covered >= STR_SLICE_ARRAY_FAMILIES.len());
+        assert!(covered >= STR_SLICE_ARRAY_FAMILIES.len() + SRET_REF_FAMILIES.len());
     }
 
     #[test]
@@ -1008,7 +1039,7 @@ mod str_slice_array_schema_tests {
             assert_eq!(s.pure, !s.writes_operand0 && func.is_pure(), "{func:?}");
             if s.writes_operand0 {
                 assert!(
-                    matches!(func, StdFn::SliceSet { .. } | StdFn::ArraySort | StdFn::ArrayReverse),
+                    matches!(func, StdFn::SliceSet { .. } | StdFn::ArraySort | StdFn::ArrayReverse | StdFn::SretStore { .. }),
                     "{func:?} writes its first operand"
                 );
                 assert!(!s.pure, "{func:?}");
@@ -1020,11 +1051,16 @@ mod str_slice_array_schema_tests {
     fn cross_target_members_are_exactly_the_lowered_ones() {
         // AArch64 lowers SliceFromArray and SliceGet(8-byte); RISC-V lowers SliceGet(8-byte)
         // and SliceFromArray only with local array storage (checked at SIR level in tests).
+        // Sret pair (P1 phase 5): arms exist in codegen_aarch64.rs and codegen_riscv64.rs.
+        // SharedBorrow/SharedRead have no cross-target arm.
         for &func in ALL {
             let Some(s) = func.group_schema() else { continue };
             let expected = matches!(
                 func,
-                StdFn::SliceFromArray | StdFn::SliceGet { elem_size: 8, .. }
+                StdFn::SliceFromArray
+                    | StdFn::SliceGet { elem_size: 8, .. }
+                    | StdFn::SretBorrow
+                    | StdFn::SretStore { .. }
             );
             assert_eq!(s.cross_target, expected, "{func:?}");
         }
@@ -1054,6 +1090,8 @@ mod str_slice_array_schema_tests {
         let get = |elem_size, bits, is_f32| StdFn::SliceGet { elem_size, signed: true, bits, is_f32 };
         assert!(get(8, 64, false).slice_element_shape_ok());
         assert!(get(1, 8, false).slice_element_shape_ok());
+        // f32 loads ignore `bits` (storage_contract_tests: SliceGet{4,64,f32} is the correct form).
+        assert!(StdFn::SliceGet { elem_size: 4, signed: false, bits: 64, is_f32: true }.slice_element_shape_ok());
         assert!(get(2, 16, false).slice_element_shape_ok());
         assert!(get(4, 32, true).slice_element_shape_ok());
         assert!(!get(3, 24, false).slice_element_shape_ok(), "3-byte lanes");

@@ -146,3 +146,73 @@ are the next slice, S3b. They are not in this PR.
   blocks; 40+ locals keep checked indices in range.
 - Compile-fail doctests: forged `SlotId` (E0451 class), cross-kind `StrRef` to
   `SlotKind` remap, private owner field.
+
+## 8. S3b and S4 (package 2): status and residue
+
+### S3b: string-pool writers, migrated (done)
+One owner: `StringPool` in `src/typed_ids.rs`. It holds the entries, the `StrScope`,
+the dedup map, and the published/pending visibility. Methods: `intern`,
+`push_pending`, `publish`, `resolve`, `index_of`, `adopt`, `resolve_index`,
+`into_vec`, `snapshot`, `from_published`, `owner`.
+
+- `src/frontend.rs`: field `strings: StringPool` replaces `Vec<String>` +
+  `string_dedup` + `str_scope`. `intern_string_ref` → `pool.intern`;
+  `str_index` → checked `index_of`; the seal `CompiledProgram.strings` →
+  `into_vec()`; comptime `StrId` read → `resolve_index`. The 7 call sites that
+  pass `&mut self.strings` into futamura are unchanged in text (now typed).
+- `src/frontend_v10_intrinsics.rs`: `CompiledProgram` snapshot → `snapshot()`
+  (the pool is deliberately not `Clone`: a copy would share the owner token).
+- `src/futamura.rs`: all `prog_strings` parameters are `&mut StringPool`;
+  `peval_expr` takes `&StringPool` (read-only). `StrInterner` writes pending
+  entries through the pool, with no offset and no flush; `publish()` runs at the
+  old flush point. `MixEnv.strs` holds `StrRef`. SIR emission goes through
+  `sir_str_index` (checked `index_of`). Folding reads (`StrLen`, `StrByteAt`) go
+  through `resolve_index`, which sees only published text, as the old `get` did.
+  `record_scalar_fact` adopts SIR indices (pending ones included).
+- `try_auto_specialize_internal_const_vm` keeps its public `Vec<String>`
+  signature. Its only caller is `src/tiers.rs` (frozen). It is a boundary adapter:
+  adopt the Vec into a `StringPool`, run the typed `_in_pool` body, seal back.
+- `src/codegen_x86_64.rs`: the `"worker"` symbol push is in a **test**
+  (`private_structured_run_relocates_worker_and_joins_before_return`). It goes
+  through the pool with `push_pending` (no dedup, same index as before).
+  Production codegen does not write the string pool.
+
+Why pending visibility matters: during specialization, the old `get` could not
+see interned-but-unflushed strings, so `StrLen` of a static string was not folded
+there. A plain shared pool would fold it and change output. The site test
+`interned_static_string_is_pending_during_specialization_and_published_after`
+pins this.
+
+### S4: local consumers (partial, done for the frontend linear checker)
+- `consume_linear_slot` and `check_linear_alive` take `SlotId`. Each runs a checked
+  remap (`resolve_local_id_at`, span-aware, so E0920/E0921/E0922 report at the use
+  site), then compares to the binding slot.
+- 31 call sites use `local_id(index)`, the boundary adapter (assert index < locals
+  length; SIR slots from the frontend's own table are always current).
+- `resolve_local_id` is now used (its `dead_code` allow removed).
+
+### S5/S6 residue (not migrated), with reasons
+- **S5 futamura `MixEnv` maps** (`ints`, `bools`, `arrays`, `strs` keys) stay
+  `usize`: about 47 access sites. Keys mix with `HashSet<usize>` from the SIR
+  walkers (`collect_*`, `extract_sigma`, `prune_unused_static_slots`), and the
+  table grows in-pass (`arr_slot` at the static-array prologue). Typing needs the
+  slot-scope bound carried in `MixEnv`. Not done here, to avoid a large churn in a
+  3800-line file without a separate gate.
+- **S5 futamura SIR walkers** (about 15 helpers with `slot: usize` / `&[usize]`):
+  read-only over public SIR. Same reason as above.
+- **S5 frontend refinement facts**: `facts_for_var_cmp` and `RefineFact.slot`
+  (18 uses). Refinement maps are keyed by `usize` across the frontend.
+- **S5 other frontend `usize` helpers** (16 `fn ...: usize` items, excluding the
+  linear checker): not local-consuming, or they are index plumbing. Left as is.
+- **S6 downstream passes** (about 33 files outside the frontend/futamura that touch
+  `locals`: regalloc, ssa_opt, sir_ranges, codegen, ...): they read the public SIR
+  fields `Var(usize)` and `*_slot: usize`. Typing them requires changing the public
+  SIR contract, and `sir_verify.rs` (frozen) consumes those fields. This is a
+  contract change, so it is out of scope for the frozen-file adapter rule.
+
+### Verification of this package
+- Byte-for-byte against `origin/main` (built both binaries; 25 example and benchmark
+  files × default, -O0..-O3 = 150 pairs): **150/150 identical** executables and
+  identical logs (after stripping the output path and build time).
+- Frozen files byte-equal to `origin/main`: `sir_scope_confinement.rs`, `sir_verify.rs`,
+  `tiers.rs`, `sir_layout.rs`, `docs/LINUX_FUTEX_V1_DESIGN.md`.
