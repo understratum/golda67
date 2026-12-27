@@ -49,9 +49,17 @@ was missing from it for `LinuxAarch64` and `LinuxRiscv64`.
    is recommended as the follow-up. Until then, `linux-riscv64 -O2/-O3` on such
    programs stays fail-closed with E0902.
 
-## Tests
+## Phase 4 addendum (RISC-V admitted)
 
-`tests/aarch64_lea_subset_tests.rs` (5 tests):
+Decision 2 above is superseded by P1 phase 4: `codegen_riscv64.rs` now emits `SirExpr::Lea`
+(SLLI + ADD, scales 1/2/4/8), and `sir_verify.rs` admits `Lea` for `linux-riscv64` under the
+same scale rule. The O2 riscv64 build of the Lea program is no longer E0902. Tests:
+`tests/riscv64_lea_subset_tests.rs`. Execution evidence: `benchmarks/p1_riscv64_lea_execution.md`.
+
+## Tests (phase 2 state, historical)
+
+`tests/aarch64_lea_subset_tests.rs` (5 tests; the RISC-V-reject tests were moved to
+`riscv64_lea_subset_tests.rs` in phase 4):
 - positive: the optimizer's `Lea` forms compile for `linux-aarch64` at O2 and O3, with
   a premise check that `Lea` appears in SIR;
 - positive: scales 1/2/4/8 are accepted by `verify_target` for aarch64;
