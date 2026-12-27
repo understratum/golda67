@@ -260,9 +260,14 @@ fn explicit_oracle_stacks_work_on_a_small_host_thread_stack() {
 
 #[test]
 fn check_command_reports_dual_engine_coverage_without_upgrading_unknowns() {
+    // Expectations follow the P7 hook-expansion phase-2 diagnostic:
+    // `check` now prints the check_function_capsule verdict (the same
+    // dual-engine replay as the O3 Phase E backstop) instead of the
+    // former ScalarCapsule counts. The honesty property is unchanged:
+    // an inconclusive case is reported inconclusive, never agreed.
     for (case,source,expected) in [
-        ("scalar","fn main() -> int { return 7 }","1 agreed case(s), 0 inconclusive"),
-        ("io","fn main() -> int { println(\"hello\")\nreturn 0 }","0 agreed case(s), 1 inconclusive"),
+        ("scalar","fn main() -> int { return 7 }","tree/bytecode capsule: 1 agreed case(s)"),
+        ("io","fn main() -> int { println(\"hello\")\nreturn 0 }","tree/bytecode capsule: inconclusive: CaseInconclusive { case: 0 }"),
     ] {
         let path=std::env::temp_dir().join(format!("golda_capsule_check_{}_{case}.gld",std::process::id()));
         std::fs::write(&path,source).unwrap();
@@ -271,6 +276,6 @@ fn check_command_reports_dual_engine_coverage_without_upgrading_unknowns() {
         assert!(out.status.success(),"{}",String::from_utf8_lossy(&out.stderr));
         let stdout=String::from_utf8(out.stdout).unwrap();
         assert!(stdout.contains(expected),"{stdout}");
-        if case=="io" {assert!(stdout.contains("Err(Unsupported)"),"{stdout}");}
+        if case=="io" {assert!(!stdout.contains("agreed case(s)"),"inconclusive must not be upgraded to agreed: {stdout}");}
     }
 }

@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::mem::size_of;
 use std::sync::Mutex;
 
 use crate::ast::{CompiledProgram, OptTier, SirFunc, StructDef, SuperoptReport};
@@ -16,12 +17,13 @@ use crate::cpu::CpuFeatures;
 
 // Hashes select buckets only. Exact inputs remain authoritative, including
 // layouts and every CPU field. This cache contains candidates, not proof receipts.
+// Bump policy: the cache lives only in process memory and is never written to
+// disk, so a bump is not needed today. It IS required for any change to the key's
+// field set or to pass semantics, and becomes critical once a persistent cache exists.
 const CACHE_SCHEMA: u32 = 2;
-#[derive(Default)]
-struct FunctionCache {
-    buckets: HashMap<u64, Vec<CacheEntry>>,
-    entries: usize,
-}
+const FUNCTION_CACHE_ENTRY_CAP: usize = 2048;
+const FUNCTION_CACHE_BYTE_CAP: usize = 64 * 1024 * 1024;
+
 struct CacheEntry {
     input: SirFunc,
     structs: Vec<StructDef>,
@@ -30,17 +32,333 @@ struct CacheEntry {
     output: SirFunc,
     report: SuperoptReport,
 }
+
+// The slot metadata is inline cache bookkeeping, not part of the exact key.
+struct CacheSlot {
+    id: u64,
+    bytes: usize,
+    entry: CacheEntry,
+}
+
+// Logical retained size is exactly
+//   size_of::<CacheSlot>() + heap(input) + heap(structs) + heap(cpu)
+//   + heap(output) + heap(report).
+// heap(String) is its capacity; heap(Vec<T>) is capacity * size_of::<T>()
+// plus the heap sizes of its elements; heap(Box<T>) is size_of::<T>() plus
+// heap(T); heap(Option<T>) is heap(T); tuples and structs sum their
+// heap-bearing fields. Thus inline metadata, every nested SIR/type, struct
+// metadata, CPU/profile strings, report notes, and payload Vec capacities are
+// included once. Cache HashMap/bucket-Vec allocations and allocator padding
+// are excluded; all size arithmetic is checked and overflow rejects insertion.
+struct RetainedSize(Option<usize>);
+impl RetainedSize {
+    fn new(bytes: usize) -> Self { Self(Some(bytes)) }
+    fn add(&mut self, bytes: usize) {
+        self.0 = self.0.and_then(|total| total.checked_add(bytes));
+    }
+    fn add_capacity<T>(&mut self, capacity: usize) {
+        match capacity.checked_mul(size_of::<T>()) {
+            Some(bytes) => self.add(bytes),
+            None => self.0 = None,
+        }
+    }
+    fn finish(self) -> Option<usize> { self.0 }
+}
+
+trait RetainedHeapSize {
+    fn retained_heap_size(&self, size: &mut RetainedSize);
+}
+impl RetainedHeapSize for String {
+    fn retained_heap_size(&self, size: &mut RetainedSize) { size.add(self.capacity()); }
+}
+impl<T: RetainedHeapSize> RetainedHeapSize for Vec<T> {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        size.add_capacity::<T>(self.capacity());
+        for item in self { item.retained_heap_size(size); }
+    }
+}
+impl<T: RetainedHeapSize> RetainedHeapSize for Box<T> {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        size.add(size_of::<T>());
+        (**self).retained_heap_size(size);
+    }
+}
+impl<T: RetainedHeapSize> RetainedHeapSize for Option<T> {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        if let Some(value) = self { value.retained_heap_size(size); }
+    }
+}
+impl<A: RetainedHeapSize, B: RetainedHeapSize> RetainedHeapSize for (A, B) {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        self.0.retained_heap_size(size);
+        self.1.retained_heap_size(size);
+    }
+}
+impl<A: RetainedHeapSize, B: RetainedHeapSize, C: RetainedHeapSize> RetainedHeapSize for (A, B, C) {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        self.0.retained_heap_size(size);
+        self.1.retained_heap_size(size);
+        self.2.retained_heap_size(size);
+    }
+}
+macro_rules! no_heap_size {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl RetainedHeapSize for $ty {
+            fn retained_heap_size(&self, _size: &mut RetainedSize) {}
+        }
+    )+};
+}
+no_heap_size!(bool, u8, u16, u32, u64, u128, i8, i16, i32, i64, i128, usize);
+
+impl RetainedHeapSize for crate::ast::Type {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        use crate::ast::Type;
+        match self {
+            Type::DeviceCap(name) | Type::IrqCap(name) | Type::Sret(name)
+            | Type::Struct(name) | Type::Enum(name) => name.retained_heap_size(size),
+            Type::Chan(inner, _) | Type::Future(inner, _) | Type::Ref(inner)
+            | Type::Array(inner, _) => inner.retained_heap_size(size),
+            Type::AbiWord { view, .. } => view.retained_heap_size(size),
+            Type::Slice { elem, .. } => elem.retained_heap_size(size),
+            Type::Int(_) | Type::BitInt { .. } | Type::Float(_) | Type::F32
+            | Type::I64x4 | Type::F64x4 | Type::Bool | Type::Str | Type::Void
+            | Type::OwnedBuf | Type::MappedPages | Type::ScopedFutexWord
+            | Type::ScopedFutexParticipant | Type::DmaBuf | Type::DmaInFlight => {}
+        }
+    }
+}
+
+impl RetainedHeapSize for crate::ast::SirExpr {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        use crate::ast::SirExpr;
+        match self {
+            SirExpr::Binary { lhs, rhs, .. } | SirExpr::FloatBin { lhs, rhs, .. } => {
+                lhs.retained_heap_size(size); rhs.retained_heap_size(size);
+            }
+            SirExpr::Rotl(a, b) | SirExpr::Rotr(a, b) | SirExpr::Min(a, b)
+            | SirExpr::Max(a, b) | SirExpr::AndNot(a, b) => {
+                a.retained_heap_size(size); b.retained_heap_size(size);
+            }
+            SirExpr::Fma { a, b, c } => {
+                a.retained_heap_size(size); b.retained_heap_size(size); c.retained_heap_size(size);
+            }
+            SirExpr::RuntimeDivMagic { dividend, divisor, .. } => {
+                dividend.retained_heap_size(size); divisor.retained_heap_size(size);
+            }
+            SirExpr::Unary { expr, .. } => expr.retained_heap_size(size),
+            SirExpr::Popcnt(expr) | SirExpr::Tzcnt(expr) | SirExpr::Lzcnt(expr)
+            | SirExpr::Bswap(expr) | SirExpr::Abs(expr) | SirExpr::Blsr(expr)
+            | SirExpr::Blsi(expr) => expr.retained_heap_size(size),
+            SirExpr::Clamp(a, b, c) => {
+                a.retained_heap_size(size); b.retained_heap_size(size); c.retained_heap_size(size);
+            }
+            SirExpr::Select { cond, then_val, else_val } => {
+                cond.retained_heap_size(size); then_val.retained_heap_size(size);
+                else_val.retained_heap_size(size);
+            }
+            SirExpr::ClosedFormLinearSum { start, end, .. } => {
+                start.retained_heap_size(size); end.retained_heap_size(size);
+            }
+            SirExpr::ClosedFormSquareSum { end } | SirExpr::ClosedFormXorZeroToN { end } => {
+                end.retained_heap_size(size);
+            }
+            SirExpr::Lea { base, index, .. } => {
+                base.retained_heap_size(size); index.retained_heap_size(size);
+            }
+            SirExpr::ArrayLit { elems, .. } => elems.retained_heap_size(size),
+            SirExpr::ArrayRepeat { val, .. } => val.retained_heap_size(size),
+            SirExpr::Index { idx, .. } => idx.retained_heap_size(size),
+            SirExpr::SafeGetOr { idx, fallback, .. } => {
+                idx.retained_heap_size(size); fallback.retained_heap_size(size);
+            }
+            SirExpr::StructLit { fields, .. } => fields.retained_heap_size(size),
+            SirExpr::Call { func_name, args } => {
+                func_name.retained_heap_size(size); args.retained_heap_size(size);
+            }
+            SirExpr::StdCall { args, .. } => args.retained_heap_size(size),
+            SirExpr::ParReduce { start, end, init, body_expr, .. } => {
+                start.retained_heap_size(size); end.retained_heap_size(size);
+                init.retained_heap_size(size); body_expr.retained_heap_size(size);
+            }
+            SirExpr::Int(_) | SirExpr::FloatBits(_) | SirExpr::Bool(_)
+            | SirExpr::StrId(_) | SirExpr::Var(_) | SirExpr::FieldLoad { .. }
+            | SirExpr::Await { .. } => {}
+        }
+    }
+}
+
+impl RetainedHeapSize for crate::ast::SirStmt {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        use crate::ast::SirStmt;
+        match self {
+            SirStmt::Let { init: expr, .. } | SirStmt::Assign { val: expr, .. }
+            | SirStmt::FieldAssign { val: expr, .. } | SirStmt::Expr(expr) => {
+                expr.retained_heap_size(size);
+            }
+            SirStmt::IndexAssign { idx, val, .. } => {
+                idx.retained_heap_size(size); val.retained_heap_size(size);
+            }
+            SirStmt::If { cond, then_body, else_body } => {
+                cond.retained_heap_size(size); then_body.retained_heap_size(size);
+                else_body.retained_heap_size(size);
+            }
+            SirStmt::While { cond, body } => {
+                cond.retained_heap_size(size); body.retained_heap_size(size);
+            }
+            SirStmt::ForRange { start, end, body, .. } => {
+                start.retained_heap_size(size); end.retained_heap_size(size);
+                body.retained_heap_size(size);
+            }
+            SirStmt::Switch { scrut, cases, default_body } => {
+                scrut.retained_heap_size(size); cases.retained_heap_size(size);
+                default_body.retained_heap_size(size);
+            }
+            SirStmt::Prefetch { idx, .. } => idx.retained_heap_size(size),
+            SirStmt::TailCallSelf { args } => args.retained_heap_size(size),
+            SirStmt::CfgGraph { blocks, .. } => blocks.retained_heap_size(size),
+            SirStmt::Return(expr) => expr.retained_heap_size(size),
+            SirStmt::SimdVecLoop { .. } | SirStmt::Break | SirStmt::Continue => {}
+        }
+    }
+}
+
+impl RetainedHeapSize for crate::ast::SirCfgBlock {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        self.stmts.retained_heap_size(size);
+        self.term.retained_heap_size(size);
+    }
+}
+impl RetainedHeapSize for crate::ast::SirCfgTerm {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        match self {
+            Self::Branch { cond, .. } => cond.retained_heap_size(size),
+            Self::Return(expr) => expr.retained_heap_size(size),
+            Self::Jump(_) | Self::ExitCfg => {}
+        }
+    }
+}
+impl RetainedHeapSize for crate::ast::LocalSlot {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        self.name.retained_heap_size(size);
+        self.ty.retained_heap_size(size);
+    }
+}
+impl RetainedHeapSize for SirFunc {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        self.name.retained_heap_size(size);
+        self.params.retained_heap_size(size);
+        self.ret_ty.retained_heap_size(size);
+        self.locals.retained_heap_size(size);
+        self.body.retained_heap_size(size);
+    }
+}
+impl RetainedHeapSize for StructDef {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        self.name.retained_heap_size(size);
+        self.fields.retained_heap_size(size);
+    }
+}
+impl RetainedHeapSize for CpuFeatures {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        self.profile_name.retained_heap_size(size);
+        self.model_name.retained_heap_size(size);
+        self.vendor.retained_heap_size(size);
+    }
+}
+impl RetainedHeapSize for SuperoptReport {
+    fn retained_heap_size(&self, size: &mut RetainedSize) { self.notes.retained_heap_size(size); }
+}
+impl RetainedHeapSize for CacheEntry {
+    fn retained_heap_size(&self, size: &mut RetainedSize) {
+        self.input.retained_heap_size(size);
+        self.structs.retained_heap_size(size);
+        self.cpu.retained_heap_size(size);
+        self.output.retained_heap_size(size);
+        self.report.retained_heap_size(size);
+    }
+}
+
+fn retained_entry_size(entry: &CacheEntry) -> Option<usize> {
+    let mut size = RetainedSize::new(size_of::<CacheSlot>());
+    entry.retained_heap_size(&mut size);
+    size.finish()
+}
+
+struct FunctionCache {
+    buckets: HashMap<u64, Vec<CacheSlot>>,
+    entries: usize,
+    retained_bytes: usize,
+    oldest: VecDeque<(u64, u64)>,
+    next_id: u64,
+    entry_cap: usize,
+    byte_cap: usize,
+}
+impl Default for FunctionCache {
+    fn default() -> Self {
+        Self {
+            buckets: HashMap::new(),
+            entries: 0,
+            retained_bytes: 0,
+            oldest: VecDeque::new(),
+            next_id: 0,
+            entry_cap: FUNCTION_CACHE_ENTRY_CAP,
+            byte_cap: FUNCTION_CACHE_BYTE_CAP,
+        }
+    }
+}
 impl FunctionCache {
+    #[cfg(test)]
+    fn with_limits(entry_cap: usize, byte_cap: usize) -> Self {
+        Self { entry_cap, byte_cap, ..Self::default() }
+    }
     fn lookup(&self, hash:u64, input:&SirFunc, structs:&[StructDef], tier:OptTier, cpu:&CpuFeatures)
         -> Option<(SirFunc,SuperoptReport)> {
-        self.buckets.get(&hash)?.iter().find(|e|
-            e.tier==tier && e.cpu==*cpu && e.structs==structs && e.input==*input)
-            .map(|e|(e.output.clone(),e.report.clone()))
+        self.buckets.get(&hash)?.iter().find(|slot|
+            slot.entry.tier==tier && slot.entry.cpu==*cpu
+            && slot.entry.structs==structs && slot.entry.input==*input)
+            .map(|slot|(slot.entry.output.clone(),slot.entry.report.clone()))
     }
+    fn evict_oldest(&mut self) -> Option<()> {
+        let (hash, id) = *self.oldest.front()?;
+        let (index, bytes) = {
+            let bucket = self.buckets.get(&hash)?;
+            let index = bucket.iter().position(|slot| slot.id == id)?;
+            (index, bucket[index].bytes)
+        };
+        let retained_bytes = self.retained_bytes.checked_sub(bytes)?;
+        let entries = self.entries.checked_sub(1)?;
+        self.oldest.pop_front();
+        let empty = {
+            let bucket = self.buckets.get_mut(&hash).expect("oldest cache bucket disappeared");
+            bucket.remove(index);
+            bucket.is_empty()
+        };
+        self.retained_bytes = retained_bytes;
+        self.entries = entries;
+        if empty { self.buckets.remove(&hash); }
+        Some(())
+    }
+    /// Insert in FIFO order, evicting oldest slots until both caps fit. An
+    /// individually oversized entry is refused before mutation; the caller
+    /// always returns the freshly computed function, so refusal is only a miss.
     fn insert(&mut self, hash:u64, entry:CacheEntry) {
-        if self.entries>=2048 { return; }
-        self.buckets.entry(hash).or_default().push(entry);
-        self.entries+=1;
+        let Some(bytes) = retained_entry_size(&entry) else { return; };
+        if self.entry_cap == 0 || bytes > self.byte_cap { return; }
+        // Reject arithmetic overflow before evicting anything; never wrap.
+        if self.retained_bytes.checked_add(bytes).is_none() { return; }
+        let id = self.next_id;
+        let Some(next_id) = id.checked_add(1) else { return; };
+        let retained_bytes = loop {
+            let Some(total) = self.retained_bytes.checked_add(bytes) else { return; };
+            if self.entries < self.entry_cap && total <= self.byte_cap { break total; }
+            if self.evict_oldest().is_none() { return; }
+        };
+        let Some(entries) = self.entries.checked_add(1) else { return; };
+        self.buckets.entry(hash).or_default().push(CacheSlot { id, bytes, entry });
+        self.oldest.push_back((hash, id));
+        self.entries = entries;
+        self.retained_bytes = retained_bytes;
+        self.next_id = next_id;
     }
 }
 static INCREMENTAL_FUNC_CACHE: Mutex<Option<FunctionCache>> = Mutex::new(None);
@@ -63,14 +381,44 @@ fn fnv1a_hash_func(func:&SirFunc, structs:&[StructDef], tier:OptTier, cpu:&CpuFe
     h.finish()
 }
 
+// This is a second, independently bounded operation scan after mandatory SIR
+// verification. It rejects nested reserved metadata and forged calls even
+// without direct nominal metadata; it does not authorize any candidate or
+// prove optimizer preservation.
+fn reject_scoped_optimization(prog:&CompiledProgram)->Result<(),crate::diag::Diagnostic> {
+    crate::sir_scope_confinement::reject_optimizer_operations(prog,
+        crate::sir_verify::VerificationLimits::default().max_nodes)
+}
+
 pub fn optimize_program_with_tier(
     prog: &mut CompiledProgram,
     tier: OptTier,
     cpu: &CpuFeatures,
     pgo_weights: Option<&HashMap<String, u64>>,
 ) -> Result<SuperoptReport, crate::diag::Diagnostic> {
+    optimize_program_with_tier_policy(prog, tier, cpu, pgo_weights, crate::trust::Policy::Legacy)
+}
+
+pub fn optimize_program_with_tier_policy(
+    prog: &mut CompiledProgram,
+    tier: OptTier,
+    cpu: &CpuFeatures,
+    pgo_weights: Option<&HashMap<String, u64>>,
+    policy: crate::trust::Policy,
+) -> Result<SuperoptReport, crate::diag::Diagnostic> {
     crate::sir_verify::verify_program(prog)?;
     let mut total_report = std::mem::take(&mut prog.report);
+    total_report.p7_policy = policy;
+    // A program that passes mandatory verification but still trips the
+    // independent scoped fence contains reserved metadata or operations.
+    // Preserve it by identity at every tier: no transformation, cache
+    // insert, inlining or string/symbol rewrite may touch the snapshot, so
+    // worker binding and effect ordering survive by construction. Forged
+    // SIR never reaches this branch — verification already rejected it.
+    if reject_scoped_optimization(prog).is_err() {
+        prog.report = total_report.clone();
+        return Ok(total_report);
+    }
     if tier == OptTier::O0 {
         prog.report = total_report.clone();
         return Ok(total_report);
@@ -172,7 +520,7 @@ pub fn optimize_program_with_tier(
             loop {
                 let next=queue.lock().unwrap_or_else(|e|e.into_inner()).next();
                 let Some((index,f))=next else { break; };
-                results.push((index,optimize_single_function_cached(f,&structs,tier,cpu)));
+                results.push((index,optimize_single_function_cached(f,&structs,tier,cpu,policy)));
             }
             results
         };
@@ -189,7 +537,7 @@ pub fn optimize_program_with_tier(
             results.into_iter().map(|(_,r)|r).collect()
         })
     } else {
-        funcs_snapshot.into_iter().map(|f|optimize_single_function_cached(f,&structs,tier,cpu)).collect()
+        funcs_snapshot.into_iter().map(|f|optimize_single_function_cached(f,&structs,tier,cpu,policy)).collect()
     };
 
     let mut new_funcs = Vec::with_capacity(results.len());
@@ -216,7 +564,7 @@ pub fn optimize_program_with_tier(
         let mv = crate::multiversion::find_multiversion_candidates(&prog.funcs, cpu);
         total_report.multiversioned_funcs += mv.len();
         if let Some(ref pre) = pre_opt_snapshot {
-            match crate::trust::validate_translation_equivalence(pre, prog) {
+            match crate::trust::validate_translation_capsule_with_policy(pre, prog, policy, &mut total_report) {
                 Ok(validated) => total_report.alive2_validated_rewrites += validated,
                 Err(message) => return Err(crate::diag::Diagnostic::error(
                     "E0904",message,crate::span::Span::new(0,0),"optimizer changed the scalar reference result")
@@ -235,8 +583,22 @@ fn optimize_single_function_cached(
     structs: &[StructDef],
     tier: OptTier,
     cpu: &CpuFeatures,
+    policy: crate::trust::Policy,
 ) -> (SirFunc, SuperoptReport, bool) {
+    // Neither cache identity nor the function passes model a symbolic scoped
+    // worker binding and its program-wide lifetime. Preserve a direct owner or
+    // participant function without looking it up, transforming it, or
+    // caching it. This is defense in depth, not an enabling verifier; earlier
+    // and later program-wide phases remain outside this guard.
+    if crate::sir_scope_confinement::has_direct_capability(&func) {
+        return (func,SuperoptReport::default(),false);
+    }
     let key = fnv1a_hash_func(&func, structs, tier, cpu);
+    // P7 admission policy changes which rewrites may be applied (see
+    // superopt Mul-zero gate): a cached Legacy optimization must never
+    // be served to a Certified build. Split the cache space by
+    // certified-ness (lookup still compares the function itself).
+    let key = if policy.is_certified() { key ^ 0x9E37_79B9_7F4A_7C15 } else { key };
     if let Ok(guard) = INCREMENTAL_FUNC_CACHE.lock() {
         if let Some(map) = guard.as_ref() {
             if let Some((cached_f,cached_rep)) = map.lookup(key,&func,structs,tier,cpu) {
@@ -248,6 +610,7 @@ fn optimize_single_function_cached(
     // Preserve the actual pre-transform input, never the optimized output as key.
     let original=func.clone();
     let mut rep = SuperoptReport::default();
+    rep.p7_policy = policy;
 
     // 1. Escape Analysis + SROA + Small `OwnedBuf` Stack Promotion (`O2`/`O3`)
     if matches!(tier, OptTier::O2 | OptTier::O3) {
@@ -298,7 +661,7 @@ fn optimize_single_function_cached(
 
     // 10. Post-EGraph Scalar Codegen Prep: stamp proven non-negative loop induction intervals
     //    (surviving E-Graph/STOKE extraction) + reassociate `(acc + a) + b -> acc + (a + b)`!
-    crate::ssa_opt::finalize_scalar_codegen_prep(&mut func);
+    crate::ssa_opt::finalize_scalar_codegen_prep(&mut func, &mut rep);
 
     // 11. Post-Mid-End Direct CFG Promotion (`O2`/`O3`): lowers `while + switch(pc)` state machines
     //    into zero-`pc`, zero-`switch` `SirStmt::CfgGraph` basic blocks right before `regalloc`!
@@ -316,6 +679,14 @@ fn optimize_single_function_cached(
 }
 
 pub fn merge_report(dst: &mut SuperoptReport, src: SuperoptReport) {
+    dst.p7_admitted += src.p7_admitted;
+    dst.p7_rejected_unknown_rule += src.p7_rejected_unknown_rule;
+    dst.p7_rejected_pattern_mismatch += src.p7_rejected_pattern_mismatch;
+    dst.p7_rejected_operand_type += src.p7_rejected_operand_type;
+    dst.p7_rejected_dropped_effect += src.p7_rejected_dropped_effect;
+    dst.p7_rejected_dropped_trap += src.p7_rejected_dropped_trap;
+    dst.p7_capsule_admitted += src.p7_capsule_admitted;
+    dst.p7_capsule_rejected += src.p7_capsule_rejected;
     dst.loops_collapsed_o1 += src.loops_collapsed_o1;
     dst.hardware_idioms_synthesized += src.hardware_idioms_synthesized;
     dst.magic_divisions_synthesized += src.magic_divisions_synthesized;
@@ -400,6 +771,78 @@ mod cache_regressions {
             cpu:cpu.clone(),output:f.clone(),report:SuperoptReport::default() }
     }
     #[test]
+    fn separate_scoped_optimizer_fence_rejects_before_any_mutation() {
+        let mut p=crate::compile_to_sir_with_tier("fn main()->int{return 7}",OptTier::O0).unwrap();
+        p.funcs[0].locals.push(crate::ast::LocalSlot {name:"owner".into(),
+            ty:crate::ast::Type::ScopedFutexWord,qword_count:1});
+        let before=p.funcs.clone();
+        // The independent optimizer fence still rejects the reserved type;
+        // mandatory verification now admits the inert owner local (bounded
+        // owner form), so optimization succeeds only as the identity
+        // preservation path — never by mutating the snapshot.
+        assert_eq!(reject_scoped_optimization(&p).unwrap_err().code,"E0901");
+        for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {
+            let mut candidate=p.clone();
+            optimize_program_with_tier(&mut candidate,tier,&CpuFeatures::baseline(),None)
+                .unwrap_or_else(|e|panic!("{tier:?}: reserved metadata must take the identity path: {e:?}"));
+            assert_eq!(candidate.funcs,before);
+        }
+        p.funcs[0].locals.pop();
+        assert!(reject_scoped_optimization(&p).is_ok());
+        // Even forged nested metadata with no direct capability is stopped by
+        // the separate fence, independently of mandatory layout rejection.
+        p.funcs[0].locals.push(crate::ast::LocalSlot {name:"nested".into(),
+            ty:crate::ast::Type::Array(Box::new(crate::ast::Type::ScopedFutexParticipant),1),qword_count:1});
+        assert_eq!(reject_scoped_optimization(&p).unwrap_err().code,"E0901");
+        let before=p.funcs.clone();
+        for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {
+            let mut candidate=p.clone();
+            assert_eq!(optimize_program_with_tier(&mut candidate,tier,&CpuFeatures::baseline(),None).unwrap_err().code,"E0901");
+            assert_eq!(candidate.funcs,before);
+        }
+        p.funcs[0].locals.pop();
+        // The independent fence also catches malformed operation-only SIR,
+        // rather than relying on a worker or owner type to be present.
+        p.funcs[0].body=vec![crate::ast::SirStmt::Return(Some(crate::ast::SirExpr::StdCall {
+            func:crate::stdlib::StdFn::ScopedExecute {worker:0},args:vec![]}))];
+        let before=p.funcs.clone();
+        assert_eq!(reject_scoped_optimization(&p).unwrap_err().code,"E0901");
+        for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {
+            let mut candidate=p.clone();
+            assert_eq!(optimize_program_with_tier(&mut candidate,tier,&CpuFeatures::baseline(),None).unwrap_err().code,"E0901");
+            assert_eq!(candidate.funcs,before);
+        }
+    }
+    #[test]
+    fn scoped_functions_bypass_cache_and_function_optimization_at_every_tier() {
+        use crate::ast::{LocalSlot,SirExpr,SirStmt,Type};
+        let cpu=CpuFeatures::baseline();
+        for (case,ty) in [(0,Type::ScopedFutexWord),(1,Type::ScopedFutexParticipant),(2,Type::ScopedFutexParticipant)] {
+            let mut f=input();f.name=format!("scoped_cache_guard_{case}");
+            match case {
+                0=>f.locals.push(LocalSlot {name:"owner".into(),ty,qword_count:1}),
+                1=>f.params.push(("participant".into(),ty,0)),
+                _=>f.ret_ty=ty,
+            }
+            for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {
+                // Even a pre-existing cache entry with an incorrect output may
+                // not be consulted for a scoped function.
+                let mut stale=entry(&f,&[],&cpu);stale.tier=tier;
+                stale.output.body=vec![SirStmt::Return(Some(SirExpr::Int(19)))];
+                let key=fnv1a_hash_func(&f,&[],tier,&cpu);
+                {
+                    let mut guard=INCREMENTAL_FUNC_CACHE.lock().unwrap();
+                    guard.get_or_insert_with(FunctionCache::default).insert(key,stale);
+                }
+                for _ in 0..2 {
+                    let (out,_,hit)=optimize_single_function_cached(f.clone(),&[],tier,&cpu,crate::trust::Policy::Legacy);
+                    assert!(!hit,"case={case} tier={tier:?}");
+                    assert_eq!(out,f,"case={case} tier={tier:?}");
+                }
+            }
+        }
+    }
+    #[test]
     fn collisions_never_substitute_another_input() {
         let a=input(); let mut b=a.clone();
         b.body=vec![crate::ast::SirStmt::Return(Some(crate::ast::SirExpr::Int(19)))];
@@ -429,6 +872,121 @@ mod cache_regressions {
         check_bits!(is_native,sse4_2,popcnt,lzcnt,bmi1,bmi2,avx2,fma,avx512f,
             avx512vl,avx512dq,avx512bw,avx512_vpopcntdq,movbe,adx,erms);
         assert!(cache.lookup(1,&f,&[layout],OptTier::O2,&cpu).is_some());
+    }
+    #[test]
+    fn string_cpu_fields_are_exact_dependencies() {
+        let f=input(); let cpu=CpuFeatures::baseline(); let mut cache=FunctionCache::default();
+        cache.insert(1,entry(&f,&[],&cpu));
+        assert!(cache.lookup(1,&f,&[],OptTier::O2,&cpu).is_some());
+        // Each string field flipped alone: exact lookup and key hash must both see it.
+        let mut p=cpu.clone(); p.profile_name.push('!');
+        let mut m=cpu.clone(); m.model_name.push('!');
+        let mut v=cpu.clone(); v.vendor.push('!');
+        // Boundary shift: one byte moved from profile_name into model_name must still differ.
+        let mut s=cpu.clone(); let c=s.profile_name.pop().unwrap(); s.model_name.insert(0,c);
+        for (label,other) in [("profile_name",p),("model_name",m),("vendor",v),("boundary_shift",s)] {
+            assert!(cache.lookup(1,&f,&[],OptTier::O2,&other).is_none(),"{label}");
+            assert_ne!(fnv1a_hash_func(&f,&[],OptTier::O2,&cpu),fnv1a_hash_func(&f,&[],OptTier::O2,&other),"{label}");
+        }
+    }
+    #[test]
+    fn span_is_a_conservative_key_component() {
+        // Span is part of SirFunc's derived Hash and PartialEq. A span-only change is a
+        // false miss (recomputed), never a wrong hit.
+        let f=input(); let cpu=CpuFeatures::baseline(); let mut cache=FunctionCache::default();
+        cache.insert(1,entry(&f,&[],&cpu));
+        let mut moved=f.clone(); moved.span=crate::span::Span::new(5,9);
+        assert_ne!(f.span,moved.span);
+        assert!(cache.lookup(1,&moved,&[],OptTier::O2,&cpu).is_none());
+        assert_ne!(fnv1a_hash_func(&f,&[],OptTier::O2,&cpu),fnv1a_hash_func(&moved,&[],OptTier::O2,&cpu));
+    }
+    #[test]
+    fn exact_byte_cap_fit_and_overflow_evicts_oldest() {
+        let f=input(); let cpu=CpuFeatures::baseline();
+        let make_entry=|| entry(&f,&[],&cpu);
+        let first_size=retained_entry_size(&make_entry()).unwrap();
+        let mut exact=FunctionCache::with_limits(8,first_size);
+        exact.insert(7,make_entry());
+        assert_eq!(exact.entries,1);
+        assert_eq!(exact.retained_bytes,first_size);
+        assert!(exact.lookup(7,&f,&[],OptTier::O2,&cpu).is_some());
+        // Two equal entries total exactly one byte over this cap. The oldest
+        // is evicted, while the new exact-fit-after-eviction entry is admitted.
+        let overflow_cap=first_size*2-1;
+        let mut cache=FunctionCache::with_limits(8,overflow_cap);
+        cache.insert(7,make_entry());
+        let mut second=make_entry(); second.tier=OptTier::O3;
+        assert_eq!(first_size*2,overflow_cap+1);
+        cache.insert(7,second);
+        assert_eq!(cache.entries,1);
+        assert_eq!(cache.retained_bytes,first_size);
+        assert!(cache.lookup(7,&f,&[],OptTier::O2,&cpu).is_none());
+        assert!(cache.lookup(7,&f,&[],OptTier::O3,&cpu).is_some());
+        assert_eq!(cache.oldest.len(),1);
+    }
+    #[test]
+    fn entry_cap_also_evicts_oldest() {
+        let f=input(); let cpu=CpuFeatures::baseline();
+        let first=entry(&f,&[],&cpu);
+        let mut second=entry(&f,&[],&cpu); second.tier=OptTier::O3;
+        let mut cache=FunctionCache::with_limits(1,usize::MAX);
+        cache.insert(7,first);
+        cache.insert(7,second);
+        assert_eq!(cache.entries,1);
+        assert!(cache.lookup(7,&f,&[],OptTier::O2,&cpu).is_none());
+        assert!(cache.lookup(7,&f,&[],OptTier::O3,&cpu).is_some());
+    }
+    #[test]
+    fn oversized_entry_refusal_preserves_existing_cache() {
+        let f=input(); let cpu=CpuFeatures::baseline();
+        let first=entry(&f,&[],&cpu);
+        let first_size=retained_entry_size(&first).unwrap();
+        let mut cache=FunctionCache::with_limits(8,first_size);
+        cache.insert(1,first);
+        let before=cache.retained_bytes;
+        let mut oversized=entry(&f,&[],&cpu);
+        oversized.input.name="x".repeat(first_size+1);
+        assert!(retained_entry_size(&oversized).unwrap()>first_size);
+        cache.insert(2,oversized);
+        assert_eq!(cache.entries,1);
+        assert_eq!(cache.retained_bytes,before);
+        assert!(cache.lookup(1,&f,&[],OptTier::O2,&cpu).is_some());
+        assert!(cache.lookup(2,&f,&[],OptTier::O2,&cpu).is_none());
+    }
+    #[test]
+    fn refused_entry_still_returns_fresh_compilation() {
+        let mut f=input(); f.name="b2_refusal_compilation".into();
+        let mut cpu=CpuFeatures::baseline(); cpu.profile_name="b2-refusal-test".into();
+        let previous={
+            let mut guard=INCREMENTAL_FUNC_CACHE.lock().unwrap();
+            guard.replace(FunctionCache::with_limits(1,1))
+        };
+        let first=optimize_single_function_cached(f.clone(),&[],OptTier::O0,&cpu,crate::trust::Policy::Legacy);
+        let second=optimize_single_function_cached(f.clone(),&[],OptTier::O0,&cpu,crate::trust::Policy::Legacy);
+        assert!(!first.2); assert!(!second.2);
+        assert_eq!(first.0,second.0);
+        *INCREMENTAL_FUNC_CACHE.lock().unwrap()=previous;
+    }
+    #[test]
+    fn retained_size_covers_nested_sir_and_report_notes() {
+        let f=input(); let cpu=CpuFeatures::baseline();
+        let base_size=retained_entry_size(&entry(&f,&[],&cpu)).unwrap();
+        let mut nested_f=f.clone();
+        nested_f.body.push(crate::ast::SirStmt::Expr(crate::ast::SirExpr::Call {
+            func_name:"nested".repeat(32),
+            args:vec![crate::ast::SirExpr::Int(1);4],
+        }));
+        assert!(retained_entry_size(&entry(&nested_f,&[],&cpu)).unwrap()>base_size);
+        let mut noted=entry(&f,&[],&cpu);
+        noted.report.notes.push("note".repeat(128));
+        assert!(retained_entry_size(&noted).unwrap()>base_size);
+    }
+    #[test]
+    fn retained_size_overflow_is_rejected() {
+        let mut size=RetainedSize::new(usize::MAX); size.add(1);
+        assert_eq!(size.finish(),None);
+        let mut size=RetainedSize::new(0); size.add_capacity::<u64>(usize::MAX);
+        assert_eq!(size.finish(),None);
     }
 }
 

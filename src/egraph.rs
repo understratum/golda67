@@ -84,6 +84,10 @@ pub struct EGraph {
     memo: HashMap<ENode, EClassId>,
     opaques: Vec<SirExpr>,
     exhausted: bool,
+    /// Local slots whose declared type is `BitInt`. A read of one of these is
+    /// not an `int`-typed value, so the identity `x & -1 -> x` must not erase
+    /// the `AND -1` that `@int_cast(int, x)` emits as its normalization.
+    bitint_slots: HashSet<usize>,
 }
 
 impl Default for EGraph {
@@ -100,7 +104,23 @@ impl EGraph {
             memo: HashMap::new(),
             opaques: Vec::new(),
             exhausted: false,
+            bitint_slots: HashSet::new(),
         }
+    }
+
+    /// An e-graph that knows which local slots hold `BitInt` values.
+    pub fn with_bitint_slots(bitint_slots: HashSet<usize>) -> Self {
+        let mut eg = Self::new();
+        eg.bitint_slots = bitint_slots;
+        eg
+    }
+
+    /// True if the e-class of `id` contains a read of a `BitInt` local.
+    fn class_reads_bitint(&self, id: EClassId) -> bool {
+        self.classes[self.find(id)]
+            .nodes
+            .iter()
+            .any(|n| matches!(n, ENode::Var(s) if self.bitint_slots.contains(s)))
     }
 
     pub fn find(&self, mut id: EClassId) -> EClassId {
@@ -603,10 +623,12 @@ impl EGraph {
                                     if cb == Some(0) || ca == Some(0) {
                                         pending.push((cid, ENode::Int(0)));
                                     }
-                                    if cb == Some(-1) {
+                                    // R3: keep `AND -1` over a BitInt read (the int_cast
+                                    // normalization); the identity is only valid for int.
+                                    if cb == Some(-1) && !self.class_reads_bitint(ra) {
                                         self.copy_class_into(ra, cid, &mut pending);
                                     }
-                                    if ca == Some(-1) {
+                                    if ca == Some(-1) && !self.class_reads_bitint(rb) {
                                         self.copy_class_into(rb, cid, &mut pending);
                                     }
                                     // BMI1 Synthesis inside the E-graph!
@@ -696,7 +718,9 @@ impl EGraph {
                                     }
                                 }
                                 BinOp::Shl => {
-                                    if cb == Some(0) {
+                                    // R3: `x << 0` over a BitInt read is the 64-bit int_cast
+                                    // normalization; it must survive (see BitAnd above).
+                                    if cb == Some(0) && !self.class_reads_bitint(ra) {
                                         self.copy_class_into(ra, cid, &mut pending);
                                     }
                                     // Strength reduction: x << {1,2,3} -> LEA [x * {2,4,8}]
@@ -1153,7 +1177,7 @@ pub fn saturate_function_egraph_with_limits(
         true
     }
 
-    fn opt_expr(e: &mut SirExpr, cpu: &CpuFeatures, report: &mut SuperoptReport, limits: EGraphLimits) {
+    fn opt_expr(e: &mut SirExpr, cpu: &CpuFeatures, report: &mut SuperoptReport, limits: EGraphLimits, bitint: &HashSet<usize>) {
         if !within_input_limits(e, limits) { return; }
         // Optimize nested expressions inside opaque constructs first
         match e {
@@ -1162,14 +1186,14 @@ pub fn saturate_function_egraph_with_limits(
                 then_val,
                 else_val,
             } => {
-                opt_expr(cond, cpu, report, limits);
-                opt_expr(then_val, cpu, report, limits);
-                opt_expr(else_val, cpu, report, limits);
+                opt_expr(cond, cpu, report, limits, bitint);
+                opt_expr(then_val, cpu, report, limits, bitint);
+                opt_expr(else_val, cpu, report, limits, bitint);
                 return;
             }
             SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
                 for a in args {
-                    opt_expr(a, cpu, report, limits);
+                    opt_expr(a, cpu, report, limits, bitint);
                 }
                 return;
             }
@@ -1181,7 +1205,7 @@ pub fn saturate_function_egraph_with_limits(
             return;
         }
         if !safe_bounded_input(e, limits) { return; }
-        let mut eg = EGraph::new();
+        let mut eg = EGraph::with_bitint_slots(bitint.clone());
         let root = eg.insert_sir(e);
         let Some(u) = eg.saturate_with_limits(cpu, 4, limits) else { return; };
         if u > 0 {
@@ -1194,57 +1218,57 @@ pub fn saturate_function_egraph_with_limits(
         }
     }
 
-    fn opt_stmts(stmts: &mut [SirStmt], cpu: &CpuFeatures, report: &mut SuperoptReport, limits: EGraphLimits) {
+    fn opt_stmts(stmts: &mut [SirStmt], cpu: &CpuFeatures, report: &mut SuperoptReport, limits: EGraphLimits, bitint: &HashSet<usize>) {
         for s in stmts {
             match s {
                 SirStmt::Let { init, .. } | SirStmt::Assign { val: init, .. } => {
-                    opt_expr(init, cpu, report, limits);
+                    opt_expr(init, cpu, report, limits, bitint);
                 }
                 SirStmt::IndexAssign { idx, val, .. } => {
-                    opt_expr(idx, cpu, report, limits);
-                    opt_expr(val, cpu, report, limits);
+                    opt_expr(idx, cpu, report, limits, bitint);
+                    opt_expr(val, cpu, report, limits, bitint);
                 }
                 SirStmt::FieldAssign { val, .. } | SirStmt::Expr(val) => {
-                    opt_expr(val, cpu, report, limits);
+                    opt_expr(val, cpu, report, limits, bitint);
                 }
-                SirStmt::Return(Some(v)) => opt_expr(v, cpu, report, limits),
+                SirStmt::Return(Some(v)) => opt_expr(v, cpu, report, limits, bitint),
                 SirStmt::If {
                     cond,
                     then_body,
                     else_body,
                 } => {
-                    opt_expr(cond, cpu, report, limits);
-                    opt_stmts(then_body, cpu, report, limits);
-                    opt_stmts(else_body, cpu, report, limits);
+                    opt_expr(cond, cpu, report, limits, bitint);
+                    opt_stmts(then_body, cpu, report, limits, bitint);
+                    opt_stmts(else_body, cpu, report, limits, bitint);
                 }
                 SirStmt::While { cond, body } => {
-                    opt_expr(cond, cpu, report, limits);
-                    opt_stmts(body, cpu, report, limits);
+                    opt_expr(cond, cpu, report, limits, bitint);
+                    opt_stmts(body, cpu, report, limits, bitint);
                 }
                 SirStmt::ForRange {
                     start, end, body, ..
                 } => {
-                    opt_expr(start, cpu, report, limits);
-                    opt_expr(end, cpu, report, limits);
-                    opt_stmts(body, cpu, report, limits);
+                    opt_expr(start, cpu, report, limits, bitint);
+                    opt_expr(end, cpu, report, limits, bitint);
+                    opt_stmts(body, cpu, report, limits, bitint);
                 }
                 SirStmt::Switch {
                     scrut,
                     cases,
                     default_body,
                 } => {
-                    opt_expr(scrut, cpu, report, limits);
+                    opt_expr(scrut, cpu, report, limits, bitint);
                     for (_, cb) in cases {
-                        opt_stmts(cb, cpu, report, limits);
+                        opt_stmts(cb, cpu, report, limits, bitint);
                     }
-                    opt_stmts(default_body, cpu, report, limits);
+                    opt_stmts(default_body, cpu, report, limits, bitint);
                 }
                 SirStmt::CfgGraph { blocks, .. } => {
                     for b in blocks {
-                        opt_stmts(&mut b.stmts, cpu, report, limits);
+                        opt_stmts(&mut b.stmts, cpu, report, limits, bitint);
                         match &mut b.term {
-                            SirCfgTerm::Branch { cond, .. } => opt_expr(cond, cpu, report, limits),
-                            SirCfgTerm::Return(Some(v)) => opt_expr(v, cpu, report, limits),
+                            SirCfgTerm::Branch { cond, .. } => opt_expr(cond, cpu, report, limits, bitint),
+                            SirCfgTerm::Return(Some(v)) => opt_expr(v, cpu, report, limits, bitint),
                             _ => {}
                         }
                     }
@@ -1254,7 +1278,14 @@ pub fn saturate_function_egraph_with_limits(
         }
     }
 
-    opt_stmts(&mut func.body, cpu, report, limits);
+    let bitint: HashSet<usize> = func
+        .locals
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| matches!(l.ty, crate::ast::Type::BitInt { .. }))
+        .map(|(i, _)| i)
+        .collect();
+    opt_stmts(&mut func.body, cpu, report, limits, &bitint);
 }
 
 #[cfg(test)]

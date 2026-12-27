@@ -4,6 +4,25 @@ mod native {
 use golda::ast::{OptTier,TargetOs};
 use std::{net::UdpSocket,os::unix::fs::PermissionsExt,process::Command,thread,time::Duration};
 const TIERS:[OptTier;4]=[OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3];
+// SIGCHLD from other concurrently running subprocess-based tests may
+// interrupt a mock resolver socket. Retry only EINTR; propagate timeouts and
+// other errors rather than making a spurious DNS implementation failure.
+// Repeated signals may extend the socket's per-receive timeout.
+fn retry_interrupted<T>(mut op:impl FnMut()->std::io::Result<T>)->std::io::Result<T> {
+ loop {match op() {Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>continue,result=>return result}}
+}
+fn recv_retry(socket:&UdpSocket,buf:&mut [u8])->std::io::Result<(usize,std::net::SocketAddr)> {
+ retry_interrupted(||socket.recv_from(buf))
+}
+#[test]
+fn mock_resolver_retries_only_interrupted_receives() {
+ let mut attempts=0;
+ let value=retry_interrupted(|| {attempts+=1;if attempts<3 {Err(std::io::ErrorKind::Interrupted.into())} else {Ok(17)}}).unwrap();
+ assert_eq!(value,17);assert_eq!(attempts,3);
+ let mut attempts=0;
+ let err=retry_interrupted(|| -> std::io::Result<()> {attempts+=1;Err(std::io::ErrorKind::WouldBlock.into())}).unwrap_err();
+ assert_eq!(err.kind(),std::io::ErrorKind::WouldBlock);assert_eq!(attempts,1);
+}
 fn run(src:&str,tier:OptTier,tag:&str)->std::process::Output {
  let art=golda::compile_source_with_options(src,TargetOs::LinuxX86_64,golda::cpu::CpuFeatures::baseline(),tier,None).unwrap_or_else(|e|panic!("{tier:?} {tag}: {e:?}"));
  let exe=std::env::temp_dir().join(format!("golda-dns-{}-{tier:?}-{tag}",std::process::id()));std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();let output=Command::new(&exe).output().unwrap();let _=std::fs::remove_file(exe);output
@@ -13,7 +32,7 @@ fn answer(question:&[u8],qtype:u8)->Vec<u8>{let mut r=question.to_vec();r[2]=0x8
 fn four_family_combinations_work_all_tiers() {
  for tier in TIERS { for transport6 in [false,true] {for query6 in [false,true] {
   let server=UdpSocket::bind(if transport6{"[::1]:0"}else{"127.0.0.1:0"}).unwrap();server.set_read_timeout(Some(Duration::from_secs(90))).unwrap();let port=server.local_addr().unwrap().port();
-  let handler=thread::spawn(move||{let mut buf=[0u8;512];let (n,peer)=server.recv_from(&mut buf).unwrap();let qtype=if query6{28}else{1};assert_eq!(&buf[n-4..n],&[0,qtype,0,1]);server.send_to(&answer(&buf[..n],qtype),peer).unwrap();});
+  let handler=thread::spawn(move||{let mut buf=[0u8;512];let (n,peer)=recv_retry(&server,&mut buf).unwrap();let qtype=if query6{28}else{1};assert_eq!(&buf[n-4..n],&[0,qtype,0,1]);server.send_to(&answer(&buf[..n],qtype),peer).unwrap();});
   let endpoint=if transport6 {format!("new Ipv6Endpoint {{high:0,low:1,port:u16({port}),scope_id:u32(0)}}")}else{format!("new Ipv4Endpoint {{address:u32(2130706433),port:u16({port})}}")};
   let func=match (query6,transport6) {(false,false)=>"dns_lookup_ipv4",(false,true)=>"dns_lookup_ipv4_via_ipv6",(true,false)=>"dns_lookup_ipv6_via_ipv4",(true,true)=>"dns_lookup_ipv6"};
   let check=if query6 {"assert(a.high==2306139568115548160 and a.low==1)"}else{"assert(a==u32(3221225988))"};
@@ -27,7 +46,7 @@ fn hostile_replies_cname_and_timeout_all_tiers() {
   let server=UdpSocket::bind("127.0.0.1:0").unwrap();server.set_read_timeout(Some(Duration::from_secs(90))).unwrap();let port=server.local_addr().unwrap().port();
   let handler=thread::spawn(move||{
    let mut b=[0u8;512];
-   for case in 0..11 {let(n,peer)=server.recv_from(&mut b).unwrap();let mut r=answer(&b[..n],1);
+   for case in 0..11 {let(n,peer)=recv_retry(&server,&mut b).unwrap();let mut r=answer(&b[..n],1);
     match case {
      0=>r[0]^=1,
      1=>{r[13]^=1;r[3]=0x83;},
@@ -42,7 +61,7 @@ fn hostile_replies_cname_and_timeout_all_tiers() {
      10=>{}, _=>unreachable!()
     }
     if case!=10 {server.send_to(&r,peer).unwrap();}
-    if case==9 {let(n2,peer2)=server.recv_from(&mut b).unwrap();assert_eq!(&b[12..18],b"\x05alias");server.send_to(&answer(&b[..n2],1),peer2).unwrap();}
+    if case==9 {let(n2,peer2)=recv_retry(&server,&mut b).unwrap();assert_eq!(&b[12..18],b"\x05alias");server.send_to(&answer(&b[..n2],1),peer2).unwrap();}
    }
   });
   let src=format!(r#"
@@ -75,7 +94,7 @@ fn truncated_udp_retries_over_framed_tcp_all_tiers() {
  for tier in TIERS {for ipv6 in [false,true] {
   let udp=UdpSocket::bind(if ipv6{"[::1]:0"}else{"127.0.0.1:0"}).unwrap();let addr=udp.local_addr().unwrap();udp.set_read_timeout(Some(Duration::from_secs(90))).unwrap();let tcp=TcpListener::bind(addr).unwrap();let port=addr.port();
   let server=thread::spawn(move||{
-   let mut q=[0u8;512];let(n,peer)=udp.recv_from(&mut q).unwrap();let mut truncated=q[..n].to_vec();truncated[2]=0x83;truncated[3]=0x80;udp.send_to(&truncated,peer).unwrap();
+   let mut q=[0u8;512];let(n,peer)=recv_retry(&udp,&mut q).unwrap();let mut truncated=q[..n].to_vec();truncated[2]=0x83;truncated[3]=0x80;udp.send_to(&truncated,peer).unwrap();
    let(mut stream,_)=tcp.accept().unwrap();stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();let mut prefix=[0u8;2];stream.read_exact(&mut prefix).unwrap();let len=u16::from_be_bytes(prefix) as usize;let mut query=vec![0;len];stream.read_exact(&mut query).unwrap();assert_eq!(query,&q[..n]);
    let typ=if ipv6{28}else{1};let direct=answer(&query,typ);let mut reply=query.clone();reply[2]=0x81;reply[3]=0x80;reply[7]=2;reply.extend_from_slice(&[0xc0,0x0c,0,16,0,1,0,0,0,30,2,88]);reply.extend_from_slice(&[0;600]);reply.extend_from_slice(&direct[n..]);let len=(reply.len() as u16).to_be_bytes();stream.write_all(&len[..1]).unwrap();stream.write_all(&len[1..]).unwrap();for chunk in reply.chunks(37) {stream.write_all(chunk).unwrap();}
   });
@@ -89,7 +108,7 @@ fn cname_loop_is_bounded_and_invalid_input_does_not_leak_fds() {
  use std::{io::{BufRead,BufReader,Write},process::Stdio};
  for tier in TIERS {
   let server=UdpSocket::bind("127.0.0.1:0").unwrap();server.set_read_timeout(Some(Duration::from_secs(90))).unwrap();let port=server.local_addr().unwrap().port();
-  let handler=thread::spawn(move||{let mut b=[0;512];for _ in 0..9 {let(n,peer)=server.recv_from(&mut b).unwrap();let mut r=b[..n].to_vec();r[2]=0x81;r[3]=0x80;r[7]=1;r.extend_from_slice(&[0xc0,0x0c,0,5,0,1,0,0,0,60,0,2,0xc0,0x0c]);server.send_to(&r,peer).unwrap();}});
+  let handler=thread::spawn(move||{let mut b=[0;512];for _ in 0..9 {let(n,peer)=recv_retry(&server,&mut b).unwrap();let mut r=b[..n].to_vec();r[2]=0x81;r[3]=0x80;r[7]=1;r.extend_from_slice(&[0xc0,0x0c,0,5,0,1,0,0,0,60,0,2,0xc0,0x0c]);server.send_to(&r,peer).unwrap();}});
   let src=format!(r#"fn main()->int {{
  let server=new Ipv4Endpoint {{address:u32(2130706433),port:u16({port})}}
  let name:[u8;11]=[u8(101),u8(120),u8(97),u8(109),u8(112),u8(108),u8(101),u8(46),u8(99),u8(111),u8(109)]
@@ -114,7 +133,7 @@ fn tcp_fallback_rejects_oversize_short_and_wrong_id() {
  use std::{io::{Read,Write},net::TcpListener};
  for tier in TIERS {
   let udp=UdpSocket::bind("127.0.0.1:0").unwrap();let addr=udp.local_addr().unwrap();udp.set_read_timeout(Some(Duration::from_secs(90))).unwrap();let tcp=TcpListener::bind(addr).unwrap();let port=addr.port();
-  let server=thread::spawn(move||{let mut b=[0;512];for case in 0..3 {let(n,peer)=udp.recv_from(&mut b).unwrap();let mut r=b[..n].to_vec();r[2]=0x83;r[3]=0x80;udp.send_to(&r,peer).unwrap();let(mut stream,_)=tcp.accept().unwrap();let mut prefix=[0;2];stream.read_exact(&mut prefix).unwrap();let mut q=vec![0;u16::from_be_bytes(prefix) as usize];stream.read_exact(&mut q).unwrap();match case {0=>stream.write_all(&4097u16.to_be_bytes()).unwrap(),1=>{stream.write_all(&100u16.to_be_bytes()).unwrap();stream.write_all(&[0;8]).unwrap();},_=>{let mut answer=answer(&q,1);answer[0]^=1;stream.write_all(&(answer.len() as u16).to_be_bytes()).unwrap();stream.write_all(&answer).unwrap();}}}});
+  let server=thread::spawn(move||{let mut b=[0;512];for case in 0..3 {let(n,peer)=recv_retry(&udp,&mut b).unwrap();let mut r=b[..n].to_vec();r[2]=0x83;r[3]=0x80;udp.send_to(&r,peer).unwrap();let(mut stream,_)=tcp.accept().unwrap();let mut prefix=[0;2];stream.read_exact(&mut prefix).unwrap();let mut q=vec![0;u16::from_be_bytes(prefix) as usize];stream.read_exact(&mut q).unwrap();match case {0=>stream.write_all(&4097u16.to_be_bytes()).unwrap(),1=>{stream.write_all(&100u16.to_be_bytes()).unwrap();stream.write_all(&[0;8]).unwrap();},_=>{let mut answer=answer(&q,1);answer[0]^=1;stream.write_all(&(answer.len() as u16).to_be_bytes()).unwrap();stream.write_all(&answer).unwrap();}}}});
   let src=format!(r#"fn check(server: Ipv4Endpoint, expected:int) {{let name:[u8;11]=[u8(101),u8(120),u8(97),u8(109),u8(112),u8(108),u8(101),u8(46),u8(99),u8(111),u8(109)]
  match std.os.dns_lookup_ipv4(server,&name,1000) {{Err(e)=>assert(e==expected),_=>assert(false)}} }}
  fn main()->int {{let server=new Ipv4Endpoint {{address:u32(2130706433),port:u16({port})}}
@@ -127,7 +146,7 @@ fn tcp_fallback_rejects_oversize_short_and_wrong_id() {
 fn malformed_dns_records_are_rejected_in_many_packet_shapes() {
  for tier in TIERS {
   let server=UdpSocket::bind("127.0.0.1:0").unwrap();let port=server.local_addr().unwrap().port();server.set_read_timeout(Some(Duration::from_secs(90))).unwrap();
-  let worker=thread::spawn(move||{let mut b=[0;512];let mut state=123456789u32;for i in 0..100 {let(n,peer)=server.recv_from(&mut b).unwrap();state^=state<<13;state^=state>>17;state^=state<<5;let mut r=answer(&b[..n],1);match i%10 {
+  let worker=thread::spawn(move||{let mut b=[0;512];let mut state=123456789u32;for i in 0..100 {let(n,peer)=recv_retry(&server,&mut b).unwrap();state^=state<<13;state^=state>>17;state^=state<<5;let mut r=answer(&b[..n],1);match i%10 {
    0=>r.truncate((state as usize)%n),
    1=>r[0]^=1,
    2=>r[2]&=0x7f,
@@ -177,7 +196,7 @@ fn main()->int {{
  check(server,&a,-1)
  return 0
 }}"#);
-  let out=run(&src,tier,"invalid");assert!(out.status.success(),"{tier:?}: {}",String::from_utf8_lossy(&out.stderr));let mut b=[0;512];assert_eq!(server.recv_from(&mut b).unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+  let out=run(&src,tier,"invalid");assert!(out.status.success(),"{tier:?}: {}",String::from_utf8_lossy(&out.stderr));let mut b=[0;512];assert_eq!(recv_retry(&server,&mut b).unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
  }
 }
 
@@ -185,7 +204,7 @@ fn main()->int {{
 fn configured_nameservers_fail_over_on_servfail_for_both_query_families() {
  for tier in TIERS {for v6 in [false,true] {
   let good=UdpSocket::bind("127.0.0.1:0").unwrap();let port=good.local_addr().unwrap().port();let bad=UdpSocket::bind(("127.0.0.2",port)).unwrap();good.set_read_timeout(Some(Duration::from_secs(90))).unwrap();bad.set_read_timeout(Some(Duration::from_secs(90))).unwrap();
-  let worker=thread::spawn(move||{let mut buf=[0u8;512];let(n,peer)=bad.recv_from(&mut buf).unwrap();let mut resp=buf[..n].to_vec();resp[2]=0x81;resp[3]=0x82;bad.send_to(&resp,peer).unwrap();let(n,peer)=good.recv_from(&mut buf).unwrap();good.send_to(&answer(&buf[..n],if v6{28}else{1}),peer).unwrap();});
+  let worker=thread::spawn(move||{let mut buf=[0u8;512];let(n,peer)=recv_retry(&bad,&mut buf).unwrap();let mut resp=buf[..n].to_vec();resp[2]=0x81;resp[3]=0x82;bad.send_to(&resp,peer).unwrap();let(n,peer)=recv_retry(&good,&mut buf).unwrap();good.send_to(&answer(&buf[..n],if v6{28}else{1}),peer).unwrap();});
   let text=b"nameserver invalid\nnameserver 127.0.0.2\nnameserver 127.0.0.1\n";let bytes=text.iter().map(|b|format!("u8({b})")).collect::<Vec<_>>().join(",");let f=if v6{"dns_config_lookup_ipv6"}else{"dns_config_lookup_ipv4"};let verify=if v6{"assert(a.high==2306139568115548160 and a.low==1)"}else{"assert(a==u32(3221225988))"};let src=format!("fn main()->int {{let config:[u8;{}]=[{}]\nlet name:[u8;11]=[u8(101),u8(120),u8(97),u8(109),u8(112),u8(108),u8(101),u8(46),u8(99),u8(111),u8(109)]\nmatch std.os.{f}(&config,&name,1000,u16({port})) {{Err(e)=>return e,Ok(a)=>{verify}}}\nreturn 0}}",text.len(),bytes);let out=run(&src,tier,&format!("failover-{v6}"));assert!(out.status.success(),"{tier:?} {v6}: {}",String::from_utf8_lossy(&out.stderr));worker.join().unwrap();
  }}
 }
@@ -196,7 +215,7 @@ fn configured_search_domain_and_ndots_control_query_order() {
  for tier in TIERS {
   let server=UdpSocket::bind("127.0.0.1:0").unwrap();server.set_read_timeout(Some(Duration::from_secs(90))).unwrap();let port=server.local_addr().unwrap().port();
   let sequence=[("db.bad.test",false),("db.good.test",true),("a.b.good.test",true),("db",true),("a.b",false),("a.b.good.test",true),("db.override.test",true)];
-  let worker=thread::spawn(move||{let mut b=[0;512];for (name,ok) in sequence {let(n,peer)=server.recv_from(&mut b).unwrap();assert_eq!(qname(&b[..n]),name);let mut r=answer(&b[..n],1);if !ok {r[3]=0x83;r[7]=0;r.truncate(n);}server.send_to(&r,peer).unwrap();}});
+  let worker=thread::spawn(move||{let mut b=[0;512];for (name,ok) in sequence {let(n,peer)=recv_retry(&server,&mut b).unwrap();assert_eq!(qname(&b[..n]),name);let mut r=answer(&b[..n],1);if !ok {r[3]=0x83;r[7]=0;r.truncate(n);}server.send_to(&r,peer).unwrap();}});
   let cases=[("search bad!.test bad.test good.test\n", "db"),("search good.test\noptions ndots:2\n", "a.b"),("search good.test\n", "db."),("search good.test\n", "a.b"),("search bad.test\ndomain override.test\n", "db")];
   let mut src=String::from("fn main()->int {\n");for (i,(policy,name)) in cases.iter().enumerate(){let config=format!("nameserver 127.0.0.1\n{policy}");let cb=config.bytes().map(|b|format!("u8({b})")).collect::<Vec<_>>().join(",");let nb=name.bytes().map(|b|format!("u8({b})")).collect::<Vec<_>>().join(",");src+=&format!("let c{i}:[u8;{}]=[{cb}]\nlet n{i}:[u8;{}]=[{nb}]\nmatch std.os.dns_config_lookup_ipv4(&c{i},&n{i},1000,u16({port})) {{Err(e)=>return e,Ok(a)=>assert(a==u32(3221225988))}}\n",config.len(),name.len());}src+="return 0\n}";
   let out=run(&src,tier,"search");assert!(out.status.success(),"{tier:?}: {}",String::from_utf8_lossy(&out.stderr));worker.join().unwrap();
@@ -208,14 +227,14 @@ fn search_is_bounded_to_six_suffixes_before_absolute_fallback() {
  fn qname(packet:&[u8])->String {let mut p=12;let mut labels=Vec::new();while packet[p]!=0 {let n=packet[p] as usize;p+=1;labels.push(String::from_utf8(packet[p..p+n].to_vec()).unwrap());p+=n;}labels.join(".")}
  for tier in TIERS {
   let server=UdpSocket::bind("127.0.0.1:0").unwrap();server.set_read_timeout(Some(Duration::from_secs(90))).unwrap();let port=server.local_addr().unwrap().port();
-  let worker=thread::spawn(move||{let mut b=[0;512];for i in 0..7 {let(n,peer)=server.recv_from(&mut b).unwrap();let name=if i<6 {format!("db.s{i}.test")}else{"db".to_owned()};assert_eq!(qname(&b[..n]),name);let mut r=answer(&b[..n],1);if i<6 {r[3]=0x83;r[7]=0;r.truncate(n);}server.send_to(&r,peer).unwrap();}});
+  let worker=thread::spawn(move||{let mut b=[0;512];for i in 0..7 {let(n,peer)=recv_retry(&server,&mut b).unwrap();let name=if i<6 {format!("db.s{i}.test")}else{"db".to_owned()};assert_eq!(qname(&b[..n]),name);let mut r=answer(&b[..n],1);if i<6 {r[3]=0x83;r[7]=0;r.truncate(n);}server.send_to(&r,peer).unwrap();}});
   let text=b"nameserver 127.0.0.1\nsearch s0.test s1.test s2.test s3.test s4.test s5.test s6.test\n";let bytes=text.iter().map(|b|format!("u8({b})")).collect::<Vec<_>>().join(",");let src=format!("fn main()->int {{let c:[u8;{}]=[{}]\nlet n:[u8;2]=[u8(100),u8(98)]\nmatch std.os.dns_config_lookup_ipv4(&c,&n,1000,u16({port})) {{Err(e)=>return e,Ok(a)=>assert(a==u32(3221225988))}}\nreturn 0}}",text.len(),bytes);let out=run(&src,tier,"search-max");assert!(out.status.success(),"{tier:?}: {}",String::from_utf8_lossy(&out.stderr));worker.join().unwrap();
  }
 }
 #[test]
 fn configured_ipv6_resolver_can_answer_ipv4_queries() {
  for tier in TIERS {
-  let server=UdpSocket::bind("[::1]:0").unwrap();server.set_read_timeout(Some(Duration::from_secs(90))).unwrap();let port=server.local_addr().unwrap().port();let worker=thread::spawn(move||{let mut b=[0;512];let(n,peer)=server.recv_from(&mut b).unwrap();assert_eq!(&b[n-4..n],&[0,1,0,1]);server.send_to(&answer(&b[..n],1),peer).unwrap();});
+  let server=UdpSocket::bind("[::1]:0").unwrap();server.set_read_timeout(Some(Duration::from_secs(90))).unwrap();let port=server.local_addr().unwrap().port();let worker=thread::spawn(move||{let mut b=[0;512];let(n,peer)=recv_retry(&server,&mut b).unwrap();assert_eq!(&b[n-4..n],&[0,1,0,1]);server.send_to(&answer(&b[..n],1),peer).unwrap();});
   let text=b"nameserver ::1\n";let bytes=text.iter().map(|b|format!("u8({b})")).collect::<Vec<_>>().join(",");let src=format!("fn main()->int {{let c:[u8;{}]=[{}]\nlet n:[u8;2]=[u8(100),u8(98)]\nmatch std.os.dns_config_lookup_ipv4(&c,&n,1000,u16({port})) {{Err(e)=>return e,Ok(a)=>assert(a==u32(3221225988))}}\nreturn 0}}",text.len(),bytes);let out=run(&src,tier,"config-v6");assert!(out.status.success(),"{tier:?}: {}",String::from_utf8_lossy(&out.stderr));worker.join().unwrap();
  }
 }
@@ -224,13 +243,13 @@ fn configured_ipv6_resolver_can_answer_ipv4_queries() {
 fn nxdomain_is_terminal_and_failover_stops_after_three_servers() {
  for tier in TIERS {
   let one=UdpSocket::bind("127.0.0.1:0").unwrap();let port=one.local_addr().unwrap().port();let two=UdpSocket::bind(("127.0.0.2",port)).unwrap();let three=UdpSocket::bind(("127.0.0.3",port)).unwrap();let four=UdpSocket::bind(("127.0.0.4",port)).unwrap();for s in [&one,&two,&three] {s.set_read_timeout(Some(Duration::from_secs(90))).unwrap();}four.set_nonblocking(true).unwrap();
-  let worker=thread::spawn(move||{let mut b=[0u8;512];for code in [3,2] {let(n,peer)=one.recv_from(&mut b).unwrap();let mut r=b[..n].to_vec();r[2]=0x81;r[3]=0x80|code;one.send_to(&r,peer).unwrap();}for server in [two,three] {let(n,peer)=server.recv_from(&mut b).unwrap();let mut r=b[..n].to_vec();r[2]=0x81;r[3]=0x82;server.send_to(&r,peer).unwrap();}});
+  let worker=thread::spawn(move||{let mut b=[0u8;512];for code in [3,2] {let(n,peer)=recv_retry(&one,&mut b).unwrap();let mut r=b[..n].to_vec();r[2]=0x81;r[3]=0x80|code;one.send_to(&r,peer).unwrap();}for server in [two,three] {let(n,peer)=recv_retry(&server,&mut b).unwrap();let mut r=b[..n].to_vec();r[2]=0x81;r[3]=0x82;server.send_to(&r,peer).unwrap();}});
   let config=b"nameserver 127.0.0.1\nnameserver 127.0.0.2\nnameserver 127.0.0.3\nnameserver 127.0.0.4\n";let bytes=config.iter().map(|b|format!("u8({b})")).collect::<Vec<_>>().join(",");let src=format!(r#"fn check(c:&[u8], name:&[u8], expected:int) {{match std.os.dns_config_lookup_ipv4(c,name,1000,u16({port})) {{Err(e)=>assert(e==expected),_=>assert(false)}}}}
 fn main()->int {{let c:[u8;{}]=[{}]
 let n:[u8;3]=[u8(100),u8(98),u8(46)]
 check(&c,&n,-2)
 check(&c,&n,-11)
-return 0}}"#,config.len(),bytes);let out=run(&src,tier,"server-max");assert!(out.status.success(),"{tier:?}: {}",String::from_utf8_lossy(&out.stderr));worker.join().unwrap();let mut b=[0;512];assert_eq!(four.recv_from(&mut b).unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+return 0}}"#,config.len(),bytes);let out=run(&src,tier,"server-max");assert!(out.status.success(),"{tier:?}: {}",String::from_utf8_lossy(&out.stderr));worker.join().unwrap();let mut b=[0;512];assert_eq!(recv_retry(&four,&mut b).unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
  }
 }
 

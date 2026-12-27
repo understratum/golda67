@@ -1,4 +1,6 @@
-use std::fs;
+use std::path::Path;
+
+use crate::input_budgets::{read_env_string, read_string, ReadError, CPUINFO_MAX_BYTES};
 
 /// Hardware ISA capabilities of the target `x86_64` processor.
 ///
@@ -63,15 +65,47 @@ impl CpuFeatures {
         }
     }
 
-    /// Detects the exact host processor and its hardware ISA extensions (`-native`).
-    pub fn detect_host() -> Self {
-        if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo") {
-            return Self::from_proc_cpuinfo(&cpuinfo);
+    /// Fallible host detection used by the CLI when metadata exceeds its budget.
+    pub fn try_detect_host() -> Result<Self, String> {
+        let cpuinfo = match read_string(Path::new("/proc/cpuinfo"), CPUINFO_MAX_BYTES) {
+            Ok(cpuinfo) => Some(cpuinfo),
+            Err(ReadError::TooLarge) => {
+                return Err(format!(
+                    "cannot read `/proc/cpuinfo`: file exceeds the {CPUINFO_MAX_BYTES} byte limit"
+                ));
+            }
+            Err(ReadError::Io(_)) => None,
+        };
+        if let Some(cpuinfo) = cpuinfo {
+            return Ok(Self::from_proc_cpuinfo(&cpuinfo));
         }
 
+        let model_name = match read_env_string("PROCESSOR_IDENTIFIER", CPUINFO_MAX_BYTES) {
+            Ok(Some(model_name)) => model_name,
+            Ok(None) => "Host x86_64 CPU (-native)".to_string(),
+            Err(ReadError::TooLarge) => {
+                return Err(format!(
+                    "PROCESSOR_IDENTIFIER exceeds the {CPUINFO_MAX_BYTES} byte limit"
+                ));
+            }
+            Err(ReadError::Io(error)) => {
+                return Err(format!("cannot read PROCESSOR_IDENTIFIER: {error}"));
+            }
+        };
         // Safe hardware CPUID + XGETBV detection on Windows / macOS / non-procfs hosts!
-        let model_name = std::env::var("PROCESSOR_IDENTIFIER")
-            .unwrap_or_else(|_| "Host x86_64 CPU (-native)".to_string());
+        Ok(Self::from_platform_metadata(model_name))
+    }
+
+    /// Detects the exact host processor and its hardware ISA extensions (`-native`).
+    /// Compatibility callers retain the historical fallback on metadata errors;
+    /// CLI callers use `try_detect_host` to surface budget diagnostics.
+    pub fn detect_host() -> Self {
+        Self::try_detect_host().unwrap_or_else(|_| {
+            Self::from_platform_metadata("Host x86_64 CPU (-native)".to_string())
+        })
+    }
+
+    fn from_platform_metadata(model_name: String) -> Self {
         let vendor = if model_name.contains("Intel") {
             "GenuineIntel".to_string()
         } else if model_name.contains("AMD") {
@@ -179,7 +213,7 @@ impl CpuFeatures {
     pub fn from_name(name: &str) -> Result<Self, String> {
         match name {
             "baseline" | "generic" | "x86-64" | "x86-64-v1" => Ok(Self::baseline()),
-            "native" | "host" => Ok(Self::detect_host()),
+            "native" | "host" => Self::try_detect_host(),
             "x86-64-v2" => {
                 let mut c = Self::baseline();
                 c.profile_name = "x86-64-v2".to_string();

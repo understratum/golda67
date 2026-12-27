@@ -24,6 +24,7 @@ use crate::ast::{
     SuperoptReport, Type, UnaryOp,
 };
 use crate::stdlib::StdFn;
+use crate::typed_ids::{StrRef, StringPool};
 
 const MAX_FUTAMURA_CFG_STATES: usize = 512;
 const MAX_STATIC_UNROLL_TRIPS: i64 = 512;
@@ -431,7 +432,7 @@ impl GeneratingExtension {
         &self,
         target_name: String,
         static_args: &[StaticVal],
-        prog_strings: &mut Vec<String>,
+        prog_strings: &mut StringPool,
         report: &mut SuperoptReport,
     ) -> SirFunc {
         report.futamura_2nd_compilers += 1;
@@ -493,7 +494,7 @@ pub fn futamura_project_1(
     static_param_mask: &[bool],
     target_name: String,
     static_args: &[StaticVal],
-    prog_strings: &mut Vec<String>,
+    prog_strings: &mut StringPool,
     report: &mut SuperoptReport,
 ) -> SirFunc {
     let bta = compute_bta_division(interp_func, static_param_mask);
@@ -600,7 +601,7 @@ fn extract_opcode_constants(stmts: &[SirStmt], op_slots: &[usize], out: &mut Vec
 struct MixEnv {
     ints: HashMap<usize, i64>,
     bools: HashMap<usize, bool>,
-    strs: HashMap<usize, usize>, // slot -> string_id in `prog_strings`
+    strs: HashMap<usize, StrRef>, // slot -> handle into `prog_strings`
     arrays: HashMap<usize, Vec<i64>>,
 }
 
@@ -620,51 +621,52 @@ impl MixEnv {
     }
 }
 
-/// Hash-consing interning table for string constants: O(1) lookup instead of
-/// the O(n) linear scan previously used. Produces global `prog_strings` IDs
-/// directly (offset by the pool size at construction), so no post-hoc remapping
-/// is needed when the interned strings are flushed into the global pool.
+/// Hash-consing interning table for string constants. Writes go through the
+/// program's `StringPool` as pending entries: they are not resolvable (no
+/// constant folding of `StrLen`/`StrByteAt`) until `publish`, which runs once
+/// at the end of specialization, exactly where the old flush happened.
 struct StrInterner {
-    offset: usize,
-    pool: Vec<String>,
-    index: std::collections::HashMap<String, usize>,
+    index: HashMap<String, StrRef>,
 }
 
 impl StrInterner {
-    fn new(offset: usize) -> Self {
+    fn new() -> Self {
         StrInterner {
-            offset,
-            pool: Vec::new(),
-            index: std::collections::HashMap::new(),
+            index: HashMap::new(),
         }
     }
 
-    fn intern(&mut self, s: &str) -> usize {
-        if let Some(&id) = self.index.get(s) {
-            return id;
+    fn intern(&mut self, pool: &mut StringPool, s: &str) -> StrRef {
+        if let Some(&r) = self.index.get(s) {
+            return r;
         }
-        let id = self.offset + self.pool.len();
-        self.pool.push(s.to_string());
-        self.index.insert(s.to_string(), id);
-        id
-    }
-
-    /// Append interned strings to the global pool. IDs are already global
-    /// (computed as `offset + local_index`), so no remapping is required.
-    fn flush(&mut self, prog_strings: &mut Vec<String>) {
-        prog_strings.extend(self.pool.drain(..));
+        let r = pool.push_pending(s.to_string());
+        self.index.insert(s.to_string(), r);
+        r
     }
 }
+
+/// SIR boundary: the index stored in `SirExpr::StrId` for a pool handle.
+/// Handles are minted by the same pool in the same revision, so a refusal is
+/// an internal invariant violation.
+fn sir_str_index(pool: &StringPool, r: StrRef) -> usize {
+    pool.index_of(r)
+        .unwrap_or_else(|e| panic!("internal: string handle rejected by checked remap ({})", e.code()))
+}
+
+#[cfg(test)]
+#[path = "futamura_typed_pool_tests.rs"]
+mod typed_pool_site_tests;
 
 fn specialize_with_bta(
     interp: &SirFunc,
     bta: &BtaDivision,
     target_name: String,
     static_args: &[StaticVal],
-    prog_strings: &mut Vec<String>,
+    prog_strings: &mut StringPool,
     report: &mut SuperoptReport,
 ) -> SirFunc {
-    let mut interner = StrInterner::new(prog_strings.len());
+    let mut interner = StrInterner::new();
     let mut env = MixEnv::default();
     let mut locals = interp.locals.clone();
     let mut new_params = Vec::new();
@@ -684,7 +686,7 @@ fn specialize_with_bta(
                         env.bools.insert(*pslot, *b);
                     }
                     StaticVal::Str(s) => {
-                        let sid = interner.intern(s);
+                        let sid = interner.intern(prog_strings, s);
                         env.strs.insert(*pslot, sid);
                     }
                     StaticVal::IntArray(arr) => {
@@ -721,10 +723,10 @@ fn specialize_with_bta(
                     init: SirExpr::Bool(b),
                 }),
                 StaticVal::Str(s) => {
-                    let sid = interner.intern(&s);
+                    let sid = interner.intern(prog_strings, &s);
                     prologue_inits.push(SirStmt::Let {
                         slot: pslot,
-                        init: SirExpr::StrId(sid),
+                        init: SirExpr::StrId(sir_str_index(prog_strings, sid)),
                     });
                 }
                 StaticVal::IntArray(arr) => {
@@ -772,7 +774,7 @@ fn specialize_with_bta(
     // Flush interned string constants into the global pool. IDs were computed
     // as `offset + local_index` at intern time, so they already resolve
     // correctly against the extended pool — no remapping needed.
-    interner.flush(prog_strings);
+    prog_strings.publish();
 
     SirFunc {
         name: target_name,
@@ -790,7 +792,7 @@ fn peval_block(
     stmts: &[SirStmt],
     env: &mut MixEnv,
     locals: &mut Vec<LocalSlot>,
-    prog_strings: &mut Vec<String>,
+    prog_strings: &mut StringPool,
     report: &mut SuperoptReport,
 ) -> Vec<SirStmt> {
     let mut out = Vec::new();
@@ -809,7 +811,7 @@ fn peval_block(
                     continue;
                 }
                 let p_init = peval_expr(init, env, prog_strings);
-                record_scalar_fact(*slot, &p_init, env);
+                record_scalar_fact(*slot, &p_init, env, prog_strings);
                 out.push(SirStmt::Let {
                     slot: *slot,
                     init: p_init,
@@ -818,7 +820,7 @@ fn peval_block(
             SirStmt::Assign { slot, val } => {
                 let p_val = peval_expr(val, env, prog_strings);
                 env.invalidate(*slot);
-                record_scalar_fact(*slot, &p_val, env);
+                record_scalar_fact(*slot, &p_val, env, prog_strings);
                 out.push(SirStmt::Assign {
                     slot: *slot,
                     val: p_val,
@@ -1070,7 +1072,7 @@ fn try_build_direct_futamura_cfg(
     body: &[SirStmt],
     outer_env: &mut MixEnv,
     _locals: &mut Vec<LocalSlot>,
-    prog_strings: &mut Vec<String>,
+    prog_strings: &mut StringPool,
     report: &mut SuperoptReport,
 ) -> Option<Vec<SirStmt>> {
     if outer_env.arrays.is_empty() && outer_env.strs.is_empty() {
@@ -1361,7 +1363,7 @@ fn run_polyvariant_cfg_bfs(
     body: &[SirStmt],
     outer_env: &MixEnv,
     mutated: &HashSet<usize>,
-    prog_strings: &mut Vec<String>,
+    prog_strings: &mut StringPool,
     report: &mut SuperoptReport,
 ) -> Option<Vec<SirStmt>> {
     let init_state: Vec<(usize, i64)> = state_slots
@@ -1548,7 +1550,7 @@ fn trace_body_symbolic(
     stmts: &[SirStmt],
     env: MixEnv,
     state_slots: &[usize],
-    prog_strings: &mut Vec<String>,
+    prog_strings: &mut StringPool,
     report: &mut SuperoptReport,
 ) -> Option<TraceTree> {
     trace_slice(stmts, 0, env, state_slots, prog_strings, report)
@@ -1559,7 +1561,7 @@ fn trace_slice(
     idx: usize,
     mut env: MixEnv,
     state_slots: &[usize],
-    prog_strings: &mut Vec<String>,
+    prog_strings: &mut StringPool,
     report: &mut SuperoptReport,
 ) -> Option<TraceTree> {
     let mut emitted = Vec::new();
@@ -1569,7 +1571,7 @@ fn trace_slice(
             SirStmt::Let { slot, init } => {
                 env.invalidate(*slot);
                 let p_init = peval_expr(init, &env, prog_strings);
-                record_scalar_fact(*slot, &p_init, &mut env);
+                record_scalar_fact(*slot, &p_init, &mut env, prog_strings);
                 emitted.push(SirStmt::Let {
                     slot: *slot,
                     init: p_init,
@@ -1586,7 +1588,7 @@ fn trace_slice(
                     env.ints.insert(*slot, v);
                 } else {
                     env.invalidate(*slot);
-                    record_scalar_fact(*slot, &p_val, &mut env);
+                    record_scalar_fact(*slot, &p_val, &mut env, prog_strings);
                     emitted.push(SirStmt::Assign {
                         slot: *slot,
                         val: p_val,
@@ -2308,7 +2310,7 @@ fn build_arm_cfg_block<F: Fn(i64) -> usize>(
 // 5. EXPRESSION PARTIAL EVALUATOR & DEAD STATIC SLOT PRUNER
 // ============================================================================
 
-fn peval_expr(e: &SirExpr, env: &MixEnv, prog_strings: &mut Vec<String>) -> SirExpr {
+fn peval_expr(e: &SirExpr, env: &MixEnv, prog_strings: &StringPool) -> SirExpr {
     match e {
         SirExpr::Int(_) | SirExpr::FloatBits(_) | SirExpr::Bool(_) | SirExpr::StrId(_) => e.clone(),
         SirExpr::Var(s) => {
@@ -2317,7 +2319,7 @@ fn peval_expr(e: &SirExpr, env: &MixEnv, prog_strings: &mut Vec<String>) -> SirE
             } else if let Some(&b) = env.bools.get(s) {
                 SirExpr::Bool(b)
             } else if let Some(&sid) = env.strs.get(s) {
-                SirExpr::StrId(sid)
+                SirExpr::StrId(sir_str_index(prog_strings, sid))
             } else {
                 SirExpr::Var(*s)
             }
@@ -2522,7 +2524,7 @@ fn peval_expr(e: &SirExpr, env: &MixEnv, prog_strings: &mut Vec<String>) -> SirE
                     if let Some(a0) = args.first() {
                         let pa = peval_expr(a0, env, prog_strings);
                         if let SirExpr::StrId(sid) = pa {
-                            if let Some(s) = prog_strings.get(sid) {
+                            if let Ok(s) = prog_strings.resolve_index(sid) {
                                 return SirExpr::Int(s.len() as i64);
                             }
                         }
@@ -2533,7 +2535,7 @@ fn peval_expr(e: &SirExpr, env: &MixEnv, prog_strings: &mut Vec<String>) -> SirE
                         let ps = peval_expr(&args[0], env, prog_strings);
                         let pi = peval_expr(&args[1], env, prog_strings);
                         if let (SirExpr::StrId(sid), SirExpr::Int(k)) = (ps, pi) {
-                            if let Some(s) = prog_strings.get(sid) {
+                            if let Ok(s) = prog_strings.resolve_index(sid) {
                                 let bytes = s.as_bytes();
                                 let v = if k >= 0 && (k as usize) < bytes.len() {
                                     i64::from(bytes[k as usize])
@@ -2675,7 +2677,7 @@ fn try_eval_static_array(e: &SirExpr, env: &MixEnv) -> Option<Vec<i64>> {
     }
 }
 
-fn record_scalar_fact(slot: usize, val: &SirExpr, env: &mut MixEnv) {
+fn record_scalar_fact(slot: usize, val: &SirExpr, env: &mut MixEnv, prog_strings: &StringPool) {
     match val {
         SirExpr::Int(v) => {
             env.ints.insert(slot, *v);
@@ -2684,7 +2686,10 @@ fn record_scalar_fact(slot: usize, val: &SirExpr, env: &mut MixEnv) {
             env.bools.insert(slot, *b);
         }
         SirExpr::StrId(sid) => {
-            env.strs.insert(slot, *sid);
+            let r = prog_strings
+                .adopt(*sid)
+                .unwrap_or_else(|e| panic!("internal: SIR string index rejected ({})", e.code()));
+            env.strs.insert(slot, r);
         }
         _ => {}
     }
@@ -3440,9 +3445,24 @@ fn stmts_have_const_int_array_lit(stmts: &[SirStmt]) -> bool {
 /// Zero-Annotation Automatic Futamura Projection for functions that embed a static `const`
 /// bytecode/DFA array directly inside their body (`fn exec_vm(a: int, b: int)` with `CONST_PROG`
 /// or `let code = &CONST_PROG`), requiring zero `comptime` or `@futamura_*` annotations!
+///
+/// Boundary adapter: the caller (`tiers.rs`, frozen) owns a plain SIR pool
+/// `Vec<String>`. It is adopted into a `StringPool` for the duration of the
+/// specialization and sealed back afterwards.
 pub fn try_auto_specialize_internal_const_vm(
     func: &mut SirFunc,
     strings: &mut Vec<String>,
+    report: &mut SuperoptReport,
+) -> bool {
+    let mut pool = StringPool::from_published(std::mem::take(strings));
+    let changed = try_auto_specialize_internal_const_vm_in_pool(func, &mut pool, report);
+    *strings = pool.into_vec();
+    changed
+}
+
+fn try_auto_specialize_internal_const_vm_in_pool(
+    func: &mut SirFunc,
+    strings: &mut StringPool,
     report: &mut SuperoptReport,
 ) -> bool {
     if crate::host_runtime_x86::may_read_memory(&func.body,&[]) || func.name == "main"

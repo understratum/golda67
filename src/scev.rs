@@ -194,7 +194,10 @@ pub fn run_scev_bounds_and_trip_pass(func: &mut SirFunc, report: &mut SuperoptRe
             env.insert(*slot, Scev::Bounded(pty.interval()));
         }
     }
-    visit_stmts(&mut func.body, &mut env, report);
+    // Witness checkers consult only `locals`; the pass holds `&mut`
+    // slices of the body, so thread a locals-only view (see trust.rs).
+    let func_view = crate::trust::locals_only_view(func);
+    visit_stmts(&mut func.body, &func_view, &mut env, report);
 }
 
 fn invalidate_assigned_slots(stmts: &[SirStmt], env: &mut HashMap<usize, Scev>) {
@@ -237,37 +240,38 @@ fn invalidate_assigned_slots(stmts: &[SirStmt], env: &mut HashMap<usize, Scev>) 
 
 fn visit_stmts(
     stmts: &mut [SirStmt],
+    func_view: &SirFunc,
     env: &mut HashMap<usize, Scev>,
     report: &mut SuperoptReport,
 ) {
     for stmt in stmts {
         match stmt {
             SirStmt::Let { slot, init } => {
-                visit_expr(init, env, report);
+                visit_expr(init, func_view, env, report);
                 let sc = eval_scev(init, env);
                 env.insert(*slot, sc);
             }
             SirStmt::Assign { slot, val } => {
-                visit_expr(val, env, report);
+                visit_expr(val, func_view, env, report);
                 env.remove(slot);
             }
             SirStmt::IndexAssign { idx, val, .. } => {
-                visit_expr(idx, env, report);
-                visit_expr(val, env, report);
+                visit_expr(idx, func_view, env, report);
+                visit_expr(val, func_view, env, report);
             }
             SirStmt::Expr(e) | SirStmt::Return(Some(e)) => {
-                visit_expr(e, env, report);
+                visit_expr(e, func_view, env, report);
             }
             SirStmt::If {
                 cond,
                 then_body,
                 else_body,
             } => {
-                visit_expr(cond, env, report);
+                visit_expr(cond, func_view, env, report);
                 let mut t_env = env.clone();
                 let mut e_env = env.clone();
-                visit_stmts(then_body, &mut t_env, report);
-                visit_stmts(else_body, &mut e_env, report);
+                visit_stmts(then_body, func_view, &mut t_env, report);
+                visit_stmts(else_body, func_view, &mut e_env, report);
                 invalidate_assigned_slots(then_body, env);
                 invalidate_assigned_slots(else_body, env);
             }
@@ -276,8 +280,8 @@ fn visit_stmts(
                 start,
                 end,
                 body, ..            } => {
-                visit_expr(start, env, report);
-                visit_expr(end, env, report);
+                visit_expr(start, func_view, env, report);
+                visit_expr(end, func_view, env, report);
                 let s_iv = eval_scev(start, env).interval();
                 let e_iv = eval_scev(end, env).interval();
                 let mut loop_env = env.clone();
@@ -301,29 +305,29 @@ fn visit_stmts(
                         Scev::Bounded(Interval::range(s_iv.lo, e_iv.hi - 1)),
                     );
                 }
-                visit_stmts(body, &mut loop_env, report);
+                visit_stmts(body, func_view, &mut loop_env, report);
                 env.remove(iter_slot);
                 invalidate_assigned_slots(body, env);
             }
             SirStmt::While { cond, body } => {
                 invalidate_assigned_slots(body, env);
-                visit_expr(cond, env, report);
+                visit_expr(cond, func_view, env, report);
                 let mut w_env = env.clone();
-                visit_stmts(body, &mut w_env, report);
+                visit_stmts(body, func_view, &mut w_env, report);
             }
             SirStmt::Switch {
                 scrut,
                 cases,
                 default_body,
             } => {
-                visit_expr(scrut, env, report);
+                visit_expr(scrut, func_view, env, report);
                 for (_, cb) in cases.iter_mut() {
                     let mut c_env = env.clone();
-                    visit_stmts(cb, &mut c_env, report);
+                    visit_stmts(cb, func_view, &mut c_env, report);
                     invalidate_assigned_slots(cb, env);
                 }
                 let mut d_env = env.clone();
-                visit_stmts(default_body, &mut d_env, report);
+                visit_stmts(default_body, func_view, &mut d_env, report);
                 invalidate_assigned_slots(default_body, env);
             }
             _ => {}
@@ -331,13 +335,13 @@ fn visit_stmts(
     }
 }
 
-fn visit_expr(expr: &mut SirExpr, env: &HashMap<usize, Scev>, report: &mut SuperoptReport) {
+fn visit_expr(expr: &mut SirExpr, func_view: &SirFunc, env: &HashMap<usize, Scev>, report: &mut SuperoptReport) {
     match expr {
         SirExpr::Unary { expr: a, .. }
         | SirExpr::Popcnt(a)
         | SirExpr::Blsr(a)
         | SirExpr::Blsi(a)
-        | SirExpr::Abs(a) => visit_expr(a, env, report),
+        | SirExpr::Abs(a) => visit_expr(a, func_view, env, report),
         SirExpr::Binary {
             lhs,
             rhs,
@@ -345,8 +349,8 @@ fn visit_expr(expr: &mut SirExpr, env: &HashMap<usize, Scev>, report: &mut Super
             rhs_iv,
             ..
         } => {
-            visit_expr(lhs, env, report);
-            visit_expr(rhs, env, report);
+            visit_expr(lhs, func_view, env, report);
+            visit_expr(rhs, func_view, env, report);
             *lhs_iv = eval_scev(lhs, env).interval();
             *rhs_iv = eval_scev(rhs, env).interval();
         }
@@ -356,25 +360,50 @@ fn visit_expr(expr: &mut SirExpr, env: &HashMap<usize, Scev>, report: &mut Super
             idx,
             fallback,
         } => {
-            visit_expr(idx, env, report);
-            visit_expr(fallback, env, report);
+            visit_expr(idx, func_view, env, report);
+            visit_expr(fallback, func_view, env, report);
             let idx_iv = eval_scev(idx, env).interval();
             if idx_iv.lo >= 0 && idx_iv.hi < (*len as i128) {
-                // SCEV proved 2D/affine index is ALWAYS in `[0..len - 1]`!
-                // Upgrade `SafeGetOr` to zero-check `SirExpr::Index`!
-                let taken_idx = std::mem::replace(idx.as_mut(), SirExpr::Int(0));
-                *expr = SirExpr::Index {
-                    base_slot: *base_slot,
-                    idx: Box::new(taken_idx),
-                    elem_size: 8,
-                };
-                report.scev_bounds_proven += 1;
-                report.bounds_checks_eliminated_by_proof += 1;
-                report.estimated_cycles_saved += 16;
-                report.notes.push(
-                    "SCEV bounds proof: eliminated runtime bounds check on affine/nested array index"
+                // P7 witness gate: SCEV's interval proof upgrades
+                // `SafeGetOr` to a zero-check `Index`, but the P7 checker
+                // independently requires the fallback to be droppable and
+                // its own `prove_in_range` to discharge the bound against
+                // the array's actual length. Under Certified a deny keeps
+                // the checked form; under Legacy the elimination applies
+                // as before and the deny is recorded by admit_rewrite.
+                let witness = crate::trust::RewriteWitness {
+                    rule: crate::trust::RewriteRule::BoundsCheckElimination
+                        .name()
                         .to_string(),
-                );
+                    before: SirExpr::SafeGetOr {
+                        base_slot: *base_slot,
+                        len: *len,
+                        idx: idx.clone(),
+                        fallback: fallback.clone(),
+                    },
+                    after: SirExpr::Index {
+                        base_slot: *base_slot,
+                        idx: idx.clone(),
+                        elem_size: 8,
+                    },
+                };
+                if crate::trust::admit_rewrite(&witness, func_view, report.p7_policy, report) {
+                    // SCEV proved 2D/affine index is ALWAYS in `[0..len - 1]`!
+                    // Upgrade `SafeGetOr` to zero-check `SirExpr::Index`!
+                    let taken_idx = std::mem::replace(idx.as_mut(), SirExpr::Int(0));
+                    *expr = SirExpr::Index {
+                        base_slot: *base_slot,
+                        idx: Box::new(taken_idx),
+                        elem_size: 8,
+                    };
+                    report.scev_bounds_proven += 1;
+                    report.bounds_checks_eliminated_by_proof += 1;
+                    report.estimated_cycles_saved += 16;
+                    report.notes.push(
+                        "SCEV bounds proof: eliminated runtime bounds check on affine/nested array index"
+                            .to_string(),
+                    );
+                }
             }
         }
         SirExpr::Select {
@@ -382,13 +411,13 @@ fn visit_expr(expr: &mut SirExpr, env: &HashMap<usize, Scev>, report: &mut Super
             then_val,
             else_val,
         } => {
-            visit_expr(cond, env, report);
-            visit_expr(then_val, env, report);
-            visit_expr(else_val, env, report);
+            visit_expr(cond, func_view, env, report);
+            visit_expr(then_val, func_view, env, report);
+            visit_expr(else_val, func_view, env, report);
         }
         SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
             for a in args {
-                visit_expr(a, env, report);
+                visit_expr(a, func_view, env, report);
             }
         }
         _ => {}

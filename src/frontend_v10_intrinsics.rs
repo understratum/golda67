@@ -84,6 +84,7 @@ impl std::fmt::Write for Phase3FmtStack {
     }
 }
 
+
 impl SinglePassCompiler {
     // Compile a tiny ordinary Golda helper once. All targets share the same SIR lowering.
     fn mega_helper(&mut self, key: &str, signature: &str, body: &str, args: Vec<ExprOut>, span: Span) -> Result<ExprOut, Diagnostic> {
@@ -364,7 +365,7 @@ impl SinglePassCompiler {
                 let elem = Type::BitInt { signed: false, bits: 8 };
                 let ty = Type::Array(Box::new(elem), bytes.len());
                 let vals = bytes.iter().map(|b| ComptimeVal::Int(*b as i64)).collect::<Vec<_>>();
-                let slot = self.alloc_local("__embed_bytes".into(), ty.clone())?;
+                let slot = self.alloc_local_checked("__embed_bytes".into(), ty.clone())?;
                 ExprOut::simple(SirExpr::ArrayLit { slot, elems: bytes.into_iter().map(|b| SirExpr::Int(b as i64)).collect() }, ty, Some(ComptimeVal::Array(vals)))
             }
             "field_get" => {
@@ -391,7 +392,7 @@ impl SinglePassCompiler {
                 let raw = match &f.ty {
                     Type::Str | Type::Slice { mutable: false, .. } => SirExpr::StdCall { func: StdFn::FatPtrMake, args: loads },
                     Type::Struct(_) | Type::Array(_,_) => {
-                        let slot = self.alloc_local("__meta_field".into(), f.ty.clone())?;
+                        let slot = self.alloc_local_checked("__meta_field".into(), f.ty.clone())?;
                         let init = if matches!(f.ty, Type::Struct(_)) { SirExpr::StructLit { slot, fields: loads } } else { SirExpr::ArrayLit { slot, elems: loads } };
                         self.pending_stmts.push(SirStmt::Let { slot, init });
                         if self.local_slice_tainted_slots.contains(&base_slot) && self.type_contains_slice(&f.ty) { self.local_slice_tainted_slots.insert(slot); }
@@ -471,7 +472,7 @@ impl SinglePassCompiler {
                     "is_zero_alloc" => ComptimeVal::Bool(m::sir_fn_is_zero_alloc_transitive(&n, &self.funcs)),
                     "is_pure_fn" => ComptimeVal::Bool(f.is_pure),
                     _ => {
-                        let p = CompiledProgram { funcs: self.funcs.clone(), strings: self.strings.clone(), structs: self.structs.clone(), enums: self.enums.clone(), report: self.report.clone() };
+                        let p = CompiledProgram { funcs: self.funcs.clone(), strings: self.strings.snapshot(), structs: self.structs.clone(), enums: self.enums.clone(), report: self.report.clone() };
                         let size = crate::codegen_x86_64::CodegenX86_64::measure_frontend_function_code_size(&p, &self.cpu, &n).ok_or_else(|| Self::mega_error("E0404", "cannot measure function", span))?;
                         ComptimeVal::Int(size as i64)
                     }

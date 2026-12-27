@@ -350,8 +350,8 @@ pub struct SinglePassCompiler {
     materialization_fn_start: Option<HashSet<String>>,
     referenced_functions: HashSet<String>,
     funcs: Vec<SirFunc>,
-    strings: Vec<String>,
-    string_dedup: HashMap<String, usize>,
+    /// Single owner of the SIR string pool (P3 S3b): all writers mint `StrRef`s here.
+    strings: crate::typed_ids::StringPool,
     report: SuperoptReport,
     macro_hygiene_counter: usize,
     loaded_std_modules: HashSet<&'static str>,
@@ -382,6 +382,8 @@ pub struct SinglePassCompiler {
 
     // Active function state
     locals: Vec<LocalSlot>,
+    /// P3 typed IDs: owner/revision identity of `locals`; bumped on every table swap/truncation.
+    slot_scope: crate::typed_ids::SlotScope,
     scopes: Vec<VarBinding>,
     scope_depth: usize,
     current_ret_ty: Type,
@@ -511,8 +513,7 @@ impl SinglePassCompiler {
             materialization_fn_start: None,
             referenced_functions: HashSet::new(),
             funcs: Vec::new(),
-            strings: Vec::new(),
-            string_dedup: HashMap::new(),
+            strings: crate::typed_ids::StringPool::new(),
             report: SuperoptReport::default(),
             macro_hygiene_counter: 0,
             loaded_std_modules: HashSet::new(),
@@ -540,6 +541,7 @@ impl SinglePassCompiler {
             type_param_env: HashMap::new(),
             const_param_env: HashMap::new(),
             locals: Vec::new(),
+            slot_scope: crate::typed_ids::SlotScope::new(),
             scopes: Vec::new(),
             scope_depth: 0,
             current_ret_ty: Type::Void,
@@ -597,6 +599,7 @@ impl SinglePassCompiler {
         })?;
         let saved_lexer = std::mem::replace(&mut self.lexer, Lexer::new_shared_with_budget(new_src, self.budget.clone()));
         let saved_locals = std::mem::take(&mut self.locals);
+        self.slot_scope.bump();
         let saved_scopes = std::mem::take(&mut self.scopes);
         let saved_scope_depth = std::mem::replace(&mut self.scope_depth, 0);
         let saved_ret_ty = std::mem::replace(&mut self.current_ret_ty, Type::Void);
@@ -623,6 +626,7 @@ impl SinglePassCompiler {
 
         self.lexer = saved_lexer;
         self.locals = saved_locals;
+        self.slot_scope.bump();
         self.scopes = saved_scopes;
         self.scope_depth = saved_scope_depth;
         self.current_ret_ty = saved_ret_ty;
@@ -912,21 +916,28 @@ impl SinglePassCompiler {
 
         Ok(CompiledProgram {
             funcs: self.funcs,
-            strings: self.strings,
+            strings: self.strings.into_vec(),
             structs: self.structs,
             enums: self.enums,
             report: self.report,
         })
     }
 
+    /// Typed core: interns `s` in the string pool and returns its handle.
+    fn intern_string_ref(&mut self, s: String) -> crate::typed_ids::StrRef {
+        self.strings.intern(s)
+    }
+    /// Checked remap of a string handle to its SIR pool index. The pool never
+    /// truncates, so a refusal here is an internal invariant violation.
+    fn str_index(&self, r: crate::typed_ids::StrRef) -> usize {
+        self.strings
+            .index_of(r)
+            .unwrap_or_else(|e| panic!("internal: string handle rejected by checked remap ({})", e.code()))
+    }
+    /// usize boundary for SIR construction (`SirExpr::StrId`): intern, then remap.
     fn intern_string(&mut self, s: String) -> usize {
-        if let Some(&id) = self.string_dedup.get(&s) {
-            return id;
-        }
-        let id = self.strings.len();
-        self.string_dedup.insert(s.clone(), id);
-        self.strings.push(s);
-        id
+        let r = self.intern_string_ref(s);
+        self.str_index(r)
     }
 
     fn eat_optional_semi(&mut self) -> Result<(), Diagnostic> {
@@ -1045,6 +1056,72 @@ impl SinglePassCompiler {
             TokenKind::RBracket => "]".into(),
             TokenKind::Eof => "end of file".into(),
             other => format!("{other:?}"),
+        }
+    }
+
+    /// Variant 1 (R1): a `BitInt` operand of the scalar group is rejected at
+    /// the frontend as well as in SIR. Constant operands lower to plain literals,
+    /// so the SIR gate cannot see their width; rejecting here keeps them out of
+    /// both the 64-bit fold and the 64-bit runtime call.
+    fn reject_bitint_scalar_operand(name: &str, operand_tys: &[&Type], span: Span) -> Result<(), Diagnostic> {
+        if operand_tys.iter().any(|t| matches!(t, Type::BitInt { .. })) {
+            return Err(Diagnostic::error(
+                "E0901",
+                format!("{name}: BitInt operand is unsupported in the scalar group (int64-only ABI)"),
+                span,
+                "convert the operand first with `@int_cast(int, x)`",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Normalizes a `BitInt` value to its exact 64-bit `int` value. Used by
+    /// `@int_cast(int, x)` so the result is an `int`-typed SIR expression: an
+    /// unsigned narrow value is masked, a signed one is sign-extended with a
+    /// shift pair (shift 0 for 64 bits). Literals fold to the normalized constant.
+    fn normalize_bitint_to_int(expr: SirExpr, bits: u8, signed: bool) -> SirExpr {
+        if bits == 0 || bits > 64 {
+            return expr;
+        }
+        if let SirExpr::Int(v) = expr {
+            let folded = if signed && bits < 64 {
+                let sh = 64 - bits as u32;
+                (v << sh) >> sh
+            } else if !signed && bits < 64 {
+                v & (((1u64 << bits) - 1) as i64)
+            } else {
+                v
+            };
+            return SirExpr::Int(folded);
+        }
+        // Unsigned narrow: mask. Everything else (signed narrow, and 64-bit of either
+        // sign) uses the shift pair; for 64 bits the shift is 0, the identity on the
+        // value bits. The shift form is not folded by the superoptimizer at O1, and
+        // the e-graph keeps `x << 0` over a BitInt read (R3).
+        if !signed && bits < 64 {
+            let mask = ((1u64 << bits) - 1) as i64;
+            SirExpr::Binary {
+                op: BinOp::BitAnd,
+                lhs: Box::new(expr),
+                rhs: Box::new(SirExpr::Int(mask)),
+                lhs_iv: Interval::full_i64(),
+                rhs_iv: Interval::exact(mask),
+            }
+        } else {
+            let sh = (64 - bits) as i64;  // 0 for 64-bit: identity on the value bits
+            SirExpr::Binary {
+                op: BinOp::Shr,
+                lhs: Box::new(SirExpr::Binary {
+                    op: BinOp::Shl,
+                    lhs: Box::new(expr),
+                    rhs: Box::new(SirExpr::Int(sh)),
+                    lhs_iv: Interval::full_i64(),
+                    rhs_iv: Interval::exact(sh),
+                }),
+                rhs: Box::new(SirExpr::Int(sh)),
+                lhs_iv: Interval::full_i64(),
+                rhs_iv: Interval::exact(sh),
+            }
         }
     }
 
@@ -1273,7 +1350,7 @@ impl SinglePassCompiler {
             return Ok(());
         }
         match expr {
-            SirExpr::Var(slot) => self.consume_linear_slot(*slot, use_span),
+            SirExpr::Var(slot) => self.consume_linear_slot(self.local_id(*slot), use_span),
             SirExpr::FieldLoad {
                 base_slot,
                 offset_slots,
@@ -1419,7 +1496,8 @@ impl SinglePassCompiler {
         if !reusable{return Err(Diagnostic::error("E0202",format!("cannot replace `{name}` while it still owns a live resource"),use_span,"consume all current linear fields before reinitializing the aggregate"));}
         let ownership=self.ownership_for_type(ty,use_span);self.scopes[index].ownership=ownership;Ok(())
     }
-    fn consume_linear_slot(&mut self, slot: usize, use_span: Span) -> Result<(), Diagnostic> {
+    fn consume_linear_slot(&mut self, id: crate::typed_ids::SlotId, use_span: Span) -> Result<(), Diagnostic> {
+        let slot = self.resolve_local_id_at(id, use_span)?;
         for b in self.scopes.iter_mut().rev() {
             if b.slot == slot {
                 match &mut b.ownership {
@@ -1454,7 +1532,8 @@ impl SinglePassCompiler {
         Ok(())
     }
 
-    fn check_linear_alive(&self, slot: usize, use_span: Span) -> Result<(), Diagnostic> {
+    fn check_linear_alive(&self, id: crate::typed_ids::SlotId, use_span: Span) -> Result<(), Diagnostic> {
+        let slot = self.resolve_local_id_at(id, use_span)?;
         for b in self.scopes.iter().rev() {
             if b.slot == slot {
                 if let Ownership::Moved { .. } = b.ownership {
@@ -2782,6 +2861,7 @@ impl SinglePassCompiler {
 
         // Always typecheck and ownership-verify `test "..." { ... }`!
         self.locals.clear();
+        self.slot_scope.bump();
         self.scopes.clear();
         self.local_slice_tainted_slots.clear();
         self.pending_stmts.clear();
@@ -2808,6 +2888,7 @@ impl SinglePassCompiler {
         self.defers.clear();
 
         let locals = std::mem::take(&mut self.locals);
+        self.slot_scope.bump();
         let matches_filter = self
             .test_filter
             .as_ref()
@@ -3582,7 +3663,17 @@ impl SinglePassCompiler {
         }
     }
 
-    fn alloc_local(&mut self, name: String, ty: Type) -> Result<usize, Diagnostic> {
+    #[cfg(test)]
+    pub(crate) fn alloc_local_typed(&mut self, name: String, ty: Type) -> crate::typed_ids::SlotId {
+        self.alloc_local_typed_checked(name, ty)
+            .expect("default typed-ID test allocation must fit its budget")
+    }
+
+    fn alloc_local_typed_checked(
+        &mut self,
+        name: String,
+        ty: Type,
+    ) -> Result<crate::typed_ids::SlotId, Diagnostic> {
         let qwords = self.local_qword_count(&ty, Span::new(0, 0))?;
         let idx = self.locals.len();
         self.locals.push(LocalSlot {
@@ -3590,7 +3681,47 @@ impl SinglePassCompiler {
             ty,
             qword_count: qwords,
         });
-        Ok(idx)
+        Ok(self.slot_scope.mint(idx))
+    }
+
+    #[cfg(test)]
+    fn alloc_local(&mut self, name: String, ty: Type) -> usize {
+        let id = self.alloc_local_typed_checked(name, ty)
+            .expect("default typed-ID test allocation must fit its budget");
+        self.local_index(id)
+    }
+
+    fn alloc_local_checked(&mut self, name: String, ty: Type) -> Result<usize, Diagnostic> {
+        let id = self.alloc_local_typed_checked(name, ty)?;
+        Ok(self.local_index(id))
+    }
+
+    /// Checked remap of a slot handle to its SIR index (internal invariant, see `str_index`).
+    fn local_index(&self, id: crate::typed_ids::SlotId) -> usize {
+        self.slot_scope
+            .remap(id, self.locals.len())
+            .unwrap_or_else(|e| panic!("internal: slot handle rejected by checked remap ({})", e.code()))
+    }
+
+    /// Checked remap of a typed slot handle; refusals map to E0920..E0922.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn resolve_local_id(&self, id: crate::typed_ids::SlotId) -> Result<usize, Diagnostic> {
+        self.resolve_local_id_at(id, Span::new(0, 0))
+    }
+
+    /// Span-aware checked remap used by consumers that report at a use site.
+    fn resolve_local_id_at(&self, id: crate::typed_ids::SlotId, span: Span) -> Result<usize, Diagnostic> {
+        self.slot_scope.remap(id, self.locals.len()).map_err(|e| {
+            Diagnostic::error(e.code(), "local slot handle rejected by checked remap", span, "stale or foreign slot handle")
+                .with_fix("resolve the slot again in the current local-table revision")
+        })
+    }
+
+    /// Boundary adapter: a slot index read from the frontend's own SIR (always
+    /// a current local) becomes a handle in the current revision.
+    fn local_id(&self, index: usize) -> crate::typed_ids::SlotId {
+        assert!(index < self.locals.len(), "internal: SIR slot {index} outside local table");
+        self.slot_scope.mint(index)
     }
 
     fn local_qword_count(&self, ty: &Type, span: Span) -> Result<usize, Diagnostic> {
@@ -9078,6 +9209,7 @@ impl SinglePassCompiler {
         self.expect(&TokenKind::LParen, "`(`")?;
 
         self.locals.clear();
+        self.slot_scope.bump();
         self.scopes.clear();
         self.pending_stmts.clear();
         self.defers.clear();
@@ -9140,11 +9272,11 @@ impl SinglePassCompiler {
                 let mut field_vars = Vec::with_capacity(sdef_fields.len());
                 for (fi, (_, fty)) in sdef_fields.iter().enumerate() {
                     let fp_name = format!("__p_{pname}_{fi}");
-                    let fp_slot = self.alloc_local(fp_name.clone(), fty.clone())?;
+                    let fp_slot = self.alloc_local_checked(fp_name.clone(), fty.clone())?;
                     sir_params.push((fp_name, fty.clone(), fp_slot));
                     field_vars.push(SirExpr::Var(fp_slot));
                 }
-                let slot = self.alloc_local(pname.clone(), pty.clone())?;
+                let slot = self.alloc_local_checked(pname.clone(), pty.clone())?;
                 struct_param_prologue.push(SirStmt::Let {
                     slot,
                     init: SirExpr::StructLit {
@@ -9166,7 +9298,7 @@ impl SinglePassCompiler {
                 params.push((pname, pty));
                 comptime_params.push(is_ct_param);
             } else {
-                let slot = self.alloc_local(pname.clone(), pty.clone())?;
+                let slot = self.alloc_local_checked(pname.clone(), pty.clone())?;
                 let ownership = self.ownership_for_type(&pty, pspan);
                 self.scopes.push(VarBinding {
                     name: pname.clone(),
@@ -9199,7 +9331,7 @@ impl SinglePassCompiler {
         let sret_slot_opt = if matches!(ret_ty, Type::Struct(_)) {
             let Type::Struct(ref name)=ret_ty else{unreachable!()};
             let sret_ty = Type::Sret(name.clone());
-            let sret_slot = self.alloc_local("__sret".to_string(), sret_ty.clone())?;
+            let sret_slot = self.alloc_local_checked("__sret".to_string(), sret_ty.clone())?;
             sir_params.push(("__sret".to_string(), sret_ty, sret_slot));
             Some(sret_slot)
         } else {
@@ -9223,7 +9355,7 @@ impl SinglePassCompiler {
             let is_req = ctok.kind == TokenKind::Requires;
             let mut pushed_result = false;
             if !is_req && !matches!(ret_ty, Type::Void) {
-                let res_slot = self.alloc_local("__contract_result".to_string(), ret_ty.clone())?;
+                let res_slot = self.alloc_local_checked("__contract_result".to_string(), ret_ty.clone())?;
                 slot_names.insert(res_slot, "result".to_string());
                 self.scopes.push(VarBinding {
                     name: "result".to_string(),
@@ -9249,6 +9381,7 @@ impl SinglePassCompiler {
                         slot_names.remove(&popped.slot);
                     }
                     self.locals.pop();
+                    self.slot_scope.bump();
                 }
                 return Err(Diagnostic::error(
                     if is_req { "E0507" } else { "E0508" },
@@ -9268,6 +9401,7 @@ impl SinglePassCompiler {
                     slot_names.remove(&popped.slot);
                 }
                 self.locals.pop();
+                self.slot_scope.bump();
             }
 
             let Some(sym_ce) = sym_opt else {
@@ -9527,7 +9661,10 @@ impl SinglePassCompiler {
             ret_ty: sir_ret_ty,
             is_pure: inferred_pure,
             is_async: is_async_kw,
-            locals: std::mem::take(&mut self.locals),
+            locals: {
+                self.slot_scope.bump();
+                std::mem::take(&mut self.locals)
+            },
             body,
             span: fn_span.merge(name_span),
         };
@@ -9786,6 +9923,7 @@ impl SinglePassCompiler {
         self.in_defer_depth -= 1;
         self.scopes = saved_scopes;
         self.locals = saved_locals;
+        self.slot_scope.bump();
         self.pending_stmts = saved_pending;
         check_res.map_err(|mut d| {
             if !d.original_source_span {
@@ -9915,7 +10053,7 @@ impl SinglePassCompiler {
             return Ok(s);
         }
         let tainted = Self::expr_uses_local_frame_slice(&expr, &self.local_slice_tainted_slots);
-        let slot = self.alloc_local("__agg_tmp".to_string(), ty.clone())?;
+        let slot = self.alloc_local_checked("__agg_tmp".to_string(), ty.clone())?;
         if tainted {
             self.local_slice_tainted_slots.insert(slot);
         }
@@ -9977,7 +10115,7 @@ impl SinglePassCompiler {
                 }
                 let tainted =
                     Self::expr_uses_local_frame_slice(&expr, &self.local_slice_tainted_slots);
-                let tmp = self.alloc_local("__fat_val".to_string(), ty.clone())?;
+                let tmp = self.alloc_local_checked("__fat_val".to_string(), ty.clone())?;
                 if tainted {
                     self.local_slice_tainted_slots.insert(tmp);
                 }
@@ -10008,7 +10146,7 @@ impl SinglePassCompiler {
                         return Ok(elems);
                     }
                     other => {
-                        let tmp = self.alloc_local("__arr_val".to_string(), ty.clone())?;
+                        let tmp = self.alloc_local_checked("__arr_val".to_string(), ty.clone())?;
                         let fixed = match other {
                             SirExpr::ArrayLit { elems, .. } => {
                                 SirExpr::ArrayLit { slot: tmp, elems }
@@ -10207,7 +10345,7 @@ impl SinglePassCompiler {
                 if self.is_linear_type(&declared_ty) {
                     self.consume_linear_expr(&init.sir, &declared_ty, name_span)?;
                 }
-                let slot = self.alloc_local(name.clone(), declared_ty.clone())?;
+                let slot = self.alloc_local_checked(name.clone(), declared_ty.clone())?;
                 let init_tainted = self.type_contains_slice(&declared_ty)
                     && Self::expr_uses_local_frame_slice(&init.sir, &self.local_slice_tainted_slots);
                 if init_tainted {
@@ -10307,7 +10445,7 @@ impl SinglePassCompiler {
                 if let Some(ref decl) = explicit_ty {
                     self.verify_type_compat(decl, &init.ty, span, &name)?;
                 }
-                let slot = self.alloc_local(name.clone(), init.ty.clone())?;
+                let slot = self.alloc_local_checked(name.clone(), init.ty.clone())?;
                 self.scopes.push(VarBinding {
                     name,
                     slot,
@@ -10509,7 +10647,7 @@ impl SinglePassCompiler {
                         }
                         out.push(SirStmt::Return(Some(SirExpr::Int(0))));
                     } else if !self.defers.is_empty() {
-                        let ret_tmp = self.alloc_local("__ret_val".to_string(), expected)?;
+                        let ret_tmp = self.alloc_local_checked("__ret_val".to_string(), expected)?;
                         out.push(SirStmt::Let {
                             slot: ret_tmp,
                             init: val.sir,
@@ -10762,7 +10900,7 @@ impl SinglePassCompiler {
                         self.budget.resource_diagnostic(span, &error)
                     })?;
                 let cval = self.clone_comptime_value(cval_ref, span)?;
-                let slot = self.alloc_local(name.clone(), init.ty.clone())?;
+                let slot = self.alloc_local_checked(name.clone(), init.ty.clone())?;
                 let mut sir = init.sir;
                 if let SirExpr::ArrayLit { slot: s, .. } = &mut sir {
                     *s = slot;
@@ -11096,7 +11234,7 @@ impl SinglePassCompiler {
                 }
                 continue;
             }
-            let b_slot = self.alloc_local(bname.clone(), pty.clone())?;
+            let b_slot = self.alloc_local_checked(bname.clone(), pty.clone())?;
             if self.local_slice_tainted_slots.contains(&scrut_slot)
                 && self.type_contains_slice(pty)
             {
@@ -11421,7 +11559,7 @@ impl SinglePassCompiler {
                         res_ty = Type::Int(res_ty.interval().join(av.ty.interval()));
                     }
                 }
-                let res_slot = self.alloc_local("__match_res".to_string(), res_ty.clone())?;
+                let res_slot = self.alloc_local_checked("__match_res".to_string(), res_ty.clone())?;
                 // Initialize `res_slot` with zero/default `StructLit` or scalar so `sroa_escape` scalarizes cleanly!
                 let init_res = match &res_ty {
                     Type::Struct(rs) => {
@@ -11474,7 +11612,7 @@ impl SinglePassCompiler {
         }
 
         // Scalar / Enum `match` expression!
-        let tmp_slot = self.alloc_local("__match_scrut".into(), scrut.ty.clone())?;
+        let tmp_slot = self.alloc_local_checked("__match_scrut".into(), scrut.ty.clone())?;
         match_stmts.push(SirStmt::Let {
             slot: tmp_slot,
             init: scrut.sir,
@@ -11548,7 +11686,7 @@ impl SinglePassCompiler {
             Type::Int(_) => Type::int(),
             other => other.clone(),
         };
-        let res_slot = self.alloc_local("__match_res".into(), res_ty.clone())?;
+        let res_slot = self.alloc_local_checked("__match_res".into(), res_ty.clone())?;
         match_stmts.push(SirStmt::Let {
             slot: res_slot,
             init: crate::adt_generics::default_zero_sir_for_scalar(&res_ty),
@@ -11595,7 +11733,7 @@ impl SinglePassCompiler {
                 return self.parse_adt_match_stmt(&adt, scrut, m_tok.span, out);
             }
         }
-        let tmp_slot = self.alloc_local("__match_scrut".into(), scrut.ty.clone())?;
+        let tmp_slot = self.alloc_local_checked("__match_scrut".into(), scrut.ty.clone())?;
         out.push(SirStmt::Let {
             slot: tmp_slot,
             init: scrut.sir,
@@ -11818,7 +11956,7 @@ impl SinglePassCompiler {
         self.widen_mutable_vars_for_loop();
         self.scope_depth += 1;
         let loop_scope = self.scope_depth;
-        let iter_slot = self.alloc_local(var_name.clone(), Type::Int(iter_iv))?;
+        let iter_slot = self.alloc_local_checked(var_name.clone(), Type::Int(iter_iv))?;
         self.scopes.push(VarBinding {
             name: var_name,
             slot: iter_slot,
@@ -12388,7 +12526,7 @@ impl SinglePassCompiler {
 
     fn snapshot_pending_operand(&mut self,value:&mut ExprOut)->Result<(),Diagnostic>{
         if self.is_linear_type(&value.ty)||matches!(value.sir,SirExpr::Int(_)|SirExpr::Bool(_)|SirExpr::FloatBits(_)|SirExpr::StrId(_)){return Ok(());}
-        let slot=self.alloc_local("__operand_snapshot".into(),value.ty.clone())?;
+        let slot=self.alloc_local_checked("__operand_snapshot".into(),value.ty.clone())?;
         if Self::expr_uses_local_frame_slice(&value.sir,&self.local_slice_tainted_slots){self.local_slice_tainted_slots.insert(slot);}
         let mut init=std::mem::replace(&mut value.sir,SirExpr::Var(slot));
         match &mut init{SirExpr::StructLit {slot:target,..}|SirExpr::ArrayLit {slot:target,..}|SirExpr::ArrayRepeat {slot:target,..}=>*target=slot,_=>{}}
@@ -12407,7 +12545,7 @@ impl SinglePassCompiler {
     // not to its enclosing statement. Capture the LHS before entering it so
     // neither short-circuit guards nor sibling snapshots are reordered.
     fn guarded_rhs(&mut self,lhs:SirExpr,rhs:SirExpr,mut pre:Vec<SirStmt>,is_or:bool)->Result<SirExpr,Diagnostic>{
-        let slot=self.alloc_local("__short_circuit".into(),Type::Bool)?;
+        let slot=self.alloc_local_checked("__short_circuit".into(),Type::Bool)?;
         self.pending_stmts.push(SirStmt::Let {slot,init:lhs});
         pre.push(SirStmt::Assign {slot,val:rhs});
         let (then_body,else_body)=if is_or{(Vec::new(),pre)}else{(pre,Vec::new())};
@@ -13452,7 +13590,7 @@ impl SinglePassCompiler {
                             let base_slot = match base.sir {
                                 SirExpr::Var(s) => s,
                                 other => {
-                                    let tmp = self.alloc_local("__arr_tmp".into(), base.ty.clone())?;
+                                    let tmp = self.alloc_local_checked("__arr_tmp".into(), base.ty.clone())?;
                                     self.pending_stmts.push(SirStmt::Let {slot:tmp,init:other});
                                     tmp
                                 }
@@ -13555,7 +13693,7 @@ impl SinglePassCompiler {
                         let future_slot = match base.sir {
                             SirExpr::Var(s) => s,
                             other => {
-                                let tmp = self.alloc_local("__future_tmp".into(), base.ty.clone())?;
+                                let tmp = self.alloc_local_checked("__future_tmp".into(), base.ty.clone())?;
                                 self.pending_stmts.push(SirStmt::Let { slot: tmp, init: other });
                                 tmp
                             }
@@ -13876,7 +14014,7 @@ impl SinglePassCompiler {
                                         };
                                         if matches!(inner_ty, Type::Struct(_)) {
                                             let res_slot = self
-                                                .alloc_local("__unwrap_or".into(), inner_ty.clone())?;
+                                                .alloc_local_checked("__unwrap_or".into(), inner_ty.clone())?;
                                             let zero_fields: Vec<SirExpr> = f_indices
                                                 .iter()
                                                 .map(|_| SirExpr::Int(0))
@@ -14152,7 +14290,7 @@ impl SinglePassCompiler {
                                             )?;
                                         }
                                         let sub_slot =
-                                            self.alloc_local("__field_sub".into(), lf.ty.clone())?;
+                                            self.alloc_local_checked("__field_sub".into(), lf.ty.clone())?;
                                         if self.local_slice_tainted_slots.contains(&base_slot)
                                             && self.type_contains_slice(&lf.ty)
                                         {
@@ -14200,7 +14338,7 @@ impl SinglePassCompiler {
                                     );
                                 } else if matches!(lf.ty, Type::Array(_, _)) {
                                     let arr_slot =
-                                        self.alloc_local("__field_arr".into(), lf.ty.clone())?;
+                                        self.alloc_local_checked("__field_arr".into(), lf.ty.clone())?;
                                     let elems: Vec<SirExpr> = (0..lf.qword_len)
                                         .map(|k| SirExpr::FieldLoad {
                                             base_slot,
@@ -14577,7 +14715,7 @@ impl SinglePassCompiler {
 
                     if matches!(unwrapped_ty, Type::Struct(_)) {
                         let out_slot =
-                            self.alloc_local("__unwrap_ok".into(), unwrapped_ty.clone())?;
+                            self.alloc_local_checked("__unwrap_ok".into(), unwrapped_ty.clone())?;
                         if self.local_slice_tainted_slots.contains(&tmp_slot)
                             && self.type_contains_slice(&unwrapped_ty)
                         {
@@ -14623,7 +14761,7 @@ impl SinglePassCompiler {
                         );
                     } else if matches!(unwrapped_ty, Type::Array(_, _)) {
                         let out_slot =
-                            self.alloc_local("__unwrap_arr".into(), unwrapped_ty.clone())?;
+                            self.alloc_local_checked("__unwrap_arr".into(), unwrapped_ty.clone())?;
                         let elems: Vec<SirExpr> = ok_indices
                             .iter()
                             .map(|&fi| SirExpr::FieldLoad {
@@ -14707,7 +14845,7 @@ impl SinglePassCompiler {
                 for item in items {
                     elems.push(self.comptime_val_to_sir_inner(item, span)?);
                 }
-                let slot = self.alloc_local(
+                let slot = self.alloc_local_checked(
                     "__ct_arr".into(),
                     Type::Array(Box::new(Type::int()), elems.len()),
                 )?;
@@ -14718,7 +14856,7 @@ impl SinglePassCompiler {
                 for (_, value) in fields {
                     fs.push(self.comptime_val_to_sir_inner(value, span)?);
                 }
-                let slot = self.alloc_local("__ct_struct".into(), Type::Struct(sname.clone()))?;
+                let slot = self.alloc_local_checked("__ct_struct".into(), Type::Struct(sname.clone()))?;
                 SirExpr::StructLit {
                     slot,
                     fields: fs,
@@ -14847,7 +14985,7 @@ impl SinglePassCompiler {
                     let repeat_span = tok.span.merge(end.span);
                     self.validate_type_layout(&arr_ty, repeat_span)?;
                     self.charge_array_layout(&first.ty, len, repeat_span)?;
-                    let tmp_slot = self.alloc_local("__arr_lit".into(), arr_ty.clone())?;
+                    let tmp_slot = self.alloc_local_checked("__arr_lit".into(), arr_ty.clone())?;
                     let ct = match first.comptime.as_ref() {
                         Some(cv) => Some(self.make_comptime_repeat(cv, len, repeat_span)?),
                         None => None,
@@ -14896,7 +15034,7 @@ impl SinglePassCompiler {
                         .clone_comptime_args(&elems, tok.span)?
                         .map(ComptimeVal::Array);
                     let tmp_slot =
-                        self.alloc_local("__arr_lit".into(), Type::Array(Box::new(elem_ty.clone()), len))?;
+                        self.alloc_local_checked("__arr_lit".into(), Type::Array(Box::new(elem_ty.clone()), len))?;
                     Ok(ExprOut::simple(
                         SirExpr::ArrayLit {
                             slot: tmp_slot,
@@ -14952,7 +15090,7 @@ impl SinglePassCompiler {
                     return Ok(if b { then_v } else { else_v });
                 }
                 if let Type::Struct(ref rs) = joined_ty {
-                    let res_slot = self.alloc_local("__if_struct".into(), joined_ty.clone())?;
+                    let res_slot = self.alloc_local_checked("__if_struct".into(), joined_ty.clone())?;
                     let zero_fields = self
                         .structs
                         .iter()
@@ -14999,7 +15137,7 @@ impl SinglePassCompiler {
                     return Ok(ExprOut::simple(SirExpr::Var(res_slot), joined_ty, None));
                 }
                 if !then_pre.is_empty()||!else_pre.is_empty(){
-                    let slot=self.alloc_local("__if_effect".into(),joined_ty.clone())?;
+                    let slot=self.alloc_local_checked("__if_effect".into(),joined_ty.clone())?;
                     if self.type_contains_slice(&joined_ty)&&(Self::expr_uses_local_frame_slice(&then_v.sir,&self.local_slice_tainted_slots)||Self::expr_uses_local_frame_slice(&else_v.sir,&self.local_slice_tainted_slots)){self.local_slice_tainted_slots.insert(slot);}
                     let mut then_body=then_pre;then_body.push(SirStmt::Let {slot,init:then_v.sir});
                     let mut else_body=else_pre;else_body.push(SirStmt::Let {slot,init:else_v.sir});
@@ -15113,7 +15251,7 @@ impl SinglePassCompiler {
                 let _ = self.parse_type()?;
             }
             self.expect(&TokenKind::FatArrow, "`=>` in `par_reduce` lambda")?;
-            let slot = self.alloc_local(iname.clone(), Type::Int(iter_iv))?;
+            let slot = self.alloc_local_checked(iname.clone(), Type::Int(iter_iv))?;
             self.scopes.push(VarBinding {
                 name: iname,
                 slot,
@@ -15141,7 +15279,7 @@ impl SinglePassCompiler {
                 self.lexer.next_token()?;
                 let _ = self.parse_type()?;
             }
-            let slot = self.alloc_local(iname.clone(), Type::Int(iter_iv))?;
+            let slot = self.alloc_local_checked(iname.clone(), Type::Int(iter_iv))?;
             self.scopes.push(VarBinding {
                 name: iname,
                 slot,
@@ -15280,6 +15418,8 @@ impl SinglePassCompiler {
                         func: StdFn::FloatToInt,
                         args: vec![src.sir],
                     }
+                } else if let Type::BitInt { bits, signed } = src.ty {
+                    Self::normalize_bitint_to_int(src.sir, bits, signed)
                 } else {
                     src.sir
                 };
@@ -15366,6 +15506,7 @@ impl SinglePassCompiler {
                 let a = self.parse_expr()?;
                 self.expect(&TokenKind::Comma, "`,`")?;
                 let b = self.parse_expr()?;
+                Self::reject_bitint_scalar_operand(name, &[&a.ty, &b.ty], span)?;
                 if let (Some(ComptimeVal::Int(va)), Some(ComptimeVal::Int(vb))) =
                     (&a.comptime, &b.comptime)
                 {
@@ -16375,7 +16516,7 @@ impl SinglePassCompiler {
                 let arr_ty = Type::Array(Box::new(val_e.ty.clone()), len);
                 self.validate_type_layout(&arr_ty, span)?;
                 self.charge_array_layout(&val_e.ty, len, span)?;
-                let slot = self.alloc_local("__splat_arr".into(), arr_ty.clone())?;
+                let slot = self.alloc_local_checked("__splat_arr".into(), arr_ty.clone())?;
                 let ct = match val_e.comptime.as_ref() {
                     Some(cv) => Some(self.make_comptime_repeat(cv, len, span)?),
                     None => None,
@@ -16814,7 +16955,7 @@ impl SinglePassCompiler {
                 let arr_ty = Type::Array(Box::new(elem_ty.clone()), len);
                 self.validate_type_layout(&arr_ty, span)?;
                 self.charge_array_layout(&elem_ty, len, span)?;
-                let slot = self.alloc_local("__baked_tbl".into(), arr_ty.clone())?;
+                let slot = self.alloc_local_checked("__baked_tbl".into(), arr_ty.clone())?;
                 self.report.comptime_folds = self.report.comptime_folds.checked_add(len).ok_or_else(|| {
                     self.budget.resource_diagnostic(span, &BudgetError::overflow("comptime fold counter overflow"))
                 })?;
@@ -18063,7 +18204,7 @@ impl SinglePassCompiler {
 
         // 5. Local variable in scope
         if let Some(b) = self.scopes.iter().rev().find(|b| b.name == name).cloned() {
-            self.check_linear_alive(b.slot, span)?;
+            self.check_linear_alive(self.local_id(b.slot), span)?;
             let sir = if let Some(ref cv) = b.comptime_val {
                 match cv {
                     ComptimeVal::Int(v) => SirExpr::Int(*v),
@@ -18218,7 +18359,7 @@ impl SinglePassCompiler {
             }
         }
         self.pending_stmts.extend(pre);
-        let slot = self.alloc_local("__adt_lit".into(), Type::Struct(adt.name.clone()))?;
+        let slot = self.alloc_local_checked("__adt_lit".into(), Type::Struct(adt.name.clone()))?;
         Ok(ExprOut::simple(
             SirExpr::StructLit { slot, fields },
             Type::Struct(adt.name.clone()),
@@ -18324,7 +18465,7 @@ impl SinglePassCompiler {
             }
         }
         self.pending_stmts.extend(pre);
-        let slot = self.alloc_local("__struct_lit".into(), Type::Struct(name.to_string()))?;
+        let slot = self.alloc_local_checked("__struct_lit".into(), Type::Struct(name.to_string()))?;
         let ct = if all_ct {
             Some(ComptimeVal::Struct(name.to_string(), ordered_ct))
         } else {
@@ -18607,7 +18748,7 @@ impl SinglePassCompiler {
 
         if has_struct_abi {
             if let Type::Struct(ref ret_sname) = refined_ret_ty {
-                let sret_arr = self.alloc_local("__sret_buf".into(),Type::Struct(ret_sname.clone()))?;
+                let sret_arr = self.alloc_local_checked("__sret_buf".into(),Type::Struct(ret_sname.clone()))?;
                 sir_args.push(SirExpr::StdCall {
                     func: StdFn::SretBorrow,
                     args: vec![SirExpr::Var(sret_arr)],
@@ -18616,7 +18757,7 @@ impl SinglePassCompiler {
                     func_name: sig.name,
                     args: sir_args,
                 }));
-                let res_slot = self.alloc_local("__call_res".into(), refined_ret_ty.clone())?;
+                let res_slot = self.alloc_local_checked("__call_res".into(), refined_ret_ty.clone())?;
                 if any_user_arg_tainted && self.type_contains_slice(&refined_ret_ty) {
                     self.local_slice_tainted_slots.insert(res_slot);
                 }
@@ -18739,16 +18880,16 @@ impl SinglePassCompiler {
 
     fn pending_fallback_read(&mut self,mut target:ExprOut,index:ExprOut,fallback:ExprOut,mut pre:Vec<SirStmt>,len:Option<usize>,ty:Type)->Result<ExprOut,Diagnostic>{
         if !matches!(target.sir,SirExpr::Var(_)){
-            let slot=self.alloc_local("__read_target".into(),target.ty.clone())?;let mut init=std::mem::replace(&mut target.sir,SirExpr::Var(slot));
+            let slot=self.alloc_local_checked("__read_target".into(),target.ty.clone())?;let mut init=std::mem::replace(&mut target.sir,SirExpr::Var(slot));
             match &mut init{SirExpr::ArrayLit {slot:base,..}|SirExpr::ArrayRepeat {slot:base,..}=>*base=slot,_=>{}}
             self.pending_stmts.push(SirStmt::Let {slot,init});
         }
-        let index_slot=self.alloc_local("__read_index".into(),index.ty)?;self.pending_stmts.push(SirStmt::Let {slot:index_slot,init:index.sir});
+        let index_slot=self.alloc_local_checked("__read_index".into(),index.ty)?;self.pending_stmts.push(SirStmt::Let {slot:index_slot,init:index.sir});
         let count=len.map_or_else(||SirExpr::StdCall {func:StdFn::BufLen,args:vec![target.sir.clone()]},|n|SirExpr::Int(n as i64));
         let binary=|op,lhs,rhs|SirExpr::Binary {op,lhs:Box::new(lhs),rhs:Box::new(rhs),lhs_iv:Interval::full_i64(),rhs_iv:Interval::full_i64()};
         let cond=binary(BinOp::And,binary(BinOp::Ge,SirExpr::Var(index_slot),SirExpr::Int(0)),binary(BinOp::Lt,SirExpr::Var(index_slot),count));
         let read=if let Some(len)=len{let SirExpr::Var(base_slot)=target.sir else{unreachable!()};SirExpr::SafeGetOr {base_slot,len,idx:Box::new(SirExpr::Var(index_slot)),fallback:Box::new(crate::adt_generics::default_zero_sir_for_scalar(&ty))}}else{SirExpr::StdCall {func:StdFn::BufRead,args:vec![target.sir,SirExpr::Var(index_slot),SirExpr::Int(0)]}};
-        let slot=self.alloc_local("__read_value".into(),ty.clone())?;pre.push(SirStmt::Let {slot,init:fallback.sir});
+        let slot=self.alloc_local_checked("__read_value".into(),ty.clone())?;pre.push(SirStmt::Let {slot,init:fallback.sir});
         self.pending_stmts.push(SirStmt::If {cond,then_body:vec![SirStmt::Let {slot,init:read}],else_body:pre});
         Ok(ExprOut::simple(SirExpr::Var(slot),ty,None))
     }
@@ -19323,7 +19464,7 @@ impl SinglePassCompiler {
                     }
                     Type::OwnedBuf => {
                         if let SirExpr::Var(s) = args[0].sir {
-                            self.check_linear_alive(s, call_span)?;
+                            self.check_linear_alive(self.local_id(s), call_span)?;
                         }
                         return Ok(ExprOut::simple(
                             SirExpr::StdCall {
@@ -19447,9 +19588,9 @@ impl SinglePassCompiler {
                 self.consume_linear_expr(&args[0].sir, &args[0].ty, call_span)?;
                 self.invalidate_comptime_slice(&args[1].sir);
 
-                let status_slot = self.alloc_local("__page_unmap_status".into(), args[1].ty.clone())?;
+                let status_slot = self.alloc_local_checked("__page_unmap_status".into(), args[1].ty.clone())?;
                 self.pending_stmts.push(SirStmt::Let { slot: status_slot, init: args[1].sir.clone() });
-                let owner_slot = self.alloc_local("__page_unmap_owner".into(), Type::MappedPages)?;
+                let owner_slot = self.alloc_local_checked("__page_unmap_owner".into(), Type::MappedPages)?;
                 self.pending_stmts.push(SirStmt::Let {
                     slot: owner_slot,
                     init: SirExpr::StdCall { func: StdFn::UnmapPages, args: vec![args[0].sir.clone(), SirExpr::Var(status_slot)] },
@@ -19466,77 +19607,89 @@ impl SinglePassCompiler {
                 };
                 fields[failed.payload_field_indices[0][0]] = SirExpr::Var(owner_slot);
                 fields[failed.payload_field_indices[1][0]] = status_value;
-                let result_slot = self.alloc_local("__page_unmap_result".into(), result_ty.clone())?;
+                let result_slot = self.alloc_local_checked("__page_unmap_result".into(), result_ty.clone())?;
                 return Ok(ExprOut::simple(SirExpr::StructLit { slot: result_slot, fields }, result_ty, None));
             }
             StdFn::MappedLen => {
                 if args.len()!=1 || !matches!(args[0].ty,Type::MappedPages) {
                     return Err(Diagnostic::error("E0113", "mapped_len expects MappedPages", call_span, "invalid mapping owner"));
                 }
-                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(self.local_id(s),call_span)?; }
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::MappedLen,args:vec![args.remove(0).sir]},Type::int(),None));
             }
             StdFn::MappedRead => {
                 if args.len()!=2 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() {
                     return Err(Diagnostic::error("E0113", "mapped_read expects (MappedPages, byte_offset)", call_span, "invalid mapping read"));
                 }
-                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(self.local_id(s),call_span)?; }
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::MappedRead,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
             }
             StdFn::AdvisePages => {
                 if args.len()!=2 || !matches!(args[0].ty,Type::MappedPages) || args[1].ty!=Type::Enum("PageAdvice".into()) {
                     return Err(Diagnostic::error("E0113", "advise_pages expects (MappedPages, PageAdvice)", call_span, "invalid page advice operands"));
                 }
-                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(self.local_id(s),call_span)?; }
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::AdvisePages,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
             }
             StdFn::Msync => {
                 if args.len()!=4 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() || args[3].ty!=Type::Enum("MsSync".into()) {
                     return Err(Diagnostic::error("E0113", "msync expects (MappedPages, byte_offset, byte_len, MsSync)", call_span, "invalid msync operands"));
                 }
-                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(self.local_id(s),call_span)?; }
+
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::Msync,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
             }
             StdFn::Mincore => {
                 if args.len()!=4 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() || !matches!(args[3].ty,Type::Slice {..}) {
                     return Err(Diagnostic::error("E0113", "mincore expects (MappedPages, byte_offset, byte_len, &mut [u8])", call_span, "invalid mincore operands"));
                 }
-                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(self.local_id(s),call_span)?; }
+
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::Mincore,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
             }
             StdFn::Mlock => {
                 if args.len()!=3 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() {
                     return Err(Diagnostic::error("E0113", "mlock expects (MappedPages, byte_offset, byte_len)", call_span, "invalid mlock operands"));
                 }
-                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(self.local_id(s),call_span)?; }
+
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::Mlock,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
             }
             StdFn::Munlock => {
                 if args.len()!=3 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() {
                     return Err(Diagnostic::error("E0113", "munlock expects (MappedPages, byte_offset, byte_len)", call_span, "invalid munlock operands"));
                 }
-                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(self.local_id(s),call_span)?; }
+
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::Munlock,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
             }
             StdFn::FutexWaitv => {
                 if args.len()!=4 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() || !args[3].ty.is_int() {
                     return Err(Diagnostic::error("E0113", "futex_waitv expects (MappedPages, byte_offset, expected_value, timeout_ms)", call_span, "invalid futex_waitv operands"));
                 }
-                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(self.local_id(s),call_span)?; }
+
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::FutexWaitv,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
             }
             StdFn::FutexWake => {
                 if args.len()!=3 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() {
                     return Err(Diagnostic::error("E0113", "futex_wake expects (MappedPages, byte_offset, count)", call_span, "invalid futex_wake operands"));
                 }
-                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(self.local_id(s),call_span)?; }
+
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::FutexWake,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
             }
             StdFn::MappedWrite => {
                 if args.len()!=3 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() {
                     return Err(Diagnostic::error("E0113", "mapped_write expects (MappedPages, byte_offset, u8_value)", call_span, "invalid mapping write"));
                 }
-                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(self.local_id(s),call_span)?; }
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::MappedWrite,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
             }
             StdFn::AllocBuf => {
@@ -19595,7 +19748,7 @@ impl SinglePassCompiler {
                     ));
                 }
                 if let SirExpr::Var(s) = args[0].sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 return Ok(ExprOut::simple(
                     SirExpr::StdCall {
@@ -19616,7 +19769,7 @@ impl SinglePassCompiler {
                     ));
                 }
                 if let SirExpr::Var(s) = args[0].sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 if !fallback_pre.is_empty(){let target=args.remove(0);let index=args.remove(0);let fallback=args.remove(0);return Ok(self.pending_fallback_read(target,index,fallback,fallback_pre,None,Type::int())?);}
                 return Ok(ExprOut::simple(
@@ -19638,7 +19791,7 @@ impl SinglePassCompiler {
                     ));
                 }
                 if let SirExpr::Var(s) = args[0].sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 return Ok(ExprOut::simple(
                     SirExpr::StdCall {
@@ -19660,7 +19813,7 @@ impl SinglePassCompiler {
                     ));
                 }
                 if let SirExpr::Var(s) = args[0].sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 return Ok(ExprOut::simple(
                     SirExpr::StdCall {
@@ -19684,7 +19837,7 @@ impl SinglePassCompiler {
                     ));
                 }
                 if let SirExpr::Var(s) = args[0].sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 let sir_args = if args.len() == 2 {
                     let b = args[0].sir.clone();
@@ -19722,10 +19875,10 @@ impl SinglePassCompiler {
                         ));
                     }
                     if let SirExpr::Var(s0) = args[0].sir {
-                        self.check_linear_alive(s0, call_span)?;
+                        self.check_linear_alive(self.local_id(s0), call_span)?;
                     }
                     if let SirExpr::Var(s1) = args[1].sir {
-                        self.check_linear_alive(s1, call_span)?;
+                        self.check_linear_alive(self.local_id(s1), call_span)?;
                     }
                     let src = args.pop().unwrap().sir;
                     let dst = args.pop().unwrap().sir;
@@ -19759,10 +19912,10 @@ impl SinglePassCompiler {
                     ));
                 }
                 if let SirExpr::Var(s0) = args[0].sir {
-                    self.check_linear_alive(s0, call_span)?;
+                    self.check_linear_alive(self.local_id(s0), call_span)?;
                 }
                 if let SirExpr::Var(s2) = args[2].sir {
-                    self.check_linear_alive(s2, call_span)?;
+                    self.check_linear_alive(self.local_id(s2), call_span)?;
                 }
                 return Ok(ExprOut::simple(
                     SirExpr::StdCall {
@@ -19783,7 +19936,7 @@ impl SinglePassCompiler {
                     ));
                 }
                 if let SirExpr::Var(s) = args[0].sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 return Ok(ExprOut::simple(
                     SirExpr::StdCall {
@@ -19804,7 +19957,7 @@ impl SinglePassCompiler {
                     ));
                 }
                 if let SirExpr::Var(s) = args[0].sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 return Ok(ExprOut::simple(
                     SirExpr::StdCall {
@@ -19825,7 +19978,7 @@ impl SinglePassCompiler {
                     ));
                 }
                 if let SirExpr::Var(s) = args[0].sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 return Ok(ExprOut::simple(
                     SirExpr::StdCall {
@@ -19846,7 +19999,7 @@ impl SinglePassCompiler {
                     ));
                 }
                 if let SirExpr::Var(s) = args[0].sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 return Ok(ExprOut::simple(
                     SirExpr::StdCall {
@@ -19892,6 +20045,10 @@ impl SinglePassCompiler {
             _ => {}
         }
 
+        if func.scalar_schema().is_some() {
+            let tys: Vec<&Type> = args.iter().map(|a| &a.ty).collect();
+            Self::reject_bitint_scalar_operand(&format!("{func:?}"), &tys, span)?;
+        }
         // General Comptime evaluation for any pure std function!
         if func.is_pure() {
             if let Some(ct_args) = self.clone_comptime_args(&args, span)? {
@@ -20166,7 +20323,7 @@ impl SinglePassCompiler {
                     ));
                 };
                 if let SirExpr::Var(s) = cap.sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 let Some(dev) = self.devices.iter().find(|d| d.name == *dev_name).cloned() else {
                     return Err(Diagnostic::error(
@@ -20224,7 +20381,7 @@ impl SinglePassCompiler {
                     ));
                 };
                 if let SirExpr::Var(s) = cap.sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 let Some(dev) = self.devices.iter().find(|d| d.name == *dev_name).cloned() else {
                     return Err(Diagnostic::error(
@@ -20328,7 +20485,7 @@ impl SinglePassCompiler {
                     ));
                 }
                 if let SirExpr::Var(s) = buf.sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 Ok(ExprOut::simple(
                     SirExpr::StdCall {
@@ -20368,7 +20525,7 @@ impl SinglePassCompiler {
                     ));
                 }
                 if let SirExpr::Var(s) = buf.sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 Ok(ExprOut::simple(
                     SirExpr::StdCall {
@@ -20582,7 +20739,7 @@ impl SinglePassCompiler {
                     .with_fix("pass the capability returned by `irq_claim(...)` as the 1st argument"));
                 };
                 if let SirExpr::Var(s) = cap.sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 let Some(ctrl) = self.irq_controllers.iter().find(|c| c.name == *ctrl_name).cloned() else {
                     return Err(Diagnostic::error(
@@ -20636,7 +20793,7 @@ impl SinglePassCompiler {
                     .with_fix("pass the capability returned by `irq_claim(...)`"));
                 };
                 if let SirExpr::Var(s) = cap.sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 let _ = self.irq_controllers.iter().find(|c| c.name == *ctrl_name);
                 let result_ty = if is_pending { Type::Int(Interval::full_i64()) } else { Type::Void };
@@ -21008,9 +21165,9 @@ impl SinglePassCompiler {
             SirExpr::FloatBits(b) => Ok(ComptimeVal::FloatBits(*b)),
             SirExpr::Bool(b) => Ok(ComptimeVal::Bool(*b)),
             SirExpr::StrId(id) => {
-                let Some(text) = self.strings.get(*id) else {
-                    return Err(Self::mega_error("E0903", "invalid comptime string index", span));
-                };
+                let text = self.strings.resolve_index(*id).map_err(|_| {
+                    Self::mega_error("E0903", "invalid comptime string index", span)
+                })?;
                 Ok(ComptimeVal::Str(self.clone_comptime_string(text, span)?))
             }
             SirExpr::Var(slot) => match env.get(*slot) {
@@ -21510,8 +21667,6 @@ mod lazy_statement_template_recursion_tests {
 }
 
 #[cfg(test)]
-
-#[cfg(test)]
 mod phase3_ctfe_budget_tests {
     use super::*;
 
@@ -21798,3 +21953,7 @@ mod phase3_parser_budget_tests {
         assert_eq!(error.code, "E0905");
     }
 }
+
+#[cfg(test)]
+#[path = "frontend_typed_ids_tests.rs"]
+mod typed_ids_site_tests;

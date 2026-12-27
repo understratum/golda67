@@ -3,6 +3,12 @@
 //! cargo run --release --example safety_pipeline_bench -- /path/to/baseline-driver
 //! Output is raw CSV. Alternate AB/BA ordering; each worker is a fresh process.
 //! `cold` means process/cache cold, NOT an OS page-cache flush.
+//! Worker rows append reproducible VerificationStats counters and the
+//! incremental cache-hit count, both taken from the public compile API:
+//! stats from `BuildArtifact.verification_stats` (the verified revision's
+//! own VerificationStats, no repeat verification) and cache hits from
+//! `BuildArtifact.program.report.incremental_cache_hits` (`SuperoptReport`).
+//! No safety gate is disabled by this instrumentation.
 use golda::ast::{OptTier,TargetOs};
 use golda::cpu::CpuFeatures;
 use std::{process::Command,time::Instant};
@@ -40,7 +46,14 @@ fn worker(case:&str,tier:&str,state:&str) {
         let start=Instant::now();
         let art=compile();
         let nanos=start.elapsed().as_nanos();
-        println!("{nanos},{},{}",peak_rss_kib().map_or(String::new(),|n|n.to_string()),art.bytes.len());
+        // Counters come straight from the compile API result: the verified
+        // revision's VerificationStats plus the report's cache-hit count.
+        let stats=art.verification_stats;
+        println!("{nanos},{},{},{},{},{},{},{},{},{}",
+            peak_rss_kib().map_or(String::new(),|n|n.to_string()),art.bytes.len(),
+            stats.functions,stats.expressions,stats.statements,stats.cfg_terms,
+            stats.signature_lookups,stats.max_pending,
+            art.program.report.incremental_cache_hits);
         std::hint::black_box(art);
     }
 }
@@ -51,7 +64,7 @@ fn main() {
     }
     let current=std::env::current_exe().unwrap();
     let baseline=args.get(1).map(std::path::PathBuf::from);
-    println!("revision,case,tier,state,round,iteration,pipeline_ns,process_peak_rss_kib,code_bytes,worker_wall_ns");
+    println!("revision,case,tier,state,round,iteration,pipeline_ns,process_peak_rss_kib,code_bytes,stats_functions,stats_expressions,stats_statements,stats_cfg_terms,stats_signature_lookups,stats_max_pending,cache_hits,worker_wall_ns");
     for round in 0..11 {
         for case in ["tiny","linear128","calls32"] {
             for tier in ["O0","O2"] {
