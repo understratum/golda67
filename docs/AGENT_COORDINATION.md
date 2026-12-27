@@ -944,3 +944,15 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   честным NOT_MEASURED при отсутствии) + S6 design-addendum в
   инвентаре (миграция публичного SIR-контракта, без кода и без
   разморозки sir_verify).
+- 2026-12-27: агент 3 довёл Phase 3 до PR #191 (11 зональных файлов;
+  замороженные sir_verify/tiers взяты из main при слиянии — в diff
+  отсутствуют; selective staging в lib.rs сохранил оба API policy и
+  budget). Координатор: merge-tree против актуального main (с #192)
+  чист, чеки 3/3 pass; PR #191 СМЕРЖЕН в main (c7bbb95). Post-merge
+  гейт агента на слитом дереве: check --lib, phase3 38/38, lib 19/19,
+  compiler 146/146, полный lib 198/198. Следующий пакет агента 3:
+  Phase 4a — агрегация whole-program бюджетов на входе (общий
+  счётчик через модули/импорты, без свежего бюджета на модуль) в
+  своих зонах + API в input_budgets.rs; opt/codegen-сайты НЕ трогать,
+  а инвентаризировать file:line для владельцев зон в design-addendum;
+  тесты на multi-module amplification малыми лимитами.
