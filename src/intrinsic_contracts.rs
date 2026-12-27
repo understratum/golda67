@@ -947,8 +947,14 @@ impl StdFn {
             matches!(elem_size, 1 | 2 | 4 | 8) && (1..=elem_size.saturating_mul(8)).contains(&bits)
         };
         match self {
+            // f32 loads ignore `bits` (the result is a float word), matching sir_verify:
+            // only the 4-byte lane is checked. Integer loads need a logical width.
             StdFn::SliceGet { elem_size, bits, is_f32, .. } => {
-                lane_ok(elem_size, bits) && (!is_f32 || elem_size == 4)
+                if is_f32 {
+                    elem_size == 4
+                } else {
+                    lane_ok(elem_size, bits)
+                }
             }
             StdFn::SliceSet { elem_size, is_f32 } => {
                 matches!(elem_size, 1 | 2 | 4 | 8) && (!is_f32 || elem_size == 4)
@@ -1054,6 +1060,8 @@ mod str_slice_array_schema_tests {
         let get = |elem_size, bits, is_f32| StdFn::SliceGet { elem_size, signed: true, bits, is_f32 };
         assert!(get(8, 64, false).slice_element_shape_ok());
         assert!(get(1, 8, false).slice_element_shape_ok());
+        // f32 loads ignore `bits` (storage_contract_tests: SliceGet{4,64,f32} is the correct form).
+        assert!(StdFn::SliceGet { elem_size: 4, signed: false, bits: 64, is_f32: true }.slice_element_shape_ok());
         assert!(get(2, 16, false).slice_element_shape_ok());
         assert!(get(4, 32, true).slice_element_shape_ok());
         assert!(!get(3, 24, false).slice_element_shape_ok(), "3-byte lanes");
