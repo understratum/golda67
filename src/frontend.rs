@@ -278,8 +278,8 @@ pub struct SinglePassCompiler {
     materialization_fn_start: Option<HashSet<String>>,
     referenced_functions: HashSet<String>,
     funcs: Vec<SirFunc>,
-    strings: Vec<String>,
-    string_dedup: HashMap<String, usize>,
+    /// Single owner of the SIR string pool (P3 S3b): all writers mint `StrRef`s here.
+    strings: crate::typed_ids::StringPool,
     report: SuperoptReport,
     macro_hygiene_counter: usize,
     loaded_std_modules: HashSet<&'static str>,
@@ -312,8 +312,6 @@ pub struct SinglePassCompiler {
     locals: Vec<LocalSlot>,
     /// P3 typed IDs: owner/revision identity of `locals`; bumped on every table swap/truncation.
     slot_scope: crate::typed_ids::SlotScope,
-    /// P3 typed IDs: owner identity of the string pool (append-only, so no revision bumps).
-    str_scope: crate::typed_ids::StrScope,
     scopes: Vec<VarBinding>,
     scope_depth: usize,
     current_ret_ty: Type,
@@ -416,8 +414,7 @@ impl SinglePassCompiler {
             materialization_fn_start: None,
             referenced_functions: HashSet::new(),
             funcs: Vec::new(),
-            strings: Vec::new(),
-            string_dedup: HashMap::new(),
+            strings: crate::typed_ids::StringPool::new(),
             report: SuperoptReport::default(),
             macro_hygiene_counter: 0,
             loaded_std_modules: HashSet::new(),
@@ -446,7 +443,6 @@ impl SinglePassCompiler {
             const_param_env: HashMap::new(),
             locals: Vec::new(),
             slot_scope: crate::typed_ids::SlotScope::new(),
-            str_scope: crate::typed_ids::StrScope::new(),
             scopes: Vec::new(),
             scope_depth: 0,
             current_ret_ty: Type::Void,
@@ -739,31 +735,22 @@ impl SinglePassCompiler {
 
         Ok(CompiledProgram {
             funcs: self.funcs,
-            strings: self.strings,
+            strings: self.strings.into_vec(),
             structs: self.structs,
             enums: self.enums,
             report: self.report,
         })
     }
 
-    /// Typed core: interns `s` and returns a handle bound to the string pool's owner.
+    /// Typed core: interns `s` in the string pool and returns its handle.
     fn intern_string_ref(&mut self, s: String) -> crate::typed_ids::StrRef {
-        let id = if let Some(&id) = self.string_dedup.get(&s) {
-            id
-        } else {
-            let id = self.strings.len();
-            self.string_dedup.insert(s.clone(), id);
-            self.strings.push(s);
-            id
-        };
-        self.str_scope.mint(id)
+        self.strings.intern(s)
     }
-    /// Checked remap of a string handle to its SIR pool index. A handle is minted
-    /// by this compiler's pool, which never truncates, so a refusal here is an
-    /// internal invariant violation, not user input.
+    /// Checked remap of a string handle to its SIR pool index. The pool never
+    /// truncates, so a refusal here is an internal invariant violation.
     fn str_index(&self, r: crate::typed_ids::StrRef) -> usize {
-        self.str_scope
-            .remap(r, self.strings.len())
+        self.strings
+            .index_of(r)
             .unwrap_or_else(|e| panic!("internal: string handle rejected by checked remap ({})", e.code()))
     }
     /// usize boundary for SIR construction (`SirExpr::StrId`): intern, then remap.
@@ -1182,7 +1169,7 @@ impl SinglePassCompiler {
             return Ok(());
         }
         match expr {
-            SirExpr::Var(slot) => self.consume_linear_slot(*slot, use_span),
+            SirExpr::Var(slot) => self.consume_linear_slot(self.local_id(*slot), use_span),
             SirExpr::FieldLoad {
                 base_slot,
                 offset_slots,
@@ -1328,7 +1315,8 @@ impl SinglePassCompiler {
         if !reusable{return Err(Diagnostic::error("E0202",format!("cannot replace `{name}` while it still owns a live resource"),use_span,"consume all current linear fields before reinitializing the aggregate"));}
         let ownership=self.ownership_for_type(ty,use_span);self.scopes[index].ownership=ownership;Ok(())
     }
-    fn consume_linear_slot(&mut self, slot: usize, use_span: Span) -> Result<(), Diagnostic> {
+    fn consume_linear_slot(&mut self, id: crate::typed_ids::SlotId, use_span: Span) -> Result<(), Diagnostic> {
+        let slot = self.resolve_local_id_at(id, use_span)?;
         for b in self.scopes.iter_mut().rev() {
             if b.slot == slot {
                 match &mut b.ownership {
@@ -1363,7 +1351,8 @@ impl SinglePassCompiler {
         Ok(())
     }
 
-    fn check_linear_alive(&self, slot: usize, use_span: Span) -> Result<(), Diagnostic> {
+    fn check_linear_alive(&self, id: crate::typed_ids::SlotId, use_span: Span) -> Result<(), Diagnostic> {
+        let slot = self.resolve_local_id_at(id, use_span)?;
         for b in self.scopes.iter().rev() {
             if b.slot == slot {
                 if let Ownership::Moved { .. } = b.ownership {
@@ -3212,12 +3201,25 @@ impl SinglePassCompiler {
     }
 
     /// Checked remap of a typed slot handle; refusals map to E0920..E0922.
-    #[allow(dead_code)] // slice 1: consumers migrate in later P3 slices
+    #[cfg_attr(not(test), allow(dead_code))] // consumers use `resolve_local_id_at`; kept for site tests
     pub(crate) fn resolve_local_id(&self, id: crate::typed_ids::SlotId) -> Result<usize, Diagnostic> {
+        self.resolve_local_id_at(id, Span::new(0, 0))
+    }
+
+    /// Span-aware checked remap used by consumers that report at a use site.
+    fn resolve_local_id_at(&self, id: crate::typed_ids::SlotId, span: Span) -> Result<usize, Diagnostic> {
         self.slot_scope.remap(id, self.locals.len()).map_err(|e| {
-            Diagnostic::error(e.code(), "local slot handle rejected by checked remap", Span::new(0, 0), "stale or foreign slot handle")
+            Diagnostic::error(e.code(), "local slot handle rejected by checked remap", span, "stale or foreign slot handle")
                 .with_fix("resolve the slot again in the current local-table revision")
         })
+    }
+
+    /// Boundary adapter: a slot index read from the frontend's own SIR (always
+    /// a current local) becomes a handle in the current revision. An index
+    /// outside the table is an internal bug, not user input.
+    fn local_id(&self, index: usize) -> crate::typed_ids::SlotId {
+        assert!(index < self.locals.len(), "internal: SIR slot {index} outside local table");
+        self.slot_scope.mint(index)
     }
 
     fn local_qword_count(&self, ty: &Type) -> usize {
@@ -17407,7 +17409,7 @@ impl SinglePassCompiler {
 
         // 5. Local variable in scope
         if let Some(b) = self.scopes.iter().rev().find(|b| b.name == name).cloned() {
-            self.check_linear_alive(b.slot, span)?;
+            self.check_linear_alive(self.local_id(b.slot), span)?;
             let sir = if let Some(ref cv) = b.comptime_val {
                 match cv {
                     ComptimeVal::Int(v) => SirExpr::Int(*v),
@@ -18657,7 +18659,7 @@ impl SinglePassCompiler {
                     }
                     Type::OwnedBuf => {
                         if let SirExpr::Var(s) = args[0].sir {
-                            self.check_linear_alive(s, call_span)?;
+                            self.check_linear_alive(self.local_id(s), call_span)?;
                         }
                         return Ok(ExprOut::simple(
                             SirExpr::StdCall {
@@ -18809,70 +18811,70 @@ impl SinglePassCompiler {
                 if args.len()!=1 || !matches!(args[0].ty,Type::MappedPages) {
                     return Err(Diagnostic::error("E0113", "mapped_len expects MappedPages", call_span, "invalid mapping owner"));
                 }
-                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(self.local_id(s),call_span)?; }
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::MappedLen,args:vec![args.remove(0).sir]},Type::int(),None));
             }
             StdFn::MappedRead => {
                 if args.len()!=2 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() {
                     return Err(Diagnostic::error("E0113", "mapped_read expects (MappedPages, byte_offset)", call_span, "invalid mapping read"));
                 }
-                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(self.local_id(s),call_span)?; }
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::MappedRead,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
             }
             StdFn::AdvisePages => {
                 if args.len()!=2 || !matches!(args[0].ty,Type::MappedPages) || args[1].ty!=Type::Enum("PageAdvice".into()) {
                     return Err(Diagnostic::error("E0113", "advise_pages expects (MappedPages, PageAdvice)", call_span, "invalid page advice operands"));
                 }
-                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(self.local_id(s),call_span)?; }
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::AdvisePages,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
             }
             StdFn::Msync => {
                 if args.len()!=4 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() || args[3].ty!=Type::Enum("MsSync".into()) {
                     return Err(Diagnostic::error("E0113", "msync expects (MappedPages, byte_offset, byte_len, MsSync)", call_span, "invalid msync operands"));
                 }
-                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(self.local_id(s),call_span)?; }
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::Msync,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
             }
             StdFn::Mincore => {
                 if args.len()!=4 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() || !matches!(args[3].ty,Type::Slice {..}) {
                     return Err(Diagnostic::error("E0113", "mincore expects (MappedPages, byte_offset, byte_len, &mut [u8])", call_span, "invalid mincore operands"));
                 }
-                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(self.local_id(s),call_span)?; }
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::Mincore,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
             }
             StdFn::Mlock => {
                 if args.len()!=3 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() {
                     return Err(Diagnostic::error("E0113", "mlock expects (MappedPages, byte_offset, byte_len)", call_span, "invalid mlock operands"));
                 }
-                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(self.local_id(s),call_span)?; }
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::Mlock,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
             }
             StdFn::Munlock => {
                 if args.len()!=3 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() {
                     return Err(Diagnostic::error("E0113", "munlock expects (MappedPages, byte_offset, byte_len)", call_span, "invalid munlock operands"));
                 }
-                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(self.local_id(s),call_span)?; }
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::Munlock,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
             }
             StdFn::FutexWaitv => {
                 if args.len()!=4 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() || !args[3].ty.is_int() {
                     return Err(Diagnostic::error("E0113", "futex_waitv expects (MappedPages, byte_offset, expected_value, timeout_ms)", call_span, "invalid futex_waitv operands"));
                 }
-                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(self.local_id(s),call_span)?; }
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::FutexWaitv,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
             }
             StdFn::FutexWake => {
                 if args.len()!=3 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() {
                     return Err(Diagnostic::error("E0113", "futex_wake expects (MappedPages, byte_offset, count)", call_span, "invalid futex_wake operands"));
                 }
-                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(self.local_id(s),call_span)?; }
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::FutexWake,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
             }
             StdFn::MappedWrite => {
                 if args.len()!=3 || !matches!(args[0].ty,Type::MappedPages) || !args[1].ty.is_int() || !args[2].ty.is_int() {
                     return Err(Diagnostic::error("E0113", "mapped_write expects (MappedPages, byte_offset, u8_value)", call_span, "invalid mapping write"));
                 }
-                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(s,call_span)?; }
+                if let SirExpr::Var(s)=args[0].sir { self.check_linear_alive(self.local_id(s),call_span)?; }
                 return Ok(ExprOut::simple(SirExpr::StdCall {func:StdFn::MappedWrite,args:args.into_iter().map(|a|a.sir).collect()},Type::int(),None));
             }
             StdFn::AllocBuf => {
@@ -18931,7 +18933,7 @@ impl SinglePassCompiler {
                     ));
                 }
                 if let SirExpr::Var(s) = args[0].sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 return Ok(ExprOut::simple(
                     SirExpr::StdCall {
@@ -18952,7 +18954,7 @@ impl SinglePassCompiler {
                     ));
                 }
                 if let SirExpr::Var(s) = args[0].sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 if !fallback_pre.is_empty(){let target=args.remove(0);let index=args.remove(0);let fallback=args.remove(0);return Ok(self.pending_fallback_read(target,index,fallback,fallback_pre,None,Type::int()));}
                 return Ok(ExprOut::simple(
@@ -18974,7 +18976,7 @@ impl SinglePassCompiler {
                     ));
                 }
                 if let SirExpr::Var(s) = args[0].sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 return Ok(ExprOut::simple(
                     SirExpr::StdCall {
@@ -18996,7 +18998,7 @@ impl SinglePassCompiler {
                     ));
                 }
                 if let SirExpr::Var(s) = args[0].sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 return Ok(ExprOut::simple(
                     SirExpr::StdCall {
@@ -19020,7 +19022,7 @@ impl SinglePassCompiler {
                     ));
                 }
                 if let SirExpr::Var(s) = args[0].sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 let sir_args = if args.len() == 2 {
                     let b = args[0].sir.clone();
@@ -19058,10 +19060,10 @@ impl SinglePassCompiler {
                         ));
                     }
                     if let SirExpr::Var(s0) = args[0].sir {
-                        self.check_linear_alive(s0, call_span)?;
+                        self.check_linear_alive(self.local_id(s0), call_span)?;
                     }
                     if let SirExpr::Var(s1) = args[1].sir {
-                        self.check_linear_alive(s1, call_span)?;
+                        self.check_linear_alive(self.local_id(s1), call_span)?;
                     }
                     let src = args.pop().unwrap().sir;
                     let dst = args.pop().unwrap().sir;
@@ -19095,10 +19097,10 @@ impl SinglePassCompiler {
                     ));
                 }
                 if let SirExpr::Var(s0) = args[0].sir {
-                    self.check_linear_alive(s0, call_span)?;
+                    self.check_linear_alive(self.local_id(s0), call_span)?;
                 }
                 if let SirExpr::Var(s2) = args[2].sir {
-                    self.check_linear_alive(s2, call_span)?;
+                    self.check_linear_alive(self.local_id(s2), call_span)?;
                 }
                 return Ok(ExprOut::simple(
                     SirExpr::StdCall {
@@ -19119,7 +19121,7 @@ impl SinglePassCompiler {
                     ));
                 }
                 if let SirExpr::Var(s) = args[0].sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 return Ok(ExprOut::simple(
                     SirExpr::StdCall {
@@ -19140,7 +19142,7 @@ impl SinglePassCompiler {
                     ));
                 }
                 if let SirExpr::Var(s) = args[0].sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 return Ok(ExprOut::simple(
                     SirExpr::StdCall {
@@ -19161,7 +19163,7 @@ impl SinglePassCompiler {
                     ));
                 }
                 if let SirExpr::Var(s) = args[0].sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 return Ok(ExprOut::simple(
                     SirExpr::StdCall {
@@ -19182,7 +19184,7 @@ impl SinglePassCompiler {
                     ));
                 }
                 if let SirExpr::Var(s) = args[0].sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 return Ok(ExprOut::simple(
                     SirExpr::StdCall {
@@ -19502,7 +19504,7 @@ impl SinglePassCompiler {
                     ));
                 };
                 if let SirExpr::Var(s) = cap.sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 let Some(dev) = self.devices.iter().find(|d| d.name == *dev_name).cloned() else {
                     return Err(Diagnostic::error(
@@ -19560,7 +19562,7 @@ impl SinglePassCompiler {
                     ));
                 };
                 if let SirExpr::Var(s) = cap.sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 let Some(dev) = self.devices.iter().find(|d| d.name == *dev_name).cloned() else {
                     return Err(Diagnostic::error(
@@ -19664,7 +19666,7 @@ impl SinglePassCompiler {
                     ));
                 }
                 if let SirExpr::Var(s) = buf.sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 Ok(ExprOut::simple(
                     SirExpr::StdCall {
@@ -19704,7 +19706,7 @@ impl SinglePassCompiler {
                     ));
                 }
                 if let SirExpr::Var(s) = buf.sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 Ok(ExprOut::simple(
                     SirExpr::StdCall {
@@ -19918,7 +19920,7 @@ impl SinglePassCompiler {
                     .with_fix("pass the capability returned by `irq_claim(...)` as the 1st argument"));
                 };
                 if let SirExpr::Var(s) = cap.sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 let Some(ctrl) = self.irq_controllers.iter().find(|c| c.name == *ctrl_name).cloned() else {
                     return Err(Diagnostic::error(
@@ -19972,7 +19974,7 @@ impl SinglePassCompiler {
                     .with_fix("pass the capability returned by `irq_claim(...)`"));
                 };
                 if let SirExpr::Var(s) = cap.sir {
-                    self.check_linear_alive(s, call_span)?;
+                    self.check_linear_alive(self.local_id(s), call_span)?;
                 }
                 let _ = self.irq_controllers.iter().find(|c| c.name == *ctrl_name);
                 let result_ty = if is_pending { Type::Int(Interval::full_i64()) } else { Type::Void };
@@ -20282,7 +20284,7 @@ impl SinglePassCompiler {
             SirExpr::Int(v) => Ok(ComptimeVal::Int(*v)),
             SirExpr::FloatBits(b) => Ok(ComptimeVal::FloatBits(*b)),
             SirExpr::Bool(b) => Ok(ComptimeVal::Bool(*b)),
-            SirExpr::StrId(id) => self.strings.get(*id).cloned().map(ComptimeVal::Str)
+            SirExpr::StrId(id) => self.strings.resolve_index(*id).ok().map(|s| ComptimeVal::Str(s.to_string()))
                 .ok_or_else(|| Self::mega_error("E0903", "invalid comptime string index", span)),
             SirExpr::Var(slot) => match env.get(*slot) {
                 Some(v) if !matches!(v,ComptimeVal::Void) => Ok(v.clone()),

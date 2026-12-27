@@ -9268,7 +9268,12 @@ mod scoped_word_lowering_tests {
                 SirStmt::If {cond:bin(BinOp::Eq,cas,SirExpr::Var(old)),then_body:vec![SirStmt::Break],else_body:vec![]},
             ]},SirStmt::Return(Some(SirExpr::Int(0))),
         ];
-        let symbol=program.strings.len();program.strings.push("worker".into());
+        // Symbol goes through the string-pool owner; it is appended, not deduplicated,
+        // so the index is the same one a fresh pool entry gets.
+        let mut pool=crate::typed_ids::StringPool::from_published(std::mem::take(&mut program.strings));
+        let symbol_ref=pool.push_pending("worker".into());
+        let symbol=pool.index_of(symbol_ref).expect("fresh handle in its own pool");
+        program.strings=pool.into_vec();
         // Place an invalid decoy at the old worker index. The symbolic
         // reference must still bind to worker after the vector is reordered.
         let mut decoy=program.funcs[worker].clone();decoy.name="decoy".into();
