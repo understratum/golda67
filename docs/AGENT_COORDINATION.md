@@ -1079,3 +1079,15 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   эмуляцией (dup-EACCES→−304005). Агент 6 прогоняет пробу временным
   cherry-pick на #165 с немедленным revert; S11 у агента 4 на паузе
   до кода стадии.
+- 2026-12-27: проба нативно ответила: все 16 V2 = Some(-304005),
+  comment 8125640200 → stage 3 / sub 4 / raw 5 = ПЕРВЫЙ
+  DuplicateHandle (stdin) падает ERROR_ACCESS_DENIED. Проба в #165
+  revert-нута (c8b8e3d, diff к b30d690 пуст, PR OPEN). Подозрение
+  координатора на фикс: стековые аргументы DuplicateHandle —
+  dwDesiredAccess=[rsp+32]=2 (константа DUPLICATE_SAME_ACCESS стоит
+  не в своём слоте), bInheritHandle=[rsp+40] и dwOptions=[rsp+48]
+  не инициализируются (warm-stack находит мусор); канонично:
+  dwDesiredAccess=0 (ignored при SAME_ACCESS) / либо GENERIC_READ/
+  WRITE по потоку, bInheritHandle=1, dwOptions=DUPLICATE_SAME_ACCESS.
+  Агент 4: отмотать свою ветку с пробы 51e6c93 на deb01a8 и сделать
+  чистый фикс dup-аргументов; S11 по-прежнему на паузе.
