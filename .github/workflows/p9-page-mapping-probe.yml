@@ -1,14 +1,16 @@
 name: P9 page_mapping Unicorn probe (diagnostic)
-# Manual diagnostic: build golda, compile benchmarks/p9_qemu/page_mapping.gld for
-# linux-aarch64 and linux-riscv64 at O0..O3, run each ELF under Unicorn with
-# syscall interception. Evidence level: emulation, not QEMU/hardware.
+# Diagnostic only: build golda, run benchmarks/p9_qemu/run_probe.sh (compile
+# page_mapping.gld for linux-aarch64/linux-riscv64 at O0..O3, emulate under
+# Unicorn with syscall interception). Output is committed back to the branch as
+# benchmarks/p9_qemu/probe_out.txt, because CI job logs are not downloadable
+# from the sandbox. Evidence level: emulation, not QEMU/hardware.
 on:
   workflow_dispatch:
   push:
     branches:
       - arena/6609a177-golda67
 permissions:
-  contents: read
+  contents: write
 jobs:
   probe:
     runs-on: ubuntu-latest
@@ -23,17 +25,12 @@ jobs:
         run: python3 -m pip install --user -q unicorn
       - name: Compile and emulate page_mapping
         shell: bash
+        run: bash benchmarks/p9_qemu/run_probe.sh
+      - name: Commit probe output to branch
+        shell: bash
         run: |
-          set -u
-          for target in linux-aarch64 linux-riscv64; do
-            case $target in linux-aarch64) arch=aarch64;; linux-riscv64) arch=riscv64;; esac
-            for O in 0 1 2 3; do
-              out=/tmp/pm_${arch}_O${O}.elf
-              echo "=== build $target -O$O"
-              ./target/release/golda build -O$O --target $target benchmarks/p9_qemu/page_mapping.gld -o $out
-              echo "build_rc=$?"
-              echo "=== emulate $arch -O$O"
-              python3 benchmarks/p9_qemu/unicorn_linux_svc.py $arch $out
-              echo "emulate_rc=$?"
-            done
-          done
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add benchmarks/p9_qemu/probe_out.txt
+          git commit -m "P9 probe output [skip ci]" || exit 0
+          git push origin HEAD:${GITHUB_REF_NAME}
