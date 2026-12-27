@@ -65,7 +65,12 @@ PR, а агент 5 фиксирует переезд в manifest. Старый 
 Receipt обязан содержать: source/target hashes, этап bootstrap
 (B0/G1/G2), host/target/ISA/tier, список реализованных entry points,
 test/corpus IDs и дословные passed/failed/inconclusive/unsupported,
-ограничения и воспроизводимые команды Golda driver.
+ограничения и воспроизводимые команды Golda driver. Дополнительно —
+intrinsic/comptime-аудит модуля и замер скорости по §1.6: какие
+`@`-функции, `comptime`-вычисления и генераторы использованы, почему
+именно они, и дельта compile time / RSS / размера кода против B0 на том
+же корпусе. Строка «comptime/intrinsics не применялись» допустима только
+с обоснованием неприменимости; голословное «стало быстрее» не принимается.
 
 ### 1.4. Тесты на Golda: три слоя, владельцы разные
 
@@ -98,6 +103,105 @@ Unsupported/Inconclusive/Fuel/ResourceLimit никогда не засчитыв
 - После R11 обычная сборка: `bootstrap/` seed → Golda sources. Rust,
   Python, C и shell в обязательной сборке запрещены; их наличие в
   окружении не должно требоваться и не должно использоваться.
+
+### 1.6. Обязательное требование ко всем агентам 1–7: intrinsics и comptime на максимум, ради измеримой скорости
+
+Каждый агент — от владельца production-модуля до интегратора и автора
+независимых оракулов — обязан изучить intrinsics и comptime-возможности
+Golda и использовать их в своей зоне там, где это доказуемо быстрее или
+надёжнее ручного runtime-кода. «Писать просто на Golda» недостаточно:
+plain-цикл или ручная таблица там, где язык даёт проверенную генерацию
+или compile-time специализацию, считается пропущенным оптимизационным
+долгом и разбирается на ревью.
+
+#### 1.6.1. Учебный минимум до первого production-PR в своей зоне
+
+Агент не допускается к IMPLEMENTED своего модуля только по чтению кода
+B0. До или вместе с первым срезом он обязан пройти и прикладным образом
+показать минимум:
+
+- `docs/LEARN_GOLDA.md` §13 (comptime, intrinsics, пользовательские `@fn`,
+  макросы и code generation) и §18 (памятка для ИИ-агентов);
+- `docs/comptime-v1.md` — все пять направлений: `@fn` и `comptime fn`,
+  структурная генерация и reflection, DSL-компиляторы, функции над
+  типами, introspection/self-hosting kit;
+- `docs/SPEC.md` §4.1 и каталог сигнатур `golda std @intrinsics`
+  (арность/эффекты/доступность проверяются по живой справке, не по памяти);
+- исполняемые примеры `examples/03_comptime_metaprog.gld`,
+  `examples/05_superopt_showcase.gld`,
+  `examples/08_supercompilation_and_native.gld`,
+  `examples/11_v05_mega_std_and_comptime.gld`,
+  `examples/16_v10_super_comptime_and_selfhost_kit.gld`,
+  `examples/17_shared_references_and_dependent_core.gld`;
+- свою зону схем: агент 1 — `schemas/intrinsics.gld` как владелец,
+  остальные — как потребители с обязательной сверкой target/эффектов.
+
+Доказательство изучения — не пересказ, а рабочий артефакт в PR зоны:
+минимум один исполняемый Golda-пример/тест на реально использованный
+механизм (`@fn`, `comptime fn`/`comptime`-параметр, `@derive`, reflection,
+`@perfect_hash`/`@bake_table`, `@comptime_assert`, hardware/intrinsic-вызов
+или Futamura-специализация), с указанием, какую работу компилятора он
+убирает из runtime.
+
+#### 1.6.2. Как применять механизмы ради скорости (и где нельзя)
+
+Приоритетные приёмы — только с differential-тестами и бюджетами §5/§1.4:
+
+- **Compile-time таблицы вместо runtime-вычислений:** perfect-hash
+  ключевых слов/идентификаторов, lexer-таблицы, таблицы layouts/ABI/
+  ISA-фич, словари intrinsic'ов и stdlib — через comptime-генераторы
+  (`@perfect_hash`, `@bake_table`, `@static_str_map`, `@derive`,
+  reflection `@size_of`/`@field_offset`/`@field_count`/`@has_field`),
+  а не ручными `match`-цепочками и не пересчётом на каждый проход.
+- **Schema-driven генерация повторяющегося кода:** visitors, constructors
+  и codecs IR (агент 1), keyword/grammar-таблицы (агент 3), каталоги
+  intrinsic'ов (агент 1) генерируются из одной схемы; сгенерированный
+  код обязан иметь source mapping, лимиты размера/работы и доступный
+  для аудита expansion dump.
+- **Специализация вместо интерпретации на горячих путях:** `comptime`-
+  параметры, `@specialize`/`@futamura_*` и авто-Futamura там, где вход
+  статичен (таблицы переходов, DSL-интерпретаторы, magic-division/regex
+  ядра); эффект доказывается corpus'ом и замерами, а не названием.
+- **Checked intrinsics вместо ручных быстрых костылей:**
+  `@overflow_add/sub/mul`, `@div_floor`/`@mod_floor`, wrap-математика,
+  128-битные и magic-division помощники, `@interval_lo/hi` — где схема
+  агента 1 их разрешает; ручная арифметика без overflow-пути не faster,
+  а дефект.
+- **Target intrinsics только через target policy:** `@target_os`,
+  `@target_arch`, `@is_comptime`, `@cpu_has`/`@is_native`/`@cpu_model`
+  и ISA-семейства доступны лишь там, где `compiler/target/isa_matrix.gld`
+  агента 6 их разрешает для конкретного host×target×tier; comptime на
+  чужой target-модели запрещён молча подменять host-значениями.
+- **Zero-copy и гигиена макросов:** `str`/`&[T]` в ADT и гигиенические
+  макросы/@fn — по умолчанию; текстовый `@fn`, повторно вычисляющий
+  аргумент, для side-effecting аргументов запрещён (аргумент фиксируется
+  один раз или используется типизированная функция).
+
+Запрещённые «ускорения»:
+
+- отключать или обходить mandatory verify, budgets, revision gates ради
+  compile time; exhaustion бюджета — диагностика, не Agree и не пропуск;
+- генерировать код из одной таблицы без независимых ожиданий: оракул
+  агента 7 не строится из того же transfer rule/encoding, что production;
+- считать `@is_pure_fn`, reflection или аннотации заменой body-derived
+  verifier'а; считать `@embed_str` runtime file I/O;
+- объявлять выигрыш без замера: скорость — только одинаковые
+  host/target/tier/корпус, медиана и разброс по harness'у агента 7,
+  compile time + RSS + размер кода (а где уместно — время сгенерированной
+  программы). Регрессия фиксируется как долг владельцу зоны, а не
+  прячется повторным прогоном «до зелёного».
+
+#### 1.6.3. Фокус обязательного минимума по агентам
+
+| Агент | Что обязан уверенно применять в своей зоне |
+|---|---|
+| 1 | Схемы intrinsic'ов как данные; reflection и `@comptime_assert` для инвариантов IR; schema-driven visitors/codecs; `@field_offset`/`@size_of`-таблицы layouts; никаких runtime-интерпретаций статичных таблиц переходов |
+| 2 | `@perfect_hash`/`@static_str_map` для interning и словарей; comptime-генераторы таблиц контейнеров/экспонент; детерминированные `@comptime_sha256_u64`/`@comptime_wyhash`/`@comptime_crc32` только для corpus/хешей с независимой сверкой; bitset/128-бит Intrinsics |
+| 3 | `@fn`/`comptime fn`/`comptime for` развёртки; `@derive`; lexer perfect-hash; `@regex_match` и DSL-генераторы; `@comptime_assert` лимитов; макросы с expansion dump |
+| 4 | Hardware и арифметические intrinsics по target policy; `@overflow_*`, `@div_floor`/`@mod_floor`, magic-division; `@specialize`/Futamura/Futamura-автосборка для горячих ядер; `@max_stack_bytes` для стековых бюджетов runtime |
+| 5 | Comptime-таблицы команд/опций и target-специализация driver'а (`@target_os`/`@target_arch`/`@is_comptime`); baked pipeline-константы; запрет запускать тяжёлую генерацию в обход бюджетов агента 3 |
+| 6 | ISA/target intrinsics строго по `isa_matrix.gld`; `@cpu_has`/`@is_native` по CPU policy; `@field_offset`/endianness-помощники; encouragement таблиц encoding/relocation через comptime bake с проверкой переполнений |
+| 7 | Comptime-генераторы fuzz/property/metamorphic данных; детерминированные хеши corpus'а; независимые ожидания, не сгенерированные из production-таблиц зоны; замеры скорости всех зон одним harness'ом |
 
 ## 2. Этапы R0–R11: кто ведёт и кто помогает
 

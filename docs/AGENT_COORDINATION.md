@@ -995,3 +995,14 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   Агент 5 — единственный владелец main/pipeline/manifest. Покрытие
   сверено скриптом по origin/main: все 89 src/*.rs и все 119 tests/*.rs
   поименованы в документе.
+- 2026-12-27: владелец дополнил self-hosted карту: каждый агент 1–7
+  обязан изучить intrinsics/comptime Golda и применять их на максимум
+  ради измеримой скорости компилятора. В `§1.6` новой карты —
+  обязательный учебный минимум (LEARN_GOLDA §13/§18, comptime-v1,
+  SPEC §4.1, `golda std @intrinsics`, примеры 03/05/08/11/16/17),
+  приёмы (compile-time таблицы, schema-driven visitors/codecs,
+  специализация/Futamura, checked intrinsics, target policy),
+  запрещённые «ускорения» (обход verify/budgets, оракул из той же
+  таблицы, заявления без замеров) и фокус по агентам. Receipt модуля
+  без intrinsic/comptime-аудита и дельты compile time/RSS/размера
+  против B0 не принимается.
