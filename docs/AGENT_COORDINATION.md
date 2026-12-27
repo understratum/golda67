@@ -14,6 +14,11 @@
 | Агент 4 | Host runtime и R1-acceptance | `runtime/host/`, `selfhost/driver/`, `src/host_runtime_x86.rs` |
 | Агент 5 (Arena) | **Ведущий интегратор + разработчик** | `docs/SAFETY*.md`, `docs/*VERIFICATION*.md`, семантика P4/P8, ревью и интеграция чужих PR, собственные задачи вне чужих зон |
 | Агент 6 (долгий, китайская модель) | Независимый трек: P9/CI, P0-harness, документация-матрица; задачи только механические и максимально подробные, с обязательными артефактами | `.github/workflows/`, `benchmarks/` harness, capability-пробы; НЕ горячие файлы верификатора без задачи пятого |
+| Агент 7 | **Self-hosted этап (постоянно с R2): независимые оракулы, Golda test driver, fuzz/property, bootstrap- и fresh-environment проверки** | `oracles/`, `selfhost/tests/driver.gld`, `selfhost/tests/compare.gld`, `selfhost/tools/*check*`, `bootstrap/` receipt'ы; production-модули зон 1–6 не правит — фиксирует кейсы владельцам |
+
+Подробная карта self-hosted зон (кто какие Golda-файлы создаёт, тесты на
+Golda, этапы R0–R11, общие файлы и владельцы): см.
+[SELF_HOSTED_AGENT_ZONES.md](SELF_HOSTED_AGENT_ZONES.md).
 
 ## Как работает пятый агент
 
@@ -979,3 +984,14 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   process локализован staging -22 у A4; QEMU широта впереди).
   Без изменений: P0 ~98%, P2 ~45%, P4 ~43%, P5 ~17%, P6 ~84%,
   P8 ~9%, P10 ~8%. Срок Px при темпе: 2-3 недели.
+- 2026-12-27: владелец отложил P8 до закрытия остальных Px и поручил
+  подробно расписать self-hosted зоны всех агентов. Создан
+  `docs/SELF_HOSTED_AGENT_ZONES.md`: по каждому агенту 1–7 — роль,
+  этапы R0–R11, Golda-файлы к созданию, B0 Rust-источники,
+  native test blocks внутри .gld, Golda-фикстуры и мигрируемые
+  Rust-тесты, отдаваемые/потребляемые интерфейсы, запреты и receipt.
+  Агент 7 включён как постоянный участник self-hosted этапа с R2
+  (oracles, test driver, fuzz/property, bootstrap/fresh-environment gate).
+  Агент 5 — единственный владелец main/pipeline/manifest. Покрытие
+  сверено скриптом по origin/main: все 89 src/*.rs и все 119 tests/*.rs
+  поименованы в документе.
