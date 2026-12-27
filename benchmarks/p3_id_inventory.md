@@ -268,3 +268,23 @@ pins this.
 - **S6 (design note only, no code):** public SIR fields (`Var(usize)`, `*_slot: usize`) and
   `sir_verify.rs` (frozen). Typing them changes the public SIR contract. Pending a coordinator
   decision on unfreezing.
+
+### S5 C3 precondition (a): stale-fact scenario NOT reproduced
+Coordinator condition (a) required a test program proving the stale-fact path before any
+drop-stale change. It was not proven; C3 was not implemented.
+- Probe: a copy of the branch with a debug line in `apply_refine_facts` (not committed).
+  A runtime-value comparison (`fn f(w: int) { if w != 5 ... }`) prints `hit=true`, so the
+  probe fires; no program produced a fact whose slot was absent from `scopes` at apply time.
+- Forms tried, all compiled, all printed the correct result (9 or 93):
+  typed `comptime fn @probe(p) -> int { let y ... }` in an `if` condition; expression template
+  `@fn ne5(x) => x != 5` and `@fn lt0(x) => x < 0` with a computed argument `w + 0`.
+- Block expression `({ let y ...; y }) != 5` and `match ... { _ => { let ... } }` in a condition
+  do not parse (E0009 / unexpected token). No construct in the grammar was found that scopes
+  a `let` inside a condition.
+- Code reading (frontend.rs ~10513-10540): facts from a condition are applied right after the
+  condition is parsed. The early-return guard uses `else_after`, which is built from a snapshot
+  taken after the condition. No pop happens between creating and applying a fact.
+- Consequence: with the current grammar, a stale `SlotId` cannot reach `apply_refine_facts`.
+  Drop-stale would be unobservable (dead branch). Options for the coordinator:
+  (i) close C3 as "no reachable stale path, keep usize", or (ii) keep drop-stale as a defensive
+  change without a reproducer (this violates condition (a)).
