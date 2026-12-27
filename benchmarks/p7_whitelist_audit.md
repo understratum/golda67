@@ -201,3 +201,51 @@ by gate (b). The remaining C9 parts (invariant-Let and
 invariant-ArraySum hoist provenance) are recorded in
 `p7_ungated_inventory.md` as the next available slice -- not
 started here.
+
+## Addendum (C9): LICM family gated (divider invariance + parts (1)(2))
+
+All three sites in `ssa_opt::run_licm_and_runtime_hoist` now pass a
+trust-side predicate gate before anything materializes. The checker
+facility is a write-scan over a loop body recomputed in `src/trust.rs`
+(`LicmWrites`: scalar writes = Let/Assign slots, mem writes =
+IndexAssign/FieldAssign bases, nested bodies recursed, expression
+memory writers mirrored from the site scan) -- deliberately STRICTER
+than the site sets in one respect, per the design's "call kills": a
+user `Call` mentioning `Var(s)` anywhere in its arguments marks `s`
+written (&mut aliasing cannot be excluded at SIR level; the site scan
+tracks only mem kills through calls). Scan failure on an unaccountable
+form fails closed. Deny class is OperandType throughout; counter
+algebra matches `admit_runtime_magic` (Certified denies and keeps the
+original stmt; Legacy admits with the deny recorded).
+
+| Gate | Site | Under Certified | Pins |
+|---|---|---|---|
+| (3) divisor invariance | `collect_invariant_runtime_divisors` candidates via `admit_divisor_invariant` before slot allocation; S9 frame proof unchanged per Div | deny leaves the loop body byte-identical -- no dead `__hoist_div_*` locals, no dead Lzcnt preheader (mul/sh slots now allocate lazily inside the rewrite on the first admitted Div) | units `c9_divisor_invariant_*` / `c9_admit_divisor_invariant_*`; pipeline `p7_pipeline_runtime_divisor_call_kill_denied_under_certified` (O1; at O2 the inliner folds first) |
+| (1) invariant Let | site filters kept (`is_side_effect_free`, `expr_is_loop_invariant`, prior-write count); checker re-derives over the current body (remaining ++ candidate ++ tail): init reads subset of never-written slots, init `droppable`, slot written exactly once | trapping inits the site filter admits (Div/Index -- `is_side_effect_free` does not exclude them) stay in the body: no zero-trip trap introduction. Loop-carried reads and double-written slots deny | units `c9_licm_let_*`; pipeline `p7_pipeline_licm_let_clean_hoist_admits`, `..._trapping_init_denied_under_certified` (Div let; part (3) then rewrites the in-body Div under its own gate), `..._index_init_denied_under_certified` |
+| (2) invariant ArraySum | `admit_arraysum_hoist` over `preheader ++ body` span before the sum slot allocates | aliasing write (`arr[i] = ...`), preheader-span write, call kill, or all-mems poison on the base denies; writes before the preheader point (e.g. an array-fill loop) happen-before and correctly do not deny | units `c9_arraysum_*`; pipeline `p7_pipeline_arraysum_hoist_admits_under_certified`; execution equivalence unchanged (`compiler_tests` licm repeated-array-sum pin) |
+
+Form honesty: these are predicate gates (F4-lite), not the design's
+While-window StmtRule witness form -- the same exact-re-derivation
+precedent S9 set against GM-sufficiency. The full windowed witness
+facility remains unbuilt class-C infrastructure.
+
+Counter evolution in C9: the S9 refined-divisor pipeline pin now
+counts `p7_admitted == 2` (divisor-invariance admission + S9 frame
+admission) where S9 pinned 1; the unproven-local pin additionally
+asserts the fail-closed body (no `Lzcnt`, no `__hoist_div_*` locals)
+under Certified.
+
+Residual caveats (recorded, not gated here):
+- Part (1) zero-trip VALUE effect: an admissible let still writes
+  its slot in the preheader on a zero-trip loop. If that slot were
+  read after the loop, the value differs from the pre-loop value.
+  This is pre-existing site behavior (the gate only restricts
+  hoists); the design's three obligations do not include post-loop
+  deadness, and let slots are frontend temps in practice. Not
+  checker-proven either way.
+- Call-kill strictness costs some Certified hoists the site scan
+  would have allowed (by-value reads of the divisor in a call
+  argument deny invariance). Design-mandated; Legacy unaffected.
+- Legacy semantics are unchanged everywhere in C9 (gates record
+  admits/denies only); all C9 behavior change is Certified-only
+  restriction toward the pre-hoist forms.
