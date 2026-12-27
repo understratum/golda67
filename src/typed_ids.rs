@@ -173,6 +173,140 @@ impl<K> Id<K> {
     }
 }
 
+/// Single owner of the SIR string pool.
+///
+/// Every writer (frontend interning, Futamura specialization, codegen symbols)
+/// goes through this type and receives a `StrRef`. Raw `usize` indices exist
+/// only at the SIR boundary: `index_of` produces the index that is stored in
+/// `SirExpr::StrId`, and `adopt`/`resolve_index` accept an index read back
+/// from SIR and mint a checked handle for it.
+///
+/// Visibility: entries pushed with `push_pending` are not resolvable by
+/// `resolve`/`adopt` until `publish`. This keeps Futamura's behaviour exact:
+/// during specialization, folding must not see strings it has interned but
+/// not yet flushed into the program pool.
+#[derive(Debug)]
+pub struct StringPool {
+    scope: StrScope,
+    entries: Vec<String>,
+    /// Entries `< visible` are resolvable by handle or by SIR index.
+    visible: usize,
+    dedup: std::collections::HashMap<String, StrRef>,
+}
+
+impl Default for StringPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StringPool {
+    /// An empty pool with a fresh owner.
+    pub fn new() -> Self {
+        Self::from_published(Vec::new())
+    }
+
+    /// Adopt a published (sealed) pool, e.g. the SIR pool of a finished program.
+    pub fn from_published(entries: Vec<String>) -> Self {
+        let visible = entries.len();
+        let mut dedup = std::collections::HashMap::new();
+        let scope = StrScope::new();
+        for (i, s) in entries.iter().enumerate() {
+            dedup.entry(s.clone()).or_insert_with(|| scope.mint(i));
+        }
+        Self {
+            scope,
+            entries,
+            visible,
+            dedup,
+        }
+    }
+
+    /// Owner token of this pool (for diagnostics and identity checks).
+    pub fn owner(&self) -> u64 {
+        self.scope.owner()
+    }
+
+    /// Total number of entries, published or pending.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Interns `s` (deduplicated against published and interned entries) and
+    /// publishes it. Returns the handle.
+    pub fn intern(&mut self, s: String) -> StrRef {
+        if let Some(&r) = self.dedup.get(&s) {
+            return r;
+        }
+        let r = self.push_pending(s.clone());
+        self.publish();
+        self.dedup.insert(s, r);
+        r
+    }
+
+    /// Appends `s` without deduplication and without publishing it.
+    pub fn push_pending(&mut self, s: String) -> StrRef {
+        let id = self.entries.len();
+        self.entries.push(s);
+        self.scope.mint(id)
+    }
+
+    /// Makes every pending entry resolvable.
+    pub fn publish(&mut self) {
+        self.visible = self.entries.len();
+    }
+
+    /// Resolves a handle to its published text. Refused for foreign owner,
+    /// stale revision, or a pending (unpublished) entry.
+    pub fn resolve(&self, r: StrRef) -> Result<&str, RemapError> {
+        let idx = self.scope.remap(r, self.visible)?;
+        Ok(&self.entries[idx])
+    }
+
+    /// Checked remap of a handle to the index stored in SIR. Accepts pending
+    /// entries, because the index is what the program will contain once
+    /// published.
+    pub fn index_of(&self, r: StrRef) -> Result<usize, RemapError> {
+        self.scope.remap(r, self.entries.len())
+    }
+
+    /// Boundary: mints a handle for an index read back from SIR. Pending
+    /// entries are adoptable (the index is what the program will contain);
+    /// only text reads through `resolve` / `resolve_index` require publication.
+    pub fn adopt(&self, index: usize) -> Result<StrRef, RemapError> {
+        if index >= self.entries.len() {
+            return Err(RemapError::OutOfRange {
+                index,
+                len: self.entries.len(),
+            });
+        }
+        Ok(self.scope.mint(index))
+    }
+
+    /// Boundary read: SIR index to published text (refused while pending).
+    pub fn resolve_index(&self, index: usize) -> Result<&str, RemapError> {
+        let r = self.adopt(index)?;
+        self.resolve(r)
+    }
+
+    /// SIR snapshot of every entry (pending included), leaving the pool intact.
+    /// The pool itself is not `Clone`: a copy would share the owner token and
+    /// diverge silently.
+    pub fn snapshot(&self) -> Vec<String> {
+        self.entries.clone()
+    }
+
+    /// Seals the pool into the SIR representation.
+    pub fn into_vec(mut self) -> Vec<String> {
+        self.publish();
+        self.entries
+    }
+}
+
 // Manual impls: derives would require `K: Clone` etc., which the markers lack.
 impl<K> Clone for Id<K> {
     fn clone(&self) -> Self {

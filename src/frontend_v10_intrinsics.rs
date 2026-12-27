@@ -315,7 +315,7 @@ impl SinglePassCompiler {
                     "is_zero_alloc" => ComptimeVal::Bool(m::sir_fn_is_zero_alloc_transitive(&n, &self.funcs)),
                     "is_pure_fn" => ComptimeVal::Bool(f.is_pure),
                     _ => {
-                        let p = CompiledProgram { funcs: self.funcs.clone(), strings: self.strings.clone(), structs: self.structs.clone(), enums: self.enums.clone(), report: self.report.clone() };
+                        let p = CompiledProgram { funcs: self.funcs.clone(), strings: self.strings.snapshot(), structs: self.structs.clone(), enums: self.enums.clone(), report: self.report.clone() };
                         let size = crate::codegen_x86_64::CodegenX86_64::measure_frontend_function_code_size(&p, &self.cpu, &n).ok_or_else(|| Self::mega_error("E0404", "cannot measure function", span))?;
                         ComptimeVal::Int(size as i64)
                     }

@@ -184,3 +184,57 @@ fn many_locals_across_scopes_keep_checked_indices_in_range() {
     assert!(main.locals.len() >= 41, "expected >= 41 locals, got {}", main.locals.len());
     VerifiedRevision::new(program).expect("all slot indices in range");
 }
+
+// ---- S3b: string-pool owner (public API) ----
+
+use golda::typed_ids::StringPool;
+
+#[test]
+fn pool_intern_dedups_and_resolves_only_published_text() {
+    let mut pool = StringPool::new();
+    let a = pool.intern("alpha".into());
+    let b = pool.intern("alpha".into());
+    assert_eq!(a, b);
+    assert_eq!(pool.len(), 1);
+    assert_eq!(pool.resolve(a).unwrap(), "alpha");
+    assert_eq!(pool.snapshot(), vec!["alpha".to_string()]);
+}
+
+#[test]
+fn pool_pending_push_is_not_deduplicated_and_publishes_in_order() {
+    let mut pool = StringPool::new();
+    let first = pool.intern("x".into());
+    let dup = pool.push_pending("x".into());
+    assert_ne!(first, dup, "push_pending appends without dedup, as the program pool always did");
+    assert_eq!(pool.index_of(dup).unwrap(), 1);
+    assert!(pool.resolve(dup).is_err(), "pending entry is invisible to text reads");
+    pool.publish();
+    assert_eq!(pool.resolve(dup).unwrap(), "x");
+    assert_eq!(pool.into_vec(), vec!["x".to_string(), "x".to_string()]);
+}
+
+#[test]
+fn pool_foreign_handle_refused_with_e0920() {
+    let mut mine = StringPool::new();
+    let theirs = StringPool::new();
+    let r = mine.intern("m".into());
+    let err = theirs.index_of(r).unwrap_err();
+    assert_eq!(err.code(), "E0920");
+}
+
+#[test]
+fn pool_index_beyond_entries_refused_with_e0922_on_boundary() {
+    let pool = StringPool::from_published(vec!["only".into()]);
+    let err = pool.adopt(3).unwrap_err();
+    assert_eq!(err.code(), "E0922");
+    assert_eq!(pool.resolve_index(0).unwrap(), "only");
+}
+
+#[test]
+fn pool_from_published_round_trips_sir_vector() {
+    let sir = vec!["a".to_string(), "b".to_string(), "a".to_string()];
+    let pool = StringPool::from_published(sir.clone());
+    assert_eq!(pool.len(), 3);
+    assert_eq!(pool.snapshot(), sir);
+    assert_eq!(pool.into_vec(), sir);
+}

@@ -2083,6 +2083,18 @@ pub fn check_function_capsule(w: &FunctionCapsuleWitness) -> CapsuleVerdict {
         let b_vm = bvm.replay_record(&w.function, &case.arguments, case.fuel, &mut scratch);
         let c_tree = evaluate_observed(&w.candidate, &w.function, &case.arguments, &mut { case.fuel });
         let c_vm = cvm.replay_record(&w.function, &case.arguments, case.fuel, &mut scratch);
+        // Engine *capability* asymmetry is inconclusive, not disagreement:
+        // the tree oracle caps recursion depth (ResourceLimit) and each
+        // engine meters fuel at its own rate, so a deeply recursive case
+        // can be definitive for one engine and resource-limited for the
+        // other on the *same* program (baseline included). Only two
+        // definitive-but-different records are an engine disagreement.
+        let limited = |r: &crate::reference_eval::ExecutionRecord| {
+            matches!(r.outcome, Err(crate::reference_eval::EvalError::ResourceLimit | crate::reference_eval::EvalError::Fuel))
+        };
+        if limited(&b_tree) || limited(&b_vm) || limited(&c_tree) || limited(&c_vm) {
+            return CapsuleVerdict::Deny(CD::CaseInconclusive { case: i });
+        }
         if b_tree != b_vm || c_tree != c_vm {
             return CapsuleVerdict::Deny(CD::EngineDisagreement { case: i });
         }
