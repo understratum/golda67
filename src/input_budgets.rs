@@ -7,8 +7,33 @@
 use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::diag::Diagnostic;
+use crate::span::Span;
 
 pub const MIB: u64 = 1024 * 1024;
+
+// Phase 3: one budget is shared by the complete frontend invocation.  These
+// are deliberately kept here (rather than beside individual parser or CTFE
+// paths) so nested lexing, macro expansion, type traversal and evaluation
+// cannot accidentally create independent unlimited budgets.
+pub const INVOCATION_MAX_TOKENS: usize = 8_000_000;
+pub const INVOCATION_SOURCE_MAX_BYTES: u64 = 16 * MIB;
+pub const INVOCATION_MAX_AST_NODES: usize = 4_000_000;
+pub const INVOCATION_MAX_NESTING_DEPTH: usize = 512;
+pub const MACRO_EXPANDED_OUTPUT_MAX_BYTES: u64 = 64 * MIB;
+pub const MACRO_CAPTURE_MAX_BYTES: u64 = 64 * MIB;
+pub const CTFE_MAX_WORK_UNITS: usize = 20_000_000;
+pub const REPEAT_CLONE_MAX_BYTES: u64 = 64 * MIB;
+pub const PERFECT_HASH_MAX_KEYS: usize = 100_000;
+pub const PERFECT_HASH_MAX_KEY_BYTES: u64 = 16 * MIB;
+
+/// E0905 is unused by the existing diagnostic numbering (E0904 belongs to the
+/// optimizer and E0910 to dependent terms).  Keep all resource exhaustion on
+/// one stable code so callers can distinguish it from ordinary syntax/semantic
+/// errors, including errors remapped across a macro expansion.
+pub const RESOURCE_DIAGNOSTIC_CODE: &str = "E0905";
 
 // Source and import ingestion. Import depth counts imported edges; the entry
 // module is depth zero. Module count includes the entry module.
@@ -34,6 +59,510 @@ pub const CLI_ARGS_MAX_BYTES: u64 = MIB;
 pub const CPUINFO_MAX_BYTES: u64 = MIB;
 pub const COMPILED_PROGRAM_TIMEOUT_SECS: u64 = 60;
 pub const COMPILED_PROGRAM_OUTPUT_MAX_BYTES: u64 = 16 * MIB;
+
+/// Limits for a single compiler invocation.  The structure is public so
+/// focused tests can inject tiny limits without allocating adversarial input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvocationBudgetLimits {
+    pub source_bytes: u64,
+    pub tokens: usize,
+    pub ast_nodes: usize,
+    pub nesting_depth: usize,
+    pub macro_output_bytes: u64,
+    pub macro_capture_bytes: u64,
+    pub ctfe_work: usize,
+    pub allocation_bytes: u64,
+    pub perfect_hash_keys: usize,
+    pub perfect_hash_key_bytes: u64,
+}
+
+impl Default for InvocationBudgetLimits {
+    fn default() -> Self {
+        Self {
+            source_bytes: INVOCATION_SOURCE_MAX_BYTES,
+            tokens: INVOCATION_MAX_TOKENS,
+            ast_nodes: INVOCATION_MAX_AST_NODES,
+            nesting_depth: INVOCATION_MAX_NESTING_DEPTH,
+            macro_output_bytes: MACRO_EXPANDED_OUTPUT_MAX_BYTES,
+            macro_capture_bytes: MACRO_CAPTURE_MAX_BYTES,
+            ctfe_work: CTFE_MAX_WORK_UNITS,
+            allocation_bytes: REPEAT_CLONE_MAX_BYTES,
+            perfect_hash_keys: PERFECT_HASH_MAX_KEYS,
+            perfect_hash_key_bytes: PERFECT_HASH_MAX_KEY_BYTES,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetErrorKind {
+    SourceBytes,
+    Tokens,
+    AstNodes,
+    NestingDepth,
+    MacroOutputBytes,
+    MacroCaptureBytes,
+    CtfeWork,
+    AllocationBytes,
+    PerfectHashKeys,
+    PerfectHashKeyBytes,
+    ArithmeticOverflow,
+    TypeCycle,
+    AllocationFailed,
+}
+
+/// A checked accounting failure.  It contains no diagnostic span; the lexer or
+/// frontend attaches the current source span when converting it to a
+/// `Diagnostic`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetError {
+    pub kind: BudgetErrorKind,
+    pub message: String,
+}
+
+impl BudgetError {
+    pub fn new(kind: BudgetErrorKind, message: impl Into<String>) -> Self {
+        Self { kind, message: message.into() }
+    }
+
+    pub fn overflow(message: impl Into<String>) -> Self {
+        Self::new(BudgetErrorKind::ArithmeticOverflow, message)
+    }
+
+    pub fn type_cycle(name: &str) -> Self {
+        Self::new(
+            BudgetErrorKind::TypeCycle,
+            format!("cyclic type `{name}` has no finite layout"),
+        )
+    }
+
+    pub fn allocation_failed(message: impl Into<String>) -> Self {
+        Self::new(BudgetErrorKind::AllocationFailed, message)
+    }
+}
+
+/// Convert an accounting failure to the stable resource diagnostic.  Keeping
+/// this conversion in the budget module prevents macro/error-remapping code
+/// from accidentally assigning a different E-code to exhaustion.
+pub fn resource_diagnostic(span: Span, error: &BudgetError) -> Diagnostic {
+    Diagnostic::error(
+        RESOURCE_DIAGNOSTIC_CODE,
+        "compile-time resource budget exceeded",
+        span,
+        error.message.clone(),
+    )
+    .with_fix("reduce the input size, nesting depth, expansion, or compile-time work")
+}
+
+#[derive(Debug)]
+struct BudgetCounters {
+    source_bytes: u64,
+    expanded_bytes: u64,
+    macro_capture_bytes: u64,
+    tokens: usize,
+    ast_nodes: usize,
+    active_nesting: usize,
+    ctfe_work: usize,
+    allocation_bytes: u64,
+    // Once an accounting operation fails, the invocation is poisoned.  This
+    // prevents speculative parser scans which return `Option`/`bool` from
+    // hiding exhaustion and falling back to an unbounded path.
+    failure: Option<BudgetError>,
+}
+
+impl Default for BudgetCounters {
+    fn default() -> Self {
+        Self {
+            source_bytes: 0,
+            expanded_bytes: 0,
+            macro_capture_bytes: 0,
+            tokens: 0,
+            ast_nodes: 0,
+            active_nesting: 0,
+            ctfe_work: 0,
+            allocation_bytes: 0,
+            failure: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct BudgetState {
+    limits: InvocationBudgetLimits,
+    counters: Mutex<BudgetCounters>,
+}
+
+/// Shareable, invocation-scoped accounting state.  Clones refer to the same
+/// counters; in particular, cloning a lexer does not reset a nested expansion
+/// or evaluator budget.  A mutex is used instead of thread-local state so two
+/// frontend workers cannot accidentally share (or independently reset) a
+/// invocation budget.
+#[derive(Debug, Clone)]
+pub struct InvocationBudget {
+    state: Arc<BudgetState>,
+}
+
+impl Default for InvocationBudget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InvocationBudget {
+    pub fn new() -> Self {
+        Self::with_limits(InvocationBudgetLimits::default())
+    }
+
+    pub fn with_limits(limits: InvocationBudgetLimits) -> Self {
+        Self {
+            state: Arc::new(BudgetState {
+                limits,
+                counters: Mutex::new(BudgetCounters::default()),
+            }),
+        }
+    }
+
+    pub fn limits(&self) -> InvocationBudgetLimits {
+        self.state.limits
+    }
+
+    fn lock_counters(&self) -> MutexGuard<'_, BudgetCounters> {
+        // A panic in unrelated compiler code must not turn a later resource
+        // diagnostic into a second panic.  The counters remain usable after
+        // poisoning; all updates below are checked.
+        self.state.counters.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn charge_usize(
+        &self,
+        kind: BudgetErrorKind,
+        current: &mut usize,
+        amount: usize,
+        limit: usize,
+        what: &str,
+    ) -> Result<(), BudgetError> {
+        let next = current.checked_add(amount).ok_or_else(|| {
+            BudgetError::overflow(format!("{what} counter overflow"))
+        })?;
+        if next > limit {
+            return Err(BudgetError::new(
+                kind,
+                format!("{what} exceeds the {limit} limit"),
+            ));
+        }
+        *current = next;
+        Ok(())
+    }
+
+    fn charge_u64(
+        &self,
+        kind: BudgetErrorKind,
+        current: &mut u64,
+        amount: u64,
+        limit: u64,
+        what: &str,
+    ) -> Result<(), BudgetError> {
+        let next = current.checked_add(amount).ok_or_else(|| {
+            BudgetError::overflow(format!("{what} counter overflow"))
+        })?;
+        if next > limit {
+            return Err(BudgetError::new(
+                kind,
+                format!("{what} exceeds the {limit} byte limit"),
+            ));
+        }
+        *current = next;
+        Ok(())
+    }
+
+    /// Poison the invocation with the first resource failure.  Diagnostics
+    /// created directly by a parser check (rather than by a charging helper)
+    /// use this path as well, so speculative `Option`/`bool` scans cannot hide
+    /// exhaustion by discarding the returned diagnostic.
+    pub fn record_failure(&self, error: BudgetError) {
+        let mut counters = self.lock_counters();
+        if counters.failure.is_none() {
+            counters.failure = Some(error);
+        }
+    }
+
+    /// Convert and record a resource failure at the point where the current
+    /// source span is known.  Charging helpers already record their own error;
+    /// recording an identical first failure again is intentionally idempotent.
+    pub fn resource_diagnostic(&self, span: Span, error: &BudgetError) -> Diagnostic {
+        // The first resource failure is the invocation's authoritative error.
+        // A speculative fallback may observe a later failure while unwinding,
+        // but must not replace the original diagnostic or succeed afterward.
+        let error = self.failure().unwrap_or_else(|| error.clone());
+        self.record_failure(error.clone());
+        resource_diagnostic(span, &error)
+    }
+
+    fn record_result<T>(&self, result: &Result<T, BudgetError>) {
+        if let Err(error) = result {
+            self.record_failure(error.clone());
+        }
+    }
+
+    /// Return the first resource-accounting failure, if any.  Clones of an
+    /// invocation budget observe the same failure.
+    pub fn failure(&self) -> Option<BudgetError> {
+        self.lock_counters().failure.clone()
+    }
+
+    /// Fail closed at invocation boundaries, including paths which use
+    /// speculative `Option`/`bool` scanners internally.
+    pub fn ensure_ok(&self) -> Result<(), BudgetError> {
+        match self.failure() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Check that a source buffer fits without charging it.  Diagnostic
+    /// wrappers use this before cloning a source into `SourceFile`; the lexer
+    /// remains responsible for the one actual source-byte charge.
+    pub fn ensure_source_capacity(&self, amount: usize) -> Result<(), BudgetError> {
+        self.ensure_ok()?;
+        let result = (|| {
+            let amount = u64::try_from(amount)
+                .map_err(|_| BudgetError::overflow("source byte count does not fit u64"))?;
+            let counters = self.lock_counters();
+            if let Some(error) = &counters.failure {
+                return Err(error.clone());
+            }
+            let next = counters.source_bytes.checked_add(amount).ok_or_else(|| {
+                BudgetError::overflow("source input byte counter overflow")
+            })?;
+            if next > self.state.limits.source_bytes {
+                return Err(BudgetError::new(
+                    BudgetErrorKind::SourceBytes,
+                    format!("source input exceeds the {} byte limit", self.state.limits.source_bytes),
+                ));
+            }
+            Ok(())
+        })();
+        self.record_result(&result);
+        result
+    }
+
+    pub fn charge_source_bytes(&self, amount: usize) -> Result<(), BudgetError> {
+        self.ensure_ok()?;
+        let result = (|| {
+            let amount = u64::try_from(amount)
+                .map_err(|_| BudgetError::overflow("source byte count does not fit u64"))?;
+            let mut counters = self.lock_counters();
+            if let Some(error) = &counters.failure {
+                return Err(error.clone());
+            }
+            self.charge_u64(
+                BudgetErrorKind::SourceBytes,
+                &mut counters.source_bytes,
+                amount,
+                self.state.limits.source_bytes,
+                "source input",
+            )
+        })();
+        self.record_result(&result);
+        result
+    }
+
+    pub fn charge_expanded_bytes(&self, amount: usize) -> Result<(), BudgetError> {
+        self.ensure_ok()?;
+        let result = (|| {
+            let amount = u64::try_from(amount)
+                .map_err(|_| BudgetError::overflow("expanded byte count does not fit u64"))?;
+            let mut counters = self.lock_counters();
+            if let Some(error) = &counters.failure {
+                return Err(error.clone());
+            }
+            self.charge_u64(
+                BudgetErrorKind::MacroOutputBytes,
+                &mut counters.expanded_bytes,
+                amount,
+                self.state.limits.macro_output_bytes,
+                "macro expanded output",
+            )
+        })();
+        self.record_result(&result);
+        result
+    }
+
+    pub fn charge_macro_capture_bytes(&self, amount: usize) -> Result<(), BudgetError> {
+        self.ensure_ok()?;
+        let result = (|| {
+            let amount = u64::try_from(amount)
+                .map_err(|_| BudgetError::overflow("macro capture byte count does not fit u64"))?;
+            let mut counters = self.lock_counters();
+            if let Some(error) = &counters.failure {
+                return Err(error.clone());
+            }
+            self.charge_u64(
+                BudgetErrorKind::MacroCaptureBytes,
+                &mut counters.macro_capture_bytes,
+                amount,
+                self.state.limits.macro_capture_bytes,
+                "captured macro source",
+            )
+        })();
+        self.record_result(&result);
+        result
+    }
+
+    pub fn charge_tokens(&self, amount: usize) -> Result<(), BudgetError> {
+        self.ensure_ok()?;
+        let result = (|| {
+            let mut counters = self.lock_counters();
+            if let Some(error) = &counters.failure {
+                return Err(error.clone());
+            }
+            self.charge_usize(
+                BudgetErrorKind::Tokens,
+                &mut counters.tokens,
+                amount,
+                self.state.limits.tokens,
+                "token count",
+            )
+        })();
+        self.record_result(&result);
+        result
+    }
+
+    /// AST nodes and type traversals deliberately share one counter.
+    pub fn charge_ast_node(&self) -> Result<(), BudgetError> {
+        self.charge_ast_nodes(1)
+    }
+
+    pub fn charge_ast_nodes(&self, amount: usize) -> Result<(), BudgetError> {
+        self.ensure_ok()?;
+        let result = (|| {
+            let mut counters = self.lock_counters();
+            if let Some(error) = &counters.failure {
+                return Err(error.clone());
+            }
+            self.charge_usize(
+                BudgetErrorKind::AstNodes,
+                &mut counters.ast_nodes,
+                amount,
+                self.state.limits.ast_nodes,
+                "AST node/type traversal count",
+            )
+        })();
+        self.record_result(&result);
+        result
+    }
+
+    pub fn charge_ctfe_work(&self, amount: usize) -> Result<(), BudgetError> {
+        self.ensure_ok()?;
+        let result = (|| {
+            let mut counters = self.lock_counters();
+            if let Some(error) = &counters.failure {
+                return Err(error.clone());
+            }
+            self.charge_usize(
+                BudgetErrorKind::CtfeWork,
+                &mut counters.ctfe_work,
+                amount,
+                self.state.limits.ctfe_work,
+                "CTFE work",
+            )
+        })();
+        self.record_result(&result);
+        result
+    }
+
+    /// Charge a repeat/clone before its vector or cloned payload is allocated.
+    pub fn charge_allocation(&self, elements: usize, element_bytes: usize) -> Result<(), BudgetError> {
+        self.ensure_ok()?;
+        let result = (|| {
+            // Even a zero-sized element has a vector slot and clone/drop
+            // work.  Account for at least one byte per element so a huge
+            // zero-sized repeat cannot turn a zero byte product into an
+            // unbounded allocation.
+            let bytes = elements.checked_mul(element_bytes.max(1)).ok_or_else(|| {
+                BudgetError::overflow("repeat/clone byte count overflow")
+            })?;
+            self.charge_allocation_bytes(bytes)
+        })();
+        self.record_result(&result);
+        result
+    }
+
+    pub fn charge_allocation_bytes(&self, amount: usize) -> Result<(), BudgetError> {
+        self.ensure_ok()?;
+        let result = (|| {
+            let amount = u64::try_from(amount)
+                .map_err(|_| BudgetError::overflow("allocation byte count does not fit u64"))?;
+            let mut counters = self.lock_counters();
+            if let Some(error) = &counters.failure {
+                return Err(error.clone());
+            }
+            self.charge_u64(
+                BudgetErrorKind::AllocationBytes,
+                &mut counters.allocation_bytes,
+                amount,
+                self.state.limits.allocation_bytes,
+                "repeat/clone allocation",
+            )
+        })();
+        self.record_result(&result);
+        result
+    }
+
+    pub fn enter_nesting(&self) -> Result<NestingGuard, BudgetError> {
+        self.ensure_ok()?;
+        let result = (|| {
+            let mut counters = self.lock_counters();
+            if let Some(error) = &counters.failure {
+                return Err(error.clone());
+            }
+            let next = counters.active_nesting.checked_add(1).ok_or_else(|| {
+                BudgetError::overflow("nesting depth counter overflow")
+            })?;
+            if next > self.state.limits.nesting_depth {
+                return Err(BudgetError::new(
+                    BudgetErrorKind::NestingDepth,
+                    format!("nesting depth exceeds the {} limit", self.state.limits.nesting_depth),
+                ));
+            }
+            counters.active_nesting = next;
+            Ok(NestingGuard { budget: self.clone() })
+        })();
+        self.record_result(&result);
+        result
+    }
+
+    fn leave_nesting(&self) {
+        let mut counters = self.lock_counters();
+        counters.active_nesting = counters.active_nesting.saturating_sub(1);
+    }
+
+    pub fn snapshot(&self) -> (u64, u64, u64, usize, usize, usize, usize, u64) {
+        let c = self.lock_counters();
+        (
+            c.source_bytes,
+            c.expanded_bytes,
+            c.macro_capture_bytes,
+            c.tokens,
+            c.ast_nodes,
+            c.active_nesting,
+            c.ctfe_work,
+            c.allocation_bytes,
+        )
+    }
+}
+
+/// RAII guard for recursive parser/type traversal.  Dropping it on every error
+/// path prevents a rejected invocation from leaving a stale active depth.
+#[derive(Debug)]
+pub struct NestingGuard {
+    budget: InvocationBudget,
+}
+
+impl Drop for NestingGuard {
+    fn drop(&mut self) {
+        self.budget.leave_nesting();
+    }
+}
 
 #[derive(Debug)]
 pub enum ReadError {

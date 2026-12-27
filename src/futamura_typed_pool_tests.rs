@@ -66,7 +66,7 @@ fn foreign_pool_handle_is_refused_on_the_futamura_emission_path() {
 #[should_panic(expected = "E0922")]
 fn out_of_range_sir_string_index_is_refused_when_recording_scalar_facts() {
     let pool = StringPool::new();
-    let mut env = MixEnv::default();
+    let mut env = MixEnv::new(Rc::new(SlotTable::new(4)));
     // SIR carries index 99 but the pool has no entries: a checked-remap
     // refusal (E0922) at the boundary, not a silent dangling reference.
     record_scalar_fact(0, &SirExpr::StrId(99), &mut env, &pool);
@@ -77,9 +77,62 @@ fn recorded_scalar_fact_resolves_back_to_the_same_sir_index() {
     let mut pool = StringPool::new();
     let r = pool.intern("kept".into());
     let idx = pool.index_of(r).unwrap();
-    let mut env = MixEnv::default();
+    let mut env = MixEnv::new(Rc::new(SlotTable::new(4)));
     record_scalar_fact(3, &SirExpr::StrId(idx), &mut env, &pool);
-    let got = env.strs.get(&3).copied().expect("fact recorded");
+    let got = env.str_of(3).expect("fact recorded");
     assert_eq!(pool.index_of(got).unwrap(), idx);
     assert_eq!(pool.resolve(got).unwrap(), "kept");
+}
+
+// ---- S5: MixEnv boundary ----
+
+#[test]
+fn mixenv_reads_outside_the_table_are_absent_not_errors() {
+    let env = MixEnv::new(Rc::new(SlotTable::new(2)));
+    assert_eq!(env.int(7), None);
+    assert!(!env.has_arr(7));
+    assert_eq!(env.str_of(9), None);
+}
+
+#[test]
+#[should_panic(expected = "E0922")]
+fn mixenv_write_outside_the_table_is_refused_with_e0922() {
+    let mut env = MixEnv::new(Rc::new(SlotTable::new(2)));
+    env.set_int(5, 1);
+}
+
+#[test]
+fn mixenv_forks_share_one_table_and_keep_independent_facts() {
+    let mut parent = MixEnv::new(Rc::new(SlotTable::new(3)));
+    parent.set_int(1, 10);
+    let mut child = parent.clone();
+    child.set_int(1, 20);
+    child.set_bool(2, true);
+    assert_eq!(parent.int(1), Some(10), "fork writes must not leak into the parent");
+    assert_eq!(child.int(1), Some(20));
+    assert_eq!(parent.bool_of(2), None);
+    assert_eq!(child.bool_of(2), Some(true));
+    let mut keys = child.int_slots();
+    keys.sort();
+    assert_eq!(keys, vec![1]);
+}
+
+#[test]
+fn mixenv_keys_egress_to_sir_indices_and_invalidate_removes_all_kinds() {
+    let mut env = MixEnv::new(Rc::new(SlotTable::new(4)));
+    env.set_int(2, 5);
+    env.set_arr(2, vec![1, 2]);
+    env.invalidate(2);
+    assert_eq!(env.int(2), None);
+    assert!(!env.has_arr(2));
+    env.set_int(3, 9);
+    assert_eq!(env.int_slots(), vec![3]);
+}
+
+#[test]
+fn mixenv_foreign_table_handle_is_refused_with_e0920() {
+    let other = SlotTable::new(4);
+    let foreign = other.adopt(1).unwrap();
+    let env = MixEnv::new(Rc::new(SlotTable::new(4)));
+    assert_eq!(env.table.index_of(foreign).unwrap_err().code(), "E0920");
 }

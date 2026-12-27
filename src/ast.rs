@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+
+use crate::input_budgets::{BudgetError, InvocationBudget};
 use crate::span::Span;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -387,42 +390,58 @@ impl Type {
         )
     }
 
-    pub fn bit_size(&self, structs: &[StructDef]) -> usize {
-        match self {
-            Type::BitInt { bits, .. } => *bits as usize,
-            Type::Bool => 1,
-            Type::F32 => 32,
-            Type::Int(_)
-            | Type::Float(_)
-            | Type::OwnedBuf
-            | Type::MappedPages
-            | Type::ScopedFutexWord
-            | Type::ScopedFutexParticipant
-            | Type::DmaBuf
-            | Type::DmaInFlight
-            | Type::DeviceCap(_)
-            | Type::IrqCap(_)
-            | Type::Chan(..)
-            | Type::Enum(_) => 64,
-            Type::I64x4 | Type::F64x4 => 256,
-            Type::AbiWord {..}|Type::Sret(_) => 64,
-            Type::Str | Type::Slice { .. } | Type::Ref(_) => 128,
-            Type::Void => 0,
-            Type::Array(elem, len) => elem.byte_size(structs) * 8 * len,
-            Type::Future(inner, _) => inner.bit_size(structs),
-            Type::Struct(_name) => self.byte_size(structs) * 8,
+    /// Checked layout traversal used by the frontend.  The active struct-name
+    /// set is a recursion stack (not a global visited set), so repeated lawful
+    /// references to the same struct remain valid while true cycles are
+    /// rejected.  Every recursive step consumes the invocation's shared node
+    /// and nesting budgets.
+    pub fn checked_byte_size(
+        &self,
+        structs: &[StructDef],
+        budget: &InvocationBudget,
+    ) -> Result<usize, BudgetError> {
+        let mut active = HashSet::new();
+        let result = self.byte_size_inner(structs, budget, &mut active).and_then(|size| {
+            let size_u64 = u64::try_from(size)
+                .map_err(|_| BudgetError::overflow("type byte size does not fit u64"))?;
+            if size_u64 > budget.limits().allocation_bytes {
+                return Err(BudgetError::new(
+                    crate::input_budgets::BudgetErrorKind::AllocationBytes,
+                    format!("type layout exceeds the {} byte allocation limit", budget.limits().allocation_bytes),
+                ));
+            }
+            Ok(size)
+        });
+        if let Err(error) = &result {
+            budget.record_failure(error.clone());
         }
+        result
     }
 
-    pub fn byte_size(&self, structs: &[StructDef]) -> usize {
+    pub fn byte_size_with_budget(
+        &self,
+        structs: &[StructDef],
+        budget: &InvocationBudget,
+    ) -> Result<usize, BudgetError> {
+        self.checked_byte_size(structs, budget)
+    }
+
+    fn byte_size_inner(
+        &self,
+        structs: &[StructDef],
+        budget: &InvocationBudget,
+        active: &mut HashSet<String>,
+    ) -> Result<usize, BudgetError> {
+        budget.charge_ast_node()?;
+        let _nesting = budget.enter_nesting()?;
         match self {
-            Type::BitInt { bits, .. } => match *bits {
+            Type::BitInt { bits, .. } => Ok(match *bits {
                 1..=8 => 1,
                 9..=16 => 2,
                 17..=32 => 4,
                 _ => 8,
-            },
-            Type::F32 => 4,
+            }),
+            Type::F32 => Ok(4),
             Type::Int(_)
             | Type::Float(_)
             | Type::Bool
@@ -435,23 +454,211 @@ impl Type {
             | Type::DeviceCap(_)
             | Type::IrqCap(_)
             | Type::Chan(..)
-            | Type::Enum(_) => 8,
-            Type::I64x4 | Type::F64x4 => 32,
-            Type::AbiWord {..}|Type::Sret(_) => 8,
-            Type::Str | Type::Slice { .. } | Type::Ref(_) => 16, // (ptr, len) fat slice
-            Type::Void => 0,
-            Type::Array(elem, len) => elem.byte_size(structs) * len,
-            Type::Future(inner, _) => inner.byte_size(structs),
-            Type::Struct(name) => structs
-                .iter()
-                .find(|s| s.name == *name)
-                .map(|s| s.fields.iter().map(|(_, t)| t.byte_size(structs)).sum())
-                .unwrap_or(8),
+            | Type::Enum(_) => Ok(8),
+            Type::I64x4 | Type::F64x4 => Ok(32),
+            Type::AbiWord {..}|Type::Sret(_) => Ok(8),
+            Type::Str | Type::Slice { .. } | Type::Ref(_) => Ok(16),
+            Type::Void => Ok(0),
+            Type::Array(elem, len) => {
+                // A zero-sized element still has a length-driven traversal and
+                // clone/work cost.  Bound the count by the same invocation
+                // allocation ceiling rather than allowing a zero byte product
+                // to hide an enormous array.
+                let element = elem.byte_size_inner(structs, budget, active)?;
+                let size = element.checked_mul(*len).ok_or_else(|| {
+                    BudgetError::overflow("array byte-size multiplication overflow")
+                })?;
+                let len_u64 = u64::try_from(*len)
+                    .map_err(|_| BudgetError::overflow("array length does not fit u64"))?;
+                if len_u64 > budget.limits().allocation_bytes {
+                    return Err(BudgetError::new(
+                        crate::input_budgets::BudgetErrorKind::AllocationBytes,
+                        format!("array element count exceeds the {} byte allocation limit", budget.limits().allocation_bytes),
+                    ));
+                }
+                Ok(size)
+            }
+            Type::Future(inner, _) => inner.byte_size_inner(structs, budget, active),
+            Type::Struct(name) => {
+                if active.contains(name) {
+                    return Err(BudgetError::type_cycle(name));
+                }
+                // HashSet insertion clones the nominal name and may grow its
+                // hash table.  Charge both before either allocation; checking
+                // `contains` first keeps lawful repeated references cheap and
+                // reserves true cycles for the ordinary cycle diagnostic.
+                let needed = active.len().checked_add(1).ok_or_else(|| {
+                    BudgetError::overflow("active struct layout set length overflow")
+                })?;
+                let grow = needed.saturating_sub(active.capacity());
+                let slot_bytes = std::mem::size_of::<String>()
+                    .checked_add(std::mem::size_of::<usize>())
+                    .ok_or_else(|| BudgetError::overflow("layout set slot size overflow"))?;
+                budget.charge_allocation(grow, slot_bytes)?;
+                budget.charge_allocation_bytes(name.len())?;
+                active.try_reserve(1).map_err(|_| {
+                    BudgetError::allocation_failed("cannot reserve active struct layout set")
+                })?;
+                active.insert(name.clone());
+                let result = (|| {
+                    let Some(def) = structs.iter().find(|s| s.name == *name) else {
+                        // Preserve the existing internal fallback for an
+                        // unknown nominal name; source-level unknown names are
+                        // rejected before layout is requested.
+                        return Ok(8);
+                    };
+                    let mut total = 0usize;
+                    for (_, field_ty) in &def.fields {
+                        let field = field_ty.byte_size_inner(structs, budget, active)?;
+                        total = total.checked_add(field).ok_or_else(|| {
+                            BudgetError::overflow("struct byte-size addition overflow")
+                        })?;
+                    }
+                    Ok(total)
+                })();
+                active.remove(name);
+                result
+            }
         }
     }
 
+    pub fn checked_bit_size(
+        &self,
+        structs: &[StructDef],
+        budget: &InvocationBudget,
+    ) -> Result<usize, BudgetError> {
+        let mut active = HashSet::new();
+        let result = self.bit_size_inner(structs, budget, &mut active).and_then(|size| {
+            let size_u64 = u64::try_from(size)
+                .map_err(|_| BudgetError::overflow("type bit size does not fit u64"))?;
+            // Compare in bytes without multiplying the injected limit by eight,
+            // which could itself overflow for a caller-supplied limit.
+            let whole_bytes = size_u64 / 8;
+            let remainder = size_u64 % 8;
+            if whole_bytes > budget.limits().allocation_bytes
+                || (whole_bytes == budget.limits().allocation_bytes && remainder != 0)
+            {
+                return Err(BudgetError::new(
+                    crate::input_budgets::BudgetErrorKind::AllocationBytes,
+                    format!("type bit layout exceeds the {} byte allocation limit", budget.limits().allocation_bytes),
+                ));
+            }
+            Ok(size)
+        });
+        if let Err(error) = &result {
+            budget.record_failure(error.clone());
+        }
+        result
+    }
+
+    pub fn bit_size_with_budget(
+        &self,
+        structs: &[StructDef],
+        budget: &InvocationBudget,
+    ) -> Result<usize, BudgetError> {
+        self.checked_bit_size(structs, budget)
+    }
+
+    fn bit_size_inner(
+        &self,
+        structs: &[StructDef],
+        budget: &InvocationBudget,
+        active: &mut HashSet<String>,
+    ) -> Result<usize, BudgetError> {
+        budget.charge_ast_node()?;
+        let _nesting = budget.enter_nesting()?;
+        match self {
+            Type::BitInt { bits, .. } => Ok(*bits as usize),
+            Type::Bool => Ok(1),
+            Type::F32 => Ok(32),
+            Type::Int(_)
+            | Type::Float(_)
+            | Type::OwnedBuf
+            | Type::MappedPages
+            | Type::ScopedFutexWord
+            | Type::ScopedFutexParticipant
+            | Type::DmaBuf
+            | Type::DmaInFlight
+            | Type::DeviceCap(_)
+            | Type::IrqCap(_)
+            | Type::Chan(..)
+            | Type::Enum(_) => Ok(64),
+            Type::I64x4 | Type::F64x4 => Ok(256),
+            Type::AbiWord {..}|Type::Sret(_) => Ok(64),
+            Type::Str | Type::Slice { .. } | Type::Ref(_) => Ok(128),
+            Type::Void => Ok(0),
+            Type::Array(elem, len) => {
+                // Keep the physical-layout semantics of the original method:
+                // array elements are rounded to whole bytes before multiplication.
+                let element_bytes = elem.byte_size_inner(structs, budget, active)?;
+                let size = element_bytes
+                    .checked_mul(8)
+                    .and_then(|bits| bits.checked_mul(*len))
+                    .ok_or_else(|| BudgetError::overflow("array bit-size multiplication overflow"))?;
+                let len_u64 = u64::try_from(*len)
+                    .map_err(|_| BudgetError::overflow("array length does not fit u64"))?;
+                if len_u64 > budget.limits().allocation_bytes {
+                    return Err(BudgetError::new(
+                        crate::input_budgets::BudgetErrorKind::AllocationBytes,
+                        format!("array element count exceeds the {} byte allocation limit", budget.limits().allocation_bytes),
+                    ));
+                }
+                Ok(size)
+            }
+            Type::Future(inner, _) => inner.bit_size_inner(structs, budget, active),
+            Type::Struct(_) => self
+                .byte_size_inner(structs, budget, active)
+                .and_then(|bytes| {
+                    bytes.checked_mul(8).ok_or_else(|| {
+                        BudgetError::overflow("struct bit-size multiplication overflow")
+                    })
+                }),
+        }
+    }
+
+    pub fn checked_qword_size(
+        &self,
+        structs: &[StructDef],
+        budget: &InvocationBudget,
+    ) -> Result<usize, BudgetError> {
+        let result = self
+            .checked_byte_size(structs, budget)
+            .and_then(|bytes| {
+                bytes
+                    .checked_add(7)
+                    .map(|bytes| bytes / 8)
+                    .ok_or_else(|| BudgetError::overflow("qword-size rounding overflow"))
+            });
+        if let Err(error) = &result {
+            budget.record_failure(error.clone());
+        }
+        result
+    }
+
+    pub fn qword_size_with_budget(
+        &self,
+        structs: &[StructDef],
+        budget: &InvocationBudget,
+    ) -> Result<usize, BudgetError> {
+        self.checked_qword_size(structs, budget)
+    }
+
+    // Compatibility entry points for already validated internal SIR layouts.
+    // New frontend code must use the checked methods above so failures become
+    // E0905 diagnostics rather than a numeric fallback.
+    pub fn bit_size(&self, structs: &[StructDef]) -> usize {
+        self.checked_bit_size(structs, &InvocationBudget::new())
+            .unwrap_or(usize::MAX)
+    }
+
+    pub fn byte_size(&self, structs: &[StructDef]) -> usize {
+        self.checked_byte_size(structs, &InvocationBudget::new())
+            .unwrap_or(usize::MAX)
+    }
+
     pub fn qword_size(&self, structs: &[StructDef]) -> usize {
-        (self.byte_size(structs) + 7) / 8
+        self.checked_qword_size(structs, &InvocationBudget::new())
+            .unwrap_or(usize::MAX)
     }
 
     pub fn display(&self) -> String {
@@ -588,38 +795,276 @@ pub enum ComptimeVal {
 }
 
 impl ComptimeVal {
-    pub fn to_type(&self) -> Type {
-        match self {
-            ComptimeVal::Int(v) => Type::Int(Interval::exact(*v)),
-            ComptimeVal::FloatBits(_) => Type::Float(0),
-            ComptimeVal::Bool(_) => Type::Bool,
-            ComptimeVal::Str(_) => Type::Str,
-            ComptimeVal::Array(items) => {
-                let inner = items.first().map(|x| x.to_type()).unwrap_or_else(Type::int);
-                // Generalize element type if array of ints has varied values
-                let generalized = if matches!(inner, Type::Int(_)) {
-                    let mut lo = i128::MAX;
-                    let mut hi = i128::MIN;
-                    for it in items {
-                        if let ComptimeVal::Int(v) = it {
-                            lo = lo.min(*v as i128);
-                            hi = hi.max(*v as i128);
+    /// Number of bytes owned by a value and its descendants, including the
+    /// inline `ComptimeVal` slots and heap-backed strings/vectors.  The
+    /// traversal is iterative and pre-charges each child before growing the
+    /// worklist, so a hostile value cannot cause an unbounded stack or worklist.
+    pub fn checked_allocation_size(
+        &self,
+        budget: &InvocationBudget,
+    ) -> Result<usize, BudgetError> {
+        let result = (|| {
+            budget.ensure_ok()?;
+            if budget.limits().nesting_depth == 0 {
+                return Err(BudgetError::new(
+                    crate::input_budgets::BudgetErrorKind::NestingDepth,
+                    "comptime value nesting exceeds the 0 limit",
+                ));
+            }
+            // Do not allocate the worklist before the invocation has accepted
+            // the traversal.  The worklist is temporary storage, so its slots
+            // are charged separately from the eventual cloned value graph.
+            budget.charge_ast_node()?;
+            let worklist_slot_bytes = std::mem::size_of::<(&ComptimeVal, usize)>();
+            budget.charge_allocation(1, worklist_slot_bytes)?;
+            let mut pending = Vec::new();
+            pending.try_reserve_exact(1).map_err(|_| {
+                BudgetError::allocation_failed("cannot reserve comptime value worklist")
+            })?;
+            // Depth one is the root, matching parser/type nesting guards.
+            pending.push((self, 1usize));
+            let mut total = 0usize;
+            while let Some((value, depth)) = pending.pop() {
+                if depth > budget.limits().nesting_depth {
+                    return Err(BudgetError::new(
+                        crate::input_budgets::BudgetErrorKind::NestingDepth,
+                        format!("comptime value nesting exceeds the {} limit", budget.limits().nesting_depth),
+                    ));
+                }
+                total = total.checked_add(std::mem::size_of::<ComptimeVal>()).ok_or_else(|| {
+                    BudgetError::overflow("comptime value byte-size addition overflow")
+                })?;
+                match value {
+                    ComptimeVal::Str(text) => {
+                        total = total.checked_add(text.len()).ok_or_else(|| {
+                            BudgetError::overflow("comptime string byte-size addition overflow")
+                        })?;
+                    }
+                    ComptimeVal::Array(items) => {
+                        if items.is_empty() {
+                            continue;
+                        }
+                        let next = depth.checked_add(1).ok_or_else(|| {
+                            BudgetError::overflow("comptime value depth overflow")
+                        })?;
+                        if next > budget.limits().nesting_depth {
+                            return Err(BudgetError::new(
+                                crate::input_budgets::BudgetErrorKind::NestingDepth,
+                                format!("comptime value nesting exceeds the {} limit", budget.limits().nesting_depth),
+                            ));
+                        }
+                        budget.charge_ast_nodes(items.len())?;
+                        budget.charge_allocation(items.len(), worklist_slot_bytes)?;
+                        pending.try_reserve_exact(items.len()).map_err(|_| {
+                            BudgetError::allocation_failed("cannot reserve comptime value worklist")
+                        })?;
+                        for item in items {
+                            pending.push((item, next));
                         }
                     }
-                    if lo <= hi {
-                        Type::Int(Interval::range(lo, hi))
-                    } else {
-                        Type::int()
+                    ComptimeVal::Struct(name, fields) => {
+                        total = total.checked_add(name.len()).ok_or_else(|| {
+                            BudgetError::overflow("comptime struct name byte-size overflow")
+                        })?;
+                        if fields.is_empty() {
+                            continue;
+                        }
+                        let next = depth.checked_add(1).ok_or_else(|| {
+                            BudgetError::overflow("comptime value depth overflow")
+                        })?;
+                        if next > budget.limits().nesting_depth {
+                            return Err(BudgetError::new(
+                                crate::input_budgets::BudgetErrorKind::NestingDepth,
+                                format!("comptime value nesting exceeds the {} limit", budget.limits().nesting_depth),
+                            ));
+                        }
+                        // Charge the field traversal before reading any field
+                        // names.  A hostile slice must not get a free pre-pass
+                        // merely because its values have not been cloned yet.
+                        budget.charge_ast_nodes(fields.len())?;
+                        budget.charge_allocation(fields.len(), worklist_slot_bytes)?;
+                        let mut field_name_bytes = 0usize;
+                        for (field_name, _) in fields {
+                            field_name_bytes = field_name_bytes.checked_add(field_name.len()).ok_or_else(|| {
+                                BudgetError::overflow("comptime field-name byte-size overflow")
+                            })?;
+                        }
+                        total = total.checked_add(field_name_bytes).ok_or_else(|| {
+                            BudgetError::overflow("comptime field-name byte-size overflow")
+                        })?;
+                        pending.try_reserve_exact(fields.len()).map_err(|_| {
+                            BudgetError::allocation_failed("cannot reserve comptime struct worklist")
+                        })?;
+                        for (_, item) in fields {
+                            pending.push((item, next));
+                        }
                     }
-                } else {
-                    inner
-                };
-                Type::Array(Box::new(generalized), items.len())
+                    ComptimeVal::Int(_)
+                    | ComptimeVal::FloatBits(_)
+                    | ComptimeVal::Bool(_)
+                    | ComptimeVal::Void => {}
+                }
             }
-            ComptimeVal::Struct(name, _) => Type::Struct(name.clone()),
-            ComptimeVal::Void => Type::Void,
+            Ok(total)
+        })();
+        if let Err(error) = &result {
+            budget.record_failure(error.clone());
         }
+        result
     }
+
+    /// Derive a value's type only after charging the complete owned graph.
+    /// The iterative worklists and resulting `Type` boxes are charged as they
+    /// grow as well; delegating to the legacy infallible traversal would leave
+    /// a second, unbounded allocation path.
+    pub fn to_type_with_budget(
+        &self,
+        budget: &InvocationBudget,
+    ) -> Result<Type, BudgetError> {
+        let size = self.checked_allocation_size(budget)?;
+        budget.charge_allocation_bytes(size)?;
+        self.to_type_impl(Some(budget))
+    }
+
+    /// Compatibility entry point for already validated values.  Compiler
+    /// paths with invocation budgets must use `to_type_with_budget`.
+    pub fn to_type(&self) -> Type {
+        self.to_type_impl(None)
+            .expect("infallible compatibility type derivation failed")
+    }
+
+    fn reserve_type_vec<T>(
+        values: &mut Vec<T>,
+        additional: usize,
+        budget: Option<&InvocationBudget>,
+    ) -> Result<(), BudgetError> {
+        if additional == 0 {
+            return Ok(());
+        }
+        let result: Result<(), BudgetError> = (|| {
+            let needed = values.len().checked_add(additional).ok_or_else(|| {
+                BudgetError::overflow("type derivation vector length overflow")
+            })?;
+            let grow = needed.saturating_sub(values.capacity());
+            if grow == 0 {
+                return Ok(());
+            }
+            if let Some(budget) = budget {
+                budget.charge_allocation(grow, std::mem::size_of::<T>())?;
+                values.try_reserve_exact(additional).map_err(|_| {
+                    BudgetError::allocation_failed("cannot reserve comptime type worklist")
+                })?;
+            } else {
+                values.reserve(additional);
+            }
+            Ok(())
+        })();
+        if let (Some(budget), Err(error)) = (budget, &result) {
+            budget.record_failure(error.clone());
+        }
+        result
+    }
+
+    fn charge_type_box(
+        budget: Option<&InvocationBudget>,
+    ) -> Result<(), BudgetError> {
+        if let Some(budget) = budget {
+            budget.charge_allocation(1, std::mem::size_of::<Type>())?;
+        }
+        Ok(())
+    }
+
+    fn to_type_impl(
+        &self,
+        budget: Option<&InvocationBudget>,
+    ) -> Result<Type, BudgetError> {
+        // Use an explicit postorder worklist rather than recursive calls.  A
+        // compile-time value can be deeply nested even after its allocation
+        // preflight; deriving its type must not reintroduce call-stack growth.
+        enum Frame<'a> {
+            Visit(&'a ComptimeVal),
+            FinishArray(&'a [ComptimeVal]),
+        }
+
+        let mut frames = Vec::new();
+        Self::reserve_type_vec(&mut frames, 1, budget)?;
+        frames.push(Frame::Visit(self));
+        let mut values = Vec::new();
+        while let Some(frame) = frames.pop() {
+            match frame {
+                Frame::Visit(value) => match value {
+                    ComptimeVal::Int(v) => {
+                        Self::reserve_type_vec(&mut values, 1, budget)?;
+                        values.push(Type::Int(Interval::exact(*v)));
+                    }
+                    ComptimeVal::FloatBits(_) => {
+                        Self::reserve_type_vec(&mut values, 1, budget)?;
+                        values.push(Type::Float(0));
+                    }
+                    ComptimeVal::Bool(_) => {
+                        Self::reserve_type_vec(&mut values, 1, budget)?;
+                        values.push(Type::Bool);
+                    }
+                    ComptimeVal::Str(_) => {
+                        Self::reserve_type_vec(&mut values, 1, budget)?;
+                        values.push(Type::Str);
+                    }
+                    ComptimeVal::Void => {
+                        Self::reserve_type_vec(&mut values, 1, budget)?;
+                        values.push(Type::Void);
+                    }
+                    ComptimeVal::Struct(name, _) => {
+                        if let Some(budget) = budget {
+                            budget.charge_allocation_bytes(name.len())?;
+                        }
+                        Self::reserve_type_vec(&mut values, 1, budget)?;
+                        values.push(Type::Struct(name.clone()));
+                    }
+                    ComptimeVal::Array(items) => {
+                        if let Some(first) = items.first() {
+                            Self::reserve_type_vec(&mut frames, 2, budget)?;
+                            frames.push(Frame::FinishArray(items));
+                            frames.push(Frame::Visit(first));
+                        } else {
+                            Self::charge_type_box(budget)?;
+                            Self::reserve_type_vec(&mut values, 1, budget)?;
+                            values.push(Type::Array(Box::new(Type::int()), 0));
+                        }
+                    }
+                },
+                Frame::FinishArray(items) => {
+                    let inner = values.pop().ok_or_else(|| {
+                        BudgetError::allocation_failed("array type frame has no element type")
+                    })?;
+                    // Generalize element type if array of ints has varied values
+                    let generalized = if matches!(&inner, Type::Int(_)) {
+                        let mut lo = i128::MAX;
+                        let mut hi = i128::MIN;
+                        for it in items {
+                            if let ComptimeVal::Int(v) = it {
+                                lo = lo.min(*v as i128);
+                                hi = hi.max(*v as i128);
+                            }
+                        }
+                        if lo <= hi {
+                            Type::Int(Interval::range(lo, hi))
+                        } else {
+                            Type::int()
+                        }
+                    } else {
+                        inner
+                    };
+                    Self::charge_type_box(budget)?;
+                    Self::reserve_type_vec(&mut values, 1, budget)?;
+                    values.push(Type::Array(Box::new(generalized), items.len()));
+                }
+            }
+        }
+        values.pop().ok_or_else(|| {
+            BudgetError::allocation_failed("comptime value type traversal produced no result")
+        })
+    }
+
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

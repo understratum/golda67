@@ -96,7 +96,7 @@ use frontend::SinglePassCompiler;
 use span::SourceFile;
 use input_budgets::{
     read_string as read_bounded_string, ReadError, GLD_FILE_MAX_BYTES,
-    IMPORT_AGGREGATE_MAX_BYTES, IMPORT_MAX_DEPTH, IMPORT_MAX_MODULES,
+    IMPORT_AGGREGATE_MAX_BYTES, IMPORT_MAX_DEPTH, IMPORT_MAX_MODULES, InvocationBudget,
 };
 
 pub struct BuildArtifact {
@@ -108,6 +108,23 @@ pub struct BuildArtifact {
     /// VerificationStats of the final program, taken from the verified
     /// revision that gated emission (no repeat verification is performed).
     pub verification_stats: sir_verify::VerificationStats,
+}
+
+fn preflight_source_budget(src: &str, budget: &InvocationBudget) -> Result<(), Diagnostic> {
+    budget.ensure_source_capacity(src.len()).map_err(|error| {
+        budget.resource_diagnostic(span::Span::new(0, 0), &error)
+    })
+}
+
+fn preflight_file_source_budget(name: &str, src: &str) -> Result<InvocationBudget, String> {
+    let budget = InvocationBudget::new();
+    preflight_source_budget(src, &budget).map_err(|diagnostic| {
+        // The oversized source must not be cloned just to render its own
+        // resource diagnostic.  Spans are clamped by SourceFile, so an empty
+        // diagnostic view is sufficient for this already-rejected input.
+        diagnostic.render(&SourceFile::new(name.to_string(), ""), true)
+    })?;
+    Ok(budget)
 }
 
 /// Compiles Golda source text into a standalone portable `x86-64` Linux ELF64, Windows PE32+,
@@ -151,6 +168,38 @@ pub fn compile_source_with_options_policy(
     compile_source_with_symbols_policy(src, target, cpu, tier, pgo_weights, false, policy)
 }
 
+pub fn compile_source_with_budget(
+    src: &str,
+    target: TargetOs,
+    budget: InvocationBudget,
+) -> Result<BuildArtifact, Diagnostic> {
+    compile_source_with_options_and_budget(
+        src,
+        target,
+        CpuFeatures::baseline(),
+        OptTier::O2,
+        None,
+        budget,
+    )
+}
+
+/// Compile with an explicitly injected frontend invocation budget.  The
+/// existing options entry point delegates here with a fresh default budget;
+/// callers which need adversarial limits can share one budget across nested
+/// frontend work without changing the public options API.
+pub fn compile_source_with_options_and_budget(
+    src: &str,
+    target: TargetOs,
+    cpu: CpuFeatures,
+    tier: OptTier,
+    pgo_weights: Option<&HashMap<String, u64>>,
+    budget: InvocationBudget,
+) -> Result<BuildArtifact, Diagnostic> {
+    compile_source_with_symbols_and_budget(
+        src, target, cpu, tier, pgo_weights, false, budget,
+    )
+}
+
 pub fn compile_source_with_symbols(
     src: &str,
     target: TargetOs,
@@ -159,7 +208,9 @@ pub fn compile_source_with_symbols(
     pgo_weights: Option<&HashMap<String, u64>>,
     emit_symbols: bool,
 ) -> Result<BuildArtifact, Diagnostic> {
-    compile_source_with_symbols_policy(src, target, cpu, tier, pgo_weights, emit_symbols, trust::Policy::Legacy)
+    compile_source_with_symbols_policy(
+        src, target, cpu, tier, pgo_weights, emit_symbols, trust::Policy::Legacy,
+    )
 }
 
 pub fn compile_source_with_symbols_policy(
@@ -171,10 +222,47 @@ pub fn compile_source_with_symbols_policy(
     emit_symbols: bool,
     policy: trust::Policy,
 ) -> Result<BuildArtifact, Diagnostic> {
+    compile_source_with_symbols_and_budget_policy(
+        src, target, cpu, tier, pgo_weights, emit_symbols, InvocationBudget::new(), policy,
+    )
+}
+
+pub fn compile_source_with_symbols_and_budget(
+    src: &str,
+    target: TargetOs,
+    cpu: CpuFeatures,
+    tier: OptTier,
+    pgo_weights: Option<&HashMap<String, u64>>,
+    emit_symbols: bool,
+    budget: InvocationBudget,
+) -> Result<BuildArtifact, Diagnostic> {
+    compile_source_with_symbols_and_budget_policy(
+        src, target, cpu, tier, pgo_weights, emit_symbols, budget, trust::Policy::Legacy,
+    )
+}
+
+fn compile_source_with_symbols_and_budget_policy(
+    src: &str,
+    target: TargetOs,
+    cpu: CpuFeatures,
+    tier: OptTier,
+    pgo_weights: Option<&HashMap<String, u64>>,
+    emit_symbols: bool,
+    budget: InvocationBudget,
+    policy: trust::Policy,
+) -> Result<BuildArtifact, Diagnostic> {
     let t0 = Instant::now();
-    let mut program =
-        SinglePassCompiler::with_cpu_and_tier(src, target, cpu.clone(), tier).compile_unoptimized()?;
-    let _ = tiers::optimize_program_with_tier_policy(&mut program, tier, &cpu, pgo_weights, policy)?;
+    let mut program = SinglePassCompiler::with_cpu_and_tier_and_budget(
+        src,
+        target,
+        cpu.clone(),
+        tier,
+        budget,
+    )
+    .compile_unoptimized()?;
+    let _ = tiers::optimize_program_with_tier_policy(
+        &mut program, tier, &cpu, pgo_weights, policy,
+    )?;
     let revision=verified::VerifiedRevision::new(program)?;
     let verified=revision.borrowed().for_target(target)?;
     let verification_stats=verified.stats();
@@ -204,11 +292,22 @@ pub fn disassemble_source(
     tier: OptTier,
     filter_fn: Option<&str>,
 ) -> Result<String, Diagnostic> {
-    let mut program = SinglePassCompiler::with_cpu_and_tier(
+    disassemble_source_with_budget(src, cpu, tier, filter_fn, InvocationBudget::new())
+}
+
+pub fn disassemble_source_with_budget(
+    src: &str,
+    cpu: CpuFeatures,
+    tier: OptTier,
+    filter_fn: Option<&str>,
+    budget: InvocationBudget,
+) -> Result<String, Diagnostic> {
+    let mut program = SinglePassCompiler::with_cpu_and_tier_and_budget(
         src,
         TargetOs::LinuxX86_64,
         cpu.clone(),
         tier,
+        budget,
     )
     .compile_unoptimized()?;
     sir_verify::verify_program(&program)?;
@@ -219,34 +318,51 @@ pub fn disassemble_source(
 
 /// Compiles source to `CompiledProgram` SIR at a specific `OptTier` (used by `inspect`, `trust`, and fuzzing).
 pub fn compile_to_sir_with_tier(src: &str, tier: OptTier) -> Result<CompiledProgram, String> {
-    let sf = SourceFile::new("<sir>".to_string(), src.to_string());
-    let mut prog = SinglePassCompiler::with_cpu_and_tier(
-        src,
-        TargetOs::LinuxX86_64,
-        CpuFeatures::baseline(),
-        tier,
+    compile_to_sir_with_tier_and_budget_policy(
+        src, tier, InvocationBudget::new(), trust::Policy::Legacy,
     )
-    .compile_unoptimized()
-    .map_err(|d| d.render(&sf, false))?;
-    sir_verify::verify_program(&prog).map_err(|d| d.render(&sf,false))?;
-    let _ = tiers::optimize_program_with_tier(&mut prog, tier, &CpuFeatures::baseline(), None).map_err(|d| d.render(&sf,false))?;
-    sir_verify::verify_program(&prog).map_err(|d| d.render(&sf,false))?;
-    Ok(prog)
+}
+
+pub fn compile_to_sir_with_tier_and_budget(
+    src: &str,
+    tier: OptTier,
+    budget: InvocationBudget,
+) -> Result<CompiledProgram, String> {
+    compile_to_sir_with_tier_and_budget_policy(src, tier, budget, trust::Policy::Legacy)
 }
 
 /// Same as [`compile_to_sir_with_tier`] with an explicit P7 admission policy.
-pub fn compile_to_sir_with_tier_policy(src: &str, tier: OptTier, policy: trust::Policy) -> Result<CompiledProgram, String> {
+pub fn compile_to_sir_with_tier_policy(
+    src: &str,
+    tier: OptTier,
+    policy: trust::Policy,
+) -> Result<CompiledProgram, String> {
+    compile_to_sir_with_tier_and_budget_policy(src, tier, InvocationBudget::new(), policy)
+}
+
+fn compile_to_sir_with_tier_and_budget_policy(
+    src: &str,
+    tier: OptTier,
+    budget: InvocationBudget,
+    policy: trust::Policy,
+) -> Result<CompiledProgram, String> {
+    if let Err(diagnostic) = preflight_source_budget(src, &budget) {
+        return Err(diagnostic.render(&SourceFile::new("<sir>".to_string(), ""), false));
+    }
     let sf = SourceFile::new("<sir>".to_string(), src.to_string());
-    let mut prog = SinglePassCompiler::with_cpu_and_tier(
+    let mut prog = SinglePassCompiler::with_cpu_and_tier_and_budget(
         src,
         TargetOs::LinuxX86_64,
         CpuFeatures::baseline(),
         tier,
+        budget,
     )
     .compile_unoptimized()
     .map_err(|d| d.render(&sf, false))?;
     sir_verify::verify_program(&prog).map_err(|d| d.render(&sf,false))?;
-    let _ = tiers::optimize_program_with_tier_policy(&mut prog, tier, &CpuFeatures::baseline(), None, policy).map_err(|d| d.render(&sf,false))?;
+    let _ = tiers::optimize_program_with_tier_policy(
+        &mut prog, tier, &CpuFeatures::baseline(), None, policy,
+    ).map_err(|d| d.render(&sf,false))?;
     sir_verify::verify_program(&prog).map_err(|d| d.render(&sf,false))?;
     Ok(prog)
 }
@@ -256,9 +372,13 @@ pub fn compile_to_sir_with_tier_and_report(
     tier: OptTier,
     cpu: &CpuFeatures,
 ) -> Result<(CompiledProgram, SuperoptReport), String> {
+    let budget = InvocationBudget::new();
+    if let Err(diagnostic) = preflight_source_budget(src, &budget) {
+        return Err(diagnostic.render(&SourceFile::new("<sir>".to_string(), ""), false));
+    }
     let sf = SourceFile::new("<sir>".to_string(), src.to_string());
     let mut prog =
-        SinglePassCompiler::with_cpu_and_tier(src, TargetOs::LinuxX86_64, cpu.clone(), tier)
+        SinglePassCompiler::with_cpu_and_tier_and_budget(src, TargetOs::LinuxX86_64, cpu.clone(), tier, budget)
             .compile_unoptimized()
             .map_err(|d| d.render(&sf, false))?;
     sir_verify::verify_program(&prog).map_err(|d| d.render(&sf,false))?;
@@ -522,7 +642,9 @@ pub fn compile_file_with_options(
     tier: OptTier,
     pgo_weights: Option<&HashMap<String, u64>>,
 ) -> Result<BuildArtifact, String> {
-    compile_file_with_options_policy(input_path, target, cpu, tier, pgo_weights, trust::Policy::Legacy)
+    compile_file_with_options_policy(
+        input_path, target, cpu, tier, pgo_weights, trust::Policy::Legacy,
+    )
 }
 
 /// Same as [`compile_file_with_options`] with an explicit P7 admission policy.
@@ -537,9 +659,12 @@ pub fn compile_file_with_options_policy(
     let raw_src = read_gld_source(input_path)?;
     let mut visited = std::collections::HashSet::new();
     let src = bundle_local_imports(input_path, &raw_src, &mut visited)?;
+    let budget = preflight_file_source_budget(&input_path.display().to_string(), &src)?;
     let sf = SourceFile::new(input_path.display().to_string(), src.clone());
-    compile_source_with_options_policy(&src, target, cpu, tier, pgo_weights, policy)
-        .map_err(|d| d.render(&sf, true))
+    compile_source_with_symbols_and_budget_policy(
+        &src, target, cpu, tier, pgo_weights, false, budget, policy,
+    )
+    .map_err(|d| d.render(&sf, true))
 }
 
 pub fn compile_file_to_path_with_options(
@@ -573,9 +698,10 @@ pub fn compile_file_to_path_with_symbols(
     let raw_src = read_gld_source(input_path)?;
     let mut visited = std::collections::HashSet::new();
     let src = bundle_local_imports(input_path, &raw_src, &mut visited)?;
+    let budget = preflight_file_source_budget(&input_path.display().to_string(), &src)?;
     let sf = SourceFile::new(input_path.display().to_string(), src.clone());
     let artifact =
-        compile_source_with_symbols(&src, target, cpu, tier, pgo_weights, emit_symbols)
+        compile_source_with_symbols_and_budget(&src, target, cpu, tier, pgo_weights, emit_symbols, budget)
             .map_err(|d| d.render(&sf, true))?;
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -606,8 +732,10 @@ pub fn disassemble_file(
     let raw_src = read_gld_source(input_path)?;
     let mut visited = std::collections::HashSet::new();
     let src = bundle_local_imports(input_path, &raw_src, &mut visited)?;
+    let budget = preflight_file_source_budget(&input_path.display().to_string(), &src)?;
     let sf = SourceFile::new(input_path.display().to_string(), src.clone());
-    disassemble_source(&src, cpu, tier, filter_fn).map_err(|d| d.render(&sf, true))
+    disassemble_source_with_budget(&src, cpu, tier, filter_fn, budget)
+        .map_err(|d| d.render(&sf, true))
 }
 
 /// Compiles all `test "name" { ... }` blocks in `src` (optionally filtered by substring `filter`)
@@ -619,8 +747,19 @@ pub fn compile_tests_source(
     tier: OptTier,
     filter: Option<&str>,
 ) -> Result<BuildArtifact, Diagnostic> {
+    compile_tests_source_with_budget(src, target, cpu, tier, filter, InvocationBudget::new())
+}
+
+pub fn compile_tests_source_with_budget(
+    src: &str,
+    target: TargetOs,
+    cpu: CpuFeatures,
+    tier: OptTier,
+    filter: Option<&str>,
+    budget: InvocationBudget,
+) -> Result<BuildArtifact, Diagnostic> {
     let t0 = Instant::now();
-    let mut program = SinglePassCompiler::with_cpu_and_tier(src, target, cpu.clone(), tier)
+    let mut program = SinglePassCompiler::with_cpu_and_tier_and_budget(src, target, cpu.clone(), tier, budget)
         .with_test_mode(filter.map(|s| s.to_string()))
         .compile_unoptimized()?;
     let _ = tiers::optimize_program_with_tier(&mut program, tier, &cpu, None)?;
@@ -655,8 +794,9 @@ pub fn compile_tests_file_to_path(
     let raw_src = read_gld_source(input_path)?;
     let mut visited = std::collections::HashSet::new();
     let src = bundle_local_imports(input_path, &raw_src, &mut visited)?;
+    let budget = preflight_file_source_budget(&input_path.display().to_string(), &src)?;
     let sf = SourceFile::new(input_path.display().to_string(), src.clone());
-    let artifact = compile_tests_source(&src, target, cpu, tier, filter)
+    let artifact = compile_tests_source_with_budget(&src, target, cpu, tier, filter, budget)
         .map_err(|d| d.render(&sf, true))?;
     if let Some(parent) = output_path.parent() {
         if !parent.as_os_str().is_empty() {
