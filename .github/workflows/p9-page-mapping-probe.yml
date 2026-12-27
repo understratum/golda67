@@ -17,10 +17,12 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      - name: Apply candidate patch on the runner only (experiment, not committed to src/)
+      - name: Apply candidate patch on the runner only (opt-in; experiment, not committed to src/)
         shell: bash
+        env:
+          PROBE_APPLY_CANDIDATE: "0"
         run: |
-          if [ -f benchmarks/p9_qemu/candidate_let_slice_len.patch ]; then
+          if [ "${PROBE_APPLY_CANDIDATE:-0}" = "1" ] && [ -f benchmarks/p9_qemu/candidate_let_slice_len.patch ]; then
             git apply benchmarks/p9_qemu/candidate_let_slice_len.patch
             echo "candidate patch applied"
           fi
