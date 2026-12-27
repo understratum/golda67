@@ -140,9 +140,57 @@ return host_run("{CHILD}",(&argv).slice(0,u),0,1,2)"#;
   assert_eq!(run.status.code(),Some(0),"diagnostic host_run raw return as process exit: stdout={:?} stderr={:?}",String::from_utf8_lossy(&run.stdout),String::from_utf8_lossy(&run.stderr));
  }
 }
+
+// Ladder helpers for the native exact test (process round 2). Kept
+// outside the windows cfg so their shape is checked on every host.
+fn ladder_tier(name:&str)->OptTier{
+ // Image names are `{case}-O{tier_index}-{mode}` (see images()).
+ let idx=name.rsplit('-').nth(1).unwrap_or("");
+ let d=idx.strip_prefix('O').and_then(|r|r.parse::<usize>().ok()).unwrap_or(0);
+ TIERS[d.min(3)]
+}
+fn ladder_diag_source(child_abs:&Path)->String{
+ let body=r#"let mut argv:[u8;64]=[u8(0);64]
+let u=append(&mut argv,0,"child.exe")
+return host_run("{CHILD}",(&argv).slice(0,u),0,1,2)"#;
+ source_append(&body.replace("{CHILD}",&child_abs.to_string_lossy().replace('\\',"\\\\")))
+}
+#[test]
+fn ladder_helpers_build_diag_source_and_parse_tier(){
+ assert_eq!(ladder_tier("success-O2-normal"),OptTier::O2);
+ assert_eq!(ladder_tier("exit_code-O3-diagnostic"),OptTier::O3);
+ assert_eq!(ladder_tier("success-O0-normal"),OptTier::O0);
+ let src=ladder_diag_source(Path::new("C:\\imgs\\child.exe"));
+ // The diag main returns host_run raw (no assert masking the code).
+ assert!(src.contains("return host_run("),"{src}");
+ assert!(src.contains(r"C:\\imgs\\child.exe"),"{src}");
+}
 #[cfg(all(target_os="windows",target_arch="x86_64"))]
 #[test]
 fn native_windows_executes_process_images_and_compares_exit_codes(){
+ // Ladder phase (process round 2): print-only V1/V2 probes for EVERY
+ // native image before any assert, so the run log separates the
+ // failure layers even though the exact phase below stops at the
+ // first mismatch:
+ //   V1 = child.exe run directly (child binary layer)
+ //   V2 = diagnostic host whose main RETURNS host_run(...) raw
+ //        (CreateProcessW / __rt_host_run layer; a refusal surfaces
+ //        as its negative code, e.g. -22 -> 234, not masked behind
+ //        the assert images' exit 101)
+ // Agent 6 reads the V1/V2 exit codes to localize the guilty layer.
+ for image in images().iter().filter(|i|i.native){
+  let dir=image.path.parent().unwrap().join(&image.name);if dir.exists(){fs::remove_dir_all(&dir).unwrap();}fs::create_dir_all(&dir).unwrap();
+  let child_src=format!("fn main()->int{{return {}}}",image.child_exit);
+  let child_art=golda::compile_source_with_options(&child_src,TargetOs::WindowsX86_64,CpuFeatures::baseline(),OptTier::O0,None).unwrap();
+  let child=dir.join("child.exe");fs::write(&child,&child_art.bytes).unwrap();
+  let v1=std::process::Command::new(&child).current_dir(&dir).output().unwrap();
+  println!("WINDOWS_PROCESS_V1 {} exit={:?} stderr_len={}",image.name,v1.status.code(),v1.stderr.len());
+  let diag_src=ladder_diag_source(&child);
+  let diag_art=golda::compile_source_with_options(&diag_src,TargetOs::WindowsX86_64,CpuFeatures::baseline(),ladder_tier(&image.name),None).unwrap();
+  let diag=dir.join("diag-ladder.exe");fs::write(&diag,&diag_art.bytes).unwrap();
+  let v2=std::process::Command::new(&diag).current_dir(&dir).output().unwrap();
+  println!("WINDOWS_PROCESS_V2 {} exit={:?} stderr_len={}",image.name,v2.status.code(),v2.stderr.len());
+ }
  for image in images().iter().filter(|i|i.native){
   let dir=image.path.parent().unwrap().join(&image.name);if dir.exists(){fs::remove_dir_all(&dir).unwrap();}fs::create_dir_all(&dir).unwrap();
   // Install a real Golda child (return 0 / return 42) as child.exe in the
