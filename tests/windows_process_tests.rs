@@ -168,10 +168,10 @@ fn ladder_helpers_build_diag_source_and_parse_tier(){
 #[cfg(all(target_os="windows",target_arch="x86_64"))]
 #[test]
 fn native_windows_executes_process_images_and_compares_exit_codes(){
- // Ladder phase (process round 2): print-only V1/V2 probes for EVERY
- // native image before any assert, so the run log separates the
- // failure layers even though the exact phase below stops at the
- // first mismatch:
+ // Ladder phase (process round 2): asserting V1/V2 probes for EVERY
+ // native image. Each diagnostic println is immediately followed by
+ // assertions, so the run log separates the failure layers and the
+ // exact phase below stops at the first mismatch:
  //   V1 = child.exe run directly (child binary layer)
  //   V2 = diagnostic host whose main RETURNS host_run(...) raw
  //        (CreateProcessW / __rt_host_run layer; a refusal surfaces
@@ -185,11 +185,15 @@ fn native_windows_executes_process_images_and_compares_exit_codes(){
   let child=dir.join("child.exe");fs::write(&child,&child_art.bytes).unwrap();
   let v1=std::process::Command::new(&child).current_dir(&dir).output().unwrap();
   println!("WINDOWS_PROCESS_V1 {} exit={:?} stderr_len={}",image.name,v1.status.code(),v1.stderr.len());
+  assert_eq!(v1.status.code(),Some(image.child_exit),"V1 {} stdout={:?} stderr={:?}",image.name,String::from_utf8_lossy(&v1.stdout),String::from_utf8_lossy(&v1.stderr));
+  assert!(v1.stderr.is_empty(),"V1 {} stderr={:?}",image.name,String::from_utf8_lossy(&v1.stderr));
   let diag_src=ladder_diag_source(&child);
   let diag_art=golda::compile_source_with_options(&diag_src,TargetOs::WindowsX86_64,CpuFeatures::baseline(),ladder_tier(&image.name),None).unwrap();
   let diag=dir.join("diag-ladder.exe");fs::write(&diag,&diag_art.bytes).unwrap();
   let v2=std::process::Command::new(&diag).current_dir(&dir).output().unwrap();
   println!("WINDOWS_PROCESS_V2 {} exit={:?} stderr_len={}",image.name,v2.status.code(),v2.stderr.len());
+  assert_eq!(v2.status.code(),Some(image.child_exit),"V2 {} stdout={:?} stderr={:?}",image.name,String::from_utf8_lossy(&v2.stdout),String::from_utf8_lossy(&v2.stderr));
+  assert!(v2.stderr.is_empty(),"V2 {} stderr={:?}",image.name,String::from_utf8_lossy(&v2.stderr));
  }
  for image in images().iter().filter(|i|i.native){
   let dir=image.path.parent().unwrap().join(&image.name);if dir.exists(){fs::remove_dir_all(&dir).unwrap();}fs::create_dir_all(&dir).unwrap();
