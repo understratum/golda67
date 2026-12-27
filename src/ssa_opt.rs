@@ -3390,7 +3390,8 @@ mod value_key_tests {
         let original = expr.clone();
         let mut report = SuperoptReport::default();
         assert!(state.value_key(&expr).is_none());
-        rewrite_expr_gvn_mem(&mut expr, &state, true, &mut report);
+        let func_view = crate::compile_to_sir_with_tier("fn main() -> int { return 7 }", crate::ast::OptTier::O0).unwrap().funcs.remove(0);
+        rewrite_expr_gvn_mem(&mut expr, &state, true, &mut report, &func_view);
         assert_eq!(expr, original);
         state.bump_mem(0);
         for func in [StdFn::ScopedExecute {worker:0},StdFn::ScopedRun {worker:0},StdFn::ScopedWordCreate,StdFn::ScopedWordDrop,StdFn::ScopedWordLoad,StdFn::ScopedWordStore,StdFn::ScopedWordCas,StdFn::ScopedWordWait,StdFn::ScopedWordWake] {
@@ -3398,7 +3399,7 @@ mod value_key_tests {
             let mut expr=binary(BinOp::Mul,effect,SirExpr::Int(0));
             let original=expr.clone();
             assert!(state.value_key(&expr).is_none(),"{func:?}");
-            rewrite_expr_gvn_mem(&mut expr,&state,true,&mut report);
+            rewrite_expr_gvn_mem(&mut expr,&state,true,&mut report,&func_view);
             assert_eq!(expr,original,"{func:?}");
         }
     }
