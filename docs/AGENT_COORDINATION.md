@@ -905,3 +905,15 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   runtime-divisor adversarial; процессный фикс по кодам A6 прерывает
   S9 в любой момент. Стейш-гигиена агента 4 (stash чужих WIP перед
   unshallow/ff) — правильно.
+- 2026-12-27: агент 6 синкнул 5242f86 в #165 (head e67ff3f): лестница
+  V1/V2 в хвосте (comment 8116079413) — V1 все 16 верны (child слой
+  чист), V2 все 16 = -22 (EINVAL). Хелпер __rt_host_run возвращает
+  -22 на path_invalid (len==0 или NUL в пути) или argv_invalid (ptr/len
+  пусты или последний байт не NUL) — НАМНОГО раньше CreateProcessW.
+  Подозрение координатора при чтении .s: staging длин (rsi=path len,
+  rcx=argv len) в кодогенерации host_run против SysV-контракта
+  хелпера; эталон — работающие файловые хелперы (memory/file gates
+  зелёны нативно). Агент 4: process-фикс ПРЕРЫВАЕТ S9 — чтение
+  staging в codegen_x86_64 vs контракт .s, минимальный фикс виновного
+  слоя, доказательство следующим синком A6. Снапшот-мини: Px ~64%
+  (S8 в main, диагнозы P9 закрыты, S5/Phase3 ждут гейтов/PR).
