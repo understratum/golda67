@@ -35,7 +35,12 @@ impl Diagnostic {
     pub(crate) fn remap_expansion(mut self, span: Span, code: Option<&'static str>) -> Self {
         if !self.original_source_span {
             self.span = span;
-            if let Some(code) = code { self.code = code; }
+            // Resource exhaustion is invocation-wide, not a macro syntax or
+            // intrinsic error.  Never let an expansion remap it to E0803,
+            // E0804, E0404, or another ordinary diagnostic.
+            if self.code != crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE {
+                if let Some(code) = code { self.code = code; }
+            }
         }
         self
     }

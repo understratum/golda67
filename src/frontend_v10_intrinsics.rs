@@ -43,6 +43,48 @@ fn read_embed_bytes(path: &str) -> Result<Vec<u8>, String> {
     read_embed_bytes_from(path, file, metadata.len())
 }
 
+/// Fixed-capacity formatting storage used by `@fmt`.  `Display` formatting
+/// writes here without creating a heap string; the producer charges the final
+/// result string before copying these bytes into it.  Rust's decimal Display
+/// representation can be 326 bytes for the smallest subnormal (and one more
+/// with a sign), so 512 bytes covers the complete finite-f64 domain while
+/// retaining a fixed-stack, allocation-free temporary.
+struct Phase3FmtStack {
+    bytes: [u8; 512],
+    len: usize,
+    has_decimal_or_exp: bool,
+}
+
+impl Phase3FmtStack {
+    fn new() -> Self {
+        Self {
+            bytes: [0; 512],
+            len: 0,
+            has_decimal_or_exp: false,
+        }
+    }
+
+    fn as_str(&self) -> Result<&str, ()> {
+        std::str::from_utf8(&self.bytes[..self.len]).map_err(|_| ())
+    }
+}
+
+impl std::fmt::Write for Phase3FmtStack {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        let end = self.len.checked_add(text.len()).ok_or(std::fmt::Error)?;
+        if end > self.bytes.len() {
+            return Err(std::fmt::Error);
+        }
+        self.bytes[self.len..end].copy_from_slice(text.as_bytes());
+        self.len = end;
+        if text.bytes().any(|b| matches!(b, b'.' | b'e' | b'E')) {
+            self.has_decimal_or_exp = true;
+        }
+        Ok(())
+    }
+}
+
+
 impl SinglePassCompiler {
     // Compile a tiny ordinary Golda helper once. All targets share the same SIR lowering.
     fn mega_helper(&mut self, key: &str, signature: &str, body: &str, args: Vec<ExprOut>, span: Span) -> Result<ExprOut, Diagnostic> {
@@ -55,12 +97,11 @@ impl SinglePassCompiler {
         let sig = self.fn_sigs[&fn_name].clone();
         if args.len() != sig.params.len() { return Err(Self::mega_error("E0404", format!("@{key} expects {} arguments", sig.params.len()), span)); }
         for (a,(p,t)) in args.iter().zip(&sig.params) { self.verify_type_compat(t, &a.ty, span, p)?; }
-        if args.iter().all(|a| a.comptime.is_some()) {
-            let av = args.iter().map(|a| a.comptime.clone().unwrap()).collect::<Vec<_>>();
+        if let Some(av) = self.clone_comptime_args(&args, span)? {
             let f = self.funcs.iter().find(|f| f.name == fn_name).unwrap();
             let mut fuel = 1_000_000;
             let v = self.eval_sir_fn(f, &av, &mut fuel, span)?;
-            return Ok(self.mega_value(v));
+            return Ok(self.mega_value(v)?);
         }
         Ok(ExprOut::simple(SirExpr::Call { func_name: fn_name, args: args.into_iter().map(|a| a.sir).collect() }, sig.ret_ty, None))
     }
@@ -94,60 +135,129 @@ impl SinglePassCompiler {
         Ok(args)
     }
 
+    fn append_fmt_value(
+        &self,
+        output: &mut String,
+        value: ComptimeVal,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        use std::fmt::Write as _;
+
+        let mut stack = Phase3FmtStack::new();
+        match value {
+            ComptimeVal::Str(text) => {
+                return phase3_append_comptime_string(&self.budget, output, &text, span);
+            }
+            ComptimeVal::Int(n) => {
+                write!(&mut stack, "{n}").map_err(|_| {
+                    Self::mega_error("E0803", "formatted integer exceeds temporary storage", span)
+                })?;
+            }
+            ComptimeVal::Bool(b) => {
+                write!(&mut stack, "{b}").map_err(|_| {
+                    Self::mega_error("E0803", "formatted boolean exceeds temporary storage", span)
+                })?;
+            }
+            ComptimeVal::FloatBits(bits) => {
+                let value = f64::from_bits(bits);
+                if value.is_nan() {
+                    stack.write_str("nan").map_err(|_| {
+                        Self::mega_error("E0803", "formatted float exceeds temporary storage", span)
+                    })?;
+                } else if value.is_infinite() {
+                    stack.write_str(if value.is_sign_negative() { "-inf" } else { "inf" })
+                        .map_err(|_| Self::mega_error("E0803", "formatted float exceeds temporary storage", span))?;
+                } else if value == 0.0 {
+                    stack.write_str("0.0").map_err(|_| {
+                        Self::mega_error("E0803", "formatted float exceeds temporary storage", span)
+                    })?;
+                } else {
+                    write!(&mut stack, "{value}").map_err(|_| {
+                        Self::mega_error("E0803", "formatted float exceeds temporary storage", span)
+                    })?;
+                    if !stack.has_decimal_or_exp {
+                        stack.write_str(".0").map_err(|_| {
+                            Self::mega_error("E0803", "formatted float exceeds temporary storage", span)
+                        })?;
+                    }
+                }
+            }
+            _ => return Err(Self::mega_error("E0803", "unsupported format value", span)),
+        }
+        let text = stack.as_str().map_err(|_| {
+            Self::mega_error("E0803", "formatted scalar is not valid UTF-8", span)
+        })?;
+        phase3_append_comptime_string(&self.budget, output, text, span)
+    }
+
     fn parse_v10_mega_intrinsic(&mut self, name: &str, span: Span) -> Result<Option<ExprOut>, Diagnostic> {
         use crate::comptime_mega as m;
         let out = match name {
             "fmt" | "print_fmt" | "println_fmt" => {
-                let template = self.mega_ct_str(span).map_err(|mut d| { if !d.original_source_span { d.code = "E0803"; } d })?;
-                let pieces = m::parse_fmt_template(&template).map_err(|e| Self::mega_error("E0803", e, span))?;
-                let mut vals = Vec::new();
+                let template = self.mega_ct_str(span).map_err(|d| d.remap_expansion(span, Some("E0803")))?;
+                let pieces = m::parse_fmt_template_with_budget(&template, &self.budget).map_err(|error| {
+                    match error {
+                        m::FmtTemplateError::Resource(error) => {
+                            self.budget.resource_diagnostic(span, &error)
+                        }
+                        m::FmtTemplateError::Invalid(message) => {
+                            Self::mega_error("E0803", message, span)
+                        }
+                    }
+                })?;
+                let mut vals = self.reserve_checked_vec(pieces.len(), span)?;
                 for p in pieces {
                     let e = match p {
-                        m::FmtPiece::Lit(s) => self.mega_value(ComptimeVal::Str(s)),
+                        m::FmtPiece::Lit(s) => self.mega_value(ComptimeVal::Str(s))?,
                         m::FmtPiece::Expr(src) => self.mega_full_expr(&src).map_err(|d| d.remap_expansion(span, Some("E0803")))?
                     };
                     if !matches!(e.ty, Type::Int(_) | Type::BitInt { .. } | Type::Bool | Type::Str | Type::Float(_) | Type::F32) {
                         return Err(Self::mega_error("E0803", "format interpolation needs a scalar or str", span));
                     }
-                    vals.push(e);
+                    phase3_push_checked_vec(&self.budget, &mut vals, e, span)?;
                 }
                 if name == "fmt" {
                     let mut result = String::new();
                     for e in vals {
                         let Some(v) = e.comptime else { return Err(Self::mega_error("E0803", "@fmt returns a compile-time str; use @print_fmt for runtime values", span)); };
-                        result.push_str(&match v {
-                            ComptimeVal::Str(s) => s,
-                            ComptimeVal::Int(n) => n.to_string(),
-                            ComptimeVal::Bool(b) => b.to_string(),
-                            ComptimeVal::FloatBits(b) => crate::lexer::dragonbox_format_f64(b),
-                            _ => return Err(Self::mega_error("E0803", "unsupported format value", span))
-                        });
+                        self.append_fmt_value(&mut result, v, span)?;
                     }
-                    self.mega_value(ComptimeVal::Str(result))
+                    self.mega_value(ComptimeVal::Str(result))?
                 } else {
                     self.check_effect_allowed("print", span)?;
-                    let mut print_args = Vec::new();
+                    let print_capacity = vals.len().checked_mul(2).ok_or_else(|| {
+                        self.budget.resource_diagnostic(
+                            span,
+                            &BudgetError::overflow("format print argument count overflow"),
+                        )
+                    })?;
+                    let mut print_args = self.reserve_checked_vec(print_capacity, span)?;
                     for e in vals {
                         let tag = match e.ty { Type::Str => 1, Type::Bool => 2, Type::Float(_) | Type::F32 => 3, _ => 0 };
-                        print_args.push(SirExpr::Int(tag));
-                        print_args.push(e.sir);
+                        phase3_push_checked_vec(&self.budget, &mut print_args, SirExpr::Int(tag), span)?;
+                        phase3_push_checked_vec(&self.budget, &mut print_args, e.sir, span)?;
                     }
-                    self.pending_stmts.push(SirStmt::Expr(SirExpr::StdCall {
-                        func: if name == "println_fmt" { StdFn::Println } else { StdFn::Print }, args: print_args
-                    }));
+                    phase3_push_checked_vec(
+                        &self.budget,
+                        &mut self.pending_stmts,
+                        SirStmt::Expr(SirExpr::StdCall {
+                            func: if name == "println_fmt" { StdFn::Println } else { StdFn::Print }, args: print_args
+                        }),
+                        span,
+                    )?;
                     ExprOut::simple(SirExpr::Int(0), Type::Void, None)
                 }
             }
             "regex_match" | "regex_find" => {
                 self.materialize_prior_hygiene_users()?;
-                let pat = self.mega_ct_str(span).map_err(|mut d| { if !d.original_source_span { d.code = "E0804"; } d })?;
+                let pat = self.mega_ct_str(span).map_err(|d| d.remap_expansion(span, Some("E0804")))?;
                 let rx = m::compile_regex(&pat).map_err(|e| Self::mega_error("E0804", e, span))?;
                 self.expect(&TokenKind::Comma, "`,`")?;
                 let text = self.parse_expr()?;
                 self.verify_type_compat(&Type::Str, &text.ty, span, "text")?;
                 if let Some(ComptimeVal::Str(s)) = &text.comptime {
-                    if name == "regex_match" { self.mega_value(ComptimeVal::Bool(rx.is_match(s))) }
-                    else { self.mega_value(ComptimeVal::Int(rx.find_first(s))) }
+                    if name == "regex_match" { self.mega_value(ComptimeVal::Bool(rx.is_match(s)))? }
+                    else { self.mega_value(ComptimeVal::Int(rx.find_first(s)))? }
                 } else {
                     // Materialization can happen after additional declarations.
                     // Never let those names or macros capture generated helpers.
@@ -175,13 +285,53 @@ impl SinglePassCompiler {
                 let key = self.parse_expr()?;
                 self.verify_type_compat(&Type::Str, &key.ty, span, "key")?;
                 let mut keys = Vec::new();
+                let mut key_bytes = 0u64;
                 while self.lexer.peek()?.kind == TokenKind::Comma {
+                    if keys.len() >= self.budget.limits().perfect_hash_keys {
+                        return Err(self.budget.resource_diagnostic(span, &BudgetError::new(
+                            crate::input_budgets::BudgetErrorKind::PerfectHashKeys,
+                            format!("@perfect_hash key count exceeds the {} limit", self.budget.limits().perfect_hash_keys),
+                        )));
+                    }
                     self.lexer.next_token()?;
-                    keys.push(self.mega_ct_str(span)?);
+                    let next_key = self.mega_ct_str(span)?;
+                    let next_count = keys.len().checked_add(1).ok_or_else(|| {
+                        self.budget.resource_diagnostic(span, &BudgetError::overflow("perfect-hash key count overflow"))
+                    })?;
+                    let key_len = u64::try_from(next_key.len()).map_err(|_| {
+                        self.budget.resource_diagnostic(span, &BudgetError::overflow("perfect-hash key length does not fit u64"))
+                    })?;
+                    key_bytes = key_bytes.checked_add(key_len).ok_or_else(|| {
+                        self.budget.resource_diagnostic(span, &BudgetError::overflow("perfect-hash aggregate key byte count overflow"))
+                    })?;
+                    if next_count > self.budget.limits().perfect_hash_keys
+                        || key_bytes > self.budget.limits().perfect_hash_key_bytes
+                    {
+                        return Err(self.budget.resource_diagnostic(span, &BudgetError::new(
+                            if next_count > self.budget.limits().perfect_hash_keys {
+                                crate::input_budgets::BudgetErrorKind::PerfectHashKeys
+                            } else {
+                                crate::input_budgets::BudgetErrorKind::PerfectHashKeyBytes
+                            },
+                            "@perfect_hash key count or aggregate key bytes exceed the invocation limit",
+                        )));
+                    }
+                    self.budget.charge_allocation(1, std::mem::size_of::<String>()).map_err(|error| {
+                        self.budget.resource_diagnostic(span, &error)
+                    })?;
+                    keys.try_reserve(1).map_err(|_| {
+                        self.budget.resource_diagnostic(span, &BudgetError::allocation_failed("cannot reserve perfect-hash keys"))
+                    })?;
+                    keys.push(next_key);
                 }
-                let plan = m::synthesize_perfect_hash(&keys).map_err(|e| Self::mega_error("E0404", e, span))?;
+                let plan = m::synthesize_perfect_hash_with_budget(&keys, &self.budget).map_err(|error| {
+                    match error {
+                        m::PerfectHashError::Resource(error) => self.budget.resource_diagnostic(span, &error),
+                        m::PerfectHashError::Invalid(message) => Self::mega_error("E0404", message, span),
+                    }
+                })?;
                 if let Some(ComptimeVal::Str(s)) = &key.comptime {
-                    self.mega_value(ComptimeVal::Int(keys.iter().position(|k| k == s).map(|i| i as i64).unwrap_or(-1)))
+                    self.mega_value(ComptimeVal::Int(keys.iter().position(|k| k == s).map(|i| i as i64).unwrap_or(-1)))?
                 } else {
                     // The generated collision-free table dispatches one candidate; equality rejects nonmembers.
                     let unique = loop {
@@ -196,7 +346,7 @@ impl SinglePassCompiler {
                     body.push_str("return match slot {\n");
                     for (slot, idx) in plan.slots.iter().enumerate() {
                         let expr = if let Some(idx) = idx {
-                            let q = Self::token_to_source(&TokenKind::Str(keys[*idx].clone()));
+                            let q = self.string_token_to_source_checked(&keys[*idx], span)?;
                             format!("@select(str_eq(s, {q}), {idx}, -1)")
                         } else { "-1".into() };
                         body.push_str(&format!("{slot} => {expr},\n"));
@@ -215,7 +365,7 @@ impl SinglePassCompiler {
                 let elem = Type::BitInt { signed: false, bits: 8 };
                 let ty = Type::Array(Box::new(elem), bytes.len());
                 let vals = bytes.iter().map(|b| ComptimeVal::Int(*b as i64)).collect::<Vec<_>>();
-                let slot = self.alloc_local("__embed_bytes".into(), ty.clone());
+                let slot = self.alloc_local_checked("__embed_bytes".into(), ty.clone())?;
                 ExprOut::simple(SirExpr::ArrayLit { slot, elems: bytes.into_iter().map(|b| SirExpr::Int(b as i64)).collect() }, ty, Some(ComptimeVal::Array(vals)))
             }
             "field_get" => {
@@ -230,16 +380,19 @@ impl SinglePassCompiler {
                     _ => None
                 }.cloned().ok_or_else(|| Self::mega_error("E0404", "unknown @field_get field", span))?;
                 if let Some(ComptimeVal::Struct(_, fields)) = &base.comptime {
-                    if let Some((_, v)) = fields.iter().find(|(k,_)| k == &f.name) { return Ok(Some(self.mega_value(v.clone()))); }
+                    if let Some((_, v)) = fields.iter().find(|(k,_)| k == &f.name) {
+                        let value = self.clone_comptime_value(v, span)?;
+                        return Ok(Some(self.mega_value(value)?));
+                    }
                 }
                 let mut pre = Vec::new();
-                let base_slot = self.spill_struct_expr_to_slot(base.sir, &base.ty, &mut pre);
+                let base_slot = self.spill_struct_expr_to_slot(base.sir, &base.ty, &mut pre)?;
                 self.pending_stmts.extend(pre);
                 let loads = (0..f.qword_len).map(|k| SirExpr::FieldLoad { base_slot, offset_slots: f.qword_offset + k }).collect::<Vec<_>>();
                 let raw = match &f.ty {
                     Type::Str | Type::Slice { mutable: false, .. } => SirExpr::StdCall { func: StdFn::FatPtrMake, args: loads },
                     Type::Struct(_) | Type::Array(_,_) => {
-                        let slot = self.alloc_local("__meta_field".into(), f.ty.clone());
+                        let slot = self.alloc_local_checked("__meta_field".into(), f.ty.clone())?;
                         let init = if matches!(f.ty, Type::Struct(_)) { SirExpr::StructLit { slot, fields: loads } } else { SirExpr::ArrayLit { slot, elems: loads } };
                         self.pending_stmts.push(SirStmt::Let { slot, init });
                         if self.local_slice_tainted_slots.contains(&base_slot) && self.type_contains_slice(&f.ty) { self.local_slice_tainted_slots.insert(slot); }
@@ -255,7 +408,7 @@ impl SinglePassCompiler {
                     Type::Enum(_) => ExprOut::simple(e.sir, Type::int(), e.comptime),
                     Type::Struct(n) if self.adts.contains_key(n) => {
                         let mut pre = Vec::new();
-                        let slot = self.spill_struct_expr_to_slot(e.sir, &e.ty, &mut pre);
+                        let slot = self.spill_struct_expr_to_slot(e.sir, &e.ty, &mut pre)?;
                         self.pending_stmts.extend(pre);
                         ExprOut::simple(SirExpr::FieldLoad { base_slot: slot, offset_slots: 0 }, Type::int(), None)
                     }
@@ -277,8 +430,12 @@ impl SinglePassCompiler {
                     Some(ComptimeVal::Str(s)) => vars.iter().find(|(n,_)| n == &s),
                     _ => None
                 }.ok_or_else(|| Self::mega_error("E0404", "unknown enum variant", span))?;
-                let val = if name == "variant_name_at" { ComptimeVal::Str(v.0.clone()) } else { ComptimeVal::Int(v.1 as i64) };
-                self.mega_value(val)
+                let val = if name == "variant_name_at" {
+                    ComptimeVal::Str(self.clone_comptime_string(&v.0, span)?)
+                } else {
+                    ComptimeVal::Int(v.1 as i64)
+                };
+                self.mega_value(val)?
             }
             "implements" => {
                 let t = self.parse_type()?;
@@ -301,7 +458,7 @@ impl SinglePassCompiler {
                     self.impl_blocks = current;
                     result
                 } else { self.type_satisfies_trait_with_args(&t, &tr, &ta, span) };
-                self.mega_value(ComptimeVal::Bool(yes))
+                self.mega_value(ComptimeVal::Bool(yes))?
             }
             "code_size_of" | "is_leaf_fn" | "is_zero_alloc" | "is_pure_fn" | "is_branchless" | "fn_arity" | "call_depth" => {
                 let (n, _) = self.expect_ident("previously defined function name")?;
@@ -320,19 +477,32 @@ impl SinglePassCompiler {
                         ComptimeVal::Int(size as i64)
                     }
                 };
-                self.mega_value(val)
+                self.mega_value(val)?
             }
             "char_code" => {
                 let s = self.mega_ct_str(span)?;
                 let mut chars = s.chars();
                 let c = chars.next().ok_or_else(|| Self::mega_error("E0404", "@char_code requires exactly one Unicode scalar", span))?;
                 if chars.next().is_some() { return Err(Self::mega_error("E0404", "@char_code requires exactly one Unicode scalar", span)); }
-                self.mega_value(ComptimeVal::Int(c as i64))
+                self.mega_value(ComptimeVal::Int(c as i64))?
             }
             "comptime_split_count" | "comptime_split_at" | "comptime_starts_with" | "comptime_ends_with" | "comptime_find" => {
                 let s = self.mega_ct_str(span)?;
                 self.expect(&TokenKind::Comma, "`,`")?;
                 let delim = self.mega_ct_str(span)?;
+                // These intrinsics scan caller-provided strings directly rather
+                // than going through StdFn::eval_comptime.  Charge the input
+                // scan here so this producer path cannot bypass shared CTFE
+                // work accounting.
+                let scan_work = s.len().checked_add(delim.len()).ok_or_else(|| {
+                    self.budget.resource_diagnostic(
+                        span,
+                        &BudgetError::overflow("compile-time split scan length overflow"),
+                    )
+                })?;
+                self.budget.charge_ctfe_work(scan_work).map_err(|error| {
+                    self.budget.resource_diagnostic(span, &error)
+                })?;
                 let v = match name {
                     "comptime_starts_with" => ComptimeVal::Bool(s.starts_with(&delim)),
                     "comptime_ends_with" => ComptimeVal::Bool(s.ends_with(&delim)),
@@ -342,24 +512,28 @@ impl SinglePassCompiler {
                         self.expect(&TokenKind::Comma, "`,`")?;
                         let i = self.mega_ct_int(span)?;
                         let part = if i < 0 { None } else { s.split(&delim).nth(i as usize) }.ok_or_else(|| Self::mega_error("E0404", "split index out of range", span))?;
-                        ComptimeVal::Str(part.to_string())
+                        ComptimeVal::Str(self.clone_comptime_string(part, span)?)
                     }
                 };
-                self.mega_value(v)
+                self.mega_value(v)?
             }
             "magic_div_mul" | "magic_div_shift" | "magic_div_add" => {
                 let d = self.mega_ct_int(span)?;
                 if d < 2 { return Err(Self::mega_error("E0404", "magic divisor must be >= 2", span)); }
                 let (mul, shift, add) = crate::superopt::magic_signed_i64(d);
-                self.mega_value(match name { "magic_div_mul" => ComptimeVal::Int(mul), "magic_div_shift" => ComptimeVal::Int(shift as i64), _ => ComptimeVal::Bool(add) })
+                self.mega_value(match name { "magic_div_mul" => ComptimeVal::Int(mul), "magic_div_shift" => ComptimeVal::Int(shift as i64), _ => ComptimeVal::Bool(add) })?
             }
             "mul_hi64" | "umul_hi64" => {
                 let args = self.mega_args()?;
                 if args.len() != 2 { return Err(Self::mega_error("E0404", "multiply-high needs two integers", span)); }
                 for a in &args { if !a.ty.is_int() { return Err(Self::mega_error("E0404", "multiply-high needs integers", span)); } }
                 let func = if name == "mul_hi64" { StdFn::MulHi64 } else { StdFn::UMulHi64 };
-                if let Some(v) = args.iter().map(|a| a.comptime.clone()).collect::<Option<Vec<_>>>().and_then(|v| func.eval_comptime(&v)) {
-                    self.mega_value(v)
+                let folded = match self.clone_comptime_args(&args, span)? {
+                    Some(values) => self.eval_std_comptime(func, &values, span)?,
+                    None => None,
+                };
+                if let Some(v) = folded {
+                    self.mega_value(v)?
                 } else {
                     ExprOut::simple(SirExpr::StdCall { func, args: args.into_iter().map(|a| a.sir).collect() }, Type::int(), None)
                 }
@@ -469,5 +643,83 @@ mod embed_bytes_input_budget_tests {
         )
         .unwrap_err();
         assert_eq!(error, EMBED_BYTES_LIMIT_ERROR);
+    }
+}
+
+#[cfg(test)]
+mod phase3_fmt_compatibility_tests {
+    use super::*;
+    use crate::input_budgets::InvocationBudgetLimits;
+
+    fn compiler_with_budget(budget: InvocationBudget) -> SinglePassCompiler {
+        SinglePassCompiler::new_with_budget("", TargetOs::LinuxX86_64, budget)
+    }
+
+    #[test]
+    fn float_format_matches_the_legacy_representation() {
+        let compiler = compiler_with_budget(InvocationBudget::new());
+        let cases = [
+            (0.0f64.to_bits(), "0.0"),
+            ((-0.0f64).to_bits(), "0.0"),
+            (1.0f64.to_bits(), "1.0"),
+            (1.5f64.to_bits(), "1.5"),
+            (f64::INFINITY.to_bits(), "inf"),
+            (f64::NEG_INFINITY.to_bits(), "-inf"),
+            (f64::NAN.to_bits(), "nan"),
+        ];
+        for (bits, expected) in cases {
+            let mut output = String::new();
+            compiler
+                .append_fmt_value(&mut output, ComptimeVal::FloatBits(bits), Span::new(0, 0))
+                .unwrap();
+            assert_eq!(output, expected, "bits={bits:#x}");
+            assert_eq!(output, crate::lexer::dragonbox_format_f64(bits), "bits={bits:#x}");
+        }
+        for bits in [
+            f64::MAX.to_bits(),
+            (-f64::MAX).to_bits(),
+            f64::MIN_POSITIVE.to_bits(),
+            (-f64::MIN_POSITIVE).to_bits(),
+            0x0000_0000_0000_0001,
+            0x8000_0000_0000_0001,
+        ] {
+            let mut output = String::new();
+            compiler
+                .append_fmt_value(&mut output, ComptimeVal::FloatBits(bits), Span::new(0, 0))
+                .unwrap();
+            assert_eq!(output, crate::lexer::dragonbox_format_f64(bits), "bits={bits:#x}");
+        }
+    }
+
+    #[test]
+    fn formatted_result_growth_has_an_exact_allocation_boundary() {
+        let measurement = InvocationBudget::new();
+        let compiler = compiler_with_budget(measurement.clone());
+        let mut output = String::new();
+        compiler
+            .append_fmt_value(&mut output, ComptimeVal::FloatBits(1.5f64.to_bits()), Span::new(0, 0))
+            .unwrap();
+        let allocation = measurement.snapshot().7;
+        assert!(allocation > 0);
+
+        let mut limits = InvocationBudgetLimits::default();
+        limits.allocation_bytes = allocation;
+        let exact = compiler_with_budget(InvocationBudget::with_limits(limits.clone()));
+        let mut exact_output = String::new();
+        exact
+            .append_fmt_value(&mut exact_output, ComptimeVal::FloatBits(1.5f64.to_bits()), Span::new(0, 0))
+            .unwrap();
+        assert_eq!(exact_output, "1.5");
+
+        limits.allocation_bytes = allocation - 1;
+        let budget = InvocationBudget::with_limits(limits);
+        let rejected = compiler_with_budget(budget.clone());
+        let mut rejected_output = String::new();
+        let error = rejected
+            .append_fmt_value(&mut rejected_output, ComptimeVal::FloatBits(1.5f64.to_bits()), Span::new(0, 0))
+            .unwrap_err();
+        assert_eq!(error.code, "E0905");
+        assert!(rejected_output.is_empty());
+        assert!(budget.failure().is_some());
     }
 }
