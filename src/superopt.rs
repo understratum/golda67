@@ -1512,15 +1512,29 @@ fn superopt_binary(
                     return r;
                 }
             }
-            // `x + x` -> `x << 1`
+            // `x + x` -> `x << 1` (P7 gate C1: lea_identity -- the
+            // checker re-derives the wrapping identity, the Lea
+            // encoding, int-typed atoms, and occurrence counts; the
+            // atom is duplicated in both forms, so a trapping atom
+            // is safe by construction and admits).
             if exprs_structurally_eq(&l, &r) && is_side_effect_free(&l) {
-                report.algebraic_rewrites += 1;
-                return SirExpr::Lea {
+                let before = SirExpr::Binary {
+                    op: BinOp::Add,
+                    lhs: Box::new(l.clone()),
+                    rhs: Box::new(r.clone()),
+                    lhs_iv,
+                    rhs_iv,
+                };
+                let after = SirExpr::Lea {
                     base: Some(Box::new(l.clone())),
-                    index: Box::new(l),
+                    index: Box::new(l.clone()),
                     scale: 1,
                     disp: 0,
                 };
+                if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                    report.algebraic_rewrites += 1;
+                    return after;
+                }
             }
             // `(a - b) + b -> a` (P7 gate S4: add_cancel_sub_right; the
             // cancelled b is evaluated twice before, never after, so the
@@ -1560,22 +1574,44 @@ fn superopt_binary(
             {
                 if let SirExpr::Int(c) = r {
                     if let Ok(d2) = i32::try_from(*disp as i64 + c) {
-                        report.lea_fusions += 1;
-                        return SirExpr::Lea {
+                        // C1 gate: lea_identity (disp-fold form).
+                        let before = SirExpr::Binary {
+                            op: BinOp::Add,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        };
+                        let after = SirExpr::Lea {
                             base: None,
                             index: index.clone(),
                             scale: *scale,
                             disp: d2,
                         };
+                        if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                            report.lea_fusions += 1;
+                            return after;
+                        }
                     }
                 } else {
-                    report.lea_fusions += 1;
-                    return SirExpr::Lea {
-                        base: Some(Box::new(r)),
+                    // C1 gate: lea_identity (base-attach form).
+                    let before = SirExpr::Binary {
+                        op: BinOp::Add,
+                        lhs: Box::new(l.clone()),
+                        rhs: Box::new(r.clone()),
+                        lhs_iv,
+                        rhs_iv,
+                    };
+                    let after = SirExpr::Lea {
+                        base: Some(Box::new(r.clone())),
                         index: index.clone(),
                         scale: *scale,
                         disp: *disp,
                     };
+                    if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                        report.lea_fusions += 1;
+                        return after;
+                    }
                 }
             }
             if let SirExpr::Lea {
@@ -1583,15 +1619,31 @@ fn superopt_binary(
                 index,
                 scale,
                 disp,
-            } = r
+            } = &r
             {
-                report.lea_fusions += 1;
-                return SirExpr::Lea {
-                    base: Some(Box::new(l)),
-                    index,
-                    scale,
-                    disp,
+                // C1 gate: lea_identity (symmetric base-attach).
+                let before = SirExpr::Binary {
+                    op: BinOp::Add,
+                    lhs: Box::new(l.clone()),
+                    rhs: Box::new(SirExpr::Lea {
+                        base: None,
+                        index: index.clone(),
+                        scale: *scale,
+                        disp: *disp,
+                    }),
+                    lhs_iv,
+                    rhs_iv,
                 };
+                let after = SirExpr::Lea {
+                    base: Some(Box::new(l.clone())),
+                    index: index.clone(),
+                    scale: *scale,
+                    disp: *disp,
+                };
+                if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                    report.lea_fusions += 1;
+                    return after;
+                }
             }
             // `Lea(Some(base), index, scale, d1) + c` -> `Lea(Some(base), index, scale, d1 + c)`!
             if let (
@@ -1605,25 +1657,47 @@ fn superopt_binary(
             ) = (&l, &r)
             {
                 if let Ok(d2) = i32::try_from(*disp as i64 + *c) {
-                    report.lea_fusions += 1;
-                    return SirExpr::Lea {
+                    // C1 gate: lea_identity (Some-base disp fold).
+                    let before = SirExpr::Binary {
+                        op: BinOp::Add,
+                        lhs: Box::new(l.clone()),
+                        rhs: Box::new(r.clone()),
+                        lhs_iv,
+                        rhs_iv,
+                    };
+                    let after = SirExpr::Lea {
                         base: Some(b.clone()),
                         index: index.clone(),
                         scale: *scale,
                         disp: d2,
                     };
+                    if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                        report.lea_fusions += 1;
+                        return after;
+                    }
                 }
             }
             // `x + disp32` -> `Lea(None, x, 1, disp32)` when chaining
+            // (P7 gate C1: lea_identity re-derives the encoding.)
             if let SirExpr::Int(c) = &r {
                 if let Ok(d) = i32::try_from(*c) {
-                    report.lea_fusions += 1;
-                    return SirExpr::Lea {
+                    let before = SirExpr::Binary {
+                        op: BinOp::Add,
+                        lhs: Box::new(l.clone()),
+                        rhs: Box::new(r.clone()),
+                        lhs_iv,
+                        rhs_iv,
+                    };
+                    let after = SirExpr::Lea {
                         base: None,
-                        index: Box::new(l),
+                        index: Box::new(l.clone()),
                         scale: 1,
                         disp: d,
                     };
+                    if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                        report.lea_fusions += 1;
+                        return after;
+                    }
                 }
             }
         }
@@ -1719,25 +1793,61 @@ fn superopt_binary(
                 disp: 0,
             } = &l
             {
+                // P7 gate C1: lea_identity -- the cancelled atom's
+                // evaluation count decreases (2 -> 0), so the
+                // checker requires it droppable (the site filter
+                // is_side_effect_free alone admits trapping atoms
+                // like a/b, whose trap would silently vanish).
                 if exprs_structurally_eq(b, &r) && is_side_effect_free(&r) {
-                    report.algebraic_rewrites += 1;
-                    return (**a).clone();
+                    let before = SirExpr::Binary {
+                        op: BinOp::Sub,
+                        lhs: Box::new(l.clone()),
+                        rhs: Box::new(r.clone()),
+                        lhs_iv,
+                        rhs_iv,
+                    };
+                    let after = (**a).clone();
+                    if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                        report.algebraic_rewrites += 1;
+                        return after;
+                    }
                 }
                 if exprs_structurally_eq(a, &r) && is_side_effect_free(&r) {
-                    report.algebraic_rewrites += 1;
-                    return (**b).clone();
+                    let before = SirExpr::Binary {
+                        op: BinOp::Sub,
+                        lhs: Box::new(l.clone()),
+                        rhs: Box::new(r.clone()),
+                        lhs_iv,
+                        rhs_iv,
+                    };
+                    let after = (**b).clone();
+                    if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                        report.algebraic_rewrites += 1;
+                        return after;
+                    }
                 }
             }
             if let SirExpr::Int(c) = &r {
                 if let Some(neg_c) = c.checked_neg() {
                     if let Ok(d) = i32::try_from(neg_c) {
-                        report.lea_fusions += 1;
-                        return SirExpr::Lea {
+                        // P7 gate C1: lea_identity (Sub disp form).
+                        let before = SirExpr::Binary {
+                            op: BinOp::Sub,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        };
+                        let after = SirExpr::Lea {
                             base: None,
-                            index: Box::new(l),
+                            index: Box::new(l.clone()),
                             scale: 1,
                             disp: d,
                         };
+                        if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                            report.lea_fusions += 1;
+                            return after;
+                        }
                     }
                 }
             }
@@ -1834,60 +1944,129 @@ fn superopt_binary(
                     }
                 }
                 // 1-cycle x86_64 LEA synthesis for *2, *3, *4, *5, *8, *9!
+                // (P7 gate C1: every arm passes lea_identity -- the
+                // checker re-derives the wrapping identity, encoding,
+                // int-typed atoms, and occurrence counts. *3/*5/*9
+                // duplicate the atom in the after form: admitted for
+                // pure int-typed atoms (incl. trapping ones, which
+                // fire identically at first evaluation either way),
+                // denied for atoms the frame cannot prove int-typed
+                // -- e.g. a Call, which the site would otherwise
+                // evaluate twice.)
                 match k {
                     2 => {
-                        report.lea_fusions += 1;
-                        return SirExpr::Lea {
+                        let before = SirExpr::Binary {
+                            op: BinOp::Mul,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        };
+                        let after = SirExpr::Lea {
                             base: None,
                             index: Box::new(x.clone()),
                             scale: 2,
                             disp: 0,
                         };
+                        if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                            report.lea_fusions += 1;
+                            return after;
+                        }
                     }
                     3 => {
-                        report.lea_fusions += 1;
-                        return SirExpr::Lea {
+                        let before = SirExpr::Binary {
+                            op: BinOp::Mul,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        };
+                        let after = SirExpr::Lea {
                             base: Some(Box::new(x.clone())),
                             index: Box::new(x.clone()),
                             scale: 2,
                             disp: 0,
                         };
+                        if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                            report.lea_fusions += 1;
+                            return after;
+                        }
                     }
                     4 => {
-                        report.lea_fusions += 1;
-                        return SirExpr::Lea {
+                        let before = SirExpr::Binary {
+                            op: BinOp::Mul,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        };
+                        let after = SirExpr::Lea {
                             base: None,
                             index: Box::new(x.clone()),
                             scale: 4,
                             disp: 0,
                         };
+                        if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                            report.lea_fusions += 1;
+                            return after;
+                        }
                     }
                     5 => {
-                        report.lea_fusions += 1;
-                        return SirExpr::Lea {
+                        let before = SirExpr::Binary {
+                            op: BinOp::Mul,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        };
+                        let after = SirExpr::Lea {
                             base: Some(Box::new(x.clone())),
                             index: Box::new(x.clone()),
                             scale: 4,
                             disp: 0,
                         };
+                        if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                            report.lea_fusions += 1;
+                            return after;
+                        }
                     }
                     8 => {
-                        report.lea_fusions += 1;
-                        return SirExpr::Lea {
+                        let before = SirExpr::Binary {
+                            op: BinOp::Mul,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        };
+                        let after = SirExpr::Lea {
                             base: None,
                             index: Box::new(x.clone()),
                             scale: 8,
                             disp: 0,
                         };
+                        if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                            report.lea_fusions += 1;
+                            return after;
+                        }
                     }
                     9 => {
-                        report.lea_fusions += 1;
-                        return SirExpr::Lea {
+                        let before = SirExpr::Binary {
+                            op: BinOp::Mul,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        };
+                        let after = SirExpr::Lea {
                             base: Some(Box::new(x.clone())),
                             index: Box::new(x.clone()),
                             scale: 8,
                             disp: 0,
                         };
+                        if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                            report.lea_fusions += 1;
+                            return after;
+                        }
                     }
                     _ if k > 0 && (k as u64).is_power_of_two() => {
                         // P7 witness gate (S2): mul_pow2_shift. Kept-once
