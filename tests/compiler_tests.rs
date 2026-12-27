@@ -11,7 +11,7 @@ use golda::span::SourceFile;
 use golda::supercompile::{
     compute_kmp_prefix_table, homeomorphic_embeds, msg_terms, subst_sym_term, SymTerm,
 };
-use golda::superopt::magic_signed_i64;
+use golda::trust::magic_signed_i64;
 use golda::{
     compile_file_to_path, compile_file_to_path_with_cpu, compile_source, compile_source_with_cpu,
 };
