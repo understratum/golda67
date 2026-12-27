@@ -1401,3 +1401,53 @@ fn p7_pipeline_select_const_arm_unreachable_from_source() {
         assert_eq!(p.report.p7_admitted, 0, "select_const_arm site unreachable from source under {policy:?}");
     }
 }
+
+// ---- S8 / B3: div/rem pow2 strength reduction ----
+
+#[test]
+fn p7_pipeline_div_pow2_shift_admits_under_certified() {
+    // The frontend stamps the refined param interval [0..100] on the
+    // Div node; the checker re-reads it from `before` and admits.
+    let src = "fn f(a: int[0..100]) -> int { return a / 4 }\nfn main() -> int { return f(9) }";
+    for policy in [Policy::Legacy, Policy::Certified] {
+        let p = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, policy).unwrap();
+        let f = p.funcs.iter().find(|f| f.name == "f").unwrap();
+        assert!(func_contains(f, &|e| matches!(e, SirExpr::Binary { op: BinOp::Shr, .. })), "div_pow2_shift applied under {policy:?}: {:?}", f.body);
+        assert!(!func_contains(f, &|e| matches!(e, SirExpr::Binary { op: BinOp::Div, .. })), "Div lowered under {policy:?}: {:?}", f.body);
+        assert_eq!(p.report.p7_admitted, 1, "div_pow2_shift admitted under {policy:?}");
+        assert_eq!(p.report.p7_rejected_operand_type, 0);
+    }
+}
+
+#[test]
+fn p7_pipeline_rem_pow2_mask_admits_under_certified() {
+    let src = "fn f(a: int[0..100]) -> int { return a % 8 }\nfn main() -> int { return f(9) }";
+    for policy in [Policy::Legacy, Policy::Certified] {
+        let p = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, policy).unwrap();
+        let f = p.funcs.iter().find(|f| f.name == "f").unwrap();
+        assert!(func_contains(f, &|e| matches!(e, SirExpr::Binary { op: BinOp::BitAnd, .. })), "rem_pow2_mask applied under {policy:?}: {:?}", f.body);
+        assert!(!func_contains(f, &|e| matches!(e, SirExpr::Binary { op: BinOp::Rem, .. })), "Rem lowered under {policy:?}: {:?}", f.body);
+        assert_eq!(p.report.p7_admitted, 1, "rem_pow2_mask admitted under {policy:?}");
+        assert_eq!(p.report.p7_rejected_operand_type, 0);
+    }
+}
+
+#[test]
+fn p7_pipeline_pow2_wrapped_negative_never_reduced() {
+    // F1 stamper obligation, pipeline pin: a dividend that can wrap
+    // negative (a - 10 over an unrefined int) never earns a nonneg
+    // stamp, so neither policy strength-reduces -- (-7)/2 = -3 must
+    // not silently become (-7)>>1 = -4.
+    for (src, op) in [
+        ("fn f(a: int) -> int { let mut n = a - 10\nreturn n / 2 }\nfn main() -> int { return f(3) }", BinOp::Div),
+        ("fn f(a: int) -> int { let mut n = a - 10\nreturn n % 4 }\nfn main() -> int { return f(3) }", BinOp::Rem),
+    ] {
+        for policy in [Policy::Legacy, Policy::Certified] {
+            let p = golda::compile_to_sir_with_tier_policy(src, OptTier::O1, policy).unwrap();
+            let f = p.funcs.iter().find(|f| f.name == "f").unwrap();
+            assert!(func_contains(f, &|e| matches!(e, SirExpr::Binary { op: o, .. } if *o == op)), "{op:?} kept under {policy:?}: {:?}", f.body);
+            assert!(!func_contains(f, &|e| matches!(e, SirExpr::Binary { op: BinOp::Shr, .. })), "no Shr under {policy:?}: {:?}", f.body);
+            assert_eq!(p.report.p7_admitted, 0, "no pow2 witness admitted under {policy:?}");
+        }
+    }
+}

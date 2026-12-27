@@ -436,3 +436,38 @@ fn p7_s8_b2_select_witnesses() {
     deny("select_same_arms", sel(bool_local(), int_local(), bool_local()), int_local(), WitnessDeny::PatternMismatch);
     deny("select_same_arms", sel(bool_local(), int_local(), int_local()), bool_local(), WitnessDeny::PatternMismatch);
 }
+
+// --- S8 / B3: div/rem pow2 strength reduction ---
+
+#[test]
+fn p7_s8_b3_pow2_witnesses() {
+    // Binary with a stamped lhs interval (the annotation the checker
+    // re-reads; see the F1 note in trust.rs).
+    let bin_iv = |op: BinOp, l: SirExpr, r: SirExpr, lo: i128| SirExpr::Binary {
+        op, lhs: Box::new(l), rhs: Box::new(r),
+        lhs_iv: Interval { lo, hi: 100, non_zero: false },
+        rhs_iv: Interval::full_i64(),
+    };
+    // Positives: pow2 divisor, stamped lo >= 0, exact after form.
+    accept(RewriteRule::DivPow2Shift, bin_iv(BinOp::Div, int_local(), SirExpr::Int(4), 0), bin(BinOp::Shr, int_local(), SirExpr::Int(2)));
+    accept(RewriteRule::RemPow2Mask, bin_iv(BinOp::Rem, int_local(), SirExpr::Int(8), 0), bin(BinOp::BitAnd, int_local(), SirExpr::Int(7)));
+    // F1 trust boundary, pinned honestly: the annotation is data. An
+    // unrefined slot with a stamped lo >= 0 interval admits -- the
+    // checker trusts the stamp; stamper soundness is audited and
+    // pinned at pipeline level (wrapped-negative dividend below).
+    // Unproven range (lo < 0) denies OperandType even with the exact
+    // after form -- the silent-divergence case ((-7)/2=-3 vs >>1=-4).
+    deny("div_pow2_shift", bin_iv(BinOp::Div, int_local(), SirExpr::Int(4), -1), bin(BinOp::Shr, int_local(), SirExpr::Int(2)), WitnessDeny::OperandType);
+    deny("div_pow2_shift", bin(BinOp::Div, int_local(), SirExpr::Int(4)), bin(BinOp::Shr, int_local(), SirExpr::Int(2)), WitnessDeny::OperandType);
+    deny("rem_pow2_mask", bin_iv(BinOp::Rem, int_local(), SirExpr::Int(8), -1), bin(BinOp::BitAnd, int_local(), SirExpr::Int(7)), WitnessDeny::OperandType);
+    // Non-int lhs class denies OperandType under a valid stamp.
+    deny("div_pow2_shift", bin_iv(BinOp::Div, float_local(), SirExpr::Int(4), 0), bin(BinOp::Shr, float_local(), SirExpr::Int(2)), WitnessDeny::OperandType);
+    // Shape: wrong shift/mask, non-pow2 or unit/negative divisors
+    // (unit is div_one_right's form), wrong after-op all deny.
+    deny("div_pow2_shift", bin_iv(BinOp::Div, int_local(), SirExpr::Int(4), 0), bin(BinOp::Shr, int_local(), SirExpr::Int(1)), WitnessDeny::PatternMismatch);
+    deny("rem_pow2_mask", bin_iv(BinOp::Rem, int_local(), SirExpr::Int(8), 0), bin(BinOp::BitAnd, int_local(), SirExpr::Int(3)), WitnessDeny::PatternMismatch);
+    deny("div_pow2_shift", bin_iv(BinOp::Div, int_local(), SirExpr::Int(3), 0), bin(BinOp::Shr, int_local(), SirExpr::Int(1)), WitnessDeny::PatternMismatch);
+    deny("div_pow2_shift", bin_iv(BinOp::Div, int_local(), SirExpr::Int(1), 0), bin(BinOp::Shr, int_local(), SirExpr::Int(0)), WitnessDeny::PatternMismatch);
+    deny("rem_pow2_mask", bin_iv(BinOp::Rem, int_local(), SirExpr::Int(-4), 0), bin(BinOp::BitAnd, int_local(), SirExpr::Int(-5)), WitnessDeny::PatternMismatch);
+    deny("div_pow2_shift", bin_iv(BinOp::Div, int_local(), SirExpr::Int(4), 0), bin(BinOp::BitAnd, int_local(), SirExpr::Int(3)), WitnessDeny::PatternMismatch);
+}

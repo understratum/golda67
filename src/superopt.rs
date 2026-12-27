@@ -1947,19 +1947,43 @@ fn superopt_binary(
                 if *d > 1 && (*d as u64).is_power_of_two() && lhs_iv.lo >= 0 {
                     // Safety-Guided Superoptimization!
                     // Because Golda proved `lhs >= 0`, signed division by `2^k` is a single 1-cycle `shr`!
+                    // P7 witness gate (S8/B3): div_pow2_shift. The
+                    // checker re-derives the nonneg proof from the
+                    // before node's lhs_iv annotation and the exact
+                    // Shr form; on deny fall through (the generic magic
+                    // note below still applies, Div is kept).
                     let sh = (*d as u64).trailing_zeros() as i64;
-                    report.magic_divisions_synthesized += 1;
-                    report.estimated_cycles_saved += 34;
-                    report.notes.push(format!(
-                        "refinement-guided superopt: proved dividend >= 0, lowered `/ {d}` to 1-cycle `shr {sh}`"
-                    ));
-                    return SirExpr::Binary {
-                        op: BinOp::Shr,
-                        lhs: Box::new(l),
-                        rhs: Box::new(SirExpr::Int(sh)),
-                        lhs_iv,
-                        rhs_iv: Interval::exact(sh),
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::DivPow2Shift.name().to_string(),
+                        before: SirExpr::Binary {
+                            op: BinOp::Div,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        },
+                        after: SirExpr::Binary {
+                            op: BinOp::Shr,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(SirExpr::Int(sh)),
+                            lhs_iv,
+                            rhs_iv: Interval::exact(sh),
+                        },
                     };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        report.magic_divisions_synthesized += 1;
+                        report.estimated_cycles_saved += 34;
+                        report.notes.push(format!(
+                            "refinement-guided superopt: proved dividend >= 0, lowered `/ {d}` to 1-cycle `shr {sh}`"
+                        ));
+                        return SirExpr::Binary {
+                            op: BinOp::Shr,
+                            lhs: Box::new(l),
+                            rhs: Box::new(SirExpr::Int(sh)),
+                            lhs_iv,
+                            rhs_iv: Interval::exact(sh),
+                        };
+                    }
                 }
                 if *d > 1 {
                     report.magic_divisions_synthesized += 1;
@@ -1999,19 +2023,41 @@ fn superopt_binary(
             }
             if let SirExpr::Int(d) = &r {
                 if *d > 1 && (*d as u64).is_power_of_two() && lhs_iv.lo >= 0 {
+                    // P7 witness gate (S8/B3): rem_pow2_mask. Same
+                    // re-derived nonneg proof as div_pow2_shift; the
+                    // checker recomputes the mask form.
                     let mask = *d - 1;
-                    report.magic_divisions_synthesized += 1;
-                    report.estimated_cycles_saved += 34;
-                    report.notes.push(format!(
-                        "refinement-guided superopt: proved dividend >= 0, lowered `% {d}` to 1-cycle `& {mask}`"
-                    ));
-                    return SirExpr::Binary {
-                        op: BinOp::BitAnd,
-                        lhs: Box::new(l),
-                        rhs: Box::new(SirExpr::Int(mask)),
-                        lhs_iv,
-                        rhs_iv: Interval::exact(mask),
+                    let witness = crate::trust::RewriteWitness {
+                        rule: crate::trust::RewriteRule::RemPow2Mask.name().to_string(),
+                        before: SirExpr::Binary {
+                            op: BinOp::Rem,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        },
+                        after: SirExpr::Binary {
+                            op: BinOp::BitAnd,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(SirExpr::Int(mask)),
+                            lhs_iv,
+                            rhs_iv: Interval::exact(mask),
+                        },
                     };
+                    if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                        report.magic_divisions_synthesized += 1;
+                        report.estimated_cycles_saved += 34;
+                        report.notes.push(format!(
+                            "refinement-guided superopt: proved dividend >= 0, lowered `% {d}` to 1-cycle `& {mask}`"
+                        ));
+                        return SirExpr::Binary {
+                            op: BinOp::BitAnd,
+                            lhs: Box::new(l),
+                            rhs: Box::new(SirExpr::Int(mask)),
+                            lhs_iv,
+                            rhs_iv: Interval::exact(mask),
+                        };
+                    }
                 }
                 if *d > 1 {
                     report.magic_divisions_synthesized += 1;

@@ -1436,6 +1436,7 @@ pub enum RewriteRule {
     ConstFold, FatPtrProjection,
     NegNeg, BitNotBitNot, NotNot, ConstUnaryFold,
     SelectConstArm, SelectSameArms,
+    DivPow2Shift, RemPow2Mask,
 }
 impl RewriteRule {
     pub fn from_name(name: &str) -> Option<Self> {
@@ -1479,6 +1480,8 @@ impl RewriteRule {
             "const_unary_fold" => Self::ConstUnaryFold,
             "select_const_arm" => Self::SelectConstArm,
             "select_same_arms" => Self::SelectSameArms,
+            "div_pow2_shift" => Self::DivPow2Shift,
+            "rem_pow2_mask" => Self::RemPow2Mask,
             _ => return None,
         })
     }
@@ -1523,6 +1526,8 @@ impl RewriteRule {
             Self::ConstUnaryFold => "const_unary_fold",
             Self::SelectConstArm => "select_const_arm",
             Self::SelectSameArms => "select_same_arms",
+            Self::DivPow2Shift => "div_pow2_shift",
+            Self::RemPow2Mask => "rem_pow2_mask",
         }
     }
 }
@@ -1954,6 +1959,52 @@ pub fn check_rewrite_witness(w: &RewriteWitness, func: &SirFunc) -> WitnessVerdi
             Ok(()) => WV::Accept,
             Err(d) => deny(d),
         };
+    }
+    // div_pow2_shift / rem_pow2_mask (S8/B3): x / 2^k -> x >> k and
+    // x % 2^k -> x & (2^k - 1) for a literal pow2 divisor (k >= 1,
+    // mirroring the site guard). Sound only for x >= 0 -- (-7)/2 = -3
+    // but (-7)>>1 = -4 -- so the checker re-derives the nonneg proof
+    // from the `before` node's lhs interval annotation (the F1 trust
+    // boundary: annotations are data the checker re-reads; stamper
+    // soundness is a named obligation of this slice) and requires
+    // int_typed(lhs). Divisor 1 is div_one_right's territory and
+    // denies here. An unproven range denies OperandType (BCE
+    // precedent); lhs is kept-once, so no droppable requirement.
+    if matches!(rule, RewriteRule::DivPow2Shift | RewriteRule::RemPow2Mask) {
+        let is_div = rule == RewriteRule::DivPow2Shift;
+        let extracted = match &w.before {
+            SirExpr::Binary { op, lhs, rhs, lhs_iv, .. }
+                if *op == (if is_div { BinOp::Div } else { BinOp::Rem }) =>
+            {
+                match rhs.as_ref() {
+                    SirExpr::Int(d) if *d > 1 && (*d as u64).is_power_of_two() =>
+                        Some((lhs.as_ref(), *d, *lhs_iv)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let Some((lhs, d, lhs_iv)) = extracted else { return deny(WD::PatternMismatch) };
+        let expected = if is_div {
+            SirExpr::Binary {
+                op: BinOp::Shr,
+                lhs: Box::new(lhs.clone()),
+                rhs: Box::new(SirExpr::Int((d as u64).trailing_zeros() as i64)),
+                lhs_iv: crate::ast::Interval::full_i64(),
+                rhs_iv: crate::ast::Interval::full_i64(),
+            }
+        } else {
+            SirExpr::Binary {
+                op: BinOp::BitAnd,
+                lhs: Box::new(lhs.clone()),
+                rhs: Box::new(SirExpr::Int(d - 1)),
+                lhs_iv: crate::ast::Interval::full_i64(),
+                rhs_iv: crate::ast::Interval::full_i64(),
+            }
+        };
+        if !expr_eq(&w.after, &expected) { return deny(WD::PatternMismatch); }
+        if lhs_iv.lo < 0 || !int_typed(lhs, func) { return deny(WD::OperandType); }
+        return WV::Accept;
     }
     // Dropped-operand rules: x * 0 -> 0 (either side), x ^ x -> 0,
     // x & 0 -> 0, x - x -> 0, x % 1 -> 0 (operand fully dropped).
