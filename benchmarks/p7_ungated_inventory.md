@@ -48,13 +48,13 @@ sites below (class B), verified against `check_rewrite_witness`.
 | `superopt.rs` Mul `k == -1` (:1487) | `x * -1 -> -x` | `mul_neg_one_{right,left}` kept-operand transform |
 | `superopt.rs` Div arm (~1552) | `x / 1 -> x` | `div_one_right` kept-operand |
 | `superopt.rs` Rem arm (~1599) | `x % 1 -> 0`, `x % -1 -> 0` (guard `is_side_effect_free`) | `rem_one_right` dropped-operand |
-| `superopt.rs` Div/Rem pow2 arms (~1560/1605) | `x / 2^k -> x >> k`, `x % 2^k -> x & (2^k-1)` for proven `x >= 0` | interval-carrying rules: witness `Binary` already carries `lhs_iv`; checker verifies `lo >= 0` + pow2 const divisor |
+| `superopt.rs` Div/Rem pow2 arms (~1560/1605) | `x / 2^k -> x >> k`, `x % 2^k -> x & (2^k-1)` for proven `x >= 0` | interval-carrying rules: witness `Binary` already carries `lhs_iv`; checker verifies `lo >= 0` + pow2 const divisor — **S8/B3 gated** (`div_pow2_shift`/`rem_pow2_mask`; F1 stamper audit in whitelist addendum) |
 | `superopt.rs` Mul pow2 arm (~1542) | `x * 2^k -> x << k` | wrapping identity rule (checker recomputes `2^k` shift equality on the const) |
 | `superopt.rs` cancellation arms (~1298/1400/1650) | `(a-b)+b -> a`, `(a+b)-b -> a`, `(a^b)^b -> a` (+symmetric, Lea variants) | structural-equal cancellation rules; dropped duplicate operand must be `droppable` (site guard is only `is_side_effect_free`) |
 | `superopt.rs` absorption arms (~1740-1783) | `(x&y) \| (x&~y) -> x` (AndNot and BitNot forms) | absorption rule; dropped `y` evaluations droppable, structural identities re-derived |
-| `superopt.rs` `superopt_expr` unary arms (~1067/1072/1077) | `-(-x) -> x`, `~(~x) -> x`, `!(!x) -> x` | involution kept-operand rules |
-| `superopt.rs` `superopt_expr` Select arm (~1109) | `select(c, t, t) -> t` | dropped-condition rule: `droppable(c)` |
-| `superopt.rs` const fold (:1256); `ssa_opt.rs:1393/1398` MulHi64/UMulHi64 folds | both-operands-literal evaluation | const-evaluation rules: checker recomputes the exact op (incl. `checked_div`/`checked_rem` None = no fold) |
+| `superopt.rs` `superopt_expr` unary arms (~1067/1072/1077) | `-(-x) -> x`, `~(~x) -> x`, `!(!x) -> x` | involution kept-operand rules — **S8/B1 gated** (`neg_neg`/`bitnot_bitnot`/`not_not` + `const_unary_fold`) |
+| `superopt.rs` `superopt_expr` Select arm (~1109) | `select(c, t, t) -> t` | dropped-condition rule: `droppable(c)` — **S8/B2 gated** (`select_same_arms`; Bool-literal form `select_const_arm`, source-unreachable) |
+| `superopt.rs` const fold (:1256); `ssa_opt.rs:1393/1398` MulHi64/UMulHi64 folds | both-operands-literal evaluation | const-evaluation rules: checker recomputes the exact op (incl. `checked_div`/`checked_rem` None = no fold); MulHi64/UMulHi64 StdCall folds **S8/B5 gated** via the same `const_fold` form |
 | `ssa_opt.rs:1372/1378` FatPtr scalarization | `FatPtrRawPtr(FatPtrMake(p,l)) -> p`, len projections | projection-identity rules; dropped other component droppable |
 | `ssa_opt.rs:615` trailing dead-assign loop | remove `Assign{slot,val}` when slot unread later in the block | `dead_local_store` liveness variant: checker scans the **whole function** for slot reads (stronger than the site's block-local guard; SIR slots are function-scoped) + `droppable(val)` |
 | `ssa_opt.rs` `prune_unread_and_collapse_stmts:1891` (unread sites ~1908/1922), `run_dce_stmts:2058` (~2075) | remove unread `Let`/`Assign` (no reads func-wide per site analysis) | same func-wide no-read checker variant as above (single-stmt window, `after == []`) |
@@ -68,14 +68,14 @@ sites below (class B), verified against `check_rewrite_witness`.
 | Site | Transformation | Missing facility |
 |---|---|---|
 | `superopt.rs` LEA fusion family (Add/Sub/Mul arms, ~1309-1368, ~1440, ~1497-1542 incl. `x+x -> Lea`, `*2/*3/*4/*5/*8/*9` synth) | address-arithmetic identities | a Lea-identity checker family (scale/disp algebra over `base`/`index` exprs + droppable side operands). Doable but a new rule family, not a generalization of an existing one. |
-| `superopt.rs` magic division (~1576+, `*d > 1` arms); `ssa_opt.rs:1819` `rewrite_div_to_runtime_magic` | Granlund-Montgomery multiplier synthesis | per-site witness is the wrong tool: correctness is a property of (multiplier, shift, divisor) triples — already covered by the dedicated property grid (`magic_division_property_tests`) + Phase E capsule. A witness form would need a magic-triple verifier in trust.rs. |
-| `superopt.rs:488/569` Kernighan popcnt collapse; BMI idioms AndNot/Blsi/Blsr (~1674-1720) | loop/idiom synthesis | loop-shape + idiom pattern checkers (termination/counting semantics for popcnt). |
+| `superopt.rs` magic division (~1576+, `*d > 1` arms); `ssa_opt.rs:1819` `rewrite_div_to_runtime_magic` | Granlund-Montgomery multiplier synthesis | per-site witness is the wrong tool: correctness is a property of (multiplier, shift, divisor) triples — already covered by the dedicated property grid (`magic_division_property_tests`) + Phase E capsule. A witness form would need a magic-triple verifier in trust.rs. **S9/C2 gated**: F5 verifier landed in `src/trust.rs` (exact re-derivation; audit addendum S9). |
+| `superopt.rs:488/569` Kernighan popcnt collapse; BMI idioms AndNot/Blsi/Blsr (~1674-1720) | loop/idiom synthesis | loop-shape + idiom pattern checkers (termination/counting semantics for popcnt). The BMI expr patterns were reclassified class-B in the class-C design rescan (pure expr patterns, not loop collapses) and **gated in S8/B4** (`andn_left`/`andn_right`, `blsi`, `blsr`); the Kernighan popcnt loop remains C3. |
 | `superopt.rs:692` `try_collapse_for_range` (Gauss :715, Faulhaber :746, XOR :788), `par_reduce` collapses (:1134/:1159) | closed-form loop replacement | closed-form equivalence checker over ranges (series identities + overflow semantics). Phase E capsule is today's backstop. |
 | `superopt.rs:2797` density superoptimization | search-based loop-free block replacement | route through existing `check_region_capsule` per block (admission at site) — the capsule facility exists; the site plumbing (live-in/out computation at the search site) does not. |
 | `egraph.rs:1204-1216` saturation + extraction (incl. `fma_contractions` :1214) | e-graph rewrite extraction; Mul+Add -> FMA | extraction-choice certification (per-rewrite justification inside the e-graph) + float exactness analysis for FMA contraction (single-rounding divergence is the *point* — needs an exactness precondition checker). Capsule backstop applies. |
 | `superopt.rs:178` callee-inline return remap | call inlining substitution | inlining facility: arg effect/trap accounting at each use site, slot remapping proof. |
 | `ssa_opt.rs:1450` GVN copy-prop step 1b; `:1463` GVN available-expr step 2 | versioned scalar substitutions | dataflow-provenance facility (versions/positions are not carried by expr witnesses) — same class of work load_forwarding phase 2/3 did for stores, generalized to scalar defs. |
-| `ssa_opt.rs:1505` LICM hoist, `:1584` invariant array-sum hoist, `:1624` runtime-invariant (magic divisor) hoist | loop motion | loop-invariance/preheader provenance facility + (for :1624) the magic-triple verifier above. |
+| `ssa_opt.rs:1505` LICM hoist, `:1584` invariant array-sum hoist, `:1624` runtime-invariant (magic divisor) hoist | loop motion | loop-invariance/preheader provenance facility + (for :1624) the magic-triple verifier above. Divider part **S9-gated** via C2 (`admit_runtime_magic`); invariant-Let/ArraySum provenance remains class C (C9 parts (1)(2)). |
 | `ssa_opt.rs:1681` `canonicalize_full_array_reduction` | full-array reduction canonicalization | reduction-pattern identity checker over loop bodies. |
 | `ssa_opt.rs:252` `fold_cfg_block_local_branch_temps` (inc. :346) | fold block-local branch temps into CFG branch conds | cross-block stmt-window facility (windows spanning blocks/terminators). |
 | `ssa_opt.rs:984` `dedup_identical_cfg_blocks` (inc. :1076) | identical-block merging (ICF) | CFG equivalence checker (terminators + jump-target coherence, not just stmt equality). |
@@ -94,3 +94,39 @@ mul_zero (superopt), bounds_check_elimination (scev), dead_store_overwrite
 + dead_local_store Assign arms and load_forwarding interception
 (ssa_opt), Phase E capsule backstop (tiers). See
 `benchmarks/p7_whitelist_audit.md` addendum.
+
+## Addendum (S8): B1–B6 gated
+
+All class-B leftovers from the class-C design rescan are now gated,
+one commit per piece (rules/sites/pins: `p7_whitelist_audit.md` S8
+addendum): B1 unary involutions + literal folds, B2 select collapses,
+B3 div/rem pow2 (with F1 stamper audit), B4 BMI expr idioms
+(reclassified from the class-C row above), B5 MulHi64/UMulHi64 folds,
+B6 add reassociation in codegen prep (rescan find — previously
+ungated and uncounted, not inventoried here before S8).
+
+
+## Addendum (S9): C2 gated; class-C remainder recount
+
+The magic-division class-C row above is gated (facility F5):
+`check_magic_triple_signed` / `check_magic_triple_unsigned` with
+`admit_magic_signed` / `admit_magic_unsigned` /
+`admit_runtime_magic` in `src/trust.rs`, synthesis
+single-sourced there (rules/sites/pins: `p7_whitelist_audit.md`
+S9 addendum; grid 333,594 cases vs i128/u128, 0 divergences).
+
+Class-C remainder after S9 (design §C enumeration): C1 LEA
+family, C3 popcnt, C4 closed forms, C5 density, C6 egraph+FMA,
+C7 inlining, C8 GVN scalar steps, C9 LICM parts (1)(2), C10
+array-reduction canonicalize, C11 CFG branch-temp fold, C12
+block merge, C13 branch-chain load hoist, C14 single-use let
+forwarding, C16 len rematerialization -- 14 items (C9 partial;
+C2 closed, C15 closed inside B3). Facilities: F5 landed with
+C2; F2/F3/F4 remain unbuilt.
+
+C9-divider unblocked: with the magic-triple verifier landed,
+the C9 slice no longer waits on C2 (the divider rewrite is
+admitted at gate (b); what remains is the invariance/preheader
+provenance facility for parts (1)(2)). Recorded here as the
+next available slice; not started pending coordinator
+confirmation.

@@ -24,7 +24,8 @@ use crate::ast::{
     SuperoptReport, Type, UnaryOp,
 };
 use crate::stdlib::StdFn;
-use crate::typed_ids::{StrRef, StringPool};
+use crate::typed_ids::{SlotId, SlotTable, StrRef, StringPool};
+use std::rc::Rc;
 
 const MAX_FUTAMURA_CFG_STATES: usize = 512;
 const MAX_STATIC_UNROLL_TRIPS: i64 = 512;
@@ -597,20 +598,116 @@ fn extract_opcode_constants(stmts: &[SirStmt], op_slots: &[usize], out: &mut Vec
 // 3. POLYVARIANT PARTIAL EVALUATOR (`mix`) & DIRECT `SirStmt::CfgGraph` BUILDER
 // ============================================================================
 
-#[derive(Debug, Clone, Default)]
+/// Static environment of one specialization (P3 S5).
+///
+/// Keys are typed slot handles minted by the specialization's `SlotTable`.
+/// The SIR-facing API takes raw `usize` slot indices and adopts them through the
+/// table: reads treat an index outside the table as an absent fact, writes treat
+/// it as an internal invariant violation (E0922). Forks share the table via `Rc`.
+#[derive(Debug, Clone)]
 struct MixEnv {
-    ints: HashMap<usize, i64>,
-    bools: HashMap<usize, bool>,
-    strs: HashMap<usize, StrRef>, // slot -> handle into `prog_strings`
-    arrays: HashMap<usize, Vec<i64>>,
+    table: Rc<SlotTable>,
+    ints: HashMap<SlotId, i64>,
+    bools: HashMap<SlotId, bool>,
+    strs: HashMap<SlotId, StrRef>, // slot -> handle into `prog_strings`
+    arrays: HashMap<SlotId, Vec<i64>>,
 }
 
 impl MixEnv {
+    fn new(table: Rc<SlotTable>) -> Self {
+        MixEnv {
+            table,
+            ints: HashMap::new(),
+            bools: HashMap::new(),
+            strs: HashMap::new(),
+            arrays: HashMap::new(),
+        }
+    }
+
+    /// SIR boundary for reads: an index outside the table has no facts.
+    fn adopt(&self, s: usize) -> Option<SlotId> {
+        self.table.adopt(s).ok()
+    }
+
+    /// SIR boundary for writes: a slot outside the table is malformed input.
+    fn adopt_write(&self, s: usize) -> SlotId {
+        self.table
+            .adopt(s)
+            .unwrap_or_else(|e| panic!("internal: SIR slot {s} rejected by slot table ({})", e.code()))
+    }
+
+    fn egress(&self, id: SlotId) -> usize {
+        self.table
+            .index_of(id)
+            .unwrap_or_else(|e| panic!("internal: slot handle rejected by checked remap ({})", e.code()))
+    }
+
+    fn int(&self, s: usize) -> Option<i64> {
+        self.ints.get(&self.adopt(s)?).copied()
+    }
+    fn bool_of(&self, s: usize) -> Option<bool> {
+        self.bools.get(&self.adopt(s)?).copied()
+    }
+    fn str_of(&self, s: usize) -> Option<StrRef> {
+        self.strs.get(&self.adopt(s)?).copied()
+    }
+    fn arr(&self, s: usize) -> Option<&Vec<i64>> {
+        self.arrays.get(&self.adopt(s)?)
+    }
+    fn arr_mut(&mut self, s: usize) -> Option<&mut Vec<i64>> {
+        let id = self.adopt(s)?;
+        self.arrays.get_mut(&id)
+    }
+    fn has_arr(&self, s: usize) -> bool {
+        self.adopt(s).is_some_and(|id| self.arrays.contains_key(&id))
+    }
+    fn has_str(&self, s: usize) -> bool {
+        self.adopt(s).is_some_and(|id| self.strs.contains_key(&id))
+    }
+
+    fn set_int(&mut self, s: usize, v: i64) {
+        let id = self.adopt_write(s);
+        self.ints.insert(id, v);
+    }
+    fn set_bool(&mut self, s: usize, v: bool) {
+        let id = self.adopt_write(s);
+        self.bools.insert(id, v);
+    }
+    fn set_str(&mut self, s: usize, v: StrRef) {
+        let id = self.adopt_write(s);
+        self.strs.insert(id, v);
+    }
+    fn set_arr(&mut self, s: usize, v: Vec<i64>) {
+        let id = self.adopt_write(s);
+        self.arrays.insert(id, v);
+    }
+    fn remove_arr(&mut self, s: usize) {
+        if let Some(id) = self.adopt(s) {
+            self.arrays.remove(&id);
+        }
+    }
+
+    /// Egress for set-based analysis: keys as raw indices, checked on the way out.
+    fn int_slots(&self) -> Vec<usize> {
+        self.ints.keys().map(|&id| self.egress(id)).collect()
+    }
+    fn bool_slots(&self) -> Vec<usize> {
+        self.bools.keys().map(|&id| self.egress(id)).collect()
+    }
+    fn str_slots(&self) -> Vec<usize> {
+        self.strs.keys().map(|&id| self.egress(id)).collect()
+    }
+    fn arr_slots(&self) -> Vec<usize> {
+        self.arrays.keys().map(|&id| self.egress(id)).collect()
+    }
+
     fn invalidate(&mut self, slot: usize) {
-        self.ints.remove(&slot);
-        self.bools.remove(&slot);
-        self.strs.remove(&slot);
-        self.arrays.remove(&slot);
+        if let Some(id) = self.adopt(slot) {
+            self.ints.remove(&id);
+            self.bools.remove(&id);
+            self.strs.remove(&id);
+            self.arrays.remove(&id);
+        }
     }
 
     fn intersect_from(&mut self, other: &MixEnv) {
@@ -667,7 +764,7 @@ fn specialize_with_bta(
     report: &mut SuperoptReport,
 ) -> SirFunc {
     let mut interner = StrInterner::new();
-    let mut env = MixEnv::default();
+    let mut env = MixEnv::new(Rc::new(SlotTable::new(interp.locals.len())));
     let mut locals = interp.locals.clone();
     let mut new_params = Vec::new();
     let mut static_cursor = 0usize;
@@ -680,17 +777,17 @@ fn specialize_with_bta(
                 static_cursor += 1;
                 match sval {
                     StaticVal::Int(v) => {
-                        env.ints.insert(*pslot, *v);
+                        env.set_int(*pslot, *v);
                     }
                     StaticVal::Bool(b) => {
-                        env.bools.insert(*pslot, *b);
+                        env.set_bool(*pslot, *b);
                     }
                     StaticVal::Str(s) => {
                         let sid = interner.intern(prog_strings, s);
-                        env.strs.insert(*pslot, sid);
+                        env.set_str(*pslot, sid);
                     }
                     StaticVal::IntArray(arr) => {
-                        env.arrays.insert(*pslot, arr.clone());
+                        env.set_arr(*pslot, arr.clone());
                     }
                 }
                 static_param_inits.push((*pslot, pty.clone(), sval.clone()));
@@ -802,7 +899,7 @@ fn peval_block(
                 env.invalidate(*slot);
                 // Check static array literal / slice alias first
                 if let Some(arr) = try_eval_static_array(init, env) {
-                    env.arrays.insert(*slot, arr);
+                    env.set_arr(*slot, arr);
                     let p_init = peval_expr(init, env, prog_strings);
                     out.push(SirStmt::Let {
                         slot: *slot,
@@ -830,13 +927,13 @@ fn peval_block(
                 let p_idx = peval_expr(idx, env, prog_strings);
                 let p_val = peval_expr(val, env, prog_strings);
                 if let (SirExpr::Int(k), SirExpr::Int(v)) = (&p_idx, &p_val) {
-                    if let Some(arr) = env.arrays.get_mut(base_slot) {
+                    if let Some(arr) = env.arr_mut(*base_slot) {
                         if *k >= 0 && (*k as usize) < arr.len() {
                             arr[*k as usize] = *v;
                         }
                     }
                 } else {
-                    env.arrays.remove(base_slot);
+                    env.remove_arr(*base_slot);
                 }
                 out.push(SirStmt::IndexAssign {
                     base_slot: *base_slot,
@@ -934,7 +1031,7 @@ fn peval_block(
                         let mut broke_return = false;
                         for iv in *s..*e {
                             env.invalidate(*iter_slot);
-                            env.ints.insert(*iter_slot, iv);
+                            env.set_int(*iter_slot, iv);
                             let step_stmts = peval_block(body, env, locals, prog_strings, report);
                             let div = stmts_diverge(&step_stmts);
                             out.extend(step_stmts);
@@ -1089,9 +1186,8 @@ fn try_build_direct_futamura_cfg(
     // 2. Every assignment `s = rhs` inside `body` depends ONLY on static constants/arrays/strings
     //    and candidate state variables (never on dynamic inputs!).
     let mut candidate_states: HashSet<usize> = outer_env
-        .ints
-        .keys()
-        .copied()
+        .int_slots()
+        .into_iter()
         .filter(|s| mutated.contains(s))
         .collect();
 
@@ -1101,12 +1197,11 @@ fn try_build_direct_futamura_cfg(
 
     // Refine `candidate_states` to fixed point: drop any slot assigned a dynamic expression!
     let mut static_env_slots: HashSet<usize> = outer_env
-        .ints
-        .keys()
-        .chain(outer_env.bools.keys())
-        .chain(outer_env.strs.keys())
-        .chain(outer_env.arrays.keys())
-        .copied()
+        .int_slots()
+        .into_iter()
+        .chain(outer_env.bool_slots())
+        .chain(outer_env.str_slots())
+        .chain(outer_env.arr_slots())
         .collect();
     for &m in &mutated {
         if !candidate_states.contains(&m) {
@@ -1140,10 +1235,9 @@ fn try_build_direct_futamura_cfg(
     //   static constant/length in `cond`/`If`/`Switch` (`pc < len(prog)`, `state == 0`).
     // - `stack_states`: index a fixed-size local `[T; N]` array (`stack[sp & 7]`).
     let static_data_slots: HashSet<usize> = outer_env
-        .arrays
-        .keys()
-        .chain(outer_env.strs.keys())
-        .copied()
+        .arr_slots()
+        .into_iter()
+        .chain(outer_env.str_slots())
         .collect();
     let mut primary_states = Vec::new();
     let mut all_state_slots = Vec::new();
@@ -1368,7 +1462,7 @@ fn run_polyvariant_cfg_bfs(
 ) -> Option<Vec<SirStmt>> {
     let init_state: Vec<(usize, i64)> = state_slots
         .iter()
-        .map(|&s| (s, outer_env.ints[&s]))
+        .map(|&s| (s, outer_env.int(s).expect("state slot has a known integer value")))
         .collect();
 
     // Build base environment containing only loop-invariant static facts (`prog`, `pat`, `len`, etc.)
@@ -1409,7 +1503,7 @@ fn run_polyvariant_cfg_bfs(
         let entry_bb = state_to_entry_bb[&sigma];
         let mut step_env = base_env.clone();
         for &(s, v) in &sigma {
-            step_env.ints.insert(s, v);
+            step_env.set_int(s, v);
         }
 
         let p_cond = peval_expr(cond, &step_env, prog_strings);
@@ -1585,7 +1679,7 @@ fn trace_slice(
                     let SirExpr::Int(v) = p_val else {
                         return None;
                     };
-                    env.ints.insert(*slot, v);
+                    env.set_int(*slot, v);
                 } else {
                     env.invalidate(*slot);
                     record_scalar_fact(*slot, &p_val, &mut env, prog_strings);
@@ -1631,7 +1725,7 @@ fn trace_slice(
             }
             SirStmt::Break => {
                 for &s in state_slots {
-                    if let Some(&v) = env.ints.get(&s) {
+                    if let Some(v) = env.int(s) {
                         emitted.push(SirStmt::Assign {
                             slot: s,
                             val: SirExpr::Int(v),
@@ -1731,7 +1825,7 @@ fn wrap_seq(mut prefix: Vec<SirStmt>, tree: TraceTree) -> TraceTree {
 fn extract_sigma(state_slots: &[usize], env: &MixEnv) -> Option<Vec<(usize, i64)>> {
     let mut out = Vec::with_capacity(state_slots.len());
     for &s in state_slots {
-        out.push((s, *env.ints.get(&s)?));
+        out.push((s, env.int(s)?));
     }
     Some(out)
 }
@@ -2314,11 +2408,11 @@ fn peval_expr(e: &SirExpr, env: &MixEnv, prog_strings: &StringPool) -> SirExpr {
     match e {
         SirExpr::Int(_) | SirExpr::FloatBits(_) | SirExpr::Bool(_) | SirExpr::StrId(_) => e.clone(),
         SirExpr::Var(s) => {
-            if let Some(&v) = env.ints.get(s) {
+            if let Some(v) = env.int(*s) {
                 SirExpr::Int(v)
-            } else if let Some(&b) = env.bools.get(s) {
+            } else if let Some(b) = env.bool_of(*s) {
                 SirExpr::Bool(b)
-            } else if let Some(&sid) = env.strs.get(s) {
+            } else if let Some(sid) = env.str_of(*s) {
                 SirExpr::StrId(sir_str_index(prog_strings, sid))
             } else {
                 SirExpr::Var(*s)
@@ -2465,7 +2559,7 @@ fn peval_expr(e: &SirExpr, env: &MixEnv, prog_strings: &StringPool) -> SirExpr {
             elem_size,
         } => {
             let pi = peval_expr(idx, env, prog_strings);
-            if let (Some(arr), SirExpr::Int(k)) = (env.arrays.get(base_slot), &pi) {
+            if let (Some(arr), SirExpr::Int(k)) = (env.arr(*base_slot), &pi) {
                 if *k >= 0 && (*k as usize) < arr.len() {
                     return SirExpr::Int(arr[*k as usize]);
                 }
@@ -2484,7 +2578,7 @@ fn peval_expr(e: &SirExpr, env: &MixEnv, prog_strings: &StringPool) -> SirExpr {
         } => {
             let pi = peval_expr(idx, env, prog_strings);
             let pf = peval_expr(fallback, env, prog_strings);
-            if let (Some(arr), SirExpr::Int(k)) = (env.arrays.get(base_slot), &pi) {
+            if let (Some(arr), SirExpr::Int(k)) = (env.arr(*base_slot), &pi) {
                 if *k >= 0 && (*k as usize) < arr.len() {
                     return SirExpr::Int(arr[*k as usize]);
                 } else {
@@ -2503,7 +2597,7 @@ fn peval_expr(e: &SirExpr, env: &MixEnv, prog_strings: &StringPool) -> SirExpr {
             match func {
                 StdFn::SliceLen => {
                     if let Some(SirExpr::Var(s)) = args.first() {
-                        if let Some(arr) = env.arrays.get(s) {
+                        if let Some(arr) = env.arr(*s) {
                             return SirExpr::Int(arr.len() as i64);
                         }
                     }
@@ -2512,7 +2606,7 @@ fn peval_expr(e: &SirExpr, env: &MixEnv, prog_strings: &StringPool) -> SirExpr {
                     if args.len() >= 2 {
                         let pi = peval_expr(&args[1], env, prog_strings);
                         if let (SirExpr::Var(s), SirExpr::Int(k)) = (&args[0], &pi) {
-                            if let Some(arr) = env.arrays.get(s) {
+                            if let Some(arr) = env.arr(*s) {
                                 if *k >= 0 && (*k as usize) < arr.len() {
                                     return SirExpr::Int(arr[*k as usize]);
                                 }
@@ -2646,13 +2740,13 @@ fn peval_expr(e: &SirExpr, env: &MixEnv, prog_strings: &StringPool) -> SirExpr {
 
 fn try_eval_static_array(e: &SirExpr, env: &MixEnv) -> Option<Vec<i64>> {
     match e {
-        SirExpr::Var(s) => env.arrays.get(s).cloned(),
+        SirExpr::Var(s) => env.arr(*s).cloned(),
         SirExpr::StdCall {
             func: StdFn::SliceFromArray,
             args,
         } => {
             if let Some(SirExpr::Var(s)) = args.first() {
-                env.arrays.get(s).cloned()
+                env.arr(*s).cloned()
             } else {
                 None
             }
@@ -2662,7 +2756,7 @@ fn try_eval_static_array(e: &SirExpr, env: &MixEnv) -> Option<Vec<i64>> {
             for el in elems {
                 match el {
                     SirExpr::Int(v) => out.push(*v),
-                    SirExpr::Var(s) => out.push(*env.ints.get(s)?),
+                    SirExpr::Var(s) => out.push(env.int(*s)?),
                     _ => return None,
                 }
             }
@@ -2670,7 +2764,7 @@ fn try_eval_static_array(e: &SirExpr, env: &MixEnv) -> Option<Vec<i64>> {
         }
         SirExpr::ArrayRepeat { val, len, .. } if *len <= 4096 => match val.as_ref() {
             SirExpr::Int(v) => Some(vec![*v; *len]),
-            SirExpr::Var(s) => Some(vec![*env.ints.get(s)?; *len]),
+            SirExpr::Var(s) => Some(vec![env.int(*s)?; *len]),
             _ => None,
         },
         _ => None,
@@ -2680,16 +2774,16 @@ fn try_eval_static_array(e: &SirExpr, env: &MixEnv) -> Option<Vec<i64>> {
 fn record_scalar_fact(slot: usize, val: &SirExpr, env: &mut MixEnv, prog_strings: &StringPool) {
     match val {
         SirExpr::Int(v) => {
-            env.ints.insert(slot, *v);
+            env.set_int(slot, *v);
         }
         SirExpr::Bool(b) => {
-            env.bools.insert(slot, *b);
+            env.set_bool(slot, *b);
         }
         SirExpr::StrId(sid) => {
             let r = prog_strings
                 .adopt(*sid)
                 .unwrap_or_else(|e| panic!("internal: SIR string index rejected ({})", e.code()));
-            env.strs.insert(slot, r);
+            env.set_str(slot, r);
         }
         _ => {}
     }
@@ -2702,7 +2796,7 @@ fn invalidate_mutated_by_expr(e: &SirExpr, env: &mut MixEnv) {
     } = e
     {
         if let Some(SirExpr::Var(s)) = args.first() {
-            env.arrays.remove(s);
+            env.remove_arr(*s);
         }
     }
 }
@@ -2734,7 +2828,7 @@ fn body_reads_known_static(stmts: &[SirStmt], env: &MixEnv, iter_slot: usize) ->
     fn check_e(e: &SirExpr, env: &MixEnv, iter_slot: usize) -> bool {
         match e {
             SirExpr::Index { base_slot, idx, .. } | SirExpr::SafeGetOr { base_slot, idx, .. } => {
-                (env.arrays.contains_key(base_slot) && expr_mentions_slot(idx, iter_slot))
+                (env.has_arr(*base_slot) && expr_mentions_slot(idx, iter_slot))
                     || check_e(idx, env, iter_slot)
             }
             SirExpr::StdCall {
@@ -2742,7 +2836,7 @@ fn body_reads_known_static(stmts: &[SirStmt], env: &MixEnv, iter_slot: usize) ->
                 args,
             } if args.len() >= 2 => {
                 if let SirExpr::Var(s) = &args[0] {
-                    if (env.arrays.contains_key(s) || env.strs.contains_key(s))
+                    if (env.has_arr(*s) || env.has_str(*s))
                         && expr_mentions_slot(&args[1], iter_slot)
                     {
                         return true;

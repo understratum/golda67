@@ -44,3 +44,113 @@ Every over-limit case must produce a stable resource diagnostic and must not pan
 No new numeric defaults are proposed by this document. The owner must approve the budget defaults and the affected file slices. In particular, `src/sir_verify.rs` remains gated on the agent-1 schema work and the requested owner signal; B2/cache implementation also remains blocked by the coordination rules and PR #163.
 
 After approval, run focused adversarial and differential tests, the full `cargo test` suite, and CI. This design alone is not evidence that Phase 4 is complete.
+
+## Phase 4a implementation addendum
+
+### Scope and accounting contract
+
+Phase 4a closes the frontend/import half of the invocation-accounting work.  It
+uses one outer `InvocationBudget` for a source or file compilation.  Clones of
+that value continue to share the same `Arc<BudgetState>` and mutex-protected
+counters; importing a module does not construct another budget.
+
+Local imports retain the existing depth-first bundling and `visited` behavior.
+The entry module and each newly visited imported module are charged once in
+`ImportState::register_module`.  A repeated import or an import back-edge is
+skipped before registration, so it cannot amplify source, token, AST/type, or
+CTFE accounting.  The bundled buffer is then lexed through the existing
+`Lexer::new_shared_with_budget` path: its bytes were already charged as raw
+module input, while token charging remains in the lexer.  Std-module and macro
+nested lexers likewise retain the compiler's budget clone.  Frontend AST/node
+checks, budget-aware type layout traversal, and the CTFE `tick_fuel` path all
+use that same compiler budget.  The legacy per-evaluation fuel remains only a
+compatibility guard; it never resets the invocation CTFE counter.
+
+The file APIs now have budget-aware counterparts for compilation, output-path
+compilation, disassembly, and test-runner compilation.  Their unsuffixed forms
+create one `InvocationBudget::new_for_imports()` per file invocation and delegate
+to those counterparts.  Direct source entry points retain their existing
+single-buffer source accounting.
+
+### Constants and limit rationale
+
+- New alias: `INVOCATION_IMPORT_SOURCE_MAX_BYTES` in
+  `src/input_budgets.rs`, defined as `IMPORT_AGGREGATE_MAX_BYTES` (64 MiB).
+  This is not a new numeric allowance.  Raw module input and the bundled lexer
+  buffer are different quantities; charging both would double-count a valid
+  program.  The alias keeps the raw-module ceiling exactly equal to the existing
+  aggregate import ceiling, not above it.
+- Existing Phase 3 ceilings remain unchanged: `INVOCATION_MAX_TOKENS` (8,000,000),
+  `INVOCATION_MAX_AST_NODES` (4,000,000, shared with type traversal),
+  `INVOCATION_SOURCE_MAX_BYTES` (16 MiB for a direct source buffer),
+  `CTFE_MAX_WORK_UNITS` (20,000,000), and the existing macro/allocation limits.
+- `new_for_imports` selects the alias for the raw-module source counter.  The
+  existing per-file, aggregate-source, bundled-output, module-count, and depth
+  checks remain in the import bundler.  Length additions and conversions use
+  checked arithmetic; resource failures remain sticky `E0905` diagnostics.
+
+### Aggregation points
+
+Line numbers below identify the implementation sites in this addendum's
+revision; the PR body repeats the final values.
+
+| Concern | Site |
+|---|---|
+| Raw import-source alias and import invocation constructor | `src/input_budgets.rs:31`, `:227-230`; charge helpers at `:366`, `:429`, `:453`, `:472` |
+| One budget cloned into import state, not one per module | `src/lib.rs:487-560`, `:604-650` (`ImportState::budget`, `bundle_local_imports_with_budget`) |
+| Unique module source charge and repeated/cyclic suppression | `src/lib.rs:517-545`, `:662-734` (`ImportState::register_module`, `bundle_local_imports_inner`) |
+| Precharged bundled-buffer lexer selection | `src/frontend.rs:454-510` (`with_cpu_and_tier_and_precharged_budget`, lexer construction) |
+| Shared token charging and nested shared lexers | `src/lexer.rs:158-180`, `:423`; `src/frontend.rs:621-635`, `:12388-12390` |
+| Shared AST/type traversal | `src/frontend.rs:12538-12546`; `src/ast.rs:398-435`, `:525-568`, `:817-884` |
+| Shared CTFE work | `src/frontend.rs:20844-20853`, `:20927-20965` (`eval_std_comptime`, `eval_sir_fn`, `tick_fuel`) |
+| Budget-aware file entry points | `src/lib.rs:771-810`, `:850-880`, `:912-930`, `:1011-1032` |
+
+### Foreign-site inventory (future accounting only)
+
+The following sites are inventory for later optimizer, verifier-helper,
+cache, oracle, and code-generation work.  **No file in this table is edited by
+Phase 4a.**  Each future implementation must charge before the corresponding
+allocation, clone, recursive walk, cache insertion, or emission and must preserve
+fail-closed `E0905` behavior rather than treating an optional fallback as proof.
+
+| Audit area | Foreign sites and future accounting need |
+|---|---|
+| R17 shared-address/repeated scans | `src/sir_verify.rs` shared-address worklists; `src/whole_prog.rs:143-280` inliner and `:936-958` reachability scans. Charge worklist growth and each repeated scan. |
+| R18 async/await collectors | `src/async_safety.rs:32-156` await collection, `:159-292` slot collection, `:294-370` public entry points. Share node/depth accounting across per-await rescans. |
+| R19 IRQ-safe walkers/cycles | `src/hw_safety.rs` expression/statement walkers and `find_call_cycle` (`:1332-1577`). Charge recursive walkers and every cycle search. |
+| R20 max-stack DFS | `src/hw_safety.rs:1580-1664` `compute_max_stack_bytes` and `dfs_stack`. Charge DFS nodes and depth before recursive descent. |
+| R21 STOKE evaluation/probes/cache | `src/stoke.rs:29-138` evaluator/cache, `:218-313` probes/equivalence, `:365-429` synthesis/pass. Bound recursive work and static cache entries/bytes. |
+| R22 verifier traversal/receipts | `src/sir_verify.rs:148-253` counted main traversal and `:181-253`, `:518-641` entry/target checks. Keep helper passes and receipt validation from resetting invocation work. |
+| R23 VM instruction emission | `src/oracle_vm.rs:12-30`, `:75-105`, `:237-254`. The existing local instruction budget must not become a fresh per-program allowance when integrated with invocation accounting. |
+| R24 whole-program rewriting/inlining | `src/whole_prog.rs:14-57` pipeline, `:60-107` tail-call rewrite, `:108-142` ICF, `:143-754` inlining/substitution. Charge clones, amplified output, and reachability work before mutation/allocation. |
+| R25 optimization snapshots/workers | `src/tiers.rs:402-580` snapshots, phase clones, repeated verification, and worker results; `src/ssa_opt.rs` and `src/superopt.rs` pass drivers need the same future shared-work treatment. |
+| R26 incremental cache | `src/tiers.rs:281-365` retained-size/lookup/insert and `:581-675` cached function path. Account for retained input/output/struct/CPU/report bytes and define exhaustion behavior without silent recomputation. |
+| R27 verified emission | `src/codegen_x86_64.rs:140`, `:3747-3765`, `:4517-4520`; `src/codegen_aarch64.rs:27-32`, `:757-762`; `src/codegen_riscv64.rs:28-33`, `:612-617`; `src/verified.rs:23-31`, `:79-135`. Charge output/work before repeat emission and do not let receipts bypass it. |
+| R28 memory-oracle repeats | `src/memory_oracle.rs:48`, `:203`, `:247`. Charge repeat elements/bytes before `vec![value; len]` and binding. |
+| R29 legacy interpreter repeats | `src/trust.rs:49-92`, `:153-178`, `:416` and related expression evaluation. Charge repeat construction before allocation; caller fuel is not a substitute. |
+
+### Validation record
+
+The required gates completed successfully with Rust/Cargo 1.88.0:
+
+- `cargo test --test phase3_budget_tests -- --nocapture`: **40 passed, 0 failed**.
+- `cargo test --lib phase3 -- --nocapture`: **19 passed, 0 failed**.
+- `cargo test --lib phase4 -- --nocapture`: **1 passed, 0 failed**.
+- `cargo test --test compiler_tests -- --nocapture`: **146 passed, 0 failed**.
+- `cargo test --lib -- --nocapture`: **204 passed, 0 failed**.
+
+The valid-program differential used an archived copy of the exact pre-Phase-4a
+revision `c7bbb9505f430c6fecca83b99abc7b76b6c505c5`, compiled the same fixtures
+through both libraries, and compared the complete artifact byte vectors (not
+only lengths or hashes).  Its verbatim result was:
+
+```text
+direct source: 880 bytes identical
+multi-module: 928 bytes identical
+repeated/cyclic imports: 976 bytes identical
+```
+
+The complete command logs are retained in `/tmp/golda-phase4a-gate-*.log` and
+`/tmp/golda-phase4a-differential-verbatim.log`; the PR body includes the
+verbatim test-output sections.  Existing unrelated compiler warnings were not
+changed by this phase.

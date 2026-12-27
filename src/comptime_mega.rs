@@ -3,6 +3,9 @@ use std::collections::{HashMap, HashSet};
 use crate::adt_generics::{AdtDef, GenericParam};
 use crate::ast::{SirCfgTerm, SirExpr, SirFunc, SirStmt, Type};
 use crate::stdlib::StdFn;
+use crate::input_budgets::{
+    BudgetError, BudgetErrorKind, InvocationBudget, InvocationBudgetLimits,
+};
 
 /// Pillar 4: Compute the smallest `BitInt` (`u1..u64` or `i1..i64`) covering `[lo..hi]`.
 pub fn int_fitting_type(lo: i128, hi: i128) -> Result<Type, String> {
@@ -83,27 +86,172 @@ pub enum FmtPiece {
     Expr(String),
 }
 
-pub fn parse_fmt_template(template: &str) -> Result<Vec<FmtPiece>, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FmtTemplateError {
+    Invalid(String),
+    Resource(BudgetError),
+}
+
+fn fmt_error_message(error: FmtTemplateError) -> String {
+    match error {
+        FmtTemplateError::Invalid(message) | FmtTemplateError::Resource(BudgetError { message, .. }) => message,
+    }
+}
+
+fn fmt_resource_error(
+    budget: Option<&InvocationBudget>,
+    error: BudgetError,
+) -> FmtTemplateError {
+    if let Some(budget) = budget {
+        budget.record_failure(error.clone());
+    }
+    FmtTemplateError::Resource(error)
+}
+
+fn fmt_charge_work(
+    budget: Option<&InvocationBudget>,
+    amount: usize,
+) -> Result<(), FmtTemplateError> {
+    match budget {
+        Some(budget) => budget.charge_ctfe_work(amount).map_err(|error| {
+            fmt_resource_error(Some(budget), error)
+        }),
+        None => Ok(()),
+    }
+}
+
+fn fmt_charge_allocation(
+    budget: Option<&InvocationBudget>,
+    elements: usize,
+    element_bytes: usize,
+) -> Result<(), FmtTemplateError> {
+    match budget {
+        Some(budget) => budget.charge_allocation(elements, element_bytes).map_err(|error| {
+            fmt_resource_error(Some(budget), error)
+        }),
+        None => Ok(()),
+    }
+}
+
+fn fmt_charge_allocation_bytes(
+    budget: Option<&InvocationBudget>,
+    amount: usize,
+) -> Result<(), FmtTemplateError> {
+    match budget {
+        Some(budget) => budget.charge_allocation_bytes(amount).map_err(|error| {
+            fmt_resource_error(Some(budget), error)
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Reserve vector growth only after charging the slots which will be added.
+fn fmt_reserve_vec<T>(
+    values: &mut Vec<T>,
+    additional: usize,
+    budget: Option<&InvocationBudget>,
+) -> Result<(), FmtTemplateError> {
+    if additional == 0 {
+        return Ok(());
+    }
+    let needed = values.len().checked_add(additional).ok_or_else(|| {
+        fmt_resource_error(
+            budget,
+            BudgetError::overflow("format piece vector length overflow"),
+        )
+    })?;
+    let grow = needed.saturating_sub(values.capacity());
+    fmt_charge_allocation(budget, grow, std::mem::size_of::<T>())?;
+    values.try_reserve_exact(additional).map_err(|_| {
+        fmt_resource_error(
+            budget,
+            BudgetError::allocation_failed("cannot reserve format pieces"),
+        )
+    })?;
+    Ok(())
+}
+
+fn fmt_push_piece(
+    budget: Option<&InvocationBudget>,
+    pieces: &mut Vec<FmtPiece>,
+    piece: FmtPiece,
+) -> Result<(), FmtTemplateError> {
+    fmt_reserve_vec(pieces, 1, budget)?;
+    pieces.push(piece);
+    Ok(())
+}
+
+/// Append without letting `String` grow before its capacity charge.  The
+/// charge is for actual capacity growth; repeated appends within reserved
+/// capacity still consume parser work but do not create a second allocation.
+fn fmt_push_str(
+    budget: Option<&InvocationBudget>,
+    output: &mut String,
+    text: &str,
+) -> Result<(), FmtTemplateError> {
+    if let Some(budget) = budget {
+        budget.ensure_ok().map_err(|error| fmt_resource_error(Some(budget), error))?;
+    }
+    if text.is_empty() {
+        return Ok(());
+    }
+    let needed = output.len().checked_add(text.len()).ok_or_else(|| {
+        fmt_resource_error(
+            budget,
+            BudgetError::overflow("format string length overflow"),
+        )
+    })?;
+    let grow = needed.saturating_sub(output.capacity());
+    fmt_charge_allocation_bytes(budget, grow)?;
+    output.try_reserve_exact(text.len()).map_err(|_| {
+        fmt_resource_error(
+            budget,
+            BudgetError::allocation_failed("cannot reserve format string"),
+        )
+    })?;
+    output.push_str(text);
+    Ok(())
+}
+
+fn fmt_push_char(
+    budget: Option<&InvocationBudget>,
+    output: &mut String,
+    ch: char,
+) -> Result<(), FmtTemplateError> {
+    let mut encoded = [0u8; 4];
+    fmt_push_str(budget, output, ch.encode_utf8(&mut encoded))
+}
+
+fn parse_fmt_template_impl(
+    template: &str,
+    budget: Option<&InvocationBudget>,
+) -> Result<Vec<FmtPiece>, FmtTemplateError> {
+    fmt_charge_work(budget, 1)?;
     let bytes = template.as_bytes();
     let mut i = 0usize;
     let mut cur_lit = String::new();
     let mut pieces = Vec::new();
 
     while i < bytes.len() {
+        // Every parser step is bounded by the input byte length.  Charge it
+        // before scanning or allocating the next piece.
+        fmt_charge_work(budget, 1)?;
         if bytes[i] == b'{' {
             if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-                cur_lit.push('{');
+                fmt_push_char(budget, &mut cur_lit, '{')?;
                 i += 2;
                 continue;
             }
             if !cur_lit.is_empty() {
-                pieces.push(FmtPiece::Lit(std::mem::take(&mut cur_lit)));
+                let literal = std::mem::take(&mut cur_lit);
+                fmt_push_piece(budget, &mut pieces, FmtPiece::Lit(literal))?;
             }
             i += 1;
             let expr_start = i;
             let mut brace_depth = 1usize;
             let mut in_str = false;
             while i < bytes.len() && brace_depth > 0 {
+                fmt_charge_work(budget, 1)?;
                 let c = bytes[i];
                 if in_str {
                     if c == b'\\' && i + 1 < bytes.len() {
@@ -116,7 +264,12 @@ pub fn parse_fmt_template(template: &str) -> Result<Vec<FmtPiece>, String> {
                 } else if c == b'"' {
                     in_str = true;
                 } else if c == b'{' {
-                    brace_depth += 1;
+                    brace_depth = brace_depth.checked_add(1).ok_or_else(|| {
+                        fmt_resource_error(
+                            budget,
+                            BudgetError::overflow("format expression brace depth overflow"),
+                        )
+                    })?;
                 } else if c == b'}' {
                     brace_depth -= 1;
                     if brace_depth == 0 {
@@ -126,33 +279,57 @@ pub fn parse_fmt_template(template: &str) -> Result<Vec<FmtPiece>, String> {
                 i += 1;
             }
             if brace_depth != 0 {
-                return Err("unclosed `{` in format string (escape literal `{` as `{{`)".into());
+                return Err(FmtTemplateError::Invalid(
+                    "unclosed `{` in format string (escape literal `{` as `{{`)".into(),
+                ));
             }
             let raw_expr = template[expr_start..i].trim();
             if raw_expr.is_empty() {
-                return Err(
+                return Err(FmtTemplateError::Invalid(
                     "empty `{}` placeholder in format string; write `{expr}` inside braces".into(),
-                );
+                ));
             }
-            pieces.push(FmtPiece::Expr(raw_expr.to_string()));
+            let mut owned_expr = String::new();
+            fmt_push_str(budget, &mut owned_expr, raw_expr)?;
+            fmt_push_piece(budget, &mut pieces, FmtPiece::Expr(owned_expr))?;
             i += 1; // consume `}`
         } else if bytes[i] == b'}' {
             if i + 1 < bytes.len() && bytes[i + 1] == b'}' {
-                cur_lit.push('}');
+                fmt_push_char(budget, &mut cur_lit, '}')?;
                 i += 2;
                 continue;
             }
-            return Err("unmatched `}` in format string (escape literal `}` as `}}`)".into());
+            return Err(FmtTemplateError::Invalid(
+                "unmatched `}` in format string (escape literal `}` as `}}`)".into(),
+            ));
         } else {
             let ch = template[i..].chars().next().unwrap_or('\0');
-            cur_lit.push(ch);
+            fmt_push_char(budget, &mut cur_lit, ch)?;
             i += ch.len_utf8();
         }
     }
     if !cur_lit.is_empty() {
-        pieces.push(FmtPiece::Lit(cur_lit));
+        fmt_push_piece(budget, &mut pieces, FmtPiece::Lit(cur_lit))?;
     }
     Ok(pieces)
+}
+
+/// Compatibility entry point for callers which only need parsed pieces or a
+/// string error.  Frontend paths with an invocation budget must use the
+/// budget-aware entry point below.
+pub fn parse_fmt_template(template: &str) -> Result<Vec<FmtPiece>, String> {
+    parse_fmt_template_impl(template, None).map_err(fmt_error_message)
+}
+
+/// Parse and materialize a format template with shared invocation accounting.
+/// String capacity growth and piece-vector growth are charged before their
+/// respective reservations; scanner iterations consume the shared CTFE work
+/// budget rather than receiving a fresh local allowance.
+pub fn parse_fmt_template_with_budget(
+    template: &str,
+    budget: &InvocationBudget,
+) -> Result<Vec<FmtPiece>, FmtTemplateError> {
+    parse_fmt_template_impl(template, Some(budget))
 }
 
 // ============================================================================
@@ -568,9 +745,60 @@ pub fn fnv1a_seeded(s: &str, seed: u64) -> u64 {
     h ^ (h >> 32)
 }
 
-pub fn synthesize_perfect_hash(keys: &[String]) -> Result<PerfectHashPlan, String> {
+/// Errors from perfect-hash synthesis.  Resource errors are kept distinct so
+/// the frontend can emit E0905 instead of remapping them to E0404.
+#[derive(Debug)]
+pub enum PerfectHashError {
+    Invalid(String),
+    Resource(BudgetError),
+}
+
+/// Validate the caller-provided key slice before the duplicate-key prepass.
+/// The count check is deliberately first: it does not inspect any key and
+/// therefore also bounds work for a slice with a duplicate at its end.
+pub fn validate_perfect_hash_keys(
+    keys: &[String],
+    limits: &InvocationBudgetLimits,
+) -> Result<(), BudgetError> {
+    if keys.len() > limits.perfect_hash_keys {
+        return Err(BudgetError::new(
+            BudgetErrorKind::PerfectHashKeys,
+            format!(
+                "@perfect_hash key count {} exceeds the {} limit",
+                keys.len(), limits.perfect_hash_keys
+            ),
+        ));
+    }
+    let mut total = 0u64;
+    for key in keys {
+        let len = u64::try_from(key.len())
+            .map_err(|_| BudgetError::overflow("perfect-hash key length does not fit u64"))?;
+        total = total.checked_add(len).ok_or_else(|| {
+            BudgetError::overflow("perfect-hash aggregate key byte count overflow")
+        })?;
+        if total > limits.perfect_hash_key_bytes {
+            return Err(BudgetError::new(
+                BudgetErrorKind::PerfectHashKeyBytes,
+                format!(
+                    "@perfect_hash aggregate key bytes exceed the {} byte limit",
+                    limits.perfect_hash_key_bytes
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn synthesize_perfect_hash_impl(keys: &[String]) -> Result<PerfectHashPlan, String> {
     if keys.is_empty() {
         return Err("`@perfect_hash(...)` requires at least 1 static string key".into());
+    }
+    // This is the existing table-synthesis capacity, not the invocation's
+    // resource ceiling.  Keep it as an ordinary semantic error, but reject it
+    // before the duplicate prepass so an oversized caller slice is never
+    // walked merely to discover the old capacity limit.
+    if keys.len() > 64 {
+        return Err("@perfect_hash supports up to 64 keys per table".into());
     }
     let mut seen = HashSet::new();
     for k in keys {
@@ -579,7 +807,6 @@ pub fn synthesize_perfect_hash(keys: &[String]) -> Result<PerfectHashPlan, Strin
         }
     }
     let n = keys.len();
-    if n > 64 { return Err("@perfect_hash supports up to 64 keys per table".into()); }
     let min_cap = (n * 2).next_power_of_two().max(4);
     for extra_shift in 0u32..=3 {
         let cap = min_cap << extra_shift;
@@ -612,6 +839,32 @@ pub fn synthesize_perfect_hash(keys: &[String]) -> Result<PerfectHashPlan, Strin
         }
     }
     Err("failed to synthesize collision-free `@perfect_hash` table".into())
+}
+
+/// Budget-aware entry point used by the frontend.  Validation happens before
+/// either the legacy capacity check or duplicate detection.
+pub fn synthesize_perfect_hash_with_budget(
+    keys: &[String],
+    budget: &InvocationBudget,
+) -> Result<PerfectHashPlan, PerfectHashError> {
+    if let Err(error) = budget.ensure_ok() {
+        return Err(PerfectHashError::Resource(error));
+    }
+    if let Err(error) = validate_perfect_hash_keys(keys, &budget.limits()) {
+        budget.record_failure(error.clone());
+        return Err(PerfectHashError::Resource(error));
+    }
+    synthesize_perfect_hash_impl(keys).map_err(PerfectHashError::Invalid)
+}
+
+/// Compatibility entry point for callers which only need a plan or a string
+/// error.  New frontend code must use the budget-aware entry point above.
+pub fn synthesize_perfect_hash(keys: &[String]) -> Result<PerfectHashPlan, String> {
+    let budget = InvocationBudget::new();
+    synthesize_perfect_hash_with_budget(keys, &budget).map_err(|error| match error {
+        PerfectHashError::Invalid(message) => message,
+        PerfectHashError::Resource(error) => error.message,
+    })
 }
 
 // ============================================================================
@@ -1504,4 +1757,65 @@ pub fn synthesize_regex_golda_fns(prefix: &str, root: &RegexNode) -> String {
     for i in 0..len { src.push_str(&format!("cur[{i}] = nxt[{i}]\nnxt[{i}] = 0\n")); }
     src.push_str(&format!("p = p + 1\n}}\nreturn best\n}}\npure fn {prefix}_match(s: str) -> bool {{ return {prefix}_find(s) >= 0 }}\n"));
     src
+}
+
+#[cfg(test)]
+mod phase3_perfect_hash_tests {
+    use super::*;
+
+    fn keys(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[test]
+    fn perfect_hash_key_count_accepts_exact_limit_and_rejects_one_more() {
+        let mut limits = InvocationBudgetLimits::default();
+        limits.perfect_hash_keys = 2;
+        limits.perfect_hash_key_bytes = 16;
+
+        assert!(validate_perfect_hash_keys(&keys(&["a", "b"]), &limits).is_ok());
+        let error = validate_perfect_hash_keys(&keys(&["a", "b", "c"]), &limits)
+            .expect_err("one key over the injected count limit must fail");
+        assert_eq!(error.kind, BudgetErrorKind::PerfectHashKeys);
+    }
+
+    #[test]
+    fn perfect_hash_key_bytes_accept_exact_limit_and_reject_one_more() {
+        let mut limits = InvocationBudgetLimits::default();
+        limits.perfect_hash_keys = 8;
+        limits.perfect_hash_key_bytes = 3;
+
+        assert!(validate_perfect_hash_keys(&keys(&["ab", "c"]), &limits).is_ok());
+        let error = validate_perfect_hash_keys(&keys(&["ab", "c", "d"]), &limits)
+            .expect_err("one byte over the injected aggregate limit must fail");
+        assert_eq!(error.kind, BudgetErrorKind::PerfectHashKeyBytes);
+    }
+
+    #[test]
+    fn perfect_hash_resource_validation_precedes_duplicate_detection() {
+        let mut limits = InvocationBudgetLimits::default();
+        limits.perfect_hash_keys = 1;
+        let budget = InvocationBudget::with_limits(limits);
+        let error = synthesize_perfect_hash_with_budget(&keys(&["same", "same"]), &budget)
+            .expect_err("the count limit must be checked before the duplicate prepass");
+        assert!(matches!(
+            error,
+            PerfectHashError::Resource(BudgetError {
+                kind: BudgetErrorKind::PerfectHashKeys,
+                ..
+            })
+        ));
+        assert_eq!(
+            budget.failure().map(|error| error.kind),
+            Some(BudgetErrorKind::PerfectHashKeys)
+        );
+    }
+
+    #[test]
+    fn legacy_capacity_is_checked_before_duplicate_detection() {
+        let keys = keys(&["same"; 65]);
+        let error = synthesize_perfect_hash(&keys).expect_err("65 keys exceed the table capacity");
+        assert!(error.contains("up to 64 keys"), "unexpected error: {error}");
+        assert!(!error.contains("duplicate"), "duplicate prepass ran first: {error}");
+    }
 }

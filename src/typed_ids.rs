@@ -307,6 +307,60 @@ impl StringPool {
     }
 }
 
+/// Immutable slot table of one specialization (P3 S5).
+///
+/// Owner token plus a fixed length. The length never changes while the table
+/// is in use: the table is created from the local table it describes, and a
+/// later growth creates a new table. `adopt` is the SIR boundary (a raw
+/// `usize` slot index in, a checked handle out). `index_of` is the egress
+/// boundary (a handle back to a raw index, checked for owner, revision and
+/// bounds). Handles are `Copy`, so forks of the table share one identity.
+#[derive(Debug)]
+pub struct SlotTable {
+    scope: SlotScope,
+    len: usize,
+}
+
+impl SlotTable {
+    /// A table for `len` slots, owned by a fresh owner token.
+    pub fn new(len: usize) -> Self {
+        Self {
+            scope: SlotScope::new(),
+            len,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn owner(&self) -> u64 {
+        self.scope.owner()
+    }
+
+    /// SIR boundary: a slot index read from SIR becomes a handle, if it is
+    /// inside this table.
+    pub fn adopt(&self, index: usize) -> Result<SlotId, RemapError> {
+        if index >= self.len {
+            return Err(RemapError::OutOfRange {
+                index,
+                len: self.len,
+            });
+        }
+        Ok(self.scope.mint(index))
+    }
+
+    /// Egress boundary: a handle back to its raw index, after the owner,
+    /// revision and bounds checks.
+    pub fn index_of(&self, id: SlotId) -> Result<usize, RemapError> {
+        self.scope.remap(id, self.len)
+    }
+}
+
 // Manual impls: derives would require `K: Clone` etc., which the markers lack.
 impl<K> Clone for Id<K> {
     fn clone(&self) -> Self {

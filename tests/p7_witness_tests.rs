@@ -367,3 +367,218 @@ fn p7_s7_fatptr_projection_witnesses() {
     deny("fatptr_projection", sc(StdFn::FatPtrRawPtr, vec![make(p.clone(), call)]), p, WitnessDeny::DroppedEffect);
 }
 
+
+// --- S8 / B1: unary involutions + const_unary_fold ---
+
+#[test]
+fn p7_s8_b1_unary_involution_witnesses() {
+    let un = |op: golda::ast::UnaryOp, e: SirExpr| SirExpr::Unary { op, expr: Box::new(e) };
+    use golda::ast::UnaryOp;
+    // Positives: kept-once involutions on provably-typed locals.
+    accept(RewriteRule::NegNeg, un(UnaryOp::Neg, un(UnaryOp::Neg, int_local())), int_local());
+    accept(RewriteRule::BitNotBitNot, un(UnaryOp::BitNot, un(UnaryOp::BitNot, int_local())), int_local());
+    accept(RewriteRule::NotNot, un(UnaryOp::Not, un(UnaryOp::Not, bool_local())), bool_local());
+    // Wrong kept operand / wrong nesting / single unary: PatternMismatch.
+    deny("neg_neg", un(UnaryOp::Neg, un(UnaryOp::Neg, int_local())), bool_local(), WitnessDeny::PatternMismatch);
+    deny("neg_neg", un(UnaryOp::Neg, un(UnaryOp::BitNot, int_local())), int_local(), WitnessDeny::PatternMismatch);
+    deny("neg_neg", un(UnaryOp::Neg, int_local()), int_local(), WitnessDeny::PatternMismatch);
+    deny("not_not", un(UnaryOp::Not, int_local()), int_local(), WitnessDeny::PatternMismatch);
+    deny("bitnot_bitnot", un(UnaryOp::BitNot, un(UnaryOp::Neg, int_local())), int_local(), WitnessDeny::PatternMismatch);
+    // Operand class (type confusion): float under neg_neg, int under
+    // not_not, bool under bitnot_bitnot -- all OperandType.
+    deny("neg_neg", un(UnaryOp::Neg, un(UnaryOp::Neg, float_local())), float_local(), WitnessDeny::OperandType);
+    deny("not_not", un(UnaryOp::Not, un(UnaryOp::Not, int_local())), int_local(), WitnessDeny::OperandType);
+    deny("bitnot_bitnot", un(UnaryOp::BitNot, un(UnaryOp::BitNot, bool_local())), bool_local(), WitnessDeny::OperandType);
+}
+
+#[test]
+fn p7_s8_b1_const_unary_fold_witnesses() {
+    let un = |op: golda::ast::UnaryOp, e: SirExpr| SirExpr::Unary { op, expr: Box::new(e) };
+    use golda::ast::UnaryOp;
+    accept(RewriteRule::ConstUnaryFold, un(UnaryOp::Neg, SirExpr::Int(5)), SirExpr::Int(-5));
+    // wrapping_neg(MIN) == MIN: the fold mirrors wrapping semantics.
+    accept(RewriteRule::ConstUnaryFold, un(UnaryOp::Neg, SirExpr::Int(i64::MIN)), SirExpr::Int(i64::MIN));
+    accept(RewriteRule::ConstUnaryFold, un(UnaryOp::BitNot, SirExpr::Int(0)), SirExpr::Int(-1));
+    accept(RewriteRule::ConstUnaryFold, un(UnaryOp::Not, SirExpr::Bool(true)), SirExpr::Bool(false));
+    // Wrong literal value, non-literal operand, op/class confusion.
+    deny("const_unary_fold", un(UnaryOp::Neg, SirExpr::Int(5)), SirExpr::Int(5), WitnessDeny::PatternMismatch);
+    deny("const_unary_fold", un(UnaryOp::Neg, int_local()), int_local(), WitnessDeny::PatternMismatch);
+    deny("const_unary_fold", un(UnaryOp::Not, SirExpr::Int(1)), SirExpr::Int(0), WitnessDeny::PatternMismatch);
+    deny("const_unary_fold", un(UnaryOp::BitNot, SirExpr::Bool(true)), SirExpr::Bool(false), WitnessDeny::PatternMismatch);
+}
+
+// --- S8 / B2: select collapses ---
+
+#[test]
+fn p7_s8_b2_select_witnesses() {
+    let sel = |c: SirExpr, t: SirExpr, e: SirExpr| SirExpr::Select {
+        cond: Box::new(c), then_val: Box::new(t), else_val: Box::new(e),
+    };
+    // select_const_arm: after must be exactly the taken arm.
+    accept(RewriteRule::SelectConstArm, sel(SirExpr::Bool(true), int_local(), bool_local()), int_local());
+    accept(RewriteRule::SelectConstArm, sel(SirExpr::Bool(false), int_local(), bool_local()), bool_local());
+    deny("select_const_arm", sel(SirExpr::Bool(true), int_local(), bool_local()), bool_local(), WitnessDeny::PatternMismatch);
+    deny("select_const_arm", sel(bool_local(), int_local(), bool_local()), int_local(), WitnessDeny::PatternMismatch);
+    // select_same_arms positives: droppable bool conds.
+    accept(RewriteRule::SelectSameArms, sel(bool_local(), int_local(), int_local()), int_local());
+    accept(RewriteRule::SelectSameArms, sel(SirExpr::Bool(true), int_local(), int_local()), int_local());
+    let cmp = bin(BinOp::Lt, int_local(), SirExpr::Int(3));
+    accept(RewriteRule::SelectSameArms, sel(cmp, int_local(), int_local()), int_local());
+    // Trapping cond ((10 / a) == 0) is bool-typed but not droppable.
+    let trap_cond = bin(BinOp::Eq, bin(BinOp::Div, SirExpr::Int(10), int_local()), SirExpr::Int(0));
+    deny("select_same_arms", sel(trap_cond, int_local(), int_local()), int_local(), WitnessDeny::DroppedTrap);
+    // Effectful cond: DroppedEffect ahead of the type check.
+    let call_cond = SirExpr::Call { func_name: "f".to_string(), args: vec![int_local(), SirExpr::Bool(true), float_local()] };
+    deny("select_same_arms", sel(call_cond, int_local(), int_local()), int_local(), WitnessDeny::DroppedEffect);
+    // Int-typed cond (no call): OperandType. Differing arms / wrong
+    // after: PatternMismatch.
+    deny("select_same_arms", sel(int_local(), int_local(), int_local()), int_local(), WitnessDeny::OperandType);
+    deny("select_same_arms", sel(bool_local(), int_local(), bool_local()), int_local(), WitnessDeny::PatternMismatch);
+    deny("select_same_arms", sel(bool_local(), int_local(), int_local()), bool_local(), WitnessDeny::PatternMismatch);
+}
+
+// --- S8 / B3: div/rem pow2 strength reduction ---
+
+#[test]
+fn p7_s8_b3_pow2_witnesses() {
+    // Binary with a stamped lhs interval (the annotation the checker
+    // re-reads; see the F1 note in trust.rs).
+    let bin_iv = |op: BinOp, l: SirExpr, r: SirExpr, lo: i128| SirExpr::Binary {
+        op, lhs: Box::new(l), rhs: Box::new(r),
+        lhs_iv: Interval { lo, hi: 100, non_zero: false },
+        rhs_iv: Interval::full_i64(),
+    };
+    // Positives: pow2 divisor, stamped lo >= 0, exact after form.
+    accept(RewriteRule::DivPow2Shift, bin_iv(BinOp::Div, int_local(), SirExpr::Int(4), 0), bin(BinOp::Shr, int_local(), SirExpr::Int(2)));
+    accept(RewriteRule::RemPow2Mask, bin_iv(BinOp::Rem, int_local(), SirExpr::Int(8), 0), bin(BinOp::BitAnd, int_local(), SirExpr::Int(7)));
+    // F1 trust boundary, pinned honestly: the annotation is data. An
+    // unrefined slot with a stamped lo >= 0 interval admits -- the
+    // checker trusts the stamp; stamper soundness is audited and
+    // pinned at pipeline level (wrapped-negative dividend below).
+    // Unproven range (lo < 0) denies OperandType even with the exact
+    // after form -- the silent-divergence case ((-7)/2=-3 vs >>1=-4).
+    deny("div_pow2_shift", bin_iv(BinOp::Div, int_local(), SirExpr::Int(4), -1), bin(BinOp::Shr, int_local(), SirExpr::Int(2)), WitnessDeny::OperandType);
+    deny("div_pow2_shift", bin(BinOp::Div, int_local(), SirExpr::Int(4)), bin(BinOp::Shr, int_local(), SirExpr::Int(2)), WitnessDeny::OperandType);
+    deny("rem_pow2_mask", bin_iv(BinOp::Rem, int_local(), SirExpr::Int(8), -1), bin(BinOp::BitAnd, int_local(), SirExpr::Int(7)), WitnessDeny::OperandType);
+    // Non-int lhs class denies OperandType under a valid stamp.
+    deny("div_pow2_shift", bin_iv(BinOp::Div, float_local(), SirExpr::Int(4), 0), bin(BinOp::Shr, float_local(), SirExpr::Int(2)), WitnessDeny::OperandType);
+    // Shape: wrong shift/mask, non-pow2 or unit/negative divisors
+    // (unit is div_one_right's form), wrong after-op all deny.
+    deny("div_pow2_shift", bin_iv(BinOp::Div, int_local(), SirExpr::Int(4), 0), bin(BinOp::Shr, int_local(), SirExpr::Int(1)), WitnessDeny::PatternMismatch);
+    deny("rem_pow2_mask", bin_iv(BinOp::Rem, int_local(), SirExpr::Int(8), 0), bin(BinOp::BitAnd, int_local(), SirExpr::Int(3)), WitnessDeny::PatternMismatch);
+    deny("div_pow2_shift", bin_iv(BinOp::Div, int_local(), SirExpr::Int(3), 0), bin(BinOp::Shr, int_local(), SirExpr::Int(1)), WitnessDeny::PatternMismatch);
+    deny("div_pow2_shift", bin_iv(BinOp::Div, int_local(), SirExpr::Int(1), 0), bin(BinOp::Shr, int_local(), SirExpr::Int(0)), WitnessDeny::PatternMismatch);
+    deny("rem_pow2_mask", bin_iv(BinOp::Rem, int_local(), SirExpr::Int(-4), 0), bin(BinOp::BitAnd, int_local(), SirExpr::Int(-5)), WitnessDeny::PatternMismatch);
+    deny("div_pow2_shift", bin_iv(BinOp::Div, int_local(), SirExpr::Int(4), 0), bin(BinOp::BitAnd, int_local(), SirExpr::Int(3)), WitnessDeny::PatternMismatch);
+}
+
+// --- S8 / B4: BMI idioms (andn / blsi / blsr) ---
+
+#[test]
+fn p7_s8_b4_bmi_witnesses() {
+    let un = |op: golda::ast::UnaryOp, e: SirExpr| SirExpr::Unary { op, expr: Box::new(e) };
+    use golda::ast::UnaryOp;
+    let andnot = |a: SirExpr, b: SirExpr| SirExpr::AndNot(Box::new(a), Box::new(b));
+    // andn positives (both spellings; operands kept once).
+    accept(RewriteRule::AndnLeft, bin(BinOp::BitAnd, un(UnaryOp::BitNot, int_local()), SirExpr::Int(5)), andnot(int_local(), SirExpr::Int(5)));
+    accept(RewriteRule::AndnRight, bin(BinOp::BitAnd, SirExpr::Int(5), un(UnaryOp::BitNot, int_local())), andnot(int_local(), SirExpr::Int(5)));
+    // Swapped AndNot args / wrong-side rule spelling deny (match
+    // order mirrors the site: left BitNot is the left rule's form).
+    deny("andn_left", bin(BinOp::BitAnd, un(UnaryOp::BitNot, int_local()), SirExpr::Int(5)), andnot(SirExpr::Int(5), int_local()), WitnessDeny::PatternMismatch);
+    deny("andn_left", bin(BinOp::BitAnd, SirExpr::Int(5), un(UnaryOp::BitNot, int_local())), andnot(int_local(), SirExpr::Int(5)), WitnessDeny::PatternMismatch);
+    deny("andn_right", bin(BinOp::BitAnd, un(UnaryOp::BitNot, int_local()), SirExpr::Int(5)), andnot(int_local(), SirExpr::Int(5)), WitnessDeny::PatternMismatch);
+    // Float under the BitNot denies OperandType (kept-both type proof).
+    deny("andn_left", bin(BinOp::BitAnd, un(UnaryOp::BitNot, float_local()), int_local()), andnot(float_local(), int_local()), WitnessDeny::OperandType);
+    // blsi positives and shape negatives.
+    let blsi = |x: SirExpr| SirExpr::Blsi(Box::new(x));
+    let blsr = |x: SirExpr| SirExpr::Blsr(Box::new(x));
+    accept(RewriteRule::Blsi, bin(BinOp::BitAnd, int_local(), un(UnaryOp::Neg, int_local())), blsi(int_local()));
+    accept(RewriteRule::Blsr, bin(BinOp::BitAnd, int_local(), bin(BinOp::Sub, int_local(), SirExpr::Int(1))), blsr(int_local()));
+    let lea_m1 = SirExpr::Lea { base: None, index: Box::new(int_local()), scale: 1, disp: -1 };
+    accept(RewriteRule::Blsr, bin(BinOp::BitAnd, int_local(), lea_m1), blsr(int_local()));
+    deny("blsi", bin(BinOp::BitAnd, int_local(), un(UnaryOp::Neg, int_local())), int_local(), WitnessDeny::PatternMismatch);
+    deny("blsr", bin(BinOp::BitAnd, int_local(), bin(BinOp::Sub, int_local(), SirExpr::Int(2))), blsr(int_local()), WitnessDeny::PatternMismatch);
+    let lea_s2 = SirExpr::Lea { base: None, index: Box::new(int_local()), scale: 2, disp: -1 };
+    deny("blsr", bin(BinOp::BitAnd, int_local(), lea_s2), blsr(int_local()), WitnessDeny::PatternMismatch);
+    // Twice-evaluated trapping x: second evaluation dropped -> trap deny.
+    let trap = bin(BinOp::Div, SirExpr::Int(10), int_local());
+    deny("blsi", bin(BinOp::BitAnd, trap.clone(), un(UnaryOp::Neg, trap)), blsi(bin(BinOp::Div, SirExpr::Int(10), int_local())), WitnessDeny::DroppedTrap);
+    // Effectful x: DroppedEffect ahead of the type check.
+    let call = SirExpr::Call { func_name: "f".to_string(), args: vec![int_local(), SirExpr::Bool(true), float_local()] };
+    deny("blsr", bin(BinOp::BitAnd, call.clone(), bin(BinOp::Sub, call.clone(), SirExpr::Int(1))), blsr(call), WitnessDeny::DroppedEffect);
+    // Float x under blsi: OperandType.
+    deny("blsi", bin(BinOp::BitAnd, float_local(), un(UnaryOp::Neg, float_local())), blsi(float_local()), WitnessDeny::OperandType);
+}
+
+// --- S8 / B5: MulHi64/UMulHi64 const_fold extension ---
+
+#[test]
+fn p7_s8_b5_mulhi_const_fold_witnesses() {
+    fn sc(func: StdFn, a: i64, b: i64) -> SirExpr {
+        SirExpr::StdCall { func, args: vec![SirExpr::Int(a), SirExpr::Int(b)] }
+    }
+    // Signed hi word recomputed via i128: (MAX*MAX)>>64 = 2^62-1,
+    // (MIN*MIN)>>64 = 2^62, (-1*MAX)>>64 = -1 (arithmetic shift).
+    accept(RewriteRule::ConstFold, sc(StdFn::MulHi64, i64::MAX, i64::MAX), SirExpr::Int(4611686018427387903));
+    accept(RewriteRule::ConstFold, sc(StdFn::MulHi64, i64::MIN, i64::MIN), SirExpr::Int(4611686018427387904));
+    accept(RewriteRule::ConstFold, sc(StdFn::MulHi64, -1, i64::MAX), SirExpr::Int(-1));
+    accept(RewriteRule::ConstFold, sc(StdFn::MulHi64, -1, -1), SirExpr::Int(0));
+    // Unsigned hi word via u128: (2^64-1)^2 >> 64 = 2^64-2 -> -2 as i64.
+    accept(RewriteRule::ConstFold, sc(StdFn::UMulHi64, -1, -1), SirExpr::Int(-2));
+    accept(RewriteRule::ConstFold, sc(StdFn::UMulHi64, i64::MAX, i64::MAX), SirExpr::Int(4611686018427387903));
+    // Signed/unsigned conflation denies -- the (-1, -1) pair separates
+    // the two hi words (0 signed vs -2 unsigned).
+    deny("const_fold", sc(StdFn::UMulHi64, -1, -1), SirExpr::Int(0), WitnessDeny::PatternMismatch);
+    deny("const_fold", sc(StdFn::MulHi64, -1, -1), SirExpr::Int(-2), WitnessDeny::PatternMismatch);
+    // Off-by-one hi word and non-literal argument deny.
+    deny("const_fold", sc(StdFn::MulHi64, i64::MAX, i64::MAX), SirExpr::Int(4611686018427387904), WitnessDeny::PatternMismatch);
+    let nonlit = SirExpr::StdCall { func: StdFn::MulHi64, args: vec![int_local(), SirExpr::Int(2)] };
+    deny("const_fold", nonlit, SirExpr::Int(0), WitnessDeny::PatternMismatch);
+}
+
+// --- S8 / B6: add reassociation (codegen prep) ---
+
+#[test]
+fn p7_s8_b6_add_reassociate_witnesses() {
+    let a = int_local(); // slot 0 (acc)
+    let i1 = SirExpr::Int(1);
+    let i2 = SirExpr::Int(2);
+    let i3 = SirExpr::Int(3);
+    // Positives: (acc + x) + y -> acc + (x + y), deeper spines, and
+    // the innermost-Var-on-the-right spelling the site extracts.
+    accept(RewriteRule::AddReassociateRight,
+        bin(BinOp::Add, bin(BinOp::Add, a.clone(), i1.clone()), i2.clone()),
+        bin(BinOp::Add, a.clone(), bin(BinOp::Add, i1.clone(), i2.clone())));
+    accept(RewriteRule::AddReassociateRight,
+        bin(BinOp::Add, bin(BinOp::Add, bin(BinOp::Add, a.clone(), i1.clone()), i2.clone()), i3.clone()),
+        bin(BinOp::Add, a.clone(), bin(BinOp::Add, bin(BinOp::Add, i1.clone(), i2.clone()), i3.clone())));
+    accept(RewriteRule::AddReassociateRight,
+        bin(BinOp::Add, bin(BinOp::Add, i1.clone(), a.clone()), i2.clone()),
+        bin(BinOp::Add, a.clone(), bin(BinOp::Add, i1.clone(), i2.clone())));
+    // Rest mismatch (operand-swapped flattening) denies.
+    deny("add_reassociate_right",
+        bin(BinOp::Add, bin(BinOp::Add, a.clone(), i1.clone()), i2.clone()),
+        bin(BinOp::Add, a.clone(), bin(BinOp::Add, i2.clone(), i1.clone())), WitnessDeny::PatternMismatch);
+    // Reassociation across a non-Add node has no acc strip.
+    deny("add_reassociate_right",
+        bin(BinOp::Mul, bin(BinOp::Add, a.clone(), i1.clone()), i2.clone()),
+        bin(BinOp::Add, a.clone(), bin(BinOp::Add, i1.clone(), i2.clone())), WitnessDeny::PatternMismatch);
+    // No-op witness (already flattened) denies.
+    deny("add_reassociate_right",
+        bin(BinOp::Add, a.clone(), bin(BinOp::Add, i1.clone(), i2.clone())),
+        bin(BinOp::Add, a.clone(), bin(BinOp::Add, i1.clone(), i2.clone())), WitnessDeny::PatternMismatch);
+    // After lhs not the accumulator Var denies.
+    deny("add_reassociate_right",
+        bin(BinOp::Add, bin(BinOp::Add, a.clone(), i1.clone()), i2.clone()),
+        bin(BinOp::Add, bin(BinOp::Add, a.clone(), i1.clone()), i2.clone()), WitnessDeny::PatternMismatch);
+    // Aliasing: the rest reads the accumulator slot -- denied
+    // fail-closed (slot-aliasing adversarial).
+    deny("add_reassociate_right",
+        bin(BinOp::Add, bin(BinOp::Add, a.clone(), a.clone()), i1.clone()),
+        bin(BinOp::Add, a.clone(), bin(BinOp::Add, a.clone(), i1.clone())), WitnessDeny::PatternMismatch);
+    // Float accumulator denies OperandType.
+    let fl = float_local();
+    deny("add_reassociate_right",
+        bin(BinOp::Add, bin(BinOp::Add, fl.clone(), i1.clone()), i2.clone()),
+        bin(BinOp::Add, fl.clone(), bin(BinOp::Add, i1.clone(), i2.clone())), WitnessDeny::OperandType);
+}

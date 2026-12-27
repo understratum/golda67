@@ -1,0 +1,38 @@
+// O2 harness task "sort": bubble sort of 3000 LCG values (20-bit), checksum.
+// Output: "sort n=3000 first=A last=B checksum=C"
+fn bubble(a: &mut [int]) {
+    let n = len(a)
+    for i in 0..n {
+        for j in 0..(n - 1 - i) {
+            if a[j] > a[j + 1] {
+                let t = a[j]
+                a[j] = a[j + 1]
+                a[j + 1] = t
+            }
+        }
+    }
+}
+
+fn checksum(a: &[int]) -> int {
+    let mut cs = 0
+    for i in 0..len(a) {
+        cs = cs + a[i] * (i + 1)
+    }
+    return cs
+}
+
+fn fill(a: &mut [int], seed: int) {
+    let mut s = seed
+    for i in 0..len(a) {
+        s = (s * 1103515245 + 12345) & 0x7fffffff
+        a[i] = s & 0xfffff
+    }
+}
+
+fn main() -> int {
+    let mut arr = [0; 3000]
+    fill(&mut arr, black_box(12345))
+    bubble(&mut arr)
+    println("sort n=3000 first=", arr[0], " last=", arr[2999], " checksum=", checksum(&arr))
+    return 0
+}

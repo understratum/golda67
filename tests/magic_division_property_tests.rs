@@ -1,4 +1,4 @@
-//! Property grid for the constant-division magic sequences (superopt.rs).
+//! Property grid for the constant-division magic sequences (trust.rs single source).
 //!
 //! Every case simulates the FULL emitted sequence, not only `(m, shift)`:
 //!   signed:   hi = mulhs(x, m); if add { hi = hi.wrapping_add(x) }; hi >>= s;
@@ -11,7 +11,7 @@
 //! and the i64 edges. Dividend classes: 0, ±1, ±d·k and neighbours, ±2^52,
 //! ±2^53 (and neighbours), i64 edges, plus a fixed-seed PRNG sample.
 
-use golda::superopt::{magic_signed_i64, magic_unsigned_i64};
+use golda::trust::{magic_signed_i64, magic_unsigned_i64};
 
 /// Fixed-seed xorshift64*, so the grid is reproducible.
 struct Rng(u64);

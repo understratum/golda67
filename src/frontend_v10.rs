@@ -6,18 +6,26 @@ impl SinglePassCompiler {
     }
 
     fn mega_full_expr(&mut self, src: &str) -> Result<ExprOut, Diagnostic> {
-        let lex = std::mem::replace(&mut self.lexer, Lexer::new(src));
+        let _budget_guard = self.budget.enter_nesting().map_err(|error| {
+            self.budget.resource_diagnostic(Span::new(0, 0), &error)
+        })?;
+        let lex = std::mem::replace(&mut self.lexer, Lexer::new_shared_with_budget(src, self.budget.clone()));
         let r = (|| {
             let e = self.parse_expr()?;
             self.expect(&TokenKind::Eof, "end of expression")?;
             Ok(e)
         })();
         self.lexer = lex;
-        r
+        self.finish_budget(r)
     }
 
-    fn mega_value(&mut self, v: ComptimeVal) -> ExprOut {
-        ExprOut::simple(self.comptime_val_to_sir(&v), v.to_type(), Some(v))
+    fn mega_value(&mut self, v: ComptimeVal) -> Result<ExprOut, Diagnostic> {
+        // Lowering performs the checked graph preflight before allocating SIR
+        // or cloning strings.  Deriving the type first would recursively walk
+        // a hostile value before that guard gets a chance to run.
+        let sir = self.comptime_val_to_sir(&v)?;
+        let ty = self.comptime_val_to_type(&v, Span::new(0, 0))?;
+        Ok(ExprOut::simple(sir, ty, Some(v)))
     }
 
     // Capture source without reserializing tokens (preserves Unicode, escapes and newlines).
@@ -119,10 +127,21 @@ impl SinglePassCompiler {
     }
 
     fn with_user_at_expansion<T>(&mut self, span: Span, f: impl FnOnce(&mut Self) -> Result<T, Diagnostic>) -> Result<T, Diagnostic> {
+        // Retain the legacy cycle diagnostic, but also make every nested user
+        // expansion consume the invocation's shared nesting budget.  The local
+        // counter alone would allow independent depth accounting to drift.
         if self.user_at_depth >= 16 { return Err(Self::mega_error("E0801", "@fn expansion depth exceeds 16 (possible recursive template)", span)); }
         self.user_at_depth += 1;
+        let budget_guard = match self.budget.enter_nesting() {
+            Ok(guard) => guard,
+            Err(error) => {
+                self.user_at_depth -= 1;
+                return Err(self.budget.resource_diagnostic(span, &error));
+            }
+        };
         let r = f(self);
         self.user_at_depth -= 1;
+        drop(budget_guard);
         r
     }
 
@@ -150,10 +169,17 @@ impl SinglePassCompiler {
             self.materialize_prior_hygiene_users()?;
             let saved_consts = self.consts.clone();
             let saved_const_context = self.const_context;
-            for ((n, _, _), a) in params.iter().zip(&args) { self.set_compile_const(n.clone(), a.comptime.clone().unwrap()); }
+            let comptime_args = self.clone_comptime_args(&args, span)?
+                .ok_or_else(|| Self::mega_error("E0402", "missing comptime argument", span))?;
+            for ((n, _, _), value) in params.iter().zip(comptime_args) {
+                self.set_compile_const(n.clone(), value);
+            }
             self.macro_hygiene_counter += 1;
             let inst_name = format!("__user_at_fn__{name}_{}", self.macro_hygiene_counter);
             let src = format!("() {} {body_src}", ret_type_src.as_ref().map(|r| format!("-> {r}")).unwrap_or_default());
+            self.budget.charge_expanded_bytes(src.len()).map_err(|error| {
+                self.budget.resource_diagnostic(span, &error)
+            })?;
             let res = self.with_saved_fn_state(&src, |this| {
                 this.in_comptime_eval = true;
                 for ((n, t, _), a) in params.iter().zip(&args) {
@@ -168,7 +194,7 @@ impl SinglePassCompiler {
             self.consts = saved_consts;
             self.const_context = saved_const_context;
             let v = res.map_err(|d| d.remap_expansion(span, None))?;
-            return Ok(self.mega_value(v));
+            return Ok(self.mega_value(v)?);
         }
         if force_comptime || params.iter().zip(&args).any(|(p,a)| p.2 && a.comptime.is_none()) {
             return Err(Self::mega_error("E0402", format!("@{name} requires compile-time arguments"), span));
@@ -210,6 +236,13 @@ impl SinglePassCompiler {
     }
 
     fn mega_parse_generated(&mut self, src: &str, span: Span) -> Result<(), Diagnostic> {
+        // This entry point is only for compiler-synthesized source. Charge the
+        // complete buffer before reparsing it; callers which already built the
+        // buffer through checked macro output must not receive a second free
+        // reparse.
+        self.budget.charge_expanded_bytes(src.len()).map_err(|error| {
+            self.budget.resource_diagnostic(span, &error)
+        })?;
         self.with_saved_fn_state(src, |this| {
             while this.lexer.peek()?.kind != TokenKind::Eof { this.parse_top_level()?; }
             Ok(())
@@ -287,7 +320,10 @@ impl SinglePassCompiler {
         if let Some(UserAtFnDef::Template { params, body_src, .. }) = self.user_at_fns.get(name).cloned() {
             let args = self.capture_macro_call_args(params.len(), span, name)?;
             let src = self.expand_hygienic_macro(&MacroDef { params, body_src, is_expr: false }, &args)?;
-            let lex = std::mem::replace(&mut self.lexer, Lexer::new(&src));
+            let _budget_guard = self.budget.enter_nesting().map_err(|error| {
+                self.budget.resource_diagnostic(Span::new(0, 0), &error)
+            })?;
+            let lex = std::mem::replace(&mut self.lexer, Lexer::new_shared_with_budget(&src, self.budget.clone()));
             let r: Result<Type, Diagnostic> = (|| {
                 let t = self.parse_type()?;
                 self.expect(&TokenKind::Eof, "end of type expression")?;

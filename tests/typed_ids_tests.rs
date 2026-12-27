@@ -238,3 +238,35 @@ fn pool_from_published_round_trips_sir_vector() {
     assert_eq!(pool.snapshot(), sir);
     assert_eq!(pool.into_vec(), sir);
 }
+
+// ---- S5: slot table of one specialization (public API) ----
+
+use golda::typed_ids::SlotTable;
+
+#[test]
+fn slot_table_adopts_inside_and_refuses_outside_with_e0922() {
+    let t = SlotTable::new(3);
+    assert_eq!(t.len(), 3);
+    let id = t.adopt(2).expect("inside table");
+    assert_eq!(t.index_of(id).unwrap(), 2);
+    assert_eq!(t.adopt(3).unwrap_err().code(), "E0922");
+}
+
+#[test]
+fn slot_table_refuses_foreign_handle_with_e0920() {
+    let mine = SlotTable::new(4);
+    let theirs = SlotTable::new(4);
+    let id = mine.adopt(1).unwrap();
+    assert_eq!(theirs.index_of(id).unwrap_err().code(), "E0920");
+    assert_eq!(mine.index_of(id).unwrap(), 1);
+}
+
+#[test]
+fn slot_table_handles_are_copy_and_compare_by_owner_and_index() {
+    let t = SlotTable::new(2);
+    let a = t.adopt(0).unwrap();
+    let b = a; // Copy
+    assert_eq!(a, b);
+    assert_ne!(a, t.adopt(1).unwrap());
+    assert!(SlotTable::new(0).is_empty());
+}

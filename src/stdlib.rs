@@ -1,6 +1,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RefKind { Int, Bool, Float }
 use crate::ast::{ComptimeVal, Interval};
+use crate::input_budgets::{BudgetError, InvocationBudget};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StdFn {
@@ -1103,10 +1104,45 @@ impl StdFn {
     }
 
     /// Evaluates any pure `std` function at compile time (for `comptime` and automatic superoptimization).
+    ///
+    /// This compatibility API has no invocation budget and therefore retains
+    /// the original optional-fold behavior. Compiler paths with an invocation
+    /// budget must use `eval_comptime_with_budget` so resource exhaustion is
+    /// not mistaken for an unsupported/runtime-only fold.
     pub fn eval_comptime(&self, args: &[ComptimeVal]) -> Option<ComptimeVal> {
+        self.eval_comptime_impl(args, None)
+    }
+
+    /// Budgeted evaluator entry point.  All scanner storage, clone results,
+    /// and evaluator work are charged before the corresponding operation.
+    /// A local compatibility limit can still decline a fold with `Ok(None)`;
+    /// an invocation-budget failure is always returned as `Err`.
+    pub fn eval_comptime_with_budget(
+        &self,
+        args: &[ComptimeVal],
+        budget: &InvocationBudget,
+    ) -> Result<Option<ComptimeVal>, BudgetError> {
+        budget.ensure_ok()?;
+        let result = self.eval_comptime_impl(args, Some(budget));
+        // Speculative folds use Option internally.  Never hide a sticky resource
+        // failure behind their ordinary None fallback.
+        if let Some(error) = budget.failure() {
+            Err(error)
+        } else {
+            Ok(result)
+        }
+    }
+
+    fn eval_comptime_impl(
+        &self,
+        args: &[ComptimeVal],
+        budget: Option<&InvocationBudget>,
+    ) -> Option<ComptimeVal> {
         // This legacy Option API declines folding on work/representation
         // limits; None must never be interpreted as an equivalence proof.
-        if !self.source_arity().accepts(args.len()) || !bounded_comptime_inputs(args) { return None; }
+        if !self.source_arity().accepts(args.len()) { return None; }
+        eval_charge_work(budget, 1)?;
+        if !bounded_comptime_inputs_impl(args, budget) { return None; }
         let i = |idx: usize| -> Option<i64> {
             match args.get(idx)? {
                 ComptimeVal::Int(v) => Some(*v),
@@ -1135,6 +1171,7 @@ impl StdFn {
                 }
                 let mut res = 1i64;
                 while exp > 0 {
+                    eval_charge_work(budget, 1)?;
                     if exp & 1 == 1 {
                         res = res.wrapping_mul(base);
                     }
@@ -1150,9 +1187,11 @@ impl StdFn {
                 }
                 let mut x = (n as f64).sqrt() as i64;
                 while (x as i128 + 1) * (x as i128 + 1) <= n as i128 {
+                    eval_charge_work(budget, 1)?;
                     x += 1;
                 }
                 while (x as i128) * (x as i128) > n as i128 {
+                    eval_charge_work(budget, 1)?;
                     x -= 1;
                 }
                 Some(ComptimeVal::Int(x))
@@ -1160,6 +1199,7 @@ impl StdFn {
             StdFn::Gcd => {
                 let (mut a, mut b) = (i(0)?.unsigned_abs(), i(1)?.unsigned_abs());
                 while b != 0 {
+                    eval_charge_work(budget, 1)?;
                     let t = b;
                     b = a % b;
                     a = t;
@@ -1173,6 +1213,7 @@ impl StdFn {
                 }
                 let (mut ua, mut ub) = (a.unsigned_abs(), b.unsigned_abs());
                 while ub != 0 {
+                    eval_charge_work(budget, 1)?;
                     let t = ub;
                     ub = ua % ub;
                     ua = t;
@@ -1227,6 +1268,7 @@ impl StdFn {
                 let mut res = 1i128 % m;
                 let mut b = base.rem_euclid(m);
                 while exp > 0 {
+                    eval_charge_work(budget, 1)?;
                     if exp & 1 == 1 {
                         res = (res * b) % m;
                     }
@@ -1244,6 +1286,7 @@ impl StdFn {
                 // at most 63 steps even for adversarial i64::MAX input.
                 let (mut a,mut b)=(0i64,1i64);
                 for bit in (0..63).rev() {
+                    eval_charge_work(budget, 1)?;
                     let c=a.wrapping_mul(b.wrapping_mul(2).wrapping_sub(a));
                     let d=a.wrapping_mul(a).wrapping_add(b.wrapping_mul(b));
                     if (n>>bit)&1==0 { a=c;b=d; } else { a=d;b=c.wrapping_add(d); }
@@ -1257,6 +1300,7 @@ impl StdFn {
                 }
                 let mut acc = 1i64;
                 for k in 2..=n.min(20) {
+                    eval_charge_work(budget, 1)?;
                     acc = acc.wrapping_mul(k);
                 }
                 Some(ComptimeVal::Int(acc))
@@ -1270,6 +1314,7 @@ impl StdFn {
                 if k>4096 { return None; }
                 let mut res: i128 = 1;
                 for j in 0..k {
+                    eval_charge_work(budget, 1)?;
                     res = res.checked_mul((n-j) as i128)? / (j+1) as i128;
                 }
                 Some(ComptimeVal::Int(res as i64))
@@ -1286,9 +1331,10 @@ impl StdFn {
                     return Some(ComptimeVal::Bool(false));
                 }
                 let mut d = 5i64;
-                let mut budget=100_000usize;
+                let mut steps = 100_000usize;
                 while (d as i128) * (d as i128) <= n as i128 {
-                    budget=budget.checked_sub(1)?;
+                    steps = steps.checked_sub(1)?;
+                    eval_charge_work(budget, 1)?;
                     if n % d == 0 || n % (d + 2) == 0 {
                         return Some(ComptimeVal::Bool(false));
                     }
@@ -1382,9 +1428,14 @@ impl StdFn {
                 ComptimeVal::Array(a) => {
                     let idx = i(1)?;
                     if idx >= 0 && (idx as usize) < a.len() {
-                        Some(a[idx as usize].clone())
+                        let value = &a[idx as usize];
+                        eval_charge_clone(budget, value)?;
+                        Some(value.clone())
+                    } else if let Some(value) = args.get(2) {
+                        eval_charge_clone(budget, value)?;
+                        Some(value.clone())
                     } else {
-                        args.get(2).cloned()
+                        None
                     }
                 }
                 _ => None,
@@ -1393,6 +1444,7 @@ impl StdFn {
                 ComptimeVal::Array(a) => {
                     let mut sum = 0i64;
                     for item in a {
+                        eval_charge_work(budget, 1)?;
                         if let ComptimeVal::Int(v) = item {
                             sum = sum.wrapping_add(*v);
                         }
@@ -1405,6 +1457,7 @@ impl StdFn {
                 ComptimeVal::Array(a) => {
                     let mut m = i64::MAX;
                     for item in a {
+                        eval_charge_work(budget, 1)?;
                         if let ComptimeVal::Int(v) = item {
                             m = m.min(*v);
                         }
@@ -1417,6 +1470,7 @@ impl StdFn {
                 ComptimeVal::Array(a) => {
                     let mut m = i64::MIN;
                     for item in a {
+                        eval_charge_work(budget, 1)?;
                         if let ComptimeVal::Int(v) = item {
                             m = m.max(*v);
                         }
@@ -1429,6 +1483,7 @@ impl StdFn {
                 (ComptimeVal::Array(a), ComptimeVal::Array(b)) => {
                     let mut sum = 0i64;
                     for (x, y) in a.iter().zip(b.iter()) {
+                        eval_charge_work(budget, 1)?;
                         if let (ComptimeVal::Int(vx), ComptimeVal::Int(vy)) = (x, y) {
                             sum = sum.wrapping_add(vx.wrapping_mul(*vy));
                         }
@@ -1499,8 +1554,11 @@ impl StdFn {
                 Some(ComptimeVal::Int((v0 ^ v1) as i64))
             }
             StdFn::Crc32Int => {
+                let input = i(0)?;
                 let mut crc: u32 = 0xFFFF_FFFF;
-                for b in (i(0)? as u64).to_le_bytes() {
+                // Eight input bytes, each with eight bitwise rounds.
+                eval_charge_work(budget, 64)?;
+                for b in (input as u64).to_le_bytes() {
                     crc ^= b as u32;
                     for _ in 0..8 {
                         let mask = (crc & 1).wrapping_neg();
@@ -1511,6 +1569,14 @@ impl StdFn {
             }
             StdFn::Crc32c => {
                 let bytes = s(0)?.as_bytes();
+                let Some(rounds) = bytes.len().checked_mul(8) else {
+                    eval_record_error(
+                        budget,
+                        BudgetError::overflow("CRC-32C work count overflow"),
+                    );
+                    return None;
+                };
+                eval_charge_work(budget, rounds)?;
                 let mut crc: u32 = 0xFFFF_FFFF;
                 for &b in bytes {
                     crc ^= u32::from(b);
@@ -1635,10 +1701,25 @@ impl StdFn {
                 let len = bytes.len() as i64;
                 let st = i(1)?.clamp(0, len) as usize;
                 let en = i(2)?.clamp(st as i64, len) as usize;
+                let output_len = match lossy_utf8_output_len(&bytes[st..en]) {
+                    Some(len) => len,
+                    None => {
+                        eval_record_error(
+                            budget,
+                            BudgetError::overflow("lossy UTF-8 output length overflow"),
+                        );
+                        return None;
+                    }
+                };
+                eval_charge_allocation_bytes(budget, output_len)?;
                 let sub = String::from_utf8_lossy(&bytes[st..en]).into_owned();
                 Some(ComptimeVal::Str(sub))
             }
-            StdFn::StrTrim => Some(ComptimeVal::Str(s(0)?.trim_ascii().to_string())),
+            StdFn::StrTrim => {
+                let trimmed = s(0)?.trim_ascii();
+                eval_charge_allocation_bytes(budget, trimmed.len())?;
+                Some(ComptimeVal::Str(trimmed.to_string()))
+            },
             StdFn::StrEqIgnoreCase => {
                 Some(ComptimeVal::Bool(s(0)?.eq_ignore_ascii_case(s(1)?)))
             }
@@ -1655,39 +1736,222 @@ impl StdFn {
     }
 }
 
+/// Exact owned length of `String::from_utf8_lossy`, without constructing the
+/// lossy string.  An incomplete trailing sequence is replaced once, while an
+/// invalid sequence with a known error length is replaced once per error.
+fn lossy_utf8_output_len(mut input: &[u8]) -> Option<usize> {
+    let mut total = 0usize;
+    while !input.is_empty() {
+        match std::str::from_utf8(input) {
+            Ok(valid) => {
+                total = total.checked_add(valid.len())?;
+                return Some(total);
+            }
+            Err(error) => {
+                let valid_up_to = error.valid_up_to();
+                total = total.checked_add(valid_up_to)?;
+                let invalid_len = error.error_len().unwrap_or(input.len() - valid_up_to);
+                if invalid_len == 0 {
+                    return None;
+                }
+                total = total.checked_add('\u{fffd}'.len_utf8())?;
+                let consumed = valid_up_to.checked_add(invalid_len)?;
+                input = &input[consumed..];
+            }
+        }
+    }
+    Some(total)
+}
+
+fn eval_record_error(budget: Option<&InvocationBudget>, error: BudgetError) -> Option<()> {
+    if let Some(budget) = budget {
+        budget.record_failure(error);
+    }
+    None
+}
+
+fn eval_charge_work(budget: Option<&InvocationBudget>, amount: usize) -> Option<()> {
+    let result = match budget {
+        Some(budget) => budget.charge_ctfe_work(amount),
+        None => Ok(()),
+    };
+    match result {
+        Ok(()) => Some(()),
+        Err(error) => eval_record_error(budget, error),
+    }
+}
+
+fn eval_charge_allocation(
+    budget: Option<&InvocationBudget>,
+    elements: usize,
+    element_bytes: usize,
+) -> Option<()> {
+    let result = match budget {
+        Some(budget) => budget.charge_allocation(elements, element_bytes),
+        None => Ok(()),
+    };
+    match result {
+        Ok(()) => Some(()),
+        Err(error) => eval_record_error(budget, error),
+    }
+}
+
+fn eval_charge_allocation_bytes(
+    budget: Option<&InvocationBudget>,
+    amount: usize,
+) -> Option<()> {
+    let result = match budget {
+        Some(budget) => budget.charge_allocation_bytes(amount),
+        None => Ok(()),
+    };
+    match result {
+        Ok(()) => Some(()),
+        Err(error) => eval_record_error(budget, error),
+    }
+}
+
+/// Charge a complete owned clone, including its iterative measurement
+/// worklist, before calling Rust's recursive `Clone` implementation.
+fn eval_charge_clone(
+    budget: Option<&InvocationBudget>,
+    value: &ComptimeVal,
+) -> Option<()> {
+    let Some(budget) = budget else { return Some(()); };
+    let size = match value.checked_allocation_size(budget) {
+        Ok(size) => size,
+        Err(error) => return eval_record_error(Some(budget), error),
+    };
+    eval_charge_allocation_bytes(Some(budget), size)
+}
+
+/// Reserve scanner storage only after charging its growth.  The legacy path
+/// still uses the same checked reservation, but without invocation accounting.
+fn eval_reserve_vec<T>(
+    values: &mut Vec<T>,
+    additional: usize,
+    budget: Option<&InvocationBudget>,
+) -> Option<()> {
+    let needed = match values.len().checked_add(additional) {
+        Some(needed) => needed,
+        None => {
+            return eval_record_error(
+                budget,
+                BudgetError::overflow("comptime input worklist length overflow"),
+            )
+        }
+    };
+    let grow = needed.saturating_sub(values.capacity());
+    if grow != 0 && eval_charge_allocation(budget, grow, std::mem::size_of::<T>()).is_none() {
+        return None;
+    }
+    if values.try_reserve_exact(additional).is_err() {
+        return eval_record_error(
+            budget,
+            BudgetError::allocation_failed("cannot reserve comptime input worklist"),
+        );
+    }
+    Some(())
+}
+
 /// Bound all input-driven scans and recursive clones before entering a fold.
-/// Limits apply to this intrinsic call, not total compiler allocations.
-fn bounded_comptime_inputs(args:&[ComptimeVal])->bool {
-    let mut nodes=100_000usize;
-    let mut bytes=1024*1024usize;
-    if args.len()>nodes { return false; }
-    // Common scalar/string folds do not need a heap worklist.
-    if args.iter().all(|v|!matches!(v,ComptimeVal::Array(_)|ComptimeVal::Struct(_,_))) {
-        for v in args {
-            if let ComptimeVal::Str(s)=v {
-                let Some(n)=bytes.checked_sub(s.len()) else { return false; };bytes=n;
+/// Limits apply to this intrinsic call, not total compiler allocations.  When
+/// an invocation budget is supplied, every worklist growth and input work unit
+/// is charged as it is encountered.
+fn bounded_comptime_inputs_impl(
+    args: &[ComptimeVal],
+    budget: Option<&InvocationBudget>,
+) -> bool {
+    let mut nodes = 100_000usize;
+    let mut bytes = 1024 * 1024usize;
+    if args.len() > nodes {
+        return false;
+    }
+    // Common scalar/string folds do not need a heap worklist.  Charge their
+    // input scan as evaluator work without introducing a temporary allocation.
+    if args.iter().all(|v| !matches!(v, ComptimeVal::Array(_) | ComptimeVal::Struct(_, _))) {
+        for value in args {
+            if eval_charge_work(budget, 1).is_none() {
+                return false;
+            }
+            if let ComptimeVal::Str(text) = value {
+                let Some(next) = bytes.checked_sub(text.len()) else { return false; };
+                bytes = next;
+                if eval_charge_work(budget, text.len()).is_none() {
+                    return false;
+                }
             }
         }
         return true;
     }
-    let mut pending:Vec<_>=args.iter().map(|v|(v,0usize)).collect();
-    while let Some((v,depth))=pending.pop() {
-        if depth>64 || nodes==0 { return false; } nodes-=1;
-        match v {
-            ComptimeVal::Str(s)=> { let Some(n)=bytes.checked_sub(s.len()) else { return false; };bytes=n; }
-            ComptimeVal::Array(a)=> {
-                if a.len()>nodes.saturating_sub(pending.len()) { return false; }
-                pending.extend(a.iter().map(|v|(v,depth+1)));
-            }
-            ComptimeVal::Struct(name,fields)=> {
-                let Some(n)=bytes.checked_sub(name.len()) else { return false; };bytes=n;
-                if fields.len()>nodes.saturating_sub(pending.len()) { return false; }
-                for (name,v) in fields {
-                    let Some(n)=bytes.checked_sub(name.len()) else { return false; };bytes=n;
-                    pending.push((v,depth+1));
+
+    let mut pending: Vec<(&ComptimeVal, usize)> = Vec::new();
+    if eval_reserve_vec(&mut pending, args.len(), budget).is_none() {
+        return false;
+    }
+    pending.extend(args.iter().map(|value| (value, 0usize)));
+    while let Some((value, depth)) = pending.pop() {
+        if depth > 64 || nodes == 0 {
+            return false;
+        }
+        nodes -= 1;
+        if eval_charge_work(budget, 1).is_none() {
+            return false;
+        }
+        match value {
+            ComptimeVal::Str(text) => {
+                let Some(next) = bytes.checked_sub(text.len()) else { return false; };
+                bytes = next;
+                if eval_charge_work(budget, text.len()).is_none() {
+                    return false;
                 }
             }
-            ComptimeVal::Int(_)|ComptimeVal::FloatBits(_)|ComptimeVal::Bool(_)|ComptimeVal::Void=>{}
+            ComptimeVal::Array(items) => {
+                if items.len() > nodes.saturating_sub(pending.len()) {
+                    return false;
+                }
+                let next_depth = match depth.checked_add(1) {
+                    Some(depth) => depth,
+                    None => return false,
+                };
+                if eval_reserve_vec(&mut pending, items.len(), budget).is_none() {
+                    return false;
+                }
+                pending.extend(items.iter().map(|value| (value, next_depth)));
+            }
+            ComptimeVal::Struct(name, fields) => {
+                let Some(next) = bytes.checked_sub(name.len()) else { return false; };
+                bytes = next;
+                if eval_charge_work(budget, name.len()).is_none() {
+                    return false;
+                }
+                if fields.len() > nodes.saturating_sub(pending.len()) {
+                    return false;
+                }
+                // Scan and charge every field name before growing the
+                // worklist, so a late hostile name cannot follow an uncharged
+                // allocation or an ordinary fallback.
+                for (field_name, _) in fields.iter() {
+                    let Some(next) = bytes.checked_sub(field_name.len()) else { return false; };
+                    bytes = next;
+                    if eval_charge_work(budget, field_name.len()).is_none() {
+                        return false;
+                    }
+                }
+                let next_depth = match depth.checked_add(1) {
+                    Some(depth) => depth,
+                    None => return false,
+                };
+                if eval_reserve_vec(&mut pending, fields.len(), budget).is_none() {
+                    return false;
+                }
+                for (_, value) in fields.iter() {
+                    pending.push((value, next_depth));
+                }
+            }
+            ComptimeVal::Int(_)
+            | ComptimeVal::FloatBits(_)
+            | ComptimeVal::Bool(_)
+            | ComptimeVal::Void => {}
         }
     }
     true

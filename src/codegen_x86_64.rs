@@ -8,7 +8,6 @@ use crate::cpu::CpuFeatures;
 use crate::elf64::{compute_elf_layout, emit_elf64, emit_elf64_with_symbols};
 use crate::pe64::{compute_pe_layout, emit_pe64, WinImport};
 use crate::stdlib::StdFn;
-use crate::superopt::magic_signed_i64;
 
 // 16 MiB of legacy/MMIO/IRQ space, followed by scheduler and channel tables.
 // Keep this bounded: virtual size counts against RLIMIT_AS even before pages
@@ -2329,7 +2328,7 @@ impl CodegenX86_64 {
                     if let SirExpr::Int(d) = rhs.as_ref() {
                         if *d >= 2
                             && lhs_iv.lo >= 0
-                            && ((*d as u64).is_power_of_two() || crate::superopt::magic_unsigned_i64(*d).is_some())
+                            && ((*d as u64).is_power_of_two() || crate::trust::magic_unsigned_i64(*d).is_some())
                         {
                             return Self::expr_preserves_r8_r9(lhs);
                         }
@@ -2344,7 +2343,7 @@ impl CodegenX86_64 {
                     if let SirExpr::Int(d) = rhs.as_ref() {
                         if *d >= 2
                             && lhs_iv.lo >= 0
-                            && ((*d as u64).is_power_of_two() || crate::superopt::magic_unsigned_i64(*d).is_some())
+                            && ((*d as u64).is_power_of_two() || crate::trust::magic_unsigned_i64(*d).is_some())
                         {
                             return Self::expr_preserves_r8_r9(lhs);
                         }
@@ -5586,7 +5585,11 @@ impl CodegenX86_64 {
                         // magic from the signed one, so it must be computed with `magic_unsigned_i64`.
                         // When no 64-bit round-up magic exists for `d` (e.g. `d=7`), fall through to the
                         // signed path below, which is correct for all `x` (including `x >= 0`).
-                        if let Some((m, shift)) = crate::superopt::magic_unsigned_i64(*d) {
+                        if let Some((m, shift)) = crate::trust::magic_unsigned_i64(*d)
+                            .filter(|&(m, sh)| crate::trust::check_magic_triple_unsigned(*d as u64, m, sh))
+                        {
+                            // S9/C2: triple verified above; on divergence
+                            // control falls through to the signed template.
                         // BMI2 `mulx` path (x86-64-v2+): move the dividend `x` into `rdx`, then
                         // `mulx rax, rcx, <m>` writes `rax:rdx = rcx * m` — `rax` ends up holding the
                         // high 64 bits of `x*m` (ready for the `shr`). Div only: `mulx` clobbers `rax`
@@ -5653,28 +5656,33 @@ impl CodegenX86_64 {
                         }
                     }
 
-                    self.emit_expr(lhs, func, name_to_idx);
-                    self.emit(&[0x49, 0x89, 0xC0]); // mov r8, rax (save dividend x)
-                    let (m, shift, need_add) = magic_signed_i64(*d);
-                    self.emit_mov_rcx_imm(m);
-                    self.emit(&[0x48, 0xF7, 0xE9]); // imul rcx -> rdx = high64(x * m)
-                    if need_add {
-                        self.emit(&[0x4C, 0x01, 0xC2]); // add rdx, r8
-                    }
-                    if shift > 0 {
-                        self.emit(&[0x48, 0xC1, 0xFA, shift]); // sar rdx, shift
-                    }
-                    self.emit(&[0x48, 0x89, 0xD1]); // mov rcx, rdx
-                    self.emit(&[0x48, 0xC1, 0xE9, 63]); // shr rcx, 63
-                    self.emit(&[0x48, 0x8D, 0x04, 0x0A]); // lea rax, [rdx + rcx] -> quotient!
+                    let (m, shift, need_add) = crate::trust::magic_signed_i64(*d);
+                    // S9/C2: verify the triple before templating; on
+                    // divergence fall through to the generic idiv path
+                    // below (lhs not yet emitted, so no double eval).
+                    if crate::trust::check_magic_triple_signed(*d, m, shift, need_add) {
+                        self.emit_expr(lhs, func, name_to_idx);
+                        self.emit(&[0x49, 0x89, 0xC0]); // mov r8, rax (save dividend x)
+                        self.emit_mov_rcx_imm(m);
+                        self.emit(&[0x48, 0xF7, 0xE9]); // imul rcx -> rdx = high64(x * m)
+                        if need_add {
+                            self.emit(&[0x4C, 0x01, 0xC2]); // add rdx, r8
+                        }
+                        if shift > 0 {
+                            self.emit(&[0x48, 0xC1, 0xFA, shift]); // sar rdx, shift
+                        }
+                        self.emit(&[0x48, 0x89, 0xD1]); // mov rcx, rdx
+                        self.emit(&[0x48, 0xC1, 0xE9, 63]); // shr rcx, 63
+                        self.emit(&[0x48, 0x8D, 0x04, 0x0A]); // lea rax, [rdx + rcx] -> quotient!
 
-                    if op == BinOp::Rem {
-                        self.emit_mov_rcx_imm(*d);
-                        self.emit(&[0x48, 0x0F, 0xAF, 0xC1]); // imul rax, rcx
-                        self.emit(&[0x4C, 0x29, 0xC0]); // sub rax, r8 (q*d - x)
-                        self.emit(&[0x48, 0xF7, 0xD8]); // neg rax (x - q*d)
+                        if op == BinOp::Rem {
+                            self.emit_mov_rcx_imm(*d);
+                            self.emit(&[0x48, 0x0F, 0xAF, 0xC1]); // imul rax, rcx
+                            self.emit(&[0x4C, 0x29, 0xC0]); // sub rax, r8 (q*d - x)
+                            self.emit(&[0x48, 0xF7, 0xD8]); // neg rax (x - q*d)
+                        }
+                        return;
                     }
-                    return;
                 }
             }
         }
