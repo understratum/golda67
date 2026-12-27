@@ -1,6 +1,91 @@
 source=benchmarks/p9_qemu/page_mapping.gld golda=golda 1.0.0 (strict LL(1) [346 prods, 0 conflicts], Zero-Vtable Static Traits & `impl`, Zero-Copy `str`/`&[T]` ADTs, Zero-Annotation Futamura Engine + Direct LIR CFG, Bounded Generics, `defer`/`errdefer`, Built-in `golda test`, 67 `std` namespaces, 158 `std` types, 180 `@comptime` intrinsics, #![forbid(unsafe_code)], targets: linux-x86_64, windows-x86_64, linux-aarch64, linux-riscv64)
+=== SIR dump (O0) of benchmarks/p9_qemu/page_mapping.gld
+warning: unused variable: `b`
+    --> src/trust.rs:1764:57
+     |
+1764 |             bin_parts(inner, BinOp::BitXor).filter(|(a, b)| expr_eq(a, r)).map(|(a, b)| (b, a))
+     |                                                         ^ help: if this is intentional, prefix it with an underscore: `_b`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `a`
+    --> src/trust.rs:1761:54
+     |
+1761 |             bin_parts(inner, BinOp::BitXor).filter(|(a, b)| expr_eq(b, r)).map(|(a, b)| (a, b))
+     |                                                      ^ help: if this is intentional, prefix it with an underscore: `_a`
+
+warning: unused variable: `b`
+    --> src/trust.rs:1758:54
+     |
+1758 |             bin_parts(inner, BinOp::Add).filter(|(a, b)| expr_eq(a, r)).map(|(a, b)| (b, a))
+     |                                                      ^ help: if this is intentional, prefix it with an underscore: `_b`
+
+warning: unused variable: `a`
+    --> src/trust.rs:1755:51
+     |
+1755 |             bin_parts(inner, BinOp::Add).filter(|(a, b)| expr_eq(b, r)).map(|(a, b)| (a, b))
+     |                                                   ^ help: if this is intentional, prefix it with an underscore: `_a`
+
+warning: unused variable: `a`
+    --> src/trust.rs:1752:51
+     |
+1752 |             bin_parts(inner, BinOp::Sub).filter(|(a, b)| expr_eq(b, r)).map(|(a, b)| (a, b))
+     |                                                   ^ help: if this is intentional, prefix it with an underscore: `_a`
+
+FUNC __std_mem_system_allocator
+  params=[("__sret", Sret("Allocator"), 0)]
+  locals=[LocalSlot { name: "__sret", ty: Sret("Allocator"), qword_count: 1 }, LocalSlot { name: "__struct_lit", ty: Struct("Allocator"), qword_count: 2 }]
+  body=[Expr(StdCall { func: SretStore { field: 0 }, args: [Var(0), Int(1)] }), Expr(StdCall { func: SretStore { field: 1 }, args: [Var(0), Int(0)] }), Return(Some(Int(0)))]
+FUNC __std_mem_failing_allocator
+  params=[("__sret", Sret("Allocator"), 0)]
+  locals=[LocalSlot { name: "__sret", ty: Sret("Allocator"), qword_count: 1 }, LocalSlot { name: "__struct_lit", ty: Struct("Allocator"), qword_count: 2 }]
+  body=[Expr(StdCall { func: SretStore { field: 0 }, args: [Var(0), Int(2)] }), Expr(StdCall { func: SretStore { field: 1 }, args: [Var(0), Int(0)] }), Return(Some(Int(0)))]
+FUNC __std_mem_limited_allocator
+  params=[("max_words", Int(Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }), 0), ("__sret", Sret("Allocator"), 1)]
+  locals=[LocalSlot { name: "max_words", ty: Int(Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }), qword_count: 1 }, LocalSlot { name: "__sret", ty: Sret("Allocator"), qword_count: 1 }, LocalSlot { name: "__struct_lit", ty: Struct("Allocator"), qword_count: 2 }]
+  body=[Expr(StdCall { func: SretStore { field: 0 }, args: [Var(1), Int(3)] }), Expr(StdCall { func: SretStore { field: 1 }, args: [Var(1), Var(0)] }), Return(Some(Int(0)))]
+FUNC __std_mem_fixed_pool_allocator
+  params=[("block_words", Int(Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }), 0), ("__sret", Sret("Allocator"), 1)]
+  locals=[LocalSlot { name: "block_words", ty: Int(Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }), qword_count: 1 }, LocalSlot { name: "__sret", ty: Sret("Allocator"), qword_count: 1 }, LocalSlot { name: "__struct_lit", ty: Struct("Allocator"), qword_count: 2 }]
+  body=[Expr(StdCall { func: SretStore { field: 0 }, args: [Var(1), Int(4)] }), Expr(StdCall { func: SretStore { field: 1 }, args: [Var(1), Var(0)] }), Return(Some(Int(0)))]
+FUNC __std_mem_buddy_pool_allocator
+  params=[("__sret", Sret("Allocator"), 0)]
+  locals=[LocalSlot { name: "__sret", ty: Sret("Allocator"), qword_count: 1 }, LocalSlot { name: "__struct_lit", ty: Struct("Allocator"), qword_count: 2 }]
+  body=[Expr(StdCall { func: SretStore { field: 0 }, args: [Var(0), Int(5)] }), Expr(StdCall { func: SretStore { field: 1 }, args: [Var(0), Int(0)] }), Return(Some(Int(0)))]
+FUNC __std_mem_arena_allocator
+  params=[("__sret", Sret("Allocator"), 0)]
+  locals=[LocalSlot { name: "__sret", ty: Sret("Allocator"), qword_count: 1 }, LocalSlot { name: "__struct_lit", ty: Struct("Allocator"), qword_count: 2 }]
+  body=[Expr(StdCall { func: SretStore { field: 0 }, args: [Var(0), Int(6)] }), Expr(StdCall { func: SretStore { field: 1 }, args: [Var(0), Int(0)] }), Return(Some(Int(0)))]
+FUNC __std_mem_freelist_allocator
+  params=[("__sret", Sret("Allocator"), 0)]
+  locals=[LocalSlot { name: "__sret", ty: Sret("Allocator"), qword_count: 1 }, LocalSlot { name: "__struct_lit", ty: Struct("Allocator"), qword_count: 2 }]
+  body=[Expr(StdCall { func: SretStore { field: 0 }, args: [Var(0), Int(7)] }), Expr(StdCall { func: SretStore { field: 1 }, args: [Var(0), Int(0)] }), Return(Some(Int(0)))]
+FUNC __std_mem_allocator_kind
+  params=[("__p_a_0", Int(Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }), 0), ("__p_a_1", Int(Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }), 1)]
+  locals=[LocalSlot { name: "__p_a_0", ty: Int(Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }), qword_count: 1 }, LocalSlot { name: "__p_a_1", ty: Int(Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }), qword_count: 1 }, LocalSlot { name: "a", ty: Struct("Allocator"), qword_count: 2 }]
+  body=[Let { slot: 2, init: StructLit { slot: 2, fields: [Var(0), Var(1)] } }, Return(Some(FieldLoad { base_slot: 2, offset_slots: 0 }))]
+FUNC __std_mem_allocator_limit
+  params=[("__p_a_0", Int(Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }), 0), ("__p_a_1", Int(Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }), 1)]
+  locals=[LocalSlot { name: "__p_a_0", ty: Int(Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }), qword_count: 1 }, LocalSlot { name: "__p_a_1", ty: Int(Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }), qword_count: 1 }, LocalSlot { name: "a", ty: Struct("Allocator"), qword_count: 2 }]
+  body=[Let { slot: 2, init: StructLit { slot: 2, fields: [Var(0), Var(1)] } }, Return(Some(FieldLoad { base_slot: 2, offset_slots: 1 }))]
+FUNC __std_mem_allocator_valid
+  params=[("__p_a_0", Int(Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }), 0), ("__p_a_1", Int(Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }), 1)]
+  locals=[LocalSlot { name: "__p_a_0", ty: Int(Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }), qword_count: 1 }, LocalSlot { name: "__p_a_1", ty: Int(Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }), qword_count: 1 }, LocalSlot { name: "a", ty: Struct("Allocator"), qword_count: 2 }]
+  body=[Let { slot: 2, init: StructLit { slot: 2, fields: [Var(0), Var(1)] } }, If { cond: Binary { op: Or, lhs: Binary { op: Eq, lhs: FieldLoad { base_slot: 2, offset_slots: 0 }, rhs: Int(1), lhs_iv: Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }, rhs_iv: Interval { lo: 1, hi: 1, non_zero: true } }, rhs: Binary { op: Eq, lhs: FieldLoad { base_slot: 2, offset_slots: 0 }, rhs: Int(2), lhs_iv: Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }, rhs_iv: Interval { lo: 2, hi: 2, non_zero: true } }, lhs_iv: Interval { lo: 0, hi: 1, non_zero: false }, rhs_iv: Interval { lo: 0, hi: 1, non_zero: false } }, then_body: [Return(Some(Binary { op: Eq, lhs: FieldLoad { base_slot: 2, offset_slots: 1 }, rhs: Int(0), lhs_iv: Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }, rhs_iv: Interval { lo: 0, hi: 0, non_zero: false } }))], else_body: [] }, If { cond: Binary { op: Eq, lhs: FieldLoad { base_slot: 2, offset_slots: 0 }, rhs: Int(3), lhs_iv: Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }, rhs_iv: Interval { lo: 3, hi: 3, non_zero: true } }, then_body: [Return(Some(Binary { op: Ge, lhs: FieldLoad { base_slot: 2, offset_slots: 1 }, rhs: Int(0), lhs_iv: Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }, rhs_iv: Interval { lo: 0, hi: 0, non_zero: false } }))], else_body: [] }, If { cond: Binary { op: Eq, lhs: FieldLoad { base_slot: 2, offset_slots: 0 }, rhs: Int(4), lhs_iv: Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }, rhs_iv: Interval { lo: 4, hi: 4, non_zero: true } }, then_body: [Return(Some(Binary { op: Gt, lhs: FieldLoad { base_slot: 2, offset_slots: 1 }, rhs: Int(0), lhs_iv: Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }, rhs_iv: Interval { lo: 0, hi: 0, non_zero: false } }))], else_body: [] }, Return(Some(Binary { op: And, lhs: Binary { op: Or, lhs: Binary { op: Or, lhs: Binary { op: Eq, lhs: FieldLoad { base_slot: 2, offset_slots: 0 }, rhs: Int(5), lhs_iv: Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }, rhs_iv: Interval { lo: 5, hi: 5, non_zero: true } }, rhs: Binary { op: Eq, lhs: FieldLoad { base_slot: 2, offset_slots: 0 }, rhs: Int(6), lhs_iv: Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }, rhs_iv: Interval { lo: 6, hi: 6, non_zero: true } }, lhs_iv: Interval { lo: 0, hi: 1, non_zero: false }, rhs_iv: Interval { lo: 0, hi: 1, non_zero: false } }, rhs: Binary { op: Eq, lhs: FieldLoad { base_slot: 2, offset_slots: 0 }, rhs: Int(7), lhs_iv: Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }, rhs_iv: Interval { lo: 7, hi: 7, non_zero: true } }, lhs_iv: Interval { lo: 0, hi: 1, non_zero: false }, rhs_iv: Interval { lo: 0, hi: 1, non_zero: false } }, rhs: Binary { op: Eq, lhs: FieldLoad { base_slot: 2, offset_slots: 1 }, rhs: Int(0), lhs_iv: Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }, rhs_iv: Interval { lo: 0, hi: 0, non_zero: false } }, lhs_iv: Interval { lo: 0, hi: 1, non_zero: false }, rhs_iv: Interval { lo: 0, hi: 1, non_zero: false } }))]
+FUNC unmap_wrapper
+  params=[("mapping", MappedPages, 0), ("status", Slice { elem: Int(Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }), mutable: true }, 1), ("__sret", Sret("PageUnmapResult"), 2)]
+  locals=[LocalSlot { name: "mapping", ty: MappedPages, qword_count: 1 }, LocalSlot { name: "status", ty: Slice { elem: Int(Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }), mutable: true }, qword_count: 2 }, LocalSlot { name: "__sret", ty: Sret("PageUnmapResult"), qword_count: 1 }, LocalSlot { name: "__page_unmap_status", ty: Slice { elem: Int(Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }), mutable: true }, qword_count: 2 }, LocalSlot { name: "__page_unmap_owner", ty: MappedPages, qword_count: 1 }, LocalSlot { name: "__page_unmap_result", ty: Struct("PageUnmapResult"), qword_count: 3 }]
+  body=[Let { slot: 3, init: Var(1) }, Let { slot: 4, init: StdCall { func: UnmapPages, args: [Var(0), Var(3)] } }, Expr(StdCall { func: SretStore { field: 0 }, args: [Var(2), Select { cond: Binary { op: Eq, lhs: StdCall { func: SliceGet { elem_size: 8, signed: true, bits: 64, is_f32: false }, args: [Var(3), Int(0)] }, rhs: Int(0), lhs_iv: Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }, rhs_iv: Interval { lo: 0, hi: 0, non_zero: false } }, then_val: Int(0), else_val: Int(1) }] }), Expr(StdCall { func: SretStore { field: 1 }, args: [Var(2), Var(4)] }), Expr(StdCall { func: SretStore { field: 2 }, args: [Var(2), StdCall { func: SliceGet { elem_size: 8, signed: true, bits: 64, is_f32: false }, args: [Var(3), Int(0)] }] }), Return(Some(Int(0)))]
+FUNC cleanup_pages
+  params=[("mapping", MappedPages, 0), ("status", Slice { elem: Int(Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }), mutable: true }, 1)]
+  locals=[LocalSlot { name: "mapping", ty: MappedPages, qword_count: 1 }, LocalSlot { name: "status", ty: Slice { elem: Int(Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }), mutable: true }, qword_count: 2 }, LocalSlot { name: "__sret_buf", ty: Struct("PageUnmapResult"), qword_count: 3 }, LocalSlot { name: "__call_res", ty: Struct("PageUnmapResult"), qword_count: 3 }, LocalSlot { name: "recovered", ty: MappedPages, qword_count: 1 }, LocalSlot { name: "errno", ty: Int(Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }), qword_count: 1 }]
+  body=[Expr(Call { func_name: "unmap_wrapper", args: [Var(0), Var(1), StdCall { func: SretBorrow, args: [Var(2)] }] }), Let { slot: 3, init: StructLit { slot: 3, fields: [FieldLoad { base_slot: 2, offset_slots: 0 }, FieldLoad { base_slot: 2, offset_slots: 1 }, FieldLoad { base_slot: 2, offset_slots: 2 }] } }, If { cond: Binary { op: Eq, lhs: FieldLoad { base_slot: 3, offset_slots: 0 }, rhs: Int(0), lhs_iv: Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }, rhs_iv: Interval { lo: 0, hi: 0, non_zero: false } }, then_body: [Expr(StdCall { func: DropEmptyMappedPages, args: [FieldLoad { base_slot: 3, offset_slots: 1 }] }), Return(Some(Int(0)))], else_body: [Let { slot: 4, init: FieldLoad { base_slot: 3, offset_slots: 1 } }, Let { slot: 5, init: FieldLoad { base_slot: 3, offset_slots: 2 } }, Return(Some(Binary { op: Add, lhs: Int(1), rhs: Call { func_name: "cleanup_pages", args: [Var(4), Var(1)] }, lhs_iv: Interval { lo: 1, hi: 1, non_zero: true }, rhs_iv: Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false } }))] }, Return(Some(Int(0)))]
+FUNC main
+  params=[]
+  locals=[LocalSlot { name: "__arr_lit", ty: Array(Int(Interval { lo: 0, hi: 0, non_zero: false }), 1), qword_count: 1 }, LocalSlot { name: "status", ty: Array(Int(Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }), 1), qword_count: 1 }, LocalSlot { name: "mapping", ty: MappedPages, qword_count: 1 }, LocalSlot { name: "mapping", ty: MappedPages, qword_count: 1 }]
+  body=[Let { slot: 1, init: ArrayLit { slot: 1, elems: [Int(0)] } }, Let { slot: 2, init: StdCall { func: MapPages, args: [Int(64), StdCall { func: SliceFromArray, args: [Var(1), Int(1)] }] } }, Let { slot: 3, init: StdCall { func: ProtectPages, args: [Var(2), Int(2), StdCall { func: SliceFromArray, args: [Var(1), Int(1)] }] } }, Expr(StdCall { func: MappedWrite, args: [Var(3), Int(0), Int(165)] }), Expr(StdCall { func: MappedRead, args: [Var(3), Int(0)] }), Return(Some(Call { func_name: "cleanup_pages", args: [Var(3), StdCall { func: SliceFromArray, args: [Var(1), Int(1)] }] }))]
 === build linux-aarch64 -O0
-✓ Built `/tmp/pm_aarch64_O0.elf` (linux-aarch64, O0, profile `x86-64`, 2064 bytes) in 1634 µs
+✓ Built `/tmp/pm_aarch64_O0.elf` (linux-aarch64, O0, profile `x86-64`, 2064 bytes) in 1750 µs
 build_rc=0
 === emulate aarch64 -O0
 entry=0x400080 loads=[('0x400000', 2064, 5)]
@@ -213,7 +298,7 @@ SYSCALLS=3 EXIT=102 FAULT=None
 exit_status_of_emulated_program=102
 emulate_rc=0
 === build linux-aarch64 -O1
-✓ Built `/tmp/pm_aarch64_O1.elf` (linux-aarch64, O1, profile `x86-64`, 2048 bytes) in 5115 µs
+✓ Built `/tmp/pm_aarch64_O1.elf` (linux-aarch64, O1, profile `x86-64`, 2048 bytes) in 4149 µs
 build_rc=0
 === emulate aarch64 -O1
 entry=0x400080 loads=[('0x400000', 2048, 5)]
@@ -426,7 +511,7 @@ SYSCALLS=3 EXIT=102 FAULT=None
 exit_status_of_emulated_program=102
 emulate_rc=0
 === build linux-aarch64 -O2
-✓ Built `/tmp/pm_aarch64_O2.elf` (linux-aarch64, O2, profile `x86-64`, 1872 bytes) in 4079 µs
+✓ Built `/tmp/pm_aarch64_O2.elf` (linux-aarch64, O2, profile `x86-64`, 1872 bytes) in 3336 µs
 build_rc=0
 === emulate aarch64 -O2
 entry=0x400080 loads=[('0x400000', 1872, 5)]
@@ -639,7 +724,7 @@ SYSCALLS=3 EXIT=102 FAULT=None
 exit_status_of_emulated_program=102
 emulate_rc=0
 === build linux-aarch64 -O3
-✓ Built `/tmp/pm_aarch64_O3.elf` (linux-aarch64, O3, profile `x86-64`, 1872 bytes) in 5029 µs
+✓ Built `/tmp/pm_aarch64_O3.elf` (linux-aarch64, O3, profile `x86-64`, 1872 bytes) in 3838 µs
 build_rc=0
 === emulate aarch64 -O3
 entry=0x400080 loads=[('0x400000', 1872, 5)]
@@ -852,7 +937,7 @@ SYSCALLS=3 EXIT=102 FAULT=None
 exit_status_of_emulated_program=102
 emulate_rc=0
 === build linux-riscv64 -O0
-✓ Built `/tmp/pm_riscv64_O0.elf` (linux-riscv64, O0, profile `x86-64`, 2208 bytes) in 1683 µs
+✓ Built `/tmp/pm_riscv64_O0.elf` (linux-riscv64, O0, profile `x86-64`, 2208 bytes) in 1307 µs
 build_rc=0
 === emulate riscv64 -O0
 entry=0x10080 loads=[('0x10000', 2208, 5)]
@@ -1065,7 +1150,7 @@ SYSCALLS=3 EXIT=102 FAULT=None
 exit_status_of_emulated_program=102
 emulate_rc=0
 === build linux-riscv64 -O1
-✓ Built `/tmp/pm_riscv64_O1.elf` (linux-riscv64, O1, profile `x86-64`, 2208 bytes) in 5397 µs
+✓ Built `/tmp/pm_riscv64_O1.elf` (linux-riscv64, O1, profile `x86-64`, 2208 bytes) in 4130 µs
 build_rc=0
 === emulate riscv64 -O1
 entry=0x10080 loads=[('0x10000', 2208, 5)]
@@ -1278,7 +1363,7 @@ SYSCALLS=3 EXIT=102 FAULT=None
 exit_status_of_emulated_program=102
 emulate_rc=0
 === build linux-riscv64 -O2
-✓ Built `/tmp/pm_riscv64_O2.elf` (linux-riscv64, O2, profile `x86-64`, 1952 bytes) in 4046 µs
+✓ Built `/tmp/pm_riscv64_O2.elf` (linux-riscv64, O2, profile `x86-64`, 1952 bytes) in 3215 µs
 build_rc=0
 === emulate riscv64 -O2
 entry=0x10080 loads=[('0x10000', 1952, 5)]
@@ -1491,7 +1576,7 @@ SYSCALLS=3 EXIT=102 FAULT=None
 exit_status_of_emulated_program=102
 emulate_rc=0
 === build linux-riscv64 -O3
-✓ Built `/tmp/pm_riscv64_O3.elf` (linux-riscv64, O3, profile `x86-64`, 1952 bytes) in 4960 µs
+✓ Built `/tmp/pm_riscv64_O3.elf` (linux-riscv64, O3, profile `x86-64`, 1952 bytes) in 3809 µs
 build_rc=0
 === emulate riscv64 -O3
 entry=0x10080 loads=[('0x10000', 1952, 5)]
