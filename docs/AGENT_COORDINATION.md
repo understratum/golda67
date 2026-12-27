@@ -851,3 +851,16 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   P4/P2 реализации, P9 широта матрицы, P1 334 инстанса + бюджеты
   Phase 4, P7 facility-слайсы. Оценка срока Px при текущем темпе:
   2-3 недели (пессимистично 4-5).
+- 2026-12-27: агент 3 реализовал Phase 3 бюджетов и прогнал всё
+  локально: 111 integration-целей + lib/main = 2377 passed/0 failed,
+  doc-tests 6/6, phase3_budget_tests 38/38, lib Phase3 19/19,
+  compiler 146/146, lazy_scalar 804/804, unreachable-cwd гейты
+  positive 18/18 + negative wiring ок. НО: ничего не закоммичено —
+  работа живёт в грязном дереве его песочницы (148 entries), remote
+  ветка всё ещё на B2 (81b320e). Координатор ПРИКАЗАЛ: коммитить
+  только файлы своей зоны Phase 3 (константы/правки + тесты, срезами),
+  запушить, PR открыть сам, остальные entries не коммитить, дерево
+  не сбрасывать. До пуша работа считается незащищённой от сброса
+  песочницы (прецеденты есть). Падение build-determinism negative
+  wiring на отсутствующем p0_repro_harness.check_failures — unrelated
+  к Phase 3 (файл есть в main), не трогать.
