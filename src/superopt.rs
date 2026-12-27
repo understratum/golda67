@@ -1239,11 +1239,50 @@ fn superopt_expr(expr: SirExpr, report: &mut SuperoptReport, func_ctx: &SirFunc)
             let tv = superopt_expr(*then_val, report, func_ctx);
             let ev = superopt_expr(*else_val, report, func_ctx);
             if let SirExpr::Bool(b) = c {
-                return if b { tv } else { ev };
+                // P7 witness gate (S8/B2): select_const_arm. The cond
+                // is a literal (nothing evaluated for it); the dropped
+                // arm is never evaluated under lazy Select semantics.
+                // Uncounted before, still uncounted; on deny the
+                // original Select is rebuilt unchanged.
+                let after = if b { tv.clone() } else { ev.clone() };
+                let witness = crate::trust::RewriteWitness {
+                    rule: crate::trust::RewriteRule::SelectConstArm.name().to_string(),
+                    before: SirExpr::Select {
+                        cond: Box::new(SirExpr::Bool(b)),
+                        then_val: Box::new(tv.clone()),
+                        else_val: Box::new(ev.clone()),
+                    },
+                    after: after.clone(),
+                };
+                if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                    return after;
+                }
+                return SirExpr::Select {
+                    cond: Box::new(SirExpr::Bool(b)),
+                    then_val: Box::new(tv),
+                    else_val: Box::new(ev),
+                };
             }
             if exprs_structurally_eq(&tv, &ev) && is_side_effect_free(&c) {
-                report.algebraic_rewrites += 1;
-                return tv;
+                // P7 witness gate (S8/B2): select_same_arms. The site
+                // guard stays is_side_effect_free (Legacy behavior);
+                // the checker additionally requires a bool-typed,
+                // droppable cond -- a trapping cond (10/x) is
+                // side-effect-free but not droppable, so Certified
+                // keeps the Select.
+                let witness = crate::trust::RewriteWitness {
+                    rule: crate::trust::RewriteRule::SelectSameArms.name().to_string(),
+                    before: SirExpr::Select {
+                        cond: Box::new(c.clone()),
+                        then_val: Box::new(tv.clone()),
+                        else_val: Box::new(ev.clone()),
+                    },
+                    after: tv.clone(),
+                };
+                if crate::trust::admit_rewrite(&witness, func_ctx, report.p7_policy, report) {
+                    report.algebraic_rewrites += 1;
+                    return tv;
+                }
             }
             SirExpr::Select {
                 cond: Box::new(c),

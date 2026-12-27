@@ -406,3 +406,33 @@ fn p7_s8_b1_const_unary_fold_witnesses() {
     deny("const_unary_fold", un(UnaryOp::Not, SirExpr::Int(1)), SirExpr::Int(0), WitnessDeny::PatternMismatch);
     deny("const_unary_fold", un(UnaryOp::BitNot, SirExpr::Bool(true)), SirExpr::Bool(false), WitnessDeny::PatternMismatch);
 }
+
+// --- S8 / B2: select collapses ---
+
+#[test]
+fn p7_s8_b2_select_witnesses() {
+    let sel = |c: SirExpr, t: SirExpr, e: SirExpr| SirExpr::Select {
+        cond: Box::new(c), then_val: Box::new(t), else_val: Box::new(e),
+    };
+    // select_const_arm: after must be exactly the taken arm.
+    accept(RewriteRule::SelectConstArm, sel(SirExpr::Bool(true), int_local(), bool_local()), int_local());
+    accept(RewriteRule::SelectConstArm, sel(SirExpr::Bool(false), int_local(), bool_local()), bool_local());
+    deny("select_const_arm", sel(SirExpr::Bool(true), int_local(), bool_local()), bool_local(), WitnessDeny::PatternMismatch);
+    deny("select_const_arm", sel(bool_local(), int_local(), bool_local()), int_local(), WitnessDeny::PatternMismatch);
+    // select_same_arms positives: droppable bool conds.
+    accept(RewriteRule::SelectSameArms, sel(bool_local(), int_local(), int_local()), int_local());
+    accept(RewriteRule::SelectSameArms, sel(SirExpr::Bool(true), int_local(), int_local()), int_local());
+    let cmp = bin(BinOp::Lt, int_local(), SirExpr::Int(3));
+    accept(RewriteRule::SelectSameArms, sel(cmp, int_local(), int_local()), int_local());
+    // Trapping cond ((10 / a) == 0) is bool-typed but not droppable.
+    let trap_cond = bin(BinOp::Eq, bin(BinOp::Div, SirExpr::Int(10), int_local()), SirExpr::Int(0));
+    deny("select_same_arms", sel(trap_cond, int_local(), int_local()), int_local(), WitnessDeny::DroppedTrap);
+    // Effectful cond: DroppedEffect ahead of the type check.
+    let call_cond = SirExpr::Call { func_name: "f".to_string(), args: vec![int_local(), SirExpr::Bool(true), float_local()] };
+    deny("select_same_arms", sel(call_cond, int_local(), int_local()), int_local(), WitnessDeny::DroppedEffect);
+    // Int-typed cond (no call): OperandType. Differing arms / wrong
+    // after: PatternMismatch.
+    deny("select_same_arms", sel(int_local(), int_local(), int_local()), int_local(), WitnessDeny::OperandType);
+    deny("select_same_arms", sel(bool_local(), int_local(), bool_local()), int_local(), WitnessDeny::PatternMismatch);
+    deny("select_same_arms", sel(bool_local(), int_local(), int_local()), bool_local(), WitnessDeny::PatternMismatch);
+}

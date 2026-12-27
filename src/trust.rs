@@ -1435,6 +1435,7 @@ pub enum RewriteRule {
     XorCancelRight, XorCancelLeft, OrAbsorption,
     ConstFold, FatPtrProjection,
     NegNeg, BitNotBitNot, NotNot, ConstUnaryFold,
+    SelectConstArm, SelectSameArms,
 }
 impl RewriteRule {
     pub fn from_name(name: &str) -> Option<Self> {
@@ -1476,6 +1477,8 @@ impl RewriteRule {
             "bitnot_bitnot" => Self::BitNotBitNot,
             "not_not" => Self::NotNot,
             "const_unary_fold" => Self::ConstUnaryFold,
+            "select_const_arm" => Self::SelectConstArm,
+            "select_same_arms" => Self::SelectSameArms,
             _ => return None,
         })
     }
@@ -1518,6 +1521,8 @@ impl RewriteRule {
             Self::BitNotBitNot => "bitnot_bitnot",
             Self::NotNot => "not_not",
             Self::ConstUnaryFold => "const_unary_fold",
+            Self::SelectConstArm => "select_const_arm",
+            Self::SelectSameArms => "select_same_arms",
         }
     }
 }
@@ -1909,6 +1914,45 @@ pub fn check_rewrite_witness(w: &RewriteWitness, func: &SirFunc) -> WitnessVerdi
                 if let Err(d) = droppable(dropped) { deny(d) } else { WV::Accept }
             }
             _ => deny(WD::PatternMismatch),
+        };
+    }
+    // select_const_arm (S8/B2): select(Bool(b), t, e) -> taken arm.
+    // The cond is a literal (nothing is evaluated for it) and the
+    // dropped arm is never evaluated under lazy Select semantics;
+    // `after` must be exactly the taken arm, re-derived here.
+    if rule == RewriteRule::SelectConstArm {
+        let taken = match &w.before {
+            SirExpr::Select { cond, then_val, else_val } => match cond.as_ref() {
+                SirExpr::Bool(true) => Some(then_val.as_ref()),
+                SirExpr::Bool(false) => Some(else_val.as_ref()),
+                _ => None,
+            },
+            _ => None,
+        };
+        return match taken {
+            Some(t) if expr_eq(&w.after, t) => WV::Accept,
+            _ => deny(WD::PatternMismatch),
+        };
+    }
+    // select_same_arms (S8/B2): select(c, t, t) -> t. The cond is
+    // evaluated once before and never after, so it must be
+    // bool-typed and droppable (same classification order as the
+    // dropped-operand bucket: a call inside the cond denies
+    // DroppedEffect ahead of the type check).
+    if rule == RewriteRule::SelectSameArms {
+        let parts = match &w.before {
+            SirExpr::Select { cond, then_val, else_val } if expr_eq(then_val, else_val) =>
+                Some((cond.as_ref(), then_val.as_ref())),
+            _ => None,
+        };
+        let Some((cond, t)) = parts else { return deny(WD::PatternMismatch) };
+        if !expr_eq(&w.after, t) { return deny(WD::PatternMismatch); }
+        if !bool_typed(cond, func) {
+            return deny(if contains_call(cond) { WD::DroppedEffect } else { WD::OperandType });
+        }
+        return match droppable(cond) {
+            Ok(()) => WV::Accept,
+            Err(d) => deny(d),
         };
     }
     // Dropped-operand rules: x * 0 -> 0 (either side), x ^ x -> 0,
