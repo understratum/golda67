@@ -1091,3 +1091,11 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   WRITE по потоку, bInheritHandle=1, dwOptions=DUPLICATE_SAME_ACCESS.
   Агент 4: отмотать свою ветку с пробы 51e6c93 на deb01a8 и сделать
   чистый фикс dup-аргументов; S11 по-прежнему на паузе.
+- 2026-12-27: агент 4 сдал чистый dup-фикс PR #197 (ветка отмотана с
+  пробы на deb01a8, сентинелов нет; все 3 DuplicateHandle: qword
+  [rsp+32]=0 dwDesiredAccess, [rsp+40]=1 bInheritHandle,
+  [rsp+48]=2 dwOptions=DUPLICATE_SAME_ACCESS). Координатор проверил
+  дифф .s ханки, дождался чеков 3/3; PR #197 СМЕРЖЕН (961656b).
+  Следующий шаг — агент 6: синк #165 с main 961656b и нативный exact
+  V1/V2; windows-process инвентарь обновляется только при V2=0/42.
+  S11 у агента 4 остаётся на паузе до этого доказательства.
