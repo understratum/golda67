@@ -1190,3 +1190,33 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   trust.rs caps и cache-key сайтов frontend.rs); код B1/B6
   заблокирован до решения координатора по пакету. B2 (corpus по
   §6) независим от §8 и может идти параллельно своим PR.
+- 2026-12-28: агент 4 сдал S11 PR #201 (head 86fb39b, 5 файлов
+  +815/−8 от базы b31d277): F2 — reference_eval закрыл все пробелы
+  §F2 (Lea, popcnt-семейство, RuntimeDivMagic, ClosedForm*,
+  ParReduce, плюс отсутствовавшие Rotl/Rotr/Abs/Min/Max/Clamp/
+  FieldLoad), семантика зеркалит trust::eval_expr дословно incl.
+  тотализации; parity-сетка 32 шаблона × 300 env бит-в-бит, каждый
+  шаблон обязан давать сравнимые кейсы; вскрытые сеткой латентные
+  debug-паники обоих оракулов (MIN/−1, i128-переполнения closed
+  forms) починены идентично wrapping-арифметикой с обеих сторон.
+  F2-fixup 44e032d: дерево после F2 видит формы вне VM-покрытия →
+  EvalError::Unsupported читается как capability asymmetry =
+  inconclusive, не EngineDisagreement (Certified по-прежнему
+  отказывает; Legacy-исходы = до-F2); compiler_tests снова 146/146.
+  F3 (13adf59): check_expr_capsule/admit_expr_capsule в trust.rs —
+  32 sampled slot-envs, равенство value/stdout/финальных
+  array-слотов, heap сбрасывается перед каждым прогоном,
+  unsupported/unknown-callee/fuel → deny; потребителей пока нет.
+  Docs-addendum: остаток класса C неизменно 12. Координатор сверил
+  дифф ханками (trust.rs: wrapping-фиксы, F3-блок, asymmetry;
+  reference_eval arms + evaluate_expression; 15 тестов
+  expr_capsule_tests) и чеки 6/6 вживую (pending→pass);
+  PR #201 СМЕРЖЕН (00fa327). Попутно: PR #200 агента 3 (Phase 4b:
+  precharge owned alloc/clone + budgeted regex/perfect-hash,
+  sticky E0905; 10 файлов) СМЕРЖЕН (ea0ce2a) — приказ о коммите
+  Phase 4b закрыт. Следующий срез агента 4 по рекомендованному
+  порядку дизайна: S12 — C6 egraph stage-1 (F3 capsule на каждое
+  применение extraction в egraph::opt_expr + FMA precondition:
+  каждый FloatBin/Mul в паттерне с fast_math=true); admission —
+  внутри egraph.rs, frozen tiers.rs (вызывающий :643) НЕ трогать;
+  если пламбинг вынуждает правку tiers.rs — STOP с планом.
