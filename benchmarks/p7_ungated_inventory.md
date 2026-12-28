@@ -178,3 +178,40 @@ closed; C15 closed inside B3). Facilities: F5 landed with C2;
 F4-lite predicate facility landed with C9; the C1 normalizer is
 a standalone predicate facility (no F-number claimed); F2/F3
 and the full F4 witness form remain unbuilt.
+
+## Addendum (S11): F2/F3 facilities built; class-C remainder unchanged
+
+F2 (oracle coverage) is closed: `reference_eval::expression` now
+implements Lea, the popcnt family (Popcnt/Tzcnt/Lzcnt/Bswap/Blsi/
+Blsr/AndNot), Rotl/Rotr/Abs/Min/Max/Clamp, RuntimeDivMagic,
+ClosedForm* and ParReduce with semantics mirrored from the capsule
+oracle `trust::eval_expr` (parity grid: 32 form templates x 300
+deterministic envs + dedicated edges, in `reference_eval`
+`parity_tests`). RuntimeDivMagic's expression meaning is signed
+division (mul/shift slots are the preheader encoding, F5's domain);
+oversized ParReduce ranges refuse with EvalError::Fuel. The grid
+also exposed latent debug panics in both oracles (MIN/-1 division,
+i128 overflows in the closed forms), fixed identically on both
+sides. Follow-up: `check_function_capsule` now reads one engine's
+EvalError::Unsupported as capability asymmetry (inconclusive), not
+engine disagreement -- the bytecode VM does not implement the
+class-C forms yet, and the pre-F2 verdict for such programs was
+inconclusive; Certified still refuses them.
+
+F3 (expr-level capsule) is built: `check_expr_capsule(before,
+after, frame)` in `src/trust.rs` gates a single-expression
+replacement by sampled equivalence through `trust::eval_expr` --
+32 slot envs over both exprs' free slots, equal value/stdout/
+final-array-contents per case, heaps cleared per side so
+allocation ordinals align, `ExprCapsuleVerdict` with the capsule
+policy algebra (`admit_expr_capsule`, same p7_capsule counters).
+No consumers yet: C5 (density, S13) and C6 (egraph extraction,
+S14) wire it per-site later.
+
+Facilities after S11: F2, F3, F5 built; F4-lite predicate built
+(C9), full F4 witness form unbuilt. Class-C remainder unchanged
+at 12 items (facilities do not close class-C items): C3 popcnt,
+C4 closed forms, C5 density, C6 egraph+FMA, C7 inlining, C8 GVN
+scalar steps, C10 array-reduction canonicalize, C11 CFG
+branch-temp fold, C12 block merge, C13 branch-chain load hoist,
+C14 single-use let forwarding, C16 len rematerialization.
