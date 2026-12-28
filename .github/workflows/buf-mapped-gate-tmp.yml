@@ -58,14 +58,59 @@ jobs:
           grep -E "test result|targets? failed" gate-logs/focused.log | head -6 | while IFS= read -r l; do echo "::notice title=focused::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
           grep -E "FAILED$|VERDICT" gate-logs/focused.log | head -30 | while IFS= read -r l; do echo "::notice title=focused-verdict::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
           grep -A2 "panicked at" gate-logs/focused.log | head -40 | while IFS= read -r l; do echo "::error title=focused-panic::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
+          exit 0
 
-      - name: Verdict (lib + focused)
+      - name: compiler_tests
+        id: compiler_tests
+        continue-on-error: true
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set +e
+          mkdir -p gate-logs
+          cargo test --no-fail-fast --test compiler_tests > gate-logs/compiler_tests.log 2>&1
+          echo $? > gate-logs/compiler_tests.rc
+          cat gate-logs/compiler_tests.rc
+      - name: compiler_tests diagnostics
+        if: always()
+        shell: bash
+        run: |
+          rc=$(cat gate-logs/compiler_tests.rc 2>/dev/null || echo missing)
+          echo "::notice title=compiler_tests::RC=$rc"
+          grep -E "test result|targets? failed" gate-logs/compiler_tests.log | head -6 | while IFS= read -r l; do echo "::notice title=compiler_tests::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
+          grep -E "FAILED$" gate-logs/compiler_tests.log | head -30 | while IFS= read -r l; do echo "::error title=compiler_tests-failed::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
+          grep -A2 "panicked at" gate-logs/compiler_tests.log | head -40 | while IFS= read -r l; do echo "::error title=compiler_tests-panic::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
+          exit 0
+
+      - name: full
+        id: full
+        continue-on-error: true
+        timeout-minutes: 45
+        shell: bash
+        run: |
+          set +e
+          mkdir -p gate-logs
+          cargo test --no-fail-fast > gate-logs/full.log 2>&1
+          echo $? > gate-logs/full.rc
+          cat gate-logs/full.rc
+      - name: full diagnostics
+        if: always()
+        shell: bash
+        run: |
+          rc=$(cat gate-logs/full.rc 2>/dev/null || echo missing)
+          echo "::notice title=full::RC=$rc"
+          grep -E "^test result: FAILED|targets? failed" gate-logs/full.log | head -10 | while IFS= read -r l; do echo "::notice title=full::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
+          grep -E "FAILED$" gate-logs/full.log | head -40 | while IFS= read -r l; do echo "::error title=full-failed::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
+          grep -A2 "panicked at" gate-logs/full.log | head -40 | while IFS= read -r l; do echo "::error title=full-panic::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
+          exit 0
+
+      - name: Verdict (lib, focused, compiler_tests, full)
         if: always()
         shell: bash
         run: |
           set -u
           fail=0
-          for n in lib focused; do
+          for n in lib focused compiler_tests full; do
             rc=$(cat gate-logs/$n.rc 2>/dev/null || echo missing)
             echo "$n=$rc"
             [ "$rc" = "0" ] || fail=1
