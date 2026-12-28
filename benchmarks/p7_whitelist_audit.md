@@ -519,3 +519,37 @@ p7_integration_tests +1 each (one C14 admission per program;
 measured, explained at each assert); compile-time wall median
 16.26s -> 15.39s (within baseline spread). Consumers C8/C11/
 C16 ride WindowFrame next.
+
+Addendum S17 (C8 GVN scalar steps): the `copy_alias` and
+`gvn_available` stmt rules (src/trust.rs) admit the two GVN
+scalar steps of rewrite_expr_gvn_mem (src/ssa_opt.rs) only
+when the checker re-derives the whole window by position:
+def shape (Var copy for copy-alias; Let/Assign with a
+producible key for gvn_available -- literal/Var keys deny,
+Call/effectful subexprs deny), type mirrors from
+func.locals (equal scalar types for copy-alias; avail not
+Array/Struct/Str/Slice), occurrence location by exhaustive
+single-substitution search with key equality modulo
+commutativity, and F4-lite interference over the window:
+stable-slot writes (avail + key free slots; {slot, src})
+anywhere between def and use or in the use stmt deny; for
+load-bearing keys, mem-base writes to read bases
+(IndexAssign/FieldAssign/SimdVecLoop) and Call kill-all in
+the between window deny, as does a mem-base write in the
+use stmt. No site version counter is ever read -- position
+replay is wrap-immune by construction (pinned by the
+synthetic repeated-writes case). Obligations are
+deterministic: hard-deny at any policy via admit_gvn_window;
+p7_admitted and the site's ssa_gvn_eliminations count
+post-admission only (deny leaves the expression intact).
+Residuals (recorded): cross-block defs deny fail-closed
+(provenance not found in the current block slice -- phase-3
+precedent); CfgGraph terms carry no gate context (fires
+deny); intra-expr call ordering inside the use stmt is not
+analysed (S16 residual, unreachable for the scalar-stable
+set). Pins: 1 exact p7_admitted assert +1 in
+p7_integration_tests (probe-measured, explained at the
+assert); compile-time wall median 16.31s -> 16.61s (+1.9%,
+within baseline spread, under the 10% hot-path threshold).
+Consumers C11/C16 ride WindowFrame next; full F4 witness
+form remains unbuilt.

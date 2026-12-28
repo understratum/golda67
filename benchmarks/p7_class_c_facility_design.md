@@ -404,6 +404,21 @@ recurses with kill semantics — loop bodies = kills); version counter
 wrap (u32 — checker uses position-based version simulation, immune).
 Est. **12–18 h** (incl. F4 share). Slice S16.
 
+**Status (S17 implemented):** both steps gated as
+`copy_alias`/`gvn_available` windowed stmt rules over the
+F4-lite `WindowFrame` (second consumer, after C14): window
+[def, between..., use] with post-rewrite def provenance
+recorded at the site; checker replays by position (stable-slot
+writes between/in the use stmt deny; load-bearing keys also
+deny on mem-base writes to read bases and Call kill-all in
+the between window), re-derives the producible key shape
+independently, locates the occurrence by exhaustive
+single-substitution search, hard-deny at any policy via
+`admit_gvn_window`. Cross-block defs and CfgGraph terms deny
+fail-closed (no gate context). See the S17 addenda in
+p7_ungated_inventory.md / p7_whitelist_audit.md; tests in
+tests/gvn_scalar_tests.rs (33).
+
 ### C9. LICM family
 
 Sites: `run_licm_and_runtime_hoist:1537`; (1) invariant Let hoist

@@ -355,7 +355,15 @@ fn p7_pipeline_load_forwarding_fail_closed_without_provenance() {
     assert_eq!(legacy.report.memory_ssa_forwards, 1);
     let cert = golda::compile_to_sir_with_tier_policy(straight, OptTier::O1, Policy::Certified).unwrap();
     assert_eq!(cert.report.memory_ssa_forwards, 1, "phase-3 interception substitutes under Certified");
-    assert_eq!(cert.report.p7_admitted, 1, "load_forwarding witness admitted");
+    // S17 pin delta: +1 admissible GVN fire on this shape (the
+    // `let r = buf_read` twin below and an equivalent scalar GVN
+    // fire admitted via the new windowed gate); probe-measured:
+    // Legacy admitted=3, Certified admitted=2 (1 phase-3
+    // load_forwarding + 1 S17 gvn_available/copy_alias admission),
+    // memory_ssa_forwards unchanged at 1. Verdicts and
+    // rejected-counters unchanged — F4/gvn gating did not alter
+    // any admit/deny decision on previously pinned programs.
+    assert_eq!(cert.report.p7_admitted, 2, "load_forwarding + S17 GVN witnesses admitted");
 
     // BufRead twin: no checker shape exists, so the generic path is its
     // only route -- fail-closed under Certified (value from memory).
