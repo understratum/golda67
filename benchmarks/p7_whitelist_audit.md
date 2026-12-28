@@ -653,3 +653,23 @@ neighbours stay (pinned). 16 tests; pins zero moved; A/B
 17.70s -> 17.14s median (warm-spread noise; gate fires only on
 CfgGraph bodies, unreachable from plain sources per probe).
 Residual C: 2 (C13, C16).
+
+## Addendum S23: cfg_branch_load_hoist (C13)
+
+Site: `hoist_cfg_branch_chain_loads` +
+`extract_pure_cfg_load_in_cmp` (GVN-walker CfgGraph arm,
+ssa_opt.rs). Rule `CfgBranchLoadHoist` (whole-graph): helper
+mirrored arm-for-arm (mutated-base scan, root-skip,
+else-first chain walk) + checker-built expected-after
+exact equality. Trap discharge by actual form (verified in
+codegen): `Index` total (unchecked VM load), `StrByteAt`
+total (-1 sentinel), `SliceGet` traps (VM panic 102;
+oracle 0) -> admitted only with BCE proof from dominating
+guards (`idx>=0`, `idx<SliceLen(base)`, write-free span).
+Plus: droppable index, window write-scan incl. conds and
+expr-store scan, shared-`__cfg_ch`-slot freshness (latent
+site hazard gated). Per-application admission; deny leaves
+the chain, neighbours unaffected (pinned). 23 tests; pins
+zero moved; A/B 16.98s -> 17.16s median (warm-spread noise;
+gate fires only on CfgGraph bodies, unreachable from plain
+sources per probe). Residual C: 1 (C16).
