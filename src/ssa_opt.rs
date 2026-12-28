@@ -592,6 +592,7 @@ fn run_dse_block(stmts: &mut Vec<SirStmt>, func_view: &SirFunc, report: &mut Sup
                         rule: "dead_store_overwrite".to_string(),
                         before: vec![stmts[idx].clone(), stmts[idx + 1].clone()],
                         after: vec![stmts[idx + 1].clone()],
+                        callee: None,
                     };
                     crate::trust::admit_stmt_witness(&witness, func_view, report.p7_policy, report)
                 }
@@ -605,6 +606,7 @@ fn run_dse_block(stmts: &mut Vec<SirStmt>, func_view: &SirFunc, report: &mut Sup
                         rule: "dead_store_overwrite".to_string(),
                         before: vec![stmts[idx].clone(), stmts[idx + 1].clone()],
                         after: vec![stmts[idx + 1].clone()],
+                        callee: None,
                     };
                     crate::trust::admit_stmt_witness(&witness, func_view, report.p7_policy, report)
                 }
@@ -617,6 +619,7 @@ fn run_dse_block(stmts: &mut Vec<SirStmt>, func_view: &SirFunc, report: &mut Sup
                         rule: "dead_local_store".to_string(),
                         before: vec![stmts[idx].clone(), stmts[idx + 1].clone()],
                         after: vec![stmts[idx + 1].clone()],
+                        callee: None,
                     };
                     crate::trust::admit_stmt_witness(&witness, func_view, report.p7_policy, report)
                 }
@@ -656,6 +659,7 @@ fn run_dse_block(stmts: &mut Vec<SirStmt>, func_view: &SirFunc, report: &mut Sup
                         rule: "dead_unread_store".to_string(),
                         before: vec![stmts[i].clone()],
                         after: Vec::new(),
+                        callee: None,
                     };
                     if crate::trust::admit_stmt_witness(&witness, func_view, report.p7_policy, report) {
                         stmts.remove(i);
@@ -709,6 +713,7 @@ fn load_forward_candidate(window: &[SirStmt], state: &SsaMemState) -> Option<Loa
             rule: "load_forwarding".to_string(),
             before,
             after,
+            callee: None,
         },
         stored: stored.clone(),
     })
@@ -2067,6 +2072,7 @@ fn prune_unread_and_collapse_stmts(
                     rule: "dead_unread_store".to_string(),
                     before: vec![SirStmt::Let { slot, init: init.clone() }],
                     after: Vec::new(),
+                    callee: None,
                 };
                 if crate::trust::admit_stmt_witness(&witness, func_view, report.p7_policy, report) {
                     report.dce_eliminations += 1;
@@ -2091,6 +2097,7 @@ fn prune_unread_and_collapse_stmts(
                     rule: "dead_unread_store".to_string(),
                     before: vec![SirStmt::Assign { slot, val: val.clone() }],
                     after: Vec::new(),
+                    callee: None,
                 };
                 if crate::trust::admit_stmt_witness(&witness, func_view, report.p7_policy, report) {
                     report.dce_eliminations += 1;
@@ -2130,6 +2137,7 @@ fn prune_unread_and_collapse_stmts(
                         rule: "let_assign_collapse".to_string(),
                         before: vec![prev, SirStmt::Assign { slot, val: val.clone() }],
                         after: vec![SirStmt::Let { slot, init: val.clone() }],
+                        callee: None,
                     };
                     crate::trust::admit_stmt_witness(&witness, func_view, report.p7_policy, report)
                 };
@@ -2272,6 +2280,7 @@ fn run_dce_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport, func_view: &S
                     rule: "dead_unread_store".to_string(),
                     before: vec![SirStmt::Let { slot, init: init.clone() }],
                     after: Vec::new(),
+                    callee: None,
                 };
                 if crate::trust::admit_stmt_witness(&witness, func_view, report.p7_policy, report) {
                     report.dce_eliminations += 1;
