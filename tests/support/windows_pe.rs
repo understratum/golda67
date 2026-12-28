@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 //! Temporary independent PE parser / instruction-level fault instrumentation.
 // The fixed KERNEL32 table includes WaitForMultipleObjects and the three Find* APIs.
-pub const KERNEL32_IMPORT_COUNT: usize = 32;
+pub const KERNEL32_IMPORT_COUNT: usize = 33;
 
 pub fn u16_at(b: &[u8], p: usize) -> usize { u16::from_le_bytes(b[p..p+2].try_into().unwrap()) as usize }
 pub fn u32_at(b: &[u8], p: usize) -> usize { u32::from_le_bytes(b[p..p+4].try_into().unwrap()) as usize }

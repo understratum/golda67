@@ -173,6 +173,11 @@ __rt_host_run:
     mov [rsp+200], r9
     mov r15, r10
     mov [rsp+208], r15
+    # Inheritable stdio duplicate slots (416/424/432): zeroed up front so
+    # every early error path reaches .Lrun_cleanup with nothing to close.
+    mov QWORD PTR [rsp+416], 0
+    mov QWORD PTR [rsp+424], 0
+    mov QWORD PTR [rsp+432], 0
 
     # --- executable path: counted strict UTF-8, no NUL, bounded units ---
     mov r10, [rsp+160]
@@ -433,19 +438,58 @@ __rt_host_run:
 .Lrun_stderr_handle:
     mov [rsp+240], rax
 
-    # STARTUPINFOW: 112 bytes, cb, STARTF_USESTDHANDLES and three handles.
+    # Duplicate the three resolved handles into inheritable copies.
+    # GetStdHandle returns pseudo-handles, which can never be inherited,
+    # and fd-table handles need not be inheritable either; with
+    # STARTF_USESTDHANDLES, CreateProcessW requires inheritable handles
+    # and bInheritHandles=TRUE (MSDN). (HANDLE)-1 is the current-process
+    # pseudo-handle (GetCurrentProcess). The duplicates live in slots
+    # 416/424/432 and are closed in .Lrun_cleanup on every exit path; the
+    # raw resolved handles in 224/232/240 are never owned by this helper
+    # and never closed here.
+    mov rcx, -1
+    mov rdx, [rsp+224]
+    xor r8d, r8d
+    lea r9, [rsp+416]
+    mov DWORD PTR [rsp+32], 2
+    mov DWORD PTR [rsp+40], 1
+    WIN DuplicateHandle
+    test eax, eax
+    jz .Lrun_dup_error
+    mov rcx, -1
+    mov rdx, [rsp+232]
+    xor r8d, r8d
+    lea r9, [rsp+424]
+    mov DWORD PTR [rsp+32], 2
+    mov DWORD PTR [rsp+40], 1
+    WIN DuplicateHandle
+    test eax, eax
+    jz .Lrun_dup_error
+    mov rcx, -1
+    mov rdx, [rsp+240]
+    xor r8d, r8d
+    lea r9, [rsp+432]
+    mov DWORD PTR [rsp+32], 2
+    mov DWORD PTR [rsp+40], 1
+    WIN DuplicateHandle
+    test eax, eax
+    jz .Lrun_dup_error
+
+    # STARTUPINFOW is 104 bytes on x64 (cb=104): dwFlags at +60, the three
+    # std handles at +80/+88/+96 (MSDN layout). Handles are the inheritable
+    # duplicates from slots 416/424/432.
     xor rax, rax
     lea rdi, [rsp+248]
-    mov rcx, 14
+    mov rcx, 13
     rep stosq
-    mov DWORD PTR [rsp+248], 112
-    mov DWORD PTR [rsp+312], 0x100
-    mov rax, [rsp+224]
+    mov DWORD PTR [rsp+248], 104
+    mov DWORD PTR [rsp+308], 0x100
+    mov rax, [rsp+416]
+    mov [rsp+328], rax
+    mov rax, [rsp+424]
     mov [rsp+336], rax
-    mov rax, [rsp+232]
+    mov rax, [rsp+432]
     mov [rsp+344], rax
-    mov rax, [rsp+240]
-    mov [rsp+352], rax
 
     # PROCESS_INFORMATION: 24 bytes, both handles closed after wait.
     xor rax, rax
@@ -453,16 +497,30 @@ __rt_host_run:
     mov rcx, 3
     rep stosq
 
-    xor r8d, r8d
+    # bInheritHandles=TRUE: required with STARTF_USESTDHANDLES so the
+    # duplicated std handles actually reach the child; FALSE makes
+    # CreateProcessW fail before the child ever starts.
+    mov r8d, 1
     xor r9d, r9d
     mov rcx, r12
     mov rdx, r13
+    mov rax, [rsp+64]
+    mov [rsp+384], rax
+    mov rax, [rsp+72]
+    mov [rsp+392], rax
     mov QWORD PTR [rsp+32], 0
+    mov QWORD PTR [rsp+40], 0
+    mov QWORD PTR [rsp+48], 0
+    mov QWORD PTR [rsp+56], 0
     lea rax, [rsp+248]
-    mov QWORD PTR [rsp+40], rax
+    mov QWORD PTR [rsp+64], rax
     lea rax, [rsp+360]
-    mov QWORD PTR [rsp+48], rax
+    mov QWORD PTR [rsp+72], rax
     WIN CreateProcessW
+    mov rax, [rsp+384]
+    mov [rsp+64], rax
+    mov rax, [rsp+392]
+    mov [rsp+72], rax
     test eax, eax
     jz .Lrun_create_error
 
@@ -492,6 +550,24 @@ __rt_host_run:
     jmp .Lrun_cleanup
 
 .Lrun_cleanup:
+    # Close the inheritable stdio duplicates (zero-guarded). By the time
+    # any path reaches cleanup, GetLastError has already been consumed by
+    # MAP_ERROR where it matters, so these closes cannot corrupt mapping.
+    mov rcx, [rsp+416]
+    test rcx, rcx
+    jz .Lrun_dupc_in
+    WIN CloseHandle
+.Lrun_dupc_in:
+    mov rcx, [rsp+424]
+    test rcx, rcx
+    jz .Lrun_dupc_out
+    WIN CloseHandle
+.Lrun_dupc_out:
+    mov rcx, [rsp+432]
+    test rcx, rcx
+    jz .Lrun_dupc_err
+    WIN CloseHandle
+.Lrun_dupc_err:
     test r14, r14
     jz .Lrun_free_command
     mov rcx, r14
@@ -561,6 +637,10 @@ __rt_host_run:
 .Lrun_stdout_bad:
 .Lrun_stderr_bad:
     mov r15, -9
+    jmp .Lrun_cleanup
+.Lrun_dup_error:
+    MAP_ERROR .Lrun_dup
+    mov r15, rax
     jmp .Lrun_cleanup
 .Lrun_create_error:
     MAP_ERROR .Lrun_create

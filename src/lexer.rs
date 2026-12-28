@@ -1,4 +1,7 @@
 use crate::diag::Diagnostic;
+use crate::input_budgets::{
+    BudgetError, InvocationBudget,
+};
 use crate::span::Span;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +67,8 @@ pub enum TokenKind {
     TyMappedPages,
     TyDmaBuf,
     TyDmaInFlight,
+    TyFutexWord,
+    TyFutexParticipant,
     TyI64x4,
     TyF64x4,
 
@@ -126,19 +131,120 @@ pub struct Lexer {
     src: std::sync::Arc<[u8]>,
     pos: usize,
     peeked: Option<Token>,
+    budget: InvocationBudget,
+    pending_error: Option<Diagnostic>,
+}
+
+#[derive(Clone, Copy)]
+enum LexerCharge {
+    Source,
+    Expanded,
+    Shared,
 }
 
 impl Lexer {
     pub fn new(src: &str) -> Self {
+        Self::new_with_budget(src, InvocationBudget::new())
+    }
+
+    /// Construct a lexer with invocation-shared token accounting and charge
+    /// its source bytes once.  This is the entry-point constructor.
+    pub fn new_with_budget(src: &str, budget: InvocationBudget) -> Self {
+        Self::build(src, budget, LexerCharge::Source)
+    }
+
+    /// Reparse an already accounted source buffer without charging its bytes a
+    /// second time.  Token accounting remains shared with the invocation.
+    pub fn new_shared_with_budget(src: &str, budget: InvocationBudget) -> Self {
+        Self::build(src, budget, LexerCharge::Shared)
+    }
+
+    /// Construct a lexer for generated source, charging expanded-output bytes
+    /// before copying the source into the lexer.
+    pub fn new_generated_with_budget(src: &str, budget: InvocationBudget) -> Self {
+        Self::build(src, budget, LexerCharge::Expanded)
+    }
+
+    fn build(src: &str, budget: InvocationBudget, charge: LexerCharge) -> Self {
+        let prior_error = budget.failure();
+        let charge_result = if prior_error.is_some() {
+            Ok(())
+        } else {
+            match charge {
+                LexerCharge::Source => budget.charge_source_bytes(src.len()),
+                LexerCharge::Expanded => budget.charge_expanded_bytes(src.len()),
+                // The buffer was already accounted by its producer.  In
+                // particular, generated macro output has its own 64 MiB
+                // aggregate budget and must not be mistaken for a second
+                // 16 MiB entry-source buffer.
+                LexerCharge::Shared => Ok(()),
+            }
+        };
+        let pending_error = prior_error.or_else(|| charge_result.err()).map(|error| {
+            budget.resource_diagnostic(Span::new(0, 0), &error)
+        });
+        let source: std::sync::Arc<[u8]> = if pending_error.is_some() {
+            // Do not duplicate an oversized source before reporting it.
+            std::sync::Arc::from(&[][..])
+        } else {
+            std::sync::Arc::from(src.as_bytes())
+        };
         Self {
-            src: std::sync::Arc::from(src.as_bytes()),
+            src: source,
             pos: 0,
             peeked: None,
+            budget,
+            pending_error,
         }
+    }
+
+    pub fn budget(&self) -> &InvocationBudget {
+        &self.budget
+    }
+
+    fn pending_error(&self) -> Option<Diagnostic> {
+        if let Some(error) = self.budget.failure() {
+            return Some(self.budget.resource_diagnostic(Span::new(0, 0), &error));
+        }
+        self.pending_error.clone()
     }
 
     pub(crate) fn shares_source_with(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.src, &other.src)
+    }
+
+    /// Conservative syntax estimate used to select a larger parser stack.
+    /// It deliberately does not tokenize or charge the shared budget: this is
+    /// only a scheduling hint, and false positives merely use more stack.
+    pub(crate) fn requires_large_stack(&self) -> bool {
+        let source = self.source_slice(0, u32::MAX);
+        let mut delimiter_depth = 0usize;
+        let mut maximum_depth = 0usize;
+        let mut operator_count = 0usize;
+        for byte in source.bytes() {
+            match byte {
+                b'(' | b'[' | b'{' => {
+                    delimiter_depth = delimiter_depth.saturating_add(1);
+                    maximum_depth = maximum_depth.max(delimiter_depth);
+                }
+                b')' | b']' | b'}' => {
+                    delimiter_depth = delimiter_depth.saturating_sub(1);
+                }
+                b'-' | b'!' | b'~' | b'&' | b'*' | b'<' | b'>' => {
+                    operator_count = operator_count.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+        maximum_depth > 32
+            || operator_count > 32
+            || source.len() > 4096
+            || source.matches("not").count() > 32
+            || source.matches("await").count() > 32
+            || source.contains("macro")
+            || source.contains("@fn")
+            || source.contains("struct")
+            || source.contains("enum")
     }
 
     pub fn source_slice(&self, start: u32, end: u32) -> &str {
@@ -175,6 +281,9 @@ impl Lexer {
 
     #[inline]
     pub fn peek(&mut self) -> Result<&Token, Diagnostic> {
+        if let Some(error) = self.pending_error() {
+            return Err(error);
+        }
         if self.peeked.is_none() {
             let tok = self.lex_next()?;
             self.peeked = Some(tok);
@@ -184,6 +293,9 @@ impl Lexer {
 
     #[inline]
     pub fn next_token(&mut self) -> Result<Token, Diagnostic> {
+        if let Some(error) = self.pending_error() {
+            return Err(error);
+        }
         if let Some(tok) = self.peeked.take() {
             Ok(tok)
         } else {
@@ -239,12 +351,36 @@ impl Lexer {
                 let start = self.pos as u32;
                 self.pos += 2;
                 let mut depth = 1usize;
+                if depth > self.budget.limits().nesting_depth {
+                    return Err(self.budget.resource_diagnostic(
+                        Span::new(start, self.pos as u32),
+                        &BudgetError::new(
+                            crate::input_budgets::BudgetErrorKind::NestingDepth,
+                            format!("block-comment nesting exceeds the {} limit", self.budget.limits().nesting_depth),
+                        ),
+                    ));
+                }
                 while self.pos + 1 < self.src.len() && depth > 0 {
                     if self.src[self.pos] == b'\n' {
                         had_newline = true;
                     }
                     if self.src[self.pos] == b'/' && self.src[self.pos + 1] == b'*' {
-                        depth += 1;
+                        let next = depth.checked_add(1).ok_or_else(|| {
+                            self.budget.resource_diagnostic(
+                                Span::new(start, self.pos as u32),
+                                &BudgetError::overflow("block-comment nesting overflow"),
+                            )
+                        })?;
+                        if next > self.budget.limits().nesting_depth {
+                            return Err(self.budget.resource_diagnostic(
+                                Span::new(start, self.pos as u32),
+                                &BudgetError::new(
+                                    crate::input_budgets::BudgetErrorKind::NestingDepth,
+                                    format!("block-comment nesting exceeds the {} limit", self.budget.limits().nesting_depth),
+                                ),
+                            ));
+                        }
+                        depth = next;
                         self.pos += 2;
                     } else if self.src[self.pos] == b'*' && self.src[self.pos + 1] == b'/' {
                         depth -= 1;
@@ -270,6 +406,9 @@ impl Lexer {
     }
 
     fn lex_next(&mut self) -> Result<Token, Diagnostic> {
+        if let Some(error) = self.pending_error() {
+            return Err(error);
+        }
         let had_newline = self.skip_ws_and_comments()?;
         let start = self.pos;
         if start >= self.src.len() {
@@ -278,6 +417,11 @@ impl Lexer {
                 span: Span::new(start as u32, start as u32),
                 had_newline,
             });
+        }
+        // Charge before allocating identifier/string token payloads.  `peek`
+        // caching ensures a token is charged once, not once per lookahead.
+        if let Err(error) = self.budget.charge_tokens(1) {
+            return Err(self.budget.resource_diagnostic(Span::new(start as u32, start as u32), &error));
         }
 
         let b = self.src[start];
@@ -343,6 +487,8 @@ impl Lexer {
                 "MappedPages" => TokenKind::TyMappedPages,
                 "DmaBuf" => TokenKind::TyDmaBuf,
                 "DmaInFlight" => TokenKind::TyDmaInFlight,
+                "FutexWord" => TokenKind::TyFutexWord,
+                "FutexParticipant" => TokenKind::TyFutexParticipant,
                 "i64x4" => TokenKind::TyI64x4,
                 "f64x4" => TokenKind::TyF64x4,
                 _ => TokenKind::Ident(ident.to_string()),
@@ -795,5 +941,53 @@ pub fn dragonbox_format_f64(bits: u64) -> String {
         s
     } else {
         format!("{s}.0")
+    }
+}
+
+#[cfg(test)]
+mod phase3_lexer_budget_tests {
+    use super::*;
+
+    #[test]
+    fn invocation_failure_precedes_an_ordinary_pending_error() {
+        let budget = InvocationBudget::new();
+        let mut lexer = Lexer::new_with_budget("x", budget.clone());
+        lexer.pending_error = Some(Diagnostic::error(
+            "E0002",
+            "ordinary pending error",
+            Span::new(0, 1),
+            "syntax",
+        ));
+        budget.record_failure(BudgetError::new(
+            crate::input_budgets::BudgetErrorKind::Tokens,
+            "injected token exhaustion",
+        ));
+        assert_eq!(lexer.peek().unwrap_err().code, "E0905");
+    }
+
+    #[test]
+    fn ordinary_pending_error_is_preserved_without_resource_failure() {
+        let budget = InvocationBudget::new();
+        let mut lexer = Lexer::new_with_budget("x", budget);
+        lexer.pending_error = Some(Diagnostic::error(
+            "E0002",
+            "ordinary pending error",
+            Span::new(0, 1),
+            "syntax",
+        ));
+        assert_eq!(lexer.peek().unwrap_err().code, "E0002");
+    }
+
+    #[test]
+    fn nested_comment_limit_poisons_the_shared_budget() {
+        let mut limits = crate::input_budgets::InvocationBudgetLimits::default();
+        limits.nesting_depth = 1;
+        let budget = InvocationBudget::with_limits(limits);
+        let mut lexer = Lexer::new_with_budget("/* outer /* inner */ still outer */ x", budget.clone());
+        assert_eq!(lexer.peek().unwrap_err().code, "E0905");
+        assert_eq!(
+            budget.failure().map(|error| error.kind),
+            Some(crate::input_budgets::BudgetErrorKind::NestingDepth)
+        );
     }
 }

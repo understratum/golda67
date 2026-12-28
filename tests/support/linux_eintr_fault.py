@@ -41,6 +41,13 @@ if pid == 0:
 counts = {'read': 0, 'write': 0, 'close': 0, 'ppoll': 0}
 injected = {name: 0 for name in counts}
 by_number = {0: 'read', 1: 'write', 3: 'close', 271: 'ppoll'}
+# epoll/timerfd syscalls are tracked separately so the base report keys stay
+# byte-identical for existing assertions; each extra is injected at most once.
+extra_by_number = {232: 'epoll_wait', 233: 'epoll_ctl', 281: 'epoll_pwait',
+                   283: 'timerfd_create', 286: 'timerfd_settime',
+                   287: 'timerfd_gettime', 291: 'epoll_create1'}
+extra_counts = {name: 0 for name in extra_by_number.values()}
+extra_injected = {name: 0 for name in extra_counts}
 active, entering, syscall, inject = False, True, -1, False
 try:
     _, status = os.waitpid(pid, 0)
@@ -60,11 +67,19 @@ try:
                 syscall = regs.orig_rax
                 inject = False
                 name = by_number.get(syscall) if active else None
+                extra = extra_by_number.get(syscall) if active else None
                 if name is not None:
                     counts[name] += 1
                     if injected[name] == 0:
                         inject = True
                         injected[name] += 1
+                        regs.orig_rax = 0xffffffffffffffff
+                        ptrace(13, pid, ctypes.byref(regs))  # SETREGS
+                elif extra is not None:
+                    extra_counts[extra] += 1
+                    if extra_injected[extra] == 0:
+                        inject = True
+                        extra_injected[extra] += 1
                         regs.orig_rax = 0xffffffffffffffff
                         ptrace(13, pid, ctypes.byref(regs))  # SETREGS
             else:
@@ -79,7 +94,9 @@ try:
             ptrace(24, pid, 0 if stopped == signal.SIGTRAP else stopped)
     code = os.waitstatus_to_exitcode(status)
     with open(report, 'w', encoding='utf-8') as output:
-        json.dump({'calls': counts, 'injected': injected, 'exit': code}, output)
+        json.dump({'calls': counts, 'injected': injected,
+                   'extra_calls': extra_counts, 'extra_injected': extra_injected,
+                   'exit': code}, output)
     sys.exit(code if code >= 0 else 128 - code)
 finally:
     try:

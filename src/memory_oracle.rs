@@ -3,6 +3,7 @@
 //! proof. Unsupported operations, resource limits and invalid executions are
 //! distinct errors; none is reported as an agreeing execution.
 use crate::{ast::*,stdlib::StdFn};
+use crate::reference_eval::{Observation,Value as CanonValue};
 use std::collections::BTreeMap;
 
 type Result<T> = std::result::Result<T,OracleError>;
@@ -13,7 +14,14 @@ fn invalid(s:&str)->OracleError{OracleError::Invalid(s.into())}
 pub struct Limits {pub steps:usize,pub bytes:usize,pub frames:usize}
 impl Default for Limits{fn default()->Self{Self {steps:1_000_000,bytes:8*1024*1024,frames:256}}}
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub struct Execution {pub return_code:i64,pub steps_used:usize,pub allocations:usize}
+/// `observations` is the canonical shared stream (reference_eval::Observation):
+/// ArrayWrite for direct stores into stack-array locals, HeapWrite for stores
+/// into heap buffers with `buffer` = this machine's object id, which follows
+/// the same allocation-ordinal sequence as the tree/VM oracles (strings
+/// pre-allocated first, then per-frame locals, then AllocBuf/DmaAlloc).
+/// The field is additive: existing consumers reading return_code /
+/// steps_used / allocations are unaffected.
+pub struct Execution {pub return_code:i64,pub steps_used:usize,pub allocations:usize,pub observations:Vec<Observation>}
 #[derive(Clone,Debug,PartialEq,Eq)]
 struct Pointer {object:usize,generation:u64,offset:usize,extent:usize,writable:bool,element:Option<Type>}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -31,14 +39,14 @@ impl Value {
 struct Object {generation:u64,live:bool,bytes:Vec<Option<u8>>,tags:BTreeMap<usize,Value>,heap:bool}
 struct Frame {slots:Vec<Pointer>}
 enum Flow {Next,Return(Value),Break,Continue,Tail(Vec<Value>)}
-struct Machine<'a>{p:&'a CompiledProgram,objects:Vec<Object>,steps:usize,limits:Limits,used_bytes:usize,depth:usize,allocations:usize,strings:Vec<Pointer>}
+struct Machine<'a>{p:&'a CompiledProgram,objects:Vec<Object>,steps:usize,limits:Limits,used_bytes:usize,depth:usize,allocations:usize,strings:Vec<Pointer>,observations:Vec<Observation>}
 
 /// Execute `main` without consulting verify_program, descriptors, byte masks,
 /// effect summaries, physical ABI classifiers or the legacy trust interpreter.
 /// Arguments are scalar words; aggregate/view call boundaries inside the
 /// program are serialized according to their declared logical storage schema.
 pub fn execute(p:&CompiledProgram,args:&[i64],limits:Limits)->Result<Execution>{
-    let mut m=Machine {p,objects:Vec::new(),steps:limits.steps,limits,used_bytes:0,depth:0,allocations:0,strings:Vec::new()};
+    let mut m=Machine {p,objects:Vec::new(),steps:limits.steps,limits,used_bytes:0,depth:0,allocations:0,strings:Vec::new(),observations:Vec::new()};
     for text in &p.strings{
         let mut ptr=m.allocate(text.len(),false,false)?;
         for (i,b) in text.bytes().enumerate(){m.objects[ptr.object].bytes[i]=Some(b);}
@@ -46,7 +54,7 @@ pub fn execute(p:&CompiledProgram,args:&[i64],limits:Limits)->Result<Execution>{
     }
     let value=m.call("main",args.iter().copied().map(Value::Word).collect())?;
     if m.objects.iter().any(|o|o.heap&&o.live){return Err(invalid("live heap allocation at program exit"));}
-    Ok(Execution {return_code:if value==Value::Void{0}else{value.word()?},steps_used:limits.steps-m.steps,allocations:m.allocations})
+    Ok(Execution {return_code:if value==Value::Void{0}else{value.word()?},steps_used:limits.steps-m.steps,allocations:m.allocations,observations:m.observations})
 }
 impl Machine<'_>{
     fn tick(&mut self)->Result<()>{self.steps=self.steps.checked_sub(1).ok_or(OracleError::FuelExhausted)?;Ok(())}
@@ -132,6 +140,28 @@ impl Machine<'_>{
             (Type::Float(_)|Type::F32,Value::Word(_))=>true,
             _=>false,
         };if valid{Ok(value)}else{Err(OracleError::Invalid(format!("value {value:?} disagrees with declared storage schema {t:?}")))}
+    }
+    /// Canonical observable value for the shared observation stream: scalar
+    /// words projected by declared storage type (width-truncated, sign-
+    /// extended for signed bitints), arrays recursively. Stores the
+    /// tree/VM oracles do not model (capabilities, structs) yield None —
+    /// no observation is fabricated for them.
+    fn canon(&self,v:&Value,t:&Type)->Option<CanonValue>{
+        match (t,v){
+            (Type::Int(_),Value::Word(w))=>Some(CanonValue::Int(*w)),
+            (Type::BitInt {signed,bits},Value::Word(w))=>{
+                let width=self.width(t).ok()?;
+                let mask=if width>=8{u64::MAX}else{(1u64<<(width*8))-1};
+                let mut x=(*w as u64)&mask;
+                if *signed&&*bits>=1&&*bits<64{x=((x<<(64-bits)) as i64>>(64-bits)) as u64;}
+                Some(CanonValue::Int(x as i64))
+            },
+            (Type::Bool,Value::Word(w))=>Some(CanonValue::Bool(*w!=0)),
+            (Type::Float(_),Value::Word(w))=>Some(CanonValue::FloatBits(*w as u64)),
+            (Type::F32,Value::Word(w))=>Some(CanonValue::FloatBits((f32::from_bits(*w as u32) as f64).to_bits())),
+            (Type::Array(elem,_),Value::Aggregate(_,vals))=>vals.iter().map(|x|self.canon(x,elem)).collect::<Option<Vec<_>>>().map(CanonValue::Array),
+            _=>None,
+        }
     }
     fn view(&self,ptr:Value,n:i64,t:&Type)->Result<Value>{
         let n=usize::try_from(n).map_err(|_|invalid("negative view length"))?;
@@ -268,9 +298,9 @@ impl Machine<'_>{
             }},
             SliceFromBuf=>{let v=get(0)?;let Value::Owner(mut p,n,Resource::Buffer)=v else{return Err(invalid("buffer borrow requires owner"));};self.access(&p,0,false)?;let count=get(1)?.word()?;if count<0||count as usize>n{return Err(invalid("buffer view exceeds allocation"));}p.extent=count as usize*8;Ok(Value::View(p,count as usize))},
             SliceSubslice {elem_size}=>{let v=get(0)?;let Value::View(p,n)=v else{return Err(invalid("subslice requires view"));};let start=get(1)?.word()?;let end=get(2)?.word()?;if start<0||end<start||end as usize>n{return Err(invalid("subslice bounds"));}let mut p=self.offset(&p,start as usize*usize::from(elem_size))?;p.extent=(end-start) as usize*usize::from(elem_size);self.access(&p,p.extent,false)?;Ok(Value::View(p,(end-start) as usize))},
-            BufWrite=>{let v=get(0)?;let Value::Owner(p,n,Resource::Buffer)=v else{return Err(invalid("buffer store requires owner"));};self.access(&p,0,true)?;let index=get(1)?.word()?;if index>=0&&(index as usize)<n{let at=self.offset(&p,index as usize*8)?;self.raw_write(&at,8,get(2)?)?;}Ok(Value::Void)},
+            BufWrite=>{let v=get(0)?;let Value::Owner(p,n,Resource::Buffer)=v else{return Err(invalid("buffer store requires owner"));};self.access(&p,0,true)?;let index=get(1)?.word()?;if index>=0&&(index as usize)<n{let at=self.offset(&p,index as usize*8)?;let value=get(2)?;let canon=match &value{Value::Word(w)=>Some(CanonValue::Int(*w)),_=>None};self.raw_write(&at,8,value)?;if let Some(value)=canon{self.observations.push(Observation::HeapWrite {buffer:p.object as u64,offset:index as usize*8,value});}}Ok(Value::Void)},
             SliceGet {elem_size,signed,bits,is_f32}=>{let v=get(0)?;let Value::View(p,n)=v else{return Err(invalid("slice read requires view"));};let i=get(1)?.word()?;if i<0||i as usize>=n{return Ok(Value::Word(0));}let at=self.offset(&p,i as usize*usize::from(elem_size))?;let value=self.raw_read(&at,usize::from(elem_size),signed.then_some(bits))?;if is_f32{Ok(Value::Word((f32::from_bits(value.word()? as u32) as f64).to_bits() as i64))}else{Ok(value)}},
-            SliceSet {elem_size,is_f32}=>{let v=get(0)?;let Value::View(p,n)=v else{return Err(invalid("slice store requires view"));};let i=get(1)?.word()?;if i>=0&&(i as usize)<n{let at=self.offset(&p,i as usize*usize::from(elem_size))?;let value=get(2)?;let value=if is_f32{Value::Word((f64::from_bits(value.word()? as u64) as f32).to_bits() as i64)}else{value};self.raw_write(&at,usize::from(elem_size),value)?;}Ok(Value::Void)},
+            SliceSet {elem_size,is_f32}=>{let v=get(0)?;let Value::View(p,n)=v else{return Err(invalid("slice store requires view"));};let i=get(1)?.word()?;if i>=0&&(i as usize)<n{let at=self.offset(&p,i as usize*usize::from(elem_size))?;let value=get(2)?;let value=if is_f32{Value::Word((f64::from_bits(value.word()? as u64) as f32).to_bits() as i64)}else{value};let canon=match &value{Value::Word(w)=>{let mask=if elem_size>=8{u64::MAX}else{(1u64<<(8*usize::from(elem_size)))-1};Some(CanonValue::Int(((*w as u64)&mask) as i64))},_=>None};self.raw_write(&at,usize::from(elem_size),value)?;if let Some(value)=canon{self.observations.push(Observation::HeapWrite {buffer:p.object as u64,offset:at.offset,value});}}Ok(Value::Void)},
             SharedRead {..}=>{let v=get(0)?;let Value::View(p,1)=v else{return Err(invalid("shared read requires complete referent"));};self.raw_read(&p,8,None)},
             SretStore {field}=>{let target=get(0)?;let Value::Output(p,name)=target else{return Err(invalid("SRET store requires nominal capability"));};let ty=self.schema(&name)?.get(field).ok_or_else(||invalid("SRET field outside schema"))?.1.clone();let value=self.check(get(1)?,&ty)?;let at=self.offset(&p,field*8)?;self.raw_write(&at,8,value)?;Ok(Value::Void)},
             DmaSubmit|DmaComplete=>{let Value::Owner(p,n,kind)=get(0)? else{return Err(invalid("DMA transition requires owner"));};let (from,to)=if func==DmaSubmit{(Resource::Dma,Resource::Flight)}else{(Resource::Flight,Resource::Dma)};if kind!=from{return Err(invalid("DMA state mismatch"));}self.transfer(Value::Owner(p,n,to))},
@@ -284,7 +314,7 @@ impl Machine<'_>{
     fn body(&mut self,f:&SirFunc,frame:&Frame,body:&[SirStmt])->Result<Flow>{
         for s in body{self.tick()?;let flow=match s{
             SirStmt::Let {slot,init}|SirStmt::Assign {slot,val:init}=>{let value=self.expr(f,frame,init,0)?;self.bind(f,frame,*slot,value)?;Flow::Next},
-            SirStmt::IndexAssign {base_slot,idx,val}=>{let index=self.expr(f,frame,idx,0)?.word()?;let Type::Array(elem,n)=self.local_type(f,*base_slot)? else{return Err(invalid("index store of non-array"));};if index<0||index as usize>=*n{return Err(invalid("direct array store out of bounds"));}let at=self.offset(self.slot(frame,*base_slot)?,index as usize*self.width(elem)?)?;let v=self.expr(f,frame,val,0)?;self.write(&at,elem,v)?;Flow::Next},
+            SirStmt::IndexAssign {base_slot,idx,val}=>{let index=self.expr(f,frame,idx,0)?.word()?;let Type::Array(elem,n)=self.local_type(f,*base_slot)? else{return Err(invalid("index store of non-array"));};if index<0||index as usize>=*n{return Err(invalid("direct array store out of bounds"));}let at=self.offset(self.slot(frame,*base_slot)?,index as usize*self.width(elem)?)?;let v=self.expr(f,frame,val,0)?;let canon=self.canon(&v,elem);self.write(&at,elem,v)?;if let Some(value)=canon{self.observations.push(Observation::ArrayWrite {slot:*base_slot,index,value});}Flow::Next},
             SirStmt::FieldAssign {base_slot,offset_slots,val}=>{let Type::Struct(name)=self.local_type(f,*base_slot)? else{return Err(invalid("field store of non-struct"));};let ty=self.schema(name)?.get(*offset_slots).ok_or_else(||invalid("field outside schema"))?.1.clone();let at=self.offset(self.slot(frame,*base_slot)?,offset_slots*8)?;let v=self.expr(f,frame,val,0)?;let v=self.check(v,&ty)?;self.raw_write(&at,8,v)?;Flow::Next},
             SirStmt::Expr(e)=>{self.expr(f,frame,e,0)?;Flow::Next},
             SirStmt::Return(e)=>Flow::Return(if let Some(e)=e{self.expr(f,frame,e,0)?}else{Value::Void}),

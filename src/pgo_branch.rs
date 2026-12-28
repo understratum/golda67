@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::path::Path;
 
 use crate::ast::{BinOp, CompiledProgram, SirExpr, SirFunc, SirStmt, SuperoptReport, UnaryOp};
+use crate::input_budgets::{ReadError, PGO_PROFILE_MAX_BYTES};
 use crate::stdlib::StdFn;
 
 /// Adaptive `Switch` Lowering Strategy (`src/pgo_branch.rs`, Item #15):
@@ -103,6 +105,19 @@ pub fn parse_pgo_profile(text: &str) -> HashMap<String, u64> {
         }
     }
     map
+}
+
+pub fn read_pgo_profile(path: &Path) -> Result<HashMap<String, u64>, String> {
+    let text = crate::input_budgets::read_string(path, PGO_PROFILE_MAX_BYTES).map_err(|error| {
+        let detail = match error {
+            ReadError::TooLarge => {
+                format!("file exceeds the {PGO_PROFILE_MAX_BYTES} byte limit")
+            }
+            ReadError::Io(error) => error.to_string(),
+        };
+        format!("cannot read PGO profile `{}`: {detail}", path.display())
+    })?;
+    Ok(parse_pgo_profile(&text))
 }
 
 fn score_function_hotness(f: &SirFunc) -> i64 {
