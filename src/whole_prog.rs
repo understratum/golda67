@@ -147,6 +147,10 @@ fn run_callgraph_inliner(prog: &mut CompiledProgram, report: &mut SuperoptReport
     // Case B: `fn foo(p0, ...) -> T { let ...; ...; return <expr>; }` (up to 6 simple `Let` bindings + `Return`)
     let mut block_callees: HashMap<String, (Vec<(usize, LocalSlot)>, Vec<(usize, SirExpr)>, SirExpr)> =
         HashMap::new();
+    // SirFunc snapshots per registered callee (S15/C7): the
+    // inline_expansion checker re-derives callee form from the
+    // snapshot, never from these decomposed registries.
+    let mut callee_snaps: HashMap<String, SirFunc> = HashMap::new();
 
     for f in &prog.funcs {
         if crate::sir_verify::has_shared_addresses(f){continue;}
@@ -202,6 +206,7 @@ fn run_callgraph_inliner(prog: &mut CompiledProgram, report: &mut SuperoptReport
                 if expr_cost_nodes(&ret_e) <= 28 {
                     report.branchless_selects += cmov_synthesized_in_inliner;
                     expr_callees.insert(f.name.clone(), (f.params.iter().map(|(_,ty,s)|(*s,ty.clone())).collect(), ret_e));
+                    callee_snaps.insert(f.name.clone(), f.clone());
                     continue;
                 }
             }
@@ -237,6 +242,7 @@ fn run_callgraph_inliner(prog: &mut CompiledProgram, report: &mut SuperoptReport
                             f.name.clone(),
                             (local_defs, lets, ret_e),
                         );
+                        callee_snaps.insert(f.name.clone(), f.clone());
                     }
                 }
             }
@@ -261,6 +267,7 @@ fn run_callgraph_inliner(prog: &mut CompiledProgram, report: &mut SuperoptReport
 
     for f in &mut prog.funcs {
         let fname = f.name.clone();
+        let func_view = crate::trust::locals_only_view(f);
         let body = std::mem::take(&mut f.body);
         let mut inlined_here = 0usize;
         f.body = inline_in_stmts(
@@ -270,6 +277,9 @@ fn run_callgraph_inliner(prog: &mut CompiledProgram, report: &mut SuperoptReport
             &expr_callees,
             &block_callees,
             &func_param_slots,
+            &callee_snaps,
+            report,
+            &func_view,
             &mut inlined_here,
         );
         if inlined_here > 0 {
@@ -279,6 +289,182 @@ fn run_callgraph_inliner(prog: &mut CompiledProgram, report: &mut SuperoptReport
     }
 }
 
+/// Which root of the enclosing statement an expansion event
+/// belongs to (S15/C7 gating; IndexAssign carries two roots).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WpRoot {
+    Main,
+    Idx,
+    Val,
+}
+
+#[derive(Clone, Copy)]
+enum WpStep {
+    L,
+    R,
+    Unary,
+    CallArg(usize),
+    StdCallArg(usize),
+}
+
+/// One recorded whole_prog inline expansion. Phase 2
+/// (`wp_gate_events`) replays events in recording order and
+/// rebuilds the enclosing-statement witness per event; the
+/// checker re-derives the occurrence from the window itself.
+struct WpEvent {
+    root: WpRoot,
+    path: Vec<WpStep>,
+    callee: SirFunc,
+    seg_start: usize,
+    seg_end: usize,
+    locals_base: usize,
+    substituted: SirExpr,
+}
+
+enum WpTemplate {
+    Let { slot: usize },
+    Assign { slot: usize },
+    Return,
+    Expr,
+    IfCond { then_body: Vec<SirStmt>, else_body: Vec<SirStmt> },
+    IndexAssign { base_slot: usize },
+}
+
+fn wp_rebuild(template: &WpTemplate, roots: &[(WpRoot, SirExpr)]) -> Option<SirStmt> {
+    let get = |r: WpRoot| roots.iter().find(|(x, _)| *x == r).map(|(_, e)| e.clone());
+    match template {
+        WpTemplate::Let { slot } => Some(SirStmt::Let { slot: *slot, init: get(WpRoot::Main)? }),
+        WpTemplate::Assign { slot } => {
+            Some(SirStmt::Assign { slot: *slot, val: get(WpRoot::Main)? })
+        }
+        WpTemplate::Return => Some(SirStmt::Return(Some(get(WpRoot::Main)?))),
+        WpTemplate::Expr => Some(SirStmt::Expr(get(WpRoot::Main)?)),
+        WpTemplate::IfCond { then_body, else_body } => Some(SirStmt::If {
+            cond: get(WpRoot::Main)?,
+            then_body: then_body.clone(),
+            else_body: else_body.clone(),
+        }),
+        WpTemplate::IndexAssign { base_slot } => Some(SirStmt::IndexAssign {
+            base_slot: *base_slot,
+            idx: get(WpRoot::Idx)?,
+            val: get(WpRoot::Val)?,
+        }),
+    }
+}
+
+fn wp_apply_substitution(root: &SirExpr, path: &[WpStep], sub: &SirExpr) -> Option<SirExpr> {
+    if path.is_empty() {
+        return Some(sub.clone());
+    }
+    match (root, path[0]) {
+        (SirExpr::Binary { op, lhs, rhs, lhs_iv, rhs_iv }, WpStep::L) => Some(SirExpr::Binary {
+            op: *op,
+            lhs: Box::new(wp_apply_substitution(lhs, &path[1..], sub)?),
+            rhs: rhs.clone(),
+            lhs_iv: *lhs_iv,
+            rhs_iv: *rhs_iv,
+        }),
+        (SirExpr::Binary { op, lhs, rhs, lhs_iv, rhs_iv }, WpStep::R) => Some(SirExpr::Binary {
+            op: *op,
+            lhs: lhs.clone(),
+            rhs: Box::new(wp_apply_substitution(rhs, &path[1..], sub)?),
+            lhs_iv: *lhs_iv,
+            rhs_iv: *rhs_iv,
+        }),
+        (SirExpr::FloatBin { op, lhs, rhs, fast_math }, WpStep::L) => {
+            Some(SirExpr::FloatBin {
+                op: *op,
+                lhs: Box::new(wp_apply_substitution(lhs, &path[1..], sub)?),
+                rhs: rhs.clone(),
+                fast_math: *fast_math,
+            })
+        }
+        (SirExpr::FloatBin { op, lhs, rhs, fast_math }, WpStep::R) => {
+            Some(SirExpr::FloatBin {
+                op: *op,
+                lhs: lhs.clone(),
+                rhs: Box::new(wp_apply_substitution(rhs, &path[1..], sub)?),
+                fast_math: *fast_math,
+            })
+        }
+        (SirExpr::Unary { op, expr }, WpStep::Unary) => Some(SirExpr::Unary {
+            op: *op,
+            expr: Box::new(wp_apply_substitution(expr, &path[1..], sub)?),
+        }),
+        (SirExpr::Call { func_name, args }, WpStep::CallArg(i)) => {
+            let mut args = args.clone();
+            *args.get_mut(i)? = wp_apply_substitution(&args[i].clone(), &path[1..], sub)?;
+            Some(SirExpr::Call { func_name: func_name.clone(), args })
+        }
+        (SirExpr::StdCall { func, args }, WpStep::StdCallArg(i)) => {
+            let mut args = args.clone();
+            *args.get_mut(i)? = wp_apply_substitution(&args[i].clone(), &path[1..], sub)?;
+            Some(SirExpr::StdCall { func: *func, args })
+        }
+        _ => None,
+    }
+}
+
+/// Phase 2 for whole_prog inlining: replay recorded events in
+/// order, gating each through the `inline_expansion` witness
+/// (structural hard-deny at any policy). First deny rolls the
+/// statement back to the last admitted event.
+#[allow(clippy::too_many_arguments)]
+fn wp_gate_events(
+    template: &WpTemplate,
+    mut cur_roots: Vec<(WpRoot, SirExpr)>,
+    prelude: &[SirStmt],
+    events: &[WpEvent],
+    caller_locals: &mut Vec<LocalSlot>,
+    report: &mut SuperoptReport,
+    func_ctx: &SirFunc,
+    count: &mut usize,
+) -> Vec<SirStmt> {
+    let mut prefix: Vec<SirStmt> = Vec::new();
+    for ev in events {
+        let Some(cur_root) = cur_roots.iter().find(|(r, _)| *r == ev.root).map(|(_, e)| e.clone())
+        else {
+            caller_locals.truncate(ev.locals_base);
+            break;
+        };
+        let Some(after_root) = wp_apply_substitution(&cur_root, &ev.path, &ev.substituted) else {
+            caller_locals.truncate(ev.locals_base);
+            break;
+        };
+        let Some(before_stmt) = wp_rebuild(template, &cur_roots) else {
+            caller_locals.truncate(ev.locals_base);
+            break;
+        };
+        let mut next_roots = cur_roots.clone();
+        next_roots.iter_mut().find(|(r, _)| *r == ev.root).unwrap().1 = after_root;
+        let Some(after_stmt) = wp_rebuild(template, &next_roots) else {
+            caller_locals.truncate(ev.locals_base);
+            break;
+        };
+        let mut after: Vec<SirStmt> = prelude[ev.seg_start..ev.seg_end].to_vec();
+        after.push(after_stmt);
+        let witness = crate::trust::StmtWitness {
+            rule: "inline_expansion".to_string(),
+            before: vec![before_stmt],
+            after,
+            callee: Some(Box::new(ev.callee.clone())),
+        };
+        if crate::trust::admit_inline_expansion(&witness, func_ctx, report) {
+            *count += 1;
+            prefix.extend(prelude[ev.seg_start..ev.seg_end].iter().cloned());
+            cur_roots = next_roots;
+        } else {
+            caller_locals.truncate(ev.locals_base);
+            break;
+        }
+    }
+    prefix.push(
+        wp_rebuild(template, &cur_roots)
+            .expect("wp_gate_events: template roots always present by construction"),
+    );
+    prefix
+}
+
 fn inline_in_stmts(
     stmts: Vec<SirStmt>,
     caller_name: &str,
@@ -286,140 +472,235 @@ fn inline_in_stmts(
     expr_callees: &HashMap<String, (Vec<(usize,Type)>, SirExpr)>,
     block_callees: &HashMap<String, (Vec<(usize, LocalSlot)>, Vec<(usize, SirExpr)>, SirExpr)>,
     func_param_slots: &HashMap<String, Vec<usize>>,
+    callee_snaps: &HashMap<String, SirFunc>,
+    report: &mut SuperoptReport,
+    func_ctx: &SirFunc,
     count: &mut usize,
 ) -> Vec<SirStmt> {
     let mut out = Vec::with_capacity(stmts.len());
     for stmt in stmts {
-        let mut prelude: Vec<SirStmt> = Vec::new();
         match stmt {
             SirStmt::Let { slot, init } => {
-                let new_init = inline_in_expr(
+                let orig = init.clone();
+                let mut prelude = Vec::new();
+                let mut events = Vec::new();
+                let mut path = Vec::new();
+                let _ = inline_in_expr(
                     init,
                     caller_name,
                     caller_locals,
                     expr_callees,
                     block_callees,
                     func_param_slots,
+                    callee_snaps,
                     &mut prelude,
-                    count,
+                    &mut events,
+                    &mut path,
+                    WpRoot::Main,
                 );
-                out.extend(prelude);
-                out.push(SirStmt::Let {
-                    slot,
-                    init: new_init,
-                });
+                out.extend(wp_gate_events(
+                    &WpTemplate::Let { slot },
+                    vec![(WpRoot::Main, orig)],
+                    &prelude,
+                    &events,
+                    caller_locals,
+                    report,
+                    func_ctx,
+                    count,
+                ));
             }
             SirStmt::Assign { slot, val } => {
-                let new_val = inline_in_expr(
+                let orig = val.clone();
+                let mut prelude = Vec::new();
+                let mut events = Vec::new();
+                let mut path = Vec::new();
+                let _ = inline_in_expr(
                     val,
                     caller_name,
                     caller_locals,
                     expr_callees,
                     block_callees,
                     func_param_slots,
+                    callee_snaps,
                     &mut prelude,
-                    count,
+                    &mut events,
+                    &mut path,
+                    WpRoot::Main,
                 );
-                out.extend(prelude);
-                out.push(SirStmt::Assign { slot, val: new_val });
+                out.extend(wp_gate_events(
+                    &WpTemplate::Assign { slot },
+                    vec![(WpRoot::Main, orig)],
+                    &prelude,
+                    &events,
+                    caller_locals,
+                    report,
+                    func_ctx,
+                    count,
+                ));
             }
             SirStmt::IndexAssign {
                 base_slot,
                 idx,
                 val,
             } => {
-                let nidx = inline_in_expr(
+                let orig_idx = idx.clone();
+                let orig_val = val.clone();
+                let mut prelude = Vec::new();
+                let mut events = Vec::new();
+                let mut path = Vec::new();
+                let _ = inline_in_expr(
                     idx,
                     caller_name,
                     caller_locals,
                     expr_callees,
                     block_callees,
                     func_param_slots,
+                    callee_snaps,
                     &mut prelude,
-                    count,
+                    &mut events,
+                    &mut path,
+                    WpRoot::Idx,
                 );
-                let nval = inline_in_expr(
+                let _ = inline_in_expr(
                     val,
                     caller_name,
                     caller_locals,
                     expr_callees,
                     block_callees,
                     func_param_slots,
+                    callee_snaps,
                     &mut prelude,
-                    count,
+                    &mut events,
+                    &mut path,
+                    WpRoot::Val,
                 );
-                out.extend(prelude);
-                out.push(SirStmt::IndexAssign {
-                    base_slot,
-                    idx: nidx,
-                    val: nval,
-                });
+                out.extend(wp_gate_events(
+                    &WpTemplate::IndexAssign { base_slot },
+                    vec![(WpRoot::Idx, orig_idx), (WpRoot::Val, orig_val)],
+                    &prelude,
+                    &events,
+                    caller_locals,
+                    report,
+                    func_ctx,
+                    count,
+                ));
             }
             SirStmt::Return(Some(e)) => {
-                let ne = inline_in_expr(
+                let orig = e.clone();
+                let mut prelude = Vec::new();
+                let mut events = Vec::new();
+                let mut path = Vec::new();
+                let _ = inline_in_expr(
                     e,
                     caller_name,
                     caller_locals,
                     expr_callees,
                     block_callees,
                     func_param_slots,
+                    callee_snaps,
                     &mut prelude,
-                    count,
+                    &mut events,
+                    &mut path,
+                    WpRoot::Main,
                 );
-                out.extend(prelude);
-                out.push(SirStmt::Return(Some(ne)));
+                out.extend(wp_gate_events(
+                    &WpTemplate::Return,
+                    vec![(WpRoot::Main, orig)],
+                    &prelude,
+                    &events,
+                    caller_locals,
+                    report,
+                    func_ctx,
+                    count,
+                ));
             }
             SirStmt::Expr(e) => {
-                let ne = inline_in_expr(
+                let orig = e.clone();
+                let mut prelude = Vec::new();
+                let mut events = Vec::new();
+                let mut path = Vec::new();
+                let _ = inline_in_expr(
                     e,
                     caller_name,
                     caller_locals,
                     expr_callees,
                     block_callees,
                     func_param_slots,
+                    callee_snaps,
                     &mut prelude,
-                    count,
+                    &mut events,
+                    &mut path,
+                    WpRoot::Main,
                 );
-                out.extend(prelude);
-                out.push(SirStmt::Expr(ne));
+                out.extend(wp_gate_events(
+                    &WpTemplate::Expr,
+                    vec![(WpRoot::Main, orig)],
+                    &prelude,
+                    &events,
+                    caller_locals,
+                    report,
+                    func_ctx,
+                    count,
+                ));
             }
             SirStmt::If {
                 cond,
                 then_body,
                 else_body,
             } => {
-                let nc = inline_in_expr(
+                // Bodies first: the rebuild template must carry the
+                // final bodies when the cond window is checked.
+                let then_body = inline_in_stmts(
+                    then_body,
+                    caller_name,
+                    caller_locals,
+                    expr_callees,
+                    block_callees,
+                    func_param_slots,
+                    callee_snaps,
+                    report,
+                    func_ctx,
+                    count,
+                );
+                let else_body = inline_in_stmts(
+                    else_body,
+                    caller_name,
+                    caller_locals,
+                    expr_callees,
+                    block_callees,
+                    func_param_slots,
+                    callee_snaps,
+                    report,
+                    func_ctx,
+                    count,
+                );
+                let orig = cond.clone();
+                let mut prelude = Vec::new();
+                let mut events = Vec::new();
+                let mut path = Vec::new();
+                let _ = inline_in_expr(
                     cond,
                     caller_name,
                     caller_locals,
                     expr_callees,
                     block_callees,
                     func_param_slots,
+                    callee_snaps,
                     &mut prelude,
-                    count,
+                    &mut events,
+                    &mut path,
+                    WpRoot::Main,
                 );
-                out.extend(prelude);
-                out.push(SirStmt::If {
-                    cond: nc,
-                    then_body: inline_in_stmts(
-                        then_body,
-                        caller_name,
-                        caller_locals,
-                        expr_callees,
-                        block_callees,
-                        func_param_slots,
-                        count,
-                    ),
-                    else_body: inline_in_stmts(
-                        else_body,
-                        caller_name,
-                        caller_locals,
-                        expr_callees,
-                        block_callees,
-                        func_param_slots,
-                        count,
-                    ),
-                });
+                out.extend(wp_gate_events(
+                    &WpTemplate::IfCond { then_body, else_body },
+                    vec![(WpRoot::Main, orig)],
+                    &prelude,
+                    &events,
+                    caller_locals,
+                    report,
+                    func_ctx,
+                    count,
+                ));
             }
             SirStmt::ForRange {
                 iter_slot,
@@ -439,6 +720,9 @@ fn inline_in_stmts(
                         expr_callees,
                         block_callees,
                         func_param_slots,
+                        callee_snaps,
+                        report,
+                        func_ctx,
                         count,
                     ),
                     is_parallel,
@@ -454,14 +738,23 @@ fn inline_in_stmts(
                         expr_callees,
                         block_callees,
                         func_param_slots,
+                        callee_snaps,
+                        report,
+                        func_ctx,
                         count,
                     ),
                 });
             }
             SirStmt::CfgGraph { entry, blocks } => {
+                // RESIDUAL (S15 documented): CfgGraph terminators are
+                // inlined ungated exactly as before this slice (the
+                // prelude lands at block end, a different dominance
+                // geometry); events are counted and discarded.
                 let mut new_blocks = Vec::with_capacity(blocks.len());
                 for b in blocks {
                     let mut pre_term = Vec::new();
+                    let mut term_events: Vec<WpEvent> = Vec::new();
+                    let mut term_path: Vec<WpStep> = Vec::new();
                     let new_term = match b.term {
                         SirCfgTerm::Branch {
                             cond,
@@ -475,8 +768,11 @@ fn inline_in_stmts(
                                 expr_callees,
                                 block_callees,
                                 func_param_slots,
+                                callee_snaps,
                                 &mut pre_term,
-                                count,
+                                &mut term_events,
+                                &mut term_path,
+                                WpRoot::Main,
                             );
                             SirCfgTerm::Branch {
                                 cond: nc,
@@ -492,13 +788,17 @@ fn inline_in_stmts(
                                 expr_callees,
                                 block_callees,
                                 func_param_slots,
+                                callee_snaps,
                                 &mut pre_term,
-                                count,
+                                &mut term_events,
+                                &mut term_path,
+                                WpRoot::Main,
                             );
                             SirCfgTerm::Return(Some(ne))
                         }
                         other_t => other_t,
                     };
+                    *count += term_events.len();
                     let mut new_stmts = inline_in_stmts(
                         b.stmts,
                         caller_name,
@@ -506,6 +806,9 @@ fn inline_in_stmts(
                         expr_callees,
                         block_callees,
                         func_param_slots,
+                        callee_snaps,
+                        report,
+                        func_ctx,
                         count,
                     );
                     new_stmts.append(&mut pre_term);
@@ -534,29 +837,40 @@ fn inline_in_expr(
     expr_callees: &HashMap<String, (Vec<(usize,Type)>, SirExpr)>,
     block_callees: &HashMap<String, (Vec<(usize, LocalSlot)>, Vec<(usize, SirExpr)>, SirExpr)>,
     func_param_slots: &HashMap<String, Vec<usize>>,
+    callee_snaps: &HashMap<String, SirFunc>,
     prelude: &mut Vec<SirStmt>,
-    count: &mut usize,
+    events: &mut Vec<WpEvent>,
+    path: &mut Vec<WpStep>,
+    root: WpRoot,
 ) -> SirExpr {
     match expr {
         SirExpr::Call { func_name, args } if func_name != caller_name => {
-            let args: Vec<SirExpr> = args
-                .into_iter()
-                .map(|a| {
-                    inline_in_expr(
-                        a,
-                        caller_name,
-                        caller_locals,
-                        expr_callees,
-                        block_callees,
-                        func_param_slots,
-                        prelude,
-                        count,
-                    )
-                })
-                .collect();
+            let mut new_args: Vec<SirExpr> = Vec::with_capacity(args.len());
+            for (i, a) in args.into_iter().enumerate() {
+                path.push(WpStep::CallArg(i));
+                let na = inline_in_expr(
+                    a,
+                    caller_name,
+                    caller_locals,
+                    expr_callees,
+                    block_callees,
+                    func_param_slots,
+                    callee_snaps,
+                    prelude,
+                    events,
+                    path,
+                    root,
+                );
+                path.pop();
+                new_args.push(na);
+            }
+            let args = new_args;
 
             if let Some((pslots, body_e)) = expr_callees.get(&func_name) {
                 if pslots.len() == args.len() {
+                    if let Some(snap) = callee_snaps.get(&func_name).cloned() {
+                    let locals_base = caller_locals.len();
+                    let seg_start = prelude.len();
                     // Bind non-trivial arguments to fresh caller temporaries so each arg evaluates once!
                     let mut subst: HashMap<usize, SirExpr> = HashMap::new();
                     for ((ps, param_ty), arg_e) in pslots.iter().zip(args.into_iter()) {
@@ -577,14 +891,27 @@ fn inline_in_expr(
                             subst.insert(*ps, SirExpr::Var(tmp));
                         }
                     }
-                    *count += 1;
-                    return subst_slots_expr(body_e.clone(), &subst);
+                    let substituted = subst_slots_expr(body_e.clone(), &subst);
+                    events.push(WpEvent {
+                        root,
+                        path: path.clone(),
+                        callee: snap,
+                        seg_start,
+                        seg_end: prelude.len(),
+                        locals_base,
+                        substituted: substituted.clone(),
+                    });
+                    return substituted;
+                    }
                 }
             }
 
             if let Some((callee_locals, lets, ret_e)) = block_callees.get(&func_name) {
                 if let Some(pslots) = func_param_slots.get(&func_name) {
                     if pslots.len() == args.len() {
+                        if let Some(snap) = callee_snaps.get(&func_name).cloned() {
+                        let locals_base = caller_locals.len();
+                        let seg_start = prelude.len();
                         let mut slot_map: HashMap<usize, SirExpr> = HashMap::new();
                         for (&ps, arg_e) in pslots.iter().zip(args.into_iter()) {
                             if matches!(
@@ -631,8 +958,18 @@ fn inline_in_expr(
                             });
                             slot_map.insert(*old_slot, SirExpr::Var(new_slot));
                         }
-                        *count += 1;
-                        return subst_slots_expr(ret_e.clone(), &slot_map);
+                        let substituted = subst_slots_expr(ret_e.clone(), &slot_map);
+                        events.push(WpEvent {
+                            root,
+                            path: path.clone(),
+                            callee: snap,
+                            seg_start,
+                            seg_end: prelude.len(),
+                            locals_base,
+                            substituted: substituted.clone(),
+                        });
+                        return substituted;
+                        }
                     }
                 }
             }
@@ -656,6 +993,7 @@ fn inline_in_expr(
                     rhs_iv,
                 };
             }
+            path.push(WpStep::L);
             let nl = inline_in_expr(
                 *lhs,
                 caller_name,
@@ -663,9 +1001,14 @@ fn inline_in_expr(
                 expr_callees,
                 block_callees,
                 func_param_slots,
+                callee_snaps,
                 prelude,
-                count,
+                events,
+                path,
+                root,
             );
+            path.pop();
+            path.push(WpStep::R);
             let nr = inline_in_expr(
                 *rhs,
                 caller_name,
@@ -673,9 +1016,13 @@ fn inline_in_expr(
                 expr_callees,
                 block_callees,
                 func_param_slots,
+                callee_snaps,
                 prelude,
-                count,
+                events,
+                path,
+                root,
             );
+            path.pop();
             SirExpr::Binary {
                 op,
                 lhs: Box::new(nl),
@@ -690,6 +1037,7 @@ fn inline_in_expr(
             rhs,
             fast_math,
         } => {
+            path.push(WpStep::L);
             let nl = inline_in_expr(
                 *lhs,
                 caller_name,
@@ -697,9 +1045,14 @@ fn inline_in_expr(
                 expr_callees,
                 block_callees,
                 func_param_slots,
+                callee_snaps,
                 prelude,
-                count,
+                events,
+                path,
+                root,
             );
+            path.pop();
+            path.push(WpStep::R);
             let nr = inline_in_expr(
                 *rhs,
                 caller_name,
@@ -707,9 +1060,13 @@ fn inline_in_expr(
                 expr_callees,
                 block_callees,
                 func_param_slots,
+                callee_snaps,
                 prelude,
-                count,
+                events,
+                path,
+                root,
             );
+            path.pop();
             SirExpr::FloatBin {
                 op,
                 lhs: Box::new(nl),
@@ -717,37 +1074,46 @@ fn inline_in_expr(
                 fast_math,
             }
         }
-        SirExpr::Unary { op, expr: a } => SirExpr::Unary {
-            op,
-            expr: Box::new(inline_in_expr(
+        SirExpr::Unary { op, expr: a } => {
+            path.push(WpStep::Unary);
+            let ne = inline_in_expr(
                 *a,
                 caller_name,
                 caller_locals,
                 expr_callees,
                 block_callees,
                 func_param_slots,
+                callee_snaps,
                 prelude,
-                count,
-            )),
-        },
-        SirExpr::StdCall { func, args } => SirExpr::StdCall {
-            func,
-            args: args
-                .into_iter()
-                .map(|a| {
-                    inline_in_expr(
-                        a,
-                        caller_name,
-                        caller_locals,
-                        expr_callees,
-                        block_callees,
-                        func_param_slots,
-                        prelude,
-                        count,
-                    )
-                })
-                .collect(),
-        },
+                events,
+                path,
+                root,
+            );
+            path.pop();
+            SirExpr::Unary { op, expr: Box::new(ne) }
+        }
+        SirExpr::StdCall { func, args } => {
+            let mut new_args: Vec<SirExpr> = Vec::with_capacity(args.len());
+            for (i, a) in args.into_iter().enumerate() {
+                path.push(WpStep::StdCallArg(i));
+                let na = inline_in_expr(
+                    a,
+                    caller_name,
+                    caller_locals,
+                    expr_callees,
+                    block_callees,
+                    func_param_slots,
+                    callee_snaps,
+                    prelude,
+                    events,
+                    path,
+                    root,
+                );
+                path.pop();
+                new_args.push(na);
+            }
+            SirExpr::StdCall { func, args: new_args }
+        }
         other => other,
     }
 }
