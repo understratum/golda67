@@ -4113,7 +4113,7 @@ pub struct StmtWitness {
 enum StmtRule { LoadForwarding, DeadStoreOverwrite, DeadLocalStore,
     SelfAssignElimination, ConstBranchElimination, BranchlessSelect,
     LetAssignCollapse, DeadUnreadStore, InlineExpansion, SingleUseForward,
-    CopyAlias, GvnAvailable, KernighanPopcnt, FullArrayReduction }
+    CopyAlias, GvnAvailable, KernighanPopcnt, FullArrayReduction, CfgBranchTempFold }
 impl StmtRule {
     fn from_name(name: &str) -> Option<Self> {
         Some(match name {
@@ -4131,6 +4131,7 @@ impl StmtRule {
             "gvn_available" => Self::GvnAvailable,
             "kernighan_popcnt" => Self::KernighanPopcnt,
             "full_array_reduction" => Self::FullArrayReduction,
+            "cfg_branch_temp_fold" => Self::CfgBranchTempFold,
             _ => return None,
         })
     }
@@ -4320,6 +4321,7 @@ pub fn check_stmt_witness(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
         StmtRule::GvnAvailable => check_gvn_available(w, func),
         StmtRule::KernighanPopcnt => check_kernighan_popcnt(w),
         StmtRule::FullArrayReduction => check_full_array_reduction(w, &func.locals),
+        StmtRule::CfgBranchTempFold => check_cfg_branch_temp_fold(w),
     }
 }
 
@@ -6759,6 +6761,409 @@ pub fn admit_full_array_reduction(
     report: &mut crate::ast::SuperoptReport,
 ) -> bool {
     match check_full_array_reduction(w, locals) {
+        WitnessVerdict::Accept => {
+            report.p7_admitted += 1;
+            true
+        }
+        WitnessVerdict::Deny(d) => {
+            match d {
+                WitnessDeny::UnknownRule => report.p7_rejected_unknown_rule += 1,
+                WitnessDeny::PatternMismatch => report.p7_rejected_pattern_mismatch += 1,
+                WitnessDeny::OperandType => report.p7_rejected_operand_type += 1,
+                WitnessDeny::DroppedEffect => report.p7_rejected_dropped_effect += 1,
+                WitnessDeny::DroppedTrap => report.p7_rejected_dropped_trap += 1,
+            }
+            false
+        }
+    }
+}
+
+// --- S21/C11: CFG branch-temp fold ---
+
+/// Read set of an expr for the C11 checker: Var slots plus
+/// base slots (Index/SafeGetOr/FieldLoad), await futures and
+/// RuntimeDivMagic helper slots, recursing through children
+/// (mirrors `ssa_opt::collect_read_slots_expr`).
+fn cf_cfg_expr_reads(e: &SirExpr, out: &mut std::collections::HashSet<usize>) {
+    match e {
+        SirExpr::Var(s) => {
+            out.insert(*s);
+            return;
+        }
+        SirExpr::Await { future_slot } => {
+            out.insert(*future_slot);
+        }
+        SirExpr::Index { base_slot, .. } | SirExpr::SafeGetOr { base_slot, .. } => {
+            out.insert(*base_slot);
+        }
+        SirExpr::FieldLoad { base_slot, .. } => {
+            out.insert(*base_slot);
+        }
+        SirExpr::RuntimeDivMagic { mul_slot, shift_slot, .. } => {
+            out.insert(*mul_slot);
+            out.insert(*shift_slot);
+        }
+        _ => {}
+    }
+    for c in crate::sir_verify::expr_children(e) {
+        cf_cfg_expr_reads(c, out);
+    }
+}
+
+/// Read set of a statement (nested bodies and CFG terms
+/// included) for the C11 checker.
+fn cf_cfg_stmt_reads(s: &SirStmt, out: &mut std::collections::HashSet<usize>) {
+    match s {
+        SirStmt::Let { init, .. } | SirStmt::Assign { val: init, .. } | SirStmt::Expr(init) => {
+            cf_cfg_expr_reads(init, out)
+        }
+        SirStmt::Return(Some(e)) => cf_cfg_expr_reads(e, out),
+        SirStmt::IndexAssign { base_slot, idx, val } => {
+            out.insert(*base_slot);
+            cf_cfg_expr_reads(idx, out);
+            cf_cfg_expr_reads(val, out);
+        }
+        SirStmt::FieldAssign { base_slot, val, .. } => {
+            out.insert(*base_slot);
+            cf_cfg_expr_reads(val, out);
+        }
+        SirStmt::Prefetch { base_slot, idx } => {
+            out.insert(*base_slot);
+            cf_cfg_expr_reads(idx, out);
+        }
+        SirStmt::If { cond, then_body, else_body } => {
+            cf_cfg_expr_reads(cond, out);
+            for x in then_body.iter().chain(else_body) {
+                cf_cfg_stmt_reads(x, out);
+            }
+        }
+        SirStmt::While { cond, body } => {
+            cf_cfg_expr_reads(cond, out);
+            for x in body {
+                cf_cfg_stmt_reads(x, out);
+            }
+        }
+        SirStmt::ForRange { start, end, body, .. } => {
+            cf_cfg_expr_reads(start, out);
+            cf_cfg_expr_reads(end, out);
+            for x in body {
+                cf_cfg_stmt_reads(x, out);
+            }
+        }
+        SirStmt::Switch { scrut, cases, default_body } => {
+            cf_cfg_expr_reads(scrut, out);
+            for (_, cb) in cases {
+                for x in cb {
+                    cf_cfg_stmt_reads(x, out);
+                }
+            }
+            for x in default_body {
+                cf_cfg_stmt_reads(x, out);
+            }
+        }
+        SirStmt::TailCallSelf { args } => {
+            for a in args {
+                cf_cfg_expr_reads(a, out);
+            }
+        }
+        SirStmt::CfgGraph { blocks, .. } => {
+            for b in blocks {
+                for x in &b.stmts {
+                    cf_cfg_stmt_reads(x, out);
+                }
+                match &b.term {
+                    SirCfgTerm::Branch { cond, .. } => cf_cfg_expr_reads(cond, out),
+                    SirCfgTerm::Return(Some(e)) => cf_cfg_expr_reads(e, out),
+                    _ => {}
+                }
+            }
+        }
+        SirStmt::SimdVecLoop { dst_slot, src_a, src_b, .. } => {
+            out.insert(*src_a);
+            if let Some(b) = src_b {
+                out.insert(*b);
+            }
+            let _ = dst_slot;
+        }
+        _ => {}
+    }
+}
+
+/// Write count of a slot inside a statement slice (Let/Assign
+/// targets + ForRange iter slots, nested bodies included --
+/// mirrors `collect_window_slot_writes` kinds with counting).
+fn cf_cfg_write_count(stmts: &[SirStmt], slot: usize) -> usize {
+    let mut n = 0;
+    for s in stmts {
+        match s {
+            SirStmt::Let { slot: t, .. } | SirStmt::Assign { slot: t, .. } if *t == slot => n += 1,
+            SirStmt::Let { .. } | SirStmt::Assign { .. } => {}
+            SirStmt::ForRange { iter_slot, body, .. } => {
+                if *iter_slot == slot {
+                    n += 1;
+                }
+                n += cf_cfg_write_count(body, slot);
+            }
+            SirStmt::If { then_body, else_body, .. } => {
+                n += cf_cfg_write_count(then_body, slot);
+                n += cf_cfg_write_count(else_body, slot);
+            }
+            SirStmt::While { body, .. } => n += cf_cfg_write_count(body, slot),
+            SirStmt::Switch { cases, default_body, .. } => {
+                for (_, cb) in cases {
+                    n += cf_cfg_write_count(cb, slot);
+                }
+                n += cf_cfg_write_count(default_body, slot);
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for b in blocks {
+                    n += cf_cfg_write_count(&b.stmts, slot);
+                }
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
+/// Checker-side mirror of the site's `expr_is_trap_free_pure`
+/// (ssa_opt.rs): literals/Var, unary lift ops, non-trapping
+/// Binary ops, Lea -- everything else (loads, calls, Div/Rem,
+/// Select, ...) is not trap-free-pure. The fold substitutes
+/// the def value into the cond at every Var(tmp) occurrence,
+/// so the value may be evaluated more than once: purity +
+/// trap-freedom make that observationally identical.
+fn cf_cfg_trap_free_pure(e: &SirExpr) -> bool {
+    match e {
+        SirExpr::Int(_) | SirExpr::FloatBits(_) | SirExpr::Bool(_) | SirExpr::StrId(_) | SirExpr::Var(_) => true,
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a) => cf_cfg_trap_free_pure(a),
+        SirExpr::Binary { op, lhs, rhs, .. } => {
+            !matches!(op, BinOp::Div | BinOp::Rem)
+                && cf_cfg_trap_free_pure(lhs)
+                && cf_cfg_trap_free_pure(rhs)
+        }
+        SirExpr::Lea { base, index, .. } => {
+            base.as_ref().is_none_or(|b| cf_cfg_trap_free_pure(b)) && cf_cfg_trap_free_pure(index)
+        }
+        _ => false,
+    }
+}
+
+fn cf_cfg_expr_has_call(e: &SirExpr) -> bool {
+    match e {
+        SirExpr::Call { .. } | SirExpr::StdCall { .. } => true,
+        _ => crate::sir_verify::expr_children(e).any(cf_cfg_expr_has_call),
+    }
+}
+
+/// Checker-side mirror of the site's `subst_var_sentinel_expr`
+/// (ssa_opt.rs), arm for arm: replaces Var(tmp) -- and the
+/// Var(usize::MAX) sentinel the site also rewrites -- with
+/// the def value, descending exactly the node kinds the site
+/// descends; everything else is cloned verbatim.
+fn cf_cfg_subst_expr(e: &SirExpr, tmp: usize, repl: &SirExpr) -> SirExpr {
+    if matches!(e, SirExpr::Var(v) if *v == tmp || *v == usize::MAX) {
+        return repl.clone();
+    }
+    macro_rules! rec {
+        ($x:expr) => {
+            Box::new(cf_cfg_subst_expr($x, tmp, repl))
+        };
+    }
+    macro_rules! recp {
+        ($x:expr) => {
+            cf_cfg_subst_expr($x, tmp, repl)
+        };
+    }
+    match e {
+        SirExpr::Unary { op, expr: a } => SirExpr::Unary { op: *op, expr: rec!(a) },
+        SirExpr::Popcnt(a) => SirExpr::Popcnt(rec!(a)),
+        SirExpr::Tzcnt(a) => SirExpr::Tzcnt(rec!(a)),
+        SirExpr::Lzcnt(a) => SirExpr::Lzcnt(rec!(a)),
+        SirExpr::Bswap(a) => SirExpr::Bswap(rec!(a)),
+        SirExpr::Blsr(a) => SirExpr::Blsr(rec!(a)),
+        SirExpr::Blsi(a) => SirExpr::Blsi(rec!(a)),
+        SirExpr::Abs(a) => SirExpr::Abs(rec!(a)),
+        SirExpr::Index { base_slot, idx: a, elem_size } => SirExpr::Index {
+            base_slot: *base_slot,
+            idx: rec!(a),
+            elem_size: *elem_size,
+        },
+        SirExpr::ArrayRepeat { slot, val: a, len } => {
+            SirExpr::ArrayRepeat { slot: *slot, val: rec!(a), len: *len }
+        }
+        SirExpr::Binary { op, lhs, rhs, lhs_iv, rhs_iv } => SirExpr::Binary {
+            op: *op,
+            lhs: rec!(lhs),
+            rhs: rec!(rhs),
+            lhs_iv: *lhs_iv,
+            rhs_iv: *rhs_iv,
+        },
+        SirExpr::FloatBin { op, lhs, rhs, fast_math } => SirExpr::FloatBin {
+            op: *op,
+            lhs: rec!(lhs),
+            rhs: rec!(rhs),
+            fast_math: *fast_math,
+        },
+        SirExpr::Rotl(a, b) => SirExpr::Rotl(rec!(a), rec!(b)),
+        SirExpr::Rotr(a, b) => SirExpr::Rotr(rec!(a), rec!(b)),
+        SirExpr::AndNot(a, b) => SirExpr::AndNot(rec!(a), rec!(b)),
+        SirExpr::Min(a, b) => SirExpr::Min(rec!(a), rec!(b)),
+        SirExpr::Max(a, b) => SirExpr::Max(rec!(a), rec!(b)),
+        SirExpr::Select { cond: a, then_val: b, else_val: c } => SirExpr::Select {
+            cond: rec!(a),
+            then_val: rec!(b),
+            else_val: rec!(c),
+        },
+        SirExpr::Fma { a, b, c } => SirExpr::Fma { a: rec!(a), b: rec!(b), c: rec!(c) },
+        SirExpr::Clamp(a, b, c) => SirExpr::Clamp(rec!(a), rec!(b), rec!(c)),
+        SirExpr::Call { func_name, args } => SirExpr::Call {
+            func_name: func_name.clone(),
+            args: args.iter().map(|x| recp!(x)).collect(),
+        },
+        SirExpr::StdCall { func, args } => SirExpr::StdCall {
+            func: *func,
+            args: args.iter().map(|x| recp!(x)).collect(),
+        },
+        other => other.clone(),
+    }
+}
+
+/// `cfg_branch_temp_fold` (C11): one block of a `CfgGraph`
+/// ends with `Assign{tmp, val}` and a Branch term whose cond
+/// reads tmp; folding pops the Assign and substitutes val
+/// into the cond (site mutation semantics, mirrored). The
+/// checker builds the expected after-graph itself (only the
+/// target block's trailing Assign popped + cond substituted;
+/// all other blocks/edges/entry identical) and compares
+/// structurally -- a forged after touching any other block
+/// or edge denies. Obligations on the target block: term is
+/// Branch with cond reading tmp; tmp written exactly once
+/// in the block (the trailing def -- any earlier write
+/// denies); val does not read tmp; no prefix statement reads
+/// tmp; val is trap-free-pure (the checker mirrors
+/// `expr_is_trap_free_pure`; calls deny DroppedEffect,
+/// other trapping shapes DroppedTrap); F4 WindowFrame
+/// interference over the window after the def (empty at the
+/// site's trailing-def shape -- implemented generically:
+/// free-slot writes, load-base writes and call kills deny).
+/// Note the site's candidate qualification is whole-function
+/// (tmp never read/written outside these folds); that scan
+/// stays site-side ahead of this per-fold gate -- the checker
+/// verifies each individual fold plus graph-structural
+/// after-equality.
+fn check_cfg_branch_temp_fold(w: &StmtWitness) -> WitnessVerdict {
+    if w.before.len() != 1 || w.after.len() != 1 {
+        return deny(WD::PatternMismatch);
+    }
+    let (SirStmt::CfgGraph { entry: b_entry, blocks: b_blocks },
+         SirStmt::CfgGraph { entry: a_entry, blocks: a_blocks }) = (&w.before[0], &w.after[0])
+    else {
+        return deny(WD::PatternMismatch);
+    };
+    if b_entry != a_entry || b_blocks.len() != a_blocks.len() {
+        return deny(WD::PatternMismatch);
+    }
+    // Locate the target block: the one whose site-mirrored
+    // fold (pop trailing Assign{tmp}, substitute into Branch
+    // cond) produces exactly the after-graph.
+    let mut target: Option<(usize, usize, SirExpr, SirExpr)> = None; // (block, tmp, val, cond)
+    for (i, b) in b_blocks.iter().enumerate() {
+        let Some(SirStmt::Assign { slot: tmp, val }) = b.stmts.last() else {
+            continue;
+        };
+        let SirCfgTerm::Branch { cond, then_bb, else_bb } = &b.term else {
+            continue;
+        };
+        let mut expected_blocks = b_blocks.clone();
+        expected_blocks[i].stmts.pop();
+        expected_blocks[i].term = SirCfgTerm::Branch {
+            cond: cf_cfg_subst_expr(cond, *tmp, val),
+            then_bb: *then_bb,
+            else_bb: *else_bb,
+        };
+        if expected_blocks == *a_blocks {
+            target = Some((i, *tmp, val.clone(), cond.clone()));
+            break;
+        }
+    }
+    let Some((bi, tmp, val, cond)) = target else {
+        return deny(WD::PatternMismatch);
+    };
+    let blk = &b_blocks[bi];
+    let def_pos = blk.stmts.len() - 1;
+    // tmp written exactly once in the block (the trailing def).
+    if cf_cfg_write_count(&blk.stmts, tmp) != 1 {
+        return deny(WD::DroppedEffect);
+    }
+    // The Branch cond must read tmp (the fold's use).
+    let mut cond_reads = std::collections::HashSet::new();
+    cf_cfg_expr_reads(&cond, &mut cond_reads);
+    if !cond_reads.contains(&tmp) {
+        return deny(WD::PatternMismatch);
+    }
+    // val must not read tmp itself.
+    let mut val_reads = std::collections::HashSet::new();
+    cf_cfg_expr_reads(&val, &mut val_reads);
+    if val_reads.contains(&tmp) {
+        return deny(WD::DroppedEffect);
+    }
+    // No prefix statement may read tmp (reads before the def
+    // observe the pre-def value; the site's candidate scan
+    // forbids tmp reads anywhere except the folded conds).
+    let mut prefix_reads = std::collections::HashSet::new();
+    for s in &blk.stmts[..def_pos] {
+        cf_cfg_stmt_reads(s, &mut prefix_reads);
+    }
+    if prefix_reads.contains(&tmp) {
+        return deny(WD::DroppedEffect);
+    }
+    // val is substituted at every Var(tmp) occurrence in the
+    // cond -- it must be trap-free-pure so duplication and
+    // re-evaluation in cond position are unobservable.
+    if !cf_cfg_trap_free_pure(&val) {
+        return deny(if cf_cfg_expr_has_call(&val) {
+            WD::DroppedEffect
+        } else {
+            WD::DroppedTrap
+        });
+    }
+    // F4 interference over the window after the def (empty at
+    // the site's trailing-def shape; kept generic): no writes
+    // to val's free slots in the window, and for load-bearing
+    // vals no mem-base writes / calls killing the read bases.
+    let window = &blk.stmts[def_pos + 1..];
+    let frame = WindowFrame::new(window);
+    if !frame.slot_writes().is_disjoint(&val_reads) {
+        return deny(WD::DroppedEffect);
+    }
+    let mut load_bases = std::collections::HashSet::new();
+    cf_gvn_load_bases(&val, &mut load_bases);
+    if !load_bases.is_empty()
+        && (frame.has_call() || !frame.mem_base_writes().is_disjoint(&load_bases))
+    {
+        return deny(WD::DroppedEffect);
+    }
+    WV::Accept
+}
+
+/// Admission gate for `cfg_branch_temp_fold`: every obligation
+/// is deterministic (exact block/graph shape re-derived), so
+/// deny is hard at ANY policy (admit_gvn_window pattern); the
+/// site applies each fold only post-admission and counts its
+/// ssa_gvn_eliminations per admitted fold.
+pub fn admit_cfg_branch_temp_fold(
+    w: &StmtWitness,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    match check_cfg_branch_temp_fold(w) {
         WitnessVerdict::Accept => {
             report.p7_admitted += 1;
             true
