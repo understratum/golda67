@@ -1245,3 +1245,29 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   координатору до первой правки. Новые числовые дефолты без
   утверждения владельца не вводить (переиспользовать центральные
   константы input_budgets; тестам — малые injected лимиты).
+- 2026-12-28: агент 4 сдал S12 PR #203 (head 5f66115, 5 файлов
+  +320/−2 от 00fa327): C6 egraph stage-1 — admission-гейт
+  admit_egraph_extraction на сайте применения opt_expr: (1)
+  тождество через trust::expr_eq (pub(crate), единственная правка
+  trust.rs) pass-through без капсулы; (2) FMA precondition
+  fma_contraction_permitted — перевывод из SIR: кандидат с новым
+  Fma требует fast_math=true у каждого FloatBin Mul/Add,
+  нарушение = hard deny при любой политике (счётчики не двигаются);
+  (3) F3 expr capsule, политика через report.p7_policy — tiers.rs
+  (frozen, вызывающий :643) не тронут, STOP не понадобился.
+  Координатор сверил ханки: egraph_saturations считается как раньше
+  на deny-пути, fma_contractions только post-admission; пустой
+  ExprCapsuleFrame безопасен — safe_bounded_input есть allowlist
+  (Call/StdCall/строковые формы исключены из сатурации на сайте).
+  Чеки 6/6 pass вживую; PR #203 СМЕРЖЕН (891dc9f). Compile-time
+  дельта (§1.6, A/B медианы compiler_tests): 16.69s → 16.95s
+  (+1.6%, выброс 19.54s — шум песочницы) — принята. Остаток
+  класса C: 12 → 11 (C6 stage-1 закрыт, stage-2 deferred).
+  Замечания-долги координатора в следующий срез: precondition
+  сейчас whole-expression (консервативно, принято как safe
+  direction) и пропускается, если Fma уже есть в исходном
+  выражении, — ужесточить условие (триггер по кандидату) +
+  регрессионный тест both-Fma случая. Следующий срез агента 4:
+  S13 — C5 density (per-segment capsule в superopt density-движке;
+  сначала свежая file:line-карта сайта — номера в дизайне от
+  базы a74a89f и могли уехать; политика через report как в S12).
