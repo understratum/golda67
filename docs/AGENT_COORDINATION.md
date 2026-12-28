@@ -1108,3 +1108,15 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   child_exit, stderr пуст) прямо в ladder-цикл теста на #165,
   перепрогоняет exact; тогда зелёный job = машинное доказательство
   V2=0/42, и инвентарные строки обновляются по run/job. S11 пауза.
+- 2026-12-27: агент 1 закрыл оба PR сам по прецеденту (проверено
+  координатором вживую): #189 page_mapping СМЕРЖЕН (4fbf6cc; 4 точечных
+  ETXTBSY-перезапуска --test-threads=1 все зелёные; cleanup 8d1cc0f,
+  net-diff 8 файлов) и #194 ArgKind hardening СМЕРЖЕН (1fca6ad;
+  NominalStruct/Scalar, E0901 вместо unreachable в sir_lifetime;
+  гейт aa7dfd3: lib 203/0, полный 2573/0 с первого раза, матрица 8/8;
+  net-diff 4 файла — intrinsic_contracts/sir_lifetime/sir_verify
+  в пределах утверждённого ArgKind-дизайна + новый тест). В теле #194
+  дизайн ETXTBSY-хелпера (tests/support/spawn.rs, retry только
+  raw_os_error 26) — backlog-задача агенту 6 после #165. Следующий
+  пакет агента 1: Phase B — следующие группы intrinsic-схем по
+  инвентарю покрытия, positive+negative тесты на группу.
