@@ -278,3 +278,56 @@ hoist, C14 single-use let forwarding, C16 len rematerialization
 B3; C6 stage-2 deferred). Facilities: F2, F3, F5 built (F3
 consumed by C5/C6-stage-1); F4-lite predicate built (C9), full
 F4 witness form unbuilt.
+
+Addendum S14 (C4 closed forms — facility implemented):
+
+The three O(1) collapse nodes (ClosedFormLinearSum,
+ClosedFormSquareSum, ClosedFormXorZeroToN) are admitted only
+through exact identity checkers in src/trust.rs
+(check_closed_form_linear_for_range / _parreduce,
+check_closed_form_square_for_range / _parreduce,
+check_closed_form_xor_for_range), wired at every emission site in
+src/superopt.rs (ForRange linear/square/XOR branches and the two
+ParReduce arms). Each checker re-extracts the summand pattern with
+its own extractor (site extractors are claims, not proof), verifies
+the candidate node's coefficients/bounds against the re-derivation,
+and discharges start <= end from intervals recomputed from
+func.locals declarations + expression structure (node-carried
+lhs_iv/rhs_iv annotations are never read — mis-stamped intervals
+change nothing). The identities are the exact Z-polynomial ones
+(Gauss sum with the finite parity lemma that (s+e-1)(e-s) is even;
+Faulhaber sum of squares with mod-6 divisibility, sites at
+s in {0,1} only; period-4 prefix-XOR table), reduced mod 2^64,
+which is where wrapping loops live. Linear additionally requires
+the codegen-parity domain (span and s+e-1 fit i64): the x86
+codegen computes cnt and s+e-1 in wrapping i64 while the node
+semantics is i128, so outside that domain emission is refused —
+the one place in C4 where checker and codegen domains had to be
+reconciled (probe-verified: Square/XOR codegen is exact on the
+whole i64 range; Linear is exact exactly on the gated domain).
+Undischarged ranges are structural hard-deny at any policy (no
+admit-with-record for exact proof obligations, no ClosedForm node
+emitted); the loop/ParReduce stays and
+closed_form_collapses_denied (new additive SuperoptReport field,
+merged in tiers.rs merge_report next to the density counters)
+records the refusal. Existing collapse counters count
+post-admission. Tests: tests/closed_form_tests.rs (11: discharged/
+undischarged/inverted bounds, mis-stamp discipline, forged
+extraction shapes, coefficient/bound forgery, parity-lemma and
+identity grids, end-to-end boundary pins incl. e = i64::MAX and
+the domain-gate deny near i64::MAX). Latent pre-existing bug
+noted, out of C4 scope: loop_nest panics (subtract overflow) on
+span-overflowing literal ranges before superopt runs. Full
+battery green with zero pin updates; compiler_tests wall median
+13.36s -> 14.25s steady-state (+6.7%, under the 10% escalation
+threshold; part of the delta is previously-collapsed
+variable-bound ParReduce loops now correctly executing as loops).
+
+Class-C remainder after S14: C3 popcnt, C7 inlining, C8 GVN
+scalar steps, C10 array-reduction canonicalize, C11 CFG
+branch-temp fold, C12 block merge, C13 branch-chain load hoist,
+C14 single-use let forwarding, C16 len rematerialization --
+9 items (C1, C2, C4, C5, C6-stage-1, C9 closed; C15 closed inside
+B3; C6 stage-2 deferred). Facilities: F2, F3, F5 built (F3
+consumed by C5/C6-stage-1); F4-lite predicate built (C9), full
+F4 witness form unbuilt.

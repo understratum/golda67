@@ -426,3 +426,30 @@ Residuals (recorded, not gated here):
 - Compile-time: compiler_tests wall median 18.03s -> 17.97s
   (-0.3%, same-session A/B medians of 3; density segments in
   that corpus are few).
+
+Addendum S14 (C4 closed forms): the ClosedForm* whitelist entries
+are now exact-proof obligations, not sampled capsules. Admission
+requires the trust.rs identity checkers to re-derive the summand
+shape with an independent extractor (the superopt site extractors
+extract_linear_in_var / extract_additive_update /
+is_var_squared are claims), match the candidate node's
+coefficients and bounds, and discharge start <= end from
+intervals recomputed out of func.locals + structure; stamped
+lhs_iv/rhs_iv annotations on the surrounding binary are never
+read (mis-stamp pins in closed_form_tests.rs). Undischarged range
+is structural hard-deny at any policy — admit-with-record does
+not apply to exact identities, and no ClosedForm node is emitted
+(loop/ParReduce unchanged); refusals counted in the new additive
+closed_form_collapses_denied counter (post-admission collapse
+counters unchanged). Linear also requires the codegen-parity
+domain (span and s+e-1 fit i64), because the wrapping-i64 x86
+codegen and the i128 node semantics diverge outside it; Square
+and XOR codegen are exact on the full i64 range (empirical
+boundary pins: e = i64::MAX Gauss, 10^9 squares, 10^12 XOR,
+near-i64::MAX domain-gate deny). Residuals (recorded): interval
+soundness for Type::Int locals remains the named section-F1
+stamper obligation (checkers trust declarations as data only);
+loop_nest debug-panics on span-overflowing literal ranges before
+superopt (pre-existing, outside C4). Battery: zero pin updates;
+compiler_tests wall median 13.36s -> 14.25s (+6.7% steady-state,
+under escalation threshold).
