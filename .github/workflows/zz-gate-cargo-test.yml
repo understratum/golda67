@@ -14,19 +14,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
-        shell: bash
+        shell: bash --noprofile --norc {0}
         run: |
           mkdir -p benchmarks/gate_logs
           rustc --version | tee benchmarks/gate_logs/gate_env.txt
           cargo --version | tee -a benchmarks/gate_logs/gate_env.txt
           pip install -q unicorn capstone
       - name: Build golda (release)
-        shell: bash
+        shell: bash --noprofile --norc {0}
         run: |
           cargo build --release --bin golda > benchmarks/gate_logs/build.log 2>&1
           echo "BUILD_RC=$?" >> benchmarks/gate_logs/build.log
       - name: Targeted schema tests (sequential)
-        shell: bash
+        shell: bash --noprofile --norc {0}
         run: |
           : > benchmarks/gate_logs/targeted.log
           for t in fat_ptr_schema_tests sret_ref_schema_tests argkind_hardening_tests str_slice_array_schema_tests; do
@@ -34,23 +34,23 @@ jobs:
             echo "TARGET_${t}_RC=$?" >> benchmarks/gate_logs/targeted.log
           done
       - name: cargo test --release --lib
-        shell: bash
+        shell: bash --noprofile --norc {0}
         run: |
           cargo test --release --lib > benchmarks/gate_logs/cargo_test_lib.log 2>&1
           echo "LIB_RC=$?" >> benchmarks/gate_logs/cargo_test_lib.log
       - name: cargo test --release --test compiler_tests
-        shell: bash
+        shell: bash --noprofile --norc {0}
         run: |
           cargo test --release --test compiler_tests > benchmarks/gate_logs/compiler_tests.log 2>&1
           echo "COMPILER_RC=$?" >> benchmarks/gate_logs/compiler_tests.log
       - name: Full cargo test --release --no-fail-fast
-        shell: bash
+        shell: bash --noprofile --norc {0}
         run: |
           cargo test --release --no-fail-fast > benchmarks/gate_logs/cargo_test_full.log 2>&1
           echo "FULL_RC=$?" >> benchmarks/gate_logs/cargo_test_full.log
       - name: Commit logs back
         if: always()
-        shell: bash
+        shell: bash --noprofile --norc {0}
         run: |
           git config user.name "gate-bot"
           git config user.email "gate-bot@users.noreply.github.com"

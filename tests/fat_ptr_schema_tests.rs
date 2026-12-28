@@ -1,11 +1,15 @@
 #![forbid(unsafe_code)]
 //! P1 Fat slice: `FatPtrRawPtr`, `FatPtrRawLen` (FatPtr -> Int) and `FatPtrMake`
 //! (Int, Int -> Fat) get explicit group schemas (`group_schema`). The verifier
-//! behaviour does not change: the schema operands/result equal `signature()`, and
-//! both members are cross-target and x86-native. These tests pin that contract:
-//! arity, operand kinds, cross-target admission, and x86-64 execution.
+//! behaviour does not change: schema operands/result equal `signature()`, and the
+//! members are cross-target and x86-native. These tests pin that contract: arity,
+//! operand kinds, cross-target admission, and x86-64 execution.
+//!
+//! Fat operands are passed as function parameters (initialized on entry), the same
+//! way `str_slice_array_schema_tests.rs` does it. A bare uninitialized local would be
+//! rejected by the definite-initialization check first and prove nothing about kinds.
 
-use golda::ast::{CompiledProgram, Interval, LocalSlot, OptTier, SirExpr, SirStmt, TargetOs, Type};
+use golda::ast::{CompiledProgram, Interval, LocalSlot, OptTier, SirExpr, SirFunc, SirStmt, TargetOs, Type};
 use golda::cpu::CpuFeatures;
 use golda::stdlib::StdFn;
 
@@ -15,60 +19,70 @@ const FAT: [(&str, StdFn); 3] = [
     ("FatPtrMake", StdFn::FatPtrMake),
 ];
 
-fn base() -> CompiledProgram {
-    golda::compile_to_sir_with_tier("fn main() -> int {\n    return 0\n}\n", OptTier::O0).expect("base program compiles")
+fn int_ty() -> Type {
+    Type::Int(Interval::full_i64())
 }
 
-/// `main` with the given locals and statements in front of `return 0`.
-fn with_body(prefix: Vec<SirStmt>, locals: Vec<LocalSlot>) -> CompiledProgram {
-    let mut p = base();
-    let mut body = prefix;
-    body.push(SirStmt::Return(Some(SirExpr::Int(0))));
-    p.funcs[0].locals = locals;
-    p.funcs[0].body = body;
-    p
+fn slice_ty() -> Type {
+    Type::Slice { elem: Box::new(int_ty()), mutable: false }
 }
 
-fn int_local() -> LocalSlot {
-    LocalSlot { name: "i".into(), ty: Type::Int(Interval::full_i64()), qword_count: 1 }
+fn str_ty() -> Type {
+    Type::Str
 }
 
-fn slice_local() -> LocalSlot {
-    LocalSlot {
-        name: "s".into(),
-        ty: Type::Slice { elem: Box::new(Type::Int(Interval::full_i64())), mutable: false },
-        qword_count: 2,
+/// `main` whose parameters are `params` (parameter `i` is `Var(i)`), with one call
+/// `func(args)` followed by `return 0`.
+fn program(params: Vec<Type>, func: StdFn, args: Vec<SirExpr>) -> CompiledProgram {
+    let mut base = golda::compile_to_sir_with_tier("fn main() -> int {\n    return 0\n}\n", OptTier::O0)
+        .expect("base program compiles");
+    let mut locals = Vec::new();
+    let mut ps = Vec::new();
+    for (i, ty) in params.into_iter().enumerate() {
+        let qword_count = match ty {
+            Type::Slice { .. } | Type::Str => 2,
+            _ => 1,
+        };
+        locals.push(LocalSlot { name: format!("p{i}"), ty: ty.clone(), qword_count });
+        ps.push((format!("p{i}"), ty, i));
     }
-}
-
-fn str_local() -> LocalSlot {
-    LocalSlot { name: "t".into(), ty: Type::Str, qword_count: 2 }
+    base.funcs = vec![SirFunc {
+        name: "main".into(),
+        params: ps,
+        ret_ty: int_ty(),
+        is_pure: false,
+        is_async: false,
+        locals,
+        body: vec![
+            SirStmt::Expr(SirExpr::StdCall { func, args }),
+            SirStmt::Return(Some(SirExpr::Int(0))),
+        ],
+        span: Default::default(),
+    }];
+    base
 }
 
 fn verify(p: &CompiledProgram) -> Result<(), golda::diag::Diagnostic> {
     golda::sir_verify::verify_program(p)
 }
 
-/// A well-typed call of `func`: a fat word for FatPtr operands, ints for Int operands.
-fn good_call(func: StdFn) -> SirStmt {
-    let args = match func {
-        StdFn::FatPtrMake => vec![SirExpr::Int(1), SirExpr::Int(2)],
-        _ => vec![SirExpr::Var(0)],
-    };
-    SirStmt::Expr(SirExpr::StdCall { func, args })
+fn verify_target(p: &CompiledProgram, t: TargetOs) -> Result<(), golda::diag::Diagnostic> {
+    golda::sir_verify::verify_target(p, t)
 }
 
-fn good_locals(func: StdFn) -> Vec<LocalSlot> {
+/// A well-typed call of `func`: a parameter of the FatPtr kind for the readers,
+/// two int literals for `FatPtrMake`.
+fn good(func: StdFn) -> CompiledProgram {
     match func {
-        StdFn::FatPtrMake => vec![],
-        _ => vec![slice_local()],
+        StdFn::FatPtrMake => program(vec![], func, vec![SirExpr::Int(1), SirExpr::Int(2)]),
+        _ => program(vec![slice_ty()], func, vec![SirExpr::Var(0)]),
     }
 }
 
 #[test]
 fn well_typed_calls_verify_for_every_member() {
     for (name, func) in FAT {
-        let p = with_body(vec![good_call(func)], good_locals(func));
+        let p = good(func);
         verify(&p).unwrap_or_else(|e| panic!("{name}: well-typed call rejected: {} ({})", e.title, e.code));
     }
 }
@@ -76,12 +90,9 @@ fn well_typed_calls_verify_for_every_member() {
 #[test]
 fn both_fat_word_readers_accept_str_and_slice_operands() {
     for func in [StdFn::FatPtrRawPtr, StdFn::FatPtrRawLen] {
-        for local in [slice_local(), str_local()] {
-            let p = with_body(
-                vec![SirStmt::Expr(SirExpr::StdCall { func, args: vec![SirExpr::Var(0)] })],
-                vec![local.clone()],
-            );
-            verify(&p).unwrap_or_else(|e| panic!("{func:?} on {:?}: {} ({})", local.ty, e.title, e.code));
+        for ty in [slice_ty(), str_ty()] {
+            let p = program(vec![ty.clone()], func, vec![SirExpr::Var(0)]);
+            verify(&p).unwrap_or_else(|e| panic!("{func:?} on {ty:?}: {} ({})", e.title, e.code));
         }
     }
 }
@@ -92,8 +103,7 @@ fn wrong_arity_is_rejected_for_every_member() {
         let schema = func.group_schema().expect("group member");
         for n in [0usize, schema.operands.len() + 1] {
             let args: Vec<SirExpr> = (0..n).map(|_| SirExpr::Int(1)).collect();
-            let p = with_body(vec![SirStmt::Expr(SirExpr::StdCall { func, args })], vec![]);
-            let e = verify(&p).expect_err(&format!("{name} with {n} args must be rejected"));
+            let e = verify(&program(vec![], func, args)).expect_err(&format!("{name} with {n} args must be rejected"));
             assert_eq!(e.code, "E0901", "{name}/{n}");
             assert!(e.title.contains("arity"), "{name}/{n}: {}", e.title);
         }
@@ -103,52 +113,48 @@ fn wrong_arity_is_rejected_for_every_member() {
 #[test]
 fn fat_word_readers_reject_non_fat_operands() {
     for func in [StdFn::FatPtrRawPtr, StdFn::FatPtrRawLen] {
-        // int literal, bool literal, and an int local: none is a str/slice/ref word.
-        let cases: Vec<(&str, Vec<SirStmt>, Vec<LocalSlot>)> = vec![
-            ("int literal", vec![SirStmt::Expr(SirExpr::StdCall { func, args: vec![SirExpr::Int(1)] })], vec![]),
-            ("bool literal", vec![SirStmt::Expr(SirExpr::StdCall { func, args: vec![SirExpr::Bool(true)] })], vec![]),
-            (
-                "int local",
-                vec![SirStmt::Expr(SirExpr::StdCall { func, args: vec![SirExpr::Var(0)] })],
-                vec![int_local()],
-            ),
+        // An int literal, a bool literal, and an initialized int parameter: none is a
+        // str/slice/ref word.
+        let cases: Vec<(&str, CompiledProgram)> = vec![
+            ("int literal", program(vec![], func, vec![SirExpr::Int(1)])),
+            ("bool literal", program(vec![], func, vec![SirExpr::Bool(true)])),
+            ("int parameter", program(vec![int_ty()], func, vec![SirExpr::Var(0)])),
         ];
-        for (what, prefix, locals) in cases {
-            let e = verify(&with_body(prefix, locals))
-                .expect_err(&format!("{func:?} on {what} must be rejected"));
+        for (what, p) in cases {
+            let e = verify(&p).expect_err(&format!("{func:?} on {what} must be rejected"));
             assert_eq!(e.code, "E0901", "{func:?} on {what}: {}", e.title);
+            assert!(!e.title.contains("before definite initialization"), "{func:?} on {what}: {}", e.title);
         }
     }
 }
 
 #[test]
 fn fat_ptr_make_rejects_non_int_operands() {
-    let cases: Vec<(&str, Vec<SirExpr>, Vec<LocalSlot>)> = vec![
-        ("bool first word", vec![SirExpr::Bool(true), SirExpr::Int(2)], vec![]),
-        ("str local as length", vec![SirExpr::Int(1), SirExpr::Var(0)], vec![str_local()]),
+    let cases: Vec<(&str, CompiledProgram)> = vec![
+        ("bool first word", program(vec![], StdFn::FatPtrMake, vec![SirExpr::Bool(true), SirExpr::Int(2)])),
+        ("str parameter as length", program(vec![str_ty()], StdFn::FatPtrMake, vec![SirExpr::Int(1), SirExpr::Var(0)])),
     ];
-    for (what, args, locals) in cases {
-        let p = with_body(vec![SirStmt::Expr(SirExpr::StdCall { func: StdFn::FatPtrMake, args })], locals);
+    for (what, p) in cases {
         let e = verify(&p).expect_err(&format!("FatPtrMake with {what} must be rejected"));
         assert_eq!(e.code, "E0901", "{what}: {}", e.title);
+        assert!(!e.title.contains("before definite initialization"), "{what}: {}", e.title);
     }
 }
 
 #[test]
 fn fat_members_are_not_cross_target_gaps() {
-    // Both targets have lowering arms for all three members: the member gate must not
-    // report the named "is not implemented" E0902. A page-ABI gate elsewhere is separate.
+    // All three members have AArch64 and RISC-V lowering arms, so the member gate must
+    // not report the named "is not implemented" E0902. Other gates may still apply.
     for target in [TargetOs::LinuxAarch64, TargetOs::LinuxRiscv64] {
         for (name, func) in FAT {
-            let p = with_body(vec![good_call(func)], good_locals(func));
-            if let Err(e) = golda::sir_verify::verify_target(&p, target) {
+            if let Err(e) = verify_target(&good(func), target) {
                 assert!(!e.title.contains("is not implemented"), "{name} on {target:?}: {}", e.title);
             }
         }
     }
 }
 
-// Source programs that build and read fat pointers (slices and strings), with exit codes.
+// Source programs whose slices and strings are fat pointers, with expected exit codes.
 const EXEC: &[(&str, &str, i32)] = &[
     ("SliceLen", "fn main() -> int { let a = [1, 2, 3, 4]\n let s: &[int] = (&a).slice(0, 4)\n return s.len() }", 4),
     ("SliceGet", "fn main() -> int { let a = [5, 6, 7]\n let s: &[int] = (&a).slice(0, 3)\n return s[1] }", 6),
