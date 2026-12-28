@@ -762,6 +762,27 @@ fn try_collapse_for_range(
         // Subcase 1a: `term` is linear in `iter_slot`: `a * i + b` (and does not reference `acc_slot`)!
         if !expr_mentions_slot(&term, *acc_slot) {
             if let Some((a, b)) = extract_linear_in_var(&term, iter_slot) {
+                // C4 identity gate (design §C4): the extractor above
+                // is a claim, not proof. Admission requires the exact
+                // identity checker to re-extract the pattern, verify
+                // the candidate node's coefficients/bounds, and
+                // discharge `start <= end` (+ codegen-parity domain)
+                // from recomputed intervals. Deny is structural:
+                // no node is emitted at any policy.
+                let candidate = SirExpr::ClosedFormLinearSum {
+                    start: Box::new(start.clone()),
+                    end: Box::new(end.clone()),
+                    coeff_a: a,
+                    coeff_b: b,
+                };
+                if crate::trust::check_closed_form_linear_for_range(
+                    val, *acc_slot, iter_slot, start, end, &candidate, func_ctx,
+                )
+                .is_err()
+                {
+                    report.closed_form_collapses_denied += 1;
+                    return None;
+                }
                 report.loops_collapsed_o1 += 1;
                 report.estimated_cycles_saved += 1_000_000;
                 report.notes.push(format!(
@@ -793,15 +814,26 @@ fn try_collapse_for_range(
             if is_var_squared(&term, iter_slot)
                 && matches!(start, SirExpr::Int(0) | SirExpr::Int(1))
             {
+                // C4 identity gate (design §C4): Faulhaber identity
+                // re-verified and range discharged before emission.
+                let candidate = SirExpr::ClosedFormSquareSum {
+                    end: Box::new(end.clone()),
+                };
+                if crate::trust::check_closed_form_square_for_range(
+                    val, *acc_slot, iter_slot, start, end, &candidate, func_ctx,
+                )
+                .is_err()
+                {
+                    report.closed_form_collapses_denied += 1;
+                    return None;
+                }
                 report.loops_collapsed_o1 += 1;
                 report.estimated_cycles_saved += 1_000_000;
                 report.notes.push(
                     "O(1) Faulhaber loop collapse: replaced `for` loop summing `i * i` with closed-form `(n-1)*n*(2n-1)/6`"
                         .to_string(),
                 );
-                let closed = SirExpr::ClosedFormSquareSum {
-                    end: Box::new(end.clone()),
-                };
+                let closed = candidate;
                 return Some(SirStmt::Assign {
                     slot: *acc_slot,
                     val: SirExpr::Binary {
@@ -835,6 +867,19 @@ fn try_collapse_for_range(
             if matches!(t, SirExpr::Var(s) if *s == iter_slot)
                 && matches!(start, SirExpr::Int(0) | SirExpr::Int(1))
             {
+                // C4 identity gate (design §C4): period-4 table and
+                // range re-verified before emission.
+                let candidate = SirExpr::ClosedFormXorZeroToN {
+                    end: Box::new(end.clone()),
+                };
+                if crate::trust::check_closed_form_xor_for_range(
+                    val, *acc_slot, iter_slot, start, end, &candidate, func_ctx,
+                )
+                .is_err()
+                {
+                    report.closed_form_collapses_denied += 1;
+                    return None;
+                }
                 report.loops_collapsed_o1 += 1;
                 report.estimated_cycles_saved += 1_000_000;
                 report.notes.push(
@@ -846,9 +891,7 @@ fn try_collapse_for_range(
                     val: SirExpr::Binary {
                         op: BinOp::BitXor,
                         lhs: Box::new(SirExpr::Var(*acc_slot)),
-                        rhs: Box::new(SirExpr::ClosedFormXorZeroToN {
-                            end: Box::new(end.clone()),
-                        }),
+                        rhs: Box::new(candidate),
                         lhs_iv: Interval::full_i64(),
                         rhs_iv: Interval::full_i64(),
                     },
@@ -1306,6 +1349,23 @@ fn superopt_expr(expr: SirExpr, report: &mut SuperoptReport, func_ctx: &SirFunc)
             // Superoptimize `par_reduce(s..e, init, +, i => a*i + b)` to O(1)!
             if op == ReduceOp::Add {
                 if let Some((ca, cb)) = extract_linear_in_var(&b, iter_slot) {
+                    // C4 identity gate (design §C4): arbitrary
+                    // start/end here — range + codegen-parity domain
+                    // must be discharged from recomputed intervals
+                    // or the collapse is forbidden at any policy.
+                    let candidate = SirExpr::ClosedFormLinearSum {
+                        start: Box::new(s.clone()),
+                        end: Box::new(e.clone()),
+                        coeff_a: ca,
+                        coeff_b: cb,
+                    };
+                    if crate::trust::check_closed_form_linear_parreduce(
+                        &b, iter_slot, &s, &e, &candidate, func_ctx,
+                    )
+                    .is_err()
+                    {
+                        report.closed_form_collapses_denied += 1;
+                    } else {
                     report.loops_collapsed_o1 += 1;
                     report.estimated_cycles_saved += 1_000_000;
                     report.notes.push(format!(
@@ -1327,10 +1387,22 @@ fn superopt_expr(expr: SirExpr, report: &mut SuperoptReport, func_ctx: &SirFunc)
                         },
                         report, func_ctx,
                     );
+                    }
                 }
                 if is_var_squared(&b, iter_slot)
                     && matches!(s, SirExpr::Int(0) | SirExpr::Int(1))
                 {
+                    // C4 identity gate (design §C4).
+                    let candidate = SirExpr::ClosedFormSquareSum {
+                        end: Box::new(e.clone()),
+                    };
+                    if crate::trust::check_closed_form_square_parreduce(
+                        &b, iter_slot, &s, &e, &candidate, func_ctx,
+                    )
+                    .is_err()
+                    {
+                        report.closed_form_collapses_denied += 1;
+                    } else {
                     report.loops_collapsed_o1 += 1;
                     report.estimated_cycles_saved += 1_000_000;
                     report.notes.push(
@@ -1347,6 +1419,7 @@ fn superopt_expr(expr: SirExpr, report: &mut SuperoptReport, func_ctx: &SirFunc)
                         },
                         report, func_ctx,
                     );
+                    }
                 }
             }
 
@@ -3510,6 +3583,172 @@ fn dv_to_expr(
 /// Density-superoptimize a single straight-line pure-integer-arithmetic
 /// segment. Returns the reconstructed statements and any new temporary
 /// locals, or `None` if the segment is not eligible / not improved.
+/// Checker-recomputed segment contract (S13): live-ins are slots read
+/// before being defined inside the segment (order-aware scan of the
+/// ORIGINAL segment — the engine's `collect_free_slots` runs on the
+/// inlined form and is not trusted here); defs are the slots the
+/// segment writes, single-def enforced. `None` on any structural
+/// malformation (non-Let/Assign, non-pure-int init, redefinition).
+fn segment_before_contract(seg: &[SirStmt]) -> Option<(Vec<usize>, Vec<usize>)> {
+    let mut defined: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut live_ins: Vec<usize> = Vec::new();
+    let mut defs: Vec<usize> = Vec::new();
+    for st in seg {
+        let (slot, init) = match st {
+            SirStmt::Let { slot, init } => (*slot, init),
+            SirStmt::Assign { slot, val: init } => (*slot, init),
+            _ => return None,
+        };
+        if !is_pure_int_arith_expr(init) || defined.contains(&slot) {
+            return None;
+        }
+        let mut reads = Vec::new();
+        collect_vars(init, &defined, &mut reads);
+        for r in reads {
+            if !live_ins.contains(&r) {
+                live_ins.push(r);
+            }
+        }
+        defined.insert(slot);
+        defs.push(slot);
+    }
+    live_ins.sort_unstable();
+    defs.sort_unstable();
+    Some((live_ins, defs))
+}
+
+/// Structural candidate checks (S13) — contract violations are HARD
+/// denies under every policy (no capsule counters move), mirroring
+/// the S12 FMA precondition precedent: the candidate must
+///   * consist of Let/Assign with pure-int inits (forms outside the
+///     capsule frame's pure-int world deny, never panic/guess);
+///   * write only before-segment def slots or fresh appended temps
+///     in `[base_local, candidate_locals)` — a write to any other
+///     frame slot is a collision/clobber of a slot the segment
+///     contract does not own;
+///   * (re)define every before-def slot (live-out coverage: a
+///     later-read def the candidate drops would silently go stale);
+///   * read-before-candidate-write only live-in slots of the before
+///     segment (no smuggled frame reads).
+fn density_candidate_structurally_sound(
+    candidate: &[SirStmt],
+    live_ins: &[usize],
+    defs_before: &[usize],
+    base_local: usize,
+    candidate_locals: usize,
+) -> bool {
+    let mut defined: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut defs_cand: Vec<usize> = Vec::new();
+    for st in candidate {
+        let (slot, init) = match st {
+            SirStmt::Let { slot, init } => (*slot, init),
+            SirStmt::Assign { slot, val: init } => (*slot, init),
+            _ => return false,
+        };
+        if !is_pure_int_arith_expr(init) {
+            return false;
+        }
+        if !defs_before.contains(&slot) && !(slot >= base_local && slot < candidate_locals) {
+            return false;
+        }
+        let mut reads = Vec::new();
+        collect_vars(init, &defined, &mut reads);
+        if reads.iter().any(|r| !live_ins.contains(r)) {
+            return false;
+        }
+        if !defs_cand.contains(&slot) {
+            defs_cand.push(slot);
+        }
+        defined.insert(slot);
+    }
+    defs_before.iter().all(|s| defs_cand.contains(s))
+}
+
+/// Per-segment admission for density replacements (S13, design §C5):
+/// the segment is a statement list, so the gate is the region
+/// capsule — before = segment stmts, after = replacement stmts,
+/// live-ins recomputed by the checker (order-aware, above),
+/// live-outs = exactly the segment's defs (a def read later outside
+/// the segment is therefore always in the compared set). The
+/// witness is a synthetic single-function program per side whose
+/// params are the live-ins (definite initialization for the SIR
+/// verifier) and whose locals are sized to `candidate_locals`
+/// (frame slots + appended temps); capsule cases sample the shared
+/// `EXPR_CAPSULE_CORPUS` over the live-in slots. Structural
+/// contract violations hard-deny (see
+/// `density_candidate_structurally_sound`); sampled divergence is
+/// the capsule policy algebra via `admit_capsule` (Legacy applies
+/// with record, Certified keeps the original segment).
+///
+/// Residual: the region capsule is dual-engine — forms the
+/// bytecode VM does not implement verdict inconclusive, so under
+/// Certified such segments refuse until VM coverage lands (the
+/// pre-S13 Legacy behavior is preserved regardless).
+pub fn admit_density_segment(
+    before: &[SirStmt],
+    candidate: &[SirStmt],
+    base_local: usize,
+    candidate_locals: usize,
+    policy: crate::trust::Policy,
+    report: &mut SuperoptReport,
+) -> bool {
+    let Some((live_ins, defs)) = segment_before_contract(before) else {
+        return false;
+    };
+    if !density_candidate_structurally_sound(candidate, &live_ins, &defs, base_local, candidate_locals) {
+        return false;
+    }
+    let params: Vec<(String, Type, usize)> = live_ins
+        .iter()
+        .map(|&s| (format!("s{s}"), Type::Int(Interval::full_i64()), s))
+        .collect();
+    let locals: Vec<LocalSlot> = (0..candidate_locals)
+        .map(|k| LocalSlot { name: format!("__density_s{k}"), ty: Type::Int(Interval::full_i64()), qword_count: 1 })
+        .collect();
+    let mk = |body: &[SirStmt]| crate::ast::CompiledProgram {
+        funcs: vec![SirFunc {
+            name: "density_segment".into(),
+            params: params.clone(),
+            ret_ty: Type::Void,
+            is_pure: false,
+            is_async: false,
+            locals: locals.clone(),
+            body: body.to_vec(),
+            span: crate::span::Span::new(0, 0),
+        }],
+        strings: Vec::new(),
+        structs: Vec::new(),
+        enums: Vec::new(),
+        report: SuperoptReport::default(),
+    };
+    let cases: Vec<crate::trust::RegionCase> = (0..crate::trust::EXPR_CAPSULE_CASES)
+        .map(|case| crate::trust::RegionCase {
+            inputs: live_ins
+                .iter()
+                .enumerate()
+                .map(|(j, _)| {
+                    crate::reference_eval::Value::Int(
+                        crate::trust::EXPR_CAPSULE_CORPUS[(case + j * 7) % crate::trust::EXPR_CAPSULE_CORPUS.len()],
+                    )
+                })
+                .collect(),
+            fuel: crate::trust::EXPR_CAPSULE_FUEL,
+        })
+        .collect();
+    let w = crate::trust::RegionCapsuleWitness {
+        baseline: mk(before),
+        candidate: mk(candidate),
+        function: "density_segment".into(),
+        baseline_range: (0, before.len()),
+        candidate_range: (0, candidate.len()),
+        live_in_slots: live_ins,
+        live_out_slots: defs,
+        cases,
+    };
+    let verdict = crate::trust::check_region_capsule(&w);
+    crate::trust::admit_capsule(&verdict, policy, report)
+}
+
 fn density_superoptimize_segment(
     seg: &[SirStmt],
     base_local: usize,
@@ -3632,6 +3871,13 @@ fn density_superoptimize_segment(
     let original_cost = estimate_stmts_cost(seg);
     let new_cost = estimate_stmts_cost(&new_stmts);
     if new_cost < original_cost {
+        // S13 admission: structural contract + region capsule under
+        // the report policy. Deny (Certified capsule verdict or any
+        // structural violation) keeps the original segment; counters
+        // for density replacements count post-admission only.
+        if !admit_density_segment(seg, &new_stmts, base_local, base_local + new_locals.len(), report.p7_policy, report) {
+            return None;
+        }
         report.density_superoptimized_blocks += 1;
         report.density_instructions_saved += original_cost - new_cost;
         report.notes.push(format!(

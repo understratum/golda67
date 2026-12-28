@@ -11,6 +11,10 @@ use golda::cpu::CpuFeatures;
 use golda::intrinsic_contracts::ArgKind;
 use golda::stdlib::{RefKind, StdFn};
 
+#[path = "support/spawn.rs"]
+mod spawn;
+use spawn::run_executable;
+
 /// One instance per schema row (parameterized members listed for every variant).
 fn instances() -> Vec<(&'static str, StdFn)> {
     vec![
@@ -172,7 +176,7 @@ fn group_members_execute_on_x86_64() {
             let path = dir.join(format!("{}_{tier:?}.bin", name.replace('+', "_").replace('.', "_")));
             std::fs::write(&path, &bin.bytes).unwrap();
             make_executable(&path);
-            let code = run_with_retry(&path);
+            let code = run_executable(&path).code().expect("terminated by signal");
             assert_eq!(code, want, "{name} at {tier:?}");
         }
     }
@@ -182,19 +186,4 @@ fn group_members_execute_on_x86_64() {
 fn make_executable(path: &std::path::Path) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-}
-
-/// ETXTBSY: a concurrent test thread can fork while this binary is still open for
-/// writing. Retry briefly; a failure to spawn is not a codegen result.
-fn run_with_retry(path: &std::path::Path) -> i32 {
-    for attempt in 0..50 {
-        match std::process::Command::new(path).status() {
-            Ok(s) => return s.code().expect("terminated by signal"),
-            Err(e) if e.raw_os_error() == Some(26) && attempt < 49 => {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(e) => panic!("spawn {path:?}: {e}"),
-        }
-    }
-    unreachable!()
 }

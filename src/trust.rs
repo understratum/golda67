@@ -413,7 +413,7 @@ fn eval_stmts(
     Flow::Next
 }
 
-fn eval_expr(
+pub(crate) fn eval_expr(
     e: &SirExpr,
     slots: &mut [InterpVal],
     func_map: &HashMap<&str, &SirFunc>,
@@ -555,9 +555,9 @@ fn eval_expr(
             if e <= s {
                 0
             } else {
-                let cnt = (e - s) as i128;
-                let sum_i = cnt * (i128::from(s) + i128::from(e) - 1) / 2;
-                (sum_i * i128::from(*coeff_a) + cnt * i128::from(*coeff_b)) as i64
+                let cnt = i128::from(e) - i128::from(s);
+                let sum_i = cnt.wrapping_mul(i128::from(s) + i128::from(e) - 1) / 2;
+                sum_i.wrapping_mul(i128::from(*coeff_a)).wrapping_add(cnt.wrapping_mul(i128::from(*coeff_b))) as i64
             }
         }
         SirExpr::ClosedFormSquareSum { end } => {
@@ -566,7 +566,7 @@ fn eval_expr(
                 0
             } else {
                 let n = e as i128;
-                (n * (n - 1) * (2 * n - 1) / 6) as i64
+                (n.wrapping_mul(n - 1).wrapping_mul(2 * n - 1) / 6) as i64
             }
         }
         SirExpr::ClosedFormXorZeroToN { end } => {
@@ -588,7 +588,7 @@ fn eval_expr(
         } => {
             let n = eval_expr(dividend, slots, func_map, strings, stdout, steps);
             let d = eval_expr(divisor, slots, func_map, strings, stdout, steps);
-            if d != 0 { n / d } else { 0 }
+            if d != 0 { n.wrapping_div(d) } else { 0 }
         }
         SirExpr::FloatBin { op, lhs, rhs, .. } => {
             let lf = f64::from_bits(eval_expr(lhs, slots, func_map, strings, stdout, steps) as u64);
@@ -1569,7 +1569,7 @@ use WitnessDeny as WD;
 use WitnessVerdict as WV;
 fn deny(d: WitnessDeny) -> WitnessVerdict { WV::Deny(d) }
 
-fn expr_eq(a: &SirExpr, b: &SirExpr) -> bool {
+pub(crate) fn expr_eq(a: &SirExpr, b: &SirExpr) -> bool {
     match (a, b) {
         (SirExpr::Binary { op: o1, lhs: l1, rhs: r1, .. }, SirExpr::Binary { op: o2, lhs: l2, rhs: r2, .. }) =>
             o1 == o2 && expr_eq(l1, l2) && expr_eq(r1, r2),
@@ -2334,6 +2334,274 @@ pub fn admit_capsule(
     }
 }
 
+/// Frame for the expression-level capsule (design §F3): everything
+/// `trust::eval_expr` needs beyond the two expressions — the callee
+/// table for `Call` resolution and the string pool for `StdCall`
+/// string intrinsics.
+pub struct ExprCapsuleFrame<'a> {
+    pub func_map: HashMap<&'a str, &'a SirFunc>,
+    pub strings: &'a [String],
+}
+
+impl<'a> ExprCapsuleFrame<'a> {
+    pub fn for_program(p: &'a CompiledProgram) -> Self {
+        Self {
+            func_map: p.funcs.iter().map(|f| (f.name.as_str(), f)).collect(),
+            strings: &p.strings,
+        }
+    }
+}
+
+/// Denials for the expression capsule, mirroring `CapsuleDeny`'s algebra:
+/// a hard sampled mismatch vs inconclusive (unsupported form / fuel),
+/// so the policy gate can refuse unknowns under `Certified` exactly
+/// like function/region capsules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExprCapsuleDeny {
+    /// A form `eval_expr` does not implement (`Await`, `StructLit`,
+    /// `ArrayLit`/`ArrayRepeat` outside the slice-allocation position)
+    /// or a `Call` to a function absent from the frame — unknown,
+    /// never guessed.
+    UnsupportedForm,
+    CaseMismatch { case: usize },
+    CaseInconclusive { case: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExprCapsuleVerdict {
+    Accept { agreed: usize },
+    Deny(ExprCapsuleDeny),
+}
+
+/// Sampled cases per expression-capsule check (the "≤k" of design §F3).
+pub const EXPR_CAPSULE_CASES: usize = 32;
+/// Per-case step budget, matching the function capsule's main case.
+pub const EXPR_CAPSULE_FUEL: usize = 50_000;
+
+pub(crate) const EXPR_CAPSULE_CORPUS: [i64; 24] = [
+    0, 1, -1, 2, -2, 3, 7, -8, 16, 63, 64, 100, -100, 255, 4096, 1 << 40,
+    i64::MAX, i64::MIN, i64::MAX - 1, 0x5555_5555_5555_5555, -987_654_321, 123_456_789,
+    0x0BAD_F00D_0BAD_F00D, -(1 << 40),
+];
+
+#[derive(Default)]
+struct ExprScan {
+    max_slot: Option<usize>,
+    scalar_slots: std::collections::HashSet<usize>,
+    array_slots: std::collections::HashSet<usize>,
+    iter_slots: std::collections::HashSet<usize>,
+    unsupported: bool,
+}
+
+impl ExprScan {
+    fn touch(&mut self, s: usize) {
+        self.max_slot = Some(self.max_slot.map_or(s, |m| m.max(s)));
+    }
+    fn scalar(&mut self, s: usize) { self.touch(s); self.scalar_slots.insert(s); }
+    fn array(&mut self, s: usize) { self.touch(s); self.array_slots.insert(s); }
+    fn iter(&mut self, s: usize) { self.touch(s); self.iter_slots.insert(s); }
+}
+
+/// Collect every slot either expression can read (and the array slots
+/// whose final contents count as observations) and flag forms the
+/// capsule oracle does not implement. `slice_ctx` marks the direct
+/// argument of a slice-allocating `StdCall`, the one position where
+/// `eval_expr` evaluates an `ArrayLit`.
+fn scan_expr(e: &SirExpr, frame: &ExprCapsuleFrame, scan: &mut ExprScan, slice_ctx: bool) {
+    match e {
+        SirExpr::Int(_) | SirExpr::FloatBits(_) | SirExpr::Bool(_) | SirExpr::StrId(_) => {}
+        SirExpr::Var(s) => scan.scalar(*s),
+        SirExpr::Unary { expr, .. } => scan_expr(expr, frame, scan, false),
+        SirExpr::Popcnt(a) | SirExpr::Tzcnt(a) | SirExpr::Lzcnt(a) | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a) | SirExpr::Blsi(a) | SirExpr::Abs(a) => scan_expr(a, frame, scan, false),
+        SirExpr::Rotl(a, b) | SirExpr::Rotr(a, b) | SirExpr::Min(a, b) | SirExpr::Max(a, b)
+        | SirExpr::AndNot(a, b) => {
+            scan_expr(a, frame, scan, false);
+            scan_expr(b, frame, scan, false);
+        }
+        SirExpr::Clamp(x, lo, hi) => {
+            scan_expr(x, frame, scan, false);
+            scan_expr(lo, frame, scan, false);
+            scan_expr(hi, frame, scan, false);
+        }
+        SirExpr::Binary { lhs, rhs, .. } | SirExpr::FloatBin { lhs, rhs, .. } => {
+            scan_expr(lhs, frame, scan, false);
+            scan_expr(rhs, frame, scan, false);
+        }
+        SirExpr::Fma { a, b, c } => {
+            scan_expr(a, frame, scan, false);
+            scan_expr(b, frame, scan, false);
+            scan_expr(c, frame, scan, false);
+        }
+        SirExpr::RuntimeDivMagic { dividend, divisor, .. } => {
+            scan_expr(dividend, frame, scan, false);
+            scan_expr(divisor, frame, scan, false);
+        }
+        SirExpr::Lea { base, index, .. } => {
+            if let Some(b) = base { scan_expr(b, frame, scan, false); }
+            scan_expr(index, frame, scan, false);
+        }
+        SirExpr::Select { cond, then_val, else_val } => {
+            scan_expr(cond, frame, scan, false);
+            scan_expr(then_val, frame, scan, false);
+            scan_expr(else_val, frame, scan, false);
+        }
+        SirExpr::ClosedFormLinearSum { start, end, .. } => {
+            scan_expr(start, frame, scan, false);
+            scan_expr(end, frame, scan, false);
+        }
+        SirExpr::ClosedFormSquareSum { end } | SirExpr::ClosedFormXorZeroToN { end } => {
+            scan_expr(end, frame, scan, false);
+        }
+        SirExpr::Index { base_slot, idx, .. } => {
+            scan.array(*base_slot);
+            scan_expr(idx, frame, scan, false);
+        }
+        SirExpr::SafeGetOr { base_slot, idx, fallback, .. } => {
+            scan.array(*base_slot);
+            scan_expr(idx, frame, scan, false);
+            scan_expr(fallback, frame, scan, false);
+        }
+        SirExpr::FieldLoad { base_slot, .. } => scan.array(*base_slot),
+        SirExpr::ArrayLit { elems, .. } => {
+            if !slice_ctx { scan.unsupported = true; }
+            for el in elems { scan_expr(el, frame, scan, false); }
+        }
+        SirExpr::ArrayRepeat { slot, val, .. } => {
+            scan.unsupported = true;
+            scan.array(*slot);
+            scan_expr(val, frame, scan, false);
+        }
+        SirExpr::StructLit { fields, .. } => {
+            scan.unsupported = true;
+            for f in fields { scan_expr(f, frame, scan, false); }
+        }
+        SirExpr::Call { func_name, args } => {
+            if !frame.func_map.contains_key(func_name.as_str()) { scan.unsupported = true; }
+            for a in args { scan_expr(a, frame, scan, false); }
+        }
+        SirExpr::StdCall { func, args } => {
+            let slice_fn = matches!(func, StdFn::SliceFromArray | StdFn::SretBorrow);
+            if slice_fn {
+                if let Some(SirExpr::Var(s)) = args.first() { scan.array(*s); }
+            }
+            for (idx, a) in args.iter().enumerate() {
+                scan_expr(a, frame, scan, slice_fn && idx == 0);
+            }
+        }
+        SirExpr::ParReduce { iter_slot, start, end, init, body_expr, .. } => {
+            scan.iter(*iter_slot);
+            scan_expr(start, frame, scan, false);
+            scan_expr(end, frame, scan, false);
+            scan_expr(init, frame, scan, false);
+            scan_expr(body_expr, frame, scan, false);
+        }
+        SirExpr::Await { .. } => { scan.unsupported = true; }
+    }
+}
+
+fn expr_case_env(scan: &ExprScan, case: usize) -> Vec<InterpVal> {
+    let n = scan.max_slot.map_or(0, |m| m + 1);
+    let mut env = Vec::with_capacity(n);
+    for s in 0..n {
+        if scan.array_slots.contains(&s) {
+            let arr: Vec<i64> = (0..8)
+                .map(|k| EXPR_CAPSULE_CORPUS[(case + s * 3 + k * 5) % EXPR_CAPSULE_CORPUS.len()])
+                .collect();
+            env.push(InterpVal::Array(arr));
+        } else if scan.iter_slots.contains(&s) && !scan.scalar_slots.contains(&s) {
+            env.push(InterpVal::Scalar(0));
+        } else {
+            env.push(InterpVal::Scalar(EXPR_CAPSULE_CORPUS[(case + s * 7) % EXPR_CAPSULE_CORPUS.len()]));
+        }
+    }
+    env
+}
+
+/// Sampled expression equivalence (design §F3): generate
+/// `EXPR_CAPSULE_CASES` slot environments for the free slots of both
+/// expressions, evaluate both through `trust::eval_expr` (the capsule
+/// oracle), and require equal values, equal stdout observations and
+/// equal final contents of every array slot on every case.
+///
+/// Observations are the effects this evaluator can produce: printed
+/// output and writes into array slots (`IndexAssign`-style `StdCall`s,
+/// call sync-backs). Scalar locals are not observable (the reference
+/// oracle's discipline), so e.g. a `ParReduce` iterator slot left dirty
+/// by one side does not deny an otherwise equal closed form. The
+/// interpreter heaps are cleared before each side runs so allocation
+/// ordinals align, exactly as `reference_eval::HeapState` does.
+///
+/// `eval_expr` has no trapping expression forms (division/index are
+/// totalized), so the trap dimension degenerates: fuel exhaustion is
+/// the inconclusive outcome. `Accept` means agreement on all sampled
+/// cases — sampled evidence, like function capsules' `agreed` counts,
+/// at Phase-E trust level, local and per-site at every tier.
+pub fn check_expr_capsule(before: &SirExpr, after: &SirExpr, frame: &ExprCapsuleFrame) -> ExprCapsuleVerdict {
+    use ExprCapsuleDeny as ED;
+    let mut scan = ExprScan::default();
+    scan_expr(before, frame, &mut scan, false);
+    scan_expr(after, frame, &mut scan, false);
+    if scan.unsupported {
+        return ExprCapsuleVerdict::Deny(ED::UnsupportedForm);
+    }
+    let observed: Vec<usize> = scan.array_slots.iter().copied().collect();
+    let mut agreed = 0usize;
+    for case in 0..EXPR_CAPSULE_CASES {
+        let base_env = expr_case_env(&scan, case);
+        let run = |e: &SirExpr| -> (i64, String, Vec<InterpVal>, usize) {
+            let mut slots = base_env.clone();
+            clear_interp_slice_heap();
+            let mut stdout = String::new();
+            let mut steps = EXPR_CAPSULE_FUEL;
+            let v = eval_expr(e, &mut slots, &frame.func_map, frame.strings, &mut stdout, &mut steps);
+            (v, stdout, slots, steps)
+        };
+        let (bv, bout, bslots, bsteps) = run(before);
+        let (av, aout, aslots, asteps) = run(after);
+        // Exhausted budget on either side: the value may be a partial
+        // accumulator, never evidence. (A run that lands exactly on
+        // zero is indistinguishable and also inconclusive — the safe
+        // direction, same as capsule fuel accounting.)
+        if bsteps == 0 || asteps == 0 {
+            return ExprCapsuleVerdict::Deny(ED::CaseInconclusive { case });
+        }
+        let obs_eq = observed.iter().all(|&s| bslots[s] == aslots[s]);
+        if bv == av && bout == aout && obs_eq {
+            agreed += 1;
+        } else {
+            return ExprCapsuleVerdict::Deny(ED::CaseMismatch { case });
+        }
+    }
+    ExprCapsuleVerdict::Accept { agreed }
+}
+
+/// Pure admission gate for an expression-capsule verdict. Same policy
+/// algebra (and counters) as `admit_capsule`: `Accept` admits under
+/// every policy; any `Deny` rejects under `Certified` and
+/// admits-with-record otherwise.
+pub fn admit_expr_capsule(
+    verdict: &ExprCapsuleVerdict,
+    policy: Policy,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    match verdict {
+        ExprCapsuleVerdict::Accept { .. } => {
+            report.p7_capsule_admitted += 1;
+            true
+        }
+        ExprCapsuleVerdict::Deny(_) => {
+            report.p7_capsule_rejected += 1;
+            if policy.is_certified() {
+                false
+            } else {
+                report.p7_capsule_admitted += 1;
+                true
+            }
+        }
+    }
+}
+
 /// Pure admission gate for a statement-level witness (the Slice-1 rules
 /// `load_forwarding` / `dead_store_overwrite` / `dead_local_store`). Same
 /// counter discipline as `admit_rewrite`: `Accept` admits everywhere;
@@ -2971,6 +3239,489 @@ pub fn admit_arraysum_hoist(
 }
 
 
+/// C4 closed-form identity checkers (design §C4): exact,
+/// re-deriving proof obligations for the three O(1) loop-collapse
+/// nodes — NOT sampled capsules. Each checker re-extracts the
+/// pattern from the original IR with its own extractor (the site's
+/// extractor is a claim, never proof), verifies the candidate
+/// node's fields against the re-derived pattern, and discharges
+/// `start <= end` from intervals recomputed from `func.locals` +
+/// structure (node-carried `lhs_iv`/`rhs_iv` annotations are never
+/// read — §F1: annotations are data to re-derive from, and stamper
+/// soundness for `Type::Int` local intervals is the named §F1
+/// obligation). Deny is a proof failure: the collapse is forbidden
+/// at every policy (admit-with-record does not apply to exact
+/// proof obligations) and the loop/ParReduce stays.
+///
+/// Identities embodied (all in ℤ, then reduced mod 2^64 — wrapping
+/// loops agree with ℤ sums mod 2^64 by the ring homomorphism):
+///   * Linear: Σ_{i=s}^{e-1}(a·i+b) = a·(s+e−1)(e−s)/2 + b·(e−s).
+///     Parity lemma: (s+e−1)(e−s) is even — if e−s is odd then s,e
+///     have opposite parity, so s+e−1 is even (finite case split).
+///     The node's i128 evaluation is therefore exact; additionally
+///     the checker restricts to the codegen-exact domain (span and
+///     s+e−1 fit i64) where the wrapping-i64 codegen intermediates
+///     coincide with the i128 node semantics (see
+///     `cf_linear_codegen_domain`).
+///   * Square: Σ_{i=0}^{e−1} i² = e(e−1)(2e−1)/6. Divisibility by 6:
+///     e(e−1) is even and one of e, e−1, 2e−1 is divisible by 3
+///     (finite mod-6 split over e mod 6). Sites only fire for
+///     s ∈ {0, 1}; Σ_{i=1}^{e−1} = Σ_{i=0}^{e−1} since 0² = 0.
+///   * XOR: prefix xor P(n) = n, 1, n+1, 0 for n mod 4 = 0,1,2,3
+///     (period-4 table); the node computes P(e−1) via `(e−1) & 3`;
+///     s ∈ {0, 1} contribute 0 / nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClosedFormDeny {
+    /// Pattern/coefficient/node mismatch against the independent
+    /// re-extraction (including wrong node form or bounds).
+    PatternMismatch,
+    /// `start <= end` (plus, for Linear, the codegen-parity domain)
+    /// not discharged from recomputed intervals or literals.
+    RangeNotDischarged,
+}
+
+const CF_FULL: (i128, i128) = (i64::MIN as i128, i64::MAX as i128);
+
+fn cf_widen(lo: i128, hi: i128) -> (i128, i128) {
+    if lo < CF_FULL.0 || hi > CF_FULL.1 {
+        CF_FULL
+    } else {
+        (lo, hi)
+    }
+}
+
+/// Sound over-approximate interval of an integer expression,
+/// recomputed from `func.locals` declarations + structure. Node
+/// annotations (`lhs_iv`/`rhs_iv`) are deliberately never read.
+fn cf_interval_of(e: &SirExpr, func: &SirFunc, depth: usize) -> (i128, i128) {
+    if depth > 32 {
+        return CF_FULL;
+    }
+    match e {
+        SirExpr::Int(v) => (*v as i128, *v as i128),
+        SirExpr::Bool(b) => {
+            let x = i128::from(*b);
+            (x, x)
+        }
+        SirExpr::Var(s) => match func.locals.get(*s) {
+            Some(l) => match &l.ty {
+                Type::Int(iv) => cf_widen(iv.lo, iv.hi),
+                Type::BitInt { signed: true, bits } if *bits >= 1 && *bits <= 64 => {
+                    let m = 1i128 << (*bits - 1);
+                    (-m, m - 1)
+                }
+                Type::BitInt { signed: false, bits } if *bits >= 1 && *bits <= 64 => {
+                    cf_widen(0, (1i128 << *bits) - 1)
+                }
+                _ => CF_FULL,
+            },
+            None => CF_FULL,
+        },
+        SirExpr::Unary { op, expr } => {
+            let (lo, hi) = cf_interval_of(expr, func, depth + 1);
+            match op {
+                UnaryOp::Neg => cf_widen(-hi, -lo),
+                UnaryOp::BitNot => cf_widen(-hi - 1, -lo - 1),
+                UnaryOp::Not => (0, 1),
+            }
+        }
+        SirExpr::Binary { op, lhs, rhs, .. } => {
+            let (l1, h1) = cf_interval_of(lhs, func, depth + 1);
+            let (l2, h2) = cf_interval_of(rhs, func, depth + 1);
+            match op {
+                BinOp::Add => cf_widen(l1 + l2, h1 + h2),
+                BinOp::Sub => cf_widen(l1 - h2, h1 - l2),
+                BinOp::Mul => {
+                    let p = [l1 * l2, l1 * h2, h1 * l2, h1 * h2];
+                    cf_widen(*p.iter().min().unwrap(), *p.iter().max().unwrap())
+                }
+                BinOp::Shl => {
+                    if l2 == h2 {
+                        let k = (l2 & 63) as u32;
+                        cf_widen(l1 << k, h1 << k)
+                    } else {
+                        CF_FULL
+                    }
+                }
+                BinOp::Shr => {
+                    if l2 == h2 {
+                        let k = (l2 & 63) as u32;
+                        (l1 >> k, h1 >> k)
+                    } else {
+                        CF_FULL
+                    }
+                }
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                | BinOp::And | BinOp::Or => (0, 1),
+                _ => CF_FULL,
+            }
+        }
+        SirExpr::Lea { base, index, scale, disp } => {
+            let (blo, bhi) = base
+                .as_ref()
+                .map_or((0, 0), |b| cf_interval_of(b, func, depth + 1));
+            let (ilo, ihi) = cf_interval_of(index, func, depth + 1);
+            let sc = i128::from(*scale);
+            let (mlo, mhi) = if sc >= 0 { (ilo * sc, ihi * sc) } else { (ihi * sc, ilo * sc) };
+            let d = i128::from(*disp);
+            cf_widen(blo + mlo + d, bhi + mhi + d)
+        }
+        SirExpr::Select { then_val, else_val, .. } => {
+            let (l1, h1) = cf_interval_of(then_val, func, depth + 1);
+            let (l2, h2) = cf_interval_of(else_val, func, depth + 1);
+            (l1.min(l2), h1.max(h2))
+        }
+        _ => CF_FULL,
+    }
+}
+
+fn cf_range_discharged(start: &SirExpr, end: &SirExpr, func: &SirFunc) -> bool {
+    let (_, shi) = cf_interval_of(start, func, 0);
+    let (elo, _) = cf_interval_of(end, func, 0);
+    shi <= elo
+}
+
+/// LinearSum codegen-parity domain: the x86 codegen computes
+/// `cnt = end - start` and `start + end - 1` in wrapping i64
+/// (128-bit product thereafter), while the node semantics
+/// (`eval_expr`) computes both in i128. They coincide exactly
+/// when the span fits a positive i64 and `s + e - 1` fits i64;
+/// outside that domain the checker refuses emission outright.
+fn cf_linear_codegen_domain(start: &SirExpr, end: &SirExpr, func: &SirFunc) -> bool {
+    let (slo, shi) = cf_interval_of(start, func, 0);
+    let (elo, ehi) = cf_interval_of(end, func, 0);
+    ehi - slo <= i64::MAX as i128
+        && slo + elo - 1 >= i64::MIN as i128
+        && shi + ehi - 1 <= i64::MAX as i128
+}
+
+fn cf_mentions(e: &SirExpr, slot: usize) -> bool {
+    let mut stack = vec![e];
+    while let Some(x) = stack.pop() {
+        if matches!(x, SirExpr::Var(s) if *s == slot) {
+            return true;
+        }
+        stack.extend(crate::sir_verify::expr_children(x));
+    }
+    false
+}
+
+fn cf_bin(op: BinOp, l: SirExpr, r: SirExpr) -> SirExpr {
+    SirExpr::Binary {
+        op,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        lhs_iv: crate::ast::Interval::full_i64(),
+        rhs_iv: crate::ast::Interval::full_i64(),
+    }
+}
+
+/// Independent re-derivation of the additive-update shape
+/// `acc + term(i)` (mirrors the site extractor's grammar: direct
+/// and nested Add, Sub-from-acc, and the Lea base/index forms).
+fn cf_extract_additive_term(val: &SirExpr, acc: usize) -> Option<SirExpr> {
+    match val {
+        SirExpr::Binary { op: BinOp::Add, lhs, rhs, .. } => {
+            if matches!(lhs.as_ref(), SirExpr::Var(s) if *s == acc) {
+                Some((**rhs).clone())
+            } else if matches!(rhs.as_ref(), SirExpr::Var(s) if *s == acc) {
+                Some((**lhs).clone())
+            } else if let Some(rem) = cf_extract_additive_term(lhs, acc) {
+                Some(cf_bin(BinOp::Add, rem, (**rhs).clone()))
+            } else {
+                cf_extract_additive_term(rhs, acc)
+                    .map(|rem| cf_bin(BinOp::Add, (**lhs).clone(), rem))
+            }
+        }
+        SirExpr::Binary { op: BinOp::Sub, lhs, rhs, .. } => {
+            if matches!(lhs.as_ref(), SirExpr::Var(s) if *s == acc) {
+                Some(SirExpr::Unary { op: UnaryOp::Neg, expr: rhs.clone() })
+            } else {
+                None
+            }
+        }
+        SirExpr::Lea { base: None, index, scale: 1, disp } => {
+            if matches!(index.as_ref(), SirExpr::Var(s) if *s == acc) {
+                Some(SirExpr::Int(i64::from(*disp)))
+            } else {
+                let rem = cf_extract_additive_term(index, acc)?;
+                if *disp == 0 {
+                    Some(rem)
+                } else {
+                    Some(cf_bin(BinOp::Add, rem, SirExpr::Int(i64::from(*disp))))
+                }
+            }
+        }
+        SirExpr::Lea { base: Some(b), index, scale, disp } => {
+            let scaled = |idx: &SirExpr| {
+                let s = if *scale == 1 {
+                    (*idx).clone()
+                } else {
+                    cf_bin(BinOp::Mul, (*idx).clone(), SirExpr::Int(i64::from(*scale)))
+                };
+                if *disp == 0 {
+                    s
+                } else {
+                    cf_bin(BinOp::Add, s, SirExpr::Int(i64::from(*disp)))
+                }
+            };
+            if matches!(b.as_ref(), SirExpr::Var(s) if *s == acc) {
+                Some(scaled(index))
+            } else if *scale == 1 && matches!(index.as_ref(), SirExpr::Var(s) if *s == acc) {
+                if *disp == 0 {
+                    Some((**b).clone())
+                } else {
+                    Some(cf_bin(BinOp::Add, (**b).clone(), SirExpr::Int(i64::from(*disp))))
+                }
+            } else if let Some(rem) = cf_extract_additive_term(b, acc) {
+                Some(cf_bin(BinOp::Add, rem, scaled(index)))
+            } else if *scale == 1 {
+                cf_extract_additive_term(index, acc).map(|rem| {
+                    let sum = cf_bin(BinOp::Add, (**b).clone(), rem);
+                    if *disp == 0 {
+                        sum
+                    } else {
+                        cf_bin(BinOp::Add, sum, SirExpr::Int(i64::from(*disp)))
+                    }
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Independent re-derivation of `(a, b)` for `a * i + b` over the
+/// site grammar (constants, checked Add/Sub, const-scaled Mul,
+/// const Shl in [0, 62), Lea) — any other shape refuses.
+fn cf_extract_linear(e: &SirExpr, iter: usize) -> Option<(i64, i64)> {
+    match e {
+        SirExpr::Int(c) => Some((0, *c)),
+        SirExpr::Var(s) if *s == iter => Some((1, 0)),
+        SirExpr::Unary { op: UnaryOp::Neg, expr } => {
+            let (a, b) = cf_extract_linear(expr, iter)?;
+            Some((a.checked_neg()?, b.checked_neg()?))
+        }
+        SirExpr::Binary { op: BinOp::Add, lhs, rhs, .. } => {
+            let (a1, b1) = cf_extract_linear(lhs, iter)?;
+            let (a2, b2) = cf_extract_linear(rhs, iter)?;
+            Some((a1.checked_add(a2)?, b1.checked_add(b2)?))
+        }
+        SirExpr::Binary { op: BinOp::Sub, lhs, rhs, .. } => {
+            let (a1, b1) = cf_extract_linear(lhs, iter)?;
+            let (a2, b2) = cf_extract_linear(rhs, iter)?;
+            Some((a1.checked_sub(a2)?, b1.checked_sub(b2)?))
+        }
+        SirExpr::Binary { op: BinOp::Mul, lhs, rhs, .. } => {
+            if let SirExpr::Int(k) = lhs.as_ref() {
+                let (a, b) = cf_extract_linear(rhs, iter)?;
+                Some((a.checked_mul(*k)?, b.checked_mul(*k)?))
+            } else if let SirExpr::Int(k) = rhs.as_ref() {
+                let (a, b) = cf_extract_linear(lhs, iter)?;
+                Some((a.checked_mul(*k)?, b.checked_mul(*k)?))
+            } else {
+                None
+            }
+        }
+        SirExpr::Binary { op: BinOp::Shl, lhs, rhs, .. } => {
+            if let SirExpr::Int(sh) = rhs.as_ref() {
+                if (0..62).contains(sh) {
+                    let k = 1i64 << sh;
+                    let (a, b) = cf_extract_linear(lhs, iter)?;
+                    return Some((a.checked_mul(k)?, b.checked_mul(k)?));
+                }
+            }
+            None
+        }
+        SirExpr::Lea { base, index, scale, disp } => {
+            let (a_base, b_base) = match base {
+                Some(be) => cf_extract_linear(be, iter)?,
+                None => (0, 0),
+            };
+            let (a_idx, b_idx) = cf_extract_linear(index, iter)?;
+            let sc = i64::from(*scale);
+            Some((
+                a_base.checked_add(a_idx.checked_mul(sc)?)?,
+                b_base
+                    .checked_add(b_idx.checked_mul(sc)?)?
+                    .checked_add(i64::from(*disp))?,
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn cf_is_var_squared(e: &SirExpr, iter: usize) -> bool {
+    matches!(
+        e,
+        SirExpr::Binary { op: BinOp::Mul, lhs, rhs, .. }
+            if matches!(lhs.as_ref(), SirExpr::Var(s) if *s == iter)
+                && matches!(rhs.as_ref(), SirExpr::Var(s) if *s == iter)
+    )
+}
+
+fn cf_check_linear_core(
+    term: &SirExpr,
+    iter: usize,
+    start: &SirExpr,
+    end: &SirExpr,
+    coeff_a: i64,
+    coeff_b: i64,
+    func: &SirFunc,
+) -> Result<(), ClosedFormDeny> {
+    let (a, b) = cf_extract_linear(term, iter).ok_or(ClosedFormDeny::PatternMismatch)?;
+    if (a, b) != (coeff_a, coeff_b) {
+        return Err(ClosedFormDeny::PatternMismatch);
+    }
+    if !cf_range_discharged(start, end, func) || !cf_linear_codegen_domain(start, end, func) {
+        return Err(ClosedFormDeny::RangeNotDischarged);
+    }
+    Ok(())
+}
+
+fn cf_check_square_core(
+    term: &SirExpr,
+    iter: usize,
+    start: &SirExpr,
+    end: &SirExpr,
+    func: &SirFunc,
+) -> Result<(), ClosedFormDeny> {
+    let start_val = match start {
+        SirExpr::Int(0) => 0i128,
+        SirExpr::Int(1) => 1i128,
+        _ => return Err(ClosedFormDeny::PatternMismatch),
+    };
+    if !cf_is_var_squared(term, iter) {
+        return Err(ClosedFormDeny::PatternMismatch);
+    }
+    let (elo, _) = cf_interval_of(end, func, 0);
+    if elo < start_val {
+        return Err(ClosedFormDeny::RangeNotDischarged);
+    }
+    Ok(())
+}
+
+/// ForRange linear collapse: `val` is the accumulator assignment's
+/// RHS (`acc + term(i)` in some additive shape), `node` the
+/// candidate `ClosedFormLinearSum`. Re-extraction, coefficient
+/// equality, bound identity and range+domain discharge required.
+pub fn check_closed_form_linear_for_range(
+    val: &SirExpr,
+    acc_slot: usize,
+    iter_slot: usize,
+    start: &SirExpr,
+    end: &SirExpr,
+    node: &SirExpr,
+    func: &SirFunc,
+) -> Result<(), ClosedFormDeny> {
+    let (na, nb) = match node {
+        SirExpr::ClosedFormLinearSum { start: ns, end: ne, coeff_a, coeff_b }
+            if expr_eq(ns, start) && expr_eq(ne, end) => (*coeff_a, *coeff_b),
+        _ => return Err(ClosedFormDeny::PatternMismatch),
+    };
+    let term = cf_extract_additive_term(val, acc_slot).ok_or(ClosedFormDeny::PatternMismatch)?;
+    if cf_mentions(&term, acc_slot) {
+        return Err(ClosedFormDeny::PatternMismatch);
+    }
+    cf_check_linear_core(&term, iter_slot, start, end, na, nb, func)
+}
+
+/// ParReduce linear collapse: `body` is the reduction body
+/// expression (the term itself), `node` the candidate node.
+pub fn check_closed_form_linear_parreduce(
+    body: &SirExpr,
+    iter_slot: usize,
+    start: &SirExpr,
+    end: &SirExpr,
+    node: &SirExpr,
+    func: &SirFunc,
+) -> Result<(), ClosedFormDeny> {
+    let (na, nb) = match node {
+        SirExpr::ClosedFormLinearSum { start: ns, end: ne, coeff_a, coeff_b }
+            if expr_eq(ns, start) && expr_eq(ne, end) => (*coeff_a, *coeff_b),
+        _ => return Err(ClosedFormDeny::PatternMismatch),
+    };
+    cf_check_linear_core(body, iter_slot, start, end, na, nb, func)
+}
+
+/// ForRange square collapse (`acc += i*i`, start ∈ {0, 1}).
+pub fn check_closed_form_square_for_range(
+    val: &SirExpr,
+    acc_slot: usize,
+    iter_slot: usize,
+    start: &SirExpr,
+    end: &SirExpr,
+    node: &SirExpr,
+    func: &SirFunc,
+) -> Result<(), ClosedFormDeny> {
+    match node {
+        SirExpr::ClosedFormSquareSum { end: ne } if expr_eq(ne, end) => {}
+        _ => return Err(ClosedFormDeny::PatternMismatch),
+    }
+    let term = cf_extract_additive_term(val, acc_slot).ok_or(ClosedFormDeny::PatternMismatch)?;
+    if cf_mentions(&term, acc_slot) {
+        return Err(ClosedFormDeny::PatternMismatch);
+    }
+    cf_check_square_core(&term, iter_slot, start, end, func)
+}
+
+/// ParReduce square collapse (`i => i*i`, start ∈ {0, 1}).
+pub fn check_closed_form_square_parreduce(
+    body: &SirExpr,
+    iter_slot: usize,
+    start: &SirExpr,
+    end: &SirExpr,
+    node: &SirExpr,
+    func: &SirFunc,
+) -> Result<(), ClosedFormDeny> {
+    match node {
+        SirExpr::ClosedFormSquareSum { end: ne } if expr_eq(ne, end) => {}
+        _ => return Err(ClosedFormDeny::PatternMismatch),
+    }
+    cf_check_square_core(body, iter_slot, start, end, func)
+}
+
+/// ForRange XOR collapse (`acc ^= i`, start ∈ {0, 1}): the node's
+/// period-4 branch form must match the prefix-xor table (embodied
+/// identity above) and the range must discharge.
+pub fn check_closed_form_xor_for_range(
+    val: &SirExpr,
+    acc_slot: usize,
+    iter_slot: usize,
+    start: &SirExpr,
+    end: &SirExpr,
+    node: &SirExpr,
+    func: &SirFunc,
+) -> Result<(), ClosedFormDeny> {
+    match node {
+        SirExpr::ClosedFormXorZeroToN { end: ne } if expr_eq(ne, end) => {}
+        _ => return Err(ClosedFormDeny::PatternMismatch),
+    }
+    let shape_ok = match val {
+        SirExpr::Binary { op: BinOp::BitXor, lhs, rhs, .. } => {
+            (matches!(lhs.as_ref(), SirExpr::Var(s) if *s == acc_slot)
+                && matches!(rhs.as_ref(), SirExpr::Var(s) if *s == iter_slot))
+                || (matches!(rhs.as_ref(), SirExpr::Var(s) if *s == acc_slot)
+                    && matches!(lhs.as_ref(), SirExpr::Var(s) if *s == iter_slot))
+        }
+        _ => false,
+    };
+    if !shape_ok {
+        return Err(ClosedFormDeny::PatternMismatch);
+    }
+    let start_val = match start {
+        SirExpr::Int(0) => 0i128,
+        SirExpr::Int(1) => 1i128,
+        _ => return Err(ClosedFormDeny::PatternMismatch),
+    };
+    let (elo, _) = cf_interval_of(end, func, 0);
+    if elo < start_val {
+        return Err(ClosedFormDeny::RangeNotDischarged);
+    }
+    Ok(())
+}
+
 /// C1 LEA-identity facility (design §C1): one normalizer/checker
 /// for the whole superopt Lea fusion family (x+x, Add-Lea fusions
 /// and disp folds, Sub-Lea cancels/disp, Mul small-const synthesis).
@@ -3262,10 +4013,17 @@ pub fn check_function_capsule(w: &FunctionCapsuleWitness) -> CapsuleVerdict {
         // the tree oracle caps recursion depth (ResourceLimit) and each
         // engine meters fuel at its own rate, so a deeply recursive case
         // can be definitive for one engine and resource-limited for the
-        // other on the *same* program (baseline included). Only two
+        // other on the *same* program (baseline included). Coverage is
+        // the same shape: an engine that does not implement a form
+        // answers Unsupported, which is a capability statement, not a
+        // semantic claim — after F2 the tree oracle covers the class-C
+        // forms (Lea/popcnt family/closed forms/ParReduce) that the
+        // bytecode VM does not implement yet, and reading that gap as
+        // disagreement would hard-fail every program using them (the
+        // pre-F2 verdict for such programs was inconclusive). Only two
         // definitive-but-different records are an engine disagreement.
         let limited = |r: &crate::reference_eval::ExecutionRecord| {
-            matches!(r.outcome, Err(crate::reference_eval::EvalError::ResourceLimit | crate::reference_eval::EvalError::Fuel))
+            matches!(r.outcome, Err(crate::reference_eval::EvalError::ResourceLimit | crate::reference_eval::EvalError::Fuel | crate::reference_eval::EvalError::Unsupported))
         };
         if limited(&b_tree) || limited(&b_vm) || limited(&c_tree) || limited(&c_vm) {
             return CapsuleVerdict::Deny(CD::CaseInconclusive { case: i });

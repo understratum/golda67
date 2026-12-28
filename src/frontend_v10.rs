@@ -34,7 +34,7 @@ impl SinglePassCompiler {
         let mut end = start;
         let mut depth = 0usize;
         loop {
-            let t = self.lexer.peek()?.clone();
+            let t = self.clone_peeked_token_checked()?;
             if depth == 0 && stops.contains(&t.kind) { break; }
             if t.kind == TokenKind::Eof {
                 return Err(Self::mega_error("E0801", "unterminated @fn declaration", t.span));
@@ -90,7 +90,7 @@ impl SinglePassCompiler {
             let mut end = start;
             let mut depth = 0usize;
             loop {
-                let t = self.lexer.peek()?.clone();
+                let t = self.clone_peeked_token_checked()?;
                 if t.kind == TokenKind::Eof || (depth == 0 && (t.had_newline || matches!(t.kind, TokenKind::Semi | TokenKind::RBrace))) { break; }
                 match t.kind {
                     TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,

@@ -19,10 +19,12 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::PathBuf,
-    process::Command,
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
+
+#[path = "support/spawn.rs"]
+mod spawn;
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -118,11 +120,11 @@ fn run_native(art: &golda::BuildArtifact, label: &str, tier: OptTier) {
     let mut perm = fs::metadata(&path).expect("stat native futex v3 binary").permissions();
     perm.set_mode(0o755);
     fs::set_permissions(&path, perm).expect("chmod native futex v3 binary");
-    let mut child = Command::new(&path)
+    let mut command = spawn::executable_command(&path);
+    command
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn native futex v3 program");
+        .stderr(std::process::Stdio::null());
+    let mut child = spawn::spawn_command(&mut command, &path);
     let deadline = Instant::now() + Duration::from_secs(30);
     let status = loop {
         match child.try_wait().expect("poll native futex v3 program") {

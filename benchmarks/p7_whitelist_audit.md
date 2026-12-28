@@ -325,3 +325,131 @@ Residuals (recorded, not gated here):
   the unit pin.
 - Predicate-facility form (no witness fabricated), C9
   precedent; Legacy semantics unchanged everywhere.
+
+## Addendum (S11): F2 oracle parity + F3 expr capsule (facilities, no sites)
+
+F2: `reference_eval` gains the class-C expression forms with
+semantics mirrored from `trust::eval_expr`, pinned by a parity
+grid (32 templates x 300 envs; inconclusive reference results
+make no claim, every comparable case must agree bit-exactly, every
+template must produce comparable cases). Residual: the bytecode
+VM still does not implement these forms, so function capsules on
+programs using them verdict CaseInconclusive (capability
+asymmetry) -- `check_function_capsule` now classifies a lone
+EvalError::Unsupported that way instead of EngineDisagreement
+(F2 fixup). Certified still refuses; Legacy admits-with-record,
+matching pre-F2 outcomes. When the VM gains coverage, capsules
+start accepting on two-engine evidence with no checker change.
+
+F3: `check_expr_capsule` / `admit_expr_capsule` in `src/trust.rs`
+(Phase-E, per-site, all tiers; same counters and policy algebra
+as function/region capsules). Sampled: 32 envs, value + stdout +
+final array contents compared; scalar finals unobservable
+(ParReduce-vs-closed-form accepts); interpreter heaps cleared per
+side (ordinal alignment). Unsupported forms (Await/StructLit/
+standalone ArrayLit/ArrayRepeat, unknown callee) and fuel
+exhaustion are inconclusive denies. No site consumes it yet (C5/
+C6 later); Legacy semantics everywhere unchanged because nothing
+calls it today.
+
+## Addendum (S12): egraph extraction gated (FMA precondition + F3 capsule)
+
+`opt_expr` in src/egraph.rs no longer applies extractions
+unconditionally. `admit_egraph_extraction` runs, in order:
+(1) identity (`trust::expr_eq`, now pub(crate)) -- pass-through,
+no capsule, no counters;
+(2) FMA precondition -- a candidate introducing any Fma node
+requires every FloatBin Mul/Add node in the input pattern to
+carry fast_math=true (`fma_contraction_permitted`, re-derived
+from the SIR; the saturation rule's fast_math match is treated
+as the site's claim and not trusted). Violation hard-denies
+under Legacy and Certified alike: the unfused form stays and no
+p7_capsule counter moves (a hard deny is not a capsule verdict);
+(3) F3 expr capsule via `admit_expr_capsule` on `report.p7_policy`
+(same counters/algebra as function capsules). `egraph_saturations`
+accounting is preserved on the deny path; `fma_contractions`
+counts post-admission contractions only.
+
+Frame note: tiers.rs hands the pass `&mut SirFunc` only (frozen,
+untouched); the capsule frame therefore carries no callees, so a
+Call-bearing candidate would verdict UnsupportedForm (Certified
+deny). In practice unreachable at this site: `safe_bounded_input`
+already excludes Call-containing expressions from saturation, and
+call arguments are gated as their own attempts.
+
+Residuals (recorded, not gated here):
+- Stage-2 justification chains deferred per design; stage-1
+  soundness rests on rule equivalences + sampled capsule as
+  backstop (32 envs), with the FMA precondition removing the one
+  rounding-changing contraction class from sampling's remit.
+- FMA precondition scope is the whole expression being replaced
+  (conservative): an unrelated non-fast_math FloatBin Mul/Add in
+  the same expression also denies a licensed contraction.
+- Capsule under Legacy still applies diverging extractions
+  (admit-with-record) -- unchanged pre-S12 behavior, now counted.
+- Compile-time: compiler_tests wall-clock median 16.69s -> 16.95s
+  (+1.6%, same-session A/B; one 19.54s sandbox outlier in 7 runs).
+
+## Addendum (S13): density segments gated (structural contract + region capsule)
+
+`density_superoptimize_segment` (src/superopt.rs) no longer
+splices replacements unconditionally: on a cheaper candidate it
+calls `admit_density_segment(seg, candidate, base_local,
+base_local + new_locals.len(), report.p7_policy, report)`.
+Checker-recomputed contract: live-ins = order-aware
+read-before-def slots of the original segment (not the engine's
+inlined-form `collect_free_slots`); live-outs = exactly the
+segment defs. Structural violations -- candidate forms outside
+Let/Assign pure-int, writes outside defs U [base_local,
+candidate_locals) (freshness/collision), dropped before-defs
+(live-out coverage), free reads outside live-ins -- hard-deny at
+any policy with no p7_capsule movement (S12 precondition
+precedent). Sampled divergence goes through `check_region_capsule`
+(synthetic witness: params = live-ins for definite-init, locals
+sized to candidate_locals; 32 cases from the shared corpus) and
+`admit_capsule`: Certified keeps the original segment, Legacy
+applies with record. Density's own counters
+(density_superoptimized_blocks / density_instructions_saved)
+count post-admission only. Capsule level is region (not expr)
+because the replaced unit is a statement list; the §F1
+duplicate-model fallback remains rejected.
+
+Residuals (recorded, not gated here):
+- Dual-engine region capsule: forms the bytecode VM does not
+  implement yet (several class-C forms post-F2) verdict
+  inconclusive, so Certified refuses such segments until VM
+  coverage lands. Legacy artifacts byte-identical (battery pins
+  unchanged, zero pin updates in S13).
+- Live-outs compare ALL segment defs (including dead ones):
+  stricter than reads-after intersection; the engine always
+  emits every output, so no false denies observed.
+- Compile-time: compiler_tests wall median 18.03s -> 17.97s
+  (-0.3%, same-session A/B medians of 3; density segments in
+  that corpus are few).
+
+Addendum S14 (C4 closed forms): the ClosedForm* whitelist entries
+are now exact-proof obligations, not sampled capsules. Admission
+requires the trust.rs identity checkers to re-derive the summand
+shape with an independent extractor (the superopt site extractors
+extract_linear_in_var / extract_additive_update /
+is_var_squared are claims), match the candidate node's
+coefficients and bounds, and discharge start <= end from
+intervals recomputed out of func.locals + structure; stamped
+lhs_iv/rhs_iv annotations on the surrounding binary are never
+read (mis-stamp pins in closed_form_tests.rs). Undischarged range
+is structural hard-deny at any policy — admit-with-record does
+not apply to exact identities, and no ClosedForm node is emitted
+(loop/ParReduce unchanged); refusals counted in the new additive
+closed_form_collapses_denied counter (post-admission collapse
+counters unchanged). Linear also requires the codegen-parity
+domain (span and s+e-1 fit i64), because the wrapping-i64 x86
+codegen and the i128 node semantics diverge outside it; Square
+and XOR codegen are exact on the full i64 range (empirical
+boundary pins: e = i64::MAX Gauss, 10^9 squares, 10^12 XOR,
+near-i64::MAX domain-gate deny). Residuals (recorded): interval
+soundness for Type::Int locals remains the named section-F1
+stamper obligation (checkers trust declarations as data only);
+loop_nest debug-panics on span-overflowing literal ranges before
+superopt (pre-existing, outside C4). Battery: zero pin updates;
+compiler_tests wall median 13.36s -> 14.25s (+6.7% steady-state,
+under escalation threshold).

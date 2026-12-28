@@ -607,3 +607,216 @@ fn extraction_preserves_deep_valid_arithmetic_without_inventing_zero() {
         assert_eq!(eval(actual, &args), eval(&input, &args), "seed {seed}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// S12 stage-1 exit gating: FMA precondition (hard deny) + F3 expr capsule
+// admission at the extraction site (`admit_egraph_extraction`).
+// ---------------------------------------------------------------------------
+
+fn fbin_fm(op: BinOp, a: SirExpr, b: SirExpr, fast_math: bool) -> SirExpr {
+    SirExpr::FloatBin { op, lhs: Box::new(a), rhs: Box::new(b), fast_math }
+}
+fn fb(x: f64) -> SirExpr {
+    SirExpr::FloatBits(x.to_bits())
+}
+fn bx(e: SirExpr) -> Box<SirExpr> {
+    Box::new(e)
+}
+fn empty_frame() -> golda::trust::ExprCapsuleFrame<'static> {
+    golda::trust::ExprCapsuleFrame { func_map: std::collections::HashMap::new(), strings: &[] }
+}
+fn counters(report: &SuperoptReport) -> (usize, usize) {
+    (report.p7_capsule_rejected, report.p7_capsule_admitted)
+}
+
+#[test]
+fn fma_precondition_denies_non_fast_math_with_provable_divergence() {
+    use golda::egraph::fma_contraction_permitted;
+
+    // Provable ULP divergence: a = b = 1 + 2^-27, c = -(1 + 2^-26).
+    // Unfused: fl(fl(a*b) + c) = fl((1 + 2^-26) - (1 + 2^-26)) = 0.
+    // Fused:   fl(a*b + c exact) = 2^-54 (the 2^-54 tail survives).
+    let a = 1.0f64 + 2f64.powi(-27);
+    let b = a;
+    let c = -(1.0f64 + 2f64.powi(-26));
+    let unfused = a * b + c;
+    let fused = a.mul_add(b, c);
+    assert_eq!(unfused, 0.0);
+    assert_eq!(fused, 2f64.powi(-54));
+    assert_ne!(unfused.to_bits(), fused.to_bits(), "the contraction must be observably different");
+
+    let mul_false = fbin_fm(BinOp::Add, fbin_fm(BinOp::Mul, fb(a), fb(b), false), fb(c), true);
+    assert!(!fma_contraction_permitted(&mul_false), "Mul without fast_math must deny");
+    let add_false = fbin_fm(BinOp::Add, fbin_fm(BinOp::Mul, fb(a), fb(b), true), fb(c), false);
+    assert!(!fma_contraction_permitted(&add_false), "Add without fast_math must deny");
+    let all_true = fbin_fm(BinOp::Add, fbin_fm(BinOp::Mul, fb(a), fb(b), true), fb(c), true);
+    assert!(fma_contraction_permitted(&all_true), "full fast_math pattern must permit");
+
+    // Non-pattern float ops do not block: only Mul/Add consume the license.
+    let with_div = fbin_fm(BinOp::Add, fbin_fm(BinOp::Mul, fb(a), fb(b), true), fbin_fm(BinOp::Div, fb(c), fb(2.0), false), true);
+    assert!(fma_contraction_permitted(&with_div));
+}
+
+#[test]
+fn admit_extraction_hard_denies_fma_without_fast_math_any_policy() {
+    use golda::egraph::admit_egraph_extraction;
+    use golda::trust::Policy;
+
+    // Vars pattern without fast_math permission -> Fma candidate.
+    // Hard deny under EVERY policy; no capsule counters move.
+    let before = fbin_fm(BinOp::Add, fbin_fm(BinOp::Mul, v(0), v(1), false), v(2), true);
+    let candidate = SirExpr::Fma { a: bx(v(0)), b: bx(v(1)), c: bx(v(2)) };
+    for policy in [Policy::Legacy, Policy::Certified] {
+        let mut report = SuperoptReport::default();
+        assert!(!admit_egraph_extraction(&before, &candidate, &empty_frame(), policy, &mut report),
+            "non-fast_math FMA contraction must hard-deny under {policy:?}");
+        assert_eq!(counters(&report), (0, 0), "hard deny records no capsule counters");
+    }
+
+    // With fast_math permission the precondition passes and the capsule
+    // algebra decides: sampled float-bit envs diverge (case-mismatch),
+    // so Legacy admits-with-record and Certified refuses.
+    let before = fbin_fm(BinOp::Add, fbin_fm(BinOp::Mul, v(0), v(1), true), v(2), true);
+    let mut report = SuperoptReport::default();
+    assert!(admit_egraph_extraction(&before, &candidate, &empty_frame(), Policy::Legacy, &mut report));
+    assert_eq!(counters(&report), (1, 1));
+    let mut report = SuperoptReport::default();
+    assert!(!admit_egraph_extraction(&before, &candidate, &empty_frame(), Policy::Certified, &mut report));
+    assert_eq!(counters(&report), (1, 0));
+}
+
+#[test]
+fn admit_extraction_certified_denies_diverging_candidate() {
+    use golda::egraph::admit_egraph_extraction;
+    use golda::trust::Policy;
+
+    let before = bin(BinOp::Add, v(0), i(1));
+    let diverging = bin(BinOp::Add, v(0), i(2));
+    let mut report = SuperoptReport::default();
+    assert!(!admit_egraph_extraction(&before, &diverging, &empty_frame(), Policy::Certified, &mut report));
+    assert_eq!(counters(&report), (1, 0));
+    let mut report = SuperoptReport::default();
+    assert!(admit_egraph_extraction(&before, &diverging, &empty_frame(), Policy::Legacy, &mut report),
+        "Legacy admits-with-record, as today");
+    assert_eq!(counters(&report), (1, 1));
+
+    // A genuinely equivalent candidate passes the capsule everywhere.
+    let equivalent = bin(BinOp::Add, i(1), v(0));
+    let mut report = SuperoptReport::default();
+    assert!(admit_egraph_extraction(&before, &equivalent, &empty_frame(), Policy::Certified, &mut report));
+    assert_eq!(counters(&report), (0, 1));
+}
+
+#[test]
+fn admit_extraction_identical_passes_through_without_capsule() {
+    use golda::egraph::admit_egraph_extraction;
+    use golda::trust::Policy;
+
+    let before = bin(BinOp::Add, v(0), bin(BinOp::Mul, v(1), i(3)));
+    for policy in [Policy::Legacy, Policy::Certified] {
+        let mut report = SuperoptReport::default();
+        assert!(admit_egraph_extraction(&before, &before.clone(), &empty_frame(), policy, &mut report));
+        assert_eq!(counters(&report), (0, 0), "identical extraction must not run the capsule");
+    }
+    // Identical Fma on both sides: pass-through (no new contraction).
+    let fma = SirExpr::Fma { a: bx(v(0)), b: bx(v(1)), c: bx(v(2)) };
+    let mut report = SuperoptReport::default();
+    assert!(admit_egraph_extraction(&fma, &fma.clone(), &empty_frame(), Policy::Certified, &mut report));
+    assert_eq!(counters(&report), (0, 0));
+}
+
+#[test]
+fn saturate_certified_keeps_unfused_fma_const() {
+    // Site-level pin of the whole gate on the provably-divergent
+    // constants (fast_math=true, so the precondition passes; the
+    // capsule is what refuses under Certified).
+    let a = 1.0f64 + 2f64.powi(-27);
+    let c = -(1.0f64 + 2f64.powi(-26));
+    let cpu = CpuFeatures { fma: true, ..CpuFeatures::baseline() };
+    let mk = || fbin_fm(BinOp::Add, fbin_fm(BinOp::Mul, fb(a), fb(a), true), fb(c), true);
+
+    let mut fun = function("s12_certified", Type::float(), vec![local_float(); 3], vec![SirStmt::Return(Some(mk()))]);
+    let mut report = SuperoptReport::default();
+    report.p7_policy = golda::trust::Policy::Certified;
+    golda::egraph::saturate_function_egraph(&mut fun, &cpu, &mut report);
+    let SirStmt::Return(Some(out)) = &fun.body[0] else { unreachable!() };
+    assert!(!has_node(out, &|e| matches!(e, SirExpr::Fma { .. })), "Certified must keep the unfused form, got {out:?}");
+    assert!(has_node(out, &|e| matches!(e, SirExpr::FloatBin { op: BinOp::Mul, .. })), "original Mul must survive intact");
+    assert_eq!(report.fma_contractions, 0);
+    assert_eq!(counters(&report), (1, 0));
+    assert!(report.egraph_saturations >= 1, "saturation accounting unchanged on deny path");
+
+    // Legacy twin: same program contracts (admit-with-record).
+    let mut fun = function("s12_legacy", Type::float(), vec![local_float(); 3], vec![SirStmt::Return(Some(mk()))]);
+    let mut report = SuperoptReport::default();
+    golda::egraph::saturate_function_egraph(&mut fun, &cpu, &mut report);
+    let SirStmt::Return(Some(out)) = &fun.body[0] else { unreachable!() };
+    assert!(has_node(out, &|e| matches!(e, SirExpr::Fma { .. })), "Legacy must contract, got {out:?}");
+    assert_eq!(report.fma_contractions, 1);
+    assert_eq!(counters(&report), (1, 1));
+}
+
+#[test]
+fn saturate_certified_applies_equivalent_int_extraction() {
+    fn eval(e: &SirExpr, x: i64) -> i64 {
+        match e {
+            SirExpr::Int(n) => *n,
+            SirExpr::Var(_) => x,
+            SirExpr::Binary { op: BinOp::Add, lhs, rhs, .. } => eval(lhs, x).wrapping_add(eval(rhs, x)),
+            SirExpr::Lea { index, scale, disp, .. } => eval(index, x).wrapping_mul(i64::from(*scale)).wrapping_add(i64::from(*disp)),
+            other => panic!("unexpected extracted form {other:?}"),
+        }
+    }
+    let input = bin(BinOp::Add, bin(BinOp::Add, v(0), i(1)), i(2));
+    let mut fun = function("s12_int", Type::int(), vec![local(); 1], vec![SirStmt::Return(Some(input.clone()))]);
+    let mut report = SuperoptReport::default();
+    report.p7_policy = golda::trust::Policy::Certified;
+    golda::egraph::saturate_function_egraph(&mut fun, &CpuFeatures::baseline(), &mut report);
+    let SirStmt::Return(Some(out)) = &fun.body[0] else { unreachable!() };
+    assert!(has_node(out, &|e| matches!(e, SirExpr::Lea { .. })), "equivalent extraction must apply under Certified, got {out:?}");
+    assert_eq!(counters(&report), (0, 1), "capsule accepted on all sampled cases");
+    for x in [-5i64, 0, 1, 41, i64::MAX] {
+        assert_eq!(eval(out, x), eval(&input, x), "extracted form must compute x+3 at {x}");
+    }
+}
+
+#[test]
+fn admit_extraction_fma_precondition_fires_when_before_has_fma() {
+    use golda::egraph::{admit_egraph_extraction, fma_contraction_permitted};
+    use golda::trust::Policy;
+
+    // S12 debt regression: the precondition trigger is candidate-side.
+    // Before already contains a licensed Fma AND a non-fast_math
+    // Mul/Add pattern; the candidate keeps the first Fma and adds a
+    // contraction of the second pattern. The precondition must fire
+    // (hard deny, zero counters) even though an Fma was already present.
+    let before = bin(
+        BinOp::Add,
+        SirExpr::Fma { a: bx(v(0)), b: bx(v(1)), c: bx(v(2)) },
+        fbin_fm(BinOp::Add, fbin_fm(BinOp::Mul, v(3), v(4), false), v(5), true),
+    );
+    assert!(!fma_contraction_permitted(&before));
+    let candidate = bin(
+        BinOp::Add,
+        SirExpr::Fma { a: bx(v(0)), b: bx(v(1)), c: bx(v(2)) },
+        SirExpr::Fma { a: bx(v(3)), b: bx(v(4)), c: bx(v(5)) },
+    );
+    for policy in [Policy::Legacy, Policy::Certified] {
+        let mut report = SuperoptReport::default();
+        assert!(!admit_egraph_extraction(&before, &candidate, &empty_frame(), policy, &mut report),
+            "second contraction on non-fast_math pattern must hard-deny under {policy:?}");
+        assert_eq!(counters(&report), (0, 0));
+    }
+
+    // Control: same shape with the Mul licensed -> precondition passes
+    // and the capsule decides (Legacy admits; counters move).
+    let before_ok = bin(
+        BinOp::Add,
+        SirExpr::Fma { a: bx(v(0)), b: bx(v(1)), c: bx(v(2)) },
+        fbin_fm(BinOp::Add, fbin_fm(BinOp::Mul, v(3), v(4), true), v(5), true),
+    );
+    assert!(fma_contraction_permitted(&before_ok));
+    let mut report = SuperoptReport::default();
+    assert!(admit_egraph_extraction(&before_ok, &candidate, &empty_frame(), Policy::Legacy, &mut report));
+    assert!(report.p7_capsule_admitted >= 1, "capsule must have run and recorded");
+}

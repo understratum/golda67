@@ -178,3 +178,156 @@ closed; C15 closed inside B3). Facilities: F5 landed with C2;
 F4-lite predicate facility landed with C9; the C1 normalizer is
 a standalone predicate facility (no F-number claimed); F2/F3
 and the full F4 witness form remain unbuilt.
+
+## Addendum (S11): F2/F3 facilities built; class-C remainder unchanged
+
+F2 (oracle coverage) is closed: `reference_eval::expression` now
+implements Lea, the popcnt family (Popcnt/Tzcnt/Lzcnt/Bswap/Blsi/
+Blsr/AndNot), Rotl/Rotr/Abs/Min/Max/Clamp, RuntimeDivMagic,
+ClosedForm* and ParReduce with semantics mirrored from the capsule
+oracle `trust::eval_expr` (parity grid: 32 form templates x 300
+deterministic envs + dedicated edges, in `reference_eval`
+`parity_tests`). RuntimeDivMagic's expression meaning is signed
+division (mul/shift slots are the preheader encoding, F5's domain);
+oversized ParReduce ranges refuse with EvalError::Fuel. The grid
+also exposed latent debug panics in both oracles (MIN/-1 division,
+i128 overflows in the closed forms), fixed identically on both
+sides. Follow-up: `check_function_capsule` now reads one engine's
+EvalError::Unsupported as capability asymmetry (inconclusive), not
+engine disagreement -- the bytecode VM does not implement the
+class-C forms yet, and the pre-F2 verdict for such programs was
+inconclusive; Certified still refuses them.
+
+F3 (expr-level capsule) is built: `check_expr_capsule(before,
+after, frame)` in `src/trust.rs` gates a single-expression
+replacement by sampled equivalence through `trust::eval_expr` --
+32 slot envs over both exprs' free slots, equal value/stdout/
+final-array-contents per case, heaps cleared per side so
+allocation ordinals align, `ExprCapsuleVerdict` with the capsule
+policy algebra (`admit_expr_capsule`, same p7_capsule counters).
+No consumers yet: C5 (density, S13) and C6 (egraph extraction,
+S14) wire it per-site later.
+
+Facilities after S11: F2, F3, F5 built; F4-lite predicate built
+(C9), full F4 witness form unbuilt. Class-C remainder unchanged
+at 12 items (facilities do not close class-C items): C3 popcnt,
+C4 closed forms, C5 density, C6 egraph+FMA, C7 inlining, C8 GVN
+scalar steps, C10 array-reduction canonicalize, C11 CFG
+branch-temp fold, C12 block merge, C13 branch-chain load hoist,
+C14 single-use let forwarding, C16 len rematerialization.
+
+## Addendum (S12): C6 stage-1 gated (egraph exit gating); remainder 11
+
+C6 stage-1 is closed: every egraph extraction application passes
+`admit_egraph_extraction` (src/egraph.rs) under `report.p7_policy`
+-- identity pass-through (no capsule, no counters), FMA
+contraction precondition as a hard deny at any policy (every
+FloatBin Mul/Add in the pattern must carry fast_math=true;
+re-derived from the expression, never the rule's claim), then the
+F3 expr capsule with the standard policy algebra on the
+p7_capsule counters. Legacy behavior is preserved modulo the FMA
+hard deny and counter movement; Certified now keeps the original
+expression when an extraction diverges on sampled cases (pinned
+site-level on provably-ULP-divergent FMA constants). The frame is
+empty (no program reaches the pass): Call-bearing candidates
+would verdict UnsupportedForm, currently unreachable because the
+saturation input gate excludes Call-containing expressions.
+
+Stage-2 (justification chains -- per-rule proof past sampled
+equivalence) is explicitly deferred, per design.
+
+Class-C remainder after S12: C3 popcnt, C4 closed forms, C5
+density, C7 inlining, C8 GVN scalar steps, C10 array-reduction
+canonicalize, C11 CFG branch-temp fold, C12 block merge, C13
+branch-chain load hoist, C14 single-use let forwarding, C16 len
+rematerialization -- 11 items (C1, C2, C6-stage-1, C9 closed;
+C15 closed inside B3; C6 stage-2 deferred). Facilities: F2, F3,
+F5 built (F3 now consumed by C6 stage-1); F4-lite predicate built
+(C9), full F4 witness form unbuilt.
+
+## Addendum (S13): C5 density gated per-segment; remainder 10
+
+C5 is closed: every density segment replacement passes
+`admit_density_segment` (src/superopt.rs) at the accept point of
+`density_superoptimize_segment`, under `report.p7_policy`. The
+segment is a statement list, so the gate is the region capsule
+(synthetic single-function witness per side: params = checker-
+recomputed order-aware live-ins, live-outs = exactly the segment
+defs, locals sized to frame + appended temps; 32 sampled cases,
+fuel 50k; `admit_capsule` algebra on the p7_capsule counters).
+Structural contract violations hard-deny at any policy with no
+counter movement (live-out coverage, appended-temp freshness in
+[base_local, candidate_locals), candidate writes confined to
+defs U fresh temps, free reads confined to live-ins, pure-int
+Let/Assign forms only). The duplicate-model fallback was not
+taken. Adversarial pins: shift-semantics drift (x<<64 vs 0)
+refused under Certified / recorded under Legacy, live-out drop,
+temp collision, out-of-frame candidate forms, order-aware
+live-in recomputation (the engine's collect_free_slots is not
+trusted). Residual: VM-uncovered forms verdict inconclusive in
+the dual-engine region capsule (Certified refuses) until VM
+coverage lands; Legacy behavior and artifacts unchanged (full
+battery green with zero pin updates; compiler_tests wall median
+18.03s -> 17.97s).
+
+Class-C remainder after S13: C3 popcnt, C4 closed forms, C7
+inlining, C8 GVN scalar steps, C10 array-reduction canonicalize,
+C11 CFG branch-temp fold, C12 block merge, C13 branch-chain load
+hoist, C14 single-use let forwarding, C16 len rematerialization
+-- 10 items (C1, C2, C5, C6-stage-1, C9 closed; C15 closed inside
+B3; C6 stage-2 deferred). Facilities: F2, F3, F5 built (F3
+consumed by C5/C6-stage-1); F4-lite predicate built (C9), full
+F4 witness form unbuilt.
+
+Addendum S14 (C4 closed forms — facility implemented):
+
+The three O(1) collapse nodes (ClosedFormLinearSum,
+ClosedFormSquareSum, ClosedFormXorZeroToN) are admitted only
+through exact identity checkers in src/trust.rs
+(check_closed_form_linear_for_range / _parreduce,
+check_closed_form_square_for_range / _parreduce,
+check_closed_form_xor_for_range), wired at every emission site in
+src/superopt.rs (ForRange linear/square/XOR branches and the two
+ParReduce arms). Each checker re-extracts the summand pattern with
+its own extractor (site extractors are claims, not proof), verifies
+the candidate node's coefficients/bounds against the re-derivation,
+and discharges start <= end from intervals recomputed from
+func.locals declarations + expression structure (node-carried
+lhs_iv/rhs_iv annotations are never read — mis-stamped intervals
+change nothing). The identities are the exact Z-polynomial ones
+(Gauss sum with the finite parity lemma that (s+e-1)(e-s) is even;
+Faulhaber sum of squares with mod-6 divisibility, sites at
+s in {0,1} only; period-4 prefix-XOR table), reduced mod 2^64,
+which is where wrapping loops live. Linear additionally requires
+the codegen-parity domain (span and s+e-1 fit i64): the x86
+codegen computes cnt and s+e-1 in wrapping i64 while the node
+semantics is i128, so outside that domain emission is refused —
+the one place in C4 where checker and codegen domains had to be
+reconciled (probe-verified: Square/XOR codegen is exact on the
+whole i64 range; Linear is exact exactly on the gated domain).
+Undischarged ranges are structural hard-deny at any policy (no
+admit-with-record for exact proof obligations, no ClosedForm node
+emitted); the loop/ParReduce stays and
+closed_form_collapses_denied (new additive SuperoptReport field,
+merged in tiers.rs merge_report next to the density counters)
+records the refusal. Existing collapse counters count
+post-admission. Tests: tests/closed_form_tests.rs (11: discharged/
+undischarged/inverted bounds, mis-stamp discipline, forged
+extraction shapes, coefficient/bound forgery, parity-lemma and
+identity grids, end-to-end boundary pins incl. e = i64::MAX and
+the domain-gate deny near i64::MAX). Latent pre-existing bug
+noted, out of C4 scope: loop_nest panics (subtract overflow) on
+span-overflowing literal ranges before superopt runs. Full
+battery green with zero pin updates; compiler_tests wall median
+13.36s -> 14.25s steady-state (+6.7%, under the 10% escalation
+threshold; part of the delta is previously-collapsed
+variable-bound ParReduce loops now correctly executing as loops).
+
+Class-C remainder after S14: C3 popcnt, C7 inlining, C8 GVN
+scalar steps, C10 array-reduction canonicalize, C11 CFG
+branch-temp fold, C12 block merge, C13 branch-chain load hoist,
+C14 single-use let forwarding, C16 len rematerialization --
+9 items (C1, C2, C4, C5, C6-stage-1, C9 closed; C15 closed inside
+B3; C6 stage-2 deferred). Facilities: F2, F3, F5 built (F3
+consumed by C5/C6-stage-1); F4-lite predicate built (C9), full
+F4 witness form unbuilt.

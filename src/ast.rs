@@ -883,6 +883,22 @@ impl ComptimeVal {
                         // merely because its values have not been cloned yet.
                         budget.charge_ast_nodes(fields.len())?;
                         budget.charge_allocation(fields.len(), worklist_slot_bytes)?;
+                        // Each field tuple also owns an inline String slot.
+                        // The child traversal has already counted its
+                        // ComptimeVal slot, so add only the remaining tuple
+                        // bytes before reading or cloning any field names.
+                        let extra_field_slot_bytes = std::mem::size_of::<(String, ComptimeVal)>()
+                            .checked_sub(std::mem::size_of::<ComptimeVal>())
+                            .ok_or_else(|| {
+                                BudgetError::overflow("comptime field slot layout overflow")
+                            })?;
+                        let extra_field_bytes = fields.len().checked_mul(extra_field_slot_bytes)
+                            .ok_or_else(|| {
+                                BudgetError::overflow("comptime field slot byte-size overflow")
+                            })?;
+                        total = total.checked_add(extra_field_bytes).ok_or_else(|| {
+                            BudgetError::overflow("comptime field slot byte-size addition overflow")
+                        })?;
                         let mut field_name_bytes = 0usize;
                         for (field_name, _) in fields {
                             field_name_bytes = field_name_bytes.checked_add(field_name.len()).ok_or_else(|| {
@@ -913,6 +929,98 @@ impl ComptimeVal {
         result
     }
 
+    fn clone_string_owned(text: &str) -> Result<String, BudgetError> {
+        let mut cloned = String::new();
+        cloned.try_reserve_exact(text.len()).map_err(|_| {
+            BudgetError::allocation_failed("cannot clone comptime string")
+        })?;
+        cloned.push_str(text);
+        Ok(cloned)
+    }
+
+    /// Clone an already measured graph without charging it again.  Every
+    /// allocation still uses `try_reserve_exact`; the aggregate charge was
+    /// performed by `clone_with_budget` or `repeat_with_budget` beforehand.
+    fn clone_owned(&self) -> Result<Self, BudgetError> {
+        Ok(match self {
+            Self::Int(value) => Self::Int(*value),
+            Self::FloatBits(value) => Self::FloatBits(*value),
+            Self::Bool(value) => Self::Bool(*value),
+            Self::Str(text) => Self::Str(Self::clone_string_owned(text)?),
+            Self::Array(items) => {
+                let mut cloned = Vec::new();
+                cloned.try_reserve_exact(items.len()).map_err(|_| {
+                    BudgetError::allocation_failed("cannot clone comptime array")
+                })?;
+                for item in items {
+                    cloned.push(item.clone_owned()?);
+                }
+                Self::Array(cloned)
+            }
+            Self::Struct(name, fields) => {
+                let name = Self::clone_string_owned(name)?;
+                let mut cloned = Vec::new();
+                cloned.try_reserve_exact(fields.len()).map_err(|_| {
+                    BudgetError::allocation_failed("cannot clone comptime struct")
+                })?;
+                for (field_name, value) in fields {
+                    let field_name = Self::clone_string_owned(field_name)?;
+                    cloned.push((field_name, value.clone_owned()?));
+                }
+                Self::Struct(name, cloned)
+            }
+            Self::Void => Self::Void,
+        })
+    }
+
+    /// Clone a complete owned value only after its graph has been measured and
+    /// charged.  The measurement and clone use the caller's invocation budget;
+    /// no nested value or clone receives a fresh allowance.
+    pub fn clone_with_budget(
+        &self,
+        budget: &InvocationBudget,
+    ) -> Result<Self, BudgetError> {
+        let size = self.checked_allocation_size(budget)?;
+        budget.charge_allocation_bytes(size)?;
+        budget.ensure_ok()?;
+        self.clone_owned().map_err(|error| {
+            budget.record_failure(error.clone());
+            error
+        })
+    }
+
+    /// Materialize `[self; len]` with checked element/byte accounting before
+    /// reserving the vector or cloning any element.  The aggregate charge also
+    /// covers zero-sized values: every element still has a vector slot and
+    /// clone/drop work.
+    pub fn repeat_with_budget(
+        &self,
+        budget: &InvocationBudget,
+        len: usize,
+    ) -> Result<Self, BudgetError> {
+        let value_size = self.checked_allocation_size(budget)?;
+        budget.charge_allocation(len, value_size)?;
+        budget.ensure_ok()?;
+        let mut values = Vec::new();
+        values.try_reserve_exact(len).map_err(|_| {
+            let error = BudgetError::allocation_failed(
+                "cannot reserve repeated comptime array",
+            );
+            budget.record_failure(error.clone());
+            error
+        })?;
+        // Do not use resize(len, self.clone()): that creates an additional
+        // clone before resize and makes the pre-charge miss one whole value.
+        for _ in 0..len {
+            let value = self.clone_owned().map_err(|error| {
+                budget.record_failure(error.clone());
+                error
+            })?;
+            values.push(value);
+        }
+        Ok(Self::Array(values))
+    }
+
     /// Derive a value's type only after charging the complete owned graph.
     /// The iterative worklists and resulting `Type` boxes are charged as they
     /// grow as well; delegating to the legacy infallible traversal would leave
@@ -923,6 +1031,7 @@ impl ComptimeVal {
     ) -> Result<Type, BudgetError> {
         let size = self.checked_allocation_size(budget)?;
         budget.charge_allocation_bytes(size)?;
+        budget.ensure_ok()?;
         self.to_type_impl(Some(budget))
     }
 
@@ -1540,6 +1649,10 @@ pub struct SuperoptReport {
     // Density superoptimization (canonical-form search for loop-free sequences):
     pub density_superoptimized_blocks: usize,
     pub density_instructions_saved: u64,
+    // C4 closed-form identity gate (design §C4, S14 — additive
+    // field): collapses refused at every policy because the exact
+    // identity/range obligation was not discharged.
+    pub closed_form_collapses_denied: usize,
     // Phase-5 across-await superoptimizer:
     pub await_folds: usize,
     pub estimated_cycles_saved: u64,

@@ -3,10 +3,14 @@
 use golda::{ast::{OptTier,TargetOs},cpu::CpuFeatures};
 use std::{fs,path::{Path,PathBuf},sync::OnceLock};
 #[path="support/windows_pe.rs"] mod windows_pe;
+#[path="support/spawn.rs"] mod spawn;
 use windows_pe::*;
 const TIERS:[OptTier;4]=[OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3];
 #[derive(Debug)]
 struct Image{name:String,path:PathBuf,case:String,native:bool,exit:i32,child_exit:i32}
+fn output_in_dir(path:&Path,dir:&Path)->std::process::Output{
+ let mut command=spawn::executable_command(path);command.current_dir(dir);spawn::output_command(&mut command,path)
+}
 fn source(body:&str)->String{format!("fn main()->int{{{body}\nreturn 0}}")}
 fn source_append(body:&str)->String{let append=r#"fn append(dst:&mut[u8],used:int,src:str)->int{let n=len(src);let mut i=0;while i<n{dst[used+i]=u8(str_byte_at(src,i));i=i+1}dst[used+n]=u8(0);return used+n+1}"#;format!("{append}\nfn main()->int{{{body}\nreturn 0}}")}
 fn images()->&'static Vec<Image>{
@@ -134,9 +138,9 @@ return host_run("{CHILD}",(&argv).slice(0,u),0,1,2)"#;
   if cdir.exists(){fs::remove_dir_all(&cdir).unwrap();}fs::create_dir_all(&cdir).unwrap();
   let child_art=golda::compile_source_with_options("fn main()->int{return 0}",TargetOs::WindowsX86_64,CpuFeatures::baseline(),OptTier::O0,None).unwrap();
   fs::write(&child_abs,&child_art.bytes).unwrap();
-  let direct=std::process::Command::new(&child_abs).current_dir(&cdir).output().unwrap();
+  let direct=output_in_dir(&child_abs,&cdir);
   assert_eq!(direct.status.code(),Some(0),"direct child run: stdout={:?} stderr={:?}",String::from_utf8_lossy(&direct.stdout),String::from_utf8_lossy(&direct.stderr));
-  let run=std::process::Command::new(&path).current_dir(&cdir).output().unwrap();
+  let run=output_in_dir(&path,&cdir);
   assert_eq!(run.status.code(),Some(0),"diagnostic host_run raw return as process exit: stdout={:?} stderr={:?}",String::from_utf8_lossy(&run.stdout),String::from_utf8_lossy(&run.stderr));
  }
 }
@@ -183,14 +187,14 @@ fn native_windows_executes_process_images_and_compares_exit_codes(){
   let child_src=format!("fn main()->int{{return {}}}",image.child_exit);
   let child_art=golda::compile_source_with_options(&child_src,TargetOs::WindowsX86_64,CpuFeatures::baseline(),OptTier::O0,None).unwrap();
   let child=dir.join("child.exe");fs::write(&child,&child_art.bytes).unwrap();
-  let v1=std::process::Command::new(&child).current_dir(&dir).output().unwrap();
+  let v1=output_in_dir(&child,&dir);
   println!("WINDOWS_PROCESS_V1 {} exit={:?} stderr_len={}",image.name,v1.status.code(),v1.stderr.len());
   assert_eq!(v1.status.code(),Some(image.child_exit),"V1 {} stdout={:?} stderr={:?}",image.name,String::from_utf8_lossy(&v1.stdout),String::from_utf8_lossy(&v1.stderr));
   assert!(v1.stderr.is_empty(),"V1 {} stderr={:?}",image.name,String::from_utf8_lossy(&v1.stderr));
   let diag_src=ladder_diag_source(&child);
   let diag_art=golda::compile_source_with_options(&diag_src,TargetOs::WindowsX86_64,CpuFeatures::baseline(),ladder_tier(&image.name),None).unwrap();
   let diag=dir.join("diag-ladder.exe");fs::write(&diag,&diag_art.bytes).unwrap();
-  let v2=std::process::Command::new(&diag).current_dir(&dir).output().unwrap();
+  let v2=output_in_dir(&diag,&dir);
   println!("WINDOWS_PROCESS_V2 {} exit={:?} stderr_len={}",image.name,v2.status.code(),v2.stderr.len());
   assert_eq!(v2.status.code(),Some(image.child_exit),"V2 {} stdout={:?} stderr={:?}",image.name,String::from_utf8_lossy(&v2.stdout),String::from_utf8_lossy(&v2.stderr));
   assert!(v2.stderr.is_empty(),"V2 {} stderr={:?}",image.name,String::from_utf8_lossy(&v2.stderr));
@@ -207,9 +211,9 @@ fn native_windows_executes_process_images_and_compares_exit_codes(){
   let child=dir.join("child.exe");fs::write(&child,&child_art.bytes).unwrap();
   // Diagnostic separation: run the child directly first — a failure here
   // means "child does not start", not "host_run cannot find/run it".
-  let child_run=std::process::Command::new(&child).current_dir(&dir).output().unwrap();
+  let child_run=output_in_dir(&child,&dir);
   assert_eq!(child_run.status.code(),Some(image.child_exit),"direct child run {}: stdout={:?} stderr={:?}",image.name,String::from_utf8_lossy(&child_run.stdout),String::from_utf8_lossy(&child_run.stderr));
-  let result=std::process::Command::new(&image.path).current_dir(&dir).output().unwrap();
+  let result=output_in_dir(&image.path,&dir);
   assert_eq!(result.status.code(),Some(image.exit),"{} stdout={:?} stderr={:?}",image.name,String::from_utf8_lossy(&result.stdout),String::from_utf8_lossy(&result.stderr));
   assert!(result.stderr.is_empty(),"{}",image.name);
   println!("WINDOWS_PROCESS_NATIVE_PASS {}",image.name);

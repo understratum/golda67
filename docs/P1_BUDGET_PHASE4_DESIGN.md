@@ -154,3 +154,117 @@ The complete command logs are retained in `/tmp/golda-phase4a-gate-*.log` and
 `/tmp/golda-phase4a-differential-verbatim.log`; the PR body includes the
 verbatim test-output sections.  Existing unrelated compiler warnings were not
 changed by this phase.
+
+## Phase 4b implementation addendum
+
+### Scope and accounting contract
+
+Phase 4b hardens the frontend, owned-value, diagnostic, and compile-time
+regex/allocation paths which were identified after Phase 4a.  It does **not**
+implement or close the R17–R29 optimizer, verifier-helper, cache, memory-oracle,
+legacy-interpreter, or code-generation findings in the inventory above; those
+files remain foreign to this change.  The implementation does not introduce a
+new numeric default or authorize a new phase of whole-program optimization.
+
+The same `InvocationBudget` is shared by nested lexers, speculative parser
+scans, CTFE evaluation, regex compilation/matching/generation, perfect-hash
+construction, and import compilation.  Charges are made before the corresponding
+owned allocation, clone, recursive traversal, or emission.  Resource failures
+are sticky and become the stable `E0905` diagnostic; an ordinary syntax error or
+an optional speculative fallback cannot hide a resource failure.
+
+### Implemented hardening
+
+- `src/ast.rs`: comptime struct field-tuple slots and payload strings are
+  included in checked graph measurement.  Recursive owned cloning and repeat
+  construction use fallible reservations and charge the complete aggregate
+  before cloning, including zero-sized and nested values.
+- `src/lexer.rs`: decoded strings, owned identifiers/intrinsics, normalized
+  floating-point literals, saved cursors, lexer clones, budget-aware token/kind
+  clone APIs, and pending diagnostic clones have pre-allocation accounting.
+  The legacy infallible cursor and token/kind `Clone` APIs remain available;
+  on exhaustion the lexer/cursor compatibility paths poison the shared budget
+  so the next lexer/compiler boundary fails closed.
+- `src/frontend.rs`, `src/frontend_v10.rs`, and
+  `src/frontend_v10_intrinsics.rs`: identified vector growth, SIR argument/load
+  construction, comptime clone/repeat operations,
+  and diagnostic suggestion callers use the checked helpers.  `mega_args`
+  retains the real source span for resource diagnostics.
+- `src/lib.rs`: source/path diagnostic clones and bundled-import output growth
+  are charged before allocation.  File preflight accepts `&Path` and avoids a
+  path clone on an already-rejected invocation.
+- `src/diag.rs`: typo-suggestion DP work and its character/vector allocations
+  are charged before the legacy solver runs.  The unsuffixed suggestion API is
+  retained for compatibility.
+- `src/comptime_mega.rs`: regex shape errors retain their legacy precedence;
+  budgeted compilation charges parser work and owned parser storage.  NFA
+  bounds, lowering, temporary arrays, and dynamic matcher scan batches are
+  charged with checked arithmetic.  Perfect-hash key validation, duplicate
+  comparison, table initialization, and slot/hash work use the shared budget.
+  Dynamic regex helper generation uses a measuring writer which charges each
+  output-string growth before reservation and precharges NFA lowering.
+
+Two older repeat-boundary tests now measure the complete invocation allocation
+boundary rather than assuming that only the repeat payload is charged; lexer
+owned token payloads are part of that invocation total.  No limit was relaxed
+to make those tests pass.
+
+### Compatibility and validation
+
+The legacy regex, suggestion, cursor, and compilation entry points remain
+available.  Valid-program output is unchanged; compatibility is checked by
+byte comparisons rather than only artifact lengths or hashes.
+
+The final focused gates passed with Rust/Cargo 1.88.0:
+
+- `cargo test --test phase3_budget_tests -- --nocapture`: **53 passed, 0 failed**.
+- `cargo test --lib -- --nocapture`: **204 passed, 0 failed**.
+- `cargo test --test compiler_tests -- --nocapture`: **146 passed, 0 failed**.
+- `cargo test --test lexer_tests -- --nocapture`: **3 passed, 0 failed**.
+- `git diff --check`: passed.
+
+The Phase 4b differential used an archived copy of exact baseline
+`d8d3767203bb20751f493912064902a324480c07` (tree
+`308f71399aed82d5d7f9cf370ec0de805fef995a`), with distinct package/library
+names to avoid Cargo package collisions.  It compared complete artifact byte
+vectors and legacy, current, and budgeted regex helper source.  Its verbatim
+result was:
+
+```text
+direct source: 832 bytes identical
+dynamic regex: 4144 bytes identical
+character class: 2760 bytes identical
+comptime regex: 864 bytes identical
+perfect hash: 848 bytes identical
+multi-module: 928 bytes identical
+repeated/cyclic imports: 976 bytes identical
+canonical imports: 976 bytes identical
+repeated equals canonical (baseline): 976 bytes identical
+repeated equals canonical (current): 976 bytes identical
+regex source ^(ab|a)+b$ (baseline/current): 2311 bytes identical
+regex source ^(ab|a)+b$ (legacy/budgeted): 2311 bytes identical
+regex source ^(ab|a)+b$ (baseline/budgeted): 2311 bytes identical
+regex source ^[a-zA-Z_][a-zA-Z_0-9]*$ (baseline/current): 1396 bytes identical
+regex source ^[a-zA-Z_][a-zA-Z_0-9]*$ (legacy/budgeted): 1396 bytes identical
+regex source ^[a-zA-Z_][a-zA-Z_0-9]*$ (baseline/budgeted): 1396 bytes identical
+regex source ^(a?)+$ (baseline/current): 1679 bytes identical
+regex source ^(a?)+$ (legacy/budgeted): 1679 bytes identical
+regex source ^(a?)+$ (baseline/budgeted): 1679 bytes identical
+```
+
+The differential wrapper and fixtures are under
+`/tmp/golda-phase4b-differential-new/wrapper` and
+`/tmp/golda-phase4b-differential-new/fixtures`; the successful run is recorded
+in `/tmp/golda-phase4b-differential-new/differential.log`.  Final gate logs are
+`/tmp/golda-phase4b-sync-budget.log`,
+`/tmp/golda-phase4b-sync-lib.log`,
+`/tmp/golda-phase4b-sync-compiler.log`, and
+`/tmp/golda-phase4b-sync-lexer.log`.  Existing unrelated compiler warnings
+were not changed by this phase.
+
+A full workspace `cargo test` was also attempted, but it did not complete: the
+1800-second command timeout was reached while `linux_alloc_time_stage10_tests`
+had several tests still running; it **упёрся в linux_alloc_time_stage10_tests**.
+That process was terminated; the partial log is
+`/tmp/golda-phase4b-full-workspace.log`.  No full-suite pass is claimed, and CI
+remains a separate release gate.
