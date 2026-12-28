@@ -13,7 +13,7 @@
 //!    machine code bytes per symbol for `golda disasm` inspection.
 
 use crate::ast::{BinOp, SirCfgTerm, SirExpr, SirStmt};
-use crate::superopt::magic_unsigned_i64;
+use crate::trust::magic_unsigned_i64;
 
 /// Collects distinct 64-bit immediates (`!i32::try_from(v).is_ok()`) used inside `stmts`
 /// (in order of frequency / appearance) that benefit from Machine LICM register hoisting!

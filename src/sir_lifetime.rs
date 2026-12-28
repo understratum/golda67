@@ -727,7 +727,9 @@ impl Model<'_,'_> {
                         }
                     }
                     SirExpr::StdCall {func:StdFn::SharedBorrow,args}=>{
-                        let SirExpr::Var(slot)=args[0] else{unreachable!()};
+                        // E0901 instead of a panic: the operand kind is checked by sir_verify
+                        // (ArgKind::Scalar); a non-local operand is malformed SIR, not a bug.
+                        let SirExpr::Var(slot)=args[0] else{return Err(error(self.f,"SharedBorrow operand must be a local slot"))};
                         let place=self.places[slot];
                         value=Value {shared:place,places:place,reads:trace.0,moves:trace.1,descriptor:Some(Descriptor {object:place,offset:Some(0),generation:Some(slot),bytes:Some(8),len:Some(1),stride:Some(8),encoding:Encoding::of(&self.f.locals[slot].ty),writable:false,token:Some(self.id(e))}),..Value::default()};
                     }
@@ -803,7 +805,10 @@ impl Model<'_,'_> {
                         value=Value {places:self.places[slot],reads:trace.0,moves:trace.1,descriptor:Some(Descriptor {object:self.places[slot],offset:Some(0),generation:Some(slot),bytes:Some(bytes),len:Some(*n as u64),stride,encoding:Encoding::of(elem),writable:true,token:Some(self.id(e))}),..Value::default()};
                     }
                     SirExpr::StdCall {func:StdFn::SretBorrow,args}=>{
-                        let SirExpr::Var(slot)=args[0] else{unreachable!()};let Type::Struct(name)=&self.f.locals[slot].ty else{unreachable!()};let bytes=self.layouts.sret_bytes(name)? as u64;
+                        // E0901 instead of a panic (ArgKind::NominalStruct is checked by sir_verify).
+                        let SirExpr::Var(slot)=args[0] else{return Err(error(self.f,"SretBorrow operand must be a local slot"))};
+                        let Some(local)=self.f.locals.get(slot) else{return Err(error(self.f,"SretBorrow operand slot is out of range"))};
+                        let Type::Struct(name)=&local.ty else{return Err(error(self.f,"SretBorrow operand must be a nominal struct"))};let bytes=self.layouts.sret_bytes(name)? as u64;
                         value=Value {places:self.places[slot],reads:trace.0,moves:trace.1,descriptor:Some(Descriptor {object:self.places[slot],offset:Some(0),generation:Some(slot),bytes:Some(bytes),len:Some(bytes/8),stride:Some(8),encoding:Encoding::Opaque,writable:true,token:Some(self.id(e))}),..Value::default()};
                     },
                     SirExpr::StdCall {func:StdFn::SretStore {..},args}=>{

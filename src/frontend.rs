@@ -444,6 +444,31 @@ impl SinglePassCompiler {
         tier: OptTier,
         budget: InvocationBudget,
     ) -> Self {
+        Self::with_cpu_and_tier_and_budget_inner(src, target, cpu, tier, budget, false)
+    }
+
+    /// Construct a compiler for a source buffer whose bytes have already been
+    /// charged by an import bundler.  Token, AST, type-layout and CTFE charges
+    /// still use the very same invocation budget; only the source-byte charge
+    /// is suppressed to avoid counting the bundled copy a second time.
+    pub(crate) fn with_cpu_and_tier_and_precharged_budget(
+        src: &str,
+        target: TargetOs,
+        cpu: CpuFeatures,
+        tier: OptTier,
+        budget: InvocationBudget,
+    ) -> Self {
+        Self::with_cpu_and_tier_and_budget_inner(src, target, cpu, tier, budget, true)
+    }
+
+    fn with_cpu_and_tier_and_budget_inner(
+        src: &str,
+        target: TargetOs,
+        cpu: CpuFeatures,
+        tier: OptTier,
+        budget: InvocationBudget,
+        source_precharged: bool,
+    ) -> Self {
         let mut consts = HashMap::new();
         consts.insert("MAX_I64".to_string(), ComptimeVal::Int(i64::MAX));
         consts.insert("MIN_I64".to_string(), ComptimeVal::Int(i64::MIN));
@@ -479,7 +504,11 @@ impl SinglePassCompiler {
             },
         );
 
-        let lexer = Lexer::new_with_budget(src, budget.clone());
+        let lexer = if source_precharged {
+            Lexer::new_shared_with_budget(src, budget.clone())
+        } else {
+            Lexer::new_with_budget(src, budget.clone())
+        };
         Self {
             dependent:crate::dependent::Kernel::default(),dependent_defs:HashMap::new(),
             root_lexer: lexer.clone(),

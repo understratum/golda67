@@ -602,7 +602,7 @@ mod tests {
 
 /// Lowered physical operand/result contracts, not a complete borrow/effects model.
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum ArgKind { Sret, Ref, Int,Bool,Float,Str,Array,Owned,Mapped,ScopedWord,ScopedWordAccess,PageAccess,PageAdvice,Slice,ByteSlice {mutable:bool},Device,Irq,Dma,Flight,Any,ArrayOrSlice,Word,FatPtr,Hashable,Sized }
+pub enum ArgKind { Sret, Ref, Int,Bool,Float,Str,Array,Owned,Mapped,ScopedWord,ScopedWordAccess,PageAccess,PageAdvice,Slice,ByteSlice {mutable:bool},Device,Irq,Dma,Flight,Any,ArrayOrSlice,Word,FatPtr,Hashable,Sized,NominalStruct,Scalar }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum ResultKind { Sret, Ref, Int,Bool,Float,Str,Void,Owned,Mapped,ScopedWord,Slice,Device,Irq,Dma,Flight,Fat,Argument(usize),Future,Chan }
 pub struct Signature { pub arguments:&'static [ArgKind], pub result:ResultKind }
@@ -690,9 +690,9 @@ impl StdFn {
             HostPollMany=>Signature {arguments:&[ArgKind::ByteSlice {mutable:true},ArgKind::Int,ArgKind::Int],result:ResultKind::Int},
             HostEpollWait=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:true},ArgKind::Int],result:ResultKind::Int},
             HostEpollPwait=>Signature {arguments:&[ArgKind::Int,ArgKind::ByteSlice {mutable:true},ArgKind::Int,ArgKind::ByteSlice {mutable:false}],result:ResultKind::Int},
-            SretBorrow=>Signature {arguments:&[ArgKind::Any],result:ResultKind::Sret},
+            SretBorrow=>Signature {arguments:&[ArgKind::NominalStruct],result:ResultKind::Sret},
             SretStore {..}=>Signature {arguments:&[ArgKind::Sret,ArgKind::Any],result:ResultKind::Void},
-            SharedBorrow=>Signature {arguments:&[ArgKind::Any],result:ResultKind::Ref},
+            SharedBorrow=>Signature {arguments:&[ArgKind::Scalar],result:ResultKind::Ref},
             SharedRead {kind}=>Signature {arguments:&[ArgKind::Ref],result:match kind {crate::stdlib::RefKind::Int=>ResultKind::Int,crate::stdlib::RefKind::Bool=>ResultKind::Bool,crate::stdlib::RefKind::Float=>ResultKind::Float}},
             SliceGet {is_f32:true,..}=>Signature {arguments:&[ArgKind::Slice,ArgKind::Int],result:ResultKind::Float},
             Print | Println | Eprintln | Fence | SpinLoopHint => Signature {arguments:&[],result:ResultKind::Void},
@@ -822,6 +822,9 @@ impl ArgKind {
             Self::FatPtr=>matches!(t,Type::Str|Type::Slice {..}|Type::Ref(_)),Self::Hashable=>t.is_int()||matches!(t,Type::Str),
             Self::Sret=>matches!(t,Type::Sret(_)),Self::Ref=>matches!(t,Type::Ref(_)),
             Self::Sized=>matches!(t,Type::Str|Type::Slice {..}|Type::Array(..)|Type::OwnedBuf|Type::MappedPages),
+            Self::NominalStruct=>matches!(t,Type::Struct(_)),
+            // Same scalar set the frontend accepts for `&x` (int, float, bool, future, chan).
+            Self::Scalar=>t.is_int()||t.is_float()||matches!(t,Type::Bool|Type::Future(..)|Type::Chan(..)),
         }
     }
 }
@@ -944,9 +947,9 @@ impl StdFn {
             // Sret/Ref family (P1 phase 5). SretStore writes its nominal target (operand 0).
             // SretBorrow lowers on AArch64/RISC-V (codegen arms exist); SharedBorrow and
             // SharedRead have no cross-target arm, so they are explicit E0902 there.
-            SretBorrow => mk(Arity::Exact(1), &[A::Any], R::Sret, false, true),
+            SretBorrow => mk(Arity::Exact(1), &[A::NominalStruct], R::Sret, false, true),
             SretStore { .. } => mk(Arity::Exact(2), &[A::Sret, A::Any], R::Void, true, true),
-            SharedBorrow => mk(Arity::Exact(1), &[A::Any], R::Ref, false, false),
+            SharedBorrow => mk(Arity::Exact(1), &[A::Scalar], R::Ref, false, false),
             SharedRead { kind } => mk(
                 Arity::Exact(1),
                 &[A::Ref],

@@ -778,6 +778,8 @@ fn intrinsic_type(func:StdFn,args:&[SirExpr],actual:&[Option<Scalar>],f:&SirFunc
             A::ArrayOrSlice=>matches!(actual,S::Array|S::Slice|S::Fat),A::Word=>matches!(actual,S::Int|S::Bool|S::Float),
             A::FatPtr=>matches!(actual,S::Str|S::Slice|S::Ref|S::Fat),A::Hashable=>matches!(actual,S::Int|S::Str),
             A::Sized=>matches!(actual,S::Str|S::Slice|S::Array|S::Owned|S::Fat),
+            A::NominalStruct=>actual==S::Struct,
+            A::Scalar=>matches!(actual,S::Int|S::Bool|S::Float),
         }
     };
     if matches!(func,StdFn::Print|StdFn::Println|StdFn::Eprintln) {

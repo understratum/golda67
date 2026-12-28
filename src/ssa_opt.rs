@@ -1577,21 +1577,50 @@ fn run_licm_and_runtime_hoist(
                 // 1. Hoist loop-invariant `Let { slot, init }` out of the loop!
                 let mut preheader: Vec<SirStmt> = Vec::new();
                 let mut remaining: Vec<SirStmt> = Vec::with_capacity(inner.len());
-                for s in inner {
-                    if let SirStmt::Let { slot, ref init } = s {
+                let mut hoist_idx = 0;
+                while hoist_idx < inner.len() {
+                    let cur = hoist_idx;
+                    hoist_idx += 1;
+                    // Placeholder swap keeps the unprocessed tail
+                    // addressable for the C9 checker (its body view
+                    // is remaining ++ current ++ tail; placeholders
+                    // in the processed prefix are never scanned).
+                    let s = std::mem::replace(&mut inner[cur], SirStmt::Break);
+                    let mut hoisted_slot: Option<usize> = None;
+                    if let SirStmt::Let { slot, init } = &s {
+                        let slot = *slot;
                         if !matches!(init, SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::Var(_))
                             && is_side_effect_free(init)
                             && expr_is_loop_invariant(init, &mutated_scalars, &mutated_mems)
                             && count_slot_writes(&remaining, slot) == 0
                         {
+                            // C9 facility (part 1): the checker
+                            // re-derives invariance + droppable +
+                            // written-exactly-once over the current
+                            // body BEFORE the hoist (fail-closed:
+                            // Certified keeps the Let in the body;
+                            // the zero-trip trap case -- a trapping
+                            // init the site filter admits -- denies
+                            // here).
+                            let mut full_body: Vec<SirStmt> = remaining.clone();
+                            full_body.push(s.clone());
+                            full_body.extend(inner[hoist_idx..].iter().cloned());
+                            if crate::trust::admit_licm_let_hoist(
+                                &full_body, slot, init, report.p7_policy, report,
+                            ) {
+                                hoisted_slot = Some(slot);
+                            }
+                        }
+                    }
+                    match hoisted_slot {
+                        Some(slot) => {
                             preheader.push(s);
                             mutated_scalars.remove(&slot);
                             report.licm_hoists += 1;
                             report.estimated_cycles_saved += 32;
-                            continue;
                         }
+                        None => remaining.push(s),
                     }
-                    remaining.push(s);
                 }
                 inner = remaining;
 
@@ -1626,7 +1655,7 @@ fn run_licm_and_runtime_hoist(
                                             && !mutated_mems.contains(&base_slot)
                                             && matches!(locals.get(base_slot).map(|l| &l.ty), Some(Type::Array(_, _))) =>
                                     {
-                                        Some(rhs.clone())
+                                        Some((rhs.clone(), base_slot))
                                     }
                                     _ => None,
                                 },
@@ -1635,26 +1664,38 @@ fn run_licm_and_runtime_hoist(
                         }
                         _ => None,
                     };
-                    if let Some(sum_expr) = invariant_sum {
-                        let sum_slot = locals.len();
-                        locals.push(LocalSlot {
-                            name: format!("__licm_array_sum_{sum_slot}"),
-                            ty: Type::int(),
-                            qword_count: 1,
-                        });
-                        preheader.push(SirStmt::Let {
-                            slot: sum_slot,
-                            init: *sum_expr,
-                        });
-                        if let SirStmt::Assign {
-                            val: SirExpr::Binary { rhs, .. },
-                            ..
-                        } = &mut inner[0]
-                        {
-                            *rhs = Box::new(SirExpr::Var(sum_slot));
+                    if let Some((sum_expr, base_slot)) = invariant_sum {
+                        // C9 facility (part 2): the checker
+                        // re-derives that the base slot is unwritten
+                        // over the whole preheader-to-loop span
+                        // BEFORE the sum slot allocates (fail-closed:
+                        // Certified keeps the in-loop ArraySum; an
+                        // aliasing write in the span denies).
+                        let mut span: Vec<SirStmt> = preheader.clone();
+                        span.extend(inner.iter().cloned());
+                        if crate::trust::admit_arraysum_hoist(
+                            &span, base_slot, report.p7_policy, report,
+                        ) {
+                            let sum_slot = locals.len();
+                            locals.push(LocalSlot {
+                                name: format!("__licm_array_sum_{sum_slot}"),
+                                ty: Type::int(),
+                                qword_count: 1,
+                            });
+                            preheader.push(SirStmt::Let {
+                                slot: sum_slot,
+                                init: *sum_expr,
+                            });
+                            if let SirStmt::Assign {
+                                val: SirExpr::Binary { rhs, .. },
+                                ..
+                            } = &mut inner[0]
+                            {
+                                *rhs = Box::new(SirExpr::Var(sum_slot));
+                            }
+                            report.licm_hoists += 1;
+                            report.estimated_cycles_saved += 32;
                         }
-                        report.licm_hoists += 1;
-                        report.estimated_cycles_saved += 32;
                     }
                 }
 
@@ -1662,37 +1703,40 @@ fn run_licm_and_runtime_hoist(
                 let mut div_candidates: Vec<usize> = Vec::new();
                 collect_invariant_runtime_divisors(&inner, &mutated_scalars, locals, &mut div_candidates);
                 for d_slot in div_candidates {
-                    let mul_slot = locals.len();
-                    locals.push(LocalSlot {
-                        name: format!("__hoist_div_mul_{d_slot}"),
-                        ty: Type::int(),
-                        qword_count: 1,
-                    });
-                    let sh_slot = locals.len();
-                    locals.push(LocalSlot {
-                        name: format!("__hoist_div_sh_{d_slot}"),
-                        ty: Type::int(),
-                        qword_count: 1,
-                    });
-                    // Preheader initializes `sh_slot = 63 - clz(d)` and `mul_slot` (computed in codegen or runtime helper):
-                    // For exactness on all `x >= 0, d >= 2`: we store `sh_slot = 0` sentinel and compute exact
-                    // unsigned 128-bit reciprocal `((1 << (64 + l)) + d - 1) / d` right inside `RuntimeDivMagic` preheader!
-                    preheader.push(SirStmt::Let {
-                        slot: sh_slot,
-                        init: SirExpr::Binary {
-                            op: BinOp::Sub,
-                            lhs: Box::new(SirExpr::Int(63)),
-                            rhs: Box::new(SirExpr::Lzcnt(Box::new(SirExpr::Var(d_slot)))),
-                            lhs_iv: Interval::exact(63),
-                            rhs_iv: Interval::range(0, 63),
-                        },
-                    });
-                    preheader.push(SirStmt::Let {
-                        slot: mul_slot,
-                        init: SirExpr::Var(d_slot), // Marker: codegen upgrades `(mul_slot, sh_slot)` or uses hardware reciprocal!
-                    });
-                    let count = rewrite_div_to_runtime_magic(&mut inner, d_slot, mul_slot, sh_slot);
+                    // C9 divider facility: divisor invariance is
+                    // re-derived by the checker from the body before
+                    // anything materializes (fail-closed: on deny no
+                    // slots are allocated and no preheader is
+                    // inserted -- the loop body stays byte-identical
+                    // under Certified). The per-site frame proof
+                    // (S9) still gates each Div inside the rewrite.
+                    if !crate::trust::admit_divisor_invariant(&inner, d_slot, report.p7_policy, report) {
+                        continue;
+                    }
+                    // Slots allocate lazily inside the rewrite on the
+                    // first admitted Div, so a Certified frame deny
+                    // leaves no dead preheader behind.
+                    let mut slots: Option<(usize, usize)> = None;
+                    let count = rewrite_div_to_runtime_magic(&mut inner, d_slot, &mut slots, locals, report);
                     if count > 0 {
+                        let (mul_slot, sh_slot) = slots.expect("rewrite allocates slots on first admitted Div");
+                        // Preheader initializes `sh_slot = 63 - clz(d)` and `mul_slot` (computed in codegen or runtime helper):
+                        // For exactness on all `x >= 0, d >= 2`: we store `sh_slot = 0` sentinel and compute exact
+                        // unsigned 128-bit reciprocal `((1 << (64 + l)) + d - 1) / d` right inside `RuntimeDivMagic` preheader!
+                        preheader.push(SirStmt::Let {
+                            slot: sh_slot,
+                            init: SirExpr::Binary {
+                                op: BinOp::Sub,
+                                lhs: Box::new(SirExpr::Int(63)),
+                                rhs: Box::new(SirExpr::Lzcnt(Box::new(SirExpr::Var(d_slot)))),
+                                lhs_iv: Interval::exact(63),
+                                rhs_iv: Interval::range(0, 63),
+                            },
+                        });
+                        preheader.push(SirStmt::Let {
+                            slot: mul_slot,
+                            init: SirExpr::Var(d_slot), // Marker: codegen upgrades `(mul_slot, sh_slot)` or uses hardware reciprocal!
+                        });
                         report.runtime_invariants_hoisted += count;
                         report.estimated_cycles_saved += (count as u64) * 256;
                         report.notes.push(format!(
@@ -1891,25 +1935,32 @@ fn collect_invariant_runtime_divisors(
 fn rewrite_div_to_runtime_magic(
     stmts: &mut [SirStmt],
     d_slot: usize,
-    mul_slot: usize,
-    sh_slot: usize,
+    slots: &mut Option<(usize, usize)>,
+    locals: &mut Vec<LocalSlot>,
+    report: &mut SuperoptReport,
 ) -> usize {
-    fn rw_expr(e: &mut SirExpr, d_slot: usize, mul_slot: usize, sh_slot: usize) -> usize {
+    fn rw_expr(
+        e: &mut SirExpr,
+        d_slot: usize,
+        slots: &mut Option<(usize, usize)>,
+        locals: &mut Vec<LocalSlot>,
+        report: &mut SuperoptReport,
+    ) -> usize {
         let mut c = 0;
         match e {
             SirExpr::Binary { lhs, rhs, .. } => {
-                c += rw_expr(lhs, d_slot, mul_slot, sh_slot);
-                c += rw_expr(rhs, d_slot, mul_slot, sh_slot);
+                c += rw_expr(lhs, d_slot, slots, locals, report);
+                c += rw_expr(rhs, d_slot, slots, locals, report);
             }
-            SirExpr::Unary { expr: a, .. } => c += rw_expr(a, d_slot, mul_slot, sh_slot),
+            SirExpr::Unary { expr: a, .. } => c += rw_expr(a, d_slot, slots, locals, report),
             SirExpr::Select {
                 cond,
                 then_val,
                 else_val,
             } => {
-                c += rw_expr(cond, d_slot, mul_slot, sh_slot);
-                c += rw_expr(then_val, d_slot, mul_slot, sh_slot);
-                c += rw_expr(else_val, d_slot, mul_slot, sh_slot);
+                c += rw_expr(cond, d_slot, slots, locals, report);
+                c += rw_expr(then_val, d_slot, slots, locals, report);
+                c += rw_expr(else_val, d_slot, slots, locals, report);
             }
             _ => {}
         }
@@ -1921,7 +1972,36 @@ fn rewrite_div_to_runtime_magic(
             ..
         } = e
         {
-            if matches!(rhs.as_ref(), SirExpr::Var(s) if *s == d_slot) && lhs_iv.lo >= 0 {
+            // P7 witness gate (S9/C2): runtime magic admission. The
+            // checker re-derives the frame proof (divisor slot
+            // interval >= 2, dividend >= 0) from the locals; on deny
+            // the plain Div -- with its trap semantics -- is kept
+            // under Certified (Legacy rewrites with the deny
+            // recorded). The LICM collection guard stays as a
+            // pre-filter; this checker is the authority.
+            if matches!(rhs.as_ref(), SirExpr::Var(s) if *s == d_slot)
+                && lhs_iv.lo >= 0
+                && crate::trust::admit_runtime_magic(locals, d_slot, lhs_iv, report.p7_policy, report)
+            {
+                // Lazy slot allocation (C9 divider facility): the
+                // mul/sh slots exist only once a Div has actually
+                // been admitted, so Certified frame denies leave
+                // no dead locals/preheader behind.
+                let (mul_slot, sh_slot) = *slots.get_or_insert_with(|| {
+                    let m = locals.len();
+                    locals.push(LocalSlot {
+                        name: format!("__hoist_div_mul_{d_slot}"),
+                        ty: Type::int(),
+                        qword_count: 1,
+                    });
+                    let sh = locals.len();
+                    locals.push(LocalSlot {
+                        name: format!("__hoist_div_sh_{d_slot}"),
+                        ty: Type::int(),
+                        qword_count: 1,
+                    });
+                    (m, sh)
+                });
                 let divd = std::mem::replace(lhs.as_mut(), SirExpr::Int(0));
                 *e = SirExpr::RuntimeDivMagic {
                     dividend: Box::new(divd),
@@ -1939,20 +2019,20 @@ fn rewrite_div_to_runtime_magic(
     for s in stmts {
         match s {
             SirStmt::Let { init, .. } | SirStmt::Assign { val: init, .. } => {
-                total += rw_expr(init, d_slot, mul_slot, sh_slot);
+                total += rw_expr(init, d_slot, slots, locals, report);
             }
             SirStmt::IndexAssign { idx, val, .. } => {
-                total += rw_expr(idx, d_slot, mul_slot, sh_slot);
-                total += rw_expr(val, d_slot, mul_slot, sh_slot);
+                total += rw_expr(idx, d_slot, slots, locals, report);
+                total += rw_expr(val, d_slot, slots, locals, report);
             }
             SirStmt::If {
                 cond,
                 then_body,
                 else_body,
             } => {
-                total += rw_expr(cond, d_slot, mul_slot, sh_slot);
-                total += rewrite_div_to_runtime_magic(then_body, d_slot, mul_slot, sh_slot);
-                total += rewrite_div_to_runtime_magic(else_body, d_slot, mul_slot, sh_slot);
+                total += rw_expr(cond, d_slot, slots, locals, report);
+                total += rewrite_div_to_runtime_magic(then_body, d_slot, slots, locals, report);
+                total += rewrite_div_to_runtime_magic(else_body, d_slot, slots, locals, report);
             }
             _ => {}
         }

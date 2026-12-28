@@ -1512,15 +1512,29 @@ fn superopt_binary(
                     return r;
                 }
             }
-            // `x + x` -> `x << 1`
+            // `x + x` -> `x << 1` (P7 gate C1: lea_identity -- the
+            // checker re-derives the wrapping identity, the Lea
+            // encoding, int-typed atoms, and occurrence counts; the
+            // atom is duplicated in both forms, so a trapping atom
+            // is safe by construction and admits).
             if exprs_structurally_eq(&l, &r) && is_side_effect_free(&l) {
-                report.algebraic_rewrites += 1;
-                return SirExpr::Lea {
+                let before = SirExpr::Binary {
+                    op: BinOp::Add,
+                    lhs: Box::new(l.clone()),
+                    rhs: Box::new(r.clone()),
+                    lhs_iv,
+                    rhs_iv,
+                };
+                let after = SirExpr::Lea {
                     base: Some(Box::new(l.clone())),
-                    index: Box::new(l),
+                    index: Box::new(l.clone()),
                     scale: 1,
                     disp: 0,
                 };
+                if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                    report.algebraic_rewrites += 1;
+                    return after;
+                }
             }
             // `(a - b) + b -> a` (P7 gate S4: add_cancel_sub_right; the
             // cancelled b is evaluated twice before, never after, so the
@@ -1560,22 +1574,44 @@ fn superopt_binary(
             {
                 if let SirExpr::Int(c) = r {
                     if let Ok(d2) = i32::try_from(*disp as i64 + c) {
-                        report.lea_fusions += 1;
-                        return SirExpr::Lea {
+                        // C1 gate: lea_identity (disp-fold form).
+                        let before = SirExpr::Binary {
+                            op: BinOp::Add,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        };
+                        let after = SirExpr::Lea {
                             base: None,
                             index: index.clone(),
                             scale: *scale,
                             disp: d2,
                         };
+                        if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                            report.lea_fusions += 1;
+                            return after;
+                        }
                     }
                 } else {
-                    report.lea_fusions += 1;
-                    return SirExpr::Lea {
-                        base: Some(Box::new(r)),
+                    // C1 gate: lea_identity (base-attach form).
+                    let before = SirExpr::Binary {
+                        op: BinOp::Add,
+                        lhs: Box::new(l.clone()),
+                        rhs: Box::new(r.clone()),
+                        lhs_iv,
+                        rhs_iv,
+                    };
+                    let after = SirExpr::Lea {
+                        base: Some(Box::new(r.clone())),
                         index: index.clone(),
                         scale: *scale,
                         disp: *disp,
                     };
+                    if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                        report.lea_fusions += 1;
+                        return after;
+                    }
                 }
             }
             if let SirExpr::Lea {
@@ -1583,15 +1619,31 @@ fn superopt_binary(
                 index,
                 scale,
                 disp,
-            } = r
+            } = &r
             {
-                report.lea_fusions += 1;
-                return SirExpr::Lea {
-                    base: Some(Box::new(l)),
-                    index,
-                    scale,
-                    disp,
+                // C1 gate: lea_identity (symmetric base-attach).
+                let before = SirExpr::Binary {
+                    op: BinOp::Add,
+                    lhs: Box::new(l.clone()),
+                    rhs: Box::new(SirExpr::Lea {
+                        base: None,
+                        index: index.clone(),
+                        scale: *scale,
+                        disp: *disp,
+                    }),
+                    lhs_iv,
+                    rhs_iv,
                 };
+                let after = SirExpr::Lea {
+                    base: Some(Box::new(l.clone())),
+                    index: index.clone(),
+                    scale: *scale,
+                    disp: *disp,
+                };
+                if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                    report.lea_fusions += 1;
+                    return after;
+                }
             }
             // `Lea(Some(base), index, scale, d1) + c` -> `Lea(Some(base), index, scale, d1 + c)`!
             if let (
@@ -1605,25 +1657,47 @@ fn superopt_binary(
             ) = (&l, &r)
             {
                 if let Ok(d2) = i32::try_from(*disp as i64 + *c) {
-                    report.lea_fusions += 1;
-                    return SirExpr::Lea {
+                    // C1 gate: lea_identity (Some-base disp fold).
+                    let before = SirExpr::Binary {
+                        op: BinOp::Add,
+                        lhs: Box::new(l.clone()),
+                        rhs: Box::new(r.clone()),
+                        lhs_iv,
+                        rhs_iv,
+                    };
+                    let after = SirExpr::Lea {
                         base: Some(b.clone()),
                         index: index.clone(),
                         scale: *scale,
                         disp: d2,
                     };
+                    if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                        report.lea_fusions += 1;
+                        return after;
+                    }
                 }
             }
             // `x + disp32` -> `Lea(None, x, 1, disp32)` when chaining
+            // (P7 gate C1: lea_identity re-derives the encoding.)
             if let SirExpr::Int(c) = &r {
                 if let Ok(d) = i32::try_from(*c) {
-                    report.lea_fusions += 1;
-                    return SirExpr::Lea {
+                    let before = SirExpr::Binary {
+                        op: BinOp::Add,
+                        lhs: Box::new(l.clone()),
+                        rhs: Box::new(r.clone()),
+                        lhs_iv,
+                        rhs_iv,
+                    };
+                    let after = SirExpr::Lea {
                         base: None,
-                        index: Box::new(l),
+                        index: Box::new(l.clone()),
                         scale: 1,
                         disp: d,
                     };
+                    if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                        report.lea_fusions += 1;
+                        return after;
+                    }
                 }
             }
         }
@@ -1719,25 +1793,61 @@ fn superopt_binary(
                 disp: 0,
             } = &l
             {
+                // P7 gate C1: lea_identity -- the cancelled atom's
+                // evaluation count decreases (2 -> 0), so the
+                // checker requires it droppable (the site filter
+                // is_side_effect_free alone admits trapping atoms
+                // like a/b, whose trap would silently vanish).
                 if exprs_structurally_eq(b, &r) && is_side_effect_free(&r) {
-                    report.algebraic_rewrites += 1;
-                    return (**a).clone();
+                    let before = SirExpr::Binary {
+                        op: BinOp::Sub,
+                        lhs: Box::new(l.clone()),
+                        rhs: Box::new(r.clone()),
+                        lhs_iv,
+                        rhs_iv,
+                    };
+                    let after = (**a).clone();
+                    if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                        report.algebraic_rewrites += 1;
+                        return after;
+                    }
                 }
                 if exprs_structurally_eq(a, &r) && is_side_effect_free(&r) {
-                    report.algebraic_rewrites += 1;
-                    return (**b).clone();
+                    let before = SirExpr::Binary {
+                        op: BinOp::Sub,
+                        lhs: Box::new(l.clone()),
+                        rhs: Box::new(r.clone()),
+                        lhs_iv,
+                        rhs_iv,
+                    };
+                    let after = (**b).clone();
+                    if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                        report.algebraic_rewrites += 1;
+                        return after;
+                    }
                 }
             }
             if let SirExpr::Int(c) = &r {
                 if let Some(neg_c) = c.checked_neg() {
                     if let Ok(d) = i32::try_from(neg_c) {
-                        report.lea_fusions += 1;
-                        return SirExpr::Lea {
+                        // P7 gate C1: lea_identity (Sub disp form).
+                        let before = SirExpr::Binary {
+                            op: BinOp::Sub,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        };
+                        let after = SirExpr::Lea {
                             base: None,
-                            index: Box::new(l),
+                            index: Box::new(l.clone()),
                             scale: 1,
                             disp: d,
                         };
+                        if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                            report.lea_fusions += 1;
+                            return after;
+                        }
                     }
                 }
             }
@@ -1834,60 +1944,129 @@ fn superopt_binary(
                     }
                 }
                 // 1-cycle x86_64 LEA synthesis for *2, *3, *4, *5, *8, *9!
+                // (P7 gate C1: every arm passes lea_identity -- the
+                // checker re-derives the wrapping identity, encoding,
+                // int-typed atoms, and occurrence counts. *3/*5/*9
+                // duplicate the atom in the after form: admitted for
+                // pure int-typed atoms (incl. trapping ones, which
+                // fire identically at first evaluation either way),
+                // denied for atoms the frame cannot prove int-typed
+                // -- e.g. a Call, which the site would otherwise
+                // evaluate twice.)
                 match k {
                     2 => {
-                        report.lea_fusions += 1;
-                        return SirExpr::Lea {
+                        let before = SirExpr::Binary {
+                            op: BinOp::Mul,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        };
+                        let after = SirExpr::Lea {
                             base: None,
                             index: Box::new(x.clone()),
                             scale: 2,
                             disp: 0,
                         };
+                        if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                            report.lea_fusions += 1;
+                            return after;
+                        }
                     }
                     3 => {
-                        report.lea_fusions += 1;
-                        return SirExpr::Lea {
+                        let before = SirExpr::Binary {
+                            op: BinOp::Mul,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        };
+                        let after = SirExpr::Lea {
                             base: Some(Box::new(x.clone())),
                             index: Box::new(x.clone()),
                             scale: 2,
                             disp: 0,
                         };
+                        if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                            report.lea_fusions += 1;
+                            return after;
+                        }
                     }
                     4 => {
-                        report.lea_fusions += 1;
-                        return SirExpr::Lea {
+                        let before = SirExpr::Binary {
+                            op: BinOp::Mul,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        };
+                        let after = SirExpr::Lea {
                             base: None,
                             index: Box::new(x.clone()),
                             scale: 4,
                             disp: 0,
                         };
+                        if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                            report.lea_fusions += 1;
+                            return after;
+                        }
                     }
                     5 => {
-                        report.lea_fusions += 1;
-                        return SirExpr::Lea {
+                        let before = SirExpr::Binary {
+                            op: BinOp::Mul,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        };
+                        let after = SirExpr::Lea {
                             base: Some(Box::new(x.clone())),
                             index: Box::new(x.clone()),
                             scale: 4,
                             disp: 0,
                         };
+                        if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                            report.lea_fusions += 1;
+                            return after;
+                        }
                     }
                     8 => {
-                        report.lea_fusions += 1;
-                        return SirExpr::Lea {
+                        let before = SirExpr::Binary {
+                            op: BinOp::Mul,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        };
+                        let after = SirExpr::Lea {
                             base: None,
                             index: Box::new(x.clone()),
                             scale: 8,
                             disp: 0,
                         };
+                        if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                            report.lea_fusions += 1;
+                            return after;
+                        }
                     }
                     9 => {
-                        report.lea_fusions += 1;
-                        return SirExpr::Lea {
+                        let before = SirExpr::Binary {
+                            op: BinOp::Mul,
+                            lhs: Box::new(l.clone()),
+                            rhs: Box::new(r.clone()),
+                            lhs_iv,
+                            rhs_iv,
+                        };
+                        let after = SirExpr::Lea {
                             base: Some(Box::new(x.clone())),
                             index: Box::new(x.clone()),
                             scale: 8,
                             disp: 0,
                         };
+                        if crate::trust::admit_lea_identity(&before, &after, func_ctx, report.p7_policy, report) {
+                            report.lea_fusions += 1;
+                            return after;
+                        }
                     }
                     _ if k > 0 && (k as u64).is_power_of_two() => {
                         // P7 witness gate (S2): mul_pow2_shift. Kept-once
@@ -1986,11 +2165,36 @@ fn superopt_binary(
                     }
                 }
                 if *d > 1 {
-                    report.magic_divisions_synthesized += 1;
-                    report.estimated_cycles_saved += 28;
-                    report.notes.push(format!(
-                        "Granlund-Montgomery magic multiplier synthesized for `/ {d}` (eliminated 35-cycle `idiv`)"
-                    ));
+                    // P7 witness gate (S9/C2): magic-triple admission.
+                    // The checker re-derives the triple codegen would
+                    // emit for this divisor (unsigned round-up when
+                    // the dividend is proven >= 0 and one exists,
+                    // signed otherwise) and verifies the
+                    // Granlund-Montgomery conditions; on deny no
+                    // counter/note/cycles are recorded under
+                    // Certified. Codegen re-verifies independently
+                    // before templating (falling back to idiv on
+                    // divergence), so a deny here can only fire on a
+                    // synthesis/verifier divergence.
+                    let admitted = if lhs_iv.lo >= 0 && !(*d as u64).is_power_of_two() {
+                        match crate::trust::magic_unsigned_i64(*d) {
+                            Some((m, sh)) => crate::trust::admit_magic_unsigned(*d, m, sh, report.p7_policy, report),
+                            None => {
+                                let (m, sh, add) = crate::trust::magic_signed_i64(*d);
+                                crate::trust::admit_magic_signed(*d, m, sh, add, report.p7_policy, report)
+                            }
+                        }
+                    } else {
+                        let (m, sh, add) = crate::trust::magic_signed_i64(*d);
+                        crate::trust::admit_magic_signed(*d, m, sh, add, report.p7_policy, report)
+                    };
+                    if admitted {
+                        report.magic_divisions_synthesized += 1;
+                        report.estimated_cycles_saved += 28;
+                        report.notes.push(format!(
+                            "Granlund-Montgomery magic multiplier synthesized for `/ {d}` (eliminated 35-cycle `idiv`)"
+                        ));
+                    }
                 }
             }
         }
@@ -2060,8 +2264,26 @@ fn superopt_binary(
                     }
                 }
                 if *d > 1 {
-                    report.magic_divisions_synthesized += 1;
-                    report.estimated_cycles_saved += 26;
+                    // P7 witness gate (S9/C2): rem counterpart of the
+                    // div magic admission above (same codegen triple
+                    // choice); on deny no counter/cycles under
+                    // Certified.
+                    let admitted = if lhs_iv.lo >= 0 && !(*d as u64).is_power_of_two() {
+                        match crate::trust::magic_unsigned_i64(*d) {
+                            Some((m, sh)) => crate::trust::admit_magic_unsigned(*d, m, sh, report.p7_policy, report),
+                            None => {
+                                let (m, sh, add) = crate::trust::magic_signed_i64(*d);
+                                crate::trust::admit_magic_signed(*d, m, sh, add, report.p7_policy, report)
+                            }
+                        }
+                    } else {
+                        let (m, sh, add) = crate::trust::magic_signed_i64(*d);
+                        crate::trust::admit_magic_signed(*d, m, sh, add, report.p7_policy, report)
+                    };
+                    if admitted {
+                        report.magic_divisions_synthesized += 1;
+                        report.estimated_cycles_saved += 26;
+                    }
                 }
             }
         }
@@ -2722,85 +2944,6 @@ fn estimate_stmts_cost(stmts: &[SirStmt]) -> u64 {
             _ => 1,
         })
         .sum()
-}
-
-/// Computes exact Granlund-Montgomery signed 64-bit magic multiplier `(magic_m, shift_s, add_flag)`
-/// for positive constant divisor `d >= 2`, replacing 35-cycle `idiv` with 3-cycle `imul + sar`!
-pub fn magic_signed_i64(d: i64) -> (i64, u8, bool) {
-    debug_assert!(d >= 2);
-    if (d as u64).is_power_of_two() {
-        let k = d.trailing_zeros() as u8;
-        let m_u64 = (1u64 << 63) + 1;
-        return (m_u64 as i64, k - 1, true);
-    }
-    let ad = d as u128;
-    let two63: u128 = 1u128 << 63;
-    let t = two63 + ((d as u64) >> 63) as u128;
-    let anc = t - 1 - (t % ad);
-    let mut p: u32 = 63;
-    let mut q1 = two63 / anc;
-    let mut r1 = two63 - q1 * anc;
-    let mut q2 = two63 / ad;
-    let mut r2 = two63 - q2 * ad;
-
-    loop {
-        p += 1;
-        q1 *= 2;
-        r1 *= 2;
-        if r1 >= anc {
-            q1 += 1;
-            r1 -= anc;
-        }
-        q2 *= 2;
-        r2 *= 2;
-        if r2 >= ad {
-            q2 += 1;
-            r2 -= ad;
-        }
-        let delta = ad - r2;
-        if q1 > delta || (q1 == delta && r1 == 0) {
-            break;
-        }
-    }
-
-    let m_u64 = (q2 + 1) as u64;
-    let m_i64 = m_u64 as i64;
-    let shift = (p - 64) as u8;
-    let need_add = m_i64 < 0;
-    (m_i64, shift, need_add)
-}
-
-/// Unsigned magic multiplier for division/modulo by a positive constant `d >= 2`
-/// that is **not** a power of two. Returns `Some((m, shift))` such that
-/// `floor(x / d) == (x * m) >> (64 + shift)` for all `0 <= x < 2^64`, or `None` when no
-/// 64-bit round-up magic exists for `d` (the caller must then fall back to the signed path).
-///
-/// This is the Granlund–Montgomery **round-up** magic: `m = ceil(2^(64+s) / d)` for the
-/// smallest shift `s` satisfying the admissibility bound `(2^64 - 1) * e < 2^(64+s)`, where
-/// `e = m*d - 2^(64+s)` (the round-up error, always in `[0, d)`). Unlike the signed magic,
-/// the unsigned variant needs **no** `+x` correction — the shift alone makes it exact. The
-/// multiplier must also fit in a `u64` (`m < 2^64`); some divisors (e.g. `d=7`) admit no such
-/// round-up magic and return `None`.
-///
-/// NOTE: this is a *different* magic from [`magic_signed_i64`] for most divisors (e.g. `d=5`
-/// gives `m=0xcccccccccccccccd, shift=2` here vs `m=0x0666666666666667, shift=1` signed),
-/// so the unsigned codegen path must use this function, not the signed one.
-pub fn magic_unsigned_i64(d: i64) -> Option<(u64, u8)> {
-    let d = d as u64;
-    debug_assert!(d >= 2 && !d.is_power_of_two());
-    let mut s: u32 = 0;
-    while s <= 63 {
-        let m128 = ((1u128 << (64 + s)) + d as u128 - 1) / d as u128; // ceil(2^(64+s)/d)
-        if m128 < (1u128 << 64) {
-            let m = m128 as u64;
-            let e = (m as u128) * (d as u128) - (1u128 << (64 + s)); // m*d - 2^(64+s), in [0, d)
-            if ((1u128 << 64) - 1) * e < (1u128 << (64 + s)) {
-                return Some((m, s as u8));
-            }
-        }
-        s += 1;
-    }
-    None
 }
 
 // ============================================================================

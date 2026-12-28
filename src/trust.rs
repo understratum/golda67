@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
     BinOp, CompiledProgram, SirCfgTerm, SirExpr, SirFunc, SirStmt, Type, UnaryOp, VecLoopKind,
@@ -2382,6 +2382,852 @@ pub fn locals_only_view(func: &SirFunc) -> SirFunc {
         locals: func.locals.clone(),
         body: Vec::new(),
         span: func.span,
+    }
+}
+
+/// Computes exact Granlund-Montgomery signed 64-bit magic multiplier `(magic_m, shift_s, add_flag)`
+/// for positive constant divisor `d >= 2`, replacing 35-cycle `idiv` with 3-cycle `imul + sar`!
+pub fn magic_signed_i64(d: i64) -> (i64, u8, bool) {
+    debug_assert!(d >= 2);
+    if (d as u64).is_power_of_two() {
+        let k = d.trailing_zeros() as u8;
+        let m_u64 = (1u64 << 63) + 1;
+        return (m_u64 as i64, k - 1, true);
+    }
+    let ad = d as u128;
+    let two63: u128 = 1u128 << 63;
+    let t = two63 + ((d as u64) >> 63) as u128;
+    let anc = t - 1 - (t % ad);
+    let mut p: u32 = 63;
+    let mut q1 = two63 / anc;
+    let mut r1 = two63 - q1 * anc;
+    let mut q2 = two63 / ad;
+    let mut r2 = two63 - q2 * ad;
+
+    loop {
+        p += 1;
+        q1 *= 2;
+        r1 *= 2;
+        if r1 >= anc {
+            q1 += 1;
+            r1 -= anc;
+        }
+        q2 *= 2;
+        r2 *= 2;
+        if r2 >= ad {
+            q2 += 1;
+            r2 -= ad;
+        }
+        let delta = ad - r2;
+        if q1 > delta || (q1 == delta && r1 == 0) {
+            break;
+        }
+    }
+
+    let m_u64 = (q2 + 1) as u64;
+    let m_i64 = m_u64 as i64;
+    let shift = (p - 64) as u8;
+    let need_add = m_i64 < 0;
+    (m_i64, shift, need_add)
+}
+
+/// Unsigned magic multiplier for division/modulo by a positive constant `d >= 2`
+/// that is **not** a power of two. Returns `Some((m, shift))` such that
+/// `floor(x / d) == (x * m) >> (64 + shift)` for all `0 <= x < 2^64`, or `None` when no
+/// 64-bit round-up magic exists for `d` (the caller must then fall back to the signed path).
+///
+/// This is the Granlund–Montgomery **round-up** magic: `m = ceil(2^(64+s) / d)` for the
+/// smallest shift `s` satisfying the admissibility bound `(2^64 - 1) * e < 2^(64+s)`, where
+/// `e = m*d - 2^(64+s)` (the round-up error, always in `[0, d)`). Unlike the signed magic,
+/// the unsigned variant needs **no** `+x` correction — the shift alone makes it exact. The
+/// multiplier must also fit in a `u64` (`m < 2^64`); some divisors (e.g. `d=7`) admit no such
+/// round-up magic and return `None`.
+///
+/// NOTE: this is a *different* magic from [`magic_signed_i64`] for most divisors (e.g. `d=5`
+/// gives `m=0xcccccccccccccccd, shift=2` here vs `m=0x0666666666666667, shift=1` signed),
+/// so the unsigned codegen path must use this function, not the signed one.
+pub fn magic_unsigned_i64(d: i64) -> Option<(u64, u8)> {
+    let d = d as u64;
+    debug_assert!(d >= 2 && !d.is_power_of_two());
+    let mut s: u32 = 0;
+    while s <= 63 {
+        let m128 = ((1u128 << (64 + s)) + d as u128 - 1) / d as u128; // ceil(2^(64+s)/d)
+        if m128 < (1u128 << 64) {
+            let m = m128 as u64;
+            let e = (m as u128) * (d as u128) - (1u128 << (64 + s)); // m*d - 2^(64+s), in [0, d)
+            if ((1u128 << 64) - 1) * e < (1u128 << (64 + s)) {
+                return Some((m, s as u8));
+            }
+        }
+        s += 1;
+    }
+    None
+}
+
+/// Verify a claimed signed magic triple `(d, m, shift, add)` for the
+/// codegen signed-template sequence (imulhi, optional `+x`, sar,
+/// sign correction). The checker re-derives the canonical triple
+/// from `d` alone via the single-source synthesis above and requires
+/// exact equality -- any perturbation (off-by-one `m`, shifted
+/// `shift`, flipped `add`) and any signed/unsigned conflated triple
+/// denies. Exactness is deliberate: a round-up unsigned triple can
+/// coincidentally satisfy the signed Granlund-Montgomery conditions
+/// at a larger shift (e.g. d = 5), so a sufficiency-style check
+/// cannot deny conflation; synthesis correctness itself is pinned
+/// by the property grid against i128/u128 reference division
+/// (`tests/magic_triple_verifier_tests.rs`, `tests/magic_division_property_tests.rs`).
+/// Domain: `d >= 2` (the template contract -- divisors 0/1/-1 never
+/// reach the template, so the `MIN / -1` overflow trap is
+/// structurally preserved); power-of-two divisors use the
+/// synthesis special case exactly.
+pub fn check_magic_triple_signed(d: i64, m: i64, shift: u8, add: bool) -> bool {
+    d >= 2 && magic_signed_i64(d) == (m, shift, add)
+}
+
+/// Verify a claimed unsigned round-up magic pair `(d, m, shift)`:
+/// floor(x / d) == (x * m) >> (64 + shift) for all x < 2^64. Same
+/// exact re-derivation discipline as the signed verifier: the
+/// claimed pair must equal the synthesized round-up pair for `d`.
+/// Domain: `2 <= d <= i64::MAX`, non-power-of-two. Powers of two
+/// are outside the unsigned template domain (codegen owns them via
+/// the shift/mask fastpaths) and deny here.
+pub fn check_magic_triple_unsigned(d: u64, m: u64, shift: u8) -> bool {
+    d >= 2
+        && d <= i64::MAX as u64
+        && !d.is_power_of_two()
+        && magic_unsigned_i64(d as i64) == Some((m, shift))
+}
+
+/// Admission gate for a synthesized signed magic triple (S9/C2).
+/// Same counter/policy algebra as `admit_rewrite`: accept admits
+/// everywhere; deny records PatternMismatch and admits only under
+/// non-Certified policy. The claimed triple is re-verified by
+/// `check_magic_triple_signed`, never trusted from the site.
+pub fn admit_magic_signed(
+    d: i64, m: i64, shift: u8, add: bool, policy: Policy,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    if check_magic_triple_signed(d, m, shift, add) {
+        report.p7_admitted += 1;
+        true
+    } else {
+        report.p7_rejected_pattern_mismatch += 1;
+        if policy.is_certified() { false } else { report.p7_admitted += 1; true }
+    }
+}
+
+/// Admission gate for a synthesized unsigned magic pair (S9/C2);
+/// see `admit_magic_signed` for the counter/policy algebra.
+pub fn admit_magic_unsigned(
+    d: i64, m: u64, shift: u8, policy: Policy,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    if d >= 2 && check_magic_triple_unsigned(d as u64, m, shift) {
+        report.p7_admitted += 1;
+        true
+    } else {
+        report.p7_rejected_pattern_mismatch += 1;
+        if policy.is_certified() { false } else { report.p7_admitted += 1; true }
+    }
+}
+
+/// Frame proof for the runtime-divisor magic rewrite (S9/C2): the
+/// divisor slot must be provably `>= 2` from its frame type and the
+/// dividend interval non-negative -- both re-read here (frame data,
+/// F1), mirroring the LICM collection guards (`slot_iv.lo >= 2`,
+/// `lhs_iv.lo >= 0`). Anything unproven denies: the plain Div, with
+/// its trap semantics, is kept under Certified.
+pub fn check_runtime_magic_frame(
+    locals: &[crate::ast::LocalSlot], d_slot: usize, lhs_iv: &crate::ast::Interval,
+) -> bool {
+    lhs_iv.lo >= 0
+        && matches!(locals.get(d_slot).map(|l| &l.ty), Some(crate::ast::Type::Int(iv)) if iv.lo >= 2)
+}
+
+/// Counter/policy gate for one runtime-divisor rewrite candidate;
+/// deny class is OperandType (unproven frame intervals, BCE
+/// precedent). See `admit_magic_signed` for the algebra.
+pub fn admit_runtime_magic(
+    locals: &[crate::ast::LocalSlot], d_slot: usize, lhs_iv: &crate::ast::Interval,
+    policy: Policy, report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    if check_runtime_magic_frame(locals, d_slot, lhs_iv) {
+        report.p7_admitted += 1;
+        true
+    } else {
+        report.p7_rejected_operand_type += 1;
+        if policy.is_certified() { false } else { report.p7_admitted += 1; true }
+    }
+}
+
+
+/// Loop-body write sets for the LICM family (C9 facility, F4-lite
+/// predicate form; design `p7_class_c_facility_design.md` §C9).
+/// The checker independently recomputes scalar/mem writes over a
+/// loop body -- Let/Assign slots (scalars), IndexAssign/FieldAssign
+/// bases (mems), nested bodies, expression-level memory writers --
+/// mirroring the ssa_opt site scan (`collect_mutations`) and
+/// deliberately STRICTER in one respect, per the C9 design's
+/// "call kills": a user `Call` whose arguments mention Var(s)
+/// anywhere marks `s` scalar-written, because &mut aliasing
+/// cannot be excluded at SIR level. Scan failure (a form the
+/// walker cannot fully account for) poisons the verdict: every
+/// predicate below fails closed.
+#[derive(Default)]
+struct LicmWrites {
+    scalars: HashSet<usize>,
+    mems: HashSet<usize>,
+    all_mems: bool,
+    /// Total write mentions per slot (direct writes plus call-kill
+    /// mentions); backs the C9 part (1) "written exactly once"
+    /// obligation. Count semantics are deliberately fail-closed:
+    /// a call mentioning a slot twice counts two writes.
+    counts: HashMap<usize, usize>,
+}
+
+impl LicmWrites {
+    fn bump(&mut self, slot: usize) {
+        *self.counts.entry(slot).or_insert(0) += 1;
+    }
+}
+
+fn licm_scan_expr_writes(e: &SirExpr, w: &mut LicmWrites) -> bool {
+    match e {
+        SirExpr::StdCall {
+            func:
+                StdFn::BufWrite | StdFn::BufFill | StdFn::BufCopy | StdFn::DmaWrite
+                | StdFn::DmaSubmit | StdFn::DmaComplete | StdFn::DmaFree
+                | StdFn::AtomicStore | StdFn::AtomicFetchAdd | StdFn::AtomicCas
+                | StdFn::ArraySort | StdFn::ArrayReverse | StdFn::FreeBuf,
+            args,
+        } => {
+            if let Some(SirExpr::Var(bs)) = args.first() {
+                w.mems.insert(*bs);
+                w.bump(*bs);
+            }
+            args.iter().all(|a| licm_scan_expr_writes(a, w))
+        }
+        SirExpr::StdCall {
+            func:
+                StdFn::TryResizeBuf | StdFn::MapPages | StdFn::ProtectPages
+                | StdFn::UnmapPages | StdFn::HostClockRead | StdFn::HostFstat
+                | StdFn::HostLstat | StdFn::HostReadDir | StdFn::HostRead
+                | StdFn::SretStore { .. } | StdFn::SliceSet { .. },
+            args,
+        } => {
+            // May alias any local array/buffer (site precedent).
+            w.all_mems = true;
+            args.iter().all(|a| licm_scan_expr_writes(a, w))
+        }
+        SirExpr::StdCall { args, .. } => args.iter().all(|a| licm_scan_expr_writes(a, w)),
+        SirExpr::Call { args, .. } => {
+            for a in args {
+                match a {
+                    SirExpr::StdCall {
+                        func: StdFn::SretBorrow | StdFn::SliceFromArray | StdFn::SliceFromBuf,
+                        args: sargs,
+                    } => {
+                        if let Some(SirExpr::Var(bs)) = sargs.first() {
+                            w.mems.insert(*bs);
+                            w.bump(*bs);
+                        }
+                    }
+                    SirExpr::Var(_) | SirExpr::Select { .. } | SirExpr::Call { .. }
+                    | SirExpr::StdCall { func: StdFn::SliceSubslice { .. } | StdFn::FatPtrMake, .. } => {
+                        w.all_mems = true;
+                    }
+                    _ => {}
+                }
+                // Design call-kill: any Var mentioned in a user-call
+                // argument may be mutated through the call.
+                let mut vars = HashSet::new();
+                if !licm_expr_read_slots(a, &mut vars) { return false; }
+                for v in vars {
+                    w.scalars.insert(v);
+                    w.bump(v);
+                }
+                if !licm_scan_expr_writes(a, w) { return false; }
+            }
+            true
+        }
+        SirExpr::Binary { lhs, rhs, .. } | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs) | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs) | SirExpr::Min(lhs, rhs) | SirExpr::Max(lhs, rhs) => {
+            licm_scan_expr_writes(lhs, w) && licm_scan_expr_writes(rhs, w)
+        }
+        SirExpr::Unary { expr: a, .. } | SirExpr::Popcnt(a) | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a) | SirExpr::Bswap(a) | SirExpr::Abs(a) | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a) => licm_scan_expr_writes(a, w),
+        SirExpr::Fma { a, b, c } | SirExpr::Clamp(a, b, c)
+        | SirExpr::Select { cond: a, then_val: b, else_val: c } => {
+            licm_scan_expr_writes(a, w) && licm_scan_expr_writes(b, w) && licm_scan_expr_writes(c, w)
+        }
+        SirExpr::Lea { base, index, .. } => {
+            base.as_ref().is_none_or(|b| licm_scan_expr_writes(b, w))
+                && licm_scan_expr_writes(index, w)
+        }
+        SirExpr::Index { idx, .. } => licm_scan_expr_writes(idx, w),
+        SirExpr::SafeGetOr { idx, fallback, .. } => {
+            licm_scan_expr_writes(idx, w) && licm_scan_expr_writes(fallback, w)
+        }
+        SirExpr::FieldLoad { .. } => true,
+        SirExpr::ArrayLit { elems, .. } | SirExpr::StructLit { fields: elems, .. } => {
+            elems.iter().all(|a| licm_scan_expr_writes(a, w))
+        }
+        SirExpr::ArrayRepeat { val, .. } => licm_scan_expr_writes(val, w),
+        SirExpr::RuntimeDivMagic { dividend, divisor, .. } => {
+            licm_scan_expr_writes(dividend, w) && licm_scan_expr_writes(divisor, w)
+        }
+        SirExpr::ClosedFormLinearSum { start, end, .. } => {
+            licm_scan_expr_writes(start, w) && licm_scan_expr_writes(end, w)
+        }
+        SirExpr::ClosedFormSquareSum { end } | SirExpr::ClosedFormXorZeroToN { end } => {
+            licm_scan_expr_writes(end, w)
+        }
+        SirExpr::ParReduce { start, end, init, body_expr, .. } => {
+            licm_scan_expr_writes(start, w) && licm_scan_expr_writes(end, w)
+                && licm_scan_expr_writes(init, w) && licm_scan_expr_writes(body_expr, w)
+        }
+        SirExpr::Await { .. } | SirExpr::Int(_) | SirExpr::FloatBits(_) | SirExpr::Bool(_)
+        | SirExpr::StrId(_) | SirExpr::Var(_) => true,
+    }
+}
+
+fn licm_scan_writes(stmts: &[SirStmt], w: &mut LicmWrites) -> bool {
+    for s in stmts {
+        let ok = match s {
+            SirStmt::Let { slot, init } | SirStmt::Assign { slot, val: init } => {
+                w.scalars.insert(*slot);
+                w.bump(*slot);
+                licm_scan_expr_writes(init, w)
+            }
+            SirStmt::IndexAssign { base_slot, idx, val } => {
+                w.mems.insert(*base_slot);
+                w.bump(*base_slot);
+                licm_scan_expr_writes(idx, w) && licm_scan_expr_writes(val, w)
+            }
+            SirStmt::FieldAssign { base_slot, val, .. } => {
+                w.mems.insert(*base_slot);
+                w.bump(*base_slot);
+                licm_scan_expr_writes(val, w)
+            }
+            SirStmt::Expr(e) => licm_scan_expr_writes(e, w),
+            SirStmt::Return(Some(e)) => licm_scan_expr_writes(e, w),
+            SirStmt::Return(None) | SirStmt::Break | SirStmt::Continue => true,
+            SirStmt::If { cond, then_body, else_body } => {
+                licm_scan_expr_writes(cond, w)
+                    && licm_scan_writes(then_body, w)
+                    && licm_scan_writes(else_body, w)
+            }
+            SirStmt::While { cond, body } => {
+                licm_scan_expr_writes(cond, w) && licm_scan_writes(body, w)
+            }
+            SirStmt::ForRange { iter_slot, start, end, body, .. } => {
+                w.scalars.insert(*iter_slot);
+                w.bump(*iter_slot);
+                licm_scan_expr_writes(start, w)
+                    && licm_scan_expr_writes(end, w)
+                    && licm_scan_writes(body, w)
+            }
+            SirStmt::Switch { scrut, cases, default_body } => {
+                licm_scan_expr_writes(scrut, w)
+                    && cases.iter().all(|(_, cb)| licm_scan_writes(cb, w))
+                    && licm_scan_writes(default_body, w)
+            }
+            SirStmt::SimdVecLoop { dst_slot, .. } => {
+                w.mems.insert(*dst_slot);
+                w.bump(*dst_slot);
+                true
+            }
+            SirStmt::Prefetch { idx, .. } => licm_scan_expr_writes(idx, w),
+            SirStmt::TailCallSelf { args } => args.iter().all(|a| licm_scan_expr_writes(a, w)),
+            SirStmt::CfgGraph { blocks, .. } => {
+                blocks.iter().all(|b| {
+                    licm_scan_writes(&b.stmts, w)
+                        && match &b.term {
+                            SirCfgTerm::Branch { cond, .. } => licm_scan_expr_writes(cond, w),
+                            SirCfgTerm::Return(Some(e)) => licm_scan_expr_writes(e, w),
+                            _ => true,
+                        }
+                })
+            }
+        };
+        if !ok { return false; }
+    }
+    true
+}
+
+/// Read slots of an expression (Var uses plus Index/SafeGetOr/
+/// FieldLoad bases), mirroring `ssa_opt::collect_read_slots_expr`.
+/// Returns false on a form the collector cannot account for
+/// (fail-closed poison for callers).
+fn licm_expr_read_slots(e: &SirExpr, out: &mut HashSet<usize>) -> bool {
+    match e {
+        SirExpr::Var(s) => {
+            out.insert(*s);
+            true
+        }
+        SirExpr::Await { future_slot } => {
+            out.insert(*future_slot);
+            true
+        }
+        SirExpr::Index { base_slot, idx, .. } => {
+            out.insert(*base_slot);
+            licm_expr_read_slots(idx, out)
+        }
+        SirExpr::SafeGetOr { base_slot, idx, fallback, .. } => {
+            out.insert(*base_slot);
+            licm_expr_read_slots(idx, out) && licm_expr_read_slots(fallback, out)
+        }
+        SirExpr::FieldLoad { base_slot, .. } => {
+            out.insert(*base_slot);
+            true
+        }
+        SirExpr::ArrayLit { elems, .. } | SirExpr::StructLit { fields: elems, .. } => {
+            elems.iter().all(|el| licm_expr_read_slots(el, out))
+        }
+        SirExpr::ArrayRepeat { val, .. } => licm_expr_read_slots(val, out),
+        SirExpr::Unary { expr: a, .. } | SirExpr::Popcnt(a) | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a) | SirExpr::Bswap(a) | SirExpr::Abs(a) | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a) | SirExpr::ClosedFormSquareSum { end: a }
+        | SirExpr::ClosedFormXorZeroToN { end: a } => licm_expr_read_slots(a, out),
+        SirExpr::ClosedFormLinearSum { start, end, .. } => {
+            licm_expr_read_slots(start, out) && licm_expr_read_slots(end, out)
+        }
+        SirExpr::Binary { lhs, rhs, .. } | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs) | SirExpr::Rotr(lhs, rhs) | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs) | SirExpr::Max(lhs, rhs) => {
+            licm_expr_read_slots(lhs, out) && licm_expr_read_slots(rhs, out)
+        }
+        SirExpr::RuntimeDivMagic { dividend, divisor, mul_slot, shift_slot } => {
+            out.insert(*mul_slot);
+            out.insert(*shift_slot);
+            licm_expr_read_slots(dividend, out) && licm_expr_read_slots(divisor, out)
+        }
+        SirExpr::Fma { a, b, c } | SirExpr::Clamp(a, b, c)
+        | SirExpr::Select { cond: a, then_val: b, else_val: c } => {
+            licm_expr_read_slots(a, out) && licm_expr_read_slots(b, out) && licm_expr_read_slots(c, out)
+        }
+        SirExpr::Lea { base, index, .. } => {
+            base.as_ref().is_none_or(|b| licm_expr_read_slots(b, out))
+                && licm_expr_read_slots(index, out)
+        }
+        SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
+            args.iter().all(|a| licm_expr_read_slots(a, out))
+        }
+        SirExpr::ParReduce { start, end, init, body_expr, .. } => {
+            licm_expr_read_slots(start, out) && licm_expr_read_slots(end, out)
+                && licm_expr_read_slots(init, out) && licm_expr_read_slots(body_expr, out)
+        }
+        SirExpr::Int(_) | SirExpr::FloatBits(_) | SirExpr::Bool(_) | SirExpr::StrId(_) => true,
+    }
+}
+
+/// C9 divider facility: the runtime divisor slot must be provably
+/// unwritten inside the loop body (recomputed from the body here,
+/// never trusted from the site's mutation sets). Any write form --
+/// direct assignment at any nesting depth, memory-base write, or
+/// a user call mentioning the slot (call kill) -- denies. An
+/// unaccountable body form denies (fail-closed).
+pub fn check_divisor_invariant(body: &[SirStmt], d_slot: usize) -> bool {
+    let mut w = LicmWrites::default();
+    if !licm_scan_writes(body, &mut w) { return false; }
+    !w.scalars.contains(&d_slot) && !w.mems.contains(&d_slot)
+}
+
+/// Counter/policy gate for the divider invariance proof; deny class
+/// is OperandType (unproven frame obligation, same family as
+/// `admit_runtime_magic`).
+pub fn admit_divisor_invariant(
+    body: &[SirStmt], d_slot: usize, policy: Policy,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    if check_divisor_invariant(body, d_slot) {
+        report.p7_admitted += 1;
+        true
+    } else {
+        report.p7_rejected_operand_type += 1;
+        if policy.is_certified() { false } else { report.p7_admitted += 1; true }
+    }
+}
+
+
+fn licm_expr_reads_mem(e: &SirExpr) -> bool {
+    match e {
+        SirExpr::Index { .. } | SirExpr::SafeGetOr { .. } | SirExpr::FieldLoad { .. } => true,
+        SirExpr::Unary { expr: a, .. } | SirExpr::Popcnt(a) | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a) | SirExpr::Bswap(a) | SirExpr::Abs(a) | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a) => licm_expr_reads_mem(a),
+        SirExpr::Binary { lhs, rhs, .. } | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs) | SirExpr::Rotr(lhs, rhs) | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs) | SirExpr::Max(lhs, rhs) => {
+            licm_expr_reads_mem(lhs) || licm_expr_reads_mem(rhs)
+        }
+        SirExpr::Fma { a, b, c } | SirExpr::Clamp(a, b, c)
+        | SirExpr::Select { cond: a, then_val: b, else_val: c } => {
+            licm_expr_reads_mem(a) || licm_expr_reads_mem(b) || licm_expr_reads_mem(c)
+        }
+        SirExpr::ClosedFormLinearSum { start, end, .. } => {
+            licm_expr_reads_mem(start) || licm_expr_reads_mem(end)
+        }
+        SirExpr::ClosedFormSquareSum { end } | SirExpr::ClosedFormXorZeroToN { end } => {
+            licm_expr_reads_mem(end)
+        }
+        SirExpr::RuntimeDivMagic { dividend, divisor, .. } => {
+            licm_expr_reads_mem(dividend) || licm_expr_reads_mem(divisor)
+        }
+        SirExpr::Lea { base, index, .. } => {
+            base.as_ref().is_some_and(|b| licm_expr_reads_mem(b)) || licm_expr_reads_mem(index)
+        }
+        SirExpr::ArrayLit { elems, .. } | SirExpr::StructLit { fields: elems, .. } => {
+            elems.iter().any(licm_expr_reads_mem)
+        }
+        SirExpr::ArrayRepeat { val, .. } => licm_expr_reads_mem(val),
+        SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
+            args.iter().any(licm_expr_reads_mem)
+        }
+        SirExpr::ParReduce { start, end, init, body_expr, .. } => {
+            licm_expr_reads_mem(start) || licm_expr_reads_mem(end)
+                || licm_expr_reads_mem(init) || licm_expr_reads_mem(body_expr)
+        }
+        SirExpr::Int(_) | SirExpr::FloatBits(_) | SirExpr::Bool(_) | SirExpr::StrId(_)
+        | SirExpr::Var(_) | SirExpr::Await { .. } => false,
+    }
+}
+
+/// C9 part (1) invariant-Let facility: the checker re-derives the
+/// three design obligations over the current loop body (the site
+/// hands us the body with earlier hoists already removed, so
+/// chained invariant lets re-derive cleanly):
+///   * init reads only slots never written in the body
+///     (recomputed writes incl. nested stmts and call kills);
+///   * init is `droppable` -- a zero-trip loop must not gain a
+///     trap (denies Div/Rem/Index/SafeGetOr and effectful forms;
+///     the site's `is_side_effect_free` alone admits trapping
+///     inits, which is exactly the design's adversarial case);
+///   * the let's slot is written exactly once in the body (the
+///     hoisted Let itself; call-kill mentions count as writes).
+/// Any unaccountable form denies (fail-closed).
+pub fn check_licm_let_admissible(body: &[SirStmt], slot: usize, init: &SirExpr) -> bool {
+    let mut w = LicmWrites::default();
+    if !licm_scan_writes(body, &mut w) { return false; }
+    if w.counts.get(&slot).copied().unwrap_or(0) != 1 { return false; }
+    if droppable(init).is_err() { return false; }
+    let mut reads = HashSet::new();
+    if !licm_expr_read_slots(init, &mut reads) { return false; }
+    if reads.iter().any(|r| w.scalars.contains(r)) { return false; }
+    if licm_expr_reads_mem(init) && (w.all_mems || reads.iter().any(|r| w.mems.contains(r))) {
+        return false;
+    }
+    true
+}
+
+/// Counter/policy gate for the invariant-Let hoist; deny class is
+/// OperandType (unproven invariance obligation, same family as
+/// `admit_runtime_magic` / `admit_divisor_invariant`).
+pub fn admit_licm_let_hoist(
+    body: &[SirStmt], slot: usize, init: &SirExpr, policy: Policy,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    if check_licm_let_admissible(body, slot, init) {
+        report.p7_admitted += 1;
+        true
+    } else {
+        report.p7_rejected_operand_type += 1;
+        if policy.is_certified() { false } else { report.p7_admitted += 1; true }
+    }
+}
+
+/// C9 part (2) ArraySum facility: the sum's base slot must be
+/// unwritten over the whole span that executes from the preheader
+/// point -- site-supplied `span` is `preheader ++ body` (hoisted
+/// lets are preheader writes; writes before the preheader point
+/// happen-before the loop and cannot affect invariance). The
+/// recomputed scan includes nested bodies and call kills, so an
+/// aliasing `arr[i] = ...` anywhere in the span denies. Fail
+/// closed on unaccountable forms and on all-mems poisoning. (The
+/// ArraySum itself needs no `droppable` proof: it is a pure read
+/// of a fixed-size array -- trap-free by construction, and its
+/// result is dead on a zero-trip loop.)
+pub fn check_arraysum_base_unwritten(span: &[SirStmt], base_slot: usize) -> bool {
+    let mut w = LicmWrites::default();
+    if !licm_scan_writes(span, &mut w) { return false; }
+    !w.all_mems && !w.scalars.contains(&base_slot) && !w.mems.contains(&base_slot)
+}
+
+/// Counter/policy gate for the ArraySum hoist; deny class is
+/// OperandType (same algebra as `admit_licm_let_hoist`).
+pub fn admit_arraysum_hoist(
+    span: &[SirStmt], base_slot: usize, policy: Policy,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    if check_arraysum_base_unwritten(span, base_slot) {
+        report.p7_admitted += 1;
+        true
+    } else {
+        report.p7_rejected_operand_type += 1;
+        if policy.is_certified() { false } else { report.p7_admitted += 1; true }
+    }
+}
+
+
+/// C1 LEA-identity facility (design §C1): one normalizer/checker
+/// for the whole superopt Lea fusion family (x+x, Add-Lea fusions
+/// and disp folds, Sub-Lea cancels/disp, Mul small-const synthesis).
+/// Both sides normalize to coefficient form `(const, Σ coeff_i ·
+/// atom_i)` over structural atoms (non-decomposable subexprs;
+/// atom identity is `expr_eq`), coefficients compared as wrapping
+/// i64 values (mod 2^64). Every site is a wrapping-linear identity,
+/// so form equality is the proof. Obligations, all re-derived here
+/// and never trusted from the site:
+///   * both sides normalize to linear form (fail-closed cap);
+///   * when the after side is a Lea, its encoding is hardware-exact:
+///     scale in {1,2,4,8} (whitelist -- scale-3-shaped encodings the
+///     machine cannot emit deny even when the identity holds) and
+///     disp fitting i32 (the node field is i32, so the binding form
+///     of the obligation is that normalization runs in i64: a fusion
+///     whose implied disp overflows i32 cannot match any
+///     representable after form and denies on form equality -- the
+///     checker's re-derivation of the sites' `i32::try_from` guard,
+///     now applied to ALL forms, not only the Add disp-folds);
+///   * every atom is int-typed in the frame (`int_typed` -- the
+///     coefficient arithmetic is wrapping-integer arithmetic;
+///     float-bits atoms deny OperandType, as do Index/Call atoms,
+///     which `int_typed` does not prove);
+///   * equal normal forms mod 2^64;
+///   * occurrence counts: an atom evaluated FEWER times in the
+///     after form than in the before form (Sub-Lea cancels) must be
+///     `droppable` -- its trap/effect cannot silently vanish.
+///     Equal counts admit regardless of trapping (x+x duplicates
+///     the atom in both forms; trap behavior is preserved by
+///     construction). Increased counts admit because int-typed
+///     atoms are pure -- there is no effect to duplicate, and a
+///     pure trap fires identically at its first evaluation either
+///     way (Mul *3/*5/*9 duplicate the atom in the after form).
+/// Deny classes: PatternMismatch for form/encoding/count failures,
+/// OperandType for non-int-typed atoms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaDeny {
+    PatternMismatch,
+    OperandType,
+}
+
+struct LeaNorm {
+    konst: i64,
+    terms: Vec<(SirExpr, i64)>,
+}
+
+/// Fail-closed size cap on normal forms (site terms are tiny;
+/// anything larger is not a LEA-fusion shape).
+const LEA_NORM_CAP: usize = 64;
+
+impl LeaNorm {
+    fn konst_of(k: i64) -> Self {
+        LeaNorm { konst: k, terms: Vec::new() }
+    }
+    fn atom_of(atom: SirExpr) -> Self {
+        LeaNorm { konst: 0, terms: vec![(atom, 1)] }
+    }
+    fn is_const(&self) -> bool {
+        self.terms.is_empty()
+    }
+    fn add_term(&mut self, atom: &SirExpr, coeff: i64) -> Option<()> {
+        if coeff == 0 { return Some(()); }
+        for (a, c) in &mut self.terms {
+            if expr_eq(a, atom) {
+                *c = c.wrapping_add(coeff);
+                return Some(());
+            }
+        }
+        if self.terms.len() >= LEA_NORM_CAP { return None; }
+        self.terms.push((atom.clone(), coeff));
+        Some(())
+    }
+    fn absorb(&mut self, other: &LeaNorm, sign: i64) -> Option<()> {
+        self.konst = self.konst.wrapping_add(other.konst.wrapping_mul(sign));
+        for (a, c) in &other.terms {
+            self.add_term(a, c.wrapping_mul(sign))?;
+        }
+        self.terms.retain(|(_, c)| *c != 0);
+        Some(())
+    }
+    fn scale_by(&mut self, k: i64) {
+        self.konst = self.konst.wrapping_mul(k);
+        for (_, c) in &mut self.terms {
+            *c = c.wrapping_mul(k);
+        }
+        self.terms.retain(|(_, c)| *c != 0);
+    }
+    fn eq_form(&self, other: &LeaNorm) -> bool {
+        if self.konst != other.konst || self.terms.len() != other.terms.len() {
+            return false;
+        }
+        other.terms.iter().all(|(a, c)| {
+            self.terms.iter().any(|(a2, c2)| *c == *c2 && expr_eq(a, a2))
+        })
+    }
+}
+
+fn lea_normalize(e: &SirExpr) -> Option<LeaNorm> {
+    match e {
+        SirExpr::Int(c) => Some(LeaNorm::konst_of(*c)),
+        SirExpr::Binary { op: BinOp::Add, lhs, rhs, .. } => {
+            let mut n = lea_normalize(lhs)?;
+            n.absorb(&lea_normalize(rhs)?, 1)?;
+            Some(n)
+        }
+        SirExpr::Binary { op: BinOp::Sub, lhs, rhs, .. } => {
+            let mut n = lea_normalize(lhs)?;
+            n.absorb(&lea_normalize(rhs)?, -1)?;
+            Some(n)
+        }
+        SirExpr::Binary { op: BinOp::Mul, lhs, rhs, .. } => {
+            let ln = lea_normalize(lhs)?;
+            let rn = lea_normalize(rhs)?;
+            if ln.is_const() {
+                let k = ln.konst;
+                let mut n = rn;
+                n.scale_by(k);
+                Some(n)
+            } else if rn.is_const() {
+                let k = rn.konst;
+                let mut n = ln;
+                n.scale_by(k);
+                Some(n)
+            } else {
+                // Non-linear product: the whole Mul is one atom.
+                Some(LeaNorm::atom_of(e.clone()))
+            }
+        }
+        SirExpr::Unary { op: UnaryOp::Neg, expr } => {
+            let mut n = lea_normalize(expr)?;
+            n.scale_by(-1);
+            Some(n)
+        }
+        SirExpr::Lea { base, index, scale, disp } => {
+            let mut n = lea_normalize(index)?;
+            n.scale_by(i64::from(*scale));
+            if let Some(b) = base {
+                n.absorb(&lea_normalize(b)?, 1)?;
+            }
+            n.konst = n.konst.wrapping_add(i64::from(*disp));
+            Some(n)
+        }
+        _ => Some(LeaNorm::atom_of(e.clone())),
+    }
+}
+
+/// Atom occurrence counts, mirroring `lea_normalize` decomposition
+/// boundaries exactly (atoms are counted whole, never descended).
+fn lea_bump(out: &mut Vec<(SirExpr, usize)>, atom: &SirExpr) {
+    for (a, n) in out.iter_mut() {
+        if expr_eq(a, atom) {
+            *n += 1;
+            return;
+        }
+    }
+    out.push((atom.clone(), 1));
+}
+
+fn lea_occurrences(e: &SirExpr, out: &mut Vec<(SirExpr, usize)>) {
+    match e {
+        SirExpr::Int(_) => {}
+        SirExpr::Binary { op: BinOp::Add | BinOp::Sub, lhs, rhs, .. } => {
+            lea_occurrences(lhs, out);
+            lea_occurrences(rhs, out);
+        }
+        SirExpr::Binary { op: BinOp::Mul, lhs, rhs, .. } => {
+            let l_const = lea_normalize(lhs).is_some_and(|n| n.is_const());
+            let r_const = lea_normalize(rhs).is_some_and(|n| n.is_const());
+            if l_const {
+                lea_occurrences(rhs, out);
+            } else if r_const {
+                lea_occurrences(lhs, out);
+            } else {
+                lea_bump(out, e);
+            }
+        }
+        SirExpr::Unary { op: UnaryOp::Neg, expr } => lea_occurrences(expr, out),
+        SirExpr::Lea { base, index, .. } => {
+            if let Some(b) = base {
+                lea_occurrences(b, out);
+            }
+            lea_occurrences(index, out);
+        }
+        _ => lea_bump(out, e),
+    }
+}
+
+fn lea_occurrence(out: &[(SirExpr, usize)], atom: &SirExpr) -> usize {
+    out.iter()
+        .find(|(a, _)| expr_eq(a, atom))
+        .map(|(_, n)| *n)
+        .unwrap_or(0)
+}
+
+/// The C1 checker: `before` may rewrite to `after` iff both sides
+/// have equal wrapping-linear normal forms over int-typed atoms,
+/// the after Lea encoding (when present) is hardware-exact, and no
+/// atom's evaluation count decreases without being droppable.
+pub fn check_lea_identity(
+    before: &SirExpr, after: &SirExpr, func: &SirFunc,
+) -> Result<(), LeaDeny> {
+    let nb = lea_normalize(before).ok_or(LeaDeny::PatternMismatch)?;
+    let na = lea_normalize(after).ok_or(LeaDeny::PatternMismatch)?;
+    // Hardware-exact after encoding (re-derived for every form).
+    if let SirExpr::Lea { scale, disp, .. } = after {
+        if !matches!(scale, 1 | 2 | 4 | 8) {
+            return Err(LeaDeny::PatternMismatch);
+        }
+        // The disp field is i32 by type; keep the range obligation
+        // explicit (i64 normalization above is what makes an
+        // overflowing implied disp deny on form equality below).
+        if i32::try_from(i64::from(*disp)).is_err() {
+            return Err(LeaDeny::PatternMismatch);
+        }
+    }
+    // Atoms int-typed in the frame (both forms).
+    for (atom, _) in nb.terms.iter().chain(na.terms.iter()) {
+        if !int_typed(atom, func) {
+            return Err(LeaDeny::OperandType);
+        }
+    }
+    if !nb.eq_form(&na) {
+        return Err(LeaDeny::PatternMismatch);
+    }
+    // Count decreases require droppable atoms.
+    let mut occ_before: Vec<(SirExpr, usize)> = Vec::new();
+    lea_occurrences(before, &mut occ_before);
+    let mut occ_after: Vec<(SirExpr, usize)> = Vec::new();
+    lea_occurrences(after, &mut occ_after);
+    for (atom, n_before) in &occ_before {
+        if lea_occurrence(&occ_after, atom) < *n_before && droppable(atom).is_err() {
+            return Err(LeaDeny::PatternMismatch);
+        }
+    }
+    Ok(())
+}
+
+/// Counter/policy gate for the LEA fusion family; deny classes map
+/// to the matching p7 counters (PatternMismatch / OperandType).
+/// Certified denies keep the original expression; Legacy admits
+/// with the deny recorded.
+pub fn admit_lea_identity(
+    before: &SirExpr, after: &SirExpr, func: &SirFunc, policy: Policy,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    match check_lea_identity(before, after, func) {
+        Ok(()) => {
+            report.p7_admitted += 1;
+            true
+        }
+        Err(deny) => {
+            match deny {
+                LeaDeny::PatternMismatch => report.p7_rejected_pattern_mismatch += 1,
+                LeaDeny::OperandType => report.p7_rejected_operand_type += 1,
+            }
+            if policy.is_certified() { false } else { report.p7_admitted += 1; true }
+        }
     }
 }
 

@@ -25,6 +25,10 @@ pub const INVOCATION_MAX_NESTING_DEPTH: usize = 512;
 pub const MACRO_EXPANDED_OUTPUT_MAX_BYTES: u64 = 64 * MIB;
 pub const MACRO_CAPTURE_MAX_BYTES: u64 = 64 * MIB;
 pub const CTFE_MAX_WORK_UNITS: usize = 20_000_000;
+// Phase 4a raw module sources use the existing import aggregate ceiling.
+// This alias is intentionally not a new numeric allowance: it keeps the raw
+// module-input accounting distinct from the single bundled lexer buffer.
+pub const INVOCATION_IMPORT_SOURCE_MAX_BYTES: u64 = IMPORT_AGGREGATE_MAX_BYTES;
 pub const REPEAT_CLONE_MAX_BYTES: u64 = 64 * MIB;
 pub const PERFECT_HASH_MAX_KEYS: usize = 100_000;
 pub const PERFECT_HASH_MAX_KEY_BYTES: u64 = 16 * MIB;
@@ -210,6 +214,20 @@ impl Default for InvocationBudget {
 impl InvocationBudget {
     pub fn new() -> Self {
         Self::with_limits(InvocationBudgetLimits::default())
+    }
+
+    /// Construct the budget for one file/import invocation.
+    ///
+    /// Local imports are bundled before lexing.  Their source buffers are
+    /// charged as they are registered, and the bundled buffer is then lexed
+    /// as an already-accounted source.  The existing aggregate import ceiling
+    /// is therefore also the ceiling for the raw module-source counter; no
+    /// second numeric import limit is introduced.  Per-file, bundled-output,
+    /// module-count and depth checks remain in the import bundler.
+    pub fn new_for_imports() -> Self {
+        let mut limits = InvocationBudgetLimits::default();
+        limits.source_bytes = INVOCATION_IMPORT_SOURCE_MAX_BYTES;
+        Self::with_limits(limits)
     }
 
     pub fn with_limits(limits: InvocationBudgetLimits) -> Self {
