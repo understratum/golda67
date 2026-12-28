@@ -1899,3 +1899,25 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   заряд call-graph inliner+S15 (вкл. trust-rescan upper bounds,
   charged-forever на deny-rollback); R24.4 tiers отложен до
   после B1; внешние callers — documented residual.
+- 2026-12-28: агент 4 сдал S22 PR #224 (head d60e728, 6 файлов
+  +800/−71), смержен самим агентом (merge f6fdfdb; координатор
+  сверил вживую one-shot: MERGED, чеки 6/6, состав чистый).
+  C12 cfg_block_merge: checker поверх полного CfgGraph —
+  партиция перевыводится попарным точным равенством stmts+term,
+  term-id буквально (разные Jump(self) не сливаются); expected
+  after строит чекер сам, зеркаля сайт (representative с
+  fallthrough-предпочтением arm-for-arm, entry сохранён или
+  ремапнут ровно как сайт, рёбра согласованы, вне групп
+  идентично; accept ⟺ ровно одна группа). Wiring per-group
+  admission (паттерн S21: snapshot сигнатур на пасс, witness по
+  живым блокам, применяется ровно admitted merge; deny не
+  откатывает соседей; batch-семантика осознанно изменена и
+  запинена; ≤4 пассов; счётчики post-admission). Достижимость:
+  plain sources не доводят (пробник удалён) — site-тесты
+  hand-built SIR через публичного owner'а + oracle. 16 тестов,
+  пины 0, compile-time 17.70s→17.14s внутри warm-разброса.
+  Остаток класса C: 3→2 (C13, C16). Следующий срез агента 4:
+  S23 — C13 CFG branch-chain load hoisting (whole-CfgGraph:
+  pure-load формы зеркалом хелпера, base/index не пишутся в
+  цепочке, trap-exposure — только total SafeGetOr или доказуемый
+  in-bounds interval discharge; без доказательства deny).
