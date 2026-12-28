@@ -1420,3 +1420,15 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   своему пути (DFS+callee+budgeted regalloc), legacy-остаток —
   явно в docs и здесь. R19 пакетом идёт без изменений; STOP
   по второму разу этим контрактом не требуется.
+- 2026-12-28: срез 0 агента 4 (loop_nest checked span + регрессия
+  span_overflow_literal_range_does_not_panic; 2 файла) открыт
+  PR #208 и СМЕРЖЕН координатором (2414d45; чеки 6/6 pass вживую,
+  дифф — один checked_sub bail-out в эвристике префетча).
+  Read-only карта whole_prog агента 4 принята (реестры из
+  prog.funcs, корни inline_in_stmts перечислены; subst сайта
+  неполна — checker с полным subst даст deny на расширениях,
+  безопасное направление). CfgGraph-термы (prelude в конец блока)
+  координатор подтверждает как documented residual ВНЕ скоупа
+  S15: в docs-addendum явно; остаток 9→8 при этом допустим
+  только с явной оговоркой резидуала (прецедент C6 stage-1).
+  Агент 4 продолжает S15 по решению A поверх main 2414d45.
