@@ -453,3 +453,69 @@ loop_nest debug-panics on span-overflowing literal ranges before
 superopt (pre-existing, outside C4). Battery: zero pin updates;
 compiler_tests wall median 13.36s -> 14.25s (+6.7% steady-state,
 under escalation threshold).
+
+Addendum S15 (C7 inlining): the `inline_expansion` stmt rule
+(src/trust.rs) admits whole-function inline expansions at the
+live whole_prog site (src/whole_prog.rs registries; the earlier
+superopt wiring is stage-1 on a dead path -- tiers.rs passes
+prior_funcs=&[]) only when the checker re-derives the expansion
+from the witness window plus a callee snapshot: site-shaped
+interpretations (superopt kernel; whole_prog expr cost<=28
+single terminal; whole_prog block 2..=6 Lets with sequential
+substitution), generalized roots (Let/Assign/Return/Expr/
+If-cond/IndexAssign), cost and speculatable mirrors, and
+snapshot exclusions mirroring the site registration filters
+exactly (shared addresses, async, param qword>1; purity is not
+a site condition and is not checked). Two checker-side
+completeness properties carry the safety argument: substitution
+is complete (site subst gaps on FloatBin/Fma/RuntimeDivMagic/
+ClosedForm*/ParReduce/Await deny on divergence -- safe
+direction, test-pinned), and at non-strict positions every
+materialized prelude Let must be droppable (constant-divisor
+Div/Rem/SafeDiv by k != 0,-1 admitted as non-trapping in the
+C7-local cf_droppable; variable divisors deny DroppedTrap;
+effectful args deny DroppedEffect). Structural obligations
+hard-deny at any policy with no counter movement; admission
+increments p7_admitted and the site counts whole_prog_inlined
+post-admission only, rolling back caller_locals/segment on
+deny. Residuals (recorded): CfgGraph pre_term expansions stay
+ungated-counted (stage-1 precedent, outside S15 scope);
+codegen evaluates Call args right-to-left while
+trust::eval_expr is left-to-right (pre-existing backend
+property, observed not changed); compile-time wall median
+14.67s -> 15.06s (+2.7%), battery green with zero pin updates.
+
+Addendum S16 (F4-lite + C14 single-use forwarding): the new
+`single_use_forward` stmt rule (src/trust.rs) admits
+forward_single_use_lets substitutions (src/ssa_opt.rs) only
+when the checker re-derives the whole window: pure-scalar
+init eligibility (site mirror, evaluated after interference
+so effect-class violations report first), independent recount
+(exactly one read of the forwarded slot, located in the use
+stmt, nested/implicit reads counted; the slot unwritten
+throughout the window), F4-lite WindowFrame interference over
+the between window (slot writes vs init deps, mem-base writes
+vs init load bases, Call kill-all when init loads) and
+execution-order pre-read interference inside the use stmt
+(If-branch sensitive), loopish/shared-address use denials
+mirroring the site's nonloop subst shapes, and structural
+equality between the site stmt and the checker's own complete
+substitution (cf_subst_complete). Obligations are
+deterministic: hard-deny at any policy via
+admit_single_use_forward; p7_admitted and the site's
+dce_eliminations count post-admission. F4-lite itself
+(WindowFrame slot/mem/call scans, load_forwarding
+stmt_interferes reimplemented over it) is verdict-identical
+on the corpus -- rejected and forward counters unchanged in
+every suite; the full flavour's FieldAssign/iter-slot/SimdVec
+interference widening is unreachable on well-typed windows.
+Residuals (recorded): loop-nested uses deny by pinned
+semantics (no loop-invariance proof attempted -- mirrors the
+site); intra-expr call ordering before the read is not
+analysed (unreachable interference for pure-scalar inits:
+scalar deps are unwritable by calls and load-carrying inits
+deny on eligibility). Pins: 4 exact p7_admitted asserts in
+p7_integration_tests +1 each (one C14 admission per program;
+measured, explained at each assert); compile-time wall median
+16.26s -> 15.39s (within baseline spread). Consumers C8/C11/
+C16 ride WindowFrame next.

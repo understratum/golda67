@@ -35,8 +35,16 @@ the writes-operand-0 test includes `SretStore`.
 
 ## Coverage
 
-`python3 benchmarks/p1_schema_coverage.py`: 51 of 385 `ALL` instances have a schema
-(16 scalar + 29 string/slice/array + 6 Sret/Ref). The Sret/Ref families contribute 6 instances.
+`python3 benchmarks/p1_schema_coverage.py`: 54 of 385 `ALL` instances have a schema
+(16 scalar + 29 string/slice/array + 6 Sret/Ref + 3 Fat). The Sret/Ref families contribute 6 instances;
+the Fat family (`FatPtrRawPtr`, `FatPtrRawLen`, `FatPtrMake`) contributes 3.
+
+Covered before the Fat slice (main `d8d3767`, recounted before start): **51 of 385**.
+Covered after the Fat slice: **54 of 385**.
+
+Fat slice: `FatPtrRawPtr`/`FatPtrRawLen` = `Exact(1)`, `[FatPtr] -> Int`; `FatPtrMake` = `Exact(2)`,
+`[Int, Int] -> Fat`. Operand kinds and result equal `signature()`. Both cross-target and x86-native.
+No verifier logic changed; tests in `tests/fat_ptr_schema_tests.rs`.
 
 ## Known gaps (stated plainly)
 

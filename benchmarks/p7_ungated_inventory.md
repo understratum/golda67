@@ -331,3 +331,165 @@ C14 single-use let forwarding, C16 len rematerialization --
 B3; C6 stage-2 deferred). Facilities: F2, F3, F5 built (F3
 consumed by C5/C6-stage-1); F4-lite predicate built (C9), full
 F4 witness form unbuilt.
+
+Addendum S15 (C7 inlining — facility implemented; slice 0 landed
+first as its own PR, #208 / merge 2414d45):
+
+Slice 0 (prerequisite, separate PR): loop_nest software-prefetch
+injection now uses a checked span (`e.checked_sub(*s)`, span >= 64
+required) -- the S14-noted latent debug panic on span-overflowing
+literal ranges is fixed in src/loop_nest.rs (regression in
+tests/closed_form_tests.rs: panics pre-fix, clean post-fix).
+
+C7 divergence map (the reason this took two attempts): the
+`inline_expansion` facility was first wired at the superopt
+inliner (src/superopt.rs inline_in_expr / inline_stmt_root), but
+that site is dead -- tiers.rs invokes superopt with
+prior_funcs=&[] (empty), so the superopt inliner never fires and
+the checker never saw a witness from it. The live inlining site
+is src/whole_prog.rs (run_whole_program_opt at O2/O3): two
+registries -- expr callees (single-statement body, terminal
+Return or speculatable If -> Select, cost <= 28) and block
+callees (2..=6 statements, Lets qword==1 cost<=18, terminal
+cost<=24) -- expanded in inline_in_stmts / inline_in_expr over
+Let/Assign/Return/Expr/If-cond/IndexAssign roots. Coordinator
+decision (option A): the superopt wiring stays as stage-1 (dead
+path, checker shared with the kernel interpretation); the live
+whole_prog site is gated. Option C (delete the superopt
+inliner) was rejected.
+
+Facility (src/trust.rs, rule inline_expansion): the checker
+re-derives everything from the enclosing-statement window plus
+a callee snapshot -- three interpretations (superopt kernel;
+whole_prog expr; whole_prog block with sequential substitution
+mirroring the site's growing slot map), generalized roots,
+cost mirrors (cf_expr_cost), the speculatable-arm mirror, and
+statement-target freshness. Snapshot exclusions mirror the
+site registration filters exactly: shared addresses, async,
+multi-qword parameters -- NOT purity (the whole_prog registries
+never check is_pure; SpanView::weighted in the v09 pin is
+impure-flagged and inlines at the site, so a purity condition
+in the checker denies legitimate site behaviour). Substitution
+is complete on the checker side (cf_subst_complete): where the
+site's subst_slots_expr leaves FloatBin/Fma/RuntimeDivMagic/
+ClosedForm*/ParReduce/Await untouched, the reconstructed form
+diverges and the checker denies -- safe direction, pinned by
+subst_incompleteness_denies_site_shape. Non-strict call
+positions (Select arms, And/Or RHS spines, ...) require every
+materialized prelude Let droppable (arg evaluation count is
+preserved); the C7-local cf_droppable admits Div/Rem/SafeDiv
+by a nonzero constant (!= -1: idiv INT_MIN/-1 overflow) since a
+constant divisor cannot trap -- without it the v05 pin
+(step_kernel bodies with x/10, x/16 hoisted under wrapping_add)
+regressed. Variable divisors keep the DroppedTrap deny.
+Structural obligations are hard-deny at any policy; counting is
+post-admission only (p7_admitted via admit_inline_expansion;
+whole_prog_inlined incremented only for admitted events).
+
+Wiring (src/whole_prog.rs): both registries snapshot their
+callees; inline_in_expr records WpEvents (path, snapshot,
+segment range, locals_base); wp_gate_events replays events in
+recording order per enclosing statement, rolling back
+(caller_locals truncated to locals_base, segment discarded) on
+the first deny. Residual, documented and outside S15 scope (by
+coordinator confirmation): CfgGraph terms (pre_term appended
+at block end) remain ungated and counted as before -- the
+stage-1 precedent (cf. C6); they stay on the remainder ledger
+as an unnamed residual next to C7's closure.
+
+Tests: tests/inline_expansion_tests.rs (12): trap-arg in a
+Select arm denied, effectful arg in && RHS denied, the same
+args at strict positions admitted, forged prefixes (missing
+Let / double evaluation) denied, callee-form forgeries
+(>bounds, async+impure flags, non-Let stmts), Var-alias
+param-slot clobber, block accept + forge, subst-incompleteness
+pin, and site-level pins for both registries including the
+acceptance reproducer add2(inc(noisy(7)), noisy(41)) printing
+41,7,49 (pre-fix 7,41,49; verified both directions against
+2414d45 file states). Reproducer-shape note: the mirror form
+(inc in the LAST argument) is not discriminating -- codegen
+pushes Call args right-to-left (emit_push_argument .rev() in
+codegen_x86_64.rs) while trust::eval_expr evaluates left-to-
+right; that pre-existing backend property (observed on a
+guaranteed-non-inlined recursive function) is unchanged by S15
+and recorded here as an observation, not a fix.
+
+Numbers: full battery green with zero pin updates in the final
+state (the v05/v06/v09 compiler_tests pins flickered during
+development and were fixed by mirroring the site -- const-div
+droppable, no purity condition -- not by moving pins);
+compiler_tests wall median 14.67s -> 15.06s (+2.7%).
+
+Class-C remainder after S15: C3 popcnt, C8 GVN scalar steps,
+C10 array-reduction canonicalize, C11 CFG branch-temp fold,
+C12 block merge, C13 branch-chain load hoist, C14 single-use
+let forwarding, C16 len rematerialization -- 8 items (C1, C2,
+C4, C5, C6-stage-1, C7, C9 closed; C15 closed inside B3; C6
+stage-2 deferred), with the CfgGraph inlining residual above
+carried explicitly (without the caveat the count is 9).
+Facilities: F2, F3, F5 built; F4-lite built (C9), full F4
+witness form unbuilt.
+
+Addendum S16 (F4-lite built + C14 single-use forwarding):
+
+F4-lite is built in src/trust.rs: `WindowFrame` (a view over a
+statement slice) exposing the interference scans the windowed
+checkers share -- slot writes (Let/Assign targets + ForRange
+iter slots), mem-base writes (IndexAssign/FieldAssign bases +
+SimdVecLoop dst), call kills -- at any nesting depth. The
+load_forwarding stmt_interferes scanner is reimplemented over
+WindowFrame::interferes. The extraction is mechanical:
+verdicts on the corpus are unchanged (p7_witness 23 +
+expansion 23 + integration 82 green; every rejected/forward
+counter identical to pre-S16). One honest widening: the
+full F4-lite flavour counts FieldAssign bases, SimdVecLoop dst
+and ForRange iter-slot rebinds as interference where the old
+scanner ignored them -- unreachable on well-typed windows (an
+array base slot cannot be a struct FieldAssign base), and the
+iter-slot case was a latent unsound accept. Consumers C8/C11/
+C16 ride this facility next; full F4 witness form remains
+unbuilt.
+
+C14 is closed: `forward_single_use_lets` (src/ssa_opt.rs) now
+gates every forward through the `single_use_forward` stmt rule
+(src/trust.rs) before any mutation (deny keeps the Let; site
+rollback semantics unchanged). The checker recounts the window
+itself (exactly one read of the forwarded slot, in the use
+stmt, nested reads and implicit slot reads included; the slot
+never rewritten in the window), re-derives init deps and
+checks them against F4-lite interference over the between
+window (slot writes; mem-base writes against load bases; Call
+kill-all when init contains loads) and against execution-order
+pre-read interference inside the use stmt (an If-branch dep
+write before the read denies; a read in the cond or in the
+other branch admits). Init eligibility mirrors the site
+(pure-scalar forwardable, no self-read) after the interference
+rules, so forged load-carrying inits report DroppedEffect on
+the mem/kill rules. The checker substitutes init itself
+(complete cf_subst_complete) and compares structurally with
+the site stmt -- forged after-shapes deny. Loop-nested uses
+deny (pinned semantics: the site's nonloop substitution
+refuses loopish shapes at every level; a loop-invariance proof
+is never attempted). All obligations are deterministic:
+hard-deny at any policy via admit_single_use_forward (counters
+post-admission; the site's dce_eliminations likewise).
+Tests: tests/single_use_forward_tests.rs (19: §C14 adversarial
+set -- IndexAssign base-write, Call kill, loop-use pin, nested
+recounts -- plus forged-witness shapes and site-level pins).
+Pins: 4 exact-p7_admitted asserts in p7_integration_tests move
+by +1 each (one C14 admission per program, previously counted
+only in dce_eliminations; measured deltas, rejected counters
+unchanged; each explained at the assert). Compile-time wall
+median 16.26s -> 15.39s (within baseline run-to-run spread;
+no measurable cost).
+
+Class-C remainder after S16: C3 popcnt, C8 GVN scalar steps,
+C10 array-reduction canonicalize, C11 CFG branch-temp fold,
+C12 block merge, C13 branch-chain load hoist, C16 len
+rematerialization -- 7 items (C1, C2, C4, C5, C6-stage-1, C7,
+C9, C14 closed; C15 closed inside B3; C6 stage-2 deferred),
+with the S15 CfgGraph inlining residual carried explicitly
+exactly as recorded in the S15 addendum (without the caveat
+the count is 8). Facilities: F2, F3, F5 built; F4-lite built
+(C14 consumer landed; C8/C11/C16 next), full F4 witness form
+unbuilt.
