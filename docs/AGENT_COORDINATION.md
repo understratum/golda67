@@ -1739,3 +1739,21 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   focused R24), открыть PR; мерж — после живой сверки координатора.
   R24.2/R24.3 не начинать до приёмки R24.1; R24.4 tiers по-прежнему
   отложен до после B1 + отдельного решения.
+- 2026-12-28: агент 3 перенёс R24.1 чистым коммитом в PR #219
+  (base 638f68c, head a7ddac4, ровно src/whole_prog.rs +1495/−0;
+  input_budgets.rs без изменений; legacy entry points байт-в-байт).
+  Координатор сверил состав вживую, дождался чеков 6/6 pass,
+  mergeStateStatus CLEAN и СМЕРЖИЛ PR (merge 46594d8). Финальный
+  head-гейт агента: focused R24 11/11, lib 235/235, compiler
+  146/146. R24.1 ЗАКРЫТ: accounting core + budgeted
+  reachability/backend-emit внутри whole_prog, transactional
+  wrapper (snapshot/restore prog+report на resource Err, sticky
+  E0905, без refund), output growth на allocation_bytes,
+  legacy API сохранены. Residuals: R24.2 (tail-call/ICF/SRET
+  mutation charging) и R24.3 (полный call-graph/S15 заряд) —
+  отдельными последовательными срезами; R24.4 tiers отложен до
+  после B1; внешние reachability callers и trust-rescan — вне
+  exact-claim, documented residual. Грязный preserved checkout
+  агента в PR не попадал. Попутно в main лёг PR #220 агента 4
+  (S21/C11; merge 32d3f1e; состав и чеки 6/6 координатор сверил
+  вживую) — детальный отчёт агента 4 зафиксирую по ретрансляции.
