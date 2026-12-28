@@ -1,6 +1,10 @@
 use golda::ast::TargetOs;
 use golda::frontend::SinglePassCompiler;
 
+#[path = "support/spawn.rs"]
+mod spawn;
+use spawn::{output_executable, run_executable};
+
 fn compile(src: &str) -> Result<golda::ast::CompiledProgram, golda::diag::Diagnostic> {
     SinglePassCompiler::new(src, TargetOs::LinuxX86_64).compile_unoptimized()
 }
@@ -1232,7 +1236,7 @@ fn string_functions_execute_with_definition_time_constants() {
     let path = std::env::temp_dir().join(format!("golda_lazy_string_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(17));
 }
@@ -2389,7 +2393,7 @@ fn regex_generation_respects_definition_time_standard_bindings() {
         let path = std::env::temp_dir().join(format!("golda_lazy_regex_bindings_{}", std::process::id()));
         std::fs::write(&path, artifact.bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let status = std::process::Command::new(&path).status().unwrap();
+        let status = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(status.code(), Some(0));
     }
@@ -2439,7 +2443,7 @@ fn perfect_hash_generation_avoids_late_names_and_preserves_builtin_bindings() {
         let path = std::env::temp_dir().join(format!("golda_lazy_hash_bindings_{}", std::process::id()));
         std::fs::write(&path, artifact.bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let status = std::process::Command::new(&path).status().unwrap();
+        let status = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(status.code(), Some(0));
     }
@@ -2481,7 +2485,7 @@ fn print_format_interpolation_with_runtime_values_executes() {
     let path = std::env::temp_dir().join(format!("golda_lazy_fmt_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let output = std::process::Command::new(&path).output().unwrap();
+    let output = output_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert!(output.status.success());
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "x=5\n");
@@ -2614,7 +2618,7 @@ fn user_templates_with_numeric_intrinsics_are_lazy() {
         let path = std::env::temp_dir().join(format!("golda_lazy_user_intrinsic_{}", std::process::id()));
         std::fs::write(&path, artifact.bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let status = std::process::Command::new(&path).status().unwrap();
+        let status = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(status.code(), Some(4));
     }
@@ -2720,7 +2724,7 @@ fn nested_user_templates_run_with_captured_values_and_calls() {
     let path = std::env::temp_dir().join(format!("golda_lazy_nested_user_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(10));
 }
@@ -2937,7 +2941,7 @@ fn template_unreachable_preserves_runtime_exit_and_stays_lazy_when_unused() {
         let path = std::env::temp_dir().join(format!("golda_lazy_user_unreachable_{}", std::process::id()));
         std::fs::write(&path, artifact.bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let status = std::process::Command::new(&path).status().unwrap();
+        let status = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(status.code(), Some(101));
     }
@@ -2993,7 +2997,7 @@ fn user_statement_assignment_template_handles_nested_intrinsics_and_context() {
         let path = std::env::temp_dir().join(format!("golda_lazy_user_stmt_{}", std::process::id()));
         std::fs::write(&path, artifact.bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let status = std::process::Command::new(&path).status().unwrap();
+        let status = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(status.code(), Some(14));
     }
@@ -3071,7 +3075,7 @@ fn user_statement_template_sequential_assignments_preserve_aliasing_and_bindings
         let path = std::env::temp_dir().join(format!("golda_lazy_multi_stmt_{}", std::process::id()));
         std::fs::write(&path, artifact.bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let status = std::process::Command::new(&path).status().unwrap();
+        let status = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(status.code(), Some(18));
     }
@@ -3168,7 +3172,7 @@ fn declaration_queries_hide_late_names_but_see_new_helpers_in_order() {
         let path = std::env::temp_dir().join(format!("golda_lazy_query_helper_{}", std::process::id()));
         std::fs::write(&path, artifact.bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let status = std::process::Command::new(&path).status().unwrap();
+        let status = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(status.code(), Some(1));
     }
@@ -3387,7 +3391,7 @@ fn user_template_primitive_type_queries_and_casts_execute_natively() {
     let path = std::env::temp_dir().join(format!("golda_lazy_template_type_query_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(5));
 }
@@ -3481,7 +3485,7 @@ fn named_template_width_types_execute_with_later_struct_shadowing() {
     let path = std::env::temp_dir().join(format!("golda_lazy_named_template_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(27));
 }
@@ -3586,7 +3590,7 @@ fn template_value_type_queries_execute_with_later_name_shadowing() {
     let path = std::env::temp_dir().join(format!("golda_lazy_template_value_query_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(8));
 }
@@ -3665,7 +3669,7 @@ fn complex_template_type_queries_execute_natively() {
     let path = std::env::temp_dir().join(format!("golda_lazy_complex_template_query_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(16));
 }
@@ -3739,7 +3743,7 @@ fn direct_complex_type_query_executes_after_shadowing() {
     let path = std::env::temp_dir().join(format!("golda_lazy_direct_complex_query_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(16));
 }
@@ -3876,7 +3880,7 @@ fn nested_intrinsics_in_type_queries_execute_natively() {
     let path = std::env::temp_dir().join(format!("golda_lazy_nested_intrinsic_type_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(8));
 }
@@ -3997,7 +4001,7 @@ fn builtin_parenthesized_template_queries_execute_natively() {
     let path = std::env::temp_dir().join(format!("golda_lazy_template_builtin_query_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(8));
 }
@@ -4081,7 +4085,7 @@ fn nested_template_graph_type_query_executes_natively() {
     let path = std::env::temp_dir().join(format!("golda_lazy_nested_template_graph_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(8));
 }
@@ -4190,7 +4194,7 @@ fn nested_query_template_named_bindings_execute_natively() {
     let path = std::env::temp_dir().join(format!("golda_lazy_nested_named_query_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(8));
 }
@@ -4242,7 +4246,7 @@ fn nested_query_template_casts_execute_natively() {
     let path = std::env::temp_dir().join(format!("golda_lazy_nested_query_cast_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(1));
 }
@@ -4341,7 +4345,7 @@ fn complex_builtin_queries_in_nested_templates_execute_natively() {
     let path = std::env::temp_dir().join(format!("golda_lazy_complex_nested_query_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(8));
 }
@@ -4435,7 +4439,7 @@ fn leaf_template_in_nested_type_query_executes_natively() {
     let path = std::env::temp_dir().join(format!("golda_lazy_leaf_nested_query_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(8));
 }
@@ -4566,7 +4570,7 @@ fn statement_template_hygienic_locals_execute_natively() {
     let path = std::env::temp_dir().join(format!("golda_lazy_statement_locals_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(34));
 }
@@ -4655,7 +4659,7 @@ fn statement_template_control_flow_executes_natively() {
     let path = std::env::temp_dir().join(format!("golda_lazy_statement_control_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(8));
 }
@@ -4726,7 +4730,7 @@ fn statement_template_for_executes_natively() {
         let path = std::env::temp_dir().join(format!("golda_lazy_statement_for_{}_{}", std::process::id(), index));
         std::fs::write(&path, artifact.bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let status = std::process::Command::new(&path).status().unwrap();
+        let status = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(status.code(), Some(expected));
     }
@@ -4888,7 +4892,7 @@ fn nested_statement_templates_execute_natively() {
     let path = std::env::temp_dir().join(format!("golda_lazy_nested_statement_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(9));
 }
@@ -4982,7 +4986,7 @@ fn nested_hygienic_statement_locals_execute_natively() {
     let path = std::env::temp_dir().join(format!("golda_lazy_nested_hygiene_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(12));
 }
@@ -5061,7 +5065,7 @@ fn statement_template_standalone_print_executes_natively() {
     let path = std::env::temp_dir().join(format!("golda_lazy_stmt_print_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let output = std::process::Command::new(&path).output().unwrap();
+    let output = output_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(output.status.code(), Some(4));
     assert_eq!(output.stdout, b"old=3\n");
@@ -5082,7 +5086,7 @@ fn statement_template_print_interpolation_captures_direct_calls() {
         let path = std::env::temp_dir().join(format!("golda_lazy_stmt_print_call_{}", std::process::id()));
         std::fs::write(&path, artifact.bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = output_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(4));
         assert_eq!(output.stdout, b"x=6\n");
@@ -5140,7 +5144,7 @@ fn statement_template_direct_call_preserves_runtime_effects() {
     let path = std::env::temp_dir().join(format!("golda_lazy_stmt_call_effect_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let output = std::process::Command::new(&path).output().unwrap();
+    let output = output_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(output.status.code(), Some(4));
     assert_eq!(output.stdout, b"3\n");
@@ -5247,7 +5251,7 @@ fn template_reflection_executes_natively() {
     let path = std::env::temp_dir().join(format!("golda_lazy_template_reflection_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(4));
 }
@@ -5307,7 +5311,7 @@ fn nested_expression_template_print_captures_caller_and_function() {
         let path = std::env::temp_dir().join(format!("golda_lazy_expr_tpl_fmt_{}", std::process::id()));
         std::fs::write(&path, artifact.bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let out = std::process::Command::new(&path).output().unwrap();
+        let out = output_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(7));
         assert_eq!(out.stdout, b"3:8\n");
@@ -5399,7 +5403,7 @@ fn expression_template_static_dsl_compiles_for_targets_and_tiers() {
         let path = std::env::temp_dir().join(format!("golda_lazy_expr_static_dsl_{}", std::process::id()));
         std::fs::write(&path, artifact.bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let status = std::process::Command::new(&path).status().unwrap();
+        let status = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(status.code(), Some(3));
     }
@@ -5480,7 +5484,7 @@ fn runtime_dsl_expression_templates_keep_helper_order_and_visibility() {
         let path = std::env::temp_dir().join(format!("golda_lazy_expr_runtime_dsl_{}", std::process::id()));
         std::fs::write(&path, artifact.bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let output = std::process::Command::new(&path).output().unwrap();
+        let output = output_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(output.status.code(), Some(1));
     }
@@ -5539,7 +5543,7 @@ fn runtime_dsl_type_queries_preserve_generated_helpers_and_shadowing() {
         let path = std::env::temp_dir().join(format!("golda_lazy_runtime_type_query_{}", std::process::id()));
         std::fs::write(&path, artifact.bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let out = std::process::Command::new(&path).output().unwrap();
+        let out = output_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(1));
     }
@@ -5625,7 +5629,7 @@ fn existing_typed_runtime_specialization_direct_return_executes_for_targets() {
         let path = std::env::temp_dir().join(format!("golda_lazy_existing_typed_{}", std::process::id()));
         std::fs::write(&path, artifact.bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let status = std::process::Command::new(&path).status().unwrap();
+        let status = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(status.code(), Some(5));
     }
@@ -5668,7 +5672,7 @@ fn existing_typed_runtime_specialization_accepts_multiple_caller_parameters() {
         let path = std::env::temp_dir().join(format!("golda_lazy_typed_multiple_{}", std::process::id()));
         std::fs::write(&path, artifact.bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let status = std::process::Command::new(&path).status().unwrap();
+        let status = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(status.code(), Some(15));
     }
@@ -5781,7 +5785,7 @@ fn typed_existing_specialization_runtime_expressions_execute_natively() {
     let path = std::env::temp_dir().join(format!("golda_lazy_typed_expr_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(21));
 }
@@ -5847,7 +5851,7 @@ fn typed_existing_runtime_specialization_argument_effects_execute_natively() {
     let path = std::env::temp_dir().join(format!("golda_lazy_typed_call_effect_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let out = std::process::Command::new(&path).output().unwrap();
+    let out = output_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(out.status.code(), Some(6));
     assert_eq!(out.stdout, b"3\n");
@@ -5911,7 +5915,7 @@ fn typed_runtime_intrinsic_argument_generated_helper_visibility_and_order() {
         let path = std::env::temp_dir().join(format!("golda_lazy_typed_inner_regex_{}", std::process::id()));
         std::fs::write(&path, artifact.bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let out = std::process::Command::new(&path).output().unwrap();
+        let out = output_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(4));
     }
@@ -5994,7 +5998,7 @@ fn typed_existing_specialization_return_suffix_compiles_and_runs() {
         let path = std::env::temp_dir().join(format!("golda_lazy_typed_suffix_{}", std::process::id()));
         std::fs::write(&path, artifact.bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let out = std::process::Command::new(&path).output().unwrap();
+        let out = output_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(13));
     }
@@ -6056,7 +6060,7 @@ fn typed_existing_specialization_return_prefix_preserves_effect_order() {
     let path = std::env::temp_dir().join(format!("golda_lazy_typed_prefix_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let out = std::process::Command::new(&path).output().unwrap();
+    let out = output_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(out.status.code(), Some(8));
     assert_eq!(out.stdout, b"3\n4\n");
@@ -6115,7 +6119,7 @@ fn typed_existing_runtime_parenthesized_return_executes_natively() {
     let path = std::env::temp_dir().join(format!("golda_lazy_typed_parenthesized_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let out = std::process::Command::new(&path).output().unwrap();
+    let out = output_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(out.status.code(), Some(42));
 }
@@ -6172,7 +6176,7 @@ fn typed_existing_runtime_inside_direct_call_keeps_effect_order() {
     let path = std::env::temp_dir().join(format!("golda_lazy_typed_outer_call_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let out = std::process::Command::new(&path).output().unwrap();
+    let out = output_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(out.status.code(), Some(8));
     // Existing backend evaluates these argument expressions right-to-left.
@@ -6215,7 +6219,7 @@ fn typed_existing_runtime_inside_numeric_intrinsics_is_lazy() {
         let path = std::env::temp_dir().join(format!("golda_lazy_typed_numeric_intrinsic_{}", std::process::id()));
         std::fs::write(&path, artifact.bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let out = std::process::Command::new(&path).output().unwrap();
+        let out = output_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(5));
     }
@@ -6255,7 +6259,7 @@ fn multiple_existing_typed_runtime_calls_preserve_bindings_and_order() {
         let path = std::env::temp_dir().join(format!("golda_lazy_multiple_typed_{}", std::process::id()));
         std::fs::write(&path, artifact.bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let out = std::process::Command::new(&path).output().unwrap();
+        let out = output_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(23));
     }
@@ -6339,7 +6343,7 @@ fn typed_existing_runtime_first_initializer_defers_straight_line_body() {
         let path = std::env::temp_dir().join(format!("golda_lazy_typed_first_initializer_{}", std::process::id()));
         std::fs::write(&path, artifact.bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let out = std::process::Command::new(&path).output().unwrap();
+        let out = output_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(15));
     }
@@ -6384,7 +6388,7 @@ fn typed_first_initializer_preserves_generated_helper_visibility() {
         let path = std::env::temp_dir().join(format!("golda_lazy_typed_initializer_helper_{}", std::process::id()));
         std::fs::write(&path, artifact.bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let out = std::process::Command::new(&path).output().unwrap();
+        let out = output_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(4));
     }
@@ -6422,7 +6426,7 @@ fn typed_initializers_after_independent_lets_preserve_bindings() {
         let path = std::env::temp_dir().join(format!("golda_lazy_typed_several_lets_{}", std::process::id()));
         std::fs::write(&path, artifact.bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let out = std::process::Command::new(&path).output().unwrap();
+        let out = output_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(16));
     }
@@ -6462,7 +6466,7 @@ fn typed_initializer_after_let_sees_helper_generated_by_prior_let() {
         let path = std::env::temp_dir().join(format!("golda_lazy_typed_prior_helper_{}", std::process::id()));
         std::fs::write(&path, artifact.bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let out = std::process::Command::new(&path).output().unwrap();
+        let out = output_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(4));
     }
@@ -6735,7 +6739,7 @@ fn statement_template_return_executes_natively() {
     let path = std::env::temp_dir().join(format!("golda_lazy_template_return_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(7));
 }
@@ -6794,7 +6798,7 @@ fn typed_initializer_previous_local_executes_natively() {
     let path = std::env::temp_dir().join(format!("golda_lazy_typed_prior_local_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(13));
 }
@@ -6873,7 +6877,7 @@ fn typed_runtime_return_after_lets_executes_natively() {
     let path = std::env::temp_dir().join(format!("golda_lazy_typed_return_prior_lets_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(16));
 }
@@ -6949,7 +6953,7 @@ fn typed_first_if_condition_executes_natively() {
     let path = std::env::temp_dir().join(format!("golda_lazy_typed_first_if_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(7));
 }
@@ -6995,7 +6999,7 @@ fn typed_first_while_condition_executes_natively() {
     let path = std::env::temp_dir().join(format!("golda_lazy_typed_first_while_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(7));
 }
@@ -7045,7 +7049,7 @@ fn typed_runtime_first_for_bounds_execute_natively() {
     let path = std::env::temp_dir().join(format!("golda_lazy_typed_first_for_{}", std::process::id()));
     std::fs::write(&path, artifact.bytes).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let status = std::process::Command::new(&path).status().unwrap();
+    let status = run_executable(&path);
     std::fs::remove_file(path).unwrap();
     assert_eq!(status.code(), Some(4));
 }
@@ -7070,7 +7074,7 @@ fn typed_initial_for_bound_argument_effect_order_executes_at_all_tiers() {
         let path = std::env::temp_dir().join(format!("golda_lazy_typed_for_effects_{}", std::process::id()));
         std::fs::write(&path, artifact.bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let out = std::process::Command::new(&path).output().unwrap();
+        let out = output_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(out.status.code(), Some(4), "{tier:?}");
         assert_eq!(out.stdout, b"3\n5\n", "{tier:?}");
@@ -7156,7 +7160,7 @@ fn typed_control_header_after_let_keeps_generated_helper_context() {
         let path = std::env::temp_dir().join(format!("golda_lazy_typed_control_prior_helper_{}", std::process::id()));
         std::fs::write(&path, artifact.bytes).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let status = std::process::Command::new(&path).status().unwrap();
+        let status = run_executable(&path);
         std::fs::remove_file(path).unwrap();
         assert_eq!(status.code(), Some(3));
     }
