@@ -180,7 +180,13 @@ fn inject_software_prefetch(
                 let mut body = inject_software_prefetch(body, cpu, report);
                 // Check if inner loop has large constant or unknown trip count (`>= 64`) and accesses an array indexed by `iter_slot`
                 let trip_large = match (&start, &end) {
-                    (SirExpr::Int(s), SirExpr::Int(e)) => (*e - *s) >= 64,
+                    // Checked span (S14 residual, slice 0): a literal
+                    // span that does not fit i64 is a silent bail-out
+                    // (no prefetch injection), never a panic. Huge
+                    // positive spans merely lose the heuristic.
+                    (SirExpr::Int(s), SirExpr::Int(e)) => {
+                        e.checked_sub(*s).is_some_and(|span| span >= 64)
+                    }
                     _ => true,
                 };
                 let already_has_prefetch = body
