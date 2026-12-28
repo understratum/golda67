@@ -53,7 +53,7 @@ fn mapped_control_programs_are_accepted() {
     );
     expect_ok(
         "protect then use the new handle",
-        &format!("{CLEANUP}\nfn main() -> int {{\n    let mut s: [int; 1] = [0]\n    let m = std.mem.map_pages(1, &mut s)\n    let p = std.mem.protect_pages(m, std.mem.PageAccess.Read, &mut s)\n    let n = std.mem.mapped_len(p)\n    return cleanup_pages(p, &mut s) + n - 1\n}}\n"),
+        &format!("{CLEANUP}\nfn main() -> int {{\n    let mut s: [int; 1] = [0]\n    let m = std.mem.map_pages(1, &mut s)\n    let p = std.mem.protect_pages(m, std.mem.PageAccess.Read, &mut s)\n    assert(std.mem.mapped_len(p) == 1)\n    return cleanup_pages(p, &mut s)\n}}\n"),
     );
 }
 
