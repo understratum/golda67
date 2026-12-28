@@ -1568,3 +1568,26 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   пакет агента 6: ETXTBSY срез 2 — массовая миграция запусков
   сгенерированных бинарей на spawn.rs хелпер по классам файлов
   (инвентарь с классификацией в PR; системные/python3 не трогать).
+- 2026-12-28: агент 3 реализовал R19+R20 по контракту координатора
+  (regalloc budgeted Result-API + legacy None-путь без изменений;
+  hw_safety fallible collectors с rollback, repeated cycle
+  searches под общий бюджет, DFS depth-bounded; frontend callers
+  на &self.budget, sticky E0905 end-to-end). Валидация образцовая:
+  exact k-1/k/k+1 границы (nodes/work/alloc/depth), legacy-vs-
+  budgeted аудит 42 фикстуры (планы/max-stack/collectors идентичны),
+  IRQ 45 исходов + 5 диагностик в обеих модах, differential
+  байт-в-байт (артефакты + 500 байт helper source), focused gates
+  lib 224/224, phase3 53, compiler 146, lazy 804, artifact 9,
+  lexer 3, frontend-регрессия 1/1. Clean full-workspace дошёл до
+  dns_tests (спин 99% CPU, >60с тесты — та же среда) — остановлен,
+  pass НЕ заявляется. Зафиксировано: codegen_x86_64:1182 legacy-
+  caller неизменён (call-site аудит) — остаток по решению
+  координатора; HashSet-выбор старта цикла в IRQ-верификаторе
+  недетерминирован предсуществующе (обе стороны одинаково).
+  Работа НЕ закоммичена (риск песочницы): координатор ПРИКАЗАЛ
+  немедленный filtered-коммит (только R19/R20 ханки в
+  regalloc/hw_safety/frontend + тесты; preserved WIP не коммитить)
+  + sync свежим main мержем с повтором focused-гейтов + PR сам;
+  мерж после 6/6 CI по прецеденту R18. Следующий пакет агента 3
+  после мержа R19/R20: R24 whole_prog STOP-план (сайт перестроен
+  S15 #209), затем R28/R29 планы; R21 stoke — после B1 агента 2.
