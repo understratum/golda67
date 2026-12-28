@@ -1591,3 +1591,24 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   мерж после 6/6 CI по прецеденту R18. Следующий пакет агента 3
   после мержа R19/R20: R24 whole_prog STOP-план (сайт перестроен
   S15 #209), затем R28/R29 планы; R21 stoke — после B1 агента 2.
+- 2026-12-28: агент 3 исполнил приказ: isolated-коммит 81ce280
+  (только 4 файла: regalloc/hw_safety/frontend ханки R19/R20 +
+  r19_r20_frontend_tests), preserved foreign WIP не тронут
+  (external recovery patch + detached worktree merge, байтовая
+  сверка 6 WIP-файлов после разделения). PR #212 открыт на
+  merged head dd0dffa (merge свежего main d834d1d без frontend-
+  конфликтов; diff к main — ровно 4 файла, codegen_x86_64
+  неизменён). Повторная валидация на merged tree: lib 224/224,
+  regalloc 4/4, HW 8/8, phase3 53/53, compiler 146/146, lexer 3/3,
+  frontend 1/1; свежий differential на архивах d834d1d/dd0dffa —
+  6 харнессов (артефакты + 42 legacy/budgeted семантики + IRQ
+  45/45 с канонизацией только cycle-order поля во внешнем
+  харнессе — репозиторное поведение не менялось; 5 диагностик).
+  Агент смержил сам после 6/6 зелёных CI по прецеденту R18
+  (merge 9a2c8c8; координатор сверил вживую: head, состав,
+  чеки). R19/R20 ЗАКРЫТЫ. Следующий пакет агента 3: R24
+  whole_prog — сначала STOP-план координатору (карта на
+  перестроенном S15 сайте: clone/amplified-output charges до
+  мутации в inline_in_stmts+реестрах, reachability rescans,
+  ICF fingerprint, tail-call rewrite; file:line, декомпозиция
+  срезов, план injected-limit тестов; КОДА нет до апрува).
