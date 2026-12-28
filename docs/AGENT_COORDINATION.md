@@ -1612,3 +1612,28 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   мутации в inline_in_stmts+реестрах, reachability rescans,
   ICF fingerprint, tail-call rewrite; file:line, декомпозиция
   срезов, план injected-limit тестов; КОДА нет до апрува).
+- 2026-12-28: агент 3 сдал R24 STOP-план (read-only, база
+  9a2c8c8). Координатор АППРУВнул план с решениями по скоупу:
+  (1) транзакционная семантика budgeted-API одобрена (snapshot/
+  restore программы+отчёта при resource-error; бюджет не
+  refund'ится, sticky E0905 сохраняется); charged-forever при
+  S15-deny rollback одобрен (спекулятивная работа случилась);
+  allocation_bytes (не expanded_bytes) для output growth —
+  одобрено. (2) R24.1–R24.3 реализуются в whole_prog.rs сейчас
+  (кросс-зона по образцу S15); budgeted-вариант
+  backend_emit_functions/compute_reachable_funcs — внутри
+  whole_prog.rs в R24.1. (3) R24.4 (tiers.rs propagation) —
+  ОТЛОЖЕН до лендинга B1 агента 2 и отдельного решения
+  координатора по tiers-шовy (run_whole_program_opt сейчас без
+  бюджета с tiers.rs:503; end-to-end invocation closure
+  заявляется только после R24.4 — R24.1–3 закрывают учёт внутри
+  whole_prog под budgeted-API, резидуал задокументировать).
+  (4) Внешние reachability-callers (codegen_aarch64:244,
+  codegen_riscv64:308, sir_verify:540) — вне скоупа R24,
+  documented residual (пакеты зоны A6 / frozen-verifier вопрос).
+  (5) Внутренние сканы S15-checker в trust.rs — conservative
+  upper-bound charge на call-site в R24.3; точный учёт внутри
+  trust.rs — долг зоны A4, не блокер. (6) Новых счётчиков в
+  SuperoptReport план не требует — одобрено как есть (появится
+  нужда — S14-исключение отдельным решением). Порядок
+  реализации: R24.1 → R24.2 → R24.3 последовательными PR.
