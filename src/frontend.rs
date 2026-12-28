@@ -938,7 +938,11 @@ impl SinglePassCompiler {
             .with_fix("add an entry function:\nfn main() -> int {\n    println(\"Hello, Golda!\")\n    return 0\n}"));
         }
 
-        hw_safety::verify_all_irq_safe_functions(&self.funcs, &self.irq_safe_fns)?;
+        hw_safety::verify_all_irq_safe_functions_with_budget(
+            &self.funcs,
+            &self.irq_safe_fns,
+            &self.budget,
+        )?;
         self.budget.ensure_ok().map_err(|error| {
             self.budget.resource_diagnostic(Span::new(0, 0), &error)
         })?;
@@ -17029,11 +17033,12 @@ impl SinglePassCompiler {
                 // This intrinsic inspects SIR directly, bypassing normal call
                 // resolution; materialize the target and its transitive calls.
                 self.materialize_scalar_function(&fn_name)?;
-                let bytes = hw_safety::compute_max_stack_bytes(
+                let bytes = hw_safety::compute_max_stack_bytes_with_budget(
                     &self.funcs,
                     &fn_name,
                     self.target,
                     span.merge(tok.span),
+                    &self.budget,
                 )?;
                 let iv = bytes as i64;
                 ExprOut::simple(
