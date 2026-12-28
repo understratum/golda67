@@ -413,7 +413,7 @@ fn eval_stmts(
     Flow::Next
 }
 
-fn eval_expr(
+pub(crate) fn eval_expr(
     e: &SirExpr,
     slots: &mut [InterpVal],
     func_map: &HashMap<&str, &SirFunc>,
@@ -555,9 +555,9 @@ fn eval_expr(
             if e <= s {
                 0
             } else {
-                let cnt = (e - s) as i128;
-                let sum_i = cnt * (i128::from(s) + i128::from(e) - 1) / 2;
-                (sum_i * i128::from(*coeff_a) + cnt * i128::from(*coeff_b)) as i64
+                let cnt = i128::from(e) - i128::from(s);
+                let sum_i = cnt.wrapping_mul(i128::from(s) + i128::from(e) - 1) / 2;
+                sum_i.wrapping_mul(i128::from(*coeff_a)).wrapping_add(cnt.wrapping_mul(i128::from(*coeff_b))) as i64
             }
         }
         SirExpr::ClosedFormSquareSum { end } => {
@@ -566,7 +566,7 @@ fn eval_expr(
                 0
             } else {
                 let n = e as i128;
-                (n * (n - 1) * (2 * n - 1) / 6) as i64
+                (n.wrapping_mul(n - 1).wrapping_mul(2 * n - 1) / 6) as i64
             }
         }
         SirExpr::ClosedFormXorZeroToN { end } => {
@@ -588,7 +588,7 @@ fn eval_expr(
         } => {
             let n = eval_expr(dividend, slots, func_map, strings, stdout, steps);
             let d = eval_expr(divisor, slots, func_map, strings, stdout, steps);
-            if d != 0 { n / d } else { 0 }
+            if d != 0 { n.wrapping_div(d) } else { 0 }
         }
         SirExpr::FloatBin { op, lhs, rhs, .. } => {
             let lf = f64::from_bits(eval_expr(lhs, slots, func_map, strings, stdout, steps) as u64);
@@ -2334,6 +2334,274 @@ pub fn admit_capsule(
     }
 }
 
+/// Frame for the expression-level capsule (design §F3): everything
+/// `trust::eval_expr` needs beyond the two expressions — the callee
+/// table for `Call` resolution and the string pool for `StdCall`
+/// string intrinsics.
+pub struct ExprCapsuleFrame<'a> {
+    pub func_map: HashMap<&'a str, &'a SirFunc>,
+    pub strings: &'a [String],
+}
+
+impl<'a> ExprCapsuleFrame<'a> {
+    pub fn for_program(p: &'a CompiledProgram) -> Self {
+        Self {
+            func_map: p.funcs.iter().map(|f| (f.name.as_str(), f)).collect(),
+            strings: &p.strings,
+        }
+    }
+}
+
+/// Denials for the expression capsule, mirroring `CapsuleDeny`'s algebra:
+/// a hard sampled mismatch vs inconclusive (unsupported form / fuel),
+/// so the policy gate can refuse unknowns under `Certified` exactly
+/// like function/region capsules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExprCapsuleDeny {
+    /// A form `eval_expr` does not implement (`Await`, `StructLit`,
+    /// `ArrayLit`/`ArrayRepeat` outside the slice-allocation position)
+    /// or a `Call` to a function absent from the frame — unknown,
+    /// never guessed.
+    UnsupportedForm,
+    CaseMismatch { case: usize },
+    CaseInconclusive { case: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExprCapsuleVerdict {
+    Accept { agreed: usize },
+    Deny(ExprCapsuleDeny),
+}
+
+/// Sampled cases per expression-capsule check (the "≤k" of design §F3).
+pub const EXPR_CAPSULE_CASES: usize = 32;
+/// Per-case step budget, matching the function capsule's main case.
+pub const EXPR_CAPSULE_FUEL: usize = 50_000;
+
+const EXPR_CAPSULE_CORPUS: [i64; 24] = [
+    0, 1, -1, 2, -2, 3, 7, -8, 16, 63, 64, 100, -100, 255, 4096, 1 << 40,
+    i64::MAX, i64::MIN, i64::MAX - 1, 0x5555_5555_5555_5555, -987_654_321, 123_456_789,
+    0x0BAD_F00D_0BAD_F00D, -(1 << 40),
+];
+
+#[derive(Default)]
+struct ExprScan {
+    max_slot: Option<usize>,
+    scalar_slots: std::collections::HashSet<usize>,
+    array_slots: std::collections::HashSet<usize>,
+    iter_slots: std::collections::HashSet<usize>,
+    unsupported: bool,
+}
+
+impl ExprScan {
+    fn touch(&mut self, s: usize) {
+        self.max_slot = Some(self.max_slot.map_or(s, |m| m.max(s)));
+    }
+    fn scalar(&mut self, s: usize) { self.touch(s); self.scalar_slots.insert(s); }
+    fn array(&mut self, s: usize) { self.touch(s); self.array_slots.insert(s); }
+    fn iter(&mut self, s: usize) { self.touch(s); self.iter_slots.insert(s); }
+}
+
+/// Collect every slot either expression can read (and the array slots
+/// whose final contents count as observations) and flag forms the
+/// capsule oracle does not implement. `slice_ctx` marks the direct
+/// argument of a slice-allocating `StdCall`, the one position where
+/// `eval_expr` evaluates an `ArrayLit`.
+fn scan_expr(e: &SirExpr, frame: &ExprCapsuleFrame, scan: &mut ExprScan, slice_ctx: bool) {
+    match e {
+        SirExpr::Int(_) | SirExpr::FloatBits(_) | SirExpr::Bool(_) | SirExpr::StrId(_) => {}
+        SirExpr::Var(s) => scan.scalar(*s),
+        SirExpr::Unary { expr, .. } => scan_expr(expr, frame, scan, false),
+        SirExpr::Popcnt(a) | SirExpr::Tzcnt(a) | SirExpr::Lzcnt(a) | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a) | SirExpr::Blsi(a) | SirExpr::Abs(a) => scan_expr(a, frame, scan, false),
+        SirExpr::Rotl(a, b) | SirExpr::Rotr(a, b) | SirExpr::Min(a, b) | SirExpr::Max(a, b)
+        | SirExpr::AndNot(a, b) => {
+            scan_expr(a, frame, scan, false);
+            scan_expr(b, frame, scan, false);
+        }
+        SirExpr::Clamp(x, lo, hi) => {
+            scan_expr(x, frame, scan, false);
+            scan_expr(lo, frame, scan, false);
+            scan_expr(hi, frame, scan, false);
+        }
+        SirExpr::Binary { lhs, rhs, .. } | SirExpr::FloatBin { lhs, rhs, .. } => {
+            scan_expr(lhs, frame, scan, false);
+            scan_expr(rhs, frame, scan, false);
+        }
+        SirExpr::Fma { a, b, c } => {
+            scan_expr(a, frame, scan, false);
+            scan_expr(b, frame, scan, false);
+            scan_expr(c, frame, scan, false);
+        }
+        SirExpr::RuntimeDivMagic { dividend, divisor, .. } => {
+            scan_expr(dividend, frame, scan, false);
+            scan_expr(divisor, frame, scan, false);
+        }
+        SirExpr::Lea { base, index, .. } => {
+            if let Some(b) = base { scan_expr(b, frame, scan, false); }
+            scan_expr(index, frame, scan, false);
+        }
+        SirExpr::Select { cond, then_val, else_val } => {
+            scan_expr(cond, frame, scan, false);
+            scan_expr(then_val, frame, scan, false);
+            scan_expr(else_val, frame, scan, false);
+        }
+        SirExpr::ClosedFormLinearSum { start, end, .. } => {
+            scan_expr(start, frame, scan, false);
+            scan_expr(end, frame, scan, false);
+        }
+        SirExpr::ClosedFormSquareSum { end } | SirExpr::ClosedFormXorZeroToN { end } => {
+            scan_expr(end, frame, scan, false);
+        }
+        SirExpr::Index { base_slot, idx, .. } => {
+            scan.array(*base_slot);
+            scan_expr(idx, frame, scan, false);
+        }
+        SirExpr::SafeGetOr { base_slot, idx, fallback, .. } => {
+            scan.array(*base_slot);
+            scan_expr(idx, frame, scan, false);
+            scan_expr(fallback, frame, scan, false);
+        }
+        SirExpr::FieldLoad { base_slot, .. } => scan.array(*base_slot),
+        SirExpr::ArrayLit { elems, .. } => {
+            if !slice_ctx { scan.unsupported = true; }
+            for el in elems { scan_expr(el, frame, scan, false); }
+        }
+        SirExpr::ArrayRepeat { slot, val, .. } => {
+            scan.unsupported = true;
+            scan.array(*slot);
+            scan_expr(val, frame, scan, false);
+        }
+        SirExpr::StructLit { fields, .. } => {
+            scan.unsupported = true;
+            for f in fields { scan_expr(f, frame, scan, false); }
+        }
+        SirExpr::Call { func_name, args } => {
+            if !frame.func_map.contains_key(func_name.as_str()) { scan.unsupported = true; }
+            for a in args { scan_expr(a, frame, scan, false); }
+        }
+        SirExpr::StdCall { func, args } => {
+            let slice_fn = matches!(func, StdFn::SliceFromArray | StdFn::SretBorrow);
+            if slice_fn {
+                if let Some(SirExpr::Var(s)) = args.first() { scan.array(*s); }
+            }
+            for (idx, a) in args.iter().enumerate() {
+                scan_expr(a, frame, scan, slice_fn && idx == 0);
+            }
+        }
+        SirExpr::ParReduce { iter_slot, start, end, init, body_expr, .. } => {
+            scan.iter(*iter_slot);
+            scan_expr(start, frame, scan, false);
+            scan_expr(end, frame, scan, false);
+            scan_expr(init, frame, scan, false);
+            scan_expr(body_expr, frame, scan, false);
+        }
+        SirExpr::Await { .. } => { scan.unsupported = true; }
+    }
+}
+
+fn expr_case_env(scan: &ExprScan, case: usize) -> Vec<InterpVal> {
+    let n = scan.max_slot.map_or(0, |m| m + 1);
+    let mut env = Vec::with_capacity(n);
+    for s in 0..n {
+        if scan.array_slots.contains(&s) {
+            let arr: Vec<i64> = (0..8)
+                .map(|k| EXPR_CAPSULE_CORPUS[(case + s * 3 + k * 5) % EXPR_CAPSULE_CORPUS.len()])
+                .collect();
+            env.push(InterpVal::Array(arr));
+        } else if scan.iter_slots.contains(&s) && !scan.scalar_slots.contains(&s) {
+            env.push(InterpVal::Scalar(0));
+        } else {
+            env.push(InterpVal::Scalar(EXPR_CAPSULE_CORPUS[(case + s * 7) % EXPR_CAPSULE_CORPUS.len()]));
+        }
+    }
+    env
+}
+
+/// Sampled expression equivalence (design §F3): generate
+/// `EXPR_CAPSULE_CASES` slot environments for the free slots of both
+/// expressions, evaluate both through `trust::eval_expr` (the capsule
+/// oracle), and require equal values, equal stdout observations and
+/// equal final contents of every array slot on every case.
+///
+/// Observations are the effects this evaluator can produce: printed
+/// output and writes into array slots (`IndexAssign`-style `StdCall`s,
+/// call sync-backs). Scalar locals are not observable (the reference
+/// oracle's discipline), so e.g. a `ParReduce` iterator slot left dirty
+/// by one side does not deny an otherwise equal closed form. The
+/// interpreter heaps are cleared before each side runs so allocation
+/// ordinals align, exactly as `reference_eval::HeapState` does.
+///
+/// `eval_expr` has no trapping expression forms (division/index are
+/// totalized), so the trap dimension degenerates: fuel exhaustion is
+/// the inconclusive outcome. `Accept` means agreement on all sampled
+/// cases — sampled evidence, like function capsules' `agreed` counts,
+/// at Phase-E trust level, local and per-site at every tier.
+pub fn check_expr_capsule(before: &SirExpr, after: &SirExpr, frame: &ExprCapsuleFrame) -> ExprCapsuleVerdict {
+    use ExprCapsuleDeny as ED;
+    let mut scan = ExprScan::default();
+    scan_expr(before, frame, &mut scan, false);
+    scan_expr(after, frame, &mut scan, false);
+    if scan.unsupported {
+        return ExprCapsuleVerdict::Deny(ED::UnsupportedForm);
+    }
+    let observed: Vec<usize> = scan.array_slots.iter().copied().collect();
+    let mut agreed = 0usize;
+    for case in 0..EXPR_CAPSULE_CASES {
+        let base_env = expr_case_env(&scan, case);
+        let run = |e: &SirExpr| -> (i64, String, Vec<InterpVal>, usize) {
+            let mut slots = base_env.clone();
+            clear_interp_slice_heap();
+            let mut stdout = String::new();
+            let mut steps = EXPR_CAPSULE_FUEL;
+            let v = eval_expr(e, &mut slots, &frame.func_map, frame.strings, &mut stdout, &mut steps);
+            (v, stdout, slots, steps)
+        };
+        let (bv, bout, bslots, bsteps) = run(before);
+        let (av, aout, aslots, asteps) = run(after);
+        // Exhausted budget on either side: the value may be a partial
+        // accumulator, never evidence. (A run that lands exactly on
+        // zero is indistinguishable and also inconclusive — the safe
+        // direction, same as capsule fuel accounting.)
+        if bsteps == 0 || asteps == 0 {
+            return ExprCapsuleVerdict::Deny(ED::CaseInconclusive { case });
+        }
+        let obs_eq = observed.iter().all(|&s| bslots[s] == aslots[s]);
+        if bv == av && bout == aout && obs_eq {
+            agreed += 1;
+        } else {
+            return ExprCapsuleVerdict::Deny(ED::CaseMismatch { case });
+        }
+    }
+    ExprCapsuleVerdict::Accept { agreed }
+}
+
+/// Pure admission gate for an expression-capsule verdict. Same policy
+/// algebra (and counters) as `admit_capsule`: `Accept` admits under
+/// every policy; any `Deny` rejects under `Certified` and
+/// admits-with-record otherwise.
+pub fn admit_expr_capsule(
+    verdict: &ExprCapsuleVerdict,
+    policy: Policy,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    match verdict {
+        ExprCapsuleVerdict::Accept { .. } => {
+            report.p7_capsule_admitted += 1;
+            true
+        }
+        ExprCapsuleVerdict::Deny(_) => {
+            report.p7_capsule_rejected += 1;
+            if policy.is_certified() {
+                false
+            } else {
+                report.p7_capsule_admitted += 1;
+                true
+            }
+        }
+    }
+}
+
 /// Pure admission gate for a statement-level witness (the Slice-1 rules
 /// `load_forwarding` / `dead_store_overwrite` / `dead_local_store`). Same
 /// counter discipline as `admit_rewrite`: `Accept` admits everywhere;
@@ -3262,10 +3530,17 @@ pub fn check_function_capsule(w: &FunctionCapsuleWitness) -> CapsuleVerdict {
         // the tree oracle caps recursion depth (ResourceLimit) and each
         // engine meters fuel at its own rate, so a deeply recursive case
         // can be definitive for one engine and resource-limited for the
-        // other on the *same* program (baseline included). Only two
+        // other on the *same* program (baseline included). Coverage is
+        // the same shape: an engine that does not implement a form
+        // answers Unsupported, which is a capability statement, not a
+        // semantic claim — after F2 the tree oracle covers the class-C
+        // forms (Lea/popcnt family/closed forms/ParReduce) that the
+        // bytecode VM does not implement yet, and reading that gap as
+        // disagreement would hard-fail every program using them (the
+        // pre-F2 verdict for such programs was inconclusive). Only two
         // definitive-but-different records are an engine disagreement.
         let limited = |r: &crate::reference_eval::ExecutionRecord| {
-            matches!(r.outcome, Err(crate::reference_eval::EvalError::ResourceLimit | crate::reference_eval::EvalError::Fuel))
+            matches!(r.outcome, Err(crate::reference_eval::EvalError::ResourceLimit | crate::reference_eval::EvalError::Fuel | crate::reference_eval::EvalError::Unsupported))
         };
         if limited(&b_tree) || limited(&b_vm) || limited(&c_tree) || limited(&c_vm) {
             return CapsuleVerdict::Deny(CD::CaseInconclusive { case: i });
