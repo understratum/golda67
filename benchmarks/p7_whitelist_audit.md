@@ -605,3 +605,36 @@ in p7_integration_tests (BCE programs canonicalize after
 SCEV elimination; probe-measured, explained at asserts).
 Compile-time wall median 14.97s -> 15.43s (+3.1%, within
 baseline warm spread).
+
+Addendum S21 (C11 CFG branch-temp fold): the
+`cfg_branch_temp_fold` stmt rule (src/trust.rs) admits
+each fold of fold_cfg_block_local_branch_temps
+(src/ssa_opt.rs step 3c; single call site -- design §C11's
+GVN-walker per-block call no longer exists) only when the
+checker re-derives it from the whole-graph witness: it
+builds the expected after-graph itself (target block:
+trailing Assign{tmp,val} popped, val substituted into the
+Branch cond with the site's sentinel subst mirrored arm
+for arm; every other block/edge/entry identical) and
+compares structurally. Obligations: Branch term reading
+tmp; tmp written exactly once in the block; val reads not
+tmp; no prefix reads of tmp; val trap-free-pure (calls
+DroppedEffect, trapping shapes DroppedTrap); F4
+WindowFrame interference over the post-def window (empty
+at the trailing-def shape, implemented generically).
+Deterministic: hard-deny any policy via
+admit_cfg_branch_temp_fold; the mutation pass is restructured
+to per-fold admission (denied fold = block untouched,
+neighbors unaffected; batch semantics pinned by test);
+ssa_gvn_eliminations counts post-admission only.
+Residuals (recorded): the site's whole-function candidate
+scan (tmp uniqueness across the body) stays site-side ahead
+of the gate -- the checker verifies per-fold soundness and
+graph-structural equality, not the global scan; plain
+sources do not reach the site (CfgGraph bodies come from
+futamura supercompilation -- probe: zero folds on
+gcd/collatz/if shapes at O1-O3), so site tests are
+hand-built SIR through the public owner + oracle execution.
+Pins: zero moves. Compile-time wall median 19.03s -> 17.98s
+(within session warm spread; checker runs only on qualified
+fold candidates).

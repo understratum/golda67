@@ -506,6 +506,23 @@ itself (read-scan denies); multiple blocks folded in one pass iteration
 per fold).
 Est. **6–9 h**. Slice S19 (shared F4-style interference scan, light).
 
+**Status (S21 implemented):** gated per fold as designed
+(whole-CfgGraph witness, one block per admission; the site
+batches per tmp-candidate across all blocks/graphs, so the
+mutation pass now admits per fold -- denied folds leave
+their block untouched, neighbors unaffected). Two
+corrections from the live site: the def is a trailing
+**Assign** in the block, not a Let (the Let form is only
+the top-level candidate init); and there is a single call
+site (owner step 3c) -- the GVN-walker per-block call named
+above no longer exists. The whole-function candidate scan
+stays site-side ahead of the per-fold gate (recorded
+residual). Reachability: CfgGraph bodies come from
+futamura supercompilation; plain sources never reach the
+fold (probe). See the S21 addenda in
+p7_ungated_inventory.md / p7_whitelist_audit.md; tests in
+tests/cfg_branch_temp_tests.rs (21).
+
 ### C12. Identical CFG block merging (ICF)
 
 Site: `dedup_identical_cfg_blocks:1017` — groups by `(stmts.clone(),

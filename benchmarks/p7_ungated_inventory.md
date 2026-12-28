@@ -678,3 +678,61 @@ residual carried explicitly exactly as recorded in the
 S15 addendum (without the caveat the count is 5).
 Facilities: F2, F3, F5 built; F4-lite built (C14/C8
 consumers; C11/C16 next), full F4 witness form unbuilt.
+
+Addendum S21 (C11 CFG branch-temp fold):
+
+`fold_cfg_block_local_branch_temps` (src/ssa_opt.rs, owner
+step 3c in run_ssa_mem_licm_dce; the per-block GVN-walker
+call site named in design §C11 no longer exists -- single
+call site) now gates per fold through the
+`cfg_branch_temp_fold` stmt rule (src/trust.rs) via
+`admit_cfg_branch_temp_fold` -- hard deny at any policy.
+Witness = the whole CfgGraph stmt, one block fold per
+admission. The checker builds the expected after-graph
+itself (target block: pop trailing Assign{tmp, val},
+substitute val into the Branch cond -- site subst mirrored
+arm for arm incl. the Var(usize::MAX) sentinel -- all
+other blocks/edges/entry identical) and compares
+structurally. Obligations: term is Branch reading tmp;
+tmp written exactly once in the block; val does not read
+tmp; no prefix statement reads tmp; val trap-free-pure
+(mirror of expr_is_trap_free_pure; calls deny
+DroppedEffect, trapping loads/divs DroppedTrap); F4
+WindowFrame interference over the post-def window
+(generically implemented; empty at the site's trailing-def
+shape). Corrections vs design §C11, probe-established: the
+def is a trailing **Assign** in the block (not a Let; the
+Let{Int/Bool} form is only the top-level candidate init),
+and the site scans whole-function tmp candidates, batching
+folds across all blocks of all graphs per candidate. The
+mutation pass was restructured to per-fold admission (a
+denied fold leaves its block untouched; admitted neighbors
+are unaffected; batch semantics otherwise unchanged, pinned
+by the two-block site test). The whole-function candidate
+qualification (tmp never read/written outside the folds)
+stays site-side ahead of the per-fold gate -- recorded
+residual: the checker verifies each fold plus
+graph-structural after-equality, not the global scan.
+Reachability: plain sources never leave a CfgGraph in the
+final body (probe across gcd/collatz/if shapes at O1-O3:
+ssa_gvn_eliminations=0; CfgGraph bodies are produced by
+futamura supercompilation), so site tests drive the public
+owner on hand-built SIR and execute via the oracle
+(both branch directions pinned). Tests:
+tests/cfg_branch_temp_tests.rs (21). Zero pin moves
+(existing futamura/compiler corpora unaffected -- folds
+admit identically or do not fire). Compile-time wall
+median 19.03s -> 17.98s (within the session warm spread
+17.6-19.8s; the checker runs only on qualified fold
+candidates, which plain workloads do not produce).
+
+Class-C remainder after S21: C12 block merge, C13
+branch-chain load hoist, C16 len rematerialization -- 3
+items (C1, C2, C3, C4, C5, C6-stage-1, C7, C8, C9, C10,
+C11, C14 closed; C15 closed inside B3; C6 stage-2
+deferred), with the S15 CfgGraph inlining residual carried
+explicitly exactly as recorded in the S15 addendum
+(whole_prog inlining terms only -- unrelated to C11;
+without the caveat the count is 4; its accounted status
+is unchanged). Facilities: F2, F3, F5 built; F4-lite built
+(C14/C8 consumers; C16 next), full F4 witness form unbuilt.
