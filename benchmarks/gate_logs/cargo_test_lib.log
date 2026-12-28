@@ -1,0 +1,266 @@
+   Compiling golda v1.0.0 (/home/runner/work/golda67/golda67)
+warning: unused variable: `b`
+    --> src/trust.rs:1881:57
+     |
+1881 |             bin_parts(inner, BinOp::BitXor).filter(|(a, b)| expr_eq(a, r)).map(|(a, b)| (b, a))
+     |                                                         ^ help: if this is intentional, prefix it with an underscore: `_b`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `a`
+    --> src/trust.rs:1878:54
+     |
+1878 |             bin_parts(inner, BinOp::BitXor).filter(|(a, b)| expr_eq(b, r)).map(|(a, b)| (a, b))
+     |                                                      ^ help: if this is intentional, prefix it with an underscore: `_a`
+
+warning: unused variable: `b`
+    --> src/trust.rs:1875:54
+     |
+1875 |             bin_parts(inner, BinOp::Add).filter(|(a, b)| expr_eq(a, r)).map(|(a, b)| (b, a))
+     |                                                      ^ help: if this is intentional, prefix it with an underscore: `_b`
+
+warning: unused variable: `a`
+    --> src/trust.rs:1872:51
+     |
+1872 |             bin_parts(inner, BinOp::Add).filter(|(a, b)| expr_eq(b, r)).map(|(a, b)| (a, b))
+     |                                                   ^ help: if this is intentional, prefix it with an underscore: `_a`
+
+warning: unused variable: `a`
+    --> src/trust.rs:1869:51
+     |
+1869 |             bin_parts(inner, BinOp::Sub).filter(|(a, b)| expr_eq(b, r)).map(|(a, b)| (a, b))
+     |                                                   ^ help: if this is intentional, prefix it with an underscore: `_a`
+
+warning: `golda` (lib test) generated 5 warnings (run `cargo fix --lib -p golda --tests` to apply 5 suggestions)
+    Finished `release` profile [optimized] target(s) in 1m 41s
+     Running unittests src/lib.rs (target/release/build/golda/cadc57b2ec156cc2/out/golda-cadc57b2ec156cc2)
+
+running 224 tests
+test async_safety::tests::phase4_r18_exhaustion_is_sticky_e0905 ... ok
+test async_safety::tests::phase4_r18_depth_exact_boundaries_and_guard_release ... ok
+test async_safety::tests::phase4_r18_await_rescans_share_node_and_work_accounting ... ok
+test async_safety::tests::phase4_r18_slot_growth_exact_boundaries ... ok
+test async_safety::tests::phase4_r18_whole_program_budget_is_not_reset_per_function ... ok
+test checked_arena::tests::arena_id_exhaustion_never_wraps ... ok
+test checked_arena::tests::generation_exhaustion_retires_slot ... ok
+test async_safety::tests::phase4_r18_node_and_work_exact_boundaries ... ok
+test checked_arena::tests::concurrent_arena_ids_are_unique ... ok
+test codegen_x86_64::function_size_tests::single_function_size_matches_full_program_emission ... ok
+test comptime_mega::phase3_perfect_hash_tests::legacy_capacity_is_checked_before_duplicate_detection ... ok
+test comptime_mega::phase3_perfect_hash_tests::perfect_hash_key_bytes_accept_exact_limit_and_reject_one_more ... ok
+test comptime_mega::phase3_perfect_hash_tests::perfect_hash_key_count_accepts_exact_limit_and_rejects_one_more ... ok
+test comptime_mega::phase3_perfect_hash_tests::perfect_hash_resource_validation_precedes_duplicate_detection ... ok
+test dependent::identity_tests::concurrent_identity_allocation_is_unique ... ok
+test dependent::identity_tests::overflow_does_not_wrap_or_publish_an_identity ... ok
+test egraph::bounded_extraction_tests::cyclic_selected_node_is_rejected ... ok
+test frontend::ctfe_safety_regressions::invalid_ctfe_is_not_zero_and_short_circuit_is_lazy ... ok
+test frontend::ctfe_safety_regressions::invalid_ctfe_writes_and_tail_calls_are_errors ... ok
+test frontend::embed_bytes_input_budget_tests::embed_bytes_accepts_exactly_one_mib ... ok
+test frontend::embed_bytes_input_budget_tests::embed_bytes_rejects_one_mib_plus_one ... ok
+test frontend::embed_bytes_input_budget_tests::oversized_metadata_is_rejected_without_reading ... ok
+test frontend::lazy_statement_template_recursion_tests::cycles_depth_and_shared_budget_use_eager_fallback ... ok
+test frontend::lazy_statement_template_recursion_tests::synthetic_locals_do_not_resolve_to_imported_constants ... ok
+test frontend::lazy_type_query_template_preflight_tests::graph_cycles_depth_budget_and_unsupported_queries_fall_back ... ok
+test frontend::lazy_type_query_template_preflight_tests::leaf_template_preflight_rejects_user_intrinsics_and_limits_input ... ok
+test frontend::phase3_ctfe_budget_tests::cfg_block_lookup_consumes_shared_ctfe_work ... ok
+test frontend::phase3_ctfe_budget_tests::fresh_local_fuel_does_not_reset_the_invocation_ctfe_budget ... ok
+test frontend::phase3_ctfe_budget_tests::local_fuel_exhaustion_remains_an_optional_fold_fallback ... ok
+test frontend::phase3_ctfe_budget_tests::nested_ctfe_calls_consume_shared_nesting_depth ... ok
+test frontend::phase3_ctfe_budget_tests::switch_case_scans_consume_shared_ctfe_work ... ok
+test frontend::phase3_fmt_compatibility_tests::float_format_matches_the_legacy_representation ... ok
+test frontend::phase3_fmt_compatibility_tests::formatted_result_growth_has_an_exact_allocation_boundary ... ok
+test frontend::phase3_parser_budget_tests::checked_macro_string_serialization_preserves_token_spelling ... ok
+test frontend::phase3_parser_budget_tests::speculative_constant_capture_preserves_sticky_allocation_failure ... ok
+test frontend::phase3_parser_budget_tests::static_array_conversion_charges_before_reserving_output ... ok
+test frontend::phase3_parser_budget_tests::unary_and_parenthesized_parser_depth_boundaries_are_exact ... ok
+test frontend::phase3_parser_budget_tests::unmatched_macro_closing_delimiter_is_not_resource_exhaustion ... ok
+test frontend::typed_ids_site_tests::alloc_local_routes_through_typed_core_and_returns_checked_index ... ok
+test frontend::typed_ids_site_tests::interning_dedups_and_returns_checked_pool_index ... ok
+test frontend::typed_ids_site_tests::linear_check_accepts_current_slot_handle ... ok
+test frontend::typed_ids_site_tests::linear_check_refuses_foreign_slot_handle ... ok
+test frontend::typed_ids_site_tests::linear_check_refuses_slot_handle_beyond_table ... ok
+test frontend::typed_ids_site_tests::linear_check_refuses_stale_slot_handle_after_table_swap ... ok
+test frontend::typed_ids_site_tests::qword_count_is_preserved_through_the_typed_path ... ok
+test frontend::typed_ids_site_tests::slot_and_string_scopes_are_independent_owners ... ok
+test frontend::typed_ids_site_tests::slot_handle_from_foreign_compiler_is_refused ... ok
+test frontend::typed_ids_site_tests::slot_handle_is_refused_after_pop_and_bump ... ok
+test frontend::typed_ids_site_tests::slot_index_beyond_table_is_refused ... ok
+test frontend::typed_ids_site_tests::string_handle_from_foreign_pool_is_refused ... ok
+test frontend::typed_ids_site_tests::string_index_beyond_pool_is_refused ... ok
+test futamura::typed_pool_site_tests::foreign_pool_handle_is_refused_on_the_futamura_emission_path ... ok
+test futamura::typed_pool_site_tests::interned_static_string_is_pending_during_specialization_and_published_after ... ok
+test futamura::typed_pool_site_tests::mixenv_foreign_table_handle_is_refused_with_e0920 ... ok
+test futamura::typed_pool_site_tests::mixenv_forks_share_one_table_and_keep_independent_facts ... ok
+test futamura::typed_pool_site_tests::mixenv_keys_egress_to_sir_indices_and_invalidate_removes_all_kinds ... ok
+test futamura::typed_pool_site_tests::mixenv_reads_outside_the_table_are_absent_not_errors ... ok
+test futamura::typed_pool_site_tests::mixenv_write_outside_the_table_is_refused_with_e0922 - should panic ... ok
+test futamura::typed_pool_site_tests::out_of_range_sir_string_index_is_refused_when_recording_scalar_facts - should panic ... ok
+test futamura::typed_pool_site_tests::pending_handles_are_refused_for_text_reads_but_adoptable_as_indices ... ok
+test futamura::typed_pool_site_tests::recorded_scalar_fact_resolves_back_to_the_same_sir_index ... ok
+test codegen_x86_64::scoped_word_lowering_tests::internal_word_calls_marshal_and_execute_but_public_emission_rejects_forgery ... ok
+test host_runtime_x86::scoped_wait_tests::checked_owner_preserves_owner_on_injected_unmap_failure ... ok
+test codegen_x86_64::scoped_word_lowering_tests::scoped_fixture_retries_transient_text_busy_and_replaces_live_image ... ok
+test host_runtime_x86::scoped_wait_tests::clone_time_pidfd_preserves_child_identity_and_never_accepts_echild ... ok
+test host_runtime_x86::scoped_wait_tests::exact_wait_rejects_substituted_pid_without_status_write ... ok
+test host_runtime_x86::scoped_wait_tests::futex_wait_and_wake_use_shared_operations_and_do_not_retry_eintr ... ok
+test host_runtime_x86::scoped_wait_tests::injected_join_failure_retains_pid_and_owner_for_retry ... ok
+test host_runtime_x86::scoped_wait_tests::internal_scope_helpers_are_not_source_intrinsics ... ok
+test host_runtime_x86::scoped_wait_tests::exact_wait_preserves_other_children_and_retries_signal ... ok
+test host_runtime_x86::scoped_wait_tests::joined_owner_is_released_only_after_successful_exact_joins ... ok
+test host_runtime_x86::scoped_wait_tests::fixed_worker_start_registers_children_and_propagates_failure ... ok
+test host_runtime_x86::scoped_wait_tests::pidfd_faults_do_not_turn_unwritten_or_stale_status_into_join ... ok
+test host_runtime_x86::scoped_wait_tests::registered_fork_failure_leaves_no_phantom_child ... ok
+test host_runtime_x86::scoped_wait_tests::registered_participants_share_wake_join_then_release ... ok
+test host_runtime_x86::scoped_wait_tests::scoped_zero_address_mapping_requires_cleanup_or_fail_stop ... ok
+test host_runtime_x86::scoped_wait_tests::shared_word_futex_helpers_work_across_processes ... ok
+test host_runtime_x86::scoped_wait_tests::pidfd_complete_scope_joins_closes_and_fail_stops_on_unknown_lifecycle ... ok
+test hw_safety::r19_r20_budget_tests::collector_exhaustion_is_not_an_empty_graph ... ok
+test hw_safety::r19_r20_budget_tests::collector_node_work_and_allocation_exact_boundaries ... ok
+test hw_safety::r19_r20_budget_tests::deep_call_chain_stops_at_shared_depth_limit ... ok
+test hw_safety::r19_r20_budget_tests::irq_verifier_distinguishes_cycles_from_exhaustion ... ok
+test hw_safety::r19_r20_budget_tests::irq_whole_program_node_work_and_allocation_exact_boundaries ... ok
+test hw_safety::r19_r20_budget_tests::max_stack_dfs_depth_exact_boundary ... ok
+test hw_safety::r19_r20_budget_tests::max_stack_memo_visits_are_charged_and_sticky ... ok
+test hw_safety::r19_r20_budget_tests::repeated_cycle_searches_share_one_budget ... ok
+test import_budget_tests::default_limits_come_from_the_central_budget_module ... ok
+test import_budget_tests::imported_file_limit_is_distinct_from_aggregate_limit ... ok
+test import_budget_tests::oversized_import_is_a_diagnostic ... ok
+test import_budget_tests::phase4_import_budget_is_shared_and_charges_only_unique_modules ... ok
+test import_budget_tests::recursive_boundaries_are_exact ... ok
+test import_budget_tests::shared_output_matches_the_original_cyclic_and_diamond_expansion ... ok
+test input_budgets::tests::cli_argument_boundaries_are_checked_before_retention ... ok
+test input_budgets::tests::fuzzer_hard_cap_boundaries_do_not_run_the_fuzzer ... ok
+test input_budgets::tests::oversized_metadata_is_rejected_before_open_or_read ... ok
+test input_budgets::tests::stale_metadata_cannot_bypass_the_content_limit ... ok
+test codegen_x86_64::scoped_word_lowering_tests::private_structured_run_relocates_worker_and_joins_before_return ... ok
+test intrinsic_contracts::narrow_width_tests::constant_narrow_operand_is_rejected_before_fold ... ok
+test input_budgets::tests::text_file_boundaries_are_enforced_at_owner_values ... ok
+test intrinsic_contracts::narrow_width_tests::full_width_bitint_operands_are_rejected_without_int_cast ... ok
+test intrinsic_contracts::narrow_width_tests::narrow_bitint_operands_are_rejected_for_every_group_member ... ok
+test intrinsic_contracts::narrow_width_tests::int_cast_programs_verify_at_every_tier_for_narrow_widths ... ok
+test intrinsic_contracts::narrow_width_tests::narrow_probe_programs_from_width_audit_are_rejected ... ok
+test intrinsic_contracts::scalar_schema_tests::scalar_group_fail_closed_for_non_members ... ok
+test intrinsic_contracts::narrow_width_tests::normalized_bitint_read_is_accepted_for_every_group_member ... ok
+test intrinsic_contracts::scalar_schema_tests::scalar_group_positive_int_calls_verify ... ok
+test intrinsic_contracts::scalar_schema_tests::scalar_group_rejects_bool_operand ... ok
+test intrinsic_contracts::scalar_schema_tests::scalar_group_rejects_wrong_arity ... ok
+test intrinsic_contracts::scalar_schema_tests::scalar_group_rejects_str_and_float_operands ... ok
+test intrinsic_contracts::scalar_schema_tests::scalar_group_schema_is_total_pure_and_matches_arity_and_signature ... ok
+test intrinsic_contracts::str_slice_array_schema_tests::cross_target_members_are_exactly_the_lowered_ones ... ok
+test intrinsic_contracts::str_slice_array_schema_tests::group_schema_agrees_with_arity_and_signature ... ok
+test intrinsic_contracts::str_slice_array_schema_tests::non_members_have_no_group_schema ... ok
+test intrinsic_contracts::str_slice_array_schema_tests::purity_is_false_exactly_for_mutating_members ... ok
+test intrinsic_contracts::str_slice_array_schema_tests::slice_element_shape_rejects_widths_outside_int64_lanes ... ok
+test intrinsic_contracts::str_slice_array_schema_tests::x86_native_is_false_exactly_for_unimplemented_array_members ... ok
+test intrinsic_contracts::str_slice_array_schema_tests::every_listed_family_has_a_variant_in_all_and_every_group_variant_has_a_schema ... ok
+test intrinsic_contracts::tests::every_intrinsic_has_a_complete_operand_and_result_schema ... ok
+test intrinsic_contracts::tests::every_unimplemented_runtime_variant_fails_the_x86_gate ... ok
+test intrinsic_contracts::tests::scoped_futex_intrinsics_are_internal_typed_effectful_and_fail_closed ... ok
+test intrinsic_contracts::tests::source_overloads_and_lowered_forms_are_distinct ... ok
+test lazy_syntax::generic_syntax_tests::recognizes_explicit_generic_calls_without_resolving_them ... ok
+test lazy_syntax::generic_syntax_tests::rejects_incomplete_explicit_generic_calls ... ok
+test lazy_syntax::tests::recognizes_assignments_without_semantic_checks ... ok
+test lazy_syntax::tests::recognizes_expressions_without_resolving_names ... ok
+test lazy_syntax::tests::recognizes_nested_body_structure_without_semantics ... ok
+test lazy_syntax::tests::rejects_incomplete_expression_syntax ... ok
+test lazy_syntax::tests::rejects_invalid_body_structure ... ok
+test lazy_syntax::tests::simple_statements_require_a_valid_terminator ... ok
+test lexer::phase3_lexer_budget_tests::invocation_failure_precedes_an_ordinary_pending_error ... ok
+test lexer::phase3_lexer_budget_tests::nested_comment_limit_poisons_the_shared_budget ... ok
+test lexer::phase3_lexer_budget_tests::ordinary_pending_error_is_preserved_without_resource_failure ... ok
+test oracle_capsule::tests::oracle_disagreement_is_not_translation_evidence ... ok
+test intrinsic_contracts::tests::all_intrinsics_reject_invalid_sir_arity_before_codegen ... ok
+test process_budget::tests::nonzero_status_and_both_streams_are_preserved ... ok
+test process_budget::tests::output_limit_accepts_exact_and_rejects_over ... ok
+test process_budget::tests::output_limit_is_shared_by_stdout_and_stderr ... ok
+test host_runtime_x86::scoped_wait_tests::private_complete_scope_handles_lifecycle_and_fail_stops_on_uncertain_cleanup ... ok
+test reference_eval::parity_tests::f2_parity_dedicated_edges ... ok
+test process_budget::tests::timeout_kills_the_compiled_program ... ok
+test regalloc::r19_budget_tests::budgeted_plan_is_legacy_plan ... ok
+test regalloc::r19_budget_tests::depth_exact_boundaries_and_sticky_exhaustion ... ok
+test reference_eval::parity_tests::f2_parity_grid ... ok
+test regalloc::r19_budget_tests::empty_function_charges_fixed_register_pools ... ok
+test regalloc::r19_budget_tests::node_work_and_allocation_exact_boundaries ... ok
+test sir_byte_masks::tests::ambiguous_aliases_and_unknown_offsets_cannot_create_definite_bytes ... ok
+test sir_byte_masks::tests::selected_fact_replacement_matches_independent_object_bytes ... ok
+test sir_descriptors::tests::overflowing_unknown_or_mismatched_extents_never_become_proof ... ok
+test sir_descriptors::tests::proven_overlap_matches_independent_occupied_bytes ... ok
+test sir_descriptors::tests::remapping_views_preserves_identity_generation_and_absolute_offset ... ok
+test sir_byte_masks::tests::byte_mask_operations_match_independent_boolean_model ... ok
+test sir_effects::tests::effect_classification_is_not_optimizer_purity ... ok
+test sir_descriptors::tests::repack_and_subslice_match_independent_byte_ranges ... ok
+test sir_effects::tests::exhausted_effect_solver_is_not_readonly ... ok
+test sir_effects::tests::host_external_buffer_writers_block_speculative_execution ... ok
+test sir_effects::tests::missing_summary_and_exhausted_traversal_fail_closed ... ok
+test sir_effects::tests::scoped_allocation_effects_propagate_through_callers ... ok
+test sir_init::tests::compact_successors_preserve_order_and_mutable_label_resolution ... ok
+test process_budget::tests::owner_output_limit_boundaries_are_enforced ... ok
+test sir_layout::scoped_futex_preflight_tests::reserved_scope_owner_and_participant_are_fail_closed_in_all_metadata ... ok
+test sir_loan_memory::tests::differing_backing_shapes_forget_exact_lanes_symmetrically ... ok
+test sir_loan_memory::tests::field_payload_transfers_match_an_independent_boolean_machine ... ok
+test sir_loan_memory::tests::freeing_a_may_alias_preserves_other_possible_live_allocations ... ok
+test sir_loan_memory::tests::nominal_backing_joins_do_not_depend_on_predecessor_order ... ok
+test sir_loan_memory::tests::payload_joins_are_may_unions_and_retirement_is_sticky ... ok
+test sir_init::tests::word_masks_match_independent_bit_by_bit_model ... ok
+test sir_memory_contracts::tests::adjacent_partition_proof_checks_shape_and_clamping ... ok
+test sir_memory_contracts::tests::exhausted_graph_and_replay_budgets_do_not_publish_a_contract ... ok
+test sir_memory_contracts::tests::completion_cache_never_resurrects_an_earlier_generation ... ok
+test sir_memory_contracts::tests::expression_branches_merge_nominal_backing_in_both_orders ... ok
+test sir_memory_contracts::tests::generation_replay_distinguishes_two_owners_and_rejects_retired_alias ... ok
+test sir_memory_contracts::tests::lost_descriptor_on_a_merge_is_not_pointer_evidence ... ok
+test sir_memory_contracts::tests::nominal_capability_join_cannot_fabricate_a_global_pointer ... ok
+test sir_memory_contracts::tests::immutable_field_snapshots_do_not_revive_after_object_recycling ... ok
+test sir_memory_contracts::tests::recursive_output_projection_preserves_alias_relations ... ok
+test sir_memory_contracts::tests::numeric_context_generalization_does_not_erase_memory_or_provenance ... ok
+test sir_memory_contracts::tests::unsupported_allocation_rolls_back_partial_generation_effects ... ok
+test sir_param_contracts::tests::extraction_exhaustion_and_unknown_syntax_are_not_empty_certificates ... ok
+test sir_param_contracts::tests::environment_and_pending_work_limits_retain_fallback ... ok
+test sir_param_contracts::tests::recursion_and_exponential_composition_do_not_fabricate_certificates ... ok
+test sir_param_contracts::tests::store_limit_never_returns_a_truncated_plan ... ok
+test sir_ranges::tests::interval_intersection_never_removes_a_common_concrete_value ... ok
+test sir_scope_confinement::tests::capability_preflight_applies_confinement_before_fail_closed_rejection ... ok
+test sir_scope_confinement::tests::complete_scope_candidate_has_bounded_whole_program_syntactic_containment_only ... ok
+test sir_scope_confinement::tests::complete_scope_site_binds_confined_worker_without_exposing_owner ... ok
+test sir_scope_confinement::tests::internal_operations_are_rejected_without_any_reserved_type_metadata ... ok
+test sir_scope_confinement::tests::optimizer_scan_rejects_nested_reserved_metadata_without_a_valid_program ... ok
+test sir_scope_confinement::tests::optimizer_scan_rejects_reserved_operations_without_capability_metadata ... ok
+test sir_scope_confinement::tests::ordinary_calls_cannot_enter_a_scoped_worker ... ok
+test sir_scope_confinement::tests::rejects_parallel_and_async_nodes_and_work_exhaustion ... ok
+test sir_scope_confinement::tests::rejects_untracked_scheduler_operations_even_in_other_unreachable_functions ... ok
+test sir_scope_confinement::tests::run_site_preflight_uses_the_enclosing_function_even_in_unreachable_cfg ... ok
+test sir_scope_confinement::tests::structured_run_candidate_binds_symbol_and_direct_nominal_owner_without_enabling_it ... ok
+test sir_scope_confinement::tests::whole_program_preflight_charges_functions_and_all_parameters_globally ... ok
+test sir_scope_confinement::tests::worker_loop_control_is_lexically_scoped_even_in_unreachable_code ... ok
+test sir_scope_confinement::tests::worker_rejects_division_remainder_and_shifts_without_trusting_intervals ... ok
+test sir_scope_confinement::tests::worker_requires_an_explicit_final_return_without_proving_progress ... ok
+test sir_scope_confinement::tests::worker_scalar_reads_require_entry_initialization_not_may_writes ... ok
+test sir_scope_confinement::tests::worker_subset_borrows_participant_only_for_atomic_operations ... ok
+test sir_scope_confinement::tests::worker_subset_rejects_escape_forgery_calls_and_exhaustion ... ok
+test sir_types::scoped_status_tests::participant_is_nominally_distinct_from_owner_and_integers ... ok
+test sir_types::scoped_status_tests::status_requires_mutable_unrefined_int_storage ... ok
+test ssa_opt::value_key_tests::commutative_keys_match_recursively_but_ordered_operations_do_not ... ok
+test ssa_opt::value_key_tests::gvn_does_not_move_or_eliminate_effectful_operands ... ok
+test ssa_opt::value_key_tests::gvn_reuses_commuted_expression_but_not_after_scalar_redefinition ... ok
+test ssa_opt::value_key_tests::structural_order_is_total_and_consistent_with_equality_and_hashing ... ok
+test ssa_opt::value_key_tests::versions_and_memory_objects_are_distinct_even_when_nested_in_commutative_keys ... ok
+test tiers::cache_regressions::collisions_never_substitute_another_input ... ok
+test tiers::cache_regressions::entry_cap_also_evicts_oldest ... ok
+test tiers::cache_regressions::exact_byte_cap_fit_and_overflow_evicts_oldest ... ok
+test tiers::cache_regressions::layouts_and_cpu_bits_are_exact_dependencies ... ok
+test tiers::cache_regressions::oversized_entry_refusal_preserves_existing_cache ... ok
+test tiers::cache_regressions::refused_entry_still_returns_fresh_compilation ... ok
+test tiers::cache_regressions::retained_size_covers_nested_sir_and_report_notes ... ok
+test tiers::cache_regressions::retained_size_overflow_is_rejected ... ok
+test tiers::cache_regressions::scoped_functions_bypass_cache_and_function_optimization_at_every_tier ... ok
+test tiers::cache_regressions::separate_scoped_optimizer_fence_rejects_before_any_mutation ... ok
+test tiers::cache_regressions::span_is_a_conservative_key_component ... ok
+test tiers::cache_regressions::string_cpu_fields_are_exact_dependencies ... ok
+test whole_prog::scoped_worker_guard_tests::programs_without_reserved_scope_metadata_still_run_whole_program_optimization ... ok
+test whole_prog::scoped_worker_guard_tests::reserved_scope_metadata_blocks_whole_program_pruning_and_icf ... ok
+test sir_effects::tests::every_four_node_call_graph_matches_a_separate_closure ... ok
+test sir_ranges::tests::independent_machine_samples_are_contained_in_every_binary_transfer ... ok
+test host_runtime_x86::scoped_wait_tests::wait_all_tracks_only_successful_exact_joins ... ok
+
+test result: ok. 224 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.60s
+
+LIB_RC=0
