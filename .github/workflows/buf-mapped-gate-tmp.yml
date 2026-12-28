@@ -36,7 +36,7 @@ jobs:
         run: |
           rc=$(cat gate-logs/lib.rc 2>/dev/null || echo missing)
           echo "::notice title=lib::RC=$rc"
-          grep -nE "^error|^warning|panicked at|FAILED|^failures:|-->|test result" gate-logs/lib.log | head -80 | while IFS= read -r l; do echo "::error title=lib::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
+          grep -nE "Running|stdout ----|panicked|E0[0-9]{3}|test result|FAILED|targets failed" gate-logs/lib.log | head -40 | while IFS= read -r l; do echo "::notice title=lib::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
           tail -5 gate-logs/lib.log 2>/dev/null | while IFS= read -r l; do echo "::notice title=lib-tail::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
 
       - name: focused
@@ -56,7 +56,8 @@ jobs:
         run: |
           rc=$(cat gate-logs/focused.rc 2>/dev/null || echo missing)
           echo "::notice title=focused::RC=$rc"
-          grep -nE "^error|panicked at|FAILED|^failures:|-->|test result" gate-logs/focused.log | head -80 | while IFS= read -r l; do echo "::error title=focused::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
+          grep -nE "Running|stdout ----|panicked|rejected|E0[0-9]{3}|left|right|test result|FAILED|targets failed|overflow|signal|Aborted|fatal" gate-logs/focused.log | head -120 | while IFS= read -r l; do echo "::error title=focused::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
+          sed -n '/^failures:/,$p' gate-logs/focused.log | head -90 | while IFS= read -r l; do echo "::notice title=focused-fail::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
           tail -5 gate-logs/focused.log 2>/dev/null | while IFS= read -r l; do echo "::notice title=focused-tail::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
 
       - name: Verdict (lib + focused)
