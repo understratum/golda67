@@ -215,3 +215,32 @@ C4 closed forms, C5 density, C6 egraph+FMA, C7 inlining, C8 GVN
 scalar steps, C10 array-reduction canonicalize, C11 CFG
 branch-temp fold, C12 block merge, C13 branch-chain load hoist,
 C14 single-use let forwarding, C16 len rematerialization.
+
+## Addendum (S12): C6 stage-1 gated (egraph exit gating); remainder 11
+
+C6 stage-1 is closed: every egraph extraction application passes
+`admit_egraph_extraction` (src/egraph.rs) under `report.p7_policy`
+-- identity pass-through (no capsule, no counters), FMA
+contraction precondition as a hard deny at any policy (every
+FloatBin Mul/Add in the pattern must carry fast_math=true;
+re-derived from the expression, never the rule's claim), then the
+F3 expr capsule with the standard policy algebra on the
+p7_capsule counters. Legacy behavior is preserved modulo the FMA
+hard deny and counter movement; Certified now keeps the original
+expression when an extraction diverges on sampled cases (pinned
+site-level on provably-ULP-divergent FMA constants). The frame is
+empty (no program reaches the pass): Call-bearing candidates
+would verdict UnsupportedForm, currently unreachable because the
+saturation input gate excludes Call-containing expressions.
+
+Stage-2 (justification chains -- per-rule proof past sampled
+equivalence) is explicitly deferred, per design.
+
+Class-C remainder after S12: C3 popcnt, C4 closed forms, C5
+density, C7 inlining, C8 GVN scalar steps, C10 array-reduction
+canonicalize, C11 CFG branch-temp fold, C12 block merge, C13
+branch-chain load hoist, C14 single-use let forwarding, C16 len
+rematerialization -- 11 items (C1, C2, C6-stage-1, C9 closed;
+C15 closed inside B3; C6 stage-2 deferred). Facilities: F2, F3,
+F5 built (F3 now consumed by C6 stage-1); F4-lite predicate built
+(C9), full F4 witness form unbuilt.

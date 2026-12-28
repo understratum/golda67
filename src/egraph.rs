@@ -1058,6 +1058,72 @@ impl EGraph {
 }
 
 /// Runs E-graph equality saturation + machine-cost extraction across an entire `SirFunc`.
+/// FMA contraction precondition (S12, admission-level re-derivation):
+/// contracting a `Mul`/`Add` float pattern into a fused `Fma` changes
+/// rounding (single rounding instead of two), so it is permitted only
+/// when every `FloatBin` `Mul`/`Add` node in the pattern carries
+/// `fast_math=true` — the source-permission annotation the contraction
+/// consumes. The saturation rule already matches only `fast_math`
+/// nodes; this checker re-derives the obligation from the expression
+/// as data and never trusts the site's claim (the §F1 discipline).
+/// Scope is the whole expression being replaced (conservative):
+/// an unrelated non-`fast_math` float multiply elsewhere in the same
+/// expression also denies — keeping the unfused form is the safe
+/// direction, and per-node pattern scoping can refine it later.
+pub fn fma_contraction_permitted(before: &SirExpr) -> bool {
+    let mut stack = vec![before];
+    while let Some(e) = stack.pop() {
+        if let SirExpr::FloatBin { op, fast_math, .. } = e {
+            if matches!(op, BinOp::Mul | BinOp::Add) && !*fast_math {
+                return false;
+            }
+        }
+        stack.extend(crate::sir_verify::expr_children(e));
+    }
+    true
+}
+
+fn contains_fma(e: &SirExpr) -> bool {
+    let mut stack = vec![e];
+    while let Some(x) = stack.pop() {
+        if matches!(x, SirExpr::Fma { .. }) {
+            return true;
+        }
+        stack.extend(crate::sir_verify::expr_children(x));
+    }
+    false
+}
+
+/// Admission gate for one egraph extraction (S12 stage-1 = exit
+/// gating by sampled equivalence, design §C6). Order:
+///   1. Identity (`expr_eq`): extraction reproduced the input —
+///      pass through with no capsule work and no counter movement.
+///   2. FMA precondition: if the candidate introduces any `Fma` node
+///      the input lacked, `fma_contraction_permitted(before)` must
+///      hold. Violation is a HARD deny under every policy — a silent
+///      ULP change is not an admit-with-record, and no capsule
+///      counter moves (the unfused form simply stays).
+///   3. F3 expression capsule under the caller's policy
+///      (`report.p7_policy` at the site): `admit_expr_capsule`
+///      algebra — sampled mismatch/inconclusive refuses under
+///      `Certified`, applies with record otherwise.
+pub fn admit_egraph_extraction(
+    before: &SirExpr,
+    candidate: &SirExpr,
+    frame: &crate::trust::ExprCapsuleFrame,
+    policy: crate::trust::Policy,
+    report: &mut SuperoptReport,
+) -> bool {
+    if crate::trust::expr_eq(before, candidate) {
+        return true;
+    }
+    if contains_fma(candidate) && !contains_fma(before) && !fma_contraction_permitted(before) {
+        return false;
+    }
+    let verdict = crate::trust::check_expr_capsule(before, candidate, frame);
+    crate::trust::admit_expr_capsule(&verdict, policy, report)
+}
+
 pub fn saturate_function_egraph(
     func: &mut SirFunc,
     cpu: &CpuFeatures,
@@ -1210,10 +1276,23 @@ pub fn saturate_function_egraph_with_limits(
         let Some(u) = eg.saturate_with_limits(cpu, 4, limits) else { return; };
         if u > 0 {
             let Some(candidate) = eg.extract_best_with_limits(root, cpu, limits) else { return; };
+            report.egraph_saturations += u;
+            // S12 admission gate (stage-1 exit gating): FMA
+            // precondition hard-deny + F3 expr capsule under the
+            // report policy; identity extractions pass through
+            // inside the gate with no capsule work. Saturation
+            // accounting above is unchanged on the deny path.
+            // No program reaches this pass (tiers hands us
+            // &mut SirFunc), so the frame carries no callees:
+            // Call-bearing candidates verdict UnsupportedForm —
+            // deny under Certified, admit-with-record otherwise.
+            let frame = crate::trust::ExprCapsuleFrame { func_map: HashMap::new(), strings: &[] };
+            if !admit_egraph_extraction(e, &candidate, &frame, report.p7_policy, report) {
+                return;
+            }
             if matches!(candidate, SirExpr::Fma { .. }) && !matches!(e, SirExpr::Fma { .. }) {
                 report.fma_contractions += 1;
             }
-            report.egraph_saturations += u;
             *e = candidate;
         }
     }
