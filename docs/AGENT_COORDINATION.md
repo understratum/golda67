@@ -1271,3 +1271,28 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   S13 — C5 density (per-segment capsule в superopt density-движке;
   сначала свежая file:line-карта сайта — номера в дизайне от
   базы a74a89f и могли уехать; политика через report как в S12).
+- 2026-12-28: агент 4 сдал S13 PR #204 (head 64bd3cd, 7 файлов
+  +477/−7 от 891dc9f): долг S12 закрыт первым коммитом (46c2405 —
+  FMA precondition триггерится кандидатом независимо от Fma в
+  before; регрессия both-Fma запинена); C5 density — per-segment
+  admission admit_density_segment в superopt.rs: контракт
+  сегмента пересчитывается чекером (live-ins order-aware по
+  оригиналу, collect_vars только undefined reads — движковому
+  collect_free_slots не доверяем; live-outs = ровно defs);
+  структурные нарушения (live-out drop, temp-коллизия, формы вне
+  pure-int frame, smuggled reads) = hard deny при любой политике
+  без счётчиков — ПРЕЦЕДЕНТ FMA ПОДТВЕРЖДЁН координатором
+  (детерминированные нарушения контракта не являются sampled
+  evidence); сэмплированная дивергенция — region capsule с
+  синтетическим witness (params = live-ins: наивная синтетика
+  режется верификатором E0901, с params работает; остаток —
+  VM-покрытие форм = inconclusive под Certified, Legacy как до
+  S13). Тесты density_capsule_tests 6/6 (shift-дрейф, live-out,
+  temp-коллизия, формы вне frame, order-aware live-ins, сайт-
+  уровень). Compile-time A/B медианы 18.03s → 17.97s (−0.3%).
+  Координатор сверил ханки (триггер S12, admit_density_segment,
+  точка admission, trust.rs только pub(crate) corpus), чеки 6/6
+  pass вживую; PR #204 СМЕРЖЕН (a787c41). Остаток класса C: 11→10.
+  Следующий срез агента 4: S14 — C4 closed forms (identity-
+  чекеры по формам в trust.rs + закрытие negative-range gap на
+  ParReduce-сайтах; НЕ capsule-сэмплинг — точные тождества).
