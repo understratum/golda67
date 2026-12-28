@@ -36,8 +36,7 @@ jobs:
         run: |
           rc=$(cat gate-logs/lib.rc 2>/dev/null || echo missing)
           echo "::notice title=lib::RC=$rc"
-          grep -nE "Running|stdout ----|panicked|E0[0-9]{3}|test result|FAILED|targets failed" gate-logs/lib.log | head -40 | while IFS= read -r l; do echo "::notice title=lib::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
-          tail -5 gate-logs/lib.log 2>/dev/null | while IFS= read -r l; do echo "::notice title=lib-tail::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
+          grep -E "^test result|FAILED|panicked at" gate-logs/lib.log | head -5 | while IFS= read -r l; do echo "::notice title=lib::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
 
       - name: focused
         id: focused
@@ -56,9 +55,9 @@ jobs:
         run: |
           rc=$(cat gate-logs/focused.rc 2>/dev/null || echo missing)
           echo "::notice title=focused::RC=$rc"
-          grep -nE "VERDICT|Running|Doc-tests|test |stdout ----|panicked|rejected|error|E0[0-9]{3}|left|right|test result|FAILED|targets? failed|overflow|signal|Aborted|fatal" gate-logs/focused.log | grep -v "trust.rs" | head -200 | while IFS= read -r l; do echo "::error title=focused::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
-          sed -n '/^failures:/,$p' gate-logs/focused.log | head -90 | while IFS= read -r l; do echo "::notice title=focused-fail::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
-          tail -5 gate-logs/focused.log 2>/dev/null | while IFS= read -r l; do echo "::notice title=focused-tail::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
+          grep -E "test result|targets? failed" gate-logs/focused.log | head -6 | while IFS= read -r l; do echo "::notice title=focused::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
+          grep -E "FAILED$|VERDICT" gate-logs/focused.log | head -30 | while IFS= read -r l; do echo "::notice title=focused-verdict::$(printf '%s' "$l" | cut -c1-300 | sed 's/%/%25/g')"; done
+          grep -A2 "panicked at" gate-logs/focused.log | head -40 | while IFS= read -r l; do echo "::error title=focused-panic::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
 
       - name: Verdict (lib + focused)
         if: always()
