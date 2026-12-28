@@ -1569,7 +1569,7 @@ use WitnessDeny as WD;
 use WitnessVerdict as WV;
 fn deny(d: WitnessDeny) -> WitnessVerdict { WV::Deny(d) }
 
-fn expr_eq(a: &SirExpr, b: &SirExpr) -> bool {
+pub(crate) fn expr_eq(a: &SirExpr, b: &SirExpr) -> bool {
     match (a, b) {
         (SirExpr::Binary { op: o1, lhs: l1, rhs: r1, .. }, SirExpr::Binary { op: o2, lhs: l2, rhs: r2, .. }) =>
             o1 == o2 && expr_eq(l1, l2) && expr_eq(r1, r2),
