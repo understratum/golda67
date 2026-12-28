@@ -1,0 +1,221 @@
+# P5 design: incremental == full on corpus (design only, no code)
+
+Gate (from `docs/AGENT_COORDINATION.md`, wave P5): **"Incremental == full на corpus"**, owner A2
+(transactional deltas, or a decision on fallback), dependency A3:P9, prerequisite "stable P2–P4".
+Coordinator allows closing P5 with an accepted fallback (`docs/AGENT_COORDINATION.md`, sprint note).
+
+Scope of this document: inventory of every path where a cached or incremental result can differ
+from a full recomputation, two options, a recommendation with hour estimates, an adversarial corpus
+plan, and explicit blockers. **No `src/` change.** Frozen files (`src/tiers.rs`, `src/sir_verify.rs`,
+`src/sir_scope_confinement.rs`, `src/sir_layout.rs`, `docs/LINUX_FUTEX_V1_DESIGN.md`) are not touched.
+
+Base: `main` at `d8d3767` (PR #198 merged). All line numbers below were read at this revision.
+Cost numbers marked **measured** come from the code or from `benchmarks/o2_harness`; everything
+marked **estimate** is not measured. No runtime probe of the cache divergences was run in this
+package (see section 7, step 0).
+
+## 1. Inventory: incremental and cached paths
+
+"Full" means: the same input recomputed from scratch with no cache, no reuse, no shared state.
+
+### 1.1 Per-function optimizer cache (`src/tiers.rs`)
+
+| # | Item | file:line | Input | Key / invalidation | Divergence risk |
+|---|---|---|---|---|---|
+| I-1 | `INCREMENTAL_FUNC_CACHE`: process-global `Mutex<Option<FunctionCache>>` | `tiers.rs:364` | one `SirFunc` (pre-opt) | `fnv1a_hash_func` (`tiers.rs:366`) = FNV-1a 64 over `CACHE_SCHEMA`, `func`, `structs`, `tier`, `cpu`; bucket hit then **full compare** of `tier`, `cpu`, `structs`, `input` (`tiers.rs:314–319`) | **Low for input/tier/cpu/structs** (full compare, test `collisions_never_substitute_another_input`, `tiers.rs:846`). **Policy is not in the compare**: it is folded only into the hash (`tiers.rs:601`, `key ^ 0x9E37_79B9_7F4A_7C15` for Certified). Two policies share an entry for the same input whenever hashes coincide; the separation is probabilistic, not by equality. |
+| I-2 | `pgo_weights` | `tiers.rs:406` (param of `optimize_program_with_tier_policy`) | PGO profile | Not in the key. Per-function path (`tiers.rs:581–675`) does not read it; it is used only in Phase D `pgo_branch::run_pgo_layout_and_switch_opt` (`tiers.rs:557`). | **None today** (by reading). Becomes a divergence the moment a per-function pass reads profile data. Needs an assertion, not only a comment. |
+| I-3 | Phase C reassembly from cache (`cache_hit` → `incremental_cache_hits += 1`) | `tiers.rs:512–548` | `SirFunc` list after program-level phases | Program-level phases (futamura `tiers.rs:434–477`, supercompile `tiers.rs:479`, whole-program inline/ICF `tiers.rs:501`) run **before** the cache and are never cached. | **Low**: only per-function part is cached. But the cache sees functions after program phases, so cache hit rate depends on upstream phases (report differs cold/warm; output must not). |
+| I-4 | Cache-hit report | `tiers.rs:604–606` (hit returns stored `SuperoptReport`), `tiers.rs:730` (`merge_report` sums `incremental_cache_hits`) | stored `rep` | Report is stored with the entry | **Medium**: the report is stored from the first compile. Fields that depend on policy (`p7_policy`) are not re-derived on hit; see I-1. Report differs cold vs warm by design (`incremental_cache_hits`). That difference must be declared, not hidden. |
+| I-5 | Cache bounds and eviction | `tiers.rs:24–25` (`FUNCTION_CACHE_ENTRY_CAP 2048`, `FUNCTION_CACHE_BYTE_CAP 64 MiB`), `tiers.rs:321–343` (FIFO evict), `tiers.rs:344–362` (insert; refusal leaves cache unchanged) | — | Eviction is order-dependent (FIFO over process history) | **Medium for "exhaustion"**: under eviction, the same compile can be cold in one run and warm in another. Output must be independent of eviction; no test asserts this. Oversized entries are refused silently (`tiers.rs:345–346`); the function is still returned fresh (test `refused_entry_still_returns_fresh_compilation`, `tiers.rs:957`). |
+| I-6 | Scoped-function bypass before cache | `tiers.rs:593–595` | `SirFunc` | `has_direct_capability` returns the function unchanged | **None**: cache is skipped entirely for that function. |
+
+Notes on I-1: the cache is process-global. Two compilations in one process share it. The key
+covers the function, so cross-program leakage is by design only if the key is exact. Required
+invariant: `optimize(f, k) == optimize_without_cache(f, k)` for every `k = (policy, tier, cpu, structs)`.
+
+### 1.2 STOKE rule cache (`src/stoke.rs`)
+
+| # | Item | file:line | Key | Divergence risk |
+|---|---|---|---|---|
+| I-7 | `STOKE_CACHE: OnceLock<Mutex<HashMap<u64, CachedRule>>>` | `stoke.rs:14`, `:29` | `fingerprint_outputs(expr, vars)` (`stoke.rs:315`): FNV-style hash over **12 (1 var) or 36 (2 vars) sampled outputs** (`TEST_VECTORS`) | **Medium**: the key has no `cpu` and no `policy`. Hit path (`stoke.rs:380–391`) re-checks cost on the current `cpu` and `expressions_bv_equivalent` (`stoke.rs:264`, sampled, not a proof). So a hit is never *wrong* in the sampled sense, but it can be a *different* rule than the full search picks on this CPU: the full search returns the first candidate in fixed order that is cheaper on this CPU (`stoke.rs:394–412`), the cache returns the rule stored by an earlier compile (possibly on another CPU). **Hypothesis to verify in corpus.** |
+| I-8 | Missing `notes.push` on hit | hit path `stoke.rs:380–391` vs miss path `stoke.rs:422–424` | — | **Confirmed by reading**: the miss path pushes `"STOKE superoptimizer + Alive2 validator: ..."` into `report.notes`; the hit path does not. Cold and warm reports differ in `notes` even with identical output. |
+| I-9 | STOKE not gated by policy | `tiers.rs:648` calls `run_stoke_pass(&mut func, cpu, &mut rep)`; the signature has no `policy` (`stoke.rs:365`) | — | **Observation for P7 owner (not a cache bug)**: the STOKE rewrite is not admitted/refused by `Policy::Certified`, unlike the rules at `trust.rs:2515, 2530, 2559, 2850` (`if policy.is_certified() { false } …`). The cache inherits this. Decision needed: gate STOKE or document it as Legacy-only. |
+
+### 1.3 Frontend Futamura projection cache (`src/frontend.rs`)
+
+| # | Item | file:line | Key | Divergence risk |
+|---|---|---|---|---|
+| I-10 | `futamura_cache: HashMap<String, String>` (per frontend instance) | `frontend.rs:364`, init `:555` | `format!("{interp}:{mask:?}:{hash:016x}")` where `hash = StaticVal::fnv1a_hash_slice(static_vals)` (`frontend.rs:2245`, `futamura.rs:44`) | **HIGH (silent wrong code)**: the key is a 64-bit FNV-1a hash of the static values, and on lookup the cached target is returned **without comparing the static values** (`frontend.rs:2246–2248`). Two different static-value vectors with the same hash return the same specialization. FNV-1a is not collision-resistant, and the static values come from the source text, so an adversarial source can aim for it. The same hash also names the target (`__fut1_{interp}_{hash}`, `frontend.rs:2251`). No test forcing this collision was found in `src/` or `tests/`. |
+| I-11 | Auto-projection key `auto:` | `frontend.rs:2272–2273`, insert `:2311` | `auto:{interp}:{mask}:{hash}` | **HIGH**, same as I-10 |
+| I-12 | Lazy reuse without projecting | `frontend.rs:5883–5885` (skip scan), `frontend.rs:8142–8143` (lazy caller) | same key | **Medium**: whether a call is eager or lazy depends on whether an earlier call already created the target (history-dependent). Comments say this does not change declaration order or `@has_fn`. Needs a corpus check that eager and lazy produce identical binaries. |
+
+### 1.4 Verified revisions and edit transactions (`src/verified.rs`)
+
+| # | Item | file:line | Behaviour | Divergence risk |
+|---|---|---|---|---|
+| I-13 | `VerifiedRevision` = `Arc<RevisionData>` | `verified.rs:79–81` | immutable snapshot; `same_revision` = `Arc::ptr_eq` (`verified.rs:84`) | **Low**: identity only. |
+| I-14 | `EditTransaction::program_mut` clones the whole baseline | `verified.rs:122–125` | any `&mut` invalidates the whole environment (documented, `verified.rs:121–122`) | **None for correctness**, but there is **no delta**: every commit is a full re-verify. Option A starts from zero deltas. |
+| I-15 | `commit` re-verifies the full candidate | `verified.rs:128–133` (`VerifiedRevision::new` → `sir_verify::verify_program_with_stats`, `verified.rs:79–81`) | full | None (full is the reference). Cost, not divergence. |
+| I-16 | `into_program` copy-on-write | `verified.rs:112–117` | `Arc::try_unwrap` or clone | **Low**: a shared snapshot is cloned, never aliased. |
+| I-17 | Build path `compile → optimize → VerifiedRevision::new → for_target → emit` | `lib.rs:284–297` (and `lib.rs:973`) | single pass; `verification_stats` from the same revision | **None** (no reuse). |
+
+### 1.5 Trust capsule and oracle reuse (`src/trust.rs`, `src/oracle_vm.rs`)
+
+| # | Item | file:line | Behaviour | Divergence risk |
+|---|---|---|---|---|
+| I-18 | `vm_cache` built lazily on first case | `trust.rs:3873–3878` | `PreparedProgram::with_region` for baseline and candidate; reused across all cases | **Low**: region is constant for the capsule. A build error returns `CaseInconclusive` (`trust.rs:3876`), not Agree. |
+| I-19 | Region capsule: inconclusive is not Agree | `trust.rs:3868–3869` (tree outcomes), `trust.rs:3882–3889` (VM outcomes; only `(Ok, Ok)` with all equal counts as agreed) | `Accept { agreed }` only when every case agrees | **Low** for exhaustion on the **capsule** path: fuel exhaustion is an `Err`, so it is Inconclusive, not Agree (`oracle_vm.rs:853–855`, `:863–866`). |
+| I-20 | `PreparedProgram` (bytecode) | `oracle_vm.rs:77` (struct), `:447` (`new`), `:461` (`with_region`), `:503` (`execute`), `:518` (`replay_record`), `:530` (`execute_region`) | compiled once per program, executed per case with fresh `Scratch::default()` (`oracle_vm.rs:850–851`, `:861–862`) | **Low**: `Scratch` is fresh per execution (`oracle_vm.rs:850–851`, `:861–862`). |
+| I-21 | Thread-local CALL_DEPTH without RAII | `trust.rs:100–103`, increment `:106–110`, early exit `:111–115` (sets depth back), **single** decrement `trust.rs:149` | depth counter per thread | **Medium (state leak)**: if `eval_func` unwinds (panic) before `trust.rs:149`, depth stays elevated. Later calls then return 0 immediately at `trust.rs:112–114` (`*steps = 0`), and the heap is never cleared again (`trust.rs:104`, clear only at depth 0). No `catch_unwind` exists in `src/` (checked), so only a host that catches panics can observe it. Fix: RAII guard. |
+| I-22 | Thread-local interpreter heap | `trust.rs:1341–1346` (`INTERP_STR_HEAP`, `INTERP_SLICE_HEAP`), clear `trust.rs:1348–1351`, called only from `trust.rs:104` | handles are indices into the per-thread heap | Same as I-21: correct only while depth returns to 0. Handles from an old run must not survive a clear. |
+| I-23 | Fuel exhaustion inside the tree interpreter returns a value | `trust.rs:119–121` (`if *steps == 0 { break 0; }`), `:162`, `:345`, `:362`, `:379`, `:1042` | Exhaustion is a `0` return; detection is by `steps == 0` at the top level (`trust.rs:72` `halted_by_fuel: steps == 0`, `trust.rs:85` `None`) | **Medium**: exhaustion is not a typed error inside the interpreter. Top-level callers check `steps == 0`, which also fires when a run ends with exactly 0 steps left (conservative, but it conflates "finished exactly" and "exhausted"). Corpus must cover the boundary `k-1, k, k+1` steps. |
+
+### 1.6 Other process-global state (scan result)
+
+`grep` for `static … Mutex|OnceLock|RwLock|Atomic|thread_local` in `src/` found, besides the
+caches above: ID counters (`checked_arena.rs:7`, `dependent.rs:5`, `typed_ids.rs:35`,
+`codegen_x86_64.rs:9209`, `frontend_v10_intrinsics.rs:588`, `lib.rs:1056`, `input_budgets.rs:776`),
+CTFE depth counters (`frontend.rs:18`, `:244–247`), `trust.rs:100–103`, `trust.rs:1341`, and
+`main.rs:38` (colour mode). ID counters are monotonic and must not reach any output
+(`typed_ids.rs` owner stamps: a P3 concern). They are not cache entries and do not change results
+unless some output depends on the numeric value; that dependency is not checked here.
+
+### 1.7 Summary of risks
+
+- **Silent wrong output possible**: I-10, I-11 (futamura hash without full compare).
+- **Output may differ cold vs warm**: I-7 (cpu-blind STOKE key, unpredictable rule choice), I-12 (lazy vs eager reuse), I-5 (eviction order).
+- **Report differs cold vs warm (declared, but not checked)**: I-4, I-8.
+- **Policy separation only by hash**: I-1 (correct today by luck of hashing, not by equality).
+- **State leak on unwind**: I-21, I-22.
+- **Exhaustion is implicit**: I-23 (trust interpreter), safe on the capsule path (I-19).
+
+## 2. Option A: transactional deltas with provable invariance
+
+Idea: `EditTransaction` records the touched functions (`verified.rs:122`); commit re-optimizes and
+re-verifies **only the dirty functions**, reusing the baseline `Arc` for the rest. Correctness
+argument: the output of each function depends only on its input and on a declared, exact set of
+inputs (structs, tier, cpu, policy). If that set is exact, the delta result equals the full result.
+
+What it requires:
+1. Per-function immutable storage: `CompiledProgram.funcs: Vec<Arc<SirFunc>>` (see P2 plan §4). **Blocked**: changes the type used by frontend, codegen and the oracle.
+2. Program-level phases (futamura, supercompile, whole-program inline/ICF, PGO layout) are whole-program. They cannot be made incremental without a proof per phase. Today they are rerun in full, so the delta covers only Phase C (per-function).
+3. A verifier delta (re-verify dirty functions + cross-function checks). **Blocked** by frozen `src/sir_verify.rs`.
+4. The exact key of I-1 and I-7 (policy, cpu, pgo non-dependence), and the full-compare fixes of I-10/I-11.
+5. The invariance proof, checked by the corpus in section 3 (not by proof alone).
+
+Cost (estimate): 60–90 h of slices, of which most are blocked (sections 4–5). Benefit: fewer re-optimized functions on edit. Not measured.
+
+## 3. Option B: accepted fallback (full recompute on any doubt) with a price metric
+
+Contract: **a cache may only return a result that is byte-identical to the full recomputation of the
+same input under the same `(policy, tier, cpu, structs)`.** Any doubt (key not exact, hash-only
+match, unknown state, unwind, exhaustion in an uncertain place) makes the build recompute from
+scratch. The price is the extra time and the lost cache hits, and that price is measured.
+
+Concretely:
+- B1. Make every key exact by **equality**, not by hash: add `policy` to `FunctionCache::lookup` compare (I-1); assert `pgo` is not read per function (I-2).
+- B2. Remove the frontend hash-only reuse: store the static values in the map entry and compare them (I-10, I-11); keep the name, but the name is no longer trusted.
+- B3. STOKE: add `cpu` to the fingerprint key, and emit the `notes` entry on hit too (I-7, I-8). If a per-CPU rule still differs from the full search, disable the cache.
+- B4. RAII guards for `CALL_DEPTH` and the interpreter heap (I-21, I-22).
+- B5. A typed exhaustion result inside the tree interpreter (I-23). Top-level callers still check it.
+- B6. A **switch** `CachePolicy::{Use, Off}` (or a test-only override) so the corpus can run "full" and "incremental" in one process, and so a build can fall back to full on demand.
+- B7. Price metric: per build, the count of cache hits, the count of fallbacks taken, and wall-clock ratio cold/warm/full, reported with `benchmarks/safety_pipeline_report.py` (it already reads `incremental_cache_hits`).
+
+Why B is recommended:
+- The coordinator explicitly allows closing P5 with an accepted fallback.
+- B does not depend on P2 Arc storage or on P4 validity proofs. It needs only exact keys and a switch.
+- The caches are performance features. Turning them off costs time, not correctness. Fallback is therefore safe to accept.
+- A can be added later, when P2 and the P5 corpus show that the delta is worth it.
+
+Cost (estimate, one owner, with the full gate per slice: full `cargo test --release --no-fail-fast`
+≈ 70 min on 2 cores as measured in S5):
+
+| slice | scope | hours (estimate) | frozen files touched |
+|---|---|---:|---|
+| P5-B1 | exact keys: policy in lookup, pgo assertion, unit tests for policy flip | 6 | `tiers.rs` (**frozen**) |
+| P5-B2 | futamura: store and compare static values; forced-collision test | 8 | none (`frontend.rs` is S5/P3 zone: coordinate) |
+| P5-B3 | STOKE: cpu in key, notes on hit, forced-collision test | 4 | none (`stoke.rs` not frozen) |
+| P5-B4 | RAII for depth and heap; unwind test (test-only `catch_unwind`) | 3 | none (`trust.rs`: check ownership) |
+| P5-B5 | typed exhaustion in tree interpreter; boundary tests | 5 | `trust.rs` |
+| P5-B6 | `CachePolicy` switch; "full vs incremental" test entry point | 4 | `tiers.rs` (**frozen**) |
+| P5-B7 | corpus runner and price report (section 4) | 14 | none (`benchmarks/`) |
+| **total** | | **≈ 44 h** (range 30–60) | `tiers.rs` (frozen) is needed in B1 and B6 |
+
+## 4. Adversarial corpus plan (incremental == full, byte-identical)
+
+Definition of equality per build: (a) emitted bytes equal for every target; (b) `SuperoptReport`
+equal except `incremental_cache_hits` (declared); (c) `sir_verify` stats equal; (d) `notes` equal
+after B3; (e) verdicts of capsules equal.
+
+### 4.1 Valid corpus (must be byte-identical)
+
+Sources: `tests/*.rs` embedded programs, `examples/`, `benchmarks/o2_harness/tasks/{fib,sort,search,arx}`
+(already byte-compared in S5 and O2), `benchmarks/golda_0*`. Count the programs in step 0 (not counted here).
+
+Runs per program, same tier and target:
+1. full (cache `Off`) vs cold (`Use`, empty cache) vs warm (`Use`, second compile in same process).
+2. warm after **unrelated** compiles (cache filled by other programs; eviction forced with `FUNCTION_CACHE_ENTRY_CAP` lowered in a test build).
+3. policy order: Legacy then Certified, and Certified then Legacy (catches I-1).
+4. CPU: baseline vs native feature set (catches I-7).
+5. tier: O0, O1, O2, O3 (O0 must not touch the cache).
+6. PGO weights present vs absent (catches I-2).
+7. eager vs lazy projection order (catches I-12): programs where the lazy caller comes before and after the eager one.
+
+### 4.2 Stale-revision and target cases
+
+- Commit after edit: `EditTransaction::commit` result vs fresh compile of the candidate (byte-equal). Baseline revision unchanged (`same_revision` true, bytes equal).
+- Same function name, different body (I-10 by name): the target must differ. Required: names are not identities.
+- Same body, different struct layout: the key must miss (I-1 structs compare).
+- `for_target` on a second target after commit: bytes equal to a fresh compile for that target.
+- Scoped (direct-capability) function: never cached (I-6), bytes equal.
+
+### 4.3 Forced collisions (adversarial, test-only injection)
+
+- Futamura: force `fnv1a_hash_slice` equal for two different static-value vectors (test seam); the frontend must not reuse the first target (I-10, I-11). Expected: two targets, distinct names, bytes equal to full.
+- STOKE: force the fingerprint equal for two expressions with different rules; the hit must be re-validated and must not change output (I-7).
+- FunctionCache: already covered (`tiers.rs:846`); add a policy-only collision (same input, different policy, same hash) (I-1).
+
+### 4.4 Exhaustion and inconclusive: never Agree
+
+- Boundary fuel for each engine: `k-1`, `k`, `k+1` where `k` = steps to finish (tree `reference_eval::evaluate_region`, bytecode `oracle_vm::execute_region`, trust `eval_sir_program`). Expected: exhausted → Inconclusive/Deny; finished → same value everywhere.
+- Fuel exhausted on **one side only** (baseline or candidate) in a region capsule: must be `CaseInconclusive`, never `Accept` (I-19).
+- `ResourceLimit` in `PreparedProgram` builder (`oracle_vm.rs` builder `label`/`emit`): capsule must deny, not accept.
+- Exhaustion in trust `eval_func` (`trust.rs:119`): top-level result must report `halted_by_fuel`, and `eval_pure_sir_func` must return `None` (I-23).
+- Exhaustion must not turn into a cache entry: an exhausted compile is not stored (check in B1 tests).
+- Depth limit `> 96` (`trust.rs:111`): result must not be cached and must not Agree.
+
+### 4.5 Unwind and state
+
+- Panic inside `eval_func` (test-only, via `catch_unwind` in the test, not in `src/`), then a normal evaluation in the same thread: result must equal a fresh-thread evaluation (I-21, I-22). Expected to **fail today** (documented, to be fixed by B4).
+- Two evaluations in one thread vs two threads: equal results.
+
+### 4.6 Pass/fail rule
+
+- Any byte difference for a valid program, any Agree on an exhausted/inconclusive case, any cache-induced `notes` or verdict difference: **FAIL**, no waiver.
+- A declared difference (`incremental_cache_hits`) is recorded in the report, not used as a pass criterion.
+- Report: counts of cache hits, fallbacks, Agree, Inconclusive, Deny, per program. Exhaustion counts are reported separately (they must never be folded into Agree).
+
+## 5. Explicit blockers (must close before implementation)
+
+1. **Frozen files.** `src/tiers.rs` (B1, B6, and any delta in Option A) and `src/sir_verify.rs` (verifier delta in Option A) are on the futex-gate list. An unfreeze decision is required first. Option B needs only `tiers.rs` (B1, B6); the other slices are outside the frozen set.
+2. **P2 (sealed boundaries).** `EditTransaction::program_mut` still invalidates the whole environment (`verified.rs:122–125`), and the per-function `Arc` storage decision (`benchmarks/p2_sealed_boundaries_plan.md` §4) is open. Option A needs it. Option B does not, but B's "delta" language must not be used until P2 decides it.
+3. **P4 (validity).** Cached outputs are trusted as valid SIR only if the corrupt-IR corpus is closed. Any hole in P4 becomes a hole in the cache.
+4. **P3 (typed IDs).** `FuncId`/`SlotId` in cache keys and in the futamura key would remove the string-hash keys (I-10, I-11). Full typed keys belong to P3 consumers, so B2 should use the P3 handle when it exists; until then, B2 stores the full static values.
+5. **P7 (policy).** STOKE is not policy-gated (I-9). The owner of P7 must decide gate or document before B3 claims parity between Legacy and Certified.
+6. **Coordinator decisions.** Accept Option B as the P5 closure (allowed by the coordination doc) or require Option A. Approve the price metric as the sign-off value.
+7. **Measurement not yet done.** The divergence hypotheses I-7 and I-12 are hypotheses. Step 0 of section 6 must confirm or reject them before B3 and B2 are scheduled.
+
+## 6. Next steps (after acceptance of this design)
+
+0. Probe, outside `src/` (e.g. a scratch crate in `/tmp` against the repo, or a test file): cold vs warm compile in one process for 6–8 programs at O2/O3; record bytes and the report fields. This confirms or rejects I-7 (notes, rule choice) and I-12 (eager/lazy).
+1. B1 + B6 (needs unfreeze of `tiers.rs`).
+2. B2 with forced-collision test.
+3. B3, B4, B5.
+4. B7: corpus runner and price report; run the corpus; attach the table to the PR.
+5. Gate: full `cargo test --release --no-fail-fast`, byte-compare of the O2 harness binaries, frozen files byte-equal to `main`.
+
+## 7. Status
+
+- P5 implementation: **not started**. This document is the design only.
+- Recommendation: **Option B (accepted fallback with price metric)**, after acceptance by the coordinator.
+- Highest-priority findings: I-10/I-11 (silent wrong specialization possible on hash collision), I-21/I-22 (state after unwind).
