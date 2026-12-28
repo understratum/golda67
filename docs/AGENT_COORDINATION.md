@@ -1785,3 +1785,27 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   для Owned, move-семантика FreeBuf/TryResizeBuf/UnmapPages/
   ProtectPages в sir_lifetime, вопросы D1–D4 явно); код Buf/Mapped
   — только после решения координатора по D1–D4.
+- 2026-12-28: агент 6 сдал ETXTBSY срез 2 PR #213 (head 296d8d2,
+  90 файлов +796/−384, только tests/**, src без изменений;
+  мигрировано 284 запуска в 89 таргетах, direct generated-launch
+  Command::new после документированных исключений не осталось:
+  74 syscall, 9 prebuilt CARGO_BIN_EXE_golda, 4 внутри helper).
+  Координатор сверил вживую одним проходом без watch: OPEN→
+  CLEAN/MERGEABLE, чеки 6/6 pass; PR СМЕРЖЕН координатором
+  (merge 6d18261) С ОГОВОРКАМИ ДОСЛОВНО: локальный scoped round 1
+  по 90 таргетам завершён не полностью зелёным —
+  linux_sysinfo_sched_tests 22 passed/1 failed
+  (values-sched O1 exit=237 vs 0, не ETXTBSY/os error 26);
+  раунды 2–3 не запускались, failed target до зелёного не
+  перезапускался; bounded full-workspace attempt exit 124,
+  FULL_WORKSPACE_RESULT=timeout на компиляции — НЕ pass и не
+  тест-результат. Координатор классифицировал 237 как НЕ дефект
+  миграции по diff+хелперу: в этом файле замена только launch
+  при сохранённом current_dir; executable_command = Command::new,
+  retry только на spawn Err os error 26 (50×20мс) — ребёнок
+  стартовал и сам вернул 237. Наблюдение несём отдельно, фикс не
+  заявлен. ETXTBSY срез 2 ЗАКРЫТ. Следующий пакет агента 6:
+  Call-arg evaluation-order (codegen R→L vs interpreter L→R) —
+  сначала evidence/plan-first без кода: карта всех сайтов,
+  существующие пины порядка и нормативная семантика по докам;
+  направление правки утверждает координатор.
