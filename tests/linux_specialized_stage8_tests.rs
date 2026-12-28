@@ -3,7 +3,7 @@ use golda::ast::{OptTier,TargetOs};
 const TIERS:[OptTier;4]=[OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3];
 fn compile(src:&str,tier:OptTier,target:TargetOs)->Result<golda::BuildArtifact,golda::diag::Diagnostic>{golda::compile_source_with_options(src,target,golda::cpu::CpuFeatures::baseline(),tier,None)}
 #[cfg(all(target_os="linux",target_arch="x86_64"))]
-fn run(src:&str,tier:OptTier,label:&str)->std::process::Output{use std::{os::unix::fs::PermissionsExt,process::Command};let art=compile(src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("{label} {tier:?}: {e:?}"));let p=std::env::temp_dir().join(format!("golda-stage8-{}-{label}-{tier:?}",std::process::id()));std::fs::write(&p,art.bytes).unwrap();std::fs::set_permissions(&p,std::fs::Permissions::from_mode(0o700)).unwrap();let o=Command::new(&p).output().unwrap();let _=std::fs::remove_file(p);o}
+fn run(src:&str,tier:OptTier,label:&str)->std::process::Output{use std::{os::unix::fs::PermissionsExt,process::Command};let art=compile(src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("{label} {tier:?}: {e:?}"));let p=std::env::temp_dir().join(format!("golda-stage8-{}-{label}-{tier:?}",std::process::id()));std::fs::write(&p,art.bytes).unwrap();std::fs::set_permissions(&p,std::fs::Permissions::from_mode(0o700)).unwrap();let o=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&p))), std::path::Path::new(&(&p))).unwrap();let _=std::fs::remove_file(p);o}
 #[cfg(all(target_os="linux",target_arch="x86_64"))]
 #[test]
 fn nonblocking_eventfd_counter_and_semaphore_all_tiers(){
@@ -103,7 +103,7 @@ fn memfd_cloexec_and_fd_cleanup_all_tiers(){
   let art=compile(src,tier,TargetOs::LinuxX86_64).unwrap();
   let exe=std::env::temp_dir().join(format!("golda-memfd-cloexec-{}-{tier:?}",std::process::id()));
   std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();
-  let mut child=Command::new(&exe).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+  let mut child=crate::spawn::try_spawn_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))).stdin(Stdio::piped()).stdout(Stdio::piped()), std::path::Path::new(&(&exe))).unwrap();
   let mut stdout=BufReader::new(child.stdout.take().unwrap());let mut line=String::new();stdout.read_line(&mut line).unwrap();
   let fd:u32=line.trim().parse().unwrap();let path=format!("/proc/{}/fd/{fd}",child.id());
   assert!(std::fs::read_link(&path).unwrap().to_string_lossy().contains("memfd:test"));
@@ -205,7 +205,7 @@ fn nonblocking_eventfd_flags_are_atomic_and_toggle_preserves_cloexec(){
  for tier in TIERS {
   let art=compile(src,tier,TargetOs::LinuxX86_64).unwrap();let exe=std::env::temp_dir().join(format!("golda-eventfd-flags-{}-{tier:?}",std::process::id()));
   std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();
-  let mut child=Command::new(&exe).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();let mut stdout=BufReader::new(child.stdout.take().unwrap());
+  let mut child=crate::spawn::try_spawn_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))).stdin(Stdio::piped()).stdout(Stdio::piped()), std::path::Path::new(&(&exe))).unwrap();let mut stdout=BufReader::new(child.stdout.take().unwrap());
   let mut line=String::new();stdout.read_line(&mut line).unwrap();let fd:u32=line.trim().parse().unwrap();let mut input=child.stdin.take().unwrap();
   for (step,expected) in [("",true),("off",false),("on",true)] {
    if !step.is_empty(){input.write_all(b"x").unwrap();line.clear();stdout.read_line(&mut line).unwrap();assert_eq!(line.trim(),step);}
@@ -253,3 +253,6 @@ fn repeated_memfd_close_does_not_exhaust_limited_fd_table(){
   assert!(out.status.success(),"{tier:?}: {}",String::from_utf8_lossy(&out.stderr));let _=std::fs::remove_file(exe);
  }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

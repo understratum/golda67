@@ -39,7 +39,7 @@ fn run_code(source: &str, tier: OptTier, root: &std::path::Path) -> i32 {
     let exe = root.join(format!("exe-{tier:?}"));
     std::fs::write(&exe, artifact.bytes).unwrap();
     std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let output = std::process::Command::new(&exe).current_dir(root).output().unwrap();
+    let output = crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))).current_dir(root), std::path::Path::new(&(&exe))).unwrap();
     output.status.code().unwrap_or_else(|| {
         panic!("{tier:?}: killed by signal stdout={:?} stderr={:?}", output.stdout, output.stderr)
     })
@@ -780,3 +780,6 @@ fn main() -> int {
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

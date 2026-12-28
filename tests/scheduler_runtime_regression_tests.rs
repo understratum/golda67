@@ -30,9 +30,12 @@ fn run_completes_multistep_work_but_keeps_io_pending_after_cancel() {
                 use std::{fs,os::unix::fs::PermissionsExt,process::Command};
                 let path=std::env::temp_dir().join(format!("golda-scheduler-regression-{}-{tier:?}",std::process::id()));
                 fs::write(&path,&art.bytes).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-                let out=Command::new(&path).output().unwrap();let _=fs::remove_file(&path);
+                let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))).unwrap();let _=fs::remove_file(&path);
                 assert_eq!(out.status.code(),Some(0),"{tier:?} {}",String::from_utf8_lossy(&out.stderr));
             }
         }
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

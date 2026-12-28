@@ -31,7 +31,7 @@ fn main()->int {{
 }}
 "#);
   let art=compile(&src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));let exe=std::env::temp_dir().join(format!("golda-ipv6-client-{}-{tier:?}",std::process::id()));std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();
-  let child=Command::new(&exe).spawn().unwrap();let worker=thread::spawn(move || {let (mut conn,_)=server.accept().unwrap();let mut data=[0;4];conn.read_exact(&mut data).unwrap();conn.write_all(&data).unwrap();});let output=child.wait_with_output().unwrap();worker.join().unwrap();let _=std::fs::remove_file(exe);assert_eq!(output.status.code(),Some(0),"{tier:?}");
+  let child=crate::spawn::try_spawn_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))), std::path::Path::new(&(&exe))).unwrap();let worker=thread::spawn(move || {let (mut conn,_)=server.accept().unwrap();let mut data=[0;4];conn.read_exact(&mut data).unwrap();conn.write_all(&data).unwrap();});let output=child.wait_with_output().unwrap();worker.join().unwrap();let _=std::fs::remove_file(exe);assert_eq!(output.status.code(),Some(0),"{tier:?}");
  }
 }
 #[cfg(all(target_os="linux",target_arch="x86_64"))]
@@ -61,7 +61,7 @@ fn main()->int {{
 }}
 "#);
   let art=compile(&src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));let exe=std::env::temp_dir().join(format!("golda-ipv6-server-{}-{tier:?}",std::process::id()));std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();
-  let mut child=Command::new(&exe).stdout(Stdio::piped()).spawn().unwrap();let mut line=String::new();std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();assert_eq!(line,"ready\n","{tier:?}");
+  let mut child=crate::spawn::try_spawn_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))).stdout(Stdio::piped()), std::path::Path::new(&(&exe))).unwrap();let mut line=String::new();std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();assert_eq!(line,"ready\n","{tier:?}");
   let mut peer=TcpStream::connect(("::1",port)).unwrap();peer.write_all(b"ping").unwrap();let mut b=[0;4];peer.read_exact(&mut b).unwrap();assert_eq!(&b,b"ping");assert!(child.wait().unwrap().success());let _=std::fs::remove_file(exe);
  }
 }
@@ -86,7 +86,7 @@ fn main()->int {{
 }}
 "#);
   let art=compile(&src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));let exe=std::env::temp_dir().join(format!("golda-ipv6-udp-{}-{tier:?}",std::process::id()));std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();
-  let worker=thread::spawn(move || {let mut b=[0;4];let (n,addr)=peer.recv_from(&mut b).unwrap();assert_eq!(&b[..n],b"Z");assert_eq!(peer.send_to(&[],addr).unwrap(),0);});let output=Command::new(&exe).output().unwrap();worker.join().unwrap();let _=std::fs::remove_file(exe);assert_eq!(output.status.code(),Some(0),"{tier:?}");
+  let worker=thread::spawn(move || {let mut b=[0;4];let (n,addr)=peer.recv_from(&mut b).unwrap();assert_eq!(&b[..n],b"Z");assert_eq!(peer.send_to(&[],addr).unwrap(),0);});let output=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))), std::path::Path::new(&(&exe))).unwrap();worker.join().unwrap();let _=std::fs::remove_file(exe);assert_eq!(output.status.code(),Some(0),"{tier:?}");
  }
 }
 #[cfg(all(target_os="linux",target_arch="x86_64"))]
@@ -113,3 +113,6 @@ fn main()->int {
   let out=Command::new("python3").arg(concat!(env!("CARGO_MANIFEST_DIR"),"/tests/support/linux_ipv6_fault.py")).arg(&report).arg(&exe).output().unwrap();assert_eq!(out.status.code(),Some(0),"{tier:?}: {}",String::from_utf8_lossy(&out.stderr));let stats=std::fs::read_to_string(&report).unwrap();assert!(stats.contains("\"calls\": {\"connect\": 1, \"bind\": 1}"),"{stats}");let _=std::fs::remove_file(exe);let _=std::fs::remove_file(report);
  }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

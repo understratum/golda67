@@ -509,7 +509,7 @@ fn main() -> int {{
     let exe = std::env::temp_dir().join(format!("golda_std_os_fd_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     std::fs::write(&exe, artifact.bytes).unwrap();
     std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let output = Command::new(&exe).output().unwrap();
+    let output = crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))), std::path::Path::new(&(&exe))).unwrap();
     let _ = std::fs::remove_file(&exe);
     let _ = std::fs::remove_file(&path);
     assert_eq!(output.status.code(), Some(0), "stdout={:?} stderr={:?}", output.stdout, output.stderr);
@@ -602,7 +602,7 @@ fn main() -> int {{
         let exe = std::env::temp_dir().join(format!("golda_std_os_process_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         std::fs::write(&exe, artifact.bytes).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let output = Command::new(&exe).output().unwrap();
+        let output = crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))), std::path::Path::new(&(&exe))).unwrap();
         let _ = std::fs::remove_file(&exe);
         assert_eq!(output.status.code(), Some(0), "{tier:?}: stdout={:?} stderr={:?}", output.stdout, output.stderr);
     }
@@ -650,7 +650,7 @@ fn main() -> int {
         let exe = std::env::temp_dir().join(format!("golda_std_os_clock_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         std::fs::write(&exe, artifact.bytes).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let output = Command::new(&exe).output().unwrap();
+        let output = crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))), std::path::Path::new(&(&exe))).unwrap();
         let _ = std::fs::remove_file(&exe);
         assert_eq!(output.status.code(), Some(0), "{tier:?}: stdout={:?} stderr={:?}", output.stdout, output.stderr);
     }
@@ -715,7 +715,7 @@ fn main() -> int {
         let exe = std::env::temp_dir().join(format!("golda_std_os_poll_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         std::fs::write(&exe, artifact.bytes).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut child = Command::new(&exe).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut child = crate::spawn::try_spawn_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()), std::path::Path::new(&(&exe))).unwrap();
         thread::sleep(Duration::from_millis(75));
         child.stdin.take().unwrap().write_all(b"ready").unwrap();
         let output = child.wait_with_output().unwrap();
@@ -793,7 +793,7 @@ fn main() -> int {
         let exe = std::env::temp_dir().join(format!("golda_std_os_poll_many_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         std::fs::write(&exe, artifact.bytes).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut child = Command::new(&exe).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut child = crate::spawn::try_spawn_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()), std::path::Path::new(&(&exe))).unwrap();
         thread::sleep(Duration::from_millis(75));
         child.stdin.take().unwrap().write_all(b"ready").unwrap();
         let output = child.wait_with_output().unwrap();
@@ -875,7 +875,7 @@ return 101 }},
         let exe = std::env::temp_dir().join(format!("golda_std_os_socket_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         std::fs::write(&exe, artifact.bytes).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let output = Command::new(&exe).output().unwrap();
+        let output = crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))), std::path::Path::new(&(&exe))).unwrap();
         let _ = std::fs::remove_file(&exe);
         assert_eq!(output.status.code(), Some(0), "{tier:?}: stdout={:?} stderr={:?}", output.stdout, output.stderr);
         server.join().unwrap();
@@ -938,7 +938,7 @@ fn main() -> int {
         let exe = std::env::temp_dir().join(format!("golda_std_os_socket_bounds_{}_{}", std::process::id(), tier as u8));
         std::fs::write(&exe, artifact.bytes).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let output = Command::new(&exe).output().unwrap();
+        let output = crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))), std::path::Path::new(&(&exe))).unwrap();
         let _ = std::fs::remove_file(&exe);
         assert_eq!(output.status.code(), Some(0), "{tier:?}: stdout={:?} stderr={:?}", output.stdout, output.stderr);
     }
@@ -1005,7 +1005,7 @@ fn main() -> int {{
             stream.read_exact(&mut response).unwrap();
             assert_eq!(&response, b"pong");
         });
-        let output = Command::new(&exe).output().unwrap();
+        let output = crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))), std::path::Path::new(&(&exe))).unwrap();
         let _ = std::fs::remove_file(&exe);
         client.join().unwrap();
         assert_eq!(output.status.code(), Some(0), "{tier:?}: stdout={:?} stderr={:?}", output.stdout, output.stderr);
@@ -1061,7 +1061,7 @@ fn main() -> int {
         let exe = std::env::temp_dir().join(format!("golda_std_os_socketpair_{}_{}", std::process::id(), tier as u8));
         std::fs::write(&exe, artifact.bytes).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let output = Command::new(&exe).output().unwrap();
+        let output = crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))), std::path::Path::new(&(&exe))).unwrap();
         let _ = std::fs::remove_file(&exe);
         assert_eq!(output.status.code(), Some(0), "{tier:?}: stdout={:?} stderr={:?}", output.stdout, output.stderr);
     }
@@ -1118,7 +1118,7 @@ fn main() -> int {{
             assert_eq!(n, 0);
             server.send_to(b"", client).unwrap();
         });
-        let output = Command::new(&exe).output().unwrap();
+        let output = crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))), std::path::Path::new(&(&exe))).unwrap();
         let _ = std::fs::remove_file(&exe);
         peer.join().unwrap();
         assert_eq!(output.status.code(), Some(0), "{tier:?}: stdout={:?} stderr={:?}", output.stdout, output.stderr);
@@ -1178,7 +1178,7 @@ fn main() -> int {
         let exe = std::env::temp_dir().join(format!("golda_std_os_eventfd_{}_{}", std::process::id(), tier as u8));
         std::fs::write(&exe, artifact.bytes).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let output = Command::new(&exe).output().unwrap();
+        let output = crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))), std::path::Path::new(&(&exe))).unwrap();
         let _ = std::fs::remove_file(&exe);
         assert_eq!(output.status.code(), Some(0), "{tier:?}: stdout={:?} stderr={:?}", output.stdout, output.stderr);
     }
@@ -1223,8 +1223,11 @@ fn main() -> int {
         let exe = std::env::temp_dir().join(format!("golda_std_os_pidfd_{}_{}", std::process::id(), tier as u8));
         std::fs::write(&exe, artifact.bytes).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let output = Command::new(&exe).output().unwrap();
+        let output = crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))), std::path::Path::new(&(&exe))).unwrap();
         let _ = std::fs::remove_file(&exe);
         assert_eq!(output.status.code(), Some(0), "{tier:?}: stdout={:?} stderr={:?}", output.stdout, output.stderr);
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

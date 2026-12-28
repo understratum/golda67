@@ -139,7 +139,7 @@ fn native_windows_executes_file_images_and_checks_os_artifacts(){
     use std::{io::Write,process::{Command,Stdio}};
     for image in images().iter().filter(|i|i.native){
         let dir=image.path.parent().unwrap().join(&image.name);if dir.exists(){fs::remove_dir_all(&dir).unwrap();}fs::create_dir_all(&dir).unwrap();
-        let mut child=Command::new(&image.path).current_dir(&dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut child=crate::spawn::try_spawn_command(crate::spawn::executable_command(std::path::Path::new(&(&image.path))).current_dir(&dir).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()), std::path::Path::new(&(&image.path))).unwrap();
         if image.case=="stdin"{child.stdin.take().unwrap().write_all(&[0,255,13,10]).unwrap();}else{drop(child.stdin.take());}
         let result=child.wait_with_output().unwrap();assert_eq!(result.status.code(),Some(image.exit),"{} {:?}",image.name,result.stderr);
         let expected=if image.case=="stdin"{&[0u8,255,13,10][..]}else{image.stdout};assert_eq!(result.stdout,expected,"{}",image.name);
@@ -150,3 +150,6 @@ fn native_windows_executes_file_images_and_checks_os_artifacts(){
         println!("WINDOWS_FILE_NATIVE_PASS {}",image.name);
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

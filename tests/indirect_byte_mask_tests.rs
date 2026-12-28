@@ -168,7 +168,11 @@ fn native_partial_views_and_direct_reads_share_real_storage(){
         let mut candidate=test.clone();golda::tiers::optimize_program_with_tier(&mut candidate,tier,&golda::cpu::CpuFeatures::baseline(),None).unwrap();
         let bytes=golda::codegen_x86_64::CodegenX86_64::emit_binary(&candidate,TargetOs::LinuxX86_64).unwrap();
         let file=dir.join(format!("test{index}"));std::fs::write(&file,bytes).unwrap();std::fs::set_permissions(&file,std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut out=None;for attempt in 0..20{match Command::new(&file).output(){Ok(r)=>{out=Some(r);break;},Err(e) if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}
+        let mut out=None;'golda_spawn_6: {
+    match  crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&file))), std::path::Path::new(&(&file))) {
+Ok(r)=>{out=Some(r);break 'golda_spawn_6;},Err(e)=>panic!("{e}")
+    }
+}
         assert_eq!(out.unwrap().status.code(),Some(42),"{tier:?}");
     }
     std::fs::remove_dir_all(dir).unwrap();
@@ -217,3 +221,6 @@ fn numeric_intrinsics_cannot_forward_an_address_descriptor_as_identity(){
     let computed=c(StdFn::Abs,vec![raw(view(0,2))]);
     bad(&p(vec![array(byte(),2)],vec![bind(0,SirExpr::ArrayRepeat {slot:0,val:Box::new(i(0)),len:2}),ret(c(StdFn::SliceLen,vec![pack(computed,1)]))]),"checked byte descriptor");
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

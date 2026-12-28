@@ -25,7 +25,7 @@ fn mock_resolver_retries_only_interrupted_receives() {
 }
 fn run(src:&str,tier:OptTier,tag:&str)->std::process::Output {
  let art=golda::compile_source_with_options(src,TargetOs::LinuxX86_64,golda::cpu::CpuFeatures::baseline(),tier,None).unwrap_or_else(|e|panic!("{tier:?} {tag}: {e:?}"));
- let exe=std::env::temp_dir().join(format!("golda-dns-{}-{tier:?}-{tag}",std::process::id()));std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();let output=Command::new(&exe).output().unwrap();let _=std::fs::remove_file(exe);output
+ let exe=std::env::temp_dir().join(format!("golda-dns-{}-{tier:?}-{tag}",std::process::id()));std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();let output=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))), std::path::Path::new(&(&exe))).unwrap();let _=std::fs::remove_file(exe);output
 }
 fn answer(question:&[u8],qtype:u8)->Vec<u8>{let mut r=question.to_vec();r[2]=0x81;r[3]=0x80;r[7]=1;r.extend_from_slice(&[0xc0,0x0c,0,qtype,0,1,0,0,0,60,0,if qtype==28{16}else{4}]);if qtype==28 {r.extend_from_slice(&[0x20,1,0x0d,0xb8,0,0,0,0,0,0,0,0,0,0,0,1]);}else{r.extend_from_slice(&[192,0,2,4]);}r}
 #[test]
@@ -125,7 +125,7 @@ fn cname_loop_is_bounded_and_invalid_input_does_not_leak_fds() {
  assert(host_read(0,&mut b,0,1)==1)
  return 0
 }}"#);
-  let art=golda::compile_source_with_options(&src,TargetOs::LinuxX86_64,golda::cpu::CpuFeatures::baseline(),tier,None).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));let exe=std::env::temp_dir().join(format!("golda-dns-fds-{}-{tier:?}",std::process::id()));std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();let mut child=Command::new(&exe).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();let mut line=String::new();BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();assert_eq!(line,"ready\n");handler.join().unwrap();let fds=std::fs::read_dir(format!("/proc/{}/fd",child.id())).unwrap().map(|x|std::fs::read_link(x.unwrap().path()).unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();assert!(!fds.iter().any(|x|x.starts_with("socket:") || x == "/dev/urandom"),"{tier:?} leaked descriptors: {fds:?}");child.stdin.take().unwrap().write_all(b"x").unwrap();assert!(child.wait().unwrap().success());let _=std::fs::remove_file(exe);
+  let art=golda::compile_source_with_options(&src,TargetOs::LinuxX86_64,golda::cpu::CpuFeatures::baseline(),tier,None).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));let exe=std::env::temp_dir().join(format!("golda-dns-fds-{}-{tier:?}",std::process::id()));std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();let mut child=crate::spawn::try_spawn_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))).stdin(Stdio::piped()).stdout(Stdio::piped()), std::path::Path::new(&(&exe))).unwrap();let mut line=String::new();BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();assert_eq!(line,"ready\n");handler.join().unwrap();let fds=std::fs::read_dir(format!("/proc/{}/fd",child.id())).unwrap().map(|x|std::fs::read_link(x.unwrap().path()).unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();assert!(!fds.iter().any(|x|x.starts_with("socket:") || x == "/dev/urandom"),"{tier:?} leaked descriptors: {fds:?}");child.stdin.take().unwrap().write_all(b"x").unwrap();assert!(child.wait().unwrap().success());let _=std::fs::remove_file(exe);
  }
 }
 #[test]
@@ -259,7 +259,7 @@ return 0}}"#,config.len(),bytes);let out=run(&src,tier,"server-max");assert!(out
 fn resolv_conf_parser_chooses_first_numeric_server() {
  use golda::ast::{OptTier,TargetOs};use std::{os::unix::fs::PermissionsExt,process::Command};
  let cases=[("# nameserver 1.2.3.4\nsearch example\nnameserver bad\n nameserver 192.0.2.9 # hi\n",4,0xc0000209u32,0i64,0i64), ("options ndots:1\nnameserver 2001:db8::1\n",6,0,2306139568115548160,1),("nameserver fe80::1%eth0\nnameserver 127.0.0.1\n",4,0x7f000001,0,0),("# empty\n",0,0,0,0)];
- for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {for (idx,(text,family,ipv4,hi,lo)) in cases.iter().enumerate(){let bytes=text.bytes().map(|c|format!("u8({c})")).collect::<Vec<_>>().join(",");let checks=if *family==0 {"Err(e)=>assert(e == -2),_=>return 1".to_owned()} else {format!("Err(e)=>return e,Ok(s)=>assert(s.family==SocketFamily::Ipv{family} and s.ipv4==u32({ipv4}) and s.high=={hi} and s.low=={lo} and s.port==u16(53))")};let src=format!("fn main()->int {{let data:[u8;{}]=[{}]\n match std.os.dns_parse_resolver_config(&data) {{{checks}}}\nreturn 0}}",text.len(),bytes);let art=golda::compile_source_with_options(&src,TargetOs::LinuxX86_64,golda::cpu::CpuFeatures::baseline(),tier,None).unwrap_or_else(|e|panic!("{tier:?} case {idx}: {e:?}"));let path=std::env::temp_dir().join(format!("golda-resolv-{}-{tier:?}",std::process::id()));std::fs::write(&path,art.bytes).unwrap();std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o700)).unwrap();let out=Command::new(&path).output().unwrap();let _=std::fs::remove_file(path);assert!(out.status.success(),"{tier:?} {idx}: {}",String::from_utf8_lossy(&out.stderr));}}
+ for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {for (idx,(text,family,ipv4,hi,lo)) in cases.iter().enumerate(){let bytes=text.bytes().map(|c|format!("u8({c})")).collect::<Vec<_>>().join(",");let checks=if *family==0 {"Err(e)=>assert(e == -2),_=>return 1".to_owned()} else {format!("Err(e)=>return e,Ok(s)=>assert(s.family==SocketFamily::Ipv{family} and s.ipv4==u32({ipv4}) and s.high=={hi} and s.low=={lo} and s.port==u16(53))")};let src=format!("fn main()->int {{let data:[u8;{}]=[{}]\n match std.os.dns_parse_resolver_config(&data) {{{checks}}}\nreturn 0}}",text.len(),bytes);let art=golda::compile_source_with_options(&src,TargetOs::LinuxX86_64,golda::cpu::CpuFeatures::baseline(),tier,None).unwrap_or_else(|e|panic!("{tier:?} case {idx}: {e:?}"));let path=std::env::temp_dir().join(format!("golda-resolv-{}-{tier:?}",std::process::id()));std::fs::write(&path,art.bytes).unwrap();std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o700)).unwrap();let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))).unwrap();let _=std::fs::remove_file(path);assert!(out.status.success(),"{tier:?} {idx}: {}",String::from_utf8_lossy(&out.stderr));}}
 }
 #[test]
 #[cfg(all(target_os="linux",target_arch="x86_64"))]
@@ -274,7 +274,7 @@ fn system_resolver_reads_the_bounded_real_config() {
  }}
  return 0
 }}"#,data.len(),bytes);
- for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {let art=golda::compile_source_with_options(&src,TargetOs::LinuxX86_64,golda::cpu::CpuFeatures::baseline(),tier,None).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));let path=std::env::temp_dir().join(format!("golda-resolv-system-{}-{tier:?}",std::process::id()));std::fs::write(&path,art.bytes).unwrap();std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o700)).unwrap();let out=Command::new(&path).output().unwrap();let _=std::fs::remove_file(path);assert!(out.status.success(),"{tier:?}: {}",String::from_utf8_lossy(&out.stderr));}
+ for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {let art=golda::compile_source_with_options(&src,TargetOs::LinuxX86_64,golda::cpu::CpuFeatures::baseline(),tier,None).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));let path=std::env::temp_dir().join(format!("golda-resolv-system-{}-{tier:?}",std::process::id()));std::fs::write(&path,art.bytes).unwrap();std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o700)).unwrap();let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))).unwrap();let _=std::fs::remove_file(path);assert!(out.status.success(),"{tier:?}: {}",String::from_utf8_lossy(&out.stderr));}
 }
 #[test]
 fn lookup_api_is_typed_and_linux_x86_only() {
@@ -294,3 +294,6 @@ fn system_lookup_entrypoints_compile_all_tiers_without_external_dns() {
   for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {golda::compile_source_with_options(&src,TargetOs::LinuxX86_64,golda::cpu::CpuFeatures::baseline(),tier,None).unwrap_or_else(|e|panic!("{func} {tier:?}: {e:?}"));}
  }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

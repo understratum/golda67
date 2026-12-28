@@ -82,9 +82,13 @@ fn native(p:&CompiledProgram)->(i32,String) {
     static NEXT:AtomicUsize=AtomicUsize::new(0);
     let binary=golda::codegen_x86_64::CodegenX86_64::emit_binary(p,TargetOs::LinuxX86_64).unwrap();
     let dir=std::env::temp_dir().join(format!("golda_bytes_{}_{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));std::fs::create_dir_all(&dir).unwrap();let path=dir.join("test");std::fs::write(&path,binary).unwrap();std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut result=None;for attempt in 0..20 {match Command::new(&path).output() {
-        Ok(r)=>{result=Some(r);break;},Err(e) if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}"),
-    }}
+    let mut result=None;'golda_spawn_2: {
+    match  crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path)))  {
+
+        Ok(r)=>{result=Some(r);break 'golda_spawn_2;},Err(e)=>panic!("{e}"),
+
+    }
+}
     let _=std::fs::remove_dir_all(dir);let out=result.unwrap();(out.status.code().unwrap_or(-1),String::from_utf8(out.stdout).unwrap())
 }
 #[cfg(all(target_os="linux",target_arch="x86_64"))]
@@ -218,3 +222,6 @@ fn string_boundary_shrinks_opaque_heap_reservation_to_byte_extent() {
     let q=p(vec![Type::OwnedBuf,Type::Str],vec![bind(0,c(StdFn::AllocBuf,vec![i(1)])),bind(1,pack(raw(c(StdFn::SliceFromBuf,vec![v(0),i(1)])),i(1))),e(len(pack(raw(v(1)),i(2)))),e(c(StdFn::FreeBuf,vec![v(0)])),ret(i(0))]);
     bad(&q,"byte extent");
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

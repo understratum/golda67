@@ -16,7 +16,7 @@ fn pass_through_functions_and_structures_and_preserve_owner_on_error() {
                 use std::{fs,os::unix::fs::PermissionsExt,process::Command};
                 let path=std::env::temp_dir().join(format!("golda-allocator-policy-{}-{tier:?}",std::process::id()));
                 fs::write(&path,&art.bytes).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-                let out=Command::new(&path).output().unwrap();let _=fs::remove_file(&path);
+                let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))).unwrap();let _=fs::remove_file(&path);
                 assert_eq!(out.status.code(),Some(0),"{tier:?} {}",String::from_utf8_lossy(&out.stderr));
             }
         }
@@ -60,7 +60,7 @@ fn word_arena_checks_bounds_overflow_and_preserves_state_on_failure() {
             use std::{fs,os::unix::fs::PermissionsExt,process::Command};
             let path=std::env::temp_dir().join(format!("golda-word-arena-{}-{tier:?}",std::process::id()));
             fs::write(&path,&art.bytes).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-            let out=Command::new(&path).output().unwrap();let _=fs::remove_file(&path);
+            let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))).unwrap();let _=fs::remove_file(&path);
             assert_eq!(out.status.code(),Some(0),"{tier:?} {}",String::from_utf8_lossy(&out.stderr));
         }
     }}
@@ -79,7 +79,7 @@ fn fixed_pool_checks_corruption_double_release_and_exhaustion() {
             use std::{fs,os::unix::fs::PermissionsExt,process::Command};
             let path=std::env::temp_dir().join(format!("golda-word-pool-{}-{tier:?}",std::process::id()));
             fs::write(&path,&art.bytes).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-            let out=Command::new(&path).output().unwrap();let _=fs::remove_file(&path);
+            let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))).unwrap();let _=fs::remove_file(&path);
             assert_eq!(out.status.code(),Some(0),"{tier:?} {}",String::from_utf8_lossy(&out.stderr));
         }
     }}
@@ -98,7 +98,7 @@ fn checked_ticket_pool_rejects_stale_tickets_and_overflow_without_writes() {
             use std::{fs,os::unix::fs::PermissionsExt,process::Command};
             let path=std::env::temp_dir().join(format!("golda-ticket-pool-{}-{tier:?}",std::process::id()));
             fs::write(&path,&art.bytes).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-            let out=Command::new(&path).output().unwrap();let _=fs::remove_file(&path);
+            let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))).unwrap();let _=fs::remove_file(&path);
             assert_eq!(out.status.code(),Some(0),"{tier:?} {}",String::from_utf8_lossy(&out.stderr));
         }
     }}
@@ -134,7 +134,7 @@ fn ticket_pool_matches_independent_operation_model() {
         let art=golda::compile_source_with_options(&src,TargetOs::LinuxX86_64,CpuFeatures::baseline(),tier,None).unwrap();
         let path=std::env::temp_dir().join(format!("golda-pool-model-{}-{tier:?}",std::process::id()));
         fs::write(&path,&art.bytes).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-        let out=Command::new(&path).output().unwrap();let _=fs::remove_file(&path);
+        let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))).unwrap();let _=fs::remove_file(&path);
         assert_eq!(out.status.code(),Some(0),"{tier:?} {}",String::from_utf8_lossy(&out.stderr));
     }
 }
@@ -152,7 +152,7 @@ fn buddy_pool_split_coalesce_stale_and_overflow() {
             use std::{fs,os::unix::fs::PermissionsExt,process::Command};
             let path=std::env::temp_dir().join(format!("golda-buddy-pool-{}-{tier:?}",std::process::id()));
             fs::write(&path,&art.bytes).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-            let out=Command::new(&path).output().unwrap();let _=fs::remove_file(&path);
+            let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))).unwrap();let _=fs::remove_file(&path);
             assert_eq!(out.status.code(),Some(0),"{tier:?} {}",String::from_utf8_lossy(&out.stderr));
         }
     }}
@@ -180,7 +180,7 @@ fn buddy_pool_repeated_full_occupancy_preserves_live_blocks() {
         let art=golda::compile_source_with_options(&src,TargetOs::LinuxX86_64,CpuFeatures::baseline(),tier,None).unwrap();
         let path=std::env::temp_dir().join(format!("golda-buddy-model-{}-{tier:?}",std::process::id()));
         fs::write(&path,&art.bytes).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-        let out=Command::new(&path).output().unwrap();let _=fs::remove_file(&path);
+        let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))).unwrap();let _=fs::remove_file(&path);
         assert_eq!(out.status.code(),Some(0),"{tier:?} {}",String::from_utf8_lossy(&out.stderr));
     }
 }
@@ -198,7 +198,7 @@ fn caller_owned_allocators_share_dispatch_across_function_and_struct_boundaries(
             use std::{fs,os::unix::fs::PermissionsExt,process::Command};
             let path=std::env::temp_dir().join(format!("golda-pool-dispatch-{}-{tier:?}",std::process::id()));
             fs::write(&path,&art.bytes).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-            let out=Command::new(&path).output().unwrap();let _=fs::remove_file(&path);
+            let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))).unwrap();let _=fs::remove_file(&path);
             assert_eq!(out.status.code(),Some(0),"{tier:?} {}",String::from_utf8_lossy(&out.stderr));
         }
     }}
@@ -217,7 +217,7 @@ fn ticket_arena_reset_alignment_and_checked_dispatch() {
             use std::{fs,os::unix::fs::PermissionsExt,process::Command};
             let path=std::env::temp_dir().join(format!("golda-ticket-arena-{}-{tier:?}",std::process::id()));
             fs::write(&path,&art.bytes).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-            let out=Command::new(&path).output().unwrap();let _=fs::remove_file(&path);
+            let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))).unwrap();let _=fs::remove_file(&path);
             assert_eq!(out.status.code(),Some(0),"{tier:?} {}",String::from_utf8_lossy(&out.stderr));
         }
     }}
@@ -250,7 +250,7 @@ fn ticket_arena_matches_independent_bump_model() {
         let art=golda::compile_source_with_options(&src,TargetOs::LinuxX86_64,CpuFeatures::baseline(),tier,None).unwrap();
         let path=std::env::temp_dir().join(format!("golda-arena-model-{}-{tier:?}",std::process::id()));
         fs::write(&path,&art.bytes).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-        let out=Command::new(&path).output().unwrap();let _=fs::remove_file(&path);
+        let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))).unwrap();let _=fs::remove_file(&path);
         assert_eq!(out.status.code(),Some(0),"{tier:?} {}",String::from_utf8_lossy(&out.stderr));
     }
 }
@@ -268,7 +268,7 @@ fn single_storage_region_uses_common_dispatch_and_isolates_metadata() {
             use std::{fs,os::unix::fs::PermissionsExt,process::Command};
             let path=std::env::temp_dir().join(format!("golda-region-{}-{tier:?}",std::process::id()));
             fs::write(&path,&art.bytes).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-            let out=Command::new(&path).output().unwrap();let _=fs::remove_file(&path);
+            let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))).unwrap();let _=fs::remove_file(&path);
             assert_eq!(out.status.code(),Some(0),"{tier:?} {}",String::from_utf8_lossy(&out.stderr));
         }
     }}
@@ -287,7 +287,7 @@ fn first_fit_freelist_fragmentation_and_arbitrary_free() {
             use std::{fs,os::unix::fs::PermissionsExt,process::Command};
             let path=std::env::temp_dir().join(format!("golda-freelist-{}-{tier:?}",std::process::id()));
             fs::write(&path,&art.bytes).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-            let out=Command::new(&path).output().unwrap();let _=fs::remove_file(&path);
+            let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))).unwrap();let _=fs::remove_file(&path);
             assert_eq!(out.status.code(),Some(0),"{tier:?} {}",String::from_utf8_lossy(&out.stderr));
         }
     }}
@@ -306,7 +306,7 @@ fn region_resize_preserves_old_allocation_on_failure_and_copies_on_move() {
             use std::{fs,os::unix::fs::PermissionsExt,process::Command};
             let path=std::env::temp_dir().join(format!("golda-region-resize-{}-{tier:?}",std::process::id()));
             fs::write(&path,&art.bytes).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-            let out=Command::new(&path).output().unwrap();let _=fs::remove_file(&path);
+            let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))).unwrap();let _=fs::remove_file(&path);
             assert_eq!(out.status.code(),Some(0),"{tier:?} {}",String::from_utf8_lossy(&out.stderr));
         }
     }}
@@ -325,7 +325,7 @@ fn buddy_resize_promotion_fallback_and_failure_are_transactional() {
             use std::{fs,os::unix::fs::PermissionsExt,process::Command};
             let path=std::env::temp_dir().join(format!("golda-buddy-resize-{}-{tier:?}",std::process::id()));
             fs::write(&path,&art.bytes).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-            let out=Command::new(&path).output().unwrap();let _=fs::remove_file(&path);
+            let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))).unwrap();let _=fs::remove_file(&path);
             assert_eq!(out.status.code(),Some(0),"{tier:?} {}",String::from_utf8_lossy(&out.stderr));
         }
     }}
@@ -344,7 +344,7 @@ fn all_region_strategies_report_space_and_reset_without_reviving_tickets() {
             use std::{fs,os::unix::fs::PermissionsExt,process::Command};
             let path=std::env::temp_dir().join(format!("golda-region-reset-{}-{tier:?}",std::process::id()));
             fs::write(&path,&art.bytes).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-            let out=Command::new(&path).output().unwrap();let _=fs::remove_file(&path);
+            let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))).unwrap();let _=fs::remove_file(&path);
             assert_eq!(out.status.code(),Some(0),"{tier:?} {}",String::from_utf8_lossy(&out.stderr));
         }
     }}
@@ -363,7 +363,7 @@ fn region_zeroed_clears_reused_capacity_without_disturbing_live_neighbors() {
             use std::{fs,os::unix::fs::PermissionsExt,process::Command};
             let path=std::env::temp_dir().join(format!("golda-region-zeroed-{}-{tier:?}",std::process::id()));
             fs::write(&path,&art.bytes).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-            let out=Command::new(&path).output().unwrap();let _=fs::remove_file(&path);
+            let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))).unwrap();let _=fs::remove_file(&path);
             assert_eq!(out.status.code(),Some(0),"{tier:?} {}",String::from_utf8_lossy(&out.stderr));
         }
     }}
@@ -382,8 +382,11 @@ fn cleared_region_release_wipes_full_block_and_preserves_failed_release() {
             use std::{fs,os::unix::fs::PermissionsExt,process::Command};
             let path=std::env::temp_dir().join(format!("golda-region-clear-{}-{tier:?}",std::process::id()));
             fs::write(&path,&art.bytes).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-            let out=Command::new(&path).output().unwrap();let _=fs::remove_file(&path);
+            let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))).unwrap();let _=fs::remove_file(&path);
             assert_eq!(out.status.code(),Some(0),"{tier:?} {}",String::from_utf8_lossy(&out.stderr));
         }
     }}
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

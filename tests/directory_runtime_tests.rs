@@ -37,7 +37,11 @@ mod native{
     static NEXT:AtomicU64=AtomicU64::new(0);
     struct Temp(PathBuf);impl Temp{fn new()->Self{let p=std::env::temp_dir().join(format!("golda_directory_{}_{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));std::fs::create_dir_all(&p).unwrap();Self(p)}}impl Drop for Temp{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
     fn exe(bytes:&[u8],path:&Path){std::fs::write(path,bytes).unwrap();std::fs::set_permissions(path,std::fs::Permissions::from_mode(0o700)).unwrap();}
-    fn run(cmd:&mut Command)->Output{for attempt in 0..20{match cmd.output(){Ok(r)=>return r,Err(e)if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}unreachable!()}
+    fn run(cmd:&mut Command)->Output{
+        let path = cmd.get_program().to_os_string();
+        crate::spawn::try_output_command(cmd, std::path::Path::new(&path))
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
     fn ok(r:Output){assert_eq!(r.status.code(),Some(0),"stdout={:?} stderr={:?}",r.stdout,r.stderr);}
     fn build(source:&str,path:&Path,tier:OptTier){let art=compile(source,tier,TargetOs::LinuxX86_64).unwrap();exe(&art.bytes,path);}
 
@@ -65,7 +69,7 @@ assert(host_remove(destination,1)==-2)
 assert(host_remove(host_arg_at(5),0)==0)
 assert(host_mkdir(destination,4096)==-22)
 return 0}"#;
-        let tmp=Temp::new();for tier in TIERS{let parent=tmp.0.join(format!("ops_{tier:?}"));build(source,&parent,tier);let old=tmp.0.join("исходная папка");let dest=tmp.0.join("переименованная");let file=old.join("file");let replaced=tmp.0.join("replace");let target=tmp.0.join("target");let link=tmp.0.join("link");std::fs::write(&replaced,b"old longer contents").unwrap();std::fs::write(&target,b"keep target").unwrap();symlink(&target,&link).unwrap();ok(run(Command::new(&parent).arg(&old).arg(&dest).arg(&file).arg(&replaced).arg(&link)));assert!(!old.exists()&&!dest.exists()&&!file.exists());assert!(!link.symlink_metadata().is_ok());assert_eq!(std::fs::read(&replaced).unwrap(),b"A");assert_eq!(std::fs::read(&target).unwrap(),b"keep target");}
+        let tmp=Temp::new();for tier in TIERS{let parent=tmp.0.join(format!("ops_{tier:?}"));build(source,&parent,tier);let old=tmp.0.join("исходная папка");let dest=tmp.0.join("переименованная");let file=old.join("file");let replaced=tmp.0.join("replace");let target=tmp.0.join("target");let link=tmp.0.join("link");std::fs::write(&replaced,b"old longer contents").unwrap();std::fs::write(&target,b"keep target").unwrap();symlink(&target,&link).unwrap();ok(run(crate::spawn::executable_command(std::path::Path::new(&(&parent))).arg(&old).arg(&dest).arg(&file).arg(&replaced).arg(&link)));assert!(!old.exists()&&!dest.exists()&&!file.exists());assert!(!link.symlink_metadata().is_ok());assert_eq!(std::fs::read(&replaced).unwrap(),b"A");assert_eq!(std::fs::read(&target).unwrap(),b"keep target");}
     }
 
     #[test]
@@ -75,7 +79,7 @@ return 0}"#;
         for name in [b"line\nbreak".to_vec(),vec![255,254,65],"каталог".as_bytes().to_vec(),vec![b'z';255]]{std::fs::create_dir(dir.join(std::ffi::OsString::from_vec(name.clone()))).unwrap();expected.insert(name);}
         symlink("missing-target",dir.join("dangling-link")).unwrap();expected.insert(b"dangling-link".to_vec());
         let os_names:BTreeSet<_>=std::fs::read_dir(&dir).unwrap().map(|e|e.unwrap().file_name().as_bytes().to_vec()).chain([b".".to_vec(),b"..".to_vec()]).collect();assert_eq!(os_names,expected);
-        let source=Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/host/directory_probe.gld");for tier in TIERS{let art=golda::compile_file_with_options(&source,TargetOs::LinuxX86_64,CpuFeatures::baseline(),tier,None).unwrap();let path=tmp.0.join(format!("list_{tier:?}"));exe(&art.bytes,&path);let r=run(Command::new(&path).arg(&dir));assert_eq!(r.stdout.last(),Some(&0));let names:Vec<_>=r.stdout[..r.stdout.len()-1].split(|b|*b==0).map(|s|s.to_vec()).collect();assert_eq!(names.len(),expected.len());assert_eq!(names.into_iter().collect::<BTreeSet<_>>(),expected);ok(r);assert_eq!(run(&mut Command::new(&path)).status.code(),Some(64));assert_eq!(run(Command::new(&path).arg(tmp.0.join("missing"))).status.code(),Some(1));}
+        let source=Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/host/directory_probe.gld");for tier in TIERS{let art=golda::compile_file_with_options(&source,TargetOs::LinuxX86_64,CpuFeatures::baseline(),tier,None).unwrap();let path=tmp.0.join(format!("list_{tier:?}"));exe(&art.bytes,&path);let r=run(crate::spawn::executable_command(std::path::Path::new(&(&path))).arg(&dir));assert_eq!(r.stdout.last(),Some(&0));let names:Vec<_>=r.stdout[..r.stdout.len()-1].split(|b|*b==0).map(|s|s.to_vec()).collect();assert_eq!(names.len(),expected.len());assert_eq!(names.into_iter().collect::<BTreeSet<_>>(),expected);ok(r);assert_eq!(run(&mut crate::spawn::executable_command(std::path::Path::new(&(&path)))).status.code(),Some(64));assert_eq!(run(crate::spawn::executable_command(std::path::Path::new(&(&path))).arg(tmp.0.join("missing"))).status.code(),Some(1));}
     }
 
     #[test]
@@ -104,7 +108,7 @@ assert(regular>=0)
 assert(host_read_dir(regular,data)==-20)
 assert(host_close(regular)==0)
 return 0}"#;
-        let tmp=Temp::new();let dir=tmp.0.join("empty");std::fs::create_dir(&dir).unwrap();let file=tmp.0.join("file");std::fs::write(&file,[]).unwrap();for tier in TIERS{let art=compile(source,tier,TargetOs::LinuxX86_64).unwrap();for diagnostic in [false,true]{let path=tmp.0.join(format!("read_{tier:?}_{diagnostic}"));let bytes=golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(&art.program,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),false,diagnostic).unwrap();exe(&bytes,&path);ok(run(Command::new(path).arg(&dir).arg(&file)));}}
+        let tmp=Temp::new();let dir=tmp.0.join("empty");std::fs::create_dir(&dir).unwrap();let file=tmp.0.join("file");std::fs::write(&file,[]).unwrap();for tier in TIERS{let art=compile(source,tier,TargetOs::LinuxX86_64).unwrap();for diagnostic in [false,true]{let path=tmp.0.join(format!("read_{tier:?}_{diagnostic}"));let bytes=golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(&art.program,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),false,diagnostic).unwrap();exe(&bytes,&path);ok(run(crate::spawn::executable_command(std::path::Path::new(&(path))).arg(&dir).arg(&file)));}}
     }
 
     #[test]
@@ -133,7 +137,7 @@ assert(host_remove(longpath,0)==-36)
 assert(host_rename(longpath,host_arg_at(3))==-36)
 assert(host_rename(host_arg_at(3),longpath)==-36)
 return 0}"#;
-        let tmp=Temp::new();for tier in TIERS{let src=tmp.0.join("source с пробелом");let dst=tmp.0.join("destination");let keep=tmp.0.join("keep");std::fs::write(&src,b"payload").unwrap();std::fs::write(&keep,b"not removed").unwrap();let path=tmp.0.join(format!("views_{tier:?}"));build(source,&path,tier);ok(run(Command::new(path).arg(format!("X{}Y",src.display())).arg(format!("X{}Y",dst.display())).arg(&keep).arg("a".repeat(4096))));assert!(!src.exists());assert_eq!(std::fs::read(&dst).unwrap(),b"payload");assert_eq!(std::fs::read(&keep).unwrap(),b"not removed");}
+        let tmp=Temp::new();for tier in TIERS{let src=tmp.0.join("source с пробелом");let dst=tmp.0.join("destination");let keep=tmp.0.join("keep");std::fs::write(&src,b"payload").unwrap();std::fs::write(&keep,b"not removed").unwrap();let path=tmp.0.join(format!("views_{tier:?}"));build(source,&path,tier);ok(run(crate::spawn::executable_command(std::path::Path::new(&(path))).arg(format!("X{}Y",src.display())).arg(format!("X{}Y",dst.display())).arg(&keep).arg("a".repeat(4096))));assert!(!src.exists());assert_eq!(std::fs::read(&dst).unwrap(),b"payload");assert_eq!(std::fs::read(&keep).unwrap(),b"not removed");}
     }
 
     #[test]
@@ -146,6 +150,9 @@ return 0}"#;
         for(at,used)in[(-1,48),(0,-1),(0,49),(0,0),(0,23),(0,24),(1,48),(24,48),(24,47),(48,48),(49,48)]{cases.push((base.clone(),at,used));}
         for value in [0u8,b'/',255]{let mut b=base.clone();b[19]=value;cases.push((b,0,24));}
         let mut missing=base.clone();missing[19..24].fill(65);cases.push((missing,0,24));
-        let tmp=Temp::new();for(n,(bytes,at,used))in cases.into_iter().enumerate(){let expected=reference(&bytes,at,used);let literal=bytes.iter().map(|b|format!("u8({b})")).collect::<Vec<_>>().join(",");let check=match expected{None=>"assert(parsed.is_err())".to_string(),Some((next,start,end,kind))=>format!("assert(parsed.is_ok())\nlet entry=parsed.unwrap_or(HostDirRecord::{{next:0,name_start:0,name_end:0,kind:u8(0)}})\nassert(entry.next=={next})\nassert(entry.name_start=={start})\nassert(entry.name_end=={end})\nassert(entry.kind=={kind})")};let source=format!("{LIB}\nfn main()->int {{let bytes:[u8;48]=[{literal}]\nlet parsed=host_directory_record(&bytes,{at},{used})\n{check}\nreturn 0}}");for tier in TIERS{let path=tmp.0.join(format!("parse_{n}_{tier:?}"));build(&source,&path,tier);ok(run(&mut Command::new(path)));}}
+        let tmp=Temp::new();for(n,(bytes,at,used))in cases.into_iter().enumerate(){let expected=reference(&bytes,at,used);let literal=bytes.iter().map(|b|format!("u8({b})")).collect::<Vec<_>>().join(",");let check=match expected{None=>"assert(parsed.is_err())".to_string(),Some((next,start,end,kind))=>format!("assert(parsed.is_ok())\nlet entry=parsed.unwrap_or(HostDirRecord::{{next:0,name_start:0,name_end:0,kind:u8(0)}})\nassert(entry.next=={next})\nassert(entry.name_start=={start})\nassert(entry.name_end=={end})\nassert(entry.kind=={kind})")};let source=format!("{LIB}\nfn main()->int {{let bytes:[u8;48]=[{literal}]\nlet parsed=host_directory_record(&bytes,{at},{used})\n{check}\nreturn 0}}");for tier in TIERS{let path=tmp.0.join(format!("parse_{n}_{tier:?}"));build(&source,&path,tier);ok(run(&mut crate::spawn::executable_command(std::path::Path::new(&(path)))));}}
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

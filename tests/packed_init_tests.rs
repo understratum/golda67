@@ -104,10 +104,17 @@ fn native_partial_packed_writes_match_checked_byte_extents() {
         let bytes=golda::codegen_x86_64::CodegenX86_64::emit_binary(&p,TargetOs::LinuxX86_64).unwrap();
         let path=dir.join(format!("u{bits}"));std::fs::write(&path,bytes).unwrap();std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut result=None;
-        for attempt in 0..20 {match Command::new(&path).output() {
-            Ok(r)=>{result=Some(r);break;},Err(e) if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}"),
-        }}
+        'golda_spawn_16: {
+    match  crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path)))  {
+
+            Ok(r)=>{result=Some(r);break 'golda_spawn_16;},Err(e)=>panic!("{e}"),
+
+    }
+}
         assert_eq!(result.unwrap().status.code(),Some(1),"u{bits}");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

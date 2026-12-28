@@ -84,7 +84,11 @@ mod native {
     impl Temp {fn new()->Self{let p=std::env::temp_dir().join(format!("golda_bulk_{}_{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));std::fs::create_dir_all(&p).unwrap();Self(p)}}
     impl Drop for Temp {fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
     fn exe(bytes:&[u8],path:&Path){std::fs::write(path,bytes).unwrap();std::fs::set_permissions(path,std::fs::Permissions::from_mode(0o700)).unwrap();}
-    fn run(cmd:&mut Command)->Output{for attempt in 0..20{match cmd.output(){Ok(r)=>return r,Err(e)if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}unreachable!()}
+    fn run(cmd:&mut Command)->Output{
+        let path = cmd.get_program().to_os_string();
+        crate::spawn::try_output_command(cmd, std::path::Path::new(&path))
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
     fn ok(r:Output){assert_eq!(r.status.code(),Some(0),"stdout={:?} stderr={:?}",r.stdout,r.stderr);}
 
     #[test]
@@ -97,11 +101,11 @@ mod native {
             let path=tmp.0.join(format!("copy_{tier:?}"));exe(&art.bytes,&path);
             for bytes in [payload.as_slice(),&[0,255,1][..],&[][..]]{
                 std::fs::write(&input,bytes).unwrap();std::fs::write(&output,b"old trailing bytes").unwrap();
-                let r=run(Command::new(&path).arg(&input).arg(&output));assert_eq!(r.stdout,format!("{}\n",bytes.len()).as_bytes());ok(r);
+                let r=run(crate::spawn::executable_command(std::path::Path::new(&(&path))).arg(&input).arg(&output));assert_eq!(r.stdout,format!("{}\n",bytes.len()).as_bytes());ok(r);
                 assert_eq!(std::fs::read(&output).unwrap(),bytes);
             }
-            assert_eq!(run(Command::new(&path).arg(tmp.0.join("missing")).arg(&output)).status.code(),Some(1));
-            assert_eq!(run(&mut Command::new(&path)).status.code(),Some(64));
+            assert_eq!(run(crate::spawn::executable_command(std::path::Path::new(&(&path))).arg(tmp.0.join("missing")).arg(&output)).status.code(),Some(1));
+            assert_eq!(run(&mut crate::spawn::executable_command(std::path::Path::new(&(&path)))).status.code(),Some(64));
         }
     }
 
@@ -139,7 +143,7 @@ fn main() -> int {
                 let bytes=golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(&art.program,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),false,diagnostic).unwrap();
                 let path=tmp.0.join(format!("short_{tier:?}_{diagnostic}"));exe(&bytes,&path);
                 let (mut source,input)=UnixStream::pair().unwrap();source.write_all(&[0,255,65]).unwrap();source.shutdown(std::net::Shutdown::Write).unwrap();
-                ok(run(Command::new(path).stdin(Stdio::from(OwnedFd::from(input)))));
+                ok(run(crate::spawn::executable_command(std::path::Path::new(&(path))).stdin(Stdio::from(OwnedFd::from(input)))));
             }
         }
     }
@@ -152,7 +156,7 @@ fn main() -> int {
         for tier in TIERS {
             let art=compile(&src,tier,TargetOs::LinuxX86_64).unwrap();let path=tmp.0.join(format!("nonblocking_{tier:?}"));exe(&art.bytes,&path);
             let (mut sink,output)=UnixStream::pair().unwrap();output.set_nonblocking(true).unwrap();
-            ok(run(Command::new(path).stdout(Stdio::from(OwnedFd::from(output)))));
+            ok(run(crate::spawn::executable_command(std::path::Path::new(&(path))).stdout(Stdio::from(OwnedFd::from(output)))));
             let mut bytes=Vec::new();sink.read_to_end(&mut bytes).unwrap();
             assert!(!bytes.is_empty()&&bytes.len()<262144,"test requires a partial write before EAGAIN");assert!(bytes.iter().all(|b|*b==65));
         }
@@ -182,6 +186,9 @@ fn main() -> int {
     return 0
 }
 "#;
-        let tmp=Temp::new();for tier in TIERS{let art=compile(src,tier,TargetOs::LinuxX86_64).unwrap();let path=tmp.0.join(format!("ranges_{tier:?}"));exe(&art.bytes,&path);let r=run(&mut Command::new(path));assert_eq!(r.stdout,[0,255,65]);ok(r);}
+        let tmp=Temp::new();for tier in TIERS{let art=compile(src,tier,TargetOs::LinuxX86_64).unwrap();let path=tmp.0.join(format!("ranges_{tier:?}"));exe(&art.bytes,&path);let r=run(&mut crate::spawn::executable_command(std::path::Path::new(&(path))));assert_eq!(r.stdout,[0,255,65]);ok(r);}
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

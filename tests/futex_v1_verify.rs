@@ -329,18 +329,8 @@ mod native {
     }
 
     fn spawn_fixture(path: &Path) -> std::process::Child {
-        // A concurrent test's fork can briefly inherit a writable descriptor
-        // before CLOEXEC closes it. Retry only Linux ETXTBSY, with a bound.
-        let start = Instant::now();
-        loop {
-            match Command::new(path).spawn() {
-                Ok(child) => return child,
-                Err(e) if e.raw_os_error() == Some(26) && start.elapsed() < Duration::from_secs(3) => {
-                    std::thread::sleep(Duration::from_millis(5))
-                }
-                Err(e) => panic!("cannot spawn execute-form fixture: {e}"),
-            }
-        }
+        crate::spawn::try_spawn_command(crate::spawn::executable_command(path), path)
+            .unwrap_or_else(|error| panic!("cannot spawn execute-form fixture: {error}"))
     }
 
     #[test]
@@ -400,3 +390,6 @@ mod native {
         }
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

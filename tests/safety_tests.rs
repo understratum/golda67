@@ -5,14 +5,8 @@ use golda::reference_eval::{evaluate,EvalError,Value};
 use golda::sir_verify::{verify_program,verify_target};
 
 fn execute_retry(path:&std::path::Path)->std::process::Output {
-    for attempt in 0..20 {
-        match std::process::Command::new(path).output() {
-            Ok(out)=>return out,
-            Err(e) if e.raw_os_error()==Some(26) && attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),
-            Err(e)=>panic!("execute {}: {e}",path.display()),
-        }
-    }
-    unreachable!()
+    crate::spawn::try_output_command(crate::spawn::executable_command(path), path)
+        .unwrap_or_else(|error| panic!("execute {}: {error}", path.display()))
 }
 
 fn sir(src:&str)->CompiledProgram { golda::compile_to_sir_with_tier(src,OptTier::O0).unwrap() }
@@ -160,13 +154,15 @@ fn deterministic_scalar_differential_oracle_o0_o3_and_native_execution() {
             std::fs::write(&path,&art.bytes).unwrap();
             std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o700)).unwrap();
             let mut output=None;
-            for _ in 0..20 {
-                match std::process::Command::new(&path).output() {
-                    Ok(o)=> { output=Some(o);break; }
-                    Err(e) if e.raw_os_error()==Some(26)=>std::thread::sleep(std::time::Duration::from_millis(2)),
+            'golda_spawn_19: {
+    match  crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path)))  {
+
+                    Ok(o)=> { output=Some(o);break 'golda_spawn_19; }
+
                     Err(e)=>panic!("native execution: {e}"),
-                }
-            }
+
+    }
+}
             std::fs::remove_file(&path).unwrap();
             let Value::Int(expected)=expected else { panic!("integer result"); };
             assert_eq!(output.unwrap().status.code(),Some(expected as i32),"case {case} {tier:?}");
@@ -438,3 +434,6 @@ fn raw_disassembly_and_code_size_cannot_bypass_mandatory_validation(){
     assert!(CodegenX86_64::try_disassemble_program(&base,&CpuFeatures::baseline(),Some("f")).unwrap().contains("; === f @"));
     assert!(CodegenX86_64::measure_function_code_size(&base,&CpuFeatures::baseline(),"f").unwrap()>0);
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

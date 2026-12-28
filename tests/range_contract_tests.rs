@@ -203,7 +203,11 @@ fn native_signed_and_guarded_division_match_all_tiers(){
     for (source,src) in sources.iter().enumerate(){for (tier_id,tier) in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3].into_iter().enumerate(){
         let artifact=golda::compile_source_with_options(src,TargetOs::LinuxX86_64,golda::cpu::CpuFeatures::baseline(),tier,None).unwrap();
         let file=dir.join(format!("case_{source}_{tier_id}"));std::fs::write(&file,artifact.bytes).unwrap();std::fs::set_permissions(&file,std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut result=None;for attempt in 0..20 {match Command::new(&file).output(){Ok(r)=>{result=Some(r);break;},Err(e) if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}
+        let mut result=None;'golda_spawn_18: {
+    match  crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&file))), std::path::Path::new(&(&file))) {
+Ok(r)=>{result=Some(r);break 'golda_spawn_18;},Err(e)=>panic!("{e}")
+    }
+}
         let result=result.unwrap();assert_eq!(result.status.code(),Some(0),"{source}/{tier_id}: {}",String::from_utf8_lossy(&result.stderr));
     }}
     std::fs::remove_dir_all(dir).unwrap();
@@ -220,3 +224,6 @@ fn implicit_reduction_writes_cannot_forge_a_nominal_enum(){
     let mut test=p(fun("f",vec![Type::Enum("E".into())],0,Type::int(),vec![ret(expr)]));
     test.enums.push(EnumDef {name:"E".into(),variants:vec![("A".into(),0)],span:Span::new(0,0)});bad(&test,"reduction iterator");
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

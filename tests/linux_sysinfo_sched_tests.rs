@@ -311,7 +311,7 @@ mod native {
 
     fn build_and_run(source: &str, tier: OptTier, root: &std::path::Path) -> i32 {
         let exe = build_exe(source, tier, root);
-        let output = Command::new(&exe).current_dir(root).output().unwrap();
+        let output = crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))).current_dir(root), std::path::Path::new(&(&exe))).unwrap();
         output.status.code().unwrap_or_else(|| panic!("{tier:?}: signal {:?}", output.status))
     }
 
@@ -1072,3 +1072,6 @@ fn main() -> int {
         assert_eq!(code, 0, "raw capget seccomp: exit={code} report={report}");
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

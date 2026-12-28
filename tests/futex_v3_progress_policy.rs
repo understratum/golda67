@@ -53,10 +53,10 @@ fn spawn(art: &golda::BuildArtifact, label: &str) -> std::process::Child {
     let mut perm = fs::metadata(&path).expect("stat progress-policy binary").permissions();
     perm.set_mode(0o755);
     fs::set_permissions(&path, perm).expect("chmod progress-policy binary");
-    Command::new(&path)
+    crate::spawn::try_spawn_command(crate::spawn::executable_command(std::path::Path::new(&(&path)))
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn()
+        , std::path::Path::new(&(&path)))
         .expect("spawn progress-policy program")
 }
 
@@ -319,3 +319,6 @@ unsafe fn libc_kill(pid: i32, sig: i32) {
         kill(pid, sig);
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

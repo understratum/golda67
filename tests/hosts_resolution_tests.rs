@@ -18,7 +18,7 @@ fn main()->int {{
  match std.os.hosts_lookup_ipv4(&data,&hidden) {{Err(e)=>return e,Ok(a)=>assert(a==u32(3221225986))}}
  return 0
 }}"#,config.len(),data);
- for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {let art=golda::compile_source_with_options(&src,TargetOs::LinuxX86_64,golda::cpu::CpuFeatures::baseline(),tier,None).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));let exe=std::env::temp_dir().join(format!("golda-hosts-{}-{tier:?}",std::process::id()));std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();let out=Command::new(&exe).output().unwrap();let _=std::fs::remove_file(exe);assert!(out.status.success(),"{tier:?}: {}",String::from_utf8_lossy(&out.stderr));}
+ for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {let art=golda::compile_source_with_options(&src,TargetOs::LinuxX86_64,golda::cpu::CpuFeatures::baseline(),tier,None).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));let exe=std::env::temp_dir().join(format!("golda-hosts-{}-{tier:?}",std::process::id()));std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))), std::path::Path::new(&(&exe))).unwrap();let _=std::fs::remove_file(exe);assert!(out.status.success(),"{tier:?}: {}",String::from_utf8_lossy(&out.stderr));}
 }
 #[cfg(all(target_os="linux",target_arch="x86_64"))]
 #[test]
@@ -39,7 +39,7 @@ fn system_resolution_uses_numeric_literals_and_local_hosts_before_dns() {
  {local}
  return 0
 }}"#);
- for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {let art=golda::compile_source_with_options(&src,TargetOs::LinuxX86_64,golda::cpu::CpuFeatures::baseline(),tier,None).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));let exe=std::env::temp_dir().join(format!("golda-hosts-system-{}-{tier:?}",std::process::id()));std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();let out=Command::new(&exe).output().unwrap();let _=std::fs::remove_file(exe);assert!(out.status.success(),"{tier:?}: {}",String::from_utf8_lossy(&out.stderr));}
+ for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {let art=golda::compile_source_with_options(&src,TargetOs::LinuxX86_64,golda::cpu::CpuFeatures::baseline(),tier,None).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));let exe=std::env::temp_dir().join(format!("golda-hosts-system-{}-{tier:?}",std::process::id()));std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))), std::path::Path::new(&(&exe))).unwrap();let _=std::fs::remove_file(exe);assert!(out.status.success(),"{tier:?}: {}",String::from_utf8_lossy(&out.stderr));}
 }
 #[test]
 fn hosts_and_system_resolution_are_linux_x86_sealed(){
@@ -67,3 +67,6 @@ return 0
 }"#;
  for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3] {let art=golda::compile_source_with_options(src,TargetOs::LinuxX86_64,golda::cpu::CpuFeatures::baseline(),tier,None).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));let exe=std::env::temp_dir().join(format!("golda-hosts-fault-{}-{tier:?}",std::process::id()));let report=std::env::temp_dir().join(format!("golda-hosts-fault-{}-{tier:?}.json",std::process::id()));std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();let out=Command::new("python3").arg("tests/support/linux_hosts_read_fault.py").arg(&report).arg(&exe).output().unwrap();let json=std::fs::read_to_string(&report).unwrap_or_default();let _=std::fs::remove_file(exe);let _=std::fs::remove_file(report);assert!(out.status.success(),"{tier:?}: {json} {}",String::from_utf8_lossy(&out.stderr));assert!(json.contains("\"reads\": 3") && json.contains("\"closes\": 3") && json.contains("\"connects\": 0"),"{tier:?}: {json}");}
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

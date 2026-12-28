@@ -169,7 +169,7 @@ mod native {
 
     fn build_and_run(source: &str, tier: OptTier, root: &std::path::Path) -> i32 {
         let exe = build_exe(source, tier, root);
-        let output = Command::new(&exe).current_dir(root).output().unwrap();
+        let output = crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))).current_dir(root), std::path::Path::new(&(&exe))).unwrap();
         output.status.code().unwrap_or_else(|| panic!("{tier:?}: signal {:?} stdout={}",
             output.status, String::from_utf8_lossy(&output.stdout)))
     }
@@ -439,7 +439,7 @@ fn main() -> int {
         for tier in TIERS {
             let root = temp_root(&format!("sigsuspend-death-{tier:?}"));
             let exe = build_exe(source, tier, &root);
-            let output = Command::new(&exe).current_dir(&root).output().unwrap();
+            let output = crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))).current_dir(&root), std::path::Path::new(&(&exe))).unwrap();
             assert_eq!(output.status.signal(), Some(10),
                 "{tier:?}: expected SIGUSR1 death, got {:?} stdout={}",
                 output.status, String::from_utf8_lossy(&output.stdout));
@@ -513,3 +513,6 @@ fn main() -> int {
         }
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

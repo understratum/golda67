@@ -199,7 +199,7 @@ fn main()->int {
         let path=std::env::temp_dir().join(format!("golda_page_map_{}_{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
         std::fs::write(&path,&art.bytes).unwrap();
         std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o700)).unwrap();
-        let output=Command::new(&path).output().unwrap();
+        let output=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))).unwrap();
         let _=std::fs::remove_file(PathBuf::from(&path));
         assert_eq!(output.status.code(),Some(0),"tier={tier:?}, stdout={:?}, stderr={:?}",output.stdout,output.stderr);
     }
@@ -315,3 +315,6 @@ fn main()->int {
 "#;
     assert_eq!(compile(reused,OptTier::O0,TargetOs::LinuxX86_64).err().unwrap().code,"E0201");
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

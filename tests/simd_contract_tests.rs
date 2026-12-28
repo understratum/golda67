@@ -125,7 +125,11 @@ fn native(q:&CompiledProgram,avx2:bool)->Vec<u8>{
     let bytes=golda::codegen_x86_64::CodegenX86_64::emit_binary_with_cpu(q,TargetOs::LinuxX86_64,&cpu).unwrap();
     let dir=std::env::temp_dir().join(format!("golda_simd_{}_{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
     std::fs::create_dir_all(&dir).unwrap();let path=dir.join("test");std::fs::write(&path,bytes).unwrap();std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut result=None;for attempt in 0..20 {match Command::new(&path).output(){Ok(r)=>{result=Some(r);break;},Err(e) if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}
+    let mut result=None;'golda_spawn_21: {
+    match  crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))) {
+Ok(r)=>{result=Some(r);break 'golda_spawn_21;},Err(e)=>panic!("{e}")
+    }
+}
     let _=std::fs::remove_dir_all(dir);let result=result.unwrap();assert_eq!(result.status.code(),Some(0),"native SIMD crash (avx2={avx2})");result.stdout
 }
 #[cfg(all(target_os="linux",target_arch="x86_64"))]
@@ -174,3 +178,6 @@ fn native_f64_loops_and_bitwise_copy_preserve_qword_lanes(){
         }
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

@@ -13,6 +13,9 @@ use golda::ast::{CompiledProgram, Interval, LocalSlot, OptTier, SirExpr, SirFunc
 use golda::cpu::CpuFeatures;
 use golda::stdlib::StdFn;
 
+#[path = "support/spawn.rs"]
+mod spawn;
+
 const FAT: [(&str, StdFn); 3] = [
     ("FatPtrRawPtr", StdFn::FatPtrRawPtr),
     ("FatPtrRawLen", StdFn::FatPtrRawLen),
@@ -202,14 +205,8 @@ fn make_executable(path: &std::path::Path) {
 /// ETXTBSY: a concurrent test thread can fork while this binary is still open for
 /// writing. Retry briefly; a failure to spawn is not a codegen result.
 fn run_with_retry(path: &std::path::Path) -> i32 {
-    for attempt in 0..50 {
-        match std::process::Command::new(path).status() {
-            Ok(s) => return s.code().expect("terminated by signal"),
-            Err(e) if e.raw_os_error() == Some(26) && attempt < 49 => {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(e) => panic!("spawn {path:?}: {e}"),
-        }
-    }
-    unreachable!()
+    crate::spawn::try_status_command(crate::spawn::executable_command(path), path)
+        .unwrap_or_else(|error| panic!("spawn {path:?}: {error}"))
+        .code()
+        .expect("terminated by signal")
 }

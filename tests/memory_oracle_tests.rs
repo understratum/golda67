@@ -27,7 +27,11 @@ fn native(p:&CompiledProgram,expected:i64,label:&str){
  static NEXT:AtomicUsize=AtomicUsize::new(0);
  let bytes=golda::codegen_x86_64::CodegenX86_64::emit_binary(p,TargetOs::LinuxX86_64).unwrap();
  let dir=std::env::temp_dir().join(format!("golda_mem_oracle_{}_{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));std::fs::create_dir_all(&dir).unwrap();let path=dir.join("test");std::fs::write(&path,bytes).unwrap();std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o700)).unwrap();
- let mut status=None;for attempt in 0..20{match Command::new(&path).output(){Ok(out)=>{status=Some(out.status);break},Err(e)if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}
+ let mut status=None;'golda_spawn_14: {
+    match  crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))) {
+Ok(out)=>{status=Some(out.status);break 'golda_spawn_14},Err(e)=>panic!("{e}")
+    }
+}
  std::fs::remove_dir_all(dir).unwrap();assert_eq!(status.unwrap().code(),Some(expected.rem_euclid(256) as i32),"{label}");
 }
 fn source_all_tiers(source:&str,expected:i64,label:&str){
@@ -168,3 +172,6 @@ fn independent_view_storage_checks_do_not_allow_type_or_mutability_erasure(){
 fn concrete_exit_does_not_silently_accept_leaked_linear_allocations(){
  invalid(&p(vec![Type::OwnedBuf],vec![bind(0,c(StdFn::AllocBuf,vec![i(1)])),ret(i(42))]),"live heap");
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;
