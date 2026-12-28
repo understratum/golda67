@@ -405,3 +405,30 @@ fn e2e_inverted_and_empty_ranges_deny_collapse() {
     assert_eq!(out.trim(), "0");
 }
 
+
+/// Slice 0 (S15 package): a literal range whose span does not fit
+/// i64 used to panic `loop_nest` (`e - s` unchecked subtract in the
+/// software-prefetch trip heuristic) before superopt ever ran. The
+/// span computation is now checked with a silent bail-out: the
+/// program compiles, the loop stays in non-unrolled form, and
+/// reachable executions match interpreter semantics.
+#[test]
+fn span_overflow_literal_range_does_not_panic() {
+    // Positive overflow: span = 2*i64::MAX - 1. Execution is not
+    // reachable (2^63 iterations), so pin compile-success + the
+    // loop surviving in ForRange form (bail-out, no unroll/collapse).
+    let src = "fn main() -> int { let mut s = 0\nfor i in (0 - 9223372036854775807)..9223372036854775807 { s += i }\nprintln(s)\nreturn 0 }";
+    let art = golda::compile_source(src, TargetOs::LinuxX86_64)
+        .expect("span-overflow literal range compiles without panic");
+    let dbg = format!("{:?}", art.program.funcs[0].body);
+    assert!(dbg.contains("ForRange"), "loop must survive un-unrolled: {dbg}");
+    assert!(!dbg.contains("ClosedForm"), "no closed form outside the parity domain");
+
+    // Negative overflow (inverted range, zero iterations): fully
+    // runnable; interpreter semantics = empty loop, result 0.
+    let (_c, _d, out) = run_src(
+        "fn main() -> int { let mut t = 0\nfor i in 9223372036854775807..(0 - 9223372036854775807 - 1) { t += i }\nprintln(t)\nreturn 0 }",
+        "spanunder",
+    );
+    assert_eq!(out.trim(), "0");
+}
