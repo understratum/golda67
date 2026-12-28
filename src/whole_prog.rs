@@ -229,6 +229,23 @@ struct WpAnalysis {
     snapshot_bytes: usize,
 }
 
+/// Phase partitions of the R24.1 conservative envelope.  The partition does
+/// not introduce a new allowance: the four work/allocation pairs add up to
+/// the same checked upper bound as `charge_whole_program` did in R24.1.
+/// Keeping the partition explicit lets the transaction charge a phase before
+/// that phase mutates its candidate, while shared scans and registries remain
+/// covered by the common reservation.
+struct WpPhaseCharges {
+    common_work: usize,
+    tail_work: usize,
+    icf_work: usize,
+    sret_work: usize,
+    common_allocation: usize,
+    tail_allocation: usize,
+    icf_allocation: usize,
+    sret_allocation: usize,
+}
+
 impl WpAccounting<'_> {
     fn charge_nodes(&self, amount: usize) -> Result<(), BudgetError> {
         match self.budget {
@@ -548,15 +565,17 @@ impl WpAccounting<'_> {
         Ok(analysis)
     }
 
-    /// Reserve the non-call-graph legacy phase envelope before mutation.  The
-    /// fixed eight full-SIR passes cover tail rewriting, ICF self-call and
-    /// fingerprint/rewrite scans, shared-address scans, tail-self checks, and
-    /// reachability.  Quadratic per-function work covers repeated cost and
-    /// SRET normalization scans.  The call-graph/S15 reservation is charged
-    /// separately at its call site below.  Output growth is charged to
-    /// `allocation_bytes`, never `expanded_bytes`.
-    fn charge_whole_program(&self, analysis: &WpAnalysis) -> Result<(), BudgetError> {
-        let base_work = wp_add(wp_mul(analysis.nodes, 8)?, analysis.quadratic_nodes)?;
+    /// Compute the checked phase partitions without charging or allocating.
+    /// The work partition is two full traversals for the common/tail-self
+    /// checks, two for tail rewriting, four for ICF self-call/fingerprint/
+    /// rewrite scans, and the existing SRET amplification bound.  Quadratic
+    /// work stays in the common reservation because it covers repeated cost
+    /// and normalization scans in more than one phase.
+    fn phase_charges(&self, analysis: &WpAnalysis) -> Result<WpPhaseCharges, BudgetError> {
+        let tail_work = wp_mul(analysis.nodes, 2)?;
+        let icf_work = wp_mul(analysis.nodes, 4)?;
+        let common_work = wp_add(wp_mul(analysis.nodes, 2)?, analysis.quadratic_nodes)?;
+
         // A SRET body has at most 28 statements.  The first round can expose
         // at most that many new call sites per expansion in round two.
         let sret_expansions = if analysis.sret_nodes == 0 {
@@ -572,9 +591,6 @@ impl WpAccounting<'_> {
                 wp_add(analysis.max_params, 1)?,
             )?
         };
-        let visits = wp_add(base_work, sret_work)?;
-        self.charge_nodes(visits)?;
-        self.work(visits)?;
 
         let callgraph_alloc = if analysis.callgraph_nodes == 0 {
             0
@@ -597,20 +613,14 @@ impl WpAccounting<'_> {
             )?;
             wp_mul(sret_expansions, per_expansion)?
         };
-        // The call-graph pass owns expr/block registries, full callee
-        // snapshots, and the parameter-slot registry.  The SRET registry can
-        // hold an initial value and its replacement during an update.  Charge
-        // those owned registries independently of call-site amplification;
-        // geometric map growth needs room beyond the final entry count.
+        // The common reservation covers registries shared by the legacy
+        // phases, including geometric map growth and old/new SRET registry
+        // values.  ICF and SRET add only their phase-owned amplification and
+        // normalization envelopes below.
         let registries = wp_add(
             wp_mul(analysis.callgraph_bytes, wp_mul(analysis.functions, 4)?)?,
             wp_mul(analysis.sret_bytes, wp_mul(analysis.functions, 3)?)?,
         )?;
-        // ICF owns two hash maps and up to three owned copies of each function
-        // name (canonical value plus redirect key/value). Four entries per
-        // function cover geometric map growth; the callee-scan reservation
-        // covers ICF, SRET, and call-graph self-call scans, including set
-        // growth and cloned names.
         let icf_maps = wp_mul(
             analysis.functions,
             wp_mul(4, std::mem::size_of::<(String, String)>())?,
@@ -640,25 +650,90 @@ impl WpAccounting<'_> {
             // function name even when no call is ultimately inlined.
             wp_mul(analysis.function_name_bytes, 8)?,
         )?;
-        let total = [
+
+        let common_allocation = [
             callgraph_alloc,
-            sret_alloc,
             registries,
-            icf_maps,
-            icf_names,
             callee_scans,
             param_slots,
-            analysis.normalization_bytes,
-            fingerprints,
             names,
             analysis.report_note_bytes,
-            // Rebuilding statement/vector slots is bounded by one complete
-            // deep-program reservation; amplified values are covered above.
-            analysis.snapshot_bytes,
         ]
         .into_iter()
         .try_fold(0usize, wp_add)?;
-        self.allocation_bytes(total)
+        // Tail rewriting rebuilds each statement/vector list.  One complete
+        // deep-program reservation bounds those slots; expressions are moved,
+        // not cloned, and amplified SRET values are charged separately.
+        let tail_allocation = analysis.snapshot_bytes;
+        let icf_allocation = [icf_maps, icf_names, fingerprints]
+            .into_iter()
+            .try_fold(0usize, wp_add)?;
+        let sret_allocation = [sret_alloc, analysis.normalization_bytes]
+            .into_iter()
+            .try_fold(0usize, wp_add)?;
+
+        Ok(WpPhaseCharges {
+            common_work,
+            tail_work,
+            icf_work,
+            sret_work,
+            common_allocation,
+            tail_allocation,
+            icf_allocation,
+            sret_allocation,
+        })
+    }
+
+    fn charge_common_whole_program(&self, charges: &WpPhaseCharges) -> Result<(), BudgetError> {
+        self.charge_nodes(charges.common_work)?;
+        self.work(charges.common_work)?;
+        self.allocation_bytes(charges.common_allocation)
+    }
+
+    fn charge_tail_call(&self, charges: &WpPhaseCharges) -> Result<(), BudgetError> {
+        self.charge_nodes(charges.tail_work)?;
+        self.work(charges.tail_work)?;
+        self.allocation_bytes(charges.tail_allocation)
+    }
+
+    fn charge_icf(&self, charges: &WpPhaseCharges) -> Result<(), BudgetError> {
+        self.charge_nodes(charges.icf_work)?;
+        self.work(charges.icf_work)?;
+        self.allocation_bytes(charges.icf_allocation)
+    }
+
+    fn charge_sret(&self, charges: &WpPhaseCharges) -> Result<(), BudgetError> {
+        self.charge_nodes(charges.sret_work)?;
+        self.work(charges.sret_work)?;
+        self.allocation_bytes(charges.sret_allocation)
+    }
+
+    /// Test-only measurement of the complete R24.1 envelope.  The production
+    /// transaction calls the four phase methods at their actual phase sites;
+    /// this combined form keeps differential boundary measurements comparable
+    /// with the original reservation without charging it twice.
+    #[cfg(test)]
+    fn charge_whole_program(&self, analysis: &WpAnalysis) -> Result<(), BudgetError> {
+        let charges = self.phase_charges(analysis)?;
+        let visits = [
+            charges.common_work,
+            charges.tail_work,
+            charges.icf_work,
+            charges.sret_work,
+        ]
+        .into_iter()
+        .try_fold(0usize, wp_add)?;
+        self.charge_nodes(visits)?;
+        self.work(visits)?;
+        let allocation = [
+            charges.common_allocation,
+            charges.tail_allocation,
+            charges.icf_allocation,
+            charges.sret_allocation,
+        ]
+        .into_iter()
+        .try_fold(0usize, wp_add)?;
+        self.allocation_bytes(allocation)
     }
 
     /// Charge the call-graph inliner and its S15 witness scans at the call
@@ -773,11 +848,16 @@ pub fn run_whole_program_opt_with_budget(
         return Ok(());
     }
 
-    // Snapshot/transaction allocations and the complete legacy phase envelope
-    // are reserved before the first mutation or phase allocation.
+    // The snapshot is charged before either transaction clone.  The common
+    // envelope is also reserved before cloning; tail, ICF, and SRET charges
+    // below are deliberately at their phase boundaries so a later resource
+    // error can roll back mutations already performed on the candidate.
+    let phase_charges = ac
+        .phase_charges(&analysis)
+        .map_err(|error| ac.resource(error))?;
     ac.allocation_bytes(analysis.snapshot_bytes)
         .map_err(|error| ac.resource(error))?;
-    ac.charge_whole_program(&analysis)
+    ac.charge_common_whole_program(&phase_charges)
         .map_err(|error| ac.resource(error))?;
     let mut candidate = prog.clone();
     let mut candidate_report = report.clone();
@@ -785,8 +865,10 @@ pub fn run_whole_program_opt_with_budget(
     ac.reserve_vec(&mut candidate_report.notes, note_capacity)
         .map_err(|error| ac.resource(error))?;
 
-    // 1. Self Tail-Call Optimization.  The preflight has bounded the recursive
-    // statement walk and the reservation covers its rebuilding vectors.
+    // 1. Self Tail-Call Optimization.  Charge the recursive walk and the
+    // rebuilding-vector upper bound before taking or replacing any body.
+    ac.charge_tail_call(&phase_charges)
+        .map_err(|error| ac.resource(error))?;
     for func in &mut candidate.funcs {
         let name = func.name.clone();
         let body = std::mem::take(&mut func.body);
@@ -801,10 +883,20 @@ pub fn run_whole_program_opt_with_budget(
         }
     }
 
-    // 2–3. ICF and both inliners retain their established semantics.  Their
-    // recursive scans and amplified clones were included in the reservation.
+    // 2. ICF maps, fingerprints, cloned names, and rewrite targets are
+    // reserved before the first ICF mutation.  The legacy helper is retained
+    // so successful budgeted and compatibility paths have identical output.
+    ac.charge_icf(&phase_charges)
+        .map_err(|error| ac.resource(error))?;
     run_identical_code_folding(&mut candidate, &mut candidate_report);
+
+    // 3. SRET owns the two-round normalization/amplification envelope.  Its
+    // charge precedes registry construction and every candidate mutation.
+    ac.charge_sret(&phase_charges)
+        .map_err(|error| ac.resource(error))?;
     run_sret_inliner(&mut candidate, &mut candidate_report);
+
+    // R24.3's existing call-site reservation is intentionally unchanged.
     ac.charge_callgraph_inliner(&analysis)
         .map_err(|error| ac.resource(error))?;
     run_callgraph_inliner(&mut candidate, &mut candidate_report);
@@ -3195,6 +3287,7 @@ mod r24_budget_tests {
     use super::*;
     use crate::ast::UnaryOp;
     use crate::input_budgets::InvocationBudgetLimits;
+    use crate::stdlib::StdFn;
 
     fn function(name: &str, body: Vec<SirStmt>) -> SirFunc {
         SirFunc {
@@ -3618,6 +3711,415 @@ mod r24_budget_tests {
         assert!(legacy.contains("visible"));
         assert!(!legacy.contains("hidden"));
         assert!(!legacy.contains("also_hidden"));
+    }
+
+    fn tail_phase_fixture() -> CompiledProgram {
+        program(vec![
+            function(
+                "main",
+                vec![SirStmt::Return(Some(SirExpr::Int(0)))],
+            ),
+            function(
+                "recur",
+                vec![SirStmt::If {
+                    cond: SirExpr::Bool(true),
+                    then_body: vec![SirStmt::Return(Some(call("recur", vec![])))],
+                    else_body: vec![SirStmt::Return(Some(SirExpr::Int(0)))],
+                }],
+            ),
+        ])
+    }
+
+    fn icf_phase_fixture() -> CompiledProgram {
+        program(vec![
+            function(
+                "main",
+                vec![
+                    SirStmt::Expr(call("a", vec![])),
+                    SirStmt::Expr(call("b", vec![])),
+                    SirStmt::Return(Some(SirExpr::Int(0))),
+                ],
+            ),
+            function("a", vec![SirStmt::Return(Some(SirExpr::Int(7)))]),
+            function("b", vec![SirStmt::Return(Some(SirExpr::Int(7)))]),
+        ])
+    }
+
+    fn local_slot(name: &str, slot_ty: Type) -> LocalSlot {
+        LocalSlot {
+            name: name.into(),
+            ty: slot_ty,
+            qword_count: 1,
+        }
+    }
+
+    fn sret_phase_fixture() -> CompiledProgram {
+        let mut callee = function(
+            "callee",
+            vec![
+                SirStmt::Expr(SirExpr::StdCall {
+                    func: StdFn::SretStore { field: 0 },
+                    args: vec![SirExpr::Var(1), SirExpr::Int(42)],
+                }),
+                SirStmt::Return(Some(SirExpr::Var(1))),
+            ],
+        );
+        callee.params = vec![
+            ("p".into(), Type::int(), 0),
+            ("__sret".into(), Type::int(), 1),
+        ];
+        callee.locals = vec![local_slot("p", Type::int()), local_slot("out", Type::int())];
+
+        let mut main = function(
+            "main",
+            vec![SirStmt::Expr(SirExpr::Call {
+                func_name: "callee".into(),
+                args: vec![
+                    SirExpr::Int(42),
+                    SirExpr::StdCall {
+                        func: StdFn::SretBorrow,
+                        args: vec![SirExpr::Var(0)],
+                    },
+                ],
+            })],
+        );
+        main.locals = vec![local_slot("arr", Type::int())];
+        program(vec![main, callee])
+    }
+
+    fn sret_leaf(name: &str) -> SirFunc {
+        let mut func = function(
+            name,
+            vec![
+                SirStmt::Expr(SirExpr::StdCall {
+                    func: StdFn::SretStore { field: 0 },
+                    args: vec![SirExpr::Var(1), SirExpr::Int(42)],
+                }),
+                SirStmt::Return(Some(SirExpr::Var(1))),
+            ],
+        );
+        func.params = vec![
+            ("p".into(), Type::int(), 0),
+            ("__sret".into(), Type::int(), 1),
+        ];
+        func.locals = vec![local_slot("p", Type::int()), local_slot("out", Type::int())];
+        func
+    }
+
+    fn sret_call(name: &str, value: SirExpr, array_slot: usize) -> SirExpr {
+        SirExpr::Call {
+            func_name: name.into(),
+            args: vec![
+                value,
+                SirExpr::StdCall {
+                    func: StdFn::SretBorrow,
+                    args: vec![SirExpr::Var(array_slot)],
+                },
+            ],
+        }
+    }
+
+    fn nested_sret_phase_fixture() -> CompiledProgram {
+        let inner = sret_leaf("inner");
+        let mut outer = sret_leaf("outer");
+        outer.body = vec![
+            SirStmt::Expr(sret_call("inner", SirExpr::Int(42), 0)),
+            SirStmt::Expr(SirExpr::StdCall {
+                func: StdFn::SretStore { field: 0 },
+                args: vec![SirExpr::Var(1), SirExpr::Int(7)],
+            }),
+            SirStmt::Return(Some(SirExpr::Var(1))),
+        ];
+        let mut main = function(
+            "main",
+            vec![SirStmt::Expr(sret_call("outer", SirExpr::Int(42), 0))],
+        );
+        main.locals = vec![local_slot("arr", Type::int())];
+        // main is visited first: round one inserts outer's inner call, and
+        // round two is required to inline that nested call.
+        program(vec![main, outer, inner])
+    }
+
+    fn rollback_phase_fixture() -> CompiledProgram {
+        let mut p = sret_phase_fixture();
+        p.funcs[0].body.insert(
+            0,
+            SirStmt::If {
+                cond: SirExpr::Bool(true),
+                then_body: vec![SirStmt::Return(Some(call("main", vec![])))],
+                else_body: vec![],
+            },
+        );
+        p
+    }
+
+    fn assert_differential(fixture: fn() -> CompiledProgram) -> (CompiledProgram, SuperoptReport) {
+        let mut legacy = fixture();
+        let mut legacy_report = SuperoptReport::default();
+        run_whole_program_opt(&mut legacy, &mut legacy_report);
+
+        let mut budgeted = fixture();
+        let mut budgeted_report = SuperoptReport::default();
+        let budget = InvocationBudget::new();
+        run_whole_program_opt_with_budget(&mut budgeted, &mut budgeted_report, &budget)
+            .expect("budgeted differential fixture must fit the default budget");
+        assert_eq!(format!("{:?}", legacy), format!("{:?}", budgeted));
+        assert_eq!(
+            format!("{:?}", legacy_report),
+            format!("{:?}", budgeted_report)
+        );
+        (legacy, legacy_report)
+    }
+
+    fn charge_selected_phase(
+        ac: &WpAccounting,
+        charges: &WpPhaseCharges,
+        phase: &str,
+    ) -> Result<(), BudgetError> {
+        match phase {
+            "tail" => ac.charge_tail_call(charges),
+            "icf" => ac.charge_icf(charges),
+            "sret" => ac.charge_sret(charges),
+            _ => unreachable!(),
+        }
+    }
+
+    fn assert_phase_charge_boundaries(fixture: fn() -> CompiledProgram, phase: &str) {
+        let p = fixture();
+        let report = SuperoptReport::default();
+        let measurement = InvocationBudget::new();
+        let ac = WpAccounting::new(Some(&measurement), wp_funcs_span(&p.funcs));
+        let analysis = ac.analyze_program(&p, &report).unwrap();
+        let charges = ac.phase_charges(&analysis).unwrap();
+
+        let measured = InvocationBudget::new();
+        let measured_ac = WpAccounting::new(Some(&measured), wp_funcs_span(&p.funcs));
+        charge_selected_phase(&measured_ac, &charges, phase).unwrap();
+        let snapshot = measured.snapshot();
+
+        for kind in ["nodes", "work", "allocation"] {
+            let exact = match kind {
+                "nodes" => snapshot.4 as u128,
+                "work" => snapshot.6 as u128,
+                "allocation" => snapshot.7 as u128,
+                _ => unreachable!(),
+            };
+            assert!(exact > 0, "{phase}/{kind} fixture must exercise its charge");
+            for (delta, should_pass) in [(-1isize, false), (0, true), (1, true)] {
+                let limits = limits_with(&measured, kind, delta);
+                let budget = InvocationBudget::with_limits(limits);
+                let ac = WpAccounting::new(Some(&budget), wp_funcs_span(&p.funcs));
+                let result = charge_selected_phase(&ac, &charges, phase);
+                if should_pass {
+                    if let Err(error) = result {
+                        panic!("{phase}/{kind} boundary {delta} unexpectedly failed: {error:?}");
+                    }
+                } else {
+                    assert!(result.is_err(), "{phase}/{kind} below boundary must fail");
+                    assert!(budget.failure().is_some());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn r24_2_tail_phase_differential() {
+        let (program, report) = assert_differential(tail_phase_fixture);
+        assert!(report.tail_calls_optimized > 0);
+        assert!(program.funcs.iter().any(|func| has_tail_self(&func.body)));
+    }
+
+    #[test]
+    fn r24_2_icf_phase_differential() {
+        let (_, report) = assert_differential(icf_phase_fixture);
+        assert!(report.icf_merged_funcs > 0);
+    }
+
+    #[test]
+    fn r24_2_sret_phase_differential() {
+        let (program, report) = assert_differential(sret_phase_fixture);
+        assert!(report.whole_prog_inlined > 0);
+        assert!(program.funcs[0].body.iter().any(|stmt| {
+            matches!(stmt, SirStmt::FieldAssign { .. })
+        }));
+    }
+
+    #[test]
+    fn r24_2_sret_second_round_differential() {
+        let (program, report) = assert_differential(nested_sret_phase_fixture);
+        assert!(report.whole_prog_inlined >= 2);
+        let mut calls = std::collections::HashSet::new();
+        collect_callees_stmts(&program.funcs[0].body, &mut calls);
+        assert!(!calls.contains("outer"), "outer call survived both SRET rounds");
+        assert!(!calls.contains("inner"), "nested inner call survived both SRET rounds");
+    }
+
+    #[test]
+    fn r24_2_tail_phase_charge_boundaries() {
+        assert_phase_charge_boundaries(tail_phase_fixture, "tail");
+    }
+
+    #[test]
+    fn r24_2_icf_phase_charge_boundaries() {
+        assert_phase_charge_boundaries(icf_phase_fixture, "icf");
+    }
+
+    #[test]
+    fn r24_2_sret_phase_charge_boundaries() {
+        assert_phase_charge_boundaries(sret_phase_fixture, "sret");
+    }
+
+    #[test]
+    fn r24_2_sret_error_rolls_back_earlier_mutations_without_refund() {
+        // Prove that this fixture really performs both earlier rewrites before
+        // using its phase-boundary allocation as the rejection point.
+        let mut successful = rollback_phase_fixture();
+        let mut successful_report = SuperoptReport::default();
+        let successful_budget = InvocationBudget::new();
+        run_whole_program_opt_with_budget(
+            &mut successful,
+            &mut successful_report,
+            &successful_budget,
+        )
+        .unwrap();
+        assert!(successful_report.tail_calls_optimized > 0);
+        assert!(successful_report.whole_prog_inlined > 0);
+
+        // Replay only the budget operations through the end of ICF.  The
+        // legacy phase bodies do not charge the budget themselves, so this
+        // gives the exact allocation counter at the SRET call site.
+        let measurement_program = rollback_phase_fixture();
+        let measurement_report = SuperoptReport::default();
+        let prefix_budget = InvocationBudget::new();
+        let prefix_ac = WpAccounting::new(
+            Some(&prefix_budget),
+            wp_funcs_span(&measurement_program.funcs),
+        );
+        let analysis = prefix_ac
+            .analyze_program(&measurement_program, &measurement_report)
+            .unwrap();
+        let charges = prefix_ac.phase_charges(&analysis).unwrap();
+        prefix_ac
+            .allocation_bytes(analysis.snapshot_bytes)
+            .unwrap();
+        prefix_ac.charge_common_whole_program(&charges).unwrap();
+        let mut candidate_report = measurement_report.clone();
+        let note_capacity = wp_add(analysis.functions, 1).unwrap();
+        prefix_ac
+            .reserve_vec(&mut candidate_report.notes, note_capacity)
+            .unwrap();
+        prefix_ac.charge_tail_call(&charges).unwrap();
+        prefix_ac.charge_icf(&charges).unwrap();
+        let sret_start = prefix_budget.snapshot().7;
+        assert!(charges.sret_allocation > 0);
+        let rejection_limit = sret_start + charges.sret_allocation as u64 - 1;
+
+        let mut limits = InvocationBudgetLimits::default();
+        limits.allocation_bytes = rejection_limit;
+        let budget = InvocationBudget::with_limits(limits);
+        let mut rejected = rollback_phase_fixture();
+        let mut rejected_report = SuperoptReport::default();
+        let before = format!("{:?}", rejected);
+        let report_before = format!("{:?}", rejected_report);
+        let error = run_whole_program_opt_with_budget(
+            &mut rejected,
+            &mut rejected_report,
+            &budget,
+        )
+        .expect_err("SRET allocation must fail after tail/ICF candidate mutations");
+        assert_eq!(error.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+        assert_eq!(before, format!("{:?}", rejected));
+        assert_eq!(report_before, format!("{:?}", rejected_report));
+        assert_eq!(budget.snapshot().7, sret_start);
+
+        let first_snapshot = budget.snapshot();
+        let first_failure = budget.failure().unwrap();
+        let second = run_whole_program_opt_with_budget(
+            &mut rejected,
+            &mut rejected_report,
+            &budget,
+        )
+        .expect_err("the failed invocation budget must remain sticky");
+        assert_eq!(second.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+        assert_eq!(budget.snapshot(), first_snapshot);
+        assert_eq!(budget.failure(), Some(first_failure));
+        assert_eq!(before, format!("{:?}", rejected));
+        assert_eq!(report_before, format!("{:?}", rejected_report));
+    }
+
+    #[test]
+    fn r24_2_sret_output_growth_uses_allocation_only() {
+        let p = sret_phase_fixture();
+        let report = SuperoptReport::default();
+        let measurement = InvocationBudget::new();
+        let ac = WpAccounting::new(Some(&measurement), wp_funcs_span(&p.funcs));
+        let analysis = ac.analyze_program(&p, &report).unwrap();
+        let charges = ac.phase_charges(&analysis).unwrap();
+        // The SRET-specific allocation contains a separate amplification
+        // envelope in addition to normalization; it is never expanded_bytes.
+        assert!(charges.sret_allocation > analysis.normalization_bytes);
+
+        let mut limits = InvocationBudgetLimits::default();
+        limits.macro_output_bytes = 0;
+        let budget = InvocationBudget::with_limits(limits);
+        let mut budgeted = sret_phase_fixture();
+        let mut budgeted_report = SuperoptReport::default();
+        run_whole_program_opt_with_budget(&mut budgeted, &mut budgeted_report, &budget)
+            .expect("SRET output growth must be charged to allocation_bytes");
+        assert!(budget.snapshot().7 > 0);
+        assert_eq!(budget.snapshot().1, 0);
+    }
+
+    fn assert_transaction_boundaries(fixture: fn() -> CompiledProgram) {
+        for kind in ["nodes", "work", "allocation"] {
+            let mut measured_program = fixture();
+            let mut measured_report = SuperoptReport::default();
+            let measured = InvocationBudget::new();
+            run_whole_program_opt_with_budget(
+                &mut measured_program,
+                &mut measured_report,
+                &measured,
+            )
+            .unwrap();
+            let snapshot = measured.snapshot();
+            let exact = match kind {
+                "nodes" => snapshot.4 as u128,
+                "work" => snapshot.6 as u128,
+                "allocation" => snapshot.7 as u128,
+                _ => unreachable!(),
+            };
+            assert!(exact > 0, "transaction {kind} fixture must exercise accounting");
+
+            for (delta, should_pass) in [(-1isize, false), (0, true), (1, true)] {
+                let mut p = fixture();
+                let mut report = SuperoptReport::default();
+                let before = format!("{:?}", p);
+                let report_before = format!("{:?}", report);
+                let limits = limits_with(&measured, kind, delta);
+                let budget = InvocationBudget::with_limits(limits);
+                let result = run_whole_program_opt_with_budget(&mut p, &mut report, &budget);
+                if should_pass {
+                    if let Err(error) = result {
+                        panic!("transaction {kind} boundary {delta} unexpectedly failed: {error:?}");
+                    }
+                } else {
+                    assert_eq!(
+                        result.expect_err("below-limit transaction must fail").code,
+                        crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE
+                    );
+                    assert_eq!(before, format!("{:?}", p));
+                    assert_eq!(report_before, format!("{:?}", report));
+                    assert!(budget.failure().is_some());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn r24_2_transaction_boundaries_restore_on_every_below_limit() {
+        assert_transaction_boundaries(tail_phase_fixture);
+        assert_transaction_boundaries(icf_phase_fixture);
+        assert_transaction_boundaries(sret_phase_fixture);
     }
 
     #[test]
