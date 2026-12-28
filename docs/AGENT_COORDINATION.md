@@ -1921,3 +1921,31 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   pure-load формы зеркалом хелпера, base/index не пишутся в
   цепочке, trap-exposure — только total SafeGetOr или доказуемый
   in-bounds interval discharge; без доказательства deny).
+- 2026-12-28: агент 3 подтвердил мерж #223 (merge 179c856;
+  финальные чеки 6/6 pass — координатор пересверил one-shot).
+  R24.3 ОСТАНОВЛЕН агентом ДО публикации — STOP принят как
+  правильный: draft (локально ef99fd7 в его /tmp-дереве, без
+  push/PR) НЕ даёт истинной границы S15 rescan'ов запрета
+  (wp_gate_events replay + trust cf_walk_calls/cf_verify_replace/
+  cf_remap_expr/cf_subst_complete рекурсивно сканируют и клонируют
+  witness-окна без budget API; draft'овые max_function_*/depth
+  резервы и самопроверяющиеся boundary-тесты недоучёт не ловят;
+  гейты 29/253/146 — НЕ доказательство границы). РЕШЕНИЕ
+  КООРДИНАТОРА: одобрен узкий trust.rs accounting API (вариант A):
+  отдельный budgeted вход S15 checker'а с различением resource-
+  Err (E0905, полный transactional rollback) и deny-вердикта
+  (charged-forever, откат расширения); legacy check_inline_
+  expansion сигнатура и вердикты неизменны (None = без
+  accounting-арифметики, паттерн R19); заряд ДО рекурсивных
+  сканов/клонов/аллокаций в replay и cf_* путях (nodes/work/
+  depth/allocation_bytes, величины измеряемые, без новых
+  констант); вердиктная логика чекера не меняется, budgeted ==
+  legacy при достаточном бюджете (differential обязателен).
+  Whole-program-only instrumented dry-run ОТКЛОНЁН как основной
+  путь (дублирование чекера = дрейф от зеркальной доктрины).
+  Sequencing: S23/#225 уже смержен в main (635fbaa, сверено
+  вживую) — trust.rs свободен; агент 3 идёт первым по файлу,
+  пакет S24 агента 4 координатор выдаст после API. Draft
+  агент сохраняет коммитом-презервацией в свою session-ветку
+  (без PR); финальная зарядная бухгалтерия — каждая работа
+  однажды, без двойного счёта draft-envelope + actual.
