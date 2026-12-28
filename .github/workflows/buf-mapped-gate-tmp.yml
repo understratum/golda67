@@ -15,15 +15,25 @@ jobs:
       - name: Gate (lib, focused, compiler_tests, full)
         shell: bash
         run: |
-          set -u
+          set +e
           mkdir -p gate-logs
           rustc --version | tee gate-logs/versions.txt
           cargo --version | tee -a gate-logs/versions.txt
-          cargo test --lib --no-fail-fast > gate-logs/lib.log 2>&1; echo "lib=$?" | tee -a gate-logs/status.txt
-          cargo test --no-fail-fast --test buf_mapped_schema_tests --test buf_mapped_lifetime_tests --test float_schema_tests --test fat_ptr_schema_tests --test page_mapping_runtime_tests > gate-logs/focused.log 2>&1; echo "focused=$?" | tee -a gate-logs/status.txt
-          cargo test --no-fail-fast --test compiler_tests > gate-logs/compiler_tests.log 2>&1; echo "compiler_tests=$?" | tee -a gate-logs/status.txt
-          cargo test --no-fail-fast > gate-logs/full.log 2>&1; echo "full=$?" | tee -a gate-logs/status.txt
+          run_step() {
+            name="$1"; shift
+            "$@" > "gate-logs/$name.log" 2>&1
+            rc=$?
+            echo "$name=$rc" | tee -a gate-logs/status.txt
+            grep -E "^error|panicked at|FAILED|^failures:|-->|^test result" "gate-logs/$name.log" | head -40 | while IFS= read -r l; do
+              echo "::error title=$name::$(echo "$l" | tr -d '\r' | cut -c1-400)"
+            done
+          }
+          run_step lib cargo test --lib --no-fail-fast
+          run_step focused cargo test --no-fail-fast --test buf_mapped_schema_tests --test buf_mapped_lifetime_tests --test float_schema_tests --test fat_ptr_schema_tests --test page_mapping_runtime_tests
+          run_step compiler_tests cargo test --no-fail-fast --test compiler_tests
+          run_step full cargo test --no-fail-fast
           cat gate-logs/status.txt
+          exit 0
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -34,4 +44,4 @@ jobs:
         shell: bash
         run: |
           set -u
-          if grep -q "=0$" gate-logs/status.txt && [ "$(wc -l < gate-logs/status.txt)" -eq 4 ]; then echo "GATE PASS"; else echo "GATE FAIL"; cat gate-logs/status.txt; exit 1; fi
+          if [ "$(grep -c '=0$' gate-logs/status.txt)" -eq 4 ]; then echo "GATE PASS"; else echo "GATE FAIL"; cat gate-logs/status.txt; exit 1; fi
