@@ -563,3 +563,61 @@ recorded in the S15 addendum (without the caveat the count
 is 7). Facilities: F2, F3, F5 built; F4-lite built (C14 and
 C8 consumers landed; C11/C16 next), full F4 witness form
 unbuilt.
+
+Addendum S19 (C3 Kernighan popcnt collapse gated):
+
+The While-arm collapse in src/superopt.rs
+(`try_collapse_kernighan_popcnt`) now gates through the
+`kernighan_popcnt` stmt rule (src/trust.rs) via
+`admit_kernighan_popcnt` -- hard deny at any policy, all
+obligations deterministic. The checker re-derives the whole
+loop shape itself: before = [While{cond, body}], after = the
+site's exact [Assign{c, c+Popcnt(x)}, Assign{x, 0}]; cond is
+`x != 0` / `0 != x` on a Var slot; body is exactly two plain
+Assigns (either order -- the site is order-insensitive and
+so is the checker; duplicate roles deny), one writing x in a
+mirrored clear-lowest-bit form, one writing a distinct
+slot c in a mirrored increment-by-one form; cond and body
+subexpressions are droppable by form (Var/Int leaves through
+Add/Sub/BitAnd/Ne/Lea/Blsr only -- a load or BitNot subexpr
+denies DroppedTrap before form matching). One correction to
+design §C3's shorthand, established by probing the live
+site: the helper `is_clear_lowest_bit_of` accepts more than
+the two named forms -- `Blsr(Var(x))` top-level (reachable
+because superopt_expr's gated blsr rewrite processes the
+body before the collapse attempt; probe: source
+`x & (x - 1)` collapses with hardware_idioms=2, blsr +
+collapse), the Add(x, -1) spelling of the sub1 operand, and
+both BitAnd operand orders. The checker mirrors the helper
+exactly, arm for arm (S15/S17 doctrine: mirror the site
+registration, never a paraphrase); §C3 status note updated
+accordingly. Proof obligation discharged structurally: each
+iteration clears exactly one set bit, so the loop runs
+popcount(x) times and ends with c increased by popcount(x)
+and x = 0. On deny the While falls through untouched; the
+site counters (hardware_idioms_synthesized,
+loops_collapsed_o1, estimated_cycles_saved) count
+post-admission only. Tests: tests/kernighan_popcnt_tests.rs
+(18: full positive matrix -- 6 clear forms x 3 increment
+forms x both body orders x both cond orders = 72 combos;
+body-len/c==x/duplicate/non-Assign-target denies; wrong-bit
+clear forms; cond forgeries; droppable denies; forged
+after-shapes; admit counting; site-level edge executions
+x=0, 13, -1 (64 bits), i64::MIN pattern, single high bit,
+reversed body order). Zero pin moves: no existing program
+with a collapsing Kernighan loop carried exact
+p7_admitted/hardware-idiom pins (probe deltas are exactly
++1 admission per collapse). Compile-time wall median
+15.10s -> 15.33s (+1.5%, within baseline spread
+14.76-16.34s; pattern site is cold).
+
+Class-C remainder after S19: C10 array-reduction
+canonicalize, C11 CFG branch-temp fold, C12 block merge,
+C13 branch-chain load hoist, C16 len rematerialization --
+5 items (C1, C2, C3, C4, C5, C6-stage-1, C7, C8, C9, C14
+closed; C15 closed inside B3; C6 stage-2 deferred), with
+the S15 CfgGraph inlining residual carried explicitly
+exactly as recorded in the S15 addendum (without the
+caveat the count is 6). Facilities: F2, F3, F5 built;
+F4-lite built (C14/C8 consumers; C11/C16 next), full F4
+witness form unbuilt.

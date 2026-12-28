@@ -266,6 +266,19 @@ x aliased by c through memory (slots are SSA-ish locals, no aliasing —
 checker requires both targets be plain Var slots in frame).
 Est. **6–8 h**. Slice S11.
 
+**Status (S19 implemented):** gated as designed, with one
+correction established by probing the live site: the helper
+accepts `Blsr(Var(x))` top-level and the `Add(x, -1)` sub1
+spelling in addition to the two forms named above (the
+gated blsr expr rewrite runs on the body before the collapse
+attempt, so `Blsr` is the form a source `x & (x - 1)` loop
+arrives in; probe-confirmed). The checker mirrors the
+helper arm-for-arm, including both BitAnd operand orders.
+See the S19 addenda in p7_ungated_inventory.md /
+p7_whitelist_audit.md; tests in
+tests/kernighan_popcnt_tests.rs (18, incl. the 72-combo
+positive matrix and edge executions 0 / -1 / i64::MIN).
+
 ### C4. Closed-form loop collapses (Gauss / Faulhaber / XOR / ParReduce)
 
 Sites: `try_collapse_for_range:742` dispatched at `:567` — linear

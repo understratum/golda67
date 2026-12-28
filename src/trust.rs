@@ -4113,7 +4113,7 @@ pub struct StmtWitness {
 enum StmtRule { LoadForwarding, DeadStoreOverwrite, DeadLocalStore,
     SelfAssignElimination, ConstBranchElimination, BranchlessSelect,
     LetAssignCollapse, DeadUnreadStore, InlineExpansion, SingleUseForward,
-    CopyAlias, GvnAvailable }
+    CopyAlias, GvnAvailable, KernighanPopcnt }
 impl StmtRule {
     fn from_name(name: &str) -> Option<Self> {
         Some(match name {
@@ -4129,6 +4129,7 @@ impl StmtRule {
             "single_use_forward" => Self::SingleUseForward,
             "copy_alias" => Self::CopyAlias,
             "gvn_available" => Self::GvnAvailable,
+            "kernighan_popcnt" => Self::KernighanPopcnt,
             _ => return None,
         })
     }
@@ -4316,6 +4317,7 @@ pub fn check_stmt_witness(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
         StmtRule::SingleUseForward => check_single_use_forward(w),
         StmtRule::CopyAlias => check_copy_alias(w, func),
         StmtRule::GvnAvailable => check_gvn_available(w, func),
+        StmtRule::KernighanPopcnt => check_kernighan_popcnt(w),
     }
 }
 
@@ -6423,6 +6425,194 @@ fn check_gvn_available(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
 /// records the rejected class. The site counts its own
 /// ssa_gvn_eliminations post-admission only.
 pub fn admit_gvn_window(
+    w: &StmtWitness,
+    func: &SirFunc,
+    report: &mut crate::ast::SuperoptReport,
+) -> bool {
+    match check_stmt_witness(w, func) {
+        WitnessVerdict::Accept => {
+            report.p7_admitted += 1;
+            true
+        }
+        WitnessVerdict::Deny(d) => {
+            match d {
+                WitnessDeny::UnknownRule => report.p7_rejected_unknown_rule += 1,
+                WitnessDeny::PatternMismatch => report.p7_rejected_pattern_mismatch += 1,
+                WitnessDeny::OperandType => report.p7_rejected_operand_type += 1,
+                WitnessDeny::DroppedEffect => report.p7_rejected_dropped_effect += 1,
+                WitnessDeny::DroppedTrap => report.p7_rejected_dropped_trap += 1,
+            }
+            false
+        }
+    }
+}
+
+// --- S19/C3: Kernighan popcnt collapse ---
+
+/// Checker-side mirror of the site's clear-lowest-set-bit forms
+/// (`is_clear_lowest_bit_of` in superopt.rs), re-derived
+/// independently: `Blsr(Var(x))`, or `Var(x) & sub1` (either
+/// operand order) with sub1 ∈ {`Var(x) - 1` (Binary Sub),
+/// `Var(x) + -1` (Binary Add), Lea(None, Var(x), scale 1,
+/// disp -1)}. The Blsr arm is reachable at the site because
+/// superopt_expr's blsr rewrite runs on the body before the
+/// collapse attempt; the checker mirrors the helper exactly,
+/// including the Add(-1) subform (design §C3's "two forms"
+/// shorthand predates/omits these arms).
+fn cf_kernighan_clear_lowest_bit(e: &SirExpr, slot: usize) -> bool {
+    if let SirExpr::Blsr(inner) = e {
+        return matches!(inner.as_ref(), SirExpr::Var(s) if *s == slot);
+    }
+    let SirExpr::Binary { op: BinOp::BitAnd, lhs, rhs, .. } = e else {
+        return false;
+    };
+    let sub1 = |ex: &SirExpr| -> bool {
+        match ex {
+            SirExpr::Binary { op: BinOp::Sub, lhs: l, rhs: r, .. } => {
+                matches!(l.as_ref(), SirExpr::Var(s) if *s == slot)
+                    && matches!(r.as_ref(), SirExpr::Int(1))
+            }
+            SirExpr::Binary { op: BinOp::Add, lhs: l, rhs: r, .. } => {
+                matches!(l.as_ref(), SirExpr::Var(s) if *s == slot)
+                    && matches!(r.as_ref(), SirExpr::Int(-1))
+            }
+            SirExpr::Lea { base: None, index, scale: 1, disp: -1 } => {
+                matches!(index.as_ref(), SirExpr::Var(s) if *s == slot)
+            }
+            _ => false,
+        }
+    };
+    (matches!(lhs.as_ref(), SirExpr::Var(s) if *s == slot) && sub1(rhs))
+        || (matches!(rhs.as_ref(), SirExpr::Var(s) if *s == slot) && sub1(lhs))
+}
+
+/// Checker-side mirror of the site's increment-by-one forms
+/// (`is_increment_by_one` in superopt.rs): `Var(c) + 1` (either
+/// operand order, Binary Add) or Lea(None, Var(c), scale 1,
+/// disp +1).
+fn cf_kernighan_increment_by_one(e: &SirExpr, slot: usize) -> bool {
+    match e {
+        SirExpr::Binary { op: BinOp::Add, lhs, rhs, .. } => {
+            (matches!(lhs.as_ref(), SirExpr::Var(s) if *s == slot)
+                && matches!(rhs.as_ref(), SirExpr::Int(1)))
+                || (matches!(rhs.as_ref(), SirExpr::Var(s) if *s == slot)
+                    && matches!(lhs.as_ref(), SirExpr::Int(1)))
+        }
+        SirExpr::Lea { base: None, index, scale: 1, disp: 1 } => {
+            matches!(index.as_ref(), SirExpr::Var(s) if *s == slot)
+        }
+        _ => false,
+    }
+}
+
+/// Droppable-by-form assert (design §C3): every subexpression of
+/// the loop (cond and both body values) is built only from
+/// Var/Int leaves through Add/Sub/BitAnd/Ne/Lea/Blsr nodes --
+/// no calls, loads, stores or trapping ops can hide inside an
+/// otherwise form-matching body.
+fn cf_kernighan_droppable(e: &SirExpr) -> bool {
+    match e {
+        SirExpr::Var(_) | SirExpr::Int(_) => true,
+        SirExpr::Binary { op, lhs, rhs, .. } => {
+            matches!(op, BinOp::Add | BinOp::Sub | BinOp::BitAnd | BinOp::Ne)
+                && cf_kernighan_droppable(lhs)
+                && cf_kernighan_droppable(rhs)
+        }
+        SirExpr::Lea { base, index, .. } => {
+            base.as_ref().is_none_or(|b| cf_kernighan_droppable(b))
+                && cf_kernighan_droppable(index)
+        }
+        SirExpr::Blsr(inner) => cf_kernighan_droppable(inner),
+        _ => false,
+    }
+}
+
+/// `kernighan_popcnt` (C3): `while x != 0 { x = clear-lowest-bit(x);
+/// c = c + 1 }` (either body order) ==> `[Assign{c, c+Popcnt(x)},
+/// Assign{x, 0}]`. The checker re-derives the whole loop shape:
+/// cond is `x != 0` / `0 != x` on a Var slot; body is exactly two
+/// plain Assigns -- one writing x in a mirrored clear form, one
+/// writing a distinct slot c in a mirrored increment form (the
+/// site is order-insensitive and so is the checker; duplicate
+/// roles deny); cond/body subexpressions droppable by form;
+/// after is exactly the site's two assigns (intervals are
+/// site-constructed annotations, not re-derived). Proof (design
+/// §C3): each iteration clears exactly one set bit, so the loop
+/// runs popcount(x) times, c ends at c+popcount(x) and x at 0.
+fn check_kernighan_popcnt(w: &StmtWitness) -> WitnessVerdict {
+    if w.before.len() != 1 || w.after.len() != 2 {
+        return deny(WD::PatternMismatch);
+    }
+    let SirStmt::While { cond, body } = &w.before[0] else {
+        return deny(WD::PatternMismatch);
+    };
+    if body.len() != 2 {
+        return deny(WD::PatternMismatch);
+    }
+    let x_slot = match cond {
+        SirExpr::Binary { op: BinOp::Ne, lhs, rhs, .. } => match (lhs.as_ref(), rhs.as_ref()) {
+            (SirExpr::Var(s), SirExpr::Int(0)) | (SirExpr::Int(0), SirExpr::Var(s)) => *s,
+            _ => return deny(WD::PatternMismatch),
+        },
+        _ => return deny(WD::PatternMismatch),
+    };
+    if !cf_kernighan_droppable(cond) {
+        return deny(WD::DroppedTrap);
+    }
+    let (mut clear_seen, mut c_slot) = (false, None::<usize>);
+    for st in body {
+        let SirStmt::Assign { slot, val } = st else {
+            return deny(WD::PatternMismatch);
+        };
+        if !cf_kernighan_droppable(val) {
+            return deny(WD::DroppedTrap);
+        }
+        if *slot == x_slot && cf_kernighan_clear_lowest_bit(val, x_slot) {
+            if clear_seen {
+                return deny(WD::PatternMismatch);
+            }
+            clear_seen = true;
+        } else if *slot != x_slot && cf_kernighan_increment_by_one(val, *slot) {
+            if c_slot.is_some() {
+                return deny(WD::PatternMismatch);
+            }
+            c_slot = Some(*slot);
+        } else {
+            return deny(WD::PatternMismatch);
+        }
+    }
+    let Some(c_slot) = c_slot else {
+        return deny(WD::PatternMismatch);
+    };
+    if !clear_seen || c_slot == x_slot {
+        return deny(WD::PatternMismatch);
+    }
+    let SirStmt::Assign { slot: c_after, val: c_val } = &w.after[0] else {
+        return deny(WD::PatternMismatch);
+    };
+    let SirStmt::Assign { slot: x_after, val: x_val } = &w.after[1] else {
+        return deny(WD::PatternMismatch);
+    };
+    // Interval annotations on the site's constructed Add are
+    // analysis output, not shape (cf_gvn_key_eq precedent).
+    let after_ok = *c_after == c_slot
+        && *x_after == x_slot
+        && matches!(x_val, SirExpr::Int(0))
+        && matches!(c_val, SirExpr::Binary { op: BinOp::Add, lhs, rhs, .. }
+            if matches!(lhs.as_ref(), SirExpr::Var(s) if *s == c_slot)
+                && matches!(rhs.as_ref(), SirExpr::Popcnt(inner) if matches!(inner.as_ref(), SirExpr::Var(s) if *s == x_slot)));
+    if !after_ok {
+        return deny(WD::PatternMismatch);
+    }
+    WV::Accept
+}
+
+/// Admission gate for `kernighan_popcnt`: every obligation is
+/// deterministic (exact loop shape re-derived), so deny is hard
+/// at ANY policy (admit_gvn_window pattern; no admit-with-record).
+/// The site counts its hardware_idioms/loops_collapsed counters
+/// post-admission only and leaves the While untouched on deny.
+pub fn admit_kernighan_popcnt(
     w: &StmtWitness,
     func: &SirFunc,
     report: &mut crate::ast::SuperoptReport,

@@ -553,3 +553,29 @@ assert); compile-time wall median 16.31s -> 16.61s (+1.9%,
 within baseline spread, under the 10% hot-path threshold).
 Consumers C11/C16 ride WindowFrame next; full F4 witness
 form remains unbuilt.
+
+Addendum S19 (C3 Kernighan popcnt): the `kernighan_popcnt`
+stmt rule (src/trust.rs) admits the superopt While-arm
+collapse only when the checker re-derives the full loop:
+cond `x != 0`/`0 != x` on a Var slot; body exactly two
+plain Assigns (either order, duplicate roles deny) -- one
+x-write in a mirrored clear-lowest-bit form, one distinct
+slot-c write in a mirrored increment-by-one form; cond/body
+subexpressions droppable by form (loads/BitNot deny
+DroppedTrap before form matching); after exactly
+[Assign{c, c+Popcnt(x)}, Assign{x, 0}] (interval annotations
+on the site-constructed Add are output, not re-derived).
+The clear-form mirror follows the site helper arm for arm
+-- Blsr(Var(x)) top-level (reachable: the gated blsr expr
+rewrite runs on the body first), Sub/Add(-1)/Lea sub1
+spellings, both BitAnd orders -- correcting design §C3's
+two-form shorthand by probe evidence. Obligations are
+deterministic: hard-deny at any policy via
+admit_kernighan_popcnt; p7_admitted and the site's
+hardware_idioms/loops_collapsed counters count
+post-admission only; on deny the While is untouched.
+Residuals: none new (exact-shape rule; no interval or
+frame obligations beyond the window). Pins: zero moves
+(probe-measured +1 admission per collapse, no exact-pin
+program carries a collapsing loop). Compile-time wall
+median 15.10s -> 15.33s (+1.5%, within baseline spread).

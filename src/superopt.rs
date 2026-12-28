@@ -722,16 +722,32 @@ fn superopt_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport, func_ctx: &S
 
                 // Synthesize hardware `popcnt` from Brian Kernighan bit-counting loop:
                 // `while x != 0 { x = x & (x - 1); c = c + 1 }`
+                // S19/C3 gate: the collapse extractor above is a
+                // claim; admission requires the kernighan_popcnt
+                // checker to re-derive the whole loop shape.
+                // Hard deny at any policy -- on deny the While
+                // stays untouched below.
                 if let Some(collapsed) = try_collapse_kernighan_popcnt(&cond_opt, &body_opt) {
-                    report.hardware_idioms_synthesized += 1;
-                    report.loops_collapsed_o1 += 1;
-                    report.estimated_cycles_saved += 120;
-                    report.notes.push(
-                        "idiom synthesis: collapsed `while x != 0 { x &= x - 1; c += 1 }` into 1-cycle hardware `popcnt`"
-                            .to_string(),
-                    );
-                    out.extend(collapsed);
-                    continue;
+                    let witness = crate::trust::StmtWitness {
+                        rule: "kernighan_popcnt".to_string(),
+                        before: vec![SirStmt::While {
+                            cond: cond_opt.clone(),
+                            body: body_opt.clone(),
+                        }],
+                        after: collapsed.clone(),
+                        callee: None,
+                    };
+                    if crate::trust::admit_kernighan_popcnt(&witness, func_ctx, report) {
+                        report.hardware_idioms_synthesized += 1;
+                        report.loops_collapsed_o1 += 1;
+                        report.estimated_cycles_saved += 120;
+                        report.notes.push(
+                            "idiom synthesis: collapsed `while x != 0 { x &= x - 1; c += 1 }` into 1-cycle hardware `popcnt`"
+                                .to_string(),
+                        );
+                        out.extend(collapsed);
+                        continue;
+                    }
                 }
 
                 out.push(SirStmt::While {
