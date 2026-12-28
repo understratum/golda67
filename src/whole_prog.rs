@@ -4,6 +4,682 @@ use crate::ast::{
     CompiledProgram, Type, LocalSlot, SirCfgBlock, SirCfgTerm, SirExpr, SirFunc, SirStmt, SuperoptReport,
 };
 
+use std::hash::Hash;
+use crate::diag::Diagnostic;
+use crate::input_budgets::{BudgetError, InvocationBudget, NestingGuard};
+use crate::span::Span;
+
+/// Shared accounting for the whole-program module.  `None` is the legacy,
+/// infallible compatibility path; budgeted entry points always supply the
+/// invocation's one budget.  In particular, no helper constructs a fresh
+/// budget for a nested scan.
+#[derive(Clone, Copy)]
+struct WpAccounting<'a> {
+    budget: Option<&'a InvocationBudget>,
+    span: Span,
+}
+
+impl<'a> WpAccounting<'a> {
+    fn new(budget: Option<&'a InvocationBudget>, span: Span) -> Self {
+        Self { budget, span }
+    }
+
+    fn resource(&self, error: BudgetError) -> Diagnostic {
+        match self.budget {
+            Some(budget) => budget.resource_diagnostic(self.span, &error),
+            None => unreachable!("legacy whole-program accounting cannot fail: {error:?}"),
+        }
+    }
+
+    /// Charge a visited SIR node and its traversal work before recursion.
+    /// The guard is held for the complete child walk, including error
+    /// unwinding, so nesting cannot be bypassed by a speculative collector.
+    fn enter_node(&self) -> Result<Option<NestingGuard>, BudgetError> {
+        match self.budget {
+            Some(budget) => {
+                budget.charge_ast_node()?;
+                budget.charge_ctfe_work(1)?;
+                budget.enter_nesting().map(Some)
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn work(&self, amount: usize) -> Result<(), BudgetError> {
+        match self.budget {
+            Some(budget) => budget.charge_ctfe_work(amount),
+            None => Ok(()),
+        }
+    }
+
+    fn allocation_bytes(&self, amount: usize) -> Result<(), BudgetError> {
+        match self.budget {
+            Some(budget) => budget.charge_allocation_bytes(amount),
+            None => Ok(()),
+        }
+    }
+
+    fn allocation<T>(&self, elements: usize) -> Result<(), BudgetError> {
+        match self.budget {
+            Some(budget) => budget.charge_allocation(elements, std::mem::size_of::<T>()),
+            None => Ok(()),
+        }
+    }
+
+    /// Reserve vector growth after charging the exact additional slots.  The
+    /// fallible reservation also turns an actual allocator failure into the
+    /// same sticky resource error instead of a partial successful result.
+    fn reserve_vec<T>(&self, values: &mut Vec<T>, additional: usize) -> Result<(), BudgetError> {
+        let needed = values
+            .len()
+            .checked_add(additional)
+            .ok_or_else(|| BudgetError::overflow("whole-program vector length overflow"))?;
+        let grow = needed.saturating_sub(values.capacity());
+        self.allocation::<T>(grow)?;
+        match self.budget {
+            Some(_) if grow > 0 => values
+                .try_reserve_exact(additional)
+                .map_err(|_| BudgetError::allocation_failed("cannot grow whole-program vector"))?,
+            Some(_) => {}
+            None => values.reserve(additional),
+        }
+        Ok(())
+    }
+
+    fn reserve_set<T: Eq + Hash>(
+        &self,
+        values: &mut HashSet<T>,
+        additional: usize,
+    ) -> Result<(), BudgetError> {
+        let needed = values
+            .len()
+            .checked_add(additional)
+            .ok_or_else(|| BudgetError::overflow("whole-program set length overflow"))?;
+        let grow = needed.saturating_sub(values.capacity());
+        self.allocation::<T>(grow)?;
+        match self.budget {
+            Some(_) if grow > 0 => values
+                .try_reserve(additional)
+                .map_err(|_| BudgetError::allocation_failed("cannot grow whole-program set"))?,
+            Some(_) => {}
+            None => values.reserve(additional),
+        }
+        Ok(())
+    }
+
+    fn reserve_map<K: Eq + Hash, V>(
+        &self,
+        values: &mut HashMap<K, V>,
+        additional: usize,
+    ) -> Result<(), BudgetError> {
+        let needed = values
+            .len()
+            .checked_add(additional)
+            .ok_or_else(|| BudgetError::overflow("whole-program map length overflow"))?;
+        let grow = needed.saturating_sub(values.capacity());
+        self.allocation::<(K, V)>(grow)?;
+        match self.budget {
+            Some(_) if grow > 0 => values
+                .try_reserve(additional)
+                .map_err(|_| BudgetError::allocation_failed("cannot grow whole-program map"))?,
+            Some(_) => {}
+            None => values.reserve(additional),
+        }
+        Ok(())
+    }
+}
+
+fn wp_add(lhs: usize, rhs: usize) -> Result<usize, BudgetError> {
+    lhs.checked_add(rhs)
+        .ok_or_else(|| BudgetError::overflow("whole-program byte/work count overflow"))
+}
+
+fn wp_mul(lhs: usize, rhs: usize) -> Result<usize, BudgetError> {
+    lhs.checked_mul(rhs)
+        .ok_or_else(|| BudgetError::overflow("whole-program byte/work count overflow"))
+}
+
+/// Allocation-free debug sink used to measure ICF fingerprint strings before
+/// the legacy `format!` allocates them.  It measures the exact same Debug
+/// representation without creating a temporary String.
+#[derive(Default)]
+struct WpDebugSink {
+    len: usize,
+}
+
+impl std::fmt::Write for WpDebugSink {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.len = self.len.checked_add(text.len()).ok_or(std::fmt::Error)?;
+        Ok(())
+    }
+}
+
+struct WpParamTys<'a>(&'a [(String, Type, usize)]);
+
+impl std::fmt::Debug for WpParamTys<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut list = f.debug_list();
+        for (_, ty, slot) in self.0 {
+            list.entry(&(ty, slot));
+        }
+        list.finish()
+    }
+}
+
+fn wp_fingerprint_len(func: &SirFunc) -> Result<usize, BudgetError> {
+    use std::fmt::Write as _;
+    let mut sink = WpDebugSink::default();
+    write!(
+        &mut sink,
+        "{:?}->{:?}:{:?}",
+        WpParamTys(&func.params),
+        func.ret_ty,
+        func.body
+    )
+    .map_err(|_| BudgetError::overflow("ICF fingerprint length overflow"))?;
+    Ok(sink.len)
+}
+
+fn wp_tail_note_len(name: &str, count: usize) -> Result<usize, BudgetError> {
+    use std::fmt::Write as _;
+    let mut sink = WpDebugSink::default();
+    write!(
+        &mut sink,
+        "Tail-Call Optimization: converted {count} tail-recursive call(s) in `{name}` to O(1)-stack loop jumps"
+    )
+    .map_err(|_| BudgetError::overflow("tail-call report length overflow"))?;
+    Ok(sink.len)
+}
+
+fn wp_icf_note_len(count: usize) -> Result<usize, BudgetError> {
+    use std::fmt::Write as _;
+    let mut sink = WpDebugSink::default();
+    write!(
+        &mut sink,
+        "Identical Code Folding (ICF): deduplicated {count} structurally identical function(s)"
+    )
+    .map_err(|_| BudgetError::overflow("ICF report length overflow"))?;
+    Ok(sink.len)
+}
+
+/// Read-only whole-program analysis.  It charges the preflight itself and
+/// records conservative upper bounds for the legacy recursive helpers.  The
+/// legacy phase bodies remain available for compatibility callers; the
+/// budgeted wrapper reserves their complete work/output envelope before it
+/// enters any of them.
+#[derive(Default)]
+struct WpAnalysis {
+    nodes: usize,
+    functions: usize,
+    call_sites: usize,
+    max_function_nodes: usize,
+    max_function_bytes: usize,
+    max_params: usize,
+    max_name_bytes: usize,
+    function_name_bytes: usize,
+    quadratic_nodes: usize,
+    callgraph_nodes: usize,
+    callgraph_bytes: usize,
+    sret_nodes: usize,
+    sret_bytes: usize,
+    normalization_bytes: usize,
+    fingerprint_bytes: usize,
+    param_vec_bytes: usize,
+    report_note_bytes: usize,
+    snapshot_bytes: usize,
+}
+
+impl WpAccounting<'_> {
+    fn charge_nodes(&self, amount: usize) -> Result<(), BudgetError> {
+        match self.budget {
+            Some(budget) => budget.charge_ast_nodes(amount),
+            None => Ok(()),
+        }
+    }
+
+    fn analyze_type(&self, ty: &Type, analysis: &mut WpAnalysis) -> Result<usize, BudgetError> {
+        let _guard = self.enter_node()?;
+        analysis.nodes = wp_add(analysis.nodes, 1)?;
+        let mut bytes = std::mem::size_of::<Type>();
+        match ty {
+            Type::DeviceCap(name)
+            | Type::IrqCap(name)
+            | Type::Sret(name)
+            | Type::Struct(name)
+            | Type::Enum(name) => bytes = wp_add(bytes, name.len())?,
+            Type::Chan(inner, _)
+            | Type::Future(inner, _)
+            | Type::Ref(inner)
+            | Type::Array(inner, _)
+            | Type::AbiWord { view: inner, .. } => {
+                bytes = wp_add(bytes, self.analyze_type(inner, analysis)?)?;
+            }
+            Type::Slice { elem, .. } => {
+                bytes = wp_add(bytes, self.analyze_type(elem, analysis)?)?;
+            }
+            _ => {}
+        }
+        Ok(bytes)
+    }
+
+    fn analyze_expr(
+        &self,
+        expr: &SirExpr,
+        analysis: &mut WpAnalysis,
+    ) -> Result<usize, BudgetError> {
+        let _guard = self.enter_node()?;
+        analysis.nodes = wp_add(analysis.nodes, 1)?;
+        let mut bytes = std::mem::size_of::<SirExpr>();
+        match expr {
+            SirExpr::Call { func_name, args } => {
+                analysis.call_sites = wp_add(analysis.call_sites, 1)?;
+                bytes = wp_add(bytes, func_name.len())?;
+                bytes = wp_add(bytes, wp_mul(args.len(), std::mem::size_of::<SirExpr>())?)?;
+            }
+            SirExpr::StdCall { args, .. }
+            | SirExpr::ArrayLit { elems: args, .. }
+            | SirExpr::StructLit { fields: args, .. } => {
+                bytes = wp_add(bytes, wp_mul(args.len(), std::mem::size_of::<SirExpr>())?)?;
+            }
+            _ => {}
+        }
+        for child in crate::sir_verify::expr_children(expr) {
+            bytes = wp_add(bytes, self.analyze_expr(child, analysis)?)?;
+        }
+        Ok(bytes)
+    }
+
+    fn analyze_stmts(
+        &self,
+        stmts: &[SirStmt],
+        analysis: &mut WpAnalysis,
+    ) -> Result<usize, BudgetError> {
+        // This list's vector slots are part of a deep clone and are also a
+        // conservative reservation for the legacy rebuilding passes.
+        let mut bytes = wp_mul(stmts.len(), std::mem::size_of::<SirStmt>())?;
+        for stmt in stmts {
+            let _guard = self.enter_node()?;
+            analysis.nodes = wp_add(analysis.nodes, 1)?;
+            bytes = wp_add(bytes, std::mem::size_of::<SirStmt>())?;
+            match stmt {
+                SirStmt::Let { init, .. }
+                | SirStmt::Assign { val: init, .. }
+                | SirStmt::Expr(init)
+                | SirStmt::FieldAssign { val: init, .. }
+                | SirStmt::Return(Some(init))
+                | SirStmt::Prefetch { idx: init, .. } => {
+                    bytes = wp_add(bytes, self.analyze_expr(init, analysis)?)?;
+                }
+                SirStmt::IndexAssign { idx, val, .. } => {
+                    bytes = wp_add(bytes, self.analyze_expr(idx, analysis)?)?;
+                    bytes = wp_add(bytes, self.analyze_expr(val, analysis)?)?;
+                }
+                SirStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    bytes = wp_add(bytes, self.analyze_expr(cond, analysis)?)?;
+                    bytes = wp_add(bytes, self.analyze_stmts(then_body, analysis)?)?;
+                    bytes = wp_add(bytes, self.analyze_stmts(else_body, analysis)?)?;
+                }
+                SirStmt::While { cond, body } => {
+                    bytes = wp_add(bytes, self.analyze_expr(cond, analysis)?)?;
+                    bytes = wp_add(bytes, self.analyze_stmts(body, analysis)?)?;
+                }
+                SirStmt::ForRange {
+                    start, end, body, ..
+                } => {
+                    bytes = wp_add(bytes, self.analyze_expr(start, analysis)?)?;
+                    bytes = wp_add(bytes, self.analyze_expr(end, analysis)?)?;
+                    bytes = wp_add(bytes, self.analyze_stmts(body, analysis)?)?;
+                }
+                SirStmt::Switch {
+                    scrut,
+                    cases,
+                    default_body,
+                } => {
+                    bytes = wp_add(bytes, self.analyze_expr(scrut, analysis)?)?;
+                    bytes = wp_add(
+                        bytes,
+                        wp_mul(cases.len(), std::mem::size_of::<(Vec<i64>, Vec<SirStmt>)>())?,
+                    )?;
+                    for (values, body) in cases {
+                        bytes = wp_add(bytes, wp_mul(values.len(), std::mem::size_of::<i64>())?)?;
+                        bytes = wp_add(bytes, self.analyze_stmts(body, analysis)?)?;
+                    }
+                    bytes = wp_add(bytes, self.analyze_stmts(default_body, analysis)?)?;
+                }
+                SirStmt::TailCallSelf { args } => {
+                    bytes = wp_add(bytes, wp_mul(args.len(), std::mem::size_of::<SirExpr>())?)?;
+                    for arg in args {
+                        bytes = wp_add(bytes, self.analyze_expr(arg, analysis)?)?;
+                    }
+                }
+                SirStmt::CfgGraph { blocks, .. } => {
+                    bytes = wp_add(
+                        bytes,
+                        wp_mul(blocks.len(), std::mem::size_of::<SirCfgBlock>())?,
+                    )?;
+                    for block in blocks {
+                        let _block_guard = self.enter_node()?;
+                        analysis.nodes = wp_add(analysis.nodes, 1)?;
+                        bytes = wp_add(bytes, std::mem::size_of::<SirCfgBlock>())?;
+                        bytes = wp_add(bytes, self.analyze_stmts(&block.stmts, analysis)?)?;
+                        let _term_guard = self.enter_node()?;
+                        analysis.nodes = wp_add(analysis.nodes, 1)?;
+                        bytes = wp_add(bytes, std::mem::size_of::<SirCfgTerm>())?;
+                        match &block.term {
+                            SirCfgTerm::Branch { cond, .. } | SirCfgTerm::Return(Some(cond)) => {
+                                bytes = wp_add(bytes, self.analyze_expr(cond, analysis)?)?;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                SirStmt::SimdVecLoop { .. }
+                | SirStmt::Return(None)
+                | SirStmt::Break
+                | SirStmt::Continue => {}
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn analyze_function(
+        &self,
+        func: &SirFunc,
+        analysis: &mut WpAnalysis,
+    ) -> Result<usize, BudgetError> {
+        let _guard = self.enter_node()?;
+        analysis.nodes = wp_add(analysis.nodes, 1)?;
+        analysis.functions = wp_add(analysis.functions, 1)?;
+        analysis.function_name_bytes = wp_add(analysis.function_name_bytes, func.name.len())?;
+        analysis.max_name_bytes = analysis.max_name_bytes.max(func.name.len());
+        analysis.max_params = analysis.max_params.max(func.params.len());
+
+        let mut bytes = std::mem::size_of::<SirFunc>();
+        bytes = wp_add(bytes, func.name.len())?;
+        bytes = wp_add(
+            bytes,
+            wp_mul(
+                func.params.len(),
+                std::mem::size_of::<(String, Type, usize)>(),
+            )?,
+        )?;
+        bytes = wp_add(
+            bytes,
+            wp_mul(func.locals.len(), std::mem::size_of::<LocalSlot>())?,
+        )?;
+        bytes = wp_add(bytes, self.analyze_type(&func.ret_ty, analysis)?)?;
+        for (name, ty, _) in &func.params {
+            bytes = wp_add(bytes, name.len())?;
+            bytes = wp_add(bytes, self.analyze_type(ty, analysis)?)?;
+        }
+        for local in &func.locals {
+            bytes = wp_add(bytes, local.name.len())?;
+            bytes = wp_add(bytes, self.analyze_type(&local.ty, analysis)?)?;
+        }
+
+        let body_nodes_start = analysis.nodes;
+        bytes = wp_add(bytes, self.analyze_stmts(&func.body, analysis)?)?;
+        let function_nodes = analysis.nodes - body_nodes_start;
+        analysis.max_function_nodes = analysis.max_function_nodes.max(function_nodes);
+        analysis.max_function_bytes = analysis.max_function_bytes.max(bytes);
+        analysis.quadratic_nodes = wp_add(
+            analysis.quadratic_nodes,
+            wp_mul(function_nodes, function_nodes)?,
+        )?;
+
+        // These are necessary conditions, not replacements for the legacy
+        // cost/normalization guards.  They let the reservation exclude many
+        // functions which cannot possibly enter the corresponding registry.
+        if func.body.len() <= 6 {
+            analysis.callgraph_nodes = analysis.callgraph_nodes.max(function_nodes);
+            analysis.callgraph_bytes = analysis.callgraph_bytes.max(bytes);
+        }
+        let sret_candidate = func.body.len() <= 28
+            && func
+                .params
+                .last()
+                .is_some_and(|(name, _, _)| name == "__sret");
+        if sret_candidate {
+            analysis.sret_nodes = analysis.sret_nodes.max(function_nodes);
+            analysis.sret_bytes = analysis.sret_bytes.max(bytes);
+            // Normalization can rescan and clone a suffix once per statement;
+            // retain an explicit quadratic allocation upper bound as well as
+            // the work bound below.
+            analysis.normalization_bytes = wp_add(
+                analysis.normalization_bytes,
+                wp_mul(bytes, function_nodes)?,
+            )?;
+        }
+
+        analysis.report_note_bytes = wp_add(
+            analysis.report_note_bytes,
+            wp_tail_note_len(&func.name, function_nodes)?,
+        )?;
+        analysis.fingerprint_bytes = wp_add(analysis.fingerprint_bytes, wp_fingerprint_len(func)?)?;
+        analysis.param_vec_bytes = wp_add(
+            analysis.param_vec_bytes,
+            wp_mul(func.params.len(), std::mem::size_of::<(&Type, &usize)>())?,
+        )?;
+        Ok(bytes)
+    }
+
+    fn analyze_report(
+        &self,
+        report: &SuperoptReport,
+        analysis: &mut WpAnalysis,
+    ) -> Result<usize, BudgetError> {
+        let mut bytes = wp_mul(report.notes.len(), std::mem::size_of::<String>())?;
+        for note in &report.notes {
+            self.work(1)?;
+            bytes = wp_add(bytes, note.len())?;
+        }
+        analysis.nodes = wp_add(analysis.nodes, report.notes.len())?;
+        Ok(bytes)
+    }
+
+    fn analyze_program(
+        &self,
+        prog: &CompiledProgram,
+        report: &SuperoptReport,
+    ) -> Result<WpAnalysis, BudgetError> {
+        let mut analysis = WpAnalysis::default();
+        let mut bytes = wp_mul(prog.funcs.len(), std::mem::size_of::<SirFunc>())?;
+        for func in &prog.funcs {
+            bytes = wp_add(bytes, self.analyze_function(func, &mut analysis)?)?;
+        }
+        bytes = wp_add(
+            bytes,
+            wp_mul(prog.strings.len(), std::mem::size_of::<String>())?,
+        )?;
+        for text in &prog.strings {
+            bytes = wp_add(bytes, text.len())?;
+        }
+        bytes = wp_add(
+            bytes,
+            wp_mul(
+                prog.structs.len(),
+                std::mem::size_of::<crate::ast::StructDef>(),
+            )?,
+        )?;
+        for structure in &prog.structs {
+            bytes = wp_add(bytes, structure.name.len())?;
+            bytes = wp_add(
+                bytes,
+                wp_mul(
+                    structure.fields.len(),
+                    std::mem::size_of::<(String, Type)>(),
+                )?,
+            )?;
+            for (name, ty) in &structure.fields {
+                bytes = wp_add(bytes, name.len())?;
+                bytes = wp_add(bytes, self.analyze_type(ty, &mut analysis)?)?;
+            }
+        }
+        bytes = wp_add(
+            bytes,
+            wp_mul(prog.enums.len(), std::mem::size_of::<crate::ast::EnumDef>())?,
+        )?;
+        for enumeration in &prog.enums {
+            bytes = wp_add(bytes, enumeration.name.len())?;
+            bytes = wp_add(
+                bytes,
+                wp_mul(
+                    enumeration.variants.len(),
+                    std::mem::size_of::<(String, i64)>(),
+                )?,
+            )?;
+            for (name, _) in &enumeration.variants {
+                bytes = wp_add(bytes, name.len())?;
+            }
+        }
+        // `prog.clone()` owns both its embedded report and the separately
+        // supplied report is cloned by the transaction as well.
+        bytes = wp_add(bytes, self.analyze_report(&prog.report, &mut analysis)?)?;
+        bytes = wp_add(bytes, self.analyze_report(report, &mut analysis)?)?;
+        analysis.report_note_bytes = wp_add(
+            analysis.report_note_bytes,
+            wp_icf_note_len(analysis.functions)?,
+        )?;
+        analysis.snapshot_bytes = bytes;
+        Ok(analysis)
+    }
+
+    /// Reserve the non-call-graph legacy phase envelope before mutation.  The
+    /// fixed eight full-SIR passes cover tail rewriting, ICF self-call and
+    /// fingerprint/rewrite scans, shared-address scans, tail-self checks, and
+    /// reachability.  Quadratic per-function work covers repeated cost and
+    /// SRET normalization scans.  The call-graph/S15 reservation is charged
+    /// separately at its call site below.  Output growth is charged to
+    /// `allocation_bytes`, never `expanded_bytes`.
+    fn charge_whole_program(&self, analysis: &WpAnalysis) -> Result<(), BudgetError> {
+        let base_work = wp_add(wp_mul(analysis.nodes, 8)?, analysis.quadratic_nodes)?;
+        // A SRET body has at most 28 statements.  The first round can expose
+        // at most that many new call sites per expansion in round two.
+        let sret_expansions = if analysis.sret_nodes == 0 {
+            0
+        } else {
+            wp_mul(analysis.call_sites, 29)?
+        };
+        let sret_work = if sret_expansions == 0 {
+            0
+        } else {
+            wp_mul(
+                wp_mul(sret_expansions, analysis.sret_nodes)?,
+                wp_add(analysis.max_params, 1)?,
+            )?
+        };
+        let visits = wp_add(base_work, sret_work)?;
+        self.charge_nodes(visits)?;
+        self.work(visits)?;
+
+        let callgraph_alloc = if analysis.callgraph_nodes == 0 {
+            0
+        } else {
+            let per_expansion = wp_add(
+                wp_add(
+                    wp_mul(analysis.max_function_bytes, 8)?,
+                    analysis.callgraph_bytes,
+                )?,
+                wp_mul(analysis.callgraph_nodes, analysis.max_function_bytes)?,
+            )?;
+            wp_mul(analysis.call_sites, per_expansion)?
+        };
+        let sret_alloc = if sret_expansions == 0 {
+            0
+        } else {
+            let per_expansion = wp_add(
+                wp_add(analysis.max_function_bytes, analysis.sret_bytes)?,
+                wp_mul(analysis.max_params, analysis.max_function_bytes)?,
+            )?;
+            wp_mul(sret_expansions, per_expansion)?
+        };
+        // The call-graph pass owns expr/block registries, full callee
+        // snapshots, and the parameter-slot registry.  The SRET registry can
+        // hold an initial value and its replacement during an update.  Charge
+        // those owned registries independently of call-site amplification;
+        // geometric map growth needs room beyond the final entry count.
+        let registries = wp_add(
+            wp_mul(analysis.callgraph_bytes, wp_mul(analysis.functions, 4)?)?,
+            wp_mul(analysis.sret_bytes, wp_mul(analysis.functions, 3)?)?,
+        )?;
+        // ICF owns two hash maps and up to three owned copies of each function
+        // name (canonical value plus redirect key/value). Four entries per
+        // function cover geometric map growth; the callee-scan reservation
+        // covers ICF, SRET, and call-graph self-call scans, including set
+        // growth and cloned names.
+        let icf_maps = wp_mul(
+            analysis.functions,
+            wp_mul(4, std::mem::size_of::<(String, String)>())?,
+        )?;
+        let icf_names = wp_mul(analysis.function_name_bytes, 3)?;
+        let callee_scans = wp_mul(
+            analysis.call_sites,
+            wp_mul(
+                6,
+                wp_add(analysis.max_name_bytes, std::mem::size_of::<String>())?,
+            )?,
+        )?;
+        let param_slots = wp_mul(
+            wp_mul(analysis.functions, 2)?,
+            wp_add(
+                std::mem::size_of::<(String, Vec<usize>)>(),
+                wp_add(
+                    wp_mul(analysis.max_params, std::mem::size_of::<usize>())?,
+                    analysis.max_name_bytes,
+                )?,
+            )?,
+        )?;
+        let fingerprints = wp_add(analysis.fingerprint_bytes, analysis.param_vec_bytes)?;
+        let names = wp_add(
+            wp_mul(analysis.call_sites, analysis.max_name_bytes)?,
+            // Fixed phase temporaries and registry keys can each own a
+            // function name even when no call is ultimately inlined.
+            wp_mul(analysis.function_name_bytes, 8)?,
+        )?;
+        let total = [
+            callgraph_alloc,
+            sret_alloc,
+            registries,
+            icf_maps,
+            icf_names,
+            callee_scans,
+            param_slots,
+            analysis.normalization_bytes,
+            fingerprints,
+            names,
+            analysis.report_note_bytes,
+            // Rebuilding statement/vector slots is bounded by one complete
+            // deep-program reservation; amplified values are covered above.
+            analysis.snapshot_bytes,
+        ]
+        .into_iter()
+        .try_fold(0usize, wp_add)?;
+        self.allocation_bytes(total)
+    }
+
+    /// Charge the call-graph inliner and its S15 witness scans at the call
+    /// site.  Each eligible callee scan can rescan a complete small function
+    /// for every original call site and each possible substitution path.  The
+    /// product is deliberately conservative; exact accounting inside
+    /// `trust.rs` remains A4 debt, but no speculative scan is free here.
+    fn charge_callgraph_inliner(&self, analysis: &WpAnalysis) -> Result<(), BudgetError> {
+        let work = if analysis.callgraph_nodes == 0 {
+            0
+        } else {
+            wp_mul(
+                wp_mul(analysis.call_sites, analysis.callgraph_nodes)?,
+                wp_add(analysis.max_function_nodes, 1)?,
+            )?
+        };
+        self.charge_nodes(work)?;
+        self.work(work)
+    }
+}
+
 /// Whole-Program Optimizer (`src/whole_prog.rs`, Items #3 & #14):
 /// 1. **Whole-Program Reachability & Dead Function Elimination**: prunes unreachable functions from `main`.
 /// 2. **Identical Code Folding (ICF)**: merges α-equivalent pure functions into a single symbol, saving L1i footprint!
@@ -55,6 +731,106 @@ pub fn run_whole_program_opt(prog: &mut CompiledProgram, report: &mut SuperoptRe
             report.dead_funcs_pruned += pruned;
         }
     }
+}
+
+/// Transactional budgeted whole-program optimization.
+///
+/// The input program and report are cloned only after their complete owned
+/// graph has been measured and charged.  All transformations run on that
+/// candidate; a resource error returns the stable `E0905` diagnostic and leaves
+/// both caller objects untouched.  Charges are never refunded, including when
+/// an S15 witness denial causes a speculative rewrite to be rolled back.
+/// The legacy entry point above remains the compatibility path for callers
+/// which have not yet composed an invocation budget.  The deferred residuals
+/// are intentionally unchanged by R24.1--R24.3:
+///
+/// * `tiers.rs:503` still calls the legacy `run_whole_program_opt` (R24.4 is
+///   gated on the separate tiers-seam decision);
+/// * `codegen_aarch64.rs:244`, `codegen_riscv64.rs:308`, and
+///   `sir_verify.rs:540` still use the legacy reachability/emit entry points;
+/// * exact accounting inside the `trust.rs` S15 checker remains A4 debt.  The
+///   budgeted transaction reserves a conservative upper bound for those scans,
+///   rather than changing the frozen checker implementation.
+pub fn run_whole_program_opt_with_budget(
+    prog: &mut CompiledProgram,
+    report: &mut SuperoptReport,
+    budget: &InvocationBudget,
+) -> Result<(), Diagnostic> {
+    let mut ac = WpAccounting::new(Some(budget), wp_funcs_span(&prog.funcs));
+    let analysis = ac
+        .analyze_program(prog, report)
+        .map_err(|error| ac.resource(error))?;
+
+    // Keep the existing reserved-scope fail-closed guard.  The analysis above
+    // has already charged the metadata/type/body preflight, so this early
+    // return cannot hide an unbounded scan or publish a partial optimization.
+    if prog
+        .funcs
+        .iter()
+        .any(crate::sir_scope_confinement::has_direct_capability)
+    {
+        budget.ensure_ok().map_err(|error| ac.resource(error))?;
+        return Ok(());
+    }
+
+    // Snapshot/transaction allocations and the complete legacy phase envelope
+    // are reserved before the first mutation or phase allocation.
+    ac.allocation_bytes(analysis.snapshot_bytes)
+        .map_err(|error| ac.resource(error))?;
+    ac.charge_whole_program(&analysis)
+        .map_err(|error| ac.resource(error))?;
+    let mut candidate = prog.clone();
+    let mut candidate_report = report.clone();
+    let note_capacity = wp_add(analysis.functions, 1).map_err(|error| ac.resource(error))?;
+    ac.reserve_vec(&mut candidate_report.notes, note_capacity)
+        .map_err(|error| ac.resource(error))?;
+
+    // 1. Self Tail-Call Optimization.  The preflight has bounded the recursive
+    // statement walk and the reservation covers its rebuilding vectors.
+    for func in &mut candidate.funcs {
+        let name = func.name.clone();
+        let body = std::mem::take(&mut func.body);
+        let (new_body, count) = rewrite_self_tail_calls(body, &name);
+        func.body = new_body;
+        if count > 0 {
+            candidate_report.tail_calls_optimized += count;
+            candidate_report.estimated_cycles_saved += (count as u64) * 32;
+            candidate_report.notes.push(format!(
+                "Tail-Call Optimization: converted {count} tail-recursive call(s) in `{name}` to O(1)-stack loop jumps"
+            ));
+        }
+    }
+
+    // 2–3. ICF and both inliners retain their established semantics.  Their
+    // recursive scans and amplified clones were included in the reservation.
+    run_identical_code_folding(&mut candidate, &mut candidate_report);
+    run_sret_inliner(&mut candidate, &mut candidate_report);
+    ac.charge_callgraph_inliner(&analysis)
+        .map_err(|error| ac.resource(error))?;
+    run_callgraph_inliner(&mut candidate, &mut candidate_report);
+
+    // 4. Dead Function Elimination uses the budgeted collector directly, so
+    // this repeated reachability scan is charged rather than hidden in the
+    // legacy compatibility wrapper.
+    if candidate.funcs.len() >= 3 {
+        let reachable = compute_reachable_funcs_budgeted(&candidate.funcs, "main", &mut ac)
+            .map_err(|error| ac.resource(error))?;
+        let before = candidate.funcs.len();
+        candidate
+            .funcs
+            .retain(|f| f.name == "main" || reachable.contains(&f.name));
+        let pruned = before.saturating_sub(candidate.funcs.len());
+        if pruned > 0 {
+            candidate_report.dead_funcs_pruned += pruned;
+        }
+    }
+
+    // A sticky failure from any nested charge is fail-closed even if a legacy
+    // helper happened to return an ordinary optimization rejection.
+    budget.ensure_ok().map_err(|error| ac.resource(error))?;
+    *prog = candidate;
+    *report = candidate_report;
+    Ok(())
 }
 
 fn rewrite_self_tail_calls(stmts: Vec<SirStmt>, fname: &str) -> (Vec<SirStmt>, usize) {
@@ -1299,6 +2075,61 @@ fn stmts_call_func(stmts: &[SirStmt], target: &str) -> bool {
     set.contains(target)
 }
 
+fn wp_funcs_span(funcs: &[SirFunc]) -> Span {
+    funcs.first().map(|f| f.span).unwrap_or_default()
+}
+
+fn compute_reachable_funcs_budgeted(
+    funcs: &[SirFunc],
+    root: &str,
+    ac: &mut WpAccounting<'_>,
+) -> Result<HashSet<String>, BudgetError> {
+    ac.work(funcs.len())?;
+    let mut map = HashMap::new();
+    ac.reserve_map(&mut map, funcs.len())?;
+    for f in funcs {
+        map.insert(f.name.as_str(), f);
+    }
+
+    let mut visited = HashSet::new();
+    let mut stack = Vec::new();
+    ac.reserve_set(&mut visited, 1)?;
+    ac.reserve_vec(&mut stack, 1)?;
+    ac.allocation_bytes(root.len())?;
+    stack.push(root.to_string());
+
+    while let Some(cur) = stack.pop() {
+        ac.work(1)?;
+        if visited.contains(&cur) {
+            continue;
+        }
+        // Charge both the set slot and the owned root/callee name before the
+        // clone.  A duplicate is skipped without manufacturing another name.
+        ac.reserve_set(&mut visited, 1)?;
+        ac.allocation_bytes(cur.len())?;
+        visited.insert(cur.clone());
+        if let Some(f) = map.get(cur.as_str()) {
+            let mut callees = HashSet::new();
+            collect_callees_stmts_for_accounting(&f.body, &mut callees, ac)?;
+            for c in callees {
+                ac.work(1)?;
+                if !visited.contains(&c) {
+                    // `c` is moved, not cloned, into the worklist.
+                    ac.reserve_vec(&mut stack, 1)?;
+                    stack.push(c);
+                }
+            }
+        }
+    }
+    if let Some(budget) = ac.budget {
+        budget.ensure_ok()?;
+    }
+    Ok(visited)
+}
+
+/// Compatibility entry point for the existing unbounded callers.  New
+/// invocation-composed code must use `compute_reachable_funcs_with_budget` so
+/// every repeated scan shares the outer budget.
 pub(crate) fn compute_reachable_funcs(funcs: &[SirFunc], root: &str) -> HashSet<String> {
     let map: HashMap<&str, &SirFunc> = funcs.iter().map(|f| (f.name.as_str(), f)).collect();
     let mut visited = HashSet::new();
@@ -1320,16 +2151,239 @@ pub(crate) fn compute_reachable_funcs(funcs: &[SirFunc], root: &str) -> HashSet<
     visited
 }
 
+/// Budgeted reachability.  The map, worklist, visited set, callee sets, name
+/// clones, recursive statement/expression walks, and nesting are all charged
+/// against the supplied invocation budget.  No partial set is returned on
+/// exhaustion.
+pub fn compute_reachable_funcs_with_budget(
+    funcs: &[SirFunc],
+    root: &str,
+    budget: &InvocationBudget,
+) -> Result<HashSet<String>, Diagnostic> {
+    let mut ac = WpAccounting::new(Some(budget), wp_funcs_span(funcs));
+    compute_reachable_funcs_budgeted(funcs, root, &mut ac).map_err(|error| ac.resource(error))
+}
+
 /// Backend emit set for partial targets: preserve all user-visible function
 /// symbols (some are intentionally inspected by codegen tests/tools), plus all
 /// generated std bodies they call. Unreachable generated catalog declarations
 /// are omitted so their unrelated ABI requirements do not widen target gates.
+fn backend_emit_functions_budgeted(
+    funcs: &[SirFunc],
+    ac: &mut WpAccounting<'_>,
+) -> Result<HashSet<String>, BudgetError> {
+    let mut emitted = HashSet::new();
+    for root in funcs
+        .iter()
+        .filter(|func| !func.name.starts_with("__std_"))
+        .map(|func| func.name.as_str())
+    {
+        ac.work(1)?;
+        let reachable = compute_reachable_funcs_budgeted(funcs, root, ac)?;
+        ac.work(reachable.len())?;
+        ac.reserve_set(&mut emitted, reachable.len())?;
+        // The reachable set is consumed, so extending moves its owned names;
+        // only the destination set slots need a separate reservation.
+        emitted.extend(reachable);
+    }
+    if let Some(budget) = ac.budget {
+        budget.ensure_ok()?;
+    }
+    Ok(emitted)
+}
+
 pub(crate) fn backend_emit_functions(funcs:&[SirFunc])->HashSet<String> {
     let mut emitted=HashSet::new();
     for root in funcs.iter().filter(|func|!func.name.starts_with("__std_")).map(|func|func.name.as_str()) {
         emitted.extend(compute_reachable_funcs(funcs,root));
     }
     emitted
+}
+
+/// Budgeted counterpart of `backend_emit_functions`.  Reachability is repeated
+/// for every user-visible root against the same budget, never against a fresh
+/// per-root allowance.
+pub fn backend_emit_functions_with_budget(
+    funcs: &[SirFunc],
+    budget: &InvocationBudget,
+) -> Result<HashSet<String>, Diagnostic> {
+    let mut ac = WpAccounting::new(Some(budget), wp_funcs_span(funcs));
+    backend_emit_functions_budgeted(funcs, &mut ac).map_err(|error| ac.resource(error))
+}
+
+fn collect_callees_expr_internal(
+    e: &SirExpr,
+    out: &mut HashSet<String>,
+    ac: &mut WpAccounting<'_>,
+) -> Result<(), BudgetError> {
+    let _guard = ac.enter_node()?;
+    // Keep the same traversal as `collect_callees_expr`; budgeting must not
+    // change which SIR forms contribute to the legacy reachability set.
+    match e {
+        SirExpr::Call { func_name, args } => {
+            ac.reserve_set(out, 1)?;
+            ac.allocation_bytes(func_name.len())?;
+            out.insert(func_name.clone());
+            for arg in args {
+                collect_callees_expr_internal(arg, out, ac)?;
+            }
+        }
+        SirExpr::StdCall { args, .. } => {
+            for arg in args {
+                collect_callees_expr_internal(arg, out, ac)?;
+            }
+        }
+        SirExpr::Unary { expr, .. }
+        | SirExpr::Popcnt(expr)
+        | SirExpr::Tzcnt(expr)
+        | SirExpr::Lzcnt(expr)
+        | SirExpr::Bswap(expr)
+        | SirExpr::Blsr(expr)
+        | SirExpr::Blsi(expr)
+        | SirExpr::Abs(expr) => collect_callees_expr_internal(expr, out, ac)?,
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => {
+            collect_callees_expr_internal(lhs, out, ac)?;
+            collect_callees_expr_internal(rhs, out, ac)?;
+        }
+        SirExpr::Fma { a, b, c }
+        | SirExpr::Clamp(a, b, c)
+        | SirExpr::Select {
+            cond: a,
+            then_val: b,
+            else_val: c,
+        } => {
+            collect_callees_expr_internal(a, out, ac)?;
+            collect_callees_expr_internal(b, out, ac)?;
+            collect_callees_expr_internal(c, out, ac)?;
+        }
+        SirExpr::Lea { base, index, .. } => {
+            if let Some(base) = base {
+                collect_callees_expr_internal(base, out, ac)?;
+            }
+            collect_callees_expr_internal(index, out, ac)?;
+        }
+        SirExpr::Index { idx, .. } => collect_callees_expr_internal(idx, out, ac)?,
+        SirExpr::SafeGetOr { idx, fallback, .. } => {
+            collect_callees_expr_internal(idx, out, ac)?;
+            collect_callees_expr_internal(fallback, out, ac)?;
+        }
+        SirExpr::ArrayLit { elems, .. } | SirExpr::StructLit { fields: elems, .. } => {
+            for elem in elems {
+                collect_callees_expr_internal(elem, out, ac)?;
+            }
+        }
+        SirExpr::ArrayRepeat { val, .. } => collect_callees_expr_internal(val, out, ac)?,
+        SirExpr::ParReduce {
+            start,
+            end,
+            init,
+            body_expr,
+            ..
+        } => {
+            collect_callees_expr_internal(start, out, ac)?;
+            collect_callees_expr_internal(end, out, ac)?;
+            collect_callees_expr_internal(init, out, ac)?;
+            collect_callees_expr_internal(body_expr, out, ac)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn collect_callees_stmts_internal(
+    stmts: &[SirStmt],
+    out: &mut HashSet<String>,
+    ac: &mut WpAccounting<'_>,
+) -> Result<(), BudgetError> {
+    for stmt in stmts {
+        let _guard = ac.enter_node()?;
+        match stmt {
+            SirStmt::Let { init, .. } | SirStmt::Assign { val: init, .. } | SirStmt::Expr(init) => {
+                collect_callees_expr_internal(init, out, ac)?
+            }
+            SirStmt::IndexAssign { idx, val, .. } => {
+                collect_callees_expr_internal(idx, out, ac)?;
+                collect_callees_expr_internal(val, out, ac)?;
+            }
+            SirStmt::FieldAssign { val, .. } | SirStmt::Return(Some(val)) => {
+                collect_callees_expr_internal(val, out, ac)?;
+            }
+            SirStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                collect_callees_expr_internal(cond, out, ac)?;
+                collect_callees_stmts_internal(then_body, out, ac)?;
+                collect_callees_stmts_internal(else_body, out, ac)?;
+            }
+            SirStmt::ForRange {
+                start, end, body, ..
+            } => {
+                collect_callees_expr_internal(start, out, ac)?;
+                collect_callees_expr_internal(end, out, ac)?;
+                collect_callees_stmts_internal(body, out, ac)?;
+            }
+            SirStmt::While { cond, body } => {
+                collect_callees_expr_internal(cond, out, ac)?;
+                collect_callees_stmts_internal(body, out, ac)?;
+            }
+            SirStmt::Switch {
+                scrut,
+                cases,
+                default_body,
+            } => {
+                collect_callees_expr_internal(scrut, out, ac)?;
+                for (_, body) in cases {
+                    collect_callees_stmts_internal(body, out, ac)?;
+                }
+                collect_callees_stmts_internal(default_body, out, ac)?;
+            }
+            SirStmt::TailCallSelf { args } => {
+                for arg in args {
+                    collect_callees_expr_internal(arg, out, ac)?;
+                }
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for block in blocks {
+                    collect_callees_stmts_internal(&block.stmts, out, ac)?;
+                    match &block.term {
+                        SirCfgTerm::Branch { cond, .. } => {
+                            collect_callees_expr_internal(cond, out, ac)?
+                        }
+                        SirCfgTerm::Return(Some(expr)) => {
+                            collect_callees_expr_internal(expr, out, ac)?
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn collect_callees_stmts_for_accounting(
+    stmts: &[SirStmt],
+    out: &mut HashSet<String>,
+    ac: &mut WpAccounting<'_>,
+) -> Result<(), BudgetError> {
+    if ac.budget.is_some() {
+        collect_callees_stmts_internal(stmts, out, ac)
+    } else {
+        // Preserve the legacy collector's exact traversal and allocation
+        // behavior for compatibility callers.  Only the budgeted path uses
+        // the exhaustive counted iterator above.
+        collect_callees_stmts(stmts, out);
+        Ok(())
+    }
 }
 
 fn collect_callees_expr(e: &SirExpr, out: &mut HashSet<String>) {
@@ -2135,6 +3189,447 @@ fn remap_sret_body(
     out
 }
 
+
+#[cfg(test)]
+mod r24_budget_tests {
+    use super::*;
+    use crate::ast::UnaryOp;
+    use crate::input_budgets::InvocationBudgetLimits;
+
+    fn function(name: &str, body: Vec<SirStmt>) -> SirFunc {
+        SirFunc {
+            name: name.into(),
+            params: vec![],
+            ret_ty: Type::int(),
+            is_pure: true,
+            is_async: false,
+            locals: vec![],
+            body,
+            span: Span::new(0, 1),
+        }
+    }
+
+    fn program(funcs: Vec<SirFunc>) -> CompiledProgram {
+        CompiledProgram {
+            funcs,
+            strings: vec![],
+            structs: vec![],
+            enums: vec![],
+            report: SuperoptReport::default(),
+        }
+    }
+
+    fn call(name: &str, args: Vec<SirExpr>) -> SirExpr {
+        SirExpr::Call {
+            func_name: name.into(),
+            args,
+        }
+    }
+
+    fn call_graph() -> CompiledProgram {
+        program(vec![
+            function(
+                "main",
+                vec![SirStmt::Return(Some(call("a", vec![SirExpr::Int(1)])))],
+            ),
+            function(
+                "a",
+                vec![SirStmt::Return(Some(call("b", vec![SirExpr::Int(2)])))],
+            ),
+            function("b", vec![SirStmt::Return(Some(SirExpr::Int(0)))]),
+        ])
+    }
+
+    fn limits_with(
+        measured: &InvocationBudget,
+        kind: &str,
+        delta: isize,
+    ) -> InvocationBudgetLimits {
+        let snapshot = measured.snapshot();
+        let mut limits = InvocationBudgetLimits::default();
+        match kind {
+            "nodes" => limits.ast_nodes = (snapshot.4 as isize + delta) as usize,
+            "work" => limits.ctfe_work = (snapshot.6 as isize + delta) as usize,
+            "allocation" => {
+                limits.allocation_bytes = (snapshot.7 as i128 + delta as i128) as u64
+            }
+            _ => unreachable!(),
+        }
+        limits
+    }
+
+    #[test]
+    fn r24_reachability_and_emit_match_legacy() {
+        let p = call_graph();
+        let legacy = compute_reachable_funcs(&p.funcs, "main");
+        let budget = InvocationBudget::new();
+        let budgeted = compute_reachable_funcs_with_budget(&p.funcs, "main", &budget).unwrap();
+        assert_eq!(legacy, budgeted);
+        assert_eq!(
+            backend_emit_functions(&p.funcs),
+            backend_emit_functions_with_budget(&p.funcs, &budget).unwrap()
+        );
+        assert!(budget.failure().is_none());
+    }
+
+    #[test]
+    fn r24_reachability_exact_node_work_and_allocation_boundaries() {
+        let p = call_graph();
+        for kind in ["nodes", "work", "allocation"] {
+            let measured = InvocationBudget::new();
+            compute_reachable_funcs_with_budget(&p.funcs, "main", &measured).unwrap();
+            let snapshot = measured.snapshot();
+            let exact = match kind {
+                "nodes" => snapshot.4 as u128,
+                "work" => snapshot.6 as u128,
+                "allocation" => snapshot.7 as u128,
+                _ => unreachable!(),
+            };
+            assert!(exact > 0, "{kind} fixture must exercise accounting");
+
+            let exact_budget = InvocationBudget::with_limits(limits_with(&measured, kind, 0));
+            compute_reachable_funcs_with_budget(&p.funcs, "main", &exact_budget).unwrap();
+
+            let below = InvocationBudget::with_limits(limits_with(&measured, kind, -1));
+            let error = compute_reachable_funcs_with_budget(&p.funcs, "main", &below)
+                .expect_err("below-limit reachability must fail");
+            assert_eq!(error.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+            assert!(below.failure().is_some());
+        }
+    }
+
+    #[test]
+    fn r24_depth_boundary_and_sticky_failure() {
+        let depth = 3;
+        let mut expr = SirExpr::Int(0);
+        for _ in 0..depth {
+            expr = SirExpr::Unary {
+                op: UnaryOp::Neg,
+                expr: Box::new(expr),
+            };
+        }
+        let p = program(vec![function(
+            "main",
+            vec![SirStmt::Return(Some(expr))],
+        )]);
+        let mut limits = InvocationBudgetLimits::default();
+        limits.nesting_depth = depth + 2; // statement, root expression, three unary nodes
+        let exact = InvocationBudget::with_limits(limits);
+        compute_reachable_funcs_with_budget(&p.funcs, "main", &exact).unwrap();
+
+        let mut limits = InvocationBudgetLimits::default();
+        limits.nesting_depth = depth + 1;
+        let below = InvocationBudget::with_limits(limits);
+        let first = compute_reachable_funcs_with_budget(&p.funcs, "main", &below)
+            .expect_err("depth below the recursive walk must fail");
+        assert_eq!(first.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+        let second = compute_reachable_funcs_with_budget(&p.funcs, "main", &below)
+            .expect_err("sticky failure must not be hidden by a new call");
+        assert_eq!(second.code, first.code);
+        assert_eq!(below.failure(), Some(below.failure().unwrap()));
+    }
+
+    #[test]
+    fn r24_output_growth_uses_allocation_not_expanded_bytes() {
+        let p = call_graph();
+        let mut limits = InvocationBudgetLimits::default();
+        limits.macro_output_bytes = 0;
+        let budget = InvocationBudget::with_limits(limits);
+        compute_reachable_funcs_with_budget(&p.funcs, "main", &budget).unwrap();
+        assert!(budget.snapshot().7 > 0);
+        assert_eq!(budget.snapshot().1, 0);
+
+        let mut whole = optimization_fixture();
+        let mut whole_report = SuperoptReport::default();
+        let whole_budget = InvocationBudget::with_limits(limits);
+        run_whole_program_opt_with_budget(&mut whole, &mut whole_report, &whole_budget)
+            .expect("whole-program output growth must use the allocation budget");
+        assert!(whole_budget.snapshot().7 > 0);
+        assert_eq!(whole_budget.snapshot().1, 0);
+    }
+
+    fn optimization_fixture() -> CompiledProgram {
+        let mut foo = function(
+            "foo",
+            vec![SirStmt::Return(Some(SirExpr::Binary {
+                op: crate::ast::BinOp::Add,
+                lhs: Box::new(SirExpr::Var(0)),
+                rhs: Box::new(SirExpr::Int(1)),
+                lhs_iv: crate::ast::Interval::full_i64(),
+                rhs_iv: crate::ast::Interval::full_i64(),
+            }))],
+        );
+        foo.params = vec![("p".into(), Type::int(), 0)];
+        foo.locals = vec![LocalSlot {
+            name: "p".into(),
+            ty: Type::int(),
+            qword_count: 1,
+        }];
+        program(vec![
+            function(
+                "main",
+                vec![SirStmt::Return(Some(call("foo", vec![SirExpr::Int(4)])))],
+            ),
+            foo,
+            function("unused", vec![SirStmt::Return(Some(SirExpr::Int(9)))]),
+        ])
+    }
+
+    fn s15_denial_fixture() -> CompiledProgram {
+        let mut p = optimization_fixture();
+        p.funcs[0].body = vec![SirStmt::Return(Some(call(
+            "bar",
+            vec![call("foo", vec![call("effect", vec![])])],
+        )))];
+        // These bodies are deliberately not inlineable: the inner foo call
+        // is the only registered expansion in the fixture.
+        p.funcs.push(function(
+            "effect",
+            vec![
+                SirStmt::Expr(SirExpr::Int(1)),
+                SirStmt::Return(Some(SirExpr::Int(1))),
+            ],
+        ));
+        p.funcs.push(function(
+            "bar",
+            vec![
+                SirStmt::Expr(SirExpr::Int(0)),
+                SirStmt::Return(Some(SirExpr::Int(0))),
+            ],
+        ));
+        p
+    }
+
+    #[test]
+    fn r24_s15_denial_rolls_back_without_refunding_work() {
+        let mut legacy = s15_denial_fixture();
+        let original_body = legacy.funcs[0].body.clone();
+        let mut legacy_report = SuperoptReport::default();
+        run_whole_program_opt(&mut legacy, &mut legacy_report);
+        assert_eq!(legacy.funcs[0].body, original_body);
+        assert_eq!(legacy_report.whole_prog_inlined, 0);
+
+        let mut budgeted = s15_denial_fixture();
+        let mut budgeted_report = SuperoptReport::default();
+        let success_budget = InvocationBudget::new();
+        run_whole_program_opt_with_budget(
+            &mut budgeted,
+            &mut budgeted_report,
+            &success_budget,
+        )
+        .unwrap();
+        assert_eq!(format!("{:?}", legacy), format!("{:?}", budgeted));
+        assert_eq!(
+            format!("{:?}", legacy_report),
+            format!("{:?}", budgeted_report)
+        );
+
+        let mut rejected = s15_denial_fixture();
+        let mut rejected_report = SuperoptReport::default();
+        rejected_report.notes.push("preserve S15 note".into());
+        let before = format!("{:?}", rejected);
+        let report_before = format!("{:?}", rejected_report);
+        let measurement_program = s15_denial_fixture();
+        let measurement_report = rejected_report.clone();
+        let reservation_end = {
+            let budget = InvocationBudget::new();
+            let ac = WpAccounting::new(
+                Some(&budget),
+                wp_funcs_span(&measurement_program.funcs),
+            );
+            let analysis = ac
+                .analyze_program(&measurement_program, &measurement_report)
+                .unwrap();
+            ac.charge_whole_program(&analysis).unwrap();
+            ac.charge_callgraph_inliner(&analysis).unwrap();
+            budget.snapshot().6
+        };
+        let mut limits = InvocationBudgetLimits::default();
+        limits.ctfe_work = reservation_end;
+        let budget = InvocationBudget::with_limits(limits);
+        let error = run_whole_program_opt_with_budget(
+            &mut rejected,
+            &mut rejected_report,
+            &budget,
+        )
+        .expect_err("the post-S15 reachability scan must exhaust the remaining work");
+        assert_eq!(error.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+        assert_eq!(before, format!("{:?}", rejected));
+        assert_eq!(report_before, format!("{:?}", rejected_report));
+        assert_eq!(budget.snapshot().6, reservation_end);
+        let first_failure = budget.failure().unwrap();
+        let second = run_whole_program_opt_with_budget(
+            &mut rejected,
+            &mut rejected_report,
+            &budget,
+        )
+        .expect_err("S15 rollback must not reset the sticky budget");
+        assert_eq!(second.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+        assert_eq!(budget.failure(), Some(first_failure));
+        assert_eq!(before, format!("{:?}", rejected));
+        assert_eq!(report_before, format!("{:?}", rejected_report));
+    }
+
+    #[test]
+    fn r24_whole_program_budgeted_matches_legacy_and_rolls_back() {
+        let mut legacy = optimization_fixture();
+        let mut legacy_report = SuperoptReport::default();
+        run_whole_program_opt(&mut legacy, &mut legacy_report);
+
+        let mut budgeted = optimization_fixture();
+        let mut budgeted_report = SuperoptReport::default();
+        let budget = InvocationBudget::new();
+        run_whole_program_opt_with_budget(&mut budgeted, &mut budgeted_report, &budget).unwrap();
+        assert_eq!(format!("{:?}", legacy), format!("{:?}", budgeted));
+        assert_eq!(
+            format!("{:?}", legacy_report),
+            format!("{:?}", budgeted_report)
+        );
+
+        let mut rejected = optimization_fixture();
+        let mut rejected_report = SuperoptReport::default();
+        rejected_report.notes.push("preserve me".into());
+        let before = format!("{:?}", rejected);
+        let report_before = format!("{:?}", rejected_report);
+        let mut limits = InvocationBudgetLimits::default();
+        limits.allocation_bytes = 0;
+        let stuck = InvocationBudget::with_limits(limits);
+        let error = run_whole_program_opt_with_budget(
+            &mut rejected,
+            &mut rejected_report,
+            &stuck,
+        )
+        .expect_err("zero allocation budget must reject the transaction");
+        assert_eq!(error.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+        assert_eq!(before, format!("{:?}", rejected));
+        assert_eq!(report_before, format!("{:?}", rejected_report));
+        let first_failure = stuck.failure().unwrap();
+        let second = run_whole_program_opt_with_budget(
+            &mut rejected,
+            &mut rejected_report,
+            &stuck,
+        )
+        .expect_err("resource failure must remain sticky");
+        assert_eq!(second.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+        assert_eq!(stuck.failure(), Some(first_failure));
+        assert_eq!(before, format!("{:?}", rejected));
+        assert_eq!(report_before, format!("{:?}", rejected_report));
+    }
+    #[test]
+    fn r24_backend_emit_repeated_scans_share_the_budget() {
+        let p = call_graph();
+        let measured = InvocationBudget::new();
+        backend_emit_functions_with_budget(&p.funcs, &measured).unwrap();
+        let work = measured.snapshot().6;
+        assert!(work > 0);
+        let mut limits = InvocationBudgetLimits::default();
+        limits.ctfe_work = work - 1;
+        let below = InvocationBudget::with_limits(limits);
+        let error = backend_emit_functions_with_budget(&p.funcs, &below)
+            .expect_err("one root's repeated scan must not receive a fresh budget");
+        assert_eq!(error.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+        assert!(below.failure().is_some());
+    }
+
+    #[test]
+    fn r24_empty_emit_checks_sticky_budget() {
+        let p = call_graph();
+        let mut limits = InvocationBudgetLimits::default();
+        limits.ctfe_work = 0;
+        let poisoned = InvocationBudget::with_limits(limits);
+        compute_reachable_funcs_with_budget(&p.funcs, "main", &poisoned)
+            .expect_err("poison the shared budget before the empty emission");
+        let error = backend_emit_functions_with_budget(&[], &poisoned)
+            .expect_err("empty output must not hide a sticky resource failure");
+        assert_eq!(error.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+        assert!(poisoned.failure().is_some());
+    }
+
+    #[test]
+    fn r24_late_reachability_failure_restores_program_and_report() {
+        let mut rejected = optimization_fixture();
+        let mut rejected_report = SuperoptReport::default();
+        rejected_report.notes.push("keep this note".into());
+        // Use the same report in the measurement so the preflight and
+        // reservation charges are identical to the actual invocation.
+        let measurement_program = optimization_fixture();
+        let measurement_report = rejected_report.clone();
+        let reservation_end = {
+            let budget = InvocationBudget::new();
+            let ac = WpAccounting::new(
+                Some(&budget),
+                wp_funcs_span(&measurement_program.funcs),
+            );
+            let analysis = ac
+                .analyze_program(&measurement_program, &measurement_report)
+                .unwrap();
+            ac.charge_whole_program(&analysis).unwrap();
+            ac.charge_callgraph_inliner(&analysis).unwrap();
+            budget.snapshot().6
+        };
+        let mut limits = InvocationBudgetLimits::default();
+        limits.ctfe_work = reservation_end;
+        let budget = InvocationBudget::with_limits(limits);
+        let before = format!("{:?}", rejected);
+        let report_before = format!("{:?}", rejected_report);
+        let error = run_whole_program_opt_with_budget(
+            &mut rejected,
+            &mut rejected_report,
+            &budget,
+        )
+        .expect_err("DFE must exhaust the remaining work after candidate rewrites");
+        assert_eq!(error.code, crate::input_budgets::RESOURCE_DIAGNOSTIC_CODE);
+        assert_eq!(before, format!("{:?}", rejected));
+        assert_eq!(report_before, format!("{:?}", rejected_report));
+        assert_eq!(budget.snapshot().6, reservation_end);
+        assert!(budget.failure().is_some());
+    }
+
+    #[test]
+    fn r24_budgeted_collector_preserves_legacy_traversal() {
+        let p = program(vec![
+            function(
+                "main",
+                vec![
+                    SirStmt::Return(Some(SirExpr::Unary {
+                        op: UnaryOp::Neg,
+                        expr: Box::new(call("visible", vec![])),
+                    })),
+                    SirStmt::Expr(SirExpr::ClosedFormSquareSum {
+                        end: Box::new(call("hidden", vec![])),
+                    }),
+                    SirStmt::Prefetch {
+                        base_slot: 0,
+                        idx: call("also_hidden", vec![]),
+                    },
+                ],
+            ),
+            function("visible", vec![SirStmt::Return(Some(SirExpr::Int(1)))]),
+            function("hidden", vec![SirStmt::Return(Some(SirExpr::Int(2)))]),
+            function(
+                "also_hidden",
+                vec![SirStmt::Return(Some(SirExpr::Int(3)))],
+            ),
+        ]);
+        let legacy = compute_reachable_funcs(&p.funcs, "main");
+        let budget = InvocationBudget::new();
+        let budgeted = compute_reachable_funcs_with_budget(&p.funcs, "main", &budget).unwrap();
+        assert_eq!(legacy, budgeted);
+        assert!(legacy.contains("visible"));
+        assert!(!legacy.contains("hidden"));
+        assert!(!legacy.contains("also_hidden"));
+    }
+
+    #[test]
+    fn r24_icf_fingerprint_measurement_matches_format() {
+        let p = optimization_fixture();
+        let f = &p.funcs[1];
+        let param_tys: Vec<_> = f.params.iter().map(|(_, ty, slot)| (ty, slot)).collect();
+        let expected = format!("{:?}->{:?}:{:?}", param_tys, f.ret_ty, f.body).len();
+        assert_eq!(wp_fingerprint_len(f).unwrap(), expected);
+    }
+
+}
 
 #[cfg(test)]
 mod scoped_worker_guard_tests {
