@@ -351,3 +351,41 @@ standalone ArrayLit/ArrayRepeat, unknown callee) and fuel
 exhaustion are inconclusive denies. No site consumes it yet (C5/
 C6 later); Legacy semantics everywhere unchanged because nothing
 calls it today.
+
+## Addendum (S12): egraph extraction gated (FMA precondition + F3 capsule)
+
+`opt_expr` in src/egraph.rs no longer applies extractions
+unconditionally. `admit_egraph_extraction` runs, in order:
+(1) identity (`trust::expr_eq`, now pub(crate)) -- pass-through,
+no capsule, no counters;
+(2) FMA precondition -- a candidate introducing any Fma node
+requires every FloatBin Mul/Add node in the input pattern to
+carry fast_math=true (`fma_contraction_permitted`, re-derived
+from the SIR; the saturation rule's fast_math match is treated
+as the site's claim and not trusted). Violation hard-denies
+under Legacy and Certified alike: the unfused form stays and no
+p7_capsule counter moves (a hard deny is not a capsule verdict);
+(3) F3 expr capsule via `admit_expr_capsule` on `report.p7_policy`
+(same counters/algebra as function capsules). `egraph_saturations`
+accounting is preserved on the deny path; `fma_contractions`
+counts post-admission contractions only.
+
+Frame note: tiers.rs hands the pass `&mut SirFunc` only (frozen,
+untouched); the capsule frame therefore carries no callees, so a
+Call-bearing candidate would verdict UnsupportedForm (Certified
+deny). In practice unreachable at this site: `safe_bounded_input`
+already excludes Call-containing expressions from saturation, and
+call arguments are gated as their own attempts.
+
+Residuals (recorded, not gated here):
+- Stage-2 justification chains deferred per design; stage-1
+  soundness rests on rule equivalences + sampled capsule as
+  backstop (32 envs), with the FMA precondition removing the one
+  rounding-changing contraction class from sampling's remit.
+- FMA precondition scope is the whole expression being replaced
+  (conservative): an unrelated non-fast_math FloatBin Mul/Add in
+  the same expression also denies a licensed contraction.
+- Capsule under Legacy still applies diverging extractions
+  (admit-with-record) -- unchanged pre-S12 behavior, now counted.
+- Compile-time: compiler_tests wall-clock median 16.69s -> 16.95s
+  (+1.6%, same-session A/B; one 19.54s sandbox outlier in 7 runs).
