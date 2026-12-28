@@ -1464,6 +1464,34 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   Следующий срез агента 4: S16 — F4-lite (windowed-stmt facility:
   interference walkers в trust.rs + WindowFrame) + потребитель
   C14 single-use let forwarding (single_use_forward StmtRule).
+- 2026-12-28: агент 1 закрыл Phase B группу 1 (Fat) PR #210,
+  смержен самим агентом по прецеденту #189/#194 (merge 2a24c80;
+  координатор сверил вживую: 4 файла — intrinsic_contracts,
+  fat_ptr_schema_tests, инвентарь+скрипт покрытия). Схемы
+  FatPtrMake/FatPtrRawPtr/FatPtrRawLen в group_schema (mk),
+  sir_verify не тронут; покрытие 51→54 из 385. Принятые оговорки
+  агента (зафиксированы, не замолчаны): (1) существующий lib-тест
+  cross_target_members_are_exactly_the_lowered_ones обновлён
+  (+3 Fat): lowering FatPtr* есть на AArch64 (STR/MOV/LDR) и
+  RISC-V — cross_target=true сохраняет поведение, false дал бы
+  E0902 срезам; список правды переопределён заново по веткам
+  кодогена, не по grep. (2) FatPtrMake без схемного позитива
+  (первый операнд требует resolved object descriptor, литералы
+  невалидны); негативы пинят отказ именно по операндам
+  (argument/expected в диагностике, не resource lifetime).
+  (3) Полный cargo test за один проход НЕ зелёный: ETXTBSY-флейк
+  linux_cwd_uname_tests (native::getcwd_buffer_bounds_all_tiers,
+  errno 26) — точечный перезапуск 18/0 зелёный; файл не в срезе 1
+  хелпера, уходит в инвентарь среза 2 агента 6. (4) Cross-target
+  исполнение Fat (Unicorn) не проверялось — честно заявлено.
+  Гигиена песочницы агента 1 (побайтовая сверка 52 файлов с
+  origin/main, foreign WIP в stash, --unshallow вместо damage-
+  reset) — образцовая. Следующий пакет агента 1: Phase B
+  продолжается следующей группой по убыванию остатка инстансов
+  (Buf/Mapped — до кода design-заметка по образцу ArgKind, как
+  решил агент; остальные группы — напрямую с теми же гейтами:
+  точные диагностики негативов, cross_target правда по веткам
+  кодогена, ETXTBSY — только точечные перезапуски).
 - 2026-12-28: агент 2 сдал §8 decision-packet + §9 corrections
   PR #202 (doc-only, head 81b0cf7, 1 файл +149; нетто-дифф чист —
   инцидент с случайно закоммиченным B2-тест-файлом 0807648/331ae08
