@@ -1332,3 +1332,32 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   Следующий срез агента 4: S15 — C7 pure-call inlining
   (inline_expansion stmt-witness: strict-position/droppable
   obligation, закрытие latent trap-hoisting над lazy-контекстами).
+- 2026-12-28: агент 3 закрыл R18 (Phase 4c, первый срез) PR #205 —
+  ровно 1 файл src/async_safety.rs, смержен самим агентом после
+  6/6 зелёных CI (merge 79246d6; координатор сверил вживую).
+  Budget-aware entry points: node/work/depth charge на каждый
+  рекурсивный узел, allocation charge на рост await/slot-векторов,
+  общий InvocationBudget через все функции и все per-await
+  rescans + count-scans (пропущенный повторный проход найден и
+  закрыт при ревью); legacy API сохранён; wiring в frozen
+  sir_verify.rs НЕ сделан (явно зафиксировано как ограничение
+  среза, не замолчано). Пост-мерж на 79246d6: lib 212/212,
+  phase3 53/53, Phase4-filtered 7/7, compiler 146/146, lexer 3/3,
+  R18 6/6 (k-1/k/k+1 nodes/work/depth/vector + shared-accounting
+  + sticky E0905); differential vs a787c41 — 20 identical,
+  0 mismatches. Bounded full-workspace попытки (300s) дважды
+  timeout в dns_tests — НЕ pass, заявлено литерально.
+  Инспекция R19/R20 (hw_safety.rs) завершена без правок (дерево
+  чистое, HEAD 79246d6): check_irq_expr :1133 / check_irq_stmts
+  :1249 рекурсивны без учёта; callee collectors :1332/:1406;
+  verify_all_irq_safe_functions :1479 гоняет find_call_cycle
+  :1523 на каждый irq_safe старт (повторные поиски + string/map
+  allocs не charged); compute_max_stack_bytes :1580 + dfs_stack
+  :1599 без work/depth лимита. Callers: frontend.rs:941 (IRQ) и
+  :17032 (max-stack). Требования: budget-aware cycle search
+  обязан быть fallible (ResourceExhaustion ≠ Option::None);
+  collect_all_callees_stmts должен вернуть Result. Следующий
+  пакет агента 3: реализация R19+R20 в hw_safety.rs (+ wiring в
+  frontend.rs только если InvocationBudget из lib-entry доходит
+  без правок sir_verify.rs; legacy wrappers fail-closed).
+  Новых числовых дефолтов не вводить (центральные константы).
