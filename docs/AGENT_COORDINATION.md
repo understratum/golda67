@@ -1809,3 +1809,31 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   сначала evidence/plan-first без кода: карта всех сайтов,
   существующие пины порядка и нормативная семантика по докам;
   направление правки утверждает координатор.
+- 2026-12-28: получен детальный отчёт агента 4 по S21/PR #220
+  (merge 32d3f1e; состав и чеки 6/6 сверены координатором вживую
+  ранее). C11 CFG branch-temp fold: поправки к дизайну по факту
+  сайта приняты — def это trailing Assign (не Let; Let — только
+  top-level init кандидата), call-site один (owner step 3c;
+  per-block GVN-вызов не существует), сайт батчит per-candidate
+  по всем блокам/графам. Checker cfg_branch_temp_fold: witness
+  полный CfgGraph, один блок на admission; expected after строит
+  чекер сам (pop trailing Assign + subst val в Branch cond,
+  зеркало subst_var_sentinel_expr incl. sentinel Var(usize::MAX));
+  обязательства — term Branch читает tmp, tmp пишется ровно раз,
+  val/prefix не читают tmp, val trap-free-pure (Call→DroppedEffect,
+  Div/Index→DroppedTrap), F4 WindowFrame по окну после def.
+  Wiring реструктурирован на per-fold admission (deny не
+  откатывает соседей; batch-семантика запинена тестом; счётчик
+  ssa_gvn_eliminations post-admission). Residual записан:
+  whole-function candidate scan остаётся сайт-сайд перед гейтом.
+  Достижимость честно: plain sources фолд не достигают (CfgGraph
+  только futamura; gvn_elim=0 на пробах) — site-тесты hand-built
+  SIR через run_ssa_mem_licm_dce + oracle-исполнение обеих веток.
+  21 тест, пины ноль, compile-time 19.03s→17.98s внутри warm-
+  разброса. Остаток класса C: 4→3 (C12, C13, C16). Следующий
+  срез агента 4: S22 — C12 identical CFG block merging / ICF
+  (cfg_block_merge поверх полного CfgGraph: группы попарно
+  равны по stmts+term с буквальным сравнением id в термах,
+  representative зеркалит предпочтение сайта, entry id
+  сохранён или когерентно ремапнут, все Jump/Branch цели
+  переписаны согласованно, successor-рёбра явны).
