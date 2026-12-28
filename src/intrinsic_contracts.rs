@@ -894,6 +894,16 @@ pub(crate) const SRET_REF_FAMILIES: &[&str] = &["SretBorrow", "SretStore", "Shar
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const FAT_PTR_FAMILIES: &[&str] = &["FatPtrRawPtr", "FatPtrRawLen", "FatPtrMake"];
 
+/// Members of the float group (P1 Float slice): unary/binary/ternary float ops and the
+/// Int<->Float conversions. None is in `page_sir_supported`, so AArch64/RISC-V reject them
+/// by name. `Fma` is not in `x86_runtime_supported`, so x86-64 rejects it too (pre-existing).
+/// Read by the cfg(test) coverage tests only; the schema itself is `group_schema`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const FLOAT_FAMILIES: &[&str] = &[
+    "Fabs", "Ffloor", "Fceil", "Ftrunc", "Fround", "Fmin", "Fmax", "Copysign", "Fma",
+    "Fsqrt", "RsqrtFast", "FloatToBits", "BitsToFloat", "IntToFloat", "FloatToInt",
+];
+
 /// Members of the string/slice/array group. Every variant of this family
 /// is listed by `group_schema`; anything else returns `None` (fail-closed).
 /// Read by the cfg(test) coverage tests only; the schema itself is `group_schema`.
@@ -951,6 +961,13 @@ impl StdFn {
             ArraySum | ArrayMin | ArrayMax => mk(Arity::Exact(1), &[A::ArrayOrSlice], R::Int, false, false),
             ArraySort | ArrayReverse => mk(Arity::Exact(1), &[A::Array], R::Void, true, false),
             DotProduct => mk(Arity::Exact(2), &[A::Array, A::Array], R::Int, false, false),
+            // Float family (P1 Float slice). Operand kinds match `signature()`. Cross-target: not
+            // admitted (absent from `page_sir_supported`). x86-native comes from the table below.
+            Fsqrt | RsqrtFast | Fabs | Ffloor | Fceil | Ftrunc | Fround => mk(Arity::Exact(1), &[A::Float], R::Float, false, false),
+            Fmin | Fmax | Copysign => mk(Arity::Exact(2), &[A::Float, A::Float], R::Float, false, false),
+            Fma => mk(Arity::Exact(3), &[A::Float, A::Float, A::Float], R::Float, false, false),
+            FloatToBits | FloatToInt => mk(Arity::Exact(1), &[A::Float], R::Int, false, false),
+            BitsToFloat | IntToFloat => mk(Arity::Exact(1), &[A::Int], R::Float, false, false),
             // Fat-pointer family (P1 Fat slice). Pure; x86-64 native. Cross-target: not admitted
             // (absent from `page_sir_supported`), so `cross_target` is false. Operand kinds match
             // `signature()`, so no verifier change.
@@ -1014,7 +1031,7 @@ mod str_slice_array_schema_tests {
 
     #[test]
     fn every_listed_family_has_a_variant_in_all_and_every_group_variant_has_a_schema() {
-        for name in STR_SLICE_ARRAY_FAMILIES.iter().chain(SRET_REF_FAMILIES).chain(FAT_PTR_FAMILIES) {
+        for name in STR_SLICE_ARRAY_FAMILIES.iter().chain(SRET_REF_FAMILIES).chain(FAT_PTR_FAMILIES).chain(FLOAT_FAMILIES) {
             assert!(
                 ALL.iter().any(|f| family(*f) == *name),
                 "family {name} has no variant in ALL"
@@ -1025,7 +1042,8 @@ mod str_slice_array_schema_tests {
             let fam = family(func);
             let in_family = STR_SLICE_ARRAY_FAMILIES.contains(&fam.as_str())
                 || SRET_REF_FAMILIES.contains(&fam.as_str())
-                || FAT_PTR_FAMILIES.contains(&fam.as_str());
+                || FAT_PTR_FAMILIES.contains(&fam.as_str())
+                || FLOAT_FAMILIES.contains(&fam.as_str());
             assert_eq!(
                 func.group_schema().is_some(),
                 in_family,
@@ -1035,7 +1053,9 @@ mod str_slice_array_schema_tests {
                 covered += 1;
             }
         }
-        assert!(covered >= STR_SLICE_ARRAY_FAMILIES.len() + SRET_REF_FAMILIES.len() + FAT_PTR_FAMILIES.len());
+        assert!(
+            covered >= STR_SLICE_ARRAY_FAMILIES.len() + SRET_REF_FAMILIES.len() + FAT_PTR_FAMILIES.len() + FLOAT_FAMILIES.len()
+        );
     }
 
     #[test]
