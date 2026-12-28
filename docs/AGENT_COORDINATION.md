@@ -1851,3 +1851,32 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   P5 B1/B4, P4 R24.2–R24.4, P2 реализация, P7 три среза,
   P9 широта матрицы, P10 релизный гейт. Срок Px без P8 при
   текущем темпе: 2–3 недели (пессимистично 4).
+- 2026-12-28: агент 1 сдал Buf/Mapped design-заметку PR #222
+  (docs-only, benchmarks/p1_buf_mapped_design.md +277; покрытие
+  базы 69/385; координатор прочитал текст и сверил состав вживую;
+  на момент сверки чеки 5/6 pass + unreachable-cwd pending —
+  мерж после 6/6). Evidence принято: потребление operand0 у
+  UnmapPages/ProtectPages/FreeBuf/TryResizeBuf уже моделируется
+  (consumes_argument → sir_init Task::Move для линейных типов),
+  Mapped закрыты на Windows/BareMetal (linux_only_host E0902),
+  операндная проверка действует без схемы через signature().
+  РЕШЕНИЯ КООРДИНАТОРА: D1 — вариант A (writes_operand0=false
+  всем 22, sir_verify.rs заморожен; правило для owner-мутации —
+  только отдельным STOP-дизайном). D2 — вариант A: потребление
+  пинится тестами (use-after-Unmap, double-Unmap, старый handle
+  после Protect, BufLen после FreeBuf); разрыв классификации
+  MappedRead/MappedWrite — отдельный STOP-пакет по sir_lifetime,
+  в схемный срез не входит; BufCopy(b,0,b,0,n) алиас обязан быть
+  протестирован: если принимается — recorded finding/residual
+  (схема защиту от алиасинга не заявляет), отдельное решение;
+  lifetime-логику в схемном PR не чинить. D3 — split одобрен:
+  lifetime-негативы отдельным файлом с пином `resource lifetime`,
+  операндные пинят argument/expected без него. D4 — вариант A:
+  6 кернел-зависимых (Msync/Mincore/Mlock/Munlock/Mlock2/
+  AdvisePages) только verify; exec — 9 Buf + 7 admitted Mapped,
+  где доказуемо харнесом; толерантных env-зависимых ассертов в
+  гейте нет. Черновая таблица §6 одобрена как база (cross=true
+  только 7 admitted, x86_native=true всем 22) с обязательной
+  перепроверкой строк/вердиктов на базе реализации; цель
+  покрытия 69→91/385. Следующий пакет агента 1 после мержа
+  #222: схемный срез Buf/Mapped без правок sir_verify/sir_lifetime.
