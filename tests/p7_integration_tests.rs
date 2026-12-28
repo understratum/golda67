@@ -261,7 +261,14 @@ fn p7_pipeline_bce_trapping_fallback_gated_by_policy() {
     assert!(!body_debug(lf).contains("SafeGetOr"), "Legacy must eliminate the bounds check: {:?}", lf.body);
     assert_eq!(legacy.report.scev_bounds_proven, 1);
     assert_eq!(legacy.report.p7_rejected_dropped_trap, 1);
-    assert_eq!(legacy.report.p7_admitted, 1);
+    // S20 pin delta: +1 -- BCE admit-with-record (1) plus one
+    // full_array_reduction admission: after the Legacy BCE
+    // turns get_or into an Index load, the loop is the exact
+    // serial reduction shape and canonicalizes. Probe-measured
+    // (O2 Legacy admitted=2, rej_dt=1, scev=1; Certified
+    // admitted=0 unchanged below -- BCE denied, no load form,
+    // no canonicalization).
+    assert_eq!(legacy.report.p7_admitted, 2);
 
     let cert = golda::compile_to_sir_with_tier_policy(src, OptTier::O2, Policy::Certified).unwrap();
     let cf = cert.funcs.iter().find(|f| f.name == "f").unwrap();
@@ -281,7 +288,11 @@ fn p7_pipeline_bce_loop_index_admits_under_certified() {
     let mf = cert.funcs.iter().find(|f| f.name == "main").unwrap();
     assert!(!body_debug(mf).contains("SafeGetOr"), "Certified must apply the accepted BCE: {:?}", mf.body);
     assert_eq!(cert.report.scev_bounds_proven, 1);
-    assert_eq!(cert.report.p7_admitted, 1);
+    // S20 pin delta: +1 -- BCE accept (1) plus one
+    // full_array_reduction admission on the resulting exact
+    // serial reduction (probe-measured O2 Certified
+    // admitted=2, scev=1, rejected counters unchanged).
+    assert_eq!(cert.report.p7_admitted, 2);
     assert_eq!(cert.report.p7_rejected_dropped_trap, 0);
     assert_eq!(cert.report.p7_rejected_operand_type, 0);
 }
