@@ -66,24 +66,32 @@ fn verify(p: &CompiledProgram) -> Result<(), golda::diag::Diagnostic> {
     golda::sir_verify::verify_program(p)
 }
 
+/// The rejection must come from the operand-kind check (`<fn> argument N: expected ..`),
+/// not from a later lifetime or initialization pass that would also yield E0901.
+fn assert_kind_rejection(e: &golda::diag::Diagnostic, what: &str, func: StdFn) {
+    assert!(e.title.contains("argument") && e.title.contains("expected"), "{func:?} on {what}: {}", e.title);
+    assert!(!e.title.contains("resource lifetime"), "{func:?} on {what}: {}", e.title);
+    assert!(!e.title.contains("definite initialization"), "{func:?} on {what}: {}", e.title);
+}
+
 fn verify_target(p: &CompiledProgram, t: TargetOs) -> Result<(), golda::diag::Diagnostic> {
     golda::sir_verify::verify_target(p, t)
 }
 
-/// A well-typed call of `func`: a parameter of the FatPtr kind for the readers,
-/// two int literals for `FatPtrMake`.
-fn good(func: StdFn) -> CompiledProgram {
-    match func {
-        StdFn::FatPtrMake => program(vec![], func, vec![SirExpr::Int(1), SirExpr::Int(2)]),
-        _ => program(vec![slice_ty()], func, vec![SirExpr::Var(0)]),
-    }
+/// A well-typed call of a reader: a slice parameter (initialized on entry).
+fn good_reader(func: StdFn) -> CompiledProgram {
+    program(vec![slice_ty()], func, vec![SirExpr::Var(0)])
 }
 
 #[test]
-fn well_typed_calls_verify_for_every_member() {
-    for (name, func) in FAT {
-        let p = good(func);
-        verify(&p).unwrap_or_else(|e| panic!("{name}: well-typed call rejected: {} ({})", e.title, e.code));
+fn well_typed_readers_verify() {
+    // `FatPtrMake` is not in this list on purpose: its first operand must carry a resolved
+    // object descriptor (sir_lifetime: "fat-pointer packing lacks a resolved object
+    // descriptor"). Int literals never have one, so a schema-level positive for it is not
+    // expressible. Its positive coverage is the source-level execution test below.
+    for func in [StdFn::FatPtrRawPtr, StdFn::FatPtrRawLen] {
+        let p = good_reader(func);
+        verify(&p).unwrap_or_else(|e| panic!("{func:?}: well-typed call rejected: {} ({})", e.title, e.code));
     }
 }
 
@@ -123,7 +131,7 @@ fn fat_word_readers_reject_non_fat_operands() {
         for (what, p) in cases {
             let e = verify(&p).expect_err(&format!("{func:?} on {what} must be rejected"));
             assert_eq!(e.code, "E0901", "{func:?} on {what}: {}", e.title);
-            assert!(!e.title.contains("before definite initialization"), "{func:?} on {what}: {}", e.title);
+            assert_kind_rejection(&e, what, func);
         }
     }
 }
@@ -137,7 +145,7 @@ fn fat_ptr_make_rejects_non_int_operands() {
     for (what, p) in cases {
         let e = verify(&p).expect_err(&format!("FatPtrMake with {what} must be rejected"));
         assert_eq!(e.code, "E0901", "{what}: {}", e.title);
-        assert!(!e.title.contains("before definite initialization"), "{what}: {}", e.title);
+        assert_kind_rejection(&e, what, StdFn::FatPtrMake);
     }
 }
 
@@ -147,7 +155,11 @@ fn fat_members_are_not_cross_target_gaps() {
     // not report the named "is not implemented" E0902. Other gates may still apply.
     for target in [TargetOs::LinuxAarch64, TargetOs::LinuxRiscv64] {
         for (name, func) in FAT {
-            if let Err(e) = verify_target(&good(func), target) {
+            let p = match func {
+                StdFn::FatPtrMake => program(vec![], func, vec![SirExpr::Int(1), SirExpr::Int(2)]),
+                _ => good_reader(func),
+            };
+            if let Err(e) = verify_target(&p, target) {
                 assert!(!e.title.contains("is not implemented"), "{name} on {target:?}: {}", e.title);
             }
         }

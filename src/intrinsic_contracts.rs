@@ -1067,6 +1067,9 @@ mod str_slice_array_schema_tests {
         // AArch64 lowers SliceFromArray and SliceGet(8-byte); RISC-V lowers SliceGet(8-byte)
         // and SliceFromArray only with local array storage (checked at SIR level in tests).
         // Sret pair (P1 phase 5): arms exist in codegen_aarch64.rs and codegen_riscv64.rs.
+        // Fat family (P1 Fat slice): emitted on AArch64 (codegen_aarch64.rs, FatPtr* arms) and
+        // RISC-V (codegen_riscv64.rs, FatPtr* arms); marking them cross-target keeps the
+        // verifier's member gate silent, which is the behaviour they had before the schema.
         // SharedBorrow/SharedRead have no cross-target arm.
         for &func in ALL {
             let Some(s) = func.group_schema() else { continue };
@@ -1076,6 +1079,9 @@ mod str_slice_array_schema_tests {
                     | StdFn::SliceGet { elem_size: 8, .. }
                     | StdFn::SretBorrow
                     | StdFn::SretStore { .. }
+                    | StdFn::FatPtrRawPtr
+                    | StdFn::FatPtrRawLen
+                    | StdFn::FatPtrMake
             );
             assert_eq!(s.cross_target, expected, "{func:?}");
         }
