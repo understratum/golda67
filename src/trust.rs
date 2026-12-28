@@ -4542,200 +4542,599 @@ fn cf_verify_replace(before: &SirExpr, after: &SirExpr, path: &[CfPos], sub: &Si
     true
 }
 
-fn cf_root_of(stmt: &SirStmt) -> Option<(&SirExpr, Option<usize>)> {
+/// Enclosing-statement roots a witness window may substitute in
+/// (S15 extension: whole_prog roots alongside the superopt ones).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CfRootId {
+    Main,
+    IndexIdx,
+    IndexVal,
+}
+
+fn cf_roots(stmt: &SirStmt) -> Vec<(CfRootId, &SirExpr)> {
     match stmt {
-        SirStmt::Let { slot, init } => Some((init, Some(*slot))),
-        SirStmt::Assign { slot, val } => Some((val, Some(*slot))),
-        SirStmt::Return(Some(e)) => Some((e, None)),
-        SirStmt::If { cond, .. } => Some((cond, None)),
+        SirStmt::Let { init, .. } => vec![(CfRootId::Main, init)],
+        SirStmt::Assign { val, .. } => vec![(CfRootId::Main, val)],
+        SirStmt::Return(Some(e)) => vec![(CfRootId::Main, e)],
+        SirStmt::Expr(e) => vec![(CfRootId::Main, e)],
+        SirStmt::If { cond, .. } => vec![(CfRootId::Main, cond)],
+        SirStmt::IndexAssign { idx, val, .. } => {
+            vec![(CfRootId::IndexIdx, idx), (CfRootId::IndexVal, val)]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn cf_rebuild(stmt: &SirStmt, rid: CfRootId, new_root: SirExpr) -> Option<SirStmt> {
+    match stmt {
+        SirStmt::Let { slot, .. } if rid == CfRootId::Main => {
+            Some(SirStmt::Let { slot: *slot, init: new_root })
+        }
+        SirStmt::Assign { slot, .. } if rid == CfRootId::Main => {
+            Some(SirStmt::Assign { slot: *slot, val: new_root })
+        }
+        SirStmt::Return(_) if rid == CfRootId::Main => Some(SirStmt::Return(Some(new_root))),
+        SirStmt::Expr(_) if rid == CfRootId::Main => Some(SirStmt::Expr(new_root)),
+        SirStmt::If { then_body, else_body, .. } if rid == CfRootId::Main => {
+            Some(SirStmt::If { cond: new_root, then_body: then_body.clone(), else_body: else_body.clone() })
+        }
+        SirStmt::IndexAssign { base_slot, idx, val } if rid == CfRootId::IndexIdx => {
+            Some(SirStmt::IndexAssign { base_slot: *base_slot, idx: new_root, val: val.clone() })
+        }
+        SirStmt::IndexAssign { base_slot, idx, val } if rid == CfRootId::IndexVal => {
+            Some(SirStmt::IndexAssign { base_slot: *base_slot, idx: idx.clone(), val: new_root })
+        }
         _ => None,
     }
 }
 
-fn cf_stmt_with_root(stmt: &SirStmt, new_root: SirExpr) -> Option<SirStmt> {
+/// Slots the enclosing statement itself writes (freshness baseline:
+/// no prelude let may target them).
+fn cf_target_slots(stmt: &SirStmt) -> Vec<usize> {
     match stmt {
-        SirStmt::Let { slot, .. } => Some(SirStmt::Let { slot: *slot, init: new_root }),
-        SirStmt::Assign { slot, .. } => Some(SirStmt::Assign { slot: *slot, val: new_root }),
-        SirStmt::Return(_) => Some(SirStmt::Return(Some(new_root))),
-        SirStmt::If { then_body, else_body, .. } => Some(SirStmt::If {
-            cond: new_root,
-            then_body: then_body.clone(),
-            else_body: else_body.clone(),
-        }),
+        SirStmt::Let { slot, .. } | SirStmt::Assign { slot, .. } => vec![*slot],
+        SirStmt::IndexAssign { base_slot, .. } => vec![*base_slot],
+        _ => Vec::new(),
+    }
+}
+
+/// Cost mirror of whole_prog `expr_cost_nodes` (independent
+/// recount; the registry's numbers are never trusted).
+fn cf_expr_cost(e: &SirExpr) -> usize {
+    match e {
+        SirExpr::Int(_) | SirExpr::FloatBits(_) | SirExpr::Bool(_) | SirExpr::Var(_) => 1,
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a) => 1 + cf_expr_cost(a),
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => 1 + cf_expr_cost(lhs) + cf_expr_cost(rhs),
+        SirExpr::Fma { a, b, c }
+        | SirExpr::Clamp(a, b, c)
+        | SirExpr::Select { cond: a, then_val: b, else_val: c } => {
+            1 + cf_expr_cost(a) + cf_expr_cost(b) + cf_expr_cost(c)
+        }
+        SirExpr::Lea { base, index, .. } => {
+            1 + base.as_ref().map_or(0, |b| cf_expr_cost(b)) + cf_expr_cost(index)
+        }
+        _ => 100,
+    }
+}
+
+/// Speculatability mirror of whole_prog
+/// `is_speculatable_select_arm` (used by the terminal-ret
+/// If->Select synthesis the expr registry performs).
+fn cf_speculatable(e: &SirExpr) -> bool {
+    match e {
+        SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::Var(_) => true,
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a) => cf_speculatable(a),
+        SirExpr::Binary { op, lhs, rhs, .. } => {
+            if matches!(op, BinOp::Div | BinOp::Rem | BinOp::SafeDiv)
+                && !matches!(rhs.as_ref(), SirExpr::Int(k) if *k != 0)
+            {
+                return false;
+            }
+            cf_speculatable(lhs) && cf_speculatable(rhs)
+        }
+        SirExpr::AndNot(a, b)
+        | SirExpr::Min(a, b)
+        | SirExpr::Max(a, b)
+        | SirExpr::Rotl(a, b)
+        | SirExpr::Rotr(a, b) => cf_speculatable(a) && cf_speculatable(b),
+        SirExpr::Clamp(a, b, c)
+        | SirExpr::Select { cond: a, then_val: b, else_val: c } => {
+            cf_speculatable(a) && cf_speculatable(b) && cf_speculatable(c)
+        }
+        SirExpr::Lea { base, index, .. } => {
+            base.as_ref().is_none_or(|b| cf_speculatable(b)) && cf_speculatable(index)
+        }
+        _ => false,
+    }
+}
+
+/// Terminal return expression of a snapshot, mirroring the
+/// registry extraction (Return, or the speculatable If->Select
+/// synthesis on scalar return types).
+fn cf_terminal_expr(snap: &SirFunc) -> Option<SirExpr> {
+    match snap.body.last()? {
+        SirStmt::Return(Some(e)) => Some(e.clone()),
+        SirStmt::If { cond, then_body, else_body }
+            if matches!(
+                snap.ret_ty,
+                Type::Int(_) | Type::BitInt { .. } | Type::Bool | Type::Enum(_)
+            ) && then_body.len() == 1
+                && else_body.len() == 1 =>
+        {
+            if let (SirStmt::Return(Some(t)), SirStmt::Return(Some(e))) =
+                (&then_body[0], &else_body[0])
+            {
+                if cf_speculatable(t) && cf_speculatable(e) {
+                    return Some(SirExpr::Select {
+                        cond: Box::new(cond.clone()),
+                        then_val: Box::new(t.clone()),
+                        else_val: Box::new(e.clone()),
+                    });
+                }
+            }
+            None
+        }
         _ => None,
     }
+}
+
+/// Snapshot-side registry exclusions the checker re-derives for
+/// the whole_prog interpretations (async, purity, shared
+/// addresses, multi-qword parameters).
+fn cf_wp_snapshot_ok(snap: &SirFunc) -> bool {
+    if snap.is_async || !snap.is_pure {
+        return false;
+    }
+    if crate::sir_verify::has_shared_addresses(snap) {
+        return false;
+    }
+    if snap.params.iter().any(|(_, ty, _)| ty.qword_size(&[]) > 1) {
+        return false;
+    }
+    true
+}
+
+/// Checker-side complete substitution for the whole_prog paths:
+/// `Var` reads are replaced from the map everywhere (including
+/// forms the site's subst leaves untouched — divergence denies);
+/// slot-typed fields that reference a substituted slot cannot be
+/// expressed as an expression substitution and fail the attempt.
+fn cf_subst_complete(
+    e: &SirExpr,
+    map: &std::collections::HashMap<usize, SirExpr>,
+) -> Option<SirExpr> {
+    let r = |x: &SirExpr| cf_subst_complete(x, map);
+    let rb = |x: &Box<SirExpr>| cf_subst_complete(x, map).map(Box::new);
+    let slot_field = |s: &usize| -> Option<usize> {
+        if map.contains_key(s) { None } else { Some(*s) }
+    };
+    let out = match e {
+        SirExpr::Var(s) => map.get(s).cloned().unwrap_or(SirExpr::Var(*s)),
+        SirExpr::Int(_) | SirExpr::FloatBits(_) | SirExpr::Bool(_) | SirExpr::StrId(_) => e.clone(),
+        SirExpr::Unary { op, expr } => SirExpr::Unary { op: *op, expr: rb(expr)? },
+        SirExpr::Binary { op, lhs, rhs, lhs_iv, rhs_iv } => SirExpr::Binary {
+            op: *op, lhs: rb(lhs)?, rhs: rb(rhs)?, lhs_iv: *lhs_iv, rhs_iv: *rhs_iv,
+        },
+        SirExpr::FloatBin { op, lhs, rhs, fast_math } => SirExpr::FloatBin {
+            op: *op, lhs: rb(lhs)?, rhs: rb(rhs)?, fast_math: *fast_math,
+        },
+        SirExpr::Fma { a, b, c } => SirExpr::Fma { a: rb(a)?, b: rb(b)?, c: rb(c)? },
+        SirExpr::RuntimeDivMagic { dividend, divisor, mul_slot, shift_slot } => {
+            SirExpr::RuntimeDivMagic {
+                dividend: rb(dividend)?, divisor: rb(divisor)?,
+                mul_slot: slot_field(mul_slot)?, shift_slot: slot_field(shift_slot)?,
+            }
+        }
+        SirExpr::Popcnt(x) => SirExpr::Popcnt(rb(x)?),
+        SirExpr::Tzcnt(x) => SirExpr::Tzcnt(rb(x)?),
+        SirExpr::Lzcnt(x) => SirExpr::Lzcnt(rb(x)?),
+        SirExpr::Bswap(x) => SirExpr::Bswap(rb(x)?),
+        SirExpr::Blsr(x) => SirExpr::Blsr(rb(x)?),
+        SirExpr::Blsi(x) => SirExpr::Blsi(rb(x)?),
+        SirExpr::Abs(x) => SirExpr::Abs(rb(x)?),
+        SirExpr::Rotl(a, b) => SirExpr::Rotl(rb(a)?, rb(b)?),
+        SirExpr::Rotr(a, b) => SirExpr::Rotr(rb(a)?, rb(b)?),
+        SirExpr::Min(a, b) => SirExpr::Min(rb(a)?, rb(b)?),
+        SirExpr::Max(a, b) => SirExpr::Max(rb(a)?, rb(b)?),
+        SirExpr::Clamp(a, b, c) => SirExpr::Clamp(rb(a)?, rb(b)?, rb(c)?),
+        SirExpr::AndNot(a, b) => SirExpr::AndNot(rb(a)?, rb(b)?),
+        SirExpr::Select { cond, then_val, else_val } => SirExpr::Select {
+            cond: rb(cond)?, then_val: rb(then_val)?, else_val: rb(else_val)?,
+        },
+        SirExpr::ClosedFormLinearSum { start, end, coeff_a, coeff_b } => {
+            SirExpr::ClosedFormLinearSum {
+                start: rb(start)?, end: rb(end)?, coeff_a: *coeff_a, coeff_b: *coeff_b,
+            }
+        }
+        SirExpr::ClosedFormSquareSum { end } => SirExpr::ClosedFormSquareSum { end: rb(end)? },
+        SirExpr::ClosedFormXorZeroToN { end } => SirExpr::ClosedFormXorZeroToN { end: rb(end)? },
+        SirExpr::Lea { base, index, scale, disp } => SirExpr::Lea {
+            base: match base { Some(b) => Some(rb(b)?), None => None }, index: rb(index)?,
+            scale: *scale, disp: *disp,
+        },
+        SirExpr::ArrayLit { slot, elems } => SirExpr::ArrayLit {
+            slot: slot_field(slot)?,
+            elems: elems.iter().map(r).collect::<Option<Vec<_>>>()?,
+        },
+        SirExpr::ArrayRepeat { slot, val, len } => SirExpr::ArrayRepeat {
+            slot: slot_field(slot)?, val: rb(val)?, len: *len,
+        },
+        SirExpr::Index { base_slot, idx, elem_size } => SirExpr::Index {
+            base_slot: slot_field(base_slot)?, idx: rb(idx)?, elem_size: *elem_size,
+        },
+        SirExpr::SafeGetOr { base_slot, len, idx, fallback } => SirExpr::SafeGetOr {
+            base_slot: slot_field(base_slot)?, len: *len, idx: rb(idx)?, fallback: rb(fallback)?,
+        },
+        SirExpr::StructLit { slot, fields } => SirExpr::StructLit {
+            slot: slot_field(slot)?,
+            fields: fields.iter().map(r).collect::<Option<Vec<_>>>()?,
+        },
+        SirExpr::FieldLoad { base_slot, offset_slots } => SirExpr::FieldLoad {
+            base_slot: slot_field(base_slot)?, offset_slots: *offset_slots,
+        },
+        SirExpr::Call { func_name, args } => SirExpr::Call {
+            func_name: func_name.clone(),
+            args: args.iter().map(r).collect::<Option<Vec<_>>>()?,
+        },
+        SirExpr::StdCall { func, args } => SirExpr::StdCall {
+            func: *func,
+            args: args.iter().map(r).collect::<Option<Vec<_>>>()?,
+        },
+        SirExpr::ParReduce { iter_slot, start, end, init, op, body_expr } => {
+            SirExpr::ParReduce {
+                iter_slot: slot_field(iter_slot)?, start: rb(start)?, end: rb(end)?,
+                init: rb(init)?, op: *op, body_expr: rb(body_expr)?,
+            }
+        }
+        SirExpr::Await { future_slot } => {
+            SirExpr::Await { future_slot: slot_field(future_slot)? }
+        }
+    };
+    Some(out)
+}
+
+fn cf_is_trivial_arg(arg: &SirExpr) -> bool {
+    matches!(
+        arg,
+        SirExpr::Int(_) | SirExpr::Bool(_) | SirExpr::FloatBits(_) | SirExpr::Var(_)
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CfTry {
+    Ok,
+    Fail,
+    Dropped(WitnessDeny),
+}
+
+fn cf_fresh_ok(
+    seg_targets: &[usize],
+    forbidden: &std::collections::HashSet<usize>,
+) -> bool {
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for t in seg_targets {
+        if !seen.insert(*t) || forbidden.contains(t) {
+            return false;
+        }
+    }
+    true
+}
+
+fn cf_seg_targets(seg: &[SirStmt]) -> Option<Vec<usize>> {
+    let mut v = Vec::with_capacity(seg.len());
+    for st in seg {
+        match st {
+            SirStmt::Let { slot, .. } => v.push(*slot),
+            _ => return None,
+        }
+    }
+    Some(v)
+}
+
+fn cf_seg_init(seg: &[SirStmt], i: usize) -> Option<&SirExpr> {
+    match seg.get(i)? {
+        SirStmt::Let { init, .. } => Some(init),
+        _ => None,
+    }
+}
+
+/// Position obligation shared by all interpretations: at a
+/// non-strict occurrence every prelude let's initializer evaluates
+/// ahead of the enclosing statement, so each must be `droppable`.
+fn cf_droppable_gate(seg: &[SirStmt], strict: bool) -> CfTry {
+    if strict {
+        return CfTry::Ok;
+    }
+    for st in seg {
+        if let SirStmt::Let { init, .. } = st {
+            if let Err(d) = droppable(init) {
+                return CfTry::Dropped(d);
+            }
+        }
+    }
+    CfTry::Ok
+}
+
+/// Superopt-kernel interpretation (S14-era site shape, unchanged
+/// logic generalized over the new roots).
+fn cf_try_superopt(
+    snap: &SirFunc,
+    args: &[SirExpr],
+    seg: &[SirStmt],
+    seg_targets: &[usize],
+    target_slots: &[usize],
+) -> Result<SirExpr, CfTry> {
+    if !cf_is_inlineable_kernel(snap) {
+        return Err(CfTry::Fail);
+    }
+    if args.len() != snap.params.len() {
+        return Err(CfTry::Fail);
+    }
+    let last_idx = snap.body.len() - 1;
+    let SirStmt::Return(Some(ret_e)) = &snap.body[last_idx] else {
+        return Err(CfTry::Fail);
+    };
+    let mut slot_map: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    let mut alias_slots: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut cursor = 0usize;
+    for (idx, loc) in snap.locals.iter().enumerate() {
+        let Some(p_pos) = snap.params.iter().position(|(_, _, ps)| *ps == idx) else {
+            continue;
+        };
+        let arg = &args[p_pos];
+        if loc.qword_count == 1 {
+            if let SirExpr::Var(v) = arg {
+                slot_map.insert(idx, *v);
+                alias_slots.insert(*v);
+                continue;
+            }
+        }
+        let Some(init) = cf_seg_init(seg, cursor) else {
+            return Err(CfTry::Fail);
+        };
+        if !expr_eq(init, arg) {
+            return Err(CfTry::Fail);
+        }
+        slot_map.insert(idx, seg_targets[cursor]);
+        cursor += 1;
+    }
+    let param_seg_end = cursor;
+    for st in &snap.body[..last_idx] {
+        let SirStmt::Let { slot: cs, .. } = st else {
+            return Err(CfTry::Fail);
+        };
+        let Some(&_t) = seg_targets.get(cursor) else {
+            return Err(CfTry::Fail);
+        };
+        slot_map.insert(*cs, seg_targets[cursor]);
+        cursor += 1;
+    }
+    if cursor != seg.len() {
+        return Err(CfTry::Fail);
+    }
+    let mut forbidden = alias_slots;
+    forbidden.extend(target_slots.iter().copied());
+    if !cf_fresh_ok(seg_targets, &forbidden) {
+        return Err(CfTry::Fail);
+    }
+    for (i, st) in snap.body[..last_idx].iter().enumerate() {
+        let SirStmt::Let { init, .. } = st else {
+            return Err(CfTry::Fail);
+        };
+        let Some(seg_init) = cf_seg_init(seg, param_seg_end + i) else {
+            return Err(CfTry::Fail);
+        };
+        let mut expected = cf_remap_expr(init, &slot_map);
+        match &mut expected {
+            SirExpr::ArrayLit { slot: s, .. }
+            | SirExpr::ArrayRepeat { slot: s, .. }
+            | SirExpr::StructLit { slot: s, .. } => *s = seg_targets[param_seg_end + i],
+            _ => {}
+        }
+        if !expr_eq(&expected, seg_init) {
+            return Err(CfTry::Fail);
+        }
+    }
+    Ok(cf_remap_expr(ret_e, &slot_map))
+}
+
+/// Shared whole_prog argument segmentation (params order):
+/// trivial args substitute directly, others materialize into
+/// prelude lets in order. Returns (subst map, seg consumed,
+/// trivial Var slots directly substituted).
+fn cf_wp_segment_args(
+    snap: &SirFunc,
+    args: &[SirExpr],
+    seg: &[SirStmt],
+    seg_targets: &[usize],
+) -> Option<(std::collections::HashMap<usize, SirExpr>, usize, std::collections::HashSet<usize>)> {
+    let mut subst: std::collections::HashMap<usize, SirExpr> = std::collections::HashMap::new();
+    let mut trivial_vars: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut cursor = 0usize;
+    // Params in registry (params-vec) order.
+    let pslots: Vec<usize> = snap.params.iter().map(|(_, _, s)| *s).collect();
+    for (p, ps) in pslots.iter().enumerate() {
+        let arg = &args[p];
+        if cf_is_trivial_arg(arg) {
+            if let SirExpr::Var(v) = arg {
+                trivial_vars.insert(*v);
+            }
+            subst.insert(*ps, arg.clone());
+        } else {
+            let init = cf_seg_init(seg, cursor)?;
+            if !expr_eq(init, arg) {
+                return None;
+            }
+            subst.insert(*ps, SirExpr::Var(seg_targets[cursor]));
+            cursor += 1;
+        }
+    }
+    Some((subst, cursor, trivial_vars))
+}
+
+/// whole_prog expr-registry interpretation: single-stmt body,
+/// terminal expr cost <= 28 (recounted), arg materialization only.
+fn cf_try_wp_expr(
+    snap: &SirFunc,
+    args: &[SirExpr],
+    seg: &[SirStmt],
+    seg_targets: &[usize],
+    target_slots: &[usize],
+) -> Result<SirExpr, CfTry> {
+    if !cf_wp_snapshot_ok(snap) || snap.body.len() != 1 {
+        return Err(CfTry::Fail);
+    }
+    let Some(body_e) = cf_terminal_expr(snap) else {
+        return Err(CfTry::Fail);
+    };
+    if cf_expr_cost(&body_e) > 28 || args.len() != snap.params.len() {
+        return Err(CfTry::Fail);
+    }
+    let Some((subst, consumed, trivial_vars)) = cf_wp_segment_args(snap, args, seg, seg_targets)
+    else {
+        return Err(CfTry::Fail);
+    };
+    if consumed != seg.len() {
+        return Err(CfTry::Fail);
+    }
+    let mut forbidden = trivial_vars;
+    forbidden.extend(target_slots.iter().copied());
+    if !cf_fresh_ok(seg_targets, &forbidden) {
+        return Err(CfTry::Fail);
+    }
+    cf_subst_complete(&body_e, &subst).ok_or(CfTry::Fail)
+}
+
+/// whole_prog block-registry interpretation: 2..=6 stmts, Lets
+/// only (qword==1, cost<=18), terminal expr cost<=24, sequential
+/// substitution mirroring the site's growing slot map.
+fn cf_try_wp_block(
+    snap: &SirFunc,
+    args: &[SirExpr],
+    seg: &[SirStmt],
+    seg_targets: &[usize],
+    target_slots: &[usize],
+) -> Result<SirExpr, CfTry> {
+    if !cf_wp_snapshot_ok(snap) || !(2..=6).contains(&snap.body.len()) {
+        return Err(CfTry::Fail);
+    }
+    let last_idx = snap.body.len() - 1;
+    for st in &snap.body[..last_idx] {
+        let SirStmt::Let { slot, init } = st else {
+            return Err(CfTry::Fail);
+        };
+        let Some(loc) = snap.locals.get(*slot) else {
+            return Err(CfTry::Fail);
+        };
+        if loc.qword_count != 1 || cf_expr_cost(init) > 18 {
+            return Err(CfTry::Fail);
+        }
+    }
+    let Some(ret_e) = cf_terminal_expr(snap) else {
+        return Err(CfTry::Fail);
+    };
+    if cf_expr_cost(&ret_e) > 24 || args.len() != snap.params.len() {
+        return Err(CfTry::Fail);
+    }
+    let Some((mut subst, mut cursor, trivial_vars)) =
+        cf_wp_segment_args(snap, args, seg, seg_targets)
+    else {
+        return Err(CfTry::Fail);
+    };
+    for st in &snap.body[..last_idx] {
+        let SirStmt::Let { slot, init } = st else {
+            return Err(CfTry::Fail);
+        };
+        let Some(seg_init) = cf_seg_init(seg, cursor) else {
+            return Err(CfTry::Fail);
+        };
+        let expected = cf_subst_complete(init, &subst).ok_or(CfTry::Fail)?;
+        if !expr_eq(&expected, seg_init) {
+            return Err(CfTry::Fail);
+        }
+        subst.insert(*slot, SirExpr::Var(seg_targets[cursor]));
+        cursor += 1;
+    }
+    if cursor != seg.len() {
+        return Err(CfTry::Fail);
+    }
+    let mut forbidden = trivial_vars;
+    forbidden.extend(target_slots.iter().copied());
+    if !cf_fresh_ok(seg_targets, &forbidden) {
+        return Err(CfTry::Fail);
+    }
+    cf_subst_complete(&ret_e, &subst).ok_or(CfTry::Fail)
 }
 
 fn check_inline_expansion(w: &StmtWitness, _func: &SirFunc) -> WitnessVerdict {
     if w.before.len() != 1 || w.after.is_empty() {
         return deny(WD::PatternMismatch);
     }
-    let Some(callee) = w.callee.as_deref() else {
+    let Some(snap) = w.callee.as_deref() else {
         return deny(WD::PatternMismatch);
     };
-    if !cf_is_inlineable_kernel(callee) {
-        return deny(WD::PatternMismatch);
-    }
-    let (before_root, before_target) = match cf_root_of(&w.before[0]) {
-        Some(x) => x,
-        None => return deny(WD::PatternMismatch),
-    };
+    let before_stmt = &w.before[0];
     let after_last = &w.after[w.after.len() - 1];
-    let (after_root, after_target) = match cf_root_of(after_last) {
-        Some(x) => x,
-        None => return deny(WD::PatternMismatch),
-    };
-    // Same enclosing shape: same optional target slot (Let/Assign
-    // slot; None for Return/If), and the rebuilt statement must
-    // match the witness's final statement exactly.
-    let root_tag = |s: &SirStmt| std::mem::discriminant(s);
-    if root_tag(&w.before[0]) != root_tag(after_last) || before_target != after_target {
-        // If-then/else bodies ride along in the rebuilt compare.
+    if std::mem::discriminant(before_stmt) != std::mem::discriminant(after_last) {
         return deny(WD::PatternMismatch);
     }
     let seg = &w.after[..w.after.len() - 1];
-    let mut seg_targets: Vec<usize> = Vec::with_capacity(seg.len());
-    for st in seg {
-        match st {
-            SirStmt::Let { slot, .. } => seg_targets.push(*slot),
-            _ => return deny(WD::PatternMismatch),
-        }
-    }
-    let last_idx = callee.body.len() - 1;
-    let SirStmt::Return(Some(ret_e)) = &callee.body[last_idx] else {
+    let Some(seg_targets) = cf_seg_targets(seg) else {
         return deny(WD::PatternMismatch);
     };
-    // Enumerate every occurrence of the callee name in the before
-    // root; the witnessed expansion is the one whose segmentation
-    // and substitution fully verify.
-    let mut occurrences: Vec<(Vec<CfPos>, bool, Vec<SirExpr>)> = Vec::new();
-    cf_walk_calls(before_root, &callee.name, &mut Vec::new(), 0, false, &mut occurrences);
+    let target_slots = cf_target_slots(before_stmt);
     let mut droppable_failure: Option<WitnessDeny> = None;
-    for (path, strict, args) in &occurrences {
-        if args.len() != callee.params.len() {
-            continue;
-        }
-        // Segmentation pass 1: params in callee-locals order.
-        let mut slot_map: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-        let mut alias_slots: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        let mut materialized: Vec<SirExpr> = Vec::new();
-        let mut cursor = 0usize;
-        let mut ok = true;
-        for (idx, loc) in callee.locals.iter().enumerate() {
-            let Some(p_pos) = callee.params.iter().position(|(_, _, ps)| *ps == idx) else {
-                continue;
-            };
-            let arg = &args[p_pos];
-            if loc.qword_count == 1 {
-                if let SirExpr::Var(v) = arg {
-                    slot_map.insert(idx, *v);
-                    alias_slots.insert(*v);
-                    continue;
-                }
-            }
-            let Some(SirStmt::Let { slot: tslot, init }) = seg.get(cursor) else {
-                ok = false; break;
-            };
-            if !expr_eq(init, arg) {
-                ok = false; break;
-            }
-            slot_map.insert(idx, *tslot);
-            materialized.push(arg.clone());
-            cursor += 1;
-        }
-        if !ok {
-            continue;
-        }
-        let param_seg_end = cursor;
-        // Pass 2: body lets in body order fix the remaining map.
-        for st in &callee.body[..last_idx] {
-            let SirStmt::Let { slot: cs, .. } = st else { ok = false; break };
-            let Some(SirStmt::Let { slot: tslot, .. }) = seg.get(cursor) else {
-                ok = false; break;
-            };
-            slot_map.insert(*cs, *tslot);
-            cursor += 1;
-        }
-        if !ok || cursor != seg.len() {
-            continue;
-        }
-        // Freshness: prefix targets pairwise distinct, never an
-        // aliased caller (param) slot, never the statement target.
-        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        let mut fresh_ok = true;
-        for t in &seg_targets {
-            if !seen.insert(*t) || alias_slots.contains(t) {
-                fresh_ok = false; break;
-            }
-            if let Some(tgt) = before_target {
-                if *t == tgt { fresh_ok = false; break; }
-            }
-        }
-        if !fresh_ok {
-            continue;
-        }
-        // Body-let initializers must equal the remapped callee
-        // initializers (including the site's top-level ArrayLit /
-        // ArrayRepeat / StructLit slot fix to the let's target).
-        let mut bodies_ok = true;
-        for (i, st) in callee.body[..last_idx].iter().enumerate() {
-            let SirStmt::Let { slot: _cs, init } = st else { bodies_ok = false; break };
-            let seg_init = match &seg[param_seg_end + i] {
-                SirStmt::Let { slot: tslot, init: si } => {
-                    let mut expected = cf_remap_expr(init, &slot_map);
-                    match &mut expected {
-                        SirExpr::ArrayLit { slot: s, .. }
-                        | SirExpr::ArrayRepeat { slot: s, .. }
-                        | SirExpr::StructLit { slot: s, .. } => *s = *tslot,
-                        _ => {}
-                    }
-                    if !expr_eq(&expected, si) { bodies_ok = false; }
-                    si
-                }
-                _ => { bodies_ok = false; break }
-            };
-            let _ = seg_init;
-            if !bodies_ok { break; }
-        }
-        if !bodies_ok {
-            continue;
-        }
-        // Substitution equality over the whole enclosing statement.
-        let sub = cf_remap_expr(ret_e, &slot_map);
-        // Rebuild the expected after-root by replacing at the path:
-        // verified by walking before/after in lockstep.
-        if !cf_verify_replace(before_root, after_root, path, &sub) {
-            continue;
-        }
-        // Final statement: rebuilt-from-before with verified root.
-        // after_root already equals before_root-with-substitution;
-        // require the final stmt to carry exactly that root and
-        // the before stmt's other fields (slot/bodies).
-        let Some(rebuilt) = cf_stmt_with_root(&w.before[0], after_root.clone()) else {
+    for (rid, before_root) in cf_roots(before_stmt) {
+        let Some((_, after_root)) =
+            cf_roots(after_last).into_iter().find(|(r, _)| *r == rid)
+        else {
             continue;
         };
-        if rebuilt != *after_last {
-            continue;
-        }
-        // Position obligation: non-strict expansions require every
-        // materialized arg droppable (evaluated unconditionally
-        // ahead of the statement, exactly once — the seg Let above).
-        if !strict {
-            let mut dropped: Option<WitnessDeny> = None;
-            for arg in &materialized {
-                if let Err(d) = droppable(arg) {
-                    dropped = Some(d);
-                    break;
+        let mut occurrences: Vec<(Vec<CfPos>, bool, Vec<SirExpr>)> = Vec::new();
+        cf_walk_calls(before_root, &snap.name, &mut Vec::new(), 0, false, &mut occurrences);
+        for (path, strict, args) in &occurrences {
+            let tries: [Result<SirExpr, CfTry>; 3] = [
+                cf_try_superopt(snap, args, seg, &seg_targets, &target_slots),
+                cf_try_wp_expr(snap, args, seg, &seg_targets, &target_slots),
+                cf_try_wp_block(snap, args, seg, &seg_targets, &target_slots),
+            ];
+            for sub_res in &tries {
+                let Ok(sub) = sub_res else { continue };
+                if !cf_verify_replace(before_root, after_root, path, sub) {
+                    continue;
+                }
+                let Some(rebuilt) = cf_rebuild(before_stmt, rid, after_root.clone()) else {
+                    continue;
+                };
+                if rebuilt != *after_last {
+                    continue;
+                }
+                match cf_droppable_gate(seg, *strict) {
+                    CfTry::Ok => return WV::Accept,
+                    CfTry::Dropped(d) => {
+                        if droppable_failure.is_none() {
+                            droppable_failure = Some(d);
+                        }
+                    }
+                    CfTry::Fail => {}
                 }
             }
-            if let Some(d) = dropped {
-                if droppable_failure.is_none() {
-                    droppable_failure = Some(d);
-                }
-                continue;
-            }
         }
-        return WV::Accept;
     }
     match droppable_failure {
         Some(d) => deny(d),
