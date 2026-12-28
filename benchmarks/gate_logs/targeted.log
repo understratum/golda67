@@ -31,6 +31,151 @@ warning: unused variable: `a`
      |                                                   ^ help: if this is intentional, prefix it with an underscore: `_a`
 
 warning: `golda` (lib) generated 5 warnings (run `cargo fix --lib -p golda` to apply 5 suggestions)
+warning: unused import: `validate_translation_equivalence`
+  --> src/main.rs:16:68
+   |
+16 |     prove_peephole_identities_exhaustive, run_differential_fuzzer, validate_translation_equivalence,
+   |                                                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused imports: `compile_file_with_options` and `compile_source_with_options`
+  --> src/main.rs:20:75
+   |
+20 |     compile_file_to_path_with_options, compile_file_to_path_with_symbols, compile_file_with_options,
+   |                                                                           ^^^^^^^^^^^^^^^^^^^^^^^^^
+21 |     compile_source_with_options, compile_tests_file_to_path, disassemble_file,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `golda` (bin "golda") generated 2 warnings (run `cargo fix --bin "golda" -p golda` to apply 2 suggestions)
+   Compiling golda v1.0.0 (/home/runner/work/golda67/golda67)
+    Finished `release` profile [optimized] target(s) in 32.30s
+     Running tests/fat_ptr_schema_tests.rs (target/release/build/golda/f1ae0b5689a1d8aa/out/fat_ptr_schema_tests-f1ae0b5689a1d8aa)
+
+running 7 tests
+test fat_ptr_make_rejects_non_int_operands ... ok
+test both_fat_word_readers_accept_str_and_slice_operands ... ok
+test fat_members_are_not_cross_target_gaps ... ok
+test fat_word_readers_reject_non_fat_operands ... ok
+test well_typed_calls_verify_for_every_member ... FAILED
+test wrong_arity_is_rejected_for_every_member ... ok
+test fat_pointer_programs_execute_on_x86_64 ... ok
+
+failures:
+
+---- well_typed_calls_verify_for_every_member stdout ----
+
+thread 'well_typed_calls_verify_for_every_member' (2540) panicked at tests/fat_ptr_schema_tests.rs:86:39:
+FatPtrMake: well-typed call rejected: resource lifetime in `main`: fat-pointer packing lacks a resolved object descriptor (E0901)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    well_typed_calls_verify_for_every_member
+
+test result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--test fat_ptr_schema_tests`
+TARGET_fat_ptr_schema_tests_RC=101
+warning: unused variable: `b`
+    --> src/trust.rs:1881:57
+     |
+1881 |             bin_parts(inner, BinOp::BitXor).filter(|(a, b)| expr_eq(a, r)).map(|(a, b)| (b, a))
+     |                                                         ^ help: if this is intentional, prefix it with an underscore: `_b`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `a`
+    --> src/trust.rs:1878:54
+     |
+1878 |             bin_parts(inner, BinOp::BitXor).filter(|(a, b)| expr_eq(b, r)).map(|(a, b)| (a, b))
+     |                                                      ^ help: if this is intentional, prefix it with an underscore: `_a`
+
+warning: unused variable: `b`
+    --> src/trust.rs:1875:54
+     |
+1875 |             bin_parts(inner, BinOp::Add).filter(|(a, b)| expr_eq(a, r)).map(|(a, b)| (b, a))
+     |                                                      ^ help: if this is intentional, prefix it with an underscore: `_b`
+
+warning: unused variable: `a`
+    --> src/trust.rs:1872:51
+     |
+1872 |             bin_parts(inner, BinOp::Add).filter(|(a, b)| expr_eq(b, r)).map(|(a, b)| (a, b))
+     |                                                   ^ help: if this is intentional, prefix it with an underscore: `_a`
+
+warning: unused variable: `a`
+    --> src/trust.rs:1869:51
+     |
+1869 |             bin_parts(inner, BinOp::Sub).filter(|(a, b)| expr_eq(b, r)).map(|(a, b)| (a, b))
+     |                                                   ^ help: if this is intentional, prefix it with an underscore: `_a`
+
+warning: `golda` (lib) generated 5 warnings (run `cargo fix --lib -p golda` to apply 5 suggestions)
+warning: unused import: `validate_translation_equivalence`
+  --> src/main.rs:16:68
+   |
+16 |     prove_peephole_identities_exhaustive, run_differential_fuzzer, validate_translation_equivalence,
+   |                                                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused imports: `compile_file_with_options` and `compile_source_with_options`
+  --> src/main.rs:20:75
+   |
+20 |     compile_file_to_path_with_options, compile_file_to_path_with_symbols, compile_file_with_options,
+   |                                                                           ^^^^^^^^^^^^^^^^^^^^^^^^^
+21 |     compile_source_with_options, compile_tests_file_to_path, disassemble_file,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `golda` (bin "golda") generated 2 warnings (run `cargo fix --bin "golda" -p golda` to apply 2 suggestions)
+   Compiling golda v1.0.0 (/home/runner/work/golda67/golda67)
+    Finished `release` profile [optimized] target(s) in 31.48s
+     Running tests/sret_ref_schema_tests.rs (target/release/build/golda/32ba364e2f4202b9/out/sret_ref_schema_tests-32ba364e2f4202b9)
+
+running 7 tests
+test shared_read_rejects_non_reference_operand ... ok
+test shared_borrow_then_read_verifies_for_each_kind ... ok
+test ref_pair_is_explicit_e0902_on_cross_targets ... ok
+test sret_store_rejects_non_sret_target ... ok
+test sret_pair_passes_the_member_gate_on_cross_targets ... ok
+test wrong_arity_is_rejected_for_every_member ... ok
+test group_members_execute_on_x86_64 ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+TARGET_sret_ref_schema_tests_RC=0
+warning: unused variable: `b`
+    --> src/trust.rs:1881:57
+     |
+1881 |             bin_parts(inner, BinOp::BitXor).filter(|(a, b)| expr_eq(a, r)).map(|(a, b)| (b, a))
+     |                                                         ^ help: if this is intentional, prefix it with an underscore: `_b`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `a`
+    --> src/trust.rs:1878:54
+     |
+1878 |             bin_parts(inner, BinOp::BitXor).filter(|(a, b)| expr_eq(b, r)).map(|(a, b)| (a, b))
+     |                                                      ^ help: if this is intentional, prefix it with an underscore: `_a`
+
+warning: unused variable: `b`
+    --> src/trust.rs:1875:54
+     |
+1875 |             bin_parts(inner, BinOp::Add).filter(|(a, b)| expr_eq(a, r)).map(|(a, b)| (b, a))
+     |                                                      ^ help: if this is intentional, prefix it with an underscore: `_b`
+
+warning: unused variable: `a`
+    --> src/trust.rs:1872:51
+     |
+1872 |             bin_parts(inner, BinOp::Add).filter(|(a, b)| expr_eq(b, r)).map(|(a, b)| (a, b))
+     |                                                   ^ help: if this is intentional, prefix it with an underscore: `_a`
+
+warning: unused variable: `a`
+    --> src/trust.rs:1869:51
+     |
+1869 |             bin_parts(inner, BinOp::Sub).filter(|(a, b)| expr_eq(b, r)).map(|(a, b)| (a, b))
+     |                                                   ^ help: if this is intentional, prefix it with an underscore: `_a`
+
+warning: `golda` (lib) generated 5 warnings (run `cargo fix --lib -p golda` to apply 5 suggestions)
    Compiling golda v1.0.0 (/home/runner/work/golda67/golda67)
 warning: unused import: `validate_translation_equivalence`
   --> src/main.rs:16:68
@@ -49,36 +194,88 @@ warning: unused imports: `compile_file_with_options` and `compile_source_with_op
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 warning: `golda` (bin "golda") generated 2 warnings (run `cargo fix --bin "golda" -p golda` to apply 2 suggestions)
-    Finished `release` profile [optimized] target(s) in 42.26s
-     Running tests/fat_ptr_schema_tests.rs (target/release/build/golda/f1ae0b5689a1d8aa/out/fat_ptr_schema_tests-f1ae0b5689a1d8aa)
+    Finished `release` profile [optimized] target(s) in 28.99s
+     Running tests/argkind_hardening_tests.rs (target/release/build/golda/7c5dc0aefddfc95d/out/argkind_hardening_tests-7c5dc0aefddfc95d)
 
 running 7 tests
-test fat_ptr_make_rejects_non_int_operands ... ok
-test both_fat_word_readers_accept_str_and_slice_operands ... FAILED
-test fat_members_are_not_cross_target_gaps ... ok
-test well_typed_calls_verify_for_every_member ... FAILED
-test fat_word_readers_reject_non_fat_operands ... ok
-test wrong_arity_is_rejected_for_every_member ... ok
-test fat_pointer_programs_execute_on_x86_64 ... ok
+test arg_kinds_match_the_frontend_domains ... ok
+test borrow_members_declare_the_new_operand_kinds ... ok
+test sret_borrow_of_a_literal_is_e0901_not_a_panic ... ok
+test shared_borrow_of_a_struct_local_is_e0901 ... ok
+test sret_borrow_of_a_scalar_local_is_e0901_not_a_panic ... ok
+test shared_borrow_of_a_non_local_operand_is_e0901_not_a_panic ... ok
+test sret_borrow_of_a_string_local_is_e0901 ... ok
 
-failures:
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
----- both_fat_word_readers_accept_str_and_slice_operands stdout ----
+TARGET_argkind_hardening_tests_RC=0
+warning: unused variable: `b`
+    --> src/trust.rs:1881:57
+     |
+1881 |             bin_parts(inner, BinOp::BitXor).filter(|(a, b)| expr_eq(a, r)).map(|(a, b)| (b, a))
+     |                                                         ^ help: if this is intentional, prefix it with an underscore: `_b`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
 
-thread 'both_fat_word_readers_accept_str_and_slice_operands' (2972) panicked at tests/fat_ptr_schema_tests.rs:84:43:
-FatPtrRawPtr on Slice { elem: Int(Interval { lo: -9223372036854775808, hi: 9223372036854775807, non_zero: false }), mutable: false }: initialization in `main`: read before definite initialization of `s` (word 0) (E0901)
-note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+warning: unused variable: `a`
+    --> src/trust.rs:1878:54
+     |
+1878 |             bin_parts(inner, BinOp::BitXor).filter(|(a, b)| expr_eq(b, r)).map(|(a, b)| (a, b))
+     |                                                      ^ help: if this is intentional, prefix it with an underscore: `_a`
 
----- well_typed_calls_verify_for_every_member stdout ----
+warning: unused variable: `b`
+    --> src/trust.rs:1875:54
+     |
+1875 |             bin_parts(inner, BinOp::Add).filter(|(a, b)| expr_eq(a, r)).map(|(a, b)| (b, a))
+     |                                                      ^ help: if this is intentional, prefix it with an underscore: `_b`
 
-thread 'well_typed_calls_verify_for_every_member' (2977) panicked at tests/fat_ptr_schema_tests.rs:72:39:
-FatPtrRawPtr: well-typed call rejected: initialization in `main`: read before definite initialization of `s` (word 0) (E0901)
+warning: unused variable: `a`
+    --> src/trust.rs:1872:51
+     |
+1872 |             bin_parts(inner, BinOp::Add).filter(|(a, b)| expr_eq(b, r)).map(|(a, b)| (a, b))
+     |                                                   ^ help: if this is intentional, prefix it with an underscore: `_a`
 
+warning: unused variable: `a`
+    --> src/trust.rs:1869:51
+     |
+1869 |             bin_parts(inner, BinOp::Sub).filter(|(a, b)| expr_eq(b, r)).map(|(a, b)| (a, b))
+     |                                                   ^ help: if this is intentional, prefix it with an underscore: `_a`
 
-failures:
-    both_fat_word_readers_accept_str_and_slice_operands
-    well_typed_calls_verify_for_every_member
+warning: `golda` (lib) generated 5 warnings (run `cargo fix --lib -p golda` to apply 5 suggestions)
+warning: unused import: `validate_translation_equivalence`
+  --> src/main.rs:16:68
+   |
+16 |     prove_peephole_identities_exhaustive, run_differential_fuzzer, validate_translation_equivalence,
+   |                                                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
 
-test result: FAILED. 5 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+warning: unused imports: `compile_file_with_options` and `compile_source_with_options`
+  --> src/main.rs:20:75
+   |
+20 |     compile_file_to_path_with_options, compile_file_to_path_with_symbols, compile_file_with_options,
+   |                                                                           ^^^^^^^^^^^^^^^^^^^^^^^^^
+21 |     compile_source_with_options, compile_tests_file_to_path, disassemble_file,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error: test failed, to rerun pass `--test fat_ptr_schema_tests`
+warning: `golda` (bin "golda") generated 2 warnings (run `cargo fix --bin "golda" -p golda` to apply 2 suggestions)
+   Compiling golda v1.0.0 (/home/runner/work/golda67/golda67)
+    Finished `release` profile [optimized] target(s) in 31.95s
+     Running tests/str_slice_array_schema_tests.rs (target/release/build/golda/4e18a67e199fe91b/out/str_slice_array_schema_tests-4e18a67e199fe91b)
+
+running 11 tests
+test cross_target_lowered_members_pass_the_member_gate ... ok
+test slice_lane_widths_inside_int64_shapes_verify ... ok
+test slice_lane_widths_outside_int64_shapes_are_rejected ... ok
+test writing_through_immutable_slice_is_rejected ... ok
+test well_typed_calls_verify_for_every_family ... ok
+test cross_target_members_outside_lowering_are_explicit_e0902 ... ok
+test x86_native_gaps_are_explicit_e0902_at_source_level ... ok
+test wrong_arity_is_rejected_for_every_family ... ok
+test x86_native_gaps_are_explicit_e0902_not_silent ... ok
+test wrong_operand_type_is_rejected_for_every_family_and_position ... ok
+test group_members_execute_on_x86_64 ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+TARGET_str_slice_array_schema_tests_RC=0
