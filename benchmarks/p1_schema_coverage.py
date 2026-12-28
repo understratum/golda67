@@ -20,13 +20,15 @@ all_body = block("pub(crate) const ALL: &[StdFn] = &[", "];")
 fam_body = block("pub(crate) const STR_SLICE_ARRAY_FAMILIES: &[&str] = &[", "];")
 sret_body = block("pub(crate) const SRET_REF_FAMILIES: &[&str] = &[", "];")
 fat_body = block("pub(crate) const FAT_PTR_FAMILIES: &[&str] = &[", "];")
+float_body = block("pub(crate) const FLOAT_FAMILIES: &[&str] = &[", "];")
 
 all_variants = [m.group(0) for m in re.finditer(r"StdFn::\w+(?:\s*\{[^}]*\})?", all_body)]
 all_variants = [v.replace("StdFn::", "") for v in all_variants]
 families = re.findall(r'"(\w+)"', fam_body)
 sret_families = re.findall(r'"(\w+)"', sret_body)
 fat_families = re.findall(r'"(\w+)"', fat_body)
-families_all = families + sret_families + fat_families
+float_families = re.findall(r'"(\w+)"', float_body)
+families_all = families + sret_families + fat_families + float_families
 
 def family_of(v: str) -> str:
     m = re.match(r"\w+", v)
@@ -46,7 +48,7 @@ scalar_names = re.findall(r"StdFn::(\w+)", scalar_body)
 scalar_all = sum(1 for v in all_variants if family_of(v) in scalar_names)
 print(f"ALL variants total: {total_all}")
 print(f"scalar group members: {len(scalar_names)} (ALL instances: {scalar_all})")
-print(f"schema-covered ALL instances (scalar + string/slice/array + Sret/Ref + Fat): {scalar_all + group_all} of {total_all}")
+print(f"schema-covered ALL instances (all schema families): {scalar_all + group_all} of {total_all}")
 print(f"string/slice/array families listed: {len(families)}; Sret/Ref families listed: {len(sret_families)}")
 print(f"ALL instances in those families: {group_all}")
 print(f"families with no ALL instance: {missing or 'none'}")

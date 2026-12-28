@@ -35,12 +35,21 @@ the writes-operand-0 test includes `SretStore`.
 
 ## Coverage
 
-`python3 benchmarks/p1_schema_coverage.py`: 54 of 385 `ALL` instances have a schema
-(16 scalar + 29 string/slice/array + 6 Sret/Ref + 3 Fat). The Sret/Ref families contribute 6 instances;
+`python3 benchmarks/p1_schema_coverage.py`: 69 of 385 `ALL` instances have a schema
+(16 scalar + 29 string/slice/array + 6 Sret/Ref + 3 Fat + 15 Float). The Sret/Ref families contribute 6 instances;
 the Fat family (`FatPtrRawPtr`, `FatPtrRawLen`, `FatPtrMake`) contributes 3.
 
 Covered before the Fat slice (main `d8d3767`, recounted before start): **51 of 385**.
 Covered after the Fat slice: **54 of 385**.
+Covered before the Float slice: **54 of 385**. Covered after the Float slice: **69 of 385**.
+
+Float slice: `Fsqrt`, `RsqrtFast`, `Fabs`, `Ffloor`, `Fceil`, `Ftrunc`, `Fround` (`Exact(1)`, `[Float] -> Float`);
+`Fmin`, `Fmax`, `Copysign` (`Exact(2)`, `[Float, Float] -> Float`); `Fma` (`Exact(3)`, three Float);
+`FloatToBits`, `FloatToInt` (`Exact(1)`, `[Float] -> Int`); `BitsToFloat`, `IntToFloat` (`Exact(1)`, `[Int] -> Float`).
+Cross-target: false for all 15 (none is in `page_sir_supported`); AArch64/RISC-V reject them by name.
+x86-native: the table marks only the array members false, so `x86_native = true` for all 15. `Fma` is
+still rejected on x86-64, through the pre-existing `x86_runtime_supported` path (E0902 "runtime intrinsic
+Fma is not implemented"), unchanged.
 
 Fat slice: `FatPtrRawPtr`/`FatPtrRawLen` = `Exact(1)`, `[FatPtr] -> Int`; `FatPtrMake` = `Exact(2)`,
 `[Int, Int] -> Fat`. Operand kinds and result equal `signature()`. x86-native; not cross-target (absent from `page_sir_supported`, so AArch64/RISC-V reject them with a named E0902).
