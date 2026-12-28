@@ -1464,6 +1464,33 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   Следующий срез агента 4: S16 — F4-lite (windowed-stmt facility:
   interference walkers в trust.rs + WindowFrame) + потребитель
   C14 single-use let forwarding (single_use_forward StmtRule).
+- 2026-12-28: агент 2 сдал §8 decision-packet + §9 corrections
+  PR #202 (doc-only, head 81b0cf7, 1 файл +149; нетто-дифф чист —
+  инцидент с случайно закоммиченным B2-тест-файлом 0807648/331ae08
+  раскрыт в PR, история не переписывалась, принято). Координатор
+  прочитал §8/§9 и СМЕРЖИЛ PR #202 (e5e58af; чеки 6/6 pass вживую).
+  РЕШЕНИЯ: (1) вариант (b) АППРУВЛЕН — unfreeze tiers.rs строго по
+  ханкам H0–H6 (~25 строк: поле policy в CacheEntry, compare в
+  lookup, проброс в call site/insert, тест-хелпер+тест; Certified
+  XOR сохранён как bucket-partition), механический гейт обязателен
+  receipt'ом в B1-PR (git diff -U0 ханки только в H0–H6 по
+  содержимому на актуальном main; прочие frozen файлы — ноль diff;
+  строки пересверить на момент B1). (2) Frozen-список ПОДТВЕРЖДЁН
+  как оперативный (sir_verify.rs, sir_scope_confinement.rs,
+  tiers.rs, sir_layout.rs, LINUX_FUTEX_V1_DESIGN.md; база tiers.rs
+  включает +1 строку #207). futamura/trust/stoke/frontend НЕ frozen.
+  (3) B6 ОТЛОЖЕН принят (эталон — холодный дочерний процесс).
+  (4) I-13..I-15 (frontend.rs:5931/:17304/:17389 — reuse по
+  64-bit FNV-имени без сравнения значений, тот же класс, что
+  I-10/I-11) ПРИНЯТЫ в скоуп B1; правки frontend.rs в B1 ограничены
+  fut-cache сайтами, владелец зоны (агент 3) уведомлён этой записью
+  (его области :941/:17032 B1 не касается). (5) I-23 понижен по
+  замеру B2 — принято. B2-корпус РАЗБЛОКИРОВАН: агент 2 открывает
+  B2-PR поверх e5e58af с повтором гейтов на финальном head
+  (матрица, замеры N=5, полный сьют); unwind-тест остаётся
+  #[ignore] со ссылкой на I-21 + прогон --ignored в теле PR
+  как зафиксированный FAIL (B4 — фикс); eager/lazy пробел —
+  валидный шаблон или явная декларация гэпа в отчёте B2.
 - 2026-12-28: агент 6 сдал ETXTBSY срез 1 PR #206 (head dd9fe0b,
   7 файлов +169/−97 от слитой базы с #198–#201): tests/support/
   spawn.rs — retry ТОЛЬКО raw_os_error()==Some(26), 50 попыток ×
