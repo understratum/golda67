@@ -3262,10 +3262,17 @@ pub fn check_function_capsule(w: &FunctionCapsuleWitness) -> CapsuleVerdict {
         // the tree oracle caps recursion depth (ResourceLimit) and each
         // engine meters fuel at its own rate, so a deeply recursive case
         // can be definitive for one engine and resource-limited for the
-        // other on the *same* program (baseline included). Only two
+        // other on the *same* program (baseline included). Coverage is
+        // the same shape: an engine that does not implement a form
+        // answers Unsupported, which is a capability statement, not a
+        // semantic claim — after F2 the tree oracle covers the class-C
+        // forms (Lea/popcnt family/closed forms/ParReduce) that the
+        // bytecode VM does not implement yet, and reading that gap as
+        // disagreement would hard-fail every program using them (the
+        // pre-F2 verdict for such programs was inconclusive). Only two
         // definitive-but-different records are an engine disagreement.
         let limited = |r: &crate::reference_eval::ExecutionRecord| {
-            matches!(r.outcome, Err(crate::reference_eval::EvalError::ResourceLimit | crate::reference_eval::EvalError::Fuel))
+            matches!(r.outcome, Err(crate::reference_eval::EvalError::ResourceLimit | crate::reference_eval::EvalError::Fuel | crate::reference_eval::EvalError::Unsupported))
         };
         if limited(&b_tree) || limited(&b_vm) || limited(&c_tree) || limited(&c_vm) {
             return CapsuleVerdict::Deny(CD::CaseInconclusive { case: i });
