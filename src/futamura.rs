@@ -40,8 +40,27 @@ pub enum StaticVal {
     IntArray(Vec<i64>),
 }
 
+/// Test-only seam: forces the static-tuple hash on the current thread so tests can
+/// build forced name/key collisions. Compiled out of production builds.
+#[cfg(test)]
+pub mod test_seams {
+    use std::cell::Cell;
+    thread_local! { static FORCED_STATIC_HASH: Cell<Option<u64>> = const { Cell::new(None) }; }
+    pub fn forced_static_hash() -> Option<u64> { FORCED_STATIC_HASH.with(Cell::get) }
+    /// Restores the previous forced value on drop.
+    pub struct ForcedStaticHash(Option<u64>);
+    impl ForcedStaticHash {
+        pub fn force(h: u64) -> Self { Self(FORCED_STATIC_HASH.with(|c| c.replace(Some(h)))) }
+    }
+    impl Drop for ForcedStaticHash {
+        fn drop(&mut self) { FORCED_STATIC_HASH.with(|c| c.set(self.0)); }
+    }
+}
+
 impl StaticVal {
     pub fn fnv1a_hash_slice(vals: &[StaticVal]) -> u64 {
+        #[cfg(test)]
+        if let Some(forced) = test_seams::forced_static_hash() { return forced; }
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mut feed = |b: u8| {
             h ^= u64::from(b);
@@ -3588,3 +3607,60 @@ fn try_auto_specialize_internal_const_vm_in_pool(
     true
 }
 
+
+/// Forced-collision regressions (I-10/I-11, I-13..I-15): every static tuple below
+/// hashes to the same value, so any reuse keyed by the hash alone returns the wrong
+/// target. Exact results prove that reuse compares the full static tuple.
+#[cfg(test)]
+mod forced_collision_tests {
+    use super::test_seams::ForcedStaticHash;
+    use crate::ast::TargetOs;
+    use crate::frontend::SinglePassCompiler;
+    use crate::trust::eval_sir_program;
+
+    fn run(src: &str, target_prefix: &str) -> (i64, usize) {
+        let prog = SinglePassCompiler::new(src, TargetOs::LinuxX86_64)
+            .compile_unoptimized()
+            .unwrap_or_else(|e| panic!("{} {}", e.code, e.title));
+        let targets = prog.funcs.iter().filter(|f| f.name.starts_with(target_prefix)).count();
+        (eval_sir_program(&prog, 1_000_000).return_code, targets)
+    }
+
+    #[test]
+    fn forced_collision_first_projection_compares_static_values() {
+        let _forced = ForcedStaticHash::force(0xC0_111D_E0);
+        let src = "pure fn vm(op: int, x: int) -> int { return op + x }
+            fn g2(x: int) -> int { return @futamura_1(vm, 2, x) }
+            fn g3(x: int) -> int { return @futamura_1(vm, 3, x) }
+            fn main() -> int { return g2(10) * 100 + g3(10) }";
+        let (code, targets) = run(src, "__fut1_vm_");
+        assert_eq!(code, 1213, "a hash-only reuse would return 1212");
+        assert_eq!(targets, 2);
+    }
+
+    #[test]
+    fn forced_collision_second_projection_compares_static_values() {
+        let _forced = ForcedStaticHash::force(0xC0_111D_E1);
+        let src = "pure fn vm(op: int, x: int) -> int { return op + x }
+            comptime compiler = @futamura_2(vm);
+            fn first(x: int) -> int { return @futamura_compile(compiler, 2, x) }
+            fn next(x: int) -> int { return @futamura_compile(compiler, 3, x) }
+            fn main() -> int { return first(10) * 100 + next(10) }";
+        let (code, targets) = run(src, "__fut2_vm_");
+        assert_eq!(code, 1213, "a hash-only reuse would return 1212");
+        assert_eq!(targets, 2);
+    }
+
+    #[test]
+    fn forced_collision_third_projection_compares_static_values() {
+        let _forced = ForcedStaticHash::force(0xC0_111D_E2);
+        let src = "fn vm(op: int, x: int) -> int { return op + x }
+            comptime cogen = @futamura_3();
+            fn a(x: int) -> int { return @cogen_compile(cogen, vm, 2, x) }
+            fn b(x: int) -> int { return @cogen_compile(cogen, vm, 3, x) }
+            fn main() -> int { return a(10) * 100 + b(10) }";
+        let (code, targets) = run(src, "__fut3_vm_");
+        assert_eq!(code, 1213, "a hash-only reuse would return 1212");
+        assert_eq!(targets, 2);
+    }
+}
