@@ -1721,3 +1721,21 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   folding (cfg_branch_temp_fold StmtRule поверх полного CfgGraph:
   один блок на witness, граф идентичен кроме term целевого блока,
   F4 interference по окну после Let).
+- 2026-12-28: агент 3 доложил R24.1 внутри src/whole_prog.rs
+  (accounting core; budgeted reachability/backend-emit;
+  transactional run_whole_program_opt_with_budget со
+  snapshot/restore CompiledProgram+report на resource Err; sticky
+  E0905 без refund; charge на allocation_bytes, не expanded_bytes;
+  legacy API сохранены, counted reachability зеркалит legacy
+  traversal + differential-тест; S15/call-graph reservation на
+  call-site инлайнера; 11 focused R24-тестов). Валидация в чистом
+  detached-дереве: focused 11/11, lib 235/235, compiler 146/146;
+  input_budgets.rs не тронут. ВАЖНО: это ещё НЕ PR — коммитов/
+  пуша нет, грязный preserved checkout агента не компилируется из-за
+  постороннего WIP в ssa_opt.rs/trust.rs (S15 API/StmtWitness), и
+  координатор код вживую не принял. Следующий шаг агента 3:
+  перенести ТОЛЬКО R24.1 одним файлом в чистую ветку от актуального
+  main, перевалидировать на финальном head (включая lib/compiler и
+  focused R24), открыть PR; мерж — после живой сверки координатора.
+  R24.2/R24.3 не начинать до приёмки R24.1; R24.4 tiers по-прежнему
+  отложен до после B1 + отдельного решения.
