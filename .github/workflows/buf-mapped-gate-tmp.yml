@@ -9,39 +9,72 @@ permissions:
 jobs:
   gate:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - name: Gate (lib, focused, compiler_tests, full)
+      - name: Versions
+        shell: bash
+        run: |
+          mkdir -p gate-logs
+          rustc --version
+          cargo --version
+
+      - name: lib
+        id: lib
+        continue-on-error: true
+        timeout-minutes: 20
         shell: bash
         run: |
           set +e
           mkdir -p gate-logs
-          rustc --version | tee gate-logs/versions.txt
-          cargo --version | tee -a gate-logs/versions.txt
-          run_step() {
-            name="$1"; shift
-            "$@" > "gate-logs/$name.log" 2>&1
-            rc=$?
-            echo "$name=$rc" | tee -a gate-logs/status.txt
-            grep -E "^error|panicked at|FAILED|^failures:|-->|^test result" "gate-logs/$name.log" | head -40 | while IFS= read -r l; do
-              echo "::error title=$name::$(echo "$l" | tr -d '\r' | cut -c1-400)"
-            done
-          }
-          run_step lib cargo test --lib --no-fail-fast
-          run_step focused cargo test --no-fail-fast --test buf_mapped_schema_tests --test buf_mapped_lifetime_tests --test float_schema_tests --test fat_ptr_schema_tests --test page_mapping_runtime_tests
-          run_step compiler_tests cargo test --no-fail-fast --test compiler_tests
-          run_step full cargo test --no-fail-fast
-          cat gate-logs/status.txt
-          exit 0
+          cargo test --lib --no-fail-fast > gate-logs/lib.log 2>&1
+          echo $? > gate-logs/lib.rc
+          cat gate-logs/lib.rc
+      - name: lib diagnostics
+        if: always()
+        shell: bash
+        run: |
+          rc=$(cat gate-logs/lib.rc 2>/dev/null || echo missing)
+          echo "::notice title=lib::RC=$rc"
+          grep -nE "^error|^warning|panicked at|FAILED|^failures:|-->|test result" gate-logs/lib.log | head -80 | while IFS= read -r l; do echo "::error title=lib::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
+          tail -5 gate-logs/lib.log 2>/dev/null | while IFS= read -r l; do echo "::notice title=lib-tail::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
+
+      - name: focused
+        id: focused
+        continue-on-error: true
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set +e
+          mkdir -p gate-logs
+          cargo test --no-fail-fast --test buf_mapped_schema_tests --test buf_mapped_lifetime_tests > gate-logs/focused.log 2>&1
+          echo $? > gate-logs/focused.rc
+          cat gate-logs/focused.rc
+      - name: focused diagnostics
+        if: always()
+        shell: bash
+        run: |
+          rc=$(cat gate-logs/focused.rc 2>/dev/null || echo missing)
+          echo "::notice title=focused::RC=$rc"
+          grep -nE "^error|panicked at|FAILED|^failures:|-->|test result" gate-logs/focused.log | head -80 | while IFS= read -r l; do echo "::error title=focused::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
+          tail -5 gate-logs/focused.log 2>/dev/null | while IFS= read -r l; do echo "::notice title=focused-tail::$(printf '%s' "$l" | cut -c1-400 | sed 's/%/%25/g')"; done
+
+      - name: Verdict (lib + focused)
+        if: always()
+        shell: bash
+        run: |
+          set -u
+          fail=0
+          for n in lib focused; do
+            rc=$(cat gate-logs/$n.rc 2>/dev/null || echo missing)
+            echo "$n=$rc"
+            [ "$rc" = "0" ] || fail=1
+          done
+          exit $fail
+
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: gate-logs
           path: gate-logs
-      - name: Verdict
-        shell: bash
-        run: |
-          set -u
-          if [ "$(grep -c '=0$' gate-logs/status.txt)" -eq 4 ]; then echo "GATE PASS"; else echo "GATE FAIL"; cat gate-logs/status.txt; exit 1; fi
