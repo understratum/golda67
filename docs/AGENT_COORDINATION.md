@@ -1432,6 +1432,38 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   S15: в docs-addendum явно; остаток 9→8 при этом допустим
   только с явной оговоркой резидуала (прецедент C6 stage-1).
   Агент 4 продолжает S15 по решению A поверх main 2414d45.
+- 2026-12-28: агент 4 сдал S15 PR #209 (head ef30780, 9 файлов
+  +2207/−159 поверх среза 0): variant A исполнен — checker
+  inline_expansion в trust.rs (три интерпретации снапшота:
+  superopt-kernel stage-1 оставлен, wp-expr cost≤28, wp-block
+  2–6 Lets; cost-зеркала независимы; корневые окна
+  Let/Assign/Return/If-cond/Expr/IndexAssign; полный subst с
+  temp-map сайта, cf_subst_complete ловит неполноту subst сайта
+  => deny; position/droppable анализ incl. C7-локальный
+  const-divisor droppable (≠0 и ≠−1: idiv INT_MIN/−1 исключён —
+  координатор сверил)). Wiring: снапшоты SirFunc в реестры
+  whole_prog, события+rollback (caller_locals.truncate), счётчики
+  post-admission; попутно поле callee в StmtWitness + механические
+  callee:None в ssa_opt.rs (9 строк, только литералы — сверено).
+  Пины: три мигнувших в первой редакции починены НЕ обновлением
+  пинов, а зеркалированием сайта (убрана выдуманная is_pure из
+  snapshot-фильтра — сайт чистоту не проверяет); net-diff без
+  compiler_tests, ноль pin-update'ов. Репроводсер дискриминирует
+  в обе стороны (inc в arg0: до фикса 7,41,49 — после 41,7,49 ✓).
+  Compile-time медианы 14.67s → 15.06s (+2.7%). Остаток класса C:
+  9→8 ТОЛЬКО с явной оговоркой (CfgGraph-термы ungated documented
+  residual вне скоупа — зафиксировано в docs; без оговорки 9).
+  Координатор сверил ханки (ssa_opt только литералы, droppable-
+  исключение −1, структура чекера, wiring rollback), чеки 6/6
+  pass вживую; PR #209 СМЕРЖЕН (4e252c5). Попутное наблюдение
+  среза (вне скоупа, не тронуто): кодоген пушит Call-аргументы
+  R→L, интерпретатор считает L→R — предсуществующее свойство
+  бэкенда (подтверждено неинлайнерным рекурсивным callee);
+  ЗАВЕДЕНО координатором как отдельный вопрос агенту 6 после
+  ETXTBSY среза 2 (спек-порядок аргументов vs кодоген/интерпретатор).
+  Следующий срез агента 4: S16 — F4-lite (windowed-stmt facility:
+  interference walkers в trust.rs + WindowFrame) + потребитель
+  C14 single-use let forwarding (single_use_forward StmtRule).
 - 2026-12-28: агент 6 сдал ETXTBSY срез 1 PR #206 (head dd9fe0b,
   7 файлов +169/−97 от слитой базы с #198–#201): tests/support/
   spawn.rs — retry ТОЛЬКО raw_os_error()==Some(26), 50 попыток ×
