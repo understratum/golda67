@@ -429,3 +429,67 @@ stage-2 deferred), with the CfgGraph inlining residual above
 carried explicitly (without the caveat the count is 9).
 Facilities: F2, F3, F5 built; F4-lite built (C9), full F4
 witness form unbuilt.
+
+Addendum S16 (F4-lite built + C14 single-use forwarding):
+
+F4-lite is built in src/trust.rs: `WindowFrame` (a view over a
+statement slice) exposing the interference scans the windowed
+checkers share -- slot writes (Let/Assign targets + ForRange
+iter slots), mem-base writes (IndexAssign/FieldAssign bases +
+SimdVecLoop dst), call kills -- at any nesting depth. The
+load_forwarding stmt_interferes scanner is reimplemented over
+WindowFrame::interferes. The extraction is mechanical:
+verdicts on the corpus are unchanged (p7_witness 23 +
+expansion 23 + integration 82 green; every rejected/forward
+counter identical to pre-S16). One honest widening: the
+full F4-lite flavour counts FieldAssign bases, SimdVecLoop dst
+and ForRange iter-slot rebinds as interference where the old
+scanner ignored them -- unreachable on well-typed windows (an
+array base slot cannot be a struct FieldAssign base), and the
+iter-slot case was a latent unsound accept. Consumers C8/C11/
+C16 ride this facility next; full F4 witness form remains
+unbuilt.
+
+C14 is closed: `forward_single_use_lets` (src/ssa_opt.rs) now
+gates every forward through the `single_use_forward` stmt rule
+(src/trust.rs) before any mutation (deny keeps the Let; site
+rollback semantics unchanged). The checker recounts the window
+itself (exactly one read of the forwarded slot, in the use
+stmt, nested reads and implicit slot reads included; the slot
+never rewritten in the window), re-derives init deps and
+checks them against F4-lite interference over the between
+window (slot writes; mem-base writes against load bases; Call
+kill-all when init contains loads) and against execution-order
+pre-read interference inside the use stmt (an If-branch dep
+write before the read denies; a read in the cond or in the
+other branch admits). Init eligibility mirrors the site
+(pure-scalar forwardable, no self-read) after the interference
+rules, so forged load-carrying inits report DroppedEffect on
+the mem/kill rules. The checker substitutes init itself
+(complete cf_subst_complete) and compares structurally with
+the site stmt -- forged after-shapes deny. Loop-nested uses
+deny (pinned semantics: the site's nonloop substitution
+refuses loopish shapes at every level; a loop-invariance proof
+is never attempted). All obligations are deterministic:
+hard-deny at any policy via admit_single_use_forward (counters
+post-admission; the site's dce_eliminations likewise).
+Tests: tests/single_use_forward_tests.rs (19: §C14 adversarial
+set -- IndexAssign base-write, Call kill, loop-use pin, nested
+recounts -- plus forged-witness shapes and site-level pins).
+Pins: 4 exact-p7_admitted asserts in p7_integration_tests move
+by +1 each (one C14 admission per program, previously counted
+only in dce_eliminations; measured deltas, rejected counters
+unchanged; each explained at the assert). Compile-time wall
+median 16.26s -> 15.39s (within baseline run-to-run spread;
+no measurable cost).
+
+Class-C remainder after S16: C3 popcnt, C8 GVN scalar steps,
+C10 array-reduction canonicalize, C11 CFG branch-temp fold,
+C12 block merge, C13 branch-chain load hoist, C16 len
+rematerialization -- 7 items (C1, C2, C4, C5, C6-stage-1, C7,
+C9, C14 closed; C15 closed inside B3; C6 stage-2 deferred),
+with the S15 CfgGraph inlining residual carried explicitly
+exactly as recorded in the S15 addendum (without the caveat
+the count is 8). Facilities: F2, F3, F5 built; F4-lite built
+(C14 consumer landed; C8/C11/C16 next), full F4 witness form
+unbuilt.
