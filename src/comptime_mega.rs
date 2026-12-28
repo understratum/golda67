@@ -369,8 +369,10 @@ pub enum RegexFastPath {
     General,
 }
 
-pub fn compile_regex(pat: &str) -> Result<CompiledRegex, String> {
-    if pat.len() > 512 { return Err("regex pattern exceeds 512-byte compile-time budget".into()); }
+fn regex_shape_error(pat: &str) -> Option<String> {
+    if pat.len() > 512 {
+        return Some("regex pattern exceeds 512-byte compile-time budget".into());
+    }
     let mut depth = 0usize;
     let mut escaped = false;
     let mut in_class = false;
@@ -380,8 +382,15 @@ pub fn compile_regex(pat: &str) -> Result<CompiledRegex, String> {
         if c == b'[' { in_class = true; }
         if c == b']' { in_class = false; }
         if !in_class && c == b'(' { depth += 1; }
-        if depth > 16 { return Err("regex group nesting exceeds 16".into()); }
+        if depth > 16 { return Some("regex group nesting exceeds 16".into()); }
         if !in_class && c == b')' { depth = depth.saturating_sub(1); }
+    }
+    None
+}
+
+pub fn compile_regex(pat: &str) -> Result<CompiledRegex, String> {
+    if let Some(error) = regex_shape_error(pat) {
+        return Err(error);
     }
     let bytes = pat.as_bytes();
     let mut pos = 0usize;
@@ -394,6 +403,53 @@ pub fn compile_regex(pat: &str) -> Result<CompiledRegex, String> {
     }
     let fast_path = classify_regex_fast_path(pat);
     Ok(CompiledRegex { root, fast_path })
+}
+
+/// Budget-aware regex compilation.  The parser's existing local shape checks
+/// run first; the shared invocation charge then covers the parser vectors,
+/// boxed nodes, and fast-path string before `compile_regex` allocates them.
+/// Resource failures remain sticky and are distinguishable through
+/// `InvocationBudget::failure()` by the frontend diagnostic mapper.
+pub fn compile_regex_with_budget(
+    pat: &str,
+    budget: &InvocationBudget,
+) -> Result<CompiledRegex, String> {
+    if let Err(error) = budget.ensure_ok() {
+        return Err(error.message);
+    }
+    if let Some(error) = regex_shape_error(pat) {
+        return Err(error);
+    }
+    let charge = (|| -> Result<(), BudgetError> {
+        // Each input byte can cause one parser step, and a character-class
+        // range can cause at most 256 bitmap iterations.  Charge that complete
+        // upper bound before the parser allocates or scans those ranges.
+        let parser_work = pat
+            .len()
+            .max(1)
+            .checked_mul(257)
+            .ok_or_else(|| BudgetError::overflow("regex parser work overflow"))?;
+        budget.charge_ctfe_work(parser_work)?;
+        // A pattern byte can produce at most one atom.  Allow for a Vec slot,
+        // a boxed node, and Vec growth for every possible atom, plus the
+        // fast-path String.  All arithmetic is checked before compilation.
+        let nodes = pat.len().checked_add(1).ok_or_else(|| {
+            BudgetError::overflow("regex node count overflow")
+        })?;
+        let node_bytes = nodes
+            .checked_mul(std::mem::size_of::<RegexNode>())
+            .and_then(|bytes| bytes.checked_mul(6))
+            .ok_or_else(|| BudgetError::overflow("regex parser allocation overflow"))?;
+        let total = node_bytes
+            .checked_add(pat.len())
+            .ok_or_else(|| BudgetError::overflow("regex parser byte total overflow"))?;
+        budget.charge_allocation_bytes(total)
+    })();
+    if let Err(error) = charge {
+        budget.record_failure(error.clone());
+        return Err(error.message);
+    }
+    compile_regex(pat)
 }
 
 fn is_plain_regex_literal_char(b: u8) -> bool {
@@ -676,14 +732,83 @@ impl CompiledRegex {
 
     pub fn find_first(&self, text: &str) -> i64 {
         let (graph, entry) = regex_nfa(&self.root);
-        let mut cur = vec![0usize; graph.len()];
-        let mut nxt = cur.clone();
+        match self.find_first_in_graph(&graph, entry, text, None) {
+            Ok(value) => value,
+            Err(_) => unreachable!("infallible regex matching failed"),
+        }
+    }
+
+    fn find_first_in_graph(
+        &self,
+        graph: &[Vec<Edge>],
+        entry: usize,
+        text: &str,
+        budget: Option<&InvocationBudget>,
+    ) -> Result<i64, BudgetError> {
+        if let Some(budget) = budget {
+            budget.ensure_ok()?;
+            // This prepass inspects the graph shape; charge it before reading
+            // the graph and before allocating either state array.
+            budget.charge_ctfe_work(graph.len())?;
+        }
+        let mut scan_work = 0usize;
+        for edges in graph {
+            let next = scan_work
+                .checked_add(edges.len())
+                .and_then(|value| value.checked_add(1));
+            scan_work = match next {
+                Some(value) => value,
+                None => {
+                    let error = BudgetError::overflow("regex scan work overflow");
+                    if let Some(budget) = budget {
+                        budget.record_failure(error.clone());
+                    }
+                    return Err(error);
+                }
+            };
+        }
+
+        let mut cur = if budget.is_some() {
+            let mut values = Vec::new();
+            values.try_reserve_exact(graph.len()).map_err(|_| {
+                let error = BudgetError::allocation_failed("cannot reserve regex state array");
+                if let Some(budget) = budget {
+                    budget.record_failure(error.clone());
+                }
+                error
+            })?;
+            values.resize(graph.len(), 0);
+            values
+        } else {
+            vec![0usize; graph.len()]
+        };
+        let mut nxt = if budget.is_some() {
+            let mut values = Vec::new();
+            values.try_reserve_exact(graph.len()).map_err(|_| {
+                let error = BudgetError::allocation_failed("cannot reserve regex state array");
+                if let Some(budget) = budget {
+                    budget.record_failure(error.clone());
+                }
+                error
+            })?;
+            values.resize(graph.len(), 0);
+            values
+        } else {
+            cur.clone()
+        };
         let mut best = usize::MAX;
         let bs = text.as_bytes();
         for p in 0..=bs.len() {
+            if let Some(budget) = budget {
+                budget.charge_ctfe_work(1)?;
+            }
             if cur[entry] == 0 { cur[entry] = p + 1; }
             let mut changed = true;
             while changed {
+                if let Some(budget) = budget {
+                    // Every closure iteration scans all states and edges.
+                    budget.charge_ctfe_work(scan_work)?;
+                }
                 changed = false;
                 for (i, edges) in graph.iter().enumerate() {
                     if cur[i] == 0 { continue; }
@@ -702,6 +827,9 @@ impl CompiledRegex {
             }
             if cur[0] > 0 { best = best.min(cur[0] - 1); }
             if p == bs.len() { break; }
+            if let Some(budget) = budget {
+                budget.charge_ctfe_work(scan_work)?;
+            }
             for (i,edges) in graph.iter().enumerate() {
                 if cur[i] == 0 { continue; }
                 for e in edges {
@@ -718,9 +846,83 @@ impl CompiledRegex {
                 }
             }
             std::mem::swap(&mut cur, &mut nxt);
+            if let Some(budget) = budget {
+                budget.charge_ctfe_work(graph.len())?;
+            }
             nxt.fill(0);
         }
-        if best == usize::MAX { -1 } else { best as i64 }
+        Ok(if best == usize::MAX { -1 } else { best as i64 })
+    }
+
+    /// Match with the invocation's shared allocation and CTFE counters.  NFA
+    /// bounds, lowering work, and temporary allocations are charged before
+    /// lowering; matcher scan batches are then charged before each batch.
+    pub fn find_first_with_budget(
+        &self,
+        text: &str,
+        budget: &InvocationBudget,
+    ) -> Result<i64, BudgetError> {
+        budget.ensure_ok()?;
+        let bounds = regex_nfa_bounds(&self.root, budget)?;
+        let charge = (|| -> Result<(), BudgetError> {
+            // The bounds walk and the legacy lowering are separate passes.
+            // Include one operation per recursive build/state/edge plus the
+            // initial graph allocation in the lowering allowance.
+            let build_work = bounds
+                .work
+                .checked_add(bounds.states)
+                .and_then(|value| value.checked_add(bounds.edges))
+                .and_then(|value| value.checked_add(1))
+                .ok_or_else(|| BudgetError::overflow("regex lowering work overflow"))?;
+            budget.charge_ctfe_work(build_work)?;
+
+            // Outer Vec growth, inner edge Vec growth, cloned Byte nodes, and
+            // the two `usize` state arrays are all bounded before any of them
+            // is allocated by `regex_nfa` or the matcher.
+            let state_slot_bytes = std::mem::size_of::<Vec<Edge>>()
+                .checked_mul(2)
+                .ok_or_else(|| BudgetError::overflow("regex state slot size overflow"))?;
+            let edge_slot_bytes = std::mem::size_of::<Edge>()
+                .checked_mul(2)
+                .ok_or_else(|| BudgetError::overflow("regex edge slot size overflow"))?;
+            let graph_states = bounds
+                .states
+                .checked_mul(state_slot_bytes)
+                .ok_or_else(|| BudgetError::overflow("regex state allocation overflow"))?;
+            let graph_edges = bounds
+                .edges
+                .checked_mul(edge_slot_bytes)
+                .ok_or_else(|| BudgetError::overflow("regex edge allocation overflow"))?;
+            let cloned_nodes = bounds
+                .edges
+                .checked_mul(std::mem::size_of::<RegexNode>())
+                .ok_or_else(|| BudgetError::overflow("regex node clone overflow"))?;
+            let arrays = bounds
+                .states
+                .checked_mul(std::mem::size_of::<usize>())
+                .and_then(|n| n.checked_mul(2))
+                .ok_or_else(|| BudgetError::overflow("regex state array overflow"))?;
+            let total = graph_states
+                .checked_add(graph_edges)
+                .and_then(|n| n.checked_add(cloned_nodes))
+                .and_then(|n| n.checked_add(arrays))
+                .ok_or_else(|| BudgetError::overflow("regex allocation total overflow"))?;
+            budget.charge_allocation_bytes(total)
+        })();
+        if let Err(error) = charge {
+            budget.record_failure(error.clone());
+            return Err(error);
+        }
+        let (graph, entry) = regex_nfa(&self.root);
+        self.find_first_in_graph(&graph, entry, text, Some(budget))
+    }
+
+    pub fn is_match_with_budget(
+        &self,
+        text: &str,
+        budget: &InvocationBudget,
+    ) -> Result<bool, BudgetError> {
+        Ok(self.find_first_with_budget(text, budget)? >= 0)
     }
 }
 
@@ -753,6 +955,18 @@ pub enum PerfectHashError {
     Resource(BudgetError),
 }
 
+impl From<String> for PerfectHashError {
+    fn from(message: String) -> Self {
+        Self::Invalid(message)
+    }
+}
+
+impl From<&str> for PerfectHashError {
+    fn from(message: &str) -> Self {
+        Self::Invalid(message.to_string())
+    }
+}
+
 /// Validate the caller-provided key slice before the duplicate-key prepass.
 /// The count check is deliberately first: it does not inspect any key and
 /// therefore also bounds work for a slice with a duplicate at its end.
@@ -760,36 +974,102 @@ pub fn validate_perfect_hash_keys(
     keys: &[String],
     limits: &InvocationBudgetLimits,
 ) -> Result<(), BudgetError> {
-    if keys.len() > limits.perfect_hash_keys {
-        return Err(BudgetError::new(
-            BudgetErrorKind::PerfectHashKeys,
-            format!(
-                "@perfect_hash key count {} exceeds the {} limit",
-                keys.len(), limits.perfect_hash_keys
-            ),
-        ));
-    }
-    let mut total = 0u64;
-    for key in keys {
-        let len = u64::try_from(key.len())
-            .map_err(|_| BudgetError::overflow("perfect-hash key length does not fit u64"))?;
-        total = total.checked_add(len).ok_or_else(|| {
-            BudgetError::overflow("perfect-hash aggregate key byte count overflow")
-        })?;
-        if total > limits.perfect_hash_key_bytes {
+    validate_perfect_hash_keys_impl(keys, limits, None)
+}
+
+fn validate_perfect_hash_keys_impl(
+    keys: &[String],
+    limits: &InvocationBudgetLimits,
+    budget: Option<&InvocationBudget>,
+) -> Result<(), BudgetError> {
+    let result: Result<(), BudgetError> = (|| {
+        if let Some(budget) = budget {
+            budget.ensure_ok()?;
+        }
+        // The count check is deliberately first: it does not inspect any key
+        // and therefore bounds work for a slice with a duplicate at its end.
+        if keys.len() > limits.perfect_hash_keys {
             return Err(BudgetError::new(
-                BudgetErrorKind::PerfectHashKeyBytes,
+                BudgetErrorKind::PerfectHashKeys,
                 format!(
-                    "@perfect_hash aggregate key bytes exceed the {} byte limit",
-                    limits.perfect_hash_key_bytes
+                    "@perfect_hash key count {} exceeds the {} limit",
+                    keys.len(), limits.perfect_hash_keys
                 ),
             ));
         }
+        let mut total = 0u64;
+        for key in keys {
+            if let Some(budget) = budget {
+                budget.charge_ctfe_work(1)?;
+            }
+            let len = u64::try_from(key.len())
+                .map_err(|_| BudgetError::overflow("perfect-hash key length does not fit u64"))?;
+            total = total.checked_add(len).ok_or_else(|| {
+                BudgetError::overflow("perfect-hash aggregate key byte count overflow")
+            })?;
+            if total > limits.perfect_hash_key_bytes {
+                return Err(BudgetError::new(
+                    BudgetErrorKind::PerfectHashKeyBytes,
+                    format!(
+                        "@perfect_hash aggregate key bytes exceed the {} byte limit",
+                        limits.perfect_hash_key_bytes
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    })();
+    if let (Some(budget), Err(error)) = (budget, &result) {
+        budget.record_failure(error.clone());
+    }
+    result
+}
+
+fn perfect_hash_resource(
+    budget: Option<&InvocationBudget>,
+    error: BudgetError,
+) -> PerfectHashError {
+    if let Some(budget) = budget {
+        budget.record_failure(error.clone());
+    }
+    PerfectHashError::Resource(error)
+}
+
+fn perfect_hash_charge_allocation(
+    budget: Option<&InvocationBudget>,
+    elements: usize,
+    element_bytes: usize,
+) -> Result<(), PerfectHashError> {
+    if let Some(budget) = budget {
+        budget
+            .charge_allocation(elements, element_bytes)
+            .map_err(|error| {
+                budget.record_failure(error.clone());
+                PerfectHashError::Resource(error)
+            })?;
     }
     Ok(())
 }
 
-fn synthesize_perfect_hash_impl(keys: &[String]) -> Result<PerfectHashPlan, String> {
+fn perfect_hash_charge_work(
+    budget: Option<&InvocationBudget>,
+    amount: usize,
+) -> Result<(), PerfectHashError> {
+    if let Some(budget) = budget {
+        budget
+            .charge_ctfe_work(amount)
+            .map_err(|error| {
+                budget.record_failure(error.clone());
+                PerfectHashError::Resource(error)
+            })?;
+    }
+    Ok(())
+}
+
+fn synthesize_perfect_hash_impl(
+    keys: &[String],
+    budget: Option<&InvocationBudget>,
+) -> Result<PerfectHashPlan, PerfectHashError> {
     if keys.is_empty() {
         return Err("`@perfect_hash(...)` requires at least 1 static string key".into());
     }
@@ -800,14 +1080,37 @@ fn synthesize_perfect_hash_impl(keys: &[String]) -> Result<PerfectHashPlan, Stri
     if keys.len() > 64 {
         return Err("@perfect_hash supports up to 64 keys per table".into());
     }
-    let mut seen = HashSet::new();
-    for k in keys {
-        if !seen.insert(k.as_str()) {
-            return Err(format!("duplicate key `\"{k}\"` in `@perfect_hash(...)`"));
+    // The budgeted duplicate prepass is allocation-free: comparing borrowed
+    // keys avoids HashSet bucket storage that is difficult to bound exactly.
+    // The legacy path retains its original HashSet implementation.
+    if budget.is_some() {
+        for (index, key) in keys.iter().enumerate() {
+            for previous in &keys[..index] {
+                perfect_hash_charge_work(budget, 1)?;
+                if previous == key {
+                    return Err(format!("duplicate key `\"{key}\"` in `@perfect_hash(...)`").into());
+                }
+            }
+        }
+    } else {
+        let mut seen = HashSet::new();
+        for key in keys {
+            if !seen.insert(key.as_str()) {
+                return Err(format!("duplicate key `\"{key}\"` in `@perfect_hash(...)`").into());
+            }
         }
     }
     let n = keys.len();
-    let min_cap = (n * 2).next_power_of_two().max(4);
+    let min_cap = n
+        .checked_mul(2)
+        .ok_or_else(|| {
+            perfect_hash_resource(
+                budget,
+                BudgetError::overflow("perfect-hash capacity overflow"),
+            )
+        })?
+        .next_power_of_two()
+        .max(4);
     for extra_shift in 0u32..=3 {
         let cap = min_cap << extra_shift;
         if cap > 512 { break; }
@@ -815,9 +1118,39 @@ fn synthesize_perfect_hash_impl(keys: &[String]) -> Result<PerfectHashPlan, Stri
         let mask = cap - 1;
         let mut seed = 0xCBF2_9CE4_8422_2325u64;
         for _attempt in 0..4096 {
-            let mut slots = vec![None; cap];
+            let attempt_work = cap
+                .checked_add(keys.len())
+                .and_then(|value| value.checked_add(1))
+                .ok_or_else(|| {
+                    perfect_hash_resource(
+                        budget,
+                        BudgetError::overflow("perfect-hash attempt work overflow"),
+                    )
+                })?;
+            // Initialize the table and perform its slot checks only after the
+            // corresponding CTFE work has been accepted.
+            perfect_hash_charge_work(budget, attempt_work)?;
+            perfect_hash_charge_allocation(
+                budget,
+                cap,
+                std::mem::size_of::<Option<usize>>(),
+            )?;
+            let mut slots = if budget.is_some() {
+                let mut values = Vec::new();
+                values.try_reserve_exact(cap).map_err(|_| {
+                    perfect_hash_resource(
+                        budget,
+                        BudgetError::allocation_failed("cannot allocate perfect-hash table"),
+                    )
+                })?;
+                values.resize(cap, None);
+                values
+            } else {
+                vec![None; cap]
+            };
             let mut ok = true;
             for (idx, k) in keys.iter().enumerate() {
+                perfect_hash_charge_work(budget, k.len().max(1))?;
                 let h = fnv1a_seeded(k, seed);
                 let bucket = (h as usize) & mask;
                 if slots[bucket].is_some() {
@@ -850,18 +1183,16 @@ pub fn synthesize_perfect_hash_with_budget(
     if let Err(error) = budget.ensure_ok() {
         return Err(PerfectHashError::Resource(error));
     }
-    if let Err(error) = validate_perfect_hash_keys(keys, &budget.limits()) {
-        budget.record_failure(error.clone());
+    if let Err(error) = validate_perfect_hash_keys_impl(keys, &budget.limits(), Some(budget)) {
         return Err(PerfectHashError::Resource(error));
     }
-    synthesize_perfect_hash_impl(keys).map_err(PerfectHashError::Invalid)
+    synthesize_perfect_hash_impl(keys, Some(budget))
 }
 
 /// Compatibility entry point for callers which only need a plan or a string
 /// error.  New frontend code must use the budget-aware entry point above.
 pub fn synthesize_perfect_hash(keys: &[String]) -> Result<PerfectHashPlan, String> {
-    let budget = InvocationBudget::new();
-    synthesize_perfect_hash_with_budget(keys, &budget).map_err(|error| match error {
+    synthesize_perfect_hash_impl(keys, None).map_err(|error| match error {
         PerfectHashError::Invalid(message) => message,
         PerfectHashError::Resource(error) => error.message,
     })
@@ -1683,6 +2014,142 @@ pub fn sir_fn_call_depth(root: &str, funcs: &[SirFunc]) -> i64 {
 #[derive(Debug, Clone)]
 enum Edge { Eps(usize), Start(usize), End(usize), Byte(RegexNode, usize) }
 
+#[derive(Debug, Clone, Copy)]
+struct RegexNfaBounds {
+    states: usize,
+    edges: usize,
+    work: usize,
+}
+
+fn regex_nfa_bounds_at(
+    node: &RegexNode,
+    depth: usize,
+    budget: &InvocationBudget,
+) -> Result<(usize, usize, usize), BudgetError> {
+    if depth > budget.limits().nesting_depth {
+        return Err(BudgetError::new(
+            BudgetErrorKind::NestingDepth,
+            format!("regex nesting exceeds the {} limit", budget.limits().nesting_depth),
+        ));
+    }
+    budget.ensure_ok()?;
+    budget.charge_ctfe_work(1)?;
+    let next_depth = depth.checked_add(1).ok_or_else(|| {
+        BudgetError::overflow("regex nesting counter overflow")
+    })?;
+    match node {
+        RegexNode::Empty => Ok((0, 0, 0)),
+        RegexNode::Seq(nodes) => {
+            let mut extra_states = 0usize;
+            let mut edges = 0usize;
+            let mut work = 0usize;
+            for child in nodes {
+                let (child_states, child_edges, child_work) =
+                    regex_nfa_bounds_at(child, next_depth, budget)?;
+                extra_states = extra_states.checked_add(child_states).ok_or_else(|| {
+                    BudgetError::overflow("regex state count overflow")
+                })?;
+                edges = edges.checked_add(child_edges).ok_or_else(|| {
+                    BudgetError::overflow("regex edge count overflow")
+                })?;
+                work = work.checked_add(child_work).ok_or_else(|| {
+                    BudgetError::overflow("regex work count overflow")
+                })?;
+            }
+            Ok((extra_states, edges, work))
+        }
+        RegexNode::Alt(left, right) => {
+            let (left_states, left_edges, left_work) =
+                regex_nfa_bounds_at(left, next_depth, budget)?;
+            let (right_states, right_edges, right_work) =
+                regex_nfa_bounds_at(right, next_depth, budget)?;
+            let extra_states = left_states
+                .checked_add(right_states)
+                .and_then(|n| n.checked_add(1))
+                .ok_or_else(|| BudgetError::overflow("regex state count overflow"))?;
+            let edges = left_edges
+                .checked_add(right_edges)
+                .and_then(|n| n.checked_add(2))
+                .ok_or_else(|| BudgetError::overflow("regex edge count overflow"))?;
+            let work = left_work
+                .checked_add(right_work)
+                .and_then(|n| n.checked_add(1))
+                .ok_or_else(|| BudgetError::overflow("regex work count overflow"))?;
+            Ok((extra_states, edges, work))
+        }
+        RegexNode::Repeat { inner, min, max } => {
+            let (inner_states, inner_edges, inner_work) =
+                regex_nfa_bounds_at(inner, next_depth, budget)?;
+            match max {
+                Some(max) => {
+                    // The legacy lowering builds `min` copies after the
+                    // bounded `min..max` wrappers; `max(min, max)` is a safe
+                    // upper bound for both cases.
+                    let count = (*min).max(*max);
+                    let states_per_copy = inner_states
+                        .checked_add(1)
+                        .ok_or_else(|| BudgetError::overflow("regex state count overflow"))?;
+                    let edges_per_copy = inner_edges
+                        .checked_add(2)
+                        .ok_or_else(|| BudgetError::overflow("regex edge count overflow"))?;
+                    let work_per_copy = inner_work
+                        .checked_add(1)
+                        .ok_or_else(|| BudgetError::overflow("regex work count overflow"))?;
+                    Ok((
+                        count.checked_mul(states_per_copy).ok_or_else(|| {
+                            BudgetError::overflow("regex repeat state count overflow")
+                        })?,
+                        count.checked_mul(edges_per_copy).ok_or_else(|| {
+                            BudgetError::overflow("regex repeat edge count overflow")
+                        })?,
+                        count.checked_mul(work_per_copy).ok_or_else(|| {
+                            BudgetError::overflow("regex repeat work count overflow")
+                        })?,
+                    ))
+                }
+                None => {
+                    let copies = min.checked_add(1).ok_or_else(|| {
+                        BudgetError::overflow("regex repeat count overflow")
+                    })?;
+                    let extra_states = copies
+                        .checked_mul(inner_states)
+                        .and_then(|n| n.checked_add(1))
+                        .ok_or_else(|| BudgetError::overflow("regex repeat state count overflow"))?;
+                    let edges = copies
+                        .checked_mul(inner_edges)
+                        .and_then(|n| n.checked_add(2))
+                        .ok_or_else(|| BudgetError::overflow("regex repeat edge count overflow"))?;
+                    let work_per_copy = inner_work
+                        .checked_add(1)
+                        .ok_or_else(|| BudgetError::overflow("regex work count overflow"))?;
+                    let work = copies
+                        .checked_mul(work_per_copy)
+                        .and_then(|n| n.checked_add(1))
+                        .ok_or_else(|| BudgetError::overflow("regex repeat work count overflow"))?;
+                    Ok((extra_states, edges, work))
+                }
+            }
+        }
+        _ => Ok((1, 1, 1)),
+    }
+}
+
+fn regex_nfa_bounds(root: &RegexNode, budget: &InvocationBudget) -> Result<RegexNfaBounds, BudgetError> {
+    budget.ensure_ok()?;
+    let result: Result<RegexNfaBounds, BudgetError> = (|| {
+        let (extra_states, edges, build_work) = regex_nfa_bounds_at(root, 1, budget)?;
+        // regex_nfa starts with one outer state before lowering the root.
+        let states = extra_states.checked_add(1).ok_or_else(|| {
+            BudgetError::overflow("regex state count overflow")
+        })?;
+        Ok(RegexNfaBounds { states, edges, work: build_work })
+    })();
+    if let Err(error) = &result {
+        budget.record_failure(error.clone());
+    }
+    result
+}
+
 fn regex_nfa(root: &RegexNode) -> (Vec<Vec<Edge>>, usize) {
     fn state(g: &mut Vec<Vec<Edge>>) -> usize { let i = g.len(); g.push(Vec::new()); i }
     fn build(n: &RegexNode, exit: usize, g: &mut Vec<Vec<Edge>>) -> usize {
@@ -1719,44 +2186,226 @@ fn regex_nfa(root: &RegexNode) -> (Vec<Vec<Edge>>, usize) {
     (g, entry)
 }
 
-pub fn synthesize_regex_golda_fns(prefix: &str, root: &RegexNode) -> String {
-    fn merge(arr: &str, dest: usize, value: &str, changed: bool) -> String {
-        format!("if {arr}[{dest}] == 0 or {value} < {arr}[{dest}] {{\n{arr}[{dest}] = {value}\n{}\n}}\n", if changed { "changed = true" } else { "" })
+#[derive(Default)]
+struct RegexCountWriter {
+    len: usize,
+}
+
+impl std::fmt::Write for RegexCountWriter {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.len = self.len.checked_add(text.len()).ok_or(std::fmt::Error)?;
+        Ok(())
     }
-    let (g, entry) = regex_nfa(root);
-    let len = g.len();
-    let mut src = format!("pure fn {prefix}_find(s: str) -> int {{\nlet n = str_len(s)\nlet mut cur = [0; {len}]\nlet mut nxt = [0; {len}]\nlet mut p = 0\nlet mut best = -1\nwhile p <= n {{\nif cur[{entry}] == 0 {{ cur[{entry}] = p + 1 }}\nlet mut changed = true\nwhile changed {{\nchanged = false\n");
-    for (i, edges) in g.iter().enumerate() {
-        for e in edges {
-            let (to, guard) = match e { Edge::Eps(k) => (*k,"true"), Edge::Start(k) => (*k,"p == 0"), Edge::End(k) => (*k,"p == n"), Edge::Byte(_,_) => continue };
-            src.push_str(&format!("if cur[{i}] != 0 and {guard} {{\nlet v = cur[{i}]\n{} }}\n",merge("cur",to,"v",true)));
+}
+
+/// A formatting writer which measures first, charges the resulting capacity
+/// growth, and only then reserves and writes.  The compatibility path uses the
+/// same formatting operations without an invocation budget.
+struct RegexSourceWriter<'a> {
+    output: String,
+    budget: Option<&'a InvocationBudget>,
+}
+
+impl<'a> RegexSourceWriter<'a> {
+    fn new(budget: Option<&'a InvocationBudget>) -> Self {
+        Self { output: String::new(), budget }
+    }
+
+    fn write(&mut self, args: std::fmt::Arguments<'_>) -> Result<(), BudgetError> {
+        let result: Result<(), BudgetError> = (|| {
+            let Some(budget) = self.budget else {
+                std::fmt::Write::write_fmt(&mut self.output, args)
+                    .map_err(|_| BudgetError::allocation_failed("cannot write regex source"))?;
+                return Ok(());
+            };
+            budget.ensure_ok()?;
+            let mut counter = RegexCountWriter::default();
+            std::fmt::Write::write_fmt(&mut counter, args)
+                .map_err(|_| BudgetError::overflow("regex source length overflow"))?;
+            let amount = counter.len;
+            let needed = self.output.len().checked_add(amount).ok_or_else(|| {
+                BudgetError::overflow("regex source byte count overflow")
+            })?;
+            let grow = needed.saturating_sub(self.output.capacity());
+            budget.charge_allocation_bytes(grow)?;
+            budget.charge_ctfe_work(amount)?;
+            self.output.try_reserve_exact(amount).map_err(|_| {
+                BudgetError::allocation_failed("cannot grow generated regex source")
+            })?;
+            std::fmt::Write::write_fmt(&mut self.output, args)
+                .map_err(|_| BudgetError::allocation_failed("cannot write regex source"))?;
+            Ok(())
+        })();
+        if let (Some(budget), Err(error)) = (self.budget, &result) {
+            budget.record_failure(error.clone());
+        }
+        result
+    }
+
+    fn push_str(&mut self, text: &str) -> Result<(), BudgetError> {
+        self.write(format_args!("{}", text))
+    }
+}
+
+fn charge_regex_source_nfa(
+    bounds: &RegexNfaBounds,
+    budget: &InvocationBudget,
+) -> Result<(), BudgetError> {
+    let build_work = bounds
+        .work
+        .checked_add(bounds.states)
+        .and_then(|value| value.checked_add(bounds.edges))
+        .and_then(|value| value.checked_add(1))
+        .ok_or_else(|| BudgetError::overflow("regex lowering work overflow"))?;
+    budget.charge_ctfe_work(build_work)?;
+
+    // Cover the outer/inner graph vectors and cloned Byte nodes before the
+    // legacy lowering allocates them.  Generated source itself is charged by
+    // RegexSourceWriter as each formatted fragment is emitted.
+    let state_slot_bytes = std::mem::size_of::<Vec<Edge>>()
+        .checked_mul(2)
+        .ok_or_else(|| BudgetError::overflow("regex state slot size overflow"))?;
+    let edge_slot_bytes = std::mem::size_of::<Edge>()
+        .checked_mul(2)
+        .ok_or_else(|| BudgetError::overflow("regex edge slot size overflow"))?;
+    let graph_states = bounds
+        .states
+        .checked_mul(state_slot_bytes)
+        .ok_or_else(|| BudgetError::overflow("regex state allocation overflow"))?;
+    let graph_edges = bounds
+        .edges
+        .checked_mul(edge_slot_bytes)
+        .ok_or_else(|| BudgetError::overflow("regex edge allocation overflow"))?;
+    let cloned_nodes = bounds
+        .edges
+        .checked_mul(std::mem::size_of::<RegexNode>())
+        .ok_or_else(|| BudgetError::overflow("regex node clone overflow"))?;
+    let total = graph_states
+        .checked_add(graph_edges)
+        .and_then(|n| n.checked_add(cloned_nodes))
+        .ok_or_else(|| BudgetError::overflow("regex allocation total overflow"))?;
+    budget.charge_allocation_bytes(total)
+}
+
+fn write_regex_merge(
+    src: &mut RegexSourceWriter<'_>,
+    arr: &str,
+    dest: usize,
+    value: &str,
+    changed: bool,
+) -> Result<(), BudgetError> {
+    src.write(format_args!(
+        "if {arr}[{dest}] == 0 or {value} < {arr}[{dest}] {{\n{arr}[{dest}] = {value}\n"
+    ))?;
+    if changed {
+        src.push_str("changed = true")?;
+    }
+    src.push_str("\n}\n")
+}
+
+fn write_regex_condition(
+    src: &mut RegexSourceWriter<'_>,
+    atom: &RegexNode,
+) -> Result<(), BudgetError> {
+    match atom {
+        RegexNode::AnyByte => src.push_str("c != 10"),
+        RegexNode::Byte(byte) => src.write(format_args!("c == {byte}")),
+        RegexNode::CharClass { bitmap, negated } => {
+            if *negated {
+                src.push_str("not (")?;
+            } else {
+                src.push_str("(")?;
+            }
+            let mut first = true;
+            for (q, word) in bitmap.iter().enumerate() {
+                if *word == 0 {
+                    continue;
+                }
+                if !first {
+                    src.push_str(" or ")?;
+                }
+                src.write(format_args!(
+                    "((c >> 6) == {q} and ((0x{word:016x} >> (c & 63)) & 1) != 0)"
+                ))?;
+                first = false;
+            }
+            if first {
+                src.push_str("false")?;
+            }
+            src.push_str(")")
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn synthesize_regex_golda_fns_impl(
+    prefix: &str,
+    root: &RegexNode,
+    budget: Option<&InvocationBudget>,
+) -> Result<String, BudgetError> {
+    if let Some(budget) = budget {
+        let bounds = regex_nfa_bounds(root, budget)?;
+        let charge = charge_regex_source_nfa(&bounds, budget);
+        if let Err(error) = charge {
+            budget.record_failure(error.clone());
+            return Err(error);
         }
     }
-    src.push_str("}\nif cur[0] != 0 {\nlet hit = cur[0] - 1\nif best == -1 or hit < best { best = hit }\n}\nif p == n { break }\nlet c = str_byte_at(s, p)\n");
-    for (i,edges) in g.iter().enumerate() {
+
+    let (g, entry) = regex_nfa(root);
+    let len = g.len();
+    let mut src = RegexSourceWriter::new(budget);
+    src.write(format_args!("pure fn {prefix}_find(s: str) -> int {{\nlet n = str_len(s)\nlet mut cur = [0; {len}]\nlet mut nxt = [0; {len}]\nlet mut p = 0\nlet mut best = -1\nwhile p <= n {{\nif cur[{entry}] == 0 {{ cur[{entry}] = p + 1 }}\nlet mut changed = true\nwhile changed {{\nchanged = false\n"))?;
+    for (i, edges) in g.iter().enumerate() {
         for e in edges {
-            if let Edge::Byte(atom,to) = e {
-                let cond = match atom {
-                    RegexNode::AnyByte => "c != 10".into(),
-                    RegexNode::Byte(b) => format!("c == {b}"),
-                    RegexNode::CharClass { bitmap, negated } => {
-                        let mut parts = Vec::new();
-                        for (q,w) in bitmap.iter().enumerate() {
-                            if *w != 0 { parts.push(format!("((c >> 6) == {q} and ((0x{w:016x} >> (c & 63)) & 1) != 0)")); }
-                        }
-                        let hit = if parts.is_empty() { "false".into() } else { parts.join(" or ") };
-                        if *negated { format!("not ({hit})") } else { format!("({hit})") }
-                    }
-                    _ => unreachable!()
-                };
-                src.push_str(&format!("if cur[{i}] != 0 and ({cond}) {{\nlet v = cur[{i}]\n{} }}\n",merge("nxt",*to,"v",false)));
+            let (to, guard) = match e {
+                Edge::Eps(k) => (*k, "true"),
+                Edge::Start(k) => (*k, "p == 0"),
+                Edge::End(k) => (*k, "p == n"),
+                Edge::Byte(_, _) => continue,
+            };
+            src.write(format_args!(
+                "if cur[{i}] != 0 and {guard} {{\nlet v = cur[{i}]\n"
+            ))?;
+            write_regex_merge(&mut src, "cur", to, "v", true)?;
+            src.push_str(" }\n")?;
+        }
+    }
+    src.push_str("}\nif cur[0] != 0 {\nlet hit = cur[0] - 1\nif best == -1 or hit < best { best = hit }\n}\nif p == n { break }\nlet c = str_byte_at(s, p)\n")?;
+    for (i, edges) in g.iter().enumerate() {
+        for e in edges {
+            if let Edge::Byte(atom, to) = e {
+                src.write(format_args!("if cur[{i}] != 0 and ("))?;
+                write_regex_condition(&mut src, atom)?;
+                src.write(format_args!(") {{\nlet v = cur[{i}]\n"))?;
+                write_regex_merge(&mut src, "nxt", *to, "v", false)?;
+                src.push_str(" }\n")?;
             }
         }
     }
     // Constant indices make bounds checks trivial and let SROA scalarize small NFAs.
-    for i in 0..len { src.push_str(&format!("cur[{i}] = nxt[{i}]\nnxt[{i}] = 0\n")); }
-    src.push_str(&format!("p = p + 1\n}}\nreturn best\n}}\npure fn {prefix}_match(s: str) -> bool {{ return {prefix}_find(s) >= 0 }}\n"));
-    src
+    for i in 0..len {
+        src.write(format_args!("cur[{i}] = nxt[{i}]\nnxt[{i}] = 0\n"))?;
+    }
+    src.write(format_args!("p = p + 1\n}}\nreturn best\n}}\npure fn {prefix}_match(s: str) -> bool {{ return {prefix}_find(s) >= 0 }}\n"))?;
+    Ok(src.output)
+}
+
+/// Compatibility source generator.  Compiler paths with an invocation budget
+/// must use [`synthesize_regex_golda_fns_with_budget`].
+pub fn synthesize_regex_golda_fns(prefix: &str, root: &RegexNode) -> String {
+    synthesize_regex_golda_fns_impl(prefix, root, None)
+        .expect("infallible regex source generation failed")
+}
+
+/// Generate the same helper source while charging NFA lowering, formatting
+/// work, and every owned output-string growth against the shared budget.
+pub fn synthesize_regex_golda_fns_with_budget(
+    prefix: &str,
+    root: &RegexNode,
+    budget: &InvocationBudget,
+) -> Result<String, BudgetError> {
+    synthesize_regex_golda_fns_impl(prefix, root, Some(budget))
 }
 
 #[cfg(test)]
