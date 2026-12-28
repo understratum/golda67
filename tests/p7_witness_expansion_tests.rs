@@ -101,7 +101,7 @@ fn load_stmt(slot: usize, base: usize, idx: SirExpr) -> SirStmt {
     let_stmt(slot, SirExpr::Index { base_slot: base, idx: Box::new(idx), elem_size: 8 })
 }
 fn stmt_wit(rule: &str, before: Vec<SirStmt>, after: Vec<SirStmt>) -> StmtWitness {
-    StmtWitness { rule: rule.to_string(), before, after }
+    StmtWitness { rule: rule.to_string(), before, after, callee: None }
 }
 
 #[test]
