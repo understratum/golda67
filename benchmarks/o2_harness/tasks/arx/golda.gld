@@ -1,0 +1,21 @@
+// O2 harness task "arx": 8-word ARX mixing with 32-bit rotations (sha-like
+// add/rotate/xor, masked to 32 bits), 2000000 rounds. Output: "arx rounds=2000000 digest=S0 S7"
+fn rotl32(x: int, r: int) -> int {
+    return ((x << r) | (x >> (32 - r))) & 0xffffffff
+}
+
+fn main() -> int {
+    let rounds = black_box(2000000)
+    let mut s = [0; 8]
+    for i in 0..8 {
+        s[i] = (i * 0x9e3779b9 + 0x243f6a88) & 0xffffffff
+    }
+    for _ in 0..rounds {
+        for i in 0..8 {
+            let a = s[i] + s[(i + 1) & 7]
+            s[i] = rotl32((a & 0xffffffff) ^ s[(i + 3) & 7], 7)
+        }
+    }
+    println("arx rounds=", rounds, " digest=", s[0], " ", s[7])
+    return 0
+}

@@ -1,0 +1,1 @@
+✓ Built `/tmp/o2_work_main/bin/fib/golda-O2` (linux-x86_64, O2, profile `x86-64`, 1065 bytes) in 911 µs

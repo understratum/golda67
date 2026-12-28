@@ -1,0 +1,106 @@
+name: Linux unreachable cwd gate
+# Mandatory real-kernel gate for the disconnected-cwd (chroot) regression
+# of getcwd_bytes: the deterministic ptrace injections prove wrapper
+# behavior given substituted results, but only this job proves the real
+# namespace+chroot case on an actual Linux kernel. GOLDA_FORCE_UNREACHABLE_TEST
+# turns any unavailability (missing user namespaces, seccomp policy) into
+# a hard failure instead of a loud skip, so the gate cannot silently pass
+# by not running.
+#
+# Failure propagation is deliberately double-fixed (review remark about a
+# possibly false-green pipeline):
+#   1. every `run:` step declares `shell: bash`, which GitHub expands to
+#      `bash --noprofile --norc -eo pipefail {0}` — explicit and
+#      unambiguous, unlike the default `bash -e {0}` without pipefail;
+#   2. the gate command itself lives in
+#      .github/scripts/unreachable-cwd-gate.sh under its own
+#      `set -euo pipefail`, invoked as a single command (no pipes in the
+#      workflow around it).
+# Every normal run additionally executes the script's `--negative` mode:
+# it re-runs the gate with simulated unavailability under force and
+# succeeds only if cargo test fails — so a regression back to a
+# false-green wiring turns this job red immediately.
+on:
+  workflow_dispatch:
+    inputs:
+      negative:
+        description: 'Controlled negative run: simulate unavailability under force — the job is EXPECTED to fail'
+        type: boolean
+        default: false
+  pull_request:
+  push:
+    branches:
+      - main
+permissions:
+  contents: read
+jobs:
+  unreachable-cwd-mandatory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GOLDA_FORCE_UNREACHABLE_TEST: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Environment probes (surfaced as annotations)
+        shell: bash
+        run: |
+          set -o pipefail
+          rustc --version | sed 's/^/::notice::rustc: /'
+          grep -E "^(NoNewPrivs|Seccomp|Seccomp_filters|CapEff|CapBnd):" /proc/self/status | sed 's/^/::notice::proc-status: /'
+          echo "::notice::apparmor-label: $(cat /proc/self/attr/current 2>/dev/null || echo unknown)"
+          cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null | sed 's/^/::notice::apparmor_restrict_unprivileged_userns: /' || true
+          python3 -c "import ctypes, os; libc = ctypes.CDLL('libc.so.6', use_errno=True); rc = libc.unshare(0x10000000); err = ctypes.get_errno(); print('unshare(CLONE_NEWUSER) rc=%s errno=%s %s' % (rc, err, os.strerror(err) if err else 'ok'))" | sed 's/^/::notice::unshare: /'
+          python3 -c "
+          import ctypes, os, signal
+          pid = os.fork()
+          if pid == 0:
+              libc = ctypes.CDLL(None, use_errno=True)
+              libc.ptrace.argtypes = [ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p]
+              if libc.ptrace(0, 0, None, None) != 0:
+                  os._exit(8)
+              os.kill(os.getpid(), signal.SIGSTOP)
+              os._exit(9)
+          _, st = os.waitpid(pid, 0)
+          if os.WIFEXITED(st) and os.WEXITSTATUS(st) == 8:
+              print('ptrace TRACEME: DENIED')
+          elif os.WIFSTOPPED(st):
+              print('ptrace TRACEME: OK (child stopped under trace)')
+              try:
+                  os.kill(pid, signal.SIGKILL)
+                  os.waitpid(pid, 0)
+              except ProcessLookupError:
+                  pass
+          else:
+              print('ptrace TRACEME: unexpected status', st)
+          " | sed 's/^/::notice::ptrace: /'
+      - name: Guarantee a userns/chroot-capable environment
+        shell: bash
+        run: |
+          # Ubuntu >= 23.10 default: kernel.apparmor_restrict_unprivileged_userns=1
+          # transitions an unprofiled process that creates a user namespace
+          # into the `unprivileged_userns` AppArmor profile, which allows
+          # userns but denies every capability inside it — so unshare
+          # succeeds while chroot fails with EPERM (measured on this
+          # runner; that is why the real-kernel gate went red on hosts
+          # with the restriction enabled and green on hosts without it).
+          # The review requires a job in an environment guaranteed to
+          # support userns/chroot, so the restriction is turned off for
+          # this job's VM and the values before/after are annotated.
+          before="$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo missing)"
+          if [ "$before" = "1" ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          after="$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo missing)"
+          echo "::notice::apparmor_restrict_unprivileged_userns: before=$before after=$after"
+      - name: Run getcwd/uname tests (mandatory real-kernel gate)
+        if: ${{ !inputs.negative }}
+        shell: bash
+        run: bash .github/scripts/unreachable-cwd-gate.sh
+      - name: Negative wiring check (gate must fail under simulated unavailability)
+        if: ${{ !inputs.negative }}
+        shell: bash
+        run: bash .github/scripts/unreachable-cwd-gate.sh --negative
+      - name: Controlled negative (simulate unavailability; job MUST fail)
+        if: ${{ inputs.negative }}
+        shell: bash
+        run: GOLDA_UNREACHABLE_SIMULATE_UNAVAILABLE=1 bash .github/scripts/unreachable-cwd-gate.sh

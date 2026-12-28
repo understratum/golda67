@@ -1,0 +1,12 @@
+// O2 harness task "fib": naive recursive Fibonacci, input via black_box.
+// Output: "fib(35) = 9227465"
+fn fib(n: int) -> int {
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn main() -> int {
+    let n = black_box(35)
+    println("fib(", n, ") = ", fib(n))
+    return 0
+}

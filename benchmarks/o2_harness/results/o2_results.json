@@ -1,0 +1,464 @@
+{
+  "env": {
+    "golda": "golda 1.0.0 (strict LL(1) [346 prods, 0 conflicts], Zero-Vtable Static Traits & `impl`, Zero-Copy `str`/`&[T]` ADTs, Zero-Annotation Futamura Engine + Direct LIR CFG, Bounded Generics, `defer`/`errdefer`, Built-in `golda test`, 67 `std` namespaces, 158 `std` types, 180 `@comptime` intrinsics, #![forbid(unsafe_code)], targets: linux-x86_64, windows-x86_64, linux-aarch64, linux-riscv64)",
+    "rustc": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+    "cc": "cc (Debian 12.2.0-14+deb12u1) 12.2.0",
+    "python": "3.11.2",
+    "kernel": "6.1.158+",
+    "machine": "x86_64",
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.60GHz",
+    "nproc": 2
+  },
+  "runs": 5,
+  "build_runs": 3,
+  "reference": "c-O2",
+  "rustc_flags": "-C linker=cc -C link-self-contained=no -C link-arg=-fuse-ld=bfd",
+  "blood": {
+    "available": false,
+    "reason": "BLOOD_BIN not set"
+  },
+  "records": [
+    {
+      "task": "fib",
+      "impl": "golda-O0",
+      "status": "MEASURED",
+      "build_ms_median": 2.6,
+      "build_ms_all": [
+        3.1,
+        2.6,
+        2.2
+      ],
+      "sha256": "21f2c850cf3061c349459417ce1728aa470cd1cf3b8a1b6a711e19b06273c9f6",
+      "build_hash_stable": true,
+      "run_ms_median": 88.9,
+      "run_ms_all": [
+        90.3,
+        89.9,
+        88.9,
+        87.5,
+        86.1
+      ],
+      "exit": 0,
+      "stdout": "fib(35) = 9227465\n",
+      "run_output_stable": true,
+      "gate": "PASS",
+      "ratio_vs_c_O2": 4.19
+    },
+    {
+      "task": "fib",
+      "impl": "golda-O2",
+      "status": "MEASURED",
+      "build_ms_median": 2.5,
+      "build_ms_all": [
+        2.9,
+        2.5,
+        2.4
+      ],
+      "sha256": "66b6a09d8f5b57213f11e2acb4a1ef426d7503ba38ba01115d5f879f1a8a09e7",
+      "build_hash_stable": true,
+      "run_ms_median": 63.9,
+      "run_ms_all": [
+        63.4,
+        63.9,
+        63.7,
+        77.4,
+        90.0
+      ],
+      "exit": 0,
+      "stdout": "fib(35) = 9227465\n",
+      "run_output_stable": true,
+      "gate": "PASS",
+      "ratio_vs_c_O2": 3.01
+    },
+    {
+      "task": "fib",
+      "impl": "rust-O",
+      "status": "MEASURED",
+      "build_ms_median": 161.5,
+      "build_ms_all": [
+        161.5,
+        177.0,
+        159.4
+      ],
+      "sha256": "368b8309b0861d1b03d234d0cd5d865a86fa9b7c6c005ed2f09c63bc158cbae6",
+      "build_hash_stable": true,
+      "run_ms_median": 28.5,
+      "run_ms_all": [
+        28.5,
+        27.9,
+        34.8,
+        34.8,
+        28.1
+      ],
+      "exit": 0,
+      "stdout": "fib(35) = 9227465\n",
+      "run_output_stable": true,
+      "gate": "PASS",
+      "ratio_vs_c_O2": 1.34
+    },
+    {
+      "task": "fib",
+      "impl": "c-O2",
+      "status": "MEASURED",
+      "build_ms_median": 70.9,
+      "build_ms_all": [
+        69.3,
+        70.9,
+        80.8
+      ],
+      "sha256": "d2e93325eb1ef2b13afb1788bd2220b9e53632eaa8f762bb81ffb552fb9b5ce3",
+      "build_hash_stable": true,
+      "run_ms_median": 21.2,
+      "run_ms_all": [
+        23.6,
+        22.1,
+        21.2,
+        20.7,
+        20.4
+      ],
+      "exit": 0,
+      "stdout": "fib(35) = 9227465\n",
+      "run_output_stable": true,
+      "gate": "PASS",
+      "ratio_vs_c_O2": 1.0
+    },
+    {
+      "task": "fib",
+      "impl": "blood",
+      "status": "NOT_MEASURED",
+      "reason": "BLOOD_BIN not set"
+    },
+    {
+      "task": "sort",
+      "impl": "golda-O0",
+      "status": "MEASURED",
+      "build_ms_median": 6.5,
+      "build_ms_all": [
+        6.5,
+        6.5,
+        6.0
+      ],
+      "sha256": "f7436bdd451b8c89fdb81797d0136d8a0103b1f4f93ee34e8d058926fea6d2e8",
+      "build_hash_stable": true,
+      "run_ms_median": 27.4,
+      "run_ms_all": [
+        25.6,
+        27.4,
+        24.3,
+        38.2,
+        36.0
+      ],
+      "exit": 0,
+      "stdout": "sort n=3000 first=89 last=1048148 checksum=3167472113845\n",
+      "run_output_stable": true,
+      "gate": "PASS",
+      "ratio_vs_c_O2": 1.32
+    },
+    {
+      "task": "sort",
+      "impl": "golda-O2",
+      "status": "MEASURED",
+      "build_ms_median": 16.7,
+      "build_ms_all": [
+        18.3,
+        14.9,
+        16.7
+      ],
+      "sha256": "738b669090a9b4f16e3c81da9c0cfe4d43a3c418bf5e47875051e7182aed9f1a",
+      "build_hash_stable": true,
+      "run_ms_median": 16.4,
+      "run_ms_all": [
+        17.8,
+        16.4,
+        16.1,
+        16.4,
+        29.1
+      ],
+      "exit": 0,
+      "stdout": "sort n=3000 first=89 last=1048148 checksum=3167472113845\n",
+      "run_output_stable": true,
+      "gate": "PASS",
+      "ratio_vs_c_O2": 0.79
+    },
+    {
+      "task": "sort",
+      "impl": "rust-O",
+      "status": "MEASURED",
+      "build_ms_median": 185.6,
+      "build_ms_all": [
+        185.6,
+        210.6,
+        175.6
+      ],
+      "sha256": "dc2fc5b5d9d66fefa734999ec046c72bcc3dd734ea4f4d3303cc9873e0505c5e",
+      "build_hash_stable": true,
+      "run_ms_median": 5.2,
+      "run_ms_all": [
+        5.4,
+        4.9,
+        4.8,
+        6.2,
+        5.2
+      ],
+      "exit": 0,
+      "stdout": "sort n=3000 first=89 last=1048148 checksum=3167472113845\n",
+      "run_output_stable": true,
+      "gate": "PASS",
+      "ratio_vs_c_O2": 0.25
+    },
+    {
+      "task": "sort",
+      "impl": "c-O2",
+      "status": "MEASURED",
+      "build_ms_median": 56.1,
+      "build_ms_all": [
+        68.1,
+        51.2,
+        56.1
+      ],
+      "sha256": "ff06d0c5530f58d8b5bac8361f8331a28bb59ed801095598cde2c2204ee29092",
+      "build_hash_stable": true,
+      "run_ms_median": 20.8,
+      "run_ms_all": [
+        21.1,
+        20.5,
+        20.7,
+        20.8,
+        22.4
+      ],
+      "exit": 0,
+      "stdout": "sort n=3000 first=89 last=1048148 checksum=3167472113845\n",
+      "run_output_stable": true,
+      "gate": "PASS",
+      "ratio_vs_c_O2": 1.0
+    },
+    {
+      "task": "sort",
+      "impl": "blood",
+      "status": "NOT_MEASURED",
+      "reason": "BLOOD_BIN not set"
+    },
+    {
+      "task": "search",
+      "impl": "golda-O0",
+      "status": "MEASURED",
+      "build_ms_median": 63.2,
+      "build_ms_all": [
+        61.8,
+        63.2,
+        64.2
+      ],
+      "sha256": "555cd4352369546148a61e8912f2643056886cfc14a205c50b702a76eb3c97bc",
+      "build_hash_stable": true,
+      "run_ms_median": 186.5,
+      "run_ms_all": [
+        197.6,
+        193.6,
+        186.5,
+        183.8,
+        173.7
+      ],
+      "exit": 0,
+      "stdout": "search n=50000 passes=400 matches=800\n",
+      "run_output_stable": true,
+      "gate": "PASS",
+      "ratio_vs_c_O2": 2.41
+    },
+    {
+      "task": "search",
+      "impl": "golda-O2",
+      "status": "MEASURED",
+      "build_ms_median": 161.8,
+      "build_ms_all": [
+        156.6,
+        206.0,
+        161.8
+      ],
+      "sha256": "ba9fa3ae2990011d55deadbac385209d40b4abf776de66f49ad93f43dbf27539",
+      "build_hash_stable": true,
+      "run_ms_median": 125.9,
+      "run_ms_all": [
+        128.9,
+        125.9,
+        124.9,
+        123.4,
+        126.9
+      ],
+      "exit": 0,
+      "stdout": "search n=50000 passes=400 matches=800\n",
+      "run_output_stable": true,
+      "gate": "PASS",
+      "ratio_vs_c_O2": 1.62
+    },
+    {
+      "task": "search",
+      "impl": "rust-O",
+      "status": "MEASURED",
+      "build_ms_median": 178.0,
+      "build_ms_all": [
+        176.9,
+        178.0,
+        197.1
+      ],
+      "sha256": "9de29feff68e219ceaa8d5a078caf477a7d4f0d0c7fd3bce55fd0eb25e6ca388",
+      "build_hash_stable": true,
+      "run_ms_median": 80.9,
+      "run_ms_all": [
+        86.1,
+        85.1,
+        76.3,
+        75.7,
+        80.9
+      ],
+      "exit": 0,
+      "stdout": "search n=50000 passes=400 matches=800\n",
+      "run_output_stable": true,
+      "gate": "PASS",
+      "ratio_vs_c_O2": 1.04
+    },
+    {
+      "task": "search",
+      "impl": "c-O2",
+      "status": "MEASURED",
+      "build_ms_median": 57.8,
+      "build_ms_all": [
+        57.8,
+        66.0,
+        51.6
+      ],
+      "sha256": "2312d0c8ad94372819063306227e3fad86cb294df9892441a9a9e0ac75d6bef4",
+      "build_hash_stable": true,
+      "run_ms_median": 77.5,
+      "run_ms_all": [
+        85.4,
+        78.1,
+        76.8,
+        76.5,
+        77.5
+      ],
+      "exit": 0,
+      "stdout": "search n=50000 passes=400 matches=800\n",
+      "run_output_stable": true,
+      "gate": "PASS",
+      "ratio_vs_c_O2": 1.0
+    },
+    {
+      "task": "search",
+      "impl": "blood",
+      "status": "NOT_MEASURED",
+      "reason": "BLOOD_BIN not set"
+    },
+    {
+      "task": "arx",
+      "impl": "golda-O0",
+      "status": "MEASURED",
+      "build_ms_median": 3.4,
+      "build_ms_all": [
+        3.4,
+        3.5,
+        3.2
+      ],
+      "sha256": "ae106daee691a8b3cbf3f5316c7ac11fa8ceeb20101aec3e77b1a32fbd5a3219",
+      "build_hash_stable": true,
+      "run_ms_median": 161.6,
+      "run_ms_all": [
+        161.6,
+        163.1,
+        191.1,
+        159.3,
+        147.7
+      ],
+      "exit": 0,
+      "stdout": "arx rounds=2000000 digest=1598239936 1314902848\n",
+      "run_output_stable": true,
+      "gate": "PASS",
+      "ratio_vs_c_O2": 8.46
+    },
+    {
+      "task": "arx",
+      "impl": "golda-O2",
+      "status": "MEASURED",
+      "build_ms_median": 4.1,
+      "build_ms_all": [
+        4.2,
+        3.9,
+        4.1
+      ],
+      "sha256": "895fbc9c3839a840270a5083b9595c1be03131ce032ccfe0e9b6ace68ef80ceb",
+      "build_hash_stable": true,
+      "run_ms_median": 29.8,
+      "run_ms_all": [
+        34.6,
+        30.1,
+        29.4,
+        27.2,
+        29.8
+      ],
+      "exit": 0,
+      "stdout": "arx rounds=2000000 digest=1598239936 1314902848\n",
+      "run_output_stable": true,
+      "gate": "PASS",
+      "ratio_vs_c_O2": 1.56
+    },
+    {
+      "task": "arx",
+      "impl": "rust-O",
+      "status": "MEASURED",
+      "build_ms_median": 152.2,
+      "build_ms_all": [
+        146.1,
+        152.2,
+        178.0
+      ],
+      "sha256": "ed095269dfda7c025274e4dc9a7980ec404385a399c48287c1dbe4c9167baddf",
+      "build_hash_stable": true,
+      "run_ms_median": 14.3,
+      "run_ms_all": [
+        14.3,
+        13.7,
+        14.6,
+        13.9,
+        14.5
+      ],
+      "exit": 0,
+      "stdout": "arx rounds=2000000 digest=1598239936 1314902848\n",
+      "run_output_stable": true,
+      "gate": "PASS",
+      "ratio_vs_c_O2": 0.75
+    },
+    {
+      "task": "arx",
+      "impl": "c-O2",
+      "status": "MEASURED",
+      "build_ms_median": 51.9,
+      "build_ms_all": [
+        49.3,
+        52.0,
+        51.9
+      ],
+      "sha256": "304dd975d376e383109448da809e7242d8cc11c4c73e21cfbfed83af4497787b",
+      "build_hash_stable": true,
+      "run_ms_median": 19.1,
+      "run_ms_all": [
+        19.5,
+        18.7,
+        18.2,
+        24.1,
+        19.1
+      ],
+      "exit": 0,
+      "stdout": "arx rounds=2000000 digest=1598239936 1314902848\n",
+      "run_output_stable": true,
+      "gate": "PASS",
+      "ratio_vs_c_O2": 1.0
+    },
+    {
+      "task": "arx",
+      "impl": "blood",
+      "status": "NOT_MEASURED",
+      "reason": "BLOOD_BIN not set"
+    }
+  ],
+  "gate_failures": [],
+  "gate": "PASS"
+}
