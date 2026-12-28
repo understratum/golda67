@@ -1394,3 +1394,29 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   сохраняет порядок 41,7 (inlining denied hard-deny структурой).
   Срез 0 — отдельным PR сейчас (только 31e4eb4), мерж координатором
   после чеков; S15 продолжается поверх.
+- 2026-12-28: агент 3 встал STOP #2 по R19/R20 (без коммита/PR,
+  дерево чистое на 57eec5d, preservation stash dd55122): бюджетное
+  разрешение на regalloc.rs не снимает конфликт infallible-
+  сигнатуры allocate_registers_and_frame -> RegAllocPlan —
+  exhaustion нельзя выразить честно без default/partial плана,
+  паники или смены сигнатуры; фейковый fail-closed wrapper агент
+  делать отказался (правильно). Координатор СВЕРИЛ карту вызовов:
+  всего два — hw_safety.rs:1631 (сам R20 max-stack путь) и
+  codegen_x86_64.rs:1182 (один сайт; aarch64/riscv64 эту функцию
+  не зовут). РЕШЕНИЕ: budgeted-вариант в regalloc.rs
+  (allocate_registers_and_frame_with_budget -> Result<RegAllocPlan,
+  E0905-диагностика>, charge-before-work по внутренним проходам,
+  общий InvocationBudget) + legacy-сигнатура сохранена байт-в-
+  байт через общий internal с Option-бюджетом (None = прежнее
+  поведение, БЕЗ обещания учёта — фейкового fail-closed не
+  выдумывать). hw_safety R20-путь обязан использовать budgeted-
+  вариант (E0905 пробрасывается в диагностику max-stack caller'а
+  frontend.rs:17032 его зоны). Сайт codegen_x86_64:1182 мигрировать
+  ТОЛЬКО если объемлющая функция уже fallible (Result-канал);
+  infallible => оставить legacy + задокументированный остаток
+  (учёт regalloc на x86_64-кодогенном пути — будущий пакет
+  codegen-учёта зоны агента 6; сигнатуру allocate_registers_and_
+  frame в этом срезе НЕ ломать). R20-закрытие формулируется по
+  своему пути (DFS+callee+budgeted regalloc), legacy-остаток —
+  явно в docs и здесь. R19 пакетом идёт без изменений; STOP
+  по второму разу этим контрактом не требуется.
