@@ -1701,3 +1701,23 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   full-array reduction canonicalization (whole-loop StmtRule:
   точный паттерн 0..len literal, elem 8, acc≠base, checker
   rebuild'ит canonical after сам).
+- 2026-12-28: агент 4 сдал S20 PR #218 (head 38a233b, 7 файлов
+  +737/−4), смержен самим агентом (merge 638f68c; координатор
+  сверил вживую: состав, чеки 6/6 pass). C10 full-array reduction:
+  поправка карты — сайт живёт в ssa_opt.rs (LICM ForRange arm),
+  не superopt.rs как в дизайне. Checker full_array_reduction
+  зеркалит экстрактор arm-for-arm по пробнику живых форм
+  (коммутированная сумма сайтом отвергается — чекер зеркалит
+  отказ; 0..arr.len() доходит свёрнутым Int-литералом; плюс
+  locals-зеркало Array(Int, len==range_len) и доп. acc≠iter —
+  латентный зазор сайта на патологической форме закрыт deny в
+  безопасную сторону). After строит чекер сам, сравнение
+  структурно (expr_eq). 22 теста (len0 — только checker-уровень:
+  фронтенд запрещает zero-length массивы; site-формы на O1).
+  Пины: 2× p7_admitted +1 объяснены (BCE/SCEV обнажает форму для
+  LICM; замерено пробником). Compile-time +3.1% внутри разброса.
+  Остаток класса C: 5→4 (C11, C12, C13, C16; CfgGraph-оговорка
+  отдельно). Следующий срез агента 4: S21 — C11 CFG branch-temp
+  folding (cfg_branch_temp_fold StmtRule поверх полного CfgGraph:
+  один блок на witness, граф идентичен кроме term целевого блока,
+  F4 interference по окну после Let).
