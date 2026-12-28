@@ -1491,6 +1491,35 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   #[ignore] со ссылкой на I-21 + прогон --ignored в теле PR
   как зафиксированный FAIL (B4 — фикс); eager/lazy пробел —
   валидный шаблон или явная декларация гэпа в отчёте B2.
+- 2026-12-28: агент 4 сдал S16 PR #211 (head f456bf8, 7 файлов
+  +1103/−33): F4-lite построен — WindowFrame в trust.rs (slot
+  writes incl. iter-слоты, mem-base writes incl. FieldAssign/
+  SimdVecLoop, call kills, любая вложенность), stmt_interferes
+  переписан поверх него; вердикты бит-в-бит (rejected/forward
+  счётчики идентичны pre-S16 — STOP-условие рефакторинга не
+  сработало). C14 single_use_forward: recount (одно чтение incl.
+  вложенные/implicit), interference по between-окну + execution-
+  order prefix внутри use-стмента (If-веточная опасность,
+  структурно невидимая сайту, — найдена и закрыта срезом; сайт
+  форвардит только pure-scalar init), полная checker-подстановка
+  cf_subst_complete со структурным сравнением, hard deny любой
+  политики; wiring гейтом на клоне trial-стмента до мутации
+  (deny => Let остаётся). Пины: 4 точных p7_admitted в
+  p7_integration +1 каждый (C14-адмишен; дельты замерены до
+  правок, объяснены у ассертов; прочие счётчики неизменны) —
+  координатор сверил ханки. Честность site-теста принята: на
+  уровне исходника окно нейтрализуется SSA-версионированием
+  раньше сайта, hazard запинен на checker-уровне (комментарий
+  исправлен агентом, вакуумости не заявлено). 19 тестов;
+  compile-time медианы 16.26s → 15.39s (разброс, регрессии нет).
+  Чеки 6/6 pass вживую; PR #211 СМЕРЖЕН (d834d1d). Остаток класса
+  C: 8→7 (CfgGraph-оговорка S15 сохранена). Попутно в main лёг
+  PR #210 агента 1 (Phase B группа 1: Fat-pointer схемы,
+  4 файла, merge 2a24c80). Следующий срез агента 4: S17 — C8 GVN
+  scalar steps (copy-alias 1b + available-expr 2) на F4 WindowFrame:
+  windowed witness с version-replay (def структурно равен,
+  версии dep-слотов неизменны по окну, mem-kills для load-
+  bearing ключей; loop bodies = kills; position-based версии).
 - 2026-12-28: агент 6 сдал ETXTBSY срез 1 PR #206 (head dd9fe0b,
   7 файлов +169/−97 от слитой базы с #198–#201): tests/support/
   spawn.rs — retry ТОЛЬКО raw_os_error()==Some(26), 50 попыток ×
