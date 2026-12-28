@@ -453,3 +453,34 @@ loop_nest debug-panics on span-overflowing literal ranges before
 superopt (pre-existing, outside C4). Battery: zero pin updates;
 compiler_tests wall median 13.36s -> 14.25s (+6.7% steady-state,
 under escalation threshold).
+
+Addendum S15 (C7 inlining): the `inline_expansion` stmt rule
+(src/trust.rs) admits whole-function inline expansions at the
+live whole_prog site (src/whole_prog.rs registries; the earlier
+superopt wiring is stage-1 on a dead path -- tiers.rs passes
+prior_funcs=&[]) only when the checker re-derives the expansion
+from the witness window plus a callee snapshot: site-shaped
+interpretations (superopt kernel; whole_prog expr cost<=28
+single terminal; whole_prog block 2..=6 Lets with sequential
+substitution), generalized roots (Let/Assign/Return/Expr/
+If-cond/IndexAssign), cost and speculatable mirrors, and
+snapshot exclusions mirroring the site registration filters
+exactly (shared addresses, async, param qword>1; purity is not
+a site condition and is not checked). Two checker-side
+completeness properties carry the safety argument: substitution
+is complete (site subst gaps on FloatBin/Fma/RuntimeDivMagic/
+ClosedForm*/ParReduce/Await deny on divergence -- safe
+direction, test-pinned), and at non-strict positions every
+materialized prelude Let must be droppable (constant-divisor
+Div/Rem/SafeDiv by k != 0,-1 admitted as non-trapping in the
+C7-local cf_droppable; variable divisors deny DroppedTrap;
+effectful args deny DroppedEffect). Structural obligations
+hard-deny at any policy with no counter movement; admission
+increments p7_admitted and the site counts whole_prog_inlined
+post-admission only, rolling back caller_locals/segment on
+deny. Residuals (recorded): CfgGraph pre_term expansions stay
+ungated-counted (stage-1 precedent, outside S15 scope);
+codegen evaluates Call args right-to-left while
+trust::eval_expr is left-to-right (pre-existing backend
+property, observed not changed); compile-time wall median
+14.67s -> 15.06s (+2.7%), battery green with zero pin updates.

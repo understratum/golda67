@@ -366,6 +366,16 @@ them unconditionally (**latent**: spurious trap/effect reorder under
 non-strict position; Verdict: real, narrow).
 Est. **8–12 h**. Slice S15.
 
+**Status (S15 implemented):** the superopt site above turned out
+dead (tiers.rs passes prior_funcs=&[]); the live site is
+whole_prog.rs (expr/block registries). Implemented per
+coordinator decision A: superopt wiring kept as stage-1,
+whole_prog gated via snapshot registries + events/rollback;
+checker mirrors site registration filters exactly (purity not
+checked); CfgGraph terms remain an ungated documented residual.
+See the S15 addenda in p7_ungated_inventory.md /
+p7_whitelist_audit.md.
+
 ### C8. GVN scalar steps (copy-alias 1b, available-expr 2)
 
 Sites: `ssa_opt.rs:1508` (copy_alias → `Var(src)`), `:1524`
