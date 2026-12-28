@@ -8012,6 +8012,115 @@ fn cf_dest_fresh(
     true
 }
 
+fn cf_expr_store_into(e: &SirExpr, prot: &HashSet<usize>) -> bool {
+    // Expr forms that store into a slot as a side effect
+    // (ArrayLit/ArrayRepeat/StructLit `slot` field) are
+    // invisible to the F4-lite write scan (it records only the
+    // value subexpressions), so write obligations scan for
+    // them explicitly. Traversal mirrors
+    // collect_expr_var_reads.
+    match e {
+        SirExpr::ArrayLit { slot, elems } | SirExpr::StructLit { slot, fields: elems } => {
+            prot.contains(slot) || elems.iter().any(|x| cf_expr_store_into(x, prot))
+        }
+        SirExpr::ArrayRepeat { slot, val, .. } => {
+            prot.contains(slot) || cf_expr_store_into(val, prot)
+        }
+        SirExpr::Var(_) | SirExpr::Await { .. } | SirExpr::FieldLoad { .. }
+        | SirExpr::Int(_) | SirExpr::FloatBits(_) | SirExpr::Bool(_) | SirExpr::StrId(_) => false,
+        SirExpr::Index { idx, .. } => cf_expr_store_into(idx, prot),
+        SirExpr::SafeGetOr { idx, fallback, .. } => {
+            cf_expr_store_into(idx, prot) || cf_expr_store_into(fallback, prot)
+        }
+        SirExpr::RuntimeDivMagic { dividend, divisor, .. } => {
+            cf_expr_store_into(dividend, prot) || cf_expr_store_into(divisor, prot)
+        }
+        SirExpr::Unary { expr: a, .. }
+        | SirExpr::Popcnt(a)
+        | SirExpr::Tzcnt(a)
+        | SirExpr::Lzcnt(a)
+        | SirExpr::Bswap(a)
+        | SirExpr::Blsr(a)
+        | SirExpr::Blsi(a)
+        | SirExpr::Abs(a)
+        | SirExpr::ClosedFormSquareSum { end: a }
+        | SirExpr::ClosedFormXorZeroToN { end: a } => cf_expr_store_into(a, prot),
+        SirExpr::ClosedFormLinearSum { start, end, .. } => {
+            cf_expr_store_into(start, prot) || cf_expr_store_into(end, prot)
+        }
+        SirExpr::Binary { lhs, rhs, .. }
+        | SirExpr::FloatBin { lhs, rhs, .. }
+        | SirExpr::Rotl(lhs, rhs)
+        | SirExpr::Rotr(lhs, rhs)
+        | SirExpr::AndNot(lhs, rhs)
+        | SirExpr::Min(lhs, rhs)
+        | SirExpr::Max(lhs, rhs) => {
+            cf_expr_store_into(lhs, prot) || cf_expr_store_into(rhs, prot)
+        }
+        SirExpr::Fma { a, b, c } | SirExpr::Clamp(a, b, c)
+        | SirExpr::Select { cond: a, then_val: b, else_val: c } => {
+            cf_expr_store_into(a, prot) || cf_expr_store_into(b, prot) || cf_expr_store_into(c, prot)
+        }
+        SirExpr::Lea { base, index, .. } => {
+            base.as_ref().is_some_and(|b| cf_expr_store_into(b, prot))
+                || cf_expr_store_into(index, prot)
+        }
+        SirExpr::Call { args, .. } | SirExpr::StdCall { args, .. } => {
+            args.iter().any(|a| cf_expr_store_into(a, prot))
+        }
+        SirExpr::ParReduce { start, end, init, body_expr, .. } => {
+            cf_expr_store_into(start, prot)
+                || cf_expr_store_into(end, prot)
+                || cf_expr_store_into(init, prot)
+                || cf_expr_store_into(body_expr, prot)
+        }
+    }
+}
+
+fn cf_stmt_store_into(s: &SirStmt, prot: &HashSet<usize>) -> bool {
+    // Statement coverage mirrors collect_stmt_var_reads.
+    match s {
+        SirStmt::Let { init, .. } | SirStmt::Assign { val: init, .. } | SirStmt::Expr(init) => {
+            cf_expr_store_into(init, prot)
+        }
+        SirStmt::IndexAssign { idx, val, .. } => {
+            cf_expr_store_into(idx, prot) || cf_expr_store_into(val, prot)
+        }
+        SirStmt::FieldAssign { val, .. } => cf_expr_store_into(val, prot),
+        SirStmt::Return(Some(v)) => cf_expr_store_into(v, prot),
+        SirStmt::If { cond, then_body, else_body } => {
+            cf_expr_store_into(cond, prot)
+                || then_body.iter().any(|x| cf_stmt_store_into(x, prot))
+                || else_body.iter().any(|x| cf_stmt_store_into(x, prot))
+        }
+        SirStmt::While { cond, body } => {
+            cf_expr_store_into(cond, prot)
+                || body.iter().any(|x| cf_stmt_store_into(x, prot))
+        }
+        SirStmt::ForRange { start, end, body, .. } => {
+            cf_expr_store_into(start, prot)
+                || cf_expr_store_into(end, prot)
+                || body.iter().any(|x| cf_stmt_store_into(x, prot))
+        }
+        SirStmt::Switch { scrut, cases, default_body } => {
+            cf_expr_store_into(scrut, prot)
+                || cases.iter().flat_map(|(_, b)| b.iter()).any(|x| cf_stmt_store_into(x, prot))
+                || default_body.iter().any(|x| cf_stmt_store_into(x, prot))
+        }
+        SirStmt::Prefetch { idx, .. } => cf_expr_store_into(idx, prot),
+        SirStmt::TailCallSelf { args } => args.iter().any(|a| cf_expr_store_into(a, prot)),
+        SirStmt::CfgGraph { blocks, .. } => blocks.iter().any(|b| {
+            b.stmts.iter().any(|x| cf_stmt_store_into(x, prot))
+                || match &b.term {
+                    SirCfgTerm::Branch { cond, .. } => cf_expr_store_into(cond, prot),
+                    SirCfgTerm::Return(Some(v)) => cf_expr_store_into(v, prot),
+                    _ => false,
+                }
+        }),
+        SirStmt::SimdVecLoop { .. } | SirStmt::Return(None) | SirStmt::Break | SirStmt::Continue => false,
+    }
+}
+
 fn cf_lit_interval(e: &SirExpr) -> (Option<i64>, Option<i64>) {
     // Literal-only interval (lo, hi); None = unbounded on that
     // side. Any Var or unaccounted form widens to full -- a
@@ -8265,6 +8374,13 @@ fn cf_bce_slice_proven(
                     break;
                 }
             }
+            if ok
+                && between
+                    .iter()
+                    .any(|&bi| blocks[bi].stmts.iter().any(|s| cf_stmt_store_into(s, &prot)))
+            {
+                ok = false;
+            }
             if !ok || w.all_mems {
                 continue;
             }
@@ -8417,6 +8533,20 @@ fn check_cfg_branch_load_hoist(w: &StmtWitness) -> WitnessVerdict {
     }
     if w.all_mems || prot.iter().any(|p| w.scalars.contains(p) || w.mems.contains(p)) {
         return deny(WD::DroppedEffect);
+    }
+    // Expr-side slot stores (ArrayLit/ArrayRepeat/StructLit)
+    // are invisible to the write scan above; scan explicitly.
+    for &ci in &chain {
+        if b_blocks[ci].stmts.iter().any(|s| cf_stmt_store_into(s, &prot)) {
+            return deny(WD::DroppedEffect);
+        }
+    }
+    for &ci in &chain_set {
+        if let SirCfgTerm::Branch { cond, .. } = &b_blocks[ci].term {
+            if cf_expr_store_into(cond, &prot) {
+                return deny(WD::DroppedEffect);
+            }
+        }
     }
     if !cf_dest_fresh(b_blocks, root_idx, &chain_set, dest, &load, &id_to_idx) {
         return deny(WD::DroppedEffect);
