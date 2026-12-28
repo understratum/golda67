@@ -4160,26 +4160,141 @@ fn contains_call_stmt(s: &SirStmt) -> bool {
     }
 }
 
+/// F4-lite window frame (S16): a reusable view over a statement
+/// slice exposing the interference scans the windowed checkers
+/// share — slot writes, memory-base writes, call kills — at ANY
+/// nesting depth (If/While/ForRange/Switch/CfgGraph bodies
+/// included; a purely top-level scan would miss conditional
+/// writes in the window). Extracted from the load_forwarding
+/// scanners; consumers add their own predicates over these sets.
+/// Slot writes = Let/Assign targets plus ForRange iter slots.
+/// Memory-base writes = IndexAssign/FieldAssign bases plus
+/// SimdVecLoop dst slots (writes through a base slot).
+struct WindowFrame<'a> {
+    stmts: &'a [SirStmt],
+}
+
+impl<'a> WindowFrame<'a> {
+    fn new(stmts: &'a [SirStmt]) -> Self {
+        Self { stmts }
+    }
+
+    /// Any call (user or std) anywhere inside the window,
+    /// recursively (contains_call_stmt walks exprs and bodies).
+    fn has_call(&self) -> bool {
+        self.stmts.iter().any(contains_call_stmt)
+    }
+
+    fn slot_writes(&self) -> std::collections::HashSet<usize> {
+        let mut out = std::collections::HashSet::new();
+        collect_window_slot_writes(self.stmts, &mut out);
+        out
+    }
+
+    fn mem_base_writes(&self) -> std::collections::HashSet<usize> {
+        let mut out = std::collections::HashSet::new();
+        collect_window_mem_base_writes(self.stmts, &mut out);
+        out
+    }
+
+    /// load_forwarding compatibility predicate over this frame:
+    /// any call, any store into `base`, any (re)bind of `base` or
+    /// `vs`. (Full F4-lite flavour: FieldAssign bases, SimdVecLoop
+    /// dst and ForRange iter slots count as interference here too,
+    /// where the pre-F4-lite stmt_interferes ignored them; on
+    /// well-typed windows the verdicts coincide — the array base
+    /// slot load_forwarding forwards from cannot be a struct
+    /// FieldAssign base, and an iter-slot rebind of the forwarded
+    /// value slot was a latent unsound accept.)
+    fn interferes(&self, base: usize, vs: usize) -> bool {
+        if self.has_call() {
+            return true;
+        }
+        let slots = self.slot_writes();
+        slots.contains(&vs)
+            || slots.contains(&base)
+            || self.mem_base_writes().contains(&base)
+    }
+}
+
+fn collect_window_slot_writes(
+    stmts: &[SirStmt],
+    out: &mut std::collections::HashSet<usize>,
+) {
+    for s in stmts {
+        match s {
+            SirStmt::Let { slot, .. } | SirStmt::Assign { slot, .. } => {
+                out.insert(*slot);
+            }
+            SirStmt::ForRange { iter_slot, body, .. } => {
+                out.insert(*iter_slot);
+                collect_window_slot_writes(body, out);
+            }
+            SirStmt::If { then_body, else_body, .. } => {
+                collect_window_slot_writes(then_body, out);
+                collect_window_slot_writes(else_body, out);
+            }
+            SirStmt::While { body, .. } => collect_window_slot_writes(body, out),
+            SirStmt::Switch { cases, default_body, .. } => {
+                for (_, cb) in cases {
+                    collect_window_slot_writes(cb, out);
+                }
+                collect_window_slot_writes(default_body, out);
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for b in blocks {
+                    collect_window_slot_writes(&b.stmts, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_window_mem_base_writes(
+    stmts: &[SirStmt],
+    out: &mut std::collections::HashSet<usize>,
+) {
+    for s in stmts {
+        match s {
+            SirStmt::IndexAssign { base_slot, .. }
+            | SirStmt::FieldAssign { base_slot, .. } => {
+                out.insert(*base_slot);
+            }
+            SirStmt::SimdVecLoop { dst_slot, .. } => {
+                out.insert(*dst_slot);
+            }
+            SirStmt::If { then_body, else_body, .. } => {
+                collect_window_mem_base_writes(then_body, out);
+                collect_window_mem_base_writes(else_body, out);
+            }
+            SirStmt::While { body, .. } | SirStmt::ForRange { body, .. } => {
+                collect_window_mem_base_writes(body, out);
+            }
+            SirStmt::Switch { cases, default_body, .. } => {
+                for (_, cb) in cases {
+                    collect_window_mem_base_writes(cb, out);
+                }
+                collect_window_mem_base_writes(default_body, out);
+            }
+            SirStmt::CfgGraph { blocks, .. } => {
+                for b in blocks {
+                    collect_window_mem_base_writes(&b.stmts, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Interference scan for load_forwarding: any call anywhere inside the
 /// statement (contains_call_stmt recurses), any store into the forwarded
 /// array, and any (re)bind of the base or value slot — at ANY nesting
 /// depth (If/While/ForRange/Switch/CfgGraph bodies included). A purely
 /// top-level scan would miss conditional writes in the window.
+/// Implemented over the F4-lite WindowFrame (S16).
 fn stmt_interferes(s: &SirStmt, base: usize, vs: usize) -> bool {
-    if contains_call_stmt(s) { return true; }
-    match s {
-        SirStmt::IndexAssign { base_slot, .. } => *base_slot == base,
-        SirStmt::Let { slot, .. } | SirStmt::Assign { slot, .. } => *slot == vs || *slot == base,
-        SirStmt::If { then_body, else_body, .. } =>
-            then_body.iter().chain(else_body.iter()).any(|x| stmt_interferes(x, base, vs)),
-        SirStmt::While { body, .. } | SirStmt::ForRange { body, .. } =>
-            body.iter().any(|x| stmt_interferes(x, base, vs)),
-        SirStmt::Switch { cases, default_body, .. } =>
-            cases.iter().flat_map(|(_, b)| b.iter()).chain(default_body.iter()).any(|x| stmt_interferes(x, base, vs)),
-        SirStmt::CfgGraph { blocks, .. } =>
-            blocks.iter().flat_map(|b| b.stmts.iter()).any(|x| stmt_interferes(x, base, vs)),
-        _ => false,
-    }
+    WindowFrame::new(std::slice::from_ref(s)).interferes(base, vs)
 }
 
 pub fn check_stmt_witness(w: &StmtWitness, func: &SirFunc) -> WitnessVerdict {
