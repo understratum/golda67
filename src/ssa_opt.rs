@@ -1996,7 +1996,31 @@ fn run_licm_and_runtime_hoist(
                 );
 
                 out.extend(preheader);
-                if let Some(reduced) = reduced_array_loop {
+                // S20/C10 gate: the canonicalization extractor
+                // is a claim; admission requires the
+                // full_array_reduction checker to re-derive the
+                // exact serial-reduction shape (locals mirror
+                // included). Hard deny at any policy -- on deny
+                // the ForRange is emitted untouched below.
+                let mut admitted_reduced = None;
+                if let Some(reduced) = &reduced_array_loop {
+                    let witness = crate::trust::StmtWitness {
+                        rule: "full_array_reduction".to_string(),
+                        before: vec![SirStmt::ForRange {
+                            iter_slot,
+                            start: start.clone(),
+                            end: end.clone(),
+                            body: inner.clone(),
+                            is_parallel,
+                        }],
+                        after: vec![reduced.clone()],
+                        callee: None,
+                    };
+                    if crate::trust::admit_full_array_reduction(&witness, locals, report) {
+                        admitted_reduced = Some(reduced.clone());
+                    }
+                }
+                if let Some(reduced) = admitted_reduced {
                     out.push(reduced);
                 } else {
                     out.push(SirStmt::ForRange {

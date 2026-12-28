@@ -621,3 +621,60 @@ exactly as recorded in the S15 addendum (without the
 caveat the count is 6). Facilities: F2, F3, F5 built;
 F4-lite built (C14/C8 consumers; C11/C16 next), full F4
 witness form unbuilt.
+
+Addendum S20 (C10 full-array reduction canonicalization):
+
+`canonicalize_full_array_reduction` -- note the site lives
+in src/ssa_opt.rs (LICM ForRange arm), not superopt.rs as
+design §C10 attributes it -- now gates through the
+`full_array_reduction` stmt rule (src/trust.rs) via
+`admit_full_array_reduction` (hard deny at any policy;
+p7_admitted is the admission record -- the site has no
+dedicated counter). The checker mirrors the site extractor
+arm for arm, re-derived independently: serial loop, start
+Int(0), end Int(len >= 0), body exactly one Assign
+`acc = Var(acc) + Index{base, Var(iter), elem_size 8}`,
+acc != base, base != iter, index slot == iter slot, and
+the locals mirror (base is Array(Int, len) with declared
+len == range_len; OperandType otherwise). Probe-established
+form facts on live sources: the commuted sum
+`acc = arr[i] + acc` is rejected by the site (LHS must be
+Var(acc)) and mirrored here; `0..arr.len()` reaches the
+site as a folded Int literal and canonicalizes. The
+checker additionally requires acc != iter (packet
+obligation; the site does not exclude that pathological
+shape -- deny is the safe direction, unreachable from
+well-typed source). The checker builds the expected
+after-form itself (`acc = acc + ArraySum(base)`) from the
+re-derived fields and compares structurally (expr_eq;
+Binary interval annotations are site output, not shape).
+Proof (recorded in code): wrapping i64 addition is
+associative/commutative mod 2^64, so ArraySum's reduction
+order equals the serial loop's; same elements within the
+same literal bounds (declared array length == literal
+range length -- no OOB delta); acc != base / base != iter
+(no aliasing); single-Assign body (base immutable across
+iterations, no dropped effects); iter read only in index
+position. On deny the ForRange is emitted untouched.
+Tests: tests/full_array_reduction_tests.rs (22: accepts
+incl. len 0/1; aliasing/shape/header denies; locals-mirror
+OperandType denies; forged-after variants; admit counting;
+site O1 canonicalization + deny-shape loop pins + executions
+at len 1/128/negatives. Len 0 is checker-pinned only: the
+frontend requires positive array lengths). Pins: 2 exact
+p7_admitted asserts +1 in p7_integration_tests (the BCE
+loop programs expose the exact reduction shape after SCEV
+elimination; probe-measured, explained at each assert;
+rejected counters unchanged). Compile-time wall median
+14.97s -> 15.43s (+3.1%, within baseline warm spread
+14.63-15.86s).
+
+Class-C remainder after S20: C11 CFG branch-temp fold, C12
+block merge, C13 branch-chain load hoist, C16 len
+rematerialization -- 4 items (C1, C2, C3, C4, C5,
+C6-stage-1, C7, C8, C9, C10, C14 closed; C15 closed inside
+B3; C6 stage-2 deferred), with the S15 CfgGraph inlining
+residual carried explicitly exactly as recorded in the
+S15 addendum (without the caveat the count is 5).
+Facilities: F2, F3, F5 built; F4-lite built (C14/C8
+consumers; C11/C16 next), full F4 witness form unbuilt.
