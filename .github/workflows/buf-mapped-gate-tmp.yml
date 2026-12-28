@@ -1,0 +1,37 @@
+name: TEMP buf-mapped gate
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - arena/6609a177-golda67
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Gate (lib, focused, compiler_tests, full)
+        shell: bash
+        run: |
+          set -u
+          mkdir -p gate-logs
+          rustc --version | tee gate-logs/versions.txt
+          cargo --version | tee -a gate-logs/versions.txt
+          cargo test --lib --no-fail-fast > gate-logs/lib.log 2>&1; echo "lib=$?" | tee -a gate-logs/status.txt
+          cargo test --no-fail-fast --test buf_mapped_schema_tests --test buf_mapped_lifetime_tests --test float_schema_tests --test fat_ptr_schema_tests --test page_mapping_runtime_tests > gate-logs/focused.log 2>&1; echo "focused=$?" | tee -a gate-logs/status.txt
+          cargo test --no-fail-fast --test compiler_tests > gate-logs/compiler_tests.log 2>&1; echo "compiler_tests=$?" | tee -a gate-logs/status.txt
+          cargo test --no-fail-fast > gate-logs/full.log 2>&1; echo "full=$?" | tee -a gate-logs/status.txt
+          cat gate-logs/status.txt
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-logs
+          path: gate-logs
+      - name: Verdict
+        shell: bash
+        run: |
+          set -u
+          if grep -q "=0$" gate-logs/status.txt && [ "$(wc -l < gate-logs/status.txt)" -eq 4 ]; then echo "GATE PASS"; else echo "GATE FAIL"; cat gate-logs/status.txt; exit 1; fi

@@ -904,6 +904,16 @@ pub(crate) const FLOAT_FAMILIES: &[&str] = &[
     "Fsqrt", "RsqrtFast", "FloatToBits", "BitsToFloat", "IntToFloat", "FloatToInt",
 ];
 
+/// Members of the Buf/Mapped group (P1 Buf/Mapped slice; design: benchmarks/p1_buf_mapped_design.md).
+/// Nine owner (`OwnedBuf`) members and thirteen page-mapping (`MappedPages`) members. Read by the
+/// cfg(test) coverage tests only; the schema itself is `group_schema`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const BUF_MAPPED_FAMILIES: &[&str] = &[
+    "AllocBuf", "EmptyBuf", "TryResizeBuf", "FreeBuf", "BufLen", "BufRead", "BufWrite", "BufCopy", "BufFill",
+    "MapPages", "ProtectPages", "UnmapPages", "DropEmptyMappedPages", "MappedLen", "MappedRead", "MappedWrite",
+    "AdvisePages", "Msync", "Mincore", "Mlock", "Munlock", "Mlock2",
+];
+
 /// Members of the string/slice/array group. Every variant of this family
 /// is listed by `group_schema`; anything else returns `None` (fail-closed).
 /// Read by the cfg(test) coverage tests only; the schema itself is `group_schema`.
@@ -968,6 +978,33 @@ impl StdFn {
             Fma => mk(Arity::Exact(3), &[A::Float, A::Float, A::Float], R::Float, false, false),
             FloatToBits | FloatToInt => mk(Arity::Exact(1), &[A::Float], R::Int, false, false),
             BitsToFloat | IntToFloat => mk(Arity::Exact(1), &[A::Int], R::Float, false, false),
+            // Buf/Mapped family (P1 Buf/Mapped slice; design D1-D4). `writes_operand0` is false for
+            // every member (D1): the flag cannot protect an owner operand, and write safety is the
+            // lifetime model. `cross_target` is true only for the seven members that have an
+            // AArch64/RISC-V arm and an admission in `page_sir_supported`. Every member is in
+            // `x86_runtime_supported`, so `x86_native` is true; the kernel-facing Mapped members are
+            // still Linux-only (`linux_only_host`), which the verifier reports separately.
+            EmptyBuf => mk(Arity::Exact(0), &[], R::Owned, false, false),
+            AllocBuf => mk(Arity::Exact(1), &[A::Int], R::Owned, false, false),
+            TryResizeBuf => mk(Arity::Exact(3), &[A::Owned, A::Int, A::Slice], R::Owned, false, false),
+            FreeBuf => mk(Arity::Exact(1), &[A::Owned], R::Void, false, false),
+            BufLen => mk(Arity::Exact(1), &[A::Owned], R::Int, false, false),
+            BufRead => mk(Arity::Exact(3), &[A::Owned, A::Int, A::Int], R::Int, false, false),
+            BufWrite => mk(Arity::Exact(3), &[A::Owned, A::Int, A::Int], R::Void, false, false),
+            BufCopy => mk(Arity::Exact(5), &[A::Owned, A::Int, A::Owned, A::Int, A::Int], R::Void, false, false),
+            BufFill => mk(Arity::Exact(4), &[A::Owned, A::Int, A::Int, A::Int], R::Void, false, false),
+            MapPages => mk(Arity::Exact(2), &[A::Int, A::Slice], R::Mapped, false, true),
+            ProtectPages => mk(Arity::Exact(3), &[A::Mapped, A::PageAccess, A::Slice], R::Mapped, false, true),
+            UnmapPages => mk(Arity::Exact(2), &[A::Mapped, A::Slice], R::Mapped, false, true),
+            DropEmptyMappedPages => mk(Arity::Exact(1), &[A::Mapped], R::Void, false, true),
+            MappedLen => mk(Arity::Exact(1), &[A::Mapped], R::Int, false, true),
+            MappedRead => mk(Arity::Exact(2), &[A::Mapped, A::Int], R::Int, false, true),
+            MappedWrite => mk(Arity::Exact(3), &[A::Mapped, A::Int, A::Int], R::Int, false, true),
+            AdvisePages => mk(Arity::Exact(2), &[A::Mapped, A::PageAdvice], R::Int, false, false),
+            Msync => mk(Arity::Exact(4), &[A::Mapped, A::Int, A::Int, A::Int], R::Int, false, false),
+            Mincore => mk(Arity::Exact(4), &[A::Mapped, A::Int, A::Int, A::ByteSlice { mutable: true }], R::Int, false, false),
+            Mlock | Munlock => mk(Arity::Exact(3), &[A::Mapped, A::Int, A::Int], R::Int, false, false),
+            Mlock2 => mk(Arity::Exact(4), &[A::Mapped, A::Int, A::Int, A::Bool], R::Int, false, false),
             // Fat-pointer family (P1 Fat slice). Pure; x86-64 native. Cross-target: not admitted
             // (absent from `page_sir_supported`), so `cross_target` is false. Operand kinds match
             // `signature()`, so no verifier change.
@@ -1031,7 +1068,13 @@ mod str_slice_array_schema_tests {
 
     #[test]
     fn every_listed_family_has_a_variant_in_all_and_every_group_variant_has_a_schema() {
-        for name in STR_SLICE_ARRAY_FAMILIES.iter().chain(SRET_REF_FAMILIES).chain(FAT_PTR_FAMILIES).chain(FLOAT_FAMILIES) {
+        for name in STR_SLICE_ARRAY_FAMILIES
+            .iter()
+            .chain(SRET_REF_FAMILIES)
+            .chain(FAT_PTR_FAMILIES)
+            .chain(FLOAT_FAMILIES)
+            .chain(BUF_MAPPED_FAMILIES)
+        {
             assert!(
                 ALL.iter().any(|f| family(*f) == *name),
                 "family {name} has no variant in ALL"
@@ -1043,7 +1086,8 @@ mod str_slice_array_schema_tests {
             let in_family = STR_SLICE_ARRAY_FAMILIES.contains(&fam.as_str())
                 || SRET_REF_FAMILIES.contains(&fam.as_str())
                 || FAT_PTR_FAMILIES.contains(&fam.as_str())
-                || FLOAT_FAMILIES.contains(&fam.as_str());
+                || FLOAT_FAMILIES.contains(&fam.as_str())
+                || BUF_MAPPED_FAMILIES.contains(&fam.as_str());
             assert_eq!(
                 func.group_schema().is_some(),
                 in_family,
@@ -1054,7 +1098,12 @@ mod str_slice_array_schema_tests {
             }
         }
         assert!(
-            covered >= STR_SLICE_ARRAY_FAMILIES.len() + SRET_REF_FAMILIES.len() + FAT_PTR_FAMILIES.len() + FLOAT_FAMILIES.len()
+            covered
+                >= STR_SLICE_ARRAY_FAMILIES.len()
+                    + SRET_REF_FAMILIES.len()
+                    + FAT_PTR_FAMILIES.len()
+                    + FLOAT_FAMILIES.len()
+                    + BUF_MAPPED_FAMILIES.len()
         );
     }
 
@@ -1065,7 +1114,8 @@ mod str_slice_array_schema_tests {
             assert_eq!(s.arity, func.sir_arity(), "{func:?} arity");
             assert_eq!(s.operands, func.signature().arguments, "{func:?} operands");
             assert_eq!(s.result, func.signature().result, "{func:?} result");
-            assert!(s.operands.len() >= 1, "{func:?}");
+            // EmptyBuf is the only member with no operands (sir_arity Exact(0)).
+            assert!(!s.operands.is_empty() || s.arity == Arity::Exact(0), "{func:?}");
         }
     }
 
@@ -1091,7 +1141,9 @@ mod str_slice_array_schema_tests {
         // Sret pair (P1 phase 5): arms exist in codegen_aarch64.rs and codegen_riscv64.rs.
         // SharedBorrow/SharedRead have no cross-target arm. Fat members are not in the verifier's
         // `page_sir_supported` admission list, so they are not cross-target either (the codegen
-        // arms are unreachable on AArch64/RISC-V).
+        // arms are unreachable on AArch64/RISC-V). Buf/Mapped: the seven admitted Mapped members
+        // have arms in codegen_aarch64.rs and codegen_riscv64.rs (`emit_page_runtime_call`, and the
+        // inline `DropEmptyMappedPages`); the other fifteen Buf/Mapped members have none.
         for &func in ALL {
             let Some(s) = func.group_schema() else { continue };
             let expected = matches!(
@@ -1100,6 +1152,13 @@ mod str_slice_array_schema_tests {
                     | StdFn::SliceGet { elem_size: 8, .. }
                     | StdFn::SretBorrow
                     | StdFn::SretStore { .. }
+                    | StdFn::MapPages
+                    | StdFn::ProtectPages
+                    | StdFn::UnmapPages
+                    | StdFn::DropEmptyMappedPages
+                    | StdFn::MappedLen
+                    | StdFn::MappedRead
+                    | StdFn::MappedWrite
             );
             assert_eq!(s.cross_target, expected, "{func:?}");
         }
