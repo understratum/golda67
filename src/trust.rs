@@ -6244,7 +6244,7 @@ fn cf_gvn_replace_nth_stmt(
             scrut: rec!(scrut),
             cases: cases
                 .iter()
-                .map(|(v, b)| (*v, recs!(b)))
+                .map(|(v, b)| (v.clone(), recs!(b)))
                 .collect(),
             default_body: recs!(default_body),
         },
