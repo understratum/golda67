@@ -545,7 +545,21 @@ sound, checker verifies term equality includes self-target ids — careful:
 two self-loop blocks have terms `Jump(self)` with *different* ids →
 not equal → not merged by site; checker must compare ids literally,
 which also keeps the proof trivial).
-Est. **6–8 h**. Slice S20.
+Est. **6–8 h**. Slice S20 (executed as S22).
+
+**Status (S22 implemented):** gated exactly as designed.
+Checker builds the expected after (site representative incl.
+fallthrough preference, entry remap, edge remap, retain, dense
+reindex) and string-compares; wiring admits per group (deny
+keeps the group, no rollback of admitted neighbours -- batch
+semantics change pinned by site tests). Attribution moved
+(superopt/ssa_opt line drift) and the slice number above was
+stale. Probe: site unreachable from plain sources at O1-O3
+(no CfgGraph survives; gvn_elim fires without CfgGraph), so
+site tests are hand-built SIR + oracle. 16 tests; pins zero;
+A/B 17.70s -> 17.14s median (both inside warm spread; gate
+fires only on CfgGraph bodies). Residual class C: 2 (C13,
+C16), S15 CfgGraph inlining residual unchanged.
 
 ### C13. CFG branch-chain load hoisting
 

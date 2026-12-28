@@ -1092,94 +1092,160 @@ fn dedup_identical_cfg_blocks(
     blocks: &mut Vec<SirCfgBlock>,
     report: &mut SuperoptReport,
 ) {
+    // S22/C12 gate: admission per group application (one
+    // witness per merge; whole-graph before/after built from
+    // the live blocks at that moment). A denied group stays
+    // unmerged without rolling back already admitted neighbor
+    // groups. Iteration/batch semantics otherwise preserved:
+    // snapshot signatures per pass (first-occurrence order),
+    // groups whose signature changed under earlier merges wait
+    // for the next pass, at most 4 passes, stop when nothing
+    // was admitted in a pass.
     for _ in 0..4 {
         let mut groups: HashMap<(Vec<SirStmt>, SirCfgTerm), Vec<usize>> = HashMap::new();
+        let mut sigs: Vec<(Vec<SirStmt>, SirCfgTerm)> = Vec::new();
         for (idx, b) in blocks.iter().enumerate() {
-            groups
-                .entry((b.stmts.clone(), b.term.clone()))
-                .or_default()
-                .push(idx);
+            let key = (b.stmts.clone(), b.term.clone());
+            if !groups.contains_key(&key) {
+                sigs.push(key.clone());
+            }
+            groups.entry(key).or_default().push(idx);
         }
-        let mut remap: HashMap<usize, usize> = HashMap::new();
-        for ((_, term), idxs) in &groups {
-            if idxs.len() < 2 {
+        let mut any_admitted = false;
+        for sig in &sigs {
+            if groups.get(sig).map(|g| g.len()).unwrap_or(0) < 2 {
                 continue;
             }
-            // Prefer the block `idx` whose next neighbor `blocks[idx + 1]` is its `Jump(t)` fallthrough!
-            let mut canon_idx = idxs[0];
-            if let SirCfgTerm::Jump(t) = term {
-                for &idx in idxs {
-                    if blocks.get(idx + 1).is_some_and(|nb| nb.id == *t) {
-                        canon_idx = idx;
-                        break;
-                    }
-                }
+            // Locate the group in the CURRENT blocks by signature.
+            let members: Vec<usize> = blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.stmts == sig.0 && b.term == sig.1)
+                .map(|(i, _)| i)
+                .collect();
+            if members.len() < 2 {
+                continue;
             }
-            let canon_id = blocks[canon_idx].id;
-            for &idx in idxs {
-                if idx != canon_idx {
-                    remap.insert(blocks[idx].id, canon_id);
-                }
+            let remap = cfg_merge_group_remap(blocks, &members);
+            let (after_entry, after_blocks) = {
+                let mut e = *entry;
+                let mut bs = blocks.clone();
+                cfg_merge_apply_live(&mut e, &mut bs, &remap);
+                (e, bs)
+            };
+            let witness = crate::trust::StmtWitness {
+                rule: "cfg_block_merge".to_string(),
+                before: vec![SirStmt::CfgGraph {
+                    entry: *entry,
+                    blocks: blocks.clone(),
+                }],
+                after: vec![SirStmt::CfgGraph {
+                    entry: after_entry,
+                    blocks: after_blocks,
+                }],
+                callee: None,
+            };
+            if crate::trust::admit_cfg_block_merge(&witness, report) {
+                let before_len = blocks.len();
+                cfg_merge_apply_live(entry, blocks, &remap);
+                report.ssa_gvn_eliminations += before_len.saturating_sub(blocks.len());
+                any_admitted = true;
             }
         }
-        if remap.is_empty() {
+        if !any_admitted {
             break;
         }
-        if let Some(&new_e) = remap.get(entry) {
-            *entry = new_e;
-        }
-        for b in blocks.iter_mut() {
-            match &mut b.term {
-                SirCfgTerm::Jump(t) => {
-                    if let Some(&nt) = remap.get(t) {
-                        *t = nt;
-                    }
-                }
-                SirCfgTerm::Branch {
-                    then_bb, else_bb, ..
-                } => {
-                    if let Some(&nt) = remap.get(then_bb) {
-                        *then_bb = nt;
-                    }
-                    if let Some(&ne) = remap.get(else_bb) {
-                        *else_bb = ne;
-                    }
-                }
-                _ => {}
+    }
+}
+
+/// Site representative + remap for one identical-block group,
+/// mirrored by the checker (`cf_cfg_merge_canon`): first
+/// member, except `Jump(t)` terms prefer the member whose
+/// immediate next block has id `t` (fallthrough).
+fn cfg_merge_group_remap(
+    blocks: &[SirCfgBlock],
+    members: &[usize],
+) -> HashMap<usize, usize> {
+    let mut canon_idx = members[0];
+    if let SirCfgTerm::Jump(t) = &blocks[members[0]].term {
+        for &idx in members {
+            if blocks.get(idx + 1).is_some_and(|nb| nb.id == *t) {
+                canon_idx = idx;
+                break;
             }
         }
-        let before = blocks.len();
-        blocks.retain(|b| !remap.contains_key(&b.id));
-        // Maintain strict `blocks[idx].id == idx` invariant required by `codegen` & `trust`!
-        let mut dense_map: HashMap<usize, usize> = HashMap::with_capacity(blocks.len());
-        for (new_idx, b) in blocks.iter_mut().enumerate() {
-            dense_map.insert(b.id, new_idx);
-            b.id = new_idx;
+    }
+    let canon_id = blocks[canon_idx].id;
+    let mut remap = HashMap::new();
+    for &idx in members {
+        if idx != canon_idx {
+            remap.insert(blocks[idx].id, canon_id);
         }
-        if let Some(&ne) = dense_map.get(entry) {
-            *entry = ne;
-        }
-        for b in blocks.iter_mut() {
-            match &mut b.term {
-                SirCfgTerm::Jump(t) => {
-                    if let Some(&nt) = dense_map.get(t) {
-                        *t = nt;
-                    }
+    }
+    remap
+}
+
+/// Apply one group's remap to (entry, blocks): retarget
+/// entry + every Jump/Branch edge, drop merged-away blocks,
+/// dense-reindex so `blocks[i].id == i` with entry and all
+/// edge targets remapped consistently (site ops, unchanged).
+fn cfg_merge_apply_live(
+    entry: &mut usize,
+    blocks: &mut Vec<SirCfgBlock>,
+    remap: &HashMap<usize, usize>,
+) {
+    if let Some(&new_e) = remap.get(entry) {
+        *entry = new_e;
+    }
+    for b in blocks.iter_mut() {
+        match &mut b.term {
+            SirCfgTerm::Jump(t) => {
+                if let Some(&nt) = remap.get(t) {
+                    *t = nt;
                 }
-                SirCfgTerm::Branch {
-                    then_bb, else_bb, ..
-                } => {
-                    if let Some(&nt) = dense_map.get(then_bb) {
-                        *then_bb = nt;
-                    }
-                    if let Some(&ne) = dense_map.get(else_bb) {
-                        *else_bb = ne;
-                    }
-                }
-                _ => {}
             }
+            SirCfgTerm::Branch {
+                then_bb, else_bb, ..
+            } => {
+                if let Some(&nt) = remap.get(then_bb) {
+                    *then_bb = nt;
+                }
+                if let Some(&ne) = remap.get(else_bb) {
+                    *else_bb = ne;
+                }
+            }
+            _ => {}
         }
-        report.ssa_gvn_eliminations += before.saturating_sub(blocks.len());
+    }
+    blocks.retain(|b| !remap.contains_key(&b.id));
+    // Maintain strict `blocks[idx].id == idx` invariant required by `codegen` & `trust`!
+    let mut dense_map: HashMap<usize, usize> = HashMap::with_capacity(blocks.len());
+    for (new_idx, b) in blocks.iter_mut().enumerate() {
+        dense_map.insert(b.id, new_idx);
+        b.id = new_idx;
+    }
+    if let Some(&ne) = dense_map.get(entry) {
+        *entry = ne;
+    }
+    for b in blocks.iter_mut() {
+        match &mut b.term {
+            SirCfgTerm::Jump(t) => {
+                if let Some(&nt) = dense_map.get(t) {
+                    *t = nt;
+                }
+            }
+            SirCfgTerm::Branch {
+                then_bb, else_bb, ..
+            } => {
+                if let Some(&nt) = dense_map.get(then_bb) {
+                    *then_bb = nt;
+                }
+                if let Some(&ne) = dense_map.get(else_bb) {
+                    *else_bb = ne;
+                }
+            }
+            _ => {}
+        }
     }
 }
 

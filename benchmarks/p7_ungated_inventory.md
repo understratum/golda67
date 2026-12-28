@@ -736,3 +736,40 @@ explicitly exactly as recorded in the S15 addendum
 without the caveat the count is 4; its accounted status
 is unchanged). Facilities: F2, F3, F5 built; F4-lite built
 (C14/C8 consumers; C16 next), full F4 witness form unbuilt.
+
+## Addendum S22 (C12: CFG block merge)
+
+`cfg_block_merge` stmt rule gates `dedup_identical_cfg_blocks`
+(`ssa_opt.rs` GVN-walker CfgGraph arm): before/after are the
+whole CfgGraph. **Checker (`trust.rs`):** re-derives the
+first-occurrence partition by literal structural equality of
+(stmts, term) -- term targets are block ids, so `Jump(self)`
+with different ids never group (self-loops with distinct ids
+are NOT merged, exactly as the site's key behaves); builds
+the expected after from the one group in the witness (site
+representative preference incl. fallthrough, entry remap,
+edge remap over Jump/Branch targets, retain, dense reindex)
+and accepts iff after equals it exactly; entry must be
+preserved or remapped exactly as the site does, everything
+outside the group identical. Hard deny. **Wiring:** per-group
+admission (S21 pattern): signature snapshots per pass,
+witnesses built from live blocks, applied rewrite is the
+site's own operations for the admitted group only; a deny
+leaves that group untouched without rolling back admitted
+neighbours -- the batch semantics change is pinned by site
+tests (`site_batch_two_pairs_both_merge`,
+`site_distinct_selfloops_not_merged`). Counters
+post-admission (per-group removed summed into
+`ssa_gvn_eliminations`). Up to 4 passes as before. Site
+reachability on plain sources: zero (probe -- no CfgGraph in
+final bodies at O1-O3; CfgGraph bodies come from futamura
+supercompilation). Tests: 16 cases in
+`tests/cfg_block_merge_tests.rs` (site hand-built SIR through
+the owner + oracle execution; checker accepts/denies incl.
+entry theft, fallthrough representative, distinct self-loops,
+equal stmts with different term targets, forged partial edge
+rewrites / wrong representative / stale entry / extra changed
+block / two groups in one witness). Pins: zero moves. A/B
+median 17.70s -> 17.14s (both medians inside the warm spread;
+gate fires only on CfgGraph bodies). **Residual: 2** (C13,
+C16), plus the S15 CfgGraph inlining residual unchanged.
