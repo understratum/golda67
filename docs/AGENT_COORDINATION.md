@@ -1757,3 +1757,31 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   агента в PR не попадал. Попутно в main лёг PR #220 агента 4
   (S21/C11; merge 32d3f1e; состав и чеки 6/6 координатор сверил
   вживую) — детальный отчёт агента 4 зафиксирую по ретрансляции.
+- 2026-12-28: агент 1 закрыл коррекцию Fat PR #215 (merge
+  7901d90; FatPtr* cross_target=true→false: ветки кодогенов есть,
+  но page_sir_supported на AArch64/RISC-V Fat не содержит, поэтому
+  достижимый вердикт уже E0902; прежняя правка lib-списка агентом
+  честно откачена, тест переписан на именованный гейт; вердикт не
+  меняется) и Float-группу PR #221 (head 0ffa80b, merge 3bb3470;
+  4 файла +233/−7: intrinsic_contracts.rs, float_schema_tests.rs,
+  покрытие-скрипт/ref; sir_verify.rs НЕ тронут). Координатор сверил
+  вживую без watch: оба MERGED, чеки 6/6 pass. Float: 15 членов,
+  cross_target=false для всех (в page_sir_supported отсутствуют,
+  вердикт E0902 неизменен, меняется только именование), x86_native
+  по таблице (Fma — true в таблице, отказ на x86 прежним путём
+  x86_runtime_supported). Гейт агента на ee7059e: FULL_RC=0,
+  2772 passed/0 failed, float_schema_tests 6/0 (exec 14 членов
+  O0/O2/O3; для Fma только verify+ожидаемый отказ, не выдан за
+  exec). Покрытие схемы: 54→69 of 385. Отступление метода агентом
+  раскрыто (флаги по page_sir_supported, а не чтением веток
+  кодогенов) — координатором принято по существу: флаг обязан
+  отражать ДОСТИЖИМЫЙ верификаторный путь, мёртвая ветка кодогена
+  cross_target не даёт; далее метод обязателен (verifier-списки +
+  ветки, расхождение = blocker). Buf/Mapped (22: 9 Buf + 13
+  Mapped): кода нет, design-заметка только в /tmp агента —
+  координатор D1–D4 заочно НЕ апрувит. Следующий шаг агента 1:
+  docs-only PR с design-заметкой в benchmarks/ (точный список
+  членов/сигнатур, verdicts по таргетам с evidence, writes_operand0
+  для Owned, move-семантика FreeBuf/TryResizeBuf/UnmapPages/
+  ProtectPages в sir_lifetime, вопросы D1–D4 явно); код Buf/Mapped
+  — только после решения координатора по D1–D4.
