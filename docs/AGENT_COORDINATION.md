@@ -1637,3 +1637,26 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   SuperoptReport план не требует — одобрено как есть (появится
   нужда — S14-исключение отдельным решением). Порядок
   реализации: R24.1 → R24.2 → R24.3 последовательными PR.
+- 2026-12-28: агент 4 сдал S17 PR #214 (head 7e05d0d, 7 файлов
+  +1418/−50), смержен самим агентом (merge e0ffb63; координатор
+  сверил вживую: состав, чеки 6/6 pass). C8 GVN scalar steps на
+  F4: windowed checker (position-based version replay — счётчики
+  версий сайта чекер не читает; stale dep/avail/src записи incl.
+  тело use-стмента и спрятанные в If/While — deny; load-bearing
+  ключи: mem-kills IndexAssign/FieldAssign/Call; cross-block def
+  и CfgGraph-термы deny fail-closed), wiring на обоих firing-
+  сайтах до мутации (deny = выражение цело, счётчик post-
+  admission). 33 adversarial теста; stale-формы на уровне
+  исходника нейтрализуются SSA-версионированием раньше сайта —
+  агентом честно запинено prob'ами на checker-уровне + site-уровень
+  outputs (вакуумости не заявлено). Один пин p7_admitted +1
+  (замерен пробником, объяснён у ассерта). Compile-time медианы
+  16.31s → 16.61s (+1.9%, внутри baseline-разброса). Остаток
+  класса C: 7→6 (C3, C10, C11, C12, C13, C16; CfgGraph-оговорка
+  отдельно). Residual записан: intra-expr порядок Call внутри
+  use-стмента не анализируется (унаследован S16; для скалярного
+  stable-set недостижим). Уточнение нумерации дизайна: пункт
+  порядка S18/C9 LICM уже закрыт PR #195 вне очереди — следующим
+  идёт S19. Следующий срез агента 4: S19 — C3 Kernighan popcnt
+  collapse (kernighan_popcnt StmtRule: cond/body re-derivation,
+  точные формы clear-lowest-bit и increment, len==2, c≠x).
