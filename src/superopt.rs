@@ -11,7 +11,14 @@ pub fn superoptimize_function(
     report: &mut SuperoptReport,
 ) {
     let before_cost = estimate_stmts_cost(&func.body);
-    let body = inline_pure_calls(std::mem::take(&mut func.body), &mut func.locals, prior_funcs, report);
+    let func_view = crate::trust::locals_only_view(func);
+    let body = inline_pure_calls(
+        std::mem::take(&mut func.body),
+        &mut func.locals,
+        prior_funcs,
+        report,
+        &func_view,
+    );
     // Density superoptimization first: exhaustive canonical-form search over
     // loop-free straight-line pure-integer-arithmetic sequences. It runs on
     // the raw SIR (before rewrite-rule LEA fusion / algebraic rewrites) so
@@ -47,54 +54,211 @@ fn is_inlineable_kernel(callee: &SirFunc) -> bool {
     matches!(&callee.body[last_idx], SirStmt::Return(Some(_)))
 }
 
+/// One recorded inline expansion (S15/C7): `inline_in_expr`
+/// expands bottom-up and records each event; phase 2
+/// (`inline_stmt_root`) replays the events in recording order,
+/// rebuilding the enclosing-statement witness per event for the
+/// checker. The path is site-side bookkeeping only — the checker
+/// re-derives the occurrence from the witness window itself.
+struct InlineEvent {
+    path: Vec<InlineStep>,
+    callee: SirFunc,
+    seg_start: usize,
+    seg_end: usize,
+    locals_base: usize,
+    substituted: SirExpr,
+}
+
+#[derive(Clone, Copy)]
+enum InlineStep {
+    BinaryL,
+    BinaryR,
+    Unary,
+    CallArg(usize),
+    StdCallArg(usize),
+}
+
+enum RootTemplate {
+    Let { slot: usize },
+    Assign { slot: usize },
+    Return,
+    IfCond { then_body: Vec<SirStmt>, else_body: Vec<SirStmt> },
+}
+
+fn rebuild_root(template: &RootTemplate, e: SirExpr) -> SirStmt {
+    match template {
+        RootTemplate::Let { slot } => SirStmt::Let { slot: *slot, init: e },
+        RootTemplate::Assign { slot } => SirStmt::Assign { slot: *slot, val: e },
+        RootTemplate::Return => SirStmt::Return(Some(e)),
+        RootTemplate::IfCond { then_body, else_body } => SirStmt::If {
+            cond: e,
+            then_body: then_body.clone(),
+            else_body: else_body.clone(),
+        },
+    }
+}
+
+fn apply_inline_substitution(root: &SirExpr, path: &[InlineStep], sub: &SirExpr) -> Option<SirExpr> {
+    if path.is_empty() {
+        return Some(sub.clone());
+    }
+    match (root, path[0]) {
+        (
+            SirExpr::Binary { op, lhs, rhs, lhs_iv, rhs_iv },
+            InlineStep::BinaryL,
+        ) => Some(SirExpr::Binary {
+            op: *op,
+            lhs: Box::new(apply_inline_substitution(lhs, &path[1..], sub)?),
+            rhs: rhs.clone(),
+            lhs_iv: *lhs_iv,
+            rhs_iv: *rhs_iv,
+        }),
+        (
+            SirExpr::Binary { op, lhs, rhs, lhs_iv, rhs_iv },
+            InlineStep::BinaryR,
+        ) => Some(SirExpr::Binary {
+            op: *op,
+            lhs: lhs.clone(),
+            rhs: Box::new(apply_inline_substitution(rhs, &path[1..], sub)?),
+            lhs_iv: *lhs_iv,
+            rhs_iv: *rhs_iv,
+        }),
+        (SirExpr::Unary { op, expr }, InlineStep::Unary) => Some(SirExpr::Unary {
+            op: *op,
+            expr: Box::new(apply_inline_substitution(expr, &path[1..], sub)?),
+        }),
+        (SirExpr::Call { func_name, args }, InlineStep::CallArg(i)) => {
+            let mut args = args.clone();
+            *args.get_mut(i)? = apply_inline_substitution(&args[i].clone(), &path[1..], sub)?;
+            Some(SirExpr::Call { func_name: func_name.clone(), args })
+        }
+        (SirExpr::StdCall { func, args }, InlineStep::StdCallArg(i)) => {
+            let mut args = args.clone();
+            *args.get_mut(i)? = apply_inline_substitution(&args[i].clone(), &path[1..], sub)?;
+            Some(SirExpr::StdCall { func: *func, args })
+        }
+        _ => None,
+    }
+}
+
+/// Runs the recording expansion over one statement root, then
+/// gates every recorded event through the `inline_expansion`
+/// stmt witness in order. First deny (structural, any policy)
+/// rolls the statement back to the last admitted event: segment
+/// discarded, `caller_locals` truncated, later events dropped.
+fn inline_stmt_root(
+    orig_root: SirExpr,
+    template: &RootTemplate,
+    caller_locals: &mut Vec<LocalSlot>,
+    prior_funcs: &[SirFunc],
+    report: &mut SuperoptReport,
+    func_ctx: &SirFunc,
+) -> Vec<SirStmt> {
+    let mut hoisted: Vec<SirStmt> = Vec::new();
+    let mut events: Vec<InlineEvent> = Vec::new();
+    let mut path: Vec<InlineStep> = Vec::new();
+    let _ = inline_in_expr(
+        orig_root.clone(),
+        caller_locals,
+        prior_funcs,
+        &mut hoisted,
+        &mut events,
+        &mut path,
+    );
+    let mut cur = orig_root;
+    let mut prefix: Vec<SirStmt> = Vec::new();
+    for ev in &events {
+        let Some(after_root) = apply_inline_substitution(&cur, &ev.path, &ev.substituted) else {
+            caller_locals.truncate(ev.locals_base);
+            break;
+        };
+        let before_stmt = rebuild_root(template, cur.clone());
+        let after_stmt = rebuild_root(template, after_root.clone());
+        let mut after: Vec<SirStmt> = hoisted[ev.seg_start..ev.seg_end].to_vec();
+        after.push(after_stmt);
+        let witness = crate::trust::StmtWitness {
+            rule: "inline_expansion".to_string(),
+            before: vec![before_stmt],
+            after,
+            callee: Some(Box::new(ev.callee.clone())),
+        };
+        if crate::trust::admit_inline_expansion(&witness, func_ctx, report) {
+            report.algebraic_rewrites += 1;
+            prefix.extend(hoisted[ev.seg_start..ev.seg_end].iter().cloned());
+            cur = after_root;
+        } else {
+            caller_locals.truncate(ev.locals_base);
+            break;
+        }
+    }
+    prefix.push(rebuild_root(template, cur));
+    prefix
+}
+
 fn inline_pure_calls(
     stmts: Vec<SirStmt>,
     caller_locals: &mut Vec<LocalSlot>,
     prior_funcs: &[SirFunc],
     report: &mut SuperoptReport,
+    func_ctx: &SirFunc,
 ) -> Vec<SirStmt> {
     let mut out = Vec::with_capacity(stmts.len());
     for stmt in stmts {
         match stmt {
             SirStmt::Let { slot, init } => {
-                let mut pre = Vec::new();
-                let new_init = inline_in_expr(init, caller_locals, prior_funcs, &mut pre, report);
-                out.extend(pre);
-                out.push(SirStmt::Let {
-                    slot,
-                    init: new_init,
-                });
+                out.extend(inline_stmt_root(
+                    init,
+                    &RootTemplate::Let { slot },
+                    caller_locals,
+                    prior_funcs,
+                    report,
+                    func_ctx,
+                ));
             }
             SirStmt::Assign { slot, val } => {
-                let mut pre = Vec::new();
-                let new_val = inline_in_expr(val, caller_locals, prior_funcs, &mut pre, report);
-                out.extend(pre);
-                out.push(SirStmt::Assign { slot, val: new_val });
+                out.extend(inline_stmt_root(
+                    val,
+                    &RootTemplate::Assign { slot },
+                    caller_locals,
+                    prior_funcs,
+                    report,
+                    func_ctx,
+                ));
             }
             SirStmt::Return(Some(e)) => {
-                let mut pre = Vec::new();
-                let ne = inline_in_expr(e, caller_locals, prior_funcs, &mut pre, report);
-                out.extend(pre);
-                out.push(SirStmt::Return(Some(ne)));
+                out.extend(inline_stmt_root(
+                    e,
+                    &RootTemplate::Return,
+                    caller_locals,
+                    prior_funcs,
+                    report,
+                    func_ctx,
+                ));
             }
             SirStmt::If {
                 cond,
                 then_body,
                 else_body,
             } => {
-                let mut pre = Vec::new();
-                let nc = inline_in_expr(cond, caller_locals, prior_funcs, &mut pre, report);
-                out.extend(pre);
-                out.push(SirStmt::If {
-                    cond: nc,
-                    then_body: inline_pure_calls(then_body, caller_locals, prior_funcs, report),
-                    else_body: inline_pure_calls(else_body, caller_locals, prior_funcs, report),
-                });
+                // Bodies first: the rebuild template must carry the
+                // final bodies when the cond window is checked.
+                let then_body =
+                    inline_pure_calls(then_body, caller_locals, prior_funcs, report, func_ctx);
+                let else_body =
+                    inline_pure_calls(else_body, caller_locals, prior_funcs, report, func_ctx);
+                out.extend(inline_stmt_root(
+                    cond,
+                    &RootTemplate::IfCond { then_body, else_body },
+                    caller_locals,
+                    prior_funcs,
+                    report,
+                    func_ctx,
+                ));
             }
             SirStmt::While { cond, body } => {
                 out.push(SirStmt::While {
                     cond,
-                    body: inline_pure_calls(body, caller_locals, prior_funcs, report),
+                    body: inline_pure_calls(body, caller_locals, prior_funcs, report, func_ctx),
                 });
             }
             SirStmt::ForRange {
@@ -108,7 +272,7 @@ fn inline_pure_calls(
                     iter_slot,
                     start,
                     end,
-                    body: inline_pure_calls(body, caller_locals, prior_funcs, report),
+                    body: inline_pure_calls(body, caller_locals, prior_funcs, report, func_ctx),
                     is_parallel,
                 });
             }
@@ -123,16 +287,22 @@ fn inline_in_expr(
     caller_locals: &mut Vec<LocalSlot>,
     prior_funcs: &[SirFunc],
     hoisted: &mut Vec<SirStmt>,
-    report: &mut SuperoptReport,
+    events: &mut Vec<InlineEvent>,
+    path: &mut Vec<InlineStep>,
 ) -> SirExpr {
     match expr {
         SirExpr::Call { func_name, args } => {
-            let new_args: Vec<SirExpr> = args
-                .into_iter()
-                .map(|a| inline_in_expr(a, caller_locals, prior_funcs, hoisted, report))
-                .collect();
+            let mut new_args: Vec<SirExpr> = Vec::with_capacity(args.len());
+            for (i, a) in args.into_iter().enumerate() {
+                path.push(InlineStep::CallArg(i));
+                let na = inline_in_expr(a, caller_locals, prior_funcs, hoisted, events, path);
+                path.pop();
+                new_args.push(na);
+            }
             if let Some(callee) = prior_funcs.iter().find(|f| f.name == func_name) {
                 if is_inlineable_kernel(callee) {
+                    let locals_base = caller_locals.len();
+                    let seg_start = hoisted.len();
                     let mut slot_map: HashMap<usize, usize> = HashMap::new();
                     // Map callee locals to fresh caller locals (or direct Var slot for immutable scalar params!)
                     for (idx, loc) in callee.locals.iter().enumerate() {
@@ -175,8 +345,16 @@ fn inline_in_expr(
                         }
                     }
                     if let SirStmt::Return(Some(ret_e)) = &callee.body[last_idx] {
-                        report.algebraic_rewrites += 1;
-                        return remap_expr_slots(ret_e, &slot_map);
+                        let substituted = remap_expr_slots(ret_e, &slot_map);
+                        events.push(InlineEvent {
+                            path: path.clone(),
+                            callee: callee.clone(),
+                            seg_start,
+                            seg_end: hoisted.len(),
+                            locals_base,
+                            substituted: substituted.clone(),
+                        });
+                        return substituted;
                     }
                 }
             }
@@ -194,7 +372,9 @@ fn inline_in_expr(
         } => {
             // Preserve short-circuiting for And/Or by not hoisting RHS unconditionally
             if matches!(op, BinOp::And | BinOp::Or) {
-                let nl = inline_in_expr(*lhs, caller_locals, prior_funcs, hoisted, report);
+                path.push(InlineStep::BinaryL);
+                let nl = inline_in_expr(*lhs, caller_locals, prior_funcs, hoisted, events, path);
+                path.pop();
                 SirExpr::Binary {
                     op,
                     lhs: Box::new(nl),
@@ -203,8 +383,12 @@ fn inline_in_expr(
                     rhs_iv,
                 }
             } else {
-                let nl = inline_in_expr(*lhs, caller_locals, prior_funcs, hoisted, report);
-                let nr = inline_in_expr(*rhs, caller_locals, prior_funcs, hoisted, report);
+                path.push(InlineStep::BinaryL);
+                let nl = inline_in_expr(*lhs, caller_locals, prior_funcs, hoisted, events, path);
+                path.pop();
+                path.push(InlineStep::BinaryR);
+                let nr = inline_in_expr(*rhs, caller_locals, prior_funcs, hoisted, events, path);
+                path.pop();
                 SirExpr::Binary {
                     op,
                     lhs: Box::new(nl),
@@ -214,23 +398,22 @@ fn inline_in_expr(
                 }
             }
         }
-        SirExpr::StdCall { func, args } => SirExpr::StdCall {
-            func,
-            args: args
-                .into_iter()
-                .map(|a| inline_in_expr(a, caller_locals, prior_funcs, hoisted, report))
-                .collect(),
-        },
-        SirExpr::Unary { op, expr } => SirExpr::Unary {
-            op,
-            expr: Box::new(inline_in_expr(
-                *expr,
-                caller_locals,
-                prior_funcs,
-                hoisted,
-                report,
-            )),
-        },
+        SirExpr::StdCall { func, args } => {
+            let mut new_args: Vec<SirExpr> = Vec::with_capacity(args.len());
+            for (i, a) in args.into_iter().enumerate() {
+                path.push(InlineStep::StdCallArg(i));
+                let na = inline_in_expr(a, caller_locals, prior_funcs, hoisted, events, path);
+                path.pop();
+                new_args.push(na);
+            }
+            SirExpr::StdCall { func, args: new_args }
+        }
+        SirExpr::Unary { op, expr } => {
+            path.push(InlineStep::Unary);
+            let ne = inline_in_expr(*expr, caller_locals, prior_funcs, hoisted, events, path);
+            path.pop();
+            SirExpr::Unary { op, expr: Box::new(ne) }
+        }
         other => other,
     }
 }
@@ -379,6 +562,7 @@ fn superopt_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport, func_ctx: &S
                         rule: "self_assign_elimination".to_string(),
                         before: vec![SirStmt::Assign { slot, val: opt.clone() }],
                         after: Vec::new(),
+                        callee: None,
                     };
                     if crate::trust::admit_stmt_witness(&witness, func_ctx, report.p7_policy, report) {
                         report.algebraic_rewrites += 1;
@@ -436,6 +620,7 @@ fn superopt_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport, func_ctx: &S
                             else_body: else_opt.clone(),
                         }],
                         after: chosen.clone(),
+                        callee: None,
                     };
                     if crate::trust::admit_stmt_witness(&witness, func_ctx, report.p7_policy, report) {
                         report.algebraic_rewrites += 1;
@@ -478,6 +663,7 @@ fn superopt_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport, func_ctx: &S
                                     else_body: else_opt.clone(),
                                 }],
                                 after: vec![SirStmt::Assign { slot: *s1, val: select.clone() }],
+                                callee: None,
                             };
                             if crate::trust::admit_stmt_witness(&witness, func_ctx, report.p7_policy, report) {
                                 report.branchless_selects += 1;
@@ -507,6 +693,7 @@ fn superopt_stmts(stmts: Vec<SirStmt>, report: &mut SuperoptReport, func_ctx: &S
                                     else_body: else_opt.clone(),
                                 }],
                                 after: vec![SirStmt::Return(Some(select.clone()))],
+                                callee: None,
                             };
                             if crate::trust::admit_stmt_witness(&witness, func_ctx, report.p7_policy, report) {
                                 report.branchless_selects += 1;
