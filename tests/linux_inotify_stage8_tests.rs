@@ -1,15 +1,18 @@
 #![forbid(unsafe_code)]
 use golda::ast::{OptTier,TargetOs};
+
+#[path = "support/spawn.rs"]
+mod spawn;
 const TIERS:[OptTier;4]=[OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3];
 fn compile(src:&str,tier:OptTier,target:TargetOs)->Result<golda::BuildArtifact,golda::diag::Diagnostic>{golda::compile_source_with_options(src,target,golda::cpu::CpuFeatures::baseline(),tier,None)}
 #[cfg(all(target_os="linux",target_arch="x86_64"))]
 fn run(src:&str,label:&str){
- use std::{os::unix::fs::PermissionsExt,process::Command};
+ use std::os::unix::fs::PermissionsExt;
  for tier in TIERS {
   let art=compile(src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("{label} {tier:?}: {e:?}"));
   let p=std::env::temp_dir().join(format!("golda-inotify-{}-{label}-{tier:?}",std::process::id()));
   std::fs::write(&p,art.bytes).unwrap();std::fs::set_permissions(&p,std::fs::Permissions::from_mode(0o700)).unwrap();
-  let o=Command::new(&p).output().unwrap();let _=std::fs::remove_file(p);
+  let o=spawn::output_executable(&p);let _=std::fs::remove_file(p);
   assert_eq!(o.status.code(),Some(0),"{label} {tier:?}: {}",String::from_utf8_lossy(&o.stderr));
  }
 }
@@ -112,7 +115,7 @@ fn main()->int {
 #[cfg(all(target_os="linux",target_arch="x86_64"))]
 #[test]
 fn inotify_observes_real_named_events_and_cloexec(){
- use std::{io::{BufRead,BufReader,Write},os::unix::fs::PermissionsExt,process::{Command,Stdio}};
+ use std::{io::{BufRead,BufReader,Write},os::unix::fs::PermissionsExt,process::Stdio};
  for tier in TIERS {
   let root=std::env::temp_dir().join(format!("golda-inotify-dir-{}-{tier:?}",std::process::id()));std::fs::create_dir(&root).unwrap();
   let path=root.to_str().unwrap();let bytes=path.bytes().map(|n|format!("u8({n})")).collect::<Vec<_>>().join(",");
@@ -146,7 +149,11 @@ fn main()->int {{
 "#,path.len(),bytes);
   let art=compile(&src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));let exe=root.join("program");
   std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();
-  let mut child=Command::new(&exe).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+  let mut child={
+   let mut command=spawn::executable_command(&exe);
+   command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+   spawn::spawn_command(&mut command,&exe)
+ };
   let mut stdout=BufReader::new(child.stdout.take().unwrap());let mut line=String::new();stdout.read_line(&mut line).unwrap();let fd:u32=line.trim().parse().unwrap();
   let info=std::fs::read_to_string(format!("/proc/{}/fdinfo/{fd}",child.id())).unwrap();let flags=u32::from_str_radix(info.lines().find_map(|l|l.strip_prefix("flags:\t")).unwrap(),8).unwrap();
   assert_ne!(flags & 0o2000000,0);assert_ne!(flags & 0o4000,0);
@@ -249,7 +256,7 @@ fn main()->int { assert(first()==0); assert(second()==0); return 0 }
 #[cfg(all(target_os="linux",target_arch="x86_64"))]
 #[test]
 fn inotify_parser_differential_hostile_records(){
- use std::{io::Write,os::unix::fs::PermissionsExt,process::{Command,Stdio}};
+ use std::{io::Write,os::unix::fs::PermissionsExt,process::Stdio};
  fn expected(b:&[u8;64],used:usize,off:usize)->String {
   if used>64 || off>used || used-off<16 {return "-22".into()}
   let u=|i:usize|u32::from_le_bytes(b[i..i+4].try_into().unwrap());
@@ -286,7 +293,11 @@ fn inotify_parser_differential_hostile_records(){
  for tier in TIERS {
   let art=compile(src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));let exe=std::env::temp_dir().join(format!("golda-inotify-fuzz-{}-{tier:?}",std::process::id()));
   std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();
-  let mut child=Command::new(&exe).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();child.stdin.take().unwrap().write_all(&input).unwrap();
+  let mut child={
+   let mut command=spawn::executable_command(&exe);
+   command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+   spawn::spawn_command(&mut command,&exe)
+ };child.stdin.take().unwrap().write_all(&input).unwrap();
   let out=child.wait_with_output().unwrap();assert!(out.status.success(),"{tier:?}: {}",String::from_utf8_lossy(&out.stderr));
   let text=String::from_utf8(out.stdout).unwrap();let actual:Vec<_>=text.lines().collect();assert_eq!(actual,reference,"{tier:?}");let _=std::fs::remove_file(exe);
  }
@@ -294,7 +305,7 @@ fn inotify_parser_differential_hostile_records(){
 #[cfg(all(target_os="linux",target_arch="x86_64"))]
 #[test]
 fn inotify_rewatch_replaces_mask_on_same_inode(){
- use std::{io::{BufRead,BufReader,Write},os::unix::fs::PermissionsExt,process::{Command,Stdio}};
+ use std::{io::{BufRead,BufReader,Write},os::unix::fs::PermissionsExt,process::Stdio};
  for tier in TIERS {
   let root=std::env::temp_dir().join(format!("golda-inotify-rewatch-{}-{tier:?}",std::process::id()));std::fs::create_dir(&root).unwrap();
   let path=root.to_str().unwrap();let bytes=path.bytes().map(|n|format!("u8({n})")).collect::<Vec<_>>().join(",");
@@ -320,7 +331,11 @@ fn inotify_rewatch_replaces_mask_on_same_inode(){
 }}"#,path.len(),bytes);
   let art=compile(&src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));let exe=root.join("program");
   std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();
-  let mut child=Command::new(&exe).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+  let mut child={
+   let mut command=spawn::executable_command(&exe);
+   command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+   spawn::spawn_command(&mut command,&exe)
+ };
   let mut stdout=BufReader::new(child.stdout.take().unwrap());let mut line=String::new();stdout.read_line(&mut line).unwrap();assert_eq!(line,"ready\n");
   let file=root.join("modified");std::fs::write(&file,b"payload").unwrap();child.stdin.take().unwrap().write_all(b"x").unwrap();
   let out=child.wait_with_output().unwrap();assert!(out.status.success(),"{tier:?}: {}",String::from_utf8_lossy(&out.stderr));

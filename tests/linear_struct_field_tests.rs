@@ -5,6 +5,9 @@ use golda::cpu::CpuFeatures;
 use golda::{compile_source, compile_source_with_options, BuildArtifact};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "support/spawn.rs"]
+mod spawn;
+
 fn compile(src: &str) -> Result<BuildArtifact, golda::diag::Diagnostic> {
     compile_source(src, TargetOs::LinuxX86_64)
 }
@@ -33,7 +36,6 @@ fn compile_and_run_at_tier(src: &str, name: &str, tier: OptTier) -> i32 {
     #[cfg(all(unix, target_arch = "x86_64"))]
     {
         use std::os::unix::fs::PermissionsExt;
-        use std::process::Command;
 
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -45,9 +47,7 @@ fn compile_and_run_at_tier(src: &str, name: &str, tier: OptTier) -> i32 {
         std::fs::write(&path, &artifact.bytes).expect("write test executable");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
             .expect("make test executable runnable");
-        let output = Command::new(&path)
-            .output()
-            .unwrap_or_else(|error| panic!("execute `{name}` at {tier:?}: {error}"));
+        let output = spawn::output_executable(&path);
         let _ = std::fs::remove_file(path);
         return output.status.code().unwrap_or(-1);
     }
