@@ -474,6 +474,18 @@ Adversarial: acc aliasing base (checker distinctness); elem_size ≠ 8
 form confusion; end literal changed by phi-like slot (literal required).
 Est. **5–7 h**. Slice S18.
 
+**Status (S20 implemented):** gated as designed. Two
+corrections from the live site: the canonicalizer lives in
+src/ssa_opt.rs (LICM ForRange arm), not superopt.rs; and
+the site additionally requires the base slot's declared
+array length (locals mirror, `Array(Int, len)` with
+`len == range_len`) -- mirrored as an OperandType
+obligation. The checker also requires acc != iter (the
+site does not exclude that pathological shape; deny is the
+safe direction). See the S20 addenda in
+p7_ungated_inventory.md / p7_whitelist_audit.md; tests in
+tests/full_array_reduction_tests.rs (22).
+
 ### C11. CFG branch-temp folding
 
 Site: `fold_cfg_block_local_branch_temps:261` (owner step 3c; also

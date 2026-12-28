@@ -579,3 +579,29 @@ frame obligations beyond the window). Pins: zero moves
 (probe-measured +1 admission per collapse, no exact-pin
 program carries a collapsing loop). Compile-time wall
 median 15.10s -> 15.33s (+1.5%, within baseline spread).
+
+Addendum S20 (C10 full-array reduction): the
+`full_array_reduction` stmt rule (src/trust.rs) admits the
+LICM canonicalization (src/ssa_opt.rs -- design §C10's
+superopt.rs attribution is stale) only when the checker
+re-derives the exact serial-reduction loop: !is_parallel,
+start Int(0), end Int(len >= 0), body exactly one Assign
+`acc = Var(acc) + Index{base, Var(iter), elem_size 8}`
+(commuted sums deny -- the site rejects them too,
+probe-confirmed), acc != base, base != iter, index == iter,
+acc != iter (checker-stricter, packet obligation), and the
+locals mirror Array(Int, len == range_len) (OperandType).
+The checker builds the expected after-form itself and
+compares structurally (expr_eq; intervals ignored).
+Proof: wrapping-add associativity/commutativity mod 2^64,
+identical element set and literal bounds, no aliasing,
+single-stmt body (base immutable, no dropped effects).
+Deterministic obligations: hard-deny at any policy via
+admit_full_array_reduction (locals-slice admission -- the
+LICM walker holds no SirFunc); on deny the ForRange is
+emitted untouched; p7_admitted counts post-admission.
+Residuals: none new. Pins: 2 exact p7_admitted asserts +1
+in p7_integration_tests (BCE programs canonicalize after
+SCEV elimination; probe-measured, explained at asserts).
+Compile-time wall median 14.97s -> 15.43s (+3.1%, within
+baseline warm spread).
