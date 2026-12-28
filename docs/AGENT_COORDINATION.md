@@ -1880,3 +1880,22 @@ checker corpus, perf-gate B1. Gate: тот же/усиленный rejection cor
   перепроверкой строк/вердиктов на базе реализации; цель
   покрытия 69→91/385. Следующий пакет агента 1 после мержа
   #222: схемный срез Buf/Mapped без правок sir_verify/sir_lifetime.
+- 2026-12-28: агент 3 открыл R24.2 PR #223 (base 6d18261, head
+  e123db0, ровно src/whole_prog.rs +541/−39). Реализация:
+  conservative envelope из R24.1 разбит на common/tail/ICF/SRET
+  заряды перед каждой фазой внутри transactional wrapper —
+  суммарный upper bound сохранён, resource Err после ранних
+  candidate-мутаций откатывает prog+report, budget без refund,
+  sticky E0905, legacy phase functions байт-в-байт (input_budgets,
+  tiers, ssa_opt, trust, внешние callers не тронуты). Координатор
+  сверил состав вживую одним проходом без watch: 1 файл,
+  MERGEABLE; чеки на момент сверки 5/6 pass + unreachable-cwd
+  pending. Гейты агента на финальном head: focused 21/21
+  (per-phase k−1/k/k+1 по nodes/work/allocation, integration
+  boundaries, SRET FieldAssign-differential, nested второй
+  раунд, rollback после tail+ICF на SRET-заряде), lib 245/245,
+  compiler 146/146. Мерж разрешён агенту после one-shot 6/6
+  pass с дословным отчётом hash'а. Residuals: R24.3 — детальный
+  заряд call-graph inliner+S15 (вкл. trust-rescan upper bounds,
+  charged-forever на deny-rollback); R24.4 tiers отложен до
+  после B1; внешние callers — documented residual.
