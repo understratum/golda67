@@ -316,7 +316,7 @@ fn run_src(src: &str, tag: &str) -> (usize, usize, String) {
         art.program.report.loops_collapsed_o1,
         art.program.report.closed_form_collapses_denied,
     );
-    let out = Command::new(&bp).output().unwrap();
+    let out = crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&bp))), std::path::Path::new(&(&bp))).unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let _ = std::fs::remove_file(&sp);
     let _ = std::fs::remove_file(&bp);
@@ -432,3 +432,6 @@ fn span_overflow_literal_range_does_not_panic() {
     );
     assert_eq!(out.trim(), "0");
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

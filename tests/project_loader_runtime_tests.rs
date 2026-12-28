@@ -25,11 +25,15 @@ mod native {
     static NEXT:AtomicU64=AtomicU64::new(0);
     struct Temp(PathBuf);impl Temp{fn new()->Self{let p=std::env::temp_dir().join(format!("golda_project_{}_{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));fs::create_dir_all(&p).unwrap();Self(p)}}impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     fn exe(bytes:&[u8],p:&Path){fs::write(p,bytes).unwrap();fs::set_permissions(p,fs::Permissions::from_mode(0o700)).unwrap();}
-    fn run(cmd:&mut Command)->Output{for i in 0..20{match cmd.output(){Ok(r)=>return r,Err(e)if e.raw_os_error()==Some(26)&&i<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}unreachable!()}
+    fn run(cmd:&mut Command)->Output{
+        let path = cmd.get_program().to_os_string();
+        crate::spawn::try_output_command(cmd, std::path::Path::new(&path))
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
     fn ok(r:&Output){assert_eq!(r.status.code(),Some(0),"stdout={:?} stderr={}",r.stdout,String::from_utf8_lossy(&r.stderr));}
     struct Tool{normal:Vec<u8>,diagnostic:Vec<u8>}
     fn tools()->&'static Vec<Tool>{static TOOLS:OnceLock<Vec<Tool>>=OnceLock::new();TOOLS.get_or_init(||TIERS.iter().map(|&tier|{let art=golda::compile_file_with_options(&Path::new(env!("CARGO_MANIFEST_DIR")).join("selfhost/driver/project_bundle.gld"),TargetOs::LinuxX86_64,CpuFeatures::baseline(),tier,None).unwrap();let diagnostic=golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(&art.program,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),false,true).unwrap();Tool{normal:art.bytes,diagnostic}}).collect())}
-    fn bundle(tool:&Path,input:&Path)->Output{run(Command::new(tool).arg(input).env_clear())}
+    fn bundle(tool:&Path,input:&Path)->Output{run(crate::spawn::executable_command(std::path::Path::new(&(tool))).arg(input).env_clear())}
     fn error(tool:&Path,input:&Path,code:i32){let r=bundle(tool,input);assert_eq!(r.status.code(),Some(1));assert!(r.stdout.is_empty(),"failed load published source bytes: {:?}",r.stdout);assert!(r.stderr.ends_with(format!("{code}\n").as_bytes()),"{}",String::from_utf8_lossy(&r.stderr));}
 
     #[test]
@@ -45,7 +49,7 @@ mod native {
         ];
         let mut body=String::new();for (i,(text,path)) in valid.iter().enumerate(){body+=&format!("let text{i}={}\nlet item{i}=project_test_scan(text{i},0).unwrap_or(ProjectImport::{{directive:0,start:0,end:0,next:0,found:0}})\nassert(item{i}.found==1)\nassert(text{i}.slice(item{i}.start,item{i}.end)=={})\nassert(project_test_scan(text{i},item{i}.next).unwrap_or(item{i}).found==0)\n",quote(text),quote(path));}
         for text in ["import foo", "import \"\"", "import \"x\\y\"", "import \"unfinished", "/*", "'x", "}", "fn f(){"] {body+=&format!("assert(project_test_scan({},0).is_err())\n",quote(text));}
-        let temp=Temp::new();for tier in TIERS {let art=compile(&format!("{SCAN}\nfn main()->int{{{body}return 0}}"),tier);let path=temp.0.join(format!("scan_{tier:?}"));exe(&art.bytes,&path);ok(&run(&mut Command::new(path)));}
+        let temp=Temp::new();for tier in TIERS {let art=compile(&format!("{SCAN}\nfn main()->int{{{body}return 0}}"),tier);let path=temp.0.join(format!("scan_{tier:?}"));exe(&art.bytes,&path);ok(&run(&mut crate::spawn::executable_command(std::path::Path::new(&(path)))));}
     }
 
     #[test]
@@ -59,7 +63,7 @@ mod native {
         // Hand-composed order from this graph: api, odd, even, root. Each file
         // import is one separator LF plus its existing LF; one LF ends a module.
         let expected=format!("{api}\n\n\n\n\n{odd_body}\n\n\n\n\n{even_body}\n\n\n\n\n{root_body}\n").into_bytes();
-        for (i,tool) in tools().iter().enumerate(){for bytes in [&tool.normal,&tool.diagnostic]{let path=temp.0.join(format!("bundle_{i}"));exe(bytes,&path);let out=bundle(&path,&input);ok(&out);assert_eq!(out.stdout,expected);assert_eq!(bundle(&path,&input).stdout,expected);let art=compile(std::str::from_utf8(&out.stdout).unwrap(),TIERS[i]);let result=temp.0.join(format!("result_{i}"));exe(&art.bytes,&result);ok(&run(&mut Command::new(result)));}}
+        for (i,tool) in tools().iter().enumerate(){for bytes in [&tool.normal,&tool.diagnostic]{let path=temp.0.join(format!("bundle_{i}"));exe(bytes,&path);let out=bundle(&path,&input);ok(&out);assert_eq!(out.stdout,expected);assert_eq!(bundle(&path,&input).stdout,expected);let art=compile(std::str::from_utf8(&out.stdout).unwrap(),TIERS[i]);let result=temp.0.join(format!("result_{i}"));exe(&art.bytes,&result);ok(&run(&mut crate::spawn::executable_command(std::path::Path::new(&(result)))));}}
     }
 
     #[test]
@@ -67,14 +71,14 @@ mod native {
         let temp=Temp::new();fs::create_dir(temp.0.join("dir")).unwrap();let leaf=temp.0.join("leaf.gld");fs::write(&leaf,"fn leaf()->int{return 7}\n").unwrap();fs::hard_link(&leaf,temp.0.join("hard.gld")).unwrap();symlink("leaf.gld",temp.0.join("link.gld")).unwrap();assert_eq!(fs::metadata(&leaf).unwrap().ino(),fs::metadata(temp.0.join("hard.gld")).unwrap().ino());
         let input=temp.0.join("aliases.gld");fs::write(&input,"import \"leaf.gld\"\nimport \"hard.gld\"\nimport \"link.gld\"\nimport \"./leaf.gld\"\nimport \"dir/../leaf.gld\"\nfn main()->int{return leaf()-7}\n").unwrap();
         fs::write(temp.0.join("dir/member.gld"),"import \"dependency.gld\"\nfn member()->int{return dependency()}\n").unwrap();fs::write(temp.0.join("dir/dependency.gld"),"fn dependency()->int{return 99}\n").unwrap();fs::write(temp.0.join("dependency.gld"),"fn dependency()->int{return 1}\n").unwrap();symlink("dir/member.gld",temp.0.join("alias.gld")).unwrap();let first=temp.0.join("first.gld");fs::write(&first,"import \"alias.gld\"\nimport \"dir/member.gld\"\nfn main()->int{return member()-1}\n").unwrap();
-        for (i,tool) in tools().iter().enumerate(){let path=temp.0.join(format!("tool{i}"));exe(&tool.normal,&path);for entry in [&input,&first]{let out=bundle(&path,entry);ok(&out);let source=std::str::from_utf8(&out.stdout).unwrap();if entry==&input{assert_eq!(source.matches("fn leaf()").count(),1);}else{assert!(!source.contains("return 99"));assert_eq!(source.matches("fn member()").count(),1);}let art=compile(source,TIERS[i]);let result=temp.0.join(format!("alias_result{i}"));exe(&art.bytes,&result);ok(&run(&mut Command::new(result)));}}
+        for (i,tool) in tools().iter().enumerate(){let path=temp.0.join(format!("tool{i}"));exe(&tool.normal,&path);for entry in [&input,&first]{let out=bundle(&path,entry);ok(&out);let source=std::str::from_utf8(&out.stdout).unwrap();if entry==&input{assert_eq!(source.matches("fn leaf()").count(),1);}else{assert!(!source.contains("return 99"));assert_eq!(source.matches("fn member()").count(),1);}let art=compile(source,TIERS[i]);let result=temp.0.join(format!("alias_result{i}"));exe(&art.bytes,&result);ok(&run(&mut crate::spawn::executable_command(std::path::Path::new(&(result)))));}}
     }
 
     #[test]
     fn byte_paths_false_imports_standard_imports_and_module_separators_are_preserved(){
         let temp=Temp::new();let folder=temp.0.join("проект с пробелами");fs::create_dir(&folder).unwrap();let input=folder.join(std::ffi::OsString::from_vec(vec![255,b' ',b'\n']));let leaf="fn payload()->int{return 11}// no final newline";fs::write(folder.join("модуль один.gld"),leaf).unwrap();let root="// import \"not-a-file.gld\"\n/* nested /* import \"not-a-file.gld\" */ end */\nimport std.ascii;\nimport \"модуль один.gld\"; // comment\nconst message=\"import \\\"not-a-file.gld\\\"\"\nfn main()->int{let brace='}'\nreturn payload()-11}\n";fs::write(&input,root).unwrap();
         let begin=root.find("import \"модуль").unwrap();let end=begin+"import \"модуль один.gld\";".len();let expected=format!("{leaf}\n{}\n{}\n",&root[..begin],&root[end..]).into_bytes();
-        for (i,tool) in tools().iter().enumerate(){let path=temp.0.join(format!("tool{i}"));exe(&tool.normal,&path);let out=bundle(&path,&input);ok(&out);assert_eq!(out.stdout,expected);let art=compile(std::str::from_utf8(&out.stdout).unwrap(),TIERS[i]);let result=temp.0.join(format!("path_result{i}"));exe(&art.bytes,&result);ok(&run(&mut Command::new(result)));}
+        for (i,tool) in tools().iter().enumerate(){let path=temp.0.join(format!("tool{i}"));exe(&tool.normal,&path);let out=bundle(&path,&input);ok(&out);assert_eq!(out.stdout,expected);let art=compile(std::str::from_utf8(&out.stdout).unwrap(),TIERS[i]);let result=temp.0.join(format!("path_result{i}"));exe(&art.bytes,&result);ok(&run(&mut crate::spawn::executable_command(std::path::Path::new(&(result)))));}
     }
 
     #[test]
@@ -89,7 +93,7 @@ mod native {
         let mut deep=temp.0.clone();for _ in 0..16{deep=deep.join("d".repeat(96));fs::create_dir(&deep).unwrap();}
         for n in 0..48{fs::write(deep.join(format!("m{n}.gld")),if n==47{"// end\n".to_string()}else{format!("import \"m{}.gld\"\n",n+1)}).unwrap();}
 
-        for (i,tool) in tools().iter().enumerate(){let path=temp.0.join(format!("tool{i}"));exe(&tool.normal,&path);for(name,_,code)in &cases{error(&path,&temp.0.join(name),*code);}error(&path,&temp.0,-22);error(&path,&temp.0.join("absent"),-2);error(&path,&root65,-7);error(&path,&deep.join("m0.gld"),-36);error(&path,Path::new(&"x".repeat(5000)),-36);let full_alias=bundle(&path,&self_alias);ok(&full_alias);let full=bundle(&path,&root64);ok(&full);let out=bundle(&path,&exact);ok(&out);let mut expected=data.clone();expected.push(b'\n');assert_eq!(out.stdout,expected);assert_eq!(run(&mut Command::new(&path)).status.code(),Some(64));let child=Command::new(&path).arg(&exact).stdout(fs::OpenOptions::new().write(true).open("/dev/full").unwrap()).stderr(Stdio::piped()).spawn().unwrap();let r=child.wait_with_output().unwrap();assert_eq!(r.status.code(),Some(1));assert!(r.stderr.ends_with(b"-28\n"));}
+        for (i,tool) in tools().iter().enumerate(){let path=temp.0.join(format!("tool{i}"));exe(&tool.normal,&path);for(name,_,code)in &cases{error(&path,&temp.0.join(name),*code);}error(&path,&temp.0,-22);error(&path,&temp.0.join("absent"),-2);error(&path,&root65,-7);error(&path,&deep.join("m0.gld"),-36);error(&path,Path::new(&"x".repeat(5000)),-36);let full_alias=bundle(&path,&self_alias);ok(&full_alias);let full=bundle(&path,&root64);ok(&full);let out=bundle(&path,&exact);ok(&out);let mut expected=data.clone();expected.push(b'\n');assert_eq!(out.stdout,expected);assert_eq!(run(&mut crate::spawn::executable_command(std::path::Path::new(&(&path)))).status.code(),Some(64));let child=crate::spawn::try_spawn_command(crate::spawn::executable_command(std::path::Path::new(&(&path))).arg(&exact).stdout(fs::OpenOptions::new().write(true).open("/dev/full").unwrap()).stderr(Stdio::piped()), std::path::Path::new(&(&path))).unwrap();let r=child.wait_with_output().unwrap();assert_eq!(r.status.code(),Some(1));assert!(r.stderr.ends_with(b"-28\n"));}
     }
 
     #[test]
@@ -120,7 +124,7 @@ assert(next==baseline)
 assert(host_close(next)==0)
 }}
 return 0}}
-"#,imports.display());let input=temp.0.join("cleanup.gld");fs::write(&input,source).unwrap();for tier in TIERS{let art=golda::compile_file_with_options(&input,TargetOs::LinuxX86_64,CpuFeatures::baseline(),tier,None).unwrap();let path=temp.0.join(format!("cleanup{tier:?}"));exe(&art.bytes,&path);ok(&run(Command::new(path).arg(&root).arg(&invalid).arg(&missing).arg(temp.0.join("absent"))));}
+"#,imports.display());let input=temp.0.join("cleanup.gld");fs::write(&input,source).unwrap();for tier in TIERS{let art=golda::compile_file_with_options(&input,TargetOs::LinuxX86_64,CpuFeatures::baseline(),tier,None).unwrap();let path=temp.0.join(format!("cleanup{tier:?}"));exe(&art.bytes,&path);ok(&run(crate::spawn::executable_command(std::path::Path::new(&(path))).arg(&root).arg(&invalid).arg(&missing).arg(temp.0.join("absent"))));}
     }
 
     #[test]
@@ -149,10 +153,13 @@ return 0}"#;
         let c=|func,args|SirExpr::StdCall{func,args};
         for statement in &mut main.body {if let SirStmt::Let{slot,init}=statement {if *slot==origin {*init=c(StdFn::BlackBox,vec![c(StdFn::FatPtrRawPtr,vec![c(StdFn::BytesAsStr,vec![SirExpr::Var(data)])])]);}}}
         golda::sir_verify::verify_program(&base).unwrap();
-        let temp=Temp::new();for tier in TIERS{let mut p=base.clone();golda::tiers::optimize_program_with_tier(&mut p,tier,&CpuFeatures::baseline(),None).unwrap();let bytes=golda::codegen_x86_64::CodegenX86_64::emit_binary(&p,TargetOs::LinuxX86_64).unwrap();let path=temp.0.join(format!("views{tier:?}"));exe(&bytes,&path);ok(&run(&mut Command::new(path)));}
+        let temp=Temp::new();for tier in TIERS{let mut p=base.clone();golda::tiers::optimize_program_with_tier(&mut p,tier,&CpuFeatures::baseline(),None).unwrap();let bytes=golda::codegen_x86_64::CodegenX86_64::emit_binary(&p,TargetOs::LinuxX86_64).unwrap();let path=temp.0.join(format!("views{tier:?}"));exe(&bytes,&path);ok(&run(&mut crate::spawn::executable_command(std::path::Path::new(&(path)))));}
         let mut invalid=golda::frontend::SinglePassCompiler::new("fn main()->int{let bytes:[u8;1]=[u8(65)]\nlet raw:&[u8]=&bytes\nreturn len(raw.slice(0,1))}",TargetOs::LinuxX86_64).compile_unoptimized().unwrap();let raw=invalid.funcs[0].locals.iter().position(|s|s.name=="raw").unwrap();for statement in &mut invalid.funcs[0].body {if let SirStmt::Let{slot,init}=statement {if *slot==raw {*init=c(StdFn::FatPtrMake,vec![SirExpr::Int(123),SirExpr::Int(1)]);}}}
         assert_eq!(golda::sir_verify::verify_program(&invalid).err().unwrap().code,"E0901");
         let mut invalid=golda::frontend::SinglePassCompiler::new("fn main()->int{let bytes:[u8;1]=[u8(65)]\nlet data:&[u8]=&bytes\nlet text=bytes_as_str(data)\nreturn 0}",TargetOs::LinuxX86_64).compile_unoptimized().unwrap();let main=&mut invalid.funcs[0];let text=main.locals.iter().position(|s|s.name=="text").unwrap();let slot=main.locals.len();main.locals.push(LocalSlot{name:"laundered".to_string(),ty:Type::Slice{elem:Box::new(Type::BitInt{signed:false,bits:8}),mutable:true},qword_count:2});let tail=main.body.pop().unwrap();main.body.push(SirStmt::Let{slot,init:c(StdFn::FatPtrMake,vec![c(StdFn::FatPtrRawPtr,vec![SirExpr::Var(text)]),c(StdFn::StrLen,vec![SirExpr::Var(text)])])});main.body.push(tail);
         assert_eq!(golda::sir_verify::verify_program(&invalid).err().unwrap().code,"E0901");
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

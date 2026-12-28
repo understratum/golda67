@@ -75,9 +75,13 @@ fn native(bytes:Vec<u8>)->String {
     static NEXT:AtomicUsize=AtomicUsize::new(0);
     let dir=std::env::temp_dir().join(format!("golda_fp_{}_{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));std::fs::create_dir_all(&dir).unwrap();let path=dir.join("test");
     std::fs::write(&path,bytes).unwrap();std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut result=None;for attempt in 0..20 {match Command::new(&path).output() {
-        Ok(r)=>{result=Some(r);break;},Err(e) if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}"),
-    }}
+    let mut result=None;'golda_spawn_4: {
+    match  crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path)))  {
+
+        Ok(r)=>{result=Some(r);break 'golda_spawn_4;},Err(e)=>panic!("{e}"),
+
+    }
+}
     std::fs::remove_dir_all(dir).unwrap();let out=result.unwrap();assert_eq!(out.status.code(),Some(0),"native FP crash");String::from_utf8(out.stdout).unwrap()
 }
 #[cfg(all(target_os="linux",target_arch="x86_64"))]
@@ -207,3 +211,6 @@ fn main() -> int {
         let art=golda::compile_source_with_options(src,TargetOs::LinuxX86_64,CpuFeatures::baseline(),tier,None).unwrap();assert_eq!(native(art.bytes),expected,"tier={tier:?}");
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

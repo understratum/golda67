@@ -148,19 +148,10 @@ fn compile_and_run_at(src: &str, tag: &str, tier: OptTier) -> String {
     .unwrap_or_else(|e| panic!("`{tag}` at {tier:?} failed to compile:\n{e}"));
     // ETXTBSY: a concurrent test thread can fork while this binary is still
     // open for writing. Retry briefly; the failure is not a codegen result.
-    let out = {
-        let mut attempt = 0;
-        loop {
-            match std::process::Command::new(&bin_path).output() {
-                Ok(o) => break o,
-                Err(e) if e.raw_os_error() == Some(26) && attempt < 50 => {
-                    attempt += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Err(e) => panic!("`{tag}` at {tier:?} failed to run: {e}"),
-            }
-        }
-    };
+    let out = crate::spawn::try_output_command(
+        crate::spawn::executable_command(std::path::Path::new(&(&bin_path))),
+        std::path::Path::new(&(&bin_path)),
+    ).unwrap_or_else(|error| panic!("`{tag}` at {tier:?} failed to run: {error}"));
     let _ = std::fs::remove_file(&src_path);
     let _ = std::fs::remove_file(&bin_path);
     assert!(out.status.success(), "`{tag}` at {tier:?} exited {:?}", out.status.code());
@@ -205,3 +196,6 @@ fn i64_int_cast_executes_at_o0_to_o3() {
         assert_eq!(out.replace("\r\n", "\n"), expected, "i64 at {tier:?}");
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

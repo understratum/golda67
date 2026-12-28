@@ -47,16 +47,9 @@ fn host_bin_ext() -> &'static str {
 }
 
 fn exec_bin_retry_etxtbsy(bin_path: impl AsRef<std::ffi::OsStr>) -> std::process::Output {
-    for attempt in 0..20 {
-        match Command::new(&bin_path).output() {
-            Ok(out) => return out,
-            Err(e) if e.raw_os_error() == Some(26) && attempt < 19 => {
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-            Err(e) => panic!("execute compiled binary `{:?}`: {e:?}", bin_path.as_ref()),
-        }
-    }
-    unreachable!()
+    let path = std::path::Path::new(bin_path.as_ref());
+    crate::spawn::try_output_command(crate::spawn::executable_command(path), path)
+        .unwrap_or_else(|error| panic!("execute compiled binary `{:?}`: {error:?}", bin_path.as_ref()))
 }
 
 fn compile_and_run_linux(src: &str, tag: &str) -> (i32, String) {
@@ -7192,7 +7185,7 @@ fn test_std_fs_dir_dot_chunks_and_conversion_errors() {
         let dir = path.with_extension("dir");
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("..я"), []).unwrap();
-        let run = |exe: &Path| Command::new(exe).current_dir(&dir).output().unwrap();
+        let run = |exe: &Path| crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(exe))).current_dir(&dir), std::path::Path::new(&(exe))).unwrap();
         let output = run(path);
         if cfg!(windows) {
             // Fail the length query and the conversion separately, only in copies.
@@ -7458,3 +7451,6 @@ fn test_std_fs_expanded_module() {
     let expected = "0\n1\n0\n1\n2\n0\n1\n0\n1\n2\n4\n6\n8\n10\n12\n61440\n32768\n16384\n40960\n4096\n8192\n24576\n49152\ntrue\nfalse\ntrue\ntrue\ntrue\nfalse\nfalse\nfalse\ntrue\nfalse\n12\n1\nhello\nworld\n\n12\ntrue\nfalse\n8\nfalse\nfalse\nfalse\nfalse\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\nfalse\n4\ntrue\nfalse\nfalse\n8\nfalse\ntrue\nfalse\n4\n12\n8\ntrue\nfalse\nfalse\ntrue\n12\n8\ntrue\nfalse\nfalse\n0\n12\n12\n6\n6\n5\n11\n12\n0\n12\nhello\n2\nalpha\n2\n12\ntrue\n12\nhello\nworld\n\n4\n5\nx!!!!\n2\n4\n8\n48879\n3735928559\n81985529216486895\n0\n5\nhello\n5\n5\n120\n33\n33\n8\n4\n0\n5\n5\n-1\n";
     assert_eq!(stdout, expected, "std.fs expanded module output diverged");
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

@@ -166,7 +166,7 @@ fn native_windows_executes_directory_images_and_compares_independent_names(){
    }
   }
   if image.case=="many"{fs::create_dir(dir.join("many")).unwrap();for i in 0..900{let name=format!("file-{i:04}-данные😀.bin");fs::write(dir.join("many").join(&name),[]).unwrap();expected.insert(name);}}
-  let result=std::process::Command::new(&image.path).current_dir(&dir).output().unwrap();assert_eq!(result.status.code(),Some(0),"{} {:?}",image.name,result.stderr);assert!(result.stderr.is_empty(),"{}",image.name);
+  let result=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&image.path))).current_dir(&dir), std::path::Path::new(&(&image.path))).unwrap();assert_eq!(result.status.code(),Some(0),"{} {:?}",image.name,result.stderr);assert!(result.stderr.is_empty(),"{}",image.name);
   if image.case=="listing"{let names=result.stdout.split(|&b|b==0).filter(|n|!n.is_empty()).map(|n|String::from_utf8(n.to_vec()).unwrap()).collect::<Vec<_>>();assert_eq!(names.len(),4);assert_eq!(names.into_iter().collect::<BTreeSet<_>>(),expected);}
   else if image.case=="many"{let b=&result.stdout;let mut at=0;let mut names=Vec::new();while at<b.len(){assert_eq!(&b[at..at+4],b"GWD1");let n=u32_at(b,at+4);assert!(n>=25 && at+n<=b.len());let length=u32_at(b,at+12);assert_eq!(n,24+length);assert_eq!(u32_at(b,at+16),1);assert_eq!(u32_at(b,at+20),1);let name=String::from_utf8(b[at+24..at+n].to_vec()).unwrap();assert_eq!(u32_at(b,at+8) as u32,fs::symlink_metadata(dir.join("many").join(&name)).unwrap().file_attributes());names.push(name);at+=n;}assert_eq!(names.len(),900);assert_eq!(names.into_iter().collect::<BTreeSet<_>>(),expected);}
   else{assert!(result.stdout.is_empty());}
@@ -174,3 +174,6 @@ fn native_windows_executes_directory_images_and_compares_independent_names(){
   println!("WINDOWS_DIRECTORY_NATIVE_PASS {}",image.name);
  }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

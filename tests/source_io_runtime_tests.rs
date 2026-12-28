@@ -57,7 +57,11 @@ mod native{
     static NEXT:AtomicU64=AtomicU64::new(0);
     struct Temp(PathBuf);impl Temp{fn new()->Self{let p=std::env::temp_dir().join(format!("golda_source_io_{}_{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));std::fs::create_dir_all(&p).unwrap();Self(p)}}impl Drop for Temp{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
     fn exe(bytes:&[u8],path:&Path){std::fs::write(path,bytes).unwrap();std::fs::set_permissions(path,std::fs::Permissions::from_mode(0o700)).unwrap();}
-    fn run(cmd:&mut Command)->Output{for attempt in 0..20{match cmd.output(){Ok(r)=>return r,Err(e)if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}unreachable!()}
+    fn run(cmd:&mut Command)->Output{
+        let path = cmd.get_program().to_os_string();
+        crate::spawn::try_output_command(cmd, std::path::Path::new(&path))
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
     fn ok(r:Output){assert_eq!(r.status.code(),Some(0),"stdout={:?}, stderr={:?}",r.stdout,r.stderr);}
     fn build(src:&str,path:&Path,tier:OptTier){exe(&compile(src,tier,TargetOs::LinuxX86_64).unwrap().bytes,path);}
     fn probe(tier:OptTier)->golda::BuildArtifact{golda::compile_file_with_options(&Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/host/source_read_probe.gld"),TargetOs::LinuxX86_64,CpuFeatures::baseline(),tier,None).unwrap()}
@@ -86,7 +90,7 @@ assert(str_byte_at(tail,2)==255)
 bytes[0]=u8(77)
 assert(bytes[0]==77)
 return 0}"#;
-        let tmp=Temp::new();for tier in TIERS{let art=compile(source,tier,TargetOs::LinuxX86_64).unwrap();for diagnostic in [false,true]{let path=tmp.0.join(format!("abi_{tier:?}_{diagnostic}"));exe(&golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(&art.program,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),false,diagnostic).unwrap(),&path);ok(run(&mut Command::new(path)));}}
+        let tmp=Temp::new();for tier in TIERS{let art=compile(source,tier,TargetOs::LinuxX86_64).unwrap();for diagnostic in [false,true]{let path=tmp.0.join(format!("abi_{tier:?}_{diagnostic}"));exe(&golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(&art.program,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),false,diagnostic).unwrap(),&path);ok(run(&mut crate::spawn::executable_command(std::path::Path::new(&(path)))));}}
     }
 
     #[test]
@@ -106,8 +110,8 @@ return 0}"#;
             }
         }
 
-        let tmp=Temp::new();let input=tmp.0.join(std::ffi::OsString::from_vec(vec![255,b' ',b'\n']));for tier in TIERS{let path=tmp.0.join(format!("read_{tier:?}"));exe(&probe(tier).bytes,&path);for data in &cases{std::fs::write(&input,data).unwrap();let r=run(Command::new(&path).arg(&input));let error=if data.len()>262144{Some(-27)}else if std::str::from_utf8(data).is_err(){Some(-84)}else if data.contains(&0){Some(-22)}else{None};if let Some(e)=error{assert_eq!(r.status.code(),Some(1));assert_eq!(r.stdout,format!("error:{e}").as_bytes());}else{assert_eq!(r.stdout,*data);ok(r);}}
-            assert_eq!(run(&mut Command::new(&path)).status.code(),Some(64));let r=run(Command::new(path).arg(tmp.0.join("missing")));assert_eq!(r.stdout,b"error:-2");assert_eq!(r.status.code(),Some(1));
+        let tmp=Temp::new();let input=tmp.0.join(std::ffi::OsString::from_vec(vec![255,b' ',b'\n']));for tier in TIERS{let path=tmp.0.join(format!("read_{tier:?}"));exe(&probe(tier).bytes,&path);for data in &cases{std::fs::write(&input,data).unwrap();let r=run(crate::spawn::executable_command(std::path::Path::new(&(&path))).arg(&input));let error=if data.len()>262144{Some(-27)}else if std::str::from_utf8(data).is_err(){Some(-84)}else if data.contains(&0){Some(-22)}else{None};if let Some(e)=error{assert_eq!(r.status.code(),Some(1));assert_eq!(r.stdout,format!("error:{e}").as_bytes());}else{assert_eq!(r.stdout,*data);ok(r);}}
+            assert_eq!(run(&mut crate::spawn::executable_command(std::path::Path::new(&(&path)))).status.code(),Some(64));let r=run(crate::spawn::executable_command(std::path::Path::new(&(path))).arg(tmp.0.join("missing")));assert_eq!(r.stdout,b"error:-2");assert_eq!(r.status.code(),Some(1));
         }
     }
 
@@ -130,12 +134,12 @@ assert(host_source_validate(data,-1).is_err())
 assert(host_source_validate(data,11).is_err())
 return 0}}
 "#);
-        let tmp=Temp::new();let exact=tmp.0.join("exact");let overflow=tmp.0.join("overflow");let empty=tmp.0.join("empty");std::fs::write(&exact,(0..8).collect::<Vec<u8>>()).unwrap();std::fs::write(&overflow,(0..9).collect::<Vec<u8>>()).unwrap();std::fs::write(&empty,[]).unwrap();for tier in TIERS{let path=tmp.0.join(format!("capacity_{tier:?}"));build(&src,&path,tier);ok(run(Command::new(path).arg(&exact).arg(&overflow).arg(&empty)));}
+        let tmp=Temp::new();let exact=tmp.0.join("exact");let overflow=tmp.0.join("overflow");let empty=tmp.0.join("empty");std::fs::write(&exact,(0..8).collect::<Vec<u8>>()).unwrap();std::fs::write(&overflow,(0..9).collect::<Vec<u8>>()).unwrap();std::fs::write(&empty,[]).unwrap();for tier in TIERS{let path=tmp.0.join(format!("capacity_{tier:?}"));build(&src,&path,tier);ok(run(crate::spawn::executable_command(std::path::Path::new(&(path))).arg(&exact).arg(&overflow).arg(&empty)));}
     }
 
     #[test]
     fn streaming_pipe_does_not_depend_on_stat_size(){
-        let tmp=Temp::new();let data="// streamed source\n".repeat(2000).into_bytes();for tier in TIERS{let path=tmp.0.join(format!("stream_{tier:?}"));exe(&probe(tier).bytes,&path);let mut child=Command::new(path).arg("/proc/self/fd/0").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();{let mut input=child.stdin.take().unwrap();for part in data.chunks(79){input.write_all(part).unwrap();}}let r=child.wait_with_output().unwrap();assert_eq!(r.stdout,data);ok(r);}
+        let tmp=Temp::new();let data="// streamed source\n".repeat(2000).into_bytes();for tier in TIERS{let path=tmp.0.join(format!("stream_{tier:?}"));exe(&probe(tier).bytes,&path);let mut child=crate::spawn::try_spawn_command(crate::spawn::executable_command(std::path::Path::new(&(path))).arg("/proc/self/fd/0").stdin(Stdio::piped()).stdout(Stdio::piped()), std::path::Path::new(&(path))).unwrap();{let mut input=child.stdin.take().unwrap();for part in data.chunks(79){input.write_all(part).unwrap();}}let r=child.wait_with_output().unwrap();assert_eq!(r.stdout,data);ok(r);}
     }
 
     #[test]
@@ -161,6 +165,9 @@ assert(host_close(next)==0)
 }}
 return 0}}
 "#);
-        let tmp=Temp::new();let good=tmp.0.join("good");let invalid=tmp.0.join("invalid");let long=tmp.0.join("long");std::fs::write(&good,b"source").unwrap();std::fs::write(&invalid,[255]).unwrap();std::fs::write(&long,[b'x';9]).unwrap();for tier in TIERS{let path=tmp.0.join(format!("fds_{tier:?}"));build(&src,&path,tier);ok(run(Command::new(path).arg(&good).arg(&invalid).arg(&long).arg(tmp.0.join("missing"))));}
+        let tmp=Temp::new();let good=tmp.0.join("good");let invalid=tmp.0.join("invalid");let long=tmp.0.join("long");std::fs::write(&good,b"source").unwrap();std::fs::write(&invalid,[255]).unwrap();std::fs::write(&long,[b'x';9]).unwrap();for tier in TIERS{let path=tmp.0.join(format!("fds_{tier:?}"));build(&src,&path,tier);ok(run(crate::spawn::executable_command(std::path::Path::new(&(path))).arg(&good).arg(&invalid).arg(&long).arg(tmp.0.join("missing"))));}
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

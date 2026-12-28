@@ -87,7 +87,7 @@ fn main()->int {{
         let executable=root.join(format!("exec-{tier:?}"));
         std::fs::write(&executable,artifact.bytes).unwrap();
         std::fs::set_permissions(&executable,std::fs::Permissions::from_mode(0o700)).unwrap();
-        let output=Command::new(&executable).output().unwrap();
+        let output=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&executable))), std::path::Path::new(&(&executable))).unwrap();
         assert_eq!(output.status.code(),Some(0),"{tier:?}: stderr={}",String::from_utf8_lossy(&output.stderr));
     }
     std::fs::remove_dir_all(root).unwrap();
@@ -207,3 +207,6 @@ fn writing_to_closed_pipe_can_terminate_with_sigpipe() {
     }
     std::fs::remove_file(exe).unwrap();
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

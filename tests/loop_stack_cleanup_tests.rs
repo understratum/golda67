@@ -24,16 +24,8 @@ fn make_executable(path: &std::path::Path) {
 // Concurrent tests can briefly inherit an open executable during fork/exec.
 // Retry only Linux ETXTBSY, as the other native runtime test harnesses do.
 fn run_executable(path: &std::path::Path) -> std::process::Output {
-    for attempt in 0..20 {
-        match std::process::Command::new(path).output() {
-            Ok(output) => return output,
-            Err(error) if cfg!(unix) && error.raw_os_error() == Some(26) && attempt < 19 => {
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
-            Err(error) => panic!("failed to run {}: {error}", path.display()),
-        }
-    }
-    unreachable!()
+    crate::spawn::try_output_command(crate::spawn::executable_command(path), path)
+        .unwrap_or_else(|error| panic!("failed to run {}: {error}", path.display()))
 }
 
 fn run(source: &str, label: &str, expected: i32) {
@@ -1113,3 +1105,6 @@ fn gvn_commutative_reuse_keeps_versions_and_noncommutative_results() {
     let src = "fn calc(x: int, y: int) -> int { let a = (x + 7) * (y + 3); let b = (y + 3) * (x + 7); let c = x - y; let d = y - x; return a + b + c - d } fn main() -> int { let x = @black_box(5); let y = @black_box(2); return calc(x, y) }";
     run(src, "gvn_structural_keys", 126);
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

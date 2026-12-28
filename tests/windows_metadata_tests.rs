@@ -96,10 +96,13 @@ fn native_windows_executes_metadata_images_and_checks_files(){
  for image in images().iter().filter(|i|i.native){
   let dir=image.path.parent().unwrap().join(&image.name);if dir.exists(){fs::remove_dir_all(&dir).unwrap();}fs::create_dir_all(&dir).unwrap();
   if image.case=="identity"{fs::write(dir.join("same.bin"),[0,90,255,13,10,71]).unwrap();fs::hard_link(dir.join("same.bin"),dir.join("alias.bin")).unwrap();fs::write(dir.join("other.bin"),[0,90,255,13,10,71]).unwrap();}
-  let result=std::process::Command::new(&image.path).current_dir(&dir).output().unwrap();assert_eq!(result.status.code(),Some(0),"{} {:?}",image.name,result.stderr);assert!(result.stderr.is_empty(),"{}",image.name);
+  let result=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&image.path))).current_dir(&dir), std::path::Path::new(&(&image.path))).unwrap();assert_eq!(result.status.code(),Some(0),"{} {:?}",image.name,result.stderr);assert!(result.stderr.is_empty(),"{}",image.name);
   if image.case=="success"{assert_eq!(result.stdout,b"windows metadata probe ok\n");assert_eq!(fs::read(dir.join("мета 😀 file.bin")).unwrap(),[0,90,255]);}
   else if image.case=="identity"{let b=&result.stdout;assert_eq!(b.len(),64);assert_eq!(&b[..8],&[71,87,77,49,64,0,0,0]);let m=fs::metadata(dir.join("same.bin")).unwrap();assert_eq!(u32_at(b,8) as u32,m.file_attributes());assert_eq!(u64_at(b,24),m.file_size());assert_eq!(u64_at(b,40),m.creation_time());assert_eq!(u64_at(b,56),m.last_write_time());assert!(u32_at(b,32)>=2);}
   else{assert!(result.stdout.is_empty());}
   println!("WINDOWS_METADATA_NATIVE_PASS {}",image.name);
  }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

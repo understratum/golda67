@@ -20,7 +20,7 @@ fn main()->int {{
  return 0
 }}
 "#);
-  let art=compile(&src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("IPv{family} {tier:?}: {e:?}"));let exe=std::env::temp_dir().join(format!("golda-udp-sendto-{family}-{}-{tier:?}",std::process::id()));std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();let out=Command::new(&exe).output().unwrap();let _=std::fs::remove_file(exe);assert_eq!(out.status.code(),Some(0),"IPv{family} {tier:?}: {}",String::from_utf8_lossy(&out.stderr));let mut data=[0;8];let (n,pa)=a.recv_from(&mut data).unwrap();assert_eq!(&data[..n],b"BC");let (n,pb)=b.recv_from(&mut data).unwrap();assert_eq!(n,0);assert_eq!(pa.port(),pb.port());
+  let art=compile(&src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("IPv{family} {tier:?}: {e:?}"));let exe=std::env::temp_dir().join(format!("golda-udp-sendto-{family}-{}-{tier:?}",std::process::id()));std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))), std::path::Path::new(&(&exe))).unwrap();let _=std::fs::remove_file(exe);assert_eq!(out.status.code(),Some(0),"IPv{family} {tier:?}: {}",String::from_utf8_lossy(&out.stderr));let mut data=[0;8];let (n,pa)=a.recv_from(&mut data).unwrap();assert_eq!(&data[..n],b"BC");let (n,pb)=b.recv_from(&mut data).unwrap();assert_eq!(n,0);assert_eq!(pa.port(),pb.port());
  }}
 }
 #[cfg(all(target_os="linux",target_arch="x86_64"))]
@@ -44,7 +44,7 @@ fn main()->int {{
  return 0
 }}
 "#).replace("\\nprint", "\nprint");
-  let art=compile(&src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("IPv{family} {tier:?}: {e:?}"));let exe=std::env::temp_dir().join(format!("golda-udp-recvfrom-{family}-{}-{tier:?}",std::process::id()));std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();let mut child=Command::new(&exe).stdout(Stdio::piped()).spawn().unwrap();let mut line=String::new();std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();let dest:u16=line.trim().parse().unwrap();let target=if family==4 {format!("127.0.0.1:{dest}")}else{format!("[::1]:{dest}")};peer.send_to(b"ABCD",&target).unwrap();peer.send_to(&[],&target).unwrap();let status=child.wait().unwrap();let _=std::fs::remove_file(exe);assert_eq!(status.code(),Some(0),"IPv{family} {tier:?}");
+  let art=compile(&src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("IPv{family} {tier:?}: {e:?}"));let exe=std::env::temp_dir().join(format!("golda-udp-recvfrom-{family}-{}-{tier:?}",std::process::id()));std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();let mut child=crate::spawn::try_spawn_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))).stdout(Stdio::piped()), std::path::Path::new(&(&exe))).unwrap();let mut line=String::new();std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();let dest:u16=line.trim().parse().unwrap();let target=if family==4 {format!("127.0.0.1:{dest}")}else{format!("[::1]:{dest}")};peer.send_to(b"ABCD",&target).unwrap();peer.send_to(&[],&target).unwrap();let status=child.wait().unwrap();let _=std::fs::remove_file(exe);assert_eq!(status.code(),Some(0),"IPv{family} {tier:?}");
  }}
 }
 #[test]
@@ -95,7 +95,7 @@ fn main()->int {
  return 0
 }
 "#;
- for tier in TIERS {let art=compile(src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));let exe=std::env::temp_dir().join(format!("golda-udp-bounds-{}-{tier:?}",std::process::id()));std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();let out=Command::new(&exe).output().unwrap();let _=std::fs::remove_file(exe);assert_eq!(out.status.code(),Some(0),"{tier:?}: {}",String::from_utf8_lossy(&out.stderr));}
+ for tier in TIERS {let art=compile(src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));let exe=std::env::temp_dir().join(format!("golda-udp-bounds-{}-{tier:?}",std::process::id()));std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))), std::path::Path::new(&(&exe))).unwrap();let _=std::fs::remove_file(exe);assert_eq!(out.status.code(),Some(0),"{tier:?}: {}",String::from_utf8_lossy(&out.stderr));}
 }
 #[test]
 fn additional_ip_api_types_and_targets_are_sealed(){
@@ -160,6 +160,9 @@ fn main()->int {{
  return 0
 }}
 "#).replace("\\nprint","\nprint");
-  let art=compile(&src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));let exe=std::env::temp_dir().join(format!("golda-udp-zero-{}-{tier:?}",std::process::id()));std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();let mut child=Command::new(&exe).stdout(Stdio::piped()).spawn().unwrap();let mut line=String::new();std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();let port:u16=line.trim().parse().unwrap();peer.send_to(b"PING",("127.0.0.1",port)).unwrap();let status=child.wait().unwrap();let _=std::fs::remove_file(exe);assert_eq!(status.code(),Some(0),"{tier:?}");
+  let art=compile(&src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));let exe=std::env::temp_dir().join(format!("golda-udp-zero-{}-{tier:?}",std::process::id()));std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();let mut child=crate::spawn::try_spawn_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))).stdout(Stdio::piped()), std::path::Path::new(&(&exe))).unwrap();let mut line=String::new();std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();let port:u16=line.trim().parse().unwrap();peer.send_to(b"PING",("127.0.0.1",port)).unwrap();let status=child.wait().unwrap();let _=std::fs::remove_file(exe);assert_eq!(status.code(),Some(0),"{tier:?}");
  }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

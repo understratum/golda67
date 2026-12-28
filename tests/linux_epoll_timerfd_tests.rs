@@ -9,7 +9,7 @@ fn run(src:&str,label:&str){
   let art=compile(src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("{label} {tier:?}: {e:?}"));
   let p=std::env::temp_dir().join(format!("golda-epoll-{}-{label}-{tier:?}",std::process::id()));
   std::fs::write(&p,art.bytes).unwrap();std::fs::set_permissions(&p,std::fs::Permissions::from_mode(0o700)).unwrap();
-  let o=Command::new(&p).output().unwrap();let _=std::fs::remove_file(p);
+  let o=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&p))), std::path::Path::new(&(&p))).unwrap();let _=std::fs::remove_file(p);
   assert_eq!(o.status.code(),Some(0),"{label} {tier:?}: {}",String::from_utf8_lossy(&o.stderr));
  }
 }
@@ -411,7 +411,7 @@ fn main()->int {
   let art=compile(&src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));
   let exe=std::env::temp_dir().join(format!("golda-epoll-cloexec-{}-{tier:?}",std::process::id()));
   std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();
-  let mut child=Command::new(&exe).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+  let mut child=crate::spawn::try_spawn_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()), std::path::Path::new(&(&exe))).unwrap();
   let mut stdout=BufReader::new(child.stdout.take().unwrap());
   let mut line=String::new();stdout.read_line(&mut line).unwrap();
   let fds:Vec<u32>=line.split_whitespace().map(|v|v.parse().unwrap()).collect();
@@ -459,3 +459,6 @@ fn main()->int {
  return 0
 }
 "#,"external_write")}
+
+#[path = "support/spawn.rs"]
+mod spawn;

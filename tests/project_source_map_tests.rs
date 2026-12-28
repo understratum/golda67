@@ -10,7 +10,11 @@ mod native {
     static NEXT:AtomicUsize=AtomicUsize::new(0);
     struct Temp(PathBuf);impl Temp {fn new()->Self{let p=std::env::temp_dir().join(format!("golda_map_{}_{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));fs::create_dir_all(&p).unwrap();Self(p)}}impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     fn exe(bytes:&[u8],p:&Path){fs::write(p,bytes).unwrap();fs::set_permissions(p,fs::Permissions::from_mode(0o700)).unwrap();}
-    fn run(c:&mut Command)->Output{for n in 0..20{match c.output(){Ok(r)=>return r,Err(e)if e.raw_os_error()==Some(26)&&n<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}unreachable!()}
+    fn run(c:&mut Command)->Output{
+        let path = c.get_program().to_os_string();
+        crate::spawn::try_output_command(c, std::path::Path::new(&path))
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
     fn ok(r:&Output){assert_eq!(r.status.code(),Some(0),"{} {}",String::from_utf8_lossy(&r.stdout),String::from_utf8_lossy(&r.stderr));}
     fn source(body:&str)->String{format!("import \"{}/selfhost/driver/project_source_map.gld\"\n{body}",env!("CARGO_MANIFEST_DIR"))}
     fn arts(path:&Path)->Vec<Vec<u8>>{let mut out=Vec::new();for tier in TIERS{let a=golda::compile_file_with_options(path,TargetOs::LinuxX86_64,CpuFeatures::baseline(),tier,None).unwrap();out.push(a.bytes);out.push(golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(&a.program,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),false,true).unwrap());}out}
@@ -61,7 +65,7 @@ return 0
         let mut expected=Vec::new();let mut map=Vec::new();let child_cut=b"import \"alias.gld\";".len();
         inserted(&mut expected,&mut map,1,child,0,2);copied(&mut expected,&mut map,1,child,child_cut,child.len());inserted(&mut expected,&mut map,1,child,child.len(),3);
         copied(&mut expected,&mut map,0,root_text.as_bytes(),0,prefix.len());inserted(&mut expected,&mut map,0,root_text.as_bytes(),prefix.len(),2);copied(&mut expected,&mut map,0,root_text.as_bytes(),prefix.len()+directive.len(),root_text.len());inserted(&mut expected,&mut map,0,root_text.as_bytes(),root_text.len(),3);map.push(point(0,root_text.as_bytes(),root_text.len(),4));
-        for(i,bytes)in tools().iter().enumerate(){let tool=t.0.join(format!("tool{i}"));exe(bytes,&tool);let emit=run(Command::new(&tool).arg(&root).arg("emit"));ok(&emit);assert_eq!(emit.stdout,expected);let output=run(Command::new(&tool).arg(&root).arg("map"));ok(&output);assert_eq!(decode(&output.stdout),map,"mode {i}");}
+        for(i,bytes)in tools().iter().enumerate(){let tool=t.0.join(format!("tool{i}"));exe(bytes,&tool);let emit=run(crate::spawn::executable_command(std::path::Path::new(&(&tool))).arg(&root).arg("emit"));ok(&emit);assert_eq!(emit.stdout,expected);let output=run(crate::spawn::executable_command(std::path::Path::new(&(&tool))).arg(&root).arg("map"));ok(&output);assert_eq!(decode(&output.stdout),map,"mode {i}");}
     }
 
     #[test]
@@ -69,7 +73,7 @@ return 0
         let t=Temp::new();let root=t.0.join("root.gld");let text=b"import \"a\";import \"b\";import \"hard\";X";fs::write(&root,text).unwrap();fs::write(t.0.join("a"),b"").unwrap();fs::write(t.0.join("b"),b"import \"a\";Y").unwrap();fs::hard_link(t.0.join("a"),t.0.join("hard")).unwrap();
         let mut expected=Vec::new();let mut map=Vec::new();inserted(&mut expected,&mut map,1,b"",0,3);let b=b"import \"a\";Y";inserted(&mut expected,&mut map,2,b,0,2);copied(&mut expected,&mut map,2,b,b.len()-1,b.len());inserted(&mut expected,&mut map,2,b,b.len(),3);
         for at in [0,11,22]{inserted(&mut expected,&mut map,0,text,at,2);}copied(&mut expected,&mut map,0,text,text.len()-1,text.len());inserted(&mut expected,&mut map,0,text,text.len(),3);map.push(point(0,text,text.len(),4));
-        for(i,bytes)in tools().iter().enumerate(){let tool=t.0.join(format!("tool{i}"));exe(bytes,&tool);let output=run(Command::new(&tool).arg(&root).arg("map"));ok(&output);assert_eq!(decode(&output.stdout),map);let output=run(Command::new(&tool).arg(&root).arg("emit"));ok(&output);assert_eq!(output.stdout,expected);}
+        for(i,bytes)in tools().iter().enumerate(){let tool=t.0.join(format!("tool{i}"));exe(bytes,&tool);let output=run(crate::spawn::executable_command(std::path::Path::new(&(&tool))).arg(&root).arg("map"));ok(&output);assert_eq!(decode(&output.stdout),map);let output=run(crate::spawn::executable_command(std::path::Path::new(&(&tool))).arg(&root).arg("emit"));ok(&output);assert_eq!(output.stdout,expected);}
     }
 
     #[test]
@@ -89,6 +93,9 @@ return 0
             "assert(project_map_span(&paths,&sources,&nodes,&order,1,2).is_err())",
             "assert(project_map_span(&paths,&sources,&nodes,&order,2,1).is_err())",
         ];
-        for(case,body)in cases.iter().enumerate(){fs::write(&p,source(&format!("{prelude}{body}\nreturn 0}}"))).unwrap();for(i,bytes)in arts(&p).iter().enumerate(){let tool=t.0.join(format!("checks{case}_{i}"));exe(bytes,&tool);let r=run(&mut Command::new(tool));ok(&r);assert!(r.stdout.is_empty());}}
+        for(case,body)in cases.iter().enumerate(){fs::write(&p,source(&format!("{prelude}{body}\nreturn 0}}"))).unwrap();for(i,bytes)in arts(&p).iter().enumerate(){let tool=t.0.join(format!("checks{case}_{i}"));exe(bytes,&tool);let r=run(&mut crate::spawn::executable_command(std::path::Path::new(&(tool))));ok(&r);assert!(r.stdout.is_empty());}}
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

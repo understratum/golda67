@@ -39,7 +39,7 @@ fn write_exe(root: &Path, artifact: golda::BuildArtifact, tier: OptTier) -> Path
 }
 
 fn run_status(exe: &Path, cwd: &Path) -> Option<i32> {
-    std::process::Command::new(exe).current_dir(cwd).output().unwrap().status.code()
+    crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(exe))).current_dir(cwd), std::path::Path::new(&(exe))).unwrap().status.code()
 }
 
 const CLEANUP_HELPER: &str = r#"
@@ -661,3 +661,6 @@ fn main() -> int {
         &["\"191\": 0", "\"35\": 0", "\"46\": 0", "\"299\": 0"],
     );
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

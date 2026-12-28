@@ -105,7 +105,11 @@ fn native_readonly_helper_preserves_caller_payload(){
     let q=p(main,vec![helper("peek",vec![e(get(v(0))),ret()])]);
     let bytes=golda::codegen_x86_64::CodegenX86_64::emit_binary(&q,TargetOs::LinuxX86_64).unwrap();
     let dir=std::env::temp_dir().join(format!("golda_readonly_{}",std::process::id()));std::fs::create_dir_all(&dir).unwrap();let path=dir.join("test");std::fs::write(&path,bytes).unwrap();std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut result=None;for attempt in 0..20{match Command::new(&path).output(){Ok(r)=>{result=Some(r);break;},Err(e) if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}
+    let mut result=None;'golda_spawn_11: {
+    match  crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))) {
+Ok(r)=>{result=Some(r);break 'golda_spawn_11;},Err(e)=>panic!("{e}")
+    }
+}
     let _=std::fs::remove_dir_all(dir);let result=result.unwrap();assert_eq!(result.status.code(),Some(0));assert_eq!(result.stdout,b"7\n");
 }
 
@@ -209,7 +213,11 @@ fn native_parameter_store_ignores_the_unrelated_pointer_loan(){
     let q=p(main,vec![function("store",vec![slice(),Type::int(),Type::int()],3,vec![writer(),ret()])]);
     let bytes=golda::codegen_x86_64::CodegenX86_64::emit_binary(&q,TargetOs::LinuxX86_64).unwrap();
     let dir=std::env::temp_dir().join(format!("golda_parameter_store_{}",std::process::id()));std::fs::create_dir_all(&dir).unwrap();let path=dir.join("test");std::fs::write(&path,bytes).unwrap();std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut result=None;for attempt in 0..20{match Command::new(&path).output(){Ok(r)=>{result=Some(r);break;},Err(e) if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}
+    let mut result=None;'golda_spawn_12: {
+    match  crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))) {
+Ok(r)=>{result=Some(r);break 'golda_spawn_12;},Err(e)=>panic!("{e}")
+    }
+}
     let _=std::fs::remove_dir_all(dir);let result=result.unwrap();assert_eq!(result.status.code(),Some(0));assert_eq!(result.stdout,b"7\n");
 }
 
@@ -305,7 +313,11 @@ fn native_composed_load_snapshot_survives_subsequent_store(){
     let q=p(main,vec![snapshot,load,store]);
     let bytes=golda::codegen_x86_64::CodegenX86_64::emit_binary(&q,TargetOs::LinuxX86_64).unwrap();
     let dir=std::env::temp_dir().join(format!("golda_composed_snapshot_{}",std::process::id()));std::fs::create_dir_all(&dir).unwrap();let path=dir.join("test");std::fs::write(&path,bytes).unwrap();std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut result=None;for attempt in 0..20{match Command::new(&path).output(){Ok(r)=>{result=Some(r);break;},Err(e) if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}
+    let mut result=None;'golda_spawn_13: {
+    match  crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))) {
+Ok(r)=>{result=Some(r);break 'golda_spawn_13;},Err(e)=>panic!("{e}")
+    }
+}
     let _=std::fs::remove_dir_all(dir);let result=result.unwrap();assert_eq!(result.status.code(),Some(0));assert_eq!(result.stdout,b"7\n");
 }
 
@@ -322,3 +334,6 @@ fn reused_inline_remap_does_not_select_a_previous_calls_operand(){
     let outer=function("outer",vec![Type::int(),Type::int()],1,vec![e(call("id",vec![v(0)])),bind(1,call("id",vec![i(7)])),SirStmt::Return(Some(v(1)))]);
     let id=function("id",vec![Type::int()],1,vec![SirStmt::Return(Some(v(0)))]);good(&p(main,vec![outer,id]));
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

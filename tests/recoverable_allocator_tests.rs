@@ -112,7 +112,7 @@ return a+b+c+d+e+f+g
 fn main()->int{{assert(live(1,2,4,8,16,32,64,"live across recoverable mapping")==127)
 return 0}}
 "#);
-        let t=Temp::new();for tier in TIERS{let art=compile(&src,tier).unwrap();for(j,bytes)in modes(&art).iter().enumerate(){let p=t.0.join(format!("live{tier:?}_{j}"));exe(bytes,&p);ok(&run(&mut Command::new(p)));}}
+        let t=Temp::new();for tier in TIERS{let art=compile(&src,tier).unwrap();for(j,bytes)in modes(&art).iter().enumerate(){let p=t.0.join(format!("live{tier:?}_{j}"));exe(bytes,&p);ok(&crate::spawn::output_command(&mut crate::spawn::executable_command(std::path::Path::new(&(p))), std::path::Path::new(&(p))));}}
     }
 
     #[test]
@@ -194,3 +194,6 @@ return 0}}
         for tier in TIERS{let art=golda::compile_file_with_options(&wrapper,TargetOs::LinuxX86_64,CpuFeatures::baseline(),tier,None).unwrap();for(j,bytes)in modes(&art).iter().enumerate(){let tool=t.0.join(format!("project{tier:?}_{j}"));exe(bytes,&tool);for nth in 1..=6{let report=t.0.join("project.json");let mut cmd=trace(&tool,&report,nth,0,0);cmd.arg(&entry).arg(&stage).arg(&destination);measured(&mut cmd);stats(&report,"mmap",32*nth);stats(&report,"mmap_failed",32);stats(&report,"munmap",32*(nth-1));assert!(!stage.exists()&&!destination.exists());assert_eq!(fs::read_to_string(&entry).unwrap(),"fn main()->int{return 0}\n");}}}
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

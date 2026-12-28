@@ -27,13 +27,17 @@ mod native {
     static NEXT:AtomicU64=AtomicU64::new(0);
     struct Temp(PathBuf);impl Temp{fn new()->Self{let p=std::env::temp_dir().join(format!("golda_heap_{}_{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));fs::create_dir_all(&p).unwrap();Self(p)}}impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     fn exe(bytes:&[u8],p:&Path){fs::write(p,bytes).unwrap();fs::set_permissions(p,fs::Permissions::from_mode(0o700)).unwrap();}
-    fn run(cmd:&mut Command)->Output{for i in 0..20{match cmd.output(){Ok(r)=>return r,Err(e)if e.raw_os_error()==Some(26)&&i<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}unreachable!()}
+    fn run(cmd:&mut Command)->Output{
+        let path = cmd.get_program().to_os_string();
+        crate::spawn::try_output_command(cmd, std::path::Path::new(&path))
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
     fn ok(r:&Output){assert_eq!(r.status.code(),Some(0),"stderr={}",String::from_utf8_lossy(&r.stderr));}
     struct Tool{normal:Vec<u8>,diagnostic:Vec<u8>}
     fn artifacts(path:&Path)->Vec<Tool>{TIERS.iter().map(|&tier|{let art=compile_file(path,tier);let diagnostic=golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(&art.program,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),false,true).unwrap();Tool{normal:art.bytes,diagnostic}}).collect()}
     fn tools()->&'static Vec<Tool>{static TOOLS:OnceLock<Vec<Tool>>=OnceLock::new();TOOLS.get_or_init(||artifacts(&Path::new(env!("CARGO_MANIFEST_DIR")).join("selfhost/driver/project_bundle_heap.gld")))}
     fn wrapper(temp:&Temp,main:&str)->Vec<Tool>{let path=temp.0.join("wrapper.gld");fs::write(&path,format!("import \"{}/selfhost/driver/project_heap.gld\"\nimport \"{}/selfhost/driver/project_diagnostic.gld\"\nfn project_test_status(entry:str,fd:int,initial:&[int],limits:&[int])->int{{match project_bundle_heap(entry,fd,initial,limits){{Err(error)=>{{return error}},Ok(written)=>{{return 0}},}}}}\n{main}",env!("CARGO_MANIFEST_DIR"),env!("CARGO_MANIFEST_DIR"))).unwrap();artifacts(&path)}
-    fn bundle(tool:&Path,input:&Path)->Output{run(Command::new(tool).arg(input).env_clear())}
+    fn bundle(tool:&Path,input:&Path)->Output{run(crate::spawn::executable_command(std::path::Path::new(&(tool))).arg(input).env_clear())}
     fn error(r:&Output,code:i32){assert_eq!(r.status.code(),Some(1));assert!(r.stdout.is_empty(),"failed graph published bytes");assert!(r.stderr.ends_with(format!("{code}\n").as_bytes()),"{}",String::from_utf8_lossy(&r.stderr));}
 
     #[test]
@@ -42,7 +46,7 @@ mod native {
         for i in 0..70 {let body=format!("// module {i}: {}\nfn leaf{i}()->int{{return {i}}}\n","x".repeat(4000));fs::write(temp.0.join(format!("leaf{i}.gld")),&body).unwrap();imports+=&format!("import \"leaf{i}.gld\"\n");expected+=&body;expected+="\n";}
         let late=temp.0.join("late.gld");fs::write(&late,format!("{imports}import \"missing.gld\"\n")).unwrap();
         let main="fn main()->int{return leaf69()-69}\n";fs::write(&input,format!("{imports}{main}")).unwrap();expected+=&"\n\n".repeat(70);expected+=main;expected+="\n";assert!(expected.len()>262144);
-        for (i,tool) in tools().iter().enumerate(){for bytes in [&tool.normal,&tool.diagnostic]{let path=temp.0.join(format!("heap{i}"));exe(bytes,&path);let out=bundle(&path,&input);ok(&out);assert_eq!(out.stdout,expected.as_bytes());assert_eq!(bundle(&path,&input).stdout,out.stdout);error(&bundle(&path,&late),-2);let art=golda::compile_source_with_options(&expected,TargetOs::LinuxX86_64,CpuFeatures::baseline(),TIERS[i],None).unwrap();let result=temp.0.join(format!("result{i}"));exe(&art.bytes,&result);ok(&run(&mut Command::new(result)));}}
+        for (i,tool) in tools().iter().enumerate(){for bytes in [&tool.normal,&tool.diagnostic]{let path=temp.0.join(format!("heap{i}"));exe(bytes,&path);let out=bundle(&path,&input);ok(&out);assert_eq!(out.stdout,expected.as_bytes());assert_eq!(bundle(&path,&input).stdout,out.stdout);error(&bundle(&path,&late),-2);let art=golda::compile_source_with_options(&expected,TargetOs::LinuxX86_64,CpuFeatures::baseline(),TIERS[i],None).unwrap();let result=temp.0.join(format!("result{i}"));exe(&art.bytes,&result);ok(&run(&mut crate::spawn::executable_command(std::path::Path::new(&(result)))));}}
     }
 
     #[test]
@@ -76,17 +80,17 @@ Ok(written)=>{return 0},
 }}
 "#);
         let input=temp.0.join("bytes.gld");let nodes=temp.0.join("nodes.gld");let fit=temp.0.join("fit.gld");let mut imports=String::new();for i in 0..4{fs::write(temp.0.join(format!("{i}.gld")),"// leaf").unwrap();imports+=&format!("import \"{i}.gld\"\n");if i==2{fs::write(&fit,&imports).unwrap();}}fs::write(&nodes,imports).unwrap();
-        for (i,tool) in matrix.iter().enumerate(){for bytes in [&tool.normal,&tool.diagnostic]{let path=temp.0.join(format!("limits{i}"));exe(bytes,&path);fs::write(&input,format!("//{}","x".repeat(254))).unwrap();let out=run(Command::new(&path).arg(&input).arg("source"));ok(&out);assert_eq!(out.stdout.len(),257);fs::write(&input,format!("//{}","x".repeat(255))).unwrap();error(&run(Command::new(&path).arg(&input).arg("source")),-27);ok(&run(Command::new(&path).arg(&fit).arg("nodes")));error(&run(Command::new(&path).arg(&nodes).arg("nodes")),-7);
-            for (mode,code) in [("path",-36),("scratch",-36),("invalid",-22),("huge",-22)]{error(&run(Command::new(&path).arg(&input).arg(mode)),code);}
+        for (i,tool) in matrix.iter().enumerate(){for bytes in [&tool.normal,&tool.diagnostic]{let path=temp.0.join(format!("limits{i}"));exe(bytes,&path);fs::write(&input,format!("//{}","x".repeat(254))).unwrap();let out=run(crate::spawn::executable_command(std::path::Path::new(&(&path))).arg(&input).arg("source"));ok(&out);assert_eq!(out.stdout.len(),257);fs::write(&input,format!("//{}","x".repeat(255))).unwrap();error(&run(crate::spawn::executable_command(std::path::Path::new(&(&path))).arg(&input).arg("source")),-27);ok(&run(crate::spawn::executable_command(std::path::Path::new(&(&path))).arg(&fit).arg("nodes")));error(&run(crate::spawn::executable_command(std::path::Path::new(&(&path))).arg(&nodes).arg("nodes")),-7);
+            for (mode,code) in [("path",-36),("scratch",-36),("invalid",-22),("huge",-22)]{error(&run(crate::spawn::executable_command(std::path::Path::new(&(&path))).arg(&input).arg(mode)),code);}
             // Full hard ceilings are accepted policy, not allocated eagerly.
-            ok(&run(Command::new(&path).arg(&input).arg("ceiling")));
+            ok(&run(crate::spawn::executable_command(std::path::Path::new(&(&path))).arg(&input).arg("ceiling")));
         }}
     }
 
     #[test]
     fn noncapacity_errors_and_output_failures_are_terminal(){
         let temp=Temp::new();let missing=temp.0.join("missing");let invalid=temp.0.join("invalid");let nul=temp.0.join("nul");let bare=temp.0.join("bare");let long=temp.0.join("long");let source=temp.0.join("source");fs::write(&invalid,[255]).unwrap();fs::write(&nul,b"//\0").unwrap();fs::write(&bare,"import bare").unwrap();fs::write(&long,format!("import \"{}\"","x".repeat(5000))).unwrap();fs::write(&source,"// output\n").unwrap();
-        for(i,tool)in tools().iter().enumerate(){for bytes in [&tool.normal,&tool.diagnostic]{let path=temp.0.join(format!("error{i}"));exe(bytes,&path);for (entry,code) in [(&missing,-2),(&invalid,-84),(&nul,-22),(&bare,-95),(&long,-36),(&temp.0,-22)]{error(&bundle(&path,entry),code);}assert_eq!(run(&mut Command::new(&path)).status.code(),Some(64));let full=fs::OpenOptions::new().write(true).open("/dev/full").unwrap();let out=run(Command::new(&path).arg(&source).stdout(Stdio::from(full)));error(&out,-28);}}
+        for(i,tool)in tools().iter().enumerate(){for bytes in [&tool.normal,&tool.diagnostic]{let path=temp.0.join(format!("error{i}"));exe(bytes,&path);for (entry,code) in [(&missing,-2),(&invalid,-84),(&nul,-22),(&bare,-95),(&long,-36),(&temp.0,-22)]{error(&bundle(&path,entry),code);}assert_eq!(run(&mut crate::spawn::executable_command(std::path::Path::new(&(&path)))).status.code(),Some(64));let full=fs::OpenOptions::new().write(true).open("/dev/full").unwrap();let out=run(crate::spawn::executable_command(std::path::Path::new(&(&path))).arg(&source).stdout(Stdio::from(full)));error(&out,-28);}}
         // Scalar attempt protocol keeps emission failures out of reload paths.
         let matrix=wrapper(&temp,r#"fn main()->int{
 let initial:[int;4]=[1,1,1,1]
@@ -123,6 +127,9 @@ host_close(fd)
 return 0
 }"#);
         fn resources(pid:u32)->(u64,usize){let maps=fs::read_to_string(format!("/proc/{pid}/maps")).unwrap().lines().map(|line|{let range=line.split_whitespace().next().unwrap();let(a,b)=range.split_once('-').unwrap();u64::from_str_radix(b,16).unwrap()-u64::from_str_radix(a,16).unwrap()}).sum();(maps,fs::read_dir(format!("/proc/{pid}/fd")).unwrap().count())}
-        for(i,tool)in matrix.iter().enumerate(){for (j,bytes) in [&tool.normal,&tool.diagnostic].iter().enumerate(){let path=temp.0.join(format!("cleanup{i}_{j}"));exe(bytes,&path);let mut child=Command::new(&path).arg(&input).arg(temp.0.join("missing")).arg(temp.0.join("invalid")).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();let mut output=BufReader::new(child.stdout.take().unwrap());let mut control=child.stdin.take().unwrap();let mut line=String::new();output.read_line(&mut line).unwrap();assert_eq!(line,"ready\n");let before=resources(child.id());control.write_all(b"A").unwrap();line.clear();output.read_line(&mut line).unwrap();assert_eq!(line,"done\n");let after=resources(child.id());control.write_all(b"B").unwrap();let result=child.wait_with_output().unwrap();ok(&result);assert_eq!(after,before,"attempts leaked mappings/fds at tier {i}, diagnostic {j}");}}
+        for(i,tool)in matrix.iter().enumerate(){for (j,bytes) in [&tool.normal,&tool.diagnostic].iter().enumerate(){let path=temp.0.join(format!("cleanup{i}_{j}"));exe(bytes,&path);let mut child=crate::spawn::try_spawn_command(crate::spawn::executable_command(std::path::Path::new(&(&path))).arg(&input).arg(temp.0.join("missing")).arg(temp.0.join("invalid")).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()), std::path::Path::new(&(&path))).unwrap();let mut output=BufReader::new(child.stdout.take().unwrap());let mut control=child.stdin.take().unwrap();let mut line=String::new();output.read_line(&mut line).unwrap();assert_eq!(line,"ready\n");let before=resources(child.id());control.write_all(b"A").unwrap();line.clear();output.read_line(&mut line).unwrap();assert_eq!(line,"done\n");let after=resources(child.id());control.write_all(b"B").unwrap();let result=child.wait_with_output().unwrap();ok(&result);assert_eq!(after,before,"attempts leaked mappings/fds at tier {i}, diagnostic {j}");}}
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

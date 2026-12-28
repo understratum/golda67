@@ -97,7 +97,11 @@ fn main() -> int {
         #[cfg(all(unix,target_arch="x86_64"))]{
             use std::{os::unix::fs::PermissionsExt,process::Command};
             let path=std::env::temp_dir().join(format!("golda_owner_sret_{}_{n}",std::process::id()));std::fs::write(&path,&artifact.bytes).unwrap();std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o700)).unwrap();
-            let mut result=None;for attempt in 0..20{match Command::new(&path).output(){Ok(out)=>{result=Some(out);break},Err(err)if err.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(err)=>panic!("{err}")}}
+            let mut result=None;'golda_spawn_9: {
+    match  crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))) {
+Ok(out)=>{result=Some(out);break 'golda_spawn_9},Err(err)=>panic!("{err}")
+    }
+}
             std::fs::remove_file(path).unwrap();assert_eq!(result.unwrap().status.code(),Some(42),"tier {tier:?}");
         }
         #[cfg(not(all(unix,target_arch="x86_64")))]let _=(n,artifact);
@@ -231,7 +235,11 @@ fn main() -> int {
     for (index,tier)in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3].into_iter().enumerate(){
         let artifact=golda::compile_source_with_options(source,TargetOs::LinuxX86_64,golda::cpu::CpuFeatures::baseline(),tier,None).unwrap();
         let dir=std::env::temp_dir().join(format!("golda_guarded_alloc_{}_{index}",std::process::id()));std::fs::create_dir_all(&dir).unwrap();let path=dir.join("test");std::fs::write(&path,artifact.bytes).unwrap();std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut output=None;for attempt in 0..20{match Command::new(&path).output(){Ok(r)=>{output=Some(r);break},Err(e)if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}
+        let mut output=None;'golda_spawn_10: {
+    match  crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))) {
+Ok(r)=>{output=Some(r);break 'golda_spawn_10},Err(e)=>panic!("{e}")
+    }
+}
         std::fs::remove_dir_all(dir).unwrap();assert_eq!(output.unwrap().status.code(),Some(42),"{tier:?}");
     }
 }
@@ -245,3 +253,6 @@ fn recursive_allocated_result_carries_field_loans_through_unknown_guards(){
     let make=f("make",vec![Type::int(),Type::Bool,Type::OwnedBuf],2,Type::OwnedBuf,vec![SirStmt::If {cond:v(1),then_body:vec![bind(2,alloc()),put(2,0,v(0)),ret(v(2))],else_body:vec![ret(call("make",vec![v(0),v(1)]))]}]);
     for word in 0..2{let mut q=p(vec![Type::OwnedBuf,Type::OwnedBuf,Type::Bool],vec![bind(0,alloc()),bind(1,call("make",vec![raw(0),v(2)])),free(0),e(get(view(1),i(word))),free(1),ret(i(0))],vec![make.clone()]);q.funcs[0].params=vec![("flag".into(),Type::Bool,2)];if word==0{bad(&q)}else{good(&q)}}
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

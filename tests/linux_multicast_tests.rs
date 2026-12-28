@@ -29,7 +29,7 @@ fn main()->int {{
  return 0
 }}
 "#).replace("INTERFACE",&interface);
- let art=compile(&src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("IPv{family} {tier:?}: {e:?}"));let exe=std::env::temp_dir().join(format!("golda-mcast-{family}-{}-{tier:?}",std::process::id()));std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();let out=Command::new(&exe).output().unwrap();let _=std::fs::remove_file(exe);assert_eq!(out.status.code(),Some(0),"IPv{family} {tier:?}: {}",String::from_utf8_lossy(&out.stderr));
+ let art=compile(&src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("IPv{family} {tier:?}: {e:?}"));let exe=std::env::temp_dir().join(format!("golda-mcast-{family}-{}-{tier:?}",std::process::id()));std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))), std::path::Path::new(&(&exe))).unwrap();let _=std::fs::remove_file(exe);assert_eq!(out.status.code(),Some(0),"IPv{family} {tier:?}: {}",String::from_utf8_lossy(&out.stderr));
  }}
 }
 #[cfg(all(target_os="linux",target_arch="x86_64"))]
@@ -51,6 +51,9 @@ fn main()->int {{
  return 0
 }}
 "#);
-  let art=compile(&src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));let exe=std::env::temp_dir().join(format!("golda-mcast-send-{}-{tier:?}",std::process::id()));std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();let out=Command::new(&exe).output().unwrap();let _=std::fs::remove_file(exe);assert_eq!(out.status.code(),Some(0),"{tier:?}: {}",String::from_utf8_lossy(&out.stderr));let mut b=[0;8];let(n,_)=receiver.recv_from(&mut b).unwrap();assert_eq!(&b[..n],b"GL");
+  let art=compile(&src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));let exe=std::env::temp_dir().join(format!("golda-mcast-send-{}-{tier:?}",std::process::id()));std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))), std::path::Path::new(&(&exe))).unwrap();let _=std::fs::remove_file(exe);assert_eq!(out.status.code(),Some(0),"{tier:?}: {}",String::from_utf8_lossy(&out.stderr));let mut b=[0;8];let(n,_)=receiver.recv_from(&mut b).unwrap();assert_eq!(&b[..n],b"GL");
  }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

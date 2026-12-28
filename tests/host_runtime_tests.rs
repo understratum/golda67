@@ -71,8 +71,9 @@ mod native {
     impl Drop for Temp{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
     fn executable(bytes:&[u8],path:&Path){std::fs::write(path,bytes).unwrap();std::fs::set_permissions(path,std::fs::Permissions::from_mode(0o700)).unwrap();}
     fn run(command:&mut Command)->Output{
-        for attempt in 0..20{match command.output(){Ok(r)=>return r,Err(e)if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}
-        unreachable!()
+        let path = command.get_program().to_os_string();
+        crate::spawn::try_output_command(command, std::path::Path::new(&path))
+            .unwrap_or_else(|error| panic!("{error}"))
     }
     fn successful(r:Output){assert_eq!(r.status.code(),Some(0),"stdout={:?}; stderr={:?}",r.stdout,r.stderr);}
 
@@ -101,7 +102,7 @@ return 0 }
             for diagnostic in [false,true]{
                 let bytes=golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(&art.program,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),false,diagnostic).unwrap();
                 let exe=tmp.0.join(format!("argv_{tier:?}_{diagnostic}"));executable(&bytes,&exe);
-                successful(run(Command::new(&exe).arg(std::ffi::OsString::from_vec(vec![255,254])).arg("").arg("hello world")));
+                successful(run(crate::spawn::executable_command(std::path::Path::new(&(&exe))).arg(std::ffi::OsString::from_vec(vec![255,254])).arg("").arg("hello world")));
             }
         }
     }
@@ -127,7 +128,7 @@ return 0 }
             for diagnostic in [false,true]{
                 let bytes=golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(&art.program,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),false,diagnostic).unwrap();
                 let exe=tmp.0.join(format!("registers_{tier:?}_{diagnostic}"));executable(&bytes,&exe);
-                successful(run(Command::new(&exe).current_dir(&tmp.0)));
+                successful(run(crate::spawn::executable_command(std::path::Path::new(&(&exe))).current_dir(&tmp.0)));
                 assert_eq!(std::fs::read(tmp.0.join("output.bin")).unwrap(),[65,0]);
             }
         }
@@ -143,13 +144,13 @@ return 0 }
             let exe=tmp.0.join(format!("copy_{tier:?}"));executable(&art.bytes,&exe);
             for bytes in [payload.as_slice(),&[][..]]{
                 std::fs::write(&input,bytes).unwrap();std::fs::write(&output,b"old output that must be truncated").unwrap();
-                let r=run(Command::new(&exe).arg(&input).arg(&output));
+                let r=run(crate::spawn::executable_command(std::path::Path::new(&(&exe))).arg(&input).arg(&output));
                 assert_eq!(r.stdout,format!("{}\n",bytes.len()).as_bytes());successful(r);
                 assert_eq!(std::fs::read(&output).unwrap(),bytes);
             }
             let absent=tmp.0.join("missing input");
-            assert_eq!(run(Command::new(&exe).arg(absent).arg(&output)).status.code(),Some(1));
-            assert_eq!(run(&mut Command::new(&exe)).status.code(),Some(64));
+            assert_eq!(run(crate::spawn::executable_command(std::path::Path::new(&(&exe))).arg(absent).arg(&output)).status.code(),Some(1));
+            assert_eq!(run(&mut crate::spawn::executable_command(std::path::Path::new(&(&exe)))).status.code(),Some(64));
         }
     }
 
@@ -191,8 +192,11 @@ fn main() -> int {{
 "#);
         for tier in TIERS{
             let art=compile(&src,tier,TargetOs::LinuxX86_64).unwrap();let exe=tmp.0.join(format!("errors_{tier:?}"));executable(&art.bytes,&exe);
-            successful(run(Command::new(exe).current_dir(&tmp.0)));
+            successful(run(crate::spawn::executable_command(std::path::Path::new(&(exe))).current_dir(&tmp.0)));
             assert_eq!(std::fs::read(tmp.0.join("input.bin")).unwrap(),[0,255]);
         }
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

@@ -21,7 +21,7 @@ fn u8s(bytes: &[u8]) -> String {
 
 fn run_expect(program: &str, tier: u8, label: &str) -> String {
     let path = Stage14Programs::_compile(program, tier, label);
-    let output = Command::new(&path).output().expect("run stage-14 program");
+    let output = crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))).expect("run stage-14 program");
     let stdout = String::from_utf8(output.stdout).expect("stage-14 stdout");
     assert_eq!(
         output.status.code(),
@@ -770,3 +770,6 @@ let sm = new StatxMask { dtype: true, mode: true, nlink: false, uid: false, gid:
         }
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

@@ -96,10 +96,13 @@ fn windows_memory_preserves_linear_guards_and_does_not_unlock_linux_io() {
 #[test]
 fn native_windows_executes_all_memory_images() {
     for image in images() {
-        let result=std::process::Command::new(&image.path).output().unwrap();
+        let result=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&image.path))), std::path::Path::new(&(&image.path))).unwrap();
         assert_eq!(result.status.code(),Some(image.exit),"{}: {:?} {:?}",image.name,result.stdout,result.stderr);
         assert_eq!(result.stdout,image.stdout,"{}",image.name);
         assert!(result.stderr.is_empty(),"{}: {:?}",image.name,result.stderr);
         println!("WINDOWS_NATIVE_PASS {}",image.name);
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

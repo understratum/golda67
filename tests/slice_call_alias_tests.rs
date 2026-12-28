@@ -97,7 +97,10 @@ fn main()->int {
         let art=compile(source,TargetOs::LinuxX86_64,tier).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));
         let exe=std::env::temp_dir().join(format!("golda-subslice-call-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
         std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();
-        let status=Command::new(&exe).status().unwrap();let _=std::fs::remove_file(&exe);
+        let status=crate::spawn::try_status_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))), std::path::Path::new(&(&exe))).unwrap();let _=std::fs::remove_file(&exe);
         assert_eq!(status.code(),Some(0),"{tier:?}");
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

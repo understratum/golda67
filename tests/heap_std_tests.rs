@@ -16,7 +16,7 @@ fn checked_layouts_verify_on_linux_windows_and_bare_metal() {
                 use std::{fs,os::unix::fs::PermissionsExt,process::Command};
                 let path=std::env::temp_dir().join(format!("golda-heap-test-{}-{tier:?}",std::process::id()));
                 fs::write(&path,&artifact.bytes).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-                let result=Command::new(&path).output().unwrap();let _=fs::remove_file(&path);
+                let result=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))).unwrap();let _=fs::remove_file(&path);
                 assert_eq!(result.status.code(),Some(0),"{tier:?} {}",String::from_utf8_lossy(&result.stderr));
             }
         }
@@ -47,7 +47,7 @@ fn fallible_owner_success_and_failure_preserve_ownership() {
                 use std::{fs,os::unix::fs::PermissionsExt,process::Command};
                 let path=std::env::temp_dir().join(format!("golda-heap-owned-{}-{tier:?}",std::process::id()));
                 fs::write(&path,&artifact.bytes).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-                let out=Command::new(&path).output().unwrap();let _=fs::remove_file(&path);
+                let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))).unwrap();let _=fs::remove_file(&path);
                 assert_eq!(out.status.code(),Some(0),"{tier:?} {}",String::from_utf8_lossy(&out.stderr));
             }
         }
@@ -76,7 +76,10 @@ fn checked_arithmetic_matches_wider_integer_oracle() {
         let artifact=golda::compile_source_with_options(&src,TargetOs::LinuxX86_64,CpuFeatures::baseline(),tier,None).unwrap();
         let path=std::env::temp_dir().join(format!("golda-heap-oracle-{}-{tier:?}",std::process::id()));
         fs::write(&path,&artifact.bytes).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-        let result=Command::new(&path).output().unwrap();let _=fs::remove_file(&path);
+        let result=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))).unwrap();let _=fs::remove_file(&path);
         assert_eq!(result.status.code(),Some(0),"{tier:?} {}",String::from_utf8_lossy(&result.stderr));
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

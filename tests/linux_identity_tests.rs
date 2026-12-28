@@ -584,7 +584,7 @@ mod native {
         let exe = root.join(format!("exe-{tier:?}"));
         std::fs::write(&exe, artifact.bytes).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let output = Command::new(&exe).current_dir(root).output().unwrap();
+        let output = crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))).current_dir(root), std::path::Path::new(&(&exe))).unwrap();
         output.status.code().unwrap_or_else(|| panic!("{tier:?}: signal {:?}", output.status))
     }
 
@@ -651,12 +651,12 @@ mod native {
             std::fs::set_permissions(&mid_exe, std::fs::Permissions::from_mode(0o700)).unwrap();
 
             let (mut rep_r, rep_w) = std::io::pipe().expect("report pipe");
-            let mut middle = Command::new(&mid_exe)
+            let mut middle = crate::spawn::try_spawn_command(crate::spawn::executable_command(std::path::Path::new(&(&mid_exe)))
                 .current_dir(&root)
                 .stdin(std::process::Stdio::null())
                 .stdout(rep_w)
                 .stderr(std::process::Stdio::null())
-                .spawn()
+                , std::path::Path::new(&(&mid_exe)))
                 .expect("spawn orphan middle");
             let mut ready = [0u8;1];
             if rep_r.read_exact(&mut ready).is_err() {
@@ -851,3 +851,6 @@ fn main() -> int {
         }
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

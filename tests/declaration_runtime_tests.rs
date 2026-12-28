@@ -71,24 +71,28 @@ mod native{
     static NEXT:AtomicU64=AtomicU64::new(0);
     struct Temp(PathBuf);impl Temp{fn new()->Self{let p=std::env::temp_dir().join(format!("golda_declarations_{}_{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));std::fs::create_dir_all(&p).unwrap();Self(p)}}impl Drop for Temp{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
     fn exe(bytes:&[u8],path:&Path){std::fs::write(path,bytes).unwrap();std::fs::set_permissions(path,std::fs::Permissions::from_mode(0o700)).unwrap();}
-    fn run(cmd:&mut Command)->Output{for attempt in 0..20{match cmd.output(){Ok(r)=>return r,Err(e)if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}unreachable!()}
+    fn run(cmd:&mut Command)->Output{
+        let path = cmd.get_program().to_os_string();
+        crate::spawn::try_output_command(cmd, std::path::Path::new(&path))
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
     fn ok(r:Output){assert_eq!(r.status.code(),Some(0),"stdout={:?}, stderr={:?}",r.stdout,r.stderr);}
     fn file(path:&Path,tier:OptTier)->Result<golda::BuildArtifact,String>{golda::compile_file_with_options(path,TargetOs::LinuxX86_64,CpuFeatures::baseline(),tier,None)}
 
     #[test]
     fn mutual_recursion_agrees_with_independent_scalar_oracles_and_native(){
-        for tier in TIERS{for n in 0..24{let source=format!("fn odd(n:int)->bool;\nfn even(n:int)->bool{{if n<=0{{return true}}\nreturn odd(n-1)}}\nfn odd(x:int)->bool{{if x<=0{{return false}}\nreturn even(x-1)}}\nfn main()->int{{if even({n}){{return 0}}\nreturn 1}}");let art=compile(&source,tier).unwrap();let expected=i64::from(n%2!=0);let value=golda::reference_eval::Value::Int(expected);if n<8 {let baseline=golda::frontend::SinglePassCompiler::new(&source,TargetOs::LinuxX86_64).compile_unoptimized().unwrap();golda::sir_verify::verify_program(&baseline).unwrap();assert_eq!(golda::reference_eval::evaluate(&baseline,"main",&[],&mut 100000).unwrap(),value);let vm=golda::oracle_vm::PreparedProgram::new(&baseline).unwrap();assert_eq!(vm.execute("main",&[],&mut 100000,&mut golda::oracle_vm::Scratch::default()).unwrap(),value);assert_eq!(golda::memory_oracle::execute(&baseline,&[],Default::default()).unwrap().return_code,expected);}let tmp=Temp::new();let path=tmp.0.join("program");exe(&art.bytes,&path);assert_eq!(run(&mut Command::new(path)).status.code(),Some(expected as i32));}}
+        for tier in TIERS{for n in 0..24{let source=format!("fn odd(n:int)->bool;\nfn even(n:int)->bool{{if n<=0{{return true}}\nreturn odd(n-1)}}\nfn odd(x:int)->bool{{if x<=0{{return false}}\nreturn even(x-1)}}\nfn main()->int{{if even({n}){{return 0}}\nreturn 1}}");let art=compile(&source,tier).unwrap();let expected=i64::from(n%2!=0);let value=golda::reference_eval::Value::Int(expected);if n<8 {let baseline=golda::frontend::SinglePassCompiler::new(&source,TargetOs::LinuxX86_64).compile_unoptimized().unwrap();golda::sir_verify::verify_program(&baseline).unwrap();assert_eq!(golda::reference_eval::evaluate(&baseline,"main",&[],&mut 100000).unwrap(),value);let vm=golda::oracle_vm::PreparedProgram::new(&baseline).unwrap();assert_eq!(vm.execute("main",&[],&mut 100000,&mut golda::oracle_vm::Scratch::default()).unwrap(),value);assert_eq!(golda::memory_oracle::execute(&baseline,&[],Default::default()).unwrap().return_code,expected);}let tmp=Temp::new();let path=tmp.0.join("program");exe(&art.bytes,&path);assert_eq!(run(&mut crate::spawn::executable_command(std::path::Path::new(&(path)))).status.code(),Some(expected as i32));}}
     }
 
     #[test]
     fn project_fixture_typed_returns_tests_and_deterministic_binary(){
-        let source=Path::new(env!("CARGO_MANIFEST_DIR")).join("selfhost/r1/declarations/probe.gld");let tmp=Temp::new();for tier in TIERS{let first=file(&source,tier).unwrap();assert_eq!(first.bytes,file(&source,tier).unwrap().bytes);for diagnostic in [false,true]{let path=tmp.0.join(format!("probe_{tier:?}_{diagnostic}"));exe(&golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(&first.program,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),false,diagnostic).unwrap(),&path);ok(run(&mut Command::new(path)));}}
+        let source=Path::new(env!("CARGO_MANIFEST_DIR")).join("selfhost/r1/declarations/probe.gld");let tmp=Temp::new();for tier in TIERS{let first=file(&source,tier).unwrap();assert_eq!(first.bytes,file(&source,tier).unwrap().bytes);for diagnostic in [false,true]{let path=tmp.0.join(format!("probe_{tier:?}_{diagnostic}"));exe(&golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(&first.program,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),false,diagnostic).unwrap(),&path);ok(run(&mut crate::spawn::executable_command(std::path::Path::new(&(path)))));}}
     }
 
     #[test]
     fn cyclic_diamond_imports_share_declared_global_identity_and_reject_duplicates(){
         let tmp=Temp::new();std::fs::write(tmp.0.join("interface.gld"),"fn left(n:int)->int;\nfn right(n:int)->int;\n").unwrap();std::fs::write(tmp.0.join("left.gld"),"import \"interface.gld\"\nimport \"right.gld\"\nfn left(n:int)->int{if n<=0{return 0}\nreturn right(n-1)+1}\n").unwrap();std::fs::write(tmp.0.join("right.gld"),"import \"interface.gld\"\nimport \"left.gld\"\nfn right(n:int)->int{if n<=0{return 0}\nreturn left(n-1)+1}\n").unwrap();let entry=tmp.0.join("main.gld");std::fs::write(&entry,"import \"left.gld\"\nimport \"right.gld\"\nfn main()->int{return left(13)-13}\n").unwrap();
-        for tier in TIERS{let artifact=file(&entry,tier).unwrap();assert_eq!(artifact.program.funcs.iter().filter(|f|f.name=="left").count(),1);let path=tmp.0.join(format!("cycle_{tier:?}"));exe(&artifact.bytes,&path);ok(run(&mut Command::new(path)));}
+        for tier in TIERS{let artifact=file(&entry,tier).unwrap();assert_eq!(artifact.program.funcs.iter().filter(|f|f.name=="left").count(),1);let path=tmp.0.join(format!("cycle_{tier:?}"));exe(&artifact.bytes,&path);ok(run(&mut crate::spawn::executable_command(std::path::Path::new(&(path)))));}
         std::fs::write(tmp.0.join("other.gld"),"fn left(n:int)->int{return n}\n").unwrap();std::fs::write(&entry,"import \"left.gld\"\nimport \"other.gld\"\nfn main()->int{return 0}").unwrap();assert!(file(&entry,OptTier::O0).err().unwrap().contains("E0112"));
         std::fs::write(&entry,"import \"interface.gld\"\nfn main()->int{return 0}").unwrap();assert!(file(&entry,OptTier::O0).err().unwrap().contains("E0113"));
     }
@@ -96,6 +100,9 @@ mod native{
     #[test]
     fn forward_owned_and_borrowed_abi_retains_mandatory_safety_checks(){
         let src="fn echo(s:str)->str;\nfn sum(data:&[u5])->int;\nfn main()->int{let text=echo(\"preserved\")\nassert(text==\"preserved\")\nlet data:[u5;3]=[u5(1),u5(7),u5(23)]\nassert(sum(&data)==31)\nreturn 0}\nfn echo(value:str)->str{return value}\nfn sum(input:&[u5])->int{let mut result=0\nfor i in 0..len(input){result=result+i64(input[i])}\nreturn result}";
-        let tmp=Temp::new();for tier in TIERS{let artifact=compile(src,tier).unwrap();let path=tmp.0.join(format!("abi_{tier:?}"));exe(&artifact.bytes,&path);ok(run(&mut Command::new(path)));}
+        let tmp=Temp::new();for tier in TIERS{let artifact=compile(src,tier).unwrap();let path=tmp.0.join(format!("abi_{tier:?}"));exe(&artifact.bytes,&path);ok(run(&mut crate::spawn::executable_command(std::path::Path::new(&(path)))));}
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

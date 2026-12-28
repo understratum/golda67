@@ -50,8 +50,11 @@ mod native {
     impl Drop for Temp{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
     fn executable(bytes:&[u8],path:&Path){std::fs::write(path,bytes).unwrap();std::fs::set_permissions(path,std::fs::Permissions::from_mode(0o700)).unwrap();}
     fn run(cmd:&mut Command)->Output{
-        let mut child=None;for attempt in 0..20{match cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn(){Ok(c)=>{child=Some(c);break},Err(e)if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(Duration::from_millis(2)),Err(e)=>panic!("{e}")}}
-        let mut child=child.unwrap();let start=Instant::now();loop{if child.try_wait().unwrap().is_some(){return child.wait_with_output().unwrap();}if start.elapsed()>Duration::from_secs(20){let _=child.kill();let output=child.wait_with_output().unwrap();panic!("process test timed out: {output:?}");}std::thread::sleep(Duration::from_millis(2));}
+        let path = cmd.get_program().to_os_string();
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = crate::spawn::try_spawn_command(cmd, std::path::Path::new(&path))
+            .unwrap_or_else(|error| panic!("{error}"));
+        let start=Instant::now();loop{if child.try_wait().unwrap().is_some(){return child.wait_with_output().unwrap();}if start.elapsed()>Duration::from_secs(20){let _=child.kill();let output=child.wait_with_output().unwrap();panic!("process test timed out: {output:?}");}std::thread::sleep(Duration::from_millis(2));}
     }
     fn ok(r:Output){assert_eq!(r.status.code(),Some(0),"stdout={:?}, stderr={:?}",r.stdout,r.stderr);}
     fn build(src:&str,path:&Path,tier:OptTier){let art=compile(src,tier,TargetOs::LinuxX86_64).unwrap();executable(&art.bytes,path);}
@@ -73,7 +76,7 @@ for fd in 3..32 {assert(host_write_byte(fd,65)==-9)}
 return 37}"#,&child,OptTier::O0);
         for tier in TIERS {let art=driver(tier);for diagnostic in [false,true]{
             let bytes=golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(&art.program,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),false,diagnostic).unwrap();let path=tmp.0.join(format!("parent_{tier:?}_{diagnostic}"));executable(&bytes,&path);
-            let r=run(Command::new(path).arg(&child).arg(&out).arg(&err).arg("hello world").arg("").arg(std::ffi::OsString::from_vec(vec![255,254])).arg("текст"));assert_eq!(r.stdout,b"9472");ok(r);
+            let r=run(crate::spawn::executable_command(std::path::Path::new(&(path))).arg(&child).arg(&out).arg(&err).arg("hello world").arg("").arg(std::ffi::OsString::from_vec(vec![255,254])).arg("текст"));assert_eq!(r.stdout,b"9472");ok(r);
             assert_eq!(std::fs::read(&out).unwrap(),[b"hello world||".as_slice(),&[255,254],b"|", "текст".as_bytes()].concat());assert_eq!(std::fs::read(&err).unwrap(),b"child-error\n");
         }}
         // Callee-live scalar/string parameters survive the native boundary.
@@ -84,7 +87,7 @@ return a+b+c+d+e+f+g}
 fn main()->int {assert(invoke(host_arg_at(1),1,2,4,8,16,32,64,"preserved")==127)
 return 0}"#;
         let clean=tmp.0.join("zero");build("fn main()->int {return 0}",&clean,OptTier::O0);
-        for tier in TIERS{let path=tmp.0.join(format!("pressure_{tier:?}"));build(src,&path,tier);ok(run(Command::new(path).arg(&clean)));}
+        for tier in TIERS{let path=tmp.0.join(format!("pressure_{tier:?}"));build(src,&path,tier);ok(run(crate::spawn::executable_command(std::path::Path::new(&(path))).arg(&clean)));}
     }
 
     #[test]
@@ -92,22 +95,22 @@ return 0}"#;
         let tmp=Temp::new();let child=tmp.0.join("permission child");let out=tmp.0.join("out");let err=tmp.0.join("err");let missing=tmp.0.join("missing");let text=tmp.0.join("not executable format");std::fs::write(&text,b"not an executable\n").unwrap();std::fs::set_permissions(&text,std::fs::Permissions::from_mode(0o700)).unwrap();
         for tier in TIERS {
             let parent=tmp.0.join(format!("parent_{tier:?}"));executable(&driver(tier).bytes,&parent);
-            let r=run(Command::new(&parent).arg(&missing).arg(&out).arg(&err));assert_eq!(r.status.code(),Some(1));assert_eq!(r.stdout,b"-2");
-            let r=run(Command::new(&parent).arg(&text).arg(&out).arg(&err));assert_eq!(r.status.code(),Some(1));assert_eq!(r.stdout,b"-8");
+            let r=run(crate::spawn::executable_command(std::path::Path::new(&(&parent))).arg(&missing).arg(&out).arg(&err));assert_eq!(r.status.code(),Some(1));assert_eq!(r.stdout,b"-2");
+            let r=run(crate::spawn::executable_command(std::path::Path::new(&(&parent))).arg(&text).arg(&out).arg(&err));assert_eq!(r.status.code(),Some(1));assert_eq!(r.stdout,b"-8");
             build("fn main()->int {return 127}",&child,tier);std::fs::set_permissions(&child,std::fs::Permissions::from_mode(0o600)).unwrap();
-            let r=run(Command::new(&parent).arg(&child).arg(&out).arg(&err));assert_eq!(r.stdout,b"-13");assert_eq!(r.status.code(),Some(1));
-            let chmod=tmp.0.join(format!("chmod_{tier:?}"));build("fn main()->int {let path=host_arg_at(1)\nassert(host_chmod(path,493)==0)\nassert(host_chmod(path,-1)==-22)\nassert(host_chmod(path,4096)==-22)\nreturn 0}",&chmod,tier);ok(run(Command::new(chmod).arg(&child)));assert_eq!(std::fs::metadata(&child).unwrap().permissions().mode()&0o777,0o755);
-            let r=run(Command::new(&parent).arg(&child).arg(&out).arg(&err));assert_eq!(r.stdout,b"32512");ok(r);
+            let r=run(crate::spawn::executable_command(std::path::Path::new(&(&parent))).arg(&child).arg(&out).arg(&err));assert_eq!(r.stdout,b"-13");assert_eq!(r.status.code(),Some(1));
+            let chmod=tmp.0.join(format!("chmod_{tier:?}"));build("fn main()->int {let path=host_arg_at(1)\nassert(host_chmod(path,493)==0)\nassert(host_chmod(path,-1)==-22)\nassert(host_chmod(path,4096)==-22)\nreturn 0}",&chmod,tier);ok(run(crate::spawn::executable_command(std::path::Path::new(&(chmod))).arg(&child)));assert_eq!(std::fs::metadata(&child).unwrap().permissions().mode()&0o777,0o755);
+            let r=run(crate::spawn::executable_command(std::path::Path::new(&(&parent))).arg(&child).arg(&out).arg(&err));assert_eq!(r.stdout,b"32512");ok(r);
         }
         let typed=format!("{}\nfn main()->int {{let a:[u8;1]=[u8(0);1]\nlet result=host_run_checked(host_arg_at(1),&a,0,1,2)\nmatch result {{Err(e)=>{{print_int(e)\nreturn 1}},Ok(status)=>{{match status {{HostTermination::Exited(code)=>{{print_int(code)}},HostTermination::Signaled(signal)=>{{print_int(signal)}}}}}}}}\nreturn 0}}",include_str!("../runtime/host/linux_process.gld"));
-        for tier in TIERS {let parent=tmp.0.join(format!("typed_{tier:?}"));build(&typed,&parent,tier);let r=run(Command::new(parent).arg(&child));assert_eq!(r.stdout,b"127");ok(r);}
+        for tier in TIERS {let parent=tmp.0.join(format!("typed_{tier:?}"));build(&typed,&parent,tier);let r=run(crate::spawn::executable_command(std::path::Path::new(&(parent))).arg(&child));assert_eq!(r.stdout,b"127");ok(r);}
         // Independent Linux child with SIGKILL: no shell, Rust/C runtime or
         // dependence on the compiler's exit lowering. syscall getpid; kill.
         let mut bytes=compile("fn main()->int{return 0}",OptTier::O0,TargetOs::LinuxX86_64).unwrap().bytes;
         let entry=u64::from_le_bytes(bytes[24..32].try_into().unwrap());let base=u64::from_le_bytes(bytes[80..88].try_into().unwrap());let offset=(entry-base)as usize;
         let code=[0xb8,39,0,0,0,0x0f,0x05,0x48,0x89,0xc7,0xbe,9,0,0,0,0xb8,62,0,0,0,0x0f,0x05,0x0f,0x0b];bytes[offset..offset+code.len()].copy_from_slice(&code);executable(&bytes,&child);
-        let parent=tmp.0.join("parent_O0");let r=run(Command::new(parent).arg(&child).arg(&out).arg(&err));assert_eq!(r.stdout,b"9");ok(r);
-        for tier in TIERS {let parent=tmp.0.join(format!("typed_{tier:?}"));let r=run(Command::new(parent).arg(&child));assert_eq!(r.stdout,b"9");ok(r);}
+        let parent=tmp.0.join("parent_O0");let r=run(crate::spawn::executable_command(std::path::Path::new(&(parent))).arg(&child).arg(&out).arg(&err));assert_eq!(r.stdout,b"9");ok(r);
+        for tier in TIERS {let parent=tmp.0.join(format!("typed_{tier:?}"));let r=run(crate::spawn::executable_command(std::path::Path::new(&(parent))).arg(&child));assert_eq!(r.stdout,b"9");ok(r);}
     }
 
     #[test]
@@ -120,7 +123,7 @@ for i in 0..256 {assert(host_write(1,data,0,8192)==8192)
 assert(host_write(2,data,0,8192)==8192)}
 return 0}"#,&child,OptTier::O0);
         let expected:Vec<u8>=(0..2097152).map(|i|(i%256)as u8).collect();
-        for tier in TIERS{let parent=tmp.0.join(format!("parent_{tier:?}"));executable(&driver(tier).bytes,&parent);let r=run(Command::new(parent).arg(&child).arg(&out).arg(&err));assert_eq!(r.stdout,b"0");ok(r);assert_eq!(std::fs::read(&out).unwrap(),expected);assert_eq!(std::fs::read(&err).unwrap(),expected);}
+        for tier in TIERS{let parent=tmp.0.join(format!("parent_{tier:?}"));executable(&driver(tier).bytes,&parent);let r=run(crate::spawn::executable_command(std::path::Path::new(&(parent))).arg(&child).arg(&out).arg(&err));assert_eq!(r.stdout,b"0");ok(r);assert_eq!(std::fs::read(&out).unwrap(),expected);assert_eq!(std::fs::read(&err).unwrap(),expected);}
     }
 
     #[test]
@@ -147,7 +150,7 @@ assert(host_run(host_arg_at(1),data.slice(0,1),0,999999,2)==-9)}
 println("after")
 assert(host_read_byte(0)==66)
 return 0}"#;
-        for tier in TIERS {let parent=tmp.0.join(format!("leaks_{tier:?}"));build(src,&parent,tier);let mut c=Command::new(parent).arg(&child).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();let mut output=BufReader::new(c.stdout.take().unwrap());let mut input=c.stdin.take().unwrap();let mut line=String::new();output.read_line(&mut line).unwrap();assert_eq!(line,"before\n");let count=std::fs::read_dir(format!("/proc/{}/fd",c.id())).unwrap().count();input.write_all(b"A").unwrap();line.clear();output.read_line(&mut line).unwrap();assert_eq!(line,"after\n");let after=std::fs::read_dir(format!("/proc/{}/fd",c.id())).unwrap().count();assert_eq!(count,after);assert!(std::fs::read_to_string(format!("/proc/{0}/task/{0}/children",c.id())).unwrap().trim().is_empty());input.write_all(b"B").unwrap();assert_eq!(c.wait().unwrap().code(),Some(0));}
+        for tier in TIERS {let parent=tmp.0.join(format!("leaks_{tier:?}"));build(src,&parent,tier);let mut c=crate::spawn::try_spawn_command(crate::spawn::executable_command(std::path::Path::new(&(parent))).arg(&child).stdin(Stdio::piped()).stdout(Stdio::piped()), std::path::Path::new(&(parent))).unwrap();let mut output=BufReader::new(c.stdout.take().unwrap());let mut input=c.stdin.take().unwrap();let mut line=String::new();output.read_line(&mut line).unwrap();assert_eq!(line,"before\n");let count=std::fs::read_dir(format!("/proc/{}/fd",c.id())).unwrap().count();input.write_all(b"A").unwrap();line.clear();output.read_line(&mut line).unwrap();assert_eq!(line,"after\n");let after=std::fs::read_dir(format!("/proc/{}/fd",c.id())).unwrap().count();assert_eq!(count,after);assert!(std::fs::read_to_string(format!("/proc/{0}/task/{0}/children",c.id())).unwrap().trim().is_empty());input.write_all(b"B").unwrap();assert_eq!(c.wait().unwrap().code(),Some(0));}
     }
 
     #[test]
@@ -169,7 +172,10 @@ assert(host_close(input)==0)
 assert(host_close(output)==0)
 assert(host_close(errors)==0)
 return 0}"#;
-        for tier in TIERS{let parent=tmp.0.join(format!("closed_{tier:?}"));build(src,&parent,tier);ok(run(Command::new(&parent).arg("/usr/bin/env").arg(&out).arg(&err).env("GOLDA_MUST_NOT_LEAK","present")));assert!(std::fs::read(&out).unwrap().is_empty());assert!(std::fs::read(&err).unwrap().is_empty());
-            build("fn main()->int {print(\"out\")\neprintln(\"err\")\nreturn 0}",&child,tier);ok(run(Command::new(parent).arg(&child).arg(&out).arg(&err)));assert_eq!(std::fs::read(&out).unwrap(),b"out");assert_eq!(std::fs::read(&err).unwrap(),b"err\n");}
+        for tier in TIERS{let parent=tmp.0.join(format!("closed_{tier:?}"));build(src,&parent,tier);ok(run(crate::spawn::executable_command(std::path::Path::new(&(&parent))).arg("/usr/bin/env").arg(&out).arg(&err).env("GOLDA_MUST_NOT_LEAK","present")));assert!(std::fs::read(&out).unwrap().is_empty());assert!(std::fs::read(&err).unwrap().is_empty());
+            build("fn main()->int {print(\"out\")\neprintln(\"err\")\nreturn 0}",&child,tier);ok(run(crate::spawn::executable_command(std::path::Path::new(&(parent))).arg(&child).arg(&out).arg(&err)));assert_eq!(std::fs::read(&out).unwrap(),b"out");assert_eq!(std::fs::read(&err).unwrap(),b"err\n");}
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

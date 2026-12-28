@@ -38,7 +38,11 @@ mod native{
     static NEXT:AtomicU64=AtomicU64::new(0);
     struct Temp(PathBuf);impl Temp{fn new()->Self{let p=std::env::temp_dir().join(format!("golda_random_io_{}_{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));std::fs::create_dir_all(&p).unwrap();Self(p)}}impl Drop for Temp{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
     fn exe(bytes:&[u8],path:&Path){std::fs::write(path,bytes).unwrap();std::fs::set_permissions(path,std::fs::Permissions::from_mode(0o700)).unwrap();}
-    fn run(cmd:&mut Command)->Output{for attempt in 0..20{match cmd.output(){Ok(r)=>return r,Err(e)if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}unreachable!()}
+    fn run(cmd:&mut Command)->Output{
+        let path = cmd.get_program().to_os_string();
+        crate::spawn::try_output_command(cmd, std::path::Path::new(&path))
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
     fn ok(r:Output){assert_eq!(r.status.code(),Some(0),"stdout={:?}, stderr={:?}",r.stdout,r.stderr);}
     fn build(src:&str,path:&Path,tier:OptTier){exe(&compile(src,tier,TargetOs::LinuxX86_64).unwrap().bytes,path);}
 
@@ -48,7 +52,7 @@ mod native{
         let cases=[(0,0),(7,1),(-3,1),(-1,2),(10,2),(-1000,1),(i64::MIN,1),(0,1),(i64::MAX,0),(1,1),(0,1),(0,0)];let mut src=String::from("fn main()->int {let fd=host_open(host_arg_at(1),0)\nassert(fd>=0)\n");let mut expected=String::new();
         for(offset,whence)in cases{let request=match whence{0=>SeekFrom::Start(offset as u64),1=>SeekFrom::Current(offset),_=>SeekFrom::End(offset)};let result=reference.seek(request).map(|n|n as i64).unwrap_or_else(|e|-i64::from(e.raw_os_error().unwrap()));src.push_str(&format!("print_int(host_seek(fd,0x{:016x},{whence}))\nprint(\"|\")\n",offset as u64));expected.push_str(&format!("{result}|"));}
         src.push_str("assert(host_seek(fd,-1,0)==-22)\nassert(host_seek(fd,0,-1)==-22)\nassert(host_seek(fd,0,3)==-22)\nassert(host_seek(fd,0,4294967296)==-22)\nassert(host_close(fd)==0)\nreturn 0}");
-        for tier in TIERS{let path=tmp.0.join(format!("seek_{tier:?}"));build(&src,&path,tier);let r=run(Command::new(path).arg(&file));assert_eq!(r.stdout,expected.as_bytes(),"{tier:?}");ok(r);}
+        for tier in TIERS{let path=tmp.0.join(format!("seek_{tier:?}"));build(&src,&path,tier);let r=run(crate::spawn::executable_command(std::path::Path::new(&(path))).arg(&file));assert_eq!(r.stdout,expected.as_bytes(),"{tier:?}");ok(r);}
     }
 
     #[test]
@@ -82,7 +86,7 @@ assert(host_truncate(fd,9)==0)
 assert(host_close(fd)==0)
 return 0}}
 "#,lib());
-        let tmp=Temp::new();for tier in TIERS{let path=tmp.0.join(format!("sparse_{tier:?}"));build(&src,&path,tier);let file=tmp.0.join(format!("данные {tier:?}"));ok(run(Command::new(path).arg(&file)));assert_eq!(std::fs::read(file).unwrap(),[7,8,9,10,0,0,0,0,65]);}
+        let tmp=Temp::new();for tier in TIERS{let path=tmp.0.join(format!("sparse_{tier:?}"));build(&src,&path,tier);let file=tmp.0.join(format!("данные {tier:?}"));ok(run(crate::spawn::executable_command(std::path::Path::new(&(path))).arg(&file)));assert_eq!(std::fs::read(file).unwrap(),[7,8,9,10,0,0,0,0,65]);}
     }
 
     #[test]
@@ -114,7 +118,7 @@ assert(host_seek(-1,0,3)==-9)
 assert(host_truncate(-1,-1)==-9)
 return 0}}
 "#,lib());
-        let tmp=Temp::new();let file=tmp.0.join("input");std::fs::write(&file,b"unchanged").unwrap();for tier in TIERS{let path=tmp.0.join(format!("errors_{tier:?}"));build(&src,&path,tier);ok(run(Command::new(path).stdin(Stdio::piped()).arg(&file).arg(&tmp.0)));assert_eq!(std::fs::read(&file).unwrap(),b"unchanged");}
+        let tmp=Temp::new();let file=tmp.0.join("input");std::fs::write(&file,b"unchanged").unwrap();for tier in TIERS{let path=tmp.0.join(format!("errors_{tier:?}"));build(&src,&path,tier);ok(run(crate::spawn::executable_command(std::path::Path::new(&(path))).stdin(Stdio::piped()).arg(&file).arg(&tmp.0)));assert_eq!(std::fs::read(&file).unwrap(),b"unchanged");}
     }
 
     #[test]
@@ -145,7 +149,7 @@ assert(host_read_byte(fd)==100)
 assert(host_close(fd)==0)
 return 0}}
 "#,lib());
-        let tmp=Temp::new();for tier in TIERS{let file=tmp.0.join("file");std::fs::write(&file,b"old data").unwrap();let path=tmp.0.join(format!("identity_{tier:?}"));build(&src,&path,tier);ok(run(Command::new(path).arg(&file)));assert_eq!(std::fs::read(&file).unwrap(),b"A");}
+        let tmp=Temp::new();for tier in TIERS{let file=tmp.0.join("file");std::fs::write(&file,b"old data").unwrap();let path=tmp.0.join(format!("identity_{tier:?}"));build(&src,&path,tier);ok(run(crate::spawn::executable_command(std::path::Path::new(&(path))).arg(&file)));assert_eq!(std::fs::read(&file).unwrap(),b"A");}
     }
 
     #[test]
@@ -173,7 +177,7 @@ assert(fill(fd,&mut other)==144)
 assert(other[27]==0)
 assert(host_close(fd)==0)
 return 0}"#;
-        let tmp=Temp::new();let file=tmp.0.join("input");std::fs::write(&file,b"payload").unwrap();for tier in TIERS{let art=compile(src,tier,TargetOs::LinuxX86_64).unwrap();for diagnostic in [false,true]{let path=tmp.0.join(format!("guard_{tier:?}_{diagnostic}"));exe(&golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(&art.program,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),false,diagnostic).unwrap(),&path);ok(run(Command::new(path).arg(&file)));}}
+        let tmp=Temp::new();let file=tmp.0.join("input");std::fs::write(&file,b"payload").unwrap();for tier in TIERS{let art=compile(src,tier,TargetOs::LinuxX86_64).unwrap();for diagnostic in [false,true]{let path=tmp.0.join(format!("guard_{tier:?}_{diagnostic}"));exe(&golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(&art.program,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),false,diagnostic).unwrap(),&path);ok(run(crate::spawn::executable_command(std::path::Path::new(&(path))).arg(&file)));}}
     }
 
     #[test]
@@ -198,11 +202,14 @@ assert(host_read_byte(fd)==97)
 assert(host_close(fd)==0)
 return 0}}
 "#,lib());
-        let tmp=Temp::new();let file=tmp.0.join("input");std::fs::write(&file,b"payload").unwrap();for tier in TIERS{let art=compile(&src,tier,TargetOs::LinuxX86_64).unwrap();for diagnostic in [false,true]{let path=tmp.0.join(format!("abi_{tier:?}_{diagnostic}"));exe(&golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(&art.program,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),false,diagnostic).unwrap(),&path);ok(run(Command::new(path).arg(&file)));}}
+        let tmp=Temp::new();let file=tmp.0.join("input");std::fs::write(&file,b"payload").unwrap();for tier in TIERS{let art=compile(&src,tier,TargetOs::LinuxX86_64).unwrap();for diagnostic in [false,true]{let path=tmp.0.join(format!("abi_{tier:?}_{diagnostic}"));exe(&golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(&art.program,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),false,diagnostic).unwrap(),&path);ok(run(crate::spawn::executable_command(std::path::Path::new(&(path))).arg(&file)));}}
     }
 
     #[test]
     fn multi_file_native_binary_header_patch_matches_independent_golden_bytes(){
-        let tmp=Temp::new();for tier in TIERS{let path=tmp.0.join(format!("probe_{tier:?}"));let art=golda::compile_file_with_options(&Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/host/random_file_probe.gld"),TargetOs::LinuxX86_64,CpuFeatures::baseline(),tier,None).unwrap();exe(&art.bytes,&path);let file=tmp.0.join(std::ffi::OsString::from_vec(vec![255,b' ',b'\n']));let r=run(Command::new(&path).arg(&file));assert_eq!(r.stdout,b"16");ok(r);assert_eq!(std::fs::read(&file).unwrap(),b"GLD\0\x04\0\0\0\0\xff\nA\0\0\0\0");assert_eq!(run(&mut Command::new(&path)).status.code(),Some(64));let r=run(Command::new(&path).arg(tmp.0.join("missing/child")));assert_eq!(r.status.code(),Some(1));assert_eq!(r.stdout,b"-2");}
+        let tmp=Temp::new();for tier in TIERS{let path=tmp.0.join(format!("probe_{tier:?}"));let art=golda::compile_file_with_options(&Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/host/random_file_probe.gld"),TargetOs::LinuxX86_64,CpuFeatures::baseline(),tier,None).unwrap();exe(&art.bytes,&path);let file=tmp.0.join(std::ffi::OsString::from_vec(vec![255,b' ',b'\n']));let r=run(crate::spawn::executable_command(std::path::Path::new(&(&path))).arg(&file));assert_eq!(r.stdout,b"16");ok(r);assert_eq!(std::fs::read(&file).unwrap(),b"GLD\0\x04\0\0\0\0\xff\nA\0\0\0\0");assert_eq!(run(&mut crate::spawn::executable_command(std::path::Path::new(&(&path)))).status.code(),Some(64));let r=run(crate::spawn::executable_command(std::path::Path::new(&(&path))).arg(tmp.0.join("missing/child")));assert_eq!(r.status.code(),Some(1));assert_eq!(r.stdout,b"-2");}
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

@@ -175,7 +175,11 @@ fn native_helper_partial_write_survives_every_optimization_tier(){
             let mut candidate=test.clone();golda::tiers::optimize_program_with_tier(&mut candidate,tier,&golda::cpu::CpuFeatures::baseline(),None).unwrap_or_else(|err|panic!("case={case} tier={tier:?} {err:?}"));
             let bytes=golda::codegen_x86_64::CodegenX86_64::emit_binary(&candidate,TargetOs::LinuxX86_64).unwrap();
             let file=dir.join(format!("test{case}_{index}"));std::fs::write(&file,bytes).unwrap();std::fs::set_permissions(&file,std::fs::Permissions::from_mode(0o700)).unwrap();
-            let mut out=None;for attempt in 0..20{match Command::new(&file).output(){Ok(r)=>{out=Some(r);break;},Err(e)if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}
+            let mut out=None;'golda_spawn_8: {
+    match  crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&file))), std::path::Path::new(&(&file))) {
+Ok(r)=>{out=Some(r);break 'golda_spawn_8;},Err(e)=>panic!("{e}")
+    }
+}
             assert_eq!(out.unwrap().status.code(),Some(42),"{tier:?}");
         }}std::fs::remove_dir_all(dir).unwrap();
     }
@@ -398,3 +402,6 @@ fn recursive_read_before_the_call_is_checked_even_without_a_returning_path(){
     let h=helper(vec![slice()],vec![e(get(v(0),0)),ret(call("h",vec![v(0)]))]);
     let q=p(vec![array(2)],vec![ret(call("h",vec![view(0,2)]))],vec![h]);bad(&q);
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

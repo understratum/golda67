@@ -196,6 +196,13 @@ fn two_word_call_abi_comes_from_callee_not_expression_syntax(){
     let dir=std::env::temp_dir().join(format!("golda_p4_abi_{}",std::process::id()));std::fs::create_dir_all(&dir).unwrap();let path=dir.join("test");
     std::fs::write(&path,bytes).unwrap();std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut result=None;
-    for attempt in 0..20{match Command::new(&path).output(){Ok(r)=>{result=Some(r);break;},Err(e) if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}
+    'golda_spawn_15: {
+    match  crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))) {
+Ok(r)=>{result=Some(r);break 'golda_spawn_15;},Err(e)=>panic!("{e}")
+    }
+}
     let _=std::fs::remove_dir_all(dir);assert_eq!(result.unwrap().status.code(),Some(9));
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

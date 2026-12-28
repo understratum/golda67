@@ -31,13 +31,15 @@ fn generic_specializations_with_colliding_mangled_types_are_distinct() {
                     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
                 }
                 let mut output = None;
-                for _ in 0..20 {
-                    match std::process::Command::new(&path).output() {
-                        Ok(result) => { output = Some(result); break; }
-                        Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(std::time::Duration::from_millis(2)),
+                'golda_spawn_5: {
+    match  crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path)))  {
+
+                        Ok(result) => { output = Some(result); break 'golda_spawn_5; }
+
                         Err(e) => panic!("execute {}: {e}", path.display()),
-                    }
-                }
+
+    }
+}
                 let result = output.expect("executable stayed busy");
                 let _ = std::fs::remove_file(&path);
                 assert!(result.status.success(), "{tier:?}: {result:?}");
@@ -170,3 +172,6 @@ fn generic_specialization_tracks_outer_generic_type_bindings() {
     let err = SinglePassCompiler::new(src, TargetOs::LinuxX86_64).compile_unoptimized().unwrap_err();
     assert_eq!(err.code, "E0100");
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

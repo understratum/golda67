@@ -35,7 +35,11 @@ mod native{
     static NEXT:AtomicU64=AtomicU64::new(0);
     struct Temp(PathBuf);impl Temp{fn new()->Self{let p=std::env::temp_dir().join(format!("golda_environment_{}_{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));std::fs::create_dir_all(&p).unwrap();Self(p)}}impl Drop for Temp{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
     fn exe(bytes:&[u8],path:&Path){std::fs::write(path,bytes).unwrap();std::fs::set_permissions(path,std::fs::Permissions::from_mode(0o700)).unwrap();}
-    fn run(cmd:&mut Command)->Output{for attempt in 0..20{match cmd.output(){Ok(r)=>return r,Err(e)if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}unreachable!()}
+    fn run(cmd:&mut Command)->Output{
+        let path = cmd.get_program().to_os_string();
+        crate::spawn::try_output_command(cmd, std::path::Path::new(&path))
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
     fn ok(r:Output){assert_eq!(r.status.code(),Some(0),"stdout={:?}, stderr={:?}",r.stdout,r.stderr);}
     fn build(src:&str,path:&Path,tier:OptTier){exe(&compile(src,tier,TargetOs::LinuxX86_64).unwrap().bytes,path);}
     fn driver(tier:OptTier)->golda::BuildArtifact{golda::compile_file_with_options(&Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/host/environment_probe.gld"),TargetOs::LinuxX86_64,CpuFeatures::baseline(),tier,None).unwrap()}
@@ -43,19 +47,19 @@ mod native{
     #[test]
     fn entry_stack_bounds_empty_environment_and_raw_enumeration(){
         let source="fn main()->int {let count=host_env_count()\nprint_int(count)\nassert(len(host_env_at(-1))==0)\nassert(len(host_env_at(count))==0)\nassert(len(host_env_at(9223372036854775807))==0)\nfor i in 0..count {print(\"|\")\nprint(host_env_at(i))}\nreturn 0}";
-        let tmp=Temp::new();for tier in TIERS{let art=compile(source,tier,TargetOs::LinuxX86_64).unwrap();for diagnostic in [false,true]{let bytes=golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(&art.program,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),false,diagnostic).unwrap();let path=tmp.0.join(format!("raw_{tier:?}_{diagnostic}"));exe(&bytes,&path);let r=run(Command::new(&path).env_clear());assert_eq!(r.stdout,b"0");ok(r);
-            let r=run(Command::new(&path).env_clear().env("A","one=two").env("B","").env("C","spaces here").arg("").arg("extra argv"));let mut parts=r.stdout.split(|b|*b==b'|');assert_eq!(parts.next(),Some(b"3".as_slice()));assert_eq!(parts.map(|b|b.to_vec()).collect::<BTreeSet<_>>(),BTreeSet::from([b"A=one=two".to_vec(),b"B=".to_vec(),b"C=spaces here".to_vec()]));ok(r);
+        let tmp=Temp::new();for tier in TIERS{let art=compile(source,tier,TargetOs::LinuxX86_64).unwrap();for diagnostic in [false,true]{let bytes=golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(&art.program,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),false,diagnostic).unwrap();let path=tmp.0.join(format!("raw_{tier:?}_{diagnostic}"));exe(&bytes,&path);let r=run(crate::spawn::executable_command(std::path::Path::new(&(&path))).env_clear());assert_eq!(r.stdout,b"0");ok(r);
+            let r=run(crate::spawn::executable_command(std::path::Path::new(&(&path))).env_clear().env("A","one=two").env("B","").env("C","spaces here").arg("").arg("extra argv"));let mut parts=r.stdout.split(|b|*b==b'|');assert_eq!(parts.next(),Some(b"3".as_slice()));assert_eq!(parts.map(|b|b.to_vec()).collect::<BTreeSet<_>>(),BTreeSet::from([b"A=one=two".to_vec(),b"B=".to_vec(),b"C=spaces here".to_vec()]));ok(r);
         }}
     }
 
     #[test]
     fn lookup_distinguishes_absent_empty_binary_case_and_large_values(){
         let tmp=Temp::new();for tier in TIERS{let path=tmp.0.join(format!("lookup_{tier:?}"));exe(&driver(tier).bytes,&path);
-            for(key,value)in[(b"A".to_vec(),vec![]),(b"A".to_vec(),b"space = value\n".to_vec()),(vec![255,b'K'],vec![254,253,b'=',b' ']),("ключ".as_bytes().to_vec(),"значение".as_bytes().to_vec()),(b"LONG".to_vec(),vec![b'x';70000])]{let r=run(Command::new(&path).env_clear().env(std::ffi::OsString::from_vec(key.clone()),std::ffi::OsString::from_vec(value.clone())).arg(std::ffi::OsString::from_vec(key)));assert_eq!(r.stdout,[b"present:".as_slice(),&value].concat());ok(r);}
-            let r=run(Command::new(&path).env_clear().env("CASE","one").env("CASE_EXTRA","two").arg("case"));assert_eq!(r.stdout,b"missing");ok(r);
-            let r=run(Command::new(&path).env_clear().arg("MISSING"));assert_eq!(r.stdout,b"missing");ok(r);
-            for invalid in ["","A=B"]{let r=run(Command::new(&path).env_clear().arg(invalid));assert_eq!(r.status.code(),Some(1));assert_eq!(r.stdout,b"error:-22");}
-            assert_eq!(run(Command::new(&path).env_clear()).status.code(),Some(64));
+            for(key,value)in[(b"A".to_vec(),vec![]),(b"A".to_vec(),b"space = value\n".to_vec()),(vec![255,b'K'],vec![254,253,b'=',b' ']),("ключ".as_bytes().to_vec(),"значение".as_bytes().to_vec()),(b"LONG".to_vec(),vec![b'x';70000])]{let r=run(crate::spawn::executable_command(std::path::Path::new(&(&path))).env_clear().env(std::ffi::OsString::from_vec(key.clone()),std::ffi::OsString::from_vec(value.clone())).arg(std::ffi::OsString::from_vec(key)));assert_eq!(r.stdout,[b"present:".as_slice(),&value].concat());ok(r);}
+            let r=run(crate::spawn::executable_command(std::path::Path::new(&(&path))).env_clear().env("CASE","one").env("CASE_EXTRA","two").arg("case"));assert_eq!(r.stdout,b"missing");ok(r);
+            let r=run(crate::spawn::executable_command(std::path::Path::new(&(&path))).env_clear().arg("MISSING"));assert_eq!(r.stdout,b"missing");ok(r);
+            for invalid in ["","A=B"]{let r=run(crate::spawn::executable_command(std::path::Path::new(&(&path))).env_clear().arg(invalid));assert_eq!(r.status.code(),Some(1));assert_eq!(r.stdout,b"error:-22");}
+            assert_eq!(run(crate::spawn::executable_command(std::path::Path::new(&(&path))).env_clear()).status.code(),Some(64));
         }
     }
 
@@ -75,8 +79,8 @@ mod native{
     #[test]
     fn raw_duplicate_malformed_and_empty_entries_have_explicit_lookup_policy(){
         let tmp=Temp::new();let raw=vec![b"DUP=first".to_vec(),b"BROKEN".to_vec(),vec![],b"DUP=second".to_vec(),b"EMPTY=".to_vec(),b"=ignored".to_vec(),b"DUP_EXTRA=no".to_vec(),b"K=a=b".to_vec()];
-        for tier in TIERS{let target=tmp.0.join(format!("target_{tier:?}"));exe(&driver(tier).bytes,&target);for(key,expected)in[("DUP",b"present:first".as_slice()),("EMPTY",b"present:"),("BROKEN",b"missing"),("K",b"present:a=b"),("MISSING",b"missing")]{let launcher=tmp.0.join(format!("launcher_{tier:?}_{key}"));exe(&launch_image(&target,key.as_bytes(),&raw),&launcher);let r=run(&mut Command::new(launcher));assert_eq!(r.stdout,expected);ok(r);}
-            let count_target=tmp.0.join(format!("count_{tier:?}"));build("fn main()->int {assert(host_env_count()==8)\nassert(len(host_env_at(2))==0)\nassert(host_env_at(3)==\"DUP=second\")\nassert(len(host_env_at(8))==0)\nreturn 0}",&count_target,tier);let launcher=tmp.0.join(format!("count_launcher_{tier:?}"));exe(&launch_image(&count_target,b"unused",&raw),&launcher);ok(run(&mut Command::new(launcher)));
+        for tier in TIERS{let target=tmp.0.join(format!("target_{tier:?}"));exe(&driver(tier).bytes,&target);for(key,expected)in[("DUP",b"present:first".as_slice()),("EMPTY",b"present:"),("BROKEN",b"missing"),("K",b"present:a=b"),("MISSING",b"missing")]{let launcher=tmp.0.join(format!("launcher_{tier:?}_{key}"));exe(&launch_image(&target,key.as_bytes(),&raw),&launcher);let r=run(&mut crate::spawn::executable_command(std::path::Path::new(&(launcher))));assert_eq!(r.stdout,expected);ok(r);}
+            let count_target=tmp.0.join(format!("count_{tier:?}"));build("fn main()->int {assert(host_env_count()==8)\nassert(len(host_env_at(2))==0)\nassert(host_env_at(3)==\"DUP=second\")\nassert(len(host_env_at(8))==0)\nreturn 0}",&count_target,tier);let launcher=tmp.0.join(format!("count_launcher_{tier:?}"));exe(&launch_image(&count_target,b"unused",&raw),&launcher);ok(run(&mut crate::spawn::executable_command(std::path::Path::new(&(launcher)))));
         }
     }
 
@@ -102,13 +106,16 @@ fn main()->int{{let key="XNAMEY"
 assert(consume(key.slice(1,5),1,2,4,8,16,32,64,"preserved")==127)
 return 0}}
 "#);
-        let tmp=Temp::new();for tier in TIERS{let art=compile(&source,tier,TargetOs::LinuxX86_64).unwrap();for diagnostic in [false,true]{let bytes=golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(&art.program,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),false,diagnostic).unwrap();let path=tmp.0.join(format!("views_{tier:?}_{diagnostic}"));exe(&bytes,&path);ok(run(Command::new(path).env_clear().env("NAME","payload").env("OTHER","different length entry")));}}
+        let tmp=Temp::new();for tier in TIERS{let art=compile(&source,tier,TargetOs::LinuxX86_64).unwrap();for diagnostic in [false,true]{let bytes=golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(&art.program,TargetOs::LinuxX86_64,&CpuFeatures::baseline(),false,diagnostic).unwrap();let path=tmp.0.join(format!("views_{tier:?}_{diagnostic}"));exe(&bytes,&path);ok(run(crate::spawn::executable_command(std::path::Path::new(&(path))).env_clear().env("NAME","payload").env("OTHER","different length entry")));}}
     }
 
     #[test]
     fn child_environment_remains_empty_and_parent_snapshot_is_not_modified(){
         let tmp=Temp::new();let child=tmp.0.join("child");build(&format!("{LIB}\nfn main()->int {{assert(host_env_count()==0)\nassert(host_env_lookup(\"GOLDA_ENV_SENTINEL\").unwrap_or(Option::[str]::None).is_none())\nprint(\"child clean\")\nreturn 0}}"),&child,OptTier::O0);
         let source=format!("{LIB}\nfn main()->int {{let before=host_env_lookup(\"GOLDA_ENV_SENTINEL\").unwrap_or(Option::[str]::None).unwrap_or(\"missing\")\nassert(before==\"parent only\")\nlet argv:[u8;1]=[u8(0);1]\nassert(host_run(host_arg_at(1),&argv,0,1,2)==0)\nassert(host_env_count()==1)\nassert(before==\"parent only\")\nreturn 0}}");
-        for tier in TIERS{let path=tmp.0.join(format!("parent_{tier:?}"));build(&source,&path,tier);let r=run(Command::new(path).env_clear().env("GOLDA_ENV_SENTINEL","parent only").arg(&child));assert_eq!(r.stdout,b"child clean");ok(r);}
+        for tier in TIERS{let path=tmp.0.join(format!("parent_{tier:?}"));build(&source,&path,tier);let r=run(crate::spawn::executable_command(std::path::Path::new(&(path))).env_clear().env("GOLDA_ENV_SENTINEL","parent only").arg(&child));assert_eq!(r.stdout,b"child clean");ok(r);}
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

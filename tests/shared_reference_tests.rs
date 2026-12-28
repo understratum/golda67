@@ -22,7 +22,11 @@ fn native(src:&str,tier:OptTier)->i32 {
     static NEXT:AtomicUsize=AtomicUsize::new(0);
     let artifact=compile(src,tier).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));
     let dir=std::env::temp_dir().join(format!("golda_shared_{}_{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));std::fs::create_dir_all(&dir).unwrap();let path=dir.join("test");std::fs::write(&path,artifact.bytes).unwrap();std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o700)).unwrap();
-    let mut result=None;for attempt in 0..20 {match Command::new(&path).output(){Ok(r)=>{result=Some(r);break},Err(e) if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}
+    let mut result=None;'golda_spawn_20: {
+    match  crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))) {
+Ok(r)=>{result=Some(r);break 'golda_spawn_20},Err(e)=>panic!("{e}")
+    }
+}
     let _=std::fs::remove_dir_all(dir);result.unwrap().status.code().unwrap_or(-1)
 }
 #[cfg(all(target_os="linux",target_arch="x86_64"))]
@@ -109,3 +113,6 @@ fn native_recursive_aggregate_reference_output_reads_the_original_referent(){
     let src="struct Holder { value: &int }\nfn wrap(n: int, x: &int) -> Holder {\nif n == 0 { return new Holder { value: x } }\nreturn wrap(n-1,x)\n}\nfn main() -> int {\nlet x=black_box(42)\nlet h=wrap(7,&x)\nreturn *h.value\n}";
     for tier in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3]{assert_eq!(native(src,tier),42,"{tier:?}");}
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

@@ -25,10 +25,17 @@ mod native {
     impl Temp{fn new()->Self{let p=std::env::temp_dir().join(format!("golda_alloc_{}_{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));std::fs::create_dir_all(&p).unwrap();Self(p)}}
     impl Drop for Temp{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
     fn executable(bytes:&[u8],path:&Path){std::fs::write(path,bytes).unwrap();std::fs::set_permissions(path,std::fs::Permissions::from_mode(0o700)).unwrap();}
-    fn run(path:&Path)->Output{for attempt in 0..20{match Command::new(path).output(){Ok(r)=>return r,Err(e)if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}unreachable!()}
+    fn run(path:&Path)->Output{
+        crate::spawn::try_output_command(crate::spawn::executable_command(path), path)
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
     // Overlay-backed executables can transiently retain a writer after close.
     // Match run(): retry ETXTBSY only; never mask child failures or alter checks.
-    fn spawn(cmd:&mut Command)->std::process::Child{for attempt in 0..20{match cmd.spawn(){Ok(r)=>return r,Err(e)if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}unreachable!()}
+    fn spawn(cmd:&mut Command)->std::process::Child{
+        let path = cmd.get_program().to_os_string();
+        crate::spawn::try_spawn_command(cmd, std::path::Path::new(&path))
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
     fn ok(r:Output){assert_eq!(r.status.code(),Some(0),"stdout={:?}, stderr={:?}",r.stdout,r.stderr);}
 
     #[test]
@@ -108,7 +115,7 @@ fn main() -> int {
         fn mapped(pid:u32)->u64{std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap().lines().map(|line|{let range=line.split_whitespace().next().unwrap();let(a,b)=range.split_once('-').unwrap();u64::from_str_radix(b,16).unwrap()-u64::from_str_radix(a,16).unwrap()}).sum()}
         let tmp=Temp::new();for tier in TIERS{
             let art=compile(src,tier).unwrap();let path=tmp.0.join(format!("unmap_{tier:?}"));executable(&art.bytes,&path);
-            let mut child=spawn(Command::new(path).stdin(Stdio::piped()).stdout(Stdio::piped()));
+            let mut child=spawn(crate::spawn::executable_command(std::path::Path::new(&(path))).stdin(Stdio::piped()).stdout(Stdio::piped()));
             let mut output=BufReader::new(child.stdout.take().unwrap());let mut input=child.stdin.take().unwrap();let mut line=String::new();
             output.read_line(&mut line).unwrap();assert_eq!(line,"mapped\n");let before=mapped(child.id());input.write_all(b"A").unwrap();
             line.clear();output.read_line(&mut line).unwrap();assert_eq!(line,"unmapped\n");let after=mapped(child.id());
@@ -118,3 +125,6 @@ fn main() -> int {
         }
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

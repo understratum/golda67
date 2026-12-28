@@ -125,7 +125,7 @@ fn native_windows_executes_path_images_and_checks_namespace(){
    let link=std::process::Command::new("cmd").args(["/D","/C","mklink","/J"]).arg(dir.join("link").to_string_lossy().replace('/', "\\")).arg(dir.join("target").to_string_lossy().replace('/', "\\")).output().unwrap();assert!(link.status.success(),"junction fixture: {:?}",link);
    if image.case=="broken_junction"{fs::remove_dir_all(dir.join("target")).unwrap();}
   }
-  let result=std::process::Command::new(&image.path).current_dir(&dir).output().unwrap();assert_eq!(result.status.code(),Some(0),"{} {:?}",image.name,result.stderr);assert!(result.stderr.is_empty(),"{}",image.name);
+  let result=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&image.path))).current_dir(&dir), std::path::Path::new(&(&image.path))).unwrap();assert_eq!(result.status.code(),Some(0),"{} {:?}",image.name,result.stderr);assert!(result.stderr.is_empty(),"{}",image.name);
   if image.case=="success"{assert_eq!(result.stdout,b"windows path probe ok\n");assert_eq!(fs::read(dir.join("публикация 😀 dir/готово.bin")).unwrap(),[0,90,255,13,10,71]);assert!(!dir.join("публикация 😀 dir/stage.bin").exists());assert!(!dir.join("no-posix-mode").exists());}
   else if image.case=="identity"{let b=&result.stdout;assert_eq!(b.len(),72);assert_eq!(&b[..8],&[71,87,80,49,72,0,0,0]);let m=fs::symlink_metadata(dir.join("same.bin")).unwrap();assert_eq!(u32_at(b,8) as u32,m.file_attributes());assert_eq!(u64_at(b,24),m.file_size());assert_eq!(u64_at(b,40),m.creation_time());assert_eq!(u64_at(b,56),m.last_write_time());assert!(u32_at(b,32)>=2);assert_eq!(u32_at(b,64),0);assert_eq!(u32_at(b,68),1);}
   else{assert!(result.stdout.is_empty());}
@@ -135,3 +135,6 @@ fn native_windows_executes_path_images_and_checks_namespace(){
   println!("WINDOWS_PATH_NATIVE_PASS {}",image.name);
  }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

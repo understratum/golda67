@@ -89,13 +89,16 @@ fn windows_context_keeps_readonly_effect_and_target_guards(){
 fn native_windows_executes_context_images(){
  for image in images().iter().filter(|i|i.native){
   use std::os::windows::ffi::OsStringExt;
-  let mut cmd=std::process::Command::new(&image.path);
+  let mut cmd=crate::spawn::executable_command(std::path::Path::new(&(&image.path)));
   cmd.args(["","space value","quote\"inside","back\\slash","ключ 😀"]).env_clear().env("GOLDA_CASE","значение 😀").env("EMPTY","").env("EQUALS","one=two");
   if image.case=="arg_invalid_utf16" {cmd.arg(std::ffi::OsString::from_wide(&[0xd800]));}
   if image.case=="env_invalid_utf16" {cmd.env("BAD",std::ffi::OsString::from_wide(&[0xdfff]));}
-  let result=cmd.output().unwrap();
+  let result=crate::spawn::try_output_command(&mut cmd, std::path::Path::new(&(&image.path))).unwrap();
   assert_eq!(result.status.code(),Some(image.exit),"{} {:?}",image.name,result.stderr);assert!(result.stderr.is_empty(),"{}",image.name);
   let expected=match image.case.as_str(){"success"=>"windows context probe ok\n","enumerate"=>"\nspace value\nquote\"inside\nback\\slash\nключ 😀\n",_=>""};assert_eq!(result.stdout,expected.as_bytes(),"{}",image.name);
   println!("WINDOWS_CONTEXT_NATIVE_PASS {}",image.name);
  }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

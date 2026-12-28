@@ -15,7 +15,11 @@ fn native(p:&CompiledProgram,cpu:&CpuFeatures,expected:&[i64],label:&str){
         for diagnostic in [false,true]{
             let bytes=golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(p,TargetOs::LinuxX86_64,cpu,false,diagnostic).unwrap();
             let file=dir.join(if diagnostic{"diagnostic"}else{"normal"});std::fs::write(&file,bytes).unwrap();std::fs::set_permissions(&file,std::fs::Permissions::from_mode(0o700)).unwrap();
-            let mut out=None;for attempt in 0..20{match Command::new(&file).output(){Ok(r)=>{out=Some(r);break;},Err(e)if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}
+            let mut out=None;'golda_spawn_3: {
+    match  crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&file))), std::path::Path::new(&(&file))) {
+Ok(r)=>{out=Some(r);break 'golda_spawn_3;},Err(e)=>panic!("{e}")
+    }
+}
             let out=out.unwrap();assert!(out.status.success(),"{label} {diagnostic}: {:?}",out.status);
             let text=String::from_utf8(out.stdout).unwrap();let actual:Vec<i64>=text.lines().map(|s|s.parse().unwrap()).collect();assert_eq!(actual,expected,"{label}, diagnostic={diagnostic}");
         }std::fs::remove_dir_all(dir).unwrap();
@@ -90,3 +94,6 @@ fn software_fma_is_fused_and_handles_full_exponent_range(){
     let mut expected=Vec::new();let mut values=Vec::new();for(a,b,d)in input{expected.push(a.mul_add(b,d).to_bits() as i64);values.push(c(StdFn::FloatToBits,vec![SirExpr::Fma {a:Box::new(fl(a)),b:Box::new(fl(b)),c:Box::new(fl(d))}]));}
     native(&program(values),&CpuFeatures::baseline(),&expected,"software_fma");
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

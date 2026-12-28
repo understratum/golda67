@@ -23,7 +23,11 @@ fn native(test:&CompiledProgram,expected:i32,label:&str){
         for diagnostic in [false,true]{
             let bytes=golda::codegen_x86_64::CodegenX86_64::emit_binary_with_mode(test,TargetOs::LinuxX86_64,&golda::cpu::CpuFeatures::baseline(),false,diagnostic).unwrap();
             let file=dir.join(if diagnostic{"diagnostic"}else{"normal"});std::fs::write(&file,bytes).unwrap();std::fs::set_permissions(&file,std::fs::Permissions::from_mode(0o700)).unwrap();
-            let mut out=None;for attempt in 0..20{match Command::new(&file).output(){Ok(r)=>{out=Some(r);break;},Err(e)if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}
+            let mut out=None;'golda_spawn_17: {
+    match  crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&file))), std::path::Path::new(&(&file))) {
+Ok(r)=>{out=Some(r);break 'golda_spawn_17;},Err(e)=>panic!("{e}")
+    }
+}
             let out=out.unwrap();assert_eq!(out.status.code(),Some(expected&255),"{label}, diagnostic={diagnostic}, stderr={}",String::from_utf8_lossy(&out.stderr));
         }std::fs::remove_dir_all(dir).unwrap();
     }
@@ -102,3 +106,6 @@ fn runtime_source_array_calls_work_at_all_optimization_tiers(){
     let source="fn weighted(a: [int; 3]) -> int { return a[0] + a[1]*2 + a[2]*3 } fn mixed(x: int, a: [int; 3], s: str, y: float, b: [int; 3]) -> int { return x + weighted(a) + len(s) + float_to_int(y) + b[0] } fn main() -> int { let a = [black_box(2), black_box(3), black_box(5)]; let b = [black_box(10), black_box(20), black_box(30)]; return mixed(black_box(7), a, black_box(\"abc\"), black_box(4.0), b) }";
     for (n,tier) in [OptTier::O0,OptTier::O1,OptTier::O2,OptTier::O3].into_iter().enumerate(){let test=golda::compile_to_sir_with_tier(source,tier).unwrap();native(&test,47,&format!("source_O{n}"));}
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

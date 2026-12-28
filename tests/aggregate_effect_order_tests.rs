@@ -8,7 +8,11 @@ fn native(source:&str,label:&str){
         #[cfg(all(target_os="linux",target_arch="x86_64"))]{
             use std::{os::unix::fs::PermissionsExt,process::Command};
             let dir=std::env::temp_dir().join(format!("golda_effect_order_{}_{label}_{index}",std::process::id()));std::fs::create_dir_all(&dir).unwrap();let path=dir.join("test");std::fs::write(&path,artifact.bytes).unwrap();std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o700)).unwrap();
-            let mut output=None;for attempt in 0..20{match Command::new(&path).output(){Ok(r)=>{output=Some(r);break},Err(e)if e.raw_os_error()==Some(26)&&attempt<19=>std::thread::sleep(std::time::Duration::from_millis(2)),Err(e)=>panic!("{e}")}}
+            let mut output=None;'golda_spawn_0: {
+    match  crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path))) {
+Ok(r)=>{output=Some(r);break 'golda_spawn_0},Err(e)=>panic!("{e}")
+    }
+}
             std::fs::remove_dir_all(dir).unwrap();assert_eq!(output.unwrap().status.code(),Some(42),"{label} {tier:?}");
         }
     }
@@ -138,3 +142,6 @@ fn main()->int {
 }
 "#,"intrinsic_index_capture");
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;

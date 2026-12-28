@@ -11,7 +11,7 @@ fn run(src:&str, fault:Option<&str>) {
         let art=compile(src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));
         let exe=root.join(format!("exe-{tier:?}"));let report=root.join(format!("report-{tier:?}.json"));
         std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();
-        let out=if let Some(script)=fault { Command::new("python3").arg(format!("{}/tests/support/{script}",env!("CARGO_MANIFEST_DIR"))).arg(&report).arg(&exe).output().unwrap() } else {Command::new(&exe).output().unwrap()};
+        let out=if let Some(script)=fault { Command::new("python3").arg(format!("{}/tests/support/{script}",env!("CARGO_MANIFEST_DIR"))).arg(&report).arg(&exe).output().unwrap() } else {crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))), std::path::Path::new(&(&exe))).unwrap()};
         assert_eq!(out.status.code(),Some(0),"{tier:?}: stdout={:?} stderr={}",out.stdout,String::from_utf8_lossy(&out.stderr));
         if fault.is_some(){let report=std::fs::read_to_string(report).unwrap();assert!(report.contains("\"exit\": 0"),"{report}");assert!(report.contains("\"sendto\": 4"),"{report}");assert!(report.contains("\"shutdown\": 1"),"{report}");}
     }
@@ -147,7 +147,7 @@ print("\n")
   let art=compile(src,tier,TargetOs::LinuxX86_64).unwrap_or_else(|e|panic!("{tier:?}: {e:?}"));
   let exe=std::env::temp_dir().join(format!("golda-network-cloexec-{}-{tier:?}",std::process::id()));
   std::fs::write(&exe,art.bytes).unwrap();std::fs::set_permissions(&exe,std::fs::Permissions::from_mode(0o700)).unwrap();
-  let mut child=Command::new(&exe).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+  let mut child=crate::spawn::try_spawn_command(crate::spawn::executable_command(std::path::Path::new(&(&exe))).stdin(Stdio::piped()).stdout(Stdio::piped()), std::path::Path::new(&(&exe))).unwrap();
   let mut reader=BufReader::new(child.stdout.take().unwrap());
   for _ in 0..3 {let mut line=String::new();reader.read_line(&mut line).unwrap();let fd:u32=line.trim().parse().unwrap();let info=std::fs::read_to_string(format!("/proc/{}/fdinfo/{fd}",child.id())).unwrap();let flags=info.lines().find_map(|l|l.strip_prefix("flags:\t")).unwrap();let flags=u32::from_str_radix(flags,8).unwrap();assert_ne!(flags & 0o2000000,0,"{tier:?} fd={fd}: {info}");}
   child.stdin.take().unwrap().write_all(b"x").unwrap();assert!(child.wait().unwrap().success());let _=std::fs::remove_file(exe);
@@ -166,3 +166,6 @@ fn main()->int {
  return 0
 }
 "#,None)}
+
+#[path = "support/spawn.rs"]
+mod spawn;

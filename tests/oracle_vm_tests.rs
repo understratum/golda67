@@ -192,11 +192,8 @@ fn deterministic_generated_tree_vm_o0_o3_native_corpus() {
             let path=std::env::temp_dir().join(format!("golda_vm_{}_{}_{tier:?}",std::process::id(),case));
             std::fs::write(&path,&art.bytes).unwrap();
             std::fs::set_permissions(&path,std::fs::Permissions::from_mode(0o700)).unwrap();
-            let out=(0..20).find_map(|attempt|match std::process::Command::new(&path).output() {
-                Ok(out)=>Some(out),
-                Err(e) if e.raw_os_error()==Some(26) && attempt<19=>{std::thread::sleep(std::time::Duration::from_millis(2));None},
-                Err(e)=>panic!("{}: {e}",path.display()),
-            }).unwrap();
+            let out=crate::spawn::try_output_command(crate::spawn::executable_command(std::path::Path::new(&(&path))), std::path::Path::new(&(&path)))
+                .unwrap_or_else(|error| panic!("{}: {error}",path.display()));
             std::fs::remove_file(path).unwrap();
             let Value::Int(expected)=expected else {panic!("integer result")};
             assert_eq!(out.status.code(),Some(expected as i32),"case {case} {tier:?}");
@@ -279,3 +276,6 @@ fn check_command_reports_dual_engine_coverage_without_upgrading_unknowns() {
         if case=="io" {assert!(!stdout.contains("agreed case(s)"),"inconclusive must not be upgraded to agreed: {stdout}");}
     }
 }
+
+#[path = "support/spawn.rs"]
+mod spawn;
